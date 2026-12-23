@@ -1,6 +1,3 @@
-/*
- * Issue #7586 — 未安装原因必须走 i18n 文案映射，不得把后端自由诊断文本拼进界面
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -48,7 +45,6 @@ for (const lang of ['zh', 'en']) {
     lang + ' 应渲染语言包文案');
   assert.ok(!missing.includes('backend CLI not found'), lang + ' 不得原样拼接后端诊断文本');
 
-  // 旧后端无 reason_code：仍只输出语言包兜底文案，不泄露后端原文
   const fallback = render({
     install_state: 'missing',
     reason: 'raw backend diagnostic',

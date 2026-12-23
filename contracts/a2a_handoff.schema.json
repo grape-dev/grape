@@ -30,9 +30,11 @@
         "target_branch": {"type": "string", "description": "Issue #6609: target base branch for a build-PR dispatch card without a PR. The server resolves its remote tip when PR base.sha is absent; it never falls back to the repository default branch."},
         "target_base_sha": {"type": "string", "description": "Issue #6609: resolved target base commit snapshot written back to the dispatch card."},
         "target_base_ref": {"type": "string", "description": "Issue #6609: target base branch used for the snapshot (display/audit only). Omitted in the unresolved state when neither the dispatch target branch nor the repository default-branch candidate could be determined; target_base_sha_error alone then carries the failure. When present it is non-empty (see the allOf then clause)."},
-        "target_base_sha_source": {"type": "string", "description": "Issue #6609: snapshot source: pulls.get:base.sha / api:branch_tip / existing_snapshot / unresolved."},
-        "target_base_sha_error": {"type": "string", "description": "Issue #6609: explicit resolution error code (no_base_sha / target_branch_unresolved / target_branch_not_found / vcs_unreachable / repo_not_found)."},
-        "target_base_sha_unresolved": {"type": "boolean", "description": "Issue #6609: true when no deterministic base sha could be resolved; false after a successful backfill."}
+        "target_base_sha_source": {"type": "string", "description": "Issue #6609: snapshot source: pulls.get:base.sha / open_pr:base.sha / api:branch_tip / existing_snapshot / unresolved. Issue #7177: not_applicable for document/non-code cards that need no base sha."},
+        "target_base_sha_pr": {"type": "string", "description": "Issue #7191: PR number the target base sha was resolved from, so downstream need not look the base back up. Present only when target_base_sha_source is pulls.get:base.sha or open_pr:base.sha, where the sha is the PR base.sha itself; empty (and treated as absent) when the base came from a branch tip or an existing snapshot, whose sha may differ from the PR base.sha."},
+        "target_base_sha_error": {"type": "string", "description": "Issue #7191: explicit resolution reason code. On the dispatch card the failure is classified as no_associated_pr (no associated PR) / pr_base_missing (PR exists but its base sha is unavailable) / vcs_error (VCS query failed); low-level resolvers may still emit target_branch_unresolved / target_branch_not_found / vcs_unreachable / repo_not_found / no_base_sha."},
+        "target_base_sha_unresolved": {"type": "boolean", "description": "Issue #6609: true when no deterministic base sha could be resolved; false after a successful backfill."},
+        "target_base_sha_not_applicable": {"type": "boolean", "description": "Issue #7177: true when the card requires no code delivery (document/non-code card), so downstream skips base resolution. Mutually exclusive with target_base_sha_unresolved=true or a non-empty target_base_sha_error."}
       }
     },
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},
@@ -58,6 +60,28 @@
             "properties": {
               "target_base_ref": {"minLength": 1},
               "target_base_sha_error": {"minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "required": ["target_base_sha_not_applicable"],
+            "properties": {"target_base_sha_not_applicable": {"const": true}}
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "properties": {
+              "target_base_sha_unresolved": {"const": false},
+              "target_base_sha_error": {"maxLength": 0},
+              "target_base_sha": {"maxLength": 0}
             }
           }
         }

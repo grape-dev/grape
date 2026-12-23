@@ -574,7 +574,6 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(codearts_tasks_metrics_snapshot())
     except Exception:
         pass
-    # Issue #6708：opencode 共享状态库体积/增长/回收失败，与 ACP 同型随心跳上报。
     try:
         from src.domains.runtime.engine.opencode_state_maintenance import metrics_snapshot
         snapshot.update(metrics_snapshot())

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Issue #6795：db_lock 超时类瞬时异常不再被 scene_skill_scope 误判为 scope 冲突。
 
 覆盖：
@@ -20,10 +19,10 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.kernel.db_lock_metrics import LockAcquireTimeout  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 
 def _unique():

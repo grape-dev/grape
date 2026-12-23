@@ -300,7 +300,9 @@ _default_service_name() {
   fi
   echo "runtime-agent-${WORKER_INSTANCE_KEY}"
 }
-SERVICE_NAME="${SERVICE_NAME_ARG:-$(_default_service_name)}"
+# unit 名随安装落进 runtime.env（GRAPE_WORKER_SERVICE_UNIT_NAME），
+# 自动升级不传 --service-name 时仍按同名 unit 重装，避免按目录派生新建重复 unit。
+SERVICE_NAME="${SERVICE_NAME_ARG:-${GRAPE_WORKER_SERVICE_UNIT_NAME:-$(_default_service_name)}}"
 # unit 名合法性（Issue #3418 审查）：SERVICE_NAME 会被拼进 root 路径
 # /etc/systemd/system/${SERVICE_NAME}.service 并传给 systemctl，只允许
 # ^[A-Za-z0-9_.-]+$，防路径穿越与参数注入；非法值一律 fail-fast。
@@ -498,6 +500,15 @@ case "$TARGET_ARCH" in
   x86_64|amd64) TARGET_ARCH="x86_64" ;;
   aarch64|arm64) TARGET_ARCH="aarch64" ;;
 esac
+# Issue #7358：浏览器缓存目录段按 canonical 架构命名（x86_64 -> x86-64，
+# aarch64 不变），未知架构回退 unknown，与运行时 native_arch.cache_arch_tag 一致；
+# Python 运行包仍按 TARGET_ARCH 选 python-<arch>/。
+CACHE_ARCH_TAG="$TARGET_ARCH"
+case "$TARGET_ARCH" in
+  x86_64) CACHE_ARCH_TAG="x86-64" ;;
+  aarch64) CACHE_ARCH_TAG="aarch64" ;;
+  *) CACHE_ARCH_TAG="unknown" ;;
+esac
 
 log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $TARGET_ARCH | Mode: $([ "$ROOT_MODE" = 1 ] && echo root/systemd || echo user/nohup)"
 
@@ -515,11 +526,7 @@ pick_python() {
     fi
   done
   if command -v py >/dev/null 2>&1; then
-    # Windows py launcher 带 `-3` 参数，不能当可执行文件名传给 `"$PY" -m venv`；
-    # 解析成真实解释器路径再返回（路径可能含空格，调用方一律加引号）。
     _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
-    # 命令替换只去尾部换行、不去 CR：MSYS 下 py -3 输出带 CRLF，尾随 \r 让下面的
-    # 版本门禁以 127 失败并静默回落到 return 1（与 scripts/_guard_env.sh 同口径）。
     _py_exe="${_py_exe%$'\r'}"
     if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
       echo "$_py_exe"; return 0
@@ -789,8 +796,6 @@ log_line_watermark() {
   fi
 }
 
-# 注册判定证据：安装输出、安装目录落盘、journal 三处同一份文本——回滚之后仍能回答
-# 「哪一查失效」。systemd-cat 不可用（容器/nohup 主机）时只留前两处。
 log_registration_evidence() {
   printf '[install-worker] %s\n' "$*"
   printf '[install-worker] %s\n' "$*" >> "$INSTALL_DIR/data/registration-check.log" 2>/dev/null || true
@@ -1125,7 +1130,7 @@ fi
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1173,6 +1178,10 @@ CLOUD_WORKER_POLL_INTERVAL=3
 CLOUD_WORKER_HEARTBEAT_INTERVAL=15
 CLOUD_WORKER_CREDENTIAL_ID=$CRED_ID
 CLOUD_WORKER_CREDENTIAL_UID=$CRED_UID
+# Issue #7358：浏览器缓存根按目标机架构分目录，异架构缓存（镜像/旧任务留下的
+# x86-64 产物）不会被本机复用；puppeteer/playwright 按此变量写各自缓存。
+PUPPETEER_CACHE_DIR=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/puppeteer
+PLAYWRIGHT_BROWSERS_PATH=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/playwright
 EOF
   # [devbox 上架 2026-12-02] 沙箱 worker 必须能拿到 CLOUD_WORKER_PROVIDER 平台的
   # adapter——注册表的 GRAPESANDBOX_DISABLED_PLATFORMS 若被部署环境显式设置（下架
@@ -1190,6 +1199,10 @@ RUNTIME_DEVICE_NAME=$DEVICE
 RUNTIME_MAX_CONCURRENT_TASKS=20
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
+# Issue #7358：浏览器缓存根按目标机架构分目录，异架构缓存（镜像/旧任务留下的
+# x86-64 产物）不会被本机复用；puppeteer/playwright 按此变量写各自缓存。
+PUPPETEER_CACHE_DIR=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/puppeteer
+PLAYWRIGHT_BROWSERS_PATH=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/playwright
 EOF
 fi
 # 配置目录事实键随受管块写入（worker 读侧消费；保留行过滤表已排除该键）。
@@ -1198,6 +1211,8 @@ fi
 if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
   printf 'GRAPE_WORKER_CONFIG_DIR=%s\n' "$CFG_DIR_FACT" >> "$ENV_FILE"
 fi
+# 最终 unit 名写入受管块：自动升级继承 runtime.env 后复用同名 unit。
+printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\n' "$SERVICE_NAME" >> "$ENV_FILE"
 # [F2 中改 2026-12-10] 本形态不重写的自管键从旧文件保留（受管 heredoc 截断重写
 # 会把整文件换掉，两个自管键不在保留行过滤表内，若不显式补回会静默丢键）：
 # ① 非 root 安装不重写 GRAPE_ALLOW_ROOT_ENGINE（运维手写的 0/1 原样保留；
@@ -1714,8 +1729,6 @@ EOF
   # worker-install-e2e B 档实测），普通档扩到 90s。
   _reg_timeout_loops=30
   [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
-  # #7394 register-verify begin（tests/test_worker_install_verify_7394.py 抽取本段执行，勿改标记）
-  # 判活与停旧共用同一串限域模式，证据里打印的就是它。
   _own_cmd_pat="$(regex_escape_path "$VENV/bin/python").*-m ${WORKER_MODULE_PAT}"
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
@@ -1784,7 +1797,6 @@ EOF
       log "New agent registration timed out and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
     fi
   fi
-  # #7394 register-verify end
 else
   # ---- 普通用户 或 容器环境（无 systemd）：nohup/setsid 后台启动 ----
   if [ "$ROOT_MODE" = "1" ] && ! _has_systemd; then

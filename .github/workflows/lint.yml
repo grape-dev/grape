@@ -85,6 +85,8 @@ jobs:
           node tests/js/test_issue_4919_agent_event_search_restore.js
           node tests/js/test_issue_5394_pipeline_event_highlight.js
           node tests/js/test_chat_dedupe_empty_task_id.js
+          # Issue #7346：对话进行中停止生成——按钮切换 / cancelled 事件收敛 / 已停止标记
+          node tests/js/test_chat_task_cancel_7346.js
           # Issue #4481 补修：内联 handler 必须挂在 window.app 导出表上
           # （线上事故：申请内测弹窗 app.sendBetaApplyCode is not a function）
           node tests/js/test_beta_apply_inline_handlers.js
@@ -217,6 +219,13 @@ jobs:
         # Guard: dispatch skill binding must stay aligned with materialization.
         run: |
           python -m pytest -q tests/runtime/test_a2a_dispatch_skill_binding_alignment.py
+      - name: "Issue #7179 a2a_event dispatch idempotency + report single slot (pytest)"
+        # Guard: same (repo, pr, head_sha) / event-seq a2a dispatch folds into one
+        # execution; report marker keeps one slot under concurrent publish; failed
+        # or expired claims stay reclaimable. Any regression (double dispatch,
+        # duplicate report, non-reclaimable claim) turns this step red.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7179_a2a_event_dispatch.py
       - name: "Knowledge sync pagination (pytest)"
         # Guard: mgmt knowledge sync pass pagination.
         run: |
@@ -1325,6 +1334,15 @@ jobs:
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
 
+      - name: "Skill package materialize / dispatch robustness regression (issue #7052)"
+        # 这些断言面（缺引用 references fail-closed 不留残留、__init__.py 不被当元数据
+        # 剔除、__obs_key__ 不落盘、实例级清理不误删并行临时目录、云沙箱物化同口径、
+        # GRAPE_CLI_BIN 名字/路径两形态解析、版本门告警与 chat 角色同门禁）在既有已注册
+        # 套件里没有等价覆盖，故单独注册本套件。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_7052_skill_package_robustness.py \
+                            tests/mgmt/test_skill_materialize.py
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1723,6 +1741,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_7492_session_tmpdir_anchor_probe.py
 
+      - name: "Session tmpdir space preflight regression (issue #7146)"
+        # Issue #7146：注入 TASK_TMPDIR 前按剩余空间/占用率阈值预检、逐档复检、候选全
+        # 不可用启动前 fail-fast、高占用结构化事件与 /metrics 累计量。lint.yml 是逐文件
+        # 白名单（无目录级兜底），未登记即零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7146_session_tmpdir_space_preflight.py \
+            tests/api/test_issue_7146_session_tmpdir_heartbeat_write.py
+
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
@@ -1789,6 +1815,20 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
                             tests/runtime/test_issue_700_healthy_oscillation.py
+      - name: "Hermes gateway disconnect attribution + redaction (issue #6741)"
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中。该 step 守护：
+        # 断连由现场 error.data.details 载荷识别（不靠 gateway* 键名或文案）、断连只做一次
+        # session/resume 查询且不重发 prompt、turn 完成态不宣称完成（resume_outcome 记
+        # undetermined）、该分类不进自动重派、短 id 掩码不泄整串、disconnect_reason 过
+        # redact_text——任一条被改坏都应在此变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6741_hermes_gateway_disconnect.py
+      - name: "Inline-copy constant parity gate (issue #6741)"
+        # 沙箱 wrapper 零 src 依赖，只能手抄 transient_retry.GATEWAY_PRIVATE_DATA_KEYS 与
+        # failure_info 的掩码常量；行为用例两侧各跑各的等价断言，单侧改值/改占位符/改清单
+        # 元素不会变红。本 step 解析三处模块级常量并断言全等，任一侧未同步即失败。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6741_constant_parity.py
       - name: "Usage model name unknown-sentinel regression (issue #6456)"
         # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中：
         # 登记 #6456 的回归套件，把写侧缺模型名归一 MODEL_UNKNOWN 哨兵、turn 幂等
@@ -1886,12 +1926,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6828_engine_scope_uid_type.py
 
-  # Issue #5177：`tests/runtime` 的既有失败按清单口径判定——`make lint` 不跑这批用例，
-  # CI 里只登记了零散文件。本 job 用 configs/runtime_quarantine_baseline.json 把基线已知
-  # 失败钉成清单：失败条目不在清单（新增）、清单条目已修复（滞留）都判红。
-  # 整支套件规模大（万级用例），故独立成 job、与 20 分钟的 lint job 分开计时；
-  # 清单未初始化（tests 为空）时脚本跳过新增/滞留判定、只采集，收集期错误仍判红；
-  # 落盘基线快照后转为严格判定。
+      - name: "Binding health edge-trigger suppression regression (issue #6683)"
+        # QA 复审 REQ-D15：本单新增的边沿触发/24h 静默/淘汰重建继承基线/恢复边沿/
+        # 跨副本轮换继承共享抑制状态用例此前只本地跑过。本 workflow 是显式文件清单、
+        # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 120

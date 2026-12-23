@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from typing import Any
 
-# ===== 收集器（install 前为 None，调用点全部 no-op）=====
 
 _DB_ERROR: Any = None
 _INSTALL_REGISTRY: Any = None
@@ -46,7 +45,7 @@ def install(registry: Any) -> None:
             ["policy"],
             registry=registry,
         )
-    except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
+    except ValueError:
         return
     _DB_ERROR = _new
     _INSTALL_REGISTRY = registry

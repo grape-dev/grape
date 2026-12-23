@@ -182,7 +182,7 @@ def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = 
     }
     try:
         _ident_err = _repo_key_identity_error(resolved_key)
-    except Exception as e:  # noqa: BLE001 - 结构判定不可用时不阻断既有观测
+    except Exception as e:
         log.debug(f"repo_archive_watch: identity check failed repo={resolved_key}: {e}")
         _ident_err = ""
     if _ident_err:

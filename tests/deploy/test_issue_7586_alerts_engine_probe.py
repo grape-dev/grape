@@ -51,5 +51,4 @@ def test_transient_alert_excludes_cli_missing():
 def test_reason_labels_share_code_truth():
     _metric, reasons = _metric_contract()
     assert "cli_missing" in reasons
-    # 终态与瞬时/环境桶互斥：cli_missing 不与容量/IO 桶混写
     assert reasons == {"cli_missing", "enospc", "edquot", "disk_io_error", "other"}

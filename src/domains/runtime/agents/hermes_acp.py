@@ -24,6 +24,12 @@ import select as _select_mod
 from typing import Generator, Protocol, Callable
 from src.kernel.config import log
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
+from src.domains.runtime.engine.transient_retry import (
+    GATEWAY_DATA_TEXT_KEYS, GATEWAY_DISCONNECTED,
+    data_without_private_keys as _data_without_private_keys,
+    is_gateway_disconnect as _is_gateway_disconnect,
+)
+from src.domains.runtime.vcs.redact import redact_text as _redact_text
 
 _bwrap_fail_notified = False
 
@@ -307,6 +313,9 @@ class HermesACPBackend:
         _text_buf = []
         _think_buf = []
         _BUF_MAX = 200
+        # Issue #6741：resume 查询期间的 session/update 不属于本轮输出（会话是被续接回去
+        # 的，回放若到达会串成本轮正文），直接丢弃；本模块不拿它当完成态证据。
+        probe = {"active": False}
 
         def _flush_text():
             if _text_buf:
@@ -324,6 +333,8 @@ class HermesACPBackend:
                     _enqueue("reasoning", line)
 
         def _on_message(msg_type: str, content):
+            if probe["active"]:
+                return
             if msg_type == "text":
                 _text_buf.append(content)
                 if "\n" in content or sum(len(s) for s in _text_buf) >= _BUF_MAX:
@@ -650,6 +661,16 @@ class HermesACPBackend:
                 log.warning(f"{label}hermes ACP prompt errors arrived without error stop: "
                             f"{_pending_prompt_errors[:2]}")
 
+            # Issue #6741：网关断连先按网关原文做一次 resume 查询（只查询、不重发
+            # prompt）。完成态不可判定，收尾仍按 exit -1 走失败归因，不把该任务当
+            # 已完成交付、也不当可重派事实外发。触发判定与恢复接线见
+            # _gateway_recovery_if_disconnect。
+            _gateway_frames = _gateway_recovery_if_disconnect(
+                client, new_session_id, cwd_arg, probe, prompt_result, error_events,
+                stop_reason, env=env, home=iso_home,
+                budget_left=_GLOBAL_TIMEOUT - (time.time() - _global_start),
+                label=label)
+
             # issue #727：PromptResponse result.usage 直报——治本路径，喂事件流
             # （("usage", {...})），由调用方（worker/主控）转给 UsageCollector.feed；
             # state.db 读取只做兜底（缺表降级见 usage_collect._hermes_rows）。
@@ -743,7 +764,6 @@ class HermesACPBackend:
                              f"{int(_TEXT_INCOMPLETE_TIMEOUT)}s 未检测到收尾记录"
                              "（actions/conclusion），按疑似提前结束收尾；"
                              "该任务的工作可能未完成，续做需带幂等约束（不要重做已完成部分）。")
-
             yield ("done", {
                 "exit_code": exit_code,
                 "text": full_text,
@@ -752,6 +772,9 @@ class HermesACPBackend:
                 "stderr": stderr_output,
                 "backend": "hermes",
                 "self_reported_error": stop_reason == "error",
+                # 归因只经结构化帧外发：脱敏 session_id 留在帧里，不占用 done 的
+                # session_id（那是可续跑的真实 ACP 会话 id，见 oc_session_id）。
+                "error_frames": _gateway_frames,
             })
 
         except Exception as e:
@@ -1091,7 +1114,9 @@ def _extract_prompt_error_detail(payload, limit: int = _PROMPT_ERROR_MAX_CHARS) 
         data = err.get("data")
         text = str(msg or err)
         if data and "data=" not in text:
-            text += f" (data={data})"
+            data = _data_without_private_keys(data)
+            if data:
+                text += f" (data={data})"
         return text[:limit]
     if isinstance(err, str) and err.strip():
         return err.strip()[:limit]
@@ -1140,6 +1165,298 @@ def _consume_pending_prompt_errors(client, label: str) -> list[str]:
                     f"skip pending error consumption")
         return []
     return list(consume() or [])
+
+
+# Issue #6741：网关断连（hermes gateway transport 中断）不是 turn 失败，是「turn 结果
+# 未知」。断连签名与分类名由 engine/transient_retry 单点维护（_is_gateway_disconnect /
+# GATEWAY_DISCONNECTED），本模块只消费，不再各写一份，避免判官分叉。
+#
+# 完成态不可判定：hermes 的 session/resume 只把会话续接回去（ACP 能力矩阵记录它不带
+# 历史回放），响应回 sessionId，回放里没有上一 turn 的正文或收尾记录，也没有
+# pending/prompts/running 之类字段报告该 turn 是否跑完。所以断连后按网关原文只做
+# 一次 resume 查询，把结果记成 resume_failed / undetermined 两类事实，不据此宣称
+# turn 已完成：说成已完成会让调用方按 exit 0 交付未完成的工作，而按可重派外发又会
+# 让同一份工作被重发（网关原文 do not resend the work）。
+# 完成态判定依据未定，恢复后不得凭空放宽：
+# <undecided: 需要 hermes/openGW 的 session/resume 真实响应样本（完成/中断各一份）
+# 作为夹具，并在文档能力矩阵登记该字段后，才允许引入 completed 判定>。
+
+GATEWAY_DISCONNECTED_ERROR_CODE = "GATEWAY_DISCONNECTED"
+#: resume 只查会话状态、不重发 work；响应不报告上一 turn 的完成态，故结果只有
+#: 「查询失败」与「不知道」两种如实记录。
+GATEWAY_RESUME_FAILED = "resume_failed"
+GATEWAY_RESUME_UNDETERMINED = "undetermined"
+
+
+def _prompt_result_is_gateway_disconnect(prompt_result) -> bool:
+    """结构化判据：直接看 ACP 的 JSON-RPC error 对象，而非只扫拍平后的文案。"""
+    err = prompt_result.get("error") if isinstance(prompt_result, dict) else None
+    if isinstance(err, dict):
+        return _is_gateway_disconnect(err.get("message") or err.get("code"),
+                                      err.get("data"))
+    if isinstance(err, str):
+        return _is_gateway_disconnect(err)
+    return False
+
+
+def _mask_session_id(session_id) -> str:
+    """session_id 落到 failure_info 前脱敏；掩码实现单点在 failure_info 写侧。"""
+    from src.domains.runtime.agents.failure_info import _mask_session_id as _mask
+    return _mask(session_id)
+
+
+def _mask_session_id_in_text(text, session_id) -> str:
+    """把自由文本里回显的原始会话 id 换成写侧掩码形态。
+
+    网关会在错误体里回显请求携带的 sessionId；文本只过 ``redact_text``（凭据/URL）
+    时原始 id 会随原因进 warning 日志与 failure_info，绕开 ``session_id`` 字段的掩码。
+    """
+    body = str(text or "")
+    raw = str(session_id or "").strip()
+    if not raw:
+        return body
+    masked = _mask_session_id(raw)
+    if masked == raw:
+        return body
+    return body.replace(raw, masked)
+
+
+def _gateway_profile_name(home: str) -> str:
+    parts = [p for p in str(home or "").replace("\\", "/").split("/") if p]
+    if "profiles" in parts:
+        idx = parts.index("profiles")
+        if idx + 1 < len(parts):
+            return parts[idx + 1]
+    return "default"
+
+
+def _gateway_name_for(transport=None, label: str = "", home: str = "") -> str:
+    """从网关控制文件解析 gateway 标识；读不到时按 HERMES_HOME 的 profile 命名。
+
+    gateway_state.json 由网关自身落盘（kind / hermes_home / pid），是控制面唯一稳定的
+    身份来源；远端/本地读取失败不阻断恢复路径，降级为 profile 名。
+    """
+    state = {}
+    if not home:
+        envs = getattr(transport, "_envs", None) if transport is not None else None
+        if isinstance(envs, dict):
+            home = str(envs.get("HERMES_HOME") or envs.get("hermes_home") or "")
+    sandbox = getattr(transport, "sandbox", None) if transport is not None else None
+    if home:
+        try:
+            if sandbox is not None:
+                reader = (getattr(sandbox, "read_file_bytes", None)
+                          or getattr(sandbox, "read_file", None))
+                raw = reader(home.rstrip("/") + "/gateway_state.json") if callable(reader) else ""
+            else:
+                path = os.path.join(home, "gateway_state.json")
+                if not os.path.isfile(path):
+                    raw = ""
+                else:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read()
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            if raw:
+                _parsed = json.loads(raw)
+                # 控制文件是合法 JSON 但可能非对象（``[]`` / ``"x"`` / ``null``）；
+                # 非字典按空字典降级，否则下面的 ``state.get`` 会抛 AttributeError
+                # 并从恢复路径冒出，连带丢掉断连归因帧与 resume 查询。
+                state = _parsed if isinstance(_parsed, dict) else {}
+        except Exception as e:
+            log.debug(f"{label}gateway state read failed: {e}")
+            state = {}
+    kind = str(state.get("kind") or "hermes-gateway").strip() or "hermes-gateway"
+    profile = _gateway_profile_name(state.get("hermes_home") or home)
+    return f"{kind}/{profile}"
+
+
+# failure_info 不可导入时的文本上限兜底；正常路径始终取 failure_info.MAX_MESSAGE。
+_GATEWAY_TEXT_LIMIT_FALLBACK = 800
+
+
+def _gateway_text_limit() -> int:
+    """归因文本上限：与 failure_info 的 MAX_MESSAGE 同源（env ``GRAPE_FAILURE_INFO_MAX_MESSAGE``）。
+
+    帧内的 message / disconnect_reason 最终由 failure_info 按同一上限落库，写侧另立
+    字面量会让运营调低上限时帧内不跟随。
+    """
+    try:
+        from src.domains.runtime.agents.failure_info import MAX_MESSAGE
+        return max(int(MAX_MESSAGE), 0)
+    except (ImportError, AttributeError) as e:  # 归因增强失败不得阻断收尾
+        log.debug(f"failure_info text limit unavailable, fallback to "
+                  f"{_GATEWAY_TEXT_LIMIT_FALLBACK}: {e}")
+        return _GATEWAY_TEXT_LIMIT_FALLBACK
+
+
+def _gateway_disconnect_detail(prompt_result, errors=None, limit=None) -> str:
+    """断连原因：优先取 ``error.data.details``（现场载荷的载体），其次同族散文键。
+
+    原文可能回显凭据/携带 token 的 URL，落 failure_info 前统一过 redact_text。
+    只取散文键、不整段 dump ``data``：``data`` 里其余键是网关私有补充（``gateway_session_id``
+    等原始 id），整段序列化会把 id 写进对外可见的原因，绕开 ``session_id`` 字段的掩码。
+    容器型 ``data``（数组/数字/布尔）同理只能整体序列化，一律不取，回落 ``error.message``。
+    """
+    payload = prompt_result if isinstance(prompt_result, dict) else {}
+    err = payload.get("error")
+    detail = ""
+    if isinstance(err, dict):
+        data = err.get("data")
+        if isinstance(data, dict):
+            for key in GATEWAY_DATA_TEXT_KEYS:
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail = val
+                    break
+        elif isinstance(data, str):
+            detail = data
+        if not detail:
+            detail = str(err.get("message") or "")
+    if not detail:
+        for item in (errors or []):
+            if _is_gateway_disconnect(item):
+                detail = str(item)
+                break
+    cap = _gateway_text_limit() if limit is None else limit
+    return _redact_text(str(detail or "").strip())[:cap]
+
+
+def _resume_probe_timeout_for(env: dict | None = None, budget_left=None) -> float:
+    """resume 查询的等待上限：``HERMES_RESUME_PROBE_TIMEOUT`` 可配，缺省由
+    ``HERMES_INIT_TIMEOUT`` 派生（同一超时口径，调高 init 超时探测随之延长）。
+
+    探测落在失败收尾路径上，外层看门狗仍在计时；传入任务剩余预算时取二者较小值，
+    不让探测吃掉已耗尽的执行窗口。
+    """
+    _src = (env or {}).get("HERMES_RESUME_PROBE_TIMEOUT") or \
+        os.environ.get("HERMES_RESUME_PROBE_TIMEOUT")
+    try:
+        _v = max(float(_src), 1.0) if _src not in (None, "") else _init_timeout_for(env)
+    except Exception:
+        _v = _init_timeout_for(env)
+    if budget_left is not None:
+        try:
+            _v = min(_v, max(float(budget_left), 1.0))
+        except Exception:
+            pass
+    return _v
+
+
+def _resume_gateway_turn(client, session_id: str, cwd: str, probe: dict,
+                         timeout: float) -> dict:
+    """按网关原文查询断连 turn 的后续状态；只查询，绝不重发 session/prompt。
+
+    返回 ``{outcome, reason}``：请求失败 → ``resume_failed``；拿到响应 →
+    ``undetermined``（响应不携带上一 turn 的完成态，见本文件「完成态不可判定」说明）。
+    查询期间 ``probe["active"]`` 为真，读消息线程丢弃到达的 session/update。
+    """
+    out = {"outcome": GATEWAY_RESUME_UNDETERMINED, "reason": ""}
+    sid = str(session_id or "").strip()
+    if not sid:
+        out["reason"] = "no session id to resume"
+        return out
+    probe["active"] = True
+    try:
+        _result, err = client.request("session/resume", {
+            "cwd": cwd or ".", "sessionId": sid, "mcpServers": [],
+        }, timeout=timeout)
+    except Exception as e:
+        err = str(e)
+    finally:
+        probe["active"] = False
+    if err:
+        out["outcome"] = GATEWAY_RESUME_FAILED
+        # 先按会话 id 掩码再 redact_text：原因会进 warning 日志，也被调用方当 _why 拼进
+        # 告警，原始 id 经这条并列通道外发即等于绕开 session_id 字段的掩码。
+        out["reason"] = _redact_text(
+            _mask_session_id_in_text(str(err), sid))[:_PROMPT_ERROR_MAX_CHARS]
+    return out
+
+
+def _gateway_disconnect_outcome(client, session_id: str, cwd: str, probe: dict,
+                                prompt_result, error_events, gateway_name: str,
+                                probe_timeout: float, label: str = "") -> tuple[list, dict]:
+    """断连签名命中后的统一收尾：一次 resume 查询 + 结构化归因帧。
+
+    返回 ``(frames, meta)``：meta 携带 gateway_name / 断连原因 / 脱敏 session_id /
+    resume_outcome，frames 供 failure_info 归因（而不是让下游按文案重判分类）。
+    本模块不产出「turn 已完成」的结论，故每次断连都留下归因帧。
+    """
+    error_text = next((str(e) for e in error_events if _is_gateway_disconnect(e)), "")
+    detail = _gateway_disconnect_detail(prompt_result, error_events) or _redact_text(error_text)
+    outcome = _resume_gateway_turn(client, session_id, cwd, probe, probe_timeout)
+    _outcome = outcome.get("outcome") or GATEWAY_RESUME_UNDETERMINED
+    meta = {
+        "gateway_name": gateway_name,
+        "disconnect_reason": detail,
+        "session_id": _mask_session_id(session_id),
+        "resume_outcome": _outcome,
+    }
+    # 分类只经 error_class 外发：error_kind 是引擎行为码契约键，failure_info 的
+    # _structured_frame_fields 据此选 finish_reason 与 backend_failover 的重试与后端
+    # 切换，分类名写进去会让这两处把失败分类当引擎码判。不写 retriable——能否重派
+    # 由 classification 单点判，帧里声明可重派会把「可能已完成」的任务外发成可重派事实。
+    frame = {
+        "error_code": GATEWAY_DISCONNECTED_ERROR_CODE,
+        "error_class": GATEWAY_DISCONNECTED,
+        "message": _redact_text(error_text or detail)[:_gateway_text_limit()],
+        "gateway_name": meta["gateway_name"],
+        "disconnect_reason": detail,
+        "session_id": meta["session_id"],
+        "resume_outcome": _outcome,
+    }
+    _why = outcome.get("reason") or ""
+    log.warning(f"{label}hermes ACP gateway disconnect: turn outcome unknown "
+                f"(resume={_outcome}{', ' + _why if _why else ''}), "
+                f"session={meta['session_id']}")
+    return [frame], meta
+
+
+def _gateway_disconnect_recovery(client, session_id: str, cwd: str, probe: dict,
+                                 prompt_result, error_events, *, env=None,
+                                 home: str = "", transport=None, budget_left=None,
+                                 label: str = "") -> tuple[list, dict]:
+    """两条执行路径共用的断连收尾接线：gateway 名与 probe 超时同源派生。
+
+    本地路径传 ``home``（子进程的 HERMES_HOME），云沙箱路径传 ``transport``；两者都从
+    同一份 ``env``（缺省回落到 transport 的 ``_envs``）取超时配置，避免两处各认一套
+    来源后行为分叉。断连后只做一次 resume 查询，不重发 session/prompt。
+    """
+    envs = dict(env) if isinstance(env, dict) else {}
+    if not home:
+        home = str(envs.get("HERMES_HOME") or envs.get("hermes_home") or "")
+    if not home and transport is not None:
+        tenvs = getattr(transport, "_envs", None)
+        if isinstance(tenvs, dict):
+            envs = {**tenvs, **envs}
+            home = str(tenvs.get("HERMES_HOME") or tenvs.get("hermes_home") or "")
+    return _gateway_disconnect_outcome(
+        client, session_id, cwd, probe, prompt_result, error_events,
+        _gateway_name_for(transport, label=label, home=home),
+        _resume_probe_timeout_for(envs, budget_left),
+        label)
+
+
+def _gateway_recovery_if_disconnect(client, session_id: str, cwd: str, probe: dict,
+                                    prompt_result, error_events, stop_reason: str, *,
+                                    env=None, home: str = "", transport=None,
+                                    budget_left=None, label: str = "") -> list[dict]:
+    """断连触发判定 + recovery 调用收口为单一入口，两条执行路径只调用这里。
+
+    仅当 ``stopReason=error`` 且 ``error_events`` 或 ``prompt_result`` 带断连签名时
+    才做一次 resume 查询并产出归因帧；否则返回空列表。触发条件集中于此，改条件或
+    新增路径不必再同步两处。
+    """
+    if stop_reason != "error":
+        return []
+    if not (any(_is_gateway_disconnect(e) for e in error_events)
+            or _prompt_result_is_gateway_disconnect(prompt_result)):
+        return []
+    frames, _ = _gateway_disconnect_recovery(
+        client, session_id, cwd, probe, prompt_result, error_events,
+        env=env, home=home, transport=transport, budget_left=budget_left, label=label)
+    return frames
 
 
 def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "",
@@ -1683,8 +2000,14 @@ def _run_acp_session(
             if line.strip():
                 _enqueue("reasoning", line)
 
+    # Issue #6741：resume 查询期间的 session/update 不属于本轮输出（会话是被续接回去
+    # 的，回放若到达会串成 collected_text 重复交付），直接丢弃。
+    probe = {"active": False}
+
     def _on_message_internal(msg_type: str, content, message_id: str | None = None):
         nonlocal _text_mid, _think_mid
+        if probe["active"]:
+            return
         if msg_type == "text":
             if message_id is not None and message_id != _text_mid:
                 _flush_text()
@@ -1932,6 +2255,16 @@ def _run_acp_session(
             log.warning(f"{label}hermes ACP prompt errors arrived without error stop: "
                         f"{_pending_prompt_errors[:2]}")
 
+        # Issue #6741：网关断连先按网关原文做一次 resume 查询（只查询、不重发
+        # prompt）。完成态不可判定，收尾仍按 exit -1 走失败归因，不把该任务当已完成
+        # 交付、也不当可重派事实外发。触发判定与恢复接线见
+        # _gateway_recovery_if_disconnect。
+        _gateway_frames = _gateway_recovery_if_disconnect(
+            client, new_session_id, cwd_arg, probe, prompt_result, error_events,
+            stop_reason, transport=transport,
+            budget_left=_GLOBAL_TIMEOUT - (time.time() - _global_start),
+            label=label)
+
         # issue #727 / PR !2367 E2E：PromptResponse result.usage 直报——云沙箱路径
         # （_run_acp_session）此前漏移植此段（只加在了类方法 stream_execute），且云侧
         # state.db 设计上不导出（WAL）→ 直报是唯一通道 → 0 落账。与类方法版同口径：
@@ -1969,6 +2302,9 @@ def _run_acp_session(
             "oc_session_id": new_session_id,
             "errors": error_events,
             "self_reported_error": stop_reason == "error",
+            # 归因只经结构化帧外发：脱敏 session_id 留在帧里，不占用 done 的
+            # session_id（那是可续跑的真实 ACP 会话 id，见 oc_session_id）。
+            "error_frames": _gateway_frames,
         })
 
     except Exception as e:

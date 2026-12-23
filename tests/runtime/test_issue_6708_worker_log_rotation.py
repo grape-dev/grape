@@ -20,8 +20,8 @@ class TestCopytruncate:
         log = tmp_path / "worker.log"
         _write(log, "x" * 400)
         assert r.rotate_copytruncate(str(log), max_bytes=100, backup_count=2) is True
-        assert os.path.getsize(log) == 0                      # 原地截断，写者继续追加
-        assert os.path.getsize(str(log) + ".1") == 400        # 内容先落到 .1
+        assert os.path.getsize(log) == 0
+        assert os.path.getsize(str(log) + ".1") == 400
 
     def test_below_threshold_untouched(self, tmp_path):
         log = tmp_path / "worker.log"
@@ -35,7 +35,7 @@ class TestCopytruncate:
             _write(log, "y" * 400)
             r.rotate_copytruncate(str(log), max_bytes=100, backup_count=2)
         backups = [n for n in os.listdir(tmp_path) if n.startswith("worker.log.")]
-        assert len(backups) <= 2                              # 只保留 backupCount 份
+        assert len(backups) <= 2
         assert os.path.getsize(str(log) + ".1") == 400
 
 
@@ -54,7 +54,7 @@ class TestDailySizeHandler:
         handler.close()
         backups = [n for n in os.listdir(tmp_path) if self._BACKUP_RE.match(n)]
         assert backups, "大小滚动必须产生带日期时间的备份"
-        assert os.path.getsize(log) < 200                      # 当前文件回到阈值下
+        assert os.path.getsize(log) < 200
 
     def test_same_day_multiple_rollovers_keep_unique_backups(self, tmp_path):
         log = tmp_path / "devops-bot.log"
@@ -68,8 +68,8 @@ class TestDailySizeHandler:
                 logger.info("r%d-%02d-%s", round_, i, "w" * 30)
         handler.close()
         backups = [n for n in os.listdir(tmp_path) if self._BACKUP_RE.match(n)]
-        assert len(backups) <= 2                               # backupCount 限总量
-        assert len(set(backups)) == len(backups)               # 同日多次滚动不重名
+        assert len(backups) <= 2
+        assert len(set(backups)) == len(backups)
 
     def test_below_threshold_no_backup(self, tmp_path):
         log = tmp_path / "devops-bot.log"
@@ -81,4 +81,4 @@ class TestDailySizeHandler:
         logger.info("one line")
         handler.close()
         backups = [n for n in os.listdir(tmp_path) if self._BACKUP_RE.match(n)]
-        assert not backups                                      # 未超限不滚动
+        assert not backups

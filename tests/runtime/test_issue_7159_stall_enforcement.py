@@ -21,9 +21,9 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 
-from src.domains.runtime.engine import liveness as lv  # noqa: E402
-from src.domains.runtime.engine import scheduler  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.engine import liveness as lv
+from src.domains.runtime.engine import scheduler
+from src.kernel.session_manager import db, db_lock
 
 _RK = "gitcode:issue7159/stall-enforcement"
 _RT = 71591
@@ -155,7 +155,6 @@ def _sweep(now):
     return scheduler._sweep_no_progress_tasks(now_epoch=float(now))
 
 
-# ── 判据：时间下限，不是巡查次数 ───────────────────────────────────────
 
 def test_enforcement_is_time_bound_not_stall_count():
     """QA 实测的回归点：阈值 600、有效进展已冻结 720s 的判据不得到期——下限是 1800s。"""
@@ -211,7 +210,6 @@ def test_tool_in_flight_is_not_due_even_beyond_its_progress_window():
     assert r["due"] is False
 
 
-# ── 任务侧：下限之前不打扰，下限之后重派 ──────────────────────────────
 
 def test_long_build_heartbeat_alive_not_reclaimed_before_enforce_max(monkeypatch):
     """15 分钟长构建（心跳存活、零有效进展）在时间下限前必须保持 running。
@@ -223,9 +221,8 @@ def test_long_build_heartbeat_alive_not_reclaimed_before_enforce_max(monkeypatch
     tid, seq = "t_i7159_long_build", _SEQ + 1
     _seed_runtime(last_seen_at=t0)
     _seed_task(tid, seq, started_at=t0 - 1100)
-    _append_msg(tid, "tool_use", t0 - 900, tool="Bash")   # 长命令在飞，此后无任何产出
+    _append_msg(tid, "tool_use", t0 - 900, tool="Bash")
 
-    # 有效进展 900s→1790s：阈值早已越过，下限未到 → 一轮都不执法
     for delta in (0, 360, 890):
         _append_msg(tid, "heartbeat", t0 + delta - 5)
         assert _sweep(t0 + delta) == 0
@@ -233,7 +230,6 @@ def test_long_build_heartbeat_alive_not_reclaimed_before_enforce_max(monkeypatch
     assert "NO_PROGRESS_REQUEUE" not in _codes(_task_row(tid)[2])
     assert "NO_PROGRESS_FAILED" not in _codes(_task_row(tid)[2])
 
-    # 越过下限 1800s：确认轮次先行，下一轮才真正回炉
     _append_msg(tid, "heartbeat", t0 + 910 - 5)
     assert _sweep(t0 + 910) == 0
     row = _task_row(tid)
@@ -256,19 +252,19 @@ def test_heartbeat_alive_zero_progress_requeued_at_enforce_max(monkeypatch):
     _append_msg(tid, "tool_use", t0 - 1900, tool="Bash")
     _append_msg(tid, "heartbeat", t0 - 5)
 
-    assert _sweep(t0) == 0                       # 确认轮次（diagnostic only）
+    assert _sweep(t0) == 0
     _append_msg(tid, "heartbeat", t0 + 60 - 5)
     assert _sweep(t0 + 60) == 1
 
     row = _task_row(tid)
     assert row[0] == "queued"
-    assert row[1] is None                        # 旧执行代次被 superseded
-    assert row[3] == "pool-codearts-a"           # 引擎绑定不丢
+    assert row[1] is None
+    assert row[3] == "pool-codearts-a"
     assert row[4] == "codearts"
     diag = _diag(row[2], "NO_PROGRESS_REQUEUE")
     assert diag is not None
     assert diag.get("enforce_trigger") == lv.ENFORCE_TRIGGER_MAX_SECONDS
-    assert diag.get("heartbeat_alive") is True   # 回收依据是「心跳在、进展没了」
+    assert diag.get("heartbeat_alive") is True
     assert diag.get("task_heartbeat_age") is not None
     assert _event_status(seq) == "pending"
 
@@ -296,7 +292,7 @@ def test_requeue_is_cas_idempotent(monkeypatch):
         tid, old_started, {"error_code": "NO_PROGRESS_REQUEUE"}) is False
     second = _task_row(tid)
     assert second[0] == "queued"
-    assert second[5] == first[5]                 # attempts 未被重复累加
+    assert second[5] == first[5]
 
 
 def test_finalize_after_requeue_budget_exhausted(monkeypatch):
@@ -330,7 +326,7 @@ def test_heartbeat_stale_window_does_not_lower_enforce_floor(monkeypatch):
     tid, seq = "t_i7159_floor_cfg", _SEQ + 6
     _seed_runtime(last_seen_at=t0)
     _seed_task(tid, seq, started_at=t0 - 4000)
-    _append_msg(tid, "text", t0 - 2000)          # 有效进展冻结 2000s
+    _append_msg(tid, "text", t0 - 2000)
     _append_msg(tid, "heartbeat", t0 - 5)
 
     assert _sweep(t0) == 0
@@ -402,7 +398,6 @@ def test_enforcement_is_engine_agnostic(monkeypatch, engine):
         lv.ENFORCE_TRIGGER_MAX_SECONDS
 
 
-# ── 事件侧：同一判据 ──────────────────────────────────────────────────
 
 def _seed_pending_task(tid, seq, started_at, msgs):
     with db_lock:

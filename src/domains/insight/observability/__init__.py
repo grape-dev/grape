@@ -139,8 +139,6 @@ from src.kernel.issue_entry_metrics import install as _install_issue_entry_metri
 # status_code,operation}）。个人仓/跨组织仓 403 24h 4,561 条、窗口内 0 成功，此前只有
 # 窗口去重日志，无法按仓/状态/操作聚合；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.issue_read_caller_metrics import install as _install_issue_read_caller_metrics
-# Issue #7549：PR 详情/评论读路径资源级失败指标（grape_pr_read_fail_total{repo_key,
-# pr_number,operation,status_code}），按实际上游 /pulls/ 404 请求计数供告警复算。
 from src.kernel.pr_read_metrics import install as _install_pr_read_metrics
 # Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
 # grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
@@ -177,13 +175,12 @@ from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metri
 # Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
 # 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
+from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
-# Issue #6795：scene_skill_scope 查询异常计数（grape_scene_skill_scope_db_error_total{policy}）。
-# db_lock 超时期间该状态此前约 167 条/小时只能 grep 日志，派发批量 fail-closed 无指标可循。
 from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
 
 _install_gsb_metrics(registry)
@@ -203,6 +200,7 @@ _install_beta_apply_metrics(registry)
 _install_runs_dedupe_metrics(registry)
 # Issue #7100 R3：IM 去重批量落库结果。
 _install_im_seen_metrics(registry)
+_install_im_dedup_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
@@ -231,6 +229,12 @@ _install_handoff_metrics(registry)
 from src.kernel.policy_metrics import install as _install_policy_metrics
 
 _install_policy_metrics(registry)
+# Issue #7178：A2A 同轮复用 / 取代计数（grape_a2a_dedup_hit_total{path} /
+# grape_a2a_superseded_total{reason}）。此前这两条路径只有 log.info，无法观测
+# 去重是否真的在收敛并列 running。收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
+
+_install_a2a_round_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。
@@ -315,9 +319,6 @@ from src.domains.insight.observability.process_memory import (
 
 _install_process_memory(registry)
 
-# 追踪回填的锁耗时（op=timeline|stamp_batch|manual_stamp）与回填行数
-# （trigger=startup|background|manual, outcome=ok|failed）；deploy/alerts.yml 的
-# GrapeObsTraceLockHoldHigh 以此为源。
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
 _install_trace_metrics(registry)
@@ -381,7 +382,6 @@ _install_claim_disk_metrics(registry)
 
 # Issue #6090：codearts data-dir-overridden 计数器（未安装前 record 是 no-op）。
 _install_codearts_metrics(registry)
-# Issue #6795：scene_skill_scope db_error 计数（deny/allow 生效策略），未安装前 no-op。
 _install_scene_skill_scope_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
@@ -1104,11 +1104,6 @@ RUNTIME_TAGS_PROBE_FAILURES = Counter(
 )
 
 
-# Issue #7586：引擎后端探活失败计数（服务端 observe_capability 归因出口）。
-# reason 与 classify_probe_failure_reason 同源：cli_missing 为终态（CLI 永久缺失），
-# 其余（enospc/edquot/disk_io_error/other）为瞬时/环境类——面板与告警按该标签分列，
-# 终态不计入抖动率。host 取 agent_runtimes.host_name（缺 CLI 的 worker 所在机器），
-# 读不到时才回退观测服务端 hostname。
 ENGINE_PROBE_FAILURES_METRIC = "grape_engine_probe_failure_total"
 
 ENGINE_PROBE_REASONS = ("cli_missing", "enospc", "edquot", "disk_io_error", "other")
@@ -1143,9 +1138,6 @@ def _metric_host() -> str:
         return "unknown"
 
 
-# Issue #7586：远端 installed=0 的认领拒绝（shadow）计数。判定由 runtime.health.engine_health_ok
-# 单点给出，此处只承接指标出口：拒绝路径此前只有进程内计数器，/metrics 上看不到，
-# 上线观察期无法判断远端 installed 判定是否误伤正常引擎。
 ENGINE_INSTALL_DENIED_METRIC = "grape_engine_install_denied_total"
 
 ENGINE_INSTALL_DENIED = Counter(

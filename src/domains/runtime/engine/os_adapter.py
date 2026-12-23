@@ -288,7 +288,6 @@ def _dedupe_paths(paths) -> list[str]:
     return out
 
 
-# `npm prefix -g` 的子进程结果（prefix 在进程生命周期内不变，问一次即可）
 _NPM_PREFIX_CACHE: dict = {}
 
 
@@ -308,7 +307,7 @@ def _npm_global_bin_dirs() -> list[str]:
             try:
                 r = _sp.run(["npm", "prefix", "-g"], capture_output=True, text=True, timeout=5)
                 prefix = (r.stdout or "").strip() if r.returncode == 0 else ""
-            except Exception:  # noqa: BLE001 - npm 不可用时只是少一个候选位
+            except Exception:
                 prefix = ""
             _NPM_PREFIX_CACHE["prefix"] = prefix
     return [os.path.join(prefix, "bin")] if prefix else []

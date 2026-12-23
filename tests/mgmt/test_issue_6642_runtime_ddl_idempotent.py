@@ -54,5 +54,5 @@ def test_concurrent_duplicate_column_is_success(caplog):
     conn = _FakeConn(())
     with caplog.at_level(logging.WARNING):
         _ensure_managed_repo_diagnostic_columns(conn)
-    assert conn.alters  # 确实尝试过补列
+    assert conn.alters
     assert "managed_repos 补充诊断列失败" not in caplog.text

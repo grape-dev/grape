@@ -61,11 +61,15 @@ def test_dispatch_string_zero_behaves_like_int_zero(monkeypatch):
     monkeypatch.setattr(
         "src.api.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
-    # 非建 PR 卡（qa）即便 pr_number="0" 也保持 skipped，不写 base 快照。
+    # 非建 PR 卡（qa）pr_number="0"：不解析 base，Issue #7177 起显式标 not_applicable。
     payload = {"issue_number": "6771", "context": "QA 审查", "pr_number": "0"}
     evt = {"payload": payload, "issue_id": "#6771"}
-    assert apply_a2a_sha_authority(RK, 0, "qa", evt, payload) == {}
-    assert "target_base_sha_unresolved" not in payload
+    fields = apply_a2a_sha_authority(RK, 0, "qa", evt, payload)
+    assert fields["target_base_sha_not_applicable"] is True
+    assert fields["target_base_sha_source"] == "not_applicable"
+    assert fields["target_base_sha_unresolved"] is False
+    assert payload["target_base_sha_unresolved"] is False
+    assert "GRAPE_TARGET_BASE_SHA" not in evt.get("_env_extra", {})
 
 
 # ---------------------------------------------------------------- endpoint

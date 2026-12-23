@@ -485,6 +485,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
     _has_st = "scene_type" in _cols
     _has_pr_sub = "pr_subscription_enabled" in _cols
     _has_linked_repos = "linked_repos" in _cols
+    _has_ao = "advanced_options" in _cols
     _extra = ", display_name" if _has_dn else ""
     if _has_st:
         _extra += ", scene_type"
@@ -492,6 +493,8 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
         _extra += ", pr_subscription_enabled"
     if _has_linked_repos:
         _extra += ", linked_repos"
+    if _has_ao:
+        _extra += ", advanced_options"
     db, lock = _db()
     with lock:
         c = db.cursor()
@@ -510,6 +513,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                 _scene_type = "standard"
                 _pr_sub = 0
                 _linked_repos = []
+                _advanced_options: dict = {}
                 _col_idx = 5  # after onboarding (index 4)
                 if _has_dn:
                     _col_idx += 1  # display_name at index 5
@@ -524,6 +528,13 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                         _linked_repos = json.loads(row[_col_idx] or "[]") if row[_col_idx] else []
                     except Exception:
                         _linked_repos = []
+                    _col_idx += 1
+                if _has_ao and len(row) > _col_idx:
+                    try:
+                        _ao = json.loads(row[_col_idx] or "{}") if row[_col_idx] else {}
+                        _advanced_options = _ao if isinstance(_ao, dict) else {}
+                    except Exception:
+                        _advanced_options = {}
                 return {
                     "scene_id": row[0], "name": row[1], "description": row[2],
                     "display_name": (row[5] if _has_dn and len(row) > 5 else "") or row[1],
@@ -531,6 +542,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                     "scene_type": _scene_type,
                     "pr_subscription_enabled": _pr_sub,
                     "linked_repos": _linked_repos,
+                    "advanced_options": _advanced_options,
                 }
         except Exception as e:
             log.warning(f"_query_scene_by_id failed: {e}")
@@ -753,6 +765,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                 "nodes": file_scene.get("nodes", []),
                 "onboarding": file_scene.get("onboarding", "repo-onboarding"),
                 "scene_type": file_scene.get("scene_type", "standard"),
+                "advanced_options": file_scene.get("advanced_options") or {},
                 "scene_id": fallback_source.get("scene_id") or scene_id,
                 "fallback": fallback,
                 "fallback_source": fallback_source,
@@ -773,6 +786,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
         "nodes": scene.get("nodes") or [],
         "onboarding": scene.get("onboarding", "repo-onboarding"),
         "scene_type": scene.get("scene_type", "standard"),
+        "advanced_options": scene.get("advanced_options") or {},
         "scene_id": scene.get("scene_id") or scene_id,
         "fallback": fallback,
         "fallback_source": fallback_source,
@@ -1458,7 +1472,7 @@ def _warn_scene_work_branch_missing(scene_id: str, repo_key: str, nodes: list) -
                 f"work_branch in advanced_options (repo={repo_key}); Issue-domain "
                 f"tasks will record work_branch_source=repo_default — configure a "
                 f"baseline to keep #6419 invariant")
-    except Exception as exc:  # noqa: BLE001 - 注册期校验失败只降级，不阻断保存
+    except Exception as exc:
         log.debug(f"scene registration work_branch check skipped: {exc}")
 
 

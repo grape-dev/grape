@@ -10,9 +10,7 @@
 """
 from __future__ import annotations
 
-#: 退避基数（秒）：第 n 次失败后等待 base × 2^(n-1)。
 DEFAULT_BACKOFF_BASE_SECONDS = 60
-#: 退避封顶（秒）：长时间连败不得把下一次尝试推到无穷远。
 DEFAULT_BACKOFF_CAP_SECONDS = 1800
 
 

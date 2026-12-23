@@ -169,7 +169,6 @@ _RUNTIME_COLS = (
     "credential_uid",
     # Issue #5326：引擎级「是否参与广播」开关（1=参与，默认开）。补在队尾，既有下标不位移。
     "broadcast_enabled",
-    # Issue #7586：列表派生 install_state 的缺失原因（engine_health_ok 拒绝同源）。
     "backend_reason",
 )
 
@@ -752,6 +751,26 @@ def latest_task_for_event(event_seq: int) -> tuple | None:
                   "ORDER BY created_at DESC LIMIT 1", (event_seq,))
         row = c.fetchone()
         return tuple(row) if row else None
+
+
+def latest_task_id_for_event(event_seq) -> str:
+    """事件最近一条任务的 task id（跨域只读口，供互斥提示用）；无则空串。"""
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        return ""
+    if _seq <= 0:
+        return ""
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? "
+                "ORDER BY created_at DESC LIMIT 1", (_seq,))
+            row = c.fetchone()
+        return str(row[0] or "") if row else ""
+    except Exception as e:  # noqa: BLE001 - 提示读取失败不阻断互斥判定
+        log.warning(f"latest_task_id_for_event failed seq={_seq}: {e}")
+        return ""
 
 
 def task_brief(task_id: int) -> tuple | None:
@@ -3869,6 +3888,18 @@ _ANY_QUERIES: dict[str, str] = {
     'message_user_deleted': (
         "SELECT deleted FROM chat_messages WHERE task_id=? AND role='user' "
         "ORDER BY id DESC LIMIT 1"),
+    # Issue #7346：停止生成与撤回解耦——撤回靠 deleted，停止靠 generate_status=4
+    # （4=中断/已停止）。归属主控轮询与 agent 收尾都读这一份共享标记，跨主控可见。
+    # 两个标记同一行，合并读取避免流式循环每事件两次查库。
+    'message_user_state': (
+        "SELECT deleted, generate_status FROM chat_messages WHERE task_id=? AND role='user' "
+        "ORDER BY id DESC LIMIT 1"),
+    'message_user_stop_by_task': (
+        "UPDATE chat_messages SET generate_status=4 "
+        "WHERE task_id=? AND role='user' AND deleted=0 AND generate_status=1 "
+        "AND NOT EXISTS (SELECT 1 FROM (SELECT task_id, role, generate_status FROM chat_messages) m "
+        "WHERE m.task_id=? AND m.role IN ('agent','assistant') "
+        "AND m.generate_status IN (2,3))"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
@@ -3942,9 +3973,6 @@ _ANY_QUERIES: dict[str, str] = {
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
-    # 同 provider 他仓同号 Issue 的归属反查（A2A 跨仓访问守卫）。前缀相等用 substr，
-    # 不用 LIKE：provider 允许下划线，而 `_` 是 LIKE 的单字符通配 → `LIKE 'a_b:%'`
-    # 会误命中 `aXb:...`。issue 表归本域，跨域调用方只能经此读口，不得直连本域库。
     'issue_other_repo_by_number': (
         'SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? '
         'AND substr(repo_key, 1, ?) = ? LIMIT 1'),
@@ -4615,11 +4643,13 @@ _ANY_QUERIES: dict[str, str] = {
     # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
     # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
     # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
-    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 5 列
-    # 不变（调用方按下标解包），新列追加在末尾。
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 6 列
+    # 不变（调用方按下标解包），新增会话临时根列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
-        " tmp_janitor_removed_bytes_total, last_seen_at"
+        " tmp_janitor_removed_bytes_total, last_seen_at,"
+        " session_tmpdir_space_fallback_total, session_tmpdir_high_usage_total,"
+        " session_tmpdir_unavailable_total"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     # ── 节点 codearts per-task 目录残留（insight/observability/codearts_tasks.py；Issue #5370）──
     # worker 最小依赖不含 prometheus_client且无 /metrics 端点 → 心跳落库是唯一通路；
@@ -5936,6 +5966,35 @@ def merge_meta_json_any(key: str, patch: dict, base: dict | None = None,
     return merged
 
 
+def mutate_meta_json_any(key: str, mutator) -> dict:
+    """读-改-写 meta 里的 JSON 对象（任意拓扑，**同一事务**）。
+
+    `mutator` 收到当前 JSON 对象（缺失/脏值降级为 `{}`），返回要落库的新对象。
+    与 `merge_meta_json_any` 的区别是调用方可以按业务条件修改嵌套结构，而不是
+    只做一层浅覆盖；读写在同一事务里，供跨进程状态机（如告警抑制基线）使用。
+    """
+    with _any_tx() as c:
+        c.execute(_any_sql("meta_value"), (key,))
+        row = c.fetchone()
+        raw = (row[0] or "") if row else ""
+        loaded = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001 - 存量脏值按「无存量」处理
+                log.debug(f"meta json parse failed: {key}: {exc}")
+                parsed = None
+            if isinstance(parsed, dict):
+                loaded = parsed
+        result = mutator(loaded)
+        if not isinstance(result, dict):
+            result = {}
+        payload = json.dumps(result, ensure_ascii=False)
+        c.execute(_any_sql("meta_insert_absent"), (key, payload))
+        c.execute(_any_sql("meta_upsert_update"), (payload, key))
+    return result
+
+
 _FEATURED_SKILL_COLS = ("id", "skill_name", "display_name", "description", "agent_type",
                         "is_featured", "like_count", "category_id",
                         "cat_l1_id", "cat_l2_id", "tags", "summary")
@@ -6943,6 +7002,17 @@ def clone_url(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举 clone 指令（完整 URL，平台卡派生；供 prompt/takeover 共用）。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。
+    """
+    from src.domains.runtime.vcs.clone_endpoint import bootstrap_clone_command as _impl
+
+    return _impl(repo_key, depth=depth, dest=dest, url=url)
+
+
 def username_for_token(provider: str, token: str, repo_key: str = "") -> tuple:
     """令牌所属账号名（basic_password 平台用；返回 (username, source)）。"""
     from src.domains.runtime.vcs.clone_identity import username_for_token as _impl
@@ -6962,6 +7032,13 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
 
     return _impl(repo_key, base_url)
+
+
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """clone 实际地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    from src.domains.runtime.vcs.clone_endpoint import resolve_clone_url as _impl
+
+    return _impl(repo_key, proxy_base)
 
 
 def clone_auth_header(repo_key: str, token: str) -> str:
@@ -9736,8 +9813,6 @@ def failed_event_gap_samples_any(repo_keys, legacy_prefix: str = "[legacy]",
     return rows
 
 
-# ── Issue #6727：错误族 PR 滞留巡检的生命周期行（insight/observability/pr_family）──
-# events 归 runtime 域；巡检在 insight 侧，取数统一走本原语，不在 insight 留 SQL。
 _PR_LIFECYCLE_KEY_CHUNK = 400
 
 

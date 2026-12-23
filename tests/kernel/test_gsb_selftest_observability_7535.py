@@ -44,7 +44,7 @@ def test_selftest_records_metric_and_consecutive_rounds(monkeypatch):
 
     assert selftest.run_selftest_once()["insight"] == "RuntimeError"
     text = generate_latest(reg).decode()
-    assert 'gsb_selftest_failing{service="insight"} 0.0' in text   # 一轮失败还不够判定
+    assert 'gsb_selftest_failing{service="insight"} 0.0' in text
 
     selftest.run_selftest_once()
 
@@ -72,7 +72,7 @@ def test_health_exposes_gsb_selftest(monkeypatch):
     server_common.attach_health(app, service_name="insight-server")
     body = TestClient(app).get("/health", headers={"x-real-ip": "127.0.0.1"}).json()
 
-    assert body["status"] == "ok"                     # 自检失败不改 liveness
+    assert body["status"] == "ok"
     assert body["gsb_selftest"]["insight"]["consecutive_failures"] == 1
 
 
@@ -81,6 +81,5 @@ def test_alert_rule_fires_on_two_consecutive_selftest_rounds():
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     rules = [r for g in doc["groups"] for r in g["rules"] if r.get("alert") == "GrapeGsbSelftestFailing"]
     assert len(rules) == 1
-    # 规则读进程判定后的 gsb_selftest_failing，轮次阈值只在自检模块定义一次
     assert rules[0]["expr"].strip() == "gsb_selftest_failing == 1"
     assert rules[0]["labels"]["severity"] == "warning"

@@ -223,6 +223,40 @@ class TestIssuesAwaitingInput:
         assert _before == "completed"
 
 
+class TestQuestionsFieldAcceptsStringOrArray:
+    """Issue #7155：questions 兼容字符串与字符串数组，入口归一化为单个字符串。"""
+
+    def test_helper_joins_array_and_drops_blanks(self):
+        from src.domains.runtime.issues_center import normalize_awaiting_questions
+        assert normalize_awaiting_questions(["问题1", "", "  问题2 "]) == "问题1\n问题2"
+        assert normalize_awaiting_questions("问题1；问题2") == "问题1；问题2"
+        assert normalize_awaiting_questions([]) == ""
+
+    def test_array_moves_to_awaiting_input(self):
+        card_id = _seed_issue(issue_number=21)
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(),
+                            json={"questions": ["请提供部署环境", "请确认目标分支"]})
+        assert r.status_code == 200, r.text
+        assert r.json()["changed"] is True
+        assert _status("gitcode:org/test", 21)[0] == "awaiting_input"
+
+    def test_empty_array_rejected_400_with_example(self):
+        card_id = _seed_issue(issue_number=22)
+        r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                        headers=_session_headers(), json={"questions": []})
+        assert r.status_code == 400
+        assert r.json()["detail"].get("example")
+
+    def test_non_string_element_rejected_with_format_hint(self):
+        card_id = _seed_issue(issue_number=23)
+        r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                        headers=_session_headers(), json={"questions": ["ok", 1]})
+        assert r.status_code == 422
+        assert "问题1" in str(r.json())
+
+
 class TestResumeFromAwaiting:
     """等用户双态恢复 helper（§3.6/§3.5）：awaiting_input/pending_review → processing 幂等。"""
 

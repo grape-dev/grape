@@ -31,7 +31,6 @@ class InvalidTimeRange(ValueError):
         )
 
 
-#: 相对时长单位 → 秒（#5039 口径：相对时间 = now − 时长，两端同义）
 _REL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _REL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhd])$")
 

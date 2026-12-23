@@ -8,13 +8,6 @@ _GRAPH_FILE = "project-graph.md"
 _CAP_FILE = "project-capabilities.md"
 _META_FILE = ".metadata.json"
 
-# Issue #2140：降级原因码（meta.degraded_reason，机器可读、稳定可枚举）。
-# - no_source: 仓库为空（无分支/无提交），属正常可预期状态，非分析失败；
-# - worktree_prepare_failed: 分析工作树准备失败（克隆/检出/权限/网络）；
-# - codegraph_unavailable: codegraph 二进制缺失或仓库未建索引（对齐 #1374 语义）；
-# - analysis_error: 分析过程自身异常；
-# - unknown: 无法归类时的兜底。
-# degraded=true 时必写；degraded=false 时为空串（不误报）。
 DEGRADED_REASON_NO_SOURCE = "no_source"
 DEGRADED_REASON_WORKTREE_PREPARE_FAILED = "worktree_prepare_failed"
 DEGRADED_REASON_CODEGRAPH_UNAVAILABLE = "codegraph_unavailable"
@@ -899,7 +892,6 @@ def _check_lock(renew_fn, repo_key: str) -> None:
 
 def _abort_lock_lost(repo_key: str, meta: dict) -> dict:
     meta["degraded"] = True
-    # lock lost 无法归入既有原因类别 → unknown 兜底，兑现「degraded=true 时 degraded_reason 非空」
     meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
     meta["note"] = "build aborted: distributed lock lost"
     _write_local_meta(repo_key, meta)
@@ -957,7 +949,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         if not cand_source:
             arch_md = "codegraph 不可用，降级生成"
         meta["degraded"] = True
-        # Issue #2140：机器可读原因码 + note 首句声明原因类别
         meta["degraded_reason"] = DEGRADED_REASON_CODEGRAPH_UNAVAILABLE
         note = "codegraph unavailable, generated from README + GitCode API"
         if cand_source:
@@ -975,7 +966,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
     if not work:
         meta["degraded"] = True
-        # Issue #2140：克隆/检出/权限/网络等准备失败 → worktree_prepare_failed
         meta["degraded_reason"] = DEGRADED_REASON_WORKTREE_PREPARE_FAILED
         meta["note"] = "analysis worktree prepare failed"
         _write_meta(repo_key, meta)
@@ -1044,7 +1034,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
-        # Issue #2140：非降级时原因码为空串（覆盖可能残留的旧值，不误报）
         meta["degraded_reason"] = ""
         meta["note"] = _docs_note(doc_index)
         meta["doc_files_indexed"] = doc_index.get("doc_count", 0)
@@ -1054,13 +1043,11 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     elif unindexed:
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
-        # Issue #2140：未建索引 → codegraph_unavailable（与二进制缺失同类，对齐 #1374）
         meta["degraded_reason"] = DEGRADED_REASON_CODEGRAPH_UNAVAILABLE
         meta["note"] = "codegraph index missing (no files listed)"
         meta["baseline_kind"] = "code"
     else:
         meta["degraded"] = False
-        # Issue #2140：非降级时原因码为空串（不误报，向后兼容：字段始终存在）
         meta["degraded_reason"] = ""
         meta["note"] = ""
         meta["baseline_kind"] = "code"

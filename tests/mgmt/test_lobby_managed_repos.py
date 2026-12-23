@@ -236,12 +236,10 @@ def test_api_responses_strip_prefix():
         {"full_name": "me/own", "name": "own", "owner": {"login": "me"},
          "permission": {"admin": True, "push": True, "pull": True}},
     ]
-    def fake_req(method, url, token="", body=None):
-        if url.endswith("/user"):
-            return {"login": "me"}
-        if "/user/repos" in url:
-            return payload
-        return {}
+    def fake_req(method, url, token="", body=None, with_headers=False):
+        data = {"login": "me"} if url.endswith("/user") else (
+            payload if "/user/repos" in url else {})
+        return (data, {"total_count": "1"}) if with_headers else data
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req):
         fetched = fetch_repos_with_role("tok")
     out = _filter(1, fetched)

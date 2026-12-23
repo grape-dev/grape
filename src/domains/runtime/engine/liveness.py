@@ -228,14 +228,6 @@ def tool_in_flight_max(threshold_seconds: float) -> float:
     return float(max(_env_cap, base))
 
 
-# ===================== Issue #7159：心跳存活零进展的执法到期 =====================
-# classify_progress 回答「有没有进展」；本段回答「心跳豁免什么时候到期」。两者分开是
-# 因为心跳只证明执行流活着（见 KNOWN_EVENT_TYPES 注释）：心跳存活、有效进展冻结的任务
-# 会一直判 stalled，却没有任何一方回收，可以永久 running。
-# 到期只由**时间下限**给出，不按巡查次数累加：次数衡量的是扫描周期，不是任务的静默
-# 时长——用次数提前执法会在阈值后一两轮就回炉，把仍在合法静默里的长构建、长工具误杀。
-# 1800s 是策略上界：短于它就无法覆盖分钟级长命令（cloud sandbox/opencode 分支的工具在飞
-# 期间没有任何新进展）；该值 provenance 为 provisional，等长命令墙钟分布实测后再收紧。
 _DEFAULT_ENFORCE_MAX_SECONDS = 1800
 
 

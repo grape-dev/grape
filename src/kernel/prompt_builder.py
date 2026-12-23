@@ -1861,20 +1861,50 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api` (VCS contents API ref=<sha>)"
                      " for read-only evidence; do not assert a local checkout;\n")
         parts.append("  - Any shape must note the read-only degradation in its conclusion.\n")
+        # Issue #7179: report publication merges into one slot by marker, so
+        # concurrent replicas on the same head do not post duplicate reports.
+        _report_dk = str(_payload_r.get("_a2a_dispatch_key") or "").strip()
+        if _report_dk:
+            parts.append("\n## Report publication idempotency marker\n")
+            parts.append(f"- When publishing a review report to the PR, append "
+                         f"`<!-- grape-report:{_report_dk} -->` verbatim at the end of "
+                         f"the body. The platform merges concurrent reports for the "
+                         f"same (repo, pr, head_sha) into one slot; without this marker "
+                         f"concurrent copies cannot be merged.\n")
     if agent_type == "qa":
-        # Issue #5398: 云沙箱无仓库 worktree 时先自举物化仓库，失败再转只读降级。
-        # 自举走 CLI 进程内换券，用户 git token 不入沙箱。
-        parts.append("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
-                     " (`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`, cloud sandbox without a"
-                     " materialized repo worktree): **try to bootstrap a materialized repo"
-                     " first** — `grape git clone --depth 1 <repo>.git .`"
-                     " (repo from env `REPO_FULL_NAME`; CLI in-process credential swap,"
-                     " no git token needed; if the shallow clone lacks objects, first"
-                     " `git fetch --depth 1 origin <head sha>` or fetch the PR source branch"
-                     " then check out); after bootstrapping and checking out env"
-                     " `GRAPE_REVIEW_HEAD_SHA`, collect evidence normally and note"
-                     " `self-healed checkout after degradation` with the reviewed head sha"
-                     " in the conclusion;\n")
+        # 云沙箱无仓库 worktree 时先自举物化仓库，失败再转只读降级；自举走 CLI
+        # 进程内换券，用户 git token 不入沙箱。
+        # clone 实参必须是平台卡派生的完整 URL，裸 `<owner/repo>.git` 会被 git 当本地
+        # 相对路径；派生失败不下发裸形式，转只读分支，解析异常不中断 prompt 构建。
+        _bootstrap_rk = _rk or (f"{_source}:{repo}" if _source and repo else "")
+        try:
+            _bootstrap_url = _repos.resolve_clone_url(
+                _bootstrap_rk, os.environ.get("GRAPE_GIT_PROXY_BASE") or "")
+            _bootstrap_cmd = _repos.bootstrap_clone_command(
+                _bootstrap_rk, depth=1, url=_bootstrap_url)
+        except Exception as _clone_err:  # noqa: BLE001
+            from src.kernel.config import log as _log
+            _log.warning(f"qa prompt: bootstrap clone resolve failed "
+                         f"({_bootstrap_rk}): {_clone_err}")
+            _bootstrap_cmd = ""
+        _bootstrap_lead = ("- If env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
+                           " (`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`, cloud sandbox without a"
+                           " materialized repo worktree): **try to bootstrap a materialized repo"
+                           " first**")
+        if _bootstrap_cmd:
+            parts.append(_bootstrap_lead + f" — `{_bootstrap_cmd}`"
+                         " (repo from env `REPO_FULL_NAME`; CLI in-process credential swap,"
+                         " no git token needed; if the shallow clone lacks objects, first"
+                         " `git fetch --depth 1 origin <head sha>` or fetch the PR source branch"
+                         " then check out); after bootstrapping and checking out env"
+                         " `GRAPE_REVIEW_HEAD_SHA`, collect evidence normally and note"
+                         " `self-healed checkout after degradation` with the reviewed head sha"
+                         " in the conclusion;\n")
+        else:
+            parts.append(_bootstrap_lead + ": no full repo URL could be derived this time,"
+                         " so do NOT pass a bare repository path as the clone argument (git"
+                         " treats it as a local path); go to the read-only API branches below"
+                         " and record the missing clone URL in the conclusion;\n")
         parts.append("  - The following degraded branches apply only when bootstrap fails:"
                      " no repo worktree in this task — fall back to read-only API evidence;"
                      " the conclusion must record the reviewed head sha and why the checkout"
@@ -1901,9 +1931,17 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _target_base_sha = _target_base_sha_from_payload(_payload_base)
     _target_base_ref = _target_base_ref_from_payload(_payload_base)
     _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
-    if _target_base_sha or _payload_base.get("base_sha_mismatch") or _base_unresolved:
+    _base_not_applicable = bool(
+        _payload_base.get("target_base_sha_not_applicable"))
+    if (_target_base_sha or _payload_base.get("base_sha_mismatch")
+            or _base_unresolved or _base_not_applicable):
         parts.append("\n## Target base sha (snapshot at dispatch, Issue #5514)\n")
-        if _base_unresolved and not _target_base_sha:
+        if _base_not_applicable:
+            parts.append("- Target base sha is **not applicable**"
+                         " (`target_base_sha_not_applicable`): this card does not deliver"
+                         " code or open a PR, so **downstream skips base resolution** and"
+                         " never resolves the target branch tip on its own.\n")
+        elif _base_unresolved and not _target_base_sha:
             parts.append("- ⚠️ No target base sha was resolved this time (the card is explicitly"
                          " marked `target_base_sha_unresolved`); **do NOT fall back to the live"
                          " tip for verdicts** — raise the unresolved alert and re-resolve/"
@@ -2631,6 +2669,7 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
     在场景删除时主动调用。返回修复后的 config（已写回 DB），或 None（无需修复）。
     """
     from src.api.pipeline_config import get_scenes
+    from src.kernel.config import log
 
     scenes = get_scenes(repo_key=repo_key)
     valid_ids = {s["id"] for s in scenes}
@@ -2648,14 +2687,22 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     fallback = config.get("fallback_scene") or ""
     if fallback not in valid_ids:
+        if config.get("use_fallback_as_default"):
+            # 开关开启时不再静默回退/自动改选：保留原兜底配置与开关状态，
+            # 由建单/派发链路直接报错，直到管理员修复兜底场景。
+            log.warning(f"RecommendConfig: use_fallback_as_default_unavailable "
+                        f"repo={repo_key} scene={fallback or '-'} switch stays on (no auto fallback)")
+            return None
         config["fallback_scene"] = scenes[0]["id"] if scenes else ""
         changed = True
 
     if changed:
-        _tokens.set_scene_recommend_config(repo_key, config["fallback_scene"], config["rules"])
-        from src.kernel.config import log
+        _tokens.set_scene_recommend_config(
+            repo_key, config["fallback_scene"], config["rules"],
+            use_fallback_as_default=bool(config.get("use_fallback_as_default")))
         log.info(f"RecommendConfig: auto-sanitized for {repo_key}, "
-                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}")
+                 f"fallback={config['fallback_scene']}, rules={len(config['rules'])}, "
+                 f"use_fallback_as_default={bool(config.get('use_fallback_as_default'))}")
         return config
     return None
 

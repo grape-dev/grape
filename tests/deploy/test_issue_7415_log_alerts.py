@@ -65,9 +65,6 @@ def _manifest_names(path):
     return [ln for ln in lines if ln and not ln.startswith("#")]
 
 
-# ---------------------------------------------------------------------------
-# 规则契约
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", sorted(ALERTS))
 def test_three_log_alerts_live_in_expected_group(name):
@@ -124,9 +121,6 @@ def test_release_guard_rule_matches_real_log_line_with_short_window():
     assert rule["for"] == "5m"
 
 
-# ---------------------------------------------------------------------------
-# 必载清单 + 自检脚本
-# ---------------------------------------------------------------------------
 
 def test_loki_manifest_lists_exactly_the_new_rules():
     names = _manifest_names(MANIFEST)
@@ -195,9 +189,6 @@ def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
         "local storage 缺 tenant 子目录不会被扫描，根目录 grape.yml 不加载"
     )
 
-    # 按 README「方式一」原样执行：/loki/api/v1/rules/{ns} 只收单个规则组
-    # {name, interval, rules} 且 Content-Type: application/yaml，整份 loki-rules.yml
-    # 顶层是 groups: 列表，直接 POST 会被 ruler 拒收（规则不加载）。
     snippet = next(
         (b for b in re.findall(r"```bash\n(.*?)```", deploy, flags=re.S)
          if "/loki/api/v1/rules" in b),
@@ -208,7 +199,7 @@ def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
     received = []
 
     class _Ruler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler 约定
+        def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             received.append({
                 "path": self.path,
@@ -220,13 +211,12 @@ def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def log_message(self, fmt, *args):  # noqa: A002 - 与基类签名一致
+        def log_message(self, fmt, *args):
             pass
 
     srv, port = _serve(_Ruler)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # 文档示例用 python3；包装当前解释器以保留 venv（yaml）环境
     wrapper = bin_dir / "python3"
     wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n", encoding="utf-8")
     wrapper.chmod(0o755)
@@ -290,9 +280,6 @@ def test_check_docs_cover_loki_ruler_env():
     assert "LOKI_URL" in section, "#6686 自检示例缺 Loki 地址即必红"
 
 
-# ---------------------------------------------------------------------------
-# 端到端：桩 Grafana + 桩 Prometheus + 桩 Loki ruler 驱动 --check
-# ---------------------------------------------------------------------------
 
 def _serve(handler_cls):
     with socket.socket() as s:
@@ -310,7 +297,7 @@ class _Server(socketserver.ThreadingTCPServer):
 
 def _handler(prom_names, grafana_titles, loki_names):
     class _FakeAPI(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler 约定
+        def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/api/v1/rules":
                 payload = {"status": "success", "data": {"groups": [
@@ -346,7 +333,7 @@ def _handler(prom_names, grafana_titles, loki_names):
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, fmt, *args):  # noqa: A002 - 与基类签名一致
+        def log_message(self, fmt, *args):
             pass
 
     return _FakeAPI

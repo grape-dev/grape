@@ -73,6 +73,8 @@ EXPECTED_PUBLIC = {
     "runtime_pr_review_anchor_put": ("put", "/api/runtime/pr-review-anchor"),
     "a2a_handoff": ("post", "/api/a2a"),
     "a2a_status": ("get", "/api/a2a/status"),
+    "a2a_supersede": ("post", "/api/a2a/supersede"),
+    "a2a_cancel": ("post", "/api/a2a/cancel"),
     "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
     # [基线漂移修复 2026-11-16] arch-weekly-11 基线新增的对外端点（takeover 会话/
     # IM 出站回执/平台账号绑定链接）——基线加端点时未同步本表，E2E E-07 复跑实红
@@ -183,6 +185,7 @@ EXPECTED_PUBLIC = {
     "chat_submit": ("post", "/api/chat/submit"),
     "chat_task_status": ("get", "/api/chat/task/{task_id}/status"),
     "chat_task_stream": ("get", "/api/chat/task/{task_id}/stream"),
+    "chat_task_cancel": ("post", "/api/chat/tasks/{task_id}/cancel"),
     "dashboard_ops_a2a_health": ("get", "/api/dashboard/ops/a2a-health"),
     "dashboard_ops_error_log_sources": ("get", "/api/dashboard/ops/error-logs/sources"),
     "dashboard_ops_error_logs": ("get", "/api/dashboard/ops/error-logs"),
@@ -326,10 +329,8 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
-    # Issue #6809：DB 锁长持有窗口 + 事故台账 issue 覆盖登记
     "obs_lock_hold": ("get", "/api/obs/lock-hold"),
     "obs_incident_issue_register": ("post", "/api/obs/incident-issue"),
-    # Issue #6727：错误族 PR 滞留巡检（只读）+ 建单前复发判定
     "obs_pr_family": ("get", "/api/obs/pr-family"),
     "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
     # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）

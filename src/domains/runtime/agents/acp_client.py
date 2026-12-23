@@ -17,6 +17,7 @@ from src.domains.runtime.agents.file_bytes import read_text_exact, write_text_ex
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
+from src.domains.runtime.engine.transient_retry import data_without_private_keys
 
 
 class PipeTransport:
@@ -342,7 +343,7 @@ class _ACPSimpleClient:
                 err_message, err_data, err_code = str(err), None, None
             err_msg = str(err_message)
             if err_data:
-                err_msg += f" (data={err_data})"
+                err_msg += f" (data={data_without_private_keys(err_data)})"
             with self._lock:
                 self._pending_errors[req_id] = err_msg
             if is_prompt_response:

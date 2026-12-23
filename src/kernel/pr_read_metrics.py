@@ -42,7 +42,7 @@ def install(registry: Any) -> bool:
                     registry=registry,
                 ),
             }
-        except ValueError:  # pragma: no cover - 同一 registry 重复注册
+        except ValueError:
             return False
         _INSTALLS.append(_inst)
         return True

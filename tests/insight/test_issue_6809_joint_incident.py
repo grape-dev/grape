@@ -18,10 +18,10 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import alerts as al  # noqa: E402
-from src.domains.insight.observability import alert_policy as policy  # noqa: E402
-from src.domains.insight.observability import metric_rollup as mr  # noqa: E402
-from src.kernel import db_lock_metrics as dlm  # noqa: E402
+from src.domains.insight.observability import alerts as al
+from src.domains.insight.observability import alert_policy as policy
+from src.domains.insight.observability import metric_rollup as mr
+from src.kernel import db_lock_metrics as dlm
 
 RULE = al.JOINT_RULE_NAME
 LEDGER = al.JOINT_LEDGER_TABLE
@@ -125,7 +125,6 @@ def _fabricate_multi(bucket_start, counts, lock_samples=()):
     mr.flush_closed_windows(now=bucket_start + timedelta(minutes=15))
 
 
-# ---------------------------------------------------------------- 用例
 
 
 def test_replay_incident_single_alert_and_ledger():
@@ -133,7 +132,6 @@ def test_replay_incident_single_alert_and_ledger():
     _setup()
     now = _now_utc()
     bucket = _ten_min(now)
-    # 桶本身要闭合：伪造数据落在「上一桶」，now 推到下一桶内使其成为最近闭桶
     bucket = bucket - timedelta(seconds=600)
     _fabricate_bucket(bucket, http_5xx=4755, lock_samples=[365.76, 121.0, 122.5, 130.0, 210.0])
     stats, new_events = al.evaluate_joint_incident(now=bucket + timedelta(minutes=15))
@@ -145,7 +143,7 @@ def test_replay_incident_single_alert_and_ledger():
     assert len(evs) == 1 and evs[0]["status"] == "firing"
     detail = new_events[0]["detail"]
     assert "#6256" not in detail and "#6724" not in detail
-    assert "已覆盖 issue" not in detail          # 未登记覆盖 issue → 不伪造链接
+    assert "已覆盖 issue" not in detail
     rows = _ledger_rows()
     assert len(rows) == 1
     assert rows[0]["http_5xx"] == 4755 and rows[0]["lock_over"] == 5
@@ -179,12 +177,10 @@ def test_and_semantics_no_joint_without_both_sides():
     now = _now_utc()
     base = _ten_min(now) - timedelta(seconds=600)
     evaluate_at = base + timedelta(minutes=15)
-    # 仅 5xx 高（无锁长持有采样）
     _fabricate_bucket(base, http_5xx=2000, lock_samples=[])
     stats, new_events = al.evaluate_joint_incident(now=evaluate_at)
     assert stats["hit"] is False and not new_events
     _clean()
-    # 仅锁长持有（5xx 低于阈值）
     _fabricate_bucket(base, http_5xx=500, lock_samples=[365.0, 200.0, 150.0])
     stats, new_events = al.evaluate_joint_incident(now=evaluate_at)
     assert stats["hit"] is False and not new_events
@@ -236,7 +232,6 @@ def test_lock_hold_p95_p99_consistent_with_samples():
     assert row["lock_hold_p95"] == mr._pct(samples, 0.95)
     assert row["lock_hold_p99"] == mr._pct(samples, 0.99)
     assert row["holds_over_threshold"] == 5
-    # owner/service 过滤
     assert mr.lock_hold_windows(bucket, bucket, owner="no-such-owner") == []
     assert mr.lock_hold_windows(bucket, bucket, service="mgmt")[0]["cnt"] == len(samples)
 
@@ -268,7 +263,7 @@ def test_fallback_6h_sums_upstreams_within_bucket():
     rows = _ledger_rows()
     assert len(rows) == 1
     assert rows[0]["http_5xx"] == 1100
-    assert rows[0]["first_upstream"] == "worker"      # 桶内计数最大的上游，仅作标签
+    assert rows[0]["first_upstream"] == "worker"
     assert rows[0]["dedup_key"] == policy.joint_dedup_key(mr._iso(past), "worker")
     assert len(_events()) == 1 and _events()[0]["dim_key"] == al._joint_dim_key(
         mr._iso(past), "worker")
@@ -298,10 +293,8 @@ def test_fallback_6h_tie_breaks_like_joint_and_dedups():
     assert stats["hits"] == 1 and stats["created"] == 1, stats
     rows = _ledger_rows()
     assert len(rows) == 1
-    # 并列计数按上游名升序取首行，与联合段同一排序，去重键才落同一事故
     assert rows[0]["first_upstream"] == "mgmt"
     assert rows[0]["dedup_key"] == policy.joint_dedup_key(mr._iso(past), "mgmt")
-    # 联合段对同一桶求值：命中同一去重键 → 只累计回放，不新建台账/事件
     stats2, new_events = al.evaluate_joint_incident(now=past + timedelta(minutes=15))
     assert stats2["hit"] is True and stats2["replay"] == 1, stats2
     assert stats2["ledger_new"] == 0 and stats2["alert_new"] == 0 and not new_events
@@ -320,7 +313,6 @@ def test_fallback_6h_skips_when_rule_disabled():
         assert stats["created"] == 0, stats
         assert _ledger_rows() == [] and _events() == []
     finally:
-        # seed 只插不改，停用不会因下一轮 seed 复位，需在本用例内还原
         _set_rule(enabled=1)
 
 
@@ -342,9 +334,7 @@ def test_watchdog_sample_sink_structure_and_isolation():
                 _t.sleep(0.06)
             finally:
                 lock.release()
-        # 采样在 watchdog_scan 里产生：直接驱动一次显式扫描
         dlm._STATE.clear()
-        # 构造一条超阈值持有状态（不走真实持锁路径，直接注入 _STATE）
         tid = dlm.threading.get_ident()
         with dlm._STATE_GUARD:
             dlm._STATE[tid] = {
@@ -358,7 +348,6 @@ def test_watchdog_sample_sink_structure_and_isolation():
         assert s["owner"] == "bg:claim#0" and s["rid"] == "r-1"
         assert s["depth"] == 2 and s["held_s"] >= 10.0
         assert s["service"] and "ts" in s
-        # sink 异常不外抛
         def _boom(_s):
             raise RuntimeError("sink down")
         dlm.register_sample_sink(_boom)
@@ -373,12 +362,11 @@ def test_watchdog_sample_sink_structure_and_isolation():
 
 def test_joint_policy_pure_functions():
     assert policy.joint_incident_hit(1001, 3) is True
-    assert policy.joint_incident_hit(1000, 3) is False   # 5xx 须「>」1k
-    assert policy.joint_incident_hit(2000, 2) is False    # 锁采样须 ≥3
+    assert policy.joint_incident_hit(1000, 3) is False
+    assert policy.joint_incident_hit(2000, 2) is False
     assert policy.joint_dedup_key("B", "up:8081") == "B|up:8081"
 
 
-# ---------------------------------------------------------------- 覆盖 issue 回填（QA 复审补齐）
 
 ISSUE_LINK = "https://gitcode.com/grape-dev/grape/issue/6809"
 
@@ -393,7 +381,6 @@ def test_covering_issue_backfilled_for_family_windows():
     assert stats["ledger_new"] == 1
     dedup = _ledger_rows()[0]["dedup_key"]
     assert al.register_incident_issue(dedup, ISSUE_LINK) == 1
-    # 同上游下一桶（同事故族）：新台账行沿用链接，告警体附链接
     nxt = base + timedelta(seconds=600)
     _fabricate_bucket(nxt, http_5xx=1200, lock_samples=[365.0, 130.0, 122.0])
     stats2, new_events = al.evaluate_joint_incident(now=nxt + timedelta(minutes=15))
@@ -431,7 +418,6 @@ def test_fallback_backfills_family_issue_link():
     assert stats["created"] == 1
     dedup = _ledger_rows()[0]["dedup_key"]
     assert al.register_incident_issue(dedup, ISSUE_LINK) == 1
-    # 同上游更早一个峰值桶：兜底补建档时沿用族内链接
     earlier = past - timedelta(seconds=600)
     _fabricate_bucket(earlier, http_5xx=1600, lock_samples=[365.0, 200.0])
     stats2 = al.fallback_scan_6h(now=now)
@@ -480,7 +466,6 @@ def test_register_incident_issue_route_writes_audit(monkeypatch):
     }
 
 
-# ---------------------------------------------------------------- 上报链（QA 复审补齐）
 
 def test_mgmt_reporter_wires_lock_sink_and_flushes_hold_samples():
     """mgmt 也跑同一条上报链：任务组启动即注册锁采样 sink，看门狗命中经 sink 进
@@ -522,7 +507,6 @@ def test_mgmt_reporter_wires_lock_sink_and_flushes_hold_samples():
         buckets = [v for k, v in mr._LOCK_BUCKETS.items() if k[1] == "bg:claim#0"]
         assert buckets and any(v >= 400.0 for v in buckets[0]), \
             "看门狗样本应经 sink 进入窗口累加器"
-        # 上报循环的执行体：把已闭合桶落库（时钟后移一轮，不跑真实 30s 循环）
         later = _now_utc() + timedelta(minutes=15)
         mr.sample_and_flush_http_5xx(now=later)
         rows = mr.lock_hold_windows(later - timedelta(minutes=30), later)

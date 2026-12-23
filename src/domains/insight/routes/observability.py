@@ -572,7 +572,7 @@ def obs_incident_issue_register(
             detail={"dedup_key": payload.dedup_key, "issue_url": payload.issue_url,
                     "updated_rows": int(updated)},
         )
-    except Exception as audit_exc:  # noqa: BLE001 - 审计不可用只告警，不反向破坏已生效回写
+    except Exception as audit_exc:
         log.warning(f"obs/incident-issue audit failed dedup_key={payload.dedup_key}: {audit_exc}")
     return {"ok": True, "dedup_key": payload.dedup_key, "updated": updated}
 

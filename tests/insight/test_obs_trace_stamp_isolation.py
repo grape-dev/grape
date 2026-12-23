@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import trace as tr  # noqa: E402
+from src.domains.insight.observability import trace as tr
 
 UID = 7331
 REPO = "gitcode:org/trace-mine"

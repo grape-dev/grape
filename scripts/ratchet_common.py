@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """棘轮计数的公共口径：漂移自检与「只许收紧」的基线更新守卫。
 
 async_blocking / undefined_names / f811 与 tests/runtime 的 quarantine 清单都遵循同一条

@@ -170,6 +170,7 @@ from src.api.time_utils import normalize_event_time
 from src.api.issues_center import (TaskAwaitingInputBody, TaskPendingReviewBody,
                                    _review_pass, _review_reject, _set_issue_pending_review,
                                    _set_issue_pending_review_with_prior,
+                                   _decode_review_pass_record,
                                    _read_issue_status, _read_issue_status_by_id,
                                    issue_status_text, read_issue_business_status_by_id,
                                    read_issue_row_by_id,
@@ -229,10 +230,8 @@ def _pr_subscription_event_exists(repo_key: str, pr_number: int) -> bool:
 
     异常时放行（不因读失败阻断合法置位）；明确无事件才判 False。
     """
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 "SELECT 1 FROM events WHERE repo_key=? AND (issue_id=? OR issue_id LIKE ?) LIMIT 1",
                 (repo_key, f"#pr_{pr_number}", f"#pr_{pr_number}_%"))
@@ -244,10 +243,8 @@ def _pr_subscription_event_exists(repo_key: str, pr_number: int) -> bool:
 
 def _pr_subscription_title(repo_key: str, pr_number: int) -> str:
     """取 PR 订阅事件中最近一条非空标题（载体卡片标题兜底）。"""
-    from src.kernel.session_manager import db_lock
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 "SELECT title FROM events WHERE repo_key=? AND (issue_id=? OR issue_id LIKE ?) "
                 "AND title IS NOT NULL AND title!='' ORDER BY seq DESC LIMIT 1",
@@ -1705,6 +1702,31 @@ def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
             log.warning(f"issues: load tasks status failed: {e}")
     return out
 
+def _review_point_from_row(status, references, raw_record) -> dict:
+    """同源投影：status/references 取权威行，pass 快照补充轮次/head/evidence/时间/结果。"""
+    _status = ((status or "") or "").strip()
+    _in_place = _status == "pending_review"
+    if not _in_place and _status != "processing":
+        return {"status": "", "references": ""}
+    _record = _decode_review_pass_record(raw_record)
+    if not _in_place and not _record:
+        return {"status": "", "references": ""}
+    _out = {
+        "status": "pending_review" if _in_place else "processing",
+        "references": ((references or "") if _in_place else ""),
+    }
+    if _record:
+        _out.update({
+            "round": int(_record.get("round") or 0),
+            "head": str(_record.get("head") or ""),
+            "evidence": str(_record.get("evidence") or ""),
+            "waiver": str(_record.get("waiver") or ""),
+            "result": str(_record.get("result") or ""),
+            "recorded_at": str(_record.get("at") or ""),
+        })
+    return _out
+
+
 def _review_point_readonly(repo_keys: list[str], number: str, issue_id=None) -> dict:
     """Issue #4063：审核点只读投影（review_point.status / review_point.references）。
 
@@ -1712,6 +1734,10 @@ def _review_point_readonly(repo_keys: list[str], number: str, issue_id=None) -> 
     - 在位（status=pending_review）→ status="pending_review"，references 取在位快照；
     - 非在位 → status=""、references=""（不把已流转审核点的历史参考当在位态暴露）。
     仅读，不写、不触发状态迁移；下游技能据 status 即可幂等判断是否已在位。
+
+    Issue #7074：review-pass 落库的 pass 快照（轮次/head/evidence/时间/结果）同在
+    processing / pending_review 投影回读，status 取权威行（非在位恒为 processing，
+    不采信快照里的历史状态）；其余状态与无记录行维持原有空投影形状。
 
     Issue #4024：调用方已知内部主键（issue.id）时传入 `issue_id`，改按该行读取，
     与 detail.task_status / pipeline.review_status 的单一事实源保持一致——多平台别名行下
@@ -1723,23 +1749,34 @@ def _review_point_readonly(repo_keys: list[str], number: str, issue_id=None) -> 
         with db_lock:
             c = _rt_db.cursor()
             if issue_id not in (None, "", 0):
-                c.execute("SELECT status, review_refs FROM issue WHERE id=?", (issue_id,))
+                c.execute("SELECT status, review_refs, review_pass_record FROM issue WHERE id=?", (issue_id,))
             else:
                 c.execute(
-                    f"SELECT status, review_refs FROM issue "
+                    f"SELECT status, review_refs, review_pass_record FROM issue "
                     f"WHERE repo_key IN ({placeholders}) AND issue_number=?",
                     repo_keys + [number])
             row = c.fetchone()
     except Exception as e:
         log.warning(f"issues: load review_point failed: {e}")
-        return {"status": "", "references": ""}
+        # 存量库尚未补 review_pass_record 列时降级到原两列投影，不把整条 detail 读空。
+        try:
+            with db_lock:
+                c = _rt_db.cursor()
+                if issue_id not in (None, "", 0):
+                    c.execute("SELECT status, review_refs FROM issue WHERE id=?", (issue_id,))
+                else:
+                    c.execute(
+                        f"SELECT status, review_refs FROM issue "
+                        f"WHERE repo_key IN ({placeholders}) AND issue_number=?",
+                        repo_keys + [number])
+                _legacy = c.fetchone()
+            row = (_legacy[0], _legacy[1], "") if _legacy else None
+        except Exception as e2:
+            log.warning(f"issues: load review_point legacy fallback failed: {e2}")
+            return {"status": "", "references": ""}
     if not row:
         return {"status": "", "references": ""}
-    _in_place = ((row[0] or "") or "").strip() == "pending_review"
-    return {
-        "status": "pending_review" if _in_place else "",
-        "references": ((row[1] or "") if _in_place else ""),
-    }
+    return _review_point_from_row(row[0], row[1], row[2] if len(row) > 2 else "")
 
 
 def _issue_stage_status_by_id(issue_id) -> tuple[str, str] | None:
@@ -2695,31 +2732,46 @@ def get_issue_status(issue_id: str,
     """
     from src.kernel.session_manager import db, db_lock
     _pr_info = _parse_pr_pseudo_issue_id(issue_id)
-    with db_lock:
-        c = _rt_db.cursor()
-        if _pr_info is not None:
-            _repo = str(user.get("repo_key") or "")
-            if _repo:
-                c.execute(
-                    "SELECT id, status, repo_key, issue_number, title, completed_reason, completed_at, "
-                    "review_refs, stage FROM issue WHERE repo_key=? AND issue_number=? "
-                    "ORDER BY id ASC LIMIT 1",
-                    (_repo, _pr_info["issue_number"]))
+    if _pr_info is None and not str(issue_id or "").strip().isdigit():
+        raise _invalid_issue_id()
+
+    def _read_status_row(select_cols):
+        with db_lock:
+            c = _rt_db.cursor()
+            if _pr_info is not None:
+                _repo = str(user.get("repo_key") or "")
+                if _repo:
+                    c.execute(
+                        f"SELECT {select_cols} FROM issue WHERE repo_key=? AND issue_number=? "
+                        "ORDER BY id ASC LIMIT 1",
+                        (_repo, _pr_info["issue_number"]))
+                else:
+                    c.execute(
+                        f"SELECT {select_cols} FROM issue WHERE issue_number=? "
+                        "ORDER BY id ASC LIMIT 1",
+                        (_pr_info["issue_number"],))
             else:
                 c.execute(
-                    "SELECT id, status, repo_key, issue_number, title, completed_reason, completed_at, "
-                    "review_refs, stage FROM issue WHERE issue_number=? "
-                    "ORDER BY id ASC LIMIT 1",
-                    (_pr_info["issue_number"],))
-        else:
-            if not str(issue_id or "").strip().isdigit():
-                raise _invalid_issue_id()
-            c.execute(
-                "SELECT id, status, repo_key, issue_number, title, completed_reason, completed_at, "
-                "review_refs, stage FROM issue WHERE id=?",
-                (int(issue_id),),
-            )
-        row = c.fetchone()
+                    f"SELECT {select_cols} FROM issue WHERE id=?",
+                    (int(issue_id),),
+                )
+            return c.fetchone()
+
+    # Issue #7074：存量库尚未补 review_pass_record 列时降级到原列投影（同
+    # _review_point_readonly），把整条 status 轮询读空比 detail 面更窄。
+    _cols = ("id, status, repo_key, issue_number, title, completed_reason, completed_at, "
+             "review_refs, stage")
+    try:
+        row = _read_status_row(_cols + ", review_pass_record")
+    except Exception as e:
+        log.warning(f"issues: load status with review_pass_record failed: {e}")
+        try:
+            row = _read_status_row(_cols)
+        except Exception as e2:
+            log.warning(f"issues: load status legacy fallback failed: {e2}")
+            raise e
+        if row is not None:
+            row = tuple(row) + ("",)
     if not row:
         # Issue #7048 AC-4：仅 PR 订阅伪 id 可回退到任务态——伪 id 的 PR 号是
         # agent_tasks.issue_id（`#pr_<num>`）的真实键。数字入参是内部卡片主键，
@@ -2766,15 +2818,11 @@ def get_issue_status(issue_id: str,
     # Issue #4063：status 是权威源；review_point.status 为同一行的派生只读投影，
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
-    _in_place = ((row[1] or "") or "").strip() == "pending_review"
     _out = _issue_status_payload(
         issue_pk=row[0], status_text=issue_status_text(row[1]), repo_key=row[2],
         issue_number=_native_issue_number(row[3]), title=row[4],
         completed_reason=row[5] or "", completed_at=row[6], stage=_stage,
-        review_point={
-            "status": "pending_review" if _in_place else "",
-            "references": ((row[7] or "") if _in_place else ""),
-        },
+        review_point=_review_point_from_row(row[1], row[7], row[9]),
         review_status=derive_review_status(_stage, _status),
     )
     if include_consistency:
@@ -4199,7 +4247,8 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
     _repository, _account = _a2a_identity(repo_key, user)
     # Issue #5443：尾句随目标场景 issue 节点所绑技能自适应，不再固定断言「确认 Spec」。
     _target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key) or {}
-    _handoff_instruction = resolve_issue_handoff_instruction(_target_cfg.get("nodes"))
+    _handoff_instruction = resolve_issue_handoff_instruction(
+        _target_cfg.get("nodes"), _target_cfg.get("advanced_options"))
     _context = (f"用户在需求中心发起跨流水线移交（Issue #{issue_number}）："
                 f"目标场景 {target_scene_id}，{_handoff_instruction['instruction']}")
 
@@ -4449,9 +4498,14 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                                        issue_transition_targets)
     from src.kernel.session_manager import db_lock as _dl
 
-    questions = (body.questions or "").strip()
+    questions = str(body.questions or "").strip()
     if not questions:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "questions 必填（本次需澄清的问题）"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "questions 必填（本次需澄清的问题）",
+            "example": {"questions": ["问题1", "问题2"]},
+            "example_string": {"questions": "问题1；问题2"},
+        })
     if not is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期声明待澄清）"})
     session_repo = user.get("repo_key") or ""
@@ -4974,6 +5028,9 @@ async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
 class _ReviewPassBody(BaseModel):
     target: str = "processing"   # processing | done
     evidence: str = ""
+    waiver: str = ""             # Issue #7074：显式 waiver 登记（evidence 缺省时的合法来源）
+    round: int = 0               # Issue #7074：审核轮次（缺省由最新事件推导）
+    head_sha: str = ""           # Issue #7074：被审 head（缺省由最新事件推导）
     pr_number: int = 0           # Issue #1211（#1211 移植）：QA 审查的 PR 号（透传待合入通知；缺省自动扫描关联 open PR）
 
 class _ReviewRejectBody(BaseModel):
@@ -4997,6 +5054,17 @@ def _review_outcome(_out: str) -> tuple:
         _reason = _out.split(":", 1)[1] if ":" in _out else "not_pending_review"
         return "noop", _reason
     return _out, ""
+
+
+def _review_noop_code(_out: str) -> str:
+    """Issue #7074：noop 三分语义码——已落库 / 已是目标态 / 态不允许。"""
+    if not _out.startswith("noop"):
+        return ""
+    if _out == "noop:already_persisted":
+        return "already_persisted"
+    if _out == "noop:already_target":
+        return "already_target"
+    return "state_not_allowed"
 
 def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
                            result: str, changed: bool) -> None:
@@ -5048,13 +5116,15 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
             "reason": "agent_finalize_forbidden"})
     _out = _review_pass(it["repo_key"], it["issue_number"],
                         target=body.target or "processing", evidence=body.evidence or "",
-                        pr_number=body.pr_number or 0)
+                        pr_number=body.pr_number or 0, waiver=body.waiver or "",
+                        round_number=body.round or 0, head_sha=body.head_sha or "")
     _result, _reason = _review_outcome(_out)
     _audit_review_decision(it, user, "pass", body.target or "processing",
                            _result, _result != "noop")
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
     return {"ok": True, "issue_id": it["id"], "status": _st,
-            "changed": _result != "noop", "result": _result, "reason": _reason}
+            "changed": _result != "noop", "result": _result, "reason": _reason,
+            "noop_code": _review_noop_code(_out)}
 
 @router.post("/{issue_id}/review-reject", operation_id="issues_review-reject",
              summary="Agent decides review rejected",
@@ -6343,6 +6413,10 @@ _ISSUES_CREATE_BODY_PROPERTIES: dict = {
                     "description": "Issue description; persists as the issue body."},
     "body": {"type": "string",
              "description": "Equivalent to `description`; either one persists as the issue body (description wins when both are set)."},
+    "priority": {"type": "integer",
+                 "description": "Enterprise priority id (integer >= 1); GitCode enterprise spaces only, rejected with 422 elsewhere."},
+    "issue_type": {"type": "string",
+                   "description": "Enterprise issue type name; GitCode enterprise spaces only, rejected with 422 elsewhere."},
     "assignee": {"type": "string", "description": "Assignee username."},
     "scene_id": {"type": "string", "description": "Scene id to bind the pipeline."},
     "scene_name": {"type": "string",
@@ -6385,18 +6459,21 @@ def _issue_description_from_body(body: dict) -> str:
     return body.get("description", "") or body.get("body", "") or ""
 
 
-@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.", openapi_extra=_issues_create_openapi_extra())
+@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, priority?, issue_type?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported on GitCode enterprise spaces and rejected with 422 on providers without a native mapping. The created issue is read back; a requested field that did not persist returns 422 with the created issue number. Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.", openapi_extra=_issues_create_openapi_extra())
 async def create_issue(owner: str, repo: str, body: dict = None,
                        user: dict = Depends(require_org_member)):
     """创建 Issue（对外唯一创建入口）：建 GitCode Issue + 建档 + 触发 pipeline。
 
-    body: {repo_key?, title, description?, body?, assignee?, scene_id?, scene_name?,
-           is_subtask_mode?, attachments?, trigger_pipeline?}
+    body: {repo_key?, title, description?, body?, assignee?, priority?, issue_type?,
+           scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline?}
     `description` 与 `body` 等价，任一落库为 Issue 正文（同时给定时 description 优先）。
     repo_key 可选（缺省按 {owner}/{repo} 拼）。返回 {ok, issue_number, task_id, created, ...}
     """
     from src.api.issues_center import TaskCreateBody, create_task_via_issue
     from src.api.org_context import validate_org_scene_entry
+    from src.domains.runtime.vcs.issue_create_fields import (
+        IssueFieldError, validate_issue_fields)
+    from src.kernel.repo_key import parse_repo_key as _parse_repo_key
     _body = body or {}
     # D107/B2 补口（2026-11-11 实弹发现）：默认 repo_key 是裸名（{owner}/{repo}），
     # 建单链 _is_github 按前缀分流——裸名恒走 gitcode 链，github 仓（托管或 member）
@@ -6408,6 +6485,18 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         _rk_in = _resolve_rk(f"{owner}/{repo}")
     # Issue #2118：组织场景入口校验（org-only 模板只能由组织上下文使用）
     _repo_key = _rk_in
+    # Issue #7088：字段先归一/校验（含平台原生支持判定），非法值在写前 422。
+    try:
+        _priority, _issue_type = validate_issue_fields(
+            _parse_repo_key(_repo_key)[0],
+            _body.get("priority"), _body.get("issue_type"))
+    except IssueFieldError as _field_err:
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "error_code": _field_err.code,
+            "field": _field_err.field,
+            "message": str(_field_err),
+        })
     _scene_id = _body.get("scene_id", "") or ""
     validate_org_scene_entry(
         _repo_key,
@@ -6455,6 +6544,8 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         title=_title,
         description=_description,
         assignee=_body.get("assignee", "") or "",
+        priority=_priority,
+        issue_type=_issue_type,
         scene_id=_scene_id,
         scene_name=_body.get("scene_name", "") or "",
         is_subtask_mode=int(_body.get("is_subtask_mode") or 0),
@@ -6498,8 +6589,8 @@ def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
     return _st, _lbs
 
 
-def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple[str, list]:
-    """Issue #4092：issues detail 顶层 state/labels 的 VCS 同源取值（降级空值不阻断）。
+def _issue_vcs_readback(owner: str, repo: str, number: str, user: dict) -> dict:
+    """Issue #4092/#7088：issues detail 顶层 state/labels/priority/issue_type 的 VCS 同源取值。
 
     QA round-13 B1（Critical）修复：原实现 import git_repo_api 后调 `_gra._vcs_issue_lookup`
     ——该符号在 git_repo_api 不存在（真实实现是本模块 :4078），AttributeError 被
@@ -6510,11 +6601,14 @@ def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple
         _vcs = _vcs_issue_lookup(owner, repo, number, user)
         _vi = (_vcs or {}).get("issue") or {}
         if _vi:
-            return _state_labels_from_issue(_vi)
+            _st, _lbs = _state_labels_from_issue(_vi)
+            return {"state": _st, "labels": _lbs,
+                    "priority": _vi.get("priority"),
+                    "issue_type": _vi.get("issue_type")}
     except (HTTPException, ConnectionError, TimeoutError):
         # VCS/网络层失败 → 降级空值（Issue #4092 语义：读回增强不阻断 detail 主路径）
-        log.warning(f"issues detail state/labels: vcs lookup degraded {owner}/{repo}#{number}")
-    return "", []
+        log.warning(f"issues detail vcs readback: vcs lookup degraded {owner}/{repo}#{number}")
+    return {"state": "", "labels": [], "priority": None, "issue_type": ""}
 
 
 def _issue_sync_fields(owner: str, repo: str, repo_keys: list[str], number,
@@ -6547,7 +6641,7 @@ def _issue_sync_fields(owner: str, repo: str, repo_keys: list[str], number,
     return out
 
 
-@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.")
+@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable).")
 def get_issue_detail(owner: str, repo: str, number: str,
                      seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                      user: dict = Depends(get_current_user_or_api_key)):
@@ -6775,11 +6869,12 @@ def get_issue_detail(owner: str, repo: str, number: str,
         if _found:
             _biz_stage = _by_id_stage or _biz_stage
             _biz_status = _by_id_status
-    # Issue #4092：顶层补 state/labels（与 git-repo issues get 同数据源、同口径原值）——
-    # 消费方单次 issues detail 即可复核状态/标签，不必再补 1-2 次 git-repo issues get。
-    # VCS 通道不可用时降级空值（state=""/labels=[]），键恒存在。
+    # Issue #4092/#7088：顶层补 state/labels/priority/issue_type（与 git-repo issues get
+    # 同数据源、同口径原值）——消费方单次 issues detail 即可复核状态/标签/字段落地，
+    # 不必再补 git-repo issues get。VCS 通道不可用时降级空值，键恒存在。
     # Issue #5361：提前取值，把 Issue 原生终态（closed/cancelled）喂给停滞/诊断判定。
-    _state, _labels = _issue_state_labels(owner, repo, num, user)
+    _vcs_readback = _issue_vcs_readback(owner, repo, num, user)
+    _state, _labels = _vcs_readback["state"], _vcs_readback["labels"]
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
@@ -6799,6 +6894,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
     except Exception as _obs_e:
         log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
+            "priority": _vcs_readback["priority"],
+            "issue_type": _vcs_readback["issue_type"],
             "events": events, "pipeline": pipeline}
     # Issue #6336：补挂行在场时 detail 透出 external_sync（synced 亦透出，便于对账）。
     if _external_sync is not None:

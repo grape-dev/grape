@@ -32,7 +32,10 @@ CREATE TABLE IF NOT EXISTS events (
     triggered_by TEXT DEFAULT '',
     cascade_task_status TEXT DEFAULT '',
     cascade_prev_event_status TEXT DEFAULT '',
-    failure_info TEXT DEFAULT ''
+    failure_info TEXT DEFAULT '',
+    -- Issue #7715：PR 账本结构化影子列（应用写入时由 payload 提取；存量回填见
+    -- migration 202612220001），配套 (repo_key, pr_number, seq) 索引。
+    pr_number VARCHAR(32) DEFAULT ''
 )
 """
 
@@ -318,7 +321,12 @@ CREATE TABLE IF NOT EXISTS issue (
     skip_terminal_sre INTEGER NOT NULL DEFAULT 0,       -- 组织下派默认跳过末尾 SRE
     no_dispatch      INTEGER NOT NULL DEFAULT 0,        -- Issue #6715：建单 trigger_pipeline=false 持久化，issue_opened 派发读此标记跳过
     created_at       TEXT DEFAULT (datetime('now')),
-    completed_at     TEXT DEFAULT NULL
+    completed_at     TEXT DEFAULT NULL,
+    review_points    TEXT DEFAULT '',
+    review_refs      TEXT DEFAULT '',
+    -- Issue #7074：review-pass 在 processing/末节点归一写入的可回读 pass 快照
+    -- （JSON：result/status/round/head/evidence/waiver/at）。
+    review_pass_record TEXT DEFAULT ''
 )
 """
 
@@ -593,7 +601,6 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
 )
 """
 
-# 跨域复用入口（runtime 锁原语的 worker 本地降级库同样按这两份 DDL 幂等建表）。
 DISTRIBUTED_LOCKS_DDL = _DISTRIBUTED_LOCKS_DDL
 BRANCH_GUARD_STATE_DDL = _BRANCH_GUARD_STATE_DDL
 
@@ -957,8 +964,6 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
 )
 """
 
-# Issue #7549：PR 详情/评论读路径资源级台账（按 caller+PR+operation 退避/停轮询）。
-# 状态只记 404/410 资源级事实；401/403/422 凭据域口径不落本表。
 _PR_READ_LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
     id                 VARCHAR(64)  NOT NULL PRIMARY KEY,

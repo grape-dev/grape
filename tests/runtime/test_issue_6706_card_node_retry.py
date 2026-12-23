@@ -20,10 +20,10 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.pipeline import card_node_retry as CNR  # noqa: E402
-from src.domains.runtime.engine import failure_accounting as FA  # noqa: E402
-from src.domains.runtime.pipeline import event_pipeline as EP  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.pipeline import card_node_retry as CNR
+from src.domains.runtime.engine import failure_accounting as FA
+from src.domains.runtime.pipeline import event_pipeline as EP
 
 REPO_KEY = "gitcode:test/pr6706"
 CARD_ID = "#pr_3642_scene6706"
@@ -40,7 +40,6 @@ def _stub_delayed_retry(monkeypatch):
     EP._card_node_retry_pending.clear()
 
 
-# ------------------------------------------------------------------ 纯逻辑
 
 
 def _row(seq, status, code="", at="", event_type="a2a_event"):
@@ -103,7 +102,6 @@ def test_rejection_text_carries_reason_and_counts():
     assert "退避" in _backoff and "45s" in _backoff
 
 
-# ------------------------------------------------------------------ 数据库夹具
 
 
 def _clean():
@@ -189,7 +187,6 @@ def _decide(seq, card_id=CARD_ID, evt=None):
                                         _evt(card_id) if evt is None else evt)
 
 
-# ------------------------------------------------------------------ 漏斗集成
 
 
 def test_circuit_blocks_dispatch_and_records_reason():
@@ -316,7 +313,6 @@ def test_non_pr_subscription_dispatch_is_not_gated():
     assert (_event_row(seq)[0] or "") == "pending"
 
 
-# ------------------------------------------------------------------ 到点重派
 
 
 def test_backoff_rejection_schedules_retry_with_original_params(monkeypatch):
@@ -352,7 +348,7 @@ def test_backoff_retry_skips_when_superseded(monkeypatch):
     _seed("failed", "EXEC_FAILED", age_seconds=5)
     seq = _pending_card_event()
     assert _dispatch(seq) == ""
-    _seed("completed", age_seconds=1)     # 更晚的节点事件（已收敛）
+    _seed("completed", age_seconds=1)
     calls = []
     monkeypatch.setattr(EP, "_enqueue_pipeline_task",
                         lambda *a, **kw: calls.append((a, kw)))
@@ -362,7 +358,6 @@ def test_backoff_retry_skips_when_superseded(monkeypatch):
     assert (_event_row(seq)[0] or "") == "failed"
 
 
-# ------------------------------------------------------------------ 真实卡片熔断
 
 
 def test_circuit_real_card_lands_awaiting_input(monkeypatch):

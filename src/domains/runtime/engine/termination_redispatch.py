@@ -124,12 +124,17 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
 
     None 表示无 attribution（旧 worker）、非信号终止，或回队未成功——调用方保持既有
     恢复链路。``already_requeued`` 表示任务此前已回队（当前为 ``queued``），调用方应跳过
-    本轮终态写入。``exit_code`` 的符号由本函数判定，调用方无需再前置判断。
+    本轮终态写入。``exit_code`` 的符号由本函数判定（143 按其信号语义归一为 -15），
+    调用方无需再前置判断。
     """
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
         return None
+    # 128+n 是 shell 把信号折成正向退出码的约定：143 = 128+SIGTERM。executor 按 -15
+    # 构造归因，若此处仍按正向码提前返回，专链永远读不到该归因。
+    if code == 143:
+        code = -15
     if code >= 0:
         return None
     attribution = extract_attribution(task_errors)

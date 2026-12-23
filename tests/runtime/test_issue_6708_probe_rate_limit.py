@@ -16,7 +16,6 @@ class TestClassify:
         assert bh.classify_probe_failure_reason(
             "error: Disk quota exceeded") == "edquot"
         assert bh.classify_probe_failure_reason("model not found") == "other"
-        # eio 只按独立 token 匹配：文案里嵌着 e/i/o 连写的无关词不得误归磁盘错
         assert bh.classify_probe_failure_reason("engine codeioserver timeout") == "other"
         assert bh.classify_probe_failure_reason("oserror code=eio") == "disk_io_error"
 
@@ -31,8 +30,7 @@ class TestRateLimit:
             "warning", "ENGINE_BACKEND_DEGRADED", 1, "opencode",
             "disk I/O error", "reason=disk I/O error")
         assert first is True
-        assert second is False                       # 冷却窗口内不重复整条 WARNING
-        # 公开观测面：被折叠条目计入 snapshot 的 suppressed 计数，不直读私有态。
+        assert second is False
         snap = bh.probe_failure_metrics_snapshot()
         assert '"disk_io_error": 2' in snap["probe_failure_reason_counts"]
         assert '"suppressed": 1' in snap["probe_failure_reason_counts"]

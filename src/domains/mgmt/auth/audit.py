@@ -218,6 +218,8 @@ EVENT_TYPES = frozenset({
     "scene_copy",                   # 场景复制（mgmt/routes/scenes.py）
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
     "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
+    "repos_scene_recommend_config_set",  # 智能推荐配置写入（Issue #7659：PUT scene-recommend-config；detail 含 repo_key/fallback_scene/use_fallback_as_default）
+    "chat_task_cancelled",             # 停止本人会话当前一轮生成（Issue #7346 C3 / MR !4448：POST /api/chat/tasks/{task_id}/cancel 写接口留痕；detail 只放 task_id/conv_id/terminated，不落消息内容）
 })
 
 

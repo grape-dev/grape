@@ -11,9 +11,6 @@
 #   2. nginx-grape-upstream-keepalive.inc  → $NGINX_CONF_DIR/（upstream keepalive）
 #   3. nginx-worker-shutdown.inc           → 主配置同目录，并在主 nginx.conf 的 main
 #      上下文（events 之前）补一行 include（worker_shutdown_timeout 不能放 conf.d）
-#   4. nginx-grape-otel.conf               → $NGINX_CONF_DIR/（Issue #6709：网关 OTLP
-#      exporter 指向本机 Alloy :4318）。仅当 nginx 加载了 ngx_otel_module 时下发，
-#      避免未装模块的构建被未知指令打断；可用 NGINX_OTEL_MODULE=1/0 强制/关闭。
 #
 # 幂等：目标文件内容一致时跳过拷贝；主配置已 include 时不重复插入；重复执行不改内容。
 # dry-run 只打印计划，不写盘、不 reload（可非 root 预演）。
@@ -28,7 +25,6 @@
 #   NGINX_TEST_ARGS  追加给 `nginx -t` 的参数（测试/非标准 prefix 用）
 #   NGINX_RELOAD_ARGS 追加给 `nginx -s reload` 的参数
 #   NGINX_SKIP_RELOAD 设为 1 时只校验不 reload（测试/演练）
-#   NGINX_OTEL_MODULE  自动探测 ngx_otel_module：auto（默认）/ 1 强制下发 / 0 跳过
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,15 +106,12 @@ install_file() {
   echo "[gateway] 已写入 $dst"
 }
 
-# Issue #6709：只在 nginx 构建带 ngx_otel_module 时下发 OTLP 片段。
-# 未装模块的构建把 otel_* 指令当未知指令，nginx -t 会直接失败；不能盲目拷贝。
 nginx_supports_otel() {
   local build
   case "$OTEL_MODULE" in
     1|true|yes|on) return 0 ;;
     0|false|no|off) return 1 ;;
   esac
-  # 先落变量再匹配，避免 `nginx -V | grep -q` 在 pipefail 下被 SIGPIPE(141) 误判为「无模块」。
   build="$("$NGINX_CMD" -V 2>&1 || true)"
   build="$(printf '%s' "$build" | tr '[:upper:]' '[:lower:]')"
   case "$build" in
@@ -167,8 +160,6 @@ echo "[gateway] 下发网关公共片段（dry_run=${DRY_RUN} conf_dir=${CONF_DI
 install_file "$HERE/nginx-grape-upstream.inc" "$CONF_DIR/nginx-grape-upstream.inc"
 install_file "$HERE/nginx-grape-upstream-keepalive.inc" "$CONF_DIR/nginx-grape-upstream-keepalive.inc"
 install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-worker-shutdown.inc"
-# Issue #6709：网关 OTLP exporter → 本机 Alloy。conf.d/*.conf 会自动 include；
-# 失败与其它片段一起走下面的 nginx -t 守卫与回滚。
 if nginx_supports_otel; then
   install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
 else

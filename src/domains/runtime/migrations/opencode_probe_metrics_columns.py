@@ -1,4 +1,4 @@
-"""runtime_credentials 的 opencode 状态库 / 探活失败归因指标列（迁移 202612220001）。
+"""runtime_credentials 的 opencode 状态库 / 探活失败归因指标列（迁移 202612230001）。
 
 Issue #6708：worker 在 ``/api/runtime/heartbeat`` 上报 opencode 共享状态库治理指标
 （体积/WAL/增长/清理明细/失败计数）与引擎探活失败归因计数，落 ``runtime_credentials``
@@ -11,7 +11,6 @@ Unknown column**，整条心跳 UPDATE 失败被吞 → 心跳与全部指标断
 from __future__ import annotations
 
 TABLE = "runtime_credentials"
-#: (列名, 列定义) —— 与写侧 UPDATE/读侧 pydantic 模型的字段一一对应，逐字同 `routes/runtime.py`。
 COLUMNS = (
     ("opencode_state_db_bytes", "DOUBLE DEFAULT 0"),
     ("opencode_state_db_wal_bytes", "DOUBLE DEFAULT 0"),
@@ -40,7 +39,6 @@ def add_opencode_metrics_columns(conn=None) -> None:
         conn = db
     with db_lock:
         c = conn.cursor()
-        # 三库边界：表不在本库 / 在本库是只读视图 → 跳过不盖章，由 runtime 库收敛。
         if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
             raise ds._NonOwnerObject(
                 f"{TABLE} 不在本库或是视图（非 owner 域），"
@@ -61,14 +59,14 @@ def verify_opencode_metrics_columns(conn=None) -> None:
     missing = [col for col, _ in COLUMNS if col not in present]
     if missing:
         raise RuntimeError(
-            f"202612220001 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612230001 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612220001 post_check 通过：{TABLE} opencode/probe 指标列齐全"
+    log.info(f"202612230001 post_check 通过：{TABLE} opencode/probe 指标列齐全"
              f"（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {
-    "version": "202612220001",
+    "version": "202612230001",
     "name": "issue6708-opencode-probe-metrics-columns",
     "kind": "safe",
     "fn": add_opencode_metrics_columns,

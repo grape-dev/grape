@@ -1,12 +1,8 @@
 ## Comments
 
-A comment carries what the code cannot say for itself — the reasoning the statements do not show. Never restate what the code already expresses. Write the fewest words that carry it; a reader should take the comment for the design and never learn what was tried and abandoned.
+IMPORTANT: Do not write explanatory comments in code.
 
-- **No history.** Never write "this used to be X until we hit Y, so it is now Z". State Z. A reader made to follow a change carries a design that no longer exists.
-- **What it assumes.** Say what the code relies on and what fails without it.
-- **Self-contained.** Keep the reasoning where the code is — not in a design doc, a section number or another file. A pointer stops being true the moment its target moves or is deleted. Cite a source only for a measured fact, beside the measurement.
-- **No quantities.** Avoid "three steps", "two maps", "five tools". A count goes stale the first time one is added or removed; name the thing, or describe its shape.
-- **No deictic or positional references.** Avoid "the above", "the first", "this one", "line 42", "the next step". Describe the thing itself, so the sentence survives a reformat.
+This is a mandatory principle that must be followed.
 
 ## Code
 

@@ -283,7 +283,15 @@
               selectedPlugins.length
             }}</span>
           </button>
-          <button class="bt bt-p" @click="sendChatStream">{{ t('send') }}</button>
+          <button v-if="!streaming" class="bt bt-p" @click="sendChatStream">{{ t('send') }}</button>
+          <button
+            v-else
+            class="bt bt-p chat-stop-btn"
+            :disabled="stopping"
+            @click="stopChatStream"
+          >
+            {{ t('stop') }}
+          </button>
         </div>
       </div>
     </div>
@@ -595,6 +603,9 @@ const DEFAULTS = {
   'header.title': 'Chat Agent',
   placeholder: '输入消息，Enter 发送，Shift+Enter 换行',
   send: '发送',
+  stop: '停止',
+  stopped: '已停止',
+  'stop_failed': '停止失败: {msg}',
   back_to_bottom: '回到底部',
   upload_image: '上传图片',
   video_tooltip: '上传视频（≤50MB）',
@@ -1320,6 +1331,10 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
+  // Issue #7346：刷新后已停止的回复仍带「已停止」标记（generate_status=4）
+  if (m.role === 'agent' && Number(m.generate_status) === 4) {
+    rendered += '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
+  }
   return linkifyIssueNumbers(rendered, repoKey)
 }
 const convMeta2 = ref(null)
@@ -1330,6 +1345,8 @@ function switchConversation(convId) {
     // 任务态留在 storedTask，切回时由 resume 逻辑重新订阅。
     if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
     streaming.value = null
+    pendingStop = false
+    stopping.value = false
     if (currentConvId.value) saveDraft(currentConvId.value, draft.value)
     draft.value = ''
     if (currentConvId.value) saveChatImages(currentConvId.value, pendingImages.value)
@@ -1495,8 +1512,12 @@ function autoResize(ev) {
 }
 
 // ── 发送 + SSE 流式（v31 submit/stream 分离）──
-const streaming = ref(null) // {elId, stepText}
+const streaming = ref(null) // {elId, stepText, taskId}
+const stopping = ref(false)
+let pendingStop = false // submit 在途（无 task_id）时的停止意图，task_id 一到即补发取消
 function sendChatStream() {
+  // Issue #7346：生成中按钮已切换为停止，键盘 Enter 不得绕开入口再发一轮
+  if (streaming.value) return
   const text = (draft.value || '').trim()
   if (!text && pendingImages.value.length === 0 && !pendingVideo.value && pendingFiles.value.length === 0)
     return
@@ -1584,6 +1605,8 @@ function doSend() {
       startStream(r.task_id, tid, cid)
     })
     .catch(function (e) {
+      pendingStop = false
+      stopping.value = false
       finishStream(renderMarkdown((e && e.message) || '请求失败'))
       // 发送失败 → 恢复草稿（文本未上服务器不能丢）
       if (convId && !draft.value) {
@@ -1619,12 +1642,52 @@ function finishStream(html, convId) {
     const last = messages.value[messages.value.length - 1]
     last._html = html
     streaming.value = null
+    pendingStop = false
+    stopping.value = false
+  }
+}
+// Issue #7346：用户停止 → 定格已输出内容并标注「已停止」。服务端 cancelled 事件携带的
+// 落库文本优先（跨主控/重连后本地没有正文），否则回退本地流式累积。
+function stoppedBubbleHtml(serverText, localText) {
+  const text = serverText || localText || ''
+  return (
+    (text ? renderMarkdown(text) : '') +
+    '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
+  )
+}
+// Issue #7346：停止当前一轮生成（不删除消息）。cancelled SSE 负责定格气泡。
+async function stopChatStream() {
+  if (stopping.value) return
+  const task = currentConvId.value ? getStoredTask(currentConvId.value) : null
+  const taskId = (streaming.value && streaming.value.taskId) || (task && task.task_id)
+  if (!taskId) {
+    // submit 尚未返回 task_id（在途窗口）：记下停止意图，startStream 拿到 id 后立即取消
+    if (streaming.value) {
+      pendingStop = true
+      stopping.value = true
+    }
+    return
+  }
+  stopping.value = true
+  try {
+    await G.API.post('/chat/tasks/' + taskId + '/cancel')
+  } catch (e) {
+    G.app.showToast(t('stop_failed', { msg: (e && e.message) || '' }))
+  } finally {
+    stopping.value = false
   }
 }
 async function startStream(taskId, elId, convId) {
   if (streamAbort) {
     streamAbort.abort()
     streamAbort = null
+  }
+  if (streaming.value) streaming.value.taskId = taskId
+  if (pendingStop) {
+    // 在途窗口的停止意图：task_id 一到手就补发取消
+    pendingStop = false
+    stopping.value = false
+    stopChatStream()
   }
   const ac = new AbortController()
   streamAbort = ac
@@ -1670,6 +1733,16 @@ async function startStream(taskId, elId, convId) {
             finalText = d.text || finalText
             upsertBubble(renderMarkdown(finalText) || t('no_reply'))
             streaming.value = null
+          } else if (d.type === 'cancelled') {
+            // Issue #7346：撤回（cause=recall）删除该轮回复，不追加「已停止」标记；
+            // 停止（cause=stop）定格已输出内容并标注。撤回先于 abort 到达也不误显示。
+            if (d.cause !== 'recall') {
+              // 优先用服务端 cancelled 携带的落库文本（跨主控/重连无本地累积）
+              upsertBubble(stoppedBubbleHtml(d.text, finalText))
+            }
+            streaming.value = null
+            stopping.value = false
+            pendingStop = false
           } else if (d.type === 'error') {
             upsertBubble(renderMarkdown(modelErrorText(d)) || t('no_reply'))
             streaming.value = null
@@ -2334,6 +2407,16 @@ onMounted(function () {
 <style scoped>
 .cv {
   min-height: 100%;
+}
+/* 「已停止」标记由 v-html 注入（无 data-v），须经 :deep() 才能命中 scoped 样式。 */
+.msg :deep(.chat-stopped-hint) {
+  margin-top: 6px;
+  color: var(--t3);
+  font-size: 12px;
+}
+.bt.bt-p.chat-stop-btn {
+  background: var(--danger, #c0392b);
+  color: #fff;
 }
 .cv__wrap {
   height: calc(100vh - 96px);

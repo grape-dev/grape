@@ -12415,44 +12415,55 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
     返回 True=已删除；False=保留/不存在。
     """
     issue_dir = pr_workdir_dir(repo_key, agent_type, pr_number)
-    if not issue_dir or not os.path.isdir(issue_dir):
-        return False
-    _git_marker = os.path.join(issue_dir, ".git")
-    _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
-    if _has_git and is_git_agent(agent_type):
-        try:
-            from src.domains.runtime.engine.worktree_guard import archive_worktree_before_reset
-            from src.kernel.pr_scope import normalize_pr_number
-            _res = archive_worktree_before_reset(
-                issue_dir, repo_key, f"pr-{normalize_pr_number(pr_number)}", agent_type,
-                token=token, reason=reason or "pr_cleanup", task_id=task_id)
-            if _res.get("risk") and not _res.get("ok"):
-                log.warning(f"repogit: PR worktree cleanup refused (archive failed) "
-                            f"{repo_key} pr={pr_number} agent={agent_type}: "
-                            f"{_res.get('error', '')}")
-                return False
-        except Exception as _ge:
-            log.warning(f"repogit: PR worktree reset guard failed, refuse cleanup "
-                        f"{repo_key} pr={pr_number}: {_ge}")
+    try:
+        if not issue_dir or not os.path.isdir(issue_dir):
             return False
-    base = repo_base_dir(repo_key)
-    if os.path.isdir(base):
-        with _repo_lock(base):
+        _git_marker = os.path.join(issue_dir, ".git")
+        _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
+        if _has_git and is_git_agent(agent_type):
             try:
-                _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
-                         token=token)
-            except Exception:
-                pass
-    shutil.rmtree(issue_dir, ignore_errors=True)
-    _drop_fidelity_baseline(issue_dir)
-    removed = not os.path.isdir(issue_dir)
-    if not removed:
-        log.warning(f"workspace.cleanup PR dir kept (remove failed): "
-                    f"pr={pr_number} agent={agent_type} path={issue_dir}")
-    else:
-        log.info(f"workspace.cleanup pr={pr_number} agent={agent_type} "
-                 f"path={issue_dir} reason={reason or 'unspecified'}")
-    return removed
+                from src.domains.runtime.engine.worktree_guard import archive_worktree_before_reset
+                from src.kernel.pr_scope import normalize_pr_number
+                _res = archive_worktree_before_reset(
+                    issue_dir, repo_key, f"pr-{normalize_pr_number(pr_number)}", agent_type,
+                    token=token, reason=reason or "pr_cleanup", task_id=task_id)
+                if _res.get("risk") and not _res.get("ok"):
+                    log.warning(f"repogit: PR worktree cleanup refused (archive failed) "
+                                f"{repo_key} pr={pr_number} agent={agent_type}: "
+                                f"{_res.get('error', '')}")
+                    return False
+            except Exception as _ge:
+                log.warning(f"repogit: PR worktree reset guard failed, refuse cleanup "
+                            f"{repo_key} pr={pr_number}: {_ge}")
+                return False
+        base = repo_base_dir(repo_key)
+        if os.path.isdir(base):
+            with _repo_lock(base):
+                try:
+                    _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
+                             token=token)
+                except Exception:
+                    pass
+        shutil.rmtree(issue_dir, ignore_errors=True)
+        _drop_fidelity_baseline(issue_dir)
+        removed = not os.path.isdir(issue_dir)
+        if not removed:
+            log.warning(f"workspace.cleanup PR dir kept (remove failed): "
+                        f"pr={pr_number} agent={agent_type} path={issue_dir}")
+        else:
+            log.info(f"workspace.cleanup pr={pr_number} agent={agent_type} "
+                     f"path={issue_dir} reason={reason or 'unspecified'}")
+        return removed
+    finally:
+        # 「worktree 未清空」/「归档已落」的取证对所有出口统一回填（Issue #7091）。
+        try:
+            from src.kernel.pr_scope import normalize_pr_number
+            _archive_num = f"pr-{normalize_pr_number(pr_number)}"
+        except Exception:  # noqa: BLE001 - 规范化失败按原值兜底，取证不阻断回收
+            _archive_num = f"pr-{pr_number}"
+        _persist_worktree_archive_evidence(
+            repo_key, agent_type, _archive_num, task_id=task_id,
+            pr_number=pr_number, worktree=issue_dir)
 
 
 def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
@@ -12474,6 +12485,43 @@ def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
         "exists": os.path.isdir(issue_dir),
         "failed_event_seq": _latest_failed_event_seq(repo_key, _iid),
     }
+
+
+def _persist_worktree_archive_evidence(repo_key: str, agent_type: str, issue_num,
+                                       task_id: str = "", pr_number="",
+                                       worktree: str = "") -> None:
+    """把「交付物在哪」写回触发回收的任务事件 failure_info（Issue #7091）。
+
+    取证必须在归档/推迟/删除**落实之后**取值：仅依据当时磁盘现场无法预知随后是否
+    被删除，先取证会把待删现场误记为 ``worktree_preserved=True``。这里在回收结论
+    确定后按 durable 记录（归档目录/推迟记录）重新取证，并只回填失败/取消终态任务，
+    避免污染正常完成事件。取证失败只留痕，不改回收结论。
+    """
+    if not task_id:
+        return
+    try:
+        from src.kernel.owner_db import owner_db
+        _row = owner_db("runtime").cursor().execute(
+            "SELECT event_seq, status FROM agent_tasks WHERE id=?",
+            (task_id,)).fetchone()
+        if not _row:
+            return
+        _seq = int(_row[0] or 0)
+        _status = str(_row[1] or "")
+        if _seq <= 0 or _status not in ("failed", "cancelled", "timeout_failed"):
+            return
+        from src.domains.runtime.engine.worktree_guard import (
+            latest_worktree_archive_evidence)
+        _ev = latest_worktree_archive_evidence(
+            repo_key, issue_num, agent_type, pr_number=pr_number,
+            worktree=worktree)
+        if not _ev:
+            return
+        from src.domains.runtime.event_store import merge_event_failure_info
+        merge_event_failure_info(_seq, {"worktree_archive": _ev})
+    except Exception as e:  # noqa: BLE001 - 取证失败不阻断回收
+        log.debug(f"worktree archive evidence persist skipped "
+                  f"{repo_key} issue={issue_num} task={task_id}: {e}")
 
 
 def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
@@ -12501,75 +12549,80 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     返回 True=已删除；False=保留（守卫拒绝/未删除）。
     """
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
-    # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
-    # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
-    # 操作者显式重置/重建（人工处置优先于存活引用）。
-    if not force and workspace_children_live(issue_dir):
-        log.info(f"workspace.cleanup deferred (surviving child processes) "
-                 f"issue={issue_num} agent={agent_type} path={issue_dir} "
-                 f"reason={reason or 'unspecified'}")
-        return False
-    # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
-    # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
-    # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
-    if not force and task_id and defer_workspace_reset_if_in_flight(
-            repo_key, agent_type, issue_num, task_id=task_id,
-            pr_number=pr_number, reason=reason or "cleanup"):
-        return False
-    _git_marker = os.path.join(issue_dir, ".git")
-    _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
-    if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
-        # N1（QA 第2轮）：非 git 残留（无 .git，worktree add 失败/中断的残片）——
-        # 没有提交可丢，跳过归档守卫直接回收（口径与 guard_issue_workdir_removal
-        # 一致）。单条 info 日志保留删除可观测性（QA 第5/6轮 I-i）。
-        log.info(f"repogit: non-git leftover, remove directly "
-                 f"{repo_key} issue={issue_num} agent={agent_type} reason={reason or 'cleanup'}")
-    elif _has_git and is_git_agent(agent_type):
-        try:
-            from src.domains.runtime.engine.worktree_guard import archive_worktree_before_reset
-            _res = archive_worktree_before_reset(
-                issue_dir, repo_key, issue_num, agent_type,
-                token=token, base_branch=base_branch,
-                reason=reason or "cleanup", task_id=task_id)
-            if _res.get("risk") and not _res.get("ok"):
-                log.warning(f"repogit: worktree cleanup refused (archive failed) "
-                            f"{repo_key} issue={issue_num} agent={agent_type}: "
-                            f"{_res.get('error', '')}")
-                return False
-        except Exception as _ge:
-            log.warning(f"repogit: reset guard failed, refuse cleanup "
-                        f"{repo_key} issue={issue_num}: {_ge}")
+    try:
+        # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
+        # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
+        # 操作者显式重置/重建（人工处置优先于存活引用）。
+        if not force and workspace_children_live(issue_dir):
+            log.info(f"workspace.cleanup deferred (surviving child processes) "
+                     f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                     f"reason={reason or 'unspecified'}")
             return False
-    # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
-    # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
-    release_workspace_lease(issue_dir)
-    clear_workspace_children(issue_dir)
-    base = repo_base_dir(repo_key)
-    log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
-             f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
-    if os.path.isdir(base):
-        with _repo_lock(base):
+        # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
+        # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
+        # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
+        if not force and task_id and defer_workspace_reset_if_in_flight(
+                repo_key, agent_type, issue_num, task_id=task_id,
+                pr_number=pr_number, reason=reason or "cleanup"):
+            return False
+        _git_marker = os.path.join(issue_dir, ".git")
+        _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
+        if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
+            # N1（QA 第2轮）：非 git 残留（无 .git，worktree add 失败/中断的残片）——
+            # 没有提交可丢，跳过归档守卫直接回收（口径与 guard_issue_workdir_removal
+            # 一致）。单条 info 日志保留删除可观测性（QA 第5/6轮 I-i）。
+            log.info(f"repogit: non-git leftover, remove directly "
+                     f"{repo_key} issue={issue_num} agent={agent_type} reason={reason or 'cleanup'}")
+        elif _has_git and is_git_agent(agent_type):
             try:
-                _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
-                         token=token)
-            except Exception:
-                pass
-    shutil.rmtree(issue_dir, ignore_errors=True)
-    _drop_fidelity_baseline(issue_dir)
-    removed = not os.path.isdir(issue_dir)
-    if not removed:
-        log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
-                    f"issue={issue_num} agent={agent_type} path={issue_dir}")
-    else:
-        # Issue #6508：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
-        try:
-            from src.domains.runtime.engine.worktree_guard import (
-                clear_deferred_reset_record)
-            clear_deferred_reset_record(repo_key, issue_num, agent_type,
-                                        pr_number=pr_number)
-        except Exception as _ce:  # noqa: BLE001 - 记录清理失败不影响重置结论
-            log.debug(f"workspace deferred reset record clear skipped: {_ce}")
-    return removed
+                from src.domains.runtime.engine.worktree_guard import archive_worktree_before_reset
+                _res = archive_worktree_before_reset(
+                    issue_dir, repo_key, issue_num, agent_type,
+                    token=token, base_branch=base_branch,
+                    reason=reason or "cleanup", task_id=task_id)
+                if _res.get("risk") and not _res.get("ok"):
+                    log.warning(f"repogit: worktree cleanup refused (archive failed) "
+                                f"{repo_key} issue={issue_num} agent={agent_type}: "
+                                f"{_res.get('error', '')}")
+                    return False
+            except Exception as _ge:
+                log.warning(f"repogit: reset guard failed, refuse cleanup "
+                            f"{repo_key} issue={issue_num}: {_ge}")
+                return False
+        # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
+        # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
+        release_workspace_lease(issue_dir)
+        clear_workspace_children(issue_dir)
+        base = repo_base_dir(repo_key)
+        log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
+                 f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
+        if os.path.isdir(base):
+            with _repo_lock(base):
+                try:
+                    _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
+                             token=token)
+                except Exception:
+                    pass
+        shutil.rmtree(issue_dir, ignore_errors=True)
+        _drop_fidelity_baseline(issue_dir)
+        removed = not os.path.isdir(issue_dir)
+        if not removed:
+            log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
+                        f"issue={issue_num} agent={agent_type} path={issue_dir}")
+        else:
+            # Issue #6508：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    clear_deferred_reset_record)
+                clear_deferred_reset_record(repo_key, issue_num, agent_type,
+                                            pr_number=pr_number)
+            except Exception as _ce:  # noqa: BLE001 - 记录清理失败不影响重置结论
+                log.debug(f"workspace deferred reset record clear skipped: {_ce}")
+        return removed
+    finally:
+        _persist_worktree_archive_evidence(
+            repo_key, agent_type, issue_num, task_id=task_id,
+            pr_number=pr_number)
 
 
 def rebuild_issue_workspace(repo_key: str, agent_type: str, issue_num,
@@ -12759,8 +12812,8 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
     """
     if not is_git_agent(agent_type):
         return False
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
     try:
-        issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
         if not os.path.isdir(issue_dir):
             return False
         # Issue #6508：活跃 successor 会话仍在写此工位 → 推迟重置，保留现场与未提交改动
@@ -12824,6 +12877,12 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
     except Exception as e:
         log.warning(f"repogit remove_issue_worktree_if_pushed failed {repo_key}: {e}")
         return False
+    finally:
+        # 所有保留出口（脏树存档失败/远端不可核对/未推送存档失败/异常）与删除出口
+        # 统一回填取证，避免「worktree 未清空」在 failure_info 中无标注（Issue #7091）。
+        _persist_worktree_archive_evidence(
+            repo_key, agent_type, issue_num, task_id=task_id,
+            pr_number=pr_number, worktree=issue_dir)
 
 
 def _clear_deferred_reset_for_removed_workdir(path: str) -> None:

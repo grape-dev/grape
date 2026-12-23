@@ -15,7 +15,6 @@ import pytest
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _HELPER = os.path.join(_REPO, "scripts", "grape-python.sh")
 _SCRIPT = os.path.join(_REPO, "scripts", "check-openapi-endpoints.py")
-# 指向不存在的基线：门禁走到这一步即证明解释器与 import 链都正常，结论与仓内容无关。
 _MISSING_BASELINE = ("--require-baseline", "--baseline", "no-such-openapi-baseline.json")
 
 

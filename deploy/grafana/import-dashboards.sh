@@ -31,8 +31,6 @@ DASH_DIR="$REPO/deploy/grafana/dashboards"
 GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
 GRAFANA_AUTH="${GRAFANA_AUTH:-admin:admin}"
 PROM_URL="${PROM_URL:-http://127.0.0.1:9090}"
-# Loki ruler 的规则列表不在 Prometheus /api/v1/rules 里，也不在 Grafana provisioning 里
-# —— 新增的日志规则只由 Loki ruler 加载，自检必须单独问它一次。
 LOKI_URL="${LOKI_URL:-http://127.0.0.1:3100}"
 LOKI_ORG_ID="${LOKI_ORG_ID:-}"
 CHECK_ONLY=0
@@ -224,10 +222,6 @@ PY
   [ "$rc" -ne 0 ] && _failed=$((_failed + 1))
 }
 
-# 5) 必载 alertname 清单自检（--check 时执行，fail-closed）：
-#    Prometheus /api/v1/rules ∪ Grafana provisioning alert-rules 的 alertname 并集
-#    与 alerts/expected-alertnames.txt 求差，缺失逐条打印、非 0 退出；
-#    任一 API 不可达 = 无法证明清单完整，同样按失败处理。
 _manifest_check() {
   local manifest="$REPO/deploy/grafana/alerts/expected-alertnames.txt"
   [ -f "$manifest" ] || { echo "  清单自检 SKIP: $manifest 不存在"; return 0; }
@@ -287,10 +281,6 @@ PYCHECK
   return 0
 }
 
-# 6) 必载 Loki 告警名清单自检（--check 时执行，fail-closed）：
-#    Loki ruler 的规则不经 Prometheus /api/v1/rules，也不进 Grafana provisioning
-#    —— 上一步的并集结构上证明不了它们已加载，只能直接问 ruler 一次。
-#    与 alerts/expected-alertnames.txt 分开求差：两份清单互不影响，缺一条只红一条。
 _loki_manifest_check() {
   local manifest="$REPO/deploy/grafana/alerts/expected-loki-alertnames.txt"
   [ -f "$manifest" ] || { echo "  Loki 清单自检 SKIP: $manifest 不存在"; return 0; }

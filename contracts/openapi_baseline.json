@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 476,
-  "min_endpoint_count": 428,
+  "endpoint_count": 477,
+  "min_endpoint_count": 429,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "register repos_remove/repos_migrate 403-to-502 permission-lookup change as well (#7632)",
-  "source_commit": "0e4ceabee6"
+  "change_reason": "Issue #7346 add POST /api/chat/tasks/{task_id}/cancel (chat_task_cancel) stop generation endpoint",
+  "source_commit": "25281a6dcf"
 }

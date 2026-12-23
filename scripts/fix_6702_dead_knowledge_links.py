@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """存量死链行一次性回填（Issue #6702）。
 
 背景：knowledge_sync_loop 在文件不存在时把 obs_key 置哨兵 `__not_found__`（死链终态，
@@ -18,11 +17,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.domains.mgmt.knowledge import (  # noqa: E402
+from src.domains.mgmt.knowledge import (
     OBS_KEY_NOT_FOUND, knowledge_full_path, knowledge_repo_materialized,
 )
-from src.kernel.config import log  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.config import log
+from src.kernel.session_manager import db, db_lock
 
 
 def main() -> int:

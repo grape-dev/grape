@@ -29,7 +29,6 @@ MANIFEST = os.path.join(ROOT, "deploy", "grafana", "alerts", "expected-alertname
 LOKI_MANIFEST = os.path.join(ROOT, "deploy", "grafana", "alerts", "expected-loki-alertnames.txt")
 ALERTS_YML = os.path.join(ROOT, "deploy", "alerts.yml")
 
-# 必载集合的初始范围（Issue #6686 spec）：Prometheus 侧 3 条 + Grafana 侧 2 条
 PROM_NAMES = [
     "GrapeWorkerTmpUsageWarning",
     "GrapeWorkerTmpUsageCritical",
@@ -62,9 +61,6 @@ def _alertnames_yml():
     return {r["alert"] for g in doc["groups"] for r in g["rules"] if r.get("alert")}
 
 
-# ---------------------------------------------------------------------------
-# 文件级契约
-# ---------------------------------------------------------------------------
 
 def test_manifest_exists_and_documents_how_it_is_consumed():
     text = _read(MANIFEST)
@@ -141,9 +137,6 @@ def test_tmp_rules_in_alerts_yml_unchanged():
     assert {"GrapeWorkerTmpUsageWarning", "GrapeWorkerTmpUsageCritical"} <= rules
 
 
-# ---------------------------------------------------------------------------
-# 端到端：桩 Grafana + 桩 Prometheus 驱动 --check
-# ---------------------------------------------------------------------------
 
 class _FakeAPI(http.server.BaseHTTPRequestHandler):
     """同时扮演 Grafana（/api/*）与 Prometheus（/api/v1/rules）。
@@ -154,8 +147,6 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
     prom_alertnames = []
     grafana_titles = []
     dashboard_uids = []
-    # Issue #7415：--check 现在还会问 Loki ruler（日志规则不在 Prometheus/Grafana 并集里），
-    # 桩要同时扮演 ruler，否则整套可见也会因 ruler 不可达而 fail-closed。
     loki_rule_names = _loki_names()
 
     def do_GET(self):
@@ -193,7 +184,7 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, fmt, *args):  # noqa: A002 - 与 BaseHTTPRequestHandler 签名一致
+    def log_message(self, fmt, *args):
         pass
 
 
@@ -221,7 +212,6 @@ def _run_check(grafana_port, prom_port, timeout=60):
         "GRAFANA_URL": f"http://127.0.0.1:{grafana_port}",
         "GRAFANA_AUTH": "admin:admin",
         "PROM_URL": f"http://127.0.0.1:{prom_port}",
-        # Loki ruler 与 Grafana 同桩（同一处理器也响应 /prometheus/api/v1/rules）
         "LOKI_URL": f"http://127.0.0.1:{grafana_port}",
     })
     return subprocess.run(
@@ -248,7 +238,6 @@ def test_check_fails_and_prints_each_missing_alertname():
     grafana, gport = _serve(_FakeAPI)
     prom, pport = _serve(_FakeAPI)
     _FakeAPI.grafana_titles = _repo_sre_titles()
-    # 人为缺失：两侧都不暴露 GrapeWorkerOOMKilled
     _FakeAPI.prom_alertnames = [n for n in PROM_NAMES if n != "GrapeWorkerOOMKilled"]
     try:
         proc = _run_check(gport, pport)

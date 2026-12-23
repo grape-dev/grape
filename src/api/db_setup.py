@@ -138,7 +138,6 @@ from src.domains.runtime.schema_ddl import (
     # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
-    # Issue #7549：PR 详情/评论读路径资源级台账
     _PR_READ_LEDGER_DDL,
     # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
@@ -645,7 +644,6 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # Issue #6789：PR 失败处置登记 + 介入建单票据
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
-    # Issue #7549：PR 详情/评论读路径资源级台账
     ("grape_t_pr_read_ledger", _PR_READ_LEDGER_DDL),
     # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
     ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
@@ -776,8 +774,6 @@ _NEW_TABLES.extend([
 # 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
-# 事故观测两张表（Issue #6809）：窗口桶聚合 + 事故台账，归 insight 域；
-# 存量库由注册式迁移 202612170009 补建（同批 DDL 常量）。
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
     ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
@@ -1257,7 +1253,7 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
     - strict=True（注册式迁移专用）：所有降级分支失败时 raise，fn 抛错=不盖章；
     - raise_on_guard=True：域归属守卫跳过时 raise（默认保持历史静默 False）。
     """
-    return _ddl_safety.ensure_column(
+    result = _ddl_safety.ensure_column(
         c, tbl, col, ddl,
         allow_copy=allow_copy, strict=strict, force=force,
         raise_on_guard=raise_on_guard,
@@ -1270,6 +1266,15 @@ def _ensure_column(c, tbl: str, col: str, ddl: str, allow_copy: bool = False,
         mdl_exc=_MdlWaitTimeout,
         is_mdl_timeout_fn=_is_mdl_timeout,
     )
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache)
+        _reason = f"db_setup._ensure_column:{tbl}.{col}"
+        bump_schema_epoch(c, _reason)
+        invalidate_schema_cache(_reason)
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _ensure_column({tbl}.{col}): {_e}")
+    return result
 
 
 def _rename_column_if_exists(c, tbl: str, old: str, new: str):
@@ -2606,7 +2611,6 @@ _ORG_MYSQL_TEXT_COLS = (
     ("org_member", "invited_by", "VARCHAR(36)"),
     ("org_invitation", "org_id", "VARCHAR(36)"),
     ("org_invitation", "inviter_id", "VARCHAR(36)"),
-    # 组织下派/上下文表与 _ORG_TEXT_COLS 同清单（老库旧 DDL 为 INTEGER org_id）
     ("grape_t_org_dispatch", "org_id", "TEXT"),
     ("grape_t_org_context", "org_id", "TEXT"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
@@ -4090,12 +4094,10 @@ def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
 
 
 register_migration(
-    # 202612210001~202612210003 已被 node-metrics / 组织模板节点等迁移占用（rebase 到
-    # dev-liufei 后同号不同名，执行器按 version 判定会把本迁移当「已执行」永久跳过），
-    # 顺延到空闲号 202612210004。
-    version="202612210004",
+    version="202612210006",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
+    domains=("runtime",),
     fn=_fn_backfill_events_terminal_completed_at_2233,
 )
 
@@ -4894,6 +4896,15 @@ def _run_migrations_with_conn(conn, registry: Optional[List[Migration]] = None,
                 # 可能更换，逐条重发保证生效）
                 _ensure_migration_session_lock_timeout()
                 mig.fn()
+                try:
+                    from src.domains.runtime.schema_probe import (
+                        bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+                    _reason = f"migration:{mig.version}:{mig.name}"
+                    bump_schema_epoch(conn, _reason)
+                    _inv_schema(_reason)
+                except Exception as _e:
+                    log.warning(f"schema cache invalidation failed after migration "
+                                f"{mig.version} {mig.name}: {_e}")
         except _MdlWaitTimeout as e:
             holders = mdl_holders(e)
             log.error(
@@ -5238,6 +5249,13 @@ def _run_all_migrations():
         _migrate_issue_created_by()
     except Exception as _e:
         log.warning(f"Issue #805 issue created_by migration failed: {_e}")
+    try:
+        from src.domains.runtime.schema_probe import (
+            bump_schema_epoch, invalidate_schema_cache as _inv_schema)
+        bump_schema_epoch(db, "db_setup._run_all_migrations")
+        _inv_schema("db_setup._run_all_migrations")
+    except Exception as _e:
+        log.warning(f"schema cache invalidation failed after _run_all_migrations: {_e}")
 
 
 def _migrate_issue_vcs_exists():
@@ -13404,6 +13422,22 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# Issue #7146：会话临时根空间预检指标列。worker 无 /metrics 端点，回退/高占用/阻断
+# 计数必须随心跳落库才能由控制面按 host 转序列（同 #4445/#5370）。
+from src.domains.runtime.migrations.session_tmpdir_metrics_columns import (
+    add_session_tmpdir_metrics_columns as _fn_session_tmpdir_metrics_columns,
+    verify_session_tmpdir_metrics_columns as _post_session_tmpdir_metrics_columns,
+)
+register_migration(
+    # 取号 202612210004：202612210003 已被 issue7074 review-pass 快照列合入占用（同号异名台账会永久跳过）。
+    version="202612210004",
+    name="issue7146-session-tmpdir-metrics-columns",
+    kind="safe",
+    fn=_fn_session_tmpdir_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_session_tmpdir_metrics_columns,
+)
+
 # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标列。
 # worker 最小依赖不含 prometheus_client（Issue #2923）且无 /metrics 端点——
 # 进程内 Gauge 在真实拓扑永不暴露，GrapeCodeartsTasksResidualHigh 永不触发。
@@ -13422,17 +13456,12 @@ register_migration(
     post_check=_post_codearts_tasks_metrics_columns,
 )
 
-# Issue #6708：opencode 共享状态库治理 + 探活失败归因指标列（注册式迁移，
-# safe + post_check）。心跳 UPDATE 的 SET 列表包含这 8 列，列不存在即 1054 断心跳
-# ——口径同 #3773/#4445：新增列只登记注册式迁移，不写冻结老轨。
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
 )
-# 取号 202612220001：#6780 历史 scene-comments 迁移已盖章 202612140003（见
-# tests/api/test_issue6780_scene_comments.py），不得复用；本迁移顺延到未使用的空闲新号。
 register_migration(
-    version="202612220001",
+    version="202612230001",
     name="issue6708-opencode-probe-metrics-columns",
     kind="safe",
     fn=_fn_opencode_metrics_columns,
@@ -15448,13 +15477,7 @@ register_migration(
     post_check=_post_pr_note_dispatch_dedupe,
 )
 
-# ===== [Issue #6809] 事故观测两张表（窗口桶聚合 + 事故台账）=====
-# db_lock 长持有采样与网关 5xx 计数只落 10min 窗口桶聚合值；台账以
-# 「窗口桶 + 首个命中上游」去重，同一事故二次命中只累计不新建。
-# 表归 insight（写路径 metric_rollup.py / alerts.py 同域读写），新装库由
-# _NEW_TABLES 登记同一批 DDL 常量；存量库靠本条 safe 迁移补建。
-# 取号 202612170009：202612170003 与 ensure-pr-review-dedupe-keys-table 撞号，顺延取空闲号。
-from src.domains.insight.migrations.incident_windows import (  # noqa: E402
+from src.domains.insight.migrations.incident_windows import (
     ensure_incident_tables as _fn_ensure_incident_tables,
     verify_incident_tables as _postcheck_incident_tables,
 )
@@ -15467,17 +15490,11 @@ register_migration(
     post_check=_postcheck_incident_tables,
 )
 
-# ===== [Issue #7595] 分支守卫锁库两表补齐（202612190004）=====
-# distributed_locks 此前仅在新装库建表清单；branch_guard_state 由 202611110001
-# （缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。存量库与 worker
-# 下发库由本迁移在 runtime 域 owner 连接上幂等补建两表，post_check 验表与主键。
-from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # noqa: E402
+from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (
     MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
 )
 register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
-# ===== Issue #7549：PR 详情/评论读路径资源级台账表（202612190005）=====
-# 存量库启动补建；新装库由 _NEW_TABLES 同 DDL 建表，两处幂等。
-from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
+from src.domains.runtime.migrations.pr_read_ledger import (
     ensure_pr_read_ledger_table as _fn_pr_read_ledger,
     verify_pr_read_ledger_table as _post_pr_read_ledger,
 )
@@ -15578,7 +15595,7 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
-# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612230002）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
@@ -15591,14 +15608,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210003",
+            "migration": "202612230002",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210003",
+    version="202612230002",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -15673,13 +15690,74 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
 
-# ===== grape-context target base_branch column (Issue #7716) =====
+# ===== Issue #7074：review-pass 可回读快照列（202612210003）=====
+# review-pass 的 processing / 末节点归一分支此前只改 status，不落任何可回读字段；
+# 本列存 pass 快照，供 issues detail.review_point 投影轮次/head/evidence/时间/结果。
+# 取号 202612210003：202612160006 已被 issue6887 proc-orphan 指标列占用，同号异名会被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.issue_review_pass_record import (  # noqa: E402
+    add_review_pass_record_column as _fn_review_pass_record,
+    verify_review_pass_record_column as _post_review_pass_record,
+)
+register_migration(
+    version="202612210003",
+    name="issue7074-review-pass-record-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_review_pass_record,
+    post_check=_post_review_pass_record,
+)
+
+# ===== Issue #7179：A2A 事件派发幂等台账（202612210005）=====
+# 同一 (repo, pr, head_sha) 的 a2a 复审被并发派发到多个副本时，派发层以该
+# 台账折叠为一次执行；无 head 锚点的事件回落事件 seq 键。新表只登记式迁移
+# 对存量库生效。取号：本树既有最大号 202612210004 已被占用（202612170005/6
+# 为 llm-broker 迁移占用），本表与单槽台账顺延取 202612210005，单槽台账后改号 202612220002（原 202612210006 与 !4447 撞号），
+# 避免同号异名被版本表判已执行而永久跳过。
+from src.domains.runtime.migrations.a2a_event_dispatch_dedupe import (  # noqa: E402
+    ensure_a2a_event_dispatch_dedupe_table as _fn_a2a_event_dispatch_dedupe,
+    verify_a2a_event_dispatch_dedupe_table as _post_a2a_event_dispatch_dedupe,
+)
+register_migration(
+    version="202612210005",
+    name="issue7179-a2a-event-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_a2a_event_dispatch_dedupe,
+    post_check=_post_a2a_event_dispatch_dedupe,
+)
+
+# ===== Issue #7179：报告发布单槽台账（202612220002）=====
+# 同一幂等键的报告按 marker 归到单槽，并发发布只落地一条评论。
+# 迁移号改自 202612210006：与 MR !4447（dev 侧另一迁移）撞号，改取本日
+# 未占用顺延号 202612220002（本 MR 已用 202612210005 / 202612220001，
+# dev 侧既有最大号 202612210004，均不撞）。
+from src.domains.runtime.migrations.report_slot import (  # noqa: E402
+    ensure_report_slot_table as _fn_report_slot,
+    verify_report_slot_table as _post_report_slot,
+)
+register_migration(
+    version="202612220002",
+    name="issue7179-report-slot-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_report_slot,
+    post_check=_post_report_slot,
+)
+
+# ===== Issue #7715：events.pr_number 影子列 + 结构化账本索引（202612220001）=====
+# QA/PR 账本查询从 payload LIKE 全串扫迁到 (repo_key, pr_number, seq) 索引；
+# 新装库由 runtime/schema_ddl 带列，存量库由本迁移补列/回填/建索引（含回滚函数）。
+from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E402
+    MIGRATION as _M_EVENTS_PR_NUMBER,
+)
+register_migration(**_M_EVENTS_PR_NUMBER)
+
 from src.domains.mgmt.migrations.grape_context_target_base_branch import (  # noqa: E402
     ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
     verify_grape_context_target_base_branch as _post_gc_target_base_branch,
 )
 register_migration(
-    version="202612220002",
+    version="202612230003",
     name="issue7716-grape-context-target-base-branch",
     kind="safe",
     domains=("mgmt",),

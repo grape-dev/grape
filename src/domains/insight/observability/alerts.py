@@ -46,13 +46,9 @@ SANDBOX_SETUP_WINDOW_SEC = 300
 #: 读 sweeper 同源 env（WAITING_CLAIM_TIMEOUT_SECONDS / WAITING_CLAIM_NO_SESSION_TIMEOUT_SECONDS），
 #: 避免「sweeper 阈值调低已发信号、告警仍按 900/600 不响」的口径分叉（默认值见 waiting_claim）。
 
-#: Issue #6809：db_lock 长持有 × 网关 5xx 联合事故规则名（kind='joint'，专用段求值）
 JOINT_RULE_NAME = "db_lock_5xx_joint"
-#: 事故台账表（去重键唯一）：同窗口同上游的事故只建一条，二次命中累计 replay_count
 JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
-#: 同事故族（同上游）的覆盖 issue 回查窗口：与 6h 兜底回扫同口径
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
-#: 兜底扫描的节拍（小时桶键 → 上次扫描时刻，跨轮持久于进程内）
 _joint_fallback_last_hour: str = ""
 
 SEED_RULES: List[Dict[str, Any]] = [
@@ -305,9 +301,6 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "important", "seed_source": "GrapeGsbWriteAmbiguousBrownout",
         "description": "写歧义发生在 ≥2 个 GSB 实例（跨实例 brownout，非单实例劣化）",
     },
-    # Issue #6809：db_lock 长持有 × 网关 5xx 联合事故告警。kind='joint' 不走通用
-    # 指标求值（AND 条件跨两个指标源），由 evaluate_joint_incident 专用段求值；
-    # 去重键 = 10min 窗口桶 + 首个命中上游，同桶二次命中只累计不新建。
     {
         "name": JOINT_RULE_NAME, "kind": "joint", "level": "platform",
         "metric": "db_lock_5xx_joint",
@@ -439,7 +432,7 @@ def pr_family_alert_rows(rows: List[Dict[str, Any]], age_threshold_hours: float,
         non_age = [c for c in codes if c != _pf.BLOCK_AGE]
         age = float(r.get("age") or 0.0)
         if r.get("parent_pr"):
-            continue                     # 阻塞于父 PR：不独立告警
+            continue
         base = {
             "repo_key": r.get("repo_key") or "", "pr": int(r.get("pr") or 0),
             "issue": r.get("issue") or "", "base": r.get("base") or "",
@@ -1081,7 +1074,7 @@ def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
                     c.execute(f"DELETE FROM {table} WHERE {col} IS NOT NULL"
                               f" AND {col} != '' AND {col} < ?", (cutoff,))
                     extra += int(c.rowcount or 0)
-                except Exception as te:  # noqa: BLE001 - 旧库尚未建表时跳过该表
+                except Exception as te:
                     log.debug(f"obs cleanup skipped {table}: {te}")
             db.commit()
         total = n + extra
@@ -1283,7 +1276,6 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
-# ---------------------------------------------------------------- 联合事故段（Issue #6809）
 
 def _joint_rule_row() -> Optional[Dict[str, Any]]:
     """联合规则的启用行（未 seed / 被停用 → None，本段整体跳过）。"""
@@ -1296,7 +1288,6 @@ def _joint_rule_row() -> Optional[Dict[str, Any]]:
     return None
 
 
-#: 采样 sink 是否已装（看门狗 → metric_rollup 进程内累加器）
 _joint_sink_installed: bool = False
 
 
@@ -1556,8 +1547,6 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                 total = sum(int(r.get("cnt") or 0) for r in rows)
                 if total <= _policy.JOINT_HTTP_5XX_THRESHOLD:
                     continue
-                # 首个上游取桶内计数最大者、并列取上游名升序首行：与联合段同一排序，
-                # 两段才对同一事故算出同一去重键
                 head = min(rows, key=lambda r: (-int(r.get("cnt") or 0), str(r.get("service") or "")))
                 peaks.append({"bucket": bucket, "total": total,
                               "first_upstream": str(head.get("service") or "")})
@@ -1573,7 +1562,6 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                 dedup = _policy.joint_dedup_key(bucket, service)
                 _led = _joint_ledger_row(c, dedup)
                 if _led:
-                    # 同事故已建档：跳过建档；族内覆盖 issue 若后登记仍回填空链接行
                     if not _led["linked_issue"]:
                         _link = _covering_issue_link(c, bucket, service)
                         if _link:
@@ -1844,8 +1832,6 @@ def evaluate_rules() -> Dict[str, Any]:
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
 
-    # Issue #6809：联合事故段（窗口桶 flush + AND 判定 + 台账去重）与 6h 兜底回扫。
-    # 兜底只在「本小时无新族」（本轮零新事件）时执行，且每小时至多一次。
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}
     fallback_stats: Dict[str, Any] = {}

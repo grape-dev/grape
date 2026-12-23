@@ -101,7 +101,6 @@ def ensure_notify_outbox_columns(conn) -> list:
             conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {name} {ddl}")
         except Exception as e:
             if is_duplicate_column_error(e):
-                # 探测与 ALTER 之间另一进程已补上：列已在位，幂等达成。
                 continue
             _log.warning("[004] add column %s with full DDL failed (%s); "
                          "retrying as bare TEXT", name, e)

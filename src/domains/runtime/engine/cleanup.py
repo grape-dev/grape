@@ -310,6 +310,11 @@ class _ReplicaLock:
             self._conn, self._held = None, False
 
 
+def replica_lock(key: str) -> _ReplicaLock:
+    """跨副本命名锁的公开入口：sweeper 之外的调用方不必依赖私有类。"""
+    return _ReplicaLock(key)
+
+
 _CHAT_STATUS_IDX_READY = False
 
 
@@ -812,8 +817,6 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _kind == "tool_call":
                     _d.setdefault("last_tool_call_at", float(_e))
                     _d.setdefault("last_effective_progress_at", float(_e))
-                    # 行按 id DESC 首见即最新一条工具行：只有它是在飞 tool_use 时才存在
-                    # 在飞起点，更早的 tool_use 已被回执覆盖（见 task_activity.open_tool_epoch）。
                     if "tool_open_since" not in _d:
                         _d["tool_open_since"] = (
                             float(_e) if str(mtype or "").strip().lower()
@@ -1146,7 +1149,6 @@ def _recover_dead_events(dead: list) -> int:
                 f"WHERE event_seq IN ({ph}) AND status IN ('completed','failed','cancelled') "
                 f"ORDER BY created_at ASC", dead)
             for _s, _st, _ec, _tid in _tc.fetchall():
-                # 同一 event_seq 多条重试任务时以最新任务为准（结论回填须限定任务 id）
                 _terminal_by_seq[_s] = (_st, _ec, _tid)
     except Exception as _te:
         log.warning(f"sweeper: terminal task lookup failed: {_te}")
@@ -1827,12 +1829,10 @@ def sweep_disk_retention_once() -> dict:
         cleaned += _sweep_codearts_task_dirs()
     except Exception as e:  # noqa: BLE001
         log.warning(f"sweeper codearts tasks sweep failed: {e}")
-    # Issue #6708：opencode 共享状态库按保留窗口回收 + VACUUM。回收失败显式上报
-    # （审计/metric= 日志），但不摘流——锁/活跃会话导致的瞬时跳过不应让节点停领。
     try:
         _oc = _sweep_opencode_state_db()
         cleaned += int(_oc.get("cleaned") or 0)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"sweeper opencode state.db retention failed: {e}")
     _sweep_worker_logs()
     state = "cleanup_failed" if failed else ""
@@ -2230,10 +2230,17 @@ def _sweep_tmp_residuals() -> int:
     return cleaned
 
 def tmp_janitor_metrics_snapshot() -> dict:
-    return {
+    snap = {
         "tmp_janitor_removed_items_total": int(_tmp_janitor_items_total),
         "tmp_janitor_removed_bytes_total": float(_tmp_janitor_bytes_total),
     }
+    # Issue #7146：会话临时根的空间前置探测与既有 /tmp janitor 指标同口径暴露——
+    # 回退/高占用/fail-fast 都是 /tmp 水位问题的前兆，巡检在一个 snapshot 里看全。
+    from src.domains.runtime.engine.session_tmpdir import (
+        session_tmpdir_metrics_snapshot,
+    )
+    snap.update(session_tmpdir_metrics_snapshot())
+    return snap
 
 
 def _tmp_janitor_match(name: str) -> bool:

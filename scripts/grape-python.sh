@@ -1,19 +1,6 @@
 #!/bin/bash
-# 门禁脚本共用的 Python 解释器选择（Issue #6495）：check-all.sh、Makefile lint 与直调门禁
-# 脚本（check-openapi-endpoints.py）都从这里取解释器。
-#
-# 候选顺序：GRAPE_PYTHON → /opt/grape/.venv → 仓库 .venv → ~/grape/.venv → python3。
-# 探测面 = 门禁脚本运行的运行期依赖闭包（fastapi/sqlalchemy/pymysql/bcrypt/yaml）；
-# 在这些依赖齐备的候选里优先带 ruff 的解释器（F811 门禁需要 ruff，齐备者能跑完整个门禁）。
-#
-# GRAPE_PYTHON 是显式指定：它缺依赖或不存在时直接失败并给出装包指引，不回退到候选链。
-# 候选链全不可用时同样打印装包指引并 exit 1，调用方据此中止而不是回退到缺依赖的 python3。
-#
-# 用法：
-#   bash scripts/grape-python.sh                 # stdout = 选中的解释器；失败 exit 1
-#   bash scripts/grape-python.sh --adequate PATH # PATH 是否满足运行期依赖，rc 0/1，无输出
 _RUNTIME_PROBE='import fastapi, sqlalchemy, pymysql, bcrypt, yaml'
-_RUNTIME_FACE="${_RUNTIME_PROBE#*import }"   # 指引用的依赖清单，与探针同源
+_RUNTIME_FACE="${_RUNTIME_PROBE#*import }"
 
 _guide() {
   echo "[FATAL] $1" >&2

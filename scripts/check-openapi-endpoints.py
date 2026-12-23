@@ -66,10 +66,7 @@ def _reexec_adequate_interpreter() -> None:
         print(detail or f"FAIL: 解释器探测失败（{_HELPER} 无输出）", file=sys.stderr)
         sys.exit(1)
     exe = shutil.which(selected.stdout.strip()) or selected.stdout.strip()
-    # 按「调用的解释器路径」比较而不是 realpath：两个 venv 常把 bin/python 软链到同一个基础
-    # 解释器，realpath 相同但 site-packages 不同，跳过 re-exec 会继续在缺依赖的 venv 里崩。
     if os.path.abspath(exe) == os.path.abspath(sys.executable):
-        # 同一解释器再 exec 一遍只会循环，依赖面不会变：按探测结论中止。
         print(f"FAIL: 当前解释器 {sys.executable} 缺门禁运行期依赖，且 {_HELPER} 选中的是同一"
               "解释器；请按其指引装依赖后重跑。", file=sys.stderr)
         sys.exit(1)

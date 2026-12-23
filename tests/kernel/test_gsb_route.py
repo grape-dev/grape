@@ -55,7 +55,7 @@ def clean_route_env(monkeypatch):
                 "GRAPE_GSB_ROUTE_TTL"):
         monkeypatch.delenv(key, raising=False)
     from src.kernel.gsb.client import reset_candidate_state
-    reset_candidate_state()      # 候选摘除/熔断是进程级状态，逐用例隔离
+    reset_candidate_state()
     route_config.ensure_table()
 
     def _wipe():

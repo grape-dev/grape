@@ -23,10 +23,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 同目录模块（ratchet_common）在「直接执行」与「按路径加载」两种入口下都要可解析
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import ratchet_common  # noqa: E402
+import ratchet_common
 
 NAME = "undefined-names"
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,7 +67,7 @@ def load_baseline() -> int | None:
         return 0
     try:
         return int(json.loads(BASELINE.read_text(encoding="utf-8"))["undefined_names"])
-    except Exception as exc:  # noqa: BLE001 - 基线损坏不能回退成 0 静默放行
+    except Exception as exc:
         print(f"✗ {NAME}: 基线文件不可解析（{BASELINE.relative_to(ROOT)}）: {exc}；"
               f"需刷新基线（--update）", file=sys.stderr)
         return None

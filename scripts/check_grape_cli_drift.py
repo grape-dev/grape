@@ -25,9 +25,16 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
+
+# Run standalone from any cwd: put the repo root on sys.path so the shared resolver
+# in src.kernel.cli_version is importable (single source with the runtime check).
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from src.kernel.cli_version import resolve_cli_binary as _resolve_binary  # noqa: E402
 
 PREFIX = "[grape-cli-drift]"
 REQUIRED_OPTION = "--sha"
@@ -35,13 +42,6 @@ PROBE_ARGV = ["git-repo", "commits", "--help"]
 # `--sha` as a standalone long option in the help output (avoid matching
 # `--sha-xxx` style options if upstream ever adds one).
 _SHA_RE = re.compile(r"(?<![\w-])--sha(?![\w-])")
-
-
-def _resolve_binary(raw: str) -> str | None:
-    """Return an executable path for the configured binary, or None."""
-    if os.sep in raw or (os.altsep and os.altsep in raw):
-        return raw if os.path.isfile(raw) else None
-    return shutil.which(raw)
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:

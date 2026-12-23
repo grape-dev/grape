@@ -131,7 +131,7 @@ class TestStaleLogIsolation:
         anchor = text.find("$workerLog = Join-Path $workerLogDir")
         assert anchor != -1
         offset = text.find("$agentLogOffset = 0L", anchor)
-        start = text.find('Start-Process -FilePath "powershell.exe"', anchor)
+        start = text.find("Start-WorkerLauncher $startScript", anchor)
         assert offset != -1 and start != -1 and offset < start, \
             "必须在启动新 agent 之前采样日志水位（否则上轮残留行会参与本轮判定）"
 

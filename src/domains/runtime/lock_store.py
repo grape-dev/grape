@@ -35,7 +35,7 @@ def is_readonly_error(exc: BaseException | None) -> bool:
     if exc is None:
         return False
     code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) == 8:  # SQLITE_READONLY 家族
+    if isinstance(code, int) and (code & 0xFF) == 8:
         return True
     text = str(exc).lower()
     markers = (
@@ -118,7 +118,6 @@ def fallback_tx():
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    # timeout=5 为 sqlite3 默认值；busy_timeout=5000 与 session_manager.py 主库同口径（既有实现同值，五源登记）。
     conn = sqlite3.connect(path, check_same_thread=False, timeout=5)
     try:
         with contextlib.suppress(Exception):

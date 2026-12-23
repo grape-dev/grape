@@ -9,11 +9,17 @@
    - ``grape_tmpfs_used_ratio{mount}``             tmpfs 使用率（0~1）
    - ``grape_tmp_janitor_removed_items_total``     本进程累计清理条目数
    - ``grape_tmp_janitor_removed_bytes_total``     本进程累计释放字节数
+   - ``grape_session_tmpdir_space_fallback_total`` 会话临时根因空间预检失败回退的次数
+   - ``grape_session_tmpdir_high_usage_total``     会话临时根命中高水位阈值的次数
+   - ``grape_session_tmpdir_unavailable_total``    候选目录全不可用、启动前阻断的次数
 2. worker 节点（心跳落 ``runtime_credentials`` 后由控制面按 host 采样，同 Issue #3773
    的 ``grape_acp_state_db_*`` 通道）：
    - ``grape_node_tmp_used_ratio{host}``                  节点 /tmp 使用率（0~1）
    - ``grape_node_tmp_janitor_removed_items_total{host}``  节点累计清理条目数
    - ``grape_node_tmp_janitor_removed_bytes_total{host}``  节点累计释放字节数
+   - ``grape_node_session_tmpdir_space_fallback_total{host}``  节点会话临时根空间回退次数
+   - ``grape_node_session_tmpdir_high_usage_total{host}``      节点会话临时根高水位次数
+   - ``grape_node_session_tmpdir_unavailable_total{host}``     节点候选全不可用阻断次数
 
 通路 2 是必要的：worker 最小依赖不含 ``prometheus_client``（Issue #2923），远端 agent
 进程也**没有** ``/metrics`` 端点，只有心跳能把节点数据带回控制面。若只依赖通路 1，
@@ -41,9 +47,16 @@ from src.domains.insight.observability.node_series import (
 _tmp_ratio_gauge = None
 _janitor_items_gauge = None
 _janitor_bytes_gauge = None
+# Issue #7146：注入前空间探测的回退/高占用累计量，与 janitor 累计量同一 snapshot 口径。
+_session_space_fallback_gauge = None
+_session_high_usage_gauge = None
+_session_unavailable_gauge = None
 _node_ratio_gauge = None
 _node_janitor_items_gauge = None
 _node_janitor_bytes_gauge = None
+_node_session_space_fallback_gauge = None
+_node_session_high_usage_gauge = None
+_node_session_unavailable_gauge = None
 # 上一轮成功导出过的 host 集合：本轮消失（心跳转失联/行被删）的 host 必须把已导出的
 # 标签序列 `remove()` 掉，否则 prometheus_client 的 labeled children 会带着最后一次
 # 读数一直暴露到进程重启（QA 第三轮 Required）。
@@ -51,9 +64,12 @@ _exported_node_hosts: set[str] = set()
 
 
 def install(registry) -> None:
-    """把 6 个 gauge 注册进指定 registry（observability.__init__ 调用，幂等）。"""
+    """把 tmp 水位与清理量 gauge 注册进指定 registry（observability.__init__ 调用，幂等）。"""
     global _tmp_ratio_gauge, _janitor_items_gauge, _janitor_bytes_gauge
+    global _session_space_fallback_gauge, _session_high_usage_gauge, _session_unavailable_gauge
     global _node_ratio_gauge, _node_janitor_items_gauge, _node_janitor_bytes_gauge
+    global _node_session_space_fallback_gauge, _node_session_high_usage_gauge
+    global _node_session_unavailable_gauge
     if _tmp_ratio_gauge is not None:
         return
     _tmp_ratio_gauge = Gauge(
@@ -68,6 +84,19 @@ def install(registry) -> None:
         "grape_tmp_janitor_removed_bytes_total",
         "Cumulative bytes freed by the /tmp task-derived residual janitor.",
         registry=registry)
+    _session_space_fallback_gauge = Gauge(
+        "grape_session_tmpdir_space_fallback_total",
+        "Cumulative session temp-dir candidates rejected by the remaining-space preflight.",
+        registry=registry)
+    _session_high_usage_gauge = Gauge(
+        "grape_session_tmpdir_high_usage_total",
+        "Cumulative session temp-dir space preflights that found usage at/above the "
+        "configured high-water threshold.",
+        registry=registry)
+    _session_unavailable_gauge = Gauge(
+        "grape_session_tmpdir_unavailable_total",
+        "Cumulative task starts blocked because no session temp-dir candidate was usable.",
+        registry=registry)
     _node_ratio_gauge = Gauge(
         "grape_node_tmp_used_ratio",
         "tmp mount usage ratio (0~1) reported by a worker node heartbeat.",
@@ -81,6 +110,21 @@ def install(registry) -> None:
         "grape_node_tmp_janitor_removed_bytes_total",
         "Cumulative bytes freed by the /tmp residual janitor on a worker node "
         "(reported by heartbeat).",
+        ["host"], registry=registry)
+    _node_session_space_fallback_gauge = Gauge(
+        "grape_node_session_tmpdir_space_fallback_total",
+        "Cumulative session temp-dir candidates rejected by the remaining-space preflight "
+        "on a worker node (reported by heartbeat).",
+        ["host"], registry=registry)
+    _node_session_high_usage_gauge = Gauge(
+        "grape_node_session_tmpdir_high_usage_total",
+        "Cumulative session temp-dir space preflights that found usage at/above the "
+        "configured high-water threshold on a worker node (reported by heartbeat).",
+        ["host"], registry=registry)
+    _node_session_unavailable_gauge = Gauge(
+        "grape_node_session_tmpdir_unavailable_total",
+        "Cumulative task starts blocked because no session temp-dir candidate was usable "
+        "on a worker node (reported by heartbeat).",
         ["host"], registry=registry)
 
 
@@ -106,6 +150,15 @@ def collect_tmp_usage() -> None:
             snap = tmp_janitor_metrics_snapshot()
             _janitor_items_gauge.set(int(snap.get("tmp_janitor_removed_items_total", 0)))
             _janitor_bytes_gauge.set(float(snap.get("tmp_janitor_removed_bytes_total", 0.0)))
+            if _session_space_fallback_gauge is not None:
+                _session_space_fallback_gauge.set(
+                    int(snap.get("session_tmpdir_space_fallback_total", 0)))
+            if _session_high_usage_gauge is not None:
+                _session_high_usage_gauge.set(
+                    int(snap.get("session_tmpdir_high_usage_total", 0)))
+            if _session_unavailable_gauge is not None:
+                _session_unavailable_gauge.set(
+                    int(snap.get("session_tmpdir_unavailable_total", 0)))
         except Exception:
             pass
         _collect_node_tmp_metrics()
@@ -114,9 +167,11 @@ def collect_tmp_usage() -> None:
 
 
 def _drop_node_series(host: str) -> None:
-    """把某 host 的 3 条节点 gauge 序列摘掉（实现收敛在 observability.node_series）。"""
+    """把某 host 的节点 gauge 序列摘掉（实现收敛在 observability.node_series）。"""
     _drop_node_series_shared(
-        (_node_ratio_gauge, _node_janitor_items_gauge, _node_janitor_bytes_gauge),
+        (_node_ratio_gauge, _node_janitor_items_gauge, _node_janitor_bytes_gauge,
+         _node_session_space_fallback_gauge, _node_session_high_usage_gauge,
+         _node_session_unavailable_gauge),
         host)
 
 
@@ -132,7 +187,10 @@ def _collect_node_tmp_metrics() -> None:
     """
     global _exported_node_hosts
     if _node_ratio_gauge is None or _node_janitor_items_gauge is None \
-            or _node_janitor_bytes_gauge is None:
+            or _node_janitor_bytes_gauge is None \
+            or _node_session_space_fallback_gauge is None \
+            or _node_session_high_usage_gauge is None \
+            or _node_session_unavailable_gauge is None:
         return
     try:
         from src.domains.runtime import public as _rt_public
@@ -141,8 +199,9 @@ def _collect_node_tmp_metrics() -> None:
         return
     best: dict[str, tuple] = {}
     for row in rows or []:
-        values = list(row) + [None] * 6
-        device_name, name, tmp_percent, items, freed, last_seen = values[:6]
+        values = list(row) + [None] * 9
+        (device_name, name, tmp_percent, items, freed, last_seen,
+         space_fallback, high_usage, unavailable) = values[:9]
         host = str(device_name or name or "unknown")
         if _last_seen_stale(last_seen):
             # 失联节点（同 host 若还有新鲜行，下面照常按最优行覆盖）
@@ -153,14 +212,19 @@ def _collect_node_tmp_metrics() -> None:
             rank = 0.0
         current = best.get(host)
         if current is None or rank > current[0]:
-            best[host] = (rank, items, freed)
+            best[host] = (rank, items, freed, space_fallback, high_usage, unavailable)
     # 先摘掉本轮不再新鲜的 host（曾导出 → 转失联 / 行被删），再重放新鲜行：
     # 顺序反了会让「本轮刚好复活的 host」被自己上一次的 remove 抹掉。
     for host in _exported_node_hosts - set(best):
         _drop_node_series(host)
-    for host, (_percent, items, freed) in best.items():
+    for host, (_percent, items, freed, space_fallback,
+               high_usage, unavailable) in best.items():
         ratio = min(max(float(_percent or 0) / 100.0, 0.0), 1.0)
         _node_ratio_gauge.labels(host=host).set(ratio)
         _node_janitor_items_gauge.labels(host=host).set(float(items or 0))
         _node_janitor_bytes_gauge.labels(host=host).set(float(freed or 0))
+        _node_session_space_fallback_gauge.labels(host=host).set(
+            float(space_fallback or 0))
+        _node_session_high_usage_gauge.labels(host=host).set(float(high_usage or 0))
+        _node_session_unavailable_gauge.labels(host=host).set(float(unavailable or 0))
     _exported_node_hosts = set(best)

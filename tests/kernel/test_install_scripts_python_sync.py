@@ -124,7 +124,6 @@ def test_worker_pick_python_returns_single_executable_path(tmp_path):
 
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    # 解释器装在含空格的目录：调用方不加引号即失败，回传值必须可被引号包裹执行。
     interp_dir = tmp_path / "Program Files" / "Python312"
     interp_dir.mkdir(parents=True)
     interp = interp_dir / "python.exe"
@@ -136,7 +135,6 @@ def test_worker_pick_python_returns_single_executable_path(tmp_path):
         encoding="utf-8")
     launcher.chmod(0o755)
 
-    # PATH 只留启动器目录：发现链必然落到 py -3 分支，不被系统 python3 截胡。
     script = _extract_function(src, "pick_python") + """
 PY="$(pick_python || true)"
 printf '%s' "$PY"

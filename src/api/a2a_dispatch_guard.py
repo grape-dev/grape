@@ -34,6 +34,12 @@ A2A_DISPATCH_STORM_THRESHOLD = int(os.getenv("A2A_DISPATCH_STORM_THRESHOLD", "2"
 ISSUE_NODE_INFLIGHT_REASON = "issue_node_inflight_mutex"
 _ISSUE_NODE_AGENT = "issue"
 
+# Issue #7120：同 Issue 编码在途互斥。排队中的编码事件不占阶段守卫，新的非排队
+# 编码派发会通过守卫并落成第二条事件，排队事件 drain 后形成两个编码会话并行。
+# 命中即拒绝新派发，并在响应/审计里给出在途会话的 task id 与分支。
+CODING_NODE_INFLIGHT_REASON = "coding_node_inflight_mutex"
+_CODING_AGENT = "coding"
+
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
 _ACTIVE_STATUS = ("running", "dispatched")
 # 仅 completed 计入时间窗去重；failed/cancelled/timeout 属失败/取消，应允许立即重试。
@@ -320,7 +326,8 @@ def find_active_duplicate(repo_key: str, issue_number, target_agent: str,
                           scene_id: str, context_key: str = "",
                           window_seconds: int | None = None,
                           include_same_context: bool = False,
-                          exclude_seq: int = 0) -> dict:
+                          exclude_seq: int = 0,
+                          exclude_seqs: set | None = None) -> dict:
     """同 Issue + 同场景 + 同目标 agent 在短窗内存在活跃事件时返回该事件。
 
     默认仅命中「请求上下文键非空且与活跃事件上下文不同」的场景（Issue #1770
@@ -348,6 +355,8 @@ def find_active_duplicate(repo_key: str, issue_number, target_agent: str,
         return {}
     for seq, created_at, status, row_scene, payload_raw in rows:
         if _is_excluded(seq, exclude_seq):
+            continue
+        if exclude_seqs and int(seq) in exclude_seqs:
             continue
         dt = _parse_ts(created_at)
         if dt is None or dt < cutoff:
@@ -430,13 +439,81 @@ def detect_dispatch_storm(repo_key: str, issue_number, target_agent: str,
     return {"count": count, "alerted": alerted, "window": window}
 
 
+def _find_inflight_coding_node(repo_key: str, issue_number, exclude_seq: int = 0) -> dict:
+    """同单在途编码事件查询（fail-open：查询失败返回 {}，不误杀派发）。"""
+    try:
+        from src.api.event_store import find_inflight_issue_node
+        return find_inflight_issue_node(
+            repo_key, f"#{issue_number}", exclude_seq=exclude_seq,
+            agent_type=_CODING_AGENT) or {}
+    except Exception as e:  # noqa: BLE001 - 查询失败按无在途放行
+        log.warning(f"A2A guard: coding in-flight query failed: {e}")
+        return {}
+
+
+def _coding_branch_hint(issue_number, pr_number) -> str:
+    """在途编码会话的开发分支名（``feat/issue-<n>[-pr-<p>]``，失败返空）。
+
+    分支命名复用交付侧 ``repogit._issue_branch``，避免两处各持一份命名约定。
+    """
+    try:
+        from src.kernel.issue_ident import native_issue_number
+        from src.domains.runtime.engine.repogit import _issue_branch
+        num = native_issue_number(issue_number)
+        if not num:
+            return ""
+        return _issue_branch(num, pr_number)
+    except Exception:  # noqa: BLE001 - 提示分支推导失败不阻断互斥
+        return ""
+
+
+def _inflight_coding_hint(issue_number, inflight: dict) -> dict:
+    """在途编码会话的 task id / 分支提示（best-effort，缺失留空不伪造）。"""
+    seq = int((inflight or {}).get("seq") or 0)
+    task_id = ""
+    if seq > 0:
+        try:
+            from src.domains.runtime import public as runtime_public
+            task_id = str(runtime_public.latest_task_id_for_event(seq) or "")
+        except Exception as e:  # noqa: BLE001 - 提示读取失败不影响互斥判定
+            log.debug(f"A2A guard: inflight coding task lookup failed seq={seq}: {e}")
+    return {"inflight_seq": seq,
+            "inflight_task_id": task_id,
+            "inflight_branch": _coding_branch_hint(
+                issue_number, (inflight or {}).get("pr_number") or "")}
+
+
+def _inflight_coding_holder(repo_key: str, issue_number: str,
+                            inflight: dict) -> dict | None:
+    """在途编码事件存在 → 返回带 task id/分支提示的 cross_channel_active holder。
+
+    无在途事件返回 None；holder 标记 ``mutex_reason``，由调用方落 ``event_skipped``
+    留痕。目标为 coding 的判定由调用点在进入本函数前完成。
+    """
+    if not inflight:
+        return None
+    from src.api.event_store import make_stage_guard_holder
+    holder = make_stage_guard_holder(
+        repo_key, f"#{issue_number}", _CODING_AGENT,
+        seq=inflight.get("seq") or 0,
+        created_at=inflight.get("created_at", ""),
+        event_type=inflight.get("event_type", ""),
+        status=inflight.get("status", ""))
+    holder.update(_inflight_coding_hint(issue_number, inflight))
+    holder["mutex_reason"] = CODING_NODE_INFLIGHT_REASON
+    return holder
+
+
 def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              scene_id: str, *, title: str, summary: str,
                              payload: dict, actor: str = "", status: str = "running",
                              context_key: str = "", idempotency_key: str = "",
                              fingerprint: str = "",
+                             dispatch_key: str = "",
                              window_seconds: int | None = None,
-                             exclude_seq: int = 0, entity_type: str = ""):
+                             exclude_seq: int = 0, entity_type: str = "",
+                             skill: str = "",
+                             allow_round_supersede: bool = True):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
     在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
@@ -450,73 +527,156 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     - ``("active_dispatch", {...})``：短窗内已有不同上下文的活跃事件；
     - ``("duplicate_fingerprint", {...})``：Issue #4909 同 payload fingerprint
       在窗口内已派发（含并发同键只有一路落库）；
+    - ``("duplicate_dispatch_key", {...})``：Issue #7179 同 ``(repo, pr, head_sha)``
+      （无 head 时为事件 seq）的 a2a 诉求已在途/已终态，本请求不新建可执行事件；
     - ``("cross_channel_active", {...})``：Issue #5119 同 Issue 同阶段已有
       issue_updated/a2a 在跑事件持有阶段守卫，复用已有执行、不新建事件。
       Issue #6892：目标为 issue 节点且同单任意场景存在在途 issue 节点时同样命中
       该 kind（holding 由 ``event_skipped`` 的 ``issue_node_inflight_mutex`` 留痕）。
+      Issue #7120：目标为 coding 且同单存在在途编码事件（含 queued）时同样命中
+      （holding 由 ``event_skipped`` 的 ``coding_node_inflight_mutex`` 留痕，并带
+      在途 task id / 分支）。
 
     Issue #4909：``fingerprint`` 非空时在落库前做台账原子占位
     （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
     占位，避免空占位在窗口内阻塞后续派发。
+
+    ``skill`` 随 running 事件落 events.skill，使其与派发快照一致；缺省空串。
     """
     from src.kernel.session_manager import db_lock
     from src.api.event_store import append_event
     with db_lock:
-        _dup = find_window_duplicate(
-            repo_key, issue_number, target_agent, scene_id, window_seconds,
-            exclude_seq=exclude_seq, idempotency_key=idempotency_key)
-        if _dup:
-            return "duplicate_key", _dup
-        _active = find_active_duplicate(
-            repo_key, issue_number, target_agent, scene_id, context_key,
-            window_seconds, exclude_seq=exclude_seq)
-        if _active:
-            return "active_dispatch", _active
-        # 并发复查：同上下文活跃事件已存在 → 按重复处理，禁止第二次落库。
-        _same = find_active_duplicate(
-            repo_key, issue_number, target_agent, scene_id, context_key,
-            window_seconds, include_same_context=True, exclude_seq=exclude_seq)
-        if _same:
-            return "duplicate_key", _same
-        # Issue #6892：Issue 粒度在途互斥。目标为 issue 节点时，同单任意场景已有
-        # 在途 issue 节点（running/dispatched/queued）即拒绝并结构化留痕；不占阶段
-        # 守卫、不落事件，待旧节点终态后正常重派。返回 cross_channel_active 形态，
-        # 复用既有 409 + existing_seq + queue 语义。
-        # 本查询是审计/补漏：真正的原子互斥由随后的 claim_stage_guard（同单同阶段
-        # 唯一约束）承担；此查询失败时 find_inflight_issue_node 返回 {} 放行，不误杀。
-        if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
-            from src.api.event_store import (
-                find_inflight_issue_node, make_stage_guard_holder)
-            _inflight_issue = find_inflight_issue_node(
-                repo_key, f"#{issue_number}", exclude_seq=exclude_seq) or {}
-            if _inflight_issue:
-                _holder = make_stage_guard_holder(
-                    repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
-                    seq=_inflight_issue.get("seq") or 0,
-                    created_at=_inflight_issue.get("created_at", ""),
-                    event_type=_inflight_issue.get("event_type", ""),
-                    status=_inflight_issue.get("status", ""))
-                # Issue #6892：标记互斥来源，调用方据此对 Issue 级在途互斥拒绝排队
-                # （排队会再落一个在途 issue 节点）。issue_updated 持有阶段守卫属
-                # #5119 跨通道等待，保留其排队语义，不标记为不可排队。
-                if str(_inflight_issue.get("event_type") or "") != "issue_updated":
-                    _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
-                record_skip(
-                    repo_key, issue_number, _ISSUE_NODE_AGENT,
-                    ISSUE_NODE_INFLIGHT_REASON,
-                    detail=(f"target={target_agent} "
-                            f"held_by_seq={_holder['seq']} "
-                            f"status={_holder['status']} "
-                            f"event_type={_holder['event_type']} "
-                            f"scene={_inflight_issue.get('scene_id', '')}"))
-                return "cross_channel_active", _holder
+        # Issue #7178：同轮收敛。同源段的在途事件直接复用（不再追加）；不同源段
+        # 的新一轮落新事件后取代旧在途事件，保证同 issue + 同 agent 不会并列 running。
+        # 显式 queue 不取代（排队语义）。无源段 seq 时 prepare 返回空计划，交回
+        # 下面的既有门禁（#1667 duplicate_a2a / queued）。
+        from src.api.event_store import prepare_a2a_round_dedup
+        _round = prepare_a2a_round_dedup(
+            repo_key, issue_number, target_agent, payload,
+            exclude_seq=exclude_seq, allow_supersede=allow_round_supersede)
+        if _round.get("reuse_seq"):
+            from src.kernel.a2a_round_metrics import dedup_hit_inc
+            dedup_hit_inc("handoff")
+            return "duplicate_key", {
+                "seq": int(_round["reuse_seq"]),
+                "status": _round.get("reuse_status") or "",
+                "reused": True,
+                "dedup_reason": "same_round",
+            }
+        _supersede_seqs = [int(s) for s in (_round.get("supersede_seqs") or [])]
+        if _supersede_seqs:
+            # 新一轮取代旧事件期间的并发复查：待取代的旧事件会在本次取代后消失，
+            # 复查时排除它们，但**不跳过** #6892 同单 issue 节点互斥与活跃去重——
+            # 二者仍要挡住计划外的其它在途执行（Spec「不改派发策略」）。
+            _planned = set(_supersede_seqs)
+            from src.api.event_store import find_inflight_issue_node
+            if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
+                from src.api.event_store import make_stage_guard_holder
+                _inflight_issue = find_inflight_issue_node(
+                    repo_key, f"#{issue_number}", exclude_seq=exclude_seq,
+                    exclude_seqs=_planned) or {}
+                if _inflight_issue:
+                    _holder = make_stage_guard_holder(
+                        repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
+                        seq=_inflight_issue.get("seq") or 0,
+                        created_at=_inflight_issue.get("created_at", ""),
+                        event_type=_inflight_issue.get("event_type", ""),
+                        status=_inflight_issue.get("status", ""))
+                    if str(_inflight_issue.get("event_type") or "") != "issue_updated":
+                        _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
+                    record_skip(
+                        repo_key, issue_number, _ISSUE_NODE_AGENT,
+                        ISSUE_NODE_INFLIGHT_REASON,
+                        detail=(f"target={target_agent} "
+                                f"held_by_seq={_holder['seq']} "
+                                f"status={_holder['status']} "
+                                f"event_type={_holder['event_type']} "
+                                f"scene={_inflight_issue.get('scene_id', '')}"))
+                    return "cross_channel_active", _holder
+            _active = find_active_duplicate(
+                repo_key, issue_number, target_agent, scene_id, context_key,
+                window_seconds, exclude_seq=exclude_seq, exclude_seqs=_planned)
+            if _active:
+                return "active_dispatch", _active
+        # 新一轮 explicit supersede 的时间窗复查会命中「刚刚终态的前序事件」而误判
+        # 重复（next_hop 正是前序终态后发生），故仅在无取代计划时执行。
+        if not _supersede_seqs:
+            _dup = find_window_duplicate(
+                repo_key, issue_number, target_agent, scene_id, window_seconds,
+                exclude_seq=exclude_seq, idempotency_key=idempotency_key)
+            if _dup:
+                return "duplicate_key", _dup
+            _active = find_active_duplicate(
+                repo_key, issue_number, target_agent, scene_id, context_key,
+                window_seconds, exclude_seq=exclude_seq)
+            if _active:
+                return "active_dispatch", _active
+            # 并发复查：同上下文活跃事件已存在 → 按重复处理，禁止第二次落库。
+            _same = find_active_duplicate(
+                repo_key, issue_number, target_agent, scene_id, context_key,
+                window_seconds, include_same_context=True, exclude_seq=exclude_seq)
+            if _same:
+                return "duplicate_key", _same
+            # Issue #6892：Issue 粒度在途互斥。目标为 issue 节点时，同单任意场景已有
+            # 在途 issue 节点（running/dispatched/queued）即拒绝并结构化留痕；不占阶段
+            # 守卫、不落事件，待旧节点终态后正常重派。返回 cross_channel_active 形态，
+            # 复用既有 409 + existing_seq + queue 语义。
+            # 本查询是审计/补漏：真正的原子互斥由随后的 claim_stage_guard（同单同阶段
+            # 唯一约束）承担；此查询失败时 find_inflight_issue_node 返回 {} 放行，不误杀。
+            if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
+                from src.api.event_store import (
+                    find_inflight_issue_node, make_stage_guard_holder)
+                _inflight_issue = find_inflight_issue_node(
+                    repo_key, f"#{issue_number}", exclude_seq=exclude_seq) or {}
+                if _inflight_issue:
+                    _holder = make_stage_guard_holder(
+                        repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
+                        seq=_inflight_issue.get("seq") or 0,
+                        created_at=_inflight_issue.get("created_at", ""),
+                        event_type=_inflight_issue.get("event_type", ""),
+                        status=_inflight_issue.get("status", ""))
+                    # Issue #6892：标记互斥来源，调用方据此对 Issue 级在途互斥拒绝排队
+                    # （排队会再落一个在途 issue 节点）。issue_updated 持有阶段守卫属
+                    # #5119 跨通道等待，保留其排队语义，不标记为不可排队。
+                    if str(_inflight_issue.get("event_type") or "") != "issue_updated":
+                        _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
+                    record_skip(
+                        repo_key, issue_number, _ISSUE_NODE_AGENT,
+                        ISSUE_NODE_INFLIGHT_REASON,
+                        detail=(f"target={target_agent} "
+                                f"held_by_seq={_holder['seq']} "
+                                f"status={_holder['status']} "
+                                f"event_type={_holder['event_type']} "
+                                f"scene={_inflight_issue.get('scene_id', '')}"))
+                    return "cross_channel_active", _holder
+            # Issue #7120：同单编码在途互斥。排队中的编码事件不占阶段守卫，仅靠
+            # claim_stage_guard 会漏掉并落成第二条编码事件。命中即拒绝新派发并在审计里
+            # 留下在途会话的 task id 与分支。
+            if str(target_agent or "").strip().lower() == _CODING_AGENT:
+                _holder = _inflight_coding_holder(
+                    repo_key, issue_number,
+                    _find_inflight_coding_node(repo_key, issue_number, exclude_seq))
+                if _holder:
+                    record_skip(
+                        repo_key, issue_number, _CODING_AGENT,
+                        CODING_NODE_INFLIGHT_REASON,
+                        detail=(f"target={target_agent} "
+                                f"held_by_seq={_holder.get('seq', 0)} "
+                                f"task_id={_holder.get('inflight_task_id', '')} "
+                                f"branch={_holder.get('inflight_branch', '')} "
+                                f"status={_holder.get('status', '')} "
+                                f"event_type={_holder.get('event_type', '')}"))
+                    return "cross_channel_active", _holder
         # Issue #5119：跨通道阶段在跑互斥。issue_updated 落库侧已抢占同一张
         # event_active_guard；a2a 通道此前无条件豁免，导致双通道可各起一个
         # runtime。这里与 issue_updated 共用 claim_stage_guard：抢不到即复用已有
         # 执行（返回 cross_channel_active + holder），不再新建事件/任务。
         _issue_ref = f"#{issue_number}" if issue_number else "#0"
         _guard_claimed = False
-        if target_agent:
+        # supersede 新一轮：旧事件此刻仍持有阶段守卫，先抢新守卫必然失败；改为
+        # 落库成功、旧事件迁 superseded（其终态钩子释放旧守卫）后再抢新守卫。
+        # 这样任何 append 前的失败路径都不会留下「running 但无守卫」的旧事件。
+        if target_agent and not _supersede_seqs:
             from src.api.event_store import claim_stage_guard
             _guard_ok, _guard_holder = claim_stage_guard(
                 repo_key, _issue_ref, target_agent)
@@ -524,8 +684,10 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 return "cross_channel_active", _guard_holder
             _guard_claimed = True
         # Issue #4909：fingerprint 台账原子占位（唯一约束兜底并发同键双落库）。
+        # supersede 新一轮的 payload 与旧事件不同（源段/context 已变），旧台账占位
+        # 不应阻断本轮，故该路径不占位。
         _fp_kind, _fp_info = "claimed", 0
-        if fingerprint:
+        if fingerprint and not _supersede_seqs:
             from src.api.a2a_dispatch_idempotency import claim_dispatch_fingerprint
             _fp_kind, _fp_info = claim_dispatch_fingerprint(
                 repo_key, issue_number, target_agent, fingerprint)
@@ -534,6 +696,29 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                     from src.api.event_store import release_event_guard
                     release_event_guard(repo_key, _issue_ref, target_agent, 0)
                 return "duplicate_fingerprint", _fp_info
+        # Issue #7179：业务幂等键（repo, pr, head_sha；无 head 时事件 seq）先原子
+        # 占位，事件落库后再把占位绑定到真实 seq（两段提交，非同一事务）。绑定失败
+        # 或两段之间崩溃时占位停在 event_seq=0，派发层按「未绑定占位」接管，不会把
+        # 合法事件判成重复。
+        _dk_kind = "no_key"
+        _dk_ident = {"pr_number": "", "head_sha": ""}
+        if dispatch_key:
+            from src.domains.runtime.a2a_event_dispatch_dedupe import (
+                a2a_dispatch_identity, claim_a2a_event_dispatch)
+            _dk_ident = a2a_dispatch_identity(payload if isinstance(payload, dict) else {})
+            _dk_kind, _dk_info = claim_a2a_event_dispatch(
+                repo_key, dispatch_key,
+                pr_number=_dk_ident["pr_number"],
+                head_sha=_dk_ident["head_sha"],
+                agent=target_agent)
+            if _dk_kind == "duplicate":
+                if fingerprint:
+                    from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
+                    release_dispatch_fingerprint(repo_key, fingerprint)
+                if _guard_claimed:
+                    from src.api.event_store import release_event_guard
+                    release_event_guard(repo_key, _issue_ref, target_agent, 0)
+                return "duplicate_dispatch_key", _dk_info
         try:
             seq = append_event(
                 repo_key=repo_key,
@@ -549,27 +734,67 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 scene_id=scene_id,
                 entity_type=entity_type,
                 idempotency_key=idempotency_key,
+                skill=skill,
             )
         except Exception:
             if fingerprint:
                 from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
                 release_dispatch_fingerprint(repo_key, fingerprint)
+            if _dk_kind == "claimed":
+                from src.domains.runtime.a2a_event_dispatch_dedupe import (
+                    release_a2a_event_dispatch)
+                release_a2a_event_dispatch(repo_key, dispatch_key)
             if _guard_claimed:
                 from src.api.event_store import release_event_guard
                 release_event_guard(repo_key, _issue_ref, target_agent, 0)
             raise
-        if fingerprint and int(seq or 0) > 0:
+        if fingerprint and not _supersede_seqs and int(seq or 0) > 0:
             from src.api.a2a_dispatch_idempotency import bind_dispatch_fingerprint
             bind_dispatch_fingerprint(repo_key, fingerprint, seq, status=status)
-        elif fingerprint and int(seq or 0) <= 0:
+        elif fingerprint and not _supersede_seqs and int(seq or 0) <= 0:
             from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
             release_dispatch_fingerprint(repo_key, fingerprint)
+        # Issue #7179：把业务幂等键绑定到真实事件 seq；绑定失败释放占位，让派发层
+        # 下次以未绑定占位接管，而不是把合法事件判重复。
+        if _dk_kind == "claimed":
+            from src.domains.runtime.a2a_event_dispatch_dedupe import (
+                bind_a2a_event_dispatch, release_a2a_event_dispatch)
+            if int(seq or 0) > 0:
+                _bound = bind_a2a_event_dispatch(
+                    repo_key, dispatch_key, int(seq), status="registered",
+                    pr_number=_dk_ident["pr_number"],
+                    head_sha=_dk_ident["head_sha"], agent=target_agent)
+                if not _bound:
+                    release_a2a_event_dispatch(repo_key, dispatch_key)
+            else:
+                release_a2a_event_dispatch(repo_key, dispatch_key)
         if _guard_claimed:
             from src.api.event_store import update_event_guard_seq, release_event_guard
             if int(seq or 0) > 0:
                 update_event_guard_seq(repo_key, _issue_ref, target_agent, int(seq))
             else:
                 release_event_guard(repo_key, _issue_ref, target_agent, 0)
+        if _supersede_seqs:
+            # Issue #7178：新事件已落库，旧在途事件迁 superseded（其终态钩子释放
+            # 旧守卫）并回填取代关系；只有迁移成功的旧事件才写 superseded_by_seq。
+            from src.api.event_store import supersede_a2a_round
+            _new_seq = int(seq or 0)
+            if _new_seq < 0:
+                _new_seq = -_new_seq
+            _done = supersede_a2a_round(
+                _supersede_seqs, _new_seq, reason="same_issue_agent_new_round")
+            if isinstance(payload, dict) and _done:
+                payload["superseded_old"] = list(_done)
+            if target_agent and _new_seq > 0:
+                from src.api.event_store import (
+                    claim_stage_guard, update_event_guard_seq)
+                # 旧事件已在上面迁 superseded 并释放守卫；抢到即绑定新 seq。
+                # 抢不到说明另有在途持有者（已由上面的复查放行判定），不误删其守卫。
+                _guard_ok, _ = claim_stage_guard(repo_key, _issue_ref, target_agent)
+                if _guard_ok:
+                    update_event_guard_seq(repo_key, _issue_ref, target_agent, _new_seq)
+            log.info(f"A2A #7178: new round seq={seq} superseded old={_done} "
+                     f"issue=#{issue_number} agent={target_agent}")
         return "ok", seq
 
 

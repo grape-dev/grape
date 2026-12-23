@@ -13,7 +13,7 @@ def test_derive_install_reason_codes():
 
 
 def test_runtimes_settings_rows_include_reason_code():
-    """settings 出口 _rows_to_runtimes 必须输出枚举 reason_code（审查第 6 轮 D1）。"""
+    """settings 出口 _rows_to_runtimes 必须输出枚举 reason_code。"""
     from src.domains.mgmt.user.db import _rows_to_runtimes
     from src.domains.runtime.public import RUNTIME_COL_INDEX as rci
 

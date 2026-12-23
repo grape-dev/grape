@@ -288,11 +288,6 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 """
 
 
-# ===== 事故窗口桶聚合 + 事故台账（Issue #6809）=====
-# 归 insight：db_lock 长持有采样与网关 5xx 计数只落 **10 分钟窗口桶聚合值**
-# （持锁风暴期落原始采样会把写压二次放大到正在拥塞的 DB 上）；台账以
-# 「窗口桶 + 首个命中上游」为去重键，同一事故二次命中只累计不新建。
-# 主键口径：grape_t_ 前缀 + 写入方生成的 32 位字符串 UUID（A6/A12，禁自增）。
 _OBS_INCIDENT_WINDOWS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_incident_windows (
     id          VARCHAR(32) NOT NULL PRIMARY KEY,

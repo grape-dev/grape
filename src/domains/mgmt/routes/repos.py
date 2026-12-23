@@ -1725,8 +1725,6 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
     # 建仓前用**服务端自己拉的清单**校验；不匹配就拒，别把「是否越权」押给上游语义。
     _assert_owner_visible(provider, api_token, owner, user)
 
-    # Issue #7402：建仓前同名预检（幂等/去重）。命中即 409，不进建仓与托管链路——
-    # 上次 5xx/超时后的重试若其实已建仓，静默复用会把历史同名仓错绑本次 webhook。
     _precheck_repo_create_duplicate(provider, api_token, owner=owner, name=name, path=repo_path)
 
     # B 批（2026-11-13）：建仓走 provider 端口（GitHub/GitCode/GitLab 各自实现），
@@ -2487,9 +2485,6 @@ def _host_after_create_sleep(seconds: int) -> None:
     time.sleep(seconds)
 
 
-# === Issue #7402：建仓失败归因 / 分类 / 有界重试 ===
-# 建仓非幂等：只有「可判定上游未受理」的失败才重试——429（上游明确拒收、等待后可恢复）
-# 与连接未建立（请求没到达上游）。5xx 与超时可能已经落库，重试会把一次建仓变成两次。
 _REPO_CREATE_STAGE = "repo_create"
 _REPO_CREATE_RETRY_DELAYS = (1, 3)
 _REPO_CREATE_KIND_RATE_LIMITED = "rate_limited"
@@ -2497,25 +2492,17 @@ _REPO_CREATE_KIND_TIMEOUT = "timeout"
 _REPO_CREATE_KIND_CONNECT = "connect"
 _REPO_CREATE_KIND_OTHER = "other"
 _REPO_CREATE_RETRY_KINDS = (_REPO_CREATE_KIND_RATE_LIMITED, _REPO_CREATE_KIND_CONNECT)
-# 429 的等待上限：上游 Retry-After 可能给到分钟级，路由请求不能挂那么久
 _REPO_CREATE_RATE_LIMIT_MAX_WAIT = 30
-# 上游用各自方言表达「同名已存在」：GitCode 409、GitLab 400/422 + 文本。
-# 只有 409 无条件即冲突；422 也出现在参数/路径校验失败里，必须命中文本才算冲突。
 _REPO_CREATE_CONFLICT_ON = (409,)
 _REPO_CREATE_CONFLICT_MARKERS = ("already exists", "already been taken", "已存在", "已经存在")
 _REPO_CREATE_CONFLICT_MESSAGE = "同名仓库已存在"
-# 结果不确定（超时 / 上游响应认不出）时的用户提示：建仓不幂等，先确认再重建
 _REPO_CREATE_UNCERTAIN_HINT = ("本次可能已建仓：请先确认同名仓库是否存在，再决定是否重建"
                                "（建仓不幂等，直接重试可能产生第二个仓库）")
 _REPO_CREATE_TIMEOUT_MARKERS = ("timed out", "timeout")
-# 连接未建立 = 请求没到达上游：TCP 拒绝、DNS 失败、建连失败。
-# 「Cannot reach ...」是 repo_manager 对所有 requests 异常的包装前缀，响应期断连同样
-# 带它，因此不能作判据——判据只取内层握手失败的特征。
 _REPO_CREATE_CONNECT_MARKERS = ("failed to establish a new connection", "newconnectionerror",
                                 "connection refused", "name or service not known",
                                 "nodename nor servname", "temporary failure in name resolution",
                                 "getaddrinfo")
-# 响应期断连（请求已到达上游）：上游可能已受理建仓，重试会多建一个仓库，按不确定态处理。
 _REPO_CREATE_INDETERMINATE_MARKERS = ("connection aborted", "connection reset",
                                       "remote end closed", "remotedisconnected",
                                       "server disconnected", "protocolerror", "badstatusline")
@@ -2539,10 +2526,10 @@ def _repo_create_is_timeout(err_or_dict) -> bool:
         import requests as _requests
         if isinstance(err_or_dict, _requests.exceptions.Timeout):
             return True
-    except Exception:  # noqa: BLE001 - requests 缺失不影响文本判据
+    except Exception:
         pass
     if _upstream_status_code(err_or_dict):
-        return False                    # 上游回了 HTTP 码：状态码优先，报文里的 timeout 字样不算
+        return False
     _text = _repo_create_failure_text(err_or_dict).lower()
     return any(marker in _text for marker in _REPO_CREATE_TIMEOUT_MARKERS)
 
@@ -2555,10 +2542,10 @@ def _repo_create_is_connect_failure(err_or_dict) -> bool:
     类型同样不能作判据：响应期断连也是 ConnectionError，只看报文特征。
     """
     if _upstream_status_code(err_or_dict):
-        return False                    # 上游回了 HTTP 码 = 请求已达上游（429/5xx 另档处理）
+        return False
     _text = _repo_create_failure_text(err_or_dict).lower()
     if any(marker in _text for marker in _REPO_CREATE_INDETERMINATE_MARKERS):
-        return False                    # 响应期断连：连接已建立，上游可能已受理
+        return False
     return any(marker in _text for marker in _REPO_CREATE_CONNECT_MARKERS)
 
 
@@ -2704,10 +2691,10 @@ def _create_repo_via_provider(provider: str, api_token: str, *, name: str, descr
                 **create_repo_kwargs(provider, auto_init, default_branch))
         except HTTPException:
             raise
-        except Exception as e:  # noqa: BLE001 - 上游异常统一走映射出口
+        except Exception as e:
             _error = e
         if _error is None and isinstance(_repo_info, dict) and _repo_info.get("error"):
-            _error = _repo_info          # GitLab 把上游拒绝吞成 err-dict，状态码只在文本里
+            _error = _repo_info
         _duration_ms = (time.monotonic() - _t0) * 1000
         if _error is None:
             if not isinstance(_repo_info, dict):
@@ -2759,13 +2746,11 @@ def _precheck_repo_create_duplicate(provider: str, api_token: str, *, owner: str
         if not isinstance(_info, dict) or not (_info.get("full_name")
                                                or _info.get("path_with_namespace")
                                                or _info.get("id")):
-            # 404 / 空响应 / 错误载荷都拿不到仓库身份 → 交给建仓调用定因，
-            # 不能把「查不出来」当成「已存在」（那会凭空拒掉一次合法建仓）
             return
         raise HTTPException(status_code=409, detail=_repo_create_conflict_detail())
     except HTTPException:
         raise
-    except Exception as e:  # noqa: BLE001 - 预检失败不阻断建仓
+    except Exception as e:
         log.warning(f"repo_create precheck failed (provider={provider}, "
                     f"owner={owner or '-'}, name={name}): "
                     f"{_vcs_error_map.upstream_error_message(e) or type(e).__name__}")
@@ -3804,7 +3789,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # 仓库不存在 404 / 限流 429）必须保留可操作文案与正确状态码；只有真正
             # 「说不清原因」的查询失败才回通用 502「请稍后重试」。
             _fe_status = _upstream_status_code(_fe)
-            if _hcfg.get("webhook_dialect", "") == "gitee_v5" and _fe_status in (401, 404):
+            # Issue #5993 能力位（原 #7632 的方言分支收敛）：gitee_v5 家族的
+            # 401/404 上报可操作 502 详情，读 hcfg 能力位（卡派生），不写方言二元分支。
+            if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
                 raise HTTPException(status_code=502,
                                     detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
             if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":
@@ -4595,15 +4582,12 @@ def reset_repo_vcs_health(owner: str, repo: str,
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败只是延迟 30s 生效，不影响写结果
         log.debug(f"vcs-health reset: runtime cache not dropped ({repo_key}): {exc}")
     pr_ledger_reset = {"removed": 0}
-    # 读路径的台账键由 token 平台派生（`<provider>:owner/repo`），本路由在事件回调/
-    # 无 X-Repo-Key 的请求里解析不出该前缀（未托管仓回落默认平台），故按跨平台候选集
-    # 逐键清理；同一 PR 号在另一平台存在时也会被一并清掉，只影响下一次重新探测。
     ledger_keys = [repo_key]
     try:
         from src.kernel.repo_key import repo_key_candidates
         ledger_keys += [k for k in repo_key_candidates(f"{owner}/{repo}")
                         if k not in ledger_keys]
-    except Exception as exc:  # noqa: BLE001 - 候选集失败时至少清解析出的键
+    except Exception as exc:
         log.debug(f"vcs-health reset: ledger key candidates unavailable ({repo_key}): {exc}")
     try:
         from src.domains.runtime.vcs.pr_read_ledger import reset_pr_read_ledger
@@ -4613,7 +4597,7 @@ def reset_repo_vcs_health(owner: str, repo: str,
                 _ledger_key, pr_number=pr_number or None,
                 reason=f"repos_vcs_health_reset:{user['id']}").get("removed") or 0)
         pr_ledger_reset = {"removed": removed, "keys": ledger_keys}
-    except Exception as exc:  # noqa: BLE001 - 台账清理失败不改变仓库级重置结果，但必须暴露
+    except Exception as exc:
         log.warning(f"vcs-health reset: PR read ledger not cleared ({repo_key}): {exc}")
         pr_ledger_reset = {"removed": 0, "keys": ledger_keys,
                            "error": str(exc)[:200]}
@@ -6235,6 +6219,8 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
 class SceneRecommendConfigBody(BaseModel):
     fallback_scene: str = ""
     rules: list = []  # [{"scene_id": "", "condition": ""}]
+    # 默认场景开关：开启后未显式指定场景的新 issue 直接落 fallback_scene，跳过智能推荐。
+    use_fallback_as_default: bool = False
 
 
 def _resolve_scene_recommend_repo_key(owner: str, repo: str, provider: str = "") -> str:
@@ -6268,6 +6254,7 @@ def get_scene_recommend_config(owner: str, repo: str,
     """读取仓库智能推荐配置（兜底场景 + 路由规则）。"""
     from src.domains.mgmt.user.db import get_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
     return get_scene_recommend_config(repo_key)
 
 
@@ -6284,6 +6271,7 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():
@@ -6298,12 +6286,21 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
         seen.add(sid)
 
     try:
-        saved = set_scene_recommend_config(repo_key, body.fallback_scene.strip(), body.rules or [])
+        saved = set_scene_recommend_config(
+            repo_key, body.fallback_scene.strip(), body.rules or [],
+            use_fallback_as_default=body.use_fallback_as_default)
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     if not saved:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "智能推荐配置保存失败（仓库行不存在或写入不满足），请稍后重试"})
+    log_audit(
+        "repos_scene_recommend_config_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "fallback_scene": body.fallback_scene.strip(),
+                "use_fallback_as_default": bool(body.use_fallback_as_default)},
+    )
     return {"message": "智能推荐规则已保存"}
 
 

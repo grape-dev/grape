@@ -22,9 +22,9 @@ from fastapi import HTTPException
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.domains.runtime.vcs import issue_poll_breaker as br  # noqa: E402
-from src.domains.runtime.vcs import pr_read_ledger as prl  # noqa: E402
-from src.kernel import pr_read_metrics as prm  # noqa: E402
+from src.domains.runtime.vcs import issue_poll_breaker as br
+from src.domains.runtime.vcs import pr_read_ledger as prl
+from src.kernel import pr_read_metrics as prm
 
 RK = "gitcode:test/i7549"
 T0 = datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc)
@@ -127,7 +127,6 @@ class TestLedger:
         assert prl.allow_pr_read(RK, 10, "c1", "get_pull", now=T0) is False
         assert prl.allow_pr_read(RK, 10, "c1", "get_pull",
                                  now=T0 + timedelta(seconds=299)) is False
-        # 5min 到点放行一次探测；再失败进入 15min 档
         assert prl.allow_pr_read(RK, 10, "c1", "get_pull",
                                  now=T0 + timedelta(seconds=300)) is True
         t1 = T0 + timedelta(seconds=300)
@@ -139,7 +138,6 @@ class TestLedger:
                                  now=t1 + timedelta(seconds=899)) is False
         assert prl.allow_pr_read(RK, 10, "c1", "get_pull",
                                  now=t1 + timedelta(seconds=900)) is True
-        # 200 立即清除
         assert prl.note_pr_recovery(RK, 10, "c1", "get_pull") is True
         assert prl.allow_pr_read(RK, 10, "c1", "get_pull", now=t1) is True
         assert prl.state(RK, 10, "c1", "get_pull") == {}
@@ -150,7 +148,6 @@ class TestLedger:
         assert st["status"] == prl.PR_STATUS_MISSING
         assert st["fail_count"] == 3
         assert prl.pr_poll_should_skip(RK, 11) is True
-        # pr_missing 后即便退避到期也不再打上游，必须重置/重绑
         assert prl.allow_pr_read(RK, 11, "caller-a", "get_pull",
                                  now=T0 + timedelta(hours=5)) is False
         res = prl.reset_pr_read_ledger(RK, pr_number=11, reason="rebind")
@@ -163,7 +160,6 @@ class TestLedger:
         _fail_three(pr=21, caller="caller-a")
         assert prl.allow_pr_read(RK, 21, "caller-a", "get_pull",
                                  now=T0 + timedelta(hours=5)) is False
-        # 同仓其它 PR、其它 caller、其它 operation 均不受影响
         assert prl.allow_pr_read(RK, 22, "caller-a", "get_pull") is True
         assert prl.allow_pr_read(RK, 21, "caller-b", "get_pull") is True
         assert prl.allow_pr_read(RK, 21, "caller-a", "list_pull_comments") is True
@@ -191,7 +187,6 @@ class TestLedger:
     def test_metrics_count_actual_404_requests(self, store, monkeypatch):
         from prometheus_client import CollectorRegistry
         reg = CollectorRegistry()
-        # 指标注册是进程级全局：测试换上一次性列表，用后由 monkeypatch 还原。
         monkeypatch.setattr(prm, "_INSTALLS", [])
         assert prm.install(reg) is True
         prl.note_pr_failure(RK, 51, "c1", "get_pull", 404, now=T0)
@@ -200,7 +195,6 @@ class TestLedger:
             prm.PR_READ_FAIL_TOTAL_METRIC,
             {"repo_key": RK, "pr_number": "51", "operation": "get_pull",
              "status_code": "404"}) == 2.0
-        # 不同 PR 独立计数
         prl.note_pr_failure(RK, 52, "c1", "get_pull", 410, now=T0)
         assert reg.get_sample_value(
             prm.PR_READ_FAIL_TOTAL_METRIC,
@@ -221,7 +215,6 @@ class TestRealLedgerStore:
         return int(conn.execute(sql, args).fetchone()[0])
 
     def test_200_recovery_clears_row_written_by_another_worker(self, ledger_db):
-        # 另一 worker 写库；本 worker 缓存里是「无记录」（30s 内不回库）
         prl.note_pr_failure(RK, 101, "caller-a", "get_pull", 404, now=T0)
         assert self._count(ledger_db) == 1
         row_id = prl._row_id(RK, "101", "caller-a", "get_pull")
@@ -241,13 +234,12 @@ class TestRealLedgerStore:
         monkeypatch.setattr(prl, "_rt_pair", _boom)
         with pytest.raises(RuntimeError):
             prl.reset_pr_read_ledger(RK, pr_number=102)
-        # 删除失败不得返回成功：DB 行仍在
         assert self._count(ledger_db, 102) == 1
 
     def test_is_pr_missing_filters_by_partial_arguments(self, ledger_db):
         for at in (T0, T0 + timedelta(minutes=6), T0 + timedelta(minutes=25)):
             prl.note_pr_failure(RK, 103, "caller-a", "list_pull_comments", 404, now=at)
-        prl._STATE_CACHE.clear()          # 跨 worker：只靠 DB 行判定
+        prl._STATE_CACHE.clear()
         assert self._count(ledger_db) == 1
         assert prl.is_pr_missing(RK, 103) is True
         assert prl.is_pr_missing(RK, 103, operation="list_pull_comments") is True
@@ -305,7 +297,6 @@ class TestReadPaths:
             _api.get_pull("test", "i7549-pull-a", 70, user={"id": 1}, p="gitcode")
         assert ei.value.status_code == 404
         assert len(calls) == 1
-        # 退避期内第二次调用 0 上游请求，仍回放 404
         with pytest.raises(HTTPException) as ei2:
             _api.get_pull("test", "i7549-pull-a", 70, user={"id": 1}, p="gitcode")
         assert ei2.value.status_code == 404
@@ -333,7 +324,7 @@ class TestReadPaths:
                                     page=1, per_page=20, order="desc",
                                     user={"id": 1}, p="gitcode")
         assert ei2.value.status_code == 404
-        assert len(called) == 1  # 第二次短路，0 上游
+        assert len(called) == 1
 
     def test_list_pull_comments_asc_404_short_circuits(self, _api, monkeypatch):
         called = []
@@ -401,8 +392,8 @@ class TestReadPaths:
         br.note_caller_error(rk, 401, operation="issue_read",
                              now=datetime.now(timezone.utc) - timedelta(hours=2))
         key = br._caller_key(rk, "issue_read")
-        assert key in br._CALLER_HINTED          # 首次告警标记遗留
-        assert br.caller_backoff_status(rk, operation="issue_read") is None  # 已到期放行
+        assert key in br._CALLER_HINTED
+        assert br.caller_backoff_status(rk, operation="issue_read") is None
         monkeypatch.setattr(_api, "_vcs_req", lambda *a, **k: {
             "number": pr, "head": {"sha": "a" * 40}, "changed_files": 1,
             "additions": 1, "deletions": 0, "mergeable": True,

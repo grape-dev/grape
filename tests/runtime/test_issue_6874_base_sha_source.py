@@ -95,7 +95,7 @@ def test_failure_keeps_candidate_ref_and_explicit_error():
     assert out["target_base_sha"] == ""
     assert out["target_base_ref"] == "main"
     assert out["target_base_sha_unresolved"] is True
-    assert out["target_base_sha_error"] == "target_branch_unresolved"
+    assert out["target_base_sha_error"] == "pr_base_missing"
 
 
 # ---------------------------------------------------------------- dispatch
