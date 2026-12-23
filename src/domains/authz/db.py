@@ -184,9 +184,23 @@ def _init_schema(conn: _Conn) -> None:
 
 
 def _drop_deny_rule(conn: _Conn) -> None:
-    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。"""
-    conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
-    conn.commit()
+    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。
+
+    生产 mgmt 账号没有 DROP 权限：只有旧表确实存在时才尝试删除；表不存在直接跳过，
+    存在但无权限（1142）时记告警继续启动。deny 模型已下线，旧表不再使用。
+    """
+    if "grape_t_auth_deny_rule" not in conn.table_names():
+        return
+    try:
+        conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        code = (getattr(exc, "args", ()) or [None])[0]
+        if conn.dialect == "mysql" and code in (1051, 1142):
+            from src.kernel.config import log
+            log.warning("authz: skip dropping legacy grape_t_auth_deny_rule: %s", exc)
+            return
+        raise
 
 
 def _add_binding_layer(conn: _Conn) -> None:
