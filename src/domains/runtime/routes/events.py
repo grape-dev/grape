@@ -2529,7 +2529,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     from src.api.deps import check_repo_write_access
     check_repo_write_access(user, evt.get("repo_key", "") or "", "repo.task.cancel")
 
-# 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
+    # 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
     from src.domains.mgmt.public import get_meta_value, set_meta_value
     _mk = f"a2a-redo:{seq}:{agent_name}"
     _last = get_meta_value(_mk) or ""
@@ -2573,7 +2573,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         except Exception:
             _res = {"status": "error", "message": "A2A 返回解析失败"}
 
-# 5) 记录幂等时间戳（仅真实入队/拦截都记，防连点）
+    # 5) 记录幂等时间戳（仅真实入队/拦截都记，防连点）
     set_meta_value(_mk, str(_time.time()))
     log.info(f"[a2a-redo] seq={seq} → agent={agent_name} by={user.get('username', '')}: {_res}")
     return _res
@@ -3473,7 +3473,7 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
                 return
             missing = task is None
         if missing:
-# 内存缺失（跨进程/重启）：回落 DB 返回终态，而不是空流立即结束
+            # 内存缺失（跨进程/重启）：回落 DB 返回终态，而不是空流立即结束
             user_row, agent_row = _db_lookup()
             if agent_row:
                 gen = agent_row[1]

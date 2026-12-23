@@ -60,7 +60,7 @@
 | 54 | `engine/service.py:5642` | `claim_by_tag` | critical | log.warning + metric |  |
 | 55 | `engine/service.py:5714` | `claim_by_tag` | critical | log.warning + metric |  |
 | 56 | `engine/service.py:5761` | `claim_by_tag` | critical | log.warning + metric |  |
-| 57 | `engine/service.py:6291` | `_cascade_clear_failure` | best-effort | keep pass + exemption comment | noqa: BLE001 |
+| 57 | `engine/service.py:6291` | `_cascade_clear_failure` | best-effort | keep pass + exemption comment | noqa: BLE001 - 退避状态清理失败不阻断收敛 |
 | 58 | `engine/service.py:7229` | `update_task_status` | critical | log.warning + metric |  |
 | 59 | `engine/service.py:7431` | `_update_task_status_once` | best-effort | keep pass + exemption comment | noqa: BLE001 - 回滚失败不掩盖原始锁错误 |
 | 60 | `engine/service.py:7587` | `_update_task_status_once` | best-effort | keep pass + exemption comment | observability/metrics emission must not affect main path |
@@ -165,9 +165,9 @@
 | 159 | `pipeline/event_pipeline.py:11544` | `_sync_issue_comments_to_conversation` | best-effort | keep pass + exemption comment | best-effort enrichment/logging, failure already handled |
 | 160 | `pipeline/event_pipeline.py:11593` | `_redispatch_vod_after_recommend` | best-effort | keep pass + exemption comment | display title fallback |
 | 161 | `pipeline/event_pipeline.py:12545` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 - 退避层读失败一律放行 |
-| 162 | `pipeline/event_pipeline.py:12553` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 |
-| 163 | `pipeline/event_pipeline.py:12559` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 |
-| 164 | `pipeline/event_pipeline.py:12566` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 |
+| 162 | `pipeline/event_pipeline.py:12553` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 - 恢复信号上报失败不阻断存在性判定 |
+| 163 | `pipeline/event_pipeline.py:12559` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 - 永久失败打标失败不阻断缺失判定 |
+| 164 | `pipeline/event_pipeline.py:12566` | `_vcs_get_issue` | best-effort | keep pass + exemption comment | noqa: BLE001 - 永久失败打标失败不阻断未知判定 |
 | 165 | `engine/repogit.py:641` | `workspace_baseline_state` | best-effort | keep pass + exemption comment | fallback parse/default value, main path continues |
 | 166 | `engine/repogit.py:1100` | `_write_workspace_lease` | best-effort | keep pass + exemption comment | best-effort temp/worktree cleanup |
 | 167 | `engine/repogit.py:1114` | `_workspace_lease_heartbeat_seconds` | best-effort | keep pass + exemption comment | fallback parse/default value, main path continues |
@@ -205,7 +205,7 @@
 | 199 | `routes/webhook.py:387` | `_handle_repo_deleted` | best-effort | keep pass + exemption comment | best-effort enrichment/logging, failure already handled |
 | 200 | `routes/webhook.py:2525` | `_handoff_result_of` | best-effort | keep pass + exemption comment | fallback parse/default value, main path continues |
 | 201 | `routes/webhook.py:2809` | `_enqueue_a2a_queued` | best-effort | keep pass + exemption comment | display title fallback |
-| 202 | `routes/webhook.py:2919` | `_record_webhook_5xx` | best-effort | keep pass + exemption comment | noqa: BLE001 |
+| 202 | `routes/webhook.py:2919` | `_record_webhook_5xx` | best-effort | keep pass + exemption comment | noqa: BLE001 - 仓库名规范化失败沿用原值 |
 | 203 | `routes/webhook.py:2926` | `_record_webhook_5xx` | best-effort | keep pass + exemption comment | noqa: BLE001 - 埋点绝不影响响应码 |
 | 204 | `routes/webhook.py:3373` | `_authorize_a2a` | best-effort | keep pass + exemption comment | observability/metrics emission must not affect main path |
 | 205 | `routes/webhook.py:4066` | `_handoff_persist_context_and_audit` | best-effort | keep pass + exemption comment | best-effort enrichment/logging, failure already handled |

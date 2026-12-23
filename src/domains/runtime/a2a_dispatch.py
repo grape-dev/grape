@@ -870,7 +870,7 @@ def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
                 fields.update(cleared)
                 _metrics_sha_inc("apply", "base_sha_mismatch_cleared")
     elif prev_base and not new_base:
-# 本次 base 解析失败：不得丢掉既有快照，显式标 unresolved 供下游告警。
+        # 本次 base 解析失败：不得丢掉既有快照，显式标 unresolved 供下游告警。
         fields[SNAPSHOT_FIELD] = prev_base
         fields[SNAPSHOT_SOURCE_FIELD] = str(
             persisted.get(SNAPSHOT_SOURCE_FIELD)
@@ -1624,7 +1624,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 },
             )
 
-# Register the dispatch listener (idempotent — only once)
+            # Register the dispatch listener (idempotent — only once)
             bus = get_event_bus()
             if not bus.has_listeners("agent/handoff"):
                 bus.on_sync("agent/handoff", _on_handoff_dispatch)
@@ -2620,7 +2620,7 @@ class A2ADispatchDeps:
         "run_a2a_dispatch",
     )
     __annotations__ = build_annotations(__slots__)
-# 依赖容器（非渐进式状态）：路由装配必须显式传入全部依赖，漏传在构造边界报错。
+    # 依赖容器（非渐进式状态）：路由装配必须显式传入全部依赖，漏传在构造边界报错。
     __required__ = frozenset(__slots__)
 
     def __init__(self, **fields):
@@ -2833,7 +2833,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                                  message="invalid repository: must be a string in 'owner/repo' format")
     repository_early = payload.get("repository") or ""
     issue_number_early = str(payload.get("issue_number") or "")
-# 1. agent 名必须在平台白名单内（agent 写错目标名时立刻暴露）
+    # 1. agent 名必须在平台白名单内（agent 写错目标名时立刻暴露）
     if agent_name not in DISPATCHABLE_AGENTS:
         raise _a2a_http_error(400, reason_code="invalid_agent", retryable=True,
                                  message=f"invalid agent '{agent_name}': must be one of {', '.join(DISPATCHABLE_AGENTS)}")
@@ -2852,7 +2852,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 message=(f"invalid pr_number '{_pr_anchor_raw[:50]}': when issue_number is "
                          f"absent, pr_number must be a positive PR number (e.g. '123')"))
         payload["pr_number"] = _pr_anchor_raw
-# 3. repository 必须是 owner/repo 二段格式
+    # 3. repository 必须是 owner/repo 二段格式
     if repository_early.count("/") != 1 or not all(p.strip() for p in repository_early.split("/")):
         raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
                                  message=f"invalid repository '{repository_early[:100]}': must be full 'owner/repo' format, bare repo name is not accepted")
@@ -3638,7 +3638,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             if _fb_hint is not None:
                 _verdict = await _aio.to_thread(_a2a_repo_fallback_check, repo_key, _fb_hint)
             if _verdict == "ok":
-# 放行 + 幂等补录（自愈注册缺口，重复调用不产生重复行）
+                # 放行 + 幂等补录（自愈注册缺口，重复调用不产生重复行）
                 _a2a_register_repo(repo_key)
                 _repo_unregistered = False
             else:
@@ -4477,7 +4477,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                         compensation_info=_compensation_info)
                     if _dq_qseq < 0:
                         _reused_seq = -_dq_qseq
-# 幂等复用行不得把自身计入阻塞（目标活跃事件查询会看到它）。
+                        # 幂等复用行不得把自身计入阻塞（目标活跃事件查询会看到它）。
                         _reuse_blocking = [s for s in _dq_blocking if s != _reused_seq]
                         _advance_a2a_issue_stage(repo_key, issue_number, agent_name,
                                                  context=(context or "") if 'context' in dir() else "")
@@ -4972,7 +4972,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             except Exception as _storm_e:
                 log.warning(f"A2A #1770: storm detection failed: {_storm_e}")
 
-# 请求级三态：显式 false 必须保留（覆盖 env=1），未传才交给环境变量。
+        # 请求级三态：显式 false 必须保留（覆盖 env=1），未传才交给环境变量。
         from src.domains.runtime.engine.takeover_window import request_allow_queue
         _allow_queue_req = request_allow_queue(body.allow_queue, body.payload)
         _dispatch_result = run_a2a_dispatch(

@@ -277,7 +277,7 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     if not payload_size_guard(len(_payload_json.encode("utf-8")),
                               event_type, repo_key, issue_id):
         return 0
-# 幂等键只在该键存在时入列；幂等/非幂等 INSERT 共享同一列/值构造，避免列清单分叉。
+    # 幂等键只在该键存在时入列；幂等/非幂等 INSERT 共享同一列/值构造，避免列清单分叉。
     _cols = ["repo_key", "issue_id", "event_type", "source", "agent_type", "title",
              "actor", "summary", "payload", "status", "result", "scene_id",
              "entity_type", "org_id"]
@@ -1139,7 +1139,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
         log.info(f"Event stored: seq={_seq}, repo={repo_key}, type={event_type}, "
                  f"agent={agent_type}, issue={issue_id}, actor={actor}, source={source}, "
                  f"status={status}, result={result[:80]}, payload_keys={payload_keys}")
-# WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
+    # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     try:
         db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
@@ -1258,7 +1258,7 @@ def a2a_queue_retry_backoff_seconds() -> int:
 
 
 def _a2a_queue_iso_after(seconds: float) -> str:
-# 亚秒级延后（如批间隔 500ms）必须保留小数，``int`` 会把 0.5s 截断成 0s。
+    # 亚秒级延后（如批间隔 500ms）必须保留小数，``int`` 会把 0.5s 截断成 0s。
     from datetime import datetime, timedelta, timezone as _tz
     return (datetime.now(_tz.utc) + timedelta(seconds=max(0.0, float(seconds or 0)))).isoformat()
 
@@ -2095,7 +2095,7 @@ def purge_stale_event_guards(max_age_seconds: int = 1800) -> int:
     cutoff = _utc_now_str(-max_age_seconds)
     last_seq = -1
     for round_no in range(1, _PURGE_MAX_ROUNDS + 1):
-# 第一段：短只读事务选候选（无相关子查询，不与 agent_tasks 热表互锁）
+        # 第一段：短只读事务选候选（无相关子查询，不与 agent_tasks 热表互锁）
         try:
             with db_lock:
                 c = db.cursor()
@@ -2422,7 +2422,7 @@ def find_recent_duplicate_comment(repo_key: str, issue_id: str, event_type: str,
         meta = _comment_dedup_meta(raw)
         hit_id = str(meta.get("comment_id") or "")
         if comment_id and hit_id == str(comment_id):
-# 同评论 id 已存在（无论内容）：优先返回，交由 id 幂等语义处理。
+            # 同评论 id 已存在（无论内容）：优先返回，交由 id 幂等语义处理。
             return {"seq": int(seq), "comment_id": hit_id, "ts": 0.0, "same_id": True}
         if str(meta.get("content_hash") or "") != content_hash:
             continue
@@ -2517,7 +2517,7 @@ def record_a2a_resolution_failure(repo_key: str, *, error: dict, repository: str
     code = str(err.get("error_code") or "")
     attempted = [str(k) for k in (err.get("attempted_keys") or []) if str(k)]
     resolved_key = str(err.get("repo_key") or "")
-# 事件归属键：优先解析出的键，其次尝试键，最后退回仓库名（不得写空 repo_key 行）
+    # 事件归属键：优先解析出的键，其次尝试键，最后退回仓库名（不得写空 repo_key 行）
     row_repo_key = str(repo_key or resolved_key or repository or "").strip()
     _issue_number = str(issue_number or "").lstrip("#")
     if not issue_id and _issue_number:
@@ -3027,7 +3027,7 @@ def evaluate_agent_output(agent_type: str, tool_uses: list, final_text: str) -> 
                 has_output = True
                 break
     elif agent_type == "issue":
-# issue skill 的最终步骤是"必须回复评论"——final_text 非空即视为已处理（有答复产出）
+        # issue skill 的最终步骤是"必须回复评论"——final_text 非空即视为已处理（有答复产出）
         for t in tool_uses:
             cmd = _extract_tool_command(t)
             upper = cmd.upper()
@@ -3376,7 +3376,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
         mark_issue_failed_after_event(_notify_repo, _notify_issue, seq, _notify_agent)
         _notify_pipeline_failure(_notify_repo, _notify_issue, _notify_agent, seq)
     if status in _TERMINAL:
-# 释放活跃守卫（独立 db_lock；避免在临界区内嵌套获取非可重入锁）
+        # 释放活跃守卫（独立 db_lock；避免在临界区内嵌套获取非可重入锁）
         _release_guard_by_seq(seq)
         _drain_a2a_queue_after_terminal(seq)
 
@@ -3468,7 +3468,7 @@ def reset_event_terminal(seq: int):
                 db.commit()
             except Exception as e:
                 log.warning(f"reset_event_terminal failed seq={seq}: {e}")
-# redispatch：重新抢占守卫（终态时已释放；此处幂等重抢，防重跑期间并发事件滑入）
+    # redispatch：重新抢占守卫（终态时已释放；此处幂等重抢，防重跑期间并发事件滑入）
     try:
         with db_lock:
             c = db.cursor()
@@ -3802,7 +3802,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         if _owner_enforced:
                             _owner_sql = " AND repo_key=? AND issue_id=?"
                             _owner_param = (row[2], row[3])
-# 终态 UPDATE：锁内短写
+                        # 终态 UPDATE：锁内短写
                         c.execute(
                             "UPDATE events SET status=?, exit_code=?, duration=?, completed_at=?, "
                             "result=?" + _started_sql + _failed_sql + _failure_sql
@@ -3890,7 +3890,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     if status in ("completed", "failed", "cancelled"):
         _release_guard_by_seq(seq)
         _drain_a2a_queue_after_terminal(seq)
-# WAL checkpoint 在 db_lock 释放后执行
+    # WAL checkpoint 在 db_lock 释放后执行
     try:
         db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
@@ -5072,7 +5072,7 @@ def claim_pr_review_dedupe_guard(repo_key: str, dedupe_key: str, window_seconds:
     try:
         with db_lock:
             c = db.cursor()
-# 窗口外旧守卫先清理（自然失效），再原子抢占
+            # 窗口外旧守卫先清理（自然失效），再原子抢占
             c.execute(
                 "DELETE FROM grape_t_pr_review_dedupe_guard "
                 "WHERE repo_key=? AND dedupe_hash=? AND created_at < ?",
@@ -5321,7 +5321,7 @@ def append_event_agent_logs(event_seq: int, logs: list) -> int:
             except Exception as _swallow_e:
                 log.warning(f"append_event_agent_logs: swallowed exception: {_swallow_e}")
                 _record_swallowed("event_store.append_event_agent_logs")
-# 并发冲突（撞号/死锁/等锁超时）：重新取 MAX 退避再试，最多 3 次
+            # 并发冲突（撞号/死锁/等锁超时）：重新取 MAX 退避再试，最多 3 次
             if attempt < 2 and any(tok in str(e) for tok in _APPEND_RETRYABLE):
                 time.sleep(0.05 * (2 ** attempt))
                 continue

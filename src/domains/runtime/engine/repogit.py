@@ -2941,7 +2941,7 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
                        f"Authorization: Basic {_auth_header}"))
     if ca_bundle:
         _pairs.append(("http.sslCAInfo", str(ca_bundle)))
-# 传输安全：禁止 HTTP 重定向携带鉴权头到其他主机（默认 true 会跨主机转发）
+    # 传输安全：禁止 HTTP 重定向携带鉴权头到其他主机（默认 true 会跨主机转发）
     _pairs.append(("http.followRedirects", "false"))
     _offset = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     for _i, (_k, _v) in enumerate(_pairs, _offset):
@@ -3548,7 +3548,7 @@ def heal_repo_base_for_requeue(repo_key: str) -> dict:
     if info.get("healthy"):
         return {"action": "kept", "info": info}
     with _repo_lock(info.get("base") or repo_base_dir(repo_key)):
-# 锁内复核：并发任务可能已重建出有效基线
+        # 锁内复核：并发任务可能已重建出有效基线
         info2 = repo_base_integrity(repo_key)
         if not info2.get("exists"):
             return {"action": "absent", "info": info2}
@@ -3808,10 +3808,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     if not _init_bare_and_remote(_target_fmt):
                         return None
                     _current_fmt = _target_fmt
-# 锁外 fetch：同一 base 的并发 fetch 允许（git 自身按 ref 加锁）
+            # 锁外 fetch：同一 base 的并发 fetch 允许（git 自身按 ref 加锁）
             r = _fetch_origin()
             with _repo_lock_with_flush():
-# 复核：锁外 fetch 期间 base 可能被并发清理/重建
+                # 复核：锁外 fetch 期间 base 可能被并发清理/重建
                 _post = repo_base_integrity(repo_key)
                 _post_fmt = repo_object_format(base) if os.path.isdir(base) else ""
                 _fmt_mismatch = bool(_remote_object_format and _post_fmt
@@ -3845,7 +3845,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                             return None
                         _current_fmt = _inferred_fmt
                         _remote_object_format = _inferred_fmt
-# 清理重建后锁外重试 fetch（不在锁内做网络）
+                        # 清理重建后锁外重试 fetch（不在锁内做网络）
                         continue
                     log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
                     _fail("fetch", r, _stderr)
@@ -3871,7 +3871,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     repo_key=repo_key, stage="ensure_repo_base")
                 if not _head.get("ok"):
                     log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
-# 耗时在锁内定格；规模统计是整目录磁盘遍历，放到锁外，避免持锁扫描。
+                # 耗时在锁内定格；规模统计是整目录磁盘遍历，放到锁外，避免持锁扫描。
                 elapsed = round(time.time() - _t0, 3)
             _done_bytes = repo_base_scale(base).get("repo_bytes")
             log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
@@ -6281,7 +6281,7 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
                 "worktree .git directory is on a read-only mount and cannot be "
                 f"replaced: {e}")
         if os.path.abspath(source_common) == os.path.abspath(gitdir):
-# alternates 必须指向改名后仍存在的对象库，否则 clone 后指针即失效
+            # alternates 必须指向改名后仍存在的对象库，否则 clone 后指针即失效
             source_common = backup
 
     restore_error = {"msg": ""}
@@ -7542,7 +7542,7 @@ def classify_worktree_target(repo_key: str, base: str, issue_dir: str,
         out.update(decision="legal")
         return out
     if gitdir and os.path.isdir(gitdir):
-# `.git` 指向**存在但不属于本仓**的 gitdir → 别人的工作树，禁止处置
+        # `.git` 指向**存在但不属于本仓**的 gitdir → 别人的工作树，禁止处置
         out.update(decision="conflict", reason=f"foreign git dir: {gitdir}")
         return out
     out.update(decision="residual",
@@ -8162,7 +8162,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             env.pop("GRAPE_GIT_READONLY_REASON_CODE", None)
             env["GRAPE_GIT_WORKSPACE_MISSING"] = "true"
             env["GRAPE_GIT_WORKSPACE_MISSING_REASON"] = status.get("reason") or ""
-# 缺失时不得把无效路径当作检出根交给下游（check 标记保留 failed 供观测）。
+            # 缺失时不得把无效路径当作检出根交给下游（check 标记保留 failed 供观测）。
             env["GRAPE_GIT_DIR"] = ""
             env[WORKTREE_DIR_ENV] = ""
             block = (
@@ -8983,7 +8983,7 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
             reason="rebase_conflict", source=source, task_id=task_id,
             event_seq=event_seq)
         return out
-# 3) 校验：behind 必须归零（对齐成功的唯一客观判据）
+    # 3) 校验：behind 必须归零（对齐成功的唯一客观判据）
     rel = _run_git(["-C", work_dir, "rev-list", "--left-right", "--count",
                     f"HEAD...origin/{base_branch}"], token=token)
     if rel is not None and rel.returncode == 0:
@@ -9487,7 +9487,7 @@ def worktree_credential_error(repo_key: str, token_result=None,
     attribution = getattr(sel, "attribution", "") or ""
     if not stage and attribution in (CREDENTIAL_ATTRIBUTION_UNAVAILABLE,
                                      CREDENTIAL_ATTRIBUTION_UNATTRIBUTED):
-# 归因不可用/未归因：这是「查不了」，不是「没有」。不得落 not_configured。
+        # 归因不可用/未归因：这是「查不了」，不是「没有」。不得落 not_configured。
         log.warning(f"repogit: credential attribution {attribution} for {repo_key}: "
                     f"{getattr(sel, 'attribution_detail', '') or '-'}")
         return ""
@@ -10544,7 +10544,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         _align_failed = _fail_reason
                         log.warning(f"workspace.diverged_self_heal_failed issue={issue_num} "
                                     f"agent={agent_type} reason=exception: {_sh_e}")
-# foreign_kept：保留的是拒绝复用的外来脏树，不得在其分支上落保真基线/装守卫
+            # foreign_kept：保留的是拒绝复用的外来脏树，不得在其分支上落保真基线/装守卫
             if not foreign_kept:
                 _preset_reloc_failed = False
                 _preset_reloc_error = ""
@@ -10914,7 +10914,7 @@ def _repush_check_remote_tip(base, url, target_branch, head_sha, token, repo_key
             remote_tip = _rt.stdout.strip()
     from src.domains.runtime.engine import branch_guard
     if remote_tip:
-# 幂等判定先于 push 守卫：远端已包含该 head（相等或已是其后代）时无需推送。
+        # 幂等判定先于 push 守卫：远端已包含该 head（相等或已是其后代）时无需推送。
         if remote_tip == head_sha:
             try:
                 branch_guard.record_remote_sha(repo_key, target_branch, head_sha)

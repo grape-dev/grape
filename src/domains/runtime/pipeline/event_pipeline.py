@@ -1471,7 +1471,7 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
             payload[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
         return allowed
     except Exception as _e:
-# 闸门自身故障 fail-open：去重是优化项，不得阻断正常派发
+        # 闸门自身故障 fail-open：去重是优化项，不得阻断正常派发
         log.warning(f"Pipeline: PR review dedupe gate failed (allow-through): {_e}")
         return matches
 
@@ -2740,7 +2740,7 @@ def _probe_bot_username_on_platform(repo_key: str, username: str) -> tuple[bool,
             break
     if not _login:
         return False, _BOT_USERNAME_REASON_NOT_FOUND
-# 可被分配：显式标记（assignable/can_assign）优先；其次是 blocked/state。
+    # 可被分配：显式标记（assignable/can_assign）优先；其次是 blocked/state。
     for _flag in _BOT_USERNAME_ASSIGNABLE_FLAGS:
         if _flag in _data:
             if not _flag_is_true(_data.get(_flag)):
@@ -3998,7 +3998,7 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
     if _title_issue is not None:
         return _title_issue
 
-# 3. 正文/commit 声明式引用（唯一命中才采用）
+    # 3. 正文/commit 声明式引用（唯一命中才采用）
     refs = _declarative_issue_refs(
         _pr_body_commit_texts(obj, pr_obj, payload), exclude_num=_pr_self_num)
     if len(refs) == 1:
@@ -4065,7 +4065,7 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                     pr_number=_pr_self_num or pr_number)
                 if _api_title_issue is not None:
                     return _api_title_issue
-# 4.3 正文/commit 声明式引用（唯一命中）
+                # 4.3 正文/commit 声明式引用（唯一命中）
                 _detail_refs = _declarative_issue_refs(
                     _pr_body_commit_texts(data, data, data),
                     exclude_num=_pr_self_num)
@@ -6793,7 +6793,7 @@ def _stage_dispatch(state):
     state.title = state.evt.get("title", "") or state.event_type
     log.info(f"Pipeline: issue_id={state.issue_id or '(none)'}, title={state.title}")
 
-# 5.5 构建摘要描述（纯内存操作，放在锁外）
+    # 5.5 构建摘要描述（纯内存操作，放在锁外）
     state.actor = state.evt.get("actor", "")
     state.branch = state.evt.get("branch", "")
     if state.event_type == "issue_opened":
@@ -6849,7 +6849,7 @@ def _stage_dispatch_2(state):
         try:
             with db_lock:
                 state._dc = _rt_db.cursor()
-# ① 原子抢占守卫（跨进程唯一约束；SQLite OR IGNORE / MySQL INSERT IGNORE）
+                # ① 原子抢占守卫（跨进程唯一约束；SQLite OR IGNORE / MySQL INSERT IGNORE）
                 state._dc.execute(
                     "INSERT OR IGNORE INTO event_active_guard "
                     "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
@@ -7073,7 +7073,7 @@ def _stage_dispatch_2(state):
                   f"repo={state.repo_key}, type={state.event_type}, agent={state.agent_type}, "
                   f"issue={state.issue_id or '#0'}, payload_bytes={state._payload_bytes}")
         return _PIPELINE_STOP, state
-# WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
+    # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     if state.seq and state.issue_id and state.agent_type and state.event_type != "a2a_event":
         try:
             db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -7456,7 +7456,7 @@ def _stage_dispatch_3(state):
                                    pool_selector=state._pool_selector,
                                    pool_explicit=state._pool_explicit)
         return _PIPELINE_STOP, state
-# backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
+    # backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
     state._be = engine_name(state.engine_id) or state.backend
     if not state._be and state._is_scene_recommend:
         state._be = "opencode"
@@ -7788,7 +7788,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
         log.warning(f"[pipeline] title backfill skipped: no VCS token for {repo_key} "
                     f"(candidates={len(_num_by_id)})")
         return {}
-# token 刷新可能访问 DB/网络，必须在发起任何请求前扣减总预算。
+    # token 刷新可能访问 DB/网络，必须在发起任何请求前扣减总预算。
     _remain = _expire_at - time.monotonic()
     if _remain <= 0:
         log.warning(f"[pipeline] title backfill skipped: deadline exhausted during "
@@ -7808,7 +7808,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
                     f"(candidates={len(_num_by_id)})")
         return {}
     _conc = max(1, int(max_workers or _title_fetch_concurrency()))
-# 单请求超时不得超过剩余总预算。
+    # 单请求超时不得超过剩余总预算。
     _timeout = max(0.1, min(float(timeout or _title_fetch_timeout()), _remain))
     _out: dict = {}
     try:
@@ -8747,7 +8747,7 @@ def drain_queued_a2a(prior_seq: int) -> list:
                 + " AND ".join(_clauses) + " ORDER BY seq ASC", tuple(_params))
             rows = c.fetchall() or []
     except Exception as _e:
-# 契约：查询失败 → 返回空列表，不把 DB 异常冒泡进终态写入主流程。
+        # 契约：查询失败 → 返回空列表，不把 DB 异常冒泡进终态写入主流程。
         log.warning(f"a2a queue drain: query failed prior_seq={prior_seq}: {_e}")
         return []
     finally:
@@ -10377,7 +10377,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             _log.warning(f"direct linked PR: skip invalid worktree: rk={_rk} dir={_wt_dir}")
             continue
 
-# 0. 分支护栏：检查当前分支是否是 feat/issue-{N}，禁止直推基线分支
+        # 0. 分支护栏：检查当前分支是否是 feat/issue-{N}，禁止直推基线分支
         from src.domains.runtime.engine.repogit import ensure_feature_branch
         ensure_feature_branch(_wt_dir, _wt_branch, _base_branch, logger=_log)
 
@@ -10596,7 +10596,7 @@ def register_sre_deploy_url(repo_key: str, result_text: str) -> str:
     url = _extract_deploy_url(result_text)
     if not url:
         return ""
-# P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
+    # P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_sru
     _mg_sru = _mgmt_lib_sru(foreign_only=True)
     if _mg_sru is not None:
@@ -11528,7 +11528,7 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
         if not body:
             continue
         body = body.replace(_auto_comment_marker, "").rstrip()
-# 评论中必须包含 [XXX Agent] 标记（可能在引用块之后）
+        # 评论中必须包含 [XXX Agent] 标记（可能在引用块之后）
         tag_match = _agent_tag_re.search(body)
         if not tag_match:
             continue
@@ -12550,20 +12550,20 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
             try:
                 _breaker.note_recovery(_rk, operation="issue_read")
                 _breaker.note_caller_recovery(_rk, operation="issue_read")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - best-effort: 恢复信号上报失败不阻断存在性判定
                 pass
             return ("exists", d)
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
             try:
                 _breaker.note_permanent_failure(_rk, 404, operation="issue_read")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - best-effort: 永久失败打标失败不阻断缺失判定
                 pass
             return ("missing", {})
         _code = d.get("status_code") if isinstance(d, dict) else None
         try:
             if _breaker.is_permanent_status(_code):
                 _breaker.note_permanent_failure(_rk, _code, operation="issue_read")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - best-effort: 永久失败打标失败不阻断未知判定
             pass
         return ("unknown", {})
     except Exception:

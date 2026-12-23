@@ -464,7 +464,7 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
                 return False
         elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
             if broadcast:
-# 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。
+                # 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。
                 return False
             from src.domains.mgmt import public as _mgmt_public_acc
             _engine_uid = norm_uid(_mgmt_public_acc.account_id_by_username_valid_any(
@@ -3111,7 +3111,7 @@ def collect_knowledge_files(repo_key: str, agent_type: str = "", issue_id: str =
                 _snap_files, _snap_missing = _mgmt_snap.load_org_snapshot_files(_snap_id)
                 for rel, content in (_snap_files or {}).items():
                     _know[rel] = {"content": content, "obs_key": ""}
-# 已声明但读不到正文的条目必须可见：否则 .org-context/ 静默缺文件。
+                # 已声明但读不到正文的条目必须可见：否则 .org-context/ 静默缺文件。
                 if _snap_missing and isinstance(_pim, dict):
                     _pim["context_missing"] = sorted(_snap_missing)
                     log.warning(
@@ -3960,7 +3960,7 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
             with db_lock:
                 row = _rt_db.cursor().execute(_sql, (int(runtime_id),)).fetchone()
     except Exception as _ce:
-# 只有「列不存在」才闭锁整张闸门；连接抖动/超时等瞬时异常不能把闸门永久关掉
+        # 只有「列不存在」才闭锁整张闸门；连接抖动/超时等瞬时异常不能把闸门永久关掉
         _msg = str(_ce).lower()
         if any(_k in _msg for _k in ("no such column", "unknown column", "does not exist")):
             _env_vis_columns_missing = True
@@ -4648,7 +4648,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
         if not claimed:
             return None
 
-# 事件置 running：在 claim 事务之外执行（短事务，不与上报/收敛抢同一行锁）
+        # 事件置 running：在 claim 事务之外执行（短事务，不与上报/收敛抢同一行锁）
         _ev = locals().get("_evt_seq")
         if _ev and _ev[0]:
             try:
@@ -5452,7 +5452,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
     if expected_task_id is None and not _candidate_ids:
         return None
 
-# 健康闸与角色集都在锁外完成（临界区只保留单行校验 + 原子 UPDATE）。
+    # 健康闸与角色集都在锁外完成（临界区只保留单行校验 + 原子 UPDATE）。
     if not _claim_engine_healthy(runtime_id):
         try:
             from src.domains.runtime.engine.instances import runtime_instance_name as _rin_h
@@ -5601,7 +5601,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                         return None
                     if _disk_guard_blocks(c, task_id, runtime_id):
                         return None
-# 校验通过 → 不跳过，落到下方原子 UPDATE（bound 不走 FIFO 跳段守卫）
+                    # 校验通过 → 不跳过，落到下方原子 UPDATE（bound 不走 FIFO 跳段守卫）
                 if not _is_bound:
                     c.execute("SELECT pool_engine_ids, pool_tag FROM agent_tasks WHERE id=?", (task_id,))
                     _pe_row = c.fetchone()
@@ -5698,7 +5698,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
     if not claimed:
         return None
 
-# 事件置 running：在 claim 事务之外执行（短事务，不与上报/收敛抢同一行锁）
+    # 事件置 running：在 claim 事务之外执行（短事务，不与上报/收敛抢同一行锁）
     _ev = locals().get("_evt_seq")
     if _ev and _ev[0]:
         try:
@@ -6288,7 +6288,7 @@ def _cascade_clear_failure(event_seq) -> None:
     try:
         with _CASCADE_FAIL_LOCK:
             _CASCADE_FAIL_STATE.pop(int(event_seq), None)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - best-effort: 退避状态清理失败不阻断收敛
         pass
 
 
@@ -7245,7 +7245,7 @@ def update_task_status(task_id, status, **kw):
     _path = _twb.defer(task_id, status, kw, started_at=_started_at or "",
                        error=str(_last or ""))
     if not _path:
-# 无法落盘就没有可跨进程补写的记录，不能假装 deferred 让任务永久 running。
+        # 无法落盘就没有可跨进程补写的记录，不能假装 deferred 让任务永久 running。
         log.error(f"update_task_status: cannot journal terminal write task {task_id}; "
                   f"surfacing lock error to caller")
         raise _last
@@ -7529,7 +7529,7 @@ def _update_task_status_once(task_id, status, **kw):
             else:
                 _rt_db.commit()
                 break
-# 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
+        # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
         if _attempt < _cascade_attempts:
             _delay = _cascade.atomic_retry_delay(_attempt)
             log.warning(
@@ -7823,7 +7823,7 @@ def recently_force_requeued(task_id: str) -> bool:
 
 def peek_next_seq(task_id) -> int:
     """预读 task 下一个可用 seq（MAX+1）。Issue #975：路由层预留下列 seq 范围作回执。"""
-# 同 get_task：多库拓扑下锁外只读，已持锁的调用方沿用原路径。
+    # 同 get_task：多库拓扑下锁外只读，已持锁的调用方沿用原路径。
     with _rt_read_ctx() as c:
         c.execute("SELECT COALESCE(MAX(seq),0) FROM task_messages WHERE task_id=?", (task_id,))
         return (c.fetchone()[0] or 0) + 1
@@ -8491,7 +8491,7 @@ def _schedule_aggregate_recheck(task: dict, transition: dict, scene_id: str,
                     f"issue={task.get('issue_id')}: {e}")
         return False
     if seq < 0:
-# 幂等命中：复用已存在的 queued 重排事件（append_event 撞键返回负 seq）
+        # 幂等命中：复用已存在的 queued 重排事件（append_event 撞键返回负 seq）
         seq = -seq
     if not seq:
         log.warning(f"auto-advance: persist aggregate recheck returned 0 "
@@ -10303,7 +10303,7 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
     _event_seq = task.get("event_seq")
     if status == "completed":
         if _event_seq:
-# 已落 event 结构化 → 幂等 already
+            # 已落 event 结构化 → 幂等 already
             try:
                 with db_lock:
                     _r = _rt_db.cursor().execute(
@@ -10865,7 +10865,7 @@ def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
     now = time.time()
     window_start = now - window
     try:
-# 只读扫描走独立读游标（多库拓扑锁外连接），不持进程级 db_lock 做批量读。
+        # 只读扫描走独立读游标（多库拓扑锁外连接），不持进程级 db_lock 做批量读。
         with _rt_read_ctx() as c:
             c.execute(
                 "SELECT id, created_at, completed_at, status, errors FROM agent_tasks "
@@ -11399,7 +11399,7 @@ def _fail_task_load_and_guard(state):
     if state.task and state.task.get("status") == "cancelled":
         log.info(f"Task {state.task_id} already cancelled, skip fail_task (error={str(state.error)[:60]})")
         return _STAGE_STOP
-# 幂等保护：如果 task 已经 completed，不调 fail（防止 complete→fail 竞态覆盖）
+    # 幂等保护：如果 task 已经 completed，不调 fail（防止 complete→fail 竞态覆盖）
     if state.task and state.task.get("status") == "completed":
         log.info(f"Task {state.task_id} already completed, skip fail_task (error={state.error[:60]})")
         return _STAGE_STOP
@@ -13365,7 +13365,7 @@ def _check_stale_queued_tasks():
                     "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
                     "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
                     (_scan_cutoff, _STALE_SWEEP_MAX_TASKS))
-# 三条轨道在这里只取 id；下面的判定在各自短锁内按 id 重取整行。
+                # 三条轨道在这里只取 id；下面的判定在各自短锁内按 id 重取整行。
                 _ids_bound = [_r[0] for _r in c.fetchall()]
                 c.execute(
                     "SELECT id FROM agent_tasks "
@@ -13381,7 +13381,7 @@ def _check_stale_queued_tasks():
                     "ORDER BY created_at ASC LIMIT ?",
                     (cutoff, _STALE_SWEEP_MAX_TASKS))
                 _ids_chat = [_r[0] for _r in c.fetchall()]
-# 按 id 重取单行的取行器（阶段二在锁内调用）。列集合与旧版一致。
+                # 按 id 重取单行的取行器（阶段二在锁内调用）。
                 def _fetch_bound_row(_tid):
                     c.execute(
                         "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
@@ -13955,7 +13955,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
             c = _rt_db.cursor()
             try:
                 if is_mysql:
-# 已持有服务器级命名锁 → 临界区内普通 SELECT 即可（无需 FOR UPDATE）。
+                    # 已持有服务器级命名锁 → 临界区内普通 SELECT 即可（无需 FOR UPDATE）。
                     row = c.execute(
                         "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
                         (task_id,),
@@ -13965,7 +13965,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
                         c.execute("BEGIN IMMEDIATE")
                     except Exception as e:
                         if "within a transaction" in str(e).lower():
-# 已有未结束事务：无法取得写锁，fail-closed；不回滚调用方事务。
+                            # 已有未结束事务：无法取得写锁，fail-closed；不回滚调用方事务。
                             raise _TaskTokenLockSkipped(str(e))
                         raise
                     row = c.execute(
@@ -14381,7 +14381,7 @@ def _release_task_token_lock(dconn, lock_name: str):
         try:
             _lock_conn_state["guard"].release()
         except RuntimeError:  # best-effort: best-effort enrichment/logging, failure already handled
-# 未持锁（异常路径已释放）：无需处理
+            # 未持锁（异常路径已释放）：无需处理
             pass
 
 

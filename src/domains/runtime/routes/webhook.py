@@ -1341,7 +1341,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
             "duration": gate.get("infra_duration"),
             "retry_agent": "qa",
         }
-# 结构化字段保留在 extra/detail；契约键走关键字参数，避免被 reserved 过滤。
+        # 结构化字段保留在 extra/detail；契约键走关键字参数，避免被 reserved 过滤。
         skip_message = ("QA session was interrupted by infrastructure "
                         "(SIGHUP/sandbox_evict/exit_code=-1), not a review "
                         "verdict; coding remediation was NOT dispatched, retry QA.")
@@ -2916,7 +2916,7 @@ def _record_webhook_5xx(request: Request, body: bytes, exc: BaseException,
         from src.kernel.repo_key import canonicalize_repo_full_name
         try:
             repo = canonicalize_repo_full_name(repo, provider) or repo
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - best-effort: 仓库名规范化失败沿用原值
             pass
         record_webhook_failure(
             repo_key=f"{provider}:{repo}", provider=provider,
@@ -5120,7 +5120,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
             SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD,
             SNAPSHOT_UNRESOLVED_FIELD)}
-# 来源 PR 键缺失时写空串覆盖旧值：分支 tip / 既有快照不得沿用上一派的 PR 号。
+        # 来源 PR 键缺失时写空串覆盖旧值：分支 tip / 既有快照不得沿用上一派的 PR 号。
         _fields[SNAPSHOT_PR_FIELD] = str(resolved.get(SNAPSHOT_PR_FIELD) or "")
         try:
             from src.domains.runtime.event_store import merge_event_payload
@@ -5406,7 +5406,7 @@ def _a2a_register_repo(repo_key: str) -> bool:
     """Issue #671：回退放行后幂等补录 managed_repos（最小行，INSERT OR IGNORE，不覆盖既有配置）。"""
     from src.kernel.repo_key import parse_repo_key
     _provider, _owner, _name = parse_repo_key(repo_key)
-# P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
+    # P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_a2a
     _mg_a2a = _mgmt_lib_a2a(foreign_only=True)
     if _mg_a2a is not None:
