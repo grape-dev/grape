@@ -200,8 +200,9 @@ class TestCompleteTaskFallback:
     def test_fallback_text_no_agent_agent(self):
         """Issue #679：complete_task 不再拼接任何「任务已完成」兜底文案。"""
         import inspect
-        from src.domains.runtime.engine.service import complete_task
-        src = inspect.getsource(complete_task)
+        from src.domains.runtime.engine import service as _svc
+        src = inspect.getsource(_svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (_svc.COMPLETE_TASK_STAGE_FUNCS + _svc.COMPLETE_TASK_STAGE_HELPERS))
         # 兜底文案应使用简洁形式，不含「（{agent_type} agent）」
         assert "任务已完成（" not in src, \
             "complete_task 不应再使用「任务已完成（xxx agent）」占位文案"
@@ -274,7 +275,8 @@ class TestIssue679SkipEmptyPosting:
         """service handler 发帖链：result_text 为空时不调用 post_issue_comment。"""
         import inspect
         from src.domains.runtime.engine import service as _svc
-        src = inspect.getsource(_svc.complete_task)
+        src = inspect.getsource(_svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (_svc.COMPLETE_TASK_STAGE_FUNCS + _svc.COMPLETE_TASK_STAGE_HELPERS))
         assert 'or "任务已完成。"' not in src, \
             "complete_task 不应再对 result_text 做「任务已完成。」兜底"
         assert "if _result_text:" in src, \

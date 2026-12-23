@@ -89,3 +89,140 @@ def test_stage_listed_in_constant_is_enforced():
     names = gate._constant_stage_names(tree, const_name)
     assert gate._check_stage_signatures(
         _ROOT / _EP_REL, tree, expected_arg, names)
+
+
+_SPLIT_RULE = {
+    "stages": ("X_STAGE_FUNCS",),
+    "entries": ("entry_fn",),
+    "arg": "state",
+}
+
+
+def _split_errors(source):
+    tree = ast.parse(source)
+    return gate._check_split_module(
+        _ROOT / "src/domains/runtime/routes/webhook.py", tree, _SPLIT_RULE)
+
+
+def test_split_stage_and_entry_within_limits_pass():
+    assert not _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    return None\n"
+        "def entry_fn():\n"
+        "    return _stage_a\n"
+    )
+
+
+def test_split_stage_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(151))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n" + body +
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("阶段函数" in e and "上限 150" in e for e in errors)
+
+
+def test_split_entry_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(81))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    pass\n"
+        "def entry_fn():\n" + body
+    )
+    assert any("入口函数" in e and "上限 80" in e for e in errors)
+
+
+def test_split_stage_extra_optional_param_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state, retry=False):\n    pass\n"
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("_stage_a" in e for e in errors)
+
+
+def test_split_unregistered_helper_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(151))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    pass\n"
+        "def unregistered_helper():\n" + body +
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("未登记辅助函数" in e and "unregistered_helper" in e for e in errors)
+
+
+def test_split_stage_locals_snapshot_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    return locals()\n"
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("locals()" in e for e in errors)
+
+
+def test_split_stage_kwargs_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state, **kw):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("_stage_a" in e and "**kw" in e for e in errors)
+
+
+def test_split_module_helper_kwargs_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def helper(state, **kw):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("helper" in e and "**kw" in e for e in errors)
+
+
+def test_split_module_helper_locals_snapshot_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def helper():\n"
+        "    return locals()\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("locals()" in e for e in errors)
+
+
+def test_split_module_container_fields_init_is_allowed():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "class State:\n"
+        "    def __init__(self, **fields):\n"
+        "        pass\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert not errors
+
+
+def test_split_module_container_bad_init_kwarg_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "class State:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        pass\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("__init__" in e for e in errors)

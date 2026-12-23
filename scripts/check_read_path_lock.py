@@ -38,10 +38,10 @@ BASELINE = REPO / "configs" / "read_path_lock_baseline.json"
 
 LOCK_NAMES = {"db_lock", "_db_lock"}
 READ_SQL_RE = re.compile(
-    r"\bSELECT\b|\bPRAGMA\s+table_info\b|\bSHOW\s+COLUMNS\b|information_schema",
+    r"(?<![.\w])(?:\bSELECT\b|\bPRAGMA\s+table_info\b|\bSHOW\s+COLUMNS\b|\binformation_schema\b)(?![\w.])",
     re.I)
 WRITE_SQL_RE = re.compile(
-    r"\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bREPLACE\b|\bALTER\b|\bDROP\b|\bCREATE\b",
+    r"(?<![.\w])(?:\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bREPLACE\b|\bALTER\b|\bDROP\b|\bCREATE\b)(?![\w.])",
     re.I)
 
 

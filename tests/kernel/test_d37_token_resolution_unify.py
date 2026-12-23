@@ -61,7 +61,7 @@ def test_s57_redact_and_chat_sites_use_helper():
 def test_s57_fail_task_uses_unified_global_token():
     """结构守卫：fail_task 不再含 get_global_github_bot_token 二分字面量。"""
     from src.domains.runtime.engine import service as svc
-    src = inspect.getsource(svc.fail_task)
+    src = inspect.getsource(svc.fail_task) + "".join(inspect.getsource(f) for f in (svc.FAIL_TASK_STAGE_FUNCS + svc.FAIL_TASK_STAGE_HELPERS))
     stripped = "\n".join(ln.split("#")[0] for ln in src.splitlines())
     assert "get_global_github_bot_token" not in stripped, "fail_task 仍二分取全局 bot token"
     assert "get_global_bot_token_for" in stripped, "fail_task 未接统一入口"

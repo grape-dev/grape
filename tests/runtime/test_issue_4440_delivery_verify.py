@@ -639,7 +639,8 @@ class TestSharedEntrySourceGuard:
         """两条收尾路径必须调用同一 verify_coding_delivery（禁止两套逻辑分叉）。"""
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.engine.direct_executor as de
-        svc_src = inspect.getsource(svc.complete_task)
+        svc_src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         de_src = inspect.getsource(de._execute_agent_inner)
         assert "verify_coding_delivery" in svc_src, "worker 收尾必须调用统一核实入口"
         assert "verify_coding_delivery" in de_src, "direct 收尾必须调用统一核实入口"
@@ -647,7 +648,8 @@ class TestSharedEntrySourceGuard:
     def test_worker_gate_before_auto_advance(self):
         """核实必须在成功判定/自动推进之前（exit_code 覆盖先于 completed 分支）。"""
         import src.domains.runtime.engine.service as svc
-        src = inspect.getsource(svc.complete_task)
+        src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         assert src.index("verify_coding_delivery") < src.index(
             "_schedule_auto_advance_after_complete"), "核实入口必须在自动推进之前"
 
