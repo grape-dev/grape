@@ -949,25 +949,25 @@
               </div>
               <p v-if="s.description" class="wb-loop-desc" :title="s.description">{{ s.description }}</p>
               <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
-              <div class="wb-loop-ring" v-html="loopRingHtml(s)"></div>
+              <div class="wb-loop-ring" v-html="loopRingHtmlById[s.id]"></div>
               <div class="wb-loop-foot">
                 <div
-                  v-if="s.created_by && loopStat(s)"
+                  v-if="s.created_by && loopStatById[s.id]"
                   class="wb-loop-stat"
-                  :title="t('loop_stat_summary', { total: loopStat(s).total, rate: loopStat(s).rate })"
+                  :title="t('loop_stat_summary', { total: loopStatById[s.id].total, rate: loopStatById[s.id].rate })"
                 >
-                  <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStat(s).total }}</b>
+                  <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStatById[s.id].total }}</b>
                   <span class="vsep"></span>
-                  <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStat(s).rate })"
-                    >{{ loopStat(s).rate }}<i>%</i></b
+                  <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStatById[s.id].rate })"
+                    >{{ loopStatById[s.id].rate }}<i>%</i></b
                   >
                 </div>
-                <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
-                  sceneUserSkillBadge(s)
+                <span v-if="sceneUserSkillBadgeById[s.id]" class="dbv-skill-badge">{{
+                  sceneUserSkillBadgeById[s.id]
                 }}</span>
-                <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+                <span v-if="sceneHasSoulById[s.id]" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 <span
-                  v-for="(n, ni) in loopExtraNodes(s)"
+                  v-for="(n, ni) in loopExtraNodesById[s.id] || []"
                   :key="'extra-' + ni"
                   class="scn-tag wb-loop-extra"
                   :style="chainTagStyle(n)"
@@ -1037,8 +1037,8 @@
                 </div>
               </div>
               <div class="lp-flow">
-                <template v-if="sceneChain(s).length">
-                  <template v-for="(n, ni) in sceneChain(s)" :key="ni">
+                <template v-if="(sceneChainById[s.id] || []).length">
+                  <template v-for="(n, ni) in sceneChainById[s.id] || []" :key="ni">
                     <span v-if="ni" class="arr">→</span>
                     <span class="node">{{ chainTagLabel(n) }}</span>
                   </template>
@@ -1046,14 +1046,14 @@
                 <span v-else class="lp-empty">—</span>
               </div>
               <span
-                v-if="s.created_by && loopStat(s)"
+                v-if="s.created_by && loopStatById[s.id]"
                 class="lp-stat"
-                :title="t('loop_stat_summary', { total: loopStat(s).total, rate: loopStat(s).rate })"
+                :title="t('loop_stat_summary', { total: loopStatById[s.id].total, rate: loopStatById[s.id].rate })"
               >
-                <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStat(s).total }}</b>
+                <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStatById[s.id].total }}</b>
                 <span class="vsep"></span>
-                <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStat(s).rate })"
-                  >{{ loopStat(s).rate }}<i>%</i></b
+                <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStatById[s.id].rate })"
+                  >{{ loopStatById[s.id].rate }}<i>%</i></b
                 >
               </span>
               <span v-else class="lp-stat lp-empty">—</span>
@@ -1824,6 +1824,7 @@
 
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
+import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
@@ -3652,41 +3653,7 @@ const LOOP_PHASES = [
   { key: 'implement', slot: 'r', agents: ['coding'] },
   { key: 'verify', slot: 'l', agents: ['sre', 'qa'] },
 ]
-// 三段圆弧的起始角与渐变方向端点（中心线 r=47，弧长 103.3°）
-const LOOP_RING_ARCS = [
-  { start: -141.7, x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
-  { start: -21.7, x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.5 },
-  { start: 98.3, x1: 59.22, y1: 112.51, x2: 22.3, y2: 48.7 },
-]
 let loopRingSeq = 0
-// 圆弧由细到粗：半宽从 2 递增到 4，两端圆头（起点 r=2、终点 r=4）
-function loopArcPath(startDeg) {
-  const R = 47
-  const CX = 66
-  const CY = 66
-  const SPAN = 103.3
-  const STEPS = 36
-  const pt = (ang, rad) => [
-    CX + rad * Math.cos((ang * Math.PI) / 180),
-    CY + rad * Math.sin((ang * Math.PI) / 180),
-  ]
-  const fmt = (p) => p[0].toFixed(2) + ' ' + p[1].toFixed(2)
-  const outer = []
-  const inner = []
-  for (let k = 0; k <= STEPS; k++) {
-    const t = k / STEPS
-    const ang = startDeg + SPAN * t
-    const half = 2 + 2 * t
-    outer.push(pt(ang, R + half))
-    inner.push(pt(ang, R - half))
-  }
-  let d = 'M' + fmt(outer[0])
-  for (let k = 1; k <= STEPS; k++) d += 'L' + fmt(outer[k])
-  d += 'A4 4 0 0 1 ' + fmt(inner[STEPS])
-  for (let k = STEPS - 1; k >= 0; k--) d += 'L' + fmt(inner[k])
-  d += 'A2 2 0 0 1 ' + fmt(outer[0]) + 'Z'
-  return d
-}
 function loopNodeTag(n) {
   return String((n && (n.tag || n.id)) || '').toLowerCase()
 }
@@ -3695,8 +3662,7 @@ function loopExtraNodes(s) {
   return sceneChain(s).filter((n) => !known.has(loopNodeTag(n)))
 }
 // 弧段与三阶段同位：该阶段存在节点时按顺时针深→浅渐变点亮，否则画整段灰弧
-function loopRingHtml(s) {
-  const nodes = sceneChain(s)
+function loopRingHtml(nodes) {
   const phases = LOOP_PHASES.map((p) => ({
     ...p,
     label: t('loop_phase_' + p.key),
@@ -3715,7 +3681,7 @@ function loopRingHtml(s) {
     })
     .join('')
   const ringUid = ++loopRingSeq
-  const defs = LOOP_RING_ARCS.map((g, i) => {
+  const defs = RING_ARCS.map((g, i) => {
     const on = phases[i].nodes.length > 0
     return (
       `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
@@ -3723,8 +3689,8 @@ function loopRingHtml(s) {
       `<stop offset="1" stop-color="${on ? 'var(--pu)' : 'var(--b-strong)'}"/></linearGradient>`
     )
   }).join('')
-  const arcs = LOOP_RING_ARCS.map(
-    (g, i) => `<path d="${loopArcPath(g.start)}" fill="url(#lp-ring-${ringUid}-${i})"/>`
+  const arcs = RING_ARCS.map(
+    (g, i) => `<path d="${taperedArcPath(g.start)}" fill="url(#lp-ring-${ringUid}-${i})"/>`
   ).join('')
   return (
     `<div class="wb-lr">` +
@@ -3745,6 +3711,48 @@ function sceneUserSkillBadge(s) {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 }
+const sceneChainById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneChain(s)
+  })
+  return out
+})
+const loopStatById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopStat(s)
+  })
+  return out
+})
+const loopRingHtmlById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopRingHtml(sceneChainById.value[s.id] || [])
+  })
+  return out
+})
+const loopExtraNodesById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopExtraNodes(s)
+  })
+  return out
+})
+const sceneUserSkillBadgeById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneUserSkillBadge(s)
+  })
+  return out
+})
+const sceneHasSoulById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneHasSoul(s)
+  })
+  return out
+})
 // Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
 function auditAndRepairSceneSkillScope() {
   if (!dashOwner.value || !dashName.value) {

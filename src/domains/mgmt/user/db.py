@@ -5732,8 +5732,8 @@ def ensure_local_demo_repo(user_id: "str | int", repo_key: str, description: str
                       detail={"repo_key": repo_key,
                               "user_repo": "created" if user_created else ("updated" if user_changed else "unchanged"),
                               "managed_repo": "created" if managed_created else "existing"})
-        except Exception as e:  # noqa: BLE001 - 审计失败不回滚已成功的写
-            log.warning(f"Audit repos_local_demo_ensure failed for {repo_key}: {e}")
+        except Exception:  # noqa: BLE001 - 审计失败不回滚已成功的写
+            log.warning(f"Audit repos_local_demo_ensure failed for {repo_key}", exc_info=True)
 
 
 def get_user_repos_synced_at(user_id: int | str) -> str:

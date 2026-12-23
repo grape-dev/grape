@@ -1222,8 +1222,8 @@ _LOCAL_DEMO_REPO_KEY = "gitcode:grape-local-demo/developer-portal"
 _LOCAL_DEMO_DESCRIPTION = "Local demo: Developer Portal"
 
 
-def _local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: str = "") -> list[dict]:
-    """List the development fixture without requiring a VCS connection."""
+def _ensure_and_list_local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: str = "") -> list[dict]:
+    """Loopback sqlite read path that upserts the local demo fixture rows for the current user, then lists them."""
     if request is None or request.client is None:
         return []
     loopback = {"127.0.0.1", "::1"}
@@ -1235,12 +1235,10 @@ def _local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: 
     if is_production() or get_db_backend() != "sqlite":
         return []
     uid = user["id"]
-    # 同步会按平台前缀重建缓存行，演示仓无上游来源，重建后不会自己回来；
-    # 每次补齐才能让这个 fixture 在本地持续可用。
     try:
         user_db.ensure_local_demo_repo(uid, _LOCAL_DEMO_REPO_KEY, _LOCAL_DEMO_DESCRIPTION)
-    except Exception as e:  # noqa: BLE001 - 补齐失败时只是没有演示仓，不阻断仓库列表
-        log.warning(f"local demo repo ensure failed: {e}")
+    except Exception:  # noqa: BLE001 - 补齐失败时只是没有演示仓，不阻断仓库列表
+        log.warning("local demo repo ensure failed", exc_info=True)
     rows = [row for row in user_db.get_user_repos(uid)
             if row["repo_key"] == _LOCAL_DEMO_REPO_KEY
             and row.get("description") == _LOCAL_DEMO_DESCRIPTION and row.get("is_join")]
@@ -1253,7 +1251,7 @@ def _local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: 
     ]
 
 
-@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
+@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate (local loopback sqlite requests first upsert the local demo fixture cache rows). Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = "",
                      request: Request = None):
     """获取用户可操作仓库列表：优先从 user_repos 缓存读取（stale-while-revalidate）。
@@ -1348,7 +1346,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         #        「…已隐藏其仓库…」；member / sync 同口径。
         _hint = "绑定的登录渠道不是代码托管平台——绑定 Gitee/GitCode 等代码平台后，仓库会显示在这里"
         return {
-            "repos": _local_demo_repos(request, user, _filter_org_id, q),
+            "repos": _ensure_and_list_local_demo_repos(request, user, _filter_org_id, q),
             "_no_vcs_binding": True,
             **(_notice or {"hint": _hint}),
         }
@@ -1531,7 +1529,7 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
         from src.domains.mgmt.user.org_db import is_org_personal
 
         org_id = user.get("org_id", "")
-        demos = _local_demo_repos(request, user, "" if is_org_personal(org_id) else org_id)
+        demos = _ensure_and_list_local_demo_repos(request, user, "" if is_org_personal(org_id) else org_id)
         if demos:
             return {"repos": demos, **_notice_sync}
         _broken = sorted(_broken_sync)   # 与上面的 notice 共用同一集合，别算两遍

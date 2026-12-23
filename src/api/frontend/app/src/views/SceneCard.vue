@@ -67,6 +67,7 @@ let ringSeq = 0
 <script setup>
 import { computed } from 'vue'
 import { plainTextSummary } from '../lib/plainTextSummary.js'
+import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 
 const props = defineProps({ s: { type: Object, required: true } })
 defineEmits(['open', 'apply', 'experience'])
@@ -83,26 +84,20 @@ const CAT_BY_ID = {
   5: 'bg-agent',
   6: 'bg-blog',
 }
-const CAT_BY_NAME = {
-  IT研发: 'bg-default',
-  基础设施: 'bg-iac',
-  技能开发: 'bg-skill',
-  AI应用: 'bg-agent',
-  内容创作: 'bg-blog',
-  内容与商品: 'bg-blog',
-  数据分析: 'bg-agent',
-  移动开发: 'bg-harmony',
-  安全与合规: 'bg-rose',
-  成本治理: 'bg-blog',
-  grape平台应用: 'bg-skill',
+const CAT_BY_SLUG = {
+  'it-rd-infra': 'bg-iac',
+  'it-rd-ai-app': 'bg-agent',
+  'it-rd-mobile-dev': 'bg-harmony',
+  'it-rd-security-compliance': 'bg-rose',
+  'it-rd-cost-governance': 'bg-blog',
+  'it-rd-grape-platform': 'bg-skill',
+  'ops-content-goods': 'bg-blog',
 }
 const DEFAULTS = {
   repos_in_use: '个仓库在用',
   apply_scene: '应用',
   experience: '体验',
   no_description: '暂无描述',
-  all_offline: '全部离线',
-  health_degraded: '健康数据降级',
   ring_center: '研发',
   ring_center_ops: '运营',
   ring_center_other: '其他',
@@ -111,20 +106,16 @@ const DEFAULTS = {
   ring_stage_implement: '需求实施',
   ring_stage_validate: '需求验证',
 }
-const catBg = computed(
-  () => CAT_BY_NAME[catPath.value] || CAT_BY_ID[props.s.category_id] || 'bg-default'
-)
-const health = computed(() => props.s.health || null)
-const isAllOffline = computed(() => !!(health.value && health.value.all_offline))
-const isDegraded = computed(() => !!(health.value && health.value.degraded))
-const healthTitle = computed(() => {
-  const h = health.value || {}
-  if (h.all_offline) {
-    const nodes = (h.offline_nodes || []).join(', ')
-    return nodes ? DEFAULTS.all_offline + ': ' + nodes : DEFAULTS.all_offline
-  }
-  return DEFAULTS.health_degraded
+const catSlug = computed(() => {
+  const c = props.s.category
+  if (!c || typeof c !== 'object') return ''
+  const l2 = c.l2 || {}
+  const l1 = c.l1 || {}
+  return String(l2.slug || l1.slug || '').trim().toLowerCase()
 })
+const catBg = computed(
+  () => CAT_BY_SLUG[catSlug.value] || CAT_BY_ID[props.s.category_id] || 'bg-default'
+)
 // 技能按研发流程顺序排列，切到三个环节：理解收前两个、实施取中间一个、验证收其余
 const skillNames = computed(() => {
   const raw = props.s.skills
@@ -146,40 +137,18 @@ const STAGE_KEYS = ['understand', 'implement', 'validate']
 const ringStages = computed(() =>
   STAGE_KEYS.map((key, i) => ({ key, pos: STAGE_POS[i], skills: stageGroups.value[i] }))
 )
-// 圆弧由细到粗：中心线半径 47，半宽从 2 递增到 4，两端圆头（起点 r=2、终点 r=4）
-const RING_SPAN = 103.3
-const RING_STEPS = 36
-function taperedArcD(startDeg) {
-  const R = 47
-  const CX = 66
-  const CY = 66
-  const pt = (ang, rad) => [
-    CX + rad * Math.cos((ang * Math.PI) / 180),
-    CY + rad * Math.sin((ang * Math.PI) / 180),
-  ]
-  const fmt = (p) => p[0].toFixed(2) + ' ' + p[1].toFixed(2)
-  const outer = []
-  const inner = []
-  for (let k = 0; k <= RING_STEPS; k++) {
-    const t = k / RING_STEPS
-    const ang = startDeg + RING_SPAN * t
-    const half = 2 + 2 * t
-    outer.push(pt(ang, R + half))
-    inner.push(pt(ang, R - half))
-  }
-  let d = 'M' + fmt(outer[0])
-  for (let k = 1; k <= RING_STEPS; k++) d += 'L' + fmt(outer[k])
-  d += 'A4 4 0 0 1 ' + fmt(inner[RING_STEPS])
-  for (let k = RING_STEPS - 1; k >= 0; k--) d += 'L' + fmt(inner[k])
-  d += 'A2 2 0 0 1 ' + fmt(outer[0]) + 'Z'
-  return d
-}
 // 弧段与三段流程同位：有技能的阶段按浅→深渐变点亮，否则画灰弧
-const ringArcs = computed(() => [
-  { key: STAGE_KEYS[0], on: stageGroups.value[0].length > 0, d: taperedArcD(-141.7), x1: 29.12, y1: 36.87, x2: 102.83, y2: 36.81 },
-  { key: STAGE_KEYS[1], on: stageGroups.value[1].length > 0, d: taperedArcD(-21.7), x1: 109.67, y1: 48.62, x2: 72.87, y2: 112.50 },
-  { key: STAGE_KEYS[2], on: stageGroups.value[2].length > 0, d: taperedArcD(98.3), x1: 59.22, y1: 112.51, x2: 22.30, y2: 48.70 },
-])
+const ringArcs = computed(() =>
+  RING_ARCS.map((arc, i) => {
+    const { start, ...grad } = arc
+    return {
+      key: STAGE_KEYS[i],
+      on: stageGroups.value[i].length > 0,
+      d: taperedArcPath(start),
+      ...grad,
+    }
+  })
+)
 // 市场接口给的是分类路径字符串（如「IT研发 / 基础设施」），卡片只展示最末级分类。
 const catPath = computed(() => {
   const c = props.s.category
@@ -223,22 +192,6 @@ function tf(key) {
 </script>
 
 <style scoped>
-.scn-offline {
-  margin-left: 4px;
-  padding: 1px 6px;
-  border-radius: 8px;
-  font-size: 10px;
-  line-height: 1.5;
-  white-space: nowrap;
-  color: var(--c-danger);
-  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--c-danger) 35%, transparent);
-}
-.scn-offline--warn {
-  color: var(--c-warning);
-  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
-  border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
-}
 .scn-cat {
   font-size: 10px;
   color: var(--t3);

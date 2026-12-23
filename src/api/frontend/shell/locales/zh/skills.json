@@ -143,8 +143,6 @@
   "no_scenes": "暂无 Loop",
   "no_scenes_desc": "当前还没有可用的 Loop，可以浏览下方推荐或提交一个心愿。",
   "no_description": "暂无描述",
-  "all_offline": "全部离线",
-  "health_degraded": "健康数据降级",
   "skills_unit": "技能",
   "repos_in_use": "个仓库在用",
   "loops_unit": "个 Loop",
