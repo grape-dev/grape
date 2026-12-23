@@ -1059,7 +1059,7 @@ def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
     cap = str(capability or current_capability.get() or "").strip()
     rk = to_repo_key(repo_key)
 
-    if auth == SESSION_TOKEN:
+    if auth in (SESSION_TOKEN, TAKEOVER):
         # 会话 token 的仓库作用域属于业务层：既有 session_repo_scope 负责
         # 「会话仓 ∪ 场景关联仓」及历史空绑定兼容，本守卫不重复判断。
         return
