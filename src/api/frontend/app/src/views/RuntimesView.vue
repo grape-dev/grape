@@ -224,12 +224,12 @@
                 <th scope="col">{{ t('fgrp_scope') }}</th>
               </tr></thead>
               <tbody>
-                <tr v-for="rt in filteredEngines" :key="rt.id">
+                <tr v-for="rt in filteredEngines" :key="rt.id" @click="openEngineDetail(rt.id)">
                   <td>
-                    <button class="wb-table-title" type="button" @click="openEngineDetail(rt.id)">
+                    <button class="wb-table-title" type="button" @click.stop="openEngineDetail(rt.id)">
                       {{ rt.worker_name || (rt.is_local ? t('label.local') : engineDisplayName(rt)) || '—' }}
                     </button>
-                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click="copyEngineName(rt)">
+                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click.stop="copyEngineName(rt)">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
                     </button>
                     <small v-if="rt.alias" class="wb-runtime-alias">{{ rt.alias }}</small>
@@ -243,7 +243,7 @@
                     <span v-if="rt.is_sandbox && rt.platform_enabled === false" class="rtv-pdisabled" :title="t('label.platform_disabled_tip')">{{ t('label.platform_disabled') }}</span>
                     <span v-if="rt.roles_disabled" class="rtv-rdisabled" :title="t('label.roles_disabled_tip')">{{ t('label.roles_disabled') }}</span>
                     <span v-if="rt.spawn_fail_degraded" class="rtv-degraded" :title="t('label.spawn_fail_degraded_hint')">{{ t('label.spawn_fail_degraded') }}</span>
-                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click="readdEngine(rt)">{{ t('label.readd') }}</button>
+                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click.stop="readdEngine(rt)">{{ t('label.readd') }}</button>
                   </td>
                   <td class="rtv-td-skills">{{ (rt.local_skills || []).length }}</td>
                   <td v-html="healthScoreHtml(rt)"></td>
@@ -6089,6 +6089,9 @@ onBeforeUnmount(function () {
 }
 #pageContent .rtv .wb-runtime-list .wb-data-table tr:last-child td {
   border-bottom: 0;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table tbody tr {
+  cursor: pointer;
 }
 #pageContent .rtv .wb-runtime-list .wb-data-table tbody tr:hover {
   background: var(--wb-row-hover, #fafafa);
