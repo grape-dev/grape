@@ -19,17 +19,19 @@
 - 角色能力批量查询上限 `GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT`：
   `<undecided: 需要角色能力批量查询规模实测>`；未配置时不设上限（与绑定列表/模拟上限口径一致），
   待前端实际批量规模与 PDP 查询耗时测量后定案。
-- 能力目录缓存 TTL `GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL`（代码默认 60s）：
-  `<undecided: 需要能力目录变更频率与陈旧容忍度测量>`；目录写入时已主动失效，
-  TTL 仅作跨进程/直接写库后的兜底刷新窗口，待测量后定案。
-- 读守卫影子观察缓存 TTL `_READ_SHADOW_TTL_S`（当前 60s）与容量上限
-  `_READ_SHADOW_CACHE_MAX`（当前 1024）：
+- 能力目录缓存 TTL `GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL`：
+  `<undecided: 需要能力目录变更频率与陈旧容忍度测量>`；未配置时不启用缓存（每次查库），
+  目录写入时仍主动失效；待测量后定案。
+- 读守卫影子观察缓存 TTL `_READ_SHADOW_TTL_S` 与容量上限
+  `_READ_SHADOW_CACHE_MAX`：
   `<undecided: 需要影子模式请求重复率、PDP 延迟与缓存命中率/内存上限测量>`；
-  仅用于 shadow 模式去重，不影响判定结果，待测量后定案。
-- 判定流水留存窗口 `GRAPE_AUTHZ_DECISION_RETENTION_DAYS` / `DECISION_RETENTION_DAYS`
-  （当前默认 0，不自动回收）及 `grape_t_auth_decision_log` 分区/归档方案：
-  `<undecided: 需要业务留存要求与流水增长率测量>`；全接口 shadow 下每请求写一行，
-  分区/归档方案待留存要求确定后落地，当前仅在显式配置留存窗口后由 mgmt 进程小时级回收。
+  未显式配置时不启用缓存（每次观察）；仅用于 shadow 模式去重，不影响判定结果。
+- 判定流水留存窗口 `GRAPE_AUTHZ_DECISION_RETENTION_DAYS`
+  及 `grape_t_auth_decision_log` 分区/归档方案：
+  `<undecided: 需要业务留存要求与流水增长率测量>`；未显式配置时不回收（无默认窗口），
+  全接口 shadow 下每请求写一行，分区/归档方案待留存要求确定后落地，当前仅在显式配置留存窗口后由 mgmt 进程小时级回收。
+- 拒绝率告警阈值（原 `GrapeAuthzDenyRateHigh` 0.5 占位规则已移除）：
+  `<undecided: 需要生产拒绝率基线与噪声测量>`；待测量后决定阈值并恢复告警。
 
 ## 说明
 

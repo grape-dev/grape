@@ -986,10 +986,11 @@ def check_repo_access(user: dict, repo_key: str) -> None:
 
 
 # 读守卫影子观察缓存：仅用于 shadow 模式去重，不影响任何判定结果。
-# <undecided: 需要影子模式请求重复率与 PDP 延迟测量>；60s 仅为去重观察窗口的暂定值。
-_READ_SHADOW_TTL_S = 60
+# <undecided: 需要影子模式请求重复率与 PDP 延迟测量>；
+# 未显式配置去重窗口/容量时不启用缓存（每次观察，不保留去重状态）。
+_READ_SHADOW_TTL_S: float | None = None
 # <undecided: 需要影子缓存命中率与内存上限测量>。
-_READ_SHADOW_CACHE_MAX = 1024
+_READ_SHADOW_CACHE_MAX: int | None = None
 _READ_SHADOW_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
 _READ_SHADOW_LOCK = threading.Lock()
 
@@ -1003,11 +1004,17 @@ def _observe_read_shadow(user: dict, capability: str, repo_key: str, source: str
         return
     subject, actor, credential = subject_for(user)
     cache_key = (subject, capability, str(repo_key or "").lower())
+    ttl = _READ_SHADOW_TTL_S
+    max_items = _READ_SHADOW_CACHE_MAX
+    cache_enabled = (
+        ttl is not None and ttl > 0 and max_items is not None and max_items > 0
+    )
     now = time.time()
-    with _READ_SHADOW_LOCK:
-        cached = _READ_SHADOW_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return
+    if cache_enabled:
+        with _READ_SHADOW_LOCK:
+            cached = _READ_SHADOW_CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                return
     scope = resolve_repo_scope(repo_key)
     if not scope:
         log.warning(f"[AUTHZ_READ] shadow scope unresolved cap={capability} repo={repo_key} source={source}")
@@ -1020,10 +1027,11 @@ def _observe_read_shadow(user: dict, capability: str, repo_key: str, source: str
     except Exception as exc:  # noqa: BLE001 —— 影子观察失败不得影响请求
         log.warning(f"[AUTHZ_READ] shadow observe failed cap={capability} repo={repo_key}: {exc}")
         return
-    with _READ_SHADOW_LOCK:
-        if len(_READ_SHADOW_CACHE) > _READ_SHADOW_CACHE_MAX:
-            _READ_SHADOW_CACHE.clear()
-        _READ_SHADOW_CACHE[cache_key] = (now + _READ_SHADOW_TTL_S, res)
+    if cache_enabled and ttl is not None and max_items is not None:
+        with _READ_SHADOW_LOCK:
+            if len(_READ_SHADOW_CACHE) >= max_items:
+                _READ_SHADOW_CACHE.clear()
+            _READ_SHADOW_CACHE[cache_key] = (now + ttl, res)
     if not res.get("allow"):
         log.warning(
             f"[AUTHZ_READ] shadow would-deny subject={subject} cap={capability} "

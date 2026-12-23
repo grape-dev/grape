@@ -104,11 +104,10 @@ def test_unscoped_bindings_api_key_owner_only(env, monkeypatch):
                                            "key:77") is False
 
 
-def test_decision_retention_defaults_to_spec_zero_and_env_override(env, monkeypatch):
+def test_decision_retention_unset_disables_and_env_override(env, monkeypatch):
     service = env["service"]
     monkeypatch.delenv("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", raising=False)
-    assert service.DECISION_RETENTION_DAYS == 0
-    assert service.decision_retention_days() == 0
+    assert service.decision_retention_days() is None
     assert service.prune_decisions() == 0
     monkeypatch.setenv("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", "7")
     assert service.decision_retention_days() == 7

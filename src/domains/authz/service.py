@@ -370,9 +370,20 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_MUTATING_INVALID")
 
 
-# <undecided: 需要能力目录变更频率与陈旧容忍度测量>；目录写入时会主动失效，
-# TTL 只作跨进程/直接写库后的兜底刷新窗口。
-_CAPABILITY_CATALOG_TTL_SECONDS = float(os.environ.get("GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL", "60"))
+# <undecided: 需要能力目录变更频率与陈旧容忍度测量>；目录写入时会主动失效。
+# 未显式配置 GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL 时不启用缓存（每次查库）。
+def _capability_catalog_ttl_seconds() -> float | None:
+    raw = os.environ.get("GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+        return value if value > 0 else None
+    except ValueError:
+        return None
+
+
+_CAPABILITY_CATALOG_TTL_SECONDS = _capability_catalog_ttl_seconds()
 _capability_catalog_cache: dict[str, Any] = {"conn": None, "ts": 0.0, "map": None}
 
 
@@ -386,7 +397,8 @@ def _capability_catalog() -> dict[str, dict]:
     """一次取回能力目录，短 TTL 缓存；目录写入时主动失效。"""
     conn = db.conn()
     cached = _capability_catalog_cache
-    if (cached["map"] is not None and cached["conn"] is conn
+    if (_CAPABILITY_CATALOG_TTL_SECONDS is not None
+            and cached["map"] is not None and cached["conn"] is conn
             and time.monotonic() - cached["ts"] < _CAPABILITY_CATALOG_TTL_SECONDS):
         return cached["map"]
     rows = conn.execute("SELECT * FROM grape_t_auth_capability").fetchall()
@@ -735,6 +747,67 @@ def _caps_from_rows(rows: list[dict], cap_map: dict[str, dict] | None = None) ->
     return caps
 
 
+def caps_for_pairs(scope_pairs: list[tuple[str, str]]) -> dict[tuple[str, str], set[str]]:
+    """一次查询多个 (subject_id, scope_ref) 的能力集合（与 caps_for 同语义）。"""
+    pairs = sorted({(str(sid), str(scope)) for sid, scope in scope_pairs if sid and scope})
+    if not pairs:
+        return {}
+    scopes_by_subject: dict[str, set[str]] = {}
+    for sid, scope in pairs:
+        scopes_by_subject.setdefault(sid, set()).add(scope)
+    subjects = sorted(scopes_by_subject)
+    ph_subjects = ",".join("?" for _ in subjects)
+    rows = db.conn().execute(
+        "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
+        " FROM grape_t_auth_binding b JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        f" WHERE b.subject_id IN ({ph_subjects}) AND b.status='active'"
+        " AND (b.valid_until IS NULL OR b.valid_until > ?)",
+        (*subjects, now()),
+    ).fetchall()
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    selector_rows: list[dict] = []
+    bundle_ids: set[str] = set()
+    for raw in rows:
+        row = dict(raw)
+        sid = str(row.get("subject_id") or "")
+        scope = str(row.get("scope_ref") or "")
+        if scope not in scopes_by_subject.get(sid, set()):
+            continue
+        grouped.setdefault((sid, scope), []).append(row)
+        if not row.get("caps_snapshot"):
+            if row.get("selector"):
+                selector_rows.append(row)
+            elif row.get("bundle_id"):
+                bundle_ids.add(str(row["bundle_id"]))
+    caps_by_bundle: dict[str, set[str]] = {}
+    if bundle_ids:
+        ordered_bundles = sorted(bundle_ids)
+        ph_bundles = ",".join("?" for _ in ordered_bundles)
+        cap_rows = db.conn().execute(
+            "SELECT bundle_id, capability_code FROM grape_t_auth_bundle_capability"
+            f" WHERE bundle_id IN ({ph_bundles})",
+            tuple(ordered_bundles),
+        ).fetchall()
+        for cr in cap_rows:
+            caps_by_bundle.setdefault(str(cr["bundle_id"]), set()).add(
+                str(cr["capability_code"]))
+    cap_map = _capability_catalog() if selector_rows else None
+    result: dict[tuple[str, str], set[str]] = {}
+    for pair in pairs:
+        caps: set[str] = set()
+        for row in grouped.get(pair, []):
+            snap = row.get("caps_snapshot")
+            if snap:
+                row_caps = set(_json_list(snap))
+            elif row.get("selector"):
+                row_caps = expand_selector(json.loads(row["selector"]), cap_map)
+            else:
+                row_caps = set(caps_by_bundle.get(str(row.get("bundle_id") or ""), set()))
+            caps |= row_caps - set(_json_list(row.get("exclusions")))
+        result[pair] = caps
+    return result
+
+
 def _is_member(subject: dict, org_id: str) -> bool:
     kind = subject.get("kind")
     c = db.conn()
@@ -941,25 +1014,23 @@ def _log_decision_impl(req: dict, res: dict) -> None:
 
 
 # 判定流水留存窗口：<undecided: 需要业务留存要求或流水增长率实测>；
-# 未配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时默认 0（不自动清理），
+# 未显式配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时不回收（无默认窗口），
 # mgmt 进程小时级回收仅在显式配置窗口后生效。
-DECISION_RETENTION_DAYS = 0
-
-
-def decision_retention_days() -> int:
+def decision_retention_days() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", "").strip()
     if not raw:
-        return DECISION_RETENTION_DAYS
+        return None
     try:
-        return int(raw)
+        value = int(raw)
+        return value if value > 0 else None
     except ValueError:
-        return DECISION_RETENTION_DAYS
+        return None
 
 
 def prune_decisions(days: int | None = None) -> int:
-    """删除超过留存窗口的判定流水，返回删除行数；窗口 <= 0 表示不回收。"""
+    """删除超过留存窗口的判定流水，返回删除行数；未配置或 <= 0 表示不回收。"""
     window = decision_retention_days() if days is None else int(days)
-    if window <= 0:
+    if window is None or window <= 0:
         return 0
     cursor = db.conn().execute(
         "DELETE FROM grape_t_auth_decision_log WHERE ts < ?", (now() - window * 86400,)

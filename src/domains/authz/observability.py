@@ -12,10 +12,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-# <undecided: 需 decide 延迟分布实测后定桶>；当前按毫秒到秒的对数尺度覆盖 PDP 调用耗时。
-_DECISION_DURATION_BUCKETS = (
-    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
-)
+# 不再自定延迟分桶；使用 prometheus_client 默认桶，待 decide 延迟分布实测后
+# 再评估是否需要自定义桶。
 
 _DECISIONS_ANCHOR = "_grape_authz_decisions_total"
 _DURATION_ANCHOR = "_grape_authz_decision_duration_seconds"
@@ -51,7 +49,6 @@ def _install_metrics() -> None:
                 "grape_authz_decision_duration_seconds",
                 "authz PDP decide latency in seconds",
                 ("allow",),
-                buckets=_DECISION_DURATION_BUCKETS,
                 registry=_reg,
             )
             setattr(_reg, _DURATION_ANCHOR, duration)

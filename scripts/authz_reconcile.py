@@ -121,14 +121,24 @@ def _subject_plan(service, accounts: list, only_add: bool) -> list[dict]:
     return out
 
 
-def _scope_rows(conn, scope: str) -> list:
-    return conn.execute(
-        "SELECT b.id, u.code, s.external_ref FROM grape_t_auth_binding b"
+def _scope_rows(conn, scopes: list[str]) -> dict[str, list]:
+    """一次取回多个 org scope 的 active 绑定，避免逐组织 N+1 查询。"""
+    ordered = sorted({str(s) for s in scopes if s})
+    if not ordered:
+        return {}
+    marks = ",".join("?" for _ in ordered)
+    rows = conn.execute(
+        "SELECT b.id, b.scope_ref, u.code, s.external_ref FROM grape_t_auth_binding b"
         " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
         " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
-        f" WHERE b.scope_ref=? AND b.status='active' AND u.code IN ({ORG_BUNDLE_SQL})",
-        (scope, *ORG_BUNDLES),
+        f" WHERE b.scope_ref IN ({marks}) AND b.status='active'"
+        f" AND u.code IN ({ORG_BUNDLE_SQL}) ORDER BY b.scope_ref, b.id",
+        (*ordered, *ORG_BUNDLES),
     ).fetchall()
+    grouped: dict[str, list] = defaultdict(list)
+    for row in rows:
+        grouped[str(row["scope_ref"])].append(row)
+    return grouped
 
 
 def _mark_protected(changes: list[dict], owner_counts: dict[str, int]) -> tuple[list[dict], list[dict]]:
@@ -153,10 +163,11 @@ def _mark_protected(changes: list[dict], owner_counts: dict[str, int]) -> tuple[
 def _build_plan(membership_sync, desired: dict, orgs: list, conn, only_add: bool) -> tuple[list[dict], list[dict]]:
     changes: list[dict] = []
     owner_counts: dict[str, int] = {}
+    rows_by_scope = _scope_rows(conn, [f"org:{org['id']}" for org in orgs])
     for org in orgs:
         org_id = str(org["id"])
         scope = f"org:{org_id}"
-        rows = _scope_rows(conn, scope)
+        rows = rows_by_scope.get(scope, [])
         current: dict[str, list[str]] = defaultdict(list)
         owner_counts[scope] = 0
         for r in rows:

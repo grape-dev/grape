@@ -43,7 +43,10 @@ def _wipe():
 
 
 @pytest.fixture(autouse=True)
-def _seed():
+def _seed(monkeypatch):
+    # 去重缓存无默认值（生产未显式配置即不启用）；测试里显式打开以验证去重行为。
+    monkeypatch.setattr(deps, "_READ_SHADOW_TTL_S", 60)
+    monkeypatch.setattr(deps, "_READ_SHADOW_CACHE_MAX", 1024)
     _wipe()
     with db_lock:
         c = db.cursor()
@@ -122,6 +125,27 @@ def test_relation_hit_allows_and_shadow_observes_once(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["subject"] == f"grape:{UID}"
     assert calls[0]["scope"] == "org:scope-id/repo:empty-repo"
+
+
+def test_relation_hit_shadow_observe_without_cache_config(monkeypatch):
+    """未显式配置去重窗口/容量时不启用缓存（无来源默认值），每次观察。"""
+    monkeypatch.setattr(deps, "_READ_SHADOW_TTL_S", None)
+    monkeypatch.setattr(deps, "_READ_SHADOW_CACHE_MAX", None)
+    deps._READ_SHADOW_CACHE.clear()
+    _patch_relations(monkeypatch, relation=True)
+    _patch_scope(monkeypatch)
+    monkeypatch.setattr(authz_pep, "mode_for", lambda cap: "shadow")
+    calls = []
+
+    def fake_check(**kw):
+        calls.append(kw)
+        return {"allow": False, "reason": "NOT_MEMBER"}
+
+    monkeypatch.setattr(authz_pep, "check", fake_check)
+    user = {"id": UID, "auth_type": "jwt"}
+    deps.guard_repo_read(user, "repo.issue.read", EMPTY_KEY)
+    deps.guard_repo_read(user, "repo.issue.read", EMPTY_KEY)
+    assert len(calls) == 2
 
 
 def test_relation_hit_shadow_unavailable_does_not_block(monkeypatch):

@@ -264,7 +264,11 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
         if custom_codes:
             try:
                 details = authz_local.role_capabilities_batch(custom_codes, org_id) or {}
-            except Exception:  # noqa: BLE001 - 单角色能力明细不可用降级为 unknown
+            except Exception as exc:  # noqa: BLE001 - 单角色能力明细不可用降级为 unknown
+                logger.warning(
+                    "authz roles capability details unavailable org=%s codes=%d: %s",
+                    org_id, len(custom_codes), exc,
+                )
                 details = {}
         items = []
         for r in roles:
@@ -446,12 +450,16 @@ def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_o
         new = set(req.capabilities or [])
         bindings = [b for b in service.list_bindings(limit=BINDING_SIMULATION_LIMIT)
                     if b.get("bundle_code") == req.role_code and b.get("status") == "active"]
+        pairs = [(str(b.get("subject_id") or ""), str(b.get("scope_ref") or ""))
+                 for b in bindings]
+        caps_by_pair = service.caps_for_pairs(pairs)
         added: set[str] = set()
         removed: set[str] = set()
         subjects = set()
         for b in bindings:
             subjects.add(b.get("subject_ref"))
-            current = service.caps_for(b.get("subject_id"), b.get("scope_ref"))
+            pair = (str(b.get("subject_id") or ""), str(b.get("scope_ref") or ""))
+            current = caps_by_pair.get(pair, set())
             after = (current - old) | new
             added |= after - current
             removed |= current - after

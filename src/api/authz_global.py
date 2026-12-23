@@ -385,10 +385,7 @@ def _is_strict_write(capability: str, method: str) -> bool:
     return any(mod == m or mod.startswith(m + ".") for m in mods)
 
 
-def install(app) -> None:
-    mode = _mode()
-    # Always install: capability context is required by handler-level API Key guards
-    # even when the global PEP is in off mode.
+def _prepare_entries(app, mode: str) -> list:
     entries = build_registry(app)
     unknown = sorted({e.capability for e in entries if e.capability not in KNOWN_CODES})
     log.info(
@@ -401,144 +398,175 @@ def install(app) -> None:
         _log_coverage_summary(entries)
     except Exception as exc:  # noqa: BLE001 —— 摘要只读，失败不得阻塞装配
         log.warning(f"[AUTHZ_GLOBAL] coverage summary failed: {exc}")
+    return entries
+
+
+async def _next_with_capability(request: Request, call_next, capability: str):
+    from src.api.authz_context import set_current, reset_current
+
+    token = set_current(capability)
+    try:
+        return await call_next(request)
+    finally:
+        reset_current(token)
+
+
+def _api_key_policy_response(entry, params, user: dict, entry_mode: str,
+                             request: Request, path: str):
+    """API Key 专属策略：返回 (已处理, 响应)；已处理且响应为空表示继续下一中间件。"""
+    method = request.method.upper()
+    is_write = method in {"POST", "PUT", "PATCH", "DELETE"}
+    aks_scope = _scope(entry, params, user)
+    if entry.scope_kind == "repo" and not aks_scope:
+        if entry_mode == "enforce":
+            return True, JSONResponse(status_code=403, content={
+                "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                           "message": "API Key 缺少仓库作用域"}})
+        log.warning(
+            f"[AUTHZ_GLOBAL] shadow api key missing scope "
+            f"cap={entry.capability} path={path}"
+        )
+        try:
+            from src.api.authz_pep_guard import subject_for
+
+            sub, actor, credential = subject_for(user)
+            authz_pep.check(subject=sub, capability=entry.capability, scope="",
+                            actor=actor, credential=credential)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                f"[AUTHZ_GLOBAL] shadow api key missing-scope observe failed "
+                f"path={path}: {exc}"
+            )
+        return True, None
+    if entry.scope_kind in ("org", "platform") and is_write:
+        if entry_mode == "enforce":
+            return True, JSONResponse(status_code=403, content={
+                "detail": {"code": 403, "error_code": "API_KEY_WRITE_FORBIDDEN",
+                           "message": "API Key 不允许写组织/平台配置"}})
+        log.warning(
+            f"[AUTHZ_GLOBAL] shadow api key write forbidden "
+            f"cap={entry.capability} path={path}"
+        )
+    return False, None
+
+
+def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
+                       path: str) -> JSONResponse | None:
+    """统一 PDP 判定；返回非空即需直接响应，返回 None 表示继续下一中间件。"""
+    try:
+        from src.api.authz_pep_guard import subject_for
+
+        subject, actor, credential = subject_for(user)
+        # worker/session token 的仓库范围由 session_repo_scope 校验；其
+        # agent:<session_key> 主体不在 authz 主体表中，不能交给全局 PEP 判。
+        if str(user.get("auth_type") or "") == "session_token":
+            return None
+        scope = _scope(entry, params, user)
+        if not scope:
+            # enforce 档位下作用域解析失败必须 fail-closed，不能放行绕过判定。
+            if entry_mode == "enforce":
+                log.warning(f"[AUTHZ_GLOBAL] scope unresolved path={path} cap={entry.capability}")
+                return JSONResponse(status_code=503, content={
+                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                               "message": "鉴权作用域解析失败"}})
+            return None
+    except HTTPException:
+        return None
+    except Exception as exc:  # noqa: BLE001 —— 认证解析异常交给路由自己的 401
+        log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
+        if entry_mode == "enforce":
+            return JSONResponse(status_code=503, content={
+                "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                           "message": "鉴权解析失败"}})
+        return None
+
+    try:
+        res = authz_pep.check(subject=subject, capability=entry.capability,
+                              scope=scope, actor=actor, credential=credential)
+    except AuthzUnavailable as exc:  # type: ignore[attr-defined]
+        if entry_mode == "enforce":
+            return JSONResponse(status_code=503, content={
+                "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                           "message": str(exc)[:200]}})
+        log.warning(f"[AUTHZ_GLOBAL] shadow unavailable path={path}: {exc}")
+        return None
+    except Exception as exc:  # noqa: BLE001 —— shadow 不让判定故障影响业务
+        log.warning(f"[AUTHZ_GLOBAL] {entry_mode} failed path={path}: {exc}")
+        if entry_mode == "enforce":
+            return JSONResponse(status_code=503, content={
+                "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                           "message": str(exc)[:200]}})
+        return None
+
+    if entry_mode == "shadow":
+        if not res.get("allow"):
+            log.warning(
+                f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
+                f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
+            )
+        return None
+    if not res.get("allow"):
+        return JSONResponse(status_code=403, content={
+            "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                       "capability": entry.capability, "scope": scope,
+                       "reason": res.get("reason") or "DENY"}})
+    return None
+
+
+async def _handle_authz_global(entries: list, logged: set[str], request: Request, call_next):
+    path = request.url.path
+    if _exempt(path):
+        return await call_next(request)
+    entry, params = _match(entries, path, request.method)
+    if not entry:
+        return await call_next(request)
+    entry_mode = effective_mode(entry.capability)
+    if entry_mode == "off":
+        # off = 该层 PEP 未激活：不解析认证、不判定、不写流水。
+        return await _next_with_capability(request, call_next, entry.capability)
+    # 写拦截可选：默认空；shadow 下显式配置的模块（含 API Key 通道）提升为 enforce。
+    if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
+        entry_mode = "enforce"
+
+    try:
+        from src.api.deps import get_current_user_or_api_key_or_admin
+
+        user = get_current_user_or_api_key_or_admin(request)
+    except HTTPException:
+        # Route auth remains responsible for 401/403 shape.
+        return await _next_with_capability(request, call_next, entry.capability)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
+        return JSONResponse(status_code=503, content={
+            "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                       "message": "鉴权解析失败"}})
+
+    if str(user.get("auth_type") or "") == "api_key":
+        handled, response = _api_key_policy_response(entry, params, user, entry_mode, request, path)
+        if response is not None:
+            return response
+        if handled:
+            return await _next_with_capability(request, call_next, entry.capability)
+
+    if entry.capability not in KNOWN_CODES:
+        if path not in logged:
+            logged.add(path)
+            log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
+        return await _next_with_capability(request, call_next, entry.capability)
+
+    response = _pdp_gate_response(entry, params, user, entry_mode, path)
+    if response is not None:
+        return response
+    return await _next_with_capability(request, call_next, entry.capability)
+
+
+def install(app) -> None:
+    mode = _mode()
+    # Always install: capability context is required by handler-level API Key guards
+    # even when the global PEP is in off mode.
+    entries = _prepare_entries(app, mode)
     logged: set[str] = set()
 
     @app.middleware("http")
     async def _authz_global(request: Request, call_next):
-        path = request.url.path
-        if _exempt(path):
-            return await call_next(request)
-        entry, params = _match(entries, path, request.method)
-        if not entry:
-            return await call_next(request)
-
-        async def _next():
-            from src.api.authz_context import set_current, reset_current
-            token = set_current(entry.capability)
-            try:
-                return await call_next(request)
-            finally:
-                reset_current(token)
-
-        entry_mode = effective_mode(entry.capability)
-        if entry_mode == "off":
-            # off = 该层 PEP 未激活：不解析认证、不判定、不写流水。
-            return await _next()
-
-        # 写拦截可选：默认空；shadow 下显式配置的模块（含 API Key 通道）提升为 enforce。
-        if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
-            entry_mode = "enforce"
-
-        try:
-            from src.api.deps import get_current_user_or_api_key_or_admin
-            user = get_current_user_or_api_key_or_admin(request)
-        except HTTPException:
-            # Route auth remains responsible for 401/403 shape.
-            return await _next()
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
-            return JSONResponse(status_code=503, content={
-                "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                           "message": "鉴权解析失败"}})
-
-        if str(user.get("auth_type") or "") == "api_key":
-            # API Key 专属策略：仓库作用域缺失 / 禁止写组织与平台配置。
-            # 其余（含仓库读写与 org/platform/self 读）走下面的统一判定：
-            # shadow 判定并落流水不拦（除已提升为 enforce 的写），enforce 按 PDP 403/503。
-            _method = request.method.upper()
-            _write = _method in {"POST", "PUT", "PATCH", "DELETE"}
-            _aks_scope = _scope(entry, params, user)
-            if entry.scope_kind == "repo" and not _aks_scope:
-                if entry_mode == "enforce":
-                    return JSONResponse(status_code=403, content={
-                        "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                                   "message": "API Key 缺少仓库作用域"}})
-                log.warning(
-                    f"[AUTHZ_GLOBAL] shadow api key missing scope "
-                    f"cap={entry.capability} path={path}"
-                )
-                try:
-                    from src.api.authz_pep_guard import subject_for
-                    _sub, _actor, _cred = subject_for(user)
-                    authz_pep.check(subject=_sub, capability=entry.capability, scope="",
-                                    actor=_actor, credential=_cred)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(
-                        f"[AUTHZ_GLOBAL] shadow api key missing-scope observe failed "
-                        f"path={path}: {exc}"
-                    )
-                return await _next()
-            if entry.scope_kind in ("org", "platform") and _write:
-                if entry_mode == "enforce":
-                    return JSONResponse(status_code=403, content={
-                        "detail": {"code": 403, "error_code": "API_KEY_WRITE_FORBIDDEN",
-                                   "message": "API Key 不允许写组织/平台配置"}})
-                log.warning(
-                    f"[AUTHZ_GLOBAL] shadow api key write forbidden "
-                    f"cap={entry.capability} path={path}"
-                )
-
-        if entry.capability not in KNOWN_CODES:
-            if path not in logged:
-                logged.add(path)
-                log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
-            return await _next()
-
-        try:
-            from src.api.authz_pep_guard import subject_for
-            subject, actor, credential = subject_for(user)
-            # worker/session token 的仓库范围由 session_repo_scope 校验；其
-            # agent:<session_key> 主体不在 authz 主体表中，不能交给全局 PEP 判。
-            if str(user.get("auth_type") or "") == "session_token":
-                return await _next()
-            scope = _scope(entry, params, user)
-            if not scope:
-                # enforce 档位下作用域解析失败必须 fail-closed，不能放行绕过判定。
-                if entry_mode == "enforce":
-                    log.warning(f"[AUTHZ_GLOBAL] scope unresolved path={path} cap={entry.capability}")
-                    return JSONResponse(status_code=503, content={
-                        "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                                   "message": "鉴权作用域解析失败"}})
-                return await _next()
-        except HTTPException:
-            return await _next()
-        except Exception as exc:  # noqa: BLE001 —— 认证解析异常交给路由自己的 401
-            log.warning(f"[AUTHZ_GLOBAL] auth resolve failed path={path}: {exc}")
-            if entry_mode == "enforce":
-                return JSONResponse(status_code=503, content={
-                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                               "message": "鉴权解析失败"}})
-            return await _next()
-
-        try:
-            res = authz_pep.check(subject=subject, capability=entry.capability,
-                                  scope=scope, actor=actor, credential=credential)
-        except AuthzUnavailable as exc:  # type: ignore[attr-defined]
-            if entry_mode == "enforce":
-                return JSONResponse(status_code=503, content={
-                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                               "message": str(exc)[:200]}})
-            log.warning(f"[AUTHZ_GLOBAL] shadow unavailable path={path}: {exc}")
-            return await _next()
-        except Exception as exc:  # noqa: BLE001 —— shadow 不让判定故障影响业务
-            log.warning(f"[AUTHZ_GLOBAL] {entry_mode} failed path={path}: {exc}")
-            if entry_mode == "enforce":
-                return JSONResponse(status_code=503, content={
-                    "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-                               "message": str(exc)[:200]}})
-            return await _next()
-
-        if entry_mode == "shadow":
-            if not res.get("allow"):
-                log.warning(
-                    f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
-                    f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
-                )
-            return await _next()
-
-        if not res.get("allow"):
-            return JSONResponse(status_code=403, content={
-                "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                           "capability": entry.capability, "scope": scope,
-                           "reason": res.get("reason") or "DENY"}})
-        return await _next()
+        return await _handle_authz_global(entries, logged, request, call_next)
