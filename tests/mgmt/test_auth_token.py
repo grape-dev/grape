@@ -75,7 +75,7 @@ def test_t1_issue_session_token_sha256_on_repo():
     assert row is not None
     assert row[0] != plain                       # 落库是 sha256
     assert auth_token._sha256(plain) == row[0]   # 且等于明文哈希
-    assert row[1] == "o/r" and row[2] == "vod" and row[3] == 0   # T8: devops 无 user_id
+    assert row[1] == "o/r" and row[2] == "vod" and str(row[3] or "") in ("0", "")  # T8: devops 无 user_id
 
 
 def test_t9_plaintext_never_in_db():

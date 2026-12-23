@@ -92,9 +92,19 @@ _rt_db = _DomainDbProxy()
 from src.domains.runtime.db_read import runtime_read
 from src.kernel.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
-from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/events", tags=["events"])
+
+
+def _enforce_repo_session_read_scope(user: dict, repo_keys):
+    """repo 作用域会话（tk_/tko_）读事件同仓校验。
+
+    规则与 issues 读端点同源，复用 `_enforce_session_repo_scope` 单一实现：
+    tko_ 只认绑定仓、空绑定 fail-closed，不依赖 session_repo_scope 的允许集；
+    tk_ 保留既有允许集口径（含历史空绑定兼容）。
+    """
+    from src.domains.runtime.routes.issues import _enforce_session_repo_scope
+    _enforce_session_repo_scope(user, repo_keys)
 
 
 def _redispatch_scene_override(evt: dict) -> str:
@@ -799,6 +809,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     _fb_repo = _tr[0] or ""
                     _fb_seq = int(_tr[1] or 0)
                     if _fb_repo:
+                        _enforce_repo_session_read_scope(user, [_fb_repo])
                         guard_repo_read(user, "repo.pipeline.read", _fb_repo)
                     _task_id_fallback.update({"repo_key": _fb_repo, "resolved_seq": _fb_seq})
                     if _fb_seq > 0:
@@ -832,6 +843,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         raise HTTPException(status_code=404, detail=_detail)
 
     if row[1]:
+        _enforce_repo_session_read_scope(user, [row[1] or ""])
         guard_repo_read(user, "repo.pipeline.read", row[1] or "")
 
     import json
@@ -3804,10 +3816,7 @@ def list_events(owner: str, repo: str,
     # 候选键卡派生 + 仓登记实际大小写（Issue #3397：全小写路径也要命中实际大小写行）
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
-    if is_worker_session(user):
-        _tok_repo = user.get("repo_key") or ""
-        if _tok_repo and not any(same_repo_key(_tok_repo, _k) for _k in _cand):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
+    _enforce_repo_session_read_scope(user, _cand)
 
     from src.api.deps import guard_repo_read
     guard_repo_read(user, "repo.pipeline.read", repo_key)

@@ -267,6 +267,52 @@ def test_session_token_delegated_to_business_scope(monkeypatch):
     deps.guard_repo_read({"id": UID, "auth_type": "session_token"}, "repo.issue.read", TEAM_KEY)
 
 
+def test_takeover_delegated_to_business_scope(monkeypatch):
+    # 接管 token（tko_）与 session_token 同等处理：auth 读守卫直接放行，
+    # 不查关系/成员/PDP，也不在 auth 层跨仓拦截；同仓校验由业务层负责。
+    monkeypatch.setattr(deps._mgmt_pub, "has_user_repo_relation",
+                        lambda uid, rk: (_ for _ in ()).throw(AssertionError("takeover 不应查关系")))
+    monkeypatch.setattr(deps._mgmt_pub, "repo_readable_by_membership",
+                        lambda uid, rk: (_ for _ in ()).throw(AssertionError("takeover 不应查成员")))
+    monkeypatch.setattr(authz_pep, "mode", lambda: "enforce")
+    monkeypatch.setattr(authz_pep, "authorize",
+                        lambda **kw: (_ for _ in ()).throw(AssertionError("takeover 不应调 PDP")))
+    user = {"id": UID, "auth_type": "takeover", "repo_key": EMPTY_KEY}
+    deps.guard_repo_read(user, "repo.issue.read", EMPTY_KEY)
+    deps.guard_repo_read(user, "repo.issue.read", TEAM_KEY)
+    deps.guard_repo_read({"id": UID, "auth_type": "takeover"}, "repo.issue.read", TEAM_KEY)
+
+
+def test_takeover_token_allows_bound_repo_without_relation_lookup(monkeypatch):
+    monkeypatch.setattr(deps._mgmt_pub, "has_user_repo_relation",
+                        lambda uid, rk: (_ for _ in ()).throw(AssertionError("takeover 不应查关系")))
+    monkeypatch.setattr(deps._mgmt_pub, "repo_readable_by_membership",
+                        lambda uid, rk: (_ for _ in ()).throw(AssertionError("takeover 不应查成员")))
+    user = {"id": UID, "auth_type": "takeover", "repo_key": EMPTY_KEY}
+    deps.guard_repo_read(user, "repo.issue.read", EMPTY_KEY)
+    deps.guard_repo_read(user, "repo.issue.read", "rg_owner/empty-repo")
+    deps.guard_repo_read(user, "repo.issue.read", "GITCODE:RG_OWNER/EMPTY-REPO")
+
+
+def test_takeover_token_event_read_allows_only_bound_repo():
+    from fastapi.testclient import TestClient
+    from src.api.deps import get_current_user_or_api_key
+    from src.api.main import app
+
+    def _override(user):
+        app.dependency_overrides[get_current_user_or_api_key] = lambda: user
+
+    try:
+        _override({"id": UID, "auth_type": "takeover", "repo_key": EMPTY_KEY})
+        client = TestClient(app)
+        assert client.get("/api/events/rg_owner/empty-repo").status_code == 200
+        assert client.get("/api/events/rg_owner/team-repo").status_code == 403
+        _override({"id": UID, "auth_type": "takeover", "repo_key": ""})
+        assert client.get("/api/events/rg_owner/empty-repo").status_code == 403
+    finally:
+        app.dependency_overrides.pop(get_current_user_or_api_key, None)
+
+
 def test_api_key_only_authz_no_relation_lookup(monkeypatch):
     monkeypatch.setattr(deps._mgmt_pub, "has_user_repo_relation",
                         lambda uid, rk: (_ for _ in ()).throw(AssertionError("api_key 不应查关系")))

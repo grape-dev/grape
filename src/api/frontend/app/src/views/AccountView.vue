@@ -2438,6 +2438,10 @@ function configureApiKeyPermissions() {
   configureKey({ id: apiKeyModal.id })
   apiKeyModal.open = false
 }
+function orgNameOf(orgId) {
+  const id = String(orgId || '')
+  return id === 'platform' ? t('platform_scope') : id
+}
 const myPermissions = ref([])
 const myPermissionGroups = computed(function () {
   const groups = {}
