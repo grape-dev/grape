@@ -603,55 +603,67 @@
 
     <!-- ═══ 引擎详情弹窗 ═══ -->
     <div v-if="engineDetail" class="rtv-modal-ov" @click.self="closeEngineDetail()">
-      <div class="rtv-engdetail">
+      <div class="rtv-engdetail" role="dialog" aria-modal="true" :aria-label="engineDetail.alias || engineDisplayName(engineDetail)">
         <div class="rtv-ed-head">
-          <span :class="['rtv-hbadge', engineDetail.health || 'offline']"
-            ><span class="rtv-dot7"></span>{{ healthLabel(engineDetail.health) }}</span
-          >
-          <span class="rtv-ed-name">{{
-            engineDetail.alias || engineDisplayName(engineDetail)
-          }}</span>
-          <span v-if="engineDetail.alias" class="rtv-ename-s"
-            >({{ engineDisplayName(engineDetail) }})</span
-          >
-          <button class="bt bt-o rtv-ed-alias" @click="editRuntimeAlias(engineDetail)">
-            {{ t('action.edit_alias') }}
-          </button>
-          <span v-if="engineDetail.is_local" class="rtv-localpill">{{
-            t('label.local_direct')
-          }}</span>
-          <button class="bt bt-o" style="margin-left: auto" @click="closeEngineDetail()">
-            {{ t('action.close') }}
-          </button>
+          <div class="rtv-ed-head-main">
+            <span class="rtv-ed-name">{{
+              engineDetail.alias || engineDisplayName(engineDetail)
+            }}</span>
+            <span v-if="engineDetail.alias" class="rtv-ename-s"
+              >({{ engineDisplayName(engineDetail) }})</span
+            >
+            <span :class="['rtv-hbadge', engineDetail.health || 'offline']"
+              ><span class="rtv-dot7"></span>{{ healthLabel(engineDetail.health) }}</span
+            >
+          </div>
+          <div class="rtv-ed-head-actions">
+            <span v-if="engineDetail.is_local" class="rtv-localpill">{{
+              t('label.local_direct')
+            }}</span>
+            <button type="button" class="bt bt-o rtv-ed-alias" @click="editRuntimeAlias(engineDetail)">
+              {{ t('action.edit_alias') }}
+            </button>
+            <button
+              type="button"
+              class="rtv-ed-close"
+              :aria-label="t('action.close')"
+              :title="t('action.close')"
+              @click="closeEngineDetail()"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="rtv-ed-body">
         <div class="rtv-ed-grid">
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_type') }}</span>
+            <span class="rtv-k">{{ t('label.engine_type') }}</span>
             {{ engineDetail.name }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.version') }}</span> v{{
+            <span class="rtv-k">{{ t('label.version') }}</span> v{{
               engineDetail.version || '—'
             }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.health_status') }}</span>
+            <span class="rtv-k">{{ t('label.health_status') }}</span>
             {{ engineDetail.healthy ? t('label.healthy') : t('label.unhealthy') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.worker') }}</span>
+            <span class="rtv-k">{{ t('label.worker') }}</span>
             {{ engineDetail.worker_name || (engineDetail.is_local ? t('label.local') : '—') }}
           </div>
           <!-- Issue #865：配置模型 + 最后使用 -->
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.model_configured') }}</span>
+            <span class="rtv-k">{{ t('label.model_configured') }}</span>
             <span :title="engineModelTooltip(engineDetail)" class="rtv-vellipsis">{{
               engineDetail.model_name || '—'
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.model_last_used') }}</span>
+            <span class="rtv-k">{{ t('label.model_last_used') }}</span>
             <span class="rtv-ts">{{
               recentModelList(engineDetail)[0]
                 ? relTime(recentModelList(engineDetail)[0].last_used_at)
@@ -659,12 +671,12 @@
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">IP</span>
+            <span class="rtv-k">IP</span>
             {{ engineDetail.worker_ip || '—' }}
           </div>
           <!-- Issue #4349：engine_uid 比对结果（DB 行 uid vs 引擎上报 uid，stale 标记） -->
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_uid') }}</span>
+            <span class="rtv-k">{{ t('label.engine_uid') }}</span>
             <span
               v-if="engineDetail.engine_uid_status === 'stale'"
               class="rtv-uid-stale"
@@ -676,19 +688,19 @@
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.scope_label') }}</span>
+            <span class="rtv-k">{{ t('label.scope_label') }}</span>
             {{ scopeLabel(engineDetail.scope) }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.owner') }}</span>
+            <span class="rtv-k">{{ t('label.owner') }}</span>
             {{ engineDetail.owner || '—' }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.installed') }}</span>
+            <span class="rtv-k">{{ t('label.installed') }}</span>
             {{ engineDetail.installed ? t('label.yes') : t('label.no') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">健康分</span>
+            <span class="rtv-k">健康分</span>
             <span v-html="healthScoreHtml(engineDetail)"></span>
             <button
               v-if="healthCanReset(engineDetail)"
@@ -4781,25 +4793,35 @@ onBeforeUnmount(function () {
   min-width: 0;
 }
 .rtv-ts {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
   flex-shrink: 0;
 }
 .rtv-models {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  overflow: hidden;
 }
 .rtv-model-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 12px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--b);
+  font-size: 12.5px;
   color: var(--t2);
   min-width: 0;
 }
+.rtv-model-row:first-child {
+  border-top: 0;
+}
 .rtv-model-row > .rtv-vellipsis {
   flex: 1;
+  color: var(--t);
+  font-weight: 500;
 }
 .rtv-k {
   color: var(--t3);
@@ -4953,7 +4975,9 @@ onBeforeUnmount(function () {
   position: fixed;
   inset: 0;
   z-index: 1001;
-  background: rgba(0, 0, 0, 0.4);
+  padding: 16px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.28);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4961,56 +4985,135 @@ onBeforeUnmount(function () {
 /* 引擎详情 */
 .rtv-engdetail {
   background: var(--c);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
-  max-width: 680px;
-  width: 90%;
-  max-height: 85vh;
-  overflow: auto;
+  width: min(520px, calc(100vw - 32px));
+  max-width: 92vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
   padding: 0;
 }
 /* Issue #4917：固定头部 + 正文独立滚动——弹窗内滚动到底部时关闭按钮仍可见 */
 .rtv-ed-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  padding: 24px 24px 12px;
+  padding: 16px 20px;
   margin-bottom: 0;
-  flex-wrap: wrap;
+  flex-shrink: 0;
   position: sticky;
   top: 0;
   z-index: 2;
   background: var(--c);
   border-bottom: 1px solid var(--b);
 }
+.rtv-ed-head-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.rtv-ed-head-main .rtv-hbadge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 400;
+  gap: 4px;
+}
+.rtv-ed-head-main .rtv-dot7 {
+  width: 6px;
+  height: 6px;
+}
+.rtv-ed-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .rtv-ed-body {
-  padding: 16px 24px 24px;
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
 }
 .rtv-ed-name {
-  font-weight: 700;
-  font-size: 18px;
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 1.35;
+  color: var(--t);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rtv-ed-head-main .rtv-ename-s {
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-ed-alias {
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 4px;
+  flex-shrink: 0;
+}
+.rtv-ed-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--b);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+.rtv-ed-close:hover {
+  background: var(--bg);
+  color: var(--t);
+  border-color: var(--b);
+}
+.rtv-ed-close:focus-visible {
+  outline: 2px solid var(--a);
+  outline-offset: 2px;
 }
 .rtv-localpill {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   --tag: var(--rtv-sc-local);
   color: var(--tag);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 2px 8px;
 }
 .rtv-ed-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 20px;
+  gap: 12px 20px;
   font-size: 13px;
-  color: var(--t2);
-  margin-bottom: 20px;
+  color: var(--t);
+  margin-bottom: 16px;
+}
+.rtv-ed-grid .rtv-kv {
+  align-items: flex-start;
+  line-height: 1.55;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.rtv-ed-grid .rtv-k {
+  min-width: 72px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
 }
 .rtv-reset-btn {
   font-size: 11px;
@@ -5021,7 +5124,7 @@ onBeforeUnmount(function () {
 .rtv-ed-sec {
   border-top: 1px solid var(--b);
   padding-top: 16px;
-  margin-bottom: 16px;
+  margin-top: 16px;
 }
 .rtv-ed-last {
   margin-bottom: 0;
@@ -5030,21 +5133,24 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   margin-bottom: 10px;
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--t);
 }
 .rtv-ed-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px 10px;
 }
 .rtv-ed-taglbl {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   cursor: pointer;
-  padding: 2px 6px;
+  padding: 2px 4px;
 }
 .rtv-ed-taglbl input {
   width: 14px;
@@ -5061,14 +5167,16 @@ onBeforeUnmount(function () {
 }
 .rtv-tagdesc {
   color: var(--t3);
-  font-size: 11px;
+  font-size: 12px;
 }
 .rtv-ed-desc {
-  margin-top: 6px;
+  margin-top: 8px;
+  line-height: 1.5;
 }
 .rtv-muted {
   color: var(--t3);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .rtv-mcrow {
   display: flex;
@@ -5076,14 +5184,21 @@ onBeforeUnmount(function () {
   gap: 10px;
 }
 .rtv-mc-input {
-  width: 80px;
-  padding: 6px 10px;
+  width: 88px;
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 10px;
   border: 1px solid var(--b);
   border-radius: 8px;
-  font-size: 14px;
-  background: var(--bg);
+  font-size: 13px;
+  background: var(--c);
   color: var(--t);
   outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rtv-mc-input:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 16%, transparent);
 }
 .rtv-skcount {
   font-weight: 400;
@@ -5092,30 +5207,37 @@ onBeforeUnmount(function () {
 }
 .rtv-sksearch {
   width: 100%;
+  height: 34px;
   box-sizing: border-box;
-  padding: 6px 10px;
+  padding: 0 10px;
   border: 1px solid var(--b);
   border-radius: 8px;
   font-size: 13px;
-  background: var(--bg);
+  background: var(--c);
   color: var(--t);
   outline: none;
   margin-bottom: 8px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rtv-sksearch:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 16%, transparent);
 }
 .rtv-sklist {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .rtv-skitem {
-  padding: 8px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--b);
-  border-radius: 8px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background 0.15s, border-color 0.15s;
 }
 .rtv-skitem:hover {
   background: var(--bg);
+  border-color: var(--a);
 }
 .rtv-sk-name {
   font-weight: 600;
@@ -5123,13 +5245,14 @@ onBeforeUnmount(function () {
   color: var(--t);
 }
 .rtv-sk-desc {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
-  margin-top: 2px;
+  margin-top: 3px;
+  line-height: 1.5;
 }
 /* Issue #3169：插件面板 */
 .rtv-plugin-badge {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
   margin-left: 8px;
@@ -5146,13 +5269,13 @@ onBeforeUnmount(function () {
 .rtv-plugin-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   margin-bottom: 10px;
 }
 .rtv-plugin-item {
-  padding: 8px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--b);
-  border-radius: 8px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5168,12 +5291,12 @@ onBeforeUnmount(function () {
   flex-wrap: wrap;
 }
 .rtv-plugin-ver {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   color: var(--t3);
 }
 .rtv-plugin-hbadge {
-  font-size: 9px;
+  font-size: 11px;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--bg);
@@ -5189,7 +5312,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-fp {
   font-family: monospace;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--t3);
   max-width: 40%;
   overflow: hidden;
@@ -5203,12 +5326,12 @@ onBeforeUnmount(function () {
   flex-wrap: wrap;
 }
 .rtv-plugin-desired-h {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
   margin-right: 2px;
 }
 .rtv-plugin-dpill {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
 }
@@ -5233,7 +5356,7 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--t3);
   cursor: pointer;
   user-select: none;
@@ -5247,7 +5370,7 @@ onBeforeUnmount(function () {
   color: inherit;
   cursor: pointer;
   padding: 0 0 0 4px;
-  font-size: 10px;
+  font-size: 11px;
   opacity: 0.8;
 }
 .rtv-plugin-remove:hover {
@@ -5260,7 +5383,7 @@ onBeforeUnmount(function () {
   cursor: pointer;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .rtv-plugin-add:hover {
   color: var(--t);
@@ -5268,7 +5391,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-queue {
   margin-left: 4px;
-  font-size: 9px;
+  font-size: 10px;
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.16);
@@ -5276,7 +5399,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-seed {
   margin-left: 4px;
-  font-size: 9px;
+  font-size: 10px;
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.12);
@@ -6039,6 +6162,26 @@ onBeforeUnmount(function () {
   }
   :root[data-theme-mode='auto'] .rtv .rtv-side-ov {
     background: rgba(0, 0, 0, 0.45);
+  }
+}
+@media (max-width: 480px) {
+  .rtv-ed-head {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+  .rtv-ed-head-main {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+  }
+  .rtv-ed-head-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .rtv-ed-body {
+    padding: 16px;
+  }
+  .rtv-ed-grid {
+    grid-template-columns: 1fr;
   }
 }
 
