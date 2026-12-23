@@ -77,6 +77,19 @@ def test_unscoped_bindings_only_for_self(env):
     assert client.get("/api/authz/bindings").status_code == 403
 
 
+def test_effective_self_query_allowed_without_org_read(env, monkeypatch):
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
+    client = env["client"]
+    res = client.get("/api/authz/effective", params={
+        "subject": f"grape:{OUTSIDER_ID}", "capability": "org.member.read",
+        "scope": f"org:{ORG}"})
+    assert res.status_code == 200
+    other = client.get("/api/authz/effective", params={
+        "subject": f"grape:{OWNER_ID}", "capability": "org.member.read",
+        "scope": f"org:{ORG}"})
+    assert other.status_code == 403
+
+
 def test_unscoped_bindings_api_key_owner_only(env, monkeypatch):
     from src.api import authz_config
 

@@ -3561,7 +3561,6 @@ def get_scene_detail(scene_id: str, repo: str = "",
     """
     from src.domains.mgmt.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
-    _require_scene_repo_read(user, repo_key)
     _issue_ctx = _resolve_issue_scene_context(repo, repo_key, user, issue_number)
     if scene_id in ("auto", "current", "issue") and _issue_ctx.get("effective_scene_id"):
         # auto/current/issue：直接取 Issue 生效场景（无需预先知道 scene_id）
@@ -3615,6 +3614,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
             f"场景 '{scene_id}' 不存在或未应用（跨仓库场景请附 --repo <owner/repo> 后重试）",
             scene_id=scene_id, repo_key=repo_key, bound_scene_id=_bound_hint,
             issue=_issue_ctx.get("issue_id") or "", candidates=_candidates)
+    _require_scene_repo_read(user, repo_key)
     resolved_id = cfg.get("scene_id") or scene_id
     # Issue #3582: 节点清单与 a2a handoff 目标校验收敛到同一解析函数
     # （scene_targets.resolve_scene_targets，enabled/resolvable 过滤口径一致）：

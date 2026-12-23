@@ -16,9 +16,9 @@ _MOCK_ADMIN = {"id": 1, "username": "admin", "is_admin": 1}
 @pytest.fixture
 def client():
     from src.api.main import app
-    from src.api.deps import require_no_session_token
+    from src.api.deps import require_no_session_token_or_admin
 
-    app.dependency_overrides[require_no_session_token] = lambda: _MOCK_ADMIN
+    app.dependency_overrides[require_no_session_token_or_admin] = lambda: _MOCK_ADMIN
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()

@@ -1168,6 +1168,9 @@ def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> 
     from src.kernel.repo_key import to_repo_key
     from src.api import authz_pep
     rk = to_repo_key(repo_key)
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(rk):
+        raise UnhostedRepoError(repo_key=repo_key)
     if auth_type == "api_key":
         # API Key 的写权威只看 Key 自己的能力绑定，不继承所有者的人类仓库关系。
         if not capability:
