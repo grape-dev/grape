@@ -214,6 +214,27 @@ _DUAL_SIGNAL_OK_TXT = "已完成：agent 自报成功（stream_ended+self_report
 
 _GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
 
+# 任务终态集合——工作区回收的**唯一**放行条件（Issue #6875）。dispatched/running/
+# pending_self_report 与 NULL/空串 status 都说明任务仍占用工作区，一律保留，且不进
+# 任何回收候选清单。
+# 词表由 kernel 单一来源派生（与 model_state / event_store / public 同源）：域内副本
+# 会与词表分叉——kernel 新增终态（如 blocked）时本地元组把它留在「非终态」分支，
+# 该状态的 cwd 恒被保留、工作区永不回收。
+from src.kernel.task_states import TERMINAL_TASK_STATUSES  # noqa: E402
+
+
+def _non_terminal_status_sql(column: str = "t.status") -> tuple[str, tuple]:
+    """``column`` 处于非终态（含 NULL/空白串）的 SQL 谓词与占位符参数。
+
+    返回 ``(sql, params)``：``params`` 按谓词内 ``?`` 的出现顺序给出
+    ``TERMINAL_TASK_STATUSES`` 元组，调用方直接拼进自己的参数序列即可，
+    不再依赖「把终态参数放在最前」的位置约定。
+    """
+    marks = ",".join("?" * len(TERMINAL_TASK_STATUSES))
+    sql = (f"(COALESCE(TRIM({column}), '')='' "
+           f"OR TRIM({column}) NOT IN ({marks}))")
+    return sql, tuple(TERMINAL_TASK_STATUSES)
+
 
 # SWEEPER_LOCK_MODE:
 #   legacy（默认，行为与改造前一致）= 进程主连接 + 进程级 db_lock；
@@ -401,24 +422,25 @@ def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
 def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
     """未到终态任务的会话行（终态集合是唯一放行条件）。
 
-    终态 = completed/failed/cancelled/timeout_failed。其余状态都视为任务仍占用工作区：
+    终态 = ``TERMINAL_TASK_STATUSES``。其余状态都视为任务仍占用工作区：
     主控重启会把执行中的 REMOTE 任务转成 pending_self_report，此时工作区仍在被使用，
-    不得判成无活跃任务而回收。``status`` 为 NULL 的异常行同样按活跃处理（fail-closed，
-    宁保留工作区）；空串 status 沿用既有口径排除。
+    不得判成无活跃任务而回收。``status`` 为 NULL 或空串/空白的异常行同样按活跃处理
+    （fail-closed，宁保留工作区）——空串曾是「非活跃」口径，使这类行的工作区在
+    终态清扫里被当作无主目录回收（Issue #6875）。
 
     ``_active_issue_sessions`` / ``_active_issue_sibling_tasks`` 共用同一条 task↔session
     关联查询；``where`` 只追加调用方专属过滤（repo/agent/自身任务），由 SQL 下推，
     建树热路径不拉全库回内存。
     """
     with _sweep_cursor() as c:
+        status_sql, status_params = _non_terminal_status_sql("t.status")
         c.execute(
             "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
             "FROM agent_tasks t JOIN issue_agent_session s "
             "ON s.id=t.issue_session_id "
-            "WHERE (t.status IS NULL OR (t.status NOT IN "
-            "('completed','failed','cancelled','timeout_failed') AND t.status!='')) "
+            f"WHERE {status_sql} "
             "AND t.issue_session_id!=''" + (where or ""),
-            params)
+            status_params + tuple(params or ()))
         return c.fetchall()
 
 
@@ -430,6 +452,47 @@ def _active_issue_sessions() -> set[tuple[str, str, str]]:
         _issue_id, _pr = split_issue_session_key(iid or "")
         active.add((rk, ag, str(_issue_id).lstrip("#")))
     return active
+
+
+def _active_task_workdirs(exclude_task_id: str = "") -> set[str]:
+    """未终态任务的工作目录全集（真实路径）——保护白名单的路径判据。
+
+    会话集合按 (repo_key, agent_type, issue) 保护，直接/免会话任务
+    （``agent_tasks.issue_session_id`` 为空）与租约已被清理改写的现场不在其中；任务
+    行自身未终态即证明该 ``cwd`` 仍被使用，据此按路径保住工作区（Issue #6875）。
+
+    两个调用面对「自身」与「谁算占用」的口径不同，由 ``exclude_task_id`` 区分：
+
+    - 回收/扫描面（不传）：全量非终态任务，含 NULL/空白 status——扫描方不属于任何
+      在飞任务，任务行即证据，一律保留。
+    - 复用面（传 ``exclude_task_id``）：排除该任务自身，且只认 dispatched/running。
+      建树/终态重置时当前任务行本身已是非终态（running）且 cwd 就是待复用/待删的
+      工位，不排除即把「自己占用」判成「别人在写」，复用闸门自锁 WORKSPACE_REUSE_BUSY
+      并拒绝存档重建；queued 尚未落盘、pending_self_report 已结束执行，二者不阻塞复用，
+      口径与 ``_active_issue_sibling_tasks`` 一致。
+
+    探测失败只丢这一条附加判据（记 warning）：同一次扫描里会话探测与服务端 DB 同源，
+    DB 不可用时它会先一步 fail-closed 保留全部现场。
+    """
+    tid = str(exclude_task_id or "").strip()
+    status_sql, status_params = _non_terminal_status_sql("status")
+    sql = "SELECT cwd FROM agent_tasks WHERE " + status_sql
+    params = list(status_params)
+    if tid:
+        sql += " AND id!=? AND status IN ('dispatched','running')"
+        params.append(tid)
+    try:
+        with _sweep_cursor() as c:
+            rows = c.execute(sql, tuple(params)).fetchall()
+    except Exception as e:
+        log.warning(f"sweeper active task workdir probe failed: {e}")
+        return set()
+    out = set()
+    for row in rows:
+        cwd = str(row[0] or "").strip()
+        if cwd:
+            out.add(os.path.realpath(cwd))
+    return out
 
 
 def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
@@ -501,23 +564,31 @@ def _clear_deferred_reset_for_removed_workdir(path: str) -> None:
 
 
 def _zombie_issue_dirs(ttl: float) -> list[str]:
+    """超期工作区的回收候选清单（僵尸 TTL 兜底）。
+
+    候选池只收「过闸」目录：未终态任务、租约、存活子进程任一命中即不进池，也不占
+    任何回收配额（Issue #6875）。判据全部 fail-closed——探测异常按在飞处理。
+    """
     out = []
     now = time.time()
-    # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。两道判据：
-    # ① 执行态租约未过期；② DB 有 dispatched/running 任务。任一命中 → 跳过。
+    # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。三道判据：
+    # ① 执行态租约未过期；② DB 有 dispatched/running 任务；③ 未终态任务占用的 cwd。
+    # 任一命中 → 跳过。
     try:
         _active = _active_issue_sessions()
     except Exception as _ae:
         log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
         _active = None
+    _task_dirs = _active_task_workdirs()
     from src.domains.runtime.engine import repogit as _rg
 
     def _in_flight(p: str) -> bool:
-        # 与 patrol 共用同一谓词（租约 + DB 活跃集合），异常统一 fail-closed。
+        # 与 patrol 共用同一谓词（租约 + DB 活跃集合 + 任务 cwd），异常统一 fail-closed。
         try:
             from src.domains.runtime.engine.worktree_guard import parse_issue_workdir
             rk, num, ag = parse_issue_workdir(p)
-            return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
+            return _rg.workspace_in_flight(p, rk, num, ag, active=_active,
+                                           active_workdirs=_task_dirs)
         except Exception:
             return True
 
@@ -1850,6 +1921,9 @@ def sweep_once() -> int:
         if _has_db_tables:
             from src.domains.runtime.engine import repogit
             active = _active_issue_sessions()
+            # Issue #6875：未终态任务的 cwd 一轮探测一次，逐目录删除前比对（免会话
+            # 任务也能保住工作区），避免每个候选目录各查一次 DB。
+            _task_dirs = _active_task_workdirs()
             for repo_key, issue_id in _done_issues():
                 num = str(issue_id or "").lstrip("#")
                 if not num or num == "0":
@@ -1865,7 +1939,8 @@ def sweep_once() -> int:
                             if repogit.cleanup_issue_worktree(repo_key, agent_type, num,
                                                               token=_tok(repo_key),
                                                               base_branch=_sweep_base_branch(repo_key),
-                                                              reason="sweep_done_issue"):
+                                                              reason="sweep_done_issue",
+                                                              active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {issue_dir}: {e}")
@@ -1881,7 +1956,8 @@ def sweep_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="sweep_done_issue", pr_number=_pr):
+                                    reason="sweep_done_issue", pr_number=_pr,
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {_pr_dir}: {e}")
@@ -2638,6 +2714,8 @@ async def sweep_events_loop() -> None:
                 log.debug(f"Event sweeper im-instance purge skipped: {e}")
 
             active = await _aio.to_thread(_active_issue_sessions)
+            # Issue #6875：未终态任务 cwd 一轮探测一次，供逐目录删除前比对。
+            _task_dirs = await _aio.to_thread(_active_task_workdirs)
             _tok_cache: dict = {}
 
             async def _tok(key: str) -> str:
@@ -2662,7 +2740,8 @@ async def sweep_events_loop() -> None:
                                 repogit.cleanup_issue_worktree, repo_key, agent_type, num,
                                 token=await _tok(repo_key),
                                 base_branch=_sweep_base_branch(repo_key),
-                                reason="event_sweep_done_issue")
+                                reason="event_sweep_done_issue",
+                                active_workdirs=_task_dirs)
                             if _gone:
                                 cleaned += 1
                         except Exception as e:
@@ -2679,7 +2758,8 @@ async def sweep_events_loop() -> None:
                                 repo_key, agent_type, num,
                                 token=await _tok(repo_key),
                                 base_branch=_sweep_base_branch(repo_key),
-                                reason="event_sweep_done_issue", pr_number=_pr)
+                                reason="event_sweep_done_issue", pr_number=_pr,
+                                active_workdirs=_task_dirs)
                             if _gone:
                                 cleaned += 1
                         except Exception as e:
@@ -2907,6 +2987,9 @@ def sweep_events_once() -> int:
         from src.domains.runtime.engine import repogit
         if _has_db_tables:
             active = _active_issue_sessions()
+            # Issue #6875：未终态任务的 cwd 一轮探测一次，逐目录删除前比对（免会话
+            # 任务也能保住工作区），避免每个候选目录各查一次 DB。
+            _task_dirs = _active_task_workdirs()
             # Issue #2281：与 sweep_once / sweep_events_loop 同口径——清理前过
             # worktree_guard 保全闸，且未推送判定以场景开发基线为对比 ref。
             _tok_cache: dict = {}
@@ -2930,7 +3013,8 @@ def sweep_events_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="event_sweep_done_issue"):
+                                    reason="event_sweep_done_issue",
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {issue_dir}: {e}")
@@ -2945,7 +3029,8 @@ def sweep_events_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="event_sweep_done_issue", pr_number=_pr):
+                                    reason="event_sweep_done_issue", pr_number=_pr,
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {_pr_dir}: {e}")

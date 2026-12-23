@@ -115,6 +115,7 @@ class RepoCapability(ABC):
     #: Issue #5993 能力位：默认平台不具备归档读取/权限探针，适配器覆写方法并置 True。
     supports_fetch_archive: bool = False
     supports_permission_probe: bool = False
+    permission_probe_returns_role_dict: bool = False
     supports_assignee_member_check: bool = False
 
     def fetch_archive(self, owner: str, repo: str, branch: str = "",

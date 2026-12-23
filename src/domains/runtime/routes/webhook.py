@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from src.kernel.config import log
+from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.domains.runtime.event_store import REPLAYABLE_EVENT_STATUSES  # Issue #2741
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
@@ -4076,6 +4077,673 @@ def _repo_scene_options(repo_key: str) -> list[dict]:
             for _s in _rows]
 
 
+_CROSS_PIPELINE_HANDOFF_ANNOTATIONS = dict(
+    repo_key=str,
+    issue_number=str,
+    target_scene_id=str,
+    target_node=str,
+    carried_context=dict,
+    target_assignee=str,
+    engine_config=dict,
+    context=str,
+    repository=str,
+    account=str,
+    source_seq=int,
+    guard_state=dict | None,
+    degraded=dict | None,
+    workspace_strict=str,
+    queue_requested=bool,
+    queue_explicit=bool,
+    issue_sync_anchor=dict | None,
+    force=bool,
+    target_cfg=dict | None,
+    target_scene_name=str | None,
+    target_nodes=list | None,
+    anchor_claimed=bool,
+    target_branch_1753=str | None,
+    old_assignee=str | None,
+    cc=dict | None,
+    source_scene_6892=str | None,
+    handoff_context=str | None,
+    baseline_note_1753=str | None,
+    handoff_skill=str | None,
+    handoff_skill_id=int | None,
+    handoff_skill_path=str | None,
+    handoff_skill_origin=str | None,
+    closed_snapshots_6892=list,
+    seq=int | None,
+    target_branch_source_scene_work_branch=str | None,
+)
+
+class CrossPipelineHandoffState:
+    __slots__ = (
+        "repo_key",
+        "issue_number",
+        "target_scene_id",
+        "target_node",
+        "carried_context",
+        "target_assignee",
+        "engine_config",
+        "context",
+        "repository",
+        "account",
+        "source_seq",
+        "guard_state",
+        "degraded",
+        "workspace_strict",
+        "queue_requested",
+        "queue_explicit",
+        "issue_sync_anchor",
+        "force",
+        "target_cfg",
+        "target_scene_name",
+        "target_nodes",
+        "anchor_claimed",
+        "target_branch_1753",
+        "old_assignee",
+        "cc",
+        "source_scene_6892",
+        "handoff_context",
+        "baseline_note_1753",
+        "handoff_skill",
+        "handoff_skill_id",
+        "handoff_skill_path",
+        "handoff_skill_origin",
+        "closed_snapshots_6892",
+        "seq",
+        "target_branch_source_scene_work_branch",
+    )
+    __annotations__ = build_annotations(__slots__, _CROSS_PIPELINE_HANDOFF_ANNOTATIONS)
+    __required__ = frozenset({
+        "repo_key", "issue_number", "target_scene_id", "target_node",
+        "carried_context", "target_assignee", "engine_config", "context",
+        "repository", "account", "source_seq", "guard_state", "degraded",
+        "workspace_strict", "queue_requested", "queue_explicit",
+        "issue_sync_anchor", "force",
+    })
+
+    def __init__(self, **fields):
+        init_slotted(self, fields, type(self).__required__)
+
+
+def _handoff_release_claim(state):
+    if not state.anchor_claimed:
+        return
+    from src.api.a2a_handoff_anchor import (
+        release_issue_sync_anchor as _release_anchor)
+    _release_anchor(state.repo_key, state.issue_sync_anchor)
+
+
+def _handoff_validate_scene(state):
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import scene_exists_in_repo
+    from src.kernel.config import log
+
+    target_cfg = get_pipeline_config(state.target_scene_id, repo_key=state.repo_key)
+    if not target_cfg:
+        log.info(f"A2A #568: target scene '{state.target_scene_id}' not found under repo={state.repo_key}, handoff rejected")
+        return {"ok": False, "error": "target_scene_not_found"}
+    if not scene_exists_in_repo(state.target_scene_id, state.repo_key):
+        _avail = _repo_scene_options(state.repo_key)
+        log.info(
+            "A2A scene-gate: target scene '%s' resolvable but not applied in repo=%s (available=%d), handoff rejected",
+            state.target_scene_id, state.repo_key, len(_avail))
+        return {"ok": False, "error": "target_scene_not_in_repo",
+                "requested_scene_id": state.target_scene_id,
+                "available_scenes": _avail}
+    state.target_cfg = target_cfg
+    state.target_scene_name = target_cfg.get("display_name", state.target_scene_id) if target_cfg else state.target_scene_id
+    target_nodes = (target_cfg or {}).get("nodes") or []
+    target_node_ids = [n.get("id") or n.get("tag") for n in target_nodes]
+    if state.target_node not in target_node_ids:
+        log.info(f"A2A #329: target scene '{state.target_scene_id}' does not contain node '{state.target_node}', nodes={target_node_ids}")
+        return {"ok": False, "error": "target_scene_missing_node"}
+    state.target_nodes = target_nodes
+
+
+def _handoff_claim_anchor(state):
+    state.anchor_claimed = False
+    if not state.issue_sync_anchor or state.force:
+        return
+    from src.api.a2a_handoff_anchor import (
+        claim_issue_sync_anchor as _claim_anchor,
+        record_issue_sync_anchor_skip as _record_anchor_skip,
+    )
+    _anchor_kind, _anchor_info = _claim_anchor(
+        state.repo_key, state.issue_number, state.target_node, state.issue_sync_anchor)
+    if _anchor_kind == "duplicate":
+        _aseq = int((_anchor_info or {}).get("seq") or 0)
+        _record_anchor_skip(state.repo_key, state.issue_number, state.target_node,
+                            state.issue_sync_anchor, _anchor_info)
+        from src.kernel.config import log
+        log.info(f"A2A #7007: cross-pipeline issue-sync anchor duplicate "
+                 f"key={state.issue_sync_anchor.get('key')} existing_seq={_aseq} "
+                 f"issue=#{state.issue_number} target={state.target_node}")
+        return {"ok": False, "error": "issue_sync_already_handed_off",
+                "existing_seq": _aseq,
+                "original_event": (_duplicate_a2a_original_refs(state.repo_key, _aseq)
+                                   if _aseq else None),
+                "issue_sync_key": state.issue_sync_anchor.get("key", "")}
+    state.anchor_claimed = _anchor_kind == "claimed"
+
+
+def _handoff_normalize_target_branch(state):
+    from src.api.session_store import (
+        TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH,
+        TARGET_BRANCH_SOURCE_UNCONFIRMED_NO_SCENE_WORK_BRANCH,
+        get_scene_work_branch,
+    )
+    state.target_branch_source_scene_work_branch = TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH
+    from src.kernel.config import log
+    _target_branch_1753 = get_scene_work_branch(
+        state.repo_key, scene_id=state.target_scene_id)
+    if _target_branch_1753:
+        try:
+            _target_branch_1753, _wb_note_1753 = resolve_work_branch(
+                state.repo_key, _target_branch_1753)
+            if _wb_note_1753:
+                log.warning(f"A2A #1753: target scene work_branch fallback: {_wb_note_1753} "
+                            f"(target scene={state.target_scene_id}, issue=#{state.issue_number})")
+        except (OSError, RuntimeError, TimeoutError) as _wb_err_1753:
+            log.warning(f"A2A #1753: validate target scene work_branch failed, "
+                        f"keep configured: {_wb_err_1753}")
+    if isinstance(state.carried_context, dict) and not _target_branch_1753 \
+            and state.carried_context.get("target_branch_source") == TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH:
+        state.carried_context["target_branch_source"] = TARGET_BRANCH_SOURCE_UNCONFIRMED_NO_SCENE_WORK_BRANCH
+        _stale_replaced_1753 = state.carried_context.pop("target_branch_replaced", "")
+        log.info(f"A2A #1753: accepting scene has no work_branch, invalidate stale authoritative "
+                 f"target_branch={state.carried_context.get('target_branch', '')} "
+                 f"(replaced={_stale_replaced_1753 or '-'}, multi-hop residue, issue=#{state.issue_number})")
+    if _target_branch_1753 and isinstance(state.carried_context, dict):
+        _prev_branch_1753 = str(state.carried_context.get("target_branch", "") or "").strip()
+        state.carried_context["target_branch"] = _target_branch_1753
+        state.carried_context["target_branch_source"] = TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH
+        if _prev_branch_1753 and _prev_branch_1753 != _target_branch_1753:
+            state.carried_context["target_branch_replaced"] = _prev_branch_1753
+            log.info(f"A2A #1753: carried target_branch replaced {_prev_branch_1753} -> {_target_branch_1753} "
+                     f"(target scene={state.target_scene_id}, issue=#{state.issue_number})")
+        else:
+            log.info(f"A2A #1753: carried target_branch={_target_branch_1753} "
+                     f"(target scene={state.target_scene_id}, issue=#{state.issue_number})")
+    state.target_branch_1753 = _target_branch_1753
+
+
+def _handoff_backfill_issue_number(state):
+    from src.kernel.config import log
+    try:
+        _cc_pre = state.carried_context if isinstance(state.carried_context, dict) else {}
+        _resolved_num, _resolved_via = _resolve_cross_repo_issue_number(
+            state.repo_key, state.issue_number, _cc_pre)
+        if _resolved_via in ("target_field", "db_mapping") and _resolved_num != str(state.issue_number).strip().lstrip("#"):
+            log.info(f"A2A #755: cross-pipeline issue_number backfilled {state.issue_number} -> {_resolved_num} "
+                     f"(via {_resolved_via}, repo={state.repo_key})")
+            state.issue_number = _resolved_num
+            if isinstance(state.carried_context, dict):
+                state.carried_context["target_issue_number"] = native_issue_number(_resolved_num)
+    except Exception as _755_e:
+        log.warning(f"A2A #755: cross-pipeline issue_number backfill failed, keep original: {_755_e}")
+
+
+def _handoff_source_scene(state):
+    from src.kernel.config import log
+    _source_scene_6892 = ""
+    try:
+        from src.domains.runtime.event_store import find_event_by_seq as _find_ev_6892
+        if int(state.source_seq or 0) > 0:
+            _src_ev_6892 = _find_ev_6892(state.repo_key, int(state.source_seq))
+            if _src_ev_6892:
+                _source_scene_6892 = str(_src_ev_6892.get("scene_id") or "").strip()
+    except Exception as _sse_6892:
+        log.debug(f"A2A #6892: read source event scene failed: {_sse_6892}")
+    if not _source_scene_6892:
+        try:
+            from src.api.session_store import get_issue_bound_scene as _get_bound_6892
+            _source_scene_6892, _ = _get_bound_6892(state.repo_key, f"#{state.issue_number}")
+            _source_scene_6892 = str(_source_scene_6892 or "").strip()
+        except Exception as _bsse_6892:
+            log.debug(f"A2A #6892: read issue bound scene failed: {_bsse_6892}")
+    state.source_scene_6892 = _source_scene_6892
+
+
+def _handoff_duplicate_guard(state):
+    from src.kernel.config import log
+    _existing_seq = (0 if (state.force and state.issue_sync_anchor) else
+                     _has_active_a2a_event(state.repo_key, f"#{state.issue_number}", "",
+                                           scene_id=state.target_scene_id, degraded=state.degraded))
+    if not _existing_seq:
+        return
+    log.info(f"A2A #329: duplicate handoff skip — issue=#{state.issue_number} already has running event in scene={state.target_scene_id} seq={_existing_seq}")
+    _handoff_release_claim(state)
+    return {
+        "ok": False, "error": "duplicate_handoff",
+        "original_event": _duplicate_a2a_original_refs(state.repo_key, _existing_seq),
+    }
+
+
+def _handoff_update_issue_state(state):
+    from src.kernel.config import log
+    _old_assignee = ""
+    try:
+        from src.api.session_store import get_issue_assignee
+        _old_assignee = get_issue_assignee(state.repo_key, f"#{state.issue_number}") or ""
+    except Exception as _oe:  # noqa: BLE001
+        log.debug(f"A2A #329: read old assignee failed (audit only): {_oe}")
+
+    try:
+        from src.api.session_store import set_issue_stage
+        _issue_key = f"#{state.issue_number}"
+        _issue_num = native_issue_number(state.issue_number)
+        _effective_sid = _refresh_issue_scene_after_handoff(
+            state.repo_key, state.issue_number, state.target_scene_id)
+        if not _effective_sid:
+            log.warning(
+                f"A2A scene-gate: handoff rejected — target scene '{state.target_scene_id}' "
+                f"has no active row under repo={state.repo_key} (issue=#{state.issue_number})")
+            _handoff_release_claim(state)
+            return {"ok": False, "error": "target_scene_not_in_repo",
+                    "requested_scene_id": state.target_scene_id,
+                    "available_scenes": _repo_scene_options(state.repo_key)}
+        set_issue_stage(state.repo_key, _issue_key, state.target_node, state.target_node,
+                        assignee=state.target_assignee)
+        log.info(f"A2A #329: issue_state updated scene={state.target_scene_id} stage={state.target_node} old_assignee={_old_assignee}")
+    except Exception as _se:
+        log.warning(f"A2A #329: issue_state update failed: {_se}")
+    state.old_assignee = _old_assignee
+    state.cc = state.carried_context if isinstance(state.carried_context, dict) else {}
+
+
+def _handoff_persist_context_and_audit(state):
+    from src.kernel.config import log
+    _cc = state.cc
+    try:
+        _tgt_num_755 = str(state.issue_number).strip().lstrip("#")
+        if is_native_issue_ident(_tgt_num_755):
+            _cc["target_issue_number"] = native_issue_number(_tgt_num_755)
+    except Exception:
+        pass
+    if _cc:
+        try:
+            from src.api.session_store import _sync_issue_fields
+            _sync_issue_fields(
+                state.repo_key, f"#{state.issue_number}",
+                {"carried_context": json.dumps(_cc)}, touch_updated_at=False)
+        except Exception as _ce:  # noqa: BLE001
+            log.warning(f"A2A #329: carried_context persist failed: {_ce}")
+
+    if state.target_assignee:
+        try:
+            from src.domains.runtime.event_store import append_event
+            append_event(
+                repo_key=state.repo_key,
+                event_type="assignee_changed",
+                title=f"Assignee changed to {state.target_assignee}",
+                issue_id=f"#{state.issue_number}",
+                agent_type="vod",
+                source="a2a",
+                actor="",
+                summary=f"Cross-pipeline handoff: assignee changed from {state.old_assignee or '(none)'} to {state.target_assignee}",
+                payload={
+                    "repository": state.repository,
+                    "issue_number": state.issue_number,
+                    "old_assignee": state.old_assignee,
+                    "new_assignee": state.target_assignee,
+                    "target_scene_id": state.target_scene_id,
+                    "source_issue_number": _cc.get("source_issue_number", ""),
+                },
+                status="completed",
+                scene_id=state.target_scene_id,
+            )
+            log.info(f"A2A #329: assignee changed from {state.old_assignee or '(none)'} to {state.target_assignee} for issue=#{state.issue_number}")
+        except Exception as _ae:
+            log.warning(f"A2A #329: assignee change event failed: {_ae}")
+
+    try:
+        from src.domains.runtime.event_store import append_event
+        append_event(
+            repo_key=state.repo_key,
+            event_type="cross_scene_handoff",
+            title=f"Cross-pipeline handoff → {state.target_scene_name}/{state.target_node}",
+            issue_id=f"#{state.issue_number}",
+            agent_type=state.target_node,
+            source="a2a",
+            actor=state.account,
+            summary=f"Handoff to scene={state.target_scene_name} node={state.target_node}",
+            payload={
+                "repository": state.repository,
+                "issue_number": state.issue_number,
+                "target_scene_id": state.target_scene_id,
+                "target_node": state.target_node,
+                "carried_context": _cc,
+                "target_assignee": state.target_assignee,
+                "engine_config": state.engine_config,
+                "context": state.context[:500],
+                "source_seq": int(state.source_seq or 0),
+                "ref_seq": int(state.source_seq or 0),
+            },
+            status="completed",
+            scene_id=state.target_scene_id,
+        )
+    except Exception as _ce:
+        log.warning(f"A2A #329: cross_scene_handoff event record failed: {_ce}")
+
+
+def _handoff_compose_context(state):
+    from src.kernel.config import log
+    _handoff_context = state.context
+    if not _handoff_context and state.cc:
+        from src.kernel.handoff_instruction import (
+            resolve_issue_handoff_instruction, spec_reference)
+        _instr_5443 = resolve_issue_handoff_instruction(
+            state.target_nodes, (state.target_cfg or {}).get("advanced_options"))
+        _base_5443 = (f"跨流水线接续：来源 Issue #{state.cc.get('source_issue_number', state.issue_number)}，"
+                      f"目标场景 {state.target_scene_id}，评级 {state.cc.get('rating', 'N/A')}。")
+        if _instr_5443["mentions_spec"]:
+            _base_5443 += spec_reference(state.cc.get('spec_ref', 'N/A'))
+        _handoff_context = _base_5443 + _instr_5443["instruction"]
+    _tb_1753 = str(state.cc.get("target_branch", "") or "").strip()
+    _tb_source_1753 = str(state.cc.get("target_branch_source", "") or "").strip()
+    if _tb_1753 and _tb_source_1753 == state.target_branch_source_scene_work_branch:
+        _baseline_note_1753 = (
+            f"承接基线（目标分支）：{_tb_1753}"
+            "（取自承接流水线运行时 GRAPE_WORK_BRANCH，Spec 头部源会话分支作废）"
+        )
+        if state.cc.get("target_branch_replaced"):
+            _baseline_note_1753 += f"；原值 {state.cc['target_branch_replaced']} 已刷新"
+    elif _tb_1753:
+        _baseline_note_1753 = (
+            f"承接基线（目标分支）：{_tb_1753}（UNCONFIRMED：未取到承接场景 work_branch，"
+            "可能为源会话/上一跳残留分支，勿作为权威基线；以承接场景配置或运行时 GRAPE_WORK_BRANCH 为准）"
+        )
+        if state.cc.get("target_branch_replaced"):
+            _baseline_note_1753 += f"；历史原值 {state.cc['target_branch_replaced']}（UNCONFIRMED，勿作为权威）"
+    else:
+        _baseline_note_1753 = ""
+    if _baseline_note_1753:
+        _handoff_context = f"{_baseline_note_1753}\n{_handoff_context}" if _handoff_context else _baseline_note_1753
+    state.baseline_note_1753 = _baseline_note_1753
+
+    _handoff_skill = ""
+    _handoff_skill_id = 0
+    _handoff_skill_path = ""
+    _handoff_skill_origin = ""
+    try:
+        from src.domains.runtime.engine.a2a_skill_selection import apply_target_skill
+        (_handoff_skill, _handoff_skill_id, _handoff_skill_path,
+         _handoff_skill_origin) = apply_target_skill(
+            {}, _handoff_context, state.repo_key, _handoff_skill, _handoff_skill_id,
+            _handoff_skill_path, _handoff_skill_origin)
+    except Exception as _hs_e:
+        from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE_HS
+        if isinstance(_hs_e, _SDE_HS):
+            raise
+        log.warning(f"A2A #6233: cross-pipeline target skill selection failed: {_hs_e}")
+
+    if not _handoff_skill:
+        for _n in state.target_nodes:
+            if (_n.get("id") or _n.get("tag")) == state.target_node:
+                _handoff_skill = _n.get("skill") or ""
+                if _handoff_skill:
+                    _handoff_skill_origin = "bound"
+                break
+    state.handoff_context = _handoff_context
+    state.handoff_skill = _handoff_skill
+    state.handoff_skill_id = _handoff_skill_id
+    state.handoff_skill_path = _handoff_skill_path
+    state.handoff_skill_origin = _handoff_skill_origin
+
+
+def _handoff_append_event(state):
+    from src.kernel.config import log
+    from src.domains.runtime.event_store import append_event
+    _a2a_title = f"A2A: {state.target_node}"
+    try:
+        from src.domains.runtime.issues_center import _get_issue_title
+        _a2a_title = _get_issue_title(state.repo_key, native_issue_number(state.issue_number)) or _a2a_title
+    except Exception:
+        pass
+    from src.domains.runtime.event_store import (
+        close_inflight_events_for_handoff_on_cursor as _close_on_cursor_6892,
+    )
+
+    def _close_source_on_insert_6892(_cc_cursor, _target_seq):
+        try:
+            state.closed_snapshots_6892.extend(
+                _close_on_cursor_6892(
+                    _cc_cursor, state.repo_key, f"#{state.issue_number}",
+                    target_scene_id=state.target_scene_id,
+                    source_scene_id=state.source_scene_6892 or "",
+                    target_node=state.target_node,
+                    reason=(f"cross-pipeline handoff to "
+                            f"{state.target_scene_id}/{state.target_node}"),
+                    exclude_seqs=(_target_seq,)))
+        except Exception as _close_err_6892:
+            log.warning(f"A2A #6892: close source in-flight nodes failed "
+                        f"issue=#{state.issue_number}, rolling back handoff: "
+                        f"{_close_err_6892}")
+            raise
+
+    seq = append_event(
+        repo_key=state.repo_key,
+        event_type="a2a_event",
+        title=_a2a_title,
+        issue_id=f"#{state.issue_number}",
+        source="a2a",
+        agent_type=state.target_node,
+        actor=state.account,
+        summary=f"A2A: → {state.target_node} (cross-pipeline, scene={state.target_scene_name})",
+        payload={
+            "repository": state.repository,
+            "account": state.account,
+            "issue_number": state.issue_number,
+            "pr_number": "",
+            "context": state.handoff_context[:500],
+            "handoff_baseline_note": state.baseline_note_1753,
+            "target_scene_id": state.target_scene_id,
+            "carried_context": state.cc,
+            "engine_config": state.engine_config,
+            "source_seq": int(state.source_seq or 0),
+            "ref_seq": int(state.source_seq or 0),
+            **({"skill_name": state.handoff_skill} if state.handoff_skill else {}),
+            **({"skill_id": int(state.handoff_skill_id)} if state.handoff_skill_id else {}),
+            **({"skill_origin": state.handoff_skill_origin} if state.handoff_skill_origin else {}),
+            **({"workspace_strict": state.workspace_strict} if state.workspace_strict else {}),
+            **({"issue_sync_key": state.issue_sync_anchor.get("key", ""),
+                "pr_number": str(state.issue_sync_anchor.get("pr_number") or "")}
+               if state.issue_sync_anchor else {}),
+        },
+        status="running",
+        scene_id=state.target_scene_id,
+        on_insert=_close_source_on_insert_6892,
+        skill=state.handoff_skill,
+    )
+    log.info(f"A2A #329: cross-pipeline a2a_event created seq={seq}")
+    if not seq:
+        log.error(f"A2A #2327: cross-pipeline event store failed for issue=#{state.issue_number}")
+        _handoff_release_claim(state)
+        return {"ok": False, "error": "event_store_failed"}
+    state.seq = seq
+    if state.issue_sync_anchor:
+        from src.api.a2a_handoff_anchor import (
+            bind_issue_sync_anchor as _bind_anchor)
+        _bind_anchor(state.repo_key, state.issue_sync_anchor, int(seq))
+        log.info(f"A2A #7007: issue-sync anchor bound key="
+                 f"{state.issue_sync_anchor.get('key')} seq={seq}")
+
+
+def _handoff_dispatch_and_respond(state):
+    from src.kernel.config import log
+    from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
+    seq = state.seq
+    issue_number = state.issue_number
+    _handoff_evt = {
+        "type": "a2a_event",
+        "repository": state.repository,
+        "source": "a2a",
+        "actor": state.account,
+        "account": state.account,
+        "issue_id": str(issue_number) if issue_number else "",
+        "_a2a_context": state.handoff_context,
+        "payload": {
+            "repository": state.repository,
+            "account": state.account,
+            "issue_number": issue_number,
+            "pr_number": None,
+            "context": state.handoff_context,
+            "handoff_baseline_note": state.baseline_note_1753,
+            "carried_context": state.cc,
+            "engine_config": state.engine_config,
+            "target_scene_id": state.target_scene_id,
+            "source_seq": int(state.source_seq or 0),
+            "ref_seq": int(state.source_seq or 0),
+            **({"skill_name": state.handoff_skill} if state.handoff_skill else {}),
+            **({"skill_id": int(state.handoff_skill_id)} if state.handoff_skill_id else {}),
+            **({"skill_origin": state.handoff_skill_origin} if state.handoff_skill_origin else {}),
+            **({"workspace_strict": state.workspace_strict} if state.workspace_strict else {}),
+        },
+    }
+    if state.handoff_skill_origin:
+        _handoff_evt["_skill_origin"] = state.handoff_skill_origin
+        _he = _handoff_evt.get("_env_extra")
+        if not isinstance(_he, dict):
+            _he = {}
+        _he["GRAPE_SKILL_ORIGIN"] = state.handoff_skill_origin
+        _handoff_evt["_env_extra"] = _he
+    if state.workspace_strict:
+        _he = _handoff_evt.get("_env_extra")
+        if not isinstance(_he, dict):
+            _he = {}
+        _he["GRAPE_WORKSPACE_STRICT"] = state.workspace_strict
+        _handoff_evt["_env_extra"] = _he
+    _dispatch_res = _dispatch_handoff_a2a(
+        state.repo_key, seq, state.target_node, _handoff_evt,
+        issue_number=issue_number, repository=state.repository,
+        ref_seq=int(state.source_seq or 0), skill_name=state.handoff_skill,
+        skill_id=state.handoff_skill_id, skill_path=state.handoff_skill_path,
+        guard_state=state.guard_state, queue_requested=bool(state.queue_requested),
+        queue_explicit=bool(state.queue_explicit),
+    )
+    if str(_dispatch_res.get("status") or "") in ("ok", "queued"):
+        if state.closed_snapshots_6892:
+            log.info(f"A2A #6892: closed source in-flight nodes "
+                     f"issue=#{issue_number} "
+                     f"seqs={[s['seq'] for s in state.closed_snapshots_6892]} "
+                     f"→ scene={state.target_scene_id} node={state.target_node}")
+    elif state.closed_snapshots_6892:
+        _reopened_6892 = _reopen_6892(state.closed_snapshots_6892)
+        if _reopened_6892:
+            log.info(f"A2A #6892: dispatch {_dispatch_res.get('status')} "
+                     f"→ reopened source nodes issue=#{issue_number} "
+                     f"seqs={_reopened_6892}")
+    if _dispatch_res.get("status") == "queued":
+        _qd = _dispatch_res.get("dispatch") or {}
+        log.info(f"A2A #5418: cross-pipeline handoff queued seq={seq} "
+                 f"target={state.target_node} scene={state.target_scene_id}")
+        _queued_resp = {
+            "status": "ok", "seq": seq, "agent": state.target_node,
+            "scene": state.target_scene_id, "cross_pipeline": True,
+            "skipped": "queued", "queued": True,
+            "queue_seq": int(_qd.get("queue_seq") or seq or 0),
+            "queued_count": int(_qd.get("queued_count") or 1),
+            "reason": _qd.get("reason") or "engine_unreachable",
+            "message": _qd.get("message") or "",
+        }
+        _a2a_close_skip_enum(_queued_resp, path="cross_pipeline_queued")
+        return {"ok": True, "response": {
+            **_queued_resp,
+            "handoff_result": HANDOFF_RESULT_OK,
+            "source_seq": int(state.source_seq or 0),
+        }}
+    if _dispatch_res.get("status") == "rejected":
+        _rej = _dispatch_res.get("dispatch") or {}
+        log.info(f"A2A #329: cross-pipeline handoff rejected by terminal guard "
+                 f"seq={seq} reason={_rej.get('skipped') or 'skipped'}")
+        _rejected_resp = {
+            "status": "ok", "seq": seq, "agent": state.target_node,
+            "scene": state.target_scene_id, "cross_pipeline": True,
+            "skipped": _rej.get("skipped") or "needs_human_terminal",
+            "reason": _rej.get("reason") or "",
+        }
+        if _a2a_close_skip_enum(_rejected_resp, path="cross_pipeline_rejected"):
+            return {"ok": True, "response": JSONResponse(status_code=500, content={
+                **_rejected_resp,
+                "handoff_result": HANDOFF_RESULT_FAILED,
+                "source_seq": int(state.source_seq or 0),
+            })}
+        return {"ok": True, "response": {
+            **_rejected_resp,
+            "handoff_result": HANDOFF_RESULT_REJECTED,
+            "source_seq": int(state.source_seq or 0),
+        }}
+    if _dispatch_res.get("status") != "ok":
+        _handoff_release_claim(state)
+        return {"ok": True, "response": {
+            "status": "failed", "seq": seq, "agent": state.target_node,
+            "scene": state.target_scene_id, "cross_pipeline": True,
+            "handoff_result": HANDOFF_RESULT_FAILED,
+            "source_seq": int(state.source_seq or 0),
+            "error": _dispatch_res.get("error") or "dispatch_failed",
+            "dispatch_attempts": _dispatch_res.get("attempts", 1),
+        }}
+    return {"ok": True, "response": {
+        "status": "ok", "seq": seq, "agent": state.target_node, "scene": state.target_scene_id,
+        "cross_pipeline": True, "handoff_result": HANDOFF_RESULT_OK,
+        "source_seq": int(state.source_seq or 0),
+        "event": _a2a_event_payload(
+            seq, "running", state.target_node,
+            f"#{issue_number}" if issue_number else ""),
+    }}
+
+
+def _handoff_event_and_dispatch(state):
+    from src.kernel.config import log
+    try:
+        _res = _handoff_append_event(state)
+        if _res is not None:
+            return _res
+        return _handoff_dispatch_and_respond(state)
+    except Exception as _de:
+        log.warning(f"A2A #329: dispatch failed: {_de}")
+        if state.seq:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import _fail_event
+                _fail_event(
+                    state.seq, "跨流水线 A2A 派发异常，目标事件未接续",
+                    diag={"code": "dispatch_failed",
+                          "phase": "cross_pipeline_handoff",
+                          "target_node": state.target_node,
+                          "ref_seq": int(state.source_seq or 0)})
+            except Exception as _fe_6892:
+                log.warning(f"A2A #6892: fail target event seq={state.seq} failed: {_fe_6892}")
+        if state.closed_snapshots_6892:
+            from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
+            _reopened_6892 = _reopen_6892(state.closed_snapshots_6892)
+            if _reopened_6892:
+                log.info(f"A2A #6892: dispatch raised → reopened source nodes "
+                         f"issue=#{state.issue_number} seqs={_reopened_6892}")
+        _handoff_release_claim(state)
+        return {"ok": False, "error": "dispatch_failed"}
+
+
+CROSS_PIPELINE_HANDOFF_STAGE_FUNCS = (
+    _handoff_validate_scene,
+    _handoff_claim_anchor,
+    _handoff_normalize_target_branch,
+    _handoff_backfill_issue_number,
+    _handoff_source_scene,
+    _handoff_duplicate_guard,
+    _handoff_update_issue_state,
+    _handoff_persist_context_and_audit,
+    _handoff_compose_context,
+    _handoff_event_and_dispatch,
+)
+
+CROSS_PIPELINE_HANDOFF_STAGE_HELPERS = (
+    _handoff_release_claim,
+    _handoff_dispatch_and_respond,
+    _handoff_append_event,
+)
+
+
 def _cross_pipeline_handoff(
     repo_key: str, issue_number: str, target_scene_id: str, target_node: str,
     carried_context: dict, target_assignee: str, engine_config, context: str,
@@ -4086,627 +4754,22 @@ def _cross_pipeline_handoff(
     issue_sync_anchor: dict | None = None,
     force: bool = False,
 ) -> dict:
-    """Issue #329: Cross-pipeline handoff — redirect A2A to target scene's vod node.
-
-    This function:
-    1. Validates that the target scene exists and contains the target_node (vod).
-    2. Checks for duplicate handoff (non-terminal event chain for same Issue in target scene).
-    3. Persists carried_context + target_assignee + engine_config on the issue_state.
-    4. Creates a cross_scene_handoff event for audit trail.
-    5. If target_assignee is provided, records assignee_changed event (old_assignee captured in step 3).
-    6. Dispatches an A2A event to the target scene's target_node.
-    7. The target_node (vod) receives the carried_context via the a2a context field and proceeds.
-
-    Returns {"ok": True, "response": <response dict>} on success,
-    {"ok": False, "error": "<skip reason>"} on interception.
-    """
-    from src.domains.mgmt.pipeline_config import get_pipeline_config
-    from src.domains.mgmt.pipeline_config import scene_exists_in_repo
-    from src.kernel.config import log
-
-    # 1. Validate target scene resolves and contains the target_node
-    target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key)
-    if not target_cfg:
-        # Issue #568: 目标场景不存在（DB/市场/官方兜底均未命中）→ 显式拦截，
-        # 防止移交后注入 GRAPE_SCENE_ID 指向失效场景
-        log.info(f"A2A #568: target scene '{target_scene_id}' not found under repo={repo_key}, handoff rejected")
-        return {"ok": False, "error": "target_scene_not_found"}
-
-    # 1.1 硬门禁：解析命中的目标场景还必须是「本仓库已应用」的场景（A2A scene gate）
-    #     历史根因：get_pipeline_config 的解析链会回落到全局行/官方市场模板，
-    #     于是 agent 把一个只在共享模板目录里存在的场景名当成交办目标也能通过校验；
-    #     交办成功后 issue 被钉在仓外场景上，派发侧只能降级 scene_missing → 广播给
-    #     任意空闲引擎，用错技能跑。
-    #     顺序取舍：先解析、后查仓内副本，让「场景根本不存在」（200+skipped，
-    #     Issue #568 既有口径）与「场景能解析但本仓库未应用」（409）两类错误各自可辨；
-    #     本层只看 devops_pipeline_scene 里 repo_key=本仓 且 is_active=1 的行
-    #     （scene_exists_in_repo 与组织下派/模板应用同口径），不复用回落语义。
-    if not scene_exists_in_repo(target_scene_id, repo_key):
-        _avail = _repo_scene_options(repo_key)
-        log.info(
-            "A2A scene-gate: target scene '%s' resolvable but not applied in repo=%s (available=%d), handoff rejected",
-            target_scene_id, repo_key, len(_avail))
-        return {"ok": False, "error": "target_scene_not_in_repo",
-                "requested_scene_id": target_scene_id,
-                "available_scenes": _avail}
-    _target_scene_name = target_cfg.get("display_name", target_scene_id) if target_cfg else target_scene_id
-    target_nodes = (target_cfg or {}).get("nodes") or []
-    target_node_ids = [n.get("id") or n.get("tag") for n in target_nodes]
-    if target_node not in target_node_ids:
-        log.info(f"A2A #329: target scene '{target_scene_id}' does not contain node '{target_node}', nodes={target_node_ids}")
-        return {"ok": False, "error": "target_scene_missing_node"}
-
-    # Issue #7007：生命周期锚去重必须早于「持久化 carried_context / 改写 Issue
-    # 阶段 / 落 cross_scene_handoff 审计」——重复的 issue-sync 交办不得产生任何
-    # 新事件或状态写入。派发失败/被拒时释放占位，允许重派。force=true 跳过锚
-    # 门禁，由调用方显式重派并刷新绑定。
-    _anchor_claimed = False
-    if issue_sync_anchor and not force:
-        from src.api.a2a_handoff_anchor import (
-            claim_issue_sync_anchor as _claim_anchor,
-            record_issue_sync_anchor_skip as _record_anchor_skip,
-        )
-        _anchor_kind, _anchor_info = _claim_anchor(
-            repo_key, issue_number, target_node, issue_sync_anchor)
-        if _anchor_kind == "duplicate":
-            _aseq = int((_anchor_info or {}).get("seq") or 0)
-            _record_anchor_skip(repo_key, issue_number, target_node,
-                                issue_sync_anchor, _anchor_info)
-            log.info(f"A2A #7007: cross-pipeline issue-sync anchor duplicate "
-                     f"key={issue_sync_anchor.get('key')} existing_seq={_aseq} "
-                     f"issue=#{issue_number} target={target_node}")
-            return {"ok": False, "error": "issue_sync_already_handed_off",
-                    "existing_seq": _aseq,
-                    "original_event": (_duplicate_a2a_original_refs(repo_key, _aseq)
-                                       if _aseq else None),
-                    "issue_sync_key": issue_sync_anchor.get("key", "")}
-        _anchor_claimed = _anchor_kind == "claimed"
-
-    def _release_claim() -> None:
-        if not _anchor_claimed:
-            return
-        from src.api.a2a_handoff_anchor import (
-            release_issue_sync_anchor as _release_anchor)
-        _release_anchor(repo_key, issue_sync_anchor)
-
-    # 1.2 Issue #1753: 转交上下文携带承接流水线权威基线 target_branch。
-    #     以承接场景 work_branch 覆盖源会话固化值（如源 weekly-10 → 承接 weekly-mys），
-    #     承接侧 issue Agent 据此校验/纠正 Spec 头部目标分支并留痕。
-    #     复审（多跳链）：承接场景无 work_branch 时必须失效历史权威标记，防止
-    #     A→B（B 写入 source）后 B→C（C 未配置）时 C 把 B 的分支当权威基线。
-    from src.api.session_store import (
-        TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH,
-        TARGET_BRANCH_SOURCE_UNCONFIRMED_NO_SCENE_WORK_BRANCH,
-        get_scene_work_branch,
+    """Issue #329: Cross-pipeline handoff — redirect A2A to target scene's vod node."""
+    state = CrossPipelineHandoffState(
+        repo_key=repo_key, issue_number=issue_number,
+        target_scene_id=target_scene_id, target_node=target_node,
+        carried_context=carried_context, target_assignee=target_assignee,
+        engine_config=engine_config, context=context,
+        repository=repository, account=account, source_seq=source_seq,
+        guard_state=guard_state, degraded=degraded,
+        workspace_strict=workspace_strict, queue_requested=queue_requested,
+        queue_explicit=queue_explicit, issue_sync_anchor=issue_sync_anchor,
+        force=force, closed_snapshots_6892=[],
     )
-    _target_branch_1753 = get_scene_work_branch(repo_key, scene_id=target_scene_id)
-    if _target_branch_1753:
-        # Issue #1841：配置的 work_branch 可能已不存在于仓库，运行时注入的是校验后的
-        # 生效分支；承接基线须与运行时 GRAPE_WORK_BRANCH 同源，故同样走校验回退。
-        try:
-            _target_branch_1753, _wb_note_1753 = resolve_work_branch(
-                repo_key, _target_branch_1753)
-            if _wb_note_1753:
-                log.warning(f"A2A #1753: target scene work_branch fallback: {_wb_note_1753} "
-                            f"(target scene={target_scene_id}, issue=#{issue_number})")
-        except (OSError, RuntimeError, TimeoutError) as _wb_err_1753:
-            # 只管分支查询的预期运行期失败（网络/超时），保持原配置；
-            # ImportError/AttributeError 等代码缺陷不再被吞（模块级导入已 fail-fast）。
-            log.warning(f"A2A #1753: validate target scene work_branch failed, "
-                        f"keep configured: {_wb_err_1753}")
-    if isinstance(carried_context, dict) and not _target_branch_1753 \
-            and carried_context.get("target_branch_source") == TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH:
-        carried_context["target_branch_source"] = TARGET_BRANCH_SOURCE_UNCONFIRMED_NO_SCENE_WORK_BRANCH
-        # 留痕口径统一：多跳失效后 target_branch 整体不可作为权威，
-        # 上一跳的 replaced 标记同步清除，避免 prompt / A2A 继续宣称「已刷新」。
-        _stale_replaced_1753 = carried_context.pop("target_branch_replaced", "")
-        log.info(f"A2A #1753: accepting scene has no work_branch, invalidate stale authoritative "
-                 f"target_branch={carried_context.get('target_branch', '')} "
-                 f"(replaced={_stale_replaced_1753 or '-'}, multi-hop residue, issue=#{issue_number})")
-    if _target_branch_1753 and isinstance(carried_context, dict):
-        _prev_branch_1753 = str(carried_context.get("target_branch", "") or "").strip()
-        carried_context["target_branch"] = _target_branch_1753
-        carried_context["target_branch_source"] = TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH
-        if _prev_branch_1753 and _prev_branch_1753 != _target_branch_1753:
-            # 留痕：保留被覆盖的源会话分支，供承接侧说明「原文 → 纠正值」
-            carried_context["target_branch_replaced"] = _prev_branch_1753
-            log.info(f"A2A #1753: carried target_branch replaced {_prev_branch_1753} -> {_target_branch_1753} "
-                     f"(target scene={target_scene_id}, issue=#{issue_number})")
-        else:
-            log.info(f"A2A #1753: carried target_branch={_target_branch_1753} "
-                     f"(target scene={target_scene_id}, issue=#{issue_number})")
-
-    # 1.5 Issue #755 方案A：跨仓单号回填——转交 payload 沿用源仓单号时（目标仓 VCS 404），
-    #     解析真实落地单号（carried_context.target_issue_number / DB 反查 source_issue_number）
-    #     并替换 issue_number；后续去重检查 / issue_state / 事件 / 派发 payload 全部使用真实单号，
-    #     下游任务注入的 ISSUE_NUMBER 即命中目标仓真实 Issue。未命中不改写（行为不变）。
-    try:
-        _cc_pre = carried_context if isinstance(carried_context, dict) else {}
-        _resolved_num, _resolved_via = _resolve_cross_repo_issue_number(repo_key, issue_number, _cc_pre)
-        if _resolved_via in ("target_field", "db_mapping") and _resolved_num != str(issue_number).strip().lstrip("#"):
-            log.info(f"A2A #755: cross-pipeline issue_number backfilled {issue_number} -> {_resolved_num} "
-                     f"(via {_resolved_via}, repo={repo_key})")
-            issue_number = _resolved_num
-            if isinstance(carried_context, dict):
-                carried_context["target_issue_number"] = native_issue_number(_resolved_num)
-    except Exception as _755_e:
-        log.warning(f"A2A #755: cross-pipeline issue_number backfill failed, keep original: {_755_e}")
-
-    # Issue #6892：在 issue_state 被刷新为目标场景前确定源场景——移交时据此收口
-    # 源场景在途 issue 节点。源场景以发起移交的事件所在场景为准（最精确）；
-    # 事件不可解析时回退 Issue 真实绑定场景（get_issue_bound_scene 不回退仓库默认
-    # 场景，避免把默认场景误当源场景而漏收/错收）。
-    _source_scene_6892 = ""
-    try:
-        from src.domains.runtime.event_store import find_event_by_seq as _find_ev_6892
-        if int(source_seq or 0) > 0:
-            _src_ev_6892 = _find_ev_6892(repo_key, int(source_seq))
-            if _src_ev_6892:
-                _source_scene_6892 = str(_src_ev_6892.get("scene_id") or "").strip()
-    except Exception as _sse_6892:
-        log.debug(f"A2A #6892: read source event scene failed: {_sse_6892}")
-    if not _source_scene_6892:
-        try:
-            from src.api.session_store import get_issue_bound_scene as _get_bound_6892
-            _source_scene_6892, _ = _get_bound_6892(repo_key, f"#{issue_number}")
-            _source_scene_6892 = str(_source_scene_6892 or "").strip()
-        except Exception as _bsse_6892:
-            log.debug(f"A2A #6892: read issue bound scene failed: {_bsse_6892}")
-
-    # 2. Duplicate handoff check: same Issue already has a non-terminal event in target scene
-    #    Issue #587：去重判定键 = 事件活跃(running/dispatched)；已终态事件不阻断新交接
-    #    Issue #7007：force 显式重派生命周期锚时，其绑定的活跃事件就是本次要取代的前序，
-    #    不能让通用活跃判定把 force 拦回。
-    _existing_seq = (0 if (force and issue_sync_anchor) else
-                     _has_active_a2a_event(repo_key, f"#{issue_number}", "",
-                                           scene_id=target_scene_id, degraded=degraded))
-    if _existing_seq:
-        log.info(f"A2A #329: duplicate handoff skip — issue=#{issue_number} already has running event in scene={target_scene_id} seq={_existing_seq}")
-        _release_claim()
-        # Issue #729：拦截时携带原事件的任务产物引用（task_ref/result_ref），
-        # 跨流水线下游凭引用可定位并续接原任务产物
-        return {
-            "ok": False, "error": "duplicate_handoff",
-            "original_event": _duplicate_a2a_original_refs(repo_key, _existing_seq),
-        }
-
-    # 3. Persist carried_context + engine_config on issue_state
-    #    Also capture old_assignee BEFORE the UPDATE so the audit trail in step 5
-    #    records the original owner rather than an empty string.
-    _old_assignee = ""
-    # Audit read only — must never take the state writes below down with it.
-    # `session_manager.db` is the process-own domain DB: in the mgmt process
-    # (in-process handoff) this table does not exist, so read through the
-    # runtime primitive / handle instead of raising 1146.
-    try:
-        from src.api.session_store import get_issue_assignee
-        _old_assignee = get_issue_assignee(repo_key, f"#{issue_number}") or ""
-    except Exception as _oe:  # noqa: BLE001
-        log.debug(f"A2A #329: read old assignee failed (audit only): {_oe}")
-
-    try:
-        from src.api.session_store import set_issue_stage
-        _issue_key = f"#{issue_number}"
-        _issue_num = native_issue_number(issue_number)
-        # Issue #568: 刷新 issue 绑定场景为目标场景有效 ID（校验 DB 行存在 + scene_id 归一），
-        # 后续注入 GRAPE_SCENE_ID 即有效且可通过 scenes detail 查询；DB 行缺失时回落原值
-        _effective_sid = _refresh_issue_scene_after_handoff(repo_key, issue_number, target_scene_id)
-        if not _effective_sid:
-            # A2A scene gate：仓内查不到（含并发删除）就拒绝，绝不把仓外/失效 scene_id
-            # 继续写进 issue —— 历史实现这里回落 set_issue_scene(target_scene_id)，
-            # 正是「只在共享模板目录里存在」的场景被写进 issue 的入口。
-            log.warning(
-                f"A2A scene-gate: handoff rejected — target scene '{target_scene_id}' "
-                f"has no active row under repo={repo_key} (issue=#{issue_number})")
-            _release_claim()
-            return {"ok": False, "error": "target_scene_not_in_repo",
-                    "requested_scene_id": target_scene_id,
-                    "available_scenes": _repo_scene_options(repo_key)}
-        # Update stage to target_node (e.g. vod) to reflect cross-pipeline continuation.
-        # owner_agent uses target_node as the responsible agent tag (matches event_pipeline.py pattern).
-        set_issue_stage(repo_key, _issue_key, target_node, target_node,
-                        assignee=target_assignee)
-        log.info(f"A2A #329: issue_state updated scene={target_scene_id} stage={target_node} old_assignee={_old_assignee}")
-    except Exception as _se:
-        log.warning(f"A2A #329: issue_state update failed: {_se}")
-
-    # 4. Persist carried_context metadata (source_issue_number, spec_ref, etc.)
-    _cc = carried_context if isinstance(carried_context, dict) else {}
-    # Issue #755：target_issue_number 与 source_issue_number 配对持久化——
-    # 后续 A2A 入口按该字段做源仓单号 → 真实落地单号映射兜底（方案B）。
-    try:
-        _tgt_num_755 = str(issue_number).strip().lstrip("#")
-        if is_native_issue_ident(_tgt_num_755):
-            _cc["target_issue_number"] = native_issue_number(_tgt_num_755)
-    except Exception:
-        pass
-    if _cc:
-        try:
-            from src.api.session_store import _sync_issue_fields
-            _sync_issue_fields(
-                repo_key, f"#{issue_number}",
-                {"carried_context": json.dumps(_cc)}, touch_updated_at=False)
-        except Exception as _ce:  # noqa: BLE001
-            log.warning(f"A2A #329: carried_context persist failed: {_ce}")
-
-    # 5. Assignee change audit event (assignee already written by set_issue_stage in step 3;
-    #    only record the assignee_changed event with old_assignee captured in step 3)
-    if target_assignee:
-        try:
-            from src.domains.runtime.event_store import append_event
-            # Record assignee_changed event for audit trail
-            # (the actual assignee UPDATE was done by set_issue_stage in step 3;
-            #  we only append the audit event here to avoid a duplicate write + race window)
-            append_event(
-                repo_key=repo_key,
-                event_type="assignee_changed",
-                title=f"Assignee changed to {target_assignee}",
-                issue_id=f"#{issue_number}",
-                agent_type="vod",
-                source="a2a",
-                actor="",
-                summary=f"Cross-pipeline handoff: assignee changed from {_old_assignee or '(none)'} to {target_assignee}",
-                payload={
-                    "repository": repository,
-                    "issue_number": issue_number,
-                    "old_assignee": _old_assignee,
-                    "new_assignee": target_assignee,
-                    "target_scene_id": target_scene_id,
-                    "source_issue_number": _cc.get("source_issue_number", ""),
-                },
-                status="completed",
-                scene_id=target_scene_id,
-            )
-            log.info(f"A2A #329: assignee changed from {_old_assignee or '(none)'} to {target_assignee} for issue=#{issue_number}")
-        except Exception as _ae:
-            log.warning(f"A2A #329: assignee change event failed: {_ae}")
-
-    # 6. Create cross_scene_handoff audit event
-    try:
-        from src.domains.runtime.event_store import append_event
-        append_event(
-            repo_key=repo_key,
-            event_type="cross_scene_handoff",
-            title=f"Cross-pipeline handoff → {_target_scene_name}/{target_node}",
-            issue_id=f"#{issue_number}",
-            agent_type=target_node,
-            source="a2a",
-            actor=account,
-            summary=f"Handoff to scene={_target_scene_name} node={target_node}",
-            payload={
-                "repository": repository,
-                "issue_number": issue_number,
-                "target_scene_id": target_scene_id,
-                "target_node": target_node,
-                "carried_context": _cc,
-                "target_assignee": target_assignee,
-                "engine_config": engine_config,
-                "context": context[:500],
-                "source_seq": int(source_seq or 0),
-                "ref_seq": int(source_seq or 0),
-            },
-            status="completed",
-            scene_id=target_scene_id,
-        )
-    except Exception as _ce:
-        log.warning(f"A2A #329: cross_scene_handoff event record failed: {_ce}")
-
-    # 7. Dispatch A2A to target_node in target scene (normal A2A flow, but with scene override)
-    # The target_node (vod) will receive the carried_context via the a2a context field.
-    _handoff_context = context
-    if not _handoff_context and _cc:
-        # Issue #5443：空 context 兜底尾句同样随目标场景 issue 节点技能自适应，
-        # 复盘/评审类场景不再预设 Spec 概念（原固定「Spec 参考: ...」）。
-        from src.kernel.handoff_instruction import (
-            resolve_issue_handoff_instruction, spec_reference)
-        _instr_5443 = resolve_issue_handoff_instruction(
-            target_nodes, (target_cfg or {}).get("advanced_options"))
-        _base_5443 = (f"跨流水线接续：来源 Issue #{_cc.get('source_issue_number', issue_number)}，"
-                      f"目标场景 {target_scene_id}，评级 {_cc.get('rating', 'N/A')}。")
-        if _instr_5443["mentions_spec"]:
-            _base_5443 += spec_reference(_cc.get('spec_ref', 'N/A'))
-        _handoff_context = _base_5443 + _instr_5443["instruction"]
-    # Issue #1753: 显式在 A2A 上下文中声明承接基线，承接侧 issue Agent 可直接比对
-    # Spec 头部目标分支；不一致时以该值为准纠正并留痕。
-    # 复审：声明同样以 target_branch_source == target_scene_work_branch 为门——承接场景
-    # 未配置 work_branch 时（含多跳残留的失效标记），旧分支只能标 UNCONFIRMED，
-    # 不得宣称为「取自承接流水线运行时 GRAPE_WORK_BRANCH」的权威基线。
-    _tb_1753 = str(_cc.get("target_branch", "") or "").strip()
-    _tb_source_1753 = str(_cc.get("target_branch_source", "") or "").strip()
-    if _tb_1753 and _tb_source_1753 == TARGET_BRANCH_SOURCE_SCENE_WORK_BRANCH:
-        _baseline_note_1753 = (
-            f"承接基线（目标分支）：{_tb_1753}"
-            "（取自承接流水线运行时 GRAPE_WORK_BRANCH，Spec 头部源会话分支作废）"
-        )
-        if _cc.get("target_branch_replaced"):
-            _baseline_note_1753 += f"；原值 {_cc['target_branch_replaced']} 已刷新"
-    elif _tb_1753:
-        _baseline_note_1753 = (
-            f"承接基线（目标分支）：{_tb_1753}（UNCONFIRMED：未取到承接场景 work_branch，"
-            "可能为源会话/上一跳残留分支，勿作为权威基线；以承接场景配置或运行时 GRAPE_WORK_BRANCH 为准）"
-        )
-        if _cc.get("target_branch_replaced"):
-            _baseline_note_1753 += f"；历史原值 {_cc['target_branch_replaced']}（UNCONFIRMED，勿作为权威）"
-    else:
-        _baseline_note_1753 = ""
-    if _baseline_note_1753:
-        # 复审判断项：声明前置，避免长上下文整体 [:500] 截断时把基线声明整段截掉。
-        _handoff_context = f"{_baseline_note_1753}\n{_handoff_context}" if _handoff_context else _baseline_note_1753
-
-    # Issue #6233：跨流水线交办同样先解析 context 点名目标技能；未点名才用节点绑定。
-    _handoff_skill = ""
-    _handoff_skill_id = 0
-    _handoff_skill_path = ""
-    _handoff_skill_origin = ""
-    try:
-        from src.domains.runtime.engine.a2a_skill_selection import apply_target_skill
-        (_handoff_skill, _handoff_skill_id, _handoff_skill_path,
-         _handoff_skill_origin) = apply_target_skill(
-            {}, _handoff_context, repo_key, _handoff_skill, _handoff_skill_id,
-            _handoff_skill_path, _handoff_skill_origin)
-    except Exception as _hs_e:
-        # Issue #6820 A：跨流水线交办同样不得吞掉 name/skill_id 错档，交由 a2a_endpoint
-        # 统一按可重试拒绝。
-        from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE_HS
-        if isinstance(_hs_e, _SDE_HS):
-            raise
-        log.warning(f"A2A #6233: cross-pipeline target skill selection failed: {_hs_e}")
-
-    # Issue #6233：未点名目标技能时才用节点绑定兜底；在建行前完成解析，
-    # 使 events.skill、payload.skill_name 与派发快照同源。
-    if not _handoff_skill:
-        for _n in target_nodes:
-            if (_n.get("id") or _n.get("tag")) == target_node:
-                _handoff_skill = _n.get("skill") or ""
-                if _handoff_skill:
-                    _handoff_skill_origin = "bound"
-                break
-
-    # Issue #6892：收口快照在落库事务回调内累积；派发段抛异常时据此回退收口，
-    # 避免「源已收口、目标未接续」。快照与回退函数在 try 之外声明，异常路径可用。
-    from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
-    _closed_snapshots_6892 = []
-    seq = 0
-    try:
-        from src.domains.runtime.event_store import append_event
-        # Issue #6563：a2a_event 的 title 只承载 Issue 标题；链路语义由
-        # payload.source_agent/target_agent 表达。
-        _a2a_title = f"A2A: {target_node}"
-        try:
-            from src.domains.runtime.issues_center import _get_issue_title
-            _a2a_title = _get_issue_title(repo_key, native_issue_number(issue_number)) or _a2a_title
-        except Exception:
-            pass
-        # Issue #6892：源场景收口与目标事件落库同一事务——目标事件提交时源节点
-        # 已收口，派发前不再存在双节点窗口；收口失败随事务整体回滚，不半途提交。
-        from src.domains.runtime.event_store import (
-            close_inflight_events_for_handoff_on_cursor as _close_on_cursor_6892,
-        )
-
-        def _close_source_on_insert_6892(_cc_cursor, _target_seq):
-            try:
-                _closed_snapshots_6892.extend(
-                    _close_on_cursor_6892(
-                        _cc_cursor, repo_key, f"#{issue_number}",
-                        target_scene_id=target_scene_id,
-                        source_scene_id=_source_scene_6892 or "",
-                        target_node=target_node,
-                        reason=(f"cross-pipeline handoff to "
-                                f"{target_scene_id}/{target_node}"),
-                        exclude_seqs=(_target_seq,)))
-            except Exception as _close_err_6892:
-                log.warning(f"A2A #6892: close source in-flight nodes failed "
-                            f"issue=#{issue_number}, rolling back handoff: "
-                            f"{_close_err_6892}")
-                raise
-
-        seq = append_event(
-            repo_key=repo_key,
-            event_type="a2a_event",
-            title=_a2a_title,
-            issue_id=f"#{issue_number}",
-            source="a2a",
-            agent_type=target_node,
-            actor=account,
-            summary=f"A2A: → {target_node} (cross-pipeline, scene={_target_scene_name})",
-            payload={
-                "repository": repository,
-                "account": account,
-                "issue_number": issue_number,
-                "pr_number": "",
-                "context": _handoff_context[:500],
-                "handoff_baseline_note": _baseline_note_1753,
-                "target_scene_id": target_scene_id,
-                "carried_context": _cc,
-                "engine_config": engine_config,
-                # Issue #2050 / R3：跨流水线交棒同样要落结构化 source_seq，否则
-                # patrol.structured_handoff_exists 匹配不到 → 合法交棒被判断链。
-                "source_seq": int(source_seq or 0),
-                "ref_seq": int(source_seq or 0),
-                **({"skill_name": _handoff_skill} if _handoff_skill else {}),
-                **({"skill_id": int(_handoff_skill_id)} if _handoff_skill_id else {}),
-                **({"skill_origin": _handoff_skill_origin} if _handoff_skill_origin else {}),
-                **({"workspace_strict": workspace_strict} if workspace_strict else {}),
-                # Issue #7007：锚随事件落库，供巡检/对账回溯「本次交棒依据哪个键」。
-                **({"issue_sync_key": issue_sync_anchor.get("key", ""),
-                    "pr_number": str(issue_sync_anchor.get("pr_number") or "")}
-                   if issue_sync_anchor else {}),
-            },
-            status="running",
-            scene_id=target_scene_id,
-            on_insert=_close_source_on_insert_6892,
-            skill=_handoff_skill,
-        )
-        log.info(f"A2A #329: cross-pipeline a2a_event created seq={seq}")
-        if not seq:
-            log.error(f"A2A #2327: cross-pipeline event store failed for issue=#{issue_number}")
-            _release_claim()
-            return {"ok": False, "error": "event_store_failed"}
-        if issue_sync_anchor:
-            from src.api.a2a_handoff_anchor import (
-                bind_issue_sync_anchor as _bind_anchor)
-            _bind_anchor(repo_key, issue_sync_anchor, int(seq))
-            log.info(f"A2A #7007: issue-sync anchor bound key="
-                     f"{issue_sync_anchor.get('key')} seq={seq}")
-        # Issue #2327：与普通 A2A 派发收敛到同一实现（run_a2a_dispatch 内做引擎
-        # 选择 + 入队/认领回写 runtime），不再自建 agent/handoff 且硬编码 runtime_id=0。
-        _handoff_evt = {
-            "type": "a2a_event",
-            "repository": repository,
-            "source": "a2a",
-            "actor": account,
-            "account": account,
-            "issue_id": str(issue_number) if issue_number else "",
-            "_a2a_context": _handoff_context,
-            "payload": {
-                "repository": repository,
-                "account": account,
-                "issue_number": issue_number,
-                "pr_number": None,
-                "context": _handoff_context,
-                "handoff_baseline_note": _baseline_note_1753,
-                "carried_context": _cc,
-                "engine_config": engine_config,
-                "target_scene_id": target_scene_id,
-                "source_seq": int(source_seq or 0),
-                "ref_seq": int(source_seq or 0),
-                **({"skill_name": _handoff_skill} if _handoff_skill else {}),
-                **({"skill_id": int(_handoff_skill_id)} if _handoff_skill_id else {}),
-                **({"skill_origin": _handoff_skill_origin} if _handoff_skill_origin else {}),
-                **({"workspace_strict": workspace_strict} if workspace_strict else {}),
-            },
-        }
-        if _handoff_skill_origin:
-            _handoff_evt["_skill_origin"] = _handoff_skill_origin
-            _he = _handoff_evt.get("_env_extra")
-            if not isinstance(_he, dict):
-                _he = {}
-            _he["GRAPE_SKILL_ORIGIN"] = _handoff_skill_origin
-            _handoff_evt["_env_extra"] = _he
-        if workspace_strict:
-            _he = _handoff_evt.get("_env_extra")
-            if not isinstance(_he, dict):
-                _he = {}
-            _he["GRAPE_WORKSPACE_STRICT"] = workspace_strict
-            _handoff_evt["_env_extra"] = _he
-        _dispatch_res = _dispatch_handoff_a2a(
-            repo_key, seq, target_node, _handoff_evt,
-            issue_number=issue_number, repository=repository,
-            ref_seq=int(source_seq or 0), skill_name=_handoff_skill,
-            skill_id=_handoff_skill_id, skill_path=_handoff_skill_path,
-            guard_state=guard_state, queue_requested=bool(queue_requested),
-            queue_explicit=bool(queue_explicit),
-        )
-        # Issue #6892：源节点收口已随目标事件在同一事务内提交。派发未被接收
-        # （失败/被拒）时还原源节点，保持源场景可重试——移交失败不收口。
-        if str(_dispatch_res.get("status") or "") in ("ok", "queued"):
-            if _closed_snapshots_6892:
-                log.info(f"A2A #6892: closed source in-flight nodes "
-                         f"issue=#{issue_number} "
-                         f"seqs={[s['seq'] for s in _closed_snapshots_6892]} "
-                         f"→ scene={target_scene_id} node={target_node}")
-        elif _closed_snapshots_6892:
-            _reopened_6892 = _reopen_6892(_closed_snapshots_6892)
-            if _reopened_6892:
-                log.info(f"A2A #6892: dispatch {_dispatch_res.get('status')} "
-                         f"→ reopened source nodes issue=#{issue_number} "
-                         f"seqs={_reopened_6892}")
-        if _dispatch_res.get("status") == "queued":
-            # Issue #5418：queue=true 且目标引擎不可达 → 事件原地持久排队，回显 queued。
-            _qd = _dispatch_res.get("dispatch") or {}
-            log.info(f"A2A #5418: cross-pipeline handoff queued seq={seq} "
-                     f"target={target_node} scene={target_scene_id}")
-            _queued_resp = {
-                "status": "ok", "seq": seq, "agent": target_node,
-                "scene": target_scene_id, "cross_pipeline": True,
-                "skipped": "queued", "queued": True,
-                "queue_seq": int(_qd.get("queue_seq") or seq or 0),
-                "queued_count": int(_qd.get("queued_count") or 1),
-                "reason": _qd.get("reason") or "engine_unreachable",
-                "message": _qd.get("message") or "",
-            }
-            # Issue #6871：排队回执同样收敛进封闭枚举（queued 已登记）。
-            _a2a_close_skip_enum(_queued_resp, path="cross_pipeline_queued")
-            return {"ok": True, "response": {
-                **_queued_resp,
-                "handoff_result": HANDOFF_RESULT_OK,
-                "source_seq": int(source_seq or 0),
-            }}
-        if _dispatch_res.get("status") == "rejected":
-            # 终态 guard 短路：事件已由 run_a2a_dispatch 落 cancelled + event_skipped，
-            # 按 A2A 契约回显 skipped/rejected，供调用方（页面/Agent）识别为拦截。
-            _rej = _dispatch_res.get("dispatch") or {}
-            log.info(f"A2A #329: cross-pipeline handoff rejected by terminal guard "
-                     f"seq={seq} reason={_rej.get('skipped') or 'skipped'}")
-            _rejected_resp = {
-                "status": "ok", "seq": seq, "agent": target_node,
-                "scene": target_scene_id, "cross_pipeline": True,
-                "skipped": _rej.get("skipped") or "needs_human_terminal",
-                "reason": _rej.get("reason") or "",
-            }
-            # Issue #6871：派发结果直传的 skipped 必须落在封闭枚举；未登记取值收口
-            # 为失败并改以 HTTP 500 返回，不随回复 dict 的 200 静默外放。
-            if _a2a_close_skip_enum(_rejected_resp, path="cross_pipeline_rejected"):
-                return {"ok": True, "response": JSONResponse(status_code=500, content={
-                    **_rejected_resp,
-                    "handoff_result": HANDOFF_RESULT_FAILED,
-                    "source_seq": int(source_seq or 0),
-                })}
-            return {"ok": True, "response": {
-                **_rejected_resp,
-                "handoff_result": HANDOFF_RESULT_REJECTED,
-                "source_seq": int(source_seq or 0),
-            }}
-        if _dispatch_res.get("status") != "ok":
-            # 失败已由 _dispatch_handoff_a2a 落 dispatch_failed 终态（可见、非僵尸），
-            # 仍按 A2A 契约回显 seq 供调用方定位。
-            _release_claim()
-            return {"ok": True, "response": {
-                "status": "failed", "seq": seq, "agent": target_node,
-                "scene": target_scene_id, "cross_pipeline": True,
-                "handoff_result": HANDOFF_RESULT_FAILED,
-                "source_seq": int(source_seq or 0),
-                "error": _dispatch_res.get("error") or "dispatch_failed",
-                "dispatch_attempts": _dispatch_res.get("attempts", 1),
-            }}
-        # Issue #2050：成功路径也是 A2A 响应，按契约回显 handoff_result / source_seq。
-        # Issue #5148：补齐与场内派发（_augment_a2a_dispatch_response）同口径的
-        # `event`——本次刚创建的 seq 直接回显 running，调用方无需再立即查询
-        # GET /api/a2a/status；避免读写最终一致窗口内未命中而被误判为
-        # downstream=unknown 并重复交接。
-        return {"ok": True, "response": {
-            "status": "ok", "seq": seq, "agent": target_node, "scene": target_scene_id,
-            "cross_pipeline": True, "handoff_result": HANDOFF_RESULT_OK,
-            "source_seq": int(source_seq or 0),
-            "event": _a2a_event_payload(
-                seq, "running", target_node,
-                f"#{issue_number}" if issue_number else ""),
-        }}
-    except Exception as _de:
-        log.warning(f"A2A #329: dispatch failed: {_de}")
-        # Issue #6892：派发段抛异常时源收口已随目标事件提交。目标事件没有接续
-        # 执行，必须置 failed 终态，否则它会和随后还原的源节点一起成为两个在途
-        # issue 节点。先收口目标、再还原源节点，收敛过程也不出现双在途。
-        if seq:
-            try:
-                from src.domains.runtime.pipeline.event_pipeline import _fail_event
-                _fail_event(
-                    seq, "跨流水线 A2A 派发异常，目标事件未接续",
-                    diag={"code": "dispatch_failed",
-                          "phase": "cross_pipeline_handoff",
-                          "target_node": target_node,
-                          "ref_seq": int(source_seq or 0)})
-            except Exception as _fe_6892:
-                log.warning(f"A2A #6892: fail target event seq={seq} failed: {_fe_6892}")
-        # Issue #6892：还原源节点，保持源场景可重试。
-        if _closed_snapshots_6892:
-            _reopened_6892 = _reopen_6892(_closed_snapshots_6892)
-            if _reopened_6892:
-                log.info(f"A2A #6892: dispatch raised → reopened source nodes "
-                         f"issue=#{issue_number} seqs={_reopened_6892}")
-        _release_claim()
-        return {"ok": False, "error": "dispatch_failed"}
-
+    for _stage in CROSS_PIPELINE_HANDOFF_STAGE_FUNCS:
+        _res = _stage(state)
+        if _res is not None:
+            return _res
 
 _A2A_DISPATCH_STATE_ENUM = frozenset(
     ("absent", "pending", "running", "completed", "failed", "unknown"))

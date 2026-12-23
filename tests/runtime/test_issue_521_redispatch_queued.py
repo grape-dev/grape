@@ -122,6 +122,7 @@ def _common_patches(monkeypatch, plugin):
 
     monkeypatch.setattr(ev, "_load_event", lambda s: dict(_EVT))
     monkeypatch.setattr(_deps, "check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(_deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
     monkeypatch.setattr(epl, "is_plugin_mode", lambda: plugin)
