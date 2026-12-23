@@ -675,7 +675,8 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write",
               user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        if not _self_subject_read(user, subject):
+        if not (_self_subject_read(user, subject)
+                and (not actor or _self_subject_read(user, actor))):
             guard_scope(user, "org.member.read", scope, fail_closed=True)
         return authz_local.get_effective(subject=subject, capability=capability, scope=scope,
                                        actor=actor, credential_kind=credential_kind, tier=tier)
