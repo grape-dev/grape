@@ -13,8 +13,15 @@ from __future__ import annotations
 import json
 
 from src.kernel.config import log
+from src.domains.runtime.pr_event_helpers import (
+    _pr_event_scene,
+    _pr_json_dict,
+    _pr_versions_from_event,
+    normalize_event_time,
+)
 
 CARD_TABLE = "grape_t_pr_subscription_card"
+RECENT_HISTORY_LIMIT = 50
 DIRTY_TABLE = "grape_t_pr_subscription_dirty"
 STATE_TABLE = "grape_t_pr_subscription_state"
 
@@ -135,25 +142,29 @@ _MYSQL_TRIGGERS = (
 
 
 def _is_sqlite_cursor(c) -> bool:
+    from src.kernel.mysql_compat import get_db_backend
     try:
-        from src.kernel.db_health import is_sqlite_conn
-        conn = getattr(c, "connection", None)
-        if conn is not None:
-            return bool(is_sqlite_conn(conn))
-        from src.kernel.mysql_compat import get_db_backend
-        return get_db_backend() != "mysql"
-    except Exception:
+        backend = str(get_db_backend() or "").strip().lower()
+    except Exception as exc:
+        raise RuntimeError("pr_subscription_summary: cannot determine DB backend") from exc
+    if backend == "mysql":
+        return False
+    if backend == "sqlite":
         return True
+    raise RuntimeError(f"pr_subscription_summary: unknown DB backend {backend!r}")
 
 
 def _is_mysql_cursor(c) -> bool:
-    if _is_sqlite_cursor(c):
-        return False
+    from src.kernel.mysql_compat import get_db_backend
     try:
-        from src.kernel.mysql_compat import get_db_backend
-        return get_db_backend() == "mysql"
-    except Exception:
+        backend = str(get_db_backend() or "").strip().lower()
+    except Exception as exc:
+        raise RuntimeError("pr_subscription_summary: cannot determine DB backend") from exc
+    if backend == "mysql":
+        return True
+    if backend == "sqlite":
         return False
+    raise RuntimeError(f"pr_subscription_summary: unknown DB backend {backend!r}")
 
 
 def _insert_ignore(c, table: str, columns: str, placeholders: str, params) -> None:
@@ -171,8 +182,8 @@ def repo_scope(repo_key: str) -> str:
         _provider, owner, repo = parse_repo_key(raw)
         if owner and repo:
             return f"{owner}/{repo}".lower()
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug(f"pr_subscription_summary: parse_repo_key failed for {raw!r}: {exc}")
     return raw.split(":", 1)[-1].lower()
 
 
@@ -205,15 +216,30 @@ def _scopes_of(repo_keys) -> list[str]:
 def _scope_predicate(scope: str, column: str = "repo_key") -> tuple[str, list]:
     aliases = scope_alias_keys(scope)
     ph = ",".join("?" * len(aliases))
-    return f"LOWER({column}) IN ({ph})", aliases
+    return f"{column} IN ({ph})", aliases
+
+
+_MISSING_TABLE_MARKERS = (
+    "no such table",
+    "doesn't exist",
+    "unknown table",
+    "1146",
+)
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _MISSING_TABLE_MARKERS)
 
 
 def _table_exists(c, table: str) -> bool:
     try:
         c.execute(f"SELECT 1 FROM {table} LIMIT 1")
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            return False
+        raise
 
 
 def _install_triggers(c) -> None:
@@ -261,21 +287,49 @@ def parse_pr_number_from_issue_id(issue_id) -> int:
         return 0
 
 
+_CACHE_INVALIDATORS: list = []
+
+
+def register_cache_invalidator(fn) -> None:
+    """Register a callback invoked when summary data is mutated."""
+    if fn not in _CACHE_INVALIDATORS:
+        _CACHE_INVALIDATORS.append(fn)
+
+
+def _notify_cache_invalidators() -> None:
+    for fn in list(_CACHE_INVALIDATORS):
+        try:
+            fn()
+        except Exception as exc:
+            log.warning(f"pr_subscription_summary: cache invalidator failed: {exc}")
+
+
+def _mark_repo_uninitialized(c, repo_key: str) -> None:
+    scope = repo_scope(repo_key)
+    if not scope:
+        return
+    try:
+        c.execute(f"UPDATE {STATE_TABLE} SET initialized=0 WHERE repo_key=?", (scope,))
+    except Exception as exc:
+        log.warning(
+            f"pr_subscription_summary: failed to mark repo uninitialized "
+            f"repo={scope}: {exc}")
+
+
 def mark_pr_subscription_dirty(c, repo_key: str, issue_id: str) -> None:
-    """Queue one PR event id for summary rebuild.  Best effort: a missing table
-    (e.g. an old test DB before schema init) must never break the write path."""
+    """Queue one PR event id for summary rebuild.  A failed enqueue is logged
+    and degrades the repo state to uninitialized so the next read backfills."""
     if not issue_id or not str(issue_id).startswith("#pr_"):
         return
     try:
         _insert_ignore(c, DIRTY_TABLE, "repo_key, issue_id", "?,?",
                        (repo_key, issue_id))
     except Exception as exc:  # noqa: BLE001
-        log.debug(f"pr_subscription_summary: mark dirty skipped: {exc}")
-    try:
-        from src.domains.runtime.routes import issues as _issues_mod
-        _issues_mod._pr_sub_cache_clear()
-    except Exception:
-        pass
+        log.warning(
+            f"pr_subscription_summary: mark dirty failed "
+            f"repo={repo_scope(repo_key)} issue={issue_id}: {exc}")
+        _mark_repo_uninitialized(c, repo_key)
+    _notify_cache_invalidators()
 
 
 def mark_pr_subscription_dirty_by_seq(c, seq: int) -> None:
@@ -285,32 +339,30 @@ def mark_pr_subscription_dirty_by_seq(c, seq: int) -> None:
         row = c.fetchone()
         if row and str(row[1] or "").startswith("#pr_"):
             mark_pr_subscription_dirty(c, row[0], row[1])
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"pr_subscription_summary: mark dirty by seq={seq} failed: {exc}")
 
 
-def _compact_event(row, cascade_info: dict, issue_helpers):
+def _compact_event(row, cascade_info: dict):
     seq, iid, event_type, agent_type, title, actor, summary, status, created_at, \
         result, scene_id, failure_info, exit_code, started_at, completed_at, payload = row
-    _pr_json_dict = issue_helpers["_pr_json_dict"]
-    _pr_versions_from_event = issue_helpers["_pr_versions_from_event"]
-    _normalize_event_time = issue_helpers["normalize_event_time"]
     ev = {
         "seq": seq, "issue_id": iid or "", "event_type": event_type,
         "agent_type": agent_type or "", "title": title or "",
         "actor": actor or "", "summary": summary or "",
-        "status": status, "created_at": _normalize_event_time(created_at),
+        "status": status, "created_at": normalize_event_time(created_at),
         "result": result or "", "scene_id": scene_id or "",
         "failure_info": failure_info if isinstance(failure_info, str) else (failure_info or ""),
         "exit_code": exit_code,
-        "started_at": _normalize_event_time(started_at) if started_at else "",
-        "completed_at": _normalize_event_time(completed_at) if completed_at else "",
+        "started_at": normalize_event_time(started_at) if started_at else "",
+        "completed_at": normalize_event_time(completed_at) if completed_at else "",
     }
     if isinstance(ev["failure_info"], str) and ev["failure_info"]:
         try:
             from src.domains.runtime.agents.failure_info import parse_failure_info
             ev["failure_info"] = parse_failure_info(ev["failure_info"])
-        except Exception:
+        except Exception as exc:
+            log.debug(f"pr_subscription_summary: parse_failure_info failed seq={seq}: {exc}")
             ev["failure_info"] = {}
     elif not isinstance(ev["failure_info"], dict):
         ev["failure_info"] = {}
@@ -358,12 +410,6 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
     if not scope:
         return
     from src.domains.runtime.event_store import _events_column_exists
-    from src.domains.runtime.routes import issues as _im
-    helpers = {
-        "_pr_json_dict": _im._pr_json_dict,
-        "_pr_versions_from_event": _im._pr_versions_from_event,
-        "normalize_event_time": _im.normalize_event_time,
-    }
     scope_sql, scope_params = _scope_predicate(scope)
     fi_select = ("failure_info" if _events_column_exists(c, "failure_info")
                  else "'' AS failure_info")
@@ -383,9 +429,9 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
     from src.domains.runtime.engine import cascade as _cascade
     cascade_map = _cascade.fetch_display_meta(
         c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows})
-    events = [_compact_event(r, cascade_map, helpers) for r in rows]
+    events = [_compact_event(r, cascade_map) for r in rows]
     latest = events[0]
-    recent = events[:50]
+    recent = events[:RECENT_HISTORY_LIMIT]
     failed = [e for e in events if str(e.get("status") or "") in ("failed", "timeout_failed")]
     failed.sort(key=lambda e: e.get("seq") or 0)
     types = {str(e.get("event_type") or "").lower() for e in events}
@@ -407,7 +453,7 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
     for e in events:
         if str(e.get("status") or "") == "completed":
             seq = int(e.get("seq") or 0)
-            scene = _im._pr_event_scene(e)
+            scene = _pr_event_scene(e)
             prev = int(completed.get(scene) or 0)
             if seq > prev:
                 completed[scene] = seq
@@ -613,7 +659,8 @@ def fetch_payload(c, repo_key: str, pr_number: int) -> dict:
         return {}
     try:
         meta = json.loads(row[0] or "{}")
-    except Exception:
+    except Exception as exc:
+        log.debug(f"pr_subscription_summary: payload json parse failed: {exc}")
         meta = {}
     meta["_event_count"] = int(row[1] or 0)
     meta["_latest_seq"] = int(row[2] or 0)
@@ -649,7 +696,7 @@ def migration_ensure(conn=None) -> None:
             backfill_repo_summaries(c, scope)
         conn.commit()
         log.info(
-            f"202612230002: ensured PR subscription summary tables/triggers "
+            f"202612230003: ensured PR subscription summary tables/triggers "
             f"for {len(scopes)} repo scopes")
 
     if _lock is not None:
@@ -678,7 +725,7 @@ def migration_verify(conn=None) -> None:
             missing = needed - cols
             if missing:
                 raise RuntimeError(
-                    f"202612230002 post_check: {tbl} missing columns {sorted(missing)}")
+                    f"202612230003 post_check: {tbl} missing columns {sorted(missing)}")
         if _is_mysql_cursor(c):
             c.execute(
                 "SELECT TRIGGER_NAME FROM information_schema.triggers "
@@ -692,8 +739,8 @@ def migration_verify(conn=None) -> None:
         missing_triggers = sorted(set(TRIGGER_NAMES) - found)
         if missing_triggers:
             raise RuntimeError(
-                f"202612230002 post_check: missing triggers {missing_triggers}")
-        log.info("202612230002 post_check passed: PR subscription summary tables/triggers present")
+                f"202612230003 post_check: missing triggers {missing_triggers}")
+        log.info("202612230003 post_check passed: PR subscription summary tables/triggers present")
 
     if _lock is not None:
         with _lock:
@@ -703,7 +750,7 @@ def migration_verify(conn=None) -> None:
 
 
 MIGRATION = {
-    "version": "202612230002",
+    "version": "202612230003",
     "name": "issue7799-pr-subscription-summary",
     "kind": "safe",
     "domains": ("runtime",),
@@ -742,35 +789,52 @@ def fetch_rows_by_pr_numbers(c, repo_keys: list[str], pr_numbers: list[int]) -> 
     return c.fetchall()
 
 
-def repo_generation(c, repo_keys: list[str]) -> int:
+def cache_state(c, repo_keys: list[str]) -> dict:
+    """Return ``(dirty, generation, initialized)`` for the repo scopes in one query.
+
+    A missing summary table reports ``initialized=False`` so the caller takes the
+    write path that creates/migrates the schema; other failures propagate as
+    warnings and fail-safe values.
+    """
     scopes = _scopes_of(repo_keys)
     if not scopes:
-        return 0
+        return {"dirty": False, "generation": 0, "initialized": True}
+    ph_state = ",".join("?" * len(scopes))
+    clauses: list[str] = []
+    dirty_params: list = []
+    for scope in scopes:
+        clause, scope_params = _scope_predicate(scope)
+        clauses.append(clause)
+        dirty_params.extend(scope_params)
+    sql = (
+        f"SELECT "
+        f"(SELECT COALESCE(MAX(generation),0) FROM {STATE_TABLE} "
+        f"WHERE repo_key IN ({ph_state})), "
+        f"(SELECT COUNT(*) FROM {STATE_TABLE} "
+        f"WHERE repo_key IN ({ph_state}) AND initialized=1), "
+        f"(SELECT 1 FROM {DIRTY_TABLE} WHERE ("
+        + " OR ".join(clauses) + ") LIMIT 1)"
+    )
     try:
-        ph = ",".join("?" * len(scopes))
-        c.execute(
-            f"SELECT COALESCE(MAX(generation),0) FROM {STATE_TABLE} WHERE repo_key IN ({ph})",
-            scopes)
+        c.execute(sql, (*scopes, *scopes, *dirty_params))
         row = c.fetchone()
-        return int(row[0] or 0) if row else 0
-    except Exception:
-        return 0
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            return {"dirty": False, "generation": 0, "initialized": False}
+        log.warning(f"pr_subscription_summary: cache_state query failed: {exc}")
+        return {"dirty": False, "generation": 0, "initialized": False}
+    if not row:
+        return {"dirty": False, "generation": 0, "initialized": False}
+    return {
+        "dirty": row[2] is not None,
+        "generation": int(row[0] or 0),
+        "initialized": int(row[1] or 0) >= len(scopes),
+    }
+
+
+def repo_generation(c, repo_keys: list[str]) -> int:
+    return int(cache_state(c, repo_keys).get("generation") or 0)
 
 
 def has_dirty(c, repo_keys: list[str]) -> bool:
-    scopes = _scopes_of(repo_keys)
-    if not scopes:
-        return False
-    try:
-        clauses: list[str] = []
-        params: list = []
-        for scope in scopes:
-            clause, scope_params = _scope_predicate(scope)
-            clauses.append(clause)
-            params.extend(scope_params)
-        c.execute(
-            f"SELECT 1 FROM {DIRTY_TABLE} WHERE (" + " OR ".join(clauses) + ") LIMIT 1",
-            params)
-        return c.fetchone() is not None
-    except Exception:
-        return False
+    return bool(cache_state(c, repo_keys).get("dirty"))

@@ -188,6 +188,9 @@ groups:
           summary: "Overview issue list p95 > 5s"
           description: "GET /api/issues/{owner}/{repo} p95 latency exceeded 5s over 5m; check grape_runtime_issues_pr_summary_rows for a fallback to full-repo PR event scans."
 
+      # Threshold basis: list page size is capped at 100 (default 20); 500 rows = 5x
+      # the page cap to allow hydration/backfill bursts while catching a return to
+      # full-repo event scans. Matches _PR_SUMMARY_HISTOGRAM_BUCKETS in issues.py.
       - alert: GrapeIssueListPrSummaryRowsHigh
         expr: |
           histogram_quantile(0.95,

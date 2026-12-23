@@ -145,8 +145,6 @@ def route_env(monkeypatch):
         return orig_query(repo_keys, scene_filter=scene_filter, event_seq=event_seq,
                           pr_number=pr_number, cache=cache)
 
-    _legacy_scan.__module__ = __name__
-
     ri._pr_sub_cache_clear()
     conn.set_trace_callback(lambda stmt: state["events_sql"].append(str(stmt)))
 
@@ -180,6 +178,7 @@ def route_env(monkeypatch):
             return ri.list_repo_issues("org", "i7799", **params)
         mp = monkeypatch or pytest.MonkeyPatch()
         try:
+            mp.setattr(ri, "_PR_SUMMARY_WINDOW_ENABLED", False)
             mp.setattr(ri, "_query_pr_subscription_events_via_summary",
                        lambda *a, **k: (None, False))
             mp.setattr(ri, "_query_pr_subscription_events", _legacy_scan)
@@ -223,6 +222,20 @@ def test_q_literal_semantics_and_status_filter_match_legacy(route_env):
     route_env["insert_event"](702, title="abcXdef")
     out = route_env["call_route"](q="abc_def", page=1, per_page=10)
     assert [it["issue_number"] for it in out["issues"]] == [701]
+    import src.domains.runtime.routes.issues as ri
+    _orig_count = ri._count_issues
+    _count_calls = []
+    def _boom_count(*a, **k):
+        _count_calls.append(1)
+        raise AssertionError("q path must not run full issue COUNT")
+    try:
+        ri._count_issues = _boom_count
+        _q2 = route_env["call_route"](q="abc_def", page=1, per_page=10)
+        assert [it["issue_number"] for it in _q2["issues"]] == [701]
+        assert _q2["total"] is None
+        assert _q2["has_more"] == out["has_more"] is False
+    finally:
+        ri._count_issues = _orig_count
     legacy = route_env["call_route"](legacy=True, q="abc_def", page=1, per_page=10)
     assert [it["issue_number"] for it in legacy["issues"]] == [701]
     assert out["has_more"] == legacy["has_more"] is False
@@ -371,9 +384,18 @@ def test_light_window_single_flight_dedupes_concurrent_requests(route_env, monke
 
 def test_c_tier_alerts_cover_route_p95_and_summary_rows():
     from pathlib import Path
-    text = (Path(__file__).resolve().parents[2] / "deploy" / "alerts.yml").read_text(
-        encoding="utf-8")
-    assert "alert: GrapeIssueListP95High" in text
-    assert 'route="/api/issues/{owner}/{repo}"' in text
-    assert "alert: GrapeIssueListPrSummaryRowsHigh" in text
-    assert "grape_runtime_issues_pr_summary_rows_bucket" in text
+    import yaml
+    path = Path(__file__).resolve().parents[2] / "deploy" / "alerts.yml"
+    with open(path, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh) or {}
+    rules = {}
+    for group in doc.get("groups") or []:
+        for rule in group.get("rules") or []:
+            if rule.get("alert"):
+                rules[rule["alert"]] = rule
+    assert "GrapeIssueListP95High" in rules
+    assert "GrapeIssueListPrSummaryRowsHigh" in rules
+    p95_expr = str(rules["GrapeIssueListP95High"].get("expr") or "")
+    rows_expr = str(rules["GrapeIssueListPrSummaryRowsHigh"].get("expr") or "")
+    assert "/api/issues/{owner}/{repo}" in p95_expr
+    assert "grape_runtime_issues_pr_summary_rows_bucket" in rows_expr

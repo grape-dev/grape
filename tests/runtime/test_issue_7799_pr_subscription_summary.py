@@ -224,8 +224,6 @@ def test_q_matches_literal_substring_not_like_wildcards(conn):
 
 
 def test_mysql_ddl_installs_triggers_and_has_no_on_conflict():
-    src = open(S.__file__, encoding="utf-8").read()
-    assert "ON CONFLICT" not in src
     sqls = []
 
     class _FakeCursor:
@@ -272,3 +270,48 @@ def test_migration_verify_requires_triggers(conn):
     conn.commit()
     with pytest.raises(RuntimeError):
         S.migration_verify(conn)
+
+
+def test_sqlite_ddl_avoids_on_conflict_and_installs_triggers():
+    sqls = []
+
+    class _FakeCursor:
+        rowcount = 0
+        def execute(self, sql, params=None):
+            sqls.append((sql, params))
+            return self
+        def fetchone(self):
+            return None
+        def fetchall(self):
+            return []
+
+    import src.kernel.mysql_compat as mc
+    orig_backend = mc.get_db_backend
+    mc.get_db_backend = lambda: "sqlite"
+    try:
+        S.ensure_schema(_FakeCursor(), always_ensure=True)
+    finally:
+        mc.get_db_backend = orig_backend
+    text = "\n".join(s for s, _ in sqls)
+    assert "INSERT OR IGNORE INTO grape_t_pr_subscription_dirty" in text
+    assert "ON CONFLICT" not in text.upper()
+    assert "CREATE TRIGGER" in text
+    assert "trg_pr_sub_card_events_ins" in text
+
+
+def test_pr_summary_alerts_have_bucket_and_threshold_rule():
+    from pathlib import Path
+    import yaml
+    path = Path(__file__).resolve().parents[2].joinpath("deploy/alerts.yml")
+    with open(path, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh) or {}
+    rules = {}
+    for group in doc.get("groups") or []:
+        for rule in group.get("rules") or []:
+            if rule.get("alert"):
+                rules[rule["alert"]] = rule
+    rule = rules.get("GrapeIssueListPrSummaryRowsHigh")
+    assert rule is not None
+    expr = str(rule.get("expr") or "")
+    assert "grape_runtime_issues_pr_summary_rows_bucket" in expr
+    assert "> 500" in expr

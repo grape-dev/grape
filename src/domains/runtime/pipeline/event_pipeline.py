@@ -6930,11 +6930,8 @@ def _stage_dispatch_2(state):
                 else:
                     _register_pr_review_dedupe_keys(state._dc, state.repo_key, state.payload, state._seq)
                     if str(state.issue_id or "").startswith("#pr_"):
-                        try:
-                            from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
-                            mark_pr_subscription_dirty(state._dc, state.repo_key, state.issue_id)
-                        except Exception:
-                            pass
+                        from src.domains.runtime.pr_subscription_summary import mark_pr_subscription_dirty
+                        mark_pr_subscription_dirty(state._dc, state.repo_key, state.issue_id)
                     _rt_db.commit()
                     state._dc.execute(
                         "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
