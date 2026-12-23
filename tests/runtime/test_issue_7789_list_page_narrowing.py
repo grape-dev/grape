@@ -47,7 +47,7 @@ def test_attachment_batch_with_numbers_queries_only_page_prefixes(monkeypatch):
 
 
 def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.domains.mgmt.user.org_db as orgdb
     import src.domains.runtime.routes.issues as ri
 
@@ -67,6 +67,7 @@ def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
     calls = {"attach": [], "events": [], "stage": [], "pr": []}
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
+    monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": len(items))
     monkeypatch.setattr(ri, "_group_events_by_issue",
@@ -108,7 +109,7 @@ def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
 
 
 def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.domains.mgmt.user.org_db as orgdb
     import src.domains.runtime.routes.issues as ri
 
@@ -118,6 +119,7 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
     pr_calls = []
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
+    monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": 1)
     monkeypatch.setattr(ri, "_repo_scene_options", lambda o, r, q="": [])
