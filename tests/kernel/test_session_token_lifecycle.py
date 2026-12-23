@@ -14,6 +14,8 @@ from src.kernel.auth_sdk import auth_token
 from src.domains.runtime.engine.service import enqueue_task, update_task_status, complete_task, cancel_task
 from src.kernel.session_manager import db, db_lock
 
+REVOKE_GRACE_SECOND_ROUNDING_TOLERANCE_S = 2
+
 
 def _seed_session_and_runtime(repo_key="gitcode:o/r", agent_type="vod"):
     with db_lock:
@@ -73,7 +75,11 @@ def _assert_revoked_with_grace(task_id, plain):
     assert row is not None
     revoked_at = int(row[0] or 0)
     assert revoked_at > 0
-    assert int(row[1]) <= revoked_at + int(auth_token.SESSION_TOKEN_REVOKE_GRACE) + 2
+    assert int(row[1]) <= (
+        revoked_at
+        + int(auth_token.SESSION_TOKEN_REVOKE_GRACE)
+        + REVOKE_GRACE_SECOND_ROUNDING_TOLERANCE_S
+    )
 
 
 def test_enqueue_issues_token_and_injects_env():
