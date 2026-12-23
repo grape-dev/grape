@@ -1043,17 +1043,17 @@ def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
     """仓库读统一守卫：关系 ∪ 组织成员 ∪ authz 绑定，影子期记录但不破坏现状。
 
     顺序：
-    1. session_token：直接放行，仓库作用域由业务层 session_repo_scope 负责；
-    2. takeover：仅放行其绑定仓库（空绑定/跨仓 fail-closed）；
-    3. api_key：只走 authz 能力，不继承 user_repos / 成员关系；
-    4. user_repos 关系命中 → 放行（shadow 下额外观察 PDP 结论）；
-    5. 所属组织成员且本组织托管仓 → 放行（同上观察）；
-    6. 关系/成员未命中：已托管才解析 scope 走 authz；未托管报 unhosted；scope 解析失败 fail-closed。
+    1. session_token / takeover：直接放行，仓库作用域由业务层
+       session_repo_scope / 读端点现有同仓校验负责（tko_ 与 session_token 同等处理，
+       auth 层不拦截）；
+    2. api_key：只走 authz 能力，不继承 user_repos / 成员关系；
+    3. user_repos 关系命中 → 放行（shadow 下额外观察 PDP 结论）；
+    4. 所属组织成员且本组织托管仓 → 放行（同上观察）；
+    5. 关系/成员未命中：已托管才解析 scope 走 authz；未托管报 unhosted；scope 解析失败 fail-closed。
     """
     from src.api import authz_pep
     from src.api.authz_context import current_capability
-    from src.api.auth_caps import (API_KEY, SESSION_TOKEN, TAKEOVER, auth_type_of,
-                                   session_can_write_repo)
+    from src.api.auth_caps import API_KEY, SESSION_TOKEN, TAKEOVER, auth_type_of
     from src.api.authz_pep_guard import resolve_repo_scope, subject_for, _unresolved_scope_error
     from src.kernel.repo_key import to_repo_key
 
@@ -1061,18 +1061,9 @@ def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
     cap = str(capability or current_capability.get() or "").strip()
     rk = to_repo_key(repo_key)
 
-    if auth == SESSION_TOKEN:
-        # 会话 token 的仓库作用域属于业务层：既有 session_repo_scope 负责
-        # 「会话仓 ∪ 场景关联仓」及历史空绑定兼容，本守卫不重复判断。
-        return
-
-    if auth == TAKEOVER:
-        if not session_can_write_repo(user, repo_key):
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "error_code": "PERMISSION_DENIED",
-                "message": "No permission to access this repository",
-            })
+    if auth in (SESSION_TOKEN, TAKEOVER):
+        # 会话/接管 token 的仓库作用域属于业务层：tk_ 由 session_repo_scope 负责
+        # 「会话仓 ∪ 场景关联仓」及历史空绑定兼容；tko_ 由读端点绑定仓校验负责。
         return
 
     if auth == API_KEY:
