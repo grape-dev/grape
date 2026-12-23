@@ -5976,12 +5976,6 @@ def _cached_list_is_current(payload) -> bool:
 
 
 def _list_cache_predicate(predicate):
-    """Attach an explicit cache-applicability predicate to a list endpoint.
-
-    Keeps ``_cached_repo_list`` generic: the route itself decides when its
-    result may be served from the short list cache (e.g. basic projection
-    needs authoritative issue status and must bypass stale cached rows).
-    """
     def deco(fn):
         fn._list_cache_predicate = predicate
         return fn

@@ -25265,6 +25265,19 @@
               "title": "Include Synthetic"
             },
             "description": "Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(full|basic)$",
+              "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。",
+              "default": "full",
+              "title": "Fields"
+            },
+            "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"
           }
         ],
         "responses": {
@@ -47835,8 +47848,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "eaa9657b78",
-  "x-generated-at": "2026-12-23T14:33:44.489033+00:00",
-  "change_reason": "sandbox admin GET endpoints accept admin console JWT via require_no_session_token_or_admin (x-token-scope user_only -> user_or_admin)",
-  "updated_at": "2026-12-23T14:34:17.697708+00:00"
+  "x-source-commit": "76ca7aeaa2",
+  "x-generated-at": "2026-12-23T14:58:08.411183+00:00",
+  "change_reason": "Issue #7789 add optional fields query parameter to issues_list; baseline catch-up includes sandbox admin JWT alignment and autopilot/scenes_with_pipeline contracts now on daily",
+  "updated_at": "2026-12-23T14:58:39.169701+00:00"
 }
