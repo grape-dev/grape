@@ -29,6 +29,7 @@ _conn: Any = None
 _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
+LEGACY_DENY_RULE_TABLE = "grape_t_auth_deny_rule"
 # <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；未配置时沿用驱动默认。
 def _connect_timeout_seconds() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
@@ -198,10 +199,10 @@ def _drop_deny_rule(conn: _Conn) -> None:
     生产 mgmt 账号没有 DROP 权限：只有旧表确实存在时才尝试删除；表不存在直接跳过，
     存在但无权限（1142）时记告警继续启动。deny 模型已下线，旧表不再使用。
     """
-    if "grape_t_auth_deny_rule" not in conn.table_names():
+    if LEGACY_DENY_RULE_TABLE not in conn.table_names():
         return
     try:
-        conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
+        conn.execute(f"DROP TABLE IF EXISTS {LEGACY_DENY_RULE_TABLE}")
         conn.commit()
     except Exception as exc:  # noqa: BLE001
         code = _mysql_errno(exc)
@@ -210,7 +211,7 @@ def _drop_deny_rule(conn: _Conn) -> None:
             MYSQL_DROP_DENIED_ERRNO,
         ):
             from src.kernel.config import log
-            log.warning("authz: skip dropping legacy grape_t_auth_deny_rule: %s", exc)
+            log.warning("authz: skip dropping legacy %s: %s", LEGACY_DENY_RULE_TABLE, exc)
             return
         raise
 

@@ -1,86 +1,96 @@
 """authz 启动清理 deny 旧表时不得依赖生产账号没有的 DROP 权限。"""
 
+import sqlite3
+
 import pytest
-
-
-@pytest.fixture()
-def auth_conn(tmp_path):
-    from src.domains.authz import db
-
-    path = tmp_path / "authz.sqlite"
-    conn = db._Conn(str(path))
-    yield conn
-    conn.close()
-
-
-def test_drop_deny_rule_skips_when_absent(auth_conn):
-    from src.domains.authz import db
-
-    auth_conn._raw.execute("CREATE TABLE grape_t_auth_meta(key TEXT PRIMARY KEY)")
-    auth_conn.commit()
-
-    db._drop_deny_rule(auth_conn)
-
-    assert "grape_t_auth_deny_rule" not in auth_conn.table_names()
-    assert auth_conn.execute(
-        "SELECT COUNT(*) AS n FROM grape_t_auth_meta").fetchone()["n"] == 0
-
-
-def test_drop_deny_rule_drops_existing_table(auth_conn):
-    from src.domains.authz import db
-
-    auth_conn._raw.execute("CREATE TABLE grape_t_auth_deny_rule(id TEXT)")
-    auth_conn.commit()
-
-    db._drop_deny_rule(auth_conn)
-
-    assert "grape_t_auth_deny_rule" not in auth_conn.table_names()
 
 
 class _FakeMysqlConn:
     dialect = "mysql"
 
-    def __init__(self, tables, error=None):
-        self._tables = tables
-        self._error = error
-        self.executed = []
-        self.commits = 0
+    def __init__(self, tables, drop_error=None):
+        self._tables = list(tables)
+        self._drop_error = drop_error
+        self.drop_attempts = 0
 
     def table_names(self):
         return list(self._tables)
 
     def execute(self, sql, params=()):
-        self.executed.append(sql)
-        if self._error is not None:
-            raise self._error
+        if sql.startswith("DROP TABLE"):
+            self.drop_attempts += 1
+            if self._drop_error is not None:
+                raise self._drop_error
+            self._tables = [t for t in self._tables if t not in sql]
         return self
 
     def commit(self):
-        self.commits += 1
+        pass
+
+    def close(self):
+        pass
 
 
-def test_mysql_drop_skipped_without_drop_permission_when_table_exists(caplog):
+def test_init_skips_absent_deny_table_and_creates_schema(tmp_path, monkeypatch):
+    from src.domains.authz import db
+
+    path = tmp_path / "authz.sqlite"
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(path))
+    db.reset()
+    try:
+        db.init()
+        names = set(db.conn().table_names())
+        assert db.LEGACY_DENY_RULE_TABLE not in names
+        assert "grape_t_auth_meta" in names
+    finally:
+        db.reset()
+
+
+def test_init_drops_existing_deny_table(tmp_path, monkeypatch):
+    from src.domains.authz import db
+
+    path = tmp_path / "authz.sqlite"
+    with sqlite3.connect(path) as raw:
+        raw.execute(f"CREATE TABLE {db.LEGACY_DENY_RULE_TABLE}(id TEXT)")
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(path))
+    db.reset()
+    try:
+        db.init()
+        names = set(db.conn().table_names())
+        assert db.LEGACY_DENY_RULE_TABLE not in names
+        assert "grape_t_auth_meta" in names
+    finally:
+        db.reset()
+
+
+def test_init_continues_when_mysql_drop_denied(monkeypatch, caplog):
     from src.domains.authz import db
 
     conn = _FakeMysqlConn(
-        ["grape_t_auth_deny_rule"],
-        error=Exception(
-            1142, "DROP command denied to user 'prod_mgmt' for table 'grape_t_auth_deny_rule'"),
+        [db.LEGACY_DENY_RULE_TABLE],
+        drop_error=Exception(
+            1142, "DROP command denied to user 'prod_mgmt' for table "
+            f"'{db.LEGACY_DENY_RULE_TABLE}'"),
     )
+    monkeypatch.setattr(db, "_Conn", lambda target=None: conn)
+    db.reset()
+    try:
+        assert db.init("mysql://fake") is conn
+        assert conn.drop_attempts == 1
+        assert db.LEGACY_DENY_RULE_TABLE in conn.table_names()
+        assert f"skip dropping legacy {db.LEGACY_DENY_RULE_TABLE}" in caplog.text
+    finally:
+        db.reset()
 
-    db._drop_deny_rule(conn)  # type: ignore[arg-type]
 
-    assert conn.executed == ["DROP TABLE IF EXISTS grape_t_auth_deny_rule"]
-    assert conn.commits == 0
-    assert "skip dropping legacy grape_t_auth_deny_rule" in caplog.text
-
-
-def test_mysql_drop_not_executed_when_table_absent():
+def test_init_skips_mysql_drop_when_table_absent(monkeypatch):
     from src.domains.authz import db
 
     conn = _FakeMysqlConn([])
-
-    db._drop_deny_rule(conn)  # type: ignore[arg-type]
-
-    assert conn.executed == []
-    assert conn.commits == 0
+    monkeypatch.setattr(db, "_Conn", lambda target=None: conn)
+    db.reset()
+    try:
+        assert db.init("mysql://fake") is conn
+        assert conn.drop_attempts == 0
+    finally:
+        db.reset()
