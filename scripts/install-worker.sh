@@ -737,16 +737,18 @@ _start_check || fail "New worker code cannot start (startup self-check failed); 
 
 # restore_upgrade_backup <起服务方式>：恢复备份的旧代码并按传入方式重启 agent。
 # systemd: restore_upgrade_backup systemd；nohup: restore_upgrade_backup nohup
+rollback_reason_label() {
+  case "${1:-start_failed}" in
+    registration_timeout) printf 'registration timed out\n' ;;
+    process_failed) printf 'process exited before registration\n' ;;
+    *) printf 'failed to start\n' ;;
+  esac
+}
+
 restore_upgrade_backup() {
   _mode="${1:-nohup}"
   _reason="${2:-start_failed}"
-  if [ "$_reason" = "registration_timeout" ]; then
-    log "!!! New agent registration timed out, rolling back to pre-upgrade code and restarting the old agent !!!"
-  elif [ "$_reason" = "process_failed" ]; then
-    log "!!! New agent process exited before registration, rolling back to pre-upgrade code and restarting the old agent !!!"
-  else
-    log "!!! New agent failed to start, rolling back to pre-upgrade code and restarting the old agent !!!"
-  fi
+  log "!!! New agent $(rollback_reason_label "$_reason"), rolling back to pre-upgrade code and restarting the old agent !!!"
   if [ ! -d "$_upgrade_backup_dir/src" ]; then
     # [全新安装语义修复 2026-11-05] 实例 52 实测：全新安装无备份（本来就没有旧代码），
     # 此时报错"worker will stay offline"是错的——worker 根本不需要回滚，探测/注册
@@ -849,7 +851,13 @@ _engine_count_probe() {
   fi
   (
     cd "$INSTALL_DIR" || exit 1
-    env -u PYTHONPATH -u PYTHONHOME timeout 20 "$VENV/bin/python" -c 'from src.domains.runtime.public import discover_backends; print(sum(1 for b in discover_backends() if b.get("installed")))' 2>/dev/null
+    env -u PYTHONPATH -u PYTHONHOME timeout 20 "$VENV/bin/python" -c '
+from src.domains.runtime.public import discover_backends
+from src.domains.runtime.agents.executor import local_discovery_bypass
+with local_discovery_bypass():
+    rows = discover_backends()
+print(sum(1 for b in rows if b.get("installed")))
+' 2>/dev/null
   )
 }
 
@@ -860,6 +868,10 @@ local_engine_count() {
     ''|*[!0-9]*) _n="$REG_WAIT_DEFAULT_ENGINES" ;;
   esac
   printf '%s\n' "$_n"
+}
+
+reg_elapsed_seconds() {
+  printf '%s\n' "$(( $(date +%s) - ${1:-0} ))"
 }
 
 compute_reg_wait_seconds() {
@@ -892,11 +904,11 @@ wait_runtime_registered() {
     if [ $((_i % 10)) -eq 0 ]; then
       log "waiting for worker registration... ($((_i * 3))s elapsed)"
     fi
-    if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
-      return 2
-    fi
     if tail -n "+${_from}" "$_f" 2>/dev/null | grep -q "$_mark"; then
       return 0
+    fi
+    if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+      return 2
     fi
     if tail -n "+${_from}" "$_f" 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
       return 3
@@ -1826,13 +1838,17 @@ EOF
        && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -q "$REGISTER_LOG"; then
       _reg_ok=1; break
     fi
+    if [ -n "${_since_ts:-}" ] \
+       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+      _reg_early_fail="start_failed"; break
+    fi
     if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
       _reg_miss=0
     else
       _reg_miss=$((_reg_miss + 1))
       _unit_state_now="$(systemctl show $SERVICE_NAME --property=ActiveState --value 2>/dev/null || true)"
       _unit_sub_now="$(systemctl show $SERVICE_NAME --property=SubState --value 2>/dev/null || true)"
-      if [ "$_unit_sub_now" = "auto-restart" ] || [ "$_unit_state_now" = "failed" ] || [ "$_reg_miss" -ge 2 ]; then
+      if [ "$_unit_sub_now" = "auto-restart" ] || [ "$_unit_state_now" = "failed" ] || [ "$_reg_miss" -ge 3 ]; then
         _reg_early_fail="process_failed"; break
       fi
     fi
@@ -1841,17 +1857,17 @@ EOF
   if [ -n "$_reg_ok" ]; then
     _main_pid="$(systemctl show "$SERVICE_NAME" --property=MainPID --value 2>/dev/null || true)"
     registry_register "${_main_pid:-}"
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
     log "Started via systemd and registered ($SERVICE_NAME, pid ${_main_pid:-unknown}, elapsed ${_reg_elapsed}s, window ${_reg_wait_seconds}s)"
   elif [ -n "$_reg_early_fail" ]; then
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
-    if restore_upgrade_backup systemd process_failed; then
-      log "New agent process exited before registration after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    if restore_upgrade_backup systemd "$_reg_early_fail"; then
+      log "New agent $(rollback_reason_label "$_reg_early_fail") after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
     else
-      log "New agent process exited before registration after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
+      log "New agent $(rollback_reason_label "$_reg_early_fail") after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
     fi
   else
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
     # 回滚前把三查各自的原始判定落下来：只有一行 timed out 时无法判断是哪一查失效。
     _ev_since=""
     if [ -n "${_start_ts:-}" ]; then
@@ -1966,9 +1982,9 @@ EOF
   # worker 未启动，用户只能手动 setsid 起）。必须 || true 吃掉无匹配的退出码。
   _pids_before="$(pgrep -f "${_pat}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null | tr '\n' ' ' || true)"
   _pids_before=" $_pids_before"
-  _log_start="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
   # 限域停止本实例（Issue #3418）：不再用裸模块名 pkill，避免误杀异构 worker
   stop_own_worker
+  _log_start="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
   # 脱离终端启动：显式 bash + setsid --fork，并校验新进程已脱离本安装脚本的会话
   # （容器 `curl | bash` 场景下这是"日志正常但进程已死"的唯一防线，见函数注释）
   _detach_rc=0
@@ -1998,10 +2014,11 @@ EOF
   _reg_timeout_loops="$((_reg_wait_seconds / 3))"
   # [进度输出 2026-11-05] 静默轮询最长 240s，用户观感=卡住（实例 52 用户实测反馈）。
   # 每 30s 打一行进度点。判据只认水位之后新写入的行（历史注册行不算）。
-  wait_runtime_registered "$INSTALL_DIR/data/worker.log" "$((_log_start + 1))" "$REGISTER_LOG" "$_reg_timeout_loops" "$_alive"; _reg_wait_rc=$?
+  _reg_wait_rc=0
+  wait_runtime_registered "$INSTALL_DIR/data/worker.log" "$((_log_start + 1))" "$REGISTER_LOG" "$_reg_timeout_loops" "$_alive" || _reg_wait_rc=$?
   if [ "$_reg_wait_rc" = "0" ]; then
     registry_register "$_alive"
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
     log "Started in background and registered (pid $_alive, unit $SERVICE_NAME, elapsed ${_reg_elapsed}s, window ${_reg_wait_seconds}s), log: $INSTALL_DIR/data/worker.log"
     _dp="$(tr -d '[:space:]' < "$INSTALL_DIR/data/worker.pid" 2>/dev/null || true)"
     if [ -n "$_dp" ] && ! kill -0 "$_dp" 2>/dev/null; then
@@ -2011,18 +2028,22 @@ EOF
       log "         Manual fix: setsid bash $START_SCRIPT > $INSTALL_DIR/data/daemon.log 2>&1 &"
     fi
   elif [ "$_reg_wait_rc" = "1" ]; then
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
     if restore_upgrade_backup nohup registration_timeout; then
       log "New agent process alive but not registered after ${_reg_wait_seconds}s (elapsed ${_reg_elapsed}s) -- rolled back (new version may not reach the master, e.g. a 502 window upgrade)"
     else
       log "New agent registration timed out after ${_reg_wait_seconds}s and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
     fi
   else
-    _reg_elapsed=$(( $(date +%s) - _reg_t0 ))
-    if restore_upgrade_backup nohup process_failed; then
-      log "New agent process failed before registration (rc=${_reg_wait_rc}) after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
+    _reg_reason="start_failed"
+    if [ "$_reg_wait_rc" = "2" ]; then
+      _reg_reason="process_failed"
+    fi
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    if restore_upgrade_backup nohup "$_reg_reason"; then
+      log "New agent $(rollback_reason_label "$_reg_reason") (rc=${_reg_wait_rc}) after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
     else
-      log "New agent process failed before registration (rc=${_reg_wait_rc}) after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
+      log "New agent $(rollback_reason_label "$_reg_reason") (rc=${_reg_wait_rc}) after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
     fi
   fi
 fi
