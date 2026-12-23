@@ -124,6 +124,17 @@ def test_patrol_keeps_risky_pr_workspaces(git_src, tmp_path):
     os.remove(os.path.join(unmarked, repogit.WORKSPACE_MARKER))
     _old(unmarked)
 
+    # 老标记缺失 pr_number 字段：无法确认 PR 归属 → 保守保留，不误删
+    legacy = _wt("83")
+    with open(os.path.join(legacy, repogit.WORKSPACE_MARKER),
+              encoding="utf-8") as f:
+        _legacy_marker = json.load(f)
+    _legacy_marker.pop("pr_number", None)
+    with open(os.path.join(legacy, repogit.WORKSPACE_MARKER), "w",
+              encoding="utf-8") as f:
+        json.dump(_legacy_marker, f)
+    _old(legacy)
+
     manual = os.path.join(os.path.dirname(unmarked), "..", "pr-77", "coding")
     manual = os.path.abspath(manual)
     os.makedirs(manual, exist_ok=True)
@@ -138,6 +149,7 @@ def test_patrol_keeps_risky_pr_workspaces(git_src, tmp_path):
     assert os.path.isdir(unique), "有独有提交的 PR 工位必须保留"
     assert os.path.isdir(leased), "租约有效的 PR 工位必须保留"
     assert os.path.isdir(unmarked), "无归属标记的旧 worktree 不得误删"
+    assert os.path.isdir(legacy), "老标记缺失 pr_number 字段的工位须保守保留"
     assert os.path.isdir(manual), "无标记手工目录不得误删"
     with open(os.path.join(manual, "work.txt"), encoding="utf-8") as f:
         assert f.read() == "manual directory\n"
@@ -169,3 +181,33 @@ def test_patrol_keeps_pr_with_unconfirmable_ownership_or_state(git_src):
 
     assert os.path.isdir(owner_mismatch), "归属标记不符的工位不得回收"
     assert os.path.isdir(broken_state), "git 状态不可确认的工位不得回收"
+
+
+def test_patrol_marker_and_disposal_carry_pr_dimension(git_src, monkeypatch):
+    """标记写 pr_number；处置留痕的 payload 与幂等键都带 PR 维度。"""
+    captured = []
+    monkeypatch.setattr(
+        "src.domains.runtime.engine.stall_observe.record_disposal_timeline",
+        lambda **kw: captured.append(kw) or 0)
+
+    wt = _wt("81")
+    with open(os.path.join(wt, repogit.WORKSPACE_MARKER), encoding="utf-8") as f:
+        marker = json.load(f)
+    assert marker["pr_number"] == "81", "归属标记必须写入 PR 维度"
+    wt_issue = _wt("")
+    with open(os.path.join(wt_issue, repogit.WORKSPACE_MARKER),
+              encoding="utf-8") as f:
+        assert json.load(f)["pr_number"] == ""
+
+    for path in (wt, wt_issue):
+        _old(path)
+    stats = repogit.patrol_workspaces(active_dirs=[], ttl_hours=1)
+
+    assert stats["removed"] >= 2
+    assert not os.path.isdir(wt) and not os.path.isdir(wt_issue)
+    keys = [c.get("idempotency_key") or "" for c in captured]
+    assert any(":pr-81:" in k for k in keys), keys
+    payloads = [c.get("extra") or {} for c in captured]
+    assert any(p.get("pr_number") == "81" for p in payloads), payloads
+    # issue 级工位（无 PR）不写 pr 维度键段
+    assert any(":pr-" not in k and "workspace_reclaim" in k for k in keys), keys
