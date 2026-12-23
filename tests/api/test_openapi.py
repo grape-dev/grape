@@ -812,6 +812,13 @@ def test_x_token_scope_consistency():
                          "/api/feedback/mine": "get", "/api/feedback/{fid}": "delete"}
     for path, method in user_only_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
+    # A14：API Key 管理端点允许 JWT + API Key、拒绝 session token → user_only
+    for path, method in (
+        ("/api/settings/api-keys", "get"),
+        ("/api/settings/api-keys", "post"),
+        ("/api/settings/api-keys/{key_id}", "delete"),
+    ):
+        assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
 
     # Issue #3855：PATCH 技能元信息允许管理台 JWT（仅官方改名），
     # 普通 session token 仍拒绝 → 独立标 user_or_admin，不再误标 user_only。

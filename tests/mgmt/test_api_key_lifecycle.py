@@ -256,6 +256,34 @@ def test_revoke_other_users_key_returns_404():
 
 # ==================== /api/auth/profile with grape_ token ====================
 
+def test_api_key_can_manage_api_keys():
+    """A14 回归：API Key 管理端点保持 JWT + API Key（拒绝 session），API Key 可列/建/删。"""
+    user = _make_user()
+    bootstrap_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
+
+    create_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "created-via-api-key", "valid_until": _VALID_UNTIL},
+        headers=api_headers,
+    )
+    assert create_resp.status_code == 200
+    created_id = create_resp.json()["id"]
+
+    list_resp = client.get("/api/settings/api-keys", headers=api_headers)
+    assert list_resp.status_code == 200
+    names = {k["name"] for k in list_resp.json()["keys"]}
+    assert {"bootstrap-actor", "created-via-api-key"} <= names
+
+    revoke_resp = client.delete(f"/api/settings/api-keys/{created_id}", headers=api_headers)
+    assert revoke_resp.status_code == 200
+
+
 def test_profile_with_api_key():
     """grape_ API Key 访问 /api/auth/profile 返回用户信息。"""
     user = _make_user()

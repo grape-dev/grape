@@ -11517,7 +11517,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
@@ -11567,7 +11567,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/api-keys/{key_id}": {
@@ -11620,7 +11620,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/notifications": {
@@ -46964,6 +46964,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6935bd9fa4",
-  "x-generated-at": "2026-12-23T01:54:43.892483+00:00"
+  "x-source-commit": "83bf9fe944",
+  "x-generated-at": "2026-12-23T03:21:24.857890+00:00"
 }

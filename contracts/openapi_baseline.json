@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync origin/dev #7748 runtime module ownership with authz public endpoints",
-  "source_commit": "6935bd9fa4"
+  "change_reason": "A14: API Key 管理端点恢复 JWT+API Key（require_no_session_token），契约 x-token-scope 由 dual 修正为 user_only",
+  "source_commit": "83bf9fe944"
 }
