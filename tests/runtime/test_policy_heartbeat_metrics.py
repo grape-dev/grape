@@ -40,7 +40,15 @@ def rt_db(monkeypatch):
         proc_orphan_escalated_total INT DEFAULT 0,
         proc_orphan_failed_total INT DEFAULT 0,
         vcs_legacy_auth_failures_401 INT DEFAULT 0,
-        vcs_legacy_auth_failures_403 INT DEFAULT 0
+        vcs_legacy_auth_failures_403 INT DEFAULT 0,
+        opencode_state_db_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_wal_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_total_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_growth_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_counts TEXT DEFAULT '',
+        opencode_state_db_bytes_freed_total DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_failed_total INT DEFAULT 0,
+        probe_failure_reason_counts TEXT DEFAULT ''
     );
     CREATE TABLE grape_t_node_metrics (
         credential_id INTEGER NOT NULL,
