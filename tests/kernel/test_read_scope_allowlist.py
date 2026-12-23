@@ -41,8 +41,6 @@ FROZEN: dict[str, str] = {
     "settings_provider_configs": "/api/settings/sandbox-provider-configs",
     "settings_sandbox_providers": "/api/settings/sandbox-providers",
     # ---- 平台资产台账（第二批评估：SRE 只读需求） ----
-    "runtime_event_bus": "/api/runtime/admin/event-bus",
-    "runtime_machine_health": "/api/runtime/admin/machine-health",
     "runtime_sandbox_engines": "/api/runtime/admin/sandbox/engines",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",
     "runtime_credential_tasks": "/api/runtime/credentials/{cid}/tasks",
@@ -97,10 +95,14 @@ FROZEN: dict[str, str] = {
     "repos_check_name": "/api/repos/check-name",
     "repos_create_targets": "/api/repos/create-targets",
     "repos_deploy_url": "/api/repos/deploy-url/{owner}/{repo_name}",
+    "repos_host_failure": "/api/repos/{owner}/{repo}/host-failure",
+    "repos_issue_closed_autoclose_get": "/api/repos/{owner}/{repo}/issue-closed-autoclose",
+    "repos_sre_merge_exempt_get": "/api/repos/{owner}/{repo}/sre-merge-exempt",
     "repos_migrate_orgs": "/api/repos/migrate-orgs",
     "repos_scene_recommend_config_get": "/api/repos/{owner}/{repo}/scene-recommend-config",
     # ---- 账户/身份（改密、绑定、资料） ----
     "auth_beta_eligibility": "/api/auth/beta-eligibility",
+    "auth_beta_apply_verified_identities": "/api/auth/beta-apply/verified-identities",
     "get_identities_api_auth_identities_get": "/api/auth/identities",
     "grape_auth_me": "/api/auth/me",
     "auth_platform_links": "/api/auth/platform-links",
@@ -127,7 +129,6 @@ FROZEN: dict[str, str] = {
     "task_logs_stream": "/api/task-logs/{task_id}/stream",
     # ---- 接管会话（人在回路） ----
     "takeover_list": "/api/takeover/sessions",
-    "takeover_get": "/api/takeover/sessions/{session_id}",
     # ---- 个人反馈数据 ----
     "feedback_context": "/api/feedback/context/{event_seq}",
     "feedback_mine": "/api/feedback/mine",

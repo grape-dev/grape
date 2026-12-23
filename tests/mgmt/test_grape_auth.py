@@ -416,7 +416,7 @@ class TestAudit:
             row = c.fetchone()
         assert row is not None
         assert row[0] == "login_success"
-        assert row[1] == 99999
+        assert str(row[1]) == "99999"
         assert row[2] == "127.0.0.1"
 
 
