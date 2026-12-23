@@ -916,12 +916,6 @@
                   <h3 class="wb-loop-title" :title="s.display_name || s.name">
                     {{ s.display_name || s.name }}
                   </h3>
-                  <span
-                    v-if="s.created_by"
-                    class="wb-loop-owner"
-                    :title="t('scene_owner_title', { owner: s.created_by })"
-                    ><i>@</i>{{ s.created_by }}</span
-                  >
                 </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"
@@ -944,22 +938,17 @@
               <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
               <div class="wb-loop-ring" v-html="loopRingHtml(s)"></div>
               <div class="wb-loop-foot">
-                <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge wb-loop-pr"
-                  >已开启 PR 订阅</span
+                <div
+                  v-if="s.created_by && loopStat(s)"
+                  class="wb-loop-stat"
+                  :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
                 >
-                <span
-                  class="scn-branch-tag"
-                  :title="t('scene_branch_running', { branch: s.work_branch || 'main' })"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="6.5" cy="5" r="2.3" />
-                    <circle cx="6.5" cy="19" r="2.3" />
-                    <circle cx="17.5" cy="8.5" r="2.3" />
-                    <path d="M6.5 7.3v9.4" />
-                    <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
-                  </svg>
-                  <span class="br">{{ s.work_branch || 'main' }}</span>
-                </span>
+                  <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
+                  <span class="vsep"></span>
+                  <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
+                    >{{ loopStat(s).rate }}<i>%</i></b
+                  >
+                </div>
                 <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                   sceneUserSkillBadge(s)
                 }}</span>
@@ -971,17 +960,12 @@
                   :style="chainTagStyle(n)"
                   >{{ chainTagLabel(n) }}</span
                 >
-                <div
-                  v-if="loopStat(s)"
-                  class="wb-loop-stat"
-                  :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
+                
+                <span
+                  class="wb-loop-owner"
+                  :title="t('scene_owner_title', { owner: s.created_by || 'system' })"
+                  >{{ s.created_by || 'system' }}</span
                 >
-                  <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
-                  <span class="vsep"></span>
-                  <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
-                    >{{ loopStat(s).rate }}<i>%</i></b
-                  >
-                </div>
               </div>
             </div>
           </div>
@@ -1007,12 +991,6 @@
                 <div class="lp-main">
                   <div class="lp-tit">
                     <b :title="s.display_name || s.name">{{ s.display_name || s.name }}</b>
-                    <span
-                      v-if="s.created_by"
-                      class="lp-owner"
-                      :title="t('scene_owner_title', { owner: s.created_by })"
-                      ><i>@</i>{{ s.created_by }}</span
-                    >
                     <button
                       class="lp-pin"
                       :class="{ on: s.is_pinned }"
@@ -1042,17 +1020,20 @@
                       >已开启 PR 订阅</span
                     >
                   </div>
-                  <p class="lp-desc" :title="s.description">{{ s.description || '—' }}</p>
+                  <p v-if="s.description" class="lp-desc" :title="s.description">{{ s.description }}</p>
                 </div>
               </div>
-              <div v-if="sceneChain(s).length" class="lp-flow">
-                <template v-for="(n, ni) in sceneChain(s)" :key="ni">
-                  <span v-if="ni" class="arr">→</span>
-                  <span class="node">{{ chainTagLabel(n) }}</span>
+              <div class="lp-flow">
+                <template v-if="sceneChain(s).length">
+                  <template v-for="(n, ni) in sceneChain(s)" :key="ni">
+                    <span v-if="ni" class="arr">→</span>
+                    <span class="node">{{ chainTagLabel(n) }}</span>
+                  </template>
                 </template>
+                <span v-else class="lp-empty">—</span>
               </div>
               <span
-                v-if="loopStat(s)"
+                v-if="s.created_by && loopStat(s)"
                 class="lp-stat"
                 :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
               >
@@ -1062,6 +1043,7 @@
                   >{{ loopStat(s).rate }}<i>%</i></b
                 >
               </span>
+              <span v-else class="lp-stat lp-empty">—</span>
               <span
                 class="lp-branch"
                 :title="t('scene_branch_running', { branch: s.work_branch || 'main' })"
@@ -1075,6 +1057,11 @@
                 </svg>
                 <span class="br">{{ s.work_branch || 'main' }}</span>
               </span>
+              <span
+                class="lp-owner"
+                :title="t('scene_owner_title', { owner: s.created_by || 'system' })"
+                >{{ s.created_by || 'system' }}</span
+              >
             </div>
           </div>
           <!-- 场景分页：卡片 / 表格共用同一服务端分页口径 -->
@@ -2806,7 +2793,7 @@ function t(key, vars) {
     scene_view_table: '表格',
     loop_kind_rd_name: '研发',
     loop_kind_rd_tag: 'LOOP',
-    scene_owner_title: 'LOOP 所有者：@{owner}',
+    scene_owner_title: 'LOOP 所有者：{owner}',
     scene_branch_running: '当前在跑分支：{branch}',
     copy_scene: '复制 Loop',
     confirm_copy_scene: '复制 Loop',
