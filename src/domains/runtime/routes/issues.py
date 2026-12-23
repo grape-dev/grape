@@ -1138,7 +1138,7 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
             "conclusion": str(_iv_obj.get("conclusion") or _iv_obj.get("summary") or ""),
             "evidence": str(_iv_obj.get("evidence") or _iv_obj.get("references") or ""),
         }
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     _scene_name_cache = {}
     def _get_scene_name(sid):
         if not sid:
@@ -1147,7 +1147,7 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
             cfg = get_pipeline_config(sid, repo_key=repo_keys[0] if repo_keys else "")
             _scene_name_cache[sid] = (cfg or {}).get("display_name") or (cfg or {}).get("name", sid)
         return _scene_name_cache[sid]
-    from src.api.pipeline_status import derive_review_status as _derive_review_status
+    from src.domains.runtime.pipeline_status import derive_review_status as _derive_review_status
     _review_map = _pr_card_review_map(_review_rows)
     from src.domains.runtime.issues_center import _nicknames_by_usernames
     _actors = [str((m.get("latest") or {}).get("actor") or "") for _, m in metas]

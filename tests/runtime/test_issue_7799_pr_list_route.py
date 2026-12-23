@@ -12,7 +12,6 @@ import threading
 
 import pytest
 
-import src.api.issues_center as ic
 import src.domains.runtime.event_status as es
 import src.domains.runtime.issues_center as issues_center
 import src.domains.runtime.routes.issues as ri
@@ -128,12 +127,13 @@ def route_env(monkeypatch):
     monkeypatch.setattr(ri, "_rt_db", _Proxy(conn))
     monkeypatch.setattr(ri, "runtime_read", _fake_read)
     monkeypatch.setattr(ri, "_repo_keys_of", lambda owner, repo: list(REPO_KEYS))
+    monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks: {})
     monkeypatch.setattr(ri, "_repo_scene_options", lambda owner, repo, q="": [])
     monkeypatch.setattr(ri, "_count_issues", _fake_count)
-    monkeypatch.setattr(ic, "_query_tasks", _fake_query)
+    monkeypatch.setattr(issues_center, "_query_tasks", _fake_query)
     monkeypatch.setattr(es, "latest_task_status_map", lambda c, seqs: {})
     monkeypatch.setattr(issues_center, "_nicknames_by_usernames", lambda actors: {})
     monkeypatch.setattr(cascade_mod, "fetch_display_meta", lambda c, seqs, results: {})
