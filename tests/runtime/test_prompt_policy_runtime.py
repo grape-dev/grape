@@ -260,7 +260,7 @@ def test_policy_manager_emits_structured_decision_log_for_loki(caplog):
 
 
 def test_general_chat_event_context_is_untrusted(monkeypatch):
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     from src.kernel.prompt_builder import build_general_chat_prompt
 
     monkeypatch.setattr(
@@ -317,7 +317,7 @@ def test_corpus_false_positive_phrases_are_allowed_by_detector():
 
 def test_policy_blocked_result_is_not_qa_infra_termination():
     """A deterministic policy rejection must not be read as a signal/infra death."""
-    from src.api.qa_gate import detect_qa_infra_termination, evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import detect_qa_infra_termination, evaluate_qa_conclusion
 
     text = "POLICY_BLOCKED: prompt injection detected: role-tag"
     # Legacy shape (exit_code=-1) must still win for the explicit marker.
@@ -340,7 +340,7 @@ def test_policy_blocked_result_is_not_qa_infra_termination():
 
 def test_command_blocked_is_distinct_marker_and_policy_terminal():
     from src.kernel.prompt_untrusted import is_policy_blocked
-    from src.api.qa_gate import evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     text = "COMMAND_BLOCKED: dangerous command: rm -rf /"
     assert is_policy_blocked(text)
@@ -402,7 +402,8 @@ def test_coding_dispatch_guard_blocks_on_policy_blocked_verdict(monkeypatch):
 
 def test_pre_merge_gate_blocks_policy_blocked_without_qa_fail_annotation(monkeypatch):
     from fastapi import HTTPException
-    from src.api import git_repo_api, qa_gate
+    from src.domains.runtime import qa_gate
+    from src.api import git_repo_api
     import src.api.merge_gate as merge_gate
 
     monkeypatch.setattr(
@@ -441,7 +442,7 @@ def test_pre_merge_gate_blocks_policy_blocked_without_qa_fail_annotation(monkeyp
 
 
 def test_collect_qa_gate_blockers_queries_each_issue_once(monkeypatch):
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
 
     calls = []
     responses = {

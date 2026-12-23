@@ -118,7 +118,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
@@ -135,7 +135,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import failure_info_from_exception
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
@@ -386,7 +386,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
     reason.setdefault("at", datetime.utcnow().isoformat())
     conclusion = ""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         conclusion = ((parse_agent_output_json(str(result_text or "")) or {})
                       .get("conclusion") or "")
     except Exception:
@@ -499,7 +499,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     )
     from src.domains.runtime.engine.executor import stream_devops_agent
     from src.kernel.prompt_builder import build_devops_agent_prompt
-    from src.api.event_store import (
+    from src.domains.runtime.event_store import (
         update_event_config, update_event_status, update_event_complete, evaluate_agent_output, _extract_tool_command,
         append_skipped_event,
     )
@@ -1393,7 +1393,7 @@ if (_delivery_ctx or _pr_num) else "",
                             _rec_scene = ""
                             # 优先解析 JSON
                             try:
-                                from src.api.event_store import parse_agent_output_json
+                                from src.domains.runtime.event_store import parse_agent_output_json
                                 _scene_out = parse_agent_output_json(final_text) or {}
                                 _rec_scene = _scene_out.get("scene_id", "") or ""
                             except Exception:
@@ -1413,7 +1413,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
                                 log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
                                 # 重派 VOD（用匹配场景的 vod 技能）
-                                from src.api.pipeline_config import get_first_node, get_pipeline_config
+                                from src.domains.mgmt.pipeline_config import get_first_node, get_pipeline_config
                                 _vod_node = get_first_node(_rec_scene, repo_key=repo_key)
                                 if not _vod_node:
                                     _pcfg = get_pipeline_config(_rec_scene, repo_key=repo_key)
@@ -1572,7 +1572,7 @@ if (_delivery_ctx or _pr_num) else "",
         # 正向非零退出先按完成证据判定，命中则与退出码平权收敛 completed。
         # 负数退出是信号终止，归 termination_redispatch 专链，不在此覆盖。
         if exit_code > 0:
-            from src.api.event_store import parse_agent_output_json as _parse_ce
+            from src.domains.runtime.event_store import parse_agent_output_json as _parse_ce
             from src.domains.runtime.engine.completion_evidence import (
                 evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
             from src.domains.runtime.engine.service import (
@@ -1973,7 +1973,7 @@ if (_delivery_ctx or _pr_num) else "",
         if _asb_reason:
             _concl = ""
             try:
-                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                from src.domains.runtime.event_store import parse_agent_output_json as _parse_asb_out
                 _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
                           or "")
             except Exception:
@@ -2057,7 +2057,7 @@ if (_delivery_ctx or _pr_num) else "",
     #   同口径，恢复 a2a_dispatch / events(redispatch) / webhook 三入口的人工闸。）
     if new_status == "completed" and issue_id and agent_type:
         try:
-            from src.api.issues_center import finalize_issue_to_pending_review
+            from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
             if _fin not in ("noop:not_last_node", "noop:not_issue", "noop:terminal"):
                 log.info(f"Exec agent: last-node finalize result={_fin} issue={issue_id}")

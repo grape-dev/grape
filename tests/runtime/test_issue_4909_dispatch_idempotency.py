@@ -227,7 +227,7 @@ class TestViewConsistency:
     """S4：detail / events / 台账时间戳与附件计数同口径。"""
 
     def test_events_timestamps_normalized(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         import src.domains.runtime.routes.issues as ri
         repo = "gitcode:owner/repo4909v"
         with db_lock:
@@ -253,7 +253,7 @@ class TestViewConsistency:
 
     def test_detail_attachments_count_matches_batch(self, monkeypatch):
         import src.domains.runtime.routes.issues as ri
-        import src.api.pipeline_status as ps
+        import src.domains.runtime.pipeline_status as ps
         repo = "gitcode:own/repo4909a"
         atts = [{"filename": "a.png", "url": "u", "size": 1, "is_image": True},
                 {"filename": "b.md", "url": "u2", "size": 2, "is_image": False}]

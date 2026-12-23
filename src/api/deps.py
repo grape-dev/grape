@@ -367,7 +367,7 @@ def require_admin(request: Request = None, authorization: str = Header(None)) ->
     username = _astate.get("username") or username
     # Issue #4224：受限作用域闸门——放在版本校验之后（失效版本先 401，不暴露作用域语义）。
     # claim 缺省 = 全权（旧 token / 已改密环境零回归）；受限态仅豁免名单内路由。
-    from src.api.jwt_utils import is_restricted_admin_scope
+    from src.kernel.auth_sdk.jwt_utils import is_restricted_admin_scope
     scope = payload.get("scope", "")
     if is_restricted_admin_scope(scope) and not _admin_scope_exempt(request):
         raise _pwd_change_required_403()
@@ -514,7 +514,7 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
     if authorization and authorization.startswith("Bearer "):
         token = authorization.replace("Bearer ", "").strip()
         try:
-            from src.api.jwt_utils import verify_access_token
+            from src.kernel.auth_sdk.jwt_utils import verify_access_token
             payload = verify_access_token(token)
         except Exception:
             payload = None
@@ -530,7 +530,7 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
                 # 否则「/api/admin/* 被 403」只挡住了一条身份链，settings/runtimes 等
                 # require_*_or_admin 写端点仍会把同一 token 按平台管理员放行。
                 # 与 require_admin 共用同一判据与 403 文案，两条链同口径。
-                from src.api.jwt_utils import is_restricted_admin_scope
+                from src.kernel.auth_sdk.jwt_utils import is_restricted_admin_scope
                 if (is_restricted_admin_scope(payload.get("scope", ""))
                         and not _admin_scope_exempt(request)):
                     raise _pwd_change_required_403()

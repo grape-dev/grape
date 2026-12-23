@@ -78,7 +78,7 @@ def _finalize_with_notify_spy(calls, issue_number=_NUM):
     def _spy(repo_key, issue_number, review_points="", references=""):
         calls.append((repo_key, issue_number, review_points, references))
 
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
             patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
         return _ic_core.finalize_issue_to_pending_review(_REPO, f"#{issue_number}", "sre", source="test")
 
@@ -133,7 +133,7 @@ def test_finalize_schedules_notify_for_string_ident():
         coro.close()
 
     import src.domains.runtime.issues_center as _ic_core
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
             patch.object(_ic_core, "_resolve_issue_notify_targets", _targets), \
             patch.object(_ic_core, "_fire_notify_coro", _fire):
         _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_IDENT}", "sre", source="test")
@@ -185,8 +185,8 @@ def test_qa_gate_blocked_schedules_notify_once():
         calls.append((repo_key, issue_number, review_points, references))
 
     import src.domains.runtime.issues_center as _ic_core
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
-            patch("src.api.qa_gate.gate_or_annotate",
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.domains.runtime.qa_gate.gate_or_annotate",
                   return_value={"blocked": True, "event_seq": 1}), \
             patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
         first = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
@@ -209,8 +209,8 @@ def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
         calls.append((repo_key, issue_number, review_points, references))
 
     import src.domains.runtime.issues_center as _ic_core
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
-            patch("src.api.qa_gate.gate_or_annotate",
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.domains.runtime.qa_gate.gate_or_annotate",
                   return_value={"blocked": True, "event_seq": 1}), \
             patch("src.api.session_store.set_issue_stage",
                   side_effect=RuntimeError("setter down")), \
@@ -278,8 +278,8 @@ def test_claim_failure_notifies_but_reports_stage_error():
     def _spy(repo_key, issue_number, review_points="", references=""):
         calls.append((repo_key, issue_number, review_points, references))
 
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
-            patch("src.api.qa_gate.gate_or_annotate",
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.domains.runtime.qa_gate.gate_or_annotate",
                   return_value={"blocked": True, "event_seq": 1}), \
             patch.object(_ic_core, "_rt_db", _PoisonClaim(_ic_core._rt_db)), \
             patch("src.api.session_store.set_issue_stage",

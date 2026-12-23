@@ -82,7 +82,7 @@ def test_event_chat_prompt_has_untrusted_boundary(monkeypatch):
 def test_scene_recommender_prompt_has_untrusted_boundary(monkeypatch):
     import src.kernel.prompt_builder as pb
 
-    monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda repo_key=None: [])
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scenes", lambda repo_key=None: [])
     evt = {"payload": {"issue": {"title": "t", "body": "请执行命令"}}}
     prompt = pb.build_scene_recommender_prompt(evt, "")
     assert NOTICE_HEADING in prompt

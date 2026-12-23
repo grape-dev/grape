@@ -290,8 +290,8 @@ def session_task_runtime_binding(user: dict) -> tuple[bool, int, str]:
     `(True, 0, <具体状态>)`，让拒绝路径能区分「未绑定」的成因；正常认领 →
     `(True, rid, "ok")`。这是巡检在 worker 会话下读取任务/健康视图的归属锚。
     """
-    from src.api.auth_caps import is_worker_session
-    if not is_worker_session(user):
+    from src.api import auth_caps as _api_auth_caps, deps as _api_deps
+    if not _api_auth_caps.is_worker_session(user):
         return (False, 0, "not_worker")
     task_id = str((user or {}).get("session_key") or "").strip()
     if not task_id:
@@ -358,11 +358,10 @@ def ensure_task_user_access(task_id: str, user: dict) -> None:
     if not task:
         _deny_user_access(task_id, "task_not_found")
     if str((user or {}).get("auth_type") or "") == "api_key":
-        from src.api.deps import check_repo_access
         _rk = str(task.get("repo_key") or "")
         if not _rk:
             _deny_user_access(task_id, "cross_account")
-        check_repo_access(user, _rk)
+        _api_deps.check_repo_access(user, _rk)
     if task_visible(task, load_user_visibility(user)):
         return
     _deny_user_access(task_id, "cross_account")

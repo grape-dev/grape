@@ -142,7 +142,7 @@ def test_stage_guard_normal_and_short_circuit(monkeypatch):
     assert tag is ep._PIPELINE_GO and isinstance(state, ep.PipelineState)
 
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo, agent: False)
-    monkeypatch.setattr("src.api.event_store.append_skipped_event",
+    monkeypatch.setattr("src.domains.runtime.event_store.append_skipped_event",
                         lambda *a, **kw: None)
     state = ep.PipelineState(raw_body=b"{}", headers={},
                              repo_key="gitcode:owner/i7268", agent_type="coding",

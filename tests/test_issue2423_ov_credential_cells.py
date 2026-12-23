@@ -20,7 +20,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 from src.api.main import app
 from src.kernel.session_manager import db, db_lock
 from src.domains.mgmt.auth import grape_account_db
-from src.api.jwt_utils import create_access_token
+from src.kernel.auth_sdk.jwt_utils import create_access_token
 
 client = TestClient(app)
 

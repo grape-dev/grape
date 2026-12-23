@@ -401,7 +401,7 @@ def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
             repo_key, _pr, issue_number=issue_number)
         if not evt:
             return {}
-        from src.api.qa_gate import evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
         payload = evt.get("payload") or {}
         result = evt.get("result") or ""
@@ -525,7 +525,7 @@ def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
     旧 pass 阻断。Issue #6939 把「新 pass + 未闭环 Required」归一为 pass_with_mustfix，
     故必须同 fail 一样视为覆盖旧 pass，否则旧 pass 仍按 head 对齐阻断修复派发。
     """
-    from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
     from src.domains.runtime.event_store import find_qa_events_after_seq_by_pr
 
     events = find_qa_events_after_seq_by_pr(

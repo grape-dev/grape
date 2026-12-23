@@ -13,7 +13,7 @@ from pathlib import Path
 from src.kernel.config import log
 from src.kernel.db_health import is_sqlite_conn, wrap_with_health_tracking
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
 # 只在调用点解析（_accounts.x / _engines.x / _tokens.x），不在模块级取符号。
 from src.kernel.ports import _base as _ports_base

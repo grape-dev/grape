@@ -223,7 +223,7 @@ def test_explicit_pr_missing_base_labels_borrowing_open_pr():
 
 
 def test_snapshot_mismatch_keeps_reason_code_out_of_aligned_path(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     import src.domains.runtime.engine.repogit as repogit
 
     monkeypatch.setattr(
@@ -245,7 +245,7 @@ def test_snapshot_mismatch_keeps_reason_code_out_of_aligned_path(monkeypatch):
 
 
 def test_branch_tip_redispatch_clears_stale_source_pr(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     import src.domains.runtime.engine.repogit as repogit
 
     monkeypatch.setattr(
@@ -290,7 +290,7 @@ class _Scope:
 
 
 def _patch_endpoint(monkeypatch):
-    from src.api import event_store
+    from src.domains.runtime import event_store
     from src.domains.runtime.routes import webhook
 
     monkeypatch.setattr(webhook, "_resolve_a2a_repo_scope", lambda repository: _Scope())
@@ -336,7 +336,7 @@ def test_endpoint_surfaces_vcs_error_from_open_pr_precheck(monkeypatch):
 
 
 def test_endpoint_clears_stale_source_pr_on_branch_tip(monkeypatch):
-    from src.api import event_store
+    from src.domains.runtime import event_store
     from src.domains.runtime.routes import webhook
 
     latest = {"seq": 9, "payload": {

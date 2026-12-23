@@ -194,7 +194,7 @@ def test_collect_no_links_noop(monkeypatch):
 def test_injection_lists_read_urls_and_receipts(monkeypatch):
     import src.kernel.prompt_builder as pb
     monkeypatch.setattr(
-        "src.api.issues_center._collect_issue_comment_files_all",
+        "src.domains.runtime.issues_center._collect_issue_comment_files_all",
         lambda *a, **k: {
             "ok": [{"filename": "user-comment-attachment-206239385-11461441-spec.md",
                     "url": "http://srv/spec.md", "comment_id": "206239385", "kind": "file"}],
@@ -213,14 +213,14 @@ def test_injection_filters_auto_comment_files_from_generic_list(monkeypatch):
     import src.kernel.prompt_builder as pb
     auto = "user-comment-attachment-1-2-spec.md"
     normal = "manual.txt"
-    monkeypatch.setattr("src.api.issues_center._attach_list",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list",
                         lambda o, r, n: [
                             {"filename": auto, "url": "http://srv/auto.md", "is_image": False},
                             {"filename": normal, "url": "http://srv/manual.txt", "is_image": False},
                         ], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_media_attachments",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_media_attachments",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
     monkeypatch.setattr(pb, "_collect_comment_files_for_injection",
                         lambda *a, **k: "\n## Comment File Attachments (test)\n- auto\n")

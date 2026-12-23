@@ -50,7 +50,7 @@ def _enqueue(seq, *, event_type="a2a_event", issue_id="#6617"):
 
 
 def _append_live_event(status="running") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue6617", issue_id="#6617",
         source="a2a", agent_type="coding", actor="tester", summary="issue6617",

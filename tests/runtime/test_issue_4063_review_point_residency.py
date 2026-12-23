@@ -16,8 +16,8 @@ from unittest.mock import patch
 import pytest
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
     "src.domains.runtime.routes.issues",
 )
@@ -55,8 +55,8 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.api import event_pipeline as ep  # noqa: E402
-from src.api import issues_center as ic  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
+from src.domains.runtime import issues_center as ic  # noqa: E402
 from src.domains.runtime.routes import issues as issues_mod  # noqa: E402
 
 

@@ -79,7 +79,7 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
                 " AND repo_key LIKE 'gitcode:owner/repo%'").fetchone()[0]
 
     def _fail(self, seq, status="failed"):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq, status, result=f"{status} 终态：测试构造")
 
     def _status(self, client, key):
@@ -198,7 +198,7 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         key = "issue-5-a2a-coding-s2"
         r1 = self._post(client, self._body(key=key))
         seq1 = r1.json()["seq"]
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq1, "completed", result="done")
 
         s = self._status(client, key)
@@ -213,7 +213,7 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         key = "issue-5-a2a-coding-r1"
         r1 = self._post(client, self._body(key=key))
         seq1 = r1.json()["seq"]
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq1, "completed", result="首轮完成")
 
         r2 = self._post(client, self._body(key=key))
@@ -242,7 +242,7 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
     # ── Sp1：event_store 直接落库同键分流（IntegrityError 回退路径）──
 
     def _direct_append(self, key, status):
-        from src.api import event_store
+        from src.domains.runtime import event_store
         return event_store.append_event(
             "gitcode:owner/repo", "a2a_event", title=f"direct {status}",
             issue_id="#5", agent_type="coding", source="a2a",
@@ -257,7 +257,7 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
 
         seq2 = self._direct_append(key, "failed")
         assert seq2 > 0 and seq2 != seq1, (seq1, seq2)
-        from src.api import event_store
+        from src.domains.runtime import event_store
         hit = event_store.find_event_by_idempotency_key("gitcode:owner/repo", key)
         assert hit and hit["seq"] == seq1, hit
         row = self._event(seq2)

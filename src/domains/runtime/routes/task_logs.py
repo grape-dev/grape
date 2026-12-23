@@ -105,7 +105,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     prompt 为 agent 接收到的完整上下文（截断至 8000 字符），prompt_full_length 为原始长度。
     """
     from src.kernel.session_manager import db_lock
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     # 三库模式：agent_tasks / agent_runtimes / runtime_credentials 三张表都属 runtime 域，
     # 而 `/api/task-logs/*` 路由挂在 mgmt 进程（nginx 把其余路径都发给 38081）——用进程主库
     # 会撞 `Table 'grape_stage_mgmt.agent_tasks' doesn't exist`（1146），事件详情页的

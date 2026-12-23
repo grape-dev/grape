@@ -90,7 +90,7 @@ def test_resolve_scene_skill_binding_uses_scene_node(monkeypatch):
 
 def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
     """终态重建集成：enqueue 用刷新 skill，回执带 refreshed/effective_skill。"""
-    import src.api.event_store as est
+    import src.domains.runtime.event_store as est
     import src.domains.mgmt.user.db as udb
     import src.domains.runtime.engine.engine_select as esel
     import src.domains.runtime.engine.service as svc

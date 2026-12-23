@@ -19,8 +19,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import src.api.a2a_dispatch as a2a_dispatch
-import src.api.pipeline_config as pipeline_config
+import src.domains.runtime.a2a_dispatch as a2a_dispatch
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 from src.api import db_setup
 from src.domains.runtime.engine.service import (
@@ -32,7 +32,7 @@ from src.domains.runtime.pipeline.event_pipeline import (
     reconcile_queued_a2a,
 )
 from src.api.patrol import l1_event_exists
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 
 
@@ -98,7 +98,7 @@ def _task(agent="issue"):
 def _patch_transition(monkeypatch, transition):
     monkeypatch.setattr(pipeline_config, "get_pipeline_transition",
                         lambda *a, **kw: transition)
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     monkeypatch.setattr(ic, "_get_issue_title", lambda *a, **kw: "组织需求")
 
 
@@ -299,7 +299,7 @@ def _patch_plugin_async_path(monkeypatch):
     monkeypatch.setattr(
         "src.domains.runtime.engine.service.get_execution_mode", lambda: "queue_remote")
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_node_by_tag",
+        "src.domains.mgmt.pipeline_config.get_node_by_tag",
         lambda scene_id, agent, repo_key="", user_id=0: {
             "id": "org_aggregate", "tag": agent, "skill": "org-aggregate-cli",
             "mode": "emit"})

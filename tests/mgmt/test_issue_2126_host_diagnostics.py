@@ -74,7 +74,7 @@ def test_success_clears_host_detail():
 def test_check_host_status_recovers_stale_partial():
     from src.domains.mgmt.user.db import set_host_status, get_host_detail
     from src.domains.insight.routes.dashboard import _check_host_status
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial", "create_webhook", "超时未完成")
     with db_lock:
@@ -126,7 +126,7 @@ def test_stale_partial_bot_step_becomes_bot_missing():
     """超时复查按诊断步骤判定：bot 相关（path_b_fallback）不得直接收敛为完整。"""
     from src.domains.mgmt.user.db import set_host_status, get_host_detail
     from src.domains.insight.routes.dashboard import _check_host_status
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial", "path_b_fallback", "全局 bot 不可用")
     with db_lock:
@@ -145,7 +145,7 @@ def test_stale_partial_unknown_step_not_recovered():
     """无诊断步骤时按保守策略收敛为 bot_missing，而不是无条件判完整。"""
     from src.domains.mgmt.user.db import set_host_status, get_host_detail
     from src.domains.insight.routes.dashboard import _check_host_status
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial")
     with db_lock:
@@ -296,7 +296,7 @@ def test_stale_partial_github_host_step_not_recovered():
     """github_host 为未知/兜底步骤，超时后保守收敛为 bot_missing，不得误清空。"""
     from src.domains.mgmt.user.db import set_host_status, get_host_detail
     from src.domains.insight.routes.dashboard import _check_host_status
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial", "github_host", "GitHub 托管失败")
     with db_lock:
@@ -314,7 +314,7 @@ def test_stale_partial_user_token_step_kept_for_relogin():
     """user_token 缺失需用户重新登录，不得按 webhook 完成收敛。"""
     from src.domains.mgmt.user.db import set_host_status, get_host_detail
     from src.domains.insight.routes.dashboard import _check_host_status, _host_missing_items
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial", "user_token", "Token 缺失")
     with db_lock:
@@ -333,7 +333,7 @@ def test_stale_partial_host_setup_step_not_recovered():
     """通用 host_setup 步骤不应被误判为 webhook 完成。"""
     from src.domains.mgmt.user.db import set_host_status
     from src.domains.insight.routes.dashboard import _check_host_status
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     _add_repo(webhook_id=12345)
     set_host_status(RK, "partial", "host_setup", "托管失败")
     with db_lock:

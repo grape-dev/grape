@@ -717,7 +717,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         # misses / evictions / truncated_files / truncated_batches / size / caps).
         # Truncation is no longer visible only through warning logs.
         try:
-            from src.api.knowledge import knowledge_cache_stats
+            from src.domains.mgmt.knowledge import knowledge_cache_stats
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}

@@ -86,7 +86,7 @@ def save_db(monkeypatch):
     import src.domains.mgmt.user.db as udb
     monkeypatch.setattr(udb, "db", c)
     monkeypatch.setattr(udb, "db_lock", threading.RLock())
-    from src.api import pipeline_config as pc
+    from src.domains.mgmt import pipeline_config as pc
     monkeypatch.setattr(pc, "_SCENE_CACHE", {})
     yield c
     c.close()
@@ -193,7 +193,7 @@ class TestTransparentUidUpgrade:
                         "VALUES ('sc-a','s','[{\"id\":\"coding\",\"tag\":\"coding\",\"engine_runtime_ids\":[]}]',1,'gitcode:o/r')")
         save_db.execute("INSERT INTO managed_repos (repo_key, dev_scene) VALUES ('gitcode:o/r','sc-a')")
         save_db.commit()
-        from src.api import pipeline_config as pc
+        from src.domains.mgmt import pipeline_config as pc
         monkey_tmp = pc._SCENE_CACHE
         pc._SCENE_CACHE = {}
         try:

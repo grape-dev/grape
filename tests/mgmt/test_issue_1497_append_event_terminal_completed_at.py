@@ -37,9 +37,9 @@ def test_db(monkeypatch):
     """)
     _conn.commit()
     monkeypatch.setattr("src.kernel.session_manager.db", _conn)
-    monkeypatch.setattr("src.api.event_store.db", _conn)
+    monkeypatch.setattr("src.domains.runtime.event_store.db", _conn)
     from src.kernel.session_manager import db_lock
-    monkeypatch.setattr("src.api.event_store.db_lock", db_lock)
+    monkeypatch.setattr("src.domains.runtime.event_store.db_lock", db_lock)
     try:
         import src.domains.mgmt.user.org_db as _org_db
         monkeypatch.setattr(_org_db, "get_org_id_by_repo_key", lambda _rk: 0)
@@ -60,7 +60,7 @@ class TestAppendEventTerminalCompletedAt:
     """append_event 终态 status 必须在 INSERT 同事务写 completed_at。"""
 
     def test_completed_status_writes_completed_at(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="coding", title="t", issue_id="#1")
         row = _row(test_db, seq)
@@ -68,7 +68,7 @@ class TestAppendEventTerminalCompletedAt:
         assert row[1], "#1497: append_event 默认终态必须落 completed_at"
 
     def test_failed_status_writes_completed_at(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="skill_resolve_failed",
                            agent_type="coding", title="t", issue_id="#1",
                            status="failed")
@@ -77,21 +77,21 @@ class TestAppendEventTerminalCompletedAt:
         assert row[1], "#1497: failed 终态必须落 completed_at"
 
     def test_cancelled_status_writes_completed_at(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="coding", title="t", issue_id="#1",
                            status="cancelled")
         assert _row(test_db, seq)[1], "#1497: cancelled 终态必须落 completed_at"
 
     def test_timeout_status_writes_completed_at(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="coding", title="t", issue_id="#1",
                            status="timeout")
         assert _row(test_db, seq)[1], "#1497: timeout 终态必须落 completed_at"
 
     def test_pending_status_keeps_completed_at_empty(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="qa", title="t", issue_id="#1",
                            status="pending")
@@ -100,7 +100,7 @@ class TestAppendEventTerminalCompletedAt:
         assert row[1] in ("", None), "非终态不写 completed_at"
 
     def test_running_status_keeps_completed_at_empty(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="qa", title="t", issue_id="#1",
                            status="running")
@@ -108,7 +108,7 @@ class TestAppendEventTerminalCompletedAt:
         assert row[1] in ("", None), "非终态不写 completed_at"
 
     def test_completed_at_not_earlier_than_created_at(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="a2a_event",
                            agent_type="coding", title="t", issue_id="#1")
         _, completed_at, created_at = _row(test_db, seq)
@@ -116,7 +116,7 @@ class TestAppendEventTerminalCompletedAt:
         assert completed_at >= created_at, "#1497: completed_at 必须 ≥ created_at"
 
     def test_explicit_completed_at_kept(self, test_db):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(repo_key="r", event_type="vod_signal",
                            agent_type="vod", title="t", issue_id="#1",
                            status="completed", completed_at="2026-11-08T09:00:00+00:00")

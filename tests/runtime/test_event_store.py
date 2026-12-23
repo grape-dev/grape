@@ -1,7 +1,7 @@
 """结构化产出解析测试（见 acceptance-plan M1-S1~S4 / test_event_store.py）"""
 import pytest
 
-from src.api.event_store import parse_agent_output_json, evaluate_agent_output
+from src.domains.runtime.event_store import parse_agent_output_json, evaluate_agent_output
 
 
 class TestParseAgentOutputJson:

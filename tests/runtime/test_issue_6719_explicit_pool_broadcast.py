@@ -338,7 +338,7 @@ def _mk_dispatch_engine(rid: int, *, broadcast: int):
 
 
 def _mk_scene(scene_id: str, engine_ids: list):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     with db_lock:
         c = db.cursor()
         c.execute(

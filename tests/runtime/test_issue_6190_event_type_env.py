@@ -75,7 +75,7 @@ def test_local_direct_redispatch_backfills_event_row_type(redispatch_mem_db, mon
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.pipeline import event_pipeline as epl
-    from src.api import event_store as est
+    from src.domains.runtime import event_store as est
     from src.api import deps as _deps
     from src.domains.mgmt.user import db as udb
     import src.api.session_store as sst

@@ -177,7 +177,7 @@ def test_s59_sync_um_platform_col_gitee_no_pollution(gitee_card):
 
 def test_s59_get_user_id_by_gitcode_no_cross_platform_hit(gitee_card):
     """归属兜底读侧：gitee 不再折叠 gitcode_user 查询（跨平台同名误命中消除）。"""
-    from src.api.issues_center import _get_user_id_by_gitcode
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
     _uid = 9_200_000 + int(uuid.uuid4().hex[:6], 16) % 100_000
     with db_lock:
         db.cursor().execute(

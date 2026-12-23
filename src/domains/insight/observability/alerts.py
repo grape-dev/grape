@@ -410,7 +410,7 @@ def _now() -> datetime:
 
 
 def _dt(raw: Any) -> Optional[datetime]:
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     s = normalize_event_time(raw)
     if not s or not isinstance(s, str):
         return None
@@ -1459,7 +1459,7 @@ def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
       没有绑定 open_id 的直接跳过
     - 上限 20 人（避免一次刷屏）
     """
-    from src.api.issues_center import _get_feishu_open_id_by_user_id
+    from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     uids: List[int] = []
@@ -1543,7 +1543,7 @@ async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
                      f"无成员绑定飞书），仅记录: {text}")
         for uid, open_id in recipients:
             try:
-                from src.api.issues_center import _resolve_user_chat_bot
+                from src.domains.runtime.issues_center import _resolve_user_chat_bot
                 from src.domains.runtime.public import feishu_api
                 ctx = _resolve_user_chat_bot(None, uid)
                 api = feishu_api(ctx.app_id) if ctx else None
@@ -1676,7 +1676,7 @@ def _aggregate_text(g: Dict[str, Any]) -> str:
 async def send_test_notification(user: Dict[str, Any]) -> Dict[str, Any]:
     """给调用者本人发一条测试告警（验证飞书通道是否真的通）。"""
     uid = int(user.get("id") or 0)
-    from src.api.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
+    from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
     open_id = ""
     try:
         open_id = _get_feishu_open_id_by_user_id(uid) or ""

@@ -134,7 +134,7 @@ class TestDegradedNot500:
         from fastapi.testclient import TestClient
         from src.api.main import app
 
-        with patch("src.api.pipeline_config.get_pipeline_config",
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
                    side_effect=RuntimeError("db down")):
             with TestClient(app) as tc:
                 r = tc.get("/api/scenes/i3508-s1/engine-status?repo=i3508/repo1")
@@ -293,7 +293,7 @@ class TestMultiEngineClassification:
         cfg = {"scene_id": "i3508-route-mix", "nodes": [
             {"id": "qa", "tag": "qa", "enabled": True,
              "engine_runtime_ids": [offline, low]}]}
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=cfg):
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=cfg):
             with TestClient(app) as tc:
                 r = tc.get("/api/scenes/i3508-route-mix/engine-status?repo=i3508/repo1")
         assert r.status_code == 200, r.text

@@ -52,7 +52,7 @@ def _seed_scene(scene_id: str, nodes):
 
 
 def _seed_issue_node(issue_number: str, scene_id: str, status: str = "running") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title=f"issue node {issue_number}",
         issue_id=f"#{issue_number}", source="a2a", agent_type="issue",
@@ -85,11 +85,11 @@ def _skip_reasons(issue_number: str):
 
 def _patch_engine_ok(monkeypatch):
     """真实 run_a2a_dispatch，仅替换引擎选择/入队这类外设，返回 ok。"""
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.find_terminal_event_replay", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.is_event_reissue", lambda *a, **k: False)
+    monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.runtime.event_store.is_event_reissue", lambda *a, **k: False)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", lambda: False)
     monkeypatch.setattr(
         "src.domains.runtime.engine.engine_select.resolve_directive_engine",
@@ -110,11 +110,11 @@ def _patch_engine_ok(monkeypatch):
 
 def _patch_engine_fail(monkeypatch):
     """真实 run_a2a_dispatch，引擎在但创建直派任务抛异常 → failed。"""
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.find_terminal_event_replay", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.is_event_reissue", lambda *a, **k: False)
+    monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay", lambda *a, **k: {})
+    monkeypatch.setattr("src.domains.runtime.event_store.is_event_reissue", lambda *a, **k: False)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", lambda: False)
     monkeypatch.setattr(
         "src.domains.runtime.engine.engine_select.resolve_directive_engine",
@@ -199,7 +199,7 @@ class TestHandoffCloseEndToEnd(A2AGuardTestBase):
 
     def test_queued_handoff_still_closes_source(self, monkeypatch):
         _patch_engine_ok(monkeypatch)
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
         monkeypatch.setattr(ad, "_engine_unreachable_reason",
                             lambda *a, **k: "engine_unreachable(test)")
         client = self._setup()

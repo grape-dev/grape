@@ -108,6 +108,8 @@ scripts/check_*.py
 # 例外：门禁脚本（Makefile lint / rds_gate.sh 引用），必须入库，否则别人 clone 后门禁直接红
 !scripts/check_undefined_names.py
 !scripts/check_async_blocking.py
+# Issue #7748：runtime→api 导入边界棘轮门禁（Makefile lint 引用）
+!scripts/check_import_boundaries.py
 # Issue #4158：Makefile lint / scripts/check-all.sh / .github/workflows/lint.yml 引用的门禁脚本
 !scripts/check_duplicate_defs.py
 !scripts/check_f811.py

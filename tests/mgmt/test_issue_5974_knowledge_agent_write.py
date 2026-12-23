@@ -14,7 +14,7 @@ os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from src.api import auth_token  # noqa: E402
+from src.kernel.auth_sdk import auth_token  # noqa: E402
 from src.api.db_setup import init_database  # noqa: E402
 from src.api.main import app  # noqa: E402
 from src.domains.mgmt.auth import grape_account_db  # noqa: E402

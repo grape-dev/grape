@@ -114,7 +114,7 @@ class TestConsumers:
         assert "get_worker_connect_url" in src
 
     def test_issues_center_attachments_use_browser_callback_url(self):
-        src = _src("src/api/issues_center.py")
+        src = _src("src/domains/runtime/issues_center.py")
         assert 'get_meta_value("server_base_url")' not in src
         assert "get_browser_callback_url" in src
 

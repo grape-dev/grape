@@ -287,7 +287,7 @@ class TestManualDisposalRoute:
 
         monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb())
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-        monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+        monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
 
         captured = []
         monkeypatch.setattr(so, "record_disposal_timeline",

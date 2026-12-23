@@ -50,7 +50,7 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 def _dt(raw: Any) -> Optional[datetime]:
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     s = normalize_event_time(raw)
     if not s:
         return None

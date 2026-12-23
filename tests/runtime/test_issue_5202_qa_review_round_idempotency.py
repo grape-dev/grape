@@ -9,7 +9,7 @@
 """
 import json
 
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import (
     A2AGuardTestBase, REPO_KEY, append_qa_event,

@@ -53,7 +53,7 @@ def test_timeout_and_retry_exhausted_map_to_failed_terminal():
 
 def test_failed_terminal_persists_failed_node():
     """失败终态落库失败节点名（执行失败 / 超时 / 重试耗尽均走同一终态收口）。"""
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     _seed_event(2432001, status="running")
     update_event_complete(2432001, "failed", exit_code=1, result="执行失败")
     st, failed_node = _get_event(2432001)
@@ -62,7 +62,7 @@ def test_failed_terminal_persists_failed_node():
 
 
 def test_timeout_failed_event_persists_failed_node():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     _seed_event(2432002, agent="qa", status="running")
     update_event_complete(2432002, "failed", exit_code=-1, result="超时失败")
     st, failed_node = _get_event(2432002)
@@ -73,7 +73,7 @@ def test_timeout_failed_event_persists_failed_node():
 # ---------------------------------------------------------------- 2. 路线图失败态
 
 def test_roadmap_node_shows_failed_status_and_node_name():
-    from src.api.pipeline_status import compute_node_statuses
+    from src.domains.runtime.pipeline_status import compute_node_statuses
     events = [
         {"seq": 1, "agent_type": "vod", "status": "completed"},
         {"seq": 2, "agent_type": "coding", "status": "failed", "failed_node": "coding"},
@@ -90,7 +90,7 @@ def test_roadmap_node_shows_failed_status_and_node_name():
 
 
 def test_roadmap_node_not_failed_has_no_failed_node():
-    from src.api.pipeline_status import compute_node_statuses
+    from src.domains.runtime.pipeline_status import compute_node_statuses
     nodes, statuses = compute_node_statuses(
         [{"id": "coding", "name": "Coding"}],
         [{"seq": 1, "agent_type": "coding", "status": "completed"}],
@@ -103,7 +103,7 @@ def test_roadmap_node_not_failed_has_no_failed_node():
 # ---------------------------------------------------------------- 3. 通知去重
 
 def test_dedupe_by_node_state_cycle():
-    from src.api.pipeline_failure_notify import should_notify_for_cycle
+    from src.domains.runtime.pipeline_failure_notify import should_notify_for_cycle
     assert should_notify_for_cycle([]) is True
     assert should_notify_for_cycle(["failed"]) is False
     assert should_notify_for_cycle(["completed", "failed"]) is False
@@ -112,7 +112,7 @@ def test_dedupe_by_node_state_cycle():
 
 
 def test_notify_skips_duplicate_failure_cycle(monkeypatch):
-    from src.api.pipeline_failure_notify import notify_node_failure
+    from src.domains.runtime.pipeline_failure_notify import notify_node_failure
     import src.domains.runtime.im.notify as N
     calls = []
 
@@ -130,7 +130,7 @@ def test_notify_skips_duplicate_failure_cycle(monkeypatch):
 
 
 def test_notify_after_node_recovered(monkeypatch):
-    from src.api.pipeline_failure_notify import notify_node_failure
+    from src.domains.runtime.pipeline_failure_notify import notify_node_failure
     import src.domains.runtime.im.notify as N
     calls = []
 
@@ -153,7 +153,7 @@ def test_notify_after_node_recovered(monkeypatch):
 
 
 def test_failure_text_contains_issue_and_node_only():
-    from src.api.pipeline_failure_notify import build_failure_text
+    from src.domains.runtime.pipeline_failure_notify import build_failure_text
     text = build_failure_text(2432, "流水线失败提示", "Coding Agent")
     assert "Issue：#2432" in text
     assert "标题：流水线失败提示" in text
@@ -163,7 +163,7 @@ def test_failure_text_contains_issue_and_node_only():
 # ---------------------------------------------------------------- 4. 公共提取 helper
 
 def test_extract_failed_node_prefers_node_level_name():
-    from src.api.pipeline_status import extract_failed_node
+    from src.domains.runtime.pipeline_status import extract_failed_node
     nodes = [
         {"id": "vod", "name": "VOD", "node_status": 2},
         {"id": "coding", "name": "Coding", "node_status": 3,

@@ -3278,7 +3278,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 **_hcfg["setup_webhook_kwargs"](_gh_webhook_secret, _gh_hook_token, True))
             _audit_hook_created(repo_key, provider, hook_id, user.get("id") or 0,
                                 entry="host_repo_github", after_rebuild=_hook_rebuilt)
-            from src.api.onboarding import cleanup_stale_repo_data
+            from src.domains.runtime.onboarding import cleanup_stale_repo_data
             cleanup_stale_repo_data(repo_key)
             # 验签统一走 webhook_secret：token 列写空串，不落任何用户令牌
             _gh_db_wh_token = ""
@@ -3616,7 +3616,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 raise HTTPException(status_code=502, detail=_gitcode_webhook_502_detail(_code, owner, repo_name))
             raise
         # 清理同名旧仓库残留的 DB 数据（同上）
-        from src.api.onboarding import cleanup_stale_repo_data
+        from src.domains.runtime.onboarding import cleanup_stale_repo_data
         cleanup_stale_repo_data(repo_key)
         # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
         _db_webhook_token = ""  # 2026-12-19: 凭据列不再写任何访问凭据
@@ -6315,7 +6315,7 @@ def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
     3. 只影响「新建 issue 的默认场景」，不改已存在 issue 的 scene_id 快照。
     """
     from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
-    from src.api.pipeline_config import scene_exists_in_repo, get_scenes
+    from src.domains.mgmt.pipeline_config import scene_exists_in_repo, get_scenes
     # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权（水平越权防护）——
     # 任意已登录用户不得改他人托管仓的默认场景。复用 deps.check_repo_access。
     from src.api.deps import check_repo_write_access

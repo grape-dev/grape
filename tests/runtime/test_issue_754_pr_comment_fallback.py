@@ -257,7 +257,7 @@ def test_post_result_to_pr_405_fallback(monkeypatch):
 
     calls = []
     _fake_pr_client(monkeypatch, {"number": 33, "issues": [{"number": 88}]}, calls)
-    monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment",
                         lambda *a, **k: True)
 
     _post_result_to_pr("o/hello", "33", '{"conclusion": "trace after merge"}',
@@ -276,7 +276,7 @@ def test_post_result_to_pr_405_body_refs_fail_closed(monkeypatch):
     _fake_pr_client(monkeypatch,
                     {"number": 33, "issues": None, "head": {"ref": "feat/x"},
                      "body": "原 PR #91 被关闭"}, calls)
-    monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment",
                         lambda *a, **k: True)
 
     _post_result_to_pr("o/hello", "33", '{"conclusion": "trace"}',

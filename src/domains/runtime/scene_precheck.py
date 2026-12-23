@@ -533,7 +533,7 @@ def _scene_unresolved(scene: dict | None, scene_id: str) -> bool:
             or bool(scene.get("scene_id") and scene.get("scene_id") != scene_id))
 
 def _load_user_scene_nodes(scene_id: str, uids: set[str]):
-    from src.api.pipeline_config import _query_user_market_scene_nodes
+    from src.domains.mgmt.pipeline_config import _query_user_market_scene_nodes
     for uid in sorted(uids):
         try:
             numeric_uid = int(uid)
@@ -563,7 +563,7 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
         out["warnings"].append("no scene selected, skip precheck")
         return out
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         # 预校验判断的是「此刻能不能执行」：必须读真实配置，不能命中 60s 进程缓存
         # （双主各自持有缓存，另一台删/改场景后本机仍会用幽灵节点判定并发拦单）。
         scene = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False)
@@ -578,7 +578,7 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
             # fail-closed 明确阻断，避免普通仓库产出不可执行的组织场景任务。
             problems = out["problems"]
             try:
-                from src.api.pipeline_config import scene_is_org_scoped, _repo_is_org_repo
+                from src.domains.mgmt.pipeline_config import scene_is_org_scoped, _repo_is_org_repo
                 if scene_is_org_scoped(scene_id) and not _repo_is_org_repo(repo_key):
                     _append_problem(
                         problems, cfg, "org_scene_requires_org_repo", scene_id,

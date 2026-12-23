@@ -103,18 +103,18 @@ MANIFEST = [
     "src/domains/mgmt/auth/",
     "src/api/__init__.py",
     "src/api/routing.py",
-    "src/api/time_utils.py",
-    "src/api/event_store.py",
+    "src/kernel/time_utils.py",
+    "src/domains/runtime/event_store.py",
     # Issue #2050：流水线常量单源；随包下发的 domains/runtime/routes/webhook.py 顶层导入。
     "src/api/pipeline_constants.py",
     # Issue #4887：webhook._duplicate_a2a_original_refs 运行期 import
-    # src.api.pipeline_status（A2A 去重回查 original refs）；漏列时 worker/事件进程
-    # 报 No module named 'src.api.pipeline_status'，A2A 直接失败且无归因。
-    "src/api/pipeline_status.py",
+    # src.domains.runtime.pipeline_status（A2A 去重回查 original refs）；漏列时 worker/事件进程
+    # 报 No module named 'src.domains.runtime.pipeline_status'，A2A 直接失败且无归因。
+    "src/domains/runtime/pipeline_status.py",
     # event_archive 已于 weekly-05 停写 event.json（数据由 events 表承载）；worker 端无需该模块。
     # 服务端 read 兼容（历史存档回退）保留在服务端代码库，不进 worker 包。
     "src/api/session_store.py",
-    "src/api/knowledge.py",
+    "src/domains/mgmt/knowledge.py",
     "src/api/merge_gate.py",  # Issue #752: worktree_guard 依赖（冲突标记扫描）
     # Issue #4484（承 #4218）：pre-push branch_guard 在钩子进程内的端口自愈
     # ``_ensure_guard_ports_bound()`` 惰性 ``from src.api import contracts_wiring``
@@ -1517,7 +1517,7 @@ def _cached_pkg_code_version() -> str:
 #: 「仓库有文件」不等于「包里有文件」；缺一项即 worker/事件进程运行期
 #: ModuleNotFoundError（A2A 去重回查 pipeline_status 是实锤路径）。
 WORKER_REQUIRED_IMPORTS = (
-    "src.api.pipeline_status",
+    "src.domains.runtime.pipeline_status",
     # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈的入口模块。守卫进程
     # 懒加载它，不在 agent 顶层 import 闭包里；漏列 = 钩子恒 cannot-verify，
     # 全量 push 被 fail-closed 阻断，故列入打包期 fail-fast。

@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.kernel.session_manager import db, db_lock
-from src.api import jwt_utils
+from src.kernel.auth_sdk import jwt_utils
 from src.api.main import app
 
 # 用于 V2 的托管 GitHub 仓库（孤立测试数据，不与真实仓库冲突）

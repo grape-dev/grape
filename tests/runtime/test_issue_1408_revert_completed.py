@@ -50,7 +50,7 @@ _SESSION_TOKEN_USER = {"id": OWNER_ID, "username": OWNER, "auth_type": "session_
 # 在模块导入期捕获 db/db_lock 的模块：调用路由前临时指向本用例的库
 _PATCHED_MODULES = (
     "src.api.db_setup",
-    "src.api.issues_center",
+    "src.domains.runtime.issues_center",
     "src.domains.mgmt.auth.audit",
     "src.domains.mgmt.auth.grape_account_db",
     "src.domains.runtime.routes.issues",
@@ -276,11 +276,11 @@ class _RaceConn:
 
 class TestStateMachine:
     def test_completed_has_single_revert_exit(self):
-        from src.api.issues_center import _TASK_STATUS_FLOWS
+        from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
         assert _TASK_STATUS_FLOWS["completed"] == ("pending_review",)
 
     def test_pending_review_flows_intact(self):
-        from src.api.issues_center import _TASK_STATUS_FLOWS
+        from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
         # Issue #6905：pending_review 可回落到 awaiting_input（澄清属用户决策）。
         assert set(_TASK_STATUS_FLOWS["pending_review"]) == {
             "processing", "awaiting_input", "completed", "cancelled"}

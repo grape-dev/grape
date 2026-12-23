@@ -27,7 +27,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.config import log
 from src.domains.insight.observability.overview import _p95   # 复用同一分位数实现，避免两套口径
 # 超时失败签名走 owner 域 public（原 import runtime.engine.task_timeout 内部模块）

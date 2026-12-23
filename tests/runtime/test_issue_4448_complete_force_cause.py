@@ -74,7 +74,7 @@ def svc_db(monkeypatch):
     monkeypatch.setattr(svc, "db", test_db)
     monkeypatch.setattr(svc, "db_lock", threading.Lock())
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db)
     monkeypatch.setattr(_sm, "db_lock", threading.Lock())
     monkeypatch.setattr(_es, "db", test_db)
@@ -309,7 +309,7 @@ def ev_db(monkeypatch):
     """)
     _conn.commit()
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", _conn)
     monkeypatch.setattr(_sm, "db_lock", threading.Lock())
     monkeypatch.setattr(_es, "db", _conn)
@@ -331,7 +331,7 @@ def _seed_running_event(conn, seq, agent_type="coding", runtime="eng-1"):
 class TestEventStoreBackfillCauseContext:
     def test_empty_result_negative_exit_backfill_with_cause(self, ev_db):
         """验收⑤：exit<0 空 result → #1503 兜底骨架保持 + killed_by/cause/agent 语境。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_running_event(ev_db, 444820)
         update_event_complete(444820, "failed", exit_code=-15, result="")
         row = ev_db.execute("SELECT status, result, exit_code, completed_at "
@@ -347,14 +347,14 @@ class TestEventStoreBackfillCauseContext:
 
     def test_empty_result_zero_exit_backfill_unchanged(self, ev_db):
         """exit=0 空 result 兜底骨架不变（#1503 回归保护）。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_running_event(ev_db, 444821)
         update_event_complete(444821, "failed", exit_code=1, result="")
         row = ev_db.execute("SELECT result FROM events WHERE seq=?", (444821,)).fetchone()
         assert row["result"] == "failed (exit_code=1)"
 
     def test_explicit_result_not_overwritten_by_backfill(self, ev_db):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_running_event(ev_db, 444822)
         update_event_complete(444822, "failed", exit_code=-15,
                               result="SIGTERM(cause=user_cancel) exit_code=-15 | mid")

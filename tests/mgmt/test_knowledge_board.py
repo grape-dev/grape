@@ -71,7 +71,7 @@ def _write_pi(file_name: str, content: str):
 
 
 def _seed_knowledge(scope="issue_agent", agent="vod", issue_num=5, content="验收标准 = 接口可跑通"):
-    from src.api.knowledge import write_knowledge
+    from src.domains.mgmt.knowledge import write_knowledge
     from src.kernel.session_manager import db, db_lock
     write_knowledge(repo_key=_REPO_KEY, scope=scope, content=content,
                     agent_type=agent, issue_num=issue_num, source_seq=99, created_by="agent")

@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge dev ee2efbb9 (chat task cancel) with authz public endpoints",
-  "source_commit": "98b2695e5a"
+  "change_reason": "sync origin/dev #7748 runtime module ownership with authz public endpoints",
+  "source_commit": "6935bd9fa4"
 }

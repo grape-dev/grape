@@ -791,7 +791,7 @@ class TestHostRepoStaleRcIntegration:
         from src.domains.mgmt.auth import credential_resolver as CR
         from src.domains.insight import public as insight
         from src.api import session_store
-        from src.api import onboarding
+        from src.domains.runtime import onboarding
 
         user = {"id": 5464, "username": "i5464u"}
         seen = {"deleted": [], "invites": [], "hooks": []}

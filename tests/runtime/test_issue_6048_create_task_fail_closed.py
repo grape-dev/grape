@@ -41,7 +41,7 @@ def _setup():
 
 
 def _append_event(status="running") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue6048",
         issue_id="#6048", source="a2a", agent_type="coding", actor="tester",
@@ -302,7 +302,7 @@ def test_create_direct_task_insert_failure_fails_event(monkeypatch):
     monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
     monkeypatch.setattr(ss, "get_or_create_agent_session",
                         lambda *a, **k: {"id": "sess-6048-d"})
-    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
 
     def _insert_boom(*a, **k):
         raise RuntimeError("INSERT INTO agent_tasks failed")
@@ -328,7 +328,7 @@ def test_create_direct_task_no_session_fails_event(monkeypatch):
     seq = _append_event()
     monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
     monkeypatch.setattr(ss, "get_or_create_agent_session", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
 
     tid = ep._create_direct_task(
         _REPO, seq, "coding", "opencode", "implementation", "", 1,
@@ -362,7 +362,7 @@ def _mark_event_failed(seq, result="[CREATE_TASK_FAILED] 建任务失败"):
 
 def test_a2a_direct_create_task_failure_returns_failed(monkeypatch):
     """a2a direct 分支：_create_direct_task 失败（事件 failed）→ 回执 failed，不是 skipped。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event()
     _mark_event_failed(seq)
@@ -379,7 +379,7 @@ def test_a2a_direct_create_task_failure_returns_failed(monkeypatch):
 
 def test_a2a_remote_enqueue_failure_returns_failed(monkeypatch):
     """a2a remote 分支：_enqueue_pipeline_task 失败（事件 failed）→ 回执 failed。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event()
     _mark_event_failed(seq)
@@ -396,7 +396,7 @@ def test_a2a_remote_enqueue_failure_returns_failed(monkeypatch):
 
 def test_a2a_remote_takeover_still_returns_skipped(monkeypatch):
     """对照：入队返回空串但事件非 failed（接管跳过）→ 仍按 skipped 回执。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event(status="skipped_takeover")
     ep = _patch_a2a_legacy(monkeypatch, "queue_remote")

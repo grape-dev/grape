@@ -34,7 +34,7 @@ _POLICY_NODE_METRICS_DEGRADED_WARNED = False
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
 from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
 from src.kernel.sandbox_states import (
     ABNORMAL_TERMINAL_SANDBOX_STATES, KILL_RETRY_SANDBOX_STATES, LIVE_SANDBOX_STATES,
@@ -4320,7 +4320,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
         if not _seq:
             continue
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import build_failure_info
             _reason = _fail_reason_by_tid.get(tid) or (
                 "recover-orphans attempts cap reached (possible self-restart loop)")

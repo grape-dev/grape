@@ -194,7 +194,7 @@ def _make_fake_create():
 def client(monkeypatch):
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt import org_dispatch
-    from src.api import issues_center
+    from src.domains.runtime import issues_center
 
     state = {"role_uid": UID}
     calls, fake = _make_fake_create()

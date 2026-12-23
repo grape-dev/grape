@@ -16,7 +16,7 @@ import pytest
 from fastapi import FastAPI, Depends, Request
 from fastapi.testclient import TestClient
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.domains.mgmt.user import db as user_db

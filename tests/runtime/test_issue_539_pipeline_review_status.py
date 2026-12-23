@@ -150,7 +150,7 @@ def _get_pipeline(number):
 
 class TestDeriveReviewStatus:
     def test_pending_review(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("pending_review", "pending_review") == "pending_review"
         assert derive_review_status("sre", "pending_review") == "pending_review"
         # Issue #1599：status 为唯一事实源，stage=pending_review 不再单独判待审核
@@ -160,20 +160,20 @@ class TestDeriveReviewStatus:
         assert derive_review_status("pending_review", "completed") == "completed"
 
     def test_completed(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("done", "completed") == "completed"
         assert derive_review_status("sre", "completed") == "completed"
 
     def test_cancelled(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("sre", "cancelled") == "cancelled"
 
     def test_awaiting_input(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("issue", "awaiting_input") == "awaiting_input"
 
     def test_in_progress_and_unknown(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("coding", "processing") == "in_progress"
         assert derive_review_status("sre", "active") == "in_progress"
         assert derive_review_status("", "") == "unknown"
@@ -181,13 +181,13 @@ class TestDeriveReviewStatus:
 
 class TestResultSummary:
     def test_structured_json_conclusion_preferred(self):
-        from src.api.pipeline_status import extract_result_summary
+        from src.domains.runtime.pipeline_status import extract_result_summary
         rt = json.dumps({"conclusion": "验收通过 v1.2.3", "issue_summary": "s",
                          "result_text": "r"}, ensure_ascii=False)
         assert "验收通过 v1.2.3" in extract_result_summary(rt)
 
     def test_redacts_tokens(self):
-        from src.api.pipeline_status import extract_result_summary
+        from src.domains.runtime.pipeline_status import extract_result_summary
         rt = "结论：验收通过，token=tk_abc123def456ghi789 AKLMNOPQRSTUV12"
         out = extract_result_summary(rt)
         assert "tk_abc123def456ghi789" not in out
@@ -195,12 +195,12 @@ class TestResultSummary:
         assert "[REDACTED]" in out
 
     def test_empty(self):
-        from src.api.pipeline_status import extract_result_summary
+        from src.domains.runtime.pipeline_status import extract_result_summary
         assert extract_result_summary("") == ""
         assert extract_result_summary("   ") == ""
 
     def test_length_limit(self):
-        from src.api.pipeline_status import extract_result_summary, _RESULT_SUMMARY_LIMIT
+        from src.domains.runtime.pipeline_status import extract_result_summary, _RESULT_SUMMARY_LIMIT
         out = extract_result_summary("x" * 1000)
         assert len(out) <= _RESULT_SUMMARY_LIMIT + 3
         assert out.endswith("...")

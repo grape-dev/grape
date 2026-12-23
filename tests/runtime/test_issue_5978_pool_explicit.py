@@ -397,8 +397,8 @@ def _run_redispatch_vod(gate_result, *, scene=("scene-5978", 7)):
     """
     from unittest.mock import patch
 
-    import src.api.event_store as ev_store
-    import src.api.issues_center as issues_center
+    import src.domains.runtime.event_store as ev_store
+    import src.domains.runtime.issues_center as issues_center
     import src.api.session_store as sess_store
     import src.domains.mgmt.public as mgmt_public
     import src.domains.runtime.engine.engine_select as engine_select

@@ -39,7 +39,7 @@ def _swallow(coro, *a, **k):
 
 def _session_headers(repo_key="gitcode:org/test", agent_type="qa"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"rev-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -133,7 +133,7 @@ class TestPendingReview:
             assert r.status_code == 200 and r.json()["changed"] is True
 
     def test_review_points_written_to_conversation(self):
-        from src.api.issues_center import _run_pending_review_notify
+        from src.domains.runtime.issues_center import _run_pending_review_notify
         from src.kernel.session_manager import get_messages
         cid = _seed(issue_number=23)
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
@@ -328,7 +328,7 @@ class TestPendingReview:
 
     def test_feishu_open_id_by_user_id(self):
         # user_id 定位优先（assignee='' 时仍可触达）；_get_feishu_open_id('') 为空证明兜底必要
-        from src.api.issues_center import _get_feishu_open_id, _get_feishu_open_id_by_user_id
+        from src.domains.runtime.issues_center import _get_feishu_open_id, _get_feishu_open_id_by_user_id
         assert _get_feishu_open_id_by_user_id(_MAPPING_UID) == "ou_review"
         assert _get_feishu_open_id("") == ""
 
@@ -410,7 +410,7 @@ class TestReviewPassLastNodeNormalize:
         assert st[0] == "active"
 
     def test_is_last_stage_node_helper(self):
-        from src.api.issues_center import _is_last_stage_node
+        from src.domains.runtime.issues_center import _is_last_stage_node
         _seed(status="processing", issue_number=41, stage="sre")
         assert _is_last_stage_node("gitcode:org/test", 41) is True
         _seed(status="processing", issue_number=42, stage="qa")
@@ -709,14 +709,14 @@ class TestReviewStateDriftConvergence:
     """Issue #1599：审核态单一事实源（issue.status 为准）+ 两条漂移链路收敛。"""
 
     def test_derive_review_status_uses_task_status_only(self):
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("pending_review", "processing") == "in_progress"
         assert derive_review_status("pending_review", "") == "in_progress"
         assert derive_review_status("pending_review", "awaiting_input") == "awaiting_input"
         assert derive_review_status("qa", "pending_review") == "pending_review"
 
     def test_resume_rolls_back_stage_to_owner(self):
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         _seed(status="pending_review", issue_number=71, stage="pending_review", owner_agent="qa")
         assert _resume_issue_waiting("gitcode:org/test", 71) is True
         st = _status(issue_number=71)
@@ -724,7 +724,7 @@ class TestReviewStateDriftConvergence:
         assert st[1] == "qa"
 
     def test_resume_sentinel_owner_falls_back_to_issue(self):
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         _seed(status="pending_review", issue_number=72, stage="pending_review", owner_agent="bot_takeover")
         assert _resume_issue_waiting("gitcode:org/test", 72) is True
         st = _status(issue_number=72)
@@ -732,7 +732,7 @@ class TestReviewStateDriftConvergence:
         assert st[1] == "issue"
 
     def test_resume_awaiting_input_keeps_real_stage(self):
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         _seed(status="awaiting_input", issue_number=73, stage="issue", owner_agent="issue")
         assert _resume_issue_waiting("gitcode:org/test", 73) is True
         st = _status(issue_number=73)
@@ -754,8 +754,8 @@ class TestReviewStateDriftConvergence:
         assert _status(issue_number=75)[0] == "completed"
 
     def test_no_ghost_review_after_resume(self):
-        from src.api.issues_center import _resume_issue_waiting
-        from src.api.pipeline_status import derive_review_status
+        from src.domains.runtime.issues_center import _resume_issue_waiting
+        from src.domains.runtime.pipeline_status import derive_review_status
         _seed(status="pending_review", issue_number=76, stage="pending_review", owner_agent="qa")
         assert _resume_issue_waiting("gitcode:org/test", 76) is True
         st = _status(issue_number=76)

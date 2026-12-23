@@ -6,7 +6,7 @@
   },
   "items": [
     "src/api/health_endpoints.py:131:A6 db_lock in async",
-    "src/api/pipeline_status.py:155:A7 db_lock around bulk scan",
+    "src/domains/runtime/pipeline_status.py:155:A7 db_lock around bulk scan",
     "src/api/server_common.py:619:A6 db_lock in async",
     "src/domains/insight/migrations/track_rename_uuid.py:112:A7 db_lock around bulk scan",
     "src/domains/insight/migrations/webhook_rejects_uuid_pk.py:52:A7 db_lock around bulk scan",

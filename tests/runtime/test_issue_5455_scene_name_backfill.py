@@ -44,14 +44,14 @@ def _clean():
             except Exception:
                 pass
         db.commit()
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache(SCENE_ID, REPO)
     invalidate_scene_cache("scene-missing-5455", REPO)
     yield
 
 
 def _create_scene():
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(
         scene_id=SCENE_ID, name="internal", description="", repo_key=REPO,
         nodes=[{"id": "vod", "skill": "vod-cli"}], display_name=SCENE_NAME)
@@ -68,7 +68,7 @@ def _add_issue(number, scene_id="", carried=None):
 
 
 def _task(number):
-    from src.api.issues_center import _query_tasks
+    from src.domains.runtime.issues_center import _query_tasks
     tasks = _query_tasks("repo_key=?", [REPO], "id DESC")
     return next((t for t in tasks if t["issue_number"] == number), None)
 
@@ -91,7 +91,7 @@ class TestResolver:
 
     def test_fallback_default_is_not_registry(self):
         from src.domains.runtime.scene_name_resolve import resolve_scene_name
-        with patch("src.api.pipeline_config.get_pipeline_config",
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
                    return_value={"name": "默认场景", "display_name": "默认场景",
                                  "fallback": True, "fallback_source": {"scene_id": "default"}}):
             assert resolve_scene_name("scene-missing-5455", REPO) == ("", "none")
@@ -150,14 +150,14 @@ class TestPipelineDetail:
 class TestCreateResponse:
     def test_create_returns_registry_name(self):
         _create_scene()
-        from src.api.issues_center import create_task_via_issue, TaskCreateBody
-        with patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 54555}), \
+        from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
+        with patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 54555}), \
              patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-             patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-             patch("src.api.issues_center._patch_issue_body", return_value=None), \
+             patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+             patch("src.domains.runtime.issues_center._patch_issue_body", return_value=None), \
              patch("src.domains.runtime.scene_precheck.precheck_scene", return_value={"ok": True}), \
-             patch("src.api.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
+             patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
             resp = asyncio.run(create_task_via_issue(
                 TaskCreateBody(repo_key=REPO, title="t5455", description="d",
                                scene_id=SCENE_ID),
@@ -167,14 +167,14 @@ class TestCreateResponse:
 
     def test_create_persists_operator_name(self):
         _create_scene()
-        from src.api.issues_center import create_task_via_issue, TaskCreateBody
-        with patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 54556}), \
+        from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
+        with patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 54556}), \
              patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-             patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-             patch("src.api.issues_center._patch_issue_body", return_value=None), \
+             patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+             patch("src.domains.runtime.issues_center._patch_issue_body", return_value=None), \
              patch("src.domains.runtime.scene_precheck.precheck_scene", return_value={"ok": True}), \
-             patch("src.api.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
+             patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}):
             resp = asyncio.run(create_task_via_issue(
                 TaskCreateBody(repo_key=REPO, title="t5455", description="d",
                                scene_id=SCENE_ID, scene_name="开单人名字"),

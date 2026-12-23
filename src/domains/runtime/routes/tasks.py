@@ -16,13 +16,13 @@ from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, get_user_token
 from src.api.auth_caps import is_worker_session
 from src.kernel.config import log, WORKSPACE_DIR
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.session_manager import (
     db, db_lock, get_chat_config, create_conversation, add_message,
 )
 
 
-from src.api.issues_center import (  # noqa: F401
+from src.domains.runtime.issues_center import (  # noqa: F401
     TaskCloseBody,
     TaskConfirmBody,
     TaskCreateBody,
@@ -359,7 +359,7 @@ def _issue_scene_cfg_for_task(repo_key: str, issue_id: str) -> dict | None:
     """解析任务关联场景配置（异常 → None = fail-open，不拿幽灵场景拦单）。"""
     try:
         from src.api.session_store import get_issue_scene
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         scene_id = ""
         sc = get_issue_scene(repo_key, issue_id)
         if sc and sc[0]:
@@ -387,7 +387,8 @@ def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
             return out
         from src.kernel.repo_key import parse_repo_key
         provider, owner, repo = parse_repo_key(repo_key)
-        from src.api.git_repo_api import _provider_module, _vcs_req, _vcs_url
+        from src.domains.runtime.vcs.git_repo_support import _vcs_req
+        from src.domains.runtime.vcs.git_repo_support import _provider_module, _vcs_url
         mod = _provider_module(provider)
         if mod is None:
             return out
@@ -526,7 +527,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     """
     from src.kernel.repo_key import to_repo_key
     from src.api.external_node_report import build_external_node_event
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     _raw_repo = str(body.repository or "").strip()
     if not _raw_repo:
@@ -616,7 +617,7 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         scene_id = "default"
     transition = None
     try:
-        from src.api.pipeline_config import get_pipeline_transition
+        from src.domains.mgmt.pipeline_config import get_pipeline_transition
         transition = get_pipeline_transition(
             scene_id, task.get("agent_type") or "", repo_key=repo_key)
     except Exception as e:  # noqa: BLE001 - 场景解析失败按显式 next_hop 兜底

@@ -13,11 +13,11 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
 from src.api.deps import (get_current_user_or_api_key, require_knowledge_entry_writer,
                           require_no_session_token)
-from src.api.knowledge import read_entry_content
+from src.domains.mgmt.knowledge import read_entry_content
 from src.domains.mgmt.auth.audit import log_audit
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.api.auth_caps import (capability_required_detail, is_worker_session,
                                 session_can_write_repo)
 

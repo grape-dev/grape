@@ -69,7 +69,7 @@ def _common_patches(monkeypatch, plugin, enqueue_mock, seq, event_type="push",
     from unittest.mock import MagicMock
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.pipeline import event_pipeline as epl
-    from src.api import event_store as est
+    from src.domains.runtime import event_store as est
     from src.api import deps as _deps
     from src.domains.mgmt.user import db as udb
     from src.domains.runtime.engine import service as svc
@@ -330,7 +330,7 @@ def _assert_no_placeholder_receipt(res, extra_keys=()):
 
 def test_onboarding_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
     """onboarding 重派（任务级自愈）：task_id=None + note，不再 "(new)" 冒充。"""
-    import src.api.onboarding as onb
+    import src.domains.runtime.onboarding as onb
     c = setup_db
     _seed_event(c, 9410, event_type="onboarding_explore")
     setup_db.commit()

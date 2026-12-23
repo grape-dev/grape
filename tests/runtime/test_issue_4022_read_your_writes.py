@@ -22,7 +22,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api.jwt_utils import create_access_token
+from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.domains.mgmt.auth import grape_account_db
 from src.domains.mgmt.auth.grape_account_db import get_token_version
 from src.kernel.session_manager import db, db_lock
@@ -41,7 +41,7 @@ def _jwt_headers(uid):
 
 def _session_headers(uid, repo_key, agent_type="qa"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"rw-{uuid.uuid4().hex}", repo_key=repo_key,
         agent_type=agent_type, user_id=uid["id"])

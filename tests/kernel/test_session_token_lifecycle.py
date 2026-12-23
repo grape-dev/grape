@@ -10,7 +10,7 @@
 import uuid
 from unittest.mock import patch
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.runtime.engine.service import enqueue_task, update_task_status, complete_task, cancel_task
 from src.kernel.session_manager import db, db_lock
 
@@ -119,7 +119,7 @@ def test_task_cancel_revokes_token():
 
 def test_direct_mode_issues_and_revokes():
     _cleanup()
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
 
     captured = {}
 

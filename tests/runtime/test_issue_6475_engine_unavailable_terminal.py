@@ -122,7 +122,7 @@ def _clean_repo():
 
 def test_create_failed_task_persists_structured_errors(engines):
     """失败快照 errors 落结构化候选判定，而非只有一句笼统文案。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.dispatch_decision import build_dispatch_failure_detail
     _clean_repo()
     seq = 96475
@@ -151,7 +151,7 @@ def test_create_failed_task_persists_structured_errors(engines):
 
 def test_compensation_dispatched_reconciles_failed_snapshot(engines):
     """兜底成功后回写原 failed 快照为 superseded 终态，消除失败/成功并存。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.a2a_dispatch_compensate import (
         record_compensation_outcome)
     from src.kernel.task_states import SUPERSEDED_ERROR_CODE, SUPERSEDED_TASK_STATUS
@@ -178,7 +178,7 @@ def test_compensation_dispatched_reconciles_failed_snapshot(engines):
 
 def test_compensation_failed_keeps_failed_snapshot(engines):
     """补偿未成功不得改判失败快照（只有兜底成功才收敛终态）。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.a2a_dispatch_compensate import (
         record_compensation_outcome)
     _clean_repo()

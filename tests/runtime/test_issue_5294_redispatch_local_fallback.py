@@ -84,7 +84,7 @@ def setup_db(monkeypatch):
     _lock = threading.RLock()
     # redispatch_event 内部均为函数级 import：patch 模块属性即可全部生效
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
     monkeypatch.setattr(_sm, "db_lock", _lock, raising=False)
     monkeypatch.setattr(_es, "db", test_db, raising=False)
@@ -128,8 +128,8 @@ def _patch_common(monkeypatch, seq=9601):
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import direct_executor as de
-    from src.api import event_pipeline as epl
-    from src.api import event_store as est
+    from src.domains.runtime.pipeline import event_pipeline as epl
+    from src.domains.runtime import event_store as est
     from src.api import deps as _deps
     from src.domains.mgmt.user import db as udb
 

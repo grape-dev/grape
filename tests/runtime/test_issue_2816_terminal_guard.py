@@ -935,8 +935,8 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         import src.api.a2a_terminal_guard as guard
         monkeypatch.setattr(guard, "_fetch_vcs_state", self._terminal_fetch)
         guard.clear_cache()
-        from src.api.a2a_dispatch import run_a2a_dispatch
-        from src.api.event_store import append_event
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: coding",
             issue_id="#5", source="a2a", agent_type="coding",
@@ -962,7 +962,7 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         import src.api.a2a_terminal_guard as guard
         monkeypatch.setattr(guard, "_fetch_vcs_state", self._terminal_fetch)
         guard.clear_cache()
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         res = run_a2a_dispatch(
             REPO_KEY, 0, "coding", {"payload": {"issue_number": "5"}},
             issue_number="5", repository="owner/repo", force=True)
@@ -981,7 +981,7 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
             raise AssertionError("guard must not re-read VCS when precomputed")
 
         monkeypatch.setattr(guard, "guard_terminal_dispatch", _must_not_read)
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         res = run_a2a_dispatch(
             REPO_KEY, 0, "coding", {"payload": {"pr_number": "500"}},
             issue_number="5", repository="owner/repo",
@@ -1003,7 +1003,7 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         monkeypatch.setattr(guard, "_fetch_vcs_state", self._terminal_fetch)
         guard.clear_cache()
         from src.domains.runtime.pipeline.event_pipeline import _claim_and_dispatch_queued
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: coding",
             issue_id="#5", source="a2a", agent_type="coding",
@@ -1023,14 +1023,14 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         """复审 Spec：队列行缺 dispatch evt.payload 时透传 pr_number 载体提示。"""
         self._setup()
         from src.domains.runtime.pipeline.event_pipeline import _claim_and_dispatch_queued
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         captured = {}
 
         def _fake_dispatch(repo_key, seq, agent, evt, **kwargs):
             captured["evt"] = evt
             return {"status": "ok", "seq": seq}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
         seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: coding",
             issue_id="#5", source="a2a", agent_type="coding",

@@ -421,7 +421,7 @@ class TestR10TokenExpiryDetection:
              patch("src.kernel.token_resolver.create_action_handler", return_value=None), \
              patch("src.domains.runtime.engine.service.db") as mock_db, \
              patch("src.domains.runtime.engine.service.db_lock"), \
-             patch("src.api.event_store.update_event_complete"), \
+             patch("src.domains.runtime.event_store.update_event_complete"), \
              patch("src.api.event_archive.finalize_event_archive"), \
              patch("src.domains.insight.observability.record_task_terminal", side_effect=lambda *a, **kw: None), \
              patch("src.domains.insight.observability.record_task_failed", side_effect=lambda *a, **kw: None):

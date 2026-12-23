@@ -202,7 +202,7 @@ def _backfill_finished_event_terminal(sess: dict, outcome: str, *, summary: str 
                                       artifacts: list | None = None,
                                       issue_summary: str = "",
                                       next_agent: str = "") -> str:
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     seq = int(sess.get("event_seq") or 0)
     if not seq or str(sess.get("status") or "") != ST_FINISHED:
@@ -605,7 +605,7 @@ def mark_backfilled_conclusion(event_seq: int, *, prev: dict,
 def _next_agent_from_scene(repo_key: str, issue_number: str,
                            current_agent: str) -> tuple[str, bool]:
     try:
-        from src.api.pipeline_config import get_next_node
+        from src.domains.mgmt.pipeline_config import get_next_node
         from src.api.session_store import get_issue_scene
         from src.api.pipeline_constants import DISPATCHABLE_AGENTS
         from src.domains.runtime.engine.engine_select import node_matches_agent_role
@@ -615,7 +615,7 @@ def _next_agent_from_scene(repo_key: str, issue_number: str,
             scene_id = (sc[0] if sc and sc[0] else "") or ""
         except Exception:
             scene_id = ""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         for n in cfg.get("nodes") or []:
             if not node_matches_agent_role(n, current_agent):
@@ -668,7 +668,7 @@ def _issue_row(repo_key: str, issue_number: str) -> dict:
 
 def _segments(repo_key: str, issue_id: str) -> list[dict]:
     try:
-        from src.api.event_store import get_events
+        from src.domains.runtime.event_store import get_events
         evts = get_events(repo_key, issue_id=issue_id, limit=50) or []
         return [{"agent": e.get("agent_type") or "", "seq": e.get("seq") or 0,
                  "status": e.get("status") or ""} for e in evts]
@@ -1596,7 +1596,7 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
 
     pipeline_cfg: dict = {}
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         pipeline_cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
     except Exception as e:
         log.warning(f"takeover: pipeline config failed: {e}")
@@ -2181,7 +2181,7 @@ def _advance_stage(repo_key: str, issue_number: str, current_agent: str) -> tupl
         log.debug(f"takeover.py best-effort skipped: {_e}")
     nodes: list[dict] = []
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         nodes = cfg.get("nodes") or []
     except Exception as e:
@@ -2401,7 +2401,7 @@ def _a2a_internal_base(runtime_id: int = 0, exclude: set[str] | None = None) -> 
 
 def _a2a_dispatch_base(runtime_id: int = 0, exclude: set[str] | None = None) -> str:
     try:
-        from src.api.a2a_dispatch import resolve_a2a_dispatch_target
+        from src.domains.runtime.a2a_dispatch import resolve_a2a_dispatch_target
         return resolve_a2a_dispatch_target(int(runtime_id or 0),
                                            exclude=exclude)["base"]
     except Exception as _e:  # noqa: BLE001 — 共享解析器异常仍须回退本机候选
@@ -2523,7 +2523,7 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                     auth_headers: dict | None = None, base_url: str = "") -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:
@@ -3150,7 +3150,7 @@ def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_
 def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch: bool = True) -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:

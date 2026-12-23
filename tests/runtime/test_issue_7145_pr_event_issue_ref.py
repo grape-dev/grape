@@ -119,7 +119,7 @@ class TestMergedAttributionOutOfScope:
 
 class TestBareHashAttribution:
     def test_event_store_bare_hash_not_issue(self):
-        from src.api.event_store import _extract_issue_id_from_text
+        from src.domains.runtime.event_store import _extract_issue_id_from_text
         assert _extract_issue_id_from_text("[replaces #3998]") == ""
         assert _extract_issue_id_from_text("/issues/274") == "#274"
         assert _extract_issue_id_from_text("/pulls/274") == ""

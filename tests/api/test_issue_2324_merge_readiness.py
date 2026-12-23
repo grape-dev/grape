@@ -168,7 +168,7 @@ def test_non_gitcode_provider_is_unknown():
 def test_get_pull_attaches_merge_readiness():
     """pulls get 响应附加 merge_readiness（QA hit 判定路径）。"""
     detail = _detail(mergeable=True, can_merge_check=False, reviewers_passed=False)
-    with patch.object(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail)), \
+    with patch.object(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 1340, user={"id": 1}, p="gitcode")
     assert resp["merge_readiness"]["ready"] is False
@@ -195,7 +195,7 @@ def _merge_with(detail, provider="gitcode"):
             return {"id": 9001, "body": "verdict"}
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
             patch("src.api.merge_gate.run_post_merge_gate", return_value={"decision": "passed"}), \

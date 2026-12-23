@@ -55,11 +55,11 @@ def test_build_payload_pr_zero_uses_branch_tip_without_invalid_pr(monkeypatch):
 
 
 def test_dispatch_string_zero_behaves_like_int_zero(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _tip_resolver(monkeypatch)
     monkeypatch.setattr(
-        "src.api.a2a_dispatch._target_branch_for_base_sha",
+        "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
     # 非建 PR 卡（qa）pr_number="0"：不解析 base，Issue #7177 起显式标 not_applicable。
     payload = {"issue_number": "6771", "context": "QA 审查", "pr_number": "0"}
@@ -87,7 +87,7 @@ class _Scope:
 
 
 def _patch_endpoint(monkeypatch, latest_event=None):
-    from src.api import event_store
+    from src.domains.runtime import event_store
     from src.domains.runtime.routes import webhook
 
     monkeypatch.setattr(webhook, "_resolve_a2a_repo_scope",

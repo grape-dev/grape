@@ -89,7 +89,7 @@ class _DomainDbProxy:
 
 _rt_db = _DomainDbProxy()
 from src.domains.runtime.db_read import runtime_read
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
 from src.api.auth_caps import is_worker_session
 
@@ -195,7 +195,7 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
     """
     try:
         from datetime import datetime, timezone
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         _actor = (user or {}).get("username", "") or "unknown"
         _ts = datetime.now(timezone.utc).isoformat()
         _target_repo = repo_key
@@ -671,7 +671,7 @@ class EventEngineAttribution:
             return self._scene_engine[key]
         rid = 0
         try:
-            from src.api.pipeline_config import get_scene_engine_ids
+            from src.domains.mgmt.pipeline_config import get_scene_engine_ids
             ids = get_scene_engine_ids(sid, ev.get("agent_type") or "",
                                        repo_key=ev.get("repo_key") or "")
             if ids:
@@ -773,7 +773,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                       "NULL AS agent_logs, started_at, completed_at, result, structured_output, scene_id")
         # Issue #3433：按列名探测决定是否选 failure_info（历史库/未迁移库无该列），
         # 仅缺列降级，其他 DB 错误不吞并（交由调用方按真实错误处理）。
-        from src.api.event_store import _events_column_exists
+        from src.domains.runtime.event_store import _events_column_exists
         _has_failure_info = _events_column_exists(c, "failure_info")
         _select_cols = _base_cols + (", failure_info" if _has_failure_info else "")
         c.execute(f"SELECT {_select_cols} FROM events WHERE seq=?", (seq,))
@@ -975,7 +975,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     # 否则直接打开留痕 seq 仍是「无引擎 / 无日志」空页（QA #5402 F-1）。
     # 只补展示字段，不改 payload 投影。
     try:
-        from src.api.pipeline_status import attach_trace_origins_for
+        from src.domains.runtime.pipeline_status import attach_trace_origins_for
         attach_trace_origins_for(db, db_lock, [result],
                                  reader=lambda: runtime_read(_rt_db))
     except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
@@ -1381,7 +1381,7 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     """
     from src.kernel.session_manager import db_lock
     db = _rt_db
-    from src.api.event_store import update_event_status
+    from src.domains.runtime.event_store import update_event_status
 
     with db_lock:
         c = db.cursor()
@@ -1430,7 +1430,7 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
                 if _task.get("event_seq"):
                     try:
                         from datetime import datetime, timezone
-                        from src.api.event_store import update_event_complete
+                        from src.domains.runtime.event_store import update_event_complete
                         from src.api.event_archive import finalize_event_archive
                         from src.domains.mgmt.public import get_task_token as _get_task_token
                         finalize_event_archive(
@@ -1498,7 +1498,7 @@ def _mark_event_redispatched(seq: int, new_seq, channel: str):
     流水线节点状态随新事件（同 agent 最新 seq）刷新。经 reset_event_terminal
     重置后写入，绕开终态保护，与既有 redispatch 语义一致。
     """
-    from src.api.event_store import reset_event_terminal, update_event_complete
+    from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
     reset_event_terminal(seq)
     # Issue #2547（QA 复审判断项）：无新事件接管的调用点显式传 None（不再以 0 作
     # 魔法哨兵）；new_seq 为 None/0 均按「无新事件接管」如实标注。
@@ -1515,7 +1515,7 @@ def _mark_reissue_success(seq: int) -> None:
     避免永久放行终态事件重放。
     """
     try:
-        from src.api.event_store import mark_event_reissue
+        from src.domains.runtime.event_store import mark_event_reissue
         mark_event_reissue(seq, True)
     except Exception as _ri:
         log.warning(f"[redispatch] seq={seq} mark_event_reissue failed: {_ri}")
@@ -1937,7 +1937,7 @@ def _guard_trace_target(seq: int) -> None:
     前端已隐藏这两个入口，但接口语义必须自己守：否则 CLI / 脚本 / 旧缓存 chunk
     对留痕 seq 建任务，会把任务挂到留痕行而不是原事件（QA #5402 F-2）。
     """
-    from src.api.pipeline_status import is_system_trace_event, trace_origin_resolver
+    from src.domains.runtime.pipeline_status import is_system_trace_event, trace_origin_resolver
     from src.kernel.session_manager import db_lock
     with db_lock:
         c = _rt_db.cursor()
@@ -2021,7 +2021,7 @@ def _redispatch_a2a_event(seq: int, evt: dict):
       「A2A 返回非 ok」的 409 语义（既有行为不变）。
     """
     import json as _json
-    from src.api import a2a_dispatch as _a2ad
+    from src.domains.runtime import a2a_dispatch as _a2ad
     _target: dict = {}
     try:
         _payload = evt.get("payload") or evt.get("payload_raw") or "{}"
@@ -2070,7 +2070,7 @@ def _redispatch_a2a_event(seq: int, evt: dict):
                 _smv(f"redispatch:{seq}", str(_tm.time()))
             except Exception:
                 pass
-            from src.api.event_store import mark_event_redispatch_of as _mark_redisp
+            from src.domains.runtime.event_store import mark_event_redispatch_of as _mark_redisp
             _mark_redisp(_new_seq, seq)
             return _redispatch_success(None, _new_seq, original_seq=seq,
                                        note="重派走 A2A 事件重建（新 seq 接管），无新 agent 任务")
@@ -2119,7 +2119,7 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     调用点均位于 reset_event_terminal 之前（先校验再重置），失败时事件保持原终态语义。
     """
     from src.domains.runtime.engine.service import enqueue_task, is_task_claimable
-    from src.api.event_store import update_event_status
+    from src.domains.runtime.event_store import update_event_status
 
     def _fail(reason: str, code: int):
         # Issue #6048：重派入队失败属于 agent_tasks 创建/入队失败——走统一 fail-closed
@@ -2734,7 +2734,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             if isinstance(_pl_4088, dict):
                 from src.kernel.repo_key import parse_repo_key as _prk4088
                 from src.kernel.outbound_ledger import extract_event_content_id as _xid4088
-                from src.api.event_store import comment_dispatch_guard_allows_redispatch
+                from src.domains.runtime.event_store import comment_dispatch_guard_allows_redispatch
                 _prov4088 = _prk4088(evt.get("repo_key", "") or "")[0]
                 _cid4088 = _xid4088(_prov4088, _pl_4088)
                 if _cid4088:
@@ -2763,7 +2763,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     )
     if _onb_target:
         from src.kernel.repo_key import split_owner_repo
-        from src.api.onboarding import retry_onboarding_task
+        from src.domains.runtime.onboarding import retry_onboarding_task
         _owner, _repo = split_owner_repo(evt.get("repo_key", "") or "")
         log.info(f"[redispatch] seq={seq} onboarding {_onb_target}: task-level retry, repo={evt.get('repo_key')}")
         _res = retry_onboarding_task(evt.get("repo_key", "") or "", _owner, _onb_target)
@@ -2872,7 +2872,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         log.info(f"[redispatch] seq={seq} local_only: queued reuse direct started on rid={_orig_rid}")
                     except Exception as e:
                         log.warning(f"[redispatch] seq={seq} local_only: queued reuse direct failed: {e}")
-                from src.api.event_store import reset_event_terminal
+                from src.domains.runtime.event_store import reset_event_terminal
                 reset_event_terminal(seq)
                 from src.domains.runtime.engine.service import reissue_task_session_token
                 _tok_reissue = reissue_task_session_token(task_id, clear_on_failure=False)
@@ -2953,7 +2953,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             except Exception as e:
                 log.warning(f"[redispatch] seq={seq} local_only: direct execution failed: {e}")
         # 事件状态回写 running（redispatch 语义：重置终态，允许重跑成功后 complete 覆盖）
-        from src.api.event_store import reset_event_terminal
+        from src.domains.runtime.event_store import reset_event_terminal
         reset_event_terminal(seq)
         from src.domains.runtime.engine.service import reissue_task_session_token
         _tok_reissue = reissue_task_session_token(_new_task_id, clear_on_failure=False)
@@ -3117,7 +3117,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             if is_plugin_mode():
                 from src.api.event_bus import get_event_bus, GrapeEvent, EventDomain
-                from src.api.pipeline_config import get_node_by_tag
+                from src.domains.mgmt.pipeline_config import get_node_by_tag
                 scene_id = ""
                 node = get_node_by_tag(scene_id, evt["agent_type"] or "") if scene_id else None
                 _bus = get_event_bus()
@@ -3603,7 +3603,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             _smv(f"redispatch:{seq}", str(_tm.time()))
                         except Exception:
                             pass
-                        from src.api.event_store import mark_event_redispatch_of as _mark_redisp
+                        from src.domains.runtime.event_store import mark_event_redispatch_of as _mark_redisp
                         _mark_redisp(seq, seq)
                         return _redispatch_success(None, seq,
                                                    note="重派走事件重建（同 seq 重入），无新 agent 任务",
@@ -3653,7 +3653,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         _smv(f"redispatch:{seq}", str(_tm.time()))
                     except Exception:
                         pass
-                    from src.api.event_store import mark_event_redispatch_of as _mark_redisp
+                    from src.domains.runtime.event_store import mark_event_redispatch_of as _mark_redisp
                     _mark_redisp(_rp_result.get("seq", 0) or seq, seq)
                     return _redispatch_success(None, _rp_result.get("seq", 0), original_seq=seq,
                                                note="重派走 run_pipeline 事件重建，无新 agent 任务",
@@ -3668,7 +3668,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 raise HTTPException(status_code=500, detail={"code": 500, "message": f"重派异常: {str(e)[:100]}"})
 
     # 4) 事件状态回写 running（redispatch 语义：重置终态，允许重跑成功后 complete 覆盖）
-    from src.api.event_store import reset_event_terminal
+    from src.domains.runtime.event_store import reset_event_terminal
     reset_event_terminal(seq)
 
     # Issue #2508：人工重派后重签任务级 tk_，不复用旧任务快照 token。
@@ -4031,7 +4031,7 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
     """
     from src.kernel.config import WORKSPACE_DIR
     from src.kernel.repo_key import from_repo_key
-    from src.api.knowledge import _issue_num_from
+    from src.domains.mgmt.knowledge import _issue_num_from
     repo_key, agent_type, issue_id, anchor_seq = evt["repo_key"], evt["agent_type"], evt["issue_id"], evt["seq"]
 
     _add_thread_message(anchor_seq, repo_key, issue_id, agent_type, "user", user_message, username,
@@ -4205,7 +4205,7 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
 @router.get("/{seq}/thread", operation_id="events_thread", summary="Event conversation thread", description="Returns the event conversation thread messages.")
 def get_event_thread(seq: int, user: dict = Depends(require_no_session_token)):
     evt = _load_event(seq)
-    from src.api.knowledge import read_knowledge, _issue_num_from
+    from src.domains.mgmt.knowledge import read_knowledge, _issue_num_from
     issue_num = _issue_num_from(evt["issue_id"])
     return {
         "seq": seq,
@@ -4242,7 +4242,7 @@ def delete_event_knowledge(seq: int, scope: str, user: dict = Depends(require_no
     from src.domains.mgmt.public import _check_repo_member
     _check_repo_member(user, evt["repo_key"])
 
-    from src.api.knowledge import knowledge_path, _issue_num_from
+    from src.domains.mgmt.knowledge import knowledge_path, _issue_num_from
     import os
 
     issue_num = _issue_num_from(evt["issue_id"])
@@ -4551,7 +4551,7 @@ def _execute_conv_task(task_id: str, loop):
         anchor_seq = evt["seq"]
         from src.kernel.config import WORKSPACE_DIR
         from src.kernel.repo_key import from_repo_key
-        from src.api.knowledge import _issue_num_from
+        from src.domains.mgmt.knowledge import _issue_num_from
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
         from src.kernel.prompt_builder import build_conversation_prompt
         from src.api.session_store import get_or_create_issue_session
@@ -4855,7 +4855,7 @@ def add_knowledge(seq: int, body: KnowledgeBody, request: Request):
     _mcb = max_content_bytes()
     if len((body.content or "").encode("utf-8")) > _mcb:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"content 不能超过 {format_content_limit(_mcb)}{content_limit_config_hint()}"})
-    from src.api.knowledge import write_knowledge, _issue_num_from
+    from src.domains.mgmt.knowledge import write_knowledge, _issue_num_from
     issue_num = _issue_num_from(evt["issue_id"])
     task_id = write_knowledge(repo_key=evt["repo_key"], scope=body.scope, content=body.content,
                          status=body.status or "accepted", agent_type=evt["agent_type"],

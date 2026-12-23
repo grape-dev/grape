@@ -293,7 +293,7 @@ async def start_mgmt_tasks(app) -> dict:
             from src.domains.runtime.storage import get_storage
             if not get_storage():
                 return  # OBS 未启用，不需要同步
-            from src.api.knowledge import knowledge_sync_loop
+            from src.domains.mgmt.knowledge import knowledge_sync_loop
             await knowledge_sync_loop()
         h["knowledge_sync_task"] = asyncio.create_task(_knowledge_sync_wrapper())
         log.info("Knowledge sync loop started")
@@ -302,7 +302,7 @@ async def start_mgmt_tasks(app) -> dict:
 
     # Issue #103：知识写入队列消费者——后台兜底处理 pending 任务
     try:
-        from src.api.knowledge import knowledge_write_worker
+        from src.domains.mgmt.knowledge import knowledge_write_worker
         h["knowledge_write_task"] = asyncio.create_task(knowledge_write_worker())
         log.info("Knowledge write worker started")
     except Exception as e:
@@ -442,7 +442,7 @@ async def start_mgmt_tasks(app) -> dict:
                         _purge_i = 0
                         from src.kernel.auth_sdk.auth_token import purge_expired_session_tokens
                         await asyncio.to_thread(purge_expired_session_tokens)
-                        from src.api.event_store import (
+                        from src.domains.runtime.event_store import (
                             purge_stale_comment_dispatch_guards,
                             purge_stale_event_guards,
                             purge_stale_pr_review_dedupe_guards,

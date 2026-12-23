@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from src.api import git_repo_api
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.domains.runtime.pipeline import event_pipeline as ep
 from src.kernel.session_manager import db, db_lock
 
@@ -61,7 +61,7 @@ def _setup():
 
 
 def _live(sha):
-    return patch("src.api.git_repo_api.resolve_live_pr_head_tip",
+    return patch("src.domains.runtime.vcs.git_repo_support.resolve_live_pr_head_tip",
                  return_value={"sha": sha, "ref": "feat/x", "source": "branch"})
 
 
@@ -95,7 +95,7 @@ class TestPRReviewAnchorRevalidate:
         assert out["status"] == "aligned"
 
     def test_unresolved_anchor_fails_open(self):
-        with patch("src.api.git_repo_api.resolve_live_pr_head_tip",
+        with patch("src.domains.runtime.vcs.git_repo_support.resolve_live_pr_head_tip",
                    return_value={"sha": "", "ref": "", "source": ""}):
             out = ep.revalidate_pr_review_anchor(_REPO, _evt(),
                                                  qa_skill="qa-cli")
@@ -176,7 +176,7 @@ class TestPRReviewAnchorRevalidate:
             return {"status": "dispatched", "seq": 1}
 
         with _live(_NEW), \
-                patch("src.api.a2a_dispatch.run_a2a_dispatch", side_effect=_dispatch):
+                patch("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", side_effect=_dispatch):
             out = ep._claim_and_dispatch_queued(qseq, _REPO, "qa", f"#pr_{_PR}",
                                                 payload, qinfo, 0)
         assert out is False, "superseded 是终止而非派发，不得返回 True 计入 dispatched"
@@ -200,7 +200,7 @@ class TestPRReviewAnchorRevalidate:
             return {"status": "dispatched", "seq": 999}
 
         with _live(_NEW), \
-                patch("src.api.a2a_dispatch.run_a2a_dispatch", side_effect=_dispatch):
+                patch("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", side_effect=_dispatch):
             out = ep._claim_and_dispatch_queued(qseq, _REPO, "qa", f"#pr_{_PR}",
                                                 payload, qinfo, 0)
         assert out is True
@@ -228,7 +228,7 @@ class TestPRReviewAnchorRevalidate:
             return {}
 
         evt = _evt(anchor=_OLD)
-        with patch.object(git_repo_api, "_vcs_req", _req), \
+        with patch.object(git_repo_api, "_vcs_req", _req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _req), \
                 patch("src.domains.mgmt.public.get_gitcode_token",
                       lambda repo_key="", user_id="": "tok"):
             out = ep.revalidate_pr_review_anchor(_REPO, evt,
@@ -258,7 +258,7 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
     def test_apply_uses_refreshed_anchor_over_lagging_provider(self):
         """provider 详情仍返回旧 head 时，交付 head 取刷新锚点，env 同步为新 head。"""
         import src.domains.runtime.engine.repogit as repogit
-        from src.api.a2a_dispatch import apply_a2a_sha_authority
+        from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
         from src.domains.runtime.engine.a2a_sha_authority import (
             DELIVERY_SHA_SOURCE_ANCHOR)
 
@@ -274,7 +274,7 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
     def test_run_a2a_dispatch_full_path_uses_refreshed_anchor_env(self, monkeypatch):
         """经 run_a2a_dispatch 全路径：provider 详情滞后，任务 env 仍为新 head。"""
         import src.domains.runtime.engine.repogit as repogit
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
 
         _patch_dispatch_except_sha_authority(monkeypatch)
         monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
@@ -293,11 +293,11 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
 
 def _patch_dispatch_except_sha_authority(monkeypatch):
     """替换 run_a2a_dispatch 的引擎/入队重活，保留真实 sha 权威对齐（Issue #7255）。"""
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.find_terminal_event_replay",
+    monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay",
                         lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.is_event_reissue",
+    monkeypatch.setattr("src.domains.runtime.event_store.is_event_reissue",
                         lambda *a, **k: False)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode",
                         lambda: False)
@@ -332,7 +332,7 @@ class TestAnchorEnvSurvivesEnqueueAndConcurrency:
             self, monkeypatch, tmp_path):
         """不 mock `_enqueue_pipeline_task`：anchor 来源的 head 经 `_inject_issue_pr_env`
         仍保持新 head，滞后 provider 详情不把它拉回旧 head（QA 必修的回归闸）。"""
-        import src.api.a2a_dispatch as ad  # noqa: F401 - 确认真实模块可导入
+        import src.domains.runtime.a2a_dispatch as ad  # noqa: F401 - 确认真实模块可导入
         import src.api.session_store as ss
         import src.kernel.prompt_builder as pb
         from src.domains.runtime.engine import engine_select, instances as inst
@@ -373,7 +373,7 @@ class TestAnchorEnvSurvivesEnqueueAndConcurrency:
         monkeypatch.setattr(ss, "get_or_create_issue_session",
                             lambda *a, **k: {"id": "isess-7255"})
         monkeypatch.setattr(ss, "guard_issue_session_pointer", lambda *a, **k: "")
-        monkeypatch.setattr("src.api.event_store.update_event_config",
+        monkeypatch.setattr("src.domains.runtime.event_store.update_event_config",
                             lambda *a, **k: None)
         monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **k: "prompt-7255")
         monkeypatch.setattr(pb, "resolve_task_server_env",
@@ -410,7 +410,7 @@ class TestAnchorEnvSurvivesEnqueueAndConcurrency:
                                                           "last_commit": {"id": _OLD}}},
                            status="running")
         with _live(_NEW), \
-                patch("src.api.event_store.claim_pr_review_dedupe_guard",
+                patch("src.domains.runtime.event_store.claim_pr_review_dedupe_guard",
                       return_value={"claimed": False,
                                     "hit_created_at": "2026-12-17T08:00:00+00:00"}):
             out = ep.revalidate_pr_review_anchor(_REPO, evt, qa_skill="qa-cli", seq=seq)

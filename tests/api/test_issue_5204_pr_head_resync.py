@@ -195,7 +195,7 @@ def test_get_pull_cache_snapshot_confirmed_by_live_tip():
     _MID = "71c0de0000000000000000000000000000000000"
     pr_resync.remember_branch_tip("gitcode:o/hello", "feat/issue-17", _MID)
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _NEW
@@ -206,7 +206,7 @@ def test_get_pull_cache_equal_recorded_still_backsources_live_tip():
     # 缓存快照与记录 head 相等，但两者都落后真实分支 → 仍回源实时 tip（AC-1）
     pr_resync.remember_branch_tip("gitcode:o/hello", "feat/issue-17", _OLD)
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _NEW
@@ -227,7 +227,7 @@ def test_get_pull_cache_snapshot_live_unavailable_is_labeled_stale():
             return _detail()
         raise Exception("provider unavailable")
 
-    with patch.object(git_repo_api, "_vcs_req", _dead_vcs), \
+    with patch.object(git_repo_api, "_vcs_req", _dead_vcs), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _dead_vcs), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _OLD
@@ -240,7 +240,7 @@ def test_get_pull_cache_snapshot_live_unavailable_is_labeled_stale():
 
 def test_get_pull_resyncs_head_sha_to_remote_tip():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _NEW
@@ -251,8 +251,7 @@ def test_get_pull_resyncs_head_sha_to_remote_tip():
 
 def test_get_pull_missing_branch_warns_without_override():
     # 分支列表为空 + commits 404 → 分支不存在，保留旧 sha 但显式告警
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=[], commit_404=True)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=[], commit_404=True)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=[], commit_404=True)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["head"]["sha"] == _OLD
@@ -262,8 +261,7 @@ def test_get_pull_missing_branch_warns_without_override():
 def test_get_pull_consistent_head_no_warning():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _OLD}}]
     detail = _detail(sha=_OLD)
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=branches, detail=detail)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches, detail=detail)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches, detail=detail)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = get_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert "stale" not in resp
@@ -276,8 +274,7 @@ def test_list_pull_files_stale_refreshes_diff_and_sets_headers():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
     compare = {"files": [{"filename": "a.py", "patch": {"diff": "new-diff"}}]}
     response = Response()
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=branches, compare=compare)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches, compare=compare)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches, compare=compare)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
                                user={"id": 1}, p="gitcode", response=response)
@@ -295,8 +292,7 @@ def test_list_pull_files_consistent_keeps_envelope_shape():
     detail = _detail(sha=_OLD)
     files = [{"filename": "a.py", "patch": {"diff": "same-diff"}}]
     response = Response()
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=branches, detail=detail, files=files)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches, detail=detail, files=files)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches, detail=detail, files=files)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
                                user={"id": 1}, p="gitcode", response=response)
@@ -312,8 +308,7 @@ def test_list_pull_files_consistent_keeps_envelope_shape():
 def test_refresh_pull_reports_and_resyncs():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
     compare = {"commits": [{"sha": _NEW}]}
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=branches, compare=compare)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches, compare=compare)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=branches, compare=compare)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = refresh_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["refresh"]["refreshed"] is True
@@ -328,8 +323,7 @@ def test_refresh_pull_reports_and_resyncs():
 
 def test_refresh_pull_branch_missing_is_not_refreshed():
     # head 分支缺失：只告警不刷新，refreshed 必须为 False（QA 语义修正）。
-    with patch.object(git_repo_api, "_vcs_req",
-                      _fake_vcs(branches=[], commit_404=True)), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=[], commit_404=True)), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs(branches=[], commit_404=True)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = refresh_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["refresh"]["refreshed"] is False

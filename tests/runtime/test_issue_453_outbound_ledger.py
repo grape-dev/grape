@@ -49,8 +49,8 @@ db_lock = _DbLockProxy()
 # 模块级捕获 session_manager.db/db_lock 的已知模块（run_pipeline 写侧链路）：
 # 函数级 import 的模块自动经 session_manager 取到 mock，无需列举。
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -96,7 +96,7 @@ def _mock_db(monkeypatch):
         pass
     _conn.close()
 
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 from src.kernel import outbound_ledger as ol
 
@@ -567,7 +567,7 @@ def test_issue_iid_number_value_alignment():
 def test_multitask_patch_body_ledgered_gitcode():
     """S21-1：多任务模式 patch issue body（GitCode 版）→ issue_edit 记账。"""
     _clean()
-    from src.api import issues_center as ic
+    from src.domains.runtime import issues_center as ic
     import urllib.request as _ur_req
     fake_resp = MagicMock()
     # with urlopen(...) as resp → resp 是 fake_resp.__enter__() 的返回值（独立 mock）
@@ -581,7 +581,7 @@ def test_multitask_patch_body_ledgered_gitcode():
 def test_multitask_patch_body_ledgered_github():
     """S21-1：GitHub 版 _patch_github_issue_body 同样入账（provider=github）。"""
     _clean()
-    from src.api import issues_center as ic
+    from src.domains.runtime import issues_center as ic
     from src.domains.mgmt.user import repo_manager as rm
     with patch.object(rm, "_github_req", return_value={"number": 6, "body": "y"}):
         ic._patch_github_issue_body("tok", "test", "i453led", 6, "正文+标记")
@@ -650,7 +650,7 @@ def test_redispatch_normal_event_allows():
             "actor": "realuser05"}
     with patch.object(ev, "_load_event", return_value=_evt), \
          patch("src.api.deps.check_repo_access", return_value=None), \
-         patch("src.api.event_store.update_event_status", return_value=None), \
+         patch("src.domains.runtime.event_store.update_event_status", return_value=None), \
          patch("src.domains.runtime.engine.service.requeue_task", side_effect=RuntimeError("stop-here")):
         # 后续派发路径用 RuntimeError 截断（只验证 1.0a 不 409 拦截）
         try:
@@ -686,7 +686,7 @@ def test_redispatch_allows_internal_trigger_despite_skip_trace(reason):
             "actor": "realuser05"}
     with patch.object(ev, "_load_event", return_value=_evt), \
          patch("src.api.deps.check_repo_access", return_value=None), \
-         patch("src.api.event_store.update_event_status", return_value=None), \
+         patch("src.domains.runtime.event_store.update_event_status", return_value=None), \
          patch("src.domains.runtime.engine.service.requeue_task", side_effect=RuntimeError("stop-here")):
         try:
             ev.redispatch_event(3, user={"username": "admin"})
@@ -945,7 +945,7 @@ def test_bot_command_comment_not_executed():
     2.0b 在入口拦截之前，守卫缺失时副作用已发生——本用例钉死守卫存在。"""
     _clean()
     _executed = []
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
          patch.object(ic, "confirm_issue_done", side_effect=lambda *a, **k: _executed.append(a)):
         _run(_comment_payload("grape_bot", note="确认完成", num=15, cid=99931), "Note Hook")
@@ -955,7 +955,7 @@ def test_bot_command_echo_quoted_not_executed():
     """审查 D1 / S4-4：agent 引用用户原文（原文含 /cancel）→ 引用回声不执行指令。"""
     _clean()
     _executed = []
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
          patch.object(ic, "cancel_issue_task", side_effect=lambda *a, **k: _executed.append(a)):
         _run(_comment_payload("grape_bot", note="> 用户说：/cancel\n好的我来处理", num=16, cid=99932), "Note Hook")
@@ -965,7 +965,7 @@ def test_user_command_comment_executed():
     """审查 D1 / S4-5：用户真人评论含"确认完成"→ 指令正常执行（人类语义保留，无回归）。"""
     _clean()
     _executed = []
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
          patch.object(ic, "confirm_issue_done", side_effect=lambda *a, **k: _executed.append(a)):
         _run(_comment_payload("realuser11", note="确认完成", num=17, cid=99933), "Note Hook")
@@ -1001,9 +1001,9 @@ def test_redispatch_event_type_scoped():
             "status": "failed", "payload": "{}", "source": "gitcode", "actor": "realuser"}
     with patch.object(ev, "_load_event", return_value=_evt), \
          patch("src.api.deps.check_repo_access", return_value=None), \
-         patch("src.api.event_store.update_event_status", return_value=None), \
+         patch("src.domains.runtime.event_store.update_event_status", return_value=None), \
          patch("src.domains.runtime.engine.service.requeue_task", side_effect=RuntimeError("stop-here")), \
-         patch("src.api.event_pipeline.run_pipeline", return_value={"seq": 9, "ok": True}):
+         patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", return_value={"seq": 9, "ok": True}):
         try:
             ev.redispatch_event(3, user={"username": "admin"})
             blocked = False
@@ -1018,7 +1018,7 @@ def test_github_create_task_triggers_pipeline():
     """审查 P0-1：GitHub 仓建单后同步触发 pipeline——run_pipeline 曾误缩进进
     GitCode 分支，GitHub 建单不再触发（缩进回归）。本用例直调 create_task_via_issue
     的 GitHub 路径，断言 run_pipeline 被调用。"""
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     _called = []
     with patch.object(ic, "_create_issue_unified", return_value={"number": 77}), \
          patch.object(ic, "_find_open_issue_by_title", return_value=None), \
@@ -1029,7 +1029,7 @@ def test_github_create_task_triggers_pipeline():
          patch.object(ic, "_ensure_task_conversation", return_value=""), \
          patch.object(ic, "_attach_list", return_value=[]), \
          patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=None):
-        from src.api.issues_center import TaskCreateBody
+        from src.domains.runtime.issues_center import TaskCreateBody
         _b = TaskCreateBody(repo_key="github:test/i453gh", title="测试需求", description="测试描述")
         import asyncio
         try:

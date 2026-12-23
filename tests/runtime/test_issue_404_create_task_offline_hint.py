@@ -28,10 +28,10 @@ def _patch_scenes_module(monkeypatch, cfgs, pool_results):
     """patch get_pipeline_config / engine_select 判定函数。
 
     get_scenes / get_pipeline_config 在路由函数体内 import，须 patch 源模块
-    src.api.pipeline_config；engine_select 判定函数同样在函数体内 import，
+    src.domains.mgmt.pipeline_config；engine_select 判定函数同样在函数体内 import，
     patch src.domains.runtime.engine.engine_select。
     """
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.domains.runtime.engine.engine_select as es
 
     monkeypatch.setattr(pc, "get_pipeline_config",
@@ -141,7 +141,7 @@ def test_pool_check_exception_degrades(monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(es, "get_scene_pool_engine_ids", _boom)
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.domains.mgmt.routes.scenes as scenes_mod
     monkeypatch.setattr(pc, "get_scenes", lambda repo_key="": scene_list)
     monkeypatch.setattr(pc, "get_pipeline_config",

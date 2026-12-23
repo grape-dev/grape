@@ -236,7 +236,7 @@ def test_a2a_endpoint_returns_409_already_taken_over():
 
 
 def test_pipeline_status_ignores_skipped_and_locks_running():
-    from src.api.pipeline_status import (
+    from src.domains.runtime.pipeline_status import (
         STATUS_COMPLETED, STATUS_RUNNING, compute_node_statuses,
     )
 
@@ -402,7 +402,7 @@ def test_redispatch_blocked_under_active_takeover(monkeypatch):
 def test_redispatch_allowed_after_takeover_closed(monkeypatch):
     """R1 对照组：接管已结束 → 同一重派正常推进（证明不是一刀切拦截）。"""
     from src.api import deps as _deps
-    from src.api import event_store as est
+    from src.domains.runtime import event_store as est
     from src.domains.mgmt.user import db as udb
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.pipeline import event_pipeline as ep
@@ -562,7 +562,7 @@ def _patch_a2a_legacy(monkeypatch, kind):
 
 def test_a2a_direct_skips_and_does_not_start_agent_under_takeover(monkeypatch):
     """R3：direct 分支守门命中后必须不调用 start_direct_agent。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = 770300
     _seed_event(seq, status="running")
@@ -585,7 +585,7 @@ def test_a2a_direct_skips_and_does_not_start_agent_under_takeover(monkeypatch):
 
 def test_a2a_remote_returns_skipped_under_takeover(monkeypatch):
     """R3：remote/广播分支入队被守门 → 返回非 ok（skipped），不建 task。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = 770301
     _seed_event(seq, status="running")

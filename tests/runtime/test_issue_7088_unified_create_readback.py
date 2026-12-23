@@ -54,17 +54,17 @@ def _fresh(test_func):
 
 
 def _create(readback, body_overrides):
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     body = TaskCreateBody(repo_key=REPO, title="Issue7088 Test Task",
                           description="Test description", **body_overrides)
     with patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                return_value={"number": 500}), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.get_issue",
                return_value=readback), \
-         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-         patch("src.api.issues_center._get_issue_title", return_value=""):
+         patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+         patch("src.domains.runtime.issues_center._get_issue_title", return_value=""):
         return asyncio.run(create_task_via_issue(body, USER))
 
 

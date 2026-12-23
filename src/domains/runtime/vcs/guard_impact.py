@@ -99,7 +99,8 @@ def _decode_content(item: dict, path: str = "") -> str:
 
 def fetch_guard_scripts(repo_key: str, ref: str, token: str = "",
                         provider: str = "") -> dict:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p
@@ -160,7 +161,8 @@ def fetch_guard_scripts(repo_key: str, ref: str, token: str = "",
 
 def delete_issue_artifacts(repo_key: str, ref: str, entries, token: str = "",
                            provider: str = "", message: str = "") -> dict:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p
@@ -201,7 +203,8 @@ def assess_guard_impact(repo_key: str, ref: str, target_paths,
 
 def list_issue_artifacts(repo_key: str, ref: str, issue_number, token: str = "",
                          provider: str = "") -> list[dict]:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p

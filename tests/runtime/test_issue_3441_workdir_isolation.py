@@ -18,7 +18,7 @@ from src.domains.runtime.engine.dependency_check import (
     DependencyError,
     validate_task_dependencies,
 )
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 
 def _base_task(**kw):

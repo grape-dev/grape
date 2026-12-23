@@ -3,9 +3,9 @@ import json, os
 import pytest
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline
+from src.domains.runtime.pipeline import event_pipeline
 from src.domains.runtime.engine import service
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 
 
 def _evt_body(issue_id="#5", etype="issue_opened"):

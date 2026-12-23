@@ -70,7 +70,7 @@ class TestEventPipelineReExport:
         assert ep_eai is de_eai
 
     def test_event_pipeline_no_definitions(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         tree = ast.parse(source)
         defined_funcs = set()
@@ -82,7 +82,7 @@ class TestEventPipelineReExport:
         assert "_execute_agent_inner" not in defined_funcs
 
     def test_no_direct_pool_definition(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         assert "ThreadPoolExecutor(" not in source
 
@@ -99,7 +99,7 @@ class TestLocalClaimerImport:
 class TestCallSiteMigration:
 
     def test_no_start_direct_agent_calls_in_run_pipeline(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         assert "start_direct_agent(_execute_agent" not in source
 
@@ -200,12 +200,12 @@ class TestFailureFinalizationRuntimePath:
         )
 
         fake_modules = {
-            "src.api.event_pipeline": ep,
+            "src.domains.runtime.pipeline.event_pipeline": ep,
             "src.domains.runtime.engine.executor": mock.MagicMock(stream_devops_agent=fake_stream),
             "src.kernel.prompt_builder": mock.MagicMock(
                 build_devops_agent_prompt=lambda *a, **k: "test prompt"
             ),
-            "src.api.event_store": es,
+            "src.domains.runtime.event_store": es,
             "src.domains.runtime.engine.instances": mock.MagicMock(
                 runtime_instance_name=lambda *a, **k: "test-engine"
             ),
@@ -216,7 +216,7 @@ class TestFailureFinalizationRuntimePath:
             "src.domains.mgmt.auth.grape_account_db": mock.MagicMock(),
             "src.api.deps": mock.MagicMock(),
             "src.domains.runtime.engine.repogit": mock.MagicMock(),
-            "src.api.auth_token": mock.MagicMock(
+            "src.kernel.auth_sdk.auth_token": mock.MagicMock(
                 issue_session_token=lambda *a, **k: "tk_test"
             ),
             "src.domains.insight.observability.master_usage": mock.MagicMock(

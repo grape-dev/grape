@@ -255,7 +255,7 @@ class TestPRReviewDedupeUnit:
             seq = c.lastrowid
             # Issue #7083：生产由 append_event 同事务登记独立账本；直插事件需同步模拟。
             # 账本保留事件粒度（主键含 event_seq、键用 SHA-256），同键多事件各一行。
-            from src.api.event_store import _pr_review_dedupe_hash
+            from src.domains.runtime.event_store import _pr_review_dedupe_hash
             c.execute(
                 "INSERT INTO grape_t_pr_review_dedupe_keys "
                 "(repo_key, dedupe_hash, dedupe_key, event_seq, claim_token, created_at) "
@@ -399,7 +399,7 @@ class TestPRReviewDedupeUnit:
 
     def test_guard_atomic_claim_single_winner(self):
         """并发同键守卫：唯一约束原子抢占，多 token 仅一次 claimed（审查 §2）。"""
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         import src.domains.runtime.pipeline.event_pipeline as ep
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-race", "qa-cli")
         results = [claim_pr_review_dedupe_guard(_REPO, key, 600, f"tok-{i}")
@@ -426,7 +426,7 @@ class TestPRReviewDedupeUnit:
     def test_failed_event_steals_stale_guard(self):
         """既有登记为 failed 终态：按登记事件记录的旧 token 条件窃取守卫，允许立即重派。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-fail", "qa-cli")
         self._seed_registered_event(key, status="failed", claim_token="old-token")
         old = claim_pr_review_dedupe_guard(_REPO, key, 600, "old-token")
@@ -443,7 +443,7 @@ class TestPRReviewDedupeUnit:
         """QA 第三轮 Required：failed 登记 + 守卫已被**另一 token** 抢占（并发
         in-flight、事件尚未落库）→ 第二个闸门必须 skip，不得窃走守卫双派发。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-fail2", "qa-cli")
         # 既有 failed 登记（记录旧 token T1）
         self._seed_registered_event(key, status="failed", claim_token="T1")
@@ -458,14 +458,14 @@ class TestPRReviewDedupeUnit:
         detail = _skips()[-1][1]
         assert "reason=duplicate_pr_head" in detail and "status=in_flight" in detail, detail
         # 守卫仍归 W2（T2），未被 W3 窃走
-        from src.api.event_store import find_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import find_pr_review_dedupe_guard
         assert find_pr_review_dedupe_guard(_REPO, key).get("claim_token") == "T2"
 
     def test_failed_registration_without_token_fails_closed(self):
         """升级前落库的终态登记无 claim_token 记录：不窃取守卫（fail-closed，
         窗口后自愈），避免对旧事件退回「读当前守卫行」的无条件窃取。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-legacy", "qa-cli")
         self._seed_registered_event(key, status="failed")  # 无 token 字段
         claim_pr_review_dedupe_guard(_REPO, key, 600, "legacy-guard-token")
@@ -478,7 +478,7 @@ class TestPRReviewDedupeUnit:
         """孤儿守卫（闸门抢到守卫后异常、事件未落库）：窗口内 fail-closed 拦截
         并留痕，窗口过后守卫过期自愈、允许重派（QA 第三轮判断项补测）。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import claim_pr_review_dedupe_guard
+        from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-orphan", "qa-cli")
         # 模拟：闸门抢到守卫后主路由前异常 → 无账本登记，守卫成孤儿
         assert claim_pr_review_dedupe_guard(_REPO, key, 600, "orphan-token").get("claimed")
@@ -567,7 +567,7 @@ class TestPRReviewDedupeUnit:
         """Issue #7083：事件落库同事务登记账本；账本保留事件粒度，同键多事件各
         一行，查询返回全部（seq DESC），同一 (键, 事件) 重入幂等。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-write", "qa-cli")
         payload = {"_pr_review_dedupe_keys": {"qa-cli": key},
                    "_pr_review_dedupe_claim_token": "tok-write"}

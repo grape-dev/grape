@@ -116,7 +116,7 @@ def test_pushdown_failure_still_scopes_to_scene(monkeypatch):
     """下推失败（如 MySQL 5.7 语法错）回落全仓时，场景页不得串出别的场景。"""
     _patch_common(monkeypatch, _seed_two_scenes())
     # 场景配置查询会摸真实 db_lock（本测试用 nullcontext 替换），这里直接打桩
-    monkeypatch.setattr("src.api.pipeline_config.get_pipeline_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_pipeline_config", lambda *a, **k: None)
 
     def _boom(*a, **k):
         raise RuntimeError("(1064, 'You have an error in your SQL syntax')")

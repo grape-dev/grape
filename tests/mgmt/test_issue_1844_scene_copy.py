@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from src.api.main import app  # noqa: E402
 from src.api.deps import require_no_session_token, require_org_member  # noqa: E402
-from src.api.pipeline_config import (  # noqa: E402
+from src.domains.mgmt.pipeline_config import (  # noqa: E402
     create_custom_scene, invalidate_scene_cache)
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 

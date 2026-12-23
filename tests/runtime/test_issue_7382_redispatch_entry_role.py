@@ -4,9 +4,9 @@
 重派入口不再硬编码 vod：角色取第一个 enabled 且可派发的节点（口径同
 `_scene_entry_role`），入队技能取该节点自身 skill，入口不可解析时回落 vod。
 """
-import src.api.event_store as event_store
-import src.api.issues_center as issues_center
-import src.api.pipeline_config as pipeline_config
+import src.domains.runtime.event_store as event_store
+import src.domains.runtime.issues_center as issues_center
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 import src.domains.mgmt.public as mgmt_public
 import src.domains.runtime.engine.engine_select as engine_select

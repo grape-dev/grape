@@ -76,18 +76,18 @@ def _raw_config(payload):
 
 def _create_task(scene_id, title="T7659"):
     import asyncio
-    from src.api.issues_center import create_task_via_issue, TaskCreateBody
+    from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
     from src.api import session_store as _ss
     calls = []
 
     def _fake_set(rk, iid, sid, scene_user_id=None):
         calls.append((rk, iid, sid))
 
-    with patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-         patch("src.api.issues_center._create_issue_unified", return_value={"number": 7659}), \
+    with patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 7659}), \
          patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-         patch("src.api.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}), \
+         patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+         patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", return_value={"seq": 0, "ok": True}), \
          patch("src.domains.runtime.scene_precheck.precheck_scene",
                return_value={"ok": True}), \
          patch.object(_ss, "set_issue_scene", side_effect=_fake_set):
@@ -194,7 +194,8 @@ def test_create_task_explicit_scene_ignores_invalid_fallback():
 
 def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import session_store
 
     nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
@@ -220,7 +221,8 @@ def test_issue_opened_binds_fallback_and_skips_recommend(monkeypatch):
 
 def test_issue_opened_without_fallback_keeps_recommend(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import session_store
 
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
@@ -267,7 +269,8 @@ def test_issue_opened_switch_on_invalid_fallback_errors(monkeypatch):
 def test_issue_opened_no_scenes_errors_even_when_switch_off(monkeypatch):
     """开关关但仓库零场景：不空转智能推荐，直接阻断。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import session_store
 
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **k: ("", 0))
@@ -329,7 +332,8 @@ def test_stage_guard_bypasses_checks_for_scene_required_error(monkeypatch):
 def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
     """仓库已配 dev_scene 且开关开：真实无绑定时应先落兜底，而非被 dev_scene 抢先。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import session_store
 
     nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
@@ -356,7 +360,8 @@ def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
 def test_issue_opened_switch_off_goes_recommend_even_with_dev_scene(monkeypatch):
     """开关关：一律走智能推荐，不再用仓库 dev_scene 作隐式默认。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import session_store, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import session_store
 
     nodes = [{"id": "coding", "tag": "coding", "skill": "coding-cli"}]
     monkeypatch.setattr(session_store, "get_issue_bound_scene", lambda *a, **k: ("", 0))
@@ -396,7 +401,7 @@ def test_sanitize_keeps_switch_on_when_fallback_invalid(monkeypatch):
                 (fb, rules, use_fallback_as_default))),
     })()
     monkeypatch.setattr(pb, "_tokens", fake_tokens)
-    monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda *a, **k: [{"id": FB_SCENE}])
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scenes", lambda *a, **k: [{"id": FB_SCENE}])
 
     out = pb._sanitize_recommend_config(REPO)
     assert out is None
@@ -417,7 +422,7 @@ def test_sanitize_keeps_switch_when_fallback_valid(monkeypatch):
                 (fb, rules, use_fallback_as_default))),
     })()
     monkeypatch.setattr(pb, "_tokens", fake_tokens)
-    monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda *a, **k: [{"id": FB_SCENE}])
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scenes", lambda *a, **k: [{"id": FB_SCENE}])
 
     out = pb._sanitize_recommend_config(REPO)
     assert out["fallback_scene"] == FB_SCENE

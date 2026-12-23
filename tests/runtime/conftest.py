@@ -57,14 +57,14 @@ def patch_dispatch(monkeypatch):
     """
 
     def _patch(*, enqueued=None, stub_apply=True, task_id="t_fake_dispatch"):
-        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.a2a_dispatch as ad
 
         if stub_apply:
             monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
         monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
-        monkeypatch.setattr("src.api.event_store.find_terminal_event_replay",
+        monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay",
                             lambda *a, **k: {})
-        monkeypatch.setattr("src.api.event_store.is_event_reissue",
+        monkeypatch.setattr("src.domains.runtime.event_store.is_event_reissue",
                             lambda *a, **k: False)
         monkeypatch.setattr("src.api.a2a_terminal_guard.guard_terminal_dispatch",
                             lambda *a, **k: {})

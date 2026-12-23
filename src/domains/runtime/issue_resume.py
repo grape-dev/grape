@@ -3,8 +3,8 @@ from __future__ import annotations
 import json as _json
 import urllib.request
 
-from src.api.event_store import get_events
-from src.api.pipeline_config import get_pipeline_config
+from src.domains.runtime.event_store import get_events
+from src.domains.mgmt.pipeline_config import get_pipeline_config
 from src.api.session_store import get_issue_scene, set_issue_stage
 from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
 from src.kernel.config import log

@@ -226,7 +226,7 @@ class TestDerivedA2AActorBackfill:
             db.commit()
 
     def test_subscription_actor_and_payload_backfill(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         self._seed_dispatch_repo()
         _seed_issue(created_by="creator_user")
         evt = {"repo_key": _REPO_KEY, "issue_id": "#5",
@@ -244,7 +244,7 @@ class TestDerivedA2AActorBackfill:
         assert json.loads(row[1]).get("account") == "creator_user"
 
     def test_pr_subscription_actor_and_payload_backfill(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         _seed_issue(created_by="creator_user")
         evt = {"repo_key": _REPO_KEY, "actor": "pr_actor",
                "payload": {"repository": "owner/repo", "issue_number": "5",
@@ -264,7 +264,7 @@ class TestDerivedA2AActorBackfill:
         assert json.loads(row[1]).get("account") == "pr_actor"
 
     def test_vod_redispatch_actor_and_payload_backfill(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         _seed_issue(created_by="creator_user")
         captured = {}
         evt = {"repo_key": _REPO_KEY, "actor": "",
@@ -275,7 +275,7 @@ class TestDerivedA2AActorBackfill:
             captured.update(kwargs)
             return 1
 
-        with patch("src.api.event_store.append_event", side_effect=_capture_append), \
+        with patch("src.domains.runtime.event_store.append_event", side_effect=_capture_append), \
              patch("src.api.session_store.get_issue_scene", return_value=("default", 1)), \
              patch.object(ep, "_evaluate_skill_scope",
                           return_value={"ok": True, "reason": ""}), \
@@ -286,7 +286,7 @@ class TestDerivedA2AActorBackfill:
         assert captured.get("payload", {}).get("account") == "creator_user"
 
     def test_failed_task_env_account_uses_resolved_actor(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         _seed_issue(created_by="creator_user")
         evt = {"type": "a2a_event", "actor": "",
                "payload": {"repository": "owner/repo", "issue_number": "5", "account": ""},

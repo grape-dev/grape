@@ -26,7 +26,7 @@ def _resolve_repo_copy(scene_value: str, repo_key: str) -> str:
     三张表都归 mgmt，SQL 只在 `src.domains.mgmt.public` 留一份（任意拓扑原语）；
     本函数只保留匹配链规则，不再持有数据库句柄。
     """
-    from src.api.pipeline_config import scene_exists_in_repo
+    from src.domains.mgmt.pipeline_config import scene_exists_in_repo
     if scene_exists_in_repo(scene_value, repo_key):
         return ""  # 正常绑定，无需修复
     from src.domains.mgmt import public as mgmt_public
@@ -93,7 +93,7 @@ def repair_scene_bindings() -> dict:
     # 修复后清场景缓存，确保派发侧立即按新绑定解析
     if repos_fixed or issues_fixed:
         try:
-            from src.api.pipeline_config import invalidate_scene_cache
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache
             invalidate_scene_cache("", "")
         except Exception as _e:
             log.warning(f"repair_scene_bindings: cache invalidate failed: {_e}")

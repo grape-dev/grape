@@ -450,7 +450,7 @@ class TestHelpers:
             fake_api = MagicMock()
             fake_api.send_card_to_user = AsyncMock()
             with patch("src.domains.runtime.im.engine_wiring.feishu_api", return_value=fake_api), \
-                 patch("src.api.issues_center._get_feishu_open_id", return_value="ou_1"):
+                 patch("src.domains.runtime.issues_center._get_feishu_open_id", return_value="ou_1"):
                 asyncio.run(_push_reply_to_feishu({"id": "c1", "im_channel_id": "oc_x"},
                                                   {"id": 1, "username": "u"}, "hi"))
             fake_api.send_card_to_user.assert_awaited_once()

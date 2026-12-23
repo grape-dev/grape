@@ -18,7 +18,7 @@ QA_HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
 def append_qa_event(result="QA 复审完成", head=QA_HEAD, status="completed",
                     key="", extra_payload=None, pr=QA_PR):
     """落一条 completed QA a2a 事件，供同 head 判重门禁用例复用。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     payload = {"issue_number": "5", "pr_number": pr, "context": result}
     if head:
@@ -156,7 +156,7 @@ class A2AGuardTestBase:
 
     def _seed_event(self, agent="qa", status="running", issue_id="#5",
                     scene_id=""):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event",
             title=f"A2A: {agent}", issue_id=issue_id,

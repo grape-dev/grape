@@ -143,7 +143,7 @@ class TestNoActiveStageRouting:
         assert _resolve_issue_stage_agent(RK, "issue_comment", payload, "issue") == ""
 
     def test_pipeline_records_no_active_stage_skip(self, monkeypatch):
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         _clean()
         monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.public.get_all_bot_usernames",
@@ -310,7 +310,7 @@ class TestPipelineCommentIncrementIntegration:
             db.commit()
 
     def _run(self, monkeypatch, note, cid=6072101, author="alice"):
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.public.get_all_bot_usernames",
                             lambda: ["grape_bot"])
@@ -354,7 +354,7 @@ class TestPipelineCommentIncrementIntegration:
         构造「评论作者=bot、webhook 操作者=托管人」的真实形态（user-token 仓回执），
         actor 判定为人类、不触发 self_loop，必须由作者过滤在 L1 拦下。
         """
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         _clean()
         self._seed_stage()
         monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: None)

@@ -1539,7 +1539,7 @@ def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
            int(untracked_count or 0)) <= 0:
         return
     try:
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         append_event(
             repo_key=repo_key, event_type="workspace_archive",
             title=f"worktree bundle archive: issue #{issue_num} {agent_type or ''}".strip(),

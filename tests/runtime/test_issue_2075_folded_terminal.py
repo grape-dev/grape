@@ -308,7 +308,7 @@ class TestFoldedDispatchGuard(A2AGuardTestBase):
     def test_run_a2a_dispatch_short_circuits_on_marker(self):
         self._seed_marker()
         try:
-            from src.api.a2a_dispatch import run_a2a_dispatch
+            from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
             res = run_a2a_dispatch(REPO_KEY, 0, "coding", {}, issue_number="5")
             assert res["status"] == "skipped", res
             assert res["skipped"] == "folded_terminal", res

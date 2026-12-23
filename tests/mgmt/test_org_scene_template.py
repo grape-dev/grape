@@ -46,7 +46,7 @@ def _clean():
 
 
 def _cleanup():
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
     with db_lock:
         c = db.cursor()
@@ -85,7 +85,7 @@ def _seed_managed_repo(repo_key: str, *, org_id: int = 0, is_org_repo: int = 0):
 
 
 def _seed_org_scene() -> int:
-    from src.api.pipeline_config import create_org_scene
+    from src.domains.mgmt.pipeline_config import create_org_scene
     from src.domains.mgmt.user.org_db import create_org, update_org_provision_fields
 
     org = create_org(name="Issue 2118 Org", slug=ORG_SLUG, owner_id=UID)
@@ -109,7 +109,7 @@ def _seed_org_scene() -> int:
 
 
 def _seed_standard_scene(repo_key: str):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
 
     nodes = [
         {
@@ -134,7 +134,7 @@ def _seed_standard_scene(repo_key: str):
 
 
 def test_org_scene_nodes_are_complete_and_dispatchable():
-    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
     from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES
 
     assert [n["id"] for n in ORG_SCENE_NODES] == [
@@ -159,7 +159,7 @@ def test_org_scene_nodes_are_complete_and_dispatchable():
 
 
 def test_pipelines_org_matches_code_constant_and_is_unbound():
-    from src.api.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (
         ORG_SCENE_NODES,
         get_pipeline_config,
         get_scene_engine_binding,
@@ -184,7 +184,7 @@ def test_pipelines_org_matches_code_constant_and_is_unbound():
 
 def test_official_org_scene_seed_is_incremental_and_idempotent():
     from src.api import db_setup
-    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
     from src.domains.mgmt.user.db import set_meta_value
 
     set_meta_value("scene_market_seeded", "1")
@@ -267,7 +267,7 @@ def test_org_scene_market_template_is_hidden_and_not_applicable():
 
 
 def test_create_org_scene_persists_complete_nodes_and_org_metadata():
-    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
 
     org_id = _seed_org_scene()
     with db_lock:
@@ -286,7 +286,7 @@ def test_create_org_scene_persists_complete_nodes_and_org_metadata():
 
 def test_org_scene_node_names_are_normalized_to_tags():
     """存量组织场景的中文节点名归一为 vod/issue/coding/qa（幂等）。"""
-    from src.api.pipeline_config import get_pipeline_config, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import get_pipeline_config, invalidate_scene_cache
     from src.domains.mgmt import public as mgmt_public
 
     _seed_org_scene()
@@ -321,7 +321,7 @@ def test_org_scene_node_names_are_normalized_to_tags():
 
 
 def test_two_node_simplified_template_can_be_created_with_skip():
-    from src.api.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (
         create_custom_scene,
         get_next_node,
         get_pipeline_config,
@@ -396,7 +396,7 @@ def test_org_entry_requires_matching_org_repo_and_org_scene():
     from fastapi import HTTPException
 
     from src.api.org_context import validate_org_scene_entry
-    from src.api.pipeline_config import create_org_scene
+    from src.domains.mgmt.pipeline_config import create_org_scene
 
     org_id = _seed_org_scene()
     selected = validate_org_scene_entry(
@@ -451,7 +451,7 @@ def test_ordinary_repo_scene_entry_is_unchanged():
 def test_team_org_plain_scene_entry_survives_org_id_backfill():
     """Issue #5485: ownership backfill must not turn a plain scene into an org scene."""
     from src.api.org_context import validate_org_scene_entry
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     from src.domains.mgmt import public as mgmt_public
 
     org_id = _seed_org_scene()
@@ -513,7 +513,7 @@ def test_org_scene_metadata_lookup_failure_is_fail_closed(monkeypatch, caplog):
 def test_existing_org_scene_type_is_migrated():
     """存量 org 场景（provision 已完成、未重跑）启动迁移为 scene_type=org。"""
     from src.api.db_setup import _fn_migrate_org_scene_type
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
 
     _seed_org_scene()
     _seed_standard_scene(ORG_REPO_KEY)
@@ -556,7 +556,7 @@ def test_legacy_org_scene_gets_vod_node_migration(monkeypatch):
     """Issue #2321：存量 3 节点组织场景启动迁移为 4 节点（幂等 + 审计摘要）。"""
     from src.api import db_setup
     from src.api.db_setup import _fn_migrate_org_scene_vod_node
-    from src.api.pipeline_config import ORG_SCENE_NODES, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES, invalidate_scene_cache
 
     audits = []
     monkeypatch.setattr(
@@ -627,7 +627,7 @@ def test_legacy_org_scene_gets_vod_node_migration(monkeypatch):
 def test_vod_migration_skips_custom_org_scene_nodes():
     """Issue #2321：自定义/精简组织场景不能被迁移覆盖。"""
     from src.api.db_setup import _fn_migrate_org_scene_vod_node
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
 
     custom_scene_id = "custom-org-custom-2118"
     custom_nodes = [
@@ -664,7 +664,7 @@ def test_vod_migration_skips_custom_org_scene_nodes():
 def test_official_org_template_refresh_migration_updates_existing_org_row():
     """Issue #2321：注册式迁移 202611260002 刷新存量官方 org 模板行。"""
     from src.api import db_setup
-    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
 
     mig = next(m for m in db_setup._MIGRATIONS
                if m.version == "202611260002")
@@ -698,7 +698,7 @@ def test_create_issue_route_allows_org_repo_with_standard_scene(monkeypatch):
     组织级应当具备普通仓库的全部 Grape 能力（组织仓库 main 分支本就留给组织
     自己开发）；只有「组织场景落到普通仓库」才继续拒绝（见下一个用例）。
     """
-    from src.api import issues_center
+    from src.domains.runtime import issues_center
 
     org_id = _seed_org_scene()
     _seed_standard_scene(ORG_REPO_KEY)
@@ -733,7 +733,7 @@ def test_create_issue_route_allows_org_repo_with_standard_scene(monkeypatch):
 
 
 def test_scene_is_org_scoped_detects_file_and_market_templates():
-    from src.api.pipeline_config import scene_is_org_scoped, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import scene_is_org_scoped, invalidate_scene_cache
 
     invalidate_scene_cache()
     assert scene_is_org_scoped("org") is True, "官方 org 文件模板必须被识别为组织场景"
@@ -749,8 +749,8 @@ def test_user_created_scene_in_org_repo_runs_normally():
     但 org_id 只是归属标记、不等于组织场景。因此入口必须放行、预检与普通仓库同口径。
     """
     from src.api.org_context import validate_org_scene_entry
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
-    from src.api.scene_precheck import precheck_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.runtime.scene_precheck import precheck_scene
 
     org_id = _seed_org_scene()
     scene_id = "custom-user-created-org-repo"
@@ -810,7 +810,7 @@ def test_ordinary_repo_cannot_reference_org_market_template():
     from fastapi import HTTPException
 
     from src.api.org_context import validate_org_scene_entry
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
     _seed_managed_repo(NORMAL_REPO_KEY)   # 非组织仓库
     invalidate_scene_cache("org", NORMAL_REPO_KEY)
@@ -823,8 +823,8 @@ def test_ordinary_repo_cannot_reference_org_market_template():
 
 def test_scene_precheck_blocks_normal_repo_on_org_template():
     """预校验对「普通仓库 + 组织模板」fail-closed，附可读 reason_code。"""
-    from src.api.scene_precheck import precheck_scene
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.runtime.scene_precheck import precheck_scene
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
     _seed_managed_repo(NORMAL_REPO_KEY)
     invalidate_scene_cache("org", NORMAL_REPO_KEY)
@@ -837,8 +837,8 @@ def test_scene_precheck_blocks_normal_repo_on_org_template():
 
 def test_create_issue_route_rejects_normal_repo_with_org_template(monkeypatch):
     """真实创建入口：普通仓库引用 org 模板 → 400，且不产生 VCS/DB 副作用。"""
-    from src.api import issues_center
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.runtime import issues_center
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
     _seed_managed_repo(NORMAL_REPO_KEY)
     invalidate_scene_cache("org", NORMAL_REPO_KEY)
@@ -868,7 +868,7 @@ def test_create_issue_route_rejects_normal_repo_with_org_template(monkeypatch):
 
 def test_set_org_scene_work_branch_is_idempotent():
     """默认分支落定后回填场景工作分支，重复调用不应报错/漂移。"""
-    from src.api.pipeline_config import set_org_scene_work_branch
+    from src.domains.mgmt.pipeline_config import set_org_scene_work_branch
 
     _seed_org_scene()
     assert set_org_scene_work_branch(ORG_SCENE_ID, ORG_REPO_KEY, "grape-org")
@@ -885,7 +885,7 @@ def test_set_org_scene_work_branch_is_idempotent():
 
 def test_missing_org_template_node_is_filled_and_skip_variant_untouched():
     """Issue #7401：3 节点存量组织场景补到标准 4 节点；2 节点（含无 skip）不动。"""
-    from src.api.pipeline_config import ORG_SCENE_NODES
+    from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
     from src.domains.mgmt import public as mgmt_public
 
     _seed_managed_repo(ORG_REPO_KEY)

@@ -121,7 +121,7 @@ def _raw_env_extra(task_id: str):
 
 
 def _expire_token(token):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     with db_lock:
         db.cursor().execute(
             "UPDATE session_api_tokens SET expires_at='0' WHERE token_sha256=?",
@@ -188,7 +188,7 @@ def test_encryption_failure_fails_task_without_plaintext_fallback(monkeypatch, o
 def test_direct_and_failed_task_rows_keep_acceptance_sql_zero():
     """验收证据（QA #3770 审查 R2）：触发 direct/failed 任务后，验收口径 SQL = 0
     ——写入侧清单收全，任何入口不再产生「非空且非 enc:v1:」的行。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     evt = {"type": "issue_opened", "issue_id": "#3770",
            "repository": "gitcode:owner/test-3770-envextra"}
 
@@ -218,7 +218,7 @@ def test_direct_task_encrypt_failure_falls_back_to_empty_not_plaintext(
         monkeypatch, outcomes):
     """写入侧 fail-closed：direct 任务 env_extra 加密失败 → 落空串 + 计数
     write_refused，任务行仍创建、绝不回落明文。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
 
     def _boom(_env):
         raise RuntimeError("kms down")

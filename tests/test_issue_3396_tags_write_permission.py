@@ -188,7 +188,7 @@ class TestPutTagsPermissionMatrix:
 class TestAdminJwtFastPath:
     def test_platform_admin_jwt_bypasses_grape_account_lookup(self):
         """平台管理员持 admin JWT（admin_accounts 独立身份）→ 直接放行（不经 grape_accounts 校验）。"""
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM admin_accounts WHERE username='b3396w-admin'")
@@ -205,7 +205,7 @@ class TestAdminJwtFastPath:
 
     def test_stale_admin_token_version_rejected(self):
         """admin token_version 与 admin_accounts 不一致 → 不走管理员通道，回落用户通道 → 401。"""
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM admin_accounts WHERE username='b3396w-admin'")

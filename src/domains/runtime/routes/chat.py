@@ -57,7 +57,7 @@ from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel
 
-from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.deps import check_repo_access, get_current_user_or_api_key, require_no_session_token
 
 
 from src.domains.mgmt import public as mgmt_public
@@ -316,7 +316,6 @@ class NewConversationBody(BaseModel):
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
     if body.repo_key:
-        from src.api.deps import check_repo_access
         check_repo_access(user, body.repo_key)
     cid = create_conversation(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
@@ -341,9 +340,8 @@ def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(re
     会话被删除后，Task Center 双击跳转时调用此接口重建「Issue #N」会话，
     并写入任务上下文消息 + 从 GitCode Issue 补拉 agent 评论。
     """
-    from src.api.issues_center import _ensure_task_conversation, _get_issue_title
+    from src.domains.runtime.issues_center import _ensure_task_conversation, _get_issue_title
     from src.kernel.repo_key import to_repo_key
-    from src.api.deps import check_repo_access
     check_repo_access(user, body.repo_key)
     rk = to_repo_key(body.repo_key)
     title = ""
@@ -605,7 +603,7 @@ async def _push_reply_to_feishu(conv: dict | None, user: dict, text: str):
         im_channel_id = (conv or {}).get("im_channel_id", "")
         if not im_channel_id:
             return
-        from src.api.issues_center import _get_feishu_open_id
+        from src.domains.runtime.issues_center import _get_feishu_open_id
         _repo_key = (conv or {}).get("repo_key", "")
         open_id = _get_feishu_open_id(user.get("username", ""), _repo_key)
         if not open_id and im_channel_id.startswith("ou_"):
@@ -929,7 +927,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         _dev_action = command_action(_dev_cmd)
         if _dev_action == "confirm_done":
             try:
-                from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
                 confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent",
                                    extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                 add_message(conv_id, "assistant", "✅ 任务已确认完成")
@@ -938,7 +936,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 _chat_log.warning(f"Chat command confirm_done failed: {_e}")
         elif _dev_action == "cancel_task":
             try:
-                from src.api.issues_center import cancel_issue_task
+                from src.domains.runtime.issues_center import cancel_issue_task
                 cancel_issue_task(_task_repo_key, _task_issue_num)
                 add_message(conv_id, "assistant", "任务已取消")
                 return {"conversation_id": conv_id, "reply": "任务已取消", "task_command": "cancel"}
@@ -946,7 +944,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 _chat_log.warning(f"Chat command cancel failed: {_e}")
         elif _dev_action == "resume_task":
             try:
-                from src.api.issues_center import resume_issue_task
+                from src.domains.runtime.issues_center import resume_issue_task
                 resume_issue_task(_task_repo_key, _task_issue_num)
                 add_message(conv_id, "assistant", "任务已恢复")
                 return {"conversation_id": conv_id, "reply": "任务已恢复", "task_command": "resume"}

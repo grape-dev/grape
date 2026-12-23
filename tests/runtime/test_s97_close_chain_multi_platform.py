@@ -38,7 +38,7 @@ def test_s97_guard_no_is_github_in_close_chain():
     import re as _re
     assert not _re.search(r'\bis_github\b\s*(=|in\b|:)', fn) and "if is_github" not in fn \
         and "is_github=" not in fn, "函数体不得使用 is_github 分叉（docstring 说明除外）"
-    assert "_find_github_mirror_repo_key" not in __import__("pathlib").Path(__file__).parent.parent.parent.joinpath("src/api/issues_center.py").read_text(), \
+    assert "_find_github_mirror_repo_key" not in __import__("pathlib").Path(__file__).parent.parent.parent.joinpath("src/domains/runtime/issues_center.py").read_text(), \
         "github-only 镜像薄包装必须已删除（G3 收口：镜像语义全平台化）"
 
 
@@ -60,7 +60,7 @@ def test_s97_primary_plus_mirror_all_platforms():
     import sqlite3
     # 通过 monkeypatch 后的 db 拿连接不便，这里直接 patch _mirror_repo_keys
     with patch.object(I, "_native_issue_number", side_effect=lambda n: int(n)), \
-         patch("src.api.issues_center._mirror_repo_keys",
+         patch("src.domains.runtime.issues_center._mirror_repo_keys",
                return_value=["github:o/r", "gitcode:o/r"]), \
          patch.object(I, "_try_close_issue_for_repo",
                       side_effect=lambda rk, n, u: f"closed:{rk}") as m:
@@ -76,7 +76,7 @@ def test_s97_mirror_finder_generalized():
     """镜像查找：同 owner/repo 的全部平台行（除自身），github 语义保持薄包装。"""
     import threading
     import src.kernel.session_manager as SM
-    import src.api.issues_center as IC
+    import src.domains.runtime.issues_center as IC
     import sqlite3
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY)")

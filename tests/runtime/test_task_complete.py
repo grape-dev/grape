@@ -24,7 +24,7 @@ import pytest
 
 from fastapi.testclient import TestClient
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 
 from src.api.main import app
 

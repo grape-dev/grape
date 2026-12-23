@@ -61,7 +61,7 @@ def _row():
 
 
 def test_pending_review_converges_with_extra_statuses():
-    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
     _seed()
     affected = confirm_issue_done(_REPO, _NUM, confirmed_by="issue_comment",
                                   extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
@@ -73,7 +73,7 @@ def test_pending_review_converges_with_extra_statuses():
 
 def test_awaiting_input_converges_with_extra_statuses():
     """「等用户」暂停态收到显式确认同样要收敛，不能只留 stage=done。"""
-    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
     _seed(status="awaiting_input", stage="awaiting_input")
     affected = confirm_issue_done(_REPO, _NUM, confirmed_by="chat_agent",
                                   extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
@@ -85,7 +85,7 @@ def test_awaiting_input_converges_with_extra_statuses():
 
 def test_confirmable_statuses_single_source():
     """可收敛集合 = 可续期集合去掉失败态：failed 不得经确认旁路直接置 completed。"""
-    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES
+    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES
     assert set(CONFIRMABLE_ISSUE_STATUSES) == {
         "active", "processing", "awaiting_input", "pending_review"}
 
@@ -96,7 +96,7 @@ def test_pending_review_status_untouched_without_extra_statuses():
     stage 仍由既有默认路径推进（``skip_stage_if_no_change`` 缺省 False），这条用例锁的是
     status 侧不被误改；带 extra_statuses 的调用才要 stage 同步，见上一条用例。
     """
-    from src.api.issues_center import confirm_issue_done
+    from src.domains.runtime.issues_center import confirm_issue_done
     _seed()
     affected = confirm_issue_done(_REPO, _NUM, confirmed_by="issue_comment")
     assert affected == 0
@@ -105,7 +105,7 @@ def test_pending_review_status_untouched_without_extra_statuses():
 
 
 def test_processing_converges_on_main_path():
-    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
     _seed(status="processing", stage="coding")
     affected = confirm_issue_done(_REPO, _NUM, confirmed_by="issue_comment",
                                   extra_statuses=CONFIRMABLE_ISSUE_STATUSES)

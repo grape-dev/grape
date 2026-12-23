@@ -174,7 +174,7 @@ def install_request_middleware(app: FastAPI) -> None:
         _auth = request.headers.get("Authorization", "")
         if _auth.startswith("Bearer "):
             try:
-                from src.api.jwt_utils import verify_access_token
+                from src.kernel.auth_sdk.jwt_utils import verify_access_token
                 _payload = verify_access_token(_auth[7:])
                 if _payload and _payload.get("sub"):
                     _uid = str(_payload["sub"])

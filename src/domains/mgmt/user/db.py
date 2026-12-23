@@ -2006,7 +2006,7 @@ def set_scene_recommend_config(repo_key: str, fallback_scene: str, rules: list,
     import json
 
     # 自检：过滤无效 scene_id
-    from src.api.pipeline_config import get_scenes
+    from src.domains.mgmt.pipeline_config import get_scenes
     scenes = get_scenes(repo_key=repo_key)
     if not scenes:
         raise ValueError(f"仓库 {repo_key} 场景列表为空，无法保存智能推荐配置")
@@ -2066,7 +2066,7 @@ def get_default_fallback_scene(repo_key: str) -> str:
         if not fallback:
             log.warning(f"use_fallback_as_default_unavailable repo={repo_key} reason=empty")
             return ""
-        from src.api.pipeline_config import get_scenes
+        from src.domains.mgmt.pipeline_config import get_scenes
         valid_ids = {s["id"] for s in get_scenes(repo_key=repo_key)}
         if fallback not in valid_ids:
             log.warning(f"use_fallback_as_default_unavailable repo={repo_key} "
@@ -5773,7 +5773,7 @@ def migrate_agent_runtimes_utc_caliber(tolerance_seconds: int = 60, throttle_sec
 
     挂载点：save_agent_runtimes 开头（本机直连周期重探与手动刷新均经此入口）。
     """
-    from src.api.time_utils import _db_backend, normalize_event_time
+    from src.kernel.time_utils import _db_backend, normalize_event_time
     from datetime import datetime as _dt, timezone as _tz
 
     if _db_backend() != "mysql":

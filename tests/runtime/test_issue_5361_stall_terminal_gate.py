@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src.api import pipeline_status as ps
+from src.domains.runtime import pipeline_status as ps
 
 
 def _old(minutes: int) -> str:

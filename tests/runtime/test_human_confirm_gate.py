@@ -93,10 +93,10 @@ _LAST_CFG = {"nodes": [
 
 # ───────── 1. 末节点收尾只推进到待确认 ─────────
 def test_last_node_pending_review_without_vcs_close():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed()
     _seed_events(_ALL_COMPLETED)
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _res = finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
         _cli.return_value.close_issue.assert_not_called()
@@ -108,9 +108,9 @@ def test_last_node_pending_review_without_vcs_close():
 
 # ───────── 2. agent 不能终态 ─────────
 def test_review_pass_done_forbidden_internal():
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _seed(status="pending_review", stage="sre")
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
         _res = _review_pass(_REPO, _NUM, target="done", evidence="agent wants done")
     assert _res == "noop:agent_finalize_forbidden"
     assert _row()[0] == "pending_review"
@@ -136,9 +136,9 @@ def test_route_review_pass_done_returns_400(monkeypatch):
 
 # ───────── 3. 末节点 processing → pending_review（不是 done） ─────────
 def test_review_pass_last_node_processing_normalized_to_pending_review():
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _seed(status="processing", stage="sre")
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
         _res = _review_pass(_REPO, _NUM, target="processing", evidence="pipeline finished")
     assert _res == "pending_review", _res
     _st, _at, _reason, _stage = _row()
@@ -148,7 +148,7 @@ def test_review_pass_last_node_processing_normalized_to_pending_review():
 # ───────── 4. close_issue_tasks：只认人推进的 done ─────────
 def test_close_issue_tasks_completes_human_done():
     from src.api.session_store import set_issue_stage
-    from src.api.issues_center import close_issue_tasks
+    from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
     set_issue_stage(_REPO, f"#{_NUM}", "done", "user")   # 人在界面确认
     close_issue_tasks(_REPO, _NUM)
@@ -157,7 +157,7 @@ def test_close_issue_tasks_completes_human_done():
 
 def test_close_issue_tasks_downgrades_agent_done():
     from src.api.session_store import set_issue_stage
-    from src.api.issues_center import close_issue_tasks
+    from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
     set_issue_stage(_REPO, f"#{_NUM}", "done", "agent")  # 自动路径残留
     close_issue_tasks(_REPO, _NUM)

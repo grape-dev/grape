@@ -22,8 +22,8 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.api.db_setup import init_database
 from src.kernel.session_manager import db, db_lock
-from src.api import time_utils
-from src.api.event_store import find_recent_same_event
+from src.kernel import time_utils
+from src.domains.runtime.event_store import find_recent_same_event
 
 init_database()
 

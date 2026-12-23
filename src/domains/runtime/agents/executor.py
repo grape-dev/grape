@@ -499,7 +499,7 @@ def terminate_active_agents(grace_seconds: int = 5):
     # 上面的 SIGTERM 杀掉了，照旧标 failed。
     try:
         from src.kernel.session_manager import db, db_lock
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         import time as _time
         _now = _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime())
         with db_lock:

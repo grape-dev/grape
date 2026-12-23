@@ -83,7 +83,7 @@ def test_create_pull_defers_gitcode_auto_close_and_registers(monkeypatch):
     monkeypatch.setattr(api, "_repo_token", lambda owner, repo, user, provider: "tok")
     monkeypatch.setattr(api, "_capability_guard", lambda *a, **k: None)
     monkeypatch.setattr(api, "_release_guard_reject", lambda *a, **k: None)
-    import src.api.qa_gate as qg
+    import src.domains.runtime.qa_gate as qg
     monkeypatch.setattr(qg, "collect_qa_failures", lambda repo_key, related: [])
 
     body = PRCreateBody(
