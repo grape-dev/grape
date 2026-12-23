@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log, WORKSPACE_DIR, env_int
+from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.log_dedupe import alert_once, alert_state
 try:
     from src.kernel import prompt_builder as _pb
@@ -11,8 +12,6 @@ except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存�
     _pb = None
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.pipeline import scene_cache as _scene_cache
-# Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
-# 不在本模块再维护一份字面量，避免双源漂移。
 from src.domains.runtime.developer_commands import command_action, parse_developer_command
 from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
@@ -67,8 +66,6 @@ class _DomainDbProxy:
 
     def cursor(self, *a, **kw):
         from src.kernel import db_registry
-        # 本进程主库已经是 runtime 库时直接用主库：session_manager.db 是成熟的
-        # MySQL 兼容层（方言翻译 + 连接池），换轻量连接只会引入方言差异。
         if db_registry.current_domain() == "runtime":
             from src.kernel.session_manager import db as _main
             return _main.cursor(*a, **kw)
@@ -80,9 +77,6 @@ class _DomainDbProxy:
 
     def commit(self):
         from src.kernel import db_registry
-        # 必须与 cursor() 的取连接分支一致：runtime 域进程走 session_manager.db 的
-        # autocommit=False 线程级连接，这里若 return None 会让写事务一直悬着——行锁不释放、
-        # 新写入的行（如 enqueue 的任务）对其它连接不可见，随后任何 rollback 直接丢掉。
         if db_registry.current_domain() == "runtime":
             from src.kernel.session_manager import db as _main
             return _main.commit()
@@ -115,27 +109,20 @@ from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT
 from src.domains.runtime.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
-# S86/D62：模块级统一导入——S75/S76 机械收口在 event_pipeline 留下多处
-# 裸名 _native_issue_number 调用（cancelled 检查/关单/标题回写等），无此
-# import 全部 NameError 被各自 try/except 吞成静默 no-op。别名字导入口（_nin_*）保留不动。
 from src.domains.runtime.vcs.api_client import _native_issue_number
-# Issue #3055：issue 编号判定/强转内核唯一入口（isdigit 门禁与 int() 强转全族收口）
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
     normalize_issue_ident,
-    deliverable_comment_ident,  # Issue #4065：可回帖口径（数字平台只认数字）
-    is_autopilot_event_seq, is_autopilot_issue_ref,  # Issue #3908：autopilot 命名空间判据
+    deliverable_comment_ident,
+    is_autopilot_event_seq, is_autopilot_issue_ref,
 )
-# Issue #4065：结果评论投递指标（reason 限枚举 + 连续失败告警），kernel 可安装收集器
 from src.kernel import comment_metrics as _comment_metrics
-# Issue #6048：agent_tasks 创建/入队失败指标（fail-closed 收口的结构化观测面）
 from src.kernel import create_task_metrics as _create_task_metrics
 from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 
-from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
+from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 迁往 direct_executor
     _DIRECT_FUTURES, _DIRECT_FUTURES_LOCK,
 )
-# Issue #1819：账号形态校验与 ACCOUNT_* 告警统一收敛到公共模块（canonical 路径）。
 from src.domains.runtime.pipeline.account_env import (
     normalize_account as _normalize_account,
     log_account_alert as _log_account_alert,
@@ -367,8 +354,6 @@ def _get_issue_owner_id(repo_key: str, issue_number: str) -> str:
     if not repo_key or not is_native_issue_ident(num):
         return ""
     try:
-        # 跨域/四进程：必须走 runtime public 具名查询（mgmt 进程的 _rt_db 是 mgmt 库，
-        # 直接 SELECT issue 读不到 owner 域权威行 → 身份恒 0）。
         from src.domains.runtime.public import read_one_any
 
         row = read_one_any("issue_owner_context_row", (repo_key, num))
@@ -378,7 +363,6 @@ def _get_issue_owner_id(repo_key: str, issue_number: str) -> str:
             return ""
         from src.domains.mgmt.public import get_org_is_personal
 
-        # 个人空间保持原行为；判定失败时 fail-closed，不把个人任务改写成用户身份。
         if get_org_is_personal(org_id):
             return ""
         return uid
@@ -483,7 +467,6 @@ def _resolve_account_chain(candidates: list, repo_key: str, issue_number: str,
             **_extra,
         )
     if owner_fallback_used:
-        # 审计口径：owner 回退不是「正常认人」，必须可区分（Issue #1819 安全语义）
         _log_account_alert(
             "ACCOUNT_OWNER_FALLBACK",
             level="info",
@@ -536,8 +519,6 @@ def resolve_actor_account(evt: dict, repo_key: str = "",
         or ""
     ).strip().lstrip("#")
     if event_type == "a2a_event":
-        # a2a_event 不使用 evt.account（外部归一化可能回退成仓库属主），
-        # 严格按 payload.account → actor → Issue creator 解析。
         candidates = [("payload.account", payload.get("account")),
                       ("actor", evt.get("actor"))]
         fallback = "payload.account->actor->issue_creator"
@@ -628,10 +609,9 @@ def _get_task_repo_token(repo_key: str) -> str:
         from src.domains.mgmt.public import create_provider_from_repo_key
         provider = create_provider_from_repo_key(repo_key)
         result = TokenResolver(provider).resolve(repo_key)
-        # level == "user" → 路径 D 用户 token，不写入 task 行
         if result.token and result.level != "user":
             return result.token
-        return ""  # 用户 token 或空，运行时实时获取
+        return ""
     except Exception as e:
         log.warning(f"_get_task_repo_token: resolve failed: {e}")
         return ""
@@ -646,7 +626,6 @@ def check_running_task(repo_key: str, issue_id: str) -> bool:
        （飞书 VOD / Chat direct 等非 webhook 执行场景，R21.7.2 窗口 60s）
     """
     if not repo_key or not issue_id:
-        # R21.6.5: issue_id 为空时只走 session 兜底
         if not repo_key:
             return False
         return _check_session_active(repo_key)
@@ -654,10 +633,6 @@ def check_running_task(repo_key: str, issue_id: str) -> bool:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = _rt_db.cursor()
-            # 1. 查 agent_tasks
-            # 'queued' 计入活跃（#403 重试收口）：退避窗口内任务回 queued，
-            # 若不查 queued，同 issue 新事件会建第二个任务 → 旧重试任务稍后
-            # 被认领 → 双实例并发、双份评论。语义 =「该 issue 有任务在链上」。
             c.execute(
                 "SELECT 1 FROM agent_tasks WHERE repo_key=? AND issue_id=? "
                 "AND status IN ('running','dispatched','queued') LIMIT 1",
@@ -665,7 +640,6 @@ def check_running_task(repo_key: str, issue_id: str) -> bool:
             )
             if c.fetchone():
                 return True
-        # 2. session 兜底
         return _check_session_active(repo_key)
     except Exception as e:
         log.warning(f"check_running_task: query failed: {e}")
@@ -716,10 +690,8 @@ def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: s
     """
     if not actor or not repo_key:
         return False
-    # 条件 3: event_type 检查（与路径 A 共用同一集合，避免扩一处漏两处）
     if event_type not in SELF_LOOP_EVENT_TYPES:
         return False
-    # 条件 1: 路径 B 仓库（level == "user"）
     try:
         from src.kernel.token_resolver import TokenResolver
         from src.domains.mgmt.public import create_provider_from_repo_key
@@ -728,19 +700,16 @@ def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: s
         if _config_result.level != "user":
             return False
     except Exception:
-        return False  # 查询失败降级为不检测（R20.1.7）
-    # 条件 2: actor == host_vcs_username
+        return False
     from src.domains.mgmt.public import get_host_vcs_username
     host_vcs_username = get_host_vcs_username(repo_key)
     if not host_vcs_username:
-        return False  # R20.1.7: 查询失败降级为不检测
+        return False
     if actor != host_vcs_username:
-        return False  # actor 不是 host_user → 不是自循环
-    # 条件 4: 该 issue 有正在执行的 task
+        return False
     return check_running_task(repo_key, issue_id)
 
 
-# Issue #565: bot 建单智能推荐仓级滑动窗口限流（进程内实现，不进 DB）
 _BOT_OPEN_RECOMMEND_LIMIT = 5
 _BOT_OPEN_RECOMMEND_WINDOW_SECONDS = 60.0
 _BOT_OPEN_RECOMMEND_WINDOWS: dict = {}
@@ -812,8 +781,6 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
     """
     _ctx = context or "Pipeline"
     log.warning(f"{_ctx}: scene={scene_id} {agent_type} engines all offline, skip (Issue #259)")
-    # Issue #5208：统一走派发判定明细——逐引擎 heartbeat/health_score/阈值/失败率/
-    # 命中规则；心跳正常而被健康分/失败率拒绝时不再误报「全部离线」。
     _reason = ""
     try:
         from src.domains.runtime.engine.dispatch_decision import (
@@ -824,7 +791,6 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
     except Exception as _e:
         log.warning(f"_fail_scene_all_offline: dispatch detail failed: {_e}")
     if not _reason:
-        # 兜底：反查场景绑定的引擎名列表，拼人话（旧口径）
         _engine_names = []
         try:
             from src.domains.mgmt.pipeline_config import get_scene_engine_ids
@@ -865,8 +831,6 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
             return m[1]
     try:
         import json as _json
-        # 场景节点归 mgmt（devops_pipeline_scene）；口径照旧「不按 is_active 过滤」——
-        # 存量停用场景仍可能被 QA 节点解析命中；缓存见 scene_cache。
         _nodes_json = _scene_cache.scene_nodes_any(repo_key, scene_id)
         if _nodes_json is not None:
             nodes = _json.loads(_nodes_json or "[]")
@@ -893,13 +857,10 @@ def _filter_pr_sub_matches(matches: list, issue_scene_id: str, bound_issue: bool
     bound_issue: PR 是否绑定了关联 Issue
     issue_qa_skill: Issue 所在场景 QA 节点的 skill（仅 bound_issue=True 时使用）
     """
-    # 1. PR 绑定了 Issue 时排除 Issue 所在场景
     if bound_issue and issue_scene_id:
         matches = [m for m in matches if m[0] != issue_scene_id]
-    # 2. PR 绑定了 Issue 时排除同 qa_skill 场景
     if bound_issue and issue_qa_skill:
         matches = [m for m in matches if m[1] != issue_qa_skill]
-    # 3. 相同 qa_skill 只保留第一个
     seen_skills = set()
     deduped = []
     for m in matches:
@@ -909,10 +870,7 @@ def _filter_pr_sub_matches(matches: list, issue_scene_id: str, bound_issue: bool
     return deduped
 
 
-# ===== Issue #5984：PR 订阅派发目标场景（TARGET_SCENE_ID / TARGET_SCENE）解析 =====
 TARGET_SCENE_UNRESOLVED_REASON = "target_scene_unresolved"
-# 需要目标场景的回归门禁技能标识：真实回归门禁 QA 技能名以该前缀开头。
-# 普通 QA 订阅不触发网络取文件与 fail-closed 留痕，避免改变既有订阅语义。
 _TARGET_SCENE_REQUIRED_SKILL_MARKERS = ("scene-regression",)
 
 
@@ -1067,8 +1025,6 @@ def _resolve_pr_target_scene(repo_key: str, evt: dict, sub_scene_id: str,
 
     explicit_id = str(opts.get("target_scene_id", "") or "").strip()
     required = _target_scene_required(repo_key, sub_scene_id, qa_skill, opts=opts)
-    # 普通 PR 订阅零影响：未要求目标场景且订阅未显式配置 target_scene_id 时，
-    # 直接返回空串，不反查、不注入、不写 event_skipped（保持既有订阅语义）。
     if not required and not explicit_id:
         return "", ""
     if explicit_id:
@@ -1148,12 +1104,9 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
     if not pr_branch:
         return []
     try:
-        # PR 订阅场景（mgmt 表）：只取启用订阅且在用的场景，过滤条件由 owner 侧一条语句持有；
-        # 批量结果按 repo_key 进程内缓存（scene_cache），多场景粒度不被单场景口径削平。
         rows = _scene_cache.list_pr_subscription_scenes_any(repo_key)
         matches = []
         for scene_id, nodes_json, adv_opts_json in rows:
-            # 匹配 work_branch
             import json as _json
             try:
                 adv_opts = _json.loads(adv_opts_json or "{}")
@@ -1164,8 +1117,6 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
                 continue
             nodes = json.loads(nodes_json or "[]")
             qa_node = _scene_node_by_tag(nodes, "qa")
-            # Issue #5999：QA 节点 skill 或 soul 至少其一即可参与 PR 订阅匹配；
-            # soul-only 用稳定伪键（不同 Soul 不合并、同一 Soul 去重），禁止静默跳过。
             _qa_skill = (str(qa_node.get("skill") or "").strip()
                          if qa_node else "")
             if not _qa_skill:
@@ -1185,27 +1136,11 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
         return []
 
 
-# ===== Issue #4385：PR 订阅 fan-out 按 (repo, pr, head_sha, target_branch, skill) 短窗去重 =====
-# 多 scene 并行订阅同一 PR 时，同一 head_sha + 目标分支的同 skill 审查在去重窗口内只派发一次；
-# 目标分支纳入键位（R6-2）：同 head_sha 的 retarget（#4185）改目标分支 → 新键重新审查。
-# 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
-# 账本 = 独立表 `grape_t_pr_review_dedupe_keys`（(repo_key, 键哈希, event_seq) 主键，
-# 每个事件各一行保留事件粒度），与事件落库同事务写入；查询按 (repo_key, 键哈希)
-# 等值 + 时间窗命中，返回同键全部行，status 从 events 读（Issue #7083 迁出 payload
-# LIKE 扫描；事件粒度恢复「任一活跃/完成即阻断」等价性）。
-# 另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
-# （见 event_store.claim_pr_review_dedupe_guard），补「判重 SELECT → 事件落库」竞态窗口。
 PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
-# 守卫 claim_token 随派发事件 payload 落库（Issue #4385 QA 第三轮 Required）：
-# 终态重试的条件窃取期望值取自该登记记录，禁止读当前守卫行——SELECT 与 UPDATE
-# 同锁恒相等会让「条件窃取」退化为「无条件窃取」，并发 in-flight 双派发。
 PR_REVIEW_CLAIM_TOKEN_FIELD = "_pr_review_dedupe_claim_token"
 PR_REVIEW_SKIP_REASON = "duplicate_pr_head"
 PR_REVIEW_REUSE_REASON = "reuse_pr_report"
-# 判重查询上限：窗口内同键登记行远小于该值（主键等值命中，上限仅作护栏）。
 _PR_REVIEW_DEDUPE_QUERY_LIMIT = 200
-# 命中即跳过的状态集：pending/queued/dispatched/running = 活跃任务；completed = 报告已产出
-# （复用路径）。failed/cancelled/timeout 允许立即重派，与 a2a_dispatch_guard 失败重试口径一致。
 _PR_REVIEW_DEDUPE_HIT_STATUS = ("pending", "queued", "dispatched", "running", "completed")
 
 
@@ -1479,7 +1414,6 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
     if not matches:
         return matches
     try:
-        # Issue #7397：派发/去重锚点与正文、env 同源取现场 pulls.get head.sha。
         _reconcile_pr_subscription_head(repo_key, evt, event_type)
         head_sha = resolve_pr_head_sha(evt)
         if not head_sha:
@@ -1497,8 +1431,6 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
         if window <= 0:
             return matches
         from src.domains.runtime.event_store import claim_pr_review_dedupe_guard
-        # 同一事件两通道（1.5 预匹配 + 主路由）共用 claim_token；已留痕键用 list
-        # 记录（list 可 JSON 序列化，evt 会被 dict() 浅拷贝进事件 JSON，禁止 set）。
         claim_token = str(evt.get("_pr_review_dedupe_claim_token") or "")
         if not claim_token:
             claim_token = uuid.uuid4().hex
@@ -1521,18 +1453,11 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
                     _skipped_once.append(key)
                     _record_pr_review_skip(repo_key, event_type, pr_number, key, hit)
                 continue
-            # 既有登记均为可重派终态（rows 非空且无命中）→ 条件窃取其守卫。
-            # 期望值取自账本里最新登记事件记录的旧 claim_token（随 payload 落库），
-            # 禁止读当前守卫行：SELECT 与 UPDATE 同锁恒相等 → 条件窃取退化无条件
-            # 窃取 → W2 抢到守卫但事件未落库时 W3 仍能窃走（双派发，QA 第三轮 Required）。
-            # 当前守卫 token ≠ 登记记录 = 并发 in-flight → 不窃取，claim 失败走 skip
-            # 留痕。登记无 token（升级前落库的旧事件）同样不窃取（fail-closed，窗口后自愈）。
             expected_token = rows[0].get("claim_token") or "" if rows else ""
             claim = claim_pr_review_dedupe_guard(
                 repo_key, key, window, claim_token,
                 expected_claim_token=expected_token)
             if not claim.get("claimed"):
-                # 并发同键已在派发（事件尚未落库）→ 视为重复，留痕后丢弃
                 if key not in _skipped_once:
                     _skipped_once.append(key)
                     _record_pr_review_skip(repo_key, event_type, pr_number, key, {
@@ -1540,29 +1465,19 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
                         "created_at": claim.get("hit_created_at") or ""})
                 continue
             allowed.append(m)
-            # 键登记（幂等）：随派发事件 payload 落库，成为后续判重账本；claim_token
-            # 一并落库，终态重试据此做条件窃取（不读当前守卫行）
             keys = payload.setdefault(PR_REVIEW_DEDUPE_KEY_FIELD, {})
             if isinstance(keys, dict):
                 keys[qa_skill] = key
             payload[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
         return allowed
     except Exception as _e:
-        # 闸门自身故障 fail-open：去重是优化项，不得阻断正常派发
+# 闸门自身故障 fail-open：去重是优化项，不得阻断正常派发
         log.warning(f"Pipeline: PR review dedupe gate failed (allow-through): {_e}")
         return matches
 
 
-# Issue #7255：PR 审查任务在 claim 完成、派发之前对 head 锚点做二次校验。派发期的
-# 锚点来自事件 payload（可能已排队数分钟，期间 head 前移）；投递前重取实时 head，
-# 锚点过期时用 (repo, pr, live_head, target_branch, skill) 复用 #4385 的去重账本作
-# 第二道闸：已有其它事件在审该 live head → 本任务标 superseded 终止；否则把锚点
-# 刷新到 live head 并登记新键，避免同一 PR 以旧 head 出报告后又被重派重复审查。
 PR_REVIEW_ANCHOR_SUPERSEDED = "head_anchor_superseded"
 PR_REVIEW_ANCHOR_SUPERSEDED_REASON = "pr_review_head_anchor_superseded"
-# 刷新后的锚点标记：派发时交付 head 以此为权威来源（provider 详情可能滞后于分支 tip，
-# Issue #5204/#7255）。仅在 revalidate 按实时 tip 刷新成功时写入，区别于事件原始锚点
-# （`_pr_sub_head_sha` 可能来自滞后 payload）。
 PR_REVIEW_ANCHOR_SHA_FIELD = "_pr_review_anchor_sha"
 
 
@@ -1624,14 +1539,11 @@ def revalidate_pr_review_anchor(repo_key: str, evt: dict,
         if hit:
             return {"status": "superseded", "key": key, "hit": hit,
                     "from": anchor, "to": live, "pr_number": pr_number, "skill": skill}
-        # 锚点前移：复用 #4385 守卫原子抢占 live head 键。两个并发 claim 只有一个能
-        # 刷新派发；另一个观察到守卫已被占用，按 superseded 终止，杜绝同 live head 双派发。
         claim_token = str(evt.get(PR_REVIEW_CLAIM_TOKEN_FIELD) or "").strip()
         if not claim_token and isinstance(payload, dict):
             claim_token = str(payload.get(PR_REVIEW_CLAIM_TOKEN_FIELD) or "").strip()
         if not claim_token:
             claim_token = uuid.uuid4().hex
-        # token 随事件 payload 落库：终态重试据此做条件窃取（#4385），不能只放 evt。
         evt[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
         if isinstance(payload, dict):
             payload[PR_REVIEW_CLAIM_TOKEN_FIELD] = claim_token
@@ -1651,9 +1563,6 @@ def revalidate_pr_review_anchor(repo_key: str, evt: dict,
                     "hit": {"seq": 0, "status": "in_flight",
                             "created_at": claim.get("hit_created_at") or ""},
                     "from": anchor, "to": live, "pr_number": pr_number, "skill": skill}
-        # 抢到 guard → 刷新事件锚点（下游 env 按新 head 检出）并登记 live head 新键，
-        # 让其它订阅事件按同一 live head 命中而不再重复派发。刷新后的锚点另记权威字段，
-        # 交付 sha 解析（provider 详情可能滞后）据此优先取 new head。
         evt["_pr_sub_head_sha"] = live
         evt[PR_REVIEW_ANCHOR_SHA_FIELD] = live
         if isinstance(payload, dict):
@@ -1710,7 +1619,7 @@ def is_plugin_mode() -> bool:
     Priority: meta table `pipeline_mode` > env var GRAPE_PIPELINE_MODE > default (plugin)
     """
     try:
-        from src.domains.mgmt.public import get_meta_value  # 跨域走 owner public
+        from src.domains.mgmt.public import get_meta_value
         _mode = (get_meta_value("pipeline_mode") or "").strip().lower()
         if _mode:
             return _mode == "plugin"
@@ -1801,7 +1710,6 @@ def _node_soul_key(node) -> str:
     return soul_pseudo_key(raw if isinstance(raw, str) else "")
 
 
-
 def resolve_scene_node_skill_id(repo_key: str, agent_type: str,
                                 scene_id: str = "", user_id: int = 0) -> int:
     """读场景节点的 skill_id（Issue #979 权威派发标识）。
@@ -1821,8 +1729,6 @@ def resolve_scene_node_skill_id(repo_key: str, agent_type: str,
 
 
 _TASK_INSERT_NULLABLE_DEFAULTS = {
-    # 口径随各补列迁移的 DDL（attachments_json_column.py: TEXT DEFAULT '[]'）；
-    # 仅登记表侧可空且有空默认的列，未登记列缺值仍抛错。
     "attachments": "[]",
 }
 
@@ -1860,8 +1766,6 @@ def _dispatch_ident(evt, repo_key: str) -> "tuple[str, str, str]":
         _issue_number = str(
             evt.get("issue_id") or _payload.get("issue_number")
             or evt.get("issue_number") or "").strip()
-        # 组织成员身份优先：Issue 创建人的 Grape user_id 随任务带入执行，
-        # 否则组织流水线 Agent 的 session token 会退化成 user_id=0（非组织成员）。
         _owner_uid = _get_issue_owner_id(repo_key, _issue_number)
         account = resolve_actor_account(evt, repo_key) or ""
         uid, source = identity_for_actor(
@@ -1913,9 +1817,6 @@ def _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type) -> dict | N
             _release_guard_by_seq(int(seq))
         except Exception as e:
             log.warning(f"Pipeline: mark seq={seq} skipped_takeover failed: {e}")
-        # Issue #4088：接管跳过的评论事件从未真正派发，需同步释放派发守卫，
-        # 否则残留守卫会让该评论在窗口内经重投/重派被判重复派发而丢失。
-        # 独立 try：即使上面的状态写入失败也要尽力释放，避免残留守卫吞掉重投。
         try:
             from src.domains.runtime.event_store import release_comment_dispatch_guard_by_seq
             release_comment_dispatch_guard_by_seq(int(seq))
@@ -1965,7 +1866,7 @@ def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
     - 个人组织/无组织：允许未归属哨兵族与本组织引擎（兼容全局）。
     rows 元素为 (id, name, org_id) 三元组，保持传入顺序即优先级。
     """
-    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（替代 mgmt 路由层薄包装，QA A8）
+    from src.kernel.org_scope import normalize_org_id as _org_key
     self_key = _org_key(repo_org_id)
     strict = bool(repo_org_id) and not is_personal_org
     for row in rows or []:
@@ -2001,23 +1902,18 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     _event_seq, _seq_original, _seq_mismatch = _normalize_task_event_seq_for_write(
         repo_key, seq, evt, engine_id, pool_engine_ids)
 
-    # Issue #3201：建 task 的唯一出口统一守门（webhook / A2A / 重派 / autopilot）。
     if _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type):
         return ""
 
     inst_name = runtime_instance_name(engine_id) or backend or ""
     now = datetime.now(timezone.utc).isoformat()
 
-    # Issue #21 第 2 步：派发身份按 id 认人（默认 on 写派发人 id；shadow/off 保持 0）
     _dispatch_uid, _dispatch_src, _dispatch_acct = _dispatch_ident(evt, repo_key)
 
-    # 先设 started_at/runtime/skill，让 sweeper 的 no_start 检查跳过
-    # autopilot 不写 events 表，跳过这步
     if not skip_event_config:
         from src.domains.runtime.event_store import update_event_config
         update_event_config(seq, inst_name, skill_name, now)
 
-    # 查 agent_session_id
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     agent_session_id = session.get("id", "")
     if not agent_session_id:
@@ -2031,51 +1927,33 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                 "first_frame": "_create_direct_task:no_session"})
         return ""
 
-    # 更新 session 的 runtime_id 为实际执行引擎（pick_engine 结果可能与创建时不同）
     if engine_id:
         try:
             with db_lock:
                 c2 = _rt_db.cursor()
                 c2.execute("UPDATE devops_agent_session SET runtime_id=? WHERE id=?", (engine_id, agent_session_id))
                 _rt_db.commit()
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_create_direct_task: swallowed exception: {_swallow_e}")
+            _record_swallowed("event_pipeline._create_direct_task")
 
     from src.domains.runtime.engine.run_identity import new_unique_task_id
     task_id = new_unique_task_id()
     from src.kernel.repo_key import from_repo_key
 
-    # 获取 bot token（按 provider 分流：GitHub 仓库用 get_github_token）
 
     dispatch_lease_key = ""
     dispatch_lease = False
     if repo_key:
-        # Issue #3963（复审 Required）：direct 派发与 enqueue_task 共用同一把
-        # repo-dispatch 租约的获取入口 acquire_repo_dispatch_lease（预算 = TTL+5s，
-        # 不再默认 0.95s 撞锁即判死）；预算耗尽抛 RepoDispatchBusyError（瞬态分类），
-        # 由调用方走 #3963 瞬态通道：autopilot 记 skipped + error_code，
-        # SRE 重试按 busy 指纹收口 failed 留待下一轮 claim 复试。
         from src.domains.runtime.engine.service import acquire_repo_dispatch_lease
         dispatch_lease_key, _ = acquire_repo_dispatch_lease(repo_key)
         dispatch_lease = True
 
-    # Issue #646：任务落库前的引擎引用快照（uid + 展示名；未迁移旧库/引擎已删不阻断）
     try:
         from src.domains.mgmt.public import engine_ref_snapshot
         _snap = engine_ref_snapshot(engine_id, "")
     except Exception:
         _snap = (None, "", "")
-    # Issue #3770 审查 R2：写入侧收口——direct 快照行不再落明文 "{}"（命中验收口径
-    # 「非空且非 enc:v1:」）；空对象也落 enc:v1 信封，加密失败降级空串 + 计数
-    # write_refused，绝不回落明文。
-    #
-    # Issue #3905：快照内容不再为空——direct 快照是重派 / 接管 / 超时收口等读侧的唯一
-    # env 来源（worker 侧 decrypt_env_extra(task.env_extra) 直接吃这份快照），写空对象
-    # 等于让整条 issue 任务链在消费端「degraded env」（ACCOUNT / GRAPE_ISSUE_ID /
-    # GRAPE_WORK_BRANCH 全缺）。改为与 build_task_env 同源组装，再补事件级扩展与
-    # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
-    # Issue #6190 / #6851：事件类型解析（type/event_type → events 行按 seq → chat 内在
-    # 来源），同时用于 env 快照与任务行，避免 DEVOPS_EVENT_TYPE 随复派发丢失。
     _direct_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
     _snapshot_env = {}
     try:
@@ -2092,12 +1970,9 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
-# Issue #5999：direct 快照同样带 soul-only 标记（接管/重派按快照恢复 env 时，
-        # worker 物化侧据此跳过技能物化与 agent_type 回退）。
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
             _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
-        # Issue #6299：快照带任务 id，worker/executor 契约告警可按 task_id 回溯。
         _snapshot_env["GRAPE_TASK_ID"] = task_id
     except Exception as _env_e:  # noqa: BLE001 - 装配失败仍进入注入闸门，漏基址且非 degraded 才阻断
         log.warning(f"create_direct_task: env snapshot assemble failed task={task_id}: {_env_e}")
@@ -2115,15 +1990,10 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             log.debug(f"create_direct_task: 计数 write_refused 失败 task={task_id}: {_cnt_e}")
         log.error(f"create_direct_task: env_extra 加密失败，回退空串 task={task_id}: {_enc_e}")
     try:
-        # Issue #6810：direct 派发不走 enqueue_task，此处补同一注入闸门——装配失败 /
-        # 补注入后仍无基址且无 degraded 时不落 task，避免派发后 server_url_missing 空转。
-        # autopilot（skip_event_config）不写 events 表，只阻断、不替它收口事件。
         if block_task_env_inject_failure(
                 seq, repo_key, _snapshot_env, where="direct",
                 fail_event=not skip_event_config):
             return ""
-        # Issue #5030：直派落库写入真实 event_type（原先硬编码空串 → task.event_type 恒空
-        # → worker 注入 DEVOPS_EVENT_TYPE="" → #2395 契约校验判「缺失」24h 86 条 WARNING）。
         row = _task_insert_row(_TASK_COLUMNS_LIST,
             id=task_id, agent_session_id=agent_session_id, runtime_id=engine_id,
             event_seq=_event_seq, issue_id=issue_id, repo_key=repo_key or "",
@@ -2132,20 +2002,16 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
             prompt="", cwd="", runtime_session_id="", event_type=_direct_event_type,
-            user_id=(_dispatch_uid or 0),  # Issue #21 第 2 步：on 模式写派发人 id，其它模式仍 0
+            user_id=(_dispatch_uid or 0),
             account=(_dispatch_acct if _dispatch_uid else ""),
-            repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取,
+            repo_gitcode_token="",
             env_extra=_env_sealed, skill_files="{}", server_url="", sandbox_server_url="", issue_session_id="",
             project_info_files="{}", project_info_meta="{}", knowledge_files="{}",
             project_info_file_urls="{}", knowledge_file_urls="{}", attachments="[]", attempts=0,
             pool_agent_type="", affinity_runtime_id=0, pool_tag="", pool_engine_ids="",
-            # Issue #646：uid 引用 + 引擎展示名快照（引擎删除后历史可读；失败不阻断任务创建）
             pool_engine_uids=_snap[2], engine_uid=_snap[0], engine_name_snapshot=_snap[1],
-            # Issue #1208：direct/failed 快照行无 selector 语义（列覆盖契约，值为空）
             pool_selector="",
-            # Issue #3790：来源随 direct 任务行落库（scene_missing 可筛；未传保持空串）
             pool_engine_source=pool_engine_source or "", engine_priorities="",
-            # Issue #5978：快照行无池集合（pool_engine_ids 恒空）→ 非显式
             pool_explicit=0,
             status="queued", stream_ended=0, self_reported=0,
             exit_code=None, result_text="", errors="", stderr="",
@@ -2170,15 +2036,11 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             except Exception as _re:  # noqa: BLE001 - 回执失败不阻断派发
                 log.warning(f"create_direct_task: dispatch receipt failed seq={seq}: {_re}")
     except Exception as e:
-        # 排障关键：这里是"任务行没落库"的唯一出口，必须 ERROR 级别带栈（2026-10-19 事故：
-        # 缺 pool_engine_source 列值 → ValueError 被 warning 吞掉 → 排障断链）
         _sum = _exc_summary(e)
         log.error(f"create_direct_task failed for seq={seq} type={_sum['error_type']} "
                   f"module={_sum['module']} frame={_sum['first_frame']} "
                   f"（任务行未落库，已走 fail-closed 收口）: {_sum['message']}",
                   exc_info=True)
-        # Issue #6048：此出口原为 fail-open（只 log 后 return ""，事件卡 running 等 sweeper
-        # 判死）。并入统一收口：指标 + 事件结构化终态，杜绝第二个静默失败通道。
         _observe_create_task_failure("insert_failed", repo_key, seq, e)
         if seq and not skip_event_config:
             _fail_event(seq, f"任务行创建失败 {_sum['message'][:150]}", diag={
@@ -2189,7 +2051,6 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if dispatch_lease:
             from src.kernel.lock import release_lock
             release_lock(dispatch_lease_key)
-    # 方案 E：direct 任务创建即开跑 → 事件置 running（@skip_event_config 的 autopilot 不写 events 表，跳过）
     if seq and not skip_event_config:
         try:
             from src.domains.runtime.event_store import update_event_status
@@ -2198,7 +2059,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             log.warning(f"create_direct_task: set event {seq} running failed: {_ee}")
     try:
         _create_task_metrics.observe_success(repo_key)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: observability/metrics emission must not affect main path
         pass
     return task_id
 
@@ -2231,8 +2092,6 @@ def _repo_identity_env(repo_key, repository, where=""):
     """
     from src.kernel.repo_key import derive_repo_identity as _derive_ident
     from src.kernel.repo_key import sanitize_injected_repo_full_name as _sanitize_ident
-    # Issue #7350：注入侧形态校验——账号名/纯属主名不得作为 REPO_FULL_NAME 进 env，
-    # 非法取值登记指标后按 repo_key 派生，下游不再被动回退。
     repository = _sanitize_ident(repository, repo_key, source="event_pipeline")
     _env_repo_key, _env_repository = _canonical_repo_identity(
         repo_key, repository, where=where)
@@ -2288,7 +2147,6 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     from datetime import datetime, timezone
     import os
 
-    # 查 agent_session_id（重派需要）
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     agent_session_id = session.get("id", "")
     if not agent_session_id:
@@ -2303,11 +2161,9 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     _event_seq, _seq_original, _seq_mismatch = _normalize_task_event_seq_for_write(
         repo_key, seq, evt, runtime_id, pool_engine_ids)
 
-    # 构建 prompt（重派复用）
     prompt = ""
     try:
         from src.kernel.prompt_builder import build_devops_agent_prompt
-        # Issue #5999：重派/失败快照同样需要 Soul（快照可能由 soul-only 任务产出）。
         if skill_name and str(skill_name).startswith("soul:"):
             skill_name = ""
         _soul_text = str(evt.get("_soul") or "").strip()
@@ -2332,23 +2188,13 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     except Exception as e:
         log.warning(f"create_failed_task: prompt build failed: {e}")
 
-    # cwd（Issue #3375：PR 事件按 PR 维度隔离）
     try:
         cwd = get_agent_workdir(repo_key, agent_type, issue_id, _pr_num_for_evt(evt))
         os.makedirs(cwd, exist_ok=True)
     except Exception:
         cwd = ""
 
-    # env_extra
-    # Issue #3905：失败快照是重派/接管的唯一 env 来源，此前只含 REPO_* + ACCOUNT，
-    # 缺 ISSUE_NUMBER / PR_NUMBER / GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH，重派后
-    # 契约三变量必然回落为空。改为与 build_task_env（重派/对话入队同源）组装，
-    # 再按事件补 Issue/PR 编号与内部卡片 id，快照字段只增不减。
     _resolved_account = resolve_actor_account(evt, repo_key)
-    # Issue #3905（PR #2170 复审 Optional）：装配异常必须兜底——失败快照是重派/接管的
-    # 唯一 env 来源，装配抛异常会让整行失败快照丢失，重派随后命中「无关联任务」。
-    # 与 _create_direct_task 同口径：装配失败降级不阻断落库，先退到最小可解析子集
-    # （repo 标识 + 已解析账号 + Issue/PR 编号），保住重派侧的契约前置。
     env_extra = {}
     try:
         from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
@@ -2362,8 +2208,6 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
         _inject_task_python_env(env_extra, agent_type)
-        # Issue #4087：事件携带 REPO_FULL_NAME 时来源为 invoked（build_task_env 默认
-        # 只有 repo_key → fallback），让任务终态的身份来源可审计。
         _repository = evt.get("repository", "") or ""
         if _repository:
             from src.kernel.repo_key import repo_identity_source as _ident_src
@@ -2387,18 +2231,13 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             _inject_task_python_env(env_extra, agent_type)
         except Exception as _min_e:  # noqa: BLE001 - 降级再失败只丢扩展项
             log.warning(f"create_failed_task: degraded env snapshot failed seq={seq}: {_min_e}")
-    # Issue #6299：失败快照同样带任务 id（重派/接管读该行时告警可按 task_id 回溯）。
     env_extra["GRAPE_TASK_ID"] = task_id
 
-    # repo_gitcode_token（按 provider 分流，用户 token 写空由运行时实时获取）
 
     now = datetime.now(timezone.utc).isoformat()
     _reason = _build_failed_snapshot_errors(
         repo_key, scene_id, agent_type, failure_detail=failure_detail)
     _pool_tag = agent_type or "" if is_plugin_mode() else ""
-    # Issue #3770 审查 R2：失败快照行不再明文落库（failed 行不经 get_task 读，读侧自愈
-    # 覆盖不到，会长期留在明文口径）——env_extra 改落 enc:v1 信封（重派读该行时经
-    # decrypt_env_extra 还原）；加密失败回退空串 + 计数 write_refused，绝不回落明文。
     try:
         from src.domains.runtime.engine.service import _encrypt_env_extra_for_write
         _env_sealed = _encrypt_env_extra_for_write(env_extra)
@@ -2413,8 +2252,6 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         log.error(f"create_failed_task: env_extra 加密失败，回退空串（快照 env 丢失，"
                   f"重派将重建 env） task={task_id}: {_enc_e}")
     try:
-        # Issue #5030：失败快照/重派复用同样不得落空 event_type。取键统一 type/event_type
-        # （events 表重建的 evt 只有 event_type 键），两者皆空时按 seq 回查 events。
         _failed_event_type = str(evt.get("type") or evt.get("event_type") or "").strip()
         if not _failed_event_type and seq:
             from src.domains.runtime.event_store import event_type_for_seq
@@ -2429,19 +2266,14 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             prompt=prompt, cwd=cwd, runtime_session_id="",
             event_type=_failed_event_type,
             account=_resolved_account, user_id=0,
-            repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取
+            repo_gitcode_token="",
             env_extra=_env_sealed, skill_files="{}", server_url="", sandbox_server_url="", issue_session_id="",
             project_info_files="{}", project_info_meta="{}", knowledge_files="{}",
             project_info_file_urls="{}", knowledge_file_urls="{}", attachments="[]", attempts=0,
             pool_agent_type=_pool_tag, affinity_runtime_id=0, pool_tag=_pool_tag, pool_engine_ids="",
-            # Issue #646：uid 引用快照（引擎不可用时多为 NULL/空，不阻断失败快照落库）
             pool_engine_uids="", engine_uid=None, engine_name_snapshot="",
-            # Issue #1208：direct/failed 快照行无 selector 语义（列覆盖契约，值为空）
             pool_selector="",
-            # Issue #3790：来源随失败快照落库（scene_missing 可筛；未传保持历史空串语义）
-            # Issue #3564：engine_priorities 由失败快照列清单覆盖（引擎优先级与失败无关，值空）
             pool_engine_source=pool_engine_source or "", engine_priorities="",
-            # Issue #5978：快照行无池集合（pool_engine_ids 恒空）→ 非显式
             pool_explicit=0,
             status="failed", stream_ended=1, self_reported=0,
             exit_code=1, result_text="", errors=_reason, stderr="",
@@ -2457,7 +2289,6 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             _rt_db.commit()
         log.info(f"Failed task snapshot created: {task_id} seq={seq} agent={agent_type} (engine_unavailable)")
     except Exception as e:
-        # 排障关键：失败快照写不进去 = 重派无参数可复用 + 失败原因不可见（2026-10-19 事故 seq=6573/6557）
         log.error(f"create_failed_task failed for seq={seq}（失败快照未落库，重派与排障受影响）: {e}",
                   exc_info=True)
 
@@ -2473,8 +2304,6 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
         with db_lock:
             c = _rt_db.cursor()
             if errors is not None:
-                # 合并而非覆盖（与 _fail_event 的 COALESCE 口径不同：这里 done
-                # errors 是权威增量，读取已有记录去重追加）
                 c.execute(
                     "SELECT errors FROM agent_tasks WHERE event_seq=? "
                     "AND status IN ('queued','running','dispatched')",
@@ -2489,8 +2318,6 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
                     except (json.JSONDecodeError, TypeError):
                         _merged = [_row[0]]
                 try:
-                    # Issue #6026：保留结构化 dict 条目（error_code 可聚合），
-                    # 仅对字符串条目做空白裁剪/截断。
                     _new = []
                     for e in (json.loads(errors) if errors else []):
                         if isinstance(e, dict):
@@ -2535,7 +2362,6 @@ def cancel_direct_task(seq: int) -> bool:
             if cancelled:
                 log.info(f"cancel_direct_task: seq={seq} removed from thread pool queue")
             else:
-                # Future 已在运行中 → 杀掉对应子进程（按 seq 查 task 的 cwd + engine）
                 log.info(f"cancel_direct_task: seq={seq} running, killing engine subprocess")
                 try:
                     from src.kernel.session_manager import db, db_lock
@@ -2545,7 +2371,6 @@ def cancel_direct_task(seq: int) -> bool:
                         tr = c.fetchone()
                     if tr:
                         _task = {"id": tr[0], "runtime_id": tr[1], "cwd": tr[2], "agent_type": tr[3]}
-                        # 推断 backend
                         from src.domains.runtime.engine.agent import _backend_for_engine, _kill_stale_engine
                         _backend = "opencode"
                         try:
@@ -2555,14 +2380,14 @@ def cancel_direct_task(seq: int) -> bool:
                                 rn = c2.fetchone()
                             if rn:
                                 _backend = _backend_for_engine(rn[0] or "")
-                        except Exception:
-                            pass
+                        except Exception as _swallow_e:
+                            log.warning(f"cancel_direct_task: swallowed exception: {_swallow_e}")
+                            _record_swallowed("event_pipeline.cancel_direct_task")
                         _kill_stale_engine(_task, _backend)
                         cancelled = True
                 except Exception as e:
                     log.warning(f"cancel_direct_task: kill process failed for seq={seq}: {e}")
         else:
-            # Future 已完成，清理
             cancelled = True
     return cancelled
 
@@ -2599,7 +2424,6 @@ def _is_pr_payload(payload: dict) -> bool:
     if isinstance(obj, dict):
         if obj.get("source_branch") or obj.get("target_branch"):
             return True
-        # noteable_type 明确为 Issue → 非 PR
         if obj.get("noteable_type") == "Issue":
             return False
     return False
@@ -2614,8 +2438,6 @@ def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) 
     try:
         from src.kernel.session_manager import db as _db, db_lock as _dl
         _n = str(issue_number or "").lstrip("#")
-        # D102-G: 纯数字门槛删除（S75 先例——字符串 ident 平台被整族拒掉，
-        # GRAPE_ISSUE_ID 恒空）；issue 表原生形态由 _native_issue_number 归一
         if not _n:
             return ""
         with _dl:
@@ -2629,7 +2451,6 @@ def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) 
         return ""
 
 
-# Issue #6534：GRAPE_ISSUE_ID 的解析来源（随 env 下发，映射漂移可溯源）。
 ISSUE_ID_SOURCE_DB_NUMBER = "db:number"
 ISSUE_ID_SOURCE_DB_CARD = "db:card"
 ISSUE_ID_SOURCE_DB_BACKFILL = "db:backfill"
@@ -2711,7 +2532,6 @@ def resolve_dispatch_issue_id(repo_key: str, issue_number: str = "",
     _ref = _raw.lstrip("#")
     _num_ok = is_native_issue_ident(_num)
     _supplied_mismatch = False
-    # 调用方同时给出真实编号与内部主键：主键回读编号一致则直接沿用。
     if _num_ok and _ref and _ref != _num and not _raw.startswith("#") \
             and is_native_issue_ident(_ref):
         _back = read_issue_number_by_card_id(repo_key, _ref)
@@ -2776,9 +2596,7 @@ def fill_issue_id_env(env: dict, repo_key: str, issue_number: str = "",
 _BOT_USERNAME_SOURCE_MANAGED = "managed_repo"
 _BOT_USERNAME_SOURCE_GLOBAL = "global"
 _BOT_USERNAME_SOURCE_NONE = "none"
-# 上层调用方已显式设置 BOT_USERNAME 时记录 explicit（Issue #3348 复审：枚举纳入契约文档）。
 _BOT_USERNAME_SOURCE_EXPLICIT = "explicit"
-# Issue #5939：git 提交身份来源枚举（兜底身份不写入 BOT_USERNAME，仅写 GIT_COMMIT_*）。
 _BOT_USERNAME_SOURCE_FALLBACK = "fallback"
 
 _BOT_USERNAME_REASON_OK = "ok"
@@ -2790,28 +2608,20 @@ _BOT_USERNAME_FAIL_OPEN_PREFIX = "fail_open:"
 _BOT_USERNAME_ORG_TYPES = frozenset({"organization", "org", "group"})
 _BOT_USERNAME_BLOCKED_STATES = frozenset({"blocked", "disabled", "deactivated", "banned"})
 _BOT_USERNAME_FALSE_FLAGS = frozenset({"false", "0", "no"})
-# 平台用户响应字段名各平台不一，按顺序取第一个非空值（Issue #3348 复审：常量化）。
 _BOT_USERNAME_FIELDS_TYPE = ("type", "user_type", "account_type")
 _BOT_USERNAME_FIELDS_LOGIN = ("login", "username", "name")
 _BOT_USERNAME_ASSIGNABLE_FLAGS = ("assignable", "can_assign")
 _BOT_USERNAME_HTTP_NOT_FOUND = 404
 _BOT_USERNAME_ENV_SOURCE = "BOT_USERNAME_SOURCE"
 
-# Issue #5939：BOT_EMAIL 注入与来源标记。BOT_USERNAME 仍只承载「真实 bot」，
-# 兜底身份（GIT_IDENTITY_FALLBACK_*）仅写入 git 提交身份变量，绝不回写 BOT_USERNAME
-# ——后者还被 issue assignee / coding PR reviewer 消费，占位账号会重演 #3348 的 404。
 _BOT_EMAIL_ENV_SOURCE = "BOT_EMAIL_SOURCE"
 _BOT_EMAIL_SOURCE_EXPLICIT = "explicit"
 _BOT_EMAIL_SOURCE_MANAGED = "managed_repo"
 _BOT_EMAIL_SOURCE_GLOBAL = "global"
 _BOT_EMAIL_SOURCE_FALLBACK = "fallback"
 _BOT_EMAIL_SOURCE_NONE = "none"
-# GitCode provider 私有中转域：由真实 bot 用户名派生可提交邮箱（单点域名来自 guard 兜底邮箱）。
 _BOT_EMAIL_DOMAIN = _BOT_FALLBACK_EMAIL.split("@", 1)[1]
 
-# Issue #5939：git 提交身份变量（供 runbook / 启动自检消费）。同时写标准 GIT_AUTHOR_*/
-# GIT_COMMITTER_* —— git 的 env 优先级高于 `git config user.*`，即使旧 runbook 先把
-# user.name 配成空串，commit 仍使用这里的非空身份，从根上消除 `empty ident name`。
 _GIT_IDENTITY_SOURCE = "GIT_COMMIT_USERNAME_SOURCE"
 _GIT_IDENTITY_EMAIL_SOURCE = "GIT_COMMIT_EMAIL_SOURCE"
 
@@ -2827,10 +2637,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-# 校验缓存 TTL 与单次查询超时：量级估算（平台 60s 内不重复探测；5s 限时避免拖住派发热路径），
-# 无 spec 数值来源，按 L2 登记为待测量项，可用下列 env 覆盖。
 _BOT_USERNAME_VALIDATE_TTL = _env_float("GRAPE_BOT_USERNAME_VALIDATE_TTL", 60.0)
-# 复审：校验发生在派发热路径，平台变慢不能拖住派发——单次查询限时。
 _BOT_USERNAME_VALIDATE_TIMEOUT = _env_float("GRAPE_BOT_USERNAME_VALIDATE_TIMEOUT", 5)
 _bot_username_validation_cache = {}
 _bot_username_validation_lock = threading.Lock()
@@ -2864,18 +2671,11 @@ def _resolve_bot_username_info(repo_key: str) -> tuple[str, str]:
         from src.kernel.repo_key import to_repo_key
         _rk = to_repo_key(repo_key)
         from src.domains.mgmt import public as _mgmt_public_bot
-        # repo 级 bot 归 mgmt（managed_repos）：只认非空值（原 SQL 的
-        # bot_username!='' 口径不变），空/无行 → 落到下面的平台全局 bot。
         _bot_name = _mgmt_public_bot.repo_bot_username_any(_rk)
         if _bot_name:
             return _bot_name, _BOT_USERNAME_SOURCE_MANAGED
-        # Issue #345: 不用 repo owner 兜底——owner 不是 bot，当 bot name 会导致
-        # git commit 身份错乱、PR 审查人失败。改为按平台取全局 bot username。
         from src.kernel.repo_key import parse_repo_key
         _prov, _o, _r = parse_repo_key(_rk)
-        # 按 provider 取名（github 独立 meta 键、gitee 专属键、其余回落并集）——
-        # 原来 else 分支取全平台并集 [0]，gitee 仓库可能拿到别家平台的 bot 名，
-        # 导致 git 提交身份/审查人错乱（2026-11-14 深度检查）
         from src.domains.mgmt.public import get_global_bot_usernames_for
 
         _us = get_global_bot_usernames_for(_prov)
@@ -2884,7 +2684,6 @@ def _resolve_bot_username_info(repo_key: str) -> tuple[str, str]:
             return _bot_name, _BOT_USERNAME_SOURCE_GLOBAL
         return "", _BOT_USERNAME_SOURCE_NONE
     except Exception as _re:
-        # 复审：异常不能静默，否则来源收敛失败时无法定位（不阻断任务派发）。
         log.warning(f"BOT_USERNAME resolve failed: repo={repo_key} err={_re}")
         return "", _BOT_USERNAME_SOURCE_NONE
 
@@ -2927,8 +2726,6 @@ def _probe_bot_username_on_platform(repo_key: str, username: str) -> tuple[bool,
             return False, _BOT_USERNAME_REASON_NOT_FOUND
         log.warning(f"BOT_USERNAME validate fail-open (api error): repo={repo_key} candidate={username} err={_err}")
         return True, f"{_BOT_USERNAME_FAIL_OPEN_PREFIX}api_error:{_err}"
-    # 类型：Organization/Group 不是可指派对象；字段缺失（Gitee/GitCode 部分响应）
-    # 不据此否决，交由下方 login/state/可指派标记继续判定。
     _type = ""
     for _field in _BOT_USERNAME_FIELDS_TYPE:
         _type = str(_data.get(_field) or "").strip().lower()
@@ -2943,14 +2740,13 @@ def _probe_bot_username_on_platform(repo_key: str, username: str) -> tuple[bool,
             break
     if not _login:
         return False, _BOT_USERNAME_REASON_NOT_FOUND
-    # 可被分配：显式标记（assignable/can_assign）优先；其次是 blocked/state。
+# 可被分配：显式标记（assignable/can_assign）优先；其次是 blocked/state。
     for _flag in _BOT_USERNAME_ASSIGNABLE_FLAGS:
         if _flag in _data:
             if not _flag_is_true(_data.get(_flag)):
                 return False, _BOT_USERNAME_REASON_NOT_ASSIGNABLE
             break
     _state = str(_data.get("state") or "").strip().lower()
-    # 复审：blocked 可能是字符串 "false"，bool("false") 会误判，统一走 _flag_is_true。
     if _flag_is_true(_data.get("blocked")) or _state in _BOT_USERNAME_BLOCKED_STATES:
         return False, _BOT_USERNAME_REASON_NOT_ASSIGNABLE
     return True, _BOT_USERNAME_REASON_OK
@@ -2971,13 +2767,10 @@ def _validate_bot_username(repo_key: str, username: str) -> tuple[bool, str]:
         _hit = _bot_username_validation_cache.get(_key)
         if _hit and _hit[0] > _now:
             return _hit[1], _hit[2]
-        # Issue #3348 复审：过期项不回删会随 repo×username 组合无限增长，顺手清理。
         _expired = [k for k, v in _bot_username_validation_cache.items() if v[0] <= _now]
         for _k in _expired:
             _bot_username_validation_cache.pop(_k, None)
     _valid, _reason = _probe_bot_username_on_platform(repo_key, _name)
-    # TTL 从平台调用返回后起算（复审：起点取调用前会使实际有效期偏短）。
-    # 复审：fail-open 结果不缓存——瞬时网络/权限抖动不应把未校验值当作有效值用满 60s。
     if not str(_reason).startswith(_BOT_USERNAME_FAIL_OPEN_PREFIX):
         _expiry = time.time() + _BOT_USERNAME_VALIDATE_TTL
         with _bot_username_validation_lock:
@@ -3057,7 +2850,6 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
     _bot_name = ""
     try:
         if "BOT_USERNAME" in env_extra:
-            # 仅非空预置值才算 explicit；复用 env 里残留的空串应为 none，不重新解析。
             _existing_bot = str(env_extra.get("BOT_USERNAME") or "").strip()
             _bot_name = _existing_bot
             _bot_source = (_BOT_USERNAME_SOURCE_EXPLICIT if _existing_bot
@@ -3084,7 +2876,7 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
     env_extra["BOT_USERNAME"] = _bot_name
     try:
         env_extra.setdefault("AGENT_NAME", get_agent_display_name(agent_type))
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
         pass
 
     _bot_email = ""
@@ -3104,7 +2896,6 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
         _bot_email, _bot_email_source = _BOT_FALLBACK_EMAIL, _BOT_EMAIL_SOURCE_FALLBACK
     env_extra["BOT_EMAIL"] = _bot_email
 
-    # Issue #5939：git 提交身份（真实 bot 优先，缺配置时兜底且不污染 BOT_USERNAME）。
     _git_name_src = _BOT_USERNAME_SOURCE_NONE
     _git_email_src = _BOT_EMAIL_SOURCE_NONE
     try:
@@ -3124,9 +2915,6 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
         env_extra[_GIT_IDENTITY_SOURCE] = _git_name_src
         env_extra[_GIT_IDENTITY_EMAIL_SOURCE] = _git_email_src
 
-    # Issue #3348 复审：可观测覆盖全部注入点——env 快照（worker/autopilot 可查）
-    # + 结构化服务端日志；agent_logs 仅 direct 事件执行路径可写。
-    # 复审：来源直接赋值而非 setdefault——复用 env 残留的旧来源需被本次结果刷新。
     env_extra[_BOT_USERNAME_ENV_SOURCE] = _bot_source
     env_extra[_BOT_EMAIL_ENV_SOURCE] = _bot_email_source
     log.info(
@@ -3147,7 +2935,7 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
                     "type": _type,
                     "msg": _msg,
                 })
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: optional environment/metadata enrichment
             pass
     return _bot_source
 
@@ -3213,23 +3001,15 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
         payload.get("pr_number"),
         evt.get("_pr_sub_pr_number"),
     ]
-    # 单次解析只判定一次实体类型，避免重复解析（Issue #1802 复审）
     is_pr_entity = _is_pr_entity_event(event_type, payload)
-    # Issue #5468：重派事件经 `_load_event` 重建后 event_type 恒为 a2a_event，Note Hook
-    # 需按 payload.noteable_type 识别；而原生 note_hook_pr 的顶层 pr_number 仍是可信
-    # 显式来源（Issue #1579），两者候选顺序不同。
     _note_hook_event = str(event_type or "").strip().lower() in _NOTE_HOOK_EVENT_TYPES
     note_ctx = _note_hook_event or _is_note_on_merge_request(payload)
     if is_pr_entity:
-        # GitHub PR 讨论的 issue_comment 把 PR 实体放在 issue 对象里，
-        # issue.number 即真实 PR 号（与 issue_id 解析刻意分离，Issue #5302 A4）。
         issue_obj = payload.get("issue")
         _issue_pr = (issue_obj.get("number", issue_obj.get("iid"))
                      if isinstance(issue_obj, dict) and issue_obj.get("pull_request")
                      else None)
         if note_ctx and not _note_hook_event:
-            # Issue #5468：重建事件的顶层 pr_number 可能已被 ensure_pr_review_meta 用
-            # 评论 id 污染，noteable_iid 必须先于旧顶层 pr_number。
             candidates = []
             if _noteable_type(payload) != "issue":
                 candidates.append(obj_attrs.get("noteable_iid"))
@@ -3246,7 +3026,6 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
             if _issue_pr is not None:
                 candidates.append(_issue_pr)
         elif note_ctx:
-            # Issue #1579：原生 note_hook_pr 的顶层 pr_number 是显式可信来源，优先于结构化对象。
             if _issue_pr is not None:
                 candidates.append(_issue_pr)
             candidates.extend([
@@ -3255,7 +3034,6 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
                 pull_req.get("iid"),
                 pull_req.get("number"),
             ])
-            # noteable_type=Issue 时 noteable_iid 是 Issue 编号，永不作 PR 号来源
             if _noteable_type(payload) != "issue":
                 candidates.append(obj_attrs.get("noteable_iid"))
         else:
@@ -3286,8 +3064,6 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     return "", ""
 
 
-# Issue #5112：review_point.references 中的 PR 引用标记（仅该字段，不扫正文）。
-# 兼容 `PR #39` / `PR#39` 等书写；多个引用依次取首个有效编号。
 _REVIEW_REF_PR_RE = re.compile(r"PR\s*#\s*(\d+)", re.IGNORECASE)
 
 
@@ -3333,7 +3109,6 @@ def _read_review_point_references(repo_key: str, issue_number) -> str:
         return ""
 
 
-# Issue #5468：PR 订阅伪 issue_id（`#pr_<PR号>_<scene_id>`）反向解析 PR 号。
 _PR_SUB_ISSUE_ID_NUM_RE = re.compile(r"^pr_(\d+)(?:_|$)")
 
 
@@ -3404,8 +3179,6 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
     """
     if not isinstance(payload, dict):
         payload = {}
-    # Issue #6880：merged 归因只认 closing/linked 显式关联（并校验 Issue 存在），
-    # 不用 resolve_pr_issue_id 的 title/issues 列表口径——正文背景引用会误归。
     if event_type == "pull_request_merged":
         try:
             return str(resolve_merged_issue_id(payload, repo_key, api_token) or "").strip()
@@ -3418,8 +3191,6 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
         except Exception:
             return ""
     return str(resolve_issue_id(payload) or evt_issue_id or "").strip()
-# Issue #3593：PR 订阅伪票据 id（`#pr_<PR号>_<场景id>` 去 `#` 前缀后的形态）。
-# 命中即注入 GRAPE_PR_TICKET_ID（审核点载体标识），不注入 ISSUE_NUMBER/GRAPE_ISSUE_ID。
 _PR_TICKET_ENV_RE = re.compile(r"pr_\d+(?:_[A-Za-z0-9._-]+)?")
 
 
@@ -3478,19 +3249,12 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
     _issue_num = str(evt.get("issue_id", "") or (_payload.get("issue_number", "") if isinstance(_payload, dict) else "") or "").lstrip("#")
     _pr_sub_ctx = _pr_sub_env_context(evt, _payload, _issue_num)
     _is_pr_event = _pr_sub_ctx or _is_pr_entity_event(_event_type, _payload)
-    # S75：ident 归一门槛（原 isdigit 把 gitee IK* 整族拒在 ISSUE_NUMBER 门外）——
-    # 纯数字照旧数字路径；IK* 字符串 ident 走 ident 路径注入；PR 伪 id 仍不注入。
-    # PR 订阅伪 id 场景：真实关联 Issue 走 `_pr_sub_linked_issue`（Issue #5468）。
     _effective_issue_num = (
         _issue_num if _is_native_issue_ident(_issue_num)
         else (_pr_sub_linked_issue_num(evt, _payload) if _pr_sub_ctx else ""))
-    # 关联解析失败的真实原因（多候选歧义 vs 确实无关联），由 run_pipeline 写入事件。
     _unlinked_reason = str(evt.get("_issue_link_missing_reason") or "").strip()
     if _effective_issue_num:
         env_extra["ISSUE_NUMBER"] = _effective_issue_num
-        # 需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ ISSUE_NUMBER）。
-        # Issue #667：解析为空（run_pipeline step 3.2 被提前 return / 旁路失败未落行）时，
-        # 先 ensure_issue_task 补建行再重解析——事件本身即 Issue 存在性证据，无需额外 VCS 校验。
         _card_id, _card_source = resolve_issue_card_id_traced(
             repo_key, _effective_issue_num)
         if not _card_id:
@@ -3506,23 +3270,15 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                     log.info(f"Pipeline env: issue #{_effective_issue_num} card row missing, backfilled id={_card_id} (Issue #667)")
             except Exception as _e:
                 log.warning(f"Pipeline env: backfill issue card #{_effective_issue_num} failed: {_e}")
-        # Issue #6299：解析失败时不得写入空 GRAPE_ISSUE_ID（空串会在消费侧被当作
-        # 「已有键、值空」而跳过回退）。改为不写键 + 快照标记 + WARNING，让契约函数
-        # 仍走解析回退，且缺失可观测。
         emit_issue_id_env(env_extra, repo_key, _card_id, _card_source,
                           _effective_issue_num, where="Pipeline env")
     elif _PR_TICKET_ENV_RE.fullmatch(_issue_num):
-        # Issue #3593：PR 订阅场景（PR 无关联 Issue）没有需求卡片行——注入 PR 票据 id 作为
-        # 可替代的审核点载体（非 CLI 调用可直接用；CLI 0.3.4 只收纯数字，改用 $PR_NUMBER）。
-        # Issue #6944：该形态同样是无关联 PR，ISSUE_NUMBER 显式置空并标注，不再静默保留。
         env_extra["GRAPE_PR_TICKET_ID"] = _issue_num
         if _is_pr_event:
             _mark_pr_issue_unlinked(env_extra, _unlinked_reason)
         log.info(f"Pipeline env: PR subscription ticket '{_issue_num}', inject GRAPE_PR_TICKET_ID "
                  f"(ISSUE_NUMBER explicitly empty, Issue #6944)")
     elif _is_pr_event:
-        # Issue #5468/#6944：无关联 Issue 显式置空并标注，避免与「变量缺失」混淆；
-        # 普通 PR 事件与 PR 订阅同一口径，不保留旧值。
         _mark_pr_issue_unlinked(env_extra, _unlinked_reason)
         log.info(f"Pipeline env: PR has no linked Issue "
                  f"(issue_id='{_issue_num or '-'}', repo={repo_key}, pr_sub={_pr_sub_ctx}); "
@@ -3531,7 +3287,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         log.info(f"Pipeline env: non-numeric issue_id '{_issue_num}', skip ISSUE_NUMBER/GRAPE_ISSUE_ID injection (Issue #528)")
     _pr_num, _pr_source = _extract_pr_number(evt, _payload, _event_type)
     if not _pr_num and _pr_sub_ctx:
-        # Issue #5468：`_pr_sub_pr_number` 未携带时，从伪 issue_id 反解 PR 号。
         _pseudo_pr = _pr_number_from_pr_sub_issue_id(_issue_num)
         if _pseudo_pr:
             _pr_num, _pr_source = _pseudo_pr, "pr_sub_issue_id"
@@ -3539,9 +3294,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         log.warning(f"Pipeline env: PR #{_pr_num} resolved from event URL does not exist "
                     f"(issue=#{_issue_num or '-'} repo={repo_key}); skip PR_NUMBER injection")
         _pr_num, _pr_source = "", ""
-    # Issue #5112：issue_comment 事件未从 payload 拿到 PR 号时，回退 Issue 聚合的
-    # 在位 review_point.references（`PR #<n>`）。QA 等技能依赖 PR_NUMBER，此前只能
-    # 自行调 issues detail 解析。仅该事件类型、仅该字段，避免影响其它事件语义。
     if not _pr_num and str(_event_type or "").strip().lower() == "issue_comment":
         _refs = _read_review_point_references(repo_key, _issue_num)
         _ref_pr = _pr_number_from_review_references(_refs)
@@ -3564,13 +3316,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         elif _pr_source == "pr_sub_issue_id":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from PR subscription "
                      f"pseudo issue_id (issue_id='{_issue_num}', repo={repo_key}; Issue #5468)")
-        # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
-        # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
-        # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
-        #
-        # Issue #5931：事件 payload 的 head 仅作**初值**。A2A 派发已把 pulls.get 解析的
-        # 权威 delivery_sha 合并进 env_extra 时，不得用滞后的 payload head 覆盖；PR 订阅
-        # 等未经过 A2A 派发的路径，检出方（inspector）在这里以 pulls.get:head.sha 为准。
         _head_sha = resolve_pr_head_sha(evt)
         _head_ref = resolve_pr_head_ref(evt)
         try:
@@ -3582,13 +3327,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             DELIVERY_SHA_SOURCE_ANCHOR = "pr_review.anchor:revalidated"
         _existing_sha = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
         _existing_source = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA_SOURCE") or "").strip()
-        # Issue #5931 QA 复审：只有显式标注为权威来源的已存在 head 才能直接信任。
-        # 权威来源有两种：pulls.get 详情，或 #7255 在 claim 后按实时分支 tip 刷新的
-        # 审查锚点（pr_review.anchor:revalidated）。后者比可能滞后的 provider 详情更新
-        # （#5204），若丢弃它改由 inspector 重读 provider 详情，锚点会被拉回旧 head，
-        # 正是 AC3 要消除的回退。SOURCE 缺失或来自非权威/旧来源时，该值可能是上一轮
-        # 残留，必须由 inspector 重新解析，不能反向补标成已知核验来源（等于把未核验
-        # head 伪装成已核验，与「失败需显式 degraded」目标相悖）。
         if _existing_sha and _existing_source in (
                 DELIVERY_SHA_SOURCE_API, DELIVERY_SHA_SOURCE_ANCHOR):
             if _head_ref and not str(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip():
@@ -3600,11 +3338,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 _inspector = bool(is_inspector_agent(agent_type))
             except Exception:  # noqa: BLE001 - 判定失败按非 inspector，沿用 payload
                 _inspector = False
-            # Issue #7397：事件级 head 权威收敛（闸门/去重同源）已把现场 pulls.get
-            # 值缓存在 `_pr_sub_head_sha`；仅当该缓存完全为空才由 inspector 现场解析。
-            # 降级结果同样直接采信——再次回读成功会让 env 用现场 head、而锚点/正文
-            # 仍是 payload 旧 head，破坏正文与注入 env 的同源，也与「同一事件不重复
-            # 外呼」相悖。
             _cached_source = str(evt.get("_pr_sub_head_sha_source") or "").strip()
             _cached_ref = str(evt.get("_pr_sub_head_ref") or "").strip()
             _live_sha = ""
@@ -3620,11 +3353,6 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                         _head_source = DELIVERY_SHA_SOURCE_API
                     else:
                         _reason = str(_live.get("reason") or "no_head_sha")
-                        # Issue #5931 QA 复审：pr_query_rejected/invalid_pr_number 是
-                        # 真实语义结果（404/鉴权/非法号），与抖动 pr_query_failed 区分，
-                        # 以 error 级日志突出。env 注入侧无法中断已入队任务（fail-open
-                        # pipeline），故显式放宽为 degraded 标注而非整任务失败，理由见
-                        # docs/issue-5931/spec.md「降级与失败语义」。
                         if (_reason.startswith("pr_query_rejected")
                                 or _reason.startswith("invalid_pr_number")):
                             log.error(
@@ -3652,22 +3380,16 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             _final_sha = _live_sha or _head_sha
             _final_ref = _live_ref or _head_ref
             if not _final_sha and _existing_sha:
-                # 无实时/事件 head 可用时不再丢弃已存在值，但必须如实标记其未核验来源。
                 _final_sha = _existing_sha
                 _final_ref = _final_ref or str(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                # 走到这里说明已有值既非权威、也无 payload/实时 head 可替换，只能保留
-                # 但必须显式标记未核验（非 inspector 同样不得默认成 payload）。
                 _head_source = "payload:degraded:unverified_source"
             if _final_sha:
                 env_extra["GRAPE_REVIEW_HEAD_SHA"] = _final_sha
                 env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = _head_source
-                # Issue #6513：记录取值时点，下游据此识别派发快照与实时 head 的时序差。
                 env_extra["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = (
                     datetime.now(timezone.utc).isoformat())
             if _final_ref:
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
-        # Issue #5514：派发卡片目标 base sha 快照 → 任务 env，下游 non_ff/conflict
-        # 以快照为基准，不再拿实时 tip 判定。payload/evt._env_extra 已有值时不覆盖。
         try:
             from src.kernel.sha_snapshot import (
                 non_ff_basis, target_base_ref_from_payload,
@@ -3718,8 +3440,6 @@ def _validate_dispatch_env_contract(env_extra: dict, evt: dict, repo_key: str,
     if missing:
         env_extra["GRAPE_DISPATCH_ENV_MISSING"] = ",".join(missing)
     if missing or corrected:
-        # 只在「确有缺失」时用 MISSING 名，避免仅修正时按该字面量检索产生噪声；
-        # 仅收敛时用 CORRECTED 名，与 REPO_IDENTITY_CORRECTED 标记同义。
         _alert_name = ("DISPATCH_ENV_CONTRACT_MISSING" if missing
                        else "DISPATCH_ENV_CONTRACT_CORRECTED")
         log.warning(
@@ -3835,7 +3555,6 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
     _resolved_ref = env_extra["GRAPE_BASELINE_RESOLVED_REF"]
     _injected = str(env_extra.get("GRAPE_WORK_BRANCH") or "").strip()
     if _resolved_ref:
-        # 收敛到唯一确定性基线；基线有值后缺失/故障标记不再成立，必须同步清掉。
         _set_work_branch_env(env_extra, _resolved_ref)
     if _resolved_ref and not _target_ref:
         env_extra["GRAPE_TARGET_BASE_REF"] = _resolved_ref
@@ -3857,10 +3576,6 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
             _resolution.get("target_base_sha_error") or "-")
 
 
-# Issue #5317：QA 任务执行的仓库脚本（如 `scripts/check-all.sh`）按 `GRAPE_PYTHON`
-# → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3` 挑选可
-# `import fastapi` 的解释器。部署默认 python3 为 3.9，缺依赖时会把环境问题
-# 误判成代码回归，故派发 qa 任务时显式注入部署 venv 解释器路径。
 DEFAULT_TASK_PYTHON = "/opt/grape/.venv/bin/python"
 
 
@@ -3922,9 +3637,6 @@ def _prefetch_pr_scope(evt: dict, repo_key: str) -> None:
     pr_num = _pr_num_for_evt(evt)
     if pr_num:
         evt["_pr_number"] = pr_num
-        # Issue #6880：Note Hook 载荷不含 head sha，而派发去重键需要它。在这里预取一次
-        # PR head 并缓存（evt["_pr_sub_head_sha"]），使 note 事件与伴生 MR 事件按同一
-        # head 建键；取不到保持空串，闸门按无键放行。
         if not resolve_pr_head_sha(evt):
             try:
                 from src.domains.runtime.vcs.api_client import create_client
@@ -3977,7 +3689,6 @@ def _issue_description_text(payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         return ""
-    # D2/D3（Issue #5302）：归一化已产出 canonical_body，守卫优先读它。
     canonical_body = payload.get("_canonical_body")
     if canonical_body:
         return str(canonical_body)
@@ -4015,25 +3726,16 @@ def resolve_issue_id(payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         return ""
-    # A2A payload 用 issue_number 字段
     num = payload.get("issue_number", "")
     if num:
         return _norm_issue_id(num)
-    # D2/D3（Issue #5302）：对象族由归一化 canonical 出口判定（GitHub issue.pull_request /
-    # GitLab noteable_type / GitCode noteable_type）。PR 讨论的 issue.number 是 PR 号。
     _family = payload.get("_canonical_object_family")
-    # Issue 类事件（issue_comment 等）顶层 issue 对象。
-    # GitHub PR 讨论的 issue.number 是 PR 号，不是 Issue 号（Issue #5302 A4）。
     obj = payload.get("issue", {})
     if isinstance(obj, dict):
         if _family != "pr" and not obj.get("pull_request"):
-            # GitCode Note Hook 把 issue 号放在 issue.iid，同时把 issue.number 显式写成 null；
-            # 键存在时 dict.get 返回 None 而不是默认值，编号会读空（Issue #6570）。
             num = obj.get("number") or obj.get("iid") or ""
             if num:
                 return _norm_issue_id(num)
-    # Issue #89: 非 PR 事件优先查 object_attributes（当前 Issue 编号）
-    # 旧逻辑先查 issues 列表 → 对含交叉引用的 Issue Hook 返回父任务编号
     _is_pr = _is_pr_payload(payload)
     if not _is_pr:
         obj = payload.get("object_attributes", {})
@@ -4041,8 +3743,6 @@ def resolve_issue_id(payload: dict) -> str:
             num = obj.get("number") or obj.get("iid") or obj.get("noteable_iid") or ""
             if num:
                 return _norm_issue_id(num)
-    # PR 事件的 object_attributes 不查（其 iid 是 PR 号，会误当 issue_id）
-    # Issue #6944：issues 列表（混有正文背景引用）不再作为 Issue 号来源
     return ""
 
 
@@ -4161,12 +3861,9 @@ def _structured_pr_issue_refs(payload: dict) -> list[str]:
         if not isinstance(holder, dict):
             continue
         inner = holder.get("inner_issue_nums")
-        # CS1-14 跨模块：inner_issue_nums 解析复用 issue_ref_filter.parse_inner_issue_nums
         from src.domains.runtime.vcs.issue_ref_filter import parse_inner_issue_nums
         for _num in parse_inner_issue_nums(inner):
             _add(str(_num))
-        # GitCode 的写入字段 close_related_issue 是布尔开关；只有关系容器/带编号的
-        # 文本才是关联证据，裸整数 0/1 不当 Issue 号，避免同号误绑。
         _add_container(holder.get("close_related_issue"))
         for key in ("closing_issues", "closes_issues", "linked_issues"):
             _add_container(holder.get(key))
@@ -4260,31 +3957,23 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
     if not isinstance(payload, dict):
         return ""
 
-    # PR 自身编号（用于自引用检测）
     _obj = payload.get("object_attributes", {})
     obj = _obj if isinstance(_obj, dict) else {}
     _pr = payload.get("pull_request", {}) or payload.get("merge_request", {})
     pr_obj = _pr if isinstance(_pr, dict) else {}
     _pr_self_num = str(obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")).lstrip("#")
-    # Issue #5468 A：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在 noteable_iid；
-    # GitCode 的评论载荷连 noteable_iid 都不填，只剩 merge_request.iid 可用。
     _is_note_hook = _noteable_type(payload) in ("mergerequest", "merge_request")
     if _is_note_hook:
         _note_pr = str(obj.get("noteable_iid", "") or pr_obj.get("iid", "") or "").lstrip("#")
         if _note_pr:
             _pr_self_num = _note_pr
 
-    # 0. 平台结构化关联（Issue #7267）：唯一命中即绑定，多候选 fail-closed。
-    # 正文里的任意 #N 只作提示，不参与绑定；结构化关联优先于任何文本信号。
     _structured = _sole_structured_pr_issue(
         payload, source="payload", repo_key=repo_key, pr_number=_pr_self_num,
         reason_out=reason_out)
     if _structured is not None:
         return _structured
 
-    # 1. 分支名 issue-N（Issue #680 强信号）
-    # GitCode 把分支放在 merge_request.source_branch（评论载荷的 object_attributes 无此键），
-    # 只读 object_attributes/head.ref 会让分支信号整段失效。
     branch = obj.get("source_branch", "") or obj.get("ref", "")
     if not branch and isinstance(pr_obj.get("head"), dict):
         branch = (pr_obj.get("head") or {}).get("ref", "")
@@ -4293,7 +3982,6 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
     m = re.search(r'issue[-_](\d+)', str(branch))
     if m and m.group(1) != "0":
         branch_id = f"#{m.group(1)}"
-        # Issue #7145：分支优先是既有设计（#680），其它显式来源给出不同号时留冲突告警。
         _branch_others = _merge_issue_candidates(
             _pr_title_issue_candidates(
                 str(obj.get("title", "") or pr_obj.get("title", "") or ""), _pr_self_num),
@@ -4303,8 +3991,6 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                         f"pr={_pr_self_num or '?'} branch={branch_id} others={_branch_others}")
         return branch_id
 
-    # 2. 标题显式关联（Issue #7145：只认声明式关键字与 /issues/N 链接，裸 #N 不计入）。
-    #    无分支信号时，标题与 ``payload.issues`` 显式列表给出不同号即 fail-closed。
     title = obj.get("title", "") or pr_obj.get("title", "")
     _title_issue = _title_issue_candidate(
         title, payload.get("issues"), _pr_self_num, source="PR",
@@ -4312,7 +3998,7 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
     if _title_issue is not None:
         return _title_issue
 
-    # 3. 正文/commit 声明式引用（唯一命中才采用）
+# 3. 正文/commit 声明式引用（唯一命中才采用）
     refs = _declarative_issue_refs(
         _pr_body_commit_texts(obj, pr_obj, payload), exclude_num=_pr_self_num)
     if len(refs) == 1:
@@ -4326,7 +4012,6 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                     f"(repo={repo_key or '-'} pr_number={_pr_self_num or '-'} "
                     f"candidates={','.join(refs)} reason=multiple_candidates)")
 
-    # payload.issues 只是正文背景引用（含被引用旧单），不参与关联判定，可观测即止
     _payload_candidates = _linked_issue_candidates(
         payload.get("issues"), exclude_num=_pr_self_num)
     if _payload_candidates:
@@ -4334,22 +4019,16 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                     f"(repo={repo_key or '-'} pr_number={_pr_self_num or '-'} "
                     f"candidates={','.join(_payload_candidates)} reason=background_reference)")
 
-    # 4. 同步调 PR 详情 API（同规则：head.ref 分支 → 标题 → 正文 → 关联端点）
-    # GitCode 的 MR 载荷把号放在 merge_request.iid，评论载荷 object_attributes 连
-    # noteable_iid 都为空——缺这一档回退，API 兜底会因取不到 PR 号而完全不触发。
     pr_number = obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")
     if _is_note_hook:
         pr_number = obj.get("noteable_iid", "") or pr_number
     if pr_number and api_token:
-        # Issue #3397：repository.full_name（VCS 实际路径）优先，project 路径回退
         repo = payload.get("repository", {})
         repo_path = repo.get("full_name", "") if isinstance(repo, dict) else ""
         if not repo_path:
             repo_path = payload.get("project", {}).get("path_with_namespace", "") if isinstance(payload.get("project"), dict) else ""
         if repo_path and "/" in repo_path:
             try:
-                # D31/S51：卡驱动（VcsApiClient.get_pr，URL/鉴权按平台卡），
-                # api.github.com / gitcode.com/api/v5 双平台硬编码消除
                 from src.domains.runtime.vcs.api_client import create_client
                 _c = create_client(repo_key or repo_path, api_token)
                 try:
@@ -4360,26 +4039,20 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                                 f"error={_detail_e})")
                     data = {}
                 if not isinstance(data, dict) or "error" in data:
-                    # 详情取数失败不跳过关联端点：唯一关联信号可能只在该端点（Issue #6944）。
                     data = {}
-                # 4.0 结构化关联优先（Issue #7267）：inner_issue_nums / 关系列表。
                 _structured = _sole_structured_pr_issue(
                     data, source="PR detail", repo_key=repo_key or repo_path,
                     pr_number=_pr_self_num or pr_number, reason_out=reason_out)
                 if _structured is not None:
                     return _structured
-                # 4.1 head.ref 分支名 issue-N（同规则优先）
                 head = data.get("head", {}) or {}
                 m = re.search(r'issue[-_](\d+)', str(head.get("ref", "")))
                 _api_branch = f"#{m.group(1)}" if m and m.group(1) != "0" else ""
-                # 4.2 标题同规则显式关联（Issue #7145：裸 #N 不计入）
                 _api_title = str(data.get("title", ""))
                 _api_title_nums = _pr_title_issue_candidates(_api_title, _pr_self_num)
                 _api_issues = _linked_issue_candidates(
                     data.get("issues"), exclude_num=_pr_self_num)
                 if _api_branch:
-                    # 分支号先返回，其它来源只用于冲突告警；此处不读关联端点，
-                    # 避免端点缺方法/抛异常冒泡到外层 except 吞掉已解析的分支号（Issue #7145）。
                     _api_others = _merge_issue_candidates(_api_title_nums, _api_issues)
                     if any(num != _api_branch for num in _api_others):
                         log.warning(f"pr issue ref conflict, branch wins: "
@@ -4392,7 +4065,7 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                     pr_number=_pr_self_num or pr_number)
                 if _api_title_issue is not None:
                     return _api_title_issue
-                # 4.3 正文/commit 声明式引用（唯一命中）
+# 4.3 正文/commit 声明式引用（唯一命中）
                 _detail_refs = _declarative_issue_refs(
                     _pr_body_commit_texts(data, data, data),
                     exclude_num=_pr_self_num)
@@ -4406,7 +4079,6 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                                 f"pr_number={_pr_self_num or pr_number} "
                                 f"candidates={','.join(_detail_refs)} "
                                 f"reason=multiple_candidates)")
-                # 4.4 PR 详情 issues 同为背景引用，不参与关联判定
                 _detail_candidates = _linked_issue_candidates(
                     data.get("issues"), exclude_num=_pr_self_num)
                 if _detail_candidates:
@@ -4415,8 +4087,6 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "",
                                 f"pr_number={_pr_self_num or pr_number} "
                                 f"candidates={','.join(_detail_candidates)} "
                                 f"reason=background_reference)")
-                # 4.5 平台关联端点：载荷/详情不回显关联时，关联数据只在这条端点
-                # （GitCode /pulls/{n}/issues）。仅唯一命中采用；多候选无法区分。
                 _linked_items = _c.pr_linked_issues(pr_number)
                 _linked = _linked_issue_candidates(
                     _linked_items, exclude_num=_pr_self_num)
@@ -4489,7 +4159,6 @@ def _merged_issue_exists(repo_key: str, issue_number, client=None) -> bool:
             return True
     except Exception:  # noqa: BLE001 - 卡片读失败继续其它本地证据
         pass
-    # 平台已为该编号维护 issue_state（外部建单/尚未建卡）同样视为真实 Issue。
     try:
         from src.kernel.owner_db import db_pair
         _db, _lock = db_pair("runtime")
@@ -4529,8 +4198,6 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
     cands: list[str] = []
 
     def _add(value):
-        # 关系来源（closing/linked 列表、自动关闭登记）里的编号都是 Issue；
-        # 不与 PR 自身编号做数值排除——本仓 PR 与 Issue 常用同号（#6141 形态）。
         norm = _norm_issue_id(value)
         if norm and norm not in cands:
             cands.append(norm)
@@ -4571,11 +4238,6 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
     if valid:
         return max(valid, key=lambda n: int(n.lstrip("#")) if n.lstrip("#").isdigit() else 0)
 
-    # 无显式关联时退回**结构化字段**：开发分支 issue-N / PR 标题 #N。二者都不是
-    # body 文本，且是本仓 coding PR 的常规关联方式；仍排除载荷 issues 交叉引用列表
-    # （正文背景引用的主要污染源）并逐个校验 Issue 存在。
-    # Issue #7145：合入归因沿用既有裸号口径（如 `PR for #282` 仍归 #282），Spec 的
-    # 显式信号收紧只作用于 PR 事件路由取号，不改变合入归因来源。
     import re as _re
     _branch = str(obj.get("source_branch", "") or "")
     if not _branch and isinstance(pr_obj.get("head"), dict):
@@ -4611,21 +4273,14 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
     return ""
 
 
-# L2 阶段分派映射表（Issue #49 §5.3）：stage × 事件类型 → Agent
-# - 对应列 stage 命中 → 目标 Agent；"—" 表示该阶段下该事件不分发（返回空）
-# - 特例：PR updated + stage=coding + QA 有历史 → qa（复审）
 _STAGE_EVENT_AGENT_MAP = {
     "issue_opened":        {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
     "issue_comment":       {"vod": "vod", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "issue", "done": ""},
-    # close 已由 L1 副作用短路，此处安全兜底：close 一律不分发（issue_updated 其余 action 归 issue）
-    # vod 列回 vod：收敛期用户改正文（补 VOD 追问的信息）应回到 VOD；VOD 在跑时由
-    # event_active_guard 以 dedup:active_vod_for_#N 吞掉，不另起 issue agent 并行分诊。
     "issue_updated":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
     "issue_labeled":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
     "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
-    # note_hook_pr 在 pending_review 由审核点 owner 路由（owner 缺省 qa），映射留空。
     "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
 }
@@ -4649,11 +4304,6 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     if event_type not in ISSUE_EVENT_TYPES and event_type not in PR_EVENT_TYPES:
         return default_agent
 
-    # 解析关联 issue_id：PR 类事件优先复用调用方已解析的结果（带 token，含平台
-    # 关联端点），再退回 title/分支/载荷的本地解析；Issue 类用 payload 字段。
-    # Issue #7145：PR 事件不再回落 `resolve_issue_id`——它在 PR 载荷里只读
-    # `payload.issues`，会把 `resolve_pr_issue_id` 因冲突 fail-closed 的结果
-    # 重新取号派发，绕过验收⑥的「冲突不派发」。
     if event_type in PR_EVENT_TYPES:
         issue_id = pre_issue_id or resolve_pr_issue_id(payload, repo_key=repo_key) or ""
     else:
@@ -4663,20 +4313,11 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
     st, _stage_read_failed = get_issue_stage_read(repo_key, issue_id)
     if not st:
-        # Issue #6072：评论族在没有活跃 Issue 阶段时不回退到上游 vod。旧行为
-        # （无记录 → vod）会在任意一条 issue_comment 到达时补建 vod 阶段并再次
-        # 唤起上游，形成“下游评论 → 上游空转”的回执链；无活跃阶段 = 该 Issue
-        # 不在流水线内，评论不应凭空激活上游。其余 Issue 事件保持原 fallback。
-        # 复审修正：仅「确定性无记录」才按无阶段跳过；权威读口异常（瞬时 DB/
-        # provider 故障）时结果不可信，回退旧行为，避免把活跃 Issue 的评论静默
-        # 丢成 no_active_stage。
         if event_type in _COMMENT_EVENT_TYPES and not _stage_read_failed:
             return ""
-        # 无记录 / 读失败：issue_opened 已由上面处理；其余关联事件默认 vod（新 Issue 先审视）
         return "vod" if event_type in ISSUE_EVENT_TYPES else default_agent
     stage = st["stage"]
 
-    # Issue #51: cancelled 任务不再分发（防止取消后 A2A 继续流转）
     from src.kernel.session_manager import db as _ck_db, db_lock as _ck_lock
     try:
         _ck_issue_num = str(issue_id).lstrip("#")
@@ -4691,19 +4332,13 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         log.warning(f"Pipeline: cancelled-task check failed for {repo_key}/{issue_id}: {_ck_err} — defaulting to no-dispatch (safe fail)")
         return ""
 
-    # 表驱动查找；显式列缺失视为不分发
     _row = _STAGE_EVENT_AGENT_MAP.get(event_type)
     _agent = (_row or {}).get(stage, "") if _row else ""
 
-    # pending_review → 审核点 owner（issue-comment-stage-owner-routing-design.md §3.1）：
-    # 评论应回给「设审核点/当前 stage owner」的 agent（如 QA 设待审核则由 QA 收口 review-pass/reject）
     if stage == "pending_review":
         _owner = (st.get("owner_agent") or "")
         _review_owner_agents = ("vod", "issue", "coding", "qa", "sre")
         if event_type == "note_hook_pr":
-            # 人工验收点的 PR 评论回给 review point owner；owner 未设置时缺省 qa。
-            # 哨兵 owner（issue_closed / pipeline / bot_takeover 等非 agent 值）保持不分发，
-            # 避免把已自动关单 Issue 的 QA 重新唤醒。
             if _owner in _review_owner_agents:
                 _agent = _owner
             elif not _owner:
@@ -4713,14 +4348,8 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         elif _agent and _owner in _review_owner_agents:
             _agent = _owner
         elif event_type in _COMMENT_EVENT_TYPES and _owner and _owner not in _review_owner_agents:
-            # Issue 评论遇到哨兵 owner：审核点已收敛（自动关单等），保持不分发。
             _agent = ""
 
-    # Issue #6141/#6543：PR 合入时「阶段未到 sre 且未发布」需推进 sre。
-    # - 自动关单收口成 pending_review（owner_agent=issue_closed）→ 补路由 sre；
-    # - 合入发生在 coding 阶段（阶段矩阵默认回派 coding）→ 直接推进 sre，
-    #   否则 sre 永不派发、后续再被自动关单收口成终态形成静默断链。
-    # 已到 sre/done 或已发布时 _merged_release_pending=False，维持原路由不变。
     if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
         if stage == "coding" and _agent == "coding":
             _agent = "sre"
@@ -4731,11 +4360,6 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
             log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
                      f"→ route sre (issue={issue_id})")
 
-    # Issue #6466：评论按内容语义分流（需求→issue / 缺陷→qa / 环境→sre）。
-    # 阶段矩阵是兜底；只有语义有明确类别时才覆盖，避免把评论硬派给已终态
-    # 节点形成死路。done（已关闭）不覆盖，保持既有终态不分派行为。
-    # pending_review 的审核点 owner 规则优先：哨兵 owner 保持不分发，真实 owner
-    # 收口复审评论，语义分类不得改派。
     if event_type in _COMMENT_EVENT_TYPES and stage not in ("done", "pending_review"):
         try:
             from src.domains.runtime.pipeline.comment_semantic_routing import (
@@ -4750,9 +4374,6 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         except Exception as _sem_e:  # noqa: BLE001 - 分类失败回落阶段矩阵
             log.warning(f"Pipeline: comment semantic route failed issue={issue_id}: {_sem_e}")
 
-    # 特例已由 _STAGE_EVENT_AGENT_MAP 表驱动处理：
-    # pull_request_updated + coding → qa（weekly-02 修复 Issue #46：QA↔coding 回流闭环）
-    # 无需额外 QA 历史记录检查
 
     return _agent
 
@@ -4774,11 +4395,9 @@ def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | Non
     if _stage in ("sre", "done"):
         return False
     if _stage == "pending_review":
-        # 仅自动关单收口（owner=issue_closed）放宽；普通审核点维持原逻辑。
         if _owner != "issue_closed":
             return False
     elif _stage not in ("qa", "coding"):
-        # 保持 vod/issue 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
         return False
     try:
         from src.domains.runtime.issues_center import issue_pending_release
@@ -4803,7 +4422,6 @@ def resolve_actor(payload: dict, evt: dict) -> str:
             _login = obj.get("username", obj.get("login", ""))
             if _login:
                 return _login
-    # FR-12.5: comment 作者兜底
     _comment = payload.get("comment", {})
     if isinstance(_comment, dict):
         _c_user = _comment.get("user", {})
@@ -4811,7 +4429,6 @@ def resolve_actor(payload: dict, evt: dict) -> str:
             _login = _c_user.get("username", _c_user.get("login", ""))
             if _login:
                 return _login
-    # FR-12.5: issue author 兜底
     _issue = payload.get("issue", {})
     if isinstance(_issue, dict):
         _i_user = _issue.get("user", {})
@@ -4819,7 +4436,6 @@ def resolve_actor(payload: dict, evt: dict) -> str:
             _login = _i_user.get("username", _i_user.get("login", ""))
             if _login:
                 return _login
-    # FR-12.5: pusher 兜底
     _pusher = payload.get("pusher", "")
     if _pusher and isinstance(_pusher, str):
         return _pusher
@@ -4872,7 +4488,6 @@ def _match_repo_subscription(repo_key: str, event_type: str, branch: str) -> str
                         continue
                     if s.get("event_type") != event_type:
                         continue
-                    # 分支：空=不限；逗号分隔多分支（前端输入），精确匹配任一
                     _sb = str(s.get("branch", "") or "").replace("，", ",").strip()
                     _subs = [b.strip() for b in _sb.split(",") if b.strip()] if _sb else []
                     if _subs and branch not in _subs:
@@ -4890,30 +4505,22 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
     """
     try:
         scene_id, qa_skill, qa_engine_ids, _, _ = match
-        # 构造 evt 副本，写入额外场景信息
         _extra_evt = dict(evt)
         _extra_evt["_pr_sub_scene_id"] = scene_id
         _extra_evt["_pr_sub_skill"] = qa_skill
         _extra_evt["_pr_sub_engine_ids"] = qa_engine_ids
-        # 提取 PR 号用于回帖
         _payload = evt.get("payload", {}) or {}
         _pr_obj = _payload.get("pull_request", {}) or _payload.get("merge_request", {}) or {}
         _obj_attrs = _payload.get("object_attributes", {}) or {}
-        # Issue #5468：note hook 的 object_attributes.iid 是评论 id，PR 号取
-        # noteable_iid；统一走 _extract_pr_number 避免各路径口径分叉。
         _pr_num, _ = _extract_pr_number(evt, _payload, event_type)
         if not _pr_num:
             _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
         if _pr_num:
             _extra_evt["_pr_sub_pr_number"] = _pr_num
-        # Issue #5468：把真实关联 Issue 带进订阅派发事件（伪 issue_id 不承载编号），
-        # 存量事件缺该字段时按 payload 再解析一次，保证 ISSUE_NUMBER 注入正确。
         _linked_issue = str(evt.get("_pr_sub_linked_issue") or "").strip().lstrip("#")
         if not _linked_issue:
             _linked_issue = _pr_sub_linked_issue_num(evt, _payload)
         if not _linked_issue:
-            # Issue #5468 Optional C：存量事件缺字段时带 token 再解析一次，
-            # 让 API-only 关联 Issue 在 extra 路径也能解析（与主路由同口径）。
             _linked_issue = str(_resolve_pre_issue_id(
                 event_type, _payload, repo_key,
                 api_token=_repo_token_for_linked_issue(repo_key)) or "").strip().lstrip("#")
@@ -4921,19 +4528,14 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             _extra_evt["_pr_sub_linked_issue"] = _linked_issue
         else:
             _linked_issue = ""
-        # 构造伪 issue_id（带 scene_id 区分）
         _pseudo_id = f"#pr_{_pr_num}_{scene_id}" if _pr_num else ""
-        # 创建事件
         from src.domains.runtime.event_store import append_event
         _title = f"PR 订阅 QA: {scene_id}"
         _a2a_actor = _a2a_actor_for(evt, _pseudo_id, repo_key)
-        # Issue #5034 R2：PR 订阅事件用原始 webhook payload（无顶层 pr_number/head
-        # sha），补全后守卫才能按 (repo, pr) 匹配并做 head 对齐。
         from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
         _qa_payload = ensure_pr_review_meta(
             _payload_with_account(evt.get("payload"), _a2a_actor))
         if _linked_issue:
-            # 持久化到订阅事件 payload：重派/重入时仍能恢复 ISSUE_NUMBER（Issue #5468）。
             _qa_payload["_pr_sub_linked_issue"] = _linked_issue
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
@@ -4946,8 +4548,6 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             skill=str(qa_skill or ""),
         )
         log.info(f"Pipeline: PR subscription extra dispatch seq={seq} scene={scene_id}")
-        # 分派执行（Phase 3 #699）：broadcast/direct 统一 enqueue 入队，
-        # 由本机引擎 local_claimer / 远端 worker 认领执行
         from src.domains.runtime.engine.engine_select import (pick_engine, engine_name,
                                                               get_scene_pool_engine_ids,
                                                               _repo_user_id)
@@ -4957,11 +4557,6 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             _fail_event(seq, f"PR 订阅派发失败：无可用引擎（scene={scene_id}, agent=qa），请检查引擎在线状态")
             return
         _be = engine_name(_engine_id) or ""
-        # Phase 3 (#699)：direct 即时执行已移除，统一入队（status=queued）由本机引擎
-        # local_claimer 认领执行；broadcast 与 direct 分派收敛为同一条 _enqueue_pipeline_task。
-        # Issue #1208：入队三分叉 gate（selector 场景落 pool_selector，零命中 fail-closed）
-        # 2026-11-19 复审：任务归属用户与主订阅路径同源（_repo_user_id），gate 与任务行
-        # 同一把尺——否则 user 档候选按 user_id=0 走 fail-open，会放进永远认领不到的外档引擎。
         _sub_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
         _gm, _gp, _gf = _scene_pool_gate(scene_id, "qa", repo_key=repo_key, user_id=_sub_uid)
         if _gf:
@@ -4969,17 +4564,13 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             return
         _pool_ids = _gp["pool_engine_ids"]
         if _gm != "selector" and _pool_ids is None:
-            # Issue #259 fail-closed：uid/id 池场景绑定引擎全灭 → 不入队（PR 订阅路径）
             _fail_scene_all_offline(seq, scene_id, "qa", "PR 订阅派发", repo_key=repo_key)
             return
         _pool_sel = _gp["pool_selector"] if _gm == "selector" else ""
-        # Issue #3790：门禁上抛来源（scene_missing）显式透传 + 回填事件 payload
         from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM
         _pool_src = _gp.get("pool_engine_source", "")
         if _pool_src == _PSM:
             _land_scene_missing_payload(seq, repo_key, scene_id, "qa")
-        # Issue #3914 A：传场景节点权威 skill_id（此前硬编码 0 → 仓级/用户级自定义 QA
-        # 技能在 direct 链路丢失绑定 → #617 官方检查器兜底 → #887 门禁误拒）。
         _qa_sid = resolve_scene_node_skill_id(repo_key, "qa", scene_id=scene_id,
                                               user_id=_sub_uid)
         _qa_skill_path = ""
@@ -5012,8 +4603,6 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         repo_key = evt.get("repo_key", "") or ""
 
-        # 从 devops_pipeline_scene 查 scene_id 对应的 QA 节点 skill（mgmt 表，owner 侧一条语句；
-        # 仅在用场景，口径同 scene_active_nodes_any，进程内缓存见 scene_cache）
         row = _scene_cache.scene_active_nodes_any(repo_key, scene_id)
         if not row:
             log.warning(f"Pipeline: PR subscription redispatch: scene={scene_id} not found")
@@ -5021,7 +4610,6 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         nodes = json.loads(row[1] or "[]")
         qa_node = _scene_node_by_tag(nodes, "qa")
-        # Issue #5999：soul-only QA 节点同样可重派（skill 为空时用 Soul 伪键）。
         qa_skill = (str(qa_node.get("skill") or "").strip() if qa_node else "")
         if not qa_skill:
             qa_skill = _node_soul_key(qa_node) if qa_node else ""
@@ -5031,20 +4619,15 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         qa_engine_ids = qa_node.get("engine_runtime_ids", [])
 
-        # 提取 PR 号
         _payload = evt.get("payload", {}) or {}
         if isinstance(_payload, str):
             _payload = _json.loads(_payload)
         _pr_obj = _payload.get("pull_request", {}) or _payload.get("merge_request", {}) or {}
         _obj_attrs = _payload.get("object_attributes", {}) or {}
-        # Issue #5468：note hook 的 object_attributes.iid 是评论 id，PR 号取
-        # noteable_iid；统一走 _extract_pr_number 避免各路径口径分叉。
         _pr_num, _ = _extract_pr_number(
             evt, _payload, str(evt.get("type", "") or evt.get("event_type", "") or ""))
         if not _pr_num:
             _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
-        # Issue #5468：重派同样恢复真实关联 Issue（优先事件 payload 持久化值，
-        # 存量事件缺失时带 token 按 payload 重新解析，走 API 兜底）。
         _linked_issue = str(evt.get("_pr_sub_linked_issue")
                             or (_payload.get("_pr_sub_linked_issue") if isinstance(_payload, dict) else "")
                             or "").strip().lstrip("#")
@@ -5055,10 +4638,8 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
         if not _is_native_issue_ident(_linked_issue):
             _linked_issue = ""
 
-        # 伪 issue_id（跟 _dispatch_pr_subscription_extra 一致）
         _pseudo_id = f"#pr_{_pr_num}_{scene_id}" if _pr_num else ""
 
-        # 选引擎（Phase 3 #699：direct/broadcast 统一入队）
         from src.domains.runtime.engine.engine_select import pick_engine, engine_name, get_scene_pool_engine_ids
         _engine_id = pick_engine(repo_key, "qa", fallback_runtime_id=0, scene_id=scene_id)
         if _engine_id is None:
@@ -5067,8 +4648,7 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         _be = engine_name(_engine_id) or ""
         _extra_evt = dict(evt)
-        _extra_evt["payload"] = _payload  # 确保是 dict（_load_event 返回 JSON 字符串）
-        # 补全 build_devops_agent_prompt 必需的字段（_load_event 不返回 repository/source）
+        _extra_evt["payload"] = _payload
         from src.kernel.repo_key import from_repo_key
         _extra_evt["repository"] = _extra_evt.get("repository") or from_repo_key(repo_key)
         from src.kernel.repo_key import parse_repo_key as _parse_rk_src
@@ -5082,16 +4662,10 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
         if _linked_issue:
             _extra_evt["_pr_sub_linked_issue"] = _linked_issue
 
-        # Issue #7397：重派同样以现场 pulls.get head 收敛正文/锚点/env（事件类型已是
-        # a2a_event，force 从 payload 识别 PR 实体）。
         _reconcile_pr_subscription_head(
             repo_key, _extra_evt,
             str(evt.get("type") or evt.get("event_type") or ""), force=True)
 
-        # Phase 3 (#699)：direct 即时执行已移除，统一入队（status=queued）由本机引擎
-        # local_claimer 认领执行；broadcast 与 direct 分派收敛为同一条 _enqueue_pipeline_task。
-        # Issue #1208：入队三分叉 gate（selector 场景落 pool_selector，零命中 fail-closed）
-        # 2026-11-19 复审：与主订阅路径同源取任务归属用户，gate 与任务行同一把尺
         from src.domains.runtime.engine.engine_select import _repo_user_id as _rsub_uid_fn
         _sub_uid = _rsub_uid_fn(repo_key, issue_creator=evt.get("actor", ""))
         _gm, _gp, _gf = _scene_pool_gate(scene_id, "qa", repo_key=repo_key, user_id=_sub_uid)
@@ -5100,16 +4674,13 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
             return
         _pool_ids = _gp["pool_engine_ids"]
         if _gm != "selector" and _pool_ids is None:
-            # Issue #259 fail-closed：uid/id 池场景绑定引擎全灭 → 不入队（PR 订阅路径）
             _fail_scene_all_offline(seq, scene_id, "qa", "PR 订阅派发", repo_key=repo_key)
             return
         _pool_sel = _gp["pool_selector"] if _gm == "selector" else ""
-        # Issue #3790：门禁上抛来源（scene_missing）显式透传 + 回填事件 payload
         from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM
         _pool_src = _gp.get("pool_engine_source", "")
         if _pool_src == _PSM:
             _land_scene_missing_payload(seq, repo_key, scene_id, "qa")
-        # Issue #3914 A：重派同样传场景节点权威 skill_id（与补派路径同源）
         _qa_sid = resolve_scene_node_skill_id(repo_key, "qa", scene_id=scene_id,
                                               user_id=_sub_uid)
         _qa_skill_path = ""
@@ -5126,7 +4697,6 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
                                pool_selector=_pool_sel, pool_engine_source=_pool_src,
                                pool_explicit=_gp.get("pool_explicit", 0))
 
-        # 重派成功：把事件状态改回 running（重派前可能是 failed）
         from src.domains.runtime.event_store import update_event_status
         update_event_status(seq, "running")
         log.info(f"Pipeline: PR subscription redispatch ok, seq={seq} scene={scene_id} engine={_engine_id}")
@@ -5157,7 +4727,7 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
                 runtime_id = row[0] or 0
                 if row[2]:
                     skill_id = row[2]
-                    from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
+                    from src.domains.mgmt.public import get_skill_by_id
                     _sk = get_skill_by_id(row[2])
                     if _sk:
                         skill_name = _sk.get("skill_name") or skill_name
@@ -5169,26 +4739,23 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
                     if _br and _br[0]:
                         backend = _br[0]
         if not skill_name:
-            # Plugin mode: try pipelines.json first
             if is_plugin_mode():
                 _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_type)
                 if _pipe_skill:
                     skill_name = _pipe_skill
                     log.info(f"Pipeline subscription (plugin): skill for {agent_type}={_pipe_skill}")
             if not skill_name:
-                # Legacy fallback: agent-skill-mapping.json
                 import json as _json
                 _mapping_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "configs", "agent-skill-mapping.json")
             if os.path.exists(_mapping_path):
                 with open(_mapping_path, "r", encoding="utf-8") as _f:
                     _defaults = _json.load(_f)
                 _scene = _defaults.get("scenes", {}).get("default", {})
-                # 读仓库开发场景（managed_repos.dev_scene），按场景读映射
                 try:
-                    from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
+                    from src.domains.mgmt.public import get_repo_scene
                     _scene_id = get_repo_scene(repo_key) or "default"
                     _scene = _defaults.get("scenes", {}).get(_scene_id, _defaults.get("scenes", {}).get("default", {}))
-                except Exception:
+                except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                     pass
                 _mapping = _scene.get("mapping", {}) if isinstance(_scene, dict) else {}
                 skill_name = _mapping.get(agent_type, "")
@@ -5199,7 +4766,6 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
                 append_skipped_event(repo_key, evt.get("type", ""), "subscription_no_skill", agent_type,
                                      issue_id=_sub_skip_iid)
                 return
-        # Agent 启用检查
         from src.api.session_store import is_agent_enabled
         if not is_agent_enabled(repo_key, agent_type):
             log.info(f"Pipeline subscription: agent={agent_type} disabled, skip extra dispatch")
@@ -5208,26 +4774,22 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
             append_skipped_event(repo_key, evt.get("type", ""), "subscription_agent_disabled", agent_type,
                                  issue_id=_sub_skip_iid2)
             return
-        # 创建事件
         from src.domains.runtime.event_store import append_event
         issue_id = resolve_issue_id(evt.get("payload", {})) or evt.get("issue_id", "") or "#0"
-        # 从 tasks 表获取 Issue 真实标题（避免 Pipeline 列表显示 "A2A (订阅): xxx"）
         _sub_title = ""
         _sub_iss_num = str(issue_id).lstrip("#")
         if is_native_issue_ident(_sub_iss_num):
             try:
                 from src.domains.runtime.issues_center import _get_issue_title
                 _sub_title = _get_issue_title(repo_key, native_issue_number(_sub_iss_num)) or ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: display title fallback
                 pass
         if not _sub_title:
             _sub_title = f"A2A (订阅): {agent_type}"
-        # Issue #252: 订阅事件继承原事件实体类型
         _sub_entity_type = "pull_request" if event_type in PR_EVENT_TYPES else ("issue" if event_type in ISSUE_EVENT_TYPES else "")
         _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
         _sub_payload = _payload_with_account(evt.get("payload"), _a2a_actor)
         if agent_type == "qa":
-            # Issue #5034 R2：订阅派发的 qa 事件同样补全顶层 pr_number/head sha。
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
             _sub_payload = ensure_pr_review_meta(_sub_payload)
         seq = append_event(
@@ -5240,7 +4802,6 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
             skill=str(skill_name or ""),
         )
         log.info(f"Pipeline subscription: event created seq={seq} agent={agent_type}")
-        # 执行分派（Phase 3 #699）：direct 即时执行已移除，统一入队
         from src.domains.runtime.engine.engine_select import pick_engine, engine_name, _repo_user_id
         engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=runtime_id or 0)
         if not engine_id:
@@ -5326,9 +4887,6 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
     _existing_scene = ""
     if _rid:
         import time as _time
-        # 只等待「真实绑定」落库：get_issue_scene 会把 managed_repos.dev_scene 当已有
-        # 场景返回，令下面的兜底分支在仓库已配 dev_scene 时永不执行，故用
-        # get_issue_bound_scene（不回退 dev_scene）识别真实绑定。
         _has_bound_scene = False
         for _attempt in range(max(1, int(attempts))):
             try:
@@ -5345,13 +4903,11 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
             except Exception as _re:
                 log.warning(f"Pipeline: issue_opened scene check failed: {_re}")
                 break
-        # 无真实绑定：开关开启时必须命中兜底场景，否则报错；开关关闭时走智能推荐
-        # （不再用仓库 dev_scene 作隐式默认）。两条路径最终都没有可用场景时一律阻断。
         _scene_error = ""
         _scene_error_code = ""
         if not _has_bound_scene:
             try:
-                from src.domains.mgmt.public import get_scene_recommend_config  # 跨域走 owner public
+                from src.domains.mgmt.public import get_scene_recommend_config
                 _rcfg = get_scene_recommend_config(repo_key) or {}
                 _switch_on = bool(_rcfg.get("use_fallback_as_default"))
             except Exception as _ce:
@@ -5361,7 +4917,7 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
                 _scene_error_code = "scene_config_unavailable"
             if not _scene_error and _switch_on:
                 try:
-                    from src.domains.mgmt.public import get_default_fallback_scene  # 跨域走 owner public
+                    from src.domains.mgmt.public import get_default_fallback_scene
                     from src.api.session_store import set_issue_scene
                     _fallback = get_default_fallback_scene(repo_key)
                     if _fallback:
@@ -5379,8 +4935,6 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
                     _scene_error = f"兜底场景绑定失败，已阻止派发：{_fb_err}"
                     _scene_error_code = "scene_config_unavailable"
             elif not _scene_error:
-                # 开关关闭：一律走智能推荐（不再用仓库 dev_scene 作隐式默认）；
-                # 仓库没有任何场景时直接阻断，不派发空转的推荐。
                 try:
                     from src.domains.mgmt.pipeline_config import get_scenes
                     _scenes = get_scenes(repo_key=repo_key)
@@ -5394,26 +4948,19 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
                                     "（不再执行空转的智能推荐）")
                     _scene_error_code = "no_available_scene"
         if _scene_error:
-            # 还缺一个可落事件的安全通道：仍以 vod + 推荐态的形态走到 dispatch_2，
-            # 建出事件后由其中的 scene_required 守卫立即 _fail_event，绝不创建任务。
             _is_recommend = True
             _existing_scene = ""
             evt["_scene_required_error"] = _scene_error
             evt["_scene_required_code"] = _scene_error_code or "scene_required"
             log.warning(f"Pipeline: issue_opened 无可用场景，将阻断派发: {_scene_error}")
     if evt.get("_scene_required_error"):
-        # 报错路径不再用 dev_scene 等任何场景推导入口角色，统一走通用 slot 到派发守卫失败。
         return ("vod", "", True)
     if _is_recommend:
-        # 智能推荐模式固定由 vod 启动（不再按仓库 dev_scene 推导入口角色）。
         return ("vod", "", True)
     _entry = _scene_entry_role(repo_key, evt, scene_id=_existing_scene)
     return (_entry or "vod", _existing_scene, _is_recommend)
 
 
-# 状态变更型投递的“创建语义”判据：只有首次出现的新单才可能被提级。
-# 600s 依据：issue 创建到 webhook 落库的观测延迟为个位数秒，取 600s 覆盖
-# 重试与时钟偏差；远超该窗口的投递按老单状态变更处理。
 _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC = 600
 
 
@@ -5583,7 +5130,6 @@ def _maybe_autoclose_issue_closed(repo_key: str, event_type: str, evt: dict,
     return _out
 
 
-# 用户回复「所选分支」的标识：三段式等待确认给出 ①② 两个动作项。
 _WAITING_SELECTION_MARKERS = {
     "①": "1", "②": "2", "③": "3",
     "选项一": "1", "选项二": "2", "选项三": "3",
@@ -5604,7 +5150,6 @@ def _waiting_selection_from_reply(text: str) -> str:
     for _marker, _value in _WAITING_SELECTION_MARKERS.items():
         if _marker in _t:
             return _value
-    # 行首单独数字（1./2.）也视为选择；要求同行无其它编号，避免误读行号。
     _m = re.match(r"^\s*([123])[\.、\)]?\s*(?:\S|$)", _t)
     if _m:
         return _m.group(1)
@@ -5680,8 +5225,6 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     return state.result
 
 
-
-# ── run_pipeline 段函数（机械拆分，行为不变）──
 _PIPELINE_STOP = object()
 _PIPELINE_GO = object()
 
@@ -5971,18 +5514,13 @@ class PipelineState:
         "title",
     )
     __annotations__ = build_annotations(__slots__, _PIPELINE_STATE_ANNOTATIONS)
-    # run_pipeline 的两个无默认入参：缺一即无法归一化，构造边界即报错。
     __required__ = frozenset({"raw_body", "headers"})
 
     def __init__(self, **fields):
         init_slotted(self, fields, type(self).__required__)
 
 
-
-
-
 def _stage_normalize(state):
-    # 1. 归一化
     state.event_header, state.source = get_event_header(state.headers)
     state.evt = normalize_event(state.raw_body, state.event_header, state.source)
     state.evt["account"] = state.account
@@ -5990,37 +5528,24 @@ def _stage_normalize(state):
         state.evt["_self_loop_clear_bypass"] = state.self_loop_clear_bypass
 
     state.repo_key = state.repo_key_override or f"{state.source}:{state.evt['repository']}"
-    # 统一 repo_key：带平台前缀贯穿（gitcode:owner/repo），与 DB 内部一致
     from src.kernel.repo_key import to_repo_key, split_owner_repo, canonicalize_repo_key, from_repo_key
     state.repo_key = to_repo_key(state.repo_key)
-    # Issue #3397：按已存登记归一权威大小写，并回写 evt.repository —— 后续
-    # derive_repo_identity 以仓登记写法为唯一事实源，保证 REPO_* 与 VCS 实际路径一致。
     try:
         state.repo_key = canonicalize_repo_key(state.repo_key) or state.repo_key
         if state.evt.get("repository") and "/" in from_repo_key(state.repo_key):
             state.evt["repository"] = from_repo_key(state.repo_key)
     except Exception as e:
         log.warning(f"run_pipeline canonicalize repo_key failed (repo_key={state.repo_key!r}): {e}")
-    # Issue #1819：$ACCOUNT 必须是个人账号。入参为空或非法（含 '/'，如仓库全名）时
-    # 统一走 resolve_actor_account（actor → Issue creator → 留空并告警），
-    # 禁止回退为仓库 owner/全名。
     if not _normalize_account(state.account):
         state.evt["account"] = resolve_actor_account(state.evt, state.repo_key)
     state.event_type = state.evt.get("type", "unknown")
 
-    # 状态变更型投递的“创建语义”补判必须在场景/阶段路由之前完成：否则新单会按
-    # issue_updated 走更新分支，跳过建卡与场景推荐，场景绑定永远为空。
     if state.event_type == "issue_updated":
         try:
             if _promote_status_changed_new_issue(state.evt, state.repo_key):
-                # 提级后的 issue_opened 不在自循环守卫集合内，由 bot 建单路径统一放行；
-                # 两处边界相邻，改守卫名单时要一起核这里（见守卫处注释）。
                 state.event_type = state.evt["type"]
         except Exception as _promo_e:  # noqa: BLE001 - 补判失败必须放行，保持原事件类型
             log.warning(f"Pipeline: status_changed promote check failed: {_promo_e}")
-    # Issue #5204：push 到达即记录被推送分支的权威 tip。provider 的 MR 记录可能在
-    # 同名 head 分支删除重建/force-push 后仍冻结旧 head.sha；记录 push tip 后，
-    # 后续 `pulls get` / `pulls files` 在 provider 分支查询滞后时优先采用该 tip 重解析。
     if state.event_type == "push":
         try:
             from src.domains.runtime.vcs.pr_resync import note_push_event
@@ -6028,27 +5553,20 @@ def _stage_normalize(state):
         except Exception as _push_e:  # noqa: BLE001 - 记录失败不阻断 push 事件处理
             log.warning(f"Pipeline: record push tip failed repo={state.repo_key}: {_push_e}")
 
-    # Issue #3375：note_hook_pr 事件构建期预取 PR 作用域（PR 号 + 本次 diff 文件清单），
-    # 供 prompt 输出作用域声明；fail-open，取不到不影响事件处理。
     if state.event_type == "note_hook_pr":
         try:
             _prefetch_pr_scope(state.evt, state.repo_key)
         except Exception as _ps_e:
             log.warning(f"Pipeline: note_hook_pr scope prefetch failed: {_ps_e}")
 
-    # 绑定仓库到日志上下文（事件落库前的前置日志也能带 repo_key）
     try:
         from src.kernel.config import repo_var
         if state.repo_key:
             repo_var.set(state.repo_key)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
     log.info(f"Pipeline: start, raw_type={state.event_header}, source={state.source}, repo={state.evt['repository']}")
 
-    # Issue #6102：PR 合入 → 原子关闭创建阶段登记的「合入后自动关闭」关联 Issue。
-    # 必须在台账/路由的早退分支之前执行（自家 merge 回流会被台账拦截，但关闭仍需落地）。
-    # Issue #2075：先终结「折叠进该承载 PR」的被折叠 Issue（PR 侧 folded-in / Issue 侧
-    # folded-into），再走关联 Issue 自动关闭。
     if state.event_type == "pull_request_merged":
         try:
             state._ac_payload = state.evt.get("payload", {}) or {}
@@ -6087,26 +5605,20 @@ def _stage_normalize(state):
     return _PIPELINE_GO, state
 
 def _stage_admit(state):
-    # Issue #89: 提前解析 issue_id 供 skipped 事件审计（所有提前 return 路径共用）
-    # Issue #5468 A/B：PR 类事件走 PR 专用解析，排除 Note Hook 评论 id / issues 列表
-    # 背景引用；API 兜底带 token，确保 API-only 关联 Issue 在此也能解析。
     state._pre_payload = state.evt.get("payload", {}) or {}
     state._pre_pr_token = _repo_token_for_linked_issue(state.repo_key) if state.event_type in PR_EVENT_TYPES else ""
     _pre_reason: dict = {}
     state._pre_issue_id = _resolve_pre_issue_id(
         state.event_type, state._pre_payload, state.repo_key, state.evt.get("issue_id", ""), state._pre_pr_token,
         reason_out=_pre_reason)
-    # 派发快照据此写出真实的 ISSUE_LINK_MISSING_REASON（多候选 ≠ 无关联）。
     if _pre_reason.get("reason"):
         state.evt["_issue_link_missing_reason"] = _pre_reason["reason"]
     try:
         from src.kernel.config import issue_var
         if state._pre_issue_id:
             issue_var.set(state._pre_issue_id)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
-    # Issue #6880：merged 无显式 closing/linked 关联 → 不派发、仅留证。合入的自动关闭/
-    # 折叠收口在上面按 PR 号已完成，不依赖该关联；正文里提到的编号不构成归因依据。
     if state.event_type == "pull_request_merged" and not state._pre_issue_id \
             and not state.replay and not state.evt.get("issue_id"):
         from src.domains.runtime.event_store import append_skipped_event
@@ -6118,8 +5630,6 @@ def _stage_admit(state):
         log.info(f"Pipeline: pull_request_merged skipped — no explicit closing/linked issue "
                  f"(repo={state.repo_key}); body text is not used for attribution")
         return _PIPELINE_STOP, state
-    # Issue #7267：PR 打开事件无结构化关联 → 显式降级并记录原因。正文 #N 只作提示，
-    # 不派发 issue 场景、不按正文编号生成工作区；PR 审查仍按 PR 维度继续。
     if state.event_type == "pull_request_opened" and not state._pre_issue_id \
             and not state.evt.get("issue_id"):
         _opened_pr_num, _ = _extract_pr_number(state.evt, state._pre_payload, state.event_type)
@@ -6128,9 +5638,6 @@ def _stage_admit(state):
                     f"(repo={state.repo_key} pr={_opened_pr_num or '-'} "
                     f"reason={_opened_reason}); body #N is hint only, "
                     f"issue scenario and issue workspace skipped")
-    # Issue #6715：建单 trigger_pipeline=false 已持久化 no-dispatch 标记——VCS 回投的
-    # issue_opened 回声到达派发入口时直接跳过，既不产生 events 行也不选任何默认场景。
-    # 挂单显式触发会先清除标记再走内部同步触发链，因此不受此守卫影响。
     if state.event_type == "issue_opened" and state._pre_issue_id:
         try:
             from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
@@ -6148,17 +5655,11 @@ def _stage_admit(state):
         except Exception as _nd_e:  # noqa: BLE001 - 标记读失败不得阻断正常派发
             log.warning(f"Pipeline: no-dispatch marker check failed (allow-through): {_nd_e}")
 
-    # Issue #5468：PR 订阅事件的伪 issue_id 不承载真实 Issue 号，提前把关联 Issue
-    # 挂到事件上，供 PR 订阅派发（含多场景 extra / 重派）注入数字 ISSUE_NUMBER。
     if state.event_type in PR_EVENT_TYPES and state._pre_issue_id:
         state._pre_linked = str(state._pre_issue_id).lstrip("#")
         if _is_native_issue_ident(state._pre_linked):
             state.evt["_pr_sub_linked_issue"] = state._pre_linked
 
-    # sre 关闭态豁免（sre_merge_exempt 模块）：PR 合入回流既可能被 bot 自循环 /
-    # 出站台账两道守卫当回声吞掉，也会因「合入时平台自己先关单」把 stage 写成
-    # pending_review/done 而使阶段矩阵无路由。这里在守卫之前一次性判定，三处入口
-    # （自循环、出站台账、阶段矩阵）共用同一结论，避免各写一份判据漂移。
     state._sre_merge_exempt = False
     if state.event_type == "pull_request_merged" and state._pre_issue_id:
         try:
@@ -6181,18 +5682,14 @@ def _stage_admit(state):
         from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, "unrecognized_event", issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
-    # 提前解析 actor + bot 判定（Issue #318：1.5 预匹配需区分 bot/非 bot）
     state.actor = resolve_actor(state.evt.get("payload", {}), state.evt)
     log.info(f"Pipeline: actor={state.actor}, event_type={state.event_type}")
     state._bot_usernames_early = []
     if state.actor:
-        from src.domains.mgmt.public import get_all_bot_usernames  # 跨域走 owner public
+        from src.domains.mgmt.public import get_all_bot_usernames
         state._bot_usernames_early = get_all_bot_usernames()
     state._is_bot_actor = state.actor in state._bot_usernames_early if state.actor else False
 
-    # Issue #5304：PR merged 事件自动回写关联需求单状态（消除人工 confirm-done 依赖）。
-    # 放在路由前且不改 stage，保留 QA→SRE 派发链路；幂等（条件 UPDATE 只命中
-    # active/processing），有在跑任务节点时 noop，避免把在途单提前收口。
     if state.event_type == "pull_request_merged" and state._pre_issue_id \
             and is_actionable_issue_number(str(state._pre_issue_id).lstrip("#")):
         try:
@@ -6207,17 +5704,11 @@ def _stage_admit(state):
             log.warning(f"Pipeline: PR merged writeback failed "
                         f"repo={state.repo_key} issue={state._pre_issue_id}: {_wb_e}")
 
-    # Issue #4170：交付终态（承载 PR 已 merged + Issue 仓库态 closed）后 issue_comment
-    # 仅记录、不派发——在派发入口单点短路（早于 2.0b 的等待态恢复，避免复位审核点）。
-    # 事件仍写 events(status='skipped')/event_skipped，审计可查；非终态行为不变。
     if state.event_type == "issue_comment" and state._pre_issue_id \
             and is_actionable_issue_number(state._pre_issue_id.lstrip("#")):
         try:
             from src.domains.runtime.issues_center import is_issue_delivery_terminal
             if is_issue_delivery_terminal(state.repo_key, state._pre_issue_id):
-                # Issue #5304 复审：cancelled/failed 单的用户追补消息应由下方
-                # 「待补投守卫」落库、resume 时补投；不能被交付终态守卫先短路，
-                # 否则「已合 PR + 仓库 closed」的终态单评论永不进入补投队列。
                 state._td_status = ""
                 try:
                     from src.api.session_store import get_issue_status
@@ -6252,9 +5743,6 @@ def _stage_admit(state):
         except Exception as _ts_e:
             log.warning(f"Pipeline: terminal delivery guard failed (allow-through): {_ts_e}")
 
-    # Issue #6880：PR note 自派发抑制——必须先于 1.5 PR 订阅预匹配。预匹配对 bot actor
-    # 在自循环/台账守卫之前就派发 QA 审查，bot 自己带 grape-auto-comment 标记的回执
-    # 会因此再触发一轮（同 head 反复复审）。重放（replay）是受控重派，不在此拦截。
     if state.event_type == "note_hook_pr" and not state.replay:
         state._note_self_reason = _note_self_dispatch_reason(
             state.repo_key, state.event_type, state.evt.get("payload", {}) or {}, state._bot_usernames_early)
@@ -6270,17 +5758,10 @@ def _stage_admit(state):
             log.info(f"Pipeline: PR note self-dispatch suppressed ({state._note_self_reason}) "
                      f"repo={state.repo_key} issue={state._pre_issue_id or '-'} comment={state._note_cid or '?'}")
             return _PIPELINE_STOP, state
-    # 1.5 PR 订阅预匹配（仅 bot actor：绕过自循环检测让 bot PR 也能触发 QA；
-    #   人类用户跳过预派发，由主路由单次派发——Issue #318 修复双重派发）
     state._pr_branch_early = resolve_pr_target_branch(state.evt)
     if state._pr_branch_early and not state.evt.get("branch"):
         state.evt["branch"] = state._pr_branch_early
     if state.event_type in PR_EVENT_TYPES:
-        # PR 订阅触发条件：
-        # - pull_request_opened：新建 PR，必定有首次 commit → 订阅
-        # - pull_request_updated：有新 commit（oldrev 非空或有 commits 字段）或目标分支变化
-        #   （Issue #4185：仅改目标分支也必须按新分支重新匹配）→ 订阅；两者皆无则跳过
-        # - pull_request_merged：已合并，审查无意义 → 不订阅
         state._pr_sub_payload = state.evt.get("payload", {}) or {}
         state._pr_sub_action = str(state._pr_sub_payload.get("_raw_action", "") or
                              (state._pr_sub_payload.get("object_attributes", {}) or {}).get("action", "")).lower()
@@ -6302,10 +5783,8 @@ def _stage_admit(state):
                 try:
                     from src.api.session_store import get_issue_scene
                     state._issue_scene_id_early, _ = get_issue_scene(state.repo_key, state._pre_issue_id)
-                except Exception:
+                except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                     pass
-            # Issue #426：PR 绑定 Issue 即过滤同场景/同 skill 订阅场景（绑 Issue = 问题已被
-            # 他人解决，无需再被订阅唤醒），其余场景并行共存
             state._issue_qa_skill_early = ""
             if state._issue_scene_id_early:
                 state._issue_qa_skill_early = _scene_qa_skill(state.repo_key, state._issue_scene_id_early, state._pr_sub_matches_early)
@@ -6315,8 +5794,6 @@ def _stage_admit(state):
                 from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "pr_sub_filtered_bound_issue",
                                      issue_id=state._pre_issue_id)
-            # Issue #4385：1.5 预派发通道去重闸门（派发前按
-            # (repo, pr, head_sha, skill) 短窗判重，命中丢弃并留痕）
             state._pr_sub_matches_early = _gate_pr_review_matches(
                 state.repo_key, state.evt, state.event_type, state._pr_sub_matches_early)
             if state._pr_sub_matches_early:
@@ -6330,40 +5807,25 @@ def _stage_admit(state):
                 else:
                     log.info(f"Pipeline: PR subscription pre-match skipped (actor={state.actor} not bot, deferred to main route)")
 
-    # 2.0b 开发者指令检测（/done /cancel /resume）+ 澄清/审核回复自动恢复
-    # 等待态恢复标记：用户澄清回复把 awaiting_input 翻回 processing 后，
-    # 本期台账（2.0a）跳过不再成立（线段恢复 > 台账抑制，见 issue-comment-resume-outbound-ledger-fix-design.md）
-    # Issue #4063：pending_review 审核点不被评论消费，故此处恢复只覆盖 awaiting_input。
     state._resume_applied = False
-    # R20.6.2: 开发者指令检测移到自循环检测之前——用户指令优先处理，不因自循环检测被跳过
-    # Issue #453 修复点 2（S4，审查 D1）：指令与状态变更通道身份前置校验——bot actor
-    # （含 agent 引用用户原文的回声，原文里的指令关键词）不参与指令解析与澄清恢复，
-    # 否则 bot 评论含"确认完成"仍会先执行 confirm_issue_done 再被 1418 入口拦截
-    # （副作用已发生）。仅人类 actor 的指令语义生效。
     if state.event_type in _COMMENT_EVENT_TYPES and not state._is_bot_actor:
         try:
             state._payload = state.evt.get("payload", {}) or {}
             state._oa = state._payload.get("object_attributes", {}) or {}
             state._note = str(state._oa.get("note") or (state._payload.get("comment") or {}).get("body") or state._payload.get("body") or "")
 
-            # Issue #51: 开发者指令检测（/done /cancel /resume）——整条评论即指令才算
             state._dev_cmd = parse_developer_command(state._note)
             state._dev_action = command_action(state._dev_cmd)
             state._issue_num = ""
             try:
-                # 编号解析与主路由同源（resolve_issue_id），不再手写字段链：GitCode Note Hook
-                # 只在 issue.iid 给出号，手写链读成空串会把 /done /cancel /resume 与「澄清回复
-                # 自动恢复」整段静默跳过，随后按 stage 路由 no route。
                 state._issue_num = _comment_issue_ident(state._payload)
-            except Exception:
-                pass
+            except Exception as _swallow_e:
+                log.warning(f"_stage_admit: swallowed exception: {_swallow_e}")
+                _record_swallowed("event_pipeline._stage_admit")
             if is_native_issue_ident(state._issue_num):
-                # Issue #3055：数字→int、平台 ident→str（对外 int 契约保留）
                 state._issue_num_int = native_issue_number(state._issue_num)
                 if state._dev_action == "confirm_done":
                     from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
-                    # extra_statuses：显式确认要连「等用户」/待审核这些在途态一起收敛，
-                    # 否则 UPDATE 不命中只写 stage=done，留下 status 未变 + stage=done 的错位。
                     confirm_issue_done(state.repo_key, state._issue_num_int, confirmed_by="issue_comment",
                                        extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                     log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
@@ -6378,8 +5840,6 @@ def _stage_admit(state):
                     append_skipped_event(state.repo_key, state.event_type, "user_cancel")
                     return _PIPELINE_STOP, state
                 elif state._dev_action == "resume_task":
-                    # 与卡片恢复按钮共用 issue_resume_core：未命中（completed/processing）
-                    # 不伪记「已恢复」，记 user_resume_noop。
                     from src.domains.runtime.issue_resume import issue_resume_core
                     state._res = issue_resume_core(state.repo_key, state._issue_num_int)
                     log.info(f"Issue #{state._issue_num} resume via issue comment: "
@@ -6388,27 +5848,18 @@ def _stage_admit(state):
                              f"dispatch={state._res.get('dispatch')} replayed={state._res.get('replayed')}")
                     from src.domains.runtime.event_store import append_skipped_event
                     if state._res.get("affected"):
-                        # 状态与补投已落地，但续派失败不能记成「已恢复」。
                         state._reason = ("user_resume_dispatch_failed"
                                    if state._res.get("dispatch") == "failed" else "user_resume")
                     else:
                         state._reason = "user_resume_noop"
                     append_skipped_event(state.repo_key, state.event_type, state._reason)
                     return _PIPELINE_STOP, state
-            # 澄清回复自动恢复（§3.6）：非 bot 用户评论且 issue 处 awaiting_input → processing。
-            # bot 自评在下方 2.0 自循环检测跳过；note_hook_pr 不适用（PR 讨论非 issue 澄清）。
-            # Issue #2381：redispatch 重放旧评论（replay=True）不是新的用户输入。
-            # Issue #4063：issue_comment 等**非审核事件**一律不得消费在位审核点——
-            # 仅 review-pass / review-reject / 审核点内容变更可驱动 pending_review 流转，
-            # 评论（含 Agent 自身评论）只追加活动记录，审核点稳定驻留。故这里恒
-            # preserve_review=True（只恢复 awaiting_input，保留 pending_review）。
             if state.event_type == "issue_comment" and is_actionable_issue_number(state._issue_num):
                 state._resumed, state._selection = _resume_issue_from_waiting_reply(
                     state.repo_key, state._issue_num, state._note)
                 if state._resumed:
-                    state._resume_applied = True  # 等待态恢复已消费用户输入 → 2.0a 台账跳过不成立
+                    state._resume_applied = True
                     if state._selection:
-                        # 消费用户所选分支：随事件上下文传给本次恢复派发的 agent。
                         state.evt["_awaiting_selection"] = state._selection
                     log.info(f"Pipeline: issue #{state._issue_num} awaiting_input → processing "
                              f"(issue_comment reply, pending_review preserved, "
@@ -6416,9 +5867,6 @@ def _stage_admit(state):
         except Exception as e:
             log.warning(f"Pipeline: developer command / resume check failed: {e}")
 
-    # Issue #5304：cancelled/failed 终态单的用户评论不丢弃，落「待补投」事件，
-    # resume 时按 seq 去重补投（新单派发正常，故障面仅限终态单追补）。
-    # 放在开发者指令之后：/resume 等指令仍即时生效，普通追补消息才入待补投队列。
     return _stage_admit_2(state)
 
 def _stage_admit_2(state):
@@ -6445,9 +5893,6 @@ def _stage_admit_2(state):
                     payload=state._tc_payload, entity_type="issue", comment_id=state._tc_cid,
                     reason="issue_terminal_pending")
                 if state._tc_seq == 0:
-                    # Issue #5304 复审：events 行写入失败（仅落 event_skipped 审计）时
-                    # 不得假装已入待补投队列（seq=0 却报 issue_terminal_pending = 静默
-                    # 丢弃边角）。显式告警后放行后续处理，避免把失败伪装成「已排队」。
                     log.warning(f"Pipeline: issue_comment pending replay INSERT failed "
                                 f"repo={state.repo_key} issue={state._pre_issue_id} status={state._tc_status} "
                                 f"comment={state._tc_cid or '?'} (event_skipped audit only, "
@@ -6461,38 +5906,16 @@ def _stage_admit_2(state):
         except Exception as _tc_e:
             log.warning(f"Pipeline: issue terminal pending guard failed (allow-through): {_tc_e}")
 
-    # 2.0 自循环检测（R20.6.1/R18.6.8: 统一走 handler.is_self_loop_actor()）
-    # 路径 A（bot token）：actor in bot_usernames → skip
-    # 路径 B（user token）：四条件组合判断 → skip
-    # 通过 resolve_config_level 获取配置级别，创建对应 handler 判断
     if state.actor and state.repo_key:
-        # Issue #453: 评论类事件入口统一拦截——actor 命中 bot 用户名表（managed_repos.bot_username
-        # + 全局 bot）即自循环，不依赖 resolve_config_level 的级别分派。背景：issue-372 的
-        # read_stored_token() 会把托管人 PAT 抄写进 devops_agent_session，使新托管仓库的级别
-        # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
-        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
-        # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
-        # Issue #5365：账号级 bot 自写评论同样标 self_generated，与 L1 正文
-        # 前缀识别口径一致（Spec 技术方案 1），便于审计区分来源。
         if state.event_type in _COMMENT_EVENT_TYPES and state._is_bot_actor:
             if isinstance(state.evt.get("payload"), dict):
                 state.evt["payload"]["self_generated"] = True
                 state.evt["payload"]["self_generated_role"] = str(state.actor or "")
-        # 事件集合与路径 B / handler fallback 共用 kernel.SELF_LOOP_EVENT_TYPES（单一事实源）；
-        # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
-        # bot 建单仍要走场景推荐。
         if _should_skip_self_loop(state.event_type, state._is_bot_actor):
-            # Issue #4965：owner 受控清除重派的一次性放行只覆盖评论族；
-            # 状态变更族（issue_updated / issue_closed）仍直接拦截。
             if state.event_type in _COMMENT_EVENT_TYPES and _self_loop_clear_bypass_allows(state.evt, state.repo_key, state.event_type):
                 log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
                          f"(actor={state.actor}, repo={state.repo_key})")
             else:
-                # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
-                # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
-                # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
-                # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
-                # 名单里，bot 建单仍要走场景推荐。
                 _record_self_loop_skip(state.repo_key, state.event_type, state.actor, state._pre_issue_id or "")
                 return _PIPELINE_STOP, state
         try:
@@ -6505,19 +5928,12 @@ def _stage_admit_2(state):
             if state._config_result.level:
                 state._handler = create_action_handler(state._config_result)
                 if state._handler:
-                    # 多任务豁免：bot 创建的子任务 issue_opened（body 含「## 父任务」）不跳过
                     state._allow_through = False
                     if state.event_type == "pull_request_merged" and state.evt.get("_sre_merge_exempt"):
-                        # sre 关闭态豁免：本仓 bot 自己合入的 PR 不是回声，而是
-                        # sre 收尾的唯一触发器；只放行 merge→sre 这一条（routing 侧
-                        # 已把 agent 锁到 sre），其它 agent 的回声拦截不变。
                         state._allow_through = True
                     elif state.event_type == "issue_opened" and state._is_bot_actor:
-                        # Issue #565: bot 创建的建单 issue_opened 一律放行 → 进入流水线触发
-                        # 智能推荐（VOD 判定场景写 scene_id）。评论族拦截（上方）不动，
-                        # 防死循环最后闸门保留。
                         state._allow_through = True
-                        state.evt["_bot_opened"] = True  # 推荐完成回调据此短路执行棒（不重派 VOD）
+                        state.evt["_bot_opened"] = True
                     elif state.event_type == "issue_opened" and state._config_result.level != "user":
                         try:
                             state._payload = state.evt.get("payload", {}) or {}
@@ -6525,7 +5941,7 @@ def _stage_admit_2(state):
                             state._body = state._oa.get("description", "") or ""
                             if "## 父任务" in state._body:
                                 state._allow_through = True
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
                             pass
                     if state._allow_through:
                         if state.evt.get("_sre_merge_exempt"):
@@ -6548,17 +5964,13 @@ def _stage_admit_2(state):
                                 append_skipped_event(state.repo_key, state.event_type, state._loop_type, state.actor, issue_id=state._pre_issue_id)
                                 return _PIPELINE_STOP, state
         except Exception as _e:
-            # 降级：handler 调用失败时 fallback 到原有逻辑
             log.warning(f"Pipeline: handler.is_self_loop_actor failed, fallback to legacy check: {_e}")
-            # fallback: 路径 A 原有检测
             state.bot_usernames = state._bot_usernames_early
             if state.actor in state.bot_usernames:
                 state._allow_through = False
                 if state.event_type == "pull_request_merged" and state.evt.get("_sre_merge_exempt"):
-                    # 同主路径：bot 合入回流放行给 sre（仅 merge→sre）
                     state._allow_through = True
                 elif state.event_type == "issue_opened":
-                    # Issue #565: bot 建单 issue_opened 一律放行（与主路径同构）→ 智能推荐
                     state._allow_through = True
                     state.evt["_bot_opened"] = True
                 if state._allow_through:
@@ -6575,7 +5987,6 @@ def _stage_admit_2(state):
                     from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "self_loop", state.actor, issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
-            # fallback: 路径 B 原有检测
             if _is_path_b_self_loop(state.repo_key, state.actor, state.event_type, state._pre_issue_id or ""):
                 if _self_loop_clear_bypass_allows(state.evt, state.repo_key, state.event_type):
                     log.info(f"Pipeline: path B self-loop guard bypassed for authorized clear redispatch "
@@ -6585,14 +5996,6 @@ def _stage_admit_2(state):
                     from src.domains.runtime.event_store import append_skipped_event
                     append_skipped_event(state.repo_key, state.event_type, "self_loop_path_b", state.actor, issue_id=state._pre_issue_id)
                     return _PIPELINE_STOP, state
-    # 2.0a 系统回帖标记检测：含 <!-- grape-auto-comment --> 的评论是系统自动回帖的回声，跳过
-    # Issue #372: 标记检测在自循环检测之后——自循环检测优先处理 bot actor，标记检测处理系统回帖回声
-    # Issue #453 代发台账（读侧）：查表插在 marker 检测之前——台账是主判定（精确 ID 命中），
-    # marker 降级为 fallback（GitHub 等不净化 HTML 注释的平台仍有效；GitCode 必 miss）。
-    # 查表异常/未命中一律放行，兜底判断（bot 名单，2.0 节已先行）接手。
-    # issue_opened 特例（S16-3）：「## 父任务」多任务豁免优先于台账——我们建的子任务 issue 在台账
-    # 必有记录，但多任务模式恰恰依赖"bot 建子 issue → webhook 触发子流水线"，先判豁免再查表。
-    # _grape_internal_trigger：建单入口的同步直调（issue 刚入账、立即要开工）——跳过台账判定。
     if state.event_type == "issue_opened":
         try:
             state._payload = state.evt.get("payload", {}) or {}
@@ -6616,10 +6019,6 @@ def _stage_admit_2(state):
                             return _PIPELINE_STOP, state
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger issue_opened check failed (allow-through): {e}")
-    # 2.0c Issue #565: bot 建单推荐仓级滑动窗口限流——放行后、路由判定前。
-    # 同 repo_key 60s 内最多 5 条 bot 建单进推荐（防 bot 批量建单打爆模型调用），
-    # 超限记 event_skipped(bot_open_recommend_rate_limited) 并终止（进程内 dict，不进 DB）。
-    # 「## 父任务」子任务开单是多任务流水线内部通道，不占推荐配额。
     if state.event_type == "issue_opened" and state._is_bot_actor:
         state._rl_subtask = False
         try:
@@ -6628,7 +6027,7 @@ def _stage_admit_2(state):
                            or (state._rl_payload.get("issue", {}) or {}).get("body") or "")
             if "## 父任务" in state._rl_body:
                 state._rl_subtask = True
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
             pass
         if not state._rl_subtask and _bot_open_recommend_rate_limited(state.repo_key):
             if state.defer_rate_limited:
@@ -6641,35 +6040,14 @@ def _stage_admit_2(state):
             from src.domains.runtime.event_store import append_skipped_event
             append_skipped_event(state.repo_key, state.event_type, "bot_open_recommend_rate_limited", state.actor, issue_id=state._pre_issue_id)
             return _PIPELINE_STOP, state
-    # Issue #453 台账（读侧新增）：issue_closed / PR 族——关闭与 PR 事件的
-    # 回流对账（老问题 3/26 顺手覆盖）。查表异常一律放行，PR 订阅预匹配（1.5 节）不受影响。
-    # S19：issue_reopened / issue_assigned / issue_labeled 元数据回声——update_issue
-    # 非 body 修改记 issue_meta（编号键），命中即拦（bot 接管/reopen/打标签回声）。
-    # S24 精确语义（修订）：PR opened 是"新的合入请求"，一律放行给审查——不再按 actor
-    # 区分。旧口径只豁免 bot actor，于是经平台代建、用发起人 token 建出来的 PR
-    # （回流 actor 是人）在台账命中后被当回声吞掉，三条审查一条都不派（实测事故形态）。
-    # 台账对 PR 族只保留 updated/merged 的用途：拦"纯文本编辑回声"与"我们自动合并的回流"。
-    # 重复派发由派发侧承担——订阅通道按 (repo, pr, head_sha, skill) 去重闸门，主路由有
-    # 阶段/活跃事件闸门，故 opened 放行不会造成同轮重复审查。
-    # S26/E2 精确语义：pull_request_updated 命中台账时若有新 commit（oldrev/commits）
-    # 放行给 qa 复审（Issue #46 QA↔coding 回流闭环）——拦回声（纯文本编辑）不拦流转。
-    # Issue #4185：目标分支变化属人工动作（非系统回声），与「有新 commit」同等放行，
-    # 否则台账会在 PR 订阅匹配前拦下，目标分支订阅仍不触发。
-    # 审查 D2 修正：事件名对齐 event_types.py 真实值（pull_request_opened/updated/merged，
-    # 原 pr_opened/pr_updated/pr_merged 为不存在的假名——该段曾是死代码）。
     if state.event_type in ("issue_closed", "pull_request_opened", "pull_request_updated", "pull_request_merged",
                       "issue_reopened", "issue_assigned", "issue_labeled"):
         try:
             state._payload = state.evt.get("payload", {}) or {}
-            # 任何作者新开的 PR 都要送审：代建 PR 用的是发起人 token，回流 actor 是人，
-            # 旧口径（仅 bot 豁免）会把这类 PR 的 opened 当回声吞掉。见上方 S24 修订说明。
             state._pr_opened_exempt = (state.event_type == "pull_request_opened")
-            # Issue #4185：单点触发判定（有新 commit 或目标分支变化），与 1.5 预匹配/主路由同口径
             state._pr_update_triggers = (state.event_type == "pull_request_updated"
                                    and _pr_update_triggers_subscription(state._payload))
             if state.evt.get("_sre_merge_exempt"):
-                # sre 关闭态豁免：平台代发的自合并必然命中 pr_merge 台账，但这条回流
-                # 正是 sre 收尾的输入，不能当回声吞掉（只放行 merge→sre）。
                 log.info(f"Pipeline: outbound ledger guard bypassed for sre exempt-after-close "
                          f"(event={state.event_type}, repo={state.repo_key})")
             if not state._pr_opened_exempt and not state._pr_update_triggers \
@@ -6688,7 +6066,7 @@ def _stage_admit_2(state):
                     elif state.event_type.startswith("pr") or state.event_type.startswith("pull_request"):
                         state._ct = "pr"
                     else:
-                        state._ct = "issue_meta"  # reopened / assigned / labeled
+                        state._ct = "issue_meta"
                     if is_our_outbound(state._provider_name, state.repo_key, state._ct, state._num_cl):
                         if _self_loop_clear_bypass_allows(state.evt, state.repo_key, state.event_type):
                             log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
@@ -6715,10 +6093,6 @@ def _stage_admit_2(state):
                     log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
                              f"redispatch (issue_comment id={state._cid}, repo={state.repo_key})")
                 elif state.event_type == "issue_comment" and state._resume_applied:
-                    # 等待态用户澄清回复已消费（awaiting_input → processing；pending_review 保留）：
-                    # 台账记录源于「经 grape VCS 代理（git-repo API）代发的用户回复」，非 bot/系统自回帖，
-                    # 恢复优先于台账抑制（issue-comment-resume-outbound-ledger-fix-design.md RC-A）。bot 自回帖
-                    # 已在更早的 2.0 自循环检测被拦，不会走到此豁免。
                     log.info(f"Pipeline: outbound ledger hit but resume supersedes "
                              f"(user clarification reply consumed for issue={state._pre_issue_id}), allow through")
                 else:
@@ -6744,9 +6118,6 @@ def _stage_admit_2(state):
         except Exception as e:
             log.warning(f"Pipeline: auto-comment marker check failed: {e}")
 
-    # 2.0a2 R12.9: issue_updated description 编辑标记检测——agent 编辑 issue description 的回声
-    # Issue #453 代发台账（读侧，S14）：编辑回声无 comment_id，按 (repo+剥离 marker 指纹) 对账；
-    # 指纹不匹配只告警不拦（is_our_outbound 内部实现），ID 精确命中才拦。
     return _stage_admit_3(state)
 
 def _stage_admit_3(state):
@@ -6788,7 +6159,6 @@ def _stage_admit_3(state):
         except Exception as e:
             log.warning(f"Pipeline: issue_updated marker check failed: {e}")
 
-    # 2.1 issue_updated 纯标签变更（changes.labels 有变化、其余内容未动）→ bot 打标签回声，跳过
     if state.event_type == "issue_updated":
         try:
             state._payload = state.evt.get("payload", {}) or {}
@@ -6803,12 +6173,6 @@ def _stage_admit_3(state):
         except Exception as e:
             log.warning(f"Pipeline: issue_updated label-only check failed: {e}")
 
-    # 2.15 Issue #5365：评论族环路 parent/loop 元数据 + 阈值终止。
-    # 来源契约（见 event_scope 模块 docstring）：原生 note hook 不携带线程祖先，
-    # 平台不臆造 loop 深度；仅当携带祖先信息的调用方在 payload/object_attributes
-    # 显式提供 parent_comment_id/loop_depth 时才参与判定。常规评论无该字段 → 空
-    # meta，不改变行为；达阈值者派发前终止并留痕，作为 L1 前缀过滤/派发去重之外
-    # 的可选双保险。
     if state.event_type in _COMMENT_EVENT_TYPES:
         try:
             from src.kernel.event_scope import (
@@ -6834,12 +6198,6 @@ def _stage_admit_3(state):
         except Exception as _loop_e:
             log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
 
-    # Issue #6020：issue_closed 的真实入口——必须在阶段路由早退（无路由）与 L1
-    # 规则库之外独立接入，否则「开关开启→自动收口」在真实事件路径不可达。
-    # 仅命中收口/重复事件时短路；开关关闭或存在在跑节点/代码产物时 handled=False，
-    # 继续后续 L1/路由逻辑，行为与现状一致。
-    # ``replay=True`` 是 redispatch 对历史事件的重放（Issue #2381）：重放旧的
-    # issue_closed 会错误取消当前活跃卡片，且 cancelled 不可逆，故重放一律跳过。
     if state.event_type == ISSUE_CLOSED and not state.replay:
         state._ac = _maybe_autoclose_issue_closed(state.repo_key, state.event_type, state.evt, state._pre_issue_id)
         if state._ac.get("handled"):
@@ -6852,12 +6210,6 @@ def _stage_admit_3(state):
                                  issue_id=state._pre_issue_id)
             state.result["skipped"] = f"issue_closed_autoclose:{state._ac.get('reason')}"
             return _PIPELINE_STOP, state
-    # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
-    # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
-    # close 副作用-only（执行关闭后短路不进入 agent）。
-    # Issue #2381/#4965 并集：replay=True 是 redispatch 对历史事件的重放（清除自循环
-    # 后必须真实重建派发），不是新的用户输入——L1「无变化/无意义动作」过滤只针对
-    # 新 webhook 输入，重放不得在此被静默吞掉。
     if not state.replay:
         try:
             from src.api.event_rule import evaluate_event_action
@@ -6865,7 +6217,6 @@ def _stage_admit_3(state):
             state._d = evaluate_event_action(
                 state.event_type, state.evt.get("payload", {}) or {},
                 vcs_source=state._vcs_source,
-                # Issue #6072：复用上面已取的 bot 名单，避免评论作者过滤再查一次库。
                 bot_usernames=set(state._bot_usernames_early) if state.actor else None)
             if state._d["decision"] == "skip":
                 log.info(f"Pipeline skip: {state._d['reason']} (event_action_filter, actor={state._d['actor_type']})")
@@ -6884,7 +6235,6 @@ def _stage_admit_3(state):
                     issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
             if state._d["decision"] == "side_effect":
-                # 执行副作用后短路：close → close_issue_tasks
                 if state._d.get("side_effect") == "close_issue_tasks":
                     try:
                         from src.domains.runtime.issues_center import close_issue_tasks
@@ -6907,12 +6257,8 @@ def _stage_admit_3(state):
     return _PIPELINE_GO, state
 
 def _stage_route(state):
-    # 3. 路由判定（D9 阶段矩阵 + 非 Issue 静态映射，替代 agent_type.subscribe_events，见 vod-skill-upgrade-plan §3.0.4）
-    state._is_scene_recommend = False  # 智能推荐模式标记
+    state._is_scene_recommend = False
     if state.event_type == "issue_opened":
-        # Issue #627 方案 C / #5252：发布子单由发布入口直通 sre（创建时已 stage=sre +
-        # 派发 sre a2a），平台 webhook 回声不再路由 vod/智能推荐，避免二次派发污染子单
-        # 时间线。判定须先于 set_issue_stage / 路由。
         state._rel_rid = resolve_issue_id(state.evt.get("payload", {}) or {}) or state.evt.get("issue_id", "")
         if state._rel_rid:
             try:
@@ -6926,17 +6272,12 @@ def _stage_route(state):
                     return _PIPELINE_STOP, state
             except Exception as _rel_e:
                 log.warning(f"Pipeline: release sub-issue check failed, fallback to vod: {_rel_e}")
-        # Issue #2118 复审修复：路由使用「等待后的场景绑定」结果。原先在
-        # 重试等待之前判定 org 场景，Task Center 建单竞态下 scene_id 尚未落库，
-        # 组织 Issue 会被当成普通 Issue 落到 vod。
         state.agent_type, _existing_scene, state._is_scene_recommend = \
             _resolve_issue_opened_agent(state.repo_key, state.evt)
         if state.agent_type != "vod":
             log.info(f"Pipeline: issue_opened scene first node -> {state.agent_type} (scene entry role)")
         else:
             log.info("Pipeline: issue_opened -> VOD (stage init)")
-        # project-info 后台刷新（服务端 codegraph 生成基线，不阻塞 webhook；见 codegraph-builder-plan.md）
-        # Issue #200: 传入 bot token，私有仓库 git fetch 需认证 header
         try:
             from src.domains.runtime.project_info.builder import maybe_refresh_project_info
             from src.kernel.repo import Repo
@@ -6948,21 +6289,17 @@ def _stage_route(state):
         if state.event_type in PR_EVENT_TYPES:
             state._default = PR_DEFAULT_AGENT
         elif state.event_type in ISSUE_EVENT_TYPES:
-            state._default = "issue"          # Issue 类事件无关联 issue 时默认 Issue Agent（审视）
+            state._default = "issue"
         else:
             state._default = NON_ISSUE_EVENT_ROUTE.get(state.event_type, "")
         state.agent_type = _resolve_issue_stage_agent(state.repo_key, state.event_type, state.evt.get("payload", {}) or {}, state._default,
                                                 pre_issue_id=state._pre_issue_id)
         if state.evt.get("_sre_merge_exempt"):
-            # 关闭态豁免：合入回流按阶段矩阵往往查不到 agent（stage=pending_review/done
-            # 映射为空）。豁免判据已确认有 sre 节点且 sre 未跑过，这里只把路由锁到 sre。
             state._scene_route_agent = state.agent_type
             state.agent_type = "sre"
             log.info(f"Pipeline: sre exempt-after-close routing override "
                      f"'{state._scene_route_agent}' -> 'sre' (repo={state.repo_key})")
         log.info(f"Pipeline: routing result -> agent_type='{state.agent_type}'")
-    # 合入回流重放：sre 已经跑过（或已发布）时阶段矩阵仍会把合入事件路由到 sre，
-    # 再派一次等于二次部署。豁免判据已给出「已处理」结论，这里按重放跳过并留痕。
     if (state.event_type == "pull_request_merged" and state.agent_type == "sre"
             and state.evt.get("_sre_exempt_reason") in ("sre_already_ran", "release_done")):
         log.info(f"Pipeline: merge replay for {state._pre_issue_id or ''} -> skip sre dispatch "
@@ -6971,23 +6308,10 @@ def _stage_route(state):
         state._replay_reason = str(state.evt.get("_sre_exempt_reason") or "sre_already_ran")
         append_skipped_event(state.repo_key, state.event_type, state._replay_reason, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
-    # 仓库级事件订阅匹配（提前，供 fallback 与双路径共用）：
-    # - 主路由为空 → 订阅兜底（现状）
-    # - 主路由非空且订阅命中不同 Agent → 双路径并行（event-routing-subscription-design.md §2.2）
     state._pr_branch = resolve_pr_target_branch(state.evt)
     if state._pr_branch and not state.evt.get("branch"):
         state.evt["branch"] = state._pr_branch
-    # PR 订阅与 stage matrix 路由并行共存（Issue #426：PR 关联 Issue 时不再整体放弃）：
-    # - 主路由为空（PR 无关联 Issue）→ 第一个匹配作为主 agent（原行为）
-    # - 主路由非空（PR 关联 Issue，stage matrix 已设 agent_type）→ 订阅场景全部走
-    #   _dispatch_pr_subscription_extra 并行派发（a2a_event），与主路由 agent 互不干扰；
-    #   仅当主路由已派发 QA 时跳过同场景订阅（避免同场景重复审查）
-    # 1.5 预匹配仅 bot actor 时预派发（Issue #318），
-    # 人类用户只走主路由单次派发。
     if state.event_type in PR_EVENT_TYPES:
-        # PR 订阅触发条件（与 1.5 预匹配口径一致）：
-        # - pull_request_merged：已合并，审查无意义 → 不订阅
-        # - pull_request_updated：无新 commit 且目标分支未变 → 不订阅
         state._pr_sub_payload = state.evt.get("payload", {}) or {}
         state._pr_sub_action = str(state._pr_sub_payload.get("_raw_action", "") or
                              (state._pr_sub_payload.get("object_attributes", {}) or {}).get("action", "")).lower()
@@ -6999,15 +6323,13 @@ def _stage_route(state):
         else:
             state._pr_sub_matches = _match_pr_subscription(state.repo_key, state.evt, state.event_type, state._pr_branch)
         if state._pr_sub_matches:
-            # Issue #426：仅当主路由已派发 QA 时排除同场景（原为无条件排除 Issue 场景）
             state._issue_scene_id = ""
             if state._pre_issue_id:
                 try:
                     from src.api.session_store import get_issue_scene
                     state._issue_scene_id, _ = get_issue_scene(state.repo_key, state._pre_issue_id)
-                except Exception:
+                except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                     pass
-            # Issue #426：PR 绑定 Issue 即过滤同场景/同 skill 订阅场景
             state._pr_sub_matches_before_filter = state._pr_sub_matches
             state._pr_sub_matches = _filter_pr_sub_matches(
                 state._pr_sub_matches, state._issue_scene_id, bool(state._issue_scene_id),
@@ -7017,12 +6339,9 @@ def _stage_route(state):
                 from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "pr_sub_filtered_bound_issue",
                                      issue_id=state._pre_issue_id)
-            # Issue #318 兜底去重：排除 1.5 预匹配已派发的场景（防御 bot actor 未被自循环拦截的边缘情况）
             state._early_dispatched = state.evt.get("_pr_sub_early_dispatched")
             if state._early_dispatched:
                 state._pr_sub_matches = [m for m in state._pr_sub_matches if m[0] not in state._early_dispatched]
-            # Issue #4385：主路由通道去重闸门（首场景主事件与 extra 补派共用，
-            # 派发前按 (repo, pr, head_sha, skill) 短窗判重，命中丢弃并留痕）
             state._pr_sub_matches = _gate_pr_review_matches(
                 state.repo_key, state.evt, state.event_type, state._pr_sub_matches)
             if state._pr_sub_matches:
@@ -7034,41 +6353,24 @@ def _stage_route(state):
                     if state._first[3]:
                         state.evt["_pr_sub_sre_skill"] = state._first[3]
                         state.evt["_pr_sub_sre_engine_ids"] = state._first[4]
-                    # 多场景补派（#318 回归修复）：人类用户只走主路由，若只取 _first
-                    # 则第 2+ 场景失去唯一触发通道（修复前靠 1.5 预匹配 bug 路径捎带）。
-                    # 对称 bot 路径的 1.5 预派发：剩余场景走 _dispatch_pr_subscription_extra
-                    # 并行派发（a2a_event）。单场景时 [1:] 为空，不产生额外事件（禁令：
-                    # 单场景不得双重触发——#318 修复成果的锁死不变量）。
-                    # bot actor 不可达此分支（自循环检测已 return），行为零变化。
                     for _extra in state._pr_sub_matches[1:]:
                         _dispatch_pr_subscription_extra(state.repo_key, state.evt, state.event_type, _extra)
                     state.agent_type = "qa"
                     log.info(f"Pipeline: PR subscription triggered -> scene={state._first[0]} agent=qa branch={state._pr_branch}")
                 else:
-                    # Issue #426：主路由已由 stage matrix 设定（PR 关联 Issue）——
-                    # PR 订阅场景全部并行派发（a2a_event），主路由 agent 正常处理
                     for _extra in state._pr_sub_matches:
                         _dispatch_pr_subscription_extra(state.repo_key, state.evt, state.event_type, _extra)
                     log.info(f"Pipeline: PR subscription parallel dispatch -> scenes={[m[0] for m in state._pr_sub_matches]} (main='{state.agent_type}')")
     state._sub_agent = _match_repo_subscription(state.repo_key, state.event_type, state._pr_branch)
     if not state.agent_type:
-        # 主路由为空 → 订阅兜底
         if state._sub_agent:
             state.agent_type = state._sub_agent
             log.info(f"Pipeline: repo subscription matched (fallback) -> agent_type='{state._sub_agent}'")
     elif state._sub_agent and state._sub_agent != state.agent_type:
-        # 双路径并行：主路由 agent 正常处理 + 订阅 Agent 独立分派
         _dispatch_subscription_agent(state.repo_key, state.evt, state.event_type, state._sub_agent, state.agent_type)
         log.info(f"Pipeline: subscription double-path -> extra event for '{state._sub_agent}' (main='{state.agent_type}')")
-    # The Issue #544 L4 fallback (dispatch sre for every merged PR with no route) is
-    # removed: on prod it produced ~900 tasks a month across 52 repos, most of them
-    # empty spins on weekly-XX merges. An unmatched merge now falls through to the
-    # no-route branch below (event_skipped: issue_done). Repos that need
-    # deploy-after-merge must configure sre in their PR / repo subscription.
     if not state.agent_type:
         state._reason = "issue_done" if (state.event_type in ISSUE_EVENT_TYPES or state.event_type in PR_EVENT_TYPES) else "no_route"
-        # Issue #6072：评论族因无活跃阶段被拦时留精确 skip 原因（区别于 issue_done），
-        # 便于台账区分「任务已终结」与「评论无阶段可派发」。
         if state.event_type in _COMMENT_EVENT_TYPES and state._pre_issue_id:
             try:
                 from src.api.session_store import get_issue_stage_read as _gis_cmt
@@ -7081,9 +6383,6 @@ def _stage_route(state):
         from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, state._reason, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
-    # Issue #6072：上游 Agent 唤起前的业务增量校验——评论内容 + Issue 阶段/状态
-    # 未变化时视为无新增业务动作，跳过重复派发并留精确 skip 原因。放在阶段初始化
-    # （3.1）之前，使用评论到达时的权威快照，避免补建阶段改写指纹。
     if state.event_type in _COMMENT_EVENT_TYPES and state._pre_issue_id and state.agent_type and not state.replay:
         try:
             from src.domains.runtime.pipeline.comment_increment import (
@@ -7106,46 +6405,35 @@ def _stage_route(state):
         except Exception as _inc_e:
             log.warning(f"Pipeline: comment increment check failed (allow-through): {_inc_e}")
 
-    # 3.1 Issue 生命周期阶段初始化（D8/D9）：issue_opened 建 vod 阶段；其余命中 vod 且无记录时补建
     from src.api.session_store import set_issue_stage
     if state.event_type == "issue_opened":
         state._rid = resolve_issue_id(state.evt.get("payload", {})) or state.evt.get("issue_id", "")
         if state._rid:
             state._asg = _fetch_issue_assignee(state.repo_key, state._rid)
-            # Issue #49: assignee 为空时 fallback 到 issue 创建者（actor），而非仓库 owner
             if not state._asg:
                 state._asg = state.actor or ""
                 if state._asg:
                     log.info(f"Pipeline: issue_assignee API empty, fallback to actor={state._asg} for {state._rid}")
             set_issue_stage(state.repo_key, state._rid, state.agent_type or "vod", state.agent_type or "vod", assignee=state._asg)
             log.info(f"Pipeline: issue_state init {state.agent_type or 'vod'} for {state._rid} assignee={state._asg or 'none'}")
-            # 子任务识别：Issue body 含 "## 父任务" + Issue 链接 → 标记 parent_issue_id
             state._parent = _parse_parent_issue_from_payload(state.evt.get("payload", {}) or {})
             if state._parent:
                 try:
                     from src.api.session_store import set_parent_issue
                     set_parent_issue(state.repo_key, state._rid, state._parent)
                     log.info(f"Pipeline: subtask detected, issue={state._rid} parent={state._parent}")
-                except Exception:
-                    pass
+                except Exception as _swallow_e:
+                    log.warning(f"_stage_route: swallowed exception: {_swallow_e}")
+                    _record_swallowed("event_pipeline._stage_route")
     elif state.agent_type == "vod":
         from src.api.session_store import get_issue_stage
         state._rid2 = resolve_issue_id(state.evt.get("payload", {}) or {}) or state.evt.get("issue_id", "")
         if state._rid2 and not get_issue_stage(state.repo_key, state._rid2):
             set_issue_stage(state.repo_key, state._rid2, "vod", "vod")
             log.info(f"Pipeline: issue_state init vod for {state._rid2}")
-    # PR merged 跳过 QA 直接路由 SRE：补推 stage →sre（原由 QA A2A handoff 推进）
-    # Issue #6141：推进条件由 `stage == "qa"` 放宽为「阶段未到 sre 且 Issue 未被标记
-    # 为已发布」，覆盖结单侧已自动关单收口（pending_review/issue_closed、completed/
-    # issue_closed）的形态；已到 sre/done 或已完成发布时 _merged_release_pending=False
-    # 幂等跳过，避免重复推进/部署。
     if state.event_type == "pull_request_merged" and state.agent_type == "sre":
-        # 与 1606 行路由处一致的 PR 感知解析链：merge payload 的 object_attributes.iid
-        # 是 PR 号，resolve_issue_id 会跳过（其 docstring 自警告此陷阱）→ 必须先用
-        # resolve_pr_issue_id（title #N / 分支 issue-N / 正文/commit 声明式引用 /
-        # PR 详情与平台关联端点唯一命中）。
         try:
-            from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
+            from src.domains.mgmt.public import get_repo_token_with_refresh
             state._sre_api_token = get_repo_token_with_refresh(state.repo_key) or ""
             state._rid_sre = resolve_pr_issue_id(state.evt.get("payload", {}) or {}, state._sre_api_token, repo_key=state.repo_key) \
                 or resolve_issue_id(state.evt.get("payload", {}) or {}) \
@@ -7155,8 +6443,6 @@ def _stage_route(state):
         if state._rid_sre:
             from src.api.session_store import get_issue_stage as _gis
             state._st_sre = _gis(state.repo_key, state._rid_sre)
-            # 重投/重放时事件上的标记仍在，但 sre 可能已跑过：此处重新判定，避免
-            # 绕过「还没发布」判断重复派发（与豁免同源，不另立口径）。
             state._exempt_stage = False
             if state.evt.get("_sre_merge_exempt"):
                 try:
@@ -7168,11 +6454,7 @@ def _stage_route(state):
                     log.warning(f"Pipeline: sre exempt recheck failed for {state._rid_sre}: "
                                 f"{_exempt_e}")
             if (state._st_sre and _merged_release_pending(state.repo_key, state._rid_sre, state._st_sre)) or state._exempt_stage:
-                # Issue #1573: PR 合并视同审核通过——qa 阶段 pending_review 时用户直接合并
-                # PR 会将卡片永久留在待审核列；此处先恢复 processing，失败降级不阻断后续推进。
                 if state._exempt_stage:
-                    # 关闭态豁免：Issue 已关（stage 多为 pending_review/done），
-                    # 走豁免专用复位（status=processing + stage=sre）。
                     try:
                         from src.domains.runtime.sre_merge_exempt import resume_card_for_sre
                         resume_card_for_sre(state.repo_key, state._rid_sre)
@@ -7196,9 +6478,6 @@ def _stage_route(state):
                 log.info(f"Pipeline: PR merged, advance stage {(state._st_sre or {}).get('stage')}→sre "
                          f"for {state._rid_sre} (release pending, exempt_after_close={state._exempt_stage})")
 
-    # 3.2 任务中心全覆盖（task-center-issue-coverage-design.md §3-A）：
-    # Issue 事件幂等建档；closed 动作自动完成对应任务（P5 webhook 兜底）。
-    # 旁路：失败仅告警，不阻塞事件处理。
     try:
         from src.domains.runtime.issues_center import ensure_issue_task, close_issue_tasks
         state._iid3 = resolve_issue_id(state.evt.get("payload", {}) or {}) or state.evt.get("issue_id", "") or ""
@@ -7218,20 +6497,19 @@ def _stage_route(state):
                         state._al3 = state._p3.get("assignees") or []
                         if isinstance(state._al3, list) and state._al3 and isinstance(state._al3[0], dict):
                             state._asg3 = state._al3[0].get("username") or state._al3[0].get("login") or ""
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
                         pass
                     if not state._asg3:
                         try:
                             state._asg3 = _fetch_issue_assignee(state.repo_key, state._iid3) or ""
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                             pass
-                    # Issue #178: 提取 webhook 操作用户（sender）作为 assignee fallback
                     state._sender3 = ""
                     try:
                         state._snd = state._p3.get("sender") or state._p3.get("user") or {}
                         if isinstance(state._snd, dict):
                             state._sender3 = state._snd.get("username") or state._snd.get("login") or ""
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
                         pass
                     state._t3 = str(state._o3.get("title", "") or "") if isinstance(state._o3, dict) else ""
                     if not state._t3:
@@ -7239,9 +6517,6 @@ def _stage_route(state):
                     ensure_issue_task(state.repo_key, native_issue_number(state._num3), title=state._t3, assignee=state._asg3,
                                       event_type=state.event_type, sender=state._sender3)
                     log.info(f"Pipeline: ensure task #{state._num3} assignee={state._asg3 or state._sender3 or '(owner)'}")
-                    # Issue #3646：指派/更新事件把 VCS 当前 assignee 回填 Issue 卡片（仅空值回填，
-                    # 人类责任人不会被覆盖）——原仅 issue_opened 初始化，A2A 推进又不带责任人，
-                    # 卡片 assignee 长期为空让流水线「当前责任人」退化为内部账号推断。
                     if state._asg3:
                         try:
                             from src.api.session_store import sync_issue_assignee
@@ -7255,22 +6530,14 @@ def _stage_route(state):
     return _PIPELINE_GO, state
 
 def _stage_guard(state):
-    # issue_opened 无可用场景（开关开启兜底失效 / 仓库零场景）：已在解析阶段打标，
-    # 必须跳过 agent/场景节点检查，直达派发入口落一条失败事件（不建任务、不空转推荐）。
     if isinstance(getattr(state, "evt", None), dict) and state.evt.get("_scene_required_error"):
         return _PIPELINE_GO, state
-    # 3.3 Agent 启用检查（阶段路由后的最终 agent）
     from src.api.session_store import is_agent_enabled
     if not is_agent_enabled(state.repo_key, state.agent_type):
         log.info(f"Pipeline: agent '{state.agent_type}' disabled for repo={state.repo_key}, skip")
         from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(state.repo_key, state.event_type, "agent_disabled", state.agent_type, issue_id=state._pre_issue_id)
         return _PIPELINE_STOP, state
-    # 3.4 场景节点校验：webhook 事件路由的 agent 不在当前 Issue 场景的 pipeline nodes 里 → 拦截
-    # 防止 issue_comment 等事件被路由到场景未配置的 agent（如"需求方案分析"场景只有 vod+issue，
-    # 但评论内容含 [Coding Agent] 前缀时被路由到 coding，绕过了 A2A 的 not_in_scene 检查）。
-    # 智能推荐模式例外：此时场景尚未确定（由 vod 启动推荐），不能按仓库 dev_scene
-    # 做 not_in_scene 拦截，否则 dev_scene 首节点不是 vod 时会误杀推荐事件。
     if (not getattr(state, "_is_scene_recommend", False)
             and state._pre_issue_id and state.agent_type
             and state.event_type not in ("a2a_event", "cross_scene_handoff")):
@@ -7288,13 +6555,12 @@ def _stage_guard(state):
     return _PIPELINE_GO, state
 
 def _stage_dispatch(state):
-    # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     state.backend = None
     state.runtime_id = 0
     state.skill_name = ""
     state.skill_id = 0
     state.skill_path = ""
-    state.repo_name = state.repo_key  # repo_key 带平台前缀，devops_agent_session/events 统一用带前缀值
+    state.repo_name = state.repo_key
     try:
         with db_lock:
             state.c = _rt_db.cursor()
@@ -7310,9 +6576,8 @@ def _stage_dispatch(state):
                         state.backend = state.brow[0]
                 state.skill_id = state.row[2] or 0
                 state.skill_name = state.row[1] or ""
-                # skill_id 优先：关联 skill 表拿 skill_name + skill_path
                 if state.skill_id:
-                    from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
+                    from src.domains.mgmt.public import get_skill_by_id
                     state._sk = get_skill_by_id(state.skill_id)
                     if state._sk:
                         state.skill_name = state._sk.get("skill_name") or state.skill_name
@@ -7321,7 +6586,6 @@ def _stage_dispatch(state):
     except Exception as e:
         log.warning(f"Pipeline: agent session lookup failed: {e}")
 
-    # 提前解析 issue_id + 场景（所有路径都需要，pick_engine 用 _issue_scene 选引擎）
     state._issue_scene = "default"
     state._issue_scene_uid = 0
     state._early_issue_id = _resolve_pre_issue_id(
@@ -7330,26 +6594,21 @@ def _stage_dispatch(state):
         try:
             from src.api.session_store import get_issue_scene
             state._issue_scene, state._issue_scene_uid = get_issue_scene(state.repo_key, state._early_issue_id)
-            state._issue_scene = state._issue_scene or ""   # 方案 B：无「default」场景，空=无场景
-        except Exception:
+            state._issue_scene = state._issue_scene or ""
+        except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
             pass
-    # scene_user_id=0 时兜底反查（旧数据 is_join=0 导致 scene_user_id 未写入）
-    # 优先 Issue 创建人的 Grape user_id；没有再按创建者登录名反查（兼容老数据）。
     if not state._issue_scene_uid:
         state._issue_scene_uid = _scene_user_id(state.repo_key, state._early_issue_id, state.actor,
                                           scene_id=state._issue_scene)
     log.info(f"Pipeline: scene resolved -> scene_id={state._issue_scene} uid={state._issue_scene_uid} issue={state._early_issue_id or '(none)'}")
     state._soul_text = ""
     state._soul_name = ""
-    # PR 订阅场景：直接从场景 nodes 取 skill，不走 agent_session / issue_scene
     state._is_pr_sub = bool(state.evt.get("_pr_sub_scene_id"))
     if state._is_pr_sub:
         state._sub_skill = str(state.evt.get("_pr_sub_skill") or "")
         state._issue_scene = state.evt["_pr_sub_scene_id"]
         state.skill_id = 0
         if state._sub_skill.startswith("soul:"):
-            # Issue #5999：soul-only QA 节点（匹配时用伪键参与去重），入队前还原正文，
-            # skill 保持空串——不得把伪键/agent_type 当技能名物化。
             state.skill_name = ""
             state.skill_path = ""
             state._soul_text, state._soul_name = resolve_soul_from_pipeline_pair(
@@ -7357,8 +6616,6 @@ def _stage_dispatch(state):
         else:
             state.skill_name = state._sub_skill
             state.skill_path = state.skill_name
-            # Issue #979: 节点 skill_id 权威优先；同时补传 user_id（此前 PR 订阅
-            # 只传 repo_key，个人同名技能被静默跳过落到 official）
             state._sub_sid = resolve_scene_node_skill_id(state.repo_key, "qa", scene_id=state._issue_scene,
                                                    user_id=state._issue_scene_uid)
             try:
@@ -7375,7 +6632,6 @@ def _stage_dispatch(state):
                 _apply_skill_dispatch_payload(state.evt, state._res)
             except Exception as _se979:
                 log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
-            # 历史脏数据/手工 API：节点同时有 skill 与 soul → skill 为主、soul 追加。
             if state.skill_name:
                 state._soul_text, state._pair_name = resolve_soul_from_pipeline_pair(
                     state.repo_key, "qa", scene_id=state._issue_scene, user_id=state._issue_scene_uid)
@@ -7383,27 +6639,18 @@ def _stage_dispatch(state):
                     state._soul_name = state._pair_name
                     log.warning(f"scene_node_dual_binding agent=qa scene={state._issue_scene} "
                                 f"skill={state.skill_name}: skill is primary, soul appended")
-        state.backend = ""  # PR 订阅不走 agent_session，backend 置空让 pick_engine 自动选
+        state.backend = ""
         log.info(f"Pipeline (PR-sub): skill from scene nodes: {state.skill_name} sid={state.skill_id} "
                  f"soul={'yes' if state._soul_text else 'no'} (scene={state._issue_scene})")
-    # Issue 级场景优先：scene 非 default 时，用 issue scene 的 skill 覆盖 session 的 skill
-    # 智能推荐模式：跳过 skill 解析（场景未知，prompt 不用 skill）
     if state._is_scene_recommend:
         state.skill_name = ""
         state.skill_id = 0
         state.skill_path = ""
         log.info("Pipeline (plugin): 智能推荐模式, skip skill resolution")
     elif is_plugin_mode() and state._issue_scene and not state._is_pr_sub:
-        # 2026-10-10：去掉 != "default" —— default 场景的 skill 改动同样生效（前端已无
-        # Agent 配置页，场景 nodes 成为唯一可编辑入口），与 webhook.py a2a 路径口径一致
         state._pipe_skill = resolve_skill_from_pipeline(state.repo_key, state.agent_type, scene_id=state._issue_scene, user_id=state._issue_scene_uid)
         state._skill_cleared = False
         if not state._pipe_skill:
-            # Issue #5999 修复（2026-12-10，用户口径「有 soul 即无 skill」）：
-            # soul-only 节点（节点 skill 空、soul 非空）必须清空会话默认技能——
-            # 会话表 skill 是旧的 agent 配置，不清掉会让 Skill 段照注入，
-            # 与场景节点的单选语义冲突（scene_node_dual_binding 误报）。
-            # QA BLOCKED-1 修复：模块内只有 pair 版本（返回 (text, name)），单值调用会 F821/NameError
             state._node_soul_raw = resolve_soul_from_pipeline_pair(
                 state.repo_key, state.agent_type, scene_id=state._issue_scene, user_id=state._issue_scene_uid)[0]
             if state._node_soul_raw:
@@ -7413,10 +6660,6 @@ def _stage_dispatch(state):
                 state._skill_cleared = True
                 log.info(f"Pipeline (plugin): soul-only node, clear session skill "
                          f"(agent={state.agent_type} scene={state._issue_scene})")
-        # 节点 skill_id 权威优先，用来锁定同名技能所在的档位；无 id 或 id 失效时
-        # 按名降级（repo → official）并告警。
-        # 名字、id 与路径必须取自同一条命中行：名字按节点覆盖而 id 取会话表时，
-        # 物化按 id 装包、worker 按名字核对，开工自检即判任务技能不一致并拒绝执行。
         if not state._skill_cleared:
             from src.domains.mgmt.public import resolve_skill_dispatch
             state._node_sid = resolve_scene_node_skill_id(state.repo_key, state.agent_type, scene_id=state._issue_scene,
@@ -7426,13 +6669,10 @@ def _stage_dispatch(state):
                                           scene_id=state._issue_scene, node_tag=state.agent_type,
                                           agent_type=state.agent_type, allow_user=False)
             _apply_skill_dispatch_payload(state.evt, state._res)
-            # 名字、id 与路径都从同一份解析结果取值；解析不到时结果回落到
-            # 节点技能名，任务仍按该名字物化，不再保留会话表的旧技能。
             state.skill_name = state._res.get("skill_name") or state.skill_name
             state.skill_path = state._res.get("skill_path") or state.skill_path or state._pipe_skill
             state.skill_id = int(state._res.get("skill_id") or 0)
             log.info(f"Pipeline (plugin): issue scene skill override: {state.agent_type}={state._pipe_skill} sid={state.skill_id} (scene={state._issue_scene})")
-    # Issue #5999：非 PR 订阅路径解析节点 Soul（soul-only 或 skill+soul 追加）。
     if state._issue_scene and not state._is_scene_recommend and not state._soul_text:
         state._soul_text, state._pair_name = resolve_soul_from_pipeline_pair(
             state.repo_key, state.agent_type, scene_id=state._issue_scene, user_id=state._issue_scene_uid)
@@ -7446,9 +6686,8 @@ def _stage_dispatch(state):
         state.evt["_soul_name"] = state._soul_name
     if not state.backend or not state.skill_name:
         if state._is_pr_sub:
-            pass  # PR 订阅已设好 skill / soul，跳过 fallback
+            pass
         elif state._soul_text:
-            # Issue #5999：soul-only 节点——无技能也要正常派发，禁止走 no_skill_config 跳过。
             state.backend = ""
             log.info(f"Pipeline (plugin): soul-only node, skip skill fallback "
                      f"(agent={state.agent_type} scene={state._issue_scene})")
@@ -7461,8 +6700,6 @@ def _stage_dispatch(state):
             if state._pipe_skill:
                 state.skill_name = state._pipe_skill
                 state.backend = state.backend or ""
-                # 节点显式 skill_id 权威优先，无 id/失效按名降级 repo→official。
-                # 回填 name/path/source 与另外两条派发分支同口径，避免目录名与 id 行漂移。
                 from src.domains.mgmt.public import resolve_skill_dispatch
                 state._node_sid = resolve_scene_node_skill_id(state.repo_key, state.agent_type,
                                                         scene_id=state._issue_scene,
@@ -7478,9 +6715,6 @@ def _stage_dispatch(state):
                 _apply_skill_dispatch_payload(state.evt, state._res)
                 log.info(f"Pipeline (plugin): skill for {state.agent_type}={state._pipe_skill} sid={state.skill_id} (scene={state._issue_scene})")
         if not state.skill_name and not state._is_scene_recommend:
-            # 推荐模式不需要 skill（用 build_scene_recommender_prompt 内置 prompt），
-            # 跳过 fallback 的 no_agent_session 检查，直接走引擎选择 → 广播入队
-            # Legacy fallback: agent-skill-mapping.json（用 Issue 级场景）
             try:
                 state._defaults_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "configs", "agent-skill-mapping.json")
                 if os.path.exists(state._defaults_path):
@@ -7508,12 +6742,8 @@ def _stage_dispatch(state):
                 from src.domains.runtime.event_store import append_skipped_event
                 append_skipped_event(state.repo_key, state.event_type, "skill_config_error", str(e)[:200], issue_id=state._pre_issue_id)
                 return _PIPELINE_STOP, state
-    # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     state.payload = state.evt.get("payload", {})
     if state.event_type == "pull_request_merged" and isinstance(state.payload, dict):
-        # Issue #7171：合入完成事件携带 landed_sha（实际落树/合并 sha）与合入时刻
-        # head 的对账结果。sha 天然不同的是 squash/merge 提交，事件侧显式标
-        # unverified 并把两个 sha 都留下，绝不静默当作一致；树级核对在合入网关路径。
         try:
             from src.kernel.landed_sha import event_landed_fields
             from src.kernel.landed_sha_metrics import observe_landed_status
@@ -7533,13 +6763,8 @@ def _stage_dispatch(state):
         except Exception as _landed_e:  # noqa: BLE001 - 事件落库不因对账字段失败而中断
             log.warning(f"Issue #7171 landed_sha enrich failed: {_landed_e}")
     if state.event_type in PR_EVENT_TYPES:
-        # PR 类事件：仅用 resolve_pr_issue_id（title/分支/正文/PR 详情/关联端点唯一命中）。
-        # 不用 resolve_issue_id——GitCode MR payload 的 object_attributes.iid 是 PR 号，
-        # 会误当 issue_id（_is_pr_payload 只识别带 pull_request/issues 键的 payload）；
-        # Note Hook 的 iid 是评论 id（Issue #5468 A/B）。
         try:
             if state.event_type == "pull_request_merged":
-                # Issue #6880：合入归因只认显式关联，避免正文背景引用误归。
                 state._pr_issue = resolve_merged_issue_id(state.payload, state.repo_key, state._pre_pr_token)
             else:
                 state._pr_issue = resolve_pr_issue_id(state.payload, state._pre_pr_token, repo_key=state.repo_key)
@@ -7554,7 +6779,6 @@ def _stage_dispatch(state):
             state.issue_id = state.evt.get("issue_id", "")
     else:
         state.issue_id = resolve_issue_id(state.payload) or state.evt.get("issue_id", "")
-    # PR 订阅：用 PR 号 + scene_id 构造伪 issue_id 参与去重（区分不同场景）
     if not state.issue_id and state.evt.get("_pr_sub_scene_id"):
         state.pr_obj = state.payload.get("pull_request", {}) or state.payload.get("merge_request", {}) or {}
         state.obj_attrs = state.payload.get("object_attributes", {}) or {}
@@ -7569,7 +6793,7 @@ def _stage_dispatch(state):
     state.title = state.evt.get("title", "") or state.event_type
     log.info(f"Pipeline: issue_id={state.issue_id or '(none)'}, title={state.title}")
 
-    # 5.5 构建摘要描述（纯内存操作，放在锁外）
+# 5.5 构建摘要描述（纯内存操作，放在锁外）
     state.actor = state.evt.get("actor", "")
     state.branch = state.evt.get("branch", "")
     if state.event_type == "issue_opened":
@@ -7610,32 +6834,14 @@ def _stage_dispatch(state):
         state.summary = state.title or state.event_type
     log.info(f"Pipeline: summary={state.summary}")
 
-    # Issue #252: 实体类型区分（issue vs pull_request），编号相同时不混淆
     state._entity_type = "pull_request" if state.event_type in PR_EVENT_TYPES else ("issue" if state.event_type in ISSUE_EVENT_TYPES else "")
 
-    # 5.1+6 去重检查 + 写入事件（合并到同一个 db_lock 临界区，消除竞态窗口）
-    # 原因：GitHub 对同一 Issue 创建会发多个 webhook（opened/assigned/labeled 等），
-    # 如果 action 不细分会导致同一 issue 产生重复任务。
-    # Issue #5119：取消 a2a_event 的无条件豁免——a2a 与 issue_updated 共用
-    # event_active_guard，跨通道同阶段在跑时后到者被跳过（a2a 直派路径的抢占在
-    # append_guarded_a2a_event）。
     state._scene_id_for_event = state.evt.get("_pr_sub_scene_id", "") or state._issue_scene
     state._seq = 0
-    # issue_comment 豁免 webhook 去重（issue-comment-stage-owner-routing-design.md §3.3）：
-    # 评论是人操作、频率低，被「同 (issue,agent) 有 running 事件」的 dedup 挡掉会导致评论丢失；
-    # 改为始终新建事件 + 入队（agent_tasks），由 issue_agent_session 的串行执行自然排队，
-    # 待当前事件终态后再跑，不丢弃。bot 自评回声/系统回帖已在上游过滤，不会因豁免循环触发。
     return _stage_dispatch_2(state)
 
 def _stage_dispatch_2(state):
     if state.issue_id and state.agent_type and state.event_type not in _COMMENT_EVENT_TYPES:
-        # 方案 A/C（duplicate-issue-opened-event-fix-design.md）：
-        # - A：event_active_guard 唯一约束原子抢占（跨进程互斥，替代依赖进程内 db_lock 的
-        #   "同 (repo,issue,agent) 无 running 事件" SELECT）；
-        # - C：近 60s 同类事件（含已终态）也视为重复，处理 webhook 重发/终态后二次投递。
-        # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
-        # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
-        # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
         from src.domains.runtime.event_store import (
             append_skipped_event, _utc_now_str, payload_size_guard,
             _register_pr_review_dedupe_keys,
@@ -7643,7 +6849,7 @@ def _stage_dispatch_2(state):
         try:
             with db_lock:
                 state._dc = _rt_db.cursor()
-                # ① 原子抢占守卫（跨进程唯一约束；SQLite OR IGNORE / MySQL INSERT IGNORE）
+# ① 原子抢占守卫（跨进程唯一约束；SQLite OR IGNORE / MySQL INSERT IGNORE）
                 state._dc.execute(
                     "INSERT OR IGNORE INTO event_active_guard "
                     "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
@@ -7654,24 +6860,15 @@ def _stage_dispatch_2(state):
                     append_skipped_event(state.repo_key, state.event_type,
                                          f"dedup:active_{state.agent_type}_for_{state.issue_id}",
                                          issue_id=state.issue_id)
-                    # Issue #5119 P4：与 a2a 路径对齐返回持有者 seq（早到者可据此
-                    # 复用已有执行）；seq=0 表示已抢占但事件尚未绑定（极短在途窗口）。
                     state._dc.execute(
                         "SELECT seq FROM event_active_guard WHERE repo_key=? AND issue_id=? "
                         "AND agent_type=? LIMIT 1",
                         (state.repo_key, state.issue_id or "#0", state.agent_type))
                     state._guard_row = state._dc.fetchone()
                     state.result["existing_seq"] = int(state._guard_row[0] or 0) if state._guard_row else 0
-                    # Issue #5119 P4：seq=0 = 已抢占但事件尚未回填，与 webhook 门禁
-                    # 同口径标注 pending_claim，调用方不把 existing_seq=0 误判为无前序。
                     state.result["pending_claim"] = state.result["existing_seq"] <= 0
                     state.result["skipped"] = "duplicate_active_task"
                     return _PIPELINE_STOP, state
-                # ② 近窗去重：同 (repo,issue,agent) 且同 event_type 60s 内已存在（含已终态）→ 跳过
-                # 窗口下界必须与 created_at 同源：events.created_at 由写入侧用**本地时间**
-                # strftime 落库，而 _utc_now_str 返回 UTC —— UTC+8 下两者差 8 小时，字符串比较
-                # 恒成立，60s 窗口实际变成 8 小时，同 issue 的任何重复触发/重派都被判「最近」而
-                # 静默跳过（事件 #71/#74 重放全部 duplicate_recent_window 的根因）。
                 if state.event_type != "a2a_event":
                     from datetime import datetime as _dt_local, timedelta as _td_local
                     state._window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
@@ -7690,22 +6887,13 @@ def _stage_dispatch_2(state):
                             "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
                             (state.repo_key, state.issue_id or "#0", state.agent_type))
                         _rt_db.commit()
-                        # Spec AC3：去重命中必须返回已有事件 seq（查询已 SELECT 到 seq），
-                        # 早到者可据此复用已有执行，不再只回一个 skipped 字符串。
                         state.result["existing_seq"] = int(state._recent_row[0] or 0)
                         state.result["skipped"] = "duplicate_recent_window"
                         return _PIPELINE_STOP, state
-                # ⑧ 去重通过 → 直接 INSERT（不再调 append_event 函数，避免重复加锁开销）
-                # Issue #4339 R1：裸 INSERT 必须先过与 append_event 同一份字节守卫。
-                # issue_opened/issue_updated/pull_request_* 带 issue_id+agent_type 时正是
-                # 走这条路径，守卫若只挂在 event_store 上，超 MEDIUMTEXT 的 payload 仍会被
-                # MySQL 非严格 sql_mode 静默截断成半截 JSON。
                 state._payload_json = json.dumps(state.payload or {})
                 state._payload_bytes = len(state._payload_json.encode("utf-8"))
                 if not payload_size_guard(state._payload_bytes, state.event_type, state.repo_key,
                                           state.issue_id or "#0"):
-                    # fail-closed：不写截断行、释放本次抢占的守卫行（否则同 (issue,agent)
-                    # 的后续事件会被残留守卫永久挡掉），落 event_skipped 审计后直接返回。
                     state._dc.execute(
                         "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
                         "AND agent_type=? AND seq=0",
@@ -7735,18 +6923,13 @@ def _stage_dispatch_2(state):
                     tuple(_ev_vals)
                 )
                 state._seq = state._dc.lastrowid or 0
-                # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）
                 state._dc.execute("SELECT seq FROM events WHERE seq=?", (state._seq,))
                 if not state._dc.fetchone():
                     _rt_db.rollback()
                     log.warning(f"Pipeline: INSERT returned lastrowid={state._seq} but row not found (WAL conflict?), repo={state.repo_key}, type={state.event_type}")
                 else:
-                    # Issue #7083：主路由直插与 append_event 共用同一登记原语——PR 派发
-                    # 事件的去重键随事件行同事务入账本，否则闸门写入 payload 的键
-                    # 在等值查询里恒查不到（复用/条件窃取语义退化）。
                     _register_pr_review_dedupe_keys(state._dc, state.repo_key, state.payload, state._seq)
                     _rt_db.commit()
-                    # 守卫行回填当前事件 seq（终态释放时按 seq 精确删除）
                     state._dc.execute(
                         "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
                         (state._seq, state.repo_key, state.issue_id or "#0", state.agent_type))
@@ -7760,12 +6943,10 @@ def _stage_dispatch_2(state):
                         "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq IN (0,?)",
                         (state.repo_key, state.issue_id or "#0", state.agent_type, state._seq or 0))
                     _rt_db.commit()
-            except Exception:
-                pass
+            except Exception as _swallow_e:
+                log.warning(f"_stage_dispatch_2: swallowed exception: {_swallow_e}")
+                _record_swallowed("event_pipeline._stage_dispatch_2")
     else:
-        # 评论族或无 issue_id/agent_type：直接写入（评论族先做内容判重）。
-        # Issue #5119：a2a_event 带 issue/agent 时已在上方守卫分支参与原子抢占，
-        # 此分支不再承载 a2a（仅缺 issue/agent 的 a2a 才走直写）。
         from src.domains.runtime.event_store import append_event
         state._comment_cid = ""
         state._idem_key = ""
@@ -7791,12 +6972,6 @@ def _stage_dispatch_2(state):
         state._dedup_window = 0.0
         state._dedup_ts = 0.0
         if state.event_type in _COMMENT_EVENT_TYPES and state._comment_hash and state.issue_id and state.agent_type:
-            # Issue #3444：同 Issue + 同评论内容 + 邻近时间窗判重。外层
-            # session_manager.db_lock（进程级主库锁）序列化「判重查询 + 落库」，
-            # 消除同进程并发评论双落库（TOCTOU）；find_recent_duplicate_comment /
-            # append_comment_dedup_event 内部各自持有 runtime 域 db_pair 的域级
-            # RLock —— 与外层是不同锁对象（跨进程非原子为 Spec 已接受的残余风险），
-            # 仅用于保护域库访问，不参与本临界区互斥。
             try:
                 from src.domains.runtime.event_store import (
                     DUPLICATE_COMMENT_CONTENT_REASON,
@@ -7821,8 +6996,6 @@ def _stage_dispatch_2(state):
                 state._dedup_hit = find_recent_duplicate_comment(
                     state.repo_key, state.issue_id, state.event_type, state._comment_hash, state._dedup_window,
                     comment_id=state._comment_cid)
-                # 同评论 id 命中不算内容去重：交由 append_event 的 comment:<id>
-                # 唯一键走既有 duplicate_comment_delivery 语义（id 优先）。
                 state._same_id = bool(state._comment_cid) and (
                     state._dedup_hit.get("same_id") is True
                     or str(state._dedup_hit.get("comment_id") or "") == str(state._comment_cid))
@@ -7840,19 +7013,15 @@ def _stage_dispatch_2(state):
                             "ts": state._dedup_ts,
                         })
                     if state._seq > 0:
-                        # 留痕成功：短路返回（不建事件、不派发）
                         state.result["skipped"] = DUPLICATE_COMMENT_CONTENT_REASON
                         state.result["dedup_of_seq"] = state._dedup_hit.get("seq", 0)
                         log.info(f"Pipeline: comment content dedup skip — issue={state.issue_id}, "
                                  f"comment={state._comment_cid or '?'} matches seq={state._dedup_hit.get('seq')} "
                                  f"(source_comment={state._dedup_hit.get('comment_id') or '?'})")
                         return _PIPELINE_STOP, state
-                    # 留痕写入失败不可伪装成已去重：回退正常落库（宁可重复不可丢）
                     log.warning(
                         "Pipeline: dedup evidence insert failed, fallback to normal "
                         f"append (seq={state._seq}) — issue={state.issue_id}, comment={state._comment_cid or '?'}")
-                # 同 id 命中 / 无命中 / 留痕失败回退：正常落库（同 id 由
-                # append_event 幂等键处理）；仍在 db_lock 内，保持判重+落库原子性
                 state._seq = append_event(
                     repo_key=state.repo_key, event_type=state.event_type, title=state.title,
                     issue_id=state.issue_id or "#0", source=state.source, agent_type=state.agent_type,
@@ -7877,8 +7046,6 @@ def _stage_dispatch_2(state):
             )
         if state._seq < 0:
             from src.domains.runtime.event_store import append_skipped_event
-            # Issue #4088：同 comment_id 重投（幂等键命中）出参回显命中事件 seq，
-            # 调用方/Agent 侧可核对而不重复回执。
             state._hit_seq = -int(state._seq)
             append_skipped_event(state.repo_key, state.event_type, "duplicate_comment_delivery",
                                  detail=f"comment_id={state._comment_cid} idempotent_hit_seq={state._hit_seq}",
@@ -7888,10 +7055,6 @@ def _stage_dispatch_2(state):
             state.result["idempotent_hit_seq"] = state._hit_seq
             return _PIPELINE_STOP, state
     state.seq = state._seq
-    # Issue #4339 R2：seq==0 = 事件行不存在（payload 超限被拒 / 写失败），旧实现只对
-    # _seq<0 分流，seq==0 仍置 result.ok=True 并继续 pick_engine / 入队（event_seq=0），
-    # 形成「事件行不存在但任务照常入队」的孤儿任务，用户侧无感 —— 等于把静默丢失搬到
-    # 任务层。此处 fail-closed：不派发，落 event_skipped 审计并显式回 skipped。
     if not state.seq:
         from src.domains.runtime.event_store import append_skipped_event as _append_skipped
         from src.domains.runtime.event_store import payload_size_exceeded as _payload_size_exceeded
@@ -7910,11 +7073,11 @@ def _stage_dispatch_2(state):
                   f"repo={state.repo_key}, type={state.event_type}, agent={state.agent_type}, "
                   f"issue={state.issue_id or '#0'}, payload_bytes={state._payload_bytes}")
         return _PIPELINE_STOP, state
-    # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
+# WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     if state.seq and state.issue_id and state.agent_type and state.event_type != "a2a_event":
         try:
             db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
             pass
     log.info(f"Pipeline: event created, seq={state.seq}, repo_key={state.repo_key}, agent={state.agent_type}, issue_id={state.issue_id or '#0'}")
 
@@ -7924,8 +7087,6 @@ def _stage_dispatch_2(state):
                    "repo_key": from_repo_key(state.repo_key), "ok": True, "issue_id": state.issue_id,
                    "repository": state.evt["repository"]})
 
-    # issue_opened 无可用场景（开关开启兜底失效 / 仓库零场景）：事件已落库即直接置失败，
-    # 不创建任何任务，也不走智能推荐空转。该失败同样经 _fail_event 回写 issue.status。
     _scene_required_err = str((getattr(state, "evt", None) or {}).get("_scene_required_error") or "")
     if _scene_required_err:
         _scene_required_code = str((getattr(state, "evt", None) or {}).get("_scene_required_code") or "scene_required")
@@ -7935,16 +7096,9 @@ def _stage_dispatch_2(state):
                              "error": _scene_required_err})
         return _PIPELINE_STOP, state
 
-    # Issue #3201：接管守门放在分派入口，先于引擎可用性判定。
-    # 否则「引擎不可用 / 场景引擎全部离线 / 自动选机失败」等早退分支仍会建 failed task，
-    # 并把事件置 failed，违背「接管期间被拦事件一律 skipped_takeover、不建 task」的契约。
     if _skip_dispatch_for_takeover(state.repo_key, state.seq, state.issue_id, state.agent_type):
         state.result["skipped"] = "already_taken_over"
         return _PIPELINE_STOP, state
-    # Issue #5480：评论派发语义幂等闸门——以「repo_key + issue_number + 平台评论对象
-    # id + 目标 agent」为键（id 缺失回退正文 sha256），复用 a2a fingerprint 台账但用
-    # 独立命名空间 ``cmtdisp:``。命中即标 skipped + event_skipped 留痕并短路，不建任务段；
-    # 台账读取绑定事件状态，failed/cancelled/timeout 可立即重派、窗口过期可新一轮派发。
     if state.event_type in _COMMENT_EVENT_TYPES and state.seq > 0 and state.agent_type:
         try:
             import hashlib as _hashlib5480
@@ -7988,16 +7142,8 @@ def _stage_dispatch_2(state):
                 bind_comment_dispatch_fingerprint(state.repo_key, state._cfp_5480, state.seq,
                                                   status="running")
         except Exception as _g5480:
-            # 闸门接入点异常不阻断主派发链路（fail-open）
             log.warning(f"Pipeline: comment semantic dedup check failed (allow): {_g5480}")
 
-    # Issue #4088：派发层先查后派——(repo, agent, comment_id) 幂等守卫。
-    # 覆盖幂等键变体重放（#4085 同源不同键，cid 稳定的场景）：命中已有派发记录即
-    # 短路，事件标 skipped、不建任务段，出参回显 idempotent / 命中事件 seq；守卫
-    # 原子抢占，并发同键仅首派建段。失败路径（引擎不可用等）保留守卫——事件行已
-    # 建，唯一恢复通道是同 seq 重派（守卫同 seq 放行）。
-    # ⚠️ 必须放在接管守门之后：接管期间被拦的评论事件若先抢占了守卫，随后只被
-    # 标 skipped_takeover，残留守卫会让该评论在窗口内经重投/重派被判重复派发而丢失。
     return _stage_dispatch_3(state)
 
 def _stage_dispatch_3(state):
@@ -8014,8 +7160,6 @@ def _stage_dispatch_3(state):
                                                 event_seq=state.seq):
                 state._hit_4088 = find_comment_dispatch_guard_hit(state.repo_key, state.agent_type, state._comment_cid)
                 state._hit_seq_4088 = int(state._hit_4088.get("event_seq") or 0) if state._hit_4088 else 0
-                # 守卫命中但读不到命中事件 seq（守卫行已过期/读取异常）→ 回显 unknown，
-                # 不写误导性的 idempotent_hit_seq=0。
                 state._hit_unknown_4088 = state._hit_seq_4088 <= 0
                 state._hit_txt_4088 = "unknown" if state._hit_unknown_4088 else str(state._hit_seq_4088)
                 state._reason_4088 = (f"{COMMENT_DISPATCH_IDEMPOTENT_REASON}（comment_id="
@@ -8038,13 +7182,8 @@ def _stage_dispatch_3(state):
                     state.result["idempotent_hit_seq"] = state._hit_seq_4088
                 return _PIPELINE_STOP, state
         except Exception as _g4088:
-            # 守卫接入点异常不阻断主派发链路（fail-open）
             log.warning(f"Pipeline: comment dispatch guard check failed (allow): {_g4088}")
 
-    # Issue #6880：同 note 双事件派发幂等——同一条 PR note 可能以
-    # pull_request_updated（无 note id）与 note_hook_pr（带 note id）先后到达，
-    # 两次都会走到这里派发审查。按 (repo, pr, head_sha, note_id, agent) 折叠为一次；
-    # 携带不同 note id 的登记互不判重（同 head 的不同 note 由既有 prrev: 闸门决定）。
     if state.event_type in ("pull_request_updated", "note_hook_pr") and state.seq > 0 and state.agent_type:
         try:
             state._nd_pr, _ = _extract_pr_number(state.evt, state.payload, state.event_type)
@@ -8089,11 +7228,6 @@ def _stage_dispatch_3(state):
         except Exception as _nd_e:  # noqa: BLE001 - 闸门故障 fail-open
             log.warning(f"Pipeline: PR note dispatch dedupe check failed (allow): {_nd_e}")
 
-    # Issue #7179：a2a_event 派发幂等闸——同一 (repo, pr, head_sha) 的复审并发
-    # 到达多个副本时只允许一个派发会话真正建任务；无 head 锚点的事件回落事件
-    # seq 键（同一事件重派折叠，不误吞不同事件）。键在事件创建期已登记（PR+head）
-    # 时本次为「消费登记」，否则本次首派直接登记。force / 显式补发 / 幂等键重派 /
-    # 同 head 仅评论整改属于合法后续语义，不参与该闸。
     if state.event_type == "a2a_event" and state.seq > 0 and state.agent_type:
         try:
             from src.domains.runtime.a2a_event_dispatch_dedupe import (
@@ -8121,8 +7255,6 @@ def _stage_dispatch_3(state):
                 _ad_key = compute_dispatch_key_for_payload(
                     state.repo_key, _ad_payload, state.agent_type, event_seq=state.seq)
                 if _ad_key:
-                    # 无 head 事件（``a2aseq:`` 键）在创建期拿不到 state.seq，键只能在派发层
-                    # 算出：写回事件 state.payload，供报告发布侧按同一键归到单槽。
                     if not str(_ad_payload.get(DISPATCH_KEY_PAYLOAD_FIELD) or "").strip():
                         from src.domains.runtime.event_store import merge_event_payload
                         merge_event_payload(state.seq, {DISPATCH_KEY_PAYLOAD_FIELD: _ad_key})
@@ -8170,23 +7302,18 @@ def _stage_dispatch_3(state):
         except Exception as _ad_e:  # noqa: BLE001 - 闸门故障 fail-open
             log.warning(f"Pipeline: a2a event dispatch dedupe check failed (allow): {_ad_e}")
 
-    # 执行分派：从引擎集合选引擎（专属→全局→本机，engine-selection-design.md v2）；
-    # Phase 3 (#699)：所有路径统一入队（queue_remote/direct 均经 enqueue_task）。
     from src.domains.runtime.engine.engine_select import (
         pick_engine, engine_name, get_scene_pool_engine_ids, POOL_SOURCE_SCENE_MISSING,
         scene_binding_is_bound, scene_dispatch_failure_reason)
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
-    # Issue #1208：入队三分叉（selector / uid 池 / legacy id）——selector 非空走 selector
-    # 路径（fail-closed 零命中不入队 + 文案分流），否则回落既有池路径（行为零变化）
     state._gate_mode, state._gate_payload, state._gate_fail = _scene_pool_gate(
         state._issue_scene, state.agent_type, repo_key=state.repo_key, user_id=state._issue_scene_uid)
-    state._pool_source = ""     # Issue #3790：门禁上抛的来源（scene_missing 等），入队显式透传
+    state._pool_source = ""
     if state._gate_mode == "selector":
-        state._pool_engine_ids = state._gate_payload["pool_engine_ids"]      # 恒空串（selector 任务两池列均空）
+        state._pool_engine_ids = state._gate_payload["pool_engine_ids"]
         state._pool_selector = state._gate_payload["pool_selector"]
         state._pool_source = state._gate_payload.get("pool_engine_source", "")
     elif state._gate_fail:
-        # selector 零命中 fail-closed：不入队 + event failed（配置死/瞬时死文案分流）
         log.warning(f"Pipeline: scene={state._issue_scene} agent={state.agent_type} selector zero-hit, "
                     f"skip enqueue (Issue #1208): {state._gate_fail}")
         _create_failed_task(state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name,
@@ -8199,9 +7326,6 @@ def _stage_dispatch_3(state):
         state._pool_engine_ids = state._gate_payload["pool_engine_ids"]
         state._pool_selector = ""
         state._pool_source = state._gate_payload.get("pool_engine_source", "")
-    # Issue #3790：场景未在仓内 scene pool 登记 → 立即回填事件 payload，后续失败文案
-    # 也带原因码（运营可区分「场景未注册」与「引擎离线」）
-    # Issue #5978：门禁产出的显式集合标记（selector/无绑定恒 0）随入队透传
     state._pool_explicit = (state._gate_payload or {}).get("pool_explicit", 0) if state._gate_mode in ("selector", "pool") else 0
     state._scene_missing = state._pool_source == POOL_SOURCE_SCENE_MISSING
     if state._scene_missing:
@@ -8213,48 +7337,30 @@ def _stage_dispatch_3(state):
     except Exception as _pe:
         log.warning(f"Pipeline: pick_engine exception: {_pe}")
         state.engine_id = None
-    # Issue #5098：场景池为 None（绑定引擎全不可达）且仅有瞬时原因 → 用原始绑定
-    # id 回填池并取首 id 作引擎占位，避免 pick_engine=None 提前判死；永久错误
-    # （no_tag/scope_mismatch/engine_missing）保持下方 #259 立即失败语义。
     state.engine_id, state._pool_engine_ids = _resolve_transient_dispatch_retry_5098(
         state.engine_id, state._pool_engine_ids, state._issue_scene or "", state.agent_type, state.repo_key,
         state._issue_scene_uid, state._scene_missing)
     if state.engine_id is None:
         log.info(f"Pipeline: no available engine for repo={state.repo_key} agent={state.agent_type}, seq={state.seq}, skip")
-        # 创建 failed 状态的 task 快照（供重派复用参数，否则重派报"无关联任务"）
         _create_failed_task(state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name,
                             state.skill_path, state.skill_id, state.evt, state.issue_id, state.runtime_id or 0,
                             pool_engine_source=state._pool_source, scene_id=state._issue_scene or "",
                             pool_engine_ids=state._pool_engine_ids or "")
-        # Issue #3790：场景未登记必须先报「仓内不存在（scene_missing）」，不能笼统报
-        # 「无可用引擎」——否则运营只能看到「引擎离线」，丢失真实原因
         if state._scene_missing:
             _fail_event(state.seq, _scene_missing_failure_reason(state._issue_scene, state.agent_type, state.repo_key))
         elif state._issue_scene and scene_binding_is_bound(
                 state._issue_scene, state.agent_type, repo_key=state.repo_key, user_id=state._issue_scene_uid):
-            # Issue #5938：绑定场景失败必须给出阶段化原因（deregistered/tag_filtered/
-            # heartbeat/all_offline），不再笼统报 engine_unavailable。
             _fail_event(state.seq, scene_dispatch_failure_reason(
                 state._issue_scene, state.agent_type, repo_key=state.repo_key, user_id=state._issue_scene_uid))
         else:
             _fail_event(state.seq, _engine_unavailable_reason_5294())
         return _PIPELINE_STOP, state
-    # Plugin 模式 + engine_id=0：无主池任务（广播），多个引擎通过 claim_by_tag 竞争认领。
-    # 非 direct 模式均走广播（queue_remote + auto）；仅 direct 模式走本机 direct（自动选引擎）。
-    # 场景 engine_runtime_ids 限定广播范围（写入 pool_engine_ids 字段）。
-    # Issue #112 修复：所有模式都获取 pool_engine_ids，确保场景引擎绑定生效
-    # Issue #259：写入前已按健康过滤（get_scene_pool_engine_ids 内部）。
-    # Issue #1208：池解析已由上方 _scene_pool_gate 三分叉统一完成（selector 场景
-    # _pool_selector 承载圈池语义、_pool_engine_ids 恒空；pool 场景语义不变），不再重复解析。
     if state._pool_engine_ids is None:
-        # 方案A：场景绑定的引擎全部离线/失联 → 不入队，事件置 failed 并明确提示
         log.warning(f"Pipeline: scene={state._issue_scene} agent={state.agent_type} engines all offline, skip (Issue #259)")
         _create_failed_task(state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name,
                             state.skill_path, state.skill_id, state.evt, state.issue_id, state.runtime_id or 0,
                             pool_engine_source=state._pool_source, scene_id=state._issue_scene or "",
                             pool_engine_ids=state._pool_engine_ids or "")
-# Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
-        # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
         try:
             state._reason_offline = scene_dispatch_failure_reason(
                 state._issue_scene, state.agent_type, repo_key=state.repo_key, user_id=state._issue_scene_uid)
@@ -8264,13 +7370,9 @@ def _stage_dispatch_3(state):
         if not state._reason_offline:
             state._reason_offline = (f"场景绑定的引擎全部离线（scene={state._issue_scene}, "
                                f"agent={state.agent_type}），请检查引擎在线状态")
-        # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
-        # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
         if _no_remote_online_engine_5294():
             state._reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
                                 "本机直连引擎不参与派发，请配置 worker 引擎后重派")
-        # Issue #5208：逐引擎判定明细（心跳/健康分/阈值/失败率/命中规则）；
-        # 心跳正常而被健康分/失败率拒绝时不得报「全部离线」。阶段化文案已含明细时跳过。
         try:
             from src.domains.runtime.engine.dispatch_decision import (
                 scene_dispatch_failure_detail, format_dispatch_failure_reason)
@@ -8281,11 +7383,8 @@ def _stage_dispatch_3(state):
                 state._reason_offline = f"{state._reason_offline}；{state._fdd5208}"
         except Exception as _e5208:
             log.warning(f"Pipeline: dispatch detail build failed (Issue #5208): {_e5208}")
-        # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if state._scene_missing:
             state._reason_offline = _scene_missing_failure_reason(state._issue_scene, state.agent_type, state.repo_key)
-        # Issue #496：PR merged → sre 收尾链路（merge webhook 一次性投递，无二次触发机会）
-        # 保留 #259 即时终态语义的同时追加派发级自动重试（引擎恢复后自动重派）。
         if state.event_type == "pull_request_merged" and state.agent_type == "sre":
             state._retry_scheduled = False
             try:
@@ -8300,7 +7399,6 @@ def _stage_dispatch_3(state):
             except Exception as _e496:
                 log.warning(f"Pipeline: schedule #496 sre merge retry failed: {_e496}")
             if not state._retry_scheduled:
-                # Issue #544 L4：未安排上自动重试（参数不全/异常）→ 断链即时提示 Issue
                 try:
                     from src.domains.runtime.pr_merged_sre_retry import _notify_issue_broken_chain
                     _notify_issue_broken_chain(state.repo_key, state.issue_id or "", state._reason_offline)
@@ -8310,18 +7408,10 @@ def _stage_dispatch_3(state):
         return _PIPELINE_STOP, state
     if state.engine_id == 0 and is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
         state._be = state.backend or "opencode"
-        # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
         state._rec_no_claimant_5294 = False
-        # [族匹配修正 12-03] 原 SQL `name='opencode'` 只圈裸名（本机直装引擎），
-        # 云沙箱引擎名形如 `opencode:tpl:cred:provider`（冒号长名）全被排除——
-        # 白名单只含本机引擎，一旦它无对应角色标签（claim 不可达）任务即
-        # #1487 硬失败（实测 issue #35 t_9fda3e12134e）。改按引擎名前缀圈
-        # opencode 全族，长名云引擎与裸名本机引擎同池竞争。
         if state._is_scene_recommend:
             try:
                 import json as _json
-                # Issue #5294：本机直连行（credential_id=0）在开关开启后停止认领，
-                # 广播池必须同源排除——否则任务写进池子无人认领，永停 queued。
                 state._local_off_5294 = _local_engine_hidden_5294()
                 state._excl_local_5294 = _auto_pick_excl_local_sql_5294(state._local_off_5294)
                 with db_lock:
@@ -8334,7 +7424,6 @@ def _stage_dispatch_3(state):
                     state._pool_engine_ids = _json.dumps(state._oc_ids)
                     log.info(f"Pipeline (plugin broadcast): 智能推荐限定 opencode engines={state._oc_ids}")
                 elif state._local_off_5294 and _no_remote_online_engine_5294():
-                    # 无远端 opencode 且全站只剩本机在线行 → 「兜底放行」也是黑洞
                     state._rec_no_claimant_5294 = True
                     log.warning("Pipeline (plugin broadcast): 智能推荐无远端可认领引擎 "
                                 "(disable_recognize_local_engine=on), seq=%s", state.seq)
@@ -8353,9 +7442,6 @@ def _stage_dispatch_3(state):
             return _PIPELINE_STOP, state
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={state.agent_type} pool_engine_ids={state._pool_engine_ids} seq={state.seq}")
         if state._be and state.seq > 0 and (state.skill_name or state._is_scene_recommend):
-            # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；
-            # 智能推荐的 opencode 限定是系统自动选择 → 'auto'（全灭时同样诚实失败）
-            # Issue #3790：门禁上抛的来源优先（scene_missing 不得被改写为 scene）
             state._pes = state._pool_source or ("auto" if state._is_scene_recommend else "scene")
             _rec_6913 = _reconcile_scene_plugin_declarations(
                 state.seq, state._issue_scene, state.agent_type, state.repo_key, state.engine_id, state._pool_engine_ids,
@@ -8370,30 +7456,21 @@ def _stage_dispatch_3(state):
                                    pool_selector=state._pool_selector,
                                    pool_explicit=state._pool_explicit)
         return _PIPELINE_STOP, state
-    # backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
+# backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
     state._be = engine_name(state.engine_id) or state.backend
-    # 智能推荐模式 backend 被清空 → 兜底 opencode（auto-select 会覆盖为实际引擎名）
     if not state._be and state._is_scene_recommend:
         state._be = "opencode"
     if not state._be or state.seq <= 0:
         return _PIPELINE_STOP, state
-    # 智能推荐模式允许 skill_name 为空（纯 prompt，不用 skill 文件）
     if not state.skill_name and not state._is_scene_recommend:
         return _PIPELINE_STOP, state
-    # engine_id=0：plugin direct/auto 兜底 → 自动选一个本机在线引擎执行
     return _stage_dispatch_4(state)
 
 def _stage_dispatch_4(state):
     if not state.engine_id:
-        # Issue #5294：开关开启（不识别本机引擎）→ 自动选机一律排除本机直连行
-        # （credential_id=0）。执行侧 local_claimer 在开关开启时已停止认领，选中本机行
-        # 只会把任务留在 queued（无人认领的黑洞）；与读路径同源，选不到即走显式
-        # engine_unavailable 失败，不回退本机行、不静默改派。
         state._local_off_5294 = _local_engine_hidden_5294()
         state._excl_local_5294 = _auto_pick_excl_local_sql_5294(state._local_off_5294)
         state._no_engine_msg_5294 = _engine_unavailable_reason_5294(state._local_off_5294)
-        # Issue #253 改动4：有显式绑定时 direct 自动选机只允许在绑定集合内挑（宁失败不跑飞）。
-        # 原行为：全站 online/healthy 查询（opencode>codearts>其他），hermes 等池外引擎可被选中。
         state._pool_ids_253 = []
         if state._pool_engine_ids:
             try:
@@ -8402,7 +7479,6 @@ def _stage_dispatch_4(state):
             except Exception:
                 state._pool_ids_253 = []
         if state._pool_ids_253:
-            # 绑定集合内选在线健康引擎；全灭 → failed + 人话原因，不碰全站
             state._bind_names_253 = []
             try:
                 from src.domains.runtime.engine.engine_select import engine_name as _en253
@@ -8443,11 +7519,8 @@ def _stage_dispatch_4(state):
                                     "本机直连引擎不参与派发" if state._local_off_5294 else ""))
                 return _PIPELINE_STOP, state
         else:
-            # 无绑定（空 pool）→ 原全站自动选机行为不变
             log.info(f"Pipeline: engine_id=0, auto-selecting local engine for seq={state.seq}")
-            # 尝试取一个本机在线引擎（优先 opencode，其次 codearts，最后 hermes）
-            # org_id 隔离：从 managed_repos 推断仓库 org_id，非个人组织只选该组织引擎
-            from src.domains.mgmt.public import get_meta_value as _gmv  # 跨域走 owner public
+            from src.domains.mgmt.public import get_meta_value as _gmv
             try:
                 from src.kernel.session_manager import db as _db, db_lock as _dbl
                 from src.domains.mgmt.public import is_org_personal
@@ -8455,14 +7528,10 @@ def _stage_dispatch_4(state):
                 from src.domains.mgmt import public as _mgmt_public_org
                 with _dbl:
                     state._c = _rt_db.cursor()
-                    # 仓库 org_id 归 mgmt（managed_repos）：owner 侧一条语句，自有 DSN/单库同一份。
-                    # repo_key 是唯一键，原语句的 ORDER BY org_id DESC 不改变结果集。
                     state._mr_org = _mgmt_public_org.repo_org_id_any(state.repo_key)
                     state._mr = (state._mr_org,) if state._mr_org else None
                     state._mr_org_id = (state._mr[0] if state._mr and state._mr[0] else 0)
                     state._is_personal = is_org_personal(state._mr_org_id) if state._mr_org_id else True
-                    # Issue #6073 F3：org 隔离比较不再写 SQL 字面量 org_id=0/org_id=?，
-                    # 改 Python 侧 _org_key 同源归一（SQLite TEXT '' vs MySQL ''→0 分叉）。
                     state._c.execute(f"SELECT id, name, org_id FROM agent_runtimes WHERE status='online' AND healthy=1{state._excl_local_5294} ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END")
                     state._row = _select_online_engine_for_org(state._c.fetchall(), state._mr_org_id, state._is_personal)
                 log.info(f"Pipeline: engine query done, row={state._row}, seq={state.seq}")
@@ -8489,10 +7558,6 @@ def _stage_dispatch_4(state):
                 _fail_event(state.seq, state._no_engine_msg_5294)
                 return _PIPELINE_STOP, state
     try:
-        # Issue #372 §12.7: dispatch 段包 try/except，异常时 _fail_event 释放 guard
-        # Phase 3 (#699)：direct 即时执行已移除，remote/direct 统一
-        # 入队（status=queued）；本机引擎任务由 local_claimer 确定性认领（≤3s），
-        # 广播/远端任务由 worker 认领。智能推荐模式 skill_name 可为空（纯 prompt）。
         if state._be and state.seq > 0 and (state.skill_name or state._is_scene_recommend):
             _rec_6913 = _reconcile_scene_plugin_declarations(
                 state.seq, state._issue_scene, state.agent_type, state.repo_key, state.engine_id, state._pool_engine_ids,
@@ -8513,10 +7578,6 @@ def _stage_dispatch_4(state):
     return _PIPELINE_STOP, state
 
 
-# ====== VCS provider 分流辅助 ======
-
-
-# 段函数集合：源码级守卫按段扫描（run_pipeline 仅保留编排壳）。
 PIPELINE_STAGE_FUNCS = (_stage_normalize, _stage_admit, _stage_admit_2,
                         _stage_admit_3, _stage_route, _stage_guard,
                         _stage_dispatch, _stage_dispatch_2, _stage_dispatch_3,
@@ -8534,12 +7595,12 @@ def _get_repo_api_token(repo_key: str) -> str:
     """
     if _is_github_repo(repo_key):
         try:
-            from src.domains.mgmt.public import get_github_token  # 跨域走 owner public
+            from src.domains.mgmt.public import get_github_token
             return get_github_token(repo_key=repo_key) or ""
         except Exception:
             return ""
     try:
-        from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
+        from src.domains.mgmt.public import get_repo_token_with_refresh
         return get_repo_token_with_refresh(repo_key) or ""
     except Exception:
         return ""
@@ -8606,7 +7667,6 @@ def _fetch_issue_assignee(repo_key: str, issue_id: str) -> str:
         return ""
     _state, _d = _vcs_get_issue(repo_key, num)
     if _state == "unknown":
-        # FR-12.1: 无法核实（无 token / 网络异常）时记 warning，不静默
         log.warning(f"_fetch_issue_assignee: no resolvable token or VCS API error for "
                     f"{repo_key}#{num}, assignee resolution degraded")
         return ""
@@ -8634,20 +7694,6 @@ def _env_number(name: str, default, lo, hi, cast=float):
         return default
 
 
-# Issue #2925：pipeline 窗口内标题兜底的执行边界（默认 8 并发 / 4s 总 deadline /
-# 3.5s 单请求超时）。可配置是为了压测与线上限流时无需发版：并发越高越逼近 VCS
-# 限流阈值，deadline 保证冷请求上限，单请求超时保证线程最迟在 deadline 附近退出。
-#
-# 数值来源（架构闸 C-1 补齐）：
-#   · 并发 8 / 范围 1~16：`docs/issue-2925/spec.md` 验收项 2 与 `plan.md` §三层收敛
-#     明确要求「有限并发」；8 是「97 条在 4s 内跑完」的最小并发
-#     （97×0.22s/8 ≈ 2.7s），上限 16 给压测留一倍余量。
-#   · 总 deadline 4.0s / 范围 0.5~30：spec 验收项 2 要求冷请求 ≤5s，4s 留 1s 给
-#     响应组装；0.5 为避免误配成 0 秒让功能整体失效。
-#   · 单请求超时 3.5s：略小于总 deadline（须在 deadline 附近退出），
-#     issue 实测单次 issue 详情 0.44s，3.5s ≈ 8 倍余量。
-#   · 上界 30.0s（deadline / timeout）：与「单次 HTTP 请求不可超过 30s」同量级，
-#     超过即等同本请求不返回，无业务意义。
 def _title_fetch_concurrency() -> int:
     return _env_number("GRAPE_PIPELINE_TITLE_FETCH_CONCURRENCY", 8, 1, 16, int)
 
@@ -8664,9 +7710,9 @@ def _resolve_issue_read_token(repo_key: str) -> str:
     """Issue #2925：Issue 读路径 token 解析（口径与 `_vcs_get_issue` 完全一致），
     供批量兜底在单次请求内只解析一次，杜绝逐条 token 查询。"""
     if _is_github_repo(repo_key):
-        from src.domains.mgmt.public import get_github_token  # 跨域走 owner public
+        from src.domains.mgmt.public import get_github_token
         return get_github_token(repo_key=repo_key) or ""
-    from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
+    from src.domains.mgmt.public import get_repo_token_with_refresh
     return get_repo_token_with_refresh(repo_key) or ""
 
 
@@ -8721,11 +7767,8 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
     issue 锁 6h 不再重试。`submitted - attempted` 即被 deadline 取消、从未外呼的条数。
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-    # 总 deadline 从入口开始计时：token 解析 / 客户端构建也计入预算，避免刷新慢时
-    # 穿透调用方传入的共享剩余时间（多组累计仍应 ≤ 请求级预算）。
     _deadline = max(0.1, float(deadline_seconds or _title_fetch_deadline()))
     _expire_at = time.monotonic() + _deadline
-    # 只记录真正开始执行的任务：被 cancel_futures 取消的排队任务从未发请求。
     _started_ids: set = set()
     _submitted = 0
     if stats is not None:
@@ -8736,7 +7779,6 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
     for _iid in (issue_ids or []):
         _iid = str(_iid)
         _num = _issue_num_from(_iid)
-        # issue 表的 issue_number 是数值列，PR 伪 id（#pr_*）与非法标识不参与兜底
         if _num and _num.isdigit():
             _num_by_id[_iid] = _num
     if not _num_by_id:
@@ -8746,7 +7788,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
         log.warning(f"[pipeline] title backfill skipped: no VCS token for {repo_key} "
                     f"(candidates={len(_num_by_id)})")
         return {}
-    # token 刷新可能访问 DB/网络，必须在发起任何请求前扣减总预算。
+# token 刷新可能访问 DB/网络，必须在发起任何请求前扣减总预算。
     _remain = _expire_at - time.monotonic()
     if _remain <= 0:
         log.warning(f"[pipeline] title backfill skipped: deadline exhausted during "
@@ -8766,16 +7808,14 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
                     f"(candidates={len(_num_by_id)})")
         return {}
     _conc = max(1, int(max_workers or _title_fetch_concurrency()))
-    # 单请求超时不得超过剩余总预算。
+# 单请求超时不得超过剩余总预算。
     _timeout = max(0.1, min(float(timeout or _title_fetch_timeout()), _remain))
     _out: dict = {}
     try:
-        # 不用 with：退出时 shutdown(wait=True) 会等所有排队任务跑完，deadline 失去意义。
         _ex = ThreadPoolExecutor(max_workers=min(_conc, len(_num_by_id)),
                                  thread_name_prefix="pipeline-title")
         try:
             def _run_one(_iid, _num):
-                # wrapper 置位：只有线程真正开始执行，才算「尝试过上游请求」。
                 _started_ids.add(_iid)
                 return _vcs_get_issue(repo_key, _num, client, _timeout)
 
@@ -8929,8 +7969,6 @@ def _rollback_auto_advance_stage(seq: int) -> None:
         log.info(f"Pipeline: auto-advance rollback seq={seq} "
                  f"stage {to_stage}->{from_stage} issue={issue_id}")
     except Exception as e:
-        # Issue #4375：每小时 5 条被 WARNING 吞掉，巡检查不到断链；升 ERROR 并带
-        # `route/target_db/pid/host`（脱敏事实串，Issue #3909 同款），验收可分流根因。
         from src.kernel import db_registry
         log.error(
             f"Pipeline: auto-advance stage rollback failed seq={seq} "
@@ -8962,8 +8000,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         from datetime import datetime, timezone
         from src.domains.runtime.event_store import update_event_complete
         from src.domains.runtime.agents.failure_info import build_failure_info
-        # Issue #6586：带结构化 diag 的失败路径补齐目标节点/建议动作，空原因兜底可读文案；
-        # diag-less 旧调用方保持错误类推断与原 result 载荷不变，避免非 A2A 渠道载荷漂移。
         if not str(reason or "").strip():
             reason = "任务异常中断，未捕获到原始报错"
         diag = dict(diag or {})
@@ -8982,8 +8018,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         _result = reason
         if _code:
             _result = f"[{_code}] {reason}"
-        # Issue #6003：仅「已尝试补偿且仍失败」才渲染「自动补偿已用尽」；
-        # 未尝试补偿的路径（blocked/unknown/入口异常）保留人工重派标记但不谎称耗尽。
         _manual_redispatch = bool((diag or {}).get("manual_redispatch_required"))
         _comp_attempted = bool((diag or {}).get("compensation_attempted"))
         _comp_exhausted = bool((diag or {}).get("compensation_exhausted"))
@@ -9011,30 +8045,22 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             "dispatch": "DispatchError",
             "exception": "DispatchException",
         }.get(_phase, "DispatchError")
-        # Issue #4887：diag 可携带归因字段（模块名/端口名/堆栈首帧），失败详情直接可查。
         _fi = build_failure_info(
             error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
             module=str((diag or {}).get("module") or ""),
             port=str((diag or {}).get("port") or ""),
             first_frame=str((diag or {}).get("first_frame") or ""),
-            # Issue #6586：可重试性与建议动作随结构化失败原因落库，前端/巡检可直接分流。
             retryable=diag.get("retryable"),
             suggested_action=str(diag.get("suggested_action") or ""),
-            # Issue #6048：机器可读失败码落 failure_info.error_code，前端/巡检可直接分流
-            # CREATE_TASK_FAILED / NO_TASK_ROW，不再只能靠 error_type=DispatchError 猜。
             error_code=_code,
             manual_redispatch_required=_manual_redispatch,
             compensation_attempted=_comp_attempted,
             compensation_exhausted=_comp_exhausted,
             suggested_command=_suggested_command,
             failure_category=str((diag or {}).get("root_cause") or ""))
-        # Issue #6586：diag 未显式给可重试性时沿用 build_failure_info 的按错误类/消息
-        # 推断结果回填，供 payload._fail_diag 与 failure_info 单一口径暴露，不盲目标可重试。
         if _has_diag and diag.get("retryable") is None and "retryable" in _fi:
             diag["retryable"] = _fi["retryable"]
         _now = datetime.now(timezone.utc).isoformat()
-        # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
-        # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。
         _write_err = None
         for _attempt in range(3):
             try:
@@ -9049,11 +8075,9 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                     try:
                         import time as _time
                         _time.sleep(0.05 * (_attempt + 1))
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
                         pass
         if _write_err is not None:
-            # R1（复审）：低层 write 可能真实抛错（raise_on_error=True），此处读库也必须
-            # 用 runtime 域连接 + 同一把域锁，避免 own-DSN 拓扑下锁与连接不同源。
             from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
             _repo_key = ""
             try:
@@ -9062,7 +8086,7 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                     _rc.execute("SELECT repo_key FROM events WHERE seq=?", (seq,))
                     _rr = _rc.fetchone()
                     _repo_key = (_rr[0] or "") if _rr else ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                 pass
             _obs = _create_task_metrics.observe_failure(
                 "fail_event_write_failed", _repo_key)
@@ -9070,7 +8094,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                       f"threshold={_obs['threshold']} reason=fail_event_write_failed "
                       f"repo={_repo_key or '-'} seq={seq} "
                       f"detail={_create_task_metrics.redact_summary(_write_err, limit=300)}")
-            # 补偿：绕过终态收尾胶水直写最小可读终态，保证事件不悬停 running。
             try:
                 with _es_lock:
                     _cc = _es_db.cursor()
@@ -9084,7 +8107,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                                   f"after write retries exhausted")
             except Exception as _ce:
                 log.error(f"Pipeline: _fail_event compensation failed seq={seq}: {_ce}")
-        # Issue #476：诊断上下文写入 events.payload._fail_diag（幂等：已存在不覆盖）
         if diag:
             try:
                 from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
@@ -9107,7 +8129,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                             _es_db.commit()
             except Exception as _de:
                 log.warning(f"Pipeline: _fail_event diag write failed seq={seq}: {_de}")
-        # 同步更新 agent_tasks 表（如果有关联的 task）
         from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
         with _es_lock:
             c = _es_db.cursor()
@@ -9122,8 +8143,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             _es_db.commit()
             if c.rowcount > 0:
                 log.info(f"Pipeline: synced agent_tasks event_seq={seq} -> failed")
-        # Issue #4238：失败终态回写需求——无其它在跑节点时 issue.status -> failed。
-        # 与 event_store 共用同一胶水（mark_issue_failed_after_event），避免重复实现与口径漂移。
         try:
             from src.domains.runtime.event_store import (
                 db as _es_db, db_lock as _es_lock, mark_issue_failed_after_event,
@@ -9135,8 +8154,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             if _fr:
                 mark_issue_failed_after_event(
                     _fr[0] or "", _fr[1] or "", int(seq), (_fr[2] or "") if _fr else "")
-                # Issue #5206：skill_mismatch 守卫拦截后统一失败收敛
-                # （失败评论含缺失文件清单 + 状态收敛 awaiting_input/failed + seq 留痕）。
                 from src.domains.runtime.engine.skill_mismatch_converge import (
                     converge_skill_mismatch_failure, is_skill_mismatch_reason)
                 if is_skill_mismatch_reason(_result, diag):
@@ -9146,21 +8163,14 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                         agent_type=str((diag or {}).get("agent_type") or ""))
         except Exception as _ife:
             log.warning(f"Pipeline: _fail_event issue writeback failed seq={seq}: {_ife}")
-        # Issue #2118 复审：自动推进事件失败时回滚被提前推进的 stage（幂等）。
         _rollback_auto_advance_stage(seq)
         log.info(f"Pipeline: event {seq} -> failed ({_result[:80]})")
     except Exception as e:
         log.error(f"Pipeline: _fail_event failed for seq={seq}: {e}")
 
 
-# `_A2A_DRAIN_LOCK` 是**短锁**（仅覆盖取数阶段）：投递在锁外执行，锁不再覆盖派发，
-# 因此不能再靠「重入拿不到锁」短路「终态钩子 → drain → 派发失败 _fail_event → 再次
-# 终态 → 钩子」的递归链。改由线程级重入标记 `_drain_reentry` 在这条同线程递归链上
-# 短路（见 `_in_a2a_drain`）；跨线程并发 drain/reconcile 不受影响，同 seq 只派发一次
-# 仍由抢占 UPDATE（rowcount==1）保证。
 _A2A_DRAIN_LOCK = threading.Lock()
 _drain_reentry = threading.local()
-# 仍视为「前序未结束」的状态：排队事件只在这些前序终态后才应派发。
 _A2A_PRIOR_ACTIVE = ("running", "dispatched", "queued")
 
 
@@ -9227,10 +8237,6 @@ def _delayed_recheck_should_skip(repo_key: str, issue_id: str, agent_type: str,
     """延迟重排事件到点后仍要复核：人工已改 stage 或 Issue 已收敛则不再补派。"""
     if not isinstance(payload, dict) or not payload.get("aggregate_recheck"):
         return False
-    # Issue #2266：组织聚合复核事件是跨节点收口（org_aggregate），组织 Issue 的
-    # stage 是 intake/owner（issue），不是 qa；按 stage != agent_type 判定会把它
-    # 永久跳过 → 复核事件一直 queued，组织流水线看起来「卡住」。
-    # 仅对普通 Issue 的延迟重排做 stage 漂移保护，组织聚合复核不参与该判定。
     if payload.get("org_id") and payload.get("dispatch_id"):
         return False
     try:
@@ -9240,15 +8246,17 @@ def _delayed_recheck_should_skip(repo_key: str, issue_id: str, agent_type: str,
             log.info(f"a2a queue reconcile: delayed recheck skip issue={issue_id} "
                      f"(stage='{cur}' != '{agent_type}')")
             return True
-    except Exception:
-        pass
+    except Exception as _swallow_e:
+        log.warning(f"_delayed_recheck_should_skip: swallowed exception: {_swallow_e}")
+        _record_swallowed("event_pipeline._delayed_recheck_should_skip")
     try:
         from src.api.patrol import issue_terminal
         if issue_terminal(repo_key, issue_id or ""):
             log.info(f"a2a queue reconcile: delayed recheck skip issue={issue_id} (terminal)")
             return True
-    except Exception:
-        pass
+    except Exception as _swallow_e:
+        log.warning(f"_delayed_recheck_should_skip: swallowed exception: {_swallow_e}")
+        _record_swallowed("event_pipeline._delayed_recheck_should_skip")
     return False
 
 
@@ -9285,7 +8293,6 @@ def _requeue_or_degrade_aggregate_recheck(qseq: int, repo_key: str, agent_type: 
             _fail_event(qseq, f"组织聚合重排失败（requeue 失败）：{str(reason)[:150]}",
                         diag={"code": code, "phase": "aggregate_requeue"})
         return
-    # 重试耗尽 → 转人工审核并留痕，保证有可查询终态
     try:
         from src.api.session_store import set_issue_stage
         if repo_key and issue_id:
@@ -9341,7 +8348,6 @@ def _retry_engine_unreachable_queue(qseq: int, payload: dict, qinfo: dict,
     from src.domains.runtime.event_store import mark_a2a_queue_retry
     _updated = mark_a2a_queue_retry(qseq, reason=reason)
     if not _updated:
-        # 已非 running（并发终态/被其它路径处置）→ 不再改动。
         return
     if _updated.get("expired"):
         _expire_engine_unreachable_queue(qseq, payload, _updated, reason)
@@ -9427,8 +8433,6 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     try:
         with db_lock:
             c = _rt_db.cursor()
-            # Issue #5119：补派前与直派共用同阶段守卫，避免在 issue_updated 在跑时
-            # 由 drain 再起第二个 runtime；抢不到保持 queued，等下一轮巡检补派。
             _guard_ok, _holder_seq = _rt_claim_stage_guard(
                 c, repo_key, issue_id, agent_type, allow_seq=qseq)
             _rt_db.commit()
@@ -9451,7 +8455,6 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                     "AND agent_type=? AND seq=0",
                     (qseq, repo_key, issue_id or "#0", agent_type))
             else:
-                # 未抢到事件（已被其它路径派发/终态）：释放本次可能新占的守卫占位。
                 c.execute(
                     "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
                     "AND agent_type=? AND seq=0",
@@ -9479,9 +8482,6 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     evt = dispatch_info.get("evt") or {}
     if not isinstance(evt, dict):
         evt = {}
-    # Issue #2816 复审（Spec）：队列行 payload 里的载体提示（pr_number/carrier_pr）
-    # 必须在 evt.payload 缺失时透传给派发入口，否则派发阶段会丢掉显式载体优先级、
-    # 回退到 Issue 文本派生的旧载体。
     if isinstance(payload, dict):
         _evt_payload = evt.get("payload")
         _evt_payload = dict(_evt_payload) if isinstance(_evt_payload, dict) else {}
@@ -9490,17 +8490,12 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             if not _evt_payload.get(_hint_key) and payload.get(_hint_key):
                 _evt_payload[_hint_key] = payload.get(_hint_key)
                 _merged = True
-        # Issue #6675：drain 侧 QA 复审去重需要轮次/指纹维度——队列行顶层字段
-        # （显式 idempotency_key / dispatch_fingerprint）透传进派发 evt payload。
         for _hint_key in ("idempotency_key", "dispatch_fingerprint", "fingerprint"):
             if not _evt_payload.get(_hint_key) and payload.get(_hint_key):
                 _evt_payload[_hint_key] = payload.get(_hint_key)
                 _merged = True
         if _merged:
             evt = dict(evt, payload=_evt_payload)
-    # Issue #7255：claim 完成、派发之前的 head 锚点二次校验。排队期间 head 前移时，
-    # 已刷新锚点（继续按新 head 派发）或判为已被其它事件覆盖（终止本任务，不留旧 head
-    # 重复审查）。superseded 是终止而非派发，返回 False 不计入 dispatched。
     _anchor_eval = _revalidate_queued_pr_review_anchor(repo_key, qseq, agent_type,
                                                        evt, qinfo)
     if _anchor_eval.get("status") == "superseded":
@@ -9527,10 +8522,6 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
         return False
     try:
         from src.domains.runtime.a2a_dispatch import run_a2a_dispatch, A2ADispatchTimeout
-        # Issue #6407：限流排队行补派必须重新过准入窗口，否则一轮 drain 会把所有
-        # 到期行整批放行、绕过窗口上限，重演下游集中取消；未被准入者由
-        # run_a2a_dispatch 原地回 queued 延后（见下）。引擎不可达等其它排队已由
-        # 其自身退避节流，维持不占窗口。
         _admit_dispatch = _is_rate_limited_queue(payload, qinfo)
         result = run_a2a_dispatch(
             repo_key, qseq, agent_type or "", evt,
@@ -9542,21 +8533,14 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             issue_number=_issue_number,
             repository=payload.get("repository") or "",
             ref_seq=int(payload.get("ref_seq") or 0),
-            # Issue #4360：排队 drain 不加 hold 窗口（事件已被抢占为 running，
-            # hold 会留下无人补派的占位）；接管窗口只走显式 /api/a2a 请求。
             allow_queue=False,
-            # Issue #6586：排队行由本 drain 负责续投/退避/TTL，不在派发入口二次排队。
             from_queue_drain=True,
             admit=_admit_dispatch,
         )
         if isinstance(result, dict) and result.get("status") == "queued":
-            # Issue #6407：准入窗口仍满 → run_a2a_dispatch 已把事件原地回 queued
-            # 并写新延后时点，本行留到下轮巡检，不计入已派发。
             log.info(f"a2a queue drain: queue_seq={qseq} rate limited, re-queued")
             return False
         if isinstance(result, dict) and result.get("status") == "skipped":
-            # Issue #2816 复审：派发入口终态短路命中的排队事件不是失败，也不是
-            # 「已派发」——事件已由 run_a2a_dispatch 落 cancelled 并写 event_skipped。
             log.info(f"a2a queue drain: queue_seq={qseq} skipped "
                      f"({result.get('skipped') or 'guard skip'})")
             return True
@@ -9569,13 +8553,10 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                     "a2a_queue_dispatch_failed")
                 return False
             if _is_engine_unreachable_queue(payload, qinfo):
-                # Issue #5418：目标引擎仍未恢复 → 回 queued 等下一轮巡检，TTL 内持续重试。
                 _retry_engine_unreachable_queue(
                     qseq, payload, qinfo,
                     str(_reason or "dispatch returned no task"))
                 return False
-            # Issue #6407：下游取消不是执行失败 → 收敛 cancelled + retryable，
-            # 与 listener 路径同口径，避免已排队事件补派遇取消时误落 failed。
             if is_dispatch_cancelled(_reason):
                 record_dispatch_cancelled(
                     qseq, f"A2A 排队补派被下游取消（queue_seq={qseq}）："
@@ -9588,15 +8569,12 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                               "phase": "queue_drain", "ref_seq": prior_seq})
             return False
         if _is_engine_unreachable_queue(payload, qinfo):
-            # Issue #5418：成功补派 → 记录 queued → delivered 状态流转（事件随后由任务终态收口）。
             from src.domains.runtime.event_store import mark_a2a_queue_delivered
             mark_a2a_queue_delivered(qseq)
         log.info(f"a2a queue drain: dispatched queue_seq={qseq} "
                  f"agent={agent_type} prior_seq={prior_seq}")
         return True
     except A2ADispatchTimeout as _dto:
-        # Issue #5434：派发超时 = 未确认派发（可能卡在 db_lock 上）→ 回滚 queued 退避补派，
-        # 不判死；已认领的 running 行不能留成无人派发空洞。
         _requeue_queued_event(qseq, f"A2A 排队派发超时: {str(_dto)[:150]}")
         return False
     except Exception as _de:
@@ -9619,8 +8597,9 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                               f"{str(_de)[:150]}",
                         diag={"code": "a2a_queue_dispatch_exception",
                               "phase": "queue_drain", "ref_seq": prior_seq})
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_claim_and_dispatch_queued: swallowed exception: {_swallow_e}")
+            _record_swallowed("event_pipeline._claim_and_dispatch_queued")
         return False
 
 
@@ -9678,7 +8657,6 @@ def _active_prior_seqs(seqs) -> set:
             rows = c.fetchall() or []
     except Exception as _e:
         log.warning(f"a2a queue drain: prior status query failed seqs={_seqs}: {_e}")
-        # 查询失败按「仍活跃」保守处理，避免误补派
         return set(_seqs)
     _active = set()
     for _s, _st in rows:
@@ -9762,8 +8740,6 @@ def drain_queued_a2a(prior_seq: int) -> list:
         if _prior_issue:
             _clauses.append("issue_id=?")
             _params.append(_prior_issue)
-        # Issue #1948 / #1973：不再按 agent 收窄——下游 qa 打回上游 coding 的排队事件
-        # agent 与前序不同，加 agent 过滤会让补派永远扫不到（arch 移植残留，已删）。
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
@@ -9771,16 +8747,12 @@ def drain_queued_a2a(prior_seq: int) -> list:
                 + " AND ".join(_clauses) + " ORDER BY seq ASC", tuple(_params))
             rows = c.fetchall() or []
     except Exception as _e:
-        # 契约：查询失败 → 返回空列表，不把 DB 异常冒泡进终态写入主流程。
+# 契约：查询失败 → 返回空列表，不把 DB 异常冒泡进终态写入主流程。
         log.warning(f"a2a queue drain: query failed prior_seq={prior_seq}: {_e}")
         return []
     finally:
-        # 取数后立即放锁：`_claim_and_dispatch_queued` 内的远端投递是慢操作，
-        # 不得持有 drain 锁（否则一条慢投递让后续 drain/reconcile 全部跳过或排队）。
         _A2A_DRAIN_LOCK.release()
     dispatched = []
-    # 派发阶段标记线程级重入：本线程内 _fail_event 触发的二次终态钩子再次 drain 时
-    # `_in_a2a_drain` 直接返回 []，避免逐层递归重查。
     _prev_reentry = getattr(_drain_reentry, "active", False)
     _drain_reentry.active = True
     try:
@@ -9791,14 +8763,9 @@ def drain_queued_a2a(prior_seq: int) -> list:
             qseq, repo_key, agent_type, issue_id, payload, qinfo, _linked_seqs = parsed
             if int(prior_seq) not in _linked_seqs:
                 continue
-            # 同 Issue 可能有多个阻塞前序：仅当其余前序也全部终态时才补派，
-            # 否则会在更早/其它下游仍 running 时提前派发（#1973 复审 a/b）。
             _others = [s for s in _linked_seqs if s != int(prior_seq)]
             if _active_prior_seqs(_others):
                 continue
-            # 放锁后到抢占前，同一 seq 可能被另一入口抢占：由原子的
-            # `... WHERE seq=? AND status='queued'` 抢占 UPDATE（rowcount==1）兜底，
-            # rowcount=0 即跳过，保证同 seq 只派发一次。
             if _claim_and_dispatch_queued(qseq, repo_key, agent_type, issue_id,
                                           payload, qinfo, prior_seq):
                 dispatched.append(qseq)
@@ -9846,8 +8813,6 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         log.warning(f"a2a queue reconcile: query failed repo={repo_key or '*'}: {_e}")
         return []
     finally:
-        # 取数后立即放锁：候选判定与 `_claim_and_dispatch_queued` 的远端投递都是慢操作，
-        # 放锁后并发 reconcile/drain 由抢占 UPDATE（rowcount==1）保证同 seq 只派发一次。
         _A2A_DRAIN_LOCK.release()
     _prev_reentry = getattr(_drain_reentry, "active", False)
     try:
@@ -9860,9 +8825,6 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         dispatched = []
         for qseq, _repo, agent_type, issue_id, payload, qinfo, _linked_seqs in parsed_rows:
             if not _linked_seqs:
-                # Issue #5418：引擎不可达入队的行没有阻塞前序，TTL 内按退避时点持续续投。
-                # 无阻塞前序的续投队列：限流（#6407，按窗口逐批放行）与引擎不可达
-                # （#5418，按退避重投）均为「TTL 内到点续投」，共用一个分支。
                 if _is_rate_limited_queue(payload, qinfo) or \
                         _is_engine_unreachable_queue(payload, qinfo):
                     from src.domains.runtime.event_store import (
@@ -9876,9 +8838,6 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
                                                   payload, qinfo, 0):
                         dispatched.append(qseq)
                     continue
-                # 无关联前序（历史/异常行）：无法判定，交由人工排障，不盲目派发。
-                # Issue #2118 复审例外：组织聚合「延迟重排」事件到点后由巡检补派——
-                # 持久化事件是重试真源，不依赖进程内定时器。
                 if _delayed_recheck_due(payload):
                     if _delayed_recheck_should_skip(_repo, issue_id, agent_type, payload):
                         continue
@@ -9901,11 +8860,6 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         return []
     finally:
         _drain_reentry.active = _prev_reentry
-
-
-# _pool_only_local_direct（方案B/方案A self-run 兜底）已随 self-run 块一并移除
-# （local-claimer 设计第二个 PR）。本机 direct 引擎的发现逻辑由
-# src/domains/runtime/engine/local_claimer.py 的 _local_direct_engine_ids 承接。
 
 
 def _scene_pool_gate(scene_id: str, agent_type: str, repo_key: str = "",
@@ -9945,13 +8899,8 @@ def _scene_pool_gate(scene_id: str, agent_type: str, repo_key: str = "",
                  "pool_engine_source": "", "pool_explicit": 0},
                 None)
     _src: dict = {}
-    # Issue #3790 审查 R1：`issue_creator` 与既有直调口径一致（user_id=0 时按创建人
-    # 反查场景 user scope），使门禁取代各入口的重复池解析后语义逐字不变。
     pool = get_scene_pool_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=user_id,
                                      issue_creator=issue_creator or "", source_out=_src)
-    # Issue #5978：门禁是场景池语义的唯一解析口——非空池只可能来自场景 node 显式绑定，
-    # 在此打上显式集合标记，调用方随 pool_engine_ids 一并透传入队（不能靠「非空即显式」
-    # 在认领侧猜：标签广播同样可能非空）。
     return "pool", {"pool_engine_ids": pool,
                     "pool_engine_source": _src.get("pool_engine_source", ""),
                     "pool_explicit": 1 if (isinstance(pool, str) and pool.strip()) else 0}, None
@@ -10122,7 +9071,6 @@ def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
             TARGET_UNKNOWN, extract_review_signals, route_qa_review_skill,
         )
         signals = extract_review_signals(evt)
-        # A2A / 重派等路径事件 payload 不含 diff 清单：补取一次再判，避免恒 unknown。
         if signals.get("platform_skill") is None and not signals.get("changed_files"):
             if _ensure_qa_review_diff_files(evt, repo_key):
                 signals = extract_review_signals(evt)
@@ -10142,8 +9090,6 @@ def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
             _payload = evt.get("payload")
             if isinstance(_payload, dict):
                 _payload["qa_skill_route"] = _route_record
-        # 审计落库只在有实质判定（显式 target / 已改绑）时写，避免 unknown 热路径
-        # 每轮多一次 DB 写（Issue #6104 复审：审计留痕写放大）。
         if seq and (decision.get("routed")
                     or (decision.get("target") or "") != TARGET_UNKNOWN):
             try:
@@ -10198,8 +9144,6 @@ def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
     try:
         from src.domains.runtime.engine.plugin_state import (
             parse_runtime_ids, reconcile_declared_plugins)
-        # parse_runtime_ids 自身接受 JSON 串/列表且丢弃脏条目，不抛异常；
-        # 非法的 engine_id 解析为空后回落 pool_engine_ids，不静默丢掉池目标。
         if engine_id:
             ids = parse_runtime_ids([engine_id])
         if not ids and pool_engine_ids:
@@ -10248,9 +9192,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
     可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
     """
-    # Issue #5999：Soul 解析与归一（集中入口，PR 订阅 soul-only 的伪键也在此还原为正文）。
-    # - PR 订阅匹配用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除；
-    # - 到入队侧必须还原成正文并清空 skill_name（skill 为空即 soul-only，不把 agent_type 当技能）。
     _soul_text = str(evt.get("_soul") or "").strip()
     _soul_name = str(evt.get("_soul_name") or "").strip()
     if skill_name and str(skill_name).startswith("soul:"):
@@ -10269,38 +9210,22 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         evt["_soul"] = _soul_text
         evt["_soul_name"] = _soul_name
         if skill_name:
-            # Issue #5999：历史脏数据/手工 API 同时给了 skill 与 soul → skill 为主路径，
-            # soul 作为追加段；记一条警告，不阻断派发。
             log.warning(f"scene_node_dual_binding agent={agent_type} scene={_soul_scene} "
                         f"skill={skill_name}: skill is primary, soul appended")
 
-    # 智能推荐任务：交棒由平台在任务结束后补建 a2a_event（_redispatch_vod_after_recommend），
-    # agent 本身没有交接动作。把标记回填到派发事件 payload，handoff guard 据此跳过交接义务，
-    # 避免「流结束瞬间事件还没落库」造成的必然误报（课题：智能推荐任务误报未交接）。
     if is_scene_recommend:
         _mark_scene_recommend_event(seq)
-    # Issue #6233：A2A context 点名 / 随单显式指定技能是操作者显式指令，优先于
-    # #6104 按被审对象类型自动分流（否则点名检查器技能会被自动改绑覆盖）。
     _explicit_skill_origin = str((evt or {}).get("_skill_origin") or "").strip()
     if not _explicit_skill_origin:
         _evt_pl_6233 = (evt or {}).get("payload")
         if isinstance(_evt_pl_6233, dict):
             _explicit_skill_origin = str(_evt_pl_6233.get("skill_origin") or "").strip()
     if _explicit_skill_origin not in ("context_named", "explicit"):
-        # Issue #6104：QA 复审技能按被审对象类型分流（所有入队路径唯一生效点）。
         skill_name, skill_id, skill_path = _apply_qa_review_skill_routing(
             repo_key, seq, agent_type, skill_name, skill_id, skill_path, evt)
-    # Issue #657/#1758：派发前统一 scope 门禁（单一判官）。
-    # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
-    # 在此兜底校验；arch 移植版只搬了 _evaluate_skill_scope/_fail_skill_resolve_event
-    # 两个 helper，没有接调用点 → user 档技能会被当成"显式授权"放行（979 用例）。
-    # Issue #6499：scope 门禁按配置降级放行后，必须把「允许 user 档」结论贯穿后续
-    # 物化校验与入队（否则按名 user 技能 skill_id=0 仍被 allow_user=False 判死）。
     _scope_degraded_allow_user = False
     if skill_name:
         try:
-            # Issue #3788：门禁场景从「只看 evt」改成三态解析（evt → Issue 真实绑定
-            # → 仓库默认场景），确认无场景时显式传 scene_scope=None 放行。
             _gate_scene, _gate_scope = _gate_scene_context(
                 repo_key, evt, issue_id or "")
             _ev_gate = _evaluate_skill_scope(
@@ -10308,14 +9233,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 node_tag=agent_type or "", scene_id=_gate_scene or "",
                 scene_scope=_gate_scope, operator_id=user_id or "")
             if _ev_gate.get("source") == "no_scene":
-                # 决策可观测（事件中心/日志可按 decision=no_scene 与 skill_resolve_failed 区分）
                 log.info(
                     f"Pipeline: skill scope gate decision=no_scene, "
                     f"skill={skill_name} actual_scope="
                     f"{_ev_gate.get('actual_scope') or '-'} scene_id='' "
                     f"agent={agent_type or '-'} seq={seq} (Issue #3788)")
             if not _ev_gate["ok"]:
-                # Issue #6499：scope 不匹配可按配置降级为一次性告警放行（默认 deny 仍阻断）。
                 from src.api.scene_skill_scope import should_degrade_skill_scope_mismatch
                 if should_degrade_skill_scope_mismatch(_ev_gate):
                     _scope_degraded_allow_user = True
@@ -10329,9 +9252,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         except Exception as _gate_e:
             log.warning(f"Pipeline: skill scope gate check failed: {_gate_e}")
 
-    # Issue #6101：coding 派发前目标实现仓门禁兜底（覆盖 events redispatch /
-    # 订阅 / 排队 drain 等非 /api/a2a 入口，防止绕过 webhook 门禁）。
-    # webhook 已过门禁的事件带 `_target_repo_gated=True`，此处不重复探测。
     _tg_issue = issue_id or evt.get("issue_id") or ""
     if agent_type == "coding" and _tg_issue and not evt.get("_target_repo_gated"):
         try:
@@ -10376,16 +9296,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     from src.kernel.repo_key import from_repo_key
     import os as _os
 
-    # Issue #2791（P1-8）：`engine_config.runtime_id` 定向派发——统一入队口单点解析。
-    # 命中：锁定该引擎（确定性路由 runtime_id）+ pool 收敛为单元素，跳过池选择；
-    # 未命中：保持既有路由/池选择，但留结构化 WARN（runtime_id / 回落原因 / 最终选中引擎），
-    # 不静默换引擎。解析/打点/收敛实现单点在 engine_select（各派发入口共用，不复制格式）。
     from src.domains.runtime.engine.engine_select import (
         POOL_SOURCE_DIRECTED, POOL_SOURCE_SCENE_MISSING,
         directed_pool_engine_ids, log_directed_fallback, resolve_directive_engine,
     )
     _directive = None
-    # 上游命中时已解析并锁定（pool_engine_source=directed）→ 这里不再重复查库/重复打点
     if pool_engine_source != POOL_SOURCE_DIRECTED:
         try:
             _directive = resolve_directive_engine(
@@ -10400,7 +9315,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         log.info(f"Pipeline enqueue (directed): engine_config.runtime_id={runtime_id} "
                  f"({_directive.get('engine_name') or '-'}) locked, pool selection skipped, seq={seq}")
     elif _directive and _directive.get("requested") and not evt.get("_directed_warned"):
-        # 结构化 WARN：runtime_id + 回落原因 + 最终选中引擎（Spec 验收可观测项）
         try:
             log_directed_fallback(_directive, runtime_id, pool_engine_ids,
                                   repo_key, agent_type, seq)
@@ -10408,11 +9322,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         except Exception as _warn_err:
             log.warning(f"dispatch_directed: warn log failed: {_warn_err}")
 
-    # local-claimer 设计：未显式指定时按上下文推导来源（带场景上下文的绑定 = scene）
     pool_engine_source = _resolve_pool_engine_source(pool_engine_ids, pool_engine_source, evt)
-    # Issue #5978：显式集合标记（1=用户/场景显式圈定的实例集合）。调用方（场景池门禁
-    # / 定向派发）已知语义时直接传；未传时按来源 + 场景上下文推导，保证「显式集合」与
-    # 「无约束广播」在任务行上可区分（broadcast_enabled=0 的引擎只认领前者）。
     try:
         from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_5978
         pool_explicit = _rpe_5978(pool_engine_ids, pool_engine_source,
@@ -10421,7 +9331,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         log.warning(f"Pipeline enqueue: resolve pool_explicit failed seq={seq}, default 0: {_rpe_e}")
         pool_explicit = 0
 
-    # Issue #3790：场景未登记来源已显式传入 → 回填事件 payload（事件中心可筛）
     if pool_engine_source == POOL_SOURCE_SCENE_MISSING:
         _land_scene_missing_payload(
             seq, repo_key,
@@ -10429,23 +9338,14 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             agent_type or "")
 
     issue_id = issue_id or evt.get("issue_id", "") or "#0"
-    # Issue #3201：webhook / 订阅 / 排队补派等所有入队路径统一守门；
-    # 命中 active 接管时不建 task，事件置 skipped_takeover（不重放）。
-    # 返回空串供调用方（A2A dispatch）识别「已跳过」，不得当作派发成功。
     if _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type):
         return ""
-    # 1) 路由判定：
-    #    runtime_id>0 → 确定性路由（指定引擎）
-    #    runtime_id=0 + plugin 模式 → 无主池任务（广播），设 pool_agent_type 让引擎竞争认领
-    #    runtime_id=0 + 传统模式 → 派发失败
     _pool_agent_type = ""
     if not runtime_id:
         if is_plugin_mode():
             _pool_agent_type = agent_type
             log.info(f"Pipeline enqueue (broadcast): runtime_id=0 pool_agent_type={agent_type} seq={seq}")
         else:
-            # Phase 3 (#699)：legacy 模式 runtime_id=0（原 direct 即时执行路径的兜底语义：
-            # 未绑定引擎也落本机执行）→ 回退本机 direct 引擎确定性入队，由 local_claimer 认领
             _local_ids = []
             try:
                 from src.domains.runtime.engine.local_claimer import _local_direct_engine_ids
@@ -10463,14 +9363,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                     "module": "event_pipeline._enqueue_pipeline_task",
                     "first_frame": "_enqueue_pipeline_task:no_engine"})
                 return ""
-    # Issue #630：技能物化完整性校验门禁（enqueue 前，fail-fast）——配置了技能但
-    # 内容源全缺失（空壳技能行，如 sid=3276 vod-cli-crossrepo）时显式告警并阻断派发，
-    # 不静默降级；技能未配置（推荐模式/无 skill）不阻断，official 内置包兜底放行。
     if skill_name:
         from src.domains.runtime.engine.service import verify_skill_materializable
-        # Issue #4040：场景管线门禁与派发同口径——按名只认 repo→official，
-        # 同名个人技能不得被物化门禁放行。Issue #6499：scope 门禁已按配置降级
-        # 放行时，物化门禁沿用同一 allow_user 结论，否则按名 user 技能仍在此判死。
         _gate_ok, _gate_reason, _gate_sid = verify_skill_materializable(
             skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id,
             allow_user=_scope_degraded_allow_user)
@@ -10488,55 +9382,41 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                               "missing_files": [f"{skill_name}/SKILL.md（技能内容源缺失）"],
                               "recoverable": True})
             return ""
-    # 引擎实例名（`{type}-{device}`，与 UI 同源）：runtime_id 反查，查不到回退类型名。
-    # 注意：engine_select v2 派发已选定具体引擎（runtime_id>0），无 pool_mode 路径；
-    # 历史 pool 模式（runtime_id=0 + pool_agent_type）由 service.claim 兼容处理。
     inst_name = runtime_instance_name(runtime_id) or backend or ""
-    # 2) event.json 骨架（#0 跳过，见 event_archive._extract_num）
     _evt_copy = dict(evt)
     _evt_copy["issue_id"] = issue_id
     init_event_json(repo_key, seq, _evt_copy, agent_type, runtime=inst_name, skill=skill_name)
 
     repository = evt.get("repository", from_repo_key(repo_key))
-    # Issue #3375：PR 事件按 PR 维度隔离工位（issue-less → prs/<pr>/，同 Issue 多 PR 增 pr 子键）
     ws = get_agent_workdir(repo_key, agent_type, issue_id, _pr_num_for_evt(evt))
     _os.makedirs(ws, exist_ok=True)
 
-    # 3) 会话：配置会话（repo+agent）+ 执行会话（Issue 级，串行粒度，见 multi-issue-isolation-design.md §3.3）
-    #    每 Issue 独立 session（见 vod-agent-hang-rootcause-fix.md 方案 A）：有关联 Issue 只用 Issue 会话；
-    #    repo 级会话仅用于无关联 Issue（push/#0）。
     from src.api.session_store import get_or_create_agent_session, get_or_create_issue_session, guard_issue_session_pointer
     from src.domains.runtime.event_store import update_event_config
     update_event_config(seq, inst_name, skill_name, datetime.now(timezone.utc).isoformat())
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
-    # 更新 session 的 runtime_id 为实际执行引擎
     if runtime_id:
         try:
             with db_lock:
                 _c = _rt_db.cursor()
                 _c.execute("UPDATE devops_agent_session SET runtime_id=? WHERE id=?", (runtime_id, session.get("id","")))
                 _rt_db.commit()
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_enqueue_pipeline_task: swallowed exception: {_swallow_e}")
+            _record_swallowed("event_pipeline._enqueue_pipeline_task")
     oc_session_id = ""
     issue_session_id = ""
     if _issue_num_from(issue_id):
-        # Issue #3375：会话按 PR 维度隔离（同 Issue 多 PR 不共享 oc_session_id）
         _isess = get_or_create_issue_session(repo_key, agent_type, issue_id,
                                              _pr_num_for_evt(evt))
         issue_session_id = _isess.get("id") or ""
-        # session 引擎守卫：runtime_id>0（确定性路由）时校验指针引擎与目标引擎同家，
-        # 跨引擎指针弃用（hermes resume opencode 会话号会静默挂死）；广播/查不到 → 放行，
-        # 由 worker 侧执行时兜底校验。
         _cur_engine = ""
         if runtime_id:
             from src.domains.runtime.engine.instances import engine_type_of_runtime
             _cur_engine = engine_type_of_runtime(runtime_id)
         oc_session_id = guard_issue_session_pointer(_isess, _cur_engine)
-    # repo 级 devops_agent_session.runtime_session_id 已废弃（无消费方），不再回退读取。
 
 
-    # 4) 构建 prompt（含技能占位符化，见 skill-delivery-remote.md）
     try:
         evt["repo_key"] = repo_key
         evt["issue_id"] = issue_id
@@ -10546,7 +9426,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt = build_scene_recommender_prompt(evt, repo_key)
         else:
             from src.kernel.prompt_builder import build_devops_agent_prompt
-            # Issue #5999：soul-only 不把 agent_type 当技能名传入，也不产出 Skill 段。
             _skills_arg = ([skill_name] if skill_name
                            else ([] if _soul_text else [agent_type]))
             prompt = build_devops_agent_prompt(
@@ -10554,9 +9433,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type,
                 soul=_soul_text, soul_name=_soul_name)
     except Exception as e:
-        # Issue #6204：入队失败日志必须可定位——补 repo_key / issue_id / seq /
-        # event_type / agent_type 与 KeyError 的缺失键名。此前只有裸异常文本
-        # （形如 `'payload'`），现场无法归因到具体仓库与任务。
         _fail_fields = _prompt_build_failure_fields(repo_key, seq, issue_id, agent_type, evt, e)
         log.warning(
             "Pipeline enqueue: prompt build failed: repo_key=%s issue_id=%s seq=%s "
@@ -10571,30 +9447,16 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         return ""
 
     from src.kernel.prompt_builder import resolve_task_server_env
-    # Issue #1660：REPO_OWNER/REPO_NAME 由 REPO_FULL_NAME 派生（缺失回退 repo_key 并告警），
-    # REPO_FULL_NAME 归一（剥 provider 前缀）与 owner/name 同源口径。
-    # Issue #3397：注入前按仓登记回填权威大小写（公共 helper，防双实现漂移）。
     _, _ident_env2 = _repo_identity_env(
         repo_key, repository, where=" (enqueue)")
     _resolved_account = resolve_actor_account(evt, repo_key)
     from src.kernel.repo_key import repo_identity_source as _ident_src2
     env_extra = {
         **_ident_env2,
-        # Issue #4087：任务终态可见的身份来源（invoked/fallback）。
         "REPO_IDENTITY_SOURCE": _ident_src2(repository, repo_key),
         "ACCOUNT": _resolved_account,
-        # Issue #1577：GRAPE_SERVER_URL 承载业务 API 基址（issues/git-repo 全量端点），
-        # worker runtime / A2A 回连基址由 RUNTIME_SERVER_URL 独立承载（语义拆分）。
-        # 统一复用 resolve_task_server_env，与 build_task_env / chat 入队同源，防双实现漂移。
         **resolve_task_server_env(runtime_id),
     }
-    # 注入场景环境变量（scene_id / work_branch / custom_fields；值不暴露在 prompt 文本里）
-    # Issue #427：PR 订阅任务（evt 带 _pr_sub_scene_id）场景按订阅场景注入——
-    # PR 有关联 Issue 时 issue_id 是真实编号，按其解析会拿到 Issue 场景，
-    # 订阅场景 custom_fields（口令/IP）全丢；无关联 Issue 时 override 与伪 id
-    # 正则解析结果同值，行为不变；普通任务无该键 → 空串回退。
-    # Issue #6299：派发主路径与 build_task_env 统一走共享 helper——基线解析异常
-    # 不再 ``except: pass`` 静默吞掉，改为 WARNING + 快照标记（不写空值）。
     _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue")
     _pr_sub_scene_id = str(evt.get("_pr_sub_scene_id", "") or "")
     _pr_target_scene_id = ""
@@ -10612,8 +9474,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                       scene_id_override=_pr_sub_scene_id,
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
-    # Issue #2266：组织聚合复核事件需要 DISPATCH_ID / ORG_ISSUE_NUMBER 供
-    # org-aggregate-cli 读取（技能输入契约）；此前技能只能从文本里猜。
     try:
         _payload_in = evt.get("payload") if isinstance(evt.get("payload"), dict) else evt
         _disp_id = (evt.get("dispatch_id") or (_payload_in.get("dispatch_id") if isinstance(_payload_in, dict) else 0))
@@ -10622,30 +9482,21 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         _issue_num_in = (evt.get("issue_number") or (_payload_in.get("issue_number") if isinstance(_payload_in, dict) else ""))
         if _issue_num_in:
             env_extra["ORG_ISSUE_NUMBER"] = str(_issue_num_in).lstrip("#")
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
-    # Issue #242: 注入关联仓库列表（coding agent 读取后初始化多仓库 worktree）
-    # Issue #6101：场景声明了与宿主仓分离的目标实现仓时，把目标仓并入 linked_repos
-    # 并注入 GRAPE_TARGET_REPO*，direct / worker 同源（复用既有 worktree 初始化链路）。
     try:
         _linked_repos = _task_linked_repos(repo_key, issue_id, evt)
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
-            # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
             _inject_linked_repo_tokens(env_extra, env_extra["GRAPE_LINKED_REPOS"])
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
-    # 事件级扩展环境变量（evt["_env_extra"] 通用机制；onboarding 已不使用，Issue #46）
     _evt_ext = evt.get("_env_extra") or {}
     if isinstance(_evt_ext, dict):
         env_extra.update(_evt_ext)
-    # Issue #6233：目标技能来源随任务 env 下发（worker 侧技能来源标注区分
-    # context_named / explicit / bound，不误标为场景节点绑定）。
     _skill_origin = str(evt.get("_skill_origin") or "").strip()
     if _skill_origin and not str(env_extra.get("GRAPE_SKILL_ORIGIN") or "").strip():
         env_extra["GRAPE_SKILL_ORIGIN"] = _skill_origin
-    # Issue #4429：a2a payload 的 workspace_strict 也透传进任务 env（_env_extra 未显式
-    # 携带时兜底；非法值保持默认，不静默降级）。
     try:
         from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
         _ws_strict = _ws_from_evt(evt)
@@ -10653,24 +9504,17 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
     except Exception as _ws_e:
         log.debug(f"Pipeline enqueue: workspace_strict resolve failed: {_ws_e}")
-    # Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME，
-    # issue-runbook Step 4 机器人接管 assignee 拿不到值）；源/兜底见 _inject_bot_agent_env。
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
     _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
-    # Issue #4819：派发快照是子进程 env 的事实源，装配末尾收敛仓库身份并校验编号契约。
     _validate_dispatch_env_contract(env_extra, evt, repo_key, seq=seq,
                                     agent_type=agent_type)
-    # Issue #7017：基线三元统一解析入口（与 a2a 派发同源），冲突时显式标注并收敛。
     _inject_baseline_resolution_env(env_extra, evt, repo_key, issue_id, agent_type,
                                     where="enqueue")
     _inject_task_python_env(env_extra, agent_type)
-    # Issue #5999：soul-only 任务标记（worker/direct 物化侧据此显式跳过技能物化与
-    # #617 agent_type 回退）；task.skill 保持空串。短哈希仅作任务侧留痕（不建表）。
     if _soul_text and not skill_name:
         env_extra["GRAPE_SOUL_NODE"] = "1"
         env_extra["GRAPE_SOUL_HASH"] = soul_pseudo_key(_soul_text)
 
-    # 方案 D 防御：有关联 Issue 时，Issue 级会话指针不得指向其他 Issue 的 workdir（防 cwd/session 错位回归）
     try:
         _num = _issue_num_from(issue_id)
         if _num and oc_session_id:
@@ -10678,22 +9522,13 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             _expected_ws = os.path.join(workspace_repo_dir(repo_key), "issues", _num, agent_type)
             if ws != _expected_ws:
                 log.warning(f"Pipeline enqueue: cwd/session mismatch, issue={issue_id} ws={ws} expected={_expected_ws}")
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: observability/metrics emission must not affect main path
         pass
 
     try:
         _pool_tag = agent_type if is_plugin_mode() else ""
-        # Issue #5030 / #6190：取键口径统一 type / event_type——从 events 表重建的 evt
-        # 只有 event_type 键，单读 type 会让直派/重派的任务行 event_type 落空，进而使
-        # DEVOPS_EVENT_TYPE 为空（enqueue_task 内部另有按 event_seq 兜底，两者互补）。
-        # Issue #6851：改用统一解析（evt → events 行 → chat 内在来源），把真值同时写进
-        # 任务行与 env 快照，使 direct 与 worker 同源——快照带值后即使任务行/回查都落空，
-        # 运行侧仍能拿到事件类型，不再反推入口。
         _task_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
         if takeover_placeholder:
-            # Issue #4360：接管占位 task——绑定本机引擎的 queued 占位。
-            # 占位创建本身就是「显式 allow_queue 请求」的落点（调用方已校验），
-            # 这里不再二次读环境变量，避免请求显式开启却被默认关的 env 拦掉。
             from src.domains.runtime.engine.takeover_window import (
                 PLACEHOLDER_EVENT_TYPE, TAKEOVER_PLACEHOLDER_POOL_SOURCE,
             )
@@ -10702,13 +9537,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             _pool_tag = agent_type
             pool_engine_ids = placeholder_engine_ids or ""
             pool_engine_source = TAKEOVER_PLACEHOLDER_POOL_SOURCE
-            # Issue #5978：占位绑定的是本机引擎（显式单实例集合），按显式集合标记
             pool_explicit = 1
             _task_event_type = PLACEHOLDER_EVENT_TYPE
-        # P0 (#596) 对称补齐：execution_mode=direct 且选中的是本机直连引擎时，
-        # 本机引擎只能被 local_claimer 以 claim_by_tag 认领（只认 runtime_id=0 + pool_tag），
-        # 远端 worker 又只轮询自己的 runtime_id —— 两边都不认领会让任务永久 queued。
-        # 这里改写成广播入队，认领后交给 local_claimer 执行。
         try:
             from src.domains.runtime.engine.service import (
                 runtime_execution_kind as _rek,
@@ -10723,9 +9553,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 runtime_id = 0
         except Exception as _re:
             log.warning(f"Pipeline: direct-engine broadcast rewrite failed seq={seq}: {_re}")
-        # Issue #6851：任务行与 env 快照同源写入真实事件类型（空值不写空串，交由
-        # executor 契约告警），worker/direct 直接从快照读取，无需再反查。接管占位
-        # 任务用的是占位事件类型而非真实来源，不写入快照。
         if _task_event_type and not takeover_placeholder:
             env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         tid = enqueue_task(
@@ -10739,7 +9566,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             event_type=_task_event_type,
             account=_resolved_account,
             user_id=user_id,
-            repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取
+            repo_gitcode_token="",
             env_extra=env_extra,
             skill_path=skill_path,
             skill_id=skill_id,
@@ -10747,20 +9574,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             pool_agent_type=_pool_agent_type,
             pool_engine_ids=pool_engine_ids,
             pool_selector=pool_selector,
-            # Issue #3790：来源必须随入队落 agent_tasks.pool_engine_source——
-            # 此前此处漏传，scene/auto/directed/scene_missing 全部落成空串（降级判定
-            # 只能按 scene 保守处理，运营无法按来源筛选）。
             pool_engine_source=pool_engine_source or "",
-            # Issue #5978：显式集合标记（broadcast_enabled=0 的引擎据此在集合内放行）
             pool_explicit=pool_explicit,
-            # Issue #4040：场景管线按名解析禁个人档；口径随任务落
-            # agent_tasks.skill_allow_user，claim 物化/zip 必须沿用同一口径。
-            # Issue #6499：scope 门禁降级放行后沿用 allow_user=True，与入队前物化口径一致。
             allow_user=_scope_degraded_allow_user,
         )
     except TaskEnvInjectBlocked:
-        # Issue #6810：enqueue_task 单点闸门已 _fail_event（server_url_missing）并告警，
-        # 事件已置 failed，不再重复记 enqueue_failed。
         return ""
     except Exception as e:
         _sum = _exc_summary(e)
@@ -10773,10 +9591,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
     _mode_tag = "plugin" if is_plugin_mode() else "legacy"
-    # Issue #6048：成功入队清零该仓库连续创建失败计数（告警只在连续失败时触发）
     try:
         _create_task_metrics.observe_success(repo_key)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: observability/metrics emission must not affect main path
         pass
     log.info(f"Pipeline: enqueued task={tid} seq={seq} repo={repo_key} agent={agent_type} engine={runtime_id} issue_session={issue_session_id or '-'} mode={get_execution_mode()} dispatch={_mode_tag} pool_tag={_pool_tag or '-'}")
     if seq:
@@ -10787,10 +9604,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         except Exception as _re:  # noqa: BLE001 - 回执失败不阻断派发
             log.warning(f"Pipeline enqueue: dispatch receipt failed seq={seq}: {_re}")
 
-    # 方案 B self-run 兜底已移除（local-claimer 设计第二个 PR，2026-10-14 issue #6 复发后）：
-    # 本机 direct 引擎现由 local_claimer_loop 以一等认领者身份参与广播（与远端 worker 同一条
-    # claim_by_tag 检查链：白名单/健康分/满载/scope 全约束）。此处的 self-run 会在入队同一毫秒
-    # 抢跑绑定引擎的任务（2026-10-14 pvs-zombies-demo2 issue #4/#6 两轮事故根因），不再需要。
     return tid or ""
 
 
@@ -10840,8 +9653,6 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
     except Exception as _oae:
         log.warning(f"dispatch env org apply failed scene={scene_id}: {_oae}")
     append_dispatch_env_audit(env_extra, records)
-    # 组装出的 AI_MODELS 携带密钥组件，名字不带敏感后缀，hermes ACP 白名单不会按
-    # GRAPE_/REPO_ 前缀放行；登记到注入侧 allow 清单才能到达执行侧。
     if env_extra.get("AI_MODELS"):
         try:
             import json as _allow_json
@@ -10892,7 +9703,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         else:
             scene_id = _resolve_scene_id(repo_key, issue_id)
         env_extra["GRAPE_SCENE_ID"] = scene_id
-        # Issue #5984：目标场景仅非空时注入，禁止把空串/猜测值写给技能。
         if target_scene_id:
             env_extra["TARGET_SCENE_ID"] = str(target_scene_id)
             if target_scene_name:
@@ -10902,9 +9712,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id="", fields=[])
             return
-        # Issue #2266：组织流水线技能需要 org 上下文（org-intake/org-dispatch 读 ORG_ID）。
-        # 成对注入统一在 _apply_dispatch_declaration_tail 的 apply_org_env 单点完成，此处不再
-        # 重复解析，否则同一份 ORG_ID/GRAPE_ORG_ID 会被写两次、口径分散。
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
             is_upper_name,
@@ -10917,18 +9724,11 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         )
         from src.api.session_store import get_scene_advanced_options, get_scene_work_branch
         import json as _json
-        # Issue #6419：GRAPE_WORK_BRANCH 与 GRAPE_SCENE_ID 同源，都取自本场景配置的
-        # work_branch（派发评论的基线声明由同一份字段渲染），杜绝两处口径漂移。
-        # 复用 get_scene_work_branch 的哨兵过滤，不在此处重复判定 local-* 方言。
-        # 场景未声明时不写空串，交由运行时读取处做缺失/不一致的显式告警。
         _declared_wb = get_scene_work_branch(repo_key, scene_id=scene_id)
         if _declared_wb:
             env_extra["GRAPE_WORK_BRANCH"] = _declared_wb
-            # 场景声明已给出实际基线，清除此前解析留下的缺失/故障标记，避免快照
-            # 同时出现「有基线」与「缺基线」的矛盾信号（#6299 标记 / #6419 注入）。
             env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
             env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
-        # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
             _apply_dispatch_declaration_tail(
@@ -10938,7 +9738,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         _audited_fields = []
         _injected_custom = []
-        # 收集绑定仓库（Issue #5221）：bind_repo 声明变量所属仓库
         bound_repos = {}
         for f in fields:
             name = (f.get("name") or "").strip()
@@ -10947,15 +9746,10 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             if not is_upper_name(name) or is_reserved_name(name):
                 log.warning(f"scene custom env '{name}' rejected: reserved or not uppercase")
                 continue
-            # scope 多选过滤：["all"] 或包含当前 agent 才注入
             scope = normalize_scope(f.get("scope"))
             if agent_type and "all" not in scope and agent_type not in scope:
-                # scope 不适用的字段不属于「注入丢失」，不纳入本次任务审计。
                 continue
-            # 适用于当前 agent 的合法字段纳入审计（平台覆盖仍以最终 env 值判定）。
             _audited_fields.append(f)
-            # Issue #4066：平台已注入的键（如按事件/组织注入的 GRAPE_ORG_ID）优先，
-            # 场景 custom_fields 不得覆盖平台上下文（白名单变量放开后的安全边界）。
             if name in env_extra:
                 continue
             env_extra[name] = str(f.get("value", ""))
@@ -10966,18 +9760,12 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 comp = companion_repo_name(name)
                 if comp not in env_extra and is_upper_name(comp) and not is_reserved_name(comp):
                     env_extra[comp] = bind
-        # Issue #5456：字段级注入审计（服务端侧）。仅记录变量名/状态/原因码，
-        # 不记录任何值；密文与非密同构。丢失项（已配置但最终 env 无值）升级为
-        # WARNING，便于区分「未配置」与「注入链路丢失」。
         _audit = audit_custom_field_injection(None, _audited_fields, env_extra)
         log_injection_audit(
             log,
             f"scene custom env injection scene={scene_id} agent={agent_type or '-'}",
             _audit)
         if _injected_custom:
-            # Issue #6146：显式记录本次注入的自定义变量名，供 hermes ACP 环境白名单
-            # 放行 is_secret=true 字段（自定义名不受 REPO_/GRAPE_ 前缀约束）。
-            # QA P3：登记 name→value 映射，executor 只取登记值，不回读 proc_env 同名键。
             import json as _allow_json
             try:
                 _prev_raw = _allow_json.loads(env_extra.get(CUSTOM_ENV_ALLOW_KEY) or "{}")
@@ -10996,7 +9784,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 _prev_allow, ensure_ascii=False)
         if bound_repos:
             env_extra["GRAPE_SCENE_REPO_BINDINGS"] = _json.dumps(bound_repos, ensure_ascii=False)
-            # 绑定仓库 vs origin 一致性：不一致时输出显式信号（可编程消费）
             from src.kernel.repo_key import from_repo_key, to_repo_key as _to_rk
             from src.domains.runtime.engine.repogit import _scene_binding_origin
             _origin = (from_repo_key(_scene_binding_origin(repo_key, "")) or "")
@@ -11007,7 +9794,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                     env_extra["GRAPE_SCENE_REPO_BINDING_MISMATCH"] = "1"
                     log.warning(f"scene custom env repo binding mismatch: "
                                 f"bound={[bound_repos[n]['repo'] for n in _mismatch]} origin={_origin}")
-            # 注入绑定仓凭据（对齐 Issue #466 GRAPE_LINKED_REPO_TOKENS 模式）
             tokens = {}
             for n, info in bound_repos.items():
                 rk = _to_rk(info["repo"])
@@ -11021,9 +9807,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                     tokens[rk] = tok
             _merge_linked_repo_tokens(env_extra, tokens)
     except Exception as _e:
-        # 注意：本函数内不得再写 `from src.kernel.config import log`——局部 import
-        # 会把 log 变成整个函数的局部变量，循环内的 log.warning 触发
-        # UnboundLocalError，导致首个被拒字段后所有 custom_fields 全部丢失。
         log.warning(f"inject scene env failed: {_e}")
         fields = []
     _apply_dispatch_declaration_tail(
@@ -11099,23 +9882,19 @@ def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
             return []
         import json as _json
         from src.domains.mgmt import public as _mgmt_public_lr
-        # 场景关联仓库归 mgmt（devops_pipeline_scene）：只认在用场景，列序照旧
-        # (linked_repos, advanced_options)，两种存量写法（独立列 / JSON 字段）都保留。
         row = _mgmt_public_lr.scene_linked_repos_any(scene_id, repo_key)
         if not row:
             return []
-        # 优先读独立列
         if row[0]:
             try:
                 return _json.loads(row[0]) or []
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
                 pass
-        # 回退读 advanced_options JSON
         if row[1]:
             try:
                 opts = _json.loads(row[1])
                 return opts.get("linked_repos", []) or []
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
                 pass
         return []
     except Exception:
@@ -11128,7 +9907,6 @@ def _issue_implementation_repo(repo_key: str, issue_id: str) -> dict:
         return {}
     try:
         from src.domains.runtime import public as _rt_public_impl
-        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
         card = _rt_public_impl.read_one_any(
             "issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
         if not card or not card[0]:
@@ -11154,9 +9932,6 @@ def _task_linked_repos(repo_key: str, issue_id: str, evt: dict,
         linked = [item for item in linked
                   if item.get("repo_key") != carried_implementation.get("repo_key")]
         linked.append(carried_implementation)
-    # Issue #6471：场景声明的目标实现仓必须并入 linked_repos 并带 target 标记，
-    # 否则 worker/direct 的开工前置不会在目标仓物化 worktree、也不会按目标仓取凭据，
-    # 跨仓任务仍退化为只读 + patch 降级。目标仓 = 宿主仓时 augment 内部直接跳过。
     try:
         from src.domains.runtime.engine.target_repo_dispatch import (
             augment_linked_repos_with_target,
@@ -11206,14 +9981,10 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     """
     import json as _json
     env = {}
-    # ── 仓库/服务地址基础四项 ──
-    # Issue #1660：REPO_FULL_NAME/OWNER/NAME 统一由派生入口产出；重派只有 repo_key，
-    # 以其无前缀全名作为 REPO_FULL_NAME 事实源（不再出现 REPO_NAME 为空却回退带前缀全名）。
     from src.kernel.repo_key import derive_repo_identity as _derive_env
     from src.kernel.repo_key import from_repo_key as _from_rk_env
     from src.kernel.repo_key import canonicalize_repo_key as _canon_env_rk
     from src.kernel.repo_key import repo_identity_source as _ident_src_env
-    # Issue #3397：重派只有 repo_key，注入前按仓登记回填权威大小写。
     try:
         _canon_env_key = _canon_env_rk(repo_key) or repo_key
     except Exception as e:
@@ -11224,10 +9995,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
 
     env["REPO_OWNER"] = _owner
     env["REPO_NAME"] = _repo_name
-    # Issue #4087：重派/对话入队只有 repo_key，来源口径为 fallback（无 REPO_FULL_NAME 事实源）。
     env["REPO_IDENTITY_SOURCE"] = _ident_src_env("", repo_key)
-    # Issue #1819：重派/对话入队复用公共回退链（候选校形 → Issue creator → 告警），
-    # 禁止把仓库全名注入 $ACCOUNT，也避免与 resolve_actor_account 双实现漂移。
     env["ACCOUNT"] = _resolve_account_chain(
         [("account", account)], repo_key, issue_number or issue_id,
         event_type="build_task_env", fallback="account->issue_creator",
@@ -11235,27 +10003,18 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
         alert=not suppress_account_alerts,
     )
     from src.kernel.prompt_builder import resolve_task_server_env
-    # Issue #1577：GRAPE_SERVER_URL=业务 API 基址，RUNTIME_SERVER_URL=worker runtime 基址。
     env.update(resolve_task_server_env(runtime_id))
 
-    # ── 场景环境（work_branch / scene_id / custom_fields / linked_repos）──
-    # Issue #6299：与 _enqueue_pipeline_task 统一走共享 helper——解析异常 WARNING +
-    # RESOLVE_FAILED 标记，返回空（未配置）另置 MISSING 标记，两者区分且不写空值。
     _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env")
     _inject_scene_env(env, repo_key, issue_id, agent_type,
                       scene_id_override=scene_id_override)
-    # Issue #7017：重派/重建 env 走同一基线三元解析入口，口径与 enqueue 一致。
     _inject_baseline_resolution_env(env, {}, repo_key, issue_id, agent_type,
                                     where="build_task_env")
     try:
-        # Issue #6471：与 direct/webhook 同源，resolve→augment→inject 收敛到单一
-        # helper（coding 才注入 GRAPE_TARGET_REPO*）；解析一次同时喂给 linked 集合
-        # 与注入，消除同一次 build_task_env 内重复解析场景。
         from src.domains.runtime.engine.target_repo_dispatch import (
             augment_and_inject_target,
             resolve_dispatch_context,
         )
-        # Issue #6853：Issue 级实现仓声明（carried_context）也要成为目标落点。
         _tctx = resolve_dispatch_context(
             repo_key, issue_id, "", carried=_issue_implementation_repo(repo_key, issue_id))
         _linked = _task_linked_repos(repo_key, issue_id, {}, _tctx)
@@ -11264,11 +10023,9 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
         _linked = _tres.get("linked_repos") or _linked
         if _linked:
             env["GRAPE_LINKED_REPOS"] = _json.dumps(_linked, ensure_ascii=False)
-            # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
             _inject_linked_repo_tokens(env, env["GRAPE_LINKED_REPOS"])
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: optional environment/metadata enrichment
         pass
-    # Issue #4429：请求级 workspace_strict 透传（优先级：请求 > worker 进程 env > 默认 1）。
     try:
         from src.domains.runtime.engine.repogit import normalize_workspace_strict
         _ws_strict = normalize_workspace_strict(workspace_strict)
@@ -11276,20 +10033,14 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             env["GRAPE_WORKSPACE_STRICT"] = _ws_strict
     except Exception as _ws_e:
         log.debug(f"build_task_env: workspace_strict normalize failed: {_ws_e}")
-    # ── Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME）──
     _inject_bot_agent_env(env, repo_key, agent_type)
-    # ── issue/pr 编号（Issue #528/#3055：issue 走内核 ident 判据——纯数字与平台
-    #    字符串 ident 均注入；伪 id/占位值仍不注入。PR 号维持纯数字口径）──
     _in = str(issue_number or "").lstrip("#")
     if is_native_issue_ident(_in):
         env["ISSUE_NUMBER"] = _in
-    # Issue #6534：注入 GRAPE_ISSUE_ID（issue 表主键），绝不把编号当主键；解析失败
-    # 落失败标记，重派/对话/direct 走此入口时同样可观测。
     fill_issue_id_env(env, repo_key, _in, issue_id, where="build_task_env")
     _pn = str(pr_number or "").lstrip("#")
     if _pn.isdigit():
         env["PR_NUMBER"] = _pn
-    # Issue #6190：事件类型随统一 env 组装落快照，重派/失败快照是执行侧唯一 env 来源。
     _et = str(event_type or "").strip()
     if _et:
         env["DEVOPS_EVENT_TYPE"] = _et
@@ -11352,14 +10103,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     """
     _issue = issue_id or evt.get("issue_id", "") or (evt.get("payload") or {}).get("issue_number", "") or ""
 
-    # 1) project-info + knowledge 物化（Issue #95：统一调 collect_knowledge_files）
     proj_dir = os.path.join(ws, ".project-info")
     know_dir = os.path.join(ws, ".knowledge")
     org_dir = os.path.join(ws, ".org-context")
     try:
         from src.domains.runtime.engine.service import collect_knowledge_files
         _collected = collect_knowledge_files(repo_key, agent_type=agent_type, issue_id=_issue)
-        # project-info 物化（baseline + member）
         for rel, meta in (_collected.get("project_info") or {}).items():
             if rel == ".metadata.json":
                 continue
@@ -11369,10 +10118,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 _content = meta.get("content", "") if isinstance(meta, dict) else str(meta)
                 with open(_dest, "w", encoding="utf-8") as f:
                     f.write(_content)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                 pass
         prompt = prompt.replace("{{PROJECT_INFO_DIR}}", proj_dir)
-        # knowledge 物化（agent 沉淀知识）；org-context/ 单独落到 .org-context/
         for rel, meta in (_collected.get("knowledge") or {}).items():
             _is_org = str(rel).startswith("org-context/")
             _dest = os.path.join(org_dir, str(rel)[len("org-context/"):]) if _is_org \
@@ -11382,15 +10130,13 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 _content = meta.get("content", "") if isinstance(meta, dict) else str(meta)
                 with open(_dest, "w", encoding="utf-8") as f:
                     f.write(_content)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                 pass
         prompt = prompt.replace("{{KNOWLEDGE_DIR}}", know_dir)
         prompt = prompt.replace("{{ORG_CONTEXT_DIR}}", org_dir)
     except Exception as e:
         log.warning(f"direct knowledge materialize failed for {repo_key}: {e}")
 
-    # 1.5) Issue #4555：附件物化到 {ws}/attachments/（在建树之后、prompt 最终注入之前）。
-    # 优先消费派发 payload 的附件清单；存量/直连 evt 缺失时按 Issue 回查 _attach_list。
     att_dir = os.path.join(ws, "attachments")
     try:
         from src.domains.runtime.engine.attachment_materialize import (
@@ -11400,7 +10146,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         if agent_type not in ("vod", "issue", "coding"):
             _atts = []
         if not _atts:
-            # 角色门控由 collect_task_attachments 统一承担：qa/sre 等非附件角色不回查。
             from src.domains.runtime.issues_center import collect_task_attachments
             _atts = collect_task_attachments(repo_key, _issue, agent_type)
         if _atts:
@@ -11416,12 +10161,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     except Exception as e:
         log.warning(f"direct attachment materialize failed for {repo_key}: {e}")
 
-    # 2) skill 物化（OBS zip / 本地技能目录 / skill_path → ws/.skills/{skill_name}/）
-    #    Issue #564：原子物化（tmp+rename）+ 完整性校验（SKILL.md+references 按定义清单）
-    #    + 官方技能包回退 + 降级标注（evt._skill_materialize / prompt 降级说明），不静默空注入。
     skill_dir = os.path.join(ws, ".skills")
-    # Issue #6523：soul-only 任务物化职责 CLI 命令卡并追加一行指针；skill 节点
-    # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
         emit_cli_card_pointer,
@@ -11430,24 +10170,19 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     )
     if is_soul_only_task(skill_name, evt=evt):
         try:
-            # Issue #6722（CS1-14 四点收口）：soul-only 无条件发卡，单一出口共用。
             prompt = emit_cli_card_pointer(prompt, skill_dir, agent_type)
             prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
-            # 绑定技能为空：无技能可跑偏，仅落 unbound 结论供执行前门禁消费。
             evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
                 "", skill_dir)
         except Exception as e:
             log.warning(f"soul-only cli reference materialize failed: {e}")
         return prompt
     try:
-        # Issue #1635：记录主渠道技能来源（skill_id/scope），供漂移校验惰性取值。
-        # 基线物化链路不带来源 meta（#1635 能力缺口），此处为「基线行为保留 + 我方
-        # 能力增量」：只新增 meta 采集与传参，不改基线物化/回退判定。
         _primary_meta = {}
 
         def _skill_primary():
-            _skill_local = ""  # 本地技能根目录（非空则 copytree）
-            from src.domains.mgmt.public import get_skill_by_id, get_skill_path  # 跨域走 owner public
+            _skill_local = ""
+            from src.domains.mgmt.public import get_skill_by_id, get_skill_path
             _skill_id = evt.get("_skill_id") or 0
             if _skill_id:
                 _sk = get_skill_by_id(_skill_id)
@@ -11456,9 +10191,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     _primary_meta["scope"] = _sk.get("scope") or ""
                     _okey = _sk.get("file_path") or ""
                     if _okey:
-                        # OBS 技能：zip 根 = {skill_name}/，原子解压到 ws/.skills/
-                        # 键同时记进 meta：物化没落地时重拉要用同一把键（不再解析一次
-                        # 来源，避免同一把键在一次门禁里被取两次包）。
                         _primary_meta["obs_key"] = str(_okey)
                         from src.domains.runtime.storage import get_skill_zip_bytes
                         _zip = get_skill_zip_bytes(_okey)
@@ -11470,27 +10202,17 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                         _skill_local = os.path.dirname(_full)
                         _primary_meta["source_dir"] = _skill_local
             else:
-                # Issue #3914 C：direct evt 只带任务行的 __obs_key__（存量行 skill_id=0）
-                # 时复用既有 OBS 取包通道（get_skill_zip_bytes，与 worker 同源），
-                # 不新增通道；无键 → 保持「按名找官方目录」既有降级。
                 _okey_bridge = evt.get("_skill_obs_key") or ""
                 if _okey_bridge:
-                    # Issue #6695：任务行写明的 OBS 键本身就是「注册源里有这个技能」的
-                    # 证据（存量行 skill_id=0，注册表查不到行）。记进 meta，重拉才能用
-                    # 同一把键代拉；否则取包瞬时失败没有证据可依，会被判成绑定非法落终态。
                     _primary_meta["obs_key"] = str(_okey_bridge)
                     from src.domains.runtime.storage import get_skill_zip_bytes
                     _zip = get_skill_zip_bytes(_okey_bridge)
                     if _zip:
                         return ("zip", _zip)
-                    # 行为变化（review 确认项）：任务行已写明 OBS 键但拉取失败 → 直接
-                    # ("none", ...) 交给物化回退链（degraded/FALLBACK.md 指引），**不再**
-                    # 退化为「按名找官方目录」——按名找回的是另一份内容，属静默换源。
                     return ("none", f"skill zip unavailable: {_okey_bridge}")
                 from src.kernel.config import resolve_official_skill_path as _resolve_skill_path
                 _real_skill_md = _resolve_skill_path(skill_name or "")
                 if _real_skill_md:
-                    # review：按名命中官方路径须置 scope=official，否则漂移校验被跳过
                     _primary_meta["scope"] = "official"
                 if not _real_skill_md:
                     _sp = evt.get("_skill_path", "") or ""
@@ -11509,7 +10231,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 materialize_skill_with_fallback, write_skill_fallback)
 
             def _agent_type_checker_resolver(at):
-                # Issue #617：按名未命中 → 按 agent_type 回退官方检查器（DB 侧解析）
                 try:
                     from src.domains.mgmt.public import (
                         resolve_official_checker_skill, get_skill_path)
@@ -11525,18 +10246,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 except Exception:
                     return None
 
-            # Issue #1635 review：_primary_meta 由 _skill_primary() 执行时才写入，
-            # 参数在调用前求值会恒得空值；改为传取值 callable，primary 执行后再解析。
             _mat = materialize_skill_with_fallback(
                 skill_dir, skill_name, _skill_primary,
                 agent_type=agent_type, agent_type_fallback=_agent_type_checker_resolver,
                 scope=lambda: _primary_meta.get("scope") or "",
                 skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
-            # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
-            # Issue #6695：官方包回退也失败 → 按注册源再拉一次（限速）。拉到即重新
-            # 物化，缺失结论不再成立；拉不到则原因码留给一致性门禁与失败归类，
-            # 由派发侧换引擎/worker 重派，而不是记一次任务内容错误。
             if _mat.get("status") == "degraded":
                 _rp = _direct_repull_skill(skill_dir=skill_dir, skill_name=skill_name,
                                            evidence=_primary_meta,
@@ -11561,31 +10276,20 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
                             f"({_mat.get('detail')})")
-                # Issue #607：官方包回退也失败（degraded）→ 写 FALLBACK.md 降级指引，
-                # 与 worker 端兜底口径一致（grape skills detail 权威取回）。
                 if _mat.get("status") == "degraded":
                     write_skill_fallback(skill_dir, skill_name,
                                          _mat.get("detail", ""), stage="direct")
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
-            # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责
-            # 命令卡，与 worker 链同判据、同留痕口径。CS5-16：判定入参用实际落盘的
-            # 有效技能名（#617 异名回退时 _mat["skill_name"] ≠ 请求名）。
             if _mat.get("status") in ("ok", "fallback"):
                 prompt = emit_cli_card_pointer(
                     prompt, skill_dir, agent_type,
                     skill_name=_mat.get("skill_name") or skill_name)
         elif str(evt.get("_soul") or "").strip():
-            # Issue #5999：soul-only 节点显式跳过技能物化，且不触发 #617 agent_type 回退
-            # （agent_type_fallback 仅在 `if skill_name:` 分支内安装）。
             log.info(f"soul_node_skip_materialize agent={agent_type} "
                      f"scene={evt.get('_pr_sub_scene_id') or evt.get('scene_id') or '-'} "
                      f"reason=node has soul but no skill")
         prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
-        # Issue #887：direct 端执行前一致性校验（fail-fast 判定落 evt，_execute_agent
-        # 拒绝派发引擎）+ 来源标注（agent_logs）。绑定未物化且本地缓存存在其它技能 →
-        # ok=False（缓存不得覆盖绑定，拒绝执行）。键为 SKILL_CONSISTENCY_KEY 契约常量
-        # （scheduler direct 端同键消费，物化后判定，口径一致）。
         _extra_dirs: list[str] = []
         try:
             from src.domains.runtime.engine.agent import _backend_for_engine
@@ -11598,13 +10302,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             from src.domains.runtime.engine.skill_materialize import (
                 verify_skill_execution_consistency, SKILL_CONSISTENCY_KEY,
                 apply_repull_verdict)
-            # Issue #3914 D：与 worker 侧同口径——本次物化走了明示回退（#617 官方检查器）
-            # 时把替身技能名传给门禁（declared_fallback），否则门禁会按「本地缓存残留」拒绝，
-            # 而 worker 侧同样场景是靠 task["skill_fallback"] 放行的（口径不一致 → QA 断链）。
-            # degraded（真缺失）不传 → 既有 fail-fast（[skill_mismatch]）保持不变。
-            # ⚠️ 物化结果一律从 evt 取（已在上方写入）：skill_name 为空时本次不物化，
-            # 此时不能引用 `if skill_name:` 块内的局部变量（否则 NameError 被下方 except
-            # 吞掉 → 一致性结论不落 evt → 门禁退化为 verdict missing）。
             _mat = evt.get("_skill_materialize") or {}
             _mat_fb = None
             if (isinstance(_mat, dict) and _mat.get("status") == "fallback"
@@ -11615,12 +10312,8 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
                 extra_scan_dirs=_extra_dirs,
                 skill_origin=str(evt.get("_skill_origin") or ""))
-            # Issue #6695：注册源在、本轮没落地 → 判定带上可重试原因码，拒执行文案
-            # 才能被失败归类认成派发错误（换引擎/worker 重派）；绑定非法不带码。
             _sv = apply_repull_verdict(_sv, evt.get("_skill_repull"))
             evt[SKILL_CONSISTENCY_KEY] = _sv
-            # Issue #6862：判定事实按 worker 门禁同一条日志行留痕（来源含
-            # materialized/rematerialized 与等待重试次数），双路径对外只此一口径。
             from src.domains.runtime.engine.task_log_stream import (
                 build_skill_source_message)
             log.info(f"direct skill consistency [Agent:{agent_type}|repo:{repo_key}]: "
@@ -11654,8 +10347,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
     from src.domains.runtime.engine import repogit
     from src.kernel.config import log as _log
 
-    # Issue #6189 QA 复审：交付入口显式清理基线补推幂等缓存，避免长驻 worker
-    # 跨交付沿用旧探测状态。
     repogit.clear_baseline_push_cache()
     _linked_wt_json = env_extra.get("GRAPE_LINKED_WORKTREES", "")
     if not _linked_wt_json:
@@ -11686,20 +10377,17 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             _log.warning(f"direct linked PR: skip invalid worktree: rk={_rk} dir={_wt_dir}")
             continue
 
-        # 0. 分支护栏：检查当前分支是否是 feat/issue-{N}，禁止直推基线分支
+# 0. 分支护栏：检查当前分支是否是 feat/issue-{N}，禁止直推基线分支
         from src.domains.runtime.engine.repogit import ensure_feature_branch
         ensure_feature_branch(_wt_dir, _wt_branch, _base_branch, logger=_log)
 
         try:
-            # 1. git identity（防 commit 被拒）
             _sp.run(["git", "-C", _wt_dir, "config", "user.name", _bot_name],
                     capture_output=True, text=True, timeout=10)
             _sp.run(["git", "-C", _wt_dir, "config", "user.email",
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit
-            # helper；Issue #6036：helper 内同时剔除敏感/运行时路径并做凭据 fail-closed）
             _stage = repogit.stage_linked_worktree_changes(
                 _wt_dir, session_token=env_extra.get("GRAPE_SESSION_TOKEN", ""))
             if not _stage.get("ok"):
@@ -11712,7 +10400,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 continue
             _has_staged = _stage["has_staged"]
 
-            # 4. 检查是否有领先于 base 分支的提交
             _r_ahead = _sp.run(
                 ["git", "-C", _wt_dir, "rev-list", "--count",
                  f"origin/{_base_branch}..HEAD"],
@@ -11724,7 +10411,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 except ValueError:
                     _ahead = 0
             else:
-                _ahead = 1  # origin/{base} 不存在 → 保守认为有改动
+                _ahead = 1
 
             if not _has_staged and _ahead == 0:
                 _detail = ("staged only platform assets: "
@@ -11733,7 +10420,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 
-            # 5. commit staged changes
             if _has_staged:
                 _msg = f"feat: #{_issue_num} linked repo changes"
                 _r_commit = _sp.run(["git", "-C", _wt_dir, "commit", "-m", _msg],
@@ -11743,8 +10429,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 6. push（统一受控入口：分支租约 + preflight + 基线补推，Issue #6189）
-            # R20.26.3: 关联仓库独立获取 token
             from src.kernel.repo import Repo
             _linked_token = Repo(_rk).bot_token
             if not _linked_token:
@@ -11774,7 +10458,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _results.append(_entry)
                 continue
 
-            # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
             from src.domains.runtime.vcs.api_client import create_pr_for_repo
             _pr_title = f"feat: #{_issue_num} linked repo ({_rk})"
             _pr_body = (f"跨仓库需求开发 PR（Issue #{_issue_num}）\n\n"
@@ -11823,7 +10506,7 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
             try:
                 if os.path.isdir(_p):
                     _shutil.rmtree(_p, ignore_errors=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: best-effort temp/worktree cleanup
                 pass
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(issue_id or "")
@@ -11833,14 +10516,11 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
             try:
                 from src.kernel.repo import Repo
                 _token = Repo(repo_key).bot_token
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: best-effort temp/worktree cleanup
                 pass
             repogit.remove_issue_worktree_if_pushed(repo_key, agent_type, _num,
                                                     token=_token, task_id=task_id,
                                                     pr_number=_pr)
-            # Issue #242: 清理关联仓库 worktree（coding agent 多仓库）
-            # 关联 worktree 路径由 repogit.issue_dir_for(repo_key, "coding", issue_num) 推导，
-            # 通过查询场景 linked_repos 获取关联仓库列表（与初始化路径对称）
             if agent_type == "coding":
                 try:
                     _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
@@ -11855,22 +10535,19 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
                 except Exception as _le:
                     log.warning(f"direct linked worktree cleanup failed: {_le}")
         elif _pr:
-            # Issue #3375：issue-less PR 无 Issue 号 → 清理 prs/<pr>/<agent> 工位
             _token = ""
             try:
                 from src.kernel.repo import Repo
                 _token = Repo(repo_key).bot_token
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: best-effort temp/worktree cleanup
                 pass
             repogit.cleanup_pr_worktree(repo_key, agent_type, _pr,
                                         token=_token, task_id=task_id,
                                         reason="direct_terminal")
-        # 连空 ws 目录一起删（non-git agent 删完物化文件后为空；git agent 的 worktree 已被整目录删掉）
         if os.path.isdir(ws) and not os.listdir(ws):
             _shutil.rmtree(ws, ignore_errors=True)
     except Exception as e:
         log.warning(f"direct workdir cleanup failed for {repo_key}/{agent_type}: {e}")
-
 
 
 def _extract_deploy_url(result_text: str) -> str:
@@ -11884,7 +10561,6 @@ def _extract_deploy_url(result_text: str) -> str:
     if not text:
         return ""
     url = ""
-    # ① 结构化优先：result_text 为 JSON 时，在 artifacts / issue_summary 中找 deploy_url: 条目
     try:
         _parsed = json.loads(text)
         if isinstance(_parsed, dict):
@@ -11898,15 +10574,13 @@ def _extract_deploy_url(result_text: str) -> str:
                         break
                 if url:
                     break
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError):  # best-effort: fallback parse/default value, main path continues
         pass
-    # ② 回落：全文完整 URL 正则（保留资源路径，不截断）
     if not url:
         _urls = re.findall(r'https?://[^\s"\'\)\]，。]+', text)
         if _urls:
             url = _urls[0]
     url = (url or "").strip().rstrip('.,;')
-    # ③ 校验：http(s) 前缀 + 长度 ≤512（沿用 #446 规则）
     if not url or not url.lower().startswith(("http://", "https://")) or len(url) > 512:
         return ""
     return url
@@ -11922,7 +10596,7 @@ def register_sre_deploy_url(repo_key: str, result_text: str) -> str:
     url = _extract_deploy_url(result_text)
     if not url:
         return ""
-    # P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
+# P3-5a：managed_repos 是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_sru
     _mg_sru = _mgmt_lib_sru(foreign_only=True)
     if _mg_sru is not None:
@@ -11949,7 +10623,6 @@ def register_sre_deploy_url(repo_key: str, result_text: str) -> str:
             return ""
         except Exception as _e:
             log.warning(f"SRE deploy_url register via lib failed, fallback to owner primitive: {_e}")
-    # 登记（repo 不存在时 rowcount=0，不写库）；写归属 mgmt，runtime 不留 SQL
     try:
         from src.domains.mgmt import public as _mgmt_public_sru
         if _mgmt_public_sru.set_repo_deploy_url_any(url, repo_key) > 0:
@@ -11982,8 +10655,6 @@ def register_scene_deploy_url(repo_key: str, issue_id: str, result_text: str) ->
     url = _extract_deploy_url(result_text)
     if not url:
         return ""
-    # P3-4b：场景表是 mgmt 基表，runtime 进程写入走 mgmt lib + 幂等意图；
-    # lib 不可用（开关未开/DSN 未配）时回落原本地 SQL，行为与原路径一致。
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_sdu
     _mg_sdu = _mgmt_lib_sdu(foreign_only=True)
     if _mg_sdu is not None:
@@ -12013,7 +10684,6 @@ def register_scene_deploy_url(repo_key: str, issue_id: str, result_text: str) ->
             log.warning(f"scene deploy_url register via lib failed, fallback to owner primitive: {_e}")
     try:
         from src.domains.mgmt import public as _mgmt_public_sdu
-        # 只在用场景行（is_active=1）登记：口径与原 SQL 逐字一致，行数为 0 即未登记
         if _mgmt_public_sdu.set_scene_deploy_url_any(url, scene_id, repo_key) > 0:
             log.info(f"scene deploy_url auto-registered: {url} for scene {scene_id} ({repo_key})")
             return url
@@ -12022,7 +10692,6 @@ def register_scene_deploy_url(repo_key: str, issue_id: str, result_text: str) ->
     return ""
 
 
-# ===== Issue #1545: agent 产出回帖策略（阻止引擎报错文本外泄到 Issue/PR） =====
 _ERROR_TEXT_PATTERNS = (
     "model not found", "model_not_found", "traceback (most recent call last)",
     "econnrefused", "etimedout", "rate limit", "quota exceeded",
@@ -12157,7 +10826,6 @@ def _append_task_error_record(record, task_id, seq, repo_key, issue_ident, idem_
     DB 异常只告警，不影响任务终态与主流程。返回是否成功写入。
     """
     if not task_id and seq is None:
-        # 无任务上下文（系统通知/子任务汇总等）：没有可挂靠的任务行，不追加留痕也不查库
         return False
     try:
         with db_lock:
@@ -12227,8 +10895,6 @@ def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, 
         _rec["detail"] = str(detail)[:500]
     if _event_seq not in (None, ""):
         _rec["event_seq"] = _event_seq
-        # 深链必须复用仓库唯一约定 handoff_guard.event_detail_url()：
-        # /app/<owner>/<repo>/#event/<seq>。裸 hash 会被登录/仓库上下文吞掉落到首页。
         try:
             from src.domains.runtime.handoff_guard import event_detail_url
             _url = event_detail_url({"event_seq": _event_seq, "repo_key": _rk})
@@ -12328,8 +10994,6 @@ def _apply_agent_result_policy(result_text: str, structured_conclusion: str, pla
     """
     _policy = _result_post_policy()
     if _policy == "off":
-        # 修复（2026-11-09）：off 的语义是「关闭抑制、恢复照贴」，原实现记录 policy_off 后
-        # 返回空串＝照样全量抑制，与开关含义相反（QA 复核发现）。
         return structured_conclusion or (plain_text or "")[:3000]
     if _policy == "strict" and not structured_conclusion:
         _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
@@ -12343,14 +11007,9 @@ def _apply_agent_result_policy(result_text: str, structured_conclusion: str, pla
         log.info(f"Exec agent: suppress result comment by policy=clean (error text) "
                  f"({repo_key}#{issue_number})")
         return ""
-    # Issue #1545 B3：无结构化 conclusion 时沿用既有 3000 字截断，避免长正文整段外发。
     return structured_conclusion or (plain_text or "")[:3000]
 
 
-# 同步工具把回执写进同一个 Issue 时正文不带 `[X Agent]` 署名；只认署名的查重会
-# 把它当成「agent 没发过评论」，同一结果于是再补发一条。回执是 Issue 级记录，
-# 同一 Issue 的后续运行也会看到它，因此只认本任务开始之后写的那条，否则下一次
-# 运行的结论会被上一次的回执误判成「已发」而丢掉。
 _AGENT_SYNC_ACK_MARKER = "<!-- grape-sync:ack:"
 
 
@@ -12485,16 +11144,14 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     """
     if not repository or not issue_number or not bot_token:
         return
-    # 跳过场景推荐结果（借 VOD 身份做的推荐，非真正工作产出，不应发到 Issue）
     try:
         import json as _json
         _parsed = _json.loads(result_text)
         if isinstance(_parsed, dict) and _parsed.get("scene_id") and _parsed.get("reason") and not _parsed.get("conclusion"):
             log.info(f"Skip posting scene recommendation result to issue {issue_number}")
             return
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
         pass
-    # 过滤：优先提取结构化 conclusion，避免思考过程/JSON 块泄漏到 Issue 评论
     _conclusion = ""
     _parsed_out = None
     try:
@@ -12503,12 +11160,10 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
             _conclusion = _parsed["conclusion"]
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
     _structured_conclusion = _conclusion
     _plain_text = ""
-    # conclusion 提取失败时：保留有效 result_text（纯文本），避免思考过程/JSON 块泄漏到 Issue 评论；
-    # result_text 为空或纯 JSON 时无内容可发，直接跳过回帖（Issue #679：不发占位文案）
     if not _conclusion:
         _stripped = (result_text or "").replace("<!-- grape-auto-comment -->", "").strip()
         if _stripped and not _stripped.startswith("{") and not _stripped.startswith("["):
@@ -12520,8 +11175,6 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
                                         "no_conclusion", result_text)
             log.info(f"Exec agent: skip system comment, no conclusion or valid text to post to {repository}/issues/{issue_number}")
             return
-    # Issue #4065：投递前 ident 归一一律按 provider 判定，非数字 ident（autopilot-*/pr_*/IK* 于
-    # 数字平台）绝不落远程 400；有真实号（任务记录/事件 payload）则凭真实号回帖（双保险）。
     _rk = repo_key or repository
     _deliver_ident = deliverable_comment_ident(issue_number, _provider_of_repo_key(_rk))
     if not _deliver_ident:
@@ -12531,7 +11184,6 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
                      f"'{issue_number}' ({_rk}); posting to the real issue")
             _deliver_ident = _real_num
     if not _deliver_ident:
-        # 无有效号 → 结果不落评论，落卡片/事件流（结构化留痕，看板/任务中心可读）
         _record_result_comment_skipped("non_numeric_ident", _rk, issue_number, agent_type,
                                        task_id, seq)
         _record_result_card_fallback(_conclusion, _rk, issue_number, agent_type, task_id, seq)
@@ -12543,10 +11195,8 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         if not _conclusion:
             return False
 
-    # D29/S49：评论投递统一走卡驱动（gitcode/github/gitee/gitlab 同路径）
-    _report_slot = {}  # 状态契约 #7688：异常兜底读不到时按无槽位处理，不用 locals()
+    _report_slot = {}
     try:
-        # 先查 Issue 已有评论，若已有 agent 评论则跳过（方案 B）
         _existing = _list_issue_comments_card(repo_key, repository, _deliver_ident, bot_token)
         _task_start_ts = _task_started_ts(task_id)
         for _c in _existing:
@@ -12554,11 +11204,9 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
                 log.info(f"Exec agent: skip system comment, agent already posted to {repository}/issues/{_deliver_ident}")
                 _comment_metrics.observe_delivered(_rk)
                 return True
-        # agent 没发评论，系统补发（只发 conclusion，不发原始 result_text）
         _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
         _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
         _comment += "\n<!-- grape-auto-comment -->"
-        # Issue #7179：同一 a2a 派发键的报告按 marker 单槽合并（并发只落一条）。
         _comment, _report_slot = _begin_report_slot(
             _comment, _rk, seq, "issues", _deliver_ident)
         if _report_slot.get("skip"):
@@ -12576,7 +11224,6 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
                 _rk, _report_slot, _r, "issues", _deliver_ident))
             if _report_slot.get("claimed") else None)
         if not _posted:
-            # 底层再次归一失败（纵深防御）→ 同样落卡片/事件流，不留半截
             _release_report_slot_for(_rk, _report_slot)
             _record_result_card_fallback(_conclusion, _rk, issue_number, agent_type, task_id, seq)
             return False
@@ -12587,23 +11234,20 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         log.warning(f"Exec agent: failed to post result comment: {e}")
         try:
             _release_report_slot_for(_rk, _report_slot or {})
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
             pass
-        # Issue #4065：失败不再只有一条 WARNING——reason 枚举指标 + 连续失败达阈值告警
         _fail = _comment_metrics.observe_failure(
             _comment_metrics.classify_failure(e), _rk)
         if _fail["alert"]:
             log.error(f"RESULT_COMMENT_ALERT consecutive={_fail['consecutive']} "
                       f"threshold={_fail['threshold']} reason={_fail['reason']} repo={_rk} "
                       f"ident={issue_number} task_id={task_id or '-'} detail={e}")
-        # Issue #6026：主身份/机器人身份皆投递失败 → 结论落平台内可见记录并给事件链接，
-        # 不再静默丢结论（详情页可读结论 + 失败原因 + 动作）。
         _fb_reason = "post_failed"
         try:
             from src.kernel.account_security import is_account_security_blocked
             if is_account_security_blocked(None, str(e)):
                 _fb_reason = "account_security_blocked"
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
             pass
         _record_result_card_fallback(
             _conclusion, _rk, issue_number, agent_type, task_id, seq,
@@ -12620,7 +11264,6 @@ def _post_subtask_completion_to_parent(repository: str, sub_issue_num: str, pare
         _summary = (_out.get("conclusion", "") if _out else "") or result_text[:200]
         _comment = f"### \u5b50\u4efb\u52a1 #{sub_issue_num} \u5df2\u5b8c\u6210\n\n{_summary}\n\n---\n\u5b50\u4efb\u52a1\u6d41\u6c34\u7ebf\u5df2\u5168\u90e8\u5b8c\u6210\u3002"
         _comment += "\n<!-- grape-auto-comment -->"
-        # D29/S49：父 issue 回帖唯一走卡驱动（github/gitcode/gitee/gitlab 同路径）
         _post_issue_comment_ledgered(repository, parent_issue_num, _comment, bot_token,
                                       repo_key=repo_key)
         log.info(f"Subtask #{sub_issue_num} completion posted to parent #{parent_issue_num}")
@@ -12641,7 +11284,6 @@ def _post_all_subtasks_done(repository: str, parent_issue_num: str, subtasks: li
         _lines.append(f"\n\u7236\u4efb\u52a1 #{parent_issue_num} \u7684\u6240\u6709\u5b50\u4efb\u52a1\u5df2\u5b8c\u6210\u3002")
         _comment = "\n".join(_lines)
         _comment += "\n<!-- grape-auto-comment -->"
-        # D29/S49：父 issue 回帖唯一走卡驱动（github/gitcode/gitee/gitlab 同路径）
         _post_issue_comment_ledgered(repository, parent_issue_num, _comment, bot_token,
                                       repo_key=repo_key)
         log.info(f"All subtasks done summary posted to parent #{parent_issue_num}")
@@ -12663,11 +11305,9 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
     if not (_issue_num and repo_gitcode_token):
         return
     try:
-        # 直连执行路径无结构化 agent_result：#1545 策略按无结论处理
         _post_result_to_issue(repository, _issue_num, result_text, repo_gitcode_token, agent_type, repo_key,
                               agent_result=False, task_id=task_id, seq=seq)
     except Exception as _pe:
-        # R20.3.2: _post_result_to_issue 失败时 append RESULT_POST_FAILED
         log.warning(f"Exec agent: post result to issue failed: {_pe}")
         if task_id:
             try:
@@ -12686,13 +11326,12 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
                     _has_rpf = any(isinstance(e, dict) and e.get("error_code") == "RESULT_POST_FAILED" for e in _errs)
                     if not _has_rpf:
                         _errs.append({"error_code": "RESULT_POST_FAILED", "message": "result posted but issue comment failed"})
-                        # 首条保护式（同 UC7-3 家族）：头部诊断不被挤掉
                         _errs = _errs[:1] + _errs[1:][-4:] if len(_errs) > 5 else _errs
                         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?", (json.dumps(_errs), task_id))
                         _rt_db.commit()
-            except Exception:
-                pass
-        # R20.3.3: 回帖失败不影响 task 状态（task 仍标记 completed）
+            except Exception as _swallow_e:
+                log.warning(f"_post_result_to_issue_from_exec_done: swallowed exception: {_swallow_e}")
+                _record_swallowed("event_pipeline._post_result_to_issue_from_exec_done")
 
 
 def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_token: str,
@@ -12709,9 +11348,6 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     if not repository or not pr_number:
         return
     _rk = repo_key or repository
-    # 回帖身份：PR 评论同样必须来自 bot（路径 B 仓库的执行链 token 可能是用户 token）。
-    # Issue #5981：先解析 bot 身份 token 再判空——direct 路径没有执行链 token（传 ""），
-    # 旧顺序会在解析前就 return，导致兜底回帖 no-op 却被误报成功。
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok_pr = get_bot_identity_token(_rk) or ""
@@ -12721,7 +11357,6 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         log.debug(f"PR 回帖 bot 身份解析失败 ({_rk}): {_e}")
     if not bot_token:
         return
-    # 提取 conclusion
     _conclusion = ""
     _parsed_out = None
     try:
@@ -12730,12 +11365,11 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
             _conclusion = _parsed["conclusion"]
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
     _structured_conclusion = _conclusion
     _plain_text = ""
     if not _conclusion:
-        # Issue #679：无 conclusion 时保留有效纯文本正文；为空或纯 JSON 时跳过发帖（不发占位文案）
         _stripped = (result_text or "").replace("<!-- grape-auto-comment -->", "").strip()
         if _stripped and not _stripped.startswith("{") and not _stripped.startswith("["):
             _plain_text = _stripped
@@ -12755,10 +11389,7 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
     _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
     _comment += "\n<!-- grape-auto-comment -->"
-    # Issue #6835：PR 回帖与 Issue 回帖共用同一条 URL/中文说明边界，避免平台
-    # autolink 把说明文字收进 href。
     _comment = separate_bare_url_description(_comment)
-    # Issue #7179：同一 a2a 派发键的报告按 marker 单槽合并（并发只落一条）。
     _comment, _report_slot = _begin_report_slot(
         _comment, _rk, seq, "pulls", pr_number)
     if _report_slot.get("skip"):
@@ -12770,24 +11401,16 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
                  f"comment to {repository}/pulls/{pr_number}")
         return False
     try:
-        # D29/S49：PR 评论路径按卡派生（不比 provider 名）：
-        # query_token 系（Gitee v5 家族）→ /pulls/{n}/comments；
-        # gitlab 方言 → /merge_requests/{n}/notes；
-        # 其余（github 系）→ PR 共用 Issue 评论 API /issues/{n}/comments
         from src.domains.runtime.vcs.api_client import create_client
         _c = create_client(_rk, bot_token)
         _card = _c._platform_card()
         if _card is not None and _card.api_auth == "query_token":
             _path = f"/repos/{_c.owner}/{_c.repo}/pulls/{pr_number}/comments"
         elif _card is not None and _card.dialect == "gitlab":
-            # 子组仓库（grp/sub/proj）必须整体编码：半编码会拼出
-            # /projects/grp%2Fsub/proj → 404（回帖被吞成 warning）。复用客户端同一实现。
             _path = (f"/projects/{_c._project_path}/merge_requests/{pr_number}/notes")
         else:
             _path = f"/repos/{_c.owner}/{_c.repo}/issues/{pr_number}/comments"
         _resp = _c._request("POST", _path, {"body": _comment})
-        # Issue #453 台账（审查 P1-1 补漏，写点9）：qa 审查结论回帖 PR → note_hook_pr 回流对账。
-        # 原先响应丢弃不入账；PR 评论与 issue 评论 ID 同值域，按 issue_comment 键记。
         try:
             _ledger_record_comment(_provider_of_repo_key(_rk),
                                    repo_key, repository, pr_number, _comment,
@@ -12799,10 +11422,6 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
                                     "pulls", pr_number)
         log.info(f"PR-sub: posted result comment to {repository}/pulls/{pr_number}")
     except Exception as e:
-        # Issue #754：GitCode 已 merged PR 评论 405（not allowed to be reviewed after being
-        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N、排除自身
-        # 编号，与待合入扫描同口径）取唯一 Issue，写 /issues/{linked}/comments；无关联/多义
-        # fail-closed，不写同号 Issue（Issue #6615）。
         _code754 = getattr(e, "code", None)
         _eurl754 = getattr(e, "url", "") or str(e)
         if _code754 == 405 and "/pulls/" in _eurl754 and "gitcode.com" in _eurl754:
@@ -12864,7 +11483,6 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
 
     rk = to_repo_key(repo_key)
 
-    # 1) 查关联的 task conversation
     try:
         with _dl:
             c = _rt_db.cursor()
@@ -12878,11 +11496,8 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
         log.warning(f"Sync issue comments: find conversation failed: {e}")
         return
 
-    # 2) 从 VCS API 拉取 Issue 评论
     comments = []
     try:
-        # D29/S49：评论读取唯一走卡驱动（github/gitcode/gitee/gitlab 同路径），
-        # 取代 "github 否则 gitcode v5" 二分（gitee/gitlab 仓原路径读不到评论）。
         if not repository:
             from src.kernel.repo_key import from_repo_key
             repository = from_repo_key(rk)
@@ -12894,47 +11509,39 @@ def _sync_issue_comments_to_conversation(repo_key: str, issue_number, bot_token:
     if not comments:
         return
 
-    # 3) 获取会话已有消息，提取内容指纹用于去重
     try:
         existing_msgs = _get_msgs(conv_id, limit=100)
     except Exception:
         existing_msgs = []
     existing_sigs = set()
-    # 匹配 [XXX Agent] 标记（可能在引用块 > 之后出现，不要求在 body 开头）
     _agent_tag_re = re.compile(r'\[([A-Za-z_]+)\s+Agent\]', re.IGNORECASE)
-    # 系统回帖标记——统一过滤，确保 existing_sigs 和新评论指纹生成方式一致
     _auto_comment_marker = "<!-- grape-auto-comment -->"
     for m in existing_msgs:
         content = m.get("content", "")
-        # 统一过滤系统标记 + 去掉 [XXX Agent] 标记后取前 80 字符做指纹
         content = content.replace(_auto_comment_marker, "").rstrip()
         sig = _agent_tag_re.sub("", content).strip()[:80].lower()
         existing_sigs.add(sig)
 
-    # 4) 筛选含 [XXX Agent] 标记的评论，去重后写入会话
     synced = 0
     for cm in comments:
         body = cm.get("body", "")
         if not body:
             continue
-        # 过滤系统标记，避免在 Chat 页面显示
         body = body.replace(_auto_comment_marker, "").rstrip()
-        # 评论中必须包含 [XXX Agent] 标记（可能在引用块之后）
+# 评论中必须包含 [XXX Agent] 标记（可能在引用块之后）
         tag_match = _agent_tag_re.search(body)
         if not tag_match:
             continue
-        # 如果指定了 agent_type，只同步该 agent 的评论
         if agent_type:
             if tag_match.group(1).upper() != agent_type.upper():
                 continue
-        # 去重：去掉 [XXX Agent] 标记后取前 80 字符做指纹（大小写不敏感）
         sig = _agent_tag_re.sub("", body).strip()[:80].lower()
         if sig in existing_sigs:
             continue
         try:
             _am(conv_id, "agent", body[:4000])
             synced += 1
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
             pass
 
     if synced > 0:
@@ -12968,9 +11575,6 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
 
-    # 场景与入口角色先解析：重派按场景入口角色（口径同 _scene_entry_role）派发。
-    # 首节点非 vod 的短链场景（如 coding→qa）不再落成「vod 角色 + 首节点技能」的
-    # 缝合任务；入口解析失败回落 vod，保持现网（vod 首场景）行为。
     from src.api.session_store import get_issue_scene
     _scene_id, _scene_uid = get_issue_scene(repo_key, issue_id)
     _scene_id = _scene_id or "default"
@@ -12979,21 +11583,18 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
     _entry_role, _entry_node = _scene_entry_role_node(repo_key, evt, scene_id=_scene_id)
     _role = _entry_role or "vod"
-    # 入队技能取入口节点自身 skill；vod_skill 仅兜底（入口不可解析 / 节点未配 skill）。
     _entry_skill = str((_entry_node or {}).get("skill") or "").strip() or vod_skill
 
-    # 获取 Issue 标题
     _title = ""
     _issue_num = str(issue_id).lstrip("#")
     try:
         from src.domains.runtime.issues_center import _get_issue_title
         _title = _get_issue_title(repo_key, native_issue_number(_issue_num)) or ""
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: display title fallback
         pass
     if not _title:
         _title = f"{_role} redispatch: {_entry_skill}"
 
-    # 创建新 event
     _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
     seq = append_event(
         repo_key=repo_key,
@@ -13013,8 +11614,6 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     )
     log.info(f"智能推荐重派: event created, seq={seq}, role={_role}")
 
-    # skill 解析：判官只对显式 skill_id 放行个人档，节点绑定必须原样带过去；
-    # 无 id 或行已失效才按名降级 repo→official（Issue #4040）。
     from src.domains.mgmt.public import resolve_skill_dispatch
     from src.domains.mgmt.user.db import SkillDispatchBindingError
     _node_sid = int((_entry_node or {}).get("skill_id") or 0) or resolve_scene_node_skill_id(
@@ -13025,8 +11624,6 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
                                       node_tag=_role, agent_type=_role,
                                       allow_user=False)
     except SkillDispatchBindingError as _be:
-        # 本函数在解析前已建事件；错档若继续上抛只会落调用方日志、事件悬挂 pending。
-        # 把该事件收敛为可读失败，派发链才有终态可查。
         _fail_event(seq, str(_be), diag={"code": _be.error_code,
                                         "phase": "dispatch",
                                         "target_stage": _role})
@@ -13034,7 +11631,6 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     skill_id = int(_res.get("skill_id") or 0)
     skill_path = _res.get("skill_path") or _entry_skill
 
-    # 事件在解析前已建，降级来源只能回填；与其余派发路径写入同一对 payload 键。
     try:
         from src.domains.runtime.event_store import merge_event_payload
         merge_event_payload(seq, {
@@ -13044,13 +11640,11 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     except Exception as _e:
         log.warning(f"智能推荐重派: land skill dispatch payload failed seq={seq}: {_e}")
 
-    # 构建 evt 副本（_enqueue_pipeline_task 内部会构建 prompt）
     evt_copy = dict(evt)
     evt_copy["repo_key"] = repo_key
     evt_copy["_skill_path"] = skill_path
     evt_copy["issue_id"] = issue_id
 
-    # 选引擎
     engine_id = pick_engine(repo_key, _role, fallback_runtime_id=runtime_id or 0,
                             scene_id=_scene_id, user_id=_scene_uid)
     if engine_id is None:
@@ -13060,39 +11654,24 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
 
     _be = engine_name(engine_id) or "opencode"
 
-    # 入队（Phase 3 #699）：direct 即时执行已移除，统一 _enqueue_pipeline_task
-    # 入队（status=queued），由本机引擎 local_claimer / 远端 worker 认领执行。
     _pool_eids = ""
     _pool_sel_role = ""
     _pool_src_role = ""
-    # Issue #5978（复审 F5）：显式集合标记三态——None = 不表态，交给入队侧单点推导；
-    # 0/1 = 门禁已判定。此处不能统一传 0 顶掉推导：本函数下游还会命中
-    # engine_config 定向锁定（directed 单元素集合本应 explicit=1），传 0 会把定向集合
-    # 压成广播语义（本条与 claim 侧「显式但空集合不放行」互为反面，方向须一致）。
     _pool_exp_role = None
     if is_plugin_mode():
-        # Issue #1208：智能推荐重派同走三分叉 gate（selector 场景落 pool_selector）
         _gm3, _gp3, _gf3 = _scene_pool_gate(_scene_id, _role, repo_key=repo_key, user_id=_scene_uid)
         if _gf3:
             _fail_event(seq, _gf3)
             return None
         _pool_eids = _gp3["pool_engine_ids"]
         _pool_sel_role = _gp3["pool_selector"] if _gm3 == "selector" else ""
-        # Issue #3790：门禁上抛来源显式透传（避免被推导覆盖）+ 回填事件 payload
         from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_ROLE
         _pool_src_role = _gp3.get("pool_engine_source", "")
         if _pool_src_role == _PSM_ROLE:
             _land_scene_missing_payload(seq, repo_key, _scene_id, _role)
-        # Issue #259：None = 场景引擎全灭（方案A，不入队）
         if _pool_eids is None:
             _fail_scene_all_offline(seq, _scene_id, _role, "智能推荐重派", repo_key=repo_key)
             return None
-        # Issue #5978（复审 F5）：门禁产出的显式集合标记必须随池一起透传。本入口的 evt
-        # 不带场景上下文，池来源会被 _resolve_pool_engine_source 推成 auto（非显式来源），
-        # resolve_pool_explicit 因此回落 0 → 任务落成「runtime_id=0 +
-        # pool_engine_ids=[...] + pool_explicit=0」的广播形态，broadcast_enabled=0 的引擎
-        # 按 #5326 不认领、900s 后按广播文案判死（#5978 缺陷在该重派路径残留）。
-        # 门禁是场景池语义的唯一解析口，只有 pool 分支有显式语义（selector 分支交推导）。
         if _gm3 == "pool":
             _pool_exp_role = _gp3.get("pool_explicit", 0)
     _enqueue_pipeline_task(repo_key, seq, _role, _be, _entry_skill, evt_copy,
@@ -13100,8 +11679,6 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
                            pool_engine_ids=_pool_eids, user_id=_scene_uid,
                            is_scene_recommend=False, pool_selector=_pool_sel_role,
                            pool_engine_source=_pool_src_role,
-                           # Issue #5978：场景上下文与显式标记一并透传（前者回填事件 payload /
-                           # 兼容「门禁未标来源」推导，后者让关闭广播的引擎可认领集合内任务）
                            scene_id=_scene_id, pool_explicit=_pool_exp_role)
     log.info(f"智能推荐重派: enqueued {_role} task, seq={seq}, skill={_entry_skill}")
     return _role
@@ -13136,7 +11713,6 @@ def _notify_scene_precheck_failure(repo_key: str, issue_id: str, problems: list,
         if not token:
             log.warning(f"scene_precheck notify: no bot token for {repo_key}, skip comment")
             return
-        # D29/S49：回帖唯一走卡驱动（github/gitcode/gitee/gitlab 同路径）
         _post_issue_comment_ledgered(f"{owner}/{rname}", num, body, token,
                                      repo_key=repo_key)
         log.info(f"scene_precheck notify: posted reason comment to {repo_key}#{num}")
@@ -13145,7 +11721,6 @@ def _notify_scene_precheck_failure(repo_key: str, issue_id: str, problems: list,
 
 _PR_EXISTS_TTL = 60.0
 
-# PR 存在性查询缓存（60s TTL，上限 _PR_EXISTS_MAX 条）
 _PR_EXISTS_CACHE: dict = {}
 _PR_EXISTS_MAX = 128
 
@@ -13225,7 +11800,6 @@ def _is_pr_entity_event(event_type: str, payload: dict) -> bool:
     if noteable in ("mergerequest", "pullrequest"):
         return True
     if et in ISSUE_EVENT_TYPES:
-        # 已知 Issue 实体事件：object_attributes 属于 Issue 自身，结构键不可作 PR 依据
         return False
     obj_attrs = payload.get("object_attributes")
     if isinstance(obj_attrs, dict) and any(k in obj_attrs for k in _PR_OBJECT_ATTR_KEYS):
@@ -13259,7 +11833,6 @@ def _norm_issue_id(s) -> str:
     """
     if s is None:
         return ""
-    # Issue #3055：归一判定转发内核唯一实现（保留 #0/空 → "" 的历史出口语义）
     t = normalize_issue_ident(s)
     if not t or t == "0":
         return ""
@@ -13285,7 +11858,6 @@ def _linked_issue_candidates(issues, exclude_num: str = "") -> list:
         for it in issues:
             if not isinstance(it, dict):
                 continue
-            # GitCode Note Hook 的 number 可能显式为 null，需回退 iid（Issue #6570 同类）
             norm = _norm_issue_id(it.get("number") or it.get("iid", ""))
             if not norm or norm in out:
                 continue
@@ -13324,7 +11896,6 @@ def _resolve_event_issue_id(evt: dict, repo_key: str, api_token: str = "") -> st
     cached = evt.get("_resolved_issue_id")
     if cached:
         return cached
-    # 已带 token 尝试过仍为空 → 不再重算（避免重复 PR 详情 API 调用）
     if evt.get("_resolved_issue_id_token_tried"):
         return ""
     event_type = evt.get("type", "") or ""
@@ -13335,7 +11906,6 @@ def _resolve_event_issue_id(evt: dict, repo_key: str, api_token: str = "") -> st
     else:
         issue_id = resolve_issue_id(payload) or ""
     if not issue_id:
-        # QA review: 缓存的 evt["issue_id"] 可能缺 # 前缀，统一过 _norm_issue_id
         issue_id = _norm_issue_id(evt.get("issue_id", ""))
     if api_token:
         evt["_resolved_issue_id_token_tried"] = True
@@ -13381,19 +11951,7 @@ def _gate_scene_context(repo_key: str, evt: dict,
     return "", None
 
 
-# Issue #6499：派发侧 scope 不匹配一次性告警的进程内去重状态。
-# 带 TTL + 容量上限回收，避免模块级 set 无界增长；多进程 worker 各自独立，
-# 每个进程对同一场景告警至多一次（跨进程唯一性需平台级共享存储，不在本单范围）。
-# 五源（_SKILL_SCOPE_MISMATCH_ALERT_TTL / _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS）：
-#   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
-#   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
-#   推导=3600s TTL 覆盖单轮任务派发窗口，512 keys 覆盖单进程常驻场景数上限；
-#   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
-#           TTL=0 即每次都告警，去重关）；
-#   覆盖=GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
 _SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = alert_state("skill_scope_mismatch")
-# 与引擎侧同一套 env_int 解析（Issue #6828 F3 收敛的另一半）：配错值回退默认并
-# 告警，不在 import 期抛 ValueError；同一枚 env 两处解析结果一致。
 _SKILL_SCOPE_MISMATCH_ALERT_TTL = env_int(
     "GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL", 0, minimum=0,
     why="skill_scope_mismatch 告警去重窗口，0=每次都告警")
@@ -13457,7 +12015,6 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
     _skill_scope = _scope.get("actual_scope") or ""
     _scene_scope = _scope.get("expected_scope") or "repo"
     _rebind = list(_scope.get("rebind_candidates") or [])
-    # Issue #6249：根因标记 + 至少一条可执行修复路径（与环境类失败区分）。
     _root_cause = ""
     _repair = []
     if _scope:
@@ -13485,9 +12042,6 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                 "rebind_candidates": _rebind,
                 "reason": reason[:300]})
         if True:
-            # 无论原事件是否已创建，都补一条 skill_resolve_failed 事件：
-            # 一是让"派发被拦"在事件中心可见可筛（原事件只是 failed，看不出原因类型），
-            # 二是 IM/命令层与非流水线派发（seq=0）共用同一观测口径。
             from src.domains.runtime.event_store import append_event
             from src.domains.runtime.vcs.event_types import SKILL_RESOLVE_FAILED
             _seq = append_event(
@@ -13503,8 +12057,6 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                 status="failed", result=_msg, scene_id=scene_id)
             _result["seq"] = _seq or 0
             if _seq and _seq > 0:
-                # Issue #3433：failed 观测事件同样补结构化归因（原主事件经 _fail_event 覆盖）。
-                # 直接补列而非走 update_event_status，避免重复触发失败终态通知。
                 try:
                     from src.domains.runtime.event_store import (
                         _events_column_exists, failure_info_json)
@@ -13515,8 +12067,6 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                             _fi = build_failure_info(
                                 error_type="SkillResolveError", phase="dispatch",
                                 message=_msg, exit_code=1,
-                                # Issue #6249：根因标记落 failure_category，
-                                # 便于把 scope 配置类失败同环境类失败区分。
                                 failure_category=_root_cause)
                             _fc.execute(
                                 "UPDATE events SET failure_info=? WHERE seq=?",
@@ -13557,13 +12107,8 @@ def _issue_authoritative_scene(repo_key: str, issue_id: str = ""):
         return None
     if not _sid:
         return ""
-    # Issue #1745 复审修复：绑定场景已删除时不得继续注入幽灵 scene_id
-    # （agent 拿它调 scenes detail 必 404，症状与原报障相同）→ 优先按注册表
-    # 同名映射接续重建后的新 id（Issue #6007），否则按「未绑定」处理。
     if not _scene_binding_valid(repo_key, _sid):
         try:
-            # Issue #6007 QA：必须与 session_store 共用同一解析入口，替代 id 经注册表
-            # 复核后才返回（旧实现直接返回同名替代，org 模板注入后 scenes detail 仍 404）。
             from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
             _replacement = resolve_registered_scene_id(_sid, repo_key)
         except Exception:
@@ -13608,7 +12153,6 @@ def _repo_dev_scene(repo_key: str):
         return None
     try:
         from src.domains.mgmt import public as _mgmt_public_ds
-        # 仓库默认场景归 mgmt（managed_repos.dev_scene）：无行/空值 → owner 侧返回空串
         return _mgmt_public_ds.repo_dev_scene(repo_key)
     except Exception as e:
         log.warning(f"[scene-env] dev_scene lookup failed for {repo_key}: {e}")
@@ -13629,7 +12173,7 @@ _PR_SUB_ISSUE_ID_RE = re.compile(r"^#?pr_\d+_")
 _PR_SUB_PROMPT_MARKERS = (
     "本任务来自 PR 订阅场景", "## PR 审查任务",
     *((_pb.PR_REVIEW_TASK_TITLE, _pb.PR_SUB_PROMPT_CONTRIBUTION) if _pb is not None else ()),
-)  # F1(A14): 后两项与组装端共用真源
+)
 
 def _is_autopilot_task(issue_id: str = "", event_seq: int = 0) -> bool:
     """判定任务是否来自 autopilot 调度（Issue #3744）。
@@ -13764,7 +12308,6 @@ def reconcile_task_scene_env(task_id: str, env: dict) -> str:
     _event_type = _row[3] or ""
     _prompt = _row[4] or ""
     if is_autopilot_issue_ref(_issue_id):
-        # Issue #3908：合成回链键不对应真实 Issue，静默跳过（设计内常态，debug 级）
         log.debug(f"[scene-env] skip scene reconcile: autopilot task={task_id} "
                   f"issue={_issue_id or '-'} event_seq={_event_seq} "
                   f"scene_reconciled=false reason=autopilot_source "
@@ -13772,7 +12315,6 @@ def reconcile_task_scene_env(task_id: str, env: dict) -> str:
         return _snapshot
     if not _repo_key or not _issue_id:
         if is_autopilot_event_seq(_event_seq):
-            # 高位命名空间但无 Issue 绑定：同样按 autopilot 来源短路，不查 events
             log.debug(f"[scene-env] skip scene reconcile: autopilot task={task_id} "
                       f"issue={_issue_id or '-'} event_seq={_event_seq} "
                       f"scene_reconciled=false reason=autopilot_event_seq "
@@ -13786,9 +12328,6 @@ def reconcile_task_scene_env(task_id: str, env: dict) -> str:
     if _authoritative is None:
         return _snapshot
     if not _authoritative:
-        # Issue #1745 复审修复：未绑定场景时与 DIRECT(`_resolve_scene_id`) 同源，
-        # 回退仓库默认场景（dev_scene），不再把快照清成空串——否则同一任务
-        # 本机执行拿 dev_scene、远端 worker 拿空串，出现口径分裂。
         _dev = _repo_dev_scene(_repo_key)
         if _dev is None:
             return _snapshot
@@ -13800,17 +12339,9 @@ def reconcile_task_scene_env(task_id: str, env: dict) -> str:
         return _authoritative
     return _snapshot
 
-# Phase 3 (#699) 收尾 + Issue #3482 复审：direct 执行的池/Future 表/提交入口的
-# 唯一实现统一在 engine/direct_executor（本模块仅保留模块级导入的共享 Future 表
-# 供 cancel_direct_task 消费）。此处原有的旧副本（第二池 + 影子锁 + 同名提交入口）
-# 会与 direct_executor 的池/锁分叉：旧入口把 Future 登记进共享表时用的是另一把
-# 锁，与 cancel 路径存在竞态，且绕过 #3482 的顺序修复——已删除。旧 import 路径
-# （src.domains.runtime.pipeline.event_pipeline 兼容层 / direct_executor 直连）不受影响。
 
 _PI_REFRESH_GATE = threading.Lock()
 
-# D45/S67：单飞 in-flight 集合（合并裁定重同步：weekly-08 原定义行在
-# merge 中丢失，致 _spawn_project_info_refresh NameError，S67 守卫测试复跑红后恢复）
 _PI_REFRESH_INFLIGHT: set = set()
 
 _PI_REFRESH_MAX_CONCURRENT = 4
@@ -13860,7 +12391,6 @@ def _provider_of_repo_key(repo_key: str) -> str:
 
     D29/S49：评论投递族原先的 "github"/"gitcode" 字面量统一收敛到此。
     """
-    # S104/D78：统一 parse_repo_key（手写 split 内联回潮收口）
     from src.kernel.repo_key import parse_repo_key
     return parse_repo_key(repo_key or "")[0]
 
@@ -13881,11 +12411,7 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     `/issues/{ident}/comments`，生产上恒 400「参数类型错误」并被上层吞成 WARNING。
     """
     from src.domains.runtime.vcs.api_client import create_client
-    # Issue #6835：裸 URL 与中文括号说明在写出前断开，平台上 autolink 不会把说明
-    # 收进 href（链路：agent 结论 → 系统回帖 → GitCode 渲染）。
     comment = separate_bare_url_description(comment)
-    # 回帖身份：一律优先 bot（仓库 bot → 全局 bot）。调用方传进来的可能是用户 token
-    # （执行链在路径 B 仓库会解析到用户 token），直接用会导致 agent 评论挂在用户名下。
     _rk = repo_key or repository
     _ident = deliverable_comment_ident(issue_num, _provider_of_repo_key(_rk))
     if not _ident:
@@ -13905,8 +12431,6 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
             f"回帖未用 bot 身份（{_rk}）：未取到 bot token，回退调用方 token，"
             f"该评论会以该 token 所属账号发出——请配置仓库 bot 凭据或 "
             f"global_bot_<provider>_token")
-    # Issue #6026：降级发布链——优先机器人身份；机器人身份被账号安全策略拦截时，
-    # 再尝试调用方身份（若不同），仍失败由上层落平台内记录 + 事件链接。
     _candidates = []
     if _bot_tok:
         _candidates.append(("bot", _bot_tok))
@@ -13943,7 +12467,6 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
                         f"尝试降级身份继续发布")
             continue
         raise RuntimeError(f"post issue comment failed: {_resp}")
-    # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
     raise RuntimeError(f"post issue comment failed: {_last_resp}")
 
 
@@ -13992,26 +12515,9 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
     owner, rname = split_owner_repo(_rk)
     if not owner or not rname or not num:
         return ("unknown", {})
-    # Issue #4343：负缓存预检放在 token 解析之前——命中直接 missing，杜绝
-    # 命中路径的 token 解析告警与上游 1.3s 空转（token-missing 类必然失败
-    # 不再逐候选触发 GlobalBotToken 告警）。ident 走 native 归一，与
-    # VcsApiClient.get_issue 的缓存键保持一致（#4343 QA 一致性要点）。
     from src.domains.runtime.vcs.api_client import get_cached_ref_404
     if get_cached_ref_404(_rk, _native_issue_number(num)) is not None:
         return ("missing", {})
-    # Issue #3759：仓库级熔断——上游已确认该仓库不存在时，逐 issue 读直接短路为
-    # missing（0 上游请求），避免孤儿仓库卡的 404 轮询无限放大；退避到点由
-    # `allow_read` 原子占位，只放行一个调用方去探测（8 并发批量复核不会整批打上游）。
-    # 该链路读与探测用同一平台仓储凭据，因此「读不到 issue」与「看不到仓库」同源，
-    # 结论写仓库级台账才成立（QA 复审 Required 1/2）。
-    #
-    # ⚠️ 顺序：先解析凭据再判熔断。无 token 是「无法核实」（unknown，调用方 fail-open），
-    # 不能被熔断改写成 missing——熔断只替代**真的会打上游**的那次读。
-    # ⚠️ 凭据解析/客户端构建必须在 try 内（QA 复审 Required 2）：本函数对外契约是
-    # 「不抛异常」（`_fetch_issue_assignee` / `_fetch_issue_title_via_api` docstring：
-    # 无法核实一律降级空串），而调用方（`event_pipeline.py` 的标题/责任人回填、
-    # `routes/issues.py` 的 awaiting-input 兜底）都没有 try 包裹——token 刷新撞上
-    # DB 抖动/凭据刷新异常时，裸抛会把 pipeline 读路径打成 5xx，与 fail-open 相反。
     if client is None:
         try:
             tok = _resolve_issue_read_token(_rk)
@@ -14031,10 +12537,6 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         log.debug(f"_vcs_get_issue: {_rk}#{num} short-circuited "
                   f"(vcs_missing since {_st.get('vcs_missing_since') or '?'})")
         return ("missing", {})
-    # Issue #6814：调用方**凭据域**永久失败（401/403/422）后按 (repo_key, operation)
-    # 退避 1h，退避期返回 unknown（fail-open 语义不变），不再按原节拍重打上游。
-    # 404/410 是资源级，由下方 ``note_permanent_failure`` 走仓库台账分支，不建该退避
-    # （一条不存在 issue 不得把整仓其它 issue 读短路）。
     try:
         if not _breaker.allow_caller_read(_rk, operation="issue_read"):
             log.debug(f"_vcs_get_issue: {_rk}#{num} short-circuited "
@@ -14057,9 +12559,6 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
             except Exception:  # noqa: BLE001
                 pass
             return ("missing", {})
-        # 401/403 等同为不可自愈的归属/权限错配，仍按「未知」返回（调用方 fail-open）；
-        # 台账只记「最近错误码/时间」供运维定位，不探测、不置仓库级 vcs_missing
-        # （403 只说明这一方凭据没有权限，不构成仓库不存在的事实）。
         _code = d.get("status_code") if isinstance(d, dict) else None
         try:
             if _breaker.is_permanent_status(_code):
@@ -14071,8 +12570,3 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         return ("unknown", {})
 
 
-
-# Phase 3 (#699) 收尾 + Issue #3482 复审：direct 执行入口（顶层包装 + 内层实现）
-# 的唯一实现在 engine/direct_executor.py，本模块不再保留同名/同序副本（旧副本
-# 是 #3482 顺序缺陷在 a2a/redispatch 入口复活的根源）。旧 import 路径由
-# src/api/event_pipeline 兼容层注入同对象，调用方已同步改为 direct_executor 直连。

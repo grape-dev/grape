@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
+from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.issue_ident import (
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
@@ -255,19 +256,11 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
         log.warning(f"_audit_admin_action failed ({action} event #{target_seq}): {e}")
 
 
-# ===== Issue #4965：自循环拦截事件的 owner/维护者受控清除并重派 =====
-# 护栏（自循环检测/拦截判定）保持不变；只在既有重派拦截点旁新增一个受控分支：
-# 事件所属仓库 owner/维护者显式二次确认 + 填写原因后，清除该事件的拦截留痕与
-# 代发台账命中记录，再复用既有重派逻辑。任何未授权的调用仍按原 409 拒绝，且
-# 错误体携带可点击的自助入口标识，便于前端引导有权限的 owner 处理。
 _SELF_LOOP_REASONS = ("self_loop", "self_loop_path_b", "outbound_ledger_hit")
 # 内容源留痕（台账命中）：证明该内容由平台代发，与操作者无关，重派必须永久拦下。
 _CONTENT_SKIP_REASONS = ("outbound_ledger_hit",)
-# 单源拼装 IN 列表（避免 SQL 与常量各写一份字面量漂移）
 _SELF_LOOP_REASONS_SQL = "(" + ",".join("?" for _ in _SELF_LOOP_REASONS) + ")"
 _SELF_SERVICE_ACTION = "clear_self_loop_redispatch"
-# Issue 族（非评论）台账坐标：content_type 必须与读侧护栏（event_pipeline）及写侧
-# record_outbound 同源；content_id 是 issue 编号（iid/number），不是 VCS 内部 id。
 _ISSUE_LEDGER_CONTENT_TYPES = {
     "issue_opened": "issue",
     "issue_updated": "issue_edit",
@@ -423,8 +416,6 @@ def _self_loop_block_info(evt: dict) -> dict:
     evt_type = evt.get("event_type", "") or ""
     if evt_type not in _LEDGER_EVENT_TYPES:
         return info
-    # S31：内部触发事件（平台自己建单/挂单）不是 webhook 投递回放，重派它不会复活回声，
-    # 与台账源原本就有的内部触发豁免口径对齐——留痕源与台账源一并跳过。
     if _is_internal_trigger_event(evt):
         log.info(f"[self-loop-clear] internal-trigger event, skip guard: "
                  f"repo={evt.get('repo_key', '')} issue={evt.get('issue_id', '')} type={evt_type}")
@@ -442,9 +433,6 @@ def _self_loop_block_info(evt: dict) -> dict:
     if verdict:
         info.update(blocked=True, reason=verdict, source="actor")
         return info
-    # 内容源留痕（台账命中）：证明该内容由平台代发，与操作者无关，重派必须永久拦下；
-    # 操作者类留痕（self_loop / self_loop_path_b）只在现算判据不可用时兜底，
-    # 避免同 Issue 其他操作者留下的痕迹改变本条事件的判定。
     skip_reasons = _CONTENT_SKIP_REASONS + (_SELF_LOOP_REASONS if verdict is None else ())
     try:
         with runtime_read(_rt_db) as c:
@@ -462,8 +450,6 @@ def _self_loop_block_info(evt: dict) -> dict:
     if prov and cid:
         try:
             from src.kernel.outbound_ledger import is_our_outbound, content_hash_md5
-            # issue_edit 读侧要求「编号 + 正文字数指纹」双命中才拦（防误拦用户编辑同号 issue），
-            # 这里与读侧同源传入同一指纹，否则仅有台账命中时永远判不出 blocked，清除也会被跳过。
             _hash = ""
             if ct == "issue_edit":
                 _oa = _self_loop_payload(evt).get("object_attributes")
@@ -589,9 +575,6 @@ def _finalize_self_loop_clear(seq: int, user: dict, reason: str) -> dict:
         return {}
 
 
-# ===== Issue #6831：事件引擎归属单一解析（list / detail 共用）=====
-
-
 class EventEngineAttribution:
     """Resolve an event's executing engine through one four-level chain.
 
@@ -633,8 +616,6 @@ class EventEngineAttribution:
         if not seqs:
             return
         ph = ",".join("?" * len(seqs))
-        # Latest tasked run per seq, matching the event's own repo/role anchors
-        # (Issue #6573): a borrowed seq must not inherit another engine's runtime.
         for seq, _rk, _at, rid in self._fetchall(
                 "SELECT event_seq, repo_key, agent_type, runtime_id FROM agent_tasks "
                 f"WHERE event_seq IN ({ph}) AND runtime_id IS NOT NULL AND runtime_id>0 "
@@ -777,13 +758,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     from src.kernel.session_manager import db_lock
     db = _rt_db
     with runtime_read(_rt_db) as c:
-        # Issue #4366：agent_logs 已拆进 append-only 子表，主查询用 NULL 占位（列序不变），
-        # 详情组装时按上限从 get_agent_logs 读取（子表 + 旧列合并），避免整列读 833KB 大字段。
         _base_cols = ("seq, repo_key, issue_id, event_type, source, agent_type, title, actor, "
                       "summary, payload, status, created_at, runtime, skill, exit_code, duration, "
                       "NULL AS agent_logs, started_at, completed_at, result, structured_output, scene_id")
-        # Issue #3433：按列名探测决定是否选 failure_info（历史库/未迁移库无该列），
-        # 仅缺列降级，其他 DB 错误不吞并（交由调用方按真实错误处理）。
         from src.domains.runtime.event_store import _events_column_exists
         _has_failure_info = _events_column_exists(c, "failure_info")
         _select_cols = _base_cols + (", failure_info" if _has_failure_info else "")
@@ -791,11 +768,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         row = c.fetchone()
         _col_names = [d[0] for d in (c.description or [])]
 
-    # Issue #6617：任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
-    # 定位恒 404。请求带 task_id 时按其实际 event_seq 反查 live 事件，闭合审计链；
-    # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
-    # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
-    # 随 403 收口，不把 repo_key/resolved_seq 暴露给无权用户。
     from src.api.deps import guard_repo_read
     _task_id_fallback = None
     if not row and task_id:
@@ -827,7 +799,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             _task_id_fallback["status"] = "lookup_failed"
 
     if not row:
-        # 本端点只读 live events 表；autopilot 序号属独立域，在此表恒无行。
         from src.kernel.issue_ident import event_seq_domain
         _seq_domain = event_seq_domain(seq)
         _not_live = _seq_domain != "live"
@@ -854,22 +825,17 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except Exception as e:  # noqa: BLE001 - 历史 payload 解析失败按空 dict 降级回显
         log.debug(f"events: event payload decode failed row9_len={len(row[9]) if row[9] else 0}: {e}")
 
-    # Issue #5108：A2A 事件详情回显 context sha 与 delivery sha（含来源与生成时点），
-    # 历史事件无这些字段 → None（兼容降级，不伪造）。
     _a2a_sha_echo = None
     try:
         from src.domains.runtime.engine.a2a_sha_authority import build_event_sha_echo
         _a2a_sha_echo = build_event_sha_echo(payload)
     except Exception as _sha_echo_e:
         log.warning(f"event detail a2a sha echo failed seq={seq}: {_sha_echo_e}")
-    # Issue #4913：附件清单读侧归一化（排序/去重/统一 url-name-size 键），
-    # 不改写 events.payload 存量形状，避免破坏按字符串读取的历史消费方。
     if isinstance(payload, dict) and isinstance(payload.get("attachments"), (list, tuple)):
         from src.kernel.time_utils import canonical_attachments
         payload = dict(payload)
         payload["attachments"] = canonical_attachments(payload["attachments"])
 
-    # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），并与旧列合并
     from src.domains.runtime.event_store import get_agent_logs
     agent_logs, _agent_logs_truncated = get_agent_logs(seq)
 
@@ -880,8 +846,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
     result = {
         "seq": row[0],
-        # Issue #4162：seq 作用域标注——本视图 seq 为本部署 events 表全局单调序号
-        # （与 events list 同源，跨实例/跨环境不保证相同；archive 序列另属一个域）
         "seq_scope": "live",
         "repo_key": row[1] or "",
         "issue_id": row[2],
@@ -890,10 +854,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "agent_type": row[5] or "",
         "title": resolve_event_title(row[3], row[6]),
         "actor": row[7] or "",
-        # Issue #7048：summary 兜底同样走标题映射，避免空 summary 透出未纠正的失败回执文案。
         "summary": row[8] or resolve_event_title(row[3], row[6]),
-        # Issue #6563：a2a_event/cross_scene_handoff 透出「移交来源 → 交办目标」，
-        # 历史事件缺字段时以 agent_type 作为目标兜底（来源不可判定返回空串）。
         "source_agent": _a2a_source_agent,
         "target_agent": _a2a_target_agent,
         "payload": payload,
@@ -910,9 +871,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "result": row[19] or "",
         "scene_id": (row[21] if len(row) > 21 else "") or "",
     }
-    # Issue #4471：排队时间线（enqueued / queue_baseline / session_created / task_started
-    # + queue_wait_seconds）。事件 started_at 与 duration 的双时钟问题由此在详情侧可解释；
-    # 历史行允许回退事件侧字段并用 estimated 标注，绝不把估算值伪装成实测值。
     try:
         from src.domains.runtime.engine.queue_timeline import build_timeline
         _task_row = None
@@ -927,7 +885,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     (seq,))
                 _task_row = _cq.fetchone()
             except Exception:
-                # 旧库/精简 schema 无 serial_wait_since：按空串降级，基线回落 created_at
                 _cq.execute(
                     "SELECT id, status, created_at, '', COALESCE(started_at,''), "
                     "COALESCE(completed_at,''), COALESCE(runtime_session_id,'') "
@@ -952,11 +909,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             result["queue_timeline"]["task_id"] = _task_row[0]
             result["queue_timeline"]["task_status"] = _task_row[1] or ""
         else:
-            # 管理/变更类事件无任务行：仅用事件侧字段给出可解释时间线（estimated=True）
             result["queue_timeline"] = build_timeline(
                 event_started_at=row[17] or "", event_completed_at=row[18] or "",
                 duration=row[15])
-        # 平铺三项（Spec 验收：详情接口直接可读）
         _qt = result["queue_timeline"] or {}
         result["enqueued_at"] = _qt.get("enqueued_at", "")
         result["task_started_at"] = _qt.get("task_started_at", "")
@@ -968,8 +923,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         result["a2a_sha_authority"] = _a2a_sha_echo
     if _task_id_fallback is not None:
         result["task_id_fallback"] = _task_id_fallback
-    # Issue #3433：结构化失败原因（历史事件/未迁移库缺列时降级为 null）。
-    # 用 cursor.description 列名定位，避免 SELECT 列序变动导致静默取空/取错列。
     _failure_info = None
     _failure_idx = _col_names.index("failure_info") if "failure_info" in _col_names else -1
     if _has_failure_info and _failure_idx >= 0 and _failure_idx < len(row) and row[_failure_idx]:
@@ -979,21 +932,15 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
-    # Issue #6573：超时独立终态结论以 completion_reason 暴露（timeout_failed 落库时写入
-    # failure_info），与普通 failed 区分；无该字段的历史事件保持空串。
     result["completion_reason"] = (
         (_failure_info or {}).get("completion_reason", "")
         if isinstance(_failure_info, dict) else "")
-    # 系统留痕（重派/停滞/阻塞）不是执行载体：详情页据此重定向到原事件，
-    # 否则直接打开留痕 seq 仍是「无引擎 / 无日志」空页（QA #5402 F-1）。
-    # 只补展示字段，不改 payload 投影。
     try:
         from src.domains.runtime.pipeline_status import attach_trace_origins_for
         attach_trace_origins_for(db, db_lock, [result],
                                  reader=lambda: runtime_read(_rt_db))
     except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
         log.debug(f"event detail trace origins skipped seq={seq}: {_trace_e!r}")
-    # Issue #574：Skill 展示改 display_name（与场景选择处同款查询条件；display_name 为空时前端回退 Skill ID）
     _skill_display_name = ""
     try:
         if row[13]:
@@ -1004,10 +951,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 _sr = _c.fetchone()
             if _sr and _sr[0]:
                 _skill_display_name = _sr[0]
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
         pass
     result["skill_display_name"] = _skill_display_name
-    # weekly-05：优先读 events.structured_output（替代 event.json seg.output）；无则回退 archive 文件
     _structured_raw = row[20] if len(row) > 20 else None
     _structured = None
     try:
@@ -1025,12 +971,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             "output": _structured,
             "logs": agent_logs or [],
         }
-    # 前后导航 seq（供前端箭头）
-    # Issue #224 原口径 = 同 repo + 同 agent_type。实测在真实仓库里等于「跨需求乱跳」：
-    # 同一 agent 在不同需求之间来回串，用户在 EVENT 详情页点箭头根本不知道会去哪。
-    # 2026-11-20 主人口径：优先「同需求」（repo_key + issue_id）内的前后事件，且跨 agent_type
-    # 一起串（一个需求的事件本来就是 vod→issue→coding→qa→sre 一条链，串起来才叫"同需求"）。
-    # issue_id 为空（""/#0，非需求事件，如手工/管理类事件）时回退 #224 旧口径，避免把无关事件串成链。
     try:
         agent_type = row[5] or ""
         repo_key = row[1] or ""
@@ -1067,7 +1007,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 next_seq = c2.fetchone()[0]
         result["prev_seq"] = prev_seq if prev_seq else 0
         result["next_seq"] = next_seq if next_seq else 0
-        # 目标事件的 agent_type / 判定口径：前端 tooltip 要用「上一条是谁」而不是当前事件的 agent
         result["prev_agent"] = prev_agent
         result["next_agent"] = next_agent
         result["nav_scope"] = nav_scope
@@ -1079,7 +1018,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         result["next_agent"] = ""
         result["nav_scope"] = "agent"
         result["nav_issue_id"] = ""
-    # M4：archive 结构化产出——优先 events.structured_output（weekly-05）；无则回退 event.json 段
     if "archive" not in result:
         try:
             import re as _re
@@ -1098,11 +1036,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                             break
                     if "archive" not in result:
                         result["archive"] = arch
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
             pass
-    # 引擎实例名（events.runtime 是引擎实例名；具体实例多级回退解析，见 agent-cluster-design.md）
-    # Issue #6831：四级回退链（任务 → 场景节点 → session → events.runtime 实例名）
-    # 已抽到 EventEngineAttribution，list 与本详情共用同一实现。
     _attribution: dict = {}
     try:
         with runtime_read(_rt_db) as _ac:
@@ -1122,9 +1057,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_instance"] = engine_instance
     result["engine_device"] = engine_device
     result["engine_ip"] = engine_ip
-    # Issue #6537：事件级引擎归因结构化字段——runtime_id 为解析出的真实引擎实例 id
-    # （未派发/历史不可回溯时为 null），engine_type 为 descriptor canonical 引擎类型
-    # （atomcode/codearts/codearts-acp 等），不再依赖 engine_instance 展示字符串匹配。
     result["runtime_id"] = _attribution.get("runtime_id")
     result["engine_type"] = _attribution.get("engine_type", "")
 
@@ -1141,7 +1073,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 "consecutive_failures": hd.get("consecutive_failures", 0),
                 "heartbeat_alive": hd.get("heartbeat_alive"),
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: observability/metrics emission must not affect main path
             pass
     result["engine_health"] = engine_health
 
@@ -1150,8 +1082,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                  "task_completed_at": "", "task_errors": []}
     try:
         with runtime_read(_rt_db) as c4:
-            # Issue #6573：与 runtime 反查同一归属口径，避免把借号的历史任务展示成
-            # 本事件的 task_id/status（跨引擎任务混入）。
             _task_where = ["event_seq=?"]
             _task_params = [seq]
             if row[1]:
@@ -1167,8 +1097,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 tuple(_task_params))
             tr3 = c4.fetchone()
             if tr3:
-                # #2790/#2747：errors 里的诊断条目（diagnostic=True）不冒充失败原因，
-                # 与 friendly_failure_hint / trace.failure_reason 同一口径。
                 from src.domains.runtime.public import summarize_task_errors
                 _task_errors = summarize_task_errors(tr3[6], limit=5)
                 task_info = {
@@ -1178,14 +1106,10 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     "task_completed_at": tr3[7] or "",
                     "task_errors": _task_errors,
                 }
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
         pass
     result["task"] = task_info
-    # Issue #6537：detail 顶层 task_id 回填，与 events list 行字段一致（seq ↔ task 双向可查）。
     result["task_id"] = task_info.get("task_id") or ""
-    # Issue #6621：事件详情与 issues detail.events[] 共用状态投影——顶层 status 仍是本行
-    # events.status（权威），task_status/status_source/status_updated_at/status_conflict
-    # 由同一取值函数产出，两个出口口径不再各自实现。
     from src.domains.runtime.event_status import compose_status_fields
     _task_projection = None
     if task_info.get("task_id"):
@@ -1201,10 +1125,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         event_started_at=result.get("started_at") or "",
         event_completed_at=result.get("completed_at") or "")
     result.update(_status_projection)
-    # 与 events[] 同语义：无任务行时为 null，不再以空串冒充。
     task_info["task_status"] = _status_projection["task_status"]
 
-    # Issue #1255：执行模型展示（用量优先、配置模型回落，与 task-logs info 同一取值函数）
     try:
         from src.domains.insight.public import task_model_summary
         _ms = task_model_summary(str(task_info.get("task_id") or ""),
@@ -1214,8 +1136,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_model"] = _ms.get("model", "")
     result["engine_model_source"] = _ms.get("source", "unknown")
     result["engine_models"] = _ms.get("models", [])
-    # Issue #6456：区分「还没收尾采集」与「真的没有模型名」。前者不是未知，
-    # 渲染成「模型未知」会把采集时延误报成缺陷（示例：hwcloud 任务 running 时）。
     _engine_name = ""
     _rid_raw = task_info.get("runtime_id") or 0
     try:
@@ -1228,7 +1148,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             r5 = c5.fetchone()
             _engine_name = (r5[0] if r5 else "") or ""
     except Exception as e:
-        # 引擎名查询失败回落空值（engine_model_state 按 unknown 呈现），但须留痕可定位
         log.warning(f"event detail: runtime name query failed id={_rid}: {e}")
     _models = _ms.get("models") or []
     from src.domains.runtime.engine.model_state import engine_model_state as _engine_model_state
@@ -1330,7 +1249,6 @@ def _redispatch_selector_zero_hit(pool_selector, agent_type: str,
         return selector_enqueue_failure_reason(
             sel, agent_type, repo_key=repo_key, user_id=user_id) or ""
     except Exception as e:
-        # 校验本身异常不阻断重派（沿用场景读 fail-open 口径），交给 claim 侧与 120s 降级兜底
         log.warning(f"[redispatch] selector zero-hit check failed for {repo_key}/{agent_type}: {e}")
         return ""
 
@@ -1418,13 +1336,11 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
             tr = c2.fetchone()
             if tr:
                 task_id = tr[0]
-    except Exception:
-        pass
+    except Exception as _swallow_e:
+        log.warning(f"terminate_event: swallowed exception: {_swallow_e}")
+        _record_swallowed("events.terminate_event")
 
     cancelled = False
-    # 1) 有关联 task_id → 根据 execution mode 分流：
-    #    worker 模式 → cancel_task（标记 cancelled，worker 心跳匹配后立即杀引擎）
-    #    direct 模式 → fail_task（标记 failed，cancel_direct_task 杀本地子进程）
     if task_id:
         try:
             from src.domains.runtime.engine.service import (
@@ -1437,10 +1353,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
                 and runtime_execution_kind(_task.get("runtime_id") or 0) == EXEC_MODE_REMOTE
             )
             if _is_worker:
-                # Issue #587 审查修复：先详写事件终态（result=用户手动终止）再 cancel_task。
-                # 反序时 cancel_task 内 _cascade_event_terminal 会先把事件置为 cancelled
-                # 并写入通用级联文案，随后 update_event_complete 被终态保护跳过，
-                # 用户可见诊断信息（用户手动终止）丢失。
                 if _task.get("event_seq"):
                     try:
                         from datetime import datetime, timezone
@@ -1470,12 +1382,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
         except Exception as e:
             log.warning(f"Event terminate: task cancel/fail failed: {e}")
 
-    # 2) direct 模式 → cancel_direct_task（仅单进程模式有效，兜底）
-    #    多进程（Issue #596 三进程拆分）下 direct 执行在 C 进程、terminate 落在 B，
-    #    本进程 _DIRECT_FUTURES 恒为空——真正的杀子进程由状态驱动取消完成：
-    #    上面 fail_task/update_event_status 落库后，C 侧执行流周期探测
-    #    task/event 终态（failed/cancelled）→ _kill_stale_engine 杀引擎并中断。
-    #    （单进程模式 terminate 与 direct 执行同进程，cancel_direct_task 仍生效）
     try:
         from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
         dc = cancel_direct_task(seq)
@@ -1485,8 +1391,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     except Exception as e:
         log.warning(f"Event terminate: cancel_direct_task failed: {e}")
 
-    # 3) 事件状态回写 failed（兜底，fail_task/cancel_task 已处理但再确认一次）
-    # Issue #476：显式 reason，避免 terminate 产生空 result 无头失败
     try:
         from src.domains.runtime.agents.failure_info import build_failure_info
         _terminate_reason = "用户手动终止事件（terminate）"
@@ -1498,7 +1402,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     except Exception as e:
         log.warning(f"Event terminate: update_event_status failed: {e}")
 
-    # Issue #587：终止操作强制审计留痕（actor/time/target_event/动作）
     _audit_admin_action(row[1] or "", seq, "terminate", user, task_id=task_id)
 
     return {"message": f"事件 {seq} 终止请求已发送", "cancelled": cancelled}
@@ -1514,8 +1417,6 @@ def _mark_event_redispatched(seq: int, new_seq, channel: str):
     """
     from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
     reset_event_terminal(seq)
-    # Issue #2547（QA 复审判断项）：无新事件接管的调用点显式传 None（不再以 0 作
-    # 魔法哨兵）；new_seq 为 None/0 均按「无新事件接管」如实标注。
     _ref = f" 新 seq={new_seq} 接管" if new_seq else " 无新事件接管"
     update_event_complete(
         seq, "cancelled", exit_code=None,
@@ -1552,7 +1453,6 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None
     if token_reissued is not None:
         resp["token_reissued"] = bool(token_reissued)
     resp.update(extra)
-    # Issue #4238：重派成功 → 失败待处置需求回到 processing（幂等，仅 failed 命中）。
     try:
         _rid_seq = int(event_seq or 0)
         _ev = _load_event(_rid_seq) if _rid_seq else None
@@ -1561,8 +1461,6 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None
             resume_issue_from_failed(_ev.get("repo_key") or "", _ev.get("issue_id") or "")
     except Exception as _rfe:
         log.warning(f"[redispatch] issue failed->processing resume failed seq={event_seq}: {_rfe}")
-    # Issue #4412：重试前预览保留/重做范围（Issue/PR/输入/历史 attempt）+ 幂等键，
-    # 让调用方在按钮确认时即可看到「不会重复建 PR / 不会重发相同评论」的依据。
     if task_id:
         try:
             from src.domains.runtime.engine.service import get_task as _get_task
@@ -1571,9 +1469,6 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None
             _t = prior_task or _get_task(task_id)
             if _t:
                 resp["retry_preview"] = build_retry_preview(_t, new_task_id=str(task_id))
-                # 幂等键消费点（QA #4412 第二轮）：重试轮次留痕以 retry key 落
-                # (repo_key, idempotency_key) 唯一索引——同一轮重复重派在时间线上
-                # 合并为一条，不再只依赖 30s 用户级 debounce。
                 try:
                     _evt = _load_event(event_seq) or {}
                 except Exception:
@@ -1595,12 +1490,6 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None
             log.warning(f"[redispatch] retry preview build failed task={task_id}: {_rpe}")
     return resp
 
-
-# Issue #2517：redispatch 内部通道——takeover abort 的原子重派跳过用户级 30s 幂等门。
-# 不应被拦（实测：409 后 abort 回执仍成功、节点停在 cancelled、链静默断裂）。
-# ===== Issue #4345：30s 同 seq 幂等回放（回放上次回执，不再 500/409 交替）=====
-# 回执缓存与既有 `redispatch:{seq}` meta 时间戳同源：只有 30s 窗口内（meta 有值）
-# 才回放，窗口外照常重新执行。meta 读取失败 / 无值（历史库、测试桩）→ 不回放，
 
 _REDISPATCH_REPLAY_TTL = 30.0
 _REDISPATCH_REPLAY_MAX = 256
@@ -1693,27 +1582,8 @@ def _redispatch_audit_fields(detail) -> dict:
     return fields
 
 
-# ===== Issue #4442：重派 plugin 事件 emit 可靠投递 + 失败可观测 =====
-#
-# 现象：redispatch_event 是同步路由，FastAPI/Starlette 把它放进 AnyIO 线程池线程执行；
-# Python ≥3.10 在「非主线程 + 本线程无运行中 loop」时 asyncio.get_event_loop() 直接抛
-# RuntimeError: There is no current event loop in thread 'AnyIO worker thread'。旧实现
-# 把该异常连同 emit 一起吞成一条无字段 WARNING → plugin 模式下 pipeline/node/requeued
-# 零投递、无指标、日志无法定位（生产 24h 命中 4 次，seq=111618 可回溯）。
-#
-# 修复：用 get_running_loop() 判定执行上下文，三条路径互斥（协程只创建一次、只交给
-# 一个 loop，保证「恰好 emit 一次」）：
-#   1) 本线程有运行中 loop → loop.create_task(emit)；
-#   2) 无 running loop 但持有主 loop 引用 → run_coroutine_threadsafe(emit, 主 loop)
-#      （不新建 loop，避免把 loop 亲和的 listener 带到别的循环上）；
-#   3) 都拿不到 → asyncio.run(emit)（本线程新建 loop，同步可断言）。
-# 全分支不再调用 get_event_loop()；失败只打点 + 结构化 WARNING，不重试、不回滚。
-
 PIPELINE_EVENT_EMIT_FAIL_METRIC = "grape_pipeline_event_emit_fail_total"
 
-# reason 口径（告警分流用）：
-# - no_running_loop：没有可投递的 loop（主 loop 引用缺失/已关闭，或建任务失败）；
-# - emit_error：loop 正常，emit 协程自身抛异常。
 PIPELINE_EVENT_EMIT_FAIL_REASONS = ("no_running_loop", "emit_error")
 
 
@@ -1753,10 +1623,6 @@ def _ensure_emit_fail_counter():
 pipeline_event_emit_fail_total = _ensure_emit_fail_counter()
 
 
-# 主 loop 引用：同步路由在线程池线程里跑，拿不到 running loop，需要一个「把协程投递
-# 回主 loop」的落点。capture 由本模块的异步端点触发（a2a_redo_event /
-# submit_conversation）；bot_manager.loop 作历史部署兜底（weekly-11 起引擎模式已退役
-# legacy BotManager，该属性通常不存在 → 落到 asyncio.run）。
 _PLUGIN_MAIN_LOOP = None
 
 
@@ -1796,7 +1662,6 @@ def _plugin_emit_fail(reason: str) -> None:
     try:
         counter = pipeline_event_emit_fail_total
         if counter is None:
-            # 模块重复执行导致的注册失败兜底：复用 registry 在册实例（见 _ensure_emit_fail_counter）
             counter = pipeline_event_emit_fail_total = _ensure_emit_fail_counter()
         if counter is None:
             return
@@ -1902,8 +1767,6 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
                                  skip_debounce=True, clear_self_loop=True,
                                  reason=reason, refresh_binding=refresh_binding)
         else:
-            # 显式传入 refresh_binding：缺省 True（按节点绑定自愈），False 为原样重放，
-            # 不能依赖 _redispatch_event 的缺省值——否则显式 False 会被缺省覆盖。
             _event_kwargs = dict(seq=seq, local_only=local_only, user=user,
                                  skip_debounce=skip_debounce,
                                  refresh_binding=refresh_binding)
@@ -1930,8 +1793,6 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
             _redispatch_replay_store(seq, 500, _detail, local_only=local_only)
             _redispatch_log_failure(seq, _detail)
         raise HTTPException(status_code=500, detail=_detail) from _e
-    # Issue #4965（Spec-P1）：重派真正成功后才清除自循环标记并写审计，避免
-    # 「已清除未重派」半完成态；重派失败在上一段已 raise，标记保持原样。
     if clear_self_loop:
         _cleared = _finalize_self_loop_clear(seq, user, reason)
         if _cleared and isinstance(_result, dict):
@@ -2047,7 +1908,7 @@ def _redispatch_a2a_event(seq: int, evt: dict):
         try:
             from src.domains.mgmt.public import get_repo_bot_token_no_global
             _bot_token = get_repo_bot_token_no_global(_repo_key) or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
             pass
         _target = _a2ad.resolve_a2a_dispatch_target(0)
         _a2a_base = (_target.get("base") or "").rstrip("/")
@@ -2061,8 +1922,6 @@ def _redispatch_a2a_event(seq: int, evt: dict):
                 reason=_target.get("reason") or "A2A base_url unresolved",
                 source=_source, candidates=_candidates)
         if not _target.get("verified"):
-            # 回退命中且候选均不可派发：短路（不发 POST），回执 422 +
-            # candidate_base_url/source/upstream_status/reason。
             raise _a2ad.A2AUnavailable(
                 f"A2A 候选基址不可派发：{_a2a_base}",
                 base_url=_candidate_base or _a2a_base, source=_source,
@@ -2083,7 +1942,7 @@ def _redispatch_a2a_event(seq: int, evt: dict):
                 from src.domains.mgmt.public import set_meta_value as _smv
                 import time as _tm
                 _smv(f"redispatch:{seq}", str(_tm.time()))
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
                 pass
             from src.domains.runtime.event_store import mark_event_redispatch_of as _mark_redisp
             _mark_redisp(_new_seq, seq)
@@ -2096,7 +1955,6 @@ def _redispatch_a2a_event(seq: int, evt: dict):
     except _a2ad.A2ADispatchError as _de:  # noqa: BLE001 — 已分类，逐档映射
         _code = _a2ad.classify_dispatch_http_status(_de)
         _detail = _de.as_detail(_code)
-        # 补齐候选基址 / 来源（异常自身可能没带，回落到解析结果）。
         if not _detail.get("candidate_base_url"):
             _detail["candidate_base_url"] = (_target.get("candidate_base_url")
                                              or _de.base_url or "")
@@ -2137,8 +1995,6 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     from src.domains.runtime.event_store import update_event_status
 
     def _fail(reason: str, code: int):
-        # Issue #6048：重派入队失败属于 agent_tasks 创建/入队失败——走统一 fail-closed
-        # 收口（failure_info.error_code=CREATE_TASK_FAILED + 指标），不再只写 result。
         log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
@@ -2147,7 +2003,7 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
             _repo_key = ""
             try:
                 _repo_key = str(enqueue_kwargs.get("repo_key") or "")
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
                 pass
             record_create_task_failure("enqueue_failed", _repo_key, seq, reason)
             fail_event(seq, reason, diag={
@@ -2212,13 +2068,10 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
     _event_type = (event_type or old.get("event_type") or "").strip()
     _pool_exp = pool_explicit if pool_explicit is not None else old.get("pool_explicit")
     if _pool_exp is None:
-        # 未迁移旧库无该列 → 按来源推导（scene/directed → 1），不猜「非空即显式」
         try:
             from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_ev
             _pool_exp = _rpe_ev(pool_engine_ids, old.get("pool_engine_source") or "")
         except Exception as _rpe_exc:
-            # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
-            # WARNING + 堆栈。
             log.warning(f"resolve_pool_explicit fallback failed, defaulting "
                         f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
                         exc_info=True)
@@ -2232,9 +2085,6 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         agent_type=old.get("agent_type") or "",
         skill=old.get("skill") or "",
         skill_id=old.get("skill_id") or 0,
-        # Issue #4040：重派沿用旧任务的按名解析口径（场景任务 False 不得在重派时
-        # 退回默认 True 重新绑定同名个人技能）。缺列/无值按默认安全方向取 0
-        # （只认 repo→official）——个人档必须显式开启，与 resolve_skill_id 同向。
         allow_user=bool(int(old.get("skill_allow_user")
                             if old.get("skill_allow_user") is not None else 0)),
         prompt=old.get("prompt") or "",
@@ -2252,7 +2102,6 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         pool_engine_ids=pool_engine_ids,
         pool_selector=pool_selector,
         pool_engine_source=old.get("pool_engine_source") or "",
-        # Issue #5978：重派沿用原显式集合标记（不回落为广播）
         pool_explicit=_pool_exp,
     )
 
@@ -2296,8 +2145,6 @@ def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
     _agent_type = old.get("agent_type") or evt.get("agent_type") or ""
     _skill = old.get("skill") or ""
     _issue_id = evt.get("issue_id") or old.get("issue_id") or ""
-    # Issue #5999：soul-only 任务原任务无 skill，不得回退 agent_type 当技能；Soul 正文
-    # 从事件或场景节点补齐，重建 prompt 时透传。
     _soul = str(evt.get("_soul") or "").strip()
     _soul_name = str(evt.get("_soul_name") or "").strip()
     if not _soul:
@@ -2305,7 +2152,7 @@ def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
         try:
             from src.api.session_store import get_issue_scene
             _scene_id, _scene_uid = get_issue_scene(_repo_key, _issue_id)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
             pass
         _soul, _scene_soul_name = _resolve_scene_soul_binding(
             _repo_key, _agent_type, _issue_id,
@@ -2413,9 +2260,6 @@ def _resolve_scene_skill_binding(repo_key: str, agent_type: str, issue_id: str,
             if res.get("skill_id"):
                 skill_id = int(res["skill_id"])
         except Exception as e:
-            # Issue #6820 B：节点绑定读取/解析失败时不得沿用节点原始 (skill, skill_id)——
-            # 那会把重派标成 refreshed 却可能复刻 id 错档。返回空绑定，让
-            # _refresh_task_binding 落 binding_degraded 并沿用原载荷。
             log.warning(f"[redispatch] refresh binding: skill dispatch resolve "
                         f"failed (degrade to original payload): {e}")
             return "", 0, scene_id, scene_uid
@@ -2521,8 +2365,6 @@ def _refresh_task_binding(old: dict, evt: dict, refresh_binding: bool):
     if not refresh_binding:
         return old, info
     if not old:
-        # 无关联任务（事件级/onboarding 重建）：回执仍标注场景当前绑定，刷新语义由
-        # 下游标准链路（A2A/run_pipeline）按场景现配置自然生效。
         skill, skill_id, scene_id, _scene_uid = _resolve_scene_skill_binding(
             evt.get("repo_key") or "", evt.get("agent_type") or "",
             evt.get("issue_id") or "")
@@ -2603,7 +2445,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         reason=reason, refresh_binding=refresh_binding)
 
 
-
 class ConversationMessage(BaseModel):
     message: str
 
@@ -2645,8 +2486,6 @@ def a2a_redo_scene(seq: int, user: dict = Depends(require_no_session_token)):
                     break
         except Exception as e:
             log.warning(f"[a2a-redo] scene check failed: {e}")
-        # 上游提示（2026-10-12）：该 Issue 已 completed 过的 agent 集合——
-        # 补发给它们 = 重跑已完成的阶段（防手误，仅提示不拦截；合法回退仍放行）
         try:
             from src.kernel.session_manager import db_lock
             db = _rt_db
@@ -2680,9 +2519,6 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的目标 Agent"})
 
     _guard_trace_target(seq)
-    # 1) 事件存在 + （已完成 / 已取消）+ 真实 Issue（PR 订阅伪 Issue 不允许 A2A）
-    # Issue #5248：级联取消后已完成节点需轻量交棒——cancelled 源事件不再一律 409；
-    # 仍保留归属校验与幂等（见步骤 2/3），只补发 a2a_event，不重跑原节点。
     evt = _load_event(seq)
     if evt.get("status") not in ("completed", "cancelled"):
         raise HTTPException(status_code=409, detail={"code": 409, "message": "仅已完成或已取消事件可补发 A2A（运行中防双跑，失败请用重新派发）"})
@@ -2693,7 +2529,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     from src.api.deps import check_repo_write_access
     check_repo_write_access(user, evt.get("repo_key", "") or "", "repo.task.cancel")
 
-    # 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
+# 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
     from src.domains.mgmt.public import get_meta_value, set_meta_value
     _mk = f"a2a-redo:{seq}:{agent_name}"
     _last = get_meta_value(_mk) or ""
@@ -2702,7 +2538,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     try:
         if _last and _time.time() - float(_last) < 30:
             raise HTTPException(status_code=409, detail={"code": 409, "message": "已补发过该 Agent，请 30s 后再试"})
-    except ValueError:
+    except ValueError:  # best-effort: display title fallback
         pass
 
     repo_key = evt.get("repo_key", "") or ""
@@ -2715,23 +2551,18 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     from src.domains.runtime.routes.webhook import a2a_endpoint, A2AHandoffBody
     _exclude_seq = int(body.exclude_event_seq or 0)
     if not _exclude_seq:
-        # 缺省自排除源事件自身；显式传入优先。
         _exclude_seq = int(seq or 0)
     _a2a_body = A2AHandoffBody(agent=agent_name, payload={
         "repository": repository,
         "account": actor,
         "issue_number": issue_id,
         "pr_number": "",
-        # Issue #5168：显式携带被补发源事件 seq 与结构化补发标记，由 /api/a2a
-        # 补发分支解析源事件并继承 pr_number/issue_number、回填 source_seq/ref_seq。
         "source_event_seq": int(seq or 0),
         "compensated_by": f"manual:{user.get('username', '')}",
         "exclude_event_seq": _exclude_seq,
-        # D5 评审修正③：手工路径必传 compensated_by=manual+操作用户（不给默认值，防审计底线被稀释）；
-        # 结构化标记见上方 compensated_by，context 文案仅保留人工说明。
         "context": f"用户手动补发 A2A[compensated_by=manual:{user.get('username', '')}]：原事件 seq={seq}（{evt.get('agent_type') or 'agent'}）已完成但未交办下游，请基于该事件结论继续处理。",
     })
-    _res = await a2a_endpoint(None, _a2a_body, _redo_user)  # type: ignore[arg-type]  # jwt 分支不读 request
+    _res = await a2a_endpoint(None, _a2a_body, _redo_user)  # type: ignore[arg-type] # jwt 分支不读 request
     if not isinstance(_res, dict):
         import json as _rjson
         _raw = getattr(_res, "body", b"") or b""
@@ -2742,7 +2573,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         except Exception:
             _res = {"status": "error", "message": "A2A 返回解析失败"}
 
-    # 5) 记录幂等时间戳（仅真实入队/拦截都记，防连点）
+# 5) 记录幂等时间戳（仅真实入队/拦截都记，防连点）
     set_meta_value(_mk, str(_time.time()))
     log.info(f"[a2a-redo] seq={seq} → agent={agent_name} by={user.get('username', '')}: {_res}")
     return _res
@@ -2762,7 +2593,6 @@ def _load_event(seq: int) -> dict:
         except Exception:
             row = None
     if not row:
-        # 返回当前最大 seq 供前端回退
         try:
             with runtime_read(_rt_db) as c:
                 c.execute("SELECT MAX(seq) FROM events")
@@ -2858,13 +2688,12 @@ def _cancel_issue_tasks(repo_key: str, issue_id: str) -> int:
         try:
             cancel_task(tid)
             cancelled += 1
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_cancel_issue_tasks: swallowed exception: {_swallow_e}")
+            _record_swallowed("events._cancel_issue_tasks")
     return cancelled
 
 
-# 会话类数值 env 兜底读取：非法值（非数字/空串）回退默认值，避免导入期
-# ValueError 炸进程（与 _env_int 家族同口径）。
 def _conv_env_float(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, str(default)))
@@ -2872,7 +2701,6 @@ def _conv_env_float(name: str, default: float) -> float:
         return default
 
 
-# Fix 2：直接执行的无输出超时（每次收到事件重置计时；超过则判定疑似挂起）
 _CONV_NO_OUTPUT_TIMEOUT = _conv_env_float("CONVERSATION_NO_OUTPUT_TIMEOUT", 300.0)
 
 
@@ -2938,7 +2766,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                         task_id=conv_task_id, generate_status=1 if conv_task_id else None)
     yield ("thinking", "正在连接 agent...")
 
-    # 会话复用：issue 级会话（无 issue 回退 repo 级），见 event-conversation-design.md §3.2.1
     issue_num = _issue_num_from(issue_id)
     issue_sess_id = ""
     oc_session_id = ""
@@ -2971,7 +2798,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
     final_text = ""
     new_oc = oc_session_id
 
-    # 引擎选择：按 issue 会话的 runtime_id 判断（credential_id=0 强制 direct）
     _conv_agent_sid = ""
     _conv_rid = 0
     from src.kernel.session_manager import db_lock as _conv_db_lock
@@ -2987,8 +2813,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
     _conv_kind = runtime_execution_kind(_conv_rid) if _conv_rid else EXEC_MODE_DIRECT
 
     if _conv_kind != EXEC_MODE_DIRECT:
-        # 队列模式：入队 + 轮询（打字机效果降级，任务终态一次返回）
-        # 技能随任务下发（Fix A）：event-dialogue 打包进 skill_files → worker 物化到 DEVOPS_SKILLS_DIR
         yield ("thinking", "任务已入队，等待 worker 执行...")
         runtime_id = _conv_rid
         agent_sid = _conv_agent_sid
@@ -2999,8 +2823,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
             from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
             ws = get_agent_workdir(repo_key, agent_type, issue_id)
             os.makedirs(ws, exist_ok=True)
-            # 路由对齐 _enqueue_pipeline_task：pick_engine 按引擎集合/会话主引擎选引擎
-            # （专属→全局→本机；无则跳过，不再回落硬编码默认）
             try:
                 from src.domains.runtime.engine.engine_select import pick_engine
                 runtime_id = pick_engine(repo_key, agent_type, fallback_runtime_id=runtime_id or 0) or 0
@@ -3011,8 +2833,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                 if not is_plugin_mode():
                     final_text = "（对话执行失败：无可用引擎/会话）"
             else:
-                # 重派丢 env 修复（2026-10-10 事故）：对话入队同样补全 env_extra
-                # （此前未传 → 无 GRAPE_SERVER_URL/REPO_* 等基础变量）
                 from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
                 _conv_env = _bte(repo_key=repo_key, agent_type=agent_type,
                                  issue_id=issue_id or "", runtime_id=runtime_id or 0,
@@ -3032,7 +2852,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                     env_extra=_conv_env,
                     pool_agent_type=agent_type if not runtime_id else "",
                 )
-                # Fix C：超时/失败要有回显与清理，不再 30 分钟静默
                 task = None
                 failed = False
                 try:
@@ -3045,7 +2864,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                     failed = True
                     cancel_task(tid)
                     final_text = f"（对话执行失败：{e}）"
-                # Fix 2：超时/失败后清空 issue 会话，避免下轮复用挂起会话
                 if failed and issue_sess_id:
                     from src.api.session_store import update_issue_session
                     update_issue_session(issue_sess_id, runtime_session_id="")
@@ -3055,12 +2873,11 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                         import json as _json
                         usage = _json.loads(task.get("usage_json") or "{}") or {}
                         new_oc = usage.get("session_id") or oc_session_id
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - best-effort: fallback parse/default value, main path continues
                         pass
         else:
             final_text = "（对话执行失败：无可用 runtime/会话）"
     else:
-        # direct：SSE 流式；cwd 用该 issue 的 agent 目录（Fix 1）；无输出超时则重置会话重试一次（Fix 2）
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
         ws = get_agent_workdir(repo_key, agent_type, issue_id)
         os.makedirs(ws, exist_ok=True)
@@ -3075,7 +2892,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
             else:
                 yield (kind, data)
         if result is None and oc_session_id:
-            # Fix 2：复用的 issue 会话疑似挂起 → 重置会话后以全新会话重试一次
             from src.api.session_store import update_issue_session
             if issue_sess_id:
                 update_issue_session(issue_sess_id, runtime_session_id="")
@@ -3152,7 +2968,6 @@ def delete_event_knowledge(seq: int, scope: str, user: dict = Depends(require_no
     _ag = agent_type if scope == "issue_agent" else ""
     _in = issue_num if scope != "project" else 0
 
-    # Issue #100: issue/issue_agent 级必须有 issue_id
     if scope != "project" and _in == 0:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "该事件无关联 Issue，无法删除 issue/issue_agent 级知识"})
 
@@ -3168,11 +2983,9 @@ def delete_event_knowledge(seq: int, scope: str, user: dict = Depends(require_no
             for obs_key in _mgmt_public_obs.knowledge_obs_keys_scoped(
                     evt["repo_key"], scope, _ag, _in):
                 storage.delete_object(obs_key)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort: best-effort enrichment/logging, failure already handled
         pass
 
-    # 3. 删 DB 记录（agent_shared_knowledge + scene_knowledge_ref）
-    # P3-5b：知识表是 mgmt 基表；runtime 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_kdel
     _mg_kdel = _mgmt_lib_kdel(foreign_only=True)
     if _mg_kdel is not None:
@@ -3189,7 +3002,6 @@ def delete_event_knowledge(seq: int, scope: str, user: dict = Depends(require_no
             return {"ok": True, "scope": scope, "message": "知识已删除"}
         except Exception as _e_kdel:
             log.warning(f"event knowledge delete via lib failed, fallback to owner primitives: {_e_kdel}")
-    # 兜底（单库 / 跨域写通道不可用）：同一份删除语句在 mgmt public，单事务先删 ref 再删主表
     from src.domains.mgmt import public as _mgmt_public_kdel
     _mgmt_public_kdel.delete_event_knowledge_any(evt["repo_key"], scope, _ag, _in)
 
@@ -3246,26 +3058,12 @@ import uuid as _conv_uuid
 _conv_tasks: dict = {}
 _conv_tasks_lock = _conv_threading.RLock()
 
-# Issue #5429：会话级串行队列。键=anchor_seq（同一事件对话串行），
-# _conv_active 记录每个会话当前持有执行权的 task_id，_conv_queues 记录排队 task_id。
 _conv_active: dict = {}
 _conv_queues: dict = {}
-# DB 兜底「生成中」的最长保留窗口：超过即视为服务中断（与 stall 阈值一致）。
-# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
-#   _CONV_DB_RUNNING_STALE_SEC=600 <undecided: 需要「DB 生成中→流端真实产出」
-#     空窗分布（p99）实测来收敛（过短误判中断，过长卡 SSE 等待）>
-#   _CONV_HEARTBEAT_INTERVAL_SEC=12 <undecided: 需要代理/网关空闲断连窗口实测
-#     （心跳须小于该窗口并留余量）>
-#   _CONV_STREAM_TIMEOUT_SEC=300 <undecided: 需要会话流式总时长分布（p95）
-#     实测来收敛>
-# 均有 env override（CONVERSATION_*），测量到位后收敛最终值
-# （登记于 docs/issue-5416/pending-values.md 代登记节，归属 Issue #5429）。
 _CONV_DB_RUNNING_STALE_SEC = _conv_env_float("CONVERSATION_DB_RUNNING_STALE_SEC", 600.0)
-# SSE 空闲心跳间隔与流总超时（秒）
 _CONV_HEARTBEAT_INTERVAL_SEC = _conv_env_float("CONVERSATION_HEARTBEAT_INTERVAL_SEC", 12.0)
 _CONV_STREAM_TIMEOUT_SEC = _conv_env_float("CONVERSATION_STREAM_TIMEOUT_SEC", 300.0)
 
-# 清理过期任务（>30 分钟）
 def _cleanup_conv_tasks():
     with _conv_tasks_lock:
         now = _conv_time.time()
@@ -3351,9 +3149,6 @@ def _conv_elapsed_seconds(created_at, finished_at=None, now=None) -> int:
         return 0
     try:
         from datetime import datetime, timezone
-        # DB created_at 为无时区墙钟：MySQL=CST(+08:00)、SQLite=UTC，必须交由
-        # normalize_event_time 按 backend 语义归一化后再取 UTC 时间戳，否则
-        # MySQL 下按 UTC 解析会使 elapsed 恒 0、中断阈值永不触发（AC5）。
         normalized = normalize_event_time(created_at)
         dt = datetime.fromisoformat(str(normalized).replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -3379,7 +3174,6 @@ async def submit_conversation(seq: int, body: ConversationMessage, user: dict = 
     conv_task_id = "conv_" + _conv_uuid.uuid4().hex[:12]
     username = user.get("username") or ""
 
-    # 写 user 消息（带 task_id + generate_status=1）
     _add_thread_message(seq, evt["repo_key"], evt["issue_id"], evt["agent_type"],
                         "user", body.message.strip(), username,
                         task_id=conv_task_id, generate_status=1)
@@ -3393,7 +3187,6 @@ async def submit_conversation(seq: int, body: ConversationMessage, user: dict = 
             "created_at": _conv_time.time(), "finished_at": 0,
         }
 
-    # Issue #5429：同会话串行门禁——上一条未终态时排队，不并发执行
     should_start, position = _conv_register_task(seq, conv_task_id)
     loop = asyncio.get_running_loop()
     if not should_start:
@@ -3431,9 +3224,6 @@ def _execute_conv_task(task_id: str, loop):
     _mu = None
     try:
         evt = _load_event(seq)
-        # R20.15.4: 更新 devops_agent_session.last_active_at → 让 check_running_task
-        # session 兜底查询能命中（event dialogue 不创建 agent_tasks 行，
-        # 自循环检测条件4依赖 session 兜底覆盖 event dialogue 执行窗口）。
         try:
             from src.kernel.session_manager import db_lock as _sdbl
             _sdb = _rt_db
@@ -3446,8 +3236,9 @@ def _execute_conv_task(task_id: str, loop):
                     (datetime.now(timezone.utc).isoformat(), repo_key, agent_type),
                 )
                 _sdb.commit()
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_execute_conv_task: swallowed exception: {_swallow_e}")
+            _record_swallowed("events._execute_conv_task")
         from src.domains.runtime.agents.executor import stream_devops_agent
         _worker_final_text = ""
         repo_key = evt["repo_key"]
@@ -3486,7 +3277,6 @@ def _execute_conv_task(task_id: str, loop):
         from src.domains.runtime.pipeline.event_pipeline import resolve_actor_account
         account = resolve_actor_account(evt, repo_key)
         _worker_final_text = ""
-        # 用量采集（审计 2026-10-17）：本机直跑的事件对话以前不记 token
         _conv_error_detail = ""
         from src.domains.insight.public import master_usage_for_task as _master_for_task
         _mu = _master_for_task(task_id, "hermes", cwd=ws, session_id=oc_session_id,
@@ -3528,7 +3318,6 @@ def _execute_conv_task(task_id: str, loop):
         _conv_error_detail = str(e)[:500]
         loop.call_soon_threadsafe(_push_conv_event, task_id, "error", _worker_final_text)
 
-        # R20.8b.1: 401 标记——防止 token 过期后用户重发 event dialogue 死循环
     try:
         if repo_key and _conv_error_detail:
             _err_lower = _conv_error_detail.lower()
@@ -3565,8 +3354,6 @@ def _execute_conv_task(task_id: str, loop):
                 t["finished_at"] = _conv_time.time()
                 if not _conv_failed:
                     t["events"].append({"type": "done", "data": _worker_final_text})
-        # R20.15.5: event dialogue 完成后将 session 置 idle → check_running_task
-        # session 兜底不再命中 → 用户后续评论可正常触发流水线（R21.7.1）。
         try:
             from src.kernel.session_manager import db_lock as _sdbl
             _sdb = _rt_db
@@ -3578,12 +3365,11 @@ def _execute_conv_task(task_id: str, loop):
                     (repo_key, agent_type),
                 )
                 _sdb.commit()
-        except Exception:
-            pass
+        except Exception as _swallow_e:
+            log.warning(f"_execute_conv_task: swallowed exception: {_swallow_e}")
+            _record_swallowed("events._execute_conv_task")
         if not _conv_failed:
             loop.call_soon_threadsafe(_push_conv_event, task_id, "done", _worker_final_text)
-        # 用量落台账：放在**最后**（客户端已收到 done、DB 已写），1s 短重试不拖慢任何用户可见动作。
-        # `_mu` 可能因前置步骤失败而未创建 → 判空 + 吞异常。
         if _mu is not None:
             _mu.finish(session_id=oc_session_id)
     finally:
@@ -3619,7 +3405,6 @@ def conv_task_status(task_id: str, user: dict = Depends(require_no_session_token
                 payload["queue_position"] = _conv_queue_position(task.get("seq", 0), task_id)
             return payload
 
-    # 2. DB 兜底（event_thread by task_id）
     from src.kernel.session_manager import db_lock
     db = _rt_db
     with db_lock:
@@ -3640,7 +3425,6 @@ def conv_task_status(task_id: str, user: dict = Depends(require_no_session_token
                         "elapsed": _conv_elapsed_seconds(created_at)}
     if has_user and not has_agent:
         elapsed = _conv_elapsed_seconds(created_at)
-        # 未超过中断阈值：可能在本进程外仍在执行，返回 running 而非误判失败
         if elapsed < _CONV_DB_RUNNING_STALE_SEC:
             return {"task_id": task_id, "status": "running", "result": "",
                     "created_at": created_at, "elapsed": elapsed}
@@ -3689,7 +3473,7 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
                 return
             missing = task is None
         if missing:
-            # 内存缺失（跨进程/重启）：回落 DB 返回终态，而不是空流立即结束
+# 内存缺失（跨进程/重启）：回落 DB 返回终态，而不是空流立即结束
             user_row, agent_row = _db_lookup()
             if agent_row:
                 gen = agent_row[1]
@@ -3701,8 +3485,6 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
             if not user_row:
                 yield _sse({"type": "error", "text": "任务不存在"})
                 return
-            # 用户行存在但无 agent 行：可能是其它进程仍在执行，带心跳等待终态
-        # 实时追加新事件（带心跳保活）
         timeout = _wt.time() + _CONV_STREAM_TIMEOUT_SEC
         heartbeat_interval = _CONV_HEARTBEAT_INTERVAL_SEC
         while _wt.time() < timeout:
@@ -3722,7 +3504,6 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
             if done:
                 break
             if not task:
-                # 跨进程：轮询 DB 终态，超过中断阈值则报错
                 user_row, agent_row = _db_lookup()
                 if agent_row:
                     if agent_row[1] == 2:
@@ -3755,8 +3536,6 @@ def add_knowledge(seq: int, body: KnowledgeBody, request: Request):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "scope 必须为 project/issue/issue_agent"})
     if not (body.content or "").strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "content 必填"})
-    # Issue #358：agent 写入路径也加大小校验，与 member 手动创建/更新对齐
-    # Issue #372：报错文案追加配置方法提示，与 member 创建/更新口径一致
     from src.domains.mgmt.public import max_content_bytes, format_content_limit, content_limit_config_hint
     _mcb = max_content_bytes()
     if len((body.content or "").encode("utf-8")) > _mcb:
@@ -3766,7 +3545,6 @@ def add_knowledge(seq: int, body: KnowledgeBody, request: Request):
     task_id = write_knowledge(repo_key=evt["repo_key"], scope=body.scope, content=body.content,
                          status=body.status or "accepted", agent_type=evt["agent_type"],
                          issue_num=issue_num, source_seq=seq, created_by="agent")
-    # 对话产出：线程留痕（📌 知识沉淀）
     if task_id:
         _add_thread_message(seq, evt["repo_key"], evt["issue_id"], evt["agent_type"], "system",
                             f"📌 已提交 {body.scope} 级知识沉淀任务：{body.content}")
@@ -3792,9 +3570,7 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     if allowed.get(to_stage, 0) >= allowed.get(cur, 0):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"只能回退到更早阶段（当前 {cur}）"})
     cancelled = _cancel_issue_tasks(evt["repo_key"], issue_id)
-    # Issue #2419（#2419 移植）：流程回退入审核点 → 通知包装（真实变更才推 🔎 卡片）
     set_issue_stage_with_notify(evt["repo_key"], issue_id, to_stage, evt["agent_type"])
-    # 对话产出：线程留痕（🔄 流程操作）
     _add_thread_message(seq, evt["repo_key"], issue_id, evt["agent_type"], "system",
                         f"🔄 流程干预：回退到 {to_stage} 阶段，取消 {cancelled} 个任务")
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
@@ -3813,7 +3589,6 @@ def list_events(owner: str, repo: str,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates_ci, same_repo_key
     repo_key = to_repo_key(f"{owner}/{repo}")
-    # 候选键卡派生 + 仓登记实际大小写（Issue #3397：全小写路径也要命中实际大小写行）
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
     _enforce_repo_session_read_scope(user, _cand)
@@ -3828,9 +3603,6 @@ def list_events(owner: str, repo: str,
     _repo_keys = sorted(_cand)
     _rk_placeholders = ",".join("?" * len(_repo_keys))
 
-    # Issue #6027：`issue_number` 为 `issue` 的兼容别名（与 issues 组命名一致）。
-    # 两参数同传时必须归一后指向同一目标，否则显式 400（不静默取其一，避免调用方
-    # 误以为过滤条件生效）。归一化只经内核 canonical_issue_ref，不在路由内联规则。
     if issue is not None and issue_number is not None:
         if canonical_issue_ref(issue) != canonical_issue_ref(issue_number):
             raise HTTPException(status_code=400, detail={
@@ -3843,45 +3615,23 @@ def list_events(owner: str, repo: str,
     if status:
         where_clauses.append("e.status=?")
         params.append(status)
-    # Issue #4162：可选 issue 过滤——归一化/候选集**只**经内核
-    # （canonical_issue_ref / issue_id_candidates），本路由不再内联 # 处理规则；
-    # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
-    # 判据用 `is not None`（Annotated 声明的默认值就是 None，不依赖 isinstance 猜默认对象）。
     if issue is not None:
         _issue_ids = issue_id_candidates(issue)
         if not _issue_ids or canonical_issue_ref(issue) == "#0":
             return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
         where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
         params.extend(_issue_ids)
-        # QA P2-1：与 issues 视图同口径——issues 的 _group_events_by_issue 排除
-        # entity_type='pull_request'（Issue #252），PR 类事件以「关联 issue 的 #N +
-        # entity_type='pull_request'」落库（event_pipeline.py:2880/2940-2945）。
-        # 此处若只按 issue_id 匹配，同一 Issue 的事件数就会大于
-        # issues detail.events_count / issues events.total，文档「与 issues 视图计数一致」
-        # 随之失真。`#pr_<n>` 伪 id 不受该条影响（伪 id 行本身即 PR 实体，走透传分支）。
-        # COALESCE：历史行 entity_type 可能为 NULL，`!=` 会把 NULL 行一并误杀。
         if not is_pr_subscription_ref(issue):
             where_clauses.append("COALESCE(e.entity_type,'')!='pull_request'")
-    # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
-    # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
-    # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
     if seq is not None:
         where_clauses.append("e.seq=?")
         params.append(seq)
 
-    # Issue #6537：事件执行引擎归属——取该事件最新一次带 runtime_id 的任务
-    # （agent_tasks.runtime_id>0，广播/未认领的 0 不算）。与 detail 一致，只认
-    # 与事件同仓库/同角色的任务（Issue #6573）：seq 借号时不会把他引擎的
-    # runtime 回填到本事件。事件 agent_type 为空时不限角色。
     _rt_id_sub = ("(SELECT t.runtime_id FROM agent_tasks t WHERE t.event_seq=e.seq "
                   "AND t.repo_key=e.repo_key "
                   "AND (e.agent_type IS NULL OR e.agent_type='' OR t.agent_type=e.agent_type) "
                   "AND t.runtime_id IS NOT NULL AND t.runtime_id>0 "
                   "ORDER BY t.created_at DESC, t.id DESC LIMIT 1)")
-    # Issue #6537：引擎维度过滤。engine_type 展开成 canonical+aliases，匹配
-    # ``agent_runtimes.name`` 的两种形态：本地 worker 上报的一段 canonical 名（等值），
-    # 云引擎四段 ``engine:template:provider:provider_id``（首段命中 ``name:%``）。
-    # 以冒号切首段，``codearts`` 不会吞 ``codearts-acp``（两者首段不同）。
     if runtime_id is not None:
         where_clauses.append(f"{_rt_id_sub}=?")
         params.append(runtime_id)
@@ -3890,8 +3640,6 @@ def list_events(owner: str, repo: str,
         _et_names = engine_type_query_names(engine_type)
         if not _et_names:
             return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
-        # 用户输入可能是未注册引擎名，拼 LIKE 模式前按 mysql_compat 规则 3 转义并声明
-        # ESCAPE '|'：未转义时 `%`/`_` 会被当通配符（如 engine_type=% 匹配一切带冒号的名字）。
         _et_match = " OR ".join("(ar.name=? OR ar.name LIKE ? ESCAPE '|')" for _ in _et_names)
         where_clauses.append(
             f"EXISTS (SELECT 1 FROM agent_runtimes ar WHERE ar.id={_rt_id_sub} AND ({_et_match}))")
@@ -3905,13 +3653,7 @@ def list_events(owner: str, repo: str,
             c.execute(f"SELECT COUNT(*) FROM events e WHERE {where_sql}", params)
             total = c.fetchone()[0]
 
-            # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
-            # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
             offset = 0 if seq is not None else (page - 1) * page_size
-            # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
-            # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
-            # Issue #6831：行归属改由 EventEngineAttribution 解析（与 detail 同链），
-            # 故额外取 e.repo_key / e.runtime / e.scene_id 供批量归属。
             c.execute(
                 f"SELECT e.seq, e.event_type, e.agent_type, e.title, e.summary, e.status, e.created_at, "
                 f"e.result, e.issue_id, "
@@ -3951,18 +3693,6 @@ def list_events(owner: str, repo: str,
 
     return {"events": events, "total": total, "page": page, "page_size": page_size, "seq_scope": "live"}
 
-
-# ===== Issue #596 P1：B 进程操作端点子路由（ops_router） =====
-# 三进程拆分（grape-three-process-split-design.md §4.1.2 / §2.2）：
-# - GET 查看端点（detail/thread/task status/stream/list、a2a-redo/scene）归 A 进程
-#   （grape_server.py 加载本文件完整 `router`）；
-# - 操作端点（terminate/redispatch/a2a-redo/chat 发送/knowledge 写入/flow reset 等
-#   直接触发事件处理层的 POST/DELETE）归 B 进程（grape_event_server.py 加载
-#   `ops_router`）——重派类操作调用 run_pipeline / enqueue，属 B 的入队职责。
-# 单进程兼容模式（main.py）加载完整 `router`（A+B 全量），行为不变。
-#
-# 实现方式：与 runtime_view.py 同款「原函数对象复用注册」——单一实现源，
-# 改一处两端生效；路径/operation_id 与原定义一致。
 
 ops_router = APIRouter(prefix="/api/events", tags=["events"])
 
