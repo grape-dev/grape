@@ -13,6 +13,7 @@ start 额外做 `check_repo_access`（接管 token 本身不走 admin 豁免）�
 """
 
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -170,6 +171,7 @@ def _require_user_git_token(user: dict, repo_key: str) -> None:
 
 @router.post("/sessions", operation_id="takeover_start",
              summary="Start takeover (atomic hand-off of a running task)")
+@audited
 def start_takeover(body: StartBody, request: Request,
                    user: dict = Depends(require_no_session_token)):
     """开始接管：找任务 → 取消 → 标记 takeover → 签发 tko_ → 返回 bundle。"""
@@ -270,6 +272,7 @@ def get_takeover(session_id: str, renew: int = 0,
 
 @router.post("/sessions/{session_id}/progress", operation_id="takeover_progress",
              summary="Report progress from the local session (written to task_messages)")
+@audited
 def takeover_progress(session_id: str, body: ProgressBody,
                       user: dict = Depends(require_user_or_takeover)):
     try:
@@ -325,6 +328,7 @@ def takeover_progress(session_id: str, body: ProgressBody,
 
 @router.post("/sessions/{session_id}/attach", operation_id="takeover_attach",
              summary="Attach the local session id (so the panel can jump back to it)")
+@audited
 def takeover_attach(session_id: str, body: "AttachBody",
                     user: dict = Depends(require_no_session_token)):
     try:
@@ -338,6 +342,7 @@ def takeover_attach(session_id: str, body: "AttachBody",
 
 @router.post("/sessions/{session_id}/request-finish", operation_id="takeover_request_finish",
              summary="Local agent reports completion (content only; user still confirms the hand-off)")
+@audited
 def takeover_request_finish(session_id: str, body: RequestFinishBody,
                             user: dict = Depends(require_user_or_takeover)):
     """agent（tko_）提交完成内容；推进仍由用户点 finish（user_scope）授权。"""
@@ -354,6 +359,7 @@ def takeover_request_finish(session_id: str, body: RequestFinishBody,
 
 @router.post("/sessions/{session_id}/finish", operation_id="takeover_finish",
              summary="Finish the taken-over node (event finalize + stage advance + optional handoff)")
+@audited
 def takeover_finish(session_id: str, body: FinishBody, request: Request,
                     user: dict = Depends(require_no_session_token)):
     try:
@@ -377,6 +383,7 @@ def takeover_finish(session_id: str, body: FinishBody, request: Request,
 
 @router.post("/sessions/{session_id}/abort", operation_id="takeover_abort",
              summary="Abort takeover (stop only; never re-dispatch the same node)")
+@audited
 def takeover_abort(session_id: str, body: AbortBody,
                    user: dict = Depends(require_no_session_token)):
     try:

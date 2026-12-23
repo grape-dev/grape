@@ -12,6 +12,7 @@ Single source of truth for the pieces every Grape process needs:
 The legacy single-process entry (``src.api.main``) consumes this module too, so
 single-process and four-process mode share one implementation.
 """
+from src.kernel.audit.decorators import audited
 import os
 import time as _time
 import uuid as _uuid
@@ -475,6 +476,10 @@ def _attach_request_log(app: FastAPI) -> None:
             trace_id_var.reset(token_tid)
             span_id_var.reset(token_sid)
 
+    from src.api.audit_boot import maybe_install_audit
+
+    maybe_install_audit(app)
+
 
 def _run_assembly_selfcheck() -> None:
     """Issue #4887：进程入口装配能力自检（端口绑定 + 运行进程 import）。
@@ -792,6 +797,7 @@ def attach_internal_guard(app: FastAPI) -> None:
 
     @app.api_route("/internal/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                    include_in_schema=False)
+    @audited
     async def _internal_not_found(rest: str):  # noqa: ARG001
         raise HTTPException(status_code=404,
                             detail={"code": 404, "message": "internal endpoint not found"})

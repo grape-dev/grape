@@ -10,6 +10,7 @@
 出参结构 = gitcode 平台实际结构（与技能 `gitcode-api-reference.md` 一致，见 docs/openapi/10-git-repos.md）。
 """
 import fnmatch
+from src.kernel.audit.decorators import audited
 import os
 import re
 import threading
@@ -3549,6 +3550,7 @@ def list_labels(owner: str, repo: str, user: dict = Depends(get_current_user_or_
 
 
 @router.post("/{owner}/{repo}/labels", operation_id="gitrepo_labels_create", summary="Create label", description="Creates a repository label (name required, color optional).", openapi_extra=_write_idempotency_contract())
+@audited
 def create_label(owner: str, repo: str, body: LabelCreateBody, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     # 色值形态按 provider 契约开关派生（无平台枚举）：
@@ -4049,6 +4051,7 @@ def list_milestones(owner: str, repo: str, state: str = Query("all",
 
 
 @router.post("/{owner}/{repo}/milestones", operation_id="gitrepo_milestones_create", summary="Create milestone", description="Creates a repository milestone (title required; due_on is REQUIRED on GitCode/Gitee and optional on GitHub; due_on accepts YYYY-MM-DD or ISO8601 datetime — non-ISO input rejected locally with a readable 400). Provider passthrough, returns the created milestone with id; returned `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
+@audited
 def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #632：字段语义一致 → 直调透传；due_on 走 provider 契约开关归一
@@ -4109,6 +4112,7 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
 
 
 @router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
+@audited
 def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_MILESTONES_WRITE)
@@ -4286,6 +4290,7 @@ def list_issues(owner: str, repo: str, state: str = Query("open"),
 
 
 @router.post("/{owner}/{repo}/issues", operation_id="gitrepo_issues_create", summary="Create issue", description="Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).", openapi_extra=_write_idempotency_contract())
+@audited
 def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     # Issue #7088：字段先归一/校验，未声明原生映射的平台在写前拒绝，避免静默默认值。
@@ -4538,6 +4543,7 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
 
 
 @router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.", openapi_extra=_write_idempotency_contract())
+@audited
 def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody,
                  user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 §30: body 字段追加 grape-auto-comment 标记（与 create_issue_comment 一致）
@@ -4777,6 +4783,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
 
 
 @router.post("/{owner}/{repo}/issues/{number}/close", operation_id="gitrepo_issues_close", summary="Close issue", description="Closes an issue on the Git provider. Provider-adapted: GitHub PATCH state=closed; GitCode PATCH state=close with the required repo/title (title auto-fetched). Returns the updated issue, or 502 if the provider does not apply the close.", openapi_extra=_write_idempotency_contract())
+@audited
 def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
                 p: str = Depends(_provider)):
     """关闭 Issue（对外接口，供 grape-cli / agent 使用）。平台差异复用 VcsApiClient.close_issue（#209 实测）：
@@ -5065,6 +5072,7 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
 
 
 @router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create", summary="Create issue comment", description="Creates a comment on an issue (body required).", openapi_extra=_write_idempotency_contract())
+@audited
 def create_issue_comment(owner: str, repo: str, number: int | str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
@@ -5168,6 +5176,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
               summary="Updates an issue comment",
               description="Updates an issue comment body by comment id (body required). Issue #3821: mirrors the pulls comment update self-correction capability. "
                           "comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list response (compat form, resolved to note_id server-side); other forms return a readable 422.")
+@audited
 def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
@@ -5193,6 +5202,7 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
                summary="Delete issue comment",
                description="Deletes an issue comment by comment id. Issue #3821: mirrors the pulls comment delete self-correction capability. "
                            "comment_id accepts the numeric note_id or the hex id returned by the create/list response; other forms return a readable 422.")
+@audited
 def delete_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
@@ -5214,6 +5224,7 @@ def list_pulls(owner: str, repo: str, state: str = Query("open"),
 
 
 @router.post("/{owner}/{repo}/pulls", operation_id="gitrepo_pulls_create", summary="Create pull request", description="Creates a pull request (title/head/base). Provider-adapted: gitcode inner_issue_nums; github Closes #N body.", openapi_extra=_write_idempotency_contract())
+@audited
 def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(get_current_user_or_api_key),
                 p: str = Depends(_provider)):
     # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
@@ -5582,6 +5593,7 @@ def _refresh_mergeable_after_head_sync(owner: str, repo: str, number, token: str
 
 @router.post("/{owner}/{repo}/pulls/{number}/refresh", operation_id="gitrepo_pulls_refresh", summary="Refresh pull request metadata",
              description="Issue #5204: non-destructive explicit refresh. Re-reads the pull request, re-syncs head.sha to the remote head branch tip when the recorded sha is stale (same-name branch deleted and re-created, first push, force-push), recomputes merge_readiness, and returns the refreshed detail plus a `refresh` block describing what changed. Use it when an automatic push-driven resync was missed.")
+@audited
 def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
@@ -5638,6 +5650,7 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
                            "state semantics keep returning the unchanged pull request. "
                            + _agent_pull_update_scope_note()),
               openapi_extra=_pulls_update_openapi_extra())
+@audited
 def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
@@ -5735,6 +5748,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
                            "GitCode: verifies the association exists (GET PR issues list) before rewriting inner_issue_nums via PATCH; "
                            "missing association is an idempotent no-op returning unlinked=false. "
                            "GitHub: no native PR-Issue association store, always an idempotent no-op.")
+@audited
 def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
                       user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #728：关联解除端点（幂等、双参数显式校验——PR 号 + Issue 号均为路径参数）。
@@ -6224,6 +6238,7 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
 @router.put("/{owner}/{repo}/pulls/{number}/merge", operation_id="gitrepo_pulls_merge",
             summary="Merge pull request",
             description="Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint. For a same-task backfill PR that passes the controlled channel (Issue #7276), the response additionally carries a backfill field {allowed, whitelist_hit[], audit_ref}; the controlled channel is gated by env GRAPE_BACKFILL_MERGE_WHITELIST (branch-glob:file-glob,... rules separated by ';' or newline; empty/unset means every same-task self-merge is still denied).")
+@audited
 def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = None,
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #558：merge_method/title 透传（空值过滤，缺省保持 body=None 存量行为）
@@ -6581,6 +6596,7 @@ def _pr_comment_channel_closed_detail(number: int, *, linked_number: int | None,
                          "persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted "
                          "upstream snippet instead of a silent success; read back with pulls comments list before "
                          "resending.")
+@audited
 def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 R4.1: PR 评论同样追加标记
@@ -6962,6 +6978,7 @@ def _write_pull_comment_note(p: str, method: str, owner: str, repo: str, number:
                           "Issue #623 contract: comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list comment "
                           "response (compat form, auto-mapped to note_id server-side); other forms return 422. "
                           "Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).")
+@audited
 def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
@@ -6972,6 +6989,7 @@ def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, bod
 
 
 @router.delete("/{owner}/{repo}/pulls/{number}/comments/{comment_id}", operation_id="gitrepo_pulls_comments_delete", summary="Delete PR comment", description="Deletes a PR comment by comment id. Issue #563: CLI self-correction for mis-sent PR comments. comment_id accepts the numeric note_id or the hex id returned by the create/list response (gitcode/gitee: resolved to note_id server-side before DELETE; hex is rejected by those upstreams). Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).")
+@audited
 def delete_pull_comment(owner: str, repo: str, number: int, comment_id: str,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
@@ -7494,6 +7512,7 @@ class ArtifactCleanBody(BaseModel):
                          "API. `dry_run` defaults to true, so a plain call reports impact and "
                          "deletions without touching the repo. Guard hits always skip deletion "
                          "(never bypassed). Failures are returned per path, not swallowed.")
+@audited
 def clean_issue_artifacts_endpoint(owner: str, repo: str, number: int | str, body: ArtifactCleanBody | None = None,
                                    user: dict = Depends(get_current_user_or_api_key),
                                    p: str = Depends(_provider)):
@@ -7873,6 +7892,7 @@ def _discover_review_event_seq(repo_key: str, issue_number: int, pr_number: int)
                          "supplied conclusion must declare its material source and is rendered with a "
                          "source annotation. Chains without pr_number keep the issue+skill behavior and "
                          "do not call the PR/event paths.")
+@audited
 def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMaterialsBody,
                                       user: dict = Depends(get_current_user_or_api_key),
                                       p: str = Depends(_provider)):

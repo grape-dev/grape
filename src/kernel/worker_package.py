@@ -962,6 +962,7 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                # _GIT_WHEEL_SOURCES 的 git 源构建兜底。
                "devbox-sdk>=0.1",
                "DBUtils>=3.0",
+               "prometheus_client>=0.20",
                # Issue #5329：QA 工位 make lint（F811 门禁）需要 ruff，随 worker venv 预置；
                # 版本带与 pyproject [dev]/[worker] 一致，基线受 ruff 规则版本影响。
                "ruff>=0.6,<0.18"]

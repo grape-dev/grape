@@ -288,3 +288,7 @@ def install_request_middleware(app: FastAPI) -> None:
             repo_var.reset(token_repo)
             reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)
+
+    from src.api.audit_boot import maybe_install_audit
+
+    maybe_install_audit(app)

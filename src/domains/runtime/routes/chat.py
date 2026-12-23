@@ -1,4 +1,5 @@
 """Chat Agent 路由：对话、消息、配置、反馈"""
+from src.kernel.audit.decorators import audited
 
 import json, asyncio, tempfile, os, threading, time
 
@@ -314,6 +315,7 @@ class NewConversationBody(BaseModel):
     repo_key: str = ""
 
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
+@audited
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
     if body.repo_key:
         check_repo_access(user, body.repo_key)
@@ -321,6 +323,7 @@ def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_
     return {"conversation_id": cid}
 
 @router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Deletes a conversation and its messages.")
+@audited
 def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_token)):
     conv = get_conversation(conv_id)
     if not conv or str(conv["user_id"]) != str(user["id"]):
@@ -334,6 +337,7 @@ class EnsureIssueConvBody(BaseModel):
     issue_number: int
 
 @router.post("/conversations/ensure-issue", operation_id="chat_conversations_ensure_issue", summary="Ensure issue conversation", description="Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). Rebuilds a deleted 'Issue #N' conversation with task context.")
+@audited
 def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(require_no_session_token)):
     """基于 repo_key + issue_number 查找或新建任务会话（Task Center 跳转用）。
 
@@ -461,6 +465,7 @@ def _is_task_stopped(task_id: str) -> bool:
     return bool(st and st.get("status") == "cancelled")
 
 @router.post("/tasks/{task_id}/cancel", operation_id="chat_task_cancel", summary="Cancel a running chat task", description="Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.")
+@audited
 def cancel_chat_task(task_id: str, request: Request,
                       user: dict = Depends(require_no_session_token)):
     """停止本人会话当前一轮生成（Issue #7346，与 #442 撤回解耦）。
@@ -523,6 +528,7 @@ def cancel_chat_task(task_id: str, request: Request,
     return {"cancelled": True, "task_id": task_id, "terminated": terminated}
 
 @router.post("/messages/{msg_id}/recall", operation_id="chat_recall_message", summary="Recall a message", description="Soft-deletes own user message and terminates the agent execution it triggered (reuses #136 stop mechanism). The original text is kept for re-editing.")
+@audited
 async def recall_chat_message(msg_id: int, user: dict = Depends(require_no_session_token)):
     """撤回本人已发送消息（Issue #442）。
 
@@ -903,6 +909,7 @@ router.include_router(_chat_files_mod.router)
 from src.api.chat_session_env import chat_session_env_extra, chat_repo_env
 
 @router.post("/send", operation_id="chat_send", summary="Send message", description="Sends a chat message and returns the full assistant reply (text/structured).")
+@audited
 async def send_message(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations，agent 端实时从 external_identities 获取
@@ -1121,6 +1128,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     return _result
 
 @router.post("/send/stream", operation_id="chat_send_stream", summary="Send message (SSE stream)", description="Sends a chat message over SSE: data:{delta} ... then data:{done}.")
+@audited
 async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
@@ -1600,6 +1608,7 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     return {"task_id": tid, "reply": "", "conversation_id": conv_id, "queued": True}
 
 @router.post("/feedback", operation_id="chat_feedback", summary="Submit feedback", description="Submits feedback on a chat turn (seq + type + comment).")
+@audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(require_no_session_token)):
     from src.kernel.session_manager import db, db_lock
 
@@ -2010,6 +2019,7 @@ def _purge_chat_im_binding(user_id: int, gitcode_user: str, old_app_id: str,
         log.warning(f"Chat IM: unbind cleanup failed: {e}")
 
 @router.put("/config", operation_id="chat_config_update", summary="Update chat config", description="Updates chat config.")
+@audited
 async def update_chat_config(body: dict, request: Request,
                              user: dict = Depends(require_no_session_token), repo: str = ""):
     im = body.get("im", {})
@@ -2349,6 +2359,7 @@ def _persist_stopped_reply(conv_id: str, chat_task_id: str, text: str, plugins, 
 
 
 @router.post("/submit", operation_id="chat_submit", summary="Submit (task scenario)", description="Submits a chat query and immediately returns {task_id, conversation_id, status}; the agent runs in the background.")
+@audited
 async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """提交 chat 查询 → 立即返回 {task_id, conversation_id, status}。
 
@@ -2859,6 +2870,7 @@ _CHAT_TASK_TTL = 30 * 60
 
 
 @router.post("/send/async", operation_id="chat_send_async", summary="Send message (async)", description="Async message send: DB/engine work runs in executors. Local engines return a fallback stream; remote engines return task_id.")
+@audited
 async def send_message_async(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """异步发送消息：所有同步 DB/引擎操作在 run_in_executor 中执行，不阻塞 event loop。
 
@@ -3354,6 +3366,7 @@ def _user_im_installations(user_id) -> dict:
 @router.post("/im/wechat/login/start", operation_id="chat_wechat_login_start",
              summary="Start WeChat ilink QR login",
              description="Requests an ilink bot QR code and returns login_id + qrcode_img_content; poll status until confirmed.")
+@audited
 async def chat_wechat_login_start(user: dict = Depends(require_no_session_token)):
     """取微信 ilink 绑定二维码（进程内状态机 TTL 10 分钟）。"""
     from src.domains.runtime.im.adapters.wechat.login import default_login_manager

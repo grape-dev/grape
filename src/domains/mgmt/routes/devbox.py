@@ -10,6 +10,7 @@ SDK-HMAC-SHA256 签发 relay API Key（复用 devstage_client._build_auth_header
 relay 端点来自 admin config（meta devbox_relay_url）——admin 未配置=功能关闭
 （404），前端第四卡不渲染。SSRF 边界：端点是 admin 配的实例级属性，用户不可填。
 """
+from src.kernel.audit.decorators import audited
 import json
 import time
 
@@ -291,6 +292,7 @@ def devbox_credentials_install_status(user: dict = Depends(require_jwt_only)):
              "Limit: one auto-provisioned devbox credential per user; revoke "
              "first to regenerate. Relay keys are rolled back (deleted) if any "
              "step after minting fails.")
+@audited
 def create_devbox_credential(body: DevBoxAutoCredBody,
                              user: dict = Depends(require_jwt_only)):
     _relay_base()  # 404 门控（admin 未配置）

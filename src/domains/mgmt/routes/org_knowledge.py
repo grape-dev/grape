@@ -4,6 +4,7 @@
 发布/废弃 = org owner/admin。列表支持 kind/tag/q/status 过滤。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -75,6 +76,7 @@ def list_knowledge(org_id: str, kind: str = "", tag: str = "", q: str = "",
 
 @router.post("/{org_id}/knowledge", operation_id="org_knowledge_create",
              summary="Create organization knowledge (draft)")
+@audited
 def create_knowledge(org_id: str, body: KnowledgeBody,
                      user: dict = Depends(require_no_session_token)):
     org = _require_writer(user, org_id)
@@ -103,6 +105,7 @@ def get_knowledge(org_id: str, knowledge_id: int,
 
 @router.put("/{org_id}/knowledge/{knowledge_id}", operation_id="org_knowledge_update",
             summary="Update organization knowledge")
+@audited
 def update_knowledge(org_id: str, knowledge_id: int, body: KnowledgeUpdateBody,
                      user: dict = Depends(require_no_session_token)):
     _require_writer(user, org_id)
@@ -121,6 +124,7 @@ def update_knowledge(org_id: str, knowledge_id: int, body: KnowledgeUpdateBody,
 @router.post("/{org_id}/knowledge/{knowledge_id}/publish",
              operation_id="org_knowledge_publish",
              summary="Publish organization knowledge")
+@audited
 def publish_knowledge(org_id: str, knowledge_id: int,
                       user: dict = Depends(require_no_session_token)):
     _require_admin(user["id"], org_id)
@@ -133,6 +137,7 @@ def publish_knowledge(org_id: str, knowledge_id: int,
 
 @router.post("/{org_id}/knowledge/{knowledge_id}/deprecate",
              operation_id="org_knowledge_deprecate", summary="Deprecate organization knowledge")
+@audited
 def deprecate_knowledge(org_id: str, knowledge_id: int,
                         user: dict = Depends(require_no_session_token)):
     _require_admin(user["id"], org_id)
@@ -145,6 +150,7 @@ def deprecate_knowledge(org_id: str, knowledge_id: int,
 
 @router.post("/{org_id}/knowledge/{knowledge_id}/archive",
              operation_id="org_knowledge_archive", summary="Archive organization knowledge")
+@audited
 def archive_knowledge(org_id: str, knowledge_id: int,
                       user: dict = Depends(require_no_session_token)):
     _require_admin(user["id"], org_id)
@@ -157,6 +163,7 @@ def archive_knowledge(org_id: str, knowledge_id: int,
 
 @router.delete("/{org_id}/knowledge/{knowledge_id}", operation_id="org_knowledge_delete",
                summary="Delete organization knowledge")
+@audited
 def delete_knowledge(org_id: str, knowledge_id: int,
                      user: dict = Depends(require_no_session_token)):
     _require_writer(user, org_id)

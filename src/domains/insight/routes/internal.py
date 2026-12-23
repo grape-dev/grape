@@ -9,6 +9,7 @@ MgmtServiceRemote / RuntimeServiceRemote 调用。
 服务端一律用 Local 实现（get_local_service），否则 remote 模式下会 HTTP 回环自调用。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter
 
@@ -68,6 +69,7 @@ async def get_dashboard_overview() -> dict:
 
 
 @router.post("/xwrite/apply", operation_id="insight_xwrite_apply", include_in_schema=False)
+@audited
 async def xwrite_apply(body: dict) -> dict:
     """N13 补偿应用（insight 侧 W3 派生写；幂等键必填 + action 白名单）。"""
     from src.kernel import cross_write as xw

@@ -13,6 +13,7 @@
 A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -220,6 +221,7 @@ class NotifyTestBody(BaseModel):
 
 
 @router.post("/notify-test")
+@audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
     """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
 
@@ -236,6 +238,7 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 
 
 @router.put("/installations/{installation_id}")
+@audited
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -318,6 +321,7 @@ def im_dingtalk_card_setup(
 
 
 @router.post("/dingtalk/card-setup")
+@audited
 async def im_dingtalk_card_setup_save(
     body: DingtalkCardSetupBody,
     request: Request,

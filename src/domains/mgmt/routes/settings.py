@@ -1,4 +1,5 @@
 """Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
+from src.kernel.audit.decorators import audited
 
 import copy
 import json
@@ -401,6 +402,7 @@ class CredentialRevealBody(BaseModel):
     password: str = ""
 
 @router.post("/credentials/reveal", operation_id="settings_credentials_reveal", summary="Reveal a third-party credential plaintext once", description="Returns the plaintext value of one credential field once, after the user re-enters their Grape password. The response carries Cache-Control: no-store and a successful reveal is written to the audit log (provider/field only, never the secret). Repeated reveals within a short window are rate-limited (429).")
+@audited
 def reveal_credential(body: CredentialRevealBody, user: dict = Depends(require_no_session_token),
                       request: Request = None, response: Response = None):
     """按需取回凭据明文（一次性）。
@@ -545,6 +547,7 @@ def _apply_github_scope_probe(token: str, pat_cfg: dict,
 
 
 @router.put("/credentials", operation_id="settings_credentials_update", summary="Update third-party credentials", description="Updates third-party credentials; placeholder/demo values are rejected. Sending an empty string explicitly clears the field; omitting a field leaves it unchanged.")
+@audited
 def update_credentials(body: UpdateCredentials, user: dict = Depends(require_no_session_token)):
     # D32: 写入 user_credentials 表，不写 user_accounts
     explicit = body.model_dump(exclude_unset=True)
@@ -950,6 +953,7 @@ def _normalize_api_key_expiry(raw: str) -> str | None:
 
 
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
+@audited
 def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_jwt_only)):
     """生成 grape_ 前缀 API key——明文仅返回一次，DB 存 SHA-256 hash。
 
@@ -1032,6 +1036,7 @@ def list_api_keys(user: dict = Depends(require_jwt_only)):
     return {"keys": items}
 
 @router.delete("/api-keys/{key_id}", operation_id="settings_key_delete", summary="Revoke API key", description="Revokes an API key (soft delete, revoked=1); takes effect immediately and keeps audit.")
+@audited
 def revoke_api_key(key_id: int, user: dict = Depends(require_jwt_only)):
     """吊销 API key——软删除（revoked=1），立即失效，保审计。"""
     from src.kernel.auth_sdk.auth_token import revoke_api_token
@@ -1085,6 +1090,7 @@ class NotificationPrefs(BaseModel):
     notifications_enabled: bool = True
 
 @router.put("/notifications", operation_id="settings_notifications_update", summary="Update notification preferences", description="Updates notification preferences.")
+@audited
 def update_notifications(body: NotificationPrefs, user: dict = Depends(require_no_session_token)):
     from src.kernel.session_manager import db, db_lock
     _ai = 1 if body.vod else 0
@@ -1214,6 +1220,7 @@ class GitCodeRepoConfig(BaseModel):
     bot_username: str = "devops-bot"
 
 @router.put("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_update", summary="Update repo GitCode config", description="Updates GitCode config for a specific repo.")
+@audited
 def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
                                      provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                      user: dict = Depends(require_no_session_token)):
@@ -1437,6 +1444,7 @@ class OAuthConfig(BaseModel):
     gitcode_oauth_redirect_uri: str = ""
 
 @router.put("/oauth", operation_id="settings_oauth_update", summary="Update GitCode OAuth config", description="Updates the GitCode OAuth client config.")
+@audited
 def update_oauth_config(body: OAuthConfig, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_meta_value
 
@@ -1470,6 +1478,7 @@ def get_github_oauth_config(user: dict = Depends(require_no_session_token)):
     }
 
 @router.put("/oauth-github", operation_id="settings_oauth_github_update", summary="Update GitHub OAuth config", description="Updates the GitHub OAuth client config.")
+@audited
 def update_github_oauth_config(body: GitHubOAuthConfig, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_meta_value
 
@@ -2662,6 +2671,7 @@ def _normalize_desired_plugin_names(names) -> list[str]:
                          "are normalized + whitelisted. Visibility reuses the runtime detail "
                          "filter (invisible/missing ids return 404). Only the declaration is "
                          "written — installed/disabled facts stay in grape_t_plugin_registry."))
+@audited
 def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPluginsBody,
                                      user: dict = Depends(require_org_member_or_platform_admin),
                                      repo: str = ""):
@@ -2681,6 +2691,7 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
     return {"runtime_id": rid, "desired_plugins": names}
 
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
+@audited
 def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
     """重置单个引擎的健康分（Issue #394）。
 
@@ -2713,6 +2724,7 @@ def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member
 
 
 @router.post("/agent-runtimes/{rid}/readd", operation_id="settings_agent_runtime_readd", summary="Re-add runtime engine to its scenes", description="Issue #2133 front-end one-click fallback for engine auto-recovery: rebuilds scene node bindings from the detach audit log, reconciles task bindings (terminalizes cancelled tasks, releases dangling dispatched bindings, converges busy slots) and clears spawn_failed degraded/alarm state. Idempotent; visibility reuses the engine list filter (invisible ids return 404).")
+@audited
 def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
     """引擎一键加回（Issue #2133 前端兜底）。
 
@@ -2745,6 +2757,7 @@ def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo
 
 
 @router.post("/agent-runtimes/refresh", operation_id="settings_agent_runtimes_refresh", summary="Refresh agent runtimes", description="Manually refreshes executors: discovers local engines, child-process probe, and persists to DB.")
+@audited
 def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
     """手动刷新：发现本地引擎 + 子进程检测 + 写入 DB（探测统一走 local_probe，方案 C）
 
@@ -2771,6 +2784,7 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
 
 # 兼容别名：旧路径 /backend-agents/refresh
 @router.post("/backend-agents/refresh", operation_id="settings_backend_agents_refresh", summary="Refresh backend agents (legacy alias)", description="Legacy alias for refreshing agent runtimes.")
+@audited
 async def refresh_backend_agents(user: dict = Depends(require_org_member)):
     return refresh_agent_runtimes(user)
 
@@ -2821,6 +2835,7 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 @router.post("/runtime-credentials", operation_id="settings_runtime_credential_create", summary="Create runtime credential", description="Creates an rta_ credential; plaintext shown once, DB stores sha256. owner = current user (not selectable); scope defaults to personal.")
+@audited
 def create_runtime_credential(body: RuntimeCredBody,
                                user: dict = Depends(require_org_member_or_admin)):
     """生成 rta_ token：仅展示一次明文，DB 存 sha256。owner=当前登录用户（不可选），scope 默认个人。
@@ -3085,6 +3100,7 @@ def create_runtime_credential(body: RuntimeCredBody,
     return resp
 
 @router.put("/runtime-credentials/{cid}", operation_id="settings_runtime_credential_rename", summary="Rename runtime credential", description="Renames a credential (worker name); globally unique, duplicates rejected. owner/scope unchanged.")
+@audited
 def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depends(require_no_session_token)):
     """改名凭据（worker 名）：全局唯一，重名拒绝。owner/scope 不可改。"""
     from src.kernel.session_manager import db, db_lock
@@ -3154,6 +3170,7 @@ class RuntimeCredMaxConcurrentBody(BaseModel):
     max_concurrent: int = 0
 
 @router.put("/runtime-credentials/{cid}/max-concurrent", operation_id="settings_runtime_credential_max_concurrent", summary="Set worker max concurrency", description="Sets the worker-level total concurrency cap for a credential (0 = unlimited). Independent of rename; owner/scope unchanged.")
+@audited
 def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_org_member)):
     """设置凭据的 worker 维度总并发上限（0=不限额）。仅凭据 owner 可改，仅 active 凭据可改。
 
@@ -3218,6 +3235,7 @@ class CredScopeBody(BaseModel):
     repo_keys: list[str] = []
 
 @router.put("/runtime-credentials/{cid}/scope", operation_id="settings_runtime_credential_scope", summary="Change credential scope", description="Switches a credential scope (repo/personal). Owner-only, active-only; global is not allowed.")
+@audited
 def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(require_org_member)):
     """切换凭据 scope（仓库/个人）。仅 owner 可操作，仅 active 凭据可改。不允许设为 global。"""
     from src.kernel.session_manager import db, db_lock
@@ -3326,6 +3344,7 @@ class CredReposBody(BaseModel):
             operation_id="settings_runtime_credential_repo_bindings",
             summary="Update credential repo bindings",
             description="Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.")
+@audited
 def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(require_org_member)):
     """全量替换 repo 作用域凭据的绑定仓库集合（Issue #5237）。
 
@@ -3540,6 +3559,7 @@ def _sb_revoke_cleanup(cid: int, owner_name: str = "") -> dict:
 
 
 @router.post("/runtime-credentials/{cid}/revoke", operation_id="settings_runtime_credential_revoke", summary="Revoke runtime credential", description="Revokes and deletes a worker credential: removes the credential row and cascades its agent_runtimes via the unified explicit cleanup chain (pool/capabilities/session/binding/scene references cleaned with a reconciliation report); runtime_session bindings are reset. For sandbox credentials (spec 8.1 v3): returns 409 with active_sandboxes when running sandbox records exist unless confirm=true (platform sandboxes are NOT killed — they time out on the platform or are cleaned manually per preserved grape_t_cloud_sandboxes records); provider/templates deleted in DB, grape_t_cloud_sandboxes rows preserved as orphaned.")
+@audited
 def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None):
     """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
 
@@ -3712,6 +3732,7 @@ def get_pipeline_mode_api(user: dict = Depends(require_no_session_token)):
     return {"mode": "plugin" if is_plugin_mode() else "legacy"}
 
 @router.put("/pipeline-mode", operation_id="settings_pipeline_mode_set", summary="Set pipeline mode", description="Sets the pipeline mode.")
+@audited
 def set_pipeline_mode_api(body: dict, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_meta_value
     mode = (body.get("mode") or "").strip().lower()
@@ -3721,6 +3742,7 @@ def set_pipeline_mode_api(body: dict, user: dict = Depends(require_no_session_to
     return {"message": f"管线模式已切换为 {'插件模式' if mode == 'plugin' else '传统模式'}", "mode": mode}
 
 @router.put("/execution-mode", operation_id="settings_execution_mode_set", summary="Set execution mode", description="Sets the execution mode.")
+@audited
 def set_execution_mode_api(body: ExecModeBody, user: dict = Depends(require_no_session_token)):
     from src.domains.runtime.public import set_execution_mode
     if body.mode not in ("auto", "direct", "queue_remote"):
@@ -3810,6 +3832,7 @@ def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
     ]}
 
 @router.post("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tag_create", summary="Add engine tag", description="Adds an engine tag (idempotent: updates if present).")
+@audited
 def add_engine_tag(rid: int, body: EngineTagBody, request: Request,
                    user: dict = Depends(require_settings_runtime_owner_or_admin)):
     """为引擎添加标签（幂等：已有则更新）"""
@@ -3856,6 +3879,7 @@ def add_engine_tag(rid: int, body: EngineTagBody, request: Request,
     return {"message": f"标签 {tag} 已添加", "tag": tag}
 
 @router.put("/agent-runtimes/{rid}/tags/{tag}", operation_id="settings_engine_tag_update", summary="Update engine tag", description="Updates an engine tag configuration.")
+@audited
 def update_engine_tag(rid: int, tag: str, body: EngineTagUpdateBody, request: Request,
                             user: dict = Depends(require_settings_runtime_owner_or_admin)):
     """修改引擎标签配置"""
@@ -3938,6 +3962,7 @@ def _guard_last_role_or_400(rid: int, tag: str) -> None:
 
 
 @router.delete("/agent-runtimes/{rid}/tags/{tag}", operation_id="settings_engine_tag_delete", summary="Delete engine tag", description="Deletes an engine tag.")
+@audited
 def delete_engine_tag(rid: int, tag: str, request: Request,
                       user: dict = Depends(require_settings_runtime_owner_or_admin)):
     """删除引擎标签（不允许删掉最后一个角色行，见 2026-11-23 裁定）"""
@@ -4024,6 +4049,7 @@ def list_event_action_filters(user: dict = Depends(require_no_session_token)):
     ]}
 
 @router.post("/event-action-filters", operation_id="settings_event_action_rule_create", summary="Add event action filter rule", description="Adds an event action filter rule (idempotent: skips an existing event_type x action combo).")
+@audited
 def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(require_no_session_token)):
     """新增事件 action 过滤规则（幂等：同 event_type×action 已存在则跳过）。"""
     from src.kernel.session_manager import db, db_lock
@@ -4069,6 +4095,7 @@ def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(requ
     return {"message": "规则已添加", "event_type": body.event_type, "action": body.action}
 
 @router.put("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_update", summary="Update event action filter rule", description="Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).")
+@audited
 def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
                              user: dict = Depends(require_no_session_token)):
     """修改事件 action 过滤规则（改 allow/actor/changes/副作用/优先级/启用，热生效 ≤30s）。"""
@@ -4131,6 +4158,7 @@ def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
     return {"message": "规则已更新"}
 
 @router.delete("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_delete", summary="Delete event action filter rule", description="Deletes an event action filter rule (no rules = allow all).")
+@audited
 def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_session_token)):
     """删除事件 action 过滤规则（删除后无规则=放行）。"""
     from src.kernel.session_manager import db, db_lock
@@ -4291,6 +4319,7 @@ def _submit_guard(ip: str, account_key: str, ip_prefix: str = "ip") -> "dict | N
 
 
 @router.post("/beta-apply/send-code")
+@audited
 def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
     """内测申请邮箱验证码（Issue #4481）。
 
@@ -4331,6 +4360,7 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
 
 
 @router.post("/beta-apply/check-account")
+@audited
 def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request = None):
     """匿名只读探测平台账号是否存在（Issue #5297）。
 
@@ -4363,6 +4393,7 @@ def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request =
     return {"status": status, "provider": account_type}
 
 @router.post("/beta-apply/submit")
+@audited
 def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。
 
@@ -5094,6 +5125,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
 
 
 @router.post("/sandbox-templates", operation_id="settings_sandbox_template_create", summary="Create sandbox template")
+@audited
 def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(require_no_session_token)):
     """v3：创建沙箱模板。权限按 Provider scope 校验（非 admin only）。写 provider_id + provider。"""
     from src.kernel.session_manager import db, db_lock
@@ -5135,6 +5167,7 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
 
 
 @router.put("/sandbox-templates/{tpl_id}", operation_id="settings_sandbox_template_update", summary="Update sandbox template")
+@audited
 def update_sandbox_template(tpl_id: str, body: SandboxTemplateBody, user: dict = Depends(require_no_session_token)):
     """v3：更新沙箱模板。权限按 Provider scope 校验。"""
     from src.kernel.session_manager import db, db_lock
@@ -5185,6 +5218,7 @@ def update_sandbox_template(tpl_id: str, body: SandboxTemplateBody, user: dict =
 
 
 @router.delete("/sandbox-templates/{tpl_id}", operation_id="settings_sandbox_template_delete", summary="Delete sandbox template")
+@audited
 def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session_token)):
     """v3：删除沙箱模板。权限按 Provider scope 校验。"""
     from src.kernel.session_manager import db, db_lock
@@ -5269,6 +5303,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
 
 @router.post("/sandbox-providers", operation_id="settings_sandbox_provider_create",
              summary="Create a sandbox provider")
+@audited
 def create_sandbox_provider(body: dict, user: dict = Depends(require_no_session_token)):
     """v3 §3.1.2：新增 Provider。不生成 credential（v3 生命周期独立）。"""
     name = (body.get("name") or "").strip()
@@ -5318,6 +5353,7 @@ def create_sandbox_provider(body: dict, user: dict = Depends(require_no_session_
 
 @router.put("/sandbox-providers/{provider_id}", operation_id="settings_sandbox_provider_update",
              summary="Update a sandbox provider")
+@audited
 def update_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """v3 §3.1.3：更新 Provider。级别规则：全局(system)可降级为用户/仓库级；用户/仓库级不可升为全局。"""
     from src.kernel.session_manager import db, db_lock
@@ -5390,6 +5426,7 @@ def update_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(r
 
 @router.put("/sandbox-providers/{provider_id}/toggle", operation_id="settings_sandbox_provider_toggle",
              summary="Toggle a sandbox provider")
+@audited
 def toggle_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """v3 §3.1.5：启停 Provider。
 
@@ -5416,6 +5453,7 @@ def toggle_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(r
 
 @router.put("/sandbox-templates/{tpl_id}/toggle", operation_id="settings_sandbox_template_toggle",
             summary="Toggle a sandbox template")
+@audited
 def toggle_sandbox_template(tpl_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """启停模板。enabled=0 的模板不参与 cloud_worker 引擎展开（引擎不注册）。
 
@@ -5448,6 +5486,7 @@ def toggle_sandbox_template(tpl_id: str, body: dict, user: dict = Depends(requir
 
 @router.post("/sandbox-providers/{provider_id}/health", operation_id="settings_sandbox_provider_health",
               summary="Health check a sandbox provider")
+@audited
 def health_sandbox_provider(provider_id: str, user: dict = Depends(require_no_session_token)):
     """v3 §3.1.6：健康检查。通过 adapter.health_check。"""
     from src.kernel.session_manager import db, db_lock
@@ -5490,6 +5529,7 @@ def health_sandbox_provider(provider_id: str, user: dict = Depends(require_no_se
 
 @router.post("/sandbox-templates/{tpl_id}/bind-engine", operation_id="settings_bind_engine",
              summary="Bind engine to template")
+@audited
 def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """v3 §3.2.5：绑定引擎到模板。UNIQUE(provider_id, engine_type) DB 级保证。幂等。"""
     engine_type = (body.get("engine_type") or "").strip()
@@ -5523,6 +5563,7 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
 
 @router.delete("/sandbox-templates/{tpl_id}/bind-engine/{engine_type}", operation_id="settings_unbind_engine",
                 summary="Unbind engine from template")
+@audited
 def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no_session_token)):
     """v3 §3.2.5：解绑引擎。"""
     from src.kernel.session_manager import db, db_lock
@@ -5545,6 +5586,7 @@ def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no
 
 @router.post("/sandbox-providers/{provider_id}/scan-templates", operation_id="settings_sandbox_provider_scan_templates",
              summary="Scan platform templates and import new ones")
+@audited
 def scan_sandbox_templates(provider_id: str, user: dict = Depends(require_no_session_token)):
     """扫描 Provider 平台侧模板，自动导入未登记的有效模板。
 
@@ -5621,6 +5663,7 @@ def scan_sandbox_templates(provider_id: str, user: dict = Depends(require_no_ses
 
 
 @router.post("/sandbox-templates/{tpl_id}/check", operation_id="settings_sandbox_template_check", summary="Check template validity")
+@audited
 def check_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session_token)):
     """v3：手动触发模板校验。权限按 Provider scope 校验。"""
     from src.kernel.session_manager import db, db_lock
@@ -5818,6 +5861,7 @@ def list_provider_configs(user: dict = Depends(require_no_session_token)):
 @router.put("/sandbox-provider-configs/{provider}", operation_id="settings_provider_config_update",
             summary="Update sandbox provider config",
             description="Updates a sandbox provider config. api_key is sent in plaintext and encrypted server-side. Sending api_key=null preserves the existing DB value.")
+@audited
 def update_provider_config(provider: str, body: dict, user: dict = Depends(require_no_session_token)):
     """更新 provider 配置。api_key 明文传入，服务端加密存储。
 
@@ -5998,6 +6042,7 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
 
 @router.post("/llm-credentials/repo", operation_id="settings_repo_llm_credential_upsert",
              summary="Create or update repo LLM credential")
+@audited
 def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends(require_no_session_token)):
     """新增/更新（repo_key+engine_type UPSERT）。api_key 留空=保留旧值。仅仓库管理员。"""
     from src.kernel.crypto import encrypt
@@ -6043,6 +6088,7 @@ def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends
 
 
 @router.put("/llm-credentials/repo/{cred_id}/toggle", operation_id="settings_repo_llm_credential_toggle")
+@audited
 def toggle_repo_llm_credential(cred_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """启停。仅仓库管理员。"""
     from src.kernel.session_manager import db, db_lock
@@ -6059,6 +6105,7 @@ def toggle_repo_llm_credential(cred_id: str, body: dict, user: dict = Depends(re
 
 
 @router.delete("/llm-credentials/repo/{cred_id}", operation_id="settings_repo_llm_credential_delete")
+@audited
 def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
     """删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。"""
     from src.kernel.session_manager import db, db_lock
@@ -6089,6 +6136,7 @@ def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_ses
 
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")
+@audited
 def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_no_session_token)):
     """创建/更新 LLM 凭据（加密存储到 grape_t_user_llm_credentials 表）。"""
     from src.kernel.crypto import encrypt
@@ -6171,6 +6219,7 @@ def list_llm_engine_types(user: dict = Depends(require_no_session_token)):
 
 
 @router.put("/llm-credentials/{cred_id}/toggle", operation_id="settings_llm_credential_toggle", summary="Toggle LLM credential", description="Enable/disable a user-owned LLM credential (owner only).")
+@audited
 def toggle_llm_credential(cred_id: str, body: dict, user: dict = Depends(require_no_session_token)):
     """启停用户级 LLM 凭据（仅限本人凭据）。
 
@@ -6207,6 +6256,7 @@ def toggle_llm_credential(cred_id: str, body: dict, user: dict = Depends(require
 
 
 @router.delete("/llm-credentials/{cred_id}", operation_id="settings_llm_credential_delete", summary="Delete LLM credential")
+@audited
 def delete_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
     """删除 LLM 凭据。"""
     from src.kernel.session_manager import db, db_lock

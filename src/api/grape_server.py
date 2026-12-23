@@ -4,6 +4,7 @@ Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职�
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
 只启动 Mgmt 进程定时任务（设计 §5.1 / §5.5 / §10）。
 """
+from src.kernel.audit.decorators import audited
 
 import asyncio, sys, os
 
@@ -747,6 +748,7 @@ app.include_router(pipeline.router)      # 仓库流水线展示
 # 上游不可达时返回带 available_endpoint/retry_hint 的结构化 502，调用方可编程改道。
 # event 进程挂载或网关 exact location 到位时，同一入口直接透传。
 @app.post("/api/pipeline/handoff", include_in_schema=False)
+@audited
 async def _pipeline_handoff_mgmt_proxy(request: Request):
     from src.api.pipeline_handoff_proxy import proxy_pipeline_handoff
     return await proxy_pipeline_handoff(request)

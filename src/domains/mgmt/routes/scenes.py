@@ -1,4 +1,5 @@
 """Scenes 路由：场景列表获取、CRUD、应用"""
+from src.kernel.audit.decorators import audited
 
 import json, os, re, threading, time
 from typing import Optional
@@ -655,6 +656,7 @@ class PinSceneRequest(BaseModel):
     pinned: bool
 
 @router.post("/{scene_id}/pin", operation_id="scenes_pin", summary="Pin scene", description="Sets the repo-shared pinned state of a scene (pinned scenes sort first, ordered by pinned_at desc).")
+@audited
 def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
               user: dict = Depends(require_no_session_token), repo: str = ""):
     """设置/取消场景置顶（仓库共享，不区分用户）。
@@ -1243,6 +1245,7 @@ class EngineSelectorPreviewBody(BaseModel):
 @router.post("/engine-selector-preview", operation_id="scenes_engine_selector_preview",
              summary="Preview engine selector matches",
              description="Issue #1208 v3: returns the authoritative hit/miss map for a selector by reusing selector_candidate_engines (same source as enqueue/claim), so the frontend preview never diverges from backend dispatch.")
+@audited
 def engine_selector_preview(body: EngineSelectorPreviewBody,
                             user: dict = Depends(require_no_session_token)):
     """Selector 命中预览：直接复用 selector_candidate_engines 判定（同源同尺）。
@@ -1668,6 +1671,7 @@ def _load_scene_or_404(market_id: int):
 @router.post("/market/wishes", operation_id="scenes_market_wish_create",
              summary="Submit scene market wish",
              description="Records a user request for a new generic scene.")
+@audited
 def create_scene_wish(payload: SceneWishRequest,
                       user: dict = Depends(require_no_session_token)):
     """市场留言：两条必填校验，落库 status=submitted。"""
@@ -1724,6 +1728,7 @@ def list_scene_practices(market_id: str, page: int = Query(default=1, ge=1),
 @router.post("/market/{market_id}/practices", operation_id="scenes_market_practice_create",
              summary="Share a scene practice",
              description="Creates a pending practice story for the scene.")
+@audited
 def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
                           user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import create_scene_practice as _create
@@ -1779,6 +1784,7 @@ def list_scene_comments(market_id: str,
 @router.post("/market/{market_id}/comments", operation_id="scenes_market_comments_create",
              summary="Post scene comment",
              description="Posts a plain-text user comment (login required, max 1000 chars).")
+@audited
 def create_scene_comment(market_id: str, payload: SceneCommentRequest,
                          user: dict = Depends(require_no_session_token)):
     """发表场景评论（Issue #6780）：纯文本，限 1000 字，写审计。"""
@@ -1806,6 +1812,7 @@ def create_scene_comment(market_id: str, payload: SceneCommentRequest,
 @router.post("/market/{market_id}/reaction", operation_id="scenes_market_reaction",
              summary="Set scene reaction",
              description="One vote per user, up/down mutually exclusive; same vote cancels.")
+@audited
 def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
                        user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_scene_reaction as _set
@@ -2015,6 +2022,7 @@ class MarketApplyBody(BaseModel):
     display_name: str = ""
 
 @router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).")
+@audited
 def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_token),
                        owner: str = "", repo: str = "", repo_key: str = "",
                        body: MarketApplyBody | None = None):
@@ -2274,6 +2282,7 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
             "full_name": full_name, "scene_name": scene_name}
 
 @router.post("/market/{market_id}/experience", operation_id="scenes_market_experience", summary="Experience market scene", description="Experiences a scene: creates/reuses the recommended-template project and applies the scene.")
+@audited
 async def experience_market_scene(market_id: int, user: dict = Depends(require_no_session_token)):
     """体验场景：基于场景关联的推荐模板创建/复用项目并应用场景。
 
@@ -2526,6 +2535,7 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             "cleared_plugins": _stripped_plugins}
 
 @router.post("/market/{market_id}/like", operation_id="scenes_market_like_toggle", summary="Toggle scene like", description="Toggles a scene like.")
+@audited
 def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_token)):
     """场景点赞 toggle：已赞→取消，未赞→点赞"""
     from src.domains.mgmt.user.db import toggle_scene_like as _toggle, get_scene_market_by_id
@@ -2705,6 +2715,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     return {**payload, "cached": False}
 
 @router.post("/branches/{owner}/{repo}", operation_id="scenes_branch_create", summary="Create repo branch", description="Creates a new branch in the repo. Optional provider/repo_key query param overrides platform detection (2026-10-24).")
+@audited
 def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
                         provider: str = "", repo_key: str = "",
                         force: bool = False,
@@ -2828,6 +2839,7 @@ class CreateMarketSceneRequest(BaseModel):
     linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
 
 @router.post("/market", operation_id="scenes_market_create", summary="Create market scene", description="Creates a user custom scene in scene_market. scope=repo: repo scene visible to all repo users.")
+@audited
 def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(require_no_session_token),
                         repo: str = ""):
     """创建用户自定义场景（写入 scene_market 表）。
@@ -2950,6 +2962,7 @@ class UpdateMarketSceneRequest(BaseModel):
     linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
 
 @router.put("/market/{market_id}", operation_id="scenes_market_update", summary="Update market scene", description="Updates a custom market scene (scope != official).")
+@audited
 def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
                         user: dict = Depends(require_no_session_token)):
     """更新用户自定义场景（source != 'official'）。"""
@@ -3050,6 +3063,7 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     return {"message": "场景更新成功"}
 
 @router.delete("/market/{market_id}", operation_id="scenes_market_delete", summary="Delete market scene", description="Hard-deletes a custom market scene (scope != official).")
+@audited
 def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_token)):
     """硬删除用户自定义场景（source != 'official'）。"""
     from src.domains.mgmt.user.db import (delete_scene_market, get_scene_market_by_id,
@@ -3098,6 +3112,7 @@ def check_scene_name(name: str, scope: str, user: dict = Depends(require_no_sess
     return {"exists": exists}
 
 @router.post("/market/icon-upload", operation_id="scenes_market_icon_upload", summary="Upload scene icon", description="Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif/svg <= 2MB. Returns {file_id, icon, obs_icon_key}.")
+@audited
 async def upload_scene_icon(file: UploadFile = File(...),
                             user: dict = Depends(require_no_session_token)):
     """上传场景图标（临时文件，保存时落定）。
@@ -3320,6 +3335,7 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
              summary="Batch repair scene skill scope conflicts",
              description="Issue #6499: repairs active repo scenes whose nodes reference a user-scope skill by copying the personal skill to the repo (mode=copy) or clearing the mismatched reference (mode=unbind). dry_run=1 returns the planned actions without writing. Requires repo membership.",
              dependencies=[Depends(require_no_session_token)])
+@audited
 def repair_scene_skill_scope(repo: str = "",
                              mode: str = Query(default="unbind", description="unbind | copy"),
                              limit: int = Query(default=200, ge=1, le=1000),
@@ -3427,6 +3443,7 @@ def repair_scene_skill_scope(repo: str = "",
              description="AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, "
                          "then let the platform LLM decide which ones a user must fill in scene custom config. "
                          "Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.")
+@audited
 def detect_scene_custom_env(scene_id: str, repo: str = "",
                             lang: str = Query(default="zh", description="提示语言：zh | en"),
                             user: dict = Depends(get_current_user_or_api_key)):
@@ -4206,6 +4223,7 @@ def _upgrade_scene_nodes_uid(nodes: list):
 
 @router.post("", operation_id="scenes_create", summary="Create scene", description="Creates a custom scene (associated only with the repo, no user-level).",
              dependencies=[Depends(require_no_session_token)])
+@audited
 def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_member), repo: str = "",
                  request: Request = None):
     """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）。
@@ -4420,6 +4438,7 @@ class CopySceneRequest(BaseModel):
     name: str = ""
 
 @router.post("/{scene_id}/copy", operation_id="scenes_copy", summary="Copy a scene", description="Copies a repo scene. The creator copies all custom-field values; other users only copy the field declarations (values cleared) and lose access to unavailable engines/skills/linked repos.")
+@audited
 def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
                user: dict = Depends(require_no_session_token), repo: str = ""):
     """复制场景（Issue #1844）。
@@ -4702,6 +4721,7 @@ def _sanitize_scene_engine_ids(nodes: list) -> list:
 
 @router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).",
             dependencies=[Depends(require_no_session_token)])
+@audited
 def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_org_member),
                  repo: str = "", request: Request = None):
     """更新场景（repo/user scope 直接更新，official 不可修改）。
@@ -4816,6 +4836,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     return {"message": "场景更新成功"}
 
 @router.delete("/{scene_id}", operation_id="scenes_delete", summary="Delete scene", description="Deletes a custom scene (soft delete; official undeletable).")
+@audited
 def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
     """删除自定义场景（软删除，官方场景不可删除）"""
     from src.domains.mgmt.pipeline_config import delete_custom_scene, _query_scene_by_id
@@ -5287,6 +5308,7 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str,
     })
 
 @router.post("/apply/{owner}/{repo}", operation_id="scenes_apply", summary="Apply scene to repository", description="Applies a scene to a repository.")
+@audited
 def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                       user: dict = Depends(require_no_session_token)):
     """为仓库应用指定场景"""
@@ -5575,6 +5597,7 @@ class SceneNodeSkillBody(BaseModel):
                            "Validates the skill exists/is active, that a repo-scoped scene does not reference a "
                            "user-scoped skill, then reads the scene back and returns the node. Use this instead of "
                            "re-submitting the whole scene for a one-skill change."))
+@audited
 def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
                          user: dict = Depends(require_no_session_token), repo: str = ""):
     """节点级换技能（宿主实测 D5 缺口：此前只能整场景 PUT 才能换一个节点的技能）。
@@ -5690,6 +5713,7 @@ class SceneNodePluginsBody(BaseModel):
                            "(never block save); a repo-scoped scene cannot reference a user-scope "
                            "plugin unless explicitly confirmed. Reads the scene back and writes a "
                            "`scene_node_plugins_set` audit entry."))
+@audited
 def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBody,
                            user: dict = Depends(require_no_session_token), repo: str = ""):
     """节点级插件改绑（对标 skills 单点改绑：只动目标节点 + 写后回读 + 审计）。"""
@@ -5982,6 +6006,7 @@ class SceneAdvancedOptionsRevealBody(BaseModel):
     password: str = ""   # 二次确认：当前 Grape 密码
 
 @router.post("/{scene_id}/advanced-options/reveal", operation_id="scenes_advanced_options_reveal", summary="Reveal a scene custom-field secret once", description="Returns the plaintext value of one is_secret custom field once, after the user re-enters their Grape password. The response carries Cache-Control: no-store and a successful reveal is written to the audit log (scene/repo/field only, never the secret). Repeated reveals within a short window are rate-limited (429).")
+@audited
 def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsRevealBody,
                                    user: dict = Depends(require_no_session_token),
                                    repo: str = "", request: Request = None, response: Response = None):
@@ -6077,6 +6102,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
 
 @router.put("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_set", summary="Save scene advanced options", description="Saves scene advanced options (work branch + custom key:value).",
             dependencies=[Depends(require_no_session_token)])
+@audited
 def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                           user: dict = Depends(require_org_member), repo: str = ""):
     """保存场景高级选项（工作分支 + 自定义 key:value）。
@@ -6335,6 +6361,7 @@ def get_scene_deploy_url(scene_id: str, user: dict = Depends(require_no_session_
     return {"deploy_url": (row[0] if row else "") or ""}
 
 @router.put("/{scene_id}/deploy-url", operation_id="scenes_deploy_url_set", summary="Set scene deployment URL", description="Registers/updates the scene-level access URL (validated like the repo deploy URL).")
+@audited
 def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
                          user: dict = Depends(require_no_session_token), repo: str = ""):
     """登记/编辑场景级访问地址（校验与需求中心一致：http(s) 前缀 + ≤512；空串清除）"""

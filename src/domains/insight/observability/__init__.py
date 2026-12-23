@@ -180,6 +180,7 @@ from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
+from src.kernel.audit.metrics import install as _install_audit_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -191,6 +192,7 @@ from src.kernel.service_lifecycle import install_metrics as _install_service_lif
 _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
+_install_audit_metrics(registry)
 _install_claim_metrics(registry)
 _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)

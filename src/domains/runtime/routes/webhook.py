@@ -1,4 +1,5 @@
 """Webhook & A2A 端点 — 集成事件管道"""
+from src.kernel.audit.decorators import audited
 import json, os, re, time
 from typing import Optional
 from fastapi import APIRouter, Request, HTTPException, Depends
@@ -3287,6 +3288,7 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
 
 @router.post("/webhook/gitcode")
+@audited
 async def gitcode_webhook(request: Request):
     """接收 GitCode Webhook 事件（也兼容误入的 GitHub webhook）。
 
@@ -3302,6 +3304,7 @@ async def gitcode_webhook(request: Request):
 
 
 @router.post("/webhook/github")
+@audited
 async def github_webhook(request: Request):
     """接收 GitHub Webhook 事件"""
     body = await request.body()
@@ -5149,6 +5152,7 @@ def _a2a_mutate_event(request: Request, user: dict | None, body: "A2ASupersedeBo
                          "superseded_by_seq). Only a2a_event rows of the given issue+agent are "
                          "accepted; a terminal event returns 409, repeating the same call is "
                          "idempotent. dry_run returns the plan without writing.")
+@audited
 def a2a_supersede_endpoint(body: A2ASupersedeBody, request: Request,
                            user: dict | None = Depends(get_user_or_none)):
     return _a2a_mutate_event(request, user, body, "supersede")
@@ -5160,6 +5164,7 @@ def a2a_supersede_endpoint(body: A2ASupersedeBody, request: Request,
                          "a2a_events for the same issue+agent. Terminal events return 409; "
                          "repeating the same call on an already-cancelled event is idempotent. "
                          "dry_run returns the plan without writing.")
+@audited
 def a2a_cancel_endpoint(body: A2ASupersedeBody, request: Request,
                         user: dict | None = Depends(get_user_or_none)):
     return _a2a_mutate_event(request, user, body, "cancel")
@@ -5259,6 +5264,7 @@ def _a2a_task_anchor(task_id: str) -> dict:
                          "explicit error code with the repo default branch as the candidate "
                          "target_base_ref, and never resolves the sha from that default. "
                          "Accepts JWT/session token/API key (public).")
+@audited
 def a2a_base_sha_resolve_endpoint(request: Request,
                                   body: A2ABaseShaResolveBody,
                                   user: dict | None = Depends(get_user_or_none)):
@@ -6017,6 +6023,7 @@ def _a2a_dispatch_deps():
 
 
 @router.post("/api/a2a", operation_id="a2a_handoff", tags=["a2a"], summary="Hand off to another agent (A2A)", description="Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token. A status-gate rejection (issue_closed / task_cancelled / issue_closed_prematurely) returns HTTP 200 with ok=false and skipped=<reason>, the same envelope as other skipped handoffs; skipped is a closed enum documented in contracts/a2a_handoff_response.schema.json and an unregistered code is returned as a failure (HTTP 500, handoff_result=failed), never as a skipped success.")
+@audited
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     """Agent-to-Agent 协议端点：对外安全路由（JWT/会话 token/API Key）+ 内部 bot-token 兼容。"""
     from src.domains.runtime.a2a_dispatch import a2a_endpoint as _a2a_business_endpoint
@@ -6043,6 +6050,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         "Accepts JWT/session token/API key (public) plus internal bot-token."
     ),
 )
+@audited
 async def pipeline_handoff_endpoint(request: Request, body: A2AHandoffBody,
                                     user: dict | None = Depends(get_user_or_none)):
     """跨流水线移交：target_scene_id 必填；target_node 缺省 vod（A14 兼容口径），其余语义委托 a2a_endpoint。"""
@@ -6070,6 +6078,7 @@ def _is_valid_issue_number(v) -> bool:
     return is_valid_issue_number_input(v)
 
 @router.post("/webhook/{provider}")
+@audited
 async def generic_vcs_webhook(provider: str, request: Request):
     """平台卡驱动 webhook：验签策略按卡（hmac / token_compare），事件经方言模板归一。"""
     from src.domains.runtime.vcs.adapter import get_backend, resolve_source_by_path

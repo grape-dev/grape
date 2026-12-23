@@ -16,6 +16,7 @@
   - 代理进程无状态；会话状态每次查 DB，便于多副本。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import asyncio
 import base64
@@ -385,10 +386,12 @@ async def info_refs(owner: str, repo: str, request: Request):
 
 
 @router.post("/{owner}/{repo}/git-upload-pack", operation_id="git_proxy_upload_pack")
+@audited
 async def upload_pack(owner: str, repo: str, request: Request):
     return await _proxy(request, owner, repo, "git-upload-pack")
 
 
 @router.post("/{owner}/{repo}/git-receive-pack", operation_id="git_proxy_receive_pack")
+@audited
 async def receive_pack(owner: str, repo: str, request: Request):
     return await _proxy(request, owner, repo, "git-receive-pack")

@@ -3,6 +3,7 @@
 提供组织 CRUD、成员管理等 API。
 认证：require_no_session_token（JWT/API Key，tk_ → 403）。
 """
+from src.kernel.audit.decorators import audited
 import copy
 import hashlib
 import re
@@ -353,6 +354,7 @@ def list_org_repo_namespaces(user: dict = Depends(require_no_session_token)):
 
 
 @router.post("", operation_id="orgs_create", summary="Create organization")
+@audited
 def create_organization(body: CreateOrgBody, user: dict = Depends(require_no_session_token)):
     repo_options = _normalize_repo_create_options(body, user)
     slug = _ensure_slug(body.slug, body.name, user["id"])
@@ -440,6 +442,7 @@ def get_org_provision(org_id: str, user: dict = Depends(require_no_session_token
 
 @router.post("/{org_id}/provision/retry", operation_id="orgs_provision_retry",
              summary="Retry organization provisioning")
+@audited
 def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.org_db import is_org_personal
 
@@ -479,6 +482,7 @@ def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_tok
 
 @router.post("/{org_id}/provision/upgrade", operation_id="orgs_provision_upgrade",
              summary="Upgrade a legacy organization to a full organization hub")
+@audited
 def upgrade_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
     """一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。
 
@@ -530,6 +534,7 @@ def upgrade_org_provision(org_id: str, user: dict = Depends(require_no_session_t
 
 @router.put("/{org_id}/provision/repo", operation_id="orgs_provision_manual_bind",
             summary="Manually bind organization repository")
+@audited
 def manual_bind_org_repo(org_id: str, body: ManualBindRepoBody,
                          user: dict = Depends(require_no_session_token)):
     """Issue #2258：自动 provisioning 失败时，owner/admin 可将已托管仓库指定为组织仓库。"""
@@ -544,6 +549,7 @@ def manual_bind_org_repo(org_id: str, body: ManualBindRepoBody,
 
 
 @router.put("/{org_id}", operation_id="orgs_update", summary="Update organization")
+@audited
 def update_organization(org_id: str, body: UpdateOrgBody,
                         user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 写接口鉴权绑定路径 org_id（Organization not found→404；非成员→403；非管理员→403），
@@ -568,6 +574,7 @@ def update_organization(org_id: str, body: UpdateOrgBody,
 
 
 @router.delete("/{org_id}", operation_id="orgs_delete", summary="Delete organization")
+@audited
 def delete_organization(org_id: str, user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 删除接口鉴权同样绑定路径 org_id（404/403 语义与 PUT 一致）
     from src.api.deps import require_path_org_admin
@@ -684,6 +691,7 @@ def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted
 
 
 @router.post("/{org_id}/members", operation_id="orgs_members_add", summary="Add organization member")
+@audited
 def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权（非成员/非管理员无法对他人组织加人）
     from src.api.deps import require_path_org_admin
@@ -738,6 +746,7 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
 
 
 @router.patch("/{org_id}/members/{user_id}", operation_id="orgs_members_update", summary="Update member role")
+@audited
 def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
                   user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权
@@ -810,6 +819,7 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
 
 
 @router.delete("/{org_id}/members/{user_id}", operation_id="orgs_members_remove", summary="Remove organization member")
+@audited
 def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权
     from src.api.deps import require_path_org_admin
@@ -828,6 +838,7 @@ def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_ses
 
 
 @router.post("/{org_id}/leave", operation_id="orgs_leave", summary="Leave organization")
+@audited
 def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     role = get_member_role(user["id"], org_id)
     if not role:
@@ -860,6 +871,7 @@ class PutOVCredentialBody(BaseModel):
             description="组织管理员为成员（含本人）配置/重置 OpenViking 凭据（凭据格子 user_id×org）。"
                         "明文经统一凭据库（vault）入库——全系统唯一持明文处，不落明文文件；"
                         "格子行只存 vault 句柄。重置同格时 vault ref 稳定（句柄引用不失效）。")
+@audited
 def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,  # arch11 D105：org/user id 均为 UUID 串
                       user: dict = Depends(require_no_session_token)):
     # Issue #381/#395 同款：写接口鉴权绑定路径 org_id（组织不存在→404；非成员→403；非管理员→403）
@@ -893,6 +905,7 @@ def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_tok
                summary="Revoke a member's OV credential (revocation is permanent)",
                description="吊销一格（user_id×org）：格子行与 vault 明文行同事务删除；执行期兑换"
                            "（exec 端点）每次实时解析、无缓存副本——吊销即刻生效、不可复活。")
+@audited
 def delete_ov_credential(org_id: str, user_id: str,  # arch11 D105：org/user id 均为 UUID 串
                          user: dict = Depends(require_no_session_token)):
     from src.api.deps import require_path_org_admin

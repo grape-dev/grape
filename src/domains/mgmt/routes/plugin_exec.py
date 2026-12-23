@@ -10,6 +10,7 @@
 凭据红线：明文只在服务端进程内拼注入位（PluginRunner 出口 redact），
 引擎侧调用只携带 tk_ 会话 token，不接触任何插件凭据。
 """
+from src.kernel.audit.decorators import audited
 import json
 import os
 import re
@@ -236,6 +237,7 @@ def _session_token_user(authorization: str = Depends(_authorization)) -> dict:
              description="安全执行面：tk_ 鉴权 → base_url 白名单 → 服务端取凭据 → "
                          "命令白名单/分级 → 读：成员过滤+声明标记；写：证据门禁+落账前快照。"
                          "引擎全程不接触插件凭据。")
+@audited
 def exec_plugin_command(name: str, body: ExecBody,
                         tk: dict = Depends(_session_token_user)):
     from src.domains.mgmt.plugin_runner.runner import PluginRunner, PluginRunnerError

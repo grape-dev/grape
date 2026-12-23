@@ -11,6 +11,7 @@ v3.0 重构：
 """
 
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -646,6 +647,7 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
     return task
 
 @router.post("/tasks")
+@audited
 def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     """创建自动化任务。"""
     # 规范化 repo_key：平台必须跟用户选的走，绝不拿同名仓顶替平台。
@@ -715,6 +717,7 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     return {"id": task_id, "message": "task created", "next_run_at": next_run}
 
 @router.put("/tasks/{task_id}")
+@audited
 def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user)):
     """更新自动化任务（部分更新）。"""
     # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
@@ -805,6 +808,7 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
     return {"message": "task updated"}
 
 @router.delete("/tasks/{task_id}")
+@audited
 def delete_task(task_id: int, user: dict = Depends(get_current_user)):
     """删除自动化任务（同时删除关联执行记录）。"""
     _check_task_access(user, task_id, "repo.autopilot.delete")
@@ -831,6 +835,7 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"message": "task deleted"}
 
 @router.post("/tasks/{task_id}/trigger")
+@audited
 async def trigger_task(task_id: int, user: dict = Depends(get_current_user)):
     """手动触发自动化任务执行。"""
     _check_task_access(user, task_id, "repo.autopilot.trigger")
@@ -1155,6 +1160,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
     return {"ok": False, "message": f"创建 Issue 失败: {result}"}
 
 @router.post("/executions/{exec_id}/dispatch")
+@audited
 async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user)):
     """将某个 finding 派发为真实 Issue，走完整流水线。"""
     exec_info = _check_exec_access(user, exec_id, "repo.issue.create")
@@ -1185,6 +1191,7 @@ def _check_subscription_table() -> bool:
         return False
 
 @router.post("/tasks/{task_id}/subscribe")
+@audited
 def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     """订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。"""
     if not _check_subscription_table():
@@ -1203,6 +1210,7 @@ def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"ok": True, "subscribed": True}
 
 @router.delete("/tasks/{task_id}/subscribe")
+@audited
 def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     """退订任务飞书通知（幂等：不存在也返回成功）。"""
     if not _check_subscription_table():
@@ -1232,6 +1240,7 @@ class PolishBody(BaseModel):
     instruction: str = ""
 
 @router.post("/polish")
+@audited
 async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user)):
     """用 LLM 润色巡检指令，返回优化后的指令内容。"""
     if not body.instruction or not body.instruction.strip():

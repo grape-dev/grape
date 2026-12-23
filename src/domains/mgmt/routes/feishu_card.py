@@ -11,6 +11,7 @@ WS 断连期间，飞书会向卡片回调地址 POST card.action.trigger 事件
   - WS 断连时，飞书自动走 HTTP 回调（本端点）
   - 两个通道同时存在，通过 seen_store 的进程内去重集去重
 """
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -25,6 +26,7 @@ from src.kernel.config import log
 router = APIRouter(prefix="/api/feishu/card-action", tags=["feishu-card"])
 
 @router.post("/{app_id}")
+@audited
 async def handle_card_action(app_id: str, request: Request):
     """接收飞书卡片按钮点击回调（HTTP fallback for WS card.action.trigger）"""
     try:

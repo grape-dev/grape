@@ -8,6 +8,7 @@ JWT 双 token 机制：
   - refresh_token（7天滚动续期）——存 HttpOnly cookie，JS 不可读
   - token_version——改密码/logout 时 +1，旧 token 失效
 """
+from src.kernel.audit.decorators import audited
 import logging
 
 from fastapi import APIRouter, HTTPException, Depends, Request, Response
@@ -28,6 +29,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 @router.post("/refresh")
+@audited
 def refresh_token(request: Request, response: Response):
     """用 refresh_token 换新的 access_token + refresh_token（滚动续期）。
 
@@ -362,6 +364,7 @@ def get_beta_eligibility(user: dict = Depends(require_no_session_token)):
 
 
 @router.post("/logout", operation_id="auth_logout", summary="Logout (revoke all tokens)", description="Logs out: increments token_version to revoke all tokens and clears the refresh cookie.")
+@audited
 def logout(user: dict = Depends(require_no_session_token), response: Response = None):
     """登出——token_version+1 撤销所有 token + 清 cookie + 失效缓存。"""
     # D32: 只走 grape_accounts

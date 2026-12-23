@@ -13,6 +13,7 @@ P2-5：白名单管理
 鉴权：require_no_session_token（禁止 session token，允许 API Key / JWT）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -231,6 +232,7 @@ def list_whitelist(
 
 
 @router.post("/whitelist", operation_id="sandbox_whitelist_create")
+@audited
 def create_whitelist(
     body: WhitelistBody,
     request: Request,
@@ -276,6 +278,7 @@ def create_whitelist(
 
 
 @router.put("/whitelist/{rule_id}", operation_id="sandbox_whitelist_update")
+@audited
 def update_whitelist(
     rule_id: str,
     body: WhitelistBody,
@@ -321,6 +324,7 @@ def update_whitelist(
 
 
 @router.delete("/whitelist/{rule_id}", operation_id="sandbox_whitelist_delete")
+@audited
 def delete_whitelist(
     rule_id: str,
     request: Request,
@@ -380,6 +384,7 @@ def list_paths(
 
 
 @router.post("/paths", operation_id="sandbox_paths_create")
+@audited
 def create_paths(
     body: PathsBody,
     request: Request,
@@ -408,6 +413,7 @@ def create_paths(
 
 
 @router.put("/paths/{path_id}", operation_id="sandbox_paths_update")
+@audited
 def update_paths(
     path_id: str,
     body: PathsBody,
@@ -442,6 +448,7 @@ def update_paths(
 
 
 @router.delete("/paths/{path_id}", operation_id="sandbox_paths_delete")
+@audited
 def delete_paths(
     path_id: str,
     request: Request,
@@ -491,6 +498,7 @@ def list_config(
 
 
 @router.put("/config/{config_id}", operation_id="sandbox_config_update")
+@audited
 def update_config(
     config_id: str,
     body: ConfigBody,
