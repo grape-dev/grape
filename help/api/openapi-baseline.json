@@ -30794,7 +30794,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/audit/{task_id}/alerts": {
@@ -30858,7 +30858,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/external-api-audit/{task_id}": {
@@ -30922,7 +30922,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/whitelist": {
@@ -30981,7 +30981,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
@@ -31030,7 +31030,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/whitelist/{rule_id}": {
@@ -31092,7 +31092,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
@@ -31142,7 +31142,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/paths": {
@@ -31201,7 +31201,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
@@ -31250,7 +31250,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/paths/{path_id}": {
@@ -31312,7 +31312,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
@@ -31362,7 +31362,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/config": {
@@ -31421,7 +31421,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/config/{config_id}": {
@@ -31483,7 +31483,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/api/orgs": {
@@ -39454,6 +39454,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39468,6 +39469,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39482,6 +39484,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39501,6 +39504,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39545,6 +39549,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39595,6 +39600,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39609,6 +39615,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39669,6 +39676,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39750,6 +39758,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39764,6 +39773,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -47835,8 +47845,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "70e5730ff6",
-  "x-generated-at": "2026-12-23T14:26:28.556164+00:00",
-  "change_reason": "sandbox admin GET endpoints accept admin console JWT via require_no_session_token_or_admin (x-token-scope user_only -> user_or_admin)",
-  "updated_at": "2026-12-23T14:27:05.286217+00:00"
+  "x-source-commit": "b0f910448",
+  "x-generated-at": "2026-12-23T10:29:38.286876+00:00",
+  "change_reason": "docs(api): document organization owner transfer endpoint and refresh OpenAPI contract baseline",
+  "updated_at": "2026-12-23T10:31:34.066945+00:00"
 }

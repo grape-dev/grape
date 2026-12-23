@@ -4567,7 +4567,10 @@ def _fn_api_tokens_valid_until_v1() -> None:
 
 
 register_migration(
-    version="202612210006",
+    # Issue #7834：原号 202612210006 已被 sandbox-origin-backfill-batched 在存量库盖章
+    # （库里 version=202612210006 的 name 是它）→ 本迁移会被判「已执行」永久跳过，
+    # api_tokens.valid_until 列从未建（dev 实测 1054 / API Key 创建 500）。改取未占用号。
+    version="202612230002",
     name="api-tokens-valid-until-v1",
     kind="safe",
     fn=_fn_api_tokens_valid_until_v1,
