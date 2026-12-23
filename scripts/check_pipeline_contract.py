@@ -49,6 +49,82 @@ STAGE_SIGNATURES = {
     "src/domains/runtime/agents/executor.py": ("ctx", "EXEC_CONTEXT_STAGE_FUNCS"),
 }
 
+SPLIT_MODULE_RULES = {
+    "src/domains/runtime/engine/service.py": {
+        "stages": (
+            "COMPLETE_TASK_STAGE_FUNCS", "COMPLETE_TASK_STAGE_HELPERS",
+            "FAIL_TASK_STAGE_FUNCS", "FAIL_TASK_STAGE_HELPERS",
+        ),
+        "entries": ("complete_task", "fail_task"),
+        "arg": "state",
+    },
+    "src/domains/runtime/pipeline/redispatch_flow.py": {
+        "stages": (
+            "REDISPATCH_EVENT_STAGE_FUNCS", "REDISPATCH_EVENT_STAGE_HELPERS",
+        ),
+        "entries": ("redispatch_event_impl",),
+        "arg": "state",
+    },
+    "src/domains/runtime/routes/events.py": {
+        "stages": (),
+        "entries": ("_redispatch_event",),
+        "arg": "state",
+    },
+    "src/domains/runtime/routes/webhook.py": {
+        "stages": (
+            "CROSS_PIPELINE_HANDOFF_STAGE_FUNCS",
+            "CROSS_PIPELINE_HANDOFF_STAGE_HELPERS",
+        ),
+        "entries": ("_cross_pipeline_handoff",),
+        "arg": "state",
+    },
+}
+SPLIT_STAGE_MAX_LINES = 150
+SPLIT_ENTRY_MAX_LINES = 80
+
+
+def _check_split_module(path: Path, tree: ast.Module, rule: dict) -> list[str]:
+    errors: list[str] = []
+    rel = path.relative_to(ROOT)
+    funcs = {n.name: n for n in ast.walk(tree)
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    stage_names: list[str] = []
+    for const_name in rule["stages"]:
+        names = _constant_stage_names(tree, const_name)
+        if not names:
+            errors.append(f"{rel}: 未找到拆分清单常量 `{const_name}`")
+            continue
+        for name in names:
+            if name not in funcs:
+                errors.append(f"{rel}: 清单 `{const_name}` 引用未定义函数 `{name}`")
+        stage_names.extend(names)
+    if stage_names:
+        errors += _check_stage_signatures(path, tree, rule["arg"], tuple(stage_names))
+    for name in stage_names:
+        fn = funcs.get(name)
+        if fn is None:
+            continue
+        lines = fn.end_lineno - fn.lineno + 1
+        if lines > SPLIT_STAGE_MAX_LINES:
+            errors.append(f"{rel}:{fn.lineno}: {name} 阶段函数 {lines} 行"
+                          f"（上限 {SPLIT_STAGE_MAX_LINES}）")
+    for name in rule["entries"]:
+        fn = funcs.get(name)
+        if fn is None:
+            errors.append(f"{rel}: 未找到拆分入口 `{name}`")
+            continue
+        lines = fn.end_lineno - fn.lineno + 1
+        if lines > SPLIT_ENTRY_MAX_LINES:
+            errors.append(f"{rel}:{fn.lineno}: {name} 入口函数 {lines} 行"
+                          f"（上限 {SPLIT_ENTRY_MAX_LINES}）")
+        for sub in ast.walk(fn):
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "locals"):
+                errors.append(f"{rel}:{sub.lineno}: {name} 仍使用 locals()")
+        if fn.args.kwarg is not None:
+            errors.append(f"{rel}:{fn.lineno}: {name} 仍以 **{fn.args.kwarg.arg} 兜底")
+    return errors
+
 
 def _constant_stage_names(tree: ast.Module, const_name: str) -> list[str]:
     """Read the stage-name tuple a module declares as its single source of truth.
@@ -155,6 +231,14 @@ def main() -> int:
                         if n > 15:
                             errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: "
                                           f"a2a_endpoint 参数 {n} 个（>15）")
+
+    for rel, rule in SPLIT_MODULE_RULES.items():
+        path = ROOT / rel
+        if not path.exists():
+            errors.append(f"{rel}: 文件不存在")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        errors += _check_split_module(path, tree, rule)
 
     errors += _check_source(ROOT / "src/domains/runtime/routes/webhook.py", WEBHOOK_FORBIDDEN)
 

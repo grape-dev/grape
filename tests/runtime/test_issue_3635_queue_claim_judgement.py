@@ -642,8 +642,10 @@ def test_manual_redispatch_refreshes_queued_baseline_source_guard():
     该路径仅在 plugin mode 下执行且依赖大量路由上下文，行为级覆盖成本高；
     用源级守卫锁定 helper 调用，避免回队路径漏刷新后被陈旧 created_at 立即误判死。
     """
-    from src.domains.runtime.routes import events as routes_events
+    from src.domains.runtime.pipeline import redispatch_flow
 
-    src = inspect.getsource(routes_events._redispatch_event)
+    src = "".join(inspect.getsource(f) for f in (
+        redispatch_flow.REDISPATCH_EVENT_STAGE_FUNCS
+        + redispatch_flow.REDISPATCH_EVENT_STAGE_HELPERS))
     assert "_queued_baseline_set_fragment()" in src, (
         "events._redispatch_event 回队必须调用 _queued_baseline_set_fragment() 刷新基线")

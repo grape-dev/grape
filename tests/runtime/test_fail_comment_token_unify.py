@@ -15,7 +15,8 @@ from src.domains.runtime.engine import service as svc
 
 
 def _fail_task_code() -> str:
-    src = inspect.getsource(svc.fail_task)
+    src = inspect.getsource(svc.fail_task) + "".join(
+        inspect.getsource(f) for f in (svc.FAIL_TASK_STAGE_FUNCS + svc.FAIL_TASK_STAGE_HELPERS))
     return "\n".join(ln.split("#")[0] for ln in src.splitlines())
 
 
@@ -30,7 +31,7 @@ def test_s1_single_unified_entry_no_prefix_branch():
 
 def test_s2_task_token_stays_last_resort():
     """S2：异常分支仍保留「全局为空 → 任务令牌」最后一档。"""
-    assert "_get_task_token(task)" in _fail_task_code()
+    assert "_get_task_token(" in _fail_task_code()
 
 
 def test_s3_provider_can_be_anything_meta_derived(monkeypatch):

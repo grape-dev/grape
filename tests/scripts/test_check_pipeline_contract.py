@@ -89,3 +89,64 @@ def test_stage_listed_in_constant_is_enforced():
     names = gate._constant_stage_names(tree, const_name)
     assert gate._check_stage_signatures(
         _ROOT / _EP_REL, tree, expected_arg, names)
+
+
+_SPLIT_RULE = {
+    "stages": ("X_STAGE_FUNCS",),
+    "entries": ("entry_fn",),
+    "arg": "state",
+}
+
+
+def _split_errors(source):
+    tree = ast.parse(source)
+    return gate._check_split_module(
+        _ROOT / "src/domains/runtime/routes/webhook.py", tree, _SPLIT_RULE)
+
+
+def test_split_stage_and_entry_within_limits_pass():
+    assert not _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    return None\n"
+        "def entry_fn():\n"
+        "    return _stage_a\n"
+    )
+
+
+def test_split_stage_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(151))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n" + body +
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("阶段函数" in e and "上限 150" in e for e in errors)
+
+
+def test_split_entry_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(81))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    pass\n"
+        "def entry_fn():\n" + body
+    )
+    assert any("入口函数" in e and "上限 80" in e for e in errors)
+
+
+def test_split_stage_extra_optional_param_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state, retry=False):\n    pass\n"
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("_stage_a" in e for e in errors)
+
+
+def test_split_stage_locals_snapshot_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    return locals()\n"
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("locals()" in e for e in errors)
