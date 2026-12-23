@@ -49,6 +49,7 @@
     "create_failed": "创建失败: {{msg}}",
     "delete_confirm": "确定删除此对话及其所有消息？",
     "deleted": "对话已删除",
+    "issue_deleted_hint": "该 Issue 会话已删除，可新建会话继续",
     "delete_failed": "删除失败: {{msg}}",
     "start_new": "开始新对话",
     "create_conv_failed": "创建对话失败: {{msg}}"

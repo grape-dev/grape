@@ -277,6 +277,28 @@ def find_running_task(repo_key: str, issue_number: str) -> dict | None:
         return _row_dict(c, c.fetchone())
 
 
+def _wip_task_token(task: dict) -> str:
+    try:
+        from src.domains.mgmt import public as _mgmt_token
+        return str(_mgmt_token.task_token(task or {}) or "")
+    except Exception:
+        return ""
+
+
+def _wip_snapshot_for_task(task: dict) -> dict:
+    """同机接管/重排前保活该任务 worktree 的未提交改动；失败只记录不阻断。"""
+    try:
+        from src.domains.runtime.engine.agent import _remap_cwd
+        from src.domains.runtime.engine import worktree_guard
+        task = task or {}
+        return worktree_guard.wip_snapshot_for_task(
+            task, token=_wip_task_token(task), remap=_remap_cwd)
+    except Exception as e:  # noqa: BLE001 - 保活失败不得阻断接管/重派
+        log.warning(f"takeover: WIP snapshot exception "
+                    f"task={(task or {}).get('id') or '-'}: {e}")
+        return {}
+
+
 def get_task(task_id: str) -> dict | None:
     with db_lock:
         c = db.cursor()
@@ -1979,7 +2001,8 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             except Exception as _pe:
                 log.warning(f"takeover: merge event run payload failed (ignored): {_pe}")
 
-        # ④ 取消原任务（内部：槽位释放 / 事件级联 cancelled / 撤销 worker tk_）
+        # ④ 同机接管前保活原任务未提交改动，再取消原任务
+        wip_snapshot = _wip_snapshot_for_task(task)
         cancel_ok, cancel_err = True, ""
         try:
             _skip = rt._SKIP_TAKEOVER_ABORT_ON_CANCEL.set(True)
@@ -2031,7 +2054,8 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         log.info(f"takeover: started {session_id} task={task_id} issue={issue_id} "
                  f"cancel_ok={cancel_ok} mark={mark_status} reused=False")
         return {"reused": False, "session": sess, "bundle": bundle,
-                "mark_status": mark_status, "cancel_ok": cancel_ok, "cancel_error": cancel_err}
+                "mark_status": mark_status, "cancel_ok": cancel_ok,
+                "cancel_error": cancel_err, "wip_snapshot": wip_snapshot}
     finally:
         if lock_held:
             try:
@@ -2970,6 +2994,7 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
         "process_exited": None,
         "handoff_path": "",
         "event_seq": 0,
+        "wip_snapshot": {},
     }
     tid = str(task_id or "")
     if not tid:
@@ -2981,10 +3006,12 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             c = db.cursor()
             row = c.execute(
                 "SELECT repo_key, issue_id, agent_type, event_seq, status, started_at, "
-                "cwd, engine_name_snapshot FROM agent_tasks WHERE id=?",
+                "cwd, engine_name_snapshot, env_extra, user_id, account "
+                "FROM agent_tasks WHERE id=?",
                 (tid,)).fetchone()
             task_ctx = dict(zip(("repo_key", "issue_id", "agent_type", "event_seq",
-                                 "status", "started_at", "cwd", "engine_name_snapshot"),
+                                 "status", "started_at", "cwd", "engine_name_snapshot",
+                                 "env_extra", "user_id", "account"),
                                 row)) if row else {}
             srow = c.execute(
                 "SELECT id, repo_key, issue_id, event_seq, agent_type, generation "
@@ -3074,7 +3101,10 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             log.warning(f"takeover: requeue terminate task={tid} has no reissued token "
                         f"(snapshot={out['token_snapshot'] or 'unknown'}); next execution "
                         "self-heals via env sync or fails fast without a usable token")
-    # 4) 尽力终止本机旧引擎进程并等待退出（远端 worker 由 token/run_token 失效兜底）。
+    # 4) 同机重排/终止前保活未提交改动，再尽力终止本机旧引擎进程并等待退出
+    # （远端 worker 由 token/run_token 失效兜底）。
+    out["wip_snapshot"] = _wip_snapshot_for_task(
+        {"id": tid, **task_ctx})
     if revoke_worker:
         out["process_killed"], out["process_exited"] = _terminate_local_engine(
             str(task_ctx.get("cwd") or ""), str(task_ctx.get("engine_name_snapshot") or ""))

@@ -237,7 +237,9 @@ CREATE TABLE IF NOT EXISTS chat_conversations (
     title TEXT DEFAULT '',
     status TEXT DEFAULT 'active',
     created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now'))
+    updated_at TEXT DEFAULT (datetime('now')),
+    deleted_at TEXT DEFAULT NULL,
+    deleted_by TEXT DEFAULT ''
 )
 """
 

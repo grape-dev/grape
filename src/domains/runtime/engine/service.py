@@ -9247,8 +9247,14 @@ def _complete_task_delivery_verify(state):
     state.dv_failed = is_delivery_unverified(state.dv_result)
     from src.domains.runtime.engine.delivery_verify import is_delivery_pending
     state.dv_pending = is_delivery_pending(state.dv_result)
+    # Issue #7434：交付核实条目先于归因构造，归因侧采信其 phase/error_type。
+    state.dv_entry = None
     if state.dv_failed:
         state.exit_code = 1
+        from src.domains.runtime.engine.delivery_verify import (
+            delivery_unverified_error_entry)
+        state.dv_entry = delivery_unverified_error_entry(
+            state.dv_result, (state.task or {}).get("skill") or "")
         log.warning(f"Task {state.task_id}: coding delivery unverified "
                     f"(code={state.dv_result['code']}), overriding exit_code to 1")
     state.wd_failed = False
@@ -9450,21 +9456,26 @@ def _complete_task_event_complete(state):
         state.result_show = _worker_failure_phrasing(
             state.task, state.result_text, state.result_show, state.exit_code)
         from src.domains.runtime.agents.failure_info import failure_info_for_exit
+        # Issue #5281：失败原因取一手证据（worker 上报的 turn/stream 级 error 帧），
+        # result_text 仅作 progress 辅助——不得把它当失败原因复用。
+        # Issue #7434：交付核实拒绝瞬时降级发生在归因之前，按最终 dv_result
+        # 补构造条目，保证归因先于落库拿到一手归因元数据。
+        if state.dv_failed and not state.dv_entry:
+            from src.domains.runtime.engine.delivery_verify import (
+                delivery_unverified_error_entry)
+            state.dv_entry = delivery_unverified_error_entry(
+                state.dv_result, (state.task or {}).get("skill") or "")
         _failure_info = failure_info_for_exit(
-            None, state.result_text or state.result_show, state.exit_code,
+            [state.dv_entry] if state.dv_entry else None,
+            state.result_text or state.result_show, state.exit_code,
             cause=state.sig_cause, error_frames=state.task_errors,
             error_class=_fail_error_class,
             sandbox_id=state.sig_sandbox_id or None)
         if state.dv_failed and isinstance(_failure_info, dict):
-            from src.domains.runtime.engine.delivery_verify import (
-                DELIVERY_UNVERIFIED_ERROR_CODE)
-            _failure_info.update(
-                error_type="DeliveryVerificationUnverified",
-                error_code=(state.dv_result or {}).get("error_code")
-                or DELIVERY_UNVERIFIED_ERROR_CODE,
-                retryable=bool((state.dv_result or {}).get("retryable", False)),
-                suggested_action=(state.dv_result or {}).get("suggested_action") or "",
-                next_step=(state.dv_result or {}).get("next_step") or "")
+            from src.domains.runtime.agents.failure_info import (
+                merge_delivery_unverified_failure_info)
+            _failure_info = merge_delivery_unverified_failure_info(
+                _failure_info, state.dv_result)
     if state.dv_pending:
         from src.domains.runtime.engine.delivery_verify import (
             pending_recheck_failure_info)
@@ -9559,8 +9570,9 @@ def _complete_task_build_errors(state):
         _err_items = _term_extra + _err_items
     if state.dv_failed:
         from src.domains.runtime.engine.delivery_verify import delivery_unverified_error_entry
-        _err_items.append(delivery_unverified_error_entry(
-            state.dv_result, (state.task or {}).get("skill") or ""))
+        _err_items.append(
+            state.dv_entry or delivery_unverified_error_entry(
+                state.dv_result, (state.task or {}).get("skill") or ""))
     elif state.dv_result and state.dv_result.get("pending_recheck"):
         from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
         _err_items.append(pending_recheck_entry(
@@ -9847,6 +9859,7 @@ class CompleteTaskState:
         'sig_sandbox_id',
         'output_structured',
         'dv_result',
+        'dv_entry',
         'pre_output',
         'revive_to_success',
         'asb_reason',

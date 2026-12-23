@@ -2654,7 +2654,7 @@
           "repos"
         ],
         "summary": "Get project knowledge",
-        "description": "Reads the authoritative project-knowledge baseline for a repository: files (full text) + meta (commit/branches/updated/degraded). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
+        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
         "operationId": "repos_project_info",
         "parameters": [
           {
@@ -2681,7 +2681,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectInfoResponse"
+                }
               }
             }
           },
@@ -10420,7 +10422,7 @@
           "chat"
         ],
         "summary": "Delete conversation",
-        "description": "Deletes a conversation and its messages.",
+        "description": "Soft-deletes a conversation (records operator/time); its messages and workspace are kept for recovery.",
         "operationId": "chat_conversations_delete",
         "parameters": [
           {
@@ -10473,7 +10475,7 @@
           "chat"
         ],
         "summary": "Ensure issue conversation",
-        "description": "Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). Rebuilds a deleted 'Issue #N' conversation with task context.",
+        "description": "Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). A conversation the user deleted is not silently rebuilt: the response carries deleted=true so the client can prompt.",
         "operationId": "chat_conversations_ensure_issue",
         "requestBody": {
           "content": {
@@ -44026,6 +44028,210 @@
         },
         "type": "object",
         "title": "ProgressBodyV2"
+      },
+      "ProjectInfoDegradedReason": {
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          }
+        },
+        "type": "object",
+        "title": "ProjectInfoDegradedReason"
+      },
+      "ProjectInfoFallbackEntry": {
+        "properties": {
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command"
+          }
+        },
+        "type": "object",
+        "title": "ProjectInfoFallbackEntry"
+      },
+      "ProjectInfoFileEntry": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "bytes": {
+            "type": "integer",
+            "title": "Bytes"
+          },
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "reason_code": {
+            "type": "string",
+            "title": "Reason Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "bytes",
+          "available",
+          "reason_code"
+        ],
+        "title": "ProjectInfoFileEntry"
+      },
+      "ProjectInfoMeta": {
+        "properties": {
+          "engine_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine Version"
+          },
+          "degraded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "degraded_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectInfoDegradedReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fallback": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ProjectInfoFallbackEntry"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback"
+          },
+          "sections_available": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sections Available"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "ProjectInfoMeta",
+        "description": "meta 的已知字段显式入契约；其余构建期字段（build_ms 等）透传。"
+      },
+      "ProjectInfoResponse": {
+        "properties": {
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key"
+          },
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Files"
+          },
+          "files_index": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectInfoFileEntry"
+            },
+            "type": "array",
+            "title": "Files Index"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ProjectInfoMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo_key"
+        ],
+        "title": "ProjectInfoResponse"
       },
       "PutOVCredentialBody": {
         "properties": {

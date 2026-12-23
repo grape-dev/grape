@@ -144,6 +144,8 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
 // Issue #5415：阶段顺序与流水线/事件页共用同一常量（仅引用，不改既有高亮逻辑）
 import { STAGE_ORDER } from '@/lib/stage-meta.js'
+// Issue #7421：事件列表与详情/看板共用回执展示映射，失败回执不得显示成功
+import { eventDisplay } from '@/lib/event-receipt-status.js'
 
 const G = globalThis
 
@@ -318,9 +320,17 @@ function issueLink(ev) {
   return num && ev.repo_key ? G._vcsUrl(ev.repo_key, path) : ''
 }
 function statusCls(ev) {
+  const ds = eventDisplay(ev)
+  if (ds.isReceipt) return ds.cls
   return ev.status === 'failed' ? 'tr' : ev.status === 'completed' ? 'tgx' : 'ty'
 }
 function statusText(ev) {
+  const ds = eventDisplay(ev)
+  if (ds.isReceipt) {
+    const key = 'events.' + ds.labelKey
+    const val = t(key)
+    return val !== key ? val : ds.labelKey
+  }
   const key = 'common.status.' + ev.status
   const val = t(key)
   return val !== key ? val : ev.status

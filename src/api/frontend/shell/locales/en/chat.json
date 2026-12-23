@@ -43,6 +43,7 @@
     "create_failed": "Create failed: {{msg}}",
     "delete_confirm": "Delete this conversation and all its messages?",
     "deleted": "Conversation deleted",
+    "issue_deleted_hint": "This issue's conversation was deleted. Start a new conversation to continue.",
     "delete_failed": "Delete failed: {{msg}}",
     "start_new": "Start a new conversation",
     "create_conv_failed": "Create conversation failed: {{msg}}"

@@ -172,6 +172,9 @@ TERM_CAUSES = {
     # Issue #6128：ACP 引擎通过 stopReason=error 自报的失败不是信号终止，
     # 保留独立 cause 以免落库被兜底成 SandboxEvicted/SIGHUP。
     "self_reported_error": "引擎自报错误",
+    # Issue #7434：交付核实未通过是完成校验阶段结论，不是信号终止；登记为独立
+    # cause 使显式条目与映射共用同一枚举。
+    "completion_gate": "交付核实未通过",
 }
 _CAUSE_PHASE_ERROR_TYPE = {
     "user_cancel": ("cancelled", "CancelledByUser"),
@@ -181,6 +184,8 @@ _CAUSE_PHASE_ERROR_TYPE = {
     "engine_crash": ("execution", "EngineCrash"),
     "daemon_shutdown": ("terminated", "DaemonShutdown"),
     "self_reported_error": ("execution", "EngineReportedError"),
+    # Issue #7434：交付核实失败落完成校验阶段，error_type 复用既有值。
+    "completion_gate": ("completion_gate", "DeliveryVerificationUnverified"),
 }
 
 _TIMEOUT_HINTS = ("timeout", "timed out", "超时", "returncode=124", "stopreason=timeout")
@@ -1522,6 +1527,55 @@ def _attribution_entry(errors):
     return {}
 
 
+def _explicit_attribution_entry(error_frames=None, errors=None) -> dict:
+    """取交付核实条目的显式归因元数据（稳定码或 completion_gate 白名单）。
+
+    ``agent_tasks.errors`` 是累积证据，任意带 ``phase``+``error_type`` 的历史条目
+    都可能来自别的阶段。只采信交付核实这一类，避免历史条目改判当前失败阶段：
+    交付核实失败自带 ``completion_gate`` 归因，命中即采信，不再按 ``result_text``
+    关键词推断阶段——result_text 里的「超时」是缺陷主题，不是失败阶段（#7434）。
+    未命中返回空 dict，交回既有推断链。
+    """
+    from src.domains.runtime.engine.delivery_verify import (
+        COMPLETION_GATE_PHASE, DELIVERY_UNVERIFIED_ERROR_CODE,
+        DELIVERY_UNVERIFIED_ERROR_TYPE)
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("error_code") or "").strip().upper() == DELIVERY_UNVERIFIED_ERROR_CODE:
+            return entry
+        if (str(entry.get("phase") or "").strip() == COMPLETION_GATE_PHASE
+                and str(entry.get("error_type") or "").strip() == DELIVERY_UNVERIFIED_ERROR_TYPE):
+            return entry
+    return {}
+
+
+def merge_delivery_unverified_failure_info(failure_info, result) -> dict:
+    """把交付核实根因合并进 failure_info（worker 与 direct 收尾共用）。
+
+    交付核实条目已先于归因进入错误证据，归因侧据此得到 phase/error_type/message；
+    这里再把 ``phase_label`` / ``next_step`` 等展示与复核字段对齐核实结果，避免
+    ``failure_info`` 构造后单独改 ``phase`` 却留下旧 ``phase_label``。非失败归因
+    （非 dict）原样返回。
+    """
+    if not isinstance(failure_info, dict):
+        return failure_info
+    from src.domains.runtime.engine.delivery_verify import (
+        COMPLETION_GATE_PHASE, DELIVERY_UNVERIFIED_ERROR_CODE,
+        DELIVERY_UNVERIFIED_ERROR_TYPE)
+    r = result or {}
+    failure_info.update(
+        phase=COMPLETION_GATE_PHASE,
+        phase_label=PHASE_LABELS.get(COMPLETION_GATE_PHASE, COMPLETION_GATE_PHASE),
+        error_type=DELIVERY_UNVERIFIED_ERROR_TYPE,
+        error_code=r.get("error_code") or DELIVERY_UNVERIFIED_ERROR_CODE,
+        message=r.get("reason") or "",
+        retryable=bool(r.get("retryable", False)),
+        suggested_action=r.get("suggested_action") or "",
+        next_step=r.get("next_step") or "")
+    return failure_info
+
+
 def _stage_evidence(errors, result: str = ""):
     """归因用的阶段证据：workspace 优先，其次 delivery；保留结构化条目本身。"""
     _texts = [result] + list(errors or [])
@@ -1549,6 +1603,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
+    _explicit = _explicit_attribution_entry(error_frames, errors)
     # 补偿路径的结构化条目可能已被转成文本（_err_texts），网关归因必须由调用方
     # 用 _gateway_fields 从原始条目取同源数据传入；缺省时按 error_frames/errors 取。
     _gateway = gateway_fields if gateway_fields is not None \
@@ -1596,11 +1651,22 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _req_id = extract_request_id(_ev)
             if _req_id:
                 break
-    phase, error_type, upstream, cause_text = _resolve_attribution(
-        message, exit_code,
-        cause_label=_cause if _cause in TERM_CAUSES else "",
-        stage_text=stage_text, full_cause=True)
-    if _cause in TERM_CAUSES and _is_real_termination(exit_code):
+    phase, error_type, upstream, cause_text = "", "", "", ""
+    if _explicit:
+        # 显式归因条目优先于文本推断：phase/error_type 取条目，message 取核实 reason。
+        phase = str(_explicit.get("phase") or "").strip() or "completion_gate"
+        error_type = (str(_explicit.get("error_type") or "").strip()
+                      or "DeliveryVerificationUnverified")
+        _explicit_message = str(
+            _explicit.get("message") or _explicit.get("reason") or "").strip()
+        if _explicit_message:
+            message = _explicit_message
+    else:
+        phase, error_type, upstream, cause_text = _resolve_attribution(
+            message, exit_code,
+            cause_label=_cause if _cause in TERM_CAUSES else "",
+            stage_text=stage_text, full_cause=True)
+    if not _explicit and _cause in TERM_CAUSES and _is_real_termination(exit_code):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
         # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
@@ -1628,14 +1694,17 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         cause=cause_text,
         sandbox_id=sandbox_id,
         error_kind=_error_kind,
-        error_code=str(_structured.get("error_code") or ""),
+        error_code=str(_explicit.get("error_code") or _structured.get("error_code") or ""),
         request_id=_req_id,
         failed_at=str(_structured.get("failed_at") or ""),
         failure_layer=str(_structured.get("failure_layer") or ""),
         recovery=str(_structured.get("recovery") or ""),
-        reason=str(_structured.get("reason") or ""),
+        reason=str(_explicit.get("reason") or _structured.get("reason") or ""),
         root_cause=_root_cause,
-        error_class=error_class, retryable=_frame_retriable,
+        error_class=error_class,
+        retryable=(_explicit.get("retryable") if "retryable" in _explicit
+                   else _frame_retriable),
+        suggested_action=str(_explicit.get("suggested_action") or ""),
         termination_signal=str((_term_attr or {}).get("termination_signal") or ""),
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),

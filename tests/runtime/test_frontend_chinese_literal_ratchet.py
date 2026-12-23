@@ -54,7 +54,7 @@ FROZEN = {
     # locales/{zh,en}/app.json 的 account 块，兜底串仅缺语言包时首帧可见），
     # 按既有「现状重刷、此后只减不增」口径如实入账。
     "AccountView.vue": 105, "AdminView.vue": 1, "AgentView.vue": 0,
-"AutopilotView.vue": 13, "ChatView.vue": 95, "DashboardView.vue": 122,  # 2026-12-22 #7346 停止生成新增 3 条 t() zh 兜底串（stop/stopped/stop_failed，键已同步 zh/en chat.json）
+"AutopilotView.vue": 13, "ChatView.vue": 96, "DashboardView.vue": 122,  # 2026-12-22 #7346 停止生成新增 3 条 t() zh 兜底串；#7374 新增 1 条 issue_deleted_hint 兜底串
 "EventView.vue": 139,  # 2026-12-15 重刷：origin/dev、base、head 三处实测均 139（上游 #6825 系列带入），现状登记
     "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 220, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,

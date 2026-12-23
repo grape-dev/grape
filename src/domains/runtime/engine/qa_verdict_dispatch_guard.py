@@ -385,22 +385,30 @@ def ensure_pr_review_meta(payload: dict) -> dict:
 
 
 def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
+    info, _error = read_latest_qa_verdict(repo_key, pr_number,
+                                          issue_number=issue_number)
+    return info
+
+
+def read_latest_qa_verdict(repo_key: str, pr_number,
+                           issue_number=None) -> tuple[dict, str]:
+    """最新 QA 结论与读取错误；error 为空表示读取成功（空 dict 表示无结论）。"""
     _pr = _normalize_pr(pr_number)
     if not _pr:
         _issue = normalize_issue_ident(issue_number) or "-"
         log.info(f"qa verdict guard: skipped=no_pr (repo={repo_key or '-'} "
                  f"issue=#{_issue}); no PR to align")
-        return {}
+        return {}, ""
     if not repo_key:
         log.info("qa verdict guard: skipped=no_repo; no repo to look up verdict")
-        return {}
+        return {}, ""
     try:
         from src.domains.runtime.event_store import find_latest_qa_event_by_pr
 
         evt = find_latest_qa_event_by_pr(
             repo_key, _pr, issue_number=issue_number)
         if not evt:
-            return {}
+            return {}, ""
         from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
         payload = evt.get("payload") or {}
@@ -439,11 +447,11 @@ def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
                         infra_signal=_infra.get("signal") or "",
                         infra_duration=_infra.get("duration"),
                         infra_reason_code=_infra.get("reason_code") or "")
-        return info
+        return info, ""
     except Exception as e:
         log.warning(f"qa verdict guard: latest verdict read failed "
                     f"({repo_key}/#{_pr}): {e}")
-        return {}
+        return {}, f"{type(e).__name__}: {e}"
 
 
 def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:

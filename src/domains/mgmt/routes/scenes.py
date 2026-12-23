@@ -115,10 +115,17 @@ def _resolve_repo_key(repo: str) -> str:
             c = _db.cursor()
             row = c.execute(f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_rks))}) LIMIT 1",
                             _rks).fetchone()
-            if row:
-                return row[0]
+        if row:
+            return row[0]
+        # Issue #7244：非托管仓不再「静默回落」——留下一行可检索的结构化告警；
+        # repo_key 字段供 Loki 过滤，与路由侧 hosted 守卫（403 unhosted）同源判据。
+        log.warning("_resolve_repo_key: repo not in managed_repos repo=%s repo_key=%s",
+                    repo, rk, extra={"repo": repo, "repo_key": rk})
     except Exception as exc:
-        log.warning(f"_resolve_repo_key failed repo={repo}: {type(exc).__name__}: {exc}")
+        log.warning(f"_resolve_repo_key failed repo={repo} repo_key={rk}: "
+                    f"exc_type={type(exc).__name__}: {exc}",
+                    extra={"repo": repo, "repo_key": rk,
+                           "exc_type": type(exc).__name__})
     return rk
 
 
@@ -545,7 +552,23 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
     return {"scenes": scenes, "total": total}
 
 
-@router.get("/with-pipeline", operation_id="scenes_with_pipeline", summary="List scenes with pipeline", description="Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort/created_by like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.")
+def _require_hosted_repo_read(
+        repo: str = "",
+        user: dict = Depends(get_current_user_or_api_key)) -> None:
+    """仓库级读接口的非托管判定（Issue #7244：失败语义可判别）。
+
+    与 ``deps.check_repo_access`` 同口径：session_token / api_key 的 403 语义由作用域
+    校验独占，本守卫只管 JWT / takeover 通道。``is_repo_hosted`` 在探针失败时按已托管
+    放行，避免把「本进程繁忙」误报成不可重试的 403（#4246 三态口径）。
+    """
+    if not repo or is_worker_or_api_key(user):
+        return
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(repo):
+        raise UnhostedRepoError(owner=repo)
+
+
+@router.get("/with-pipeline", operation_id="scenes_with_pipeline", summary="List scenes with pipeline", description="Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort/created_by like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.", dependencies=[Depends(_require_hosted_repo_read)])
 def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key), repo: str = "",
                               page: Optional[int] = Query(default=None, ge=1),
                               page_size: int = Query(default=20, ge=1, le=100),

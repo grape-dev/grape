@@ -24,9 +24,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from src.domains.mgmt.repo_hosting import UnhostedRepoError
+from src.api.startup_selfcheck import (
+    EXCEPTION_HANDLERS_ATTR,
+    log_install_state,
+)
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 
-_INSTALLED_ATTR = "_grape_exception_handlers_installed"
+_INSTALLED_ATTR = EXCEPTION_HANDLERS_ATTR
 
 # Issue #7395：建单缺省 repo_key 由 FastAPI 校验成 422，需补稳定错误码。
 _AUTOPILOT_CREATE_PATH = "/api/autopilot/tasks"
@@ -147,6 +151,9 @@ def install_exception_handlers(app: FastAPI) -> None:
     if getattr(app.state, _INSTALLED_ATTR, False):
         return
     setattr(app.state, _INSTALLED_ATTR, True)
+    # Issue #7244：启动日志显式声明 request middleware / 异常处理器的安装结果，
+    # 漏装时巡检能直接看到（/healthz 同步暴露同一份布尔位）。
+    log_install_state(app)
 
     @app.exception_handler(LockAcquireTimeout)
     async def db_lock_timeout_handler(request: Request, exc: LockAcquireTimeout):

@@ -15072,6 +15072,22 @@ register_migration(
     post_check=_post_chat_plugins_columns,
 )
 
+# ===== Issue #7374：Chat 会话软删除列（202612230001）=====
+# deleted_at（NULL=存活）/ deleted_by（操作人）供删除审计与会话列表过滤。
+# 补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.chat_conversation_soft_delete import (  # noqa: E402
+    add_chat_conversation_soft_delete_columns as _fn_chat_conv_soft_delete,
+    verify_chat_conversation_soft_delete_columns as _post_chat_conv_soft_delete,
+)
+register_migration(
+    version="202612230001",
+    name="issue7374-chat-conversation-soft-delete",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_chat_conv_soft_delete,
+    post_check=_post_chat_conv_soft_delete,
+)
+
 # ===== Issue #5509：插件安装归属三档（202612040006，dev 合并后改号：001/002 已被 dev 盖章占用）=====
 # grape_t_plugin_registry 补 scope/owner_id，唯一键改 (name,scope,owner_id)，
 # 存量行归一 org 档（全量可见不变）。重建表迁移住 mgmt 域 migrations。

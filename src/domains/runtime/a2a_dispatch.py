@@ -1475,7 +1475,10 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         force=bool(force), reissue=bool(_manual_replay))
     if _hold is not None:
         return _hold
-    apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
+    _sha_fields = apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #7290：派发前双闸——目标基线不可解析即 fail-closed 阻断；同 Issue 已有
+    # coding 派发在跑则让位。两者都在建会话前收口并落显式失败/跳过事件。
     _gate_block = _enforce_dispatch_pre_gates(
         repo_key, seq, agent_name, _evt_payload, issue_number,
         force=bool(force), manual_replay=bool(_manual_replay), ref_seq=ref_seq)
@@ -1580,6 +1583,23 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A #5418/#6586: engine unreachable preflight -> queued "
                          f"seq={seq} agent={agent_name}: {_pre_reason[:160]}")
                 return _pre_q
+    _refresh_state = {"done": False}
+
+    def _refresh_dispatch_context() -> None:
+        # Issue #3964：交付确定后按实时 PR head 与最新结论刷新重复派发 context，
+        # 并打 redispatch 标记；live_head 复用 apply_a2a_sha_authority 返回的 delivery_sha。
+        if _refresh_state["done"]:
+            return
+        _refresh_state["done"] = True
+        try:
+            from src.domains.runtime.engine.a2a_dispatch_refresh import (
+                apply_a2a_dispatch_refresh)
+            apply_a2a_dispatch_refresh(
+                repo_key, seq, agent_name, evt, _evt_payload,
+                live_head=str((_sha_fields or {}).get("delivery_sha") or ""))
+        except Exception as _refresh_e:  # noqa: BLE001 - 刷新失败不阻断派发
+            log.warning(f"A2A #3964: dispatch refresh failed seq={seq} "
+                        f"agent={agent_name}: {_refresh_e}")
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
@@ -1599,6 +1619,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
 
             node = get_node_by_tag(scene_id, agent_name, repo_key=repo_key, user_id=scene_user_id)
             mode = node.get("mode", "emit") if node else "emit"
+            _refresh_dispatch_context()
 
             handoff_event = GrapeEvent(
                 domain=EventDomain.AGENT,
@@ -1863,6 +1884,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
                 pass
             return {"status": "failed", "seq": seq, "agent": agent_name, "error": _err541}
+        _refresh_dispatch_context()
         _enq_args = (
             repo_key, seq, agent_name, _be, _a2a_effective_skill, evt,
             skill_id, skill_path or "", engine_id,
@@ -1960,6 +1982,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 _record_swallowed("a2a_dispatch.run_a2a_dispatch")
             return {"status": "failed", "seq": int(seq or 0), "agent": agent_name}
     kind = runtime_execution_kind(engine_id)
+    _refresh_dispatch_context()
     if kind == EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
         from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent

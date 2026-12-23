@@ -145,7 +145,11 @@ def __getattr__(name: str):
         return _val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
+from src.kernel.event_scope import (
+    COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES,
+    GENERIC_DEDUP_EXEMPT_EVENT_TYPES as _GENERIC_DEDUP_EXEMPT_EVENT_TYPES,
+)
+_EVENT_DEDUP_WINDOW_SECONDS = 60
 
 
 CREATE_TASK_FAILED_CODE = "CREATE_TASK_FAILED"
@@ -6869,19 +6873,31 @@ def _stage_dispatch_2(state):
                     state.result["pending_claim"] = state.result["existing_seq"] <= 0
                     state.result["skipped"] = "duplicate_active_task"
                     return _PIPELINE_STOP, state
-                if state.event_type != "a2a_event":
-                    from datetime import datetime as _dt_local, timedelta as _td_local
-                    state._window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
+                # ② 近窗去重：同 (repo,issue,agent) 窗口内已有非豁免事件（含已终态）→ 跳过。
+                # 键不含 event_type：同一 Issue 的建单同步补发与平台 webhook 回流类型可能不同
+                # （issue_opened / 空串），仍应落到同一键。a2a_event、评论族与审计/系统留痕
+                # 事件各有独立语义，既不参与通用近窗，也不作为命中源拦截后续普通入站。
+                # 窗口下界须与 events.created_at 同源：created_at 在 MySQL 由 NOW()（CST 墙钟）、
+                # 在 SQLite 由 datetime('now')（UTC）写入，cutoff 必须由 db_now_str 按存储层
+                # 口径生成，否则 Python 时钟与数据库差 8 小时，窗口漂移。
+                if state.event_type not in _GENERIC_DEDUP_EXEMPT_EVENT_TYPES:
+                    from src.kernel.time_utils import db_now_str
+                    state._window_floor = db_now_str(-_EVENT_DEDUP_WINDOW_SECONDS)
+                    _dedup_exempt = tuple(sorted(_GENERIC_DEDUP_EXEMPT_EVENT_TYPES))
                     state._dc.execute(
                         "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
-                        "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
-                        (state.repo_key, state.issue_id or "#0", state.agent_type, state.event_type, state._window_floor))
+                        f"AND event_type NOT IN ({','.join('?' for _ in _dedup_exempt)}) "
+                        "AND created_at >= ? ORDER BY seq DESC LIMIT 1",
+                        (state.repo_key, state.issue_id or "#0", state.agent_type,
+                         *_dedup_exempt, state._window_floor))
                     state._recent_row = state._dc.fetchone()
                     if state._recent_row:
-                        log.info(f"Pipeline: dedup skip — recent {state.event_type} event within 60s "
-                                 f"for (issue,agent)=({state.issue_id},{state.agent_type})")
+                        log.info(f"Pipeline: dedup skip — recent event within "
+                                 f"{_EVENT_DEDUP_WINDOW_SECONDS}s for "
+                                 f"(issue,agent)=({state.issue_id},{state.agent_type}) "
+                                 f"(type={state.event_type})")
                         append_skipped_event(state.repo_key, state.event_type,
-                                             f"dedup:recent_{state.event_type}_60s_for_{state.agent_type}",
+                                             f"dedup:recent_{state.event_type}_{_EVENT_DEDUP_WINDOW_SECONDS}s_for_{state.agent_type}",
                                              issue_id=state.issue_id)
                         state._dc.execute(
                             "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",

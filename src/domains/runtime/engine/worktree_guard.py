@@ -46,6 +46,8 @@ import json
 import os
 import re
 import shutil
+import uuid
+from dataclasses import dataclass
 
 from src.kernel.config import log
 
@@ -1015,7 +1017,7 @@ def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
 
 
 def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
-                       repo_key: str = "") -> dict:
+                       repo_key: str = "", include_unpushed: bool = True) -> dict:
     """重置前置检查：未推送提交 + 白名单外的未提交/未跟踪改动。
 
     返回 {"risk", "dirty", "untracked", "unpushed_count", "lost_commits",
@@ -1050,7 +1052,7 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
             name = (br.stdout or "").strip()
             out["branch"] = "" if name in ("", "HEAD") else name
 
-        if head_sha:
+        if head_sha and include_unpushed:
             _collect_unpushed(out, wt_dir, token=token, base_branch=base_branch,
                               repo_key=repo_key)
 
@@ -1328,6 +1330,35 @@ def _atomic_json_write(path: str, data: dict) -> bool:
         return False
 
 
+def _archive_dirs_matching(issue_archive_dir: str, pattern) -> list:
+    """issue 归档目录下一层匹配命名模式的目录（绝对路径，字典序）。"""
+    try:
+        names = sorted(
+            d for d in os.listdir(issue_archive_dir)
+            if pattern.match(d)
+            and os.path.isdir(os.path.join(issue_archive_dir, d))
+        )
+    except Exception:
+        return []
+    return [os.path.join(issue_archive_dir, n) for n in names]
+
+
+def _prune_paths_keep_newest(paths: list, keep: int, *, issue_archive_dir: str,
+                             label: str, ignore_errors: bool) -> int:
+    """按调用方排好的旧→新顺序保留最新 N 份，返回删除份数。"""
+    removed = 0
+    for path in paths[:-keep]:
+        try:
+            shutil.rmtree(path, ignore_errors=ignore_errors)
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 清理失败不影响主流程
+            log.warning(f"{label}: prune snapshot failed {path}: {e}")
+    if removed:
+        log.info(f"{label}: pruned {removed} old snapshot(s) under "
+                 f"{issue_archive_dir} (keep={keep})")
+    return removed
+
+
 def archive_snapshot_dirs(issue_archive_dir: str) -> list:
     """本 issue 归档目录下的时间戳快照目录（绝对路径，字典序 = 旧→新）。
 
@@ -1336,15 +1367,7 @@ def archive_snapshot_dirs(issue_archive_dir: str) -> list:
     字节上限）都必须用这个函数取快照集合，不得把 ``os.listdir`` 的任意子目录当快照
     删除（Issue #4374 QA Required-1：否则会删掉非快照内容）。
     """
-    try:
-        names = sorted(
-            d for d in os.listdir(issue_archive_dir)
-            if _SNAPSHOT_NAME_RE.match(d)
-            and os.path.isdir(os.path.join(issue_archive_dir, d))
-        )
-    except Exception:
-        return []
-    return [os.path.join(issue_archive_dir, n) for n in names]
+    return _archive_dirs_matching(issue_archive_dir, _SNAPSHOT_NAME_RE)
 
 
 def _prune_archive_snapshots(issue_archive_dir: str) -> int:
@@ -1355,19 +1378,10 @@ def _prune_archive_snapshots(issue_archive_dir: str) -> int:
     会分叉）。快照目录名形如 ``20261124T045905Z-1b625ca2``，字典序即时间序；只处理
     本 issue 归档目录下一层，不动 bundle/patch/manifest 文件与其它目录。
     """
-    snapshots = archive_snapshot_dirs(issue_archive_dir)
-    keep = _archive_keep_limit()
-    removed = 0
-    for path in snapshots[:-keep]:
-        try:
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
-        except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
-            log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
-    if removed:
-        log.info(f"worktree reset guard: pruned {removed} old snapshot(s) under "
-                 f"{issue_archive_dir} (keep={keep})")
-    return removed
+    return _prune_paths_keep_newest(
+        archive_snapshot_dirs(issue_archive_dir), _archive_keep_limit(),
+        issue_archive_dir=issue_archive_dir, label="worktree reset guard",
+        ignore_errors=True)
 
 
 def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
@@ -3470,3 +3484,646 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
         f"replay={out['replay_status'] or 'skipped'} "
         f"archive={out['archive_dir'] or '-'}")
     return out
+
+
+# ===========================================================================
+# Issue #4619：超时自动重试/接管前的 WIP 保活与恢复提示
+# ===========================================================================
+#
+# 在超时重试/接管边界把 worktree 未提交内容快照成任务级 WIP 记录：
+# - `git stash create` 产出 WIP commit（只创建对象，不动工作区、不入 stash 栈）；
+# - 未跟踪文件按 issue 归档目录做文件级快照；
+# - 记录写 `{archive}/{issue}/wip-<task_id>/wip.json`，ref 为
+#   `refs/grape/wip/<task_id>`，多任务共享 gitdir 时互不干扰；
+# - 下一轮派发只注入恢复提示与命令入口，不自动应用：过期改动不得静默叠到新基线。
+
+WIP_REF_PREFIX = "refs/grape/wip/"
+WIP_META_NAME = "wip.json"
+WIP_UNTRACKED_DIR = "untracked"
+_WIP_DIR_RE = re.compile(r"^wip-[A-Za-z0-9._-]+$")
+
+
+def wip_snapshot_dir(repo_key: str, issue_num, task_id: str) -> str:
+    return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"),
+                        f"wip-{task_id or 'unknown'}")
+
+
+def wip_snapshot_path(repo_key: str, issue_num, task_id: str) -> str:
+    return os.path.join(wip_snapshot_dir(repo_key, issue_num, task_id),
+                        WIP_META_NAME)
+
+
+def load_wip_snapshot(repo_key: str, issue_num, task_id: str) -> dict | None:
+    """读取任务级 WIP 记录；缺失/损坏返回 None。"""
+    try:
+        with open(wip_snapshot_path(repo_key, issue_num, task_id),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log.warning(f"worktree wip: snapshot read failed {repo_key}/{issue_num}/{task_id}: {e}")
+        return None
+
+
+def _wip_env_extra(task: dict) -> dict:
+    """任务 env_extra 统一读取：dict 原样、明文 JSON / enc:v1 信封经解密入口。"""
+    raw = (task or {}).get("env_extra")
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        env = decrypt_env_extra(raw, task_id=str((task or {}).get("id") or ""),
+                                plaintext_policy="report")
+        return env if isinstance(env, dict) else {}
+    except Exception as e:
+        log.warning(f"worktree wip: env_extra decrypt failed task_id={(task or {}).get('id')!r}: {e}")
+        return {}
+
+
+def _worktree_baseline_branch(wt_dir: str) -> str:
+    """工作区标记里的基线分支——detached/PR-head 工位不依赖 @{upstream}。"""
+    try:
+        from src.domains.runtime.engine.repogit import _read_workspace_marker
+        return str(_read_workspace_marker(wt_dir).get("baseline") or "").strip()
+    except Exception as e:
+        log.warning(f"worktree wip: baseline branch read failed {wt_dir}: {e}")
+        return ""
+
+
+def _resolve_wip_base(wt_dir: str, token: str, base_branch: str) -> tuple:
+    """解析基线分支名、ref 与 commit；不可解析返回空 commit（不阻断保全）。
+
+    候选顺序：任务注入的 GRAPE_WORK_BRANCH → 工作区标记 baseline → @{upstream}。
+    标记 baseline 用于 detached / PR-head worktree，此时 upstream 可能缺失或指向
+    PR head 而非目标基线。
+    """
+    from src.domains.runtime.engine.repogit import _run_git
+    branches = []
+    for cand in (base_branch, _worktree_baseline_branch(wt_dir)):
+        if cand and cand not in branches:
+            branches.append(cand)
+    for branch in branches:
+        for ref in (f"refs/remotes/origin/{branch}",
+                    f"refs/heads/{branch}", branch):
+            r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                          f"{ref}^{{commit}}"], token=token)
+            if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+                return branch, ref, (r.stdout or "").strip()
+    r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                  "@{upstream}^{commit}"], token=token)
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        up = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref",
+                       "--symbolic-full-name", "@{upstream}"], token=token)
+        up_name = ((up.stdout or "").strip()
+                   if up is not None and up.returncode == 0 else "")
+        if up_name:
+            name = up_name.split("/", 1)[1] if "/" in up_name else up_name
+            return base_branch or name, up_name, (r.stdout or "").strip()
+    return base_branch or (branches[0] if branches else ""), "", ""
+
+
+def _wip_ancestor_relation(wt_dir: str, ancestor: str, descendant: str,
+                           token: str):
+    """True/False 为明确祖先判断；None 表示 git 无法判定（不得当 diverged）。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "merge-base", "--is-ancestor",
+                  ancestor, descendant], token=token)
+    if r is None:
+        return None
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1:
+        return False
+    return None
+
+
+def _wip_base_relation(wt_dir: str, base_sha: str, head: str,
+                       token: str) -> str:
+    """描述 HEAD 与基线的提交关系（equal/ahead/behind/diverged/unknown）。"""
+    if not base_sha or not head:
+        return "unknown"
+    if base_sha == head:
+        return "equal"
+    forward = _wip_ancestor_relation(wt_dir, base_sha, head, token)
+    if forward is None:
+        return "unknown"
+    if forward:
+        return "ahead"
+    backward = _wip_ancestor_relation(wt_dir, head, base_sha, token)
+    if backward is None:
+        return "unknown"
+    return "behind" if backward else "diverged"
+
+
+def _wip_identity_matches(wt_dir: str, repo_key: str, issue_num,
+                          agent_type: str) -> bool:
+    """目录布局必须同时匹配 repo/issue/agent；空 agent_type 不放行。"""
+    if not wt_dir or not agent_type:
+        return False
+    parsed_rk, parsed_num, parsed_agent = parse_issue_workdir(wt_dir)
+    return (bool(parsed_rk)
+            and parsed_rk == str(repo_key)
+            and str(parsed_num) == str(issue_num or "").lstrip("#")
+            and parsed_agent == str(agent_type))
+
+
+@dataclass
+class _WipSnapshot:
+    wt_dir: str
+    repo_key: str
+    issue_num: str
+    task_id: str
+    agent_type: str
+    dirty: list
+    untracked: list
+    base: tuple
+    relation: str
+    head: str
+    branch: str
+    commit: str
+    ref: str
+    snap_dir: str
+    dirty_count: int
+    untracked_count: int
+
+
+def _remove_wip_dir(snap_dir: str) -> None:
+    """丢弃未完成/失败的快照目录；失败只记录，不覆盖原始错误原因。"""
+    if not snap_dir or not os.path.exists(snap_dir):
+        return
+    try:
+        shutil.rmtree(snap_dir)
+    except Exception as e:  # noqa: BLE001 - 清理失败留给归档保留策略兜底
+        log.warning(f"worktree wip: discard snapshot dir failed {snap_dir}: {e}")
+
+
+def _wip_target_invalid_reason(wt_dir: str, repo_key: str, issue_num,
+                               agent_type: str, task_id: str) -> str:
+    if not wt_dir or not os.path.isdir(wt_dir) or not task_id:
+        return "invalid_target"
+    if not _wip_identity_matches(wt_dir, repo_key, issue_num, agent_type):
+        return "not_issue_worktree"
+    return ""
+
+
+def _wip_create_commit(wt_dir: str, dirty: list, token: str) -> tuple:
+    """dirty 非空时创建 stash commit；返回 (commit, error)，失败时 commit 为 None。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    if not dirty:
+        return "", ""
+    r = _run_git(["-C", wt_dir, "stash", "create"], token=token, timeout=60)
+    if r is not None and r.returncode == 0:
+        commit = (r.stdout or "").strip()
+        if commit:
+            return commit, ""
+    error = ((r.stderr if r is not None else "git exec failed") or "")[:300]
+    log.warning(f"worktree wip: stash create failed {wt_dir}: {error}")
+    return None, error
+
+
+def _wip_sibling_dir(snap_dir: str, tag: str) -> str:
+    """快照目录的同级隐藏目录（staging/backup，不被 _WIP_DIR_RE 识别为归档）。"""
+    parent = os.path.dirname(snap_dir)
+    base = os.path.basename(snap_dir)
+    return os.path.join(parent, f".{base}.{tag}-{os.getpid()}-"
+                                f"{uuid.uuid4().hex}")
+
+
+def _wip_stage_untracked(wt_dir: str, snap_dir: str, untracked: list,
+                         overflow: int) -> tuple:
+    """在隐藏 staging 目录中完成未跟踪拷贝；返回 (staging, copied, skipped, error)。"""
+    staging = _wip_sibling_dir(snap_dir, "stage")
+    try:
+        _ensure_private_dir(os.path.dirname(staging))
+        _ensure_private_dir(staging)
+    except Exception as e:  # noqa: BLE001 - 目录失败 = 无法保全
+        _remove_wip_dir(staging)
+        return "", [], [], str(e)[:300]
+    copied, skipped, _excluded = _snapshot_untracked(
+        wt_dir, staging, untracked, overflow=overflow)
+    if skipped:
+        _remove_wip_dir(staging)
+        return "", copied, skipped, ""
+    return staging, copied, [], ""
+
+
+def _wip_build_meta(snap: _WipSnapshot) -> dict:
+    from datetime import datetime, timezone
+    base_name, base_ref, base_sha = snap.base
+    return {
+        "task_id": snap.task_id,
+        "repo_key": snap.repo_key,
+        "issue_number": str(snap.issue_num or ""),
+        "agent": snap.agent_type or "",
+        "worktree": snap.wt_dir,
+        "base": base_sha,
+        "base_branch": base_name,
+        "base_ref": base_ref,
+        "base_relation": snap.relation,
+        "head": snap.head,
+        "branch": snap.branch,
+        "wip_commit": snap.commit,
+        "ref": snap.ref,
+        "snapshot_dir": snap.snap_dir,
+        "untracked_dir": os.path.join(snap.snap_dir, WIP_UNTRACKED_DIR),
+        "dirty": snap.dirty[:_MAX_DIRTY_LIST],
+        "untracked": snap.untracked[:_MAX_UNTRACKED_FILES],
+        "dirty_count": snap.dirty_count,
+        "untracked_count": snap.untracked_count,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "recovery": (f"git stash apply {snap.commit}" if snap.commit
+                     else "copy files from untracked_dir"),
+    }
+
+
+def _wip_read_existing_ref(wt_dir: str, ref: str, token: str) -> tuple:
+    """返回 (probe_ok, sha)；sha 为空表示 ref 不存在，probe_ok=False 表示无法判定。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    chk = _run_git(["-C", wt_dir, "show-ref", "--verify", "--quiet", ref],
+                   token=token)
+    if chk is None:
+        return False, ""
+    if chk.returncode == 1:
+        return True, ""
+    if chk.returncode != 0:
+        return False, ""
+    r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                  f"{ref}^{{commit}}"], token=token)
+    if r is None or r.returncode != 0:
+        return False, ""
+    return True, (r.stdout or "").strip()
+
+
+def _wip_rollback_publish(snap: _WipSnapshot, backup_dir: str,
+                          ref_written: bool, old_ref_sha: str, token: str) -> None:
+    from src.domains.runtime.engine.repogit import _run_git
+    ref_restored = True
+    if ref_written and snap.ref:
+        if old_ref_sha:
+            args = ["-C", snap.wt_dir, "update-ref", snap.ref, old_ref_sha]
+            target = f"{snap.ref} -> {old_ref_sha[:12]}"
+        else:
+            args = ["-C", snap.wt_dir, "update-ref", "-d", snap.ref]
+            target = f"-d {snap.ref}"
+        ur = _run_git(args, token=token)
+        if ur is None or ur.returncode != 0:
+            ref_restored = False
+            err = ((ur.stderr if ur is not None
+                    else "git exec failed") or "")[:300]
+            log.warning(f"worktree wip: rollback ref failed ({target}): {err}; "
+                        f"backup kept for manual recovery: {backup_dir or '-'}")
+    _remove_wip_dir(snap.snap_dir)
+    if backup_dir and os.path.exists(backup_dir):
+        try:
+            if ref_restored:
+                os.replace(backup_dir, snap.snap_dir)
+            else:
+                shutil.copytree(backup_dir, snap.snap_dir, symlinks=True)
+        except Exception as e:  # noqa: BLE001 - 回滚失败保留 backup 供人工恢复
+            log.warning(f"worktree wip: restore previous snapshot failed "
+                        f"{backup_dir} -> {snap.snap_dir}: {e}")
+
+
+def _wip_publish_snapshot(snap: _WipSnapshot, staging_dir: str, meta: dict,
+                          token: str) -> tuple:
+    """用 staging 原子替换快照目录/ref/元数据；失败时恢复上一轮快照。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    ref_name = f"{WIP_REF_PREFIX}{snap.task_id}"
+    probe_ok, old_ref_sha = _wip_read_existing_ref(
+        snap.wt_dir, ref_name, token)
+    if not probe_ok:
+        _remove_wip_dir(staging_dir)
+        return "ref_probe_failed", "cannot inspect existing WIP ref"
+    backup_dir = ""
+    if os.path.exists(snap.snap_dir):
+        backup_dir = _wip_sibling_dir(snap.snap_dir, "backup")
+        try:
+            os.replace(snap.snap_dir, backup_dir)
+        except Exception as e:  # noqa: BLE001 - 保留旧快照，返回失败
+            _remove_wip_dir(staging_dir)
+            return "snapshot_dir_failed", str(e)[:300]
+    try:
+        os.replace(staging_dir, snap.snap_dir)
+    except Exception as e:  # noqa: BLE001 - 恢复旧目录
+        _remove_wip_dir(staging_dir)
+        if backup_dir:
+            try:
+                os.replace(backup_dir, snap.snap_dir)
+            except Exception as re:  # noqa: BLE001 - 回滚失败保留 backup 供人工恢复
+                log.warning(f"worktree wip: restore previous snapshot failed "
+                            f"{backup_dir} -> {snap.snap_dir}: {re}")
+        return "snapshot_dir_failed", str(e)[:300]
+    ref_written = False
+    if snap.ref:
+        ur = _run_git(["-C", snap.wt_dir, "update-ref", snap.ref, snap.commit],
+                      token=token)
+        if ur is None or ur.returncode != 0:
+            error = ((ur.stderr if ur is not None
+                      else "git exec failed") or "")[:300]
+            _wip_rollback_publish(snap, backup_dir, False, old_ref_sha, token)
+            return "update_ref_failed", error
+        ref_written = True
+    meta_path = wip_snapshot_path(snap.repo_key, snap.issue_num, snap.task_id)
+    if not _atomic_json_write(meta_path, meta):
+        _wip_rollback_publish(snap, backup_dir, ref_written, old_ref_sha, token)
+        return "meta_write_failed", ""
+    if not snap.ref and old_ref_sha:
+        deleted = _run_git(["-C", snap.wt_dir, "update-ref", "-d", ref_name],
+                           token=token)
+        if deleted is None or deleted.returncode != 0:
+            log.warning(f"worktree wip: delete superseded ref failed {ref_name}")
+    if backup_dir:
+        _remove_wip_dir(backup_dir)
+    return "", ""
+
+
+def wip_snapshot_before_retry(wt_dir: str, repo_key: str, issue_num,
+                              agent_type: str, task_id: str, token: str = "",
+                              base_branch: str = "") -> dict:
+    """超时重试/接管前保存未提交改动（零副作用，干净工作区不产生记录）。
+
+    只对该 issue 的真实 worktree 生效（目录布局必须同时匹配 repo/issue/agent）。
+    任何无法完整保全的情形都返回 ok=False，绝不写「已保全」记录；base 分叉（其他
+    任务推进基线）仍保全改动并如实记录 diverged，不在重试重置前丢改动。
+    """
+    out = {"ok": False, "created": False, "ref": "", "commit": "",
+           "snapshot_dir": "", "meta_path": "", "dirty_count": 0,
+           "untracked_count": 0, "reason": "", "error": "", "base": ""}
+    invalid = _wip_target_invalid_reason(
+        wt_dir, repo_key, issue_num, agent_type, task_id)
+    if invalid:
+        out["reason"] = invalid
+        return out
+    risk = collect_reset_risk(wt_dir, token=token, base_branch=base_branch,
+                              repo_key=repo_key, include_unpushed=False)
+    if risk.get("scan_failed"):
+        out.update(ok=False, reason="scan_failed")
+        return out
+    dirty = list(risk.get("dirty") or [])
+    untracked = list(risk.get("untracked") or [])
+    out["dirty_count"] = int(risk.get("dirty_count") or 0)
+    out["untracked_count"] = int(risk.get("untracked_count") or 0)
+    if not dirty and not untracked:
+        out.update(ok=True, reason="clean")
+        return out
+
+    head = str(risk.get("head") or "")
+    branch = str(risk.get("branch") or "")
+    base = _resolve_wip_base(wt_dir, token, base_branch)
+    relation = _wip_base_relation(wt_dir, base[2], head, token)
+    out["base"] = base[2]
+
+    commit, commit_err = _wip_create_commit(wt_dir, dirty, token)
+    if commit is None:
+        out.update(ok=False, reason="stash_create_failed", error=commit_err)
+        return out
+
+    snap_dir = wip_snapshot_dir(repo_key, issue_num, task_id)
+    staging, copied, skipped, stage_err = _wip_stage_untracked(
+        wt_dir, snap_dir, untracked, risk.get("untracked_overflow") or 0)
+    if stage_err:
+        out.update(ok=False, reason="snapshot_dir_failed", error=stage_err)
+        return out
+    if skipped:
+        out.update(ok=False, reason="untracked_incomplete", commit=commit,
+                   error=f"{len(skipped)} untracked item(s) not archived")
+        return out
+    if not commit and not copied:
+        _remove_wip_dir(staging)
+        out.update(ok=False, reason="snapshot_empty")
+        return out
+
+    ref = f"{WIP_REF_PREFIX}{task_id}" if commit else ""
+    snap = _WipSnapshot(
+        wt_dir=wt_dir, repo_key=repo_key, issue_num=str(issue_num or ""),
+        task_id=task_id, agent_type=agent_type or "", dirty=dirty,
+        untracked=untracked, base=base, relation=relation, head=head,
+        branch=branch, commit=commit, ref=ref, snap_dir=snap_dir,
+        dirty_count=out["dirty_count"],
+        untracked_count=out["untracked_count"])
+    reason, publish_error = _wip_publish_snapshot(
+        snap, staging, _wip_build_meta(snap), token)
+    if reason:
+        out.update(ok=False, reason=reason, commit=commit)
+        if publish_error:
+            out["error"] = publish_error
+        return out
+    out.update(ok=True, created=True, ref=ref, commit=commit,
+               snapshot_dir=snap_dir,
+               meta_path=wip_snapshot_path(repo_key, issue_num, task_id),
+               reason="snapshot_created")
+    log.warning(f"worktree wip: preserved uncommitted changes {repo_key} "
+                f"issue={issue_num} agent={agent_type} task={task_id} "
+                f"dirty={out['dirty_count']} untracked={out['untracked_count']} "
+                f"commit={commit[:12] or '-'} dir={snap_dir}")
+    return out
+
+
+def wip_snapshot_for_task(task: dict, *, token: str = "", remap=None) -> dict:
+    """agent 超时与 takeover 共用的任务级快照入口（env_extra 解密、cwd 重映射）。"""
+    try:
+        from src.domains.runtime.engine import repogit
+        task = task or {}
+        cwd = str(task.get("cwd") or "")
+        if remap is not None and cwd:
+            cwd = remap(cwd)
+        repo_key = str(task.get("repo_key") or "")
+        task_id = str(task.get("id") or "")
+        issue_num = repogit.issue_num_from(task.get("issue_id") or "")
+        if not (cwd and repo_key and task_id and issue_num):
+            return {"ok": False, "reason": "invalid_target"}
+        base_branch = str(_wip_env_extra(task).get("GRAPE_WORK_BRANCH") or "")
+        res = wip_snapshot_before_retry(
+            cwd, repo_key, issue_num, str(task.get("agent_type") or ""),
+            task_id, token=token, base_branch=base_branch)
+    except Exception as e:  # noqa: BLE001 - 保活失败不得阻断超时/接管主流程
+        log.warning(f"worktree wip: snapshot exception task="
+                    f"{(task or {}).get('id') or '-'}: {e}")
+        return {"ok": False, "reason": "snapshot_exception", "error": str(e)[:300]}
+    if res.get("created"):
+        log.warning(f"worktree wip: preserved before retry/takeover task={task_id} "
+                    f"dirty={res.get('dirty_count')} "
+                    f"untracked={res.get('untracked_count')} "
+                    f"ref={res.get('ref') or '-'}")
+    elif res.get("reason") not in ("clean", "not_issue_worktree"):
+        log.warning(f"worktree wip: snapshot skipped/failed task={task_id} "
+                    f"reason={res.get('reason') or '-'} "
+                    f"error={res.get('error') or '-'}")
+    return res
+
+
+def _wip_delete_ref(wt_dir: str, ref: str, token: str = "") -> bool:
+    """删除任务 WIP ref；ref 不存在视为成功，无法判定/删除失败返回 False。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    if not ref:
+        return True
+    if not wt_dir or not os.path.isdir(wt_dir):
+        log.warning(f"worktree wip: cannot delete ref {ref} without worktree")
+        return False
+    chk = _run_git(["-C", wt_dir, "show-ref", "--verify", "--quiet", ref],
+                   token=token)
+    if chk is None:
+        log.warning(f"worktree wip: ref probe failed {ref}")
+        return False
+    if chk.returncode == 1:
+        return True
+    if chk.returncode != 0:
+        log.warning(f"worktree wip: ref probe failed {ref}")
+        return False
+    r = _run_git(["-C", wt_dir, "update-ref", "-d", ref], token=token)
+    if r is None or r.returncode != 0:
+        log.warning(f"worktree wip: delete ref failed {ref}: "
+                    f"{((r.stderr if r is not None else 'git exec failed') or '')[:200]}")
+        return False
+    return True
+
+
+def clear_wip_snapshot(wt_dir: str, repo_key: str, issue_num, task_id: str,
+                       token: str = "") -> bool:
+    """恢复/任务成功收尾后清理 WIP ref 与快照目录（幂等，失败返回 False）。"""
+    ok = True
+    meta = load_wip_snapshot(repo_key, issue_num, task_id)
+    ref = str((meta or {}).get("ref") or
+              (f"{WIP_REF_PREFIX}{task_id}" if task_id else ""))
+    if ref and not _wip_delete_ref(wt_dir, ref, token=token):
+        ok = False
+    snap_dir = wip_snapshot_dir(repo_key, issue_num, task_id)
+    if os.path.isdir(snap_dir):
+        try:
+            shutil.rmtree(snap_dir)
+        except Exception as e:  # noqa: BLE001 - 清理失败如实返回
+            log.warning(f"worktree wip: clear dir failed {snap_dir}: {e}")
+            ok = False
+        if os.path.exists(snap_dir):
+            ok = False
+    return ok
+
+
+def clear_wip_snapshot_for_task(task: dict, *, token: str = "",
+                                remap=None) -> bool:
+    """任务成功收尾后清理该任务残留 WIP 快照（生产清理入口）。"""
+    from src.domains.runtime.engine import repogit
+    task = task or {}
+    tid = str(task.get("id") or "")
+    rk = str(task.get("repo_key") or "")
+    num = repogit.issue_num_from(task.get("issue_id") or "")
+    cwd = str(task.get("cwd") or "")
+    if remap is not None and cwd:
+        cwd = remap(cwd)
+    if not (tid and rk and num and cwd):
+        return False
+    return clear_wip_snapshot(cwd, rk, num, tid, token=token)
+
+
+def archive_wip_dirs(issue_archive_dir: str) -> list:
+    """issue 归档目录下的 WIP 任务目录（绝对路径）。"""
+    return _archive_dirs_matching(issue_archive_dir, _WIP_DIR_RE)
+
+
+def _load_wip_meta_from_dir(snap_dir: str) -> dict | None:
+    try:
+        with open(os.path.join(snap_dir, WIP_META_NAME),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except Exception as exc:
+        log.warning(f"worktree wip: load snapshot meta failed {snap_dir}: {exc}")
+        return None
+
+
+def _wip_dir_is_active(snap_dir: str) -> bool:
+    """未注入恢复提示或元数据不可读的快照视为待恢复活跃快照，不参与淘汰。"""
+    meta = _load_wip_meta_from_dir(snap_dir)
+    if not meta:
+        return True
+    return not meta.get("notified_at")
+
+
+def prune_wip_snapshots(issue_archive_dir: str, *, token: str = "") -> int:
+    """按最近修改时间回收陈旧且已注入的 WIP 归档（先删 ref，再删目录）。"""
+    eligible = [p for p in archive_wip_dirs(issue_archive_dir)
+                if not _wip_dir_is_active(p)]
+    keep = _archive_keep_limit()
+    if len(eligible) <= keep:
+        return 0
+    eligible.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    removed = 0
+    for path in eligible[:-keep]:
+        meta = _load_wip_meta_from_dir(path) or {}
+        ref = str(meta.get("ref") or "")
+        if ref and not _wip_delete_ref(str(meta.get("worktree") or ""),
+                                       ref, token=token):
+            log.warning(f"worktree wip: keep snapshot dir after ref delete "
+                        f"failed {path} ref={ref}")
+            continue
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 清理失败不影响主流程
+            log.warning(f"worktree wip: prune snapshot failed {path}: {e}")
+    if removed:
+        log.info(f"worktree wip: pruned {removed} old WIP dir(s) under "
+                 f"{issue_archive_dir} (keep={keep})")
+    return removed
+
+
+def inject_wip_context(task: dict, env: dict, prompt: str,
+                       wt_dir: str = "") -> tuple:
+    """下一轮派发注入 WIP 恢复提示（一次性）。
+
+    命中该任务的 WIP 记录且未告知过 → env 注入 ref/目录/机器可读记录，prompt
+    追加恢复块（含 diff 摘要与恢复命令）。不自动应用：避免过期改动静默叠到
+    新基线上。写入 notified_at 失败时不注入，避免重复提示。
+    """
+    try:
+        from src.domains.runtime.engine.repogit import issue_num_from, is_git_agent
+        rk = (task or {}).get("repo_key") or ""
+        ag = (task or {}).get("agent_type") or ""
+        tid = str((task or {}).get("id") or "")
+        num = issue_num_from((task or {}).get("issue_id") or "")
+        if not rk or not num or not tid or not ag or not is_git_agent(ag):
+            return prompt, False
+        if wt_dir and not _wip_identity_matches(wt_dir, rk, num, ag):
+            return prompt, False
+        meta = load_wip_snapshot(rk, num, tid)
+        if not meta or meta.get("notified_at"):
+            return prompt, False
+        commit = str(meta.get("wip_commit") or "")
+        untracked = list(meta.get("untracked") or [])
+        _files = ", ".join((meta.get("dirty") or [])[:20]) or "-"
+        _restore = (f"git stash apply {commit}" if commit
+                    else "copy the archived untracked files back")
+        block = (
+            "\n\n[grape runtime] NOTE: a previous attempt of this task timed out and "
+            "uncommitted work was preserved before retry. "
+            f"WIP commit: {commit or 'none'} (ref {meta.get('ref') or '-'}); "
+            f"dirty files: {_files}; untracked files: {len(untracked)}. "
+            "If the current worktree no longer contains that work, restore it with: "
+            f"{_restore}"
+            + (f"; untracked files are under {meta.get('untracked_dir')}"
+               if untracked else "")
+            + ". Only restore when this run has not produced its own uncommitted work; "
+            "never reset/lose the current implementation. "
+            "(env GRAPE_WIP_SNAPSHOT_INFO carries the machine-readable snapshot.)\n"
+        )
+        from datetime import datetime, timezone
+        updated = dict(meta)
+        updated["notified_at"] = datetime.now(timezone.utc).isoformat()
+        if not _atomic_json_write(wip_snapshot_path(rk, num, tid), updated):
+            log.warning(f"worktree wip: inject notice marker write failed "
+                        f"{rk} issue={num} task={tid}")
+            return prompt, False
+        env["GRAPE_WIP_SNAPSHOT_INFO"] = json.dumps(updated,
+                                                    ensure_ascii=False)
+        env["GRAPE_WIP_SNAPSHOT_REF"] = str(updated.get("ref") or "")
+        env["GRAPE_WIP_SNAPSHOT_DIR"] = str(updated.get("snapshot_dir") or "")
+        log.info(f"worktree wip: restore notice injected {rk} issue={num} "
+                 f"task={tid} commit={commit[:12] or '-'}")
+        return prompt + block, True
+    except Exception as e:  # noqa: BLE001 - 注入失败不得阻断任务
+        log.warning(f"worktree wip: inject context failed: {e}")
+        return prompt, False

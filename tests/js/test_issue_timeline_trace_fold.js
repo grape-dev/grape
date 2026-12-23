@@ -82,7 +82,7 @@ check('时间线折叠留痕行并给原事件补徽标', () => {
   assert.ok(/if \(origin && _visibleSeq\[origin\]\) return/.test(ISSUES), '缺少折叠早退');
   assert.ok(/_rows\.push\(\{ e: e, trace: true \}\)/.test(ISSUES), '缺少无法归属时的降级行');
   assert.ok(/isk-retry-badge/.test(ISSUES), '缺少原事件行的留痕徽标');
-  assert.ok(/const evSeq = isTrace\s*\n?\s*\? e\.origin_event_seq/.test(ISSUES), '留痕行必须跳到原事件 seq');
+  assert.ok(/const evSeq = originSeq > 0 \? originSeq : e\.seq/.test(ISSUES), '留痕行必须跳到原事件 seq');
 });
 
 check('徽标按 trace_marks 里的种类分别计数（不再一律「已重派」）', () => {

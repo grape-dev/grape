@@ -35,47 +35,53 @@
             <p>{{ t('workbench.subtitle') }}</p>
           </div>
           <template v-else>
-            <div
-              v-for="(m, i) in messages"
-              :key="m.id || i"
-              :class="['msg', m.role === 'user' ? 'r' : 'l', m.recalled ? 'chat-msg-recalled' : '']"
-              :data-msg-id="m.id || ''"
-            >
+            <!-- Issue #6427：跨天日期分隔线；同日不重复，首条（前一条为空）也标日期 -->
+            <template v-for="m in messageRows" :key="m.id || m._i">
+              <div v-if="m.showDay" class="chat-day-sep">
+                {{ m.day }}
+              </div>
+              <div
+                :class="['msg', m.role === 'user' ? 'r' : 'l', m.recalled ? 'chat-msg-recalled' : '']"
+                :data-msg-id="m.id || ''"
+              >
               <div v-if="m.role !== 'user' && !m.recalled" class="cv__msg-hd">
                 <img class="cv__msg-av" :src="welcomeLogo" alt="" />
                 <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
                 <span v-if="msgTime(m)" class="cv__msg-time">{{ msgTime(m) }}</span>
               </div>
-              <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
-              <template v-if="m.recalled">
-                <span>{{ t('recall.hint') }}</span>
-                <a v-if="m.id" href="javascript:void(0)" @click.prevent="reEditRecalled(m)">{{
-                  t('recall.re_edit')
-                }}</a>
-              </template>
-              <template v-else>
-                <button
-                  v-if="m.role === 'user' && m.id"
-                  class="msg-recall-btn"
-                  type="button"
-                  :title="t('recall.action')"
-                  @click.stop="recallMessage(m, i)"
-                >
-                  ↺ {{ t('recall.action') }}
-                </button>
-                <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
-                <span v-html="renderMsg(m)"></span>
-                <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
-                <div
-                  v-if="m.role !== 'user' && m.plugins && m.plugins.length"
-                  class="chat-msg-plugins"
-                >
-                  <span v-for="pn in m.plugins" :key="pn" class="chat-msg-plugin"
-                    >🧩 {{ pn }}</span
+                <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
+                <template v-if="m.recalled">
+                  <span>{{ t('recall.hint') }}</span>
+                  <a v-if="m.id" href="javascript:void(0)" @click.prevent="reEditRecalled(m)">{{
+                    t('recall.re_edit')
+                  }}</a>
+                </template>
+                <template v-else>
+                  <button
+                    v-if="m.role === 'user' && m.id"
+                    class="msg-recall-btn"
+                    type="button"
+                    :title="t('recall.action')"
+                    @click.stop="recallMessage(m, m._i)"
                   >
-                </div>
-              </template>
-            </div>
+                    ↺ {{ t('recall.action') }}
+                  </button>
+                  <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
+                  <span v-html="renderMsg(m)"></span>
+                  <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
+                  <div
+                    v-if="m.role !== 'user' && m.plugins && m.plugins.length"
+                    class="chat-msg-plugins"
+                  >
+                    <span v-for="pn in m.plugins" :key="pn" class="chat-msg-plugin"
+                      >🧩 {{ pn }}</span
+                    >
+                  </div>
+                </template>
+                <!-- Issue #6427：消息发送时间，取持久化的 created_at（本地时区） -->
+                <span v-if="m.clock" class="chat-msg-time">{{ m.clock }}</span>
+              </div>
+            </template>
           </template>
           <!-- 进行中任务的流式气泡 -->
           <div v-if="streaming" :id="streaming.elId" class="msg l">
@@ -525,6 +531,7 @@ const DEFAULTS = {
   'conversation.start_new': '开始新的对话',
   'conversation.delete_confirm': '删除此会话？',
   'conversation.deleted': '已删除',
+  'conversation.issue_deleted_hint': '该 Issue 会话已删除，可新建会话继续',
   'conversation.create_conv_failed': '创建会话失败',
   'conversation.create_failed': '创建会话失败',
   'conversation.delete_failed': '删除失败',
@@ -569,6 +576,59 @@ const DEFAULTS = {
 // ── 老壳共享工具 ──
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
+}
+// Issue #6427：消息时间按本地日展示——同日只给时分，跨天由日期分隔线区分。
+// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造时间。
+function localTimeOf(m) {
+  const formatted = String(fmtLocalTime(m && m.created_at) || '')
+  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/)
+  return match ? { day: match[1], clock: match[2] } : { day: '', clock: '' }
+}
+// CS4-25（架构守护 round-1）：流式 chunk 只改末位 agent 气泡的 _html，原
+// computed 每次把全部行 Object.assign 重建一遍，历史消息多时每 chunk 都是
+// 全量重建。这里按「消息引用」做行缓存：引用未变的行直接复用上一次的行对象，
+// 只有新增/替换（引用变化）才重算该行；末位行（流式气泡所在）不做拷贝、
+// 直接用源对象并就地补展示字段，让模板对 _html 的依赖落在响应式消息上，
+// chunk 到达只重渲染该行，不触发整表重建。非末位行保持拷贝语义不变。
+function rowExtras(list, i) {
+  const times = localTimeOf(list[i])
+  const prevDay = i > 0 ? localTimeOf(list[i - 1]).day : ''
+  return {
+    _i: i,
+    day: times.day,
+    clock: times.clock,
+    showDay: !!times.day && times.day !== prevDay,
+  }
+}
+let _messageRowCache = []
+const messageRows = computed(function computeMessageRows() {
+  const list = messages.value || []
+  const out = new Array(list.length)
+  const next = new Array(list.length)
+  for (let i = 0; i < list.length; i++) {
+    const hit = _messageRowCache[i]
+    if (hit && hit.src === list[i]) {
+      out[i] = hit.row
+      next[i] = hit
+      continue
+    }
+    const isLast = i === list.length - 1
+    const row = Object.assign(isLast ? list[i] : {}, list[i], rowExtras(list, i))
+    next[i] = { src: list[i], row: row }
+    out[i] = row
+  }
+  _messageRowCache = next
+  return out
+})
+function withCreatedAt(m, iso) {
+  return Object.assign({}, m, { created_at: iso || new Date().toISOString() })
+}
+function pushAgentBubble(list) {
+  list.push(withCreatedAt({ role: 'agent', content: '__stream__' }))
+  return list.length - 1
+}
+function recalledMessage(cur, id) {
+  return { role: 'user', id: id, recalled: true, created_at: cur && cur.created_at }
 }
 function vcsUrl(repoKey, path) {
   return G.window._vcsUrl ? G.window._vcsUrl(repoKey, path) : ''
@@ -1050,6 +1110,7 @@ function loadConversations(autoSelect) {
             .then(function (r) {
               loadConversations(false)
               if (r.conversation_id) switchConversation(r.conversation_id)
+              else if (r.deleted) G.app.showToast(t('conversation.issue_deleted_hint'))
             })
             .catch(function () {
               if (convs.value.length) switchConversation(convs.value[0].id)
@@ -1203,7 +1264,7 @@ function recallMessage(m, idx) {
           // 原地换成撤回提示（服务端软删除，刷新后该条不再返回）
           const cur = messages.value[idx]
           if (cur && (parseInt(cur.id, 10) || 0) === id) {
-            messages.value[idx] = { role: 'user', id: id, recalled: true }
+            messages.value[idx] = recalledMessage(cur, id)
           }
           // 终止该轮的前端表现：中止 SSE + 移除三点占位（后端已终止任务）
           if (streamAbort) {
@@ -1487,7 +1548,7 @@ function doSend() {
   clearVideo()
   clearFiles()
   // 用户消息立即上屏
-  const userMsg = { role: 'user', content: msg }
+  const userMsg = withCreatedAt({ role: 'user', content: msg })
   messages.value.push(userMsg)
   // 流式占位气泡
   const tid = 't' + Date.now()
@@ -1575,7 +1636,7 @@ function finishStream(html, convId) {
   // convId 给了且已切走 → 不写 UI（否则 A 会话的失败气泡会追加到 B 会话列表）
   if (convId && currentConvId.value !== convId) return
   if (streaming.value) {
-    messages.value.push({ role: 'agent', content: '__stream__' })
+    pushAgentBubble(messages.value)
     const last = messages.value[messages.value.length - 1]
     last._html = html
     streaming.value = null
@@ -1650,8 +1711,7 @@ async function startStream(taskId, elId, convId) {
     let bubbleIdx = -1
     function upsertBubble(html) {
       if (bubbleIdx < 0) {
-        messages.value.push({ role: 'agent', content: '__stream__' })
-        bubbleIdx = messages.value.length - 1
+        bubbleIdx = pushAgentBubble(messages.value)
       }
       messages.value[bubbleIdx]._html = html
     }
@@ -2800,5 +2860,26 @@ onMounted(function () {
   border-radius: 6px;
   padding: 1px 6px;
   white-space: nowrap;
+}
+/* Issue #6427：消息时间 + 跨天日期分隔线 */
+.chat-day-sep {
+  margin: 4px 0 10px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--c-text-3);
+}
+.chat-msg-time {
+  display: block;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--c-text-3);
+  text-align: right;
+}
+.msg.r .chat-msg-time {
+  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
+}
+.msg.r.chat-msg-recalled .chat-msg-time {
+  color: var(--c-text-3);
 }
 </style>

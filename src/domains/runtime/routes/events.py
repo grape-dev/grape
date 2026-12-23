@@ -1824,7 +1824,8 @@ def _guard_trace_target(seq: int) -> None:
         return
     origin = 0
     try:
-        origin = int(trace_origin_resolver(_rt_db, db_lock)([seq]).get(seq) or 0)
+        _meta = trace_origin_resolver(_rt_db, db_lock)([seq]) or {}
+        origin = int((_meta.get(seq) or {}).get("origin") or 0)
     except Exception:  # noqa: BLE001 - 只用于错误提示，解析失败不影响拒绝语义
         origin = 0
     raise HTTPException(status_code=409, detail={

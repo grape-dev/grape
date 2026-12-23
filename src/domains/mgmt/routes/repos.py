@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
@@ -6103,17 +6103,57 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     return {"message": "已移除仓库，并已清空全部相关数据"}
 
 
-@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", description="Reads the authoritative project-knowledge baseline for a repository: files (full text) + meta (commit/branches/updated/degraded). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
+class ProjectInfoFileEntry(BaseModel):
+    path: str
+    bytes: int
+    available: bool
+    reason_code: str
+
+
+class ProjectInfoDegradedReason(BaseModel):
+    code: str | None = None
+    detail: str | None = None
+    stage: str | None = None
+
+
+class ProjectInfoFallbackEntry(BaseModel):
+    source: str | None = None
+    command: str | None = None
+
+
+class ProjectInfoMeta(BaseModel):
+    """meta 的已知字段显式入契约；其余构建期字段（build_ms 等）透传。"""
+    model_config = ConfigDict(extra="allow")
+    engine_version: str | None = None
+    degraded: bool | None = None
+    note: str | None = None
+    degraded_reason: ProjectInfoDegradedReason | None = None
+    fallback: list[ProjectInfoFallbackEntry] | None = None
+    sections_available: dict[str, bool] | None = None
+
+
+class ProjectInfoResponse(BaseModel):
+    repo_key: str
+    files: dict[str, str] = Field(default_factory=dict)
+    files_index: list[ProjectInfoFileEntry] = Field(default_factory=list)
+    meta: ProjectInfoMeta = Field(default_factory=ProjectInfoMeta)
+
+
+@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
 def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key)):
     """读取仓库的权威项目知识基线（repo 全局，多机共享，见 multi-issue-isolation-design.md §2.4）。
 
-    返回 files（全文）+ meta（commit/branches/updated/degraded）。无基线 → 空 files + meta。
+    返回 files（path->content 字典）+ files_index（列表投影）+ meta（commit/branches/updated/degraded）。无基线 → 空 files + meta。
 
     #219 按需获取：支持会话 token（tk_）——要求仓库作用域匹配（防绑 A 读 B）；
     JWT / API Key 用户维持现状（依赖 x-token-scope 的 user 通道）。
     """
     from src.kernel.repo_key import split_owner_repo, to_repo_key
-    from src.domains.runtime.public import load_project_info
+    from src.domains.runtime.public import (
+        build_project_info_files_index,
+        load_project_info,
+        normalize_project_info_response,
+    )
     # 前缀必须解析真实平台：裸 to_repo_key 默认 gitcode:，gitee/github 托管仓会读错 key
     # （2026-11-14 实锤：gitee:<ACCOUNT>/... 的 project-info 返回 gitcode: 前缀 + 空基线）
     from src.domains.mgmt.user.db import resolve_managed_repo_key
@@ -6134,7 +6174,9 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
     files, meta = load_project_info(repo_key)
-    return {"repo_key": repo_key, "files": files, "meta": meta}
+    files, meta = normalize_project_info_response(files, meta)
+    files_index = build_project_info_files_index(files, meta)
+    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta}
 
 
 class SceneRecommendConfigBody(BaseModel):

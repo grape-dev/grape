@@ -66,8 +66,9 @@ from src.domains.runtime import public as _rt
 
 from src.kernel.session_manager import (
     create_conversation, get_user_conversations, get_conversation,
+    get_conversation_by_repo_issue_type,
     add_message, get_messages, touch_conversation, update_conversation,
-    delete_messages_by_conv, delete_conversation,
+    soft_delete_conversation, has_deleted_task_conversation,
     get_chat_config as _get_chat_config,
     set_chat_config as _set_chat_config,
     mark_task_processing_by_conversation,
@@ -322,32 +323,51 @@ def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_
     cid = create_conversation(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
-@router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Deletes a conversation and its messages.")
+def _require_live_conversation(conv_id: str, user: dict, not_found: str = "对话不存在") -> dict:
+    """归属与存活校验：越权与已删统一返回 404，不泄露会话是否存在。"""
+    conv = get_conversation(conv_id)
+    if not conv or str(conv["user_id"]) != str(user["id"]) or conv.get("deleted_at"):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": not_found})
+    return conv
+
+
+@router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Soft-deletes a conversation (records operator/time); its messages and workspace are kept for recovery.")
 @audited
 def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_token)):
-    conv = get_conversation(conv_id)
-    if not conv or str(conv["user_id"]) != str(user["id"]):
+    _require_live_conversation(conv_id, user, "对话未找到")
+    # 先断开任务管线按 issue.conversation_id 的回写引用；清引用失败即中止删除，
+    # 避免会话已软删而引用悬空、任务结果继续写入已删会话。
+    try:
+        _rt.clear_issue_conversation_ref_any(conv_id)
+    except Exception as e:
+        log.error(f"[Chat delete] clear issue.conversation_id failed: conv={conv_id} err={e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "删除失败，请重试"})
+    if not soft_delete_conversation(conv_id, user["id"]):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "对话未找到"})
-    delete_messages_by_conv(conv_id)
-    delete_conversation(conv_id)
     return {"message": "对话已删除"}
 
 class EnsureIssueConvBody(BaseModel):
     repo_key: str
     issue_number: int
 
-@router.post("/conversations/ensure-issue", operation_id="chat_conversations_ensure_issue", summary="Ensure issue conversation", description="Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). Rebuilds a deleted 'Issue #N' conversation with task context.")
+@router.post("/conversations/ensure-issue", operation_id="chat_conversations_ensure_issue", summary="Ensure issue conversation", description="Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). A conversation the user deleted is not silently rebuilt: the response carries deleted=true so the client can prompt.")
 @audited
 def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(require_no_session_token)):
     """基于 repo_key + issue_number 查找或新建任务会话（Task Center 跳转用）。
 
-    会话被删除后，Task Center 双击跳转时调用此接口重建「Issue #N」会话，
-    并写入任务上下文消息 + 从 GitCode Issue 补拉 agent 评论。
+    仅在无存活任务会话时新建，并写入任务上下文消息 + 从 GitCode Issue 补拉
+    agent 评论。会话已被用户删除的，返回 ``deleted=true`` 且不重建——删除是用户
+    意图，任务中心跳转不应把它悄悄复活（Issue #7374）。
     """
     from src.domains.runtime.issues_center import _ensure_task_conversation, _get_issue_title
     from src.kernel.repo_key import to_repo_key
     check_repo_access(user, body.repo_key)
     rk = to_repo_key(body.repo_key)
+    # Issue #7374：该 Issue 曾删除会话且当前无存活任务会话时，不静默重建同名会话；
+    # 返回 deleted 标记给前端提示用户（新建请走「新建对话」）。
+    if (get_conversation_by_repo_issue_type(user["id"], rk, body.issue_number, conv_type="task") is None
+            and has_deleted_task_conversation(user["id"], rk, body.issue_number)):
+        return {"conversation_id": "", "deleted": True}
     title = ""
     try:
         title = _get_issue_title(rk, body.issue_number)
@@ -379,9 +399,7 @@ def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(re
 
 @router.get("/messages/{conv_id}", operation_id="chat_messages", summary="List conversation messages", description="Lists messages of a conversation (limit/before pagination).")
 def list_messages(conv_id: str, before: int = Query(0, ge=0), user: dict = Depends(require_no_session_token)):
-    conv = get_conversation(conv_id)
-    if not conv or str(conv["user_id"]) != str(user["id"]):
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "对话未找到"})
+    conv = _require_live_conversation(conv_id, user, "对话未找到")
     if not before and conv.get("conv_type") == "task" and conv.get("issue_number"):
         try:
             from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
@@ -914,9 +932,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations，agent 端实时从 external_identities 获取
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
@@ -1133,9 +1149,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
@@ -2375,9 +2389,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
@@ -2892,9 +2904,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)

@@ -446,6 +446,8 @@ import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
 import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
+// Issue #7421：失败/挂起/阻塞回执与普通事件共用同一展示映射（列表/详情/看板）
+import { eventDisplay, traceOutcomeKind } from '../lib/event-receipt-status.js'
 
 const G = globalThis
 
@@ -715,6 +717,10 @@ function traceOriginSeq(d) {
 // 留痕行不该单独成页：直接换成原事件（replaceState，历史里不留这张空页）。
 // 取不到原事件号时不跳，按普通事件页展示（引擎行会注明这是系统留痕）。
 function redirectIfTrace(d) {
+  // 失败/挂起回执是用户要读的结论本身，不能像普通留痕一样直接跳走原事件。
+  // traceOutcomeKind 只认 receipt_kind；无 receipt_kind 的 stalled/blocked 是在途
+  // 观测，折叠成徽标后随普通留痕重定向到原事件。
+  if (traceOutcomeKind(d)) return false
   const origin = traceOriginSeq(d)
   if (!origin || String(origin) === String((d && d.seq) || '')) return false
   navEvent(origin)
@@ -745,8 +751,6 @@ const stageHoverTitle = computed(() => {
   return stageSkillName.value ? name + ' · ' + stageSkillName.value : name
 })
 
-
-
 function goPipeline() {
   if (!isPipelineEvent.value) return
   const nav = G.app && G.app.nav
@@ -760,12 +764,20 @@ function goPipeline() {
 // ── 动态片段（Issue #342 等价：全量渲染与轮询更新共用）──
 const infoSummaryText = computed(() => {
   const d = data.value
+  const ds = eventDisplay(d)
+  const icon = ds.isReceipt
+    ? ds.icon
+    : d.status === 'completed'
+      ? '✅'
+      : d.status === 'failed'
+        ? '❌'
+        : '⏳'
   return (
     (d.event_type || '—') +
     ' · ' +
     (d.actor || '—') +
     ' · ' +
-    (d.status === 'completed' ? '✅' : d.status === 'failed' ? '❌' : '⏳') +
+    icon +
     ' ' +
     (d.duration ? d.duration + 's' : '—')
   )
@@ -864,6 +876,10 @@ function redispatchVisible(d) {
     (d.task && d.task.task_status === 'dispatched')
   )
 }
+function receiptLabel(ds) {
+  const v = t(ds.labelKey)
+  return v && v !== ds.labelKey ? v : ds.labelKey
+}
 const statusText = computed(() => {
   const d = data.value
   const rv = redispatchVisible(d)
@@ -873,31 +889,25 @@ const statusText = computed(() => {
     d.status === 'completed' &&
     d.issue_id &&
     !String(d.issue_id).startsWith('#pr_')
-  const label =
-    d.status === 'completed'
-      ? t('status_success')
-      : d.status === 'failed'
-        ? t('status_failed')
-        : d.status === 'cancelled'
-          ? // Issue #566：cancelled 独立标签（此前被拼成「⏳ cancelled」）
-            t('status_cancelled') || '⊘ 已取消'
-          : d.status === 'pending'
-            ? t('status_pending') || '排队中'
-            : t('status_running_prefix') + d.status
+  // Issue #7421：回执自身的 status 只代表留痕写入完成，结论看 receipt_kind；
+  // 文案与颜色统一由 eventDisplay 的 labelKey / cls 给出，视图内不重排状态阶梯。
+  const ds = eventDisplay(d)
+  const label = ds.labelKey
+    ? receiptLabel(ds)
+    : t('status_running_prefix') + d.status
   let html =
     '<span class="' +
-    (d.status === 'completed'
-      ? 'tgx'
-      : d.status === 'failed'
-        ? 'tr'
-        : d.status === 'cancelled'
-          ? 't3'
-          : d.status === 'pending'
-            ? ''
-            : 'ty') +
+    ds.cls +
     '">' +
     esc(label) +
     '</span>'
+  if (ds.isReceipt && ds.canJump)
+    html +=
+      ' <a href="javascript:void(0)" data-ev-act="receiptorigin" data-ev-seq="' +
+      ds.originSeq +
+      '" style="margin-left:8px;color:var(--a);white-space:nowrap">' +
+      esc(t('receipt_origin_link', { seq: ds.originSeq })) +
+      '</a>'
   if (rv)
     html +=
       ' <button class="bt bt-o bt-s" style="margin-left:8px" data-ev-act="redispatch">' +
@@ -1121,6 +1131,10 @@ function onInfoClick(ev) {
   else if (act === 'inlinelog') openInlineLog(data.value.seq, 'seq#' + data.value.seq)
   else if (act === 'failtoggle') failExpanded.value = !failExpanded.value // Issue #494：失败原因展开/收起
   else if (act === 'failfeedback') openFeedback()
+  else if (act === 'receiptorigin') {
+    const seq = Number(a.dataset.evSeq || 0)
+    if (seq && seq !== Number(data.value.seq || 0)) navEvent(seq)
+  }
 }
 // ── 折叠区块 ──
 const openSections = reactive({ ctxInfo: true, promptBody: false })

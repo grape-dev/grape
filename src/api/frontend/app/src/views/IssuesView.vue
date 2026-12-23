@@ -1031,6 +1031,8 @@ import {
 import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGuard.js'
 // Issue #6788：QA 结论以执行状态优先判定，避免过程正文关键词误判为「审查通过」
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
+// Issue #7421：失败/挂起/阻塞回执与详情/列表共用同一展示映射
+import { eventDisplay, receiptOriginSeq } from '../lib/event-receipt-status.js'
 
 const G = globalThis
 
@@ -1424,6 +1426,12 @@ function traceKindLabel(kind) {
   if (kind === 'stalled') return t('stalled_badge')
   if (kind === 'blocked') return t('blocked_badge')
   return t('retry_badge')
+}
+// 回执文案在 events 命名空间（与详情页同源），本视图的 t() 前缀是 tasks。
+function receiptLabel(key) {
+  const full = 'events.' + key
+  const v = G.I18N.t(full)
+  return v && v !== full ? v : key
 }
 // 原事件行尾的留痕徽标：按种类分别计数（重派/停滞/阻塞），不再一律写成「已重派」。
 function traceBadges(e) {
@@ -2721,6 +2729,11 @@ const pipelineCardHtml = computed(() => {
   const _rows = []
   events.forEach(function (e) {
     if (isSystemTraceEvent(e)) {
+      // 回执（失败/挂起）是用户要读的结论本身，不折叠进原事件（Issue #7421 并集移植）
+      if (eventDisplay(e).isReceipt) {
+        _rows.push({ e: e, trace: true })
+        return
+      }
       const origin = e.origin_event_seq ? String(e.origin_event_seq) : ''
       if (origin && _visibleSeq[origin]) return
       _rows.push({ e: e, trace: true })
@@ -2731,22 +2744,23 @@ const pipelineCardHtml = computed(() => {
   _rows.forEach(function (row) {
     const e = row.e
     const isTrace = !!row.trace
-    const statusCol =
-      e.status === 'completed'
+    // Issue #7421：回执行按业务结论着色，不把留痕写入完成的 status 当成功；
+    // 非回执行沿用表格原 status 色阶。
+    const ds = eventDisplay(e)
+    const statusCol = ds.isReceipt ? ds.color : (e.status === 'completed'
         ? 'var(--g)'
         : e.status === 'failed'
           ? '#ef4444'
           : e.status === 'cancelled'
             ? 'var(--t3)'
-            : '#3b82f6'
-    const statusIcon =
-      e.status === 'completed'
+            : '#3b82f6')
+    const statusIcon = ds.isReceipt ? ds.icon : (e.status === 'completed'
         ? '✓'
         : e.status === 'failed'
           ? '✕'
           : e.status === 'cancelled'
             ? '○'
-            : '●'
+            : '●')
     const isCrossScene =
       e.event_type === 'cross_scene_handoff' || e.event_type === 'assignee_changed'
     const crossIcon = isCrossScene ? '⇄ ' : ''
@@ -2755,13 +2769,17 @@ const pipelineCardHtml = computed(() => {
         ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
         : ''
     const retryBadge = traceBadges(e)
-    // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）
-    const evSeq = isTrace
-      ? e.origin_event_seq || e.seq || ''
-      : e.seq || ''
+    // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）；
+    // 回执的跳转目标是失败原事件（failed_event_seq）——处置留痕的 failed_event_seq 不是原事件。
+    const originSeq = isTrace
+      ? (ds.isReceipt ? receiptOriginSeq(e) : Number(e.origin_event_seq) || 0)
+      : 0
+    const evSeq = originSeq > 0 ? originSeq : e.seq || ''
     const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
+    // 回执按业务结论（receipt_failed/…）显示，不能回落成 trace_kind 的「执行阻塞」
     const typeLabel = isTrace
-      ? traceKindLabel(e.trace_kind) + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
+      ? (ds.isReceipt ? receiptLabel(ds.labelKey) : traceKindLabel(e.trace_kind)) +
+        (originSeq > 0 ? ' → #' + originSeq : '')
       : e.agent_type || e.event_type || ''
     html += `<tr class="isk-evtr"${evAttr}>`
     html +=

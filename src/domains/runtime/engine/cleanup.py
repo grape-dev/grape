@@ -1567,6 +1567,7 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     for issue_dir, _dirs in _iter_reset_archives(workspace):
         try:
             cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
+            cleaned += worktree_guard.prune_wip_snapshots(issue_dir)
         except Exception as e:  # noqa: BLE001 - canonical 侧异常不阻断字节回收
             failed += 1
             log.warning(f"sweeper bundle keep prune failed {issue_dir}: {e}")

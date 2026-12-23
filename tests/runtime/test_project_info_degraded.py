@@ -81,6 +81,43 @@ class TestUnindexedDetection:
         assert _codegraph_unindexed(["Run CodeGraph Index first"]) is True
 
 
+class TestStructuredDegradedContract:
+    """Issue #7425：降级态 machine-readable 原因 + 可执行替代取数 + 版本字段解耦。"""
+
+    def test_codegraph_unavailable_reason_and_fallback(self, _tmp_workspace, monkeypatch):
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded_reason"]["code"] == "codegraph_unavailable"
+        assert meta["degraded_reason"]["stage"]
+        assert meta["degraded_reason"]["detail"]
+        assert meta["fallback"], "降级态 fallback 至少一条"
+        assert all(item.get("command") for item in meta["fallback"])
+        assert "[Errno" not in meta.get("engine_version", "")
+        assert "Traceback" not in meta.get("engine_version", "")
+        assert meta["sections_available"]["caps.features"] is False
+
+    def test_unindexed_reason(self, _tmp_workspace, monkeypatch):
+        placeholder = "No files indexed. Run codegraph index first"
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: placeholder, lambda work: placeholder)
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded_reason"]["code"] == "codegraph_index_missing"
+        assert meta["fallback"]
+
+    def test_normal_clears_reason_and_fallback(self, _tmp_workspace, monkeypatch):
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded"] is False
+        assert meta["degraded_reason"] == {}
+        assert meta["fallback"] == []
+        assert meta["sections_available"]["caps.tech_stack"] is True
+
+
 class TestExistingDegradedBranchesUnchanged:
     def test_codegraph_unavailable_branch(self, _tmp_workspace, monkeypatch):
         monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
@@ -108,3 +145,89 @@ class TestExistingDegradedBranchesUnchanged:
         assert r == {"ok": False, "degraded": True, "reason": "lock lost during build"}
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         assert "lock lost" in meta.get("note", "")
+
+class TestReadSideNormalization:
+    """Issue #7425：旧基线（无新字段）在读取侧补齐降级语义与章节可用性。"""
+
+    def test_legacy_degraded_meta_normalized_from_files(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {
+            "project-graph.md": "# G\n\n## Architecture Overview\nreal content\n",
+            "project-capabilities.md": "# C\n\n## Tech Stack\nN/A\n",
+            ".metadata.json": "{}",
+        }
+        meta = {"degraded": True, "note": "codegraph unavailable, generated from README + GitCode API",
+                "engine_version": "[Errno 2] No such file or directory: 'codegraph'"}
+        files, meta = normalize_project_info_response(files, meta)
+        assert meta["degraded_reason"]["code"] == "codegraph_unavailable"
+        assert meta["degraded_reason"]["stage"] == "index"
+        assert meta["fallback"] and all(item.get("command") for item in meta["fallback"])
+        assert meta["engine_version"] == ""
+        assert meta["sections_available"]["graph.architecture"] is True
+        assert meta["sections_available"]["caps.tech_stack"] is False
+        assert json.loads(files[".metadata.json"])["engine_version"] == ""
+
+    def test_legacy_normal_meta_clears_structured_fields(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {"project-graph.md": "# G\n\n## Architecture Overview\nreal\n", ".metadata.json": "{}"}
+        meta = {"degraded": False, "engine_version": "1.2.3",
+                "degraded_reason": {"code": "stale"}, "fallback": [{"source": "x", "command": "y"}]}
+        files, meta = normalize_project_info_response(files, meta)
+        assert meta["degraded_reason"] == {}
+        assert meta["fallback"] == []
+        assert meta["sections_available"]["graph.architecture"] is True
+
+
+class TestSectionAvailability:
+    """Issue #7425：占位/推断态文案从落盘文件读取时判为不可用，且键集固定。"""
+
+    def test_placeholders_are_unavailable_from_files(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {
+            "project-graph.md": (
+                "# G\n\n## Architecture Overview\ncodegraph 不可用，降级生成\n"
+                "## Module Dependency Graph\nreal content\n"
+            ),
+            "project-capabilities.md": (
+                "# C\n\n## Tech Stack\nN/A\n"
+                "## Supported Features\n未发现 SKILL.md / skills/ 文档\n"
+            ),
+            ".metadata.json": "{}",
+        }
+        _, meta = normalize_project_info_response(files, {"degraded": False})
+        assert meta["sections_available"]["graph.architecture"] is False
+        assert meta["sections_available"]["graph.modules"] is True
+        assert meta["sections_available"]["caps.tech_stack"] is False
+        assert meta["sections_available"]["caps.features"] is False
+
+    def test_lock_lost_uses_full_keyset(self, _tmp_workspace, monkeypatch):
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test", renew_fn=lambda: False)
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        expected = {
+            "graph.architecture", "graph.modules", "graph.chains", "graph.background_jobs",
+            "graph.error_handling", "graph.auth_security", "graph.deployment", "graph.key_files",
+            "caps.tech_stack", "caps.features", "caps.api", "caps.integrations",
+            "caps.skills_agents", "caps.data_model", "caps.config",
+        }
+        assert set(meta["sections_available"]) == expected
+
+
+class TestStaleEngineVersionCleared:
+    """Issue #7425：旧基线 engine_version 的异常文本必须每次重算并清空。"""
+
+    def test_old_exception_text_is_cleared(self, _tmp_workspace, monkeypatch):
+        pi = _pi_dir()
+        os.makedirs(pi, exist_ok=True)
+        with open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8") as f:
+            json.dump({"engine_version": "[Errno 2] No such file or directory: 'codegraph'"}, f)
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
+        monkeypatch.setattr(
+            "src.domains.runtime.project_info.builder._probe_codegraph_version",
+            lambda: ("", "[Errno 2] No such file or directory: 'codegraph'"))
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
+        assert meta["engine_version"] == ""
+        assert "codegraph" in meta["degraded_reason"]["detail"]

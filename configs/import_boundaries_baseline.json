@@ -45,6 +45,7 @@
     "src/domains/runtime/migrations/backend_health_columns.py": 1,
     "src/domains/runtime/migrations/broadcast_enabled_column.py": 2,
     "src/domains/runtime/migrations/channel_health_owner_last_ok.py": 2,
+    "src/domains/runtime/migrations/chat_conversation_soft_delete.py": 1,
     "src/domains/runtime/migrations/chat_plugins_columns.py": 1,
     "src/domains/runtime/migrations/codearts_tasks_metrics_columns.py": 1,
     "src/domains/runtime/migrations/env_visibility_columns.py": 2,
