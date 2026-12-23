@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 
+from src.kernel.startup_metrics import record_startup_degraded
+
 logger = logging.getLogger("devops-bot")
 
 SELFCHECK_MODE_ENV = "GRAPE_ISOLATED_PIDNS_SELFCHECK"
@@ -41,6 +43,10 @@ REASON_RESTART_FAILED = "restart_liveness_failed"
 REASON_PROBE_FAILED = "probe_failed"
 
 _DEFAULT_TIMEOUT_S = 15.0
+# Rationale: conservative upper bound, not a measured value. The probe spawns
+# child processes with sleeps (~5s worst path) plus bwrap startup; the real
+# budget should come from p95/p99 probe-duration distribution once collected
+# (report follow-up decision item). Tunable via GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT.
 
 # Startup preflight exit code shared by the agent and cloud_worker entry
 # points when the strict self-check blocks startup (named, not a literal).
@@ -390,6 +396,11 @@ def startup_selfcheck(*, mode: str | None = None, timeout: float | None = None,
 
     os.environ[DEGRADED_ENV] = "1"
     os.environ[DEGRADED_REASON_ENV] = reason
+    # Surface the degradation through the startup metrics counter as well
+    # (not only the WARNING log + env markers), matching card_sources.py /
+    # skill_sync.py. No-op when the metrics collector is not installed
+    # (worker package without prometheus_client).
+    record_startup_degraded("isolated_pidns", reason)
     say(f"[ISOLATED_PIDNS_DEGRADED] isolated pid namespace capability degraded: "
         f"reason={reason} detail={detail}")
     return {"status": "degraded", "ok": False, "mode": resolved,
