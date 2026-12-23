@@ -103,6 +103,7 @@ def _seed_blocked_event(conn, lock):
 def _patch_access(monkeypatch, ev, allowed=True):
     from src.domains.mgmt import public as mgmt_public
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(mgmt_public, "user_can_manage_repo", lambda uid, repo_key: bool(allowed))
     monkeypatch.setattr(ev, "_audit_admin_action", lambda *a, **kw: None)
     monkeypatch.setattr(mgmt_public, "log_audit", lambda *a, **kw: None)

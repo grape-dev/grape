@@ -139,6 +139,7 @@ def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
     monkeypatch.setattr(epl, "get_agent_workdir", lambda *a, **k: "/tmp/w")
     monkeypatch.setattr(est, "reset_event_terminal", MagicMock())
     monkeypatch.setattr(deps, "check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
 

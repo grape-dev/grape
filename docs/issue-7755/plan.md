@@ -22,8 +22,29 @@
 | `_cross_pipeline_handoff` | 630 | 26 | 10 阶段 + 2 辅助 | 122 | `CrossPipelineHandoffState`（slotted） |
 
 ## 门禁 / 基线说明
-- `check_pipeline_contract.py` 新增 `SPLIT_MODULE_RULES` 覆盖上述入口、阶段与辅助函数。
-- 因函数拆分后锁相关代码归属到新的函数名，`configs/read_path_lock_baseline.json`
-  按函数键登记了原锁块所在的新函数（锁调用本身未新增）；`configs/import_boundaries_baseline.json`
+- `check_pipeline_contract.py` 新增 `SPLIT_MODULE_RULES` 覆盖上述入口、阶段与辅助函数；
+  阶段/辅助函数统一拒绝 `**kwargs`，拆分模块整模块扫描 `locals()` 与 `**kwargs`
+  （容器构造 `__init__(**fields)` 白名单，历史遗留转发函数/既有 `locals()` 原样登记）。
+- 四个状态容器均提供 annotations overrides（`_COMPLETE_TASK_ANNOTATIONS` /
+  `_FAIL_TASK_ANNOTATIONS` / `_REDISPATCH_EVENT_ANNOTATIONS` /
+  `_CROSS_PIPELINE_HANDOFF_ANNOTATIONS`），不再全量退化为 `Any`；`RedispatchEventState`
+  由 202 slots 收敛到 64 slots，仅函数内使用的瞬态字段改回阶段局部变量，未使用槽位删除。
+- `configs/read_path_lock_baseline.json` 的 `total` 241→247（净 +6）为重分类而非新增锁调用：
+  `service.py` 新增 3 个拆分后锁块归属（`_complete_task_post_hooks`、
+  `_fail_task_event_finalize`、`_fail_task_stale_report_guard`），`redispatch_flow.py`
+  承接 4 个迁移锁块（`_history_prompt_lookup`、`_redispatch_prepare_replay_task`、
+  `_redispatch_reuse_task_plugin_select`、`_redispatch_reuse_task_pool_binding`），
+  `events.py` 移除 1 个迁移项（`_history_prompt_lookup`），合计 +3+4-1=+6；
+  原有锁块总数与形态不变。`configs/import_boundaries_baseline.json`
   将 `events.py` 减少的 2 处 `src.api` 导入迁移到 `redispatch_flow.py`，总数不变。
-- 既有源级守卫测试改为检查拆分后全部阶段/辅助函数的源码，不降低断言强度。
+
+## 分层边界说明（pipeline → routes）
+- 本批 `redispatch_flow.py` 为保持行为等价，复用了 `routes/events.py` 的 28 个共享符号
+  （`_rt_db`/`_load_event`/`_refresh_task_binding`/`_redispatch_success` 等 126 处访问），
+  因此 pipeline 层仍反向依赖 routes 层的私有 helper；架构审查已记为 Informational，
+  `check_import_boundaries` 通过。
+- 边界约定：`redispatch_flow.py` 不得新增对 `routes/events.py` 新业务函数的依赖，
+  仅允许现有共享 I/O/鉴权/回执 helper；抽取这些共享 helper 到 runtime 公共层列入后续
+  批次（与 `get_event_detail` 拆分同批）统一处理。
+- 既有源级守卫测试改为检查拆分后全部阶段/辅助函数的源码，不降低断言强度
+  （令牌兜底断言恢复为 `_get_task_token(state.task)`）。

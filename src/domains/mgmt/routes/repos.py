@@ -3672,30 +3672,18 @@ def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
 
 def _vcs_role_label(provider: str, result: dict) -> tuple[str, str]:
     """归一化 provider 权限结果为 (canonical role, permission)。"""
-    prov = str(provider or "").lower()
     raw = str(result.get("role") or "").strip().lower()
     try:
         level = int(result.get("access_level") or 0)
     except (TypeError, ValueError):
         level = 0
-    if prov == "github":
-        if raw == "admin":
-            return "admin", "write"
-        if raw in ("maintain", "maintainer"):
-            return "maintainer", "write"
-        if raw in ("push", "write"):
-            return "developer", "write"
-        if raw in ("pull", "read"):
-            return "read", "read"
-        if raw == "triage":
-            return "read", "read"
     if raw in ("admin", "owner"):
         return "admin", "write"
     if raw in ("maintain", "maintainer"):
         return "maintainer", "write"
     if raw in ("developer", "write", "push"):
         return "developer", "write"
-    if raw in ("read", "pull", "reporter"):
+    if raw in ("read", "pull", "reporter", "triage"):
         return "read", "read"
     if level >= 50:
         return "admin", "write"
@@ -3746,15 +3734,10 @@ def get_repo_vcs_role(owner: str, repo: str,
                 "vcs_status": "none", "reason": "NO_USER_CREDENTIAL"}
     if not login:
         try:
-            from src.domains.mgmt.user import repo_manager as _rm
+            from src.domains.mgmt.vcs.factory import resolve_provider
 
-            if prov == "github":
-                me = _rm._github_req("GET", "https://api.github.com/user", token)
-            elif prov == "gitee":
-                me = _rm._req("GET", "https://gitee.com/api/v5/user", token)
-            else:
-                me = _rm._req("GET", _rm.API_BASE + "/user", token)
-            login = str((me or {}).get("login") or (me or {}).get("username") or "")
+            adapter = resolve_provider(prov)
+            login = str(adapter.get_user_login(token) or "") if adapter else ""
         except Exception:  # noqa: BLE001
             login = ""
     if not login:

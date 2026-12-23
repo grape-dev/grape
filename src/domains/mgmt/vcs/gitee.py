@@ -20,6 +20,7 @@ class GiteeProvider(GenericVcsProvider):
 
     supports_fetch_archive = False
     supports_permission_probe = True
+    permission_probe_returns_role_dict = True
 
     def __init__(self):
         super().__init__(_require_card("gitee"))

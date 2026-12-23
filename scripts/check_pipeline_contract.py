@@ -123,6 +123,7 @@ def _check_split_module(path: Path, tree: ast.Module, rule: dict) -> list[str]:
                 errors.append(f"{rel}:{sub.lineno}: {name} 仍使用 locals()")
         if fn.args.kwarg is not None:
             errors.append(f"{rel}:{fn.lineno}: {name} 仍以 **{fn.args.kwarg.arg} 兜底")
+    errors += _check_module_state_bag(path, tree, str(rel))
     return errors
 
 
@@ -162,6 +163,8 @@ def _check_stage_signatures(path: Path, tree: ast.Module,
         if args.kwonlyargs:
             extra = ", ".join(a.arg for a in args.kwonlyargs)
             errors.append(f"{rel}:{node.lineno}: {node.name} 不得接受额外可选参数 ({extra})")
+        if args.kwarg is not None:
+            errors.append(f"{rel}:{node.lineno}: {node.name} 不得接受 **{args.kwarg.arg}")
         if [p.arg for p in positional] != [expected_arg]:
             errors.append(f"{rel}:{node.lineno}: {node.name} 必须以单个 {expected_arg} 入参")
         elif args.defaults:
@@ -180,13 +183,37 @@ def _allow_kwarg(rel: str) -> set[str]:
         "src/domains/runtime/a2a_dispatch.py": {"__init__"},
         "src/domains/runtime/agents/executor.py": {"__init__"},
         "src/domains/runtime/pipeline/event_pipeline.py": {"__init__", "cursor", "_task_insert_row"},
+        "src/domains/runtime/pipeline/redispatch_flow.py": {"__init__"},
+        "src/domains/runtime/engine/service.py": {
+            "__init__", "cursor", "issue_and_inject_session_token_safe",
+            "update_task_status", "_update_task_status_once",
+            "reuse_or_issue_session_token_safe",
+        },
+        "src/domains/runtime/routes/events.py": {
+            "__init__", "cursor", "_redispatch_success", "_enqueue_task_verified",
+        },
+        "src/domains/runtime/routes/webhook.py": {"__init__"},
     }.get(rel, set())
+
+
+_LEGACY_LOCALS = {
+    "src/domains/runtime/engine/service.py": {"claim", "claim_by_tag", "report_messages"},
+}
 
 
 def _check_module_state_bag(path: Path, tree: ast.Module, rel: str) -> list[str]:
     """整模块扫描：禁止任何函数以 ``**kwargs`` 兜底、禁止任何 ``locals()`` 快照。"""
     errors: list[str] = []
     allow = _allow_kwarg(rel)
+    legacy_locals = _LEGACY_LOCALS.get(rel, set())
+    locals_exempt_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name in legacy_locals:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) \
+                        and sub.func.id == "locals":
+                    locals_exempt_lines.add(sub.lineno)
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.args.kwarg is not None and node.name not in allow:
@@ -197,7 +224,8 @@ def _check_module_state_bag(path: Path, tree: ast.Module, rel: str) -> list[str]
                 errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: "
                               f"{node.name} 的容器构造必须校验 **fields，而非 **{node.args.kwarg.arg}")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                and node.func.id == "locals":
+                and node.func.id == "locals" \
+                and node.lineno not in locals_exempt_lines:
             errors.append(f"{path.relative_to(ROOT)}:{node.lineno}: 禁止 locals() 状态快照")
     return errors
 

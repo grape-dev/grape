@@ -1820,6 +1820,11 @@ function dashProviderQuery() {
   const _p = providerFromRepoKey(_rk)
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
 }
+const platformLabelOf = (p) => {
+  const q = String(p || '').toLowerCase()
+  if (typeof window !== 'undefined' && typeof window.platformLabel === 'function') return window.platformLabel(q)
+  return q || 'GitCode'
+}
 const role = ref('Member')
 const vcsAccess = ref({ status: 'unknown', role: '', provider: '', reason: '' })
 const vcsLoading = ref(false)
@@ -1827,7 +1832,7 @@ const vcsTipIdPill = 'dbv-vcs-tip-pill'
 const vcsTipIdSub = 'dbv-vcs-tip-sub'
 const vcsRoleLabel = computed(() => {
   const p = String(vcsAccess.value.provider || '').toLowerCase()
-  const provider = p === 'github' ? 'GitHub' : p === 'gitee' ? 'Gitee' : 'GitCode'
+  const provider = platformLabelOf(p)
   if (vcsLoading.value) return provider + ' · ' + t('hero_vcs_checking')
   const status = String(vcsAccess.value.status || 'unknown')
   if (status === 'none') return provider + ' ' + t('hero_vcs_unauthorized')
@@ -1845,7 +1850,7 @@ const vcsTip = computed(() => {
   const status = String(a.status || 'unknown')
   if (status === 'known') return null
   const p = String(a.provider || '').toLowerCase()
-  const provider = p === 'github' ? 'GitHub' : p === 'gitee' ? 'Gitee' : 'GitCode'
+  const provider = platformLabelOf(p)
   if (status === 'none') {
     const reason = String(a.reason || '')
     if (reason === 'NO_USER_CREDENTIAL') {

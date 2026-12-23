@@ -11113,6 +11113,42 @@ COMPLETE_TASK_STAGE_HELPERS = (
 )
 
 
+_COMPLETE_TASK_ANNOTATIONS = dict(
+    task_id=str,
+    result_text=str,
+    exit_code=int,
+    usage=dict,
+    revive_from_timeout_failed=bool,
+    task_errors=list,
+    task=dict,
+    pm=str,
+    premature=bool,
+    sig_cause=str,
+    sig_sandbox_id=str,
+    output_structured=dict,
+    dv_result=dict,
+    pre_output=dict,
+    revive_to_success=bool,
+    asb_reason=str,
+    handoff_status=str,
+    completion_verdict=dict,
+    completion_override=bool,
+    dv_failed=bool,
+    dv_pending=bool,
+    wd_failed=bool,
+    wd_result=dict,
+    rv_result=dict,
+    rv_outcome=str,
+    rv_failed=bool,
+    term_rd=object,
+    status=str,
+    fold_consumed=bool,
+    output=dict,
+    duration=float,
+    result_show=str,
+    err_kw=dict,
+)
+
 class CompleteTaskState:
     __slots__ = (
         'task_id',
@@ -11149,7 +11185,7 @@ class CompleteTaskState:
         'result_show',
         'err_kw',
     )
-    __annotations__ = build_annotations(__slots__)
+    __annotations__ = build_annotations(__slots__, _COMPLETE_TASK_ANNOTATIONS)
     __required__ = frozenset({'task_id', 'result_text', 'exit_code', 'usage', 'revive_from_timeout_failed', 'task_errors'})
     def __init__(self, **fields):
         init_slotted(self, fields, type(self).__required__)
@@ -13692,6 +13728,25 @@ FAIL_TASK_STAGE_HELPERS = (
 )
 
 
+_FAIL_TASK_ANNOTATIONS = dict(
+    task_id=str,
+    error=object,
+    exit_code=int,
+    error_code=str,
+    task_errors=list,
+    task=dict,
+    term_rd=object,
+    terminal_status=str,
+    result_show=str,
+    archived_hint=dict,
+    fail_error_class=str,
+    err_log=str,
+    err_struct=dict,
+    is_401=bool,
+    ft=dict,
+    token_expiry_ctx=tuple,
+)
+
 class FailTaskState:
     __slots__ = (
         'task_id',
@@ -13711,7 +13766,7 @@ class FailTaskState:
         'ft',
         'token_expiry_ctx',
     )
-    __annotations__ = build_annotations(__slots__)
+    __annotations__ = build_annotations(__slots__, _FAIL_TASK_ANNOTATIONS)
     __required__ = frozenset({'task_id', 'error', 'exit_code', 'error_code', 'task_errors'})
     def __init__(self, **fields):
         init_slotted(self, fields, type(self).__required__)

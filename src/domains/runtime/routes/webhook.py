@@ -4077,6 +4077,44 @@ def _repo_scene_options(repo_key: str) -> list[dict]:
             for _s in _rows]
 
 
+_CROSS_PIPELINE_HANDOFF_ANNOTATIONS = dict(
+    repo_key=str,
+    issue_number=str,
+    target_scene_id=str,
+    target_node=str,
+    carried_context=dict,
+    target_assignee=str,
+    engine_config=dict,
+    context=str,
+    repository=str,
+    account=str,
+    source_seq=int,
+    guard_state=dict,
+    degraded=bool,
+    workspace_strict=bool,
+    queue_requested=bool,
+    queue_explicit=bool,
+    issue_sync_anchor=str,
+    force=bool,
+    target_cfg=dict,
+    target_scene_name=str,
+    target_nodes=list,
+    anchor_claimed=bool,
+    target_branch_1753=str,
+    old_assignee=str,
+    cc=dict,
+    source_scene_6892=str,
+    handoff_context=dict,
+    baseline_note_1753=str,
+    handoff_skill=str,
+    handoff_skill_id=str,
+    handoff_skill_path=str,
+    handoff_skill_origin=str,
+    closed_snapshots_6892=list,
+    seq=int,
+    target_branch_source_scene_work_branch=str,
+)
+
 class CrossPipelineHandoffState:
     __slots__ = (
         "repo_key",
@@ -4115,7 +4153,7 @@ class CrossPipelineHandoffState:
         "seq",
         "target_branch_source_scene_work_branch",
     )
-    __annotations__ = build_annotations(__slots__)
+    __annotations__ = build_annotations(__slots__, _CROSS_PIPELINE_HANDOFF_ANNOTATIONS)
     __required__ = frozenset({
         "repo_key", "issue_number", "target_scene_id", "target_node",
         "carried_context", "target_assignee", "engine_config", "context",
@@ -4702,6 +4740,7 @@ CROSS_PIPELINE_HANDOFF_STAGE_FUNCS = (
 CROSS_PIPELINE_HANDOFF_STAGE_HELPERS = (
     _handoff_release_claim,
     _handoff_dispatch_and_respond,
+    _handoff_append_event,
 )
 
 

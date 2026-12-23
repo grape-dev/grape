@@ -7,6 +7,11 @@ from fastapi import HTTPException
 
 from src.kernel.config import log
 
+
+def _api_modules():
+    from src.api import auth_caps, deps
+    return auth_caps, deps
+
 DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_not_found",
                 "unbound")
 
@@ -290,7 +295,7 @@ def session_task_runtime_binding(user: dict) -> tuple[bool, int, str]:
     `(True, 0, <具体状态>)`，让拒绝路径能区分「未绑定」的成因；正常认领 →
     `(True, rid, "ok")`。这是巡检在 worker 会话下读取任务/健康视图的归属锚。
     """
-    from src.api import auth_caps as _api_auth_caps, deps as _api_deps
+    _api_auth_caps, _ = _api_modules()
     if not _api_auth_caps.is_worker_session(user):
         return (False, 0, "not_worker")
     task_id = str((user or {}).get("session_key") or "").strip()
@@ -354,6 +359,7 @@ def _deny_user_access(task_id: str, reason: str) -> NoReturn:
 
 
 def ensure_task_user_access(task_id: str, user: dict) -> None:
+    _, _api_deps = _api_modules()
     task = _load_task_read_anchors(task_id)
     if not task:
         _deny_user_access(task_id, "task_not_found")

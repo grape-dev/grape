@@ -150,3 +150,68 @@ def test_split_stage_locals_snapshot_is_rejected():
         "def entry_fn():\n    pass\n"
     )
     assert any("locals()" in e for e in errors)
+
+
+def test_split_stage_kwargs_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state, **kw):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("_stage_a" in e and "**kw" in e for e in errors)
+
+
+def test_split_module_helper_kwargs_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def helper(state, **kw):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("helper" in e and "**kw" in e for e in errors)
+
+
+def test_split_module_helper_locals_snapshot_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def helper():\n"
+        "    return locals()\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("locals()" in e for e in errors)
+
+
+def test_split_module_container_fields_init_is_allowed():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "class State:\n"
+        "    def __init__(self, **fields):\n"
+        "        pass\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert not errors
+
+
+def test_split_module_container_bad_init_kwarg_is_rejected():
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "class State:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        pass\n"
+        "def _stage_a(state):\n"
+        "    pass\n"
+        "def entry_fn():\n"
+        "    pass\n"
+    )
+    assert any("__init__" in e for e in errors)
