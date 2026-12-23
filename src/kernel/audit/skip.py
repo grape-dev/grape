@@ -110,8 +110,6 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
         SkipRule("在途任务计数（只读）", "任务流水"),
     "runtime_stats_tasks":
         SkipRule("任务统计（只读）", "任务流水"),
-    "a2a_base_sha_resolve":
-        SkipRule("A2A base sha 解析（只读）", "无状态变更"),
     # ── worker 进程内部接口 ──────────────────────────────────────────────
     "src.api.grape_worker_server:internal_drain": SkipRule(
         "worker 排空控制面", "service 日志 + drain_state"),

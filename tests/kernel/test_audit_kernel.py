@@ -21,6 +21,12 @@ def test_route_skip_does_not_override_explicit_audited():
     assert not resolve_operation("runtime_register", "", "")
 
 
+def test_a2a_base_sha_resolve_is_not_skipped():
+    assert not resolve("a2a_base_sha_resolve", "src.domains.runtime.routes.webhook",
+                       "a2a_base_sha_resolve_endpoint",
+                       route="/api/a2a/base-sha/resolve", method="POST")
+
+
 def test_mask_payload_redacts_secrets_and_pii():
     masked = mask_payload({
         "password": "secret-value",
