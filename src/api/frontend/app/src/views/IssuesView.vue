@@ -9,16 +9,17 @@
     </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
+    <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
     <!-- ═══ 主视图（列表/看板） ═══ -->
     <template v-else-if="!detailView">
       <!-- ═══ 顶部：标题 + 部署URL + 视图Tab + 工具栏 ═══ -->
       <div class="tsk-top">
         <h1>{{ t('page_title') }}</h1>
+        <!-- 部署地址：仓库级属性，挂在标题旁；悬停/右键可改名，编辑态才展开输入 -->
         <div class="isk-deploy">
-          <!-- 部署访问 URL：非编辑态显示小地球，编辑态显示输入框 -->
           <template v-if="deployEditing">
+            <span class="isk-deploy-label">{{ t('board.deploy_url') }}</span>
             <input
               v-model="deployDraft"
               class="isk-deploy-input"
@@ -55,22 +56,22 @@
             >🌐</span
           >
         </div>
-        <div class="isk-viewtabs">
-          <button :class="{ on: viewMode === 'mine' }" @click="switchViewMode('mine')">
-            {{ t('view_mine') }}
-          </button>
-          <button :class="{ on: viewMode === 'repo_all' }" @click="switchViewMode('repo_all')">
-            {{ t('view_repo_all') }}
-          </button>
-        </div>
+        <button type="button" class="isk-create" @click="openCreateModal">
+          {{ t('create.btn_new') }}
+        </button>
         <div class="tsk-controls">
-          <button class="tsk-btn tsk-btn-primary" @click="openCreateModal">
-            {{ t('create.btn_new') }}
-          </button>
+          <div class="isk-viewtabs isk-scope-tabs">
+            <button :class="{ on: viewMode === 'mine' }" @click="switchViewMode('mine')">
+              {{ t('view_mine') }}
+            </button>
+            <button :class="{ on: viewMode === 'repo_all' }" @click="switchViewMode('repo_all')">
+              {{ t('view_repo_all') }}
+            </button>
+          </div>
           <!-- 筛选 popover：状态多选 + 创建人多选 + 时间排序 -->
           <div class="isk-pop-wrap">
-            <button class="tsk-tab isk-filter-btn" @click="filterPopover = !filterPopover">
-              <span>⌥</span> {{ t('filter') }}
+            <button type="button" class="isk-filter-btn" :aria-expanded="filterPopover" @click="filterPopover = !filterPopover">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg> {{ t('filter') }}
               <span v-if="filterActive" class="isk-dot"></span>
             </button>
             <div v-if="filterPopover" class="isk-popover">
@@ -162,314 +163,161 @@
             </button>
           </span>
           <div style="flex: 1"></div>
-          <!-- 视图切换 popover：列表/看板 -->
-          <div class="isk-pop-wrap">
-            <button class="tsk-tab" @click="viewPopover = !viewPopover">
-              <span>{{ taskView === 'board' ? '▦' : '☰' }}</span>
-              {{ taskView === 'board' ? t('view_board') : t('view_list') }}
-              <span class="isk-caret">▾</span>
-            </button>
-            <div v-if="viewPopover" class="isk-popover isk-pop-right">
-              <label
-                v-for="k in ['list', 'board']"
-                :key="k"
-                class="isk-vopt"
-                :class="{ on: taskView === k }"
-                @click="switchTaskView(k)"
-              >
-                <span>{{ k === 'list' ? '☰' : '▦' }}</span>
-                {{ k === 'list' ? t('view_list') : t('view_board') }}
-                <span v-if="taskView === k" class="isk-vcheck">✓</span>
-              </label>
+          <div class="isk-searchwrap">
+            <div class="isk-searchbox">
+              <svg class="isk-search-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4 4"/></svg>
+              <input
+                v-model="queryDraft"
+                :placeholder="t('search_placeholder')"
+                @keydown.enter.exact.prevent="applySearch"
+                @change="applySearch"
+              />
             </div>
+          </div>
+          <div class="isk-viewtabs isk-layout-tabs">
+            <button v-for="mode in ['board', 'list']" :key="mode" type="button" :class="{ on: taskView === mode }" :aria-pressed="taskView === mode" @click="switchTaskView(mode)">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path v-if="mode === 'board'" d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/>
+                <path v-else d="M3 4h18v16H3zm0 5h18M3 14h18M9 4v16"/>
+              </svg>
+              {{ mode === 'board' ? t('view_board') : t('workbench_columns.table') }}
+            </button>
           </div>
         </div>
       </div>
 
-      <!-- ═══ 搜索框（列表/看板共用） ═══ -->
-      <div class="isk-searchwrap">
-        <div class="isk-searchbox">
-          <span class="isk-search-ic">🔍</span>
-          <input
-            v-model="queryDraft"
-            :placeholder="t('search_placeholder')"
-            @keydown.enter.exact.prevent="applySearch"
-            @change="applySearch"
-          />
-        </div>
-      </div>
-
-      <!-- ═══ 列表模式：左列表 + 右详情 ═══ -->
+      <!-- ═══ 列表模式 ═══ -->
       <div v-if="taskView === 'list'" class="tsk-layout isk-layout">
         <div ref="listScrollEl" class="tsk-list isk-list">
-          <template v-if="pageRows.length">
-            <div
-              v-for="tk in pageRows"
-              :key="tk.id"
-              :class="['tsk-row', sel && sel.id === tk.id ? 'tsk-row-sel' : '']"
-              @click="sel = tasksById[tk.id] || tk"
-              @dblclick="openTaskConversation(tk)"
-            >
-              <div :class="['tsk-r-ic', statusInfo(tk).rIc]">{{ statusInfo(tk).ic }}</div>
-              <div class="tsk-r-main">
-                <div class="tsk-r-title">
-                  {{
-                    (tk.is_pr_event ? 'PR #' : 'Issue #') +
-                    tk.issue_number +
-                    ' · ' +
-                    (tk.title || '')
-                  }}
-                </div>
-                <div class="tsk-r-meta">
-                  <span :title="repoLabel(tk.repo_key)"
-                    >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
-                    {{ repoLabel(tk.repo_key) }}</span
-                  >
-                  <span v-if="cardOwner(tk)" :title="cardOwner(tk)"
-                    >· 👤
-                    {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
-                  >
-                </div>
-              </div>
-              <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-              <span
-                v-else
-                :class="['tsk-tag', statusInfo(tk).cls]"
-                v-html="statusInfo(tk).text"
-              ></span>
-            </div>
-          </template>
-          <div v-else class="tsk-empty">
-            <div>🗒</div>
-            <h3>{{ t('empty.no_tasks_title') }}</h3>
-            <p>{{ t('empty.no_tasks_desc') }}</p>
+          <div v-if="pageRows.length" class="wb-table-scroll">
+            <table class="wb-data-table">
+              <thead><tr>
+                <th scope="col">{{ t('workbench_columns.task') }}</th>
+                <th scope="col">{{ t('filter_status') }}</th>
+                <th scope="col">{{ t('workbench_columns.owner') }}</th>
+                <th scope="col">{{ t('workbench_columns.repo') }}</th>
+                <th scope="col">{{ t('detail.created_at') }}</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="tk in pageRows" :key="tk.id" @click="openDetailFromBoard(tk)">
+                  <td>
+                    <div class="isk-cell-task">
+                      <span class="isk-task-code">{{ tk.is_pr_event ? 'PR #' : '#' }}{{ tk.issue_number }}</span>
+                      <button type="button" class="wb-table-title">{{ tk.title }}</button>
+                    </div>
+                  </td>
+                  <td><span :class="['tsk-tag', statusInfo(tk).cls, 'isk-status-' + statusInfo(tk).key]"><StatusIcon :k="statusInfo(tk).key" /><span>{{ statusInfo(tk).text }}</span></span></td>
+                  <td>
+                    <div class="isk-owner-cell">
+                      <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
+                      <span :class="cardOwner(tk) ? 'isk-card-owner' : 'isk-owner-empty'">{{ cardOwner(tk) || '—' }}</span>
+                    </div>
+                  </td>
+                  <td>{{ bareRepo(tk.repo_key) }}</td>
+                  <td>{{ fmtLocal(tk.created_at).substring(0, 16) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div style="flex: 1"></div>
-          <!-- 分屏：尾部哨兵（IntersectionObserver 触底续拉；has_more=false 收尾） -->
-          <div v-if="serverPagedView" ref="listSentinelEl" class="isk-sentinel">
-            <span v-if="tasksAppendLoading || tasksLoading">{{ tc('loading') }}</span>
-            <span v-else-if="tasksHasMore" @click="loadMoreList">↓ {{ t('load_more') }}</span>
-            <span v-else class="isk-pager-sum"
-              >{{ t('tab.all') }} {{ filtered.length }}
-              <template v-if="tasksTotal !== null">/ {{ tasksTotal }}</template></span
-            >
-          </div>
-          <!-- 分页（我的需求：全量拉取后本地切页） -->
-          <div v-else-if="totalPages > 1" class="isk-pager">
-            <button class="tsk-btn tsk-btn-ghost" :disabled="page <= 1" @click="prevPage">‹</button>
-            <template v-for="pn in pageNums" :key="pn">
-              <span v-if="pn === '…'" class="isk-ellipsis">…</span>
-              <button
-                v-else
-                class="tsk-btn tsk-btn-ghost"
-                :class="{ on: pn === page }"
-                @click="page = pn"
-              >
-                {{ pn }}
-              </button>
-            </template>
-            <button class="tsk-btn tsk-btn-ghost" :disabled="page >= totalPages" @click="nextPage">
-              ›
+          <EmptyState
+            v-else
+            class="isk-list-emp"
+            :kind="searchEmpty ? 'search' : 'empty'"
+            :title="searchEmpty ? t('empty.search_title') : t('empty.no_tasks_title')"
+            :desc="searchEmpty ? t('empty.search_desc') : t('empty.no_tasks_desc')"
+          >
+            <button v-if="searchEmpty" type="button" class="tsk-btn tsk-btn-ghost" @click="clearEmptyState">
+              {{ t('filter_clear') }}
             </button>
-            <span class="isk-pager-sum">{{
-              t('pager.summary', { total: filtered.length, page, pages: totalPages })
-            }}</span>
-          </div>
-        </div>
-        <div class="tsk-detail isk-detail">
-          <template v-if="sel">
-            <div v-html="detailCardHtml"></div>
-            <!-- 与全屏详情共用 dispatchDetails；列表右侧详情同样展示下派仓库/子 Issue -->
-            <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
-              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
-              <div class="isk-muted">{{ t('loading') }}</div>
-            </div>
-            <div v-else-if="dispatchPersonal" class="isk-card isk-dispatch-card">
-              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
-              <div class="isk-muted">{{ t('dispatch.personal_hint') }}</div>
-            </div>
-            <div v-else-if="dispatchEligible && !dispatchDetails.length" class="isk-card isk-dispatch-card">
-              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
-              <div class="isk-muted">{{ t('dispatch.no_records') }}</div>
-            </div>
-            <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
-              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
-              <div v-for="d in dispatchDetails" :key="'side-dispatch-' + d.id" class="isk-dispatch">
-                <div class="isk-dispatch-head">
-                  <b>{{ t('dispatch.batch') }} #{{ d.id }}</b>
-                  <span class="isk-dispatch-badge">{{ dispatchStatusLabel(d.status) }}</span>
-                  <span class="isk-muted">{{ fmtLocal(d.created_at).substring(0, 16) }}</span>
-                  <span v-if="(d.targets || []).length" class="isk-muted">
-                    {{ (d.targets || []).length }} {{ t('dispatch.targets') }}
-                  </span>
-                </div>
-                <div v-if="!(d.targets || []).length" class="isk-muted">
-                  {{ t('dispatch.empty') }}
-                </div>
-                <div
-                  v-for="tgt in d.targets || []"
-                  :key="d.id + '-side-' + tgt.repo_key"
-                  class="isk-dispatch-target"
-                >
-                  <div class="isk-dispatch-row">
-                    <span>{{ t('dispatch.repo') }}</span>
-                    <a class="isk-link" @click.prevent="openDispatchRepo(tgt)">
-                      {{ bareRepo(tgt.repo_key) }} ↗
-                    </a>
-                  </div>
-                  <div class="isk-dispatch-row">
-                    <span>{{ t('dispatch.scene') }}</span>
-                    <b>{{ tgt.scene_name || tgt.scene_id || '—' }}</b>
-                    <span v-if="tgt.scene_name && tgt.scene_id" class="isk-muted"
-                      >({{ tgt.scene_id }})</span
-                    >
-                  </div>
-                  <div class="isk-dispatch-row">
-                    <span>{{ t('dispatch.issue') }}</span>
-                    <a
-                      v-if="tgt.child_issue_number"
-                      class="isk-link"
-                      :href="vcsUrl(tgt.repo_key, '/issues/' + tgt.child_issue_number)"
-                      target="_blank"
-                      rel="noopener"
-                      >#{{ tgt.child_issue_number }} ↗</a
-                    >
-                    <span v-else class="isk-muted">—</span>
-                  </div>
-                  <div v-if="tgt.pr_number" class="isk-dispatch-row">
-                    <span>PR</span>
-                    <a
-                      class="isk-link"
-                      :href="vcsUrl(tgt.repo_key, '/pull/' + tgt.pr_number)"
-                      target="_blank"
-                      rel="noopener"
-                      >#{{ tgt.pr_number }} ↗</a
-                    >
-                  </div>
-                  <div v-if="tgt.error" class="isk-dispatch-row">
-                    <span></span>
-                    <span class="isk-dispatch-error">{{ dispatchTargetError(tgt) }}</span>
-                  </div>
-                </div>
+            <button v-else type="button" class="tsk-btn tsk-btn-primary" @click="openCreateModal">
+              {{ t('create.btn_new') }}
+            </button>
+          </EmptyState>
+          <div v-if="pagerVisible" class="tiny-pager tiny-pager__number" role="navigation" :aria-label="t('pager.nav')">
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ t('pager.total') }}</span>
+                <span class="tiny-pager__total-num">{{ pagerTotal }}</span>
               </div>
             </div>
-            <div v-html="reviewBannerHtml"></div>
-            <div @click="onPipelineClick($event)" v-html="agentStatusCardHtml"></div>
-            <!-- 附件区 -->
-            <div class="isk-attach-card">
-              <div class="isk-card-tt">{{ td('attachments') }}</div>
-              <div class="isk-attach-list">
-                <div v-if="attachments.state === 'loading'" class="isk-muted">
-                  {{ tc('loading') }}
-                </div>
-                <div v-else-if="attachments.state === 'error'" class="isk-muted">
-                  {{ td('attach_load_failed') }}
-                </div>
-                <div v-else-if="!attachments.list.length" class="isk-muted">
-                  {{ td('no_attachments') }}
-                </div>
-                <div v-for="a in attachments.list" :key="a.filename" class="isk-attach-item">
-                  <img v-if="a.is_image" :src="a.url" class="isk-attach-thumb" />
-                  <span v-else class="isk-attach-clip">📎</span>
-                  <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
-                  <span class="isk-muted">{{ formatSize(a.size) }}</span>
-                  <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
-                </div>
+            <div class="tiny-pager__group tiny-pager__sizes">
+              <select
+                class="tiny-pager__size-select"
+                :value="pageSize"
+                :aria-label="t('pager.size')"
+                :title="t('pager.size')"
+                @change="onPageSizeChange"
+              >
+                <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="t('pager.prev')"
+              :aria-label="t('pager.prev')"
+              :disabled="page <= 1"
+              @click="prevPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+                ></path>
+              </svg>
+            </button>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <template v-for="(pn, i) in pageNums" :key="i">
+                  <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                  <li
+                    v-else
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': pn === page }"
+                    :aria-label="t('pager.page_label', { page: pn })"
+                    :aria-current="pn === page ? 'page' : undefined"
+                    @click="goToPage(pn)"
+                    @keydown.enter.prevent="goToPage(pn)"
+                  >
+                    {{ pn }}
+                  </li>
+                </template>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="t('pager.next')"
+              :aria-label="t('pager.next')"
+              :disabled="page >= totalPages"
+              @click="nextPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+                ></path>
+              </svg>
+            </button>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                <input
+                  v-model="gotoDraft"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="t('pager.goto_page')"
+                  @change="applyGoto"
+                  @keydown.enter.prevent="applyGoto"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
               </div>
-              <label v-if="sel.status === 'active'" class="isk-upload-label">
-                ⬆ {{ td('upload_attach') }}
-                <input type="file" style="display: none" @change="onAttachSelect" />
-              </label>
             </div>
-            <!-- 操作按钮行 -->
-            <div class="isk-actions">
-              <button class="tsk-btn tsk-btn-ghost" @click="openIssueLink(sel)">
-                ↗ {{ td('detail.view_issue') }}
-              </button>
-              <button class="tsk-btn tsk-btn-ghost" @click="openTaskConversation(sel)">
-                {{ td('detail.go_conversation') }}
-              </button>
-              <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(sel)">
-                ⎘ {{ td('detail.copy_task') }}
-              </button>
-              <template v-if="!sel.is_pr_event">
-                <button
-                  v-if="!isTerminal(sel.status)"
-                  class="tsk-btn tsk-btn-primary"
-                  @click="confirmTaskDone(sel, $event)"
-                >
-                  ✓ {{ t('confirm_done') }}
-                </button>
-                <button
-                  v-if="!isTerminal(sel.status)"
-                  :class="
-                    isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
-                  "
-                  :disabled="!isRepoAdmin"
-                  :title="isRepoAdmin ? '' : t('admin_only_hint')"
-                  @click="adminConfirmTaskDone(sel, $event)"
-                >
-                  🛡 {{ t('admin_confirm_done') }}
-                </button>
-                <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled'"
-                  class="tsk-btn tsk-btn-ghost isk-danger"
-                  @click="cancelTask(sel, $event)"
-                >
-                  ✕ {{ t('cancel_task') }}
-                </button>
-                <button
-                  v-if="sel.status === 'cancelled' || sel.status === 'failed'"
-                  class="tsk-btn tsk-btn-primary"
-                  @click="resumeTask(sel)"
-                >
-                  ↻ {{ t('resume_task') }}
-                </button>
-                <!-- 2026-11-20：误触「确认完成」后唯一的回退入口（completed 之前没有任何操作按钮） -->
-                <button
-                  v-if="sel.status === 'completed'"
-                  class="tsk-btn tsk-btn-ghost"
-                  @click="reopenTask(sel, $event)"
-                >
-                  ↩ {{ t('reopen_task') }}
-                </button>
-              </template>
-              <button
-                class="tsk-btn tsk-btn-ghost isk-handoff"
-                @click="openCrossPipelineModal(sel)"
-              >
-                ⇄ {{ t2('cross_pipeline.handoff_btn') }}
-              </button>
-            </div>
-            <!-- 流水线区（异步加载） -->
-            <div class="isk-pipeline-card">
-              <div
-                v-if="pipeline.loading"
-                class="isk-muted"
-                style="text-align: center; padding: 20px"
-              >
-                {{ t('loading') }}...
-              </div>
-              <template
-                v-else-if="
-                  pipeline.data &&
-                  (pipeline.data.nodes || []).length + (pipeline.data.events || []).length > 0
-                "
-              >
-                <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
-              </template>
-            </div>
-          </template>
-          <div v-else class="tsk-empty" style="border: none">
-            <div>🗒</div>
-            <h3>{{ t('empty.select_task_title') }}</h3>
-            <p>{{ t('empty.select_task_desc') }}</p>
           </div>
         </div>
       </div>
 
       <!-- ═══ 看板模式：六状态列 ═══ -->
-      <div v-else class="isk-boardwrap">
+      <div v-else class="isk-boardwrap" tabindex="0" :aria-label="t('view_board')">
         <!-- Issue #2649：整刷失败保留旧帧，给可重试软横幅（不清空看板） -->
         <div v-if="boardRefreshFailed" class="isk-board-banner">
           <span>⚠ {{ t('board.refresh_failed_keep') }}</span>
@@ -484,20 +332,28 @@
           :class="{ dim: col.k === 'cancelled' }"
         >
           <div class="isk-board-head">
-            <span
-              class="isk-board-dot"
-              :style="{
-                background: col.color,
-                // R-Δ1：光晕同走 color-mix（token 拼不上 alpha 后缀）
-                boxShadow: '0 0 6px ' + 'color-mix(in srgb, ' + col.color + ' 25%, transparent)',
-              }"
-            ></span>
+            <StatusIcon :k="col.k" />
             <span class="isk-board-name">{{ col.lbl }}</span>
             <span class="isk-board-cnt">{{ boardColCount(col.k) }}</span>
+            <div class="isk-column-actions">
+              <button type="button" :aria-label="t('create.btn_new')" :title="t('create.btn_new')" @click="openCreateModal">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+              </button>
+              <details class="isk-column-menu" @keydown.esc.stop="closeColumnMenu">
+                <summary :aria-label="t('board.column_actions', { status: col.lbl })">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="13" cy="8" r="1.2"/></svg>
+                </summary>
+                <div class="isk-column-menu-options">
+                  <button type="button" :aria-pressed="filterStatuses.includes(col.k)" @click="toggleFilterStatus(col.k); closeColumnMenu($event)">
+                    {{ filterStatuses.includes(col.k) ? t('board.remove_status_filter') : t('board.apply_status_filter') }}
+                  </button>
+                </div>
+              </details>
+            </div>
           </div>
           <div class="isk-board-body" @scroll.passive="onBoardScroll(col.k, $event)">
             <div v-if="!boardGrouped[col.k].length" class="isk-board-empty">
-              {{ t('empty.no_tasks_desc') }}
+              {{ t('empty.no_tasks_title') }}
             </div>
             <div
               v-for="tk in boardGrouped[col.k]"
@@ -505,44 +361,36 @@
               :class="[
                 'isk-bcard',
                 isRunning(tk) ? 'tsk-card-radar' : '',
-                sel && sel.id === tk.id ? 'isk-bcard-sel' : '',
               ]"
               @click="openDetailFromBoard(tk)"
             >
               <div v-if="isRunning(tk)" class="tsk-radar-sweep" :style="radarBg(tk)"></div>
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
-                  <span class="isk-bcard-left"
-                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span></span>
+                  <span v-if="tk.issue_number" class="isk-card-number">#{{ tk.issue_number }}</span>
                   <span class="isk-bcard-right">
                     <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                    <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
-                    <span
+                    <span v-else-if="hasStage(tk)" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                    <button
                       v-if="takeoverOf(tk)"
+                      type="button"
                       class="isk-tko-pill"
                       :title="takeoverTitle(tk)"
                       @click.stop="abortTakeover(tk)"
-                      >{{ t('takeover.active') }}</span
+                      >{{ t('takeover.active') }}</button
                     >
                   </span>
                 </div>
-                <p class="isk-bcard-title">{{ tk.title || '' }}</p>
+                <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk)">{{ tk.title || '—' }}</button>
                 <div class="isk-bcard-meta">
-                  <span class="isk-ellipsis" :title="repoLabel(tk.repo_key)">{{
-                    repoLabel(tk.repo_key)
-                  }}</span>
-                  <span
-                    v-if="cardOwner(tk)"
-                    class="isk-ellipsis"
-                    :title="cardOwner(tk)"
-                    >👤 {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
-                  >
-                  <span>{{ (tk.created_at || '').substring(5, 10) }}</span>
+                  <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
+                  <span class="isk-card-owner" :title="cardOwner(tk) || bareRepo(tk.repo_key)">{{ cardOwner(tk) || bareRepo(tk.repo_key) }}</span>
+                  <time :title="fmtLocal(tk.created_at)">{{ boardCardTime(tk.created_at) }}</time>
                 </div>
               </div>
             </div>
             <!-- 列底：分屏提示（仅「仓库全部」看板；列内触底加载该列下一页） -->
-            <div v-if="boardPagedView" class="isk-board-foot">
+            <div v-if="boardPagedView && (boardCursorOf(col.k).loading || boardCursorOf(col.k).hasMore)" class="isk-board-foot">
               <span v-if="boardCursorOf(col.k).loading">{{ tc('loading') }}</span>
               <span
                 v-else-if="boardCursorOf(col.k).hasMore"
@@ -550,9 +398,6 @@
                 :title="t('load_more')"
                 @click="boardFetch(BOARD_CURSOR_OF_COL[col.k])"
                 >↓ {{ t('load_more') }}</span
-              >
-              <span v-else-if="boardGrouped[col.k].length"
-                >— {{ t('tab.all') }} {{ boardGrouped[col.k].length }} —</span
               >
             </div>
           </div>
@@ -564,20 +409,18 @@
     <div v-if="detailView" class="isk-detailpage">
       <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
+        <AGBreadcrumb :items="prDetailCrumbs" />
         <div class="isk-dp-head">
-          <button class="tsk-btn tsk-btn-ghost" @click="closeDetail">
-            {{ t('back_to_board') }}
-          </button>
           <h1 class="isk-dp-title">{{ detailView.title || '' }}</h1>
-        </div>
-        <div class="isk-dp-actions">
-          <button class="tsk-btn tsk-btn-ghost" @click="openPrLink(detailView)">{{ td('pr_detail.view_pr') }} ↗</button>
-          <button class="tsk-btn tsk-btn-ghost" @click="G.app.nav('event', detailView.pr_seq)">
-            {{ td('pr_detail.event_detail') }}
-          </button>
-          <button class="tsk-btn tsk-btn-primary" @click="openPrInterveneModal(detailView)">
-            {{ td('pr_detail.intervene') }}
-          </button>
+          <div class="isk-dp-actions">
+            <button class="tsk-btn tsk-btn-ghost" @click="openPrLink(detailView)">{{ td('pr_detail.view_pr') }} ↗</button>
+            <button class="tsk-btn tsk-btn-ghost" @click="G.app.nav('event', detailView.pr_seq)">
+              {{ td('pr_detail.event_detail') }}
+            </button>
+            <button class="tsk-btn tsk-btn-primary" @click="openPrInterveneModal(detailView)">
+              {{ td('pr_detail.intervene') }}
+            </button>
+          </div>
         </div>
         <div class="isk-card">
           <div class="isk-card-tt">{{ td('pr_detail.pr_review') }}</div>
@@ -613,8 +456,8 @@
       </template>
       <!-- 普通任务详情 -->
       <template v-else>
+        <AGBreadcrumb :items="detailCrumbs" />
         <div class="isk-dp-head">
-          <button class="tsk-btn tsk-btn-ghost" @click="backFromDetail">{{ backLabel }}</button>
           <h1 class="isk-dp-title">{{ detailView.title || '' }}</h1>
           <span
             v-if="takeoverOf(detailView)"
@@ -623,67 +466,109 @@
             @click="abortTakeover(detailView)"
             >{{ t('takeover.active') }}</span
           >
-        </div>
-        <div class="isk-dp-actions">
-          <button class="tsk-btn tsk-btn-ghost" @click="openIssueLink(detailView)">
-            ↗ {{ td('detail.view_issue') }}
-          </button>
-          <button class="tsk-btn tsk-btn-ghost" @click="openTaskConversation(detailView)">
-            {{ td('detail.go_conversation') }}
-          </button>
-          <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(detailView)">
-            ⎘ {{ td('detail.copy_task') }}
-          </button>
-          <template v-if="!isTerminal(detailView.status)">
-            <button class="tsk-btn tsk-btn-primary" @click="confirmTaskDone(detailView, $event)">
-              ✓ {{ t('confirm_done') }}
+          <div class="isk-dp-actions">
+            <button class="tsk-btn tsk-btn-ghost" @click="openTaskConversation(detailView)">
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+                />
+              </svg>
+              {{ td('detail.go_conversation') }}
+            </button>
+            <button class="tsk-btn tsk-btn-ghost" @click="openIssueLink(detailView)">
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M7 17 17 7" />
+                <path d="M8 7h9v9" />
+              </svg>
+              {{ td('detail.view_issue') }}
+            </button>
+            <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(detailView)">
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="9" width="12" height="12" rx="2.2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              {{ td('detail.copy_task') }}
+            </button>
+            <span class="isk-dp-sep" aria-hidden="true"></span>
+            <template v-if="!isTerminal(detailView.status)">
+              <button class="tsk-btn tsk-btn-primary" @click="confirmTaskDone(detailView, $event)">
+                <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m5 12.5 4.5 4.5L19 7.5" />
+                </svg>
+                {{ t('confirm_done') }}
+              </button>
+              <button
+                :class="
+                  isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
+                "
+                :disabled="!isRepoAdmin"
+                :title="isRepoAdmin ? '' : t('admin_only_hint')"
+                @click="adminConfirmTaskDone(detailView, $event)"
+              >
+                <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3l7 2.8v5.6c0 4.5-3 7.8-7 9.1-4-1.3-7-4.6-7-9.1V5.8z" />
+                </svg>
+                {{ t('admin_confirm_done') }}
+              </button>
+            </template>
+            <button
+              v-if="detailView.status === 'cancelled' || detailView.status === 'failed'"
+              class="tsk-btn tsk-btn-primary"
+              @click="resumeTask(detailView)"
+            >
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M20 11a8 8 0 1 0-2.3 6.3" />
+                <path d="M20 5v6h-6" />
+              </svg>
+              {{ t('resume_task') }}
+            </button>
+            <!-- 已完成需求回到处理中（误触完成的回退口，不自动重派） -->
+            <button
+              v-if="detailView.status === 'completed'"
+              class="tsk-btn tsk-btn-ghost"
+              @click="reopenTask(detailView, $event)"
+            >
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m9 14-5-5 5-5" />
+                <path d="M4 9h11a5 5 0 0 1 5 5v5" />
+              </svg>
+              {{ t('reopen_task') }}
             </button>
             <button
-              :class="
-                isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
-              "
-              :disabled="!isRepoAdmin"
-              :title="isRepoAdmin ? '' : t('admin_only_hint')"
-              @click="adminConfirmTaskDone(detailView, $event)"
+              class="tsk-btn tsk-btn-ghost isk-handoff"
+              @click="openCrossPipelineModal(detailView)"
             >
-              🛡 {{ t('admin_confirm_done') }}
+              <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 8h15" />
+                <path d="m15 4 4 4-4 4" />
+                <path d="M20 16H5" />
+                <path d="m9 12-4 4 4 4" />
+              </svg>
+              {{ t2('cross_pipeline.handoff_btn') }}
             </button>
-            <button
-              class="tsk-btn tsk-btn-ghost isk-danger"
-              @click="cancelTask(detailView, $event)"
-            >
-              ✕ {{ t('cancel_task') }}
-            </button>
-          </template>
-          <template v-if="detailView.status === 'failed'">
-            <button
-              class="tsk-btn tsk-btn-ghost isk-danger"
-              @click="cancelTask(detailView, $event)"
-            >
-              ✕ {{ t('cancel_task') }}
-            </button>
-          </template>
-          <button
-            v-if="detailView.status === 'cancelled' || detailView.status === 'failed'"
-            class="tsk-btn tsk-btn-primary"
-            @click="resumeTask(detailView)"
-          >
-            ↻ {{ t('resume_task') }}
-          </button>
-          <!-- 2026-11-20：已完成需求回到处理中（误触完成的回退口，不自动重派） -->
-          <button
-            v-if="detailView.status === 'completed'"
-            class="tsk-btn tsk-btn-ghost"
-            @click="reopenTask(detailView, $event)"
-          >
-            ↩ {{ t('reopen_task') }}
-          </button>
-          <button
-            class="tsk-btn tsk-btn-ghost isk-handoff"
-            @click="openCrossPipelineModal(detailView)"
-          >
-            ⇄ {{ t2('cross_pipeline.handoff_btn') }}
-          </button>
+            <template v-if="!isTerminal(detailView.status)">
+              <button
+                class="tsk-btn tsk-btn-ghost isk-danger"
+                @click="cancelTask(detailView, $event)"
+              >
+                <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6 6 18" />
+                </svg>
+                {{ t('cancel_task') }}
+              </button>
+            </template>
+            <template v-if="detailView.status === 'failed'">
+              <button
+                class="tsk-btn tsk-btn-ghost isk-danger"
+                @click="cancelTask(detailView, $event)"
+              >
+                <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6 6 18" />
+                </svg>
+                {{ t('cancel_task') }}
+              </button>
+            </template>
+          </div>
         </div>
         <div class="isk-detail-card" v-html="detailCardHtml"></div>
         <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
@@ -792,18 +677,47 @@
           @click="onPipelineClick($event)"
           v-html="agentStatusCardHtml"
         ></div>
-        <div class="isk-pipeline-card">
-          <div v-if="pipeline.loading" class="isk-muted" style="text-align: center; padding: 20px">
-            {{ t('loading') }}...
+        <div v-if="agentFallback" class="isk-card isk-state-card">
+          <div class="isk-card-tt">{{ t('agent_status.title') }}</div>
+          <div class="isk-state-body">
+            <span class="isk-muted">{{
+              agentFallback === 'loading'
+                ? t('loading')
+                : t('load_failed', { msg: t('agent_status.title') })
+            }}</span>
+            <button
+              v-if="agentFallback === 'error'"
+              type="button"
+              class="tsk-btn tsk-btn-ghost isk-state-retry"
+              @click="retryDetailPipeline"
+            >
+              {{ t('board.retry') }}
+            </button>
           </div>
-          <template
-            v-else-if="
-              pipeline.data &&
-              (pipeline.data.nodes || []).length + (pipeline.data.events || []).length > 0
-            "
-          >
+        </div>
+        <div class="isk-pipeline-card">
+          <template v-if="pipelineCardHtml">
             <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
           </template>
+          <TinyLoadingTip v-else-if="detailPipelineLoading" :text="t('loading')" />
+          <div v-else-if="pipelineFallback" class="isk-card isk-state-card">
+            <div class="isk-card-tt">{{ t('event_history') }}</div>
+            <div class="isk-state-body">
+              <span class="isk-muted">{{
+                pipelineFallback === 'error'
+                  ? t('load_failed', { msg: t('event_history') })
+                  : t('ev_no_events')
+              }}</span>
+              <button
+                v-if="pipelineFallback === 'error'"
+                type="button"
+                class="tsk-btn tsk-btn-ghost isk-state-retry"
+                @click="retryDetailPipeline"
+              >
+                {{ t('board.retry') }}
+              </button>
+            </div>
+          </div>
         </div>
       </template>
     </div>
@@ -1008,16 +922,7 @@
             <div class="isk-fld">
               <label>
                 <span class="isk-fld-lbl"
-                  >{{ t('create.desc_label') }} <span class="isk-required">*</span>
-                  <!-- Issue #460：标题一键同步进描述（幂等去重，空行分隔） -->
-                  <span
-                    class="isk-sync-title"
-                    role="button"
-                    :title="t('create.sync_title_to_desc')"
-                    :aria-label="t('create.sync_title_to_desc')"
-                    @click.prevent="syncTitleToDesc"
-                    >↧</span
-                  ></span
+                  >{{ t('create.desc_label') }} <span class="isk-required">*</span></span
                 >
                 <span class="isk-fld-hint">{{ t('create.desc_hint') }}</span>
                 <textarea
@@ -1052,7 +957,16 @@
                 {{ td('engine_health_checking') }}
               </div>
             </div>
-            <div class="isk-fld-hint">{{ t('create.assignee_hint') }}</div>
+            <div v-if="modal.mode === 'create'" class="isk-fld">
+              <label>
+                {{ t('create.assignee_label') }}
+                <select v-model="modal.assignee">
+                  <option value="">{{ t('create.assignee_auto') }}</option>
+                  <option v-for="m in modal.members" :key="m.value" :value="m.value">{{ m.label }}</option>
+                </select>
+                <span class="isk-fld-hint">{{ t('create.assignee_hint') }}</span>
+              </label>
+            </div>
             <!-- 附件（创建/PR介入） -->
             <div v-if="modal.mode !== 'copy'" class="isk-fld">
               <span style="font-size: 12px"
@@ -1089,7 +1003,10 @@
 
 <script setup>
 import {
-  ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {
@@ -1116,6 +1033,20 @@ import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGu
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
 
 const G = globalThis
+
+// 看板列头与表格状态共用同一套状态图形，改其一即两处生效。
+const StatusIcon = (props) => {
+  const k = props.k
+  const filled = k === 'pending_review' || k === 'done'
+  const children = [
+    h('circle', { cx: 8, cy: 8, r: 6, fill: filled ? 'currentColor' : 'none' }),
+  ]
+  if (k === 'in_progress') children.push(h('path', { d: 'M8 2a6 6 0 0 0 0 12z', fill: 'currentColor', stroke: 'none' }))
+  else if (k === 'failed') children.push(h('path', { d: 'm4 4 8 8m0-8-8 8' }))
+  else if (filled) children.push(h('path', { d: 'm4.9 8 2.2 2.2 4-4', fill: 'none', stroke: 'white' }))
+  else if (k === 'cancelled') children.push(h('path', { d: 'M5 8h6' }))
+  return h('svg', { class: ['isk-board-status', 'isk-status-' + k], viewBox: '0 0 16 16', 'aria-hidden': 'true' }, children)
+}
 
 // Issue #1740：「我的需求 / 仓库全部」视图模式持久化（刷新后保持上次选择）
 const VIEW_MODE_KEY = 'tasks_view_mode'
@@ -1148,11 +1079,10 @@ function saveViewMode(mode) {
 const loaded = ref(false)
 const props = defineProps({ initialParam: { type: [String, Number], default: null } })
 const tasks = ref([]) // Issue #926：已加载卡片缓存（分屏增量追加，不是全量）
-const sel = ref(null) // 列表模式选中
 const detailView = ref(null) // 全屏详情（看板/深链）
 const query = ref('')
 const queryDraft = ref('')
-const page = ref(1) // 客户端分页页码（仅「我的需求」视图，全量拉取后本地切页）
+const page = ref(1) // 列表页码（服务端分页口径；非仓库分屏时本地切页）
 const taskView = ref('board') // 'board' | 'list'（老代码默认 board）
 const viewMode = ref(loadViewMode()) // 'mine' | 'repo_all'
 // Issue #6879：组件生命周期内当前查询归属的仓库键。仓库上下文在组件挂载期间变化
@@ -1163,7 +1093,6 @@ const filterStatuses = ref([])
 const filterAssignees = ref([])
 const filterScene = ref('')
 const filterPopover = ref(false)
-const viewPopover = ref(false)
 const statusExpanded = ref(false)
 const creatorExpanded = ref(false)
 const sceneExpanded = ref(false)
@@ -1178,32 +1107,38 @@ const sessionExpired = ref(false)
 let pollFailures = 0
 let pollIntervalMs = POLL_INTERVAL_MS
 const attachments = reactive({ state: 'idle', list: [] })
-const pipeline = reactive({ loading: false, data: null, taskId: null, frame: null })
+const pipeline = reactive({
+  loading: false,
+  data: null,
+  taskId: null,
+  frame: null,
+  loadingTaskId: null,
+  error: false,
+  errorTaskId: null,
+})
 const deployUrl = ref('')
 const deployEditing = ref(false)
 const deployDraft = ref('')
 let deployLongPressTimer = null
 let pollTimer = null
-const PER_PAGE = 15 // 「我的需求」客户端分页（全量拉取后本地切页）
-const SERVER_PAGE = 20 // Issue #926：服务端分屏每屏条数（滚动追加；看板列游标同款=每列一页 20 条）
-// Issue #926：服务端分页状态（仅「仓库全部」视图生效；我的需求条数有限，保持全量拉取）
-const tasksHasMore = ref(false) // 服务端 has_more，false 时停止滚动追加
+const PAGE_SIZES = [10, 20, 50, 100]
+const DEFAULT_PAGE_SIZE = 10
+const SERVER_PAGE = 20 // 看板列游标：每列一页 20 条
+const pageSize = ref(DEFAULT_PAGE_SIZE) // 列表每页条数（服务端分页同口径）
+const gotoDraft = ref('1') // 跳页输入框草稿
+const tasksHasMore = ref(false) // 服务端 has_more（total=null 时用于推下一页页码）
 const tasksTotal = ref(null) // 服务端 total；null = 未给精确值（q 模式省 COUNT）
-const tasksLoading = ref(false) // 分屏请求在途（列表尾 sentinel 展示「加载中」）
-const tasksAppendLoading = ref(false) // 滚动追加在途（防并发重复拉同屏）
+const tasksLoading = ref(false)
 let taskReqSeq = 0 // Issue #2984d027a：请求序号——重置类请求让旧在途响应失效
-let taskServerPage = 1 // 下一次要拉的服务端页码（成功后才推进）
 // 首屏请求被 silent abort（导航取消）后自动重拉一次；重拉再被取消才转终态，
 // 避免「同 hash 重复点菜单 → abort 旧请求但视图不重挂载 → 无人重发」造成永久加载中。
 let _silentAbortRetried = false
-const listScrollEl = ref(null) // 列表滚动容器（IntersectionObserver 的 root）
-const listSentinelEl = ref(null) // 列表尾部哨兵
-let listObserver = null
+const listScrollEl = ref(null) // 列表滚动容器（翻页后回到顶部）
 // 深链/场景跳转：从 window 实时读（onMounted 已在 loadTasks 前设置，dashboard.js 场景跳转先设再 nav）
 
 // ═══════════ I18N ═══════════
 const TASK_DEFAULTS = {
-  page_title: '需求中心',
+  page_title: '需求',
   'board.refresh_failed_keep': '看板刷新失败，已保留上次数据',
   'board.retry': '重试',
   'board.session_expired': '登录已失效，请重新登录',
@@ -1223,12 +1158,11 @@ const TASK_DEFAULTS = {
   admin_only_hint: '仅仓库管理员可用',
   cancel_task: '取消任务',
   resume_task: '恢复任务',
-  'create.btn_new': '新建需求',
+  'create.btn_new': '+ 新建需求',
   'empty.no_tasks_title': '暂无需求',
   'empty.no_tasks_desc': '无需求',
   'empty.select_task_title': '选择一个需求',
   'empty.select_task_desc': '从左侧列表选择需求查看详情',
-  'pager.summary': '共 {total} 条 · 第 {page}/{pages} 页',
   'tab.all': '全部',
   load_more: '滚动加载更多',
   load_failed: '加载失败：{msg}',
@@ -1300,15 +1234,15 @@ const ISSUE_DEFAULTS = {
   deploy_hint: '部署地址（可选）',
   deploy_placeholder: 'https://...',
   'cross_pipeline.issue_label': '需求',
-  'cross_pipeline.target_scene': '目标场景',
-  'cross_pipeline.scene_placeholder': '选择目标场景',
-  'cross_pipeline.assignee_hint': '移交后由目标场景的 Agent 接手',
-  'cross_pipeline.loading_scenes': '场景加载中...',
+  'cross_pipeline.target_scene': '目标 Loop',
+  'cross_pipeline.scene_placeholder': '选择目标 Loop',
+  'cross_pipeline.assignee_hint': '移交后由目标 Loop 的 Agent 接手',
+  'cross_pipeline.loading_scenes': 'Loop 加载中...',
   'dispatch.title': '任务派发详情',
   'dispatch.batch': '批次',
   'dispatch.targets': '个目标',
   'dispatch.repo': '仓库',
-  'dispatch.scene': '场景',
+  'dispatch.scene': 'Loop',
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
@@ -1460,6 +1394,16 @@ function cardOwnerNickname(tk) {
 function displayPerson(name, nickname) {
   return String(nickname || '').trim() || String(name || '').trim() || '—'
 }
+function boardCardTime(timestamp) {
+  const localTime = fmtLocal(timestamp)
+  return localTime.match(/(?:T|\s)(\d{2}:\d{2})/)?.[1] || localTime.slice(5, 10)
+}
+function closeColumnMenu(event) {
+  const menu = event.currentTarget.closest('details')
+  if (!menu) return
+  menu.open = false
+  menu.querySelector('summary')?.focus()
+}
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;')
@@ -1608,15 +1552,7 @@ const STATUS_LABELS = computed(() => {
 })
 // #4234 状态色走主题语义 token（QA Medium：原硬编码 hex 不随暗色主题适配）：
 // 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
-const STATUS_COLORS = {
-  pending: 'var(--t3)',
-  in_progress: 'var(--a)',
-  awaiting_input: 'var(--or)',
-  pending_review: 'var(--g)',
-  done: 'var(--g)',
-  cancelled: 'var(--t3)',
-  failed: '#ef4444',
-}
+
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
   issue: 'ISSUE',
@@ -1625,6 +1561,7 @@ const STAGE_LABELS = computed(() => ({
   sre: 'SRE',
   pending_review: t('status.tag_pending_review') || '待审核',
   done: t('status.tag_completed') || '已完成',
+  created: '—',
   '': '—',
 }))
 // 阶段标签色同走语义 token：vod=粉、issue=红、coding=accent、qa=紫、sre=橙、
@@ -1658,11 +1595,14 @@ function statusInfo(tk) {
   const c = m[ms] || m.pending
   // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现
   // Issue #6789：「已处置」与「已完成」分开呈现，读感不混同 QA 通过。
+  // key 供列表状态取看板那套语义色（--isk-status-*），两处不再各写一份色值
+  const disposed = tk.status === 'disposed'
   return {
-    ic: c.ic,
-    cls: c.cls,
-    rIc: c.rIc,
-    text: tk.status === 'disposed' ? td('pr_intervention.disposed_status') : viewStatusLabel(ms) || viewStatusLabel('pending'),
+    ic: disposed ? '⊘' : c.ic,
+    cls: disposed ? 'tag-muted' : c.cls,
+    rIc: disposed ? 'rIc-muted' : c.rIc,
+    key: ms,
+    text: disposed ? td('pr_intervention.disposed_status') : viewStatusLabel(ms) || viewStatusLabel('pending'),
   }
 }
 
@@ -1729,34 +1669,41 @@ function repoOf() {
 const serverPagedView = computed(() => taskView.value === 'list' && !!repoOf())
 // 看板按列分页：仓库全部 / 我的需求 一视同仁（mine 也走列游标，各自一页懒加载）
 const boardPagedView = computed(() => taskView.value === 'board' && !!repoOf())
-const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / PER_PAGE)))
-function clampPage() {
-  if (page.value > totalPages.value) page.value = 1
-  if (page.value < 1) page.value = 1
-}
-const pageRows = computed(() => {
-  if (serverPagedView.value) return filtered.value // 服务端已按屏加载，本地不再切页
-  const s = (page.value - 1) * PER_PAGE
-  return filtered.value.slice(s, s + PER_PAGE)
+// total 缺省（q 模式省 COUNT）时按 has_more 推下一页是否存在；其余按精确条数算页数
+const totalPages = computed(() => {
+  if (serverPagedView.value) {
+    if (tasksTotal.value !== null) return Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
+    return Math.max(1, tasksHasMore.value ? page.value + 1 : page.value)
+  }
+  return Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
 })
-// 分页页码（与老代码逻辑一致：最多7个 + 首尾 + 省略号）
+const pageRows = computed(() => {
+  if (serverPagedView.value) return filtered.value // 服务端已按页返回，本地不再切页
+  const s = (page.value - 1) * pageSize.value
+  return filtered.value.slice(s, s + pageSize.value)
+})
+const pagerTotal = computed(() => {
+  if (serverPagedView.value && tasksTotal.value === null) {
+    return (page.value - 1) * pageSize.value + tasks.value.length
+  }
+  return serverPagedView.value ? Number(tasksTotal.value || 0) : filtered.value.length
+})
+const pagerVisible = computed(() => pagerTotal.value > 0 || pageRows.value.length > 0)
+// 页码：不超过 7 页全展开，否则保留首页/末页/当前页及相邻页，缺口用省略号
 const pageNums = computed(() => {
   const tp = totalPages.value
-  if (tp <= 1) return []
-  let s = Math.max(1, page.value - 3)
-  let e = Math.min(tp, s + 6)
-  if (e - s < 6) s = Math.max(1, e - 6)
+  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
+  const wanted = new Set([1, tp, page.value, page.value - 1, page.value + 1])
+  const sorted = [...wanted].filter((n) => n >= 1 && n <= tp).sort((a, b) => a - b)
   const out = []
-  if (s > 1) {
-    out.push(1)
-    if (s > 2) out.push('…')
-  }
-  for (let i = s; i <= e; i++) out.push(i)
-  if (e < tp) {
-    if (e < tp - 1) out.push('…')
-    out.push(tp)
-  }
+  sorted.forEach((n, i) => {
+    if (i > 0 && n - sorted[i - 1] > 1) out.push('…')
+    out.push(n)
+  })
   return out
+})
+watch(page, function (p) {
+  gotoDraft.value = String(p)
 })
 const statusOpts = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending },
@@ -1835,8 +1782,7 @@ function reconcileRestoredFilters() {
   filterAssignees.value = kept
   saveFilters()
   page.value = 1
-  if (repoOf()) resetAndLoad()
-  else loadTasks()
+  resetAndLoad()
 }
 const filterSummary = computed(() => {
   const parts = []
@@ -1869,6 +1815,19 @@ const filterActive = computed(
     filterAssignees.value.length > 0 ||
     !!filterScene.value
 )
+const searchEmpty = computed(() => filterActive.value || !!query.value.trim())
+function clearEmptyState() {
+  if (query.value || queryDraft.value) {
+    query.value = ''
+    queryDraft.value = ''
+    if (!filterActive.value) {
+      page.value = 1
+      resetAndLoad()
+      return
+    }
+  }
+  clearAllFilters()
+}
 function countStatus(k) {
   return tasks.value.filter((tk) => mapStatusL(tk) === k).length
 }
@@ -1909,9 +1868,8 @@ function toggleFilterStatus(k) {
   else filterStatuses.value.push(k)
   saveFilters()
   page.value = 1
-  // Issue #926：状态筛选映射 statuses= 走服务端过滤 → 重置回第 1 屏重拉
-  // mine 分页后同样要服务端过滤（本地过滤只作用于已加载页）
-  if (repoOf()) resetAndLoad()
+  // 状态筛选映射 statuses= 走服务端过滤；分页后本地只作用于当前页，须重置从第 1 页重拉
+  resetAndLoad()
 }
 function toggleFilterAssignee(a) {
   const i = filterAssignees.value.indexOf(a)
@@ -1919,19 +1877,19 @@ function toggleFilterAssignee(a) {
   else filterAssignees.value.push(a)
   saveFilters()
   page.value = 1
-  loadTasks() // 创建人过滤走后端参数
+  resetAndLoad() // 创建人过滤走后端参数
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
   saveFilters()
   page.value = 1
-  loadTasks()
+  resetAndLoad()
 }
 function clearStatusFilter() {
   filterStatuses.value = []
   saveFilters()
   page.value = 1
-  if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+  resetAndLoad()
 }
 function clearAllFilters() {
   filterStatuses.value = []
@@ -1940,60 +1898,80 @@ function clearAllFilters() {
   sceneQuery.value = ''
   saveFilters()
   page.value = 1
-  if (repoOf()) resetAndLoad()
-  else loadTasks()
+  resetAndLoad()
 }
 function switchTaskView(k) {
   taskView.value = k
-  viewPopover.value = false
   page.value = 1
-  // Issue #1077-F：板↔列表切换 → 分页链路必须从头拉（列表走全局分屏，看板走列游标）
-  if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+  // 板↔列表切换 → 分页链路从头拉（列表按页请求，看板走列游标）
+  resetAndLoad()
+}
+function scrollListTop() {
+  const el = listScrollEl.value
+  if (el) el.scrollTop = 0
+}
+function changePage(n) {
+  const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), totalPages.value)
+  if (target === page.value) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  page.value = target
+  scrollListTop()
+  if (serverPagedView.value) loadTasks()
+}
+function goToPage(n) {
+  changePage(n)
 }
 function prevPage() {
-  page.value--
-  clampPage()
+  if (page.value > 1) changePage(page.value - 1)
 }
 function nextPage() {
-  page.value++
-  clampPage()
+  if (page.value < totalPages.value) changePage(page.value + 1)
+}
+function applyGoto() {
+  const digits = String(gotoDraft.value == null ? '' : gotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  changePage(parseInt(digits, 10))
+}
+function onPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === pageSize.value) return
+  pageSize.value = size
+  page.value = 1
+  scrollListTop()
+  resetAndLoad()
 }
 function applySearch() {
   query.value = queryDraft.value
   page.value = 1
-  // Issue #926：分屏列表带 q= 走服务端搜索
+  // 分屏列表带 q= 走服务端搜索
   if (serverPagedView.value) resetAndLoad()
 }
 function switchViewMode(mode) {
   if (viewMode.value === mode) return
   viewMode.value = mode
   saveViewMode(mode) // Issue #1740：记住上次视图模式
-  sel.value = null
   page.value = 1
   // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
   // Issue #6843：场景选项随仓库/视图取数刷新，切换视图时清掉选择避免沿用另一视图的取值域
   filterScene.value = ''
   sceneQuery.value = ''
-  loadTasks()
+  resetAndLoad()
 }
 
 // ═══════════ 看板 ═══════════
 const boardCols = computed(() => [
-  { k: 'pending', lbl: STATUS_LABELS.value.pending, color: STATUS_COLORS.pending },
-  { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress, color: STATUS_COLORS.in_progress },
-  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
-  {
-    k: 'awaiting_input',
-    lbl: STATUS_LABELS.value.awaiting_input,
-    color: STATUS_COLORS.awaiting_input,
-  },
-  {
-    k: 'pending_review',
-    lbl: STATUS_LABELS.value.pending_review,
-    color: STATUS_COLORS.pending_review,
-  },
-  { k: 'done', lbl: STATUS_LABELS.value.done, color: STATUS_COLORS.done },
-  { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled, color: STATUS_COLORS.cancelled },
+  { k: 'pending', lbl: STATUS_LABELS.value.pending },
+  { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed },
+  { k: 'awaiting_input', lbl: STATUS_LABELS.value.awaiting_input },
+  { k: 'pending_review', lbl: STATUS_LABELS.value.pending_review },
+  { k: 'done', lbl: STATUS_LABELS.value.done },
+  { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled },
 ])
 const boardGrouped = computed(() => {
   const grouped = {}
@@ -2061,12 +2039,12 @@ function resetBoardCursors() {
   if (fk !== boardFrameId.value) {
     boardFrameId.value = fk
     tasks.value = []
-    sel.value = null
     G.window._tasksById = {}
   }
+  page.value = 1
+  gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  taskServerPage = 1
   boardRefreshFailed.value = false // 新回合开始即清软失败态（重试也走这条链路）
 }
 resetBoardCursors() // 先建空游标：看板分屏关闭时模板也能安全读取
@@ -2077,13 +2055,11 @@ function resetRepoScopedState(nextRepoKey) {
   taskReqSeq += 1
   dispatchReqSeq += 1
   tasksLoading.value = false
-  tasksAppendLoading.value = false
   dispatchLoading.value = false
   dispatchPersonal.value = false
   dispatchEligible.value = false
   dispatchDetails.value = []
   tasks.value = []
-  sel.value = null
   detailView.value = null
   G.window._tasksById = {}
   pipeline.data = null
@@ -2128,10 +2104,6 @@ function mergeBoardItems(items) {
     if (byId[t.id]) Object.assign(byId[t.id], t)
     else tasks.value.push(t)
   })
-  if (sel.value) {
-    const upd = tasks.value.find((t) => t.id === sel.value.id)
-    sel.value = upd || null
-  }
   if (detailView.value) {
     const upd = tasks.value.find((t) => t.id === detailView.value.id)
     if (upd) detailView.value = upd
@@ -2350,7 +2322,6 @@ function commitBoardRound(round) {
   // Issue #6879：回合缓冲可能跨仓落盘（提交前切仓），提交时再按当前仓库收敛一次。
   tasks.value = agg.list // 原子替换：渲染一帧完成新旧切换
   tasks.value = scopeTasks(tasks.value, currentRepoKey())
-  if (sel.value) sel.value = agg.byId[sel.value.id] || null
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
     if (upd) detailView.value = Object.assign(detailView.value, upd)
@@ -2398,6 +2369,10 @@ function isRunning(tk) {
     ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
   )
 }
+// created 是待处理占位哨兵，需求尚未进入流水线，卡片不展示 Stage 胶囊。
+function hasStage(tk) {
+  return !!tk.stage && tk.stage !== 'created'
+}
 function stageLabel(tk) {
   const st = tk.stage || ''
   return STAGE_LABELS.value[st] || st || '—'
@@ -2421,9 +2396,7 @@ function radarBg(tk) {
 }
 
 // ═══════════ 详情卡 HTML（等价老 _detailHtml，computed 替代手工 DOM patch） ═══════════
-const detailTarget = computed(
-  () => detailView.value || (sel.value && !sel.value.is_pr_event ? sel.value : null)
-)
+const detailTarget = computed(() => detailView.value)
 const detailCardHtml = computed(() => {
   const tk = detailTarget.value
   if (!tk || tk.is_pr_event) return ''
@@ -2469,29 +2442,21 @@ const detailCardHtml = computed(() => {
     ? ' · ' + t('parent_task') + ' #' + tk.parent_issue_number
     : ''
   const issueLink = vcsUrl(tk.repo_key, (tk.is_pr ? '/pull/' : '/issues/') + tk.issue_number)
-  const statusColor = isDone
-    ? 'var(--g)'
-    : isCancelled
-      ? 'var(--t3)'
-      : isFailed
-        ? '#ef4444'
-        : isProc
-          ? '#3b82f6'
-          : 'var(--t3)'
+  const stageC = stageColor(tk)
+  // 状态胶囊的底色与字色取自看板同一组 isk-status-* 变量，文案沿用 tagText。
   return `
     <div class="isk-card isk-card-rel">
-      <div class="isk-card-tt">${esc(td('detail_title'))}</div>
-      <div class="isk-row"><span>${esc(td('detail.status'))}</span><b style="color:${statusColor}">${esc(tagText)}</b></div>
+      <div class="isk-row"><span>${esc(td('detail.status'))}</span><b><span class="tsk-tag isk-status-${ms}">${esc(tagText)}</span></b></div>
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
       <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
       <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
-      <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(repoLabel(tk.repo_key))}</b></div>
-      <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
+      <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
+      <div class="isk-row"><span>Stage</span><b><span class="isk-stage" style="color:${stageC};background:color-mix(in srgb, ${stageC} 9%, transparent)">${esc(stageLabel(tk))}</span></b></div>
       <div class="isk-row"><span>${esc(t('pipeline_scene'))}</span><b>${esc(sceneName)}${sceneBadge}</b></div>
       <div class="isk-row"><span>${esc(t('task_mode'))}</span><b>${subtaskBadge}${esc(parentIssue)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.created_at'))}</span><b>${esc(fmtLocal(tk.created_at).substring(0, 16))}</b></div>
       ${tk.completed_at ? `<div class="isk-row"><span>${esc(td('detail.completed_at'))}</span><b>${esc(fmtLocal(tk.completed_at).substring(0, 16))}</b></div>` : ''}
-      ${tk.task_description ? `<div class="isk-row isk-row-col isk-row-last"><span style="margin-bottom:4px">${esc(td('detail.no_description') || '任务描述')}</span><div class="isk-desc">${esc(tk.task_description)}</div></div>` : ''}
+      ${tk.task_description ? `<div class="isk-row"><span>${esc(td('detail.no_description') || '任务描述')}</span><b class="isk-desc">${esc(tk.task_description)}</b></div>` : ''}
     </div>`
 })
 
@@ -2631,8 +2596,6 @@ const pipelineCardHtml = computed(() => {
   const nodes = data.nodes || []
   const events = data.events || []
   if (!nodes.length && !events.length) return ''
-  let html = '<div class="isk-card isk-card-click" data-isk-act="pipepage">'
-  html += '<div class="isk-card-tt">' + esc(t('pipeline_scene')) + '</div>'
   // Issue #329: 接续来源标注
   const sourceIssue =
     data.source_issue_number ||
@@ -2642,154 +2605,231 @@ const pipelineCardHtml = computed(() => {
     (data.carried_context && data.carried_context.source_scene_name) ||
     (data.carried_context && data.carried_context.source_scene_id) ||
     ''
-  if (sourceIssue) {
-    let label = '⇄ 接续自 #' + sourceIssue
-    if (sourceScene) label += '（' + sourceScene + '）'
-    html += `<div class="isk-contin">${label}</div>`
-  }
-  // Issue #2432：失败节点提示（失败状态 + 失败节点名，不展示失败原因）
-  if (data.failed_node_name) {
-    html +=
-      '<div style="font-size:11px;color:var(--r);background:rgba(255,59,48,.08);' +
-      'border-radius:8px;padding:6px 10px;margin-bottom:10px"><b>' +
-      esc(tp('status_failed')) +
-      '</b> · ' +
-      esc(String(data.failed_node_name)) +
-      '</div>'
-  }
-  // 节点进度条
-  if (nodes.length > 0) {
-    html += '<div class="isk-flowbar">'
-    nodes.forEach(function (n, i) {
-      const ns = n.node_status
-      const isCompleted = ns === 'completed' || ns === 2
-      const isCurrent = ns === 'current' || ns === 1
-      const isFailed = ns === 'failed' || ns === 3
-      const isCancelledN = ns === 'cancelled' || ns === 4
-      const isSkipped = ns === 'skipped' || ns === 5
-      const col = isCompleted
-        ? 'var(--g)'
-        : isCurrent
-          ? 'var(--a-text)'
+  let html = ''
+  // 流水线：节点推进状态（整卡可点进流水线页）
+  if (nodes.length > 0 || sourceIssue || data.failed_node_name) {
+    html += '<div class="isk-card isk-card-click" data-isk-act="pipepage">'
+    html += '<div class="isk-card-tt">' + esc(t('pipeline_scene')) + '</div>'
+    if (sourceIssue) {
+      let label = '⇄ 接续自 #' + sourceIssue
+      if (sourceScene) label += '（' + sourceScene + '）'
+      html += `<div class="isk-contin">${label}</div>`
+    }
+    // Issue #2432：失败节点提示（失败状态 + 失败节点名，不展示失败原因）
+    if (data.failed_node_name) {
+      html +=
+        '<div style="font-size:11px;color:var(--r);background:rgba(255,59,48,.08);' +
+        'border-radius:8px;padding:6px 10px;margin-bottom:10px"><b>' +
+        esc(tp('status_failed')) +
+        '</b> · ' +
+        esc(String(data.failed_node_name)) +
+        '</div>'
+    }
+    // 节点进度条
+    if (nodes.length > 0) {
+      html += '<div class="isk-flowbar">'
+      nodes.forEach(function (n, i) {
+        const ns = n.node_status
+        const isCompleted = ns === 'completed' || ns === 2
+        const isCurrent = ns === 'current' || ns === 1
+        const isFailed = ns === 'failed' || ns === 3
+        // Issue #6539: failed earlier, later stages already advanced.
+        const isPassedFail = ns === 'failed_passed' || ns === 6
+        const isCancelledN = ns === 'cancelled' || ns === 4
+        const isSkipped = ns === 'skipped' || ns === 5
+        const col = isCompleted
+          ? 'var(--g)'
+          : isCurrent
+            ? 'var(--a-text)'
+            : isFailed
+              ? 'var(--r)'
+              : isPassedFail
+                ? 'var(--chart-warn)'
+                : isCancelledN
+                  ? 'var(--t3)'
+                  : isSkipped
+                    ? 'var(--t3)'
+                    : 'var(--t3)'
+        const bg = isCompleted
+          ? 'var(--g)'
+          : isCurrent
+            ? 'var(--a-text)'
+            : isFailed
+              ? 'var(--r)'
+              : isPassedFail
+                ? 'var(--chart-warn)'
+                : isCancelledN
+                  ? 'var(--t3)'
+                  : isSkipped
+                    ? 'var(--t3)'
+                    : 'var(--chip-bg)'
+        // Pulse via a class, for the same reason as the agent-status dots above.
+        const pulseCls = isCurrent ? ' isk-pulse' : ''
+        const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
+        // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
+        const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
+        const clickAttr = clickable
+          ? nodeSeq
+            ? ` data-isk-jump="${nodeSeq}"`
+            : ' data-isk-act="pipepage"'
+          : ''
+        const cursor = clickable ? ';cursor:pointer' : ''
+        const icon = isCompleted
+          ? '✓'
           : isFailed
-            ? 'var(--r)'
-            : 'var(--t3)'
-      const bg = isCompleted
-        ? 'var(--g)'
-        : isCurrent
-          ? 'var(--a-text)'
-          : isFailed
-            ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
-                ? 'var(--t3)'
-                : 'var(--chip-bg)'
-      // Pulse via a class, for the same reason as the agent-status dots above.
-      const pulseCls = isCurrent ? ' isk-pulse' : ''
-      const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
-      // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
-      const clickable = isCurrent || isCompleted || isFailed || isCancelledN
-      const clickAttr = clickable
-        ? nodeSeq
-          ? ` data-isk-jump="${nodeSeq}"`
-          : ' data-isk-act="pipepage"'
-        : ''
-      const cursor = clickable ? ';cursor:pointer' : ''
-      const icon = isCompleted
-        ? '✓'
-        : isFailed
-          ? '✕'
-          : isCancelledN
-              ? '⊘'
-              : isSkipped
-                ? '–'
-                : i + 1
-      html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
-      html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-      html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
-      html += '</span>'
+            ? '✕'
+            : isPassedFail
+              ? '!'
+              : isCancelledN
+                ? '⊘'
+                : isSkipped
+                  ? '–'
+                  : i + 1
+        html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
+        html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
+        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
+        if (isPassedFail) {
+          html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
+        }
+        html += '</span>'
+        html += '</div>'
+        if (i < nodes.length - 1) {
+          const nextNs = nodes[i + 1].node_status
+          const nextCompleted = nextNs === 'completed' || nextNs === 2
+          const lineCol = nextCompleted || isCompleted ? 'var(--g)' : 'rgba(0,0,0,.1)'
+          html += `<div class="isk-fline" style="background:${lineCol}"></div>`
+        }
+      })
       html += '</div>'
-      if (i < nodes.length - 1) {
-        const nextNs = nodes[i + 1].node_status
-        const nextCompleted = nextNs === 'completed' || nextNs === 2
-        const lineCol = nextCompleted || isCompleted ? 'var(--g)' : 'rgba(0,0,0,.1)'
-        html += `<div class="isk-fline" style="background:${lineCol}"></div>`
-      }
-    })
+    }
     html += '</div>'
   }
   // 事件历史
-  if (events.length > 0) {
-    html += '<div class="isk-card-tt isk-mt4">' + esc(t('event_history')) + '</div>'
-    html += '<div class="isk-evlist">'
-    // 系统留痕行折叠：能定位到原事件的就整条隐藏（信息并到原事件行尾的「已重派」徽标），
-    // 原事件不在本次窗口内时降级成一条可跳转到原事件的紧凑行。
-    const _visibleSeq = {}
-    events.forEach(function (e) {
-      if (!isSystemTraceEvent(e)) _visibleSeq[String(e.seq)] = true
-    })
-    const _rows = []
-    events.forEach(function (e) {
-      if (isSystemTraceEvent(e)) {
-        const origin = e.origin_event_seq ? String(e.origin_event_seq) : ''
-        if (origin && _visibleSeq[origin]) return
-        _rows.push({ e: e, trace: true })
-        return
-      }
-      _rows.push({ e: e })
-    })
-    _rows.forEach(function (row, i) {
-      const e = row.e
-      const isTrace = !!row.trace
-      const isLast = i === _rows.length - 1
-      const statusCol =
-        e.status === 'completed'
-          ? 'var(--g)'
-          : e.status === 'failed'
-            ? '#ef4444'
-            : e.status === 'cancelled'
-              ? 'var(--t3)'
-              : '#3b82f6'
-      const statusIcon =
-        e.status === 'completed'
-          ? '✓'
-          : e.status === 'failed'
-            ? '✕'
-            : e.status === 'cancelled'
-              ? '○'
-              : '●'
-      const isCrossScene =
-        e.event_type === 'cross_scene_handoff' || e.event_type === 'assignee_changed'
-      const crossIcon = isCrossScene ? '⇄ ' : ''
-      const crossBadge =
-        isCrossScene && e.scene_id
-          ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
-          : ''
-      const retryBadge = traceBadges(e)
-      // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）
-      const evSeq = isTrace
-        ? e.origin_event_seq || e.seq || ''
-        : e.seq || ''
-      const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
-      const typeLabel = isTrace
-        ? traceKindLabel(e.trace_kind) + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
-        : e.agent_type || e.event_type || ''
-      html += `<div class="isk-evrow"${evAttr}>`
-      html += '<div class="isk-ev-left">'
-      html += `<div class="isk-ev-dot" style="color:${statusCol};background:color-mix(in srgb, ${statusCol} 10%, transparent)">${statusIcon}</div>`
-      if (!isLast) html += '<div class="isk-ev-line"></div>'
-      html += '</div>'
-      html += '<div class="isk-ev-main">'
-      html += `<div class="isk-ev-head"><span class="isk-ev-type">${crossIcon}${esc(typeLabel)}${crossBadge}${retryBadge}</span><span class="isk-ev-time">${esc(fmtEventTime(e.created_at))}</span></div>`
-      if (e.title) html += `<div class="isk-ev-title">${esc(e.title)}</div>`
-      if (e.summary) html += `<div class="isk-ev-sum">${esc(e.summary)}</div>`
-      html += '</div></div>'
-    })
-    html += '</div>'
+  html += '<div class="isk-card">'
+  html += '<div class="isk-card-tt">' + esc(t('event_history')) + '</div>'
+  html += '<table class="isk-evtable"><thead><tr>'
+  html += `<th>${esc(t('ev_col_node'))}</th>`
+  html += `<th>${esc(t('ev_col_time'))}</th>`
+  html += `<th>${esc(t('ev_col_event'))}</th>`
+  html += '</tr></thead><tbody>'
+  // 系统留痕行折叠：能定位到原事件的就整条隐藏（信息并到原事件行尾的「已重派」徽标），
+  // 原事件不在本次窗口内时降级成一条可跳转到原事件的紧凑行。
+  const _visibleSeq = {}
+  events.forEach(function (e) {
+    if (!isSystemTraceEvent(e)) _visibleSeq[String(e.seq)] = true
+  })
+  const _rows = []
+  events.forEach(function (e) {
+    if (isSystemTraceEvent(e)) {
+      const origin = e.origin_event_seq ? String(e.origin_event_seq) : ''
+      if (origin && _visibleSeq[origin]) return
+      _rows.push({ e: e, trace: true })
+      return
+    }
+    _rows.push({ e: e })
+  })
+  _rows.forEach(function (row) {
+    const e = row.e
+    const isTrace = !!row.trace
+    const statusCol =
+      e.status === 'completed'
+        ? 'var(--g)'
+        : e.status === 'failed'
+          ? '#ef4444'
+          : e.status === 'cancelled'
+            ? 'var(--t3)'
+            : '#3b82f6'
+    const statusIcon =
+      e.status === 'completed'
+        ? '✓'
+        : e.status === 'failed'
+          ? '✕'
+          : e.status === 'cancelled'
+            ? '○'
+            : '●'
+    const isCrossScene =
+      e.event_type === 'cross_scene_handoff' || e.event_type === 'assignee_changed'
+    const crossIcon = isCrossScene ? '⇄ ' : ''
+    const crossBadge =
+      isCrossScene && e.scene_id
+        ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
+        : ''
+    const retryBadge = traceBadges(e)
+    // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）
+    const evSeq = isTrace
+      ? e.origin_event_seq || e.seq || ''
+      : e.seq || ''
+    const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
+    const typeLabel = isTrace
+      ? traceKindLabel(e.trace_kind) + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
+      : e.agent_type || e.event_type || ''
+    html += `<tr class="isk-evtr"${evAttr}>`
+    html +=
+      '<td class="isk-evt-node">' +
+      `<span class="isk-evt-tag" style="color:${statusCol}">${statusIcon} ${crossIcon}${esc(typeLabel)}</span>` +
+      crossBadge +
+      retryBadge +
+      '</td>'
+    html += `<td class="isk-evt-time">${esc(fmtEventTime(e.created_at))}</td>`
+    html += '<td class="isk-evt-desc">'
+    if (e.title) html += `<div class="isk-evt-title">${esc(e.title)}</div>`
+    if (e.summary) html += `<div class="isk-evt-sum">${esc(e.summary)}</div>`
+    html += '</td></tr>'
+  })
+  if (_rows.length === 0) {
+    html += `<tr><td class="isk-evt-none" colspan="3">${esc(t('ev_no_events'))}</td></tr>`
   }
-  html += '</div>'
+  html += '</tbody></table></div>'
   return html
+})
+// 区块保留：首帧在途/失败且没有可续显的旧帧时，Agent 节点状态与事件历史仍以卡片
+// 占位（加载/失败/空态），不让两个区块随一次请求失败整体消失。
+const detailPipelineError = computed(() => {
+  const tk = detailTarget.value
+  return (
+    !!tk &&
+    pipeline.error &&
+    pipeline.errorTaskId !== null &&
+    String(pipeline.errorTaskId) === String(tk.id)
+  )
+})
+const detailPipelineLoading = computed(() => {
+  const tk = detailTarget.value
+  return (
+    !!tk &&
+    pipeline.loading &&
+    pipeline.loadingTaskId !== null &&
+    String(pipeline.loadingTaskId) === String(tk.id)
+  )
+})
+const agentFallback = computed(() => {
+  const tk = detailTarget.value
+  if (!tk || tk.is_pr_event || agentStatusCardHtml.value) return ''
+  const frameForTask =
+    pipeline.frame && String(pipeline.frame.taskId) === String(tk.id)
+  if (
+    pipeline.loading &&
+    pipeline.loadingTaskId !== null &&
+    String(pipeline.loadingTaskId) === String(tk.id) &&
+    !frameForTask
+  ) {
+    return 'loading'
+  }
+  if (detailPipelineError.value && !frameForTask) return 'error'
+  return ''
+})
+const pipelineFallback = computed(() => {
+  const tk = detailTarget.value
+  if (!tk || tk.is_pr_event || pipelineCardHtml.value) return ''
+  if (detailPipelineError.value) return 'error'
+  if (
+    pipeline.data &&
+    pipeline.taskId !== null &&
+    String(pipeline.taskId) === String(tk.id)
+  ) {
+    return 'empty'
+  }
+  return ''
 })
 // 流水线卡片内点击：委托分发（v-html 坑，批8同款）
 function onPipelineClick(ev) {
@@ -2836,7 +2876,7 @@ function setRepoFromKey(repoKeyRaw) {
   )
 }
 function currentDetailTask() {
-  return detailView.value || (sel.value && !sel.value.is_pr_event ? sel.value : null)
+  return detailView.value
 }
 
 // ═══════════ 任务派发详情（组织需求 → 目标仓库 / 场景 / 子 Issue） ═══════════
@@ -3195,16 +3235,6 @@ function closeDetail() {
   detailView.value = null
   prQaHtml.value = ''
 }
-const backLabel = computed(() => {
-  if (G.window._taskDetailFromScene)
-    return (
-      '← ' +
-      (G.I18N && G.I18N.t('dashboard.scene_detail')
-        ? G.I18N.t('dashboard.scene_detail')
-        : '场景详情')
-    )
-  return t('back_to_board') || '返回看板'
-})
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene
   if (fromScene) {
@@ -3214,6 +3244,32 @@ function backFromDetail() {
   }
   closeDetail()
 }
+function leaveSceneDetailToLoop() {
+  G.window._taskDetailFromScene = null
+  app().nav('dash')
+}
+const detailCrumbs = computed(function () {
+  if (!detailView.value) return []
+  if (G.window._taskDetailFromScene) {
+    return [
+      { label: 'Loop', onClick: leaveSceneDetailToLoop },
+      { label: G.I18N.t('dashboard.scene_detail'), onClick: backFromDetail },
+      { label: td('detail_title') },
+    ]
+  }
+  return [
+    { label: G.I18N.t('app.crumb.requirements'), onClick: closeDetail },
+    { label: td('detail_title') },
+  ]
+})
+const prDetailCrumbs = computed(function () {
+  const dv = detailView.value || {}
+  const num = dv.issue_number || ''
+  return [
+    { label: G.I18N.t('app.crumb.requirements'), onClick: closeDetail },
+    { label: num ? 'PR #' + num : td('detail_title') },
+  ]
+})
 function loadDetailExtras(tk) {
   // 附件
   attachments.state = 'loading'
@@ -3231,11 +3287,15 @@ function loadDetailExtras(tk) {
   // Issue #4707：刷新只置 loading，不清空 pipeline.data —— 节点卡与「流水线场景」卡共用该帧，
   // 置空会让两张卡随视图/入口闪烁甚至整段消失；请求失败保留旧帧（骨架退场后照常续显）。
   pipeline.loading = true
+  pipeline.loadingTaskId = tk.id
+  pipeline.error = false
+  pipeline.errorTaskId = null
   const reqTaskId = tk.id
   API()
     .get('/issues/' + tk.id + '/pipeline')
     .then(function (data) {
       pipeline.loading = false
+      pipeline.loadingTaskId = null
       pipeline.data = data
       pipeline.taskId = reqTaskId
       if (data && (data.nodes || []).length) {
@@ -3244,11 +3304,19 @@ function loadDetailExtras(tk) {
       }
     })
     .catch(function () {
-      // 失败保留旧帧：pipeline.data / pipeline.frame 都不动
+      // 失败保留旧帧：pipeline.data / pipeline.frame 都不动；错误归属单独记录，
+      // 供当前需求详情渲染失败空态（旧帧仍在时卡片照常续显，不落到空态）。
       pipeline.loading = false
+      pipeline.loadingTaskId = null
+      pipeline.error = true
+      pipeline.errorTaskId = reqTaskId
     })
   // PR QA
   if (tk.is_pr_event) loadPrQa()
+}
+function retryDetailPipeline() {
+  const tk = detailTarget.value
+  if (tk) loadDetailExtras(tk)
 }
 // 详情目标变化时刷新异步区
 watch(detailTarget, function (tk) {
@@ -3491,12 +3559,14 @@ window._grapeConfirm = function (opts, event) {
     (message || '') +
     '</div>' +
     '<div style="display:flex;gap:6px">' +
-    '<button id="_grapeCancel" style="flex:1;padding:6px 0;border-radius:8px;border:none;background:rgba(0,0,0,.06);font-size:11px;font-weight:500;color:var(--t,#1d1d1f);cursor:pointer;font-family:inherit">' +
+    '<button id="_grapeCancel" style="flex:1;padding:6px 0;border-radius:10px;border:1px solid var(--b,#e3e3e7);background:var(--c,#fff);font-size:11px;font-weight:600;color:var(--t,#1d1d1f);cursor:pointer;font-family:inherit">' +
     (cancelText || t('cancel') || '取消') +
     '</button>' +
-    '<button id="_grapeOK" style="flex:1;padding:6px 0;border-radius:8px;border:none;background:' +
-    (danger ? 'var(--r)' : 'var(--a-text)') +
-    ';font-size:11px;font-weight:600;color: var(--on-accent);cursor:pointer;font-family:inherit">' +
+    '<button id="_grapeOK" style="flex:1;padding:6px 0;border-radius:10px;border:none;background:' +
+    (danger ? 'var(--r)' : 'var(--t,#1d1d1f)') +
+    ';font-size:11px;font-weight:600;color:' +
+    (danger ? 'var(--on-accent)' : 'var(--c,#fff)') +
+    ';cursor:pointer;font-family:inherit">' +
     (confirmText || t('confirm') || '确认') +
     '</button></div>'
   overlay.appendChild(dlg)
@@ -3564,6 +3634,8 @@ const modal = reactive({
   title: '',
   desc: '',
   sceneId: '',
+  assignee: '',
+  members: [],
   scenes: [],
   sceneWarn: null, // {reason, sceneId}（Issue #3508：由 engine-status 按需探测生成）
   sceneHealth: { loading: false, error: '' }, // Issue #3508：健康探测请求态（可重试）
@@ -3598,6 +3670,29 @@ function currentUsername() {
     return ''
   }
 }
+function loadAssignees() {
+  let orgId = ''
+  try {
+    orgId = String(G.localStorage.getItem('current_org_id') || '').trim()
+  } catch (e) {
+    orgId = ''
+  }
+  if (!orgId) return
+  API()
+    .get('/orgs/' + encodeURIComponent(orgId) + '/members')
+    .then(function (rows) {
+      modal.members = (rows || [])
+        .filter(function (m) {
+          return m && m.username
+        })
+        .map(function (m) {
+          return { value: m.username, label: m.nickname || m.username }
+        })
+    })
+    .catch(function () {
+      modal.members = []
+    })
+}
 function modalTitle() {
   if (modal.mode === 'copy') return t('copy.modal_title')
   if (modal.mode === 'pr') return '介入解决 PR#' + (modal.task ? modal.task.issue_number : '')
@@ -3624,14 +3719,6 @@ function defaultRepoName() {
   if (modal.task) return bareRepo(modal.task.repo_key)
   return ''
 }
-// Issue #460：同步标题到描述——把标题追加进描述（幂等去重，空行分隔）
-function syncTitleToDesc() {
-  const title = (modal.title || '').trim()
-  if (!title) return
-  const desc = modal.desc || ''
-  if (desc.indexOf(title) >= 0) return
-  modal.desc = desc ? desc + '\n\n' + title : title
-}
 function openCreateModal() {
   modal.open = true
   modal.mode = 'create'
@@ -3639,11 +3726,14 @@ function openCreateModal() {
   modal.title = ''
   modal.desc = ''
   modal.sceneId = ''
+  modal.assignee = ''
+  modal.members = []
   modal.error = ''
   modal.submitting = false
   modal.sceneWarn = null
   createAttachments.value = []
   loadScenes(defaultRepoName(), true)
+  loadAssignees()
 }
 function openCopyModal(tk) {
   modal.open = true
@@ -4229,6 +4319,7 @@ function submitModal() {
   if (modal.mode === 'create' || modal.mode === 'pr') {
     payload.attachments = createAttachments.value.filter((a) => !a.loading).map((a) => a.safe_name)
   }
+  if (modal.mode === 'create' && modal.assignee) payload.assignee = modal.assignee
   API()
     .post('/issues/' + encodeURIComponent(owner) + '/' + encodeURIComponent(rname), payload)
     .then(function (d) {
@@ -4247,7 +4338,7 @@ function submitCrossPipeline() {
   const tk = modal.task
   if (!tk) return
   if (!modal.sceneId) {
-    modal.error = td('cross_pipeline.err_no_scene') || '请选择目标场景'
+    modal.error = td('cross_pipeline.err_no_scene') || '请选择目标 Loop'
     return
   }
   const scene = modal.crossTargets.find((s) => s.id === modal.sceneId)
@@ -4277,9 +4368,9 @@ function doCrossPipelineSubmit(tk, targetSceneId, sceneName) {
         let skipMsg = td('cross_pipeline.skipped') || '移交已跳过'
         if (d.skipped === 'duplicate_handoff')
           skipMsg =
-            td('cross_pipeline.skipped_dup') || '该需求已在此场景有未完成事件，已拦截重复移交'
+            td('cross_pipeline.skipped_dup') || '该需求已在此 Loop 有未完成事件，已拦截重复移交'
         else if (d.skipped === 'target_scene_missing_node')
-          skipMsg = td('cross_pipeline.skipped_no_vod') || '目标场景不含 vod 节点'
+          skipMsg = td('cross_pipeline.skipped_no_vod') || '目标 Loop 不含 vod 节点'
         app().showToast(skipMsg)
       } else if (d.seq > 0) {
         app().showToast(
@@ -4351,18 +4442,17 @@ function deployLongPressEnd() {
 }
 
 // ═══════════ 数据加载（loadTasks 等价，含深链/场景跳转链路） ═══════════
-// Issue #926：分屏逐步加载——首屏 per_page=30，滚动触底按屏递增（append 按 id 去重合并）
-//   opts.append：列表滚动追加下一屏；opts.merge：轮询只拉第 1 屏做增量对账；缺省：重置回第 1 屏
-// Issue #2984d027a：重置类请求不再用 loading 闸门拦截（重复进页的第二发会被 nav 的 abort 吃掉 → 永久卡加载），
-//   改由 taskReqSeq 让最新一发胜出；只有滚动追加做并发去重。
+// 列表按页取数（page/pageSize）；看板走列游标；opts.merge 仅轮询对账当前页，不切页。
+// 重置类请求由 taskReqSeq 让最新一发胜出，避免重复进页被 abort 后永久卡加载。
 // 状态 → 服务端 issue.status 多值映射（statuses= 参数）：Issue #4234 起由 STATUS_VIEW_MAP
 // 统一派生（见上方 mapStatusL 区块），此处不再重复定义；in_progress 下发 active+processing，
 //   服务端粗筛后仍由 filtered 按 stage 精筛（保持旧口径）。
-// 重置回第 1 屏（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分屏
+// 重置回第 1 页（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分页
 function resetAndLoad() {
+  page.value = 1
+  gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  taskServerPage = 1
   return loadTasks()
 }
 function loadTasks(opts) {
@@ -4371,20 +4461,19 @@ function loadTasks(opts) {
   const repo = repoOf()
   const repoKey = repoKeyOf(repo)
   loadSortPref()
-  const append = !!(opts && opts.append)
   const merge = !!(opts && opts.merge)
   // 看板按列分屏：整体刷新一律走列游标重拉（各列各拉下一页）
-  if (!append && !merge && boardPagedView.value) {
+  if (!merge && boardPagedView.value) {
     resetBoardCursors()
     return loadBoardAll()
   }
-  if (append && tasksAppendLoading.value) return // 追加去重；重置请求一律放行
   const seq = ++taskReqSeq
-  const reqPage = merge ? 1 : append ? taskServerPage : 1
-  // 「仓库全部」视图：服务端分页 + q/statuses 过滤；「我的需求」：条数有限，保持全量拉取
-  // 「仓库全部」与「我的需求」都走服务端分页（需求量大的账号全量拉取要 4MB/3.6s
-  // —— _batch_* 富化 2935 条 + 巨型 JSON）。URL 按 viewMode 分支；分页响应处理共用。
-  const usePaging = true
+  // 分屏列表按当前页请求；无仓库上下文时退回一次取一页客户端切页
+  const reqPage = serverPagedView.value ? page.value : 1
+  const perPage = serverPagedView.value ? pageSize.value : 100
+  // 「仓库全部」视图：服务端分页 + q/statuses 过滤；「我的需求」同走服务端分页
+  // （需求量大的账号全量拉取要 4MB/3.6s —— _batch_* 富化 2935 条 + 巨型 JSON）。
+  // URL 按 viewMode 分支；分页响应处理共用。
   const repoAll = viewMode.value === 'repo_all' && !!repo
   let apiUrl
   if (repoAll) {
@@ -4403,7 +4492,7 @@ function loadTasks(opts) {
       '?sort_order=' +
       sortOrder.value +
       '&mode=time&per_page=' +
-      SERVER_PAGE +
+      perPage +
       '&page=' +
       reqPage
     if (query.value) apiUrl += '&q=' + encodeURIComponent(query.value)
@@ -4412,8 +4501,8 @@ function loadTasks(opts) {
       apiUrl += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
     if (filterScene.value) apiUrl += '&scene_id=' + encodeURIComponent(filterScene.value)
   } else {
-    // mine 分页后状态过滤必须下推服务端：本地 filtered 只作用于已加载页，
-    // 30 条里没有该状态时会显示成空列表（曾出现「只显示处理中，其余列全空」）
+    // 状态过滤必须下推服务端：本地 filtered 只作用于当前页，
+    // 否则当前页里没有该状态时显示成空列表（曾出现「只显示处理中，其余列全空」）
     const mineStatuses = [
       ...new Set(
         filterStatuses.value.reduce(function (acc, k) {
@@ -4427,7 +4516,7 @@ function loadTasks(opts) {
       '&sort_order=' +
       sortOrder.value +
       '&mode=time&per_page=' +
-      SERVER_PAGE +
+      perPage +
       '&page=' +
       reqPage +
       (query.value ? '&q=' + encodeURIComponent(query.value) : '') +
@@ -4436,9 +4525,7 @@ function loadTasks(opts) {
         ? '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
         : '')
   }
-  if (append) {
-    tasksAppendLoading.value = true
-  } else tasksLoading.value = true
+  tasksLoading.value = true
   return API()
     .get(apiUrl)
     .then(function (d) {
@@ -4450,68 +4537,56 @@ function loadTasks(opts) {
       }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
-        tasksAppendLoading.value = false
         return // stale guard
       }
       notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
-      tasksAppendLoading.value = false
       tasksLoading.value = false
       syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
-      if (append || merge) {
-        // 第 1 屏对账：未滚动时按第 1 屏清理已删除项（口径只覆盖已加载的第 1 屏）
-        if (merge && taskServerPage <= 2) {
-          const live = {}
-          items.forEach(function (t) {
-            live[t.id] = true
-          })
-          tasks.value = tasks.value.filter(function (t) {
-            return live[t.id]
-          })
-        }
-        // 按 id 去重合并：已有项原地更新字段（轮询不整表重排），新项尾部追加
-        tasks.value = scopeTasks(tasks.value, repoKey)
-        const byId = {}
+      if (merge) {
+        // 轮询对账当前页：已有项原地更新（不整表重排），当前页已删除项随之移除
+        const prevById = {}
         tasks.value.forEach(function (t) {
-          byId[t.id] = t
+          prevById[t.id] = t
         })
-        items.forEach(function (t) {
-          if (byId[t.id]) Object.assign(byId[t.id], t)
-          else tasks.value.push(t)
+        tasks.value = items.map(function (t) {
+          const prev = prevById[t.id]
+          if (prev) {
+            Object.assign(prev, t)
+            return prev
+          }
+          return t
         })
       } else {
         tasks.value = items
       }
       if (d.page !== undefined) {
         tasksTotal.value = d.total === null || d.total === undefined ? null : d.total
-        // 已滚动超过第 1 屏时，has_more 只能按已加载量对账（避免第 1 屏口径误停滚动）
-        const beyondFirst = taskServerPage > 2
-        tasksHasMore.value =
-          beyondFirst && (append || merge)
-            ? tasksTotal.value === null
-              ? !!d.has_more
-              : tasks.value.length < tasksTotal.value
-            : !!d.has_more
-        // 成功后才推进页码：失败不推进 → 重试不跳屏
-        if (!merge) taskServerPage = reqPage + 1
+        tasksHasMore.value = !!d.has_more
       } else {
-        // mine 无分页元数据（旧后端）：按已加载量兜底
+        // 旧后端无分页元数据：按当前页返回量兜底
         tasksTotal.value = d.total !== undefined ? d.total : items.length
         tasksHasMore.value = d.has_more !== undefined ? !!d.has_more : false
+      }
+      // 删除后末页可能越界：回退到仍有数据的最后一页重拉
+      if (items.length === 0 && page.value > 1) {
+        const lastPage =
+          tasksTotal.value !== null
+            ? Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
+            : Math.max(1, page.value - 1)
+        if (lastPage < page.value) {
+          page.value = lastPage
+          loadTasks()
+          return
+        }
       }
       loaded.value = true
       loadError.value = ''
       reconcileRestoredFilters()
-      // Issue #175: 刷新选中/详情指向新对象（旧引用字段已过时）
-      if (sel.value) {
-        const updated = tasks.value.find((tk) => tk.id === sel.value.id)
-        sel.value = updated || null
-      }
       if (detailView.value) {
         const updatedD = tasks.value.find((tk) => tk.id === detailView.value.id)
         if (updatedD) detailView.value = updatedD
       }
-      if (!sel.value && !detailView.value && tasks.value.length > 0) sel.value = tasks.value[0]
       // Issue #166/#341: pendingIssueNumber 深链匹配（从 window 实时读）
       const pendingIssueNumber = G.window._pendingIssueNumber
       const deeplinkIssueNumber = G.window._deeplinkIssueNumber
@@ -4546,15 +4621,9 @@ function loadTasks(opts) {
         G.window._pendingTaskDetailId = null
         if (tasksById.value[pid]) openDetailFromBoard(tasksById.value[pid])
       }
-      if (append) {
-        // 空页兜底：服务端 has_more 与空页同时出现时停止续拉，避免空转请求
-        if (items.length === 0) tasksHasMore.value = false
-        setTimeout(maybeLoadMore, 80) // 追加后哨兵可能仍在视口内 → 主动续拉补满首屏
-      }
     })
     .catch(function (e) {
       if (seq !== taskReqSeq) return // 已被更新的请求取代，静默丢弃
-      tasksAppendLoading.value = false
       tasksLoading.value = false
       // silent abort 只允许一种含义：用户确实离开了这个视图。
       // 之前这里无条件 return，于是「视图还在、但请求被 nav signal 取消」也被当成
@@ -4639,49 +4708,6 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
       openDetailFromBoard(card)
     })
     .catch(giveUp)
-}
-
-// Issue #926：列表滚动追加下一屏
-function loadMoreList() {
-  if (!serverPagedView.value) return
-  if (!tasksHasMore.value || tasksAppendLoading.value) return
-  loadTasks({ append: true })
-}
-// 哨兵可见性判定（IntersectionObserver 之外的兜底续拉；也用于首屏不满时自动补）
-function maybeLoadMore() {
-  if (!serverPagedView.value || !tasksHasMore.value || tasksAppendLoading.value) return
-  const sn = listSentinelEl.value
-  if (!sn) return
-  const sr = sn.getBoundingClientRect()
-  const el = listScrollEl.value
-  // 列表容器自身可滚动时用容器下沿判定，否则用视口下沿（老页面是整页滚动）
-  let bottom = window.innerHeight
-  if (el && el.scrollHeight > el.clientHeight + 4) {
-    bottom = el.getBoundingClientRect().bottom
-  }
-  if (sr.top <= bottom + 160) loadMoreList()
-}
-function setupListObserver() {
-  teardownListObserver()
-  if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return
-  if (!listSentinelEl.value) return
-  const el = listScrollEl.value
-  const scrollable = !!(el && el.scrollHeight > el.clientHeight + 4)
-  listObserver = new window.IntersectionObserver(
-    function (entries) {
-      entries.forEach(function (en) {
-        if (en.isIntersecting) maybeLoadMore()
-      })
-    },
-    { root: scrollable ? el : null, rootMargin: '0px 0px 300px 0px', threshold: 0 }
-  )
-  listObserver.observe(listSentinelEl.value)
-}
-function teardownListObserver() {
-  if (listObserver) {
-    listObserver.disconnect()
-    listObserver = null
-  }
 }
 
 // ═══════════ 轮询（场景识别，30s） ═══════════
@@ -4773,7 +4799,6 @@ function pollTick() {
     )
   })
   if (needRefresh) {
-    // Issue #926：分屏视图只刷新第 1 屏做增量对账，不重置已滚动加载的分屏
     if (boardPagedView.value) loadBoardAll({ merge: true })
     else if (serverPagedView.value) loadTasks({ merge: true })
     else loadTasks()
@@ -4824,14 +4849,6 @@ G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
 // 事件页跳流水线节点（老代码 _jumpToNodeEvent/_jumpToPipeline 全局契约）
 G.window._jumpToNodeEvent = jumpToNodeEvent
 G.window._jumpToPipeline = jumpToPipePage
-
-// Issue #926：进入/离开列表分屏时挂载/卸载尾部哨兵观察器
-watch(serverPagedView, function () {
-  teardownListObserver()
-  nextTick(function () {
-    setupListObserver()
-  })
-})
 
 // Issue #3734：api.js 401 清 token 后广播；看板收到即停机并给出重新登录入口
 function onSessionExpired() {
@@ -4888,7 +4905,6 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
   disarmLoadWatchdog()
   stopPoll()
-  teardownListObserver()
   if (deployLongPressTimer) clearTimeout(deployLongPressTimer)
 })
 </script>
@@ -4906,16 +4922,19 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
-/* 部署 URL */
+/* 部署 URL：标题旁的仓库级链接，编辑态在行内展开 */
 .isk-deploy {
-  margin-top: 4px;
   display: flex;
   align-items: center;
   gap: 6px;
 }
+.isk-deploy-label {
+  font-size: 12px;
+  color: var(--t3, #86868b);
+}
 .isk-deploy-input {
-  flex: 1;
-  max-width: 400px;
+  flex: none;
+  width: min(320px, 40vw);
   padding: 5px 8px;
   border: 0.5px solid var(--b, #ccc);
   border-radius: 8px;
@@ -4926,15 +4945,24 @@ onBeforeUnmount(function () {
 .isk-deploy-btn {
   padding: 4px 14px;
   font-size: 12px;
-  border-radius: 999px;
 }
-.isk-deploy-link {
-  font-size: 12px;
+.isk-deploy-link,
+.isk-deploy-empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 15px;
   text-decoration: none;
+}
+.isk-deploy-link:hover,
+.isk-deploy-empty:hover {
+  background: var(--wb-hover, #0000000d);
 }
 .isk-deploy-empty {
   cursor: pointer;
-  font-size: 12px;
   color: var(--t3, #86868b);
   opacity: 0.7;
 }
@@ -4979,14 +5007,20 @@ onBeforeUnmount(function () {
 }
 .isk-filter-btn {
   border: 1px solid var(--b);
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 4px 14px;
   font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
-  background: transparent;
+  background: var(--c);
+  color: var(--t);
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+.isk-filter-btn:hover {
+  background: var(--hover-row);
+  border-color: var(--t3);
 }
 .isk-dot {
   width: 6px;
@@ -5136,10 +5170,11 @@ onBeforeUnmount(function () {
   width: 100%;
   padding: 6px 8px;
   border: 0.5px solid var(--b, #e5e5ea);
-  border-radius: 12px;
+  border-radius: 10px;
   font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
-  background: var(--bg, #f5f5f7);
+  background: var(--c);
   color: var(--t, #1d1d1f);
   display: flex;
   align-items: center;
@@ -5209,67 +5244,245 @@ onBeforeUnmount(function () {
   flex: 1;
   min-height: 0;
 }
-.isk-list,
-.isk-detail {
-  overflow-y: auto;
+.isk-list {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   height: 100%;
+  padding: 12px 12px 0;
+  box-sizing: border-box;
 }
-.isk-detail {
-  position: relative;
-  top: 0;
+#pageContent .isk .isk-list {
+  border: none;
+  box-shadow: none;
 }
-/* 分页 */
-.isk-pager {
+.isk-list > .wb-table-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+}
+.isk-list > .isk-list-emp {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.isk-list > .tiny-pager {
+  flex: 0 0 auto;
+}
+/* ═══ 列表分页（对齐工作台原型 TinyVUE pager 样式） ═══ */
+.tiny-pager {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 10px 16px;
-  border-top: 1px solid var(--b, #e5e5ea);
-  background: var(--bg, #f5f5f7);
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
 }
-.isk-pager button {
-  padding: 3px 10px;
-  font-size: 11px;
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
-.isk-pager button.on {
-  border-color: var(--a, #0071e3);
-  color: var(--a, #0071e3);
-  font-weight: 600;
+.tiny-pager__pull-left {
+  margin-right: auto;
 }
-.isk-pager button:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
 }
-.isk-ellipsis {
-  color: var(--t3, #86868b);
-  padding: 0 2px;
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
 }
-/* Issue #460：创建弹窗「同步标题到描述」图标 */
-.isk-sync-title {
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
   cursor: pointer;
-  color: var(--a-text);
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 14px;
   line-height: 1;
-  padding: 0 2px;
-  user-select: none;
-}
-.isk-sync-title:hover {
-  opacity: 0.7;
-}
-.isk-pager-sum {
-  margin-left: 8px;
-  font-size: 10px;
-  color: var(--t3, #86868b);
-}
-/* Issue #926：列表尾部哨兵（滚动追加/收尾提示） */
-.isk-sentinel {
-  padding: 12px 8px 16px;
-  text-align: center;
-  font-size: 11px;
-  color: var(--t3, #86868b);
+  color: #595959;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 0 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
 }
 /* PR 药丸 */
 .isk-pr-pill {
@@ -5305,9 +5518,6 @@ onBeforeUnmount(function () {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   margin-bottom: 10px;
-}
-.isk :deep(.isk-mt4) {
-  margin-top: 4px;
 }
 .isk :deep(.isk-row) {
   display: flex;
@@ -5433,22 +5643,48 @@ onBeforeUnmount(function () {
 }
 .isk-actions .tsk-btn {
   padding: 4px 14px;
-  border-radius: 999px;
   font-size: 12px;
 }
-.isk-admin-btn {
-  background: var(--g-fill);
+/* 全局皮肤把 .tsk-btn-ghost 固定为白底墨字、把 .tsk-btn-primary 固定为墨色实底，
+   这里要压过它，才保得住管理员的绿灯与删除的红灯 */
+.tsk-btn.tsk-btn-primary.isk-admin-btn {
+  background: var(--g-fill) !important;
+  border-color: transparent !important;
+  color: var(--on-accent) !important;
 }
-.isk-danger {
-  color: var(--r);
+.tsk-btn.tsk-btn-primary.isk-admin-btn:hover {
+  background: var(--g-fill) !important;
+  border-color: transparent !important;
+  color: var(--on-accent) !important;
 }
-.isk-handoff {
-  color: var(--a, #0071e3);
-  border-color: rgba(0, 113, 227, 0.3);
+.tsk-btn.tsk-btn-ghost.isk-danger {
+  background: var(--c, #fff) !important;
+  border-color: var(--r) !important;
+  color: var(--r) !important;
+}
+.tsk-btn.tsk-btn-ghost.isk-danger:hover {
+  background: var(--r) !important;
+  border-color: var(--r) !important;
+  color: var(--on-accent) !important;
 }
 /* 流水线卡片内部 */
 .isk-pipeline-card {
   margin-top: 12px;
+}
+.isk-state-loading {
+  text-align: center;
+  padding: 20px;
+}
+.isk-state-card .isk-state-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.isk-state-retry {
+  height: 26px;
+  padding: 0 12px;
+  font-size: 12px;
 }
 .isk :deep(.isk-contin) {
   font-size: 11px;
@@ -5539,86 +5775,78 @@ onBeforeUnmount(function () {
   border-radius: 1px;
   margin-top: -12px;
 }
-.isk :deep(.isk-evlist) {
-  display: flex;
-  flex-direction: column;
+/* 事件历史表：节点 / 时间 / 事件 */
+.isk :deep(.isk-evtable) {
+  width: 100%;
+  border-collapse: collapse;
 }
-.isk :deep(.isk-evrow) {
-  display: flex;
-  gap: 10px;
-  padding-bottom: 10px;
-  border-radius: 8px;
-  cursor: default;
+.isk :deep(.isk-evtable th) {
+  padding: 4px 8px 6px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--t3, #86868b);
+  text-align: left;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
 }
-.isk :deep(.isk-evrow:last-child) {
-  padding-bottom: 0;
+.isk :deep(.isk-evtable td) {
+  padding: 8px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.04);
+  vertical-align: top;
 }
-.isk :deep(.isk-evrow[data-isk-jump]) {
+.isk :deep(.isk-evtr:last-child td) {
+  border-bottom: none;
+}
+.isk :deep(.isk-evtr[data-isk-jump]) {
   cursor: pointer;
 }
-.isk :deep(.isk-evrow[data-isk-jump]:hover) {
+.isk :deep(.isk-evtr[data-isk-jump]:hover) {
   background: rgba(0, 0, 0, 0.03);
 }
-.isk :deep(.isk-ev-left) {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex-shrink: 0;
+.isk :deep(.isk-evt-node) {
+  white-space: nowrap;
 }
-.isk :deep(.isk-ev-dot) {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 9px;
-  font-weight: 600;
+.isk :deep(.isk-evt-none) {
+  padding: 16px 8px;
+  text-align: center;
+  color: var(--t3, #86868b);
 }
-.isk :deep(.isk-ev-line) {
-  width: 2px;
-  flex: 1;
-  background: rgba(0, 0, 0, 0.08);
-  margin-top: 2px;
-  min-height: 16px;
-}
-.isk :deep(.isk-ev-main) {
-  flex: 1;
-  min-width: 0;
-  padding-top: 1px;
-}
-.isk :deep(.isk-ev-head) {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.isk :deep(.isk-ev-type) {
+.isk :deep(.isk-evt-tag) {
   font-size: 11px;
   font-weight: 600;
-  color: var(--t, #1d1d1f);
 }
-.isk :deep(.isk-ev-time) {
+.isk :deep(.isk-evt-time) {
   font-size: 10px;
   color: var(--t3, #86868b);
   white-space: nowrap;
 }
-.isk :deep(.isk-ev-title) {
-  font-size: 10px;
+.isk :deep(.isk-evt-title) {
+  font-size: 11px;
   color: var(--t2, #3a3a3c);
-  margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.isk :deep(.isk-ev-sum) {
-  font-size: 9px;
+.isk :deep(.isk-evt-sum) {
+  font-size: 10px;
   color: var(--t3, #86868b);
   margin-top: 2px;
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+}
+/* 列表「任务」列：编号与标题同格（编号弱化，标题为主） */
+.isk-cell-task {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.isk-task-code {
+  flex: none;
+  font-size: 11px;
+  color: var(--t3, #86868b);
+  font-variant-numeric: tabular-nums;
 }
 .isk :deep(.isk-cross-badge) {
   font-size: 9px;
@@ -5814,10 +6042,6 @@ onBeforeUnmount(function () {
   border-color: rgba(59, 130, 246, 0.3);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
 }
-.isk-bcard-sel {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
-}
 .isk-bcard.tsk-card-radar {
   overflow: hidden;
 }
@@ -6011,8 +6235,24 @@ onBeforeUnmount(function () {
 }
 .isk-dp-actions .tsk-btn {
   padding: 4px 14px;
-  border-radius: 999px;
   font-size: 12px;
+}
+.isk-dp-actions .isk-act-ic {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.isk-dp-sep {
+  align-self: center;
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--b, #e5e5ea);
 }
 /* QA 审查 */
 .isk :deep(.isk-verdict) {

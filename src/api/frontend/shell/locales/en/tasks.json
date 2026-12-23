@@ -1,4 +1,12 @@
 {
+  "workbench_columns": {
+    "task": "Task",
+    "title": "Requirement",
+    "owner": "Assignee",
+    "repo": "Repository",
+    "back": "Back to table",
+    "table": "Table"
+  },
   "page_title": "Issues Center",
   "view_mine": "My Requirements",
   "view_repo_all": "All Repo Tasks",
@@ -19,6 +27,11 @@
   "back_to_board": "Back to Board",
   "back_to_requirement": "Back to Requirement",
   "event_history": "Event History",
+  "loop_plan": "Loop Orchestration",
+  "ev_col_node": "Node",
+  "ev_col_time": "Time",
+  "ev_col_event": "Event",
+  "ev_no_events": "No events yet",
   "filter": "Filter",
   "filter_status": "Status",
   "filter_creator": "Creator",
@@ -82,12 +95,22 @@
   },
   "empty": {
     "no_tasks_title": "No requirements",
-    "no_tasks_desc": "No matching requirements under current filters.",
+    "no_tasks_desc": "No requirements in this view yet. Create one to start collaborating.",
+    "search_title": "No matching results",
+    "search_desc": "No requirements match the current filters. Try broadening them and searching again.",
     "select_task_title": "Select a requirement",
     "select_task_desc": "Select a requirement from the list to view details."
   },
   "pager": {
-    "summary": "{{total}} items · {{page}}/{{pages}} pages"
+    "nav": "Pagination",
+    "total": "Total: ",
+    "size": "Items per page",
+    "prev": "Previous page",
+    "next": "Next page",
+    "page_label": "Page {{page}}",
+    "goto": "Go to",
+    "goto_page": "Go to page",
+    "unit": "page"
   },
   "sort": {
     "order": "Time",
@@ -98,7 +121,7 @@
   },
   "create": {
     "btn_new": "+ New Requirement",
-    "modal_title": "+ New Requirement",
+    "modal_title": "New Requirement",
     "repo_label": "Repository: ",
     "repo_empty": "— (Please open a repository page first)",
     "title_label": "Title",
@@ -108,13 +131,15 @@
     "desc_hint": "Will be used as the GitCode Issue body, for VOD/Issue/Coding Agent to understand the requirement",
     "desc_placeholder": "Requirement description (required)",
     "sync_title_to_desc": "Sync title to description",
-    "scene_label": "Dev Scenario",
+    "scene_label": "Dev Loop",
     "scene_hint": "If not selected, smart recommend will auto-detect",
     "scene_none": "Not specified (auto-detected by smart recommend)",
     "scene_vod_auto": "Smart Recommend",
     "scene_not_ready_suffix": " (not ready)",
-    "scene_not_ready_hint": "The scene depends on skills not yet delivered and is not selectable; please create the task with a normal pipeline instead",
+    "scene_not_ready_hint": "The Loop depends on skills not yet delivered and is not selectable; please create the task with a normal pipeline instead",
     "assignee_hint": "Creator = current logged-in account, set automatically",
+    "assignee_label": "Assignee",
+    "assignee_auto": "Not specified (default)",
     "creator_label": "Creator: ",
     "subtask_mode_label": "Multi-Requirement Mode",
     "subtask_mode_hint": "When enabled, Issue Agent will split the requirement into multiple sub-requirements for separate execution",
@@ -156,7 +181,7 @@
   "multi_task_badge": "Multi-Requirement",
   "single_task_badge": "Single Requirement",
   "parent_task": "Parent Requirement",
-  "pipeline_scene": "Pipeline Scenario",
+  "pipeline_scene": "Pipeline Loop",
   "task_mode": "Requirement Mode",
   "agent_status": {
     "title": "Agent Node Status",
@@ -179,6 +204,10 @@
     "abort_failed": "Failed to end the takeover"
   },
   "board": {
+    "column_actions": "Options for {{status}}",
+    "apply_status_filter": "Filter by this status",
+    "remove_status_filter": "Remove this status filter",
+    "deploy_url": "Deployment URL",
     "refresh_failed_keep": "Board refresh failed, showing the last data",
     "retry": "Retry",
     "session_expired": "Session expired, please log in again",
@@ -189,7 +218,7 @@
     "batch": "Batch",
     "targets": "targets",
     "repo": "Repository",
-    "scene": "Scene",
+    "scene": "Loop",
     "issue": "Issue",
     "status": "Status",
     "empty": "Not dispatched yet",

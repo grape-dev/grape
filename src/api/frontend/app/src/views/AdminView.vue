@@ -1809,7 +1809,7 @@ if (getToken()) {
 .lbtn {
   width: 100%;
   padding: 14px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: none;
   background: var(--auth-accent, #0071e3);
   color: var(--on-accent);
@@ -2114,16 +2114,16 @@ if (getToken()) {
 .f-row input:focus {
   border-color: var(--a, #3168e0);
 }
-/* 次要操作（校验/刷新）：透明底 + 淡蓝描边 + 蓝字，hover 实心蓝。
-   原来只写在 .f-row 下，card-h 里的「刷新」按钮完全没样式（浏览器原生按钮）。 */
+/* 次要操作（校验/刷新）：白底 + 细描边 + 墨字，hover 底色略灰。 */
 .s-btn {
   padding: 4px 14px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--a, #3168e0) 42%, transparent);
-  background: transparent;
+  border-radius: 10px;
+  border: 1px solid var(--b, #e3e6ee);
+  background: var(--c, #fff);
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
-  color: var(--a, #3168e0);
+  color: var(--t, #101724);
   flex-shrink: 0;
   transition:
     background 0.18s,
@@ -2131,9 +2131,8 @@ if (getToken()) {
     border-color 0.18s;
 }
 .s-btn:hover {
-  background: var(--a, #3168e0);
-  border-color: var(--a, #3168e0);
-  color: #fff;
+  background: color-mix(in srgb, var(--t, #101724) 6%, var(--c, #fff));
+  border-color: color-mix(in srgb, var(--t, #101724) 16%, var(--b, #e3e6ee));
 }
 .f-row .st {
   font-size: 12px;
@@ -2168,56 +2167,61 @@ if (getToken()) {
 }
 .btn {
   padding: 7px 18px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: none;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
+  background: var(--t, #1d1d1f);
+  color: var(--c, #fff);
   transition:
     background 0.18s,
-    filter 0.18s;
+    color 0.18s;
+}
+.btn:hover {
+  background: color-mix(in srgb, var(--t, #1d1d1f) 82%, var(--c, #fff));
 }
 .btn-sm {
   padding: 4px 14px;
   font-size: 12px;
-  border-radius: 999px;
+  border-radius: 10px;
 }
 .btn-p {
-  background: var(--a, #3168e0);
-  color: var(--on-accent);
+  background: var(--t, #1d1d1f);
+  color: var(--c, #fff);
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 10px;
 }
 .btn-p:hover:not(:disabled) {
-  background: var(--ah, #0077ed);
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--t, #1d1d1f) 82%, var(--c, #fff));
 }
 .btn-p:disabled {
   opacity: 0.5;
   cursor: default;
 }
 .btn-o {
-  background: transparent;
-  color: var(--a, #3168e0);
-  border: 1px solid color-mix(in srgb, var(--a, #3168e0) 42%, transparent);
-  border-radius: 999px;
+  background: var(--c, #fff);
+  color: var(--t, #101724);
+  border: 1px solid var(--b, #e3e6ee);
+  border-radius: 10px;
 }
 .btn-o:hover {
-  background: var(--a, #3168e0);
-  border-color: var(--a, #3168e0);
-  color: #fff;
+  background: color-mix(in srgb, var(--t, #101724) 6%, var(--c, #fff));
+  border-color: color-mix(in srgb, var(--t, #101724) 16%, var(--b, #e3e6ee));
 }
 .btn-del-sm {
   padding: 4px 12px;
   border: 1px solid color-mix(in srgb, var(--r, #dc2828) 55%, transparent);
-  border-radius: 999px;
-  background: transparent;
+  border-radius: 10px;
+  background: var(--c, #fff);
   font-size: 12px;
+  font-weight: 600;
   color: var(--r, #dc2828);
   cursor: pointer;
 }
 .btn-del-sm:hover {
   background: var(--r, #dc2828);
+  border-color: var(--r, #dc2828);
   color: #fff;
 }
 
@@ -2400,20 +2404,20 @@ if (getToken()) {
 .pager-btn {
   padding: 4px 12px;
   border: 1px solid var(--b, #e3e6ee);
-  border-radius: 999px;
-  background: transparent;
+  border-radius: 10px;
+  background: var(--c, #fff);
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
-  color: var(--t2, #5b667b);
+  color: var(--t, #101724);
   transition:
     background 0.18s,
     color 0.18s,
     border-color 0.18s;
 }
 .pager-btn:hover {
-  background: color-mix(in srgb, var(--a, #3168e0) 10%, transparent);
-  border-color: color-mix(in srgb, var(--a, #3168e0) 42%, transparent);
-  color: var(--a, #3168e0);
+  background: color-mix(in srgb, var(--t, #101724) 6%, var(--c, #fff));
+  border-color: color-mix(in srgb, var(--t, #101724) 16%, var(--b, #e3e6ee));
 }
 .pager-btn:disabled {
   opacity: 0.4;
@@ -2489,33 +2493,32 @@ if (getToken()) {
 .mbox .m-actions button {
   flex: 1;
   padding: 9px;
-  border-radius: 999px;
-  border: none;
+  border-radius: 10px;
+  border: 1px solid transparent;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
     color 0.18s,
-    filter 0.18s;
+    border-color 0.18s;
 }
-.m-btn-o {
-  background: transparent;
-  color: var(--a, #0071e3);
-  border: 1px solid color-mix(in srgb, var(--a, #0071e3) 42%, transparent);
+/* `.mbox .m-actions button` 是组选择器，优先级高于单个类名，变体必须带同样前缀才能生效 */
+.mbox .m-actions .m-btn-o {
+  background: var(--c, #fff);
+  color: var(--t, #101724);
+  border-color: var(--b, #e3e6ee);
 }
-.m-btn-o:hover {
-  background: var(--a, #0071e3);
-  border-color: var(--a, #0071e3);
-  color: #fff;
+.mbox .m-actions .m-btn-o:hover {
+  background: color-mix(in srgb, var(--t, #101724) 6%, var(--c, #fff));
+  border-color: color-mix(in srgb, var(--t, #101724) 16%, var(--b, #e3e6ee));
 }
-.m-btn-p {
-  background: var(--a, #0071e3);
-  color: var(--on-accent);
+.mbox .m-actions .m-btn-p {
+  background: var(--t, #1d1d1f);
+  color: var(--c, #fff);
 }
-.m-btn-p:hover {
-  background: var(--ah, #0077ed);
-  filter: brightness(1.06);
+.mbox .m-actions .m-btn-p:hover {
+  background: color-mix(in srgb, var(--t, #1d1d1f) 82%, var(--c, #fff));
 }
 .admv-gcred { max-width: 640px; }
 .admv-gcred-tip { font-size: 13px; color: var(--t2, #86868b); margin: 0 0 14px; line-height: 1.6; }
@@ -2532,6 +2535,8 @@ if (getToken()) {
 .admv-gcred-tbl { width: 100%; font-size: 13px; }
 .admv-gcred-tbl td { vertical-align: middle; }
 .admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
+/* 危险次要按钮：`.btn-o` 的 hover 是中性灰，红字压在中性底上不像危险操作，hover 单独走实心红 */
+.admv-gcred-revoke:hover { background: var(--r, #dc2828); border-color: var(--r, #dc2828); color: #fff; }
 /* [机器池二期 12-05] 安装机列表在线态/启停小件 */
 .admv-ih-form { align-items: center; }
 .admv-ih-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--t2, #374151); white-space: nowrap; }

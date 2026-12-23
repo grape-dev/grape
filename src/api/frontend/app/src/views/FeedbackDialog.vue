@@ -4,22 +4,34 @@
       <div class="fb-dialog">
         <div class="fb-title">{{ tOr('title', '问题反馈') }}</div>
 
+        <div class="fb-body">
         <!-- 任务上下文卡片（feedback-task-context：失败事件触发时自动搜集） -->
         <div v-if="contextState === 'loading'" class="fb-ctx fb-ctx-loading">
-          📋 {{ tOr('context_loading', '正在获取任务上下文...') }}
+          <svg class="fb-ctx-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="8" y="3" width="8" height="4" rx="1" />
+            <path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2" />
+          </svg>
+          <span>{{ tOr('context_loading', '正在获取任务上下文...') }}</span>
         </div>
         <div v-else-if="contextState === 'error'" class="fb-ctx fb-ctx-error">
-          ⚠️
-          {{
+          <svg class="fb-ctx-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10.29 3.86 1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+            <path d="M12 9v4m0 4h.01" />
+          </svg>
+          <span>{{
             tOr(
               'context_failed',
               '任务上下文获取失败，可直接填写提交（提交时服务端会再次尝试获取）'
             )
-          }}
+          }}</span>
         </div>
         <div v-else-if="contextState === 'ok' && context" class="fb-ctx">
           <div class="fb-ctx-head">
-            📋 {{ tOr('context_title', '任务上下文（自动搜集，只读）') }}
+            <svg class="fb-ctx-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="8" y="3" width="8" height="4" rx="1" />
+              <path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2" />
+            </svg>
+            <span>{{ tOr('context_title', '任务上下文（自动搜集，只读）') }}</span>
           </div>
           <div class="fb-ctx-row">
             <span class="fb-ctx-label">仓库</span
@@ -74,7 +86,23 @@
             :class="{ active: selectedCategory === c.key }"
             @click="selectedCategory = c.key"
           >
-            <span class="fb-cat-icon">{{ c.icon }}</span>
+            <svg class="fb-cat-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <template v-if="c.key === 'bug'">
+                <path d="M8 7a4 4 0 018 0v6a4 4 0 01-8 0z" />
+                <path d="M8 10H5m3 4H6m13-4h-3m3 4h-2M9 5 7.5 3.5M15 5l1.5-1.5M9 17l-1.5 1.5M15 17l1.5 1.5" />
+              </template>
+              <template v-else-if="c.key === 'suggestion'">
+                <path d="M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5.9 1.2.9 2h5.2c0-.8.3-1.5.9-2A6 6 0 0012 3z" />
+              </template>
+              <template v-else-if="c.key === 'question'">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M9.5 9a2.5 2.5 0 015 .5c0 1.5-2.5 2-2.5 3.5M12 17h.01" />
+              </template>
+              <template v-else>
+                <path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z" />
+                <path d="M14 3v6h6M8 13h8M8 17h5" />
+              </template>
+            </svg>
             <span>{{ c.label }}</span>
           </button>
         </div>
@@ -105,9 +133,15 @@
             @change="onFileChange"
           />
           <button id="fbFileBtn" type="button" class="fb-file-btn" @click="triggerFile">
-            📎 {{ tOr('choose_file', '选择附件') }}
+            <svg class="fb-file-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M21.4 11.05 12.25 20.2a5 5 0 01-7.07-7.07l9.19-9.19a3.33 3.33 0 014.72 4.72l-9.2 9.19a1.67 1.67 0 01-2.36-2.36l8.49-8.48"
+              />
+            </svg>
+            <span>{{ tOr('choose_file', '选择附件') }}</span>
           </button>
           <span id="fbFileName" class="fb-file-name">{{ fileName }}</span>
+        </div>
         </div>
 
         <!-- 按钮 -->
@@ -518,14 +552,18 @@ defineExpose({ show, close })
 }
 .fb-file-btn {
   padding: 8px 14px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1.5px solid var(--b, rgba(0, 0, 0, 0.12));
   background: var(--c, #fff);
   font-size: 12px;
-  font-weight: 500;
-  color: var(--t2, #3a3a3c);
+  font-weight: 600;
+  color: var(--t, #1d1d1f);
   cursor: pointer;
   font-family: inherit;
+}
+.fb-file-btn:hover {
+  background: var(--hover-row, #f5f5f7);
+  border-color: var(--t3, #86868b);
 }
 .fb-file-name {
   font-size: 12px;
@@ -543,22 +581,26 @@ defineExpose({ show, close })
 .fb-cancel {
   padding: 9px 20px;
   border-radius: 10px;
-  border: none;
-  background: var(--b, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--b, rgba(0, 0, 0, 0.12));
+  background: var(--c, #fff);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--t, #1d1d1f);
   cursor: pointer;
   font-family: inherit;
+}
+.fb-cancel:hover {
+  background: var(--hover-row, #f5f5f7);
+  border-color: var(--t3, #86868b);
 }
 .fb-submit {
   padding: 9px 24px;
   border-radius: 10px;
   border: none;
-  background: var(--a);
+  background: var(--t, #1d1d1f);
   font-size: 13px;
   font-weight: 600;
-  color: var(--on-accent);
+  color: var(--c, #fff);
   cursor: pointer;
   font-family: inherit;
 }
@@ -577,5 +619,327 @@ defineExpose({ show, close })
   text-decoration: none;
   cursor: pointer;
   font-weight: 500;
+}
+
+/* 对齐工作台弹窗规范：520px / 14px 圆角 / 细分隔线 / 38px 输入 / 32px 按钮 */
+.fb-overlay {
+  inset: 0;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.28) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.fb-dialog {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.fb-title {
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+.fb-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+}
+.fb-ctx {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.fb-ctx-loading,
+.fb-ctx-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.fb-ctx-error {
+  border-color: color-mix(in srgb, #ff3b30 24%, var(--wb-line, #ececee));
+  background: color-mix(in srgb, #ff3b30 6%, var(--c, #fff));
+  color: var(--wb-ink, #1d1d1f);
+}
+.fb-ctx-ico {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.fb-ctx-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12px;
+  font-weight: 600;
+}
+.fb-ctx-head .fb-ctx-ico {
+  margin-top: 0;
+}
+.fb-ctx-row {
+  display: flex;
+  gap: 8px;
+  line-height: 1.65;
+}
+.fb-ctx-label {
+  flex: 0 0 48px;
+  color: var(--wb-subtle, #86868b);
+  font-size: 12px;
+}
+.fb-ctx-val {
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12px;
+  word-break: break-all;
+}
+.fb-ctx-summary {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--wb-line, #ececee);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.fb-ctx-sum-full {
+  white-space: pre-wrap;
+}
+.fb-ctx-toggle {
+  color: var(--wb-blue, #0071e3);
+  text-decoration: none;
+  cursor: pointer;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.fb-cats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.fb-cat-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 60px;
+  padding: 10px 6px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.fb-cat-btn:hover {
+  border-color: var(--wb-field-line, #e3e3e7);
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+}
+.fb-cat-btn.active {
+  border-color: var(--wb-ink, #1d1d1f);
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+}
+.fb-cat-icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.fb-input,
+.fb-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.fb-input {
+  height: 38px;
+  border-radius: 8px !important;
+}
+.fb-textarea {
+  min-height: 104px;
+  resize: vertical;
+}
+.fb-input::placeholder,
+.fb-textarea::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.fb-input:focus,
+.fb-textarea:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.fb-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+}
+.fb-file-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+.fb-file-btn:hover {
+  border-color: var(--wb-line, #ececee);
+  background: var(--wb-hover, #ececee);
+}
+.fb-file-ico {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.fb-file-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+}
+.fb-cancel,
+.fb-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease,
+    transform 0.05s ease;
+}
+.fb-cancel {
+  border: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+}
+.fb-cancel:hover {
+  border-color: var(--wb-line, #ececee);
+  background: var(--wb-hover, #ececee);
+}
+.fb-submit {
+  border: 1px solid var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  background: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  color: var(--wb-btn-on-fill, var(--c, #fff));
+}
+.fb-submit:hover {
+  border-color: var(--wb-btn-fill-hover, #000);
+  background: var(--wb-btn-fill-hover, #000);
+}
+.fb-cancel:not(:disabled):active,
+.fb-submit:not(:disabled):active {
+  transform: scale(0.98);
+}
+.fb-submit:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.fb-cancel:focus-visible,
+.fb-submit:focus-visible,
+.fb-file-btn:focus-visible,
+.fb-cat-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.45);
+  outline-offset: 1px;
+}
+.fb-myfeedback {
+  margin: 0;
+  padding: 0 20px 16px;
+  border-top: 0;
+  text-align: right;
+}
+.fb-myfeedback a {
+  color: var(--wb-blue, #0071e3);
+  font-size: 12px;
+  font-weight: 400;
+  text-decoration: none;
+  cursor: pointer;
+}
+.fb-myfeedback a:hover {
+  text-decoration: underline;
 }
 </style>

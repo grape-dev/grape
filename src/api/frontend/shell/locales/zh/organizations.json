@@ -8,7 +8,7 @@
   "badge_personal": "默认",
   "members": "成员",
   "create": {
-    "title": "创建组织",
+    "title": "创建空间",
     "name_label": "组织名称",
     "name_placeholder": "如：研发团队",
     "slug_label": "URL 标识（可选）",
@@ -128,15 +128,15 @@
     "analysis_stalled": "分析任务已结束但没有回写结果，请重新触发分析",
     "personal_space": "个人空间",
     "upgrade_title": "升级为完整组织",
-    "upgrade_hint": "该组织创建于组织仓库能力上线前，尚未绑定组织仓库。升级后将自动补齐组织仓库、组织场景、分支和仓库地图分析；不会删除成员、关联仓库或历史数据。",
+    "upgrade_hint": "该组织创建于组织仓库能力上线前，尚未绑定组织仓库。升级后将自动补齐组织仓库、组织 Loop、分支和仓库地图分析；不会删除成员、关联仓库或历史数据。",
     "upgrade_button": "一键升级",
     "upgrade_running": "升级中…",
-    "upgrade_started": "已开始升级，正在补齐组织仓库与场景…",
-    "upgrade_pending": "已开始升级，组织仓库/场景仍在补齐中；请稍后刷新查看结果",
+    "upgrade_started": "已开始升级，正在补齐组织仓库与 Loop…",
+    "upgrade_pending": "已开始升级，组织仓库/Loop 仍在补齐中；请稍后刷新查看结果",
     "upgrade_success": "组织已升级，正在刷新…",
     "upgrade_failed": "升级失败: {msg}",
     "upgrade_admin_hint": "仅组织 owner/admin 可执行一键升级",
-    "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与场景后再分析。",
+    "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与 Loop 后再分析。",
     "upgrade_failed_fallback": "升级失败，请稍后重试",
     "provision_failed_title": "组织仓库创建失败",
     "provision_failed_fallback": "未返回具体原因，可点击重试",
@@ -185,8 +185,12 @@
     "failed": "删除失败: {msg}"
   },
   "switch_org": {
+    "title": "切换空间",
+    "view": "查看空间",
+    "create": "＋ 创建空间",
     "success": "已切换组织",
-    "current": "✓ 当前",
+    "current": "当前",
+    "already_current": "已在当前空间",
     "no_repos": "当前组织没有已托管仓库，请先托管一个仓库"
   },
   "my_orgs": "我的组织",
@@ -206,7 +210,7 @@
     "org_repo_key": "组织仓库",
     "org_scene_id": "组织流水线",
     "open_repo": "打开仓库",
-    "open_scene": "查看场景",
+    "open_scene": "查看 Loop",
     "copy": "复制",
     "copied": "已复制",
     "copy_failed": "复制失败",
@@ -354,7 +358,7 @@
       "dispatches": "已下派 {n} 批",
       "none": "尚未下派"
     },
-    "title": "组织工作台",
+    "title": "空间详情",
     "map_summary": {
       "purpose_empty": "暂无仓库定位",
       "confidence": "分析置信度 {pct}%",
@@ -508,7 +512,7 @@
     "title": "组织流水线",
     "open": "组织流水线",
     "back_detail": "← 返回组织详情",
-    "hint": "在这里创建组织需求并下派到关联仓库，查看下发看板与聚合结果；组织场景与仓库可在上方卡片查看。"
+    "hint": "在这里创建组织需求并下派到关联仓库，查看下发看板与聚合结果；组织 Loop 与仓库可在上方卡片查看。"
   },
   "badge_legacy": "历史协作组"
 }

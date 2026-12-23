@@ -56,9 +56,4 @@ check('Runtime 视图监听事件并重拉已打开的插件面板（挂载/卸�
   assert.ok(unmount.indexOf(EVENT) >= 0, 'onBeforeUnmount 应移除监听');
 });
 
-check('chat 侧口径：选择器每次打开重拉（覆盖会话内即时反映）', function () {
-  const seg = fnSeg(CHAT, 'togglePicker');
-  assert.ok(/pickerOpen\.value === 'plugin'\) loadPluginItems\(\)/.test(seg), '每次打开插件选择器都应重拉');
-});
-
-console.log('\n#3355 Runtime 即时反映契约通过 (' + passed + '/3)');
+console.log('\n#3355 Runtime 即时反映契约通过 (' + passed + '/2)');

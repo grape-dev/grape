@@ -1,6 +1,6 @@
 <template>
   <div class="project-page">
-    <div v-if="!loaded" class="loading">{{ t('templates.loading') }}</div>
+    <TinyLoadingTip v-if="!loaded" :text="t('templates.loading')" />
     <template v-else-if="error">
       <div class="error">{{ t('templates.load_failed', { msg: error }) }}</div>
     </template>
@@ -335,6 +335,7 @@
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
 import { computed, onMounted, reactive, ref } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 const emit = defineEmits(['create'])
@@ -813,7 +814,7 @@ function forkOne() {
   const steps = [
     { pct: 15, text: tOr('templates.progress_forking', '正在 Fork 仓库...') },
     { pct: 50, text: tOr('templates.progress_hosting', '正在配置仓库托管...') },
-    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用开发场景...') },
+    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用 Loop...') },
   ]
   let step = 0
   if (forkTimer) clearInterval(forkTimer)
@@ -1292,20 +1293,6 @@ select.tv-field-input {
 .tv-help:hover {
   border-color: var(--a);
   color: var(--a);
-}
-.tv-modal-foot .bt {
-  border-radius: 980px;
-  height: 34px;
-  box-sizing: border-box;
-  padding: 0 18px;
-  line-height: 32px;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  transition:
-    transform 0.12s ease,
-    background 0.18s,
-    border-color 0.18s;
 }
 .tv-modal-foot .bt:active {
   transform: scale(0.98);

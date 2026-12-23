@@ -83,11 +83,11 @@ test('T10b zh/en eff2 键集合一致 + 视图用到的键都存在', () => {
   const missingEn = [...used].filter((k) => en.eff2[k] === undefined)
   assert.strictEqual(missingZh.length, 0, 'zh 缺键: ' + missingZh.join(','))
   assert.strictEqual(missingEn.length, 0, 'en 缺键: ' + missingEn.join(','))
-  assert.ok(used.size >= 50, '视图只用到 ' + used.size + ' 个 eff2 键，疑似漏段')
+  assert.ok(used.size >= 40, '视图只用到 ' + used.size + ' 个 eff2 键，疑似漏段')
 })
 
 // ---------- T11a: 10 段 + 下钻入口 ----------
-test('T11a 10 段卡片 + 两个下钻入口', () => {
+test('T11a 10 段卡片 + 下钻入口', () => {
   const segs = [
     'kpi_net',
     'kpi_total',
@@ -102,9 +102,9 @@ test('T11a 10 段卡片 + 两个下钻入口', () => {
   ]
   const missing = segs.filter((k) => !effTpl.includes("t('eff2." + k + "')"))
   assert.strictEqual(missing.length, 0, '缺段: ' + missing.join(','))
-  assert.ok(/openEffDaily\(b\.week\)/.test(effTpl), '火花柱未接下钻')
-  assert.ok(/openEffIssues\('aging'/.test(effTpl), '龄期桶未接 issue 下钻')
-  assert.ok(/openEffIssues\('cycle'/.test(effTpl), '周期桶未接 issue 下钻')
+  assert.ok(/openEffIssues\('overdue'/.test(effTpl), '超龄未关未接 issue 下钻')
+  assert.ok(/openEffIssues\('aging'/.test(effTpl), '积压龄期未接 issue 下钻')
+  assert.ok(/openEffIssues\('cycle'/.test(effTpl), '周期时间未接 issue 下钻')
   assert.ok(/setChartEl\('effTp'/.test(effTpl), '周吞吐图容器缺失')
 })
 

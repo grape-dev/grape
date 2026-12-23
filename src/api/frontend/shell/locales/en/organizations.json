@@ -128,10 +128,10 @@
     "analysis_stalled": "The analysis task finished without writing results back; trigger the analysis again",
     "personal_space": "Personal space",
     "upgrade_title": "Upgrade to a full organization",
-    "upgrade_hint": "This organization was created before organization repositories existed. Upgrading provisions an organization repository, scene, branches, and repository-map analysis without deleting members, linked repositories, or history.",
+    "upgrade_hint": "This organization was created before organization repositories existed. Upgrading provisions an organization repository, Loop, branches, and repository-map analysis without deleting members, linked repositories, or history.",
     "upgrade_button": "One-click upgrade",
     "upgrade_running": "Upgrading…",
-    "upgrade_started": "Upgrade started; provisioning the organization repository and scene…",
+    "upgrade_started": "Upgrade started; provisioning the organization repository and Loop…",
     "upgrade_pending": "Upgrade started; provisioning is still in progress. Refresh later to check the result.",
     "upgrade_success": "Organization upgraded; refreshing…",
     "upgrade_failed": "Upgrade failed: {msg}",
@@ -185,8 +185,12 @@
     "failed": "Delete failed: {msg}"
   },
   "switch_org": {
+    "title": "Switch space",
+    "view": "View space",
+    "create": "+ Create space",
     "success": "Organization switched",
-    "current": "✓ Current",
+    "current": "Current",
+    "already_current": "Already in this space",
     "no_repos": "No hosted repositories in this organization. Please host a repository first."
   },
   "my_orgs": "My Organizations",
@@ -206,7 +210,7 @@
     "org_repo_key": "Organization Repository",
     "org_scene_id": "Organization Pipeline",
     "open_repo": "Open Repository",
-    "open_scene": "Open Scene",
+    "open_scene": "Open Loop",
     "copy": "Copy",
     "copied": "Copied",
     "copy_failed": "Copy failed",
@@ -354,7 +358,7 @@
       "dispatches": "{n} dispatch(es)",
       "none": "Not dispatched"
     },
-    "title": "Organization workbench",
+    "title": "Space details",
     "map_summary": {
       "purpose_empty": "No repository positioning yet",
       "confidence": "Analysis confidence {pct}%",
@@ -508,7 +512,7 @@
     "title": "Organization Pipeline",
     "open": "Organization Pipeline",
     "back_detail": "← Back to organization",
-    "hint": "Create organization requirements and dispatch them to linked repositories; review dispatch status and aggregation here. The org scene and repository are shown in the cards above."
+    "hint": "Create organization requirements and dispatch them to linked repositories; review dispatch status and aggregation here. The org Loop and repository are shown in the cards above."
   },
   "badge_legacy": "Legacy group"
 }

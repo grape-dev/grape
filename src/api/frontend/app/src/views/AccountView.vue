@@ -1,23 +1,56 @@
 <template>
   <div class="ac">
-    <div class="cd">
-      <div class="cd-h">
-        <h2>{{ t('center_title') }}</h2>
-        <button class="bt bt-o ac__back" @click="G.app._accountGoBack()">
-          {{ t('back_to_workspace_btn') }}
-        </button>
+    <div class="ac__head">
+      <div>
+        <h1>{{ t('center_title') }}</h1>
+        <p>{{ t('center_desc') }}</p>
       </div>
-      <div class="stabs">
+    </div>
+    <div class="ac__layout">
+      <nav class="stabs ac__nav">
         <a
           v-for="tb in tabs"
           :key="tb.id"
           :class="{ ac: tab === tb.id }"
           @click="switchTab(tb.id)"
-          >{{ tb.label }}</a
         >
-      </div>
-      <div id="accountTabContent">
-        <div v-if="tabLoading" class="loading">{{ t('loading') }}</div>
+          <svg class="ac__nav-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <template v-if="tb.id === 'profile'">
+              <circle cx="12" cy="8" r="4" />
+              <path d="M4 21c0-4.2 3.6-6.5 8-6.5s8 2.3 8 6.5" />
+            </template>
+            <template v-else-if="tb.id === 'security'">
+              <rect x="4" y="10" width="16" height="10" rx="2" />
+              <path d="M8 10V7a4 4 0 018 0v3" />
+            </template>
+            <template v-else-if="tb.id === 'credentials'">
+              <circle cx="7.5" cy="15.5" r="4.5" />
+              <path d="M10.8 12.2 20 3M15.5 7.5l3 3L22 7l-3-3" />
+            </template>
+            <template v-else-if="tb.id === 'llm'">
+              <rect x="6" y="6" width="12" height="12" rx="2" />
+              <path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" />
+            </template>
+            <template v-else-if="tb.id === 'appearance'">
+              <path
+                d="M12 22a10 10 0 1 1 10-10c0 2.5-2 4-4 4h-1.5a2 2 0 0 0-1.2 3.6c.4.3.7.8.7 1.4a2 2 0 0 1-2 2z"
+              />
+              <circle cx="7.5" cy="10.5" r="1" />
+              <circle cx="12" cy="7.5" r="1" />
+              <circle cx="16.5" cy="10.5" r="1" />
+            </template>
+            <template v-else-if="tb.id === 'im'">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </template>
+            <template v-else>
+              <path d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 7l-3 10" />
+            </template>
+          </svg>
+          <span>{{ tb.label }}</span>
+        </a>
+      </nav>
+      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
+        <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
         <!-- ═══ profile ═══ -->
@@ -255,7 +288,15 @@
                   :title="hwAkRevealed ? t('hide_plaintext') : t('reveal_plaintext')"
                   @click="onRevealClick('ak')"
                 >
-                  {{ hwAkRevealed ? '🙈' : '👁' }}
+                  <svg v-if="hwAkRevealed" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A10.4 10.4 0 0112 5c5 0 9.3 3.1 11 7-1 2.3-2.8 4.3-5 5.6M6.3 6.3A11.9 11.9 0 001 12c1.7 3.9 6 7 11 7 1 0 2-.1 2.9-.4"
+                    />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M1 12c1.7-3.9 6-7 11-7s9.3 3.1 11 7c-1.7 3.9-6 7-11 7S2.7 15.9 1 12z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -276,7 +317,15 @@
                   :title="hwSkRevealed ? t('hide_plaintext') : t('reveal_plaintext')"
                   @click="onRevealClick('sk')"
                 >
-                  {{ hwSkRevealed ? '🙈' : '👁' }}
+                  <svg v-if="hwSkRevealed" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A10.4 10.4 0 0112 5c5 0 9.3 3.1 11 7-1 2.3-2.8 4.3-5 5.6M6.3 6.3A11.9 11.9 0 001 12c1.7 3.9 6 7 11 7 1 0 2-.1 2.9-.4"
+                    />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M1 12c1.7-3.9 6-7 11-7s9.3 3.1 11 7c-1.7 3.9-6 7-11 7S2.7 15.9 1 12z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -432,6 +481,10 @@
           </div>
         </template>
 
+<!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
+        <template v-else-if="tab === 'im'">
+          <ImChannel />
+        </template>
         <template v-else-if="tab === 'permissions'">
           <div class="cd">
             <div class="cd-h">
@@ -543,7 +596,7 @@
           <div
             v-if="revealModal.autoFilled"
             class="tx t2"
-            style="margin: -4px 0 10px 120px; font-size: 11px"
+            style="margin: -8px 0 12px; font-size: 12px"
           >
             <span>{{ t('autofill_password_hint') }}</span>
             <a
@@ -581,6 +634,8 @@ import BindDialog from '../components/BindDialog.vue'
 import PatDialog from '../components/PatDialog.vue'
 import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
+import ImChannel from './ImChannel.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
@@ -592,6 +647,7 @@ function t(key, params) {
 }
 const DEFAULTS = {
   center_title: '个人中心',
+  center_desc: 'Manage your profile, credentials and preferences',
   back_to_workspace_btn: '返回工作台',
   loading: '加载中...',
   nav_profile: '个人资料',
@@ -600,6 +656,7 @@ const DEFAULTS = {
   llm_tab: 'LLM 凭据',
   appearance_tab: '外观',
   apikeys_tab: 'API Keys',
+im_tab: 'IM设置',
   validity_label: '有效期',
   validity_today: '当天',
   validity_30: '30 天',
@@ -747,6 +804,7 @@ const tabs = [
   { id: 'llm', label: t('llm_tab') },
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
+{ id: 'im', label: t('im_tab') },
   { id: 'permissions', label: t('permissions_tab') },
 ]
 const tab = ref('profile')
@@ -2359,6 +2417,9 @@ function loadTab() {
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
+} else if (tab.value === 'im') {
+    // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
+    tabLoading.value = false
   } else if (tab.value === 'permissions') {
     loadMyPermissions()
   }
@@ -2455,11 +2516,7 @@ onMounted(function () {
 .ac {
   min-height: 100%;
 }
-.ac__back {
-  margin-left: auto;
-  font-size: 12px;
-  padding: 4px 12px;
-}
+
 .ac__mb {
   margin-bottom: 12px;
 }
@@ -2928,32 +2985,39 @@ onMounted(function () {
   position: fixed;
   inset: 0;
   z-index: 1001;
-  background: rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(6px);
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.28);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .ac__modal {
-  width: 440px;
-  max-width: 92vw;
-  background: var(--c);
-  border-radius: 16px;
-  padding: 26px;
-  max-height: 90vh;
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
   overflow-y: auto;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  padding: 18px 20px;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  font-size: 13px;
+  line-height: 1.55;
 }
 .ac__modal h3 {
+  margin: 0 0 14px;
   font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 12px;
+  font-weight: 700;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
 }
 .ac__modal-btns {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   justify-content: flex-end;
-  margin-top: 16px;
+  margin-top: 14px;
 }
 .ac__keywarn {
   color: var(--r);

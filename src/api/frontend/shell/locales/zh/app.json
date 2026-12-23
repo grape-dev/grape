@@ -1,5 +1,10 @@
 {
   "current_project": "当前项目",
+  "crumb": {
+    "requirements": "需求",
+    "knowledge": "知识",
+    "market": "市场"
+  },
   "nav": {
     "dashboard": "仪表盘",
     "pipeline": "流水线",
@@ -25,9 +30,9 @@
     "skill_detail": "技能详情",
     "sub_skill_detail": "子技能详情",
     "gitcode_repo": "仓库设置",
-    "scene_center": "项目场景",
+    "scene_center": "Loop",
     "scene_skill_market": "市场",
-    "scene_market": "场景市场",
+    "scene_market": "Loop 市场",
     "skill_market": "技能市场",
     "organizations": "组织管理",
     "autopilot": "自动化",
@@ -397,7 +402,24 @@
     "pin": "置顶",
     "unpin": "取消置顶",
     "pin_limit": "置顶已达上限（{limit} 个）",
-    "pin_failed": "置顶操作失败"
+    "pin_failed": "置顶操作失败",
+    "new_project": "新建项目",
+    "project_settings": "项目设置",
+    "open_on_platform": "在平台打开"
+  },
+  "workbench_menu": {
+    "title": "自定义菜单",
+    "close": "关闭",
+    "discover": "发现",
+    "primary": "一级菜单",
+    "move_up": "上移",
+    "move_down": "下移",
+    "hint": "拖动手柄可调整顺序或在「一级菜单 / 发现」间移动",
+    "save": "保存",
+    "storage_unavailable": "无法保存到浏览器，请检查存储权限。",
+    "reset": "恢复默认",
+    "cancel": "取消",
+    "team_space_settings": "团队空间设置"
   },
   "toast": {
     "theme_switched_default": "已切换到默认风格",
@@ -511,6 +533,7 @@
   "account": {
     "hide_plaintext": "隐藏明文",
     "llm_tab": "LLM 凭据",
+    "im_tab": "IM设置",
     "account_security": "账号安全",
     "basic_info": "基本信息",
     "username": "用户名",
@@ -549,6 +572,7 @@
     "enter_key_name": "请输入 API Key 名称（如 CI Pipeline）：",
     "copied": "已复制",
     "center_title": "用户设置",
+    "center_desc": "管理个人资料、凭据与偏好设置",
     "back_to_workspace": "返回首页",
     "not_bound": "未绑定",
     "nav_profile": "个人资料",

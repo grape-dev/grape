@@ -3483,10 +3483,11 @@ def _get_issue_parent(repo_key: str, issue_number: int):
     return parent_num
 
 def _get_issue_title(repo_key: str, issue_number: int) -> str:
-    """从 events 表取该 issue 最新事件的标题（零 API 调用）。
-    
+    """取该 issue 的真实标题（零 API 调用）。
+
+    依次来自 events 表最新事件、issue_opened 事件 payload、本地 issue 表。
     跳过 title 为事件类型名（如 issue_opened/issue_updated）或 A2A 占位标题的行，
-    这些不是 Issue 真实标题。回退到 issue_opened 事件的 payload 中提取标题。
+    这些不是 Issue 真实标题。本地建档但没有 events 行的需求由 issue 表兜底。
     """
     _EVENT_TYPE_NAMES = {
         "issue_opened", "issue_updated", "issue_comment", "issue_labeled",
@@ -3522,6 +3523,16 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
                     _pt = _iss.get("title", "") or ""
                 if _pt and not _is_placeholder(_pt):
                     return _pt
+            # 本地需求表兜底：Grape 内创建的需求可能没有 events 行，
+            # issue.title 与需求详情页同源，「去对话」头部据此显示需求名称。
+            c.execute(
+                "SELECT title FROM issue WHERE repo_key=? AND issue_number=? "
+                "AND COALESCE(title,'')!='' ORDER BY id ASC LIMIT 1",
+                (repo_key, issue_number)
+            )
+            irow = c.fetchone()
+            if irow and not _is_placeholder(irow[0] or ""):
+                return (irow[0] or "").strip()
             return ""
         except Exception:
             return ""

@@ -1,5 +1,10 @@
 {
   "current_project": "Current Project",
+  "crumb": {
+    "requirements": "Requirements",
+    "knowledge": "Knowledge",
+    "market": "Market"
+  },
   "nav": {
     "dashboard": "Dashboard",
     "pipeline": "Pipeline",
@@ -25,9 +30,9 @@
     "skill_detail": "Skill Detail",
     "sub_skill_detail": "Sub Skill Detail",
     "gitcode_repo": "Repository Settings",
-    "scene_center": "Project Scenes",
+    "scene_center": "Loops",
     "scene_skill_market": "Market",
-    "scene_market": "Scene Market",
+    "scene_market": "Loop Market",
     "skill_market": "Skill Market",
     "organizations": "Organizations",
     "autopilot": "Automation",
@@ -397,7 +402,24 @@
     "pin": "Pin to top",
     "unpin": "Unpin",
     "pin_limit": "Pinned limit reached ({limit})",
-    "pin_failed": "Pin operation failed"
+    "pin_failed": "Pin operation failed",
+    "new_project": "New project",
+    "project_settings": "Project settings",
+    "open_on_platform": "Open on platform"
+  },
+  "workbench_menu": {
+    "title": "Customize menu",
+    "close": "Close",
+    "discover": "Discover",
+    "primary": "Primary menu",
+    "move_up": "Move up",
+    "move_down": "Move down",
+    "hint": "Drag handles to reorder or move between Primary menu / Discover",
+    "save": "Save",
+    "storage_unavailable": "Browser storage is unavailable.",
+    "reset": "Reset",
+    "cancel": "Cancel",
+    "team_space_settings": "Team space settings"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",
@@ -511,6 +533,7 @@
   "account": {
     "hide_plaintext": "Hide plaintext",
     "llm_tab": "LLM Credentials",
+    "im_tab": "IM Settings",
     "account_security": "Account",
     "basic_info": "Basic Info",
     "username": "Username",
@@ -549,6 +572,7 @@
     "enter_key_name": "Enter API Key name (e.g. CI Pipeline):",
     "copied": "Copied",
     "center_title": "User Settings",
+    "center_desc": "Manage your profile, credentials and preferences",
     "back_to_workspace": "Back to Home",
     "not_bound": "Not bound",
     "nav_profile": "Profile",

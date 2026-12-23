@@ -1,27 +1,26 @@
 <template>
   <!-- 单一根元素：fragment 根 + 根级 Teleport(AGModal) 组合会让 Vue unmount 遍历 anchor 撞 null -->
-  <div class="sm">
+  <div :class="['sm', { 'sm--detail': !!detailId }]">
     <!-- ═══ 市场主页 ═══ -->
     <template v-if="!detailId">
       <!-- 一级 Tab：场景 / 技能 -->
       <div class="sm__top">
         <div class="seg-bar sm__seg">
-          <a class="ac">🏪 {{ tt('scenes_tab') }}</a>
-          <a @click="G.app.nav('skills')">⚙ {{ tt('skills_tab') }}</a>
-          <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
-        </div>
-        <div class="sm__intro">
-          <div class="sm__intro-line">
-            <b class="sm__intro-b">{{ tt('scenes_tab') }}</b>
-            {{ tt('market_intro_scene') }}
-          </div>
+          <a class="ac">{{ tt('scenes_tab') }}</a>
+          <a @click="G.app.nav('skills')">{{ tt('skills_tab') }}</a>
+          <a v-if="showPlugins" @click="G.app.nav('plugins')">{{ tt('plugins_tab') }}</a>
         </div>
       </div>
       <div class="sm__body">
         <!-- 精选场景 -->
-        <div v-if="featured.length" class="apple-card">
-          <div class="cd-h">
-            <h2>🌟 {{ tt('featured_scenes') }}</h2>
+        <section v-if="featured.length" class="wb-market-section">
+          <div class="sec-title">
+            {{ tt('featured_scenes') }}
+            <span class="actions">
+              <button v-show="false" type="button" class="btn btn-sm" @click="shuffleFeatured">
+                {{ tt('shuffle_featured') }}
+              </button>
+            </span>
           </div>
           <div class="feat-row">
             <SceneCard
@@ -31,13 +30,12 @@
               @open="onCardOpen(s)"
               @apply="onApply(s)"
               @experience="onExperience(s)"
-              @like="onLike(s)"
             />
           </div>
-        </div>
+        </section>
 
         <!-- 全部场景 -->
-        <div class="apple-card">
+        <section class="wb-market-section">
           <div class="cd-h apple-search sm__search">
             <h2>
               {{ tt('all_scenes') }}
@@ -62,37 +60,54 @@
           </div>
           <div class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l1') }}</span>
-            <a
+            <button
+              type="button"
               :class="['sm__pill', { ac: !activeL1 }]"
               @click="setL1(0)"
-              >{{ tt('all_categories') }}</a
             >
-            <a
+              {{ tt('all_categories') }}
+            </button>
+            <button
               v-for="c in catTree"
               :key="'l1-' + c.id"
+              type="button"
               :class="['sm__pill', { ac: String(activeL1) === String(c.id) }]"
               @click="setL1(c.id)"
-              >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
             >
+              {{ c.name }}
+            </button>
           </div>
           <div v-if="activeL1 && l2Options.length" class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l2') }}</span>
-            <a
+            <button
+              type="button"
               :class="['sm__pill', { ac: !activeL2 }]"
               @click="setL2(0)"
-              >{{ tt('all_categories') }}</a
             >
-            <a
+              {{ tt('all_categories') }}
+            </button>
+            <button
               v-for="c in l2Options"
               :key="'l2-' + c.id"
+              type="button"
               :class="['sm__pill', { ac: String(activeL2) === String(c.id) }]"
               @click="setL2(c.id)"
-              >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
             >
+              {{ c.name }}
+            </button>
           </div>
           <div class="sm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-            <div v-else-if="!scenes.length" class="ts t3 sm__empty">{{ tt('no_scenes') }}</div>
+            <TinyLoadingTip v-if="listLoading" :text="tc('loading')" />
+            <EmptyState
+              v-else-if="!scenes.length"
+              :kind="marketFilterActive ? 'search' : 'empty'"
+              :title="marketFilterActive ? tt('empty.search_title') : tt('no_scenes')"
+              :desc="marketFilterActive ? tt('empty.search_desc') : tt('no_scenes_desc')"
+            >
+              <button v-if="marketFilterActive" class="bt bt-o" @click="clearMarketFilters">
+                {{ tt('empty.clear_filters') }}
+              </button>
+            </EmptyState>
             <div v-else class="rgrid">
               <SceneCard
                 v-for="s in scenes"
@@ -101,7 +116,6 @@
                 @open="onCardOpen(s)"
                 @apply="onApply(s)"
                 @experience="onExperience(s)"
-                @like="onLike(s)"
               />
             </div>
             <!-- 分页器 -->
@@ -126,7 +140,7 @@
               </select>
             </div>
           </div>
-        </div>
+        </section>
         <div class="sm__cta">
           <span class="sm__cta-ic">✦</span>
           <div class="sm__cta-body">
@@ -140,23 +154,17 @@
 
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
-      <div v-if="detailLoading" class="loading">{{ tc('loading') }}</div>
+      <AGBreadcrumb :items="detailCrumbs" />
+      <TinyLoadingTip v-if="detailLoading" :text="tc('loading')" />
       <div v-else-if="detailError" class="error sm__derror">
         <div class="sm__derror-msg">{{ detailErrorText }}</div>
         <div class="sm__derror-actions">
-          <AGButton size="sm" variant="plain" @click="backToMarket"
-            >← {{ tt('back_to_scene_market') }}</AGButton
-          >
           <AGButton size="sm" variant="primary" @click="retryDetail">{{
             tt('retry')
           }}</AGButton>
         </div>
       </div>
       <template v-else-if="detail">
-        <AGButton class="sm__back" size="sm" variant="plain" @click="backToMarket"
-          >← {{ tt('back_to_scene_market') }}</AGButton
-        >
-
         <!-- 头部卡片 -->
         <div class="sm__dhead">
           <div class="sm__dhead-top">
@@ -202,16 +210,9 @@
               <span class="sm__drepos">{{ detail.repo_count || 0 }} {{ tt('repos_in_use') }}</span>
             </template>
             <div class="sm__dactions">
-              <AGButton variant="plain" size="sm" @click="onApply(detail)">{{
+              <AGButton class="sm__apply-btn" variant="plain" size="sm" @click="onApply(detail)">{{
                 tt('apply_scene')
               }}</AGButton>
-              <AGButton
-                v-if="detail.recommended_template"
-                variant="plain"
-                size="sm"
-                @click="onExperience(detail)"
-                >{{ tt('experience') }}</AGButton
-              >
             </div>
           </div>
         </div>
@@ -368,7 +369,7 @@
             <AGButton size="sm" @click="openShare">＋ {{ tt('share_my_practice') }}</AGButton>
           </div>
           <div class="sm__flow-wrap">
-            <div v-if="practiceLoading" class="loading">{{ tc('loading') }}</div>
+            <TinyLoadingTip v-if="practiceLoading" :text="tc('loading')" />
             <div v-else-if="!practices.length" class="sm__prac-empty">
               {{ tt('practice_empty') }}
             </div>
@@ -395,7 +396,7 @@
 
     <!-- ═══ 应用场景弹窗（高级选项） ═══ -->
     <AGModal :open="applyCtx.open" :title="tt('apply_scene')" @close="applyCtx.open = false">
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <!-- 场景名称（weekly-09：每次应用可编辑，预填模板名） -->
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('apply_scene_name_label') }}</label>
@@ -420,9 +421,12 @@
           <label class="sm__lbl">{{ td2('dashboard.work_branch') }}</label>
           <div class="sm__row">
             <AGSelect v-model="applyCtx.workBranch" :options="branchOpts" class="sm__f1" />
-            <AGButton size="sm" @click="applyCtx.showNewBranch = !applyCtx.showNewBranch">{{
-              td2('dashboard.create_branch')
-            }}</AGButton>
+            <AGButton
+              size="sm"
+              variant="plain"
+              @click="applyCtx.showNewBranch = !applyCtx.showNewBranch"
+              >{{ td2('dashboard.create_branch') }}</AGButton
+            >
           </div>
           <div v-if="applyCtx.showNewBranch" class="sm__newbranch">
             <input
@@ -499,7 +503,7 @@
       :title="tt('scene_name_conflict_title')"
       @close="conflict.open = false"
     >
-      <div class="sm__conf">
+      <div class="sm__conf sm__modal">
         <span class="sm__warn-ic">⚠️</span>
         <div>
           <div class="sm__conf-desc">{{ conflict.message || tt('scene_name_conflict_desc') }}</div>
@@ -521,7 +525,7 @@
       "
       @close="expConfirm.open = false"
     >
-      <div class="sm__conf">
+      <div class="sm__conf sm__modal">
         <span class="sm__warn-ic">⚠️</span>
         <div class="sm__conf-desc">
           {{
@@ -545,7 +549,7 @@
 
     <!-- ═══ 体验进度弹窗 ═══ -->
     <AGModal :open="expModal.open" :title="tt('experience')" @close="cancelExperience">
-      <div class="sm__exp">
+      <div class="sm__exp sm__modal">
         <div class="sm__exp-txt">{{ expModal.text }}</div>
         <div class="sm__exp-bar">
           <div class="sm__exp-fill" :style="{ width: expModal.pct + '%' }"></div>
@@ -565,7 +569,7 @@
       :title="tt('share_my_practice')"
       @close="shareCtx.open = false"
     >
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('share_title') }} *</label>
           <input v-model="shareCtx.title" class="sm__scenename" maxlength="60" />
@@ -599,7 +603,7 @@
       :title="tt('wish_cta_title')"
       @close="wishCtx.open = false"
     >
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('wish_scene_name') }} *</label>
           <input v-model="wishCtx.scene_name" class="sm__scenename" maxlength="60" />
@@ -641,9 +645,12 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
@@ -662,28 +669,32 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  scenes_tab: 'Loop',
   anonymous: '用户',
-  scenes_tab: '场景',
   plugins_tab: '插件',
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
-  featured_scenes: '精选场景',
-  all_scenes: '全部场景',
-  search_placeholder: '搜索场景名称或描述',
+  scene_scope_official: 'Loop 市场',
+  scene_scope_repo: '仓库 Loop',
+  featured_scenes: '精选 Loop',
+  shuffle_featured: '换一换',
+  featured_all_shown: '精选 Loop 已全部展示',
+  all_scenes: '全部 Loop',
+  search_placeholder: '搜索 Loop 名称或描述',
   query: '查询',
   sort_latest: '最新',
   sort_hot: '最热',
-  no_scenes: '暂无场景',
+  no_scenes: '暂无 Loop',
   items_count_suffix: '条',
   per_page_suffix: '/页',
   all_categories: '全部',
   apply_scene: '应用',
   experience: '体验',
-  back_to_scene_market: '返回场景市场',
+  back_to_scene_market: '返回 Loop 市场',
   retry: '重试',
-  error_param_missing: '场景参数缺失，已返回场景列表',
-  error_scene_not_found: '场景不存在',
+  error_param_missing: 'Loop 参数缺失，已返回 Loop 列表',
+  error_scene_not_found: 'Loop 不存在',
   execution_flow: '执行流程',
   slot_scope: '适用范围',
   slot_steps: '使用方法',
@@ -707,20 +718,20 @@ const keyDefaults = {
   load_more: '加载更多',
   login_required: '请先登录后再发表评论',
   featured_tag: '精选',
-  repos_in_use: '仓库在用',
+  repos_in_use: '个仓库在用',
   apply_confirm_title: '确认覆盖应用',
-  apply_confirm_desc: '当前仓库已应用过此场景',
-  apply_confirm_warning: '再次应用将覆盖更新已有的场景配置。',
+  apply_confirm_desc: '当前仓库已应用过此 Loop',
+  apply_confirm_warning: '再次应用将覆盖更新已有的 Loop 配置。',
   apply_confirm_btn: '确认覆盖',
-  scene_name_conflict_title: '场景名称冲突',
-  scene_name_conflict_desc: '仓库中已存在同名场景，请先修改已有场景名称',
-  goto_repo_scenes: '去修改场景',
-  exp_confirm_overwrite_title: '确认覆盖场景配置',
+  scene_name_conflict_title: 'Loop 名称冲突',
+  scene_name_conflict_desc: '仓库中已存在同名 Loop，请先修改已有 Loop 名称',
+  goto_repo_scenes: '去修改 Loop',
+  exp_confirm_overwrite_title: '确认覆盖 Loop 配置',
   exp_confirm_overwrite_desc: '项目',
-  exp_confirm_overwrite_warning: '已存在且已应用过此场景，再次体验将覆盖已有的场景配置。',
+  exp_confirm_overwrite_warning: '已存在且已应用过此 Loop，再次体验将覆盖已有的 Loop 配置。',
   exp_confirm_exists_title: '项目已存在',
   exp_confirm_exists_desc: '项目',
-  exp_confirm_exists_warning: '已存在，体验将在此项目上应用场景配置。',
+  exp_confirm_exists_warning: '已存在，体验将在此项目上应用 Loop 配置。',
   exp_confirm_btn: '继续体验',
 }
 // 详情页局部文案（老代码是硬编码中文，保持一致）
@@ -731,7 +742,7 @@ const D = {
   broadcast: '广播',
   secret: '密钥',
   default: '默认',
-  hw_hint: '华为云场景需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
+  hw_hint: '华为云 Loop 需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
   hw_goto_settings: '前往设置',
   value_ph: 'value',
 }
@@ -821,7 +832,17 @@ const l2Options = computed(function () {
   const hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
   return (hit && hit.children) || []
 })
-const featured = ref([])
+const FEAT_WINDOW = 4
+const FEAT_STEP = 2
+const featuredAll = ref([])
+const featOffset = ref(0)
+const featured = computed(function () {
+  const src = featuredAll.value
+  if (src.length <= FEAT_WINDOW) return src
+  const out = []
+  for (let i = 0; i < FEAT_WINDOW; i++) out.push(src[(featOffset.value + i) % src.length])
+  return out
+})
 const scenes = ref([])
 const total = ref(0)
 const qDraft = ref('')
@@ -864,13 +885,22 @@ function stale() {
 }
 
 function loadFeatured() {
-  G.API.get('/scenes/market?sort=latest&limit=4&featured_only=1&scope=official')
+  // limit>0 才会应用管理台的精排顺序，并一次取回全部精选供前端轮换窗口
+  G.API.get('/scenes/market?sort=latest&featured_only=1&scope=official&limit=50')
     .then(function (d) {
-      if (!stale()) featured.value = d.scenes || []
+      if (!stale()) featuredAll.value = d.scenes || []
     })
     .catch(function () {
-      if (!stale()) featured.value = []
+      if (!stale()) featuredAll.value = []
     })
+}
+function shuffleFeatured() {
+  const src = featuredAll.value
+  if (src.length <= FEAT_WINDOW) {
+    G.app.showToast(tt('featured_all_shown'))
+    return
+  }
+  featOffset.value = (featOffset.value + FEAT_STEP) % src.length
 }
 
 function loadCategories() {
@@ -888,7 +918,8 @@ function loadCategories() {
 function loadMarket() {
   scenes.value = []
   total.value = 0
-  featured.value = []
+  featuredAll.value = []
+  featOffset.value = 0
   listLoading.value = true
   G.window._currentView = 'scene-market:official'
   loadCategories()
@@ -896,6 +927,17 @@ function loadMarket() {
   loadList()
 }
 
+const marketFilterActive = computed(function () {
+  return !!(q.value.trim() || activeL1.value || activeL2.value)
+})
+function clearMarketFilters() {
+  qDraft.value = ''
+  q.value = ''
+  activeL1.value = 0
+  activeL2.value = 0
+  page.value = 1
+  loadList()
+}
 function doSearch() {
   q.value = qDraft.value
   page.value = 1
@@ -1284,24 +1326,15 @@ function retryDetail() {
 function backToMarket() {
   G.app.nav('scene-market')
 }
+const detailCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.market'), onClick: backToMarket },
+    { label: tt('scene_detail_title') },
+  ]
+})
 
 // renderSceneDetail 全局契约由入口 entries/scene-market.js 持有（fresh mount + initialDetailId），
 // 组件内不再覆盖——旧实例闭包在 unmount 后不会更新 DOM
-
-// ── 点赞（与详情共用三态 reaction，保持一人一票/互斥）──
-function onLike(s) {
-  var value = s.liked_by_me ? 0 : 1
-  G.API.post('/scenes/market/' + s.id + '/reaction', { value: value })
-    .then(function (r) {
-      s.reaction = r
-      s.liked_by_me = r.mine === 1
-      s.like_count = r.up || 0
-      s.dislike_count = r.down || 0
-    })
-    .catch(function () {
-      G.app.showToast(tf('toast.like_failed', '操作失败'))
-    })
-}
 
 // ── 应用场景（高级选项弹窗）──
 const applyCtx = reactive({
@@ -1611,7 +1644,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
     .then(function (r) {
       var sceneIdLocal = r.scene_id
       var navAfter = function (extraMsg) {
-        G.app.showToast((r.message || tf('toast.apply_success', '场景已应用')) + (extraMsg || ''))
+        G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + (extraMsg || ''))
         var curFull = currentRepoFullName()
         if (curFull !== repoFull) {
           selectRepoAndNav(repoFull).then(function () {
@@ -1622,7 +1655,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         }
       }
       if (!sceneIdLocal) {
-        G.app.showToast(r.message || tf('toast.apply_success', '场景已应用'))
+        G.app.showToast(r.message || tf('toast.apply_success', 'Loop 已应用'))
         G.app.nav('dash')
         return null
       }
@@ -1712,7 +1745,7 @@ const EXP_STEPS = [
   { pct: 50, text: 'templates.progress_downloading', def: '下载模板代码...' },
   { pct: 70, text: 'templates.progress_pushing', def: '推送代码到仓库...' },
   { pct: 85, text: 'templates.progress_hosting', def: '托管仓库...' },
-  { pct: 95, text: 'templates.progress_applying_scene', def: '应用场景配置...' },
+  { pct: 95, text: 'templates.progress_applying_scene', def: '应用 Loop 配置...' },
 ]
 function stepText(st) {
   var v = G.I18N.t(st.text)
@@ -2584,18 +2617,23 @@ onMounted(function () {
   display: inline-flex;
   align-items: center;
   padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline, #e5e7eb);
-  background: var(--c, #fff);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--t2);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.4;
   cursor: pointer;
 }
+.sm__pill:hover {
+  background: var(--wb-side);
+  color: var(--wb-ink);
+}
 .sm__pill.ac {
-  background: color-mix(in srgb, var(--a) 12%, transparent);
-  border-color: color-mix(in srgb, var(--a) 45%, transparent);
-  color: var(--a);
+  background: var(--wb-side);
+  border-color: transparent;
+  color: var(--wb-ink);
+  font-weight: 600;
 }
 .sm__tabs {
   display: flex;
@@ -2815,5 +2853,526 @@ onMounted(function () {
 .sm__more {
   display: flex;
   justify-content: center;
+}
+
+/* Loop 详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、下划线页签、13px 字阶 */
+.sm--detail .sm__dhead {
+  margin-bottom: 14px;
+  padding: 20px 24px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+[data-theme-mode="dark"] .sm--detail .sm__dhead,
+[data-theme-mode="dark"] .sm--detail .sm__flow-wrap {
+  border-color: var(--wb-line, #ececee);
+}
+.sm--detail .sm__dhead-top {
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.sm--detail .sm__dic {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  font-size: 26px;
+}
+.sm--detail .sm__dtitle-row {
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sm--detail .sm__dtitle-row h2 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.3px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__dnamepill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__dmeta-row {
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.sm--detail :is(.sm__tg10, .sm__tg9, .sm__tgfeat) {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px !important;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__ddesc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__dfoot {
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, #ececee);
+}
+.sm--detail .sm__vote {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__vote:hover,
+.sm--detail .sm__vote.ac {
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__drepos {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__dactions { gap: 8px; }
+/* 详情「应用」按钮沿用市场卡片应用钮：墨色实底 28px、6px 圆角 */
+#mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 16px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: #1c1c1e !important;
+  color: #fff !important;
+  box-shadow: none !important;
+  filter: none !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  line-height: 1 !important;
+}
+#mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn:not(:disabled):hover {
+  border-color: #000 !important;
+  background: #000 !important;
+  color: #fff !important;
+  box-shadow: none !important;
+  filter: none !important;
+}
+.sm--detail .sm__tabs {
+  gap: 26px;
+  margin: 16px 0 14px;
+  padding: 0;
+  border-bottom: 1px solid var(--wb-field-line, #ececee);
+}
+.sm--detail .sm__tab {
+  padding: 8px 2px 11px;
+  border-bottom: 2px solid transparent;
+  color: var(--wb-subtle, #86868b);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+.sm--detail .sm__tab:hover { color: var(--wb-ink, #1d1d1f); }
+.sm--detail .sm__tab.ac {
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+  border-bottom-color: var(--wb-ink, #1d1d1f);
+  margin-bottom: -1px;
+}
+.sm--detail .sm__tab-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__sech { margin: 18px 0 10px; }
+.sm--detail .sm__sech h2 {
+  margin: 0;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__count {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__flow-wrap {
+  padding: 20px 24px;
+  margin-bottom: 14px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+.sm--detail .sm__flow-grid {
+  gap: 12px;
+  min-height: 0;
+}
+.sm--detail .sm__fcard {
+  min-height: 220px;
+  padding: 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--c, #fff);
+  box-shadow: none;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.sm--detail .sm__fcard:hover {
+  background: var(--wb-side, #f7f7f8);
+  border-color: var(--wb-field-line, #d2d2d7);
+  box-shadow: none;
+  transform: none;
+}
+.sm--detail .sm__fcard-top { margin-bottom: 10px; }
+.sm--detail .sm__flabel {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__fdesc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__fsep {
+  background: var(--wb-line, #ececee);
+  margin: 8px 0;
+}
+.sm--detail .sm__fbox,
+.sm--detail .sm__feng {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+}
+.sm--detail .sm__flbl {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__fval {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__fval--skill { color: var(--wb-blue, #0071e3); }
+.sm--detail .sm__feng-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #1a7f37 10%, var(--c, #fff));
+  color: #1a7f37;
+  font-size: 11px;
+  font-weight: 500;
+}
+.sm--detail .sm__farrow {
+  margin: 0 2px;
+  font-size: 16px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__intro-block {
+  margin-top: 16px;
+  padding: 16px 0 0;
+  gap: 12px;
+  border: 0;
+  border-top: 1px solid var(--wb-line, #ececee);
+  border-radius: 0;
+  background: transparent;
+}
+.sm--detail .sm__intro-h {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__intro-text {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__ta {
+  min-height: 76px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.sm--detail .sm__ta::placeholder { color: var(--wb-subtle, #86868b); }
+.sm--detail .sm__ta:focus {
+  border-color: var(--wb-blue, #0071e3);
+  background: var(--c, #fff);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.sm--detail .sm__hint {
+  font-size: 11.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__prac-empty {
+  padding: 20px 0;
+  font-size: 12.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__comment {
+  padding: 12px 0;
+  border: 0;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  border-radius: 0;
+  background: transparent;
+}
+.sm--detail .sm__comment:last-child { border-bottom: 0; }
+.sm--detail .sm__comment-head {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__comment-head b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__comment-body {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__story {
+  padding: 14px 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+}
+.sm--detail .sm__story-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__scard {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+.sm--detail .sm__scard:hover {
+  background: var(--wb-side, #f7f7f8);
+  box-shadow: none;
+  transform: none;
+}
+</style>
+
+<!-- 场景市场弹窗（应用 / 留言 / 分享 / 冲突 / 体验确认 / 体验进度）对齐工作台弹窗规范
+     （原型 .modal / .modal-head / .modal-body / .modal-foot / .field）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .sm__modal 标记限定。 -->
+<style>
+body .a-modal__mask:has(.sm__modal) {
+  background: rgba(0, 0, 0, 0.28);
+}
+body .a-modal:has(.sm__modal) {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__title {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__body {
+  padding: 18px 20px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__footer {
+  margin: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  background: var(--c, #fff);
+}
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
+body .a-modal:has(.sm__modal) .a-btn {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-btn-line, var(--wb-line, #ececee));
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  box-shadow: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.05s ease;
+}
+body .a-modal:has(.sm__modal) .a-btn--plain:not(:disabled):hover {
+  border-color: var(--wb-btn-line, var(--wb-line, #ececee));
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+body .a-modal:has(.sm__modal) .a-btn--primary {
+  border-color: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  background: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.sm__modal) .a-btn--primary:not(:disabled):hover {
+  border-color: var(--wb-btn-fill-hover, #000);
+  background: var(--wb-btn-fill-hover, #000);
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.sm__modal) .a-btn--danger {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: var(--c, #fff);
+  color: var(--wb-btn-danger, #ff3b30);
+}
+body .a-modal:has(.sm__modal) .a-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+body .a-modal:has(.sm__modal) .a-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+body .a-modal:has(.sm__modal) .a-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.45);
+  outline-offset: 1px;
+}
+/* 表单字段：12px/600 灰标签 + 白底描边控件（原型 .field） */
+body .a-modal:has(.sm__modal) .sm__form {
+  gap: 14px;
+}
+body .a-modal:has(.sm__modal) .sm__fld {
+  gap: 5px;
+}
+body .a-modal:has(.sm__modal) .sm__fld > .a-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+body .a-modal:has(.sm__modal) .sm__lbl {
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta)::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta):focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+  outline: none;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select) {
+  min-height: 38px;
+}
+body .a-modal:has(.sm__modal) .sm__ta {
+  min-height: 76px;
+  line-height: 1.55;
+  resize: vertical;
+}
+body .a-modal:has(.sm__modal) .a-input--invalid {
+  border-color: var(--wb-btn-danger, #ff3b30);
+}
+body .a-modal:has(.sm__modal) .sm__newbranch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+body .a-modal:has(.sm__modal) .sm__newbranch .sm__nbname {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+body .a-modal:has(.sm__modal) .sm__nbref {
+  width: 130px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-eye {
+  box-sizing: border-box;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 14px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-key-static {
+  padding: 9px 11px;
+  font-size: 13px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-key-static small {
+  color: var(--wb-subtle, #86868b);
+}
+body .a-modal:has(.sm__modal) .sm__cf-scope-lbl {
+  color: var(--wb-muted, #6e6e73);
+}
+body .a-modal:has(.sm__modal) .sm__hwhint {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+}
+body .a-modal:has(.sm__modal) .sm__hwlink {
+  color: var(--wb-blue, #0071e3);
+}
+body .a-modal:has(.sm__modal) .sm__nameerr {
+  color: var(--wb-btn-danger, #ff3b30);
+  font-size: 12px;
 }
 </style>
