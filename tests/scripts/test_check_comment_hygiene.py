@@ -17,6 +17,12 @@ def test_issue_ref_and_undecided_in_line_comments_are_detected():
     assert result["undecided"] == [2]
 
 
+def test_undecided_with_detail_is_detected():
+    text = '# <undecided: pending threshold>\nx = 1  # <UNDECIDED: another>\n'
+    result = gate.analyze_text(text)
+    assert result["undecided"] == [1, 2]
+
+
 def test_docstring_is_not_scanned():
     text = '"""Issue #123 <undecided>"""\nx = "Issue #456"\n'
     result = gate.analyze_text(text)

@@ -1666,7 +1666,7 @@ def _plugin_emit_fail(reason: str) -> None:
         if counter is None:
             return
         counter.labels(reason=_reason).inc()
-    except Exception:  # pragma: no cover - 指标注册被并发替换等异常态
+    except Exception:  # noqa: BLE001 - best-effort: 指标注册被并发替换等异常态
         pass
 
 

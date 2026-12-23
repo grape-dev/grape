@@ -217,7 +217,7 @@
 | 211 | `routes/events.py:1064` | `get_event_detail` | best-effort | keep pass + exemption comment | observability/metrics emission must not affect main path |
 | 212 | `routes/events.py:1097` | `get_event_detail` | best-effort | keep pass + exemption comment | fallback parse/default value, main path continues |
 | 213 | `routes/events.py:1327` | `terminate_event` | critical | log.warning + metric |  |
-| 214 | `routes/events.py:1657` | `_plugin_emit_fail` | best-effort | keep pass + exemption comment | pragma: no cover - 指标注册被并发替换等异常态 |
+| 214 | `routes/events.py:1657` | `_plugin_emit_fail` | best-effort | keep pass + exemption comment | 指标注册被并发替换等异常态 |
 | 215 | `routes/events.py:1899` | `_redispatch_a2a_event` | best-effort | keep pass + exemption comment | optional metadata lookup with default fallback |
 | 216 | `routes/events.py:1933` | `_redispatch_a2a_event` | best-effort | keep pass + exemption comment | best-effort enrichment/logging, failure already handled |
 | 217 | `routes/events.py:1994` | `_fail` | best-effort | keep pass + exemption comment | fallback parse/default value, main path continues |

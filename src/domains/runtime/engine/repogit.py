@@ -12071,9 +12071,8 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 if marker:
                     from src.domains.runtime.engine.worktree_guard import (
                         reclaim_issue_workdir, workspace_reclaim_guard)
-                    # Issue #6875：先在无归档副作用的纯判定里确定是否允许回收——
-                    # dirty/租约有效/状态不可读的目录直接保留，不再每轮白做一次
-                    # 全量 copytree 快照（快照在 allow=True 之后才落）。
+                    # 先在无归档副作用的纯判定里确定是否允许回收：dirty/租约有效/
+                    # 状态不可读的目录直接保留，避免每轮先做一次全量 copytree 快照。
                     _token = _repo_token(repo_key)
                     _decision = workspace_reclaim_guard(
                         agent_dir, token=_token, now=now)
@@ -12087,11 +12086,9 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                     if _snap is None:
                         stats["kept"] += 1
                         continue
-                    # 超期 + 无在飞任务 → 过统一保全闸：未提交与未推送改动先归档
-                    # （bundle + dirty.patch + manifest 记
-                    # reset_reason/bundle_path/archived_at），归档不完整即拒绝删除
-                    # （fail-closed，Issue #6875）。reclaim 内部会再跑一次同样的纯判定
-                    # （两次判定之间若状态变化，按更保守的一次保留现场）。
+                    # 超期且无在飞任务时过统一保全闸：未提交与未推送改动先归档
+                    # （bundle + dirty.patch + manifest），归档不完整即拒绝删除；
+                    # reclaim 内部会再跑一次纯判定，状态变化时按更保守的一次保留现场。
                     _reclaim = reclaim_issue_workdir(
                         agent_dir, reason="patrol_ttl",
                         token=_token, skip_if_dirty=True, now=now)

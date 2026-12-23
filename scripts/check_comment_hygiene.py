@@ -18,7 +18,7 @@ import tokenize
 from pathlib import Path
 
 ISSUE_RE = re.compile(r'\b(?:Issue|issue|PR|QA)\s*#?\s*\d+|(?<![\w#])#\d{2,}(?!\d)')
-UNDECIDED_RE = re.compile(r'<\s*undecided\s*>', re.I)
+UNDECIDED_RE = re.compile(r'<\s*undecided\b[^>]*>', re.I)
 LONG_BLOCK_MIN = 10
 
 GOVERNED_FILES = (
