@@ -654,3 +654,27 @@ def test_recall_regression_baseline_positive_and_negative():
     negative = mod.recall_targets(org["id"], "统计线上告警并做故障恢复", limit=3)
     assert negative["targets"] == []
     assert negative["needs_review"] is True
+
+
+def test_degraded_capabilities_placeholder_does_not_boost_confidence():
+    """降级基线不因占位文案从「N/A」改成「本节未生成：…」而重新计入置信度。"""
+    from src.domains.mgmt import org_repo_map as mod
+
+    row = {"repo_key": REPO_KEY, "repo_name": "order-service"}
+    base_sources = {
+        "readme": "# 订单服务\n\n订单域主服务。\n",
+        "repo_map_doc": "",
+        "graph": "",
+        "org_context": "",
+        "description": "",
+        "owner": "map-org",
+        "name": "order-service",
+        "capabilities": "## 能力\n- 创建订单\n\n## 接口\n本节未生成：codegraph 不可用\n",
+    }
+
+    healthy = mod._build_summary({}, row, {**base_sources, "degraded": False})
+    degraded = mod._build_summary({}, row, {**base_sources, "degraded": True})
+    unknown = mod._build_summary({}, row, {**base_sources, "degraded": None})
+
+    assert round(healthy["confidence"] - degraded["confidence"], 2) == 0.2
+    assert unknown["confidence"] == degraded["confidence"]
