@@ -876,9 +876,52 @@ def _pr_sub_cache_clear() -> None:
         _PR_SUB_CACHE.clear()
 
 
+def _pr_subscription_card(pr_num: int, ev: dict, *, task_status: str,
+                          repo_key: str, event_counts: dict, qa_history: list,
+                          assignee_nickname: str, review_point: dict,
+                          review_status: str, diagnosis: dict,
+                          disposed: bool, failure_events: list) -> dict:
+    return {
+        "id": -pr_num,
+        "issue_number": pr_num,
+        "number": pr_num,
+        "state": "closed" if task_status in ("completed", "cancelled", "disposed") else "open",
+        "incomplete": False,
+        "title": ev["title"],
+        "task_description": "",
+        "conversation_id": "",
+        "status": task_status,
+        "completed_reason": "",
+        "created_at": ev["created_at"],
+        "completed_at": "",
+        "is_subtask_mode": 0,
+        "parent_issue_number": 0,
+        "parent_issue_id": "",
+        "scene_id": "",
+        "scene_name": "",
+        "scene_source": "",
+        "stage": "",
+        "is_running": ev.get("status") == "running",
+        "agent_statuses": [],
+        "repo_key": repo_key,
+        "is_pr_event": True,
+        "pr_seq": ev["seq"],
+        "qa_history": qa_history,
+        "events_count": event_counts.get(str(pr_num), 0),
+        "latest_event": {"seq": ev["seq"], "status": ev["status"],
+                         "title": ev["title"], "created_at": ev["created_at"]},
+        "assignee": ev["actor"],
+        "assignee_nickname": assignee_nickname,
+        "review_point": review_point,
+        "review_status": review_status,
+        "diagnosis": diagnosis,
+        "disposed": disposed,
+        "failure_events": failure_events,
+    }
+
+
 def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                                   event_seq: int = 0,
-                                  pr_number: int = 0,
                                   cache: bool = False,
                                   light: bool = False,
                                   pr_numbers: "list[int] | None" = None) -> list[dict]:
@@ -887,12 +930,11 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     `scene_filter` / `event_seq` 只在诊断端点按所选失败轮次收窄事实；看板卡片
     始终用缺省（最新失败）口径。
 
-    `pr_number` > 0 时把过滤下推到 SQL（issue_id = '#pr_{n}' OR issue_id LIKE
-    '#pr|_{n}|_%' ESCAPE '|'），只取该 PR 的轮次——诊断/处置端点不再全仓 IN
-    扫描（A4 #2403）。  CS4-03：LIKE 中 `_` 是单字符通配符，`#pr_11_%` 会误匹配
-    `#pr_110_scene`（`_` 吃掉 `0`）；用 ESCAPE '|' 转义字面下划线（mysql_compat 规则 3）。
-    `pr_numbers` 是同一收窄的多 PR 形态（Issue #7789：列表页先轻量取排序键，
-    合并切页后只对页内 PR 回填重字段）；空列表明确返回空，不退化成全仓扫描。
+    `pr_numbers` 给定时把过滤下推到 SQL（issue_id = '#pr_{n}' OR issue_id LIKE
+    '#pr|_{n}|_%' ESCAPE '|'），只取目标 PR 的轮次——诊断/处置端点与分页回填
+    不再全仓 IN 扫描（A4 #2403）。  CS4-03：LIKE 中 `_` 是单字符通配符，
+    `#pr_11_%` 会误匹配 `#pr_110_scene`（`_` 吃掉 `0`）；用 ESCAPE '|' 转义
+    字面下划线（mysql_compat 规则 3）。空列表明确返回空，不退化成全仓扫描。
 
     `light=True`（Issue #7789）：跳过 result/failure_info/payload 读取、补偿归因、
     审核点/介入票据/任务状态与失败诊断组装，只返回排序/过滤/查重所需的轻量卡片；
@@ -906,9 +948,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     卡片里的事件列表按只读使用。
     """
     _narrowed_nums: list[int] = []
-    if int(pr_number or 0) > 0:
-        _narrowed_nums = [int(pr_number)]
-    elif pr_numbers is not None:
+    if pr_numbers is not None:
         _narrowed_nums = sorted({int(n) for n in pr_numbers if int(n or 0) > 0})
         if not _narrowed_nums:
             return []
@@ -919,7 +959,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
         # 键保留传入顺序（去重不排序）：卡片 scene_name 按 `repo_keys[0]` 解析，
         # 排序后命中缓存会把另一个键下的场景名带回来（NR 建议 4 / CS7）。
         _cache_key = (tuple(dict.fromkeys(str(k) for k in repo_keys if k)), scene_filter,
-                      int(event_seq), int(pr_number),
+                      int(event_seq),
                       tuple(_narrowed_nums) if pr_numbers is not None else None,
                       bool(light))
         if not _cache_key[0]:
@@ -936,7 +976,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     placeholders = ",".join("?" * len(repo_keys))
     # 纯读出锁：PR 订阅事件是全仓扫描（实测 7k 行 + display_meta），原实现整段
     # 持进程级 db_lock 2~4.5s，是本机所有路由排队的主因（见 db_read.py）。
-    # A4 收窄：pr_number / pr_numbers 给定时 SQL 只取目标 PR 行，不再全仓 LIKE '#pr_%'。
+    # A4 收窄：pr_numbers 给定时 SQL 只取目标 PR 行，不再全仓 LIKE '#pr_%'。
     # CS4-03：LIKE 下划线转义——`#pr|_11|_%` ESCAPE '|' 只匹配字面 `#pr_11_*`，
     # 不再误命中 `#pr_110_*` 等前缀相同的兄弟 PR（mysql_compat 规则 3：ESCAPE '|' 双方言安全）。
     if _narrowed:
@@ -978,7 +1018,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                 _cascade_map = _cascade.fetch_display_meta(
                     c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows})
             # Issue #5246：复用同一持锁块取 PR 订阅审核点载体行（不新增持锁查询）。
-            # A4 收窄：pr_number / pr_numbers 给定时只取目标 PR 的载体行。
+            # A4 收窄：pr_numbers 给定时只取目标 PR 的载体行。
             # CS3-08：issue_number 有两形态——锚点 `pr_{n}` 和载体 `pr_{n}_{scene}`；
             # `issue_number=?` 只匹配锚点会漏载体行。改用 LIKE 'pr|_{n}|_%' ESCAPE
             # '|' 同时匹配两种，且不误命中 `pr_{n}0_*` 等兄弟 PR（mysql_compat 规则 3）。
@@ -1007,7 +1047,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                     _review_rows = []
             # Issue #6789：失败处置与介入建单票据。两张表只服务诊断，读失败只降级
             # 诊断事实，不得清空 PR 订阅卡片（与上方事件查询分开守卫）。
-            # A4 收窄：pr_number / pr_numbers 给定时只取目标 PR 的处置/票据行。
+            # A4 收窄：pr_numbers 给定时只取目标 PR 的处置/票据行。
             try:
                 if _narrowed:
                     _pr_in = f" AND pr_number IN ({','.join('?' * len(_narrowed_nums))})"
@@ -1116,18 +1156,22 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
             "started_at": normalize_event_time(r[13]) if len(r) > 13 and r[13] else "",
             "completed_at": normalize_event_time(r[14]) if len(r) > 14 and r[14] else "",
         }
-        if isinstance(_ev["failure_info"], str) and _ev["failure_info"]:
-            try:
-                from src.domains.runtime.agents.failure_info import parse_failure_info
-                _ev["failure_info"] = parse_failure_info(_ev["failure_info"])
-            except Exception:
+        if not light:
+            if isinstance(_ev["failure_info"], str) and _ev["failure_info"]:
+                try:
+                    from src.domains.runtime.agents.failure_info import parse_failure_info
+                    _ev["failure_info"] = parse_failure_info(_ev["failure_info"])
+                except Exception:
+                    _ev["failure_info"] = {}
+            elif not isinstance(_ev["failure_info"], dict):
                 _ev["failure_info"] = {}
-        elif not isinstance(_ev["failure_info"], dict):
+            # Issue #6789：从 payload/result 提取目标/受审版本，供版本变化判定；payload
+            # 只在本函数内解析，不写入事件字典，避免随 qa_history 下发撑大响应。
+            _ev["_ver"] = _pr_versions_from_event(
+                r[15] if len(r) > 15 else "", _ev.get("result"), _ev.get("summary"))
+        else:
             _ev["failure_info"] = {}
-        # Issue #6789：从 payload/result 提取目标/受审版本，供版本变化判定；payload
-        # 只在本函数内解析，不写入事件字典，避免随 qa_history 下发撑大响应。
-        _ev["_ver"] = _pr_versions_from_event(
-            r[15] if len(r) > 15 else "", _ev.get("result"), _ev.get("summary"))
+            _ev["_ver"] = {}
         # Issue #1938：补偿记录显式标注，不计入 Agent 答复结论口径
         _cm = _cascade_map.get(r[0]) or {}
         _ev["cascade"] = _cm
@@ -1176,26 +1220,13 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                 int(e.get("seq") or 0) in _disposed_seqs for e in _failed_evs)
             if _task_status == "failed" and _disposed:
                 _task_status = "disposed"
-            items.append({
-                "id": -pr_num, "issue_number": pr_num, "number": pr_num,
-                "state": "closed" if _task_status in ("completed", "cancelled", "disposed") else "open",
-                "incomplete": False, "title": ev["title"], "task_description": "",
-                "conversation_id": "", "status": _task_status, "completed_reason": "",
-                "created_at": ev["created_at"], "completed_at": "",
-                "is_subtask_mode": 0, "parent_issue_number": 0, "parent_issue_id": "",
-                "scene_id": "", "scene_name": "", "scene_source": "", "stage": "",
-                "is_running": _status == "running", "agent_statuses": [],
-                "repo_key": repo_keys[0] if repo_keys else "",
-                "is_pr_event": True, "pr_seq": ev["seq"], "qa_history": [],
-                "events_count": _pr_counts.get(str(pr_num), 0),
-                "latest_event": {"seq": ev["seq"], "status": ev["status"],
-                                 "title": ev["title"], "created_at": ev["created_at"]},
-                "assignee": ev["actor"],
-                "assignee_nickname": _actor_nick_map.get((ev["actor"] or "").strip().lower(), ""),
-                "review_point": {"status": "", "references": ""},
-                "review_status": "", "diagnosis": {}, "disposed": _disposed,
-                "failure_events": [],
-            })
+            items.append(_pr_subscription_card(
+                pr_num, ev, task_status=_task_status,
+                repo_key=repo_keys[0] if repo_keys else "",
+                event_counts=_pr_counts, qa_history=[],
+                assignee_nickname=_actor_nick_map.get((ev["actor"] or "").strip().lower(), ""),
+                review_point={"status": "", "references": ""},
+                review_status="", diagnosis={}, disposed=_disposed, failure_events=[]))
             continue
         _rev = _review_map.get(pr_num) or {}
         _carrier_status = (_rev.get("status") or "").strip()
@@ -1215,47 +1246,20 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
         # 但看板/列表以「已处置」呈现，避免与「已完成（QA 通过）」混淆。
         if _task_status == "failed" and _diag.get("disposed"):
             _task_status = "disposed"
-        items.append({
-            "id": -pr_num,  # 负数避免跟真实 task id 冲突
-            "issue_number": pr_num,
-            # Issue #6514：PR 伪卡片同样带可用 number/state，避免下游读到 null。
-            # number 即真实 PR 编号（可关联），state 取卡片生命周期态。
-            "number": pr_num,
-            "state": "closed" if _task_status in ("completed", "cancelled", "disposed") else "open",
-            "incomplete": False,
-            "title": ev["title"],
-            "task_description": "",
-            "conversation_id": "",
-            "status": _task_status,
-            "completed_reason": "",
-            "created_at": ev["created_at"],
-            "completed_at": "",
-            "is_subtask_mode": 0,
-            "parent_issue_number": 0,
-            "parent_issue_id": "",
-            "scene_id": "",
-            "scene_name": "",
-            "scene_source": "",
-            "stage": "",
-            "is_running": _status == "running",
-            "agent_statuses": [],
-            "repo_key": repo_keys[0] if repo_keys else "",
-            "is_pr_event": True,
-            "pr_seq": ev["seq"],
-            "qa_history": [{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
-            "events_count": _pr_counts.get(str(pr_num), 0),
-            "latest_event": {"seq": ev["seq"], "status": ev["status"], "title": ev["title"], "created_at": ev["created_at"]},
-            "assignee": ev["actor"],
-            "assignee_nickname": _actor_nick_map.get((ev["actor"] or "").strip().lower(), ""),
-            "review_point": {
+        items.append(_pr_subscription_card(
+            pr_num, ev, task_status=_task_status,
+            repo_key=repo_keys[0] if repo_keys else "",
+            event_counts=_pr_counts,
+            qa_history=[{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
+            assignee_nickname=_actor_nick_map.get((ev["actor"] or "").strip().lower(), ""),
+            review_point={
                 "status": "pending_review" if _in_place else "",
                 "references": (_rev.get("references") or "") if _in_place else "",
             },
-            "review_status": _review_status,
-            "diagnosis": _diag,
-            "disposed": bool(_diag.get("disposed")),
-            "failure_events": _diag.get("failure_events", []),
-        })
+            review_status=_review_status,
+            diagnosis=_diag,
+            disposed=bool(_diag.get("disposed")),
+            failure_events=_diag.get("failure_events", [])))
     if _cache_key is not None:
         if items and not _degraded:
             with _PR_SUB_CACHE_LOCK:
@@ -1448,7 +1452,7 @@ def get_pr_failure_diagnosis(owner: str, repo: str, pr_number: int,
     _enforce_session_repo_scope(user, repo_keys)
     cards = _query_pr_subscription_events(
         repo_keys, scene_filter=(scene_id or "").strip(), event_seq=int(event_seq or 0),
-        pr_number=int(pr_number))
+        pr_numbers=[int(pr_number)])
     card = next((it for it in cards if int(it.get("number") or 0) == int(pr_number)), None)
     if not card:
         raise HTTPException(status_code=404, detail={
@@ -1563,7 +1567,7 @@ def register_pr_disposition(owner: str, repo: str, pr_number: int,
         _audit_warning = str(_ae)[:200]
     else:
         _audit_warning = ""
-    card = next((it for it in _query_pr_subscription_events(repo_keys, pr_number=int(pr_number))
+    card = next((it for it in _query_pr_subscription_events(repo_keys, pr_numbers=[int(pr_number)])
                  if int(it.get("number") or 0) == int(pr_number)), None)
     _facts = ((card or {}).get("diagnosis") or {}).get("facts") or {}
     return {
@@ -6052,7 +6056,7 @@ def list_repo_issues(owner: str, repo: str,
                      recent_terminal: int | None = Query(None, ge=0, description="全量模式下终态(completed/cancelled)保留的最近条数；缺省=30（显式 per_page=0 的全量逃生口缺省=0 不截断）；0=全量"),
                      include_deleted: int = Query(0, ge=0, le=1, description="Issue #995：默认过滤 VCS 侧已确认删除的卡片（回写 vcs_exists=0 且已核验）；1=审计模式返回并标记。未核验卡片按存在处理（fail-open 不隐藏）。"),
                      include_synthetic: int = Query(0, ge=0, le=1, description="Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"),
-                     fields: str = Query("full", pattern="^(full|basic)$", description="Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status/labels，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"),
+                     fields: str = Query("full", pattern="^(full|basic)$", description="Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"),
                      user: dict = Depends(require_org_member)):
     """仓库 Issue 列表（归一：收编原 repo/{owner}/{repo}，复用 _query_tasks 富化 + 事件聚合）。
 
@@ -6358,7 +6362,6 @@ def list_repo_issues(owner: str, repo: str,
             "title": it.get("title", ""),
             "state": it.get("state", ""),
             "status": it.get("status", it.get("task_status", "")),
-            "labels": it.get("labels") or [],
         } for it in issues]
 
     # Issue #542：分页模式返回服务端分页元数据；非分页模式 total 维持 len(issues)（兼容旧语义）

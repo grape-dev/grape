@@ -10,6 +10,10 @@ whole repository on large repos:
 """
 from __future__ import annotations
 
+import contextlib
+import sqlite3
+import threading
+
 import pytest
 
 
@@ -150,6 +154,132 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
 
     assert pr_calls == [{"light": True, "pr_numbers": None}]
     assert out["issues"] == [
-        {"number": 7, "title": "dup-check", "state": "open", "status": "active", "labels": []},
-        {"number": 8, "title": "PR 8", "state": "closed", "status": "completed", "labels": []},
+        {"number": 7, "title": "dup-check", "state": "open", "status": "active"},
+        {"number": 8, "title": "PR 8", "state": "closed", "status": "completed"},
     ]
+
+
+def test_attachment_batch_local_backend_narrows_to_page_dirs(tmp_path, monkeypatch):
+    import src.domains.runtime.issues_center as ic
+    import src.domains.runtime.routes.issues as ri
+    import src.domains.runtime.storage as storage_mod
+
+    base = tmp_path / "attachments"
+    (base / "1").mkdir(parents=True)
+    (base / "2").mkdir(parents=True)
+    (base / "1" / "a.md").write_text("a", encoding="utf-8")
+    (base / "2" / "b.md").write_text("b", encoding="utf-8")
+    monkeypatch.setattr(storage_mod, "get_storage", lambda: None)
+    monkeypatch.setattr(ic, "_attach_base_dir", lambda owner, rname, num="": str(base))
+    ri._ATTACH_CACHE.clear()
+
+    batch = ri._issue_attachments_batch_uncached(["gitcode:own/repo7789"], numbers=["2"])
+
+    assert list(batch) == ["2"]
+    assert [it["filename"] for it in batch["2"]] == ["b.md"]
+
+
+_PATCH_DB_MODULES = (
+    "src.kernel.session_manager", "src.domains.runtime.event_store",
+    "src.domains.runtime.pipeline.event_pipeline", "src.domains.mgmt.user.db",
+    "src.api.session_store", "src.domains.runtime.issues_center",
+    "src.api.db_setup", "src.domains.runtime.routes.events",
+    "src.api.token_resolver", "src.domains.runtime.routes.issues",
+)
+PR_DB_RK = "gitcode:test/issue7789pr"
+
+
+@pytest.fixture
+def _pr_db(monkeypatch):
+    import sys
+    import src.api.db_setup as dbs
+    import src.kernel.bulk_read as bulk
+    import src.domains.mgmt.user.db as mg_db
+    import src.domains.runtime.db_read as db_read
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = None
+    lock = threading.RLock()
+    for name in _PATCH_DB_MODULES:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        monkeypatch.setattr(mod, "db", conn, raising=False)
+        monkeypatch.setattr(mod, "db_lock", lock, raising=False)
+    mg_db.init_db()
+    dbs.init_database()
+
+    @contextlib.contextmanager
+    def _fake_reader(domain=""):
+        cur = conn.cursor()
+        try:
+            yield cur
+        finally:
+            cur.close()
+
+    monkeypatch.setattr(bulk, "reader", _fake_reader)
+    monkeypatch.setattr(db_read, "_thread_reader_conn", lambda: conn)
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (PR_DB_RK, "test", "issue7789pr", "test/issue7789pr"))
+        conn.commit()
+    yield conn
+    conn.close()
+
+
+def _seed_pr_events(conn):
+    with conn:
+        for pr_num, status, title in ((1, "failed", "PR1 failed"), (2, "completed", "PR2 done")):
+            conn.execute(
+                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title, "
+                "status, result, scene_id) VALUES (?,?,?,?,?,?,?,?)",
+                (PR_DB_RK, f"#pr_{pr_num}_scene", "a2a_event", "qa", title,
+                 status, "{\"conclusion\": \"ok\"}", "scene"))
+    rows = conn.execute(
+        "SELECT seq, issue_id FROM events WHERE repo_key=? ORDER BY seq", (PR_DB_RK,)).fetchall()
+    return {iid: seq for seq, iid in rows}
+
+
+def test_light_query_narrows_pr_sql_and_skips_version_parse(_pr_db, monkeypatch):
+    import src.domains.runtime.routes.issues as ri
+
+    _seed_pr_events(_pr_db)
+
+    def _no_version_parse(*a, **k):
+        raise AssertionError("light=True must not parse per-event versions")
+
+    monkeypatch.setattr(ri, "_pr_versions_from_event", _no_version_parse)
+    cards = ri._query_pr_subscription_events([PR_DB_RK], light=True, pr_numbers=[1])
+
+    assert [c["number"] for c in cards] == [1]
+    assert cards[0]["status"] == "failed"
+    assert cards[0]["qa_history"] == []
+
+
+def test_light_query_disposed_parity_and_uses_separate_cache_key(_pr_db, monkeypatch):
+    import src.domains.runtime.routes.issues as ri
+
+    seqs = _seed_pr_events(_pr_db)
+    with _pr_db:
+        _pr_db.execute(
+            "INSERT INTO grape_t_pr_failure_disposition "
+            "(id, repo_key, pr_number, event_seq, scene_id, action, reason, evidence, actor) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            ("disp-1", PR_DB_RK, 1, seqs["#pr_1_scene"], "scene", "mark_disposed",
+             "verified", "", "owner"))
+
+    light = ri._query_pr_subscription_events([PR_DB_RK], cache=True, light=True)
+    light_pr1 = next(c for c in light if c["number"] == 1)
+    assert light_pr1["status"] == "disposed"
+    assert light_pr1["disposed"] is True
+    assert light_pr1["qa_history"] == []
+
+    full = ri._query_pr_subscription_events([PR_DB_RK], cache=True, light=False)
+    full_pr1 = next(c for c in full if c["number"] == 1)
+    assert full_pr1["status"] == "disposed"
+    assert full_pr1["qa_history"] and full_pr1["qa_history"][0].get("seq")
+
+    narrowed = ri._query_pr_subscription_events(
+        [PR_DB_RK], cache=True, light=True, pr_numbers=[2])
+    assert [c["number"] for c in narrowed] == [2]

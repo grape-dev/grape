@@ -7,6 +7,6 @@
 3. `list_repo_issues`:
    - Paged path fetches light PR cards for merge/sort, then hydrates only page PR numbers via `pr_numbers`.
    - Paged attachment batch receives current-page issue numbers.
-   - `fields=basic` skips event/stage/attachment enrichment and projects cards to `number`/`title`/`state`/`status`/`labels`.
+   - `fields=basic` skips event/stage/attachment enrichment and projects cards to `number`/`title`/`state`/`status`.
 4. Contract/docs: regenerate `src/api/frontend/shell/openapi.json`, document `fields` and narrowing hints in `help/api/11-issues.md`.
 5. Tests: attachment prefix narrowing, paged attachment/event/PR hydration narrowing, basic projection.
