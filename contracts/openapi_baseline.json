@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 501,
-  "min_endpoint_count": 450,
+  "endpoint_count": 511,
+  "min_endpoint_count": 459,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "A14: API Key 管理端点恢复 JWT+API Key（require_no_session_token），契约 x-token-scope 由 dual 修正为 user_only",
-  "source_commit": "83bf9fe944"
+  "change_reason": "sandbox admin GET endpoints accept admin console JWT via require_no_session_token_or_admin (x-token-scope user_only -> user_or_admin)",
+  "source_commit": "0ff4453032"
 }
