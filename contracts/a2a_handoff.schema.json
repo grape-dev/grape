@@ -34,7 +34,20 @@
         "target_base_sha_pr": {"type": "string", "description": "Issue #7191: PR number the target base sha was resolved from, so downstream need not look the base back up. Present only when target_base_sha_source is pulls.get:base.sha or open_pr:base.sha, where the sha is the PR base.sha itself; empty (and treated as absent) when the base came from a branch tip or an existing snapshot, whose sha may differ from the PR base.sha."},
         "target_base_sha_error": {"type": "string", "description": "Issue #7191: explicit resolution reason code. On the dispatch card the failure is classified as no_associated_pr (no associated PR) / pr_base_missing (PR exists but its base sha is unavailable) / vcs_error (VCS query failed); low-level resolvers may still emit target_branch_unresolved / target_branch_not_found / vcs_unreachable / repo_not_found / no_base_sha."},
         "target_base_sha_unresolved": {"type": "boolean", "description": "Issue #6609: true when no deterministic base sha could be resolved; false after a successful backfill."},
-        "target_base_sha_not_applicable": {"type": "boolean", "description": "Issue #7177: true when the card requires no code delivery (document/non-code card), so downstream skips base resolution. Mutually exclusive with target_base_sha_unresolved=true or a non-empty target_base_sha_error."}
+        "target_base_sha_not_applicable": {"type": "boolean", "description": "Issue #7177: true when the card requires no code delivery (document/non-code card), so downstream skips base resolution. Mutually exclusive with target_base_sha_unresolved=true or a non-empty target_base_sha_error."},
+        "redispatch": {
+          "type": "object",
+          "description": "Issue #3964: present only when the same Issue + agent already has a prior a2a_event (repeat dispatch). Carries the previous dispatch seq, its head sha and the dispatch moment so downstream can tell a repeat from a first dispatch. request_context keeps the caller's frozen context for audit; the dispatched context itself is refreshed from the live PR head and latest conclusion.",
+          "properties": {
+            "previous_event_seq": {"type": "integer", "minimum": 0, "description": "seq of the prior a2a_event for the same Issue + agent."},
+            "previous_head_sha": {"type": "string", "description": "PR head sha recorded on the prior dispatch; empty when the prior event carried none."},
+            "dispatched_at": {"type": "string", "description": "ISO-8601 UTC time this dispatch refreshed its context."},
+            "request_context": {"type": "string", "description": "Caller-provided context frozen at enqueue time, kept for audit only."}
+          }
+        },
+        "stale": {"type": "boolean", "description": "Issue #3964: true when the live PR head / latest conclusion could not be read at dispatch; context then stays a snapshot and snapshot_at records its time instead of silently reusing old values."},
+        "snapshot_at": {"type": "string", "description": "Issue #3964: ISO-8601 time of the context snapshot written on this dispatch (present on repeat dispatches, used with stale)."},
+        "refresh_head_sha": {"type": "string", "description": "Issue #3964: live PR head resolved at dispatch; empty when the read degraded to stale."}
       }
     },
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},

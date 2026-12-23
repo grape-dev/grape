@@ -395,6 +395,74 @@ class TestDetail:
         assert len(data["recent_events"]) == 0
 
 
+    def test_detail_events_carry_trace_receipt_fields(self, _client):
+        _seed_agent_types()
+        rk = "gitcode:org/agtrace1"
+        _seed_session(rk, "coding")
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, agent_type, title, payload, status, actor) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (9101, rk, "a2a_event", "coding", "origin", "{}", "completed", "user"))
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, agent_type, title, payload, status, actor) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (9102, rk, "runtime_blocked", "coding", "trace",
+                 '{"receipt_kind": "failed", "failed_event_seq": 9101}',
+                 "completed", "grape-runtime"))
+            db.commit()
+        r = _client.get("/api/agents/coding/org/agtrace1")
+        assert r.status_code == 200, r.text
+        traces = [e for e in r.json()["recent_events"] if e["seq"] == 9102]
+        assert len(traces) == 1
+        assert traces[0].get("is_trace") is True
+        assert traces[0].get("receipt_kind") == "failed"
+        assert traces[0].get("origin_event_seq") == 9101
+
+    def test_detail_missing_runtime_dsn_fails_loudly(self, _client, monkeypatch, caplog):
+        import logging
+
+        from src.api import deps
+        from src.domains.mgmt.routes import agents as agents_route
+        from src.kernel import db_registry
+        import src.kernel.gsb.provider as gsb_provider
+
+        monkeypatch.setenv("GRAPE_DOMAIN_LIB", "1")
+        monkeypatch.setenv("DEVOPS_DB_NAME", "grape_prod_mgmt")
+        monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
+        monkeypatch.delenv("GRAPE_PROCESS_ROLE", raising=False)
+        monkeypatch.setattr(db_registry, "_forbidden", set(), raising=False)
+        monkeypatch.setattr(db_registry, "_retry_after", {}, raising=False)
+        monkeypatch.setattr(
+            agents_route, "_get_agent_type_meta",
+            lambda name: {
+                "agent_type": name, "display_name": "Coding Agent", "icon": "",
+                "description": "", "default_backend": "", "order_num": 0, "enable": True})
+        monkeypatch.setattr(deps, "check_repo_access", lambda user, repo_key: None)
+
+        class _Gsb:
+            def get_agent_session_row(self, *a, **k):
+                return None
+
+            def get_event_status_counts(self, *a, **k):
+                return []
+
+            def search_events(self, *a, **k):
+                return {"total": 1, "rows": [(
+                    9202, "runtime_blocked", "trace", "grape-runtime", "trace",
+                    "completed", "2026-12-23T00:00:00", "", "", None, None,
+                    "", "", "", "gitcode:org/agdstrace1")]}
+
+        monkeypatch.setattr(gsb_provider, "get_service", lambda name: _Gsb())
+
+        with caplog.at_level(logging.WARNING):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                r = client.get("/api/agents/coding/org/agdstrace1")
+        assert r.status_code == 500, r.text
+        assert "agent events trace origins unavailable" in caplog.text
+        assert "GRAPE_DSN_RUNTIME" in caplog.text
+
 class TestClean:
     def test_unknown_agent_404(self, _client):
         assert _client.post("/api/agents/foo/org/repo/clean").status_code == 404

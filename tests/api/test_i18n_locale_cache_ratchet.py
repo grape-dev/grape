@@ -23,8 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '3154544cfbb0a52c'
-
+LOCALE_FINGERPRINT = '7df226cfe956f788'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -33,21 +32,34 @@ LOCALE_FINGERPRINT = '3154544cfbb0a52c'
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 # 2026-12-17：#7105 events 词条（fail_*_hint / btn_contact_human）改动入库，四页同步抬档。
-# 2026-12-19：管理端 reset-password 二次确认新增 users.admin_password_confirm /
-# users.admin_password_required，四页同步抬档并重算指纹。
-# 管理端 error.ADMIN_AUTH_UNAVAILABLE（admin_refresh/require_admin 503）与
-# error.ADMIN_REAUTH_REQUIRED / error.ADMIN_REAUTH_FAILED（reset-password step-up）词条入库，
-# 四页同步抬档并重算指纹。
+# 2026-12-19：需求列表分页改用 TinyVUE 外观（tasks.pager.* 词条），四页同步抬档。
+# 2026-12-19：知识列表分页器新增 knowledge.pagination_total 词条，四页同步抬档。
+# 2026-12-19：知识概览去掉未关联统计卡，删除 knowledge.stats_unlinked 词条，四页同步抬档。
+# 2026-12-19：Loop 卡片环形图新增 skills.ring_* 词条，四页同步抬档。
+# 2026-12-20：事件工具栏搜索占位与按钮文案改为「检索事件…」「查找」，四页同步抬档。
+# 2026-12-20：能效首卡拆出「净流入」与「头条：」词条，四页同步抬档。
+# 2026-12-20：精选 Loop 新增换一换词条、仓库在用补量词「个」，四页同步抬档。
+# 2026-12-20：技能市场卡片新增「个 Loop / 仓库在用」计数词条，「全部 Agent」「查找技能」文案对齐原型，四页同步抬档。
+# 2026-12-20：技能市场分页器改为 TinyVUE 外观，新增 skills.pager_* 词条，四页同步抬档。
+# 2026-12-20：Loop 详情返回按钮文案改为「返回」，四页同步抬档。
+# 2026-12-20：插件市场分页器改为 TinyVUE 外观，新增 plugins.pager_* 词条，四页同步抬档。
+# 2026-12-20：插件详情返回按钮文案改为「返回」，四页同步抬档。
+# 2026-12-20：运行时引擎列表新增分页器词条（runtimes.pager.*），四页同步抬档。
+# 2026-12-20：复制 Loop 按钮文案改为「复制Loop」/「Copy Loop」，详情面包屑新增 loop_detail，四页同步抬档。
+# 2026-12-20：Loop 环图三阶段英文文案改为 Planner / Generactor / Validator，四页同步抬档。
+# 2026-12-20：Loop 卡片环心类别词新增 ring_center_ops（按领域显示 研发/运营），四页同步抬档。
+# 2026-12-21：工作台文案统一把「场景」改称「Loop」，四页同步抬档。
+# 2026-12-22：工作台页面级空态新增空态/搜索无结果文案，四页同步抬档。
+# 2026-12-22：知识页新增按钮文案前加 +，四页同步抬档。
+# 2026-12-22：对话页助手名称新增 workbench.assistant 词条，四页同步抬档。
+# 2026-12-23：Loop 阶段文案去掉「需求」前缀（理解/实施/验证），四页同步抬档。
+# 2026-12-23 轮1219-2 第3次吸收：dev 10ae4865ce（Loop 卡片/表格视图）合入后与
+# 本轮 1219-2 词条并集成一棵树（双侧独立抬档，并集再抬一档），重算指纹。
 CACHE_VER = {
-    # 2026-12-21 轮1218-1 R1（MR !4348 D1 整改）：events 补 log_env_missing zh/en 两键，
-    # 四页同步抬档并重算指纹（key 此前只写在视图中文 DEFAULTS，语言包缺键）。
-    # 2026-12-22 轮1219-1 squash 合并：#7346（chat stop/stopped/stop_failed）与
-    # #7659（dashboard recommend_use_fallback_default(_hint)）两批 zh/en 词条
-    # 并集成一棵树，四页同步抬档并重算指纹（双侧独立抬到同号，并集再抬一档）。
-    'index.html': ('236', '53'),
-    'admin.html': ('20261222-2', '20261114-23'),
-    'register.html': ('189', '45'),
-    'forgot.html': ('189', '45'),
+    'index.html': ('269', '53'),
+    'admin.html': ('20261223-3', '20261114-23'),
+    'register.html': ('222', '45'),
+    'forgot.html': ('222', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

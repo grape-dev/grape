@@ -115,10 +115,17 @@ def _resolve_repo_key(repo: str) -> str:
             c = _db.cursor()
             row = c.execute(f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_rks))}) LIMIT 1",
                             _rks).fetchone()
-            if row:
-                return row[0]
+        if row:
+            return row[0]
+        # Issue #7244：非托管仓不再「静默回落」——留下一行可检索的结构化告警；
+        # repo_key 字段供 Loki 过滤，与路由侧 hosted 守卫（403 unhosted）同源判据。
+        log.warning("_resolve_repo_key: repo not in managed_repos repo=%s repo_key=%s",
+                    repo, rk, extra={"repo": repo, "repo_key": rk})
     except Exception as exc:
-        log.warning(f"_resolve_repo_key failed repo={repo}: {type(exc).__name__}: {exc}")
+        log.warning(f"_resolve_repo_key failed repo={repo} repo_key={rk}: "
+                    f"exc_type={type(exc).__name__}: {exc}",
+                    extra={"repo": repo, "repo_key": rk,
+                           "exc_type": type(exc).__name__})
     return rk
 
 
@@ -545,12 +552,29 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
     return {"scenes": scenes, "total": total}
 
 
-@router.get("/with-pipeline", operation_id="scenes_with_pipeline", summary="List scenes with pipeline", description="Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.")
+def _require_hosted_repo_read(
+        repo: str = "",
+        user: dict = Depends(get_current_user_or_api_key)) -> None:
+    """仓库级读接口的非托管判定（Issue #7244：失败语义可判别）。
+
+    与 ``deps.check_repo_access`` 同口径：session_token / api_key 的 403 语义由作用域
+    校验独占，本守卫只管 JWT / takeover 通道。``is_repo_hosted`` 在探针失败时按已托管
+    放行，避免把「本进程繁忙」误报成不可重试的 403（#4246 三态口径）。
+    """
+    if not repo or is_worker_or_api_key(user):
+        return
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(repo):
+        raise UnhostedRepoError(owner=repo)
+
+
+@router.get("/with-pipeline", operation_id="scenes_with_pipeline", summary="List scenes with pipeline", description="Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort/created_by like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.", dependencies=[Depends(_require_hosted_repo_read)])
 def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key), repo: str = "",
                               page: Optional[int] = Query(default=None, ge=1),
                               page_size: int = Query(default=20, ge=1, le=100),
                               q: str = Query(default="", max_length=100),
-                              sort: str = Query(default="id", pattern="^(id|latest)$")):
+                              sort: str = Query(default="id", pattern="^(id|latest)$"),
+                              created_by: str = Query(default="", max_length=100)):
     """返回场景列表 + 各场景流水线配置（含描述、工作分支、创建人）。
 
     优化：get_scenes 已在单次 DB 查询中返回 nodes_json，直接复用，
@@ -561,6 +585,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     - page>=1：SQL LIMIT/OFFSET + ORDER BY（含置顶序），total 走 COUNT
     - 技能显示名解析（enrich）只跑当前页，不再为看不到的页付解析成本
     - q/sort 与 /scenes 完全同参同语义（name/display_name/description LIKE + 置顶序）
+    - created_by（「个人」作用域）：按创建人精确过滤，列表与 total 同条件，
+      前端只在切换作用域时传参，不传即全仓
     """
     from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
     from src.kernel.repo_key import to_repo_key
@@ -573,16 +599,19 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
         page_size = 20
     if not isinstance(q, str):
         q = ""
+    if not isinstance(created_by, str):
+        created_by = ""
+    created_by = created_by.strip()
     if sort not in ("id", "latest"):
         sort = "id"
     # total 恒返回（COUNT 不拉 nodes_json）；不带 page 时与数组长度一致
-    _total = _count_scenes_from_db(repo_key, q=q)
+    _total = _count_scenes_from_db(repo_key, q=q, created_by=created_by)
     if page is not None:
         _start = (page - 1) * page_size
         scene_list = get_scenes(repo_key=repo_key, limit=page_size, offset=_start,
-                                q=q, sort=sort)
+                                q=q, sort=sort, created_by=created_by)
     else:
-        scene_list = get_scenes(repo_key=repo_key, q=q, sort=sort)
+        scene_list = get_scenes(repo_key=repo_key, q=q, sort=sort, created_by=created_by)
 
     # Issue #980：显示名解析统一走共用 skill_display 层（skill_id 优先 →
     # (scope, skill_name) → user/repo 上下文 → official 兜底），三档同名技能
@@ -649,7 +678,19 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     # 不能再取 len(result) —— 那是当前页条数，会让前端分页条永远只显示 1 页）
     if not _total:
         _total = len(result)
-    return {"scenes": result, "total": _total}
+    # 分段控件同时显示「全部」与「个人」条数，而一次请求只服务一个作用域：
+    # 未按人过滤时补算个人 COUNT，按人过滤时补算全部 COUNT（沿用同一检索词 q），
+    # 前端切换作用域会重挂视图，另一个计数只能靠同一响应带回。
+    _me = str(user.get("username") or "").strip()
+    _mine_total = None
+    _all_total = None
+    if _me:
+        if created_by:
+            _all_total = _count_scenes_from_db(repo_key, q=q)
+        else:
+            _mine_total = _count_scenes_from_db(repo_key, q=q, created_by=_me)
+    return {"scenes": result, "total": _total, "mine_total": _mine_total,
+            "all_total": _all_total}
 
 
 class PinSceneRequest(BaseModel):

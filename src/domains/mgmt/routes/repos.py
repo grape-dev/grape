@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
@@ -1218,8 +1218,42 @@ def _reauth_hint(provider: str, user: dict) -> "tuple[str, str]":
             "credential_invalid")
 
 
-@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
-def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = ""):
+_LOCAL_DEMO_REPO_KEY = "gitcode:grape-local-demo/developer-portal"
+_LOCAL_DEMO_DESCRIPTION = "Local demo: Developer Portal"
+
+
+def _ensure_and_list_local_demo_repos(request: Request | None, user: dict, org_id: str = "", q: str = "") -> list[dict]:
+    """Loopback sqlite read path that upserts the local demo fixture rows for the current user, then lists them."""
+    if request is None or request.client is None:
+        return []
+    loopback = {"127.0.0.1", "::1"}
+    if request.client.host not in loopback or request.url.hostname not in loopback | {"localhost"}:
+        return []
+    from src.kernel.mysql_compat import get_db_backend
+    from src.kernel.security_config import is_production
+
+    if is_production() or get_db_backend() != "sqlite":
+        return []
+    uid = user["id"]
+    try:
+        user_db.ensure_local_demo_repo(uid, _LOCAL_DEMO_REPO_KEY, _LOCAL_DEMO_DESCRIPTION)
+    except Exception:  # noqa: BLE001 - 补齐失败时只是没有演示仓，不阻断仓库列表
+        log.warning("local demo repo ensure failed", exc_info=True)
+    rows = [row for row in user_db.get_user_repos(uid)
+            if row["repo_key"] == _LOCAL_DEMO_REPO_KEY
+            and row.get("description") == _LOCAL_DEMO_DESCRIPTION and row.get("is_join")]
+    if not rows:
+        return []
+    return [
+        {**row, "is_local_demo": True, "can_host": False}
+        for row in _filter_repos(uid, rows, org_id=org_id, q=q)
+        if row["in_managed"] and not row["is_hosted"]
+    ]
+
+
+@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate (local loopback sqlite requests first upsert the local demo fixture cache rows). Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
+def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = "",
+                     request: Request = None):
     """获取用户可操作仓库列表：优先从 user_repos 缓存读取（stale-while-revalidate）。
 
     - 缓存未过期：直接返回（~10ms，不回源）。
@@ -1312,7 +1346,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         #        「…已隐藏其仓库…」；member / sync 同口径。
         _hint = "绑定的登录渠道不是代码托管平台——绑定 Gitee/GitCode 等代码平台后，仓库会显示在这里"
         return {
-            "repos": [],
+            "repos": _ensure_and_list_local_demo_repos(request, user, _filter_org_id, q),
             "_no_vcs_binding": True,
             **(_notice or {"hint": _hint}),
         }
@@ -1466,7 +1500,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
 
 @router.post("/sync", operation_id="repos_sync", summary="Sync repo list from VCS", description="Manually syncs the repository list from VCS, refreshes the user_repos cache and probes/cleans stale managed records.")
 @audited
-def sync_repos(user: dict = Depends(require_org_member)):
+def sync_repos(user: dict = Depends(require_org_member), request: Request = None):
     """手动从 VCS 同步仓库列表，刷新 user_repos 缓存，并探活清理失效托管记录。
 
     组织隔离：同步 GitCode 全量到 user_repos 缓存，但返回时按当前组织过滤
@@ -1492,6 +1526,12 @@ def sync_repos(user: dict = Depends(require_org_member)):
     _notice_sync = _credential_broken_notice(
         {p for p in _broken_sync if _is_platform_visible_sync(p)}, _broken_reason_sync)
     if not _providers:
+        from src.domains.mgmt.user.org_db import is_org_personal
+
+        org_id = user.get("org_id", "")
+        demos = _ensure_and_list_local_demo_repos(request, user, "" if is_org_personal(org_id) else org_id)
+        if demos:
+            return {"repos": demos, **_notice_sync}
         _broken = sorted(_broken_sync)   # 与上面的 notice 共用同一集合，别算两遍
         if _broken:
             _first = _broken[0]
@@ -6063,17 +6103,57 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     return {"message": "已移除仓库，并已清空全部相关数据"}
 
 
-@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", description="Reads the authoritative project-knowledge baseline for a repository: files (full text) + meta (commit/branches/updated/degraded). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
+class ProjectInfoFileEntry(BaseModel):
+    path: str
+    bytes: int
+    available: bool
+    reason_code: str
+
+
+class ProjectInfoDegradedReason(BaseModel):
+    code: str | None = None
+    detail: str | None = None
+    stage: str | None = None
+
+
+class ProjectInfoFallbackEntry(BaseModel):
+    source: str | None = None
+    command: str | None = None
+
+
+class ProjectInfoMeta(BaseModel):
+    """meta 的已知字段显式入契约；其余构建期字段（build_ms 等）透传。"""
+    model_config = ConfigDict(extra="allow")
+    engine_version: str | None = None
+    degraded: bool | None = None
+    note: str | None = None
+    degraded_reason: ProjectInfoDegradedReason | None = None
+    fallback: list[ProjectInfoFallbackEntry] | None = None
+    sections_available: dict[str, bool] | None = None
+
+
+class ProjectInfoResponse(BaseModel):
+    repo_key: str
+    files: dict[str, str] = Field(default_factory=dict)
+    files_index: list[ProjectInfoFileEntry] = Field(default_factory=list)
+    meta: ProjectInfoMeta = Field(default_factory=ProjectInfoMeta)
+
+
+@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
 def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key)):
     """读取仓库的权威项目知识基线（repo 全局，多机共享，见 multi-issue-isolation-design.md §2.4）。
 
-    返回 files（全文）+ meta（commit/branches/updated/degraded）。无基线 → 空 files + meta。
+    返回 files（path->content 字典）+ files_index（列表投影）+ meta（commit/branches/updated/degraded）。无基线 → 空 files + meta。
 
     #219 按需获取：支持会话 token（tk_）——要求仓库作用域匹配（防绑 A 读 B）；
     JWT / API Key 用户维持现状（依赖 x-token-scope 的 user 通道）。
     """
     from src.kernel.repo_key import split_owner_repo, to_repo_key
-    from src.domains.runtime.public import load_project_info
+    from src.domains.runtime.public import (
+        build_project_info_files_index,
+        load_project_info,
+        normalize_project_info_response,
+    )
     # 前缀必须解析真实平台：裸 to_repo_key 默认 gitcode:，gitee/github 托管仓会读错 key
     # （2026-11-14 实锤：gitee:<ACCOUNT>/... 的 project-info 返回 gitcode: 前缀 + 空基线）
     from src.domains.mgmt.user.db import resolve_managed_repo_key
@@ -6094,7 +6174,9 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
     files, meta = load_project_info(repo_key)
-    return {"repo_key": repo_key, "files": files, "meta": meta}
+    files, meta = normalize_project_info_response(files, meta)
+    files_index = build_project_info_files_index(files, meta)
+    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta}
 
 
 class SceneRecommendConfigBody(BaseModel):

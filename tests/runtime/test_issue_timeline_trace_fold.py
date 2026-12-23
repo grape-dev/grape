@@ -187,6 +187,53 @@ def test_issue_detail_route_wires_trace_origins():
     assert "attach_trace_origins_for(" in body
 
 
+def test_agent_events_route_wires_trace_origins():
+    """Agent 事件列表把 recent_events 交给共享装配，且装配在 db_lock 之外调用。
+
+    A11 整改后 mgmt 不再自取 runtime 句柄：装配统一走 runtime/public 入口
+    `_rt_agents.attach_event_trace_origins`（域内自持读通道与锁）。
+    """
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    tree = ast.parse(
+        (root / "src/domains/mgmt/routes/agents.py").read_text(encoding="utf-8"))
+
+    class _Finder(ast.NodeVisitor):
+        def __init__(self):
+            self.hits = []
+            self._withs = []
+
+        def visit_With(self, node):
+            self._withs.append(ast.unparse(node.items[0].context_expr))
+            self.generic_visit(node)
+            self._withs.pop()
+
+        def visit_Call(self, node):
+            fn = node.func
+            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+            if name == "attach_event_trace_origins":
+                self.hits.append(
+                    ([ast.unparse(a) for a in node.args], list(self._withs)))
+            self.generic_visit(node)
+
+    finder = _Finder()
+    finder.visit(tree)
+    assert len(finder.hits) == 1, "Agent 事件列表应只有一处留痕装配调用"
+    args, withs = finder.hits[0]
+    assert "recent_events" in args, "留痕装配必须接收 recent_events"
+    assert not any("db_lock" in w for w in withs), "留痕装配不得在 db_lock 内调用"
+
+    # 跨域红线：路由不得再直连 runtime 域库（db_pair 调用）或旧模块路径（CS3-01）。
+    tree_calls = {
+        getattr(n.func, "id", None) or getattr(n.func, "attr", None)
+        for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert "db_pair" not in tree_calls, "A11：mgmt 路由不得自取 runtime 域句柄直查 events 表"
+    assert "src.api.pipeline_status" not in ast.unparse(tree), \
+        "CS3-01：旧模块路径须清零"
+
+
 def test_trace_origins_noop_on_empty_input():
     from src.domains.runtime.routes.pipeline import _attach_trace_origins
 
@@ -232,7 +279,9 @@ def test_resolver_links_stalled_blocked_through_agent_tasks():
     ])
     lock = _CountingLock()
     got = trace_origin_resolver(_FakeDb(cur), lock)([501, 502, 503, 504])
-    assert got == {501: 500, 502: 500, 504: 500}
+    assert got[501]["origin"] == 500 and got[502]["origin"] == 500
+    assert got[504]["origin"] == 500
+    assert 503 not in got or not got[503]["origin"], "无法反查时不得臆造 origin"
     assert lock.uses == 1, "两次补查必须在同一把锁内完成（CS7-02）"
     assert len([q for q, _ in cur.queries if "FROM agent_tasks" in q]) == 1, \
         "task_id 反查应合并成一次查询"
@@ -243,8 +292,69 @@ def test_resolver_skips_task_query_when_payload_has_event_seq():
 
     cur = _FakeCursor([("FROM events", [(601, '{"event_seq": 600}')])])
     got = trace_origin_resolver(_FakeDb(cur), contextlib.nullcontext())([601])
-    assert got == {601: 600}
+    assert got[601]["origin"] == 600
     assert not [q for q, _ in cur.queries if "FROM agent_tasks" in q]
+
+
+def test_resolver_resolves_receipt_origin_and_kind_from_failed_event_seq():
+    """失败/挂起回执用 failed_event_seq 指向原执行，receipt_kind 供前端区分结论。"""
+    from src.domains.runtime.pipeline_status import trace_origin_resolver
+
+    cur = _FakeCursor([("FROM events", [
+        (701, '{"receipt_kind": "failed", "failed_event_seq": 690}'),
+        (702, '{"receipt_kind": "unconsumed_hold", "failed_event_seq": 0}'),
+    ])])
+    got = trace_origin_resolver(_FakeDb(cur), contextlib.nullcontext())([701, 702])
+    assert got[701] == {"origin": 690, "receipt_kind": "failed"}
+    assert got[702] == {"origin": 0, "receipt_kind": "unconsumed_hold"}
+    assert not [q for q, _ in cur.queries if "FROM agent_tasks" in q]
+
+
+def test_resolver_keeps_disposal_out_of_receipt_origins():
+    """处置留痕也带 failed_event_seq，但它不是回执：不得并入失败行而消失在时间线。"""
+    from src.domains.runtime.pipeline_status import trace_origin_resolver
+
+    cur = _FakeCursor([("FROM events", [
+        (902, '{"event_seq": null, "failed_event_seq": 880, "task_id": ""}'),
+    ])])
+    got = trace_origin_resolver(_FakeDb(cur), contextlib.nullcontext())([902])
+    assert got[902] == {"origin": 0, "receipt_kind": ""}
+    assert not [q for q, _ in cur.queries if "FROM agent_tasks" in q]
+
+
+def test_receipt_rows_project_kind_and_origin_without_payload():
+    """看板行 payload 为空：投影仍保留 receipt_kind，并把 failed_event_seq 解成 origin。"""
+    from src.domains.runtime.pipeline_status import attach_trace_origins
+
+    events = [
+        {"seq": 690, "event_type": "agent_execution", "actor": "grape-bot", "status": "failed"},
+        {"seq": 701, "event_type": "runtime_blocked", "actor": "grape-runtime",
+         "status": "completed", "payload": ""},
+    ]
+
+    def load(seqs):
+        assert seqs == [701]
+        return {701: {"origin": 690, "receipt_kind": "failed"}}
+
+    attach_trace_origins(events, origin_loader=load)
+    row = events[1]
+    assert row["is_trace"] is True and row["trace_kind"] == "blocked"
+    assert row["receipt_kind"] == "failed"
+    assert row["origin_event_seq"] == 690
+    # 回执不是重派/停滞留痕，不并入原事件行的 trace_marks 徽标
+    assert "trace_marks" not in events[0]
+
+
+def test_receipt_without_payload_is_still_marked_even_when_origin_unknown():
+    """挂起回执 failed_event_seq=0：仍要下发 receipt_kind，否则看板回落成「执行阻塞」。"""
+    from src.domains.runtime.pipeline_status import attach_trace_origins
+
+    events = [{"seq": 801, "event_type": "runtime_blocked", "source": "system",
+               "status": "completed", "payload": ""}]
+    attach_trace_origins(
+        events, origin_loader=lambda seqs: {801: {"origin": 0, "receipt_kind": "unconsumed_hold"}})
+    assert events[0]["receipt_kind"] == "unconsumed_hold"
+    assert "origin_event_seq" not in events[0]
 
 
 def test_payload_projection_is_never_overwritten():
@@ -293,7 +403,10 @@ def test_latest_event_consumers_also_exclude_trace_rows():
     body = center[center.index("def _issue_latest_event_status_by_agent("):]
     body = body[:body.index("\ndef ", 10)]
     assert "SYSTEM_TRACE_EVENT_TYPES" in body, "末节点全绿检测未排除留痕"
-    assert body.count("event_type NOT IN ({_trace_ph})") == 2, "内外层只排除了一个"
+    assert body.count("_event_scope_sql(_num_s, \"e") == 2, "内外层只排除了一个"
+    scope = center[center.index("def _event_scope_sql("):]
+    scope = scope[:scope.index("\ndef ", 10)]
+    assert "SYSTEM_TRACE_EVENT_TYPES" in scope and "event_type NOT IN" in scope
 
     brief = pub[pub.index("def latest_event_brief("):]
     brief = brief[:brief.index("\ndef ", 10)]
@@ -395,8 +508,9 @@ def test_guard_rejects_trace_and_allows_real_event():
     from src.domains.runtime.routes import events as ev_mod
 
     class _Cur:
-        def __init__(self, row):
+        def __init__(self, row, payload_rows=()):
             self._row = row
+            self._payload_rows = payload_rows
 
         def execute(self, *a, **k):
             return self
@@ -404,29 +518,74 @@ def test_guard_rejects_trace_and_allows_real_event():
         def fetchone(self):
             return self._row
 
+        def fetchall(self):
+            return self._payload_rows
+
         def close(self):
             return None
 
     class _Db:
-        def __init__(self, row):
-            self._cur = _Cur(row)
+        def __init__(self, row, payload_rows=()):
+            self._cur = _Cur(row, payload_rows)
 
         def cursor(self, *a, **k):
             return self._cur
 
     real = {"event_type": "issue_opened", "source": "gitcode", "actor": "user"}
     trace = {"event_type": "runtime_retry", "source": "system", "actor": "grape-runtime"}
-    orig_db = ev_mod._rt_db
+    orig_proxy = ev_mod._rt_db
     try:
         ev_mod._rt_db = _Db((real["event_type"], real["source"], real["actor"]))
         ev_mod._guard_trace_target(1)  # 普通事件放行
 
-        ev_mod._rt_db = _Db((trace["event_type"], trace["source"], trace["actor"]))
+        ev_mod._rt_db = _Db((trace["event_type"], trace["source"], trace["actor"]),
+                            payload_rows=[(2, '{"event_seq": 7}')])
         import pytest
         from fastapi import HTTPException
         with pytest.raises(HTTPException) as ei:
             ev_mod._guard_trace_target(2)
         assert ei.value.status_code == 409
         assert ei.value.detail["error_code"] == "TRACE_EVENT_NOT_EXECUTABLE"
+        assert ei.value.detail["origin_event_seq"] == 7, "拒绝回执必须给出原事件号"
     finally:
-        ev_mod._rt_db = orig_db
+        ev_mod._rt_db = orig_proxy
+
+
+def test_public_entry_attaches_receipt_without_domain_handle():
+    """A11/CS3-01 整改入口行为级回归：runtime/public 的
+    attach_event_trace_origins 只递 events 列表即可完成回执装配，
+    读通道由域内 _any_cursor 提供（mgmt 不再自带 runtime 句柄）。
+    """
+    from src.domains.runtime import public as rt_public
+
+    cur = _FakeCursor(
+        rows_by_sql=[
+            ("SELECT seq, payload FROM events", [(9, '{"receipt_kind": "failed", '
+                                                  '"failed_event_seq": 7}')]),
+            ("SELECT id, event_seq FROM agent_tasks", []),
+        ])
+    events = [
+        {"seq": 7, "event_type": "task_dispatch", "status": "completed"},
+        {"seq": 9, "event_type": "runtime_blocked", "actor": "grape-runtime",
+         "status": "completed"},
+    ]
+
+    orig_cursor = rt_public._any_cursor
+
+    @contextlib.contextmanager
+    def _fake_cursor():
+        yield cur
+
+    rt_public._any_cursor = _fake_cursor
+    try:
+        rt_public.attach_event_trace_origins(events)
+    finally:
+        rt_public._any_cursor = orig_cursor
+
+    trace = events[1]
+    assert trace["is_trace"] is True
+    assert trace["receipt_kind"] == "failed", "失败回执必须携带 receipt_kind"
+    assert trace["origin_event_seq"] == 7, "失败回执必须回指原执行事件"
+    # 回执是终结结论而非「阻塞」留痕：不并入原事件行的 trace_marks 徽标，
+    # 原执行行保持成功语义（Issue #7421）
+    assert "trace_marks" not in events[0]

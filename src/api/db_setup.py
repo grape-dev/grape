@@ -15072,6 +15072,22 @@ register_migration(
     post_check=_post_chat_plugins_columns,
 )
 
+# ===== Issue #7374：Chat 会话软删除列（202612230001）=====
+# deleted_at（NULL=存活）/ deleted_by（操作人）供删除审计与会话列表过滤。
+# 补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.chat_conversation_soft_delete import (  # noqa: E402
+    add_chat_conversation_soft_delete_columns as _fn_chat_conv_soft_delete,
+    verify_chat_conversation_soft_delete_columns as _post_chat_conv_soft_delete,
+)
+register_migration(
+    version="202612230001",
+    name="issue7374-chat-conversation-soft-delete",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_chat_conv_soft_delete,
+    post_check=_post_chat_conv_soft_delete,
+)
+
 # ===== Issue #5509：插件安装归属三档（202612040006，dev 合并后改号：001/002 已被 dev 盖章占用）=====
 # grape_t_plugin_registry 补 scope/owner_id，唯一键改 (name,scope,owner_id)，
 # 存量行归一 org 档（全量可见不变）。重建表迁移住 mgmt 域 migrations。
@@ -15748,7 +15764,7 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
-# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210001）=====
+# ===== Issue #7401：存量组织场景补齐缺失的标准模板节点（202612210003）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
@@ -15761,14 +15777,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210001",
+            "migration": "202612210003",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210001",
+    version="202612210003",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -15794,7 +15810,7 @@ register_migration(
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 
-# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210002）=====
+# ===== Issue #6734：runtime_credentials worker 总并发上限列（202612210004）=====
 # 引擎级 agent_runtimes.max_concurrent 之外，凭据（worker）维度补总并发上限：
 # 同 credential_id 下全部引擎 active 合计达上限即 worker_saturated 拒绝新认领。
 # 0/空=不限额，存量行为不变。新装库由 runtime/schema_ddl.runtime_credentials 带列，
@@ -15804,7 +15820,7 @@ from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
 register_migration(
-    version="202612210002",
+    version="202612210004",
     name="issue6734-runtime-credential-max-concurrent",
     kind="safe",
     domains=("runtime",),

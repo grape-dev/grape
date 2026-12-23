@@ -354,7 +354,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         # public 面逐批增长而镜像未跟随）。语义效应单向：provider.decide_mode 对 public
         # 原语恒取 lib（本期无 remote 传输通道），补齐后不再有原语落进默认 remote 分支。
         "a2a_active_dup_rows", "a2a_active_event_rows", "a2a_storm_event_times",
-        "a2a_storm_skip_rows", "a2a_window_dedup_rows", "acquire_distributed_lock",
+        "a2a_storm_skip_rows", "a2a_window_dedup_rows", "a2a_previous_event_row",
+        "acquire_distributed_lock",
         "agent_runtime_health_snapshot_any", "agent_session_row",
         "agent_sessions_with_runtime", "agent_task_activity_rows_any",
         "agent_types_search_global", "aggregate_skill_consistency",
@@ -368,6 +369,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "canonical_engine", "chat_conversations_delete_by_im_channel_any",
         "chat_session_ddl", "claim_meta_lease", "cleanup_expired_distributed_locks",
         "cleanup_scene_engine_bindings", "clear_event_active_guard",
+        "clear_issue_conversation_ref_any",
         "clone_auth_scheme_for", "cloud_sandbox_inflight_claims",
         "cloud_sandboxes_active_count", "cloud_sandboxes_capacity_count",
         "columns_exist",

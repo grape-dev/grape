@@ -53,10 +53,6 @@
             :style="{
               borderColor: current === key ? p.color : undefined,
               background: current === key ? p.bg : undefined,
-              boxShadow:
-                current === key
-                  ? '0 8px 24px color-mix(in srgb, ' + p.color + ' 16%, transparent)'
-                  : undefined,
             }"
             @click="p.disabled ? null : (current = key)"
           >
@@ -1260,12 +1256,13 @@ load()
   gap: 4px;
   padding: 4px 12px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 10px;
   background: transparent;
   /* <button> 不会继承链接的内联色，不写死就落回 UA 默认黑（暗色下等于看不见） */
   color: var(--c-text-2);
   font-family: inherit;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   text-decoration: none;
 }

@@ -23,6 +23,7 @@ from src.kernel.self_loop_guard import (
     COMMENT_EVENT_TYPES,
     SELF_LOOP_EVENT_TYPES,
 )
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
 # bot 可代发、需进台账/受控清除的 issue 事件族（建单/编辑/关闭/重开/指派/标签）
 OUTBOUND_ISSUE_EVENT_TYPES = (
@@ -33,6 +34,19 @@ OUTBOUND_ISSUE_EVENT_TYPES = (
 # 台账命中 / 受控清除可见的事件族 = 自循环拦截集合 ∪ 可代发 issue 事件族。
 # 仅用于「台账坐标提取 / 是否已被拦截」的读写侧，不用于自循环拦截决策。
 LEDGER_EVENT_TYPES = SELF_LOOP_EVENT_TYPES | frozenset(OUTBOUND_ISSUE_EVENT_TYPES)
+
+# 通用近窗去重排除的事件类型：a2a_event 与评论族各有更精确的去重窗口；
+# 审计/系统留痕事件（admin_action、assignee_changed、takeover、cross_scene_handoff、
+# skill_resolve_failed、runtime_retry/stalled/blocked/disposal）不是入站执行事件。
+# 两者既不参与 (repo_key, issue_id, agent_type) + 60s 通用近窗，也不作为命中源。
+GENERIC_DEDUP_EXEMPT_EVENT_TYPES = (
+    frozenset({
+        "a2a_event", "admin_action", "assignee_changed", "takeover",
+        "cross_scene_handoff", "skill_resolve_failed",
+    })
+    | COMMENT_EVENT_TYPES
+    | frozenset(SYSTEM_TRACE_EVENT_TYPES)
+)
 
 # Issue #5365：评论事件的 parent/loop 上下文元数据键（挂在 event payload 上）。
 PARENT_COMMENT_ID_KEY = "parent_comment_id"
@@ -96,6 +110,7 @@ def is_comment_loop_exceeded(loop_depth) -> bool:
 __all__ = [
     "COMMENT_EVENT_TYPES",
     "SELF_LOOP_EVENT_TYPES",
+    "GENERIC_DEDUP_EXEMPT_EVENT_TYPES",
     "OUTBOUND_ISSUE_EVENT_TYPES",
     "LEDGER_EVENT_TYPES",
     "PARENT_COMMENT_ID_KEY",

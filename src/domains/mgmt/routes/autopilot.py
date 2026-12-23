@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel, field_validator
 
-from src.api.deps import get_current_user, check_repo_access, check_repo_write_access
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 
 from src.kernel.config import log
 
@@ -483,7 +483,7 @@ class UpdateTaskBody(BaseModel):
 
 @router.get("/tasks")
 def list_tasks(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     repo_key: str = Query("", description="按仓库筛选"),
     enabled: Optional[int] = Query(None, description="按启用状态筛选 (0/1)"),
 ):
@@ -578,7 +578,7 @@ def list_tasks(
 
 @router.get("/skill-candidates")
 def list_skill_candidates(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     repo_key: str = Query("", description="当前仓库 repo_key（owner/repo 或 provider:owner/repo）"),
     q: str = Query("", description="搜索词（skill_name/display_name/description）"),
     scope: str = Query("", description="按作用域过滤：repo / official / user；空 = 不过滤"),
@@ -601,7 +601,7 @@ def list_skill_candidates(
 
 
 @router.get("/tasks/{task_id}")
-def get_task(task_id: int, user: dict = Depends(get_current_user)):
+def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """获取单个自动化任务详情。"""
     _check_task_access(user, task_id)
     with db_lock:
@@ -614,6 +614,7 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     task = _row_to_task(row)
+    task["display_name"] = _skill_display_name(task.get("skill_name") or "")
     # 引擎绑定真实性同步 §5.1b：详情同样带 engine_detached 提示（与列表口径一致）
     try:
         from src.domains.runtime.public import get_detached_engine_hints
@@ -648,7 +649,7 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
 
 @router.post("/tasks")
 @audited
-def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
+def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """创建自动化任务。"""
     # 规范化 repo_key：平台必须跟用户选的走，绝不拿同名仓顶替平台。
     # 旧实现把前缀剥掉，在 get_managed_repos 返回的 set 里找「同 base 的任意一行」命中即用：
@@ -718,7 +719,7 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
 
 @router.put("/tasks/{task_id}")
 @audited
-def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user)):
+def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """更新自动化任务（部分更新）。"""
     # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
     if body.repo_key is not None and not body.repo_key.strip():
@@ -809,7 +810,7 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
 
 @router.delete("/tasks/{task_id}")
 @audited
-def delete_task(task_id: int, user: dict = Depends(get_current_user)):
+def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """删除自动化任务（同时删除关联执行记录）。"""
     _check_task_access(user, task_id, "repo.autopilot.delete")
     # P3-5h：autopilot_executions 在 runtime 域（task 本身是 mgmt 域，仍本地删）。
@@ -836,7 +837,7 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user)):
 
 @router.post("/tasks/{task_id}/trigger")
 @audited
-async def trigger_task(task_id: int, user: dict = Depends(get_current_user)):
+async def trigger_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """手动触发自动化任务执行。"""
     _check_task_access(user, task_id, "repo.autopilot.trigger")
     from src.domains.runtime.public import trigger_task_now
@@ -848,7 +849,7 @@ async def trigger_task(task_id: int, user: dict = Depends(get_current_user)):
 
 @router.get("/executions")
 def list_executions(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     task_id: Optional[int] = Query(None, description="按任务 ID 筛选"),
     status: Optional[str] = Query(None, description="按状态筛选"),
     limit: int = Query(50, ge=1, le=200),
@@ -956,7 +957,7 @@ def list_executions(
     return {"executions": executions, "total": total, "limit": limit, "offset": offset}
 
 @router.get("/executions/{exec_id}/findings")
-def get_findings(exec_id: int, user: dict = Depends(get_current_user)):
+def get_findings(exec_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """获取执行结果的问题列表。"""
     _check_exec_access(user, exec_id)
     # 执行记录归运行域：单行读走归属域原语（任意拓扑）。
@@ -1161,7 +1162,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
 
 @router.post("/executions/{exec_id}/dispatch")
 @audited
-async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user)):
+async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user_or_api_key)):
     """将某个 finding 派发为真实 Issue，走完整流水线。"""
     exec_info = _check_exec_access(user, exec_id, "repo.issue.create")
     log.info(f"[dispatch-debug] body.scene_id={body.scene_id!r} body.title={body.title!r}")
@@ -1192,7 +1193,7 @@ def _check_subscription_table() -> bool:
 
 @router.post("/tasks/{task_id}/subscribe")
 @audited
-def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
+def subscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1211,7 +1212,7 @@ def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
 
 @router.delete("/tasks/{task_id}/subscribe")
 @audited
-def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user)):
+def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """退订任务飞书通知（幂等：不存在也返回成功）。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1224,7 +1225,7 @@ def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"ok": True, "subscribed": False}
 
 @router.get("/tasks/{task_id}/subscription")
-def get_subscription(task_id: int, user: dict = Depends(get_current_user)):
+def get_subscription(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """查询当前用户对此任务的订阅状态（详情页按钮渲染用）。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1241,7 +1242,7 @@ class PolishBody(BaseModel):
 
 @router.post("/polish")
 @audited
-async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user)):
+async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user_or_api_key)):
     """用 LLM 润色巡检指令，返回优化后的指令内容。"""
     if not body.instruction or not body.instruction.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "巡检指令不能为空"})

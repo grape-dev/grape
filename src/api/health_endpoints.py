@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
+from src.api.startup_selfcheck import readiness_install_fields as _observability_readiness_fields
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
@@ -184,9 +185,14 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         except Exception as _dhe:  # noqa: BLE001  # 信号缺失不影响 readiness
             checks["db_status"] = "unknown"
             checks["wal_valid"] = True
+        # Issue #7244：可观测装配自检（request-log middleware + 全局异常处理器）。
+        # 非阻断信号：漏装只降 ok → degraded，让巡检看到，不改 503。
+        status, _observability_fields = _observability_readiness_fields(
+            app, checks, status)
         resp = JSONResponse(
             status_code=http_status,
-            content={"status": status, "checks": checks, "service": service_name},
+            content={"status": status, "checks": checks, "service": service_name,
+                     "observability_install": _observability_fields},
         )
         _readiness_cache["result"] = resp
         _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL

@@ -19,6 +19,7 @@ import uuid as _uuid
 from fastapi import FastAPI, Request
 
 from src.kernel.config import request_id_var, repo_var, user_var, log as _log
+from src.api.startup_selfcheck import REQUEST_LOG_ATTR, mark_request_log_installed
 
 # ── meta URL 自愈探测的进程内缓存（Issue: 压测下 UI 卡顿）───────────────────
 # 每个带登录态的请求原本要同步查 2~3 次 meta（webhook_url / server_base_url），
@@ -118,7 +119,16 @@ def _git_repo_identity_guard(path: str) -> dict | None:
 
 
 def install_request_middleware(app: FastAPI) -> None:
-    """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。"""
+    """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。
+
+    Issue #7244：装配幂等。``build_app`` 已装同一职责的 request-log 中间件
+    （``server_common._attach_request_log``），入口再调本函数不得叠加第二个——两层
+    都会对同一次 5xx 落一条 access-log ERROR，把「一次故障」计成两条。已装即 no-op。
+    """
+
+    if getattr(app.state, REQUEST_LOG_ATTR, False):
+        return
+    mark_request_log_installed(app)
 
     @app.middleware("http")
     async def request_id_and_log_middleware(request: Request, call_next):

@@ -1,0 +1,26 @@
+{
+  "schema": "proj-qa/differential-fixture/v1",
+  "name": "non_discriminative",
+  "why": "base 与 head 同为 exit=0 且观察段逐字一致，夹具无判别力，应 REJECT",
+  "dirs": {
+    "base": {
+      "files": {
+        "check.py": "import sys\nprint('findings=0')\nsys.exit(0)\n"
+      }
+    },
+    "head": {
+      "files": {
+        "check.py": "import sys\nprint('findings=0')\nsys.exit(0)\n"
+      }
+    }
+  },
+  "cmd": "python3 check.py",
+  "timeout": 60,
+  "expect": {
+    "exit": 3,
+    "result": "non_discriminative",
+    "base_exit": 0,
+    "head_exit": 0,
+    "observation_equal": true
+  }
+}

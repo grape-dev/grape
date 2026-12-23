@@ -2,6 +2,15 @@
 
 import json, os, re, sys
 
+from src.kernel.a2a_redispatch_fields import (
+    DISPATCHED_AT_FIELD,
+    PREVIOUS_EVENT_SEQ_FIELD,
+    PREVIOUS_HEAD_SHA_FIELD,
+    REDISPATCH_FIELD,
+    REFRESH_HEAD_SHA_FIELD,
+    SNAPSHOT_AT_FIELD,
+    STALE_FIELD,
+)
 from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 # 能力端口：kernel 不 import src.domains，域实现在装配层 src/api/contracts_wiring.py 绑定。
@@ -1767,6 +1776,38 @@ def _build_soul_section(soul: str, soul_name: str = "", tag: str = "") -> str:
     )
 
 
+def _build_repeat_dispatch_section(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    redispatch = payload.get(REDISPATCH_FIELD)
+    stale = bool(payload.get(STALE_FIELD))
+    refresh_head = str(payload.get(REFRESH_HEAD_SHA_FIELD) or "").strip()
+    if not isinstance(redispatch, dict) and not stale and not refresh_head:
+        return ""
+    lines = ["\n## Repeat dispatch marker (Issue #3964)\n"]
+    if isinstance(redispatch, dict):
+        lines.append(
+            f"- Repeat dispatch for the same Issue and agent: "
+            f"{PREVIOUS_EVENT_SEQ_FIELD}="
+            f"{redispatch.get(PREVIOUS_EVENT_SEQ_FIELD, '-')}; "
+            f"{PREVIOUS_HEAD_SHA_FIELD}="
+            f"{redispatch.get(PREVIOUS_HEAD_SHA_FIELD) or '-'}; "
+            f"{DISPATCHED_AT_FIELD}="
+            f"{redispatch.get(DISPATCHED_AT_FIELD) or '-'}.\n")
+        lines.append(
+            "- Verify the live PR head and latest conclusion before acting, and "
+            "skip work already completed on the prior dispatch.\n")
+    if stale:
+        lines.append(
+            f"- {STALE_FIELD}=true; {SNAPSHOT_AT_FIELD}="
+            f"{payload.get(SNAPSHOT_AT_FIELD) or '-'}; "
+            "the live PR head or latest conclusion could not be read at dispatch, "
+            "so re-check the PR before acting.\n")
+    if refresh_head:
+        lines.append(f"- {REFRESH_HEAD_SHA_FIELD}={refresh_head}.\n")
+    return "".join(lines)
+
+
 def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=None, skill_path="", runtime_id=0,
                  agent_type="", soul="", soul_name=""):
     # Issue #6204：devops 类事件（A2A 交办、队列补派等合成事件）可能不带 payload 键，
@@ -1814,6 +1855,10 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         if pr_num:
             parts.append(f"A2A target PR: #{pr_num}\n")
         parts.append("Continue processing based on the context above.\n")
+
+    _repeat_section = _build_repeat_dispatch_section(payload)
+    if _repeat_section:
+        parts.append(_repeat_section)
 
     # Issue #4842：复核被审 PR 的 qa 注入 head sha 一致性锚点（与
     # repogit._INSPECTOR_AGENTS=("qa",) 对齐），避免把「分支名相同」误判成

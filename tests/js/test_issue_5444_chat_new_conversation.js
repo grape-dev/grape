@@ -1,9 +1,9 @@
 /*
- * Issue #5444 — Chat 新建对话回归（源码级断言）。
+ * Chat 新建对话回归（源码级断言）。
  *
- * 后端修复（MySQL 部分唯一索引 + create_conversation）后，前端必须：
- *   1. 新建会话使用后端返回的新 conversation_id（而非清空当前窗口）；
- *   2. 新建后重载侧栏列表，旧会话保留；
+ * 「新对话」只重置界面，会话在首条消息发出时按需创建：
+ *   1. 点「新对话」不调用创建接口、不刷新侧栏，避免列表堆满空会话；
+ *   2. 首条消息发送时才创建会话，并用后端返回的 conversation_id 继续发送；
  *   3. 切换会话只按该 conv_id 拉取历史；
  *   4. 刷新时 lastConv 已不存在则回退列表首项，不串档。
  */
@@ -40,13 +40,18 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('新建对话使用后端返回的新 id 并重载侧栏', function () {
+check('新建对话只重置界面，不产生空会话', function () {
   const b = fnBody('newConversation');
-  assert.ok(/G\.API\.post\('\/chat\/conversations'/.test(b), '应调用创建会话接口');
-  assert.ok(/currentConvId\.value = d\.conversation_id/.test(b), '应切到新会话 id');
-  assert.ok(/saveLastConv\(d\.conversation_id\)/.test(b), '应记住新会话');
-  assert.ok(/loadConversations\(\)/.test(b), '应重载侧栏列表');
+  assert.ok(!/G\.API\.post/.test(b), '不应调用创建会话接口');
+  assert.ok(!/loadConversations\(/.test(b), '不应重载侧栏列表');
+  assert.ok(/currentConvId\.value = null/.test(b), '应清空当前会话');
   assert.ok(/messages\.value = \[\]/.test(b), '新会话主区应为空');
+});
+
+check('首条消息发送时才创建会话', function () {
+  const b = fnBody('sendChatStream');
+  assert.ok(/G\.API\.post\('\/chat\/conversations'/.test(b), '应在发送时按需创建会话');
+  assert.ok(/currentConvId\.value = d\.conversation_id/.test(b), '应切到新会话 id');
 });
 
 check('刷新/重载时 lastConv 不存在则回退列表首项', function () {

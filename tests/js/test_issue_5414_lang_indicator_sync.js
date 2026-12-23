@@ -114,12 +114,18 @@ check('行为：detail.lang 与 getLang 不一致时仍以 getLang 为准', func
   const zhBtn = {
     textContent: '中',
     active: null,
+    pressed: null,
+    getAttribute: function (name) { return name === 'data-lang' ? 'zh' : null; },
+    setAttribute: function (name, value) { if (name === 'aria-pressed') zhBtn.pressed = value; },
     style: {},
     classList: { toggle: function (_, active) { zhBtn.active = active; } },
   };
   const enBtn = {
     textContent: 'EN',
     active: null,
+    pressed: null,
+    getAttribute: function (name) { return name === 'data-lang' ? 'en' : null; },
+    setAttribute: function (name, value) { if (name === 'aria-pressed') enBtn.pressed = value; },
     style: {},
     classList: { toggle: function (_, active) { enBtn.active = active; } },
   };

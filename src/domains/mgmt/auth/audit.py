@@ -212,6 +212,7 @@ EVENT_TYPES = frozenset({
     "repos_vcs_health_reset",       # 运维清除仓库级 VCS 熔断台账（repos.py::reset_repo_vcs_health，detail 只含状态与计数，不含 token）
     "repos_favorite_add",           # 项目关注（Issue #4962：repos.py::add_repo_favorite，detail 含 repo_key/is_favorite，不含凭据；幂等重复关注也算一次写调用）
     "repos_favorite_remove",        # 取消项目关注（Issue #4962：repos.py::remove_repo_favorite，detail 含 repo_key/is_favorite）
+    "repos_local_demo_ensure",      # GET /repos/member 补齐本地演示仓缓存与托管行（detail 含 repo_key/user_repo/managed_repo）
     "admin_auth_channels_saved",    # admin 保存登录渠道（admin/routes.py）
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）

@@ -5691,6 +5691,51 @@ def mark_user_repo_join(user_id: int, repo_key: str, is_join: bool = True, is_ad
                 (user_id, repo_key, owner, repo, int(is_admin), int(is_join)))
         _mg_db.commit()
 
+def ensure_local_demo_repo(user_id: "str | int", repo_key: str, description: str) -> None:
+    """补齐本地演示仓库的缓存行与托管行。
+
+    仓库同步按平台前缀重建 user_repos，演示仓没有上游来源，重建后不会回来；
+    而「关注」与依赖仓库的界面都以缓存行为前提。这里按 repo_key 单行 upsert，
+    使 loopback 开发环境始终有仓库可验证下拉、搜索与置顶。托管行用 webhook_id=0
+    建出（视为未托管、不缺凭据），不覆盖已有托管状态。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    _provider, owner, repo = parse_repo_key(repo_key)
+    user_created = False
+    user_changed = False
+    managed_created = False
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT description, is_join FROM user_repos WHERE user_id=? AND repo_key=?",
+                  (user_id, repo_key))
+        before = c.fetchone()
+        c.execute("SELECT 1 FROM managed_repos WHERE repo_key=?", (repo_key,))
+        managed_before = c.fetchone()
+        c.execute("UPDATE user_repos SET description=?, is_join=1 WHERE user_id=? AND repo_key=?",
+                  (description, user_id, repo_key))
+        if c.rowcount == 0:
+            user_created = True
+            c.execute(
+                "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, description, is_admin, is_join) "
+                "VALUES (?,?,?,?,?,1,1)", (user_id, repo_key, owner, repo, description))
+        elif before is None or before[0] != description or not before[1]:
+            user_changed = True
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (repo_key, owner, repo, f"{owner}/{repo}"))
+        managed_created = managed_before is None and c.rowcount > 0
+        _mg_db.commit()
+    if user_created or user_changed or managed_created:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("repos_local_demo_ensure", user_id=user_id, operator_id=user_id,
+                      detail={"repo_key": repo_key,
+                              "user_repo": "created" if user_created else ("updated" if user_changed else "unchanged"),
+                              "managed_repo": "created" if managed_created else "existing"})
+        except Exception:  # noqa: BLE001 - 审计失败不回滚已成功的写
+            log.warning(f"Audit repos_local_demo_ensure failed for {repo_key}", exc_info=True)
+
+
 def get_user_repos_synced_at(user_id: int | str) -> str:
     """返回用户仓库缓存的最近同步时间（synced_at），无缓存返回空串"""
     with db_lock:

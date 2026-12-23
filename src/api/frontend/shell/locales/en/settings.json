@@ -98,14 +98,15 @@
   "host": {
     "title": "Hosted Repositories",
     "unhost_title": "Unhost",
-    "unhost_warning": "⚠️ Unhosting removes the webhook created during hosting, cleans the repository-level credentials on Grape (this does not affect your platform account authorization), and deletes all related data for this repository (Issues Center cards, tasks and pipeline/event records, project knowledge baseline, scene bindings, sessions, Agent configs, repo skills, workspace files). This cannot be undone.",
+    "unhost_warning": "⚠️ Unhosting removes the webhook created during hosting, cleans the repository-level credentials on Grape (this does not affect your platform account authorization), and deletes all related data for this repository (Issues Center cards, tasks and pipeline/event records, project knowledge baseline, Loop bindings, sessions, Agent configs, repo skills, workspace files). This cannot be undone.",
     "confirm_remove": "Are you sure you want to unhost {{name}}?\n\n{{scope}}\n\nPlease proceed with caution if you need to keep historical data.",
     "unhost_done": "Unhosted successfully",
     "unhost_failed": "Unhost failed: {{msg}}",
     "select_repo_first": "Please select a repository first",
+    "select_repo_desc": "Select a current repository in the sidebar to configure repository access and LLM credentials.",
     "select_repo": "Select Repository",
     "migrate_title": "Migrate to Another Org",
-    "migrate_desc": "Migrate the repo from the current org to a target org (use after the repo has been transferred on GitCode). Webhook/bot config is preserved (not rebuilt); scene/issue history follows the migration.",
+    "migrate_desc": "Migrate the repo from the current org to a target org (use after the repo has been transferred on GitCode). Webhook/bot config is preserved (not rebuilt); Loop/issue history follows the migration.",
     "migrate_target_owner": "Target Org",
     "migrate_target_repo": "Repo Name",
     "migrate_owner_placeholder": "Select target org",
@@ -117,7 +118,7 @@
     "migrate_personal": "Personal",
     "migrate_btn": "Migrate",
     "migrate_owner_required": "Please select the target org",
-    "migrate_confirm": "Are you sure you want to migrate the repo to {{target}}?\n\nThis will atomically rewrite repo_key and all associated data (hosting, scenes, issues, knowledge baseline, workspace dir). Webhook/bot config is preserved.",
+    "migrate_confirm": "Are you sure you want to migrate the repo to {{target}}?\n\nThis will atomically rewrite repo_key and all associated data (hosting, Loops, issues, knowledge baseline, workspace dir). Webhook/bot config is preserved.",
     "migrate_done": "Migrated successfully: {{newKey}}",
     "migrate_failed": "Migration failed: {{msg}}",
     "repo_access_title": "Repository access",
@@ -158,9 +159,9 @@
     "half_hosted_hint": "Credential incomplete; open Repository access in Settings"
   },
   "scene": {
-    "select_first": "Please select a scene",
-    "applied": "Scene applied",
-    "apply_failed": "Failed to apply scene: {{msg}}"
+    "select_first": "Please select a Loop",
+    "applied": "Loop applied",
+    "apply_failed": "Failed to apply Loop: {{msg}}"
   },
   "notifications": {
     "title": "Notification Preferences",

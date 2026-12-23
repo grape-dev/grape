@@ -70,8 +70,8 @@ test('T5 关闭详情清理详情态', () => {
   assert.match(close, /prQaHtml\.value = ''/, 'closeDetail 未重置 PR QA 面板');
 });
 
-test('T7 详情返回按钮统一走 closeDetail（含场景详情分支）', () => {
-  assert.match(SRC, /@click="closeDetail"/, '详情返回按钮没有绑 closeDetail');
+test('T7 详情返回面包屑统一走 closeDetail（含场景详情分支）', () => {
+  assert.match(SRC, /onClick: closeDetail/, '详情返回面包屑没有绑 closeDetail');
   const back = fnBody('backFromDetail');
   assert.match(back, /_taskDetailFromScene/, '场景详情来源判断缺失');
   assert.match(back, /closeDetail\(\)/, 'backFromDetail 未回到 closeDetail');

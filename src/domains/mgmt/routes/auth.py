@@ -317,6 +317,8 @@ def get_profile(user: dict = Depends(require_no_session_token)):
     repo_platform_links.pop("user_id", None)  # profile 本身已经代表当前用户
 
     return {
+        # 用户 id：自动化等表用 created_by 存 id 而非用户名，前端「我的」归属靠它对齐
+        "id": str(user["id"]),
         "username": user["username"],
         "nickname": acc.get("nickname", "") or user["username"],
         "email": acc.get("email", ""),

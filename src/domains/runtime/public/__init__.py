@@ -3059,7 +3059,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "issue_business_stage_status_any", "issue_state_stage_any", "segment_task_rows_any",
            # A2A 派发门禁读路径（api/a2a_dispatch_guard.py；events / event_skipped 本域）
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
-           "a2a_storm_event_times", "a2a_storm_skip_rows",
+           "a2a_previous_event_row", "a2a_storm_event_times", "a2a_storm_skip_rows",
            "runtime_credentials_gap_rows_any", "runtime_credentials_silent_rows_any",
            "agent_task_activity_rows_any", "runtime_credentials_gap_rows",
            "runtime_credentials_silent_rows", "agent_task_activity_rows",
@@ -3212,12 +3212,13 @@ def record_event_skipped(repo_key: str, issue_id: str, event_type: str, reason: 
 
 _CONV_COLS = ("id", "user_id", "agent_session_id", "runtime_session_id", "user_gitcode_token",
               "repo_key", "im_channel_id", "title", "status", "created_at", "updated_at",
-              "conv_type", "issue_number")
+              "conv_type", "issue_number", "deleted_at", "deleted_by")
 
 
 def list_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) -> list[dict]:
     """按用户列会话（替代 mgmt/kernel 直读 chat_conversations），列与语义同 kernel 版。"""
-    sql = f"SELECT {', '.join(_CONV_COLS)} FROM chat_conversations WHERE user_id=%s"
+    sql = (f"SELECT {', '.join(_CONV_COLS)} FROM chat_conversations "
+           "WHERE user_id=%s AND deleted_at IS NULL")
     args: list[Any] = [user_id]
     if repo_key:
         sql += " AND repo_key=%s"
@@ -3234,6 +3235,7 @@ def list_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) -
         "im_channel_id": r["im_channel_id"], "title": r["title"], "status": r["status"],
         "created_at": r["created_at"], "updated_at": r["updated_at"],
         "conv_type": r["conv_type"] or "general", "issue_number": r["issue_number"] or 0,
+        "deleted_at": r["deleted_at"], "deleted_by": r["deleted_by"] or "",
     } for r in rows]
 
 
@@ -3769,23 +3771,37 @@ _ANY_QUERIES: dict[str, str] = {
         "INSERT INTO chat_conversations (id, user_id, agent_session_id, runtime_session_id, "
         "repo_key, im_channel_id, title, user_gitcode_token, conv_type, issue_number) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
+    # Issue #7374：软删除行（deleted_at 非空）不进入任何列表/业务键检索；按 id 的
+    # conversation_by_id / conversation_owner / conversation_brief / conversation_touch
+    # 仍可命中，供归属校验、审计与内部状态更新。
     'conversations_by_user_repo': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? AND repo_key=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND repo_key=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversations_by_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     # Issue #4183：任务会话按业务键精确检索（不依赖「最近 N 条」窗口，走
     # idx_chat_conv_repo_issue 的部分唯一索引列序），供存在性判断与 1062 兜底共用。
+    # Issue #7374：已软删的任务会话不再命中，避免 ensure 复用已删会话导致「删了又回来」。
     'conversation_by_repo_issue_type': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
-        "WHERE user_id=? AND repo_key=? AND issue_number=? AND conv_type=? LIMIT 1"),
+        "WHERE user_id=? AND repo_key=? AND issue_number=? AND conv_type=? "
+        "AND deleted_at IS NULL LIMIT 1"),
+    # Issue #7374：该 Issue 是否已有被软删的任务会话（任务中心跳转不再静默重建）。
+    'conversation_deleted_by_repo_issue': (
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND repo_key=? AND issue_number=? AND deleted_at IS NOT NULL LIMIT 1"),
     'conversation_by_id': f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE id=?",
+    # Issue #7374：已软删的会话不再是 IM 接入点，未过滤时飞书消息仍会写入已删会话。
     'conversation_by_im_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE im_channel_id=? AND user_id=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE im_channel_id=? AND user_id=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT 1"),
     'conversation_by_im': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE im_channel_id=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE im_channel_id=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT 1"),
     'conversation_brief': (
         "SELECT user_id, repo_key, conv_type, issue_number FROM chat_conversations WHERE id=?"),
@@ -3795,7 +3811,18 @@ _ANY_QUERIES: dict[str, str] = {
     'conversation_clear_im_channel': (
         "UPDATE chat_conversations SET im_channel_id='' WHERE im_channel_id=? AND id!=?"),
     'conversation_set_im_channel': "UPDATE chat_conversations SET im_channel_id=? WHERE id=?",
-    'conversation_delete': 'DELETE FROM chat_conversations WHERE id=?',
+    # Issue #7374：软删（记录操作人/时刻）。任务会话同时把 conv_type 置为 'deleted'：
+    # idx_chat_conv_repo_issue 的 WHERE 限定 conv_type='task'，置空该槽位后同一 Issue
+    # 可再建新的任务会话（否则唯一索引会挡住重建，与「不静默重建」矛盾）。
+    # 同时清空 im_channel_id：已删会话不再是 IM 接入点，保留旧指针会让飞书消息继续
+    # 写入已删会话。仅对尚未删除的行生效（deleted_at IS NULL），重复删除幂等无副作用。
+    'conversation_soft_delete': (
+        "UPDATE chat_conversations SET "
+        "deleted_at=datetime('now'), deleted_by=?, "
+        "im_channel_id='', "
+        "conv_type=CASE WHEN conv_type='task' THEN 'deleted' ELSE conv_type END, "
+        "updated_at=datetime('now') "
+        "WHERE id=? AND deleted_at IS NULL"),
     'message_insert_with_task': (
         "INSERT INTO chat_messages (conversation_id, role, content, task_id, generate_status, plugins) "
         "VALUES (?,?,?,?,?,?)"),
@@ -3912,7 +3939,6 @@ _ANY_QUERIES: dict[str, str] = {
     'messages_page': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
-    'messages_delete_by_conversation': 'DELETE FROM chat_messages WHERE conversation_id=?',
     'repo_im_delete_by_app': 'DELETE FROM repo_im_group_binding WHERE im_app_id=?',
     'bot_seen_delete_by_app': 'DELETE FROM bot_seen_messages WHERE app_id=?',
     'repo_im_flags_latest': (
@@ -3937,6 +3963,8 @@ _ANY_QUERIES: dict[str, str] = {
     'issue_processing_by_number': (
         "UPDATE issue SET status='processing' WHERE repo_key=? AND issue_number=? AND user_id=? "
         "AND status='active'"),
+    'issue_clear_conversation_ref': (
+        "UPDATE issue SET conversation_id='' WHERE conversation_id=?"),
     'agent_type_enable': 'SELECT enable FROM agent_type WHERE agent_type=?',
     'devops_agent_session_row': 'SELECT id, runtime_session_id, status, last_active_at, enable, engine_uid FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
     'devops_agent_session_row_legacy': 'SELECT id, runtime_session_id, status, last_active_at, enable FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
@@ -4282,6 +4310,10 @@ _ANY_QUERIES: dict[str, str] = {
         "result, summary FROM events "
         "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
         "AND agent_type=? ORDER BY seq DESC LIMIT 20"),
+    "a2a_previous_event_row": (
+        "SELECT seq, payload FROM events "
+        "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
+        "AND agent_type=? AND seq<? ORDER BY seq DESC LIMIT 1"),
     "a2a_storm_event_times": (
         "SELECT created_at FROM events WHERE repo_key=? AND issue_id=? "
         "AND event_type='a2a_event' AND agent_type=? ORDER BY seq DESC LIMIT 50"),
@@ -5110,6 +5142,16 @@ def set_issue_scene_cas_any(issue_id, old_scene: str, new_scene: str) -> int:
     return exec_any("issue_scene_set_cas", (new_scene, issue_id, old_scene))
 
 
+def clear_issue_conversation_ref_any(conv_id: str) -> int:
+    """清空指向会话的 issue.conversation_id（任务结果按该键回写），返回影响行数。
+
+    异常向上传播：调用方决定失败语义，不在本原语内静默吞掉悬空引用。
+    """
+    if not conv_id:
+        return 0
+    return exec_any("issue_clear_conversation_ref", (str(conv_id),))
+
+
 # ── Issue #995 VCS 编号索引的存在性台账读写（api/issue_vcs_index.py）──────────
 # 原实现从 api 进程主库直发 issue 的四条 SQL；三库拆分后 api 进程库没有 issue
 # （视图 0）→ 读 1146 被吞成「回写失败 → unavailable」、回扫 1146 被吞成「0 仓」，
@@ -5714,6 +5756,16 @@ def a2a_window_dedup_rows(repo_key: str, issue_id: str, agent_type: str) -> list
     （状态/时间窗/轮次判定留在调用方）。"""
     return [tuple(r) for r in read_all_any(
         "a2a_window_dedup_rows", (repo_key, issue_id, agent_type))]
+
+
+def a2a_previous_event_row(repo_key: str, issue_id: str, agent_type: str,
+                           before_seq: int) -> tuple | None:
+    """同 Issue + 同目标 agent 严格早于 before_seq 的最近 a2a_event
+    `(seq, payload)`；无更早事件返回 None。"""
+    row = read_one_any(
+        "a2a_previous_event_row",
+        (repo_key, issue_id, agent_type, int(before_seq or 0)))
+    return tuple(row) if row else None
 
 
 def a2a_storm_event_times(repo_key: str, issue_id: str, agent_type: str) -> list[tuple]:
@@ -7643,14 +7695,21 @@ def agent_session_row(repo_keys, agent_type: str, token_field: str) -> tuple | N
 
 
 def event_status_counts(repo_keys, agent_type: str) -> list[tuple]:
-    """某类 Agent 在仓库集合内的事件状态分布 [(status, count)]。"""
+    """某类 Agent 在仓库集合内的事件状态分布 [(bucket, count)]。
+
+    失败/挂起回执以 ``runtime_blocked`` + ``status=completed`` 写入，自身状态只表示
+    留痕记录完成，不是一次执行结果。它们归入非执行桶 ``receipt``：状态卡只映射五个
+    执行状态，``receipt`` 不进卡，但仍是事件行，计入原始总数。
+    """
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return []
     ph = ",".join(["?"] * len(keys))
     with _any_cursor() as c:
-        c.execute(f"SELECT status, COUNT(*) FROM events WHERE repo_key IN ({ph}) "
-                  "AND agent_type=? GROUP BY status", (*keys, agent_type))
+        c.execute(f"SELECT CASE WHEN event_type='runtime_blocked' AND status='completed' "
+                  "THEN 'receipt' ELSE status END AS bucket, COUNT(*) "
+                  f"FROM events WHERE repo_key IN ({ph}) AND agent_type=? GROUP BY bucket",
+                  (*keys, agent_type))
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
@@ -7684,6 +7743,20 @@ def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
         c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
                   "ORDER BY seq DESC LIMIT ? OFFSET ?", params + [int(page_size), offset])
         return total, [tuple(r) for r in (c.fetchall() or [])]
+
+
+def attach_event_trace_origins(events) -> None:
+    """Agent 事件列表回执装配入口（mgmt 路由不得再自取 runtime 域句柄）。
+
+    mgmt 的 agents.py 原来自己 `db_pair("runtime")` 拿跨域 db+锁再调
+    ``pipeline_status.attach_trace_origins_for``，属跨域直查 events 表（A11）。
+    现在由本域入口自持 `_any_cursor` 读通道（单库拓扑=进程库+db_lock，
+    三库拓扑=runtime 域连接，免全局锁），mgmt 只递字典列表。
+    本函数不吞异常：调用方决定展示级降级（ImportError 须显式失败，不静默跳过
+    回执装配——失败回执显示成功是 CS3-01 的根因）。
+    """
+    from src.domains.runtime.pipeline_status import attach_trace_origins_for
+    attach_trace_origins_for(None, None, events, reader=_any_cursor)
 
 
 def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
@@ -10791,6 +10864,20 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
     from src.domains.runtime.engine.service import load_project_info as _impl
 
     return _impl(repo_key)
+
+
+def build_project_info_files_index(files: dict, meta: dict | None = None) -> list[dict]:
+    """project-info files 字典的列表投影（供按列表契约消费的调用方）。"""
+    from src.domains.runtime.project_info.builder import build_files_index as _impl
+
+    return _impl(files, meta)
+
+
+def normalize_project_info_response(files: dict, meta: dict) -> tuple[dict, dict]:
+    """project-info 读取侧补齐（旧基线缺 degraded_reason/fallback/sections_available）。"""
+    from src.domains.runtime.project_info.builder import normalize_project_info_response as _impl
+
+    return _impl(files, meta)
 
 
 def detect_engine_model(name: str) -> str:

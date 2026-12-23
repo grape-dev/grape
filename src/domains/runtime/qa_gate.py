@@ -322,6 +322,19 @@ _QA_NEG_CN_LEADING_RE = re.compile(
 #   - 闭环动词后跟 中/阶段/ing → 在修复中，不算闭环；
 #   - 句内出现 只有/仅/部分/前者/后者/其中 → 无法证明全部闭环；
 #   - “已修复 N 项” 少于声明总数 → 差额计入未闭环。
+# Issue #7436：轴词单一登记，各计数形态只拼结构、不复制词表（Spec：不新增平行词表）。
+# 汇总轴（Standards/Spec/规范…）、项数轴（Critical/Required/必修改）与括号标签轴
+# 共用同一份词表；optional/minor 是否计入阻断由 _qa_arrow_residual_hits 借
+# _QA_SUMMARY_SUGGEST_RE 判定，不在此另立建议词表。
+_QA_SUMMARY_AXIS_PAT = (
+    r"(?:Standards|Spec|规范|标准|规格|需求(?:评审|规格)?|验收(?:评审|标准)?)"
+)
+_QA_BRACKET_AXIS_PAT = (
+    r"(?:critical|required|blockers?|major|minor|optional|"
+    r"阻塞|阻断|必修|必改|违规|缺陷)"
+)
+_QA_ITEM_AXIS_PAT = r"(?:\b(?:critical|required)\b|必修改)"
+
 # Issue #5334：统一「需修改项计数」识别——兼容 N Required / Required N /
 # 必修改 N 项，全角半角数字、冒号、量词（条/项/个）均可选。
 # 同一套项数结构供 Critical/Required 与打回/驳回/整改族复用，避免各立一份：
@@ -336,7 +349,7 @@ _QA_QTY_RE_TEMPLATE = (
     r"(?:\s*[:：=]?\s*(?P<m>\d+)\s*(?:条|项|个)?)?")
 _QA_ITEM_QTY_RE = re.compile(
     _QA_QTY_RE_TEMPLATE.format(
-        TERM=r"\b(?:critical|required)\b|必修改",
+        TERM=_QA_ITEM_AXIS_PAT,
         NOUNS=r"问题|项|缺陷|items?|issues?|fix(?:es)?"),
     re.IGNORECASE)
 # Issue #7413：打回/驳回/整改族的项数识别，用于闭环对账（与 Critical/Required
@@ -396,13 +409,58 @@ _QA_NEGATED_SIGNAL_RE = re.compile(
     r"(?:待|需|" + "|".join(_QA_SIGNAL_ROOTS) + r")"
 )
 
+# Issue #7436：箭头把「已发现项数」与「剩余项数」并列（缺陷 4→0 / Required 2→0）。
+# 计数源读到的是箭头左端的历史发现数，右端才是本轮剩余项数：右端为 0 时归一为
+# 既有零值形态，右端 > 0 时由 _qa_arrow_residual_hits 判残留。零值只豁免它自己的项。
+_QA_ARROW_AXIS_PAT = (
+    r"(?:(?<![A-Za-z])(?:"
+    + _QA_SUMMARY_AXIS_PAT + r"|" + _QA_ITEM_AXIS_PAT + r"|" + _QA_BRACKET_AXIS_PAT
+    + r")(?![A-Za-z]))"
+)
+_QA_ARROW_COUNT_RE = re.compile(
+    r"(?P<axis>" + _QA_ARROW_AXIS_PAT + r")\s*[:：]?\s*"
+    r"(?:发现|存在|共|有|剩余|遗留)?\s*(?:数量|项数|总数|数)?\s*"
+    r"(?P<left>\d+)\s*(?:项|个|条)?\s*"
+    r"(?:→|➔|➜|➝|⇒|->|=>|—>)\s*"
+    r"(?P<right>零|\d+)\s*(?:项|个|条)?",
+    re.IGNORECASE,
+)
+
+
+def _qa_normalize_arrow_convergence(blob: str) -> str:
+    """把「轴名 N→0」箭头收敛形态归一为「轴名 0 项」，右端 > 0 原样保留。"""
+    def _repl(_m: re.Match) -> str:
+        _right = _m.group("right")
+        if _right != "零" and int(_right) > 0:
+            return _m.group(0)
+        return f"{_m.group('axis')} 0 项"
+
+    return _QA_ARROW_COUNT_RE.sub(_repl, blob or "")
+
+
+def _qa_arrow_residual_hits(text: str) -> list[str]:
+    """箭头右端 > 0 的残留命中（缺陷 4→2 / Required 2→1），供门禁回执定位。
+
+    建议轴（optional/minor/建议，口径见 ``_QA_SUMMARY_SUGGEST_RE``）项数 > 0 不单独
+    构成失败，不计入残留；只有阻断轴的残留才拦截。
+    """
+    _hits = []
+    for _m in _QA_ARROW_COUNT_RE.finditer(text or ""):
+        _right = _m.group("right")
+        if _right == "零" or int(_right) <= 0:
+            continue
+        if _QA_SUMMARY_SUGGEST_RE.search(_m.group("axis")):
+            continue
+        _hits.append(_m.group(0).strip())
+    return list(dict.fromkeys(_hits))
+
 
 def _qa_unresolved_items_for(blob: str, qty_re) -> int:
     """按句对账：声明 N 项只闭环 M 项、处于修复中、仅部分闭环或同句另有残留
     信号时，差额计入未闭环（0 = 无残留项）。``qty_re`` 决定计账的项族。
     """
     _unresolved = 0
-    for _sent in re.split(r"[。;；\n]", blob or ""):
+    for _sent in re.split(r"[。;；\n]", _qa_normalize_arrow_convergence(blob)):
         _total = 0
         _total_spans: list[tuple[int, int]] = []
         for _m in qty_re.finditer(_sent):
@@ -740,8 +798,8 @@ _QA_PARTIAL_PASS_RE = re.compile(
 # （Standards: 3 项…；Spec: 4 项需修复…）。Spec 轴报告的正向项数即代表未通过，
 # 不能依赖“失败/不通过”字面，也不能被缺陷描述里出现的英文 “pass” 吞成通过。
 _QA_SUMMARY_COUNT_RE = re.compile(
-    r"(?<![A-Za-z])(?:Standards|Spec|规范|标准|规格|需求(?:评审|规格)?|验收(?:评审|标准)?)"
-    r"(?![A-Za-z])\s*[:：]?\s*(?:发现|存在|共|有)?\s*([0-9]+)\s*(?:项|个|条)"
+    r"(?<![A-Za-z])" + _QA_SUMMARY_AXIS_PAT + r"(?![A-Za-z])"
+    r"\s*[:：]?\s*(?:发现|存在|共|有)?\s*([0-9]+)\s*(?:项|个|条)"
     r"|[1-9]\d*\s*(?:项|个|条)\s*(?:需|需要|待)\s*修复",
     re.IGNORECASE,
 )
@@ -751,10 +809,8 @@ _QA_SUMMARY_COUNT_RE = re.compile(
 # 连接符，避免把普通说明括号当成项数汇总。
 _QA_BRACKET_COUNT_RE = re.compile(
     r"(?<![#A-Za-z0-9_])(?P<n>\d+)\s*(?:项|个|条|items?)\s*[（(]\s*"
-    r"(?:critical|required|blockers?|major|minor|optional|"
-    r"阻塞|阻断|必修|必改|违规|缺陷)"
-    r"(?:\s*[/、,，&和及]\s*(?:critical|required|blockers?|major|minor|optional|"
-    r"阻塞|阻断|必修|必改|违规|缺陷))*\s*[）)]",
+    + _QA_BRACKET_AXIS_PAT
+    + r"(?:\s*[/、,，&和及]\s*" + _QA_BRACKET_AXIS_PAT + r")*\s*[）)]",
     re.IGNORECASE,
 )
 # 汇总中的硬失败语义（出现即按未通过处理，显式“结论：通过”也不能覆盖）。
@@ -2086,6 +2142,12 @@ def _check_early_fail_rules(normalized: str, stripped_blob: str) -> tuple[str, l
     # Issue #7413：打回/驳回/整改按项数对账，部分闭环仍算残留。
     if _qa_rework_unresolved_items(stripped_blob) > 0:
         return "fail", ["未闭环"]
+    # Issue #7436：箭头右端 > 0（缺陷 4→2 / Required 2→1）仍有剩余项，零值豁免
+    # 只覆盖右端为 0 的收敛项，不得被同句「复审通过」措辞吞成 pass。取清零前文本，
+    # 否则「缺陷 0→3」被 _QA_NEG_CN_TRAILING_RE 剔成「→3」，左端为 0 的箭头假放行。
+    _arrow_hits = _qa_arrow_residual_hits(stripped_blob)
+    if _arrow_hits:
+        return "fail", _arrow_hits
     return None
 
 
@@ -2114,6 +2176,9 @@ def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
     """
     # Issue #5334：全角数字统一半角，确保「０ Required / 必修改：０项」与半角同口径。
     blob = (blob or "").translate(_FULLWIDTH_DIGIT_MAP)
+    # Issue #7436：箭头收敛形态前置归一，后续规则（项数汇总、计数对账、零值豁免）
+    # 共用同一份「轴名 0 项」文本，避免规则 1 与规则 4c 口径分叉。
+    blob = _qa_normalize_arrow_convergence(blob)
     # Issue #6228：先剥离「未合入/未合并」——自动合入跳过形态不是质量 fail。
     blob = _QA_NOT_MERGED_RE.sub("", blob)
     # Issue #6466：仅格式类 Required（prettier/printWidth/缩进等）不阻断整链，
@@ -2126,6 +2191,12 @@ def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
             return "pass", []
     except Exception as _fmt_e:  # noqa: BLE001 - 判定失败时按非格式类继续
         log.warning(f"qa gate: format-only review check failed: {_fmt_e}")
+    # 箭头右端 > 0 是尚未收敛的残留项。``_qa_normalize_arrow_convergence`` 只把
+    # 右端为 0 的轴改成零值，故此处命中即说明另有轴仍有剩余，项数汇总的零值豁免
+    # 不得把它吞成 pass。
+    _arrow_hits = _qa_arrow_residual_hits(blob)
+    if _arrow_hits:
+        return "fail", _arrow_hits
     # 真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
     # 但“仅建议/低判断项 + 显式通过”不应拦截正常关闭链路。
     _summary_verdict, _summary_hits = _qa_summary_verdict(blob)

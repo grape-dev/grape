@@ -13,6 +13,8 @@ import logging
 import re
 from datetime import datetime, timezone
 
+from src.kernel.db_registry import DomainUnavailable
+
 from src.api.pipeline_constants import (
     DEFAULT_CONFIRM_MINUTES,
     PAUSED_ISSUE_STATUSES,
@@ -108,15 +110,32 @@ def _trace_payload_of(e, extra: dict, seq) -> dict:
     return merged
 
 
+def _origin_from_payload(pl: dict) -> int:
+    try:
+        origin = int(pl.get("event_seq") or 0)
+        if not origin and str(pl.get("receipt_kind") or "").strip():
+            origin = int(pl.get("failed_event_seq") or 0)
+        return origin
+    except (TypeError, ValueError):
+        return 0
+
+
 def _trace_origin_seq(e, extra=None) -> int:
     """从留痕事件 payload 里取它指向的原事件 seq；取不到返回 0。"""
     if not isinstance(e, dict):
         return 0
     pl = _trace_payload_of(e, extra or {}, e.get("seq"))
-    try:
-        return int(pl.get("event_seq") or 0)
-    except (TypeError, ValueError):
-        return 0
+    # `failed_event_seq` 只对回执（带 receipt_kind）指向原执行；处置留痕同样带这个
+    # 字段，但它本身是时间线上的独立一行，跟随它会与失败行合并。
+    return _origin_from_payload(pl)
+
+
+def _trace_receipt_kind(e, extra=None) -> str:
+    """回执行 payload 里的业务结论（failed / unconsumed_hold 等）；非回执返回空串。"""
+    if not isinstance(e, dict):
+        return ""
+    pl = _trace_payload_of(e, extra or {}, e.get("seq"))
+    return str(pl.get("receipt_kind") or "").strip()
 
 
 def _trace_task_id(e, extra=None) -> str:
@@ -142,11 +161,12 @@ def _mark_trace_rows(traces) -> None:
 
 
 def trace_origin_resolver(db, db_lock, reader=None):
-    """构造 `seq -> 原事件 seq` 的批量解析器（**一次** db_lock 内完成两步查询）。
+    """构造 `seq -> {origin, receipt_kind}` 的批量解析器（**一次** db_lock 内完成两步查询）。
 
     留痕行的 payload 既不在响应投影里（payload_view 只回 files/guard_impact），
-    三种写入形态还不一致：`runtime_retry` 带 event_seq，`stalled`/`blocked` 只带
-    task_id。因此在同一把锁里先取 payload 列，再按 task_id 批量反查
+    写入形态还不一致：`runtime_retry` 带 event_seq，`stalled`/`blocked` 只带
+    task_id，失败/挂起回执用 failed_event_seq 指向原执行并携带 receipt_kind。
+    因此在同一把锁里先取 payload 列，再按 task_id 批量反查
     `agent_tasks.event_seq`，避免请求路径上抢两次进程级全局锁（QA #5402 CS7-02）。
     """
     def _resolve_with_cursor(c, seqs):
@@ -155,15 +175,13 @@ def trace_origin_resolver(db, db_lock, reader=None):
                 ",".join("?" * len(seqs))),
             tuple(seqs))
         payloads = {int(r[0]): r[1] for r in c.fetchall()}
-        origins, task_ids = {}, {}
+        meta, task_ids = {}, {}
         for seq, rp in payloads.items():
             pl = _payload_dict(rp)
-            try:
-                origin = int(pl.get("event_seq") or 0)
-            except (TypeError, ValueError):
-                origin = 0
+            receipt_kind = str(pl.get("receipt_kind") or "")
+            origin = _origin_from_payload(pl)
+            meta[seq] = {"origin": origin, "receipt_kind": receipt_kind}
             if origin:
-                origins[seq] = origin
                 continue
             tid = str(pl.get("task_id") or "")
             if tid:
@@ -178,8 +196,8 @@ def trace_origin_resolver(db, db_lock, reader=None):
                        if r[1] is not None}
             for seq, tid in task_ids.items():
                 if by_task.get(tid):
-                    origins[seq] = by_task[tid]
-        return origins
+                    meta[seq]["origin"] = by_task[tid]
+        return meta
 
     def _resolve(seqs):
         if not seqs:
@@ -196,40 +214,67 @@ def trace_origin_resolver(db, db_lock, reader=None):
     return _resolve
 
 
-def _resolve_origins(traces, extra, origin_loader) -> dict:
-    """给还没有原事件的留痕行解析 origin：行内 payload 优先，否则批量补查一次。"""
-    resolved, missing = {}, []
+def _origin_meta(item):
+    """把 loader 结果规整成 (origin, receipt_kind)，兼容旧的 `{seq: origin}` 形态。"""
+    if isinstance(item, dict):
+        try:
+            origin = int(item.get("origin") or 0)
+        except (TypeError, ValueError):
+            origin = 0
+        return origin, str(item.get("receipt_kind") or "").strip()
+    try:
+        return int(item or 0), ""
+    except (TypeError, ValueError):
+        return 0, ""
+
+
+def _resolve_origins(traces, extra, origin_loader):
+    """返回 (origin 映射, receipt_kind 映射)：行内 payload 优先，否则批量补查一次。"""
+    resolved, receipt_kinds, missing = {}, {}, []
     for e in traces:
         origin = _trace_origin_seq(e, extra)
         if origin:
             resolved[id(e)] = origin
         else:
             missing.append(e)
+        kind = _trace_receipt_kind(e, extra)
+        if kind:
+            receipt_kinds[id(e)] = kind
     if missing and origin_loader is not None:
         try:
-            extra_origins = origin_loader([int(e["seq"]) for e in missing
-                                           if e.get("seq") is not None]) or {}
+            extra_meta = origin_loader([int(e["seq"]) for e in missing
+                                        if e.get("seq") is not None]) or {}
         except (TypeError, ValueError, KeyError) as exc:
             log.debug(f"trace origins: lookup degraded: {exc!r}")
-            extra_origins = {}
+            extra_meta = {}
+        except DomainUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001 - 展示增强，DB 故障不得影响主查询
             log.warning(f"trace origins: lookup failed: {exc!r}")
-            extra_origins = {}
+            extra_meta = {}
         for e in missing:
-            origin = extra_origins.get(int(e.get("seq") or 0)) or 0
+            origin, kind = _origin_meta(extra_meta.get(int(e.get("seq") or 0)))
             if origin:
-                resolved[id(e)] = int(origin)
-    return resolved
+                resolved[id(e)] = origin
+            if kind:
+                receipt_kinds[id(e)] = kind
+    return resolved, receipt_kinds
 
 
 def _aggregate_trace_marks(traces, resolved, by_seq) -> None:
-    """把每类留痕按原事件聚合成 `trace_marks`，并给原事件行补 `retry_count`。"""
+    """把每类留痕按原事件聚合成 `trace_marks`，并给原事件行补 `retry_count`。
+
+    回执只表示原执行已终结，不是一次「重派/停滞/阻塞」留痕，因此只回填
+    origin_event_seq 供前端跳转，不并入原事件行的 trace_marks 徽标。
+    """
     marks = {}
     for e in traces:
         origin = resolved.get(id(e))
         if not origin:
             continue
         e["origin_event_seq"] = origin
+        if e.get("receipt_kind"):
+            continue
         kind = str(e.get("trace_kind") or "")
         bucket = marks.setdefault(origin, {})
         bucket[kind] = bucket.get(kind, 0) + 1
@@ -246,13 +291,14 @@ def _aggregate_trace_marks(traces, resolved, by_seq) -> None:
 def attach_trace_origins(events, origin_loader=None) -> None:
     """回填系统留痕事件的原事件归属，并给留痕行打上 `is_trace` / `trace_kind`。
 
-    只写展示字段（`is_trace` / `trace_kind` / `origin_event_seq` / `trace_marks` /
-    `retry_count`），**绝不改写 `events[].payload`**：那是对外投影，退回原始列文本
+    只写展示字段（`is_trace` / `trace_kind` / `receipt_kind` / `origin_event_seq` /
+    `trace_marks` / `retry_count`），**绝不改写 `events[].payload`**：那是对外投影，退回原始列文本
     会让 dict 消费者（CLI `grape issues pipeline detail`、脚本、旧前端 chunk）
     在留痕行上炸 `'str' object has no attribute 'get'`（QA #5402 F-1）。
 
-    `origin_loader(seqs)` 负责在库里解析仍在窗口外的归属（见 trace_origin_resolver）；
-    缺失或抛错都只降级（留痕行保留无 origin 形态），绝不抛。
+    `origin_loader(seqs)` 负责在库里解析仍在窗口外的归属与 `receipt_kind`
+    （见 trace_origin_resolver）；普通读取失败降级（留痕行保留无 origin 形态），
+    三库缺 DSN 的 `DomainUnavailable` 显式上抛。
     """
     if not events:
         return
@@ -268,12 +314,16 @@ def attach_trace_origins(events, origin_loader=None) -> None:
     if not traces:
         return
     _mark_trace_rows(traces)
-    resolved = _resolve_origins(traces, {}, origin_loader)
+    resolved, receipt_kinds = _resolve_origins(traces, {}, origin_loader)
+    for e in traces:
+        kind = receipt_kinds.get(id(e))
+        if kind:
+            e["receipt_kind"] = kind
     _aggregate_trace_marks(traces, resolved, by_seq)
 
 
 def attach_trace_origins_for(db, db_lock, events, reader=None) -> None:
-    """三条读路径（仓库流水线 / 需求详情 / 事件详情）的唯一装配入口。
+    """仓库流水线 / 需求详情 / 事件详情 / Agent 事件列表等读路径的唯一装配入口。
 
     路由只需一行：解析器与锁都由这里决定，新增读路径不必再抄一遍 loader 构造。
     ``reader`` 非空时走免锁读通道（调用方传入 ``runtime_read`` 上下文工厂）。

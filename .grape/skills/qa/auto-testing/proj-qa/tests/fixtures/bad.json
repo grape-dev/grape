@@ -1,0 +1,10 @@
+{
+  "schema": "qa-verdict/v1",
+  "scene": "create-project",
+  "requirement_ref": "fixture#req-multi",
+  "result": "PASS",
+  "deliverables": [
+    {"id": "A", "pass": true, "evidence": "PR #100"}
+  ],
+  "notes": ["缺交付项 B 却给总 PASS，应判 REJECT"]
+}

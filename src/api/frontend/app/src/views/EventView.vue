@@ -5,12 +5,7 @@
       <span>⚠ {{ tb('session_expired') }}</span>
       <button class="bt bt-p bt-s" @click="relogin">{{ tb('relogin') }}</button>
     </div>
-    <button v-if="backToTask" class="bt bt-o bt-s ev__back" @click="goBackToTask">
-      ← {{ t('back_to_requirement') }}
-    </button>
-    <button v-else class="bt bt-o bt-s ev__back" @click="G.window.history.back()">
-      ← {{ tc('back') }}
-    </button>
+    <AGBreadcrumb :items="eventCrumbs" />
 
     <div
       id="evDetailGrid"
@@ -21,14 +16,6 @@
       <div class="cd ev__main">
         <!-- 顶部导航栏 -->
         <div class="ev__navbar">
-          <button
-            class="bt bt-o bt-s"
-            :disabled="!data.prev_seq"
-            :title="t('prev_event_title', { name: data.prev_agent || agentName })"
-            @click="navEvent(data.prev_seq)"
-          >
-            ‹
-          </button>
           <span class="ts t3 ev__seq"
             >Event #{{ data.seq || '—' }}
             <button
@@ -40,41 +27,19 @@
               ⧉
             </button></span
           >
-          <!-- Issue #5415：阶段徽标 + 迷你进度条（仅流水线事件） -->
+          <!-- Issue #5415：阶段徽标（仅流水线事件） -->
           <span
             v-if="isPipelineEvent"
             class="ev__stagebadge"
-            :style="{ color: stageBadgeColor, borderColor: stageBadgeColor }"
+            :class="'ev__stagebadge--' + pipelineStage"
             :title="stageHoverTitle"
           >
-            <span class="ev__stagedot" :style="{ background: stageBadgeColor }"></span>
             {{ stageBadgeLabel }}
-          </span>
-          <span
-            v-if="isPipelineEvent"
-            class="ev__ministage"
-            :title="t('stage_progress_title')"
-          >
-            <span
-              v-for="(node, i) in stageNodes"
-              :key="nodeTag(node) || i"
-              :class="['ev__minidot', 'ev__minidot--' + miniKind(node, i)]"
-              :style="{ background: miniColor(node, i) }"
-              :title="miniTitle(node)"
-            ></span>
           </span>
           <span v-else class="ev__nonpipeline">{{ t('non_pipeline_event') }}</span>
           <span v-if="data.nav_scope === 'issue' && data.nav_issue_id" class="ts t3 ev__navscope"
             >{{ t('nav_same_issue', { id: data.nav_issue_id }) }}</span
           >
-          <button
-            class="bt bt-o bt-s"
-            :disabled="!data.next_seq"
-            :title="t('next_event_title', { name: data.next_agent || agentName })"
-            @click="navEvent(data.next_seq)"
-          >
-            ›
-          </button>
           <span class="ev__navactions">
             <button
               v-if="data.status === 'failed'"
@@ -83,13 +48,6 @@
               @click="openFeedback"
             >
               {{ t('btn_feedback') }}
-            </button>
-            <button
-              v-if="isPipelineEvent"
-              class="bt bt-o bt-s ev__pipelink"
-              @click="goPipeline"
-            >
-              {{ t('pipeline_entry') }}
             </button>
           </span>
         </div>
@@ -105,10 +63,10 @@
             <div>
               <h3 class="ev__h3">{{ t('section_context') }}</h3>
               <div class="tx t2 ev__ctxlines">
-                <div>Trigger: {{ data.event_type || '—' }}</div>
-                <div>Repository: {{ data.repo_key || '' }}</div>
+                <div><span class="ev__lbl">Trigger:</span> {{ data.event_type || '—' }}</div>
+                <div><span class="ev__lbl">Repository:</span> {{ data.repo_key || '' }}</div>
                 <div>
-                  {{ isPR ? 'PR' : 'Issue' }}:
+                  <span class="ev__lbl">{{ isPR ? 'PR' : 'Issue' }}:</span>
                   <a
                     v-if="issueUrl"
                     :href="issueUrl"
@@ -118,8 +76,8 @@
                     >{{ issueLabel }}</a
                   ><template v-else>{{ issueLabel }}</template>
                 </div>
-                <div>Actor: {{ data.actor || '—' }}</div>
-                <div>Time: {{ fmtLocalTime(data.created_at) || '' }}</div>
+                <div><span class="ev__lbl">Actor:</span> {{ data.actor || '—' }}</div>
+                <div><span class="ev__lbl">Time:</span> {{ fmtLocalTime(data.created_at) || '' }}</div>
               </div>
             </div>
             <div>
@@ -375,7 +333,7 @@
               <span class="ev__a2a-ic">{{ A2A_ICONS[a] }}</span>
               <span class="ev__a2a-name">{{ A2A_NAMES[a] }}</span>
               <span v-if="a2aRedo.hasSceneInfo && !a2aRedo.inScene.includes(a)" class="ev__a2a-hint"
-                >不在场景</span
+                >不在 Loop</span
               >
               <span v-else-if="a2aRedo.doneAgents.includes(a)" class="ev__a2a-warn"
                 >⚠ 已执行过，补发将重跑</span
@@ -480,23 +438,16 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller } from '../lib/pollGuard.js'
-// Issue #5415：repo_key 前缀剥离统一走前端唯一入口（与 Pipeline 同口径）
-import { stripRepoPrefix } from '../lib/repo-key.js'
 // Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
 import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
-import {
-  STAGE_ORDER,
-  TAG_COLORS,
-  normalizeStage,
-  nodeTag,
-  stageColor,
-  stageLabel,
-  stageIndexOf,
-} from '../lib/stage-meta.js'
+import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
+// Issue #7421：失败/挂起/阻塞回执与普通事件共用同一展示映射（列表/详情/看板）
+import { eventDisplay, traceOutcomeKind } from '../lib/event-receipt-status.js'
 
 const G = globalThis
 
@@ -540,8 +491,6 @@ const DEFAULTS = {
   outcome_title: '对话产出',
   outcome_knowledge: '知识沉淀',
   outcome_flow: '流程操作',
-  prev_event_title: '上一个事件（{name}）',
-  next_event_title: '下一个事件（{name}）',
   nav_same_issue: '同需求 {id} 内',
   pipeline_entry: '→ 流水线',
   non_pipeline_event: '非流水线事件',
@@ -707,6 +656,47 @@ function goBackToTask() {
   }
   if (taskId && G.window._backToTaskDetail) G.window._backToTaskDetail(taskId)
 }
+const PREV_VIEW_CRUMB_KEYS = {
+  tasks: 'app.crumb.requirements',
+  pipe: 'app.nav.pipeline',
+  dash: 'dashboard.scene_detail',
+  coding: 'agents.event.history_title',
+  qa: 'agents.event.history_title',
+  sre: 'agents.event.history_title',
+  vod: 'agents.event.history_title',
+  issue: 'agents.event.history_title',
+}
+function goTaskBoard() {
+  G.window._eventFromTask = null
+  if (G.app && typeof G.app.nav === 'function') G.app.nav('tasks')
+}
+const eventCrumbs = computed(function () {
+  const items = []
+  if (backToTask.value) {
+    items.push({ label: G.I18N.t('app.crumb.requirements'), onClick: goTaskBoard })
+    items.push({ label: G.I18N.t('tasks.detail_title'), onClick: goBackToTask })
+  } else {
+    const st = G.window.history && G.window.history.state
+    const trail = st && Array.isArray(st.trail) ? st.trail : []
+    let idx = -1
+    let key = ''
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const v = String((trail[i] && trail[i].view) || '')
+      if (v === 'event') continue
+      const k = PREV_VIEW_CRUMB_KEYS[v]
+      if (k) { idx = i; key = k; break }
+    }
+    if (key) {
+      const steps = trail.length - idx
+      items.push({
+        label: G.I18N.t(key),
+        onClick: function () { G.window.history.go(-steps) },
+      })
+    }
+  }
+  items.push({ label: G.I18N.t('app.nav.event_detail') })
+  return items
+})
 
 // Issue/PR 链接
 const isPR = computed(() => String(data.value.issue_id || '').startsWith('#pr_'))
@@ -727,6 +717,10 @@ function traceOriginSeq(d) {
 // 留痕行不该单独成页：直接换成原事件（replaceState，历史里不留这张空页）。
 // 取不到原事件号时不跳，按普通事件页展示（引擎行会注明这是系统留痕）。
 function redirectIfTrace(d) {
+  // 失败/挂起回执是用户要读的结论本身，不能像普通留痕一样直接跳走原事件。
+  // traceOutcomeKind 只认 receipt_kind；无 receipt_kind 的 stalled/blocked 是在途
+  // 观测，折叠成徽标后随普通留痕重定向到原事件。
+  if (traceOutcomeKind(d)) return false
   const origin = traceOriginSeq(d)
   if (!origin || String(origin) === String((d && d.seq) || '')) return false
   navEvent(origin)
@@ -748,7 +742,6 @@ const issueUrl = computed(() => {
 const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
 const pipelineIssueNum = computed(() => parseIssueNumber(data.value.issue_id))
 const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
-const stageBadgeColor = computed(() => stageColor(pipelineStage.value))
 const stageBadgeLabel = computed(
   () => stageLabel(pipelineStage.value, (k) => G.I18N.t(k)) || data.value.agent_type || ''
 )
@@ -758,73 +751,6 @@ const stageHoverTitle = computed(() => {
   return stageSkillName.value ? name + ' · ' + stageSkillName.value : name
 })
 
-// Scene node list: reuse the page's existing scene/pipeline payload when available
-// (so custom scenes without sre render only their real nodes); degrade to the
-// standard five stages when it cannot be resolved. No backend interface change.
-const sceneNodesByScene = ref({})
-let sceneLoadRepo = ''
-let sceneLoadPromise = null
-function loadSceneNodes() {
-  if (isPR.value) {
-    sceneNodesByScene.value = {}
-    return
-  }
-  const repo = String(data.value.repo_key || '')
-  const bare = stripRepoPrefix(repo)
-  if (!bare) return
-  if (sceneLoadRepo === bare && sceneLoadPromise) return
-  sceneLoadRepo = bare
-  sceneLoadPromise = G.API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(bare))
-    .then(function (res) {
-      // 慢响应可能在本事件已切到别的仓库/PR 后返回：仅在仓库与 PR 态仍一致时回填，
-      // 否则丢弃，避免用旧仓场景节点覆盖当前进度。
-      const nowBare = stripRepoPrefix(String(data.value.repo_key || ''))
-      if (isPR.value || nowBare !== bare) return
-      const map = {}
-      const scenes = (res && res.scenes) || []
-      scenes.forEach(function (s) {
-        const nodes = (s && s.pipeline && s.pipeline.nodes) || []
-        if (s && s.id && nodes.length) map[s.id] = nodes
-      })
-      sceneNodesByScene.value = map
-    })
-    .catch(function () {
-      /* 场景节点不可得时退化为标准五阶段，不阻断事件页 */
-    })
-    .then(function () {
-      sceneLoadPromise = null
-    })
-}
-const stageNodes = computed(() => {
-  const sceneId = String(data.value.scene_id || '')
-  const found = sceneId ? sceneNodesByScene.value[sceneId] : null
-  if (found && found.length) return found
-  return STAGE_ORDER.map(function (id) {
-    return { id: id, tag: id, skill: '' }
-  })
-})
-const stageCurrentIndex = computed(() => stageIndexOf(stageNodes.value, pipelineStage.value))
-function miniKind(node, i) {
-  const cur = stageCurrentIndex.value
-  if (cur < 0) return 'dim'
-  if (i === cur) {
-    if (data.value.status === 'completed') return 'done'
-    if (data.value.status === 'failed') return 'failed'
-    return 'run'
-  }
-  return i < cur ? 'done' : 'dim'
-}
-function miniColor(node, i) {
-  if (miniKind(node, i) === 'dim') return 'var(--c-text-3)'
-  const tag = nodeTag(node)
-  return stageColor(tag) || TAG_COLORS[STAGE_ORDER[i]] || 'var(--a)'
-}
-function miniTitle(node) {
-  const tag = nodeTag(node)
-  const name = stageLabel(tag, (k) => G.I18N.t(k)) || tag
-  const skill = node.skill_display_name || node.skill || ''
-  return skill ? name + ' · ' + skill : name
-}
 function goPipeline() {
   if (!isPipelineEvent.value) return
   const nav = G.app && G.app.nav
@@ -838,12 +764,20 @@ function goPipeline() {
 // ── 动态片段（Issue #342 等价：全量渲染与轮询更新共用）──
 const infoSummaryText = computed(() => {
   const d = data.value
+  const ds = eventDisplay(d)
+  const icon = ds.isReceipt
+    ? ds.icon
+    : d.status === 'completed'
+      ? '✅'
+      : d.status === 'failed'
+        ? '❌'
+        : '⏳'
   return (
     (d.event_type || '—') +
     ' · ' +
     (d.actor || '—') +
     ' · ' +
-    (d.status === 'completed' ? '✅' : d.status === 'failed' ? '❌' : '⏳') +
+    icon +
     ' ' +
     (d.duration ? d.duration + 's' : '—')
   )
@@ -942,6 +876,10 @@ function redispatchVisible(d) {
     (d.task && d.task.task_status === 'dispatched')
   )
 }
+function receiptLabel(ds) {
+  const v = t(ds.labelKey)
+  return v && v !== ds.labelKey ? v : ds.labelKey
+}
 const statusText = computed(() => {
   const d = data.value
   const rv = redispatchVisible(d)
@@ -951,31 +889,25 @@ const statusText = computed(() => {
     d.status === 'completed' &&
     d.issue_id &&
     !String(d.issue_id).startsWith('#pr_')
-  const label =
-    d.status === 'completed'
-      ? t('status_success')
-      : d.status === 'failed'
-        ? t('status_failed')
-        : d.status === 'cancelled'
-          ? // Issue #566：cancelled 独立标签（此前被拼成「⏳ cancelled」）
-            t('status_cancelled') || '⊘ 已取消'
-          : d.status === 'pending'
-            ? t('status_pending') || '排队中'
-            : t('status_running_prefix') + d.status
+  // Issue #7421：回执自身的 status 只代表留痕写入完成，结论看 receipt_kind；
+  // 文案与颜色统一由 eventDisplay 的 labelKey / cls 给出，视图内不重排状态阶梯。
+  const ds = eventDisplay(d)
+  const label = ds.labelKey
+    ? receiptLabel(ds)
+    : t('status_running_prefix') + d.status
   let html =
     '<span class="' +
-    (d.status === 'completed'
-      ? 'tgx'
-      : d.status === 'failed'
-        ? 'tr'
-        : d.status === 'cancelled'
-          ? 't3'
-          : d.status === 'pending'
-            ? ''
-            : 'ty') +
+    ds.cls +
     '">' +
     esc(label) +
     '</span>'
+  if (ds.isReceipt && ds.canJump)
+    html +=
+      ' <a href="javascript:void(0)" data-ev-act="receiptorigin" data-ev-seq="' +
+      ds.originSeq +
+      '" style="margin-left:8px;color:var(--a);white-space:nowrap">' +
+      esc(t('receipt_origin_link', { seq: ds.originSeq })) +
+      '</a>'
   if (rv)
     html +=
       ' <button class="bt bt-o bt-s" style="margin-left:8px" data-ev-act="redispatch">' +
@@ -1090,16 +1022,6 @@ watch(
     failExpanded.value = false
   }
 )
-// Issue #5415: repo or PR/Issue mode changed → reload that repo's scene nodes for the mini progress.
-// (PR→non-PR in the same repo must also reload, so track isPR as well.)
-watch(
-  () => [data.value && data.value.repo_key, isPR.value],
-  () => {
-    sceneLoadRepo = ''
-    sceneLoadPromise = null
-    loadSceneNodes()
-  }
-)
 const logRowText = computed(() => {
   const d = data.value
   if (d.task && d.task.task_id)
@@ -1209,6 +1131,10 @@ function onInfoClick(ev) {
   else if (act === 'inlinelog') openInlineLog(data.value.seq, 'seq#' + data.value.seq)
   else if (act === 'failtoggle') failExpanded.value = !failExpanded.value // Issue #494：失败原因展开/收起
   else if (act === 'failfeedback') openFeedback()
+  else if (act === 'receiptorigin') {
+    const seq = Number(a.dataset.evSeq || 0)
+    if (seq && seq !== Number(data.value.seq || 0)) navEvent(seq)
+  }
 }
 // ── 折叠区块 ──
 const openSections = reactive({ ctxInfo: true, promptBody: false })
@@ -2605,7 +2531,6 @@ onBeforeUnmount(function () {
 
 onMounted(function () {
   document.addEventListener('keydown', onFsKeydown)
-  loadSceneNodes()
   // Issue #3812：api.js 401 清 token 后广播；本页收到即停机 + 亮横幅（幂等），
   // 重新登录（失效→恢复跳变）后仅回启仍处于打开态的详情/日志。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
@@ -2680,7 +2605,7 @@ onMounted(function () {
 .ev__feedback {
   margin-left: auto;
 }
-/* Issue #5415：阶段徽标 + 迷你进度条 + 流水线入口 */
+/* Issue #5415：阶段徽标 + 流水线入口 */
 .ev__navactions {
   margin-left: auto;
   display: inline-flex;
@@ -2690,50 +2615,22 @@ onMounted(function () {
 .ev__stagebadge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border: 1px solid;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: color-mix(in srgb, currentColor 12%, transparent);
-}
-.ev__stagedot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.ev__ministage {
-  display: inline-flex;
-  align-items: center;
   gap: 3px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--wb-muted, #6e6e73);
+  background: #eeeef1;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.55;
+  white-space: nowrap;
 }
-.ev__minidot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  transition: transform 0.15s;
-}
-.ev__minidot--run {
-  animation: evStagePulse 1.2s ease-in-out infinite;
-}
-.ev__minidot--failed {
-  box-shadow: 0 0 0 2px rgba(220, 40, 40, 0.35);
-}
-@keyframes evStagePulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(1.35);
-    opacity: 0.65;
-  }
-}
+.ev__stagebadge--vod { color: #1d5db3; background: #e8f1fd; }
+.ev__stagebadge--issue { color: #c53030; background: #fdecec; }
+.ev__stagebadge--coding { color: #b26a00; background: #fff4e3; }
+.ev__stagebadge--qa { color: #8b3fbf; background: #f6ecfc; }
+.ev__stagebadge--sre { color: #1f8a3b; background: #e6f6ec; }
 .ev__nonpipeline {
   font-size: 11px;
   color: var(--t3);
@@ -2779,14 +2676,15 @@ onMounted(function () {
   font-size: 11px;
   margin-left: auto;
 }
-/* 次要按钮（全屏/日志工具）：透明底 + 淡蓝描边 + 蓝字，hover 实心蓝 */
+/* 次要按钮（全屏/日志工具）：白底 + 灰描边 + 墨字，hover 中性加深 */
 .ev__fsbtn {
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  background: transparent;
-  color: var(--a);
-  border-radius: 999px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
@@ -2794,9 +2692,9 @@ onMounted(function () {
     border-color 0.18s;
 }
 .ev__fsbtn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ev__ctxgrid {
   display: grid;
@@ -2929,14 +2827,15 @@ onMounted(function () {
   align-items: center;
   flex-shrink: 0;
 }
-/* 删除/危险（清空对话）：透明底 + 红描边 + 红字，hover 实心红 */
+/* 删除/危险（清空对话）：白底 + 红描边 + 红字，hover 实心红 */
 .ev__clearbtn {
   border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
-  background: transparent;
+  background: var(--c);
   color: var(--r);
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -3082,12 +2981,13 @@ onMounted(function () {
 }
 /* 日志弹窗工具按钮（Teleport 到 body，不进 #pageContent，所以样式只能写这里）*/
 .ev__tl-btn {
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  background: transparent;
-  color: var(--a);
-  border-radius: 999px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
+  border-radius: 10px;
   padding: 3px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   transition:
     background 0.18s,
@@ -3095,9 +2995,9 @@ onMounted(function () {
     border-color 0.18s;
 }
 .ev__tl-btn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ev__tl-kill {
   border-color: color-mix(in srgb, var(--r) 55%, transparent);
@@ -3274,4 +3174,472 @@ onMounted(function () {
   left: 50% !important;
   top: 50% !important;
 }
+
+/* ── 事件详情：对齐工作台视觉规范 ── */
+.ev {
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.ev__grid { gap: 12px; }
+.ev .ev__main,
+.ev .ev__convpanel {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  box-shadow: none;
+}
+.ev .ev__main { padding: 18px 20px; }
+.ev .ev__convpanel { padding: 16px; gap: 12px; }
+.ev__navbar {
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.ev__seq { color: var(--wb-muted, #6e6e73); font-size: 12px; font-weight: 600; }
+.ev__seqcopy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 6px;
+  background: var(--c);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  line-height: 1;
+  transition: background-color .14s ease, color .14s ease;
+}
+.ev__seqcopy:hover { background: var(--wb-side, #f7f7f8); color: var(--wb-ink, #1d1d1f); }
+.ev__nonpipeline,
+.ev__navscope {
+  padding: 2px 8px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.ev__section { margin-bottom: 4px; }
+.ev__secheader {
+  gap: 8px;
+  padding: 8px 0;
+  border-radius: 8px;
+}
+.ev__sectitle { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.ev__secmeta { color: var(--wb-subtle, #86868b); font-size: 12px; }
+.ev-arrow { color: var(--wb-subtle, #86868b); font-size: 9px; }
+.ev__ctxgrid {
+  gap: 16px;
+  padding: 2px 0 14px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.ev__h3 {
+  margin-bottom: 6px;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.ev__ctxlines { color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.7; }
+.ev__infolines { color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.75; }
+.ev__infolines b { color: var(--wb-ink, #1d1d1f); font-weight: 600; }
+.ev__lbl { color: var(--wb-subtle, #86868b); }
+.ev__link { color: var(--wb-blue, #0071e3); text-decoration: none; }
+.ev__link:hover { text-decoration: underline; }
+.ev__promptbody {
+  max-height: 400px;
+  padding: 14px 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12px;
+  line-height: 1.7;
+  letter-spacing: 0;
+}
+.ev__promptcontent { color: inherit; }
+.ev__proctitle {
+  margin-bottom: 10px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.ev__processing {
+  padding: 16px 18px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.ev__processing :deep(p) { margin: 0 0 8px; }
+.ev__processing :deep(p:last-child) { margin-bottom: 0; }
+.ev__processing :deep(ul),
+.ev__processing :deep(ol) { margin: 0; padding-left: 18px; }
+.ev__processing :deep(li) { margin: 3px 0; }
+.ev__processing :deep(code) {
+  padding: 1px 5px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--c);
+  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, Menlo, monospace;
+  font-size: 12px;
+}
+.ev .ev__outcome {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--c);
+  box-shadow: none;
+}
+.ev__outcometitle { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.ev__flowrow { border-bottom-color: var(--wb-line, #ececee); font-size: 12px; }
+.ev__convhdr { padding-bottom: 10px; border-bottom: 1px solid var(--wb-line, #ececee); }
+.ev__convtitle { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.ev__convmsgs { gap: 10px; font-size: 12.5px; }
+.ev__convhint { padding: 8px 2px; color: var(--wb-subtle, #86868b); font-size: 12px; line-height: 1.6; }
+.ev__sysbubble {
+  padding: 6px 10px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.ev__bubble {
+  max-width: 88%;
+  padding: 9px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.ev__bubble--mine {
+  border-color: var(--wb-ink, #1d1d1f);
+  background: var(--wb-ink, #1d1d1f);
+  color: var(--c);
+}
+.ev__bubble--progress { color: var(--wb-muted, #6e6e73); }
+.ev__convinput {
+  align-items: flex-end;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, #ececee);
+}
+.ev__convinput textarea {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 38px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  resize: none;
+  outline: none;
+  box-shadow: none;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.ev__convinput textarea::placeholder { color: var(--wb-subtle, #86868b); }
+.ev__convinput textarea:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+}
+
+/* 任务日志 / 重派发等弹框对齐工作台弹窗规范 */
+.ev__tl-overlay,
+.ev__glass-mask {
+  padding: 16px;
+  background: rgba(0, 0, 0, .28);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.ev__tl-box {
+  width: min(960px, calc(100vw - 32px));
+  height: min(760px, 86vh);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, .4);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+}
+.ev__tl-hdr {
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.ev__tl-title { color: var(--wb-ink, #1d1d1f); font-size: 15px; font-weight: 700; line-height: 1.5; }
+.ev__tl-sub,
+.ev__tl-count,
+.ev__tl-status { color: var(--wb-muted, #6e6e73); font-size: 12px; }
+.ev__tl-info {
+  gap: 16px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.ev__tl-body {
+  padding: 16px 18px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12.5px;
+  line-height: 1.7;
+  letter-spacing: 0;
+}
+.ev__glass {
+  width: min(420px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, .4);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+}
+.ev__glass-title { margin-bottom: 2px; color: var(--wb-ink, #1d1d1f); font-size: 15px; font-weight: 700; letter-spacing: 0; line-height: 1.5; }
+.ev__glass-sub { color: var(--wb-subtle, #86868b); font-size: 12px; }
+.ev__glass-desc { color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.6; }
+.ev__glass-label { color: var(--wb-muted, #6e6e73); font-size: 12px; font-weight: 600; }
+.ev__glass-input {
+  min-height: 76px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  box-shadow: none;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.ev__glass-input::placeholder { color: var(--wb-subtle, #86868b); }
+.ev__glass-input:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+}
+.ev__a2a-list { gap: 8px; }
+.ev__a2a-item {
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c);
+}
+.ev__a2a-item:hover { background: var(--wb-side, #f7f7f8); }
+.ev__a2a-item--sel {
+  border-color: var(--wb-ink, #1d1d1f);
+  background: var(--wb-side, #f7f7f8);
+}
+.ev__a2a-name { color: var(--wb-ink, #1d1d1f); font-size: 12.5px; font-weight: 600; }
+.ev__a2a-hint { color: var(--wb-subtle, #86868b); font-size: 11px; }
+.ev__a2a-cur { color: var(--wb-blue, #0071e3); font-size: 11px; }
+
+/* 顶住全局卡片/输入框/字号皮肤对事件详情内部控件的覆盖 */
+.ev .ev__main { padding: 18px 20px !important; }
+.ev .ev__convpanel { padding: 16px !important; }
+.ev .ev__h3 {
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+}
+.ev .ev__proctitle {
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+}
+.ev .ev__ctxlines { font-size: 12px !important; line-height: 1.7 !important; }
+.ev .ev__convtitle {
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+}
+.ev__convinput #convInput,
+#convInputRow textarea {
+  box-sizing: border-box;
+  min-height: 38px !important;
+  padding: 9px 11px !important;
+  border: 1px solid var(--wb-field-line, #e3e3e7) !important;
+  border-radius: 8px !important;
+  background: var(--c) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-family: inherit !important;
+  font-size: 13px !important;
+  line-height: 1.55 !important;
+  resize: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+.ev__convinput #convInput:focus,
+#convInputRow textarea:focus {
+  border-color: var(--wb-blue, #0071e3) !important;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12) !important;
+}
+
+/* ── 事件详情主卡内容：对齐工作台视觉规范 ── */
+.ev .ev__main { border-color: var(--wb-card-line, #e7e7e7) !important; }
+.ev__seq {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  line-height: 1.4;
+}
+.ev__seqcopy {
+  width: 24px;
+  height: 24px;
+  border-color: var(--wb-line, #ececee) !important;
+  border-radius: 6px !important;
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 12px !important;
+}
+.ev__nonpipeline,
+.ev__navscope {
+  padding: 2px 8px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  background: var(--wb-hover, #ececee) !important;
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+}
+.ev__secheader {
+  margin: 0 -8px 2px;
+  padding: 8px 8px !important;
+  border-radius: 8px;
+  transition: background-color .14s ease;
+}
+.ev__secheader:hover { background: var(--wb-side, #f7f7f8); }
+.ev__sectitle { font-size: 13px !important; font-weight: 600 !important; }
+.ev__secmeta { color: var(--wb-subtle, #86868b) !important; font-size: 12px !important; }
+.ev__fsbtn {
+  height: 28px;
+  padding: 0 10px !important;
+  border: 1px solid var(--wb-line, #ececee) !important;
+  border-radius: 8px !important;
+  background: var(--c) !important;
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  line-height: 1;
+  transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+}
+.ev__fsbtn:hover {
+  border-color: var(--wb-field-line, #e3e3e7) !important;
+  background: var(--wb-side, #f7f7f8) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+}
+.ev__ctxgrid { gap: 16px !important; padding: 4px 0 16px !important; }
+.ev__ctxgrid > div { min-width: 0; }
+.ev__h3 {
+  margin-bottom: 8px !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+}
+.ev__ctxlines,
+.ev__infolines {
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 12px !important;
+  line-height: 1.85 !important;
+}
+.ev__ctxlines .ev__lbl { color: var(--wb-subtle, #86868b); }
+.ev__infolines :deep(b) { color: var(--wb-ink, #1d1d1f); font-weight: 600; }
+.ev__infolines :deep(.ts.t3) {
+  color: var(--wb-subtle, #86868b) !important;
+  font-size: 12px !important;
+}
+.ev__infolines :deep(a) {
+  color: var(--wb-blue, #0071e3) !important;
+  font-size: 12px;
+  text-decoration: none !important;
+}
+.ev__infolines :deep(a:hover) { text-decoration: underline !important; }
+.ev__infolines #evStatusRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  line-height: 1.4;
+}
+.ev__infolines #evStatusRow :deep(.tgx),
+.ev__infolines #evStatusRow :deep(.ty),
+.ev__infolines #evStatusRow :deep(.tr),
+.ev__infolines #evStatusRow :deep(.t3) {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+.ev__infolines #evStatusRow :deep(.tgx) { background: #e6f6ec; color: #1f8a3b; }
+.ev__infolines #evStatusRow :deep(.ty) { background: #fff4e3; color: #b26a00; }
+.ev__infolines #evStatusRow :deep(.tr) { background: #fdecec; color: #c53030; }
+.ev__infolines #evStatusRow :deep(.t3) { background: #eeeef1; color: #6e6e73; }
+.ev__infolines #evStatusRow :deep(.bt) {
+  margin-left: 0 !important;
+  height: 28px;
+  padding: 0 10px !important;
+  border: 1px solid var(--wb-line, #ececee) !important;
+  border-radius: 8px !important;
+  background: var(--c) !important;
+  color: var(--wb-muted, #6e6e73) !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  line-height: 1;
+}
+.ev__infolines #evStatusRow :deep(.bt:hover) {
+  background: var(--wb-side, #f7f7f8) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+}
+.ev__infolines #evStatusRow :deep(.bt-r) {
+  border-color: color-mix(in srgb, #ff3b30 28%, transparent) !important;
+  background: color-mix(in srgb, #ff3b30 8%, var(--c)) !important;
+  color: #d93025 !important;
+}
+.ev__infolines #evLogRow > div { margin-top: 2px !important; }
+.ev__infolines :deep(.ev-fail-box .bt) {
+  height: 28px;
+  margin-left: 4px;
+  padding: 0 10px !important;
+  border: 1px solid var(--wb-line, #ececee) !important;
+  border-radius: 8px !important;
+  background: var(--c) !important;
+  color: var(--wb-ink, #1d1d1f) !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+}
+.ev__promptbody { border-radius: 10px !important; }
+.ev__processing { line-height: 1.75 !important; }
 </style>

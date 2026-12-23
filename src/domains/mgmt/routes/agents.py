@@ -13,6 +13,7 @@ from src.domains.mgmt.user import db as user_db
 from src.api.deps import get_current_user_or_api_key, get_bot_token, require_no_session_token
 
 from src.kernel.config import log
+from src.kernel.db_registry import DomainUnavailable
 
 # 会话/事件/引擎/技能表归运行域：读走 owner 域具名查询或组合原语
 from src.domains.runtime import public as _rt_agents  # noqa: E402
@@ -20,6 +21,7 @@ from src.domains.runtime import public as _rt_agents  # noqa: E402
 from src.kernel.time_utils import normalize_event_time
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+
 
 AGENT_TYPES = ["vod", "issue", "coding", "qa", "sre"]
 
@@ -401,7 +403,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
                 _raw_total += _cnt
                 if r[0] in event_stats:
                     event_stats[r[0]] = _cnt
-            # Issue #4240：原始总数直接由同一份 GROUP BY 结果求和，含未知状态且不受 keyword 影响
+            # Issue #4240：原始总数由同一份分布求和，含未知状态与回执桶，不受 keyword 影响
             total_events_raw = _raw_total
         except Exception:
             pass
@@ -434,6 +436,23 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
             ]
         except Exception as e:
             log.warning(f"agent events search query failed (keyword={keyword!r}): {e}")
+
+    # 事件列表与事件详情/看板同口径：留痕行下发 is_trace / trace_kind /
+    # receipt_kind / origin_event_seq，失败回执才能按业务结论着色而非按
+    # status=completed 显示成功（Issue #7421）。
+    # events 表归 runtime 域：装配统一走 runtime/public 入口
+    # attach_event_trace_origins（域内自持读通道与锁，A11），mgmt 不再
+    # `db_pair("runtime")` 直取跨域句柄；ImportError 显式上抛（CS3-01：
+    # 旧路径导入失败被吞会让回执装配恒定跳过、失败回执显示成功）。
+    try:
+        _rt_agents.attach_event_trace_origins(recent_events)
+    except ImportError:
+        raise
+    except DomainUnavailable as e:
+        log.warning(f"agent events trace origins unavailable: {e}")
+        raise
+    except Exception as e:  # noqa: BLE001 - 展示增强，不得影响详情读取
+        log.warning(f"agent events trace origins skipped: {e!r}")
 
     COLORS = {"vod": "var(--pk)", "issue": "var(--r)", "coding": "var(--a)", "qa": "var(--pu)", "sre": "var(--or)"}
     BGS = {"vod": "#fde8f0", "issue": "#fce5e5", "coding": "#e3edfd", "qa": "#f3e9fe", "sre": "#fef0e4"}

@@ -20,6 +20,7 @@
     "commitlint": "commitlint --edit"
   },
   "dependencies": {
+    "@opentiny/vue": "^3.32.0",
     "vue": "^3.5.44",
     "vue-router": "^4.6.4",
     "ws": "^8.22.0"
