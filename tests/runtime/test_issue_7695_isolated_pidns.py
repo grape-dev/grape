@@ -141,11 +141,16 @@ class TestStartupSelfcheck:
                             lambda **kw: {"ok": False,
                                           "reason": ipn.REASON_CHILD_STAT_INVISIBLE,
                                           "detail": "", "result": {}})
+        metric_calls = []
+        monkeypatch.setattr(ipn, "record_startup_degraded",
+                            lambda name, reason: metric_calls.append((name, reason)))
         logs = []
         out = ipn.startup_selfcheck(mode=ipn.MODE_DEGRADE, log_sink=logs.append)
         assert out["status"] == "degraded"
         assert os.environ.get(ipn.DEGRADED_ENV) == "1"
         assert any("ISOLATED_PIDNS_DEGRADED" in m for m in logs)
+        assert metric_calls == [("isolated_pidns",
+                                 ipn.REASON_CHILD_STAT_INVISIBLE)]
 
     def test_ok_clears_stale_degraded_marker(self, monkeypatch):
         monkeypatch.setenv(ipn.DEGRADED_ENV, "1")

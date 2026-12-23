@@ -14,11 +14,8 @@ import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
 
-# `--self-check` 任务路径 import 失败时的退出码：与 78（sysexits.h EX_CONFIG，
-# root 拒绝）区分；安装脚本按非零码中止升级并保留旧 worker。79 无标准定名，
-# 在此显式登记来源（Issue #3490 预检约定），仅供 scripts/install-worker.* 判定。
-# Single source: reuse the named constant exported by isolated_pidns (which the
-# startup gate below already imports) instead of a second local literal.
+# `--self-check` 预检失败退出码：复用 isolated_pidns.EXIT_PREFLIGHT_FAILED
+# （单一来源；来源登记见其定义处）。
 from src.domains.runtime.engine.isolated_pidns import (
     EXIT_PREFLIGHT_FAILED as _EXIT_PREFLIGHT_FAILED,
 )

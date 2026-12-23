@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import string
 import subprocess
 import sys
 import tempfile
@@ -43,13 +44,15 @@ REASON_RESTART_FAILED = "restart_liveness_failed"
 REASON_PROBE_FAILED = "probe_failed"
 
 _DEFAULT_TIMEOUT_S = 15.0
-# Rationale: conservative upper bound, not a measured value. The probe spawns
-# child processes with sleeps (~5s worst path) plus bwrap startup; the real
-# budget should come from p95/p99 probe-duration distribution once collected
-# (report follow-up decision item). Tunable via GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT.
+# 来源登记：保守上界而非测量值（<undecided: 待 p95/p99 探针时长分布测量收敛>）。
+# 探针最坏路径含子进程 sleep（~5s 档）加 bwrap 启动；可用
+# GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT 覆盖。
 
 # Startup preflight exit code shared by the agent and cloud_worker entry
 # points when the strict self-check blocks startup (named, not a literal).
+# 79 与 78（sysexits.h EX_CONFIG，root 拒绝）及通用 1 区分；79 无标准定名，
+# 来源在此登记（Issue #3490 预检约定），安装/升级脚本按该非零码中止并保留
+# 旧 worker。各入口 import 此常量，不再各自落裸字面量。
 EXIT_PREFLIGHT_FAILED = 79
 
 __all__ = [
@@ -80,9 +83,35 @@ class PidNsSelfCheckError(RuntimeError):
             + (f" ({detail})" if detail else ""))
 
 
+# 探针时序常量：具名登记（不落裸字面量），依据见各注释。探针以 `python -c`
+# 源码在隔离进程内执行、无法 import 本模块，故经 string.Template 注入下方
+# _PROBE_SOURCE。
+_PROBE_GONE_POLL_INTERVAL_S = 0.02
+# 依据：/proc/<pid> 消失判定的轮询节奏；对象已被 SIGKILL，删除通常在毫秒级，
+# 20ms 轮询既及时又不空转拖慢探针。
+_PROBE_WAIT_GONE_TIMEOUT_S = 3.0
+# 依据：SIGKILL 后 /proc 条目消失的宽松上界；超时即如实上报「未消失」，
+# 不做二次猜测。
+_PROBE_SETTLE_DELAY_S = 0.05
+# 依据：子进程 spawn 到其 /proc 条目在父视图可读的稳定窗口；50ms 覆盖
+# fork 完成与 procfs 条目落盘。
+_PROBE_CHILD_LIVENESS_SLEEP_S = 2.0
+# 依据：child_stat 可读性检查期间保持子进程存活的最短时长，远大于 settle 窗口。
+_PROBE_DETACHED_LIVENESS_SLEEP_S = 5.0
+# 依据：detached 进程需活过「记录 PID → reader 判活 → killpg」整段，5s 覆盖全部后续步骤。
+_PROBE_FRESH_LIVENESS_SLEEP_S = 1.0
+# 依据：fresh 进程仅需撑过一次 stat 读取（settle 窗口之后），1s 足够。
+_PROBE_SUBPROC_TIMEOUT_S = 5
+# 依据：locker/reader 均为秒级完成的一次性 `python -c` 脚本；5s 兜底防挂死。
+_PROBE_REAP_TIMEOUT_S = 3
+# 依据：SIGKILL 后 wait 收尸通常即时；3s 兜底防僵持阻塞探针收尾。
+
+_PROBE_DETAIL_TAIL_CHARS = 400
+# 依据：失败详情仅取 stderr 尾部作归因线索，限长保证日志/告警载荷有界。
+
 # 探针在隔离进程内执行；只用标准库、只写自己的临时目录，
 # 输出单行 JSON 供宿主解析。
-_PROBE_SOURCE = r'''
+_PROBE_SOURCE = string.Template(r'''
 import fcntl, json, os, signal, subprocess, sys, tempfile, time
 
 def stat_pid(pid):
@@ -96,12 +125,12 @@ def stat_pid(pid):
     except (IndexError, ValueError):
         return None
 
-def wait_gone(pid, timeout=3.0):
+def wait_gone(pid, timeout=${wait_gone_timeout_s}):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if not os.path.exists("/proc/%d" % pid):
             return True
-        time.sleep(0.02)
+        time.sleep(${gone_poll_interval_s})
     return not os.path.exists("/proc/%d" % pid)
 
 out = {}
@@ -121,9 +150,9 @@ try:
     out["stat_self_pid"] = stat_pid(pid)
 
     # 存活子进程的 /proc/<pid>/stat 对父进程可见。
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2.0)"])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(${child_liveness_sleep_s})"])
     procs.append(child.pid)
-    time.sleep(0.05)
+    time.sleep(${settle_delay_s})
     out["child_pid"] = child.pid
     out["child_stat_pid"] = stat_pid(child.pid)
     out["child_stat_visible"] = out["child_stat_pid"] == child.pid
@@ -145,7 +174,7 @@ try:
     )
     try:
         r = subprocess.run([sys.executable, "-c", locker, lock_path],
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True, timeout=${subproc_timeout_s})
         out["process_lock_result"] = (r.stdout or "").strip()
         out["process_lock_conflict"] = out["process_lock_result"] == "busy"
     finally:
@@ -155,7 +184,7 @@ try:
     # 重启：脱离会话的子进程记 PID 到文件，新进程按记录 PID 判活；
     # 杀掉后旧 PID 不可见，新拉起的进程按新 PID 可见。
     pid_path = os.path.join(work, "stage.pid")
-    detached = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5.0)"],
+    detached = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(${detached_liveness_sleep_s})"],
                                 start_new_session=True)
     procs.append(detached.pid)
     with open(pid_path, "w", encoding="utf-8") as fh:
@@ -170,7 +199,7 @@ try:
         "    print(json.dumps({'pid': pid, 'stat_pid': None, 'error': str(e)}))\n"
     )
     rr = subprocess.run([sys.executable, "-c", reader, pid_path],
-                        capture_output=True, text=True, timeout=5)
+                        capture_output=True, text=True, timeout=${subproc_timeout_s})
     try:
         rec = json.loads((rr.stdout or "").strip() or "{}")
     except Exception:
@@ -183,13 +212,13 @@ try:
     except OSError:
         pass
     try:
-        detached.wait(timeout=3)
+        detached.wait(timeout=${reap_timeout_s})
     except Exception:
         pass
     out["restart_old_pid_gone"] = wait_gone(detached.pid)
-    fresh = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.0)"])
+    fresh = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(${fresh_liveness_sleep_s})"])
     procs.append(fresh.pid)
-    time.sleep(0.05)
+    time.sleep(${settle_delay_s})
     out["restart_fresh_pid"] = fresh.pid
     out["restart_fresh_stat_pid"] = stat_pid(fresh.pid)
     out["restart_fresh_visible"] = out["restart_fresh_stat_pid"] == fresh.pid
@@ -212,7 +241,16 @@ out["pid_proc_consistent"] = (
     and out.get("proc_self_link_pid") == out.get("self_pid")
     and out.get("stat_self_pid") == out.get("self_pid"))
 print(json.dumps(out))
-'''
+''').substitute(
+    gone_poll_interval_s=_PROBE_GONE_POLL_INTERVAL_S,
+    wait_gone_timeout_s=_PROBE_WAIT_GONE_TIMEOUT_S,
+    settle_delay_s=_PROBE_SETTLE_DELAY_S,
+    child_liveness_sleep_s=_PROBE_CHILD_LIVENESS_SLEEP_S,
+    detached_liveness_sleep_s=_PROBE_DETACHED_LIVENESS_SLEEP_S,
+    fresh_liveness_sleep_s=_PROBE_FRESH_LIVENESS_SLEEP_S,
+    subproc_timeout_s=_PROBE_SUBPROC_TIMEOUT_S,
+    reap_timeout_s=_PROBE_REAP_TIMEOUT_S,
+)
 
 
 def _python_ro_paths() -> tuple[str, ...]:
@@ -294,7 +332,7 @@ def run_isolated_probe(*, timeout: float | None = None) -> dict:
             except json.JSONDecodeError:
                 data = {}
         if not isinstance(data, dict) or not data:
-            detail = (proc.stderr or "").strip()[-400:]
+            detail = (proc.stderr or "").strip()[-_PROBE_DETAIL_TAIL_CHARS:]
             return {
                 "ok": False,
                 "reason": REASON_PROBE_FAILED,

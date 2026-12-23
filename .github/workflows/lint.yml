@@ -893,9 +893,8 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
       - name: "Isolated PID namespace / procfs alignment regression (issue #7695)"
-        # QA 复审 REQ-D15：本套件此前未登记（本 job 逐文件列举、无目录级兜底），
-        # 合入后「PID namespace 与 /proc 挂载对齐 / 真实隔离探针 / strict fail-fast 与
-        # degrade 显式标记」被改坏在 CI 不变红。
+        # 覆盖：PID namespace 与 /proc 挂载对齐 / 真实隔离探针 / strict fail-fast 与
+        # degrade 显式标记——被改坏时本套件在 CI 变红。
         # 覆盖边界：ubuntu-latest 默认无 bwrap，本步先尝试安装 bubblewrap（失败不阻断）；
         # 无 bwrap 或宿主禁止非特权 userns 时，TestIsolatedProbe 的真实隔离用例按
         # 套件既有 skip 判据显式跳过（pytest 输出可见），装配 argv 与启动自检用例仍全量执行。
