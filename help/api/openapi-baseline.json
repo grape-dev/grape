@@ -7460,7 +7460,7 @@
           "git-repo"
         ],
         "summary": "Merge pull request",
-        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.",
+        "description": "Merges a pull request; returns {merged, sha} plus Issue #7171 landed_sha consistency fields (landed_sha/head_sha_at_merge/recorded_head_sha/source_branch_tip_sha/landed_sha_status/landed_sha_mismatch/landed_sha_reason). The merge initiation re-reads the source branch tip as the landing basis instead of the PR-recorded head.sha; a stale recorded head is recorded as head_snapshot_stale (alarm by default, block when GRAPE_MERGE_LANDED_SHA_MODE=block). Post-merge the landed commit is compared to the head at merge time: commit-graph containment marks content inclusion, a landed commit that is an ancestor of head (older snapshot) sets landed_sha_mismatch=true and is logged, and differing trees alone stay unverified because merge/squash/rebase commits built on an advanced base carry that base in their tree. PR head.sha is NOT the landed content — downstream must check landed_sha. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint. For a same-task backfill PR that passes the controlled channel (Issue #7276), the response additionally carries a backfill field {allowed, whitelist_hit[], audit_ref}; the controlled channel is gated by env GRAPE_BACKFILL_MERGE_WHITELIST (branch-glob:file-glob,... rules separated by ';' or newline; empty/unset means every same-task self-merge is still denied).",
         "operationId": "gitrepo_pulls_merge",
         "parameters": [
           {
@@ -10546,6 +10546,59 @@
               "minimum": 0,
               "default": 0,
               "title": "Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/chat/tasks/{task_id}/cancel": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Cancel a running chat task",
+        "description": "Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.",
+        "operationId": "chat_task_cancel",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
             }
           }
         ],
@@ -18697,8 +18750,134 @@
               "default": "",
               "title": "Issue"
             }
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Superseded"
+            }
+          },
+          {
+            "name": "latest_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Latest Only"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/a2a/supersede": {
+      "post": {
+        "tags": [
+          "webhook",
+          "a2a"
+        ],
+        "summary": "Supersede an in-flight A2A event (Issue #7178)",
+        "description": "Mark an A2A event superseded by a replacement (writes superseded_by_seq). Only a2a_event rows of the given issue+agent are accepted; a terminal event returns 409, repeating the same call is idempotent. dry_run returns the plan without writing.",
+        "operationId": "a2a_supersede",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2ASupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/a2a/cancel": {
+      "post": {
+        "tags": [
+          "webhook",
+          "a2a"
+        ],
+        "summary": "Cancel an A2A event and clear its queue (Issue #7178)",
+        "description": "Move a non-terminal A2A event to cancelled and cancel the queued a2a_events for the same issue+agent. Terminal events return 409; repeating the same call on an already-cancelled event is idempotent. dry_run returns the plan without writing.",
+        "operationId": "a2a_cancel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2ASupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -37735,6 +37914,47 @@
         "type": "object",
         "title": "A2ARedoBody"
       },
+      "A2ASupersedeBody": {
+        "properties": {
+          "repository": {
+            "type": "string",
+            "title": "Repository",
+            "default": ""
+          },
+          "issue_number": {
+            "type": "string",
+            "title": "Issue Number",
+            "default": ""
+          },
+          "agent": {
+            "type": "string",
+            "title": "Agent",
+            "default": ""
+          },
+          "seq": {
+            "type": "integer",
+            "title": "Seq",
+            "default": 0
+          },
+          "superseded_by_seq": {
+            "type": "integer",
+            "title": "Superseded By Seq",
+            "default": 0
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "A2ASupersedeBody"
+      },
       "AIResultBody": {
         "properties": {
           "result": {
@@ -46400,6 +46620,8 @@
     "version": "2.3.1rc1",
     "added": [
       "/api/a2a/base-sha/resolve",
+      "/api/a2a/cancel",
+      "/api/a2a/supersede",
       "/api/auth/beta-apply/verified-identities",
       "/api/authz/api-keys/{token_id}/grants",
       "/api/authz/api-tokens",
@@ -46422,6 +46644,7 @@
       "/api/authz/simulate-role",
       "/api/authz/subjects/upsert",
       "/api/chat/file/{conv_id}/{filename}",
+      "/api/chat/tasks/{task_id}/cancel",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/status",
@@ -46699,7 +46922,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 491,
+  "x-endpoint-count": 494,
   "x-groups": [
     "a2a",
     "agents",
@@ -46741,8 +46964,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "44475eae46",
-  "x-generated-at": "2026-12-22T12:50:12.237558+00:00",
-  "change_reason": "A2: expose /api/authz/* user-facing endpoints in public OpenAPI contract",
-  "updated_at": "2026-12-22T12:50:45.749076+00:00"
+  "x-source-commit": "98b2695e5a",
+  "x-generated-at": "2026-12-23T01:03:34.985482+00:00",
+  "change_reason": "merge dev ee2efbb9 (chat task cancel) with authz public endpoints",
+  "updated_at": "2026-12-23T01:04:08.790774+00:00"
 }

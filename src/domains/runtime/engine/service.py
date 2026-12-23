@@ -9844,7 +9844,9 @@ def run_auto_advance_hook(task_id: str, repo_key: str, issue_id: str,
 def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
                              transition: dict, idem_suffix: str = "",
                              payload_extra: dict | None = None,
-                             defer: int = 0) -> int:
+                             defer: int = 0,
+                             dedup_round: bool = False,
+                             round_report: dict | None = None) -> int:
     """创建并派发自动推进的 A2A 事件；返回事件 seq（失败 0）。
 
     Issue #2118 复审修复：
@@ -9852,6 +9854,15 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     - 异步（plugin 事件驱动）路径：派发只代表「已发 handoff」，不提前写 stage，
       交由 listener 确认 dispatch_node 后按 stage_guard 推进（失败由 _fail_event 处理）；
     - defer>0：只持久化一条 queued 重排事件（不即时派发），真源交巡检 reconcile 补派。
+
+    Issue #7178：``dedup_round=True`` 时把「同轮判定 + 落库 + 取代旧事件」放在同一
+    把 ``db_lock`` 内完成，避免 next_hop 的判定与落库分属两段锁导致与并发 handoff
+    双落。命中同轮已有事件时返回其 seq 的相反数（``-reuse_seq``），调用方按
+    ``seq<0`` 的既有幂等命中语义复用。
+
+    ``round_report`` 非空时回填锁内实际结果 ``{reused_seq, superseded_seqs}``：
+    调用方披露的「取代了哪些旧事件」必须以锁内实际取代成功列表为准，不能在锁外
+    预读——预读与落库之间存在并发窗口，且幂等键命中时事件 seq 与预读计划可能不同。
     """
     from src.api.event_store import append_event
     from src.api.session_store import set_issue_stage
@@ -9940,14 +9951,47 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     if idem_suffix:
         _idem += f":{idem_suffix}"
     _idem = _idem[:128]
-    _seq = append_event(
-        repo_key=repo_key, event_type="a2a_event", title=_title,
-        issue_id=issue_id, source="a2a", agent_type=next_role, actor="",
-        summary=f"A2A: → {next_role} (auto)", payload=_payload,
-        status="queued" if defer and defer > 0 else "running",
-        idempotency_key=_idem,
-        skill=_next_skill,
-    )
+
+    def _append():
+        return append_event(
+            repo_key=repo_key, event_type="a2a_event", title=_title,
+            issue_id=issue_id, source="a2a", agent_type=next_role, actor="",
+            summary=f"A2A: → {next_role} (auto)", payload=_payload,
+            status="queued" if defer and defer > 0 else "running",
+            idempotency_key=_idem, skill=_next_skill,
+        )
+
+    if dedup_round:
+        from src.kernel.session_manager import db_lock
+        from src.api.event_store import prepare_a2a_round_dedup, supersede_a2a_round
+        from src.kernel.a2a_round_metrics import dedup_hit_inc
+        with db_lock:
+            _dd = prepare_a2a_round_dedup(repo_key, issue_id, next_role, _payload)
+            if _dd.get("reuse_seq"):
+                dedup_hit_inc("next_hop")
+                _reuse = int(_dd["reuse_seq"])
+                if round_report is not None:
+                    round_report.update({"reused_seq": _reuse,
+                                         "superseded_seqs": []})
+                log.info(f"auto-advance: same-round reuse issue={issue_id} "
+                         f"next={next_role} existing_seq={_reuse}")
+                return -_reuse
+            _supersede = [int(s) for s in (_dd.get("supersede_seqs") or [])]
+            _seq = _append()
+            _superseded = []
+            if _seq > 0:
+                _superseded = supersede_a2a_round(_supersede, int(_seq),
+                                                  reason="same_issue_agent_new_round")
+            elif _seq < 0 and _supersede:
+                _superseded = supersede_a2a_round(_supersede, abs(int(_seq)),
+                                                  reason="same_issue_agent_new_round")
+            if round_report is not None:
+                round_report.update({
+                    "reused_seq": abs(int(_seq)) if _seq else 0,
+                    "superseded_seqs": list(_superseded or []),
+                })
+    else:
+        _seq = _append()
     if _seq <= 0:
         log.info(f"auto-advance: append_event skipped/failed issue={issue_id} "
                  f"next={next_role} seq={_seq}")
@@ -10141,6 +10185,43 @@ def _has_termination_attribution(task_errors) -> bool:
         return bool(extract_attribution(task_errors))
     except Exception:  # noqa: BLE001 - 归因解析失败按无归因处理，走完成证据
         return False
+
+
+def _merge_engine_anomaly_summary(failure_info, task_errors):
+    """把引擎空输出/零文本记录的重试结论并入 failure_info。
+
+    该类记录随 worker diagnostics→error_frames 到达；failure_info 只直接展开
+    termination_* 字段，重试决策与结果必须并入 message，事件结论才不为空。
+    记录缺 ``error_code``/``message`` 时按无记录处理，不伪造。
+    """
+    if not isinstance(failure_info, dict):
+        return failure_info
+    from src.domains.runtime.agents.executor import ENGINE_ANOMALY_ERROR_CODE
+    records = [e for e in (task_errors or [])
+               if isinstance(e, dict)
+               and str(e.get("error_code") or "") == ENGINE_ANOMALY_ERROR_CODE]
+    if not records:
+        return failure_info
+    last = records[-1]
+    if not failure_info.get("error_code"):
+        failure_info["error_code"] = last.get("error_code")
+    if failure_info.get("exit_code") is None and last.get("exit_code") is not None:
+        failure_info["exit_code"] = last.get("exit_code")
+    details = []
+    if last.get("retry_outcome"):
+        details.append(f"retry_outcome={last.get('retry_outcome')}")
+    if last.get("side_effects"):
+        details.append(f"side_effects={last.get('side_effects')}")
+    if last.get("parsed_count") is not None:
+        details.append(f"parsed_count={last.get('parsed_count')}")
+    if last.get("termination_source"):
+        details.append(f"termination_source={last.get('termination_source')}")
+    if details:
+        suffix = " | ".join(details)
+        msg = str(failure_info.get("message") or "")
+        if suffix not in msg:
+            failure_info["message"] = f"{msg} | {suffix}" if msg else suffix
+    return failure_info
 
 
 def complete_task(task_id, result_text, exit_code=0, usage=None,
@@ -10482,7 +10563,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             if retry_transient_task(task_id, exit_code, "",
                                     result_text=result_text or "",
-                                    delivery_out=_dv_transient):
+                                    delivery_out=_dv_transient,
+                                    error_frames=task_errors):
                 log.info(f"Task {task_id}: transient failure scheduled for retry, "
                          f"skip terminal write (exit={exit_code})")
                 return
@@ -10637,6 +10719,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
                 from src.kernel.account_security import block_failure_info
                 _failure_info = block_failure_info(_asb_reason, exit_code)
+            # Issue #7169：引擎空输出/零文本的重试决策与结果并入失败结论。
+            _failure_info = _merge_engine_anomaly_summary(_failure_info, task_errors)
             update_event_complete(task["event_seq"], status, exit_code=exit_code,
                                   duration=duration,
                                   completed_at=datetime.now(timezone.utc).isoformat(),
@@ -12732,7 +12816,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
                            or bool(_ssr_tr.parse_setup_reason(_error_text)))
         if not _is_setup_error:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
-            if retry_transient_task(task_id, exit_code, _error_text):
+            if retry_transient_task(task_id, exit_code, _error_text,
+                                    error_frames=task_errors):
                 log.info(f"Task {task_id}: transient failure scheduled for retry, "
                          f"skip fail_task (exit={exit_code})")
                 return
@@ -12936,7 +13021,7 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 result=_fail_msg, task_id=task_id,
-                failure_info=_fail_info,
+                failure_info=_merge_engine_anomaly_summary(_fail_info, task_errors),
                 repo_key=task.get("repo_key") or "",
                 issue_id=task.get("issue_id") or "")
         except Exception as e:
@@ -14482,16 +14567,18 @@ def _fail_task_binding_unbound(c, task_id: str, state: dict, repo_key: str = "",
     scene_id = (state or {}).get("scene_id") or ""
     reason = unbound_fast_fail_reason(state or {}, repo_key=repo_key)
     reason += f"（快速失败窗口 {fast_fail_seconds()}s）"
-    if alert_binding_unbound is not None and scene_id:
-        try:
-            alert_binding_unbound(repo_key, scene_id, agent_type, state or {})
-        except Exception as _ae:
-            log.warning(f"_fail_task_binding_unbound: alert failed for {task_id}: {_ae}")
     _now = datetime.now(timezone.utc).isoformat()
     _fail_task_with_reason(
         c, task_id, reason, _now,
         log_msg=f"task {task_id} failed: scene binding unbound (Issue #5512) "
                 f"scene={scene_id} agent={agent_type}")
+    # 告警要落共享 meta；放在判死提交之后，避免单库拓扑下进程主连接的内部 commit
+    # 提前提交调用方事务（Issue #6683 QA CS5-16）。
+    if alert_binding_unbound is not None and scene_id:
+        try:
+            alert_binding_unbound(repo_key, scene_id, agent_type, state or {})
+        except Exception as _ae:
+            log.warning(f"_fail_task_binding_unbound: alert failed for {task_id}: {_ae}")
 
 
 def _consecutive_unclaimed_streak(c, scene_id: str, agent_type: str,

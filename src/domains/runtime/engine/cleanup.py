@@ -310,6 +310,11 @@ class _ReplicaLock:
             self._conn, self._held = None, False
 
 
+def replica_lock(key: str) -> _ReplicaLock:
+    """跨副本命名锁的公开入口：sweeper 之外的调用方不必依赖私有类。"""
+    return _ReplicaLock(key)
+
+
 _CHAT_STATUS_IDX_READY = False
 
 

@@ -24,6 +24,18 @@ from src.domains.runtime.engine.a2a_sha_authority import (
 )
 
 
+def _apply_skill_dispatch_payload(evt: dict, res: dict) -> None:
+    """把技能派发解析结果落进事件 payload（Issue #3789 降级来源可观测）。
+
+    多条派发路径共用同一对键，新增键只改这一处；evt 无 payload 时静默跳过。
+    """
+    if not isinstance(evt.get("payload"), dict):
+        return
+    payload = evt["payload"]
+    payload["skill_source"] = (res or {}).get("skill_source") or ""
+    payload["skill_degrade_reason"] = (res or {}).get("degrade_reason") or ""
+
+
 class _OwnedCursor:
     """自带连接的游标：close 时把连接一并关掉（每次取独立连接的收尾）。"""
 
@@ -7360,9 +7372,7 @@ def _stage_dispatch(state):
                     state.skill_name = state._res["skill_name"]
                 if state._res.get("skill_path"):
                     state.skill_path = state._res["skill_path"]
-                if isinstance(state.evt.get("payload"), dict):
-                    # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
-                    state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+                _apply_skill_dispatch_payload(state.evt, state._res)
             except Exception as _se979:
                 log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
             # 历史脏数据/手工 API：节点同时有 skill 与 soul → skill 为主、soul 追加。
@@ -7415,9 +7425,7 @@ def _stage_dispatch(state):
                                           user_id=state._issue_scene_uid,
                                           scene_id=state._issue_scene, node_tag=state.agent_type,
                                           agent_type=state.agent_type, allow_user=False)
-            if isinstance(state.evt.get("payload"), dict):
-                # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
-                state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+            _apply_skill_dispatch_payload(state.evt, state._res)
             # 名字、id 与路径都从同一份解析结果取值；解析不到时结果回落到
             # 节点技能名，任务仍按该名字物化，不再保留会话表的旧技能。
             state.skill_name = state._res.get("skill_name") or state.skill_name
@@ -7467,8 +7475,7 @@ def _stage_dispatch(state):
                     state.skill_name = state._res["skill_name"]
                 state.skill_id = int(state._res.get("skill_id") or 0)
                 state.skill_path = state._res.get("skill_path") or state._pipe_skill
-                if isinstance(state.evt.get("payload"), dict):
-                    state.evt["payload"]["skill_source"] = state._res.get("skill_source") or ""
+                _apply_skill_dispatch_payload(state.evt, state._res)
                 log.info(f"Pipeline (plugin): skill for {state.agent_type}={state._pipe_skill} sid={state.skill_id} (scene={state._issue_scene})")
         if not state.skill_name and not state._is_scene_recommend:
             # 推荐模式不需要 skill（用 build_scene_recommender_prompt 内置 prompt），
@@ -8081,6 +8088,87 @@ def _stage_dispatch_3(state):
             purge_stale_pr_note_dispatch(_pr_review_dedupe_window_seconds())
         except Exception as _nd_e:  # noqa: BLE001 - 闸门故障 fail-open
             log.warning(f"Pipeline: PR note dispatch dedupe check failed (allow): {_nd_e}")
+
+    # Issue #7179：a2a_event 派发幂等闸——同一 (repo, pr, head_sha) 的复审并发
+    # 到达多个副本时只允许一个派发会话真正建任务；无 head 锚点的事件回落事件
+    # seq 键（同一事件重派折叠，不误吞不同事件）。键在事件创建期已登记（PR+head）
+    # 时本次为「消费登记」，否则本次首派直接登记。force / 显式补发 / 幂等键重派 /
+    # 同 head 仅评论整改属于合法后续语义，不参与该闸。
+    if state.event_type == "a2a_event" and state.seq > 0 and state.agent_type:
+        try:
+            from src.domains.runtime.a2a_event_dispatch_dedupe import (
+                DISPATCH_KEY_PAYLOAD_FIELD,
+                DUPLICATE_A2A_EVENT_DISPATCH_REASON,
+                a2a_dispatch_identity,
+                bind_a2a_event_dispatch,
+                claim_a2a_event_dispatch,
+                compute_dispatch_key_for_payload,
+                purge_stale_a2a_event_dispatch,
+            )
+            from src.api.a2a_dispatch_idempotency import (
+                detect_comment_only_rectification,
+            )
+            _ad_payload = state.payload if isinstance(state.payload, dict) else {}
+            _ad_idem = str(_ad_payload.get("idempotency_key") or "").strip()
+            _ad_exempt = (
+                "-fr-" in _ad_idem
+                or bool(_ad_payload.get("force") or _ad_payload.get("_reissue"))
+                or bool(_ad_payload.get("compensated_by"))
+                or bool(detect_comment_only_rectification(_ad_payload))
+            )
+            if not _ad_exempt:
+                _ad_ident = a2a_dispatch_identity(_ad_payload)
+                _ad_key = compute_dispatch_key_for_payload(
+                    state.repo_key, _ad_payload, state.agent_type, event_seq=state.seq)
+                if _ad_key:
+                    # 无 head 事件（``a2aseq:`` 键）在创建期拿不到 state.seq，键只能在派发层
+                    # 算出：写回事件 state.payload，供报告发布侧按同一键归到单槽。
+                    if not str(_ad_payload.get(DISPATCH_KEY_PAYLOAD_FIELD) or "").strip():
+                        from src.api.event_store import merge_event_payload
+                        merge_event_payload(state.seq, {DISPATCH_KEY_PAYLOAD_FIELD: _ad_key})
+                    _ad_kind, _ad_info = claim_a2a_event_dispatch(
+                        state.repo_key, _ad_key,
+                        pr_number=_ad_ident["pr_number"],
+                        head_sha=_ad_ident["head_sha"],
+                        agent=state.agent_type, event_seq=state.seq)
+                    if _ad_kind == "duplicate":
+                        from src.api.event_store import (
+                            append_skipped_event as _ad_append_skip,
+                            mark_comment_dispatch_skipped as _ad_mark_skipped,
+                        )
+                        _ad_hit = int((_ad_info or {}).get("state.seq") or 0)
+                        _ad_hit_txt = str(_ad_hit) if _ad_hit > 0 else "unknown"
+                        _ad_reason = (
+                            f"{DUPLICATE_A2A_EVENT_DISPATCH_REASON}"
+                            f"（pr=#{_ad_ident['pr_number']} "
+                            f"head={(_ad_ident['head_sha'] or '-')[:12]} 已派发，"
+                            f"命中事件 seq={_ad_hit_txt}，本事件 seq={state.seq} "
+                            f"不再新建任务）")
+                        _ad_mark_skipped(state.seq, _ad_reason)
+                        _ad_append_skip(
+                            state.repo_key, "a2a_event",
+                            DUPLICATE_A2A_EVENT_DISPATCH_REASON,
+                            detail=(f"dispatch_key={_ad_key} "
+                                    f"pr={_ad_ident['pr_number']} "
+                                    f"head={_ad_ident['head_sha'] or '-'} "
+                                    f"agent={state.agent_type} "
+                                    f"idempotent_hit_seq={_ad_hit_txt}"),
+                            issue_id=state.issue_id or "#0")
+                        state.result["skipped"] = DUPLICATE_A2A_EVENT_DISPATCH_REASON
+                        state.result["idempotent"] = True
+                        if _ad_hit > 0:
+                            state.result["idempotent_hit_seq"] = _ad_hit
+                        log.info(f"Pipeline: a2a event dispatch idempotent skip — "
+                                 f"repo={state.repo_key} pr=#{_ad_ident['pr_number']} "
+                                 f"head={_ad_ident['head_sha'] or '-'} agent={state.agent_type} "
+                                 f"event_seq={state.seq} hit_seq={_ad_hit_txt}")
+                        return state.result
+                    if _ad_kind == "claimed":
+                        bind_a2a_event_dispatch(state.repo_key, _ad_key, state.seq,
+                                                status="dispatched")
+                purge_stale_a2a_event_dispatch()
+        except Exception as _ad_e:  # noqa: BLE001 - 闸门故障 fail-open
+            log.warning(f"Pipeline: a2a event dispatch dedupe check failed (allow): {_ad_e}")
 
     # 执行分派：从引擎集合选引擎（专属→全局→本机，engine-selection-design.md v2）；
     # Phase 3 (#699)：所有路径统一入队（queue_remote/direct 均经 enqueue_task）。
@@ -12305,6 +12393,83 @@ def _agent_already_posted_comment(comment, agent_type: str, task_start_ts=None) 
     return False
 
 
+def _report_slot_key_for_event(repo_key: str, seq) -> str:
+    """Issue #7179：事件 payload 上的报告单槽键（a2a 派发键）；无则空串。"""
+    try:
+        _seq = int(seq or 0)
+    except (TypeError, ValueError):
+        _seq = 0
+    if not (repo_key and _seq):
+        return ""
+    try:
+        from src.api.event_store import find_event_by_seq
+        ev = find_event_by_seq(repo_key, _seq) or {}
+        raw = ev.get("payload")
+        if isinstance(raw, str):
+            payload = json.loads(raw or "{}")
+        else:
+            payload = raw or {}
+        if not isinstance(payload, dict):
+            return ""
+        from src.domains.runtime.a2a_event_dispatch_dedupe import (
+            DISPATCH_KEY_PAYLOAD_FIELD)
+        return str(payload.get(DISPATCH_KEY_PAYLOAD_FIELD) or "").strip()
+    except Exception as _e:  # noqa: BLE001 - 报告兜底失败不阻断回帖
+        log.debug(f"report slot key resolve failed seq={seq}: {_e}")
+        return ""
+
+
+def _begin_report_slot(comment: str, repo_key: str, seq, scope: str, number) -> tuple:
+    """Issue #7179：系统回帖前抢占报告单槽并附 marker。
+
+    返回 ``(comment, slot)``；``slot`` 为 ``{}`` 表示无槽位。命中已发布返回
+    ``slot={"skip": True}``（不重复回帖）；正在发布返回 ``slot={"busy": True}``。
+    """
+    _key = _report_slot_key_for_event(repo_key, seq)
+    if not _key:
+        return comment, {}
+    try:
+        from src.domains.runtime.report_slot_merge import (
+            attach_report_marker, claim_report_slot,
+        )
+        _kind, _info = claim_report_slot(
+            repo_key, _key, comment_scope=scope, target_number=number)
+        if _kind == "published":
+            return comment, {"key": _key, "skip": True, "info": _info or {}}
+        if _kind == "in_progress":
+            return comment, {"key": _key, "busy": True, "info": _info or {}}
+        if _kind != "claimed":
+            return comment, {}
+        return attach_report_marker(comment, _key), {"key": _key, "claimed": True}
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"report slot precheck failed seq={seq}: {_e}")
+        return comment, {}
+
+
+def _bind_report_slot_from_resp(repo_key: str, slot: dict, resp, scope: str, number) -> None:
+    if not isinstance(slot, dict) or not slot.get("claimed"):
+        return
+    try:
+        from src.kernel.outbound_ledger import extract_content_id
+        from src.domains.runtime.report_slot_merge import bind_report_slot
+        _cid = extract_content_id(resp, "issue_comment") if isinstance(resp, dict) else ""
+        if _cid:
+            bind_report_slot(repo_key, slot.get("key", ""), _cid,
+                             comment_scope=scope, target_number=number)
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"report slot bind failed key={slot.get('key')}: {_e}")
+
+
+def _release_report_slot_for(repo_key: str, slot: dict) -> None:
+    if not isinstance(slot, dict) or not slot.get("claimed"):
+        return
+    try:
+        from src.domains.runtime.report_slot_merge import release_report_slot
+        release_report_slot(repo_key, slot.get("key", ""))
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"report slot release failed key={slot.get('key')}: {_e}")
+
+
 def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_token: str, agent_type: str,
                           repo_key: str = "", *, agent_result: bool = False, task_id: str = "", seq=None):
     """Agent 执行完成后，将结果作为评论发回 VCS Issue。
@@ -12379,6 +12544,7 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
             return False
 
     # D29/S49：评论投递统一走卡驱动（gitcode/github/gitee/gitlab 同路径）
+    _report_slot = {}  # 状态契约 #7688：异常兜底读不到时按无槽位处理，不用 locals()
     try:
         # 先查 Issue 已有评论，若已有 agent 评论则跳过（方案 B）
         _existing = _list_issue_comments_card(repo_key, repository, _deliver_ident, bot_token)
@@ -12392,10 +12558,26 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
         _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
         _comment += "\n<!-- grape-auto-comment -->"
-        _posted = _post_issue_comment_ledgered(repository, _deliver_ident, _comment, bot_token,
-                                              repo_key=repo_key)
+        # Issue #7179：同一 a2a 派发键的报告按 marker 单槽合并（并发只落一条）。
+        _comment, _report_slot = _begin_report_slot(
+            _comment, _rk, seq, "issues", _deliver_ident)
+        if _report_slot.get("skip"):
+            log.info(f"Exec agent: report slot already published, skip duplicate "
+                     f"comment to {repository}/issues/{_deliver_ident}")
+            _comment_metrics.observe_delivered(_rk)
+            return True
+        if _report_slot.get("busy"):
+            log.info(f"Exec agent: report slot publishing in progress, skip duplicate "
+                     f"comment to {repository}/issues/{_deliver_ident}")
+            return False
+        _posted = _post_issue_comment_ledgered(
+            repository, _deliver_ident, _comment, bot_token, repo_key=repo_key,
+            on_posted=(lambda _r: _bind_report_slot_from_resp(
+                _rk, _report_slot, _r, "issues", _deliver_ident))
+            if _report_slot.get("claimed") else None)
         if not _posted:
             # 底层再次归一失败（纵深防御）→ 同样落卡片/事件流，不留半截
+            _release_report_slot_for(_rk, _report_slot)
             _record_result_card_fallback(_conclusion, _rk, issue_number, agent_type, task_id, seq)
             return False
         _comment_metrics.observe_delivered(_rk)
@@ -12403,6 +12585,10 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         return True
     except Exception as e:
         log.warning(f"Exec agent: failed to post result comment: {e}")
+        try:
+            _release_report_slot_for(_rk, _report_slot or {})
+        except Exception:
+            pass
         # Issue #4065：失败不再只有一条 WARNING——reason 枚举指标 + 连续失败达阈值告警
         _fail = _comment_metrics.observe_failure(
             _comment_metrics.classify_failure(e), _rk)
@@ -12572,6 +12758,17 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     # Issue #6835：PR 回帖与 Issue 回帖共用同一条 URL/中文说明边界，避免平台
     # autolink 把说明文字收进 href。
     _comment = separate_bare_url_description(_comment)
+    # Issue #7179：同一 a2a 派发键的报告按 marker 单槽合并（并发只落一条）。
+    _comment, _report_slot = _begin_report_slot(
+        _comment, _rk, seq, "pulls", pr_number)
+    if _report_slot.get("skip"):
+        log.info(f"Exec agent: report slot already published, skip duplicate "
+                 f"comment to {repository}/pulls/{pr_number}")
+        return True
+    if _report_slot.get("busy"):
+        log.info(f"Exec agent: report slot publishing in progress, skip duplicate "
+                 f"comment to {repository}/pulls/{pr_number}")
+        return False
     try:
         # D29/S49：PR 评论路径按卡派生（不比 provider 名）：
         # query_token 系（Gitee v5 家族）→ /pulls/{n}/comments；
@@ -12597,6 +12794,9 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
                                    _resp if isinstance(_resp, dict) else {})
         except Exception as _le:
             log.warning(f"outbound_ledger record (_post_result_to_pr) failed: {_le}")
+        _bind_report_slot_from_resp(_rk, _report_slot,
+                                    _resp if isinstance(_resp, dict) else {},
+                                    "pulls", pr_number)
         log.info(f"PR-sub: posted result comment to {repository}/pulls/{pr_number}")
     except Exception as e:
         # Issue #754：GitCode 已 merged PR 评论 405（not allowed to be reviewed after being
@@ -12619,6 +12819,7 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
                     log.warning(f"PR-sub: 405 fallback aborted — PR #{pr_number} has no "
                                 f"unambiguous linked Issue; refusing to write to "
                                 f"the same-number Issue")
+                    _release_report_slot_for(_rk, _report_slot)
                     return
                 _resp = _c754._request("POST",
                     f"/repos/{_c754.owner}/{_c754.repo}/issues/{_linked754}/comments",
@@ -12629,12 +12830,17 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
                                            _resp if isinstance(_resp, dict) else {})
                 except Exception as _le:
                     log.warning(f"outbound_ledger record (_post_result_to_pr 405-fallback) failed: {_le}")
+                _bind_report_slot_from_resp(_rk, _report_slot,
+                                            _resp if isinstance(_resp, dict) else {},
+                                            "issues", _linked754)
                 log.info(f"PR-sub: posted result comment via issue-channel fallback to "
                          f"{repository}/issues/{_linked754} (pr={pr_number}, Issue #6615)")
                 return
             except Exception as e2:
                 log.warning(f"PR-sub: post result comment failed (405 fallback also failed): {e2}")
+                _release_report_slot_for(_rk, _report_slot)
                 return
+        _release_report_slot_for(_rk, _report_slot)
         log.warning(f"PR-sub: post result comment failed: {e}")
 
 
@@ -12827,6 +13033,16 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         return None
     skill_id = int(_res.get("skill_id") or 0)
     skill_path = _res.get("skill_path") or _entry_skill
+
+    # 事件在解析前已建，降级来源只能回填；与其余派发路径写入同一对 payload 键。
+    try:
+        from src.domains.runtime.event_store import merge_event_payload
+        merge_event_payload(seq, {
+            "skill_source": _res.get("skill_source") or "",
+            "skill_degrade_reason": _res.get("degrade_reason") or "",
+        })
+    except Exception as _e:
+        log.warning(f"智能推荐重派: land skill dispatch payload failed seq={seq}: {_e}")
 
     # 构建 evt 副本（_enqueue_pipeline_task 内部会构建 prompt）
     evt_copy = dict(evt)
@@ -13649,7 +13865,8 @@ def _provider_of_repo_key(repo_key: str) -> str:
     return parse_repo_key(repo_key or "")[0]
 
 def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_token: str,
-                                  repo_key: str = "", origin_task: str = "") -> bool:
+                                  repo_key: str = "", origin_task: str = "",
+                                  on_posted=None) -> bool:
     """卡驱动发 Issue 评论 + 记账（D29/S49：消灭评论投递族的平台二分）。
 
     供 _post_result_to_issue / _post_subtask_completion_to_parent /
@@ -13707,6 +13924,11 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
             _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
                                    _rk, repository, _ident, comment, _resp,
                                    origin_task=origin_task)
+            if on_posted is not None:
+                try:
+                    on_posted(_resp)
+                except Exception as _op_e:  # noqa: BLE001 - 回调失败不改变已成功回帖
+                    log.warning(f"post comment on_posted callback failed: {_op_e}")
             return True
         _last_resp = _resp
         _is_security = False

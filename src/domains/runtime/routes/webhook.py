@@ -867,6 +867,11 @@ def _a2a_idempotent_message(kind: str, agent_name: str, existing_seq: int,
         return (f"same issue+agent+payload fingerprint was already dispatched "
                 f"(existing_seq={_seq}, status={_state}); this retry was treated as "
                 "already dispatched and created no task — do NOT retry." + _new_round_hint)
+    if kind == "duplicate_dispatch_key":
+        return (f"same (repo, pr, head_sha) a2a handoff was already dispatched or "
+                f"in flight (existing_seq={_seq}, status={_state}); this retry was "
+                "treated as already dispatched and created no second executable "
+                "event — do NOT retry." + _new_round_hint)
     return (f"same issue+scene+agent handoff was already dispatched within the "
             f"idempotency window (agent={agent_name}, existing_seq={_seq}, "
             f"status={_state}); this retry was treated as already dispatched and "
@@ -922,11 +927,18 @@ def _a2a_idempotent_dispatch_response(
     }
     for _key in ("dedup_reason", "dup_of", "handoff_seq", "fingerprint",
                  "original_event", "active_event", "downstream_event",
-                 "event_type", "stage_key", "pending_claim"):
+                 "event_type", "stage_key", "pending_claim",
+                 "reused", "superseded_old"):
         _val = _extra.get(_key)
         if _val not in (None, "", [], {}):
             _content[_key] = _val
             _details.setdefault(_key, _val)
+    if _extra.get("reused") is True:
+        # Issue #7178：复用命中显式回传 superseded_old（含空列表），与 next_hop 同口径。
+        _content["reused"] = True
+        _content.setdefault("superseded_old", list(_extra.get("superseded_old") or []))
+        _details.setdefault("reused", True)
+        _details.setdefault("superseded_old", _content["superseded_old"])
     if _seq > 0:
         _content["event"] = _a2a_event_payload(
             _seq, _status, agent_name, f"#{issue_number}" if issue_number else "")
@@ -1065,6 +1077,13 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
             "handoff_seq": int((info or {}).get("handoff_seq") or _seq or 0),
             "dedup_reason": _dedup_reason,
         })
+        # Issue #7178：同轮复用是对既有在途事件的幂等复用，显式回传 reused
+        # 与实际取代列表（复用无取代时也回传空列表，响应口径与 next_hop 对齐）。
+        if (info or {}).get("reused"):
+            _extra["reused"] = True
+            _extra["superseded_old"] = list(info.get("superseded_old") or [])
+        elif (info or {}).get("superseded_old"):
+            _extra["superseded_old"] = list(info.get("superseded_old") or [])
         _detail = (f"target={agent_name} scene={scene_id} existing_seq={_seq} "
                    f"dup_of={_seq} dedup_reason={_dedup_reason} "
                    f"fingerprint={info.get('fingerprint', '')} "
@@ -1087,6 +1106,8 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         _extra.setdefault("dedup_reason_code", "duplicate_active_event")
     _idempotent = kind in _A2A_IDEMPOTENT_DISPATCH_KINDS
     if _idempotent:
+        # Issue #7178：同轮复用标记只在 info.reused（same_round 命中）时写入，
+        # 前述 duplicate_key 分支已处理；此处不再对全部幂等 kind 贴 reused=true。
         _extra["message"] = _a2a_idempotent_message(
             kind, agent_name, _seq, str(_resp_detail.get("status", "") or ""))
     record_skip(repo_key, issue_number, agent_name, _reason, detail=_detail)
@@ -1969,6 +1990,7 @@ Issue #5119 P2：`cross_channel_active` 也支持显式 queue=true 排队（落 
 
 _A2A_IDEMPOTENT_DISPATCH_KINDS = {
     "duplicate_key", "active_dispatch", "duplicate_fingerprint",
+    "duplicate_dispatch_key",
 }
 """Issue #6531：命中去重门禁时派发已达登记/进行中，按幂等成功返回而非失败。
 
@@ -2523,6 +2545,8 @@ def _a2a_event_payload(seq, status, agent, issue_id, created_at=None) -> dict:
 
 
 _A2A_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timeout")
+# Issue #7178：effective 判定（Spec Tech 5）= 未被取代且非终态。superseded 亦属终态。
+_A2A_EFFECTIVE_TERMINAL = ("completed", "failed", "cancelled", "timeout", "superseded")
 # Issue #2741：这些终态不再永久占用幂等键，默认/force/queue 均可重派。
 # 复用 event_store 的单一来源常量，避免两处集合后续新增状态时漂移。
 _A2A_REPLAYABLE_STATUSES = REPLAYABLE_EVENT_STATUSES
@@ -4724,6 +4748,8 @@ def a2a_status_endpoint(request: Request,
                               idempotency_key: str = "",
                               event: str = "",
                               issue: str = "",
+                              include_superseded: bool = False,
+                              latest_only: bool = False,
                               user: dict | None = Depends(get_user_or_none)):
     """A2A 交接核对接口（Issue #544 L3 / #4811 多维查询）。
 
@@ -4811,6 +4837,7 @@ def a2a_status_endpoint(request: Request,
     _cols = ("seq, issue_id, agent_type, status, title, summary, "
              "created_at, payload, idempotency_key")
     _issue_key = f"#{_issue_query}"
+    from src.api.event_store import A2A_ACTIVE_EVENT_STATUSES
     events: list = []
     try:
         with db_lock:
@@ -4866,6 +4893,8 @@ def a2a_status_endpoint(request: Request,
                 # Issue #6563：与 events 详情同口径透出「移交来源 → 交办目标」。
                 from src.domains.runtime.a2a_event_identity import read_a2a_identity
                 _source_agent, _target_agent = read_a2a_identity(_p, row[2])
+                _superseded_by = int(_p.get("superseded_by_seq") or 0)
+                _status_value = row[3] or ""
                 events.append({"seq": row[0], "issue_id": row[1], "agent": row[2],
                                "status": row[3], "title": row[4],
                                "summary": row[5] or row[4] or "",
@@ -4875,7 +4904,14 @@ def a2a_status_endpoint(request: Request,
                                "a2a_trace": bool(_p.get("a2a_trace")),
                                "fingerprint": _p.get("fingerprint", ""),
                                "idempotency_key": _p.get("idempotency_key", "") or (row[8] or ""),
-                               "superseded_by_seq": int(_p.get("superseded_by_seq") or 0),
+                               "superseded_by_seq": _superseded_by,
+                               # Issue #7178（Spec Tech 5）：effective = 未被取代且
+                               # 非终态的在途尝试；终态由 dispatch_state 单独表达，
+                               # 不再把 completed/failed/cancelled 计入 effective。
+                               "effective": _superseded_by == 0
+                                            and _status_value not in _A2A_EFFECTIVE_TERMINAL,
+                               "terminal": _status_value in _A2A_EFFECTIVE_TERMINAL,
+                               "active": _status_value in A2A_ACTIVE_EVENT_STATUSES,
                                "queued": bool(_qinfo) and row[3] == "queued",
                                "existing_seq": int(_qinfo.get("existing_seq") or 0),
                                "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0,
@@ -4894,6 +4930,25 @@ def a2a_status_endpoint(request: Request,
         raise _a2a_http_error(
             500, reason_code="status_lookup_failed", retryable=True,
             message="a2a status lookup failed")
+
+    # Issue #7178：`latest_only=true` 时每个 (issue, agent) 至多返回一条「当前
+    # 尝试」——最新的未被取代事件（可以是终态，供 dispatch_state 判定；也可以是
+    # queued）。架构守护 A14（MR !4448）：默认必须保持全量 events——不传参的既有
+    # 调用方（幂等核对/对账）依赖全量语义，收敛视图属 opt-in：显式带
+    # latest_only=true 才收敛。include_superseded=true 或按 seq/idempotency_key
+    # 精确查询时同样返回全量，逐条带 effective/terminal 标记。
+    _all_events = list(events)
+    _default_view = bool(latest_only) and not include_superseded and not _event_seq and not idempotency_key
+    if _default_view:
+        _kept = {}
+        for _e in _all_events:
+            if _e.get("superseded_by_seq") or _e.get("status") == "superseded":
+                continue
+            _gkey = (_e.get("issue_id") or "", _e.get("agent") or "")
+            if _gkey in _kept:
+                continue
+            _kept[_gkey] = _e
+        events = list(_kept.values())
 
     # Issue #2741：对最新一次尝试给出可否重派结论与建议键，减少 Agent 试错轮次。
     # 若最新行已 superseded，沿 superseded_by_seq 回溯到真正的最新尝试。
@@ -4926,7 +4981,9 @@ def a2a_status_endpoint(request: Request,
         else:
             _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 已完成，"
                               f"如需重派请带 force=true 或改用新轮次键")
-    _queued = [e for e in events if e.get("queued")]
+    # Issue #7178：排队列表取自全量事件，默认视图按 (issue, agent) 收敛一条后
+    # 仍要能报告正在等待派发的 queued 事件。
+    _queued = [e for e in _all_events if e.get("queued")]
     # Issue #6531：给出单一的派发登记状态，Agent 无需读懂 events 列表即可判定
     # 「已派发、勿重试」（pending/running/completed）还是「未派发」（absent/failed）。
     _dispatch_state = _a2a_dispatch_state(bool(events), _latest_status)
@@ -4942,7 +4999,170 @@ def a2a_status_endpoint(request: Request,
             "dispatch_state": _dispatch_state,
             "already_dispatched": _already_dispatched,
             "retry_recommended": _dispatch_state in ("absent", "failed"),
+            "include_superseded": bool(include_superseded),
+            "latest_only": bool(latest_only),
+            "effective_count": sum(1 for e in _all_events if e.get("effective")),
             "queued": _queued, "queued_count": len(_queued)}
+
+
+class A2ASupersedeBody(BaseModel):
+    repository: str = ""
+    issue_number: str = ""
+    agent: str = ""
+    seq: int = 0
+    superseded_by_seq: int = 0
+    reason: str = ""
+    dry_run: bool = False
+
+
+def _a2a_mutate_event(request: Request, user: dict | None, body: "A2ASupersedeBody",
+                      action: str):
+    """Issue #7178：A2A 事件 supersede / cancel 写出口。
+
+    - 只作用于 a2a_event，且 seq 必须归属请求的 issue + agent（跨域 409 拒绝）；
+    - 目标已终态：同动作重复调用幂等（already=true）；其它终态 409；
+    - supersede 写 superseded_by_seq；cancel 置 cancelled 并清同 issue+agent 排队；
+    - dry_run 只回执行计划，不落库。
+    """
+    from src.api.event_store import (
+        find_event_by_seq, mark_event_superseded, update_event_status)
+    _repository = str(body.repository or "").strip()
+    _seq = int(body.seq or 0)
+    _agent = str(body.agent or "").strip()
+    _issue = str(body.issue_number or "").strip()
+    _reason = str(body.reason or "").strip()
+    if not _repository or "/" not in _repository:
+        raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
+                              message="repository is required in 'owner/repo' format")
+    if _seq <= 0:
+        raise _a2a_http_error(400, reason_code="invalid_event", retryable=True,
+                              message="seq must be a positive event seq")
+    if not _agent or not _issue:
+        raise _a2a_http_error(
+            400, reason_code="missing_required_fields", retryable=True,
+            message="agent and issue_number are required to scope the event",
+            detail={"missing_fields": [k for k, v in
+                                       (("agent", _agent), ("issue_number", _issue)) if not v]})
+    _resolution = _resolve_a2a_repo_scope(_repository)
+    repo_key = _resolution.repo_key if _resolution.resolved else ""
+    if not repo_key:
+        _err = _resolution.error()
+        _code = _err.code if _err else A2A_TARGET_NOT_MANAGED
+        raise _a2a_http_error(400, reason_code=_code, error_code=_code,
+                              retryable=False,
+                              message=(_err.message() if _err else "")
+                              or "目标仓库不在本平台已注册仓库内")
+    if user and is_jwt_or_api_key(user):
+        from src.domains.mgmt.public import get_managed_repos
+        managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
+        if repo_key not in managed:
+            raise _a2a_http_error(403, reason_code="repo_forbidden", retryable=False,
+                                  message="无权操作该仓库的 A2A 事件")
+    else:
+        _authorize_a2a(request, repo_key)
+
+    _event = find_event_by_seq(repo_key, _seq) or {}
+    if not _event:
+        raise _a2a_http_error(404, reason_code="event_not_found", retryable=False,
+                              message=f"event seq={_seq} not found in repository")
+    if (_event.get("event_type") or "") != "a2a_event":
+        raise _a2a_http_error(
+            409, reason_code="not_a2a_event", retryable=False,
+            message=f"event seq={_seq} is {_event.get('event_type') or 'unknown'}, not an a2a_event")
+    _event_issue = str(_event.get("issue_id") or "").lstrip("#")
+    if _event_issue != _issue.lstrip("#"):
+        raise _a2a_http_error(
+            409, reason_code="event_issue_mismatch", retryable=False,
+            message=(f"event seq={_seq} belongs to issue #{_event_issue}, "
+                     f"not #{_issue} — refusing cross-issue mutation"))
+    if (_event.get("agent_type") or "") != _agent:
+        raise _a2a_http_error(
+            409, reason_code="event_agent_mismatch", retryable=False,
+            message=(f"event seq={_seq} targets agent '{_event.get('agent_type') or ''}', "
+                     f"not '{_agent}' — refusing cross-agent mutation"))
+
+    _status = str(_event.get("status") or "")
+    _target_status = "superseded" if action == "supersede" else "cancelled"
+    if _status == _target_status:
+        return {"ok": True, "already": True, "seq": _seq, "agent": _agent,
+                "action": action, "status": _status, "dry_run": bool(body.dry_run)}
+    if _status in _A2A_EFFECTIVE_TERMINAL:
+        raise _a2a_http_error(
+            409, reason_code="event_terminal", error_code="A2A_EVENT_TERMINAL",
+            retryable=False,
+            message=(f"event seq={_seq} is already terminal ({_status}); "
+                     f"{action} only applies to non-terminal events"))
+
+    if body.dry_run:
+        return {"ok": True, "seq": _seq, "agent": _agent, "action": action,
+                "status": _status, "target_status": _target_status,
+                "dry_run": True}
+
+    _cleared = []
+    if action == "supersede":
+        if not mark_event_superseded(
+                _seq, int(body.superseded_by_seq or 0), reason=_reason or action,
+                allow_active=True):
+            raise _a2a_http_error(
+                409, reason_code="event_terminal", error_code="A2A_EVENT_TERMINAL",
+                retryable=False,
+                message=(f"event seq={_seq} could not be superseded "
+                         f"(already terminal or missing); status unchanged"))
+    else:
+        # 先一次性清排队，再取消当前事件：若先取消当前事件会触发队列 drain，
+        # 排队事件可能被补派成 running 而逃过清理。
+        try:
+            from src.kernel.session_manager import db_lock as _db_lock
+            from src.kernel.time_utils import utc_now_iso as _now_iso
+            with _db_lock:
+                _c = _runtime_db().cursor()
+                _c.execute(
+                    "SELECT seq FROM events WHERE repo_key=? AND issue_id=? "
+                    "AND agent_type=? AND event_type='a2a_event' AND status='queued'",
+                    (repo_key, f"#{_issue.lstrip('#')}", _agent))
+                _queued_seqs = [int(r[0]) for r in (_c.fetchall() or [])]
+                if _queued_seqs:
+                    _marks = ",".join(["?"] * len(_queued_seqs))
+                    _c.execute(
+                        "UPDATE events SET status='cancelled', completed_at=?, result=? "
+                        f"WHERE seq IN ({_marks}) AND status='queued'",
+                        (_now_iso(), f"cancelled by a2a cancel of seq={_seq}",
+                         *_queued_seqs))
+                    _runtime_db().commit()
+                    _cleared = [s for s in _queued_seqs if s != _seq]
+        except Exception as _cq_e:  # noqa: BLE001 - 清排队失败不回滚主取消
+            log.warning(f"A2A #7178: cancel clear queued failed seq={_seq}: {_cq_e}")
+        update_event_status(_seq, "cancelled", result=_reason or "a2a cancel")
+    log.info(f"A2A #7178: {action} seq={_seq} issue=#{_issue} agent={_agent} "
+             f"reason={_reason[:80]} cleared={_cleared}")
+    return {"ok": True, "seq": _seq, "agent": _agent, "action": action,
+            "previous_status": _status, "status": _target_status,
+            "superseded_by_seq": int(body.superseded_by_seq or 0)
+            if action == "supersede" else 0,
+            "cleared_queue_seqs": _cleared, "already": False,
+            "dry_run": bool(body.dry_run)}
+
+
+@router.post("/api/a2a/supersede", operation_id="a2a_supersede", tags=["a2a"],
+             summary="Supersede an in-flight A2A event (Issue #7178)",
+             description="Mark an A2A event superseded by a replacement (writes "
+                         "superseded_by_seq). Only a2a_event rows of the given issue+agent are "
+                         "accepted; a terminal event returns 409, repeating the same call is "
+                         "idempotent. dry_run returns the plan without writing.")
+def a2a_supersede_endpoint(body: A2ASupersedeBody, request: Request,
+                           user: dict | None = Depends(get_user_or_none)):
+    return _a2a_mutate_event(request, user, body, "supersede")
+
+
+@router.post("/api/a2a/cancel", operation_id="a2a_cancel", tags=["a2a"],
+             summary="Cancel an A2A event and clear its queue (Issue #7178)",
+             description="Move a non-terminal A2A event to cancelled and cancel the queued "
+                         "a2a_events for the same issue+agent. Terminal events return 409; "
+                         "repeating the same call on an already-cancelled event is idempotent. "
+                         "dry_run returns the plan without writing.")
+def a2a_cancel_endpoint(body: A2ASupersedeBody, request: Request,
+                        user: dict | None = Depends(get_user_or_none)):
+    return _a2a_mutate_event(request, user, body, "cancel")
 
 
 def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
@@ -5047,7 +5267,8 @@ def a2a_base_sha_resolve_endpoint(request: Request,
     )
     from src.kernel.sha_snapshot import (
         SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
-        SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        SNAPSHOT_PR_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
+        SNAPSHOT_UNRESOLVED_FIELD,
         target_base_ref_from_payload, target_base_sha_from_payload,
     )
 
@@ -5165,18 +5386,20 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         repo_key, pr_base_sha=_pr_base_sha, pr_base_ref=_pr_base_ref,
         target_branch=_target_branch, existing_base_sha=_existing_sha,
         existing_base_ref=_existing_ref, issue_number=_issue_query,
+        associated_pr_number=_pr_query,
+        associated_pr_error=_pr_error,
         open_pr_resolver=_open_pr_base,
         default_branch_resolver=_default_branch)
-    if not resolved.get(SNAPSHOT_FIELD) and _pr_error and not resolved.get(
-            SNAPSHOT_ERROR_FIELD):
-        resolved[SNAPSHOT_ERROR_FIELD] = _pr_error
 
     _backfilled = False
     _backfill_seq = 0
     if resolved.get(SNAPSHOT_FIELD) and _target:
         _fields = {key: resolved.get(key) for key in (
             SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
-            SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_UNRESOLVED_FIELD)}
+            SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD,
+            SNAPSHOT_UNRESOLVED_FIELD)}
+        # 来源 PR 键缺失时写空串覆盖旧值：分支 tip / 既有快照不得沿用上一派的 PR 号。
+        _fields[SNAPSHOT_PR_FIELD] = str(resolved.get(SNAPSHOT_PR_FIELD) or "")
         try:
             from src.api.event_store import merge_event_payload
             _backfilled = bool(merge_event_payload(
@@ -5222,6 +5445,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
            SNAPSHOT_FIELD: _sha,
            SNAPSHOT_REF_FIELD: str(resolved.get(SNAPSHOT_REF_FIELD) or ""),
            SNAPSHOT_SOURCE_FIELD: str(resolved.get(SNAPSHOT_SOURCE_FIELD) or ""),
+           SNAPSHOT_PR_FIELD: str(resolved.get(SNAPSHOT_PR_FIELD) or ""),
            SNAPSHOT_AT_FIELD: str(resolved.get(SNAPSHOT_AT_FIELD) or ""),
            SNAPSHOT_ERROR_FIELD: _error, "error": _error,
            SNAPSHOT_UNRESOLVED_FIELD: bool(

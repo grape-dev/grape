@@ -142,7 +142,7 @@ class TestCrossMasterRecall:
              patch("src.domains.runtime.engine.service.enqueue_task", return_value="t_rcxm12345"), \
              patch("src.domains.runtime.engine.service.get_task", return_value=None), \
              patch("src.domains.runtime.engine.service.cancel_task", return_value=True) as mock_cancel, \
-             patch("src.domains.runtime.routes.chat.is_task_recalled", return_value=True):
+             patch("src.domains.runtime.routes.chat.get_task_stop_state", return_value=(True, False)):
             r = _client.post("/api/chat/submit", json={"message": "远端长任务", "conversation_id": cid})
             assert r.status_code == 200, r.text
 

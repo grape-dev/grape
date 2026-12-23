@@ -3544,7 +3544,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # 仓库不存在 404 / 限流 429）必须保留可操作文案与正确状态码；只有真正
             # 「说不清原因」的查询失败才回通用 502「请稍后重试」。
             _fe_status = _upstream_status_code(_fe)
-            if _hcfg.get("webhook_dialect", "") == "gitee_v5" and _fe_status in (401, 404):
+            # Issue #5993 能力位（原 #7632 的方言分支收敛）：gitee_v5 家族的
+            # 401/404 上报可操作 502 详情，读 hcfg 能力位（卡派生），不写方言二元分支。
+            if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
                 raise HTTPException(status_code=502,
                                     detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
             if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":

@@ -73,6 +73,8 @@ EXPECTED_PUBLIC = {
     "runtime_pr_review_anchor_put": ("put", "/api/runtime/pr-review-anchor"),
     "a2a_handoff": ("post", "/api/a2a"),
     "a2a_status": ("get", "/api/a2a/status"),
+    "a2a_supersede": ("post", "/api/a2a/supersede"),
+    "a2a_cancel": ("post", "/api/a2a/cancel"),
     "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
     # [基线漂移修复 2026-11-16] arch-weekly-11 基线新增的对外端点（takeover 会话/
     # IM 出站回执/平台账号绑定链接）——基线加端点时未同步本表，E2E E-07 复跑实红
@@ -207,6 +209,7 @@ EXPECTED_PUBLIC = {
     "chat_submit": ("post", "/api/chat/submit"),
     "chat_task_status": ("get", "/api/chat/task/{task_id}/status"),
     "chat_task_stream": ("get", "/api/chat/task/{task_id}/stream"),
+    "chat_task_cancel": ("post", "/api/chat/tasks/{task_id}/cancel"),
     "dashboard_ops_a2a_health": ("get", "/api/dashboard/ops/a2a-health"),
     "dashboard_ops_error_log_sources": ("get", "/api/dashboard/ops/error-logs/sources"),
     "dashboard_ops_error_logs": ("get", "/api/dashboard/ops/error-logs"),

@@ -125,7 +125,7 @@ def main() -> int:
     # 旧 IM 下线 A2 M2：双轨对账机制已删除（不再有 legacy 镜像需要核对）
 
     # 两阶段去重
-    store = W.SqliteDedupStore("ignored-mysql")
+    store = W.SqliteDedupStore()
     first = store.try_claim("inst-1", "mid-1", "tok-a")
     second = store.try_claim("inst-1", "mid-1", "tok-b")
     check("去重 claim 首次成功/二次失败", first is True and second is False, f"{first}/{second}")

@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 498,
-  "min_endpoint_count": 448,
+  "endpoint_count": 501,
+  "min_endpoint_count": 450,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "A2: expose /api/authz/* user-facing endpoints in public OpenAPI contract",
-  "source_commit": "44475eae46"
+  "change_reason": "merge dev ee2efbb9 (chat task cancel) with authz public endpoints",
+  "source_commit": "98b2695e5a"
 }

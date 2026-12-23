@@ -1,7 +1,7 @@
 {
     "issue": 5993,
     "initial_total": 57,
-    "total": 54,
+    "total": 53,
     "items": [
         "src/api/git_repo_api.py|equality|if card is not None and str(getattr(card, \"dialect\", \"\") or \"\") == \"gitlab\":",
         "src/api/git_repo_api.py|equality|② 卡方言同族（`card.dialect == \"gitlab\"`）——自建实例卡（gitlab-corp 等）走纯配卡",
@@ -17,7 +17,6 @@
         "src/domains/mgmt/routes/repos.py|dialect|if _dialect == \"gitlab_v4\":",
         "src/domains/mgmt/routes/repos.py|dialect|if _dialect == \"gitlab_v4\":",
         "src/domains/mgmt/routes/repos.py|dialect|if _dialect == \"gitlab_v4\":",
-        "src/domains/mgmt/routes/repos.py|dialect|if _owner_webhook and _cfg.get(\"webhook_dialect\") == \"github_web\":",
         "src/domains/mgmt/routes/repos.py|dialect|if any(_dialect_of_sync(p) == \"gitee_v5\" for p in _providers):",
         "src/domains/mgmt/routes/repos.py|dialect|if dialect == \"github_web\":",
         "src/domains/mgmt/routes/repos.py|dialect|return dialect == \"github_web\" and bool(_HOOK_PERMISSION_RE.search(str(err)))",

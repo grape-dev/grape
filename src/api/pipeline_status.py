@@ -656,25 +656,37 @@ def extract_result_summary(result_text, limit=_RESULT_SUMMARY_LIMIT):
     result_text 可能是结构化 JSON（tasks complete 组装：conclusion/
     issue_summary/...），优先取 conclusion → issue_summary → result_text
     字段；否则按原文截断。脱敏 + 压缩空白 + 限长。空/不可解析 → ""。
+    结果前导的降级标注行（``[degraded] ...``）在结构化解析前剥离，
+    并在摘要开头保留，确保降级原因与受影响步骤始终可见。
     """
     if not result_text:
         return ""
     raw = str(result_text).strip()
     if not raw:
         return ""
-    picked = raw
-    try:
-        obj = _json.loads(raw)
-        if isinstance(obj, dict):
-            for k in ("conclusion", "issue_summary", "result_text"):
-                v = obj.get(k)
-                if isinstance(v, str) and v.strip():
-                    picked = v.strip()
-                    break
-    except Exception:
-        pass
+    degrade_prefix = ""
+    if raw.startswith("[degraded]"):
+        head, _sep, rest = raw.partition("\n")
+        degrade_prefix = head.strip()
+        raw = rest.strip()
+    if not raw:
+        picked = degrade_prefix
+    else:
+        picked = raw
+        try:
+            obj = _json.loads(raw)
+            if isinstance(obj, dict):
+                for k in ("conclusion", "issue_summary", "result_text"):
+                    v = obj.get(k)
+                    if isinstance(v, str) and v.strip():
+                        picked = v.strip()
+                        break
+        except Exception:
+            pass
     picked = redact_sensitive(picked)
     picked = re.sub(r"\s+", " ", picked).strip()
+    if degrade_prefix and degrade_prefix not in picked:
+        picked = f"{degrade_prefix} {picked}".strip()
     if len(picked) > limit:
         picked = picked[:limit] + "..."
     return picked

@@ -137,3 +137,26 @@ class TestContextBudget:
         assert meta["omitted_items"] == 0
         assert len(b["history"]["messages"]) == 10
         assert "省略" not in b["instructions"]["prompt"]
+
+    def test_clone_command_derived_from_repo_key(self):
+        """接管引导的 clone 指令由 build_bundle 按 repo_key 接入完整 URL。"""
+        _seed(prompt_len=1000, n_msgs=1, msg_len=50)
+        b, _w, _p = _bundle()
+        prompt = b["instructions"]["prompt"]
+        assert "grape git clone https://gitcode.com/ctxbudget/repo.git ." in prompt
+        assert "grape git clone ctxbudget/repo.git ." not in prompt
+
+    def test_clone_command_falls_back_to_direct_when_proxy_fails(self, monkeypatch):
+        """代理地址解析异常时回落平台卡直连地址，接管引导仍给完整 URL。"""
+        from src.domains.runtime.vcs import clone_endpoint as ce
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("proxy down")
+
+        monkeypatch.setenv("GRAPE_GIT_PROXY_BASE", "https://proxy.test")
+        monkeypatch.setattr(ce, "proxy_clone_url", _boom)
+        _seed(prompt_len=1000, n_msgs=1, msg_len=50)
+        b, _w, _p = _bundle()
+        prompt = b["instructions"]["prompt"]
+        assert "grape git clone https://gitcode.com/ctxbudget/repo.git ." in prompt
+        assert "proxy.test" not in prompt

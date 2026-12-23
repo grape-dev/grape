@@ -5137,6 +5137,14 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     _prompt_runtime_url = env.get("RUNTIME_SERVER_URL") or task.get("server_url") or ""
     prompt = (prompt.replace("{{RUNTIME_SERVER_URL}}", _prompt_runtime_url)
                     .replace("{{SERVER_URL}}", _prompt_biz_url))
+    # Issue #7358：GRAPE_SKIP_PRERENDER 显式降级——默认关闭；开启时在任务 env 与
+    # 提示词中标注降级原因，避免把跳过预渲染的产物当成正常构建结果。降级 env 随
+    # task 携带，供完成/失败终态上报时统一加前缀。
+    try:
+        from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged
+        prompt = apply_skip_prerender_logged(task, env, prompt, log, f"task {tid}")
+    except Exception as _pre_e:
+        log.warning(f"task {tid}: prerender degrade marker skipped: {_pre_e}")
     # 本机 worker：prompt 里 build_prompt 已把 {{SERVER_URL}} 替换成公网 server_base_url
     # （worker 端此处 .replace("{{SERVER_URL}}") 是空操作），需把 prompt 里已硬编码的公网
     # 地址回改为 localhost，否则本机 worker 的 A2A 走公网 NAT 回环不通（超时）。
@@ -5201,6 +5209,14 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
+    # Issue #7358：原生二进制缓存按架构分目录，并清理与主机架构不符的存量分发副本。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            maybe_inject_native_cache_env_logged,
+        )
+        maybe_inject_native_cache_env_logged(env, cwd, log, f"task {tid}")
+    except Exception as _nc_e:
+        log.warning(f"task {tid}: native cache env inject failed: {_nc_e}")
     # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引
     # （fail-closed，对齐 #3482；不再中途才报底层 IO 错误）。
     try:
@@ -6496,6 +6512,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _task_engine_uid = str((t or {}).get("engine_uid") or "").strip().lower()
 
                 async def _do_report(kind: str, text: str, exit_code: int, **kw):
+                    # 完成与失败终态都要带降级前缀：跨作用域从 task 取降级 env。
+                    try:
+                        from src.domains.runtime.engine.prerender_skip import (
+                            annotate_task_result_text,
+                        )
+                        text = annotate_task_result_text(t, text)
+                    except Exception as _ann_e:
+                        log.warning(f"task {_tid}: prerender degrade annotation failed: {_ann_e}")
                     _cur_tok = str(active_run_tokens.get(_tid, "") or "")
                     if (_tid, _run_token) in _stale_tokens or (_run_token and _cur_tok and _cur_tok != _run_token):
                         log.info(f"task {_tid}: drop stale report {kind} "
@@ -6629,20 +6653,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _text = _result.get("text", "")
                             _errs = _result.get("errors") or []
                             _self_reported_error = bool(_result.get("self_reported_error"))
-                            # Issue #6696：信号终止归因随 fail/complete 上报为结构化帧，
-                            # 服务端 failure_info 与重派判定都以它为准。
-                            _term_attr = _result.get("termination_attribution")
+                            # Issue #6696：信号终止归因的唯一生产点是 executor，error_frames
+                            # 与 errors 摘要由收口消费。
                             # 一手错误帧与合成诊断结构化分列上报：收口据结构判断
                             # 完成证据，不对诊断文本做匹配。
                             _task_errors_report = _report_error_evidence(_result)
-                            _term_summary = ""
-                            if isinstance(_term_attr, dict) and _term_attr:
-                                from src.domains.runtime.agents.termination_attribution import (
-                                    attribution_entry, attribution_summary)
-                                _attr_entry = attribution_entry(_term_attr)
-                                if _attr_entry:
-                                    _task_errors_report = [_attr_entry] + _task_errors_report
-                                _term_summary = attribution_summary(_term_attr)
                             # exit_code=0 + 有文本 → 成功（含中间 error 告警）
                             # exit_code=0 + 无文本 + 有 error → 失败（引擎吞错如 IAM 报错）
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
@@ -6675,8 +6690,6 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _msg, _errs)
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
-                                if _term_summary:
-                                    _msg = f"{_msg} | {_term_summary}"
                                 await _do_report("failed", _msg, _exit,
                                                  # 无 assistant 文本：文案可能只有快照错误
                                                  # （无 ProviderError 标记），分类码随帧送达
@@ -7202,7 +7215,8 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else []),
+                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else [])
+                + (["--device", device_name] if device_name else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
 

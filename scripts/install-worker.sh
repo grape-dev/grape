@@ -299,7 +299,9 @@ _default_service_name() {
   fi
   echo "runtime-agent-${WORKER_INSTANCE_KEY}"
 }
-SERVICE_NAME="${SERVICE_NAME_ARG:-$(_default_service_name)}"
+# unit 名随安装落进 runtime.env（GRAPE_WORKER_SERVICE_UNIT_NAME），
+# 自动升级不传 --service-name 时仍按同名 unit 重装，避免按目录派生新建重复 unit。
+SERVICE_NAME="${SERVICE_NAME_ARG:-${GRAPE_WORKER_SERVICE_UNIT_NAME:-$(_default_service_name)}}"
 # unit 名合法性（Issue #3418 审查）：SERVICE_NAME 会被拼进 root 路径
 # /etc/systemd/system/${SERVICE_NAME}.service 并传给 systemctl，只允许
 # ^[A-Za-z0-9_.-]+$，防路径穿越与参数注入；非法值一律 fail-fast。
@@ -496,6 +498,15 @@ TARGET_ARCH="$(uname -m)"
 case "$TARGET_ARCH" in
   x86_64|amd64) TARGET_ARCH="x86_64" ;;
   aarch64|arm64) TARGET_ARCH="aarch64" ;;
+esac
+# Issue #7358：浏览器缓存目录段按 canonical 架构命名（x86_64 -> x86-64，
+# aarch64 不变），未知架构回退 unknown，与运行时 native_arch.cache_arch_tag 一致；
+# Python 运行包仍按 TARGET_ARCH 选 python-<arch>/。
+CACHE_ARCH_TAG="$TARGET_ARCH"
+case "$TARGET_ARCH" in
+  x86_64) CACHE_ARCH_TAG="x86-64" ;;
+  aarch64) CACHE_ARCH_TAG="aarch64" ;;
+  *) CACHE_ARCH_TAG="unknown" ;;
 esac
 
 log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $TARGET_ARCH | Mode: $([ "$ROOT_MODE" = 1 ] && echo root/systemd || echo user/nohup)"
@@ -1094,7 +1105,7 @@ fi
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1142,6 +1153,10 @@ CLOUD_WORKER_POLL_INTERVAL=3
 CLOUD_WORKER_HEARTBEAT_INTERVAL=15
 CLOUD_WORKER_CREDENTIAL_ID=$CRED_ID
 CLOUD_WORKER_CREDENTIAL_UID=$CRED_UID
+# Issue #7358：浏览器缓存根按目标机架构分目录，异架构缓存（镜像/旧任务留下的
+# x86-64 产物）不会被本机复用；puppeteer/playwright 按此变量写各自缓存。
+PUPPETEER_CACHE_DIR=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/puppeteer
+PLAYWRIGHT_BROWSERS_PATH=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/playwright
 EOF
   # [devbox 上架 2026-12-02] 沙箱 worker 必须能拿到 CLOUD_WORKER_PROVIDER 平台的
   # adapter——注册表的 GRAPESANDBOX_DISABLED_PLATFORMS 若被部署环境显式设置（下架
@@ -1159,6 +1174,10 @@ RUNTIME_DEVICE_NAME=$DEVICE
 RUNTIME_MAX_CONCURRENT_TASKS=20
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
+# Issue #7358：浏览器缓存根按目标机架构分目录，异架构缓存（镜像/旧任务留下的
+# x86-64 产物）不会被本机复用；puppeteer/playwright 按此变量写各自缓存。
+PUPPETEER_CACHE_DIR=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/puppeteer
+PLAYWRIGHT_BROWSERS_PATH=$INSTALL_DIR/.native-cache/$CACHE_ARCH_TAG/playwright
 EOF
 fi
 # 配置目录事实键随受管块写入（worker 读侧消费；保留行过滤表已排除该键）。
@@ -1167,6 +1186,8 @@ fi
 if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
   printf 'GRAPE_WORKER_CONFIG_DIR=%s\n' "$CFG_DIR_FACT" >> "$ENV_FILE"
 fi
+# 最终 unit 名写入受管块：自动升级继承 runtime.env 后复用同名 unit。
+printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\n' "$SERVICE_NAME" >> "$ENV_FILE"
 # [F2 中改 2026-12-10] 本形态不重写的自管键从旧文件保留（受管 heredoc 截断重写
 # 会把整文件换掉，两个自管键不在保留行过滤表内，若不显式补回会静默丢键）：
 # ① 非 root 安装不重写 GRAPE_ALLOW_ROOT_ENGINE（运维手写的 0/1 原样保留；

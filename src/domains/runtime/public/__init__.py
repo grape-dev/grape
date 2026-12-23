@@ -3894,6 +3894,18 @@ _ANY_QUERIES: dict[str, str] = {
     'message_user_deleted': (
         "SELECT deleted FROM chat_messages WHERE task_id=? AND role='user' "
         "ORDER BY id DESC LIMIT 1"),
+    # Issue #7346：停止生成与撤回解耦——撤回靠 deleted，停止靠 generate_status=4
+    # （4=中断/已停止）。归属主控轮询与 agent 收尾都读这一份共享标记，跨主控可见。
+    # 两个标记同一行，合并读取避免流式循环每事件两次查库。
+    'message_user_state': (
+        "SELECT deleted, generate_status FROM chat_messages WHERE task_id=? AND role='user' "
+        "ORDER BY id DESC LIMIT 1"),
+    'message_user_stop_by_task': (
+        "UPDATE chat_messages SET generate_status=4 "
+        "WHERE task_id=? AND role='user' AND deleted=0 AND generate_status=1 "
+        "AND NOT EXISTS (SELECT 1 FROM (SELECT task_id, role, generate_status FROM chat_messages) m "
+        "WHERE m.task_id=? AND m.role IN ('agent','assistant') "
+        "AND m.generate_status IN (2,3))"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
@@ -5957,6 +5969,35 @@ def merge_meta_json_any(key: str, patch: dict, base: dict | None = None,
     return merged
 
 
+def mutate_meta_json_any(key: str, mutator) -> dict:
+    """读-改-写 meta 里的 JSON 对象（任意拓扑，**同一事务**）。
+
+    `mutator` 收到当前 JSON 对象（缺失/脏值降级为 `{}`），返回要落库的新对象。
+    与 `merge_meta_json_any` 的区别是调用方可以按业务条件修改嵌套结构，而不是
+    只做一层浅覆盖；读写在同一事务里，供跨进程状态机（如告警抑制基线）使用。
+    """
+    with _any_tx() as c:
+        c.execute(_any_sql("meta_value"), (key,))
+        row = c.fetchone()
+        raw = (row[0] or "") if row else ""
+        loaded = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001 - 存量脏值按「无存量」处理
+                log.debug(f"meta json parse failed: {key}: {exc}")
+                parsed = None
+            if isinstance(parsed, dict):
+                loaded = parsed
+        result = mutator(loaded)
+        if not isinstance(result, dict):
+            result = {}
+        payload = json.dumps(result, ensure_ascii=False)
+        c.execute(_any_sql("meta_insert_absent"), (key, payload))
+        c.execute(_any_sql("meta_upsert_update"), (payload, key))
+    return result
+
+
 _FEATURED_SKILL_COLS = ("id", "skill_name", "display_name", "description", "agent_type",
                         "is_featured", "like_count", "category_id",
                         "cat_l1_id", "cat_l2_id", "tags", "summary")
@@ -6964,6 +7005,17 @@ def clone_url(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举 clone 指令（完整 URL，平台卡派生；供 prompt/takeover 共用）。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。
+    """
+    from src.domains.runtime.vcs.clone_endpoint import bootstrap_clone_command as _impl
+
+    return _impl(repo_key, depth=depth, dest=dest, url=url)
+
+
 def username_for_token(provider: str, token: str, repo_key: str = "") -> tuple:
     """令牌所属账号名（basic_password 平台用；返回 (username, source)）。"""
     from src.domains.runtime.vcs.clone_identity import username_for_token as _impl
@@ -6983,6 +7035,13 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
 
     return _impl(repo_key, base_url)
+
+
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """clone 实际地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    from src.domains.runtime.vcs.clone_endpoint import resolve_clone_url as _impl
+
+    return _impl(repo_key, proxy_base)
 
 
 def clone_auth_header(repo_key: str, token: str) -> str:

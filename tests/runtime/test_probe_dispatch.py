@@ -111,6 +111,80 @@ class TestProbeDeep:
         assert ran[0][0] == "/usr/local/bin/codex"
         assert "--json" in ran[0]
 
+    def test_cursor_probe_uses_status_without_file_args(self, monkeypatch):
+        """Cursor CLI 没有 run 子命令；run/hello 会被当作文件路径打开空白标签页。"""
+        from src.domains.runtime.engine import probe_dispatch
+        from src.domains.runtime.engine.descriptor import get_registry
+        probe = get_registry().get("cursor")["probe"]
+        assert probe["command"] == ["cursor", "--status"]
+        assert probe["expect_stdout_contains"] == "Version:"
+        ran = []
+
+        class _FakeResult:
+            returncode = 0
+            stdout = "Version: Cursor 3.35.11\nOS Version: Windows"
+            stderr = ""
+
+        def _fake_run(cmd, **kw):
+            ran.append(cmd)
+            return _FakeResult()
+
+        monkeypatch.setattr(probe_dispatch.subprocess, "run", _fake_run)
+        r = probe_dispatch.probe_deep("cursor", cli_path="/usr/local/bin/cursor")
+        assert r["status"] == "ok"
+        assert r["output"].startswith("Version: Cursor")
+        assert ran == [["/usr/local/bin/cursor", "--status"]]
+
+    def test_cursor_probe_fails_when_cursor_not_running(self, monkeypatch):
+        """--status 未连上 Cursor 时退出码仍为 0，须靠输出关键字拦住假健康。"""
+        from src.domains.runtime.engine import probe_dispatch
+
+        class _FakeResult:
+            returncode = 0
+            stdout = "\n警告: --status 参数只能在已运行 Grok Build 时使用。请在启动 Grok Build 后再次运行它。\n"
+            stderr = ""
+
+        monkeypatch.setattr(
+            probe_dispatch.subprocess, "run", lambda cmd, **kw: _FakeResult(),
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path="/usr/local/bin/cursor")
+        assert r["status"] == "fail"
+        assert r["reason"] == "startup"
+        assert "--status 参数只能在已运行" in r["error"]
+
+    def test_expect_stdout_contains_trims_whitespace(self, monkeypatch):
+        """声明值首尾空白在校验和消费两侧按同一口径忽略。"""
+        from src.domains.runtime.engine import probe_dispatch
+        from src.domains.runtime.engine.descriptor import get_registry
+        probe = get_registry().get("cursor")["probe"]
+        monkeypatch.setitem(probe, "expect_stdout_contains", "  Version:  ")
+
+        class _FakeResult:
+            returncode = 0
+            stdout = "Version: Cursor 3.35.11\nOS Version: Windows"
+            stderr = ""
+
+        monkeypatch.setattr(
+            probe_dispatch.subprocess, "run", lambda cmd, **kw: _FakeResult(),
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path="/usr/local/bin/cursor")
+        assert r["status"] == "ok"
+        assert r["output"].startswith("Version: Cursor")
+
+    def test_expect_stdout_contains_rejects_empty_value(self, tmp_path):
+        import copy
+        import json
+        from src.domains.runtime.engine.descriptor import (
+            EngineDescriptorRegistry, get_registry,
+        )
+        d = copy.deepcopy(get_registry().get("cursor"))
+        for value in ("", "   "):
+            d["probe"]["expect_stdout_contains"] = value
+            (tmp_path / "cursor.json").write_text(json.dumps(d), encoding="utf-8")
+            reg = EngineDescriptorRegistry(str(tmp_path))
+            assert "cursor" not in reg
+            assert "expect_stdout_contains" in reg.invalid["cursor"]
+
     def test_codearts_env_hook_applied(self, monkeypatch):
         """codearts probe env quirk 留显式 hook：descriptor probe.env_hook 驱动。"""
         from src.domains.runtime.engine import probe_dispatch
@@ -300,3 +374,61 @@ class TestAtomcodeArgsHook:
         assert d["probe"]["command"] == ["atomcode", "-p", "Reply OK"], \
             "版本相关可选开关不得固化进 probe.command"
         assert set(d["probe"].get("optional_flags", [])) == {"--no-tools", "--ephemeral"}
+
+
+class TestProbeSubprocessUtf8Decode:
+    """探活子进程输出按 UTF-8 + replace 解码。
+
+    Windows 默认 locale 是 GBK，CLI（Node/Python）输出常为 UTF-8 字节（或反之），
+    text=True 缺省按 locale 严格解码会抛 UnicodeDecodeError，探测报出空错误并丢文案。
+    """
+
+    @staticmethod
+    def _write_script(tmp_path, name, body):
+        import os
+        p = tmp_path / name
+        p.write_text("#! /usr/bin/env python3\n" + body, encoding="utf-8")
+        os.chmod(p, 0o755)
+        return str(p)
+
+    def test_non_utf8_warning_keeps_error_text(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "cursor-warn",
+            "import sys\n"
+            "sys.stdout.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 Warning: Cursor not running\\n')\n",
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path=script)
+        assert r["status"] == "fail"
+        assert r["reason"] == "startup"
+        assert r["error"].startswith("unexpected output: "), r["error"]
+        assert "Warning: Cursor not running" in r["error"], r["error"]
+        assert "UnicodeDecodeError" not in r["error"]
+
+    def test_non_utf8_stderr_on_failure_keeps_error_text(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "cursor-fail",
+            "import sys\n"
+            "sys.stderr.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 Error: token expired\\n')\n"
+            "sys.exit(1)\n",
+        )
+        r = probe_dispatch.probe_deep("cursor", cli_path=script)
+        assert r["status"] == "fail"
+        assert r["error"].startswith("exit=1: "), r["error"]
+        assert "Error: token expired" in r["error"], r["error"]
+        assert "UnicodeDecodeError" not in r["error"]
+
+    def test_help_probe_decodes_non_utf8_output(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import probe_dispatch
+        script = self._write_script(
+            tmp_path, "atomcode-help",
+            "import sys\n"
+            "sys.stdout.buffer.write("
+            "b'\\xbe\\xaf\\xb8\\xe6 --ephemeral --no-tools\\n')\n",
+        )
+        cmd = probe_dispatch._append_optional_flags_by_help(
+            [script, "-p", "Reply OK"], ["--ephemeral", "--no-tools"])
+        assert "--ephemeral" in cmd and "--no-tools" in cmd, cmd

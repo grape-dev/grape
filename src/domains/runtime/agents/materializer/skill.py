@@ -27,6 +27,7 @@ from src.domains.runtime.engine.skill_materialize import (
     parse_skill_md_references_text,
     skill_fallback_notice_text,
     split_obs_reference,
+    validate_skill_files,
 )
 
 log = logging.getLogger(__name__)
@@ -136,10 +137,19 @@ class SkillMaterializer:
         # 物化成功 = 该技能的条目全部写成功、含 SKILL.md、且 SKILL.md 声明的 references
         # 都已落地——与引擎侧 `validate_skill_dir` 同一判据（单文件写成功不代表可用，
         # references 缺席的 SKILL.md 读下去就是静默缺内容）。
+        # 写沙箱前先用内容判完整：缺 SKILL.md 或声明的 references 的包不许进 sink
+        # （sink 只有 write_file，写了一半无法回滚），直接按 fail-closed 抛出；
+        # 写入期失败（单文件写错、路径越界）仍由 _degrade 留痕。
         _degrade_reason = ""
         _written: dict = {}
         _missing_refs: dict = {}
         if not _materialized and _skills:
+            _incomplete = self._incomplete_skill_files(_skills)
+            if _incomplete:
+                _reason = f"skill_files incomplete: {'; '.join(_incomplete)}"
+                log.warning(f"{self._log_tag}{_reason}")
+                await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL, _reason)
+                raise SkillMaterializeError(_reason)
             _written, _failures = await self._write_skill_files(_skills)
             _missing_md = sorted(n for n, rels in _written.items()
                                  if SKILL_MD_FILENAME not in rels)
@@ -189,7 +199,8 @@ class SkillMaterializer:
         _refs: dict[str, str] = {}
         for _name, _files in parsed.items():
             _body, _key = split_obs_reference(_files)
-            _body = {rel: body for rel, body in _body.items() if body not in ("", None)}
+            # 空内容文件（如空的 scripts/__init__.py）是合法包内条目，只有 None 表示缺席。
+            _body = {rel: body for rel, body in _body.items() if body is not None}
             if _body:
                 _content[str(_name)] = _body
             if _key:
@@ -278,6 +289,20 @@ class SkillMaterializer:
             if _absent:
                 _missing[_safe_name] = _absent
         return _missing
+
+    @staticmethod
+    def _incomplete_skill_files(skills: dict) -> list:
+        """写沙箱前的内存完整性判定：与引擎侧 ``validate_skill_dir`` 同判据。
+
+        返回不可用技能的说明（空列表表示全部可落盘）。sink 只有 write_file、
+        落盘后无法回滚，内容不完整的包必须在写入前拒绝。
+        """
+        _bad: list = []
+        for _name, files in skills.items():
+            _ok, _missing = validate_skill_files(files, _name)
+            if not _ok:
+                _bad.append(f"{_name} missing {', '.join(_missing[:10])}")
+        return _bad
 
     @staticmethod
     def _reference_only_reason(ref_keys: dict) -> str:

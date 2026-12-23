@@ -58,6 +58,16 @@ GitCode 事件（Issue/PR/评论）
 | `GRAPE_MAVEN_REPO_LOCAL` / `GRAPE_MAVEN_REPO_READONLY` | 上述 Maven 本地仓库落点；`true` = 工作区不可写，前置检查 fail-closed 并给降级指引 | Coding（Maven 项目） | `workspace_cache_env.inject_maven_workspace_env` |
 | `GRAPE_MAVEN_SEED_HOME` / `GRAPE_MAVEN_SEED_DEPS` | 依赖预热种子缓存（默认 `~/.m2`）与依赖清单（默认 `com/h2database/h2,wrapper`，逗号分隔） | Coding（Maven 项目） | `workspace_cache_env.preseed_maven_repo` |
 | `GRAPE_GITDIR_IN_WORKSPACE` | 是否把 worktree gitdir 主动迁入会话工作区 `<cwd>/.git-session`（sandbox `workspace-write` 只放行 cwd 时免逐次提权）；`1`/`0` 显式优先，未设时跟随 `GRAPE_AGENT_SANDBOX`。**Issue #5176** | Coding/SRE（git 类） | `repogit._gitdir_workspace_local_enabled` |
+| `PUPPETEER_CACHE_DIR` / `PLAYWRIGHT_BROWSERS_PATH` | 浏览器缓存根按主机架构分目录（`<cwd>/.native-cache/<arch>/puppeteer`、`<cwd>/.native-cache/<arch>/playwright`）；架构进入缓存身份，异架构存量缓存不会跨任务复用。**Issue #7358** | Coding/SRE | `workspace_cache_env.maybe_inject_native_cache_env` |
+| `GRAPE_NATIVE_BINARY_TARGETS` | 额外定点校验的原生二进制文件/目录（`os.pathsep` 或逗号分隔，相对路径按工作区解析）；默认扫描浏览器缓存根与 node_modules 下的已知浏览器产物 | Coding/SRE | `dependency_check` 读取任务 env |
+| `GRAPE_NATIVE_ARCH_CHECK_HOME` | `1` = 工作区预检同时校验 `~/.cache/puppeteer`、`~/.cache/ms-playwright`；默认只校验工作区。默认关闭避免与任务无关的全局缓存阻断校验 | 平台进程 / 任务 env | `dependency_check._native_arch_missing` |
+| `GRAPE_SKIP_PRERENDER` / `GRAPE_DEGRADED_PRERENDER` / `GRAPE_PRERENDER_SKIP_REASON` / `GRAPE_PRERENDER_SKIP_STEPS` | 跳过前端预渲染的显式降级开关（默认关闭）；开启时任务 env 与提示词给出跳过指令及降级原因、受影响步骤，结果上报由 `agent._do_report` / `direct_executor` 强制前缀标注并在结果摘要保留。**Issue #7358** | Coding | `prerender_skip.apply_skip_prerender` |
+
+`GRAPE_NATIVE_BINARY_TARGETS` / `GRAPE_NATIVE_ARCH_CHECK_HOME` 与 `declared_anomalies`
+是预检的可观测面：默认只定点扫描浏览器缓存根与 `node_modules` 下的已知产物，额外目标与
+home 缓存需显式开启，避免把与任务无关的全局缓存纳入阻断。预检只在二进制实际 ELF 架构
+与本机不符时 fail-closed；目录名声称的架构与实际不符但文件本机可执行时只记
+`declared_anomalies` 告警，因为此时能跑的是目录标签写错，按失配阻断会误伤可运行构建。
 
 > 注：`HUAWEICLOUD_SDK_AK/SK`、`CODEARTS_CLI_AK/SK`、`GITHUB_PUBLISH_REPO`、`GITCODE_PUBLISH_REPO`、
 > `CLAWHUB_OWNER_HANDLE` **已不再经环境变量注入**（#219 按需获取）——技能需要时通过自定义场景变量（场景高级选项 custom_fields，变量名直接注入）
