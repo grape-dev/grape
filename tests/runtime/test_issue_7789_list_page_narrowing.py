@@ -71,6 +71,7 @@ def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
     calls = {"attach": [], "events": [], "stage": [], "pr": []}
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
+    monkeypatch.setattr(ri, "_PR_SUMMARY_WINDOW_ENABLED", False)
     monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": len(items))
@@ -123,6 +124,7 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
     pr_calls = []
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
+    monkeypatch.setattr(ri, "_PR_SUMMARY_WINDOW_ENABLED", False)
     monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": 1)
