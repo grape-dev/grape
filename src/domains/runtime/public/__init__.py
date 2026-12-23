@@ -6569,6 +6569,12 @@ def ensure_distributed_locks_schema(conn: Any) -> str:
     return ensure_distributed_locks(conn)
 
 
+def distributed_locks_repair_hint() -> str:
+    """distributed_locks 缺失时的修复指引（Issue #7196）。"""
+    from src.domains.runtime.distributed_locks_schema import REPAIR_HINT
+    return REPAIR_HINT
+
+
 def ensure_repo_im_binding_schema(conn: Any) -> None:
     """在调用方连接上引导 repo_im_group_binding（群↔仓库绑定）。
 

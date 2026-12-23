@@ -83,7 +83,7 @@ def _safe_debug(message: str) -> None:
         return
 
 
-def _guard_stage_failed(stage: str, message: str) -> None:
+def _guard_stage_failed(stage: str, message: str, *, exc: Exception | None = None) -> None:
     """记录单点守卫异常：钩子内降 debug，服务端 preflight 维持 warning。
 
     Issue #2923：钩子作用域（收集器在场）只保留 ``stage``，明细写 debug，最终由
@@ -94,7 +94,7 @@ def _guard_stage_failed(stage: str, message: str) -> None:
     _safe_debug(message)
     sink = _guard_issue_sink.get()
     if sink is not None:
-        sink.append({"stage": stage})
+        sink.append({"stage": stage, "message": message, "exc": exc})
         return
     try:
         log.warning(message)
@@ -216,11 +216,6 @@ FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 BRANCH_GUARD_DEGRADED_AUDIT_EVENT = "branch_guard_degraded_push"
 
-# ===================== Issue #7196：fail-open 放行的结构化告警 =====================
-# 守卫自身异常时放行推送（fail-open）本身不能改：push 通道不能被守卫自身缺陷阻断。
-# 但放行必须可归因 —— 只留一句「已放行」时，「库缺表 / 依赖未装配 / 普通运行时异常」
-# 三类现场无法区分，守卫静默失效无从发现。这里把原因码、异常类型、脱敏后的错误信息
-# 与放行结果固定成同一套字段，任务日志与审计链（事件流既有通道）各写一份。
 REASON_CODE_SCHEMA_MISSING = "schema-missing"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
@@ -585,7 +580,8 @@ def load_lease_state(repo_key: str, head_branch: str) -> dict:
         }
     except Exception as e:
         _guard_stage_failed(
-            "state_read", f"branch guard state read failed {repo_key}:{head_branch}: {e}")
+            "state_read", f"branch guard state read failed {repo_key}:{head_branch}: {e}",
+            exc=e)
         return {}
 
 
@@ -624,7 +620,8 @@ def save_lease_state(repo_key: str, head_branch: str, **fields) -> dict:
             db.commit()
     except Exception as e:
         _guard_stage_failed(
-            "state_write", f"branch guard state write failed {repo_key}:{head_branch}: {e}")
+            "state_write", f"branch guard state write failed {repo_key}:{head_branch}: {e}",
+            exc=e)
     return state
 
 
@@ -1561,7 +1558,8 @@ def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
         return _match_pr(items, head_branch)
     except Exception as e:
         _guard_stage_failed(
-            "pr_query", f"branch guard PR query failed (fail-open) {repo_key}: {e}")
+            "pr_query", f"branch guard PR query failed (fail-open) {repo_key}: {e}",
+            exc=e)
         return {"state": "", "error": str(e)}
 
 
@@ -1590,7 +1588,8 @@ def _fetch_pr_state_via_grape(repo_key: str, head_branch: str) -> dict:
         return _match_pr(items, head_branch)
     except Exception as e:
         _guard_stage_failed(
-            "pr_query", f"branch guard grape PR query failed (fail-open) {repo_key}: {e}")
+            "pr_query", f"branch guard grape PR query failed (fail-open) {repo_key}: {e}",
+            exc=e)
         return {"state": ""}
 
 
@@ -1883,7 +1882,7 @@ def _is_missing_schema(exc: Exception) -> bool:
     try:
         from src.kernel.db_errors import missing_schema
         return bool(missing_schema(exc))
-    except Exception as e:  # noqa: BLE001 - 分类器不可用不影响放行判定
+    except Exception as e:
         _safe_debug(f"branch guard missing_schema classifier unavailable: "
                     f"{e.__class__.__name__}: {e}")
         return False
@@ -1894,7 +1893,7 @@ def _redact_fail_open(message: str) -> str:
     try:
         from src.domains.runtime.engine.payload_guard import redact
         return redact(str(message or ""))
-    except Exception:  # noqa: BLE001 - 脱敏不可用 → 不写原文
+    except Exception:
         return ""
 
 
@@ -2060,9 +2059,27 @@ def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
         hint = "分支基线核验暂不可用，推送已放行（fail-open）"
     else:
         hint = "分支守卫降级运行，推送已放行（fail-open）"
+    first = next((i for i in issues if isinstance(i, dict)
+                  and (i.get("message") or i.get("error"))), {})
+    reason = str(first.get("message") or first.get("error") or "")
+    exc = first.get("exc")
+    alert = _fail_open_alert(
+        reason or f"branch guard stages={','.join(stages)}", exc=exc)
+    alert["stages"] = stages
+    alert["repo_key"] = repo_key
     _safe_debug(f"branch guard fail-open stages={stages} repo_key={repo_key}")
     try:
-        sys.stderr.write(f"[branch-guard] {hint}\n")
+        log.info(f"branch guard fail-open "
+                 f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}")
+    except Exception:
+        _safe_debug("branch guard fail-open aggregate log write failed")
+    _audit_fail_open(alert)
+    exc_field = (f"，exception_type={alert['exception_type']}"
+                 if alert["exception_type"] else "")
+    try:
+        sys.stderr.write(
+            f"[branch-guard] {hint}；reason_code={alert['reason_code']}{exc_field}"
+            f"，fail_open=true，allow_result={alert['allow_result']}\n")
         sys.stderr.flush()
     except Exception:
         return
@@ -2320,7 +2337,8 @@ def _hook_main(argv: list | None = None) -> int:
             except Exception as _wf_e:
                 _guard_stage_failed(
                     "workflow_scope",
-                    f"branch guard workflow scope check failed {repo_key}:{pushed}: {_wf_e}")
+                    f"branch guard workflow scope check failed {repo_key}:{pushed}: {_wf_e}",
+                    exc=_wf_e)
             # Issue #2314 缺口 ②：陈旧 expected 在这里按远端实际值先验收敛。
             expected = reconcile_pending(repo_key, pushed, remote_sha, repo_dir=repo_dir)
             pr = _fetch_pr_state_via_grape(repo_key, pushed)

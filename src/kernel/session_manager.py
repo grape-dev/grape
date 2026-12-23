@@ -360,11 +360,16 @@ def _ensure_distributed_locks_schema() -> None:
     try:
         state = _im.ensure_distributed_locks_schema(db)
         log.info(f"schema self-check: distributed_locks {state}")
-    except Exception as e:  # noqa: BLE001 - 自检失败不得阻断启动
+    except Exception as e:
+        hint = ""
+        try:
+            hint = _im.distributed_locks_repair_hint()
+        except Exception:
+            hint = "请重装/升级 worker 发行包后重试"
         log.error(
             "schema self-check: distributed_locks 未就位"
             f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验会 fail-open，"
-            "请重装/升级 worker 发行包或手工执行迁移 202612170004 后重试")
+            f"{hint}")
 
 
 def _bootstrap_domain_schema(*_hook_args) -> None:

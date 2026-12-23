@@ -85,6 +85,9 @@ from src.domains.mgmt.scene_market_detail_schema import (
     _SCENE_WISH_DDL,
     _SCENE_COMMENT_DDL,
 )
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
@@ -15347,13 +15350,4 @@ register_migration(
     post_check=_post_pr_note_dispatch_dedupe,
 )
 
-# ===== Issue #7196：分支守卫依赖的 distributed_locks 存量/worker 补建（202612170004）=====
-# 该表只在老轨 _NEW_TABLES 里：老轨只在新装库首跑，存量库盖章后整段不跑，worker 独立
-# 进程也不跑域迁移 —— 守卫抢锁就是 `no such table: distributed_locks` → fail-open。
-# DDL 与 ensure 各只有一份（schema_ddl / distributed_locks_schema），迁移只补共享库。
-# 取号：本树已登记到 202612170002；Spec 预留 202612170004（202612170003 一并空闲，
-# 留给同周在途分支）。撞号时执行器报 ERROR 且 post_check 不通过 → 不盖章、下次重试。
-from src.domains.runtime.migrations.ensure_distributed_locks_table import (  # noqa: E402
-    MIGRATION as _M_DISTRIBUTED_LOCKS,
-)
 register_migration(**_M_DISTRIBUTED_LOCKS)

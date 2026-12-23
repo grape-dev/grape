@@ -17,8 +17,8 @@ import os
 from typing import Any
 
 TABLE = "distributed_locks"
-#: 六列齐才算到位（ensure 复检与迁移 post_check 共用这一判据）。
 COLUMNS = ("lock_key", "holder", "locked_at", "expires_at", "update_at", "created_at")
+REPAIR_HINT = "请重装/升级 worker 发行包或手工执行迁移 202612170004 后重试"
 
 CREATED = "created"
 PRESENT = "present"
@@ -36,8 +36,16 @@ def _foreign_domain() -> bool:
     try:
         from src.kernel import table_ownership
         return table_ownership.should_skip(TABLE)
-    except Exception:  # noqa: BLE001 - 清单不可用不阻断启动，按本域表处理
+    except Exception:
         return False
+
+
+def _runtime_conn(conn: Any = None) -> Any:
+    if conn is not None:
+        return conn
+    from src.kernel.owner_db import db_pair
+    runtime_conn, _lock = db_pair("runtime")
+    return runtime_conn
 
 
 def _columns(conn: Any) -> list[str]:
@@ -49,6 +57,21 @@ def _columns(conn: Any) -> list[str]:
 def _missing(columns: list[str]) -> list[str]:
     got = set(columns)
     return [c for c in COLUMNS if c not in got]
+
+
+def _require_columns(columns: list[str], *, post_check: bool) -> list[str]:
+    missing = _missing(columns)
+    if not missing:
+        return list(COLUMNS)
+    if post_check:
+        if not columns:
+            raise RuntimeError(
+                f"202612170004 post_check 未收敛：{TABLE} 表不存在（不盖章，下次启动重试）")
+        raise RuntimeError(
+            f"202612170004 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    raise RuntimeError(
+        f"{TABLE} 建表后仍缺列 {missing}（库内旧表形态与 DDL 不一致，"
+        f"CREATE TABLE IF NOT EXISTS 不改列；需人工核对该表）")
 
 
 def ensure_distributed_locks(conn: Any = None) -> str:
@@ -67,38 +90,21 @@ def ensure_distributed_locks(conn: Any = None) -> str:
     if _foreign_domain():
         log.info(f"{TABLE}: 归属 runtime 域，本域跳过建表")
         return SKIPPED
-    if conn is None:
-        from src.kernel.owner_db import db_pair
-        conn, _lock = db_pair("runtime")
+    conn = _runtime_conn(conn)
 
     before = _columns(conn)
-    missing = _missing(before)
-    if not missing:
+    if not _missing(before):
         return PRESENT
 
     from src.domains.runtime.schema_ddl import _DISTRIBUTED_LOCKS_DDL
     conn.execute(_DISTRIBUTED_LOCKS_DDL)
     conn.commit()
 
-    still = _missing(_columns(conn))
-    if still:
-        raise RuntimeError(
-            f"{TABLE} 建表后仍缺列 {still}（库内旧表形态与 DDL 不一致，"
-            f"CREATE TABLE IF NOT EXISTS 不改列；需人工核对该表）")
+    _require_columns(_columns(conn), post_check=False)
     return CREATED if not before else PRESENT
 
 
 def verify_distributed_locks(conn: Any = None) -> list[str]:
     """post_check：表与六列齐才通过，返回列清单；不齐抛错（迁移不盖章）。"""
-    if conn is None:
-        from src.kernel.owner_db import db_pair
-        conn, _lock = db_pair("runtime")
-    columns = _columns(conn)
-    if not columns:
-        raise RuntimeError(
-            f"202612170004 post_check 未收敛：{TABLE} 表不存在（不盖章，下次启动重试）")
-    missing = _missing(columns)
-    if missing:
-        raise RuntimeError(
-            f"202612170004 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    return list(COLUMNS)
+    columns = _columns(_runtime_conn(conn))
+    return _require_columns(columns, post_check=True)

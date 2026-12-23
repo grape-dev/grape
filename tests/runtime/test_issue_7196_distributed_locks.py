@@ -40,7 +40,17 @@ def _use_process_db(monkeypatch, conn):
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
 
 
-# ===================== 建表：新装 / 存量 =====================
+@pytest.fixture
+def process_db(monkeypatch):
+    from src.api import contracts_wiring
+    import src.kernel.session_manager as sm
+
+    contracts_wiring.ensure_bound()
+    conn = _db()
+    _use_process_db(monkeypatch, conn)
+    monkeypatch.setattr(sm, "_schema_bootstrapped", False)
+    return conn
+
 
 def test_fresh_install_creates_table_with_all_columns():
     conn = _db()
@@ -74,25 +84,53 @@ def test_registered_migration_backfills_table_missing_in_stamped_db(monkeypatch)
         mig.post_check()
 
 
-def test_bootstrap_entry_creates_worker_local_table(monkeypatch, caplog):
-    """worker 独立进程不跑域迁移：既有启动入口内自检补建并记 created。"""
-    from src.api import contracts_wiring
-    import src.kernel.session_manager as sm
+def test_migration_executor_runs_and_stamps_distributed_locks_migration(tmp_path, monkeypatch):
+    from src.api import db_setup
 
-    contracts_wiring.ensure_bound()
-    conn = _db()
-    _use_process_db(monkeypatch, conn)
-    monkeypatch.setattr(sm, "_schema_bootstrapped", False)
+    conn = sqlite3.connect(str(tmp_path / "mig.db"))
+    conn.execute(db_setup._SCHEMA_MIGRATIONS_DDL)
+    conn.execute(
+        "INSERT INTO grape_t_schema_migrations (version, name, kind, applied_at) "
+        "VALUES (?, ?, 'legacy-stamp', '2026-10-30 00:00:00')",
+        (db_setup._LEGACY_STAMP_VERSION, db_setup._LEGACY_STAMP_NAME))
+    conn.commit()
+    monkeypatch.setattr(db_setup, "_migration_conn", lambda *a, **k: conn)
+    mig = next(m for m in db_setup._MIGRATIONS if m.version == "202612170004")
+
+    try:
+        db_setup._run_migrations_with_conn(conn, registry=[mig])
+        assert _table_present(conn)
+        row = conn.execute(
+            "SELECT name FROM grape_t_schema_migrations WHERE version=?",
+            ("202612170004",)).fetchone()
+        assert row and row[0] == mig.name
+    finally:
+        conn.close()
+
+
+def test_bootstrap_entry_creates_worker_local_table(process_db, caplog):
+    """worker 独立进程不跑域迁移：既有启动入口内自检补建并记 created。"""
+    import src.kernel.session_manager as sm
 
     with caplog.at_level(logging.INFO):
         sm._bootstrap_domain_schema()
 
-    assert _table_present(conn)
+    assert _table_present(process_db)
     assert any("schema self-check: distributed_locks created" in r.message
                for r in caplog.records), [r.message for r in caplog.records]
 
 
-# ===================== 开关与归属守卫 =====================
+def test_bootstrap_self_check_skips_when_db_init_disabled(process_db, monkeypatch, caplog):
+    import src.kernel.session_manager as sm
+
+    monkeypatch.setenv("GRAPE_SKIP_DB_INIT", "1")
+    with caplog.at_level(logging.INFO):
+        sm._bootstrap_domain_schema()
+
+    assert not _table_present(process_db)
+    assert any("schema self-check: distributed_locks skipped" in r.message
+               for r in caplog.records), [r.message for r in caplog.records]
+
 
 def test_skip_db_init_suppresses_ddl(monkeypatch):
     monkeypatch.setenv("GRAPE_SKIP_DB_INIT", "1")
@@ -110,16 +148,9 @@ def test_ownership_guard_skips_non_runtime_process(monkeypatch):
     assert not _table_present(conn)
 
 
-# ===================== 守卫：正常校验 / 缺表告警 =====================
-
-def test_lease_is_mutually_exclusive_once_table_exists(monkeypatch):
+def test_lease_is_mutually_exclusive_once_table_exists(process_db):
     """表在位时租约真的生效：同分支第二个任务拿到 branch_locked（fail-closed）。"""
-    from src.api import contracts_wiring
-
-    contracts_wiring.ensure_bound()
-    conn = _db()
-    _use_process_db(monkeypatch, conn)
-    assert dls.ensure_distributed_locks(conn) == dls.CREATED
+    assert dls.ensure_distributed_locks(process_db) == dls.CREATED
 
     first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
     assert first["ok"] is True and not first.get("degraded")
@@ -129,6 +160,36 @@ def test_lease_is_mutually_exclusive_once_table_exists(monkeypatch):
     assert second["reason"] == "branch_locked"
 
     bg.release_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
+
+
+def test_lease_renew_and_release_respect_holder(process_db):
+    assert dls.ensure_distributed_locks(process_db) == dls.CREATED
+
+    first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
+    renewed = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
+    assert renewed["ok"] is True
+    assert renewed["holder"] == first["holder"]
+
+    bg.release_branch_lease(REPO_KEY, BRANCH, task_id="task-b")
+    assert bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-b")["reason"] == "branch_locked"
+
+    bg.release_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
+    assert bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-b")["ok"] is True
+
+
+def test_remote_drift_fails_closed(monkeypatch, capsys):
+    monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
+    monkeypatch.setattr(bg, "_hook_ensure_delivery_baseline", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(bg, "reconcile_pending", lambda *a, **k: "expected-sha")
+    monkeypatch.setattr(bg, "_fetch_pr_state_via_grape", lambda *a, **k: {"state": "open"})
+    monkeypatch.setattr(bg, "_ancestor_relation", lambda *a, **k: False)
+    monkeypatch.setattr(bg.sys, "stdin", io.StringIO(
+        f"refs/heads/{BRANCH} local-sha refs/heads/{BRANCH} remote-sha\n"))
+
+    assert bg.hook_main([REPO_KEY]) == 1
+    err = capsys.readouterr().err
+    assert "漂移" in err
 
 
 def test_hook_main_missing_lock_table_fails_open_with_structured_alert(
@@ -157,6 +218,44 @@ def test_hook_main_missing_lock_table_fails_open_with_structured_alert(
     assert '"fail_open": true' in logged
     assert '"allow_result": "allowed"' in logged
     assert '"reason_code": "schema-missing"' in logged
+
+    assert len(audits) == 1, audits
+    event_type, detail = audits[0]
+    assert event_type == bg.BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT
+    assert detail["fail_open"] is True
+    assert detail["allow_result"] == "allowed"
+    assert detail["exception_type"] == "OperationalError"
+    assert "distributed_locks" in detail["error_message"]
+
+
+def test_aggregate_fail_open_alert_is_structured_and_audited(
+        monkeypatch, capsys, caplog):
+    audits = []
+    from src.domains.mgmt import public as mgmt_public
+    monkeypatch.setattr(mgmt_public, "log_audit",
+                        lambda event_type, **kw: audits.append((event_type, kw.get("detail"))))
+    exc = sqlite3.OperationalError("no such table: distributed_locks")
+
+    with caplog.at_level(logging.INFO):
+        bg._emit_fail_open_alert(REPO_KEY, [
+            {"stage": "state_read",
+             "message": "branch guard state read failed: no such table: distributed_locks",
+             "exc": exc},
+        ])
+
+    err = capsys.readouterr().err
+    assert "推送已放行（fail-open）" in err
+    assert "reason_code=schema-missing" in err
+    assert "exception_type=OperationalError" in err
+    assert "fail_open=true" in err
+    assert "allow_result=allowed" in err
+    assert "no such table" not in err
+
+    logged = " ".join(r.message for r in caplog.records)
+    assert '"fail_open": true' in logged
+    assert '"allow_result": "allowed"' in logged
+    assert '"reason_code": "schema-missing"' in logged
+    assert '"exception_type": "OperationalError"' in logged
 
     assert len(audits) == 1, audits
     event_type, detail = audits[0]
