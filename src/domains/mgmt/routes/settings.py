@@ -191,6 +191,10 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
 
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
+    # 新 auth：凭据读属 self 域，只允许本人（off / shadow / enforce）
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.read", "self")
+
     # 契约登记（2026-11-18，#3200）：legacy 键 gitcode.api_token_exists / github.token_exists
     # 由"含 OAuth 令牌"改为"仅凭据域 PAT"；令牌来源改由 platform_auth.token_source /
     # oauth_bound 表达。仓内消费方为零（前端已改用 <p>_pat.exists + platform_auth），
@@ -408,6 +412,10 @@ def reveal_credential(body: CredentialRevealBody, user: dict = Depends(require_n
     - 明文仅当次返回：Cache-Control: no-store
     - 高频告警：窗口内取回次数达到阈值 → 429（服务端告警日志 + 用户提示）
     """
+    # 新 auth：取回明文比读状态更敏感，仍属 self 域且只允许本人
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.read", "self")
+
     from src.domains.mgmt.auth.password import verify_password
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     from src.domains.mgmt.auth import audit as auth_audit
@@ -560,6 +568,10 @@ def update_credentials(body: UpdateCredentials, user: dict = Depends(require_no_
             "message": "该能力处于内测阶段，需申请内测白名单后使用。",
             "apply_url": BETA_APPLY_URL,
         })
+
+    # 新 auth：凭据写属 self 域，只允许本人（off / shadow / enforce）
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.write", "self")
 
     def _apply_ak_sk(provider: str, ak_field: str, sk_field: str):
         """统一 AK/SK 写入逻辑（user_credentials 表）"""
@@ -913,8 +925,32 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
         _resp_body["missing_scopes"] = _missing_scopes
     return _resp_body
 
+# rationale: API Key 默认 90 天有效期（既有用户面口径，存量永久 Key 不受影响）。
+DEFAULT_API_KEY_TTL_DAYS = 90
+
+
 class CreateApiKeyBody(BaseModel):
     name: str = ""
+    # UTC ISO；缺省/空串 = 新建默认 90 天（存量永久 Key 不受影响）
+    valid_until: str = ""
+
+def _normalize_api_key_expiry(raw: str) -> str | None:
+    from datetime import datetime, timedelta, timezone
+
+    value = str(raw or "").strip()
+    if not value:
+        return (datetime.now(timezone.utc) + timedelta(days=DEFAULT_API_KEY_TTL_DAYS)).isoformat()
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "VALID_UNTIL_INVALID",
+            "message": "valid_until must be an ISO-8601 timestamp",
+        }) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
 
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
 @audited
@@ -932,34 +968,72 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
     if len(name) > 64:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能超过 64 字符"})
 
-    result = generate_api_token(user["id"], name)
+    valid_until = _normalize_api_key_expiry(body.valid_until)
+    from datetime import datetime as _dt, timezone as _tz
+    if _dt.fromisoformat(valid_until) <= _dt.now(_tz.utc):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "VALID_UNTIL_INVALID",
+            "message": "valid_until 必须晚于当前时间",
+        })
+    result = generate_api_token(user["id"], name, valid_until=valid_until)
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
+
+    try:
+        from src.domains.authz.service import upsert_subject
+        upsert_subject(f"key:{result['id']}", kind="service",
+                       accountable=str(user.get("id") or ""), origin="user")
+    except Exception as exc:
+        log.warning(f"API key subject upsert failed: id={result.get('id')} err={exc}")
 
     log.info(f"API key created: user={user['username']} id={result['id']} name={name}")
     return {
         "id": result["id"],
         "key": result["token"],       # 明文——仅此一次返回
         "name": name,
-        "message": "API Key 已生成，明文仅展示此次，请立即保存",
+        "valid_until": valid_until,
+        "subject_ref": f"key:{result['id']}",
+        "permission_status": "ungranted",
+        "message": "API Key 已生成，明文仅展示此次，请立即保存并配置权限",
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")
 def list_api_keys(user: dict = Depends(require_no_session_token)):
     """列出当前用户的所有 API key（不含明文，仅展示名称+状态+时间）。"""
-    from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX
+    from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX, api_key_expired
 
     tokens = list_api_tokens(user["id"])
-    return {"keys": [
-        {
+    # 一次取回当前用户全部 API Key 的绑定，避免按 Key 逐个查库（N+1）。
+    by_ref: dict[str, list[dict]] = {}
+    refs = [f"key:{t['id']}" for t in tokens]
+    if refs:
+        try:
+            from src.api import authz_local
+            for b in authz_local.list_bindings_for_subjects(refs):
+                if (b.get("status") or "") == "active":
+                    by_ref.setdefault(str(b.get("subject_ref") or ""), []).append(b)
+        except Exception as exc:  # noqa: BLE001 - 状态展示失败不阻断密钥列表
+            log.warning(f"api key grant status lookup failed: err={exc}")
+    items = []
+    for t in tokens:
+        valid_until = t.get("valid_until") or None
+        status = "permanent" if not valid_until else ("expired" if api_key_expired(valid_until) else "active")
+        active = by_ref.get(f"key:{t['id']}", [])
+        grant_count = len(active)
+        granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
+        items.append({
             "id": t["id"],
             "name": t["name"],
             "prefix": API_KEY_PREFIX + "••••",
             "created_at": normalize_event_time(t.get("created_at")),
             "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
-        }
-        for t in tokens
-    ]}
+            "valid_until": normalize_event_time(valid_until) if valid_until else None,
+            "status": status,
+            "grant_count": grant_count,
+            "granted_scopes": granted_scopes,
+            "permission_status": "granted" if grant_count else "ungranted",
+        })
+    return {"keys": items}
 
 @router.delete("/api-keys/{key_id}", operation_id="settings_key_delete", summary="Revoke API key", description="Revokes an API key (soft delete, revoked=1); takes effect immediately and keeps audit.")
 @audited
@@ -970,6 +1044,12 @@ def revoke_api_key(key_id: int, user: dict = Depends(require_no_session_token)):
     ok = revoke_api_token(user["id"], key_id)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "API Key 不存在或已吊销"})
+
+    try:
+        from src.domains.authz.service import set_subject_status
+        set_subject_status(f"key:{key_id}", "disabled")
+    except Exception as exc:
+        log.warning(f"API key subject disable failed: id={key_id} err={exc}")
 
     log.info(f"API key revoked: user={user['username']} id={key_id}")
     return {"message": "API Key 已吊销，立即失效"}
@@ -1077,6 +1157,9 @@ def _credential_state_fields(repo_key: str) -> dict:
 def get_gitcode_repo_config(owner: str, repo: str,
                             provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                             user: dict = Depends(require_no_session_token)):
+    from src.api.deps import guard_repo_read as _guard_repo_read
+    from src.kernel.repo_key import to_repo_key as _to_repo_key
+    _guard_repo_read(user, "repo.settings.read", _to_repo_key(f"{owner}/{repo}"))
     # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
@@ -1145,6 +1228,8 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
     from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username
     from src.kernel.config import log as _log
     repo_key = _resolve_repo_key(f"{owner}/{repo}", provider=provider)
+    from src.api.deps import check_repo_write_access as _check_repo_write
+    _check_repo_write(user, repo_key, "repo.settings.write")
     # FR-20.5: 托管人/admin 权限校验——托管人(host_user_id)或 user_repos.is_admin 或 grape_accounts.role=admin
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
     _is_authorized = False
@@ -5943,6 +6028,8 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
     from src.kernel.session_manager import db, db_lock
     if not repo_key:
         return {"credentials": []}
+    from src.api.deps import guard_repo_read as _guard_repo_read
+    _guard_repo_read(user, "repo.settings.read", repo_key)
     from src.kernel.bulk_read import reader
     with reader() as c:
         rows = c.execute("SELECT id, engine_type, provider, api_key_enc, base_url, model, enabled, updated_by, updated_at "

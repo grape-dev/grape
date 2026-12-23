@@ -18,6 +18,18 @@ db, db_lock = db_pair("mgmt")
 
 # 事件类型
 EVENT_TYPES = frozenset({
+    "authz_grant",
+    "authz_revoke",
+    "authz_bundle_created",
+    "authz_legacy_api_key_backfill",
+    "authz_subject_created",
+    "authz_subject_status_changed",
+    "authz_org_default_changed",
+    "authz_repo_default_changed",
+    "authz_bundle_updated",
+    "authz_bundle_deleted",
+    "authz_org_purged",
+    "org_member_role_changed",
     "issue_status_failed_backfill",  # C3 审计：sweeper 批量把 processing 卡回填为 failed（Issue #5087）
     "issue_user_id_backfill",     # C3 审计：归属回填批量改写 issue.user_id（Issue #6125）
     "register",                    # 注册成功

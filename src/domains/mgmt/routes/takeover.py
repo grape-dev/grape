@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from src.api.deps import check_repo_access, require_no_session_token, require_user_or_takeover
+from src.api.deps import require_no_session_token, require_user_or_takeover, check_repo_access, check_repo_write_access
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 # 接管服务走 owner 域 public 门面（原 import runtime.engine.takeover 内部模块）
@@ -179,7 +179,7 @@ def start_takeover(body: StartBody, request: Request,
     try:
         if not repo_key:
             raise svc.TakeoverError(400, "bad_request", "需要 repo_key 或 owner+repo")
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.task.cancel")
         _require_user_git_token(user, repo_key)
         res = svc.start_takeover(
             repo_key=repo_key, issue_number=body.issue_number, user=user,

@@ -58,7 +58,7 @@ from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel
 
-from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.deps import check_repo_access, get_current_user_or_api_key, require_no_session_token
 
 
 from src.domains.mgmt import public as mgmt_public
@@ -317,6 +317,8 @@ class NewConversationBody(BaseModel):
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
 @audited
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
+    if body.repo_key:
+        check_repo_access(user, body.repo_key)
     cid = create_conversation(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
@@ -344,6 +346,7 @@ def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(re
     """
     from src.domains.runtime.issues_center import _ensure_task_conversation, _get_issue_title
     from src.kernel.repo_key import to_repo_key
+    check_repo_access(user, body.repo_key)
     rk = to_repo_key(body.repo_key)
     title = ""
     try:

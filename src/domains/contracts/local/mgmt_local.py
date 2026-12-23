@@ -138,6 +138,10 @@ class MgmtServiceLocal(MgmtService):
     def _own_dsn(self) -> bool:
         return db_registry.uses_own_dsn(_DOMAIN)
 
+    def authz_check(self, payload: dict) -> dict:
+        from src.domains.authz import facade
+        return facade.check(payload)
+
     @property
     def _db(self):
         return db_registry.domain_db(_DOMAIN) or session_manager.db

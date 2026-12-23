@@ -486,6 +486,25 @@ const API = (() => {
     return r.json().catch(() => null);
   }
 
+  function _permissionDeniedMessage(detail) {
+    var d = detail || {}
+    var original = String(d.message || '').trim()
+    if (original) {
+      if (original.indexOf('权限不足') === 0 || /^permission denied/i.test(original)) return original
+      return I18N.t('common.permission_denied_with_detail', {detail: original})
+    }
+    var cap = String(d.capability || '').trim()
+    if (cap) return I18N.t('common.permission_denied_missing', {capability: cap})
+    return I18N.t('common.permission_denied_title') || '权限不足'
+  }
+  function _decoratePermissionError(err, status, detail) {
+    if (!err || status !== 403) return err
+    var message = _permissionDeniedMessage(detail)
+    err.message = message
+    err.detail = Object.assign({}, detail || {}, {message: message})
+    return err
+  }
+
   function handleResp(r, retryFn, orgSent) {
     if (!r.ok) {
       if (r.status === 401 && retryFn) {
@@ -567,6 +586,7 @@ const API = (() => {
             _e403.status = 403;
             _e403.detail = _d;
             _e403.error_code = _code;
+            _decoratePermissionError(_e403, 403, _d);
             throw _e403;
           }
           localStorage.removeItem('current_org_id');
@@ -581,10 +601,13 @@ const API = (() => {
       // 不再让 "Unexpected token '<'" 裸异常进入用户提示
       return _safeErrJson(r).then(err => {
         const detail = (err && err.detail) || {};
-        const e = new Error(detail.message || I18N.t('common.request_failed', {status: r.status}));
+        const msg = r.status === 403
+          ? _permissionDeniedMessage(detail)
+          : (detail.message || I18N.t('common.request_failed', {status: r.status}));
+        const e = new Error(msg);
         e.status = r.status;
         e.errors = detail.errors || null;
-        e.detail = detail;
+        e.detail = r.status === 403 ? Object.assign({}, detail, {message: msg}) : detail;
         e.error_code = detail.error_code || '';  // Issue #372: error_code for i18n mapping
         throw e;
       });
@@ -987,10 +1010,13 @@ const API = (() => {
                   if (xhr2.status >= 200 && xhr2.status < 300) {
                     resolve(json2 || {message: xhr2.responseText});
                   } else {
-                    const err2 = new Error(json2?.detail?.message || I18N.t('common.request_failed', {status: xhr2.status}));
-                    err2.errors = json2?.detail?.errors || null;
+                    const d2 = json2?.detail || {};
+                    const msg2 = xhr2.status === 403 ? _permissionDeniedMessage(d2) : (d2.message || I18N.t('common.request_failed', {status: xhr2.status}));
+                    const err2 = new Error(msg2);
+                    err2.errors = d2.errors || null;
                     err2.status = xhr2.status;
-                    err2.error_code = json2?.detail?.error_code || '';
+                    err2.detail = xhr2.status === 403 ? Object.assign({}, d2, {message: msg2}) : d2;
+                    err2.error_code = d2.error_code || '';
                     reject(err2);
                   }
                 };
@@ -1007,10 +1033,13 @@ const API = (() => {
               });
               return;  // Don't reject yet — refresh in progress
             }
-            const err = new Error(json?.detail?.message || I18N.t('common.request_failed', {status: xhr.status}));
-            err.errors = json?.detail?.errors || null;
+            const dx = json?.detail || {};
+            const msgx = xhr.status === 403 ? _permissionDeniedMessage(dx) : (dx.message || I18N.t('common.request_failed', {status: xhr.status}));
+            const err = new Error(msgx);
+            err.errors = dx.errors || null;
             err.status = xhr.status;
-            err.error_code = json?.detail?.error_code || '';
+            err.detail = xhr.status === 403 ? Object.assign({}, dx, {message: msgx}) : dx;
+            err.error_code = dx.error_code || '';
             reject(err);
           }
         };

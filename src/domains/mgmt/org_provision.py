@@ -910,7 +910,8 @@ def _delete_vcs_repo(repo_key: str, token: str) -> None:
     repo_manager.delete_repo_for_provider(provider, token, owner, name)
 
 
-def delete_org_with_cleanup(org_id: str, *, delete_remote_repo: bool = True) -> dict:
+def delete_org_with_cleanup(org_id: str, *, delete_remote_repo: bool = True,
+                            operator_id: str = "system") -> dict:
     """删除组织并回收其仓库关联（Issue #2261）。
 
     - 组织自动仓库（is_org_repo=1）：默认同时删除 VCS 远端仓库 + 本地托管记录；
@@ -1025,7 +1026,7 @@ def delete_org_with_cleanup(org_id: str, *, delete_remote_repo: bool = True) -> 
         except Exception as exc:
             log.warning(f"org delete: scene cleanup failed org={org_id}: {exc}")
 
-        delete_org(org_id)
+        delete_org(org_id, operator_id=operator_id)
 
         # 删除后残留校验：清理同临界区内新写入的归属行。
         for row in list_org_repos(org_id):

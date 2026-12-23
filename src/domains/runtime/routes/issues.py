@@ -35,6 +35,7 @@ from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
                                 is_worker_session, session_can_write_repo)
 
 from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
+                          guard_repo_read, check_repo_write_access,
                           require_no_session_token, require_org_member)
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
@@ -2734,6 +2735,12 @@ def get_issue_status(issue_id: str,
     （`#pr_<pr_num>_<scene_id>`）——按会话仓库作用域下的载体卡片行读回。
     """
     from src.kernel.session_manager import db, db_lock
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.domains.runtime.issues_center import _get_task_issue_info as _task_info
+        _info = _task_info(int(issue_id)) if str(issue_id).isdigit() else None
+        if not _info:
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "API Key 无权读取该需求"})
+        guard_repo_read(user, "repo.issue.read", _info[0])
     _pr_info = _parse_pr_pseudo_issue_id(issue_id)
     if _pr_info is None and not str(issue_id or "").strip().isdigit():
         raise _invalid_issue_id()
@@ -2872,9 +2879,7 @@ def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
 
     actor_id = str((user or {}).get("id") or "")
     auth_type = str((user or {}).get("auth_type") or "jwt")
-
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.issue.update")
     if auth_type == "api_key":
         from src.domains.mgmt.public import get_managed_repos
         from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
@@ -3301,9 +3306,8 @@ def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depe
     if not _is_owner:
         # 仓库访问 + 真实角色校验（fail-closed：未绑定/查询失败均视为非 admin），
         # 与 admin-confirm-done 同款口径；VCS 权限查询可能耗时，故在 db_lock 之外执行。
-        from src.api.deps import check_repo_access
         from src.domains.mgmt.public import get_repo_admin_identity
-        check_repo_access(user, row[2])
+        check_repo_write_access(user, row[2], "repo.issue.update")
         _admin_ident = get_repo_admin_identity(user, row[2])
         if not _admin_ident:
             raise HTTPException(status_code=403, detail={
@@ -3629,8 +3633,7 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
     _repo_key, _issue_num, _status = row[0], row[1], row[2]
 
     # 2) 仓库访问校验（managed_repos 归属，与其他 repo 维度端点一致）
-    from src.api.deps import check_repo_access
-    check_repo_access(user, _repo_key)
+    check_repo_write_access(user, _repo_key, "repo.issue.close")
 
     # 3) 仓库真实角色校验（fail-closed：未绑定/查询失败均视为非 admin）
     _admin_ident = get_repo_admin_identity(user, _repo_key)
@@ -3989,8 +3992,7 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         repo_key, issue_number, _issue_task_status = row[0], row[1], (row[2] or "")
     # 校验仓库访问权限（与"仓库全部"列表接口一致）
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    guard_repo_read(user, "repo.pipeline.read", repo_key)
     issue_key = f"#{issue_number}" if issue_number else ""
     _scene_tuple = get_issue_scene(repo_key, issue_key)
     _scene_id = (_scene_tuple[0] if _scene_tuple and _scene_tuple[0] else "") or "default"
@@ -4120,10 +4122,9 @@ def _load_issue_repo_scene(issue_id: int) -> tuple[str, int, str]:
             description="Lists available cross-pipeline handoff targets for the issue-center detail view: repo-scoped scenes (permission-filtered), vod node required. Issue #450: the current pipeline is included (self-handoff allowed). Empty list is returned as-is (frontend shows explicit empty hint).")
 async def targets_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """Issue #337: 需求详情「移交到其他流水线」目标流水线列表。"""
-    from src.api.deps import check_repo_access
     from src.domains.runtime.issues_center import get_handoff_targets
     repo_key, issue_number, current_scene_id = _load_issue_repo_scene(issue_id)
-    check_repo_access(user, repo_key)
+    guard_repo_read(user, "repo.issue.read", repo_key)
     out = get_handoff_targets(repo_key, issue_number, current_scene_id)
     return {"issue_id": issue_id, "issue_number": issue_number, "repo_key": repo_key,
             "current_scene_id": out["current_scene_id"], "targets": out["targets"]}
@@ -4169,12 +4170,11 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
                         user: dict = Depends(require_no_session_token)):
     """Issue #337: 移交提交——服务内直调 a2a_endpoint（与 a2a-redo 同模式），复用 #329 链路。"""
     import time as _time
-    from src.api.deps import check_repo_access
     from src.domains.runtime.issues_center import get_handoff_targets
 
     # 1) 定位需求 + 归属校验
     repo_key, issue_number, current_scene_id = _load_issue_repo_scene(issue_id)
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.issue.update")
 
     # 2) 目标校验：非空 / 在可移交列表内（含 vod 过滤，防绕过权限点名任意场景；Issue #450 允许目标=当前场景）
     target_scene_id = (body.target_scene_id or "").strip()
@@ -4274,7 +4274,6 @@ async def issue_terminal_disposition(issue_id: int, body: IssueTerminalDispositi
     终态载体单被 ``a2a_terminal_guard`` 短路后，自动循环不再推进；本入口提供
     显式人工出口，替代 B1/B11-fallback 空转。
     """
-    from src.api.deps import check_repo_access
     from src.api.terminal_disposition import (
         clear_carrier_override, clear_manual_override, close_issue,
         record_disposition, resume_issue, set_carrier_override,
@@ -4282,7 +4281,7 @@ async def issue_terminal_disposition(issue_id: int, body: IssueTerminalDispositi
     from src.api.a2a_terminal_guard import clear_cache
 
     repo_key, issue_number, _scene = _load_issue_repo_scene(issue_id)
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.issue.close")
 
     action = (body.action or "").strip().lower()
     _err = validate_disposition(action, body.carrier_pr, body.target_agent)
@@ -4384,6 +4383,8 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
     if not info:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number, conv_id = info
+    if str(user.get("auth_type") or "") == "api_key":
+        guard_repo_read(user, "repo.comment.read", repo_key)
     agent_task_ids = _find_agent_task_ids(repo_key, issue_number)
     messages = []
     if agent_task_ids:
@@ -5650,7 +5651,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
     # Issue #926：q 服务端过滤（与 issues_list 同口径：标题/编号 LIKE，参数化）
@@ -5738,7 +5739,7 @@ def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set,
         out = [it for it in out
                if _needle in str(it.get("title") or "").lower()
                or _needle in str(it.get("issue_number") or "")]
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         _scene = scene_id.strip()
         out = [it for it in out if str(it.get("scene_id") or "").strip() == _scene]
     return out
@@ -5915,9 +5916,17 @@ def _cached_repo_list(ttl: float = 5.0):
                 str(_u.get("org_id") or ""),
                 str(_u.get("org_role") or ""),
             ) if isinstance(_u, dict) else ("", "")
+            _owner = str(args[0]) if len(args) > 0 else ""
+            _repo = str(args[1]) if len(args) > 1 else ""
+            try:
+                from src.kernel.repo_key import current_request_provider
+                _provider = current_request_provider(f"{_owner}/{_repo}")
+            except Exception:
+                _provider = ""
             _key = (
                 _uid,
                 _org_ctx,
+                _provider,
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )
@@ -5982,10 +5991,19 @@ def list_repo_issues(owner: str, repo: str,
       审计旁路返回并标记 is_synthetic/synthetic_kind。PR 订阅伪卡片（is_pr_event）不受影响。
     """
     from src.domains.runtime.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
-    from src.domains.mgmt.public import is_org_personal
-    _org_id = user.get("org_id", 0)
-    _is_personal = is_org_personal(_org_id) if _org_id else True
-    _filter_org_id = 0 if _is_personal else _org_id
+    # 会话 token（tk_）只能读其绑定仓库；统一读守卫对 session_token 放行，故业务层保留显式作用域校验。
+    if str(user.get("auth_type") or "") == "session_token":
+        _session_repo = str(user.get("repo_key") or "")
+        _session_bare = _session_repo.split(":", 1)[1] if ":" in _session_repo else _session_repo
+        if not _session_bare or _session_bare.lower() != f"{owner}/{repo}".lower():
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SESSION_REPO_SCOPE",
+                "message": "session token 只能访问其绑定仓库",
+                "session_repo": _session_repo, "target_repo": f"{owner}/{repo}",
+            })
+    # 统一读守卫：关系 ∪ 组织成员 ∪ authz 绑定（含 shadow 观察），
+    # 不再用检查接口旧判定与 guard_repo 双轨。
+    guard_repo_read(user, "repo.issue.read", f"{owner}/{repo}")
     repo_keys = _repo_keys_of(owner, repo)
     # Issue #926 性能补丁（2026-11-04 压测）：repo 可能同时映射 gitcode/github 两个 key
     # （镜像仓），而 `repo_key IN (a,b)` 会让排序退化成"两个分支各自有序再归并"——
@@ -6043,7 +6061,7 @@ def list_repo_issues(owner: str, repo: str,
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
+    if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
@@ -6051,10 +6069,8 @@ def list_repo_issues(owner: str, repo: str,
         clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")
         _like = f"%{q.lower()}%"
         params.extend([_like, _like])
-    # 组织隔离
-    if _filter_org_id:
-        clauses.append("org_id=?")
-        params.append(_filter_org_id)
+    # 仓库归属已由 check_repo_access 按 user_repos ∪ 所属组织托管仓对齐校验；
+    # 不再按请求的活跃组织上下文二次过滤 issue.org_id（否则会与 #6981 组织读可见冲突）。
     _build_assignee_filter(assignees, clauses, params)
     where = " AND ".join(clauses)
     _order_dir = "DESC" if sort_order == "desc" else "ASC"
@@ -6461,6 +6477,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         _rk_in = _resolve_rk(f"{owner}/{repo}")
     # Issue #2118：组织场景入口校验（org-only 模板只能由组织上下文使用）
     _repo_key = _rk_in
+    check_repo_write_access(user, _repo_key, "repo.issue.create")
     # Issue #7088：字段先归一/校验（含平台原生支持判定），非法值在写前 422。
     try:
         _priority, _issue_type = validate_issue_fields(
@@ -6623,6 +6640,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
+    guard_repo_read(user, "repo.issue.read", repo_keys[0])
     # Issue #5413：仓库未托管/未关联 → 前置 403 REPO_NOT_MANAGED，必须在读台账聚合
     # 与 VCS 兜底之前快速失败，避免把「未托管」误报成误导性的 404「GitCode 侧无此
     # Issue」。已托管仓不受影响，404 issue_not_found 语义保持。
@@ -6886,6 +6904,7 @@ def get_issue_events(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
+    guard_repo_read(user, "repo.issue.read", repo_keys[0])
     # 2026-12-01 端点 2 秒延迟：此前这里无条件全仓扫描（生产 grape 仓实测 24272 行事件、
     # SQL 382ms + 逐行解析约 750ms ≈ 1.1s），而本端点只返回某一个 issue 的事件。先归一编号
     # 再按 Issue #542 的 numbers 入参收窄（跨平台别名 repo_keys 仍全带上），归组/取值口径不变。
@@ -6924,6 +6943,7 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
+    guard_repo_read(user, "repo.pipeline.read", repo_keys[0])
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
     # 20261127：只取目标编号的事件（原实现整仓全量扫描，单请求 1~4 秒）。

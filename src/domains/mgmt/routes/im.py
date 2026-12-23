@@ -20,7 +20,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
 # src.auth 只存在于主控（审计实现归主控）；worker 包不含该目录。
@@ -214,7 +214,8 @@ def im_outbound_retry(out_track_id: str,
     """手动重发（#2261 C）：failed/expired → pending（消费者 ≤1s 接力重投）。"""
     from src.domains.runtime.public import outbox_get_row, outbox_requeue_for_retry
     row = outbox_get_row(out_track_id)
-    if not row:
+    visible = _visible_installation_ids(user)
+    if not row or str(row.get("installation_id") or "") not in visible:
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "outbox 行不存在", "out_track_id": out_track_id})
     if row.get("status") not in ("failed", "expired"):
@@ -266,9 +267,12 @@ def im_installations(
     lease_owners = _lease_connected_owners()
     connected = set(local_connected) | set(lease_owners)
     health_map = _channel_health_map()
+    visible = _visible_installation_ids(user)
     out = []
     for r in rows or []:
         inst_id, ctype, scope, owner, repo_key, config, status, updated = r
+        if str(inst_id or "") not in visible:
+            continue
         scope = str(scope or "user")
         if scope == "user":
             if uid and str(owner or "") not in ("", uid):
@@ -419,7 +423,7 @@ def im_installation_recover(installation_id: str, body: RecoverBody,
     if scope == "user" and owner and uid and owner != uid:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.settings.write")
 
     from src.domains.runtime.public import channel_health_rows, channel_recover_channel
     res = channel_recover_channel(installation_id, action, engine=_engine())
@@ -500,7 +504,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
         if scope == "user" and owner and uid and owner != uid:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
         if scope == "repo":
-            check_repo_access(user, repo_key)
+            check_repo_write_access(user, repo_key, "repo.settings.write")
         conn.execute(
             "UPDATE grape_t_channel_installation SET status=?, updated_at=datetime('now') WHERE id=?",
             (new_status, installation_id),

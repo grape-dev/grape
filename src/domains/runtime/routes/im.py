@@ -20,7 +20,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
 router = APIRouter(prefix="/api/im", tags=["im"])
@@ -260,7 +260,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     if scope == "user" and owner and uid and owner != uid:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.settings.write")
     mgmt.installation_set_status_any(new_status, installation_id)
     log.info(f"IM engine: installation {installation_id} status -> {new_status} (by user={user.get('id')})")
     _audit_im(user, request, f"installation_{new_status}",

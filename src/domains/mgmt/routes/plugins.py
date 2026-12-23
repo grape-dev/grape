@@ -1485,8 +1485,8 @@ def _require_repo_scope_access(user: dict, scope: str, owner_id: str) -> None:
     """写路径统一仓库成员校验（Issue #2871 CS5-15）：repo 档不得按名越权。"""
     if scope != "repo":
         return
-    from src.api.deps import check_repo_access
-    check_repo_access(user, owner_id)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, owner_id, "repo.settings.write")
 
 
 def _attach_market_plugin_ids(plugins: list[dict], repo_key: str, user_id: str) -> list[dict]:
@@ -1622,7 +1622,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
 @audited
 def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
                                       user: dict = Depends(require_org_member)):
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
     from src.domains.runtime.engine.plugin_negotiation import (
         build_install_request, submit_install_request)
     rk = str(body.repo_key or "").strip()
@@ -1630,7 +1630,7 @@ def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
         # A9（PR #2871）：跨仓入队必须校验成员身份，防任意组织成员向他人仓库
         # 写入缺件请求污染队列。空 repo_key（console 无仓库上下文）不落他人
         # 仓库过滤面，维持放行；读侧已按可见仓库集合收敛。
-        check_repo_access(user, rk)
+        check_repo_write_access(user, rk, "repo.settings.write")
     names = []
     for raw in body.plugins or []:
         name = str(raw or "").strip()

@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel, field_validator
 
-from src.api.deps import get_current_user_or_api_key, check_repo_access
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 
 from src.kernel.config import log
 
@@ -95,8 +95,12 @@ def _reject_blank_repo_key() -> None:
         "message": "repo_key 不能为空",
     })
 
-def _check_task_access(user: dict, task_id: int) -> dict:
-    """校验 task 归属并返回 task dict（含 repo_key）。"""
+def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> dict:
+    """校验 task 归属并返回 task dict（含 repo_key）。
+
+    ``write_capability`` 非空 = 该端点会改任务/派发执行：读可见（组织成员）不足以放行，
+    再走仓库写闸门（Issue #6981）。
+    """
     with db_lock:
         c = db.cursor()
         row = c.execute(
@@ -108,9 +112,11 @@ def _check_task_access(user: dict, task_id: int) -> dict:
     if not task_repo_key:
         _reject_missing_task_repo_key(user, task_id)
     check_repo_access(user, task_repo_key)
+    if write_capability:
+        check_repo_write_access(user, task_repo_key, write_capability)
     return {"id": row[0], "repo_key": task_repo_key}
 
-def _check_exec_access(user: dict, exec_id: int) -> dict:
+def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> dict:
     """校验 execution 归属并返回 dict（含 task_id, repo_key）。"""
     # executions 归运行域、tasks 归本域：跨域 JOIN 拆成两次查询（Python 内连接）
     _ex = _rt_ap.read_one_any("autopilot_execution_brief", (exec_id,))
@@ -129,6 +135,8 @@ def _check_exec_access(user: dict, exec_id: int) -> dict:
     if not repo_key:
         _reject_missing_task_repo_key(user, row[1])
     check_repo_access(user, repo_key)
+    if write_capability:
+        check_repo_write_access(user, repo_key, write_capability)
     return {"id": row[0], "task_id": row[1], "repo_key": repo_key}
 
 def _validate_engine_runtime_ids(user: dict, repo_key: str, engine_ids: list) -> None:
@@ -667,6 +675,8 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_a
         })
     body.repo_key = _rk_fixed
     check_repo_access(user, body.repo_key)
+    # 建任务会按仓库落调度行：只读可见不够（Issue #6981）。
+    check_repo_write_access(user, body.repo_key, "repo.autopilot.create")
     # Issue #1011 姊妹字段：uids 与 ids 双非空拒绝（两字段不同时非空）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     # Issue #486: 服务端校验 engine_runtime_ids 归属（与 #277 引擎可见性口径一致）
@@ -711,13 +721,14 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_a
 @audited
 def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """更新自动化任务（部分更新）。"""
-    task = _check_task_access(user, task_id)
     # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
     if body.repo_key is not None and not body.repo_key.strip():
         _reject_blank_repo_key()
+    task = _check_task_access(user, task_id, "repo.autopilot.update")
     # 如果要改 repo_key，校验新仓库归属
     if body.repo_key:
         check_repo_access(user, body.repo_key)
+        check_repo_write_access(user, body.repo_key, "repo.autopilot.update")
     # Issue #1011 姊妹字段：双非空拒绝（提交侧两字段都带非空值）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     # Issue #486: engine_runtime_ids 服务端归属校验（生效仓库 = 提交的 repo_key 或任务原 repo_key）
@@ -801,7 +812,7 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
 @audited
 def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """删除自动化任务（同时删除关联执行记录）。"""
-    _check_task_access(user, task_id)
+    _check_task_access(user, task_id, "repo.autopilot.delete")
     # P3-5h：autopilot_executions 在 runtime 域（task 本身是 mgmt 域，仍本地删）。
     # 跨域删除先于本域删除，且不再压在本域 db_lock 里（跨域事务不该被 mgmt 串行锁放大）。
     from src.kernel.domain_read import runtime_lib as _rt_lib_dt
@@ -828,7 +839,7 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key))
 @audited
 async def trigger_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """手动触发自动化任务执行。"""
-    _check_task_access(user, task_id)
+    _check_task_access(user, task_id, "repo.autopilot.trigger")
     from src.domains.runtime.public import trigger_task_now
     result = await trigger_task_now(task_id)
     if not result["ok"]:
@@ -854,11 +865,31 @@ def list_executions(
     # 如果指定了 task_id，校验归属
     if task_id is not None:
         _check_task_access(user, task_id)
+    # 未指定 task_id 时只聚合同一用户可见仓库的任务执行，不能全局直出。
+    _visible_ids: set[int] | None = None
+    if task_id is None:
+        with db_lock:
+            c = db.cursor()
+            _task_rows = c.execute("SELECT id, repo_key FROM autopilot_tasks").fetchall()
+        _by_repo: dict[str, set[int]] = {}
+        for _tid, _rk in _task_rows or []:
+            _by_repo.setdefault(str(_rk or ""), set()).add(int(_tid))
+        _visible_ids = set()
+        for _rk, _tids in _by_repo.items():
+            if not _rk:
+                _visible_ids.update(_tids)
+                continue
+            try:
+                check_repo_access(user, _rk)
+                _visible_ids.update(_tids)
+            except Exception:
+                continue
     # v3.0: autopilot_executions 不再有 issue_number 列（旧字段物理保留则兼容读取）
     # C2 口径：autopilot_executions 归运行域 —— 分页读整段走归属域原语（两条拓扑同一语句），
     # 连「迁移兼容列探测」也由归属域在本域连接上完成（原实现是在 mgmt 连接上探测运行域表，
     # 三库拓扑下恒探测为空）。repo_key_map 始终来自本域 autopilot_tasks。
-    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset)
+    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset,
+                                             task_ids=_visible_ids)
     _cols = ("id", "task_id", "status", "retry_count", "result", "error", "started_at",
              "completed_at", "created_at", "agent_type", "findings_json",
              "issue_number", "agent_task_id")
@@ -1133,7 +1164,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
 @audited
 async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user_or_api_key)):
     """将某个 finding 派发为真实 Issue，走完整流水线。"""
-    exec_info = _check_exec_access(user, exec_id)
+    exec_info = _check_exec_access(user, exec_id, "repo.issue.create")
     log.info(f"[dispatch-debug] body.scene_id={body.scene_id!r} body.title={body.title!r}")
 
     # 权限/仓库校验后走共用核心（权限模型与路由原本一致）；

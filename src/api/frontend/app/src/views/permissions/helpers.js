@@ -1,0 +1,138 @@
+import { ref, computed } from 'vue'
+import {
+  VISIBLE,
+  projectionKey,
+  projectEffective,
+  fetchEffective,
+  subjectRef,
+} from '../../lib/authzProjection.js'
+
+export const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+export const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
+
+const CATEGORY_EN = {
+  '需求中心': 'Issue center', '评审中心': 'Review center', '代码中心': 'Code center',
+  '评论互动': 'Comments', '流水线': 'Pipeline', '场景中心': 'Scenes', '产物': 'Artifacts',
+  '仓库设置': 'Repository settings', '组织与成员': 'Organization & members',
+  '仓库管理': 'Repository management', '知识库': 'Knowledge base', '上下文': 'Context',
+  '场景市场': 'Scene market', '自动化': 'Automation', 'IM 渠道': 'IM channel',
+  '设备中心': 'Devices', '可观测性': 'Observability', '审计': 'Audit',
+  '跨仓调度': 'Cross-repository dispatch', '平台凭据': 'Platform credentials',
+  '权限角色': 'Permission roles', '权限目录': 'Permission catalog', '其他': 'Other',
+}
+const ROLE_EN = {
+  'repo-viewer': 'Repository viewer', 'repo-admin': 'Repository admin',
+  'org-member': 'Organization member', 'org-admin': 'Organization admin',
+  'org-owner': 'Organization owner', 'platform-admin': 'Platform admin',
+  'platform-operator': 'Platform operator', 'platform-auditor': 'Platform auditor',
+}
+
+export function createPermissionLabels(isEn, t) {
+  const categoryLabel = (name) => (isEn() ? (CATEGORY_EN[name] || name) : name)
+  const capName = (c) => (isEn() ? (c.name_en || c.code) : (c.name_zh || c.code))
+  const roleLabel = (r) => (isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code))
+  const reasonText = (r) => (isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || ''))
+  const roleDomainLabel = (domain) => (domain === 'org' ? t('role_domain_org')
+    : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed'))
+  return { categoryLabel, capName, roleLabel, reasonText, roleDomainLabel }
+}
+
+export function groupedCaps(list, categoryLabel, otherLabel) {
+  const out = []
+  const by = new Map()
+  for (const c of list) {
+    const name = categoryLabel(c.category || c.resource || otherLabel)
+    if (!by.has(name)) { by.set(name, []); out.push({ name, items: by.get(name) }) }
+    by.get(name).push(c)
+  }
+  return out
+}
+
+export function scopeRepo(scope) {
+  const s = String(scope || '')
+  return s.indexOf('/repo:') >= 0 ? s.split('/repo:')[1] : ''
+}
+
+export function scopeOfOrg(kind, repo, orgId) {
+  if (kind === 'repo') return repo ? `org:${orgId}/repo:${repo}` : ''
+  return `org:${orgId}`
+}
+
+export function roleName(role, t) {
+  if (role === 'owner') return t('org_owner')
+  if (role === 'admin') return t('org_admin')
+  if (role === 'member') return t('org_member')
+  return role || ''
+}
+
+export function memberAdditionalGrants(m, bindings) {
+  const primary = ORG_PRIMARY[m.role] || ''
+  return bindings.filter((b) =>
+    b.subject_ref === `grape:${m.user_id}` && b.status === 'active' && b.bundle_code !== primary
+  )
+}
+export function memberOrgExtras(m, bindings) {
+  return memberAdditionalGrants(m, bindings).filter((b) =>
+    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) < 0
+  )
+}
+export function memberOrgConflicts(m, bindings) {
+  return memberAdditionalGrants(m, bindings).filter((b) =>
+    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) >= 0
+  )
+}
+export function memberRepoGrants(m, bindings) {
+  return memberAdditionalGrants(m, bindings).filter((b) => !!scopeRepo(b.scope_ref))
+}
+
+export function useAccessGate(API, orgId) {
+  let accessGeneration = 0
+  const accessCache = new Map()
+  const accessStates = ref({})
+  const ACCESS_CAPABILITIES = ['org.role.grant', 'org.member.grant', 'org.member.read']
+  const canRole = computed(() => accessStates.value['org.role.grant'] === VISIBLE)
+  const canMember = computed(() => accessStates.value['org.member.grant'] === VISIBLE)
+  const canRead = computed(() => accessStates.value['org.member.read'] === VISIBLE)
+  function currentUid() {
+    try {
+      const token = localStorage.getItem('token') || ''
+      const part = token.split('.')[1]
+      if (!part) return ''
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+      return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+    } catch (e) { return '' }
+  }
+  async function loadAccess() {
+    const uid = currentUid()
+    const oid = orgId.value
+    const generation = ++accessGeneration
+    accessStates.value = {}
+    if (!uid || !oid) return
+    const subject = subjectRef(uid)
+    const scope = 'org:' + oid
+    const states = {}
+    await Promise.all(ACCESS_CAPABILITIES.map(async (capability) => {
+      const key = projectionKey(subject, capability, scope)
+      if (accessCache.has(key)) { states[capability] = accessCache.get(key); return }
+      const decision = await fetchEffective((url) => API.get(url), { subject, capability, scope })
+      const state = projectEffective(decision)
+      if (!decision.error) accessCache.set(key, state)
+      states[capability] = state
+    }))
+    if (generation !== accessGeneration) return
+    accessStates.value = states
+  }
+  return { accessStates, canRole, canMember, canRead, loadAccess }
+}
+
+/** 权限页视图层包装：把标签/绑定/当前组织收敛为模板直接可用的小函数。 */
+export function createPermissionHelpers({ t, bindings, orgId, categoryLabel }) {
+  return {
+    grouped: (list) => groupedCaps(list, categoryLabel, t('other')),
+    scopeOf: (kind, repo) => scopeOfOrg(kind, repo, orgId.value),
+    roleName: (role) => roleName(role, t),
+    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value),
+    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value),
+    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value),
+  }
+}

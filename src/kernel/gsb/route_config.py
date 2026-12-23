@@ -43,6 +43,11 @@ CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
         "get_repo_bundle", "get_account", "get_knowledge", "get_user_mapping_batch",
         # Issue #3632：平台卡跨域只读（worker/engine 取卡契约的数据源）
         "get_repo_platform_cards",
+        # A11：runtime/insight → mgmt 的授权判定走 GSB 内部接口
+        "authz_check",
+        # 既有 MgmtService 密钥环契约（matrix 恒 lib；补齐契约方法镜像）
+        "get_security_keyring_raw", "save_security_keyring_raw",
+        "verify_security_keyring_table", "ensure_security_keyring_table",
     ),
     "runtime": (
         "get_events", "get_event_detail", "get_tasks", "get_task_messages",

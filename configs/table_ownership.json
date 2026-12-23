@@ -4,6 +4,13 @@
   "generated_from": "configs/table_ownership.json (P0 frozen, 101 unique base tables) + configs/table_ownership_notes.md adjudication",
   "tables": {
     "admin_accounts": "mgmt",
+    "grape_t_auth_binding": "mgmt",
+    "grape_t_auth_bundle": "mgmt",
+    "grape_t_auth_bundle_capability": "mgmt",
+    "grape_t_auth_capability": "mgmt",
+    "grape_t_auth_decision_log": "mgmt",
+    "grape_t_auth_meta": "mgmt",
+    "grape_t_auth_subject": "mgmt",
     "admin_agent_alert": "mgmt",
     "admin_ai_chat_message": "mgmt",
     "admin_ai_chat_session": "mgmt",

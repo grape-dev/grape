@@ -1183,3 +1183,15 @@ groups:
         annotations:
           summary: "grape-context webhook inbox purge failed"
           description: "Consumed webhook inbox rows could not be purged in the last 10 minutes. Check mgmt logs for 'grape-context webhook inbox purge failed' and database delete permissions/locks; failed purges let the dedupe table grow."
+
+  - name: grape-authz
+    # A13：authz 判定链路可观测告警。阈值均为零容忍/占位，生产基线测量后按实测调整。
+    rules:
+      - alert: GrapeAuthzDecisionLogWriteErrors
+        expr: sum by (result) (increase(grape_authz_decision_log_writes_total{result="error"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "authz decision log writes failed (result={{ $labels.result }})"
+          description: "{{ $value }} authz decision log insert(s) failed in the last 10 minutes. Check grape_t_auth_decision_log table availability and mgmt DB connectivity; failures break the append-only decision audit trail."

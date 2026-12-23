@@ -142,7 +142,7 @@ class TestConversation:
     def test_chat_writes_thread_and_reuses_issue_session(self):
         seq = _seed_event()
         _seed_issue_state("coding")
-        with patch("src.domains.runtime.engine.executor.consume_stream_async", side_effect=_fake_stream):
+        with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
             r = client.post(f"/api/events/{seq}/chat", json={"message": "为什么这样处理？"}, headers=_headers)
         assert r.status_code == 200, r.text
         body = r.json()
@@ -160,7 +160,7 @@ class TestConversation:
     def test_thread_get_returns_messages(self):
         seq = _seed_event()
         _seed_issue_state("coding")
-        with patch("src.domains.runtime.engine.executor.consume_stream_async", side_effect=_fake_stream):
+        with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
             client.post(f"/api/events/{seq}/chat", json={"message": "hi"}, headers=_headers)
         r = client.get(f"/api/events/{seq}/thread", headers=_headers)
         assert len(r.json()["messages"]) == 2
@@ -175,7 +175,7 @@ class TestConversation:
             captured["cwd"] = cwd
             return _fake_stream(prompt=prompt, cwd=cwd, **k)
 
-        with patch("src.domains.runtime.engine.executor.consume_stream_async", side_effect=_capture):
+        with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_capture):
             r = client.post(f"/api/events/{seq}/chat", json={"message": "hi"}, headers=_headers)
         assert r.status_code == 200, r.text
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
@@ -201,7 +201,7 @@ class TestConversation:
                 return _stuck()
             return _fake_stream(prompt=prompt, cwd=cwd, **k)
 
-        with patch("src.domains.runtime.engine.executor.consume_stream_async", side_effect=_stuck_then_ok), \
+        with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_stuck_then_ok), \
              patch("src.domains.runtime.routes.events._CONV_NO_OUTPUT_TIMEOUT", 0.2):
             r = client.post(f"/api/events/{seq}/chat", json={"message": "hi"}, headers=_headers)
         assert r.status_code == 200, r.text
@@ -325,7 +325,7 @@ class TestSseStream:
     def test_stream_returns_sse_events(self):
         seq = _seed_event()
         _seed_issue_state("coding")
-        with patch("src.domains.runtime.engine.executor.consume_stream_async", side_effect=_fake_stream):
+        with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
             r = client.post(f"/api/events/{seq}/chat/stream", json={"message": "hi"}, headers=_headers)
         assert r.status_code == 200
         assert "text/event-stream" in (r.headers.get("content-type") or "")

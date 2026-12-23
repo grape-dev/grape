@@ -495,6 +495,29 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"GSB selftest start failed: {e}")
 
+    # authz 判定流水留存：全接口 shadow 下每请求一行，按窗口回收避免无界增长（Issue #6922）
+    try:
+        # docs/issue-6922/spec.md requirement「不变量与拒绝路径」：mgmt 进程小时级回收，仅在配置窗口后生效；
+        # 未配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时默认不回收（窗口 0，待业务定案）。
+        DECISION_RETENTION_LOOP_SECONDS = 3600
+
+        async def _authz_decision_retention_loop():
+            while True:
+                await asyncio.sleep(DECISION_RETENTION_LOOP_SECONDS)
+                try:
+                    from src.domains.authz import service as _authz_service
+                    removed = await asyncio.to_thread(_authz_service.prune_decisions)
+                    if removed:
+                        log.info(f"[AUTHZ] decision log retention removed {removed} rows")
+                except Exception as e:
+                    log.warning(f"[AUTHZ] decision log retention failed: {e}")
+
+        h["authz_decision_retention_task"] = asyncio.create_task(
+            _authz_decision_retention_loop())
+        log.info("Authz decision log retention loop started (1h)")
+    except Exception as e:
+        log.warning(f"Authz decision log retention start failed: {e}")
+
     try:
         async def _grape_context_loop():
             # Override: GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS.
@@ -586,6 +609,13 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await asyncio.wait_for(_active_tracker_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+
+    _authz_retention_task = h.get("authz_decision_retention_task")
+    if _authz_retention_task:
+        _authz_retention_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            # rationale: 退出时等待 authz 决策保留任务收尾 5s，避免进程无限阻塞。
+            await asyncio.wait_for(_authz_retention_task, timeout=5)
 
     _knowledge_write_task = h.get("knowledge_write_task")
     if _knowledge_write_task:

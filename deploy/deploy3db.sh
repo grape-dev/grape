@@ -123,6 +123,11 @@ start_one() {
     insight) _mig_owner="insight" ;;
     *)       _mig_owner="" ;;
   esac
+  if [ "$role" = "mgmt" ]; then
+    export GRAPE_AUTHZ_DSN="${GRAPE_AUTHZ_DSN:-$dsn}"
+  else
+    unset GRAPE_AUTHZ_DSN
+  fi
   # 主库也指向该角色的 stage 库（三库模式下进程主库=本域库，*_any 原语再走各自 DSN）
   _c=${dsn#mysql://}; _u=${_c%%:*}; _r=${_c#*:}; _p=${_r%%@*}; _hp=${_r#*@}
   _h=${_hp%%:*}; _pp=${_hp#*:}; _pp=${_pp%%/*}; _d=${_hp#*/}
@@ -255,6 +260,25 @@ else
     fi
   fi
 fi
+
+# authz 对账（只加不删）：部署后以 mgmt 事实补齐 subject/组织角色；失败只告警。
+# 全量清理（--apply，含撤销）不进部署，人工确认后执行。
+if [ -f scripts/authz_reconcile.py ]; then
+  echo "[3db] authz reconcile (only-add) ..."
+  if GRAPE_AUTHZ_DSN="$GRAPE_DSN_MGMT" "$PY" scripts/authz_reconcile.py --only-add --apply; then
+    echo "[3db] authz reconcile done"
+    # Re-run startup legacy-key backfill after owner bindings exist.
+    if [ "$_SYSTEMD_MODE" = "1" ]; then
+      systemctl restart grape@mgmt 2>/dev/null || true
+      _wait_healthy || true
+    else
+      GRAPE_AUTHZ_DSN="$GRAPE_DSN_MGMT" "$PY" scripts/authz_backfill_api_keys.py --apply || true
+    fi
+  else
+    echo "[3db] WARN: authz reconcile failed（不阻断部署，需人工检查）" >&2
+  fi
+fi
+
 # 前端构建：static-dist/ 是构建产物且被 gitignore，只同步 src 不会更新它。
 # 产物缺失或落后时，index.html 里新引用的 view 会 404 → SPA fallback 返回 index.html →
 # 浏览器按 module script 严格校验 MIME，报 "Expected a JavaScript-or-Wasm module script"。

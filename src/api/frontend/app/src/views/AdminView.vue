@@ -69,6 +69,9 @@
             ><span class="ic">🔀</span><span>{{ t('nav.broker') }}</span></a
           >
           <div class="grp">{{ t('nav.user_management') }}</div>
+          <a :class="{ act: view === 'authz' }" @click="view = 'authz'"
+            ><span class="ic">🔐</span><span>{{ t('nav.authz') }}</span></a
+          >
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
           >
@@ -78,7 +81,7 @@
           <a :class="{ act: view === 'lwl' }" @click="showLoginWhitelist"
             ><span class="ic">🔐</span><span>{{ t('nav.login_whitelist') }}</span></a
           >
-          <div class="grp">Account</div>
+          <div class="grp">{{ t('nav.account') }}</div>
           <a @click="openPwdModal('self')"
             ><span class="ic">🔑</span><span>{{ t('nav.change_password') }}</span></a
           >
@@ -114,6 +117,7 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
+            <b v-else-if="view === 'authz'">{{ t('authz.title') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
             <b v-else-if="view === 'broker'">{{ t('broker.title') }}</b>
           </div>
@@ -132,6 +136,7 @@
             </button>
           </div>
         </div>
+
 
         <div v-if="view === 'gcred'" class="ct admv-gcred">
           <p class="admv-gcred-tip">{{ t('gcred.tip') }}</p>
@@ -365,6 +370,9 @@
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
+        <div v-if="view === 'authz'" class="ct">
+          <AdminAuthz :api="api" :t="t" />
+        </div>
         <div v-if="view === 'cfg'" class="ct">
           <div class="card">
             <div class="card-h">
@@ -783,6 +791,7 @@ function isPwdTooShort(p) {
 import { reactive, ref, computed, watch } from 'vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
+import AdminAuthz from './AdminAuthz.vue'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
@@ -1997,8 +2006,8 @@ if (getToken()) {
 .tb {
   background: var(--c, #fff);
   border-bottom: 1px solid var(--b, #e3e6ee);
-  padding: 0 28px;
-  height: 52px;
+  padding: 0 clamp(24px, 3vw, 40px);
+  height: 56px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2022,10 +2031,12 @@ if (getToken()) {
   gap: 8px;
 }
 .ct {
-  padding: 22px 24px;
+  padding: 24px clamp(24px, 3vw, 40px) 40px;
   overflow-y: auto;
   flex: 1;
-  max-width: 980px;
+  width: 100%;
+  max-width: none;
+  box-sizing: border-box;
 }
 
 /* Card */

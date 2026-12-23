@@ -40,6 +40,10 @@ def _jwt_token(user: dict) -> str:
     return create_access_token(user["id"], user["username"], get_token_version(user["id"]))
 
 
+# 新建 API Key 必须设置有效期（存量永久键由后端迁移保留，不在此路径）
+_VALID_UNTIL = "2099-01-01T00:00:00+00:00"
+
+
 client = TestClient(app)
 
 
@@ -50,7 +54,7 @@ def test_create_api_key_returns_plaintext_once():
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "CI Pipeline"},
+        json={"name": "CI Pipeline", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     assert resp.status_code == 200
@@ -65,7 +69,7 @@ def test_create_api_key_empty_name_rejected():
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",
-        json={"name": ""},
+        json={"name": "", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     assert resp.status_code == 400
@@ -73,7 +77,7 @@ def test_create_api_key_empty_name_rejected():
 
 def test_create_api_key_no_auth_rejected():
     """无认证 → 401。"""
-    resp = client.post("/api/settings/api-keys", json={"name": "test"})
+    resp = client.post("/api/settings/api-keys", json={"name": "test", "valid_until": _VALID_UNTIL})
     assert resp.status_code == 401
 
 
@@ -86,7 +90,7 @@ def test_list_api_keys_no_plaintext():
     for name in ["key-a", "key-b"]:
         client.post(
             "/api/settings/api-keys",
-            json={"name": name},
+            json={"name": name, "valid_until": _VALID_UNTIL},
             headers={"Authorization": f"Bearer {_jwt_token(user)}"},
         )
     resp = client.get(
@@ -110,7 +114,7 @@ def test_list_api_keys_user_isolation():
     user_b = _make_user("userB")
     client.post(
         "/api/settings/api-keys",
-        json={"name": "key-a"},
+        json={"name": "key-a", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user_a)}"},
     )
     resp = client.get(
@@ -134,7 +138,7 @@ def test_list_api_keys_time_field_shapes():
     user = _make_user()
     created = client.post(
         "/api/settings/api-keys",
-        json={"name": "norm"},
+        json={"name": "norm", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     assert created.status_code == 200, created.text
@@ -169,7 +173,7 @@ def test_list_api_keys_unused_last_used_none():
     user = _make_user()
     created = client.post(
         "/api/settings/api-keys",
-        json={"name": "unused"},
+        json={"name": "unused", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     assert created.status_code == 200, created.text
@@ -192,7 +196,7 @@ def test_revoke_api_key_immediate_invalidation():
     # 生成 key
     create_resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "to-revoke"},
+        json={"name": "to-revoke", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     plaintext = create_resp.json()["key"]
@@ -238,7 +242,7 @@ def test_revoke_other_users_key_returns_404():
     # 用户 B 创建 key
     create_resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "b-key"},
+        json={"name": "b-key", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user_b)}"},
     )
     key_id = create_resp.json()["id"]
@@ -252,12 +256,40 @@ def test_revoke_other_users_key_returns_404():
 
 # ==================== /api/auth/profile with grape_ token ====================
 
+def test_api_key_can_manage_api_keys():
+    """A14 回归：API Key 管理端点保持 JWT + API Key（拒绝 session），API Key 可列/建/删。"""
+    user = _make_user()
+    bootstrap_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
+
+    create_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "created-via-api-key", "valid_until": _VALID_UNTIL},
+        headers=api_headers,
+    )
+    assert create_resp.status_code == 200
+    created_id = create_resp.json()["id"]
+
+    list_resp = client.get("/api/settings/api-keys", headers=api_headers)
+    assert list_resp.status_code == 200
+    names = {k["name"] for k in list_resp.json()["keys"]}
+    assert {"bootstrap-actor", "created-via-api-key"} <= names
+
+    revoke_resp = client.delete(f"/api/settings/api-keys/{created_id}", headers=api_headers)
+    assert revoke_resp.status_code == 200
+
+
 def test_profile_with_api_key():
     """grape_ API Key 访问 /api/auth/profile 返回用户信息。"""
     user = _make_user()
     create_resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "profile-test"},
+        json={"name": "profile-test", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     plaintext = create_resp.json()["key"]
@@ -297,7 +329,7 @@ def test_plaintext_not_in_database():
     user = _make_user()
     create_resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "no-plaintext"},
+        json={"name": "no-plaintext", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     plaintext = create_resp.json()["key"]
@@ -315,3 +347,43 @@ def test_plaintext_not_in_database():
     # 验证存的是 sha256
     import hashlib
     assert stored_hash == hashlib.sha256(plaintext.encode()).hexdigest()
+
+def test_create_api_key_defaults_to_90_days_when_valid_until_absent():
+    """未传/空串 valid_until 兼容旧客户端：默认签发 90 天有效期。"""
+    from datetime import datetime, timedelta, timezone
+
+    user = _make_user()
+    for i, body in enumerate(({"name": "no-expiry"}, {"name": "empty-expiry", "valid_until": ""})):
+        before = datetime.now(timezone.utc)
+        resp = client.post(
+            "/api/settings/api-keys", json=body,
+            headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+        )
+        assert resp.status_code == 200
+        valid_until = datetime.fromisoformat(resp.json()["valid_until"])
+        assert before + timedelta(days=90) - timedelta(minutes=1) <= valid_until \
+            <= datetime.now(timezone.utc) + timedelta(days=90, minutes=1)
+
+
+def test_create_api_key_rejects_invalid_valid_until():
+    """非 ISO-8601 的有效期 → 400 VALID_UNTIL_INVALID。"""
+    user = _make_user()
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bad-expiry", "valid_until": "not-a-date"},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_INVALID"
+
+
+def test_create_api_key_rejects_past_valid_until():
+    """有效期必须晚于当前时间。"""
+    user = _make_user()
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "past-expiry", "valid_until": "2020-01-01T00:00:00+00:00"},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_INVALID"

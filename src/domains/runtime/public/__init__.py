@@ -3568,7 +3568,8 @@ _AUTOPILOT_EXEC_FILTERS: dict[str, str] = {
 
 
 def list_autopilot_executions(task_id: int | None = None, status: str = "",
-                              limit: int = 50, offset: int = 0) -> dict[str, Any]:
+                              limit: int = 50, offset: int = 0,
+                              task_ids: set[int] | None = None) -> dict[str, Any]:
     """autopilot 执行记录分页读（**任意拓扑**；C2 表归运行域，mgmt 两条拓扑共用）。
 
     列口径与原 mgmt `list_executions` 兜底 SQL 一致（13 列，同序）；issue_number /
@@ -3585,6 +3586,12 @@ def list_autopilot_executions(task_id: int | None = None, status: str = "",
     if task_id is not None:
         conds.append(_AUTOPILOT_EXEC_FILTERS["task"])
         args.append(int(task_id))
+    elif task_ids is not None:
+        _ids = sorted({int(x) for x in task_ids})
+        if not _ids:
+            return {"executions": [], "total": 0, "limit": lim, "offset": off}
+        conds.append("e.task_id IN (" + ",".join("?" * len(_ids)) + ")")
+        args.extend(_ids)
     if status:
         conds.append(_AUTOPILOT_EXEC_FILTERS["status"])
         args.append(status)

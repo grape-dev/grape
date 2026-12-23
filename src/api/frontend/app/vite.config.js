@@ -29,6 +29,7 @@ const ROLLUP_INPUT = {
   'skills-view': fileURLToPath(new URL('./src/views/entries/skills-view.js', import.meta.url)),
   'chat-view': fileURLToPath(new URL('./src/views/entries/chat-view.js', import.meta.url)),
   'account-view': fileURLToPath(new URL('./src/views/entries/account-view.js', import.meta.url)),
+  'permissions-view': fileURLToPath(new URL('./src/views/entries/permissions-view.js', import.meta.url)),
   'onboarding-view': fileURLToPath(new URL('./src/views/entries/onboarding-view.js', import.meta.url)),
   'event-view': fileURLToPath(new URL('./src/views/entries/event-view.js', import.meta.url)),
   'issues-view': fileURLToPath(new URL('./src/views/entries/issues-view.js', import.meta.url)),
@@ -81,6 +82,7 @@ export default defineConfig({
           'skills-view': /^skills-[vV]iew-.*\.css$/,
           'chat-view': /^chat-[vV]iew-.*\.css$/,
           'account-view': /^account-[vV]iew-.*\.css$/,
+          'permissions-view': /^[pP]ermissions-[vV]iew-.*\.css$/,
           'onboarding-view': /^[oO]nboarding-[vV]iew-.*\.css$/,
           // 共享组件（跨两个 entry 使用 → Vite 拆成独立 CSS chunk，必须给稳定名让 entry 引）
           'bind-dialog': /^BindDialog-.*\.css$/,

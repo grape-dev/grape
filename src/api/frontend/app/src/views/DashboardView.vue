@@ -806,12 +806,25 @@
           <div style="flex: 1">
             <div class="ap-hero-title">
               {{ dashOwner }}/{{ dashName }}
-              <span class="dbv-rolepill">{{
-                role === 'Maintainer' ? t('hero_maintainer') : t('hero_member')
-              }}</span>
+              <span v-if="vcsTip" class="dbv-vcs-wrap dbv-vcs-wrap-pill">
+                <span :class="['dbv-rolepill', 'is-tip', vcsAccess.status !== 'known' ? 'is-muted' : '']" tabindex="0" :aria-describedby="vcsTipIdPill">{{ vcsRoleLabel }}<span class="dbv-tipmark" aria-hidden="true">ⓘ</span></span>
+                <span :id="vcsTipIdPill" class="dbv-vcs-tip" role="tooltip">
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_meaning_label') }}</b>{{ vcsTip.meaning }}</span>
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_how_label') }}</b>{{ vcsTip.how }}</span>
+                </span>
+              </span>
+              <span v-else :class="['dbv-rolepill', vcsAccess.status !== 'known' ? 'is-muted' : '']">{{ vcsRoleLabel }}</span>
             </div>
             <div class="ap-hero-sub">
-              {{ role === 'Maintainer' ? t('hero_maintainer') : t('hero_member') }} ·
+              <span v-if="vcsTip" class="dbv-vcs-wrap dbv-vcs-subwrap">
+                <span class="dbv-vcs-hot" tabindex="0" :aria-describedby="vcsTipIdSub">{{ vcsRoleLabel }}</span>
+                <span :id="vcsTipIdSub" class="dbv-vcs-tip" role="tooltip">
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_meaning_label') }}</b>{{ vcsTip.meaning }}</span>
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_how_label') }}</b>{{ vcsTip.how }}</span>
+                </span>
+              </span>
+              <template v-else>{{ vcsRoleLabel }}</template>
+              ·
               {{ webhookLabel }}
             </div>
           </div>
@@ -2094,6 +2107,62 @@ function dashProviderQuery() {
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
 }
 const role = ref('Member')
+const vcsAccess = ref({ status: 'unknown', role: '', provider: '', reason: '' })
+const vcsLoading = ref(false)
+const vcsTipIdPill = 'dbv-vcs-tip-pill'
+const vcsTipIdSub = 'dbv-vcs-tip-sub'
+const vcsRoleLabel = computed(() => {
+  const p = String(vcsAccess.value.provider || '').toLowerCase()
+  const provider = p === 'github' ? 'GitHub' : p === 'gitee' ? 'Gitee' : 'GitCode'
+  if (vcsLoading.value) return provider + ' · ' + t('hero_vcs_checking')
+  const status = String(vcsAccess.value.status || 'unknown')
+  if (status === 'none') return provider + ' ' + t('hero_vcs_unauthorized')
+  if (status !== 'known') return provider + ' ' + t('hero_vcs_unknown')
+  const r = String(vcsAccess.value.role || '')
+  const key = r === 'admin' ? 'hero_vcs_admin'
+    : r === 'maintainer' ? 'hero_vcs_maintainer'
+      : r === 'developer' ? 'hero_vcs_developer'
+        : 'hero_vcs_read'
+  return provider + ' ' + t(key)
+})
+const vcsTip = computed(() => {
+  if (vcsLoading.value) return null
+  const a = vcsAccess.value || {}
+  const status = String(a.status || 'unknown')
+  if (status === 'known') return null
+  const p = String(a.provider || '').toLowerCase()
+  const provider = p === 'github' ? 'GitHub' : p === 'gitee' ? 'Gitee' : 'GitCode'
+  if (status === 'none') {
+    const reason = String(a.reason || '')
+    if (reason === 'NO_USER_CREDENTIAL') {
+      return {
+        meaning: t('hero_vcs_tip_no_credential_meaning', { provider: provider }),
+        how: t('hero_vcs_tip_no_credential_how', { provider: provider }),
+      }
+    }
+    return {
+      meaning: t('hero_vcs_tip_denied_meaning', { provider: provider }),
+      how: t('hero_vcs_tip_denied_how', { provider: provider }),
+    }
+  }
+  return {
+    meaning: t('hero_vcs_tip_unknown_meaning', { provider: provider }),
+    how: t('hero_vcs_tip_unknown_how', { provider: provider }),
+  }
+})
+async function loadVcsRole(owner, name) {
+  if (!owner || !name) return
+  vcsLoading.value = true
+  try {
+    const d = await G.API.get('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name)
+      + '/vcs-role' + dashProviderQuery())
+    vcsAccess.value = { status: d.vcs_status || 'unknown', role: d.vcs_role || '', provider: d.provider || '', reason: d.reason || '' }
+  } catch (e) {
+    vcsAccess.value = { status: 'unknown', role: '', provider: '', reason: 'REQUEST_FAILED' }
+  } finally {
+    vcsLoading.value = false
+  }
+}
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
 const mode = ref('list')
@@ -2779,6 +2848,13 @@ function t(key, vars) {
     agent_disabled: '已停用',
     hero_maintainer: '管理员',
     hero_member: '成员',
+    hero_vcs_checking: '权限检测中…',
+    hero_vcs_unauthorized: '未授权',
+    hero_vcs_unknown: '权限未知',
+    hero_vcs_admin: '管理员',
+    hero_vcs_maintainer: '维护者',
+    hero_vcs_developer: '开发者',
+    hero_vcs_read: '只读',
     webhook_ok: 'Webhook 配置正常',
     market_intro_title: '探索 Loop',
     market_intro_desc:
@@ -3919,6 +3995,7 @@ function renderDash(data) {
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
   dashName.value = name
+  loadVcsRole(owner, name)
   // 同步 window 全局（app.js 编辑守卫引用 _dashboardEditing）
   G.window._dashboardData = data
   G.window._dashOwner = owner
@@ -6182,6 +6259,22 @@ onBeforeUnmount(function () {
   vertical-align: middle;
   margin-left: 4px;
 }
+.dbv-rolepill.is-muted {
+  color: var(--t2);
+  background: var(--bg);
+  border: 1px solid var(--b);
+}
+.dbv-vcs-wrap { position: relative; display: inline-flex; align-items: center; }
+.dbv-vcs-wrap-pill { margin-left: 4px; }
+.dbv-vcs-wrap-pill .dbv-rolepill { margin-left: 0; }
+.dbv-rolepill.is-tip { cursor: help; transition: background .15s ease, box-shadow .15s ease, color .15s ease; }
+.dbv-rolepill.is-tip:hover, .dbv-rolepill.is-tip:focus-visible { background: color-mix(in srgb, var(--a) 24%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--a) 30%, transparent); outline: none; }
+.dbv-tipmark { margin-left: 4px; font-size: 10px; opacity: .75; }
+.dbv-vcs-hot { cursor: help; border-bottom: 1px dotted var(--t3); outline: none; }
+.dbv-vcs-hot:hover, .dbv-vcs-hot:focus-visible { color: var(--t); border-bottom-color: var(--t2); }
+.dbv-vcs-tip { position: absolute; top: calc(100% + 8px); left: 0; z-index: 60; display: flex; flex-direction: column; gap: 6px; width: max-content; max-width: min(380px, 80vw); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--b); background: var(--bg); color: var(--t); box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 12px; line-height: 1.6; font-weight: 400; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .15s ease, transform .15s ease; transform: translateY(-3px); }
+.dbv-vcs-wrap:hover .dbv-vcs-tip, .dbv-vcs-wrap:focus-within .dbv-vcs-tip { opacity: 1; visibility: visible; transform: translateY(0); }
+.dbv-vcs-tip-row b { display: block; color: var(--a-text); font-size: 11px; }
 /* host banner */
 .dbv-hostbanner {
   display: flex;

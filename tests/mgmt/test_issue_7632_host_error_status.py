@@ -100,7 +100,7 @@ def test_repair_access_check_403(monkeypatch):
                                          "message": "该仓库已由他人托管"})
 
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **kw: "tok")
-    monkeypatch.setattr("src.api.deps.check_repo_access", _raise403)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", _raise403)
     monkeypatch.setattr("src.domains.mgmt.user.db.managed_repo_exists", lambda rk: True)
     with pytest.raises(HTTPException) as ei:
         R.repair_host("a", "b", provider="gitcode", user=_USER)

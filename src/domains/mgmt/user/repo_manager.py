@@ -616,6 +616,9 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
     分页拉列表要读响应头的 ``total_count`` 才知道上游一共给了多少条（去重后条数
     少于它即说明有页漏了），所以这个入参由调用方按需打开。
     """
+    import time as _time
+    _t0 = _time.monotonic()
+    _log_path = urllib.parse.urlparse(url).path or "/"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -647,6 +650,8 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
                                    headers=getattr(resp, "headers", None))
+        log.info(f"vcs upstream gitcode {method} {_log_path} -> {resp.status_code} "
+                 f"{(_time.monotonic() - _t0) * 1000:.0f}ms")
         data = resp.json() if resp.text.strip() else {}
         return (data, getattr(resp, "headers", None)) if with_headers else data
     except _requests.exceptions.RequestException as e:
@@ -2574,6 +2579,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
     # httpx），ping / deliveries / hooks 这些上游调用在 Tempo 上完全不可见。这里是
     # GitHub HTTP 的唯一入口，插一次即覆盖全部调用点；target 只取 host 首段 + path
     # （token 在 header，不进 span）。
+    import time as _time
+    _t0 = _time.monotonic()
     from urllib.parse import urlparse as _urlparse
     _p = _urlparse(url)
     # host 全量保留（`api.github.com` 的首段只是 "api"，不足以定位依赖）；token 在
@@ -2603,6 +2610,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                         _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
                     except Exception:  # noqa: BLE001 - 属性写入绝不影响请求
                         pass
+                log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
+                         f"{getattr(resp, 'status', 0)} {(_time.monotonic() - _t0) * 1000:.0f}ms")
                 if raw.strip():
                     return json.loads(raw), resp_headers
                 return {}, resp_headers
@@ -3806,6 +3815,22 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     from src.domains.mgmt.vcs import capabilities as _vcs_caps
     if not _vcs_caps.can_probe_permission(_prov):
         return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    if _prov == "gitee":
+        try:
+            from src.domains.mgmt.vcs.factory import resolve_provider
+            adapter = resolve_provider("gitee")
+            res = adapter.get_collaborator_permission(token, owner, repo, login) if adapter else None
+        except Exception as e:  # noqa: BLE001
+            status = int(getattr(e, "status", 0) or getattr(e, "code", 0) or 0)
+            if status in (401, 403, 404):
+                return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+            return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+        if not isinstance(res, dict):
+            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+        role = str(res.get("role") or "").lower()
+        level = int(res.get("access_level") or 0)
+        return {"state": "ok", "is_maintainer": role == "admin" or level >= 40,
+                "role": role, "access_level": level}
     _wd = _dialect_of(provider)
     if _wd == "github_web":
         res = get_github_collaborator_permission_status(token, owner, repo, login)

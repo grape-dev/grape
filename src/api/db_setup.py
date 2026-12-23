@@ -561,7 +561,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     scopes TEXT NOT NULL DEFAULT '["public"]',
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
-    last_used_at TEXT DEFAULT ''
+    last_used_at TEXT DEFAULT '',
+    valid_until VARCHAR(40) DEFAULT NULL
 )"""),
     # ===== legacy: backend_agents（_migrate_tables rebuild 依赖其存在）=====
     ("backend_agents", _BACKEND_AGENTS_DDL),
@@ -4554,6 +4555,22 @@ register_migration(
     name="repair-session-token-kind-v1",
     kind="safe",
     fn=_fn_repair_session_token_kind_v1,
+)
+
+
+def _fn_api_tokens_valid_until_v1() -> None:
+    """UM-01：API Key 增加可空到期时间；NULL = 永久（存量语义不变）。"""
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(c, "api_tokens", "valid_until", "VARCHAR(40) NULL", strict=False)
+        db.commit()
+
+
+register_migration(
+    version="202612210006",
+    name="api-tokens-valid-until-v1",
+    kind="safe",
+    fn=_fn_api_tokens_valid_until_v1,
 )
 
 

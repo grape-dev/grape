@@ -53,6 +53,35 @@ class ManifestValidateBody(BaseModel):
 
 
 # 桶B B4：显式 OID（auto 生成含 api_ 被 #1259 校验拒）
+def _authz_manifest_check(manifest: dict) -> dict:
+    """插件 manifest 的 authz 声明检查（可选；未声明不阻断存量插件）。"""
+    from scripts.authz_plugin_lint import CODE_RE
+    from scripts.authz_capability_coverage import catalog_codes
+
+    caps = manifest.get("authz_capabilities")
+    if caps is None:
+        return {"declared": False, "errors": [], "warnings": ["AUTHZ_CAPABILITIES_MISSING"]}
+    if not isinstance(caps, list):
+        return {"declared": True, "errors": ["AUTHZ_CAPABILITIES_INVALID"],
+                "warnings": []}
+    try:
+        catalog = catalog_codes()
+    except Exception:  # noqa: BLE001 - 目录不可读时按空集，仍能校验格式/重复
+        catalog = set()
+    seen: set[str] = set()
+    errors: list[str] = []
+    for item in caps:
+        code = str((item or {}).get("code") or "") if isinstance(item, dict) else ""
+        if not CODE_RE.match(code):
+            errors.append(f"CAPABILITY_CODE_INVALID:{code}")
+        if code in seen:
+            errors.append(f"CAPABILITY_DUPLICATE:{code}")
+        seen.add(code)
+        if code and code not in catalog:
+            errors.append(f"UNKNOWN_CAPABILITY:{code}")
+    return {"declared": True, "errors": errors, "warnings": []}
+
+
 @router.post("/validate", operation_id="plugin_market_validate")
 @audited
 def validate_plugin(body: ManifestValidateBody, _user: dict = Depends(get_current_user_or_api_key)):
@@ -61,7 +90,16 @@ def validate_plugin(body: ManifestValidateBody, _user: dict = Depends(get_curren
     直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），
     路由层不自行拼装报告/反 import 校验器私有件。
     """
-    return validate_manifest(body.manifest, probe=body.probe)
+    authz = _authz_manifest_check(body.manifest)
+    if authz["declared"] and authz["errors"]:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "AUTHZ_MANIFEST_INVALID",
+            "message": "authz_capabilities invalid", "errors": authz["errors"],
+        })
+    result = validate_manifest(body.manifest, probe=body.probe)
+    if isinstance(result, dict):
+        result["authz"] = authz
+    return result
 
 
 def _locate_plugin_dir(root: str) -> str:

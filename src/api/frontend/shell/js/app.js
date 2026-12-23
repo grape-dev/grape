@@ -188,7 +188,7 @@ const app = (() => {
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
-  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','plugins','sandbox'].filter(function (view) {
+  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
   });
 
@@ -198,7 +198,7 @@ const app = (() => {
   // 收敛为一份并集常量：合法 VIEWS 之外的历史遗留视图（scene-detail-local /
   // autopilot / autopilot-detail / organizations）一并纳入，多排无害（它们都不
   // 依赖仓库上下文，横幅/守卫跳过它们语义正确）。
-const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'plugins', 'sandbox'];
+const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'permissions', 'plugins', 'sandbox'];
 
 // Issue #4931：仅这些入口需要「无 currentRepo 时补一个默认仓库」。
 // NO_REPO_VIEWS 是「不依赖仓库即可渲染」的全集（含 #repos 大厅、settings/tasks 等），
@@ -754,11 +754,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var _splitPinned = _partitionSidebarPinned(repos);
     var pinned = _splitPinned.pinned;
     var grouped = _splitPinned.grouped;
-    var orgRepos = [];
+    var _orgProjects = [];
     var normal = [];
+    var externalRepos = [];
     grouped.forEach(function(r) {
-      var isOrg = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
-      if (isOrg) orgRepos.push(r);
+      var scope = r.repo_scope || (r.org_id ? 'org' : 'personal');
+      if (scope === 'org') {
+        if (_isOrgRepo(r)) _orgProjects.push(r);
+        else normal.push(r);
+      } else if (scope === 'external') externalRepos.push(r);
       else normal.push(r);
     });
     var html = '';
@@ -777,9 +781,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = _prefixPin
-            ? _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
-            : (I18N.t('app.repo.org_project') || '组织项目');
+          _labelPin = _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         } else {
           _labelPin = r.full_name;
         }
@@ -789,18 +791,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     }
-    if (orgRepos.length) {
-      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
-      orgRepos.forEach(function(r) {
+    if (_orgProjects.length) {
+      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织') + '">';
+      _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
-        // 组织项目：隐藏具体仓库名（用户口径），但前缀优先用组织名区分多个组织；
-        // 组织名缺失时回落 owner。形如：github-g-test / 组织项目
+        // 组织自动仓库就是组织项目入口；关联仓库仍按真实仓库名展示。
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = _prefix
-          ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
-          : (I18N.t('app.repo.org_project') || '组织项目');
+        var _orgLabel = _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -817,10 +816,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var order = (window.__REPO_PLATFORMS__ || []).map(function(x) { return x && x.provider; })
       .filter(function(k) { return k && groups[k]; });
     Object.keys(groups).forEach(function(k) { if (order.indexOf(k) < 0) order.push(k); });
+    var _ctxForGroup = _orgContext();
     order.forEach(function(p) {
       var list = groups[p];
       if (!list || !list.length) return;
-      html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
+      var _groupLabel = (_ctxForGroup.isPersonal
+        ? (I18N.t('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
+      html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
         // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
@@ -836,6 +838,24 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     });
+    if (externalRepos.length) {
+      var _extGroups = {};
+      externalRepos.forEach(function(r) {
+        var p = _providerOfRepo(r) || 'gitcode';
+        (_extGroups[p] = _extGroups[p] || []).push(r);
+      });
+      Object.keys(_extGroups).forEach(function(p) {
+        html += '<optgroup label="' + _escOpt((I18N.t('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
+        _extGroups[p].forEach(function(r) {
+          var rk = r.repo_key || '';
+          html += '<option value="' + _escOpt(rk || r.full_name) + '"'
+            + (rk ? ' data-rk="' + _escOpt(rk) + '"' : '')
+            + (current && current.fullName === r.full_name ? ' selected' : '') + '>'
+            + _escOpt(r.full_name) + '</option>';
+        });
+        html += '</optgroup>';
+      });
+    }
     if (!repos.length && (q || (_sidebarProviders && _sidebarProviders.length))) {
       html += '<option value="" disabled>' + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</option>';
     }
@@ -1208,6 +1228,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // hash 路由只带视图与参数（#tasks/12），仓库维度放在路径里；解析器见 js/deeplink.js。
   function _appPathCtx() {
     try {
+      // 权限页是 no-repo 视图，路径 /app/permissions/<tab> 不按仓库深链解析
+      if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)(?:\/(?:roles|members))?\/?$/.test(window.location.pathname || '')) return null;
       const dl = window.GrapeDeepLink;
       return (dl && dl.parseAppPath) ? dl.parseAppPath(window.location.pathname || '') : null;
     } catch (e) { return null; }
@@ -1574,6 +1596,12 @@ function loadEngineMeta() {
   // 统一路由恢复：密码登录 / OAuth 登录 / 页面刷新共用
   // 优先级：hash 路由 > 有绑定→loadRepos > 无绑定→引导页
   function _restoreNavAfterLogin() {
+    // 权限页 path 路由优先，不依赖 hash
+    if (window.__PERM_TAB) {
+      nav('permissions', window.__PERM_TAB);
+      try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
+      return;
+    }
     // 已有视图（如 loadRepos 同步缓存路径已渲染）→ 不覆盖。
     // 例外：视图标记有值但主区只剩 loading 占位（登录流程 showApp 刚把它盖掉），
     // 那是"未渲染"而非"已渲染"——放行按 hash 重绘，否则深链永久卡在加载中。
@@ -1680,11 +1708,9 @@ function loadEngineMeta() {
       const displayName = d.nickname || d.username || 'User';
       $('userName').textContent = displayName;
       $('userAvatar').textContent = (displayName || 'U')[0].toUpperCase();
-      // 角色：仅当任一所托管仓库真实是 admin（managed_repos[].is_admin）才显示"管理员"，
-      // 修复：原逻辑用 managed_repos.length>0（"是否托管过仓库"）误判为管理员。
-      const _managed = d.managed_repos || [];
-      const _isAnyRepoAdmin = _managed.some(function(r) { return r.is_admin; });
-      $('userRole').textContent = _isAnyRepoAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+      // 角色由当前组织成员关系决定（_syncUserRoleByCapability）；
+      // 历史上这里按“任一所托管仓库 is_admin”写死，会把组织 owner 覆盖成成员。
+      try { _syncUserRoleByCapability(currentRepo() || {}, 'Member'); } catch (e) {}
       // 同步 toolbar 用户下拉的头像和名称
       var _tbAvatar = $('tbUserAvatar'); if (_tbAvatar) _tbAvatar.textContent = (displayName || 'U')[0].toUpperCase();
       var _tbName = $('tbUserName'); if (_tbName) _tbName.textContent = displayName;
@@ -1704,6 +1730,43 @@ function loadEngineMeta() {
       // 需求 18: OAuth 首次登录补全提示条
       _checkOAuthCompletion(d);
     }).catch(() => {});
+  }
+
+  // 侧栏角色文案：能力码优先（仓库设置写 = 管理员），effective 未返回/失败时回退
+  // dashData.role。文案只作呈现，直调接口仍由服务端 PEP 判定。
+  function _syncUserRoleByCapability(repo, fallbackRole) {
+    var el = $('userRole');
+    if (!el) return;
+    var apply = function (isAdmin) {
+      el.textContent = isAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+    };
+    var applyRole = function (role) {
+      if (role === 'owner') el.textContent = I18N.t('dashboard.owner') || '组织所有者';
+      else apply(role === 'admin');
+    };
+    var fallbackOrgRole = function () {
+      API.get('/orgs').then(function (data) {
+        var list = Array.isArray(data) ? data : ((data && data.items) || []);
+        var org = list.find(function (o) { return String(o.id) === String(orgId); });
+        if (!org && list.length === 1) org = list[0];
+        if (org && org.role) applyRole(String(org.role));
+        else apply(fallbackRole === 'Maintainer');
+      }).catch(function () { apply(fallbackRole === 'Maintainer'); });
+    };
+    var r = repo || {};
+    var orgId = '';
+    try {
+      var _oc = (typeof _orgContext === 'function') ? _orgContext() : null;
+      if (_oc && _oc.id) orgId = String(_oc.id);
+    } catch (e) {}
+    if (!orgId) orgId = String(
+      r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
+      || localStorage.getItem('current_org_id') || ''
+    );
+    if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
+    // 组织成员角色是用户实际所属（/orgs.role），authz 绑定可能滞后；
+    // 侧栏只表达“在当前组织是什么角色”，以成员关系为准。
+    fallbackOrgRole();
   }
 
   function _loadOrgSelect() {
@@ -2099,8 +2162,9 @@ function loadEngineMeta() {
         // 团队空间行尾提供「查看空间」入口，点击进入该空间详情（对齐现网「管理」行为，仅换文案）；
         // 个人空间不显示，避免无意义的详情跳转。
         var manage = '';
-        if (!o.is_personal) {
+if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" class="wb-space-ov"'
+            + ' title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
             + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
         }
@@ -2196,7 +2260,7 @@ function loadEngineMeta() {
         var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
         // 团队组织行内「管理」入口；个人组织不显示。
         var manage = '';
-        if (!o.is_personal) {
+        if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
@@ -3711,6 +3775,14 @@ function loadEngineMeta() {
   }
 
   function nav(view, param, opts) {
+    // 离开权限页：先清掉 path 路由，避免 /app/permissions/... 残留到目标页
+    if (window.__PERM_TAB && view !== 'permissions') {
+      window.__PERM_TAB = '';
+      try {
+        var _pl = (typeof I18N !== 'undefined' && I18N.getLang && I18N.getLang() === 'en') ? '/en' : '';
+        window.history.replaceState(null, '', _pl + '/app/');
+      } catch (_) {}
+    }
     // Issue #3395：#plugins 深链（含 popstate 回放）在开关关闭时回退默认视图。
     if (view === 'plugins' && !PLUGINS_ENABLED) view = 'dash';
     // 组织流水线独立页面已下线：旧深链（#org-pipeline/<id>）回落到组织工作台详情。
@@ -4031,9 +4103,8 @@ function loadEngineMeta() {
         dashData._owner = repo.owner;
         dashData._name = repo.name;
         renderDashboard(dashData);
-        // 同步侧边栏角色为「当前选中仓库」的真实角色（随仓库切换刷新）
-        const _curRole = dashData.role || 'Member';
-        $('userRole').textContent = _curRole === 'Maintainer' ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+        // 同步侧边栏角色文案（随仓库切换刷新）：能力码优先，effective 不可用时回退 dashData.role。
+        _syncUserRoleByCapability(repo, dashData.role || 'Member');
       }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;  // Issue #63: abort 静默
         if (window._currentView !== 'dash') return;  // stale guard
@@ -4143,6 +4214,11 @@ function loadEngineMeta() {
       repoTitle.textContent = '';
       // 用户设置：保留侧边栏，与项目设置同在工作台右侧内容区展示
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
+    } else if (view === 'permissions') {
+      title.textContent = I18N.t('permissions.title');
+      repoTitle.textContent = '';
+      var _permSb = $('sidebar'); if (_permSb) _permSb.style.display = 'none';
+      _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });
     } else if (view === 'organizations') {
       title.textContent = param
         ? (I18N.t('organizations.workbench.title') || '空间详情')
@@ -5836,15 +5912,22 @@ function submitBetaApply() {
   }
 
   function showToast(msg, desc, duration, link) {
+    // Permission denials must stay visible long enough to read, in a prominent style.
+    var permissionNotice = /权限不足|无权|无权限|没有权限|permission denied|no permission|not authorized/i.test(String(msg || ''));
     // Issue #199: 先移除已有 Toast，避免连续提示叠加
-    var existing = document.querySelector('[role="status"].app-toast');
+    var existing = document.querySelector('.app-toast');
     if (existing) existing.remove();
     // desc 可以是数字（旧调用兼容：showToast(msg, 3000)）
     if (typeof desc === 'number') { duration = desc; desc = ''; }
-    var ms = typeof duration === 'number' ? duration : 3000;
+    var ms = typeof duration === 'number'
+      ? (permissionNotice ? Math.max(duration, 8000) : duration)
+      : (permissionNotice ? 8000 : 3000);
     var t = document.createElement('div');
-    t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
-    t.setAttribute('role', 'status');
+    t.style.cssText = permissionNotice
+      ? 'position:fixed;top:72px;left:50%;transform:translateX(-50%) translateY(-10px);background:#b42318;color:#fff;padding:14px 24px;border-radius:12px;font-size:14px;font-weight:600;line-height:1.6;z-index:10001;box-shadow:0 12px 44px rgba(0,0,0,.32);border:1px solid rgba(255,255,255,.35);white-space:pre-line;max-width:min(760px,86vw);opacity:0;transition:opacity .2s ease,transform .2s cubic-bezier(.25,.1,.25,1)'
+      : 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
+    t.setAttribute('role', permissionNotice ? 'alert' : 'status');
+    if (permissionNotice) t.setAttribute('aria-live', 'assertive');
     t.classList.add('app-toast');
     // 有描述时显示主文案(粗体) + 描述(小字)
     if (desc) {
@@ -6093,6 +6176,14 @@ function submitBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
+    // 权限页 path 路由：/app/permissions/<tab>，不写 hash
+    try {
+      var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)(?:\/(roles|members))?\/?$/);
+      if (_pm) {
+        window.__PERM_TAB = _pm[1];
+        sessionStorage.removeItem('currentRepo');
+      }
+    } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();

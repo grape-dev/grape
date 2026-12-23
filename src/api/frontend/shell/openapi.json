@@ -1270,6 +1270,80 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get the current user's VCS role in a repository",
+        "description": "Queries the provider with the current user's own credential. Returns canonical role plus explicit known/none/unknown state; never uses the bot token.",
+        "operationId": "repos_vcs_role",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -3356,6 +3430,1304 @@
           }
         ],
         "x-token-scope": "session_only"
+      }
+    },
+    "/api/authz/api-tokens": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List user API tokens",
+        "operationId": "authz_api_tokens",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/repos": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List authorized repositories",
+        "operationId": "authz_repos",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/subjects/upsert": {
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Upsert authz subject",
+        "operationId": "authz_subject_upsert",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubjectUpsert"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/api-keys/{token_id}/grants": {
+      "put": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Update API key capability grants",
+        "description": "原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。\n\n每个 scope 使用独立内部 bundle（key-<token>-<scope hash>），否则同一 Key\n在多仓库/多组织上的不同能力会互相覆盖。",
+        "operationId": "authz_api_key_grants",
+        "parameters": [
+          {
+            "name": "token_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Token Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeyGrant"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/capabilities": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List authz capabilities",
+        "operationId": "authz_capabilities",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Domain"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/roles": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List authz roles",
+        "operationId": "authz_roles",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/members": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List organization members",
+        "operationId": "authz_members",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/roles/{role_id}/capabilities": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get role capabilities",
+        "operationId": "authz_role_capabilities",
+        "parameters": [
+          {
+            "name": "role_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role Id"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/role-capabilities-batch": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Batch get role capabilities",
+        "description": "一次返回多个角色的能力详情，避免前端逐角色请求扇出。",
+        "operationId": "authz_role_capabilities_batch",
+        "parameters": [
+          {
+            "name": "codes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Codes"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/key-bindings": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List API key bindings",
+        "description": "一次返回当前用户 API Key 的全部绑定，供前端在内存分组，替代逐 Key 请求。",
+        "operationId": "authz_key_bindings",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/roles/{role_id}": {
+      "put": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Upsert authz role",
+        "operationId": "authz_role_upsert",
+        "parameters": [
+          {
+            "name": "role_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BundleUpsert"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Delete authz role",
+        "operationId": "authz_role_delete",
+        "parameters": [
+          {
+            "name": "role_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role Id"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/simulate": {
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Simulate permission change impact",
+        "description": "权限变更影响模拟（只读，不写绑定）。",
+        "operationId": "authz_simulate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/simulate-role": {
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Simulate role capability change impact",
+        "description": "角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。",
+        "operationId": "authz_simulate_role",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRoleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/simulate-key": {
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Simulate API key capability change impact",
+        "operationId": "authz_simulate_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateKeyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/my-roles": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get current user roles",
+        "description": "当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。",
+        "operationId": "authz_my_roles",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/my-bindings": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get current user bindings",
+        "description": "当前用户自己的有效绑定；登录即可读，不要求组织管理能力。",
+        "operationId": "authz_my_bindings",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/bindings": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List authz bindings",
+        "operationId": "authz_bindings",
+        "parameters": [
+          {
+            "name": "scope_ref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Scope Ref"
+            }
+          },
+          {
+            "name": "subject_ref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Subject Ref"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "scope_prefix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Scope Prefix"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Grant or revoke authz binding",
+        "operationId": "authz_bindings_create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindingOp"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/org-default": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get organization default permission mode",
+        "operationId": "authz_org_default_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Set organization default permission mode",
+        "operationId": "authz_org_default_put",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgDefault"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/effective": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Explain effective permission",
+        "operationId": "authz_effective",
+        "parameters": [
+          {
+            "name": "subject",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Subject"
+            }
+          },
+          {
+            "name": "capability",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Capability"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Actor"
+            }
+          },
+          {
+            "name": "credential_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "jwt",
+              "title": "Credential Kind"
+            }
+          },
+          {
+            "name": "tier",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "write",
+              "title": "Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/authz/decisions": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List authz decisions",
+        "operationId": "authz_decisions",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Reason"
+            }
+          },
+          {
+            "name": "subject_ref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Subject Ref"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/git-repo/{owner}/{repo}": {
@@ -24532,7 +25904,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/admin/machine-health": {
@@ -24564,7 +25936,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/admin/machine-health/{runtime_id}/recalc": {
@@ -24711,7 +26083,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/runtime/runtimes/{runtime_id}/tags": {
@@ -30870,6 +32242,69 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/transfer-owner": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Transfer organization ownership",
+        "description": "唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。",
+        "operationId": "orgs_transfer_owner",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferOwnerBody"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -37434,6 +38869,13 @@
             "type": "string",
             "title": "Role",
             "default": "member"
+          },
+          "additional_roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Additional Roles"
           }
         },
         "type": "object",
@@ -37945,6 +39387,69 @@
         "type": "object",
         "title": "BindReposBatchBody"
       },
+      "BindingOp": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "title": "Op"
+          },
+          "subject": {
+            "type": "string",
+            "title": "Subject"
+          },
+          "bundle": {
+            "type": "string",
+            "title": "Bundle"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "exclusions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclusions"
+          },
+          "valid_until": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid Until"
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
+          },
+          "granted_by": {
+            "type": "string",
+            "title": "Granted By",
+            "default": "system"
+          }
+        },
+        "type": "object",
+        "required": [
+          "op",
+          "subject",
+          "bundle",
+          "scope"
+        ],
+        "title": "BindingOp"
+      },
       "Body_feedback_upload": {
         "properties": {
           "file": {
@@ -38360,6 +39865,50 @@
         },
         "type": "object",
         "title": "BroadcastBody"
+      },
+      "BundleUpsert": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
+          },
+          "selector": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selector"
+          },
+          "capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capabilities"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "BundleUpsert"
       },
       "CancelBody": {
         "properties": {
@@ -38990,6 +40539,11 @@
           "name": {
             "type": "string",
             "title": "Name",
+            "default": ""
+          },
+          "valid_until": {
+            "type": "string",
+            "title": "Valid Until",
             "default": ""
           }
         },
@@ -41455,6 +43009,32 @@
           }
         ]
       },
+      "KeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "KeyGrant"
+      },
       "KnowledgeEntryBody": {
         "properties": {
           "repo": {
@@ -42072,6 +43652,24 @@
         ],
         "title": "OAuthRegisterBody",
         "description": "OAuth 未绑定用户注册新 Grape 账号。"
+      },
+      "OrgDefault": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "mode"
+        ],
+        "title": "OrgDefault"
       },
       "PRCreateBody": {
         "properties": {
@@ -43795,6 +45393,92 @@
         ],
         "title": "SettingsIn"
       },
+      "SimulateBody": {
+        "properties": {
+          "subject": {
+            "type": "string",
+            "title": "Subject"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "add_bundles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Add Bundles",
+            "default": []
+          },
+          "remove_bundles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Remove Bundles",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "subject",
+          "scope"
+        ],
+        "title": "SimulateBody"
+      },
+      "SimulateKeyBody": {
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "title": "Key Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "key_id",
+          "scope"
+        ],
+        "title": "SimulateKeyBody"
+      },
+      "SimulateRoleBody": {
+        "properties": {
+          "role_code": {
+            "type": "string",
+            "title": "Role Code"
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "role_code"
+        ],
+        "title": "SimulateRoleBody"
+      },
       "SkillContentRequest": {
         "properties": {
           "content": {
@@ -43917,6 +45601,29 @@
         "type": "object",
         "title": "SreMergeExemptBody",
         "description": "合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"
+      },
+      "SubjectUpsert": {
+        "properties": {
+          "external_ref": {
+            "type": "string",
+            "title": "External Ref"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": "service"
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "external_ref"
+        ],
+        "title": "SubjectUpsert"
       },
       "TaskAwaitingInputBody": {
         "properties": {
@@ -44175,6 +45882,19 @@
         ],
         "title": "TransferBindBody",
         "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
+      },
+      "TransferOwnerBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id"
+        ],
+        "title": "TransferOwnerBody"
       },
       "TransferRepoBody": {
         "properties": {
@@ -45774,6 +47494,26 @@
       "/api/a2a/cancel",
       "/api/a2a/supersede",
       "/api/auth/beta-apply/verified-identities",
+      "/api/authz/api-keys/{token_id}/grants",
+      "/api/authz/api-tokens",
+      "/api/authz/bindings",
+      "/api/authz/capabilities",
+      "/api/authz/decisions",
+      "/api/authz/effective",
+      "/api/authz/key-bindings",
+      "/api/authz/members",
+      "/api/authz/my-bindings",
+      "/api/authz/my-roles",
+      "/api/authz/org-default",
+      "/api/authz/repos",
+      "/api/authz/role-capabilities-batch",
+      "/api/authz/roles",
+      "/api/authz/roles/{role_id}",
+      "/api/authz/roles/{role_id}/capabilities",
+      "/api/authz/simulate",
+      "/api/authz/simulate-key",
+      "/api/authz/simulate-role",
+      "/api/authz/subjects/upsert",
       "/api/autopilot/executions",
       "/api/autopilot/executions/{exec_id}/dispatch",
       "/api/autopilot/executions/{exec_id}/findings",
@@ -45807,6 +47547,7 @@
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
       "/api/orgs/{org_id}/provision/upgrade",
+      "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
@@ -45817,6 +47558,7 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/repos/{owner}/{repo}/vcs-role",
       "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
@@ -46061,11 +47803,12 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 482,
+  "x-endpoint-count": 504,
   "x-groups": [
     "a2a",
     "agents",
     "auth",
+    "authz",
     "categories",
     "chat",
     "dashboard",
@@ -46102,6 +47845,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "c6b5cc192",
-  "x-generated-at": "2026-12-23T03:44:11.186231+00:00"
+  "x-source-commit": "e4b42f591",
+  "x-generated-at": "2026-12-23T06:01:38.726260+00:00"
 }

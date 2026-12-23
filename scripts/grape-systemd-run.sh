@@ -74,6 +74,11 @@ if [ -n "$_3db_env" ]; then
         echo "三库模式缺少本角色 DSN（role=$role，检查 $_3db_env 的 GRAPE_DSN_*）" >&2
         exit 5
     fi
+    if [ "$role" = "mgmt" ]; then
+        export GRAPE_AUTHZ_DSN="${GRAPE_AUTHZ_DSN:-$GRAPE_DSN_MGMT}"
+    else
+        unset GRAPE_AUTHZ_DSN
+    fi
     # 用 urlparse 拆 DSN：密码里含 @ : / 也不会拆错（deploy3db.sh 的 bash 切分在那种
     # 情况下会把 host 拆坏）。
     eval "$("$PY" - "$_dsn" <<'PYEOF'

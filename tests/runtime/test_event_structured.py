@@ -87,10 +87,10 @@ def _detail(seq):
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     from unittest.mock import patch
     uid = grape_account_db.create_grape_account("evstruct_user", email=None, password="pwd")
-    if not uid:
+    if not isinstance(uid, dict):
         uid = grape_account_db.get_grape_account_by_username("evstruct_user")
     token = create_access_token(uid["id"], uid["username"], get_token_version(uid["id"]))
-    with patch("src.api.deps.check_repo_access", return_value=None):
+    with patch("src.api.deps.guard_repo_read", return_value=None):
         return TestClient(app).get(
             f"/api/events/detail/{seq}",
             headers={"Authorization": "Bearer " + token})

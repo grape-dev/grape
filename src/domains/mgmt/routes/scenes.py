@@ -228,6 +228,30 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
         pass
     return ""
 
+def _is_api_key(user: dict) -> bool:
+    return str((user or {}).get("auth_type") or "") == "api_key"
+
+
+def _require_scene_repo_read(user: dict, repo_key: str) -> None:
+    if not repo_key:
+        return
+    from src.api.deps import guard_repo_read
+    guard_repo_read(user, "repo.scene.read", repo_key)
+
+
+def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo.scene.update") -> None:
+    if not repo_key:
+        return
+    if _is_api_key(user):
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, capability, owner, repo)
+        return
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, capability)
+
+
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     """场景 scene_id 在 repo_key 下是否存在有效 DB 行（Issue #568 二级解析触发判据）。"""
     if not scene_id:
@@ -487,6 +511,7 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
     """
     from src.domains.mgmt.pipeline_config import get_scenes, _count_scenes_from_db
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 None/int——规范化
     if not isinstance(page, int) or page < 1:
         page = None
@@ -543,6 +568,7 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
     from src.kernel.repo_key import to_repo_key
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 int/None——规范化
     if not isinstance(page, int) or page < 1:
         page = None
@@ -660,7 +686,7 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
     [rebase 并入 2026-11-12] 基线 #1735 端点（我方 c4 解算时误随重复块丢弃）。
     """
     from src.domains.mgmt.pipeline_config import set_scene_pinned, _query_scene_by_id
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
 
     repo_key = ""
     if repo:
@@ -676,7 +702,7 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
     if not repo_key:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "请指定仓库（--repo owner/repo）；置顶状态按仓库共享，不接受空仓库上下文"})
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.scene.update")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -2642,6 +2668,9 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
                     "message": "无法识别仓库所属平台：请通过 provider/repo_key 显式指定"})
     provider = _detected
 
+    from src.kernel.repo_key import to_repo_key as _to_rk
+    _require_scene_repo_read(user, _to_rk(f"{owner}/{repo}", provider=provider))
+
     # Issue #542：缓存命中直接返回（不穿透外部 API；响应附 cached 标记）
     _cache_key = _branches_cache_key(provider, owner, repo)
     if not refresh:
@@ -2731,6 +2760,9 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
             raise HTTPException(status_code=400, detail={"code": 400,
                     "message": "无法识别仓库所属平台：请通过 provider/repo_key 显式指定"})
     provider = _detected
+
+    from src.kernel.repo_key import to_repo_key as _to_rk
+    _require_scene_repo_write(user, _to_rk(f"{owner}/{repo}", provider=provider), "repo.scene.create")
 
     from src.domains.mgmt.user.db import get_repo_token_with_refresh
     from src.kernel.repo_key import to_repo_key
@@ -3506,6 +3538,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
     """
     from src.domains.mgmt.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
+    _require_scene_repo_read(user, repo_key)
     _issue_ctx = _resolve_issue_scene_context(repo, repo_key, user, issue_number)
     if scene_id in ("auto", "current", "issue") and _issue_ctx.get("effective_scene_id"):
         # auto/current/issue：直接取 Issue 生效场景（无需预先知道 scene_id）
@@ -4244,6 +4277,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库级场景需要先选择仓库"})
 
+    _require_scene_repo_write(user, repo_key, "repo.scene.create")
+
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
     _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
@@ -4442,8 +4477,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     # 复制目标仓库归属校验（对齐 pin / deploy-url / reveal 端点），
     # 防止 JWT 用户在无归属仓库通过 repo 参数创建场景（session_token/api_key
     # 作用域已限定，由 check_repo_access 内部放行）。
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.copy")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -4835,6 +4870,8 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
                 repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
         except Exception:
             pass
+
+    _require_scene_repo_write(user, repo_key, "repo.scene.delete")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -5300,6 +5337,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     from src.domains.runtime.public import node_agent_role
 
     repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     cfg = get_pipeline_config(body.scene_id, repo_key=repo_key)
     if not cfg:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{body.scene_id}' 不存在"})
@@ -5598,8 +5636,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     repo_key = _resolve_repo_key(repo_arg)
     # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权——节点技能绑定可改变
     # 后续执行的能力面，任意登录用户不得改他人仓库的场景副本。
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={
@@ -5708,8 +5746,8 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "需要选择仓库（repo=owner/name）"})
     repo_key = _resolve_repo_key(repo_arg)
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={
@@ -6009,8 +6047,8 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.reveal")
 
     name = (body.name or "").strip()
     if not name:
@@ -6307,15 +6345,20 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
 class SceneDeployUrlBody(BaseModel):
     deploy_url: str = ""
 
-def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict) -> str:
-    """场景级 deploy-url 端点公共前置：repo 解析 + 归属校验，返回 repo_key。"""
+def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict, write_capability: str = "") -> str:
+    """场景级 deploy-url 端点公共前置：repo 解析 + 归属校验，返回 repo_key。
+
+    ``write_capability`` 非空 = PUT 落库端点在读可见之外还要写权威（Issue #6981）。
+    """
     repo_key = ""
     if repo:
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_access, check_repo_write_access
     check_repo_access(user, repo_key)
+    if write_capability:
+        check_repo_write_access(user, repo_key, write_capability)
     return repo_key
 
 @router.get("/{scene_id}/deploy-url", operation_id="scenes_deploy_url_get", summary="Get scene deployment URL", description="Returns the scene-level access URL registered on the scene detail page.")
@@ -6344,7 +6387,7 @@ def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
     # 复用 #446 的 XSS 防护校验（与 src/domains/mgmt/routes/repos.py set_deploy_url 同一规则）
     from src.domains.mgmt.routes.repos import _validate_deploy_url
     deploy_url = _validate_deploy_url(body.deploy_url)
-    repo_key = _scene_deploy_url_guard(scene_id, repo, user)
+    repo_key = _scene_deploy_url_guard(scene_id, repo, user, "repo.scene.update")
     with db_lock:
         c = db.cursor()
         c.execute(

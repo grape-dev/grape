@@ -17,7 +17,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from src.api.deps import require_org_member_or_admin
+from src.api.deps import require_jwt_only
 from src.kernel.config import log
 
 router = APIRouter(tags=["devbox"])
@@ -205,7 +205,7 @@ class DevBoxAutoCredBody(BaseModel):
                         "plus its id/name/scope for display. No secrets returned. "
                         "The UI uses this to show the existing credential instead "
                         "of the generation form.")
-def devbox_credential_status(user: dict = Depends(require_org_member_or_admin)):
+def devbox_credential_status(user: dict = Depends(require_jwt_only)):
     _relay_base()  # 404 门控与 POST 同口径（admin 未配置 relay 时第四卡不可见，此端点防御性兜底）
     owner = user.get("username") or ""
     # [二期 12-05] 第四卡一键安装门：池里有健康安装机才渲染一键安装主按钮，
@@ -243,7 +243,7 @@ def devbox_credential_status(user: dict = Depends(require_org_member_or_admin)):
                         "dispatched/succeeded/failed/aborted) plus failure_reason and "
                         "a log_excerpt tail when terminal. Owner-scoped: only the record's own user "
                         "can read it; no secrets returned.")
-def devbox_credentials_install_status(user: dict = Depends(require_org_member_or_admin)):
+def devbox_credentials_install_status(user: dict = Depends(require_jwt_only)):
     _relay_base()
     owner = user.get("username") or ""
     from src.kernel.session_manager import db, db_lock
@@ -294,7 +294,7 @@ def devbox_credentials_install_status(user: dict = Depends(require_org_member_or
              "step after minting fails.")
 @audited
 def create_devbox_credential(body: DevBoxAutoCredBody,
-                             user: dict = Depends(require_org_member_or_admin)):
+                             user: dict = Depends(require_jwt_only)):
     _relay_base()  # 404 门控（admin 未配置）
     ak, sk = _get_ak_sk(user)
     owner = user.get("username") or ""

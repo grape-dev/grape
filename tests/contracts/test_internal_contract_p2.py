@@ -33,6 +33,7 @@ MGMT_READONLY_WHITELIST = {
     ("/internal/scenes/{repo_key}", "GET"),
     ("/internal/scenes/{scene_id}/engine-ids", "GET"),
     ("/internal/tokens/verify", "POST"),
+    ("/internal/authz/check", "POST"),
     ("/internal/skills/{skill_id}", "GET"),
     ("/internal/accounts/{account_id}", "GET"),
     ("/internal/knowledge/{knowledge_id}", "GET"),

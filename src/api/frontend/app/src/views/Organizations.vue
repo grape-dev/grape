@@ -50,6 +50,15 @@
               </div>
               <div class="org__meta">{{ detail.slug || '' }}</div>
             </div>
+            <AGButton
+              v-if="canPermissionSettings"
+              class="org__permbtn"
+              variant="plain"
+              size="sm"
+              @click="openPermissionSettings"
+            >
+              {{ t('detail.permission_settings') }}
+            </AGButton>
           </div>
           <div class="org__desc-block">
             <div class="org__desc-label">{{ t('detail.description_label') }}</div>
@@ -83,7 +92,7 @@
           <strong>{{ t('detail.provision_failed_title') }}</strong>
           <p>{{ detail.provision_error ? _provisionErrText(detail.provision_error) : t('detail.provision_failed_fallback') }}</p>
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             size="sm"
             :disabled="retryingProvision"
             @click="retryProvision"
@@ -336,9 +345,9 @@
           <div class="org__mhead">
             <h3>{{ t('detail.members_title') }} ({{ members.length }})</h3>
             <AGButton
-              v-if="(detail.role === 'owner' || detail.role === 'admin') && !detail.is_personal"
+              v-if="canManageMembers && !detail.is_personal"
               size="sm"
-              @click="showAddMember = true"
+              @click="openAddMember"
             >
               {{ t('detail.add_member') }}
             </AGButton>
@@ -349,9 +358,25 @@
               <div class="org__mname">{{ m.nickname || m.username || '' }}</div>
               <div class="org__meta">{{ m.username || '' }}</div>
             </div>
-            <span :class="['org__role', `role-${m.role}`]">{{ m.role || '' }}</span>
+            <span :class="['org__role', `role-${m.role}`]">{{ roleName(m.role) }}</span>
             <AGButton
-              v-if="detail.role === 'owner' && m.role !== 'owner'"
+              v-if="canPermissionSettings && !detail.is_personal"
+              variant="plain"
+              size="sm"
+              @click="openMemberPermissions(m.user_id)"
+            >
+              {{ t('detail.member_permissions') }}
+            </AGButton>
+            <AGButton
+              v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"
+              variant="plain"
+              size="sm"
+              @click="transferOrgOwner(m)"
+            >
+              {{ t('detail.transfer_owner') }}
+            </AGButton>
+            <AGButton
+              v-if="canRemoveMember && m.role !== 'owner'"
               variant="danger"
               size="sm"
               @click="removeMember(m)"
@@ -363,14 +388,14 @@
 
         <AGCard class="org__dcard org__dactions">
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             variant="plain"
             @click="openEdit"
           >
             {{ t('detail.edit_org') || '编辑组织' }}
           </AGButton>
           <AGButton
-            v-if="!detail.is_personal && detail.role === 'owner'"
+            v-if="!detail.is_personal && canDeleteOrg"
             variant="danger"
             @click="deleteOrg"
           >
@@ -624,6 +649,15 @@
           <label>{{ t('add_member.role_label') }}</label>
           <AGSelect v-model="addMemberForm.role" :options="roleOpts" />
         </div>
+        <div v-if="canGrantRoles && customRoles.length" class="org__field">
+          <label>{{ t('add_member.additional_label') }}</label>
+          <div class="org__custom-roles">
+            <label v-for="r in customRoles" :key="r.code" class="org__custom-role">
+              <input v-model="addMemberForm.additional_roles" type="checkbox" :value="r.code" />
+              <span>{{ r.name_zh || r.name_en || r.code }}</span>
+            </label>
+          </div>
+        </div>
       </div>
       <template #footer>
         <AGButton size="sm" variant="plain" @click="showAddMember = false">{{
@@ -635,7 +669,17 @@
       </template>
     </AGModal>
 
-    <!-- 编辑组织弹窗 -->
+    <!-- 添加成员后的权限引导 -->
+    <AGModal :open="memberSetup.open" :title="t('detail.member_setup.title')" @close="memberSetup.open = false">
+      <p class="tx t2">
+        {{ t('detail.member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
+        <template v-if="memberSetup.role === 'member'">{{ t('detail.member_setup.hint') }}</template>
+      </p>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="memberSetup.open = false">{{ t('detail.member_setup.later') }}</AGButton>
+        <AGButton size="sm" @click="configureNewMemberPermissions">{{ t('detail.member_setup.configure') }}</AGButton>
+      </template>
+    </AGModal>
     <AGModal :open="showEdit" :title="t('detail.edit_org') || '编辑组织'" @close="showEdit = false">
       <div class="org__form">
         <AGInput v-model="editForm.name" :label="t('create.name_label') || '名称'" />
@@ -952,6 +996,14 @@
 
 <script setup>
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  VISIBLE,
+  HIDDEN,
+  projectionKey,
+  projectEffective,
+  fetchEffective,
+  subjectRef,
+} from '@/lib/authzProjection.js'
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
@@ -989,6 +1041,90 @@ const error = ref('')
 const detailId = ref(props.initialDetailId ? String(props.initialDetailId) : null)
 const createOnly = computed(() => !!props.initialCreate && !detailId.value)
 const detail = ref(null)
+// 组织操作的能力码：服务端 PEP 是唯一授权点，这里只决定按钮显隐；
+// effective 未返回/失败一律按隐藏处理，切组织按 subject+capability+scope 重取。
+const ORG_ACCESS_CAPABILITIES = [
+  'org.member.grant',
+  'org.member.remove',
+  'org.role.grant',
+  'org.settings.write',
+  'org.settings.delete',
+  'org.repo.create',
+]
+const orgAccess = ref({})
+const orgAccessCache = new Map()
+let orgAccessGeneration = 0
+const canManageMembers = computed(() => orgAccess.value['org.member.grant'] === VISIBLE)
+const canGrantRoles = computed(() => orgAccess.value['org.role.grant'] === VISIBLE)
+const canPermissionSettings = computed(() => canGrantRoles.value || canManageMembers.value)
+const customRoles = ref([])
+function openPermissionSettings() {
+  if (!detailId.value) return
+  try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
+function openMemberPermissions(userId) {
+  if (!userId) return
+  try {
+    G.window.localStorage.setItem('current_org_id', String(detailId.value || ''))
+    G.window.localStorage.setItem('permission_preselect_member', String(userId))
+  } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
+function configureNewMemberPermissions() {
+  const userId = memberSetup.userId
+  memberSetup.open = false
+  openMemberPermissions(userId)
+}
+const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
+const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
+const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
+const canManageRepos = computed(
+  () =>
+    !!detail.value &&
+    !detail.value.is_personal &&
+    orgAccess.value['org.repo.create'] === VISIBLE,
+)
+function currentUserId() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+  } catch (e) {
+    return ''
+  }
+}
+async function orgCan(capability, orgId) {
+  const uid = currentUserId()
+  if (!uid || !orgId) return false
+  const subject = subjectRef(uid)
+  const scope = 'org:' + orgId
+  const key = projectionKey(subject, capability, scope)
+  if (orgAccessCache.has(key)) return orgAccessCache.get(key) === VISIBLE
+  const decision = await fetchEffective((url) => G.API.get(url), {
+    subject,
+    capability,
+    scope,
+  })
+  const state = projectEffective(decision)
+  // 失败结果不缓存：下一次进入同一组织重新判定，避免一次抖动永久隐藏。
+  if (!decision.error) orgAccessCache.set(key, state)
+  return state === VISIBLE
+}
+async function loadOrgAccess(orgId) {
+  const generation = ++orgAccessGeneration
+  orgAccess.value = {}
+  const states = {}
+  await Promise.all(
+    ORG_ACCESS_CAPABILITIES.map(async (capability) => {
+      states[capability] = (await orgCan(capability, orgId)) ? VISIBLE : HIDDEN
+    }),
+  )
+  if (generation !== orgAccessGeneration) return
+  orgAccess.value = states
+}
 const members = ref([])
 const repos = ref([])
 const repoMap = ref([])
@@ -1010,7 +1146,7 @@ const canUseOrgHub = computed(() => {
 const canUpgradeOrg = computed(
   () =>
     !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
+    canEditOrg.value
 )
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
@@ -1071,6 +1207,7 @@ const detailLoading = ref(false)
 const detailError = ref('')
 const showCreate = ref(false)
 const showAddMember = ref(false)
+const memberSetup = reactive({ open: false, username: '', userId: '', role: 'member' })
 const showEdit = ref(false)
 const creating = ref(false)
 const addingMember = ref(false)
@@ -1079,6 +1216,17 @@ const roleOpts = [
   { value: 'member', label: t('add_member.role_member') },
   { value: 'admin', label: t('add_member.role_admin') },
 ]
+// 成员表 role 与权限 bundle 一一对应，列表展示权限侧编码
+const ROLE_BUNDLE = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+function bundleRole(role) {
+  return ROLE_BUNDLE[role] || role || ''
+}
+function roleName(role) {
+  if (role === 'owner') return t('detail.role_owner')
+  if (role === 'admin') return t('detail.role_admin')
+  if (role === 'member') return t('detail.role_member')
+  return role || ''
+}
 const createForm = reactive({
   name: '',
   slug: '',
@@ -1093,7 +1241,7 @@ const namespaceProviders = ref([])
 const namespacesLoading = ref(false)
 const repoNameTouched = ref(false)
 const repoPathTouched = ref(false)
-const addMemberForm = reactive({ username: '', role: 'member' })
+const addMemberForm = reactive({ username: '', role: 'member', additional_roles: [] })
 const editForm = reactive({
   name: '',
   description: '',
@@ -1139,10 +1287,6 @@ function repoPageUrl(repo) {
 const orgRepo = computed(() => repos.value.find((r) => !!r.is_org_repo) || null)
 const linkedRepos = computed(() => repos.value.filter((r) => !r.is_org_repo))
 const repoMapRows = computed(() => repoMap.value || [])
-const canManageRepos = computed(
-  () => !!detail.value && !detail.value.is_personal &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
-)
 const filteredBindRepos = computed(() => {
   const q = String(bindRepoSearch.value || '').trim().toLowerCase()
   return (bindRepoOptions.value || []).filter((r) => {
@@ -1706,6 +1850,7 @@ function loadDetail(id) {
     G.API.get('/orgs/' + id + '/repo-map').catch(function () {
       return { repos: [], summary: { total: 0, ready: 0, coverage: 0 } }
     }),
+    loadOrgAccess(String(id)),
   ])
     .then(function (results) {
       detail.value = results[0]
@@ -2075,14 +2220,20 @@ function openTransfer(repo) {
   transferring.value = false
   G.API.get('/orgs')
     .then(function (list) {
-      transferOrgs.value = (list || []).filter(function (o) {
-        return (
-          o &&
-          !o.is_personal &&
-          String(o.id) !== String(detailId.value) &&
-          (o.role === 'owner' || o.role === 'admin')
-        )
+      // 目标组织能否接收转移由能力码决定，不再按角色名过滤；判定失败按无权限隐藏。
+      var candidates = (list || []).filter(function (o) {
+        return o && !o.is_personal && String(o.id) !== String(detailId.value)
       })
+      return Promise.all(
+        candidates.map(function (o) {
+          return orgCan('org.repo.create', String(o.id)).then(function (ok) {
+            return ok ? o : null
+          })
+        }),
+      )
+    })
+    .then(function (rows) {
+      transferOrgs.value = (rows || []).filter(Boolean)
       if (!transferOrgs.value.length) {
         G.app.showToast(ct('organizations.workbench.repos.no_transfer_target'))
         return
@@ -2365,6 +2516,23 @@ function pickUser(u) {
   suggestions.value = []
 }
 
+function openAddMember() {
+  showAddMember.value = true
+  addMemberForm.username = ''
+  addMemberForm.role = 'member'
+  addMemberForm.additional_roles = []
+  customRoles.value = []
+  if (!canGrantRoles.value || !detailId.value) return
+  G.API.get('/authz/roles?org_id=' + encodeURIComponent(detailId.value))
+    .then(function (d) {
+      customRoles.value = (d.items || []).filter(function (r) {
+        return !r.is_system && String(r.org_id || '') === String(detailId.value)
+          && r.role_domain === 'org'
+      })
+    })
+    .catch(function () { customRoles.value = [] })
+}
+
 function addMember() {
   const username = addMemberForm.username.trim()
   if (!username) return G.app.showToast(t('add_member.username_required'))
@@ -2372,10 +2540,15 @@ function addMember() {
   G.API.post('/orgs/' + detailId.value + '/members', {
     username,
     role: addMemberForm.role,
+    additional_roles: addMemberForm.additional_roles || [],
   })
-    .then(function () {
+    .then(function (d) {
       showAddMember.value = false
       addingMember.value = false
+      memberSetup.username = username
+      memberSetup.userId = (d && d.user_id) || ''
+      memberSetup.role = (d && d.role) || addMemberForm.role
+      memberSetup.open = !!memberSetup.userId
       G.app.showToast(t('add_member.success'))
       loadDetail(detailId.value)
     })
@@ -2385,6 +2558,26 @@ function addMember() {
     })
 }
 
+function transferOrgOwner(m) {
+  G._grapeConfirm(
+    {
+      title: t('detail.transfer_owner'),
+      message: t('detail.transfer_owner_confirm', { name: m.username || m.user_id }),
+      confirmText: t('detail.transfer_owner'),
+      onConfirm: function () {
+        G.API.post('/orgs/' + detailId.value + '/transfer-owner', { user_id: m.user_id })
+          .then(function () {
+            G.app.showToast(t('detail.transfer_owner_success'))
+            loadDetail(detailId.value)
+          })
+          .catch(function (e) {
+            G.app.showToast((e && (e.error_code || e.message)) || t('detail.transfer_owner_failed'))
+          })
+      },
+    },
+    null
+  )
+}
 function removeMember(m) {
   G._grapeConfirm(
     {
@@ -2612,6 +2805,9 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
   margin-bottom: var(--s-3);
 }
+.org__permbtn {
+  margin-left: auto;
+}
 .org__dicon {
   width: 48px;
   height: 48px;
@@ -2705,6 +2901,23 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text-2);
   font-weight: 600;
 }
+.org__custom-roles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+.org__custom-role {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: 13px;
+  color: var(--c-text);
+  font-weight: 400;
+}
+.org__custom-role input {
+  width: auto;
+  padding: 0;
+}
 .org__field input,
 .org__field textarea {
   width: 100%;
@@ -2720,6 +2933,21 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__field input:focus,
 .org__field textarea:focus {
   border-color: var(--c-accent);
+}
+.org__field .org__custom-role {
+  justify-content: flex-start;
+  width: 100%;
+}
+.org__field .org__custom-role input {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
+.org__field .org__custom-role span {
+  flex: 0 1 auto;
+  text-align: left;
 }
 .org__suggest-wrap {
   position: relative;

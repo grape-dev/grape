@@ -1,11 +1,12 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 477,
-  "min_endpoint_count": 429,
+  "endpoint_count": 501,
+  "min_endpoint_count": 450,
   "groups": [
     "a2a",
     "agents",
     "auth",
+    "authz",
     "categories",
     "chat",
     "dashboard",
@@ -42,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7346 add POST /api/chat/tasks/{task_id}/cancel (chat_task_cancel) stop generation endpoint",
-  "source_commit": "25281a6dcf"
+  "change_reason": "A14: API Key 管理端点恢复 JWT+API Key（require_no_session_token），契约 x-token-scope 由 dual 修正为 user_only",
+  "source_commit": "83bf9fe944"
 }

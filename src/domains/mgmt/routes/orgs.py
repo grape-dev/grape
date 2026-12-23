@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field  # Field：#2423 M2b 移植
 from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
 from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
-    get_org_members, add_org_member, update_member_role, remove_org_member,
+    get_org_members, add_org_member, update_member_role, transfer_owner_atomic, remove_org_member,
     claim_org_provision_retry, get_member_role, is_org_member,
     update_org_provision_fields,
 )
@@ -67,10 +67,15 @@ class AddMemberBody(BaseModel):
     username: str = ""
     user_id: str = ""
     role: str = "member"
+    additional_roles: list[str] = Field(default_factory=list)
 
 
 class UpdateMemberBody(BaseModel):
     role: str
+
+
+class TransferOwnerBody(BaseModel):
+    user_id: str
 
 
 class ManualBindRepoBody(BaseModel):
@@ -586,7 +591,10 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
     from src.domains.mgmt.org_provision import delete_org_with_cleanup
 
     try:
-        cleanup = delete_org_with_cleanup(org_id, delete_remote_repo=True)
+        cleanup = delete_org_with_cleanup(
+            org_id, delete_remote_repo=True,
+            operator_id=str(user.get("id") or "system"),
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -630,6 +638,58 @@ def list_members(org_id: str, user: dict = Depends(require_no_session_token)):
     ]
 
 
+_MAIN_MEMBER_ROLES = {"member", "admin"}
+
+
+def _validate_main_member_role(role: str) -> str:
+    value = str(role or "member").strip()
+    if value == "owner":
+        raise _error(400, "OWNER_TRANSFER_REQUIRED", "Owner can only be transferred, not assigned on invite")
+    if value not in _MAIN_MEMBER_ROLES:
+        raise _error(400, "MEMBER_ROLE_INVALID", f"Unsupported member role: {value}")
+    return value
+
+
+def _custom_org_roles(org_id: str) -> dict[str, dict]:
+    """本组织自定义角色（不含系统包/其他组织包）。"""
+    from src.domains.authz import facade
+
+    roles = facade.list_roles(org_id) or []
+    return {
+        str(r.get("code") or ""): r
+        for r in roles
+        if not r.get("is_system") and str(r.get("org_id") or "") == str(org_id) and r.get("code")
+    }
+
+
+def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted_by: str) -> list[str]:
+    """把邀请时勾选的自定义角色授到 org scope；失败即回滚成员写入。"""
+    if not codes:
+        return []
+    from src.domains.authz import facade
+
+    available = _custom_org_roles(org_id)
+    unknown = [c for c in codes if c not in available]
+    if unknown:
+        raise _error(400, "ROLE_NOT_FOUND", f"Custom role not found in this organization: {', '.join(unknown)}")
+    ref = f"grape:{user_id}"
+    granted: list[str] = []
+    try:
+        facade.upsert_subject(ref)
+        for code in codes:
+            facade.grant(subject=ref, bundle=code, scope=f"org:{org_id}",
+                         org_id=org_id, granted_by=granted_by)
+            granted.append(code)
+    except Exception:
+        for code in granted:
+            try:
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
+            except Exception:  # noqa: BLE001 - 回滚尽力而为
+                pass
+        raise
+    return granted
+
+
 @router.post("/{org_id}/members", operation_id="orgs_members_add", summary="Add organization member")
 @audited
 def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no_session_token)):
@@ -655,10 +715,34 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     if not get_grape_account_by_id(target_uid):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "User not found"})
-    ok = add_org_member(org_id, target_uid, body.role, invited_by=user["id"])
+    role = _validate_main_member_role(body.role)
+    additional = sorted({str(c).strip() for c in body.additional_roles if str(c).strip()})
+    ok = add_org_member(org_id, target_uid, role, invited_by=user["id"])
     if not ok:
         raise HTTPException(status_code=409, detail={"code": 409, "message": "User is already a member"})
-    return {"ok": True}
+    try:
+        granted = _grant_additional_roles(org_id, target_uid, additional, str(user["id"]))
+    except HTTPException:
+        remove_org_member(org_id, target_uid)
+        raise
+    except Exception as exc:  # noqa: BLE001 - auth 写入失败必须回滚成员，不能留半条数据
+        remove_org_member(org_id, target_uid)
+        raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target_uid), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "add", "role": role, "additional_roles": granted})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member add audit failed: {exc}")
+    return {
+        "ok": True,
+        "user_id": target_uid,
+        "subject_ref": f"grape:{target_uid}",
+        "role": role,
+        "additional_roles": granted,
+        "permission_status": "role_only" if role == "member" and not granted else "granted",
+    }
 
 
 @router.patch("/{org_id}/members/{user_id}", operation_id="orgs_members_update", summary="Update member role")
@@ -670,9 +754,67 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can change member roles"})
-    ok = update_member_role(org_id, user_id, body.role)
+    new_role = _validate_main_member_role(body.role)
+    ok = update_member_role(org_id, user_id, new_role)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "update", "role": new_role})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member update audit failed: {exc}")
+    return {"ok": True}
+
+
+@router.post("/{org_id}/transfer-owner", operation_id="orgs_transfer_owner", summary="Transfer organization ownership")
+def transfer_owner(org_id: str, body: TransferOwnerBody,
+                   user: dict = Depends(require_no_session_token)):
+    """唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。"""
+
+    current = get_member_role(user["id"], org_id)
+    if current != "owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    target = str(body.user_id or "").strip()
+    if not target or target == str(user["id"]):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "OWNER_TARGET_INVALID",
+            "message": "Target must be another active organization member",
+        })
+    target_role = get_member_role(target, org_id)
+    if not target_role:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if target_role == "owner":
+        return {"ok": True, "noop": True}
+
+    outcome = transfer_owner_atomic(org_id, str(user["id"]), target)
+    if outcome == "not_owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    if outcome == "target_not_member":
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if outcome == "target_is_owner":
+        return {"ok": True, "noop": True}
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "transfer_owner", "from": str(user.get("id") or ""),
+                          "target": target})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org transfer owner audit failed: {exc}")
     return {"ok": True}
 
 
@@ -685,6 +827,13 @@ def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_ses
     ok = remove_org_member(org_id, user_id)
     if not ok:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Member not found or owner cannot be removed"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "remove"})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member remove audit failed: {exc}")
     return {"ok": True}
 
 
@@ -697,6 +846,14 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     if role == "owner":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Owner cannot leave the organization; transfer ownership first"})
     ok = remove_org_member(org_id, user["id"])
+    if ok:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("org_member_role_changed", user_id=str(user["id"]), operator_id=str(user["id"]),
+                      detail={"org_id": org_id, "action": "leave"})
+        except Exception as exc:  # noqa: BLE001
+            from src.kernel.config import log as _audit_log
+            _audit_log.warning(f"org leave audit failed: {exc}")
     return {"ok": ok}
 
 

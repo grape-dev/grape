@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, create_model, field_validator, model_validator
 from src.kernel.policy_metrics import POLICY_METRIC_KEYS
-from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+from src.api.deps import (require_jwt_only, require_no_session_token, require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
                            require_runtime_read, get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
@@ -2198,7 +2198,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
-def event_bus_debug(user: dict = Depends(require_no_session_token)):
+def event_bus_debug(user: dict = Depends(require_jwt_only)):
     """Debug endpoint: show event bus history and listeners."""
     from src.api.event_bus import get_event_bus
     bus = get_event_bus()
@@ -2211,7 +2211,7 @@ def event_bus_debug(user: dict = Depends(require_no_session_token)):
 
 
 @router.get("/admin/machine-health", operation_id="runtime_machine_health", summary="Machine health overview", description="Machine health overview for all engines: {runtime_id, name, health_score, total_tasks, failed_tasks, consecutive_failures, failure_rate, health_abnormal, health_reason, last_failure_at, ...}. Issue #498: health_abnormal/health_reason expose the unified abnormality verdict (heartbeat_lost > consecutive_failures > low_score) with small-sample exemption and failure decay self-heal.")
-def machine_health_overview(user: dict = Depends(require_no_session_token)):
+def machine_health_overview(user: dict = Depends(require_jwt_only)):
     """获取所有引擎的机器健康度概览（供前端/运维查看）。
 
     返回 [{runtime_id, name, health_score, total_tasks, failed_tasks,
@@ -2421,7 +2421,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_
 
 @router.post("/admin/batch-recover", operation_id="runtime_batch_recover", summary="Batch recover stale tasks")
 @audited
-def batch_recover_stale_tasks_api(user: dict = Depends(require_no_session_token)):
+def batch_recover_stale_tasks_api(user: dict = Depends(require_jwt_only)):
     """Manually trigger batch stale task recovery (Phase 5)."""
     from src.domains.runtime.engine.service import batch_recover_stale_tasks
     result = batch_recover_stale_tasks()
@@ -6649,7 +6649,7 @@ def runtime_sandbox_lifecycle_events(
 @audited
 def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_session_token)):
     """[沙箱迁移] 强杀云沙箱。BOLA 校验后调 provider.kill_sandbox。"""
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
     # [provider 列语义修复 2026-10-30] grape_t_cloud_sandboxes.provider 列存引擎名第三段
     # (=凭据名规整化, 实测 'cubesandbox-s1')——非 registry 的 platform 键。
     # 统一经 provider_id JOIN spc.platform 取键(与模板检查链路同款修法);
@@ -6672,7 +6672,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
             log.warning(f"kill cloud sandbox: platform lookup failed ({_e})")
     provider_name, state, sandbox_repo_key = _platform_key or row[0], row[1], row[2] or ""
     if sandbox_repo_key:
-        check_repo_access(user, sandbox_repo_key)
+        check_repo_write_access(user, sandbox_repo_key, "repo.task.cancel")
     # kill 是「确保已停止」语义，按台账状态区分平台箱是否确定已销毁：
     # - killed/lost：沙箱确定死亡（ABNORMAL_TERMINAL），台账已终结，再调平台只会把
     #   终态改写掉 → 幂等回 200 already_killed。
