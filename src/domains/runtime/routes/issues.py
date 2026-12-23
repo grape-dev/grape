@@ -1222,9 +1222,41 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
 
 def _pr_summary_order_sql(mode: str, sort_order: str) -> str:
     _dir = "DESC" if sort_order == "desc" else "ASC"
-    if mode == "default":
-        return f"CASE card_status WHEN 'processing' THEN 1 ELSE 4 END ASC, latest_created_at {_dir}"
+    if mode != "time":
+        return f"{_status_order_sql('card_status')} ASC, latest_created_at {_dir}"
     return f"latest_created_at {_dir}"
+
+
+_PR_SUMMARY_LIST_FLIGHTS: dict = {}
+
+
+def _pr_summary_single_flight(key, fn, copy_result: bool = False):
+    with _PR_SUB_CACHE_LOCK:
+        flight = _PR_SUMMARY_LIST_FLIGHTS.get(key)
+        if flight is None:
+            flight = {"event": _th_cache.Event(), "result": None, "error": None}
+            _PR_SUMMARY_LIST_FLIGHTS[key] = flight
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        flight["event"].wait(timeout=30.0)
+        if flight.get("error") is not None:
+            raise flight["error"]
+        if flight.get("result") is None:
+            raise RuntimeError("PR summary list query single-flight timed out")
+        return _copy_cache.deepcopy(flight["result"]) if copy_result else flight["result"]
+    try:
+        res = fn()
+        flight["result"] = res
+        return _copy_cache.deepcopy(res) if copy_result else res
+    except Exception as exc:
+        flight["error"] = exc
+        raise
+    finally:
+        with _PR_SUB_CACHE_LOCK:
+            _PR_SUMMARY_LIST_FLIGHTS.pop(key, None)
+        flight["event"].set()
 
 
 def _pr_summary_flush_and_query(repo_keys: list[str], fn):
@@ -1234,51 +1266,53 @@ def _pr_summary_flush_and_query(repo_keys: list[str], fn):
         c = _rt_db.cursor()
         changed = _sum.flush_pr_subscription_summary(c, repo_keys, 0)
         if changed:
-            try:
-                _rt_db.commit()
-            except Exception:
-                pass
+            _rt_db.commit()
         return fn(c, _sum)
 
 
 def _load_pr_summary_light_window(repo_keys: list[str], q: str, statuses_set: set,
                                   limit: int | None, offset: int, mode: str,
                                   sort_order: str) -> tuple[int, list[tuple]]:
-    def _go(c, _sum):
-        total = _sum.count_light_rows(c, repo_keys, 0, statuses_set or None, q)
-        rows = _sum.fetch_light_rows(
-            c, repo_keys, 0, statuses_set or None, q,
-            limit, offset, _pr_summary_order_sql(mode, sort_order))
-        _observe_pr_summary_rows(len(rows))
-        return total, rows
-    try:
-        return _pr_summary_flush_and_query(repo_keys, _go)
-    except Exception:
-        log.warning("issues: PR summary light window failed, falling back", exc_info=True)
-        return 0, []
+    _key = ("light", _PR_SUB_EPOCH, tuple(sorted(set(str(k) for k in repo_keys if k))),
+            str(q or ""), tuple(sorted(statuses_set or ())), limit, int(offset),
+            str(mode), str(sort_order))
+
+    def _go():
+        def _query(c, _sum):
+            total = _sum.count_light_rows(c, repo_keys, 0, statuses_set or None, q)
+            rows = _sum.fetch_light_rows(
+                c, repo_keys, 0, statuses_set or None, q,
+                limit, offset, _pr_summary_order_sql(mode, sort_order))
+            _observe_pr_summary_rows(len(rows))
+            return total, rows
+        return _pr_summary_flush_and_query(repo_keys, _query)
+    return _pr_summary_single_flight(_key, _go)
 
 
 def _hydrate_pr_cards_by_numbers(repo_keys: list[str], pr_numbers: list[int],
                                  scene_filter: str = "", event_seq: int = 0) -> dict[int, dict]:
     if not pr_numbers:
         return {}
-    def _go(c, _sum):
-        rows = _sum.fetch_rows_by_pr_numbers(c, repo_keys, pr_numbers)
-        _observe_pr_summary_rows(len(rows))
-        return rows
-    try:
-        rows = _pr_summary_flush_and_query(repo_keys, _go)
-    except Exception:
-        log.warning("issues: PR summary hydrate failed", exc_info=True)
+    _prs = sorted({int(n) for n in pr_numbers if int(n or 0) > 0})
+    if not _prs:
         return {}
-    cards, _degraded = _build_pr_cards_from_summary(rows, repo_keys, scene_filter, event_seq)
-    out: dict[int, dict] = {}
-    for card in cards:
-        try:
+    _key = ("hydrate", _PR_SUB_EPOCH,
+            tuple(sorted(set(str(k) for k in repo_keys if k))),
+            tuple(_prs), str(scene_filter or ""), int(event_seq or 0))
+
+    def _go():
+        def _query(c, _sum):
+            rows = _sum.fetch_rows_by_pr_numbers(c, repo_keys, _prs)
+            _observe_pr_summary_rows(len(rows))
+            return rows
+        rows = _pr_summary_flush_and_query(repo_keys, _query)
+        cards, _degraded = _build_pr_cards_from_summary(
+            rows, repo_keys, scene_filter, event_seq)
+        out: dict[int, dict] = {}
+        for card in cards:
             out[int(card.get("number") or 0)] = card
-        except Exception:
-            continue
-    return out
+        return out
+    return _pr_summary_single_flight(_key, _go, copy_result=True)
 
 
 def _query_pr_subscription_events_via_summary(repo_keys: list[str], scene_filter: str = "",
@@ -1325,10 +1359,7 @@ def _query_pr_subscription_events_via_summary(repo_keys: list[str], scene_filter
             c = _rt_db.cursor()
             changed = _sum.flush_pr_subscription_summary(c, repo_keys, int(pr_number or 0))
             if changed:
-                try:
-                    _rt_db.commit()
-                except Exception:
-                    pass
+                _rt_db.commit()
             rows = _sum.fetch_full_rows(c, repo_keys, int(pr_number or 0))
             _observe_pr_summary_rows(len(rows))
         items, _degraded = _build_pr_cards_from_summary(rows, repo_keys, scene_filter, event_seq)
@@ -1432,6 +1463,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                     f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id LIKE ? ORDER BY seq DESC",
                     (*repo_keys, "#pr_%"))
             rows = c.fetchall()
+            _observe_pr_summary_rows(len(rows))
             # Issue #1938：补偿归因（PR 订阅卡片同口径标注「系统补偿，原始回报丢失」）
             from src.domains.runtime.engine import cascade as _cascade
             _cascade_map = _cascade.fetch_display_meta(
@@ -6209,14 +6241,14 @@ _LIST_ALLOWED_STATUSES = frozenset({
     "completed", "cancelled", "failed", "disposed",
 })
 
-def _status_order_sql() -> str:
+def _status_order_sql(col: str = "status") -> str:
     """Issue #926：default 模式状态优先序的 SQL CASE 片段（单一事实源）。
 
     与 Python 侧 _STATUS_PRIORITY 同源派生（终态兜底 4），消除 SQL CASE /
     _STATUS_PRIORITY / 前端映射三处口径复制导致的霰弹式同改风险。
     """
     _cases = " ".join(
-        f"WHEN status='{_st}' THEN {_pr}"
+        f"WHEN {col}='{_st}' THEN {_pr}"
         for _st, _pr in sorted(_STATUS_PRIORITY.items(), key=lambda kv: kv[1])
     )
     return f"CASE {_cases} ELSE 4 END"
@@ -6612,31 +6644,12 @@ def list_repo_issues(owner: str, repo: str,
     if not _use_summary_window:
         pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
                                     q, _pr_status_filter, scene_id)
-    for _pit in pr_items:
-        _pit.setdefault("attachments", [])
-        # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
-        _pit.setdefault("creator", "")
+        for _pit in pr_items:
+            _pit.setdefault("attachments", [])
+            # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
+            _pit.setdefault("creator", "")
     if per_page > 0:
         # ---- 真分页（Issue #926：PR 伪卡片并入统一窗口）----
-        # Issue #926 性能补丁（2026-11-04 压测）：q 走 `LOWER(title) LIKE '%kw%'`，前后
-        # 通配符下任何普通索引都用不上——5 万行 COUNT 74ms、20 万行约 300ms，占一次搜索
-        # 请求的大头。q 模式不返精确 total（total=null），has_more 按"本页是否满页"推断
-        # （最多多探一次空页，前端已按 has_more 终止）；无 q 时 COUNT 走索引，保持精确值。
-        _cnt = None
-        _pr_count_total = len(pr_items)
-        if _use_summary_window:
-            try:
-                _pr_count_total, _ = _load_pr_summary_light_window(
-                    repo_keys, q, _pr_status_filter, 0, 0, mode, sort_order)
-            except Exception:
-                _pr_count_total = 0
-        if q:
-            _total = None
-        else:
-            # Issue #3771：COUNT 收口到 _count_issues（runtime 域代理，issue 表归 runtime）；
-            # 失败仍按本接口既有语义落 0（+ PR 卡计入 total），对外行为不变。
-            _cnt = _count_issues(where, params)
-            _total = (0 if _cnt is None else _cnt) + _pr_count_total  # PR 卡计入 total（滚动累计口径一致）
         _offset = (page - 1) * per_page
         # 性能守卫（2026-11-04 压测）：default 模式第一排序键是状态优先级 CASE
         # （_status_order_sql），无法免排序；偏移越深单页越贵（issue 表 20 万行时
@@ -6646,13 +6659,96 @@ def list_repo_issues(owner: str, repo: str,
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "message": f"深分页超过上限（偏移 {_offset} 条 > 20000），请用 q / statuses 收窄后再翻页"})
-        # Issue #926：窗口化取数（替代深页 0..offset+per_page+pr 全前缀拉取，O(page) 而非 O(offset)）。
-        # 合并序中 issue 行的全局位次 p 满足 seq-pr ≤ p ≤ seq（pr=PR 卡总数），故页窗口
-        # [_offset, _offset+per_page) 内的 issue 行其 seq 必落在 [max(0,_offset-pr), _offset+per_page)；
-        # 本地合并列表（窗口 issue 行 + 全部 PR 卡）排序后，前缀恰有 min(_offset, pr) 条
-        # 全局位次 < _offset 的多余项，从该位置切片即得全局页窗口。
-        _pr_count = _pr_count_total
-        if not _use_summary_window:
+        issues = []
+        _page_pr = []
+        _total = None
+        _used_summary = False
+        if _use_summary_window:
+            try:
+                _cnt = _count_issues(where, params)
+                if _cnt is None:
+                    raise RuntimeError("issue count unavailable for summary page window")
+                _pr_count_total, _ = _load_pr_summary_light_window(
+                    repo_keys, q, _pr_status_filter, 0, 0, mode, sort_order)
+                _issue_start = max(0, _offset - _pr_count_total)
+                _issue_end = min(_cnt, _offset + per_page)
+                _issue_limit = max(0, _issue_end - _issue_start)
+                _page_issues = _query_tasks(
+                    where, params, _order_by, include_user_id=True,
+                    limit=_issue_limit, offset=_issue_start)
+                _pr_start = max(0, _offset - _cnt)
+                _pr_end = min(_pr_count_total, _offset + per_page)
+                _pr_limit = max(0, _pr_end - _pr_start)
+                _, _plight = _load_pr_summary_light_window(
+                    repo_keys, q, _pr_status_filter, _pr_limit, _pr_start, mode, sort_order)
+                _pr_stubs: list[dict] = []
+                for _i, _r in enumerate(_plight):
+                    _prn = int(_r[1])
+                    _pr_stubs.append({
+                        "id": -_prn, "issue_number": _prn, "number": _prn,
+                        "title": _r[3] or "", "status": _r[5] or "",
+                        "created_at": _r[6] or "", "repo_key": repo_keys[0] if repo_keys else "",
+                        "is_pr_event": True, "latest_seq": _r[2] or 0,
+                        "_local_rank": _pr_start + _i, "_kind": "pr",
+                    })
+                for _i, _it in enumerate(_page_issues):
+                    _it["_local_rank"] = _issue_start + _i
+                    _it["_kind"] = "issue"
+                _merged = list(_page_issues) + _pr_stubs
+                _merge_sort_items(_merged, mode, sort_order)
+                _seen_issue = _seen_pr = 0
+                _page_ordered: list[tuple] = []
+                for _it in _merged:
+                    if _it.get("_kind") == "issue":
+                        _rank = int(_it.get("_local_rank") or 0) + _pr_start + _seen_pr
+                        _seen_issue += 1
+                    else:
+                        _rank = int(_it.get("_local_rank") or 0) + _issue_start + _seen_issue
+                        _seen_pr += 1
+                    if _offset <= _rank < _offset + per_page:
+                        _page_ordered.append((_it.get("_kind"), _it))
+                _page_issues_out: list[dict] = []
+                _page_pr_stubs: list[dict] = []
+                for _kind, _it in _page_ordered:
+                    _it.pop("_kind", None)
+                    _it.pop("_local_rank", None)
+                    if _kind == "issue":
+                        _page_issues_out.append(_it)
+                    else:
+                        _page_pr_stubs.append(_it)
+                _card_map = _hydrate_pr_cards_by_numbers(
+                    repo_keys, [int(_it.get("issue_number") or 0) for _it in _page_pr_stubs])
+                _page_pr_out: list[dict] = []
+                for _stub in _page_pr_stubs:
+                    _num = int(_stub.get("issue_number") or 0)
+                    _card = _card_map.get(_num)
+                    if _card is None:
+                        raise RuntimeError(f"summary hydrate missing PR #{_num}")
+                    _card.setdefault("attachments", [])
+                    _card.setdefault("creator", "")
+                    _page_pr_out.append(_card)
+                issues = _page_issues_out
+                _page_pr = _page_pr_out
+                _page_row_count = len(issues) + len(_page_pr)
+                _total = None if q else (_cnt + _pr_count_total)
+                _used_summary = True
+            except HTTPException:
+                raise
+            except Exception:
+                log.warning("issues: PR summary page path failed; falling back to legacy scan",
+                            exc_info=True)
+                _used_summary = False
+        if not _used_summary:
+            if not pr_items:
+                pr_items = _filter_pr_items(
+                    _query_pr_subscription_events(repo_keys, cache=True),
+                    q, _pr_status_filter, scene_id)
+                for _pit in pr_items:
+                    _pit.setdefault("attachments", [])
+                    _pit.setdefault("creator", "")
+            _pr_count = len(pr_items)
+            _cnt = None if q else _count_issues(where, params)
+            _total = None if q else ((0 if _cnt is None else _cnt) + _pr_count)
             issues = _query_tasks(where, params, _order_by, include_user_id=True,
                                   limit=per_page + _pr_count, offset=max(0, _offset - _pr_count))
             _merged = list(issues) + list(pr_items)
@@ -6661,67 +6757,6 @@ def list_repo_issues(owner: str, repo: str,
             issues = [it for it in _page if not it.get("is_pr_event")]
             _page_pr = [it for it in _page if it.get("is_pr_event")]
             _page_row_count = len(_page)
-        else:
-            # Issue #7799: fetch only the PR summary slice that can land in this
-            # merged page, then hydrate full cards just for the page's PR rows.
-            _issue_start = max(0, _offset - _pr_count)
-            issues = _query_tasks(
-                where, params, _order_by, include_user_id=True,
-                limit=per_page + _pr_count, offset=_issue_start)
-            _issue_count = _cnt if _cnt is not None else None
-            if _issue_count is not None:
-                _pr_start = max(0, _offset - _issue_count)
-                _pr_limit = (_offset + per_page) - _pr_start
-            else:
-                _pr_start = 0
-                _pr_limit = _pr_count
-            _, _plight = _load_pr_summary_light_window(
-                repo_keys, q, _pr_status_filter, _pr_limit, _pr_start, mode, sort_order)
-            _pr_stubs: list[dict] = []
-            for _i, _r in enumerate(_plight):
-                _prn = int(_r[1])
-                _pr_stubs.append({
-                    "id": -_prn, "issue_number": _prn, "number": _prn,
-                    "title": _r[3] or "", "status": _r[5] or "",
-                    "created_at": _r[6] or "", "repo_key": repo_keys[0] if repo_keys else "",
-                    "is_pr_event": True, "latest_seq": _r[2] or 0,
-                    "_local_rank": _pr_start + _i, "_kind": "pr",
-                })
-            for _i, _it in enumerate(issues):
-                _it["_local_rank"] = _issue_start + _i
-                _it["_kind"] = "issue"
-            _merged = list(issues) + _pr_stubs
-            _merge_sort_items(_merged, mode, sort_order)
-            _seen_issue = _seen_pr = 0
-            _page_ordered: list[tuple] = []
-            for _it in _merged:
-                if _it.get("_kind") == "issue":
-                    _rank = int(_it.get("_local_rank") or 0) + _seen_pr
-                    _seen_issue += 1
-                else:
-                    _rank = int(_it.get("_local_rank") or 0) + _seen_issue
-                    _seen_pr += 1
-                if _offset <= _rank < _offset + per_page:
-                    _page_ordered.append((_it.get("_kind"), _it))
-            issues = []
-            _page_pr_stubs: list[dict] = []
-            for _kind, _it in _page_ordered:
-                _it.pop("_kind", None)
-                _it.pop("_local_rank", None)
-                if _kind == "issue":
-                    issues.append(_it)
-                else:
-                    _page_pr_stubs.append(_it)
-            _card_map = _hydrate_pr_cards_by_numbers(
-                repo_keys, [int(_it.get("issue_number") or 0) for _it in _page_pr_stubs])
-            _page_pr = []
-            for _stub in _page_pr_stubs:
-                _card = _card_map.get(int(_stub.get("issue_number") or 0))
-                if _card is not None:
-                    _card.setdefault("attachments", [])
-                    _card.setdefault("creator", "")
-                    _page_pr.append(_card)
-            _page_row_count = len(issues) + len(_page_pr)
     elif status or statuses_set or recent_terminal <= 0:
         # ---- legacy 全量（显式 status 过滤 = 调用方明确要该状态全量）----
         issues = _query_tasks(where, params, _order_by, include_user_id=True)

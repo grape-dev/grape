@@ -133,3 +133,142 @@ def test_deleted_pr_event_removes_summary(conn):
     S.flush_pr_subscription_summary(cur, [RK])
     conn.commit()
     assert S.fetch_full_rows(cur, [RK]) == []
+
+
+RK_ALIAS = "github:test/i7799"
+
+
+def _insert_under(conn, repo_key, pr, status="completed", result="", payload=None,
+                  type_="a2a_event", title=None):
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title, status, "
+        "result, scene_id, payload) VALUES (?,?,?,?,?,?,?,?,?)",
+        (repo_key, f"#pr_{pr}_{SCENE}", type_, "qa", title or f"title-{status}", status,
+         result, SCENE, json.dumps(payload or {})))
+    conn.commit()
+    return cur.lastrowid
+
+
+def test_migration_ensure_backfills_and_raises_on_failure(conn, monkeypatch):
+    conn.execute("DELETE FROM events")
+    conn.execute("DELETE FROM grape_t_pr_subscription_card")
+    conn.execute("DELETE FROM grape_t_pr_subscription_state")
+    conn.execute("DELETE FROM grape_t_pr_subscription_dirty")
+    conn.commit()
+    _insert_under(conn, RK, PR, "failed", payload={"head_sha": "abcdef1"})
+    S.migration_ensure(conn)
+    rows = S.fetch_full_rows(conn.cursor(), [RK])
+    assert len(rows) == 1
+    c = conn.cursor()
+    c.execute("SELECT initialized FROM grape_t_pr_subscription_state WHERE repo_key=?", ("test/i7799",))
+    assert int(c.fetchone()[0]) == 1
+
+    conn.execute("DELETE FROM grape_t_pr_subscription_card")
+    conn.execute("DELETE FROM grape_t_pr_subscription_state")
+    conn.commit()
+    _insert_under(conn, RK, 7810, "failed")
+    monkeypatch.setattr(S, "rebuild_pr_summary",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("backfill boom")))
+    with pytest.raises(RuntimeError):
+        S.migration_ensure(conn)
+    c.execute("SELECT initialized FROM grape_t_pr_subscription_state WHERE repo_key=?", ("test/i7799",))
+    row = c.fetchone()
+    assert row is None or int(row[0] or 0) == 0
+
+
+def test_flush_backfills_existing_schema_when_state_uninitialized(conn):
+    # Schema/tables already exist (fixture created them), but no state row: the
+    # dirty event must still trigger a full backfill instead of being skipped.
+    _insert_under(conn, RK, 7820, "completed")
+    c = conn.cursor()
+    conn.execute("DELETE FROM grape_t_pr_subscription_state WHERE repo_key=?", ("test/i7799",))
+    conn.commit()
+    S.flush_pr_subscription_summary(c, [RK])
+    conn.commit()
+    rows = S.fetch_full_rows(c, [RK])
+    assert [int(r[1]) for r in rows] == [7820]
+
+
+def test_multi_key_alias_merges_history_and_disposition(conn):
+    fail_seq = _insert_under(conn, RK, PR, "failed", payload={"head_sha": "abc1234"})
+    _insert_under(conn, RK_ALIAS, PR, "failed", payload={"head_sha": "abc1234"})
+    cur = conn.cursor()
+    # Disposition lands on the other candidate key; rebuild must still see it.
+    conn.execute(
+        "INSERT INTO grape_t_pr_failure_disposition (id, repo_key, pr_number, event_seq) "
+        "VALUES (?,?,?,?)", ("d-alias-1", RK_ALIAS, PR, fail_seq))
+    conn.commit()
+    S.mark_pr_subscription_dirty(cur, RK_ALIAS, f"#pr_{PR}")
+    S.flush_pr_subscription_summary(cur, [RK, RK_ALIAS])
+    conn.commit()
+    rows = S.fetch_full_rows(cur, [RK])
+    assert len(rows) == 1, "same logical repo aliases must collapse to one card"
+    assert int(rows[0][7]) == 2
+    meta = json.loads(rows[0][8])
+    assert meta["latest"]["_ver"]["target_version"] == "abc1234"
+
+
+def test_q_matches_literal_substring_not_like_wildcards(conn):
+    _insert_under(conn, RK, 7831, "completed", title="abc_def")
+    _insert_under(conn, RK, 7832, "completed", title="abcXdef")
+    _insert_under(conn, RK, 7833, "completed", title="100%_done")
+    _insert_under(conn, RK, 7834, "completed", title="100x_done")
+    cur = conn.cursor()
+    S.flush_pr_subscription_summary(cur, [RK])
+    conn.commit()
+    assert S.count_light_rows(cur, [RK], q="abc_def") == 1
+    assert [int(r[1]) for r in S.fetch_light_rows(cur, [RK], q="abc_def")] == [7831]
+    assert S.count_light_rows(cur, [RK], q="100%_done") == 1
+    assert [int(r[1]) for r in S.fetch_light_rows(cur, [RK], q="100%_done")] == [7833]
+
+
+def test_mysql_ddl_installs_triggers_and_has_no_on_conflict():
+    src = open(S.__file__, encoding="utf-8").read()
+    assert "ON CONFLICT" not in src
+    sqls = []
+
+    class _FakeCursor:
+        rowcount = 0
+        def execute(self, sql, params=None):
+            sqls.append((sql, params))
+            return self
+        def fetchone(self):
+            return None
+        def fetchall(self):
+            return []
+
+    import src.kernel.mysql_compat as mc
+    orig_backend = mc.get_db_backend
+    mc.get_db_backend = lambda: "mysql"
+    try:
+        S.ensure_schema(_FakeCursor(), always_ensure=True)
+    finally:
+        mc.get_db_backend = orig_backend
+    text = "\n".join(s for s, _ in sqls)
+    assert "CREATE TRIGGER trg_pr_sub_card_events_ins" in text
+    assert "CREATE TRIGGER trg_pr_sub_card_events_upd" in text
+    assert "CREATE TRIGGER trg_pr_sub_card_events_del" in text
+    assert "INSERT IGNORE INTO grape_t_pr_subscription_dirty" in text
+
+    class _BadCursor(_FakeCursor):
+        def execute(self, sql, params=None):
+            sqls.append((sql, params))
+            if "CREATE TRIGGER" in sql:
+                raise RuntimeError("trigger permission denied")
+            return self
+
+    mc.get_db_backend = lambda: "mysql"
+    try:
+        with pytest.raises(RuntimeError):
+            S.ensure_schema(_BadCursor(), always_ensure=True)
+    finally:
+        mc.get_db_backend = orig_backend
+
+
+def test_migration_verify_requires_triggers(conn):
+    S.migration_verify(conn)
+    conn.execute("DROP TRIGGER trg_pr_sub_card_events_ins")
+    conn.commit()
+    with pytest.raises(RuntimeError):
+        S.migration_verify(conn)

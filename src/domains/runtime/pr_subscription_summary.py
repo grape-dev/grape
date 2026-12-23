@@ -2,7 +2,7 @@
 
 The issue-center list route used to scan every PR-subscription event row for a
 repo (with the full ``payload`` column) on each cache miss and aggregate in
-Python.  This module keeps one compact per-(repo_key, pr_number) summary row
+Python.  This module keeps one compact per-(repo scope, pr_number) summary row
 containing only the data the list/detail card needs, maintained from event
 writes via a small dirty queue.  Read requests flush pending dirty PRs and then
 read O(page) summary rows without touching the events table or its payload
@@ -56,11 +56,17 @@ INDEXES = (
     f"ON {CARD_TABLE}(repo_key, card_status)",
 )
 
+TRIGGER_NAMES = (
+    "trg_pr_sub_card_events_ins",
+    "trg_pr_sub_card_events_upd",
+    "trg_pr_sub_card_events_del",
+)
+
 _SQLITE_TRIGGERS = (
     f"""
     CREATE TRIGGER IF NOT EXISTS trg_pr_sub_card_events_ins
     AFTER INSERT ON events
-    WHEN NEW.issue_id LIKE '#pr_%'
+    WHEN NEW.issue_id LIKE '#pr|_%' ESCAPE '|'
     BEGIN
         INSERT OR IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
         VALUES (NEW.repo_key, NEW.issue_id);
@@ -69,18 +75,18 @@ _SQLITE_TRIGGERS = (
     f"""
     CREATE TRIGGER IF NOT EXISTS trg_pr_sub_card_events_upd
     AFTER UPDATE ON events
-    WHEN NEW.issue_id LIKE '#pr_%' OR OLD.issue_id LIKE '#pr_%'
+    WHEN NEW.issue_id LIKE '#pr|_%' ESCAPE '|' OR OLD.issue_id LIKE '#pr|_%' ESCAPE '|'
     BEGIN
         INSERT OR IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
-        SELECT NEW.repo_key, NEW.issue_id WHERE NEW.issue_id LIKE '#pr_%';
+        SELECT NEW.repo_key, NEW.issue_id WHERE NEW.issue_id LIKE '#pr|_%' ESCAPE '|';
         INSERT OR IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
-        SELECT OLD.repo_key, OLD.issue_id WHERE OLD.issue_id LIKE '#pr_%';
+        SELECT OLD.repo_key, OLD.issue_id WHERE OLD.issue_id LIKE '#pr|_%' ESCAPE '|';
     END
     """,
     f"""
     CREATE TRIGGER IF NOT EXISTS trg_pr_sub_card_events_del
     AFTER DELETE ON events
-    WHEN OLD.issue_id LIKE '#pr_%'
+    WHEN OLD.issue_id LIKE '#pr|_%' ESCAPE '|'
     BEGIN
         INSERT OR IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
         VALUES (OLD.repo_key, OLD.issue_id);
@@ -88,14 +94,118 @@ _SQLITE_TRIGGERS = (
     """,
 )
 
+# MySQL has no CREATE TRIGGER IF NOT EXISTS; each statement is recreated after
+# DROP TRIGGER IF EXISTS during the migration, which runs once per startup.
+_MYSQL_TRIGGERS = (
+    ("trg_pr_sub_card_events_ins", f"""
+    CREATE TRIGGER trg_pr_sub_card_events_ins
+    AFTER INSERT ON events FOR EACH ROW
+    BEGIN
+        IF NEW.issue_id LIKE '#pr|_%' ESCAPE '|' THEN
+            INSERT IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
+            VALUES (NEW.repo_key, NEW.issue_id);
+        END IF;
+    END
+    """),
+    ("trg_pr_sub_card_events_upd", f"""
+    CREATE TRIGGER trg_pr_sub_card_events_upd
+    AFTER UPDATE ON events FOR EACH ROW
+    BEGIN
+        IF NEW.issue_id LIKE '#pr|_%' ESCAPE '|' THEN
+            INSERT IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
+            VALUES (NEW.repo_key, NEW.issue_id);
+        END IF;
+        IF OLD.issue_id LIKE '#pr|_%' ESCAPE '|' THEN
+            INSERT IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
+            VALUES (OLD.repo_key, OLD.issue_id);
+        END IF;
+    END
+    """),
+    ("trg_pr_sub_card_events_del", f"""
+    CREATE TRIGGER trg_pr_sub_card_events_del
+    AFTER DELETE ON events FOR EACH ROW
+    BEGIN
+        IF OLD.issue_id LIKE '#pr|_%' ESCAPE '|' THEN
+            INSERT IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id)
+            VALUES (OLD.repo_key, OLD.issue_id);
+        END IF;
+    END
+    """),
+)
+
 
 def _is_sqlite_cursor(c) -> bool:
     try:
         from src.kernel.db_health import is_sqlite_conn
         conn = getattr(c, "connection", None)
-        return bool(conn is not None and is_sqlite_conn(conn))
+        if conn is not None:
+            return bool(is_sqlite_conn(conn))
+        from src.kernel.mysql_compat import get_db_backend
+        return get_db_backend() != "mysql"
+    except Exception:
+        return True
+
+
+def _is_mysql_cursor(c) -> bool:
+    if _is_sqlite_cursor(c):
+        return False
+    try:
+        from src.kernel.mysql_compat import get_db_backend
+        return get_db_backend() == "mysql"
     except Exception:
         return False
+
+
+def _insert_ignore(c, table: str, columns: str, placeholders: str, params) -> None:
+    verb = "INSERT IGNORE" if _is_mysql_cursor(c) else "INSERT OR IGNORE"
+    c.execute(f"{verb} INTO {table} ({columns}) VALUES ({placeholders})", params)
+
+
+def repo_scope(repo_key: str) -> str:
+    """Canonical logical-repo scope shared by provider/case alias repo_keys."""
+    raw = str(repo_key or "").strip()
+    if not raw:
+        return ""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        _provider, owner, repo = parse_repo_key(raw)
+        if owner and repo:
+            return f"{owner}/{repo}".lower()
+    except Exception:
+        pass
+    return raw.split(":", 1)[-1].lower()
+
+
+def scope_alias_keys(scope: str) -> list[str]:
+    scope = str(scope or "").strip().lower()
+    if not scope:
+        return []
+    keys = [scope]
+    try:
+        from src.kernel.repo_key import provider_prefixes
+        providers = sorted(str(p).lower() for p in provider_prefixes())
+    except Exception:
+        providers = ["gitcode", "github"]
+    for provider in providers:
+        key = f"{provider}:{scope}"
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _scopes_of(repo_keys) -> list[str]:
+    out: list[str] = []
+    for rk in repo_keys or []:
+        scope = repo_scope(rk)
+        if scope and scope not in out:
+            out.append(scope)
+    return out
+
+
+def _scope_predicate(scope: str, column: str = "repo_key") -> tuple[str, list]:
+    aliases = scope_alias_keys(scope)
+    ph = ",".join("?" * len(aliases))
+    return f"LOWER({column}) IN ({ph})", aliases
 
 
 def _table_exists(c, table: str) -> bool:
@@ -106,26 +216,36 @@ def _table_exists(c, table: str) -> bool:
         return False
 
 
-def ensure_schema(c, install_triggers: bool = True) -> bool:
-    """Create summary tables/indexes; idempotent.  SQLite also installs
-    change-capture triggers so raw SQL test/system writers stay consistent.
-    Returns True when the card table was absent before this call."""
-    created = not _table_exists(c, CARD_TABLE)
+def _install_triggers(c) -> None:
+    if _is_mysql_cursor(c):
+        for name, sql in _MYSQL_TRIGGERS:
+            c.execute(f"DROP TRIGGER IF EXISTS {name}")
+            c.execute(sql)
+        return
+    for sql in _SQLITE_TRIGGERS:
+        c.execute(sql)
+
+
+def ensure_schema(c, install_triggers: bool = True, always_ensure: bool = False) -> bool:
+    """Create summary tables/indexes/triggers; idempotent.
+
+    Returns True when the card table was absent before this call.  Exceptions
+    propagate so the migration runner can retry instead of stamping a broken
+    schema.
+    """
+    card_missing = not _table_exists(c, CARD_TABLE)
+    dirty_missing = not _table_exists(c, DIRTY_TABLE)
+    state_missing = not _table_exists(c, STATE_TABLE)
+    if not always_ensure and not (card_missing or dirty_missing or state_missing):
+        return False
     c.execute(CARD_DDL)
     c.execute(DIRTY_DDL)
     c.execute(STATE_DDL)
     for sql in INDEXES:
-        try:
-            c.execute(sql)
-        except Exception as exc:  # noqa: BLE001 - index name collisions are non-fatal
-            log.warning(f"pr_subscription_summary: index create skipped: {exc}")
-    if install_triggers and _is_sqlite_cursor(c):
-        for sql in _SQLITE_TRIGGERS:
-            try:
-                c.execute(sql)
-            except Exception as exc:  # noqa: BLE001
-                log.warning(f"pr_subscription_summary: trigger create skipped: {exc}")
-    return created
+        c.execute(sql)
+    if install_triggers:
+        _install_triggers(c)
+    return card_missing
 
 
 def parse_pr_number_from_issue_id(issue_id) -> int:
@@ -141,32 +261,16 @@ def parse_pr_number_from_issue_id(issue_id) -> int:
         return 0
 
 
-def _repo_key(conn_or_cursor):
-    return None
-
-
 def mark_pr_subscription_dirty(c, repo_key: str, issue_id: str) -> None:
     """Queue one PR event id for summary rebuild.  Best effort: a missing table
     (e.g. an old test DB before schema init) must never break the write path."""
     if not issue_id or not str(issue_id).startswith("#pr_"):
         return
     try:
-        c.execute(
-            f"INSERT INTO {DIRTY_TABLE} (repo_key, issue_id) VALUES (?,?) "
-            "ON CONFLICT(repo_key, issue_id) DO NOTHING",
-            (repo_key, issue_id))
-    except Exception:
-        try:
-            c.execute(
-                f"INSERT OR IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id) VALUES (?,?)",
-                (repo_key, issue_id))
-        except Exception:
-            try:
-                c.execute(
-                    f"INSERT IGNORE INTO {DIRTY_TABLE} (repo_key, issue_id) VALUES (?,?)",
-                    (repo_key, issue_id))
-            except Exception as exc:  # noqa: BLE001
-                log.debug(f"pr_subscription_summary: mark dirty skipped: {exc}")
+        _insert_ignore(c, DIRTY_TABLE, "repo_key, issue_id", "?,?",
+                       (repo_key, issue_id))
+    except Exception as exc:  # noqa: BLE001
+        log.debug(f"pr_subscription_summary: mark dirty skipped: {exc}")
     try:
         from src.domains.runtime.routes import issues as _issues_mod
         _issues_mod._pr_sub_cache_clear()
@@ -245,10 +349,13 @@ def _pr_state_from_types(types: set) -> str:
     return ""
 
 
-def rebuild_pr_summary(c, repo_key: str, pr_number: int) -> None:
-    """Recompute one PR summary from its own events only (O(PR rounds))."""
+def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int) -> None:
+    """Recompute one PR summary across all alias keys of its logical repo scope."""
     pr_number = int(pr_number)
     if pr_number <= 0:
+        return
+    scope = repo_scope(repo_key_or_scope)
+    if not scope:
         return
     from src.domains.runtime.event_store import _events_column_exists
     from src.domains.runtime.routes import issues as _im
@@ -257,29 +364,25 @@ def rebuild_pr_summary(c, repo_key: str, pr_number: int) -> None:
         "_pr_versions_from_event": _im._pr_versions_from_event,
         "normalize_event_time": _im.normalize_event_time,
     }
+    scope_sql, scope_params = _scope_predicate(scope)
     fi_select = ("failure_info" if _events_column_exists(c, "failure_info")
                  else "'' AS failure_info")
     c.execute(
         f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
         f"created_at, result, scene_id, {fi_select}, exit_code, started_at, completed_at, payload "
-        f"FROM events WHERE repo_key=? AND (issue_id=? OR issue_id LIKE ? ESCAPE '|') "
+        f"FROM events WHERE {scope_sql} "
+        f"AND (issue_id=? OR issue_id LIKE ? ESCAPE '|') "
         f"ORDER BY seq DESC",
-        (repo_key, f"#pr_{pr_number}", f"#pr|_{pr_number}|_%"))
+        (*scope_params, f"#pr_{pr_number}", f"#pr|_{pr_number}|_%"))
     rows = c.fetchall()
     if not rows:
-        try:
-            c.execute(
-                f"DELETE FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
-                (repo_key, pr_number))
-        except Exception:
-            pass
+        c.execute(
+            f"DELETE FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
+            (scope, pr_number))
         return
     from src.domains.runtime.engine import cascade as _cascade
-    try:
-        cascade_map = _cascade.fetch_display_meta(
-            c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows})
-    except Exception:
-        cascade_map = {}
+    cascade_map = _cascade.fetch_display_meta(
+        c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows})
     events = [_compact_event(r, cascade_map, helpers) for r in rows]
     latest = events[0]
     recent = events[:50]
@@ -311,16 +414,11 @@ def rebuild_pr_summary(c, repo_key: str, pr_number: int) -> None:
             if seq > max_any:
                 max_any = seq
     completed[""] = max_any
-    # Disposition affects only the derived disposed card status.
-    disposed_seqs = set()
-    try:
-        c.execute(
-            "SELECT event_seq FROM grape_t_pr_failure_disposition "
-            "WHERE repo_key=? AND pr_number=?",
-            (repo_key, pr_number))
-        disposed_seqs = {int(r[0] or 0) for r in c.fetchall()}
-    except Exception:
-        disposed_seqs = set()
+    c.execute(
+        f"SELECT event_seq FROM grape_t_pr_failure_disposition "
+        f"WHERE {scope_sql} AND pr_number=?",
+        (*scope_params, pr_number))
+    disposed_seqs = {int(r[0] or 0) for r in c.fetchall()}
     raw_status = str(latest.get("status") or "")
     card_status = _map_card_status(raw_status)
     if card_status == "failed" and failed and all(
@@ -336,131 +434,110 @@ def rebuild_pr_summary(c, repo_key: str, pr_number: int) -> None:
         "current_version": current_version,
     }
     payload_json = json.dumps(payload, ensure_ascii=False)
-    try:
+    _vals = (latest.get("seq") or 0, latest.get("title") or "", raw_status,
+             card_status, latest.get("created_at") or "", len(rows), payload_json)
+    c.execute(
+        f"SELECT 1 FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
+        (scope, pr_number))
+    _exists = c.fetchone() is not None
+    if _exists:
         c.execute(
             f"UPDATE {CARD_TABLE} SET latest_seq=?, latest_title=?, latest_status=?, "
             f"card_status=?, latest_created_at=?, event_count=?, payload_json=? "
             f"WHERE repo_key=? AND pr_number=?",
-            (latest.get("seq") or 0, latest.get("title") or "", raw_status,
-             card_status, latest.get("created_at") or "", len(rows), payload_json,
-             repo_key, pr_number))
-        if not c.rowcount:
+            (*_vals, scope, pr_number))
+    else:
+        try:
             c.execute(
                 f"INSERT INTO {CARD_TABLE} (repo_key, pr_number, latest_seq, latest_title, "
                 f"latest_status, card_status, latest_created_at, event_count, payload_json) "
                 f"VALUES (?,?,?,?,?,?,?,?,?)",
-                (repo_key, pr_number, latest.get("seq") or 0, latest.get("title") or "",
-                 raw_status, card_status, latest.get("created_at") or "", len(rows),
-                 payload_json))
-    except Exception:
-        c.execute(
-            f"DELETE FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
-            (repo_key, pr_number))
-        c.execute(
-            f"INSERT INTO {CARD_TABLE} (repo_key, pr_number, latest_seq, latest_title, "
-            f"latest_status, card_status, latest_created_at, event_count, payload_json) "
-            f"VALUES (?,?,?,?,?,?,?,?,?)",
-            (repo_key, pr_number, latest.get("seq") or 0, latest.get("title") or "",
-             raw_status, card_status, latest.get("created_at") or "", len(rows),
-             payload_json))
+                (scope, pr_number, *_vals))
+        except Exception as _ins_exc:
+            c.execute(
+                f"UPDATE {CARD_TABLE} SET latest_seq=?, latest_title=?, latest_status=?, "
+                f"card_status=?, latest_created_at=?, event_count=?, payload_json=? "
+                f"WHERE repo_key=? AND pr_number=?",
+                (*_vals, scope, pr_number))
+            c.execute(
+                f"SELECT 1 FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
+                (scope, pr_number))
+            if c.fetchone() is None:
+                raise _ins_exc
 
 
-def backfill_repo_summaries(c, repo_key: str) -> int:
-    """Build all PR summaries for one repo once; returns number of PRs built."""
-    c.execute("SELECT DISTINCT issue_id FROM events WHERE repo_key=? AND issue_id LIKE '#pr_%'", (repo_key,))
+def backfill_repo_summaries(c, repo_key_or_scope: str) -> int:
+    """Build all PR summaries for one repo scope once; returns number of PRs built."""
+    scope = repo_scope(repo_key_or_scope)
+    if not scope:
+        return 0
+    scope_sql, scope_params = _scope_predicate(scope)
+    c.execute(
+        f"SELECT DISTINCT issue_id FROM events WHERE {scope_sql} "
+        f"AND issue_id LIKE ? ESCAPE '|'",
+        (*scope_params, "#pr|_%"))
     pr_nums = set()
     for r in c.fetchall():
         n = parse_pr_number_from_issue_id(r[0])
         if n > 0:
             pr_nums.add(n)
     for n in sorted(pr_nums):
-        rebuild_pr_summary(c, repo_key, n)
-    try:
+        rebuild_pr_summary(c, scope, n)
+    c.execute(f"SELECT 1 FROM {STATE_TABLE} WHERE repo_key=?", (scope,))
+    if c.fetchone() is not None:
         c.execute(
             f"UPDATE {STATE_TABLE} SET initialized=1, generation=generation+1 WHERE repo_key=?",
-            (repo_key,))
-        if not c.rowcount:
-            c.execute(
-                f"INSERT INTO {STATE_TABLE} (repo_key, initialized, generation) VALUES (?,?,?)",
-                (repo_key, 1, 1))
-    except Exception:
-        pass
+            (scope,))
+    else:
+        c.execute(
+            f"INSERT INTO {STATE_TABLE} (repo_key, initialized, generation) VALUES (?,1,1)",
+            (scope,))
     return len(pr_nums)
 
 
 def flush_pr_subscription_summary(c, repo_keys: list[str], pr_number: int = 0) -> list[str]:
     """Flush dirty PR rows for repo_keys; also initializes a repo once if needed.
-    Returns repo_keys that had any summary change (generation bumped)."""
-    if not repo_keys:
+    Returns repo scopes that had any summary change (generation bumped)."""
+    scopes = _scopes_of(repo_keys)
+    if not scopes:
         return []
-    schema_created = ensure_schema(c)
+    ensure_schema(c)
     changed: list[str] = []
-    placeholders = ",".join("?" * len(repo_keys))
-    for rk in repo_keys:
+    for scope in scopes:
+        scope_sql, scope_params = _scope_predicate(scope)
+        c.execute(
+            f"SELECT repo_key, issue_id FROM {DIRTY_TABLE} WHERE {scope_sql}",
+            scope_params)
+        dirty_rows = c.fetchall() or []
         target_prs = set()
-        try:
-            c.execute(f"SELECT issue_id FROM {DIRTY_TABLE} WHERE repo_key=?", (rk,))
-            for r in c.fetchall():
-                n = parse_pr_number_from_issue_id(r[0])
-                if n > 0 and (not pr_number or n == int(pr_number)):
-                    target_prs.add(n)
-        except Exception:
-            target_prs = set()
-        try:
-            c.execute(f"SELECT initialized FROM {STATE_TABLE} WHERE repo_key=?", (rk,))
-            st = c.fetchone()
-            initialized = bool(st and int(st[0] or 0))
-        except Exception:
-            initialized = False
+        for _raw_rk, iid in dirty_rows:
+            n = parse_pr_number_from_issue_id(iid)
+            if n > 0 and (not pr_number or n == int(pr_number)):
+                target_prs.add(n)
+        c.execute(f"SELECT initialized FROM {STATE_TABLE} WHERE repo_key=?", (scope,))
+        st = c.fetchone()
+        initialized = bool(st and int(st[0] or 0))
         did_change = False
         if not initialized:
-            if schema_created:
-                backfill_repo_summaries(c, rk)
-                did_change = True
-                # Remove all dirty rows for this repo; backfill reflects current data.
-                try:
-                    c.execute(f"DELETE FROM {DIRTY_TABLE} WHERE repo_key=?", (rk,))
-                    target_prs = set()
-                except Exception:
-                    pass
-            else:
-                # Migration created the schema/triggers before these writes; the
-                # dirty queue already covers every post-migration PR event.
-                try:
-                    c.execute(
-                        f"INSERT INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                        f"VALUES (?,1,0)", (rk,))
-                except Exception:
-                    try:
-                        c.execute(
-                            f"INSERT OR IGNORE INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                            f"VALUES (?,1,0)", (rk,))
-                    except Exception:
-                        try:
-                            c.execute(
-                                f"INSERT IGNORE INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                                f"VALUES (?,1,0)", (rk,))
-                        except Exception:
-                            pass
-        for n in sorted(target_prs):
-            rebuild_pr_summary(c, rk, n)
+            backfill_repo_summaries(c, scope)
             did_change = True
-        if target_prs or did_change:
-            try:
-                if target_prs:
-                    rows = c.execute(f"SELECT issue_id FROM {DIRTY_TABLE} WHERE repo_key=?", (rk,)).fetchall()
-                    for rr in rows:
-                        if parse_pr_number_from_issue_id(rr[0]) in target_prs:
-                            c.execute(
-                                f"DELETE FROM {DIRTY_TABLE} WHERE repo_key=? AND issue_id=?",
-                                (rk, rr[0]))
-                if did_change:
-                    c.execute(
-                        f"UPDATE {STATE_TABLE} SET generation=generation+1 WHERE repo_key=?",
-                        (rk,))
-                    changed.append(rk)
-            except Exception as exc:  # noqa: BLE001
-                log.debug(f"pr_subscription_summary: flush bookkeeping failed: {exc}")
+            # Backfill reflects current events; stale dirty rows add nothing.
+            c.execute(f"DELETE FROM {DIRTY_TABLE} WHERE {scope_sql}", scope_params)
+            target_prs = set()
+        for n in sorted(target_prs):
+            rebuild_pr_summary(c, scope, n)
+            did_change = True
+        if did_change:
+            if target_prs:
+                for raw_rk, iid in dirty_rows:
+                    if parse_pr_number_from_issue_id(iid) in target_prs:
+                        c.execute(
+                            f"DELETE FROM {DIRTY_TABLE} WHERE repo_key=? AND issue_id=?",
+                            (raw_rk, iid))
+            c.execute(
+                f"UPDATE {STATE_TABLE} SET generation=generation+1 WHERE repo_key=?",
+                (scope,))
+            changed.append(scope)
     return changed
 
 
@@ -470,27 +547,42 @@ _LIGHT_COLS = (
 )
 
 
-def fetch_light_rows(c, repo_keys: list[str], pr_number: int = 0,
-                     statuses_set: set | None = None, q: str = "",
-                     limit: int | None = None, offset: int = 0,
-                     order_by: str = "latest_seq DESC") -> list[tuple]:
-    if not repo_keys:
-        return []
-    placeholders = ",".join("?" * len(repo_keys))
-    clauses = [f"repo_key IN ({placeholders})"]
-    params: list = list(repo_keys)
+def _escape_like(value: str) -> str:
+    return (str(value).replace("|", "||")
+            .replace("%", "|%").replace("_", "|_"))
+
+
+def _light_where(repo_keys: list[str], pr_number: int = 0,
+                 statuses_set: set | None = None, q: str = "") -> tuple[str, list]:
+    scopes = _scopes_of(repo_keys)
+    if not scopes:
+        return "", []
+    clauses = [f"repo_key IN ({','.join('?' * len(scopes))})"]
+    params: list = list(scopes)
     if pr_number:
         clauses.append("pr_number=?")
         params.append(int(pr_number))
     if q:
-        clauses.append("(LOWER(latest_title) LIKE ? OR CAST(pr_number AS TEXT) LIKE ?)")
-        like = f"%{str(q).lower()}%"
+        like = f"%{_escape_like(str(q).lower())}%"
+        clauses.append(
+            "(LOWER(latest_title) LIKE ? ESCAPE '|' "
+            "OR CAST(pr_number AS TEXT) LIKE ? ESCAPE '|')")
         params.extend([like, like])
     if statuses_set:
-        clauses.append(f"card_status IN ({','.join('?' * len(statuses_set))})")
-        params.extend(sorted(statuses_set))
-    sql = f"SELECT {_LIGHT_COLS} FROM {CARD_TABLE} WHERE " + " AND ".join(clauses)
-    sql += f" ORDER BY {order_by}"
+        _vals = sorted(statuses_set)
+        clauses.append(f"card_status IN ({','.join('?' * len(_vals))})")
+        params.extend(_vals)
+    return " AND ".join(clauses), params
+
+
+def fetch_light_rows(c, repo_keys: list[str], pr_number: int = 0,
+                     statuses_set: set | None = None, q: str = "",
+                     limit: int | None = None, offset: int = 0,
+                     order_by: str = "latest_seq DESC") -> list[tuple]:
+    where, params = _light_where(repo_keys, pr_number, statuses_set, q)
+    if not where:
+        return []
+    sql = f"SELECT {_LIGHT_COLS} FROM {CARD_TABLE} WHERE {where} ORDER BY {order_by}"
     if limit is not None:
         sql += " LIMIT ? OFFSET ?"
         params.extend([int(limit), int(offset)])
@@ -500,31 +592,22 @@ def fetch_light_rows(c, repo_keys: list[str], pr_number: int = 0,
 
 def count_light_rows(c, repo_keys: list[str], pr_number: int = 0,
                      statuses_set: set | None = None, q: str = "") -> int:
-    if not repo_keys:
+    where, params = _light_where(repo_keys, pr_number, statuses_set, q)
+    if not where:
         return 0
-    placeholders = ",".join("?" * len(repo_keys))
-    clauses = [f"repo_key IN ({placeholders})"]
-    params: list = list(repo_keys)
-    if pr_number:
-        clauses.append("pr_number=?")
-        params.append(int(pr_number))
-    if q:
-        clauses.append("(LOWER(latest_title) LIKE ? OR CAST(pr_number AS TEXT) LIKE ?)")
-        like = f"%{str(q).lower()}%"
-        params.extend([like, like])
-    if statuses_set:
-        clauses.append(f"card_status IN ({','.join('?' * len(statuses_set))})")
-        params.extend(sorted(statuses_set))
-    c.execute(f"SELECT COUNT(*) FROM {CARD_TABLE} WHERE " + " AND ".join(clauses), params)
+    c.execute(f"SELECT COUNT(*) FROM {CARD_TABLE} WHERE {where}", params)
     row = c.fetchone()
     return int(row[0] or 0) if row else 0
 
 
 def fetch_payload(c, repo_key: str, pr_number: int) -> dict:
+    scope = repo_scope(repo_key)
+    if not scope:
+        return {}
     c.execute(
         f"SELECT payload_json, event_count, latest_seq, latest_title, latest_status, "
         f"card_status, latest_created_at FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
-        (repo_key, int(pr_number)))
+        (scope, int(pr_number)))
     row = c.fetchone()
     if not row:
         return {}
@@ -539,59 +622,84 @@ def fetch_payload(c, repo_key: str, pr_number: int) -> dict:
 
 
 def migration_ensure(conn=None) -> None:
-    """Registered migration entrypoint (idempotent table/index create + backfill)."""
+    """Registered migration entrypoint (idempotent schema/triggers + backfill).
+
+    Failures propagate: the runner leaves the version unstamped and retries on
+    the next startup.
+    """
+    _lock = None
     if conn is None:
-        from src.kernel.session_manager import db as conn
-    c = conn.cursor()
-    ensure_schema(c)
-    try:
-        c.execute("SELECT DISTINCT repo_key FROM events WHERE issue_id LIKE '#pr_%'")
-        repos = [r[0] for r in c.fetchall()]
-    except Exception:
-        repos = []
-    for rk in repos:
-        try:
-            c.execute(
-                f"INSERT INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                f"VALUES (?,0,0) ON CONFLICT(repo_key) DO NOTHING", (rk,))
-        except Exception:
-            try:
-                c.execute(
-                    f"INSERT OR IGNORE INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                    f"VALUES (?,0,0)", (rk,))
-            except Exception:
-                try:
-                    c.execute(
-                        f"INSERT IGNORE INTO {STATE_TABLE} (repo_key, initialized, generation) "
-                        f"VALUES (?,0,0)", (rk,))
-                except Exception:
-                    pass
-        # Existing databases must not rebuild on first read either: backfill now.
-        try:
-            backfill_repo_summaries(c, rk)
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"202612230002 pr summary backfill failed repo={rk}: {exc}")
-    conn.commit()
-    log.info(f"202612230002: ensured PR subscription summary tables for {len(repos)} repos")
+        from src.kernel.owner_db import db_pair
+        conn, _lock = db_pair("runtime")
+
+    def _run():
+        c = conn.cursor()
+        ensure_schema(c, always_ensure=True)
+        c.execute(
+            "SELECT DISTINCT repo_key, issue_id FROM events "
+            "WHERE issue_id LIKE ? ESCAPE '|'",
+            ("#pr|_%",))
+        scopes = set()
+        for raw_rk, iid in c.fetchall() or []:
+            if parse_pr_number_from_issue_id(iid) > 0:
+                scope = repo_scope(raw_rk)
+                if scope:
+                    scopes.add(scope)
+        for scope in sorted(scopes):
+            backfill_repo_summaries(c, scope)
+        conn.commit()
+        log.info(
+            f"202612230002: ensured PR subscription summary tables/triggers "
+            f"for {len(scopes)} repo scopes")
+
+    if _lock is not None:
+        with _lock:
+            _run()
+    else:
+        _run()
 
 
 def migration_verify(conn=None) -> None:
+    _lock = None
     if conn is None:
-        from src.kernel.session_manager import db as conn
-    c = conn.cursor()
-    from src.kernel.ddl_safety import table_columns
-    for tbl, needed in (
-        (CARD_TABLE, {"repo_key", "pr_number", "latest_seq", "latest_title", "latest_status",
-                      "card_status", "latest_created_at", "event_count", "payload_json"}),
-        (DIRTY_TABLE, {"repo_key", "issue_id"}),
-        (STATE_TABLE, {"repo_key", "initialized", "generation"}),
-    ):
-        cols = {str(col).lower() for col in (table_columns(c, tbl) or [])}
-        missing = needed - cols
-        if missing:
+        from src.kernel.owner_db import db_pair
+        conn, _lock = db_pair("runtime")
+
+    def _run():
+        c = conn.cursor()
+        from src.kernel.ddl_safety import table_columns
+        for tbl, needed in (
+            (CARD_TABLE, {"repo_key", "pr_number", "latest_seq", "latest_title", "latest_status",
+                          "card_status", "latest_created_at", "event_count", "payload_json"}),
+            (DIRTY_TABLE, {"repo_key", "issue_id"}),
+            (STATE_TABLE, {"repo_key", "initialized", "generation"}),
+        ):
+            cols = {str(col).lower() for col in (table_columns(c, tbl) or [])}
+            missing = needed - cols
+            if missing:
+                raise RuntimeError(
+                    f"202612230002 post_check: {tbl} missing columns {sorted(missing)}")
+        if _is_mysql_cursor(c):
+            c.execute(
+                "SELECT TRIGGER_NAME FROM information_schema.triggers "
+                "WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME IN (?,?,?)",
+                TRIGGER_NAMES)
+        else:
+            c.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' "
+                "AND name IN (?,?,?)", TRIGGER_NAMES)
+        found = {str(r[0]) for r in (c.fetchall() or [])}
+        missing_triggers = sorted(set(TRIGGER_NAMES) - found)
+        if missing_triggers:
             raise RuntimeError(
-                f"202612230002 post_check: {tbl} missing columns {sorted(missing)}")
-    log.info("202612230002 post_check passed: PR subscription summary tables present")
+                f"202612230002 post_check: missing triggers {missing_triggers}")
+        log.info("202612230002 post_check passed: PR subscription summary tables/triggers present")
+
+    if _lock is not None:
+        with _lock:
+            _run()
+    else:
+        _run()
 
 
 MIGRATION = {
@@ -605,12 +713,12 @@ MIGRATION = {
 
 
 def fetch_full_rows(c, repo_keys: list[str], pr_number: int = 0) -> list[tuple]:
-    """All card rows (with payload) for repo_keys, newest PR first."""
-    if not repo_keys:
+    """All card rows (with payload) for repo scopes, newest PR first."""
+    scopes = _scopes_of(repo_keys)
+    if not scopes:
         return []
-    placeholders = ",".join("?" * len(repo_keys))
-    clauses = [f"repo_key IN ({placeholders})"]
-    params: list = list(repo_keys)
+    clauses = [f"repo_key IN ({','.join('?' * len(scopes))})"]
+    params: list = list(scopes)
     if pr_number:
         clauses.append("pr_number=?")
         params.append(int(pr_number))
@@ -621,24 +729,28 @@ def fetch_full_rows(c, repo_keys: list[str], pr_number: int = 0) -> list[tuple]:
 
 
 def fetch_rows_by_pr_numbers(c, repo_keys: list[str], pr_numbers: list[int]) -> list[tuple]:
-    if not repo_keys or not pr_numbers:
+    scopes = _scopes_of(repo_keys)
+    if not scopes or not pr_numbers:
         return []
-    ph_r = ",".join("?" * len(repo_keys))
-    ph_p = ",".join("?" * len(pr_numbers))
+    _prs = sorted({int(n) for n in pr_numbers})
+    ph_r = ",".join("?" * len(scopes))
+    ph_p = ",".join("?" * len(_prs))
     c.execute(
         f"SELECT {_LIGHT_COLS}, payload_json FROM {CARD_TABLE} WHERE "
         f"repo_key IN ({ph_r}) AND pr_number IN ({ph_p}) ORDER BY latest_seq DESC",
-        (*repo_keys, *[int(n) for n in pr_numbers]))
+        (*scopes, *_prs))
     return c.fetchall()
 
 
 def repo_generation(c, repo_keys: list[str]) -> int:
-    if not repo_keys:
+    scopes = _scopes_of(repo_keys)
+    if not scopes:
         return 0
     try:
-        ph = ",".join("?" * len(repo_keys))
-        c.execute(f"SELECT COALESCE(MAX(generation),0) FROM {STATE_TABLE} WHERE repo_key IN ({ph})",
-                  repo_keys)
+        ph = ",".join("?" * len(scopes))
+        c.execute(
+            f"SELECT COALESCE(MAX(generation),0) FROM {STATE_TABLE} WHERE repo_key IN ({ph})",
+            scopes)
         row = c.fetchone()
         return int(row[0] or 0) if row else 0
     except Exception:
@@ -646,11 +758,19 @@ def repo_generation(c, repo_keys: list[str]) -> int:
 
 
 def has_dirty(c, repo_keys: list[str]) -> bool:
-    if not repo_keys:
+    scopes = _scopes_of(repo_keys)
+    if not scopes:
         return False
     try:
-        ph = ",".join("?" * len(repo_keys))
-        c.execute(f"SELECT 1 FROM {DIRTY_TABLE} WHERE repo_key IN ({ph}) LIMIT 1", repo_keys)
+        clauses: list[str] = []
+        params: list = []
+        for scope in scopes:
+            clause, scope_params = _scope_predicate(scope)
+            clauses.append(clause)
+            params.extend(scope_params)
+        c.execute(
+            f"SELECT 1 FROM {DIRTY_TABLE} WHERE (" + " OR ".join(clauses) + ") LIMIT 1",
+            params)
         return c.fetchone() is not None
     except Exception:
         return False
