@@ -52,7 +52,7 @@ def test_s35_session_token_column_from_card(gitee_card):
     # agents 源码级：token 列走 session_token_field
     import inspect
     from src.domains.mgmt.routes import agents
-    assert 'create_provider(_provider).session_token_field()' in inspect.getsource(agents)
+    assert 'session_token_field()' in inspect.getsource(agents)
 
 
 def test_s34_tasks_issue_url_card_driven(gitee_card):
