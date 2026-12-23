@@ -20,19 +20,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Optional
 
-from src.api.deps import require_no_session_token
+from src.api.deps import require_no_session_token_or_admin
 from src.kernel.config import log
 
 router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 
 def _require_admin(user: dict):
-    """[沙箱迁移] 校验 admin 权限——兼容旧分支 user_accounts.is_admin 语义。
-
-    main 分支无 user_accounts.is_admin 列：user dict 带 is_admin 标记（测试/内部调用）
-    直接放行；否则查 admin_accounts（main 的独立 admin 表）。
-    """
-    if user.get("is_admin", 0):
+    """校验 admin 权限：管理台 JWT（token_type=admin）、平台管理员标记或 admin_accounts.is_super。"""
+    if (user.get("is_admin") or user.get("is_platform_admin")
+            or str(user.get("token_type") or "") == "admin"):
         return
     if not user.get("id") and not user.get("username"):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
@@ -109,7 +106,7 @@ def query_sandbox_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的沙箱审计记录。"""
@@ -126,7 +123,7 @@ def query_sandbox_alerts(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的安全告警。"""
@@ -143,7 +140,7 @@ def query_external_api_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的外部 API 调用审计记录。"""
@@ -206,7 +203,7 @@ def _admin_write_audit(request: Request, user: dict, event_type: str, detail: di
 @router.get("/whitelist", operation_id="sandbox_whitelist_list")
 def list_whitelist(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出白名单规则。"""
@@ -236,7 +233,7 @@ def list_whitelist(
 def create_whitelist(
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """新增白名单规则。"""
@@ -283,7 +280,7 @@ def update_whitelist(
     rule_id: str,
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新白名单规则。"""
@@ -328,7 +325,7 @@ def update_whitelist(
 def delete_whitelist(
     rule_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """删除白名单规则。"""
@@ -359,7 +356,7 @@ def delete_whitelist(
 @router.get("/paths", operation_id="sandbox_paths_list")
 def list_paths(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出文件系统路径。"""
@@ -388,7 +385,7 @@ def list_paths(
 def create_paths(
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """新增文件系统路径。"""
@@ -418,7 +415,7 @@ def update_paths(
     path_id: str,
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新文件系统路径。"""
@@ -452,7 +449,7 @@ def update_paths(
 def delete_paths(
     path_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """删除文件系统路径。"""
@@ -472,7 +469,7 @@ def delete_paths(
 @router.get("/config", operation_id="sandbox_config_list")
 def list_config(
     runtime_id: Optional[int] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出沙箱配置。"""
@@ -503,7 +500,7 @@ def update_config(
     config_id: str,
     body: ConfigBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新沙箱配置。"""

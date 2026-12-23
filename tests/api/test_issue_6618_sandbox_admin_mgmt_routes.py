@@ -37,8 +37,8 @@ def mgmt_app():
 @pytest.fixture
 def client(mgmt_app):
     """请求级客户端（不进 lifespan）：本回归只关心路由装配与实例取用。"""
-    from src.api.deps import require_no_session_token
-    mgmt_app.dependency_overrides[require_no_session_token] = lambda: _MOCK_ADMIN
+    from src.api.deps import require_no_session_token_or_admin
+    mgmt_app.dependency_overrides[require_no_session_token_or_admin] = lambda: _MOCK_ADMIN
     yield TestClient(mgmt_app)
     mgmt_app.dependency_overrides.clear()
     for attr in ("sandbox_audit", "external_api_audit"):
