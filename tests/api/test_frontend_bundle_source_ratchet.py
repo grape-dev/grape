@@ -32,12 +32,12 @@ from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries  # noqa: E
 # 冻结：chunk -> (页面 ?v=, 注入 CSS 的 ?v=（未注入为 None）, 源内容指纹前 16 位, 源清单)
 # 任一键或源头（源指纹/源清单）变化，都必须同步改冻结表与对应页面的 ?v=。
 FROZEN = {
-    "account-view.js": ("f0da109c", None, "99eec7189cf884f0", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
-    "admin-view.js": ("d5e115fc", None, "10d2d6f8a1dd4793", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
+    "account-view.js": ("78e705c6", None, "67db61a606235b99", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
+    "admin-view.js": ("09ee2e55", None, "790845c12b10190b", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("3482ef62", None, "dd1e2b64fb7fb422", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("a8cd0e40", '4d1e2cd2', "4f5b5c5021a08565", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
     "chat-view.js": ("a931f332", None, "5f6f2dbd3bd96743", ["components/ui/TinyLoadingTip.vue", "lib/constants.js", "lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
-    "dashboard-view.js": ("d999e58b", 'c5d17172', "0d31e3bb8d0170d4", ["components/AGSearchSelect.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/branchFilter.js", "lib/credential-health.js", "lib/features.js", "lib/linked-repo.js", "lib/repo-key.js", "lib/repo-provider.js", "lib/repos-bind-handoff.js", "lib/repos-managed.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
+    "dashboard-view.js": ("2ba2d122", 'dabe2074', "99bb634dbd05b103", ["components/AGSearchSelect.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/branchFilter.js", "lib/credential-health.js", "lib/features.js", "lib/linked-repo.js", "lib/repo-key.js", "lib/repo-provider.js", "lib/repos-bind-handoff.js", "lib/repos-managed.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
     "event-view.js": ("f171ba92", 'b783a7d3', "7637837e3de4a3c8", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/constants.js", "lib/event-issue-nav.js", "lib/pollGuard.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
     "feedback-dialog.js": ("1ae3f8fb", None, "06a085e6d368285b", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
     "forgot-view.js": ("9a7dc5b3", None, "127d7af7aacb43f7", ["views/ForgotView.vue", "views/entries/forgot-view.js"]),
@@ -49,7 +49,8 @@ FROZEN = {
     "my-feedback.js": ("ab1be5a4", None, "6b92cc4fc6dd3328", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedback.vue", "views/entries/my-feedback.js"]),
     "observability-view.js": ("fb9d78d4", None, "b66cb0b612887e51", ["components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "views/ObservabilityView.vue", "views/entries/observability-view.js"]),
     "onboarding-view.js": ("b6dc49c6", 'f1928125', "283d8fea7d17641b", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
-    "organizations.js": ("97d43801", None, "d8c1e6d9fcbaaa4b", ["components/BindDialog.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "views/Organizations.vue", "views/entries/organizations.js"]),
+    "organizations.js": ("b5c153b5", None, "00b7c705c91c5a0a", ["components/BindDialog.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/authzProjection.js", "views/Organizations.vue", "views/entries/organizations.js"]),
+    "permissions-view.js": ("4b0592a8", None, "98da880f07c7db01", ["lib/authzProjection.js", "views/PermissionsView.vue", "views/entries/permissions-view.js", "views/permissions/helpers.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
     "pipeline.js": ("ca81f1ad", None, "92647ae205ec57dc", ["lib/repo-key.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
     "plugins.js": ("e15cdeaa", None, "62e39c4694d2d30a", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("d6c1c1ce", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
@@ -64,12 +65,12 @@ FROZEN = {
 # 已发布（浏览器可能已缓存）的那一版：chunk -> (页面 ?v=, 注入 CSS 的 ?v=, 源指纹, CSS 指纹)
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
-    "account-view.js": ("f0da109c", None, "99eec7189cf884f0", None),
-    "admin-view.js": ("d5e115fc", None, "10d2d6f8a1dd4793", None),
+    "account-view.js": ("78e705c6", None, "67db61a606235b99", None),
+    "admin-view.js": ("09ee2e55", None, "790845c12b10190b", None),
     "agent-view.js": ("3482ef62", None, "dd1e2b64fb7fb422", None),
     "autopilot-view.js": ("a8cd0e40", '4d1e2cd2', "4f5b5c5021a08565", '1e187642939e8e42'),
     "chat-view.js": ("a931f332", None, "5f6f2dbd3bd96743", None),
-    "dashboard-view.js": ("d999e58b", 'c5d17172', "0d31e3bb8d0170d4", 'facfd713284c0df0'),
+    "dashboard-view.js": ("2ba2d122", 'dabe2074', "99bb634dbd05b103", 'de9755270d8be26d'),
     "event-view.js": ("f171ba92", 'b783a7d3', "7637837e3de4a3c8", 'b64f5d4734656a3a'),
     "feedback-dialog.js": ("1ae3f8fb", None, "06a085e6d368285b", None),
     "forgot-view.js": ("9a7dc5b3", None, "127d7af7aacb43f7", None),
@@ -81,7 +82,8 @@ SHIPPED = {
     "my-feedback.js": ("ab1be5a4", None, "6b92cc4fc6dd3328", None),
     "observability-view.js": ("fb9d78d4", None, "b66cb0b612887e51", None),
     "onboarding-view.js": ("b6dc49c6", 'f1928125', "283d8fea7d17641b", 'a80189254212b69f'),
-    "organizations.js": ("97d43801", None, "d8c1e6d9fcbaaa4b", None),
+    "organizations.js": ("b5c153b5", None, "00b7c705c91c5a0a", None),
+    "permissions-view.js": ("4b0592a8", None, "98da880f07c7db01", None),
     "pipeline.js": ("ca81f1ad", None, "92647ae205ec57dc", None),
     "plugins.js": ("e15cdeaa", None, "62e39c4694d2d30a", None),
     "register-view.js": ("d6c1c1ce", None, "3358ffefb36ef8d4", None),

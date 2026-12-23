@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = 'bc5e3f14eda0113d'
+LOCALE_FINGERPRINT = '06b5eb994f111081'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -54,10 +54,10 @@ LOCALE_FINGERPRINT = 'bc5e3f14eda0113d'
 # 2026-12-22：对话页助手名称新增 workbench.assistant 词条，四页同步抬档。
 # 2026-12-23：Loop 阶段文案去掉「需求」前缀（理解/实施/验证），四页同步抬档。
 CACHE_VER = {
-    'index.html': ('265', '53'),
-    'admin.html': ('20261222-5', '20261114-23'),
-    'register.html': ('218', '45'),
-    'forgot.html': ('218', '45'),
+    'index.html': ('266', '53'),
+    'admin.html': ('20261222-6', '20261114-23'),
+    'register.html': ('219', '45'),
+    'forgot.html': ('219', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
