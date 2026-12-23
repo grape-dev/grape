@@ -1368,6 +1368,8 @@ jobs:
       - name: Build (vue chunks + legacy shell translation)
         working-directory: src/api/frontend/app
         run: npm run build
+      - name: Permissions view no-read branch behavior regression (tests/js)
+        run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
       # Issue #7036：在真实构建产物上跑发布门禁——壳页/entry 缓存键必须等于产物内容
