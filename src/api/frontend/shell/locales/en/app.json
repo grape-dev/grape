@@ -407,6 +407,20 @@
     "project_settings": "Project settings",
     "open_on_platform": "Open on platform"
   },
+  "workbench_menu": {
+    "title": "Customize menu",
+    "close": "Close",
+    "discover": "Discover",
+    "primary": "Primary menu",
+    "move_up": "Move up",
+    "move_down": "Move down",
+    "hint": "Drag handles to reorder or move between Primary menu / Discover",
+    "save": "Save",
+    "storage_unavailable": "Browser storage is unavailable.",
+    "reset": "Reset",
+    "cancel": "Cancel",
+    "team_space_settings": "Team space settings"
+  },
   "toast": {
     "theme_switched_default": "Switched to Default theme",
     "theme_switched_apple": "Switched to Liquid Glass theme",

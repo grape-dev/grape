@@ -432,5 +432,10 @@
   "please_fill": "Enter: ",
   "value_suffix": "value",
   "config_value": "Value",
-  "soul_unbind_option": "No skill — use a custom Soul"
+  "soul_unbind_option": "No skill — use a custom Soul",
+  "scene_owner_title": "Loop owner: {owner}",
+  "loop_stat_summary": "Requirements {total} · Closure rate {rate}%",
+  "loop_stat_issue": "Requirements",
+  "loop_stat_rate_title": "Requirement closure rate {rate}%",
+  "pr_subscription_enabled_badge": "PR subscription enabled"
 }

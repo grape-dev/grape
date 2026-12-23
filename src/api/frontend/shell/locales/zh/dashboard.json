@@ -432,5 +432,10 @@
   "please_fill": "请填入：",
   "value_suffix": "的值",
   "config_value": "配置值",
-  "soul_unbind_option": "不绑定技能，改用自定义 Soul"
+  "soul_unbind_option": "不绑定技能，改用自定义 Soul",
+  "scene_owner_title": "Loop 所有者：{owner}",
+  "loop_stat_summary": "需求量 {total} · 需求闭环率 {rate}%",
+  "loop_stat_issue": "需求",
+  "loop_stat_rate_title": "需求闭环率 {rate}%",
+  "pr_subscription_enabled_badge": "已开启 PR 订阅"
 }

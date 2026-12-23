@@ -173,6 +173,8 @@
   "sample_template": "样例项目模板",
   "featured_skills": "精选技能",
   "featured_scenes": "精选 Loop",
+  "scene_scope_official": "平台 Loop",
+  "scene_scope_repo": "仓库 Loop",
   "shuffle_featured": "换一换",
   "featured_all_shown": "精选 Loop 已全部展示",
   "all_skills": "全部技能",

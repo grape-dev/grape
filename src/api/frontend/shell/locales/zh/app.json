@@ -407,6 +407,20 @@
     "project_settings": "项目设置",
     "open_on_platform": "在平台打开"
   },
+  "workbench_menu": {
+    "title": "自定义菜单",
+    "close": "关闭",
+    "discover": "发现",
+    "primary": "一级菜单",
+    "move_up": "上移",
+    "move_down": "下移",
+    "hint": "拖动手柄可调整顺序或在「一级菜单 / 发现」间移动",
+    "save": "保存",
+    "storage_unavailable": "无法保存到浏览器，请检查存储权限。",
+    "reset": "恢复默认",
+    "cancel": "取消",
+    "team_space_settings": "团队空间设置"
+  },
   "toast": {
     "theme_switched_default": "已切换到默认风格",
     "theme_switched_apple": "已切换到 Liquid Glass 风格",

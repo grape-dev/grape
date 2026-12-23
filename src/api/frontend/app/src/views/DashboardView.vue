@@ -954,11 +954,11 @@
                 <div
                   v-if="s.created_by && loopStat(s)"
                   class="wb-loop-stat"
-                  :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
+                  :title="t('loop_stat_summary', { total: loopStat(s).total, rate: loopStat(s).rate })"
                 >
-                  <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
+                  <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStat(s).total }}</b>
                   <span class="vsep"></span>
-                  <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
+                  <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStat(s).rate })"
                     >{{ loopStat(s).rate }}<i>%</i></b
                   >
                 </div>
@@ -1029,9 +1029,9 @@
                         />
                       </svg>
                     </button>
-                    <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge lp-pr"
-                      >已开启 PR 订阅</span
-                    >
+                    <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge lp-pr">{{
+                      t('pr_subscription_enabled_badge')
+                    }}</span>
                   </div>
                   <p v-if="s.description" class="lp-desc" :title="s.description">{{ s.description }}</p>
                 </div>
@@ -1048,11 +1048,11 @@
               <span
                 v-if="s.created_by && loopStat(s)"
                 class="lp-stat"
-                :title="'需求量 ' + loopStat(s).total + ' · 需求闭环率 ' + loopStat(s).rate + '%'"
+                :title="t('loop_stat_summary', { total: loopStat(s).total, rate: loopStat(s).rate })"
               >
-                <span class="k">需求</span><b class="v">{{ loopStat(s).total }}</b>
+                <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStat(s).total }}</b>
                 <span class="vsep"></span>
-                <b class="v rate" :title="'需求闭环率 ' + loopStat(s).rate + '%'"
+                <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStat(s).rate })"
                   >{{ loopStat(s).rate }}<i>%</i></b
                 >
               </span>
@@ -2879,7 +2879,6 @@ function t(key, vars) {
     scene_view_table: '表格',
     loop_kind_rd_name: '研发',
     loop_kind_rd_tag: 'LOOP',
-    scene_owner_title: 'LOOP 所有者：{owner}',
     scene_branch_running: '当前在跑分支：{branch}',
     copy_scene: '复制 Loop',
     confirm_copy_scene: '复制 Loop',
@@ -3720,8 +3719,8 @@ function loopRingHtml(s) {
     const on = phases[i].nodes.length > 0
     return (
       `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
-      `<stop offset="0" stop-color="${on ? '#c7a2e0' : '#e4e3ec'}"/>` +
-      `<stop offset="1" stop-color="${on ? '#8145b5' : '#c8c7d4'}"/></linearGradient>`
+      `<stop offset="0" stop-color="${on ? 'var(--scope-user-1)' : 'var(--b)'}"/>` +
+      `<stop offset="1" stop-color="${on ? 'var(--pu)' : 'var(--b-strong)'}"/></linearGradient>`
     )
   }).join('')
   const arcs = LOOP_RING_ARCS.map(

@@ -5701,18 +5701,39 @@ def ensure_local_demo_repo(user_id: "str | int", repo_key: str, description: str
     """
     from src.kernel.repo_key import parse_repo_key
     _provider, owner, repo = parse_repo_key(repo_key)
+    user_created = False
+    user_changed = False
+    managed_created = False
     with db_lock:
         c = _mg_db.cursor()
+        c.execute("SELECT description, is_join FROM user_repos WHERE user_id=? AND repo_key=?",
+                  (user_id, repo_key))
+        before = c.fetchone()
+        c.execute("SELECT 1 FROM managed_repos WHERE repo_key=?", (repo_key,))
+        managed_before = c.fetchone()
         c.execute("UPDATE user_repos SET description=?, is_join=1 WHERE user_id=? AND repo_key=?",
                   (description, user_id, repo_key))
         if c.rowcount == 0:
+            user_created = True
             c.execute(
                 "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, description, is_admin, is_join) "
                 "VALUES (?,?,?,?,?,1,1)", (user_id, repo_key, owner, repo, description))
+        elif before is None or before[0] != description or not before[1]:
+            user_changed = True
         c.execute(
             "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
             (repo_key, owner, repo, f"{owner}/{repo}"))
+        managed_created = managed_before is None and c.rowcount > 0
         _mg_db.commit()
+    if user_created or user_changed or managed_created:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("repos_local_demo_ensure", user_id=user_id, operator_id=user_id,
+                      detail={"repo_key": repo_key,
+                              "user_repo": "created" if user_created else ("updated" if user_changed else "unchanged"),
+                              "managed_repo": "created" if managed_created else "existing"})
+        except Exception as e:  # noqa: BLE001 - 审计失败不回滚已成功的写
+            log.warning(f"Audit repos_local_demo_ensure failed for {repo_key}: {e}")
 
 
 def get_user_repos_synced_at(user_id: int | str) -> str:

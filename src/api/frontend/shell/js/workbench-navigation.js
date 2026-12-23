@@ -16,8 +16,9 @@
   let menuOverlay;
   let discoveryPinned = false;
 
-  function language(zh, en) {
-    return document.documentElement.lang.startsWith('en') ? en : zh;
+  function menuText(key) {
+    const full = 'app.workbench_menu.' + key;
+    return window.I18N ? window.I18N.t(full) || full : full;
   }
 
   function button(label, action) {
@@ -83,10 +84,10 @@
     header.className = 'wb-menu-head';
     const title = document.createElement('h2');
     title.id = 'wbMenuTitle';
-    title.textContent = language('自定义菜单', 'Customize menu');
+    title.textContent = menuText('title');
     const close = button('✕', closeEditor);
     close.className = 'wb-menu-close';
-    close.setAttribute('aria-label', language('关闭', 'Close'));
+    close.setAttribute('aria-label', menuText('close'));
     header.append(title, close);
     const body = document.createElement('div');
     body.className = 'wb-menu-body';
@@ -97,7 +98,7 @@
       draft.forEach((ids, groupIndex) => {
         const group = document.createElement('section');
         const heading = document.createElement('h3');
-        heading.textContent = groupIndex ? language('发现', 'Discover') : language('一级菜单', 'Primary menu');
+        heading.textContent = menuText(groupIndex ? 'discover' : 'primary');
         group.append(heading);
         group.addEventListener('dragover', event => event.preventDefault());
         group.addEventListener('drop', event => {
@@ -136,8 +137,8 @@
               render(id, 1);
             })
           ];
-          tools[0].setAttribute('aria-label', language('上移', 'Move up'));
-          tools[1].setAttribute('aria-label', language('下移', 'Move down'));
+          tools[0].setAttribute('aria-label', menuText('move_up'));
+          tools[1].setAttribute('aria-label', menuText('move_down'));
           tools[0].disabled = index === 0;
           tools[1].disabled = index === ids.length - 1;
           row.append(icon, name, ...tools, grip);
@@ -147,10 +148,7 @@
       });
       const hint = document.createElement('p');
       hint.className = 'wb-menu-hint';
-      hint.textContent = language(
-        '拖动手柄可调整顺序或在「一级菜单 / 发现」间移动',
-        'Drag handles to reorder or move between Primary menu / Discover'
-      );
+      hint.textContent = menuText('hint');
       body.append(hint);
       if (focusId) {
         const controls = body.querySelector(`[data-menu-id="${focusId}"]`).querySelectorAll('button');
@@ -159,11 +157,11 @@
       }
     }
 
-    const save = button(language('保存', 'Save'), () => {
+    const save = button(menuText('save'), () => {
       try {
         localStorage.setItem(storageKey, JSON.stringify(draft));
       } catch (_) {
-        error.textContent = language('无法保存到浏览器，请检查存储权限。', 'Browser storage is unavailable.');
+        error.textContent = menuText('storage_unavailable');
         return;
       }
       applyLayout(draft);
@@ -172,10 +170,10 @@
     save.className = 'wb-menu-save';
     const error = document.createElement('p');
     error.setAttribute('role', 'alert');
-    actions.append(button(language('恢复默认', 'Reset'), () => {
+    actions.append(button(menuText('reset'), () => {
       draft = defaults.map(group => group.slice());
       render();
-    }), button(language('取消', 'Cancel'), closeEditor), save);
+    }), button(menuText('cancel'), closeEditor), save);
     dialog.append(header, body, error, actions);
     menuOverlay = document.createElement('div');
     menuOverlay.className = 'wb-menu-overlay';
@@ -290,12 +288,13 @@
       syncLoopContext(loop, view, loopActive);
       if (view === 'observability') links.get('nav-obs-cockpit').classList.add('act');
       for (const control of document.querySelectorAll('#wbPrimary a, #wbDiscoverButton, .wb-settings-nav a')) {
-        const label = control.querySelector(language('[lang="zh"]', '[lang="en"]')).textContent;
+        const lang = document.documentElement.lang.startsWith('en') ? 'en' : 'zh';
+        const label = control.querySelector('[lang="' + lang + '"]').textContent;
         control.setAttribute('aria-label', label);
         control.title = label;
       }
       const teamSettings = document.getElementById('tbOrgBtn');
-      const teamLabel = language('团队空间设置', 'Team space settings');
+      const teamLabel = menuText('team_space_settings');
       teamSettings.setAttribute('aria-label', teamLabel);
       teamSettings.title = teamLabel;
       for (const link of document.querySelectorAll('.wb-nav a[href]')) {

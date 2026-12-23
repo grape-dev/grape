@@ -173,6 +173,8 @@
   "sample_template": "Sample Project Template",
   "featured_skills": "Featured Skills",
   "featured_scenes": "Featured Loops",
+  "scene_scope_official": "Platform Loops",
+  "scene_scope_repo": "Repo Loops",
   "shuffle_featured": "Shuffle",
   "featured_all_shown": "All featured Loops are shown",
   "all_skills": "All Skills",
