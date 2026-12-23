@@ -2,8 +2,6 @@
 
 import sqlite3
 
-import pytest
-
 
 class _FakeMysqlConn:
     dialect = "mysql"
