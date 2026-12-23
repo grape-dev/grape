@@ -23,6 +23,7 @@ import socket
 
 import copy as _copy_cache
 import functools as _ft_cache
+import inspect as _inspect_cache
 import threading as _th_cache
 import time as _time_cache
 
@@ -538,6 +539,11 @@ def _pr_event_is_failure(ev: dict) -> bool:
     return str(ev.get("status") or "") in _PR_FAILURE_STATUSES
 
 
+def _pr_failed_disposed(failed_events: list[dict], disposed_seqs: set[int]) -> bool:
+    return bool(failed_events) and all(
+        int(e.get("seq") or 0) in disposed_seqs for e in failed_events)
+
+
 def _pr_failure_reason(ev: dict) -> str:
     """从事件 failure_info 或 result 提取可读失败摘要，并复用 Issue 正文脱敏工具打码。
 
@@ -758,7 +764,7 @@ def _pr_failure_diagnosis(history: list[dict], task_map: dict, dispositions: lis
     _summary = _pr_diagnosis_summary(_facts)
     return {"facts": _facts, "unknown": _unknown, "summary": _summary,
             "suggestions": _suggestions,
-            "disposed": bool(_failed) and not _undisposed,
+            "disposed": _pr_failed_disposed(_failed, _disposed_seqs),
             "failure_events": [{
                 "seq": int(e.get("seq") or 0), "status": e.get("status"),
                 "title": e.get("title") or "", "created_at": e.get("created_at") or "",
@@ -1216,8 +1222,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
             _failed_evs = [e for e in _pr_history.get(pr_num, []) if _pr_event_is_failure(e)]
             _disposed_seqs = {int(d.get("event_seq") or 0)
                               for d in _disp_by_pr.get(pr_num, [])}
-            _disposed = bool(_failed_evs) and all(
-                int(e.get("seq") or 0) in _disposed_seqs for e in _failed_evs)
+            _disposed = _pr_failed_disposed(_failed_evs, _disposed_seqs)
             if _task_status == "failed" and _disposed:
                 _task_status = "disposed"
             items.append(_pr_subscription_card(
@@ -5989,6 +5994,10 @@ def _cached_repo_list(ttl: float = 5.0):
     def deco(fn):
         _cache: dict = {}
         _lock = _th_cache.Lock()
+        try:
+            _fields_pos = list(_inspect_cache.signature(fn).parameters).index("fields")
+        except (TypeError, ValueError):
+            _fields_pos = -1
 
         def _fresh_hit(_key, _now):
             _hit = _cache.get(_key)
@@ -5998,6 +6007,11 @@ def _cached_repo_list(ttl: float = 5.0):
 
         @_ft_cache.wraps(fn)
         def wrapper(*args, **kwargs):
+            _fields_val = kwargs.get("fields")
+            if _fields_val is None and _fields_pos >= 0 and len(args) > _fields_pos:
+                _fields_val = args[_fields_pos]
+            if _fields_val == "basic":
+                return fn(*args, **kwargs)
             _u = kwargs.get("user") or {}
             _uid = (_u.get("id") if isinstance(_u, dict) else None) or ""
             # 组织上下文参与缓存键：同一用户同一仓库在个人空间/不同团队组织下

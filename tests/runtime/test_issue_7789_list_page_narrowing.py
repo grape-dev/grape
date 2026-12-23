@@ -283,3 +283,41 @@ def test_light_query_disposed_parity_and_uses_separate_cache_key(_pr_db, monkeyp
     narrowed = ri._query_pr_subscription_events(
         [PR_DB_RK], cache=True, light=True, pr_numbers=[2])
     assert [c["number"] for c in narrowed] == [2]
+
+
+def test_basic_fields_bypasses_stale_list_cache(monkeypatch):
+    import src.domains.runtime.issues_center as ic
+    import src.domains.mgmt.user.org_db as orgdb
+    import src.domains.runtime.routes.issues as ri
+
+    state = {"status": "active", "calls": 0}
+
+    def _tasks(*a, **k):
+        state["calls"] += 1
+        return [{"id": 1, "repo_key": REPO, "issue_number": 31, "number": 31,
+                 "title": "dup", "state": "open", "status": state["status"],
+                 "created_at": "2026-01-05 00:00:00"}]
+
+    monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
+    monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
+    monkeypatch.setattr(ic, "_query_tasks", _tasks)
+    monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": 1)
+    monkeypatch.setattr(ri, "_repo_scene_options", lambda o, r, q="": [])
+    monkeypatch.setattr(ri, "_query_pr_subscription_events",
+                        lambda *a, **k: [])
+    monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
+    monkeypatch.setattr(ic, "_build_creator_filter", lambda a, clauses, params: None)
+    monkeypatch.setattr(orgdb, "is_org_personal", lambda org_id: True)
+
+    params = dict(status="", sort_order="desc", mode="time", assignees="", creators="",
+                  q="", statuses="", scene_id="", page=1, per_page=50,
+                  recent_terminal=None, include_deleted=0, include_synthetic=0,
+                  fields="basic", user={"id": 1, "org_id": 0})
+    first = ri.list_repo_issues("own", "repo7789basic", **params)
+    assert first["issues"] == [
+        {"number": 31, "title": "dup", "state": "open", "status": "active"}]
+
+    state["status"] = "pending_review"
+    second = ri.list_repo_issues("own", "repo7789basic", **params)
+    assert second["issues"][0]["status"] == "pending_review"
+    assert state["calls"] == 2
