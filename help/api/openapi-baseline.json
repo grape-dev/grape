@@ -19248,7 +19248,7 @@
           "scenes"
         ],
         "summary": "List scenes with pipeline",
-        "description": "Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.",
+        "description": "Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort/created_by like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.",
         "operationId": "scenes_with_pipeline",
         "parameters": [
           {
@@ -19310,6 +19310,17 @@
               "pattern": "^(id|latest)$",
               "default": "id",
               "title": "Sort"
+            }
+          },
+          {
+            "name": "created_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Created By"
             }
           }
         ],
@@ -29872,6 +29883,856 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/autopilot/tasks": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "List Tasks",
+        "description": "列出自动化任务（按 repo_key 筛选，校验仓库归属）。",
+        "operationId": "list_tasks_api_autopilot_tasks_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "按仓库筛选",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "按仓库筛选"
+          },
+          {
+            "name": "enabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按启用状态筛选 (0/1)",
+              "title": "Enabled"
+            },
+            "description": "按启用状态筛选 (0/1)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Create Task",
+        "description": "创建自动化任务。",
+        "operationId": "create_task_api_autopilot_tasks_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTaskBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/skill-candidates": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "List Skill Candidates",
+        "description": "Autopilot 定时任务的技能候选（Issue #6274 问题 4）。\n\n与场景/节点技能下拉不同：定时任务是仓库级共享配置，候选**包含当前仓库 repo 级技能\n（不限 agent_type）** 与 official/本人 user 的通用技能（agent_type 空或 auto）。\n「留空 Skill」仍表示纯指令模式（仅 API 级写，无 git workflow）。",
+        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "搜索词（skill_name/display_name/description）",
+              "default": "",
+              "title": "Q"
+            },
+            "description": "搜索词（skill_name/display_name/description）"
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "按作用域过滤：repo / official / user；空 = 不过滤",
+              "default": "",
+              "title": "Scope"
+            },
+            "description": "按作用域过滤：repo / official / user；空 = 不过滤"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/tasks/{task_id}": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Get Task",
+        "description": "获取单个自动化任务详情。",
+        "operationId": "get_task_api_autopilot_tasks__task_id__get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Update Task",
+        "description": "更新自动化任务（部分更新）。",
+        "operationId": "update_task_api_autopilot_tasks__task_id__put",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTaskBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Delete Task",
+        "description": "删除自动化任务（同时删除关联执行记录）。",
+        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/tasks/{task_id}/trigger": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Trigger Task",
+        "description": "手动触发自动化任务执行。",
+        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/executions": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "List Executions",
+        "description": "查询执行日志（可按 task_id / status 筛选，分页）。\n\nIssue #258: 响应增加 agent_task_ids 字段（老流水线任务，通过 issue_number + repo_key 关联）。\nIssue #261: 响应增加 agent_task_id 字段（单 agent 定时任务，日志查看入口）。\nIssue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，\n不再裸用 event_seq 反查。",
+        "operationId": "list_executions_api_autopilot_executions_get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按任务 ID 筛选",
+              "title": "Task Id"
+            },
+            "description": "按任务 ID 筛选"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按状态筛选",
+              "title": "Status"
+            },
+            "description": "按状态筛选"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/executions/{exec_id}/findings": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Get Findings",
+        "description": "获取执行结果的问题列表。",
+        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
+        "parameters": [
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Exec Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/executions/{exec_id}/dispatch": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Dispatch Finding",
+        "description": "将某个 finding 派发为真实 Issue，走完整流水线。",
+        "operationId": "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post",
+        "parameters": [
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Exec Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/tasks/{task_id}/subscribe": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Subscribe Task",
+        "description": "订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。",
+        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Unsubscribe Task",
+        "description": "退订任务飞书通知（幂等：不存在也返回成功）。",
+        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/tasks/{task_id}/subscription": {
+      "get": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Get Subscription",
+        "description": "查询当前用户对此任务的订阅状态（详情页按钮渲染用）。",
+        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/autopilot/polish": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Polish Instruction",
+        "description": "用 LLM 润色巡检指令，返回优化后的指令内容。",
+        "operationId": "polish_instruction_api_autopilot_polish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolishBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/admin/sandbox/audit/{task_id}": {
       "get": {
         "tags": [
@@ -38593,6 +39454,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -38607,6 +39469,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -38621,6 +39484,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -38640,6 +39504,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -38684,6 +39549,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -38734,6 +39600,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -38748,6 +39615,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -38808,6 +39676,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -38889,6 +39758,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -38903,6 +39773,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -46643,6 +47514,16 @@
       "/api/authz/simulate-key",
       "/api/authz/simulate-role",
       "/api/authz/subjects/upsert",
+      "/api/autopilot/executions",
+      "/api/autopilot/executions/{exec_id}/dispatch",
+      "/api/autopilot/executions/{exec_id}/findings",
+      "/api/autopilot/polish",
+      "/api/autopilot/skill-candidates",
+      "/api/autopilot/tasks",
+      "/api/autopilot/tasks/{task_id}",
+      "/api/autopilot/tasks/{task_id}/subscribe",
+      "/api/autopilot/tasks/{task_id}/subscription",
+      "/api/autopilot/tasks/{task_id}/trigger",
       "/api/chat/file/{conv_id}/{filename}",
       "/api/chat/tasks/{task_id}/cancel",
       "/api/devbox/credentials",
@@ -46922,7 +47803,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 494,
+  "x-endpoint-count": 504,
   "x-groups": [
     "a2a",
     "agents",
@@ -46964,8 +47845,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "83bf9fe944",
-  "x-generated-at": "2026-12-23T03:20:22.802461+00:00",
-  "change_reason": "A14: API Key 管理端点恢复 JWT+API Key（require_no_session_token），契约 x-token-scope 由 dual 修正为 user_only",
-  "updated_at": "2026-12-23T03:20:56.032662+00:00"
+  "x-source-commit": "b0f910448",
+  "x-generated-at": "2026-12-23T10:29:38.286876+00:00",
+  "change_reason": "docs(api): document organization owner transfer endpoint and refresh OpenAPI contract baseline",
+  "updated_at": "2026-12-23T10:31:34.066945+00:00"
 }
