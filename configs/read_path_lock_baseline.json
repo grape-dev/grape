@@ -1,5 +1,5 @@
 {
-  "total": 247,
+  "total": 246,
   "items": {
     "src/domains/runtime/a2a_dispatch.py::_a2a_session_route": 1,
     "src/domains/runtime/a2a_dispatch.py::_a2a_sre_subscribed": 1,
@@ -41,7 +41,6 @@
     "src/domains/runtime/engine/service.py::_complete_task_post_hooks": 1,
     "src/domains/runtime/engine/service.py::_enqueue_target_is_sandbox": 1,
     "src/domains/runtime/engine/service.py::_env_visibility_allows": 1,
-    "src/domains/runtime/engine/service.py::_fail_task_event_finalize": 1,
     "src/domains/runtime/engine/service.py::_fail_task_stale_report_guard": 1,
     "src/domains/runtime/engine/service.py::_handle_vod_recommend_complete": 2,
     "src/domains/runtime/engine/service.py::_remote_runtime_ready": 2,

@@ -66,3 +66,17 @@ def test_initial_repo_gate_passes():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.main([]) == 0
+
+
+def test_dotted_permission_string_is_not_treated_as_write_sql(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    _write(src, "c.py", '''
+def read_only(c, user):
+    check_repo_write_access(user, "repo", "repo.issue.update")
+    with db_lock:
+        c.execute("SELECT 1 FROM issue")
+        return c.fetchone()
+''')
+    mod = _load(monkeypatch, src, tmp_path / "baseline.json")
+    assert mod.main([]) == 1

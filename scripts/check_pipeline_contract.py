@@ -81,6 +81,23 @@ SPLIT_MODULE_RULES = {
 }
 SPLIT_STAGE_MAX_LINES = 150
 SPLIT_ENTRY_MAX_LINES = 80
+SPLIT_LEGACY_LONG_FUNCS = {
+    "src/domains/runtime/engine/service.py": frozenset({
+        "enqueue_task", "_check_stale_queued_tasks", "claim_by_tag", "claim",
+        "_update_task_status_once", "_cascade_event_terminal_impl",
+        "_recover_stale_dispatched", "_create_auto_advance_a2a", "requeue_task",
+        "report_messages", "_auto_advance_after_complete",
+        "sync_task_session_token", "reap_stale_runtimes",
+    }),
+    "src/domains/runtime/routes/events.py": frozenset({
+        "get_event_detail", "_run_conversation", "_execute_conv_task", "list_events",
+    }),
+    "src/domains/runtime/routes/webhook.py": frozenset({
+        "a2a_status_endpoint", "_a2a_qa_verdict_skip_response",
+        "a2a_base_sha_resolve_endpoint", "_a2a_qa_review_skip_response",
+        "_a2a_guard_skip_response", "_a2a_skip_response",
+    }),
+}
 
 
 def _check_split_module(path: Path, tree: ast.Module, rule: dict) -> list[str]:
@@ -107,6 +124,17 @@ def _check_split_module(path: Path, tree: ast.Module, rule: dict) -> list[str]:
         lines = fn.end_lineno - fn.lineno + 1
         if lines > SPLIT_STAGE_MAX_LINES:
             errors.append(f"{rel}:{fn.lineno}: {name} 阶段函数 {lines} 行"
+                          f"（上限 {SPLIT_STAGE_MAX_LINES}）")
+    legacy_long = SPLIT_LEGACY_LONG_FUNCS.get(str(rel), frozenset())
+    registered = set(stage_names) | set(rule["entries"])
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name in registered or node.name in legacy_long:
+            continue
+        lines = node.end_lineno - node.lineno + 1
+        if lines > SPLIT_STAGE_MAX_LINES:
+            errors.append(f"{rel}:{node.lineno}: 未登记辅助函数 {node.name} {lines} 行"
                           f"（上限 {SPLIT_STAGE_MAX_LINES}）")
     for name in rule["entries"]:
         fn = funcs.get(name)

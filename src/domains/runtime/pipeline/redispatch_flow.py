@@ -716,13 +716,13 @@ def _redispatch_running_after_plugin(state):
 
 
 def _redispatch_queued_task_reuse(state):
-    _stopped, _value = _redispatch_queued_task_reuse_part_a(state)
+    _stopped, _value = _redispatch_queued_task_reuse_rebind(state)
     if _stopped:
         return True, _value
-    return _redispatch_queued_task_reuse_part_b(state)
+    return _redispatch_queued_task_reuse_direct_trigger(state)
 
 
-def _redispatch_queued_task_reuse_part_a(state):
+def _redispatch_queued_task_reuse_rebind(state):
     # Issue #521：queued 任务重派 → 同一事务内原子复用原任务行（更新 runtime_id 等派发目标字段）。
     # 旧实现把 queued 落入"终态/缺失"分支：enqueue 新任务 + 保留旧 queued 行 → 同一事件两个
     # 可领取副本，且回执仍返回旧 task_id。复用原行天然无双副本、无 ID 漂移；env/prompt/skill/
@@ -845,7 +845,7 @@ def _redispatch_queued_task_reuse_part_a(state):
     return False, None
 
 
-def _redispatch_queued_task_reuse_part_b(state):
+def _redispatch_queued_task_reuse_direct_trigger(state):
     _q_be = _q_evt = _q_rk = None
     ev.log.info(f"[redispatch] seq={state.seq} queued reuse: task {state.task_id} reassigned rid={state._q_rid}")
     # 本机 direct 引擎（cid=0 且 rid>0）→ 直接触发执行，复用行无需 worker 认领
@@ -1321,8 +1321,8 @@ REDISPATCH_EVENT_STAGE_HELPERS = (
     _redispatch_running_plugin_switch,
     _redispatch_running_after_plugin,
     _redispatch_queued_task_reuse,
-    _redispatch_queued_task_reuse_part_a,
-    _redispatch_queued_task_reuse_part_b,
+    _redispatch_queued_task_reuse_rebind,
+    _redispatch_queued_task_reuse_direct_trigger,
     _redispatch_reuse_task,
     _redispatch_resolve_replay_prompt,
     _redispatch_reuse_task_pool_binding,
@@ -1332,69 +1332,69 @@ REDISPATCH_EVENT_STAGE_HELPERS = (
 )
 
 _REDISPATCH_EVENT_ANNOTATIONS = dict(
-    _be=str,
-    _binding_info=dict,
-    _bte=Callable,
-    _cid=int,
-    _clear_authorized=bool,
-    _cwd=str,
-    _effective_engine_id=int,
-    _effective_task_id=str,
-    _en=Callable,
-    _evt=dict,
-    _evt_row_type=str,
-    _evt_type=str,
-    _execute_agent=Callable,
-    _fallback_missed_reason=str,
-    _frk=Callable,
-    _hide_local_engine_253=bool,
-    _is_local_direct=bool,
-    _is_plugin=bool,
+    _be=str | None,
+    _binding_info=dict | None,
+    _bte=Callable | None,
+    _cid=int | None,
+    _clear_authorized=bool | None,
+    _cwd=str | None,
+    _effective_engine_id=int | None,
+    _effective_task_id=str | None,
+    _en=Callable | None,
+    _evt=dict | None,
+    _evt_row_type=str | None,
+    _evt_type=str | None,
+    _execute_agent=Callable | None,
+    _fallback_missed_reason=str | None,
+    _frk=Callable | None,
+    _hide_local_engine_253=bool | None,
+    _is_local_direct=bool | None,
+    _is_plugin=bool | None,
     _json=object,
-    _new_task_id=str,
-    _orig_rid=int,
-    _pool_253=str,
-    _pool_253_authoritative=bool,
-    _pool_ids_253=list,
-    _prior_task=dict,
-    _prompt_source=str,
-    _q_hide_local=bool,
-    _q_rid=int,
-    _rebuild_env=dict,
-    _res=dict,
-    _rid=int,
-    _rk=str,
-    _rp_sel_253=str,
-    _sel_mode_253=bool,
-    _sid=str,
-    _skill_name=str,
-    _smv=Callable,
+    _new_task_id=str | None,
+    _orig_rid=int | None,
+    _pool_253=str | None,
+    _pool_253_authoritative=bool | None,
+    _pool_ids_253=list | None,
+    _prior_task=dict | None,
+    _prompt_source=str | None,
+    _q_hide_local=bool | None,
+    _q_rid=int | None,
+    _rebuild_env=dict | None,
+    _res=dict | None,
+    _rid=int | None,
+    _rk=str | None,
+    _rp_sel_253=str | None,
+    _sel_mode_253=bool | None,
+    _sid=str | None,
+    _skill_name=str | None,
+    _smv=Callable | None,
     _time=object,
-    _tok_reissue=dict,
+    _tok_reissue=dict | None,
     c=object,
     c3=object,
     db=object,
     db_lock=object,
-    evt=dict,
-    get_agent_workdir=Callable,
-    get_task=Callable,
-    is_plugin_mode=Callable,
-    old=dict,
-    pick_engine=Callable,
-    clear_self_loop=bool,
-    local_only=bool,
-    reason=str,
-    refresh_binding=bool,
-    skip_debounce=bool,
-    reissue_task_session_token=Callable,
-    requeue_task=Callable,
-    reset_event_terminal=Callable,
-    runtime_credential_id=Callable,
+    evt=dict | None,
+    get_agent_workdir=Callable | None,
+    get_task=Callable | None,
+    is_plugin_mode=Callable | None,
+    old=dict | None,
+    pick_engine=Callable | None,
+    clear_self_loop=bool | None,
+    local_only=bool | None,
+    reason=str | None,
+    refresh_binding=bool | None,
+    skip_debounce=bool | None,
+    reissue_task_session_token=Callable | None,
+    requeue_task=Callable | None,
+    reset_event_terminal=Callable | None,
+    runtime_credential_id=Callable | None,
     seq=int,
-    set_meta_value=Callable,
-    start_direct_agent=Callable,
-    task_id=str,
-    task_status=str,
+    set_meta_value=Callable | None,
+    start_direct_agent=Callable | None,
+    task_id=str | None,
+    task_status=str | None,
     user=dict,
 )
 

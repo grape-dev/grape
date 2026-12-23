@@ -143,6 +143,17 @@ def test_split_stage_extra_optional_param_is_rejected():
     assert any("_stage_a" in e for e in errors)
 
 
+def test_split_unregistered_helper_over_line_limit_is_rejected():
+    body = "".join("    x = 1\n" for _ in range(151))
+    errors = _split_errors(
+        "X_STAGE_FUNCS = (_stage_a,)\n"
+        "def _stage_a(state):\n    pass\n"
+        "def unregistered_helper():\n" + body +
+        "def entry_fn():\n    pass\n"
+    )
+    assert any("未登记辅助函数" in e and "unregistered_helper" in e for e in errors)
+
+
 def test_split_stage_locals_snapshot_is_rejected():
     errors = _split_errors(
         "X_STAGE_FUNCS = (_stage_a,)\n"

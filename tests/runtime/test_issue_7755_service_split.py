@@ -163,3 +163,112 @@ def test_handoff_validate_scene_short_circuits_on_missing_scene(monkeypatch):
         issue_sync_anchor=None, force=False)
     assert webhook._handoff_validate_scene(state) == {
         "ok": False, "error": "target_scene_not_found"}
+
+
+def test_state_annotations_match_declared_and_optional_values():
+    handoff = typing.get_type_hints(webhook.CrossPipelineHandoffState)
+    assert handoff["guard_state"] == dict | None
+    assert handoff["degraded"] == dict | None
+    assert handoff["workspace_strict"] is str
+    assert handoff["issue_sync_anchor"] == dict | None
+    complete = typing.get_type_hints(service.CompleteTaskState)
+    assert complete["usage"] == dict | None
+    assert complete["task_errors"] == list | None
+    assert complete["task"] == dict | None
+    fail = typing.get_type_hints(service.FailTaskState)
+    assert fail["task_errors"] == list | None
+    assert fail["archived_hint"] == dict | None
+    redispatch = typing.get_type_hints(redispatch_flow.RedispatchEventState)
+    assert redispatch["_prior_task"] == dict | None
+    assert redispatch["seq"] is int
+
+
+def _handoff_state(**overrides):
+    fields = dict(
+        repo_key=REPO, issue_number="7755", target_scene_id="s",
+        target_node="vod", carried_context={}, target_assignee="",
+        engine_config=None, context="ctx", repository="test7755/repo",
+        account="actor", source_seq=0, guard_state=None, degraded=None,
+        workspace_strict="", queue_requested=False, queue_explicit=False,
+        issue_sync_anchor=None, force=False)
+    fields.update(overrides)
+    return webhook.CrossPipelineHandoffState(**fields)
+
+
+def test_handoff_validate_scene_short_circuits_on_missing_node(monkeypatch):
+    monkeypatch.setattr(
+        "src.domains.mgmt.pipeline_config.get_pipeline_config",
+        lambda *a, **kw: {"display_name": "S", "nodes": [{"id": "other"}]})
+    monkeypatch.setattr(
+        "src.domains.mgmt.pipeline_config.scene_exists_in_repo",
+        lambda *a, **kw: True)
+    state = _handoff_state()
+    assert webhook._handoff_validate_scene(state) == {
+        "ok": False, "error": "target_scene_missing_node"}
+    assert state.target_scene_name == "S"
+
+
+def test_handoff_duplicate_guard_short_circuits_running_event(monkeypatch):
+    monkeypatch.setattr(webhook, "_has_active_a2a_event", lambda *a, **kw: 9)
+    monkeypatch.setattr(
+        webhook, "_duplicate_a2a_original_refs", lambda *a, **kw: "ref-9")
+    state = _handoff_state()
+    assert webhook._handoff_duplicate_guard(state) == {
+        "ok": False, "error": "duplicate_handoff", "original_event": "ref-9"}
+
+
+def test_handoff_claim_anchor_short_circuits_duplicate(monkeypatch):
+    import src.api.a2a_handoff_anchor as anchor
+    monkeypatch.setattr(
+        anchor, "claim_issue_sync_anchor",
+        lambda *a, **kw: ("duplicate", {"seq": 12}))
+    monkeypatch.setattr(anchor, "record_issue_sync_anchor_skip", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        webhook, "_duplicate_a2a_original_refs", lambda *a, **kw: "ref-12")
+    state = _handoff_state(issue_sync_anchor={"key": "k"})
+    assert webhook._handoff_claim_anchor(state) == {
+        "ok": False, "error": "issue_sync_already_handed_off",
+        "existing_seq": 12, "original_event": "ref-12", "issue_sync_key": "k"}
+
+
+def test_redispatch_missing_event_failure_propagates(monkeypatch):
+    from fastapi import HTTPException
+    def _raise(seq):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到"})
+    monkeypatch.setattr(events, "_load_event", _raise)
+    with pytest.raises(HTTPException) as exc:
+        redispatch_flow.redispatch_event_impl(seq=7755099, user={"id": 1})
+    assert exc.value.status_code == 404
+
+
+def test_redispatch_finalize_success_receipt_marks_reissue(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "src.domains.runtime.event_store.reset_event_terminal",
+        lambda seq: calls.append(("reset", seq)))
+    monkeypatch.setattr(
+        service, "reissue_task_session_token",
+        lambda tid, clear_on_failure=False: {"token": "", "snapshot": "snap"})
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.set_meta_value", lambda k, v: None)
+    monkeypatch.setattr(
+        events, "_mark_reissue_success", lambda seq: calls.append(("mark", seq)))
+    monkeypatch.setattr(
+        events, "_redispatch_binding_extra", lambda info, engine_id: {"engine": engine_id})
+    monkeypatch.setattr(
+        events, "_redispatch_success",
+        lambda task_id, event_seq, **kw: {
+            "status": "redispatched", "task_id": task_id, "event_seq": event_seq, **kw})
+    state = redispatch_flow.RedispatchEventState(
+        seq=7755100, user={"username": "u"})
+    state._effective_task_id = "t-7755"
+    state._effective_engine_id = 7
+    state._binding_info = {"binding_source": "snapshot", "effective_skill": "coding"}
+    state._prior_task = None
+    state.evt = {"seq": 7755100, "repo_key": REPO, "issue_id": "#7755",
+                 "agent_type": "coding"}
+    stopped, out = redispatch_flow._redispatch_finalize(state)
+    assert stopped is True
+    assert out["status"] == "redispatched" and out["task_id"] == "t-7755"
+    assert out["token_snapshot"] == "snap" and out["engine"] == 7
+    assert calls == [("reset", 7755100), ("mark", 7755100)]

@@ -23,18 +23,18 @@
 
 ## 门禁 / 基线说明
 - `check_pipeline_contract.py` 新增 `SPLIT_MODULE_RULES` 覆盖上述入口、阶段与辅助函数；
-  阶段/辅助函数统一拒绝 `**kwargs`，拆分模块整模块扫描 `locals()` 与 `**kwargs`
+  阶段/辅助函数统一拒绝 `**kwargs` 且受 150 行上限（未登记顶层辅助函数同样受限，既有大函数登记豁免），拆分模块整模块扫描 `locals()` 与 `**kwargs`
   （容器构造 `__init__(**fields)` 白名单，历史遗留转发函数/既有 `locals()` 原样登记）。
 - 四个状态容器均提供 annotations overrides（`_COMPLETE_TASK_ANNOTATIONS` /
   `_FAIL_TASK_ANNOTATIONS` / `_REDISPATCH_EVENT_ANNOTATIONS` /
-  `_CROSS_PIPELINE_HANDOFF_ANNOTATIONS`），不再全量退化为 `Any`；`RedispatchEventState`
-  由 202 slots 收敛到 64 slots，仅函数内使用的瞬态字段改回阶段局部变量，未使用槽位删除。
-- `configs/read_path_lock_baseline.json` 的 `total` 241→247（净 +6）为重分类而非新增锁调用：
-  `service.py` 新增 3 个拆分后锁块归属（`_complete_task_post_hooks`、
-  `_fail_task_event_finalize`、`_fail_task_stale_report_guard`），`redispatch_flow.py`
+  `_CROSS_PIPELINE_HANDOFF_ANNOTATIONS`），不再全量退化为 `Any`，可选字段按实际传值标 `| None`；
+  `RedispatchEventState` 由 202 slots 收敛到 64 slots，仅函数内使用的瞬态字段改回阶段局部变量，未使用槽位删除。
+- `configs/read_path_lock_baseline.json` 的 `total` 241→246（净 +5）为重分类而非新增锁调用：
+  `service.py` 新增 2 个拆分后锁块归属（`_complete_task_post_hooks`、
+  `_fail_task_stale_report_guard`；`_fail_task_event_finalize` 的只读查询改用 `runtime_read`，不计入锁基线），`redispatch_flow.py`
   承接 4 个迁移锁块（`_history_prompt_lookup`、`_redispatch_prepare_replay_task`、
   `_redispatch_reuse_task_plugin_select`、`_redispatch_reuse_task_pool_binding`），
-  `events.py` 移除 1 个迁移项（`_history_prompt_lookup`），合计 +3+4-1=+6；
+  `events.py` 移除 1 个迁移项（`_history_prompt_lookup`），合计 +2+4-1=+5；
   原有锁块总数与形态不变。`configs/import_boundaries_baseline.json`
   将 `events.py` 减少的 2 处 `src.api` 导入迁移到 `redispatch_flow.py`，总数不变。
 
