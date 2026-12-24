@@ -32,6 +32,30 @@ def _is_gitlab(provider: str) -> bool:
     return str(getattr(card, "dialect", "") or "").strip().lower() == "gitlab"
 
 
+def _scheme(provider: str) -> str:
+    card = _platform_card(provider)
+    scheme = str(getattr(card, "scheme", "") or "").strip().lower()
+    return scheme if scheme in ("http", "https") else "https"
+
+
+def repo_url(repo_key: str) -> str:
+    """仓库根网页地址；无平台卡/参数不完整返回空串。"""
+    provider, owner, name = parse_repo_key(str(repo_key or ""))
+    host = _host(provider)
+    if not (host and owner and name):
+        return ""
+    return f"{_scheme(provider)}://{host}/{owner}/{name}"
+
+
+web_root_url = repo_url
+
+
+def issue_path_segment(repo_key: str) -> str:
+    """Issue 路径段：GitLab 方言带 `/-/`，其余平台为 `issues`。"""
+    provider, _owner, _name = parse_repo_key(str(repo_key or ""))
+    return "-/issues" if _is_gitlab(provider) else "issues"
+
+
 def issue_url(repo_key: str, issue_number) -> str:
     """Issue 浏览器地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
@@ -39,8 +63,8 @@ def issue_url(repo_key: str, issue_number) -> str:
     ident = native_issue_number(issue_number)
     if not (host and owner and name) or str(ident) == "":
         return ""
-    segment = "-/issues" if _is_gitlab(provider) else "issues"
-    return f"https://{host}/{owner}/{name}/{segment}/{ident}"
+    segment = issue_path_segment(repo_key)
+    return f"{_scheme(provider)}://{host}/{owner}/{name}/{segment}/{ident}"
 
 
 def pr_url(repo_key: str, pr_number) -> str:
@@ -54,10 +78,10 @@ def pr_url(repo_key: str, pr_number) -> str:
     if not (host and owner and name) or num <= 0:
         return ""
     if _is_gitlab(provider):
-        return f"https://{host}/{owner}/{name}/-/merge_requests/{num}"
+        return f"{_scheme(provider)}://{host}/{owner}/{name}/-/merge_requests/{num}"
     if str(provider or "").lower() == "gitee":
-        return f"https://{host}/{owner}/{name}/pulls/{num}"
-    return f"https://{host}/{owner}/{name}/pull/{num}"
+        return f"{_scheme(provider)}://{host}/{owner}/{name}/pulls/{num}"
+    return f"{_scheme(provider)}://{host}/{owner}/{name}/pull/{num}"
 
 
 def file_url(repo_key: str, path: str, ref: str = "") -> str:
@@ -70,4 +94,4 @@ def file_url(repo_key: str, path: str, ref: str = "") -> str:
     branch = quote(str(ref or "").strip() or "main", safe="")
     rel_q = quote(rel, safe="/")
     segment = "-/blob" if _is_gitlab(provider) else "blob"
-    return f"https://{host}/{owner}/{name}/{segment}/{branch}/{rel_q}"
+    return f"{_scheme(provider)}://{host}/{owner}/{name}/{segment}/{branch}/{rel_q}"

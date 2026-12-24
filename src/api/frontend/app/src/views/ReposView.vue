@@ -609,11 +609,11 @@ function platformName(r) {
   return typeof window.platformLabel === 'function' ? window.platformLabel(prov) : prov
 }
 function repoUrl(r) {
+  if (r && r.web_url) return r.web_url
   const prov = repoProvider(r)
   const fn = r.full_name || (r.owner ? r.owner + '/' + r.name : '')
-  // 域名走平台目录（platform-icons.js），未知平台兜底 gitcode
-  const dom = (typeof window.platformHost === 'function' ? window.platformHost(prov) : '') || 'gitcode.com'
-  return 'https://' + dom + '/' + fn
+  const url = typeof window.platformRepoUrl === 'function' ? window.platformRepoUrl(prov, fn) : ''
+  return url || '#'
 }
 
 // ── user / platforms ──

@@ -737,6 +737,13 @@ def repo_pr_url(repo_key: str, pr_number) -> str:
     return _impl(repo_key, pr_number)
 
 
+def repo_url(repo_key: str) -> str:
+    """平台卡驱动的仓库根浏览器地址（跨域只读口）。"""
+    from src.domains.mgmt.repo_web_urls import repo_url as _impl
+
+    return _impl(repo_key)
+
+
 def repo_issue_url(repo_key: str, issue_number) -> str:
     """平台卡驱动的 Issue 浏览器地址（runtime 收口评论跨域只读口）。"""
     from src.domains.mgmt.repo_web_urls import issue_url as _impl

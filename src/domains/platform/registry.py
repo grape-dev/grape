@@ -39,6 +39,8 @@ def _descriptors_from_tables() -> "list[dict] | None":
         # 表里根本没有行 = 未迁移/空表 → None（允许调用方回退平台卡）
         return None
 
+    from src.domains.runtime.public import platform_scheme_from_endpoints
+
     out = []
     for r in rows:
         # 有行但 enabled=0 → 跳过并继续；若全部 skipped，out == [] 就是"用户面空目录"
@@ -56,6 +58,10 @@ def _descriptors_from_tables() -> "list[dict] | None":
             "provider": provider,
             "name": str(getattr(r, "name", "") or provider),
             "host": host,
+            "scheme": platform_scheme_from_endpoints(
+                str(getattr(r, "api_base", "") or ""),
+                str(getattr(r, "download_base", "") or ""),
+            ),
             "dialect": str(getattr(r, "dialect", "") or ""),
             "brand_color": str(getattr(r, "brand_color", "") or ""),
             "pat_create_url": pat_url,
@@ -75,6 +81,7 @@ def _descriptors_from_cards() -> "list[dict]":
             "provider": provider,
             "name": card.name,
             "host": card.host,
+            "scheme": card.scheme,
             "dialect": card.dialect,
             "brand_color": card.brand_color,
             "pat_create_url": f"https://{card.host}{_DEFAULT_PAT_PATH}",

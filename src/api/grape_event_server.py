@@ -85,7 +85,8 @@ app.include_router(webhook.router)
 server_common.include_selected(app, events.router, methods={"POST"}, paths=("/terminate", "/redispatch"))
 
 # Issue 事件入队（POST /api/issues/{owner}/{repo}，设计 §5.5）
-server_common.include_selected(app, issues.router, methods={"POST"}, paths=("/api/issues/{owner}/{repo}",))
+server_common.include_selected(app, issues.router, methods={"POST"}, paths=(
+    "/api/issues/{owner}/{repo}", "/api/issues/{owner:path}/{repo}"))
 
 server_common.init_process_db()
 

@@ -6485,3 +6485,7 @@ def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
 
 # ── Issue #501：单场景引擎在线状态（按需探测，从 with-pipeline 抽出） ──────────
 # 由 weekly-10 迁入（原实现 src/api/routes/scenes.py）。
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

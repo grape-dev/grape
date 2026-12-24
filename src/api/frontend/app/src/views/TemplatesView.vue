@@ -563,12 +563,12 @@ function localPreview(id) {
 }
 
 function tplUrl(x) {
-  let u = x.html_url || ''
+  let u = x.html_url || x.web_url || ''
   if (!u && x.source_repo) {
     u =
-      'https://' +
-      ((typeof window.platformHost === 'function' && window.platformHost(x.source_platform)) || 'gitcode.com') +
-      '/' + x.source_repo
+      (typeof window.platformRepoUrl === 'function' &&
+        window.platformRepoUrl(x.source_platform, x.source_repo)) ||
+      ''
   } else if (!u && x.source === 'local') {
     u = 'https://gitcode.com/grape-dev/grape-template/tree/main/' + (x.id || '')
   }
