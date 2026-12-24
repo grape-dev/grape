@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -141,3 +145,36 @@ def test_grant_and_subject_upsert_audit_unchanged(audit_env):
     assert grant.detail["operator_id"] == "7"
     assert grant.actor.id == "7"
     assert grant.actor.type == "user"
+
+
+def test_api_key_grants_revoke_records_real_operator(api_client, monkeypatch):
+    from src.api import authz_local, db_setup
+
+    client, writer = api_client
+    monkeypatch.setattr(db_setup, "db", SimpleNamespace(
+        execute=lambda sql, params: SimpleNamespace(fetchone=lambda: ("9",)),
+    ))
+    monkeypatch.setattr(db_setup, "db_lock", threading.RLock())
+
+    scope = f"org:{ORG}"
+    suffix = hashlib.sha1(scope.encode("utf-8")).hexdigest()[:10]
+    code = f"key-77-{suffix}"
+    authz_local.upsert_subject("key:77", "service")
+    authz_local.upsert_role(code, ORG, {"capabilities": ["repo.code.read"]})
+    authz_local.grant(subject="key:77", bundle=code, scope=scope, org_id=ORG, granted_by="9")
+    writer.events.clear()
+
+    res = client.put("/api/authz/api-keys/77/grants", json={
+        "org_id": ORG, "scope": scope, "capabilities": [],
+    })
+    assert res.status_code == 200, res.text
+    assert res.json()["revoked"] is True
+
+    revokes = [e for e in writer.events if e.event_type == "authz_revoke"]
+    assert len(revokes) == 1
+    event = revokes[0]
+    assert event.actor.id == "9"
+    assert event.actor.type == "user"
+    assert event.detail["operator_id"] == "9"
+    assert event.detail["operator_type"] == "user"
+    assert event.detail["operator_source"] == "jwt"
