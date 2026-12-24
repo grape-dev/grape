@@ -402,7 +402,10 @@ def _mgmt_rows(sql: str, params: tuple = ()) -> list:
         with user_db.db_lock:
             cur = user_db.db.cursor()
             cur.execute(sql, params)
-            return list(cur.fetchall())
+            rows = []
+            while row := cur.fetchone():
+                rows.append(row)
+        return rows
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] mgmt query failed: {exc}")
         return []
