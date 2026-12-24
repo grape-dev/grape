@@ -85,6 +85,7 @@ _REF_404_TTL_MAX = 300
 # 单进程负缓存常驻内存与命中率未实测 → <undecided: 10000 条常驻内存与 404 命中率实测>。
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
+REF_404_PERMANENT_TTL = 24 * 60 * 60
 
 
 def _ref_404_max_entries() -> int:
@@ -127,8 +128,9 @@ def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
     return None
 
 
-def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True) -> dict:
-    ttl = ref_404_neg_cache_ttl()
+def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
+                     ttl: "int | None" = None) -> dict:
+    ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
     now = time.monotonic()
@@ -658,7 +660,9 @@ class VcsApiClient:
             f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data,
             form=_form, timeout=timeout)
 
-    def get_issue(self, issue_number: int, timeout: float = 30.0) -> dict:
+    def get_issue(self, issue_number: int, timeout: float = 30.0, *,
+                  quiet_404: bool = False,
+                  neg_cache_ttl: "int | None" = None) -> dict:
         from src.kernel.repo_key import to_repo_key
         _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
         _cached = get_cached_ref_404(_rk, issue_number)
@@ -670,9 +674,9 @@ class VcsApiClient:
         if isinstance(d, dict) and "error" not in d:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
-            # 上游明确 404 = ref_not_found：写入负缓存（落 1 条可归因告警）
             return remember_ref_404(_rk, issue_number,
-                                    str(d.get("detail", "") or ""))
+                                    str(d.get("detail", "") or ""),
+                                    warn=not quiet_404, ttl=neg_cache_ttl)
         return d
 
     def _ability(self, name: str, default: bool = False) -> bool:
