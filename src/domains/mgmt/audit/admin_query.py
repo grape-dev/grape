@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
-from src.kernel.audit.privacy import encrypt_field, unprotect_row
 
 from .query import _normalize_time
 
@@ -22,19 +21,6 @@ def _add_eq(where: list[str], params: list[Any], column: str, value: str) -> Non
     if value and str(value).strip():
         where.append(f"{column} = ?")
         params.append(str(value).strip())
-
-
-def _add_eq_encrypted(where: list[str], params: list[Any], column: str, value: str) -> None:
-    if not value or not str(value).strip():
-        return
-    raw = str(value).strip()
-    encrypted = encrypt_field(raw)
-    if encrypted and encrypted != raw:
-        where.append(f"({column} = ? OR {column} = ?)")
-        params.extend([raw, encrypted])
-    else:
-        where.append(f"{column} = ?")
-        params.append(raw)
 
 
 def _int(value: Any) -> int:
@@ -73,7 +59,7 @@ def _usernames(conn: Any, items: list[dict[str, Any]]) -> None:
 
 
 def _row_to_item(raw: dict[str, Any], *, include_hashes: bool = False) -> dict[str, Any]:
-    plain = unprotect_row(raw)
+    plain = raw
     item: dict[str, Any] = {
         "id": _int(plain.get("id")),
         "seq": _int(plain.get("seq")),
@@ -145,10 +131,6 @@ def query(conn: Any, *, page: int = 0, size: int = QUERY_DEFAULT_LIMIT,
             " WHERE g.id = audit_logs.actor_id AND g.username LIKE ?)"
         )
         params.extend([like, like, like])
-        encrypted_ids: list[str] = []
-        exact = encrypt_field(actor.strip())
-        if exact:
-            encrypted_ids.append(exact)
         try:
             cur = conn.cursor()
             try:
@@ -161,25 +143,21 @@ def query(conn: Any, *, page: int = 0, size: int = QUERY_DEFAULT_LIMIT,
                 cur.close()
         except Exception:
             account_ids = []
-        for account_id in account_ids:
-            encrypted = encrypt_field(account_id)
-            if encrypted and encrypted not in encrypted_ids:
-                encrypted_ids.append(encrypted)
-        if encrypted_ids:
-            placeholders = ",".join("?" for _ in encrypted_ids)
+        if account_ids:
+            placeholders = ",".join("?" for _ in account_ids)
             actor_clause += (
                 f" OR actor_id IN ({placeholders})"
                 f" OR operator_id IN ({placeholders})"
                 f" OR subject_id IN ({placeholders})"
             )
-            params.extend(encrypted_ids * 3)
+            params.extend(account_ids * 3)
         actor_clause += ")"
         where.append(actor_clause)
 
     _add_in(where, params, "result", result)
     _add_in(where, params, "op_type", op_type)
     _add_eq(where, params, "target_type", target_type)
-    _add_eq_encrypted(where, params, "target_id", target_id)
+    _add_eq(where, params, "target_id", target_id)
     if trace_id and trace_id.strip():
         where.append("trace_id LIKE ?")
         params.append(f"%{trace_id.strip()}%")

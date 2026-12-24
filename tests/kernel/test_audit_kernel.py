@@ -109,10 +109,22 @@ def test_mask_payload_redacts_secrets_and_pii():
     assert "tk_hidden" not in str(masked["msg"])
     assert "alice@example.com" not in str(masked["props"])
     assert "dev-secret-123" not in str(masked["device_id"])
-    assert masked["user_id"].startswith("enc:v2:")
+    assert masked["user_id"] == "u***3"
     assert "u-123" not in str(masked["user_id"])
-    assert masked["client_ip"].startswith("enc:v2:")
+    assert masked["client_ip"] == "203.0.113.*"
     assert "203.0.113.9" not in str(masked["client_ip"])
+
+
+def test_ip_mask_and_pseudonym_ref():
+    from src.kernel.audit.privacy import ip_ref, mask_ip
+
+    assert mask_ip("203.0.113.9") == "203.0.113.*"
+    assert mask_ip("2001:db8:abcd:1234::1") == "2001:0db8:abcd::/48"
+    assert mask_ip("203.0.113.*") == "203.0.113.*"
+    ref = ip_ref("203.0.113.9")
+    assert ref and len(ref) == 32
+    assert ref == ip_ref("203.0.113.9")
+    assert "203.0.113.9" not in ref
 
 
 def test_mask_text_and_body_redact_free_text_ip():

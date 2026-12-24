@@ -60,6 +60,7 @@ class AuditEvent:
     result: str = "success"
     detail: dict[str, Any] = field(default_factory=dict)
     ip: str = ""
+    ip_hash: str = ""
     method: str = ""
     route: str = ""
     operation_id: str = ""
@@ -89,6 +90,7 @@ class AuditEvent:
             "user_id": self.subject_id or "0",
             "operator_id": self.actor.id or "0",
             "ip": self.ip,
+            "ip_hash": self.ip_hash,
             "detail": self.detail,
             "created_at": _local_ts(),
             "ts_utc": self.ts_utc,
@@ -141,6 +143,7 @@ class AuditEvent:
             result=str(row.get("result") or "success"),
             detail=detail,
             ip=str(row.get("ip") or ""),
+            ip_hash=str(row.get("ip_hash") or ""),
             method=str(row.get("method") or ""),
             route=str(row.get("route") or ""),
             operation_id=str(row.get("operation_id") or ""),

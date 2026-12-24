@@ -131,11 +131,10 @@ def mask_value(kind: str, value: Any, *, hmac_secret: bytes | None) -> Any:
     if kind == "phone":
         return mask_phone(value)
     if kind == "ip":
-        from .privacy import encrypt_field
-        return encrypt_field(value)
+        from .privacy import mask_ip
+        return mask_ip(value)
     if kind == "identifier":
-        from .privacy import encrypt_field
-        return encrypt_field(value)
+        return mask_identifier(value)
     return value
 
 

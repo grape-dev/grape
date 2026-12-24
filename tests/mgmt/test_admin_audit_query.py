@@ -1,7 +1,6 @@
 import sqlite3
 
 from src.domains.mgmt.audit.admin_query import get, query
-from src.kernel.audit.privacy import encrypt_field
 
 
 def _db():
@@ -19,12 +18,10 @@ def _db():
     )
     conn.execute("CREATE TABLE grape_accounts (id TEXT, username TEXT)")
     conn.execute("INSERT INTO grape_accounts VALUES ('u1', 'alice')")
-    actor = encrypt_field("u1")
-    ip = encrypt_field("203.0.113.9")
     conn.execute(
         "INSERT INTO audit_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (1, 1, "e1", "http_write", "runtime", actor, "user", "0", "u2",
-         "create", "user", encrypt_field("u2"), "org/repo", ip, "POST",
+        (1, 1, "e1", "http_write", "runtime", "u1", "user", "0", "u2",
+         "create", "user", "u2", "org/repo", "203.0.113.*", "POST",
          "/api/issues/org/repo", "issues_create", 200, "success", 12, "",
          "decorator", "ua", "t1", "s1", "r1", "2026-12-24 00:00:00",
          "2026-12-24 00:00:00", 1, '{"title":"demo"}', "p1", "h1"),
@@ -50,7 +47,7 @@ def test_admin_audit_query_filters_and_decrypts():
     assert item["actorId"] == "u1"
     assert item["actorUsername"] == "alice"
     assert item["subjectId"] == "u2"
-    assert item["ip"] == "203.0.113.9"
+    assert item["ip"] == "203.0.113.*"
     assert item["targetId"] == "u2"
 
     system = query(conn, actor_scope="system")

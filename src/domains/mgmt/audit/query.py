@@ -69,20 +69,8 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
                           ("target_id", target_id), ("trace_id", trace_id),
                           ("request_id", request_id)):
         if value:
-            if column in ("actor_id", "target_id"):
-                from src.kernel.audit.privacy import encrypt_field
-
-                encrypted = encrypt_field(value)
-                raw = str(value)
-                if encrypted and encrypted != raw:
-                    where.append(f"({column} = ? OR {column} = ?)")
-                    params.extend([encrypted, raw])
-                else:
-                    where.append(f"{column} = ?")
-                    params.append(raw)
-            else:
-                where.append(f"{column} = ?")
-                params.append(str(value))
+            where.append(f"{column} = ?")
+            params.append(str(value))
     if q:
         like = f"{str(q).strip()}%"
         where.append(
@@ -125,9 +113,6 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
 def _row_to_item(columns: list[str], row: Any, *, mask: bool,
                  hmac_secret: bytes | None) -> dict:
     raw = dict(zip(columns, row))
-    from src.kernel.audit.privacy import unprotect_row
-
-    raw = unprotect_row(raw)
     item = {name: raw.get(name, "") for name in _EXPORT_COLUMNS}
     detail = raw.get("detail") or "{}"
     if isinstance(detail, str):
