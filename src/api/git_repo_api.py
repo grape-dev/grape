@@ -57,6 +57,7 @@ from src.kernel.credential_errors import (
     attribute_message,
     auth_failure_fields,
 )
+from src.kernel import config as _kconfig
 from src.kernel.config import log
 from src.kernel.pat_fallback_notice import (
     reset_notice as _reset_credential_notice,
@@ -5749,6 +5750,108 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
     log.info(f"pulls refresh {owner}/{repo}#{number}: refreshed={_refreshed} "
              f"stale={bool(_before)} head={(_detail.get('head') or {}).get('sha', '')[:12]}")
     return _detail
+
+
+def _materialize_allowed_roots() -> list:
+    """物化目标目录白名单（Issue #6807）：工作区 + 临时目录，可用 env 追加。
+
+    服务端按请求里的 `dir` 落盘，不能成为任意路径写原语；只允许平台工作区与本机
+    临时目录，运维需要额外根目录时用 ``GRAPE_MATERIALIZE_ROOTS``（os.pathsep 分隔）。
+    """
+    roots: list = []
+    raw = (os.environ.get("GRAPE_MATERIALIZE_ROOTS") or "").strip()
+    if raw:
+        roots.extend(p for p in raw.split(os.pathsep) if p.strip())
+    roots.append(getattr(_kconfig, "WORKSPACE_DIR", "") or "")
+    import tempfile
+    roots.append(tempfile.gettempdir())
+    out = []
+    for r in roots:
+        if not r:
+            continue
+        try:
+            out.append(os.path.realpath(os.path.expanduser(r)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning(f"materialize: ignoring invalid allowed root {r!r}: {exc}")
+    return out
+
+
+def _materialize_dir_guard(raw_dir: str) -> str:
+    raw = str(raw_dir or "").strip()
+    if not raw:
+        # realpath("") 会落到服务端 CWD 并通过白名单；空 dir 必须显式拒绝。
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir is required and must be an absolute path"})
+    if not os.path.isabs(raw):
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir must be an absolute path supplied by the caller"})
+    target = os.path.realpath(os.path.expanduser(raw))
+    if not target:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir must be an absolute path supplied by the caller"})
+    for root in _materialize_allowed_roots():
+        if target == root or target.startswith(root + os.sep):
+            if target == root:
+                raise HTTPException(status_code=422, detail={
+                    "code": 422, "error_code": "materialize_dir_invalid",
+                    "message": "dir must be a subdirectory, not a materialize root"})
+            return target
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "materialize_dir_outside_roots",
+        "message": ("dir is outside the allowed materialize roots; set "
+                    "GRAPE_MATERIALIZE_ROOTS on the server to extend them"),
+        "dir": target})
+
+
+@router.post("/{owner}/{repo}/pulls/{number}/materialize", operation_id="gitrepo_pulls_materialize",
+             summary="Materialize PR head tree",
+             description=("Issue #6807: materializes the PR head tree to a writable directory without "
+                          "depending on any workspace gitdir being writable. `sha` defaults to the current "
+                          "pulls get head.sha; `dir` is required and must be under a server materialize "
+                          "root. Each written file is verified against its git blob id; `content_verified` "
+                          "is false when any entry could not be materialized or was skipped, and no tree "
+                          "is exported in that case. Writes the tree, a detached `.git/HEAD` pointing at "
+                          "the reviewed commit, and a manifest; returns the file count, content digest and "
+                          "the `git rev-parse HEAD` metadata sha. The live PR head is re-read and any drift "
+                          "is reported (head_drift/live_head_sha)."))
+@audited
+def materialize_pull(owner: str, repo: str, number: int,
+                     sha: str = Query("", description="PR head sha; empty resolves via pulls get"),
+                     dir: str = Query(..., description="target writable directory (absolute)"),
+                     user: dict = Depends(get_current_user_or_api_key),
+                     p: str = Depends(_provider)):
+    # A9: 写服务端文件系统（落盘 tree + manifest），必须 pulls:write 鉴权——
+    # 只读 token 不得通过 materialize 写盘。上游内容读取本身只读，但落盘动作
+    # 是写通道，按最严能力位收敛。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    _token = _repo_token(owner, repo, user, p)
+    _sha = (sha or "").strip()
+    if not _sha:
+        _detail = _vcs_req(p, "GET",
+                           _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+        _sha = str(((_detail or {}).get("head") or {}).get("sha") or "").strip()
+    if not _sha:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "pr_head_unresolved",
+            "message": "pulls get returned an empty head.sha; pass sha explicitly"})
+    target = _materialize_dir_guard(dir)
+    from src.domains.runtime.engine.repogit import materialize_delivery_tree
+    res = materialize_delivery_tree(_repo_key_for(p, owner, repo), _sha, target,
+                                    token=_token, pr_number=str(number))
+    if not res.get("ok") or not res.get("content_verified"):
+        _why = (res.get("reason") or ("tree_not_content_verified"
+                                      if res.get("ok") else "unknown"))
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "error_code": "materialize_failed",
+            "message": "materialize failed: " + str(_why),
+            **res})
+    log.info(f"pulls materialize {owner}/{repo}#{number}: sha={_sha[:12]} "
+             f"dir={target} files={res.get('files')} "
+             f"measured={str(res.get('measured_sha') or '')[:12]}")
+    return res
 
 
 @router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request",

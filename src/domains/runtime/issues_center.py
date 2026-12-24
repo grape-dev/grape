@@ -50,7 +50,7 @@ from src.kernel import task_conversation_metrics
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 from src.api.pipeline_constants import (
     DEDUP_TERMINAL_ISSUE_STATUSES, DEDUP_TERMINAL_TASK_STATUSES,
-    FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES)
+    FAILED_ISSUE_STATUS, PAUSED_ISSUE_STATUSES, RESUMABLE_ISSUE_STATUSES)
 from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITLE_FIELDS_MAX
 
 # Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
@@ -63,6 +63,8 @@ _PROGRESS_SOURCE_STATUSES = (
 # 而漏掉 awaiting_input，留下 status 不收敛、stage 被推进到 done 的错位。
 CONFIRMABLE_ISSUE_STATUSES = tuple(
     s for s in RESUMABLE_ISSUE_STATUSES if s != FAILED_ISSUE_STATUS)
+_DONE_STAGE_INCONSISTENT_STATUSES = ("pending_review",) + tuple(PAUSED_ISSUE_STATUSES)
+_RESUME_FALLBACK_STAGES = ("awaiting_input", "pending_review", "done")
 _PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
 # 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
 _FINALIZE_SOURCE_STATUSES = tuple(
@@ -1406,12 +1408,106 @@ def writeback_issue_on_pr_merged(repo_key: str, issue_ref, pr_number=0,
 
 # 进入 pending_review 时可能写入的哨兵 owner_agent（非真实流水线节点）；
 # resume 回落 stage 时不能直接采用，避免阶段取值非法。
-_RESUME_STAGE_SENTINELS = ("", "bot_takeover", "issue_closed", "pending_review")
+_RESUME_STAGE_SENTINELS = ("", "bot_takeover", "issue_closed", "pending_review", "done")
 
 def _resume_stage(owner_agent: str) -> str:
     """pending_review 恢复到哪个阶段：真实节点用 owner_agent，哨兵回落到默认首节点 issue。"""
     _owner = (owner_agent or "").strip()
     return "issue" if _owner in _RESUME_STAGE_SENTINELS else _owner
+
+def _resume_stage_target(owner_agent: str) -> tuple[str, str]:
+    """在途等待态回落的目标 stage 与保留的 owner。"""
+    _owner = (owner_agent or "").strip()
+    return _resume_stage(_owner), _owner
+
+def _reconcile_fetch_candidates(limit: int, repo_key: str) -> list:
+    """拉取 stage=done 但 status 仍在途的错位单候选行。"""
+    _ph = ",".join("?" for _ in _DONE_STAGE_INCONSISTENT_STATUSES)
+    _sql = (
+        "SELECT repo_key, issue_number, status, owner_agent FROM issue "
+        f"WHERE stage='done' AND status IN ({_ph}) "
+    )
+    _params: tuple = tuple(_DONE_STAGE_INCONSISTENT_STATUSES)
+    if repo_key:
+        _sql += "AND repo_key=? "
+        _params += (repo_key,)
+    _sql += "ORDER BY id LIMIT ?"
+    _params += (int(limit),)
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute(_sql, _params)
+            return c.fetchall()
+    except Exception as e:  # noqa: BLE001 - 自愈是旁路，失败不阻塞巡检
+        log.warning(f"reconcile done-stage inconsistency: read failed: {e}")
+        return []
+
+
+def _reconcile_check_row(repo_key: str, issue_number: int) -> tuple[str, str] | None:
+    """回读单行当前 status/stage；读取失败返回 None。"""
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute(
+                "SELECT status, stage FROM issue WHERE repo_key=? AND issue_number=?",
+                (repo_key, issue_number))
+            _current = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 读失败跳过该行，下轮重试
+        log.warning(f"reconcile done-stage inconsistency: {repo_key}/#{issue_number} "
+                    f"recheck failed: {e}")
+        return None
+    return ((_current[0] if _current else "") or "").strip(), \
+           ((_current[1] if _current else "") or "").strip()
+
+
+def _reconcile_write_and_verify(repo_key: str, issue_number: int,
+                                target: str, owner: str) -> bool:
+    """写入 stage 并回读验证；成功返回 True。"""
+    from src.api.session_store import set_issue_stage
+    try:
+        set_issue_stage(repo_key, f"#{issue_number}", target, owner)
+    except Exception as e:  # noqa: BLE001 - 单行失败继续处理其余行
+        log.warning(f"reconcile done-stage inconsistency: {repo_key}/#{issue_number} "
+                    f"stage write failed: {e}")
+        return False
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute(
+                "SELECT stage FROM issue WHERE repo_key=? AND issue_number=?",
+                (repo_key, issue_number))
+            _row = c.fetchone()
+        _written = ((_row[0] if _row else "") or "").strip()
+    except Exception as e:  # noqa: BLE001 - 回读失败按未自愈处理，下轮重试
+        log.warning(f"reconcile done-stage inconsistency: {repo_key}/#{issue_number} "
+                    f"readback failed: {e}")
+        return False
+    if _written != target:
+        log.warning(f"reconcile done-stage inconsistency: {repo_key}/#{issue_number} "
+                    f"stage write did not apply (want={target}, got={_written or 'empty'})")
+        return False
+    return True
+
+
+def reconcile_done_stage_inconsistency(limit: int = 500, repo_key: str = "") -> int:
+    """巡检自愈：回落在途待人工/待审核却 stage=done 的错位单，返回实际回落行数。"""
+    rows = _reconcile_fetch_candidates(limit, repo_key)
+    if not rows:
+        return 0
+    healed = 0
+    for _repo_key, issue_number, status, owner_agent in rows:
+        if is_issue_delivery_terminal(_repo_key, issue_number):
+            continue
+        _checked = _reconcile_check_row(_repo_key, issue_number)
+        if _checked is None:
+            continue
+        _cur_status, _cur_stage = _checked
+        if _cur_status not in _DONE_STAGE_INCONSISTENT_STATUSES or _cur_stage != "done":
+            continue
+        _target, _owner = _resume_stage_target(owner_agent)
+        if not _reconcile_write_and_verify(_repo_key, issue_number, _target, _owner):
+            continue
+        healed += 1
+        log.warning(f"reconcile done-stage inconsistency: {_repo_key}/#{issue_number} "
+                    f"status={status} stage=done → stage={_target} (owner={_owner or '-'})")
+    return healed
 
 def _resume_issue_rows(repo_key: str, issue_number: int, from_statuses: tuple,
                        new_stage: str = "", new_owner: str = "",
@@ -1463,11 +1559,11 @@ def _resume_issue_rows(repo_key: str, issue_number: int, from_statuses: tuple,
             if new_stage:
                 _target_stage = new_stage
                 _target_owner = new_owner or _owner
-            elif fallback_pending_review_stage and _stage in ("pending_review", "awaiting_input"):
-                # 等待澄清态（stage=awaiting_input）恢复后阶段必须回到 owner 节点：只翻 status 时
-                # 阶段仍停在 awaiting_input，而 _STAGE_EVENT_AGENT_MAP 没有该列，评论恢复后照旧
-                # no route 跳过。
-                _target_stage = _resume_stage(_owner)
+            elif fallback_pending_review_stage and _stage in _RESUME_FALLBACK_STAGES:
+                # 等待澄清态（stage=awaiting_input）或 stage=done 恢复后阶段必须回到 owner
+                # 节点：只翻 status 时阶段仍停在 awaiting_input/done，而 _STAGE_EVENT_AGENT_MAP
+                # 没有 awaiting_input 列且 done 不分发评论。
+                _target_stage, _target_owner = _resume_stage_target(_owner)
             if _target_stage:
                 c.execute(
                     "UPDATE issue SET stage=?, owner_agent=? "
@@ -1513,7 +1609,8 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
             # 同步（幂等，重复写同值不影响一致性）。
             try:
                 from src.api.session_store import set_issue_stage
-                set_issue_stage(repo_key, f"#{issue_number}", _resume_stage(_owner), _owner)
+                _fallback_stage, _fallback_owner = _resume_stage_target(_owner)
+                set_issue_stage(repo_key, f"#{issue_number}", _fallback_stage, _fallback_owner)
             except Exception as _se:
                 log.warning(f"resume waiting: sync task status failed "
                             f"{repo_key}/#{issue_number}: {_se}")
@@ -4137,6 +4234,33 @@ def _pr_related_issue_nums(pr: dict) -> set:
     return nums
 
 
+def _pr_related_issue_refs(pr: dict) -> set:
+    """PR ↔ Issue 关联编号（``int | str``）：结构化信号 + 标题 + 正文。
+
+    与 ``_pr_related_issue_nums``（纯数字、正文不参与、供对账派发）并列：交付核实
+    要按平台原生形态匹配 gitee 字母数字 ident（``#IL2G9R``），数字平台结果与旧函数
+    一致。正文参与是本函数的契约（Spec #6748：关联声明可能只写在 PR 正文），派发
+    路径仍走旧函数，不据此把事件派发到无关 Issue（Issue #6615）。PR 自身编号排除，
+    避免同号碰撞。
+    """
+    refs: set = set()
+    if not isinstance(pr, dict):
+        return refs
+    try:
+        from src.domains.runtime.vcs.issue_ref_filter import (
+            extract_related_issue_refs, extract_structured_pr_issue_refs)
+        refs.update(extract_structured_pr_issue_refs(pr))
+        refs.update(extract_related_issue_refs(str(pr.get("title") or "")))
+        refs.update(extract_related_issue_refs(str(pr.get("body") or "")))
+    except Exception:
+        return refs
+    try:
+        own = int(pr.get("number") or 0)
+    except (TypeError, ValueError):
+        own = 0
+    return {ref for ref in refs if ref != own}
+
+
 def _find_open_prs_for_issue(client, issue_number: int) -> list:
     """扫描仓库 open PR 列表，返回与 issue 关联的 PR（分页有界，best-effort）。"""
     matched = []
@@ -4567,7 +4691,7 @@ def _cleanup_issue_attachments(repo_key: str, issue_number):
         log.warning(f"Attachment cleanup failed: {_e}")
 
 def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: str = "issue_comment",
-                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = False,
+                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = True,
                        completed_reason: "str | None" = None, stage_agent: str = "user"):
     """Issue 评论确认完成 → 关闭该 issue 所有 active 任务 + stage=done
 
@@ -4590,7 +4714,7 @@ def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: s
             (reason, repo_key, issue_number, *statuses))
         affected = c.rowcount
         _rt_db.commit()
-    if affected or not skip_stage_if_no_change:
+    if affected > 0 or not skip_stage_if_no_change:
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", "done", stage_agent)
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")

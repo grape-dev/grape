@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     session_last_error_code VARCHAR(48) DEFAULT '', -- 最近一次 session 失败分类
     session_last_failure_at VARCHAR(64) DEFAULT '', -- 最近一次失败时间（UTC ISO）
     session_last_success_at VARCHAR(64) DEFAULT '', -- 最近一次建会话成功时间
+    credential_circuit_open INTEGER DEFAULT 0,
+    credential_circuit_opened_at VARCHAR(64) DEFAULT '',
+    credential_circuit_closed_at VARCHAR(64) DEFAULT '',
     llm_provider_ok INTEGER DEFAULT 1,              -- 注册/启用期 provider 校验（0=不进池）
     llm_provider_reason VARCHAR(255) DEFAULT '',    -- provider 缺失原因
     -- Issue #5326：引擎级「是否参与广播」开关（1=参与广播池认领，默认开）。

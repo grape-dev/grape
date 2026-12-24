@@ -296,3 +296,10 @@ def test_typing_sent_on_inbound():
 
     asyncio.run(run())
     assert sender.typing and sender.typing[0][0] == "alice@im.wechat"
+
+def test_placeholder_token_raises_permanent_before_connecting():
+    """bot_token == app_id 是未完成绑定：不得连上去吃 ret=-14 暂停，直接拒连。"""
+    ch = WechatChannel(_cfg(token="ib-1"), FakeSender())
+    with pytest.raises(PermanentChannelError):
+        asyncio.run(ch.connect(CancelContext()))
+    assert ch.connected is False

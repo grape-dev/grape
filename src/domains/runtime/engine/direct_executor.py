@@ -1526,6 +1526,7 @@ if (_delivery_ctx or _pr_num) else "",
     # 信号终止常发生在引擎完成输出后的进程清理阶段，不应判为失败。
     _fake_completion = False
     _completion_verdict = None
+    _post_error = None
     if exit_code == 0 or (has_output and exit_code < 0):
         new_status = "completed"
         if exit_code < 0:
@@ -1717,6 +1718,13 @@ if (_delivery_ctx or _pr_num) else "",
     except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
         _asb_reason = None
         log.warning(f"Exec agent: account security detect failed for seq={seq}: {_asbe}")
+    if new_status == "completed" and int(exit_code or 0) == 0:
+        from src.domains.runtime.engine.service import (
+            _recover_completion_write_error)
+        _recovered = _recover_completion_write_error(
+            result_text, runtime_id=runtime_id, task_id=task_id or "")
+        _post_error = _recovered["post_error"]
+        result_text = _recovered["result_text"]
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
@@ -1865,6 +1873,22 @@ if (_delivery_ctx or _pr_num) else "",
         except Exception as _ase:
             _fail_errors_json = json.dumps([_asb_reason], ensure_ascii=False)
             log.warning(f"Exec agent: account security errors merge failed seq={seq}: {_ase}")
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.service import (
+            _completion_post_error_error_entry, _task_errors_json)
+        _post_entry = _completion_post_error_error_entry(_post_error, agent_type)
+        try:
+            _merged = []
+            if task_id:
+                _merged = [e for e in (_task_errors_json(task_id) or [])
+                           if str(e).strip()]
+            _merged.append(_post_entry)
+            _fail_errors_json = json.dumps(
+                (_merged[:1] + _merged[1:][-4:]) if len(_merged) > 5 else _merged,
+                ensure_ascii=False)
+        except Exception as _pse:
+            _fail_errors_json = json.dumps([_post_entry], ensure_ascii=False)
+            log.warning(f"Exec agent: post error merge failed seq={seq}: {_pse}")
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     # Issue #7434：交付核实条目作为一手归因证据随收尾进入归因，phase_label 由
     # build_failure_info 按 phase 派生。
@@ -1911,13 +1935,24 @@ if (_delivery_ctx or _pr_num) else "",
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.service import (
+            _completion_post_error_failure_info, _merge_preserving_failure_info)
+        _failure_info_arg = _merge_preserving_failure_info(
+            _failure_info_arg, _completion_post_error_failure_info(_post_error))
     # 事件侧账号安全拦截按 failed 归档（任务侧是 blocked「需人工处理」）。
     _event_status = "failed" if new_status in ("failed", "blocked") else new_status
+    _category_kw = {}
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.finish_reason_terms import (
+            FINISH_COMPLETED_WITH_ERRORS)
+        _category_kw["failure_category"] = FINISH_COMPLETED_WITH_ERRORS
     if task_id:
         from src.domains.runtime.engine.service import update_task_status
         if _fail_errors_json is not None:
             update_task_status(task_id, new_status, exit_code=exit_code,
-                               result_text=result_text, errors=_fail_errors_json)
+                               result_text=result_text, errors=_fail_errors_json,
+                               **_category_kw)
             # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
             # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
             # 只落库不通知，用户在 IM 侧看不到任务挂了。
@@ -1932,7 +1967,8 @@ if (_delivery_ctx or _pr_num) else "",
                 except Exception as _ne:
                     log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
         else:
-            update_task_status(task_id, new_status, exit_code=exit_code, result_text=result_text)
+            update_task_status(task_id, new_status, exit_code=exit_code,
+                               result_text=result_text, **_category_kw)
             # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
             if new_status == "failed":
                 try:
@@ -1946,7 +1982,8 @@ if (_delivery_ctx or _pr_num) else "",
                     log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
     else:
         _update_direct_task(seq, new_status, exit_code=exit_code,
-                            result_text=result_text, errors=_fail_errors_json)
+                            result_text=result_text, errors=_fail_errors_json,
+                            failure_category=_category_kw.get("failure_category"))
     _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
     _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
                          duration=duration, agent_logs=agent_logs, completed_at=completed_at,
@@ -1964,7 +2001,7 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: direct linked PR submit failed: {_le}")
 
     # 多任务模式：父任务 Issue Agent 完成后 → stage=done（不 A2A coding，子任务由 webhook 自动触发）
-    if new_status == "completed" and agent_type == "issue" and issue_id:
+    if new_status == "completed" and agent_type == "issue" and issue_id and not _post_error:
         try:
             from src.api.session_store import is_subtask_mode_enabled, set_issue_stage
             if is_subtask_mode_enabled(repo_key, issue_id):
@@ -2045,7 +2082,7 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"scene deploy_url register failed: {_e}")
 
     # Issue #51: SRE（最后节点）完成后 → 设 stage=pending_review 等待开发者审核
-    if new_status == "completed" and agent_type == "sre" and issue_id:
+    if new_status == "completed" and agent_type == "sre" and issue_id and not _post_error:
         try:
             from src.api.session_store import get_issue_stage, set_issue_stage
             _st = get_issue_stage(repo_key, issue_id)
@@ -2063,7 +2100,7 @@ if (_delivery_ctx or _pr_num) else "",
     # （Issue #3482 第四轮 Required：本钩子原在 event_pipeline 旧副本收尾清单内，随
     #   #699 唯一实现迁移搬回此处——与 worker 端 complete_task() 的 pending_review 钩子
     #   同口径，恢复 a2a_dispatch / events(redispatch) / webhook 三入口的人工闸。）
-    if new_status == "completed" and issue_id and agent_type:
+    if new_status == "completed" and issue_id and agent_type and not _post_error:
         try:
             from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
@@ -2074,7 +2111,7 @@ if (_delivery_ctx or _pr_num) else "",
 
     # Issue #2118/#2270：本地 direct 收尾也按场景 next/handoff 自动推进，与远程
     # worker 的 complete_task() 保持同一钩子清单（避免 coding 完成后停在中间节点）。
-    if new_status == "completed" and issue_id and agent_type:
+    if new_status == "completed" and issue_id and agent_type and not _post_error:
         try:
             from src.domains.runtime.engine.service import run_auto_advance_hook
             _adv = run_auto_advance_hook(task_id or "", repo_key, issue_id,

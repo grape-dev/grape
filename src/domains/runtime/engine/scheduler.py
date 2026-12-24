@@ -4579,9 +4579,12 @@ def _finalize_task_timeout(task_id, started_at, diagnostic) -> bool:
     if _final is None:
         return False
     _runtime_id, _ = _final
-    _err_text = (f"TASK_TIMEOUT: elapsed {diagnostic.get('elapsed_sec')}s >= "
-                 f"total_budget {diagnostic.get('total_budget')}s "
-                 f"(task_timeout={diagnostic.get('task_timeout')}s, "
+    _err_text = (f"task timed out after {diagnostic.get('renewed_task_timeout') or diagnostic.get('task_timeout')}s "
+                 f"(TASK_TIMEOUT: elapsed {diagnostic.get('elapsed_sec')}s >= "
+                 f"deadline {diagnostic.get('renewed_task_timeout')}s, "
+                 f"total_budget {diagnostic.get('total_budget')}s, "
+                 f"task_timeout={diagnostic.get('task_timeout')}s, "
+                 f"renewal_count={diagnostic.get('renewal_count', 0)}, "
                  f"source={diagnostic.get('total_budget_source') or '-'})")
     _fail_exec_for_agent_task(task_id, _err_text, error_code="TASK_TIMEOUT")
     try:
@@ -4600,6 +4603,9 @@ def _sweep_task_timeout(now_epoch=None) -> int:
     """
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import timeout_policy as _tp
+    from src.domains.runtime.engine.task_activity import (
+        completed_pipeline_nodes, last_effective_progress_epoch,
+    )
     from src.domains.runtime.engine.transient_retry import (
         _append_task_error, parse_task_errors,
     )
@@ -4620,7 +4626,7 @@ def _sweep_task_timeout(now_epoch=None) -> int:
             c = db.cursor()
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
-                "skill, repo_key, env_extra, agent_type, errors "
+                "skill, repo_key, env_extra, agent_type, errors, event_type, issue_id "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -4629,9 +4635,10 @@ def _sweep_task_timeout(now_epoch=None) -> int:
     finalized = 0
     for row in rows or []:
         (tid, _evt_seq, _rt_id, started_at, created_at, skill, repo_key,
-         env_extra, agent_type, errors) = tuple(row)[:10]
+         env_extra, agent_type, errors, event_type, issue_id) = tuple(row)
         task = {"id": tid, "skill": skill or "", "repo_key": repo_key or "",
-                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
+                "env_extra": env_extra or "{}", "agent_type": agent_type or "",
+                "event_type": event_type or ""}
         _started = _parse_iso_aware(started_at)
         _started_missing = False
         if _started is None:
@@ -4653,8 +4660,29 @@ def _sweep_task_timeout(now_epoch=None) -> int:
         if _budget <= 0:
             continue
         elapsed = now - _started.timestamp()
-        if elapsed < _budget:
+        _base_timeout = float(policy.get("task_timeout") or 0)
+        if elapsed < _base_timeout:
             continue
+        _last_progress = None
+        if _base_timeout > 0:
+            try:
+                with db_lock:
+                    _last_progress = last_effective_progress_epoch(db.cursor(), tid)
+            except Exception as _pre:
+                log.debug(f"timeout sweep: progress read failed task={tid}: {_pre}")
+        _last_progress_elapsed = (
+            _last_progress - _started.timestamp() if _last_progress is not None else None)
+        _renewal = _tp.resolve_renewal(
+            policy, last_progress_elapsed=_last_progress_elapsed)
+        _deadline = min(float(_renewal["renewed_task_timeout"]), _budget)
+        if elapsed < _deadline:
+            continue
+        try:
+            with db_lock:
+                _completed_nodes = completed_pipeline_nodes(
+                    db.cursor(), repo_key, issue_id, _evt_seq)
+        except Exception:
+            _completed_nodes = []
         diagnostic = {
             "error_code": "TASK_TIMEOUT",
             "root_cause": _tp.ROOT_CAUSE_TIMEOUT,
@@ -4665,9 +4693,17 @@ def _sweep_task_timeout(now_epoch=None) -> int:
             "elapsed_sec": round(elapsed),
             "total_budget": round(_budget),
             "total_budget_source": policy.get("total_budget_source", ""),
-            "task_timeout": round(float(policy.get("task_timeout") or 0)),
+            "task_timeout": round(_base_timeout),
+            "renewal_count": _renewal["renewal_count"],
+            "renewal_cap": round(_renewal["renewal_cap"]),
+            "renewed_task_timeout": round(_renewal["renewed_task_timeout"]),
+            "last_effective_progress_at": (
+                datetime.fromtimestamp(_last_progress, timezone.utc).isoformat()
+                if _last_progress is not None else ""),
+            "completed_nodes": _completed_nodes,
             "started_at_missing": _started_missing,
-            "note": "server sweep: elapsed >= total_budget; finalize timeout_failed",
+            "note": "server sweep: elapsed >= renewed task_timeout/total_budget; "
+                    "finalize timeout_failed",
         }
         if _mode == "shadow":
             try:
@@ -4681,12 +4717,12 @@ def _sweep_task_timeout(now_epoch=None) -> int:
             except Exception as _de:
                 log.warning(f"timeout sweep: shadow diagnostic failed for {tid}: {_de}")
             log.warning(f"timeout sweep (shadow): task {tid} elapsed {elapsed:.0f}s >= "
-                        f"total_budget {_budget:.0f}s; not finalized")
+                        f"deadline {_deadline:.0f}s; not finalized")
             continue
         if _finalize_task_timeout(tid, started_at, diagnostic):
             finalized += 1
             log.warning(f"timeout sweep: task {tid} elapsed {elapsed:.0f}s >= "
-                        f"total_budget {_budget:.0f}s -> timeout_failed")
+                        f"deadline {_deadline:.0f}s -> timeout_failed")
     return finalized
 
 

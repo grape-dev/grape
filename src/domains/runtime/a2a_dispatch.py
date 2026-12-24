@@ -1050,6 +1050,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         ext = evt.get("_env_extra")
         if not isinstance(ext, dict):
             ext = {}
+        if fields.get("delivery_sha") or str(pr_number or "").strip():
+            ext.pop("GRAPE_DELIVERY_TREE", None)
+            ext.pop("GRAPE_DELIVERY_ALIGN", None)
+            evt["_env_extra"] = ext
         if fields.get("delivery_sha"):
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
@@ -1064,6 +1068,7 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
                 ext["GRAPE_PR_HEAD_REF"] = fields["delivery_ref"]
+                ext["GRAPE_DELIVERY_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
         if fields.get("target_base_sha"):
             ext["GRAPE_TARGET_BASE_SHA"] = fields["target_base_sha"]

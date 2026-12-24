@@ -147,19 +147,25 @@ def test_review_pass_last_node_processing_normalized_to_pending_review():
 
 # ───────── 4. close_issue_tasks：只认人推进的 done ─────────
 def test_close_issue_tasks_completes_human_done():
-    from src.api.session_store import set_issue_stage
     from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
-    set_issue_stage(_REPO, f"#{_NUM}", "done", "user")   # 人在界面确认
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE issue SET stage='done', owner_agent='user' WHERE repo_key=? AND issue_number=?",
+            (_REPO, _NUM))
+        db.commit()
     close_issue_tasks(_REPO, _NUM)
     assert _row()[0] == "completed", "人推进的 done 应当结单"
 
 
 def test_close_issue_tasks_downgrades_agent_done():
-    from src.api.session_store import set_issue_stage
     from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
-    set_issue_stage(_REPO, f"#{_NUM}", "done", "agent")  # 自动路径残留
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE issue SET stage='done', owner_agent='agent' WHERE repo_key=? AND issue_number=?",
+            (_REPO, _NUM))
+        db.commit()
     close_issue_tasks(_REPO, _NUM)
     _st, _at, _reason, _stage = _row()
     assert _st == "pending_review", "非人工 done 不得结单"

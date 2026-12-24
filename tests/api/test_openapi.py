@@ -281,6 +281,7 @@ EXPECTED_PUBLIC = {
     "gitrepo_pulls_create": ("post", "/api/git-repo/{owner}/{repo}/pulls"),
     "gitrepo_pulls_files": ("get", "/api/git-repo/{owner}/{repo}/pulls/{number}/files"),
     "gitrepo_pulls_get": ("get", "/api/git-repo/{owner}/{repo}/pulls/{number}"),
+    "gitrepo_pulls_materialize": ("post", "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize"),
     "gitrepo_pulls_list": ("get", "/api/git-repo/{owner}/{repo}/pulls"),
     "gitrepo_pulls_merge": ("put", "/api/git-repo/{owner}/{repo}/pulls/{number}/merge"),
     "gitrepo_pulls_issues_unlink": ("delete", "/api/git-repo/{owner}/{repo}/pulls/{number}/issues/{issue_number}"),

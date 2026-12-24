@@ -14228,6 +14228,19 @@ register_migration(
     post_check=_post_session_circuit_columns,
 )
 
+from src.domains.runtime.migrations.credential_circuit_columns import (
+    add_credential_circuit_columns as _fn_credential_circuit_columns,
+    verify_credential_circuit_columns as _post_credential_circuit_columns,
+)
+register_migration(
+    version="202612240001",
+    name="credential-circuit-window-columns",
+    kind="safe",
+    fn=_fn_credential_circuit_columns,
+    domains=("runtime",),
+    post_check=_post_credential_circuit_columns,
+)
+
 # ===== agent_tasks(event_seq, status) 组合索引 =====
 # C1：该索引原先写进老轨 `_create_indexes()`，而老轨只在「版本表为空首跑」或
 # 「执行器异常兜底」时执行；存量库已盖 legacy-stamp 202610300001，启动时完全不跑，
@@ -15824,6 +15837,19 @@ register_migration(
     domains=("runtime",),
     fn=_fn_pr_note_dispatch_dedupe,
     post_check=_post_pr_note_dispatch_dedupe,
+)
+
+from src.domains.runtime.migrations.comment_dispatch_ledger import (  # noqa: E402
+    ensure_comment_dispatch_ledger_table as _fn_comment_dispatch_ledger,
+    verify_comment_dispatch_ledger_table as _post_comment_dispatch_ledger,
+)
+register_migration(
+    version="202612240002",
+    name="issue4133-comment-dispatch-ledger-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_comment_dispatch_ledger,
+    post_check=_post_comment_dispatch_ledger,
 )
 
 # ===== 组织上下文快照正文表（正文随快照落库）=====
