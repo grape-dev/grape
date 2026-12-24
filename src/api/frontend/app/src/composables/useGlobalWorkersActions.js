@@ -1,6 +1,6 @@
 // Global Workers 页面动作层：Provider/Worker/模板写动作、扫描/探测轮询、确认层。
 // 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 
 export function useGlobalWorkersActions({
   api,

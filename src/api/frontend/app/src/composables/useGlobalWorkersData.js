@@ -43,6 +43,7 @@ export function useGlobalWorkersData({
 
   let templatesSeq = 0
   let sandboxesSeq = 0
+  let executorTimer = null
   const EXECUTOR_REFRESH_MS = Number(globalThis.__GRAPE_EXECUTOR_REFRESH_MS) > 0
     ? Number(globalThis.__GRAPE_EXECUTOR_REFRESH_MS) : 15000
 
