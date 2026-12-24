@@ -53,7 +53,7 @@ def _seed_provider(pid: str = PID, *, validation_status: str = "valid",
 
 
 def _seed_ledger(sandbox_id: str, *, state: str = "running",
-                 provider_id: str = PID) -> None:
+                 provider_id: str = PID, task_id: str = "") -> None:
     now = _now()
     with db_registry.cursor_for("runtime", write=True) as c:
         c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (sandbox_id,))
@@ -64,7 +64,7 @@ def _seed_ledger(sandbox_id: str, *, state: str = "running",
             "task_id, terminal_reason, tombstone_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f"p1-row-{sandbox_id}", "25", "gitcode:p1/test", sandbox_id,
-             "cubesandbox", provider_id, state, now, now, state, now, 1, "", "", ""))
+             "cubesandbox", provider_id, state, now, now, state, now, 1, task_id, "", ""))
 
 
 def _ledger(sandbox_id: str):
@@ -169,6 +169,37 @@ def test_kill_sandbox_failed_job_marks_ledger_kill_failed():
     row = _ledger(SID2)
     assert row[0] == "kill_failed", "kill 失败必须回写 kill_failed（槽位待清扫重试）"
     assert "failed" in (row[1] or "")
+
+
+def test_kill_sandbox_worker_report_converges_associated_task():
+    task_id = _new_id("task")
+    _seed_ledger(SID, task_id=task_id)
+    with db_registry.cursor_for("runtime", write=True) as c:
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (task_id,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, status, prompt, "
+            "repo_key, issue_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, f"p1-session-{task_id}", 1, "running", "p1 kill convergence",
+             "gitcode:p1/test", "25", _now()))
+    try:
+        job_id = mg.enqueue_sandbox_worker_job(
+            PID, "kill_sandbox", "tester", payload={"sandbox_id": SID})
+        assert _claim()[0]["job_id"] == job_id
+        out = mg.report_sandbox_probe_job(
+            job_id, worker_name=WORKER, credential_id=4478, status="succeeded",
+            result={"status": "killed", "sandbox_id": SID})
+        assert out["status"] == "succeeded"
+        assert _ledger(SID)[0] == "killed"
+        with db_registry.cursor_for("runtime") as c:
+            c.execute("SELECT status, exit_code, errors FROM agent_tasks WHERE id=?",
+                      (task_id,))
+            row = c.fetchone()
+        assert row[0] == "failed", "Worker 回执 killed 必须同时收敛关联任务"
+        assert int(row[1]) == -1
+        assert "admin killed sandbox" in (row[2] or "")
+    finally:
+        with db_registry.cursor_for("runtime", write=True) as c:
+            c.execute("DELETE FROM agent_tasks WHERE id=?", (task_id,))
 
 
 # ---------------------------------------------------------------------------

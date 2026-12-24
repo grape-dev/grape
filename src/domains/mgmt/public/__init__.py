@@ -9636,6 +9636,20 @@ def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
             _n = _mark_kill_sandbox_ledger(
                 _sid, "killed", str(provider_id), "worker_kill_succeeded", now)
             _res["ledger_state"] = "killed" if int(_n or 0) > 0 else ""
+            from src.domains.contracts.sandbox_provider_contract import (
+                cloud_sandbox_kill_target,
+                converge_admin_sandbox_kill,
+            )
+            _tgt = cloud_sandbox_kill_target(_sid) or {}
+            _tpid = str(_tgt.get("provider_id") or "")
+            if _tgt and (not _tpid or _tpid == str(provider_id or "")):
+                _conv = converge_admin_sandbox_kill(
+                    _sid, actor=str(worker_name or ""), reason="admin_killed") or {}
+                if str(_conv.get("task_state") or ""):
+                    _res["task_state"] = str(_conv.get("task_state") or "")
+                if _conv.get("task_converged"):
+                    _res["task_converged"] = True
+            _res["sandbox_state"] = _res["ledger_state"]
         elif _kst in ("kill_failed", "failed"):
             _n = _mark_kill_sandbox_ledger(
                 _sid, "kill_failed", str(provider_id), "worker_kill_failed", now)
