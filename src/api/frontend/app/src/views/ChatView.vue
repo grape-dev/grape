@@ -1154,6 +1154,10 @@ function loadConversations(autoSelect) {
 // 点「新对话」只重置界面，会话由 sendChatStream 在首条消息发出时按需创建：
 // 提前建会话会让左侧列表堆满没有消息的空条目。
 function newConversation() {
+  if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
+  streaming.value = null
+  pendingStop = false
+  stopping.value = false
   if (currentConvId.value) {
     saveDraft(currentConvId.value, draft.value)
     saveChatImages(currentConvId.value, pendingImages.value)
@@ -1165,6 +1169,8 @@ function newConversation() {
   clearFiles()
   messages.value = []
   hdrTitle.value = ''
+  bodyLoading.value = false
+  bodyError.value = false
   // Issue #5445：新会话默认处于底部并恢复跟随。
   followBottom.value = true
   showScrollBottom.value = false
@@ -1389,6 +1395,7 @@ function switchConversation(convId) {
   bodyError.value = false
   G.API.get('/chat/messages/' + convId)
     .then(function (d) {
+      if (currentConvId.value !== convId) return
       const msgs = d.messages || []
       const conv = d.conversation || {}
       convMeta2.value = conv
@@ -1451,6 +1458,7 @@ function switchConversation(convId) {
       })
     })
     .catch(function () {
+      if (currentConvId.value !== convId) return
       bodyLoading.value = false
       bodyError.value = true
     })
@@ -1610,26 +1618,26 @@ function doSend() {
       if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
       // Issue #6840：task 会话回复在 Issue 待澄清时等价 clarify，直接回执不再起流。
       if (r.status === 'clarified') {
-        finishStream(renderMarkdown(r.reply || t('clarified_sent')))
+        finishStream(renderMarkdown(r.reply || t('clarified_sent')), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       if (r.status === 'error') {
-        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)))
+        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       setStoredTask(cid, { task_id: r.task_id, conv_id: cid, el_id: tid, status: 'running' })
+      if (currentConvId.value !== cid) return
       startStream(r.task_id, tid, cid)
     })
     .catch(function (e) {
       pendingStop = false
       stopping.value = false
-      finishStream(renderMarkdown((e && e.message) || t('request_failed')))
-      // 发送失败 → 恢复草稿（文本未上服务器不能丢）
-      if (convId && !draft.value) {
+      finishStream(renderMarkdown((e && e.message) || t('request_failed')), convId)
+      if (convId && currentConvId.value === convId && !draft.value) {
         draft.value = msg
         saveDraft(convId, msg)
       }
@@ -1734,7 +1742,7 @@ async function startStream(taskId, elId, convId) {
       signal: ac.signal,
     })
     if (!resp.ok || !resp.body) {
-      finishStream(tc('error') || '错误')
+      finishStream(tc('error') || '错误', convId)
       clearStoredTask(convId)
       return
     }

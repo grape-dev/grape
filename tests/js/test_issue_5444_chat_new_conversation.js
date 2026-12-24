@@ -46,6 +46,9 @@ check('新建对话只重置界面，不产生空会话', function () {
   assert.ok(!/loadConversations\(/.test(b), '不应重载侧栏列表');
   assert.ok(/currentConvId\.value = null/.test(b), '应清空当前会话');
   assert.ok(/messages\.value = \[\]/.test(b), '新会话主区应为空');
+  assert.ok(/streamAbort\.abort\(\)/.test(b), '应中止进行中的流式订阅');
+  assert.ok(/streaming\.value = null/.test(b), '应清除流式状态回到首页');
+  assert.ok(/bodyLoading\.value = false/.test(b), '应结束加载态回到首页');
 });
 
 check('首条消息发送时才创建会话', function () {
