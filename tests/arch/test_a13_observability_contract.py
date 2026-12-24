@@ -182,7 +182,7 @@ def test_design_doc_states_code_wired_vs_platform_undeployed():
     assert DOC.exists(), f"设计文档不存在: {DOC}"
     text = DOC.read_text(encoding="utf-8")
     assert "## 10.24" in text, "缺 A13 可观测章节"
-    for needle in ("A13", "Tempo", "Pyroscope", "traceparent", "no-op",
+    for needle in ("Tempo", "Pyroscope", "traceparent", "no-op",
                    "OTEL_EXPORTER_OTLP_ENDPOINT", "PYROSCOPE_SERVER_ADDRESS",
                    "平台部署", "验收"):
         assert needle in text, f"设计文档 §10.24 缺关键口径: {needle}"

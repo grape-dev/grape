@@ -1902,17 +1902,20 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         # missing/broken metrics table degrades policy metrics only; it must not
         # turn every heartbeat into HTTP 500 and mark healthy workers offline.
         try:
+            _pp_rows = []
             for _pp_key in POLICY_METRIC_KEYS:
                 _pp_val = getattr(body, _pp_key, None)
                 if _pp_val is None:
                     continue
-                c.execute(
+                _pp_rows.append((credential_id, _pp_key, int(_pp_val), now))
+            if _pp_rows:
+                c.executemany(
                     "INSERT INTO grape_t_node_metrics"
                     " (credential_id, metric_key, metric_value, updated_at)"
                     " VALUES (?, ?, ?, ?)"
                     " ON CONFLICT(credential_id, metric_key) DO UPDATE SET"
                     " metric_value=excluded.metric_value, updated_at=excluded.updated_at",
-                    (credential_id, _pp_key, int(_pp_val), now),
+                    _pp_rows,
                 )
         except Exception as _ppm_err:
             global _POLICY_NODE_METRICS_DEGRADED_WARNED

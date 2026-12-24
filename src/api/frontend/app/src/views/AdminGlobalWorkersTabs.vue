@@ -1,13 +1,13 @@
 <template>
   <div class="gw">
-    <div v-if="pview !== 'overview'" class="gw-tabs" role="tablist" :aria-label="'Provider / Worker'">
+    <div v-if="pview !== 'overview'" class="gw-tabs" role="tablist" :aria-label="tr('tabs_aria')">
       <button :class="['gw-tab', { on: tab === 'providers' }]" role="tab" :aria-selected="tab === 'providers'" :title="tr('tab_provider_help')" @click="switchTab('providers')">
-        <span class="gw-tab-icon"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-cloud"/></svg></span><span>Provider</span>
+        <span class="gw-tab-icon"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-cloud"/></svg></span><span>{{ tr('tab_provider') }}</span>
         <span class="gw-help-icon" :title="tr('tab_provider_pop')" @click.stop="toggleHelp('providers')">?</span>
         <span v-if="helpOpen === 'providers'" class="gw-help-pop">{{ tr('tab_provider_pop') }}</span>
       </button>
       <button :class="['gw-tab', { on: tab === 'workers' }]" role="tab" :aria-selected="tab === 'workers'" :title="tr('tab_worker_help')" @click="switchTab('workers')">
-        <span class="gw-tab-icon"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-worker"/></svg></span><span>Worker</span>
+        <span class="gw-tab-icon"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-worker"/></svg></span><span>{{ tr('tab_worker') }}</span>
         <span class="gw-help-icon" :title="tr('tab_worker_pop')" @click.stop="toggleHelp('workers')">?</span>
         <span v-if="helpOpen === 'workers'" class="gw-help-pop">{{ tr('tab_worker_pop') }}</span>
       </button>

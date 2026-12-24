@@ -385,6 +385,36 @@ def test_observe_requires_online_executor(provider):
     assert ei.value.detail["error_group"] == "WORKER_OFFLINE"
 
 
+def test_observe_enqueue_writes_audit_log(monkeypatch, provider):
+    """observe 入队必须留审计：记录操作人、目标 provider 和 job_id。"""
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.mgmt.admin.global_workers_routes import admin_global_provider_observe
+    from src.domains.mgmt.auth import audit as audit_module
+
+    pid, cid = provider
+    _set_worker(cid, platform="cubesandbox", last_seen=_iso())
+    captured: dict = {}
+
+    def fake_enqueue(provider_id, job_type, **kwargs):
+        captured["enqueue"] = (provider_id, job_type, kwargs)
+        return "job-observe-1"
+
+    def fake_audit(event, **kwargs):
+        captured["audit"] = (event, kwargs)
+
+    monkeypatch.setattr(mgmt_public, "enqueue_sandbox_worker_job", fake_enqueue)
+    monkeypatch.setattr(audit_module, "log_audit", fake_audit)
+    out = admin_global_provider_observe(pid, admin=_admin())
+    assert out["job_id"] == "job-observe-1"
+    assert captured["enqueue"][:2] == (pid, "observe")
+    event, audit = captured["audit"]
+    assert event == "admin_config_saved"
+    assert audit["operator_id"] == 9
+    assert audit["detail"]["provider_id"] == pid
+    assert audit["detail"]["action"] == "observe_enqueue"
+    assert audit["detail"]["job_id"] == "job-observe-1"
+
+
 # ── Worker / LLM / effective 四层状态（2026-12-22）───────────────────────────
 _SYSTEM_LLM_DDL = (
     "CREATE TABLE IF NOT EXISTS grape_t_system_llm_credentials ("

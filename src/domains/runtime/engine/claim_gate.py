@@ -55,6 +55,12 @@ def _empty_probe_state(read_error: bool = False) -> dict:
             "row_found": False, "read_error": read_error}
 
 
+_SESSION_CAPACITY_SELECT = (
+    "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}'), "
+    "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
+    "COALESCE(llm_provider_ok,1)")
+
+
 def _apply_session_capacity_row(state: dict, row) -> None:
     if not row or len(row) < 6:
         return
@@ -112,9 +118,7 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
             out["circuit_half_open"] = 0
     try:
         erow = cursor.execute(
-            "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}'), "
-            "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
-            "COALESCE(llm_provider_ok,1) FROM agent_runtimes WHERE id=?",
+            _SESSION_CAPACITY_SELECT + " FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
     except Exception:
         erow = None
@@ -177,10 +181,8 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             st["circuit_half_open"] = 0
     try:
         erows = cursor.execute(
-            "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}'), "
-            "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
-            "COALESCE(llm_provider_ok,1) "
-            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
+            _SESSION_CAPACITY_SELECT +
+            f" FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
     except Exception:
         erows = []
     for erow in erows or []:

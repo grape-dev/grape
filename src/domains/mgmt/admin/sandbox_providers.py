@@ -857,6 +857,14 @@ def admin_global_provider_observe(provider_id: str, admin: dict = Depends(requir
     from src.domains.mgmt.public import enqueue_sandbox_worker_job
     jid = enqueue_sandbox_worker_job(provider_id, "observe",
                                      created_by=(admin.get("username") or "admin"))
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("admin_config_saved", operator_id=admin.get("id"),
+                  user_id=str(admin.get("id") or ""),
+                  detail={"provider_id": provider_id, "action": "observe_enqueue",
+                          "job_id": jid, "job_type": "observe"})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("admin provider observe audit failed: %s", exc)
     return {"job_id": jid, "provider_id": provider_id, "job_type": "observe"}
 
 

@@ -55,10 +55,10 @@
           <thead>
             <tr>
               <th style="width:10%">{{ tr('col_engine') }}</th>
-              <th style="width:12%">Provider</th>
-              <th style="width:15%">Model</th>
-              <th style="width:17%">Base URL</th>
-              <th style="width:8%">Key</th>
+              <th style="width:12%">{{ tr('col_provider') }}</th>
+              <th style="width:15%">{{ tr('col_model') }}</th>
+              <th style="width:17%">{{ tr('col_base_url') }}</th>
+              <th style="width:8%">{{ tr('col_key') }}</th>
               <th style="width:7%">{{ tr('col_status') }}</th>
               <th style="width:11%">{{ tr('col_updated') }}</th>
               <th style="width:20%">{{ tr('col_actions') }}</th>
@@ -114,14 +114,14 @@
                 </select>
               </label>
               <label class="sysllm-field">
-                <span>Provider <em>*</em><span class="sysllm-tip" :title="presets[dlg.provider] ? tr(presets[dlg.provider].descKey) : tr('provider_hint')" tabindex="0">?</span></span>
+                <span>{{ tr('provider_label') }} <em>*</em><span class="sysllm-tip" :title="presets[dlg.provider] ? tr(presets[dlg.provider].descKey) : tr('provider_hint')" tabindex="0">?</span></span>
                 <select v-model="dlg.provider" class="ipt" @change="onProviderChange">
                   <option v-for="k in presetKeys" :key="k" :value="k">{{ k }}</option>
                 </select>
               </label>
             </div>
             <label class="sysllm-field">
-              <span>{{ dlg.id ? tr('api_key_keep') : 'API Key ' }}<em v-if="!dlg.id">*</em><span class="sysllm-tip" :title="tr('api_key_hint')" tabindex="0">?</span></span>
+              <span>{{ dlg.id ? tr('api_key_keep') : tr('api_key_label') }}<em v-if="!dlg.id">*</em><span class="sysllm-tip" :title="tr('api_key_hint')" tabindex="0">?</span></span>
               <div class="sysllm-key-wrap">
                 <input v-model.trim="dlg.apiKey" class="ipt" :type="showKey ? 'text' : 'password'"
                        autocomplete="new-password" :placeholder="dlg.id ? tr('api_key_keep_ph') : 'sk-...'" />
@@ -130,11 +130,11 @@
             </label>
             <div class="sysllm-form-grid">
               <label class="sysllm-field">
-                <span>Base URL <em>*</em><span class="sysllm-tip" :title="tr('base_url_hint')" tabindex="0">?</span></span>
+                <span>{{ tr('base_url_label') }} <em>*</em><span class="sysllm-tip" :title="tr('base_url_hint')" tabindex="0">?</span></span>
                 <input v-model.trim="dlg.baseUrl" class="ipt" placeholder="https://api.openai.com/v1" />
               </label>
               <label class="sysllm-field">
-                <span>Model <em>*</em><span class="sysllm-tip" :title="tr('model_hint')" tabindex="0">?</span></span>
+                <span>{{ tr('model_label') }} <em>*</em><span class="sysllm-tip" :title="tr('model_hint')" tabindex="0">?</span></span>
                 <input v-model.trim="dlg.model" class="ipt" placeholder="deepseek-chat" />
               </label>
             </div>
