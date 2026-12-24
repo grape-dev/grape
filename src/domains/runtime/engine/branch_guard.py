@@ -710,7 +710,8 @@ def reconcile_pending(repo_key: str, head_branch: str, remote_sha: str,
     prev = state.get("pending_prev_sha", "")
     if not pending:
         if expected and remote_sha and expected != remote_sha \
-                and _ancestor_relation(expected, remote_sha, repo_dir) is True:
+                and _ancestor_relation(expected, remote_sha, repo_dir,
+                                       repo_key=repo_key, target=head_branch) is True:
             save_lease_state(repo_key, head_branch, expected_remote_sha=remote_sha,
                              pending_expected_sha="", pending_prev_sha="")
             return remote_sha
@@ -1038,7 +1039,81 @@ def branch_lease(repo_key: str, head_branch: str, expected_remote_sha: str | Non
 
 # ===================== push 前置判定 =====================
 
-def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bool | None:
+SHA_PRECHECK_ENV = "GRAPE_BRANCH_GUARD_SHA_PRECHECK"
+SHA_UNAVAILABLE_WINDOW_SECONDS = 60.0
+_SHA_UNAVAILABLE_DEDUPER = None
+
+
+def _sha_precheck_enabled() -> bool:
+    """可达性预检回滚开关：``GRAPE_BRANCH_GUARD_SHA_PRECHECK=off`` 恢复旧行为。"""
+    return (os.environ.get(SHA_PRECHECK_ENV) or "").strip().lower() != "off"
+
+
+def _sha_unavailable_deduper():
+    global _SHA_UNAVAILABLE_DEDUPER
+    if _SHA_UNAVAILABLE_DEDUPER is None:
+        from src.kernel.log_dedupe import WindowDeduper
+        _SHA_UNAVAILABLE_DEDUPER = WindowDeduper(
+            SHA_UNAVAILABLE_WINDOW_SECONDS, max_keys=4096)
+    return _SHA_UNAVAILABLE_DEDUPER
+
+
+def _reset_sha_unavailable_deduper() -> None:
+    global _SHA_UNAVAILABLE_DEDUPER
+    _SHA_UNAVAILABLE_DEDUPER = None
+
+
+def _commit_present(sha: str, repo_dir: str) -> bool:
+    """``sha`` 是否为本地对象库中可解析的提交对象（``cat-file -e``）。"""
+    if not sha or not repo_dir:
+        return False
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        r = _run_git(["-C", repo_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
+                     timeout=15)
+    except Exception as e:
+        _safe_debug(f"branch guard commit probe failed {str(sha)[:12]}: {e}")
+        return False
+    return r is not None and r.returncode == 0
+
+
+def _fetch_missing_commit(sha: str, repo_dir: str, target: str = "") -> bool:
+    """对象缺失时按目标分支 ref（无目标则按 sha）fetch 一次远端。"""
+    ref = f"refs/heads/{target}" if target else str(sha)
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        r = _run_git(["-C", repo_dir, "fetch", "--no-tags", "origin", ref],
+                     timeout=60)
+    except Exception as e:
+        _safe_debug(f"branch guard fetch missing sha failed {str(sha)[:12]}: {e}")
+        return False
+    return r is not None and r.returncode == 0
+
+
+def _warn_sha_unavailable(repo: str, missing: list, target: str,
+                          ancestor: str, descendant: str, repo_dir: str) -> None:
+    """输出 ``guard_sha_unavailable`` 三元组告警；同三元组按窗口节流。"""
+    key = f"{repo_dir}|{ancestor}|{descendant}"
+    decision = _sha_unavailable_deduper().note(key)
+    sha_txt = ",".join(str(s) for s in missing) or str(ancestor)
+    target_txt = target or "-"
+    if not decision.emit_full:
+        _safe_debug(
+            f"branch guard guard_sha_unavailable suppressed repo={repo} "
+            f"sha={sha_txt} target={target_txt} folded={decision.folded}")
+        return
+    if decision.folded:
+        log.warning(
+            f"branch guard guard_sha_unavailable summary repo={repo} "
+            f"sha={sha_txt} target={target_txt} folded={decision.folded}")
+    log.warning(
+        f"branch guard guard_sha_unavailable repo={repo} sha={sha_txt} "
+        f"target={target_txt} ancestor={str(ancestor)[:12]} "
+        f"descendant={str(descendant)[:12]}")
+
+
+def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
+                       *, repo_key: str = "", target: str = "") -> bool | None:
     """判定 ``ancestor`` 是否为 ``descendant`` 的祖先（``git merge-base --is-ancestor``）。
 
     Issue #2314：漂移判定从「sha 等值比较」改为「祖先关系」，必须能区分三种结果，
@@ -1049,7 +1124,27 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bo
     - None：无法判定（无 ``repo_dir``、对象不在本地对象库、git 异常/超时）→ 调用方
       按 fail-closed 处理，等价于旧行为「不一致即阻断」，不放大风险。
     """
-    if not ancestor or not descendant or not repo_dir:
+    if not ancestor or not descendant:
+        return None
+    if _sha_precheck_enabled():
+        if not repo_dir or not os.path.isdir(repo_dir):
+            try:
+                log.warning(
+                    f"branch guard guard_worktree_unavailable "
+                    f"repo={repo_key or repo_dir or '-'} path={repo_dir or '-'}")
+            except Exception:
+                return None
+            return None
+        missing = [s for s in (str(ancestor), str(descendant))
+                   if not _commit_present(s, repo_dir)]
+        if missing:
+            _fetch_missing_commit(missing[0], repo_dir, target)
+            missing = [s for s in missing if not _commit_present(s, repo_dir)]
+        if missing:
+            _warn_sha_unavailable(repo_key or repo_dir, missing, target,
+                                  str(ancestor), str(descendant), repo_dir)
+            return None
+    elif not repo_dir:
         return None
     try:
         from src.domains.runtime.engine.repogit import _run_git
@@ -1065,7 +1160,6 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bo
         return True
     if r.returncode == 1:
         return False
-    # rc 128：非 git 仓库 / 对象不可达 / 参数异常——无法证明祖先关系。
     log.warning(f"branch guard merge-base undetermined (rc={r.returncode}) "
                 f"{str(ancestor)[:12]}..{str(descendant)[:12]}: {(r.stderr or '')[:200]}")
     return None
@@ -1199,10 +1293,12 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
         return {"allowed": True, "reason": "ok", "message": ""}
 
     if local_sha:
-        forward = _ancestor_relation(remote_sha, local_sha, repo_dir)
+        forward = _ancestor_relation(remote_sha, local_sha, repo_dir,
+                                     repo_key=repo_key, target=head_branch)
         basis = "remote_is_ancestor_of_local"
     else:
-        forward = _ancestor_relation(expected, remote_sha, repo_dir)
+        forward = _ancestor_relation(expected, remote_sha, repo_dir,
+                                     repo_key=repo_key, target=head_branch)
         basis = "expected_is_ancestor_of_remote"
     if forward is True:
         msg = (f"远端 {head_branch} 仅在合法 fast-forward 上前进：租约期望 "
@@ -1308,7 +1404,8 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
         log.warning(f"branch guard base snapshot not in local object db "
                     f"{repo_key}:{branch} snapshot={snap[:12]}")
         return out
-    forward = _ancestor_relation(snap, local, repo_dir)
+    forward = _ancestor_relation(snap, local, repo_dir,
+                                 repo_key=repo_key, target=branch)
     if forward is None:
         out.update(reason="cannot_verify", cannot_verify="ancestor_undetermined")
         return out
