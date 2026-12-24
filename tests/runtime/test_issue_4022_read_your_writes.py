@@ -369,6 +369,16 @@ def test_status_snapshot_collapses_repeated_checks(monkeypatch):
 
     _proxy = _CountingRtDb(_routes._rt_db)
     monkeypatch.setattr(_routes, "_rt_db", _proxy)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _counted_read(_p):
+        _c = _proxy.cursor()
+        try:
+            yield _c
+        finally:
+            _c.close()
+    monkeypatch.setattr(_routes, "runtime_read", _counted_read)
     try:
         # 6 次并发看板刷新同页核对 → 1 次回读（快照复用，原目标「6 并发削成 1 次」）
         for _ in range(6):
@@ -496,6 +506,16 @@ def test_own_dsn_topology_never_reuses_stale_status_snapshot(monkeypatch):
 
     _proxy = _CountingRtDb(_routes._rt_db)
     monkeypatch.setattr(_routes, "_rt_db", _proxy)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _counted_read(_p):
+        _c = _proxy.cursor()
+        try:
+            yield _c
+        finally:
+            _c.close()
+    monkeypatch.setattr(_routes, "runtime_read", _counted_read)
     try:
         assert _routes._runtime_status_write_gen() is None
 

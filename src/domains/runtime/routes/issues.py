@@ -1484,6 +1484,7 @@ def register_pr_disposition(owner: str, repo: str, pr_number: int,
                                    "success" if _linked else "failure")
             _rt_db.commit()
         _metrics_write_inc("pr_disposition", "success")
+        _pr_sub_cache_clear()
     except Exception as _e:
         # 写失败必须保留待办（调用方据非 2xx 提示原因），不得误报完成。
         try:
@@ -1609,6 +1610,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None,
     # internal_id 与 status 才能钉在同一行，pipeline 内嵌业务状态按同一主键回读。
     _order_sql, _order_params = _repo_key_priority_order(repo_keys)
     _detail_cols = ", title, task_description" if include_detail else ""
+    _issue_ok = False
     try:
         with runtime_read(_rt_db) as c:
             c.execute(
@@ -1639,8 +1641,11 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None,
                     entry["title"] = r[13] or ""
                     entry["task_description"] = r[14] or ""
                 out[n] = entry
+        _issue_ok = True
     except Exception as e:
         log.warning(f"issues: load issue table failed: {e}")
+    if numbers is not None and _issue_ok and all(str(n) in out for n in numbers):
+        return out
     # 2. issue_state 兜底（无 issue 卡片行但仍有 issue_state 的过渡期数据）
     #    Issue #4022 QA Standards-3：与 issue 表同一 ORDER BY——同号多行（镜像 repo_key）
     #    按 repo_keys 优先级 + id 升序取行，过渡期兜底也不随查询行序漂移。
@@ -2010,6 +2015,55 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
         item["result_kind"] = _cm.get("result_kind", "agent")
         item["is_agent_conclusion"] = _cm.get("is_agent_conclusion", True)
         out.setdefault(n, []).append(item)
+    out.read_failed = _read_failed
+    return out
+
+
+def _list_events_by_issue(repo_keys: list[str], numbers=None) -> "IssueEventGroups":
+    """列表页专用轻量事件聚合：只取计数/最新事件所需列，不读 result/payload。"""
+    out = IssueEventGroups()
+    if numbers is not None and not numbers:
+        return out
+    placeholders = ",".join("?" * len(repo_keys))
+    _num_clause = ""
+    _num_params: list = []
+    if numbers is not None:
+        from src.kernel.issue_ident import issue_id_candidates
+        _iids: list = []
+        for _n in numbers:
+            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
+        if not _iids:
+            return out
+        _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
+        _num_params = _iids
+    _read_failed = False
+    with runtime_read(_rt_db) as c:
+        try:
+            c.execute(
+                f"SELECT seq, issue_id, event_type, title, status, created_at, "
+                f"entity_type, repo_key FROM events "
+                f"WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} "
+                f"ORDER BY seq ASC",
+                repo_keys + _num_params)
+            rows = c.fetchall()
+        except Exception as _db_err:
+            rows = []
+            _read_failed = True
+            log.warning(f"list events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
+    for r in rows:
+        if len(r) > 6 and r[6] == "pull_request":
+            continue
+        _rk = (r[7] if len(r) > 7 and r[7] else (repo_keys[0] if repo_keys else ""))
+        n = _issue_group_key(_rk, r[1])
+        if not n:
+            continue
+        out.setdefault(n, []).append({
+            "seq": r[0],
+            "event_type": r[2],
+            "title": r[3] or r[2],
+            "status": r[4],
+            "created_at": normalize_event_time(r[5]),
+        })
     out.read_failed = _read_failed
     return out
 
@@ -5421,9 +5475,7 @@ async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
     """上传附件到需求关联的附件目录。"""
     from src.domains.runtime.issues_center import (_attach_save, _ATTACH_ALL_EXTS, _ATTACH_MAX_SIZE)
     from src.kernel.repo_key import split_owner_repo
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
         row = c.fetchone()
     if not row:
@@ -5441,6 +5493,8 @@ async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
     safe_name = f"{uuid.uuid4().hex}{ext}"
     dir_name = str(issue_number) if issue_number else "pending"
     url = _attach_save(owner, rname, dir_name, safe_name, content)
+    with _ATTACH_LOCK:
+        _ATTACH_CACHE.clear()
     log.info(f"Issue attachment uploaded: issue={issue_id} file={original_name} -> {safe_name} ({len(content)} bytes)")
     # Issue #648：已建单附件（issue_number 目录）同步「## 附件」链接清单评论到 VCS issue（best-effort 过渡方案）
     if issue_number:
@@ -5461,9 +5515,7 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
     """列出需求关联的附件文件列表。"""
     from src.domains.runtime.issues_center import _attach_list
     from src.kernel.repo_key import split_owner_repo
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
         row = c.fetchone()
     if not row:
@@ -5533,12 +5585,10 @@ def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(r
     """删除指定附件文件。filename 为 UUID 文件名。"""
     from src.domains.runtime.issues_center import _attach_delete
     from src.kernel.repo_key import split_owner_repo
-    from src.kernel.session_manager import db, db_lock
     import re
     if not re.match(r'^[0-9a-f]{32}\.\w+$', filename):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "非法文件名"})
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
         row = c.fetchone()
     if not row:
@@ -5547,6 +5597,8 @@ def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(r
     owner, rname = split_owner_repo(repo_key)
     dir_name = str(issue_number) if issue_number else "pending"
     if _attach_delete(owner, rname, dir_name, filename):
+        with _ATTACH_LOCK:
+            _ATTACH_CACHE.clear()
         log.info(f"Issue attachment deleted: issue={issue_id} file={filename}")
         return {"ok": True, "message": "已删除"}
     raise HTTPException(status_code=404, detail={"code": 404, "message": "附件不存在"})
@@ -5858,7 +5910,6 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
     串行抢全局 db_lock；写代无法与读连接同源（三库 own-DSN）时禁用复用、每次回读。
     快照值 None = 该主键行已删除（由 `_cached_list_is_current` 判漂移重算）。
     """
-    from src.kernel.session_manager import db_lock
     _ids = sorted({int(i) for i in ids})
     if not _ids:
         return {}
@@ -5878,19 +5929,14 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
             return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
     _rows: list = []
     _queried = _missing if _reuse else _ids
-    _total_after = None
-    for _start in range(0, len(_queried), _ISSUE_STATUS_REFRESH_CHUNK):
-        _part = _queried[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
-        with db_lock:
-            c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
+        for _start in range(0, len(_queried), _ISSUE_STATUS_REFRESH_CHUNK):
+            _part = _queried[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
             c.execute(
                 f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
                 _part)
             _rows.extend(c.fetchall())
-            if _start + _ISSUE_STATUS_REFRESH_CHUNK >= len(_queried):
-                # 与 SELECT 同一 db_lock 临界区内取写代：锁前的写入已同时体现在
-                # 行集与计数里，锁后的写入会让计数变化 → 下次核对整窗刷新。
-                _total_after = _runtime_status_write_gen()
+    _total_after = _runtime_status_write_gen()
     with _issue_status_snapshot_lock:
         if not _reuse:
             # 整窗重建：本次未回读到的主键记 None（行已删除，恒判漂移 → 重算）
@@ -5943,6 +5989,25 @@ def _cached_list_is_current(payload) -> bool:
     except Exception as _e:  # noqa: BLE001 - 核对失败按缓存过期处理（重算，绝不能返回可能过期的状态）
         log.warning(f"issues: cached list freshness check failed, recompute: {_e}")
         return False
+
+
+def _repo_live_keys(repo_keys: list[str]) -> list[str]:
+    _keys = list(dict.fromkeys(str(k) for k in (repo_keys or []) if k))
+    if not _keys:
+        return []
+    _ph = ",".join("?" * len(_keys))
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute(
+                f"SELECT DISTINCT repo_key FROM issue WHERE repo_key IN ({_ph})",
+                tuple(_keys))
+            _found = {str(r[0]) for r in c.fetchall() if r and r[0]}
+        _live = [k for k in _keys if k in _found]
+        if _live:
+            return _live
+    except Exception as _e:  # noqa: BLE001 - probe failure falls back to all candidate keys
+        log.debug(f"issues: live repo probe failed: {_e}")
+    return _keys
 
 
 def _cached_repo_list(ttl: float = 5.0):
@@ -6068,19 +6133,7 @@ def list_repo_issues(owner: str, repo: str,
     # （镜像仓），而 `repo_key IN (a,b)` 会让排序退化成"两个分支各自有序再归并"——
     # 表达式索引只能逐个分支用上，最终仍建临时 B-TREE（20 万行深页 131ms，单 key 为 1ms）。
     # 空 key 对结果零贡献，先剔掉只留有数据的 key；IN 退化为单值/少值时可走有序索引。
-    try:
-        from src.kernel.session_manager import db as _db, db_lock as _lock
-        _live = []
-        for _k in repo_keys:
-            with _lock:
-                _c = _rt_db.cursor()
-                _c.execute("SELECT 1 FROM issue WHERE repo_key=? LIMIT 1", (_k,))
-                if _c.fetchone():
-                    _live.append(_k)
-        if _live:
-            repo_keys = _live
-    except Exception:
-        pass
+    repo_keys = _repo_live_keys(repo_keys)
     placeholders = ",".join("?" * len(repo_keys))
     clauses = [f"repo_key IN ({placeholders})"]
     params: list = list(repo_keys)
@@ -6224,7 +6277,7 @@ def list_repo_issues(owner: str, repo: str,
     # 空集合原样传下去（空列表 = 本页没有任何编号），不能 `or None`：筛不到任何卡片时
     # 那一次请求会把该仓全部历史事件读出来分组（整仓 8.7 万行级别）。
     _numbers = [str(it.get("issue_number")) for it in issues if it.get("issue_number")]
-    group_map = _group_events_by_issue(repo_keys, numbers=_numbers)
+    group_map = _list_events_by_issue(repo_keys, numbers=_numbers)
     stage_map = _issue_stage_map(repo_keys, numbers=_numbers)
     # Issue #926 + #648：仓库级批量附件映射（避免逐卡 OBS list）
     _attach_map = _issue_attachments_batch(repo_keys)

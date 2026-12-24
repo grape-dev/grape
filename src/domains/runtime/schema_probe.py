@@ -30,6 +30,8 @@ _LOCK = threading.Lock()
 _SCHEMA_EPOCH_META_KEY = "schema_epoch"
 #: (connection_scope, generation, db_epoch, table, column) -> bool
 _COLUMN_CACHE: dict[tuple, bool] = {}
+#: In-flight probe single-flight events keyed like _COLUMN_CACHE.
+_COLUMN_INFLIGHT: dict[tuple, threading.Event] = {}
 #: Process-level DDL generation; bumped on every invalidation.
 _DDL_GENERATION = 0
 
@@ -159,6 +161,7 @@ def invalidate_schema_cache(reason: str = "") -> int:
     with _LOCK:
         _DDL_GENERATION += 1
         _COLUMN_CACHE.clear()
+        _COLUMN_INFLIGHT.clear()
         return _DDL_GENERATION
 
 
@@ -178,10 +181,24 @@ def column_exists(cursor, table: str, column: str) -> bool:
     db_epoch = _db_schema_epoch(cursor)
     generation = schema_cache_generation()
     key = (scope, generation, db_epoch, str(table), str(column))
+    _flight = None
+    _claims = False
     if scope is not None and db_epoch is not None:
         with _LOCK:
             if key in _COLUMN_CACHE:
                 return _COLUMN_CACHE[key]
+            _flight = _COLUMN_INFLIGHT.get(key)
+            if _flight is None:
+                _flight = threading.Event()
+                _COLUMN_INFLIGHT[key] = _flight
+                _claims = True
+    if _flight is not None and not _claims:
+        _flight.wait(timeout=5.0)
+        with _LOCK:
+            if key in _COLUMN_CACHE:
+                return _COLUMN_CACHE[key]
+        _flight = None
+        _claims = True
     try:
         if _is_mysql():
             cursor.execute(
@@ -193,13 +210,19 @@ def column_exists(cursor, table: str, column: str) -> bool:
             rows = cursor.execute(f"PRAGMA table_info({table})").fetchall()
             value = column in [r[1] for r in rows]
     except Exception:
-        # Probe failure is not cached: the next call must retry.
+        if _claims and _flight is not None:
+            with _LOCK:
+                _COLUMN_INFLIGHT.pop(key, None)
+            _flight.set()
         return False
     if scope is not None and db_epoch is not None:
         with _LOCK:
             _COLUMN_CACHE[key] = bool(value)
+            if _claims and _flight is not None:
+                _COLUMN_INFLIGHT.pop(key, None)
+        if _claims and _flight is not None:
+            _flight.set()
     return bool(value)
-
 
 def relation_kind(cursor, table: str) -> str | None:
     if not table:
