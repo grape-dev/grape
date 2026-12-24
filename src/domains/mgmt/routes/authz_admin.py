@@ -165,7 +165,7 @@ def vcs_sync_status(user: dict = Depends(require_admin)):
     from src.domains.authz.vcs_role_sync import enforce_gate, sync_status
 
     status = sync_status()
-    return {"status": status, "gate": enforce_gate()}
+    return {"status": status, "gate": enforce_gate(status)}
 
 
 @router.get("/capabilities")

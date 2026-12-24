@@ -145,5 +145,6 @@ def observe_vcs_sync(status: dict) -> None:
         if raw:
             ts = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
             _VCS_SYNC_GAUGES["last_run_timestamp"].set(ts)
-    except Exception:  # noqa: BLE001 - 观测降级
+    except Exception as exc:  # noqa: BLE001 - 观测降级
+        log.debug("authz vcs sync metrics update skipped: %s", exc)
         return

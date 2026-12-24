@@ -3068,20 +3068,28 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
 
+    _repo_key = f"gitcode:{repo}"
     try:
-        from src.domains.authz.vcs_role_sync import handle_member_event
-        _member = handle_member_event("gitcode", f"gitcode:{repo}", event_header, payload)
+        from src.domains.authz.vcs_role_sync import parse_member_event
+        _member = parse_member_event("gitcode", _repo_key, event_header, payload)
     except Exception as _me:
-        log.warning(f"Webhook member sync dispatch failed repo={repo}: {_me}")
-        _member = {"handled": False}
-    if _member.get("handled"):
-        log.info(f"Webhook member sync: repo={repo} event={event_header} "
-                 f"action={_member.get('action')} enqueued={_member.get('enqueued')} "
-                 f"reason={_member.get('reason', '')}")
-        return {"status": "ok", "event_type": event_header,
-                "member_sync": bool(_member.get("enqueued")),
-                "action": _member.get("action", ""),
-                "message": "member sync enqueued" if _member.get("enqueued") else "member sync skipped"}
+        log.warning(f"Webhook member parse failed repo={repo}: {_me}")
+        _member = None
+    if _member is not None:
+        try:
+            _enq = persist_webhook_event(_repo_key, "gitcode", event_header,
+                                         body, dict(request.headers))
+        except Exception as _e:
+            log.warning(f"Webhook member enqueue failed repo={repo}: {_e}")
+            return _webhook_5xx_response(
+                request, body, _e,
+                {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
+        log.info(f"Webhook member event persisted: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} inbox={_enq.get('id')}")
+        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
+                "duplicate": bool(_enq.get("duplicate")),
+                "event_type": event_header, "action": _member.get("action", ""),
+                "member_sync": True, "message": "member event persisted"}
 
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
@@ -3217,20 +3225,27 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     log.info(f"GitHub Webhook: verified, repo={repo}, event={event_header}")
 
+    _gh_repo_key = f"github:{repo}"
     try:
-        from src.domains.authz.vcs_role_sync import handle_member_event
-        _member = handle_member_event("github", f"github:{repo}", event_header, payload)
+        from src.domains.authz.vcs_role_sync import parse_member_event
+        _member = parse_member_event("github", _gh_repo_key, event_header, payload)
     except Exception as _me:
-        log.warning(f"GitHub Webhook member sync dispatch failed repo={repo}: {_me}")
-        _member = {"handled": False}
-    if _member.get("handled"):
-        log.info(f"GitHub Webhook member sync: repo={repo} event={event_header} "
-                 f"action={_member.get('action')} enqueued={_member.get('enqueued')} "
-                 f"reason={_member.get('reason', '')}")
-        return {"status": "ok", "event_type": event_header,
-                "member_sync": bool(_member.get("enqueued")),
-                "action": _member.get("action", ""),
-                "message": "member sync enqueued" if _member.get("enqueued") else "member sync skipped"}
+        log.warning(f"GitHub Webhook member parse failed repo={repo}: {_me}")
+        _member = None
+    if _member is not None:
+        try:
+            _enq = persist_webhook_event(_gh_repo_key, "github", event_header,
+                                         body, dict(headers))
+        except Exception as _e:
+            log.warning(f"GitHub Webhook member enqueue failed repo={repo}: {_e}")
+            return JSONResponse(status_code=500, content={
+                "code": 500, "message": "event store failed, retry webhook"})
+        log.info(f"GitHub Webhook member event persisted: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} inbox={_enq.get('id')}")
+        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
+                "duplicate": bool(_enq.get("duplicate")),
+                "event_type": event_header, "action": _member.get("action", ""),
+                "member_sync": True, "message": "member event persisted"}
 
     try:
         _gh_payload = json.loads(body)

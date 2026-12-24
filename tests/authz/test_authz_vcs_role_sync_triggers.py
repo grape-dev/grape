@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -227,3 +228,187 @@ def test_manual_refresh_endpoint_audits_and_guards_other_user(env):
         repos_route.refresh_repo_vcs_role(
             "acme", "R", repos_route.VcsRoleRefreshBody(user_id="u2"), "", user)
     assert exc.value.status_code == 403
+
+
+def test_sync_status_excludes_terminal_states_from_coverage(env):
+    service, sync, monkeypatch = env
+    users = ("u-ok", "u-manual", "u-legacy", "u-denied")
+    candidates = [{"uid": uid, "repo_key": "gitcode:acme/R",
+                   "scope": "org:acme/repo:R"} for uid in users]
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: candidates)
+    monkeypatch.setattr(sync, "_snapshot_state_map",
+                        lambda: {("u-denied", "gitcode:acme/r"): "denied"})
+    service.upsert_subject("grape:u-ok", "human")
+    service.grant("grape:u-ok", "repo-developer", "org:acme/repo:R",
+                  granted_by="vcs-role-sync")
+    service.upsert_subject("grape:u-manual", "human")
+    service.grant("grape:u-manual", "repo-admin", "org:acme/repo:R",
+                  granted_by="u-admin")
+    service.upsert_subject("grape:u-legacy", "human")
+    service.grant("grape:u-legacy", "repo-admin", "org:acme/repo:R",
+                  granted_by="link-org")
+    sync._meta_set("vcs_role_sync_last_run_at",
+                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    sync._meta_set("vcs_role_sync_last_result", "ok")
+    status = sync.sync_status()
+    assert status["synced"] == 1
+    assert status["pending"] == 0
+    assert status["manual_override"] == 1
+    assert status["legacy"] == 1
+    assert status["denied"] == 1
+    assert status["coverage"] == 1.0
+    assert status["ok"] is True
+
+
+def test_reconcile_batch_cursor_rotates_candidates(env):
+    _, sync, monkeypatch = env
+    candidates = [
+        {"uid": "u1", "repo_key": "gitcode:acme/R", "scope": "org:acme/repo:R"},
+        {"uid": "u2", "repo_key": "gitcode:acme/R", "scope": "org:acme/repo:R"},
+    ]
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: candidates)
+    calls = []
+
+    def probe(uid, rk):
+        calls.append(uid)
+        return {"state": "ok", "vcs_role": "developer"}
+
+    first = sync.reconcile_vcs_roles(batch_size=1, probe=probe)
+    second = sync.reconcile_vcs_roles(batch_size=1, probe=probe)
+    assert calls == ["u1", "u2"]
+    assert first["applied"] == 1 and second["applied"] == 1
+
+
+def test_reconcile_counts_plan_and_apply_failures(env):
+    service, sync, monkeypatch = env
+    candidates = [{"uid": "u1", "repo_key": "gitcode:acme/R",
+                   "scope": "org:acme/repo:R"}]
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: candidates)
+    original_plan = sync._plan_change
+
+    monkeypatch.setattr(sync, "_plan_change", lambda *a, **k: {
+        "state": "ok", "target": "repo-developer", "action": "error",
+        "add": [], "remove": [], "manual_override": False})
+    plan_failed = sync.reconcile_vcs_roles(
+        dry_run=True, probe=lambda uid, rk: {"state": "ok", "vcs_role": "developer"})
+    assert plan_failed["failed"] == 1
+
+    monkeypatch.setattr(sync, "_plan_change", original_plan)
+
+    def boom(*a, **k):
+        raise RuntimeError("grant failed")
+
+    monkeypatch.setattr(service, "grant", boom)
+    apply_failed = sync.reconcile_vcs_roles(
+        probe=lambda uid, rk: {"state": "ok", "vcs_role": "developer"})
+    assert apply_failed["failed"] == 1
+    assert sync._meta_get("vcs_role_sync_last_result") == "failed"
+
+
+def test_member_pending_recorded_for_unmapped_and_consumed_by_reconcile(env):
+    service, sync, monkeypatch = env
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.resolve_user_id_by_platform_login",
+        lambda provider, login: 0,
+    )
+    res = sync.handle_member_event(
+        "github", "github:acme/R", "membership",
+        {"action": "added", "member": {"login": "alice"}})
+    assert res["reason"] == "USER_NOT_MAPPED"
+    pending = sync._list_member_pending()
+    assert len(pending) == 1 and pending[0][1]["repo_key"] == "github:acme/R"
+
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [])
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.resolve_user_id_by_platform_login",
+        lambda provider, login: "uid-7",
+    )
+    monkeypatch.setattr(sync, "probe_snapshot",
+                        lambda uid, rk: {"state": "ok", "vcs_role": "developer"})
+    sync.reconcile_vcs_roles()
+    assert sync._list_member_pending() == []
+    assert _sync_codes(service, "uid-7") == {"repo-developer": "vcs-role-sync"}
+
+
+def test_login_backfill_consumes_matched_member_pending(env):
+    _, sync, monkeypatch = env
+    assert sync._record_member_pending("github", "github:acme/R", "alice", "added")
+    monkeypatch.setenv("GRAPE_AUTHZ_SYNC_DEBOUNCE_SECONDS", "0")
+    monkeypatch.setattr(sync, "list_user_sync_candidates", lambda uid: [])
+    monkeypatch.setattr(sync, "_user_provider_logins",
+                        lambda uid: {("github", "alice")})
+    jobs, calls = [], []
+    monkeypatch.setattr(sync, "_spawn_async", lambda fn, name: jobs.append(fn))
+    monkeypatch.setattr(sync, "sync_user_repo",
+                        lambda uid, rk, *, trigger="": calls.append(
+                            (uid, rk, trigger)) or {"state": "ok"})
+    assert sync.enqueue_user_candidates("uid-1", trigger="login") is True
+    jobs[0]()
+    assert calls == [("uid-1", "github:acme/R", "member-pending:added")]
+    assert sync._list_member_pending() == []
+
+
+def test_webhook_inbox_consumes_member_event_without_pipeline(monkeypatch):
+    from src.domains.authz import vcs_role_sync as sync
+    from src.domains.runtime import webhook_inbox as wi
+
+    handled = []
+    monkeypatch.setattr(wi, "is_still_hosted", lambda rk: True)
+    monkeypatch.setattr(wi, "finish_claim",
+                        lambda item_id, owner, *, ok, error="": {
+                            "id": item_id, "status": "consumed" if ok else "failed"})
+    monkeypatch.setattr(sync, "handle_member_event",
+                        lambda provider, rk, eh, payload: handled.append(
+                            (provider, rk, eh, payload.get("action"))
+                        ) or {"handled": True, "enqueued": True})
+    item = {
+        "id": "in1", "repo_key": "github:acme/R", "provider": "github",
+        "event_header": "membership",
+        "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
+        "headers": "{}",
+    }
+
+    def no_pipeline(*a, **k):
+        raise AssertionError("pipeline must not run for member event")
+
+    res = wi._consume_one(item, "owner", pipeline=no_pipeline)
+    assert handled == [("github", "github:acme/R", "membership", "added")]
+    assert res["status"] == "consumed"
+
+
+def test_probe_and_reconcile_emit_spans(env, monkeypatch):
+    _, sync, _ = env
+    import src.kernel.otel as otel
+
+    rec = []
+
+    class _Ctx:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            rec.append(self.name)
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(otel, "feature_span",
+                        lambda name, attrs=None: _Ctx(name))
+    monkeypatch.setattr(otel, "external_call_span",
+                        lambda kind, target, attrs=None: _Ctx(f"ext:{kind} {target}"))
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [])
+    sync.reconcile_vcs_roles()
+    assert "vcs.sync.reconcile" in rec
+
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_user_platform_token",
+                        lambda uid, prov: "tok")
+    monkeypatch.setattr(
+        "src.domains.mgmt.auth.grape_account_db.get_user_identities_with_tokens",
+        lambda uid: [{"provider": "github", "external_login": "alice",
+                      "access_token": "tok"}])
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.repo_manager.vcs_user_permission_status",
+        lambda *a, **k: {"state": "ok", "role": "developer", "access_level": 30})
+    sync.probe_snapshot("u1", "github:acme/R")
+    assert "ext:vcs github:acme/R" in rec
