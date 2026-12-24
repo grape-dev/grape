@@ -34,6 +34,46 @@ def test_observe_collects_running_tasks_and_dedupes(monkeypatch):
     assert len(audits) == 1
 
 
+def test_invalid_repo_ident_ignored_no_audit_or_warning(monkeypatch):
+    """Issue #7596：幽灵 ident 结构非法 → 只记一次 debug，不审计/不告警。"""
+    watch._ALERT_STATE.clear()
+    audits, warnings, debugs = [], [], []
+    monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                        lambda event_type, **kw: audits.append((event_type, kw)))
+    monkeypatch.setattr(watch.log, "warning",
+                        lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(watch.log, "debug", lambda *a, **k: debugs.append(a))
+    monkeypatch.setattr(watch, "_active_tasks_for_repo",
+                        lambda repo_key: (_ for _ in ()).throw(AssertionError("probe")))
+    payload = {"request_id": "rid-ghost", "reason": "project_not_found"}
+
+    r1 = watch.observe_repo_archived("gitcode:pulls/get", source="git_repo_api",
+                                     payload=payload)
+    assert r1["emitted"] is False
+    assert audits == [] and warnings == []
+    assert len(debugs) == 1
+
+    r2 = watch.observe_repo_archived("gitcode:pulls/get", source="git_repo_api",
+                                     payload=payload)
+    assert r2["emitted"] is False
+    assert len(debugs) == 1
+    assert audits == [] and warnings == []
+
+
+def test_malformed_repo_ident_ignored(monkeypatch):
+    watch._ALERT_STATE.clear()
+    audits, warnings = [], []
+    monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                        lambda event_type, **kw: audits.append(event_type))
+    monkeypatch.setattr(watch.log, "warning", lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(watch.log, "debug", lambda *a, **k: None)
+    for bad in ("gitcode:owner", "gitcode:owner/", "gitcode:/repo"):
+        r = watch.observe_repo_archived(bad, source="git_proxy",
+                                       payload={"request_id": f"rid-{bad}"})
+        assert r["emitted"] is False, bad
+    assert audits == [] and warnings == []
+
+
 def test_observe_survives_task_probe_failure(monkeypatch):
     def _boom(repo_key):
         raise RuntimeError("db down")

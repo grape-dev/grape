@@ -35,12 +35,14 @@ TEST_ARGS="${NGINX_TEST_ARGS:-}"
 RELOAD_ARGS="${NGINX_RELOAD_ARGS:-}"
 SKIP_RELOAD="${NGINX_SKIP_RELOAD:-0}"
 SHUTDOWN_LINE="include nginx-worker-shutdown.inc;"
+OTEL_CONF="nginx-grape-otel.conf"
+OTEL_MODULE="${NGINX_OTEL_MODULE:-auto}"
 DRY_RUN=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "[gateway] 未知参数：$1" >&2; exit 2 ;;
   esac
   shift
@@ -104,6 +106,21 @@ install_file() {
   echo "[gateway] 已写入 $dst"
 }
 
+nginx_supports_otel() {
+  local build
+  case "$OTEL_MODULE" in
+    1|true|yes|on) return 0 ;;
+    0|false|no|off) return 1 ;;
+  esac
+  build="$("$NGINX_CMD" -V 2>&1 || true)"
+  build="$(printf '%s' "$build" | tr '[:upper:]' '[:lower:]')"
+  case "$build" in
+    *otel*|*opentelemetry*) return 0 ;;
+  esac
+  grep -qiE '^[[:space:]]*load_module[^;]*(otel|opentelemetry)' "$MAIN_CONF" 2>/dev/null && return 0
+  return 1
+}
+
 ensure_main_include() {
   local tmp inserted=0
   if grep -qE "^[[:space:]]*include[[:space:]]+nginx-worker-shutdown\.inc;" "$MAIN_CONF"; then
@@ -143,6 +160,11 @@ echo "[gateway] 下发网关公共片段（dry_run=${DRY_RUN} conf_dir=${CONF_DI
 install_file "$HERE/nginx-grape-upstream.inc" "$CONF_DIR/nginx-grape-upstream.inc"
 install_file "$HERE/nginx-grape-upstream-keepalive.inc" "$CONF_DIR/nginx-grape-upstream-keepalive.inc"
 install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-worker-shutdown.inc"
+if nginx_supports_otel; then
+  install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
+else
+  echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 $OTEL_CONF；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
+fi
 ensure_main_include
 
 [ "$DRY_RUN" = "1" ] && { echo "[dry-run] 完成预演，未写盘、未 reload"; exit 0; }

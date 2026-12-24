@@ -160,6 +160,13 @@ def build_push_failure_entry(repo_key: str, push_result: dict, err: str,
     return entry
 
 
+def _repo_key_identity_error(repo_key: str) -> str:
+    """结构合法性判据：复用 repo_key 的解析与出站校验（返回空串=合法）。"""
+    from src.kernel.repo_key import parse_repo_key, validate_owner_repo
+    provider, owner, repo = parse_repo_key(repo_key)
+    return validate_owner_repo(owner, repo, provider=provider)
+
+
 def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = None,
                           evidence: str = "") -> dict:
     payload = payload or {}
@@ -173,6 +180,17 @@ def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = 
         "affected_tasks": [],
         "emitted": False,
     }
+    try:
+        _ident_err = _repo_key_identity_error(resolved_key)
+    except Exception as e:
+        log.debug(f"repo_archive_watch: identity check failed repo={resolved_key}: {e}")
+        _ident_err = ""
+    if _ident_err:
+        if _should_emit(resolved_key, source, _rid):
+            log.debug(
+                f"repo_archive.invalid_ident_ignored repo={resolved_key or '-'} "
+                f"source={source} error={_ident_err} request_id={_rid or '-'}")
+        return result
     try:
         if not _should_emit(resolved_key, source, _rid):
             return result

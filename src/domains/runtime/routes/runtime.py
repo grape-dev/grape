@@ -1032,6 +1032,14 @@ class _HeartbeatBodyBase(BaseModel):
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 ）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
+    opencode_state_db_bytes: float | None = None
+    opencode_state_db_wal_bytes: float | None = None
+    opencode_state_db_total_bytes: float | None = None
+    opencode_state_db_growth_bytes: float | None = None
+    opencode_state_db_cleanup_counts: str | None = None
+    opencode_state_db_bytes_freed_total: float | None = None
+    opencode_state_db_cleanup_failed_total: int | None = None
+    probe_failure_reason_counts: str | None = None
     # 进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
     # （同 /：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
     proc_orphan_removed_total: int | None = None
@@ -1412,7 +1420,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _cap0_reason = str(_cap0.get("reason") or "backend CLI not found / engine not installed")
                 _cap0_checked = str(_cap0.get("checked_at") or datetime.now(timezone.utc).isoformat())
                 _row0 = c.execute(
-                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name) IN (?,?) "
+                    "SELECT id, last_seen_at FROM agent_runtimes "
+                    "WHERE credential_id=? AND lower(name) IN (?,?) "
                     "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, id DESC LIMIT 1",
                     (credential_id, name, _raw_name, name)).fetchone()
                 if _row0:
@@ -1426,6 +1435,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
                               "backend_status=?, backend_reason=?, backend_checked_at=? "
                               "WHERE id=?", (_cap0_status, _cap0_reason, _cap0_checked, _rid0))
+                    from src.domains.runtime.engine.health import apply_runtime_state as _ars_reg
+                    _ars_reg(c, _rid0, "offline", _row0[1] or "")
                 else:
                     # 无存量行 = 从未成功注册过，不可能被认领；不告警避免每轮注册刷屏。
                     log.debug(
@@ -1873,6 +1884,17 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
+        for _oc_col, _oc_val in (("opencode_state_db_bytes", body.opencode_state_db_bytes),
+                                 ("opencode_state_db_wal_bytes", body.opencode_state_db_wal_bytes),
+                                 ("opencode_state_db_total_bytes", body.opencode_state_db_total_bytes),
+                                 ("opencode_state_db_growth_bytes", body.opencode_state_db_growth_bytes),
+                                 ("opencode_state_db_cleanup_counts", body.opencode_state_db_cleanup_counts),
+                                 ("opencode_state_db_bytes_freed_total", body.opencode_state_db_bytes_freed_total),
+                                 ("opencode_state_db_cleanup_failed_total", body.opencode_state_db_cleanup_failed_total),
+                                 ("probe_failure_reason_counts", body.probe_failure_reason_counts)):
+            if _oc_val is not None:
+                _set.append(f"{_oc_col}=?")
+                _vals.append(_oc_val)
         # 进程 orphan 巡检计数同口径——只在携带时写（列由迁移 202612160006 补）。
         for _po_col, _po_val in (("proc_orphan_removed_total",
                                   body.proc_orphan_removed_total),
@@ -1946,7 +1968,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id IN ({ph}) AND credential_id=?",
+            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? "
+                      f"WHERE id IN ({ph}) AND credential_id=? AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
             # worker 上报的引擎探测结果写入 DB（probe_* 列已由 db_setup.py 自动迁移添加）
             # 按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
@@ -2030,9 +2053,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         c.execute(
                             "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
                             "probe_error=?, probe_reason=?, "
-                            "probe_fail_count=0, probe_spawn_fail_count=0, healthy=1 "
+                            "probe_fail_count=0, probe_spawn_fail_count=0, "
+                            "healthy=CASE WHEN COALESCE(installed,1)=0 THEN healthy ELSE 1 END "
                             "WHERE id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _prid)
                         )
                         # 连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
                         if _prid:

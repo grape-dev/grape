@@ -57,32 +57,15 @@ _OUTBOX_STATUS_IDX = "idx_outbound_card_status_retry"
 def _ensure_status_index(conn) -> None:
     """(status, next_retry_at) 复合索引（消费者轮询扫描路径；幂等）。
 
-    SQLite：CREATE INDEX IF NOT EXISTS；MySQL：information_schema 探测后直发
-    （MySQL 不支持 IF NOT EXISTS——与 001 的 _ensure_legacy_unique_index 同款处理）。
+    已存在跳过，并发撞上重复对象错误码（1050/1061）同样视为已达成。
     建索引失败记 warning 不阻断启动（可重跑），不再静默吞错（QA #1314 S6）。
     """
-    from src.kernel.db_health import is_sqlite_conn  # 自愈代理接入后 SQLite 判别统一走它
-    if is_sqlite_conn(conn):
-        try:
-            conn.execute(
-                f"CREATE INDEX IF NOT EXISTS {_OUTBOX_STATUS_IDX} "
-                f"ON {_TABLE} (status, next_retry_at)")
-            conn.commit()
-        except Exception as e:
-            _log.warning("[004] ensure status index failed (sqlite): %s", e)
-        return
+    from src.kernel.ddl_idempotent import ensure_index
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM information_schema.statistics "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? "
-            f"AND INDEX_NAME='{_OUTBOX_STATUS_IDX}'", (_TABLE,)).fetchone()
-        if row and row[0]:
-            return
-        conn.execute(
-            f"CREATE INDEX {_OUTBOX_STATUS_IDX} ON {_TABLE} (status, next_retry_at)")
+        ensure_index(conn, _TABLE, _OUTBOX_STATUS_IDX, "status, next_retry_at")
         conn.commit()
     except Exception as e:
-        _log.warning("[004] ensure status index failed (mysql): %s", e)
+        _log.warning("[004] ensure status index failed: %s", e)
 
 
 def _load_001():
@@ -97,22 +80,6 @@ def _load_001():
     return module
 
 
-def _columns(conn, table: str) -> list:
-    """列名列表（sqlite PRAGMA / MySQL 走 information_schema 探测）。"""
-    try:
-        return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-    except Exception:
-        pass
-    try:
-        rows = conn.execute(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,)
-        ).fetchall()
-        return [r[0] for r in rows]
-    except Exception:
-        return []
-
-
 def ensure_notify_outbox_columns(conn) -> list:
     """幂等补列；返回本次新增的列名列表（已全部存在时为空）。
 
@@ -121,8 +88,9 @@ def ensure_notify_outbox_columns(conn) -> list:
     MySQL 老版本/翻译层限制）；裸列仍失败 → raise（列缺失会让 outbox 带病运行，
     迁移可重跑，静默通过比失败更危险——QA #1314 S6）。
     """
+    from src.kernel.ddl_safety import is_duplicate_column_error, table_columns
     _load_001().ensure_channel_tables(conn)   # 表不存在先建（幂等）
-    existing = _columns(conn, _TABLE)
+    existing = table_columns(conn, _TABLE)
     added: list = []
     for name, ddl in OUTBOX_COLUMNS:
         if name in existing:
@@ -132,10 +100,17 @@ def ensure_notify_outbox_columns(conn) -> list:
         try:
             conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {name} {ddl}")
         except Exception as e:
+            if is_duplicate_column_error(e):
+                continue
             _log.warning("[004] add column %s with full DDL failed (%s); "
                          "retrying as bare TEXT", name, e)
             # 二次尝试：不带 CHECK/DEFAULT 的裸列（MySQL 老版本/翻译层限制）
-            conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {name} TEXT")
+            try:
+                conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {name} TEXT")
+            except Exception as e2:
+                if is_duplicate_column_error(e2):
+                    continue
+                raise
         added.append(name)
     _ensure_status_index(conn)
     conn.commit()
@@ -150,8 +125,9 @@ def main() -> int:
 
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
     backend = "mysql" if _is_mysql_backend() else "sqlite"
+    from src.kernel.ddl_safety import table_columns
     conn = _connect(default_db_path())
-    cols_before = _columns(conn, _TABLE)
+    cols_before = table_columns(conn, _TABLE)
     missing = [c for c, _ in OUTBOX_COLUMNS if c not in cols_before]
     if args.dry_run:
         print(f"backend={backend} dry_run=True table={_TABLE}")

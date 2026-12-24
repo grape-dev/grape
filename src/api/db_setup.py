@@ -22,6 +22,8 @@ from src.domains.insight.schema_ddl import (
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
+    _OBS_INCIDENT_WINDOWS_DDL,
+    _OBS_INCIDENT_ISSUES_DDL,
     _OBS_BROKER_CTRL_DDL,
 )
 
@@ -143,6 +145,7 @@ from src.domains.runtime.schema_ddl import (
 from src.domains.mgmt import migrations_ddl as mgmt_mig
 from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
+from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES as _TERMINAL_EVENT_STATUSES
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
@@ -775,6 +778,11 @@ _NEW_TABLES.extend([
 # 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
 # 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
+
+_NEW_TABLES.extend([
+    ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
+    ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
+])
 
 # 需要 org_id 列的核心表
 _ORG_ID_TABLES = [
@@ -2483,20 +2491,6 @@ _ACCOUNT_FK_USER_ID_COLS = (
 
 
 
-_ORG_DOMAIN_TEXT_COLS = (
-    ("organization", "owner_id"),
-    ("org_member", "org_id"),
-    ("org_member", "invited_by"),
-    ("org_invitation", "org_id"),
-    ("org_invitation", "inviter_id"),
-    *[(t, "org_id") for t in _ORG_ID_TABLES],
-    # 组织下派/上下文表（本轮新增）：存量库旧 DDL 为 INTEGER org_id，随批 TEXT 化
-    ("grape_t_org_dispatch", "org_id"),
-    ("grape_t_org_context", "org_id"),
-)
-
-
-
 def _rebuild_table_text_columns(c, table, cols, text_cols) -> None:
     """任意表整表重建：把 text_cols 中各列亲和 INTEGER/NUMERIC → TEXT，数据保值拷贝。
 
@@ -2610,47 +2604,6 @@ def _widen_mysql_account_fk_user_id_cols() -> int:
     return len(targets)
 
 
-def _rebuild_organization_text_pk(c, cols) -> None:
-    """organization 整表重建：id INTEGER PRIMARY KEY AUTOINCREMENT → TEXT PRIMARY KEY，
-    owner_id 同批 TEXT 化，存量值 CAST 保值拷贝（手法对齐 UuidPkMigration._auto_sqlite_plan，
-    但作用于任意 conn——迁移函数收 conn 参数，不能依赖 session_manager 全局连接）。"""
-    import re
-    row = c.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='organization'"
-    ).fetchone()
-    ddl = (row[0] or "") if row else ""
-    new_create, _n = re.subn(r"(\bid\s+)INTEGER PRIMARY KEY AUTOINCREMENT",
-                             r"\1TEXT PRIMARY KEY", ddl, count=1)
-    if _n != 1:
-        raise ValueError("organization: DDL 无 INTEGER PRIMARY KEY AUTOINCREMENT，重建中止")
-    text_cols = ("id", "owner_id")
-    for col in text_cols:
-        _qmarks = chr(96) + chr(34) + chr(92) + "["
-        _pat = "([" + _qmarks + "]?" + col + "[" + _qmarks + "]?\\s+)INTEGER\\b"
-        new_create, _n = re.subn(_pat, lambda m: m.group(1) + "TEXT", new_create, count=1)
-    old = "organization__text_rebuild_old"
-    c.execute("DROP TABLE IF EXISTS " + old)
-    c.execute(mgmt_mig.ALTER_ORGANIZATION + old)
-    c.execute(new_create)
-    _names = ", ".join(r[1] for r in cols)
-    _sel = ", ".join(f"CAST({col} AS TEXT)" if col in text_cols else col
-                     for col in (r[1] for r in cols))
-    c.execute(mgmt_mig.organization_insert_from(old, _names, _sel))
-    _idx = c.execute("SELECT name, sql FROM sqlite_master "
-                     "WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (old,)).fetchall()
-    _destructive_ddl(c, f"DROP TABLE {old}", kind_hint="cleanup")
-    for _name, _sql in _idx:
-        _sql = _sql.replace(f'"{old}"', '"organization"').replace(f"'{old}'", "'organization'")
-        try:
-            c.execute(_sql)
-        except Exception:
-            try:
-                c.execute(f'DROP INDEX IF EXISTS "{_name}"')
-                c.execute(_sql)
-            except Exception as e:
-                log.warning(f"org text migration: index rebuild failed on organization.{_name}: {e}")
-
-
 # MySQL 侧 org 域列的目标类型（D105 第三批 MySQL 分支）。
 # 核心表 org_id 用 TEXT，与全新库 `ADD COLUMN org_id TEXT` 一致；
 # organization.id 是主键、org_member 上还挂着 UNIQUE(org_id,user_id)，
@@ -2664,9 +2617,25 @@ _ORG_MYSQL_TEXT_COLS = (
     ("org_member", "invited_by", "VARCHAR(36)"),
     ("org_invitation", "org_id", "VARCHAR(36)"),
     ("org_invitation", "inviter_id", "VARCHAR(36)"),
+    ("grape_t_org_dispatch", "org_id", "TEXT"),
+    ("grape_t_org_context", "org_id", "TEXT"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
 
-# 版本号单点定义：登记处与日志/自检引用同一常量，避免两处字面量漂移（QA I3）。
+# SQLite 侧同批 TEXT 化的引用列（亲和归一与哨兵改写共用同一份清单）：
+# owner_id / org_id / inviter_id / invited_by + 核心表 org_id；organization.id 主键
+# 由 UuidPkMigration 按 pk_table 自省重建，不在此清单内。
+_ORG_TEXT_COLS = (
+    ("organization", "owner_id"),
+    ("org_member", "org_id"),
+    ("org_member", "invited_by"),
+    ("org_invitation", "org_id"),
+    ("org_invitation", "inviter_id"),
+    # 组织下派/上下文表：存量库旧 DDL 为 INTEGER org_id，随本批 TEXT 化
+    ("grape_t_org_dispatch", "org_id"),
+    ("grape_t_org_context", "org_id"),
+) + tuple((_t, "org_id") for _t in _ORG_ID_TABLES)
+
+
 _ORG_TEXT_MIGRATION_VERSION = "202611190100"
 
 
@@ -2763,13 +2732,13 @@ def _widen_mysql_org_ids(conn=None) -> int:
 def _org_columns_not_text(conn=None) -> list:
     """当前库里仍是数值型的 org 域列清单（迁移后校验用，不做 DDL）。
 
-    用途：注册式迁移 `d105-org-domain-text-normalize`（QA 命名）转换完成后自查——
-    `_destructive_ddl()` 对非 MDL 异常**抛出**（fail-closed，迁移不盖章），
-    「已达目标态」的重复/缺失错误码（1050/1051/1054/1060/1061/1091/1146）才放行；
-    即便如此，「ALTER 是否真生效」仍应落到列类型实查。
+    注册式迁移转换完成后自查：`_destructive_ddl()` 对非 MDL 异常**抛出**（fail-closed，
+    迁移不盖章），「已达目标态」的重复/缺失错误码
+    （1050/1051/1054/1060/1061/1091/1146）才放行；放行不等于生效，ALTER 是否真改到
+    列型仍须落到 information_schema 实查。
 
-    口径对称（QA I2）：两种后端都按 `_ORG_MYSQL_TEXT_COLS` 的同一份清单检查，
-    organization.id 在 SQLite 分支同样纳入。
+    两种后端都按 `_ORG_MYSQL_TEXT_COLS` 的同一份清单检查，organization.id 在 SQLite
+    分支同样纳入。
     """
     from src.kernel.mysql_compat import get_db_backend
     from src.kernel.session_manager import db as _pdb
@@ -2777,20 +2746,13 @@ def _org_columns_not_text(conn=None) -> list:
     c = conn.cursor()
     bad = []
     if get_db_backend() == "mysql":
-        for table, col, _target in _ORG_MYSQL_TEXT_COLS:
+        from src.api.uuid_pk_migration import _mysql_column_meta, _mysql_string_adequate
+        for table, col, target in _ORG_MYSQL_TEXT_COLS:
             # 只统计基表：非 owner 域库里这张表是跨域视图，列型是建视图时的快照，
             # 拿它判「转换未生效」会让该域永不盖章（在别域已转换的情况下反复 ERROR）。
-            c.execute(
-                "SELECT c.DATA_TYPE FROM information_schema.columns c "
-                "JOIN information_schema.tables t "
-                "  ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
-                "WHERE c.TABLE_SCHEMA=DATABASE() AND c.TABLE_NAME=%s "
-                "  AND c.COLUMN_NAME=%s AND t.TABLE_TYPE='BASE TABLE'",
-                (table, col))
-            row = c.fetchone()
-            if row and (row[0] or "").lower() not in (
-                    "char", "varchar", "tinytext", "text", "mediumtext", "longtext"):
-                bad.append((table, col, row[0]))
+            row = _mysql_column_meta(c, table, col, base_table_only=True)
+            if row and not _mysql_string_adequate(row[1], row[2], target):
+                bad.append((table, col, row[1]))
         return bad
     for table, col, _target in _ORG_MYSQL_TEXT_COLS:
         cols = c.execute(f"PRAGMA table_info({table})").fetchall()
@@ -2801,63 +2763,6 @@ def _org_columns_not_text(conn=None) -> list:
     return bad
 
 
-def _normalize_org_domain_text(conn) -> int:
-    """org 域 id TEXT 归一：organization.id 主键 TEXT 化 + owner_id/
-    org_id/inviter_id/invited_by/核心表 org_id 列 TEXT 亲和 + 哨兵 0 → ''。
-
-    SQLite 分支整表重建（PRAGMA / sqlite_master）；MySQL 分支走
-    `_widen_mysql_org_ids()`（information_schema + 列宽调整）。
-    早期实现只有 SQLite 分支且在 MySQL 上直接 1064——升级库的 org_id 因此
-    永远是 INT，新代码写 '' 哨兵时 1366（凭据生成失败）。
-
-    幂等：id 已 TEXT、各列亲和已 TEXT 且无混型行、哨兵已 '' 时零改动。
-    亲和非 TEXT（存量库旧 DDL）时整表重建——纯 CAST 会被 INTEGER 亲和翻回
-    integer（202611091000 同口径实锤）。表/列不存在逐项跳过。
-    返回：重建路径 -1；否则改写行数（MySQL 返回 ALTER 列数）。"""
-    from src.kernel.mysql_compat import get_db_backend
-    if get_db_backend() != "sqlite":
-        return _widen_mysql_org_ids(conn)
-    c = conn.cursor()
-    changed = 0
-    rebuilt = False
-
-    # ① organization.id 主键（TEXT PK 重建，owner_id 随批）
-    _cols = _ddl_safety.table_info_rows(c, "organization")
-    if _cols:
-        _decl = next((r[2] or "" for r in _cols if r[1] == "id"), None)
-        if _decl is not None and _decl.strip().upper() != "TEXT":
-            _rebuild_organization_text_pk(c, _cols)
-            rebuilt = True
-
-    # ② 引用列 TEXT 亲和归一（保值）
-    for table, col in _ORG_DOMAIN_TEXT_COLS:
-        _cols = _ddl_safety.table_info_rows(c, table)
-        if not _cols:
-            continue
-        _decl = next((r[2] or "" for r in _cols if r[1] == col), None)
-        if _decl is None:
-            continue
-        if _decl.strip().upper() != "TEXT":
-            _rebuild_table_text_columns(c, table, _cols, (col,))
-            rebuilt = True
-            continue
-        changed += c.execute(
-            f"UPDATE {table} SET {col} = CAST({col} AS TEXT) "
-            f"WHERE typeof({col}) != 'text'").rowcount
-
-    # ③ 哨兵改写：0 → ''（''=全局/未归属；对齐 owner 列 ''=unowned 口径）
-    for table, col in _ORG_SENTINEL_COLS:
-        _cols = _ddl_safety.table_info_rows(c, table)
-        if not _cols or not any(r[1] == col for r in _cols):
-            continue
-        changed += c.execute(
-            f"UPDATE {table} SET {col}='' WHERE {col}='0' OR {col}=0").rowcount
-
-    if rebuilt:
-        return -1
-    return changed or 0
-
-
 def _mysql_view_base_table(c, table: str):
     """若 table 在 MySQL 里是视图，返回其基表 (schema, table)；否则 None。
 
@@ -2866,12 +2771,9 @@ def _mysql_view_base_table(c, table: str):
     解析不出时保守返回 None（调用方退化到原路径，不阻断启动）。
     """
     import re as _re_vbt
+    from src.api.uuid_pk_migration import _mysql_table_type
     try:
-        c.execute(
-            "SELECT TABLE_TYPE FROM information_schema.TABLES "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
-        row = c.fetchone()
-        if not row or str(row[0] or "").upper() != "VIEW":
+        if _mysql_table_type(c, table) != "VIEW":
             return None
         c.execute(
             "SELECT VIEW_DEFINITION FROM information_schema.VIEWS "
@@ -3047,8 +2949,6 @@ def _normalize_whitelist_null_literals(c):
         except Exception as e:
             log.warning(f"_normalize_whitelist_null_literals({col}) failed: {e}")
 
-
-_ORG_SENTINEL_COLS = _ORG_DOMAIN_TEXT_COLS
 
 _TEXT_IDENT_COLS = ("issue_number", "parent_issue_number")
 
@@ -4185,48 +4085,71 @@ register_migration(
 )
 
 
-def _fn_backfill_events_terminal_completed_at(conn=None) -> None:
-    """Issue #1105：存量回填——终态（completed/failed/cancelled）且 completed_at
-    为空的 events 行，取 created_at 回填（created_at 为空则兜底当前时间），
-    恢复「终态 ⇔ completed_at 非空」不变量。
+#: 终态集合的唯一来源见 `src.domains.runtime.event_terminal`（components 同源）。
+#: 回填分批上限：单批过大时 UPDATE 会长时间持有行锁。
+_TERMINAL_BACKFILL_BATCH = 500
+#: #1105 首轮回填早于 timeout 并入终态（#1497 才补齐）。已发布迁移的集合是历史口径，
+#: 冻结为显式元组：共享集合以后新增终态时不得改写这一轮回填的范围。
+_TERMINAL_EVENT_STATUSES_1105 = ("completed", "failed", "cancelled")
 
-    幂等：只更新 completed_at 为空的行，重跑无副作用。
-    分批回填（每批 500 条，按 seq 升序推进），避免大表单条 UPDATE 长事务/锁。
-    conn 可选：测试注入独立连接；缺省用全局 db（受 db_lock 保护）。
+
+def _backfill_events_terminal_completed_at(conn=None, *, terminals,
+                                           prefer_updated_at: bool = False) -> None:
+    """终态且 completed_at 为空的事件补写 completed_at（幂等、分批、按 seq 升序）。
+
+    值口径（与 Spec 文本 `COALESCE(completed_at, updated_at)` 的显式对齐）：行选择已
+    由 WHERE `completed_at IS NULL OR completed_at=''` 排除已有值；值取
+    `COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), 当前时间)`——先取
+    `updated_at`（终态写入时被同语句刷新的最近更新时间），历史库无该列或为空时退到
+    `created_at`，两者皆空再取当前时间。Spec 决策表要求写入点用独立 `now()`；
+    回填只处理历史行，按上述回退链保证非空。
+
+    updated_at 是否存在按游标列名探测（events 老库无该列），探测口径必须与
+    后端一致，否则占位符/时间函数对不上。
+
+    conn 注入（测试、迁移执行器自持连接）时沿用调用方连接、不抢全局 db_lock：全局锁
+    保护的是模块级 db，别人的连接不在它保护范围内。事务粒度仍由本函数掌握——每批
+    UPDATE 后自行 commit，让行锁随批释放；调用方拿回的连接处于已提交状态，不需要再
+    提交一次。
+
+    异常一律抛出：register_migration 约定「抛错=不盖章」，吞掉会让版本号被盖章而
+    数据未回填，下次启动也不会重试。
     """
-    _TERMINALS = ("completed", "failed", "cancelled")
-    _BATCH = 500
-    _own = conn is None
-    if _own:
+    if conn is None:
         conn = db
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-    except Exception:
-        _is_mysql_backend = lambda: False  # noqa: E731
-    _mysql = _is_mysql_backend()
+    _mysql = _mysql_backend()
     _ph = "%s" if _mysql else "?"
     _now_fn = "NOW()" if _mysql else "datetime('now')"
-    with db_lock:
+    with (db_lock if conn is db else nullcontext()):
         c = conn.cursor()
-        _placeholders = ",".join(_ph for _ in _TERMINALS)
+        _has_updated_at = (prefer_updated_at
+                           and "updated_at" in _ddl_safety.table_columns(c, "events"))
+        _val_expr = (
+            f"COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), {_now_fn})"
+            if _has_updated_at else
+            f"COALESCE(NULLIF(created_at,''), {_now_fn})")
+        _status_ph = ",".join(_ph for _ in terminals)
         while True:
-            try:
-                c.execute(runtime_mig.events_pending_terminal_select(_placeholders, _BATCH),
-                          _TERMINALS)
-                rows = c.fetchall()
-                if not rows:
-                    break
-                seqs = [r[0] for r in rows]
-                _in = ",".join(_ph for _ in seqs)
-                c.execute(
-                    runtime_mig.events_backfill_completed_at(_in, _placeholders, _now_fn),
-                    (*seqs, *_TERMINALS))
-                conn.commit()
-                if len(seqs) < _BATCH:
-                    break
-            except Exception as e:
-                log.warning(f"backfill_events_terminal_completed_at failed: {e}")
+            c.execute(
+                runtime_mig.events_pending_terminal_select(_status_ph, _TERMINAL_BACKFILL_BATCH),
+                terminals)
+            rows = c.fetchall()
+            if not rows:
                 break
+            seqs = [r[0] for r in rows]
+            c.execute(
+                runtime_mig.events_backfill_completed_at_valued(
+                    ",".join(_ph for _ in seqs), _status_ph, _val_expr),
+                (*seqs, *terminals))
+            conn.commit()
+            if len(seqs) < _TERMINAL_BACKFILL_BATCH:
+                break
+
+
+def _fn_backfill_events_terminal_completed_at(conn=None) -> None:
+    """Issue #1105：首轮存量回填（completed/failed/cancelled，按 created_at）。"""
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES_1105)
 
 
 register_migration(
@@ -4242,60 +4165,9 @@ register_migration(
 
 
 def _fn_backfill_events_terminal_completed_at_1497(conn=None) -> None:
-    """Issue #1497：存量回填（第二轮）——终态（completed/failed/cancelled/timeout）
-    且 completed_at 为空的 events 行补写 completed_at。
-
-    口径：completed_at = COALESCE(已有非空值, updated_at, created_at, 当前时间)。
-    events 表当前无 updated_at 列（列存在时优先取，语义为「最后更新时间」兜底口径），
-    缺列时按 created_at 回填——与 #1105 第一轮迁移口径一致并记录于此。
-    幂等：只更新 completed_at 为空的行，重跑无副作用；分批（每批 500 条，按 seq 升序）。
-    conn 可选：测试注入独立连接；缺省用全局 db（受 db_lock 保护）。
-    """
-    _TERMINALS = ("completed", "failed", "cancelled", "timeout")
-    _BATCH = 500
-    _own = conn is None
-    if _own:
-        conn = db
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-    except Exception:
-        _is_mysql_backend = lambda: False  # noqa: E731
-    _mysql = _is_mysql_backend()
-    _ph = "%s" if _mysql else "?"
-    _now_fn = "NOW()" if _mysql else "datetime('now')"
-    with db_lock:
-        c = conn.cursor()
-        # updated_at 列存在性探测（events 老库无该列）
-        _has_updated_at = False
-        try:
-            _cols = [r[1] for r in c.execute("PRAGMA table_info(events)").fetchall()]
-            _has_updated_at = "updated_at" in _cols
-        except Exception:
-            _has_updated_at = False
-        _val_expr = (
-            "COALESCE(NULLIF(updated_at,''), NULLIF(created_at,''), " + _now_fn + ")"
-            if _has_updated_at else
-            "COALESCE(NULLIF(created_at,''), " + _now_fn + ")")
-        while True:
-            try:
-                c.execute(
-                    runtime_mig.events_pending_terminal_select(
-                        ",".join(_ph for _ in _TERMINALS), _BATCH), _TERMINALS)
-                rows = c.fetchall()
-                if not rows:
-                    break
-                seqs = [r[0] for r in rows]
-                _in = ",".join(_ph for _ in seqs)
-                c.execute(
-                    runtime_mig.events_backfill_completed_at_valued(
-                        _in, ",".join(_ph for _ in _TERMINALS), _val_expr),
-                    (*seqs, *_TERMINALS))
-                conn.commit()
-                if len(seqs) < _BATCH:
-                    break
-            except Exception as e:
-                log.warning(f"backfill_events_terminal_completed_at_1497 failed: {e}")
-                break
+    """Issue #1497：第二轮存量回填（补 timeout，值链优先 updated_at）。"""
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES, prefer_updated_at=True)
 
 
 register_migration(
@@ -4303,6 +4175,26 @@ register_migration(
     name="backfill_events_terminal_completed_at_1497",
     kind="safe",
     fn=_fn_backfill_events_terminal_completed_at_1497,
+)
+
+
+def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
+    """Issue #2233：第三轮存量回填。
+
+    前两轮的版本号早已盖章，执行器不会重跑，因此这两轮之后新落库的、缺
+    completed_at 的终态行（#2233 复现的 seq 8301-8305 即此类）不会被它们覆盖；
+    本迁移按当前终态全集再收一次。实现与值口径复用同一个回填例程，不复制一份。
+    """
+    _backfill_events_terminal_completed_at(
+        conn, terminals=_TERMINAL_EVENT_STATUSES, prefer_updated_at=True)
+
+
+register_migration(
+    version="202612240003",
+    name="backfill_events_terminal_completed_at_2233",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_backfill_events_terminal_completed_at_2233,
 )
 
 
@@ -12846,27 +12738,50 @@ register_migration(**_M_SKILL_INTRO_OVERRIDE)
 
 # 号段核对（提交前）：源码 register_migration 与四套目标库
 # grape_t_schema_migrations 均未占用 202611190100。
+def _uuid_pk_org_domain_migration():
+    """D105 第三批 org 域字符串化声明（UuidPkMigration 单一声明点，Issue #3382）。
+
+    口径全部收进本声明，两条登记迁移共用同一对象：
+
+    - SQLite 引用列 TEXT 亲和归一（organization.owner_id / org_member.org_id·invited_by /
+      org_invitation.org_id·inviter_id / 核心表 org_id）——纯 CAST 会被 INTEGER
+      亲和翻回 integer，必须整表重建 + CAST 保值；
+    - 哨兵 0/'0'/NULL → ''（''=全局/未归属，对齐 owner 列 ''=unowned 口径）；
+    - MySQL 按列目标型放宽（`_ORG_MYSQL_TEXT_COLS`）：主键/唯一键成员用 VARCHAR(36)
+      （MySQL 不允许 TEXT 直接进主键/索引 1170），核心表 org_id 用 TEXT（与全新库
+      `ADD COLUMN org_id TEXT` 一致）；跨域视图跳过、存量数值 DEFAULT 随列保留；
+    - 危险 DDL（MODIFY / RENAME / DROP）经 `_destructive_ddl`（cleanup 门槛）：
+      被拦下 raise 不盖章，转换后复检列型不误报成功。
+    """
+    from src.api.uuid_pk_migration import UuidPkMigration
+    return UuidPkMigration(
+        pk_table="organization",
+        sqlite_text_affinity_cols=_ORG_TEXT_COLS,
+        sentinel_rewrite_cols=_ORG_TEXT_COLS,
+        mysql_col_types=_ORG_MYSQL_TEXT_COLS,
+        destructive_ddl_hook=_destructive_ddl,
+    )
+
+
 def _fn_normalize_org_domain_text() -> None:
     """D105 第三批 org 域字符串化（存量补齐；幂等，按域进程各跑一次）。
 
     只处理**本域库里存在**的表：三库拓扑下 mgmt 进程改 organization/org_member 等，
-    runtime 进程改 runtime_credentials/agent_tasks 等，缺表按项跳过。
+    runtime 进程改 runtime_credentials/agent_tasks 等，缺表/跨域视图按项跳过。
 
-    转换后自查列类型：`_destructive_ddl()` 对非 MDL 异常抛出（不盖章），
-    只有「已达目标态」错误码放行；但放行不等于生效，仍以列类型实查为准（QA M3/I2）。发现仍有数值列 → ERROR +
-    raise，执行器据此不盖章、下次启动重试——本函数属注册式迁移，存量库每次启动
-    都会跑到（QA M2）。
+    转换后自查列类型：`_destructive_ddl()` 对 MDL 超时等异常抛出（不盖章），
+    「已达目标态」错误码才放行；但放行不等于生效，仍以列类型实查为准。
+    发现仍有数值列 → ERROR + raise，执行器据此不盖章、下次启动重试——注册式迁移
+    在存量库每次启动都会跑到。
     """
-    with db_lock:
-        n = _normalize_org_domain_text(db)
-        db.commit()
+    _uuid_pk_org_domain_migration().run(db)
     bad = _org_columns_not_text(db)
     if bad:
         log.error(f"org domain text normalize 后仍有数值列（'' 哨兵会报 1366）: {bad}")
         raise RuntimeError(
             f"org domain text normalize 未完成：{len(bad)} 列仍非字符串族 {bad}；"
             "本次不盖章，下次启动重试（大表 MODIFY 是 COPY 锁写，需安排低峰/维护窗口）")
-    log.info(f"org domain text normalize 完成（本域改动: {n}）")
+    log.info("org domain text normalize 完成（声明式 UuidPkMigration）")
 
 
 def _fn_normalize_org_domain_text_sqlite() -> None:
@@ -12876,20 +12791,18 @@ def _fn_normalize_org_domain_text_sqlite() -> None:
     ``INTEGER PRIMARY KEY AUTOINCREMENT``，而 create_org 已改为写入 uuid7 字符串
     （TEXT 主键）——旧库创建组织会直接 ``datatype mismatch``，组织 provisioning
     全链路不可用。MySQL 环境的 org 域 TEXT 化已由历史迁移盖章，
-    这里只处理 SQLite 旧 DDL（PRAGMA 重建，见 _normalize_org_domain_text）。
+    这里只处理 SQLite 旧 DDL。
 
     为什么单独保留：迁移 202611183007 已在各环境盖章，删号会让它永久跳过
     （迁移台账按版本号判「已执行」）。后续的跨域 TEXT 化收敛到
     202611190100（d105-org-domain-text-normalize），两者并存不重复执行：
     本迁移在 MySQL 上直接返回，收敛版在 SQLite 上同样幂等。
     """
-    from src.kernel.session_manager import _is_mysql_backend, db as _db, db_lock as _db_lock
+    from src.kernel.session_manager import _is_mysql_backend, db as _db
     if _is_mysql_backend():
         # MySQL：历史迁移已把 org 域改为 VARCHAR/TEXT，无需重复处理。
         return
-    with _db_lock:
-        _normalize_org_domain_text(_db)
-        _db.commit()
+    _uuid_pk_org_domain_migration().run(_db)
 
 
 register_migration(
@@ -16157,3 +16070,62 @@ from src.domains.runtime.migrations.events_pr_number_column import (  # noqa: E4
     MIGRATION as _M_EVENTS_PR_NUMBER,
 )
 register_migration(**_M_EVENTS_PR_NUMBER)
+
+from src.domains.mgmt.migrations.grape_context_target_base_branch import (  # noqa: E402
+    ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
+    verify_grape_context_target_base_branch as _post_gc_target_base_branch,
+)
+register_migration(
+    version="202612240001",
+    name="issue7716-grape-context-target-base-branch",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_gc_target_base_branch,
+    post_check=_post_gc_target_base_branch,
+)
+
+
+# ===== restored PR !4390 migrations after dev merge conflict resolution =====
+from src.domains.runtime.migrations.opencode_probe_metrics_columns import (  # noqa: E402
+    add_opencode_metrics_columns as _fn_opencode_metrics_columns,
+    verify_opencode_metrics_columns as _post_opencode_metrics_columns,
+)
+register_migration(
+    version="202612240002",
+    name="issue6708-opencode-probe-metrics-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_opencode_metrics_columns,
+    post_check=_post_opencode_metrics_columns,
+)
+
+from src.domains.insight.migrations.incident_windows import (  # noqa: E402
+    ensure_incident_tables as _fn_ensure_incident_tables,
+    verify_incident_tables as _postcheck_incident_tables,
+)
+register_migration(
+    version="202612170009",
+    name="issue6809-incident-obs-tables",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_ensure_incident_tables,
+    post_check=_postcheck_incident_tables,
+)
+
+from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # noqa: E402
+    MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
+)
+register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
+
+from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
+    ensure_pr_read_ledger_table as _fn_pr_read_ledger,
+    verify_pr_read_ledger_table as _post_pr_read_ledger,
+)
+register_migration(
+    version="202612190005",
+    name="issue7549-pr-read-ledger-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_read_ledger,
+    post_check=_post_pr_read_ledger,
+)

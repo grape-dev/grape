@@ -1012,6 +1012,45 @@ WATCHDOG_PERIOD_ENV = "DB_LOCK_WATCHDOG_S"
 WATCHDOG_DEDUP_ENV = "DB_LOCK_WATCHDOG_DEDUP_S"
 _WATCHDOG_STACK_FRAMES = 15
 
+
+_SAMPLE_SINKS: list = []
+
+
+def register_sample_sink(fn) -> None:
+    """注册采样回调（幂等：同一函数只注册一次）。"""
+    if fn not in _SAMPLE_SINKS:
+        _SAMPLE_SINKS.append(fn)
+
+
+def clear_sample_sinks() -> None:
+    """清空采样回调（测试用）。"""
+    _SAMPLE_SINKS.clear()
+
+
+def _sample_service() -> str:
+    """采样归属的进程标签（``GRAPE_PROCESS_ROLE``，缺省 mgmt）。"""
+    return (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt"
+
+
+def _emit_hold_sample(owner: str, rid: str, held: float, depth: int) -> None:
+    if not _SAMPLE_SINKS:
+        return
+    from datetime import datetime, timezone
+    sample = {
+        "owner": str(owner or "-"),
+        "rid": str(rid or "-"),
+        "held_s": round(float(held), 3),
+        "depth": int(depth or 1),
+        "service": _sample_service(),
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    for fn in list(_SAMPLE_SINKS):
+        try:
+            fn(sample)
+        except Exception as _se:
+            _dbg.debug("db_lock hold sample sink failed: %s", _se)
+
+
 _WATCHDOG_THREAD: threading.Thread | None = None
 _WATCHDOG_STOP = threading.Event()
 _WATCHDOG_START_LOCK = threading.Lock()
@@ -1189,6 +1228,7 @@ def watchdog_scan(now: float | None = None) -> list[dict]:
         hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
                "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack}
         hits.append(hit)
+        _emit_hold_sample(owner, st.get("rid") or "-", held, st.get("depth", 1))
         if _WATCHDOG_HITS_METRIC is not None:
             try:
                 _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()

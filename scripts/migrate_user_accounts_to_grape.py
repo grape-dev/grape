@@ -861,6 +861,15 @@ def _remap_spec(pairs: list[tuple[str, str, int, int]], dry_run: bool = False) -
 
 # ── DDL ────────────────────────────────────────────────────────────────
 
+def _legacy_table_exists() -> bool:
+    """元数据判存：PRAGMA 经 mysql_compat 翻译；表缺失返回空行而非报错，
+    DB 不可访问时异常上抛（不吞）。"""
+    with db_lock:
+        c = db.cursor()
+        c.execute("PRAGMA table_info(user_accounts)")
+        return bool(c.fetchall())
+
+
 def _need_migration() -> bool:
     """是否有待迁移的历史数据。
 
@@ -884,15 +893,20 @@ def _need_migration() -> bool:
 
 
 def _ensure_migrated_column():
-    """确保 user_accounts 表有 migrated 列（幂等）。"""
+    """确保 user_accounts 表有 migrated 列（幂等）。
+
+    仅忽略「列已存在」类错误（SQLite: duplicate column name；MySQL:
+    Duplicate column name）；其余异常上抛——表缺失/DB 故障必须暴露。
+    """
     with db_lock:
         c = db.cursor()
         try:
             c.execute("ALTER TABLE user_accounts ADD COLUMN migrated INTEGER DEFAULT 0")
             db.commit()
             print("[DDL] user_accounts.migrated 列已添加")
-        except Exception:
-            pass
+        except Exception as e:
+            if "duplicate column" not in str(e).lower():
+                raise
 
 
 def _repair_missing_credentials(dry_run: bool) -> None:
@@ -986,12 +1000,19 @@ def run_migration(dry_run: bool = False, force: bool = False,
     - 只处理 migrated=0 的行，每行全量数据迁完才标记 migrated=1
     - force=True 重置所有行 migrated=0 后重新执行
     - 每个子操作用 NOT EXISTS 幂等检查，重跑不产生重复数据
+    - 全新库无 user_accounts 源表时按「无历史账号」正常结束（skipped），
+      不置失败标记；目标表缺失/DB 异常仍上抛
 
     remap_collisions=True 时额外执行撞号行的定向重映射（默认关闭：
     服务启动不做存量数据改写，避免无人监督下改动归属）。
     """
     log.info(f"D32 migration: user_accounts → grape_accounts (dry_run={dry_run}, force={force})")
 
+    if not _legacy_table_exists():
+        with db_lock:
+            db.cursor().execute("SELECT 1 FROM grape_accounts LIMIT 1").fetchone()
+        log.info("D32 migration: 源表 user_accounts 不存在（全新库），无历史账号，跳过")
+        return {}
     # force=True 要求重跑全部行，不能因当前无待迁行而跳过。
     if not force and not _need_migration():
         log.info("D32 migration: 无待迁移数据，跳过")

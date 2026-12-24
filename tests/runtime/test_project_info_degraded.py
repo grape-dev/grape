@@ -2,6 +2,8 @@
 
 覆盖：未索引判定（占位文案 + files 空串双信号）、正常内容防误判、单段缺失不触发、
 既有降级分支（二进制缺失 / worktree 失败 / 锁丢失）行为不变。
+Issue #3439：meta.degraded_reasons/degraded_reason_text 归一化透出（degraded_reason
+保留 Issue #2140 机器码）、渲染区分「本节未生成：<原因>」与「N/A（无对应内容）」、meta 字段透传。
 """
 import json
 import os
@@ -13,6 +15,11 @@ import pytest
 def _tmp_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr("src.config.WORKSPACE_DIR", str(tmp_path))
     monkeypatch.setattr("src.domains.runtime.project_info.builder.WORKSPACE_DIR", str(tmp_path))
+    # 隔离网络探测：默认按非空仓、有提交处理，需要其它分支语义的用例自行覆盖。
+    monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_latest_commit",
+                        lambda repo_key, owner, rname, token="": "abc123")
+    monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_branches",
+                        lambda repo_key, owner, rname, token="": (["main"], "main"))
     yield tmp_path
 
 

@@ -85,6 +85,7 @@ class TestDocsOnlyBaseline:
         pi = _pi_dir()
         meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
         assert meta["degraded"] is False
+        assert meta["degraded_reason"] == ""
         assert meta["baseline_kind"] == "docs"
         assert meta["doc_files_indexed"] == 3
         assert "无代码文件，仅文档结构" in meta["note"]
@@ -136,6 +137,7 @@ class TestMixedAndCodeReposUnchanged:
         pi = _pi_dir()
         meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
         assert meta["baseline_kind"] == "code"
+        assert meta["degraded_reason"] == ""
         assert meta["note"] == ""
         graph = open(os.path.join(pi, "project-graph.md"), encoding="utf-8").read()
         assert "real code content" in graph

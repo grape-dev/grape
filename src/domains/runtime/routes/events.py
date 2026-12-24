@@ -3680,6 +3680,7 @@ def list_events(owner: str, repo: str,
             offset = 0 if seq is not None else (page - 1) * page_size
             c.execute(
                 f"SELECT e.seq, e.event_type, e.agent_type, e.title, e.summary, e.status, e.created_at, "
+                f"e.completed_at, "
                 f"e.result, e.issue_id, "
                 f"(SELECT t.id FROM agent_tasks t WHERE t.event_seq=e.seq ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS task_id, "
                 f"CASE WHEN e.event_type IN ('a2a_event','cross_scene_handoff') "
@@ -3689,27 +3690,33 @@ def list_events(owner: str, repo: str,
                 params + [page_size, offset]
             )
             from src.domains.runtime.a2a_event_identity import read_a2a_identity
-            _rows = c.fetchall()
+            # 行按游标列名取值：列序随 SELECT 增删而变，位置下标会在加列时静默错位。
+            _cols = {d[0]: i for i, d in enumerate(c.description or [])}
+            _rows = [{name: row[i] for name, i in _cols.items()} for row in c.fetchall()]
             _attrib = EventEngineAttribution(
-                c, [{"seq": r[0], "repo_key": r[11] or "", "agent_type": r[2] or "",
-                     "runtime": r[12] or "", "scene_id": r[13] or ""} for r in _rows])
+                c, [{"seq": r["seq"], "repo_key": r["repo_key"] or "",
+                     "agent_type": r["agent_type"] or "", "runtime": r["runtime"] or "",
+                     "scene_id": r["scene_id"] or ""} for r in _rows])
             events = []
             for r in _rows:
                 _p = {}
                 _source_agent, _target_agent = "", ""
-                if r[1] in ("a2a_event", "cross_scene_handoff"):
+                if r["event_type"] in ("a2a_event", "cross_scene_handoff"):
                     try:
-                        _p = json.loads(r[10] or "{}")
+                        _p = json.loads(r["a2a_payload"] or "{}")
                     except Exception:
                         _p = {}
-                    _source_agent, _target_agent = read_a2a_identity(_p, r[2])
-                _att = _attrib.resolve(r[0])
+                    _source_agent, _target_agent = read_a2a_identity(_p, r["agent_type"])
+                _att = _attrib.resolve(r["seq"])
                 events.append(
-                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "",
-                     "title": resolve_event_title(r[1], r[3]),
-                     "summary": r[4] or resolve_event_title(r[1], r[3]),
-                     "status": r[5], "created_at": normalize_event_time(r[6]),
-                     "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
+                    {"seq": r["seq"], "event_type": r["event_type"],
+                     "agent_type": r["agent_type"] or "",
+                     "title": resolve_event_title(r["event_type"], r["title"]),
+                     "summary": r["summary"] or resolve_event_title(r["event_type"], r["title"]),
+                     "status": r["status"], "created_at": normalize_event_time(r["created_at"]),
+                     "completed_at": normalize_event_time(r["completed_at"] or ""),
+                     "result": r["result"] or "", "issue_id": r["issue_id"] or "",
+                     "task_id": r["task_id"] or "",
                      "runtime_id": _att.get("runtime_id"), "engine_type": _att.get("engine_type", ""),
                      "source_agent": _source_agent, "target_agent": _target_agent})
         except Exception:

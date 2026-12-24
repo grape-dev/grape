@@ -89,14 +89,14 @@ Image descriptions are part of the same extraction pass as the issue text; there
 4. Applies pending aggregate deltas under the lock: `ContextKind.apply_aggregate_deltas(manifest.aggregate_view, batch.deltas)` then `ContextKind.render_aggregate(view)`, producing `similar.md` and the manifest aggregate entry in the same batch.
 5. Calls `KnowledgeStorePort.publish(target, change)`. The change carries `base_manifest_hash`; the port performs an atomic batch commit and returns `PublishedState` or raises `Conflict` if the base is stale or the commit cannot be completed.
 6. In the current `GitStoreAdapter`, `publish` internally:
-   - loads the published state and determines the baseline tree: when an open pull request exists for the rolling branch, the baseline is the default branch tree with its `grape-context/` path replaced by the branch's current context tree; otherwise it is the default branch tree alone;
-   - maps logical `FileSet` paths under `grape-context/` (for example `issue/<unit_key>/issue.md` → `grape-context/issue/<unit_key>/issue.md`) and merges the batch into the context path; paths outside `grape-context/` keep the default branch version;
-   - creates one commit and pushes to the rolling `grape-context` branch (plain push when the branch did not exist, `--force-with-lease=<branch>:<expected>` when it did); a rejected lease or non-fast-forward rejection aborts as a publish failure;
-   - updates an existing open pull request or creates one with a fixed title and body, merges it automatically, and confirms the default-branch `manifest.json`;
+   - loads the published state and determines the baseline tree: when an open pull request exists for the rolling branch targeting the base branch, the baseline is the base branch tree with its `grape-context/` path replaced by the branch's current context tree; otherwise it is the base branch tree alone;
+   - maps logical `FileSet` paths under `grape-context/` (for example `issue/<unit_key>/issue.md` → `grape-context/issue/<unit_key>/issue.md`) and merges the batch into the context path; paths outside `grape-context/` keep the base branch version;
+   - creates one commit and pushes to the rolling branch derived from the base branch (`grape-context/<base>`; plain push when the branch did not exist, `--force-with-lease=<branch>:<expected>` when it did); a rejected lease or non-fast-forward rejection aborts as a publish failure;
+   - updates an existing open pull request matching head and base, or creates one against the base branch with a fixed title and body, merges it automatically, and confirms the base-branch `manifest.json`;
    - serializes the logical `Manifest` to `manifest.json` only inside this adapter.
 7. Verifies the returned `PublishedState` with `core.verify_published(published)` (manifest entries and file hashes).
 8. Calls `QueuePort.complete_batch(keys)` to delete the published ready rows and updates target publish state.
-9. On failure or `Conflict`, records publish backoff (attempts, next retry time, sanitized truncated error) and retains `ready + generated + files + aggregate_delta` so a retry does not re-run extraction. A failed merge is retried with backoff and never bypassed by writing the default branch. The lock is always released by its holder.
+9. On failure or `Conflict`, records publish backoff (attempts, next retry time, sanitized truncated error) and retains `ready + generated + files + aggregate_delta` so a retry does not re-run extraction. A failed merge is retried with backoff and never bypassed by writing the base branch. A configured base branch that does not exist fails publish explicitly and blocks further publish retries until the target configuration changes. The lock is always released by its holder.
 
 ## Manifest and Change Detection
 

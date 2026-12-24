@@ -34,6 +34,8 @@ FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
 #: 同事务收敛失败归因的错误码（落 events.failure_info.error_code）。
 ERROR_CODE_CASCADE_CONVERGE = "CASCADE_CONVERGE_FAILED"
 
+UNCONVERGED_REASON_MARKER = "未收敛原因="
+
 #: 单次终态回报内部的短退避重试次数与基值（秒）；可用同名环境变量覆盖。
 #: Issue #5166 数值五源④ measured 定案（MR !3108 架构复审 F2/B2）：sqlite 同相位
 #: 锁风暴实测（8/16/32 线程）当前 3 次残余失败率 10%~54%，改 5 次后 32 线程（8×
@@ -46,6 +48,65 @@ CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
 CASCADE_ATOMIC_RETRY_MAX_SECONDS = 1.0
 #: 退避抖动比例（±）：副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
 CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.5
+
+LOCK_WAIT_ERROR_CODES = (1205, 1213)
+CASCADE_LOCK_RETRY_SECONDS = 30.0
+CASCADE_LOCK_RETRY_BASE_SECONDS = 0.5
+CASCADE_LOCK_RETRY_MAX_SECONDS = 5.0
+CASCADE_LOCK_RETRY_ATTEMPTS = 8
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def is_db_lock_error(exc) -> bool:
+    """是否为行锁类可重试错误（1205 行锁等待超时 / 1213 死锁）。
+
+    只按驱动错误码与给出的文案判定，不做「任何 DB 报错都重试」——恒定失败
+    （缺列、错配）必须在计次内耗尽，否则退避预算会把它们拖成每轮重试。
+    """
+    if exc is None:
+        return False
+    try:
+        _args = getattr(exc, "args", None) or ()
+        if _args and isinstance(_args[0], int) and _args[0] in LOCK_WAIT_ERROR_CODES:
+            return True
+    except (TypeError, IndexError):
+        pass
+    _text = str(exc).lower()
+    return ("lock wait timeout" in _text or "deadlock found" in _text
+            or ("try restarting transaction" in _text and "lock" in _text))
+
+
+def lock_retry_attempts() -> int:
+    return _env_int("CASCADE_LOCK_RETRY_ATTEMPTS", CASCADE_LOCK_RETRY_ATTEMPTS)
+
+
+def lock_retry_total_seconds() -> float:
+    return max(0.0, _env_float("CASCADE_LOCK_RETRY_SECONDS", CASCADE_LOCK_RETRY_SECONDS))
+
+
+def lock_retry_delay(attempt: int) -> float:
+    """锁类第 ``attempt`` 次重试前的退避秒数（指数增长，封顶 ``CASCADE_LOCK_RETRY_MAX_SECONDS``）。"""
+    try:
+        _exp = min(20, max(0, int(attempt) - 1))
+        _raw = _env_float("CASCADE_LOCK_RETRY_BASE_SECONDS",
+                          CASCADE_LOCK_RETRY_BASE_SECONDS) * (2 ** _exp)
+        return min(_env_float("CASCADE_LOCK_RETRY_MAX_SECONDS",
+                              CASCADE_LOCK_RETRY_MAX_SECONDS), max(0.0, _raw))
+    except (TypeError, ValueError, OverflowError):
+        return CASCADE_LOCK_RETRY_MAX_SECONDS
 
 
 def atomic_retry_attempts() -> int:
@@ -189,7 +250,7 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
     elif not _reason:
         _parts.append("原始错误=缺失")
     if _reason and _reason != _err:
-        _parts.append(f"未收敛原因={_reason}")
+        _parts.append(f"{UNCONVERGED_REASON_MARKER}{_reason}")
     _text = "｜".join(_parts)
     _note = _STATUS_NOTES.get(_st)
     if _note:
@@ -261,11 +322,27 @@ def is_compensation_state(*, event_status: str = "", result_text: str = "",
     return is_cascade_result_text(result_text)
 
 
+def is_lock_aborted_compensation(*, result_text: str = "",
+                                 failure_info: Any = None) -> bool:
+    """是否为「任务已终态、事件终态写被行锁打断」的补偿（Issue #6869）。
+
+    这类补偿有明确归因（``phase=cascade_converge`` / ``error_code=CASCADE_CONVERGE_FAILED``
+    / result 的 ``未收敛原因=cascade_converge``），与「真·无源回报」和「构建未部署」
+    是三种不同原因；发布校验必须分开计，不能合成一句「fix not deployed」。
+    """
+    _info = failure_info if isinstance(failure_info, dict) else {}
+    if (_info.get("phase") == FAILURE_PHASE_CASCADE_CONVERGE
+            or _info.get("error_code") == ERROR_CODE_CASCADE_CONVERGE):
+        return True
+    return (UNCONVERGED_REASON_MARKER + FAILURE_PHASE_CASCADE_CONVERGE) in (result_text or "")
+
+
 def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "",
                                failure_info: Any = None) -> bool:
     """是否为「无原始错误」的补偿终态（发布校验判据）。
 
-    只有合成补偿且原始证据缺失才算命中：已回填真实结论、或 failure_info 带
+    只有合成补偿且原始证据缺失才算命中：已回填真实结论、已带显式未收敛归因
+    （锁类打断，见 :func:`is_lock_aborted_compensation`）、或 failure_info 带
     ``original_report_missing=False`` 且含原始错误，都不属于修复未生效。
 
     事件已带 ``cascade_converge`` 归因（终态写被行锁打断、任务终态已提交）时，
@@ -273,6 +350,8 @@ def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "
     复发会被持续误报成「修复未部署」。
     """
     if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
+        return False
+    if is_lock_aborted_compensation(result_text=result_text, failure_info=failure_info):
         return False
     _info = failure_info if isinstance(failure_info, dict) else {}
     if _info:

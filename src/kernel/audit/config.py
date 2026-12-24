@@ -12,6 +12,9 @@ Primary source rationale:
 - write retries 5 from src/kernel/cross_write.py:23
 - queue drain 60 seconds from src/kernel/chat_queue_metrics.py:70
 - query value items 100 from src/api/git_repo_api.py
+- audit ip hash 16 bytes / 120000 iterations / 2048-entry LRU from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
+- audit ip mask prefixes IPv4 /24 or /32 and IPv6 /48-/128 at 16-bit steps reuse the existing ip_bucket convention in docs/issue-3878/plan.md; display truncation and keyword search derive from the same configured prefixes
+- audit ip keyword candidate cap 256 derived from IPv4 /24 mask prefix (2^(32-24)) and the same ip_bucket convention
 """
 from __future__ import annotations
 
@@ -27,6 +30,17 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     except ValueError:
         return default
     return value if value >= minimum else default
+
+
+def _env_choice(name: str, default: int, choices: tuple[int, ...]) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value in choices else default
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.1) -> float:
@@ -58,3 +72,12 @@ QUERY_VALUES_MAX_ITEMS = _env_int("GRAPE_AUDIT_QUERY_VALUES_MAX_ITEMS", 100)
 QUERY_VALUE_MAX_CHARS = _env_int("GRAPE_AUDIT_QUERY_VALUE_MAX_CHARS", 6000)
 
 QUEUE_BATCH_SIZE = _env_int("GRAPE_AUDIT_QUEUE_BATCH_SIZE", 200)
+
+IP_HASH_ITERATIONS = _env_int("GRAPE_AUDIT_IP_HASH_ITERATIONS", 120000)
+IP_HASH_BYTES = _env_int("GRAPE_AUDIT_IP_HASH_BYTES", 16)
+IP_HASH_CACHE_SIZE = _env_int("GRAPE_AUDIT_IP_HASH_CACHE_SIZE", 2048)
+IPV4_MASK_PREFIX = _env_choice("GRAPE_AUDIT_IPV4_MASK_PREFIX", 24, (24, 32))
+IPV6_MASK_PREFIX = _env_choice(
+    "GRAPE_AUDIT_IPV6_MASK_PREFIX", 48, (48, 64, 80, 96, 112, 128)
+)
+IP_KEYWORD_MAX_CANDIDATES = _env_int("GRAPE_AUDIT_IP_KEYWORD_MAX_CANDIDATES", 256)

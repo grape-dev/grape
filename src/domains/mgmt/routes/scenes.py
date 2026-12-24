@@ -7,6 +7,7 @@ from typing import Optional
 from fastapi.responses import JSONResponse
 from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel
 
@@ -426,8 +427,16 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
                     from src.api.session_store import get_issue_bound_scene
                     _other = IssueRepoScope(_bound_repo).other_repo_with_issue(_issue_id)
                     _bound_here = bool(get_issue_bound_scene(_bound_repo, _issue_id)[0])
-                except Exception:
-                    _other, _bound_here = "", True
+                except Exception as exc:
+                    # 归属反查不可用 ≠「本仓无同号单」：访问控制不得随数据库错误放行，
+                    # 保守拒绝并落 ERROR；degraded 字段让调用方可与「真越权」区分。
+                    log.error(f"scenes: cross-repo guard degraded issue={_issue_id} "
+                              f"repo_key={_bound_repo}: {exc}")
+                    raise _scene_error(
+                        "scene_forbidden",
+                        f"Issue {_issue_id} 归属校验暂不可用，已保守拒绝",
+                        issue=_issue_id, repo_key=_bound_repo,
+                        degraded="issue_repo_lookup_failed") from exc
                 if _other and not _bound_here:
                     raise _scene_error(
                         "scene_forbidden",
@@ -2956,7 +2965,7 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     # 架构守护 C3（第2轮）：市场模板是全仓共享配置，显式个人技能绑定同样必须留审计痕。
     _audit_scene_user_skill_bindings(body.nodes, repo_key, f"market:{market_id}", user)
@@ -4349,7 +4358,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 ID '{scene_id}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Scene created: id={scene_id} repo={repo_key} by user={user.get('id')}")
     # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，与 scene_copy 同口径）
@@ -4680,7 +4689,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 ID '{new_scene_id}' 已存在"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Scene copied: src={scene_id} new={new_scene_id} repo={repo_key} "
              f"by={username} creator={is_creator}")
@@ -6348,7 +6357,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     # 交办尾句模板经 advanced_options 下发，读侧 get_pipeline_config 有进程缓存；
     # 不失效会让模板切换滞后一个 TTL。

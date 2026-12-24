@@ -218,6 +218,27 @@ def test_t4b_cross_repo_scene_id_is_forbidden(monkeypatch):
     _assert_error(r, 403, "scene_forbidden")
 
 
+def test_t4c_lookup_unavailable_fails_closed(monkeypatch):
+    """Issue #7399：归属反查不可用 → 403 scene_forbidden + degraded，不得 fail-open 放行。"""
+    _set_issue(41, "scene-4502")
+    _set_scene("scene-4502", [{"id": "coding"}])
+    _set_managed_repo(REPO)
+    import src.domains.runtime.public as rt
+
+    def _fail(name, params=()):
+        raise RuntimeError("(1146, \"Table 'grape_prod_mgmt.issue' doesn't exist\")")
+
+    monkeypatch.setattr(rt, "read_one_any", _fail)
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+    tk = _make_session_token()
+    client = TestClient(app)
+    r = client.get("/api/scenes/auto?issue_number=41",
+                   headers={"Authorization": f"Bearer {tk}"})
+    _assert_error(r, 403, "scene_forbidden")
+    assert r.json()["detail"]["degraded"] == "issue_repo_lookup_failed", r.text
+
+
 def test_t5_direct_scene_lookup_semantics_preserved(monkeypatch):
     """AC4：既有 scene_id 直查语义保留——直查命中优先，不被 Issue 绑定改写。"""
     _set_issue(5, "scene-bound-4502")

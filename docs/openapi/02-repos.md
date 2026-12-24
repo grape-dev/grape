@@ -260,6 +260,9 @@
 | 出参-降级 | `meta.degraded=true` 时 `meta.degraded_reason={code, detail, stage}` 给出机器可读原因，`meta.fallback=[{source, command}]` 给出可直接执行的替代取数（command 含 `<owner>/<repo>/<branch>` 占位符，如 `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single` / `grape git-repo contents --owner <owner> --repo <repo> --path README.md --ref <branch>`）；`meta.sections_available` 标注各章节是否有真实内容（勿字符串匹配字面 `N/A`）；`meta.engine_version` 只含版本串 |
 | 返回 | 200；403 会话 token 仓库作用域不匹配 |
 
+`meta.degraded_reason`（Issue #2140，机器可读原因码，`degraded=true` 时非空、`degraded=false` 时为空串）：
+`no_source`（仓库为空：无分支/无提交）/ `worktree_prepare_failed`（分析工作树准备失败：克隆/检出/权限/网络）/ `codegraph_unavailable`（codegraph 缺失或未索引）/ `analysis_error`（分析过程异常）/ `unknown`（无法归类兜底）。`meta.note` 首句声明原因类别（人类可读），调用方可仅凭 `degraded_reason` 选择降级路径，无需额外 `tree`/`contents` 探测确认空仓。判定优先级：`no_source` 先于 `codegraph_unavailable`（codegraph 缺失环境下空仓仍返回 `no_source`）；构建期分布式锁丢失归为 `unknown`。
+
 ---
 
 ## GET /api/repos/{owner}/{repo}/scene-recommend-config — 获取场景推荐配置

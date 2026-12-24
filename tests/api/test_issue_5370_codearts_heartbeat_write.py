@@ -47,7 +47,15 @@ def rt_db(monkeypatch):
         tmp_janitor_removed_items_total INT DEFAULT 0,
         tmp_janitor_removed_bytes_total DOUBLE DEFAULT 0,
         codearts_tasks_residual_dirs INT DEFAULT 0,
-        codearts_tasks_residual_bytes DOUBLE DEFAULT 0
+        codearts_tasks_residual_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_wal_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_total_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_growth_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_counts TEXT DEFAULT '',
+        opencode_state_db_bytes_freed_total DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_failed_total INT DEFAULT 0,
+        probe_failure_reason_counts TEXT DEFAULT ''
     );
     """)
     c.execute(

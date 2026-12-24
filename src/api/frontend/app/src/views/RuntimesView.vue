@@ -443,7 +443,7 @@
               </div>
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ rt.installed ? t('label.yes') : t('label.no') }}
+                {{ installStateText(rt) }}
               </div>
               <div class="rtv-kv">
                 <span class="rtv-k">健康分</span> <span v-html="healthScoreHtml(rt)"></span>
@@ -3130,6 +3130,21 @@ function saveEngineTags(rt) {
 function isBroadcastEnabled(rt) {
   if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
   return Number(rt.broadcast_enabled) !== 0
+}
+function installReasonText(rt) {
+  if (!rt) return ''
+  const code = String(rt.reason_code || '')
+  const allowed = ['cli_missing', 'permission_denied', 'probe_timeout', 'probe_failed', 'unavailable']
+  const key = allowed.indexOf(code) >= 0 ? code : (rt.reason ? 'unavailable' : '')
+  return key ? t('label.install_reason.' + key) : ''
+}
+function installStateText(rt) {
+  if (!rt) return t('label.no')
+  if (rt.install_state === 'missing') {
+    const reasonText = installReasonText(rt)
+    return reasonText ? t('label.not_installed') + ' · ' + reasonText : t('label.not_installed')
+  }
+  return rt.installed ? t('label.yes') : t('label.no')
 }
 function toggleBroadcast(rt, ev) {
   if (!canEditTags(rt)) {

@@ -1038,6 +1038,7 @@ CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
     target_key TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 0,
     sources_json TEXT NOT NULL DEFAULT '[]',
+    base_branch TEXT,
     publish_state TEXT NOT NULL DEFAULT '',
     publish_attempts INTEGER NOT NULL DEFAULT 0,
     publish_next_retry_at REAL NOT NULL DEFAULT 0,

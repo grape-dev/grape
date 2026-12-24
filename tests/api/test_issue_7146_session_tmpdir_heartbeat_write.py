@@ -4,7 +4,7 @@
 ``runtime_credentials``，再由控制面按 host 转节点序列。这里直调
 ``runtime_heartbeat`` 钉住两态：
 
-- 心跳携带 ``session_tmpdir_*`` → 落列（迁移 202612210003 补的列）；
+- 心跳携带 ``session_tmpdir_*`` → 落列（迁移 202612210004 补的列）；
 - 字段为 ``None``（最小在线态心跳不上报）→ **不覆盖**旧值（口径同 #4445）。
 
 harness 同 ``tests/api/test_issue_6887_proc_orphan_heartbeat.py``。
@@ -45,7 +45,15 @@ def rt_db(monkeypatch):
         tmp_janitor_removed_bytes_total DOUBLE DEFAULT 0,
         session_tmpdir_space_fallback_total INT DEFAULT 0,
         session_tmpdir_high_usage_total INT DEFAULT 0,
-        session_tmpdir_unavailable_total INT DEFAULT 0
+        session_tmpdir_unavailable_total INT DEFAULT 0,
+        opencode_state_db_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_wal_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_total_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_growth_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_counts TEXT DEFAULT '',
+        opencode_state_db_bytes_freed_total DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_failed_total INT DEFAULT 0,
+        probe_failure_reason_counts TEXT DEFAULT ''
     );
     """)
     c.execute(

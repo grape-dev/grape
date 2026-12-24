@@ -482,6 +482,24 @@ groups:
       # 控制台引擎列表「凭据失效（401）」状态；处置 = 重签凭据 + 更新 worker
       # RUNTIME_TOKEN，或停止/清理该 worker。已升级 worker 会落
       # RUNTIME_CREDENTIAL_INVALID 终态并停止重注册（正常路径下本告警应快速自清零）。
+      - alert: GrapeEngineCliMissingTerminal
+        expr: sum by (host) (increase(grape_engine_probe_failure_total{reason="cli_missing"}[1h])) >= 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Engine CLI permanently missing on {{ $labels.host }} (terminal)"
+          description: "One or more engines on host {{ $labels.host }} reported cli_missing probe failures in the last hour. The CLI is absent (terminal state): install the engine CLI (check ~/.local/bin, /usr/local/bin, npm global, ~/.bun/bin fallbacks) — recovery is announced by ENGINE_BACKEND_RECOVERED / backend_recovered audit. See Issue #7586."
+
+      - alert: GrapeEngineProbeTransient
+        expr: sum by (host, reason) (increase(grape_engine_probe_failure_total{reason!="cli_missing",reason!="unknown"}[15m])) >= 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transient engine probe failures on {{ $labels.host }} (reason={{ $labels.reason }})"
+          description: "Engines on host {{ $labels.host }} reported transient probe failures (reason={{ $labels.reason }}): enospc/edquot = disk capacity, disk_io_error = disk I/O, other = unclassified. These are terminal-unrelated; check disk space/health. See Issue #7586."
+
       - alert: GrapeRuntimeCredentialRejected
         expr: sum by (ip_bucket, hash_bucket, diag) (increase(grape_runtime_credential_rejected_total[10m])) >= 5
         for: 5m
@@ -892,6 +910,15 @@ groups:
           summary: "POST /webhook/gitcode is returning 5xx"
           description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
 
+      - alert: GrapeSceneSkillScopeDbErrorHigh
+        expr: sum(rate(grape_scene_skill_scope_db_error_total{policy="deny"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "scene_skill_scope lookups failing closed (db_error policy=deny)"
+          description: "scene_skill_scope lookups are failing and being denied for more than 0 per second over 5 minutes, so dispatch valid_targets may be collapsing (A2A 409s). Transient db_lock timeouts are already degraded to allow by the dispatch entry (Issue #6795); a sustained deny stream means a non-transient DB failure (corrupt connection, missing table) or an entry without the transient degrade channel. Check `scene_skill_scope: lookup failed (policy=deny ...)` WARNING logs and the db_lock hold metrics; as a last-resort ops fallback, GRAPE_SCENE_SCOPE_ON_ERROR=allow degrades all entries process-wide. See Issue #6795."
+
       # Issue #4458 A 组：启动/退出配对缺失（boot 维度；运行中的进程不参与比较）。
       # 口径修正（#2328 审查 Required-2）：旧口径 `increase(start[1h]) > increase(exit[1h])`
       # 对「仍在运行、尚未退出」的进程天然成立（start=1 / exit=0），长期误报。
@@ -922,6 +949,24 @@ groups:
         annotations:
           summary: "obs_metric_rollup read side lags {{ $value }} minutes"
           description: "The newest obs_metric_rollup bucket is more than 10 minutes behind now for 5 minutes — overview trends will read as all-zero while KPIs look normal. Check obs_rollup loop health (grape_obs_loop_*{loop=\"obs_rollup\"}) and that the reader process has GRAPE_DSN_INSIGHT (otherwise it silently reads the process DB). See Issue #4336."
+
+      - alert: GrapeObsTraceLockHoldHigh
+        expr: histogram_quantile(0.95, sum(rate(grape_obs_trace_lock_hold_seconds_bucket[5m])) by (le, op)) > 2.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs trace lock hold p95 above 2.5s (op={{ $labels.op }})"
+          description: "A trace-related DB lock section ({{ $labels.op }}) held the global db_lock above 2.5s p95 for 5 minutes. Check grape_obs_trace_lock_hold_seconds and the trace backfill batch size; trace requests themselves only read."
+
+      - alert: GrapeObsTraceStampLoopFailing
+        expr: sum(increase(grape_obs_loop_failures_total{loop="obs_trace_stamp"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_trace_stamp background loop is failing"
+          description: "The obs_trace_stamp loop has been incrementing grape_obs_loop_failures_total for 5 minutes; historical tasks are not getting trace ids backfilled. Check /api/admin/obs/loops for loop=obs_trace_stamp."
 
       # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
       # 此时读侧必须显式降级/告警，而不是返回静默空序列。
@@ -1068,6 +1113,33 @@ groups:
           summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
           description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
 
+      - alert: GrapeNginxGatewayOtlpExportErrors
+        expr: sum by (reason) (increase(nginx_gateway_otlp_export_errors_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP export failures (reason={{ $labels.reason }})"
+          description: "In the last 5m the nginx gateway failed to export trace spans to the local Alloy OTLP receiver (reason={{ $labels.reason }}). connection_reset = peer reset an established connection; body_not_replayable = OTel HTTP client could not rewind the request body after a reset; collector_unreachable = Alloy/Tempo endpoint refused or timed out. Check the Alloy :4318 listener and the exporter endpoint in nginx-grape-otel.conf. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpDroppedSpans
+        expr: sum(increase(nginx_gateway_otlp_dropped_spans_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway dropped OTLP trace spans"
+          description: "{{ $value }} gateway entry spans were dropped because their OTLP export failed in the last 5m. Tempo entry traces are incomplete until the exporter path recovers. Recover = no OTLP ERROR for 1h and the dropped-span rate returns to 0. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpCollectorUnreachable
+        expr: sum(increase(nginx_gateway_otlp_export_errors_total{reason="collector_unreachable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "nginx gateway cannot reach the local Alloy OTLP collector"
+          description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."
+
       # Issue #7171：合入结果一致性（landed_sha）失配告警。只有 status=mismatch 表示
       # 合入内容与审查 head 不一致（落树是更旧快照），触发告警；status=unverified/unknown
       # 是提交图/提交树无法定论（事件侧非 ff 合入的 squash/merge/rebase sha 天然不同），
@@ -1150,6 +1222,17 @@ groups:
         annotations:
           summary: "Security key rotation pending state stuck for 1h+ (domain={{ $labels.domain }})"
           description: "Domain {{ $labels.domain }} has shared-mode pending rotation older than 1h (age={{ $value }}s). Check security rotation logs, leader lock and `rotate_security_keys.py --status`; pending must be finalized or discarded."
+  - name: grape-gsb
+    rules:
+      - alert: GrapeGsbSelftestFailing
+        expr: gsb_selftest_failing == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GSB selftest failing for {{ $labels.service }}"
+          description: "The GSB selftest probe for service {{ $labels.service }} keeps failing, so the service bus cannot reach it. Look for `GSB candidates exhausted` / `GSB candidates suppressed` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."
+
   - name: grape-context
     # Thresholds are zero-tolerance (>0) because any scan error or publish failure is
     # actionable; the 10m evaluation window is a placeholder <undecided: production

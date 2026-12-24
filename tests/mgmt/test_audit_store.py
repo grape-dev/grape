@@ -245,11 +245,13 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
     )
     store.write(event)
     raw = conn.execute(
-        "SELECT actor_id, subject_id, ip, operator_id, user_id, target_id, detail FROM audit_logs"
+        "SELECT actor_id, subject_id, ip, ip_hash, operator_id, user_id, target_id, detail "
+        "FROM audit_logs"
     ).fetchone()
-    assert all(str(value).startswith("enc:v2:") for value in raw[:6])
+    assert all(str(value).startswith("enc:v2:") for value in (raw[0], raw[1], raw[2], raw[4], raw[5], raw[6]))
+    assert raw[3] and len(str(raw[3])) == 32
     assert "203.0.113.7" not in " ".join(map(str, raw))
-    assert "user-123" not in str(raw[5])
+    assert "user-123" not in str(raw[7])
     item = query(conn, limit=10)["items"][0]
     assert item["ip"] == "203.0.113.7"
     assert item["actor_id"] == "user-123"
@@ -270,6 +272,13 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
     assert "queue-user" not in queue_text
     assert "198.51.100.8" not in queue_text
     assert drain_once(store, str(spool))["applied"] == 1
+    row = conn.execute(
+        "SELECT ip, ip_hash FROM audit_logs WHERE route='/api/privacy-queue' "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row[0].startswith("enc:v2:")
+    from src.kernel.audit.privacy import ip_ref
+    assert row[1] == ip_ref("198.51.100.8")
 
 
 def test_head_refresh_failure_fails_closed_and_spools(tmp_path, monkeypatch):

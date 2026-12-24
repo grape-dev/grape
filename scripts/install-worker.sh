@@ -192,7 +192,8 @@ fi
 WORKER_MODULE_ESC="$(printf '%s' "$WORKER_MODULE" | sed 's/\./\\./g')"
 # 判活/pkill 用的模块正则：转义名 + 右边界。不带 ( |$) 时同前缀模块（如
 # ...engine.agent_pool / cloud_worker_xxx）会被当成 worker 本身，误杀或误判活。
-WORKER_MODULE_PAT="${WORKER_MODULE_ESC}( |\$)"
+# 右边界用单引号拼接：`$` 必须以 ERE 锚点进模式，而不是经 shell 转义后变成字面 `$`。
+WORKER_MODULE_PAT="${WORKER_MODULE_ESC}"'( |$)'
 
 # 启动判活窗口（等进程出现）。原实现是固定 sleep 3：慢盘 / 首次装依赖时新 worker 还没
 # 起来就被判「启动失败」并回滚，等于把一次成功的安装撤掉。取值口径：
@@ -518,11 +519,19 @@ log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
 pick_python() {
-  for py in python3.12 python3.11 python3.10 python3; do
+  # Issue #7595：发现链 python3.x → python3 → python → Windows/MSYS py -3。
+  for py in python3.12 python3.11 python3.10 python3 python; do
     if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
       echo "$py"; return 0
     fi
   done
+  if command -v py >/dev/null 2>&1; then
+    _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    _py_exe="${_py_exe%$'\r'}"
+    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+      echo "$_py_exe"; return 0
+    fi
+  fi
   return 1
 }
 PY=""   # 留空：第 3.5 步先试包内捆绑解释器，失败才回落到系统 Python
@@ -533,7 +542,19 @@ fi
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
 PKG_URL="$SERVER/api/runtime/grape-worker.tar.gz"
-TMP_PKG="/tmp/grape-worker-$$.tar.gz"
+# Issue #7595：临时目录按 TMPDIR/TEMP/TMP/TASK_TMPDIR 取，避免写死 /tmp。
+# 临时目录只交给 shell（mkdir/curl/gzip/tar/rm），一律 POSIX：MSYS/Cygwin 下
+# TMPDIR/TEMP 常是原生 `C:\...` 形式，经 cygpath -u 转回（与 _guard_env.sh 同口径）。
+_shell_path() {
+  case "$(uname -s 2>/dev/null || true)" in
+    *MINGW*|*MSYS*|*CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"; return 0; fi ;;
+  esac
+  printf '%s' "$1"
+}
+TMP_BASE="$(_shell_path "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}")"
+mkdir -p "$TMP_BASE" 2>/dev/null || TMP_BASE="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
+TMP_PKG="$TMP_BASE/grape-worker-$$.tar.gz"
 log "Downloading worker package: $PKG_URL"
 if ! curl -fsSL --connect-timeout 15 "$PKG_URL" -o "$TMP_PKG"; then
   rm -f "$TMP_PKG"
@@ -716,14 +737,18 @@ _start_check || fail "New worker code cannot start (startup self-check failed); 
 
 # restore_upgrade_backup <起服务方式>：恢复备份的旧代码并按传入方式重启 agent。
 # systemd: restore_upgrade_backup systemd；nohup: restore_upgrade_backup nohup
+rollback_reason_label() {
+  case "${1:-start_failed}" in
+    registration_timeout) printf 'registration timed out\n' ;;
+    process_failed) printf 'process exited before registration\n' ;;
+    *) printf 'failed to start\n' ;;
+  esac
+}
+
 restore_upgrade_backup() {
   _mode="${1:-nohup}"
-  # set -u 兜底：本函数会被单测独立提取执行（tests/api/test_install_rollback_regression.py，
-  # 只注入 INSTALL_DIR/VENV/_upgrade_backup_dir/START_SCRIPT），WORKER_MODULE_ESC 为脚本级
-  # 变量——缺省回退到任意 worker 模块的宽松匹配，单测/复用场景不塌。
-  _wm_esc="${WORKER_MODULE_ESC:-src\.domains\\.runtime\\.engine\.[a-z_]+}"
-  _wm_pat="${_wm_esc}( |\$)"
-  log "!!! New agent failed to start, rolling back to pre-upgrade code and restarting the old agent !!!"
+  _reason="${2:-start_failed}"
+  log "!!! New agent $(rollback_reason_label "$_reason"), rolling back to pre-upgrade code and restarting the old agent !!!"
   if [ ! -d "$_upgrade_backup_dir/src" ]; then
     # [全新安装语义修复 2026-11-05] 实例 52 实测：全新安装无备份（本来就没有旧代码），
     # 此时报错"worker will stay offline"是错的——worker 根本不需要回滚，探测/注册
@@ -780,11 +805,20 @@ log_line_watermark() {
   fi
 }
 
+log_registration_evidence() {
+  printf '[install-worker] %s\n' "$*"
+  printf '[install-worker] %s\n' "$*" >> "$INSTALL_DIR/data/registration-check.log" 2>/dev/null || true
+  if command -v systemd-cat >/dev/null 2>&1; then
+    printf '%s\n' "$*" | systemd-cat -t install-worker 2>/dev/null || true
+  fi
+}
+
 # 判活：只认启动前 PID 快照里没有的新 PID（区分「本次新起的 worker」与「尚未退出的旧实例」）。
 # 用法：wait_new_agent_alive "<pids_before>" "<限域前缀>" "<模块正则>"；命中时 stdout 打印新 PID。
 wait_new_agent_alive() {
   local _before="${1:- }" _pat="${2:-}"
-  local _mod="${3:-${WORKER_MODULE_PAT:-src\\.domains\\.runtime\\.engine\\.[a-z_]+( |\\$)}}"
+  local _mod="${3:-${WORKER_MODULE_PAT:-}}"
+  [ -n "$_mod" ] || _mod='src\.domains\.runtime\.engine\.[a-z_]+( |$)'
   local _max="${_AGENT_START_POLL_MAX:-15}" _gap="${_AGENT_START_POLL_INTERVAL:-1}"
   local _alive="" _p _i
   for _i in $(seq 1 "$_max"); do
@@ -804,15 +838,80 @@ wait_new_agent_alive() {
 
 # 注册判据：只看日志水位之后新写入的行（历史注册行不参与判定）。
 # 用法：wait_runtime_registered "<log>" "<起始行号>" "<注册日志标记>" "<轮数>"；默认 10 × 3s。
+REG_WAIT_BASE_SECONDS=60
+REG_WAIT_PER_ENGINE_SECONDS=15
+REG_WAIT_MIN_SECONDS=90
+REG_WAIT_MAX_SECONDS=300
+REG_WAIT_DEFAULT_ENGINES=7
+REG_WAIT_SANDBOX_SECONDS=240
+
+_engine_count_probe() {
+  if ! command -v timeout >/dev/null 2>&1; then
+    return 1
+  fi
+  (
+    cd "$INSTALL_DIR" || exit 1
+    env -u PYTHONPATH -u PYTHONHOME timeout 20 "$VENV/bin/python" -c '
+from src.domains.runtime.public import discover_backends
+from src.domains.runtime.agents.executor import local_discovery_bypass
+with local_discovery_bypass():
+    rows = discover_backends()
+print(sum(1 for b in rows if b.get("installed")))
+' 2>/dev/null
+  )
+}
+
+local_engine_count() {
+  local _n
+  _n="$(_engine_count_probe 2>/dev/null || true)"
+  case "$_n" in
+    ''|*[!0-9]*) _n="$REG_WAIT_DEFAULT_ENGINES" ;;
+  esac
+  printf '%s\n' "$_n"
+}
+
+reg_elapsed_seconds() {
+  printf '%s\n' "$(( $(date +%s) - ${1:-0} ))"
+}
+
+compute_reg_wait_seconds() {
+  local _n="${1:-}" _s
+  case "$_n" in
+    ''|*[!0-9]*) _n="$REG_WAIT_DEFAULT_ENGINES" ;;
+  esac
+  _s=$((REG_WAIT_BASE_SECONDS + _n * REG_WAIT_PER_ENGINE_SECONDS))
+  if [ "$_s" -lt "$REG_WAIT_MIN_SECONDS" ]; then
+    _s="$REG_WAIT_MIN_SECONDS"
+  fi
+  if [ "$_s" -gt "$REG_WAIT_MAX_SECONDS" ]; then
+    _s="$REG_WAIT_MAX_SECONDS"
+  fi
+  printf '%s\n' "$_s"
+}
+
+reg_wait_seconds() {
+  if [ "${CRED_TYPE:-}" = "sandbox" ]; then
+    printf '%s\n' "$REG_WAIT_SANDBOX_SECONDS"
+    return 0
+  fi
+  compute_reg_wait_seconds "$(local_engine_count)"
+}
+
 wait_runtime_registered() {
   local _f="${1:-}" _from="${2:-1}" _mark="${3:-${REGISTER_LOG:-RuntimeAgent registered}}"
-  local _loops="${4:-${_reg_timeout_loops:-10}}" _i
+  local _loops="${4:-${_reg_timeout_loops:-10}}" _pid="${5:-}" _i
   for _i in $(seq 1 "$_loops"); do
     if [ $((_i % 10)) -eq 0 ]; then
       log "waiting for worker registration... ($((_i * 3))s elapsed)"
     fi
     if tail -n "+${_from}" "$_f" 2>/dev/null | grep -q "$_mark"; then
       return 0
+    fi
+    if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+      return 2
+    fi
+    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+      return 3
     fi
     sleep 3
   done
@@ -870,7 +969,7 @@ fi
 if [ -z "$PY" ]; then
   fail "Python>=3.10 not found; install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
 fi
-log "Using Python: $PY ($($PY --version 2>&1 | awk '{print $2}'))"
+log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 
 # ===== 4. 建 venv + 最小依赖 =====
 # venv 三级自愈（Issue #257 B1）：pip 文件在但损坏（ModuleNotFoundError）时递进修复
@@ -1680,7 +1779,8 @@ EOF
   # 重启前记日志水位：后面的 worker.log 兜底判据只认本次重启之后写入的注册行，
   # 否则同 unit 历史行会让「重启没成功」被读成「已注册」。
   _log_start_sd="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
-  systemctl restart $SERVICE_NAME || { restore_upgrade_backup systemd || true; fail "New agent failed to start (rollback attempted); check journalctl -u $SERVICE_NAME"; }
+  systemctl restart $SERVICE_NAME || { restore_upgrade_backup systemd start_failed || true; fail "New agent failed to start (rollback attempted); check journalctl -u $SERVICE_NAME"; }
+  _reg_t0="$(date +%s)"
   # 启动验证 + 失败回滚（2026-10-14 五台 worker 心跳全断事故补齐）：
   # `systemctl restart` 对 Type=simple 单元在进程 spawn 即返回成功，agent 随后
   # 崩溃（如 import 失败）它感知不到——nohup 分支自 2026-10-08 起有 3s+30s
@@ -1692,18 +1792,21 @@ EOF
   _unit_sub="$(systemctl show $SERVICE_NAME --property=SubState --value 2>/dev/null || true)"
   if [ "$_unit_state" != "active" ] || [ "$_unit_sub" = "auto-restart" ] \
      || journalctl -u $SERVICE_NAME --since "-10 seconds" --no-pager 2>/dev/null | grep -q "Traceback"; then
-    restore_upgrade_backup systemd || true
+    restore_upgrade_backup systemd start_failed || true
     fail "New agent crashed on startup (active=$_unit_state sub=$_unit_sub, rollback attempted); logs: journalctl -u $SERVICE_NAME"
   fi
   _reg_ok=""
+  _reg_early_fail=""
+  _reg_miss=0
   # [沙箱 worker 注册窗口 2026-11-04] 30s 对沙箱 worker 不够：cloud_worker 启动先做
   # 全量模板探测（逐模板建箱+kill，每箱 20-40s，4 模板 ~2min）探测完才打
   # `cloud_worker registered`——-27 实测 30s 假超时→回滚旧代码（旧代码注册序在探测前）。
   # 沙箱模式窗口扩到 240s（探测最坏 ~3min）；普通 worker 探针同样先于注册行：
   # 7 引擎实测探针序列 ~50s（单 hermes 20.5s）——30s 假超时误回滚（2026-12-16
   # worker-install-e2e B 档实测），普通档扩到 90s。
-  _reg_timeout_loops=30
-  [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
+  _reg_wait_seconds="$(reg_wait_seconds)"
+  _reg_timeout_loops="$((_reg_wait_seconds / 3))"
+  _own_cmd_pat="$(regex_escape_path "$VENV/bin/python").*-m ${WORKER_MODULE_PAT}"
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
   # v3: 每轮重新取 start_ts(空则该轮等属性稳定), 且回退窗口改为宽窗口(-15min,
@@ -1711,36 +1814,88 @@ EOF
   for _i in $(seq 1 $_reg_timeout_loops); do
     _start_ts="$(systemctl show $SERVICE_NAME --property=ExecMainStartTimestamp --value 2>/dev/null || true)"
     if [ -n "$_start_ts" ]; then
-      if journalctl -u $SERVICE_NAME --since "$_start_ts" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
+      # [start_ts 偏晚漏洞修复 2026-11-05] 实例 52 实测：restart 返回→属性填充延迟使
+      # start_ts 晚于实际启动 1-2s，--since 过滤静默切掉注册行（240s 全空→误回滚健康
+      # 新版）。锚点回拨 2s 覆盖该延迟；解析不出时间（非 systemd 时间格式）→ 本轮跳过
+      # 锚定判据，交下方宽窗 + 存活双条件，不猜锚点。
+      _since_ts="$(date -d "$_start_ts -2 seconds" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+      if [ -n "$_since_ts" ] \
+         && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
         _reg_ok=1; break
       fi
     fi
-    # [start_ts 偏晚漏洞修复 2026-11-05] 实例 52 实测：restart 返回→属性填充延迟使
-    # start_ts 晚于实际注册时刻 1-2s，--since 过滤静默切掉注册行（240s 全空→误回滚
-    # 健康新版，"no backup"报错吓人）。宽窗口兜底从 else 分支改为**每轮必查**：
-    # grep 计数 ≥1 且 worker 进程活着即算注册成功（旧实例的历史注册行由
-    # "限域杀旧+restart"语义排除——restart 后同 unit 历史行仍在，故这里必须
-    # 双条件：宽窗口有注册行 && 当前进程 cmd 含本实例 venv 路径）。
+    # 宽窗兜底（每轮必查）：restart 后同 unit 的历史注册行仍在 journal，单凭宽窗命中
+    # 会把上一轮注册读成本轮成功——故必须叠加「本实例 venv 进程活着」。
     if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
-      if pgrep -f "$(regex_escape_path "$VENV/bin/python").*-m ${WORKER_MODULE_PAT}" >/dev/null 2>&1; then
+      if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
         _reg_ok=1; break
       fi
     fi
-    # 双源兜底: worker.log(nohup 场景 systemd 不写它, 恒为第二保险)
-    # 只认重启之后新写入的行（_log_start_sd 为重启前水位）
-    if tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -q "$REGISTER_LOG"; then
+    # 第三查：worker.log 只认重启之后新写入的行（_log_start_sd 为重启前水位）。
+    # systemd 部署的 unit 无 StandardOutput，日志只进 journal，该文件通常不存在——
+    # 不存在即不参与判定（不是「恒空兜底」），缺失事实写进回滚证据。
+    if [ -f "$INSTALL_DIR/data/worker.log" ] \
+       && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -q "$REGISTER_LOG"; then
       _reg_ok=1; break
+    fi
+    if [ -n "${_since_ts:-}" ] \
+       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+      _reg_early_fail="start_failed"; break
+    fi
+    if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
+      _reg_miss=0
+    else
+      _reg_miss=$((_reg_miss + 1))
+      _unit_state_now="$(systemctl show $SERVICE_NAME --property=ActiveState --value 2>/dev/null || true)"
+      _unit_sub_now="$(systemctl show $SERVICE_NAME --property=SubState --value 2>/dev/null || true)"
+      if [ "$_unit_sub_now" = "auto-restart" ] || [ "$_unit_state_now" = "failed" ] || [ "$_reg_miss" -ge 3 ]; then
+        _reg_early_fail="process_failed"; break
+      fi
     fi
     sleep 3
   done
   if [ -n "$_reg_ok" ]; then
     _main_pid="$(systemctl show "$SERVICE_NAME" --property=MainPID --value 2>/dev/null || true)"
     registry_register "${_main_pid:-}"
-    log "Started via systemd and registered ($SERVICE_NAME, pid ${_main_pid:-unknown})"
-  elif restore_upgrade_backup systemd; then
-    log "New agent registration timed out ($((_reg_timeout_loops * 3))s) -- rolled back to old version (new version may not reach the master)"
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    log "Started via systemd and registered ($SERVICE_NAME, pid ${_main_pid:-unknown}, elapsed ${_reg_elapsed}s, window ${_reg_wait_seconds}s)"
+  elif [ -n "$_reg_early_fail" ]; then
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    if restore_upgrade_backup systemd "$_reg_early_fail"; then
+      log "New agent $(rollback_reason_label "$_reg_early_fail") after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
+    else
+      log "New agent $(rollback_reason_label "$_reg_early_fail") after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
+    fi
   else
-    log "New agent registration timed out and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    # 回滚前把三查各自的原始判定落下来：只有一行 timed out 时无法判断是哪一查失效。
+    _ev_since=""
+    if [ -n "${_start_ts:-}" ]; then
+      _ev_since="$(date -d "${_start_ts} -2 seconds" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+    fi
+    _ev_j_anchored=0
+    if [ -n "$_ev_since" ]; then
+      _ev_j_anchored="$(journalctl -u $SERVICE_NAME --since "$_ev_since" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
+    fi
+    _ev_j_wide="$(journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
+    _ev_pids="$(pgrep -f "$_own_cmd_pat" 2>/dev/null | tr '\n' ' ' || true)"
+    _ev_pids="${_ev_pids% }"
+    if [ -f "$INSTALL_DIR/data/worker.log" ]; then
+      _ev_log_hits="$(tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
+      _ev_log="present (watermark=$_log_start_sd, new registered lines=$_ev_log_hits)"
+    else
+      _ev_log="absent (systemd unit writes to journal, not worker.log)"
+    fi
+    log_registration_evidence "New agent registration timed out after ${_reg_wait_seconds}s (${_reg_timeout_loops} polls, elapsed ${_reg_elapsed}s); three-check evidence before rollback:"
+    log_registration_evidence "  journal anchored: start_ts='${_start_ts:-<empty>}' since='${_ev_since:-<unparsed, anchored check skipped>}' hits=$_ev_j_anchored"
+    log_registration_evidence "  journal wide(-15 min): hits=$_ev_j_wide marker='$REGISTER_LOG'"
+    log_registration_evidence "  pgrep: pattern='$_own_cmd_pat' pids='${_ev_pids:-<none>}'"
+    log_registration_evidence "  worker.log: $_ev_log"
+    if restore_upgrade_backup systemd registration_timeout; then
+      log "New agent registration timed out after ${_reg_wait_seconds}s (elapsed ${_reg_elapsed}s) -- rolled back to old version (new version may not reach the master)"
+    else
+      log "New agent registration timed out after ${_reg_wait_seconds}s and rollback failed, worker state abnormal; manual check: journalctl -u $SERVICE_NAME"
+    fi
   fi
 else
   # ---- 普通用户 或 容器环境（无 systemd）：nohup/setsid 后台启动 ----
@@ -1827,9 +1982,9 @@ EOF
   # worker 未启动，用户只能手动 setsid 起）。必须 || true 吃掉无匹配的退出码。
   _pids_before="$(pgrep -f "${_pat}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null | tr '\n' ' ' || true)"
   _pids_before=" $_pids_before"
-  _log_start="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
   # 限域停止本实例（Issue #3418）：不再用裸模块名 pkill，避免误杀异构 worker
   stop_own_worker
+  _log_start="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
   # 脱离终端启动：显式 bash + setsid --fork，并校验新进程已脱离本安装脚本的会话
   # （容器 `curl | bash` 场景下这是"日志正常但进程已死"的唯一防线，见函数注释）
   _detach_rc=0
@@ -1849,18 +2004,22 @@ EOF
   # 判活窗口见文件顶部 _AGENT_START_POLL_*：固定 sleep 3 在慢盘/首装依赖场景会把已经
   # 正常起来的 worker 误判成失败并回滚。只认启动后新增的 PID。
   if ! _alive="$(wait_new_agent_alive "$_pids_before" "$_pat" "$WORKER_MODULE_PAT")"; then
-    restore_upgrade_backup nohup || true
+    restore_upgrade_backup nohup start_failed || true
     fail "New agent failed to start (rollback attempted); logs: $INSTALL_DIR/data/worker.log"
   fi
+  _reg_t0="$(date +%s)"
   # [沙箱 worker 注册窗口 2026-11-04] 同 systemd 分支：沙箱 worker 探测完才注册，30s
   # 不够——扩到 240s；普通 worker 探针先于注册行（7 引擎实测 ~50s），扩到 90s。
-  _reg_timeout_loops=30
-  [ "$CRED_TYPE" = "sandbox" ] && _reg_timeout_loops=80
+  _reg_wait_seconds="$(reg_wait_seconds)"
+  _reg_timeout_loops="$((_reg_wait_seconds / 3))"
   # [进度输出 2026-11-05] 静默轮询最长 240s，用户观感=卡住（实例 52 用户实测反馈）。
   # 每 30s 打一行进度点。判据只认水位之后新写入的行（历史注册行不算）。
-  if wait_runtime_registered "$INSTALL_DIR/data/worker.log" "$((_log_start + 1))" "$REGISTER_LOG" "$_reg_timeout_loops"; then
+  _reg_wait_rc=0
+  wait_runtime_registered "$INSTALL_DIR/data/worker.log" "$((_log_start + 1))" "$REGISTER_LOG" "$_reg_timeout_loops" "$_alive" || _reg_wait_rc=$?
+  if [ "$_reg_wait_rc" = "0" ]; then
     registry_register "$_alive"
-    log "Started in background and registered (pid $_alive, unit $SERVICE_NAME), log: $INSTALL_DIR/data/worker.log"
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    log "Started in background and registered (pid $_alive, unit $SERVICE_NAME, elapsed ${_reg_elapsed}s, window ${_reg_wait_seconds}s), log: $INSTALL_DIR/data/worker.log"
     _dp="$(tr -d '[:space:]' < "$INSTALL_DIR/data/worker.pid" 2>/dev/null || true)"
     if [ -n "$_dp" ] && ! kill -0 "$_dp" 2>/dev/null; then
       log "Warning: daemon $_dp is gone right after registration (container killed it?)"
@@ -1868,10 +2027,24 @@ EOF
       tail -n 5 "$INSTALL_DIR/data/worker.log" 2>/dev/null | sed 's/^/           /' || true
       log "         Manual fix: setsid bash $START_SCRIPT > $INSTALL_DIR/data/daemon.log 2>&1 &"
     fi
-  elif restore_upgrade_backup nohup; then
-    log "New agent process alive but not registered within $((_reg_timeout_loops * 3))s -- rolled back (new version may not reach the master, e.g. a 502 window upgrade)"
+  elif [ "$_reg_wait_rc" = "1" ]; then
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    if restore_upgrade_backup nohup registration_timeout; then
+      log "New agent process alive but not registered after ${_reg_wait_seconds}s (elapsed ${_reg_elapsed}s) -- rolled back (new version may not reach the master, e.g. a 502 window upgrade)"
+    else
+      log "New agent registration timed out after ${_reg_wait_seconds}s and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
+    fi
   else
-    log "New agent registration timed out and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
+    _reg_reason="start_failed"
+    if [ "$_reg_wait_rc" = "2" ]; then
+      _reg_reason="process_failed"
+    fi
+    _reg_elapsed="$(reg_elapsed_seconds "$_reg_t0")"
+    if restore_upgrade_backup nohup "$_reg_reason"; then
+      log "New agent $(rollback_reason_label "$_reg_reason") (rc=${_reg_wait_rc}) after ${_reg_elapsed}s (window ${_reg_wait_seconds}s) -- rolled back to old version"
+    else
+      log "New agent $(rollback_reason_label "$_reg_reason") (rc=${_reg_wait_rc}) after ${_reg_elapsed}s and rollback failed, worker state abnormal; manual check: $INSTALL_DIR/data/worker.log"
+    fi
   fi
 fi
 

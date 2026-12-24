@@ -356,6 +356,10 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    "obs_lock_hold": ("get", "/api/obs/lock-hold"),
+    "obs_incident_issue_register": ("post", "/api/obs/incident-issue"),
+    "obs_pr_family": ("get", "/api/obs/pr-family"),
+    "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
     # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
     "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),

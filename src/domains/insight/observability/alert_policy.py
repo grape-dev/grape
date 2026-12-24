@@ -41,6 +41,22 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 AGG_MODES: Tuple[str, ...] = ("none", "rule", "period")
 
 
+JOINT_HTTP_5XX_THRESHOLD = 1000.0
+JOINT_LOCK_OVER_S = 120.0
+JOINT_LOCK_MIN_HITS = 3
+
+
+def joint_incident_hit(http_5xx: float, holds_over: float) -> bool:
+    """联合条件（AND）：5xx > 1,000/10min 且 held ≥120s 采样 ≥3 次/10min。"""
+    return (float(http_5xx or 0) > JOINT_HTTP_5XX_THRESHOLD
+            and float(holds_over or 0) >= JOINT_LOCK_MIN_HITS)
+
+
+def joint_dedup_key(bucket_start: str, first_upstream: str) -> str:
+    """事故去重键 = 10min 窗口桶 + 首个命中上游。"""
+    return f"{str(bucket_start or '')}|{str(first_upstream or '')}"
+
+
 # ---------------------------------------------------------------- 级别
 
 def normalize_severity(raw: Any) -> str:

@@ -290,6 +290,43 @@ def _windows_registry_install_dirs(display_name_prefix: str) -> list[str]:
     return dirs
 
 
+def _dedupe_paths(paths) -> list[str]:
+    """保序去重（跳过空串），候选位按声明顺序优先命中。"""
+    out: list[str] = []
+    seen: set = set()
+    for p in paths:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+_NPM_PREFIX_CACHE: dict = {}
+
+
+def _npm_global_bin_dirs() -> list[str]:
+    """npm 全局 prefix 的 bin 目录（`npm prefix -g`）。
+
+    prefix 由 npm 自身配置决定（可能是 /usr/local、/opt/homebrew 等非默认位），
+    与 worker 进程的 PATH 无关；一次进程内只问 npm 一次，避免每次探活都起子进程。
+    """
+    prefix = (os.environ.get("npm_config_prefix")
+              or os.environ.get("NPM_CONFIG_PREFIX") or "").strip()
+    if not prefix:
+        if "prefix" in _NPM_PREFIX_CACHE:
+            prefix = _NPM_PREFIX_CACHE["prefix"]
+        else:
+            import subprocess as _sp
+            try:
+                r = _sp.run(["npm", "prefix", "-g"], capture_output=True, text=True, timeout=5)
+                prefix = (r.stdout or "").strip() if r.returncode == 0 else ""
+            except Exception:
+                prefix = ""
+            _NPM_PREFIX_CACHE["prefix"] = prefix
+    return [os.path.join(prefix, "bin")] if prefix else []
+
+
 def engine_search_paths(engine_name: str) -> list[str]:
     name = (engine_name or "").strip().lower()
     if _IS_WINDOWS:
@@ -297,12 +334,26 @@ def engine_search_paths(engine_name: str) -> list[str]:
         if name == "aishell":
             for loc in _windows_registry_install_dirs("AI Shell"):
                 paths.append(os.path.join(loc, "resources", "runtime", "cli", "bin", "aishell.cmd"))
-        seen: set = set()
-        return [p for p in paths if not (p in seen or seen.add(p))]
+        return _dedupe_paths(paths)
     cli = name
     if not cli:
         return []
-    candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    # Issue #7586：systemd 窄 PATH 下 CLI 常落在 PATH 外的安装位——
+    # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin 与
+    # `npm prefix -g` 指出的 prefix/bin）、bun（~/.bun/bin；root 形态按其 HOME 解析）。
+    # 可执行性由 find_cli_candidates 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，
+    # 这里只列候选位。
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".local", "bin", cli),
+        os.path.join("/usr/local/bin", cli),
+        os.path.join(home, ".npm-global", "bin", cli),
+        os.path.join(home, ".bun", "bin", cli),
+    ]
+    candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
+    # root 形态按其 HOME 解析（非 root 用户无权读取该目录，不追加无谓检查）。
+    if os.geteuid() == 0:
+        candidates.append(os.path.join(os.path.expanduser("~root"), ".bun", "bin", cli))
     # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
     # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
     # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
@@ -315,7 +366,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
                                       "installers", "bin", "codearts"))
         candidates.append(os.path.join(home, ".codeartsdoer", "installers",
                                        "codearts"))
-    return candidates
+    return _dedupe_paths(candidates)
 
 
 def _codearts_desktop_install_dirs() -> list[str]:

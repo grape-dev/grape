@@ -2965,6 +2965,42 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
         return _degraded("query", e)
     return {"hints": out, "degraded": False, "reason": ""}
 
+
+def soft_archive_zombie_runtime(c, runtime_id: int, runtime_name: str = "",
+                                now_iso: str = "") -> bool:
+    """僵尸 runtime 幂等软归档（Issue #7586）：status=offline + detached 标记 + 审计。
+
+    幂等闸 = detached_from_scenes_at 非空（已归档过 → 直接跳过，不产生新审计行）。
+    不 DELETE：被任务/事件引用的行保留，历史不悬空（#7381 结论口径）。
+    """
+    try:
+        row = c.execute(
+            "SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+    except Exception as e:
+        log.warning(f"soft_archive_zombie_runtime: read runtime={runtime_id} failed: {e}")
+        return False
+    if not row:
+        return False
+    if row[0]:
+        return False
+    stamp = now_iso or datetime.now(timezone.utc).isoformat()
+    try:
+        c.execute(
+            "UPDATE agent_runtimes SET status='offline', detached_from_scenes_at=? "
+            "WHERE id=?", (stamp, runtime_id))
+    except Exception as e:
+        log.warning(f"soft_archive_zombie_runtime: mark runtime={runtime_id} failed: {e}")
+        return False
+    try:
+        from src.domains.runtime.engine.backend_health import audit_lifecycle
+        audit_lifecycle(c, runtime_id, runtime_name or "", "soft_archive",
+                        {"detached_from_scenes_at": stamp})
+    except Exception as e:
+        log.debug(f"soft_archive audit skipped (runtime={runtime_id}): {e}")
+    return True
+
+
 def _detach_dead_engine_bindings() -> dict:
     """引擎绑定真实性同步核心：离线超阈值的引擎，真实清理场景绑定 + 审计留痕。
 
@@ -3035,12 +3071,11 @@ def _detach_dead_engine_bindings() -> dict:
                 except Exception as e:
                     log.warning(f"_detach_dead_engine_bindings: audit insert scene={row_id} failed: {e}")
 
-            # 5. 全部处理完后写幂等标记
+            # 5. 全部处理完后写幂等标记（Issue #7586：同步压 offline + soft_archive 审计，
+            #    幂等闸同一把——detached_from_scenes_at 非空即跳过）
             try:
-                c.execute(
-                    "UPDATE agent_runtimes SET detached_from_scenes_at=? WHERE id=?",
-                    (now_iso, rid))
-                stats["detached"] += 1
+                if soft_archive_zombie_runtime(c, rid, rname or "", now_iso=now_iso):
+                    stats["detached"] += 1
             except Exception as e:
                 log.warning(f"_detach_dead_engine_bindings: mark runtime={rid} failed: {e}")
         db.commit()

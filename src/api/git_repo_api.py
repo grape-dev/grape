@@ -1424,6 +1424,12 @@ def _repo_identity_error_detail(error_code: str, owner: str, repo: str,
                            f"repo_key, e.g. `--owner {_prov}:<owner> --repo <repo>`); if "
                            f"{owner!r} really owns {repo!r}, point the platform bot at a "
                            f"dedicated bot account: PUT /api/admin/repo-platforms/{_prov}/bot")}
+
+    if error_code == "REPO_IDENTITY_RESERVED_WORD":
+        return {"code": 400, "error_code": error_code, "reason": error_code,
+                "message": ("REPO_OWNER must be a repository owner, got a reserved API "
+                            f"path segment ({owner!r}); derive owner/repo from "
+                            "repo_key/repository, not from a Git API path")}
     return {"code": 400, "error_code": error_code, "reason": error_code,
             "message": ("invalid repository full name: owner and repo segments must be "
                         "non-empty and must not contain '/' "
@@ -5510,11 +5516,100 @@ def _pull_files_via_compare(owner: str, repo: str, ctx: dict, token: str, p: str
     return None
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot.")
+def _pr_read_precheck(owner: str, repo: str, number, user: dict, p: str,
+                      operation: str):
+    """PR 读路径前置守卫：资源级退避/停用与 caller 凭据域退避。
+
+    返回 ``(repo_key, caller_subject)``；命中短路直接抛原状态码，不打上游。
+    """
+    from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+    from src.domains.runtime.vcs import pr_read_ledger as _prl
+
+    _rk = _repo_key_for(p, owner, repo)
+    _caller = _prl.caller_subject(user, provider=p, owner=owner, repo=repo)
+    try:
+        _status, _st = _prl.blocked_pr_read(_rk, number, _caller, operation)
+    except Exception:  # noqa: BLE001 - 台账层读失败一律放行
+        _status, _st = None, {}
+    if _status:
+        _missing = str(_st.get("status") or "") == _prl.PR_STATUS_MISSING
+        _detail = {
+            "code": _status,
+            "error_code": "PR_MISSING" if _missing else "PR_READ_BACKOFF",
+            "reason": "pr_missing" if _missing else "pr_read_backoff",
+            "resource": "pull_request",
+            "pr_number": str(number),
+            "message": ("PR resource marked missing; polling stops until reset/rebind"
+                        if _missing else
+                        "PR resource permanently missing; request short-circuited "
+                        "during resource backoff"),
+        }
+        _headers = {"X-Grape-PR-Missing": "1"} if _missing else None
+        raise HTTPException(status_code=_status, detail=_detail, headers=_headers)
+    try:
+        _backoff_status = _breaker.caller_backoff_status(
+            _rk, operation="issue_read")
+    except Exception:  # noqa: BLE001 - 退避层读失败一律放行
+        _backoff_status = None
+    if _backoff_status:
+        raise HTTPException(
+            status_code=_backoff_status,
+            detail={"code": _backoff_status,
+                    "message": ("upstream permanently failed for this credential; "
+                                "request short-circuited during caller backoff")})
+    return _rk, _caller
+
+
+def _pr_read_note_failure(rk: str, number, caller: str, operation: str,
+                          status_code):
+    """记录 PR 读失败：404/410 入资源台账；401/403/422 走既有 caller 口径。"""
+    try:
+        from src.domains.runtime.vcs import pr_read_ledger as _prl
+        if _prl.is_resource_absence_status(status_code):
+            _prl.note_pr_failure(rk, number, caller, operation, status_code)
+            return
+    except Exception:  # noqa: BLE001 - 台账写失败不得改变上游状态码契约
+        return
+    try:
+        _code = int(status_code)
+    except (TypeError, ValueError):
+        return
+    if _code in (401, 403, 422):
+        try:
+            from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+            _breaker.note_caller_error(rk, _code, operation="issue_read")
+        except Exception:  # noqa: BLE001 - 台账写失败不得改变上游状态码契约
+            log.debug(f"pulls read failure note skipped (caller metric) {rk}#{number}")
+
+
+def _pr_read_note_recovery(rk: str, number, caller: str, operation: str) -> None:
+    """读到 200 清除资源级退避/台账与 caller 凭据域退避。"""
+    try:
+        from src.domains.runtime.vcs import pr_read_ledger as _prl
+        _prl.note_pr_recovery(rk, number, caller, operation)
+    except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        log.debug(f"pulls read recovery note skipped {rk}#{number}: {_rec_e}")
+    # 401/403/422 记的是 ``issue_read`` 凭据域键（与 get_issue 共用）：PR 读路径读到
+    # 200 同样证明凭据可用，遗留的退避/首次告警标记必须一并清退，否则退避到期后的
+    # 首次失败不再提示。
+    try:
+        from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+        _breaker.note_caller_recovery(rk, operation="issue_read")
+    except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        log.debug(f"pulls read caller recovery skipped {rk}#{number}: {_rec_e}")
+
+
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
-    _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+    _rk, _caller = _pr_read_precheck(owner, repo, number, user, p, "get_pull")
+    try:
+        _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+    except HTTPException as _exc:
+        _pr_read_note_failure(_rk, number, _caller, "get_pull", _exc.status_code)
+        raise
+    _pr_read_note_recovery(_rk, number, _caller, "get_pull")
     if isinstance(_detail, dict):
         # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
         _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
@@ -6490,6 +6585,7 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
     if order == "desc" and os.environ.get("GRAPE_PR_COMMENTS_ORDER_DEFAULT", "desc").strip().lower() == "asc":
         order = "asc"
     _token = _repo_token(owner, repo, user, p)
+    _rk, _caller = _pr_read_precheck(owner, repo, number, user, p, "list_pull_comments")
     if order == "asc":
         # Issue #3608：order=asc 保留旧行为——只透传调用方显式给的分页参数。
         # 裸 order=asc（旧调用方未用分页）→ 零 query 参数，上游缺省窗口不变
@@ -6499,12 +6595,25 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
             _params["page"] = page
         if "per_page" in request.query_params:
             _params["per_page"] = _per_page
-        return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
-                                           _params or None, p), _token)
+        try:
+            _resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
+                                                _params or None, p), _token)
+        except HTTPException as _exc:
+            _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
+                                  _exc.status_code)
+            raise
+        _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
+        return _resp
     # Issue #3608：默认倒序——本地按时间排序后再切片。上游（gitcode/gitee/github）PR 评论
     # 列表不提供通用的排序参数，逐页拉全量（每页 100，安全上限 20 页）后倒序是最小闭环；
     # 逐页短页终止，避免依赖上游 total/静默钳制（同 #1076 判末页口径）。
-    collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    try:
+        collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    except HTTPException as _exc:
+        _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
+                              _exc.status_code)
+        raise
+    _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
     if not isinstance(collected, list):
         return collected
     ordered = sorted(collected, key=_pull_comment_sort_key, reverse=True)

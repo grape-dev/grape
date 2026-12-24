@@ -20,10 +20,13 @@ autopilot scheduler、grape_server 模块级迁移。
 
 棘轮：现有违规数记在 configs/async_blocking_baseline.json。新增即失败；
 清零或下降需要 --update-baseline 收紧（参考 foreign_table_refs.py 的做法）。
+基线计数与实测不等（上升或下降）都按漂移报错：基线陈旧时笼统报「新增 N 处」会把
+基线漂移误报成本任务引入的违规（Issue #5177）。抬升基线需显式 --allow-increase。
 
 用法：
   python3 scripts/check_async_blocking.py                 # 检查（棘轮）
   python3 scripts/check_async_blocking.py --update-baseline
+  python3 scripts/check_async_blocking.py --update-baseline --allow-increase  # 显式抬升
   python3 scripts/check_async_blocking.py --list          # 打印全部命中明细
 """
 from __future__ import annotations
@@ -33,6 +36,10 @@ import ast
 import json
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ratchet_common
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
@@ -240,35 +247,50 @@ def write_baseline(hits: list[dict]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--allow-increase", action="store_true", dest="allow_increase",
+                    help="允许 --update-baseline 抬升基线（新增违规入库的显式确认）")
     ap.add_argument("--list", action="store_true", dest="show_all")
     args = ap.parse_args()
 
     hits = collect()
+    base = load_baseline()
+    base_total = int(base.get("total") or 0)
+
     if args.update_baseline:
+        try:
+            ratchet_common.guard_update("async-blocking", base_total, len(hits),
+                                        args.allow_increase)
+        except ratchet_common.BaselineIncreaseRefused as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         write_baseline(hits)
         print(f"baseline updated: {len(hits)} 处（{BASELINE.relative_to(REPO)}）")
+        base_total = len(hits)
 
     if args.show_all or args.update_baseline:
         for h in hits:
             print(f"  {h['file']}:{h['line']}  [{h['kind']}] {h['detail']}")
 
-    base = load_baseline()
-    base_total = int(base.get("total") or 0)
     base_items = set(base.get("items") or [])
     print(f"async-blocking: 当前 {len(hits)} / 基线 {base_total}")
-    if len(hits) > base_total:
-        print(f"FAIL: 新增 {len(hits) - base_total} 处事件循环阻塞/丢弃形态"
-              f"（同步调用必须包 asyncio.to_thread；派发必须用 get_running_loop；"
-              f"持 db_lock 的长查询不要让请求路径排队）", file=sys.stderr)
+    state = ratchet_common.evaluate_drift("async-blocking", base_total, len(hits))
+    if state == ratchet_common.DRIFT_UP:
+        print(ratchet_common.emit_drift(
+            "async-blocking", base_total, len(hits), "--update-baseline --allow-increase"),
+            file=sys.stderr)
         if base_items:
             new = [h for h in hits if _key(h) not in base_items]
         else:
             new = hits
         for h in new[:20]:
             print(f"  ✗ {h['file']}:{h['line']} [{h['kind']}] {h['detail']}", file=sys.stderr)
+        print("同步调用必须包 asyncio.to_thread；派发必须用 get_running_loop；"
+              "持 db_lock 的长查询不要让请求路径排队", file=sys.stderr)
         return 1
-    if len(hits) < base_total:
-        print(f"  ↓ 比基线少 {base_total - len(hits)} 处，可 --update-baseline 收紧", file=sys.stderr)
+    if state == ratchet_common.DRIFT_DOWN:
+        print(ratchet_common.emit_drift(
+            "async-blocking", base_total, len(hits), "--update-baseline"), file=sys.stderr)
+        return 1
     print("OK: 未新增事件循环阻塞形态")
     return 0
 

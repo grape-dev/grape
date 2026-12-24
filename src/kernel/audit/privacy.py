@@ -1,25 +1,97 @@
-"""审计隐私字段落库/落盘保护：AES-256-GCM（确定性 nonce，支持按值等查）。
-
-覆盖 actor_id/subject_id/ip/user_id/operator_id；密钥复用平台
-`GRAPE_DB_ENCRYPTION_KEY`（src.kernel.crypto）。密钥不可用时 fail-closed：
-隐私字段置空，绝不回退明文落库/落盘。密文格式 `enc:v2:<base64url(nonce+ct)>`。
-"""
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
+import ipaddress
 import logging
+import os
 from typing import Any
+
+from .config import (
+    IP_HASH_BYTES,
+    IP_HASH_CACHE_SIZE,
+    IP_HASH_ITERATIONS,
+    IPV4_MASK_PREFIX,
+    IPV6_MASK_PREFIX,
+)
 
 log = logging.getLogger("devops-bot")
 _PREFIX = "enc:v2:"
 _CONTEXT = b"grape-audit:field:v1:"
 _FIELDS = ("user_id", "operator_id", "ip", "actor_id", "subject_id")
 _UNPROTECT_FIELDS = _FIELDS + ("target_id",)
-_USER_TARGET_TYPES = frozenset({"user"})
+USER_TARGET_TYPES = frozenset({"user"})
 _KEY_WARNED = False
 _NO_KEY = object()
+
+
+def is_encrypted_target_type(target_type: Any) -> bool:
+    return str(target_type or "") in USER_TARGET_TYPES
+
+
+def _hash_key() -> bytes | None:
+    raw = (os.environ.get("GRAPE_AUDIT_HMAC_SECRET") or "").strip()
+    if raw:
+        return raw.encode("utf-8")
+    try:
+        from src.kernel import crypto
+        return crypto._get_key()
+    except Exception as exc:
+        global _KEY_WARNED
+        if not _KEY_WARNED:
+            log.warning(f"audit privacy: ip hash key unavailable: {exc}")
+            _KEY_WARNED = True
+        return None
+
+
+def mask_ip(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith(_PREFIX):
+        return "***"
+    if text.endswith(".*") or text.endswith(f"::/{IPV6_MASK_PREFIX}"):
+        return text
+    if "," in text:
+        return ",".join(mask_ip(part.strip()) for part in text.split(","))
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return "***"
+    if isinstance(address, ipaddress.IPv4Address):
+        if IPV4_MASK_PREFIX >= address.max_prefixlen:
+            return str(address)
+        groups = len(address.exploded.split("."))
+        keep = IPV4_MASK_PREFIX // (address.max_prefixlen // groups)
+        return ".".join(address.exploded.split(".")[:keep]) + ".*"
+    if IPV6_MASK_PREFIX >= address.max_prefixlen:
+        return str(address)
+    groups = len(address.exploded.split(":"))
+    keep = IPV6_MASK_PREFIX // (address.max_prefixlen // groups)
+    return ":".join(address.exploded.split(":")[:keep]) + f"::/{IPV6_MASK_PREFIX}"
+
+
+@functools.lru_cache(maxsize=IP_HASH_CACHE_SIZE)
+def _ip_digest(text: str, key: bytes) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        text.encode("utf-8"),
+        b"grape-audit:ip:v1:" + key,
+        IP_HASH_ITERATIONS,
+        dklen=IP_HASH_BYTES,
+    ).hex()
+
+
+def ip_ref(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or text.startswith(_PREFIX):
+        return ""
+    key = _hash_key()
+    if not key:
+        return ""
+    return _ip_digest(text, key)
 
 
 def _key_material() -> Any:
@@ -66,11 +138,15 @@ def decrypt_field(value: Any) -> str:
 
 def protect_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
+    raw_ip = out.get("ip")
+    if not out.get("ip_hash") and raw_ip and not str(raw_ip).startswith(_PREFIX):
+        digest = ip_ref(raw_ip)
+        if digest:
+            out["ip_hash"] = digest
     for field in _FIELDS:
         if field in out:
             out[field] = encrypt_field(out[field])
-    if ("target_id" in out
-            and str(out.get("target_type") or "") in _USER_TARGET_TYPES):
+    if "target_id" in out and is_encrypted_target_type(out.get("target_type")):
         out["target_id"] = encrypt_field(out["target_id"])
     return out
 

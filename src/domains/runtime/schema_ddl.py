@@ -596,12 +596,15 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
     expected_remote_sha VARCHAR(64)  NOT NULL DEFAULT '',
     pr_number           INTEGER      NOT NULL DEFAULT 0,
     base_branch         VARCHAR(255) NOT NULL DEFAULT '',
-    updated_at          TEXT         NOT NULL DEFAULT '',
+    updated_at          VARCHAR(40)  NOT NULL DEFAULT '',
     pending_expected_sha VARCHAR(64) NOT NULL DEFAULT '',
     pending_prev_sha    VARCHAR(64)  NOT NULL DEFAULT '',
     PRIMARY KEY (repo_key, head_branch)
 )
 """
+
+DISTRIBUTED_LOCKS_DDL = _DISTRIBUTED_LOCKS_DDL
+BRANCH_GUARD_STATE_DDL = _BRANCH_GUARD_STATE_DDL
 
 _AUTOPILOT_EXECUTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS autopilot_executions (
@@ -960,6 +963,25 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
     actor        VARCHAR(128) NOT NULL DEFAULT '',
     created_at   VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
     UNIQUE (repo_key, pr_number, event_seq)
+)
+"""
+
+_PR_READ_LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
+    id                 VARCHAR(64)  NOT NULL PRIMARY KEY,
+    repo_key           VARCHAR(255) NOT NULL,
+    pr_number          VARCHAR(64)  NOT NULL,
+    caller_subject     VARCHAR(128) NOT NULL DEFAULT '',
+    operation          VARCHAR(64)  NOT NULL,
+    status             VARCHAR(32)  NOT NULL DEFAULT 'ok',
+    fail_count         INTEGER      NOT NULL DEFAULT 0,
+    last_status_code   VARCHAR(16)  NOT NULL DEFAULT '',
+    last_failure_at    DOUBLE       NOT NULL DEFAULT 0,
+    next_probe_at      DOUBLE       NOT NULL DEFAULT 0,
+    pr_missing_since   DOUBLE       NOT NULL DEFAULT 0,
+    created_at         DOUBLE       NOT NULL DEFAULT 0,
+    updated_at         DOUBLE       NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, pr_number, caller_subject, operation)
 )
 """
 

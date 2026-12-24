@@ -3577,13 +3577,15 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
     """Issue #393: admin 确认完成时，同步关联流水线到终态。
 
     - agent_tasks 中该需求未终态（queued/dispatched/running）的任务 → cancelled
-    - events 中该需求 running 的事件 → completed（管理员终审视为正常收口，非失败）
+    - events 中该需求 running 的事件 → completed（管理员终审视为正常收口，非失败），
+      经 `finalize_events_terminal` 与 completed_at 在同一条 UPDATE 内落库
 
     与 cancel_issue 不同：不做运行时 kill（管理员确认发生在流水线已收尾的场景，
     残留 running 属于脏状态，直接收敛，避免误杀仍在写回的引擎）。
     返回收敛的任务数。
     """
     from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime.event_terminal import finalize_events_terminal
     _issue_id = f"#{issue_id_num}" if issue_id_num else ""
     if not _issue_id:
         return 0
@@ -3599,15 +3601,11 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
         except Exception as _e:
             log.warning(f"admin-confirm: sync agent_tasks failed: {_e}")
         try:
-            # 终态⇔completed_at 非空不变量（Issue #1105）：admin 终审直接 SQL 收口
-            # 必须同写 completed_at，否则 completed 行缺完成时间、事件线程与对账扫描
-            # 无法判定真实收口时刻。已有非空值不覆盖（幂等）。
-            c.execute(
-                "UPDATE events SET status='completed', "
-                "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-                "THEN datetime('now') ELSE completed_at END "
-                "WHERE repo_key=? AND issue_id=? AND status='running'",
-                (repo_key, _issue_id))
+            # 终态⇔completed_at 非空不变量（Issue #1105）：收口经统一出口，status 与
+            # completed_at 同一条 UPDATE 落库，已有非空值不覆盖。
+            finalize_events_terminal(
+                c, status="completed", from_statuses=("running",),
+                repo_key=repo_key, issue_id=_issue_id)
         except Exception as _e:
             log.warning(f"admin-confirm: sync events failed: {_e}")
         _rt_db.commit()
@@ -3714,6 +3712,54 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
 
     return cancel_issue_core(issue_id, user_id=user["id"])
 
+ISSUE_RESUME_REDISPATCH_FAILED_METRIC = "issue_resume_redispatch_failed_total"
+
+
+def _ensure_issue_resume_fail_counter():
+    """取/建 ``issue_resume_redispatch_failed_total`` 计数器（幂等，失败返回 None）。"""
+    try:
+        from src.domains.insight import public as _obs_public
+        registry = _obs_public.prometheus_registry()
+    except Exception as e:
+        log.warning(f"issue resume redispatch counter unavailable: "
+                    f"{type(e).__name__}: {e}")
+        return None
+    existing = getattr(registry, "_names_to_collectors", {}).get(
+        ISSUE_RESUME_REDISPATCH_FAILED_METRIC)
+    if existing is not None:
+        return existing
+    try:
+        from prometheus_client import Counter as _ResumeFailCounter
+        return _ResumeFailCounter(
+            ISSUE_RESUME_REDISPATCH_FAILED_METRIC,
+            "Issue resume re-dispatch failures by mapped HTTP status and "
+            "resolved base source.",
+            ["status", "source"], registry=registry)
+    except Exception as _metric_e:
+        log.warning(f"issue resume redispatch counter unavailable: "
+                    f"{type(_metric_e).__name__}: {_metric_e}")
+        return None
+
+
+issue_resume_redispatch_failed_total = _ensure_issue_resume_fail_counter()
+
+
+def _issue_resume_redispatch_fail(status_code: int, source: str) -> None:
+    """resume 重派失败打点（未注册/打点异常一律静默，不影响主流程）。"""
+    global issue_resume_redispatch_failed_total
+    try:
+        counter = issue_resume_redispatch_failed_total
+        if counter is None:
+            counter = issue_resume_redispatch_failed_total = \
+                _ensure_issue_resume_fail_counter()
+        if counter is None:
+            return
+        counter.labels(status=str(int(status_code or 0)),
+                       source=source or "unknown").inc()
+    except Exception:
+        pass
+
+
 @router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
 @audited
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
@@ -3736,7 +3782,13 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if status not in ('cancelled', 'failed'):
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消或失败的需求可恢复"})
 
-    await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
+    out = await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
+    if out.get("dispatch") == "failed":
+        _issue_resume_redispatch_fail(
+            out.get("error_status") or 502,
+            (out.get("error_detail") or {}).get("source") or "unknown")
+        raise HTTPException(status_code=out.get("error_status") or 502,
+                            detail=out.get("error_detail") or {})
     log.info(f"Issue #{issue_id} resumed by user")
     return {"ok": True, "issue_id": issue_id, "status": "processing"}
 

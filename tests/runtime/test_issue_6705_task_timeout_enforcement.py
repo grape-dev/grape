@@ -200,7 +200,8 @@ class TestServerTimeoutSweep:
 
 
 class TestHeartbeatAliveEscalation:
-    def test_heartbeat_alive_no_progress_escalates_then_finalizes(self):
+    def test_heartbeat_alive_no_progress_escalates_then_redispatches(self):
+        """Issue #7159：确认轮次用尽后先重派，不再在这一步直接收口。"""
         tid, seq = "t_i6705_hb_escalate", SEQ_BASE + 10
         _seed_runtime()
         _seed_task(tid, seq, started_secs_ago=2400)
@@ -212,6 +213,22 @@ class TestHeartbeatAliveEscalation:
         diag = _diag(row[2], "NO_PROGRESS_HEARTBEAT_ALIVE")
         assert diag["root_cause"] == tp.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE
         assert diag["effective_progress_sec"] >= diag["exemption_max_sec"]
+        _seed_messages(tid, [("text", 2400), ("heartbeat", 30)])
+        scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+        row = _row(tid)
+        assert row[0] == "queued"
+        requeue = _diag(row[2], "NO_PROGRESS_REQUEUE")
+        assert requeue["root_cause"] == tp.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE
+
+    def test_heartbeat_alive_no_progress_finalizes_when_requeue_budget_spent(self):
+        """重派预算用尽才收口：终态根因与 reason 口径不变。"""
+        tid, seq = "t_i6705_hb_finalize", SEQ_BASE + 13
+        _seed_runtime()
+        _seed_task(tid, seq, started_secs_ago=2400,
+                   errors=[{"error_code": "NO_PROGRESS_REQUEUE", "task_id": tid}])
+        _seed_messages(tid, [("text", 2400), ("heartbeat", 30)])
+        scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+        _seed_messages(tid, [("text", 2400), ("heartbeat", 30)])
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         row = _row(tid)
         assert row[0] == "failed"

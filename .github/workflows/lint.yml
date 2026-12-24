@@ -1951,3 +1951,19 @@ jobs:
         # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+
+  runtime-quarantine-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: "tests/runtime known-failure baseline (issue #5177)"
+        run: |
+          python scripts/run_runtime_tests.py tests/runtime

@@ -84,15 +84,17 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
 
     判定统一委托给 ``scene_skill_scope.evaluate``：显式 skill_id 仍需 scope
     校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析对 owner
-    可用的显式绑定放行，见 Issue #5187），失效 id 回退按名解析，查询异常按
-    统一 fail-closed 策略处理。
+    可用的显式绑定放行，见 Issue #5187），失效 id 回退按名解析；db_lock
+    锁超时类瞬时异常按 ``on_transient="allow"`` 降级放行（Issue #6795，
+    DB 抖动期派发目标不塌缩），其余查询异常按统一 fail-closed 策略处理。
     返回 {resolvable, skill_scope, skill_owner, is_user_skill,
     scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,
     expected_scope,reason,suggestion,rebind_candidates}}。
     """
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
-                      operator_id=operator_id, cache=cache)
+                      operator_id=operator_id, on_transient="allow",
+                      cache=cache)
     # Issue #5999：soul-only 节点（skill 为空、soul 非空）视为已配置：
     # resolvable=true / scope_check.ok=true，reason 说明「使用自定义 Soul，无技能绑定」。
     _node_soul = str(node.get("soul") or "").strip()

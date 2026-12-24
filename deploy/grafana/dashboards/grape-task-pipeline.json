@@ -1464,6 +1464,76 @@
      "showMiniMap": false
     }
    }
+  },
+{
+   "id": 25,
+   "type": "timeseries",
+   "title": "引擎探活失败（终态 cli_missing 与瞬时分列 · Issue #7586）",
+   "gridPos": {
+    "x": 0,
+    "y": 45,
+    "w": 12,
+    "h": 7
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "color": {
+      "mode": "palette-classic"
+     },
+     "unit": "ops"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (host)(increase(grape_engine_probe_failure_total{reason=\"cli_missing\"}[1h]))",
+     "refId": "A",
+     "editorMode": "code",
+     "range": true,
+     "legendFormat": "终态 cli_missing · {{host}}"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (reason)(increase(grape_engine_probe_failure_total{reason!=\"cli_missing\",reason!=\"unknown\"}[15m]))",
+     "refId": "B",
+     "editorMode": "code",
+     "range": true,
+     "legendFormat": "瞬时 · {{reason}}"
+    }
+   ]
   }
  ]
 }

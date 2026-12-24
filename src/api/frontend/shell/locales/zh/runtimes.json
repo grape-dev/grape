@@ -98,6 +98,14 @@
     "scope_short": "级别",
     "owner": "归属",
     "installed": "已安装",
+    "not_installed": "未安装",
+    "install_reason": {
+      "cli_missing": "未找到可执行 CLI",
+      "permission_denied": "无权限执行 CLI",
+      "probe_timeout": "能力探测超时",
+      "probe_failed": "能力探测失败",
+      "unavailable": "当前环境不可用"
+    },
     "yes": "是",
     "no": "否",
     "role_tags": "角色标签",
