@@ -22,6 +22,7 @@
    - 命名分组 `key` / `sep` / `value`；替换只换 `value`，`key` 与 `sep` 原样保留。
    - 值终止符集合扩充到收尾括号与标点（`)` `]` `}` `>`、`,` `;` 与全角标点），
      `${VAR}` / `<placeholder>` 由专门的值分支整段识别，避免被括号终止符截成裸前缀。
+   - `Authorization: Bearer|Token` 的值采用同一组值分支与终止符，命中值后的文本保留。
 3. 回归用例
    - `tests/kernel/test_issue_6888_platform_log_stream.py`：宿主 root 已配 stdout 时的落点 + `LOG_LEVEL` 降级。
    - `tests/insight/test_issue_6888_redact_precision.py`：分隔符保留、后续字符不吞、普通连字符词不误伤、
@@ -31,7 +32,7 @@
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
-| 清单外的连字符组合（如 `foo-secret`）不再打码 | Med | 清单按「真实凭据名 / 头名」枚举；带前缀的真实密钥值仍由 `tk_`/`gcw_`/`rta_` 前缀规则兜底，`URL user:pass` 与 `Authorization` 规则不受 key 匹配影响 |
+| 清单外的连字符组合（如 `foo-secret`）不再打码 | Med | 清单按「真实凭据名 / 头名」枚举（含 `csrf_token` / `xsrf_token`）；带前缀的真实密钥值仍由 `tk_`/`gcw_`/`rta_` 前缀规则兜底，`URL user:pass` 与 `Authorization` 规则不受 key 匹配影响 |
 | `propagate=False` 影响宿主对平台日志的采集 | Med | 平台日志本就要求只走 stderr + 文件；采集侧读文件/重定向 stderr 不受影响 |
 | 值终止符过宽导致值截断后泄露尾段 | Med | 终止符只收紧到括号与标点，`.`/`:`/`/` 等值内常见字符不在终止符集合内 |
 

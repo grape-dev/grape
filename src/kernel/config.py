@@ -205,12 +205,6 @@ if _log_dir_error:
 # 导入期一次性临时变量，用完即删，避免残留为模块公开属性。
 del _log_init_stage, _log_dir_error
 
-# Issue #6888：平台日志的落点由本模块自己持有，不能寄希望于 root。
-# 宿主进程（grape CLI 加载 `.grape` 插件、本地服务入口）常已给 root 配过 handler，
-# 此时 `basicConfig(handlers=...)` 是不生效的空操作——`devops-bot` 记录沿 propagate
-# 落到宿主的 root handler（CLI 的 stdout），命令结果流被平台 INFO/WARNING 行淹没。
-# handler 挂到平台 logger 并 `propagate=False` 后，日志恒落 stderr + 文件，
-# 与宿主如何配置 root 无关；`LOG_LEVEL` 仍按既有语义降级/静默。
 _stream_handler = logging.StreamHandler(sys.stderr)
 _stream_handler.setLevel(_LOG_LEVEL)
 _stream_handler.setFormatter(_JsonFormatter())

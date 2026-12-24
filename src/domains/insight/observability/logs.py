@@ -53,37 +53,27 @@ _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 # Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
 # 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
 # 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
-# 凭据 key 按**整标识符等值**命中：把 `-` 折成 `_` 后比对本清单。连字符命名的真实凭据名与
-# HTTP 头名（`client-secret`、`X-Api-Key`）在清单内；普通连字符词（`no-token`、`XXX_TOKEN`）
-# 不在清单内，原样保留。清单外的组合（如 `foo-secret`）不打码；真实密钥值若带 `tk_`/`grape_`
-# 等前缀仍由前缀规则命中。
 _SENSITIVE_KEYS = frozenset({
     "access_token", "refresh_token", "session_token", "auth_token", "bearer_token",
     "id_token", "client_secret", "secret_key", "private_key", "access_key",
-    "api_key", "apikey",
+    "api_key", "apikey", "csrf_token", "xsrf_token",
     "password", "passwd", "pwd", "secret", "token",
-    # 个人口令与数据源凭据的常见命名（`my-password`、`db-password` 等）
     "my_password",
     "db_password", "database_password", "mysql_password", "postgres_password",
     "redis_password", "mongo_password",
-    # 凭据在 HTTP 头里的专名：`X-` 前缀的头由下面的前缀规则覆盖，这里只收不带 `X-` 的头名
     "private_token", "gitlab_token", "amz_security_token",
 })
-# 自定义头前缀 `X-` 后的名字本身是凭据 key 时整段也是凭据（`X-Api-Key` / `X-Auth-Token`）。
 _HEADER_PREFIX = "x_"
-# 值的终止字符：空白、引号族与收尾标点（半角 + 全角）。`.` `:` `/` 不在其中——它们是值本身
-# 的常见字符（JWT、域名、路径），当终止符会把尾段留在明文里。
 _VALUE_END = r"\s\"',;()\[\]{}<>。，、；：）】」"
-# 值形态：`${VAR}` / `<placeholder>` / `$(cmd)` / 反引号整体成段，先于通用字符类匹配——花括号、
-# 方括号与尖括号已进终止集合，靠这两条分支让变量引用与占位符仍被整段识别（而不是截断成裸前缀）。
 _TOKEN_RES = [
     re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat_)[A-Za-z0-9_\-]{6,}"),
     re.compile(r"(?P<key>[A-Za-z][A-Za-z0-9_-]*)(?P<sep>\s*[=:]\s*)[\"']?"
                r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
                r"|[^" + _VALUE_END + r"]+)"),
-    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
+    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),
     re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
+               r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
+               r"|[^" + _VALUE_END + r"]+)"),
 ]
 
 

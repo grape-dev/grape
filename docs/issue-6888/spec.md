@@ -44,6 +44,10 @@
 - [ ] `redact("token: abc123") == "token: ***"`（分隔符保留）。
 - [ ] `redact("api_key=abc123)") == "api_key=***)"`、`redact("token=abc，后续") == "token=***，后续"`
       （后续字符不被吞）。
+- [ ] `Authorization` 头同样在收尾标点处终止：
+      `redact("Authorization: Bearer abc123，后续") == "Authorization: Bearer ***，后续"`。
+- [ ] `redact("X-CSRF-TOKEN=abc123") == "X-CSRF-TOKEN=***"`、`redact("Xsrf-Token=abc123") == "Xsrf-Token=***"`
+      （CSRF/XSRF 命名的凭据仍打码）。
 - [ ] `redact("no-token=1") == "no-token=1"`（整标识符等值匹配，不误伤普通连字符词）。
 - [ ] 连字符命名的真实凭据名与头名仍打码：`redact("X-Api-Key: abc123") == "X-Api-Key: ***"`、
       `redact("client-secret=abc123") == "client-secret=***"`（不得放宽既有打码范围）。
