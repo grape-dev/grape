@@ -458,28 +458,55 @@ def _mgmt_rows(sql: str, params: tuple = ()) -> list:
         return []
 
 
-def _repo_key_for_scope(scope_ref: str) -> str:
-    scope = str(scope_ref or "")
-    if not scope.startswith("org:") or "/repo:" not in scope:
-        return ""
-    org_id, repo_name = scope[4:].split("/repo:", 1)
-    rows = _mgmt_rows(
-        "SELECT repo_key FROM managed_repos WHERE repo_name=? AND COALESCE(org_id,'')=?",
-        (repo_name, org_id),
-    )
-    for r in rows:
-        if r and r[0]:
-            return _canonical_repo_key(str(r[0]))
-    rows = _mgmt_rows(
-        "SELECT m.repo_key FROM managed_repos m"
-        " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
-        " WHERE m.repo_name=? AND o.id=?",
-        (repo_name, org_id),
-    )
-    for r in rows:
-        if r and r[0]:
-            return _canonical_repo_key(str(r[0]))
-    return ""
+def _repo_keys_for_scopes(scope_refs) -> dict[str, str]:
+    pairs = []
+    for scope_ref in scope_refs:
+        scope = str(scope_ref or "")
+        if scope.startswith("org:") and "/repo:" in scope:
+            org_id, repo_name = scope[4:].split("/repo:", 1)
+            if org_id and repo_name:
+                pairs.append((scope, org_id, repo_name))
+    out: dict[str, str] = {}
+    if not pairs:
+        return out
+    remaining = pairs
+    for personal in (False, True):
+        if not remaining:
+            break
+        unique = list({(org_id, repo_name) for _, org_id, repo_name in remaining})
+        matched: dict[tuple[str, str], str] = {}
+        for start in range(0, len(unique), 100):
+            chunk = unique[start:start + 100]
+            if personal:
+                clauses = " OR ".join(
+                    "(m.repo_name=? AND o.id=?)" for _ in chunk)
+                sql = (
+                    "SELECT m.repo_key, m.repo_name, o.id FROM managed_repos m"
+                    " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
+                    f" WHERE {clauses}"
+                )
+            else:
+                clauses = " OR ".join(
+                    "(repo_name=? AND COALESCE(org_id,'')=?)" for _ in chunk)
+                sql = (
+                    "SELECT repo_key, repo_name, COALESCE(org_id,'') FROM managed_repos"
+                    f" WHERE {clauses}"
+                )
+            params = tuple(x for org_id, repo_name in chunk
+                           for x in (repo_name, org_id))
+            for r in _mgmt_rows(sql, params):
+                if r and r[0] and len(r) >= 3:
+                    key = (str(r[1] or ""), str(r[2] or ""))
+                    matched.setdefault(key, _canonical_repo_key(str(r[0])))
+        still = []
+        for scope, org_id, repo_name in remaining:
+            rk = matched.get((repo_name, org_id))
+            if rk:
+                out[scope] = rk
+            else:
+                still.append((scope, org_id, repo_name))
+        remaining = still
+    return out
 
 
 def list_repo_related_users(repo_key: str) -> list[str]:
@@ -541,8 +568,8 @@ def list_user_sync_candidates(uid) -> list[str]:
             " AND u.code IN ('repo-viewer','repo-developer','repo-maintainer','repo-admin')",
             (ref,),
         ).fetchall()
-        for r in rows:
-            rk = _repo_key_for_scope(str(r[0] or ""))
+        scopes = [str(r[0] or "") for r in rows]
+        for scope, rk in _repo_keys_for_scopes(scopes).items():
             if rk:
                 repos.add(rk)
     except Exception as exc:  # noqa: BLE001
@@ -1021,43 +1048,66 @@ def migrate_repo_authz(old_repo_key: str, new_repo_key: str, *,
                     (new_rk, uid, old_rk))
             out["snapshots"] += 1
         if old_scope and new_scope and old_scope != new_scope:
-            c.execute(
-                "UPDATE grape_t_auth_binding SET scope_ref=?"
-                " WHERE scope_ref=? AND status!='active'",
-                (new_scope, old_scope),
-            )
-            active = c.execute(
-                "SELECT id, subject_id, bundle_id FROM grape_t_auth_binding"
-                " WHERE scope_ref=? AND status='active'",
-                (old_scope,),
-            ).fetchall()
-            ts = time.time()
-            for row in active or []:
-                d = dict(row) if hasattr(row, "keys") else {
-                    "id": row[0], "subject_id": row[1], "bundle_id": row[2]}
-                existing = c.execute(
-                    "SELECT id FROM grape_t_auth_binding WHERE subject_id=?"
-                    " AND bundle_id=? AND scope_ref=? AND status='active'",
-                    (d["subject_id"], d["bundle_id"], new_scope),
-                ).fetchone()
-                if existing:
-                    c.execute(
-                        "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?,"
-                        " valid_until=?, active_flag=NULL WHERE id=?",
-                        (ts, ts, d["id"]),
-                    )
-                    out["conflicts"] += 1
-                else:
-                    c.execute(
-                        "UPDATE grape_t_auth_binding SET scope_ref=? WHERE id=?",
-                        (new_scope, d["id"]),
-                    )
-                    out["bindings"] += 1
+            _migrate_scope_bindings(c, old_scope, new_scope, out)
         c.commit()
         if out["bindings"] or out["conflicts"]:
             service._bump()
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] migrate repo authz failed {old_rk}->{new_rk}: {exc}")
+        raise
+    return out
+
+
+def _migrate_scope_bindings(c, old_scope: str, new_scope: str, out: dict) -> None:
+    c.execute(
+        "UPDATE grape_t_auth_binding SET scope_ref=?"
+        " WHERE scope_ref=? AND status!='active'",
+        (new_scope, old_scope),
+    )
+    active = c.execute(
+        "SELECT id, subject_id, bundle_id FROM grape_t_auth_binding"
+        " WHERE scope_ref=? AND status='active'",
+        (old_scope,),
+    ).fetchall()
+    ts = time.time()
+    for row in active or []:
+        d = dict(row) if hasattr(row, "keys") else {
+            "id": row[0], "subject_id": row[1], "bundle_id": row[2]}
+        existing = c.execute(
+            "SELECT id FROM grape_t_auth_binding WHERE subject_id=?"
+            " AND bundle_id=? AND scope_ref=? AND status='active'",
+            (d["subject_id"], d["bundle_id"], new_scope),
+        ).fetchone()
+        if existing:
+            c.execute(
+                "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?,"
+                " valid_until=?, active_flag=NULL WHERE id=?",
+                (ts, ts, d["id"]),
+            )
+            out["conflicts"] += 1
+        else:
+            c.execute(
+                "UPDATE grape_t_auth_binding SET scope_ref=? WHERE id=?",
+                (new_scope, d["id"]),
+            )
+            out["bindings"] += 1
+
+
+def migrate_scope_authz(old_scope: str, new_scope: str) -> dict:
+    """组织归属变化后迁移旧作用域的 authz 绑定（仓库键不变）。"""
+    old_s = str(old_scope or "").strip()
+    new_s = str(new_scope or "").strip()
+    out = {"bindings": 0, "conflicts": 0}
+    if not old_s or not new_s or old_s == new_s:
+        return out
+    try:
+        c = db.conn()
+        _migrate_scope_bindings(c, old_s, new_s, out)
+        c.commit()
+        if out["bindings"] or out["conflicts"]:
+            service._bump()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] migrate scope authz failed {old_s}->{new_s}: {exc}")
         raise
     return out
 

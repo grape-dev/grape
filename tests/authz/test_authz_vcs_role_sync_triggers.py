@@ -718,3 +718,143 @@ def test_status_binding_scan_failure_fails_closed(env, monkeypatch):
     assert status["ok"] is False
     assert "candidate_scan_failed" in status["alerts"]
     assert sync.enforce_gate(status)["ok"] is False
+
+def test_batch_repo_key_resolution_queries_once_per_scope_family(env):
+    _, sync, monkeypatch = env
+    calls = []
+
+    def fake_mgmt(sql, params=()):
+        calls.append((sql, params))
+        if "JOIN organization" in sql:
+            return [("github:acme/personal", "personal", "org-p")]
+        return [("gitcode:acme/R", "R", "org-t")]
+
+    monkeypatch.setattr(sync, "_mgmt_rows", fake_mgmt)
+    scopes = ["org:org-t/repo:R", "org:org-t/repo:R",
+              "org:org-p/repo:personal", "bad-scope"]
+    out = sync._repo_keys_for_scopes(scopes)
+    assert out == {"org:org-t/repo:R": "gitcode:acme/R",
+                   "org:org-p/repo:personal": "github:acme/personal"}
+    assert len(calls) == 2
+
+
+def test_org_bind_migrates_old_scope_authz_before_sync(env):
+    from src.domains.mgmt.routes import org_repos
+
+    service, sync, monkeypatch = env
+    old_scope = "org:acme/repo:R"
+    new_scope = "org:org-1/repo:R"
+    service.upsert_subject("grape:u1", "human")
+    service.grant("grape:u1", "repo-developer", old_scope,
+                  granted_by="vcs-role-sync")
+    sync.save_snapshot("u1", "gitcode:acme/R", {"state": "ok", "vcs_role": "developer"})
+
+    order = []
+    original_migrate = sync.migrate_scope_authz
+
+    def record_migrate(old, new):
+        order.append(("migrate", old, new))
+        return original_migrate(old, new)
+
+    monkeypatch.setattr(sync, "migrate_scope_authz", record_migrate)
+    monkeypatch.setattr(sync, "enqueue_repo_users",
+                        lambda rk, *, trigger="", extra_users=(): order.append(
+                            ("enqueue", rk, trigger, list(extra_users or []))))
+    monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "get_managed_repo_binding", lambda rk: {
+        "repo_key": rk, "org_id": "", "is_org_repo": 0,
+        "repo_owner": "acme", "repo_name": "R", "full_name": "acme/R"})
+    monkeypatch.setattr(org_repos, "is_org_personal", lambda oid: False)
+    monkeypatch.setattr(org_repos, "org_exists", lambda oid: False)
+    monkeypatch.setattr(org_repos, "_resolve_analysis_branch", lambda rk, req="": "main")
+    monkeypatch.setattr(org_repos, "bind_managed_repo_to_org",
+                        lambda *a, **k: "ok" or (service._bump()))
+    monkeypatch.setattr(org_repos, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "_schedule_context_sync", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "_schedule_repo_map_analysis", lambda *a, **k: None)
+
+    org_repos._bind_one({"id": "org-1"}, "org-1", {"id": 7}, "gitcode:acme/R")
+    assert order[0] == ("migrate", old_scope, new_scope)
+    assert order[1] == ("enqueue", "gitcode:acme/R", "org-bind", [7])
+    assert _sync_codes(service, "u1", old_scope) == {}
+    assert _sync_codes(service, "u1", new_scope) == {
+        "repo-developer": "vcs-role-sync"}
+
+
+def test_org_transfer_migrates_old_scope_authz_before_sync(env):
+    from src.domains.mgmt.routes import org_repos
+
+    service, sync, monkeypatch = env
+    old_scope = "org:org-1/repo:R"
+    new_scope = "org:org-2/repo:R"
+    monkeypatch.setattr(sync, "repo_scope_for", lambda rk: old_scope)
+    service.upsert_subject("grape:u1", "human")
+    service.grant("grape:u1", "repo-admin", old_scope, granted_by="vcs-role-sync")
+    sync.save_snapshot("u1", "gitcode:acme/R", {"state": "ok", "vcs_role": "admin"})
+
+    order = []
+    original_migrate = sync.migrate_scope_authz
+
+    def record_migrate(old, new):
+        order.append(("migrate", old, new))
+        return original_migrate(old, new)
+
+    monkeypatch.setattr(sync, "migrate_scope_authz", record_migrate)
+    monkeypatch.setattr(sync, "enqueue_repo_users",
+                        lambda rk, *, trigger="", extra_users=(): order.append(
+                            ("enqueue", rk, trigger, list(extra_users or []))))
+    monkeypatch.setattr(org_repos, "_require_team_org",
+                        lambda oid: {"id": oid, "max_repos": 10})
+    monkeypatch.setattr(org_repos, "_require_admin", lambda *a, **k: "owner")
+    monkeypatch.setattr(org_repos, "_normalize_repo_key",
+                        lambda body: "gitcode:acme/R")
+    monkeypatch.setattr(org_repos, "_binding_or_404", lambda rk, oid: {
+        "repo_key": rk, "org_id": oid, "is_org_repo": 0,
+        "repo_owner": "acme", "repo_name": "R", "full_name": "acme/R"})
+    monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "transfer_managed_repo_to_org",
+                        lambda *a, **k: "transferred")
+    monkeypatch.setattr(org_repos, "get_managed_repo_binding", lambda rk: {
+        "repo_key": rk, "org_id": "org-2", "is_org_repo": 0,
+        "repo_owner": "acme", "repo_name": "R", "full_name": "acme/R"})
+    monkeypatch.setattr(org_repos, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "_schedule_context_sync", lambda *a, **k: None)
+    import src.domains.mgmt.org_analysis as org_analysis
+    monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
+                        lambda *a, **k: None)
+
+    org_repos.transfer_repo(
+        "org-1", "gitcode:acme/R",
+        org_repos.TransferRepoBody(target_org_id="org-2"), {"id": 7})
+    assert order[0] == ("migrate", old_scope, new_scope)
+    assert order[1] == ("enqueue", "gitcode:acme/R", "org-transfer", [7])
+    assert _sync_codes(service, "u1", old_scope) == {}
+    assert _sync_codes(service, "u1", new_scope) == {
+        "repo-admin": "vcs-role-sync"}
+
+
+def test_manual_refresh_resolves_repo_key_by_query_provider(env):
+    _, sync, monkeypatch = env
+    from src.domains.mgmt.routes import repos as repos_route
+
+    resolved = []
+    refreshed = []
+    monkeypatch.setattr(
+        repos_route, "resolve_managed_repo_key",
+        lambda owner, repo, provider="": resolved.append((owner, repo, provider))
+        or "github:acme/R")
+    monkeypatch.setattr(repos_route, "_require_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(repos_route, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "refresh_user_role",
+                        lambda uid, rk, *, trigger="manual": refreshed.append(
+                            (uid, rk, trigger)) or {
+                            "state": "ok", "vcs_role": "developer",
+                            "target": "repo-developer", "action": "synced",
+                            "granted": True, "revoked": [], "manual_override": False})
+
+    res = repos_route.refresh_repo_vcs_role(
+        "acme", "R", None, "github", {"id": "u1", "auth_type": "jwt"})
+    assert resolved == [("acme", "R", "github")]
+    assert refreshed == [("u1", "github:acme/R", "manual")]
+    assert res["provider"] == "github"
+    assert res["repo_key"] == "github:acme/R"

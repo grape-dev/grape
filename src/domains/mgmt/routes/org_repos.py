@@ -114,6 +114,23 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     ).start()
 
 
+def _current_repo_scope(repo_key: str) -> str:
+    try:
+        from src.domains.authz.vcs_role_sync import repo_scope_for
+        return repo_scope_for(repo_key)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"org repo resolve scope failed repo={repo_key}: {exc}")
+        return ""
+
+
+def _org_repo_scope(org_id: str, repo_key: str) -> str:
+    try:
+        _provider, _owner, repo_name = parse_repo_key(repo_key)
+    except Exception:  # noqa: BLE001
+        repo_name = ""
+    return f"org:{org_id}/repo:{repo_name}" if org_id and repo_name else ""
+
+
 def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
                       new_branch: str, source: str) -> None:
     """分析分支写入审计：谁在何时把哪个仓库的分析分支改成了什么。"""
@@ -533,6 +550,7 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
     resolved_branch = (pre_resolved_branch if pre_resolved_branch is not None
                        else _resolve_analysis_branch(repo_key, branch))
+    old_scope = _current_repo_scope(repo_key)
     bind_result = bind_managed_repo_to_org(
         repo_key,
         org_id,
@@ -572,7 +590,12 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
     try:
-        from src.domains.authz.vcs_role_sync import enqueue_repo_users
+        from src.domains.authz.vcs_role_sync import (
+            enqueue_repo_users, migrate_scope_authz,
+        )
+        new_scope = _org_repo_scope(org_id, repo_key)
+        if old_scope and new_scope and old_scope != new_scope:
+            migrate_scope_authz(old_scope, new_scope)
         enqueue_repo_users(repo_key, trigger="org-bind", extra_users=[user["id"]])
     except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断关联业务
         log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
@@ -765,6 +788,7 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
     if bool(row.get("is_org_repo")):
         raise _error(409, "ORG_REPO_PROTECTED", "The organization repository cannot be transferred")
     _require_repo_maintainer(user, source_key)
+    old_scope = _current_repo_scope(source_key)
     transfer_result = transfer_managed_repo_to_org(
         source_key,
         org_id,
@@ -791,7 +815,12 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
         },
     )
     try:
-        from src.domains.authz.vcs_role_sync import enqueue_repo_users
+        from src.domains.authz.vcs_role_sync import (
+            enqueue_repo_users, migrate_scope_authz,
+        )
+        new_scope = _org_repo_scope(target_org_id, source_key)
+        if old_scope and new_scope and old_scope != new_scope:
+            migrate_scope_authz(old_scope, new_scope)
         enqueue_repo_users(source_key, trigger="org-transfer", extra_users=[user["id"]])
     except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断迁移业务
         log.warning(f"org repo transfer vcs role sync failed repo={source_key}: {exc}")

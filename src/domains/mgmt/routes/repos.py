@@ -4116,8 +4116,13 @@ def refresh_repo_vcs_role(owner: str, repo: str,
     from src.kernel.repo_key import to_repo_key
     from src.domains.authz.vcs_role_sync import refresh_user_role
 
-    repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    prov = str(provider or "").lower() or (repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode")
+    query_provider = str(provider or "").strip().lower()
+    if query_provider:
+        repo_key = resolve_managed_repo_key(
+            owner, repo, provider=query_provider) or to_repo_key(f"{owner}/{repo}")
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
+    prov = repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode"
     is_admin = str(user.get("token_type") or "") == "admin" or bool(user.get("is_platform_admin"))
     if not is_admin:
         _require_repo_access(user, repo_key)
