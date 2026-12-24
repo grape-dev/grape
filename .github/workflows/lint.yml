@@ -1251,6 +1251,10 @@ jobs:
                             tests/runtime/test_issue_6032_gitlab_pull_files_hook.py \
                             tests/mgmt/test_issue_6022_pull_stats_contract.py
 
+      - name: "Queue backlog alert total semantics regression (issue #5428)"
+        run: |
+          python -m pytest -q tests/deploy/test_issue_5428_alerts_backlog.py
+
 
       - name: "Devbox machine-pool / egress probe stack regression (feat/devbox-e2e-fixes)"
         # 本线 21 个新套件此前 ci=0（lint.yml 是显式清单制、无通配收集）——合入后

@@ -10,7 +10,7 @@ groups:
     rules:
       # 任务卡住：running 超 30 分钟
       - alert: GrapeTaskStuck
-        expr: grape_task_stuck > 0
+        expr: max by (source)(grape_task_stuck) > 0
         for: 5m
         labels:
           severity: warning
@@ -209,13 +209,13 @@ groups:
 
       # 队列积压
       - alert: GrapeTaskQueueBacklog
-        expr: grape_task_queued > 10
+        expr: sum(max by (source)(grape_task_queued)) > 10
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "Task queue backlog"
-          description: "{{ $value }} tasks queued for more than 10 minutes."
+          description: "{{ $value }} tasks queued in total across all agent types (sources) for more than 10 minutes."
 
       # Issue #4449：云沙箱建箱失败 5 分钟内同 reason+provider ≥2 次（与应用内
       # seed 规则 sandbox_setup_failed 同阈值/同窗口）。容量类失败会被退避重试吸收，

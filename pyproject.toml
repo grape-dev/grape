@@ -121,6 +121,7 @@ dev = [
     # 基线（configs/f811_baseline.json = 66）与 ruff 版本绑定；升级 ruff 必须
     # 同时跑 `python3 scripts/check_f811.py --update-baseline` 收紧/校准基线。
     "ruff>=0.6,<0.18",
+    "promql-parser>=0.6",
 ]
 # All optional features (equivalent to old requirements.txt)
 all = [
