@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '7df226cfe956f788'
+LOCALE_FINGERPRINT = 'c53384e5f6c62dcb'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -56,10 +56,10 @@ LOCALE_FINGERPRINT = '7df226cfe956f788'
 # 2026-12-23 轮1219-2 第3次吸收：dev 10ae4865ce（Loop 卡片/表格视图）合入后与
 # 本轮 1219-2 词条并集成一棵树（双侧独立抬档，并集再抬一档），重算指纹。
 CACHE_VER = {
-    'index.html': ('269', '53'),
-    'admin.html': ('20261223-3', '20261114-23'),
-    'register.html': ('222', '45'),
-    'forgot.html': ('222', '45'),
+    'index.html': ('270', '53'),
+    'admin.html': ('20261224-1', '20261114-23'),
+    'register.html': ('223', '45'),
+    'forgot.html': ('223', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

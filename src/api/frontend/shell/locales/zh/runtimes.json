@@ -302,6 +302,10 @@
     "single_desc": "{{label}} 角色"
   },
   "refresh": "刷新",
+  "sunset_banner": {
+    "title": "AI Devspace 功能下线通知",
+    "text": "因业务调整，AI Devspace 云开发环境将于 2026 年 12 月 30 日下线。届时「AI Devspace」入口将隐藏，已创建的环境将被删除，调用相关接口将报错。如需保留环境中的持久化数据，请务必在下线前下载保存，下线后数据将无法恢复。"
+  },
   "devspace": {
     "title": "AI Devspace 云开发环境",
     "create": "+ 创建",

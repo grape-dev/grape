@@ -302,6 +302,10 @@
     "single_desc": "{{label}} role"
   },
   "refresh": "Refresh",
+  "sunset_banner": {
+    "title": "AI Devspace Feature Sunset Notice",
+    "text": "Due to business adjustments, the AI Devspace cloud development environment will be taken offline on December 30, 2026. The AI Devspace entry will be hidden, existing environments will be deleted, and related API calls will return errors. If you need to keep persistent data from your environments, download and save it before the sunset. Data cannot be recovered after that."
+  },
   "devspace": {
     "title": "AI Devspace Cloud Dev Environment",
     "create": "+ Create",
