@@ -27,6 +27,8 @@ LOG_PREFIX="/tmp/grape"
 
 # 加载 .env（uvicorn 直启不读 .env；数据库/追踪等共享配置需四进程一致）。
 # Issue #7912：worker 子进程不继承 JWT_SECRET，worker 侧验签密钥来自 configs/security.json 池。
+# 非生产且未配置 jwt 池时 worker 侧无 kid token 验签会落到进程内随机密钥（401），
+# 该脚本仅适用于已配置 jwt 池或单进程模式。
 if [ -f "$REPO_ROOT/.env" ]; then
     set -a
     # shellcheck disable=SC1091

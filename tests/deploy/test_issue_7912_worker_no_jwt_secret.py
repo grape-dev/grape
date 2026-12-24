@@ -175,6 +175,65 @@ def test_install_worker_generated_launcher_clears_jwt_secret(tmp_path):
     assert "MARKER=sourced" in run.stdout, "ENV_FILE 未被加载，unset 断言失去意义"
 
 
+DOCKER_ENTRYPOINT = Path(ROOT) / "docker" / "entrypoint.sh"
+
+
+def _docker_entrypoint(tmp_path, **overrides):
+    app = tmp_path / "app"
+    for sub in ("data", "configs"):
+        (app / sub).mkdir(parents=True, exist_ok=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    stub = bin_dir / "uvicorn"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ -n "${JWT_SECRET:-}" ]; then echo LEAK; else echo CLEAN; fi\n',
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        DOCKER_ENTRYPOINT.read_text(encoding="utf-8").replace("/app", str(app)),
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(tmp_path / "home"),
+        "DEVOPS_DB_BACKEND": "sqlite",
+        "GRAPE_PROCESS_ROLE": "worker",
+    }
+    env.update({k: str(v) for k, v in overrides.items()})
+    return script, env
+
+
+def test_docker_entrypoint_worker_exec_env_has_no_jwt_secret(tmp_path):
+    script, env = _docker_entrypoint(tmp_path, JWT_SECRET="from-env-file")
+    proc = subprocess.run(["bash", str(script)], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert "CLEAN" in proc.stdout, "worker 进程环境仍携带 JWT_SECRET"
+
+    script, env = _docker_entrypoint(tmp_path)
+    proc = subprocess.run(["bash", str(script)], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert "CLEAN" in proc.stdout
+
+
+def test_docker_entrypoint_non_worker_still_requires_jwt_secret(tmp_path):
+    script, env = _docker_entrypoint(tmp_path, GRAPE_PROCESS_ROLE="mgmt")
+    proc = subprocess.run(["bash", str(script)], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 3, proc.stderr
+
+    script, env = _docker_entrypoint(
+        tmp_path, GRAPE_PROCESS_ROLE="mgmt", JWT_SECRET="from-env-file")
+    proc = subprocess.run(["bash", str(script)], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert "LEAK" in proc.stdout
+
+
 def test_restart_four_process_worker_env_has_no_jwt_secret(tmp_path):
     fn = _extract_function(_read("scripts/restart-four-process.sh"), "start_one")
     stub_py = tmp_path / "python"
