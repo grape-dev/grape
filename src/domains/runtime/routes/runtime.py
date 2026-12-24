@@ -1234,6 +1234,14 @@ def _resolve_probe_fresh_window() -> int:
 
 
 
+def _positive_int(value) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
 def _parse_ri_platform(ri_raw) -> str:
     """[沙箱迁移] 从 runtime_info JSON 提取 platform（委托 runtime.public 单点实现）。"""
     from src.domains.runtime.public import runtime_info_platform
@@ -1512,6 +1520,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
             _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            # 存量行是否已由 provider 托管；UPDATE 分支在回写前读取，INSERT 分支即 False。
+            _prior_cloud = False
             if row:
                 rid = row[0]
                 _row_desired_json = row[5] or "[]"
@@ -1523,6 +1533,19 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 # [2026-11-15 空壳修复] 云元数据三值定义已提升至 if row 分支外（本函数
                 # 上方），INSERT 分支同用——原只在 UPDATE try 内定义，新引擎行首插
                 # 落列默认 local/'{}'/''，M1 E2E 引擎 30 空壳根因。
+                # Issue #4515：下方会按本次奏报回写 provider/runtime_type，先把存量语义
+                # 读出来——已落 provider 或 runtime_type=cloud 的行由 provider 容量托管，
+                # 本机推导值不得改写。读失败按「可能是云引擎」处理：宁可本轮不写，
+                # 也不把云容量压成本机上限。
+                _prior_cloud = True
+                try:
+                    _pr = c.execute(
+                        "SELECT COALESCE(provider,''), COALESCE(runtime_type,'') "
+                        "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+                    _prior_cloud = bool((_pr[0] or "").strip()) or \
+                        str((_pr[1] or "")).strip().lower() == "cloud"
+                except Exception as _pre:
+                    log.warning(f"register: read stored runtime type failed for {name}: {_pre}")
                 try:
                     # [沙箱迁移 e1ab9a6bc] 注册回写 runtime_type/runtime_info/provider——
                     # 云引擎（cloud_worker）的平台/模板元数据；本地引擎保持 local/{} 零变化
@@ -1639,7 +1662,28 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _apply_mc(c, rid, _ri_type, _ri_val)
             except Exception as _mc_e:
                 log.warning(f"register: derive max_concurrent failed for {name}: {_mc_e}")
-            # 注册上报的后端能力落库（available 清熔断；unavailable
+            # Issue #4515：worker 上报的并发上限落库。云引擎并发由 provider 容量派生
+            # （apply_cloud_max_concurrent），本机内存推导不得覆盖；人工设置
+            # （source=manual）同样不被后续注册覆盖。
+            _reported_mc = _positive_int(rt.get("max_concurrent"))
+            if _reported_mc:
+                if _ri_type != "cloud" and not _prior_cloud:
+                    try:
+                        _src_row = c.execute(
+                            "SELECT COALESCE(max_concurrent_source,'') FROM agent_runtimes WHERE id=?",
+                            (rid,)).fetchone()
+                        _src = str((_src_row or [""])[0] or "").strip().lower()
+                    except Exception as _srce:
+                        # 读不出来不猜「非 manual」：宁可本轮不写，也不覆盖人工设置。
+                        log.warning(f"register: read max_concurrent_source failed for {name}: {_srce}")
+                        _src = None
+                    if _src is not None and _src != "manual":
+                        try:
+                            c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
+                                      (_reported_mc, rid))
+                        except Exception as _mcw:
+                            log.warning(f"register: persist reported max_concurrent failed for {name}: {_mcw}")
+            # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
             # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 healthy 语义）。
             try:
                 _cap = rt.get("backend_capability")

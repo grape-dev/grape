@@ -65,8 +65,10 @@ def _elapsed_ms_since(started_at) -> int | None:
 
 
 # 有界并发池（替代无界 threading.Thread，见 engine-selection-design.md §9.3）
+from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
+
 _DIRECT_POOL = ThreadPoolExecutor(
-    max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
+    max_workers=_resolve_max_concurrent(),
     thread_name_prefix="ag-direct",
 )
 

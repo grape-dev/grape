@@ -2708,6 +2708,7 @@ def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
     from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
     out = []
     # Worker 的引擎发现由自身配置驱动，不接服务端 disable_recognize_local_engine
     # （Issue #6736）。
@@ -2785,11 +2786,15 @@ def _discover_local_runtimes() -> list[dict]:
             _logging_mod.getLogger("engine.agent").debug(
                 "model detect failed for %s: %s", r["name"], _e)
             _model = ""
+        # max_concurrent 是 worker 全局认领预算，不是单引擎容量：同 worker 的每个本机
+        # 引擎行都带同一个值，实际并发由 worker 的认领闸门按全局预算截断（引擎行上的
+        # 值只用于服务端挑选未满引擎，多引擎时是容量上界而非可叠加的份额）。
+        _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
                     "llm_provider": _llm_state, "model_alignment": _model_alignment,
-                    "model": _model})
+                    "model": _model, "max_concurrent": _engine_mc})
     return out
 
 
@@ -7343,6 +7348,11 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             _upgrade_env["SSL_CERT_FILE"] = _ca
         elif _insecure:
             _upgrade_env["CURL_CA_BUNDLE"] = ""
+        # Issue #4515：安装器按宿主机内存推导 runtime.env 的并发上限。运行中的 worker
+        # 已把旧值（旧安装器写死的 20）读进 os.environ，原样传下去会被安装器当成显式
+        # 覆盖、存量节点升级后仍是 20——推导只认安装器读到的旧文件语义，这里摘掉本进程
+        # 继承的那一份。
+        _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")
@@ -7542,7 +7552,8 @@ def main():
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
     poll = _env_float("RUNTIME_POLL_INTERVAL", 3)
     heartbeat = _env_float("RUNTIME_HEARTBEAT_INTERVAL", 15)
-    max_concurrent = _env_int("RUNTIME_MAX_CONCURRENT_TASKS", 20)
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_mc
+    max_concurrent = _resolve_mc()
 
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)

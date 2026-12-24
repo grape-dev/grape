@@ -755,11 +755,75 @@ if (Test-Path $EnvFile) {
     }
 }
 
+# >>> mc-derive-ps1:begin（tests/deploy/check_issue_4515_ps1_derive.ps1 抽取本段执行，勿改标记）
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
+# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
+# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
+# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
+$LegacyMaxConcurrentDefault = 20
+$MaxConcurrentCap = 20
+function Resolve-WorkerMaxConcurrent {
+    # 输出「并发值 + 来源（explicit|derived）」，判据与 install-worker.sh 的
+    # _derive_max_concurrent 同口径。TotalMemoryBytes 为 0 = 读不到宿主内存，回退上限。
+    param(
+        [string]$EnvValue = $null,
+        [string]$OldValue = $null,
+        [string]$OldSource = $null,
+        [long]$TotalMemoryBytes = 0
+    )
+    $max = $null
+    $envNum = 0L
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+        $max = $envNum
+    } else {
+        $oldNum = 0L
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+                -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
+            $max = $oldNum
+        }
+    }
+    if ($null -ne $max) {
+        return [pscustomobject]@{ Value = $max; Source = 'explicit' }
+    }
+    if ($TotalMemoryBytes -gt 0) {
+        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        if ($max -lt 1) { $max = 1 }
+        if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+    } else {
+        $max = $MaxConcurrentCap
+    }
+    return [pscustomobject]@{ Value = $max; Source = 'derived' }
+}
+# <<< mc-derive-ps1:end
+
+$OldMaxValue = $null
+$OldMaxSource = $null
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -ErrorAction SilentlyContinue)) {
+        if (-not $OldMaxValue -and $line -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$') { $OldMaxValue = $Matches[1] }
+        if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
+    }
+}
+$TotalMemoryBytes = 0
+try {
+    $TotalMemoryBytes = [long](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+} catch {
+    $TotalMemoryBytes = 0
+}
+$mc = Resolve-WorkerMaxConcurrent -EnvValue $env:RUNTIME_MAX_CONCURRENT_TASKS -OldValue $OldMaxValue `
+    -OldSource $OldMaxSource -TotalMemoryBytes $TotalMemoryBytes
+$MaxConcurrent = $mc.Value
+$MaxConcurrentSource = $mc.Source
+if ($MaxConcurrentSource -eq 'derived' -and $OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+    Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+}
+
 $envContent = @"
 RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
+RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).
