@@ -323,12 +323,6 @@
                 <span v-if="i < detailSkills.length - 1" class="sm__farrow">→</span>
               </template>
             </div>
-            <div v-if="flowCardSections.length" class="sm__intro-block">
-              <div v-for="slot in flowCardSections" :key="'fc-' + slot.key" class="sm__intro-sec">
-                <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
-                <div class="sm__intro-text">{{ slot.text }}</div>
-              </div>
-            </div>
           </div>
 
           <!-- 用户评论 -->
@@ -1381,16 +1375,6 @@ const variableText = computed(function () {
   })
   return tt('scene_vars_title') + '：' + items.join('；')
 })
-const nodeDutyText = computed(function () {
-  var rows = detailSkills.value
-  if (!rows.length) return ''
-  return rows
-    .map(function (sk, i) {
-      var label = agentMeta(sk).label || skillName(sk) || tt('scene_node_fallback')
-      return i + 1 + '. ' + label + '：' + (sk.role_desc || tt('intro_empty'))
-    })
-    .join('\n')
-})
 // 配置要求（预设自定义字段）：华为云 AK/SK 这类需要用户预先准备的凭据/环境
 const configRequirements = computed(function () {
   return (sceneVariables.value || []).map(function (v) {
@@ -1417,11 +1401,7 @@ const introCardSections = computed(function () {
     return String(x.text || '').trim()
   })
 })
-// 执行流程卡（在下）：节点职责
-const flowCardSections = computed(function () {
-  var t = String(nodeDutyText.value || '').trim()
-  return t ? [{ key: 'nodes', title: tt('slot_nodes'), text: t }] : []
-})
+
 
 const commentDraft = ref('')
 const commentBusy = ref(false)
