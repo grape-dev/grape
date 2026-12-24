@@ -16155,3 +16155,10 @@ register_migration(
     fn=_fn_pr_read_ledger,
     post_check=_post_pr_read_ledger,
 )
+
+
+# ===== Issue #7799：PR 订阅卡片物化汇总（202612240004）=====
+# 读路径只查每 PR 一行的汇总（最新事件/计数/最近历史/失败诊断事实），不再
+# 每次缓存未命中整仓扫事件与 payload；写路径经 dirty 队列增量重建单 PR。
+from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY  # noqa: E402
+register_migration(**_M_PR_SUB_SUMMARY)
