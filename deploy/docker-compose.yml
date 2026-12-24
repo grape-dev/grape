@@ -28,7 +28,8 @@
 #       key_rotation                           自动轮换策略（默认全关；mode 必填；mgmt 内置调度）
 #     池格式 kid:secret（逗号分隔）；每个 secret ≥32 字符，不得等于 JWT_SECRET 或 jwt.secret_keys 任一
 #     secret；secret_keys 非空时 kid_current 必须在池内（只有 kid_current 无池也非法）；池内 <32 的 kid
-#     验签直接拒绝（即使 kid_current 命中）；无 kid 旧 token 保留 env 回退（生产下不能据此签发）。
+#     验签直接拒绝（即使 kid_current 命中）；生产判据下已配置池（含池处于错误态）无 kid 旧 token
+#     默认拒绝，仅显式开启 JWT_ALLOW_LEGACY_NOKID 时回退强 env JWT_SECRET。
 #     credential_keys：kid 先去空白且仅允许 [A-Za-z0-9_.-]、密钥须 32 字节 base64；独立 kid 不得复用
 #     JWT_SECRET/jwt.secret_keys 原文/base64/sha256/HKDF，也不得等于 dev 公钥 b"0"*32（运行时与 011 同样
 #     拒绝；空/非法 kid、坏 base64/长度 → 启动门禁报错、运行时签发整环拒绝，读侧/audit 保留有效项）。
@@ -40,10 +41,9 @@
 #     GRAPE_LLM_TOKEN_SECRET（均为可选兼容回退：单密钥无 kid 轮换；首次上线直接用池时可省略；仅已上过
 #     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_* 等
 #     写在这里；environment 列表中的同名变量会覆盖 env_file。
-#   - JWT_SECRET 由下面 environment 的 ${JWT_SECRET:?JWT_SECRET required} 插值提供：手工执行
-#     `docker compose -f deploy/docker-compose.yml` 时必须 export 到运行 compose 的 shell（或写入
-#     deploy/.env），只写在仓库根 .env 不满足该插值；`quickstart.py --docker` 会用 `--env-file .env`
-#     读取仓库根 .env，无需手工 export。
+#   - 四个容器均不再由 environment 注入 JWT_SECRET（生产只认 security.json jwt 池）；开发/单机
+#     quickstart 由仓库根 .env 的 JWT_SECRET 兼容回退，经 env_file 注入，生产部署不要把 JWT_SECRET
+#     写进仓库根 .env。
 #   - 启动门禁只在 mgmt（grape-server）：**用户 jwt 池非法在任何环境都拒绝启动**（输出「JWT 密钥池配置
 #     错误：...」）；**生产判据（env=production 或 DB/主机 prod 标记）命中且无池 → 禁止签发/生产门禁要求
 #     池（强 JWT_SECRET 也不放行）；池内 <32 的 kid 验签直接拒绝**。生产判据下还校验管理端签名密钥
@@ -89,7 +89,6 @@ services:
     container_name: grape-server
     environment:
       - TZ=Asia/Shanghai
-      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=server
       - GRAPE_MODE=${GRAPE_MODE:-single}
@@ -131,7 +130,6 @@ services:
     container_name: grape-event-server
     environment:
       - TZ=Asia/Shanghai
-      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=event
       - GRAPE_MODE=${GRAPE_MODE:-single}
@@ -166,7 +164,6 @@ services:
     container_name: grape-worker-server
     environment:
       - TZ=Asia/Shanghai
-      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=worker
       - GRAPE_MODE=${GRAPE_MODE:-single}
@@ -207,7 +204,6 @@ services:
     container_name: grape-insight-server
     environment:
       - TZ=Asia/Shanghai
-      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=insight
       - GRAPE_MODE=${GRAPE_MODE:-single}

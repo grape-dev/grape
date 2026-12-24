@@ -1,22 +1,23 @@
-# Issue #7912 — worker 进程环境移除 JWT_SECRET 且无 kid 用户 token 不再无条件回退
+# Issue #7912 — 四进程进程环境移除 JWT_SECRET 且无 kid 用户 token 不再无条件回退
 
 ## 目标
-关闭 worker 进程环境残留 `JWT_SECRET` 与无 `kid` 用户 token 无条件回退 `JWT_SECRET` 验签两条链路，消除自签无 `kid` 普通用户 JWT 冒充风险。
+关闭四个进程环境（mgmt / event / worker / insight）残留 `JWT_SECRET` 与无 `kid` 用户 token 无条件回退 `JWT_SECRET` 验签两条链路，消除自签无 `kid` 普通用户 JWT 冒充风险。
 
 ## 范围
 ### In Scope
-- `deploy/systemd/grape-worker-server.service` 增加 `UnsetEnvironment=JWT_SECRET`。
-- `scripts/grape-systemd-run.sh` 在 `role=worker` 分支 `unset JWT_SECRET`。
+- 静态 systemd 单元 `grape-server` / `grape-event-server` / `grape-worker-server` / `grape-insight-server` 均增加 `UnsetEnvironment=JWT_SECRET`。
+- 模板启动路径 `scripts/grape-systemd-run.sh` 在四个角色下均 `unset JWT_SECRET`。
 - `scripts/install-worker.sh` / `scripts/start-worker.sh` / `scripts/start-worker.ps1`：worker 安装与启动路径不保留/不继承 `JWT_SECRET`。
-- `src/kernel/auth_sdk/jwt_utils.py::_get_verify_secret`：生产判据 + 有效 `jwt.secret_keys` 池 + 兼容开关关闭时，对 `kid=""` 返回 `None`；默认关闭的 `JWT_ALLOW_LEGACY_NOKID` 开启时 WARNING 并计数；非生产/无池保持原逻辑。
-- 补充验签分支与部署配置回归测试。
+- `deploy/docker-compose.yml` 四个服务不再通过 `environment` 注入 `JWT_SECRET`（开发/单机仍可由仓库根 `.env` 经 `env_file` 兼容注入）。
+- `src/kernel/auth_sdk/jwt_utils.py::_get_verify_secret`：生产判据 + 已配置 jwt 池（含池处于错误态，如 `kid_current` 拼错、secret 过短）时，对 `kid=""` 返回 `None`；仅显式开启 `JWT_ALLOW_LEGACY_NOKID` 时 WARNING 并计数回退强 `JWT_SECRET`；非生产或未配池保持原逻辑。
+- 补充验签分支（含池热加载好→坏）、部署配置回归测试。
 
 ### Out of Scope
 - 长期架构演进（worker 不持有用户验签长期密钥）。
 - 管理员 `admin_jwt`、`credential_keys`、管理员鉴权、用户登录签发逻辑。
 
 ## 验收标准
-- [x] worker 静态单元、`grape@worker` 启动脚本与 edge worker 安装/启动路径均移除 `JWT_SECRET`。
-- [x] 生产判据 + 有效 jwt 池 + 开关关闭：原 `JWT_SECRET` 自签无 kid 普通用户 token 验签失败（接口 401），带 kid 正常 token 放行。
-- [x] 兼容开关默认关闭，开启时允许回退并输出 WARNING、递增计数。
+- [x] 四进程静态单元、`grape@` 模板启动脚本与 compose 编排均不再向进程环境注入 `JWT_SECRET`；worker 安装/启动路径同样移除。
+- [x] 生产判据 + 已配置 jwt 池（含池错误态）+ 开关关闭：原 `JWT_SECRET` 自签无 kid 普通用户 token 验签失败（接口 401），带 kid 正常 token 放行。
+- [x] 兼容开关默认关闭；开启且进程环境仍显式保留强 `JWT_SECRET` 时允许回退，输出 WARNING 并递增计数（进程环境已剔除 `JWT_SECRET` 时开关不生效，需临时回补 env 方可回滚）。
 - [x] 带 kid/未知 kid/短 secret/过期/损坏 token、管理员 token、登录刷新行为不变；现有测试通过。

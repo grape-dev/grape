@@ -13,6 +13,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=event
 Environment=GRAPE_PORT=38082
 EnvironmentFile=/etc/grape/grape.env
+UnsetEnvironment=JWT_SECRET
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_event_server:app \
     --host 0.0.0.0 --port 38082 --workers 1
 Restart=always

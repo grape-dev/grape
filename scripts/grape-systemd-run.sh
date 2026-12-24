@@ -175,8 +175,8 @@ export PYTHONUNBUFFERED=1
 # 预 bind launcher 若只落在静态单元 grape-worker-server.service 上，走 grape@ 的机器
 # 拿不到「先监听再 lifespan」（OOM SIGKILL 后仍要等 uvicorn bind 才恢复接连接）。
 # 因此 worker 角色在这里切到 scripts/start-worker.py；其它角色保持原 exec 语义。
+unset JWT_SECRET
 if [ "$role" = "worker" ]; then
-    unset JWT_SECRET
     # 端口以角色映射（$port）为唯一事实源：GRAPE_GSB_BASE_URL 按 $port 注册，若 .env /
     # EnvironmentFile 里的旧值（如 #3764 前的 38082）生效，worker 会监听 A 端口却按 B
     # 端口注册 → 网关 502。不一致直接 fail-fast，把来源打出来。
