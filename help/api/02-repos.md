@@ -331,6 +331,18 @@
 
 ---
 
+## POST /api/repos/{owner}/{repo}/vcs-role/refresh — 刷新仓库 VCS 角色权限
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+
+请求体可空；管理面可带 `{"user_id": "<target>"}` 刷新指定用户（需组织管理员或平台管理员）。
+
+| Path | `{owner}` `{repo}` |
+| Query | `provider`（可选，空则按托管记录解析） |
+| 出参 | `{provider, repo_key, target_user_id, vcs_role, vcs_status, state, target, action, granted, revoked, manual_override, trigger}` |
+| 返回 | 200；400 `USER_ID_REQUIRED`；403 `PERMISSION_DENIED` |
+
+---
+
 ## GET /api/repos/{owner}/{repo}/git-credential — 一次性 git 平台凭据（grape 私有，方案③ CLI 内部使用）
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 

@@ -5,7 +5,7 @@ import os
 import re
 import threading
 import time
-from fastapi import APIRouter, HTTPException, Depends, Request, Query
+from fastapi import APIRouter, Body, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
 from src.domains.mgmt.user import db as user_db
@@ -4080,6 +4080,81 @@ def get_repo_vcs_role(owner: str, repo: str,
            "vcs_role_raw": str(res.get("role") or ""), "access_level": int(res.get("access_level") or 0)}
     if role == "none":
         out["reason"] = "ROLE_NONE"
+    return out
+
+
+def _can_refresh_other_user(user: dict, repo_key: str) -> bool:
+    if str(user.get("role") or "") == "admin" or bool(user.get("is_platform_admin")):
+        return True
+    uid = str(user.get("id") or "")
+    if not uid:
+        return False
+    try:
+        from src.domains.mgmt.user.org_db import get_member_role, get_repo_org_id
+        org_id = get_repo_org_id(repo_key)
+        if not org_id:
+            return False
+        return get_member_role(uid, org_id) in ("owner", "admin")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class VcsRoleRefreshBody(BaseModel):
+    user_id: str = ""
+
+
+@router.post("/{owner}/{repo}/vcs-role/refresh", operation_id="repos_vcs_role_refresh",
+             summary="Refresh VCS role binding for a repository",
+             description="Probes the provider with the target user's credential, persists the snapshot and converges the repo-level authz binding. Refreshing the caller is always allowed; refreshing another user requires organization or platform admin.")
+@audited
+def refresh_repo_vcs_role(owner: str, repo: str,
+                          body: VcsRoleRefreshBody | None = Body(default=None),
+                          provider: str = Query("", description="平台；空则按 managed_repos 解析"),
+                          user: dict = Depends(require_org_member)):
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.authz.vcs_role_sync import get_snapshot, refresh_user_role
+
+    repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
+    prov = str(provider or "").lower() or (repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode")
+    _require_repo_access(user, repo_key)
+    caller_id = str(user.get("id") or "").strip()
+    target_id = str((body.user_id if body else "") or caller_id).strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "USER_ID_REQUIRED", "message": "user_id is required"})
+    if target_id != caller_id and not _can_refresh_other_user(user, repo_key):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "权限不足：仅本人或管理员可刷新该用户的仓库权限"})
+    res = refresh_user_role(target_id, repo_key, trigger="manual")
+    snap = get_snapshot(target_id, repo_key) or {}
+    state = str(snap.get("state") or res.get("state") or "")
+    if state == "ok":
+        role = str(snap.get("vcs_role") or "")
+        vcs_status = "known" if role and role != "none" else "none"
+    elif state == "denied":
+        role = "none"
+        vcs_status = "none"
+    else:
+        role = "unknown"
+        vcs_status = "unknown"
+    out = {"provider": prov, "repo_key": repo_key, "target_user_id": target_id,
+           "vcs_role": role, "vcs_status": vcs_status, **res}
+    log_audit(
+        "authz_vcs_role_refresh",
+        user_id=target_id,
+        operator_id=caller_id,
+        detail={
+            "repo_key": repo_key,
+            "provider": prov,
+            "target_user_id": target_id,
+            "trigger": "manual",
+            "state": str(res.get("state") or ""),
+            "action": str(res.get("action") or ""),
+            "granted": bool(res.get("granted")),
+            "revoked": list(res.get("revoked") or []),
+        },
+    )
     return out
 
 
