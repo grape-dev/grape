@@ -51,6 +51,26 @@ def test_platform_logs_stay_off_stdout_without_host_handler():
     assert "standalone-warning-probe" in r.stderr
 
 
+def test_platform_logger_propagates_to_root_when_root_unconfigured():
+    """root 未被宿主配置时平台 logger 保持传播，root 上的捕获 handler 能收到记录。"""
+    r = _run_py(
+        "import logging\n"
+        "class _Capture(logging.Handler):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.messages = []\n"
+        "    def emit(self, record):\n"
+        "        self.messages.append(record.getMessage())\n"
+        "import src.kernel.config as config\n"
+        "capture = _Capture()\n"
+        "logging.getLogger().addHandler(capture)\n"
+        "config.log.warning('propagate-probe')\n"
+        "print('SEEN:' + ','.join(capture.messages))\n"
+    )
+    assert r.returncode == 0, r.stderr
+    assert "SEEN:propagate-probe" in r.stdout
+
+
 def test_log_level_error_silences_warning():
     """`LOG_LEVEL=error` 可降级/静默平台日志（运维面已存在的开关）。"""
     r = _run_py(
