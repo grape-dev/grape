@@ -332,7 +332,7 @@
 ---
 
 ## POST /api/repos/{owner}/{repo}/vcs-role/refresh — 刷新仓库 VCS 角色权限
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**user_or_admin**（`grape_` API Key / JWT / 平台管理员 JWT；`tk_` → 403）
 
 请求体可空；管理面可带 `{"user_id": "<target>"}` 刷新指定用户（需组织管理员或平台管理员）。
 

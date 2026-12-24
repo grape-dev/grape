@@ -19,7 +19,7 @@ from src.domains.mgmt.user.repo_manager import (
     WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR,
     WEBHOOK_REUSE_REUSE,
 )
-from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_org_member
+from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_no_session_token_or_admin, require_org_member
 from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 # 单一来源：TTL 常量与「秒 / expires_at<=now 即过期」语义由 grant 模块定义（Issue #4430 CS4）
@@ -4084,6 +4084,8 @@ def get_repo_vcs_role(owner: str, repo: str,
 
 
 def _can_refresh_other_user(user: dict, repo_key: str) -> bool:
+    if str(user.get("token_type") or "") == "admin":
+        return True
     if str(user.get("role") or "") == "admin" or bool(user.get("is_platform_admin")):
         return True
     uid = str(user.get("id") or "")
@@ -4110,13 +4112,15 @@ class VcsRoleRefreshBody(BaseModel):
 def refresh_repo_vcs_role(owner: str, repo: str,
                           body: VcsRoleRefreshBody | None = Body(default=None),
                           provider: str = Query("", description="平台；空则按 managed_repos 解析"),
-                          user: dict = Depends(require_org_member)):
+                          user: dict = Depends(require_no_session_token_or_admin)):
     from src.kernel.repo_key import to_repo_key
-    from src.domains.authz.vcs_role_sync import get_snapshot, refresh_user_role
+    from src.domains.authz.vcs_role_sync import refresh_user_role
 
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
     prov = str(provider or "").lower() or (repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode")
-    _require_repo_access(user, repo_key)
+    is_admin = str(user.get("token_type") or "") == "admin" or bool(user.get("is_platform_admin"))
+    if not is_admin:
+        _require_repo_access(user, repo_key)
     caller_id = str(user.get("id") or "").strip()
     target_id = str((body.user_id if body else "") or caller_id).strip()
     if not target_id:
@@ -4127,11 +4131,12 @@ def refresh_repo_vcs_role(owner: str, repo: str,
             "code": 403, "error_code": "PERMISSION_DENIED",
             "message": "权限不足：仅本人或管理员可刷新该用户的仓库权限"})
     res = refresh_user_role(target_id, repo_key, trigger="manual")
-    snap = get_snapshot(target_id, repo_key) or {}
-    state = str(snap.get("state") or res.get("state") or "")
+    state = str(res.get("state") or "")
+    role = str(res.get("vcs_role") or "")
     if state == "ok":
-        role = str(snap.get("vcs_role") or "")
-        vcs_status = "known" if role and role != "none" else "none"
+        if not role:
+            role = "unknown"
+        vcs_status = "known" if role != "none" else "none"
     elif state == "denied":
         role = "none"
         vcs_status = "none"

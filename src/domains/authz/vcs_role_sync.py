@@ -209,6 +209,7 @@ def save_snapshot(uid, repo_key: str, snapshot: dict) -> bool:
     try:
         from src.domains.mgmt.user import db as user_db
         rk = _canonical_repo_key(repo_key)
+        uid_s = str(uid)
         state, _target = project_snapshot(snapshot or {})
         role = canonical_role(snapshot or {}) if state == "ok" else state
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -219,6 +220,24 @@ def save_snapshot(uid, repo_key: str, snapshot: dict) -> bool:
                 (role, state, ts, uid, rk),
             )
             user_db._mg_db.commit()
+        conn = db.conn()
+        cur = conn.execute(
+            "SELECT 1 FROM grape_t_auth_vcs_snapshot WHERE user_id=? AND repo_key=?",
+            (uid_s, rk),
+        ).fetchone()
+        if cur:
+            conn.execute(
+                "UPDATE grape_t_auth_vcs_snapshot SET state=?, role=?, captured_at=?"
+                " WHERE user_id=? AND repo_key=?",
+                (state, role, ts, uid_s, rk),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO grape_t_auth_vcs_snapshot"
+                " (user_id, repo_key, state, role, captured_at) VALUES (?,?,?,?,?)",
+                (uid_s, rk, state, role, ts),
+            )
+        conn.commit()
         return True
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] save snapshot failed repo={repo_key}: {exc}")
@@ -227,8 +246,19 @@ def save_snapshot(uid, repo_key: str, snapshot: dict) -> bool:
 
 def get_snapshot(uid, repo_key: str) -> dict | None:
     try:
-        from src.domains.mgmt.user import db as user_db
         rk = _canonical_repo_key(repo_key)
+        row = db.conn().execute(
+            "SELECT state, role, captured_at FROM grape_t_auth_vcs_snapshot"
+            " WHERE user_id=? AND repo_key=?",
+            (str(uid), rk),
+        ).fetchone()
+        if row:
+            d = dict(row) if hasattr(row, "keys") else {
+                "state": row[0], "role": row[1], "captured_at": row[2]}
+            return {"state": str(d.get("state") or ""),
+                    "vcs_role": str(d.get("role") or ""),
+                    "at": str(d.get("captured_at") or "")}
+        from src.domains.mgmt.user import db as user_db
         with user_db.db_lock:
             row = user_db.db.execute(
                 "SELECT vcs_role, vcs_role_state, vcs_role_at FROM user_repos"
@@ -297,12 +327,23 @@ def sync_user_repo(uid, repo_key: str, *, trigger: str = "") -> dict:
     snapshot = probe_snapshot(uid, repo_key)
     save_snapshot(uid, repo_key, snapshot)
     result = apply_snapshot(uid, repo_key, snapshot)
+    state = str(result.get("state") or "")
+    if state == "ok":
+        result["vcs_role"] = canonical_role(snapshot or {})
+    elif state == "denied":
+        result["vcs_role"] = "none"
+    else:
+        result["vcs_role"] = "unknown"
     result["trigger"] = trigger
     log.info(f"[VCS_ROLE_SYNC] uid={uid} repo={repo_key} trigger={trigger or '-'} "
              f"state={result['state']} action={result['action']} target={result['target']}")
     return result
 
 # ── 存量回填（一次性脚本调用；不挂启动） ─────────────────────────────────
+
+class CandidateScanError(RuntimeError):
+    """候选扫描失败：调用方必须 fail-closed（不得当作空候选）。"""
+
 
 def list_backfill_candidates() -> list[dict]:
     """候选 = (user_repos) ∪ (managed_repos.host_user_id) ∪ (已有仓库级绑定主体)。"""
@@ -321,11 +362,14 @@ def list_backfill_candidates() -> list[dict]:
                 for repo_key, host_uid in c.fetchall():
                     if repo_key and host_uid:
                         cands.add((str(host_uid), _canonical_repo_key(str(repo_key))))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"[VCS_ROLE_SYNC] backfill host scan failed: {exc}")
+                raise CandidateScanError(str(exc)) from exc
+    except CandidateScanError:
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] backfill mgmt scan failed: {exc}")
-        return []
+        raise CandidateScanError(str(exc)) from exc
 
     scope_to_repo: dict[str, str] = {}
     pair_scope: dict[tuple[str, str], str] = {}
@@ -354,6 +398,7 @@ def list_backfill_candidates() -> list[dict]:
                 pair_scope[(uid, rk)] = scope
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] backfill binding scan failed: {exc}")
+        raise CandidateScanError(str(exc)) from exc
 
     items = [{"uid": uid, "repo_key": rk, "scope": pair_scope.get((uid, rk), "")}
              for uid, rk in sorted(cands)]
@@ -367,6 +412,8 @@ def _env_float(name: str, default: float) -> float:
     try:
         value = float(raw)
     except ValueError:
+        return default
+    if not math.isfinite(value):
         return default
     return value
 
@@ -942,6 +989,79 @@ def _candidate_cursor(item: dict) -> str:
     return f"{item.get('uid') or ''}\x00{item.get('repo_key') or ''}"
 
 
+def migrate_repo_authz(old_repo_key: str, new_repo_key: str, *,
+                       old_scope: str = "", new_scope: str = "") -> dict:
+    """仓库改名后迁移 VCS 快照与旧 scope 的 authz 绑定（冲突保留新 scope）。"""
+    old_rk = _canonical_repo_key(old_repo_key)
+    new_rk = _canonical_repo_key(new_repo_key)
+    out = {"snapshots": 0, "bindings": 0, "conflicts": 0}
+    if not old_rk or not new_rk or old_rk == new_rk:
+        return out
+    try:
+        c = db.conn()
+        rows = c.execute(
+            "SELECT user_id FROM grape_t_auth_vcs_snapshot WHERE LOWER(repo_key)=LOWER(?)",
+            (old_rk,),
+        ).fetchall()
+        for row in rows or []:
+            uid = str(dict(row).get("user_id") if hasattr(row, "keys") else row[0])
+            if not uid:
+                continue
+            if c.execute(
+                    "SELECT 1 FROM grape_t_auth_vcs_snapshot WHERE user_id=?"
+                    " AND LOWER(repo_key)=LOWER(?)",
+                    (uid, new_rk)).fetchone():
+                c.execute("DELETE FROM grape_t_auth_vcs_snapshot WHERE user_id=?"
+                          " AND LOWER(repo_key)=LOWER(?)",
+                          (uid, old_rk))
+            else:
+                c.execute(
+                    "UPDATE grape_t_auth_vcs_snapshot SET repo_key=?"
+                    " WHERE user_id=? AND LOWER(repo_key)=LOWER(?)",
+                    (new_rk, uid, old_rk))
+            out["snapshots"] += 1
+        if old_scope and new_scope and old_scope != new_scope:
+            c.execute(
+                "UPDATE grape_t_auth_binding SET scope_ref=?"
+                " WHERE scope_ref=? AND status!='active'",
+                (new_scope, old_scope),
+            )
+            active = c.execute(
+                "SELECT id, subject_id, bundle_id FROM grape_t_auth_binding"
+                " WHERE scope_ref=? AND status='active'",
+                (old_scope,),
+            ).fetchall()
+            ts = time.time()
+            for row in active or []:
+                d = dict(row) if hasattr(row, "keys") else {
+                    "id": row[0], "subject_id": row[1], "bundle_id": row[2]}
+                existing = c.execute(
+                    "SELECT id FROM grape_t_auth_binding WHERE subject_id=?"
+                    " AND bundle_id=? AND scope_ref=? AND status='active'",
+                    (d["subject_id"], d["bundle_id"], new_scope),
+                ).fetchone()
+                if existing:
+                    c.execute(
+                        "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?,"
+                        " valid_until=?, active_flag=NULL WHERE id=?",
+                        (ts, ts, d["id"]),
+                    )
+                    out["conflicts"] += 1
+                else:
+                    c.execute(
+                        "UPDATE grape_t_auth_binding SET scope_ref=? WHERE id=?",
+                        (new_scope, d["id"]),
+                    )
+                    out["bindings"] += 1
+        c.commit()
+        if out["bindings"] or out["conflicts"]:
+            service._bump()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] migrate repo authz failed {old_rk}->{new_rk}: {exc}")
+        raise
+    return out
+
+
 def reconcile_vcs_roles(*, dry_run: bool = False, limit: int = 0,
                         batch_size: int | None = None,
                         rate_limit_seconds: float | None = None,
@@ -962,7 +1082,17 @@ def _reconcile_vcs_roles(*, dry_run: bool = False, limit: int = 0,
                         batch_size: int | None = None,
                         rate_limit_seconds: float | None = None,
                         probe=None) -> dict:
-    candidates = list_backfill_candidates()
+    try:
+        candidates = list_backfill_candidates()
+    except CandidateScanError as exc:
+        log.warning(f"[VCS_ROLE_SYNC] reconcile candidate scan failed: {exc}")
+        out = {"dry_run": bool(dry_run), "candidates": 0,
+               "add": 0, "remove": 0, "keep": 0, "unknown": 0,
+               "manual_override": 0, "legacy": 0, "failed": 1, "applied": 0,
+               "error": "candidate_scan_failed", "items": []}
+        if not dry_run:
+            _record_last_run(out)
+        return out
     out = {"dry_run": bool(dry_run), "candidates": len(candidates),
            "add": 0, "remove": 0, "keep": 0, "unknown": 0,
            "manual_override": 0, "legacy": 0, "failed": 0, "applied": 0,
@@ -1080,19 +1210,40 @@ def _sync_thresholds() -> dict:
 
 def _snapshot_state_map() -> dict[tuple[str, str], str]:
     out: dict[tuple[str, str], str] = {}
+    try:
+        for r in db.conn().execute(
+                "SELECT user_id, repo_key, state FROM grape_t_auth_vcs_snapshot").fetchall():
+            if not r:
+                continue
+            d = dict(r) if hasattr(r, "keys") else {
+                "user_id": r[0], "repo_key": r[1], "state": r[2]}
+            uid = str(d.get("user_id") or "").strip()
+            rk = str(d.get("repo_key") or "").strip().lower()
+            state = str(d.get("state") or "").strip().lower()
+            if uid and rk and state:
+                out[(uid, rk)] = state
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] snapshot table scan failed: {exc}")
     for r in _mgmt_rows(
             "SELECT user_id, repo_key, COALESCE(vcs_role_state,'') FROM user_repos"):
         if not r or len(r) < 3:
             continue
         uid = str(r[0] or "").strip()
         rk = str(r[1] or "").strip().lower()
-        if uid and rk:
-            out[(uid, rk)] = str(r[2] or "").strip().lower()
+        state = str(r[2] or "").strip().lower()
+        if uid and rk and state and (uid, rk) not in out:
+            out[(uid, rk)] = state
     return out
 
 
 def sync_status() -> dict:
-    candidates = list_backfill_candidates()
+    scan_failed = False
+    try:
+        candidates = list_backfill_candidates()
+    except CandidateScanError as exc:
+        log.warning(f"[VCS_ROLE_SYNC] status candidate scan failed: {exc}")
+        candidates = []
+        scan_failed = True
     total = len(candidates)
     flags_by_pair: dict[tuple[str, str], dict[str, bool]] = {}
     try:
@@ -1120,6 +1271,7 @@ def sync_status() -> dict:
                 slot["manual"] = True
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] status binding scan failed: {exc}")
+        scan_failed = True
     snapshot_state = _snapshot_state_map()
     synced = 0
     pending = 0
@@ -1143,21 +1295,15 @@ def sync_status() -> dict:
             pending += 1
     eligible = synced + pending
     coverage = (synced / eligible) if eligible else 1.0
-    snapshot_rows = 0
-    unknown_rows = 0
-    for r in _mgmt_rows(
-            "SELECT COALESCE(vcs_role_state,''), COUNT(*) FROM user_repos"
-            " GROUP BY COALESCE(vcs_role_state,'')"):
-        state = str(r[0] or "") if r else ""
-        count = int(r[1] or 0) if r and len(r) > 1 else 0
-        snapshot_rows += count
-        if state == "unknown":
-            unknown_rows += count
+    snapshot_rows = len(snapshot_state)
+    unknown_rows = sum(1 for v in snapshot_state.values() if v == "unknown")
     unknown_ratio = (unknown_rows / snapshot_rows) if snapshot_rows else 0.0
     last_run_at = _meta_get("vcs_role_sync_last_run_at")
     last_result = _meta_get("vcs_role_sync_last_result")
     thresholds = _sync_thresholds()
     alerts: list[str] = []
+    if scan_failed:
+        alerts.append("candidate_scan_failed")
     if last_result == "failed":
         alerts.append("last_reconcile_failed")
     if total > 0:
@@ -1213,12 +1359,21 @@ def start_vcs_role_sync_scheduler(interval: float | None = None):
         run_blocking_cycle, run_periodic_loop, start_periodic_task,
     )
 
-    interval_s = float(interval if interval is not None else
-                       _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INTERVAL_SECONDS", 300.0))
-    if interval_s <= 0:
+    raw_interval = (interval if interval is not None else
+                    _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INTERVAL_SECONDS", 300.0))
+    try:
+        interval_s = float(raw_interval)
+    except (TypeError, ValueError):
         interval_s = 300.0
-    initial = _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", 60.0)
-    if initial < 0:
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        interval_s = 300.0
+    raw_initial = os.environ.get(
+        "GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", "60").strip()
+    try:
+        initial = float(raw_initial) if raw_initial else 60.0
+    except ValueError:
+        initial = 60.0
+    if not math.isfinite(initial) or initial < 0:
         initial = 0.0
 
     async def _cycle():

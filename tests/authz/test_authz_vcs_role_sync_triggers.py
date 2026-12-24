@@ -210,11 +210,10 @@ def test_manual_refresh_endpoint_audits_and_guards_other_user(env):
                         lambda event_type, **kw: audits.append((event_type, kw)))
     monkeypatch.setattr(sync, "refresh_user_role",
                         lambda uid, rk, *, trigger="manual": {
-                            "state": "ok", "target": "repo-developer",
+                            "state": "ok", "vcs_role": "developer",
+                            "target": "repo-developer",
                             "action": "synced", "granted": True, "revoked": [],
                             "manual_override": False})
-    monkeypatch.setattr(sync, "get_snapshot",
-                        lambda uid, rk: {"state": "ok", "vcs_role": "developer"})
     user = {"id": "u1", "auth_type": "jwt"}
 
     res = repos_route.refresh_repo_vcs_role("acme", "R", None, "", user)
@@ -563,3 +562,159 @@ def test_sync_status_updates_observability_gauges(env, monkeypatch):
     assert values["unknown_ratio"][-1] == 0.0
     assert values["ok"][-1] == 1.0
     assert values["last_run_timestamp"][-1] > 0.0
+
+
+def test_refresh_endpoint_scope_is_user_or_admin(env, monkeypatch):
+    _, sync, monkeypatch = env
+    from src.api.deps import require_no_session_token_or_admin
+    from src.api.openapi import token_scope
+    from src.domains.mgmt.routes import repos as repos_route
+
+    routes = [r for r in repos_route.router.routes
+              if getattr(r, "operation_id", "") == "repos_vcs_role_refresh"]
+    assert routes and token_scope(routes[0]) == "user_or_admin"
+    with pytest.raises(HTTPException) as exc:
+        require_no_session_token_or_admin({"auth_type": "session_token"})
+    assert exc.value.status_code == 403
+    assert require_no_session_token_or_admin({"token_type": "admin"})["token_type"] == "admin"
+
+    monkeypatch.setattr(repos_route, "resolve_managed_repo_key",
+                        lambda owner, repo: "gitcode:acme/R")
+    monkeypatch.setattr(repos_route, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "refresh_user_role",
+                        lambda uid, rk, *, trigger="manual": {
+                            "state": "ok", "vcs_role": "developer", "target": "repo-developer",
+                            "action": "synced", "granted": True, "revoked": [],
+                            "manual_override": False})
+    admin = {"id": "7", "token_type": "admin"}
+    res = repos_route.refresh_repo_vcs_role(
+        "acme", "R", repos_route.VcsRoleRefreshBody(user_id="u2"), "", admin)
+    assert res["vcs_role"] == "developer" and res["target_user_id"] == "u2"
+
+
+def test_snapshot_persists_without_user_repos_row_and_refresh_uses_probe(env, monkeypatch):
+    _, sync, _ = env
+    from src.domains.mgmt.routes import repos as repos_route
+    from src.domains.mgmt.user import db as user_db
+
+    uid, rk = "snap-norow", "gitcode:snap/R"
+    with user_db.db_lock:
+        user_db.db.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
+                           (uid, rk))
+        user_db._mg_db.commit()
+    assert sync.save_snapshot(uid, rk, {"state": "ok", "vcs_role": "developer"}) is True
+    with user_db.db_lock:
+        row = user_db.db.execute(
+            "SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=?", (uid, rk)).fetchone()
+    assert row is None
+    assert sync.get_snapshot(uid, rk)["vcs_role"] == "developer"
+
+    monkeypatch.setattr(repos_route, "resolve_managed_repo_key",
+                        lambda owner, repo: "gitcode:acme/R")
+    monkeypatch.setattr(repos_route, "_require_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(repos_route, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "probe_snapshot",
+                        lambda uid, rk: {"state": "ok", "vcs_role": "maintainer"})
+    res = repos_route.refresh_repo_vcs_role(
+        "acme", "R", None, "", {"id": "u-refresh", "auth_type": "jwt"})
+    assert res["vcs_role"] == "maintainer" and res["vcs_status"] == "known"
+    assert sync.get_snapshot("u-refresh", "gitcode:acme/R")["vcs_role"] == "maintainer"
+
+
+def test_denied_snapshot_without_user_repos_row_is_terminal(env, monkeypatch):
+    _, sync, _ = env
+
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [
+        {"uid": "snap-denied", "repo_key": "gitcode:acme/R", "scope": "org:acme/repo:R"}])
+    sync.save_snapshot("snap-denied", "gitcode:acme/R", {"state": "denied"})
+    sync._meta_set("vcs_role_sync_last_run_at",
+                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    sync._meta_set("vcs_role_sync_last_result", "ok")
+    status = sync.sync_status()
+    assert status["denied"] == 1 and status["pending"] == 0
+
+
+def test_scheduler_clamps_non_finite_interval_and_initial(env, monkeypatch):
+    _, sync, _ = env
+    import src.domains.mgmt.user.periodic_worker as pw
+
+    captured = []
+    monkeypatch.setattr(pw, "run_periodic_loop",
+                        lambda label, interval, initial, cycle: captured.append(
+                            (interval, initial)))
+    monkeypatch.setattr(pw, "start_periodic_task",
+                        lambda name, factory, tasks, label: factory())
+    for bad in (float("nan"), float("inf"), float("-inf"), 0, -5):
+        monkeypatch.setenv("GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", "inf")
+        sync.start_vcs_role_sync_scheduler(interval=bad)
+    for bad_initial in ("nan", "inf", "-5"):
+        monkeypatch.setenv("GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", bad_initial)
+        sync.start_vcs_role_sync_scheduler(interval=300)
+    assert captured and all((i, s) == (300.0, 0.0) for i, s in captured)
+
+
+def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
+    service, sync, _ = env
+    old_rk, new_rk = "gitcode:acme/Old", "gitcode:acme/New"
+    old_scope, new_scope = "org:acme/repo:Old", "org:acme/repo:New"
+    monkeypatch.setattr(sync, "repo_scope_for",
+                        lambda rk: new_scope if str(rk).endswith("/New") else old_scope)
+    service.upsert_subject("grape:u1", "human")
+    service.grant("grape:u1", "repo-developer", old_scope, granted_by="vcs-role-sync")
+    sync.save_snapshot("u1", old_rk, {"state": "ok", "vcs_role": "developer"})
+    calls = []
+    monkeypatch.setattr(sync, "enqueue_repo_users",
+                        lambda rk, *, trigger="", extra_users=(): calls.append(
+                            (rk, trigger, list(extra_users or []))))
+    monkeypatch.setattr("src.kernel.repo_migrate.migrate_repo_key",
+                        lambda *a, **k: {"tables": 1})
+    from src.domains.runtime.routes import webhook as wh
+
+    payload = {
+        "action": "renamed",
+        "repository": {"id": 1, "full_name": "acme/New", "name": "New",
+                       "owner": {"login": "acme"}},
+        "changes": {"repository": {"name": {"from": "Old"}}},
+    }
+    res = wh._handle_repo_renamed(payload, "gitcode")
+    assert res["status"] == "repo_renamed"
+    assert calls == [(new_rk, "org-rename", [])]
+    assert _sync_codes(service, "u1", old_scope) == {}
+    assert _sync_codes(service, "u1", new_scope) == {
+        "repo-developer": "vcs-role-sync"}
+    assert sync.get_snapshot("u1", old_rk) is None
+    assert sync.get_snapshot("u1", new_rk)["vcs_role"] == "developer"
+
+
+def test_candidate_scan_failure_fails_closed(env, monkeypatch):
+    _, sync, _ = env
+
+    def _boom():
+        raise sync.CandidateScanError("scan failed")
+
+    monkeypatch.setattr(sync, "list_backfill_candidates", _boom)
+    status = sync.sync_status()
+    assert status["ok"] is False
+    assert "candidate_scan_failed" in status["alerts"]
+    assert sync.enforce_gate(status)["ok"] is False
+    rec = sync.reconcile_vcs_roles()
+    assert rec["failed"] == 1 and rec["error"] == "candidate_scan_failed"
+    assert sync._meta_get("vcs_role_sync_last_result") == "failed"
+
+
+def test_status_binding_scan_failure_fails_closed(env, monkeypatch):
+    _, sync, _ = env
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [])
+
+    class _Broken:
+        def execute(self, *a, **k):
+            raise RuntimeError("authz db down")
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(sync.db, "conn", lambda: _Broken())
+    status = sync.sync_status()
+    assert status["ok"] is False
+    assert "candidate_scan_failed" in status["alerts"]
+    assert sync.enforce_gate(status)["ok"] is False
