@@ -160,3 +160,25 @@ def test_translate_alter_modify_text_default():
     # 无默认值的 MODIFY 不受影响
     out3 = mc.translate_sql("ALTER TABLE agent_tasks MODIFY skill_files MEDIUMTEXT NOT NULL")
     assert "DEFAULT" not in out3
+
+
+def test_get_db_backend_cache_hits_and_revalidates_on_mtime(tmp_path):
+    """get_db_backend 缓存按 (路径, mtime) 失效：文件改写后必须读到新值，而不是旧缓存。"""
+    p = _write_cfg(tmp_path, backend="sqlite")
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(mc, "_DB_BACKEND_CONFIG_PATH", str(p))
+    monkeypatch.setitem(mc._DB_BACKEND_CACHE, "entry", None)
+    try:
+        assert mc.get_db_backend() == "sqlite"
+        entry = mc._DB_BACKEND_CACHE["entry"]
+        assert entry and entry[0][0] == str(p) and entry[1] == "sqlite"
+        # 同文件、同 mtime → 命中缓存
+        assert mc.get_db_backend() == "sqlite"
+        # 改写配置文件并推进 mtime → 缓存必须失效
+        _write_cfg(tmp_path, backend="mysql")
+        st = os.stat(p)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert mc.get_db_backend() == "mysql"
+        assert mc._DB_BACKEND_CACHE["entry"][1] == "mysql"
+    finally:
+        monkeypatch.undo()

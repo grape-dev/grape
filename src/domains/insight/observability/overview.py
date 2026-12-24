@@ -35,6 +35,10 @@ RANGE_SPECS: Dict[str, Tuple[int, int]] = {
 
 DEFAULT_RANGE = "24h"
 
+#: SQL 粗筛窗口比精确窗口多留的秒数：MySQL `created_at` 为 CST(+8h) 墙钟、SQLite 为
+#: UTC，方言差来源见 src/kernel/time_utils.py 模块头；SQL 只取超集，精确窗口在 Python 侧判定。
+_COARSE_WINDOW_MARGIN_SECONDS = 8 * 3600
+
 class RepoNotVisible(Exception):
     """请求的仓库不在调用者可见范围内 —— 路由层转 404（不是 403，避免探测存在性）。"""
 
@@ -149,8 +153,8 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
 _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "started_at", "completed_at")
 
 
-def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
-    """范围内任务（不分页，窗口在 Python 侧过滤：时间格式跨方言，交给 normalize 处理）。
+def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+    """范围内任务（窗口外行在 SQL 粗筛掉，精确窗口在 Python 侧过滤）。
 
     `agent_tasks` 归 runtime：走 runtime public 基集原语（自有 DSN 打 runtime、单库回落
     进程库）。原实现用 insight 进程主库游标直查，三库独立后该库没有这张表（视图 0）→
@@ -161,7 +165,7 @@ def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
         return []
     from src.domains.runtime.public import obs_overview_task_rows_any
     try:
-        rows = obs_overview_task_rows_any(repo_keys)
+        rows = obs_overview_task_rows_any(repo_keys, since)
     except Exception as e:
         log.warning(f"obs overview: task rows failed: {e}")
         return []
@@ -273,11 +277,11 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     start = now - timedelta(seconds=span)
 
     repo_keys = _scope_keys(user, repo)
-    tasks = _fetch_tasks(repo_keys)
-    # 粗筛窗口：比精确窗口多留 1 天，兼容不同后端的墙钟口径差异（精确分桶/累加仍在 Python 侧）。
-    # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
     from src.kernel.time_utils import db_now_str
-    usage = _fetch_usage(repo_keys, since=db_now_str(-(span + 86400)))
+    _since = db_now_str(-(span + _COARSE_WINDOW_MARGIN_SECONDS))
+    tasks = _fetch_tasks(repo_keys, _since)
+    # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
+    usage = _fetch_usage(repo_keys, since=_since)
     engines_online, engines_total = _fetch_engines(user, repo_keys)
 
     # ---- 任务：窗口内 + 分桶 ----

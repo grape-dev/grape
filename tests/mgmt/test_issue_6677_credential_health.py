@@ -325,6 +325,21 @@ class TestBindRestoresSibling:
                 db.commit()
 
 
+def test_host_user_repo_hides_repo_level_bot_credential():
+    """路径 B 守卫：host_user_id 非空的仓库即使有仓库级 bot 行也不被当作 bot 凭据。"""
+    from src.domains.mgmt.user.db import add_managed_repo, repo_has_bot_credential
+    rk = "gitcode:c6677/hostguard"
+    try:
+        assert add_managed_repo(rk, "c6677", "hostguard", webhook_id=1,
+                                bot_gitcode_token="bot-6677", host_user_id=_UID)
+        assert repo_has_bot_credential(rk) is False
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+            db.commit()
+
+
 class TestPatFieldRegistry:
     def test_expiry_fields_optional(self):
         from src.domains.mgmt.user.credential_registry import validate_fields

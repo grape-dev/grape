@@ -9520,6 +9520,11 @@ def runtime_credentials_visible_rows(org_id: str = "", personal_org: bool = True
 _OBS_OVERVIEW_TASK_QUERY = (
     "SELECT id, status, repo_key, agent_type, created_at, started_at, completed_at"
     " FROM agent_tasks WHERE repo_key IN ({ph})")
+# 粗筛窗口：created_at/completed_at 至少一侧落在窗口内，排队中的任务（无完成时间、
+# 可能创建于窗口外）按 status 保留，与调用方原口径（queue_depth 数全部 queued/dispatched）一致。
+# 精确窗口/分桶仍由调用方 Python 侧做（跨方言时间格式归一，见 overview 模块头注释 1）。
+_OBS_OVERVIEW_TASK_QUERY_SINCE = _OBS_OVERVIEW_TASK_QUERY + (
+    " AND (created_at >= ? OR completed_at >= ? OR status IN ('queued','dispatched'))")
 
 # 凭据基集：`id` 仅作跨分块去重键（`scope='global'` 行会命中每个分块），
 # 返回给调用方的仍是原 SQL 的两列 `(status, last_seen_at)`，列序不变。
@@ -9527,14 +9532,14 @@ _OBS_OVERVIEW_CREDENTIAL_STATUS_QUERY = (
     "SELECT status, last_seen_at, id FROM runtime_credentials WHERE status != 'revoked'")
 
 
-def obs_overview_task_rows_any(repo_keys) -> list[tuple]:
-    """总览任务基集（7 列，列序与 insight 原 SQL 逐字一致；无排序、无窗口过滤）。
+def obs_overview_task_rows_any(repo_keys, since: str = "") -> list[tuple]:
+    """总览任务基集（7 列，列序与 insight 原 SQL 逐字一致；无排序）。
 
     列为 `(id, status, repo_key, agent_type, created_at, started_at, completed_at)`。
-    时间窗与分桶在调用方（时间格式跨方言，见 overview 模块头注释 1）；空/None 仓库键
-    与重复键丢弃（`IN` 本身对重复值只回一行，语义等价），空列表返回 `[]` 且零 SQL。
-    仓库键按 `_CRED_VIS_CHUNK` 分块：agent_tasks 每行只有一个 repo_key，分块之间不会
-    重复，行集合与一次 `IN` 等价。
+    ``since`` 非空时在 SQL 侧做粗筛（created_at/completed_at >= since 或仍在排队），
+    精确窗口与分桶仍在调用方；``since`` 为空保持原行为（拉该仓库范围全部行）。
+    空/None 仓库键与重复键丢弃，空列表返回 `[]` 且零 SQL。仓库键按 `_CRED_VIS_CHUNK`
+    分块：agent_tasks 每行只有一个 repo_key，分块之间不会重复，行集合与一次 `IN` 等价。
     """
     keys: list[str] = []
     seen: set[str] = set()
@@ -9548,8 +9553,10 @@ def obs_overview_task_rows_any(repo_keys) -> list[tuple]:
     for i in range(0, len(keys), _CRED_VIS_CHUNK):
         part = keys[i:i + _CRED_VIS_CHUNK]
         ph = ", ".join(["?", ] * len(part))
+        sql = _OBS_OVERVIEW_TASK_QUERY_SINCE if since else _OBS_OVERVIEW_TASK_QUERY
+        args: tuple = tuple(part) + ((since, since) if since else ())
         with _any_cursor() as c:
-            c.execute(_OBS_OVERVIEW_TASK_QUERY.replace("{ph}", ph), tuple(part))
+            c.execute(sql.replace("{ph}", ph), args)
             out.extend(tuple(r) for r in (c.fetchall() or []))
     return out
 

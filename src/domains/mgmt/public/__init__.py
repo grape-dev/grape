@@ -3778,6 +3778,30 @@ def repo_credential_target_any(repo_key: str) -> Any | None:
     return read_one_any("managed_repo_credential_target", (repo_key or "",))
 
 
+def repo_credential_targets_map(repo_keys) -> dict:
+    """批量读仓库推送凭据归属 ``{repo_key: (host_user_id, bot_token_status)}``。
+
+    与 ``repo_credential_target_any`` 同表同列同口径，按分块一次 ``IN`` 取回；
+    列表页凭据健康投影用它替代逐仓查询（N 仓从 N 次查库降到 ⌈N/400⌉ 次）。
+    未托管仓库不在返回字典里。
+    """
+    keys = list(dict.fromkeys(str(k) for k in (repo_keys or []) if k))
+    if not keys:
+        return {}
+    out: dict = {}
+    for start in range(0, len(keys), _REPO_KEY_QUERY_CHUNK):
+        chunk = keys[start:start + _REPO_KEY_QUERY_CHUNK]
+        ph = ",".join(["?"] * len(chunk))
+        with _any_cursor() as c:
+            rows = c.execute(
+                "SELECT repo_key, COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
+                f"FROM managed_repos WHERE repo_key IN ({ph})", tuple(chunk),
+            ).fetchall() or []
+        for r in rows:
+            out[str(r[0])] = (str(r[1] or ""), str(r[2] or ""))
+    return out
+
+
 def record_repo_credential_failure_any(repo_key: str, http_status, reason: str = "") -> Any | None:
     """上游 401/403 使用失败回流（任意拓扑）。429/5xx/超时返回 None 不改状态。"""
     from src.domains.mgmt.user.credential_health import record_repo_use_failure
