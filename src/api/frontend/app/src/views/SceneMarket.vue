@@ -1181,7 +1181,6 @@ function openEdit() {
 function doAiFill() {
   const d = detail.value || {}
   if (aiFilling.value) return
-  if (G.API.auth.requireLogin && !G.API.auth.requireLogin()) return
   aiFilling.value = true
   editCtx.aiNote = ''
   G.API.post('/scenes/market/ai-fill', {
