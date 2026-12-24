@@ -267,7 +267,10 @@
             <div class="sm__intro-block">
               <div v-for="slot in introCardSections" :key="'ic-' + slot.key" class="sm__intro-sec">
                 <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
-                <div class="sm__intro-text">{{ slot.text }}</div>
+                <ul v-if="slot.items.length > 1" class="sm__intro-list">
+                  <li v-for="(it, ii) in slot.items" :key="'il-' + slot.key + '-' + ii">{{ it }}</li>
+                </ul>
+                <div v-else class="sm__intro-text">{{ slot.items[0] || slot.text }}</div>
               </div>
             </div>
             <div v-if="!hasCustomRequirements && configRequirements.length" class="sm__reqblock">
@@ -1236,7 +1239,6 @@ const editIntroSlots = computed(function () {
   return [
     { key: 'scope', title: tt('slot_scope') },
     { key: 'requirements', title: tt('config_requirements') },
-    { key: 'steps', title: tt('slot_steps') },
     { key: 'products', title: tt('slot_products') },
     { key: 'review', title: tt('slot_review') },
   ]
@@ -1474,13 +1476,21 @@ const introCardSections = computed(function () {
   if (String(intro.requirements || '').trim()) {
     sections.push({ key: 'req', title: tt('config_requirements'), text: intro.requirements })
   }
-  if (intro.steps) sections.push({ key: 'steps', title: tt('slot_steps'), text: intro.steps })
   if (intro.products) sections.push({ key: 'products', title: tt('slot_products'), text: intro.products })
   if (intro.review) sections.push({ key: 'review', title: tt('slot_review'), text: intro.review })
   if (intro.depends) sections.push({ key: 'depends', title: tt('slot_depends'), text: intro.depends })
-  return sections.filter(function (x) {
-    return String(x.text || '').trim()
-  })
+  return sections
+    .filter(function (x) {
+      return String(x.text || '').trim()
+    })
+    .map(function (x) {
+      // 一行一点：后端按换行分隔，这里拆成条目渲染，单条时退回整段
+      const items = String(x.text || '')
+        .split(/\n+/)
+        .map(function (t) { return t.trim() })
+        .filter(Boolean)
+      return { key: x.key, title: x.title, text: x.text, items: items }
+    })
 })
 
 
@@ -3853,6 +3863,19 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
 
 <style scoped>
 /* 编辑信息：与技能详情页同款卡片分区样式（me-* / sk__chip-*） */
+.sm__intro-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--t2);
+}
+.sm__intro-list li {
+  list-style: disc;
+}
 .me {
   display: flex;
   flex-direction: column;

@@ -5028,7 +5028,6 @@ _TARGET_LABEL = {
     "intro": "介绍（intro 全部字段）",
     "scope": "介绍的「适用范围」（intro.scope）",
     "requirements": "介绍的「配置要求」（intro.requirements）",
-    "steps": "介绍的「关键步骤」（intro.steps）",
     "products": "介绍的「交付物」（intro.products）",
     "review": "介绍的「人工评审点」（intro.review）",
 }
@@ -5080,16 +5079,17 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         f"- display_name: 不超过 40 字的中文名称，体现业务结果而非节点名\n"
         f"- description: {_SCENE_AI_DESC_MAX} 字以内的简介，2-4 句\n"
         f"- tags: 最多 {_SCENE_AI_TAG_MAX} 个中文标签\n"
-        "- intro: 对象，五个键各不超过 120 字，写法各有硬约束：\n"
-        "  · scope=适用范围：2 句内，写清覆盖哪类项目/触发，并用一句说明不做什么\n"
-        "  · requirements=前置依赖：**只列人需要准备的凭据**，一行一项「凭据名：用途」"
-        "（如「GitCode PAT：建分支与提 PR」「华为云 AK/SK：部署」）；"
-        "不写工具安装、环境变量、权限流程；一个都不需要就写空字符串\n"
-        "  · steps=使用方法：**只写人需要做的操作**（要点哪、填什么、确认什么），"
-        "1-3 条动词短句；不写 Agent 自动完成的事、不写节点链、不写前后依赖\n"
-        "  · products=产出说明：**只写最终产物**（最终交付物的名称与形态，如「PR：含 SKILL.md 改动」"
-        "「评审报告：Markdown」），一行一项；不写中间产物、不写过程\n"
-        "  · review=人工评审点：最多 2 条，写清哪类决策或风险必须由人拍板\n"
+        "- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），各不超过 140 字：\n"
+        "  · scope=适用范围：2 句内，写清覆盖哪类项目与触发，再用一句说明不做什么\n"
+        "  · requirements=配置要求：**只列用户必须自己准备的外部凭据**，一行一项，"
+        "例如「华为云 AK/SK」「飞书机器人 Webhook」；**不要写平台内置凭据**"
+        "（GitCode PAT、GitHub Token、Gitee Token、仓库读写权限等都由平台托管，一律不写）；"
+        "不写工具安装、环境变量、命令；一项都不需要就写空字符串\n"
+        "  · products=产出说明：**只写最终产物**，一行一项，例如「PR」「部署后的服务地址」"
+        "「评审报告」；不写中间产物、不写过程\n"
+        "  · review=人工评审点：最多 2 条，一行一项，写清哪类决策或风险必须由人拍板\n"
+        "- 以上各行都用换行分隔，**禁止使用冒号或顿号的解释式写法**（不要写「名称：说明」），"
+        "需要补充用途时用括号写在名称后面\n"
         "- cat_l1_id / cat_l2_id: 从分类清单里选最贴近的一项，无法判断则填 0\n"
         f"分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
         f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
@@ -5099,7 +5099,7 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         + (f"本次只重写：{_TARGET_LABEL.get((body.target or '').strip(), (body.target or '').strip()[:40])}，"
            "其它字段留空\n" if (body.target or "").strip() not in ("", "all") else "")
         + "只输出 JSON：{\"display_name\": \"\", \"description\": \"\", \"tags\": [], "
-          "\"intro\": {\"scope\": \"\", \"requirements\": \"\", \"steps\": \"\", "
+          "\"intro\": {\"scope\": \"\", \"requirements\": \"\", "
           "\"products\": \"\", \"review\": \"\"}, \"cat_l1_id\": 0, \"cat_l2_id\": 0}"
     )
     from src.kernel.llm import LLMConfigError, LLMRequestError, chat_completion_result
