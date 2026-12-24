@@ -412,12 +412,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + (I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
     }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
-    var _dom = (typeof window.platformHost === 'function' && window.platformHost(_prov)) || 'gitcode.com';
-    var _repoLink = 'https://' + _dom + '/' + _fn;
+    var _repoLink = repo.web_url || repo.webUrl || '';
+    if (!_repoLink && typeof window.platformRepoUrl === 'function') {
+      _repoLink = window.platformRepoUrl(_prov, _fn);
+    }
     var _logo = (typeof window.platformIcon === 'function')
       ? '<span style="margin-right:5px;color:var(--t2)">' + window.platformIcon(_prov || 'gitcode', 14) + '</span>'
       : '';
     var _label = labelOverride || _fn;
+    if (!_repoLink) {
+      return _logo + '<span style="color:var(--t2);font-weight:500">' + _label + '</span>';
+    }
     return `${_logo}<a href="${_repoLink}" target="_blank" rel="noopener" style="color:var(--a);font-weight:500;text-decoration:none" title="打开 ${_fn}">${_label} ↗</a>`;
   }
 
@@ -6437,10 +6442,9 @@ function _vcsUrl(repoKey, path) {
   var i = rk.indexOf(':');
   var prov = i > 0 ? rk.slice(0, i) : '';
   var repoPath = i > 0 ? rk.slice(i + 1) : rk;
-  // 域名按平台目录取（platform-icons.js），未知平台不回退到 gitcode——宁可返空也不给错链
-  var dom = (typeof window.platformHost === 'function' && window.platformHost(prov)) || '';
-  if (!dom) dom = 'gitcode.com';
-  return 'https://' + dom + '/' + repoPath + (path || '');
+  if (!repoPath) return '';
+  var url = (typeof window.platformRepoUrl === 'function' && window.platformRepoUrl(prov, repoPath)) || '';
+  return url ? url + (path || '') : '';
 }
 document.addEventListener('DOMContentLoaded', function() {
   // 等 i18n 语言包异步加载完成后初始化，避免刷新页面时 I18N.t() 返回 key

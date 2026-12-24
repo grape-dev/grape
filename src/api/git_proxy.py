@@ -395,3 +395,8 @@ async def upload_pack(owner: str, repo: str, request: Request):
 @audited
 async def receive_pack(owner: str, repo: str, request: Request):
     return await _proxy(request, owner, repo, "git-receive-pack")
+
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

@@ -1030,3 +1030,8 @@ def get_pipeline(owner: str, repo: str,
         "tasks_without_events": tasks_without_events,
         "has_tasks_without_events": len(tasks_without_events) > 0,
     }
+
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

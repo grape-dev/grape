@@ -1,0 +1,9 @@
+# Issue #7910 — 方案设计
+
+## 技术方案
+- 平台卡：`PlatformCard.scheme` 从 `api_base`/`download_base` 解析（默认 https）；私网主机（RFC1918/loopback/link-local/内部域名）允许 http api_base，公网 http 仍拒绝。
+- `repo_web_urls`：新增 scheme 感知与 `repo_url`（仓库根 web_url）派生；issue/pr/file URL 使用同一 scheme。
+- 仓库响应：`/api/repos/member`、`/api/repos/managed`、组织仓库列表、创建/托管响应、dashboard 响应补 `web_url`。
+- 前端：`platformRepoUrl` 仅覆盖内置平台；视图优先消费后端 `web_url`，未命中返回空/不渲染错误链接。
+- 子组路由：`src/kernel/subgroup_routing.py` 统一为含 `/{owner}/{repo}`（或 `{repo_name}`）的路由追加 `/{owner:path}/{repo}` 变体，后注册、按路径长度降序、`include_in_schema=False`。
+- Provider 解析：`provider_for_repo`（上下文/repo_key/登记）接入 `validate_owner_repo` 与 `git_repo_api._provider`；`validate_owner_repo` provider 默认空串。

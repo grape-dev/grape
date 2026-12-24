@@ -26,10 +26,18 @@ check('前缀推导品牌图标与名称', function () {
   assert.ok(/platformLabel\(prov\)/.test(VIEW), '名称应走统一 platformLabel（含 gitee/gitlab）');
 });
 
-check('外链域名按前缀拼', function () {
-  assert.ok(/window\.platformHost\(prov\)/.test(VIEW),
-    '外链域名应走统一 platformHost(provider)');
-  assert.ok(/\|\| 'gitcode\.com'/.test(VIEW), '未知 provider 应回落 gitcode 域名');
+check('外链优先使用接口 web_url，未知平台不回落 gitcode', function () {
+  assert.ok(/r && r\.web_url/.test(VIEW), '应优先使用接口返回的 web_url');
+  assert.ok(/window\.platformRepoUrl\(prov, fn\)/.test(VIEW),
+    '无 web_url 时应走统一 platformRepoUrl(provider, path)');
+  const start = VIEW.indexOf('function repoUrl(');
+  const body = VIEW.slice(start, VIEW.indexOf('\n}', start) + 2);
+  assert.ok(!/gitcode\.com/.test(body), 'repoUrl 不应回落 gitcode.com');
+  assert.ok(!/https:\/\//.test(body), 'repoUrl 不应硬编码 https://');
+  const icons = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/shell/js/platform-icons.js'), 'utf8');
+  assert.ok(/window\.platformRepoUrl = function/.test(icons),
+    'platform-icons.js 应提供 platformRepoUrl');
 });
 
 check('筛选按前缀严格匹配（非 includes）', function () {

@@ -1002,3 +1002,8 @@ def _active_repo_installation(repo_key: str) -> dict:
     except Exception as e:
         log.warning(f"VOD IM: read installation failed: {e}")
         return {}
+
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

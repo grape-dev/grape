@@ -1160,15 +1160,28 @@ def _pr_labels_via_issues(provider: str) -> bool:
     card = get_platform_card(provider)
     return bool(getattr(card, "pr_labels_via_issues", False))
 
-def _provider(user: dict = Depends(get_current_user_or_api_key)) -> str:
-    """Git provider（gitcode/github）：由认证 token 的 repo_key 前缀派生，不接受调用方参数。
+def _provider(request: Request,
+              user: dict = Depends(get_current_user_or_api_key)) -> str:
+    """Git provider（gitcode/github/...）：由仓库上下文解析，不接受调用方参数。
 
-    单一信息源：token 签发时 repo_key 即带前缀（gitcode:/github:），
-    不需要也不再接受 X-Git-Provider / provider query——消除双信息源错配
-    （见 docs/weekly-02/git-repo-provider-from-token-design.md）。
+    解析顺序：请求路径仓库 + 上下文/repo_key/仓库登记（多级命名空间真实 provider）
+    → 会话 token 携带的 repo_key 前缀 → gitcode（存量兜底）。
     """
-    from src.kernel.repo_key import parse_repo_key
-    p = parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
+    from src.kernel.repo_key import parse_repo_key, provider_for_repo
+    p = ""
+    if request is not None:
+        owner = str(request.path_params.get("owner") or "")
+        repo = str(request.path_params.get("repo") or "")
+        if owner and repo:
+            repo_key_hint = (str(request.query_params.get("repo_key") or "")
+                             or str(request.headers.get("X-Repo-Key") or ""))
+            p = provider_for_repo(f"{owner}/{repo}", repo_key_hint)
+    if not p:
+        raw_rk = str(user.get("repo_key") or "")
+        if ":" in raw_rk:
+            p = parse_repo_key(raw_rk)[0] or ""
+    if not p:
+        p = "gitcode"
     if not _is_supported_provider(p):
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
@@ -8072,34 +8085,9 @@ def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMateria
 
 # ===================== 多级命名空间（Issue #3580 复审，对齐 PR #1854） =====================
 # GitLab 子组仓库的全路径是 `<组>/<子组>/<仓>`：两段式 `/{owner}/{repo}` 路由无法
-# 寻址（owner 段自身含 `/`）。这里在既有两段式路由**全部注册之后**追加同名端点的
-# `{owner:path}` 变体——星网址点贪婪匹配，必须后注册，且按路径长度降序，否则
-# `/{owner:path}/{repo}` 会抢走 `/{owner}/{repo}/tree` 这类更具体的路由。
-# 两种形态：
-#   /api/git-repo/{owner:path}/{repo}/...       斜杠直连（与 GitLab 全路径同形）
-#   /api/git-repo/{owner:path}/{repo}/-/...     GitLab 风格 `/-/` 分隔
-# operation_id 加后缀且 include_in_schema=False：OpenAPI 文档与 CLI 命令面零变化，
-# 只有 HTTP 层多出可达路径（判据与现状一致：两段式路径仍走原路由）。
-_NAMESPACE_ROUTE_PREFIX = "/api/git-repo/{owner}/{repo}"
+# 寻址（owner 段自身含 `/`）。统一 helper 在既有两段式路由全部注册之后追加同名端点
+# 的 `{owner:path}` 变体：后注册、按路径长度降序，include_in_schema=False；
+# 两种形态：斜杠直连 与 GitLab 风格 `/-/` 分隔。
+from src.kernel.subgroup_routing import add_subgroup_routes as _add_subgroup_routes  # noqa: E402
 
-_namespace_route_seed = sorted(list(router.routes), key=lambda r: len(r.path), reverse=True)
-for _suffix, _opsuffix in (("/-", "_separated_namespace"), ("", "_namespace")):
-    # 两遍：`/-/` 变体必须先注册——星网址点贪婪，否则 "/<组>/<子组>/<仓>/-/tree"
-    # 会被斜杠直连形态的 /{owner:path}/{repo}/tree 抢走（repo 段被判成 "-"）。
-    for _route in _namespace_route_seed:
-        _rpath = str(getattr(_route, "path", "") or "")
-        if not _rpath.startswith(_NAMESPACE_ROUTE_PREFIX):
-            continue
-        _relative = _rpath[len("/api/git-repo"):]
-        _ns_path = _relative.replace("/{owner}/{repo}", "/{owner:path}/{repo}" + _suffix, 1)
-        if _ns_path == _relative:
-            continue                      # 非两段式形态（防御：前缀命中但结构不符）
-        router.add_api_route(
-            _ns_path,
-            _route.endpoint,
-            methods=list(_route.methods or ["GET"]),
-            operation_id=(_route.operation_id or _route.name) + _opsuffix,
-            summary=_route.summary,
-            description=_route.description,
-            include_in_schema=False,
-        )
+_add_subgroup_routes(router, variants=(("/-", "_separated_namespace"), ("", "_namespace")))

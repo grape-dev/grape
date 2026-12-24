@@ -7624,3 +7624,7 @@ _EVENT_PAYLOAD_PER_ISSUE = 1
 _EVENT_PAYLOAD_MAX_EVENTS = 200
 
 _EVENT_PAYLOAD_MAX_CHARS = 32768
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

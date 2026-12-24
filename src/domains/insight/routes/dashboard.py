@@ -1970,8 +1970,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
+    from src.domains.mgmt.repo_web_urls import repo_url as _repo_page_url
+
     return {
         "repo": _actual_repo_key,
+        "web_url": _repo_page_url(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,
@@ -2039,3 +2042,8 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
             return ["token"]
         return ["bot"]
     return []
+
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)

@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.domains.runtime.vcs.platform_card import (
+    build_platform_card,
+    invalidate_platform_card_cache,
+)
+from src.kernel.session_manager import db, db_lock
+
+
+PRIVATE_CARD = {
+    "name": "GitLab imom",
+    "dialect": "gitlab",
+    "host": "192.168.175.208",
+    "webhook_path": "/webhook/gitlab-imom",
+    "event_header": "X-Gitlab-Event",
+    "api_base": "http://192.168.175.208/api/v4",
+    "api_auth": "private_token",
+    "webhook_verify": "token_compare",
+    "clone_auth": "oauth2",
+    "webhook_dialect": "gitlab_v4",
+    "download_base": "http://192.168.175.208",
+}
+
+
+@pytest.fixture()
+def private_card():
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('vcs_providers_config', ?)",
+            (json.dumps({"gitlab-imom": PRIVATE_CARD}),),
+        )
+        db.commit()
+    invalidate_platform_card_cache()
+    yield PRIVATE_CARD
+    with db_lock:
+        db.cursor().execute("DELETE FROM meta WHERE key='vcs_providers_config'")
+        db.commit()
+    invalidate_platform_card_cache()
+
+
+def test_private_http_card_derives_scheme_aware_web_urls(private_card):
+    card = build_platform_card("gitlab-imom", dict(PRIVATE_CARD))
+    assert card.scheme == "http"
+
+    from src.domains.mgmt import repo_web_urls
+
+    assert repo_web_urls.repo_url(
+        "gitlab-imom:imom/public/imom-code/test-grape"
+    ) == "http://192.168.175.208/imom/public/imom-code/test-grape"
+    assert repo_web_urls.issue_url(
+        "gitlab-imom:imom/public/imom-code/test-grape", 5
+    ) == "http://192.168.175.208/imom/public/imom-code/test-grape/-/issues/5"
+    assert repo_web_urls.pr_url(
+        "gitlab-imom:imom/public/imom-code/test-grape", 7
+    ) == "http://192.168.175.208/imom/public/imom-code/test-grape/-/merge_requests/7"
+
+
+def test_builtin_platform_links_unchanged(private_card):
+    from src.domains.mgmt import repo_web_urls
+    from src.kernel.repo_key import issue_web_url
+
+    assert repo_web_urls.repo_url("gitcode:grape-dev/grape") == "https://gitcode.com/grape-dev/grape"
+    assert repo_web_urls.repo_url("github:acme/proj") == "https://github.com/acme/proj"
+    assert repo_web_urls.repo_url("gitee:acme/proj") == "https://gitee.com/acme/proj"
+    assert repo_web_urls.repo_url("gitlab:grp/sub/proj") == "https://gitlab.com/grp/sub/proj"
+    assert issue_web_url("gitcode:o/r", 5) == "https://gitcode.com/o/r/issues/5"
+    assert issue_web_url("gitlab:grp/sub/proj", 5) == "https://gitlab.com/grp/sub/proj/-/issues/5"
+
+
+def test_member_repo_list_returns_web_url(private_card, monkeypatch):
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    import src.domains.platform.public as platform_public
+    from src.domains.mgmt.auth import grape_account_db as gad
+    from src.domains.mgmt.routes import repos as repos_route
+    from src.domains.mgmt.user import db as user_db
+
+    user = {"id": "u7910", "username": "u7910", "auth_type": "jwt", "org_id": 0}
+    app.dependency_overrides[require_org_member] = lambda: user
+    monkeypatch.setattr(repos_route, "_repo_listable_providers",
+                        lambda: {"gitlab-imom"})
+    monkeypatch.setattr(platform_public, "is_platform_visible", lambda p: True)
+    monkeypatch.setattr(gad, "list_platform_links", lambda uid: [{
+        "provider": "gitlab-imom", "source": "pat", "status": 1,
+        "token_usable": True, "has_pat_token": True,
+        "has_oauth_token": False, "external_login": "imom",
+    }])
+    cached = [{
+        "repo_key": "gitlab-imom:imom/public/imom-code/test-grape",
+        "full_name": "imom/public/imom-code/test-grape",
+        "owner": "imom/public/imom-code", "name": "test-grape",
+        "role": "Admin", "is_admin": 1, "created_at": "",
+    }]
+    monkeypatch.setattr(user_db, "get_user_repos", lambda uid: list(cached))
+    monkeypatch.setattr(user_db, "get_user_repos_synced_at",
+                        lambda uid: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    monkeypatch.setattr(user_db, "save_user_repos", lambda uid, repos, **kw: True)
+    monkeypatch.setattr(repos_route, "_start_stale_probe_async", lambda *a, **kw: None)
+    try:
+        r = TestClient(app).get("/api/repos/member")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert r.status_code == 200, r.text
+    rows = r.json()["repos"]
+    assert [row["repo_key"] for row in rows] == [
+        "gitlab-imom:imom/public/imom-code/test-grape"
+    ]
+    assert rows[0]["web_url"] == (
+        "http://192.168.175.208/imom/public/imom-code/test-grape"
+    )
+
+
+def test_subgroup_routes_match_multi_segment_owner():
+    from src.api import git_proxy, git_repo_api
+    from src.domains.insight.routes import dashboard
+    from src.domains.mgmt.routes import agents, repos, scenes
+    from src.domains.runtime.routes import events, issues, pipeline
+
+    cases = [
+        (dashboard.router, "/api/dashboard/imom/public/imom-code/test-grape",
+         "/api/dashboard/{owner:path}/{repo}"),
+        (pipeline.router, "/api/pipeline/imom/public/imom-code/test-grape",
+         "/api/pipeline/{owner:path}/{repo}"),
+        (events.router, "/api/events/imom/public/imom-code/test-grape",
+         "/api/events/{owner:path}/{repo}"),
+        (issues.router, "/api/issues/imom/public/imom-code/test-grape",
+         "/api/issues/{owner:path}/{repo}"),
+        (scenes.router, "/api/scenes/branches/imom/public/imom-code/test-grape",
+         "/api/scenes/branches/{owner:path}/{repo}"),
+        (repos.router, "/api/repos/deploy-url/imom/public/imom-code/test-grape",
+         "/api/repos/deploy-url/{owner:path}/{repo_name}"),
+        (repos.router, "/api/repos/imom/public/imom-code/test-grape/project-info",
+         "/api/repos/{owner:path}/{repo}/project-info"),
+        (git_repo_api.router, "/api/git-repo/imom/public/imom-code/test-grape/branches",
+         "/api/git-repo/{owner:path}/{repo}/branches"),
+        (git_proxy.router, "/api/git-proxy/imom/public/imom-code/test-grape/info/refs",
+         "/api/git-proxy/{owner:path}/{repo}/info/refs"),
+        (agents.router, "/api/agents/devops/imom/public/imom-code/test-grape",
+         "/api/agents/{name}/{owner:path}/{repo}"),
+    ]
+    for router, request_path, variant in cases:
+        route = next((r for r in router.routes if getattr(r, "path", "") == variant), None)
+        assert route is not None, f"missing subgroup variant {variant}"
+        assert route.include_in_schema is False, f"{variant} must stay out of OpenAPI"
+        match, child = route.matches({
+            "type": "http", "method": "GET", "path": request_path,
+            "root_path": "", "scheme": "http", "query_string": b"", "headers": [],
+        })
+        assert match.name == "FULL", f"{request_path} did not match {variant}"
+        assert child["path_params"]["owner"] == "imom/public/imom-code"
+        assert child["path_params"][
+            "repo_name" if "repo_name" in child["path_params"] else "repo"
+        ] == "test-grape"
+
+
+def test_provider_resolution_uses_real_provider(private_card, monkeypatch):
+    from src.kernel.repo_key import (
+        provider_for_repo,
+        reset_request_repo_key,
+        set_request_repo_key,
+        validate_owner_repo,
+    )
+
+    assert validate_owner_repo(
+        "imom/public/imom-code", "test-grape", provider="gitlab-imom"
+    ) == ""
+    assert validate_owner_repo(
+        "imom/public/imom-code", "test-grape", provider="gitcode"
+    ) == "INVALID_REPO_FULL_NAME"
+
+    token = set_request_repo_key(
+        "gitlab-imom:imom/public/imom-code/test-grape"
+    )
+    try:
+        assert provider_for_repo("imom/public/imom-code/test-grape") == "gitlab-imom"
+        assert validate_owner_repo(
+            "imom/public/imom-code", "test-grape"
+        ) == ""
+    finally:
+        reset_request_repo_key(token)
+
+    assert provider_for_repo(
+        "imom/public/imom-code/test-grape",
+        repo_key="gitlab-imom:imom/public/imom-code/test-grape",
+    ) == "gitlab-imom"
+
+    from starlette.requests import Request
+    from src.api import git_repo_api
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/git-repo/imom/public/imom-code/test-grape/branches",
+        "raw_path": b"/api/git-repo/imom/public/imom-code/test-grape/branches",
+        "query_string": b"repo_key=gitlab-imom%3Aimom%2Fpublic%2Fimom-code%2Ftest-grape",
+        "headers": [],
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 1234),
+        "root_path": "",
+        "path_params": {"owner": "imom/public/imom-code", "repo": "test-grape"},
+    }
+    assert git_repo_api._provider(Request(scope), {"repo_key": ""}) == "gitlab-imom"
+
+    header_scope = dict(scope)
+    header_scope["query_string"] = b""
+    header_scope["headers"] = [
+        (b"x-repo-key", b"gitlab-imom:imom/public/imom-code/test-grape")
+    ]
+    assert git_repo_api._provider(Request(header_scope), {"repo_key": ""}) == "gitlab-imom"

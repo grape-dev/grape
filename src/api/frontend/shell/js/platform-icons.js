@@ -59,6 +59,13 @@
     return HOSTS[key] || '';
   };
 
+  window.platformRepoUrl = function (provider, repoPath) {
+    var host = window.platformHost(provider);
+    var path = String(repoPath || '').replace(/^\/+/, '');
+    if (!host || !path) return '';
+    return 'https://' + host + '/' + path;
+  };
+
   window.platformLabel = function (provider) {
     var lang = (window.I18N && typeof I18N.getLang === 'function' && I18N.getLang()) || 'zh';
     var e = LABELS[provider] || LABELS[ALIAS[provider]];

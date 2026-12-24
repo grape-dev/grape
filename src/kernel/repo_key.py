@@ -102,6 +102,42 @@ def _namespace_provider(provider: str) -> bool:
     return bool(card is not None and getattr(card, "dialect", "") == "gitlab")
 
 
+def provider_for_repo(owner_repo: str = "", repo_key: str = "") -> str:
+    """解析仓库的真实平台前缀：请求上下文/显式 repo_key/仓库登记（不再默认 gitcode）。"""
+    bare = str(owner_repo or "").strip().strip("/")
+    if bare and ":" in bare:
+        head, _, rest = bare.partition(":")
+        rest = rest.strip().strip("/")
+        if head and rest:
+            return head.strip().lower()
+    _ctx = current_request_provider(bare)
+    if _ctx:
+        return _ctx
+    rk = str(repo_key or "").strip()
+    if rk and ":" in rk:
+        prov, _, rest = rk.partition(":")
+        rest_bare = rest.strip().strip("/")
+        if prov and (not bare or rest_bare.lower() == bare.lower()):
+            return prov.strip().lower()
+    if not bare or "/" not in bare:
+        return ""
+    try:
+        providers = sorted(p.lower() for p in _catalog_providers() if p)
+    except Exception:
+        providers = []
+    matched = []
+    for candidate in providers:
+        if _managed_repo_keys_ci(canonical_repo_key(f"{candidate}:{bare}")):
+            matched.append(candidate)
+    if "/" in bare:
+        namespaces = [p for p in matched if _namespace_provider(p)]
+        if len(namespaces) == 1:
+            return namespaces[0]
+    if len(matched) == 1:
+        return matched[0]
+    return ""
+
+
 def parse_repo_key(repo_key: str) -> tuple[str, str, str]:
     """gitcode:owner/repo → (provider, owner, repo)。无前缀时 provider 默认 'gitcode'。
 
@@ -672,7 +708,7 @@ def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
     return bool(_name) and _name.lower() == low_owner
 
 
-def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode",
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "",
                         owner_id: str = "", owner_owns_repo: "bool | None" = None) -> str:
     """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
@@ -701,6 +737,9 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     自建 GitLab 实例卡（``dialect: gitlab``）同理需在卡注册表内。
     """
     o = str(owner or "").strip()
+    _provider_hint = provider
+    if not _provider_hint and ":" in o:
+        _provider_hint = o.partition(":")[0].strip().lower()
     # Issue #5403：裸 owner 与 `provider:<owner>` 等价——校验前先归一前缀，
     # 避免前缀写法绕过 bot 判定、裸写法又被同名误杀。
     if ":" in o:
@@ -708,7 +747,8 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     r = str(repo or "").strip()
     if not o or not r or o in (".", "..") or r in (".", "..") or "/" in r:
         return REPO_IDENTITY_ERR_INVALID
-    if "/" in o and not _namespace_provider(provider or "gitcode"):
+    resolved_provider = _provider_hint or provider_for_repo(f"{o}/{r}")
+    if "/" in o and not _namespace_provider(resolved_provider or "gitcode"):
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
     if low in _RESERVED_OWNER_SEGMENTS:
@@ -907,7 +947,7 @@ def issue_web_url(repo_key: str, issue_number) -> str:
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
     seg = "-/issues" if _dialect_of(provider) == "gitlab" else "issues"
-    return f"https://{host}/{owner}/{repo}/{seg}/{issue_number}"
+    return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{seg}/{issue_number}"
 
 
 def pr_web_url(repo_key: str, pr_number) -> str:
@@ -915,7 +955,24 @@ def pr_web_url(repo_key: str, pr_number) -> str:
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
     path = "merge_requests" if _dialect_of(provider) == "gitlab" else "pulls"
-    return f"https://{host}/{owner}/{repo}/{path}/{pr_number}"
+    return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{path}/{pr_number}"
+
+
+def _scheme_for_provider(provider: str) -> str:
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+        if card is not None:
+            scheme = str(getattr(card, "scheme", "") or "").strip().lower()
+            if scheme in ("http", "https"):
+                return scheme
+            from urllib.parse import urlsplit
+            for field in ("api_base", "download_base"):
+                parsed = (urlsplit(str(getattr(card, field, "") or "")).scheme or "").lower()
+                if parsed in ("http", "https"):
+                    return parsed
+    except Exception:
+        pass
+    return "https"
 
 
 def _dialect_of(provider: str) -> str:

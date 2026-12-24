@@ -3795,3 +3795,8 @@ def _register_ops_routes() -> None:
 
 
 _register_ops_routes()
+
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+
+add_subgroup_routes(router)
+add_subgroup_routes(ops_router)
