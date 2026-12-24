@@ -221,16 +221,17 @@ def _quiet_token_probe(monkeypatch):
         lambda rk: type("L", (), {"level": "repo"})())
 
 
-def test_missing_grape_cli_blocks_task_start(monkeypatch, _quiet_token_probe):
+def test_missing_grape_cli_warns_without_blocking(monkeypatch, _quiet_token_probe, caplog):
+    # 缺 CLI 不再 fail-closed：agent 可按 skill 指导自行下载/安装 grape CLI，只告警留痕。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
-    with pytest.raises(dependency_check.DependencyError) as exc:
+    with caplog.at_level("WARNING"):
         dependency_check.validate_task_dependencies(_task(), "opencode")
 
-    msg = str(exc.value)
-    assert "grape" in msg
-    assert "not found" in msg
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("grape" in m and "not found" in m for m in msgs), msgs
+    assert any("runtime CLI dependency missing" in m for m in msgs), msgs
 
 
 def test_grape_cli_name_form_is_resolved_via_path(monkeypatch):
@@ -269,16 +270,16 @@ def test_unknown_cli_version_warns_without_blocking(monkeypatch, _quiet_token_pr
     assert any("version unverifiable" in r.getMessage() for r in caplog.records)
 
 
-def test_chat_role_also_requires_grape_cli(monkeypatch, _quiet_token_probe):
-    # chat 与其它 CLI 角色同口径：缺 CLI 同样 fail-closed（F3）。
+def test_chat_role_also_warns_on_missing_grape_cli(monkeypatch, _quiet_token_probe, caplog):
+    # chat 与其它 CLI 角色同口径：缺 CLI 同样告警留痕，但不阻断（F3）。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
-    with pytest.raises(dependency_check.DependencyError) as exc:
+    with caplog.at_level("WARNING"):
         dependency_check.validate_task_dependencies(
             _task(agent_type="chat", skill="", prompt="reply"), "opencode")
 
-    assert "grape" in str(exc.value)
+    assert any("'grape' not found for chat" in r.getMessage() for r in caplog.records)
 
 
 def test_stale_grape_cli_only_warns(monkeypatch, _quiet_token_probe, caplog):

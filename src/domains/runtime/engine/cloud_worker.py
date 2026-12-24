@@ -1938,18 +1938,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         session_id = task.get("runtime_session_id") or ""
 
         # F1：云沙箱物化/执行与端侧同口径——开跑前核对沙箱内 grape CLI。
-        # 缺 CLI 时技能命令必然失败，直接在启动入口失败并给出可读原因（不静默空跑）。
+        # 缺 CLI 只告警留痕，不阻断：agent 可按绑定 skill 的指导自行下载/安装 CLI。
         _cli = await asyncio.to_thread(probe_sandbox_cli, _sandbox)
         if _cli.get("status") == "missing":
             _cli_msg = (
                 "runtime CLI 'grape' not found in cloud sandbox "
                 f"(agent={task.get('agent_type') or '-'}); every command in the bound "
-                "skill runs through it, so the task cannot start. Install the worker CLI "
-                "in the sandbox image or put `grape` on PATH, then re-claim the task "
-                "(Issue #7052).")
+                "skill runs through it — not blocking: the agent may install/download "
+                "`grape` following the skill guidance (Issue #7052).")
             await _log("cli_dependency_missing", _cli_msg)
-            return {"_error": _cli_msg}
-        if _cli.get("status") == "stale":
+        elif _cli.get("status") == "stale":
             log.warning(
                 f"{_engine_tag}runtime CLI in sandbox {_cli.get('version') or 'unknown'} "
                 f"below intercept floor {_cli.get('floor') or '?'} (task={tid}): "
