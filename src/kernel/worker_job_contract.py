@@ -76,8 +76,8 @@ def claim_limit_max() -> int:
 # 值 = 5；用途：**已发布 settings 端点**（scan-templates / template check）的
 #   请求内等待上界——契约要求「成功路径返回真实结果」（A14），所以默认必须有界等待；
 #   超界才 additive 返回 status=queued（A4 的异步化兜底）。
-#   来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md
-#   对应项的测量方法>；实测状态：未测（需 Worker 回执 p95 与前端可接受空白时长）。
+#   来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md
+#   对应项的测量方法）；实测状态：未测（需 Worker 回执 p95 与前端可接受空白时长）。
 #   admin 内部入口（scan-templates / kill_sandbox）不受本默认影响：它们显式
 #   `reply_wait_sec=0`（来源 a：A4/<200ms 明确业务要求），入队即返回。
 # env WORKER_SYNC_REPLY_WAIT_SEC：空白/非法回落 5，<0 夹紧到 0；调用点走 sync_reply_wait_sec()。
@@ -128,11 +128,11 @@ CLAIM_LEASE_MAX_SEC = 3600
 #   实测状态：未测（按 job_type 失败率分布校准后回填 §10.22.13）。
 # env WORKER_JOB_MAX_ATTEMPTS：空白/非法回落 5，<1 夹紧；调用点走 max_attempts_default()。
 MAX_ATTEMPTS_DEFAULT = 5
-# 值 = (5, 15, 60, 300)；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>；
+# 值 = (5, 15, 60, 300)；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；
 #   实测状态：未测（失败后重试成功所需间隔分布 p95 定档，见 §10.22.13）。
 # env WORKER_JOB_RETRY_BACKOFF_SEC：逗号分隔整条覆盖；任一项非法 → 整条回落默认。
 RETRY_BACKOFF_SCHEDULE = (5, 15, 60, 300)
-# 值 = 600；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（须 ≥ 序列末档，否则退避被截平）；
+# 值 = 600；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（须 ≥ 序列末档，否则退避被截平）；
 #   实测状态：未测（同上）。
 # env WORKER_JOB_RETRY_BACKOFF_CAP_SEC：空白/非法回落 600，<1 夹紧。
 RETRY_BACKOFF_CAP_SEC = 600

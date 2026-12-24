@@ -10317,9 +10317,8 @@ def purge_terminal_sandbox_worker_jobs(retention_days: int = 90,
 # 指标 grape_sandbox_worker_jobs_total{job_type,status}：job_type 与台账同口径
 # （按 16 字符截断），status = enqueued / succeeded / failed；终态与入队分开计数，
 # 二者比率即「丢单率」。
-# 不变量：指标失败绝不阻断主流程——惰性注册、缺 prometheus_client 降级 None、
-# 递增异常只 debug。锚点复用同一 Counter 避免 DuplicateTimeseries；不复用
-# obs_counter 是因为它在 runtime 域内部，mgmt 直连即新增跨域引用。
+# 不变量：指标失败绝不阻断主流程——惰性注册、缺 prometheus_client 降级 None、递增异常只 debug。
+# 锚点复用同一 Counter 避免 DuplicateTimeseries（不复用 obs_counter：它在 runtime 域内部）。
 # 注：job 计数的收集器唯一定义在 src/kernel/sandbox_worker_metrics.py，本域不再
 # 自建 Counter（早期自建版与 kernel 同名注册冲突，ValueError 被吞后所有调用点
 # 静默 no-op）。`_bump_worker_job_metric` 直接委托 kernel `record_job_event`。

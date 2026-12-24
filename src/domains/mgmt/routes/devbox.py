@@ -459,12 +459,12 @@ def _reissue_guard(owner: str, scope: str):
 
 # ── 首次签发/换发跨进程互斥（P1-1）────────────────────────────────────────
 # 分布式锁 TTL（覆盖一次 relay mint 的最坏耗时：30s 外呼 + 落库/入队）。
-# 值 = 180；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（= 本文件 relay 外呼
+# 值 = 180；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（= 本文件 relay 外呼
 #   超时 30s × 6，覆盖「回收旧 Key + mint + 落库/入队」三段往返）；实测状态：未测。
 # env DEVBOX_MINT_LOCK_TTL_SEC：空白/非法回落 180；<1 夹紧。
 _MINT_LOCK_TTL_S = 180
 # 竞争等待预算：等待期覆盖「另一请求正在 mint」，拿到锁后复核并复用其产物。
-# 值 = 45.0；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（≥ 单次 mint 最坏 30s
+# 值 = 45.0；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（≥ 单次 mint 最坏 30s
 #   × 1.5，避免双倍等待且不让后来者无限排队）；实测状态：未测。
 # env DEVBOX_MINT_LOCK_WAIT_SEC：空白/非法回落 45；<1 夹紧。
 _MINT_LOCK_WAIT_S = 45.0

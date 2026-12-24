@@ -396,7 +396,7 @@ def _task_owner_rows(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 5. Issue #7484：live 行续租补写 provider_id
+# 5. 归属回填：live 行续租补写 provider_id
 # ---------------------------------------------------------------------------
 
 def _patch_sandbox_db(monkeypatch):
@@ -422,7 +422,7 @@ def _cred():
 def test_live_update_backfills_empty_provider_id(monkeypatch):
     """首报漏 provider_id 时，后续续租把它补上；已知值不被空上报抹掉。"""
     # 合并后状态上报强制 provider 作用域（sandbox_control 契约）；单库测试拓扑
-    # 没有 mgmt DSN，作用域读会 503——本用例只验证 #7484 归属回填。
+    # 没有 mgmt DSN，作用域读会 503——本用例只验证归属回填。
     monkeypatch.setattr(runtime_routes, "_credential_provider_ids",
                         lambda cred: {"prov-7484"})
     conn = _patch_sandbox_db(monkeypatch)

@@ -121,7 +121,7 @@ def _stats_entry():
     ("resource exhausted on provider", ssr.REASON_NO_MORE_RESOURCE, True),
     ("quota exceeded for tenant", ssr.REASON_QUOTA_EXCEEDED, True),
     ("insufficient quota", ssr.REASON_QUOTA_EXCEEDED, True),
-    # Issue #24：模板缺失是 provider 作用域失效，不是任务配置错误——应换引擎重试，
+    # 模板缺失是 provider 作用域失效，不是任务配置错误——应换引擎重试，
     # 不再按 user_config 直接判死。
     ("template tpl-qa not found", ssr.REASON_PROVIDER_TEMPLATE, True),
     ("no such template: x", ssr.REASON_PROVIDER_TEMPLATE, True),

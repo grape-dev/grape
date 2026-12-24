@@ -213,7 +213,7 @@ def test_provider_config_rows_dict_and_provider_uid_column_probe():
         ("p1", "provider-1", "cubesandbox", "https://cube.test", "enc:key", "{}", 1, 10,
          0, "tester", "legacy"))
     lrows = repo.provider_config_rows(legacy.cursor())
-    # 旧库缺列：常量 '' 降级，不 1146（Issue #5011）。
+    # 旧库缺列：常量 '' 降级，不 1146（兼容旧库拓扑）。
     assert lrows[0]["provider_uid"] == ""
 
 

@@ -24,7 +24,7 @@ from src.kernel.env_values import env_int
 
 # 活跃句柄上限：只是为了不让极端情况下的任务堆积无界占用内存；超限仍然执行
 # 任务，只是不再纳入句柄集合（并在日志里留一条 warning）。
-# 值 = 256；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（仅是句柄追踪上限，
+# 值 = 256；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（仅是句柄追踪上限，
 #   任务本身不受影响）；实测状态：未测（后台任务并发峰值实测后定档，见 §10.22.13）。
 # env BACKGROUND_MAX_TRACKED：空白/非法回落 256，<1 夹紧。
 _MAX_TRACKED = 256

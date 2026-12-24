@@ -123,7 +123,7 @@ def test_p1_6_contrast_tokens_meet_aa():
     page = _gw_bundle()
     # Light health green (可用 / 能力完整 / 执行器).
     assert "--gw-green: #15803d;" in page
-    # Dark health green and blue text (over #303033 card).
+    # Dark health green and blue text (on dark card colour 303033).
     assert re.search(r"\[data-theme-mode='dark'\]\)?\s*\{.*?--gw-green: #5ee08a;", page, re.S)
     assert re.search(r"\[data-theme-mode='dark'\]\)?\s*\{.*?--gw-blue-2: #4da3ff;", page, re.S)
 

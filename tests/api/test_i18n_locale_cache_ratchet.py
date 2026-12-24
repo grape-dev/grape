@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-# 2026-12-23（PR #4478 复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
+# 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
 LOCALE_FINGERPRINT = '062cb6a6c1ed3375'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
@@ -57,7 +57,7 @@ LOCALE_FINGERPRINT = '062cb6a6c1ed3375'
 # 2026-12-23：Loop 阶段文案去掉「需求」前缀（理解/实施/验证），四页同步抬档。
 # 2026-12-23 轮1219-2 第3次吸收：dev 10ae4865ce（Loop 卡片/表格视图）合入后与
 # 本轮 1219-2 词条并集成一棵树（双侧独立抬档，并集再抬一档），重算指纹。
-# 2026-12-24（PR #4478 同步 dev e260c6bee3）：dev 侧 269/…-3/222 与 PR 侧 271/…-7/224 的
+# 2026-12-24（同步 dev e260c6bee3 基线）：dev 侧 269/…-3/222 与 PR 侧 271/…-7/224 的
 # 语言包并集成一棵树（双侧独立抬档 → 并集再抬一档）：index 271→272 / admin -7→-8 /
 # register,forgot 224→225，并重算 LOCALE_FINGERPRINT。
 # 2026-12-23：本轮 admin 全局 Worker 合入后 locales 相对 dev 2306b9b468 变化，

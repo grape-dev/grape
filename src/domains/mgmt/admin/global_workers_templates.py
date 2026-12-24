@@ -35,7 +35,7 @@ router = APIRouter()
 # 全部 probe/scan 历史，不设上限时这条列表读会随历史线性放大（评审 F5：加 LIMIT）。
 # 500 条覆盖「模板数 × 最近若干轮」的常见规模；更老的 job 只影响历史回看，不影响
 # 每个模板的最近一次状态（ORDER BY created_at DESC 保证最近行优先进入窗口）。
-# 值 = 500；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>；实测状态：未测（模板数分布
+# 值 = 500；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；实测状态：未测（模板数分布
 #   与页签轮询窗口实测后定档，见 §10.22.13）。
 # env TEMPLATE_JOB_LOOKUP_LIMIT：空白/非法回落 500，<1 夹紧。
 _TEMPLATE_JOB_LOOKUP_LIMIT = 500

@@ -183,7 +183,7 @@ def sandbox_orphan_reason(*, state, task_status, last_refresh_at, now_iso,
 #   宽限 + 15min 轮询」兜底口径；实测状态：未测（收尾两跳间隔 p95 回填 §10.22.13）。
 # env CLOUD_SANDBOX_DESYNC_GRACE_S：空白/非法回落 120；低于下限 → 夹紧到下限。
 DEFAULT_DESYNC_GRACE_S = 120
-# 值 = 30；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（防「秒级误配」的硬地板，
+# 值 = 30；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（防「秒级误配」的硬地板，
 #   本身不是业务阈值）；实测状态：未测（需收尾两跳最短耗时分布，见 §10.22.13）。
 # env CLOUD_SANDBOX_DESYNC_GRACE_MIN_S：空白/非法回落 30；<1 夹紧。
 DESYNC_GRACE_MIN_S = 30

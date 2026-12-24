@@ -100,7 +100,7 @@ PUBLIC_FIELDS = (
 WORKER_CAPABILITY_DOC = "docs/design/global-workers.md"
 CAPABILITY_SOURCE_HEARTBEAT = "heartbeat"
 CAPABILITY_SOURCE_UNKNOWN = "unknown"
-# 值 = 2；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（能力快照陈旧判据 =
+# 值 = 2；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（能力快照陈旧判据 =
 #   2 × 心跳窗口：容一次心跳丢失 + 抖动；倍数本身无业务/标准出处）；
 #   实测状态：未测（待测：心跳丢失后能力快照恢复时距分布，回填 §10.22.13）。
 # env WORKER_CAPABILITY_STALE_HEARTBEATS：空白/非法回落 2；<1 夹紧。
@@ -112,7 +112,7 @@ UPGRADE_REQUIRED = "upgrade_required"
 UPGRADE_UNKNOWN = "unknown"
 
 _CONNECTION_JOB_TYPES = ("health", "observe")
-# 值 = 1800；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（= 连接态探测周期 +
+# 值 = 1800；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（= 连接态探测周期 +
 #   一次探测往返的保守上界，非业务/标准规定）；实测状态：未测
 #   （待测：health/observe 回报间隔 p95，回填 §10.22.13）。
 # env PROBE_CONNECTION_FRESH_SEC：空白/非法回落 1800；<60 夹紧（沿用原下限）。
