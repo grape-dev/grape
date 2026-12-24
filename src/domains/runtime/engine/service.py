@@ -13497,23 +13497,6 @@ def _task_pool_engine_source(c, task_id: str) -> str:
         return ""
 
 
-def _degrade_pool_source_to_global(c, task_id: str, engine_ids: list, reason_code: str):
-    """Issue #5512/#5935：系统自动绑定（source=auto）不可认领 → 释放名单改派全局池。
-
-    只降一次（置 pool_engine_source='degraded'，清空 pool_engine_ids）；result_text
-    记录降级原因（``broadcast_disabled`` 等）供审计。调用方已持有 db_lock。
-    """
-    _now = datetime.now(timezone.utc).isoformat()
-    c.execute(
-        "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
-        "result_text=COALESCE(NULLIF(result_text,''), ?) WHERE id=? AND status='queued'",
-        (f"[degraded] bound engines {engine_ids} {reason_code or 'unclaimable'} at "
-         f"{_now}; released to global pool (source=auto, local-claimer design)", task_id))
-    _rt_db.commit()
-    log.info(f"_check_stale_queued_tasks: engine(s) {engine_ids} {reason_code or 'unclaimable'}, "
-             f"source=auto -> degraded release task {task_id} to global pool")
-
-
 def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_repo, task_uid,
                                       task_source, require_broadcast,
                                       explicit=False, hard_expired=False) -> bool:
@@ -13703,42 +13686,6 @@ def _consecutive_unclaimed_streak_by_binding(c, engine_ids, agent_type: str,
         else:
             break
     return streak
-
-
-def _release_stuck_binding_to_global(c, task_id: str, streak: int, threshold: int,
-                                     engine_ids, scene_id: str, agent_type: str,
-                                     reason_bucket: str) -> bool:
-    """Issue #5512：绑定可用但持续无人 claim → 释放池绑定为全局池并留痕。
-
-    仅在绑定已有连续 unclaimed 史（>= 阈值）时调用，避免首轮抖动误降级；保留
-    ``source=degraded`` 审计标记，不暂停订阅。Lock contract：调用方已持有 db_lock。
-    """
-    try:
-        c.execute("SELECT pool_engine_source FROM agent_tasks WHERE id=?", (task_id,))
-        _r = c.fetchone()
-        _src = (_r[0] or "") if _r else ""
-        if _src not in ("scene", ""):
-            return False
-        _where = (f"scene={scene_id}" if scene_id else
-                  f"engines={_binding_key(engine_ids)}")
-        c.execute(
-            "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
-            "result_text=COALESCE(NULLIF(result_text,''), ?) "
-            "WHERE id=? AND status='queued'",
-            (f"[degraded] {streak} consecutive unclaimed (>= {threshold}) for {_where} "
-             f"agent={agent_type}, reason={reason_bucket} at "
-             f"{datetime.now(timezone.utc).isoformat()}; rebind available engines "
-             f"(Issue #5512)", task_id))
-        if c.rowcount <= 0:
-            return False
-        _rt_db.commit()
-        log.warning(f"_check_stale_queued_tasks: {_where} agent={agent_type} "
-                    f"{streak} consecutive unclaimed -> degrade task {task_id} to global pool "
-                    f"(Issue #5512)")
-        return True
-    except Exception as e:
-        log.warning(f"_release_stuck_binding_to_global failed for {task_id}: {e}")
-        return False
 
 
 def _iter_locked_rows(ids, fetch_row):

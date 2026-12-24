@@ -381,7 +381,8 @@ def set_credential(user_id: "int | str", provider: str, config: dict, kind: str 
         log.warning(f"Set credential failed: {e}")
         return False
 
-def get_credentials(user_id: "int | str", include_unreadable: bool = False) -> list[dict]:
+def get_credentials(user_id: "int | str", include_unreadable: bool = False,
+                    read_only: bool = False) -> list[dict]:
     """获取用户凭据（D32-补丁：从 user_credentials 表 + external_identities 读，不查 user_accounts）
 
     A2：返回 kind 维度；双写期旧复合键行（provider 形如 `<name>_pat/_oauth` 且
@@ -392,14 +393,25 @@ def get_credentials(user_id: "int | str", include_unreadable: bool = False) -> l
     持老语义（调用方只看到"能用的凭据"），需要"配了但坏了"这个中间态的地方
     （平台关系/项目页/凭据页）显式打开——否则用户看到的是"你没配置"，而不是
     "你的配置坏了，请重新配置"。
+
+    read_only（Issue #7401）：请求只读路径传 True，user_credentials 段改走免锁
+    只读短连接，避免长事务持 ``db_lock`` 时把读请求一起排队；写事务内需同事务
+    可见性的调用保持默认 False。
     """
     result = []
     # 1. user_credentials 表（huawei_cloud/codearts/feishu 等非 OAuth 凭据）
-    with db_lock:
-        c = _mg_db.cursor()
-        c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
-                  "FROM user_credentials WHERE user_id=?", (user_id,))
-        rows = c.fetchall()
+    if read_only:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
+                      "FROM user_credentials WHERE user_id=?", (user_id,))
+            rows = c.fetchall()
+    else:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT provider, COALESCE(kind,''), config_json, COALESCE(updated_at,'') "
+                      "FROM user_credentials WHERE user_id=?", (user_id,))
+            rows = c.fetchall()
     # QA R2（2026-11-13）：与 get_credential 同口径——归位行与旧复合键行按 updated_at
     # 取较新者。原实现"归位行存在就隐藏旧键行"，在回退窗口（旧实例只写旧键）会一直
     # 显示 stale 值，列表侧与单点读不一致。
@@ -856,21 +868,6 @@ def _cleanup_usage_log_retention() -> None:
         pass
 
 
-def _ensure_managed_repo_diagnostic_columns(conn) -> None:
-    """幂等补托管诊断列（Issue #2126 / #6642）。
-
-    列已在位就是目标状态：先探列跳过已存在项，探列与 ALTER 之间另一进程先补上的
-    1060 同样按达成处理；真实失败留 warning、不中断启动。
-    """
-    from src.kernel.ddl_safety import ensure_column
-    c = conn.cursor()
-    for _col in ("host_step", "host_error", "host_updated_at"):
-        try:
-            ensure_column(c, "managed_repos", _col, "TEXT DEFAULT ''")
-        except Exception as _e:
-            log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
-
-
 def init_db():
     """初始化用户相关表（幂等）。
 
@@ -909,7 +906,19 @@ def init_db():
             except Exception:
                 pass
         if not _mr_is_view and not _own_tbl.should_skip("managed_repos"):
-            _ensure_managed_repo_diagnostic_columns(db)
+            try:
+                existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
+            except Exception as exc:
+                log.warning("managed_repos 列探测失败，逐列尝试补充诊断列: %s", exc)
+                existing = set()
+            for _col in ("host_step", "host_error", "host_updated_at"):
+                if _col in existing:
+                    continue
+                try:
+                    db.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
+                except Exception as _e:
+                    # 幂等：列已存在属预期；其它失败需留痕（#2126 透明化方向，不外抛中断启动）
+                    log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
         # oauth_states 的建表已在上面的守卫循环里（owner=mgmt）；这里不再重复执行，
         # 否则非 owner 进程会绕过守卫，在自己的库里建出空壳（2026-11-15 实测：
         # worker/event 的 init_db() 只重建 oauth_states 一张，正是这一行）。
@@ -1881,8 +1890,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
         # C3：after 取**实际落库值** `_final_secret`，不用调用方请求的明文——列缺失/
         # 写库降级的分支里 webhook_secret 根本没写进去，按请求值判会落一条假的
         # secret_written（可观测性语义错）。
-        _secret_before_plain = _decode_webhook_secret(_secret_before)
-        _secret_after_plain = _decode_webhook_secret(_final_secret)
+        _secret_before_plain = _decode_webhook_secret(_secret_before, repo_key=repo_key)
+        _secret_after_plain = _decode_webhook_secret(_final_secret, repo_key=repo_key)
         _audit_managed_secret_change(repo_key, _secret_before_plain, _secret_after_plain)
         return True
     except Exception as e:
@@ -1931,8 +1940,8 @@ def get_repo_scene(repo_key: str) -> str:
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
             c.execute("SELECT dev_scene FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             _scene = (row[0] or "") if row else ""
@@ -2378,6 +2387,7 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         "host_user_id": (r[20] or "") if len(r) > 20 else "",
     } for r in rows]
 
+
 def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
     """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
 
@@ -2438,15 +2448,40 @@ def _rebuild_webhook_with_bot_token(repo_key: str, bot_token: str, provider: str
     _old_hook_id = _get_managed_webhook_id(repo_key)
     if _old_hook_id:
         try:
-            create_provider(provider).remove_webhook(bot_token, owner, repo_name, _old_hook_id)
+            _removed = create_provider(provider).remove_webhook(
+                bot_token, owner, repo_name, _old_hook_id)
         except Exception as _re:
             log.warning(f"_rebuild_webhook_with_bot_token: remove old webhook failed for {repo_key}: {_re}")
+            return ""
+        if not _removed:
+            log.warning(f"_rebuild_webhook_with_bot_token: remove old webhook returned false for {repo_key}")
             # 删旧失败 → 不继续建新（旧 webhook 仍在，新建会创建第二个）
             return ""
     # 用 bot token 建新 webhook（凭据形态由各 provider 端口内聚）
+    # 2026-12-19：默认 random 模式下 password 用仓库级随机密钥并落库（回读确认），
+    # 不再把 bot token 当 hook password；legacy 模式才保持历史形态。
     try:
-        return str(create_provider(provider).setup_repo_webhook(
-            bot_token, owner, repo_name, _wh_url))
+        from src.domains.mgmt.user.repo_manager import new_webhook_secret
+        _secret = new_webhook_secret()
+        _prov2 = create_provider(provider)
+        _new_hook_id = str(_prov2.setup_repo_webhook(
+            bot_token, owner, repo_name, _wh_url, webhook_secret=_secret))
+        if _new_hook_id and _secret:
+            if not set_managed_repo_webhook_secret(repo_key, _secret, actor_user_id="rebuild"):
+                log.error(f"_rebuild_webhook_with_bot_token: persist secret readback mismatch {repo_key}; "
+                          f"removing new hook {_new_hook_id}")
+                try:
+                    _rolled = _prov2.remove_webhook(bot_token, owner, repo_name, int(_new_hook_id))
+                except Exception as _rh:
+                    log.error(f"_rebuild_webhook_with_bot_token: rollback new hook FAILED for {repo_key}; "
+                              f"orphan hook {_new_hook_id} may remain upstream: {_rh}")
+                else:
+                    if _rolled is False or _rolled is None:
+                        log.error(f"_rebuild_webhook_with_bot_token: rollback new hook FAILED for {repo_key}; "
+                                  f"remove_webhook returned {_rolled!r} for orphan hook {_new_hook_id}")
+                return ""
+            _upsert_repo_credential(None, repo_key, "webhook", _secret)
+        return _new_hook_id
     except Exception as _se:
         log.error(f"_rebuild_webhook_with_bot_token: setup new webhook FAILED for {repo_key}: {_se}")
         return ""
@@ -2519,6 +2554,8 @@ def update_managed_repo_bot_token(repo_key: str, bot_token: str) -> dict:
     # 统一入口：写 token + 清 host_user_id + 清 webhook_secret + 写 webhook_id
     _update_repo_bot_token(repo_key, bot_token, provider,
                            webhook_token=bot_token, webhook_id=_new_hook_id,
+                           # Issue #5374/F1：随机密钥路径不得清空 webhook_secret
+                           preserve_webhook_secret=True,
                            # Issue #4241：重建成功时同步记录实际注册地址，供漂移判定
                            webhook_url=(_webhook_url_for_provider(get_webhook_url(), provider)
                                         if _new_hook_id else ""))
@@ -2670,7 +2707,10 @@ def _repo_bot_token_value(repo_key: str) -> str:
                 # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
                 row = _insight_public.repo_credential_meta(repo_key, "bot")
                 if row:
-                    return _decrypt_repo_secret(row[0] or "")
+                    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                    _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
+                    if _tok:
+                        return _tok
             except Exception:
                 pass
             return ""
@@ -2836,7 +2876,8 @@ def _platform_bot_token(provider: str) -> str:
     if not enc:
         return ""
     try:
-        return _decrypt_repo_secret(enc) or ""
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(enc, field="bot_token", repo_key=f"{provider}:") or ""
     except Exception:
         return ""
 
@@ -2850,6 +2891,7 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
     enc = _platform_bot_row(provider).get("token_enc") or ""
     if not enc:
         return False
+    # 本函数必须区分「解密失败」与「未配置」，故不能走吞异常的 decrypt_field_or_empty
     try:
         return not (_decrypt_repo_secret(enc) or "")
     except Exception:
@@ -3700,7 +3742,10 @@ def get_platform_webhook_token(repo_key: str) -> str:
             c = _mg_db.cursor()
             c.execute(f"SELECT {col} FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
-        return _decrypt_repo_secret(row[0] or "") if row else ""
+        if not row:
+            return ""
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(row[0] or "", field="webhook_token", repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_platform_webhook_token: read failed ({repo_key}): {e}")
         return ""
@@ -3728,7 +3773,7 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
             c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             _mg_db.commit()
-        ok = bool(row and _decode_webhook_secret(str(row[0] or "")) == str(secret))
+        ok = bool(row and _decode_webhook_secret(str(row[0] or ""), repo_key=repo_key) == str(secret))
         _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_written", ok,
                                     actor_user_id=actor_user_id)
         return ok
@@ -3811,7 +3856,7 @@ def get_webhook_secret(repo_key: str) -> str:
                 _raw_ws = row[0]
     except Exception as e:
         log.warning(f"get_webhook_secret: query managed_repos failed: {e}")
-    return _decode_webhook_secret(_raw_ws)
+    return _decode_webhook_secret(_raw_ws, repo_key=repo_key)
 
 def get_webhook_verify_token(repo_key: str) -> str:
     """R20.12.1: 获取 webhook 验证用的 token/password。不走 TokenResolver，独立查询。
@@ -3837,7 +3882,7 @@ def get_webhook_verify_token(repo_key: str) -> str:
         log.warning(f"get_webhook_verify_token: query webhook_secret failed: {e}")
     # Issue #5374 C1：锁外解密；解不开按未配置 → 继续回落平台列
     if _raw_ws:
-        _dec_ws = _decode_webhook_secret(_raw_ws)
+        _dec_ws = _decode_webhook_secret(_raw_ws, repo_key=repo_key)
         if _dec_ws:
             return _dec_ws
     # 2. 查 webhook_token_field（路径 A bot token 写入的 webhook password）
@@ -3849,7 +3894,14 @@ def get_webhook_verify_token(repo_key: str) -> str:
             c.execute(f"SELECT {_wt_field} FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
             if row and row[0]:
-                return row[0]
+                # 2026-12-19（明文回填配套）：本列可能已是 N3 信封密文。直接返回密文会让
+                # HMAC/token 比对恒失败（该仓投递全量 403）。读侧统一经解密口：
+                # 历史明文无分隔符 → 原样返回，密文 → 解密，解不开 → 空（回落下一档）。
+                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                _wt = decrypt_field_or_empty(row[0], field="webhook_token", repo_key=repo_key)
+                if _wt:
+                    return _wt
+                # 解不开或为空 → 继续第 3 档旧 bot token 回落（与注释语义一致）
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query {_wt_field} failed: {e}")
     # 3. fallback：兼容旧数据（未迁移的仓库）
@@ -4149,13 +4201,15 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
 
 def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitcode",
                            webhook_token: str = "", webhook_id: str = "",
-                           webhook_url: str = ""):
+                           webhook_url: str = "", preserve_webhook_secret: bool = False):
     """Issue #372 §13.2: 写入 managed_repos 的 bot token 字段（路径 B → A 升级用）。
 
     写入后 get_repo_token_with_refresh 第 2 步自动命中，pipeline 切路径 A。
     Issue #372 §25: 同时清 host_user_id=0，消除语义混合状态。
-    R14.1: 同时写入 webhook_token + webhook_id + 清 webhook_secret，
-    确保升级后 webhook 验证用 bot token（而非已被清空的旧随机密钥）。
+    R14.1: 历史行为写 webhook_token + webhook_id + 清 webhook_secret；
+    Issue #5374/F1：随机密钥重建路径传 preserve_webhook_secret=True，保留库内
+    webhook_secret（与上游 hook password 同值），清空 webhook_token 列，rc webhook
+    行同步随机密钥，绝不让 token 顶替 hook password。
     R16.3.3: 同时清除 bot_token_status 过期标记（新 token 写入时短路自动解除）。
     """
     from src.kernel.repo_key import to_repo_key
@@ -4189,6 +4243,10 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
         # 但**不清 webhook_secret**——否则读路径 secret 优先立刻退化为平台列 token，
         # 与上游 hook 的随机密钥错位 → 投递全量 403。
         _owner_mode = _owner_webhook_provider(provider)
+        # CS7-02：锁内不做加解密；锁外先取原始快照并解密。锁内用未解密原值比对
+        # 确认快照未过期（轮换任务可能并发更新 webhook_secret），过期则不回写旧值。
+        _raw_secret_before = _get_raw_managed_webhook_secret(repo_key) if preserve_webhook_secret else ""
+        _current_webhook_secret = _decode_webhook_secret(_raw_secret_before, repo_key=repo_key) if preserve_webhook_secret else ""
         with db_lock:
             c = _mg_db.cursor()
             if _card_cols:
@@ -4205,19 +4263,34 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
                          _wh_id, repo_key),
                     )
                 else:
-                    # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
-                    c.execute(
-                        f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
-                        f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
-                        (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
-                         _wh_id, repo_key),
-                    )
+                    if preserve_webhook_secret:
+                        c.execute(
+                            f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', "
+                            f"bot_token_status='', {_wt_col}='', webhook_id=? WHERE repo_key=?",
+                            (_encrypt_repo_secret(bot_token), _wh_id, repo_key),
+                        )
+                    else:
+                        # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
+                        c.execute(
+                            f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
+                            f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
+                            (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
+                             _wh_id, repo_key),
+                        )
             else:
-                c.execute(
-                    "UPDATE managed_repos SET host_user_id='', webhook_secret='', "
-                    "bot_token_status='', webhook_id=? WHERE repo_key=?",
-                    (_wh_id, repo_key),
-                )
+                # F4/D106：rc 单写平台的基线列更新（token 值不进列）
+                if preserve_webhook_secret:
+                    c.execute(
+                        "UPDATE managed_repos SET host_user_id='', "
+                        "bot_token_status='', webhook_id=? WHERE repo_key=?",
+                        (_wh_id, repo_key),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE managed_repos SET host_user_id='', webhook_secret='', "
+                        "bot_token_status='', webhook_id=? WHERE repo_key=?",
+                        (_wh_id, repo_key),
+                    )
             # D98→D99（2026-11-08）：补写 rc——手动设置/auto_upgrade 路径 A 的
             # rc 权威面同步（any_repo_credential_for_repos 等 rc-only 读者）。
             # cred_type 归一='bot'（D99 值域，无平台名）；两步法 upsert
@@ -4228,7 +4301,24 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
             _upsert_repo_credential(c, repo_key, "bot", bot_token)
             # D99 收口补漏：webhook token 同步写 rc（cred_type='webhook'，N3 加密）——
             # 全局换发链同仓换 webhook token，rc 权威面不能只覆盖 bot 一类
-            _wv = webhook_token or bot_token or ""
+            _secret_stable = True
+            if preserve_webhook_secret:
+                try:
+                    _raw_now = c.execute(
+                        "SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1",
+                        (repo_key,)).fetchone()
+                    _raw_now = str((_raw_now or ("",))[0] or "")
+                    _secret_stable = (_raw_now == _raw_secret_before)
+                except Exception as _re:
+                    log.warning(f"_update_repo_bot_token: verify webhook_secret snapshot failed "
+                                f"({repo_key}): {_re}")
+                    _secret_stable = False
+                _wv = _current_webhook_secret if _secret_stable else ""
+                if not _secret_stable:
+                    log.warning(f"_update_repo_bot_token: webhook_secret changed concurrently for "
+                                f"{repo_key}; skip stale rc webhook write")
+            else:
+                _wv = webhook_token or bot_token or ""
             if _wv:
                 _upsert_repo_credential(c, repo_key, "webhook", _wv)
             # F4/D106（评审新增①）：rc 单写平台（卡列空）写 rc 成功后，同一事务
@@ -4322,13 +4412,15 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
                 # webhook 重建失败：token 写入但 webhook 可能不工作
                 # 仍计为 upgraded（bot 协作者已邀请成功），但标记 webhook 重建失败
                 _update_repo_bot_token(_rk, bot_token, provider,
-                                       webhook_token=bot_token, webhook_id="")
+                                       webhook_token=bot_token, webhook_id="",
+                                       preserve_webhook_secret=True)
                 upgraded += 1
                 _webhook_rebuild_failed = getattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', 0) + 1
                 setattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', _webhook_rebuild_failed)
             else:
                 _update_repo_bot_token(_rk, bot_token, provider,
                                        webhook_token=bot_token, webhook_id=_new_hook_id,
+                                       preserve_webhook_secret=True,
                                        # Issue #4241：同步记录实际注册地址
                                        webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
                 upgraded += 1
@@ -4471,13 +4563,14 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
     # ===== 锁外：解密 / rc 回落 =====
     if _kind == "secret":
         # Issue #5374 C1：读侧解密（历史明文原样返回；解不开按未配置 → 回落 rc）
-        _dec = _decode_webhook_secret(_raw)
+        _dec = _decode_webhook_secret(_raw, repo_key=_rc_key)
         if _dec:
             return _dec
         return get_repo_credential_value(_rc_key, "webhook") or ""
     if _kind == "column":
         # N3：列值通道加密，读侧解密；空值时 S85 列冻结补漏——rc 回落
-        _tok = _decrypt_repo_secret(_raw)
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        _tok = decrypt_field_or_empty(_raw, field="webhook_token", repo_key=_rc_key)
         if _tok:
             return _tok
         return get_repo_credential_value(_rc_key, "webhook") or ""
@@ -7996,12 +8089,12 @@ def get_webhook_secret_by_repo_key_any(full_name: str, provider: str = "") -> st
             if _rk:
                 # 串仓隔离：精确 repo_key 单查（不遍历其他平台行）
                 # Issue #5374 C1：kernel 层只做列映射（不引 domains 依赖），域内解密
-                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "")
+                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "", repo_key=_rk)
                 if _d_ws:
                     return _d_ws
                 return ""
             for d in _mrr.find_by_full_name_any_provider(session, full_name):
-                _d_ws = _decode_webhook_secret(d.webhook_secret or "")
+                _d_ws = _decode_webhook_secret(d.webhook_secret or "", repo_key=getattr(d, "repo_key", "") or "")
                 if _d_ws:
                     return _d_ws
     except Exception as e:
@@ -8159,7 +8252,10 @@ def get_repo_credential_value(repo_key: str, cred_type: str) -> str:
     N3：返回前统一解密（历史明文行经 decrypt 明文兼容原样返回）。"""
     try:
         # 凭据表归 insight：单条读取走该域原语（未解密，由本函数统一解密）
-        return _decrypt_repo_secret(_insight_public.repo_credential_value(repo_key, cred_type))
+        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+        return decrypt_field_or_empty(
+            _insight_public.repo_credential_value(repo_key, cred_type),
+            field=cred_type or "repo_credential", repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_repo_credential_value failed: {e}")
         return ""

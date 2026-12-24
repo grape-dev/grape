@@ -1972,7 +1972,7 @@ def detect_concurrent_running_overlaps(
     window = max(int(audit_window_seconds or 0), 1)
     cutoff = db_now_str(-window)
     lookback = db_now_str(-max(int(lookback_seconds or 0), window))
-    _tl = SYSTEM_TRACE_EVENT_TYPES
+    _tl = tuple(SYSTEM_TRACE_EVENT_TYPES)
     _tl_ph = ",".join("?" * len(_tl))
     groups = []
     try:
@@ -1983,8 +1983,8 @@ def detect_concurrent_running_overlaps(
                 "WHERE status IN ('running','dispatched') AND created_at >= ? "
                 "AND event_type NOT IN (" + _tl_ph + ") "
                 "GROUP BY repo_key, issue_id, agent_type HAVING COUNT(*) > 1",
-                (lookback,))
-            _pc = db.cursor()
+                (lookback, *_tl))
+            _mc = db.cursor()
             while True:
                 row = c.fetchone()
                 if not row:
@@ -2029,6 +2029,190 @@ def detect_concurrent_running_overlaps(
                                  issue_id=item["issue_id"])
         except Exception as _ae:  # noqa: BLE001
             log.warning(f"detect_concurrent_running_overlaps audit failed: {_ae}")
+    return found
+
+
+def _age_seconds_from_iso(value) -> int:
+    """UTC ISO 时刻到现在的秒数；坏值返回 0（只影响审计里的 elapsed 文案）。
+
+    ``events.started_at`` 由执行侧写成 naive UTC（``direct_executor`` 的
+    ``utcnow().isoformat()``），必须按 UTC 解析：``health.parse_dt`` 会把 naive 值
+    当 MySQL 墙钟（CST），elapsed 会偏差一个时区。
+    """
+    from datetime import timezone as _timezone
+    try:
+        _dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return 0
+    if _dt.tzinfo is None:
+        _dt = _dt.replace(tzinfo=_timezone.utc)
+    return max(int(time.time() - _dt.timestamp()), 0)
+
+
+def _stale_candidate_page(stale_cut, lookback, page_size, after=None) -> list | None:
+    """单页在途超时候选，按 ``(started_at, seq)`` 升序的 keyset 翻页。
+
+    ``after`` 为上一页末行的 ``(started_at, seq)``；失败返回 ``None``（调用方整轮
+    放弃判定，宁可下一轮再扫）。逐行 ``fetchone``，不在 ``db_lock`` 内整批拉取。
+    """
+    _tl = SYSTEM_TRACE_EVENT_TYPES
+    _tl_ph = ",".join("?" * len(_tl))
+    rows = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            if after is None:
+                c.execute(
+                    "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
+                    "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
+                    "AND started_at < ? AND created_at >= ? "
+                    "AND event_type NOT IN (" + _tl_ph + ") "
+                    "ORDER BY started_at, seq LIMIT ?",
+                    (stale_cut, lookback, *_tl, page_size))
+            else:
+                c.execute(
+                    "SELECT seq, repo_key, issue_id, agent_type, started_at FROM events "
+                    "WHERE status='running' AND started_at IS NOT NULL AND started_at != '' "
+                    "AND started_at < ? AND created_at >= ? "
+                    "AND (started_at > ? OR (started_at = ? AND seq > ?)) "
+                    "AND event_type NOT IN (" + _tl_ph + ") "
+                    "ORDER BY started_at, seq LIMIT ?",
+                    (stale_cut, lookback, after[0], after[0], after[1], *_tl, page_size))
+            while True:
+                row = c.fetchone()
+                if not row:
+                    break
+                rows.append(row)
+    except Exception as e:
+        log.warning(f"detect_stale_running_events query failed: {e}")
+        return None
+    return rows
+
+
+def _stale_probe_active(seqs) -> set | None:
+    """seqs 中仍有在途任务的事件集合；探活失败返回 ``None``。
+
+    读入口走清扫器同一条 ``_sweep_cursor``（自有 DSN 时独立连接，单库拓扑下短
+    ``db_lock``）：批量 task/心跳查询不得在裸共享主连接上进行——SQLite 单库下
+    会与持 ``db_lock`` 的写/commit 交错。判定口径与
+    ``cleanup.sweep_stuck_events_once`` 共用一个实现。
+    """
+    from src.domains.runtime.engine import cleanup as _cleanup
+    try:
+        with _cleanup._sweep_cursor() as c:
+            return _cleanup.event_seqs_with_active_tasks(c, seqs)
+    except Exception as e:
+        log.warning(f"detect_stale_running_events liveness query failed: {e}")
+        return None
+
+
+def detect_stale_running_events(
+        threshold_seconds: int | None = None,
+        audit_window_seconds: int | None = None,
+        lookback_seconds: int | None = None,
+        scan_limit: int = _STALE_RUNNING_SCAN_LIMIT) -> list:
+    """巡检单条在途超时（Issue #7435）：独立告警 + 审计 + 回收。
+
+    重叠巡检只看同组 ≥2 条，单条 running 长期不收敛在噪声里没有出口。这里按
+    ``started_at`` 超阈值且无在途任务判死：输出 ``A2A_STALE_RUNNING_ALERT``、
+    落 ``event_skipped(event_type='stale_running')`` 审计，再交 ``cleanup``
+    既有清扫器路径回收终态（不另立状态机）。
+
+    ``started_at`` 缺失/为空的事件由清扫器「未开始」分支处理，不在这里判死：
+    ``started_at`` 是 UTC ISO，``created_at`` 是存储层墙钟，混比会错位。
+
+    扫描按 ``(started_at, seq)`` 升序 keyset 翻页，每页探活在途任务后才翻下一页：
+    活跃过滤不进 SQL（pending_self_report 判活是 Python 侧双轨判定），靠翻页保证
+    「最老的一批仍持有在途任务」不把后面的判死事件饿死在窗口外。单轮取
+    ``scan_limit`` 条判死、最多 ``_STALE_RUNNING_SCAN_PAGES`` 页候选，探活与回收
+    都在候选查询的锁段之外，单轮有界。
+
+    回看深度必须**大于**阈值：已超阈的候选不可能在 ``now - threshold`` 之后创建，
+    ``created_at >= lookback`` 一旦浅于阈值就把候选全裁掉、巡检静默失效，故取
+    ``max(独立回看窗, 2×阈值)``。
+
+    告警只是 ``sweep_stuck_events_once`` 的后备：清扫器每 15min 一轮、按 30min 判据
+    静默回收同类事件，正常运行下本巡检基本不会先于它命中；仍在途的事件不在这里判死
+    ／告警（回收会与仍存活的执行流重复），那类由 ``stall_observe`` 的停滞可观测性
+    留痕与通知覆盖。
+
+    回收对**所有**判死事件尝试（含审计已命中、本轮不再告警的）：去重只约束告警与
+    审计写入，回收失败保留 running 等下一轮重试。
+    返回本轮新告警的事件（``reclaimed`` 为回收后该事件是否已离开 running）。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from src.kernel.time_utils import db_now_str
+    from src.domains.runtime.engine import cleanup as _cleanup
+
+    threshold = int(threshold_seconds or stale_running_threshold_seconds())
+    window = max(int(audit_window_seconds or _STALE_RUNNING_AUDIT_WINDOW_SECONDS), 1)
+    cutoff = db_now_str(-window)
+    lookback = db_now_str(-max(int(lookback_seconds or _STALE_RUNNING_LOOKBACK_SECONDS),
+                               threshold * 2))
+    stale_cut = (datetime.now(timezone.utc) - timedelta(seconds=threshold)).isoformat()
+    limit = max(int(scan_limit or 0), 1)
+    dead = []
+    after = None
+    for _page in range(_STALE_RUNNING_SCAN_PAGES):
+        rows = _stale_candidate_page(stale_cut, lookback, limit, after)
+        if rows is None:
+            return []
+        if not rows:
+            break
+        live = _stale_probe_active([r[0] for r in rows])
+        if live is None:
+            return []
+        dead.extend(r for r in rows if r[0] not in live)
+        if len(dead) >= limit:
+            dead = dead[:limit]
+            break
+        if len(rows) < limit:
+            break
+        _last = rows[-1]
+        after = (_last[4], _last[0])
+    if not dead:
+        return []
+    try:
+        _cleanup.recover_stale_running_events([int(r[0]) for r in dead])
+    except Exception as e:
+        log.warning(f"detect_stale_running_events recover failed: {e}")
+    found = []
+    for seq, repo_key, issue_id, agent_type, started_at in dead:
+        if _audit_seen(repo_key, issue_id or "", "stale_running",
+                       "running_stale_timeout", _stale_marker(seq, agent_type), cutoff):
+            continue
+        found.append({"seq": int(seq), "repo_key": repo_key,
+                      "issue_id": issue_id or "", "agent_type": agent_type,
+                      "elapsed_seconds": _age_seconds_from_iso(started_at),
+                      "reclaimed": False})
+    if not found:
+        return []
+    _status = {}
+    try:
+        with db_lock:
+            _sc = db.cursor()
+            _ph = ",".join("?" * len(found))
+            _sc.execute(f"SELECT seq, status FROM events WHERE seq IN ({_ph})",
+                        [f["seq"] for f in found])
+            _status = {r[0]: str(r[1] or "") for r in _sc.fetchall()}
+    except Exception as e:
+        log.debug(f"detect_stale_running_events status reread failed: {e}")
+    for item in found:
+        item["reclaimed"] = _status.get(item["seq"], "") not in ("", "pending", "running")
+        log.warning(
+            "A2A_STALE_RUNNING_ALERT: repo=%s issue=%s agent=%s seq=%s elapsed=%ss "
+            "(single running event past threshold with no in-flight task; reclaimed=%s)",
+            item["repo_key"], item["issue_id"], item["agent_type"], item["seq"],
+            item["elapsed_seconds"], item["reclaimed"])
+        try:
+            append_skipped_event(
+                item["repo_key"], "stale_running", "running_stale_timeout",
+                f"{_stale_marker(item['seq'], item['agent_type'])} "
+                f"elapsed={item['elapsed_seconds']}s",
+                issue_id=item["issue_id"])
+        except Exception as _ae:
+            log.warning(f"detect_stale_running_events audit failed: {_ae}")
     return found
 
 

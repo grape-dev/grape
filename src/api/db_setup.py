@@ -16083,3 +16083,49 @@ register_migration(
     fn=_fn_gc_target_base_branch,
     post_check=_post_gc_target_base_branch,
 )
+
+
+# ===== restored PR !4390 migrations after dev merge conflict resolution =====
+from src.domains.runtime.migrations.opencode_probe_metrics_columns import (  # noqa: E402
+    add_opencode_metrics_columns as _fn_opencode_metrics_columns,
+    verify_opencode_metrics_columns as _post_opencode_metrics_columns,
+)
+register_migration(
+    version="202612240002",
+    name="issue6708-opencode-probe-metrics-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_opencode_metrics_columns,
+    post_check=_post_opencode_metrics_columns,
+)
+
+from src.domains.insight.migrations.incident_windows import (  # noqa: E402
+    ensure_incident_tables as _fn_ensure_incident_tables,
+    verify_incident_tables as _postcheck_incident_tables,
+)
+register_migration(
+    version="202612170009",
+    name="issue6809-incident-obs-tables",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_ensure_incident_tables,
+    post_check=_postcheck_incident_tables,
+)
+
+from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (  # noqa: E402
+    MIGRATION as _M_BRANCH_GUARD_LOCK_TABLES,
+)
+register_migration(**_M_BRANCH_GUARD_LOCK_TABLES)
+
+from src.domains.runtime.migrations.pr_read_ledger import (  # noqa: E402
+    ensure_pr_read_ledger_table as _fn_pr_read_ledger,
+    verify_pr_read_ledger_table as _post_pr_read_ledger,
+)
+register_migration(
+    version="202612190005",
+    name="issue7549-pr-read-ledger-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_read_ledger,
+    post_check=_post_pr_read_ledger,
+)

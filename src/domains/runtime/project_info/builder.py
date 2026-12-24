@@ -1184,26 +1184,6 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
     )
 
 
-class _LockLost(Exception):
-    """构建锁续期失败，中止本次分析。"""
-
-
-def _check_lock(renew_fn, repo_key: str) -> None:
-    if renew_fn and not renew_fn():
-        log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        raise _LockLost()
-
-
-def _abort_lock_lost(repo_key: str, meta: dict) -> dict:
-    meta["degraded"] = True
-    meta["degraded_reason"] = DEGRADED_REASON_UNKNOWN
-    meta["note"] = "build aborted: distributed lock lost"
-    _set_degraded_reasons(meta, [_degraded_reason_entry(
-        DEGRADED_REASON_UNKNOWN, "build_lock", "构建期间分布式锁丢失，构建中止")])
-    _write_local_meta(repo_key, meta)
-    return {"ok": False, "degraded": True, "reason": "lock lost during build"}
-
-
 def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew_fn=None) -> dict:
     owner, rname = split_owner_repo(repo_key)
     meta = _read_meta(repo_key)
@@ -1351,7 +1331,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
-        meta["degraded_reason"] = ""
         meta["note"] = _docs_note(doc_index)
         meta["degraded_reason"] = {}
         meta["fallback"] = []
@@ -1362,7 +1341,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     elif unindexed:
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
-        meta["degraded_reason"] = DEGRADED_REASON_CODEGRAPH_UNAVAILABLE
         meta["note"] = "codegraph index missing (no files listed)"
         _set_degraded_reasons(meta, [_degraded_reason_entry(
             DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph_index",
@@ -1376,7 +1354,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["fallback"] = _degraded_fallback()
     else:
         meta["degraded"] = False
-        meta["degraded_reason"] = ""
         meta["note"] = ""
         meta["baseline_kind"] = "code"
         meta["degraded_reason"] = {}

@@ -9449,7 +9449,36 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     enqueue_task 落到 agent_tasks.pool_engine_source；scene_missing 同时回填事件
     payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
     可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
+    ``card_retry_bypass=True``：本次派发是运维/重派入口发起的人工恢复，跳过
+    Issue #6706 的有界重试判定——熔断后必须留一条人为重开的路，否则卡片积压无解。
     """
+    # Issue #6706：卡片节点重派的有界重试——本函数是所有派发路径的唯一漏斗，
+    # 连败达上限/退避未过即在此拦下（事件收口 + 回执），不再落到 enqueue_task；
+    # 退避未到的那一次按原始参数排到点重派，不靠外部再产生一条派发事件。
+    if seq and not card_retry_bypass:
+        _retry_decision = _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt)
+        if _retry_decision:
+            _land_card_node_retry_rejection(
+                repo_key, seq, str(issue_id or (evt or {}).get("issue_id") or "").strip(),
+                agent_type, _retry_decision)
+            if _retry_decision.get("reason") == "backoff":
+                _schedule_card_node_backoff_retry({
+                    "repo_key": repo_key, "seq": seq, "agent_type": agent_type,
+                    "backend": backend, "skill_name": skill_name, "evt": evt,
+                    "skill_id": skill_id, "skill_path": skill_path,
+                    "runtime_id": runtime_id, "issue_id": issue_id,
+                    "pool_engine_ids": pool_engine_ids, "user_id": user_id,
+                    "is_scene_recommend": is_scene_recommend,
+                    "pool_engine_source": pool_engine_source,
+                    "pool_selector": pool_selector, "scene_id": scene_id,
+                    "pool_explicit": pool_explicit,
+                    "takeover_placeholder": takeover_placeholder,
+                    "placeholder_engine_ids": placeholder_engine_ids,
+                }, _retry_decision.get("retry_after_seconds"))
+            return ""
+    # Issue #5999：Soul 解析与归一（集中入口，PR 订阅 soul-only 的伪键也在此还原为正文）。
+    # - PR 订阅匹配用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除；
+    # - 到入队侧必须还原成正文并清空 skill_name（skill 为空即 soul-only，不把 agent_type 当技能）。
     _soul_text = str(evt.get("_soul") or "").strip()
     _soul_name = str(evt.get("_soul_name") or "").strip()
     if skill_name and str(skill_name).startswith("soul:"):
