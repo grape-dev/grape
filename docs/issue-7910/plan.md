@@ -10,4 +10,5 @@
 
 ## 待决策清单
 - 子组路由消歧结果缓存 TTL：`GRAPE_SUBGROUP_ROUTING_CACHE_TTL` 未配置时不缓存（每次按候选路径定向查询 `managed_repos`）；缓存窗口 `<undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>`，需压测后由部署显式配置。
+- 子组路由消歧缓存容量：`GRAPE_SUBGROUP_ROUTING_CACHE_MAX_ENTRIES` 未配置时不设硬编码上限（仅按 TTL 清理过期项）；容量 `<undecided: 需要子组路由并发工作集与内存预算测量>`，待压测后显式配置。
 - 子组路由消歧在请求路径上的 `managed_repos` 查询开销：待 A3/A4 压测（吞吐 ≥50tps、p95 <200ms）验证。

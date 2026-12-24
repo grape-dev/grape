@@ -38,7 +38,7 @@
   注入 `http.sslCAInfo`；改卡即生效，不引入环境变量；
 - `repo_key` = `<卡名>:<group>/<sub>/<repo>`，`parse_repo_key` 原样保留多级路径；
 - `scheme` 为可选卡字段（`http`/`https`），落 `grape_t_repo_platforms.scheme`；缺省按 `api_base`/`download_base` 链派生；
-- `pr_web_path` 为可选卡字段（PR/MR 网页路径段，如 `merge_requests`/`pulls`/`-/merge_requests`），落 `grape_t_repo_platforms.pr_web_path`；缺省按方言派生（GitLab `-/merge_requests`，其余 `pull`）；
+- `pr_web_path` 为可选卡字段（PR/MR 网页路径段，如 `merge_requests`/`pulls`/`-/merge_requests`），落 `grape_t_repo_platforms.pr_web_path`；表/契约整卡缺省时回落文件卡声明与 provider 模块能力位（GitLab `-/merge_requests`，其余缺省 `pull`）；
 - GitLab 实例卡声明 `dialect="gitlab"`、`api_auth="private_token"`、
   `webhook_dialect="gitlab_v4"`、`webhook_verify="token_compare"`、`clone_auth="oauth2"`。
 

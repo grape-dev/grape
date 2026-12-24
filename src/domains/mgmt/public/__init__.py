@@ -11132,7 +11132,8 @@ def grape_context_configured_repo_keys():
 def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
     """mgmt 归属 managed_repos 的定向 repo_key 查询（A11：查询只留 mgmt 域）。
 
-    返回命中的规范化 repo_key 集合；数据库异常返回 None（调用方按不可用处理）。
+    返回命中的原始 repo_key 集合（保留存储写法，调用方自行做大小写归一）；
+    数据库异常返回 None（调用方按不可用处理）。
     """
     import logging as _logging
     normalized = tuple(sorted({
@@ -11150,7 +11151,7 @@ def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
                 normalized,
             ).fetchall()
         return frozenset(
-            str(row[0] or "").strip().lower() for row in rows if str(row[0] or "").strip()
+            str(row[0] or "").strip() for row in rows if str(row[0] or "").strip()
         )
     except Exception:
         _logging.getLogger(__name__).warning(

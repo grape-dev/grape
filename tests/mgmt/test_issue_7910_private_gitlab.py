@@ -741,3 +741,84 @@ def test_subgroup_routing_cache_ttl_env_controls_caching(monkeypatch):
     assert len(calls) == 2
 
 
+
+
+def test_legacy_table_driven_gitee_card_keeps_pulls_pr_path():
+    from src.domains.runtime.vcs import card_sources
+    from src.domains.runtime.vcs.platform_card import build_platform_card
+    raw = {
+        "name": "Gitee", "dialect": "github", "host": "gitee.com",
+        "api_base": "https://gitee.com/api/v5", "api_auth": "query_token",
+        "webhook_path": "/webhook/gitee", "event_header": "X-Gitee-Event",
+        "webhook_verify": "token_compare", "clone_auth": "basic_password",
+    }
+    card = build_platform_card("gitee", dict(raw))
+    assert card.pr_web_path == "pulls"
+    # 表/契约整卡缺少后增能力位时回落文件卡声明（任意自定义平台通用）
+    merged = card_sources.PlatformCardAssembler._credential_fields_from_base(
+        {"host": "git.example.com", "dialect": "github"},
+        {"pr_web_path": "pulls", "scheme": "http"},
+    )
+    assert merged["pr_web_path"] == "pulls"
+    assert merged["scheme"] == "http"
+
+
+def test_provider_for_repo_uses_mgmt_projection_loader(monkeypatch):
+    from src.kernel import repo_key
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    seen = []
+
+    def _loader(keys):
+        seen.append(tuple(keys))
+        return frozenset({"gitlab-imom:group/sub/repo"})
+
+    monkeypatch.setattr(repo_key, "_catalog_providers",
+                        lambda: ["gitlab-imom", "gitcode", "github"])
+    monkeypatch.setattr(subgroup_routing, "_MANAGED_REPO_KEYS_LOADER", _loader)
+    assert repo_key.provider_for_repo("group/sub/repo") == "gitlab-imom"
+    assert seen
+
+
+def test_path_decision_cache_key_keeps_real_repo_segments():
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    k1 = subgroup_routing._decision_cache_key(
+        "group/sub", "api/issues/group/sub/project-1",
+        "/api/issues/{owner:path}/{repo}",
+    )
+    k2 = subgroup_routing._decision_cache_key(
+        "group/sub", "api/issues/group/sub/project-2",
+        "/api/issues/{owner:path}/{repo}",
+    )
+    assert k1 != k2
+    k3 = subgroup_routing._decision_cache_key(
+        "group/sub/project", "api/issues/group/sub/project/7",
+        "/api/issues/{owner:path}/{repo}/{number}",
+    )
+    k4 = subgroup_routing._decision_cache_key(
+        "group/sub/project", "api/issues/group/sub/project/8",
+        "/api/issues/{owner:path}/{repo}/{number}",
+    )
+    assert k3 == k4
+
+
+def test_subgroup_routing_cache_max_entries_env(monkeypatch):
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    calls = []
+
+    def related(candidate, raw_path):
+        calls.append(candidate)
+        return frozenset({candidate})
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", related)
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_MAX_ENTRIES", "2")
+    subgroup_routing._PATH_DECISIONS.clear()
+    for repo in ("repo-a", "repo-b", "repo-c"):
+        child = {"path_params": {"owner": "group/sub", "repo": repo}}
+        scope = {"path": f"/api/issues/group/sub/{repo}",
+                 "query_string": b"", "headers": []}
+        assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(subgroup_routing._PATH_DECISIONS) <= 2

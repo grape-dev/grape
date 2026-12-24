@@ -21,8 +21,8 @@ _log = logging.getLogger("devops-bot")
 
 _PATH_DECISIONS: dict[tuple[object, ...], tuple[float, bool]] = {}
 _PATH_DECISIONS_LOCK = threading.Lock()
-_PATH_DECISIONS_MAX = 1024
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
+_PATH_DECISIONS_MAX_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_MAX_ENTRIES"
 _ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
 # 仓库路径投影由 mgmt.public 注册（A11：kernel 不直读 mgmt 归属表）。
 _MANAGED_REPO_KEYS_LOADER = None
@@ -31,6 +31,21 @@ _MANAGED_REPO_KEYS_LOADER = None
 def install_managed_repo_keys_loader(loader) -> None:
     global _MANAGED_REPO_KEYS_LOADER
     _MANAGED_REPO_KEYS_LOADER = loader
+
+
+def lookup_managed_repo_keys(keys):
+    """经 mgmt.public 注册的投影 loader 查询已登记 repo_key（A11 单一入口）。"""
+    loader = _MANAGED_REPO_KEYS_LOADER
+    if loader is None:
+        _log.warning(
+            "subgroup routing managed_repos projection unavailable: loader not installed"
+        )
+        return None
+    try:
+        return loader(keys)
+    except Exception as exc:
+        _log.warning(f"subgroup routing managed_repos lookup failed: {exc}")
+        return None
 
 
 def _managed_paths_ttl() -> float:
@@ -73,19 +88,7 @@ def _related_managed_paths(candidate: str, raw_path: str) -> frozenset[str] | No
         for provider in providers
         for path in bare_paths
     )
-    loader = _MANAGED_REPO_KEYS_LOADER
-    if loader is None:
-        _log.warning(
-            f"subgroup routing managed_repos projection unavailable: loader not installed (candidate={candidate!r})"
-        )
-        return None
-    try:
-        rows = loader(keys)
-    except Exception as exc:
-        _log.warning(
-            f"subgroup routing managed_repos lookup failed (candidate={candidate!r}): {exc}"
-        )
-        return None
+    rows = lookup_managed_repo_keys(keys)
     if rows is None:
         return None
     found: set[str] = set()
@@ -202,7 +205,7 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     hint = _repo_hint_bare(scope)
     if not hint and len(parts) <= 2 and raw_parts[-len(parts):] == parts:
         return True
-    decision, lookup_ok = _managed_decision(candidate, raw_path)
+    decision, lookup_ok = _managed_decision(candidate, raw_path, route_path)
     if decision is not None:
         return decision
     if hint:
@@ -216,35 +219,60 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     return True
 
 
-def _decision_cache_key(candidate: str, raw_path: str) -> tuple[object, ...]:
-    """稳定缓存键：候选仓库路径 + 相对路径形状（动态 issue/PR 号归一）。"""
-    cparts = candidate.split("/") if candidate else []
-    parts = raw_path.split("/") if raw_path else []
-    suffix: tuple[str, ...] = ()
-    for idx in range(len(parts) - len(cparts), -1, -1):
-        if cparts and parts[idx:idx + len(cparts)] == cparts:
-            suffix = tuple(
-                "#" if _ISSUE_LIKE_IDENT_RE.match(seg) else seg
-                for seg in parts[idx + len(cparts):]
-            )
-            break
-    return (candidate, suffix)
+def _path_decisions_max() -> int:
+    raw = str(os.environ.get(_PATH_DECISIONS_MAX_ENV, "") or "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
 
 
-def _prune_decisions_locked(now: float, ttl: float) -> None:
+def _decision_cache_key(candidate: str, raw_path: str,
+                        route_path: str = "") -> tuple[object, ...]:
+    """稳定缓存键：保留仓库路径真实段，只归一命中路由的动态尾部参数位。"""
+    raw_parts = raw_path.strip("/").split("/") if raw_path else []
+    shape = list(raw_parts)
+    rparts = route_path.strip("/").split("/") if route_path else []
+    repo_idx = next(
+        (i for i, rp in enumerate(rparts)
+         if rp in ("{repo}", "{repo_name}")),
+        None,
+    )
+    if repo_idx is not None and candidate:
+        tail_tpl = rparts[repo_idx + 1:]
+        cparts = candidate.split("/")
+        match_idx = None
+        for idx in range(len(raw_parts) - len(cparts) + 1):
+            if raw_parts[idx:idx + len(cparts)] == cparts:
+                match_idx = idx
+        if match_idx is not None:
+            raw_after = raw_parts[match_idx + len(cparts):]
+            if tail_tpl and len(tail_tpl) == len(raw_after):
+                for j, (tp, seg) in enumerate(zip(tail_tpl, raw_after)):
+                    if tp.startswith("{") and tp.endswith("}"):
+                        shape[match_idx + len(cparts) + j] = "#"
+                    else:
+                        shape[match_idx + len(cparts) + j] = seg
+    return (candidate, route_path, tuple(shape))
+
+
+def _prune_decisions_locked(now: float, ttl: float, max_entries: int = 0) -> None:
     expired = [k for k, (at, _d) in _PATH_DECISIONS.items() if now - at >= ttl]
     for k in expired:
         _PATH_DECISIONS.pop(k, None)
-    while len(_PATH_DECISIONS) >= _PATH_DECISIONS_MAX:
+    while max_entries > 0 and len(_PATH_DECISIONS) >= max_entries:
         oldest = min(_PATH_DECISIONS, key=lambda k: _PATH_DECISIONS[k][0])
         _PATH_DECISIONS.pop(oldest, None)
 
 
-def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]:
+def _managed_decision(candidate: str, raw_path: str,
+                      route_path: str = "") -> tuple[bool | None, bool]:
     ttl = _managed_paths_ttl()
     if ttl <= 0:
         return _decide_from_related(candidate, raw_path)
-    key = _decision_cache_key(candidate, raw_path)
+    key = _decision_cache_key(candidate, raw_path, route_path)
     now = time.monotonic()
     with _PATH_DECISIONS_LOCK:
         entry = _PATH_DECISIONS.get(key)
@@ -258,7 +286,7 @@ def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]
             entry = _PATH_DECISIONS.get(key)
             if entry is not None and now2 - entry[0] < ttl:
                 return entry[1], True
-            _prune_decisions_locked(now2, ttl)
+            _prune_decisions_locked(now2, ttl, _path_decisions_max())
             _PATH_DECISIONS[key] = (now2, decision)
     return decision, lookup_ok
 
