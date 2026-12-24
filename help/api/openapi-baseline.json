@@ -49269,8 +49269,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9847b37bc1",
-  "x-generated-at": "2026-12-24T12:15:34.425296+00:00",
+  "x-source-commit": "04fe82339f",
+  "x-generated-at": "2026-12-24T14:56:19.489002+00:00",
   "change_reason": "absorb dev-ch contract baseline drift: pulls/{number}/materialize, obs/incident-issue, obs/lock-hold, obs/pr-family, obs/pr-family/recurrence (#7889)",
-  "updated_at": "2026-12-24T12:16:05.074804+00:00"
+  "updated_at": "2026-12-24T14:56:49.685576+00:00"
 }

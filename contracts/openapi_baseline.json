@@ -44,5 +44,5 @@
     "version"
   ],
   "change_reason": "absorb dev-ch contract baseline drift: pulls/{number}/materialize, obs/incident-issue, obs/lock-hold, obs/pr-family, obs/pr-family/recurrence (#7889)",
-  "source_commit": "9847b37bc1"
+  "source_commit": "04fe82339f"
 }
