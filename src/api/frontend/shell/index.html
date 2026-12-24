@@ -8,40 +8,40 @@
 <link rel="icon" type="image/png" sizes="48x48" href="/static/favicon-48.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon-180.png">
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
-<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=18">
+<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=19">
 
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=456">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=472">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <link rel="stylesheet" href="/static/workbench.css?v=49">
-<link rel="stylesheet" href="/static/workbench-views.css?v=175">
+<link rel="stylesheet" href="/static/workbench-views.css?v=176">
 <script>
-// Early theme application — prevents flash of unstyled content (FOUC).
-// Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
+
+
 (function(){var t=localStorage.getItem('grapeTheme');if(t!=='apple'){t='apple';localStorage.setItem('grapeTheme','apple');}document.documentElement.setAttribute('data-theme','apple');var m=localStorage.getItem('grapeThemeMode')||'light';if(m){document.documentElement.setAttribute('data-theme-mode',m);}})();
-// Early auth check — prevents login/workbench flash on page load.
-// Checks localStorage (returning user), URL ?token= (legacy OAuth), or ?exchange_code= (new OAuth).
+
+
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
-// Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
-// Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='279';})();
-// i18n 加载超时兜底：5 秒后强制移除隐藏状态
+
+
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='283';})();
+
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
 <style>
-/* Default: show login overlay, hide workbench (sidebar+mainView) */
+ 
 .sb,.mn{display:none}
-/* Logged-in: hide login overlay entirely (display:none, not opacity:0).
-   Chrome treats opacity:0 login form as a visible fillable form and pops the
-   password-autofill bubble on every shell page refresh (#fix 2026-11-17). */
+
+
+
 [data-logged-in="1"] .auth-page{display:none}
 [data-logged-in="1"] .sb{display:flex}
-/* i18n loading: hide [data-i18n] text until translations applied (prevents zh→en flash) */
+ 
 html.i18n-loading [data-i18n]{visibility:hidden}
 html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 [data-logged-in="1"] .mn{display:flex}
-/* Issue #4338：低于浏览器基线（不支持 ?. / ??=）时由 /static/js/browser-check.js
-   揭示升级提示页并 window.stop()，整页不给旧引擎渲染半截界面的机会。 */
+
+
 #browserUpgrade{display:none}
 #browserUpgrade.bu-on{display:flex;box-sizing:border-box;position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483600;align-items:center;justify-content:center;background:#f5f5f7;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 #browserUpgrade .bu-card{max-width:560px;background:#fff;border-radius:18px;padding:28px 32px;box-shadow:0 8px 32px rgba(0,0,0,.08);color:#1d1d1f}
@@ -51,10 +51,10 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </style>
 <script src="/static/js/i18n.js?v=20261120-5" defer></script>
 <style>
-/* Issue #5269：工作区仓库选择弹层沿用项目切换菜单外观——搜索框内嵌、来源标签单行筛选、
-   平台图标列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
-   阴影沿用工作台浮层字面量，tokens.css 暂无对应令牌（架构守护 D2 观察项，不判违规）。
-   原生 <select id="repoSelect"> 仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
+
+
+
+
 .sb-sel{position:relative}
 .sb-sel .sb-reposelect{position:absolute;width:1px;height:1px;padding:0;margin:0;border:0;
   opacity:0;pointer-events:none;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden}
@@ -70,11 +70,11 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 .sb-sel .sb-repopick-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
 .sb-sel .sb-repopick-caret{width:14px;height:14px;flex-shrink:0;color:var(--t3);fill:none;
   stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-/* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
-   getComputedStyle 读取，不再各自写 70vh / 460px 两套上限。
-   宽度至少 280px，与项目切换菜单一致；更宽的触发器仍按触发器宽度对齐。
-   460px = 搜索区 + 来源区 + 约 8 条仓库；8px = 视口安全边；8px = 与触发器的绑定间隙。
-   浅色/深色的取值差异收在每个面板自己的 --rp-* 变量里，其余规则只引用变量。 */
+
+
+
+
+
 .sb-repopanel{--rp-max-h:460px;--rp-min-w:280px;--rp-edge:8px;--rp-gap:8px;
   --rp-fg:#1d1d1f;--rp-line:#e7e7e7;--rp-sel:#f0f5ff;--rp-hover:#f5f5f7;--rp-muted:#86868b;
   --rp-blue:#0071e3;--rp-pin:#f0b429;
@@ -108,8 +108,8 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;
   transition:border-color .15s ease,background .15s ease,color .15s ease}
 .sb-repochip:hover{border-color:var(--rp-muted)}
-/* 选中来源用实底反白：--wb-ink 浅色是近黑、深色是近白，配色随模式自动翻转；
-   平台图形是品牌色填充，实底时反白才看得见。 */
+
+
 .sb-repochip.on{border-color:var(--wb-ink);background:var(--wb-ink);color:var(--c)}
 .sb-repochip.on .sb-repochip-icon svg{filter:brightness(0) invert(1)}
 [data-theme-mode="dark"] .sb-repochip.on .sb-repochip-icon svg{filter:none}
@@ -135,9 +135,12 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
 .sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
-  border:none;border-radius:6px;background:transparent;color:#c7c7cc;font-size:14px;line-height:1;cursor:pointer}
+  border:none;border-radius:6px;background:transparent;color:#c7c7cc;line-height:1;cursor:pointer}
+.sb-repoopt-pin svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;
+  stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
 .sb-repoopt-pin.on{color:var(--rp-pin)}
+.sb-repoopt-pin.on svg{width:18px;height:18px;fill:currentColor;stroke:none}
 [data-theme-mode="dark"] .sb-repoopt-open:hover,
 [data-theme-mode="dark"] .sb-repoopt-pin:hover,
 [data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
@@ -152,6 +155,8 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </head>
 <body>
 
+
+
 <div id="browserUpgrade" hidden>
 <div class="bu-card">
 <h1>浏览器版本过低 · Browser update required</h1>
@@ -161,6 +166,8 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 <script src="/static/js/browser-check.js?v=1"></script>
 <div class="auth-page" id="loginView">
+
+
 
 <div id="loginVueHost"></div>
 </div>
@@ -283,35 +290,35 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 </div>
 <script>
-// i18n.js is loaded with defer in <head> — it auto-inits.
-// Here we only update language switch labels after DOMContentLoaded.
-/* 启动看门狗：30 秒仍未渲染出视图 → 只提示 + 给「重试」按钮，不自动重载。
-   原逻辑在 15 秒时自动 location.reload()，服务端偶发卡顿（事件循环被同步 IO
-   阻塞）时会把"慢一次"放大成"反复重载"，十来个并发请求再来一轮，雪崩。
-   现在把决定权交给用户，且等待窗口放宽到 30 秒。 */
+
+
+
+
+
+
 (function () {
-  /* 看门狗等待窗口（架构守护 F5：不写散落字面量，取值有据）：
-     - 修复前 15s，RUM 24h 内 [boot-watchdog] 触发 18 次（误杀）；
-     - 事故期实测 lcp=15152ms、element_render_delay=15081ms、ttfb=70.5ms，
-       即「服务端慢」时首屏要 15s+；
-     - 取 2× 观测值 = 30s 作为兜底上限，后续有 P95/P99 直接替换此常量。 */
+  
+
+
+
+
   var BOOT_WATCHDOG_MS = 30000;
   var _t = function (k, fb, vars) {
     try { return (window.I18N && I18N.t) ? I18N.t(k, vars || null, fb) : fb; } catch (e) { return fb; }
   };
   setTimeout(function () {
     try {
-      // 只在应用内页（/app/...）启用；登录/注册页没有 #pageContent.loading，误报会挡住表单
+      
       if (location.pathname.indexOf('/app') !== 0) return;
-      // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
-      // 不再叠加 30s「重试」入口（重试必然复现）。
+      
+      
       if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
-      // 登录页不是「加载中」：showLogin() 已进入登录路径（__grapeLoginShown），
-      // 且登录卡真的渲染出了内容（#loginVueHost 由 static-vue/viewjs/login-view.js 挂载）。
-      // 只看标志不够：登录卡模块加载失败时只剩空容器，跳过就变成静默白屏（无提示、
-      // 无 [boot-watchdog] 日志、无 RUM 工单）；这时必须继续走下面的判据给出重试入口。
-      // 不用 #loginView 可见性做兜底：该节点默认没有 hid，只有 showApp() 会加，
-      // 「没有 hid」等价于「入口脚本没跑到 showApp」，会把 app.js 没执行这类故障一起放过。
+      
+      
+      
+      
+      
+      
       try {
         if (window.__grapeLoginShown) {
           var _lh = document.getElementById('loginVueHost');
@@ -321,8 +328,8 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
       if (window._currentView) return;
       var pc = document.getElementById('pageContent');
       if (!pc || !pc.querySelector('.loading')) return;
-      // 登录路径上 #pageContent 在 #mainView 里，showLogin() 已把它 display:none：
-      // 重试入口必须落到可见的登录容器，否则只有日志和 RUM、用户看不到任何提示。
+      
+      
       var _target = pc;
       if (window.__grapeLoginShown) {
         var _lv2 = document.getElementById('loginView');
@@ -344,19 +351,19 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
         try { sessionStorage.clear(); } catch (e) {}
         window.location.reload();
       };
-    } catch (e) { /* 看门狗不得影响页面 */ }
+    } catch (e) {   }
   }, BOOT_WATCHDOG_MS);
 })();
 document.addEventListener('DOMContentLoaded', function(){
   _updateLoginLangLabel();
   _updateAppLangLabel();
 });
-// Issue #5414：订阅既有 grape:langchange 事件，事件驱动顶栏语言指示器重绘，
-// 覆盖设置页/管理后台等绕过 _setAppLang 的切换入口。回调只调 _updateAppLangLabel()
-// （内部取 I18N.getLang() 已提交状态），不得用 event.detail.lang——首个派发早于
-// loadPacks，语言包全失败时状态不提交，detail.lang 会点亮未生效语言。
+
+
+
+
 window.addEventListener('grape:langchange', function(){ _updateAppLangLabel(); });
-// 语言切换按钮：根据当前语言显示"EN"或"中文"（与 auth.js _updateLangSwitch 逻辑一致）
+
 function _updateLoginLangLabel(){
   var el=document.getElementById('langSwitchLabel');
   if(!el)return;
@@ -372,10 +379,10 @@ function _toggleLoginLang(){
     _updateLoginLangLabel();
   });
 }
-// 应用内语言切换（双按钮模式，借鉴 grape.example.com）
+
 function _updateAppLangLabel(){
   var lang = I18N.getLang();
-  // 更新所有语言切换组件的 active 状态
+  
   ['tbLangToggle', 'lobbyLangToggle'].forEach(function(toggleId) {
     var toggle = document.getElementById(toggleId);
     if (!toggle) return;
@@ -385,7 +392,7 @@ function _updateAppLangLabel(){
       btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
     });
   });
-  // 兼容登录页单按钮
+  
   var loginLabel = document.getElementById('langSwitchLabel');
   if (loginLabel) {
     loginLabel.textContent = lang === 'zh' ? 'EN' : '中文';
@@ -393,8 +400,8 @@ function _updateAppLangLabel(){
 }
 function _setAppLang(lang){
   if (lang === I18N.getLang()) return;
-  // I18N.setLang 内部调 applyI18nToDOM 更新所有 [data-i18n] 元素文本
-  // 引导页动态内容已加 data-i18n 标记，不需要重新渲染
+  
+  
   I18N.setLang(lang).then(function(){
     _updateAppLangLabel();
   });
@@ -403,21 +410,21 @@ function _toggleAppLang(){
   var newLang = I18N.getLang() === 'zh' ? 'en' : 'zh';
   _setAppLang(newLang);
 }
-// 需求3: 重置密码成功后跳转登录页时显示提示
-// 等 I18N 加载完成后再显示（避免 I18N.t 返回原始 key）
+
+
 (function(){
   var p=new URLSearchParams(location.search);
   if(p.get('reset')==='1'){
-    // 清理 URL 参数（防止刷新重复触发）
+    
     if(window.history.replaceState){
       window.history.replaceState(null,'',window.location.pathname);
     }
     function _showResetNotice(){
-      // 用 Toast 而不是错误元素（避免误导用户以为输入有错）
+      
       if(typeof app!=='undefined' && app.showToast){
         app.showToast(I18N.t('app.login.toast_password_reset_notice'), '', 5000);
       } else {
-        // app.js 尚未加载（登录页场景）— 用 inline toast 兜底
+        
         var t=document.createElement('div');
         t.style.cssText='position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:9999;padding:12px 24px;border-radius:10px;background:rgba(0,0,0,0.8);color:#fff;font-size:14px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.2);max-width:90vw;text-align:center';
         t.textContent=I18N.t('app.login.toast_password_reset_notice');
@@ -425,16 +432,16 @@ function _toggleAppLang(){
         setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},5000);
       }
     }
-    // 等 I18N 内联 pack 就绪（init 在 DOMContentLoaded 里同步填充内联 pack）
+    
     if(typeof I18N!=='undefined' && I18N.isLangLoaded && I18N.isLangLoaded(I18N.getLang())){
       _showResetNotice();
     } else if(typeof I18N!=='undefined'){
-      // 等 DOMContentLoaded 触发 I18N.init
+      
       document.addEventListener('DOMContentLoaded',function(){
         setTimeout(_showResetNotice, 200);
       });
     } else {
-      // I18N 完全未加载 — 1 秒后兜底
+      
       setTimeout(_showResetNotice, 1000);
     }
   }
@@ -452,33 +459,33 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script>
 <script src="/static/js/worker-name.js?v=2" defer></script>
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=75ad920d"></script>
-<script type="module" src="/static-vue/viewjs/pipeline.js?v=ca81f1ad"></script>
-<script type="module" src="/static-vue/viewjs/agent-view.js?v=692f1aa2"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=43fd9c91"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=9b3eccf4"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=2c1922f9"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=9aebfad2"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=8ff8066b"></script>
-<script type="module" src="/static-vue/viewjs/permissions-view.js?v=cb3daad6"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=f57c9c1c"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=51e6ea30"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=e8ec39e1"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=233cb180"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=cddf6cfa"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=937937cc"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=6a9fc6f8"></script>
-<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=1ae3f8fb"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback.js?v=ab1be5a4"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=f2bc0e2a"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=eb6504dd"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=dc7ded49"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=8f43cc6c"></script>
+<script type="module" src="/static-vue/viewjs/pipeline.js?v=8edbd03b"></script>
+<script type="module" src="/static-vue/viewjs/agent-view.js?v=e7e7ecfa"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=8274178b"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=27c6f110"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=edd0558f"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=56bd32e7"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=3f24dbec"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=373fb504"></script>
+<script type="module" src="/static-vue/viewjs/permissions-view.js?v=736160e7"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=887a6c77"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=6f534ccc"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=f96f99be"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=bffa6f54"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=1ba344f8"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=72d387f6"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=1cb2f798"></script>
+<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=902ec6e7"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback.js?v=e13e50e1"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=82daae1d"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=c0926519"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=564cbff3"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script>
 <script src="/static/js/platform-icons.js?v=3" defer></script>
 <script src="/static/js/repo-search.js?v=1" defer></script>
-<script src="/static/js/workbench-navigation.js?v=16" defer></script>
-<script src="/static/js/app.js?v=391" defer></script>
-<script type="module" src="/static-vue/viewjs/login-view.js?v=d2bee52d"></script>
-<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=b6dc49c6"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
+<script src="/static/js/workbench-navigation.js?v=20" defer></script>
+<script src="/static/js/app.js?v=395" defer></script>
+<script type="module" src="/static-vue/viewjs/login-view.js?v=ec78d6ac"></script>
+<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=72d6999d"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 
 <div class="help-overlay" id="helpOverlay" onclick="app.closeHelp()"></div>
 <div class="help-drawer" id="helpDrawer">

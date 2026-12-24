@@ -10,7 +10,7 @@
         </div>
         <section v-for="group in conversationGroups" :key="group.key" class="cv__group">
           <h2>{{ t('workbench.' + group.key) }}</h2>
-          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]">
+          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]" :title="convTitle(c)">
             <button type="button" class="cv__conv-open" @click="switchConversation(c.id)">
               <span class="conv-title">{{ convTitle(c) }}</span>
               <time class="conv-meta" :title="convMeta(c)">{{ shortConversationTime(c, group.key) }}</time>
@@ -62,9 +62,13 @@
                     class="msg-recall-btn"
                     type="button"
                     :title="t('recall.action')"
+                    :aria-label="t('recall.action')"
                     @click.stop="recallMessage(m, m._i)"
                   >
-                    ↺ {{ t('recall.action') }}
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M9 14 4 9l5-5" />
+                      <path d="M4 9h10a6 6 0 0 1 6 6v1" />
+                    </svg>
                   </button>
                   
                   <span v-html="renderMsg(m)"></span>
@@ -78,8 +82,6 @@
                     >
                   </div>
                 </template>
-                
-                <span v-if="m.clock" class="chat-msg-time">{{ m.clock }}</span>
               </div>
             </template>
           </template>
@@ -92,19 +94,23 @@
             <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
-        </div>
 
-        
-        <button
-          v-show="showScrollBottom"
-          class="cv__scrolldown"
-          type="button"
-          :title="t('back_to_bottom')"
-          @click="scrollToBottom"
-        >
-          <span class="cv__scrolldown-arrow">↓</span>
-          <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
-        </button>
+          
+          <button
+            v-show="showScrollBottom"
+            class="cv__scrolldown"
+            type="button"
+            :title="t('back_to_bottom')"
+            @click="scrollToBottom"
+          >
+            <span class="cv__scrolldown-arrow" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3.2v8.2M4.4 8l3.6 3.6L11.6 8"></path>
+              </svg>
+            </span>
+            <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
+          </button>
+        </div>
 
         
         <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
@@ -252,6 +258,8 @@
     
     <Teleport to="body">
       
+
+
       <div v-if="pickerOpen" class="chat-picker-anchor">
         <div v-if="pickerOpen === 'model'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('engine_label') }}</div>
@@ -265,7 +273,7 @@
               :class="['chat-picker-item', { active: isBackendActive(b), 'chat-picker-item--disabled': b.disabled }]"
               @click="saveModelConfig(b)"
             >
-              <span class="cv__pop-name">{{ b.display_name || b.name }}</span>
+              <span class="cv__pop-name">{{ localEngineDisplayName(b.display_name || b.name) }}</span>
               
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
               <span v-if="isBackendActive(b)" class="cv__pop-cur">
@@ -449,12 +457,22 @@ import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'
 
 const G = globalThis
 const uid = Math.random().toString(36).slice(2, 8)
+
 const showPlugins = pluginsEnabled()
+
 
 function t(key, params) {
   const full = 'chat.' + key
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : DEFAULTS[key] || key
+}
+function localEngineDisplayName(name) {
+  const raw = String(name || '')
+  if (G.I18N.getLang() !== 'en' || !raw) return raw
+  const direct = t('direct')
+  const m = /^(.*?)[（(]([^（）()]+?)\s+直连[）)]\s*$/.exec(raw)
+  if (m) return m[1] + ' (' + m[2].trim() + ' ' + direct + ')'
+  return raw.replace(/直连/g, direct)
 }
 function tc(key) {
   const full = 'common.' + key
@@ -515,7 +533,9 @@ const DEFAULTS = {
   'plugin.set_default': '设为默认',
   'plugin.clear': '清除',
   current_engine: '当前',
+  
   'chat_unavailable_guide_issue_label': 'Issue #{{number}}',
+  
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
   'engine.status_offline': '已离线',
   'engine.status_recently_lost': '已失联',
@@ -535,6 +555,7 @@ const DEFAULTS = {
   load_failed: '加载失败',
   'config.saved': '已保存',
   'config.save_failed': '保存失败',
+  
   'recall.action': '撤回',
   'recall.confirm': '撤回会删除该消息，并停止 agent 的执行',
   'recall.hint': '消息已撤回',
@@ -568,21 +589,29 @@ const DEFAULTS = {
   'onboard.waiting_countdown': '等待确认（{time}）',
 }
 
+
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
 }
+
+
 function localTimeOf(m) {
   const formatted = String(fmtLocalTime(m && m.created_at) || '')
-  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/)
-  return match ? { day: match[1], clock: match[2] } : { day: '', clock: '' }
+  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}$/)
+  return match ? { day: match[1] } : { day: '' }
 }
+
+
+
+
+
+
 function rowExtras(list, i) {
   const times = localTimeOf(list[i])
   const prevDay = i > 0 ? localTimeOf(list[i - 1]).day : ''
   return {
     _i: i,
     day: times.day,
-    clock: times.clock,
     showDay: !!times.day && times.day !== prevDay,
   }
 }
@@ -623,7 +652,10 @@ function renderMarkdown(text) {
   return G.window.renderMarkdown ? G.window.renderMarkdown(text) : String(text || '')
 }
 
+
 function stripIssuePrefix(title) {
+  
+  
   const m = String(title || '').match(/^\[?Issue\s*#(\d+)\]?\s*(?:[·:：\-—]\s*)?(.*)$/i)
   return m
     ? { issueNumber: parseInt(m[1], 10), title: (m[2] || '').trim() }
@@ -636,6 +668,7 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 }
+
 function linkifyIssueNumbers(safeHtml, repoKey) {
   const html = String(safeHtml || '')
   if (!repoKey) return html
@@ -648,6 +681,7 @@ function linkifyIssueNumbers(safeHtml, repoKey) {
       return url ? '<a href="' + url + '" target="_blank" rel="noopener">' + m + '</a>' : m
     })
   }
+  
   return html
     .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/i)
     .map(function (seg, i) {
@@ -656,13 +690,19 @@ function linkifyIssueNumbers(safeHtml, repoKey) {
     .join('')
 }
 
+
 const props = defineProps({ openConvId: { type: String, default: '' } })
 const convs = ref([])
 const currentConvId = ref(null)
 const messages = ref([])
 const bodyLoading = ref(false)
 const bodyError = ref(false)
+
 const SCROLL_BOTTOM_TOLERANCE = 32
+
+
+
+
 const followBottom = ref(true)
 const showScrollBottom = ref(false)
 let scrollRafId = 0
@@ -721,6 +761,7 @@ function useWelcomePrompt(prompt) {
   })
 }
 
+
 let openTarget = props.openConvId || null
 let issueParam = null
 if (openTarget && openTarget.startsWith('issue:')) {
@@ -743,6 +784,8 @@ function repoKeyOf() {
 }
 function convTitle(c) {
   const s = stripIssuePrefix(c.title || '')
+  
+  
   if (s.issueNumber && !s.title) return 'Issue #' + s.issueNumber
   return s.title || (c.title ? '' : t('conversation.default_title')) || 'Issue #' + s.issueNumber
 }
@@ -750,9 +793,11 @@ function convMeta(c) {
   const s = stripIssuePrefix(c.title || '')
   const issueNum = c.issue_number && c.issue_number > 0 ? c.issue_number : s.issueNumber
   const ts = fmtLocalTime(c.created_at).substring(0, 16)
+  
   if (issueNum > 0 && s.title) return '#' + issueNum + ' · ' + ts
   return ts
 }
+
 
 const DRAFT_TTL = 3600000
 function draftKey(convId) {
@@ -770,6 +815,7 @@ function saveDraft(convId, text) {
       JSON.stringify({ text: String(text), ts: Date.now() })
     )
   } catch (e) {
+     
   }
 }
 function restoreDraft(convId) {
@@ -792,6 +838,7 @@ function clearDraft(convId) {
     try {
       G.window.sessionStorage.removeItem(draftKey(convId))
     } catch (e) {
+       
     }
   }
 }
@@ -803,12 +850,14 @@ function onChatInput(ev) {
   onDraftInput()
 }
 
+
 function saveLastConv(convId) {
   try {
     convId
       ? G.window.sessionStorage.setItem('chatLastConv', convId)
       : G.window.sessionStorage.removeItem('chatLastConv')
   } catch (e) {
+     
   }
 }
 function getLastConv() {
@@ -818,6 +867,7 @@ function getLastConv() {
     return null
   }
 }
+
 
 function getStoredTask(convId) {
   try {
@@ -831,17 +881,21 @@ function setStoredTask(convId, task) {
   try {
     G.window.sessionStorage.setItem('chat_task_' + convId, JSON.stringify(task))
   } catch (e) {
+     
   }
 }
 function clearStoredTask(convId) {
   try {
     G.window.sessionStorage.removeItem('chat_task_' + convId)
   } catch (e) {
+     
   }
 }
 
+
 const MAX_IMAGES = 9
 const MAX_VIDEO_SIZE = 50 * 1024 * 1024
+
 const MAX_FILES = 5
 const MAX_FILE_SIZE = 5 * 1024 * 1024
 const FILE_ACCEPT_EXTS = ['xlsx', 'xlsm', 'csv', 'txt', 'md', 'json']
@@ -854,8 +908,10 @@ function updateEditingGuard() {
     G.window._chatEditing =
       pendingImages.value.length > 0 || !!pendingVideo.value || pendingFiles.value.length > 0
   } catch (e) {
+     
   }
 }
+
 const IMG_TTL = 3600000
 let imgDB = null
 let imgDBPromise = null
@@ -896,6 +952,7 @@ function saveChatImages(convId, images) {
       if (!images || images.length === 0) store.delete(String(convId))
       else store.put({ convId: String(convId), images: images, ts: Date.now() })
     } catch (e) {
+       
     }
   })
 }
@@ -933,6 +990,7 @@ function clearChatImages(convId) {
     try {
       db.transaction('chatImages', 'readwrite').objectStore('chatImages').delete(String(convId))
     } catch (e) {
+       
     }
   })
 }
@@ -956,7 +1014,7 @@ function onImageSelect(ev) {
       }
       const reader = new FileReader()
       reader.onload = function (e) {
-        pendingImages.value.push({ data: e.target.result, name: file.name || '图片' })
+        pendingImages.value.push({ data: e.target.result, name: file.name || t('image_fallback') })
         loaded++
         if (loaded === toLoad || pendingImages.value.length === MAX_IMAGES) {
           saveChatImages(currentConvId.value, pendingImages.value)
@@ -1043,11 +1101,13 @@ function clearFiles() {
   updateEditingGuard()
 }
 
+
 function loadConversations(autoSelect) {
   const repoKey = issueParam && issueParam.repo ? issueParam.repo : openTarget ? '' : repoKeyOf()
   G.API.get('/chat/conversations' + (repoKey ? '?repo_key=' + encodeURIComponent(repoKey) : ''))
     .then(function (d) {
       convs.value = d.conversations || []
+      
       const activeConv = convs.value.find(function (c) {
         return c.id === currentConvId.value
       })
@@ -1091,7 +1151,13 @@ function loadConversations(autoSelect) {
     })
     .catch(function () {})
 }
+
+
 function newConversation() {
+  if (streamAbort) { try { streamAbort.abort() } catch (e) {   } streamAbort = null }
+  streaming.value = null
+  pendingStop = false
+  stopping.value = false
   if (currentConvId.value) {
     saveDraft(currentConvId.value, draft.value)
     saveChatImages(currentConvId.value, pendingImages.value)
@@ -1103,6 +1169,9 @@ function newConversation() {
   clearFiles()
   messages.value = []
   hdrTitle.value = ''
+  bodyLoading.value = false
+  bodyError.value = false
+  
   followBottom.value = true
   showScrollBottom.value = false
 }
@@ -1155,7 +1224,11 @@ function doDeleteConv() {
     })
 }
 
-const recallTexts = new Map()
+
+
+const recallTexts = new Map() 
+
+
 function dedupeMessages(list) {
   const out = []
   const seenId = new Set()
@@ -1166,6 +1239,11 @@ function dedupeMessages(list) {
       if (seenId.has(k)) return
       seenId.add(k)
     }
+    
+    
+    
+    
+    
     if (m.role === 'agent' && m.task_id) {
       const idx = out.findIndex(function (x) {
         return x.role === 'agent' && x.task_id === m.task_id
@@ -1184,6 +1262,7 @@ function stripChatImgMarkers(content) {
     .replace(/\[chat_img:[^\]]+\]/g, '')
     .trim()
 }
+
 watch(messages, function (list) {
   ;(list || []).forEach(function (m) {
     const id = m && parseInt(m.id, 10)
@@ -1192,6 +1271,7 @@ watch(messages, function (list) {
     if (text) recallTexts.set(id, text)
   })
 })
+
 let streamAbort = null
 
 function recallMessage(m, idx) {
@@ -1202,10 +1282,12 @@ function recallMessage(m, idx) {
     function () {
       G.API.post('/chat/messages/' + id + '/recall')
         .then(function () {
+          
           const cur = messages.value[idx]
           if (cur && (parseInt(cur.id, 10) || 0) === id) {
             messages.value[idx] = recalledMessage(cur, id)
           }
+          
           if (streamAbort) {
             streamAbort.abort()
             streamAbort = null
@@ -1219,6 +1301,7 @@ function recallMessage(m, idx) {
     { danger: true, confirmText: t('recall.action') }
   )
 }
+
 function reEditRecalled(m) {
   const id = parseInt(m && m.id, 10) || 0
   const text = recallTexts.get(id) || ''
@@ -1235,6 +1318,7 @@ function reEditRecalled(m) {
 
 function renderMsg(m) {
   const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
+  
   if (m._html) return linkifyIssueNumbers(m._html, repoKey)
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
@@ -1246,6 +1330,7 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
+  
   if (m.role === 'agent' && Number(m.generate_status) === 4) {
     rendered += '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
   }
@@ -1258,12 +1343,16 @@ function msgTime(m) {
   return date.length >= 16 ? date.slice(11, 16) : ''
 }
 
+
+
 function applyHdrTitle(conv) {
   const titleBase = conv.title || 'Personal Assistant'
   const stripped = stripIssuePrefix(titleBase)
   const issueNumber = conv.conv_type === 'task' && conv.issue_number ? conv.issue_number : 0
   if (issueNumber) {
     const url = vcsUrl(conv.repo_key || '', '/issues/' + issueNumber)
+    
+    
     const name = stripped.title || ''
     let html =
       '<a class="cv__hdr-issue" href="' +
@@ -1286,7 +1375,9 @@ function applyHdrTitle(conv) {
 
 function switchConversation(convId) {
   if (currentConvId.value !== convId) {
-    if (streamAbort) { try { streamAbort.abort() } catch (e) {  } streamAbort = null }
+    
+    
+    if (streamAbort) { try { streamAbort.abort() } catch (e) {   } streamAbort = null }
     streaming.value = null
     pendingStop = false
     stopping.value = false
@@ -1304,15 +1395,18 @@ function switchConversation(convId) {
   bodyError.value = false
   G.API.get('/chat/messages/' + convId)
     .then(function (d) {
+      if (currentConvId.value !== convId) return
       const msgs = d.messages || []
       const conv = d.conversation || {}
       convMeta2.value = conv
       applyHdrTitle(conv)
       messages.value = dedupeMessages(msgs)
       bodyLoading.value = false
+      
       nextTick(function () {
         scrollBody(true)
       })
+      
       const lastMsg = msgs[msgs.length - 1]
       if (lastMsg && lastMsg.role === 'user' && lastMsg.task_id) {
         const hasAgentReply = msgs.some(function (m) {
@@ -1322,6 +1416,10 @@ function switchConversation(convId) {
           .then(function (st) {
             if (st.status === 'running' && !hasAgentReply) {
               if (currentConvId.value !== convId) return
+              
+              
+              
+              
               const _stored = getStoredTask(convId)
               const elId = (_stored && _stored.el_id) || 't' + Date.now()
               setStoredTask(convId, {
@@ -1349,8 +1447,10 @@ function switchConversation(convId) {
             clearStoredTask(convId)
           })
       }
+      
       const _draft = restoreDraft(convId)
       if (_draft) draft.value = _draft
+      
       loadChatImages(convId).then(function (imgs) {
         if (currentConvId.value !== convId) return
         if (imgs && imgs.length > 0) pendingImages.value = imgs.slice(0, MAX_IMAGES)
@@ -1358,10 +1458,12 @@ function switchConversation(convId) {
       })
     })
     .catch(function () {
+      if (currentConvId.value !== convId) return
       bodyLoading.value = false
       bodyError.value = true
     })
 }
+
 function isNearBottom(el) {
   if (!el) return true
   return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_TOLERANCE
@@ -1370,6 +1472,7 @@ function updateFollowState() {
   const el = document.getElementById('chatBody')
   if (!el) return
   const near = isNearBottom(el)
+  
   if (programmaticScroll) {
     if (!near) return
     programmaticScroll = false
@@ -1388,6 +1491,7 @@ function onBodyScroll() {
     updateFollowState()
   })
 }
+
 function scrollBody(force) {
   const el = document.getElementById('chatBody')
   if (!el) return
@@ -1399,6 +1503,7 @@ function scrollBody(force) {
   }
   el.scrollTop = el.scrollHeight
 }
+
 function scrollToBottom() {
   const el = document.getElementById('chatBody')
   if (!el) return
@@ -1411,6 +1516,10 @@ function scrollToBottom() {
     el.scrollTop = el.scrollHeight
   }
   if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer)
+
+
+
+
   programmaticScrollTimer = setTimeout(function () {
     programmaticScrollTimer = 0
     programmaticScroll = false
@@ -1424,10 +1533,12 @@ function autoResize(ev) {
   el.style.height = Math.min(el.scrollHeight, 120) + 'px'
 }
 
-const streaming = ref(null)
+
+const streaming = ref(null) 
 const stopping = ref(false)
-let pendingStop = false
+let pendingStop = false 
 function sendChatStream() {
+  
   if (streaming.value) return
   const text = (draft.value || '').trim()
   if (!text && pendingImages.value.length === 0 && !pendingVideo.value && pendingFiles.value.length === 0)
@@ -1459,14 +1570,18 @@ function doSend() {
   pendingImages.value = []
   clearVideo()
   clearFiles()
+  
   const userMsg = withCreatedAt({ role: 'user', content: msg })
   messages.value.push(userMsg)
+  
   const tid = 't' + Date.now()
   streaming.value = { elId: tid, stepText: '' }
+  
   nextTick(function () {
     scrollBody(true)
   })
   const hasMedia = imgs.length > 0 || !!vid || files.length > 0
+  
   const submitBody = {
     message: msg || t(files.length ? 'analyze_files_prompt' : 'analyze_images_prompt'),
     repo_key: repoKeyOf(),
@@ -1480,6 +1595,7 @@ function doSend() {
           )
         : '',
     video_data: vid || '',
+    
     file_data:
       files.length > 0
         ? JSON.stringify(
@@ -1489,33 +1605,39 @@ function doSend() {
           )
         : '',
   }
+  
+  
   if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId
+      
       if (showPlugins && !saveAsDefault.value) selectedPlugins.value = defaultPlugins.value.slice()
+      
       const missing = (r && r.plugin_warnings) || []
       if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
+      
       if (r.status === 'clarified') {
-        finishStream(renderMarkdown(r.reply || t('clarified_sent')))
+        finishStream(renderMarkdown(r.reply || t('clarified_sent')), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       if (r.status === 'error') {
-        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)))
+        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       setStoredTask(cid, { task_id: r.task_id, conv_id: cid, el_id: tid, status: 'running' })
+      if (currentConvId.value !== cid) return
       startStream(r.task_id, tid, cid)
     })
     .catch(function (e) {
       pendingStop = false
       stopping.value = false
-      finishStream(renderMarkdown((e && e.message) || '请求失败'))
-      if (convId && !draft.value) {
+      finishStream(renderMarkdown((e && e.message) || t('request_failed')), convId)
+      if (convId && currentConvId.value === convId && !draft.value) {
         draft.value = msg
         saveDraft(convId, msg)
       }
@@ -1532,6 +1654,7 @@ function engineErrorGuide(r) {
   }
   return '\n\n' + guide
 }
+
 
 function modelErrorText(d) {
   const code = (d && (d.error_code || d.category)) || ''
@@ -1551,6 +1674,8 @@ function modelErrorText(d) {
 }
 
 function finishStream(html, convId) {
+  
+  
   if (convId && currentConvId.value !== convId) return
   if (streaming.value) {
     pushAgentBubble(messages.value)
@@ -1561,6 +1686,8 @@ function finishStream(html, convId) {
     stopping.value = false
   }
 }
+
+
 function stoppedBubbleHtml(serverText, localText) {
   const text = serverText || localText || ''
   return (
@@ -1568,11 +1695,13 @@ function stoppedBubbleHtml(serverText, localText) {
     '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
   )
 }
+
 async function stopChatStream() {
   if (stopping.value) return
   const task = currentConvId.value ? getStoredTask(currentConvId.value) : null
   const taskId = (streaming.value && streaming.value.taskId) || (task && task.task_id)
   if (!taskId) {
+    
     if (streaming.value) {
       pendingStop = true
       stopping.value = true
@@ -1595,12 +1724,15 @@ async function startStream(taskId, elId, convId) {
   }
   if (streaming.value) streaming.value.taskId = taskId
   if (pendingStop) {
+    
     pendingStop = false
     stopping.value = false
     stopChatStream()
   }
   const ac = new AbortController()
   streamAbort = ac
+  
+  
   const isOwnerConv = () => currentConvId.value === convId
   let finalText = ''
   try {
@@ -1610,13 +1742,14 @@ async function startStream(taskId, elId, convId) {
       signal: ac.signal,
     })
     if (!resp.ok || !resp.body) {
-      finishStream(tc('error') || '错误')
+      finishStream(tc('error') || '错误', convId)
       clearStoredTask(convId)
       return
     }
     const reader = resp.body.getReader()
     const dec = new TextDecoder()
     let buf = ''
+    
     let bubbleIdx = -1
     function upsertBubble(html) {
       if (bubbleIdx < 0) {
@@ -1632,7 +1765,7 @@ async function startStream(taskId, elId, convId) {
       buf = lines.pop() || ''
       lines.forEach(function (line) {
         if (!line.startsWith('data: ')) return
-        if (!isOwnerConv()) return
+        if (!isOwnerConv()) return   
         try {
           const d = JSON.parse(line.substring(6))
           if (d.type === 'done') {
@@ -1640,7 +1773,10 @@ async function startStream(taskId, elId, convId) {
             upsertBubble(renderMarkdown(finalText) || t('no_reply'))
             streaming.value = null
           } else if (d.type === 'cancelled') {
+            
+            
             if (d.cause !== 'recall') {
+              
               upsertBubble(stoppedBubbleHtml(d.text, finalText))
             }
             streaming.value = null
@@ -1653,40 +1789,49 @@ async function startStream(taskId, elId, convId) {
             finalText += d.text
             upsertBubble(renderMarkdown(finalText))
           } else if (d.text && streaming.value) {
+            
             const prefix = d.type === 'step_start' ? '▸ ' : d.type === 'step_finish' ? '✓ ' : ''
             streaming.value.stepText = prefix + d.text
           }
         } catch (e) {
+           
         }
       })
-      if (!isOwnerConv()) { try { ac.abort() } catch (e) {  } break }
+      if (!isOwnerConv()) { try { ac.abort() } catch (e) {   } break }
       nextTick(scrollBody)
     }
+    
     if (isOwnerConv() && streaming.value) streaming.value = null
     clearStoredTask(convId)
     if (isOwnerConv()) loadConversations()
   } catch (e) {
     if (e && e.name === 'AbortError') return
+    
     if (streaming.value && isOwnerConv()) streaming.value.stepText = ''
   }
 }
+
 
 const pickerOpen = ref(null)
 const configData = ref({})
 const selectedEngine = computed(function () {
   return (configData.value && configData.value.selectedEngine) || {}
 })
+
 const engineLabel = computed(function () {
   const sel = selectedEngine.value
-  return sel.display_name || sel.name || ''
+  return localEngineDisplayName(sel.display_name || sel.name || '')
 })
+
 const enginePrimary = computed(function () {
   const sel = selectedEngine.value || {}
-  return sel.name || engineLabel.value || ''
+  return localEngineDisplayName(sel.name || engineLabel.value || '')
 })
+
+
 const engineQualifier = computed(function () {
   const sel = selectedEngine.value || {}
-  const full = sel.display_name || ''
+  const full = localEngineDisplayName(sel.display_name || '')
   const paren = /[（(]([^（）()]+)[）)]\s*$/.exec(full)
   if (paren) return paren[1].replace(/\s+(?=\S+$)/, ' · ')
   const i = full.lastIndexOf(' · ')
@@ -1701,12 +1846,23 @@ const engineAriaLabel = computed(function () {
   return engineLabel.value ? tip + '：' + engineLabel.value : tip
 })
 const backends = ref([])
+
+
+
 const backendsLoaded = ref(false)
+
+
+
 const backendsError = ref(false)
+
+
 const enginesFailReason = ref('')
+
+
 function reasonLabel(code) {
   return t('engine_fail_reason.' + code) || code
 }
+
 const PICKER_BTN_IDS = { model: 'chatModelBtn', skill: 'chatSkillBtn', plugin: 'chatPluginBtn' }
 const SKILL_SCOPES = ['official', 'repo', 'user']
 const skillScope = ref('official')
@@ -1721,6 +1877,7 @@ function switchSkillScope(scope) {
   skillScope.value = scope
   loadSkillItems()
 }
+
 function loadSkillItems() {
   skillLoading.value = true
   const repo = repoKeyOf()
@@ -1764,6 +1921,7 @@ function positionPicker() {
   const W = 300
   const vw = G.window.innerWidth || 0
   const vh = G.window.innerHeight || 0
+  
   pickerStyle.value = {
     left: Math.max(12, Math.min(r.left, vw - W - 12)) + 'px',
     bottom: Math.max(12, vh - r.top + 10) + 'px',
@@ -1777,6 +1935,10 @@ function togglePicker(type) {
   pickerOpen.value = pickerOpen.value === type ? null : type
   if (pickerOpen.value === 'skill') loadSkillItems()
   if (pickerOpen.value === 'plugin') loadPluginItems()
+  
+  
+  
+  
   if (pickerOpen.value === 'model' && backendsError.value) {
     backendsLoaded.value = false
     backendsError.value = false
@@ -1784,6 +1946,7 @@ function togglePicker(type) {
   }
   if (pickerOpen.value) nextTick(positionPicker)
 }
+
 function onPickerDocClick(ev) {
   const t = ev.target
   const inside = t && typeof t.closest === 'function'
@@ -1801,6 +1964,8 @@ function closePicker() {
   pickerOpen.value = null
 }
 function isBackendActive(b) {
+  
+  
   const d = configData.value || {}
   const sel = d.selectedEngine || {}
   const selUid = String(sel.engine_uid || '').toLowerCase()
@@ -1811,6 +1976,7 @@ function isBackendActive(b) {
   return selRid > 0 && rid === selRid
 }
 function engineStatusText(b) {
+  
   const s = String(b.status || 'offline').toLowerCase()
   const k = 'engine.status_' + s
   const v = t(k)
@@ -1823,7 +1989,9 @@ function loadConfigData() {
     .then(function (d) {
       configData.value = d
       backends.value = d._backends || []
+      
       defaultPlugins.value = Array.isArray(d.plugins) ? d.plugins.slice() : []
+      
       if (!selectedPlugins.value.length) {
         selectedPlugins.value = defaultPlugins.value.slice()
         saveAsDefault.value = defaultPlugins.value.length > 0
@@ -1835,11 +2003,16 @@ function loadConfigData() {
       enginesFailReason.value = String(d.engines_unavailable_reason || '')
     })
     .catch(function () {
+      
+      
+      
+      
       backendsLoaded.value = true
       backendsError.value = true
       enginesFailReason.value = ''
     })
 }
+
 
 const defaultPlugins = ref([])
 const pluginItems = ref([])
@@ -1886,6 +2059,8 @@ const hasVisiblePlugins = computed(function () {
   return filteredPluginGroups.value.some(function (g) { return g.items.length > 0 })
 })
 
+
+
 function mergePluginItems(installed, market) {
   const out = (installed || []).map(function (p) {
     return Object.assign({}, p, { _source: 'installed' })
@@ -1909,6 +2084,7 @@ function loadPluginItems() {
   G.API.get('/plugins/installed')
     .then(function (inst) {
       const installed = (inst && inst.plugins) || []
+      
       G.API.get(pluginMarketUrl())
         .then(function (mkt) {
           pluginItems.value = mergePluginItems(installed, (mkt && mkt.plugins) || [])
@@ -1920,6 +2096,7 @@ function loadPluginItems() {
         })
     })
     .catch(function () {
+      
       G.API.get(pluginMarketUrl())
         .then(function (d) {
           pluginItems.value = mergePluginItems([], (d && d.plugins) || [])
@@ -1935,6 +2112,7 @@ function togglePlugin(name) {
   const i = selectedPlugins.value.indexOf(name)
   if (i >= 0) selectedPlugins.value.splice(i, 1)
   else selectedPlugins.value.push(name)
+  
   saveAsDefault.value =
     defaultPlugins.value.length > 0 && pluginListEquals(selectedPlugins.value, defaultPlugins.value)
 }
@@ -1962,12 +2140,14 @@ function onToggleDefault(ev) {
 }
 
 function saveModelConfig(b) {
+  
   if (b.disabled) {
     G.app.showToast(t('engine.unavailable'))
     return
   }
   const repo = currentRepo()
   const qs = repo ? '?repo=' + encodeURIComponent(repo.fullName) : ''
+  
   const body = { backend: b.name }
   if (b.engine_uid) body.engine_uid = b.engine_uid
   if (b.runtime_id) body.runtime_id = parseInt(b.runtime_id, 10)
@@ -1981,6 +2161,7 @@ function saveModelConfig(b) {
     })
     .finally(closePicker)
 }
+
 
 const onboard = reactive({ open: false, status: 'pending', qrUrl: '', appId: '', error: '' })
 let onboardTimer = null
@@ -2155,6 +2336,7 @@ function closeOnboardModal(refresh) {
     countdownTimer = null
   }
   if (refresh) {
+    
     if (
       G.window._currentView === 'im-channel' &&
       typeof G.window.loadImChannelConfig === 'function'
@@ -2168,7 +2350,10 @@ function closeOnboardModal(refresh) {
   }
 }
 
+
+
 G.window.resumeChatTask = function () {
+  
   if (!currentConvId.value) return
   const task = getStoredTask(currentConvId.value)
   if (task && task.task_id) {
@@ -2226,12 +2411,17 @@ G.window.resumeChatTask = function () {
       .catch(function () {})
   }
 }
+
 G.window._stopOnboardPoll = stopOnboardPoll
 try {
   G.window._chatStreamAbort = null
 } catch (e) {
+   
 }
+
+
 let _lastAbortRef = null
+
 function syncAbortBridge() {
   if (streamAbort !== _lastAbortRef) {
     _lastAbortRef = streamAbort
@@ -2260,6 +2450,7 @@ onBeforeUnmount(function () {
   try {
     G.window._chatEditing = false
   } catch (e) {
+     
   }
 })
 
@@ -2269,6 +2460,7 @@ onMounted(function () {
   loadConfigData()
   G.window.addEventListener('resize', onPickerResize)
   G.document.addEventListener('click', onPickerDocClick, true)
+  
   const chatBodyEl = document.getElementById('chatBody')
   if (chatBodyEl) chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
 })
@@ -2278,6 +2470,7 @@ onMounted(function () {
 .cv {
   min-height: 100%;
 }
+ 
 .msg :deep(.chat-stopped-hint) {
   margin-top: 6px;
   color: var(--t3);
@@ -2365,17 +2558,20 @@ onMounted(function () {
   color: var(--t3);
   align-self: center;
 }
+ 
 .chat-picker-anchor {
   position: static;
   width: 0;
   height: 0;
 }
 .cv__pop {
+   
   left: auto;
   right: auto;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+   
   transform-origin: 50% 100%;
 }
 .cv__pop-label {
@@ -2429,6 +2625,7 @@ onMounted(function () {
   color: var(--wb-blue, var(--a));
   background: var(--wb-active, color-mix(in srgb, var(--a) 12%, transparent));
 }
+ 
 .chat-picker-item--disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -2448,6 +2645,7 @@ onMounted(function () {
   background: var(--c-danger-soft);
 }
 
+ 
 .cv__pop-tabs {
   display: flex;
   gap: 2px;
@@ -2476,6 +2674,7 @@ onMounted(function () {
   box-shadow: 0 1px 2px #0002;
 }
 
+ 
 .cv__pop-search {
   display: flex;
   align-items: center;
@@ -2576,8 +2775,10 @@ onMounted(function () {
   color: var(--wb-ink, var(--t));
 }
 
+ 
 .cv__delpop {
 }
+ 
 .cv__onboard-mask {
   position: fixed;
   inset: 0;
@@ -2668,6 +2869,8 @@ onMounted(function () {
   font-family: monospace;
 }
 
+
+
 .chat-hdr :deep(a),
 .chat-body :deep(a),
 .conv-item :deep(a) {
@@ -2679,6 +2882,7 @@ onMounted(function () {
 .conv-item :deep(a:hover) {
   text-decoration: underline;
 }
+ 
 .chat-hdr :deep(.cv__hdr-sep) {
   margin: 0 0.55em;
   font-weight: 400;
@@ -2699,24 +2903,11 @@ onMounted(function () {
   padding: 1px 6px;
   white-space: nowrap;
 }
+ 
 .chat-day-sep {
   margin: 4px 0 10px;
   text-align: center;
   font-size: 10px;
-  color: var(--c-text-3);
-}
-.chat-msg-time {
-  display: block;
-  margin-top: 4px;
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--c-text-3);
-  text-align: right;
-}
-.msg.r .chat-msg-time {
-  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
-}
-.msg.r.chat-msg-recalled .chat-msg-time {
   color: var(--c-text-3);
 }
 </style>

@@ -239,6 +239,8 @@
         
         <template v-else-if="tab === 'credentials'">
           
+
+
           <div class="cd">
             <div class="cd-h">
               <h2>{{ t('third_party_repo_credentials') }}</h2>
@@ -617,6 +619,7 @@
 </template>
 
 <script setup>
+
 function fmtKeyTime(v) {
   if (!v) return '—'
   try {
@@ -635,6 +638,7 @@ import ImChannel from './ImChannel.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
+
 
 function t(key, params) {
   const full = 'app.account.' + key
@@ -725,6 +729,7 @@ im_tab: 'IM设置',
   close: '关闭',
   change_email_btn: '更换邮箱',
   set_email: '设置邮箱',
+  
   current_password: '当前密码',
   old_email_code: '原邮箱验证码',
   err_email_format: '邮箱格式不正确，例如 you@example.com',
@@ -734,9 +739,11 @@ im_tab: 'IM设置',
   err_code_expired: '验证码已过期，请重新获取',
   err_need_second_factor: '请先完成二次认证（当前密码或原邮箱验证码）',
   err_password_invalid: '当前密码不正确',
+  
   autofill_password_hint: '已自动填充浏览器保存的密码，如非当前密码请清空重填',
   autofill_clear: '清空重填',
   err_password_autofill: '当前密码不正确，若为浏览器自动填充的旧密码请清空后重填',
+  
   reveal_plaintext: '查看明文',
   hide_plaintext: '隐藏明文',
   reveal_title: '查看明文凭据',
@@ -747,8 +754,10 @@ im_tab: 'IM设置',
   reveal_not_configured: '该凭据未配置',
   enter_password: '输入密码',
   cancel: '取消',
+  
   beta_hint_text: '该能力处于内测阶段，需申请内测白名单后使用。',
   beta_hint_apply: '申请内测白名单',
+  
   beta_email_synced: '内测申请邮箱 {email} 已同步为账号安全邮箱，可用于邮箱登录与找回密码。',
   beta_email_conflict:
     '内测申请邮箱 {email} 未自动覆盖当前安全邮箱（已有其他可用邮箱或该邮箱已被占用）；如需使用请手动更换邮箱。',
@@ -756,6 +765,7 @@ im_tab: 'IM设置',
 function modeLabel(m) {
   return t(m === 'light' ? 'light_mode' : m === 'dark' ? 'dark_mode' : 'auto_mode')
 }
+
 
 function esc(s) {
   return String(s || '')
@@ -768,6 +778,8 @@ function platformIcon(provider, size) {
   return typeof G.window.platformIcon === 'function' ? G.window.platformIcon(provider, size) : ''
 }
 function pName(provider) {
+  
+  
   if (typeof G.window.platformLabel === 'function') {
     const label = G.window.platformLabel(provider)
     if (label && label !== provider) return label
@@ -782,6 +794,7 @@ function pName(provider) {
   if (c && c.name) return c.name
   return provider
 }
+
 
 const props = defineProps({ initialTab: { type: String, default: '' } })
 const tabs = [
@@ -806,6 +819,8 @@ function resolveInitialTab() {
   )
     return props.initialTab
   if (G.window.location.hash && G.window.location.hash !== '#account') {
+    
+    
     const hashTab = G.window.location.hash.replace(/^#account[-/]?/, '').replace(/^#/, '')
     if (
       tabs.some(function (x) {
@@ -821,6 +836,7 @@ function switchTab(id) {
   loadTab()
 }
 
+
 const profile = ref({})
 const nickname = ref('')
 function saveProfile() {
@@ -833,13 +849,15 @@ function saveProfile() {
       G.app.showToast(t('profile_saved_success'))
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
 
+
 const providers = ref([])
-const emailConfigured = ref(null)
+const emailConfigured = ref(null) 
 const expiredMap = ref({})
+
 const betaApplyEmailStatus = computed(function () {
   const s = profile.value && profile.value.beta_apply_email_status
   return s && typeof s === 'object' ? s : null
@@ -873,8 +891,14 @@ function channelConfigured(provider) {
   })
   return !!(info && info.configured)
 }
+
+
+
+
+
 const bindOpen = ref(false)
 function onBindOk(provider) {
+  
   bindOpen.value = false
   G.API.get('/auth/me')
     .then(function (me) {
@@ -890,6 +914,9 @@ function openBind(provider) {
   bindBound.value = isBound(provider)
   bindOpen.value = true
 }
+
+
+
 
 const PAT_CREATE_URLS = {
   github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
@@ -919,17 +946,21 @@ function oauthOpenCenteredPopup(url) {
   )
   return registerOAuthPopup(popup)
 }
+
+
+
 function registerOAuthPopup(win) {
   try {
     G.window.__oauthPopupWin = win || null
   } catch (e) {
+     
   }
   return win
 }
 function translateOAuthError(errorCode) {
   const key = 'app.login.oauth_error_' + errorCode
   const v = G.I18N.t(key)
-  return v && v !== key ? v : errorCode || '操作失败'
+  return v && v !== key ? v : errorCode || G.I18N.t('common.operation_failed')
 }
 function confirmBindSuccess(provider, btn, fromPostMessage) {
   const beforeBindings = profile.value.bindings || []
@@ -960,6 +991,7 @@ function confirmBindSuccess(provider, btn, fromPostMessage) {
         _u.bindings = afterBindings
         G.window.localStorage.setItem('user', JSON.stringify(_u))
       } catch (e2) {
+         
       }
       G.window.localStorage.removeItem('repo_member_cache')
       showBindSuccessToast(provider)
@@ -975,6 +1007,8 @@ function confirmBindSuccess(provider, btn, fromPostMessage) {
     })
 }
 function fetchTransferContext(provider, btn) {
+  
+  
   G.API.get('/auth/transfer-context')
     .then(function (ctx) {
       const ticket = ctx && ctx.binding_ticket
@@ -1031,8 +1065,12 @@ function showTransferConfirm(provider, ticket, token) {
             if (_u.bindings.indexOf(provider) < 0) _u.bindings.push(provider)
             G.window.localStorage.setItem('user', JSON.stringify(_u))
           } catch (e) {
+             
           }
           closeModal()
+          
+          
+          
           const _need = (resp && resp.needs_reauth) || []
           if (_need.length) {
             G.app.showToast((resp && resp.hint) || t('transfer_need_reauth'))
@@ -1052,7 +1090,7 @@ function showTransferConfirm(provider, ticket, token) {
           let msg
           if (code === 409) msg = t('already_bound_to_another')
           else if (code === 401) msg = t('token_invalid_expired', { platform: pName(provider) })
-          else msg = (e && e.message) || '操作失败'
+          else msg = (e && e.message) || G.I18N.t('common.operation_failed')
           if (errEl) {
             errEl.textContent = msg
             errEl.style.display = 'block'
@@ -1086,6 +1124,7 @@ function showBindSuccessToast(provider) {
 function navigateToRepos() {
   G.app.goToRepos()
 }
+
 function unbindProvider(provider) {
   G.app.showConfirm(
     t('unbind_confirm'),
@@ -1135,15 +1174,18 @@ function onUnbindSuccess(provider, d) {
       _u.bindings = d.bindings
       G.window.localStorage.setItem('user', JSON.stringify(_u))
     } catch (e) {
+       
     }
   }
   G.window.localStorage.removeItem('repo_member_cache')
+  
   try {
     const cr = JSON.parse(G.window.sessionStorage.getItem('currentRepo') || 'null')
     if (cr && cr.repoKey && cr.repoKey.indexOf(provider + ':') === 0) {
       G.window.sessionStorage.removeItem('currentRepo')
     }
   } catch (e) {
+     
   }
   setTimeout(function () {
     if (G.app.initSidebarRepos) G.app.initSidebarRepos()
@@ -1154,15 +1196,25 @@ function onUnbindError(e) {
   if (e && e.detail && e.detail.need_set_password) {
     G.app.showToast(t('keep_one_login_method'), t('set_password_before_unbind'))
   } else {
-    G.app.showToast(e.message || '操作失败')
+    G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
   }
 }
+
+
+
+
+
+
+
+
+
 
 function attachPwdAutofillGuard(input, opts) {
   opts = opts || {}
   const state = { typed: false, autoFilled: false, focused: false, muting: false }
   if (!input) return state
   const hint = opts.hintEl || null
+  
   input.value = ''
   function sync() {
     if (typeof opts.onChange === 'function') opts.onChange(input.value, state)
@@ -1181,6 +1233,7 @@ function attachPwdAutofillGuard(input, opts) {
     try {
       input.focus()
     } catch (e) {
+       
     }
     state.muting = false
   }
@@ -1207,6 +1260,7 @@ function attachPwdAutofillGuard(input, opts) {
     if (state.muting) return
     const trusted = !!(ev && ev.isTrusted === true)
     if (trusted && state.focused) {
+      
       state.typed = true
       state.autoFilled = false
     } else if (input.value) {
@@ -1216,6 +1270,7 @@ function attachPwdAutofillGuard(input, opts) {
     sync()
     paint()
   })
+  
   function probe() {
     if (!state.typed && !state.muting && input.value) {
       state.autoFilled = true
@@ -1229,7 +1284,9 @@ function attachPwdAutofillGuard(input, opts) {
   return state
 }
 
+
 function showChangePassword() {
+  
   const hasEmail = profile.value && profile.value.email && profile.value.email_deliverable !== false
   const html =
     '<h3>' +
@@ -1241,6 +1298,7 @@ function showChangePassword() {
     '<div class="srow"><label>' +
     esc(t('current_password_label')) +
     '</label><input type="password" id="cpCurr" class="kb-input" autocomplete="current-password"></div>' +
+    
     '<div id="cpCurrHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>' +
     '<div class="srow"><label>' +
     esc(t('new_password_label')) +
@@ -1261,11 +1319,14 @@ function showChangePassword() {
         '</a></p>'
       : '')
   showModal(html, function (root) {
+    
     const cpGuard = attachPwdAutofillGuard(root.querySelector('#cpCurr'), {
       hintEl: root.querySelector('#cpCurrHint')
     })
     root.querySelector('#cpCancel').onclick = closeModal
     root.querySelector('#cpOk').onclick = function () {
+      
+      
       if (!cpGuard.typed) {
         G.app.showToast(t('please_fill_all'))
         return
@@ -1292,18 +1353,22 @@ function showChangePassword() {
           loadTab()
         })
         .catch(function (e) {
+          
+          
           const code = (e && (e.error_code || (e.detail && e.detail.error_code))) || ''
           if (code === 'PASSWORD_INVALID') {
             G.app.showToast(t('err_password_autofill'))
             return
           }
-          G.app.showToast((e && e.message) || '操作失败')
+          G.app.showToast((e && e.message) || G.I18N.t('common.operation_failed'))
         })
     }
     const forgot = root.querySelector('#forgotLink')
     if (forgot) forgot.onclick = showResetPassword
   })
 }
+
+
 const EMAIL_CONFIG_HELP_URL = '/static/help.html#/developer/04-storage-and-email'
 function showEmailNotConfiguredToast(msgKey) {
   G.app.showToast(t(msgKey), t('email_not_configured_hint'), 6000, {
@@ -1313,6 +1378,7 @@ function showEmailNotConfiguredToast(msgKey) {
 }
 function showResetPassword() {
   const email = profile.value.email
+  
   if (!email || profile.value.email_deliverable === false || emailConfigured.value === false) {
     if (emailConfigured.value === false)
       showEmailNotConfiguredToast('reset_pwd_blocked_by_email')
@@ -1360,7 +1426,7 @@ function showResetPassword() {
           root.querySelector('#rpStep2').style.display = 'flex'
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
     root.querySelector('#rpCancel').onclick = closeModal
@@ -1382,7 +1448,7 @@ function showResetPassword() {
           }, 1500)
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
   })
@@ -1439,7 +1505,7 @@ function showSetPassword() {
           root.querySelector('#spStep2').style.display = 'flex'
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
     root.querySelector('#spCancel').onclick = closeModal
@@ -1457,11 +1523,13 @@ function showSetPassword() {
           loadTab()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
   })
 }
+
+
 const CE_ERR_KEY = {
   EMAIL_FORMAT: 'err_email_format',
   EMAIL_SAME: 'err_email_same',
@@ -1480,8 +1548,12 @@ function changeEmailErrText(e) {
     if (v && v !== full) return v
     return DEFAULTS[key] || key
   }
-  return (e && e.message) || '操作失败'
+  return (e && e.message) || G.I18N.t('common.operation_failed')
 }
+
+
+
+
 function renderChangeEmailFactor(root, factor) {
   const host = root.querySelector('#ceFactor')
   if (!host) return
@@ -1493,6 +1565,7 @@ function renderChangeEmailFactor(root, factor) {
       '<div class="srow"><label>' +
       esc(t('current_password')) +
       '</label><input type="password" id="ceCurPwd" class="kb-input" autocomplete="current-password"></div>' +
+      
       '<div id="ceCurPwdHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>'
     attachPwdAutofillGuard(host.querySelector('#ceCurPwd'), {
       hintEl: host.querySelector('#ceCurPwdHint')
@@ -1531,6 +1604,7 @@ function showChangeEmail() {
     '<div class="srow"><label>' +
     esc(t('verification_code')) +
     '</label><input type="text" id="ceCode" class="kb-input" maxlength="6"></div>' +
+    
     '<div id="ceFactor"></div>' +
     '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
     '<button class="bt bt-o" id="ceCancel">' +
@@ -1554,6 +1628,7 @@ function showChangeEmail() {
             hintEl.innerHTML = esc(t('code_sent_to_new_email')) + '：<b>' + esc(email) + '</b>'
           root.querySelector('#ceStep1').style.display = 'none'
           root.querySelector('#ceStep2').style.display = 'flex'
+          
           renderChangeEmailFactor(root, d && d.require_factor)
         })
         .catch(function (e) {
@@ -1569,6 +1644,7 @@ function showChangeEmail() {
         return
       }
       const body = { new_email: email, code: code }
+      
       const pwdEl = root.querySelector('#ceCurPwd')
       if (pwdEl) {
         const curPwd = pwdEl.value.trim()
@@ -1594,6 +1670,8 @@ function showChangeEmail() {
           loadTab()
         })
         .catch(function (e) {
+          
+          
           if (e && e.error_code === 'NEED_SECOND_FACTOR') {
             renderChangeEmailFactor(root, (e.detail && e.detail.require_factor) || e.require_factor)
           }
@@ -1603,9 +1681,12 @@ function showChangeEmail() {
   })
 }
 
+
 function showDeleteAccount() {
   const hasPwd = profile.value ? profile.value.has_password : false
   const hasEmail = profile.value ? !!profile.value.email : false
+  
+  
   const canVerifyByEmail = hasEmail && !!profile.value.email_deliverable && emailConfigured.value !== false
   const bindings = (profile.value && profile.value.bindings) || []
   const methods = []
@@ -1712,7 +1793,7 @@ function showDeleteAccount() {
             G.app.showToast(t('code_sent'))
           })
           .catch(function (e) {
-            G.app.showToast(e.message || '操作失败')
+            G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
           })
       }
     root.querySelectorAll('[data-daoauth]').forEach(function (b) {
@@ -1741,7 +1822,7 @@ function doDeleteAccount() {
       }, 2000)
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
 function doDeleteOauth(provider) {
@@ -1771,6 +1852,8 @@ function doDeleteOauth(provider) {
       }
       function handler(ev) {
         if (ev.origin !== G.window.location.origin) return
+        
+        
         if (ev.source !== popup) return
         const data = ev.data
         if (!data || data.type !== 'oauth_result') return
@@ -1790,11 +1873,11 @@ function doDeleteOauth(provider) {
             })
             .catch(function (e) {
               modal.locked = false
-              G.app.showToast(e.message || '操作失败')
+              G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
             })
         } else {
           modal.locked = false
-          G.app.showToast(data.error || '操作失败')
+          G.app.showToast(data.error || G.I18N.t('common.operation_failed'))
         }
       }
       G.window.addEventListener('message', handler)
@@ -1807,7 +1890,7 @@ function doDeleteOauth(provider) {
           handled = true
           cleanup()
           modal.locked = false
-          G.app.showToast('操作失败')
+          G.app.showToast(G.I18N.t('common.operation_failed'))
         }
       }, 500)
       timeoutId = setTimeout(function () {
@@ -1823,11 +1906,13 @@ function doDeleteOauth(provider) {
       try {
         popup.close()
       } catch (e2) {
+         
       }
       modal.locked = false
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
+
 
 const MASK = '********'
 const hwAk = ref('')
@@ -1839,6 +1924,7 @@ const hwSkRevealed = ref(false)
 let cloudCredOriginal = { ak: '', sk: '' }
 let cloudCredRevealed = { ak: null, sk: null }
 const revealModal = reactive({ open: false, field: '', password: '', busy: false, error: '', autoFilled: false })
+
 const revealPwdEl = ref(null)
 let revealPwdGuard = null
 function clearRevealPassword() {
@@ -1856,6 +1942,7 @@ function maskField(field) {
 function onRevealClick(field) {
   const revealed = field === 'ak' ? hwAkRevealed.value : hwSkRevealed.value
   if (revealed) {
+    
     cloudCredRevealed = { ...cloudCredRevealed, [field]: null }
     maskField(field)
     return
@@ -1866,6 +1953,7 @@ function onRevealClick(field) {
   revealModal.error = ''
   revealModal.busy = false
   revealModal.autoFilled = false
+  
   revealPwdGuard = null
   nextTick(function () {
     revealPwdGuard = attachPwdAutofillGuard(revealPwdEl.value, {
@@ -1884,6 +1972,7 @@ function doReveal() {
   }
   revealModal.busy = true
   revealModal.error = ''
+  
   G.API.post(
     '/settings/credentials/reveal',
     { provider: 'huawei_cloud', field: revealModal.field, password: pwd },
@@ -1909,6 +1998,7 @@ function doReveal() {
     .catch(function (e) {
       revealModal.busy = false
       const msg = (e && ((e.detail && e.detail.message) || e.message)) || ''
+      
       revealModal.error = msg || t('reveal_failed')
     })
 }
@@ -1916,6 +2006,7 @@ function saveCloudCreds() {
   const body = {}
   const akVal = hwAk.value.trim()
   const skVal = hwSk.value.trim()
+  
   if (akVal !== MASK && akVal !== cloudCredOriginal.ak && akVal !== (cloudCredRevealed.ak || ''))
     body.huawei_cloud_ak = akVal
   if (skVal !== MASK && skVal !== cloudCredOriginal.sk && skVal !== (cloudCredRevealed.sk || ''))
@@ -1934,18 +2025,25 @@ function saveCloudCreds() {
     })
 }
 
+
 const repoPlatforms = ref([])
 const platformCreds = ref({})
 const oauthCfg = ref({})
 function hasPat(provider) {
+  
+  
   const c = platformCreds.value[provider + '_pat']
   return !!(c && c.exists === true)
 }
+
 function patBroken(provider) {
   const c = platformCreds.value[provider + '_pat']
   return (c && c.broken) || ''
 }
+
 function patExpires(provider) {
+  
+  
   const c = platformCreds.value[provider + '_pat'] || {}
   return {
     at: c.expires_at || '',
@@ -1967,6 +2065,7 @@ function refreshRepoCreds() {
     G.window.localStorage.removeItem('repo_member_cache')
     if (G.window.invalidateProjectsCache) G.window.invalidateProjectsCache()
   } catch (e) {
+     
   }
 }
 const patOpen = ref(false)
@@ -1979,6 +2078,7 @@ function onPatSaved() {
   patOpen.value = false
   refreshRepoCreds()
   if (G.app && G.app.showToast) G.app.showToast(t('credentials_saved'))
+  
   if (G.app && typeof G.app.refreshRepoLinks === 'function') G.app.refreshRepoLinks()
   if (G.app && typeof G.app.loadProfile === 'function') G.app.loadProfile()
   switchTab('credentials')
@@ -1999,6 +2099,7 @@ function patDialogConfigured() {
 }
 
 function clearPat(provider) {
+  
   const note = isBound(provider) ? t('pat_clear_fallback_note') : t('pat_clear_unbound_note')
   G.app.showConfirm(
     esc(t('confirm_clear_pat_prefix') + pName(provider) + t('confirm_clear_pat_suffix')) + note,
@@ -2009,10 +2110,12 @@ function clearPat(provider) {
         .then(function () {
           refreshRepoCreds()
           G.app.showToast(t('pat_cleared'))
+          
+          
           if (G.app && typeof G.app.refreshRepoLinks === 'function') {
             G.app.refreshRepoLinks().then(function (d) {
               if (!d || !d.has_any) {
-                try { G.window.sessionStorage.removeItem('currentRepo') } catch (e) {  }
+                try { G.window.sessionStorage.removeItem('currentRepo') } catch (e) {   }
                 if (typeof G.app.goToRepos === 'function') G.app.goToRepos()
               }
               loadTab()
@@ -2029,10 +2132,12 @@ function clearPat(provider) {
   )
 }
 
+
 const theme = ref('apple')
 const mode = ref('light')
 const lang = ref('zh')
 const langSwitching = ref(false)
+
 function selectTheme() {
   if (!G.app.setTheme) {
     G.app.showToast(t('theme_switch_unavailable'))
@@ -2055,6 +2160,7 @@ function selectLang(l) {
     .then(function (result) {
       lang.value = l
       if (result.failed === 0) {
+        
       } else if (result.failed < result.total) {
         G.app.showToast(
           G.I18N.t('common.success') +
@@ -2081,7 +2187,9 @@ function capName(c) {
   const en = G.I18N.getLang && G.I18N.getLang() === 'en'
   return en ? (c.name_en || c.code) : (c.name_zh || c.code)
 }
+
 const apiKeys = ref([])
+
 const newKeyValidity = ref('90')
 const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
 function apiKeyValidUntil() {
@@ -2116,7 +2224,7 @@ function showCreateApiKey() {
           loadApiKeys()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     },
   })
@@ -2135,7 +2243,7 @@ function copyApiKey(key) {
       document.execCommand('copy')
       G.app.showToast(t('copied'))
     } catch (e) {
-      G.app.showToast('复制失败')
+      G.app.showToast(G.I18N.t('common.copy_failed'))
     }
     ta.remove()
   }
@@ -2150,12 +2258,13 @@ function revokeApiKey(k) {
           loadApiKeys()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     },
     { danger: true }
   )
 }
+
 
 const modal = reactive({ open: false, html: '', locked: false })
 function showModal(html, binder) {
@@ -2163,6 +2272,7 @@ function showModal(html, binder) {
   modal.open = true
   modal.locked = false
   if (binder) {
+    
     setTimeout(function () {
       const root = document.querySelector('.ac__modal')
       if (root) binder(root)
@@ -2176,6 +2286,9 @@ function closeModal() {
 function onModalMask() {
   if (!modal.locked) closeModal()
 }
+
+
+
 
 const betaEligibility = ref({})
 const showBetaHint = computed(function () {
@@ -2199,6 +2312,7 @@ function openBetaApply() {
   const url = betaEligibility.value.apply_url || '/static-vue/beta-apply'
   G.window.location.href = url
 }
+
 
 function loadTab() {
   tabError.value = ''
@@ -2243,6 +2357,7 @@ function loadTab() {
       })
   } else if (tab.value === 'credentials') {
     tabLoading.value = true
+    
     Promise.all([
       G.API.get('/settings/vcs/platforms').catch(function () {
         return { platforms: [] }
@@ -2277,6 +2392,7 @@ function loadTab() {
           expiredMap.value = m
         }
         const hw = (d && d.huawei_cloud) || {}
+        
         hwAkExists.value = !!hw.ak_exists
         hwSkExists.value = !!hw.sk_exists
         hwAk.value = hwAkExists.value ? MASK : ''
@@ -2302,6 +2418,7 @@ function loadTab() {
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
 } else if (tab.value === 'im') {
+    
     tabLoading.value = false
   } else if (tab.value === 'permissions') {
     loadMyPermissions()
@@ -2314,7 +2431,7 @@ function configureKey(k) {
   if (!k || !k.id) return
   try {
     localStorage.setItem('permission_preselect_key', String(k.id))
-  } catch (e) {  }
+  } catch (e) {   }
   G.app.nav('permissions', 'personal')
 }
 function configureApiKeyPermissions() {
@@ -2383,7 +2500,9 @@ function loadApiKeys() {
     })
 }
 
+
 G.window._accountShowTransferConfirm = showTransferConfirm
+
 G.window._accountFetchTransferContext = fetchTransferContext
 
 onMounted(function () {
@@ -2401,10 +2520,12 @@ onMounted(function () {
 .ac__mb {
   margin-bottom: 12px;
 }
+ 
 .ac__helplink {
   color: var(--a);
   text-decoration: underline;
 }
+ 
 .ac__betahint {
   display: flex;
   align-items: center;
@@ -2433,6 +2554,8 @@ onMounted(function () {
   margin-bottom: 0;
 }
 .ac__prow {
+  
+
 }
 .ac__prow--expired {
   border-color: var(--r);
@@ -2521,9 +2644,11 @@ onMounted(function () {
   background: var(--bg);
   opacity: 0.5;
 }
+ 
 .ac__avatar--brand {
   background: var(--bg);
 }
+ 
 .ac__meta {
   display: flex;
   align-items: baseline;
@@ -2580,6 +2705,7 @@ onMounted(function () {
 .ac__crow {
   align-items: center;
 }
+ 
 .ac__badge {
   padding: 2px 6px;
   border-radius: 4px;
@@ -2641,6 +2767,7 @@ onMounted(function () {
   line-height: 1.6;
 }
 .ac__themegrid {
+   
   display: grid;
   grid-template-columns: minmax(0, 520px);
   gap: 16px;
@@ -2912,6 +3039,7 @@ onMounted(function () {
   font-size: 12px;
   word-break: break-all;
 }
+ 
 .ac__reveal-desc {
   margin-bottom: 12px;
 }

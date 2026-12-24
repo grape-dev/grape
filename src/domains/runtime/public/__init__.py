@@ -6197,24 +6197,36 @@ _DASH_WORKER_COLS = (
     "AND last_seen_at IS NOT NULL AND last_seen_at >= ?")
 
 
+def _personal_visibility_clause(uname: str, repo: str = "", *, scope_col: str,
+                                owner_col: str, repo_col: str,
+                                local_col: str = "") -> tuple[str, list]:
+    parts = []
+    params: list = []
+    if local_col:
+        parts.append(f"COALESCE({local_col}, 0)=0")
+    parts.append(f"{scope_col}='global'")
+    parts.append(f"({scope_col}='user' AND {owner_col}=?)")
+    params.append(uname)
+    if repo:
+        from src.kernel.repo_key import repo_key_candidates
+        base = repo.split(":", 1)[1] if ":" in repo else repo
+        cands = repo_key_candidates(base)
+        ph = ",".join("?" * len(cands))
+        parts.append(f"{repo_col} IN ({ph})")
+        params.extend(cands)
+    return " OR ".join(parts), params
+
+
 def dashboard_worker_rows(stale_cutoff: str, org_id=None, uname: str = "",
                           repo_key: str = "", repo: str = "") -> list[tuple]:
     with _any_cursor() as c:
         if org_id:
             c.execute(_DASH_WORKER_COLS + " AND org_id=? ORDER BY id", (stale_cutoff, org_id))
-        elif repo:
-            from src.kernel.repo_key import repo_key_candidates
-            _base = repo.split(":", 1)[1] if ":" in repo else repo
-            _cands = repo_key_candidates(_base)
-            _ph = ",".join("?" * len(_cands))
-            c.execute(_DASH_WORKER_COLS +
-                      f" AND (scope='global' OR (scope='user' AND owner_name=?) "
-                      f"OR repo_key IN ({_ph})) ORDER BY id",
-                      [stale_cutoff, uname] + list(_cands))
         else:
-            c.execute(_DASH_WORKER_COLS +
-                      " AND (scope='global' OR (scope='user' AND owner_name=?)) ORDER BY id",
-                      (stale_cutoff, uname))
+            clause, vis_params = _personal_visibility_clause(
+                uname, repo, scope_col="scope", owner_col="owner_name", repo_col="repo_key")
+            c.execute(_DASH_WORKER_COLS + f" AND ({clause}) ORDER BY id",
+                      [stale_cutoff, *vis_params])
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
@@ -6267,7 +6279,7 @@ def dashboard_avg_durations(org_id=None) -> list[tuple]:
             return [tuple(r) for r in (c.fetchall() or [])]
 
 
-def dashboard_runtime_rows(org_id=None) -> list[tuple]:
+def dashboard_runtime_rows(org_id=None, uname=None, repo="") -> list[tuple]:
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
@@ -6278,6 +6290,11 @@ def dashboard_runtime_rows(org_id=None) -> list[tuple]:
     if org_id:
         sql += " WHERE ar.org_id=?"
         params.append(org_id)
+    elif uname is not None:
+        clause, params = _personal_visibility_clause(
+            uname, repo, scope_col="rc.scope", owner_col="rc.owner_name",
+            repo_col="rc.repo_key", local_col="ar.credential_id")
+        sql += f" WHERE ({clause})"
     sql += " ORDER BY ar.id"
     with _any_cursor() as c:
         c.execute(sql, params)

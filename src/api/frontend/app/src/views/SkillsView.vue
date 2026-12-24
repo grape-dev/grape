@@ -426,7 +426,7 @@
             <div v-if="!skdComments.comments.length" class="skd-empty">{{ tt('comment_empty') }}</div>
             <div v-for="c in skdComments.comments" :key="'cm-' + c.id" class="skd-comment">
               <div class="skd-comment-head">
-                <b>{{ c.user_name || '用户' }}</b><span>{{ formatDate(c.created_at) }}</span>
+                <b>{{ c.user_name || tt('default_user') }}</b><span>{{ formatDate(c.created_at) }}</span>
               </div>
               <div class="skd-comment-body">{{ c.content }}</div>
             </div>
@@ -1045,14 +1045,18 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis
+
 const showPlugins = pluginsEnabled()
 
+
 const props = defineProps({ initialDetail: { type: Object, default: null } })
+
 
 function tt(key, params) {
   const full = 'skills.' + key
   const v = G.I18N.t(full, params)
   let out = v && v !== full ? v : KEY_DEFAULTS[key] || key
+  
   if (params && typeof out === 'string') {
     out = out.replace(/\{\{(\w+)\}\}/g, function (m, k) {
       return params[k] != null ? params[k] : m
@@ -1172,6 +1176,7 @@ const KEY_DEFAULTS = {
   delete_skill_tip: '删除后不可恢复，技能数据将被永久移除',
   deleting: '删除中...',
   confirm_delete: '确认删除',
+  
   from_plugin: '来自插件 {{name}}',
 }
 const KEY2_DEFAULTS = {
@@ -1199,6 +1204,7 @@ const KEY2_DEFAULTS = {
   'upload.file_label': '技能 ZIP 包',
   'upload.format_req': 'ZIP 内含 SKILL.md',
   'upload.uploading': '上传中',
+  
   'action.update_skill': '上传更新',
   'action.edit_meta': '编辑信息',
   'action.save': '保存',
@@ -1210,6 +1216,7 @@ const KEY2_DEFAULTS = {
   'toast.select_zip': '请选择技能 ZIP 文件',
   'toast.update_success': '更新成功',
   'toast.update_failed': '更新失败',
+  
   'action.convert_to_user': '转为个人技能',
   'action.convert_to_repo': '转为仓库技能',
   'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与 Loop 引用保持不变',
@@ -1232,15 +1239,8 @@ const HUAWEI_DEFAULTS = {
   no_detail: '无详情',
   view_skill_md: '查看 SKILL.md',
 }
-const D = {
-  to_repo: '转仓库',
-  to_user: '转个人',
-  scope_repo: '仓库技能',
-  scope_user: '个人技能',
-}
-function td(key) {
-  return D[key]
-}
+
+
 
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD' },
@@ -1260,15 +1260,18 @@ const FEAT_GRADIENT = {
   chat: { g1: '#45B8B8', g2: '#0A7A7A' },
 }
 const agentList = ['vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'auto']
+
 const SKILL_DISPLAY_NAME_MAX = 60
 const SKILL_MAX_TAGS = 5
 const SKILL_MAX_TAG_LEN = 12
 const SKILL_SUMMARY_MAX = 120
+
 function agentLabel(detail) {
   var label = (agentMeta(detail) || {}).label || ''
   if (!label) return ''
   return /agent/i.test(label) ? label : label + ' Agent'
 }
+
 function creatorLabel(detail) {
   var v = String((detail && detail.created_by) || '').trim()
   if (!v) return ''
@@ -1281,6 +1284,7 @@ function agentMeta(s) {
 function agentMetaOf(at) {
   return AGENT_META[at] || {}
 }
+
 const AGENT_CAT_CLASS = {
   vod: 'bg-agent',
   issue: 'bg-blog',
@@ -1320,9 +1324,9 @@ function tagClass(s) {
 }
 function scopeName(scope) {
   const map = {
-    official: tt('scope_official') === 'scope_official' ? '技能市场' : tt('scope_official'),
-    repo: td('scope_repo'),
-    user: td('scope_user'),
+    official: tt('scope_official'),
+    repo: tt('scope_repo'),
+    user: tt('scope_user'),
   }
   return map[scope] || scope
 }
@@ -1365,6 +1369,7 @@ function extraTags(s) {
 function categoryLabel(s) {
   return (s && (s.category_name || catPath(s))) || ''
 }
+
 
 function systemTagNames() {
   var names = []
@@ -1429,10 +1434,12 @@ function onTagKeydown(e, form) {
 function removeTag(form, idx) {
   form.tagsArr.splice(idx, 1)
 }
+
 function pickUploadFile() {
   if (stageLocked.value) return
   if (upFileInput.value) upFileInput.value.click()
 }
+
 function onDropFile(e) {
   dragOver.value = false
   if (stageLocked.value) return
@@ -1495,6 +1502,7 @@ function closeUpload() {
   _draftClear()
 }
 
+
 const tab = ref('official')
 const sort = ref('latest')
 const qDraft = ref('')
@@ -1515,7 +1523,7 @@ const l2Options = computed(function () {
   return (hit && hit.children) || []
 })
 const l1Opts = computed(function () {
-  var opts = [{ value: '0', label: '未分类' }]
+  var opts = [{ value: '0', label: tt2('upload.uncategorized') }]
   catTree.value.forEach(function (c) {
     opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
   })
@@ -1525,6 +1533,7 @@ const activeAgent = ref(-1)
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
+
 const pageButtons = computed(function () {
   const pages = totalPages.value
   if (pages <= 7) {
@@ -1557,12 +1566,15 @@ function stale() {
 var catBusy = false
 var catAttempted = false
 function loadCategories(force) {
+  
+  
   if (catBusy || (catAttempted && !force)) return
   catBusy = true
   G.API.get('/skills/categories')
     .then(function (d) {
       categories.value = d.categories || []
       catTree.value = d.tree || []
+      
       var cfg = d.ai_fill || {}
       if (cfg.instruction_max_chars) aiCfg.instructionMax = Number(cfg.instruction_max_chars)
       if (cfg.timeout_seconds) aiCfg.timeoutMs = Number(cfg.timeout_seconds) * 1000
@@ -1692,6 +1704,7 @@ function setPageSize(v) {
   page.value = 1
   loadSkills()
 }
+
 function applyGoto(raw, el) {
   const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
   if (!isNaN(n)) {
@@ -1707,6 +1720,7 @@ function tagStyle(on) {
     : 'padding:5px 12px;font-size:11px;color:var(--t2);border:1px solid var(--b);background:var(--c);cursor:pointer;border-radius:8px;transition:all .15s;white-space:nowrap;text-decoration:none'
 }
 
+
 function onLike(s) {
   G.API.post('/skills/' + s.id + '/like', {})
     .then(function (r) {
@@ -1719,6 +1733,7 @@ function onLike(s) {
       )
     })
 }
+
 
 const detail = ref(null)
 const detailLoading = ref(false)
@@ -1798,11 +1813,14 @@ const detailHtml = computed(function () {
   })
 })
 const INTRO_SLOT_KEYS = ['scope', 'steps', 'products', 'constraints', 'review']
+
+
 function formatOverviewText(text) {
   var t = String(text || '').trim()
   if (!t) return ''
   var lines = t.split(/\n+/).map(function (s) { return s.trim() }).filter(Boolean)
   if (lines.length <= 1) {
+    
     lines = t.split(/；/).map(function (s) { return s.trim() }).filter(Boolean)
     if (lines.length <= 1) return t
   }
@@ -1823,6 +1841,8 @@ const overviewSlots = computed(function () {
   slots.forEach(function (s) {
     byKey[s.key] = s
   })
+  
+  
   INTRO_SLOT_KEYS.forEach(function (k) {
     var txt = String(ov[k] || '').trim()
     if (!txt) return
@@ -1834,6 +1854,7 @@ const overviewSlots = computed(function () {
         text: txt,
       }
   })
+  
   return INTRO_SLOT_KEYS
     .map(function (k) {
       return byKey[k]
@@ -1857,6 +1878,7 @@ const skdTabs = computed(function () {
 const sourceUrl = computed(function () {
   var d = detail.value || {}
   if (d.scope === 'official') {
+    
     var segs = String(d.skill_path || '')
       .split('/')
       .filter(function (x) {
@@ -2222,6 +2244,7 @@ function setSkdTab(key) {
       )
     }
   } catch (e) {
+     
   }
 }
 function jumpToHeading(id) {
@@ -2280,7 +2303,7 @@ function submitComment() {
     })
     .catch(function (e) {
       commentBusy.value = false
-      G.app.showToast((e && e.message) || '评论发表失败')
+      G.app.showToast((e && e.message) || tt('toast.comment_failed'))
     })
 }
 function resetDetailPanels() {
@@ -2292,6 +2315,7 @@ function resetDetailPanels() {
 }
 function openDetail(id, tabKey) {
   G.window._currentView = 'skill'
+  
   if (!aiReady.value) loadCategories(false)
   detail.value = null
   pkg.value = null
@@ -2305,6 +2329,7 @@ function openDetail(id, tabKey) {
     .then(function (d) {
       if (G.window._currentView !== 'skill') return
       if (d.name === 'huawei-cloud') {
+        
         pkg.value = d
         loadSubSkills(d.id)
       } else {
@@ -2324,6 +2349,8 @@ function openDetail(id, tabKey) {
       )
     })
 }
+
+
 function backFromDetail() {
   const from = G.window._skillDetailFrom
   if (from && from.view === 'scene-detail' && from.param) {
@@ -2335,9 +2362,13 @@ function backFromDetail() {
         '#scene-detail/' + encodeURIComponent(from.param)
       )
     } catch (e) {
+       
     }
     return
   }
+  
+  
+  
   detail.value = null
   pkg.value = null
   subSkill.value = null
@@ -2345,9 +2376,11 @@ function backFromDetail() {
   try {
     G.window.history.replaceState({ view: 'skills' }, '', '#skills')
   } catch (e) {
+     
   }
   loadAll()
 }
+
 
 const pkg = ref(null)
 const subSkills = ref([])
@@ -2434,9 +2467,12 @@ function viewPkgMd() {
     .catch(function () {})
 }
 
+
+
 function stripLeadingBom(text) {
   return String(text || '').replace(/^\uFEFF+/, '')
 }
+
 
 function parseYAMLFrontMatter(text) {
   var lines = text.split(/\r?\n/)
@@ -2523,6 +2559,7 @@ function renderSkillContent(rawContent) {
   return fmHtml + bodyHtml
 }
 
+
 const showUpload = ref(false)
 const uploading = ref(false)
 const uploadDone = ref(false)
@@ -2531,12 +2568,15 @@ const uploadForm = reactive({
   agentType: '',
   displayName: '',
   file: null,
+  
   aiAnalyze: true,
 })
 const uploadFileMeta = reactive({ name: '', sizeText: '' })
+
 const uploadSelected = computed(function () {
   return !!(uploadForm.file || uploadFileMeta.name)
 })
+
 const uploadStage = ref('idle')
 const uploadFailed = ref(false)
 const uploadErrors = ref([])
@@ -2552,10 +2592,14 @@ const agentOpts = agentList.map(function (at) {
   return { value: at, label: (AGENT_META[at] ? AGENT_META[at].label : at) + ' Agent' }
 })
 function downloadTemplate() {
+  
+  
   var token = encodeURIComponent(G.window.localStorage.getItem('token') || '')
   fetch('/api/skills/template?token=' + token)
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status)
+      
+      
       var ct = r.headers.get('content-type') || ''
       if (ct.includes('application/json')) {
         return r.json().then(function (d) {
@@ -2581,6 +2625,7 @@ function downloadTemplate() {
       G.app.showToast(tt2('toast.download_failed'))
     })
 }
+
 function displayNameLen(v) {
   return Array.from(String(v || '').trim()).length
 }
@@ -2620,7 +2665,7 @@ function doUpload() {
   var displayName = validateDisplayName(uploadForm.displayName)
   if (!displayName) return
   if (!uploadForm.agentType) {
-    G.app.showToast('请选择 Agent 类型')
+    G.app.showToast(tt('toast.select_agent_type'))
     return
   }
   var fd = new FormData()
@@ -2653,26 +2698,32 @@ function doUpload() {
       uploadFailed.value = true
       uploadPct.value = 0
       var list = (e && e.errors && Array.isArray(e.errors)) ? e.errors.slice() : []
-      var msg = (e && e.message) || '上传失败'
+      var msg = (e && e.message) || tt('toast.upload_failed_plain')
       if (!list.length) list = [msg]
+      
       uploadErrors.value = list.map(function (line) {
         var cut = String(line).split('；支持的文件格式')
         return cut[0]
       })
+      
       var total = 0
       uploadErrors.value.forEach(function (line) {
         var m = /共\s*(\d+)\s*个/.exec(line)
         if (m && /文件|类型|可执行/.test(line)) total += parseInt(m[1], 10)
       })
+      
       uploadErrCount.value = total
+      
       if (!uploadErrors.value.length && e && e.detail && e.detail.errors) {
         uploadErrors.value = e.detail.errors
       }
       G.app.showToast(msg)
     })
 }
+
 function runUploadAiFill(sid) {
   if (!aiReady.value) {
+    
     uploadStage.value = 'done'
     G.app.showToast(tt2('v2.toast.aiUnavailable'))
     loadAll()
@@ -2700,6 +2751,7 @@ function runUploadAiFill(sid) {
       })
     })
     .catch(function () {
+      
       uploadStage.value = 'done'
       aiMeta.value = null
       G.app.showToast(tt2('v2.toast.uploadAiFail'))
@@ -2713,6 +2765,10 @@ function goUploadedDetail() {
   if (id) openDetail(id)
   loadAll()
 }
+
+
+
+
 
 const SKILLS_DRAFT_STORAGE_PREFIX = 'grape.skillsView.draft:'
 const SKILLS_DRAFT_MEM_KEY = '__grapeSkillsDraft'
@@ -2749,7 +2805,10 @@ function _draftRead() {
     return null
   }
 }
+
 function _draftSnapshot() {
+  
+  
   var touched = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType || stageLocked.value)
   var open = showUpload.value && uploadStage.value !== 'done' && touched
   return {
@@ -2765,6 +2824,7 @@ function _draftSnapshot() {
           fileSizeText: uploadFileMeta.sizeText || '',
         }
       : null,
+    
     file: open ? uploadForm.file || null : null,
   }
 }
@@ -2781,6 +2841,7 @@ function _draftSave() {
     )
   } catch (e) {}
 }
+
 function _draftClear() {
   var key = _draftRepoKey()
   var all = G.window[SKILLS_DRAFT_MEM_KEY]
@@ -2803,9 +2864,11 @@ function _draftRestore() {
   uploadFileMeta.sizeText = u.fileSizeText || ''
   uploadedId.value = u.uploadedId || 0
   var stage = u.stage
+  
   if (stage === 'uploading' || stage === 'ai') stage = uploadForm.file ? 'ready' : 'idle'
   if (stage === 'done' && !uploadedId.value) stage = uploadForm.file ? 'ready' : 'idle'
   uploadStage.value = SKILLS_DRAFT_STAGES.indexOf(stage) >= 0 ? stage : (uploadForm.file ? 'ready' : 'idle')
+  
   showUpload.value = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType)
 }
 watch(tab, _draftSave)
@@ -2814,6 +2877,7 @@ watch(uploadStage, _draftSave)
 watch(uploadedId, _draftSave)
 watch(uploadForm, _draftSave, { deep: true })
 watch(uploadFileMeta, _draftSave, { deep: true })
+
 
 const updateCtx = reactive({
   open: false,
@@ -2883,6 +2947,7 @@ function doUpdate() {
     })
 }
 
+
 const INTRO_SLOTS = [
   { key: 'scope', labelKey: 'v2.edit.slotScope', rows: 5 },
   { key: 'steps', labelKey: 'v2.edit.slotSteps', rows: 5 },
@@ -2890,8 +2955,11 @@ const INTRO_SLOTS = [
   { key: 'constraints', labelKey: 'v2.edit.slotConstraints', rows: 5 },
   { key: 'review', labelKey: 'v2.edit.slotReview', rows: 5 },
 ]
+
 const AI_QUICK_PROMPTS = ['语气更专业', '内容更精简', '内容更详细']
 const introSlots = INTRO_SLOTS
+
+
 const aiCfg = reactive({ instructionMax: null, timeoutMs: null })
 const aiReady = computed(function () {
   return !!(aiCfg.instructionMax && aiCfg.timeoutMs)
@@ -2915,8 +2983,9 @@ const metaCtx = reactive({
   aiTarget: '',
   aiPrompt: '',
 })
+
 const editMetaSubtitle = computed(function () {
-  var scopeLabel = metaCtx.scope === 'repo' ? td('scope_repo') : td('scope_user')
+  var scopeLabel = metaCtx.scope === 'repo' ? tt('scope_repo') : tt('scope_user')
   var repoPart = metaCtx.scope === 'repo' && currentRepo.value ? ' · ' + currentRepo.value : ''
   return scopeLabel + repoPart
 })
@@ -2924,7 +2993,7 @@ const metaL2Opts = computed(function () {
   var hit = catTree.value.filter(function (c) {
     return String(c.id) === String(metaCtx.catL1)
   })[0]
-  var opts = [{ value: '0', label: '未分类' }]
+  var opts = [{ value: '0', label: tt2('upload.uncategorized') }]
   ;((hit && hit.children) || []).forEach(function (c) {
     opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
   })
@@ -2963,13 +3032,17 @@ function askEditMeta(s) {
   metaCtx.busy = false
   metaCtx.aiBusy = false
 }
+
 function aiFillMeta(target, instruction) {
   var scope = target || 'all'
   var extra = String(instruction == null ? (scope === 'all' ? metaCtx.aiPrompt : '') : instruction || '').trim()
   if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
   metaCtx.aiBusy = true
   metaCtx.aiTarget = scope
+  
+  
   var payload = extra ? { instruction: extra } : {}
+  
   var snapshot = scope === 'all' ? {
     summary: metaCtx.summary,
     description: metaCtx.description,
@@ -2990,6 +3063,8 @@ function aiFillMeta(target, instruction) {
       metaCtx.aiTarget = ''
       if (!r) return
       var intro = r.intro || {}
+      
+      
       if (r.cat_l1_id) {
         metaCtx.catL1 = String(r.cat_l1_id)
         metaCtx.catL2 = '0'
@@ -3004,11 +3079,13 @@ function aiFillMeta(target, instruction) {
         })
       }
       if (scope === 'all') {
+        
         if (r.summary) metaCtx.summary = r.summary
         if (r.description) metaCtx.description = r.description
         Object.keys(intro).forEach(function (k) { if (intro[k]) metaCtx.intro[k] = String(intro[k]) })
         mergeAiTags(r.tags)
       } else if (scope === 'base') {
+        
         if (r.summary) metaCtx.summary = r.summary
         if (r.description) metaCtx.description = r.description
       } else if (scope === 'intro') {
@@ -3019,6 +3096,7 @@ function aiFillMeta(target, instruction) {
         metaCtx.tagsArr.length = 0
         mergeAiTags(r.tags)
       } else if (metaCtx.intro && Object.prototype.hasOwnProperty.call(metaCtx.intro, scope)) {
+        
         if (intro[scope]) metaCtx.intro[scope] = String(intro[scope])
       }
       G.app.showToast(tt2('toast.ai_filled'))
@@ -3037,6 +3115,7 @@ function aiFillMeta(target, instruction) {
       G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
     })
 }
+
 function mergeAiTags(tags) {
   ;(tags || []).forEach(function (t) {
     var name = String((t && t.name) || t || '').trim()
@@ -3051,6 +3130,7 @@ function doEditMeta() {
   var displayName = validateDisplayName(metaCtx.displayName)
   if (!displayName) return
   if (metaCtx.scope === 'official') {
+    
     metaCtx.busy = true
     G.API.patch('/skills/' + encodeURIComponent(metaCtx.id), { display_name: displayName })
       .then(function (r) {
@@ -3064,7 +3144,7 @@ function doEditMeta() {
       })
       .catch(function (e) {
         metaCtx.busy = false
-        G.app.showToast((e && e.message) || '保存失败')
+        G.app.showToast((e && e.message) || G.I18N.t('common.save_failed'))
       })
     return
   }
@@ -3109,9 +3189,10 @@ function doEditMeta() {
     })
     .catch(function (e) {
       metaCtx.busy = false
-      G.app.showToast((e && e.message) || '保存失败')
+      G.app.showToast((e && e.message) || G.I18N.t('common.save_failed'))
     })
 }
+
 
 const mdEdit = reactive({ editing: false, content: '', busy: false })
 function startEditMd(d) {
@@ -3146,6 +3227,7 @@ function saveSkillMd() {
     })
 }
 
+
 const deleteCtx = reactive({ open: false, skill: null, busy: false })
 function askDelete(s) {
   deleteCtx.skill = s
@@ -3158,14 +3240,15 @@ function confirmDelete() {
   G.API.del('/skills/by-id/' + encodeURIComponent(deleteCtx.skill.id))
     .then(function (r) {
       deleteCtx.open = false
-      G.app.showToast(r.message || '已删除')
+      G.app.showToast(r.message || tt('toast.deleted'))
       loadAll()
     })
     .catch(function (e) {
       deleteCtx.busy = false
-      G.app.showToast('删除失败' + (e && e.message ? '：' + e.message : ''))
+      G.app.showToast(tt2('toast.delete_failed').replace('{{msg}}', (e && e.message) || ''))
     })
 }
+
 
 const convertCtx = reactive({ open: false, skill: null, targetScope: 'user', busy: false })
 const convertDesc = computed(function () {
@@ -3208,6 +3291,7 @@ function confirmConvert() {
     })
 }
 
+
 function downloadZip(id) {
   G.API.getRaw('/skills/by-id/' + encodeURIComponent(id) + '/download')
     .then(function (r) {
@@ -3236,13 +3320,15 @@ function downloadZip(id) {
     })
     .catch(function (e) {
       if (e && e.name === 'AbortError' && e.silent) return
-      G.app.showToast('下载失败')
+      G.app.showToast(tt('toast.download_failed'))
     })
 }
 
 onMounted(function () {
+  
   if (props.initialDetail) {
     G.window._currentView = 'skill'
+    
     if (!aiReady.value) loadCategories(false)
     if (props.initialDetail.name === 'huawei-cloud') {
       pkg.value = props.initialDetail
@@ -3255,11 +3341,13 @@ onMounted(function () {
     }
     return
   }
+  
   if (G.window._skillMarketSearchInit) {
     q.value = G.window._skillMarketSearchInit
     qDraft.value = G.window._skillMarketSearchInit
     G.window._skillMarketSearchInit = null
   }
+  
   _draftRestore()
   loadAll()
 })
@@ -3286,6 +3374,7 @@ onMounted(function () {
   padding: 20px;
   text-align: center;
 }
+ 
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -3511,6 +3600,9 @@ onMounted(function () {
   color: var(--y);
 }
 
+
+
+
 .sk {
   --sk-on-accent: #fff;
   --sk-glass-16: rgba(255, 255, 255, 0.16);
@@ -3518,6 +3610,7 @@ onMounted(function () {
   --sk-glass-30: rgba(255, 255, 255, 0.3);
 }
 
+ 
 .sk .rc {
   transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
 }
@@ -3536,6 +3629,7 @@ onMounted(function () {
   flex: 0 1 auto;
   min-width: 0;
 }
+ 
 .sk__card-logo {
   width: 34px;
   height: 34px;
@@ -3616,6 +3710,7 @@ onMounted(function () {
   margin: 6px 0;
   min-height: 20px;
 }
+ 
 .sk__plugin-badge {
   align-self: flex-start;
   margin: 6px 0 0;
@@ -3702,9 +3797,11 @@ onMounted(function () {
 .sk__textarea:focus {
   border-color: var(--a);
 }
+ 
 .sk__meta-form {
   gap: 14px;
 }
+ 
 .sk__meta-form .sk__textarea {
   padding: 10px 12px;
   font-size: 13px;
@@ -3738,6 +3835,7 @@ onMounted(function () {
   color: var(--t2);
   font-weight: 600;
 }
+ 
 .sk__meta-form :deep(.a-select select) {
   min-height: 40px;
   font-size: 13px;
@@ -3847,6 +3945,7 @@ onMounted(function () {
   border-color: var(--r);
 }
 
+ 
 .sk__back-btn {
   margin-bottom: 12px;
 }
@@ -3967,6 +4066,7 @@ onMounted(function () {
   margin-bottom: 10px;
 }
 
+ 
 .sk__form {
   display: flex;
   flex-direction: column;
@@ -4055,6 +4155,7 @@ onMounted(function () {
   white-space: pre-wrap;
 }
 
+ 
 .skd-page {
   display: flex;
   flex-direction: column;
@@ -4437,6 +4538,7 @@ onMounted(function () {
   line-height: 1.75;
   color: var(--t);
 }
+ 
 .skd-md-body > :deep(*:first-child) {
   margin-top: 0;
 }
@@ -4636,6 +4738,7 @@ onMounted(function () {
   vertical-align: top;
 }
 
+ 
 .up {
   display: flex;
   flex-direction: column;
@@ -4658,6 +4761,7 @@ onMounted(function () {
 .up-ctx-dot {
   color: var(--t3);
 }
+ 
 .up-tpl {
   display: flex;
   align-items: center;
@@ -4692,6 +4796,7 @@ onMounted(function () {
   color: var(--t3);
   margin-top: 1px;
 }
+ 
 .up-drop {
   position: relative;
   border: 1.5px dashed var(--c-border);
@@ -4744,6 +4849,7 @@ onMounted(function () {
 .up-hidden {
   display: none;
 }
+ 
 .up-file {
   display: flex;
   align-items: center;
@@ -4814,6 +4920,7 @@ onMounted(function () {
   opacity: 0.45;
   cursor: not-allowed;
 }
+ 
 .up-err {
   border: 1px solid var(--c-danger-soft);
   background: var(--c-danger-soft);
@@ -4842,6 +4949,7 @@ onMounted(function () {
   background: var(--b);
   margin: 2px 0;
 }
+ 
 .up-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -4887,6 +4995,7 @@ onMounted(function () {
   align-self: flex-end;
   margin-top: -2px;
 }
+ 
 .up-ck {
   display: flex;
   gap: 9px;
@@ -4918,6 +5027,7 @@ onMounted(function () {
   line-height: 1.55;
   margin-top: 2px;
 }
+ 
 .up-prog {
   display: flex;
   align-items: center;
@@ -4942,6 +5052,7 @@ onMounted(function () {
   width: 42px;
   text-align: right;
 }
+ 
 .up-ai {
   display: flex;
   align-items: center;
@@ -4979,6 +5090,7 @@ onMounted(function () {
     transform: scale(1);
   }
 }
+ 
 .up-done {
   text-align: center;
   padding: 18px 4px 6px;
@@ -5044,6 +5156,7 @@ onMounted(function () {
     grid-template-columns: 1fr;
   }
 }
+ 
 .up.up-modal {
   gap: 14px;
   color: var(--wb-ink, #1d1d1f);
@@ -5344,6 +5457,7 @@ onMounted(function () {
   font-size: 11px;
 }
 
+ 
 .me {
   display: flex;
   flex-direction: column;
@@ -5443,6 +5557,7 @@ onMounted(function () {
 .me-top .a-btn {
   margin-left: auto;
 }
+ 
 .me-card {
   background: var(--c-bg);
   border-radius: 24px;
@@ -5460,6 +5575,7 @@ onMounted(function () {
   color: var(--c-text-3);
   letter-spacing: 0.03em;
 }
+ 
 .me-sec-ai {
   margin-left: auto;
   padding: 5px 12px;
@@ -5510,6 +5626,7 @@ onMounted(function () {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
+ 
 .me-i {
   width: 100%;
   background: var(--c-bg-elevated);
@@ -5533,6 +5650,7 @@ onMounted(function () {
   resize: vertical;
   line-height: 1.65;
 }
+ 
 .me-ta--intro {
   min-height: 122px;
 }
@@ -5549,6 +5667,7 @@ onMounted(function () {
   margin-top: 4px;
   line-height: 1.45;
 }
+ 
 .me-row-ai {
   position: absolute;
   right: 16px;
@@ -5574,6 +5693,7 @@ onMounted(function () {
   cursor: not-allowed;
 }
 
+ 
 .skd-head.skd-head--banner {
   background: linear-gradient(150deg, var(--c-banner-grad-1) 0%, var(--c-banner-grad-2) 55%, var(--c-banner-grad-3) 100%);
   border: 1px solid var(--hairline);
@@ -5581,11 +5701,13 @@ onMounted(function () {
   padding: 20px 26px;
   display: flex;
   gap: 20px;
+   
   align-items: stretch;
 }
 .skd-head--banner .skd-head-main {
   display: flex;
   flex-direction: column;
+   
   justify-content: flex-start;
   gap: 2px;
 }
@@ -5606,6 +5728,7 @@ onMounted(function () {
   height: 72px;
   border-radius: 18px;
   font-size: 28px;
+   
   align-self: flex-start;
   margin-top: 2px;
   box-shadow: 0 6px 18px var(--c-accent-glow);
@@ -5620,6 +5743,7 @@ onMounted(function () {
 .skd-head--banner .skd-tags .skd-chip {
   background: var(--glass-bg-strong);
 }
+ 
 .skd-head--banner .skd-head-actions {
   flex-direction: column;
   justify-content: center;
@@ -5645,10 +5769,12 @@ onMounted(function () {
   border-color: var(--c-danger);
   color: var(--on-accent);
 }
+ 
 .skd-ov-grid {
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: 14px;
+   
   align-items: stretch;
 }
 .skd-ov-main,
@@ -5657,6 +5783,7 @@ onMounted(function () {
   display: flex;
   flex-direction: column;
 }
+ 
 .skd-ov-side.skd-metatable .skd-row {
   flex: 1;
   align-items: center;
@@ -5696,9 +5823,12 @@ onMounted(function () {
   }
 }
 
+ 
 .skd-page {
   gap: 18px;
 }
+ 
+ 
 .skd-card {
   border-radius: 16px;
   border: 1px solid transparent;
@@ -5706,6 +5836,7 @@ onMounted(function () {
   box-shadow: var(--shadow-1);
   padding: 18px 20px;
 }
+ 
 .skd-head.skd-head--banner {
   border-radius: 22px;
   border-color: var(--c-accent-soft);
@@ -5721,6 +5852,7 @@ onMounted(function () {
   color: var(--c-text-2);
   line-height: 1.6;
 }
+ 
 .skd-head--banner .skd-chip,
 .skd-head--banner .skd-tags .skd-chip {
   background: var(--c-bg-elevated);
@@ -5737,6 +5869,7 @@ onMounted(function () {
   background: var(--c-success-soft);
   color: var(--c-success);
 }
+ 
 .skd-head--banner .skd-head-actions .skd-btn {
   border-radius: 10px;
   padding: 7px 14px;
@@ -5750,6 +5883,7 @@ onMounted(function () {
 .skd-head--banner .skd-head-actions .skd-btn-danger {
   border-color: var(--c-danger);
 }
+ 
 .skd-tabs {
   border-radius: 14px;
   border-color: var(--c-border);
@@ -5764,6 +5898,7 @@ onMounted(function () {
   color: var(--t);
   border-bottom-color: var(--t);
 }
+ 
 .skd-h2 {
   font-size: 15px;
   font-weight: 650;
@@ -5776,6 +5911,7 @@ onMounted(function () {
   line-height: 1.8;
   color: var(--t2);
 }
+ 
 .skd-comments .skd-textarea {
   border-radius: 12px;
   background: var(--c-bg-elevated);
@@ -5799,6 +5935,7 @@ onMounted(function () {
 .me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
 .me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
 
+ 
 .sk--detail {
   color: var(--wb-ink, #1d1d1f);
   font-size: 13px;
@@ -6022,6 +6159,8 @@ onMounted(function () {
 </style>
 
 
+
+
 <style>
 body .a-modal:has(.up-modal) {
   box-sizing: border-box;
@@ -6066,6 +6205,7 @@ body .a-modal:has(.up-modal) .a-modal__footer {
   gap: 8px;
   background: var(--c, #fff);
 }
+ 
 body .a-modal:has(.up-modal) .a-btn {
   box-sizing: border-box;
   height: 32px;

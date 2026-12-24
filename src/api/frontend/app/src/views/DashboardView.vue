@@ -1,6 +1,7 @@
 <template>
   <div class="dbv">
     
+
     <div v-if="credHintVisible" class="dbv-credhint">
       <span>{{ hostHintText() }}</span>
       <a @click="openRepoAccessFromWorkspace">{{ G.I18N.t('settings.host.repo_access_title') }}</a>
@@ -118,10 +119,9 @@
       
       <div class="det-card-wrap dbv-prsub">
         <div style="flex: 1; min-width: 0">
-          <div class="dbv-prsub-t">PR 订阅</div>
+          <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
           <div class="dbv-prsub-d">
-            开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
-            Request，审查结果以评论形式回帖到对应 PR
+            {{ t('pr_sub_desc') }}
           </div>
         </div>
         <span class="dbv-switch" :class="{ on: createPrSub }" @click="createPrSub = !createPrSub"
@@ -242,7 +242,7 @@
                 @update:model-value="(v) => pickLinkedRepo(i, v)"
               />
               <select v-model="lr.branch" class="dbv-lrbranch">
-                <option value="">分支（默认 main）</option>
+                <option value="">{{ t('branch_default') }}</option>
                 <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                   {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                 </option>
@@ -504,17 +504,16 @@
               v-if="!(flowEditing ? editNodes : viewNodes).length"
               style="padding: 20px; text-align: center; color: var(--t3)"
             >
-              无 Agent 节点
+              {{ t('no_agent_nodes') }}
             </div>
           </div>
         </div>
         
         <div class="det-card-wrap dbv-prsub">
           <div style="flex: 1; min-width: 0">
-            <div class="dbv-prsub-t">PR 订阅</div>
+            <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
             <div class="dbv-prsub-d">
-              开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
-              Request，审查结果以评论形式回帖到对应 PR
+              {{ t('pr_sub_desc') }}
             </div>
           </div>
           <span class="dbv-switch" :class="{ on: detailPrSub }" @click="togglePrSubscription()"
@@ -665,7 +664,7 @@
                   @update:model-value="(v) => pickLinkedRepo(i, v)"
                 />
                 <select v-model="lr.branch" class="dbv-lrbranch">
-                  <option value="">分支（默认 main）</option>
+                  <option value="">{{ t('branch_default') }}</option>
                   <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                     {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                   </option>
@@ -946,7 +945,7 @@
                   </svg>
                 </button>
               </div>
-              <p v-if="s.description" class="wb-loop-desc" :title="s.description">{{ s.description }}</p>
+              <p class="wb-loop-desc" :title="s.description || undefined">{{ s.description }}</p>
               
               <div class="wb-loop-ring" v-html="loopRingHtmlById[s.id]"></div>
               <div class="wb-loop-foot">
@@ -1222,6 +1221,7 @@
         <div v-if="skillPanel.mode === 'skills'" class="skm-well">
           <div class="skm-list">
             
+
             <button
               type="button"
               class="skm-row skm-row--soul"
@@ -1453,8 +1453,8 @@
               >
                 <span class="dbv-secarrow" :style="{ background: engineModal.collapse[sec.key] ? '#e8e8ed' : 'rgba(0,0,0,.06)' }" :title="engineModal.collapse[sec.key] ? t('dv2.expand_group') : t('dv2.collapse_group')">{{ engineModal.collapse[sec.key] ? '▶' : '▼' }}</span>
                 <span class="dbv-sectitle" :class="sec.key">{{ sec.title }}</span>
-                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">（已折叠）</span>
-                <span class="dbv-seccount">{{ sec.list.length }} 台</span>
+                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">{{ t('selector_collapsed') }}</span>
+                <span class="dbv-seccount">{{ t('selector_unit_count', { count: sec.list.length }) }}</span>
               </div>
               <div v-if="!engineModal.collapse[sec.key]" class="dbv-secbody">
                 <div
@@ -1506,7 +1506,7 @@
                     }}</span>
                     <template v-else-if="sec.key === 'offline'">
                       <span class="dbv-prevmark off">⚠ {{ reasonLabel(p.reason) }}</span>
-                      <span class="dbv-prevmarkoff">恢复后可承接</span>
+                      <span class="dbv-prevmarkoff">{{ t('selector_recover_accept') }}</span>
                     </template>
                     <template v-else>
                       <span
@@ -1572,7 +1572,7 @@
               </div>
             </div>
             <span class="dbv-engspacer"></span>
-            <span class="dbv-engclear" @click="engCurIds = []">全不选</span>
+            <span class="dbv-engclear" @click="engCurIds = []">{{ t('selector_clear_all') }}</span>
           </div>
         </template>
         <input
@@ -1734,8 +1734,8 @@
     
     <div v-if="revealDlg.open" class="rtv-modal-ov" @click.self="closeReveal()">
       <div class="dbv-copymodal">
-        <h3>查看明文：{{ revealDlg.name }}</h3>
-        <p class="dbv-copy-hint">查看密钥明文需重新输入 Grape 密码确认，读取动作将记入审计日志。</p>
+        <h3>{{ t('reveal_title_prefix') }}{{ revealDlg.name }}</h3>
+        <p class="dbv-copy-hint">{{ t('reveal_hint') }}</p>
         <input
           v-model="revealDlg.password"
           type="password"
@@ -1826,7 +1826,7 @@ import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
-import { pluginsEnabled } from '../lib/features.js'
+import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
@@ -1844,6 +1844,7 @@ import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
+
 
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD', color: '#ff2d92' },
@@ -1911,18 +1912,23 @@ const ENG_SCENE_COLORS = {
 }
 const ALL_AGENTS = ['vod', 'issue', 'coding', 'qa', 'sre']
 
+
 const props = defineProps({
   initialData: { type: Object, default: null },
   initialDetailId: { type: String, default: '' },
 })
 const loaded = ref(false)
 const loadError = ref('')
+
 const dashData = ref(null)
 const scenes = ref([])
+
 const sceneTotal = ref(0)
 const scenePage = ref(1)
 const sceneQuery = ref('')
+
 const sceneScope = ref('all')
+
 const sceneView = ref(G.window._sceneView === 'table' ? 'table' : 'card')
 watch(sceneView, function (v) {
   G.window._sceneView = v
@@ -1930,7 +1936,8 @@ watch(sceneView, function (v) {
 const sceneMineTotal = ref(null)
 const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
-const PAGE_SIZES = [12, 24, 48]
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1942,6 +1949,7 @@ const PAGER_FALLBACK = {
   goto_page: '跳至页码',
   unit: '页',
 }
+
 function pt(key, params) {
   const full = 'tasks.pager.' + key
   const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
@@ -1951,15 +1959,19 @@ function pt(key, params) {
   })
 }
 const initialScenePageSize = Number(G.window._sceneListPageSize)
-const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : 12)
+const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : _UI.pageSizeDefault)
 const sceneGotoDraft = ref(String(scenePage.value))
 const scenePagerTotal = computed(() =>
   Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length
 )
-const scenePagerVisible = computed(() => scenePagerTotal.value > 0)
-const sceneTotalPages = computed(() =>
-  Math.max(1, Math.ceil(scenePagerTotal.value / scenePageSize.value))
+const scenePagerVisible = computed(
+  () => scenePagerTotal.value > 0 && PAGE_SIZES.length > 0 && scenePageSize.value != null
 )
+const sceneTotalPages = computed(() => {
+  const size = scenePageSize.value
+  if (size == null) return 1
+  return Math.max(1, Math.ceil(scenePagerTotal.value / size))
+})
 const scenePageNums = computed(() => {
   const tp = sceneTotalPages.value
   const cur = scenePage.value
@@ -2015,7 +2027,7 @@ function clearSceneSearch() {
   sceneQuery.value = ''
   commitSceneSearch()
 }
-function sceneGotoPage(n) {
+function sceneGoToPage(n) {
   const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), sceneTotalPages.value)
   if (target === scenePage.value) {
     sceneGotoDraft.value = String(scenePage.value)
@@ -2026,10 +2038,10 @@ function sceneGotoPage(n) {
   reloadSceneList()
 }
 function scenePrevPage() {
-  if (scenePage.value > 1) sceneGotoPage(scenePage.value - 1)
+  if (scenePage.value > 1) sceneGoToPage(scenePage.value - 1)
 }
 function sceneNextPage() {
-  if (scenePage.value < sceneTotalPages.value) sceneGotoPage(scenePage.value + 1)
+  if (scenePage.value < sceneTotalPages.value) sceneGoToPage(scenePage.value + 1)
 }
 function sceneApplyGoto() {
   const digits = String(sceneGotoDraft.value == null ? '' : sceneGotoDraft.value).replace(/\D/g, '')
@@ -2037,7 +2049,7 @@ function sceneApplyGoto() {
     sceneGotoDraft.value = String(scenePage.value)
     return
   }
-  sceneGotoPage(parseInt(digits, 10))
+  sceneGoToPage(parseInt(digits, 10))
 }
 function sceneOnPageSizeChange(ev) {
   const size = Number(ev.target.value)
@@ -2048,6 +2060,8 @@ function sceneOnPageSizeChange(ev) {
   scenePage.value = 1
   reloadSceneList()
 }
+
+
 function toggleScenePin(s) {
   if (!s || !s.id || !dashOwner.value || !dashName.value) return
   const next = !(s.is_pinned || 0)
@@ -2072,6 +2086,7 @@ function toggleScenePin(s) {
     })
 }
 function reloadSceneList() {
+  
   if (typeof G.window._sceneReload === 'function' && G.window._currentView === 'dash') {
     G.window._sceneReload()
   } else if (G.window._currentView === 'dash') {
@@ -2079,15 +2094,18 @@ function reloadSceneList() {
   }
 }
 const scenePipelines = ref({})
+
 const loopStats = ref({})
 let loopStatsReq = 0
 const dashOwner = ref('')
 const dashName = ref('')
+
 function dashProviderQuery() {
   let _rk = ''
   try {
     _rk = (currentRepo() || {}).repoKey || ''
   } catch (e) {
+     
   }
   const _p = providerFromRepoKey(_rk)
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
@@ -2155,32 +2173,44 @@ async function loadVcsRole(owner, name) {
   }
 }
 const metrics = ref({})
+
 const mode = ref('list')
+
 const detail = ref(null)
 const detailError = ref('')
 const viewNodes = ref([])
 const agents = ref([])
 const agentEngines = ref({})
+
+
 const sceneEngineHealth = ref({ loading: false, error: '', data: null })
+
 const machineHealthMap = ref({})
 const pipesLoading = ref(false)
 const scenePipes = ref([])
 const pipePage = ref(0)
 const detailPrSub = ref(false)
+
 const editNodes = ref([])
 const flowEditing = ref(false)
+
 const createName = ref('')
 const createDesc = ref('')
 const createIcon = ref('📦')
 const createPrSub = ref(false)
 const iconPickerOpen = ref(false)
+
 const inlineEdit = ref(false)
 const inlineEditDesc = ref(false)
 const inlineName = ref('')
 const inlineDesc = ref('')
+
 const branches = ref([])
+
+
 const branchesLoading = ref(false)
 const branchesError = ref('')
+
 const branchOptions = computed(() =>
   branches.value
     .filter((br) => br && br.name)
@@ -2195,6 +2225,8 @@ const detailWorkBranch = ref('')
 const newBranchOpen = ref(false)
 const newBranchName = ref('')
 const newBranchRef = ref('main')
+
+
 watch(
   [branches, advWorkBranch],
   ([list, selected]) => {
@@ -2213,11 +2245,14 @@ watch(
   },
   { immediate: true }
 )
+
 function onBranchMenuOpen() {
   if (!branches.value.length && !branchesLoading.value) retryBranches()
 }
 const advFields = ref([])
 const cfgDetecting = ref(false)
+
+
 const ADV_PAGE_SIZE = 10
 const advPage = ref(1)
 const advPageCount = computed(() => Math.max(1, Math.ceil((advFields.value.length || 0) / ADV_PAGE_SIZE)))
@@ -2235,7 +2270,12 @@ function removeAdvField(f) {
 }
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
+
+
 const linkedRepoOptionsReady = ref(false)
+
+
+
 const linkedRepoPickerOptions = computed(() => {
   const win = (typeof window !== 'undefined' && window) || {}
   const labelOf = (p) => (typeof win.platformLabel === 'function' ? win.platformLabel(p) : p || '')
@@ -2291,6 +2331,8 @@ const skillPanel = reactive({
   skills: [],
 })
 const skillPickCache = {}
+
+
 function skillKeyOf(s) {
   return s.skill_id || (s.scope || 'official') + ':' + s.skill_name
 }
@@ -2302,6 +2344,7 @@ function skillIsSelected(s) {
     (skillPanel.nameCounts[s.skill_name] || 0) === 1
   )
 }
+
 const pluginPanel = reactive({
   open: false,
   agentType: '',
@@ -2344,26 +2387,34 @@ const pluginGroups = computed(() => {
     })
     .filter((g) => g.items.length)
 })
+
+
 const engineModal = reactive({
   open: false,
   agentType: '',
   q: '',
   filterType: '',
   filterScope: '',
+  
   filterScene: [],
   sceneDd: false,
+  
+  
+  
   mode: 'engine',
   selTags: [],
   collapse: { hit: false, offline: false, miss: false },
-  serverPreview: null,
+  serverPreview: null, 
 })
 let _previewSeq = 0
 let _previewTimer = null
+
 const reasonTip = reactive({ show: false, x: 0, y: 0, text: '' })
 function showReasonTip(ev, text) {
   if (!text) return
   reasonTip.text = text
   reasonTip.show = true
+  
   requestAnimationFrame(function () {
     const w = 320
     let x = (ev && ev.clientX ? ev.clientX : 0) + 12
@@ -2381,9 +2432,13 @@ function hideReasonTip() {
   reasonTip.show = false
 }
 
+
+
+
 const ENG_DEFAULT_ROLES = {}
 const ENG_TYPE_LABELS = { hwcloud: 'aishell' }
 function engEngineTypeOf(e) {
+  
   const raw = String(e.engine_type || e.name || '').toLowerCase()
   const first = raw.split(':')[0]
   const keys = ['hermes', 'opencode', 'codearts', 'codex']
@@ -2393,6 +2448,7 @@ function engEngineTypeOf(e) {
   return first || raw
 }
 function engDeriveTags(e) {
+  
   const tags = (e.tags || []).slice()
   const et = engEngineTypeOf(e)
   if (et) tags.push('engine:' + et)
@@ -2424,6 +2480,7 @@ function engSelectorMatchEngine(selTags, e) {
   })
 }
 function engSelectorPreview(engines, selTags, agentType) {
+  
   return (engines || []).map(function (e) {
     if (!engSelectorMatchEngine(selTags, e)) return { engine: e, hit: false, reason: 'selector' }
     const roles = e.role_tags && e.role_tags.length ? e.role_tags : ENG_DEFAULT_ROLES[engEngineTypeOf(e)] || null
@@ -2468,6 +2525,7 @@ function reasonColor(reason) {
   }[reason] || '#8e8e93'
 }
 function plainTags(e) {
+  
   return (e.tags || []).filter(function (tg) {
     return String(tg || '').indexOf(':') < 0
   })
@@ -2518,6 +2576,8 @@ function missReasonDetail(p) {
   }
   return ''
 }
+
+
 const SEL_SCOPE_LABELS = { global: t('dv2.sel_scope_global'), user: t('dv2.sel_scope_user'), repo: t('dv2.sel_scope_repo') }
 const selGroups = computed(function () {
   const vis = engModalAll.value
@@ -2579,7 +2639,9 @@ function clearSelTags() {
   engineModal.selTags = []
 }
 function onModeSwitch() {
+  
 }
+
 watch(
   function () { return engineModal.selTags.slice().sort().join(',') + '|' + engineModal.mode },
   function () {
@@ -2624,6 +2686,7 @@ function selectorPreviewData() {
   }
   return engSelectorPreview(vis, selTags, engineModal.agentType)
 }
+
 const previewShown = computed(function () {
   const q = (engineModal.q || '').toLowerCase().trim()
   const list = selectorPreviewData().slice()
@@ -2655,6 +2718,8 @@ const previewSections = computed(function () {
       .filter(function (sc) { return groups[sc] && groups[sc].length })
       .map(function (sc) { return { label: (SCOPE_LABELS_ALL[sc] && SCOPE_LABELS_ALL[sc]()) || sc, list: groups[sc] } })
   }
+  
+  
   return [
     { key: 'hit', title: t('selector_preview_hit_group'), list: hits, groups: mkGroups(hits) },
     { key: 'offline', title: t('selector_preview_offline_group'), list: off, groups: mkGroups(off) },
@@ -2670,14 +2735,15 @@ const selSummaryText = computed(function () {
   if (!total) return t('selector_zero_hit')
   const head = hasTags
     ? t('selector_hit_count', { count: total })
-    : t('selector_broadcast') + ' ' + total + ' ' + '个引擎'
-  return head + ' · ' + hitCount + ' 在线' + (offCount ? ' · ' + offCount + ' 离线' : '') + t('selector_hit_note')
+    : t('selector_broadcast') + ' ' + t('engine_count', { count: total })
+  return head + ' · ' + t('selector_online_count', { count: hitCount }) + (offCount ? ' · ' + t('selector_offline_count', { count: offCount }) : '') + t('selector_hit_note')
 })
 const selSummaryStyle = computed(function () {
   const preview = selectorPreviewData()
   const hitCount = preview.filter(function (p) { return p.hit }).length
   const offCount = preview.filter(function (p) { return !p.hit && (p.reason === 'offline' || p.reason === 'stale') }).length
   return {
+    
     color: hitCount ? 'var(--chart-success, #15803d)'
       : offCount ? 'var(--chart-warn, #b45309)' : 'var(--c-danger, #d32f2f)',
   }
@@ -2687,13 +2753,18 @@ function closeEngineModal() {
   engineModal.open = false
 }
 const engCurIds = ref([])
+
 const engPriorities = ref({})
 const engineDetachHint = ref('')
+
 const sceneTagsCache = ref(null)
+
 const copyDlg = reactive({ open: false, name: '' })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
+
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
 const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], useFallbackAsDefault: false, loaded: false })
+
 const revealDlg = reactive({
   open: false,
   field: null,
@@ -2702,10 +2773,12 @@ const revealDlg = reactive({
   busy: false,
   error: '',
 })
+
 const deployUrl = ref('')
 const deployUrlEdit = ref(false)
 const deployUrlDraft = ref('')
 let deployUrlPressTimer = null
+
 
 const API = () => G.API
 const app = () => G.app
@@ -2846,24 +2919,33 @@ function esc(s) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
+
 function engineDisplayName(e) {
   const fn = G.window.engineDisplayName
   if (typeof fn === 'function') return fn(e)
   const en = String(
     (e && (e.display_name || e.engine_name || e.name || e.instance_name)) || ''
   ).trim()
-  const wn = String((e && e.worker_name) || '').trim() || '未命名设备'
+  const wn = String((e && e.worker_name) || '').trim() || t('unnamed_device')
   return en ? en + '（' + wn + '）' : wn
 }
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
 }
 function stripRepoPrefix(rk) {
+  
+  
   return stripRepoPrefixShared(rk)
 }
+
+
+
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
 }
+
+
+
 function repoKeyQS(repoKey) {
   const rk = String(repoKey || '').trim()
   return rk.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(rk) : ''
@@ -2878,6 +2960,7 @@ function branchQS(owner, name) {
       }
     }
   } catch (e) {
+     
   }
   return ''
 }
@@ -2891,6 +2974,7 @@ function resolveOwnerName(data) {
       name = cr.name
     }
   } catch (e) {
+     
   }
   if (!owner || !name) {
     const parts = stripRepoPrefix((data || {}).repo || '').split('/')
@@ -2912,6 +2996,8 @@ function agentDesc(tag) {
   return t('desc_' + tag)
 }
 function canToggle(tag) {
+  
+  
   void tag
   return true
 }
@@ -2922,6 +3008,7 @@ const detailIcon = computed(() => {
   const s = detail.value || {}
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || (s.scope === 'official' ? '⚙' : '📦')
 })
+
 const detailUserSkillBadge = computed(() => {
   const nodes = (detail.value && detail.value.nodes) || []
   const owners = []
@@ -2934,6 +3021,7 @@ const detailUserSkillBadge = computed(() => {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
+
 const detailSoulBadge = computed(() => {
   const nodes = (detail.value && detail.value.nodes) || []
   return nodes.some(function (n) {
@@ -2942,11 +3030,14 @@ const detailSoulBadge = computed(() => {
     ? t('soul_mode_soul')
     : ''
 })
+
 function sceneHasSoul(s) {
   return sceneChain(s).some(function (n) {
     return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
   })
 }
+
+
 async function detectConfigItems() {
   if (cfgDetecting.value) return
   var sceneId = (detail.value && detail.value.id) || ''
@@ -3003,7 +3094,7 @@ async function detectConfigItems() {
     }
   } catch (e) {
     cfgDetecting.value = false
-    detectConfigItemsLocal()
+    detectConfigItemsLocal()   
     return
   }
   cfgDetecting.value = false
@@ -3015,7 +3106,7 @@ function goCredentials() {
       G.app.nav('account', 'credentials')
       return
     }
-  } catch (e) {  }
+  } catch (e) {   }
   window.location.hash = '#account-credentials'
 }
 
@@ -3039,6 +3130,7 @@ function detectConfigItemsLocal() {
   function collect(text, agent) {
     if (!text) return
     var descMap = {}
+    
     var rowRe = /\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\|\s*([^|\n]{2,80}?)\s*\|/g
     var rm
     while ((rm = rowRe.exec(text)) !== null) {
@@ -3046,6 +3138,7 @@ function detectConfigItemsLocal() {
       var dd = String(rm[2]).replace(/`/g, '').replace(/\*\*/g, '').trim()
       if (dn && dd && !descMap[dn]) descMap[dn] = dd
     }
+    
     var sectionByLine = []
     var curSec = ''
     var sline = text.split('\n')
@@ -3054,6 +3147,7 @@ function detectConfigItemsLocal() {
       if (hm) curSec = hm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').trim()
       sectionByLine.push(curSec)
     }
+    
     var dlines = text.split('\n')
     for (var li = 0; li < dlines.length; li++) {
       var am = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})=/.exec(dlines[li])
@@ -3076,6 +3170,7 @@ function detectConfigItemsLocal() {
       if (existing[name.toUpperCase()] || found[name.toUpperCase()]) continue
       found[name.toUpperCase()] = { name: name, agent: agent, hint: descMap[name] || '' }
     }
+    
     var lineRe = /(?:^|\n)\s*(?:\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\||(?:export\s+)?([A-Z][A-Z0-9_]{2,})=)/g
     var lm
     while ((lm = lineRe.exec(text)) !== null) {
@@ -3140,12 +3235,14 @@ function collectFields(fields) {
           scope: f.scope && f.scope.length ? f.scope : ['all'],
           preset: !!f.preset,
         }
+        
         if (sec && f.keepValue) out.keep_value = true
         return out
       }),
   }
 }
 function onScopeToggle(f, sc) {
+  
   if (sc === 'all' && f.scope.includes('all')) {
     f.scope = ['all']
   } else if (sc !== 'all') {
@@ -3153,6 +3250,7 @@ function onScopeToggle(f, sc) {
     if (i >= 0) f.scope.splice(i, 1)
   }
 }
+
 function phHint(f) {
   if (!f) return ''
   if (f.keepValue) return '********'
@@ -3181,7 +3279,7 @@ function submitReveal() {
   if (!f) return
   const sceneId = detail.value ? detail.value.id : ''
   if (!sceneId) {
-    revealDlg.error = '当前上下文不支持取回明文'
+    revealDlg.error = t('reveal_err_unsupported')
     return
   }
   revealDlg.busy = true
@@ -3205,12 +3303,13 @@ function submitReveal() {
       revealDlg.busy = false
       const dd = (e && e.detail) || {}
       if (dd.need_set_password) {
-        revealDlg.error = '请先在账户设置中设置登录密码后再取回明文'
+        revealDlg.error = t('reveal_err_no_password')
         return
       }
-      revealDlg.error = dd.message || dd.detail || (e && e.message) || '取回明文失败'
+      revealDlg.error = dd.message || dd.detail || (e && e.message) || t('reveal_err_failed')
     })
 }
+
 function ensureSceneTags(cb) {
   if (sceneTagsCache.value) {
     if (cb) cb()
@@ -3235,11 +3334,13 @@ function engSceneDisplayName(name) {
   return name
 }
 
+
 function engineBadgeState(engineIds, agentType) {
   const ids = engineIds || []
   if (!ids.length) return { total: 0, offline: 0 }
   const ae = agentEngines.value || {}
   if (!ae[agentType] || !ae[agentType].length) {
+    
     return { total: ids.length, offline: 0 }
   }
   const availMap = {}
@@ -3247,6 +3348,7 @@ function engineBadgeState(engineIds, agentType) {
   ae[agentType].forEach((e) => {
     if (e.status === 'online' || e.status === 'recently_lost') {
       availMap[e.id] = true
+      
       if (e.engine_uid) availUidMap[String(e.engine_uid).toLowerCase()] = true
     }
   })
@@ -3256,6 +3358,7 @@ function engineBadgeState(engineIds, agentType) {
   return { total: ids.length, offline }
 }
 function engineBadgeHtml(node) {
+  
   const selTags = ((node && node.engine_selector) || {}).tags || []
   const selModeSaved = !!(node && node.engine_selector && Array.isArray(node.engine_selector.tags))
   const hasInstances =
@@ -3263,6 +3366,7 @@ function engineBadgeHtml(node) {
   if (selTags.length || (selModeSaved && !hasInstances)) {
     const agentType = node.tag || node.id
     const ae = agentEngines.value || {}
+    
     const engs = Array.isArray(ae) ? ae : ae[agentType] || []
     let hit = 0
     let off = 0
@@ -3274,7 +3378,12 @@ function engineBadgeHtml(node) {
         else miss += 1
       })
     }
+    
+    
     const key = agentType + '|' + selTags.slice().sort().join(',') + '|' + selHitRepo.value
+    
+    
+    
     const cached = selTags.length ? selHitCache[key] : null
     if (cached) {
       hit = cached.hit
@@ -3295,28 +3404,35 @@ function engineBadgeHtml(node) {
       t('dv2.sum_hit_take', { hit: hit }) + (off ? t('dv2.sum_hit_off', { off: off }) : '') +
       (miss ? t('dv2.sum_hit_miss', { miss: miss }) : '') +
       (labels.length ? t('dv2.sum_labels') + labels.join('、') : '')
+    
+    
     const state = hit ? 'hit' : off ? 'off' : 'zero'
     return `<span class="dbv-engbadge ${state}" data-selkey="${esc(key)}" title="${esc(tip)}">${esc(txt)}</span>`
   }
   const tag = node.tag || node.id
+  
   const uids = node.engine_runtime_uids || []
   const ids = uids.length ? uids : node.engine_runtime_ids || []
   const st = engineBadgeState(ids, tag)
   if (!st.total) {
+    
     return `<span class="dbv-engbadge green">${esc(t('dv2.broadcast_fb'))}</span>`
   }
   if (st.offline > 0) {
     const label =
       st.offline < st.total
-        ? t('engine_offline_partial', { total: st.total, offline: st.offline }) ||
-          `${st.total} 台引擎 · ${st.offline} 离线`
+        ? t('engine_offline_partial', { total: st.total, offline: st.offline })
         : t('engine_offline_all')
     return `<span class="dbv-engbadge red">${esc(label)}</span>`
   }
   return `<span class="dbv-engbadge blue">${esc(t('engine_count', { count: st.total }))}</span>`
 }
 
+
+
+
 function loadMachineHealth() {
+  
   API()
     .get('/runtime/admin/machine-health')
     .then(function (d) {
@@ -3327,6 +3443,7 @@ function loadMachineHealth() {
       machineHealthMap.value = m
     })
     .catch(function () {
+      
       machineHealthMap.value = {}
     })
 }
@@ -3342,6 +3459,7 @@ function loadSceneEngineHealth(sceneId) {
     )
     .then(function (d) {
       if (d && d.degraded) {
+        
         sceneEngineHealth.value = {
           loading: false,
           error: d.error || t('engine_health_error'),
@@ -3366,6 +3484,7 @@ function retrySceneEngineHealth() {
   if (sid) loadSceneEngineHealth(sid)
 }
 function engineHealthEntriesFor(node) {
+  
   const tag = node.id || node.tag
   const d = sceneEngineHealth.value.data
   if (!d || !d.engines) return []
@@ -3373,7 +3492,10 @@ function engineHealthEntriesFor(node) {
     return e.node === tag
   })
 }
+
 const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+
+
 const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
 const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
@@ -3434,10 +3556,13 @@ function dispatchBlockDetailText(h) {
   return ''
 }
 function engineReasonText(h) {
+  
+  
   if (h && h.reason) return h.reason
   const code = h && h.health_reason
   return code ? t('engine_reason_' + code) : ''
 }
+
 function classifyEngineHealth(h) {
   if (!h) return { unreachable: false, lowScore: false, blocked: false, cls: 'green' }
   const unreachable = h.reachability === 'unreachable'
@@ -3459,6 +3584,7 @@ const engineHealthMap = computed(function () {
   if (d && d.engines) d.engines.forEach((e) => (m[e.id] = e))
   return m
 })
+
 function candidateEngineHealth(e) {
   if (!e) return null
   const mh = machineHealthMap.value[e.id]
@@ -3502,6 +3628,7 @@ function engineHealthChipHtml(node) {
   return `<div class="dbv-enghealth">${chips.join(' ')}</div>`
 }
 function engineModalHealthChip(e) {
+  
   const h = engineHealthMap.value[e.id] || candidateEngineHealth(e)
   if (!h) return ''
   const c = classifyEngineHealth(h)
@@ -3517,10 +3644,12 @@ function engineModalHealthChip(e) {
   return `<span class="dbv-engbadge ${c.cls}" title="${esc(_tip)}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
 }
 
+
 function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
 }
+
 const LOOP_PHASES = [
   { key: 'understand', slot: 't', agents: ['vod', 'issue'] },
   { key: 'implement', slot: 'r', agents: ['coding'] },
@@ -3534,6 +3663,7 @@ function loopExtraNodes(s) {
   const known = new Set(LOOP_PHASES.flatMap((p) => p.agents))
   return sceneChain(s).filter((n) => !known.has(loopNodeTag(n)))
 }
+
 function loopRingHtml(nodes) {
   const phases = LOOP_PHASES.map((p) => ({
     ...p,
@@ -3570,6 +3700,7 @@ function loopRingHtml(nodes) {
     `<div class="wb-lr-center"><b>${esc(t('loop_kind_rd_name'))}</b><span>${esc(t('loop_kind_rd_tag'))}</span></div></div>${stages}</div>`
   )
 }
+
 function sceneUserSkillBadge(s) {
   const nodes = sceneChain(s)
   const owners = []
@@ -3624,6 +3755,7 @@ const sceneHasSoulById = computed(() => {
   })
   return out
 })
+
 function auditAndRepairSceneSkillScope() {
   if (!dashOwner.value || !dashName.value) {
     app().showToast(t('dv2.pick_repo_first'))
@@ -3682,6 +3814,7 @@ function nodeSoulTitle(node) {
   return String((node && node.soul_name) || '').trim() || t('soul_mode_soul')
 }
 
+
 function nodeSkillDisplay(node) {
   if (soulText(node) && !String((node && node.skill) || '').trim()) {
     return '✦ ' + t('soul_mode_soul')
@@ -3691,6 +3824,8 @@ function nodeSkillDisplay(node) {
 
 function nodeSkill(node) {
   const tag = node.tag || node.id
+  
+  
   if (soulText(node) && !String((node && node.skill) || '').trim()) {
     return '✦ ' + t('soul_mode_soul')
   }
@@ -3699,6 +3834,7 @@ function nodeSkill(node) {
   const ag = agents.value.find((a) => a.agent_type === tag) || {}
   return ag.skill_display_name || ag.skill || ''
 }
+
 
 const pluginNameMap = ref({})
 
@@ -3718,6 +3854,8 @@ function applyPluginNames(list) {
   pluginNameMap.value = next
 }
 
+
+
 function loadPluginNameMap() {
   if (!pluginsEnabled()) return
   API()
@@ -3735,6 +3873,8 @@ function loadPluginNameMap() {
     .catch(function () {})
 }
 
+
+
 const webhookLabel = computed(() => {
   const st = (dashData.value || {}).webhook_state || ''
   if (st === 'stale') return t('dv2.hero_webhook_stale')
@@ -3744,9 +3884,14 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
+  
+  
+  
+  
   const ph = d.push_credential_health || ''
   if (!hs && !ph) return null
-  const err = d.host_error ? '：' + d.host_error : ''
+  const err =
+    d.host_error && (!G.I18N.getLang || G.I18N.getLang() !== 'en') ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
   if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
     return {
@@ -3762,6 +3907,7 @@ const hostBanner = computed(() => {
       btn: t('dv2.host_rebind'),
       action: 'rebind',
     }
+  
   if (!hs) return null
   if (hs === 'bot_missing')
     return {
@@ -3771,8 +3917,11 @@ const hostBanner = computed(() => {
     }
   if (hs === 'webhook_missing')
     return { error: true, text: t('dv2.host_webhook_missing') + err + stage, btn: t('dv2.host_recheck') }
+  
   if (hs === 'webhook_stale')
     return { error: true, text: t('dv2.host_webhook_stale') + err + stage, btn: t('dv2.host_recheck') }
+  
+  
   if (hs === 'webhook_mismatch')
     return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
   return { error: false, text: t('dv2.host_flow_incomplete') + err + stage, btn: t('dv2.host_recheck') }
@@ -3787,12 +3936,15 @@ function repairHost() {
       name = cr.name
     }
   } catch (e) {
+     
   }
   if (!owner || !name) return
+  
   let _prov = ''
   try {
     _prov = providerFromRepoKey((currentRepo() || {}).repoKey || '')
   } catch (e) {
+     
   }
   const _provQ = _prov ? '?provider=' + encodeURIComponent(_prov) : ''
   API()
@@ -3810,12 +3962,17 @@ function repairHost() {
     })
 }
 
+
+
+
 function rebindCredential() {
   let rk = ''
   try {
     rk = (currentRepo() || {}).repoKey || ''
   } catch (e) {
+     
   }
+  
   stashReposBind(rk)
   try {
     if (G && G.app && typeof G.app.nav === 'function') {
@@ -3823,14 +3980,19 @@ function rebindCredential() {
       return
     }
   } catch (e) {
+     
   }
   window.location.hash = '#repos'
 }
 
+
 function renderDash(data) {
   dashData.value = data
   scenes.value = data._scenes || []
+  
   sceneTotal.value = typeof data._scenesTotal === 'number' ? data._scenesTotal : scenes.value.length
+  
+  
   const _scopeOwner = (G.window._sceneListOwner || '').trim()
   sceneScope.value = _scopeOwner ? 'mine' : 'all'
   if (_scopeOwner) {
@@ -3849,19 +4011,25 @@ function renderDash(data) {
   dashOwner.value = owner
   dashName.value = name
   loadVcsRole(owner, name)
+  
   G.window._dashboardData = data
   G.window._dashOwner = owner
   G.window._dashName = name
   mode.value = 'list'
   loaded.value = true
   loadError.value = ''
+  
   try {
     if (app()._checkEngineBanner) app()._checkEngineBanner()
   } catch (e) {
+     
   }
+  
+  
   if (data._pipelines) scenePipelines.value = data._pipelines
   else loadScenePipelines(owner, name)
   loadLoopStats(owner, name)
+  
   const autoEdit = getDashEditMode()
   if (autoEdit && autoEdit.mode === 'create' && owner && name) {
     clearDashEditMode()
@@ -3883,6 +4051,7 @@ function loadScenePipelines(owner, name) {
       scenePipelines.value = {}
     })
 }
+
 function loadLoopStats(owner, name) {
   const req = ++loopStatsReq
   loopStats.value = {}
@@ -3914,6 +4083,7 @@ function loopStat(s) {
   return (s && loopStats.value[s.id]) || null
 }
 
+
 function draftKey(owner, name, mode, sceneId) {
   return 'dashDraft_' + owner + '/' + name + '_' + mode + (sceneId ? '_' + sceneId : '')
 }
@@ -3922,6 +4092,7 @@ function saveDashDraft(owner, name, mode, sceneId, data) {
     if (data && typeof data === 'object' && data.ts === undefined) data.ts = Date.now()
     G.sessionStorage.setItem(draftKey(owner, name, mode, sceneId), JSON.stringify(data))
   } catch (e) {
+     
   }
 }
 function restoreDashDraft(owner, name, mode, sceneId) {
@@ -3946,6 +4117,7 @@ function clearDashDraft(owner, name, mode, sceneId) {
   try {
     G.sessionStorage.removeItem(draftKey(owner, name, mode, sceneId))
   } catch (e) {
+     
   }
 }
 function saveDashEditMode(mode, sceneId) {
@@ -3955,6 +4127,7 @@ function saveDashEditMode(mode, sceneId) {
       JSON.stringify({ mode: mode, sceneId: sceneId || null, ts: Date.now() })
     )
   } catch (e) {
+     
   }
 }
 function getDashEditMode() {
@@ -3975,8 +4148,10 @@ function clearDashEditMode() {
   try {
     G.sessionStorage.removeItem('dashEditMode')
   } catch (e) {
+     
   }
 }
+
 function serializeNodes(nodes) {
   return nodes.map(function (n) {
     return {
@@ -3998,6 +4173,7 @@ function serializeNodes(nodes) {
       plugins: n.plugins || [],
       plugin_pending: n.plugin_pending || [],
       plugin_user_confirmed: n.plugin_user_confirmed || [],
+      
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
       engine_priorities: n.engine_priorities || {},
@@ -4045,6 +4221,7 @@ function saveCreateDraft() {
   })
 }
 
+
 function enterCreateMode() {
   const data = dashData.value || {}
   const [owner, name] = resolveOwnerName(data)
@@ -4052,6 +4229,7 @@ function enterCreateMode() {
   dashName.value = name
   agents.value = data.agents || []
   agentEngines.value = data.agent_engines || {}
+  
   editNodes.value = ALL_AGENTS.map((at) => ({
     id: at,
     tag: at,
@@ -4081,6 +4259,7 @@ function enterCreateMode() {
   mode.value = 'create'
   G.window._dashboardEditing = true
   saveDashEditMode('create')
+  
   const draft = restoreDashDraft(owner, name, 'create')
   if (draft) {
     if (draft.sceneName) createName.value = draft.sceneName
@@ -4089,6 +4268,7 @@ function enterCreateMode() {
     if (draft.prSubEnabled) createPrSub.value = true
     applyDraftNodes(draft)
   }
+  
   linkedRepoOptionsReady.value = false
   API()
     .get('/repos/member')
@@ -4099,10 +4279,14 @@ function enterCreateMode() {
     .catch(function () {
       linkedRepoOptions.value = []
     })
+  
   loadBranches(owner, name)
+  
   advFields.value = []
   linkedRepos.value = []
   advWorkBranch.value = 'main'
+  
+  
   resetNewBranchState()
 }
 function resetNewBranchState() {
@@ -4154,12 +4338,14 @@ function saveCreateScene() {
     app().showToast(t('please_input_scene_name'))
     return
   }
+  
   const soulErr = validateSoulNodes(editNodes.value)
   if (soulErr) {
     app().showToast(soulErr)
     return
   }
   const nodesPayload = buildNodesPayload(editNodes.value)
+  
   const wb = advWorkBranch.value || 'main'
   const cf = collectFields(advFields.value)
   if (cf.error) {
@@ -4173,6 +4359,8 @@ function saveCreateScene() {
     nodes: nodesPayload,
     icon: createIcon.value,
     prSubscriptionEnabled: createPrSub.value,
+    
+    
     linkedRepos: lr,
   })
   API()
@@ -4181,6 +4369,8 @@ function saveCreateScene() {
       G.window._dashboardEditing = false
       clearDashEditMode()
       clearDashDraft(dashOwner.value, dashName.value, 'create')
+      
+      
       const advPromise =
         wb || cf.fields.length
           ? API().put(
@@ -4198,12 +4388,15 @@ function saveCreateScene() {
           app().nav(done.view, done.sceneId || undefined)
         })
         .catch(function (e) {
+          
+          
           app().showToast(t('save_failed', { msg: e?.detail?.message || e?.message || '' }))
           const done = sceneCreateDoneTarget(r.scene_id, false)
           app().nav(done.view, done.sceneId)
         })
     })
     .catch((e) => {
+      
       const viols = (e && e.detail && e.detail.violations) || []
       if (viols.length) {
         resetScopeViolations(viols)
@@ -4217,6 +4410,7 @@ function saveCreateScene() {
       app().showToast(t('save_failed', { msg: e.detail?.message || e.message }))
     })
 }
+
 const scopeViolations = reactive({})
 function resetScopeViolations(list) {
   Object.keys(scopeViolations).forEach(function (k) {
@@ -4227,8 +4421,10 @@ function resetScopeViolations(list) {
     if (k) scopeViolations[k] = v
   })
 }
+
 function enterSoulMode() {
   skillPanel.mode = 'soul'
+  
   nextTick(function () {
     const el = document.querySelector('.skm-soul-input--grow')
     if (el) {
@@ -4252,6 +4448,7 @@ function confirmSoulPick() {
     return
   }
   node.soul = text
+  
   node.skill = ''
   node.skill_id = 0
   node.skill_display_name = ''
@@ -4300,6 +4497,7 @@ function buildNodesPayload(nodes) {
       plugins: n.plugins || [],
       plugin_pending: n.plugin_pending || [],
       plugin_user_confirmed: n.plugin_user_confirmed || [],
+      
       engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
@@ -4370,7 +4568,7 @@ function createNewBranch() {
       newBranchOpen.value = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '创建失败')
+      app().showToast(e.detail?.message || e.message || t('create_failed'))
     })
 }
 function addLinkedRepo() {
@@ -4380,10 +4578,16 @@ function loadLinkedBranches(i) {
   const lr = linkedRepos.value[i]
   if (!lr || !lr.repoKey) return
   const opt = findLinkedRepoOption(lr.repoKey, linkedRepoOptions.value)
+  
   const repoKey = normalizeLinkedRepoKey(lr.repoKey, linkedRepoOptions.value)
   const parts = stripRepoPrefixShared(repoKey).split('/')
   if (parts.length < 2) return
+  
+  
   const qs = repoKeyQS(repoKey) || branchQS(parts[0], parts[1])
+  
+  
+  
   API()
     .get(
       '/scenes/branches/' +
@@ -4403,10 +4607,13 @@ function loadLinkedBranches(i) {
     })
 }
 
+
 function toggleAgent(agentType) {
   const node = editNodes.value.find((n) => n.id === agentType)
   if (!node) return
   node.enabled = !node.enabled
+  
+  
   if (!node.enabled) {
     node.skill = ''
     node.skill_id = 0
@@ -4414,7 +4621,9 @@ function toggleAgent(agentType) {
     node.engine_runtime_ids = []
     node.engine_runtime_uids = []
     node.engine_selector = {}
+    
     node.engine_priorities = {}
+    
     if ((node.tag || node.id) === 'vod') {
       const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
       if (sreNode) sreNode.lockedByVodSkill = false
@@ -4424,18 +4633,24 @@ function toggleAgent(agentType) {
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
+
+
+
 function openSkillModal(agentType, initialMode) {
   skillPanel.agentType = agentType
   const node = editNodes.value.find((n) => n.id === agentType)
+  
   const _soulOnly = !!(node && String(node.soul || '').trim() && !String(node.skill || '').trim())
   skillPanel.mode = initialMode === 'soul' || (!initialMode && _soulOnly) ? 'soul' : 'skills'
   skillPanel.soulDraft = node ? String(node.soul || '') : ''
   skillPanel.current = node ? node.skill || '' : ''
+  
   skillPanel.currentId = node ? node.skill_id || 0 : 0
   skillPanel.currentKey = ''
   skillPanel.q = ''
   skillPanel.skills = []
   skillPanel.open = true
+  
   const repo = currentRepo()
   const repoParam =
     '?page_size=100' + (repo && repo.fullName ? '&repo=' + encodeURIComponent(repo.fullName) : '')
@@ -4443,6 +4658,7 @@ function openSkillModal(agentType, initialMode) {
     .get('/scenes/skills/' + agentType + repoParam)
     .then(function (r) {
       skillPanel.skills = r.skills || []
+      
       const cache = (skillPickCache[agentType] = {})
       const counts = {}
       skillPanel.skills.forEach(function (s) {
@@ -4456,6 +4672,7 @@ function openSkillModal(agentType, initialMode) {
         counts[s.skill_name] = (counts[s.skill_name] || 0) + 1
       })
       skillPanel.nameCounts = counts
+      
       let picked = null
       if (skillPanel.currentId) {
         picked =
@@ -4498,6 +4715,8 @@ const skillGroups = computed(() => {
     })
     .filter((g) => g.items.length)
 })
+
+
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
@@ -4520,11 +4739,14 @@ function pickSkill(skillName, skillKey) {
   const node = editNodes.value.find((n) => n.id === skillPanel.agentType)
   if (node) {
     node.skill = skillName || ''
+    
     node.skill_id = 0
+    
     node.soul = ''
     if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
     applySreLockForVodSkill(node, skillName)
     const cache = skillPickCache[skillPanel.agentType] || {}
+    
     let entry = skillKey ? cache[skillKey] : null
     if (!entry && skillName) {
       const hit = Object.keys(cache).find(function (k) {
@@ -4534,6 +4756,7 @@ function pickSkill(skillName, skillKey) {
     }
     if (entry && entry.id) node.skill_id = entry.id
     node.skill_display_name = skillName ? (entry && entry.display) || skillName : ''
+    
     node.is_user_skill = !!(entry && entry.scope === 'user' && skillName)
     node.skill_owner = node.is_user_skill ? entry.owner || '' : ''
   }
@@ -4541,15 +4764,19 @@ function pickSkill(skillName, skillKey) {
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
+
 function onDocClick(e) {
   if (engineModal.sceneDd && !e.target.closest('.dbv-ddwrap')) engineModal.sceneDd = false
 }
+
 function selectSkill(skillName, skillKey) {
   skillPanel.current = skillName || ''
   skillPanel.currentKey = skillKey || ''
+  
   skillPanel.currentId = 0
 }
 function confirmSkillPick() {
+  
   const key = skillPanel.currentKey
   const cache = skillPickCache[skillPanel.agentType] || {}
   const entry = key ? cache[key] : null
@@ -4689,6 +4916,7 @@ function applyPluginPick(userNames) {
     node.plugin_user_confirmed = confirmed.filter(function (name) {
       return node.plugins.includes(name)
     })
+    
     const knownNames = {}
     ;(pluginPanel.plugins || []).forEach(function (p) {
       if (p && p.plugin_name) knownNames[p.plugin_name] = true
@@ -4729,6 +4957,10 @@ function removeNodePlugin(node, name) {
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
+
+
+
+
 const leaveDlg = reactive({ open: false, nextView: '', nextParam: undefined })
 const editBaseline = ref('')
 let _origNav = null
@@ -4750,11 +4982,13 @@ function installNavGuard() {
     if (_leaveBypass) return _origNav.apply(a, arguments)
     if (flowEditing.value && editBaseline.value !== '') {
       if (hasUnsavedEdit()) {
+        
         leaveDlg.nextView = view
         leaveDlg.nextParam = param
         leaveDlg.open = true
         return
       }
+      
       discardUnsavedEdit()
     }
     return _origNav.apply(a, arguments)
@@ -4775,6 +5009,7 @@ function discardUnsavedEdit() {
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
+  
   skillPanel.open = false
   pluginPanel.open = false
   pluginConfirm.open = false
@@ -4794,12 +5029,15 @@ function confirmLeaveDirty() {
   }
 }
 
+
+
 const selHitCache = reactive({})
 const selHitInflight = {}
 const selHitRepo = computed(function () {
   return dashOwner.value && dashName.value ? dashOwner.value + '/' + dashName.value : ''
 })
 function fetchSelHit(key, agentType, tags) {
+  
   if (!key || !tags || !tags.length || selHitInflight[key]) return
   selHitInflight[key] = true
   API()
@@ -4835,12 +5073,19 @@ function openEngineModal(agentType) {
   const node = editNodes.value.find((n) => n.id === agentType)
   const selTagsRaw = ((node && node.engine_selector) || {}).tags
   const selTags = selTagsRaw || []
+  
+  
+  
+  
   const boundUids = (node && node.engine_runtime_uids) || []
   engineModal.mode = Array.isArray(selTagsRaw) ? 'tag' : 'engine'
   engineModal.selTags = selTags.slice()
+  
   const visible = (agentEngines.value[agentType] || []).slice()
   const visibleIds = new Set(visible.map((e) => e.id))
+  
   engCurIds.value = ((node && node.engine_runtime_ids) || []).filter((id) => visibleIds.has(id))
+  
   if (boundUids.length) {
     const uidSet = new Set(boundUids.map((u) => String(u || '').toLowerCase()))
     visible.forEach(function (e) {
@@ -4849,6 +5094,7 @@ function openEngineModal(agentType) {
       }
     })
   }
+  
   const prioSrc = (node && node.engine_priorities) || {}
   const prioNext = {}
   engCurIds.value.forEach(function (id) {
@@ -4856,6 +5102,7 @@ function openEngineModal(agentType) {
     if (v) prioNext[String(id)] = v
   })
   engPriorities.value = prioNext
+  
   if (dashOwner.value && dashName.value) {
     API()
       .get('/agents/' + agentType + '/' + dashOwner.value + '/' + dashName.value)
@@ -4864,6 +5111,8 @@ function openEngineModal(agentType) {
         const mine = hints.filter(function (h) {
           return !h.node_tag || h.node_tag === agentType
         })
+        
+        
         if (!mine.length) {
           if (d.detached_engines_degraded) {
             engineDetachHint.value =
@@ -4892,6 +5141,7 @@ function openEngineModal(agentType) {
 }
 const engModalAll = computed(() => (agentEngines.value[engineModal.agentType] || []).slice())
 const engModalAvailTypes = computed(() => {
+  
   const types = []
   engModalAll.value.forEach(function (e) {
     const tn = e.page_type || ''
@@ -4914,6 +5164,7 @@ const engModalFiltered = computed(() => {
   const q = engineModal.q.toLowerCase().trim()
   return engModalAll.value.filter(function (e) {
     if (q) {
+      
       const hay = [
         engineDisplayName(e),
         e.name,
@@ -4975,6 +5226,9 @@ function engStatusLabel(st) {
 function confirmEnginePick() {
   const node = editNodes.value.find((n) => n.id === engineModal.agentType)
   if (node) {
+    
+    
+    
     if (engineModal.mode === 'tag') {
       node.engine_selector = { tags: engineModal.selTags.slice().sort() }
       node.engine_runtime_ids = []
@@ -4993,8 +5247,12 @@ function confirmEnginePick() {
       }
     }
     if (engineModal.mode === 'tag' || (node.engine_runtime_uids || []).length) {
+      
+      
+      
       node.engine_priorities = {}
     } else {
+      
       const prio = {}
       engCurIds.value.forEach(function (id) {
         const v = engPriorities.value[String(id)]
@@ -5004,21 +5262,25 @@ function confirmEnginePick() {
     }
   }
   closeEngineModal()
+  
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
+
 function loadSceneDetail(sceneId) {
   mode.value = 'detail'
-  loaded.value = true
+  loaded.value = true 
   detail.value = null
   detailError.value = ''
   flowEditing.value = false
+  
   resetNewBranchState()
   const data = dashData.value || {}
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
   dashName.value = name
+  
   const dashPromise = API().get('/dashboard/' + owner + '/' + name)
   const pipeCfgPromise = API().get(
     '/scenes/with-pipeline?repo=' + encodeURIComponent(owner + '/' + name)
@@ -5026,9 +5288,10 @@ function loadSceneDetail(sceneId) {
   Promise.all([dashPromise, pipeCfgPromise])
     .then(function (results) {
       const [dashData2, scenesData] = results
+      
       const scenesList =
         scenesData.scenes && scenesData.scenes.length
-          ?
+          ? 
             scenesData.scenes.map((s) => Object.assign({}, s, { scope: 'repo' }))
           : dashData2._scenes || []
       const scene = scenesList.find(function (s) {
@@ -5046,13 +5309,19 @@ function loadSceneDetail(sceneId) {
       viewNodes.value = (pipeline && pipeline.nodes) || []
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
+      
       loadSceneEngineHealth(sceneId)
       detailPrSub.value = !!scene.pr_subscription_enabled
       dashData.value = dashData2
       G.window._dashboardData = dashData2
+      
       loadAdvancedOptions(sceneId, owner, name)
+      
       loadSceneDeployUrl(sceneId)
+      
+      
       loadScenePipePage(sceneId, 0)
+      
       const autoEdit = getDashEditMode()
       if (autoEdit && autoEdit.mode === 'edit' && autoEdit.sceneId === sceneId) {
         clearDashEditMode()
@@ -5066,6 +5335,8 @@ function loadSceneDetail(sceneId) {
     })
 }
 function loadAdvancedOptions(sceneId, owner, name) {
+  
+  
   linkedRepoOptionsReady.value = false
   const reposReq = API()
     .get('/repos/member')
@@ -5080,6 +5351,7 @@ function loadAdvancedOptions(sceneId, owner, name) {
     .catch(function () {
       return null
     })
+  
   loadBranches(owner, name)
   Promise.all([reposReq, optionsReq]).then(function (res) {
     linkedRepoOptions.value = res[0] || []
@@ -5097,17 +5369,21 @@ function loadAdvancedOptions(sceneId, owner, name) {
         scope: f.scope || ['all'],
         preset: !!f.preset,
         description: f.description || '',
+        
+        
         hasValue: !!f.has_value,
         keepValue: !!(sec && f.has_value && !f.value),
       }
     })
     linkedRepos.value = (d.linked_repos || []).map(function (lr) {
+      
       return {
         repoKey: normalizeLinkedRepoKey(lr.repo_key, linkedRepoOptions.value),
         branch: lr.branch || '',
         branches: [],
       }
     })
+    
     linkedRepos.value.forEach(function (lr, i) {
       if (lr.repoKey) loadLinkedBranches(i)
     })
@@ -5139,14 +5415,20 @@ function saveAdvancedOptions() {
       app().showToast(t('adv_options_saved'))
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
     })
 }
+
+
+
+
 function onInlineBlur(field) {
   if (field === 'name') {
     if (!inlineEdit.value) return
   } else if (!inlineEditDesc.value) return
   const val = (field === 'name' ? inlineName.value : inlineDesc.value).trim()
+  
+  
   if (field === 'name' && !val) {
     inlineEdit.value = false
     return
@@ -5170,6 +5452,7 @@ function saveInlineEdit(field) {
   }
   if (field === 'name') inlineEdit.value = false
   else inlineEditDesc.value = false
+  
   API()
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value))
     .then(function (d) {
@@ -5203,6 +5486,7 @@ function saveInlineEdit(field) {
       app().showToast(t('dv2.load_scene_failed') + (err.message || ''))
     })
 }
+
 function togglePrSubscription() {
   const newOn = !detailPrSub.value
   detailPrSub.value = newOn
@@ -5223,18 +5507,23 @@ function togglePrSubscription() {
       app().showToast(t('dv2.save_failed_prefix') + (e.detail?.message || e.message))
     })
 }
+
 function enterFlowEdit() {
+  
+  
   const _fail = function (e) {
     console.error('[enterFlowEdit] 进入编辑态失败', e)
     app().showToast((e && e.message) || t('load_failed') || '加载失败，请重试', 5000)
   }
   if (app() && app().showToast) app().showToast(t('loading') || '加载中...', '', 1200)
+  
   API()
     .get('/dashboard/' + dashOwner.value + '/' + dashName.value)
     .then(function (dashData2) {
       G.window._dashboardData = dashData2
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
+      
       if (detail.value && detail.value.id) loadSceneEngineHealth(detail.value.id)
       API()
         .get(
@@ -5246,14 +5535,17 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
+          
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
           saveDashEditMode('edit', detail.value.id)
+          
           const draft = restoreDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
           if (draft) applyDraftNodes(draft)
         })
         .catch(function (e2) {
+          
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
           editBaseline.value = editNodesSnapshot()
@@ -5274,6 +5566,7 @@ function buildEditNodes(originalNodes, ags) {
         return x.agent_type === at
       }) || {}
     if (node) {
+      
       const _nodeHasSoul = !!(node.soul && String(node.soul).trim())
       const _display = _nodeHasSoul
         ? (node.skill_display_name || node.soul_name || t('soul_mode_soul'))
@@ -5326,6 +5619,7 @@ function buildEditNodes(originalNodes, ags) {
   })
 }
 function saveSceneEdit() {
+  
   const soulErr = validateSoulNodes(editNodes.value)
   if (soulErr) {
     app().showToast(soulErr)
@@ -5346,12 +5640,16 @@ function saveSceneEdit() {
       clearDashEditMode()
       clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
       app().showToast(t('scene_saved'))
+      
       loadSceneDetail(detail.value.id)
+      
+      
       setTimeout(function () {
         G.window.location.reload()
       }, 1500)
     })
     .catch(function (e) {
+      
       const viols = (e && e.detail && e.detail.violations) || []
       if (viols.length) {
         resetScopeViolations(viols)
@@ -5372,6 +5670,7 @@ function cancelSceneEdit() {
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
+
 function copySceneFromDetail() {
   const sn = detail.value.display_name || detail.value.name || ''
   copyDlg.name = (sn + '-copy').slice(0, 40)
@@ -5406,6 +5705,7 @@ function doCopyScene() {
       linked_repos: [],
     }
   }
+  
   const okEng = {}
   Object.keys(agentEngines.value || {}).forEach(function (ty) {
     okEng[ty] = (agentEngines.value[ty] || []).map(function (e) {
@@ -5434,6 +5734,7 @@ function doCopyScene() {
     })
     n.engine_priorities = keptPrio
   })
+  
   const existing = {}
   srcList.forEach(function (s) {
     existing[(s.name || '').trim()] = 1
@@ -5462,6 +5763,7 @@ function doCopyScene() {
       app().showToast(t('copy_failed', { msg: e.detail?.message || e.message }))
     })
 }
+
 function confirmDeleteScene(sceneId, sceneName) {
   deleteDlg.id = sceneId
   deleteDlg.name = sceneName
@@ -5486,6 +5788,7 @@ function doDeleteScene() {
       app().showToast(t('delete_failed', { msg: e.detail?.message || e.message }))
     })
 }
+
 function loadSceneDeployUrl(sceneId) {
   if (!sceneId) return
   API()
@@ -5531,9 +5834,10 @@ function saveDeployUrl() {
       app().showToast(t('save'))
     })
     .catch(function (e) {
-      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || '保存失败')
+      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || t('save_failed'))
     })
 }
+
 function deployUrlPressStart() {
   clearTimeout(deployUrlPressTimer)
   deployUrlPressTimer = setTimeout(startDeployUrlEdit, 600)
@@ -5541,6 +5845,7 @@ function deployUrlPressStart() {
 function deployUrlPressEnd() {
   clearTimeout(deployUrlPressTimer)
 }
+
 const PIPE_SIZE = 10
 const scenePipeTotal = ref(0)
 const scenePipeActiveN = ref(0)
@@ -5564,6 +5869,7 @@ function loadScenePipePage(sceneId, page) {
   if (!sceneId) return
   const repo = (dashData.value && dashData.value.repo) || ''
   const bare = stripRepoPrefix(repo)
+  
   const rkQs = String(repo).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(repo) : ''
   if (bare.indexOf('/') < 0) return
   const p = Math.max(0, parseInt(page, 10) || 0)
@@ -5584,7 +5890,7 @@ function loadScenePipePage(sceneId, page) {
         rkQs
     )
     .then(function (d) {
-      if (seq !== scenePipeSeq.value) return
+      if (seq !== scenePipeSeq.value) return 
       pipesLoading.value = false
       let rows = (d.history || []).slice()
       if (d.active && p === 0) rows = [d.active].concat(rows)
@@ -5636,6 +5942,7 @@ function pipeAgentClick(p, j) {
     (p.stages && p.stages[j] && p.stages[j].latest_event && p.stages[j].latest_event.seq) || ''
   if (hasAgent && evSeq) app().nav('event', evSeq)
 }
+
 function jumpFromScenePipeline(p) {
   const issueNum = String(p.issue_id || '').replace(/^#/, '')
   let latestSeq = ''
@@ -5661,6 +5968,7 @@ function jumpFromScenePipeline(p) {
   }
   app().nav('tasks')
 }
+
 function openSceneRecommendModal() {
   recDlg.open = true
   recDlg.loaded = false
@@ -5685,7 +5993,7 @@ function openSceneRecommendModal() {
         return { scene_id: r.scene_id, condition: r.condition }
       })
       recDlg.useFallbackAsDefault = !!cfg.use_fallback_as_default
-      recDlg.loaded = true
+      recDlg.loaded = true 
     })
     .catch(function (e) {
       app().showToast(t('dv2.load_recommend_failed') + (e.message || ''))
@@ -5719,9 +6027,13 @@ function saveSceneRecommend() {
       recDlg.open = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
     })
 }
+
+
+
+
 
 const credHintVisible = ref(false)
 function hostHintText() {
@@ -5730,9 +6042,14 @@ function hostHintText() {
 function openRepoAccessFromWorkspace() {
   const repo = currentRepo()
   if (!repo) return
+  
   stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
   if (app().nav) app().nav('settings')
 }
+
+
+
+
 const _memberReposInflight = { current: null }
 function _memberRepos() {
   if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
@@ -5767,7 +6084,9 @@ function loadCredentialHint() {
         rows.find(function (r) {
           return r.full_name === fullName
         })
+      
       const managed = isRepoManaged(row)
+      
       const incomplete = !!(row && ((row.missing || []).length
         || (row.credential_missing_fields || []).length || row.credential_missing))
       credHintVisible.value = !!(managed && incomplete)
@@ -5777,21 +6096,29 @@ function loadCredentialHint() {
     })
 }
 
+
+
+
 function _onRepoChange() {
   loadCredentialHint()
 }
 onMounted(function () {
   loadCredentialHint()
   window.addEventListener('grape:repo-change', _onRepoChange)
+  
   document.addEventListener('click', onDocClick)
+  
   loadPluginNameMap()
   installNavGuard()
   if (props.initialData) {
+    
     renderDash(props.initialData)
   } else if (props.initialDetailId) {
+    
     G.window._currentView = 'scene-detail-local'
     loadSceneDetail(props.initialDetailId)
   } else {
+    
     loadError.value = ''
     loaded.value = false
     const repo = currentRepo()
@@ -5832,6 +6159,7 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
+ 
 .dbv-credhint {
   display: flex;
   align-items: center;
@@ -5849,6 +6177,7 @@ onBeforeUnmount(function () {
   text-decoration: underline;
   color: inherit;
 }
+ 
 .ap-btn {
   padding: 7px 18px;
   border-radius: 10px;
@@ -5875,6 +6204,7 @@ onBeforeUnmount(function () {
   border-color: var(--r);
   color: var(--on-accent);
 }
+ 
 .ap-hero {
   background: var(--glass-hero);
   backdrop-filter: blur(12px);
@@ -5963,6 +6293,7 @@ onBeforeUnmount(function () {
 .dbv-vcs-tip { position: absolute; top: calc(100% + 8px); left: 0; z-index: 60; display: flex; flex-direction: column; gap: 6px; width: max-content; max-width: min(380px, 80vw); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--b); background: var(--bg); color: var(--t); box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 12px; line-height: 1.6; font-weight: 400; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .15s ease, transform .15s ease; transform: translateY(-3px); }
 .dbv-vcs-wrap:hover .dbv-vcs-tip, .dbv-vcs-wrap:focus-within .dbv-vcs-tip { opacity: 1; visibility: visible; transform: translateY(0); }
 .dbv-vcs-tip-row b { display: block; color: var(--a-text); font-size: 11px; }
+ 
 .dbv-hostbanner {
   display: flex;
   align-items: center;
@@ -6005,6 +6336,7 @@ onBeforeUnmount(function () {
   background: var(--r);
   color: var(--on-accent);
 }
+ 
 .dbv-marketcard {
   margin-bottom: 16px;
   background: color-mix(in srgb, var(--c) 62%, transparent);
@@ -6031,6 +6363,7 @@ onBeforeUnmount(function () {
   color: var(--t3);
   line-height: 1.5;
 }
+ 
 .dbv-scenecard {
   background: color-mix(in srgb, var(--c) 62%, transparent);
   backdrop-filter: blur(16px);
@@ -6050,6 +6383,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 12px;
 }
+ 
 .dbv-sceneseg {
   display: inline-flex;
   gap: 2px;
@@ -6137,6 +6471,7 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
 }
+ 
 .scn-pin-toggle {
   display: inline-flex;
   align-items: center;
@@ -6236,9 +6571,11 @@ onBeforeUnmount(function () {
   color: #af52de;
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
+ 
 .dbv-emp {
   margin-bottom: 16px;
 }
+ 
 .dbv-headcard {
   padding: 20px 24px;
   margin-bottom: 16px;
@@ -6342,7 +6679,11 @@ onBeforeUnmount(function () {
   background: var(--a);
   color: var(--on-accent);
 }
+ 
 .det-card-wrap {
+  
+
+
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -6361,6 +6702,7 @@ onBeforeUnmount(function () {
   font-weight: 600;
   margin: 0;
 }
+ 
 .ap-grid {
   display: flex;
   gap: 12px;
@@ -6385,6 +6727,11 @@ onBeforeUnmount(function () {
   min-width: 0;
   max-width: 260px;
   min-height: 260px;
+  
+
+
+  
+
   background: color-mix(in srgb, var(--c) 62%, var(--bg));
   border: none;
   border-radius: 18px;
@@ -6396,6 +6743,8 @@ onBeforeUnmount(function () {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 .ap-nd:hover {
+  
+
   background: color-mix(in srgb, var(--c) 80%, var(--bg));
   box-shadow:
     0 14px 32px rgba(0, 0, 0, 0.14),
@@ -6491,6 +6840,7 @@ onBeforeUnmount(function () {
   font-size: 11px;
   color: var(--t3);
 }
+ 
 .ap-nd-plugbox {
   flex: 1;
   justify-content: center;
@@ -6542,6 +6892,9 @@ onBeforeUnmount(function () {
   font-weight: 500;
   color: var(--t);
 }
+
+
+
 .dbv-skillbtn {
   max-width: 100%;
   display: inline-flex;
@@ -6559,6 +6912,7 @@ onBeforeUnmount(function () {
 .dbv-skillbtn.is-unset {
   color: var(--t3);
 }
+ 
 .dbv-skill-badge {
   display: inline-block;
   margin-left: 6px;
@@ -6571,7 +6925,9 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   vertical-align: middle;
 }
+ 
 
+ 
 .skm-soul-input--grow {
   width: 100%;
   min-height: 220px;
@@ -6711,6 +7067,8 @@ onBeforeUnmount(function () {
   margin: 0 4px;
   flex-shrink: 0;
 }
+
+
 :deep(.dbv-engbadge) {
   display: inline-flex;
   align-items: center;
@@ -6721,6 +7079,8 @@ onBeforeUnmount(function () {
   border-radius: 999px;
 }
 :deep(.dbv-engbadge.green) {
+  
+
   background: color-mix(in srgb, var(--g) 12%, transparent);
   color: var(--g);
 }
@@ -6736,6 +7096,8 @@ onBeforeUnmount(function () {
   background: #86868b14;
   color: var(--t3);
 }
+
+
 :deep(.dbv-engbadge.hit) {
   background: #f0fdf4;
   color: var(--chart-success, #15803d);
@@ -6748,6 +7110,7 @@ onBeforeUnmount(function () {
   background: #f5f5f7;
   color: #6b7280;
 }
+ 
 :global([data-theme-mode='dark'] .dbv-engbadge.hit) {
   background: rgba(48, 209, 88, 0.18);
   color: #30d158;
@@ -6774,16 +7137,19 @@ onBeforeUnmount(function () {
     color: #aeaeb2;
   }
 }
+ 
 :deep(.dbv-engbadge.yellow) {
   background: color-mix(in srgb, var(--c-warning) 10%, transparent);
   color: var(--c-warning);
 }
+ 
 :deep(.dbv-enghealth) {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   margin-top: 4px;
 }
+ 
 .dbv-enghealth-err {
   font-size: 12px;
   color: var(--r);
@@ -6797,6 +7163,7 @@ onBeforeUnmount(function () {
   cursor: pointer;
   text-decoration: underline;
 }
+ 
 .dbv-prsub {
   padding: 16px 24px;
   display: flex;
@@ -6833,6 +7200,7 @@ onBeforeUnmount(function () {
   width: 22px;
   height: 22px;
   border-radius: 50%;
+   
   background: var(--on-accent);
   position: absolute;
   top: 2px;
@@ -6843,6 +7211,7 @@ onBeforeUnmount(function () {
 .dbv-switch.on .dbv-knob {
   left: 20px;
 }
+ 
 .adv-row {
   display: flex;
   align-items: center;
@@ -7028,6 +7397,7 @@ onBeforeUnmount(function () {
   gap: 8px;
   margin-top: 8px;
 }
+ 
 .dbv-cf-actions .dbv-detect-btn,
 .dbv-cf-actions .dbv-addbtn-sm {
   display: inline-flex;
@@ -7142,6 +7512,8 @@ onBeforeUnmount(function () {
   margin-top: 8px;
   font-size: 11px;
 }
+ 
+ 
 .dbv-lrsearchwrap {
   position: relative;
   display: flex;
@@ -7165,6 +7537,7 @@ onBeforeUnmount(function () {
   gap: 8px;
   align-items: center;
 }
+ 
 .dbv-lrrow .dbv-lrrepo.agss {
   flex: 0 0 220px;
   max-width: 220px;
@@ -7193,6 +7566,7 @@ onBeforeUnmount(function () {
   cursor: pointer;
   font-family: inherit;
 }
+ 
 .pl-stat {
   text-align: center;
   padding: 8px 16px;
@@ -7245,6 +7619,14 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t3);
 }
+
+
+
+
+
+
+
+
 .dbv-skillmodal {
   width: min(620px, calc(100vw - 32px));
   max-height: min(88vh, 780px);
@@ -7358,6 +7740,7 @@ onBeforeUnmount(function () {
 .skm-qclear:hover {
   color: var(--t);
 }
+ 
 .skm-well {
   flex: 1;
   min-height: 0;
@@ -7389,6 +7772,7 @@ onBeforeUnmount(function () {
 .skm-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--t3) 68%, transparent);
 }
+ 
 .skm-row {
   width: 100%;
   display: flex;
@@ -7609,6 +7993,7 @@ onBeforeUnmount(function () {
     transition: none !important;
   }
 }
+ 
 .rtv-modal-ov {
   position: fixed;
   inset: 0;
@@ -7619,6 +8004,7 @@ onBeforeUnmount(function () {
   justify-content: center;
 }
 
+ 
 .dbv-engmodes {
   display: flex;
   gap: 18px;
@@ -7684,11 +8070,13 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   font-size: 12.5px;
   cursor: pointer;
+   
   border: 1px solid #e8e8ed;
   color: var(--t1, var(--t, #1d1d1f));
   background: #f5f5f7;
   font-weight: 500;
 }
+ 
 :global([data-theme-mode='dark'] .dbv-selchip) {
   border-color: #3a3a3c;
   background: #1e1e20;
@@ -7727,6 +8115,7 @@ onBeforeUnmount(function () {
 .dbv-selclear:hover {
   color: #d32f2f;
 }
+ 
 :global([data-theme-mode='dark'] .dbv-selclear) {
   border-color: #3a3a3c;
   background: rgba(255, 255, 255, 0.06);
@@ -7827,6 +8216,7 @@ onBeforeUnmount(function () {
 .dbv-prevrow.hit .dbv-prevname {
   color: var(--t1, var(--t, #1d1d1f));
 }
+ 
 .dbv-secwrap.hit {
   border-color: #bbf7d0;
   background: #f0fdf4;
@@ -7857,6 +8247,7 @@ onBeforeUnmount(function () {
 .dbv-secgroupt.miss {
   color: #86868b;
 }
+ 
 :global([data-theme-mode='dark'] .dbv-secwrap.hit) {
   border-color: rgba(48, 209, 88, 0.32);
   background: rgba(48, 209, 88, 0.1);
@@ -7987,6 +8378,7 @@ onBeforeUnmount(function () {
   cursor: help;
   flex-shrink: 0;
 }
+ 
 .dbv-reasontip {
   position: fixed;
   z-index: 10050;
@@ -8008,6 +8400,7 @@ onBeforeUnmount(function () {
   backdrop-filter: blur(20px);
   border-radius: 18px;
   padding: 28px;
+   
   width: min(640px, calc(100vw - 32px));
   height: min(90vh, 760px);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
@@ -8068,6 +8461,7 @@ onBeforeUnmount(function () {
   border: none !important;
   cursor: default !important;
 }
+ 
 .dbv-engspacer {
   flex: 1;
   border: none !important;
@@ -8075,6 +8469,9 @@ onBeforeUnmount(function () {
   padding: 0 !important;
   cursor: default !important;
 }
+ 
+
+
 .dbv-engfilters > .dbv-enggrp {
   font-size: 11px;
   color: var(--t2);
@@ -8086,6 +8483,7 @@ onBeforeUnmount(function () {
   margin-right: 2px;
   cursor: default !important;
 }
+ 
 .dbv-engfilters .dbv-ddwrap {
   position: relative;
   display: inline-block;
@@ -8238,6 +8636,7 @@ onBeforeUnmount(function () {
   font-weight: 500;
   flex-shrink: 0;
 }
+ 
 .dbv-engprio {
   margin-left: 8px;
   flex-shrink: 0;
@@ -8261,6 +8660,7 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
+ 
 .dbv-copymodal {
   background: var(--c);
   border-radius: 18px;
@@ -8312,6 +8712,7 @@ onBeforeUnmount(function () {
   margin: -8px 0 12px;
   line-height: 1.4;
 }
+ 
 .dbv-scenehead-right {
   display: flex;
   gap: 8px;
@@ -8347,6 +8748,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
   line-height: 1;
 }
+ 
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -8558,6 +8960,7 @@ onBeforeUnmount(function () {
     margin-right: 0;
   }
 }
+ 
 .dbv-deployglobe {
   margin-top: 4px;
   display: flex;
@@ -8606,6 +9009,7 @@ onBeforeUnmount(function () {
   padding: 2px 10px;
   font-size: 11px;
 }
+ 
 .rtv-modal-ov .dbv-recmodal {
   width: 520px;
   max-width: 92vw;
@@ -8831,6 +9235,10 @@ onBeforeUnmount(function () {
   cursor: not-allowed;
 }
 
+
+
+
+
 .rtv-modal-ov .dbv-engmodal {
   background: var(--c) !important;
   -webkit-backdrop-filter: none !important;
@@ -8851,6 +9259,7 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   letter-spacing: 0.01em;
 }
+ 
 .dbv-engmodes {
   background: var(--bg);
   border: 1px solid var(--hairline);
@@ -8868,6 +9277,7 @@ onBeforeUnmount(function () {
   color: var(--a-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
+ 
 .dbv-englist,
 .dbv-selpanel {
   background: var(--bg);
@@ -8881,6 +9291,7 @@ onBeforeUnmount(function () {
 .dbv-selpanel {
   padding: 10px 8px 8px;
 }
+ 
 .dbv-engitem {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -8899,6 +9310,7 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 7%, var(--c));
   box-shadow: inset 3px 0 0 var(--a);
 }
+ 
 .dbv-enggroup,
 .dbv-selgroup-t,
 .dbv-selprevtitle {
@@ -8915,6 +9327,7 @@ onBeforeUnmount(function () {
 .dbv-selprevtitle {
   margin: 14px 8px 6px;
 }
+ 
 .dbv-engsearch {
   border: 1px solid var(--hairline);
   border-radius: 10px;
@@ -8927,6 +9340,7 @@ onBeforeUnmount(function () {
   border-color: var(--a);
   background: var(--c);
 }
+ 
 .dbv-prevrow {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -8953,6 +9367,7 @@ onBeforeUnmount(function () {
 .dbv-selsummary {
   letter-spacing: 0.02em;
 }
+ 
 .dbv-engfoot {
   border-top: 1px solid var(--hairline);
   margin-top: 12px;

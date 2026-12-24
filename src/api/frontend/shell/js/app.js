@@ -1,4 +1,11 @@
+
+
+
+
 function stripRepoPrefix(s) {
+  
+  
+  
   var str = String(s || '');
   var i = str.indexOf(':');
   if (i > 0 && /^[a-z][a-z0-9_-]*$/.test(str.slice(0, i)) && str.slice(i + 1).indexOf('/') > 0) {
@@ -6,10 +13,12 @@ function stripRepoPrefix(s) {
   }
   return str;
 }
+
 function platformLabelOf(k) {
   return (typeof window.platformLabel === 'function' && window.platformLabel(k)) || k;
 }
 window.stripRepoPrefix = stripRepoPrefix;
+
 
 function wbTinyLoadingHtml(text) {
   var label = String(text == null ? '' : text)
@@ -27,6 +36,10 @@ function wbTinyLoadingHtml(text) {
     (label ? '<p class="tiny-loading__text">' + label + '</p>' : '') +
     '</div></div></div>';
 }
+
+
+
+
 
 const _CF_RESERVED_ENV_NAMES = [
   'PATH','HOME','USER','USERNAME','SHELL','LANG','LANGUAGE','LC_ALL','LC_CTYPE',
@@ -63,6 +76,8 @@ function _cfComputeIsSecret(name, isSecret) {
   return _cfIsSecretName(name);
 }
 const _CF_SCOPE_AGENTS = ['all', 'vod', 'issue', 'coding', 'qa', 'sre'];
+
+
 function _cfScopeToggle(cb) {
   const row = cb.closest('.adv-kv');
   if (!row) return;
@@ -76,6 +91,7 @@ function _cfScopeToggle(cb) {
     }
   }
 }
+
 function _cfScopeHtml(scope) {
   const sel = Array.isArray(scope) ? scope : [scope || 'all'];
   const hasAll = sel.indexOf('all') >= 0;
@@ -85,6 +101,8 @@ function _cfScopeHtml(scope) {
       '<input type="checkbox" class="adv-kv-scope" value="' + a + '"' + (checked ? ' checked' : '') + ' onchange="_cfScopeToggle(this)">' + a + '</label>';
   }).join('');
 }
+
+
 function _cfCollectFields(prefix) {
   const rows = document.querySelectorAll(prefix + ' .adv-kv');
   const fields = [];
@@ -102,7 +120,9 @@ function _cfCollectFields(prefix) {
       if (err) return { error: err + '（第 ' + (i + 1) + ' 行）' };
     }
     const isSec = vEl.type === 'password';
+    
     const keepValue = vEl.getAttribute('data-keep-value') === '1';
+    
     const checked = Array.prototype.slice.call(row.querySelectorAll('.adv-kv-scope:checked'))
       .map(cb => cb.value);
     const scope = checked.length ? checked : ['all'];
@@ -112,6 +132,13 @@ function _cfCollectFields(prefix) {
   }
   return { fields: fields };
 }
+
+
+
+
+
+
+
 
 window._cfRevealSecretField = function(input, btn) {
   if (!input) return;
@@ -157,23 +184,57 @@ window._cfRevealSecretField = function(input, btn) {
 
 const app = (() => {
   const $ = id => document.getElementById(id);
+  
+  
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
+  
+  
+  
+  const _UI_CFG = (window.__FEATURES__ && window.__FEATURES__.ui) || {};
+  function _uiNum(v) {
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  }
+  const UI_DRAG_THRESHOLD_PX = _uiNum(_UI_CFG.drag_threshold_px);
+  const PAGE_SIZE_DEFAULT = Array.isArray(_UI_CFG.page_sizes) ? _uiNum(_UI_CFG.page_size_default) : null;
+  
   const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
   });
 
+  
+  
+  
+  
+  
+  
 const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'permissions', 'plugins', 'sandbox'];
+
+
+
+
 
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
+  
+  
   function _defaultView() { return 'chat'; }
 
+  
+  
+  
+  
   let _replaying = false;
   let _histReady = false
 
+  
+  
+  
   function _applyRepoState(repo, opts) {
     if (!repo || !repo.fullName) return null;
     const _keepOrg = !!(opts && opts.keepOrgContext);
+    
+    
+    
     const _full = stripRepoPrefix(String(repo.fullName));
     const _seg = _full.split('/');
     if (_seg.length < 2) return null;
@@ -189,6 +250,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (repo.isOrgRepo !== undefined) state.isOrgRepo = !!repo.isOrgRepo;
     if (repo.orgId !== undefined) state.orgId = repo.orgId;
     sessionStorage.setItem('currentRepo', JSON.stringify(state));
+    
+    
     if (state.orgId && !(_keepOrg && localStorage.getItem('current_org_id'))) {
       localStorage.setItem('current_org_id', state.orgId);
     }
@@ -200,11 +263,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return state;
   }
 
+  
+  
   function _isMissingSkillParam(param) {
     return param === undefined || param === null || param === '' ||
       param === 'undefined' || param === 'null';
   }
 
+  
+  
   function _isMissingSceneParam(param) {
     return param === undefined || param === null || param === '' ||
       param === 'undefined' || param === 'null';
@@ -212,17 +279,22 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
 
   function _pushHistory(view, param, opts) {
     if (_replaying) return;
+    
+    
     if (view === 'skill' && _isMissingSkillParam(param)) {
       view = 'skills';
       param = null;
     }
+    
+    
     const seq = opts && opts.seq ? String(opts.seq) : '';
     const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '')
       + (seq ? '/' + encodeURIComponent(seq) : '');
-    if (window.location.hash === hash) return;
+    if (window.location.hash === hash) return; 
     try {
       const fn = _histReady ? 'pushState' : 'replaceState';
       if (window.history[fn]) {
+        
         const cur = window.history.state;
         const curTrail = cur && Array.isArray(cur.trail) ? cur.trail : [];
         const trail = (cur && cur.view
@@ -232,6 +304,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
               seq: cur.seq || null,
             }])
           : curTrail).slice(-6);
+        
+        
         window.history[fn]({
           view: view,
           param: (param !== undefined && param !== null) ? param : null,
@@ -244,6 +318,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     } catch (e) {}
   }
 
+  
+  
+  
+  
   function _migrateCurrentRepo() {
     try {
       const inSession = sessionStorage.getItem('currentRepo');
@@ -259,6 +337,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     try {
       const r = JSON.parse(sessionStorage.getItem('currentRepo'));
       if (r && r.fullName) {
+        
+        
+        
+        
         const _bareFull = stripRepoPrefix(String(r.fullName));
         if (_bareFull !== String(r.fullName)) {
           r.fullName = _bareFull;
@@ -272,7 +354,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           }
           sessionStorage.setItem('currentRepo', JSON.stringify(r));
         }
+        
+        
+        
         const parts = String(r.fullName).split('/');
+        
+        
+        
         const _ownerFix = parts.length > 2 ? parts.slice(0, -1).join('/') : (parts[0] || '');
         const _nameFix = parts.length > 1 ? parts[parts.length - 1] : '';
         if (_nameFix && (r.name !== _nameFix || !r.owner)) {
@@ -281,10 +369,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           sessionStorage.setItem('currentRepo', JSON.stringify(r));
         }
       }
+      
+      
+      
       return (r && r.fullName) ? r : null;
     } catch { return null; }
   }
 
+  
+  
+  
   function _isOrgRepo(repo) {
     if (!repo) return false;
     if (repo.isOrgRepo === true) return true;
@@ -303,6 +397,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
   }
 
+  
   function _isTeamOrgContext() {
     var meta = _currentOrgMeta();
     if (meta) return !meta.is_personal;
@@ -310,13 +405,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (cur.orgId) {
       var byRepo = (window._orgMetaById || {})[String(cur.orgId)] || null;
       if (byRepo) return !byRepo.is_personal;
-      return false;
+      return false; 
     }
     return false;
   }
 
   function _platformRepoLink(repo, labelOverride) {
     var _rk = repo.repoKey || repo.repo_key || '';
+    
+    
     var _fn = repo.fullName || stripRepoPrefix(_rk) || '';
     if (!_fn && repo.owner && repo.name) _fn = repo.owner + '/' + repo.name;
     if (!_fn) {
@@ -345,6 +442,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var _cur0 = currentRepo() || {};
     var _curIsOrgRepo = _isOrgRepo(_cur0) ||
       !!(window._managedRepoFlags && _cur0.fullName && window._managedRepoFlags[_cur0.fullName]);
+    
+    
     badge.style.display = (isTeam && _curIsOrgRepo) ? 'inline-flex' : 'none';
     var sel = document.getElementById('repoSelect');
     if (sel) {
@@ -356,6 +455,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       _trig.style.borderColor = isTeam ? 'rgba(123,60,242,.7)' : '';
       _trig.style.boxShadow = isTeam ? '0 0 0 2px rgba(49,104,224,.16)' : '';
     }
+    
     if (!_currentOrgMeta() && (localStorage.getItem('current_org_id') || '')) {
       API.get('/orgs').then(function (orgs) {
         _cacheOrgs(orgs);
@@ -374,6 +474,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return '<a href="javascript:void(0)" onclick="app._openOrgDemandCenter(\'' + safe + '\')" style="color:var(--a);font-weight:600;text-decoration:none" title="' + title + '">' + label + ' ↗</a>';
   }
 
+  
+  
+  
   function _openOrgDemandCenter(orgId) {
     var _cur = currentRepo() || {};
     var id = String(orgId || _cur.orgId || localStorage.getItem('current_org_id') || '');
@@ -414,12 +517,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  
+  
+  
+  
   function _selectRepoOption(sel, repoKey, fullName) {
     if (!sel) return;
     var _rk = String(repoKey || '');
     var _fn = stripRepoPrefix(String(fullName || ''));
     var opts = sel.options || [];
     var i;
+    
     if (_rk) {
       for (i = 0; i < opts.length; i++) {
         if (String(opts[i].value) === _rk ||
@@ -430,6 +538,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           return;
         }
       }
+      
       for (i = 0; i < opts.length; i++) {
         var _or2 = opts[i].getAttribute && opts[i].getAttribute('data-rk');
         if (_or2 && stripRepoPrefix(_or2) === _fn && _or2 === _rk) {
@@ -440,6 +549,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         }
       }
     }
+    
     for (i = 0; i < opts.length; i++) {
       if (stripRepoPrefix(String(opts[i].value || '')) === _fn && _fn) {
         sel.selectedIndex = i;
@@ -452,8 +562,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _syncRepoPickerTrigger();
   }
 
+  
+  
   function _syncCurrentRepoKeyFromSelect() {
     try {
+      
+      
       if (_sidebarReposQuery || (_sidebarProviders && _sidebarProviders.length)) return;
       var sel = $('repoSelect');
       if (!sel || sel.selectedIndex < 0) return;
@@ -463,29 +577,54 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var cur = currentRepo();
       if (!cur || !cur.fullName) return;
       if (String(cur.repoKey || '') === rk) return;
-      if (cur.repoKey && stripRepoPrefix(cur.repoKey) !== stripRepoPrefix(rk)) return;
+      if (cur.repoKey && stripRepoPrefix(cur.repoKey) !== stripRepoPrefix(rk)) return; 
       cur.repoKey = rk;
       sessionStorage.setItem('currentRepo', JSON.stringify(cur));
     } catch (e) {}
   }
 
+  
+  
+  
+  
   var _sidebarReposAll = [];
-  var _REPO_PIN_LIMIT = 10;
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  var _REPO_PIN_LIMIT = 10;  
   var _sidebarReposQuery = '';
-  var _sidebarProviders = [];
+  var _sidebarProviders = [];       
   var _repoPickerOpen = false;
+  
+  
+  
   var _orgsReady = false;
   var _sidebarAwaitingOrgs = false;
+  
+  
   window.addEventListener('grape:langchange', function() {
     try {
+      
+      
+      
       _paintSidebarRepoOptions(true);
     } catch (_) {
       _syncRepoPickerTrigger();
     }
   });
-  var _paintSelfHealDone = false;
-  var _sidebarEmptyConfirmed = false;
+  var _paintSelfHealDone = false;   
+  var _sidebarEmptyConfirmed = false; 
 
+  
+  
+  
+  
   var _SB_FILL = (function () {
     var _f = (window.__FEATURES__ && window.__FEATURES__.sidebar_fill) || {};
     function _pick(v, d, lo, hi) {
@@ -500,12 +639,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     };
   })();
 
+  
+  
   function _sidebarRepoMatch(r, q) {
     var fn = (typeof window !== 'undefined') && window.grapeRepoMatchesQuery;
+    
     if (typeof fn !== 'function') return true;
     return !!fn(r, q);
   }
 
+  
+  
   function _providerOfRepo(r) {
     if (!r) return '';
     var rk = String(r.repo_key || '');
@@ -548,6 +692,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _paintSidebarRepoOptions();
   }
 
+  
+  
   function _resetSidebarRepoSearch() {
     var hadQuery = !!_sidebarReposQuery;
     var hadProviders = !!(_sidebarProviders && _sidebarProviders.length);
@@ -556,10 +702,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var inp = document.getElementById('repoSearch');
     if (inp) inp.value = '';
     if (hadQuery || hadProviders) {
+      
       _paintSidebarRepoOptions();
     }
   }
 
+  
+  
+  
+  
   function _scopeSidebarRepos(repos, state) {
     state = state || {};
     if (!state.ready) return null;
@@ -567,11 +718,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return _scopedRepoList(repos, ctx);
   }
 
+  
   function _renderSidebarRepoOptions(repos) {
     _sidebarReposAll = (repos || []).slice();
     return _paintSidebarRepoOptions();
   }
 
+  
+  
   function _partitionSidebarPinned(repos) {
     var pinned = [];
     var grouped = [];
@@ -590,6 +744,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _paintSidebarRepoOptions(skipSelfHeal) {
     var q = String(_sidebarReposQuery || '').trim().toLowerCase();
     var repos = _sidebarReposAll.filter(function(r) { return _sidebarRepoMatch(r, q); });
+    
     if (_sidebarProviders && _sidebarProviders.length) {
       repos = repos.filter(function(r) {
         return _sidebarProviders.indexOf(_providerOfRepo(r)) >= 0;
@@ -597,6 +752,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     var sel = $('repoSelect');
     if (!sel) return;
+    
+    
     var _orgState = { ready: _orgsReady };
     if (_orgsReady) _orgState.ctx = _orgContext();
     var _visible = _scopeSidebarRepos(repos, _orgState);
@@ -606,6 +763,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     repos = _visible;
     var current = currentRepo();
+    
+    
     var _splitPinned = _partitionSidebarPinned(repos);
     var pinned = _splitPinned.pinned;
     var grouped = _splitPinned.grouped;
@@ -629,6 +788,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var selected = current &&
           (String(current.repoKey || '') ? String(current.repoKey) === _rkPin
                                          : current.fullName === r.full_name) ? ' selected' : '';
+        
         var _isOrgPin = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
         var _labelPin;
         if (_isOrgPin) {
@@ -641,7 +801,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         }
         html += '<option value="' + _escOpt(_valPin) + '"'
           + (_rkPin ? ' data-rk="' + _escOpt(_rkPin) + '"' : '') + selected + '>'
-          + _escOpt('★ ' + _labelPin) + '</option>';
+          + _escOpt(_labelPin) + '</option>';
       });
       html += '</optgroup>';
     }
@@ -649,6 +809,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织') + '">';
       _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
+        
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
@@ -659,6 +820,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     }
+    
+    
     var groups = {};
     normal.forEach(function(r) {
       var p = _providerOfRepo(r) || 'gitcode';
@@ -675,6 +838,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         ? (I18N.t('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
       html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
+        
+        
+        
         var _rkOpt = r.repo_key || '';
         var _valOpt = _rkOpt || r.full_name;
         var selected = current &&
@@ -716,6 +882,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _syncRepoPickerTrigger();
     _updateRepoSearchClear();
 
+    
+    
+    
+    
+    
     try {
       var _realOpts = sel.querySelectorAll('option:not([value="__add__"])').length;
       if (_realOpts === 0 && !skipSelfHeal) {
@@ -733,6 +904,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
             _paintSidebarRepoOptions();
           }).catch(function () {});
         } else if (window.console && console.warn) {
+          
           console.warn('[sidebar] empty repo list', {
             all: (_sidebarReposAll || []).length,
             q: String(_sidebarReposQuery || ''),
@@ -742,6 +914,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       }
     } catch (_) {}
     _updateRepoOrgBadge();
+    
     var _repoViews = ['dash', 'pipe', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'knowledge', 'skills'];
     if (_isOrgRepo(current) && _repoViews.indexOf(window._currentView || '') >= 0) {
       var _rt = $('repoTitle');
@@ -749,9 +922,56 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
   }
 
+  
+  function _bindRepoChipScroll(wrap) {
+    if (!wrap || wrap._chipScrollBound) return;
+    wrap._chipScrollBound = true;
+    wrap.addEventListener('wheel', function(ev) {
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      wrap.scrollLeft += ev.deltaY;
+      ev.preventDefault();
+    }, { passive: false });
+    var dragging = false, moved = false, startX = 0, startLeft = 0, suppress = false;
+    wrap.addEventListener('pointerdown', function(ev) {
+      if (ev.pointerType === 'touch' || ev.button !== 0) return;
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      dragging = true; moved = false; startX = ev.clientX; startLeft = wrap.scrollLeft;
+    });
+    wrap.addEventListener('pointermove', function(ev) {
+      if (!dragging) return;
+      var dx = ev.clientX - startX;
+      var passed = UI_DRAG_THRESHOLD_PX === null ? dx !== 0 : Math.abs(dx) > UI_DRAG_THRESHOLD_PX;
+      if (passed) { moved = true; wrap.classList.add('is-dragging'); }
+      if (!moved) return;
+      wrap.scrollLeft = startLeft - dx;
+      ev.preventDefault();
+    });
+    function endDrag() {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove('is-dragging');
+      if (moved) { suppress = true; setTimeout(function() { suppress = false; }, 0); }
+      moved = false;
+    }
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    wrap.addEventListener('pointerleave', endDrag);
+    wrap.addEventListener('click', function(ev) {
+      if (!suppress) return;
+      suppress = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+    }, true);
+  }
+
   function _renderRepoProviderChips() {
     var wrap = $('repoProviderChips');
     if (!wrap) return;
+    _bindRepoChipScroll(wrap);
+    
+    
+    
     var pool = _scopeSidebarRepos(_sidebarReposAll, {
       ready: _orgsReady,
       ctx: _orgsReady ? _orgContext() : null
@@ -790,10 +1010,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       ? window.platformIcon(_providerOfValue(val), size || 13) : '';
   }
 
+  
   var _REPO_SWAP_ICON = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"'
     + ' stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
     + '<path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg>';
 
+  
   function _repoOfOptionValue(val) {
     var v = String(val || '');
     if (!v) return null;
@@ -814,15 +1036,20 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
       var text = String(o.textContent == null ? '' : o.textContent);
+      var _slash = text.lastIndexOf('/');
+      var shortText = _slash >= 0 ? text.slice(_slash + 1).trim() : text;
       if (v === '') {
         return text ? '<div class="sb-repoopt-empty">' + _escOpt(text) + '</div>' : '';
       }
+      
       if (v === '__add__') return '';
       var rec = _repoOfOptionValue(v);
+      
       var recProv = rec ? _providerOfRepo(rec) : '';
       var hrefVal = (v.indexOf(':') > 0 || !recProv) ? v : (recProv + ':' + v);
       var openUrl = (rec && (rec.web_url || rec.webUrl)) || _vcsUrl(hrefVal, '');
       var icon = _repoIconOfValue(v, 17);
+      
       var pinHtml = '';
       if (rec && rec.repo_key) {
         var fav = !!rec.is_favorite;
@@ -833,13 +1060,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
           + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
           + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
-          + (fav ? '★' : '☆') + '</button>';
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.4l2.62 5.31 5.86.85-4.24 4.13 1 5.84L12 16.78l-5.24 2.75 1-5.84L3.52 9.56l5.86-.85z"/></svg></button>';
       }
       return '<div class="sb-repoopt-row' + (o.selected ? ' is-selected' : '') + '">'
         + '<button type="button" class="sb-repoopt" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
-        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
++ '<span class="sb-repoopt-text">' + _escOpt(shortText) + '</span></button>'
         + '<a class="sb-repoopt-open" href="' + _escOpt(openUrl) + '"'
         + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
         + '" aria-label="' + _escOpt(openTitle) + '">'
@@ -848,6 +1075,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + pinHtml + '</div>';
     }
     Array.prototype.forEach.call(sel.children || [], function(child) {
+      
       if (child.tagName === 'OPTGROUP') {
         Array.prototype.forEach.call(child.children || [], function(o) { html += optHtml(o); });
       } else if (child.tagName === 'OPTION') {
@@ -861,12 +1089,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     list.innerHTML = html;
   }
 
+  
+  
+  
   function _syncRepoPickerTrigger() {
     var sel = $('repoSelect');
     var label = $('repoPickerLabel');
     if (!label) return;
     var cur = null;
     try { cur = currentRepo(); } catch (_) {}
+    
+    
     if (cur && !_repoInScope(cur)) cur = null;
     var want = cur ? String(cur.repoKey || cur.fullName || '') : '';
     var wantBare = cur ? stripRepoPrefix(String(cur.fullName || cur.repoKey || '')) : '';
@@ -888,12 +1121,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       }
     }
     if (!text && cur && (cur.fullName || cur.repoKey)) text = String(cur.fullName || cur.repoKey);
+    
+    
     if (!text && cur && sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]) {
       var selOpt = sel.options[sel.selectedIndex];
       if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
     if (text) {
-      label.textContent = text;
+      var shown = text;
+      var slash = shown.lastIndexOf('/');
+      if (slash >= 0) shown = shown.slice(slash + 1).trim() || shown;
+      label.textContent = shown;
       label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
@@ -901,10 +1139,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       label.removeAttribute('title');
       label.classList.add('is-placeholder');
     }
+    
     var iconEl = $('repoPickerIcon');
     if (iconEl) iconEl.innerHTML = (want && _repoIconOfValue(want, 17)) || _REPO_SWAP_ICON;
   }
 
+  
+  
   function _repoPanelMetric(name) {
     var panel = $('repoPickerPanel');
     if (!panel || !window.getComputedStyle) return 0;
@@ -924,7 +1165,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var capH = _repoPanelMetric('--rp-max-h');
     var edge = _repoPanelMetric('--rp-edge');
     var gap = _repoPanelMetric('--rp-gap');
-    if (!minW || !capH || !edge || !gap) return;
+    if (!minW || !capH || !edge || !gap) return;   
+    
     var width = Math.min(Math.max(r.width, minW), vw - edge * 2);
     var maxH = Math.min(capH, vh - edge * 2);
     var left = Math.max(edge, Math.min(r.left, vw - width - edge));
@@ -945,6 +1187,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     closeRepoPicker();
   }
 
+  
   function _onRepoPickerKey(ev) {
     if (!ev || ev.key !== 'Escape' || !_repoPickerOpen) return;
     closeRepoPicker();
@@ -1009,6 +1252,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _paintSidebarRepoOptions();
   }
 
+  
+  
   function toggleRepoPin(rk, ev) {
     if (ev) ev.stopPropagation();
     rk = String(rk || '');
@@ -1042,8 +1287,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
   }
 
+  
+  
   function _appPathCtx() {
     try {
+      
       if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)(?:\/(?:roles|members))?\/?$/.test(window.location.pathname || '')) return null;
       const dl = window.GrapeDeepLink;
       return (dl && dl.parseAppPath) ? dl.parseAppPath(window.location.pathname || '') : null;
@@ -1056,6 +1304,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       const name = repo.name || String(repo.full_name || '').split('/')[1] || '';
       const _rawFull = String(repo.full_name || '');
       const _bareFull = stripRepoPrefix(_rawFull) || (stripRepoPrefix(owner) + '/' + name);
+      
       const _ownerBare = (name && _bareFull.length > name.length + 1) &&
         _bareFull.slice(-(name.length + 1)) === '/' + name
         ? _bareFull.slice(0, -(name.length + 1))
@@ -1066,6 +1315,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         name: name,
         repoKey: repo.repo_key || ''
       };
+      
       const orgId = String(repo.org_id || repo.orgId || '');
       if (orgId) state.orgId = orgId;
       if (repo.is_org_repo !== undefined || repo.isOrgRepo !== undefined) {
@@ -1074,15 +1324,21 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       sessionStorage.setItem('currentRepo', JSON.stringify(state));
       if (orgId) localStorage.setItem('current_org_id', orgId);
     } catch (e) {}
+    
+    
     _updateTbOrgName();
     initSidebarRepos();
   }
 
+  
+  
   function _applyAppPathRepo() {
     const ctx = _appPathCtx();
     if (!ctx) return Promise.resolve(false);
     const cur = currentRepo();
     if (cur && window.GrapeDeepLink.sameRepo(cur.fullName, ctx.full)) {
+      
+      
       if (cur.orgId) {
         try { localStorage.setItem('current_org_id', String(cur.orgId)); } catch (e) {}
       }
@@ -1090,6 +1346,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
 
     function pick(list) {
+      
+      
       const matches = (list || []).filter(function (r0) {
         const f0 = (r0 && (r0.full_name || ((r0.owner || '') + '/' + (r0.name || '')))) || '';
         return window.GrapeDeepLink.sameRepo(f0, ctx.full);
@@ -1116,6 +1374,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       return false;
     }
 
+    
     let cachedHit = false;
     try {
       const c = JSON.parse(localStorage.getItem(REPO_CACHE_KEY) || 'null');
@@ -1125,8 +1384,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return API.get('/repos/member').then(function (d) {
       if (pick((d && d.repos) || [])) return true;
       if (cachedHit) {
+        
         try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       }
+      
+      
+      
+      
       try {
         if (window.history && window.history.replaceState) {
           window.history.replaceState(window.history.state, '',
@@ -1139,7 +1403,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }).catch(function () { return cachedHit; });
   }
 
+  
+  
 
+  
+  
+  
   function _ensureViewFn(name, cb, tries) {
     tries = tries || 0
     if (typeof window[name] === 'function') { cb(); return; }
@@ -1153,12 +1422,18 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   function _bootRestore() {
+    
+    
+    
     _fetchOrgs().then(function () { _bootRestoreInner(); })
       .catch(function () { _bootRestoreInner(); });
   }
 
   function _bootRestoreInner() {
     var _ctx0 = _appPathCtx();
+    
+    
+    
     if (!_hasVcsBinding()) {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       goToRepos();
@@ -1167,6 +1442,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     _applyAppPathRepo().then(function (hit) {
       const h = window.location.hash || '';
       if (hit && h.length <= 1) { nav(_defaultView()); return; }
+      
+      
+      
       if (_ctx0 && !hit && !currentRepo()) {
         setTimeout(function () {
           _applyAppPathRepo().then(function (hit2) {
@@ -1185,6 +1463,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
   }
 
+  
+  
+  
   function _syncAppPath(owner, name) {
     try {
       const dl = window.GrapeDeepLink;
@@ -1207,6 +1488,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     try { return /^\/en(\/|$)/.test(window.location.pathname || '') ? '/en' : ''; } catch (e) { return ''; }
   }
 
+  
+  
   function _syncAppPathToRoot() {
     try {
       if (!_appPathCtx()) return;
@@ -1217,14 +1500,23 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     } catch (e) {}
   }
 
+  
+  
+  
+  
   function _clearSensitiveModals() {
+    
     closeModal();
     closeConfirm();
+    
+    
     var panelIds = ['addDeviceCredArea', 'addDeviceDevArea', 'aiDevspacePanel'];
     for (var i = 0; i < panelIds.length; i++) {
       var panel = document.getElementById(panelIds[i]);
       if (panel) { panel.innerHTML = ''; panel.style.display = 'none'; }
     }
+    
+    
     var modalIds = ['sreAddDeviceOverlay', 'addDeviceOverlay'];
     for (var j = 0; j < modalIds.length; j++) {
       var modal = document.getElementById(modalIds[j]);
@@ -1232,6 +1524,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     var credModals = document.querySelectorAll('[id^="credModal_"]');
     for (var k = 0; k < credModals.length; k++) { credModals[k].remove(); }
+    
+    
+    
     var overlays = document.querySelectorAll('body > div');
     for (var m = 0; m < overlays.length; m++) {
       var node = overlays[m];
@@ -1242,17 +1537,33 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   function showLogin() {
+    
+    
     _clearSensitiveModals();
+    
+    
+    
     try { window.__grapeLoginShown = true; } catch (e) {}
     document.documentElement.removeAttribute('data-logged-in');
     $('loginView').classList.remove('hid');
     $('sidebar').style.display = 'none';
     $('mainView').style.display = 'none';
+    
+    
+    
+    
+    
+    
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
+    
     if (typeof stopPipePolling === 'function') stopPipePolling();
+    
+    
     if (typeof _stopScenePoll === 'function') _stopScenePoll();
+    
     window._currentView = '';
     renderOAuthButtons();
+    
     setTimeout(function(){var el=$('loginUser');if(el)el.focus()},100);
   }
 
@@ -1261,6 +1572,8 @@ function loadAgentTypes() {
     (d.types || []).forEach(t => { _AGENT_TYPES[t.agent_type] = t; });
   }).catch(() => {});
 }
+
+
 
 function loadEngineMeta() {
   fetch('/api/engines/meta').then(r => r.json()).then(d => {
@@ -1273,10 +1586,18 @@ function loadEngineMeta() {
 
   function showApp() {
     document.documentElement.setAttribute('data-logged-in', '1');
+    
+    
     try { window.__grapeLoginShown = false; } catch (e) {}
     $('loginView').classList.add('hid');
+    
+    
+    
+    
     $('sidebar').style.display = '';
     $('mainView').style.display = '';
+    
+    
     _fetchOrgs().then(function(orgs) {
       if (!localStorage.getItem('current_org_id') && orgs && orgs.length) {
         var _pid = _personalOrgId(orgs);
@@ -1284,15 +1605,22 @@ function loadEngineMeta() {
       }
       _updateTbOrgName();
     }).catch(function() {});
+    
+    
     initSidebarRepos();
+    
+    
+    
+    
     window._currentView = '';
     $('pageContent').innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     loadAgentTypes();
     loadEngineMeta();
+    
     Promise.all([loadProfile(), _loadVcsCatalog()]).then(() => {
       _bootRestore();
     }).catch(() => {
-      _bootRestore();
+      _bootRestore();  
     });
   }
 
@@ -1303,30 +1631,56 @@ function loadEngineMeta() {
       window.platformSetCatalog(platforms);
       return platforms;
     }).catch(function(err) {
+      
       if (typeof console !== 'undefined' && console.warn) console.warn('[vcs-catalog] load failed', err);
       return [];
     });
   }
 
+  
+  
+  
+  
+  
+  
+  
+  
   var _profileLoadedOk = false;
+  
+  
   var _linksLoadedAt = 0;
 
   function _hasVcsBinding() {
+    
+    
+    
     var _links = window.__repoPlatformLinks;
     if (_links && (_links.source === 'table' || _links.source === 'identities')) {
+      
+      
+      
       if (_links.has_any) return true;
       return ((_links.credential_broken || []).length
               || Object.keys(_links.credential_error || {}).length) > 0;
     }
+    
+    
+    
     return false;
   }
 
+  
+  
   function _restoreNavAfterLogin() {
+    
     if (window.__PERM_TAB) {
       nav('permissions', window.__PERM_TAB);
       try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
       return;
     }
+    
+    
+    
     if (window._currentView && window._currentView !== '') {
       var _pc0 = document.getElementById('pageContent');
       var _onlyLoading = _pc0 && _pc0.children.length === 1 && _pc0.children[0].classList &&
@@ -1341,14 +1695,31 @@ function loadEngineMeta() {
     const noRepoViews = NO_REPO_VIEWS;
 
     if (hash && hash.length > 1) {
+      
+      
+      
+      
+      
       const parts = hash.substring(1).split('/');
       const view = parts[0];
       const param = parts[1] ? decodeURIComponent(parts[1]) : undefined;
+      
       const hashSeq = parts[2] ? decodeURIComponent(parts[2]) : undefined;
       const hashOpts = hashSeq ? { seq: hashSeq } : undefined;
+      
+      
+      
+      
       if (!_hasVcsBinding() && !noRepoViews.includes(view) && _profileLoadedOk) {
         goToRepos();
       } else if (noRepoViews.includes(view) || currentRepo()) {
+        
+        
+        
+        
+        
+        
+        
         if (_hasVcsBinding() && AUTO_DEFAULT_REPO_VIEWS.indexOf(view) >= 0 && !currentRepo()) {
           ensureCurrentRepo().then(function () { nav(view, param, hashOpts); })
             .catch(function () { nav(view, param, hashOpts); });
@@ -1356,29 +1727,43 @@ function loadEngineMeta() {
           nav(view, param, hashOpts);
         }
       } else {
+        
+        
         nav(view, param, hashOpts);
       }
     } else if (_appPathCtx() && !currentRepo()) {
+      
       nav(_defaultView());
     } else if (_hasVcsBinding()) {
+      
       loadRepos();
     } else if (!_hasVcsBinding()) {
+      
+      
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       goToRepos();
     } else if (currentRepo()) {
+      
       nav(_defaultView());
     } else {
+      
     }
   }
 
+  
+  
+  
   function _resumeScenePollAfterLogin() {
     if (window._currentView === 'tasks' && typeof _startScenePoll === 'function') _startScenePoll();
   }
 
+  
+  
   function refreshRepoLinks() {
     return API.get('/auth/platform-links').then(function(d) {
       window.__repoPlatformLinks = d || null;
       _linksLoadedAt = Date.now();
+      
       try {
         var u = JSON.parse(localStorage.getItem('user') || '{}');
         u.repo_platform_links = d || null;
@@ -1388,8 +1773,10 @@ function loadEngineMeta() {
     }).catch(function() { return null; });
   }
 
+  
 
   function _showBindBannerIfNeeded() {
+    
   }
 
   function loadProfile() {
@@ -1397,21 +1784,32 @@ function loadEngineMeta() {
       const displayName = d.nickname || d.username || 'User';
       $('userName').textContent = displayName;
       $('userAvatar').textContent = (displayName || 'U')[0].toUpperCase();
+      
+      
       try { _syncUserRoleByCapability(currentRepo() || {}, 'Member'); } catch (e) {}
+      
       var _tbAvatar = $('tbUserAvatar'); if (_tbAvatar) _tbAvatar.textContent = (displayName || 'U')[0].toUpperCase();
       var _tbName = $('tbUserName'); if (_tbName) _tbName.textContent = displayName;
       localStorage.setItem('user', JSON.stringify(d));
       _profileLoadedOk = true;
+      
+      
       window.__repoPlatformLinks = d.repo_platform_links || null;
       _linksLoadedAt = Date.now();
+      
       const welcomeEl = document.getElementById('welcomeUser');
       if (welcomeEl) welcomeEl.textContent = displayName;
+      
       _loadOrgSelect();
+      
       _updateTbOrgName();
+      
       _checkOAuthCompletion(d);
     }).catch(() => {});
   }
 
+  
+  
   function _syncUserRoleByCapability(repo, fallbackRole) {
     var el = $('userRole');
     if (!el) return;
@@ -1442,6 +1840,8 @@ function loadEngineMeta() {
       || localStorage.getItem('current_org_id') || ''
     );
     if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
+    
+    
     fallbackOrgRole();
   }
 
@@ -1462,6 +1862,7 @@ function loadEngineMeta() {
         var label = o.name + (o.is_personal ? '（默认）' : '') + ' · ' + o.role;
         html += '<option value="' + o.id + '"' + selAttr + '>' + label + '</option>';
       });
+      
       if (!found) {
         var personal = orgs.find(function(o) { return o.is_personal; });
         if (personal) {
@@ -1471,6 +1872,7 @@ function loadEngineMeta() {
       }
       sel.innerHTML = html;
     }).catch(function(e) {
+      
       setTimeout(function() {
         API.get('/orgs').then(function(orgs) {
           if (!orgs || orgs.length === 0) {
@@ -1500,11 +1902,16 @@ function loadEngineMeta() {
     });
   }
 
+  
+  
+  
   function _openOrgManagement(orgId) {
     var id = String(orgId || '');
     if (!id) return;
     var prev = '';
     try { prev = localStorage.getItem('current_org_id') || ''; } catch (e) {}
+    
+    
     if (prev && prev !== id) {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
     }
@@ -1513,6 +1920,13 @@ function loadEngineMeta() {
     nav('organizations', id);
   }
 
+  
+  
+  
+  
+  
+  
+  
   function _positionTbMenu(menu, btn) {
     if (!menu || !btn) return;
     var r = btn.getBoundingClientRect();
@@ -1568,15 +1982,18 @@ function loadEngineMeta() {
       _closeOrgDropdown();
     }
   }
+  
   function _orgCreateMenuItem(menuId, variant) {
     var close = menuId === 'tbOrgMenu' ? 'app._closeOrgDropdown()' : 'document.getElementById(\'' + menuId + '\').style.display=\'none\'';
     var action = '(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));' + close;
+    
     var label = variant
       ? (I18N.t("organizations.switch_org.create") || "＋ 创建空间")
       : (I18N.t("organizations.create_org") || "＋ 创建组织");
     if (variant) {
       return '<div class="wb-space-foot"><div class="' + variant + '" onclick="' + action + '">' + label + '</div></div>';
     }
+    
     return '<div style="border-top:1px solid var(--b);margin-top:4px;padding-top:4px">'
       + '<div onclick="' + action + '"'
       + ' style="cursor:pointer;padding:8px 12px;border-radius:8px;color:var(--a);font-size:12px;font-weight:600;display:flex;align-items:center;gap:7px"'
@@ -1591,9 +2008,15 @@ function loadEngineMeta() {
     });
   }
 
+  
+  
+  
+  
   var _orgsFetchPromise = null;
   function _fetchOrgs(force) {
     if (!force && window.__orgsList) {
+      
+      
       _orgsReady = true;
       return Promise.resolve(window.__orgsList);
     }
@@ -1607,6 +2030,8 @@ function loadEngineMeta() {
       return window.__orgsList || [];
     }).then(function(list) {
       _orgsFetchPromise = null;
+      
+      
       if (_sidebarAwaitingOrgs) {
         _sidebarAwaitingOrgs = false;
         try { _paintSidebarRepoOptions(); } catch (_) {}
@@ -1625,13 +2050,19 @@ function loadEngineMeta() {
     return personal ? String(personal.id) : '';
   }
 
+  
+  
   function _ensureOrgContext(orgs) {
     var list = orgs || window.__orgsList || [];
     var currentId = String(localStorage.getItem('current_org_id') || '');
     var next = '';
+    
+    
+    
     if (_validOrgId(list, currentId)) next = currentId;
     else next = _personalOrgId(list);
     if (next && next !== currentId) localStorage.setItem('current_org_id', next);
+    
     var repo = currentRepo() || {};
     if (repo.fullName && !repo.orgId && window._managedRepoOrgMap &&
         Object.prototype.hasOwnProperty.call(window._managedRepoOrgMap, repo.fullName)) {
@@ -1651,9 +2082,13 @@ function loadEngineMeta() {
     return { id: id, meta: meta, isPersonal: !!(meta && meta.is_personal) };
   }
 
+  
+  
+  
+  
   function _repoInOrgScope(r, ctx) {
     ctx = ctx || _orgContext();
-    if (!ctx.id) return true;
+    if (!ctx.id) return true;   
     var oid = String(
       (r && (r.org_id || r.orgId)) ||
       (window._managedRepoOrgMap && r && window._managedRepoOrgMap[r.full_name]) || ''
@@ -1666,18 +2101,25 @@ function loadEngineMeta() {
     return oid === String(ctx.id);
   }
 
+  
+  
+  
+  
   function _scopedRepoList(list, ctx) {
     if (!Array.isArray(list)) return [];
-    if (!window.__orgsList || !window.__orgsList.length) return list.slice();
+    if (!window.__orgsList || !window.__orgsList.length) return list.slice(); 
     ctx = ctx || _orgContext();
     return list.filter(function(r) { return _repoInOrgScope(r, ctx); });
   }
 
   function _repoInScope(r) {
     if (!r) return false;
+    
     return _scopedRepoList([r]).length === 1;
   }
 
+  
+  
   function _orgScopeEmpty(list) {
     if (!window.__orgsList || !window.__orgsList.length) return false;
     var all = (list === undefined) ? _sidebarReposAll : list;
@@ -1685,6 +2127,8 @@ function loadEngineMeta() {
     return _scopedRepoList(all).length === 0;
   }
 
+  
+  
   function _syncOrgFromRepo(repoOrgId) {
     var oid = String(repoOrgId || '');
     if (!oid) return false;
@@ -1697,13 +2141,19 @@ function loadEngineMeta() {
     var curMeta = _meta(curId);
     var repoMeta = _meta(oid);
     if (!curMeta) return false;
+    
     if (curMeta.is_personal) return false;
     if (!repoMeta) return false;
     if (String(repoMeta.id) === curId) return false;
+    
+    
     localStorage.setItem('current_org_id', oid);
     return true;
   }
 
+  
+  
+  
   function _repoEmptyPlaceholderHtml(opts) {
     var o = opts || {};
     var title = o.title || I18N.t('organizations.switch_org.no_repos');
@@ -1719,12 +2169,14 @@ function loadEngineMeta() {
       '</div>';
   }
 
+  
   function _clearRepoContextForEmpty() {
     try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
     try { sessionStorage.removeItem('_bindReturnView'); } catch (e) {}
     window._currentParam = null;
   }
 
+  
   function _orgEmptyPlaceholderHtml() {
     return _repoEmptyPlaceholderHtml({
       title: I18N.t('app.repo.org_scope_empty'),
@@ -1756,6 +2208,8 @@ function loadEngineMeta() {
     _updateTbOrgName();
   }
 
+  
+  
   function _warmOrgNamespaces() {
     var now = Date.now();
     if (window.__orgNsPromise && now - (window.__orgNsAt || 0) < 60000) return;
@@ -1781,6 +2235,8 @@ function loadEngineMeta() {
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
         var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
+        
+        
         var manage = '';
 if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" class="wb-space-ov"'
@@ -1804,6 +2260,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (I18N.t("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
     });
   }
+  
   function _orgInitials(org) {
     var label = org.is_personal ? org.name : (org.slug || org.name);
     var words = String(label || '').trim().split(/[\s_-]+/).filter(Boolean);
@@ -1813,10 +2270,16 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     return prefix.toUpperCase() || 'G';
   }
   function _updateTbOrgName() {
+    
     var nameEl = document.getElementById('tbOrgName');
     if (!nameEl) return;
+    
+    
     _fetchOrgs().then(function(orgs) {
       if (!orgs || orgs.length === 0) return;
+      
+      
+      
       var currentId = String(localStorage.getItem('current_org_id') || '');
       if (!_validOrgId(orgs, currentId)) return;
       var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
@@ -1825,11 +2288,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         nameEl.title = current.name;
         var initials = $('tbOrgInitials');
         if (initials) initials.textContent = _orgInitials(current);
-        nameEl.removeAttribute('data-i18n');
+        nameEl.removeAttribute('data-i18n'); 
       }
     }).catch(function() {});
   }
 
+  
   function _toggleLobbyOrgDropdown() {
     var menu = document.getElementById('lobbyOrgMenu');
     if (!menu) return;
@@ -1870,6 +2334,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         var bg = isActive ? 'var(--a)' : 'transparent';
         var fg = isActive ? '#fff' : 'var(--t1)';
         var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
+        
         var manage = '';
         if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
@@ -1893,6 +2358,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     });
   }
   function _updateLobbyOrgName() {
+    
     setTimeout(function() {
       _fetchOrgs().then(function(orgs) {
         if (!orgs || orgs.length === 0) return;
@@ -1902,6 +2368,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }, 200);
   }
 
+  
   function _toggleLobbyUserMenu() {
     var menu = document.getElementById('lobbyUserMenu');
     if (!menu) return;
@@ -1917,6 +2384,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   }
 
+  
   function _toggleUserMenu() {
     var menu = document.getElementById('sbUserMenu');
     if (!menu) return;
@@ -1941,6 +2409,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   }
 
+  
   function _checkBindSuccess() {
     var params = new URLSearchParams(window.location.search);
     var bindSuccess = params.get('bind_success');
@@ -1949,21 +2418,28 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       var label = (typeof window.platformLabel === 'function' && window.platformLabel(bindSuccess)) || bindSuccess;
       showToast(I18N.t('app.login.bind_success', {label: label}),
                 I18N.t('app.login.bind_success_desc'));
+      
       localStorage.removeItem(REPO_CACHE_KEY);
       localStorage.removeItem('repo_member_cache');
+      
       try {
         var _u = JSON.parse(localStorage.getItem('user') || '{}');
         if (!_u.bindings) _u.bindings = [];
         if (_u.bindings.indexOf(bindSuccess) < 0) _u.bindings.push(bindSuccess);
         localStorage.setItem('user', JSON.stringify(_u));
       } catch(e) {}
+      
+      
       var _card = document.querySelector('.ob-bind-card.' + bindSuccess + '-card, .ob-bind-card[data-provider="' + bindSuccess + '"]');
       if (!_card) {
+        
         document.querySelectorAll('.ob-bind-card').forEach(function(c) {
           if ((c.getAttribute('onclick') || '').indexOf(bindSuccess) >= 0) _card = c;
         });
       }
       if (!_card || !document.querySelector('.ob-hero')) {
+        
+        
         try { sessionStorage.setItem('ob_pending_bind_success', bindSuccess); } catch (e) {}
       }
       if (_card && document.querySelector('.ob-hero')) {
@@ -1982,18 +2458,24 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           return;
         } catch (e) {}
       }
+      
       var cleanUrl = window.location.pathname + window.location.hash;
       window.history.replaceState({}, '', cleanUrl);
     }
     if (bindError) {
+      
       var rawErr = _safeDecodeParam(bindError.replace(/\+/g, ' '));
       var friendlyMsg = _translateOAuthError(rawErr || '');
       showToast(I18N.t('app.login.bind_failed'), friendlyMsg);
       var cleanUrl2 = window.location.pathname + window.location.hash;
       window.history.replaceState({}, '', cleanUrl2);
     }
+    
+    
+    
     var needTransfer = params.get('need_transfer');
     if (needTransfer) {
+      
       setTimeout(function() {
         if (typeof window._accountFetchTransferContext === 'function') {
           window._accountFetchTransferContext(needTransfer);
@@ -2007,11 +2489,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   }
 
+  
   function _translateOAuthError(msg) {
     if (!msg) return I18N.t('app.login.bind_failed_retry');
+    
     var errorKey = 'app.login.oauth_error_' + msg;
     var translated = I18N.t(errorKey);
     if (translated && translated !== errorKey) return translated;
+    
     var lower = msg.toLowerCase();
     if (lower.indexOf('access_denied') >= 0 || lower.indexOf('denied') >= 0)
       return I18N.t('app.login.oauth_cancelled');
@@ -2022,9 +2507,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     return msg;
   }
 
+  
   function _accountGoBack() {
+    
     setTimeout(function() { _checkEngineBanner(); }, 100);
     var sb = $('sidebar'); if (sb) sb.style.display = 'flex';
+    
     if (!_hasVcsBinding()) {
       goToRepos();
       return;
@@ -2037,6 +2525,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   }
 
+  
   var _UM_ICONS = {
     profile: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"></path></svg>',
     security: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 018 0v3"></path></svg>',
@@ -2056,17 +2545,25 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function _buildUserMenuItems(includeSecurity) {
+    
+    
+    
     var html = '';
+    
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'profile\')">'
       + _UM_ICONS.profile + '<span>' + I18N.t('app.account.center_title') + '</span></button>';
+    
     if (includeSecurity) {
       html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'security\')">'
         + _UM_ICONS.security + '<span>' + I18N.t('app.login.account_security_menu') + '</span></button>';
     }
+    
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();openFeedbackDialog()">'
       + _UM_ICONS.feedback + '<span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></button>';
+    
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.openHelp()">'
       + _UM_ICONS.help + '<span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
+    
     html += '<button type="button" class="um-item danger" onclick="app._closeUserMenus();app.logout()">'
       + _UM_ICONS.logout + '<span>' + (I18N.t('app.logout') || '退出登录') + '</span></button>';
     return html;
@@ -2109,6 +2606,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     menu.innerHTML = _buildUserMenuItems(true);
   }
 
+  
   function _toggleTbUserMenu() {
     var menu = document.getElementById('tbUserMenu');
     if (!menu) return;
@@ -2146,45 +2644,69 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var sel = document.getElementById('orgSelect');
     if (sel) { sel.disabled = true; }
     localStorage.setItem('current_org_id', orgId);
+    
     localStorage.removeItem(REPO_CACHE_KEY);
+    
     _cachedReposData = null;
+    
     if (sel) {
       for (var i = 0; i < sel.options.length; i++) {
         sel.options[i].selected = (String(sel.options[i].value) === String(orgId));
       }
       sel.disabled = false;
     }
+    
     function _applyOrgRepoSelection(managed) {
       if (managed.length > 0) {
+        
         var first = managed[0];
+        
+        
         var _firstState = _defaultRepoState(first) || {
           fullName: first.full_name, owner: first.repo_owner, name: first.repo_name,
           repoKey: first.repo_key || '', isOrgRepo: !!first.is_org_repo, orgId: first.org_id || ''
         };
         sessionStorage.setItem('currentRepo', JSON.stringify(_firstState));
+        
         initSidebarRepos();
+        
+        
         _syncAppPath();
+        
         if (window._currentView === 'repos') {
           selectRepo(first.full_name, first.owner, first.name, first.repo_key || '');
         } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
+          
           nav('dash');
         } else if (window._currentView) {
           nav(window._currentView, _currentParam);
         }
       } else {
+        
+        
+        
+        
         _clearRepoContextForEmpty();
+        
         _syncAppPathToRoot();
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
+        
         nav('dash', null, { orgEmpty: true });
       }
+      
       _updateTbOrgName();
+      
       if (typeof _loadOrgSection === 'function') {
         _loadOrgSection();
       }
     }
 
+    
+    
+    
+    
     function _orgScopedRepos(md) {
       return ((md && md.repos) || []).map(function(r) {
         return {
@@ -2206,6 +2728,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         : I18N.t("organizations.switch_org.success"));
     }
 
+    
+    
+    
+    
+    
+    
     function _enterTeamOrgWorkbench() {
       sessionStorage.removeItem('currentRepo');
       sessionStorage.removeItem('_bindReturnView');
@@ -2230,6 +2758,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
             return;
           }
         }
+        
+        
         initSidebarRepos();
         _updateRepoOrgBadge();
         if (typeof _loadOrgSection === 'function') _loadOrgSection();
@@ -2254,6 +2784,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         API.get('/repos/managed').then(function(md) {
           var orgRepos = _scopedRepoList(_orgScopedRepos(md), _switchCtx);
           if (_isPersonal) {
+            
+            
             var _pid = String(orgId);
             var _all = orgRepos.concat(memberScoped);
             var _seenFull = {};
@@ -2266,6 +2798,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
               if (!_oid || _oid === _pid) _own.push(r);
             });
             if (_own.length) { _applyOrgRepoSelection(_own); return; }
+            
             _clearRepoContextForEmpty();
             _syncAppPathToRoot();
             initSidebarRepos();
@@ -2281,6 +2814,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
 
     var _knownOrg = (window._orgMetaById || {})[String(orgId)];
+    
+    
+    
     var _knownInList = (window.__orgsList || []).some(function(o) {
       return String(o && o.id) === String(orgId);
     });
@@ -2289,6 +2825,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       _loadOrgReposForSwitch(true);
       return;
     }
+    
+    
+    
+    
     API.get('/orgs').then(function(orgs) {
       window.__orgsList = orgs || [];
       _cacheOrgs(window.__orgsList);
@@ -2301,6 +2841,11 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
   const REPO_CACHE_KEY = 'repo_member_cache';
 
+  
+  
+  
+  
+  
   function _ensureRepoLinksFresh(maxAgeMs) {
     var age = Date.now() - (_linksLoadedAt || 0);
     if (window.__repoPlatformLinks && age < (maxAgeMs || 0)) {
@@ -2313,6 +2858,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
   function loadRepos(forceRefresh) {
     console.log("[loadRepos] start");
+    
+    
     _ensureRepoLinksFresh(0).then(function(links) {
       var _broken = (((links && links.credential_broken) || []).length
                      || Object.keys((links && links.credential_error) || {}).length) > 0;
@@ -2326,6 +2873,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function _loadReposInner(forceRefresh) {
+    
     let cachedRepos = null;
     try {
       const c = JSON.parse(localStorage.getItem(REPO_CACHE_KEY) || 'null');
@@ -2333,6 +2881,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     } catch (e) { cachedRepos = null; }
 
     if (cachedRepos && !forceRefresh) {
+      
+      
       if (window._currentView && window._currentView !== '') {
         initSidebarRepos();
       } else {
@@ -2342,12 +2892,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
     API.get('/repos/member').then(d => {
       const repos = d.repos || [];
+      
       try {
         localStorage.setItem(REPO_CACHE_KEY, JSON.stringify({repos, ts: Date.now()}));
       } catch (e) {}
       if (cachedRepos && !forceRefresh) {
+        
         initSidebarRepos();
       } else {
+        
+        
+        
         if (window._currentView && window._currentView !== '') {
           initSidebarRepos();
         } else {
@@ -2355,20 +2910,23 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         }
       }
     }).catch(e => {
-      if (cachedRepos) return;
+      if (cachedRepos) return; 
       console.error('[loadRepos] FAILED:', e.name, e.message);
     });
   }
 
   function _forceSyncRepos() {
+    
     API.post('/repos/sync').then(function(d) {
       var repos = d.repos || [];
       try {
         localStorage.setItem(REPO_CACHE_KEY, JSON.stringify({repos: repos, ts: Date.now()}));
       } catch(e) {}
+      
       _cachedReposData = null;
       renderReposFromData(repos);
     }).catch(function(e) {
+      
       loadRepos(true);
     });
   }
@@ -2377,10 +2935,19 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     let managedRepos = repos.filter(r => r.is_joined || r.is_hosted);
     console.log("[loadRepos] repos", JSON.stringify({total: repos.length, managed: managedRepos.length}));
     initSidebarRepos();
+    
+    
     let current = currentRepo();
     if (current && !_repoInScope(current)) current = null;
+    
+    
+    
+    
+    
+    
 
     if (managedRepos.length === 0) {
+      
       _clearRepoContextForEmpty();
       _pushHistory('repos', null);
       $('sidebar').style.display = 'none';
@@ -2390,15 +2957,20 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       $('mainView').style.inset = '0';
       $('mainView').style.zIndex = '100';
       $('pageTitle').textContent = I18N.t('app.current_project');
+      
       renderRepoSelection(repos);
       return;
     }
 
+    
+    
+    
     var _orgScoped = _scopedRepoList(managedRepos);
     if (_orgScoped.length === 0) {
       _renderOrgEmptyWorkspace(window._currentView || 'dash');
       return;
     }
+    
     managedRepos = _orgScoped;
     if (managedRepos.length > 0) _checkEngineBanner();
 
@@ -2410,14 +2982,22 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     $('mainView').style.zIndex = '';
     $('pageTitle').textContent = I18N.t('app.current_project');
 
+    
+    
     if (!current) {
+      
+      
+      
       if (!_applyDefaultRepo(_pickDefaultRepo(managedRepos))) sessionStorage.removeItem('currentRepo');
     }
+    
+    
     var _h = window.location.hash;
     var _restored = false;
     if (_h && _h.length > 1) {
       var _hp = _h.substring(1).split('/');
       var _hv = _hp[0];
+      
       var _validHashViews = VIEWS.concat(['skill-sub', 'scene-detail-local', 'autopilot', 'autopilot-detail', 'organizations', 'org-pipeline']);
       if (_validHashViews.indexOf(_hv) !== -1) {
         nav(_hv, _hp[1] ? decodeURIComponent(_hp[1]) : undefined,
@@ -2428,6 +3008,11 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (!_restored) nav(_defaultView());
   }
 
+  
+  
+  
+  
+  
   function _defaultRepoState(r) {
     if (!r) return null;
     var _full = stripRepoPrefix(String(r.full_name || r.fullName || ''));
@@ -2449,12 +3034,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     };
   }
 
+  
+  
+  
   function _pickDefaultRepo(list) {
     if (!Array.isArray(list) || !list.length) return null;
     var _keys = list.map(function(r) {
       return stripRepoPrefix(String((r && (r.full_name || r.fullName)) || ''));
     });
     var _order = list.map(function(_, i) { return i; });
+    
+    
     _order.sort(function(a, b) {
       var fa = list[a] && list[a].is_favorite ? 0 : 1;
       var fb = list[b] && list[b].is_favorite ? 0 : 1;
@@ -2472,11 +3062,18 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   function _applyDefaultRepo(r) {
     var state = _defaultRepoState(r);
     if (!state) return null;
+    
+    
+    
     return _applyRepoState(state, { keepOrgContext: true });
   }
 
+  
+  
   function ensureCurrentRepo(repos) {
     var cur = currentRepo();
+    
+    
     if (cur && cur.fullName && _repoInScope(cur)) return Promise.resolve(cur);
     if (Array.isArray(repos)) {
       return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(_scopedRepoList(repos))));
@@ -2492,7 +3089,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function initSidebarRepos() {
+    
+    
+    
     return _fetchOrgs().then(function(orgs) {
+      
+      
       if (!localStorage.getItem('current_org_id') && orgs && orgs.length) {
         var _pid = _personalOrgId(orgs);
         if (_pid) localStorage.setItem('current_org_id', _pid);
@@ -2505,6 +3107,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         repos.forEach(r => {
           window._managedRepoMap[r.repo_key || r.full_name] = r.repo_key || '';
           window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
+          
+          
           window._managedRepoFlags[r.full_name] = !!r.is_org_repo;
           window._managedRepoOrgMap[r.full_name] = r.org_id || '';
           if (r.repo_key) {
@@ -2512,6 +3116,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
             window._managedRepoOrgMap[r.repo_key] = r.org_id || '';
           }
         });
+        
         var _cur = currentRepo();
         if (_cur && _cur.fullName && !_cur.orgId) {
           var _curOrg = (_cur.repoKey && window._managedRepoOrgMap[_cur.repoKey]) ||
@@ -2523,6 +3128,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
             sessionStorage.setItem('currentRepo', JSON.stringify(_cur));
           }
         }
+        
+        
         var _curAlign = currentRepo();
         if (_curAlign && _curAlign.orgId && _syncOrgFromRepo(_curAlign.orgId)) {
           _updateTbOrgName();
@@ -2548,6 +3155,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         _updateTbOrgName();
       });
     }).catch(function () {
+      
+      
       setTimeout(function () {
         try {
           if (document.querySelectorAll('#repoSelect option').length <= 1) {
@@ -2582,16 +3191,21 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (!val) return;
     _resetSidebarRepoSearch();
     if (val === '__add__') {
+      
       const cur = currentRepo();
       const sel = $('repoSelect');
       if (cur) _selectRepoOption(sel, cur.repoKey, cur.fullName);
+      
       goToRepos();
       return;
     }
     const _val = stripRepoPrefix(val);
     const parts = _val.split('/');
+    
     const _selEl = $('repoSelect');
     const _selOpt = _selEl && _selEl.selectedIndex >= 0 ? _selEl.options[_selEl.selectedIndex] : null;
+    
+    
     const _rk = (String(val).indexOf(':') > 0 ? String(val) : '')
       || (_selOpt && _selOpt.getAttribute && _selOpt.getAttribute('data-rk'))
       || (window._managedRepoMap && window._managedRepoMap[_val]) || '';
@@ -2603,42 +3217,57 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       fullName: _val, owner: parts[0], name: parts[1], repoKey: _rk,
       isOrgRepo: _isOrg, orgId: _repoOrgId
     }));
+    
+    
     if (!localStorage.getItem('current_org_id') && _repoOrgId) {
       localStorage.setItem('current_org_id', _repoOrgId);
     } else if (_syncOrgFromRepo(_repoOrgId)) {
+      
+      
       initSidebarRepos();
     }
-    _syncAppPath(parts[0], parts[1]);
+    _syncAppPath(parts[0], parts[1]);   
+    
     const sel = $('repoSelect');
     if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
+    
+    
     try {
       window.dispatchEvent(new CustomEvent('grape:repo-change', {
         detail: { repoKey: _rk, fullName: _val }
       }));
-    } catch (e) {  }
+    } catch (e) {   }
     nav('dash');
   }
 
+  
+  
+  
   function _checkOAuthCompletion(profile) {
+    
     const params = new URLSearchParams(window.location.search);
     const isOAuthLogin = params.has('exchange_code') || params.has('token');
+    
     const isEmailUnverified = profile.email_verified === 0 && !profile.email;
 
-    if (!isOAuthLogin && !isEmailUnverified) return;
+    if (!isOAuthLogin && !isEmailUnverified) return;  
 
+    
     const user = JSON.parse(localStorage.getItem('user') || '{}');
     const skipKey = 'oauth_completion_skipped_' + (user.username || '');
     if (localStorage.getItem(skipKey)) return;
 
+    
     const needsPassword = !user.has_password;
     const needsEmail = !user.email;
     const needsVerify = user.email_verified === 0;
-    if (!needsPassword && !needsEmail && !needsVerify) return;
+    if (!needsPassword && !needsEmail && !needsVerify) return;  
 
+    
     const existing = document.getElementById('oauthCompletionBanner');
-    if (existing) return;
+    if (existing) return;  
 
     const banner = document.createElement('div');
     banner.id = 'oauthCompletionBanner';
@@ -2656,6 +3285,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       '<button class="bt bt-p" style="font-size:12px;padding:4px 12px" onclick="app.nav(\'account\',\'security\')">' + I18N.t('app.login.go_to_settings') + '</button>' +
       '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissOAuthCompletion()">' + I18N.t('app.login.skip') + '</button>';
     document.body.appendChild(banner);
+    
+    
+    
     var _eb = document.getElementById('engineBanner');
     if (_eb) _eb.remove();
     document.body.style.paddingTop = '44px';
@@ -2667,9 +3299,13 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     localStorage.setItem(skipKey, '1');
     const banner = document.getElementById('oauthCompletionBanner');
     if (banner) banner.remove();
+    
+    
     if (!document.getElementById('engineBanner')) {
       document.body.style.paddingTop = '';
     }
+    
+    
     setTimeout(function() { _checkEngineBanner(); }, 100);
   }
 
@@ -2679,6 +3315,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var name = (_u.nickname || _u.username || 'User').split('@')[0];
     var avatar = (name || 'U')[0].toUpperCase();
 
+    
+    
+    
+    
     Promise.all([
       API.get('/settings/vcs/platforms'),
       API.get('/auth/providers').catch(function() { return { providers: [] }; })
@@ -2692,9 +3332,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
                 pat_create_url: p.pat_create_url,
                 configured: !!_oauthCfg[p.provider]};
       });
+      
+      
+      
       if (typeof _accountProvidersData !== 'undefined') _accountProvidersData = d;
       _renderOnboardingShell(providers, isZh, name, avatar);
     }).catch(function() {
+      
+      
       _renderOnboardingShell([], isZh, name, avatar);
     });
   }
@@ -2703,6 +3348,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var d = document.getElementById('pageContent');
     if (!d) return;
 
+    
     var _sb = document.getElementById('sidebar');
     if (_sb) _sb.style.display = 'none';
     var _tbEl = document.getElementById('tb');
@@ -2710,7 +3356,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var _mv = document.getElementById('mainView');
     if (_mv) { _mv.style.position = 'fixed'; _mv.style.inset = '0'; }
 
+    
+    
+    
     d.classList.add('ob-mode');
+    
+    
     var _payload = {
       providers: providers || [],
       name: name || '',
@@ -2723,7 +3374,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         window.renderOnboarding(_payload);
         return;
       }
-      if (_tries++ > 200) {
+      if (_tries++ > 200) {   
         d.innerHTML = '<div style="padding:40px;text-align:center;color:var(--t2)">'
           + (I18N.t('app.login.ob_chunk_failed') || 'onboarding view failed to load')
           + '</div>';
@@ -2746,18 +3397,41 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   }
 
+  
+  
+  
+  
   function _checkEngineBanner() {
-    if (!_hasVcsBinding()) return;
-    if (!currentRepo()) return;
+    
+    
+    
+    if (!_hasVcsBinding()) return;  
+    if (!currentRepo()) return;                     
+    
+    
+    
+    
+    
     var _skipUser = {};
     try { _skipUser = JSON.parse(localStorage.getItem('user') || '{}') || {}; } catch (e) {}
     if (localStorage.getItem('engine_banner_skipped_' + (_skipUser.username || ''))) return;
     API.get('/runtime/engine-onboarding').then(function(d) {
       if (!d || !d.needs_worker) return;
+      
+      
+      
+      
       if (NO_REPO_VIEWS.indexOf(window._currentView) >= 0) return;
-      if (document.getElementById('engineBanner')) return;
+      if (document.getElementById('engineBanner')) return;  
+      
+      
+      
+      
       var _ob = document.getElementById('oauthCompletionBanner');
       if (_ob) {
+        
+        
+        
         if (!document.getElementById('engineBannerQueued')) {
           var _chip = document.createElement('span');
           _chip.id = 'engineBannerQueued';
@@ -2776,7 +3450,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         + '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissEngineBanner()">' + I18N.t('app.login.skip') + '</button>';
       document.body.appendChild(banner);
       document.body.style.paddingTop = '44px';
-    }).catch(function() {  });
+    }).catch(function() {   });
   }
 
   function _dismissEngineBanner() {
@@ -2784,11 +3458,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     localStorage.setItem('engine_banner_skipped_' + (user.username || ''), '1');
     var b = document.getElementById('engineBanner');
     if (b) b.remove();
+    
     if (!document.getElementById('oauthCompletionBanner')) {
       document.body.style.paddingTop = '';
     }
   }
 
+  
+  
+  
+  
+  
   function _hideEngineBannerOnly() {
     var b = document.getElementById('engineBanner');
     if (!b) return;
@@ -2799,21 +3479,28 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function _gotoEnginePage() {
+    
+    
+    
     _dismissEngineBanner();
     window._rtOpenPanelOnEnter = true;
     nav('runtimes');
   }
 
+  
   function _obExitMode() {
     var d = document.getElementById('pageContent');
     if (d) d.classList.remove('ob-mode');
   }
 
+  
   function _esc(s) {
     if (!s) return '';
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  
+  
   function goToRepos() {
     var stale = Date.now() - (_linksLoadedAt || 0) > 30000;
     if (stale) {
@@ -2825,12 +3512,16 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
   function _goToReposInner() {
     _obExitMode();
+    
+    
     try {
       var _rl = window.__repoPlatformLinks;
       if (_rl && _rl.needs_reauth && _rl.needs_reauth.length && _rl.hint) showToast(_rl.hint);
     } catch (e) {}
     _syncAppPathToRoot();
     _pushHistory('repos', null);
+    
+    
     (function() {
       var _pid = _personalOrgId(window.__orgsList || []);
       if (_pid) {
@@ -2849,8 +3540,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     localStorage.setItem('sidebarTab', 'projects');
     window._currentView = 'repos';
+    
     if (window.workbenchNavigation) window.workbenchNavigation.sync('repos');
 
+    
     let ov = document.getElementById('gotoReposOverlay');
     if (!ov) {
       ov = document.createElement('div');
@@ -2860,7 +3553,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       document.body.appendChild(ov);
     }
 
+    
+    
     if (!_hasVcsBinding()) {
+      
       if (ov) ov.remove();
       $('sidebar').style.display = 'none';
       $('tb').style.display = 'none';
@@ -2874,9 +3570,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       return;
     }
 
+    
     API.get('/repos/member').then(d => {
-      if (window._currentView !== 'repos') return;
+      if (window._currentView !== 'repos') return;  
+      
       _cachedReposData = d;
+      
       if (ov) ov.remove();
       $('sidebar').style.display = 'none';
       $('tb').style.display = 'none';
@@ -2887,11 +3586,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       mv.style.zIndex = '100';
       $('pageTitle').textContent = I18N.t('app.current_project');
       renderRepoSelection(d.repos || []);
+      
       _updateTbOrgName();
       _updateLobbyOrgName();
     }).catch(e => {
-      if (window._currentView !== 'repos') return;
-      if (e.silent) return;
+      if (window._currentView !== 'repos') return;  
+      if (e.silent) return;  
       if (ov) ov.remove();
       $('sidebar').style.display = 'none';
       $('tb').style.display = 'none';
@@ -2901,6 +3601,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       mv.style.inset = '0';
       mv.style.zIndex = '100';
       $('pageTitle').textContent = I18N.t('app.current_project');
+      
       if (e.message && (e.message.indexOf('Token') >= 0 || e.message.indexOf('未配置') >= 0)) {
         _renderBindingGuide();
         return;
@@ -2910,34 +3611,47 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     });
   }
 
+  
   let _refreshTimer = null;
   let _currentParam = null;
   let _hiddenSince = 0;
+  
   let _cachedReposData = null;
 
+  
   function _clearCachedReposData() {
     _cachedReposData = null;
   }
 
+  
+  
   function _rerenderReposView() {
     if (!_hasVcsBinding()) {
+      
       _renderBindingGuide();
       return;
     }
+    
     if (_cachedReposData) {
       $('pageTitle').textContent = I18N.t('app.current_project');
       renderRepoSelection(_cachedReposData.repos || []);
       _updateTbOrgName();
       _updateLobbyOrgName();
     } else {
+      
       goToRepos();
     }
   }
+  
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') {
       _hiddenSince = Date.now();
     } else if (document.visibilityState === 'visible' && window._currentView && _hiddenSince) {
+      
       API.scheduleProactiveRefresh();
+      
+      
+      
       if (Date.now() - _hiddenSince > 60000 && !(window._dashboardEditing || window._chatEditing)) {
         var _v = window._currentView || '';
         var _baseView = _v.split(':')[0];
@@ -2946,7 +3660,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       _hiddenSince = 0;
     }
   });
+  
+  
+  
+  
   function _readCollapsed(key) {
+    
     try {
       const v = localStorage.getItem(key);
       return v === null ? true : v === '1';
@@ -2974,8 +3693,13 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     try { localStorage.setItem(key, collapsed ? '1' : '0'); } catch (e) {}
   }
 
+  
+  
+  
+  
+  
   const SB_COLLAPSE_KEY = 'grapeSidebarCollapsed';
-  const SB_NARROW_MAX = 768;
+  const SB_NARROW_MAX = 768;  
 
   function _isNarrowScreen() {
     return window.innerWidth <= SB_NARROW_MAX;
@@ -2986,13 +3710,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (!sb) return;
     let collapsed = false;
     try { collapsed = localStorage.getItem(SB_COLLAPSE_KEY) === '1'; } catch (e) {}
+    
     const shouldCollapse = !_isNarrowScreen() && collapsed;
     if (shouldCollapse) {
+      
       sb.classList.add('no-transition');
     }
     sb.classList.toggle('collapsed', shouldCollapse);
+    
     _updateToggleIcon(shouldCollapse);
     if (shouldCollapse) {
+      
       const restore = () => sb.classList.remove('no-transition');
       if (window.requestAnimationFrame) {
         window.requestAnimationFrame(() => window.requestAnimationFrame(restore));
@@ -3009,10 +3737,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     btn.setAttribute?.('aria-expanded', String(_isNarrowScreen() ? $('sidebar').classList.contains('sb-drawer-open') : !collapsed));
   }
 
+  
   function toggleSidebar(forceClose) {
     const sb = $('sidebar');
     if (!sb) return;
     if (_isNarrowScreen()) {
+      
       const open = sb.classList.contains('sb-drawer-open');
       if (forceClose && !open) return;
       sb.classList.toggle('sb-drawer-open', !open);
@@ -3021,12 +3751,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       if (ov) ov.classList.toggle('show', !open);
       return;
     }
+    
     const collapsed = !sb.classList.contains('collapsed');
     sb.classList.toggle('collapsed', collapsed);
     _updateToggleIcon(collapsed);
     try { localStorage.setItem(SB_COLLAPSE_KEY, collapsed ? '1' : '0'); } catch (e) {}
   }
 
+  
   let _sbWasNarrow = _isNarrowScreen();
   window.addEventListener('resize', () => {
     const nowNarrow = _isNarrowScreen();
@@ -3036,6 +3768,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       if (sb) {
         sb.classList.remove('sb-drawer-open');
         if (!nowNarrow) {
+          
           let collapsed = false;
           try { collapsed = localStorage.getItem(SB_COLLAPSE_KEY) === '1'; } catch (e) {}
           sb.classList.toggle('collapsed', collapsed);
@@ -3050,16 +3783,26 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
   });
 
+  
+  
+  
   function _bailRepoForbidden() {
     try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
     showToast(I18N.t('app.repo.forbidden') || '没有该仓库的访问权限，已切回仓库大厅');
     goToRepos();
   }
 
+  
+  
+  
+  
   function _sameRepoKey(a, b) {
     const _a = String(a || '');
     const _b = String(b || '');
     if (!_a || !_b) return false;
+    
+    
+    
     const _prefixedA = stripRepoPrefix(_a) !== _a;
     const _prefixedB = stripRepoPrefix(_b) !== _b;
     if (_prefixedA !== _prefixedB) return false;
@@ -3089,6 +3832,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
       return false;
     }
+    
+    
+    
     const match = _findManagedRepo(targetRepoKey);
     if (!match) {
       showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
@@ -3105,6 +3851,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function nav(view, param, opts) {
+    
     if (window.__PERM_TAB && view !== 'permissions') {
       window.__PERM_TAB = '';
       try {
@@ -3112,25 +3859,42 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         window.history.replaceState(null, '', _pl + '/app/');
       } catch (_) {}
     }
+    
     if (view === 'plugins' && !PLUGINS_ENABLED) view = 'dash';
+    
     if (view === 'org-pipeline') view = 'organizations';
+    
     const _navOpts = opts || {};
     if (view === 'pipe' && _navOpts.repoKey && !_ensureRepoForNav(_navOpts.repoKey)) {
       return;
     }
     window._pipeFocusStage = (view === 'pipe' && _navOpts.stage) ? String(_navOpts.stage) : '';
+    
     _obExitMode();
+    
+    
+    
+    
     if (view === 'runtimes') _dismissEngineBanner();
+    
     if (view === 'knowledge' && window._currentView === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp) {
       return;
     }
     let repo = currentRepo();
+    
+    
+    
+    
+    
     if (repo && !_repoInScope(repo)) {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       repo = null;
     }
+    
     var _repoDependentViews = ['dash', 'pipe', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'im-channel', 'skills', 'skill', 'knowledge', 'scene-market', 'scene-detail', 'scene-detail-local'];
     var _nonRepoViews = NO_REPO_VIEWS;
+    
+    
     if (opts && opts.orgEmpty && _repoDependentViews.indexOf(view) >= 0) {
       window._currentParam = param;
       _pushHistory(view, param);
@@ -3138,15 +3902,26 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       return;
     }
     if (!repo && _repoDependentViews.indexOf(view) >= 0) {
+      
+      
+      
       if (!_hasVcsBinding()) {
+        
         var _isZh = I18N.getLang() === 'zh';
         showToast(I18N.t('app.login.link_platform_first'));
         goToRepos();
         return;
       }
+      
+      
+      
+      
+      
+      
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
@@ -3157,6 +3932,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
@@ -3164,24 +3940,33 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       return;
     }
 
+    
     if (view !== 'chat' && typeof _chatStreamAbort !== 'undefined' && _chatStreamAbort) {
       _chatStreamAbort.abort();
       _chatStreamAbort = null;
     }
+    
     if (view !== 'event' && typeof _convStreamAbort !== 'undefined' && _convStreamAbort) {
       _convStreamAbort.abort();
       _convStreamAbort = null;
     }
+    
+    
     if (view !== 'event' && typeof _stopEventPoll === 'function') {
       _stopEventPoll();
     }
 
+    
+    
+    
     if (view === 'skill' && _isMissingSkillParam(param)) {
       showToast(I18N.t('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
       nav('skills');
       return;
     }
 
+    
+    
     if (view === 'scene-detail' && _isMissingSceneParam(param)) {
       try {
         if (window.history && window.history.replaceState) {
@@ -3199,6 +3984,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       return;
     }
 
+    
     if (view === 'skill') {
       const _prev = window.history.state;
       window._skillDetailFrom = (_prev && _prev.view) ? {view: _prev.view, param: _prev.param || null} : null;
@@ -3210,6 +3996,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     document.querySelectorAll('.sb-nav a').forEach(a => a.classList.remove('act'));
     const navEl = $('nav-' + view);
     if (navEl) navEl.classList.add('act');
+    
     let marketTab = false;
     if (!navEl && (view === 'skills' || view === 'skill' || view === 'scene-detail' || view === 'plugins')) {
       const marketNav = $('nav-scene-market');
@@ -3220,10 +4007,13 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
     document.querySelectorAll('.sb-nav a').forEach(a => {
       const o = a.getAttribute('onclick') || '';
+      
+      
       if (marketTab) return;
       if (param && o.includes("'" + param + "'")) a.classList.add('act');
       else if (!param && o === "nav('" + view + "')") a.classList.add('act');
     });
+    
     const _actNav = document.querySelector('.sb-nav a.act');
     if (_actNav) {
       const _items = _actNav.closest('.grp-items');
@@ -3239,51 +4029,77 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     const repoTitle = $('repoTitle');
     const pc = $('pageContent');
 
+    
     if (view !== 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp) {
       try { _knowledgeVueApp.unmount(); } catch(e) {}
       _knowledgeVueApp = null;
     }
+    
     if (view !== 'sandbox' && typeof _sandboxVueApp !== 'undefined' && _sandboxVueApp) {
       try { _sandboxVueApp.unmount(); } catch(e) {}
       _sandboxVueApp = null;
     }
 
+    
     if (!(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
       pc.innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     }
 
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
+    
     if (window._navAbortController) window._navAbortController.abort();
     window._navAbortController = new AbortController();
     window._navSignal = window._navAbortController.signal;
-    window._tabSignal = null;
+    window._tabSignal = null;  
     window._currentView = view;
     if (window.workbenchNavigation) window.workbenchNavigation.sync(view);
     if ($('sidebar').classList.contains('sb-drawer-open')) toggleSidebar(true);
+    
     _showBindBannerIfNeeded();
+    
+    
+    
+    
     if (view !== 'runtimes' && _nonRepoViews.indexOf(view) >= 0) {
       _hideEngineBannerOnly();
+      
+      
+      
       window._rtOpenPanelOnEnter = false;
     }
+    
+    
     if (view !== 'repos') {
       var sb = $('sidebar'); if (sb) sb.style.display = 'flex';
       var tb = $('tb'); if (tb) tb.style.display = 'flex';
       var mv = $('mainView'); if (mv) { mv.style.position = ''; mv.style.inset = ''; mv.style.zIndex = ''; }
     }
+    
     if (view !== 'tasks' && typeof _stopScenePoll === 'function') _stopScenePoll();
+    
     if (view !== 'observability' && typeof stopObsAuto === 'function') stopObsAuto();
+    
     if (view !== 'chat' && typeof _stopOnboardPoll === 'function') _stopOnboardPoll();
+    
     window._dashboardEditing = false;
+    
+    
+    
+    
     window._isCreateMode = false;
 
     if (repo) {
+      
+      
       if (!$('repoSelect') || $('repoSelect').options.length <= 1) initSidebarRepos();
       _updateRepoOrgBadge();
       if (_isTeamOrgContext()) {
         var _orgLink = _orgProjectLink();
         if (_isOrgRepo(repo)) {
+          
           repoTitle.innerHTML = _orgLink;
         } else {
+          
           var _linkedLabel = I18N.t('organizations.detail.repo_linked') || '关联仓库';
           repoTitle.innerHTML = _orgLink
             + '<span style="margin:0 8px;color:var(--t3)">/</span>'
@@ -3295,6 +4111,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       } else {
         repoTitle.innerHTML = _platformRepoLink(repo);
       }
+      
       if (_isTeamOrgContext()) {
         var _pt = $('pageTitle');
         if (_pt) _pt.textContent = '';
@@ -3304,6 +4121,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       _updateRepoOrgBadge();
     }
 
+    
     function _noRepoPlaceholder() {
       return _repoEmptyPlaceholderHtml({ title: I18N.t('organizations.switch_org.no_repos') });
     }
@@ -3312,13 +4130,19 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       title.textContent = I18N.t('app.current_project');
       window._dashboardEditing = false;
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
+      
+      
       if (window._sceneListRepo !== (repo.fullName || '')) {
         window._sceneListRepo = repo.fullName || '';
         window._sceneListPage = 1;
         window._sceneListQ = '';
         window._sceneListOwner = '';
       }
+      
+      
       const loadDash = () => {
+        
+        
         if (!repo.owner || !repo.name) {
           pc.innerHTML = _noRepoPlaceholder();
           return Promise.resolve();
@@ -3329,36 +4153,59 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         const _ownerParam = _owner ? '&created_by=' + encodeURIComponent(_owner) : '';
         const _sort = window._sceneListSort || 'id';
         const _sortParam = _sort !== 'id' ? '&sort=' + encodeURIComponent(_sort) : '';
+        const _scenePs = window._sceneListPageSize || PAGE_SIZE_DEFAULT;
+        const _scenePageQs = _scenePs
+          ? '&page=' + (window._sceneListPage || 1) + '&page_size=' + _scenePs
+          : '';
         return Promise.all([
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 10) + _qParam + _ownerParam + _sortParam),
+        
+        
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + _scenePageQs + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
-        if (window._currentView !== 'dash') return;
+        if (window._currentView !== 'dash') return;  
+        
         if (window._dashboardEditing) return;
+        
         window._sceneReload = loadDash;
+        
         window._tried403Repos = null;
         dashData._scenes = scenesData.scenes || [];
+        
         dashData._scenesTotal = (typeof scenesData.total === 'number') ? scenesData.total : (scenesData.scenes || []).length;
+        
+        
         dashData._scenesMineTotal = (typeof scenesData.mine_total === 'number') ? scenesData.mine_total : null;
         dashData._scenesAllTotal = (typeof scenesData.all_total === 'number') ? scenesData.all_total : null;
+        
         dashData._pipelines = {};
         (scenesData.scenes || []).forEach(s => { dashData._pipelines[s.id] = s.pipeline || {}; });
         dashData._owner = repo.owner;
         dashData._name = repo.name;
         renderDashboard(dashData);
+        
         _syncUserRoleByCapability(repo, dashData.role || 'Member');
       }).catch(e => {
-        if (e.name === 'AbortError' && e.silent) return;
-        if (window._currentView !== 'dash') return;
+        if (e.name === 'AbortError' && e.silent) return;  
+        if (window._currentView !== 'dash') return;  
+        
         if (window._dashboardEditing) { app.showToast && app.showToast(I18N.t('common.load_failed') + ': ' + errMsg(e)); return; }
+        
         if (e.status === 403) {
           sessionStorage.removeItem('currentRepo');
+          
           if (!window._tried403Repos) window._tried403Repos = [];
+          
           window._tried403Repos.push(repo.repoKey || repo.fullName);
           window._tried403Repos.push(repo.fullName);
+          
+          
+          
+          
           var _MAX_403_SWITCH = 1;
           var _sel = $('repoSelect');
           if (window._tried403Repos.length <= _MAX_403_SWITCH && _sel && _sel.options.length > 1) {
+            
             for (var i = 0; i < _sel.options.length; i++) {
               var v = _sel.options[i].value;
               if (v && v !== '__add__' && v !== repo.fullName && v !== repo.repoKey &&
@@ -3369,6 +4216,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
               }
             }
           }
+          
           window._tried403Repos = null;
           app.showToast && app.showToast(I18N.t('common.load_failed'), I18N.t('app.error.forbidden') || 'No accessible repository');
           goToRepos();
@@ -3382,20 +4230,26 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     } else if (view === 'pipe') {
       title.textContent = I18N.t('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
+      
+      
       var _rkQs = (repo.repoKey && String(repo.repoKey).indexOf(':') > 0)
         ? ('?repo_key=' + encodeURIComponent(repo.repoKey)) : '';
       var _focusStage = window._pipeFocusStage;
       API.get('/pipeline/' + repo.owner + '/' + repo.name + _rkQs).then(d => { if (window._currentView !== 'pipe') return; renderPipeline(d, param, _focusStage); }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;
         if (window._currentView !== 'pipe') return;
+        
+        
         if (e.status === 403 || e.status === 404) { _bailRepoForbidden(); return; }
         pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
       });
+      
       if (typeof startPipePolling === 'function') startPipePolling();
     } else if (['vod','issue','coding','qa','sre'].includes(view)) {
       title.textContent = I18N.t('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       var _agentQs = param ? '?issue_number=' + encodeURIComponent(param) : '';
+      
       if (opts && opts.seq) _agentQs += (_agentQs ? '&' : '?') + 'seq=' + encodeURIComponent(opts.seq);
       API.get('/agents/' + view + '/' + repo.owner + '/' + repo.name + _agentQs).then(d => { if (window._currentView !== view) return; renderAgent(view, d); }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;
@@ -3404,32 +4258,41 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
       });
     } else if (view === 'event') {
+      
+      
       if (!window._eventNavFromTask) {
         window._eventFromTask = null;
       }
+      
       window._eventNavFromTask = false;
       title.textContent = I18N.t('app.current_project');
       API.get('/events/detail/' + param).then(d => { if (window._currentView !== 'event') return; renderEventDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'event') return; pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
+      
       if (typeof resumeConvTask === 'function') setTimeout(resumeConvTask, 500);
     } else if (view === 'chat') {
       title.textContent = I18N.t('app.current_project');
       _ensureViewFn('renderChat', function () {
-        if (window._currentView !== 'chat') return;
+        if (window._currentView !== 'chat') return;   
         renderChat(param || null);
       });
+      
       if (typeof resumeChatTask === 'function') setTimeout(resumeChatTask, 500);
     } else if (view === 'im-channel') {
       title.textContent = I18N.t('app.nav.im_channel');
       _ensureViewFn('renderImChannel', function () { renderImChannel(); });
     } else if (view === 'tasks') {
       title.textContent = I18N.t('app.current_project');
+      
+      
       _ensureViewFn('renderTasks', function () { renderTasks(param); });
     } else if (view === 'settings') {
       title.textContent = I18N.t('app.current_project');
       _ensureViewFn('renderSettings', function () { renderSettings(param || 'gitcode'); });
     } else if (view === 'account') {
       title.textContent = I18N.t('app.account.center_title');
+      
       repoTitle.textContent = '';
+      
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
     } else if (view === 'permissions') {
       title.textContent = I18N.t('permissions.title');
@@ -3441,6 +4304,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         ? (I18N.t('organizations.workbench.title') || '空间详情')
         : (I18N.t('app.nav.organizations') || '组织管理');
       repoTitle.textContent = '';
+      
+      
+      
       var _orgSb = $('sidebar'); if (_orgSb) _orgSb.style.display = 'none';
       var _orgCreateOnly = param === '__create__';
       var _orgDetailId = _orgCreateOnly ? '' : (param || localStorage.getItem('current_org_id') || '');
@@ -3457,6 +4323,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       title.textContent = I18N.t('app.current_project');
       renderSkills();
     } else if (view === 'plugins') {
+      
+      
       title.textContent = I18N.t('app.current_project');
       _ensureViewFn('renderPlugins', function () {
         if (window._currentView !== 'plugins') return;
@@ -3469,12 +4337,13 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       }
     } else if (view === 'sandbox') {
       title.textContent = I18N.t('app.current_project');
-      renderSandbox();
+      renderSandbox();  
     } else if (view === 'runtimes') {
       title.textContent = I18N.t('app.current_project');
-      renderRuntimes();
+      renderRuntimes();  
     } else if (view === 'observability') {
       title.textContent = I18N.t('app.current_project');
+      
       renderObservability(param);
     } else if (view === 'repos') {
       title.textContent = I18N.t('app.current_project');
@@ -3488,6 +4357,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         .catch(e => {
           if (e.name === 'AbortError' && e.silent) return;
           if (window._currentView !== 'skill') return;
+          
           if (e.status === 400) {
             pc.innerHTML = '<div class="error">' + (I18N.t('common.invalid_param') || '缺少或无效的技能 ID') + '</div>';
             return;
@@ -3495,6 +4365,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
         });
     } else if (view === 'skill-sub') {
+      
       title.textContent = I18N.t('app.current_project');
       API.get('/skills/package-sub/' + param).then(d => { if (window._currentView !== 'skill-sub') return; renderSkillDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'skill-sub') return; pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
     } else if (view === 'scene-market') {
@@ -3514,25 +4385,30 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       renderAutopilotDetail(param);
     }
 
+    
+    
     if (repo && _isTeamOrgContext() &&
         ['organizations', 'org-pipeline', 'repos', 'account', 'settings'].indexOf(view) < 0) {
       title.textContent = '';
     }
   }
 
+  
   window.addEventListener('popstate', (e) => {
     const s = e.state;
     _replaying = true;
     try {
+      
       if (s && s.repo && s.repo.fullName) {
         const cur = currentRepo();
         if (!cur || cur.fullName !== s.repo.fullName) {
           _applyRepoState(s.repo, { keepOrgContext: true });
         }
       }
-      if (s && s.view === 'repos') goToRepos();
+      if (s && s.view === 'repos') goToRepos();          
       else if (s && s.view) nav(s.view, s.param, { seq: s.seq });
       else {
+        
         const hash = window.location.hash;
         if (hash && hash.length > 1) {
           const parts = hash.substring(1).split('/');
@@ -3549,7 +4425,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         } else if (currentRepo()) {
           nav(_defaultView());
         } else {
-          goToRepos();
+          goToRepos();                                  
         }
       }
     } finally {
@@ -3558,6 +4434,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   });
 
   function oauthLogin(provider) {
+    
+    
+    
+    
     if (_oauthConfiguredMap && _oauthConfiguredMap[provider] === false) {
       var _nm0 = platformLabelOf(provider);
       var _lt0 = I18N.t('app.login.oauth_view_config_help', null, '查看配置帮助');
@@ -3569,15 +4449,21 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       );
       return;
     }
+    
+    
     API.get('/auth/login/' + provider + '?lang=' + I18N.getLang() + '&mode=login').then(function(d) {
       if (d.redirect_url) window.location.href = d.redirect_url;
     }).catch(function(e) {
+      
+      
+      
       var _isNotConfigured = e && e.status === 400 &&
         /未配置|not configured/i.test(String(e.message || (e.detail && e.detail.message) || ''));
       if (!_isNotConfigured) {
         showToast(I18N.t('app.login.oauth_request_failed', null, errMsg(e) || '请求失败，请稍后重试'), '', 4000);
         return;
       }
+      
       var _nm = platformLabelOf(provider);
       var _doc = {
         gitcode: '/static/help.html#/developer/01-gitcode-integration',
@@ -3593,8 +4479,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     });
   }
 
+  
+  
   var _oauthConfiguredMap = null;
 
+  
+  
+  
+  
+  
+  
+  
   (function _applyInjectedOAuthState() {
     try {
       var inj = window.__OAUTH_CONFIGURED__;
@@ -3619,7 +4514,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         });
         _renderOAuthUnconfiguredHint(container, providers);
       }
-    } catch (e) {  }
+    } catch (e) {   }
   })();
 
   function _oauthDocUrl(provider) {
@@ -3629,12 +4524,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }[provider] || '/static/help.html';
   }
 
+  
   var _OAUTH_ICONS = {
     gitcode: '<svg width="16" height="16" viewBox="0 0 1024 1024" fill="currentColor"><path d="M472.746667 896.853333c-72.533333-8.106667-151.466667-39.253333-200.106667-78.08-27.306667-21.76-72.533333-71.253333-89.6-97.706666-51.626667-80.213333-72.533333-179.626667-57.173333-269.653334 15.36-86.613333 50.773333-154.453333 113.92-216.32 109.653333-107.52 285.44-141.653333 425.813333-82.346666 46.08 19.626667 90.453333 46.933333 108.8 66.986666 35.84 39.68 22.613333 104.106667-25.173333 128-20.48 9.813333-58.453333 10.24-72.96 0.853334-14.933333-9.386667-28.16-35.84-32-62.293334-1.706667-12.8-3.84-23.04-4.266667-23.04-0.853333 0-11.946667 5.973333-23.893333 13.226667-40.106667 23.466667-51.626667 26.88-113.066667 30.72-32.426667 1.706667-67.84 4.693333-78.933333 6.4-20.053333 2.56-44.373333-0.853333-83.2-13.226667l-20.48-6.4 0.853333 42.24c0.426667 40.96 0 43.093333-17.493333 79.36-22.613333 46.933333-30.72 75.52-34.56 117.333334-8.106667 100.693333 46.506667 175.36 150.613333 205.226666 67.413333 19.2 179.2 15.36 239.36-8.533333 58.026667-23.04 108.8-76.8 108.8-114.773333 0-15.786667-20.053333-35.84-41.813333-40.96-8.96-2.56-43.946667-5.546667-77.226667-6.826667-69.973333-2.986667-119.04-9.386667-132.266667-18.346667-13.653333-8.533333-20.48-33.28-14.506666-51.2 5.973333-19.2 15.786667-27.306667 43.946666-37.973333 19.2-7.253333 33.28-8.533333 88.746667-8.533333 118.613333 0 174.08 14.933333 217.6 58.453333 49.92 50.346667 55.466667 127.146667 13.226667 194.986667-62.293333 99.84-135.68 156.586667-235.52 182.613333-33.706667 8.96-122.453333 14.933333-158.72 10.666667z"/></svg>',
     github: '<svg width="16" height="16" viewBox="0 0 1024 1024" fill="currentColor"><path d="M512 42.666667A464.64 464.64 0 0 0 42.666667 502.186667 460.373333 460.373333 0 0 0 363.52 938.666667c23.466667 4.266667 32-9.813333 32-22.186667v-78.08c-130.56 27.733333-158.293333-61.44-158.293333-61.44a122.026667 122.026667 0 0 0-52.053334-67.413333c-42.666667-28.16 3.413333-27.733333 3.413334-27.733334a98.56 98.56 0 0 1 71.68 47.36 101.12 101.12 0 0 0 136.533333 37.973334 99.413333 99.413333 0 0 1 29.866667-61.44c-104.106667-11.52-213.333333-50.773333-213.333334-226.986667a177.066667 177.066667 0 0 1 47.36-124.16 161.28 161.28 0 0 1 4.693334-121.173333s39.68-12.373333 128 46.933333a455.68 455.68 0 0 1 234.666666 0c89.6-59.306667 128-46.933333 128-46.933333a161.28 161.28 0 0 1 4.693334 121.173333A177.066667 177.066667 0 0 1 810.666667 477.866667c0 176.64-110.08 215.466667-213.333334 226.986666a106.666667 106.666667 0 0 1 32 85.333334v125.866666c0 14.933333 8.533333 26.88 32 22.186667A460.8 460.8 0 0 0 981.333333 502.186667 464.64 464.64 0 0 0 512 42.666667"/></svg>'
   };
 
   function _oauthIcon(provider, name) {
+    
     if (_OAUTH_ICONS[provider]) return _OAUTH_ICONS[provider];
     var letter = (name || provider || '?')[0].toUpperCase();
     return '<span style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;font-size:11px;font-weight:700;line-height:1">' + _esc(letter) + '</span>';
@@ -3646,27 +4543,40 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (!container) return;
     API.get('/auth/providers').then(function(d) {
       var providers = d.providers || [];
+      
       if (providers.length === 0) {
-        if (section) section.style.display = '';
+        if (section) section.style.display = '';  
         return;
       }
+      
       _oauthConfiguredMap = {};
       providers.forEach(function(p) {
         _oauthConfiguredMap[p.provider] = !!p.configured;
       });
+      
+      
+      
+      
+      
       var _de = document.documentElement;
       providers.forEach(function(p) {
         var _cls = 'oauth-' + p.provider + '-not-configured';
         if (p.configured) _de.classList.remove(_cls);
         else _de.classList.add(_cls);
       });
+      
       _de.classList.toggle('oauth-configured', providers.every(function(p) { return !!p.configured; }));
+      
+      
+      
+      
       if (document.getElementById('loginVueHost')) {
         try {
           window.dispatchEvent(new CustomEvent('grape:oauth-providers', { detail: { providers: providers } }));
-        } catch (e) {  }
+        } catch (e) {   }
         return;
       }
+      
       var existingBtns = container.querySelectorAll('.oauth-btn');
       var existingNames = Array.prototype.map.call(existingBtns, function(b) {
         return b.getAttribute('onclick') || '';
@@ -3682,6 +4592,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         container.innerHTML = providers.map(function(p) {
           var icon = _oauthIcon(p.provider, p.name);
           var i18nKey = 'app.login.' + p.provider + '_login';
+          
+          
           var _brandColor = (typeof window.platformColor === 'function' && window.platformColor(p.provider))
             || p.brand_color || '';
           var brandVar = _brandColor ? ' style="--brand:' + _brandColor + '"' : '';
@@ -3691,6 +4603,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         }).join('');
         if (typeof I18N !== 'undefined' && I18N.apply) I18N.apply();
       } else {
+        
         providers.forEach(function(p) {
           var key = "app.oauthLogin('" + p.provider + "')";
           for (var j = 0; j < existingBtns.length; j++) {
@@ -3703,9 +4616,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         });
       }
       _renderOAuthUnconfiguredHint(container, providers);
-    }).catch(function() {  });
+    }).catch(function() {   });
   }
 
+  
+  
+  
+  
+  
   function _renderOAuthUnconfiguredHint(container, providers) {
     var el = document.getElementById('oauthUnconfiguredHint');
     if (!el) return;
@@ -3720,8 +4638,11 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var linkText = I18N.t('app.login.oauth_view_config_help', null, '查看配置帮助');
     var hint = I18N.t('app.login.oauth_needs_config', {name: names},
       names + ' 登录需要管理员先配置 OAuth 后才能使用');
+    
     var span = el.querySelector('span[data-i18n="app.login.oauth_needs_config"], span[data-i18n="app.login.oauth_needs_config_generic"]');
     if (span) {
+      
+      
       span.setAttribute('data-i18n', 'app.login.oauth_needs_config');
       span.setAttribute('data-i18n-vars', JSON.stringify({name: names}));
       span.textContent = hint;
@@ -3735,15 +4656,21 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     el.style.display = '';
   }
 
+  
+  
   function _betaPlatformOptionsHtml() {
+    
+    
     var list = (Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)
       ? window.__OAUTH_PROVIDERS__
       : [];
+    
     return list.filter(function(p) { return p && p.provider && p.configured !== false; }).map(function(p) {
       return '<option value="' + _esc(p.provider) + '">' + _esc(p.name || p.provider) + '</option>';
     }).join('');
   }
 
+  
 function openBetaApply() {
     var isZh = I18N.getLang() === 'zh';
     var overlay = document.createElement('div');
@@ -3915,6 +4842,7 @@ function openBetaApply() {
     _baConsumeVerifyParams();
     _baRestoreVerifyInModal();
     _baHookVerifyMessage();
+    
     if (!(Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)) {
       API.get('/auth/providers').then(function(d) {
         var list = (d && d.providers) || [];
@@ -3925,12 +4853,15 @@ function openBetaApply() {
         sel.innerHTML = _betaPlatformOptionsHtml();
         if (list.some(function(p) { return p.provider === cur; })) sel.value = cur;
         _baScheduleAccountCheck();
-      }).catch(function() {  });
+      }).catch(function() {   });
     }
+    
     _baRestoreForm();
+    
     _baAccountCheckStatus = '';
     _baRenderAccountHint();
     _baScheduleAccountCheck();
+    
     _betaInitEmailCode();
     overlay.addEventListener('input', function(ev) {
       _baSaveForm();
@@ -3942,14 +4873,19 @@ function openBetaApply() {
     });
   }  var _baIdentity = '';
   var _BA_FORM_KEY = 'beta_apply_form';
+  
   var _baEmailConfigured = null;
   var _baCodeCooldown = null;
+  
+  
   var _baAccountCheckStatus = '';
   var _baAccountCheckTimer = null;
   var _baAccountCheckWatchdog = null;
   var _baAccountCheckSeq = 0;
+  
   var _baSubmitting = false;
 
+  
   function closeBetaApply() {
     if (_baAccountCheckTimer) { clearTimeout(_baAccountCheckTimer); _baAccountCheckTimer = null; }
     if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
@@ -3998,10 +4934,12 @@ function openBetaApply() {
     }
   }
 
+  
   var _BA_ACCOUNT_CHECK_DEBOUNCE_MS = 600;
   var _BA_ACCOUNT_CHECK_TIMEOUT_MS = 5000;
   var _BA_ACCOUNT_CHECK_PATH = '/settings/beta-apply/check-account';
 
+  
   function _baScheduleAccountCheck() {
     if (_baAccountCheckTimer) clearTimeout(_baAccountCheckTimer);
     if (_baAccountCheckWatchdog) clearTimeout(_baAccountCheckWatchdog);
@@ -4018,6 +4956,10 @@ function openBetaApply() {
     _baAccountCheckStatus = 'checking';
     _baRenderAccountHint();
     _baAccountCheckTimer = setTimeout(function() {
+      
+      
+      
+      
       var wd = setTimeout(function() {
         if (seq !== _baAccountCheckSeq) return;
         if (_baAccountCheckWatchdog === wd) _baAccountCheckWatchdog = null;
@@ -4052,12 +4994,14 @@ function openBetaApply() {
 
   function _betaInitEmailCode() {
     _baEmailConfigured = null;
+    
+    
     _baShowCodeWrap(true);
     API.get('/auth/providers').then(function(d) {
       if (!d || typeof d.email_configured !== 'boolean') return;
       _baEmailConfigured = d.email_configured;
       _baShowCodeWrap(d.email_configured);
-    }).catch(function() {  });
+    }).catch(function() {   });
   }
 
   function _baStartCodeCooldown(btn) {
@@ -4078,6 +5022,7 @@ function openBetaApply() {
     }, 1000);
   }
 
+  
   function _baShowCodeMsg(msg) {
     var el = document.getElementById('betaCodeMsg');
     if (!el) return;
@@ -4085,6 +5030,8 @@ function openBetaApply() {
     el.style.display = msg ? '' : 'none';
   }
 
+  
+  
   function sendBetaApplyCode() {
     var emailEl = document.getElementById('betaEmail');
     var btn = document.getElementById('betaSendCodeBtn');
@@ -4131,6 +5078,8 @@ function openBetaApply() {
     var modal = document.getElementById('betaApplyModal');
     if (!modal) return null;
     var data = {};
+    
+    
     ['betaPlatform','betaAccountName','betaEmail','betaPhone','betaReason'].forEach(function(id){
       var el = document.getElementById(id);
       if (el) data[id] = el.value;
@@ -4267,10 +5216,15 @@ function openBetaApply() {
     });
     return vals;
   }
+  
+
+
 var _baVerifyToken = '';
 
 var _baVerifyMsgHooked = false;
 function _baHookVerifyMessage() {
+  
+  
   if (_baVerifyMsgHooked) return;
   _baVerifyMsgHooked = true;
   window.addEventListener('message', function(ev) {
@@ -4292,7 +5246,11 @@ function baVerifyAccount() {
   if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
   _baHookVerifyMessage();
   try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
+  
   API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify&popup=true').then(function(d) {
+    
+    
+    
     if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
       'width=520,height=640');
     else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
@@ -4302,6 +5260,11 @@ function baVerifyAccount() {
 }
 
 function _baConsumeVerifyParams() {
+  
+  
+  
+  
+  
   var sp = new URLSearchParams(window.location.search);
   var tok = sp.get('verify_token');
   if (!tok) return;
@@ -4316,6 +5279,7 @@ function _baConsumeVerifyParams() {
 }
 
 function _baRestoreVerifyInModal() {
+  
   var tok = null, prov = null, login = null;
   try {
     tok = sessionStorage.getItem('ba_verify_token');
@@ -4326,7 +5290,7 @@ function _baRestoreVerifyInModal() {
   _baVerifyToken = tok;
   var sel = document.getElementById('betaPlatform');
   var inp = document.getElementById('betaAccountName');
-  if (!sel || !inp) return;
+  if (!sel || !inp) return;  
   if (prov && sel) { for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prov) { sel.selectedIndex = i; break; } } }
   if (inp && login) inp.value = login;
   if (inp) inp.disabled = true;
@@ -4350,10 +5314,13 @@ function submitBetaApply() {
     var phone = (document.getElementById('betaPhone')||{}).value ? document.getElementById('betaPhone').value.trim() : '';
     var reason = document.getElementById('betaReason').value.trim();
     if (!accountName) { showToast(I18N.t('app.login.beta_username_required')); return; }
+    
     if (_baAccountCheckStatus === 'not_found') { showToast(I18N.t('app.login.beta_username_not_found')); return; }
     if (_baAccountCheckStatus === 'checking') { showToast(I18N.t('app.login.beta_account_checking')); return; }
     if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    
+    
     var codeEl = document.getElementById('betaCode');
     var emailCode = codeEl ? codeEl.value.trim() : '';
     if (_baEmailConfigured === true && !emailCode) { showToast(I18N.t('app.login.beta_email_code_required')); return; }
@@ -4381,6 +5348,8 @@ function submitBetaApply() {
       if (!desc || cases3.length === 0) { showToast(I18N.t('app.login.beta_complete_desc')); return; }
       survey = { identity: 'other', description: desc, useCases: cases3 };
     }
+    
+    
     if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }
     var btn = document.getElementById('betaSubmitBtn');
     _baSubmitting = true;
@@ -4409,6 +5378,8 @@ function submitBetaApply() {
       }
     }).catch(function(e) {
       _baSubmitting = false;
+      
+      
       if (e && e.error_code === 'REASON_REQUIRED') {
         showToast(I18N.t('app.login.beta_form_reason_required'));
       } else if (e && e.error_code === 'BETA_APPLY_USERNAME_NOT_FOUND') {
@@ -4424,9 +5395,16 @@ function submitBetaApply() {
     });
   }
 
+  
+  
+  
 
+  
 
+  
+  
 
+  
   function _setLoginBtnLoading(btn, loading) {
     if (!btn) return;
     if (loading) {
@@ -4439,6 +5417,7 @@ function submitBetaApply() {
     }
   }
 
+  
   var _loginEyeOpen = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
   var _loginEyeClosed = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
   function _toggleLoginPwd(btn) {
@@ -4454,6 +5433,7 @@ function submitBetaApply() {
     }
   }
 
+  
   function _clearLoginError(fieldId) {
     var el = $(fieldId);
     if (!el) return;
@@ -4464,15 +5444,17 @@ function submitBetaApply() {
     }
   }
 
+  
   function _blurValidateLogin(fieldId) {
     var el = $(fieldId);
     if (!el) return true;
     var val = el.value.trim();
-    if (!val) return true;
+    if (!val) return true; 
     _clearLoginError(fieldId);
     return true;
   }
 
+  
   function _submitValidateLogin(fieldId) {
     var el = $(fieldId);
     var errEl = $(fieldId + 'Err');
@@ -4495,16 +5477,20 @@ function submitBetaApply() {
   }
 
   function pwdLogin() {
+    
     var hasErr = false;
     if (!_submitValidateLogin('loginUser')) hasErr = true;
     if (!_submitValidateLogin('loginPass')) hasErr = true;
     if (hasErr) return;
     var u = $('loginUser').value.trim();
     var p = $('loginPass').value.trim();
+    
     localStorage.removeItem('token');
     localStorage.removeItem('user');
     localStorage.removeItem('current_org_id');
+    
     sessionStorage.removeItem('currentRepo');
+    
     var btn = $('loginBtn');
     _setLoginBtnLoading(btn, true);
     API.post('/auth/login', {identifier: u, password: p, lang: I18N.getLang()}).then(d => {
@@ -4517,6 +5503,7 @@ function submitBetaApply() {
       _setLoginBtnLoading(btn, false);
       var msg = e.message || 'Failed';
       var code = e.error_code || '';
+      
       if (code === 'ACCOUNT_LOCKED' || msg.includes('锁定') || msg.includes('lock')) {
         showToast(_loginErrMsg(e));
       } else if (code === 'TOO_MANY_ATTEMPTS' || msg.includes('IP') || msg.includes('频繁')) {
@@ -4526,11 +5513,12 @@ function submitBetaApply() {
       } else if (msg.includes('白名单')) {
         _showWhitelistGuidance('gitcode', u);
       } else {
-        showToast(_loginErrMsg(e));
+        showToast(_loginErrMsg(e));   
       }
     });
   }
 
+  
   function saveProfile() {
     var nick = $('accNickname') ? $('accNickname').value.trim() : '';
     API.put('/auth/profile', {nickname: nick}).then(function() {
@@ -4555,6 +5543,8 @@ function submitBetaApply() {
     var cp = $('cpConfirm').value.trim();
     if (!curr || !np || !cp) return showToast(I18N.t('app.login.fill_all_fields'));
     if (np !== cp) return showToast(I18N.t('app.login.password_mismatch'));
+    
+    
     if (window.isWeakPassword(np)) {
       return showToast(I18N.t('app.login.err_password_blocklist'));
     }
@@ -4593,6 +5583,7 @@ function submitBetaApply() {
     var code = $('spCode').value.trim();
     var pwd = $('spPwd').value.trim();
     if (!code || !pwd) return showToast(I18N.t('app.login.fill_all_fields'));
+    
     if (window.isWeakPassword(pwd)) {
       return showToast(I18N.t('app.login.err_password_blocklist'));
     }
@@ -4603,6 +5594,10 @@ function submitBetaApply() {
     }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
   }
 
+  
+  
+  
+  
   var CE_ERR_KEY = {
     EMAIL_FORMAT: 'err_email_format',
     EMAIL_SAME: 'err_email_same',
@@ -4624,6 +5619,12 @@ function submitBetaApply() {
     return errMsg(e) || I18N.t('app.account.error_failed');
   }
 
+  
+  
+  
+  
+  
+  
   function _ceRenderFactor(factor) {
     var host = document.getElementById('ceFactor');
     if (!host) return;
@@ -4651,6 +5652,7 @@ function submitBetaApply() {
       + '<div id="ceStep2" style="display:none;flex-direction:column;gap:8px">'
       + '<p style="font-size:12px;color:var(--t2)" id="ceHint">' + I18N.t('app.login.code_sent_new_email') + '</p>'
       + '<input class="obtn" id="ceCode" type="text" placeholder="' + I18N.t('app.login.verification_code_short') + '" maxlength="6">'
+      
       + '<div id="ceFactor" style="display:flex;flex-direction:column;gap:8px"></div>'
       + '<button class="bt bt-p" onclick="app.doChangeEmail()">' + I18N.t('app.login.confirm_change_email') + '</button>'
       + '</div>'
@@ -4667,6 +5669,7 @@ function submitBetaApply() {
       var step2 = document.getElementById('ceStep2');
       if (step1) step1.style.display = 'none';
       if (step2) step2.style.display = 'flex';
+      
       _ceRenderFactor(d && d.require_factor);
     }).catch(function(e) { showToast(changeEmailErrMsg(e)); });
   }
@@ -4676,6 +5679,7 @@ function submitBetaApply() {
     var code = $('ceCode').value.trim();
     if (!email || !code) return showToast(I18N.t('app.login.fill_all_fields'));
     var body = {new_email: email, code: code};
+    
     var pwdEl = document.getElementById('ceCurPwd');
     if (pwdEl) {
       var curPwd = pwdEl.value.trim();
@@ -4693,6 +5697,8 @@ function submitBetaApply() {
       showToast(I18N.t('app.login.email_changed'));
       renderSettings('account');
     }).catch(function(e) {
+      
+      
       if (e && e.error_code === 'NEED_SECOND_FACTOR') {
         _ceRenderFactor((e.detail && e.detail.require_factor) || e.require_factor);
       }
@@ -4700,6 +5706,9 @@ function submitBetaApply() {
     });
   }
 
+  
+  
+  
   function _openBindModal(provider, allowPat) {
     if (typeof window.__grapeOnboardingOpenBind === 'function') {
       window.__grapeOnboardingOpenBind(provider);
@@ -4711,16 +5720,21 @@ function submitBetaApply() {
   }
 
   function bindProvider(provider) {
+    
     try {
       document.querySelectorAll('.ob-bind-card').forEach(function(c) { c.classList.add('bound'); });
       var _h = document.querySelector('.ob-hero');
       if (_h) _h.classList.add('ob-bound-done');
     } catch (e) {}
+    
     _openBindModal(provider, true);
   }
 
 
   function _shellEmailDeliverable() {
+    
+    
+    
     var p = (window.__grapeProfile || (window.G && G.user) || null);
     if (!p) {
       try { p = JSON.parse(localStorage.getItem('user') || 'null'); } catch (e) { p = null; }
@@ -4728,6 +5742,7 @@ function submitBetaApply() {
     if (p && typeof p.email_deliverable === 'boolean') return p.email_deliverable;
     var e = (p && p.email) || '';
     if (!e) return false;
+    
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(e).toLowerCase())) return false;
     var d = String(e).toLowerCase().split('@')[1] || '';
     var priv = ['noreply.gitcode.com','no-reply.gitcode.com','noreply.github.com','noreply.gitee.com','noreply.gitlab.com','noreply.gitee.io','privaterelay.appleid.com'];
@@ -4744,6 +5759,7 @@ function submitBetaApply() {
       + '<div id="daStep1" style="display:flex;flex-direction:column;gap:8px">'
       + '<p style="font-size:12px;color:var(--t2)">' + I18N.t('app.login.choose_verify_method') + '</p>'
       + '<button class="bt bt-p" onclick="app._daChoosePwd()">' + I18N.t('app.login.verify_with_password') + '</button>'
+      
       + ((_shellEmailDeliverable())
           ? '<button class="bt bt-s" onclick="app._daChooseCode()">' + I18N.t('app.login.verify_with_code') + '</button>'
           : '')
@@ -4790,7 +5806,11 @@ function submitBetaApply() {
     }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
   }
 
+  
+  
+  
   var _STATIC_OAUTH_PROVIDERS = ['gitcode', 'github', 'gitee', 'gitlab', 'huawei', 'codearts'];
+  
   var _OAUTH_PROVIDER_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
   function _isKnownOAuthProvider(p) {
     if (!p || !_OAUTH_PROVIDER_KEY_RE.test(p)) return false;
@@ -4803,6 +5823,9 @@ function submitBetaApply() {
     return _STATIC_OAUTH_PROVIDERS.indexOf(p) >= 0;
   }
 
+  
+  
+  
   function _safeDecodeParam(v) {
     if (v === null || v === undefined) return null;
     try {
@@ -4812,6 +5835,10 @@ function submitBetaApply() {
     }
   }
 
+  
+  
+  
+  
   function _handleOAuthErrorParam(params) {
     var oauthError = params && typeof params.get === 'function' ? params.get('oauth_error') : null;
     if (!oauthError) return;
@@ -4825,6 +5852,8 @@ function submitBetaApply() {
       _showWhitelistGuidance(parts[1] || 'gitcode', parts[2] || '');
       return;
     }
+    
+    
     if (decoded === 'signup_closed') {
       _showSignupClosedGuidance();
       return;
@@ -4835,12 +5864,17 @@ function submitBetaApply() {
   }
 
   function _showWhitelistGuidance(platform, prefillTicket) {
+    
     if (!_isKnownOAuthProvider(platform)) return;
     var overlay = document.createElement('div');
     overlay.id = 'whitelistModal';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
     var platName = (typeof window.platformLabel === 'function' && window.platformLabel(platform)) || platform;
+    
     var _platQ = encodeURIComponent(platform).replace(/'/g, '%27');
+    
+    
+    
     var _ticketQ = prefillTicket ? ('&prefill_ticket=' + encodeURIComponent(prefillTicket).replace(/'/g, '%27')) : '';
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
@@ -4857,6 +5891,11 @@ function submitBetaApply() {
     overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
   }
 
+  
+  
+  
+  
+  
   function _showSignupClosedGuidance() {
     var overlay = document.createElement('div');
     overlay.id = 'signupClosedModal';
@@ -4876,6 +5915,7 @@ function submitBetaApply() {
   }
 
   function logout() {
+    
     const _token = localStorage.getItem('token');
     if (_token) {
       fetch('/api/auth/logout', {
@@ -4884,23 +5924,29 @@ function submitBetaApply() {
         credentials: 'same-origin',
       }).catch(() => {});
     }
+    
     localStorage.removeItem('token');
     localStorage.removeItem('user');
     localStorage.removeItem('currentRepo');
     localStorage.removeItem('current_org_id');
     sessionStorage.removeItem('currentRepo');
     localStorage.removeItem(REPO_CACHE_KEY);
+    
     if (window.location.hash && window.location.hash.length > 1) {
       if (window.history.replaceState) {
         window.history.replaceState(null, '', window.location.pathname);
       }
     }
-    API.scheduleProactiveRefresh();
+    API.scheduleProactiveRefresh();  
+    
     showLogin();
   }
 
+  
+  
   function _loginErrMsg(e) {
     var code = (e && e.error_code) || '';
+    
     var key;
     if (code === 'ACCOUNT_LOCKED') {
       var emailOk = (e && e.detail && e.detail.email_configured) || (e && e.email_configured);
@@ -4922,13 +5968,15 @@ function submitBetaApply() {
       }
       return msg;
     }
-    return errMsg(e);
+    return errMsg(e);  
   }
 
+  
   function _extractMinutes(msg) {
     var m = msg.match(/(\d+)\s*分钟/);
-    return m ? m[1] : '15';
+    return m ? m[1] : '15';  
   }
+
 
   function errMsg(e) {
     var code = (e && e.error_code) || '';
@@ -4944,9 +5992,12 @@ function submitBetaApply() {
   }
 
   function showToast(msg, desc, duration, link) {
+    
     var permissionNotice = /权限不足|无权|无权限|没有权限|permission denied|no permission|not authorized/i.test(String(msg || ''));
+    
     var existing = document.querySelector('.app-toast');
     if (existing) existing.remove();
+    
     if (typeof desc === 'number') { duration = desc; desc = ''; }
     var ms = typeof duration === 'number'
       ? (permissionNotice ? Math.max(duration, 8000) : duration)
@@ -4958,9 +6009,11 @@ function submitBetaApply() {
     t.setAttribute('role', permissionNotice ? 'alert' : 'status');
     if (permissionNotice) t.setAttribute('aria-live', 'assertive');
     t.classList.add('app-toast');
+    
     if (desc) {
       var _linkHtml = '';
       if (link && link.url) {
+        
         _linkHtml = ' <a href="' + _esc(link.url) + '" target="_blank" rel="noopener" '
           + 'style="color:#7ab8ff;text-decoration:underline;cursor:pointer" onclick="event.stopPropagation()">'
           + _esc(link.text || link.url) + '</a>';
@@ -4971,15 +6024,18 @@ function submitBetaApply() {
       t.textContent = msg;
     }
     document.body.appendChild(t);
+    
     requestAnimationFrame(function() {
       t.style.opacity = '1';
       t.style.transform = 'translateX(-50%) translateY(0)';
     });
+    
     var removeTimer = setTimeout(function() {
       t.style.opacity = '0';
       t.style.transform = 'translateX(-50%) translateY(10px)';
       setTimeout(function() { t.remove(); }, 300);
     }, ms - 300);
+    
     t.addEventListener('click', function() {
       clearTimeout(removeTimer);
       t.style.opacity = '0';
@@ -4988,6 +6044,8 @@ function submitBetaApply() {
     });
   }
 
+  
+  
   function showConfirm(message, onConfirm, opts) {
     closeConfirm();
     var o = opts || {};
@@ -5020,6 +6078,10 @@ function submitBetaApply() {
     var ex = document.getElementById('grapeConfirmOverlay');
     if (ex) { ex.remove(); document.body.style.overflow = ''; }
   }
+  
+  
+  
+  
   if (typeof window._grapeConfirm !== 'function') {
     window._grapeConfirm = function (opts, event) {
       var o = opts || {};
@@ -5029,6 +6091,7 @@ function submitBetaApply() {
     };
   }
 
+  
   var _modalEl = null;
   function showModal(html, opts) {
     closeModal();
@@ -5059,6 +6122,7 @@ function submitBetaApply() {
     if (_modalEl) { _modalEl.remove(); _modalEl = null; document.body.style.overflow = ''; }
   }
 
+  
   function showPrompt(opts) {
     var o = opts || {};
     var box = showModal(
@@ -5087,10 +6151,13 @@ function submitBetaApply() {
     }
   }
 
+  
+  
   const HELP_DOC_URL = 'https://www.grapedev.cn/docs/01-get-started/intro.html';
   function openHelp() {
     window.open(HELP_DOC_URL, '_blank', 'noopener');
   }
+  
   function toggleHelpFullscreen() {
     const drawer = document.getElementById('helpDrawer');
     if (!drawer) return;
@@ -5102,12 +6169,14 @@ function submitBetaApply() {
       btn.setAttribute('aria-label', btn.title);
     }
   }
+  
   function openHelpNewTab() {
     window.open(HELP_DOC_URL, '_blank', 'noopener');
   }
   function closeHelp() {
     const overlay = document.getElementById('helpOverlay');
     const drawer = document.getElementById('helpDrawer');
+    
     if (drawer) drawer.classList.remove('fullscreen');
     const fsBtn = document.getElementById('helpFullscreenBtn');
     if (fsBtn) {
@@ -5118,7 +6187,18 @@ function submitBetaApply() {
     if (drawer) drawer.classList.remove('show');
   }
 
+  
+  
+  
+  
+  
+  
+  
+  
+  
   function _onOAuthPopupMessage(event) {
+    
+    
     if (event.origin !== window.location.origin) return;
     if (!window.__oauthPopupWin || event.source !== window.__oauthPopupWin) return;
     var d = event.data;
@@ -5143,6 +6223,8 @@ function submitBetaApply() {
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');
         sessionStorage.removeItem('currentRepo');
+        
+        
         var _lg = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
         location.replace((_lg === 'en' ? '/en' : '') + '/');
       }).catch(function(e) {
@@ -5153,6 +6235,10 @@ function submitBetaApply() {
     }
   }
 
+  
+  
+  
+  
   function _watchSidebarFill() {
     var _tries = 0;
     function _step() {
@@ -5160,6 +6246,7 @@ function submitBetaApply() {
       var _n = 0;
       try { _n = document.querySelectorAll('#repoSelect option').length; } catch (_) {}
       if (_n > 1) return;
+      
       if (_sidebarEmptyConfirmed) return;
       try { initSidebarRepos(); } catch (_) {}
       if (_tries < _SB_FILL.maxTries) setTimeout(_step, _SB_FILL.intervalMs);
@@ -5169,6 +6256,7 @@ function submitBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
+    
     try {
       var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)(?:\/(roles|members))?\/?$/);
       if (_pm) {
@@ -5176,6 +6264,8 @@ function submitBetaApply() {
         sessionStorage.removeItem('currentRepo');
       }
     } catch (_) {}
+    
+    
     _migrateCurrentRepo();
     console.log("[init] start", JSON.stringify({
       hasToken: !!localStorage.getItem('token'),
@@ -5183,9 +6273,13 @@ function submitBetaApply() {
       currentRepo: sessionStorage.getItem('currentRepo'),
       url: window.location.href
     }));
+    
     initGroupCollapse();
+    
     initSidebarState();
+    
     const p = new URLSearchParams(window.location.search);
+    
     if (p.get('oauth_error')) {
       _handleOAuthErrorParam(p);
       if (window.history.replaceState) {
@@ -5193,17 +6287,29 @@ function submitBetaApply() {
       }
     }
 
+    
     _checkBindSuccess();
 
+    
+    
+    
+    
+    
+    
     if (!window.__oauthPopupLoginListener) {
       window.__oauthPopupLoginListener = true;
       window.addEventListener('message', _onOAuthPopupMessage);
     }
 
+    
     const exchangeCode = p.get('exchange_code');
+    
+    
+    
+    
     if (!exchangeCode && sessionStorage.getItem('__oauth_inline_pending__')) {
       var _pf = null;
-      var _pfDone = false;
+      var _pfDone = false;  
       var _pfReenter = function () {
         if (_pfDone) return;
         _pfDone = true;
@@ -5220,6 +6326,9 @@ function submitBetaApply() {
       setTimeout(_pfReenter, 5000);
       return;
     }
+    
+    
+    
     if (!exchangeCode && sessionStorage.getItem('__oauth_inline_login__')) {
       sessionStorage.removeItem('__oauth_inline_login__');
       const inlineFirstLogin = sessionStorage.getItem('__oauth_inline_first_login__');
@@ -5238,6 +6347,9 @@ function submitBetaApply() {
       API.scheduleProactiveRefresh();
       return;
     }
+    
+    
+    
     if (!exchangeCode && sessionStorage.getItem('__oauth_exchange_failed__')) {
       sessionStorage.removeItem('__oauth_exchange_failed__');
       var _exMsg = sessionStorage.getItem('__oauth_exchange_failed_msg__') || '';
@@ -5247,17 +6359,21 @@ function submitBetaApply() {
       return;
     }
     if (exchangeCode) {
+      
       if (window.history.replaceState) {
         const lang0 = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
         const prefix0 = lang0 === 'en' ? '/en' : '';
         window.history.replaceState(null, '', prefix0 + '/');
       }
+      
+      
       fetch('/api/auth/exchange', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({code: exchangeCode}),
       }).then(r => {
         if (!r.ok) {
+          
           return r.json().catch(() => null).then(errBody => {
             var detail = (errBody && errBody.detail) || {};
             var msg = detail.message || detail.error_code || (I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry');
@@ -5294,16 +6410,19 @@ function submitBetaApply() {
       return;
     }
 
+    
     const urlToken = p.get('token');
     if (urlToken) {
       localStorage.setItem('token', urlToken);
       localStorage.setItem('app_cache_ver', '49');
+      
       localStorage.removeItem(REPO_CACHE_KEY);
       localStorage.removeItem('currentRepo');
       localStorage.removeItem('current_org_id');
       sessionStorage.removeItem('currentRepo');
       if (p.get('first_login') === '1') {
         sessionStorage.removeItem('currentRepo');
+        
         $('sidebar').style.display = 'none';
         $('tb').style.display = 'none';
         $('mainView').style.display = 'flex';
@@ -5313,7 +6432,8 @@ function submitBetaApply() {
         $('pageTitle').textContent = I18N.t('app.current_project');
       }
       showApp();
-      API.scheduleProactiveRefresh();
+      API.scheduleProactiveRefresh();  
+      
       if (window.history.replaceState) {
         const lang = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
         const prefix = lang === 'en' ? '/en' : '';
@@ -5322,6 +6442,8 @@ function submitBetaApply() {
       return;
     }
 
+    
+    
     if (localStorage.getItem('app_cache_ver') !== '49') {
       const oldToken = localStorage.getItem('token');
       const oldUser = localStorage.getItem('user');
@@ -5334,8 +6456,12 @@ function submitBetaApply() {
     const token = localStorage.getItem('token');
     if (token) {
       showApp();
-      API.scheduleProactiveRefresh();
+      API.scheduleProactiveRefresh();  
+      
+      
     } else {
+      
+      
       sessionStorage.removeItem('currentRepo');
       if (window.location.hash && window.location.hash.length > 1) {
         if (window.history.replaceState) {
@@ -5346,6 +6472,9 @@ function submitBetaApply() {
     }
   }
 
+  
+  
+  
   function getTheme() {
     if (localStorage.getItem('grapeTheme') !== 'apple') {
       localStorage.setItem('grapeTheme', 'apple');
@@ -5357,11 +6486,14 @@ function submitBetaApply() {
   function getThemeMode() { return localStorage.getItem('grapeThemeMode') || 'light'; }
 
   function setTheme(theme) {
+    
     theme = 'apple';
     localStorage.setItem('grapeTheme', theme);
     const html = document.documentElement;
     html.setAttribute('data-theme', 'apple');
+    
     setThemeMode(getThemeMode());
+    
     window.dispatchEvent(new CustomEvent('themechange', {detail: {theme}}));
   }
 
@@ -5373,10 +6505,13 @@ function submitBetaApply() {
     }
   }
 
+  
+  
   _baConsumeVerifyParams();
   return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
+ 
 function _vcsUrl(repoKey, path) {
   var rk = repoKey || '';
   var i = rk.indexOf(':');
@@ -5390,7 +6525,9 @@ function _vcsUrl(repoKey, path) {
   return url ? url + (path || '') : '';
 }
 document.addEventListener('DOMContentLoaded', function() {
+  
   if (typeof I18N !== 'undefined' && !I18N.isLangLoaded(I18N.getLang())) {
+    
     var _waitI18n = function(attempts) {
       if (I18N.isLangLoaded(I18N.getLang()) || attempts <= 0) {
         app.init();
@@ -5398,12 +6535,13 @@ document.addEventListener('DOMContentLoaded', function() {
         setTimeout(function() { _waitI18n(attempts - 1); }, 50);
       }
     };
-    _waitI18n(60);
+    _waitI18n(60); 
   } else {
     app.init();
   }
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') app.closeHelp(); });
+
 
 function _showAppleConfirm(message, onConfirm, onCancel) {
   var modal = document.createElement('div');
@@ -5421,5 +6559,5 @@ function _showAppleConfirm(message, onConfirm, onCancel) {
   document.getElementById('appleConfirmCancel').onclick = function() { modal.remove(); if (onCancel) onCancel(); };
 }
 
-window.app = app;
-window.fmtLocalTime = fmtLocalTime; window._vcsUrl = _vcsUrl;
+window.app = app; 
+window.fmtLocalTime = fmtLocalTime; window._vcsUrl = _vcsUrl; 

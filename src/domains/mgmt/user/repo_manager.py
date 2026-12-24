@@ -1,5 +1,5 @@
 
-import json, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
+import gzip, http.client, json, math, random, re, time, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
 
 import requests as _requests
 
@@ -1850,12 +1850,59 @@ def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
     return "；".join(parts)
 
 
+def _github_get_attempts() -> int | None:
+    raw = str(os.environ.get("GITHUB_GET_ATTEMPTS", "")).strip()
+    if not raw or not re.fullmatch(r"\d*[1-9]\d*", raw):
+        return None
+    return int(raw)
+
+
+def _github_retry_backoff_base_seconds() -> float | None:
+    raw = str(os.environ.get("GITHUB_RETRY_BACKOFF_BASE_SECONDS", "")).strip()
+    if not raw or not re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        return None
+    value = float(raw)
+    return value if math.isfinite(value) else None
+
+
+def _read_github_body(resp) -> str:
+    raw = resp.read()
+    if isinstance(raw, bytes):
+        encoding = ""
+        try:
+            encoding = str(resp.headers.get("Content-Encoding") or "").lower() if resp.headers else ""
+        except Exception:
+            encoding = ""
+        if "gzip" in encoding or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return raw.decode()
+    return raw
+
+
+def _github_retry_delay_seconds(attempt: int, attempts: int) -> float | None:
+    base = _github_retry_backoff_base_seconds()
+    if base is None or base == 0 or attempt <= 0:
+        return None
+    ceiling = base * (2 ** max(0, attempt - 1))
+    cap = base * (2 ** max(0, attempts - 1))
+    return random.uniform(0.0, min(ceiling, cap))
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason if isinstance(exc.reason, BaseException) else exc
+    return isinstance(exc, (http.client.HTTPException, ConnectionError, TimeoutError))
+
+
 def _github_req_with_headers(method: str, url: str, token: str = "",
                              body: dict | None = None,
                              _resolve_rename: bool = True) -> tuple[dict, dict]:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
         "User-Agent": "Grape-DevOps",
     }
     if token:
@@ -1872,27 +1919,43 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
             from src.kernel.upstream_http import open_with_policy as _open_policy
-            with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
-                raw = resp.read().decode()
-                resp_headers = {str(k).lower(): str(v)
-                                for k, v in (resp.headers.items() if resp.headers else [])}
-                if _resolve_rename:
-                    try:
+            _attempts = _github_get_attempts() if method.upper() == "GET" else None
+            _attempt = 1
+            while True:
+                try:
+                    with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
+                        raw = _read_github_body(resp)
+                        resp_headers = {str(k).lower(): str(v)
+                                        for k, v in (resp.headers.items() if resp.headers else [])}
                         _final_url = str(getattr(resp, "geturl", lambda: url)() or url)
-                        if _final_url and _final_url != url:
-                            _remember_github_rename(url, _final_url, token)
-                    except Exception as _rn_e:
-                        log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
-                if _span is not None:
-                    try:
-                        _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
-                    except Exception:
-                        pass
-                log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
-                         f"{getattr(resp, 'status', 0)} {(_time.monotonic() - _t0) * 1000:.0f}ms")
-                if raw.strip():
-                    return json.loads(raw), resp_headers
-                return {}, resp_headers
+                        _status = int(getattr(resp, "status", 0) or 0)
+                    break
+                except Exception as _re:
+                    if (_attempts is None or _attempt >= _attempts
+                            or not _is_transient_transport_error(_re)):
+                        raise
+                    log.warning(f"vcs upstream github {method} {_p.path or '/'} transient "
+                                f"{type(_re).__name__}: {_re}; retry {_attempt}/{_attempts - 1}")
+                    delay = _github_retry_delay_seconds(_attempt, _attempts)
+                    if delay is not None:
+                        time.sleep(delay)
+                    _attempt += 1
+            if _resolve_rename:
+                try:
+                    if _final_url and _final_url != url:
+                        _remember_github_rename(url, _final_url, token)
+                except Exception as _rn_e:
+                    log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
+            if _span is not None:
+                try:
+                    _span.set_attribute("http.status_code", _status)
+                except Exception:
+                    pass
+            log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
+                     f"{_status} {(_time.monotonic() - _t0) * 1000:.0f}ms")
+            if raw.strip():
+                return json.loads(raw), resp_headers
+            return {}, resp_headers
     except urllib.error.HTTPError as e:
         raw = e.read().decode(errors="replace")
         from src.kernel.upstream_http import is_redirect_code as _is_redirect

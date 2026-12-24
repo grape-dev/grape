@@ -17,8 +17,8 @@
               v-if="closable"
               type="button"
               class="a-modal__close"
-              :aria-label="closeLabel"
-              :title="closeLabel"
+              :aria-label="closeText"
+              :title="closeText"
               @click="$emit('close')"
             >
               <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -44,15 +44,38 @@
 </template>
 
 <script setup>
-defineProps({
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+
+const props = defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, default: '' },
   closeOnMask: { type: Boolean, default: true },
   closable: { type: Boolean, default: false },
-  closeLabel: { type: String, default: '关闭' },
+  closeLabel: { type: String, default: '' },
   size: { type: String, default: 'md' },
 })
 defineEmits(['close'])
+
+const langVer = ref(0)
+function onLangChange() {
+  langVer.value += 1
+}
+onMounted(() => {
+  window.addEventListener('grape:langchange', onLangChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('grape:langchange', onLangChange)
+})
+
+const closeText = computed(() => {
+  void langVer.value
+  if (props.closeLabel) return props.closeLabel
+  try {
+    const v = window.I18N && window.I18N.t('common.close')
+    if (v && v !== 'common.close') return v
+  } catch (e) {   }
+  return '关闭'
+})
 </script>
 
 <style scoped>
@@ -85,6 +108,9 @@ defineEmits(['close'])
   font-weight: 600;
   margin-bottom: var(--s-3);
   flex-shrink: 0;
+  
+
+
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -140,6 +166,9 @@ defineEmits(['close'])
 .a-modal-leave-to {
   opacity: 0;
 }
+
+
+
 
 .a-modal__mask--lg {
   background: rgba(0, 0, 0, 0.38);

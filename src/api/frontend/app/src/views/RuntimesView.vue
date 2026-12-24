@@ -89,7 +89,7 @@
         </div>
       </section>
       <div class="rtv-filters">
-        <span class="rtv-filter-lbl">筛选</span>
+        <span class="rtv-filter-lbl">{{ t('filter_label') }}</span>
         
         <span class="rtv-fgrp">{{ t('fgrp_range') }}</span>
         
@@ -101,6 +101,7 @@
           >{{ t(opt.labelKey) }}</span
         >
         
+
         <span v-if="availScopes.length" class="rtv-chip-sep"></span>
         <span v-if="availScopes.length" class="rtv-fgrp">{{ t('fgrp_scope') }}</span>
         <span
@@ -109,7 +110,7 @@
           :class="{ on: filterScope === s }"
           class="rtv-chip"
           @click="toggleScope(s)"
-          >{{ SCOPE_LABELS[s] || s }}</span
+          >{{ scopeLabel(s) }}</span
         >
         <template v-if="tab === 'engines'">
           <span v-if="availScenes.length" class="rtv-chip-sep"></span>
@@ -180,7 +181,7 @@
           "
           class="rtv-clear"
           @click="clearFilters"
-          >✕ 清除</span
+          >✕ {{ t('clear') }}</span
         >
       </div>
 
@@ -213,55 +214,119 @@
             </button>
           </EmptyState>
         </div>
-        <section v-if="filteredEngines.length" class="wb-runtime-list">
-          <header>
-            <h2>{{ t('workbench.engine_list') }}</h2>
-            <span>{{ t('stats.total', { count: summaryTotal }) }}</span>
-          </header>
-          <div class="wb-table-scroll">
-            <table class="wb-data-table">
-              <thead><tr>
-                <th scope="col">{{ t('label.worker') }}</th>
-                <th scope="col">{{ t('label.engine_type') }}</th>
-                <th scope="col">{{ t('label.version') }}</th>
-                <th scope="col">{{ t('workbench.status') }}</th>
-                <th scope="col">{{ t('label.skills_label') }}</th>
-                <th scope="col">{{ t('workbench.health_score') }}</th>
-                <th scope="col">{{ t('fgrp_scope') }}</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="rt in filteredEngines" :key="rt.id" @click="openEngineDetail(rt.id)">
-                  <td>
-                    <button class="wb-table-title" type="button" @click.stop="openEngineDetail(rt.id)">
-                      {{ rt.worker_name || (rt.is_local ? t('label.local') : engineDisplayName(rt)) || '—' }}
-                    </button>
-                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click.stop="copyEngineName(rt)">
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
-                    </button>
-                    <small v-if="rt.alias" class="wb-runtime-alias">{{ rt.alias }}</small>
-                  </td>
-                  <td><span class="rtv-type-tag">{{ rt.name || '—' }}</span></td>
-                  <td class="rtv-td-ver">{{ rt.version ? 'v' + rt.version : '—' }}</td>
-                  <td>
-                    <span :class="['rtv-hbadge', rt.health || 'offline']"><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span>
-                    <span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))">?</span>
-                    <span v-if="workerVersionStale(rt)" class="rtv-vstale" :title="t('label.worker_version_stale_hint')">{{ t('label.worker_version_stale') }}</span>
-                    <span v-if="rt.is_sandbox && rt.platform_enabled === false" class="rtv-pdisabled" :title="t('label.platform_disabled_tip')">{{ t('label.platform_disabled') }}</span>
-                    <span v-if="rt.roles_disabled" class="rtv-rdisabled" :title="t('label.roles_disabled_tip')">{{ t('label.roles_disabled') }}</span>
-                    <span v-if="rt.spawn_fail_degraded" class="rtv-degraded" :title="t('label.spawn_fail_degraded_hint')">{{ t('label.spawn_fail_degraded') }}</span>
-                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click.stop="readdEngine(rt)">{{ t('label.readd') }}</button>
-                  </td>
-                  <td class="rtv-td-skills">{{ (rt.local_skills || []).length }}</td>
-                  <td v-html="healthScoreHtml(rt)"></td>
-                  <td><span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span></td>
-                </tr>
-              </tbody>
-            </table>
+        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
+          <div
+            v-for="rt in filteredEngines"
+            :key="rt.id"
+            class="rtv-ecard"
+            :style="cardAlertStyle(rt)"
+            @click="openEngineDetail(rt.id)"
+          >
+            <div class="rtv-ecard-head">
+              <span class="rtv-ename">
+                <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
+                <span v-if="rt.alias" class="rtv-ename-s"
+                  >({{ engineDisplayName(rt) || '—' }})</span
+                >
+                <svg
+                  class="rtv-copy"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  @click.stop="copyEngineName(rt)"
+                >
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+              </span>
+              <span :class="['rtv-hbadge', rt.health || 'offline']"
+                ><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span
+              ><span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))"
+                >?</span
+              ><span
+                v-if="workerVersionStale(rt)"
+                class="rtv-vstale"
+                :title="t('label.worker_version_stale_hint')"
+                >⬆ {{ t('label.worker_version_stale') }}</span
+              >
+              <span
+                v-if="rt.is_sandbox && rt.platform_enabled === false"
+                class="rtv-pdisabled"
+                :title="t('label.platform_disabled_tip')"
+                >⏸ {{ t('label.platform_disabled') }}</span
+              >
+              <span
+                v-if="rt.roles_disabled"
+                class="rtv-rdisabled"
+                :title="t('label.roles_disabled_tip')"
+                >⏸ {{ t('label.roles_disabled') }}</span
+              ><span
+                v-if="rt.spawn_fail_degraded"
+                class="rtv-degraded"
+                :title="t('label.spawn_fail_degraded_hint')"
+                >⚠ {{ t('label.spawn_fail_degraded') }}</span
+              ><button
+                v-if="rt.detached_from_scenes || rt.spawn_fail_degraded"
+                class="rtv-readd"
+                :title="t('label.readd_hint')"
+                @click.stop="readdEngine(rt)"
+              >
+                ↩ {{ t('label.readd') }}
+              </button>
+              <span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span>
+            </div>
+            <div class="rtv-ecard-grid">
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.engine_type') }}</span> {{ rt.name }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.skills_label') }}</span>
+                {{ t('label.skills_count', { count: (rt.local_skills || []).length }) }}
+              </div>
+              <div class="rtv-kv rtv-kv-wide">
+                <span class="rtv-k">{{ t('label.version') }}</span> v{{ rt.version || '—' }}
+              </div>
+              <div class="rtv-kv rtv-kv-wide">
+                <span class="rtv-k">{{ t('label.worker') }}</span>
+                {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.scene') }}</span
+                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.tags') }}</span
+                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
+              </div>
+              
+              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
+                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                }}</span>
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.installed') }}</span>
+                {{ installStateText(rt) }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('health_score') }}</span> <span v-html="healthScoreHtml(rt)"></span>
+              </div>
+              
+              <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
+                <span class="rtv-k">{{ t('label.model') }}</span>
+                <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
+              </div>
+            </div>
           </div>
-        </section>
-        
+        </div>
         <div
-          v-if="filteredEngines.length"
+          v-if="filteredEngines.length && PAGE_SIZE_OPTIONS.length && enginePageSize"
           class="tiny-pager tiny-pager__number"
           role="navigation"
           :aria-label="t('pager.nav')"
@@ -280,7 +345,7 @@
               :title="t('pager.size')"
               @change="setEnginePageSize($event.target.value)"
             >
-              <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+              <option v-for="n in PAGE_SIZE_OPTIONS" :key="n" :value="n">{{ n }}</option>
             </select>
           </div>
           <button
@@ -338,123 +403,6 @@
             </div>
           </div>
         </div>
-        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
-          <div
-            v-for="rt in filteredEngines"
-            :key="rt.id"
-            class="rtv-ecard"
-            :style="cardLeftBorder(rt.health || rt.status || 'offline', rt)"
-            @click="openEngineDetail(rt.id)"
-          >
-            <img
-              v-if="watermark(rt.page_type)"
-              :src="watermark(rt.page_type)"
-              class="rtv-watermark"
-              alt=""
-            />
-            <div class="rtv-ecard-head">
-              <span :class="['rtv-hbadge', rt.health || 'offline']"
-                ><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span
-              ><span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))"
-                >?</span
-              ><span
-                v-if="workerVersionStale(rt)"
-                class="rtv-vstale"
-                :title="t('label.worker_version_stale_hint')"
-                >⬆ {{ t('label.worker_version_stale') }}</span
-              >
-              <span
-                v-if="rt.is_sandbox && rt.platform_enabled === false"
-                class="rtv-pdisabled"
-                :title="t('label.platform_disabled_tip')"
-                >⏸ {{ t('label.platform_disabled') }}</span
-              >
-              <span
-                v-if="rt.roles_disabled"
-                class="rtv-rdisabled"
-                :title="t('label.roles_disabled_tip')"
-                >⏸ {{ t('label.roles_disabled') }}</span
-              ><span
-                v-if="rt.spawn_fail_degraded"
-                class="rtv-degraded"
-                :title="t('label.spawn_fail_degraded_hint')"
-                >⚠ {{ t('label.spawn_fail_degraded') }}</span
-              ><button
-                v-if="rt.detached_from_scenes || rt.spawn_fail_degraded"
-                class="rtv-readd"
-                :title="t('label.readd_hint')"
-                @click.stop="readdEngine(rt)"
-              >
-                ↩ {{ t('label.readd') }}
-              </button>
-              <span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span>
-              <span class="rtv-ename">
-                <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
-                <span v-if="rt.alias" class="rtv-ename-s"
-                  >({{ engineDisplayName(rt) || '—' }})</span
-                >
-                <svg
-                  class="rtv-copy"
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  @click.stop="copyEngineName(rt)"
-                >
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              </span>
-            </div>
-            <div class="rtv-ecard-grid">
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.engine_type') }}</span> {{ rt.name }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.version') }}</span> v{{ rt.version || '—' }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.worker') }}</span>
-                {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.skills_label') }}</span>
-                {{ t('label.skills_count', { count: (rt.local_skills || []).length }) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.scene') }}</span
-                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.tags') }}</span
-                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
-              </div>
-              
-              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
-                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
-                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
-                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
-                }}</span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ installStateText(rt) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">健康分</span> <span v-html="healthScoreHtml(rt)"></span>
-              </div>
-              
-              <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
-                <span class="rtv-k">{{ t('label.model') }}</span>
-                <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
       </template>
 
       
@@ -477,9 +425,13 @@
             v-for="d in sortedDevices"
             :key="d.credential_id + '-' + workerDisplayName(d)"
             class="rtv-wcard"
-            :style="workerCardBorder(d)"
+            :style="cardAlertStyle(d)"
           >
             <div class="rtv-wcard-head">
+              <span class="rtv-widentity">
+                <span class="rtv-wname">{{ workerDisplayName(d) }}</span>
+                <span v-if="d.worker_ip" class="rtv-wip">{{ d.worker_ip }}</span>
+              </span>
               <span :class="['rtv-hbadge', d.health || 'offline']"
                 ><span class="rtv-dot7"></span>{{ healthLabel(d.health)
                 }}<span v-if="healthHintKey(d)" class="rtv-hhelp" :title="t(healthHintKey(d))"
@@ -497,8 +449,6 @@
                 >⏸ {{ t('label.platform_disabled') }}</span
               >
               <span :class="['rtv-sbadge', scopeKey(d)]">{{ scopeBadgeLabel(d) }}</span>
-              <span class="rtv-wname">{{ workerDisplayName(d) }}</span>
-              <span class="rtv-wip">{{ d.worker_ip || '' }}</span>
               <button v-if="canManage(d)" class="bt bt-o rtv-wbtn rtv-wbtn-scope" @click="openScopeSwitcher(d)">
                 {{ scopeShort(d.scope) }}
               </button>
@@ -557,6 +507,7 @@
               </button>
             </div>
             
+
             <div v-if="d.cred_type === 'sandbox' && d.platform" class="rtv-wcard-plat">
               <span class="rtv-k">{{ t('label.sandbox_platform') }}</span>
               <span class="rtv-plat-name">☁ {{ d.platform }}</span>
@@ -587,21 +538,83 @@
             </div>
           </div>
         </div>
-        <div v-if="totalPages('workers') > 1" class="rtv-pager">
-          <button :disabled="devPage <= 1" @click="goPage('workers', devPage - 1)">‹</button>
-          <template v-for="pn in pageNums('workers')" :key="pn">
-            <span v-if="pn === '…'" class="rtv-ellipsis">…</span>
-            <button v-else :class="{ on: pn === devPage }" @click="goPage('workers', pn)">
-              {{ pn }}
-            </button>
-          </template>
+        <div
+          v-if="sortedDevices.length && PAGE_SIZE_OPTIONS.length && devPageSize"
+          class="tiny-pager tiny-pager__number"
+          role="navigation"
+          :aria-label="t('pager.nav')"
+        >
+          <div class="tiny-pager__group tiny-pager__pull-left">
+            <div class="tiny-pager__total">
+              <span>{{ t('pager.total') }}</span
+              ><span class="tiny-pager__total-num">{{ devTotal }}</span>
+            </div>
+          </div>
+          <div class="tiny-pager__group tiny-pager__sizes">
+            <select
+              :value="devPageSize"
+              class="tiny-pager__size-select"
+              :aria-label="t('pager.size')"
+              :title="t('pager.size')"
+              @change="setWorkerPageSize($event.target.value)"
+            >
+              <option v-for="n in PAGE_SIZE_OPTIONS" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </div>
           <button
-            :disabled="devPage >= totalPages('workers')"
+            type="button"
+            class="tiny-pager__btn-prev"
+            :title="t('pager.prev')"
+            :aria-label="t('pager.prev')"
+            :disabled="devPage <= 1"
+            @click="goPage('workers', devPage - 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <ul class="tiny-pager__pages">
+              <li
+                v-for="(n, i) in workerPageButtons"
+                :key="'wpg-' + i + '-' + n"
+                :role="n === '…' ? undefined : 'button'"
+                :tabindex="n === '…' ? undefined : 0"
+                :class="{ 'is-active': n === devPage, 'is-ellipsis': n === '…' }"
+                :aria-hidden="n === '…' ? 'true' : undefined"
+                :aria-current="n === devPage ? 'page' : undefined"
+                :aria-label="n === '…' ? undefined : t('pager.page_label', { page: n })"
+                @click="n !== '…' && goPage('workers', n)"
+                @keydown.enter.prevent="n !== '…' && goPage('workers', n)"
+              >
+                {{ n }}
+              </li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-next"
+            :title="t('pager.next')"
+            :aria-label="t('pager.next')"
+            :disabled="devPage >= Math.max(1, totalPages('workers'))"
             @click="goPage('workers', devPage + 1)"
           >
-            ›
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
           </button>
-          <span class="rtv-pager-sum">共 {{ devTotal }} 条 / {{ totalPages('workers') }} 页</span>
+          <div class="tiny-pager__group">
+            <div class="tiny-pager__goto">
+              <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+              <input
+                :value="devPage"
+                type="text"
+                inputmode="numeric"
+                :aria-label="t('pager.goto_page')"
+                @change="workerGoto($event.target.value, $event.target)"
+                @keydown.enter.prevent="workerGoto($event.target.value, $event.target)"
+              />
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                t('pager.unit')
+              }}</span>
+            </div>
+          </div>
         </div>
       </template>
     </template>
@@ -705,7 +718,7 @@
             {{ engineDetail.installed ? t('label.yes') : t('label.no') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k">健康分</span>
+            <span class="rtv-k">{{ t('health_score') }}</span>
             <span v-html="healthScoreHtml(engineDetail)"></span>
             <button
               v-if="healthCanReset(engineDetail)"
@@ -737,6 +750,8 @@
           </div>
         </div>
         
+
+
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.broadcast_enabled') }}</span>
@@ -1383,6 +1398,7 @@
                     <input v-model="sbCredForm.apiKey" type="password" class="rtv-cred-input" autocomplete="new-password" :placeholder="t('credential.sandbox_key_ph')" />
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_key_desc') }}</div>
                     
+
                     <template v-for="grp in sbSchemaGroups" :key="grp.title">
                       <div v-if="grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ grp.title }}</div>
                       <template v-for="f in grp.fields" :key="f.name">
@@ -1604,6 +1620,7 @@
             </div>
             <div v-if="dbxExpanded" class="rtv-sb-area">
               
+
               <div
                 class="rtv-llm-hint"
                 :class="{ 'rtv-llm-hint--warn': dbxLlmReady === false }"
@@ -1617,6 +1634,8 @@
                 >{{ t('devbox.go_config') }} ↗</a>
               </div>
               
+
+
               <div v-if="dbxExisting && !dbxResult && !dbxInstall" class="rtv-credbox">
                 <div class="rtv-cred-t">{{ t('devbox.existing_title') }}</div>
                 <div class="rtv-cred-fld">
@@ -1629,6 +1648,11 @@
                   <label v-if="dbxExisting.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
                   <code v-if="dbxExisting.relay_key_name" class="rtv-cred-code">{{ dbxExisting.relay_key_name }}</code>
                   <div v-if="dbxExisting.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
+
+
+
+
+
 
                   <div
                     v-if="dbxExisting.validation_status || dbxExisting.validation_effective_state"
@@ -1682,6 +1706,7 @@
               </div>
               
               
+
               <div v-else class="rtv-credbox">
                 <template v-if="dbxInstall">
                   <div class="rtv-cred-t">{{ t('devbox.auto_install_btn') }}</div>
@@ -1692,6 +1717,7 @@
                     <div v-else-if="dbxInstall.status === 'failed' || dbxInstall.status === 'aborted'">
                       <div class="rtv-cred-err">{{ t('devbox.install_failed', { reason: dbxInstall.failure_reason || dbxInstall.status }) }}</div>
                       
+
                       <details v-if="dbxInstall.log_excerpt" style="margin-top: 8px">
                         <summary class="rtv-cred-desc" style="cursor: pointer">{{ t('devbox.install_details') }}</summary>
                         <pre class="rtv-cred-log" style="margin-top: 6px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 11px; line-height: 1.5; padding: 8px; border-radius: 6px; background: var(--bg2, rgba(127,127,127,.08)); color: var(--t)">{{ dbxInstall.log_excerpt }}</pre>
@@ -1729,11 +1755,13 @@
                     <div class="rtv-cred-desc">{{ t('devbox.form_desc') }}</div>
                     <div class="rtv-cred-btns" style="margin-top: 12px">
                       
+
                       <button class="bt bt-p" :disabled="dbxBusy" @click="doDevboxAutoCreate()">{{ dbxPoolOk ? t('devbox.auto_install_btn') : t('devbox.create') }}</button>
                       <button class="bt bt-o" @click="dbxExpanded = false">{{ t('action.cancel') }}</button>
                     </div>
                     <div v-if="dbxPoolOk === false" class="rtv-cred-desc" style="margin-top: 6px">{{ t('devbox.manual_install_hint') }}</div>
                     
+
                     <div v-if="dbxError" class="rtv-cred-err">
                       <template v-if="dbxError.url && dbxError.text.includes(DBX_CONSOLE_LABEL)">
                         {{ dbxError.text.split(DBX_CONSOLE_LABEL)[0] }}<a
@@ -1805,8 +1833,8 @@ import {
   mergeInstalledRows as mergeRtPluginRows,
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
-import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
+import { pluginsEnabled, isFeatureEnabled, uiConfig } from '@/lib/features'
+import { loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
@@ -1814,20 +1842,19 @@ import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
 const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
+
 const showPlugins = pluginsEnabled()
 
-const RUNTIME_COLOR = {
-  online: 'var(--rtv-ok)',
-  recently_lost: 'var(--rtv-warn)',
-  offline: 'var(--t3)',
-  about_to_gc: 'var(--bar-bad)',
-}
+
+
+
 const HEALTH_NAMES = {
   online: 'online',
   recently_lost: 'recently_lost',
   offline: 'offline',
   about_to_gc: 'about_to_gc',
 }
+
 const HEALTH_BADGE = {
   online: { color: 'var(--rtv-ok)', bg: 'var(--rtv-ok)' },
   recently_lost: { color: 'var(--rtv-warn)', bg: 'var(--rtv-warn)' },
@@ -1835,12 +1862,11 @@ const HEALTH_BADGE = {
   about_to_gc: { color: 'var(--rtv-bad)', bg: 'var(--rtv-bad)' },
 }
 const SCOPE_BADGE_CFG = {
-  global: { label: '全局', color: 'var(--rtv-sc-global)', bg: 'var(--rtv-sc-global)' },
-  repo: { label: '仓库', color: 'var(--rtv-sc-repo)', bg: 'var(--rtv-sc-repo)' },
-  user: { label: '个人', color: 'var(--rtv-sc-user)', bg: 'var(--rtv-sc-user)' },
-  local: { label: '本机', color: 'var(--rtv-sc-local)', bg: 'var(--rtv-sc-local)' },
+  global: { color: 'var(--rtv-sc-global)', bg: 'var(--rtv-sc-global)' },
+  repo: { color: 'var(--rtv-sc-repo)', bg: 'var(--rtv-sc-repo)' },
+  user: { color: 'var(--rtv-sc-user)', bg: 'var(--rtv-sc-user)' },
+  local: { color: 'var(--rtv-sc-local)', bg: 'var(--rtv-sc-local)' },
 }
-const SCOPE_LABELS = { global: '全局', user: '个人', repo: '仓库', local: '本机' }
 const ENGINE_DOT = {
   opencode: 'var(--rtv-en-opencode)',
   hermes: 'var(--rtv-en-hermes)',
@@ -1857,6 +1883,7 @@ const SCENE_TAG_COLORS = {
   'api-skill-dev': 'var(--rtv-scn-api-skill-dev)',
   'blog-publish': 'var(--rtv-scn-blog-publish)',
 }
+
 const RT_TAG_COLORS = {
   all: 'var(--rtv-tg-all)',
   vod: 'var(--rtv-tg-vod)',
@@ -1867,6 +1894,9 @@ const RT_TAG_COLORS = {
   chat: 'var(--rtv-tg-chat)',
 }
 const RT_TAG_OPTIONS = ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
+
+
+
 const SCENE_FILTER_EXEMPT_TAGS = ['all', 'chat']
 const HEALTH_ORDER = { online: 0, recently_lost: 1, offline: 2, about_to_gc: 3 }
 const DEV_STATUS_COLORS = {
@@ -1886,7 +1916,12 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
-const PAGE_SIZE = 20
+
+
+
+const _UI = uiConfig()
+const PAGE_SIZE_OPTIONS = _UI.pageSizes
+
 
 const tab = ref('engines')
 const loaded = ref(false)
@@ -1895,25 +1930,30 @@ const runtimes = ref([])
 const devices = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
+
 const rtHealthStats = ref(null)
 const devHealthStats = ref(null)
+
 const rtFacets = ref(null)
 const devFacets = ref(null)
 const page = ref(1)
 const devPage = ref(1)
-const enginePageSize = ref(PAGE_SIZE)
+const enginePageSize = ref(_UI.pageSizeDefault)
+const devPageSize = ref(_UI.pageSizeDefault)
 const search = ref('')
 const searchDraft = ref('')
 const filterType = ref('')
 const filterScope = ref('')
 const filterScene = ref([])
 const filterTag = ref([])
+
 const rtRange = ref('all')
 const RT_RANGE_OPTIONS = [
   { key: 'all', labelKey: 'rt_range_all' },
   { key: 'repo', labelKey: 'rt_range_repo' },
   { key: 'user', labelKey: 'rt_range_user' },
 ]
+
 const hasActiveFilters = computed(function () {
   return !!(
     filterScope.value ||
@@ -1924,6 +1964,8 @@ const hasActiveFilters = computed(function () {
     (rtRange.value && rtRange.value !== 'all')
   )
 })
+
+
 function healthHintKey(rt) {
   if (!rt) return ''
   const h = rt.health || rt.status || 'offline'
@@ -1960,6 +2002,7 @@ function abnormalBorderColor(rt) {
     return 'var(--bar-bad)'
   return ''
 }
+
 function workerVersionStale(rt) {
   return !!(rt && rt.worker_version_stale)
 }
@@ -1967,8 +2010,11 @@ const sceneDropdown = ref(false)
 const tagDropdown = ref(false)
 const devAvailScopes = ref([])
 const devAvailTypes = ref([])
+
 const sceneTagsCache = ref(null)
+
 const engineIndex = reactive({})
+
 const engineDetail = ref(null)
 const edSceneTags = ref([])
 const edAgentTags = ref([])
@@ -1977,10 +2023,13 @@ const edSkillQuery = ref('')
 const skillScanning = ref(false)
 const skillDetail = ref(null)
 let skillScanDirty = false
+
 const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeysText: '' })
+
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
 const devExpanded = ref(false)
+
 const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
 const {
   dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
@@ -1998,6 +2047,7 @@ const {
 })
 const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
 const credResult = ref(null)
+
 const devspaces = ref([])
 const devspaceLoading = ref(false)
 const devspaceError = ref(null)
@@ -2010,6 +2060,8 @@ const app = () => G.app
 function t(key, vars) {
   return G.I18N.t('runtimes.' + key, vars)
 }
+
+
 const WARN_I18N = {
   sandbox_provider_registration_failed: 'credential.warn_sandbox_provider_registration_failed',
 }
@@ -2017,6 +2069,8 @@ function warnText(code) {
   const key = WARN_I18N[code]
   return key ? t(key) : t('credential.warn_unknown', { code: String(code) })
 }
+
+
 function engineUidStaleTitle(rt) {
   const reps = rt && rt.engine_uid_stale_reports ? rt.engine_uid_stale_reports : []
   const uids = reps
@@ -2059,6 +2113,8 @@ function repoQs() {
   const repo = currentRepo()
   return repo && repo.fullName ? '?repo=' + encodeURIComponent(repo.fullName) : ''
 }
+
+
 function repoKeyValue() {
   const repo = currentRepo()
   return repo ? repo.repoKey || repo.fullName || '' : ''
@@ -2082,7 +2138,7 @@ function scopeKey(rt) {
   return rt.is_local || rt.credential_id === 0 ? 'local' : rt.scope || 'global'
 }
 function scopeBadgeLabel(rt) {
-  return SCOPE_BADGE_CFG[scopeKey(rt)].label
+  return t('scope.' + scopeKey(rt))
 }
 function rtTagLabel(tg) {
   return tg === 'all'
@@ -2097,7 +2153,7 @@ function sceneDisplayName(name) {
 function relTime(iso) {
   if (!iso) return t('time.not_online')
   try {
-    const diff = (Date.now() - new Date(iso).getTime()) / 1000
+    const diff = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000)
     if (diff < 60) return t('time.seconds_ago', { n: Math.round(diff) })
     if (diff < 3600) return t('time.minutes_ago', { n: Math.round(diff / 60) })
     return t('time.hours_ago', { n: Math.round(diff / 3600) })
@@ -2105,14 +2161,19 @@ function relTime(iso) {
     return iso
   }
 }
+
+
 function workerDisplayName(wk) {
   const n = String((wk && wk.name) || '').trim()
   return n || tc('unnamed_worker')
 }
+
+
 function engineDisplayName(rt) {
   if (!rt) return ''
   return rt.display_name || rt.engine_name || rt.name || rt.instance_name || ''
 }
+
 function engineModelDisplay(rt) {
   const configured = (rt && rt.model_name) || ''
   if (configured) return configured
@@ -2147,68 +2208,62 @@ function copyText(txt) {
     app().showToast(t('credential.toast_copied'))
   }
 }
-function watermark(pageType) {
-  return engineWatermark(pageType)
-}
 function healthScoreHtml(rt) {
   const s = rt.health_score
   if (s === null || s === undefined) return '—'
   const c = s === 0 ? 'var(--r)' : s < 50 ? 'var(--y)' : 'var(--g)'
-  const hb = rt.health_heartbeat_alive === false ? ' · 失联' : ''
+  const hb = rt.health_heartbeat_alive === false ? esc(t('health_lost')) : ''
   const cf =
     rt.health_consecutive_failures > 0
-      ? ` <span class="ts t3" style="font-size:10px">连续失败${rt.health_consecutive_failures}</span>`
+      ? ` <span class="ts t3" style="font-size:11px">${esc(t('health_failures', { n: rt.health_consecutive_failures }))}</span>`
       : ''
   return (
     `<span style="color:${c};font-weight:600">${s}</span>${cf}` +
-    (hb ? `<span class="ts t3" style="font-size:10px">${hb}</span>` : '')
+    (hb ? `<span class="ts t3" style="font-size:11px">${hb}</span>` : '')
   )
 }
 function engineTagSummary(tags) {
+  
+  
   const shown = (tags || []).filter(function (x) {
     return String(x || '').indexOf(':') < 0
   })
   if (!shown.length)
-    return `<span style="color:var(--t3);font-size:10px">${t('empty.unassigned')}</span>`
+    return `<span style="color:var(--wb-subtle,var(--t3));font-size:11px">${t('empty.unassigned')}</span>`
   return shown
     .map((x) => {
       const color = RT_TAG_COLORS[x] || 'var(--rtv-tg-all)'
-      return `<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:600;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
     })
     .join('')
 }
 function sceneTagSummary(tags) {
   if (!tags || !tags.length)
-    return `<span style="color:var(--t3);font-size:10px">${t('empty.unassigned')}</span>`
+    return `<span style="color:var(--wb-subtle,var(--t3));font-size:11px">${t('empty.unassigned')}</span>`
   return tags
     .map((x) => {
       const dn = sceneDisplayName(x)
       const color = SCENE_TAG_COLORS[x] || 'var(--rtv-scn-default)'
-      return `<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:600;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
     })
     .join('')
 }
 function gotoProviderDetail(providerId) {
+  
   if (G.app && G.app.nav) G.app.nav('sandbox', 'provider/' + providerId)
 }
 function platformDisabled(x) {
+  
   return !!((x.cred_type === 'sandbox' || x.is_sandbox) && x.platform_enabled === false)
 }
-const ABNORMAL_RING = 'var(--sh), var(--ring)'
-function cardLeftBorder(h, rt) {
-  if (rt && isAbnormalEngine(rt)) {
+function cardAlertStyle(rt) {
+  if (!rt) return undefined
+  if (isAbnormalEngine(rt)) {
     const red = abnormalBorderColor(rt)
-    if (red) return { borderLeft: '3px solid ' + red, boxShadow: ABNORMAL_RING }
+    if (red) return { borderColor: red }
   }
-  if (rt && platformDisabled(rt)) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
-  if (rt && rt.roles_disabled) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
-  return { borderLeft: '3px solid ' + (RUNTIME_COLOR[h] || 'var(--t3)') }
-}
-function workerCardBorder(d) {
-  const h = (d && d.health) || 'offline'
-  if (h === 'online') return { borderLeft: '1px solid var(--b)' }
-  const s = cardLeftBorder(h, d)
-  return { borderLeft: s.borderLeft }
+  if (platformDisabled(rt) || rt.roles_disabled) return { borderColor: 'var(--bar-bad)' }
+  return undefined
 }
 function isOwner(d) {
   return !!(d.owner && grapeUsername && d.owner === grapeUsername)
@@ -2216,6 +2271,10 @@ function isOwner(d) {
 function canManage(d) {
   return !!(d.credential_id && isOwner(d))
 }
+
+
+
+
 
 const isEmpty = computed(
   () =>
@@ -2225,9 +2284,16 @@ const isEmpty = computed(
     !devices.value.length &&
     !hasActiveFilters.value
 )
+function pagedQuery(currentPage, pageSize) {
+  return pageSize
+    ? '?page=' + currentPage + '&page_size=' + pageSize
+    : '?page_size=0'
+}
 function loadRuntimesData() {
-  let qs = '?page=' + page.value + '&page_size=' + enginePageSize.value
+  let qs = pagedQuery(page.value, enginePageSize.value)
+  
   if (search.value) qs += '&q=' + encodeURIComponent(search.value)
+  
   if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
   if (filterScene.value.length) qs += '&scene=' + encodeURIComponent(filterScene.value.join(','))
   if (filterTag.value.length) qs += '&tag=' + encodeURIComponent(filterTag.value.join(','))
@@ -2256,6 +2322,8 @@ function loadRuntimesData() {
       loaded.value = true
     })
 }
+
+
 function readdEngine(rt) {
   G.app.showConfirm(t('label.readd_confirm'), function () {
     G.API.post('/settings/agent-runtimes/' + rt.id + '/readd' + repoQs(), {})
@@ -2275,7 +2343,7 @@ function readdEngine(rt) {
 }
 
 function loadRuntimeDevices() {
-  let qs = '?page=' + devPage.value + '&page_size=' + PAGE_SIZE
+  let qs = pagedQuery(devPage.value, devPageSize.value)
   if (filterScope.value) qs += '&scope=' + encodeURIComponent(filterScope.value)
   if (rtRange.value && rtRange.value !== 'all') qs += '&range=' + encodeURIComponent(rtRange.value)
   if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
@@ -2303,6 +2371,7 @@ function loadRuntimeDevices() {
       loaded.value = true
     })
 }
+
 function rebuildEngineIndex() {
   runtimes.value.forEach(function (rt) {
     if (rt && rt.id !== undefined) engineIndex[rt.id] = rt
@@ -2338,6 +2407,7 @@ function ensureSceneTags(cb) {
       if (cb) cb(sceneTagsCache.value)
     })
 }
+
 
 function switchTab(t) {
   if (tab.value === t) return
@@ -2402,17 +2472,18 @@ function goPage(which, p) {
 }
 function totalPages(which) {
   const total = which === 'engines' ? rtTotal.value : devTotal.value
-  const size = which === 'engines' ? enginePageSize.value : PAGE_SIZE
+  const size = which === 'engines' ? enginePageSize.value : devPageSize.value
+  if (!size) return 1
   return Math.ceil(total / size)
 }
-const enginePageButtons = computed(function () {
-  const pages = Math.max(1, totalPages('engines'))
+function pagerButtons(which) {
+  const pages = Math.max(1, totalPages(which))
+  const cur = which === 'engines' ? page.value : devPage.value
   if (pages <= 7) {
     const all = []
     for (let i = 1; i <= pages; i++) all.push(i)
     return all
   }
-  const cur = page.value
   const set = new Set([1, pages, cur - 1, cur, cur + 1].filter(function (n) {
     return n >= 1 && n <= pages
   }))
@@ -2428,14 +2499,29 @@ const enginePageButtons = computed(function () {
       prev = n
     })
   return out
+}
+
+const enginePageButtons = computed(function () {
+  return pagerButtons('engines')
+})
+const workerPageButtons = computed(function () {
+  return pagerButtons('workers')
 })
 function setEnginePageSize(v) {
-  const n = parseInt(v, 10) || PAGE_SIZE
-  if (n === enginePageSize.value) return
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === enginePageSize.value) return
   enginePageSize.value = n
   page.value = 1
   loadRuntimesData()
 }
+function setWorkerPageSize(v) {
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === devPageSize.value) return
+  devPageSize.value = n
+  devPage.value = 1
+  loadRuntimeDevices()
+}
+
 function engineGoto(raw, el) {
   const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
   if (!isNaN(n)) {
@@ -2445,28 +2531,21 @@ function engineGoto(raw, el) {
   }
   if (el) el.value = String(page.value)
 }
-function pageNums(which) {
-  const cur = which === 'engines' ? page.value : devPage.value
-  const tp = totalPages(which)
-  if (tp <= 1) return []
-  let s = Math.max(1, cur - 3)
-  let e = Math.min(tp, s + 6)
-  if (e - s < 6) s = Math.max(1, e - 6)
-  const out = []
-  if (s > 1) {
-    out.push(1)
-    if (s > 2) out.push('…')
+function workerGoto(raw, el) {
+  const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
+  if (!isNaN(n)) {
+    const tp = Math.max(1, totalPages('workers'))
+    const target = Math.min(Math.max(1, n), tp)
+    if (target !== devPage.value) goPage('workers', target)
   }
-  for (let i = s; i <= e; i++) out.push(i)
-  if (e < tp) {
-    if (e < tp - 1) out.push('…')
-    out.push(tp)
-  }
-  return out
+  if (el) el.value = String(devPage.value)
 }
+
 const availTypes = computed(() => {
   if (tab.value === 'engines') {
+    
     if (rtFacets.value && Array.isArray(rtFacets.value.types)) return rtFacets.value.types
+    
     const types = []
     runtimes.value.forEach((e) => {
       const tn = e.page_type || ''
@@ -2490,10 +2569,16 @@ const availScopes = computed(() =>
   tab.value === 'engines' ? engAvailScopes.value : devAvailScopes.value || []
 )
 const availScenes = computed(() => {
+  
   if (rtFacets.value && Array.isArray(rtFacets.value.scenes)) return rtFacets.value.scenes
   return [...new Set(runtimes.value.flatMap((rt) => rt.scene_tags || []))].filter(Boolean)
 })
+
+
+
 const availTags = RT_TAG_OPTIONS
+
+
 function filterEngines(list) {
   return list.slice()
 }
@@ -2513,9 +2598,13 @@ const sortedDevices = computed(() => {
 const summaryList = computed(() =>
   tab.value === 'engines' ? filteredEngines.value : sortedDevices.value
 )
+
+
 const summaryStats = computed(() =>
   tab.value === 'engines' ? rtHealthStats.value : devHealthStats.value
 )
+
+
 const summaryTotal = computed(() => {
   const stats = summaryStats.value
   if (stats && typeof stats.total === 'number') return stats.total
@@ -2546,6 +2635,7 @@ function sortByHealth(list) {
     return ha - hb
   })
 }
+
 function sortListName(x) {
   if (x && Array.isArray(x.runtimes)) return workerDisplayName(x) || ''
   return engineDisplayName(x) || x.instance_name || x.name || ''
@@ -2558,6 +2648,7 @@ function sortByName(list) {
   })
 }
 
+
 function refreshRuntimes() {
   stopDevspaceAuto()
   loaded.value = false
@@ -2569,7 +2660,9 @@ function refreshRuntimes() {
       if (tab.value === 'workers') {
         loadRuntimeDevices()
         API()
-          .get('/settings/agent-runtimes?page=1&page_size=' + PAGE_SIZE)
+          .get('/settings/agent-runtimes?' + (enginePageSize.value
+            ? 'page=1&page_size=' + enginePageSize.value
+            : 'page_size=0'))
           .then(function (d) {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
@@ -2585,6 +2678,7 @@ function refreshRuntimes() {
     .catch((e) => app().showToast(t('toast.refresh_failed', { msg: e.message })))
 }
 
+
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
   if (!rt) rt = engineIndex[runtimeId]
@@ -2593,6 +2687,7 @@ function openEngineDetail(runtimeId) {
     if (rt._partial) upgradeEngineDetail(runtimeId)
     return
   }
+  
   engineDetail.value = { loading: true }
   API()
     .get('/settings/agent-runtimes/' + runtimeId + repoQs())
@@ -2622,12 +2717,23 @@ function upgradeEngineDetail(runtimeId) {
 function renderEngineDetail(rt) {
   engineDetail.value = rt
   edSceneTags.value = (rt.scene_tags || []).slice()
+  
   edAgentTags.value = initialRoles(rt.agent_tags || [])
   edMaxConcurrent.value = rt.max_concurrent || 20
   edSkillQuery.value = ''
   ensureSceneTags()
+  
   loadRtPlugins(rt)
 }
+
+
+
+
+
+
+
+
+
 
 const rtvPluginInstalled = ref([])
 const rtvPluginDesired = ref([])
@@ -2652,6 +2758,7 @@ const rtvPluginPickerFiltered = computed(function () {
       .includes(q)
   })
 })
+
 const rtvPluginMissing = computed(function () {
   return computeRtPluginMissing(
     rtvPluginDesired.value,
@@ -2676,6 +2783,8 @@ function isPluginQueued(name) {
     return r.plugin_name === name && r.status === 'queued'
   })
 }
+
+
 function isSeedRtDesired(name) {
   return (rtvPluginDesiredSeed.value || []).indexOf(name) >= 0
 }
@@ -2715,6 +2824,9 @@ function loadRtPlugins(rt) {
       loadErr = rk ? 'load_failed' : 'repo_required'
       return []
     })
+  
+  
+  
   const hasDesiredSources =
     Array.isArray(rt.desired_plugins) &&
     Array.isArray(rt.desired_plugins_seed) &&
@@ -2754,6 +2866,7 @@ function loadRtPlugins(rt) {
       return []
     })
   Promise.all([installedP, desiredP, registryP, queueP]).then(function (r) {
+    
     rtvPluginLoading.value = false
     if (!engineDetail.value || engineDetail.value.id !== rid) return
     rtvPluginError.value = loadErr
@@ -2768,6 +2881,7 @@ function loadRtPlugins(rt) {
     refreshRtPluginHealth()
   })
 }
+
 
 function saveRtDesiredPlugins(names) {
   const rt = engineDetail.value
@@ -2832,6 +2946,8 @@ function confirmRtPluginPicker() {
 }
 function toggleRtPlugin(p, ev) {
   const next = ev && ev.target && ev.target.checked ? 'installed' : 'disabled'
+  
+  
   if (p.global && !window.confirm(t('label.plugin_global_confirm', { name: p.name }))) {
     if (ev && ev.target) ev.target.checked = p.status !== 'disabled'
     return
@@ -2886,7 +3002,9 @@ function closeEngineDetail() {
 function copyEngineName(rt) {
   copyText(engineDisplayName(rt))
 }
+
 function sceneAvailableRoles(sceneTags) {
+  
   if (!sceneTagsCache.value || !sceneTags || sceneTags.length === 0)
     return ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
   const roles = []
@@ -2920,6 +3038,8 @@ const edTagOptions = computed(() => {
     ? RT_TAG_OPTIONS.filter((x) => SCENE_FILTER_EXEMPT_TAGS.indexOf(x) >= 0 || allowed.indexOf(x) >= 0)
     : RT_TAG_OPTIONS
 })
+
+
 function canEditTags(rt) {
   return !!(rt && rt.can_edit_tags === true)
 }
@@ -2933,7 +3053,11 @@ function edTagDisabled(tg) {
   )
 }
 function onEdSceneTagChange() {
+  
 }
+
+
+
 const edVisibleRoles = computed(() => visibleRoles(edTagOptions.value))
 function edTagChecked(tg) {
   return isChecked(edAgentTags.value, tg, edVisibleRoles.value)
@@ -2963,14 +3087,19 @@ function saveSceneTags(rt) {
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function saveEngineTags(rt) {
+  
   if (!canEditTags(rt)) {
     app().showToast(t('toast.tags_no_permission'))
     return
   }
+  
+  
   const _payload = toPayload(edAgentTags.value, edVisibleRoles.value)
+  
   const _dropped = droppedByScene(edAgentTags.value, edVisibleRoles.value)
   const _droppedLabels = _dropped.map((r) => rtTagLabel(r) || r).join('、')
   if (!_payload.length) {
+    
     app().showToast(_dropped.length
       ? t('toast.tags_scene_none', { roles: _droppedLabels })
       : t('toast.tags_need_one'))
@@ -2980,6 +3109,8 @@ function saveEngineTags(rt) {
   API()
     .put('/runtime/runtimes/' + rt.id + '/tags', { tags: _payload })
     .then(function (d) {
+      
+      
       function syncRow(r) {
         if (!r) return
         r.agent_tags = d.tags
@@ -2994,6 +3125,8 @@ function saveEngineTags(rt) {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
+
+
 function isBroadcastEnabled(rt) {
   if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
   return Number(rt.broadcast_enabled) !== 0
@@ -3034,6 +3167,7 @@ function toggleBroadcast(rt, ev) {
       app().showToast(t('toast.broadcast_saved'))
     })
     .catch(function (e) {
+      
       if (ev && ev.target) ev.target.checked = isBroadcastEnabled(rt)
       app().showToast(t('toast.save_failed', { msg: e.message }))
     })
@@ -3097,6 +3231,7 @@ function editRuntimeAlias(rt) {
     },
   })
 }
+
 const edSkillFiltered = computed(() => {
   const skills = (engineDetail.value && engineDetail.value.local_skills) || []
   const q = edSkillQuery.value.trim().toLowerCase()
@@ -3144,6 +3279,8 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
       app().showToast(t('toast.refresh_failed', { msg: e.message }))
     })
 }
+
+
 
 function parseRepoKeys(text) {
   const out = []
@@ -3196,6 +3333,7 @@ function confirmScopeSwitch() {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
+
 function renameCredential(cid) {
   app().showPrompt({
     title: t('credential.rename_prompt'),
@@ -3211,10 +3349,12 @@ function renameCredential(cid) {
     },
   })
 }
+
 function workerMaxLabel(d) {
   const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
   return n > 0 ? String(n) : '∞'
 }
+
 function setWorkerMaxConcurrent(d) {
   const cur = d && d.max_concurrent != null ? d.max_concurrent : 0
   app().showPrompt({
@@ -3247,16 +3387,26 @@ function revokeCredential(cid) {
     { danger: true }
   )
 }
+
+
+
+
+
+
 function doRevokeCredential(cid, force) {
   const url = '/settings/runtime-credentials/' + cid + '/revoke' + (force ? '?confirm=true' : '')
   API()
     .post(url)
     .then((d) => {
       app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+
+      
       if (dbxExisting.value && Number(dbxExisting.value.id) === Number(cid)) {
         dbxExisting.value = null
         loadDevboxStatus()
       }
+      
+      
       const cleanup = d && d.relay_key_cleanup
       if (cleanup && cleanup.status === 'failed') {
         app().showConfirm(
@@ -3264,7 +3414,7 @@ function doRevokeCredential(cid, force) {
           t('devbox.cleanup_modal_body', { name: cleanup.key_name || '' }) +
           '<br><a href="' + (cleanup.cleanup_url || '') + '" target="_blank" rel="noopener">' +
           t('devbox.cleanup_modal_link') + '</a>',
-          function () {},
+          function () {},   
           { danger: true }
         )
       }
@@ -3297,6 +3447,7 @@ function escapeHtml(s) {
     .replace(/>/g, '&gt;')
 }
 
+
 function toggleCredSection() {
   credExpanded.value = !credExpanded.value
   devExpanded.value = false
@@ -3307,14 +3458,23 @@ function toggleDevSection() {
   credExpanded.value = false
   sbExpanded.value = false
 }
+
 const sbExpanded = ref(false)
 const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
 const sbPlatforms = ref([])
 const sbPlatformsLoaded = ref(false)
 const sbCredResult = ref(null)
+
+
+
+
+
 const sbVisiblePlatforms = computed(function () {
   return (sbPlatforms.value || []).filter(function (p) { return p.platform !== 'devbox' })
 })
+
+
+
 const sbSchemaGroups = computed(function () {
   const p = (sbPlatforms.value || []).find(function (x) { return x.platform === sbCredForm.platform })
   return (p && p.ui_schema && p.ui_schema.groups) || []
@@ -3326,6 +3486,7 @@ function toggleSbSection() {
   if (sbExpanded.value && !sbPlatformsLoaded.value) loadSbPlatforms()
 }
 function loadSbPlatforms() {
+  
   API()
     .get('/settings/sandbox-platforms')
     .then(function (d) {
@@ -3339,6 +3500,7 @@ function loadSbPlatforms() {
 watch(
   () => sbCredForm.scope,
   function (v) {
+    
     if (v === 'repo' && !sbCredForm.repoKey.trim()) {
       sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
     }
@@ -3347,6 +3509,11 @@ watch(
 watch(
   () => sbCredForm.platform,
   function () {
+    
+    
+    
+    
+    
     const extra = {}
     for (const grp of sbSchemaGroups.value) {
       for (const f of grp.fields || []) {
@@ -3374,6 +3541,7 @@ function doCreateSandboxCredential() {
     app().showToast(t('credential.sandbox_toast_endpoint_required'))
     return
   }
+  
   const extra = {}
   for (const grp of sbSchemaGroups.value) {
     for (const f of grp.fields || []) {
@@ -3396,6 +3564,9 @@ function doCreateSandboxCredential() {
     return
   }
   sbCredResult.value = { loading: true }
+  
+  
+  
   API()
     .post('/settings/runtime-credentials', {
       name: name,
@@ -3408,6 +3579,7 @@ function doCreateSandboxCredential() {
       platform_extra_config: extra,
     })
     .then(function (d) {
+      
       const warns = (d && d.warnings) || []
       const token = d.token || ''
       let serverUrl = G.window.location.origin
@@ -3423,6 +3595,8 @@ function doCreateSandboxCredential() {
         const oneCmd =
           'curl -fsSL ' + serverUrl + '/api/runtime/install | bash -s -- --token ' + token + ' --server ' + serverUrl
         sbCredResult.value = { name: name, scope: scope, platform: platform, token: token, oneCmd: oneCmd }
+        
+        
         app().showToast(t('credential.toast_generated'))
         if (warns.length) app().showToast(warnText(warns[0]))
       }
@@ -3445,6 +3619,7 @@ function doCreateSandboxCredential() {
         .then(renderSb)
     })
     .catch(function (e) {
+      
       sbCredResult.value = null
       app().showToast(t('credential.toast_gen_failed', { msg: e.message }))
     })
@@ -3530,6 +3705,7 @@ function doCreateCredential() {
       app().showToast(t('credential.toast_gen_failed', { msg: e.message }))
     })
 }
+
 
 function refreshDevspaceList() {
   devspaceLoading.value = true
@@ -3628,6 +3804,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
   const repo = currentRepo()
   const repoKey = repo ? repo.fullName : ''
   const credName = envName.slice(0, 20)
+  
   let grapeServer = G.window.location.origin
   try {
     const cached = JSON.parse(G.localStorage.getItem('grape_server_base') || 'null')
@@ -3635,6 +3812,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
       grapeServer = cached.url
     }
   } catch (e) {
+     
   }
   const startCreate = function (server) {
     doCreateEnvWithCred(envName, credName, repoKey, server, baseName, attempt)
@@ -3648,6 +3826,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
         try {
           G.localStorage.setItem('grape_server_base', JSON.stringify({ url: base, ts: Date.now() }))
         } catch (e) {
+           
         }
       }
       startCreate(grapeServer)
@@ -3657,6 +3836,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
     })
 }
 function doCreateEnvWithCred(envName, credName, repoKey, grapeServer, baseName, attempt) {
+  
   API()
     .post('/settings/runtime-credentials', { name: credName, scope: 'user' })
     .then(function (d) {
@@ -3766,6 +3946,7 @@ function devActionDo(action, devstageId) {
   }
 }
 
+
 watch(devExpanded, function (v) {
   if (v) {
     refreshDevspaceList()
@@ -3775,17 +3956,20 @@ watch(devExpanded, function (v) {
   }
 })
 
+
 function onDocClick(e) {
   if (sceneDropdown.value && !e.target.closest('.rtv-ddwrap')) sceneDropdown.value = false
   if (tagDropdown.value && !e.target.closest('.rtv-ddwrap')) tagDropdown.value = false
 }
 
+
+
 function onPluginConfigSaved() {
   if (engineDetail.value) loadRtPlugins(engineDetail.value)
 }
 onMounted(function () {
-  loadEngineMeta()
-  G.window._currentView = 'runtimes'
+  loadEngineMeta() 
+  G.window._currentView = 'runtimes' 
   document.addEventListener('click', onDocClick)
   G.window.addEventListener('grape:plugin-config-saved', onPluginConfigSaved)
   try {
@@ -3793,19 +3977,22 @@ onMounted(function () {
   } catch (e) {
     grapeUsername = ''
   }
+  
   loadRuntimesData()
+  
   ensureSceneTags()
 })
 onBeforeUnmount(function () {
   document.removeEventListener('click', onDocClick)
   G.window.removeEventListener('grape:plugin-config-saved', onPluginConfigSaved)
   stopDevspaceAuto()
-  stopDbxInstallPoll()
+  stopDbxInstallPoll()  
 })
 </script>
 
 <style scoped>
 .rtv {
+   
   --bg: #f5f6f8;
   --c: #fff;
   --b: #e3e6ee;
@@ -3823,6 +4010,9 @@ onBeforeUnmount(function () {
   --sh: 0 1px 3px rgba(0, 0, 0, 0.04);
   --on-accent: #fff;
   --chip-bg: #f5f6f8;
+  
+
+
   --rtv-ok: #059669;
   --rtv-warn: #d97706;
   --rtv-warn-soft-bg: #fef3c7;
@@ -3850,11 +4040,16 @@ onBeforeUnmount(function () {
   --rtv-tg-coding: #2563eb;
   --rtv-tg-qa: #7c3aed;
   --rtv-tg-sre: #ca8a04;
+   
   --ring: 0 0 0 1px var(--r);
   --bar-bad: var(--r);
   --rtv-tg-chat: #0c92d4;
   min-height: 100%;
 }
+
+
+
+
 :root[data-theme-mode='dark'] .rtv {
   --bg: #232326;
   --c: #303033;
@@ -3897,10 +4092,13 @@ onBeforeUnmount(function () {
   --rtv-tg-coding: #60a5fa;
   --rtv-tg-qa: #a78bfa;
   --rtv-tg-sre: #facc15;
+   
   --ring: 0 0 0 1px color-mix(in srgb, var(--r) 40%, transparent);
   --bar-bad: color-mix(in srgb, var(--r) 55%, var(--c));
   --rtv-tg-chat: #38bdf8;
 }
+
+
 
 
 @media (prefers-color-scheme: dark) {
@@ -3991,6 +4189,7 @@ onBeforeUnmount(function () {
 .rtv-sunset-banner-text {
   opacity: 0.9;
 }
+ 
 .rtv { container-type: inline-size; }
 .rtv-toolbar {
   display: grid;
@@ -4083,6 +4282,7 @@ onBeforeUnmount(function () {
   transform: translateY(-1px);
   box-shadow: 0 4px 20px rgba(59, 130, 246, 0.45);
 }
+ 
 .rtv-empty {
   display: flex;
   flex-direction: column;
@@ -4103,6 +4303,7 @@ onBeforeUnmount(function () {
   font-size: 13px;
   color: var(--t3);
 }
+ 
 .rtv-hhelp {
   display: inline-flex;
   align-items: center;
@@ -4111,10 +4312,9 @@ onBeforeUnmount(function () {
   height: 15px;
   border-radius: 50%;
   background: var(--chip-bg);
-  color: var(--t2);
+  color: var(--wb-subtle, var(--t2));
   font-size: 10px;
-  font-weight: 700;
-  margin-left: 4px;
+  font-weight: 600;
   cursor: help;
   flex-shrink: 0;
 }
@@ -4128,10 +4328,12 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
+  font-weight: 500;
+  line-height: 1.5;
   white-space: nowrap;
 }
+
+
 .rtv-readd {
   display: inline-flex;
   align-items: center;
@@ -4143,8 +4345,8 @@ onBeforeUnmount(function () {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 32%, transparent);
   color: var(--a);
   font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
+  font-weight: 500;
+  line-height: 1.5;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -4152,58 +4354,69 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 52%, transparent);
 }
+ 
 .rtv-pdisabled {
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.5;
   padding: 2px 8px;
   border-radius: 999px;
   --tag: var(--rtv-bad);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
-  font-weight: 700;
+  font-weight: 500;
 }
+ 
 .rtv-rdisabled {
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.5;
   padding: 2px 8px;
   border-radius: 999px;
   --tag: var(--rtv-bad);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
-  font-weight: 700;
+  font-weight: 500;
 }
+ 
 .rtv-wcard-plat {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--t2);
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
 }
+
+
 .rtv-plat-name {
-  color: var(--t2);
+  color: var(--wb-muted, var(--t2));
   font-weight: 500;
 }
 .rtv-plat-btn {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
-  border-radius: 4px;
+  border-radius: 999px;
 }
 .rtv-plat-unbound {
-  color: var(--t3);
+  color: var(--wb-subtle, var(--t3));
 }
 
 .rtv-vstale {
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
   --tag: var(--rtv-warn);
   color: var(--tag);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
-  padding: 1px 8px;
+  padding: 2px 8px;
   border-radius: 999px;
-  margin-left: 4px;
   cursor: help;
 }
+ 
 .rtv-dbx-validation {
   display: flex;
   align-items: center;
@@ -4279,6 +4492,7 @@ onBeforeUnmount(function () {
   font-weight: 500;
   margin-right: 2px;
 }
+ 
 .rtv-fgrp {
   font-size: 11px;
   color: var(--t2);
@@ -4370,6 +4584,7 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--tag, var(--t3)) 14%, transparent);
 }
 
+ 
 .rtv-summary {
   display: flex;
   align-items: center;
@@ -4393,39 +4608,35 @@ onBeforeUnmount(function () {
   border-radius: 50%;
   display: inline-block;
 }
+ 
 .rtv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  grid-auto-rows: 1fr;
   gap: 12px;
 }
 .rtv-ecard {
   background: var(--c);
-  border: 1px solid var(--b);
-  border-left: 3px solid var(--t3);
-  border-radius: 0 var(--r2) var(--r2) 0;
-  padding: 14px 16px;
-  box-shadow: var(--sh);
+  border: 1px solid var(--wb-card-line, var(--b));
+  border-radius: var(--wb-card-radius, var(--r2));
+  padding: 16px 18px;
+  box-shadow: none;
   cursor: pointer;
   position: relative;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  transition: border-color 0.18s ease;
 }
-.rtv-watermark {
-  position: absolute;
-  right: 12px;
-  bottom: 8px;
-  width: 56px;
-  height: 56px;
-  object-fit: contain;
-  opacity: 0.25;
-  pointer-events: none;
+.rtv-ecard:hover {
+  border-color: var(--wb-field-line, var(--b));
 }
 .rtv-ecard-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
+  column-gap: 6px;
+  row-gap: 6px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
   min-height: 24px;
 }
@@ -4433,9 +4644,10 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  padding: 2px 8px;
   border-radius: 999px;
   white-space: nowrap;
   color: var(--tag, var(--t3));
@@ -4454,18 +4666,20 @@ onBeforeUnmount(function () {
   --tag: var(--rtv-bad);
 }
 .rtv-dot7 {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
 }
+ 
 .rtv-sbadge {
   display: inline-flex;
   align-items: center;
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 2px 8px;
   white-space: nowrap;
   vertical-align: middle;
   color: var(--tag, var(--t3));
@@ -4486,39 +4700,53 @@ onBeforeUnmount(function () {
 .rtv-ename {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   overflow: hidden;
   flex: 1;
   min-width: 0;
 }
 .rtv-ename-b {
-  font-weight: 600;
-  font-size: 14px;
+  color: var(--wb-ink, var(--t));
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  letter-spacing: -0.1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .rtv-ename-s {
-  font-size: 10px;
-  color: var(--t3);
+  font-size: 11px;
+  color: var(--wb-subtle, var(--t3));
   font-weight: 400;
 }
 .rtv-copy {
   flex-shrink: 0;
   cursor: pointer;
   transition: color 0.2s;
-  color: var(--t3);
+  color: var(--wb-subtle, var(--t3));
 }
 .rtv-copy:hover {
-  color: var(--g);
+  color: var(--wb-ink, var(--t));
 }
 .rtv-ecard-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px 16px;
-  font-size: 12px;
-  color: var(--t2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
   flex: 1;
+}
+.rtv-ecard-grid .rtv-kv {
+  min-width: 0;
+}
+.rtv-ecard-grid .rtv-kv-wide {
+  grid-column: 1 / -1;
+}
+.rtv-ecard-grid .rtv-k {
+  color: var(--wb-subtle, var(--t3));
+  min-width: 52px;
 }
 .rtv-kv {
   overflow: hidden;
@@ -4528,6 +4756,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 4px;
 }
+ 
 .rtv-broadcast {
   display: inline-flex;
   align-items: center;
@@ -4540,11 +4769,13 @@ onBeforeUnmount(function () {
 .rtv-broadcast input:disabled {
   cursor: not-allowed;
 }
+ 
 .rtv-ed-broadcast {
   margin-top: 4px;
   font-size: 13px;
   color: var(--t2);
 }
+ 
 .rtv-bc-on {
   color: var(--g);
   font-weight: 600;
@@ -4553,13 +4784,22 @@ onBeforeUnmount(function () {
   color: var(--rtv-warn);
   font-weight: 600;
 }
+ 
 .rtv-uid-stale {
   color: var(--rtv-warn);
   font-weight: 600;
 }
+ 
 .rtv-kv-full {
   grid-column: 1 / -1;
   min-width: 0;
+}
+.rtv-ecard-grid .rtv-kv-full {
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  color: var(--wb-ink, var(--t));
+  font-weight: 500;
 }
 .rtv-vellipsis {
   overflow: hidden;
@@ -4604,100 +4844,132 @@ onBeforeUnmount(function () {
   min-width: 46px;
   flex-shrink: 0;
 }
+ 
 .rtv-wcard {
+  display: flex;
+  flex-direction: column;
+  min-height: 168px;
   background: var(--c);
-  border: 1px solid var(--b);
-  border-radius: 0 var(--r2) var(--r2) 0;
-  padding: 12px 14px;
-  box-shadow: var(--sh);
+  border: 1px solid var(--wb-card-line, var(--b));
+  border-radius: var(--wb-card-radius, var(--r2));
+  padding: 16px 18px;
+  box-shadow: none;
+  transition: border-color 0.18s ease;
+}
+.rtv-wcard:hover {
+  border-color: var(--wb-field-line, var(--b));
 }
 .rtv-wcard-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
+  column-gap: 6px;
+  row-gap: 6px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
+  min-height: 24px;
+}
+.rtv-widentity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .rtv-wname {
-  font-weight: 600;
-  font-size: 14px;
+  min-width: 0;
+  color: var(--wb-ink, var(--t));
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  letter-spacing: -0.1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-wip {
+  flex-shrink: 0;
+  color: var(--wb-subtle, var(--t3));
   font-weight: 400;
-  color: var(--t3);
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-wcard-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  font-size: 12px;
-  color: var(--t2);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
 }
 .rtv-wcard-cols {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  gap: 8px 16px;
   flex: 1;
   min-width: 0;
   flex-wrap: wrap;
+}
+.rtv-wcard .rtv-k {
+  color: var(--wb-subtle, var(--t3));
+  line-height: 1.55;
+}
+.rtv-wcard .rtv-kv b {
+  font-weight: 500;
 }
 .rtv-wcard-engines {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--t2);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
+}
+.rtv-wcard-engines > .rtv-k {
+  line-height: 1.55;
 }
 .rtv-wcard-clis {
-  flex: 1;
-  min-width: 0;
-  word-break: break-all;
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 .rtv-cli {
-  cursor: pointer;
-  color: #235ec7;
-  text-decoration: underline;
-}
-.rtv-pager {
-  display: flex;
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 12px 0;
-  flex-wrap: wrap;
-}
-.rtv-pager button {
-  padding: 4px 10px;
-  border: 1px solid var(--b);
-  border-radius: 6px;
-  background: var(--c);
-  color: var(--t);
-  font-size: 12px;
-  cursor: pointer;
-  margin: 0 2px;
-}
-.rtv-pager button.on {
-  border-color: var(--a);
-  background: var(--a);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-.rtv-pager button:disabled {
-  color: var(--t3);
-  cursor: default;
-}
-.rtv-ellipsis {
-  color: var(--t3);
-  font-size: 12px;
-  padding: 0 4px;
-}
-.rtv-pager-sum {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--a) 18%, transparent);
+  background: color-mix(in srgb, var(--a) 8%, transparent);
+  color: var(--a);
   font-size: 11px;
-  color: var(--t3);
-  margin-left: 8px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  text-decoration: none;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
 }
+.rtv-cli:hover {
+  background: color-mix(in srgb, var(--a) 14%, transparent);
+  border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+
+ 
 .rtv-legend {
   display: flex;
   align-items: center;
@@ -4717,6 +4989,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 5px;
 }
+ 
 :root[data-theme-mode='dark'] .rtv :is(.rtv-hbadge, .rtv-sbadge, .rtv-tagpill) {
   background: color-mix(in srgb, var(--tag, var(--t3)) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag, var(--t3)) 38%, transparent);
@@ -4727,6 +5000,10 @@ onBeforeUnmount(function () {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag, var(--t3)) 38%, transparent);
   }
 }
+ 
+
+
+
 :root .rtv-engdetail,
 :root .rtv-skilldetail,
 :root .rtv-scopemodal {
@@ -4749,6 +5026,7 @@ onBeforeUnmount(function () {
   align-items: center;
   justify-content: center;
 }
+ 
 .rtv-engdetail {
   background: var(--c);
   border-radius: 14px;
@@ -4762,6 +5040,7 @@ onBeforeUnmount(function () {
   box-sizing: border-box;
   padding: 0;
 }
+ 
 .rtv-ed-head {
   display: flex;
   align-items: center;
@@ -4921,9 +5200,11 @@ onBeforeUnmount(function () {
   width: 14px;
   height: 14px;
 }
+ 
 .rtv-ed-taglbl-disabled {
   cursor: not-allowed;
 }
+ 
 .rtv-ed-tags .rtv-tagpill {
   font-size: 12px;
   padding: 2px 9px;
@@ -5013,6 +5294,7 @@ onBeforeUnmount(function () {
   margin-top: 3px;
   line-height: 1.5;
 }
+ 
 .rtv-plugin-badge {
   font-size: 11px;
   padding: 2px 8px;
@@ -5105,6 +5387,7 @@ onBeforeUnmount(function () {
   background: rgba(212, 156, 15, 0.12);
   color: var(--y);
 }
+ 
 .rtv-plugin-hbadge--off {
   background: rgba(142, 142, 147, 0.14);
   color: var(--t3);
@@ -5274,6 +5557,7 @@ onBeforeUnmount(function () {
   justify-content: flex-end;
   gap: 8px;
 }
+ 
 .rtv-skilldetail {
   background: var(--c);
   border-radius: 12px;
@@ -5319,6 +5603,7 @@ onBeforeUnmount(function () {
   border-radius: 4px;
   word-break: break-all;
 }
+ 
 .rtv-scopemodal {
   background: var(--c);
   border-radius: 12px;
@@ -5382,10 +5667,12 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
-  border-radius: 10px;
-  border: 1px solid var(--b);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--wb-line, var(--b));
   font-size: 11px;
+  line-height: 1.5;
+  color: var(--wb-muted, var(--t2));
   background: var(--bg2);
 }
 .rtv-repo-chip.primary {
@@ -5398,6 +5685,7 @@ onBeforeUnmount(function () {
   gap: 8px;
   margin-top: 4px;
 }
+ 
 .rtv-side-ov {
   position: fixed;
   inset: 0;
@@ -5538,6 +5826,7 @@ onBeforeUnmount(function () {
 .rtv-sb-area {
   margin-top: 12px;
 }
+ 
 .rtv-llm-hint {
   display: inline-block;
   padding: 4px 10px;
@@ -5578,6 +5867,7 @@ onBeforeUnmount(function () {
     transform: rotate(360deg);
   }
 }
+ 
 .rtv-credbox {
   background: var(--bg);
   border: 1px solid var(--b);
@@ -5656,6 +5946,7 @@ onBeforeUnmount(function () {
   margin-bottom: 5px;
   text-transform: uppercase;
 }
+ 
 .rtv-cred-lbl2 {
   display: block;
   font-size: 12px;
@@ -5698,6 +5989,7 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   line-height: 1.5;
 }
+ 
 .rtv-devbox {
   border: 1px solid var(--b);
   border-radius: 12px;
@@ -5842,6 +6134,13 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
 }
 
+
+
+
+
+
+
+
 :root[data-theme-mode='dark'] .rtv .rtv-addbtn,
 :root[data-theme-mode='dark'] .rtv .rtv-sb-ic,
 :root[data-theme-mode='dark'] .rtv .rtv-dev-head {
@@ -5865,6 +6164,7 @@ onBeforeUnmount(function () {
   border-color: var(--a);
 }
 :root[data-theme-mode='dark'] .rtv .rtv-readd {
+   
   background: color-mix(in srgb, var(--a) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 38%, transparent);
   color: color-mix(in srgb, var(--a) 55%, #fff);
@@ -5931,6 +6231,7 @@ onBeforeUnmount(function () {
   }
 }
 
+ 
 #pageContent .rtv .wb-runtime-list {
   border: 1px solid var(--wb-line, #ececee);
   border-radius: 14px;
@@ -6042,6 +6343,7 @@ onBeforeUnmount(function () {
     color: #9cc4ff;
   }
 }
+ 
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -6231,6 +6533,7 @@ onBeforeUnmount(function () {
   box-shadow: none;
 }
 
+ 
 .rtv .rtv-side-ov {
   background: rgba(0, 0, 0, 0.28);
   backdrop-filter: none;

@@ -66,10 +66,10 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('时分取本地时间 HH:mm，日期取 YYYY-MM-DD', function () {
+check('日期取本地日 YYYY-MM-DD，不再产出时分', function () {
   const t = localTimeOf({ created_at: '2026-12-10T12:00:00+00:00' });
-  assert.ok(/^\d{2}:\d{2}$/.test(t.clock), 'HH:mm 格式，实际 ' + t.clock);
   assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(t.day), 'YYYY-MM-DD 格式，实际 ' + t.day);
+  assert.strictEqual(t.clock, undefined);
 });
 
 check('同一本地日内不重复日期分隔线，跨天重新标日期', function () {
@@ -85,28 +85,22 @@ check('同一本地日内不重复日期分隔线，跨天重新标日期', func
   assert.notStrictEqual(rows[2].day, rows[0].day, '跨天日期应可区分');
 });
 
-check('缺 created_at 时不渲染时间/分隔线（不补造）', function () {
+check('缺 created_at 时不渲染日期分隔线（不补造）', function () {
   const t = localTimeOf({ role: 'agent' });
   assert.strictEqual(t.day, '');
-  assert.strictEqual(t.clock, '');
   assert.strictEqual(localTimeOf(null).day, '');
-  assert.strictEqual(localTimeOf(null).clock, '');
   assert.strictEqual(localTimeOf(undefined).day, '');
-  assert.strictEqual(localTimeOf(undefined).clock, '');
   messages.value = [{ role: 'agent', content: 'x' }];
   const rows = computeMessageRows();
   assert.strictEqual(rows[0].showDay, false);
-  assert.strictEqual(rows[0].clock, '');
 });
 
 check('解析失败的时间串降级为空，不截取脏串展示', function () {
   assert.strictEqual(localTimeOf({ created_at: 'not-a-timestamp' }).day, '');
-  assert.strictEqual(localTimeOf({ created_at: 'not-a-timestamp' }).clock, '');
   assert.strictEqual(localTimeOf({ created_at: '2026-12-10' }).day, '');
-  assert.strictEqual(localTimeOf({ created_at: '2026-12-10' }).clock, '');
 });
 
-check('流式气泡追加路径补 created_at 且可展示时间', function () {
+check('流式气泡追加路径补 created_at 且日期分隔线可展示', function () {
   const list = [];
   const idx = pushAgentBubble(list);
   assert.strictEqual(idx, 0);
@@ -116,10 +110,10 @@ check('流式气泡追加路径补 created_at 且可展示时间', function () {
   assert.ok(!Number.isNaN(Date.parse(list[0].created_at)), '应写入合法 ISO 时间');
   messages.value = list;
   const rows = computeMessageRows();
-  assert.ok(/^\d{2}:\d{2}$/.test(rows[0].clock), '流式转正后应显示时分');
+  assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(rows[0].day), '流式转正后可展示日期分隔线');
 });
 
-check('本地即时消息补 created_at，刷新回看展示一致', function () {
+check('本地即时消息补 created_at，刷新回看日期一致', function () {
   const iso = '2026-12-10T12:00:00+00:00';
   const local = withCreatedAt({ role: 'user', content: 'hi' }, iso);
   const persisted = { id: 1, role: 'agent', content: 'reply', created_at: iso };
@@ -129,10 +123,9 @@ check('本地即时消息补 created_at，刷新回看展示一致', function ()
   messages.value = [persisted];
   const refreshedRow = computeMessageRows()[0];
   assert.strictEqual(localRow.day, refreshedRow.day);
-  assert.strictEqual(localRow.clock, refreshedRow.clock);
 });
 
-check('撤回原位替换保留原时间', function () {
+check('撤回原位替换保留原日期', function () {
   const cur = {
     role: 'user',
     id: 7,
@@ -145,7 +138,6 @@ check('撤回原位替换保留原时间', function () {
   messages.value = [cur, recalled];
   const rows = computeMessageRows();
   assert.strictEqual(rows[1].day, rows[0].day);
-  assert.strictEqual(rows[1].clock, rows[0].clock);
 });
 
 check('messageRows 按源引用缓存，流式更新保持其余行引用稳定', function () {
@@ -168,12 +160,12 @@ check('messageRows 按源引用缓存，流式更新保持其余行引用稳定'
   assert.strictEqual(rows3[2]._html, 'chunk-1');
 });
 
-check('模板使用预计算行数据，不逐次重复求值', function () {
+check('模板只保留日期分隔线，不渲染消息时间', function () {
   assert.ok(TPL.includes('v-for="m in messageRows"'), '消息列表应遍历预计算行');
   assert.ok(TPL.includes('v-if="m.showDay"'), '分隔线应使用预计算标记');
-  assert.ok(TPL.includes('v-if="m.clock"'), '时间标签应使用预计算时分');
+  assert.ok(!TPL.includes('m.clock'), '模板不应渲染时分');
   assert.ok(TPL.includes('class="chat-day-sep"'), '应保留日期分隔线样式锚点');
-  assert.ok(TPL.includes('class="chat-msg-time"'), '应保留时间标签样式锚点');
+  assert.ok(!TPL.includes('class="chat-msg-time"'), '不应保留时间标签');
   assert.ok(!/msgDayOf\s*\(|msgClockOf\s*\(|buildMessageRows\s*\(/.test(TPL),
     '模板内不应调用时间解析或旧构建函数');
 });

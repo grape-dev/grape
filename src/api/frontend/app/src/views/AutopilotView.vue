@@ -198,6 +198,7 @@
             </div>
             <div class="apv-c-st">
               
+
               <span
                 v-if="t.enabled && t.dispatchable === false"
                 class="apv-warn"
@@ -332,6 +333,8 @@
           </button>
         </div>
         
+
+
         <div v-if="detail.enabled && detail.dispatchable === false" class="apv-blocked">
           <span class="apv-blocked-ic">⚠</span>
           <div class="apv-blocked-txt">
@@ -1159,14 +1162,17 @@
 
 <script setup>
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
+import { uiConfig } from '../lib/features.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
 const G = globalThis
+
 
 const TEMPLATES = [
   {
@@ -1174,63 +1180,60 @@ const TEMPLATES = [
     icon: '📋',
     title_key: 'tpl_issue_patrol_t',
     desc_key: 'tpl_issue_patrol_d',
+    inst_key: 'tpl_issue_patrol_i',
     cron: '0 9 * * *',
-    instruction:
-      '1. 列出所有打开的 Issue\n2. 找出超过 7 天无更新的 stale issue\n3. 检查是否有阻塞的 Issue 及其阻塞原因\n4. 汇总巡检报告，包含：stale 数量、阻塞数量、建议关闭列表',
   },
   {
     id: 'pr_review',
     icon: '🔀',
     title_key: 'tpl_pr_review_t',
     desc_key: 'tpl_pr_review_d',
+    inst_key: 'tpl_pr_review_i',
     cron: '0 10 * * 1-5',
-    instruction:
-      '1. 列出所有打开的 PR\n2. 找出超过 24 小时未审查的 PR\n3. 为每个标记作者和摘要\n4. 提醒团队审查',
   },
   {
     id: 'bug_triage',
     icon: '🐛',
     title_key: 'tpl_bug_triage_t',
     desc_key: 'tpl_bug_triage_d',
+    inst_key: 'tpl_bug_triage_i',
     cron: '0 9 * * 1-5',
-    instruction:
-      '1. 列出所有未优先排序的 backlog Issue\n2. 评估每个的严重程度\n3. 设置优先级标签\n4. 添加评估说明',
   },
   {
     id: 'weekly_report',
     icon: '📊',
     title_key: 'tpl_weekly_report_t',
     desc_key: 'tpl_weekly_report_d',
+    inst_key: 'tpl_weekly_report_i',
     cron: '0 17 * * 1',
-    instruction:
-      '1. 收集过去 7 天完成的 Issue\n2. 收集进行中的 Issue\n3. 识别阻塞的 Issue\n4. 编写结构化周报',
   },
   {
     id: 'dep_audit',
     icon: '🛡',
     title_key: 'tpl_dep_audit_t',
     desc_key: 'tpl_dep_audit_d',
+    inst_key: 'tpl_dep_audit_i',
     cron: '0 8 * * 1',
-    instruction: '1. 运行依赖审计工具\n2. 识别有安全漏洞的包\n3. 列出过期的依赖\n4. 输出修复建议',
   },
   {
     id: 'doc_check',
     icon: '🔍',
     title_key: 'tpl_doc_check_t',
     desc_key: 'tpl_doc_check_d',
+    inst_key: 'tpl_doc_check_i',
     cron: '0 14 * * 1',
-    instruction:
-      '1. 列出过去 7 天的代码变更\n2. 检查相关文档是否更新\n3. 识别缺失文档的新功能\n4. 输出文档补全清单',
   },
 ]
 const DAY_KEYS = ['day_sun', 'day_mon', 'day_tue', 'day_wed', 'day_thu', 'day_fri', 'day_sat']
 const SCOPE_ORDER = ['user', 'repo', 'global', 'local']
+
 
 const props = defineProps({ initialDetailId: { type: [String, Number], default: null } })
 const tasks = ref([])
 const loaded = ref(false)
 const loadError = ref('')
 const scope = ref('all')
+
 const listLayout = ref(G.window._autopilotLayout === 'table' ? 'table' : 'cards')
 watch(listLayout, function (v) {
   G.window._autopilotLayout = v
@@ -1238,6 +1241,7 @@ watch(listLayout, function (v) {
 const sortField = ref('name')
 const sortDir = ref('asc')
 const search = ref('')
+
 const detailId = ref(null)
 const detail = ref(null)
 const detailCrumbs = computed(function () {
@@ -1258,18 +1262,27 @@ const findingsLoadingFor = ref(null)
 const detailWbOn = ref(false)
 const detailWbBranch = ref('')
 const detailBranches = ref([])
+
 const detailWbFallback = computed(function () {
   const cur = detailWbBranch.value
   return !!cur && !detailBranches.value.some((b) => b.name === cur)
 })
+
 const detailBranchState = reactive({ loading: false, error: '' })
 const detailCustomFields = ref([])
+
+
+
 const sessionExpired = ref(false)
-const APV_LOG_POLL_INTERVAL_MS = 2000
-const APV_EXEC_POLL_INTERVAL_MS = 3000
+const APV_LOG_POLL_INTERVAL_MS = 2000 
+const APV_EXEC_POLL_INTERVAL_MS = 3000 
+
+
+
 const APV_LOG_POLL_DEGRADE_MS = APV_LOG_POLL_INTERVAL_MS * DEGRADE_FACTOR
 const APV_EXEC_POLL_DEGRADE_MS = APV_EXEC_POLL_INTERVAL_MS * DEGRADE_FACTOR
 const logPollers = {}
+
 const dlg = reactive({
   open: false,
   editingId: null,
@@ -1281,13 +1294,14 @@ const dlg = reactive({
   expanded: false,
   polishing: false,
   submitting: false,
-  repoKey: '',
+  repoKey: '', 
 })
 const dlgCustomFields = ref([])
 const dlgBranches = ref([])
 const dlgBranchState = reactive({ loading: false, error: '' })
 const selectedEngines = reactive(new Set())
 const engines = ref([])
+
 let enginesRepoKey = ''
 const enginesLoaded = ref(false)
 const selectedSkill = ref('')
@@ -1306,11 +1320,16 @@ const dispatchDlg = reactive({
 const dispatchScenes = ref([])
 const rowMenu = reactive({ open: false, id: null, x: 0, y: 0 })
 
+
 const API = () => G.API
 const app = () => G.app
+
+
 const _DISPATCH_REASON_I18N = {
   blocked_empty_instruction: { list: 'list.not_dispatchable',
                                detail: 'detail.not_dispatchable_desc' },
+  
+  
   blocked_payload: { list: 'list.not_dispatchable_payload',
                      detail: 'detail.not_dispatchable_payload_desc' },
   blocked_payload_repeat: { list: 'list.not_dispatchable_payload_repeat',
@@ -1339,6 +1358,8 @@ function tc(key) {
   const v = G.I18N.t('common.' + key)
   return v && v !== 'common.' + key ? v : map[key] || key
 }
+
+
 function tb(key, params) {
   const full = 'tasks.board.' + key
   const v = G.I18N.t(full, params)
@@ -1380,6 +1401,7 @@ function formatTime(utcStr) {
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
 }
+
 function nameError(name) {
   if (!name) return ''
   const fn = G.window._cfNameError
@@ -1405,6 +1427,7 @@ function collectFields(fields) {
       })),
   }
 }
+
 
 function loadTasks() {
   const repo = currentRepo()
@@ -1454,7 +1477,12 @@ const filtered = computed(() => {
   })
   return list
 })
-const PAGE_SIZES = [10, 20, 50, 100]
+
+
+
+
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1466,6 +1494,7 @@ const PAGER_FALLBACK = {
   goto_page: '跳至页码',
   unit: '页',
 }
+
 function pt(key, params) {
   const full = 'tasks.pager.' + key
   const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
@@ -1475,13 +1504,19 @@ function pt(key, params) {
   })
 }
 const initialApPageSize = Number(G.window._autopilotPageSize)
-const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : 10)
+const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : _UI.pageSizeDefault)
 const initialApPage = Math.floor(Number(G.window._autopilotPage))
 const apPage = ref(initialApPage > 0 ? initialApPage : 1)
 const apGotoDraft = ref(String(apPage.value))
 const apTotal = computed(() => filtered.value.length)
-const apPagerVisible = computed(() => loaded.value && !loadError.value && apTotal.value > 0)
-const apTotalPages = computed(() => Math.max(1, Math.ceil(apTotal.value / apPageSize.value)))
+const apPagerVisible = computed(
+  () => loaded.value && !loadError.value && apTotal.value > 0
+    && PAGE_SIZES.length > 0 && apPageSize.value != null
+)
+const apTotalPages = computed(() => {
+  if (!apPageSize.value) return 1
+  return Math.max(1, Math.ceil(apTotal.value / apPageSize.value))
+})
 const apPageNums = computed(() => {
   const tp = apTotalPages.value
   const cur = apPage.value
@@ -1504,6 +1539,7 @@ const apPageNums = computed(() => {
   return nums
 })
 const apPagedTasks = computed(() => {
+  if (!apPageSize.value) return filtered.value
   const cur = Math.min(apPage.value, apTotalPages.value)
   const start = (cur - 1) * apPageSize.value
   return filtered.value.slice(start, start + apPageSize.value)
@@ -1512,6 +1548,7 @@ watch(apPage, function (p) {
   G.window._autopilotPage = p
   apGotoDraft.value = String(p)
 })
+
 watch([scope, search, sortField, sortDir], function () {
   apPage.value = 1
 })
@@ -1549,6 +1586,8 @@ function apOnPageSizeChange(ev) {
   G.window._autopilotPageSize = size
   apPage.value = 1
 }
+
+
 function isMine(t) {
   if (t.created_by === null || t.created_by === undefined) return false
   let uid = null
@@ -1583,6 +1622,7 @@ function lastColor(t) {
         : 'var(--t3)'
     : 'var(--t3)'
 }
+
 function toggleRowMenu(id, e) {
   if (rowMenu.open && rowMenu.id === id) {
     rowMenu.open = false
@@ -1620,6 +1660,7 @@ function deleteFromMenu() {
   closeRowMenu()
   deleteTask(id)
 }
+
 function toggleTask(id) {
   const t = tasks.value.find(function (x) {
     return x.id === id
@@ -1671,17 +1712,18 @@ function goDetail(id) {
   app().nav('autopilot-detail', String(id))
 }
 
+
 const sched = reactive({
   advanced: false,
   rawCron: '',
-  timeKind: 'at',
+  timeKind: 'at', 
   timeAt: '09:00',
   everyInterval: 30,
   everyUnit: 'minutes',
   everyMinute: 0,
   winFrom: '',
   winTo: '',
-  dayKind: 'every',
+  dayKind: 'every', 
   weeklyDays: [1],
   monthlyDay: 1,
 })
@@ -1887,6 +1929,7 @@ function onRawCron(e) {
   sched.rawCron = e.target.value
   cron.value = e.target.value.trim()
 }
+
 const schedDesc = computed(() => {
   if (sched.advanced) return null
   let desc = ''
@@ -1919,6 +1962,7 @@ const schedDesc = computed(() => {
   }
   return desc
 })
+
 const nextRuns = computed(() => {
   try {
     const parts = cron.value.trim().split(/\s+/)
@@ -1963,6 +2007,7 @@ function cronMatch(pattern, value) {
   }
   return parseInt(pattern) === value
 }
+
 function dayName(d) {
   return tt('cron.' + DAY_KEYS[d])
 }
@@ -2007,9 +2052,11 @@ function describeCron(c) {
   return c
 }
 
+
 const engineNamesText = computed(() => {
   const t = detail.value
   if (!t) return ''
+  
   const engCount = t.engine_runtime_uids && t.engine_runtime_uids.length
     ? t.engine_runtime_uids.length
     : (t.engine_runtime_ids || []).length
@@ -2022,23 +2069,22 @@ const engineDetachedHtml = computed(() => {
   const t = detail.value
   if (!t) return ''
   const hasHints = !!(t.engine_detached && t.engine_detached.engines && t.engine_detached.engines.length)
+  
   if (!hasHints && !t.engine_detached_degraded) return ''
   if (!hasHints) {
     return (
       '<div class="apv-detach">' +
-      esc(tt('detail.engine_detached_unavailable') ||
-        '解绑信息暂不可用（引擎解绑记录查询失败），请稍后重试。') +
+      esc(tt('detail.engine_detached_unavailable')) +
       '</div>'
     )
   }
   return (
     '<div class="apv-detach">' +
-    (tt('detail.engine_detached_hint') || '绑定的引擎 ') +
+    (tt('detail.engine_detached_hint')) +
     '<b>' +
-    esc(t.engine_detached.engines.join('、')) +
+    esc(t.engine_detached.engines.join(G.I18N.getLang && G.I18N.getLang() === 'en' ? ', ' : '、')) +
     '</b>' +
-    (tt('detail.engine_detached_rebind') ||
-      ' 已离线（超 8 小时）被系统从 Loop 移除，任务绑定仍保留，请自行调整或重新绑定。') +
+    (tt('detail.engine_detached_rebind')) +
     '</div>'
   )
 })
@@ -2088,6 +2134,7 @@ function loadBranches(repoKeyRaw, target, state, pickDefault) {
       const branches = (b && b.branches) || []
       target.value = branches
       state.loading = false
+      
       if (branches.length) pickDefault(branches)
     })
     .catch(function (e) {
@@ -2124,6 +2171,7 @@ function toggleSubscribe(taskId) {
       .catch((e) => app().showToast(e.message || e))
   }
 }
+
 const EXEC_ICONS = {
   success: '✅',
   failed: '❌',
@@ -2173,6 +2221,7 @@ function toggleExecDetail(e) {
     stopLogPoll(e.id)
   } else {
     openExec.add(e.id)
+    
     if (!(e.id in findingsMap.value)) {
       findingsLoadingFor.value = e.id
       API()
@@ -2187,11 +2236,13 @@ function toggleExecDetail(e) {
           findingsLoadingFor.value = null
         })
     }
+    
     if ((e.status === 'running' || e.status === 'dispatched') && e.agent_task_id) {
       startLogPoll(e)
     }
   }
 }
+
 const logDlg = reactive({
   open: false,
   taskId: '',
@@ -2231,6 +2282,7 @@ function logTimeHtml(t) {
   const m = str.indexOf('T') >= 0 ? str.split('T')[1] : str
   return '<span style="color:#7a85a0;margin-right:6px">' + escHtml(m.substring(0, 8)) + '</span>'
 }
+
 function logMsgHtml(m) {
   const type = m.type || ''
   if (type === 'tool_use') {
@@ -2241,6 +2293,7 @@ function logMsgHtml(m) {
         escHtml(JSON.stringify(m.input || {}, null, 2)) +
         '</div>'
     } catch (e) {
+       
     }
     return (
       '<div style="margin-bottom:8px">' +
@@ -2336,11 +2389,14 @@ function logLoadInfo(tid) {
       logInfoLoaded = true
     })
     .catch(function () {
+       
     })
 }
 function pollLog() {
   if (!logDlg.open || !logDlg.taskId) return
   const tid = logDlg.taskId
+  
+  
   Promise.all([
     API()
       .get('/task-logs/' + encodeURIComponent(tid) + '/messages?since=' + logSince)
@@ -2386,6 +2442,7 @@ function pollLog() {
     }
   )
 }
+
 const logDlgPoller = createSessionPoller({
   intervalMs: APV_LOG_POLL_INTERVAL_MS,
   degradeIntervalMs: APV_LOG_POLL_DEGRADE_MS,
@@ -2396,6 +2453,7 @@ const logDlgPoller = createSessionPoller({
 function stopLogTimer() {
   logDlgPoller.stop()
 }
+
 function openTaskLog(e) {
   if (!e || !e.agent_task_id) return
   closeLog()
@@ -2415,7 +2473,7 @@ function openTaskLog(e) {
   logSince = 0
   logInfoLoaded = false
   logLoadInfo(e.agent_task_id)
-  if (sessionExpired.value) return
+  if (sessionExpired.value) return 
   pollLog()
   logDlgPoller.start()
 }
@@ -2432,6 +2490,7 @@ function closeLog() {
   logSince = 0
   stopLogTimer()
 }
+
 function ev(key, vars) {
   return G.I18N.t('events.' + key, vars)
 }
@@ -2477,7 +2536,7 @@ function copyLog() {
 }
 function startLogPoll(e) {
   if (!e || !e.id || !e.agent_task_id) return
-  if (sessionExpired.value) return
+  if (sessionExpired.value) return 
   stopLogPoll(e.id)
   let since = 0
   const poller = createSessionPoller({
@@ -2485,6 +2544,8 @@ function startLogPoll(e) {
     degradeIntervalMs: APV_EXEC_POLL_DEGRADE_MS,
     onSessionExpired: markSessionExpired,
     onSessionRestored: resumeAfterSessionRestored,
+    
+    
     tick: function () {
       Promise.all([
         API()
@@ -2506,6 +2567,7 @@ function startLogPoll(e) {
               })
               .filter(Boolean)
             if (lines.length) {
+              
               const pres = document.querySelectorAll('.apv-exec-pre')
               pres.forEach(function (pre) {
                 pre.textContent += lines.join('\n') + '\n'
@@ -2513,6 +2575,7 @@ function startLogPoll(e) {
               })
             }
           }),
+        
         API()
           .get('/autopilot/executions?task_id=' + detailId.value + '&limit=50')
           .then(function (d) {
@@ -2546,11 +2609,13 @@ function stopLogPoll(execId) {
 function stopAllLogPolls() {
   Object.keys(logPollers).forEach(stopLogPoll)
 }
+
 function markSessionExpired() {
   stopLogTimer()
   stopAllLogPolls()
   sessionExpired.value = true
 }
+
 function resumeAfterSessionRestored() {
   if (!sessionExpired.value) return
   sessionExpired.value = false
@@ -2574,12 +2639,14 @@ function resumeAfterSessionRestored() {
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
+
 function sevIcon(sev) {
   return { high: '🔴', medium: '🟡', low: '🔵' }[sev] || '•'
 }
 function sevColor(sev) {
   return { high: '#dc3545', medium: 'var(--c-warning)', low: 'var(--a-text)' }[sev] || 'var(--t3)'
 }
+
 function saveAdvanced() {
   if (!detailId.value) return
   const wb = detailWbOn.value ? detailWbBranch.value || '' : ''
@@ -2600,6 +2667,7 @@ function saveAdvanced() {
 function addDetailField() {
   detailCustomFields.value.push({ name: '', value: '', show: false })
 }
+
 function dispatchFinding(execId, f) {
   dispatchDlg.open = true
   dispatchDlg.execId = execId
@@ -2608,6 +2676,7 @@ function dispatchFinding(execId, f) {
   dispatchDlg.desc = f.description || ''
   dispatchDlg.sceneId = ''
   dispatchDlg.submitting = false
+  
   const repo = stripRepoPrefix((detail.value && detail.value.repo_key) || '')
   API()
     .get('/scenes?repo=' + encodeURIComponent(repo))
@@ -2638,6 +2707,7 @@ function confirmDispatch() {
     .then(function (d) {
       app().showToast(tt('dispatch.created', { n: d.issue_number || '' }))
       dispatchDlg.open = false
+      
       delete findingsMap.value[dispatchDlg.execId]
       API()
         .get('/autopilot/executions/' + dispatchDlg.execId + '/findings')
@@ -2654,6 +2724,7 @@ function confirmDispatch() {
     })
 }
 
+
 function clearFilters() {
   scope.value = 'all'
   search.value = ''
@@ -2664,7 +2735,7 @@ function showCreate(templateId) {
   dlg.editingId = null
   dlg.repoKey = ''
   dlg.name = tpl ? tt(tpl.title_key) : ''
-  dlg.instruction = tpl ? tpl.instruction : ''
+  dlg.instruction = tpl ? tt(tpl.inst_key) : ''
   dlg.maxRetry = 3
   dlg.workBranch = ''
   dlg.wbOn = false
@@ -2676,12 +2747,15 @@ function showCreate(templateId) {
   cron.value = tpl ? tpl.cron : '0 9 * * *'
   parseCron(cron.value)
   syncCron()
+  
   const repo = currentRepo()
+  
   const rkFull = repo
     ? repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
     : ''
   const prov = providerFromRepoKey(rkFull)
   const rk = rkFull.slice(rkFull.indexOf(':') + 1)
+  
   loadBranches(
     prov && rk.split('/').length === 2 ? prov + ':' + rk : '',
     dlgBranches,
@@ -2697,7 +2771,7 @@ function editTask(id) {
     .get('/autopilot/tasks/' + id)
     .then(function (t) {
       dlg.open = true
-      dlg.repoKey = t.repo_key || ''
+      dlg.repoKey = t.repo_key || '' 
       dlg.name = t.name || ''
       dlg.instruction = t.instruction || ''
       dlg.maxRetry = typeof t.max_retry === 'number' ? t.max_retry : 3
@@ -2707,6 +2781,7 @@ function editTask(id) {
       dlg.polishing = false
       dlg.submitting = false
       selectedEngines.clear()
+      
       const engineKeys = t.engine_runtime_uids && t.engine_runtime_uids.length
         ? t.engine_runtime_uids
         : t.engine_runtime_ids || []
@@ -2720,6 +2795,7 @@ function editTask(id) {
       cron.value = t.cron || '0 9 * * *'
       parseCron(cron.value)
       syncCron()
+      
       loadBranches(t.repo_key, dlgBranches, dlgBranchState, function (branches) {
         if (!dlg.workBranch) dlg.workBranch = branches[0].name
       })
@@ -2731,6 +2807,7 @@ function editTask(id) {
 function addDlgField() {
   dlgCustomFields.value.push({ name: '', value: '', show: false })
 }
+
 function polishInstruction() {
   if (!dlg.instruction.trim()) {
     app().showToast(tt('form.polish_empty_instruction'))
@@ -2751,6 +2828,7 @@ function polishInstruction() {
       dlg.polishing = false
     })
 }
+
 function submitForm() {
   const name = dlg.name.trim()
   const instruction = dlg.instruction.trim()
@@ -2771,12 +2849,12 @@ function submitForm() {
   }
   const wb = dlg.wbOn ? dlg.workBranch || '' : ''
   const repo = currentRepo()
+  
+  
   const _rk = (repo && (repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider }))) || ''
   if (!_rk || _rk.indexOf(':') <= 0) {
     const _msg = tt('form.repo_required')
-    app().showToast(
-      _msg && _msg !== 'form.repo_required' ? _msg : '请先在左上角选择要操作的具体仓库（需区分 GitHub / GitCode）'
-    )
+    app().showToast(_msg)
     return
   }
   const body = {
@@ -2786,6 +2864,8 @@ function submitForm() {
     skill_name: selectedSkill.value,
     cron: cron.value,
     max_retry: retry,
+    
+    
     engine_runtime_uids: [],
     engine_runtime_ids: [],
     custom_fields: cf.fields,
@@ -2819,6 +2899,7 @@ function submitForm() {
       app().showToast(dlg.editingId ? tt('form.saved') : tt('form.created'))
       dlg.open = false
       loadTasks()
+      
       if (
         G.window._currentView === 'autopilot-detail' &&
         detailId.value &&
@@ -2835,10 +2916,13 @@ function submitForm() {
     })
 }
 
+
+
 function engineDisplayName(e) {
   if (!e) return ''
   return e.display_name || e.engine_name || e.name || e.instance_name || ''
 }
+
 function formRepoKey() {
   let rk = stripRepoPrefix(dlg.repoKey || '')
   if (!rk) {
@@ -2850,6 +2934,7 @@ function formRepoKey() {
 function loadEngines(force) {
   const key = formRepoKey()
   if (!force && enginesLoaded.value && enginesRepoKey === key) return Promise.resolve()
+  
   const qs = key ? '?repo=' + encodeURIComponent(key) : ''
   return API()
     .get('/settings/agent-runtimes' + qs)
@@ -2871,9 +2956,11 @@ function openEnginePicker() {
   engPicker.type = ''
   engPicker.scope = ''
 }
+
 function engineKey(e) {
   return String((e && e.engine_uid) || (e && e.id) || '')
 }
+
 function engineByKey(key) {
   const k = String(key)
   for (let i = 0; i < engines.value.length; i++) {
@@ -2887,15 +2974,19 @@ function toggleEngine(key) {
     selectedEngines.delete(key)
     return
   }
+  
   if (detachedEngineKeys.value.indexOf(key) >= 0) return
   selectedEngines.add(key)
 }
+
+
 const detachedEngineKeys = computed(() => {
   if (!enginesLoaded.value) return []
   const visible = new Set(engines.value.map((e) => engineKey(e)))
   return Array.from(selectedEngines).filter((k) => !visible.has(k))
 })
 const engAvailTypes = computed(() => {
+  
   const types = []
   engines.value.forEach(function (e) {
     const tn = e.page_type || ''
@@ -2970,7 +3061,11 @@ function scopeLabel(s) {
   return v && v !== 'autopilot.engine_picker.scope_' + s ? v : s
 }
 
+
 function openSkillPicker() {
+  
+  
+  
   const repo = currentRepo()
   const rk = repo && (repo.repoKey || repo.fullName) ? repo.repoKey || repo.fullName : ''
   const url = '/autopilot/skill-candidates' + (rk ? '?repo_key=' + encodeURIComponent(rk) : '')
@@ -3006,6 +3101,7 @@ function skillScopeLabel(s) {
   return v && v !== 'autopilot.skill_picker.scope_' + s ? v : s
 }
 const SKILL_GROUP_ORDER = ['official', 'repo', 'user']
+
 const skillAutoGroups = computed(() => {
   const buckets = {}
   skillFiltered.value.forEach(function (sk) {
@@ -3030,17 +3126,20 @@ const skillFiltered = computed(() => {
   })
 })
 
+
 function onDocClick(e) {
+  
   if (rowMenu.open && !e.target.closest('.apv-rowmenu') && !e.target.closest('.apv-kebab')) {
     closeRowMenu()
   }
 }
 onMounted(function () {
   document.addEventListener('click', onDocClick)
+  
   G.window.addEventListener('grape:session-expired', markSessionExpired)
   G.window.addEventListener('grape:session-restored', resumeAfterSessionRestored)
   if (props.initialDetailId) {
-    G.window._currentView = 'autopilot-detail'
+    G.window._currentView = 'autopilot-detail' 
     loadDetail(props.initialDetailId)
   } else {
     G.window._currentView = 'autopilot'
@@ -3061,6 +3160,8 @@ onBeforeUnmount(function () {
 .apv {
   min-height: 100%;
 }
+
+
 .apv-session-banner {
   position: relative;
   z-index: 6;
@@ -3109,6 +3210,7 @@ onBeforeUnmount(function () {
   background: var(--c);
   color: var(--t);
 }
+ 
 .apv-grid {
   display: grid;
   grid-template-columns: minmax(120px, 1fr) 140px 130px 110px 110px 60px 36px;
@@ -3229,12 +3331,14 @@ onBeforeUnmount(function () {
   text-overflow: ellipsis;
   min-width: 0;
 }
+ 
 .apv-warn {
   color: var(--c-warning);
   font-size: 11px;
   margin-right: 2px;
   cursor: help;
 }
+ 
 .apv-blocked {
   display: flex;
   align-items: flex-start;
@@ -3282,6 +3386,7 @@ onBeforeUnmount(function () {
 .apv-gridrow:not(.apv-gridhead):hover > div {
   background: rgba(0, 0, 0, 0.03);
 }
+ 
 .apv-empty {
   padding: 8px 0 24px;
   text-align: center;
@@ -3329,6 +3434,7 @@ onBeforeUnmount(function () {
   text-align: center;
   color: var(--t3);
 }
+ 
 .apv-dp-head {
   display: flex;
   align-items: center;
@@ -3431,6 +3537,7 @@ onBeforeUnmount(function () {
 .apv-cronsub + .apv-cronsub {
   margin-top: 4px;
 }
+ 
 .apv-adv-head {
   display: flex;
   justify-content: space-between;
@@ -3485,6 +3592,7 @@ onBeforeUnmount(function () {
   resize: none;
   font-family: inherit;
 }
+ 
 .apv-cf-list {
   display: flex;
   flex-direction: column;
@@ -3546,6 +3654,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
   padding: 4px 14px;
 }
+ 
 .apv-exec-row {
   border-bottom: 1px solid var(--b);
   cursor: pointer;
@@ -3677,6 +3786,7 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
   align-self: center;
 }
+ 
 .apv-modal-ov {
   position: fixed;
   inset: 0;
@@ -3838,6 +3948,7 @@ onBeforeUnmount(function () {
   display: flex;
   gap: 8px;
 }
+ 
 .apv-sect {
   font-size: 13px;
   font-weight: 600;
@@ -4013,6 +4124,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 8px;
 }
+ 
 .apv-pickmodal {
   background: var(--c, #fff);
   border-radius: 12px;
@@ -4172,6 +4284,7 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
+ 
 .apv-dispmodal {
   background: var(--c, #fff);
   border-radius: 12px;
@@ -4188,6 +4301,7 @@ onBeforeUnmount(function () {
   overflow-y: auto;
   padding: 16px 20px;
 }
+ 
 .apv-rowmenu {
   position: fixed;
   z-index: 1001;
@@ -4215,6 +4329,7 @@ onBeforeUnmount(function () {
 .apv-rowmenu-del:hover {
   background: rgba(220, 53, 69, 0.08) !important;
 }
+ 
 .apv-detached-g {
   color: var(--r);
 }
@@ -4225,6 +4340,7 @@ onBeforeUnmount(function () {
 .apv-detached-warn {
   color: var(--r);
 }
+ 
 .apv-dup-badge {
   display: inline-block;
   margin-left: 6px;
@@ -4256,6 +4372,7 @@ onBeforeUnmount(function () {
   color: var(--t3, #86868b);
 }
 
+ 
 .ev__tl-overlay {
   position: fixed;
   inset: 0;
@@ -4360,6 +4477,7 @@ onBeforeUnmount(function () {
 .ev__tl-body .apv-muted {
   color: #8b96a8;
 }
+ 
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -4574,6 +4692,7 @@ onBeforeUnmount(function () {
 </style>
 
 
+
 <style>
 .skm-badge {
   display: inline-block;
@@ -4596,6 +4715,14 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--g) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--g) 35%, transparent);
 }
+
+
+
+
+
+
+
+
 .dbv-skillmodal {
   width: min(620px, calc(100vw - 32px));
   max-height: min(88vh, 780px);
@@ -4709,6 +4836,7 @@ onBeforeUnmount(function () {
 .skm-qclear:hover {
   color: var(--t);
 }
+ 
 .skm-well {
   flex: 1;
   min-height: 0;
@@ -4740,6 +4868,7 @@ onBeforeUnmount(function () {
 .skm-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--t3) 68%, transparent);
 }
+ 
 .skm-row {
   width: 100%;
   display: flex;
@@ -4956,6 +5085,7 @@ onBeforeUnmount(function () {
   .skm-search::after {
     transition: none !important;
   }
+ 
 .dbv-engmodes {
   display: flex;
   gap: 18px;
@@ -4999,6 +5129,7 @@ onBeforeUnmount(function () {
   backdrop-filter: blur(20px);
   border-radius: 18px;
   padding: 28px;
+   
   width: min(640px, calc(100vw - 32px));
   height: min(90vh, 760px);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
@@ -5049,6 +5180,7 @@ onBeforeUnmount(function () {
   border: none !important;
   cursor: default !important;
 }
+ 
 .dbv-engspacer {
   flex: 1;
   border: none !important;
@@ -5056,6 +5188,9 @@ onBeforeUnmount(function () {
   padding: 0 !important;
   cursor: default !important;
 }
+ 
+
+
 .dbv-engfilters > .dbv-enggrp {
   font-size: 11px;
   color: var(--t2);
@@ -5067,6 +5202,7 @@ onBeforeUnmount(function () {
   margin-right: 2px;
   cursor: default !important;
 }
+ 
 .dbv-engfilters .dbv-ddwrap {
   position: relative;
   display: inline-block;
@@ -5191,6 +5327,10 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
+
+
+
+
 .rtv-modal-ov .dbv-engmodal {
   background: var(--c) !important;
   -webkit-backdrop-filter: none !important;
@@ -5211,6 +5351,7 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   letter-spacing: 0.01em;
 }
+ 
 .dbv-engmodes {
   background: var(--bg);
   border: 1px solid var(--hairline);
@@ -5228,6 +5369,7 @@ onBeforeUnmount(function () {
   color: var(--a-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
+ 
 .dbv-englist,
 .dbv-selpanel {
   background: var(--bg);
@@ -5241,6 +5383,7 @@ onBeforeUnmount(function () {
 .dbv-selpanel {
   padding: 10px 8px 8px;
 }
+ 
 .dbv-engitem {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -5259,6 +5402,7 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 7%, var(--c));
   box-shadow: inset 3px 0 0 var(--a);
 }
+ 
 .dbv-enggroup,
 .dbv-selgroup-t,
 .dbv-selprevtitle {
@@ -5269,6 +5413,7 @@ onBeforeUnmount(function () {
 .dbv-enggroup {
   margin: 12px 8px 6px;
 }
+ 
 .dbv-engsearch {
   border: 1px solid var(--hairline);
   border-radius: 10px;
@@ -5285,6 +5430,7 @@ onBeforeUnmount(function () {
 .dbv-selsummary {
   letter-spacing: 0.02em;
 }
+ 
 .dbv-engfoot {
   border-top: 1px solid var(--hairline);
   margin-top: 12px;

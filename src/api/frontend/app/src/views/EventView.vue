@@ -55,7 +55,7 @@
         
         <div class="ev-section ev__section">
           <div class="ev-section-header ev__secheader" @click="toggleSection('ctxInfo')">
-            <span :class="['ev-arrow', { ev__arrowOpen: openSections.ctxInfo }]">▼</span>
+            <span :class="['ev-arrow', { ev__arrowOpen: openSections.ctxInfo }]">▶</span>
             <span class="ev__sectitle">{{ t('section_context_info') }}</span>
             <span id="evInfoSummary" class="ts t3 ev__secmeta">{{ infoSummaryText }}</span>
           </div>
@@ -90,7 +90,7 @@
                 <div><span class="ev__lbl">Skill:</span> {{ data.skill || agentType }}</div>
                 <div id="evDurationRow" v-html="durationText"></div>
                 <div id="evStatusRow" @click="onInfoClick($event)" v-html="statusText"></div>
-                <div id="evFailReason" v-html="failReasonText"></div>
+                <div id="evFailReason" @click="onInfoClick($event)" v-html="failReasonText"></div>
                 <div id="evLogRow" @click="onInfoClick($event)" v-html="logRowText"></div>
                 
                 <div v-if="gateLoaded" id="convGate" v-html="gateText"></div>
@@ -309,11 +309,11 @@
         <div class="ev__glass">
           <div class="ev__glass-ic ev__glass-ic--blue">🤝</div>
           <div>
-            <div class="ev__glass-title">A2A 重新派发</div>
+            <div class="ev__glass-title">{{ t('a2a_redo_title') }}</div>
             <div class="ev__glass-sub">Seq #{{ a2aRedo.seq }}</div>
           </div>
           <div class="ev__glass-desc">
-            该任务已完成但未交办下游 Agent。选择目标 Agent 补发一次 A2A 交办（不影响原任务结果）：
+            {{ t('a2a_redo_desc') }}
           </div>
           <div class="ev__a2a-list">
             <div
@@ -331,22 +331,22 @@
               <span class="ev__a2a-ic">{{ A2A_ICONS[a] }}</span>
               <span class="ev__a2a-name">{{ A2A_NAMES[a] }}</span>
               <span v-if="a2aRedo.hasSceneInfo && !a2aRedo.inScene.includes(a)" class="ev__a2a-hint"
-                >不在 Loop</span
+                >{{ t('a2a_not_in_loop') }}</span
               >
               <span v-else-if="a2aRedo.doneAgents.includes(a)" class="ev__a2a-warn"
-                >⚠ 已执行过，补发将重跑</span
+                >{{ t('a2a_already_ran_warn') }}</span
               >
-              <span v-else-if="a2aRedo.sel === a" class="ev__a2a-cur">已选</span>
+              <span v-else-if="a2aRedo.sel === a" class="ev__a2a-cur">{{ t('a2a_selected_count') }}</span>
             </div>
           </div>
           <div class="ev__glass-btns">
-            <button class="bt bt-o bt-s" @click="a2aRedo.open = false">取消</button>
+            <button class="bt bt-o bt-s" @click="a2aRedo.open = false">{{ tc('cancel') }}</button>
             <button
               class="bt bt-p bt-s"
               :style="{ opacity: a2aRedo.sel ? 1 : 0.5 }"
               @click="doA2aRedo"
             >
-              补发
+              {{ t('a2a_redo_submit') }}
             </button>
           </div>
         </div>
@@ -765,15 +765,17 @@ const engineText = computed(() => {
     let health = ''
     if (h && h.score !== null && h.score !== undefined) {
       const sc = h.score === 0 ? 'var(--r)' : h.score < 50 ? 'var(--y)' : 'var(--g)'
-      const hb = h.heartbeat_alive === false ? ' · 失联' : ''
+      const hb = h.heartbeat_alive === false ? ' · <span class="ts t3">' + esc(t('engine_health_lost')) + '</span>' : ''
       health =
         ' · <span style="color:' +
         sc +
-        ';font-weight:600">健康分 ' +
+        ';font-weight:600">' +
+        esc(t('engine_health_score')) +
         h.score +
         '</span>' +
         (h.consecutive_failures > 0
-          ? ' <span class="ts t3" style="font-size:10px">连续失败 ' +
+          ? ' <span class="ts t3" style="font-size:10px">' +
+            esc(t('engine_health_failures')) +
             h.consecutive_failures +
             '</span>'
           : '') +
@@ -1220,7 +1222,7 @@ function knowledgeSummary(scope) {
       .replace(/- \[seq[^\]]*\] /g, '') +
     '… (' +
     content.length +
-    '字)'
+    t('chars_suffix')
   )
 }
 function renderBubble(m) {
@@ -1250,8 +1252,11 @@ function loadConversation() {
 function autoResize(ev) {
   const el = ev && ev.target
   if (!el) return
+  el.style.overflowY = 'hidden'
   el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 120) + 'px'
+  const full = el.scrollHeight
+  el.style.height = Math.min(full, 120) + 'px'
+  if (full > 120) el.style.overflowY = 'auto'
 }
 
 let convStreamAbort = null
@@ -1575,10 +1580,10 @@ function doClearConv() {
       if (d.ok) {
         G.app.showToast(t('clear_conv_done'))
         loadConversation()
-      } else G.app.showToast((d.detail && d.detail.message) || '清空失败')
+      } else G.app.showToast((d.detail && d.detail.message) || t('clear_failed'))
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '清空失败')
+      G.app.showToast(e.message || t('clear_failed'))
     })
 }
 
@@ -1628,10 +1633,10 @@ function deleteKnowledge(scope) {
       if (d.ok) {
         G.app.showToast(t('knowledge_deleted'))
         loadConversation()
-      } else G.app.showToast((d.detail && d.detail.message) || '删除失败')
+      } else G.app.showToast((d.detail && d.detail.message) || G.I18N.t('common.delete_failed'))
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '删除失败')
+      G.app.showToast(e.message || G.I18N.t('common.delete_failed'))
     })
 }
 
@@ -1956,7 +1961,7 @@ function tlStatus(text, color) {
 function tlLine(payload) {
   const type = payload.type || 'log'
   const time = payload.created_at
-    ? '<span style="color:#7a85a0;margin-right:6px;font-size:13px">' +
+    ? '<span style="color:var(--wb-muted,#6e6e73);margin-right:6px;font-size:13px">' +
       fmtLocalTime(payload.created_at).substring(11, 19) +
       '</span>'
     : ''
@@ -1964,7 +1969,7 @@ function tlLine(payload) {
     let inputHtml = ''
     try {
       inputHtml =
-        '<div style="margin:4px 0 4px 24px;white-space:pre-wrap;word-break:break-all;color:#b8c2d6;font-size:13px">' +
+        '<div style="margin:4px 0 4px 24px;white-space:pre-wrap;word-break:break-all;color:var(--wb-muted,#6e6e73);font-size:13px">' +
         esc(JSON.stringify(payload.input || {}, null, 2)) +
         '</div>'
     } catch (e) {
@@ -1972,7 +1977,7 @@ function tlLine(payload) {
     return (
       '<div style="margin-bottom:8px">' +
       time +
-      '🔧 <span style="color:#5b9eff;font-weight:600">' +
+      '🔧 <span style="color:var(--wb-blue,#0071e3);font-weight:600">' +
       esc(payload.tool || 'tool') +
       '</span>' +
       inputHtml +
@@ -1995,12 +2000,12 @@ function tlLine(payload) {
                 : '·'
   const color =
     type === 'error'
-      ? '#ff5b5b'
+      ? 'var(--r,#dc2828)'
       : type === 'task:retry'
-        ? '#f0a741'
+        ? 'var(--or,#ea5a0c)'
         : type === 'reasoning'
-          ? '#a0aac0'
-          : '#e0e6f0'
+          ? 'var(--wb-muted,#6e6e73)'
+          : 'var(--wb-ink,#1d1d1f)'
   return (
     '<div style="margin-bottom:8px">' +
     time +
@@ -2295,7 +2300,7 @@ function openInlineLog(seq, title) {
             if (!l) return ''
             const type = l.type || 'log'
             const time = l.time
-              ? '<span style="color:#7a85a0;margin-right:6px">' +
+              ? '<span style="color:var(--wb-muted,#6e6e73);margin-right:6px">' +
                 (l.time.substring(11, 19) || '') +
                 '</span>'
               : ''
@@ -2308,7 +2313,7 @@ function openInlineLog(seq, title) {
                 if (parsed.tool) toolName = esc(parsed.tool)
                 if (parsed.input)
                   inputHtml =
-                    '<div style="margin:4px 0 4px 24px;white-space:pre-wrap;word-break:break-all;color:#b8c2d6;font-size:13px">' +
+                    '<div style="margin:4px 0 4px 24px;white-space:pre-wrap;word-break:break-all;color:var(--wb-muted,#6e6e73);font-size:13px">' +
                     esc(JSON.stringify(parsed.input, null, 2)) +
                     '</div>'
               } catch (e) {
@@ -2316,7 +2321,7 @@ function openInlineLog(seq, title) {
               return (
                 '<div style="margin-bottom:8px">' +
                 time +
-                '🔧 <span style="color:#5b9eff;font-weight:600">' +
+                '🔧 <span style="color:var(--wb-blue,#0071e3);font-weight:600">' +
                 toolName +
                 '</span>' +
                 inputHtml +
@@ -2337,12 +2342,12 @@ function openInlineLog(seq, title) {
                         : '·'
             const color =
               type === 'error'
-                ? '#ff5b5b'
+                ? 'var(--r,#dc2828)'
                 : type === 'task:retry'
-                  ? '#f0a741'
+                  ? 'var(--or,#ea5a0c)'
                   : type === 'reasoning'
-                    ? '#a0aac0'
-                    : '#e0e6f0'
+                    ? 'var(--wb-muted,#6e6e73)'
+                    : 'var(--wb-ink,#1d1d1f)'
             return (
               '<div style="margin-bottom:8px">' +
               time +
@@ -2357,7 +2362,7 @@ function openInlineLog(seq, title) {
           .join('')
       } else {
         bodyHtml =
-          '<div style="margin-bottom:8px">❌ <span style="color:#ff5b5b;white-space:pre-wrap;word-break:break-all">' +
+          '<div style="margin-bottom:8px">❌ <span style="color:var(--r,#dc2828);white-space:pre-wrap;word-break:break-all">' +
           esc(d.result || t('no_inline_log')) +
           '</span></div>'
       }
@@ -2458,7 +2463,8 @@ onMounted(function () {
   padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .ev__navbar {
   display: flex;
@@ -2545,7 +2551,7 @@ onMounted(function () {
   display: inline-block;
 }
 .ev__arrowOpen {
-  transform: rotate(0deg);
+  transform: rotate(90deg);
 }
 .ev__sectitle {
   font-size: 12px;
@@ -2628,7 +2634,7 @@ onMounted(function () {
   flex-shrink: 0;
 }
 .ev__processing {
-  flex: 1;
+  flex: 1 0 auto;
   overflow-y: auto;
   background: var(--bg);
   color: var(--t);
@@ -3204,7 +3210,7 @@ onMounted(function () {
 .ev__bubble--progress { color: var(--wb-muted, #6e6e73); }
 .ev__convinput {
   align-items: flex-end;
-  gap: 8px;
+  gap: 6px;
   padding-top: 12px;
   border-top: 1px solid var(--wb-line, #ececee);
 }
@@ -3212,14 +3218,15 @@ onMounted(function () {
   box-sizing: border-box;
   flex: 1;
   min-height: 38px;
-  padding: 9px 11px;
+  padding: 8px 10px;
   border: 1px solid var(--wb-field-line, #e3e3e7);
   border-radius: 8px;
   background: var(--c);
   color: var(--wb-ink, #1d1d1f);
   font-family: inherit;
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 20px;
+  overflow-y: hidden;
   resize: none;
   outline: none;
   box-shadow: none;
@@ -3349,14 +3356,14 @@ onMounted(function () {
 #convInputRow textarea {
   box-sizing: border-box;
   min-height: 38px !important;
-  padding: 9px 11px !important;
+  padding: 8px 10px !important;
   border: 1px solid var(--wb-field-line, #e3e3e7) !important;
   border-radius: 8px !important;
   background: var(--c) !important;
   color: var(--wb-ink, #1d1d1f) !important;
   font-family: inherit !important;
   font-size: 13px !important;
-  line-height: 1.55 !important;
+  line-height: 20px !important;
   resize: none !important;
   outline: none !important;
   box-shadow: none !important;

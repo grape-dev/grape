@@ -3,7 +3,7 @@
     
     <div class="stabs sv__subtabs">
       <a :class="{ ac: curTab === 'gitcode' }" @click="curTab = 'gitcode'">{{ t('settings.host.title') }}</a>
-      <a :class="{ ac: curTab === 'llm' }" @click="curTab = 'llm'">LLM 凭据</a>
+      <a :class="{ ac: curTab === 'llm' }" @click="curTab = 'llm'">{{ t('settings.host.llm_tab') }}</a>
     </div>
     
     <div v-if="curTab === 'llm'" class="cd">

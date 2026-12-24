@@ -778,7 +778,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("runtimes", _e)
         try:
-            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
+            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo):
                 rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
                 if (cid or 0) > 0 and (rcred_status == 'revoked' or cred_pk is None):
                     continue
@@ -790,19 +790,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     except Exception:
                         _seen_ts = 0
                     if _seen_ts and (now_ts - _seen_ts) > 7 * 86400:
-                        continue
-                if (cid or 0) > 0 and repo:
-                    pass
-                elif (cid or 0) > 0:
-                    _cred_scope = ''
-                    _cred_owner = ''
-                    try:
-                        _cr = _rt_dash.dashboard_credential_scope_owner(cid)
-                        if _cr:
-                            _cred_scope, _cred_owner = _cr[0] or '', _cr[1] or ''
-                    except Exception:
-                        pass
-                    if _cred_scope == 'user' and _cred_owner != _uname:
                         continue
                 base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
                 mode = "remote" if (cid or 0) > 0 else "local"

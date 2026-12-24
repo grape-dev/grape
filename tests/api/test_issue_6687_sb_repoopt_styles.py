@@ -9,8 +9,10 @@ SELECTORS = (
     ".sb-repoopt-row{",
     ".sb-repoopt-row .sb-repoopt{",
     ".sb-repoopt-pin{",
+    ".sb-repoopt-pin svg{",
     ".sb-repoopt-pin:hover{",
     ".sb-repoopt-pin.on{",
+    ".sb-repoopt-pin.on svg{",
 )
 
 

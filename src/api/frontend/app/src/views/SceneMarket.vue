@@ -658,11 +658,14 @@ import { nextSceneName as pickSceneName } from '@/lib/scene-name'
 import { sceneSummary } from '../lib/plainTextSummary.js'
 
 const G = globalThis
+
 const showPlugins = pluginsEnabled()
 
-function tt(key) {
+
+
+function tt(key, vars) {
   const full = 'skills.' + key
-  const v = G.I18N.t(full)
+  const v = G.I18N.t(full, vars)
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
@@ -731,6 +734,7 @@ const keyDefaults = {
   exp_confirm_exists_warning: '已存在，体验将在此项目上应用 Loop 配置。',
   exp_confirm_btn: '继续体验',
 }
+
 const D = {
   deleted: '已删除',
   label_skill: '技能',
@@ -743,8 +747,21 @@ const D = {
   value_ph: 'value',
 }
 function td(key) {
+  const full = {
+    deleted: 'skills.toast.deleted',
+    label_skill: 'dashboard.label_skill',
+    label_engine: 'dashboard.label_engine',
+    broadcast: 'dashboard.broadcast',
+    hw_hint: 'skills.scene_hw_hint',
+    hw_goto_settings: 'skills.hw_creds_go_settings',
+  }[key]
+  if (full) {
+    const v = G.I18N.t(full)
+    if (v && v !== full) return v
+  }
   return D[key]
 }
+
 function tf(key, def) {
   const full = 'skills.' + key
   const v = G.I18N.t(full)
@@ -771,6 +788,7 @@ function td2(key) {
   }
   return v && v !== key ? v : map[key] || key
 }
+
 
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD', color: '#B07A8B' },
@@ -806,6 +824,8 @@ function onIconErr(e) {
 function skillName(sk) {
   return sk.display_name || sk.name || sk.skill || ''
 }
+
+
 function numStyle(sk) {
   const bg = sk.skill_deleted ? 'var(--r)' : agentMeta(sk).color || 'var(--a)'
   return { background: 'color-mix(in srgb, ' + bg + ' 13%, transparent)', color: bg }
@@ -814,6 +834,7 @@ function badgeStyle(sk) {
   const bg = sk.skill_deleted ? 'var(--r)' : agentMeta(sk).color || 'var(--a)'
   return { background: 'color-mix(in srgb, ' + bg + ' 9%, transparent)', color: bg }
 }
+
 
 const cats = ref([])
 const catTree = ref([])
@@ -876,6 +897,7 @@ function stale() {
 }
 
 function loadFeatured() {
+  
   G.API.get('/scenes/market?sort=latest&featured_only=1&scope=official&limit=50')
     .then(function (d) {
       if (!stale()) featuredAll.value = d.scenes || []
@@ -961,12 +983,14 @@ function setPageSize(v) {
 
 const props = defineProps({ initialDetailId: { type: String, default: '' } })
 
+
 function normalizeDetailId(v) {
   if (v === undefined || v === null) return null
   const s = String(v)
   if (!s || s === 'undefined' || s === 'null') return null
   return s
 }
+
 
 const detailId = ref(normalizeDetailId(props.initialDetailId))
 const detail = ref(null)
@@ -984,6 +1008,7 @@ const isOfficial = computed(
 )
 const detailSkills = computed(() => (detail.value && detail.value.skills) || [])
 
+
 const detailTab = ref('ov')
 
 const fullSummary = computed(function () {
@@ -993,6 +1018,7 @@ const fullSummary = computed(function () {
 const bannerSummary = computed(function () {
   return sceneSummary(fullSummary.value, 90)
 })
+
 const sceneVariables = computed(function () {
   var raw = (detail.value && detail.value.preset_custom_fields) || '[]'
   var list = []
@@ -1271,6 +1297,7 @@ function openDetail(id) {
   resetSceneComments()
   loadDetailData(detailId.value)
 }
+
 function onCardOpen(s) {
   if (!s || !s.id) return
   openDetail(s.id)
@@ -1294,6 +1321,7 @@ function loadDetailData(id) {
       detailError.value = (e && e.message) || ''
       detailErrorStatus.value = status
       detailLoading.value = false
+      
       if (status === 400 || status === 422) {
         G.app.showToast(detailErrorText.value)
         backToMarket()
@@ -1316,6 +1344,9 @@ const detailCrumbs = computed(function () {
     { label: tt('scene_detail_title') },
   ]
 })
+
+
+
 
 
 const applyCtx = reactive({
@@ -1371,10 +1402,17 @@ function onApply(s) {
       : typeof s.skills === 'string' && s.skills
         ? s.skills.split(',')
         : []
+  
   var isHw = skillsArr.indexOf('huawei-cloud') >= 0
+  
+  
   showApplyModal(s, owner, repoName, s.display_name || s.name || '', isHw)
 }
+
+
+
 var APPLY_NAME_SUFFIX_LIMIT = 20
+
 function nextSceneName(base, names) {
   return pickSceneName(base, names, {
     suffix: tt('apply_scene_copy_suffix'),
@@ -1389,6 +1427,7 @@ function fetchSceneNames(owner, repoName, cb) {
   var forSceneId = applyCtx.sceneId
   G.API.get('/scenes?repo=' + encodeURIComponent(repoFullOf(owner, repoName)))
     .then(function (d) {
+      
       if (!applyCtx.open || applyCtx.sceneId !== forSceneId) return
       var names = ((d && d.scenes) || []).map(function (x) {
         return x.name || x.display_name || ''
@@ -1409,7 +1448,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.sceneName = sceneName || ''
   applyCtx.sceneNameError = ''
   applyCtx.isHwCloudScene = !!isHwCloudScene
-  applyCtx.workBranch = 'main'
+  applyCtx.workBranch = 'main' 
   applyCtx.branches = [{ name: 'main' }]
   applyCtx.showNewBranch = false
   applyCtx.newBranchName = ''
@@ -1419,6 +1458,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.repoSceneNames = []
   applyCtx.autoRenamed = false
   applyCtx.open = true
+  
   fetchSceneNames(owner, repoName, function (names) {
     if (!applyCtx.open || !applyCtx.sceneId) return
     var want = (applyCtx.sceneName || '').trim()
@@ -1427,9 +1467,11 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
     if (picked) {
       applyCtx.sceneName = picked
     } else {
-      applyCtx.sceneNameError = tt('apply_scene_name_conflict')
+      
+      applyCtx.sceneNameError = tt('apply_scene_name_conflict_inline')
     }
   })
+  
   G.API.get('/scenes/branches/' + owner + '/' + repoName)
     .then(function (b) {
       if (!applyCtx.open) return
@@ -1441,9 +1483,11 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
         : applyCtx.branches[0].name
     })
     .catch(function () {
+      
       applyCtx.branches = [{ name: 'main' }]
       applyCtx.workBranch = 'main'
     })
+  
   if (isHwCloudScene) {
     G.API.get('/settings/credentials')
       .then(function (credData) {
@@ -1456,6 +1500,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
         addField('HUAWEICLOUD_SDK_SK', '', { readOnlyKey: true })
       })
   }
+  
 }
 function addField(name, value, opts) {
   opts = opts || {}
@@ -1517,7 +1562,7 @@ function createBranch() {
       applyCtx.showNewBranch = false
     })
     .catch(function (e) {
-      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || '创建失败')
+      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || G.I18N.t('common.create_failed'))
     })
 }
 function confirmApply() {
@@ -1525,13 +1570,14 @@ function confirmApply() {
     G.app.showToast(td2('dashboard.branch_required') || '工作分支不能为空')
     return
   }
+  
   for (var i = 0; i < applyCtx.fields.length; i++) {
     var f = applyCtx.fields[i]
     if (!f.name) continue
     if (!f.preset && G._cfNameError) {
       var err = G._cfNameError(f.name)
       if (err) {
-        G.app.showToast(err + '（第 ' + (i + 1) + ' 行）')
+        G.app.showToast(tt('scene_line_error', { msg: err, line: i + 1 }))
         return
       }
     }
@@ -1549,6 +1595,7 @@ function confirmApply() {
         preset: !!f.preset,
       }
     })
+  
   var sceneDisplayName = (applyCtx.sceneName || '').trim()
   if (!sceneDisplayName) {
     applyCtx.sceneNameError = tt('apply_scene_name_empty')
@@ -1565,6 +1612,8 @@ function confirmApply() {
     sceneDisplayName
   )
 }
+
+
 const applyGuide = reactive({
   open: false,
   data: { credential: [], missing: [], empty: true },
@@ -1640,17 +1689,19 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         .catch(function (e) {
           console.warn('Advanced options save failed:', e)
           consumeApplyGuide(r, function () {
-            navAfter('（高级选项保存失败）')
+            navAfter(tt('scene_adv_save_failed'))
           })
         })
     })
     .catch(function (e) {
+      
       applyCtx.busy = false
       applyCtx.open = true
       var msg = (e && (e.message || (e.detail && e.detail.message))) || ''
       if (e && e.status === 409 && !applyCtx.autoRenamed) {
         var base = (applyCtx.sceneName || '').trim()
         fetchSceneNames(applyCtx.owner, applyCtx.repoName, function (names) {
+          
           if (!applyCtx.open || applyCtx.autoRenamed) return
           var fixed = nextSceneName(base, names)
           if (fixed && fixed !== base) {
@@ -1659,7 +1710,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
             applyCtx.autoRenamed = true
             confirmApply()
           } else {
-            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict_inline')
           }
         })
         return
@@ -1671,6 +1722,8 @@ function selectRepoAndNav(fullName) {
   return G.API.get('/repos/managed')
     .then(function (d) {
       var repos = d.repos || []
+      
+      
       if (typeof G.app._updateSidebarRepos === 'function') {
         G.app._updateSidebarRepos(repos)
       }
@@ -1680,6 +1733,7 @@ function selectRepoAndNav(fullName) {
       G.app.switchRepo(fullName)
     })
 }
+
 
 const conflict = reactive({ open: false, message: '', fullName: '' })
 function showConflict(message, fullName) {
@@ -1692,6 +1746,7 @@ function gotoRepoScenes() {
   if (conflict.fullName) selectRepoAndNav(conflict.fullName)
   else G.app.nav('dash')
 }
+
 
 const expConfirm = reactive({ open: false, applied: false, fullName: '', sceneId: 0 })
 const expModal = reactive({ open: false, pct: 0, text: '', done: false })
@@ -1780,6 +1835,7 @@ onBeforeUnmount(function () {
 
 onMounted(function () {
   if (detailId.value) {
+    
     G.window._currentView = 'scene-detail'
     detailLoading.value = true
     detailError.value = ''
@@ -1787,6 +1843,7 @@ onMounted(function () {
   } else {
     loadMarket()
   }
+  
   var onPop = function (e) {
     if (e.state && e.state.view === 'scene-detail' && e.state.param != null) {
       const normalized = normalizeDetailId(e.state.param)
@@ -1798,12 +1855,15 @@ onMounted(function () {
     }
   }
   G.window.addEventListener('popstate', onPop)
+  
 })
 </script>
 
 <style scoped>
 .sm__top {
   margin-bottom: 20px;
+  
+
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -1882,6 +1942,7 @@ onMounted(function () {
   outline: none;
 }
 
+ 
 .sm__back {
   margin-bottom: 16px;
 }
@@ -1889,6 +1950,8 @@ onMounted(function () {
   padding: 28px 32px;
   margin-bottom: 20px;
   border-radius: 18px;
+  
+
   background: var(--c);
   border: 1px solid var(--hairline);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -1992,6 +2055,8 @@ onMounted(function () {
   margin: 24px 0 12px;
 }
 .sm__flow-wrap {
+  
+
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -2333,6 +2398,7 @@ onMounted(function () {
   border-radius: 999px;
 }
 
+ 
 .sm__form {
   display: flex;
   flex-direction: column;
@@ -2519,6 +2585,7 @@ onMounted(function () {
 .sm {
   min-height: 100%;
 }
+ 
 .sm__scenename {
   width: 100%;
   box-sizing: border-box;
@@ -2539,11 +2606,13 @@ onMounted(function () {
   color: var(--r);
   line-height: 1.5;
 }
+ 
 .sm__derror-actions {
   display: flex;
   gap: 8px;
   margin-top: 10px;
 }
+ 
 .sm__axis {
   display: flex;
   flex-wrap: wrap;
@@ -2798,6 +2867,7 @@ onMounted(function () {
   justify-content: center;
 }
 
+ 
 .sm--detail .sm__dhead {
   margin-bottom: 14px;
   padding: 20px 24px;
@@ -2882,6 +2952,7 @@ onMounted(function () {
   color: var(--wb-subtle, #86868b);
 }
 .sm--detail .sm__dactions { gap: 8px; }
+ 
 #mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn {
   height: 28px !important;
   min-height: 28px !important;
@@ -3119,6 +3190,9 @@ onMounted(function () {
 </style>
 
 
+
+
+
 <style>
 body .a-modal__mask:has(.sm__modal) {
   background: rgba(0, 0, 0, 0.28);
@@ -3166,6 +3240,7 @@ body .a-modal:has(.sm__modal) .a-modal__footer {
   gap: 8px;
   background: var(--c, #fff);
 }
+ 
 body .a-modal:has(.sm__modal) .a-btn {
   box-sizing: border-box;
   height: 32px;
@@ -3213,6 +3288,7 @@ body .a-modal:has(.sm__modal) .a-btn:focus-visible {
   outline: 2px solid rgba(0, 113, 227, 0.45);
   outline-offset: 1px;
 }
+ 
 body .a-modal:has(.sm__modal) .sm__form {
   gap: 14px;
 }

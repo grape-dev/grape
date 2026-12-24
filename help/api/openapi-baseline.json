@@ -1695,6 +1695,19 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "pr_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional PR number; 0 resets all PR read ledger rows for the repo",
+              "default": 0,
+              "title": "Pr Number"
+            },
+            "description": "Optional PR number; 0 resets all PR read ledger rows for the repo"
           }
         ],
         "responses": {
@@ -7099,7 +7112,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -36554,6 +36567,132 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/lock-hold": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "db lock hold windows (10min buckets, p95/p99/over-threshold)",
+        "description": "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. Series is regression-consistent with the watchdog log samples of the same owner.",
+        "operationId": "obs_lock_hold",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Service"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 6,
+              "title": "Hours"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/incident-issue": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Register the issue covering an incident",
+        "description": "Attach the link of the issue that already covers this incident to the incident ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows inside the 6h family window, so subsequent joint alerts and fallback filing reuse it instead of prompting a duplicate issue. Unknown dedup_key returns 404.",
+        "operationId": "obs_incident_issue_register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentIssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/events": {
       "get": {
         "tags": [
@@ -36621,6 +36760,144 @@
               "type": "string",
               "default": "",
               "title": "Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/pr-family": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Error-family PR patrol (read-only)",
+        "description": "Issue #6727: read-only patrol correlating error-family issue -> fix PR -> promotion PR (dev-* -> dev). Returns a fixed-column table (issue/pr/base/head/age/blocking_codes/parent_pr/needs_action_by), promotion PRs singled out, and alert rows where only the parent PR escalates (children are annotated blocked-on-parent). Idempotent, no write side effects. Scope restricted to the caller's visible repositories; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_pr_family",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "age_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0,
+              "title": "Age Hours"
+            }
+          },
+          {
+            "name": "promotion_age_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0,
+              "title": "Promotion Age Hours"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/pr-family/recurrence": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Error-family recurrence check before filing an issue (read-only)",
+        "description": "Issue #6727: read-only pre-filing check. Given an existing family issue and its repository, returns the existing issue number plus in-flight (not yet merged) PR numbers with create_new=false — backfill the existing issue instead of filing a new one. Reuses the patrol's in-flight PR query; no write side effects.",
+        "operationId": "obs_pr_family_recurrence",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Issue"
             }
           }
         ],
@@ -38646,7 +38923,7 @@
           "devbox"
         ],
         "summary": "Create DevBox sandbox credential via AK/SK auto-provision",
-        "description": "Resolves the DevBox credential source for the current user: an already-bound DevBox API key is reused as-is; otherwise the user's Huawei Cloud AK/SK (from General Settings) is signed against the admin-configured relay endpoint to mint a new DevBox API key. The credential is stored with the standard sandbox credential chain (encrypted) and a validate_cred Worker job is queued. Returns 200 with validation pending (contract-stable): the control plane never calls the sandbox API. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if the credential cannot be stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected is deprecated, always 0 (int), and removed in 2.4.0 (A14 compat window).",
+        "description": "Resolves the DevBox credential source for the current user: an already-bound DevBox API key is reused as-is; otherwise the user's Huawei Cloud AK/SK (from General Settings) is signed against the admin-configured relay endpoint to mint a new DevBox API key. The credential is stored with the standard sandbox credential chain (encrypted) and a validate_cred Worker job is queued. Returns 200 with validation pending (contract-stable): the control plane never calls the sandbox API. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if the credential cannot be stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected is deprecated, always 0 (int), and removed in 2.4.0.",
         "operationId": "devbox_credentials_auto_create",
         "requestBody": {
           "content": {
@@ -42259,6 +42536,94 @@
             ],
             "title": "Codearts Tasks Residual Bytes"
           },
+          "opencode_state_db_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Bytes"
+          },
+          "opencode_state_db_wal_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Wal Bytes"
+          },
+          "opencode_state_db_total_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Total Bytes"
+          },
+          "opencode_state_db_growth_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Growth Bytes"
+          },
+          "opencode_state_db_cleanup_counts": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Cleanup Counts"
+          },
+          "opencode_state_db_bytes_freed_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Bytes Freed Total"
+          },
+          "opencode_state_db_cleanup_failed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Cleanup Failed Total"
+          },
+          "probe_failure_reason_counts": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probe Failure Reason Counts"
+          },
           "proc_orphan_removed_total": {
             "anyOf": [
               {
@@ -42384,6 +42749,72 @@
             "type": "string",
             "title": "Worker Version",
             "default": ""
+          },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
           }
         },
         "type": "object",
@@ -42623,6 +43054,94 @@
             ],
             "title": "Codearts Tasks Residual Bytes"
           },
+          "opencode_state_db_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Bytes"
+          },
+          "opencode_state_db_wal_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Wal Bytes"
+          },
+          "opencode_state_db_total_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Total Bytes"
+          },
+          "opencode_state_db_growth_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Growth Bytes"
+          },
+          "opencode_state_db_cleanup_counts": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Cleanup Counts"
+          },
+          "opencode_state_db_bytes_freed_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Bytes Freed Total"
+          },
+          "opencode_state_db_cleanup_failed_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode State Db Cleanup Failed Total"
+          },
+          "probe_failure_reason_counts": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probe Failure Reason Counts"
+          },
           "proc_orphan_removed_total": {
             "anyOf": [
               {
@@ -42749,6 +43268,72 @@
             "title": "Worker Version",
             "default": ""
           },
+          "policy_untrusted_blocked_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Untrusted Blocked Total"
+          },
+          "policy_deny_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Deny Prompt Injection Total"
+          },
+          "policy_shadow_match_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Shadow Match Total"
+          },
+          "policy_tool_denied_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Tool Denied Total"
+          },
+          "policy_error_prompt_injection_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Prompt Injection Total"
+          },
+          "policy_error_command_guard_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Error Command Guard Total"
+          },
           "engine_uids": {
             "items": {
               "type": "string"
@@ -42785,6 +43370,24 @@
         "type": "object",
         "title": "HostUserBindBody",
         "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
+      "IncidentIssueBody": {
+        "properties": {
+          "dedup_key": {
+            "type": "string",
+            "title": "Dedup Key"
+          },
+          "issue_url": {
+            "type": "string",
+            "title": "Issue Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dedup_key",
+          "issue_url"
+        ],
+        "title": "IncidentIssueBody"
       },
       "InstallHostBody": {
         "properties": {
@@ -48180,7 +48783,7 @@
         },
         "type": "object",
         "title": "DevBoxCredentialCreateResponse",
-        "description": "POST /api/devbox/credentials 响应（HTTP 200）。\n\nA14 契约兼容：``templates_detected`` 是过渡期兼容字段——保留但标记\ndeprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，\n探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /\n``validation_status``。"
+        "description": "POST /api/devbox/credentials 响应（HTTP 200）。\n\n``templates_detected`` 是过渡期兼容字段——保留但标记\ndeprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，\n探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /\n``validation_status``。"
       },
       "DevBoxRevalidateBody": {
         "properties": {
@@ -48219,108 +48822,12 @@
   },
   "x-changelog": {
     "version": "2.3.1rc1",
-    "added": [
-      "/api/a2a/base-sha/resolve",
-      "/api/a2a/cancel",
-      "/api/a2a/supersede",
-      "/api/auth/beta-apply/verified-identities",
-      "/api/authz/api-keys/{token_id}/grants",
-      "/api/authz/api-tokens",
-      "/api/authz/bindings",
-      "/api/authz/capabilities",
-      "/api/authz/decisions",
-      "/api/authz/effective",
-      "/api/authz/key-bindings",
-      "/api/authz/members",
-      "/api/authz/my-bindings",
-      "/api/authz/my-roles",
-      "/api/authz/org-default",
-      "/api/authz/repos",
-      "/api/authz/role-capabilities-batch",
-      "/api/authz/roles",
-      "/api/authz/roles/{role_id}",
-      "/api/authz/roles/{role_id}/capabilities",
-      "/api/authz/simulate",
-      "/api/authz/simulate-key",
-      "/api/authz/simulate-role",
-      "/api/authz/subjects/upsert",
-      "/api/autopilot/executions",
-      "/api/autopilot/executions/{exec_id}/dispatch",
-      "/api/autopilot/executions/{exec_id}/findings",
-      "/api/autopilot/polish",
-      "/api/autopilot/skill-candidates",
-      "/api/autopilot/tasks",
-      "/api/autopilot/tasks/{task_id}",
-      "/api/autopilot/tasks/{task_id}/subscribe",
-      "/api/autopilot/tasks/{task_id}/subscription",
-      "/api/autopilot/tasks/{task_id}/trigger",
-      "/api/chat/file/{conv_id}/{filename}",
-      "/api/chat/tasks/{task_id}/cancel",
-      "/api/devbox/credentials",
-      "/api/devbox/credentials/install-status",
-      "/api/devbox/credentials/revalidate",
-      "/api/devbox/credentials/status",
-      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
-      "/api/git-repo/{owner}/{repo}/review-materials",
-      "/api/issues/{issue_id}/qa-conclusion",
-      "/api/issues/{issue_id}/reactivate",
-      "/api/issues/{issue_id}/workspace/rebuild",
-      "/api/issues/{issue_id}/workspace/repush",
-      "/api/issues/{issue_id}/workspace/reset",
-      "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
-      "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
-      "/api/issues/{owner}/{repo}/scene-options",
-      "/api/obs/plugin-calls",
-      "/api/obs/plugin-calls/summary",
-      "/api/obs/plugin-coverage",
-      "/api/obs/queue-triage",
-      "/api/obs/sandbox-resource",
-      "/api/obs/sandbox-setup",
-      "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
-      "/api/orgs/{org_id}/provision/upgrade",
-      "/api/orgs/{org_id}/transfer-owner",
-      "/api/plugin-market/convert",
-      "/api/plugins/install-requests",
-      "/api/plugins/{name}/status",
-      "/api/repos/favorite",
-      "/api/repos/{owner}/{repo_name}/host-request",
-      "/api/repos/{owner}/{repo_name}/host-user",
-      "/api/repos/{owner}/{repo_name}/rehost",
-      "/api/repos/{owner}/{repo}/host-failure",
-      "/api/repos/{owner}/{repo}/issue-closed-autoclose",
-      "/api/repos/{owner}/{repo}/sre-merge-exempt",
-      "/api/repos/{owner}/{repo}/vcs-role",
-      "/api/runtime/admin/machine-health/{runtime_id}/recalc",
-      "/api/runtime/credentials/{cid}/worker-instances",
-      "/api/runtime/pr-review-anchor",
-      "/api/runtime/runtimes/{runtime_id}/broadcast",
-      "/api/runtime/sandbox-lifecycle-events",
-      "/api/scenes/market/wishes",
-      "/api/scenes/market/{market_id}/comments",
-      "/api/scenes/market/{market_id}/practices",
-      "/api/scenes/market/{market_id}/reaction",
-      "/api/scenes/plugins/{agent_type}",
-      "/api/scenes/skill-scope-repair",
-      "/api/scenes/{scene_id}/custom-env/detect",
-      "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
-      "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
-      "/api/settings/agent-runtimes/{rid}/desired-plugins",
-      "/api/settings/llm-credentials/system-status",
-      "/api/settings/llm-credentials/{cred_id}/toggle",
-      "/api/settings/runtime-credentials/{cid}/max-concurrent",
-      "/api/settings/runtime-credentials/{cid}/repos",
-      "/api/skills/by-id/{skill_id}/copy-to-repo",
-      "/api/tasks/commit-binding",
-      "/api/tasks/preflight",
-      "/api/track/collect",
-      "/api/track/device-token",
-      "/api/version-gate"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
-    "baseline_available": true,
+    "baseline_available": false,
     "breaking": [
       {
         "operationId": "gitrepo_issues_update",
@@ -48535,7 +49042,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 506,
+  "x-endpoint-count": 510,
   "x-groups": [
     "a2a",
     "agents",
@@ -48577,8 +49084,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-23T16:24:58.157983+00:00",
-  "change_reason": "sync PR#4478 onto dev e260c6bee3: worker-pull queue, provider/credential governance, A13 traces/profiles, A14 contract, B2 env config, C3 audit, devbox chain",
-  "updated_at": "2026-12-23T16:25:28.559840+00:00"
+  "x-source-commit": "0b5904898",
+  "x-generated-at": "2026-12-24T09:34:24.997485+00:00",
+  "change_reason": "merge gitcode/dev into dev-cdd-protal 20261224",
+  "updated_at": "2026-12-24T09:36:35.335355+00:00"
 }

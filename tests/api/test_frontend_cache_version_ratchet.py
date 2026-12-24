@@ -9,10 +9,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '456',
+        'all-views.css': '472',
         'api.js': '46',
-        'app.css': '18',
-        'app.js': '391',
+        'app.css': '19',
+        'app.js': '395',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -30,8 +30,8 @@ FROZEN = {
         'repo-search.js': '1',
         'tokens.css': '3',
         'vue.global.prod.min.js': '1',
-        'workbench-navigation.js': '16',
-        'workbench-views.css': '175',
+        'workbench-navigation.js': '20',
+        'workbench-views.css': '176',
         'workbench.css': '49',
         'worker-name.js': '2',
     },
@@ -43,14 +43,14 @@ FROZEN = {
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '18',
+        'app.css': '19',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '18',
+        'app.css': '19',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -129,7 +129,7 @@ def test_register_and_forgot_agree():
 
 
 
-ALL_VIEWS = ('456', '1c35a195c9fab38b')
+ALL_VIEWS = ('472', 'df2591267e04118f')
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
 
@@ -157,7 +157,7 @@ def _all_views_fingerprint() -> str:
     return h.hexdigest()[:16]
 
 
-APP_JS = ('391', 'fdef0540de42942c')
+APP_JS = ('395', '5a295594e64603c1')
 
 def _app_js_fingerprint() -> str:
     import hashlib

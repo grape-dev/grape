@@ -570,8 +570,20 @@
             </template>
           </div>
         </div>
-        <div class="isk-detail-card" v-html="detailCardHtml"></div>
+        <div
+          ref="detailCardEl"
+          class="isk-detail-card"
+          :class="{ 'isk-desc-open': descExpanded, 'isk-desc-overflow': descOverflow }"
+          v-html="detailCardHtml"
+          @click="onDetailCardClick"
+        ></div>
         <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div v-if="descLoadFailed" class="isk-attach-card" role="alert">
+          <div class="isk-card-tt">{{ td('desc_load_failed') }}</div>
+          <button type="button" class="tsk-btn tsk-btn-ghost" @click="retryDetailDescription">
+            {{ t('board.retry') }}
+          </button>
+        </div>
         <div class="isk-attach-card">
           <div class="isk-card-tt">{{ td('attachments') }}</div>
           <div class="isk-attach-list">
@@ -587,7 +599,7 @@
               <span v-else class="isk-attach-clip">📎</span>
               <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
               <span class="isk-muted">{{ formatSize(a.size) }}</span>
-              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
+              <button class="isk-attach-del" @click="deleteAttach(a.filename)">{{ td('delete_attachment') }}</button>
             </div>
           </div>
           <label v-if="detailView.status === 'active'" class="isk-upload-label">
@@ -946,7 +958,7 @@
               </div>
               <div v-if="modal.sceneWarn" class="isk-scene-warn">
                 ⚠️ {{ modal.sceneWarn.reason }}
-                <a @click="goSceneRebind">去换绑 →</a>
+                <a @click="goSceneRebind">{{ td('go_rebind') }}</a>
               </div>
               
               <div v-else-if="modal.sceneHealth.error" class="isk-scene-warn">
@@ -970,7 +982,7 @@
             
             <div v-if="modal.mode !== 'copy'" class="isk-fld">
               <span style="font-size: 12px"
-                >附件 <span class="isk-fld-hint">（可选，创建 Issue 时同步附加）</span></span
+                >{{ td('attachments') }} <span class="isk-fld-hint">{{ td('attach_create_hint') }}</span></span
               >
               <div class="isk-attach-row">
                 <div v-for="(a, i) in createAttachments" :key="i" class="isk-attach-chip">
@@ -981,7 +993,7 @@
                 </div>
               </div>
               <label class="isk-upload-label">
-                ⬆ 添加附件
+                ⬆ {{ td('upload_attach') }}
                 <input type="file" multiple style="display: none" @change="onModalAttachSelect" />
               </label>
             </div>
@@ -1003,11 +1015,12 @@
 
 <script setup>
 import {
-  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+
 import {
   repoKeyOf,
   sameRepo,
@@ -1015,6 +1028,7 @@ import {
   resolveViewMode,
   repoLabel as formatRepoLabel,
 } from '../lib/repo-scope.js'
+
 import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
@@ -1025,11 +1039,15 @@ import {
   aggregateBoardTasks,
   decideBoardRound,
 } from '../lib/boardRound.js'
+
 import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGuard.js'
+
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
+
 import { eventDisplay, receiptOriginSeq } from '../lib/event-receipt-status.js'
 
 const G = globalThis
+
 
 const StatusIcon = (props) => {
   const k = props.k
@@ -1044,16 +1062,20 @@ const StatusIcon = (props) => {
   return h('svg', { class: ['isk-board-status', 'isk-status-' + k], viewBox: '0 0 16 16', 'aria-hidden': 'true' }, children)
 }
 
+
 const VIEW_MODE_KEY = 'tasks_view_mode'
+
 const VIEW_MODE_REPO_KEY = 'tasks_view_mode_repo'
 function loadViewMode() {
   try {
+    
     return resolveViewMode(
       localStorage.getItem(VIEW_MODE_KEY),
       String(localStorage.getItem(VIEW_MODE_REPO_KEY) || ''),
       currentRepoKey(),
     )
   } catch (e) {
+     
   }
   return 'mine'
 }
@@ -1064,18 +1086,24 @@ function saveViewMode(mode) {
       localStorage.setItem(VIEW_MODE_REPO_KEY, currentRepoKey())
     }
   } catch (e) {
+     
   }
 }
 
 const loaded = ref(false)
 const props = defineProps({ initialParam: { type: [String, Number], default: null } })
-const tasks = ref([])
-const detailView = ref(null)
+const tasks = ref([]) 
+const detailView = ref(null) 
+const detailCardEl = ref(null)
+const descExpanded = ref(false)
+const descOverflow = ref(false)
 const query = ref('')
 const queryDraft = ref('')
-const page = ref(1)
-const taskView = ref('board')
-const viewMode = ref(loadViewMode())
+const page = ref(1) 
+const taskView = ref('board') 
+const viewMode = ref(loadViewMode()) 
+
+
 const repoScopeKey = ref(currentRepoKey())
 const sortOrder = ref('desc')
 const filterStatuses = ref([])
@@ -1087,12 +1115,16 @@ const creatorExpanded = ref(false)
 const sceneExpanded = ref(false)
 const sceneQuery = ref('')
 const sceneOptions = ref([])
+
+
 let sceneOptionsRepo = ''
 const loadError = ref('')
+
 const sessionExpired = ref(false)
 let pollFailures = 0
 let pollIntervalMs = POLL_INTERVAL_MS
 const attachments = reactive({ state: 'idle', list: [] })
+const descLoadFailed = ref(false)
 const pipeline = reactive({
   loading: false,
   data: null,
@@ -1109,15 +1141,19 @@ let deployLongPressTimer = null
 let pollTimer = null
 const PAGE_SIZES = [10, 20, 50, 100]
 const DEFAULT_PAGE_SIZE = 10
-const SERVER_PAGE = 20
-const pageSize = ref(DEFAULT_PAGE_SIZE)
-const gotoDraft = ref('1')
-const tasksHasMore = ref(false)
-const tasksTotal = ref(null)
+const SERVER_PAGE = 20 
+const pageSize = ref(DEFAULT_PAGE_SIZE) 
+const gotoDraft = ref('1') 
+const tasksHasMore = ref(false) 
+const tasksTotal = ref(null) 
 const tasksLoading = ref(false)
-let taskReqSeq = 0
+let taskReqSeq = 0 
+
+
 let _silentAbortRetried = false
-const listScrollEl = ref(null)
+const listScrollEl = ref(null) 
+
+
 
 const TASK_DEFAULTS = {
   page_title: '需求',
@@ -1170,6 +1206,7 @@ const TASK_DEFAULTS = {
   'agent_status.skipped': '已跳过',
   pipeline_scene: '流水线',
   event_history: '事件历史',
+  
   retry_badge: '已重派',
   stalled_badge: '停滞留痕',
   blocked_badge: '阻塞留痕',
@@ -1186,7 +1223,10 @@ const TASK_DEFAULTS = {
   task_cancelled_toast: '任务已取消',
   task_resumed_toast: '任务已恢复',
   operation_failed: '操作失败：{msg}',
+  
   'dispatch.personal_hint': '个人空间无组织派发',
+  
+  
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -1204,11 +1244,14 @@ const ISSUE_DEFAULTS = {
   'detail.view_issue': '查看 Issue ↗',
   'detail.go_conversation': '进入对话',
   'detail.copy_task': '复制需求',
+  'detail.expand_desc': '展开全部',
+  'detail.collapse_desc': '收起',
   'cross_pipeline.handoff_btn': '移交到其他流水线',
   attachments: '附件',
   no_attachments: '暂无附件',
   upload_attach: '上传附件',
   attach_load_failed: '附件加载失败',
+  desc_load_failed: '描述加载失败',
   deploy_hint: '部署地址（可选）',
   deploy_placeholder: 'https://...',
   'cross_pipeline.issue_label': '需求',
@@ -1224,6 +1267,7 @@ const ISSUE_DEFAULTS = {
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
+  
   'pr_intervention.pr_merged': '已合入',
   'pr_intervention.pr_open': '开放中',
   'pr_intervention.pr_closed': '已关闭',
@@ -1259,6 +1303,7 @@ const ISSUE_DEFAULTS = {
   'pr_intervention.err_dispose_failed': '处置登记失败，请重试',
   'pr_intervention.err_repo_unresolved': '无法确定仓库，不能读取失败诊断',
   'pr_intervention.err_diag_failed': '读取失败诊断失败',
+  
   'pr_intervention.action_verify_merged': '补验合入版本',
   'pr_intervention.action_investigate_schedule': '排查调度异常',
   'pr_intervention.action_mark_disposed': '已有补验证据，标记已处置',
@@ -1293,6 +1338,7 @@ function t(key, params) {
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : TASK_DEFAULTS[key] || key
 }
+
 function dispatchTargetError(tgt) {
   const err = String((tgt && tgt.error) || '')
   const m = /^sre_failed:([a-z_]+)$/.exec(err)
@@ -1303,6 +1349,8 @@ function td(key, params) {
   const full = 'issues.' + key
   const v = G.I18N.t(full, params)
   if (v && v !== full) return v
+  
+  
   const alt = key.indexOf('.') === -1 ? 'detail.' + key : key.replace(/^detail\./, '')
   return ISSUE_DEFAULTS[key] || ISSUE_DEFAULTS[alt] || key
 }
@@ -1315,14 +1363,13 @@ function tp(key, params) {
   return v && v !== full ? v : key
 }
 function tc(key) {
-  const map = {
-    save: '保存',
-    cancel: '取消',
-    loading: '加载中...',
-    confirm: '确认',
-  }
-  return map[key] || key
+  const full = 'common.' + key
+  const v = G.I18N.t(full)
+  return v && v !== full ? v : key
 }
+
+
+
 
 function API() {
   return G.API
@@ -1339,17 +1386,23 @@ function vcsUrl(repoKey, path) {
 function bareRepo(rk) {
   return stripRepoPrefix(rk)
 }
+
+
 function repoLabel(rk) {
   return formatRepoLabel(rk, G.window && G.window.platformLabel)
 }
 function currentRepoKey() {
   return repoKeyOf(currentRepo())
 }
+
+
 function cardOwner(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee || tk.creator || ''
   return tk.creator || tk.assignee || ''
 }
+
+
 function cardOwnerNickname(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee ? tk.assignee_nickname || '' : tk.creator_nickname || ''
@@ -1376,6 +1429,11 @@ function esc(s) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
+
+
+
+
+
 function isSystemTraceEvent(e) {
   return !!(e && e.is_trace === true)
 }
@@ -1384,14 +1442,17 @@ function traceKindLabel(kind) {
   if (kind === 'blocked') return t('blocked_badge')
   return t('retry_badge')
 }
+
 function receiptLabel(key) {
   const full = 'events.' + key
   const v = G.I18N.t(full)
   return v && v !== full ? v : key
 }
+
 function traceBadges(e) {
   const marks = e && e.trace_marks
   if (!marks || typeof marks !== 'object') {
+    
     return e && e.retry_count > 0
       ? ' <span class="isk-retry-badge">↻ ' + esc(t('retry_badge')) + ' ×' + Number(e.retry_count) + '</span>'
       : ''
@@ -1407,6 +1468,7 @@ function currentRepo() {
   const a = app()
   return a && a.currentRepo ? a.currentRepo() : null
 }
+
 function fmtEventTime(utcStr) {
   if (!utcStr) return ''
   const local = fmtLocal(utcStr)
@@ -1416,10 +1478,10 @@ function fmtEventTime(utcStr) {
   let diff = Date.now() - d.getTime()
   if (diff < 0) diff = 0
   const mins = Math.floor(diff / 60000)
-  if (mins < 1) return '刚刚'
-  if (mins < 60) return mins + '分钟前'
+  if (mins < 1) return td('time_just_now')
+  if (mins < 60) return td('time_minutes_ago', { n: mins })
   const hours = Math.floor(mins / 60)
-  if (hours < 24) return hours + '小时前'
+  if (hours < 24) return td('time_hours_ago', { n: hours })
   const pad = (n) => String(n).padStart(2, '0')
   return (
     pad(d.getMonth() + 1) +
@@ -1437,6 +1499,7 @@ function formatSize(bytes) {
   return (bytes / 1024 / 1024).toFixed(1) + 'MB'
 }
 
+
 function sortPrefKey() {
   const repo = currentRepo()
   return 'task_sort_' + (repo ? repo.fullName : 'all')
@@ -1446,12 +1509,14 @@ function loadSortPref() {
     const saved = JSON.parse(G.localStorage.getItem(sortPrefKey()) || '{}')
     if (saved.order === 'asc' || saved.order === 'desc') sortOrder.value = saved.order
   } catch (e) {
+     
   }
 }
 function saveSortPref() {
   try {
     G.localStorage.setItem(sortPrefKey(), JSON.stringify({ order: sortOrder.value, mode: 'time' }))
   } catch (e) {
+     
   }
 }
 function toggleSort() {
@@ -1461,9 +1526,11 @@ function toggleSort() {
   loadTasks()
 }
 
+
 function mapStatusL(tk) {
   if (tk.status === 'cancelled') return 'cancelled'
   if (tk.status === 'failed') return 'failed'
+  
   if (tk.status === 'disposed') return 'done'
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
@@ -1472,6 +1539,10 @@ function mapStatusL(tk) {
   if (tk.status === 'processing') return 'in_progress'
   return 'pending'
 }
+
+
+
+
 const STATUS_VIEW_MAP = {
   pending: { api: ['active'], labelKey: 'status.tag_pending', fallback: '待处理', strip: true },
   in_progress: { api: ['active', 'processing'], labelKey: 'status.tag_processing', fallback: '处理中', strip: true },
@@ -1487,12 +1558,14 @@ function viewStatusLabel(k) {
   const raw = t(v.labelKey) || v.fallback
   return v.strip ? stripTag(raw) : raw
 }
+
 const TASK_STATUS_TO_API = Object.fromEntries(
   Object.entries(STATUS_VIEW_MAP).map(([k, v]) => [k, v.api])
 )
 function stripTag(v) {
   return String(v || '').replace(/<[^>]*>/g, '')
 }
+
 const STATUS_LABELS = computed(() => {
   const out = {}
   Object.keys(STATUS_VIEW_MAP).forEach((k) => {
@@ -1500,6 +1573,8 @@ const STATUS_LABELS = computed(() => {
   })
   return out
 })
+
+
 
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
@@ -1512,6 +1587,8 @@ const STAGE_LABELS = computed(() => ({
   created: '—',
   '': '—',
 }))
+
+
 const STAGE_COLORS = {
   vod: 'var(--pk)',
   issue: 'var(--r)',
@@ -1522,6 +1599,7 @@ const STAGE_COLORS = {
   done: 'var(--g)',
   '': 'var(--t3)',
 }
+
 function isTerminal(status) {
   return status === 'completed' || status === 'cancelled' || status === 'failed' || status === 'disposed'
 }
@@ -1534,9 +1612,13 @@ function statusInfo(tk) {
     pending_review: { ic: '◉', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
     done: { ic: '✓', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
     cancelled: { ic: '✕', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
+    
     failed: { ic: '!', cls: 'tsk-tag-f', rIc: 'tsk-ic-f' },
   }
   const c = m[ms] || m.pending
+  
+  
+  
   const disposed = tk.status === 'disposed'
   return {
     ic: disposed ? '⊘' : c.ic,
@@ -1547,6 +1629,7 @@ function statusInfo(tk) {
   }
 }
 
+
 const tasksById = computed(() => {
   const m = {}
   tasks.value.forEach((tk) => {
@@ -1554,6 +1637,7 @@ const tasksById = computed(() => {
   })
   return m
 })
+
 watch(
   tasksById,
   function (m) {
@@ -1567,6 +1651,7 @@ const filtered = computed(() => {
     list = list.filter((tk) => filterStatuses.value.includes(mapStatusL(tk)))
   }
   if (filterAssignees.value.length > 0) {
+    
     list = list.filter((tk) => filterAssignees.value.includes(cardOwner(tk)))
   }
   if (filterScene.value) {
@@ -1596,11 +1681,18 @@ const filtered = computed(() => {
   }
   return list
 })
+
+
+
+
 function repoOf() {
   return currentRepo()
 }
+
 const serverPagedView = computed(() => taskView.value === 'list' && !!repoOf())
+
 const boardPagedView = computed(() => taskView.value === 'board' && !!repoOf())
+
 const totalPages = computed(() => {
   if (serverPagedView.value) {
     if (tasksTotal.value !== null) return Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
@@ -1609,7 +1701,7 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
 })
 const pageRows = computed(() => {
-  if (serverPagedView.value) return filtered.value
+  if (serverPagedView.value) return filtered.value 
   const s = (page.value - 1) * pageSize.value
   return filtered.value.slice(s, s + pageSize.value)
 })
@@ -1620,6 +1712,7 @@ const pagerTotal = computed(() => {
   return serverPagedView.value ? Number(tasksTotal.value || 0) : filtered.value.length
 })
 const pagerVisible = computed(() => pagerTotal.value > 0 || pageRows.value.length > 0)
+
 const pageNums = computed(() => {
   const tp = totalPages.value
   if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
@@ -1646,8 +1739,12 @@ const statusOpts = computed(() => [
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
 )
+
+
+
 const FILTER_PREF_PREFIX = 'task_filter_'
 let filterCreators = new Set()
+
 let reconcilePending = false
 function filterPrefKey() {
   const repo = currentRepo()
@@ -1675,10 +1772,12 @@ function loadFilters() {
         ]
       : []
   } catch (e) {
+     
   }
   reconcilePending = filterAssignees.value.length > 0
 }
 function saveFilters() {
+  
   assignees.value.forEach((a) => filterCreators.add(a))
   try {
     G.localStorage.setItem(
@@ -1690,8 +1789,12 @@ function saveFilters() {
       })
     )
   } catch (e) {
+     
   }
 }
+
+
+
 function reconcileRestoredFilters() {
   if (!reconcilePending) return
   reconcilePending = false
@@ -1722,6 +1825,7 @@ const filterSummary = computed(() => {
   }
   return parts.length ? t('filter_summary', { text: parts.join(' · ') }) : ''
 })
+
 const sceneOptionRows = computed(() => {
   const needle = sceneQuery.value.trim().toLowerCase()
   const rows = sceneOptions.value.filter((s) => s && s.id)
@@ -1759,6 +1863,7 @@ function countScene(id) {
 function toggleFilterScene(id) {
   filterScene.value = filterScene.value === id ? '' : id
   page.value = 1
+  
   if (repoOf()) resetAndLoad()
   else loadTasks()
 }
@@ -1767,6 +1872,8 @@ function clearSceneFilter() {
   page.value = 1
   if (repoOf()) resetAndLoad()
 }
+
+
 function syncSceneOptions(list) {
   const repo = repoOf()
   const key = repo ? repo.repoKey || repo.fullName || '' : ''
@@ -1784,6 +1891,7 @@ function toggleFilterStatus(k) {
   else filterStatuses.value.push(k)
   saveFilters()
   page.value = 1
+  
   resetAndLoad()
 }
 function toggleFilterAssignee(a) {
@@ -1792,7 +1900,7 @@ function toggleFilterAssignee(a) {
   else filterAssignees.value.push(a)
   saveFilters()
   page.value = 1
-  resetAndLoad()
+  resetAndLoad() 
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
@@ -1818,6 +1926,7 @@ function clearAllFilters() {
 function switchTaskView(k) {
   taskView.value = k
   page.value = 1
+  
   resetAndLoad()
 }
 function scrollListTop() {
@@ -1862,17 +1971,21 @@ function onPageSizeChange(ev) {
 function applySearch() {
   query.value = queryDraft.value
   page.value = 1
+  
   if (serverPagedView.value) resetAndLoad()
 }
 function switchViewMode(mode) {
   if (viewMode.value === mode) return
   viewMode.value = mode
-  saveViewMode(mode)
+  saveViewMode(mode) 
   page.value = 1
+  
+  
   filterScene.value = ''
   sceneQuery.value = ''
   resetAndLoad()
 }
+
 
 const boardCols = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending },
@@ -1894,6 +2007,11 @@ const boardGrouped = computed(() => {
   return grouped
 })
 
+
+
+
+
+
 const BOARD_CURSOR_OF_COL = {
   pending: 'active_flow',
   in_progress: 'active_flow',
@@ -1903,6 +2021,8 @@ const BOARD_CURSOR_OF_COL = {
   cancelled: 'cancelled',
   failed: 'failed',
 }
+
+
 const BOARD_CURSOR_STATUSES = {
   active_flow: [...new Set([...TASK_STATUS_TO_API.pending, ...TASK_STATUS_TO_API.in_progress])].join(','),
   awaiting_input: TASK_STATUS_TO_API.awaiting_input.join(','),
@@ -1911,11 +2031,12 @@ const BOARD_CURSOR_STATUSES = {
   cancelled: TASK_STATUS_TO_API.cancelled.join(','),
   failed: TASK_STATUS_TO_API.failed.join(','),
 }
-const colCursor = reactive({})
-const boardEpoch = ref(0)
-const boardRound = shallowRef(null)
-const boardRefreshFailed = ref(false)
-const boardFrameId = ref('')
+const colCursor = reactive({}) 
+
+const boardEpoch = ref(0) 
+const boardRound = shallowRef(null) 
+const boardRefreshFailed = ref(false) 
+const boardFrameId = ref('') 
 function boardFrameIdNow() {
   const repo = repoOf()
   const repoKey = repo
@@ -1931,10 +2052,12 @@ function boardFrameIdNow() {
   ])
 }
 function resetBoardCursors() {
-  boardEpoch.value += 1
+  boardEpoch.value += 1 
   Object.keys(BOARD_CURSOR_STATUSES).forEach((k) => {
     colCursor[k] = { page: 1, hasMore: true, loading: false, total: null, seq: 0 }
   })
+  
+  
   const fk = boardFrameIdNow()
   if (fk !== boardFrameId.value) {
     boardFrameId.value = fk
@@ -1945,9 +2068,11 @@ function resetBoardCursors() {
   gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  boardRefreshFailed.value = false
+  boardRefreshFailed.value = false 
 }
-resetBoardCursors()
+resetBoardCursors() 
+
+
 function resetRepoScopedState(nextRepoKey) {
   repoScopeKey.value = String(nextRepoKey || '')
   taskReqSeq += 1
@@ -1975,6 +2100,8 @@ function resetRepoScopedState(nextRepoKey) {
   sceneQuery.value = ''
   sceneOptions.value = []
   sceneOptionsRepo = ''
+  
+  
   viewMode.value = 'mine'
   saveViewMode(viewMode.value)
   resetBoardCursors()
@@ -1991,6 +2118,7 @@ function boardCursorOf(colKey) {
 function mergeBoardItems(items) {
   const repoKey = currentRepoKey()
   const byId = {}
+  
   tasks.value = scopeTasks(tasks.value, repoKey)
   tasks.value.forEach((t) => {
     byId[t.id] = t
@@ -2004,6 +2132,7 @@ function mergeBoardItems(items) {
     if (upd) detailView.value = upd
   }
 }
+
 function boardFetch(key, opts) {
   if (syncRepoContext()) return Promise.resolve()
   const repo = repoOf()
@@ -2012,12 +2141,16 @@ function boardFetch(key, opts) {
   if (!repo || !cur) return Promise.resolve()
   const merge = !!(opts && opts.merge)
   const round = (opts && opts.round) || null
+  
   if (sessionExpired.value) {
     if (round) abandonBoardRound(round)
     return Promise.resolve()
   }
-  const epoch = boardEpoch.value
+  const epoch = boardEpoch.value 
   if (cur.loading) {
+    
+    
+    
     if (round) {
       round.failed = true
       round.error = new Error('column still loading: ' + key)
@@ -2025,11 +2158,13 @@ function boardFetch(key, opts) {
     }
     return Promise.resolve()
   }
+  
   if (!merge && !round && boardRound.value) return Promise.resolve()
   if (!merge && !round && !cur.hasMore) return Promise.resolve()
   cur.loading = true
   const seq = ++cur.seq
   const page = merge ? 1 : cur.page
+  
   const baseMine =
     viewMode.value === 'mine'
       ? '/issues/mine?status=&repo_key=' + encodeURIComponent(repo.repoKey || (repo.owner + '/' + repo.name))
@@ -2051,20 +2186,25 @@ function boardFetch(key, opts) {
   return API()
     .get(url)
     .then(function (d) {
-      if (epoch !== boardEpoch.value) return
-      if (seq !== cur.seq) return
+      if (epoch !== boardEpoch.value) return 
+      if (seq !== cur.seq) return 
       if (repoKey !== currentRepoKey()) {
+        
         syncRepoContext()
         return
       }
       cur.loading = false
-      notePollSuccess()
+      notePollSuccess() 
       syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
+      
       if (!merge || round) cur.page = page + 1
       cur.hasMore = !!d.has_more
       cur.total = d.total === null || d.total === undefined ? null : d.total
       if (round) {
+        
+        
+        
         round.items[key] = items
         if (round.progressive && items.length) {
           mergeBoardItems(items)
@@ -2079,7 +2219,7 @@ function boardFetch(key, opts) {
       loadError.value = ''
     })
     .catch(function (e) {
-      if (epoch !== boardEpoch.value) return
+      if (epoch !== boardEpoch.value) return 
       if (seq !== cur.seq) return
       if (repoKey !== currentRepoKey()) {
         syncRepoContext()
@@ -2090,6 +2230,9 @@ function boardFetch(key, opts) {
         if (round) abandonBoardRound(round)
         return
       }
+      
+      
+      
       if (isAuthError(e) || sessionExpired.value) {
         if (round) abandonBoardRound(round)
         markSessionExpired()
@@ -2099,7 +2242,7 @@ function boardFetch(key, opts) {
         if (round) abandonBoardRound(round)
         return
       }
-      notePollFailure(e)
+      notePollFailure(e) 
       if (round) {
         round.failed = true
         round.error = e
@@ -2110,6 +2253,9 @@ function boardFetch(key, opts) {
       loaded.value = true
     })
 }
+
+
+
 const takeovers = ref({})
 function loadTakeovers() {
   const repo = currentRepo()
@@ -2156,12 +2302,15 @@ function abortTakeover(tk) {
   })
 }
 function loadBoardAll(opts) {
+  
   const round =
     opts && opts.round
       ? opts.round
       : opts && opts.merge
         ? null
         : createBoardRound(Object.keys(BOARD_CURSOR_STATUSES))
+  
+  
   if (round) {
     round.progressive = !tasks.value.length
     boardRound.value = round
@@ -2172,8 +2321,9 @@ function loadBoardAll(opts) {
     )
   )
 }
+
 function commitBoardRound(round) {
-  if (round !== boardRound.value) return
+  if (round !== boardRound.value) return 
   boardRound.value = null
   const decision = decideBoardRound(round, {
     inBoardView: boardPagedView.value && G.window._currentView === 'tasks',
@@ -2188,11 +2338,12 @@ function commitBoardRound(round) {
     return
   }
   if (decision.action === 'keep') {
-    boardRefreshFailed.value = true
+    boardRefreshFailed.value = true 
     return
   }
   const agg = aggregateBoardTasks(Object.keys(BOARD_CURSOR_STATUSES).map((k) => round.items[k]))
-  tasks.value = agg.list
+  
+  tasks.value = agg.list 
   tasks.value = scopeTasks(tasks.value, currentRepoKey())
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
@@ -2203,6 +2354,7 @@ function commitBoardRound(round) {
   boardRefreshFailed.value = false
   reconcileRestoredFilters()
 }
+
 function abandonBoardRound(round) {
   if (!round || round !== boardRound.value) return
   round.aborted = true
@@ -2212,6 +2364,7 @@ function retryBoardRefresh() {
   resetBoardCursors()
   loadBoardAll()
 }
+
 function onBoardScroll(colKey, ev) {
   if (!boardPagedView.value) return
   const el = ev && ev.target
@@ -2220,6 +2373,8 @@ function onBoardScroll(colKey, ev) {
     boardFetch(BOARD_CURSOR_OF_COL[colKey])
   }
 }
+
+
 function boardColCount(colKey) {
   const loadedN = boardGrouped.value[colKey] ? boardGrouped.value[colKey].length : 0
   if (!boardPagedView.value) return String(loadedN)
@@ -2237,6 +2392,7 @@ function isRunning(tk) {
     ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
   )
 }
+
 function hasStage(tk) {
   return !!tk.stage && tk.stage !== 'created'
 }
@@ -2252,6 +2408,8 @@ function stageStyle(tk) {
   return { color: c, background: 'color-mix(in srgb, ' + c + ' 9%, transparent)' }
 }
 function radarBg(tk) {
+  
+  
   const c = stageColor(tk)
   return {
     background:
@@ -2260,10 +2418,13 @@ function radarBg(tk) {
   }
 }
 
+
 const detailTarget = computed(() => detailView.value)
 const detailCardHtml = computed(() => {
   const tk = detailTarget.value
   if (!tk || tk.is_pr_event) return ''
+  
+  
   const ms = mapStatusL(tk)
   const isDone = ms === 'done'
   const isProc = ms === 'in_progress'
@@ -2305,6 +2466,7 @@ const detailCardHtml = computed(() => {
     : ''
   const issueLink = vcsUrl(tk.repo_key, (tk.is_pr ? '/pull/' : '/issues/') + tk.issue_number)
   const stageC = stageColor(tk)
+  
   return `
     <div class="isk-card isk-card-rel">
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b><span class="tsk-tag isk-status-${ms}">${esc(tagText)}</span></b></div>
@@ -2317,13 +2479,20 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(t('task_mode'))}</span><b>${subtaskBadge}${esc(parentIssue)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.created_at'))}</span><b>${esc(fmtLocal(tk.created_at).substring(0, 16))}</b></div>
       ${tk.completed_at ? `<div class="isk-row"><span>${esc(td('detail.completed_at'))}</span><b>${esc(fmtLocal(tk.completed_at).substring(0, 16))}</b></div>` : ''}
-      ${tk.task_description ? `<div class="isk-row"><span>${esc(td('detail.no_description') || '任务描述')}</span><b class="isk-desc">${esc(tk.task_description)}</b></div>` : ''}
+      ${tk.task_description ? `<div class="isk-row isk-row-desc"><span>${esc(td('detail.no_description') || '任务描述')}</span><div class="isk-desc-wrap"><b class="isk-desc">${esc(tk.task_description)}</b><button type="button" class="isk-desc-toggle" data-isk-desc-toggle aria-expanded="false"><span class="isk-desc-toggle-more">${esc(td('detail.expand_desc'))}</span><span class="isk-desc-toggle-less">${esc(td('detail.collapse_desc'))}</span></button></div></div>` : ''}
     </div>`
 })
 
+
 const agentStatusCardHtml = computed(() => {
   const tk = detailTarget.value
+  
   if (!tk || tk.is_pr_event) return ''
+  
+  
+  
+  
+  
   const sameTask = !!pipeline.data && String(pipeline.taskId) === String(tk.id)
   const freshNodes = sameTask ? pipeline.data.nodes || [] : []
   const frameNodes =
@@ -2365,6 +2534,10 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
+    
+    
+    
+    
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
     const clickable = (isRunningS || isCompletedS || isFailedS) && seq
@@ -2381,6 +2554,10 @@ const agentStatusCardHtml = computed(() => {
   html += '</div></div>'
   return html
 })
+
+
+
+
 
 const reviewBannerHtml = computed(() => {
   const data = pipelineData()
@@ -2429,7 +2606,10 @@ const reviewBannerHtml = computed(() => {
   return html
 })
 
+
 function pipelineData() {
+  
+  
   const tk = detailTarget.value
   if (tk && pipeline.taskId !== null && String(pipeline.taskId) !== String(tk.id)) return {}
   return pipeline.data || {}
@@ -2439,23 +2619,12 @@ const pipelineCardHtml = computed(() => {
   const nodes = data.nodes || []
   const events = data.events || []
   if (!nodes.length && !events.length) return ''
-  const sourceIssue =
-    data.source_issue_number ||
-    (data.carried_context && data.carried_context.source_issue_number) ||
-    ''
-  const sourceScene =
-    (data.carried_context && data.carried_context.source_scene_name) ||
-    (data.carried_context && data.carried_context.source_scene_id) ||
-    ''
   let html = ''
-  if (nodes.length > 0 || sourceIssue || data.failed_node_name) {
-    html += '<div class="isk-card isk-card-click" data-isk-act="pipepage">'
-    html += '<div class="isk-card-tt">' + esc(t('pipeline_scene')) + '</div>'
-    if (sourceIssue) {
-      let label = '⇄ 接续自 #' + sourceIssue
-      if (sourceScene) label += '（' + sourceScene + '）'
-      html += `<div class="isk-contin">${label}</div>`
-    }
+  
+  if (nodes.length > 0 || data.failed_node_name) {
+    html += '<div class="isk-card">'
+    html += '<div class="isk-card-tt" data-isk-noop="1">' + esc(t('pipeline_scene')) + '</div>'
+    
     if (data.failed_node_name) {
       html +=
         '<div style="font-size:11px;color:var(--r);background:rgba(255,59,48,.08);' +
@@ -2465,6 +2634,7 @@ const pipelineCardHtml = computed(() => {
         esc(String(data.failed_node_name)) +
         '</div>'
     }
+    
     if (nodes.length > 0) {
       html += '<div class="isk-flowbar">'
       nodes.forEach(function (n, i) {
@@ -2472,6 +2642,7 @@ const pipelineCardHtml = computed(() => {
         const isCompleted = ns === 'completed' || ns === 2
         const isCurrent = ns === 'current' || ns === 1
         const isFailed = ns === 'failed' || ns === 3
+        
         const isPassedFail = ns === 'failed_passed' || ns === 6
         const isCancelledN = ns === 'cancelled' || ns === 4
         const isSkipped = ns === 'skipped' || ns === 5
@@ -2501,15 +2672,14 @@ const pipelineCardHtml = computed(() => {
                   : isSkipped
                     ? 'var(--t3)'
                     : 'var(--chip-bg)'
+        
         const pulseCls = isCurrent ? ' isk-pulse' : ''
         const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
+        
         const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
-        const clickAttr = clickable
-          ? nodeSeq
-            ? ` data-isk-jump="${nodeSeq}"`
-            : ' data-isk-act="pipepage"'
-          : ''
-        const cursor = clickable ? ';cursor:pointer' : ''
+        const jumpable = clickable && !!nodeSeq
+        const clickAttr = jumpable ? ` data-isk-jump="${nodeSeq}"` : ' data-isk-noop="1"'
+        const cursor = jumpable ? ';cursor:pointer' : ''
         const icon = isCompleted
           ? '✓'
           : isFailed
@@ -2521,7 +2691,7 @@ const pipelineCardHtml = computed(() => {
                 : isSkipped
                   ? '–'
                   : i + 1
-        html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
+        html += `<div class="isk-fnode"${clickAttr} style="cursor:${jumpable ? 'pointer' : 'default'}">`
         html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
         html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
         if (isPassedFail) {
@@ -2540,6 +2710,7 @@ const pipelineCardHtml = computed(() => {
     }
     html += '</div>'
   }
+  
   html += '<div class="isk-card">'
   html += '<div class="isk-card-tt">' + esc(t('event_history')) + '</div>'
   html += '<table class="isk-evtable"><thead><tr>'
@@ -2547,6 +2718,8 @@ const pipelineCardHtml = computed(() => {
   html += `<th>${esc(t('ev_col_time'))}</th>`
   html += `<th>${esc(t('ev_col_event'))}</th>`
   html += '</tr></thead><tbody>'
+  
+  
   const _visibleSeq = {}
   events.forEach(function (e) {
     if (!isSystemTraceEvent(e)) _visibleSeq[String(e.seq)] = true
@@ -2554,6 +2727,7 @@ const pipelineCardHtml = computed(() => {
   const _rows = []
   events.forEach(function (e) {
     if (isSystemTraceEvent(e)) {
+      
       if (eventDisplay(e).isReceipt) {
         _rows.push({ e: e, trace: true })
         return
@@ -2568,6 +2742,8 @@ const pipelineCardHtml = computed(() => {
   _rows.forEach(function (row) {
     const e = row.e
     const isTrace = !!row.trace
+    
+    
     const ds = eventDisplay(e)
     const statusCol = ds.isReceipt ? ds.color : (e.status === 'completed'
         ? 'var(--g)'
@@ -2591,11 +2767,14 @@ const pipelineCardHtml = computed(() => {
         ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
         : ''
     const retryBadge = traceBadges(e)
+    
+    
     const originSeq = isTrace
       ? (ds.isReceipt ? receiptOriginSeq(e) : Number(e.origin_event_seq) || 0)
       : 0
     const evSeq = originSeq > 0 ? originSeq : e.seq || ''
     const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
+    
     const typeLabel = isTrace
       ? (ds.isReceipt ? receiptLabel(ds.labelKey) : traceKindLabel(e.trace_kind)) +
         (originSeq > 0 ? ' → #' + originSeq : '')
@@ -2619,6 +2798,8 @@ const pipelineCardHtml = computed(() => {
   html += '</tbody></table></div>'
   return html
 })
+
+
 const detailPipelineError = computed(() => {
   const tk = detailTarget.value
   return (
@@ -2666,17 +2847,16 @@ const pipelineFallback = computed(() => {
   }
   return ''
 })
+
 function onPipelineClick(ev) {
+  if (ev.target.closest('[data-isk-noop]')) {
+    ev.stopPropagation()
+    return
+  }
   const jump = ev.target.closest('[data-isk-jump]')
   if (jump) {
     ev.stopPropagation()
     jumpToNodeEvent(Number(jump.dataset.iskJump))
-    return
-  }
-  const act = ev.target.closest('[data-isk-act="pipepage"]')
-  if (act) {
-    ev.stopPropagation()
-    jumpToPipePage()
   }
 }
 function jumpToNodeEvent(seq) {
@@ -2690,9 +2870,10 @@ function jumpToNodeEvent(seq) {
 }
 function jumpToPipePage() {
   const tk = currentDetailTask()
-  if (!tk || !tk.repo_key) return
-  setRepoFromKey(tk.repo_key)
-  const issueNum = tk.issue_number || ''
+  if (!tk) return
+  const rk = tk.repo_key || currentRepoKey()
+  if (rk) setRepoFromKey(rk)
+  const issueNum = tk.issue_number || tk.number || ''
   app().nav('pipe', issueNum ? String(issueNum) : undefined)
 }
 function setRepoFromKey(repoKeyRaw) {
@@ -2713,9 +2894,13 @@ function currentDetailTask() {
   return detailView.value
 }
 
+
 const dispatchDetails = ref([])
 const dispatchLoading = ref(false)
+
+
 const dispatchEligible = ref(false)
+
 const dispatchPersonal = ref(false)
 let dispatchReqSeq = 0
 const DISPATCH_STATUS_LABELS = {
@@ -2731,14 +2916,24 @@ const DISPATCH_STATUS_LABELS = {
   creating: '创建中',
 }
 function dispatchStatusLabel(status) {
-  return DISPATCH_STATUS_LABELS[String(status || '')] || String(status || '—')
+  const code = String(status || '')
+  const full = 'tasks.dispatch.status_' + code
+  const v = G.I18N.t(full)
+  return (v && v !== full ? v : DISPATCH_STATUS_LABELS[code]) || (code || '—')
 }
 function dispatchTaskOrgId(tk) {
+  
   return tk && tk.org_id ? String(tk.org_id) : ''
 }
+
 let personalOrgMapPromise = null
 let personalOrgMapAt = 0
 const PERSONAL_ORG_TTL_MS = 30000
+
+
+
+
+
 function fetchPersonalOrgMap() {
   const now = Date.now()
   if (personalOrgMapPromise && now - personalOrgMapAt < PERSONAL_ORG_TTL_MS) {
@@ -2750,6 +2945,8 @@ function fetchPersonalOrgMap() {
       return buildPersonalOrgMap(orgs)
     })
     .catch(function () {
+      
+      
       personalOrgMapPromise = null
       personalOrgMapAt = 0
       return {}
@@ -2760,7 +2957,11 @@ function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
+  
+  
   const repoKey = String((tk && tk.repo_key) || '')
+  
+  
   let _parentRaw = ''
   for (const _cand of [tk && tk.parent_issue_id, tk && tk.parent_issue_number]) {
     const _v = String(_cand || '').replace(/^#/, '')
@@ -2777,6 +2978,7 @@ function loadDispatchDetails(tk) {
     dispatchLoading.value = false
     return
   }
+  
   if (!repoKey) {
     dispatchEligible.value = false
     dispatchPersonal.value = false
@@ -2785,6 +2987,8 @@ function loadDispatchDetails(tk) {
   }
   dispatchEligible.value = true
   dispatchLoading.value = true
+  
+  
   fetchPersonalOrgMap().then(function (map) {
     if (seq !== dispatchReqSeq) return
     if (isPersonalOrg(orgId, map)) {
@@ -2805,6 +3009,7 @@ function loadDispatchDetails(tk) {
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []
+        
         return Promise.all(
           items
             .filter(function (it) {
@@ -2853,10 +3058,15 @@ function openDispatchRepo(t) {
     }
   }
   try {
+    
     if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
+     
   }
   const issueNumber = String((t && t.child_issue_number) || '')
+  
+  
+  
   if (issueNumber && G.app && typeof G.app.setRepoContext === 'function') {
     G.app.setRepoContext({
       fullName: fullName,
@@ -2865,6 +3075,7 @@ function openDispatchRepo(t) {
       repoKey: repoKey,
       orgId: orgId,
     })
+    
     if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
     if (typeof G.app.nav === 'function') G.app.nav('tasks', issueNumber)
     return
@@ -2897,6 +3108,7 @@ watch(
   { immediate: true }
 )
 
+
 const prLink = computed(() => {
   const tk = detailView.value
   if (!tk || !tk.repo_key) return ''
@@ -2925,6 +3137,7 @@ const prStatus = computed(() => {
               : td('review_status.pr_pending'),
   }
 })
+
 const prQaHtml = ref('')
 function qaBadgeHtml(info) {
   if (info.state === 'completed') {
@@ -2983,7 +3196,7 @@ function renderQaHistory(qaHistory) {
         } else if (result) {
           body = qaResultTextHtml(result)
         } else {
-          body = '<div class="isk-muted isk-qa-small">暂无审查内容</div>'
+          body = '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_content')) + '</div>'
         }
         return (
           '<div class="isk-qa-item' +
@@ -3008,7 +3221,8 @@ function loadPrQa() {
   const hist = tk.qa_history || []
   if (hist.length > 0) {
     prQaHtml.value =
-      renderQaHistory(hist) || '<div class="isk-muted isk-qa-small">暂无审查结果</div>'
+      renderQaHistory(hist) ||
+      '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_result')) + '</div>'
     return
   }
   API()
@@ -3016,7 +3230,8 @@ function loadPrQa() {
     .then(function (data) {
       const result = data.result || data.summary || ''
       if (!result) {
-        prQaHtml.value = '<div class="isk-muted isk-qa-small">暂无审查结果</div>'
+        prQaHtml.value =
+          '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_result')) + '</div>'
         return
       }
       const info = qaVerdict({ status: data.status, result: result })
@@ -3026,18 +3241,21 @@ function loadPrQa() {
       prQaHtml.value = qaBadgeHtml(info) + body
     })
     .catch(function () {
-      prQaHtml.value = '<div class="isk-muted isk-qa-small">加载失败</div>'
+      prQaHtml.value =
+        '<div class="isk-muted isk-qa-small">' + esc(td('load_failed')) + '</div>'
     })
 }
 
+
 function openDetailFromBoard(tk) {
   detailView.value = tk
-  stopPoll()
+  stopPoll() 
   loadDetailExtras(tk)
 }
 function closeDetail() {
   detailView.value = null
   prQaHtml.value = ''
+  descLoadFailed.value = false
 }
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene
@@ -3074,7 +3292,40 @@ const prDetailCrumbs = computed(function () {
     { label: num ? 'PR #' + num : td('detail_title') },
   ]
 })
+function hydrateDetailDescription(tk) {
+  descLoadFailed.value = false
+  if (!tk || tk.task_description || tk.is_pr_event) return
+  const parts = stripRepoPrefix(tk.repo_key || '').split('/')
+  if (parts.length < 2 || !tk.issue_number) return
+  const taskId = tk.id
+  API()
+    .get(
+      '/issues/' +
+        encodeURIComponent(parts[0]) +
+        '/' +
+        encodeURIComponent(parts[1]) +
+        '/' +
+        tk.issue_number
+    )
+    .then(function (d) {
+      if (!d || !detailView.value || String(detailView.value.id) !== String(taskId)) return
+      const desc = d.task_description || d.body || ''
+      if (desc) detailView.value.task_description = desc
+      if (d.body && !detailView.value.body) detailView.value.body = d.body
+    })
+    .catch(function (err) {
+      if (!detailView.value || String(detailView.value.id) !== String(taskId)) return
+      descLoadFailed.value = true
+      console.warn('[IssuesView] hydrateDetailDescription failed:', err && (err.message || err))
+    })
+}
+function retryDetailDescription() {
+  const tk = detailView.value
+  if (tk) hydrateDetailDescription(tk)
+}
 function loadDetailExtras(tk) {
+  hydrateDetailDescription(tk)
+  
   attachments.state = 'loading'
   attachments.list = []
   API()
@@ -3086,6 +3337,9 @@ function loadDetailExtras(tk) {
     .catch(function () {
       attachments.state = 'error'
     })
+  
+  
+  
   pipeline.loading = true
   pipeline.loadingTaskId = tk.id
   pipeline.error = false
@@ -3099,24 +3353,52 @@ function loadDetailExtras(tk) {
       pipeline.data = data
       pipeline.taskId = reqTaskId
       if (data && (data.nodes || []).length) {
+        
         pipeline.frame = { taskId: reqTaskId, nodes: data.nodes }
       }
     })
     .catch(function () {
+      
+      
       pipeline.loading = false
       pipeline.loadingTaskId = null
       pipeline.error = true
       pipeline.errorTaskId = reqTaskId
     })
+  
   if (tk.is_pr_event) loadPrQa()
 }
 function retryDetailPipeline() {
   const tk = detailTarget.value
   if (tk) loadDetailExtras(tk)
 }
+function onDetailCardClick(e) {
+  const btn = e.target && e.target.closest && e.target.closest('[data-isk-desc-toggle]')
+  if (!btn) return
+  descExpanded.value = !descExpanded.value
+  btn.setAttribute('aria-expanded', descExpanded.value ? 'true' : 'false')
+}
+function syncDescOverflow() {
+  const root = detailCardEl.value
+  const desc = root && root.querySelector('.isk-desc')
+  if (!desc || descExpanded.value) return
+  descOverflow.value = desc.scrollHeight > desc.clientHeight + 1
+}
+watch(
+  detailCardHtml,
+  async function () {
+    descExpanded.value = false
+    descOverflow.value = false
+    await nextTick()
+    syncDescOverflow()
+  },
+  { flush: 'post' }
+)
+
 watch(detailTarget, function (tk) {
-  if (tk && !detailView.value) loadDetailExtras(tk)
+  if (tk && !detailView.value) loadDetailExtras(tk) 
 })
+
 
 function onAttachSelect(e) {
   const file = e.target.files && e.target.files[0]
@@ -3160,6 +3442,7 @@ function deleteAttach(filename) {
   )
 }
 
+
 const actionBusy = ref(false)
 function withTaskLoading(apiCall, successMsg, errorFn) {
   actionBusy.value = true
@@ -3187,6 +3470,7 @@ function withTaskLoading(apiCall, successMsg, errorFn) {
       loadTasks()
     })
 }
+
 const isRepoAdmin = computed(function () {
   const tk = detailTarget.value
   if (!tk) return false
@@ -3203,6 +3487,9 @@ const isRepoAdmin = computed(function () {
     return false
   }
 })
+
+
+
 function confirmDoneError(e) {
   const det = (e && e.detail) || {}
   const reason = det.reason || ''
@@ -3290,6 +3577,7 @@ function resumeTask(tk) {
 }
 
 function reopenTask(tk, event) {
+  
   grapeConfirm(
     {
       title: t('reopen_task'),
@@ -3310,6 +3598,7 @@ function reopenTask(tk, event) {
     event
   )
 }
+
 
 window._grapeConfirm = function (opts, event) {
   const { title, message, confirmText, cancelText, onConfirm, danger } = opts
@@ -3382,6 +3671,7 @@ function grapeConfirm(opts, event) {
   G.window._grapeConfirm(opts, event)
 }
 
+
 function openTaskConversation(tk) {
   const issueNum = tk && tk.issue_number ? String(tk.issue_number) : ''
   const repoKey = tk && tk.repo_key ? tk.repo_key : ''
@@ -3405,15 +3695,17 @@ function openTaskConversation(tk) {
   }
 }
 function openIssueLink(tk) {
+  
   G.window.open(vcsUrl(tk.repo_key, '/issues/' + tk.issue_number), '_blank')
 }
 function openPrLink(tk) {
   G.window.open(vcsUrl(tk.repo_key, '/pull/' + tk.issue_number), '_blank')
 }
 
+
 const modal = reactive({
   open: false,
-  mode: 'create',
+  mode: 'create', 
   task: null,
   title: '',
   desc: '',
@@ -3421,13 +3713,14 @@ const modal = reactive({
   assignee: '',
   members: [],
   scenes: [],
-  sceneWarn: null,
-  sceneHealth: { loading: false, error: '' },
+  sceneWarn: null, 
+  sceneHealth: { loading: false, error: '' }, 
   error: '',
   submitting: false,
   crossTargets: [],
   crossHint: false,
-  prStage: 'diagnose',
+  
+  prStage: 'diagnose', 
   prDiag: null,
   prDiagLoading: false,
   prDiagError: '',
@@ -3438,6 +3731,7 @@ const modal = reactive({
   disposeReason: '',
   disposeEvidence: '',
 })
+
 const selectedSceneHint = computed(function () {
   const s = modal.scenes.find(function (x) {
     return x.id === modal.sceneId
@@ -3477,7 +3771,8 @@ function loadAssignees() {
 }
 function modalTitle() {
   if (modal.mode === 'copy') return t('copy.modal_title')
-  if (modal.mode === 'pr') return '介入解决 PR#' + (modal.task ? modal.task.issue_number : '')
+  if (modal.mode === 'pr')
+    return td('pr_intervention.modal_title', { n: modal.task ? modal.task.issue_number : '' })
   if (modal.mode === 'cross') return '⇄ ' + (td('cross_pipeline.modal_title') || '跨流水线移交')
   return t('create.modal_title')
 }
@@ -3536,12 +3831,14 @@ function openCopyModal(tk) {
 }
 function openPrInterveneModal(tk) {
   if (!tk || !tk.is_pr_event) return
+  
   const scenes = {}
   ;(tk.qa_history || []).forEach(function (qa) {
     const sid = qa.scene_id || ''
     if (sid && !scenes[sid]) scenes[sid] = qa.scene_name || qa.scene_id || ''
   })
   const sceneList = Object.keys(scenes)
+  
   if (sceneList.length === 0 && !tk.diagnosis) {
     app().showToast(td('no_scene_for_pr'))
     return
@@ -3568,6 +3865,7 @@ function openPrInterveneModal(tk) {
   modal.disposeReason = ''
   modal.disposeEvidence = ''
   createAttachments.value = []
+  
   loadPrDiagnosis(tk)
 }
 function prRepoParts(tk) {
@@ -3585,10 +3883,12 @@ function loadPrDiagnosis(tk, opts) {
     return
   }
   const params = []
+  
   const sid = opts.sceneId != null ? opts.sceneId : prDiagSceneId()
   if (sid) params.push('scene_id=' + encodeURIComponent(sid))
   const seq = Number(opts.eventSeq || modal.prEventSeq || 0) || 0
   if (seq) params.push('event_seq=' + encodeURIComponent(seq))
+  
   const linkIssue =
     opts.linkIssue != null
       ? String(opts.linkIssue || '')
@@ -3618,10 +3918,12 @@ function loadPrDiagnosis(tk, opts) {
       const f = d && d.facts
       if (f && f.event_seq) modal.prEventSeq = Number(f.event_seq) || 0
       if (keepStage) {
+        
         syncPrStageFromFacts(f)
       } else {
         modal.prStage = 'actions'
       }
+      
       const linked = d && d.linked_intervention
       if (linked) {
         if (linked.error) {
@@ -3660,8 +3962,10 @@ function syncPrStageFromFacts(f) {
 function onPrEventChange() {
   const seq = Number(modal.prEventSeq) || 0
   if (!seq) return
+  
   loadPrDiagnosis(modal.task, { eventSeq: seq, keepStage: true })
 }
+
 function onLinkIssueChange() {
   const n = String(modal.linkIssue || '').replace(/^#/, '').trim()
   modal.linkIssueError = ''
@@ -3699,6 +4003,7 @@ function buildPrInterventionDesc(tk, action, f) {
 function prStatusLabel(st) {
   return { merged: td('pr_intervention.pr_merged'), open: td('pr_intervention.pr_open'), closed: td('pr_intervention.pr_closed'), unknown: td('pr_intervention.unknown') }[st] || td('pr_intervention.unknown')
 }
+
 function unknownLabel(k) {
   const m = {
     pr_status: td('pr_intervention.unknown_pr_status'),
@@ -3746,6 +4051,7 @@ function openPrDiagEvidence() {
   const seq = d && d.facts && d.facts.event_seq
   if (seq) G.app.nav('event', seq)
 }
+
 function openExistingIntervention() {
   const n =
     modal.prDiag && modal.prDiag.facts && modal.prDiag.facts.existing_intervention_issue
@@ -3804,6 +4110,7 @@ function submitPrIntervention() {
       modal.submitting = false
       modal.open = false
       if (d && d.existing && d.issue_number) {
+        
         app().showToast(td('pr_intervention.toast_existing_issue', { n: d.issue_number }))
         app().nav('pipe', String(d.issue_number))
       } else {
@@ -3857,6 +4164,7 @@ function submitPrDisposition() {
     })
     .catch(function (e) {
       modal.submitting = false
+      
       modal.error =
         (e && e.detail && e.detail.message) || (e && e.message) || td('pr_intervention.err_dispose_failed')
     })
@@ -3867,7 +4175,7 @@ function openCrossPipelineModal(tk) {
   modal.mode = 'cross'
   modal.task = tk
   modal.error = ''
-  modal.submitting = true
+  modal.submitting = true 
   modal.crossHint = false
   modal.crossTargets = []
   API()
@@ -3888,6 +4196,7 @@ function loadScenes(repoName, withOfflineWarn) {
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(repoName))
     .then(function (d) {
       modal.scenes = (d.scenes || []).map(function (s) {
+        
         const notReady = s.ready === false
         return {
           id: s.id,
@@ -3902,8 +4211,13 @@ function loadScenes(repoName, withOfflineWarn) {
       updateSceneWarn()
     })
     .catch(function () {
+       
     })
 }
+
+
+
+
 function buildSceneWarn(sceneId, d) {
   if (d && d.degraded) {
     modal.sceneHealth.error = d.error || td('engine_health_error')
@@ -3911,6 +4225,7 @@ function buildSceneWarn(sceneId, d) {
   }
   const offline = (d && d.offline_nodes) || []
   const lowScore = (d && d.low_score_nodes) || []
+  
   if (!offline.length && !lowScore.length) return null
   const parts = []
   if (offline.length) parts.push(td('engine_unreachable_nodes', { nodes: offline.join('、') }))
@@ -3920,6 +4235,8 @@ function buildSceneWarn(sceneId, d) {
       return e.reason
     })
     .map(function (e) {
+      
+      
       if (e.reason) return e.name + ': ' + e.reason
       const code = e.health_reason
       return e.name + ': ' + (code ? td('engine_reason_' + code) : '')
@@ -3944,13 +4261,16 @@ function fetchSceneEngineWarn(sceneId) {
         encodeURIComponent(repoName)
     )
     .then(function (d) {
+      
       if (modal.sceneId !== sceneId) return
       modal.sceneHealth.loading = false
       const warn = buildSceneWarn(sceneId, d)
-      modal.sceneWarn = warn
+      modal.sceneWarn = warn 
     })
     .catch(function (e) {
+      
       if (modal.sceneId !== sceneId) return
+      
       modal.sceneHealth.loading = false
       modal.sceneHealth.error =
         td('engine_health_error_prefix') +
@@ -3973,6 +4293,7 @@ function goSceneRebind() {
   modal.open = false
   app().nav('scene-detail-local', modal.sceneWarn ? modal.sceneWarn.sceneId : '')
 }
+
 function onModalAttachSelect(e) {
   const files = e.target.files ? Array.from(e.target.files) : []
   if (!files.length) return
@@ -4030,10 +4351,12 @@ function removeModalAttach(idx) {
       createAttachments.value.splice(idx, 1)
     })
 }
+
 function submitModal() {
   if (modal.mode === 'pr') {
     if (modal.prStage === 'dispose') return submitPrDisposition()
     if (modal.prStage === 'create') return submitPrIntervention()
+    
     modal.open = false
     return
   }
@@ -4146,6 +4469,7 @@ function doCrossPipelineSubmit(tk, targetSceneId, sceneName) {
     })
 }
 
+
 function loadDeployLink() {
   const repo = currentRepo()
   if (!repo) return
@@ -4167,7 +4491,7 @@ function saveDeployUrl() {
   if (!repo) return
   const url = deployDraft.value.trim()
   if (url && !url.startsWith('http://') && !url.startsWith('https://')) {
-    app().showToast(td('save_failed', { msg: 'URL 必须以 http:// 或 https:// 开头' }))
+    app().showToast(td('save_failed', { msg: G.I18N.t('dashboard.deploy_url_invalid') }))
     return
   }
   API()
@@ -4194,6 +4518,13 @@ function deployLongPressEnd() {
   }
 }
 
+
+
+
+
+
+
+
 function resetAndLoad() {
   page.value = 1
   gotoDraft.value = '1'
@@ -4202,18 +4533,24 @@ function resetAndLoad() {
   return loadTasks()
 }
 function loadTasks(opts) {
+  
   syncRepoContext()
   const repo = repoOf()
   const repoKey = repoKeyOf(repo)
   loadSortPref()
   const merge = !!(opts && opts.merge)
+  
   if (!merge && boardPagedView.value) {
     resetBoardCursors()
     return loadBoardAll()
   }
   const seq = ++taskReqSeq
+  
   const reqPage = serverPagedView.value ? page.value : 1
   const perPage = serverPagedView.value ? pageSize.value : 100
+  
+  
+  
   const repoAll = viewMode.value === 'repo_all' && !!repo
   let apiUrl
   if (repoAll) {
@@ -4241,6 +4578,8 @@ function loadTasks(opts) {
       apiUrl += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
     if (filterScene.value) apiUrl += '&scene_id=' + encodeURIComponent(filterScene.value)
   } else {
+    
+    
     const mineStatuses = [
       ...new Set(
         filterStatuses.value.reduce(function (acc, k) {
@@ -4267,20 +4606,22 @@ function loadTasks(opts) {
   return API()
     .get(apiUrl)
     .then(function (d) {
-      if (seq !== taskReqSeq) return
+      if (seq !== taskReqSeq) return 
       if (repoKey !== currentRepoKey()) {
+        
         syncRepoContext()
         return
       }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
-        return
+        return 
       }
-      notePollSuccess()
+      notePollSuccess() 
       tasksLoading.value = false
       syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       if (merge) {
+        
         const prevById = {}
         tasks.value.forEach(function (t) {
           prevById[t.id] = t
@@ -4300,9 +4641,11 @@ function loadTasks(opts) {
         tasksTotal.value = d.total === null || d.total === undefined ? null : d.total
         tasksHasMore.value = !!d.has_more
       } else {
+        
         tasksTotal.value = d.total !== undefined ? d.total : items.length
         tasksHasMore.value = d.has_more !== undefined ? !!d.has_more : false
       }
+      
       if (items.length === 0 && page.value > 1) {
         const lastPage =
           tasksTotal.value !== null
@@ -4321,6 +4664,7 @@ function loadTasks(opts) {
         const updatedD = tasks.value.find((tk) => tk.id === detailView.value.id)
         if (updatedD) detailView.value = updatedD
       }
+      
       const pendingIssueNumber = G.window._pendingIssueNumber
       const deeplinkIssueNumber = G.window._deeplinkIssueNumber
       const fromScene = G.window._taskDetailFromScene
@@ -4334,6 +4678,7 @@ function loadTasks(opts) {
           G.window._deeplinkIssueNumber = null
           openDetailFromBoard(match)
         } else if (repo && (serverPagedView.value || viewMode.value === 'repo_all')) {
+          
           G.window._taskDetailFromScene = null
           openDeeplinkDetailViaApi(repo, pinNum)
         } else if (fromScene && fromScene.latestSeq) {
@@ -4347,6 +4692,7 @@ function loadTasks(opts) {
           }
         }
       }
+      
       if (G.window._pendingTaskDetailId) {
         const pid = G.window._pendingTaskDetailId
         G.window._pendingTaskDetailId = null
@@ -4354,21 +4700,33 @@ function loadTasks(opts) {
       }
     })
     .catch(function (e) {
-      if (seq !== taskReqSeq) return
+      if (seq !== taskReqSeq) return 
       tasksLoading.value = false
+      
+      
+      
+      
+      
+      
       if (e.name === 'AbortError' && e.silent) {
-        if (G.window._currentView !== 'tasks') return
-        if (loaded.value) return
+        if (G.window._currentView !== 'tasks') return   
+        if (loaded.value) return                        
+        
         if (!_silentAbortRetried) {
           _silentAbortRetried = true
+          
+          
           setTimeout(function () { _silentAbortRetried = false }, 3000)
           loadTasks()
           return
         }
+        
         loadError.value = t('load_failed', { msg: 'request aborted or timed out' })
         loaded.value = true
         return
       }
+      
+      
       if (isAuthError(e) || sessionExpired.value) {
         G.window._pendingTaskDetailId = null
         G.window._deeplinkIssueNumber = null
@@ -4378,11 +4736,12 @@ function loadTasks(opts) {
       if (G.window._currentView !== 'tasks') return
       G.window._pendingTaskDetailId = null
       G.window._deeplinkIssueNumber = null
-      notePollFailure(e)
+      notePollFailure(e) 
       loadError.value = t('load_failed', { msg: e.message })
       loaded.value = true
     })
 }
+
 
 function openDeeplinkDetailViaApi(repo, issueNum) {
   const dn = G.window._deeplinkIssueNumber
@@ -4399,6 +4758,8 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         number: d.number,
         org_id: d.org_id || '',
         title: d.title || '',
+        task_description: d.task_description || d.body || '',
+        body: d.body || d.task_description || '',
         status: d.task_status || 'active',
         task_status: d.task_status || '',
         stage: d.stage || '',
@@ -4416,6 +4777,7 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         is_running: false,
       }
       if (card.id === null || card.id === undefined) {
+        
         giveUp()
         return
       }
@@ -4426,6 +4788,9 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
     })
     .catch(giveUp)
 }
+
+
+
 
 let _loadWatchdog = null
 function armLoadWatchdog() {
@@ -4447,9 +4812,11 @@ function armLoadWatchdog() {
 function disarmLoadWatchdog() {
   if (_loadWatchdog) { clearTimeout(_loadWatchdog); _loadWatchdog = null }
 }
+
 function isAuthError(e) {
   return !!e && (e.status === 401 || e.status === '401')
 }
+
 function markSessionExpired() {
   stopPoll()
   if (sessionExpired.value) return
@@ -4458,6 +4825,7 @@ function markSessionExpired() {
   loaded.value = true
   if (boardRound.value) abandonBoardRound(boardRound.value)
 }
+
 function notePollSuccess() {
   pollFailures = 0
   if (pollIntervalMs !== POLL_INTERVAL_MS) {
@@ -4465,6 +4833,7 @@ function notePollSuccess() {
     if (pollTimer) armPollTimer()
   }
 }
+
 function notePollFailure(e) {
   if (isAuthError(e) || sessionExpired.value) {
     markSessionExpired()
@@ -4485,6 +4854,7 @@ function notePollFailure(e) {
     if (pollTimer) armPollTimer()
   }
 }
+
 function armPollTimer() {
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = null
@@ -4495,6 +4865,7 @@ function pollTick() {
     stopPoll()
     return
   }
+  
   if (syncRepoContext()) {
     loadTasks()
     loadTakeovers()
@@ -4515,6 +4886,7 @@ function pollTick() {
   }
 }
 function startPoll() {
+  
   pollFailures = 0
   pollIntervalMs = POLL_INTERVAL_MS
   sessionExpired.value = false
@@ -4526,8 +4898,14 @@ function stopPoll() {
     pollTimer = null
   }
 }
+
 G.window._stopScenePoll = stopPoll
+
 G.window._startScenePoll = startPoll
+
+
+
+
 
 G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
@@ -4547,15 +4925,21 @@ G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   app().showToast(t('back_target_unavailable'))
   app().nav('tasks')
 }
+
 G.window._jumpToNodeEvent = jumpToNodeEvent
 G.window._jumpToPipeline = jumpToPipePage
 
+
 function onSessionExpired() {
+  
+  
   markSessionExpired()
 }
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
+
+
 function onRepoContextChanged() {
   if (syncRepoContext()) {
     loadTasks()
@@ -4563,9 +4947,11 @@ function onRepoContextChanged() {
   }
 }
 onMounted(function () {
-  G.window._currentView = 'tasks'
+  G.window._currentView = 'tasks' 
   G.window.addEventListener('grape:session-expired', onSessionExpired)
   G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
+  G.window.addEventListener('resize', syncDescOverflow)
+  
   if (
     props.initialParam !== undefined &&
     props.initialParam !== null &&
@@ -4573,13 +4959,20 @@ onMounted(function () {
   ) {
     G.window._pendingIssueNumber = String(props.initialParam)
     G.window._deeplinkIssueNumber = String(props.initialParam)
+    
+    
+    
+    
+    
+    
     viewMode.value = 'repo_all'
     taskView.value = 'list'
-    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) {  }
+    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) {   }
   } else {
     G.window._deeplinkIssueNumber = null
   }
   G.window._pendingTaskDetailId = null
+  
   loadFilters()
   loadTasks()
   loadTakeovers()
@@ -4590,6 +4983,7 @@ onMounted(function () {
 onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-expired', onSessionExpired)
   G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
+  G.window.removeEventListener('resize', syncDescOverflow)
   disarmLoadWatchdog()
   stopPoll()
   if (deployLongPressTimer) clearTimeout(deployLongPressTimer)
@@ -4597,6 +4991,7 @@ onBeforeUnmount(function () {
 </script>
 
 <style scoped>
+ 
 .isk {
   max-width: none;
   height: calc(100vh - 52px);
@@ -4608,6 +5003,7 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
+ 
 .isk-deploy {
   display: flex;
   align-items: center;
@@ -4654,6 +5050,7 @@ onBeforeUnmount(function () {
 .isk-deploy-empty:hover {
   opacity: 1;
 }
+ 
 .isk-viewtabs {
   display: inline-flex;
   gap: 2px;
@@ -4682,6 +5079,7 @@ onBeforeUnmount(function () {
   color: var(--t);
   background: var(--hover-row);
 }
+ 
 .isk-pop-wrap {
   position: relative;
   display: inline-flex;
@@ -4800,6 +5198,7 @@ onBeforeUnmount(function () {
   gap: 3px;
   margin-bottom: 12px;
 }
+ 
 .isk-pop-scroll {
   max-height: 40vh;
   overflow-y: auto;
@@ -4885,6 +5284,7 @@ onBeforeUnmount(function () {
   font-size: 9px;
   color: var(--t3, #86868b);
 }
+ 
 .isk-searchwrap {
   display: flex;
   justify-content: center;
@@ -4920,6 +5320,7 @@ onBeforeUnmount(function () {
   border-color: rgba(59, 130, 246, 0.4);
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.08);
 }
+ 
 .isk-layout {
   flex: 1;
   min-height: 0;
@@ -4936,11 +5337,22 @@ onBeforeUnmount(function () {
   border: none;
   box-shadow: none;
 }
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) {
+  height: auto;
+}
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) > .isk-layout {
+  flex: 0 0 auto;
+}
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) > .isk-layout > .isk-list {
+  height: auto;
+  overflow: visible;
+}
 .isk-list > .wb-table-scroll {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
   width: 100%;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: visible;
 }
 .isk-list > .isk-list-emp {
   flex: 1 1 auto;
@@ -4952,6 +5364,7 @@ onBeforeUnmount(function () {
 .isk-list > .tiny-pager {
   flex: 0 0 auto;
 }
+ 
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -5163,6 +5576,7 @@ onBeforeUnmount(function () {
     margin-right: 0;
   }
 }
+ 
 .isk-pr-pill {
   font-size: 10px;
   font-weight: 500;
@@ -5172,6 +5586,7 @@ onBeforeUnmount(function () {
   color: #af52de;
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
+ 
 .isk :deep(.isk-card) {
   background: var(--c);
   border-radius: 14px;
@@ -5185,9 +5600,6 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-card-rel) {
   position: relative;
 }
-.isk :deep(.isk-card-click) {
-  cursor: pointer;
-}
 .isk :deep(.isk-card-tt) {
   font-size: 12px;
   font-weight: 600;
@@ -5195,6 +5607,9 @@ onBeforeUnmount(function () {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   margin-bottom: 10px;
+}
+.isk :deep(.isk-card-tt[data-isk-noop]) {
+  cursor: default;
 }
 .isk :deep(.isk-row) {
   display: flex;
@@ -5232,6 +5647,32 @@ onBeforeUnmount(function () {
   white-space: pre-wrap;
   width: 100%;
 }
+.isk-detail-card :deep(.isk-desc-toggle) {
+  display: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--a, #0071e3);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.isk-detail-card.isk-desc-overflow :deep(.isk-desc-toggle) {
+  display: inline-flex;
+}
+.isk-detail-card :deep(.isk-desc-toggle):hover {
+  text-decoration: underline;
+}
+.isk-detail-card :deep(.isk-desc-toggle-less) {
+  display: none;
+}
+.isk-detail-card.isk-desc-open :deep(.isk-desc-toggle-more) {
+  display: none;
+}
+.isk-detail-card.isk-desc-open :deep(.isk-desc-toggle-less) {
+  display: inline;
+}
 .isk :deep(.isk-link) {
   color: var(--a, #0071e3);
   text-decoration: none;
@@ -5241,6 +5682,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t3, #86868b);
 }
+ 
 .isk-attach-card {
   background: var(--c);
   border-radius: 14px;
@@ -5309,6 +5751,7 @@ onBeforeUnmount(function () {
 .isk-upload-label:hover {
   background: rgba(0, 113, 227, 0.06);
 }
+ 
 .isk-actions {
   display: flex;
   gap: 6px;
@@ -5320,6 +5763,8 @@ onBeforeUnmount(function () {
   padding: 4px 14px;
   font-size: 12px;
 }
+
+
 .tsk-btn.tsk-btn-primary.isk-admin-btn {
   background: var(--g-fill) !important;
   border-color: transparent !important;
@@ -5340,6 +5785,7 @@ onBeforeUnmount(function () {
   border-color: var(--r) !important;
   color: var(--on-accent) !important;
 }
+ 
 .isk-pipeline-card {
   margin-top: 12px;
 }
@@ -5358,17 +5804,8 @@ onBeforeUnmount(function () {
   padding: 0 12px;
   font-size: 12px;
 }
-.isk :deep(.isk-contin) {
-  font-size: 11px;
-  color: var(--a, #0071e3);
-  background: rgba(0, 113, 227, 0.06);
-  border-radius: 8px;
-  padding: 6px 10px;
-  margin-bottom: 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+
+ 
 .isk :deep(.isk-review-banner) {
   font-size: 11px;
   color: #ff9f0a;
@@ -5384,6 +5821,7 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-review-ic) {
   font-size: 13px;
 }
+ 
 .isk :deep(.isk-sre-summary) {
   font-size: 12px;
   color: var(--t2, #3a3a3c);
@@ -5445,6 +5883,7 @@ onBeforeUnmount(function () {
   border-radius: 1px;
   margin-top: -12px;
 }
+ 
 .isk :deep(.isk-evtable) {
   width: 100%;
   border-collapse: collapse;
@@ -5504,6 +5943,7 @@ onBeforeUnmount(function () {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+ 
 .isk-cell-task {
   display: flex;
   align-items: baseline;
@@ -5523,13 +5963,16 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   padding: 1px 6px;
 }
+ 
 .isk :deep(.isk-retry-badge) {
   font-size: 9px;
   color: var(--t3, #86868b);
+   
   background: color-mix(in srgb, var(--t3, #86868b) 12%, transparent);
   border-radius: 999px;
   padding: 1px 6px;
 }
+ 
 .isk :deep(.isk-nodebar) {
   display: flex;
   align-items: center;
@@ -5571,6 +6014,7 @@ onBeforeUnmount(function () {
   border-radius: 1px;
   margin-top: -12px;
 }
+ 
 .isk-boardwrap {
   position: relative;
   flex: 1;
@@ -5581,6 +6025,7 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
   min-height: 0;
 }
+ 
 .isk-session-banner {
   position: relative;
   z-index: 6;
@@ -5597,6 +6042,7 @@ onBeforeUnmount(function () {
   padding: 1px 10px;
   font-size: 12px;
 }
+ 
 .isk-board-banner {
   position: absolute;
   z-index: 5;
@@ -5620,6 +6066,11 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 .isk-board-col {
+  
+
+
+
+
   min-width: 152px;
   max-width: 300px;
   flex: 1 1 152px;
@@ -5670,6 +6121,7 @@ onBeforeUnmount(function () {
   flex-direction: column;
   gap: 6px;
 }
+ 
 .isk-board-foot {
   padding: 8px 4px 4px;
   text-align: center;
@@ -5706,6 +6158,9 @@ onBeforeUnmount(function () {
   z-index: 1;
 }
 .isk-bcard-top {
+  
+
+
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5764,6 +6219,7 @@ onBeforeUnmount(function () {
   margin-left: auto;
   white-space: nowrap;
 }
+ 
 .isk-detailpage {
   padding: 0;
   max-width: 720px;
@@ -5771,6 +6227,7 @@ onBeforeUnmount(function () {
   flex: 1;
   overflow-y: auto;
 }
+ 
 .isk-dispatch-card {
   margin-top: 12px;
 }
@@ -5905,6 +6362,7 @@ onBeforeUnmount(function () {
   margin: 0 2px;
   background: var(--b, #e5e5ea);
 }
+ 
 .isk :deep(.isk-verdict) {
   display: inline-flex;
   align-items: center;
@@ -5983,6 +6441,7 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-qa-small) {
   font-size: 12px;
 }
+ 
 .isk-modal-ov {
   position: fixed;
   inset: 0;
@@ -5994,6 +6453,8 @@ onBeforeUnmount(function () {
 }
 .isk-modal {
   width: min(520px, 92vw);
+  
+
   background: var(--c, #fff);
   border: 0.5px solid var(--b, #d2d2d7);
   border-radius: 18px;
@@ -6046,6 +6507,8 @@ onBeforeUnmount(function () {
   font-size: 13px;
   color: var(--t2, #333);
 }
+
+
 .isk-fld-lbl {
   display: flex;
   align-items: center;
@@ -6062,6 +6525,7 @@ onBeforeUnmount(function () {
   padding: 7px 10px;
   border: 1px solid var(--b, #ccc);
   border-radius: 6px;
+   
   background: var(--bg, #f5f5f7);
   color: var(--t, #111);
   font-size: 13px;
@@ -6139,6 +6603,7 @@ onBeforeUnmount(function () {
   border-radius: 8px;
   padding: 8px 12px;
 }
+ 
 @keyframes iskPulse {
   0%,
   100% {
@@ -6150,10 +6615,14 @@ onBeforeUnmount(function () {
     box-shadow: 0 0 0 6px rgba(59, 130, 246, 0);
   }
 }
+
+
+
 .isk :deep(.isk-fdot.isk-pulse),
 .isk :deep(.isk-node-dot.isk-pulse) {
   animation: iskPulse 1.2s ease-in-out infinite;
 }
+ 
 .isk-pr-diag {
   margin-bottom: 12px;
 }
