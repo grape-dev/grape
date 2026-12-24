@@ -1,6 +1,6 @@
 """Issue #6687：侧边栏仓选择器置顶按钮的样式不得被同步合并静默丢弃（架构 F1）。
 
-这 5 条规则由 dev 引入（`app.js` 仍在渲染 `.sb-repoopt-row` / `.sb-repoopt-pin`），
+这些规则由 dev 引入（`app.js` 仍在渲染 `.sb-repoopt-row` / `.sb-repoopt-pin` / 内置星形 SVG），
 一次 theirs 侧冲突解析把它们丢了，合入后置顶按钮退化成浏览器默认按钮。
 """
 import pathlib
@@ -14,8 +14,10 @@ SELECTORS = (
     ".sb-repoopt-row{",
     ".sb-repoopt-row .sb-repoopt{",
     ".sb-repoopt-pin{",
+    ".sb-repoopt-pin svg{",
     ".sb-repoopt-pin:hover{",
     ".sb-repoopt-pin.on{",
+    ".sb-repoopt-pin.on svg{",
 )
 
 
