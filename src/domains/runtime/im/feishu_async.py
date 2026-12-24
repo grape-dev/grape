@@ -579,6 +579,8 @@ class FeishuAsync:
         permanent_hit = False
         new_terminals: list[tuple[str, str, int]] = []
         tried = False
+        if fallback_open_id and self._skip_backoff(ctx, "send_card_raw_to_chat", "open_id", fallback_open_id):
+            return ""
         for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
             if not rid:
                 continue

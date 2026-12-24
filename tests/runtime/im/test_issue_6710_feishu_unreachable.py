@@ -125,6 +125,23 @@ async def test_terminal_backoff_skips_requests(monkeypatch, caplog):
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+async def test_fallback_in_backoff_skips_whole_delivery(monkeypatch, caplog):
+    session = _Session({"code": 0, "data": {"message_id": "om_x"}})
+    api = _api(monkeypatch, session)
+    ctx = _ctx()
+    ctx.metrics.record_unreachable("ou_user_1", 230013, "bot_no_availability",
+                                   feishu_async.FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        sent = await api.send_card_raw_to_chat(ctx, "oc_chat_1", CARD,
+                                               fallback_open_id="ou_user_1")
+
+    assert sent == ""
+    assert session.calls == []
+    assert ctx.metrics.messages_failed == 0
+    assert ctx.metrics.messages_unreachable == 0
+
+
 async def test_transient_code_counts_failed_and_still_falls_back(monkeypatch, caplog):
     session = _Session({"code": 230025, "msg": "message body too large"})
     api = _api(monkeypatch, session)
