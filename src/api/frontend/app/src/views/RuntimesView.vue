@@ -1,5 +1,12 @@
 <template>
   <div class="rtv">
+    <div v-if="showSunsetBanner" class="rtv-sunset-banner" role="status">
+      <span class="rtv-sunset-banner-ic" aria-hidden="true">!</span>
+      <div class="rtv-sunset-banner-body">
+        <div class="rtv-sunset-banner-title">{{ t('sunset_banner.title') }}</div>
+        <div class="rtv-sunset-banner-text">{{ t('sunset_banner.text') }}</div>
+      </div>
+    </div>
     <!-- ═══ 顶部工具栏：tab + 刷新 + 搜索 + 添加设备 ═══ -->
     <div class="rtv-toolbar">
       <div class="wb-runtime-tabs">
@@ -1823,6 +1830,7 @@ import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
 import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
+const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
@@ -4129,6 +4137,42 @@ onBeforeUnmount(function () {
 .rtv .error {
   padding: 40px;
   text-align: center;
+}
+.rtv-sunset-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--rtv-warn) 35%, transparent);
+  border-left: 3px solid var(--rtv-warn);
+  border-radius: var(--rd);
+  background: var(--rtv-warn-soft-bg);
+  color: var(--rtv-warn-strong);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.rtv-sunset-banner-ic {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: var(--rtv-warn);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+.rtv-sunset-banner-body {
+  min-width: 0;
+}
+.rtv-sunset-banner-title {
+  font-weight: 600;
+}
+.rtv-sunset-banner-text {
+  opacity: 0.9;
 }
 /* 工具栏（按容器宽度自适应：宽屏单行，窄屏两行） */
 .rtv { container-type: inline-size; }

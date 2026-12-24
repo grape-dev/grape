@@ -172,10 +172,11 @@ def extract_pr_issue_nums(pr_detail: dict) -> list:
     """PR ↔ Issue 关联全集：结构化信号并集 + PR 标题 `#N`，排除 PR 自身编号。
 
     标题经 `extract_related_issue_nums` 的 Issue #728 上下文过滤（代码块内不算）。
-    排除自身编号是防「同号 PR/Issue」碰撞：标题写 `#<本 PR 号>` 不得把 PR 关联到
-    同号 Issue。PR 正文不参与。待合入扫描与 405 回退共用本函数，避免口径分叉。
+    标题里的自身编号不构成关联；结构化信号指向同号 Issue 时保留。PR 正文不参与。
+    待合入扫描与 405 回退共用本函数，避免口径分叉。
     """
-    nums = extract_structured_pr_issue_nums(pr_detail)
+    structured = extract_structured_pr_issue_nums(pr_detail)
+    nums = list(structured)
     if not isinstance(pr_detail, dict):
         return nums
     for number in extract_related_issue_nums(str(pr_detail.get("title") or "")):
@@ -185,7 +186,7 @@ def extract_pr_issue_nums(pr_detail: dict) -> list:
         own = int(pr_detail.get("number") or 0)
     except (TypeError, ValueError):
         own = 0
-    return [number for number in nums if number != own]
+    return [number for number in nums if number != own or number in structured]
 
 
 def unique_linked_issue(pr_detail: dict) -> int | None:
