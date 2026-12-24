@@ -447,8 +447,8 @@ General Settings、凭据/配额/平台故障 → 管理员。
 - **内网 / HTTP 端点默认放宽（口径一致），保证存量部署服务正常**：`endpoint_guard` 默认策略
   统一为「http 与 https 均可、主机不限（内网/本机/公网都行）」，结构校验仍在（仅 http/https、
   必须带主机、禁止 userinfo、端口合法）；管理台写入、Worker 拉配置、建箱前校验与系统 LLM
-  基准 URL / 健康检查全部同口径，存量内网 HTTP 部署（如 `http://192.168.0.17:3000` 的
-  Provider、内网 `http://10.x:4000/v1` 的 LLM 网关）升级重启即可用，**无需任何环境变量**。
+  基准 URL / 健康检查全部同口径，存量内网 HTTP 部署（内网 Provider、内网 LLM 网关）
+  升级重启即可用，**无需任何环境变量**。
   出站仍禁止重定向、超时封顶；`require_public=True` / `assert_public_host` 保留为显式严格
   选项但默认不启用。历史变量 `GRAPE_ALLOW_INSECURE_HTTP`、
   `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` 保留兼容，已不再必需；`RUNTIME_CA_BUNDLE` 仍用于
@@ -465,9 +465,12 @@ General Settings、凭据/配额/平台故障 → 管理员。
     `runtime_credential_id`（`provider_workers.credential_id` 唯一约束只能保留一条绑定），
     回填与 `202612250001 post_check` 对该凭据的 Provider 记 `ERROR` 日志（含 credential_id）
     并跳过，不抛错、不阻断迁移盖章与服务启动；其它原因造成的真实缺绑定行仍抛错。
+    但共享组至少要有组内 Provider 的归属绑定：若组内一条归属绑定都没有（例如唯一绑定行
+    被组外 Provider 占用），回填/`post_check` 单独校验并抛错，不静默放行。
     上线前建议预检：
     `SELECT runtime_credential_id, COUNT(*) FROM grape_t_sandbox_provider_config WHERE COALESCE(runtime_credential_id,0)>0 GROUP BY runtime_credential_id HAVING COUNT(*)>1;`
-    有结果先人工清理再升级，之后按日志确认归属。
+    有结果先人工清理再升级；若迁移已盖章，清数据不会自动重跑该版本，需通过管理台重新绑定
+    或新增补跑迁移。
 - **Worker 升级顺序**：新 `job_type`（如 DevBox 首次 claim 入队的 `validate_cred`、新
   `kill_sandbox`/`check_template`）只投递给声明对应 capability 且 `worker_version` 非空的
   Worker；**老 Worker 不会 claim 不会执行的 job，旧有 Worker 逻辑保持可运行**。开启

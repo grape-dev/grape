@@ -256,13 +256,41 @@ def provider_binding_promote_chunk() -> int:
     return env_int("PROVIDER_BINDING_PROMOTE_CHUNK", 200, minimum=1)
 
 
-def _shared_credential_providers(c) -> set[int]:
-    """存量脏数据：同一 runtime_credential_id 被多个 Provider 共用（唯一约束冲突源）。"""
+def provider_shared_credential_groups(c) -> dict[int, list[str]]:
+    """存量脏数据：同一 runtime_credential_id 被多个 Provider 共用（唯一约束冲突源）。
+
+    公共入口（迁移模块可引用）：返回 ``credential_id -> [provider_id, ...]``。
+    """
     rows = c.execute(
-        f"SELECT COALESCE(runtime_credential_id, 0) FROM {PROVIDER_CONFIG} "
-        "WHERE COALESCE(runtime_credential_id, 0) > 0 "
-        "GROUP BY runtime_credential_id HAVING COUNT(*) > 1").fetchall() or []
-    return {int(r[0]) for r in rows if r and r[0]}
+        f"SELECT id, COALESCE(runtime_credential_id, 0) FROM {PROVIDER_CONFIG} "
+        "WHERE COALESCE(runtime_credential_id, 0) > 0").fetchall() or []
+    groups: dict[int, list[str]] = {}
+    for r in rows:
+        groups.setdefault(int(r[1] or 0), []).append(str(r[0]))
+    return {cid: pids for cid, pids in groups.items() if len(pids) > 1}
+
+
+def provider_shared_credential_ids(c) -> set[int]:
+    """共享 runtime_credential_id 集合（公共入口）。"""
+    return set(provider_shared_credential_groups(c))
+
+
+def provider_shared_credential_unbound_groups(c) -> dict[int, list[str]]:
+    """共享凭据组里“组内没有任何归属绑定行”的组（单独校验，避免整组被静默跳过）。
+
+    正常共享冲突回填会插入/保留组内一条绑定；若组内一条都没有，说明唯一绑定位
+    已被组外 Provider 占用或插入失败，属真实不一致，不能按共享冲突放过。
+    """
+    unbound: dict[int, list[str]] = {}
+    for cid, pids in provider_shared_credential_groups(c).items():
+        marks = ",".join("?" * len(pids))
+        row = c.execute(
+            f"SELECT COUNT(*) FROM {PROVIDER_WORKERS} "
+            f"WHERE credential_id = ? AND provider_id IN ({marks})",
+            (cid, *pids)).fetchone()
+        if int((row or [0])[0] or 0) == 0:
+            unbound[cid] = pids
+    return unbound
 
 
 def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
@@ -288,12 +316,12 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
-    _shared_creds = _shared_credential_providers(c)
+    _shared_creds = provider_shared_credential_ids(c)
     if _shared_creds:
         log.error(
             "provider_workers 回填：发现共享 runtime_credential_id=%s（多个 Provider 共用），"
             "唯一约束只保留先入库的一条绑定，其余 Provider 跳过且不阻断启动；"
-            "请人工清理 provider_config.runtime_credential_id 后重跑",
+            "请人工清理 provider_config.runtime_credential_id 后重新绑定（已盖章迁移不会自动重跑）",
             sorted(_shared_creds)[:20])
     c.execute(provider_workers_backfill_sql(_insert_ignore_prefix(conn)), (now,))
     changed = int(getattr(c, "rowcount", 0) or 0)
@@ -328,6 +356,13 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
         raise RuntimeError(
             "provider_workers 回填未收敛：缺少绑定行的 Provider "
             + ", ".join(missing[:20]))
+    unbound_shared = provider_shared_credential_unbound_groups(c)
+    if unbound_shared:
+        raise RuntimeError(
+            "provider_workers 回填未收敛：共享凭据组内无任何归属绑定 "
+            + ", ".join(
+                f"{cid}=[{','.join(pids[:5])}]"
+                for cid, pids in sorted(unbound_shared.items())[:10]))
     return changed
 
 

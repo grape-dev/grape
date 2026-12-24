@@ -160,10 +160,13 @@ async function loadSandboxes() {
   } catch (e) {
     if (seq !== sandboxesSeq || !isSandboxProviderCurrent(pid)) return
     sandboxError.value = e.message
-    sandboxRows.value = []
-    sandboxTotal.value = 0
-    sandboxCounts.value = {}
-    if (isAdminAuthError(e) && authError) authError.value = e.message
+    if (isAdminAuthError(e)) {
+      // 仅 401 会话过期清空列表；403 权限不足/瞬时错误保留已加载数据。
+      sandboxRows.value = []
+      sandboxTotal.value = 0
+      sandboxCounts.value = {}
+      if (authError) authError.value = e.message
+    }
   } finally {
     // 过期请求不许关掉后来者的 loading。
     if (seq === sandboxesSeq) sandboxLoading.value = false

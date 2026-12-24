@@ -291,5 +291,46 @@ function makeActions(apiImpl) {
   }
 }
 
+// 7) sandbox 列表：403 权限不足保留已加载数据；401 会话过期才清空
+{
+  const dataMod = await import(new URL(`${APP}/composables/useGlobalWorkersData.js`, here))
+  let failStatus = 0
+  const sandboxProvider = ref({ provider_id: 'p1' })
+  const authError = ref('')
+  const data = dataMod.useGlobalWorkersData({
+    api: async () => {
+      if (failStatus) {
+        throw Object.assign(new Error(failStatus === 403 ? 'forbidden' : 'expired'), { status: failStatus })
+      }
+      return { sandboxes: [{ id: 's1' }], total: 1, counts: { running: 1 } }
+    },
+    tr,
+    error: ref(''),
+    pageSize: 10,
+    selected: ref(null),
+    sandboxProvider,
+    pview: {},
+    refreshProviders: async () => {},
+    display: {
+      sandboxStateText: () => '',
+      providerIdOf: (p) => (p && p.provider_id) || '',
+      isSelectedProviderCurrent: () => true,
+      isSandboxProviderCurrent: (pid) => !!sandboxProvider.value && sandboxProvider.value.provider_id === pid,
+    },
+    authError,
+  })
+  await data.loadSandboxes()
+  assert.equal(data.sandboxRows.value.length, 1)
+  failStatus = 403
+  await data.loadSandboxes()
+  assert.equal(data.sandboxRows.value.length, 1, '403 保留已加载 sandbox 数据')
+  assert.equal(data.sandboxError.value, 'forbidden')
+  assert.equal(authError.value, '')
+  failStatus = 401
+  await data.loadSandboxes()
+  assert.equal(data.sandboxRows.value.length, 0, '401 清空 sandbox 数据')
+  assert.equal(authError.value, 'expired')
+}
+
 console.log('OK: admin global workers auth behavior')
 process.exit(0)

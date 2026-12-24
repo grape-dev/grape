@@ -21,9 +21,10 @@ from __future__ import annotations
 from src.domains.mgmt.migrations.worker_core import (
     PROVIDER_CONFIG,
     PROVIDER_WORKERS,
-    _shared_credential_providers,
     ensure_provider_worker_bindings,
     provider_config_columns,
+    provider_shared_credential_ids,
+    provider_shared_credential_unbound_groups,
 )
 from src.kernel.ddl_safety import table_exists
 
@@ -44,7 +45,9 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
     Legacy shared-credential conflicts are skipped by the backfill with an
     ERROR log (one credential cannot be bound to two providers under the
     unique constraint); they are excluded here too so dirty legacy data never
-    blocks startup. Unexpectedly missing bindings still fail the check.
+    blocks startup. Even for such a shared group, at least one binding owned
+    by a provider in the group must exist — a group with zero owned bindings
+    still fails this check. Unexpectedly missing bindings still fail too.
     """
     from src.kernel.session_manager import db
 
@@ -56,7 +59,15 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
     if not table_exists(c, PROVIDER_WORKERS):
         raise RuntimeError(
             f"202612250001 post_check 未收敛：缺表 {PROVIDER_WORKERS}")
-    shared_creds = _shared_credential_providers(c)
+    # 共享凭据组内“没有任何归属绑定”单独校验（不能因整组排除而放过）。
+    unbound_shared = provider_shared_credential_unbound_groups(c)
+    if unbound_shared:
+        raise RuntimeError(
+            "202612250001 post_check 未收敛：共享凭据组内无任何归属绑定 "
+            + ", ".join(
+                f"{cid}=[{','.join(pids[:5])}]"
+                for cid, pids in sorted(unbound_shared.items())[:10]))
+    shared_creds = provider_shared_credential_ids(c)
     rows = c.execute(
         f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {PROVIDER_CONFIG} p "
         f"WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("

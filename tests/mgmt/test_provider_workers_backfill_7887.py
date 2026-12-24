@@ -286,3 +286,30 @@ def test_migration_skips_shared_credential_conflict_with_error_log(caplog):
         assert any("606" in r.getMessage() for r in caplog.records)
     finally:
         conn.close()
+
+
+def test_migration_fails_shared_credential_group_with_no_owned_binding():
+    from src.api import db_setup
+    from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
+
+    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612250001"][0]
+    conn = _make_db([
+        ("p-a", "cube", "https://cube.example", 707, "2026-12-01 10:00:00"),
+        ("p-b", "cube", "https://cube.example", 707, "2026-12-01 10:00:00"),
+    ])
+    try:
+        conn.execute(_PROVIDER_WORKERS_DDL)
+        # 唯一绑定位被组外 Provider 占用：共享组内两个 Provider 都无归属绑定。
+        conn.execute(
+            "INSERT INTO grape_t_sandbox_provider_workers "
+            "(provider_id, credential_id, role, created_by, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("p-other", 707, "primary", "ops", "2026-12-01 10:00:00"),
+        )
+        conn.commit()
+        with pytest.raises(RuntimeError, match="共享凭据组内无任何归属绑定"):
+            mig.fn(conn)
+        with pytest.raises(RuntimeError, match="202612250001 post_check 未收敛：共享凭据组内无任何归属绑定"):
+            mig.post_check(conn)
+    finally:
+        conn.close()

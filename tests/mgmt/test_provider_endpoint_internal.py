@@ -1,10 +1,10 @@
-"""Provider endpoint guard: explicit opt-in for cluster-internal providers.
+"""Provider endpoint guard: default-relaxed structural checks with opt-in strictness.
 
-Head 5e0df0de25 hardened provider endpoints to public-HTTPS only. The documented
-deployment model still allows ``Worker -> Cube: internal ELB/NodePort`` (see
-docs/design/global-workers.md §10.22.3), so cluster-internal
-providers must be usable under an explicit operator opt-in while the default
-stays strict.
+生产内网部署默认允许 http/https 与内网/回环主机（存量内网 Provider），
+仅做结构校验（scheme http/https、必须有 host、禁止 userinfo、端口合法）。
+`validate_endpoint_url(..., require_public=True)` / `assert_public_host`
+保留为显式严格选项；历史 `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` /
+`GRAPE_ALLOW_INSECURE_HTTP` 变量仅保留兼容、默认不再必需。
 """
 # 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
