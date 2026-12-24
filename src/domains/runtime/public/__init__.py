@@ -11131,6 +11131,13 @@ def list_vcs_platforms() -> list[str]:
     return _impl()
 
 
+def platform_scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
+    """按 api_base/download_base 的实际地址派生 http/https（PlatformCard.scheme 同一真源）。"""
+    from src.domains.runtime.vcs.platform_card import scheme_from_endpoints as _impl
+
+    return _impl(api_base, download_base)
+
+
 def platform_gates_workflow_write(provider: str) -> bool:
     """Issue #6174：该平台是否按凭据 scope 门禁 workflow 文件写（读平台卡 workflows_write）。"""
     from src.domains.runtime.vcs.platform_card import (

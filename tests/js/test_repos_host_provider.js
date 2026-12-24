@@ -55,4 +55,50 @@ check('平台栏数据源 = 有仓库的平台 ∪ 身份绑定兜底', function
   assert.ok(/rk\.indexOf\(':'\) > 0 \? rk\.split\(':'\)\[0\] : 'gitcode'/.test(VIEW), '裸键归 gitcode');
 });
 
-console.log('\nprovider 推导全部通过 (' + passed + '/4)');
+check('平台目录下发后自定义 GitLab 外链与方言路径正确', function () {
+  const vm = require('vm');
+  const icons = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/shell/js/platform-icons.js'), 'utf8');
+  const sandbox = { window: {} };
+  sandbox.window = sandbox;
+  vm.runInNewContext(icons, sandbox);
+  const w = sandbox.window;
+  w.platformSetCatalog([
+    { provider: 'gitlab-imom', host: '127.0.0.1:18080', scheme: 'http', dialect: 'gitlab' },
+  ]);
+  assert.strictEqual(w.platformHost('gitlab-imom'), '127.0.0.1:18080');
+  assert.strictEqual(
+    w.platformRepoUrl('gitlab-imom', 'imom/public/imom-code/test-grape'),
+    'http://127.0.0.1:18080/imom/public/imom-code/test-grape'
+  );
+  assert.strictEqual(
+    w.platformVcsUrl('gitlab-imom', 'imom/public/imom-code/test-grape', '/issues/5'),
+    'http://127.0.0.1:18080/imom/public/imom-code/test-grape/-/issues/5'
+  );
+  assert.strictEqual(
+    w.platformVcsUrl('gitlab-imom', 'imom/public/imom-code/test-grape', '/pull/7'),
+    'http://127.0.0.1:18080/imom/public/imom-code/test-grape/-/merge_requests/7'
+  );
+  assert.strictEqual(
+    w.platformVcsUrl('gitlab', 'grp/sub/proj', '/issues/5'),
+    'https://gitlab.com/grp/sub/proj/-/issues/5'
+  );
+});
+
+check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接按方言拼', function () {
+  const appJs = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js'), 'utf8');
+  const start = appJs.indexOf('function _vcsUrl(');
+  const body = appJs.slice(start, appJs.indexOf('\n}', start) + 2);
+  assert.ok(/platformVcsUrl/.test(body), '_vcsUrl 应消费 platformVcsUrl');
+  assert.ok(/platformSetCatalog/.test(appJs), '应加载平台目录并注入前端');
+  const dash = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
+  const di = dash.indexOf('function pipeIssueUrl(');
+  const dashBody = dash.slice(di, dash.indexOf('\n}', di) + 2);
+  assert.ok(dashBody.includes("'/-/issues/'"),
+    'GitLab 方言应拼 /-/issues/');
+  assert.ok(/platformDialect/.test(dashBody), '应按下发方言决定 Issue 路径');
+});
+
+console.log('\nprovider 推导全部通过 (' + passed + '/6)');
