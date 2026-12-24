@@ -263,8 +263,9 @@ def _get_verify_secret(kid: str) -> str | None:
     D46 P1-5: 区分"有 kid 但未知"和"无 kid"两种情况。
     - 有 kid 且在密钥池中且 secret ≥32 字符 → 返回对应 secret
     - 有 kid 但未知、或配置池内该 secret <32 字符 → 返回 None（拒绝验签）
-    - 无 kid（旧 token）→ 强 JWT_SECRET 回退保留；无强 env 时生产判据下返回 None，
-      非生产才用开发随机兜底密钥
+    - 无 kid（旧 token）：生产判据下已配置 jwt 池（含池处于错误态）→ 默认返回 None，
+      仅显式开启 JWT_ALLOW_LEGACY_NOKID 时回退强 JWT_SECRET；非生产或未配池保持
+      强 JWT_SECRET 回退，无强 env 且生产判据下返回 None，非生产用开发随机兜底密钥
     调用前刷新配置池快照：轮换保留旧 kid 时旧 token 仍可验，移除后拒绝；配置校验
     失败时 `_SECRET_KEYS` 仍保留已解析条目（≥32 的旧 kid 仍可验）。
     """
@@ -281,8 +282,8 @@ def _get_verify_secret(kid: str) -> str | None:
                 return None
             return secret
         # 无 kid → fallback 到 JWT_SECRET（兼容旧 token）；生产判据下不用开发随机密钥
-        pool_active = bool(_SECRET_KEYS) and not _USER_POOL_ERROR
-        if pool_active and _user_prod_reasons():
+        pool_configured = bool(_SECRET_KEYS_RAW or JWT_KID_CURRENT or _USER_POOL_ERROR)
+        if pool_configured and _user_prod_reasons():
             if not _allow_legacy_nokid():
                 return None
             if not _is_strong_secret(JWT_SECRET):

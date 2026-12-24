@@ -272,6 +272,26 @@ def test_production_pool_rejects_legacy_nokid_by_default(
     assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
 
 
+@pytest.mark.parametrize("bad_cfg", [
+    {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k2"},
+    {"secret_keys": f"k1:{'a' * 10}", "kid_current": "k1"},
+])
+def test_production_hot_reload_bad_pool_still_rejects_legacy_nokid(
+        user_pool_config, monkeypatch, bad_cfg):
+    """生产判据 + 池热加载由好变坏：无 kid 回退仍默认拒绝。"""
+    _strong_env(monkeypatch)
+    _write_config(user_pool_config, {"env": "production", "jwt": {
+        "secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
+    forged = _legacy_nokid_token()
+    assert ju.verify_access_token(forged) is None
+
+    _write_config(user_pool_config, {"env": "production", "jwt": bad_cfg})
+    assert ju.user_pool_config_error() != ""
+    assert ju._get_verify_secret("") is None
+    assert ju.verify_access_token(forged) is None
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
+
+
 def test_legacy_nokid_switch_warns_and_counts(user_pool_config, monkeypatch, caplog):
     """兼容开关开启：生产判据+池下允许无 kid 回退 JWT_SECRET，WARNING 并计数。"""
     _strong_env(monkeypatch)
