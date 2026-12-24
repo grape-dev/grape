@@ -3370,7 +3370,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "session_only"
       }
     },
     "/api/repos/{owner}/{repo}/workspace": {
@@ -3444,7 +3444,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "session_only"
       }
     },
     "/api/authz/api-tokens": {
@@ -49591,6 +49591,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "7e2fe21ce9",
-  "x-generated-at": "2026-12-24T14:37:52.167245+00:00"
+  "x-source-commit": "4af7602c36",
+  "x-generated-at": "2026-12-24T15:00:35.030540+00:00"
 }
