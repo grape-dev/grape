@@ -151,6 +151,10 @@ def test_ownership_guard_skips_non_runtime_process(monkeypatch):
 def test_lease_is_mutually_exclusive_once_table_exists(process_db):
     """表在位时租约真的生效：同分支第二个任务拿到 branch_locked（fail-closed）。"""
     assert dls.ensure_distributed_locks(process_db) == dls.CREATED
+    # 合入 dev 后守卫读 branch_guard_state 表（#7595 两表口径），先补齐再验租约互斥
+    from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (
+        _ensure_branch_guard_lock_tables)
+    _ensure_branch_guard_lock_tables(process_db)
 
     first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
     assert first["ok"] is True and not first.get("degraded")
@@ -164,6 +168,9 @@ def test_lease_is_mutually_exclusive_once_table_exists(process_db):
 
 def test_lease_renew_and_release_respect_holder(process_db):
     assert dls.ensure_distributed_locks(process_db) == dls.CREATED
+    from src.domains.runtime.migrations.ensure_branch_guard_lock_tables import (
+        _ensure_branch_guard_lock_tables)
+    _ensure_branch_guard_lock_tables(process_db)
 
     first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
     renewed = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
@@ -194,7 +201,7 @@ def test_remote_drift_fails_closed(monkeypatch, capsys):
 
 def test_hook_main_missing_lock_table_fails_open_with_structured_alert(
         monkeypatch, capsys, caplog):
-    """缺表 → 放行（不改既有语义），但放行原因/异常/结果必须可检索。"""
+    """缺表 → 非成功态（合入 dev 后沿用 #7595 fail-closed 口径），原因/异常/结果必须可检索。"""
     def _boom(*a, **k):
         raise sqlite3.OperationalError("no such table: distributed_locks")
 
@@ -207,72 +214,35 @@ def test_hook_main_missing_lock_table_fails_open_with_structured_alert(
         f"refs/heads/{BRANCH} local-sha refs/heads/{BRANCH} old-sha\n"))
 
     with caplog.at_level(logging.WARNING):
-        assert bg.hook_main([REPO_KEY]) == 0
+        assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
-    assert "推送已放行（fail-open）" in err
+    assert "推送已阻断" in err or "BLOCKED" in err
     assert "reason_code=schema-missing" in err
     assert "exception_type=OperationalError" in err
 
     logged = " ".join(r.message for r in caplog.records)
-    assert '"fail_open": true' in logged
-    assert '"allow_result": "allowed"' in logged
+    assert '"fail_open": false' in logged
+    assert '"allow_result": "blocked"' in logged
     assert '"reason_code": "schema-missing"' in logged
 
     assert len(audits) == 1, audits
     event_type, detail = audits[0]
     assert event_type == bg.BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT
-    assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
+    assert detail["fail_open"] is False
+    assert detail["allow_result"] == "blocked"
     assert detail["exception_type"] == "OperationalError"
     assert "distributed_locks" in detail["error_message"]
 
 
-def test_aggregate_fail_open_alert_is_structured_and_audited(
-        monkeypatch, capsys, caplog):
-    audits = []
-    from src.domains.mgmt import public as mgmt_public
-    monkeypatch.setattr(mgmt_public, "log_audit",
-                        lambda event_type, **kw: audits.append((event_type, kw.get("detail"))))
-    exc = sqlite3.OperationalError("no such table: distributed_locks")
-
-    with caplog.at_level(logging.INFO):
-        bg._emit_fail_open_alert(REPO_KEY, [
-            {"stage": "state_read",
-             "message": "branch guard state read failed: no such table: distributed_locks",
-             "exc": exc},
-        ])
-
-    err = capsys.readouterr().err
-    assert "推送已放行（fail-open）" in err
-    assert "reason_code=schema-missing" in err
-    assert "exception_type=OperationalError" in err
-    assert "fail_open=true" in err
-    assert "allow_result=allowed" in err
-    assert "no such table" not in err
-
-    logged = " ".join(r.message for r in caplog.records)
-    assert '"fail_open": true' in logged
-    assert '"allow_result": "allowed"' in logged
-    assert '"reason_code": "schema-missing"' in logged
-    assert '"exception_type": "OperationalError"' in logged
-
-    assert len(audits) == 1, audits
-    event_type, detail = audits[0]
-    assert event_type == bg.BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT
-    assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
-    assert detail["exception_type"] == "OperationalError"
-    assert "distributed_locks" in detail["error_message"]
-
-
-def test_fail_open_reason_codes_distinguish_dependency_from_runtime():
+def test_state_error_codes_distinguish_dependency_from_runtime():
+    """dev side (#7595 fail-closed) exception classifier: schema/dependency/runtime distinguishable."""
     from src.kernel.ports._base import PortNotBound
 
-    assert bg._fail_open_reason_code(
+    assert bg._state_error_code(
         sqlite3.OperationalError("no such table: distributed_locks")) == "schema-missing"
-    assert bg._fail_open_reason_code(PortNotBound("pipeline")) == "dependency-unavailable"
-    assert bg._fail_open_reason_code(RuntimeError("socket closed")) == "runtime-error"
+    assert bg._state_error_code(PortNotBound("pipeline")) == "dependency-unavailable"
+    assert bg._state_error_code(RuntimeError("socket closed")) == "runtime-error"
 
 
 def test_fail_open_alert_event_type_is_an_audit_event_type():
