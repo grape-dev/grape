@@ -36,7 +36,7 @@ from src.api.startup_selfcheck import (
 )
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
-from src.api.frontend_rum import apply_rum_env
+from src.api.frontend_rum import app_version, apply_rum_env
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
@@ -44,14 +44,8 @@ from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, se
                                span_id_var, trace_id_var, user_var)
 
 def _grape_version_script() -> str:
-    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
-
-    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
-    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
-    """
-    from src.api.openapi import _source_commit
-    sha = _source_commit()
-    return f"window.GRAPE_VERSION={sha!r};"
+    """window.GRAPE_VERSION：取值与 data-version 同源，避免遮蔽注入版本。"""
+    return f"window.GRAPE_VERSION={app_version()!r};"
 
 __all__ = [
     "ensure_python_version",
