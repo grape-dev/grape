@@ -59,6 +59,12 @@ def repo_url(repo_key: str) -> str:
 web_root_url = repo_url
 
 
+def issue_path_segment(repo_key: str) -> str:
+    """Issue 路径段：GitLab 方言带 `/-/`，其余平台为 `issues`。"""
+    provider, _owner, _name = parse_repo_key(str(repo_key or ""))
+    return "-/issues" if _is_gitlab(provider) else "issues"
+
+
 def issue_url(repo_key: str, issue_number) -> str:
     """Issue 浏览器地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
@@ -66,7 +72,7 @@ def issue_url(repo_key: str, issue_number) -> str:
     ident = native_issue_number(issue_number)
     if not (host and owner and name) or str(ident) == "":
         return ""
-    segment = "-/issues" if _is_gitlab(provider) else "issues"
+    segment = issue_path_segment(repo_key)
     return f"{_scheme(provider)}://{host}/{owner}/{name}/{segment}/{ident}"
 
 

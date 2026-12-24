@@ -223,6 +223,9 @@ def _validate_instance_url(provider: str, name: str, url: str, *, required: bool
     if parts.scheme not in allowed:
         allowed_text = "/".join(allowed)
         raise PlatformCardError(f"{provider}: {name} 必须使用 {allowed_text}: {url!r}")
+    if parts.scheme == "http" and not _is_private_host(parts.hostname or ""):
+        raise PlatformCardError(
+            f"{provider}: {name} 公网地址不允许使用 http（仅私网允许）: {url!r}")
     if not parts.hostname:
         raise PlatformCardError(f"{provider}: {name} 缺少主机名: {url!r}")
     if parts.username or parts.password or "@" in parts.netloc:

@@ -493,7 +493,9 @@ def _identity_provider(repository: str = "", repo_key: str = "") -> str:
     """身份切分所用的 provider 方言：取带 `provider:` 前缀的那一侧，缺省 gitcode。
 
     REPO_FULL_NAME（repository）通常是剥前缀的裸名，方言只能从 `repo_key` 拿；
-    两者都带前缀时以 `repository` 为准（它是身份事实源）。
+    两者都带前缀时以 `repository` 为准（它是身份事实源）。两者都无前缀时，
+    用请求上下文或仓库登记解析真实 provider，避免把 GitLab 子组仓库按
+    gitcode 的首段切分判成非法。
     """
     for raw in (repository, repo_key):
         s = str(raw or "").strip()
@@ -502,6 +504,16 @@ def _identity_provider(repository: str = "", repo_key: str = "") -> str:
         prov, _, rest = s.partition(":")
         if prov and rest:
             return prov
+    probe = from_repo_key(str(repository or "").strip())
+    if not probe or probe.startswith("chat:"):
+        probe = from_repo_key(str(repo_key or "").strip())
+    if probe and not probe.startswith("chat:") and "/" in probe:
+        try:
+            resolved = provider_for_repo(probe)
+            if resolved:
+                return resolved
+        except Exception:
+            pass
     return "gitcode"
 
 

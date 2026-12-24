@@ -5924,7 +5924,8 @@ function pipeIssueUrl(p) {
     (typeof window.platformRepoUrl === 'function'
       ? window.platformRepoUrl(prov, stripRepoPrefix(repo))
       : '')
-  return num && base ? base.replace(/\/+$/, '') + '/issues/' + num : '#'
+  const segment = data.web_issue_segment || 'issues'
+  return num && base ? base.replace(/\/+$/, '') + '/' + segment + '/' + num : '#'
 }
 function pipeAgentStyle(p, j) {
   const hasAgent = p.statuses && p.statuses[j] > 0

@@ -993,6 +993,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       // 老仓库键可能不带平台前缀，按仓库记录补前缀，否则外链会落到错误的域名。
       var recProv = rec ? _providerOfRepo(rec) : '';
       var hrefVal = (v.indexOf(':') > 0 || !recProv) ? v : (recProv + ':' + v);
+      var openUrl = (rec && (rec.web_url || rec.webUrl)) || _vcsUrl(hrefVal, '');
       var icon = _repoIconOfValue(v, 17);
       // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
       var pinHtml = '';
@@ -1012,7 +1013,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
         + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
-        + '<a class="sb-repoopt-open" href="' + _escOpt(_vcsUrl(hrefVal, '')) + '"'
+        + '<a class="sb-repoopt-open" href="' + _escOpt(openUrl) + '"'
         + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
         + '" aria-label="' + _escOpt(openTitle) + '">'
         + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
