@@ -199,6 +199,7 @@
     "remove_failed": "移除失败",
     "load_failed": "加载失败",
     "empty_repos": "暂无仓库覆盖",
-    "repo_invalid": "请输入仓库标识"
+    "repo_exists": "已存在该仓库覆盖",
+  "repo_invalid": "请输入仓库标识"
   }
 }

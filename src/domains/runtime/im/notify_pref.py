@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from src.kernel.repo_key import to_repo_key
 from src.kernel.user_ids import norm_uid
 
 log = logging.getLogger(__name__)
@@ -64,20 +65,22 @@ def _row_fields(row: dict | None) -> dict:
     return {field: _tri(row.get(field)) for field in FIELDS}
 
 
+def _norm_repo_key(repo_key: Any) -> str:
+    return to_repo_key(str(repo_key or "").strip())
+
+
 def _load_two_rows(user_id: Any, repo_key: str = "") -> tuple[dict, dict]:
+    rk = _norm_repo_key(repo_key)
     try:
         from src.domains.mgmt import public as mgmt_public
-        from src.domains.runtime.im import notify
 
-        with notify._db_cursor() as cur:
-            rows = mgmt_public.notify_pref_rows_any(user_id, repo_key, cursor=cur)
+        rows = mgmt_public.notify_pref_rows_any(user_id, rk)
     except Exception as exc:  # noqa: BLE001 - fail open to default receive
         log.warning("[im-notify] preference lookup failed user=%s repo=%s: %s",
-                    user_id, repo_key, exc)
+                    user_id, rk, exc)
         return {}, {}
     global_row: dict = {}
     repo_row: dict = {}
-    rk = str(repo_key or "")
     for row in rows or []:
         row_rk = str(row.get("repo_key") or "")
         fields = _row_fields(row)
@@ -136,8 +139,7 @@ def resolve(user_id: Any, repo_key: str = "") -> dict:
     return {**merged, "global_row": global_row, "repo_row": repo_row or None}
 
 
-def allow(user_id: Any, repo_key: str = "", kind: str = "task", *,
-          layer: str = "user") -> tuple[bool, str]:
+def allow(user_id: Any, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
     resolved = resolve(user_id, repo_key)
     if not resolved["master"]:
         return False, resolved["master_layer"]
@@ -192,7 +194,7 @@ def get_prefs(user_id: Any) -> dict:
 
 def get_repo_pref(user_id: Any, repo_key: str) -> dict:
     uid = norm_uid(user_id or 0)
-    rk = str(repo_key or "")
+    rk = _norm_repo_key(repo_key)
     if not rk:
         return get_prefs(uid)
     global_row, repo_row = _load_two_rows(uid, rk) if uid else ({}, {})
@@ -217,7 +219,7 @@ def put_prefs(user_id: Any, fields: dict, repo_key: str = "") -> dict:
     from src.domains.mgmt import public as mgmt_public
 
     uid = norm_uid(user_id or 0)
-    rk = str(repo_key or "")
+    rk = _norm_repo_key(repo_key)
     cleaned = _clean_fields(fields)
     if uid and cleaned:
         mgmt_public.notify_pref_save_any(uid, rk, cleaned)
@@ -228,7 +230,7 @@ def delete_repo_pref(user_id: Any, repo_key: str) -> bool:
     from src.domains.mgmt import public as mgmt_public
 
     uid = norm_uid(user_id or 0)
-    rk = str(repo_key or "")
+    rk = _norm_repo_key(repo_key)
     if not uid or not rk:
         return False
     return mgmt_public.notify_pref_delete_repo_any(uid, rk) > 0

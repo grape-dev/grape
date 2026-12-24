@@ -199,6 +199,7 @@
     "remove_failed": "Remove failed",
     "load_failed": "Load failed",
     "empty_repos": "No repository overrides",
-    "repo_invalid": "Enter a repository key"
+    "repo_exists": "This repository override already exists",
+  "repo_invalid": "Enter a repository key"
   }
 }

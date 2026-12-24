@@ -726,14 +726,9 @@ def _notify_pref_command(text: str) -> str:
     head = s.split()[0].lower()
     if head == "/notify":
         return s
-    if head == "/notify-pref":
-        return "/notify " + " ".join(s.split()[1:])
     compact = s
     if re.match(r"^通知(?:状态|概览|查看)$", compact):
         return "/notify status"
-    if re.match(r"^通知(?:全部)?(?:关闭|关|静音|开启|开|打开)$", compact):
-        enabled = bool(re.search(r"(开启|开|打开)", compact))
-        return "/notify on" if enabled else "/notify off"
     if re.match(r"^通知(?:全部)?(?:关闭|关|静音|开启|开|打开)(?:全部)?$", compact):
         enabled = bool(re.search(r"(开启|开|打开)", compact))
         return "/notify on" if enabled else "/notify off"
@@ -742,9 +737,12 @@ def _notify_pref_command(text: str) -> str:
         enabled = bool(re.match(r"^通知(?:开启|开|打开)", compact))
         kind = _notify_kind_of(m.group(1))
         return f"/notify {'on' if enabled else 'off'} {kind}"
-    m = re.match(r"^通知仓库\s+(\S+)\s+(.+)$", compact)
+    m = re.match(r"^通知仓库\s+(\S+)(?:\s+(.*))?$", compact)
     if m:
-        rest = m.group(2).replace("移除", "clear").replace("删除", "clear")
+        rest = (m.group(2) or "").strip()
+        if not rest or rest.lower() in ("查看", "状态", "status", "show"):
+            return f"/notify repo {m.group(1)}"
+        rest = rest.replace("移除", "clear").replace("删除", "clear")
         return f"/notify repo {m.group(1)} {rest}"
     return ""
 

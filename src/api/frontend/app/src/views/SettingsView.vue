@@ -317,6 +317,11 @@ function saveGlobalPrefs() {
       prefSaving.value = false
     })
 }
+function bareRepoKey(value) {
+  const s = String(value || '').trim()
+  const i = s.indexOf(':')
+  return i >= 0 ? s.slice(i + 1) : s
+}
 function addRepoOverride() {
   if (prefSaving.value) return
   const rk = String(newRepoKey.value || '').trim()
@@ -324,23 +329,26 @@ function addRepoOverride() {
     G.app.showToast(t('settings.notify_pref.repo_invalid'), 'warning')
     return
   }
+  const target = bareRepoKey(rk).toLowerCase()
+  const existing = repoOverrides.value.find(
+    (r) => bareRepoKey(r.repo_key).toLowerCase() === target
+  )
+  if (existing) {
+    newRepoKey.value = ''
+    G.app.showToast(t('settings.notify_pref.repo_exists'), 'warning')
+    return
+  }
   prefSaving.value = true
   G.API.put('/im/notify-prefs/repos/' + encodeURIComponent(rk), emptyPrefForm())
     .then((d) => {
       newRepoKey.value = ''
-      const idx = repoOverrides.value.findIndex((r) => r.repo_key === rk)
+      const rowKey = (d && d.repo_key) || rk
       const row = {
-        repo_key: rk,
+        repo_key: rowKey,
         ...pickPrefFields(d),
         effective: (d && d.effective) || {},
       }
-      if (idx >= 0) {
-        const next = repoOverrides.value.slice()
-        next[idx] = row
-        repoOverrides.value = next
-      } else {
-        repoOverrides.value = repoOverrides.value.concat([row])
-      }
+      repoOverrides.value = repoOverrides.value.concat([row])
       G.app.showToast(t('settings.notify_pref.saved'))
     })
     .catch(() => G.app.showToast(t('settings.notify_pref.save_failed'), 'warning'))
@@ -357,11 +365,12 @@ function saveRepoOverride(row) {
   })
   G.API.put('/im/notify-prefs/repos/' + encodeURIComponent(row.repo_key), body)
     .then((d) => {
-      const idx = repoOverrides.value.findIndex((r) => r.repo_key === row.repo_key)
+      const rowKey = (d && d.repo_key) || row.repo_key
+      const idx = repoOverrides.value.findIndex((r) => r.repo_key === rowKey)
       if (idx >= 0) {
         const next = repoOverrides.value.slice()
         next[idx] = {
-          repo_key: row.repo_key,
+          repo_key: rowKey,
           ...pickPrefFields(d),
           effective: (d && d.effective) || {},
         }

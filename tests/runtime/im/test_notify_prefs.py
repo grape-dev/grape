@@ -28,6 +28,8 @@ def pref_db(tmp_path, monkeypatch):
     import src.kernel.session_manager as sm
     probe = sqlite3.connect(path, check_same_thread=False)
     probe.execute("PRAGMA busy_timeout=5000")
+    from src.domains.mgmt.migrations.notify_preferences_table import ensure_notify_preferences_table
+    ensure_notify_preferences_table(probe)
     monkeypatch.setattr(sm, "db", probe, raising=False)
     yield path
     probe.close()
@@ -100,6 +102,28 @@ def test_notify_gates_and_stats(pref_db, clean_notify, monkeypatch, caplog):
     assert N.stats()["skipped_pref_off"] == 2
     from src.domains.runtime.im import outbox as OB
     assert OB.counts().get("pending", 0) == 0
+
+
+def test_pref_lookup_failure_fails_open(pref_db, clean_notify, monkeypatch, caplog):
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime.im import notify as N
+    from src.domains.runtime.public import notify_pref_allow
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("pref lookup down")
+
+    monkeypatch.setattr(mgmt_public, "notify_pref_rows_any", _boom)
+    assert notify_pref_allow(203, "gitcode:o/r", "task") == (True, "default")
+    assert "preference lookup failed" in caplog.text
+    channel = FakeChannel()
+    res = _run(N.notify_user(203, "task", "still delivered",
+                             repo_key="gitcode:o/r", issue_number=3,
+                             targets=[{"installation_id": "inst-1",
+                                       "channel_type": "feishu",
+                                       "chat_id": "oc_1"}],
+                             engine=FakeEngine({"inst-1": channel}), dedupe=False))
+    assert res["sent"] == ["feishu"]
+    assert N.stats()["skipped_pref_off"] == 0
 
 
 def test_no_preference_default_delivery_unchanged(pref_db, clean_notify):
@@ -189,17 +213,23 @@ def test_api_pref_roundtrip_and_unspecified_fields(pref_db):
     cleared = IM.im_notify_prefs_put(IM.NotifyPrefBody(kind_task=None), _Req(), user=_user(401))
     assert cleared["kind_task"] is None
 
-    repo_view = IM.im_notify_pref_repo_put("gitcode:o/r", IM.NotifyPrefBody(master=False),
+    repo_view = IM.im_notify_pref_repo_put("o/r", IM.NotifyPrefBody(master=False),
                                            _Req(), user=_user(401))
     assert repo_view["repo_key"] == "gitcode:o/r"
     assert repo_view["master"] is False
     assert repo_view["kind_task"] is None
     assert repo_view["effective"]["master"] is False
+    assert _allow(401, "gitcode:o/r", "task")[0] is False
+    assert _allow(401, "o/r", "task")[0] is False
 
     global_view = IM.im_notify_prefs_get(user=_user(401))
-    assert global_view["repos"][0]["repo_key"] == "gitcode:o/r"
+    assert [r["repo_key"] for r in global_view["repos"]] == ["gitcode:o/r"]
 
-    deleted = IM.im_notify_pref_repo_delete("gitcode:o/r", _Req(), user=_user(401))
+    bare_get = IM.im_notify_pref_repo_get("o/r", user=_user(401))
+    assert bare_get["repo_key"] == "gitcode:o/r"
+    assert bare_get["master"] is False
+
+    deleted = IM.im_notify_pref_repo_delete("o/r", _Req(), user=_user(401))
     assert deleted["deleted"] is True
     assert deleted["effective"]["master"] is True
 
@@ -232,6 +262,13 @@ def test_bot_notify_commands(pref_db, monkeypatch):
     reply = _run(_cmd("通知关全部"))
     assert "总开关：静音" in reply
     assert _allow(501, "", "done")[0] is False
+
+    reply = _run(_cmd("通知仓库 o/r 查看"))
+    assert "仓库：gitcode:o/r" in reply
+    assert "待审核：静音" in reply
+    reply = _run(_cmd("通知仓库 o/r"))
+    assert "仓库：gitcode:o/r" in reply
+    assert H._notify_pref_command("/notify-pref off task") == ""
 
     assert "/notify" in H._HELP_CARD
     from src.domains.runtime.im.engine import egress as EG

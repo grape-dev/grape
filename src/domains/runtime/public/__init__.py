@@ -11813,19 +11813,11 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     return _impl(out_track_id)
 
 
-def notify_pref_resolve(user_id, repo_key: str = "") -> dict:
-    """解析某用户在指定仓库下的合并偏好。"""
-    from src.domains.runtime.im import notify_pref
-
-    return notify_pref.resolve(user_id, repo_key)
-
-
-def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task", *,
-                      layer: str = "user") -> tuple[bool, str]:
+def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
     """偏好判定（单一收口函数）：返回 (allowed, deciding_layer)。"""
     from src.domains.runtime.im import notify_pref
 
-    return notify_pref.allow(user_id, repo_key, kind, layer=layer)
+    return notify_pref.allow(user_id, repo_key, kind)
 
 
 def notify_pref_get(user_id) -> dict:
