@@ -100,18 +100,19 @@ def _prompt_diagnostics(task: dict) -> tuple[str, str]:
 
 
 _CLI_MISSING_HINT = (
-    "runtime CLI dependency missing: the skill's commands are all `grape ...` calls, so a "
-    "worker without the CLI cannot execute the task at all. Degradation: install/reinstall "
-    "the worker CLI (`install-worker.sh`), or put `grape` on PATH (or GRAPE_CLI_BIN) of the "
-    "worker process and re-claim the task (Issue #7052).")
+    "runtime CLI dependency missing: the skill's commands are `grape ...` calls, but the "
+    "agent can install/download the CLI itself following the bound skill's instructions, "
+    "so this is a warning only, not a startup gate. Degradation: install/reinstall the "
+    "worker CLI (`install-worker.sh`), or put `grape` on PATH (or GRAPE_CLI_BIN) of the "
+    "worker process to avoid the agent-side install round trip (Issue #7052).")
 
 
 def probe_cli_dependency() -> dict:
     """运行域 CLI 依赖核对（Issue #7052 §4）：存在性 + 版本。
 
     `grape` CLI 是 vod/issue/coding/qa/sre 全部技能的运行时依赖，技能包各自只声明
-    `tools: [grape]`，不声明路径。缺失时任务里每条命令都会失败且原因分散，所以在
-    任务启动入口集中核对一次：缺二进制 = 环境缺陷（fail-closed），版本低于拦截线 =
+    `tools: [grape]`，不声明路径。任务启动入口集中核对一次用于留痕：缺二进制不再
+    fail-closed（agent 可按 skill 指导自行下载/安装 CLI），只告警；版本低于拦截线 =
     可用但会踩已知兼容洞（告警，不阻断）。
     """
     from src.domains.runtime.engine import cli_version_guard as _cv
@@ -233,11 +234,12 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     if agent_type in _CLI_AGENTS:
         _cli = probe_cli_dependency()
         if _cli.get("status") == "missing":
-            missing.append(
+            # 缺 CLI 不阻断：agent 可按 skill 指导自行下载/安装 grape CLI。
+            # 只告警留痕，避免排障时误以为是环境缺陷导致的整任务失败。
+            log.warning(
                 f"runtime CLI 'grape' not found for {agent_type} (task={tid}, "
                 f"binary='{_cli.get('binary') or 'PATH'}'): every command in the bound "
-                f"skill runs through it")
-            missing.append(_CLI_MISSING_HINT)
+                f"skill runs through it; {_CLI_MISSING_HINT}")
         elif _cli.get("status") == "stale":
             log.warning(
                 f"runtime CLI 'grape' {_cli.get('version') or 'unknown'} below intercept "
