@@ -458,6 +458,13 @@ General Settings、凭据/配额/平台故障 → 管理员。
   旧库缺表/缺列时按启动迁移建表补列，不要求先升级 Worker；旧 Worker 仍通过原凭据匹配路径
   工作。新绑定行只用于承载能力/版本上报，Worker 上报能力前保持空值，管理台按“未知/待上报”
   处理，不误判为离线。
+  - **共享凭据脏数据不阻断启动**：若存量库存在多个 Provider 共用同一
+    `runtime_credential_id`（`provider_workers.credential_id` 唯一约束只能保留一条绑定），
+    回填与 `202612240004 post_check` 对该凭据的 Provider 记 `ERROR` 日志（含 credential_id）
+    并跳过，不抛错、不阻断迁移盖章与服务启动；其它原因造成的真实缺绑定行仍抛错。
+    上线前建议预检：
+    `SELECT runtime_credential_id, COUNT(*) FROM grape_t_sandbox_provider_config WHERE COALESCE(runtime_credential_id,0)>0 GROUP BY runtime_credential_id HAVING COUNT(*)>1;`
+    有结果先人工清理再升级，之后按日志确认归属。
 - **Worker 升级顺序**：新 `job_type`（如 DevBox 首次 claim 入队的 `validate_cred`、新
   `kill_sandbox`/`check_template`）只投递给声明对应 capability 且 `worker_version` 非空的
   Worker；**老 Worker 不会 claim 不会执行的 job，旧有 Worker 逻辑保持可运行**。开启
@@ -472,6 +479,16 @@ General Settings、凭据/配额/平台故障 → 管理员。
   已有的 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行（与内网 Provider 共用一个开关，不新增
   第二个变量）。建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker 的
   自动升级下载路径不变，旧 Worker 不受影响。
+- **管理台 401 / 403 语义分离**：401（会话过期）才清空 Provider/Worker 列表、停止轮询并
+  引导重新登录；403（权限不足）不清空已加载数据、不引导重登，仅展示错误文案（重登解决
+  不了权限问题，避免误清数据）。共享 helper `isAdminAuthError` 只判定 401，
+  `isAdminForbiddenError` 判定 403。
+- **发布说明（调用方兼容）**：管理台内部 `POST .../scan-templates`（200）与
+  `POST .../scan-jobs`（202）无在线 Worker 时返回 `status=queued + reason`，不再返回 409；
+  外部脚本/监控若以 409 判断无 Worker 需改为读 `status/reason`。已发布 settings 端点保持
+  既有 200/202 契约。审计 `event_type` 由统一 `admin_config_saved` 拆为真实动作码，
+  审计查询 API 对旧值 `admin_config_saved` 自动展开历史+新动作，接口/看板无需改；直接
+  查库的 BI 需把条件改为新动作码集合（或 `IN (...)` 覆盖历史别名），旧值不再写入新记录。
 
 ### 10.22.13 数值来源与调优
 

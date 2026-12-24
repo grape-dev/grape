@@ -1,7 +1,7 @@
 // Global Workers 页面动作层：Provider/Worker/模板写动作、扫描/探测轮询、确认层。
 // 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
 import { computed, nextTick, reactive, ref } from 'vue'
-import { noteAdminAuthError } from './useAdminApi.js'
+import { isAdminForbiddenError, noteAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersActions({
   api,
@@ -583,6 +583,11 @@ async function scan() {
     await pollJob(epoch)
   } catch (e) {
     if (noteAdminAuthError(e, authError, tr)) { error.value = e.message; return }
+    if (isAdminForbiddenError(e)) {
+      error.value = e.message
+      setNotice('error', tr('err_forbidden'))
+      return
+    }
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (d.error_group === 'WORKER_OFFLINE' ||
@@ -636,6 +641,17 @@ async function pollJob(epoch = scanPollEpoch) {
       scanPollStarted = 0
       scanSoftQueued = false
       error.value = e.message
+      return
+    }
+    if (isAdminForbiddenError(e)) {
+      // 403 权限不足：重试不会变好，立即停止轮询并提示权限问题（不清列表、不引导重登）。
+      if (scanTimer) { clearTimeout(scanTimer); scanTimer = null }
+      scanPollStarted = 0
+      scanSoftQueued = false
+      job.value = null
+      jobId.value = ''
+      error.value = e.message
+      setNotice('error', tr('err_forbidden'))
       return
     }
     error.value = e.message
@@ -790,6 +806,12 @@ async function pollProbeJobs(epoch) {
     if (noteAdminAuthError(e, authError, tr)) {
       clearProbePolling()
       error.value = e.message
+      return
+    }
+    if (isAdminForbiddenError(e)) {
+      clearProbePolling()
+      error.value = e.message
+      setNotice('error', tr('err_forbidden'))
       return
     }
     probePollFailures += 1

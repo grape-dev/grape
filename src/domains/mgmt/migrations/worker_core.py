@@ -18,7 +18,11 @@
 """
 from __future__ import annotations
 
+import logging
+
 from src.kernel.env_values import env_int
+
+log = logging.getLogger(__name__)
 
 WORKER_JOBS = "grape_t_sandbox_worker_jobs"
 WORKER_EVENTS = "grape_t_sandbox_worker_job_events"
@@ -252,12 +256,24 @@ def provider_binding_promote_chunk() -> int:
     return env_int("PROVIDER_BINDING_PROMOTE_CHUNK", 200, minimum=1)
 
 
+def _shared_credential_providers(c) -> set[int]:
+    """存量脏数据：同一 runtime_credential_id 被多个 Provider 共用（唯一约束冲突源）。"""
+    rows = c.execute(
+        f"SELECT COALESCE(runtime_credential_id, 0) FROM {PROVIDER_CONFIG} "
+        "WHERE COALESCE(runtime_credential_id, 0) > 0 "
+        "GROUP BY runtime_credential_id HAVING COUNT(*) > 1").fetchall() or []
+    return {int(r[0]) for r in rows if r and r[0]}
+
+
 def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
     """把旧列 provider_config.runtime_credential_id 幂等补成 primary 绑定行。
 
     缺失绑定行用 INSERT ... IGNORE 补 primary；已有同凭据的非 primary 绑定行在
     provider 尚无其他 primary 时提升为 primary（旧列仍标记主凭据，不改其值）。
     回填后校验：任何 runtime_credential_id > 0 的 Provider 缺绑定行即抛错，不静默丢绑定。
+    例外（存量脏数据不阻断启动）：同一 credential_id 被多个 Provider 共用时，
+    provider_workers 对 credential_id 的唯一约束只能保留先入库的一条；其余 Provider
+    记 ERROR 日志后跳过（不因此让整个迁移/启动失败）。
     provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
     回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
     """
@@ -272,6 +288,13 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
+    _shared_creds = _shared_credential_providers(c)
+    if _shared_creds:
+        log.error(
+            "provider_workers 回填：发现共享 runtime_credential_id=%s（多个 Provider 共用），"
+            "唯一约束只保留先入库的一条绑定，其余 Provider 跳过且不阻断启动；"
+            "请人工清理 provider_config.runtime_credential_id 后重跑",
+            sorted(_shared_creds)[:20])
     c.execute(provider_workers_backfill_sql(_insert_ignore_prefix(conn)), (now,))
     changed = int(getattr(c, "rowcount", 0) or 0)
     c.execute(
@@ -295,11 +318,12 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
             tuple(_params))
         changed += int(getattr(c, "rowcount", 0) or 0)
     c.execute(
-        f"SELECT p.id FROM {legacy_cfg} p "
+        f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {legacy_cfg} p "
         "WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
         f"SELECT 1 FROM {PROVIDER_WORKERS} w WHERE w.provider_id = p.id "
         "AND w.credential_id = p.runtime_credential_id)")
-    missing = [str(r[0]) for r in (c.fetchall() or [])]
+    missing = [str(r[0]) for r in (c.fetchall() or [])
+               if int(r[1] or 0) not in _shared_creds]
     if missing:
         raise RuntimeError(
             "provider_workers 回填未收敛：缺少绑定行的 Provider "

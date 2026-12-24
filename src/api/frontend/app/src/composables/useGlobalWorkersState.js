@@ -4,7 +4,7 @@
 // probe / publish / worker 生命周期）仍留在 AdminGlobalWorkersTabs.vue，避免把
 // 门禁（providerActionReady / providerActionTip）的调用点搬离静态守卫的检查范围。
 import { computed, ref, watch } from 'vue'
-import { noteAdminAuthError } from './useAdminApi.js'
+import { isAdminForbiddenError, noteAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersState({
   api,
@@ -246,12 +246,15 @@ export function useGlobalWorkersState({
       }
     } catch (e) {
       if (noteAdminAuthError(e, authError, tr)) {
-        // 会话失效：清掉陈旧列表并停止继续轮询，页面显示重新登录提示。
+        // 会话失效（401）：清掉陈旧列表并停止继续轮询，页面显示重新登录提示。
         providers.value = []
         workers.value = []
         selected.value = null
         sandboxProvider.value = null
         loadError.value = authError.value
+      } else if (isAdminForbiddenError(e)) {
+        // 权限不足（403）：不是会话过期，不清空已加载数据、不引导重登，只展示错误文案。
+        error.value = (e && e.message) || ''
       }
       // 其它瞬时网络错误保留旧值（下一次 tick 再试），不打断页面。
     } finally {

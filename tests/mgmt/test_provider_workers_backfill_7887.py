@@ -135,7 +135,7 @@ def test_backfill_keeps_existing_primary_and_unrelated_member_binding():
         conn.close()
 
 
-def test_backfill_raises_when_credential_shared_by_two_providers():
+def test_backfill_skips_shared_credential_conflict_without_blocking_startup(caplog):
     from src.domains.mgmt.migrations.worker_core import ensure_worker_core_schema
 
     conn = _make_db([
@@ -143,11 +143,12 @@ def test_backfill_raises_when_credential_shared_by_two_providers():
         ("p-second", "cube", "https://cube.example", 404, "2026-12-01 10:00:00"),
     ])
     try:
-        with pytest.raises(RuntimeError, match="缺少绑定行的 Provider"):
+        with caplog.at_level("ERROR"):
             ensure_worker_core_schema(conn)
         assert conn.execute(
             "SELECT COUNT(*) FROM grape_t_sandbox_provider_workers"
         ).fetchone()[0] == 1
+        assert any("404" in r.getMessage() for r in caplog.records)
     finally:
         conn.close()
 
@@ -264,7 +265,7 @@ def test_migration_promotes_existing_member_binding_for_primary_credential():
         conn.close()
 
 
-def test_migration_fails_loudly_on_shared_credential_conflict():
+def test_migration_skips_shared_credential_conflict_with_error_log(caplog):
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
 
@@ -276,9 +277,12 @@ def test_migration_fails_loudly_on_shared_credential_conflict():
     try:
         conn.execute(_PROVIDER_WORKERS_DDL)
         conn.commit()
-        with pytest.raises(RuntimeError, match="缺少绑定行的 Provider"):
+        with caplog.at_level("ERROR"):
             mig.fn(conn)
-        with pytest.raises(RuntimeError, match="202612240004 post_check"):
             mig.post_check(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM grape_t_sandbox_provider_workers"
+        ).fetchone()[0] == 1
+        assert any("606" in r.getMessage() for r in caplog.records)
     finally:
         conn.close()

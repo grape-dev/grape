@@ -16,6 +16,7 @@ from __future__ import annotations
 from src.domains.mgmt.migrations.worker_core import (
     PROVIDER_CONFIG,
     PROVIDER_WORKERS,
+    _shared_credential_providers,
     ensure_provider_worker_bindings,
     provider_config_columns,
 )
@@ -45,14 +46,15 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
     if not table_exists(c, PROVIDER_WORKERS):
         raise RuntimeError(
             f"202612240004 post_check 未收敛：缺表 {PROVIDER_WORKERS}")
-    missing = c.execute(
-        f"SELECT COUNT(*) FROM {PROVIDER_CONFIG} p "
+    shared_creds = _shared_credential_providers(c)
+    rows = c.execute(
+        f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {PROVIDER_CONFIG} p "
         f"WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
         f"SELECT 1 FROM {PROVIDER_WORKERS} w "
         f"WHERE w.provider_id = p.id AND w.credential_id = p.runtime_credential_id)"
-    ).fetchone()
-    count = int((missing or [0])[0] or 0)
-    if count:
+    ).fetchall() or []
+    missing = [str(r[0]) for r in rows if int(r[1] or 0) not in shared_creds]
+    if missing:
         raise RuntimeError(
-            f"202612240004 post_check 未收敛：{count} 个 Provider 缺 "
-            f"provider_workers 绑定行（未盖章，下次启动重试）")
+            f"202612240004 post_check 未收敛：{len(missing)} 个 Provider 缺 "
+            "provider_workers 绑定行（未盖章，下次启动重试）")

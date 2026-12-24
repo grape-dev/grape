@@ -18,17 +18,18 @@ const actionsMod = await import(new URL(`${APP}/composables/useGlobalWorkersActi
 
 const tr = (k) => k
 
-// 1) 共享 helper 与重新登录行为
+// 1) 共享 helper：401 会话过期才引导重登；403 是权限不足（普通错误，不清数据）
 assert.equal(apiMod.isAdminAuthError({ status: 401 }), true)
-assert.equal(apiMod.isAdminAuthError({ status: 403 }), true)
+assert.equal(apiMod.isAdminAuthError({ status: 403 }), false)
+assert.equal(apiMod.isAdminForbiddenError({ status: 403 }), true)
 assert.equal(apiMod.isAdminAuthError({ status: 500 }), false)
 assert.equal(apiMod.isAdminAuthError(null), false)
 const authRef = ref('')
 assert.equal(apiMod.noteAdminAuthError({ status: 401, message: 'expired' }, authRef, tr), true)
 assert.equal(authRef.value, 'expired')
 const authRef2 = ref('')
-assert.equal(apiMod.noteAdminAuthError({ status: 403, message: '' }, authRef2, tr), true)
-assert.equal(authRef2.value, 'err_session_expired')
+assert.equal(apiMod.noteAdminAuthError({ status: 403, message: '' }, authRef2, tr), false)
+assert.equal(authRef2.value, '')
 const authRef3 = ref('keep')
 assert.equal(apiMod.noteAdminAuthError({ status: 500, message: 'oops' }, authRef3, tr), false)
 assert.equal(authRef3.value, 'keep')
@@ -89,9 +90,11 @@ const listData = {
     async () => { throw Object.assign(new Error('forbidden'), { status: 403 }) },
   )
   await state.load()
+  assert.equal(state.providers.value.length, 1)
   await state.refresh()
-  assert.equal(state.authError.value, 'forbidden')
-  assert.deepEqual(state.providers.value, [])
+  assert.equal(state.authError.value, '')
+  assert.equal(state.error.value, 'forbidden')
+  assert.equal(state.providers.value.length, 1, '403 权限不足不清空已加载数据')
 }
 {
   const { state } = makeState(
@@ -197,12 +200,14 @@ function makeActions(apiImpl) {
 }
 
 {
-  const { actions, authError } = makeActions(async () => {
+  const { actions, authError, error } = makeActions(async () => {
     throw Object.assign(new Error('forbidden poll'), { status: 403 })
   })
   actions.ensureProbePolling()
   await actions.pollProbeJobs(0)
-  assert.equal(authError.value, 'forbidden poll')
+  assert.equal(authError.value, '', '403 不是会话过期，不写 authError/不引导重登')
+  assert.equal(error.value, 'forbidden poll')
+  assert.equal(actions.notice.text, 'err_forbidden')
   actions.clearProbePolling()
 }
 

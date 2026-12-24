@@ -1371,7 +1371,7 @@
     "revoke_failed_prefix": "吊销失败：{err}",
     "enable_failed_prefix": "启用失败：{err}",
     "auth_expired_title": "管理台登录状态失效",
-    "auth_expired_hint": "刷新或轮询请求被拒绝（401/403），已停止展示旧数据。请重新登录。",
+    "auth_expired_hint": "刷新或轮询请求被拒绝（401），已停止展示旧数据。请重新登录。",
     "relogin": "重新登录",
     "overview_loading": "正在加载全局 Worker 数据…",
     "overview_error_title": "数据加载失败",
