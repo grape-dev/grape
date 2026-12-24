@@ -3016,22 +3016,11 @@ def _pr_web_path(provider: str) -> str:
 def _pr_link(repo_key: str, pr_number: int) -> str:
     if not pr_number:
         return ""
-    from src.kernel.repo_key import parse_repo_key
-
-    _provider, _owner, _repo = parse_repo_key(repo_key)
-    if not _owner or not _repo:
-        return ""
-    # Issue #1739：host 与 PR 路径均按 repo_key 平台派生（此前非 github 一律拼
-    # gitcode.com/merge_requests —— gitee/gitlab 的 host+路径双错）。
-    # 平台卡 host 优先（无卡回退 repo_key 的存量映射），PR 路径见 _PR_WEB_PATH。
+    from src.kernel.repo_key import pr_web_url
     try:
-        from src.domains.runtime.vcs.platform_card import host_for_repo_key
-        _host = host_for_repo_key(repo_key)
+        return pr_web_url(repo_key, pr_number)
     except Exception:
-        _host = ""
-    if not _host:
         return ""
-    return f"https://{_host}/{_owner}/{_repo}/{_pr_web_path(_provider)}/{pr_number}"
 
 
 def _annotation_token(seq: int, status: str, reason: str) -> str:

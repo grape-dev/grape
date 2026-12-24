@@ -4142,11 +4142,12 @@ def _pr_ref_of(side) -> str:
 def _pr_web_url_fallback(provider: str, owner: str, repo: str, pr_number: int) -> str:
     if not (owner and repo and pr_number):
         return ""
-    if provider == "github":
-        return f"https://github.com/{owner}/{repo}/pull/{pr_number}"
-    if provider == "gitlab":
-        return f"https://gitlab.com/{owner}/{repo}/-/merge_requests/{pr_number}"
-    return f"https://gitcode.com/{owner}/{repo}/pulls/{pr_number}"
+    from src.kernel.repo_key import pr_web_url
+    try:
+        repo_key = f"{provider}:{owner}/{repo}" if provider else f"{owner}/{repo}"
+        return pr_web_url(repo_key, pr_number)
+    except Exception:
+        return ""
 
 
 def _pr_info_from(pr: dict, provider: str, owner: str, repo: str) -> dict:

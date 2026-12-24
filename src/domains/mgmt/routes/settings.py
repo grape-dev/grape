@@ -4883,19 +4883,9 @@ def _cascade_pat_clear(user: dict, provider: str) -> dict:
     return {"oauth_kept": has_oauth}
 
 def _pr_web_path_of(provider: str) -> str:
-    """PR/MR 网页路径段：方言优先（自建 GitLab 无 provider 模块），模块能力位兜底。"""
-    try:
-        from src.domains.runtime.public import get_platform_card
-        card = get_platform_card(provider)
-        if card is not None and str(getattr(card, "dialect", "") or "").lower() == "gitlab":
-            return "merge_requests"
-    except Exception:
-        pass
-    try:
-        from src.domains.runtime.public import pr_web_path
-        return pr_web_path(provider)
-    except Exception:
-        return "pull"
+    """PR/MR 网页路径段：统一走平台卡方言/能力位派生（不按 provider 写死）。"""
+    from src.domains.mgmt.repo_web_urls import pr_path_segment
+    return pr_path_segment(provider)
 
 
 @router.get("/vcs/platforms", operation_id="settings_vcs_platforms",

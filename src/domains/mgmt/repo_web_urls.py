@@ -67,6 +67,15 @@ def issue_url(repo_key: str, issue_number) -> str:
     return f"{_scheme(provider)}://{host}/{owner}/{name}/{segment}/{ident}"
 
 
+def pr_path_segment(provider: str) -> str:
+    """PR/MR 网页路径段：平台卡能力位/方言统一派生（无 provider 固定值）。"""
+    try:
+        from src.domains.runtime.public import pr_web_path
+        return pr_web_path(str(provider or "")) or "pull"
+    except Exception:
+        return "-/merge_requests" if _is_gitlab(provider) else "pull"
+
+
 def pr_url(repo_key: str, pr_number) -> str:
     """PR/MR 浏览器地址（平台差异集中在此，不写死在收口/评论里）。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
@@ -77,11 +86,8 @@ def pr_url(repo_key: str, pr_number) -> str:
         num = 0
     if not (host and owner and name) or num <= 0:
         return ""
-    if _is_gitlab(provider):
-        return f"{_scheme(provider)}://{host}/{owner}/{name}/-/merge_requests/{num}"
-    if str(provider or "").lower() == "gitee":
-        return f"{_scheme(provider)}://{host}/{owner}/{name}/pulls/{num}"
-    return f"{_scheme(provider)}://{host}/{owner}/{name}/pull/{num}"
+    segment = pr_path_segment(provider)
+    return f"{_scheme(provider)}://{host}/{owner}/{name}/{segment}/{num}"
 
 
 def file_url(repo_key: str, path: str, ref: str = "") -> str:

@@ -9,8 +9,10 @@ Target Branch: dev
 1. 仓库列表/详情接口返回由平台卡 scheme/host 派生的 web_url（支持私网 http、自定义域名/端口）。
 2. 前端外链优先使用 web_url；platformHost 未命中自定义 provider 不回落 gitcode.com、不硬编码 https。
 3. 抽象统一子组路由注册 helper，为仓库级 /{owner}/{repo} 路由追加 /{owner:path}/{repo} 变体（dashboard/pipeline/repos/issues/events/scenes/git-repo/git-proxy/agents）。
-4. 出站仓库身份校验解析真实 provider（请求上下文、repo_key 参数/头、仓库登记、会话 token），不再默认 gitcode。
+4. 出站仓库身份校验解析真实 provider（会话 token 的 repo_key 优先，无 token 时请求上下文/repo_key 提示/仓库登记兜底），不再默认 gitcode；请求参数不能覆盖 token 优先级。
 5. 回归覆盖自定义实例卡（provider 含连字符）、私网 http 实例、内置平台链接不变、子组路由匹配与 provider 解析。
+6. host/端点一致性：自定义平台 HTTP 端点必须同主机同端口；HTTPS 反向代理分域允许并告警。
+7. 平台卡/表/配置 schema 贯通 `scheme` 与 `pr_web_path` 能力位，PAT/下载/clone/issue/PR 外链统一由卡方案+host+方言派生（不写 provider 固定值）；仓库路径投影经 mgmt.public 注册 loader（A11，kernel 不直读 mgmt 表）。
 
 ## Acceptance Criteria
 - 自定义实例卡（如 gitlab-imom）私网 http 外链得 http://<host>/<namespace>/<repo>。

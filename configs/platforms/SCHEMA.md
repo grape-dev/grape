@@ -31,11 +31,14 @@
 自建 GitLab 等需要独立 host/凭据的实例**每实例一张卡**，卡文件名即 provider：
 
 - 卡名仅 `[A-Za-z0-9_-]`、长度 1..64，显式拒绝 `@`（不得把账号语法混入前缀）；
-- `host` 为裸主机名（可带合法端口），`api_base` / `download_base` 必须 https，
-  且不得包含内嵌凭据、query、fragment、`..` 路径段；
+- `host` 为裸主机名（可带合法端口）；`api_base` / `download_base` 默认 https，
+  私网/本机实例允许显式 `scheme:"http"` 或 http 端点（公网 host 的 http 端点拒绝）；
+  端点地址不得包含内嵌凭据、query、fragment、`..` 路径段；
 - `ca_bundle` = 自建实例 TLS CA 的 PEM **绝对路径**（空=系统 CA），仅由 git 传输
   注入 `http.sslCAInfo`；改卡即生效，不引入环境变量；
 - `repo_key` = `<卡名>:<group>/<sub>/<repo>`，`parse_repo_key` 原样保留多级路径；
+- `scheme` 为可选卡字段（`http`/`https`），落 `grape_t_repo_platforms.scheme`；缺省按 `api_base`/`download_base` 链派生；
+- `pr_web_path` 为可选卡字段（PR/MR 网页路径段，如 `merge_requests`/`pulls`/`-/merge_requests`），落 `grape_t_repo_platforms.pr_web_path`；缺省按方言派生（GitLab `-/merge_requests`，其余 `pull`）；
 - GitLab 实例卡声明 `dialect="gitlab"`、`api_auth="private_token"`、
   `webhook_dialect="gitlab_v4"`、`webhook_verify="token_compare"`、`clone_auth="oauth2"`。
 

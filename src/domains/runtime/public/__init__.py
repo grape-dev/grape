@@ -11140,6 +11140,13 @@ def platform_scheme_from_endpoints(api_base: str, download_base: str = "") -> st
     return _impl(api_base, download_base)
 
 
+def default_pat_create_url(dialect: str, host: str, scheme: str = "https") -> str:
+    """平台 PAT 创建页默认链接（按方言/协议派生，供平台目录兜底）。"""
+    from src.domains.runtime.vcs.platform_card import default_pat_create_url as _impl
+
+    return _impl(dialect, host, scheme)
+
+
 def platform_gates_workflow_write(provider: str) -> bool:
     """Issue #6174：该平台是否按凭据 scope 门禁 workflow 文件写（读平台卡 workflows_write）。"""
     from src.domains.runtime.vcs.platform_card import (
@@ -11213,7 +11220,17 @@ def module_for(provider: str):
 
 
 def pr_web_path(provider: str) -> str:
-    """provider 模块声明的 PR 网页路径（能力位缺失时回落 "pull"）。"""
+    """PR 网页路径段：平台卡能力位优先，其次 provider 模块，最后按方言派生。"""
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        card = get_platform_card(provider)
+        path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
+        if path:
+            return path
+        if str(getattr(card, "dialect", "") or "").lower() == "gitlab":
+            return "-/merge_requests"
+    except Exception:
+        pass
     from src.domains.runtime.vcs.providers import _MODULES as _mods
 
     return getattr(_mods.get(provider), "PR_WEB_PATH", "pull") or "pull"

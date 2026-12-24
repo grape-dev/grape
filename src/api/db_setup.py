@@ -3197,6 +3197,26 @@ register_migration(
 )
 
 
+def _fn_repo_platforms_scheme() -> None:
+    """grape_t_repo_platforms 补 scheme 列（平台协议可显式下发，存量按端点派生）。"""
+    from src.kernel.session_manager import db as _c_db, db_lock as _c_lock
+    with _c_lock:
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "scheme", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "pr_web_path", "TEXT DEFAULT ''")
+        _c_db.commit()
+
+
+register_migration(
+    version="202612240009",
+    name="repo-platforms-scheme-prweb-column",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_repo_platforms_scheme,
+)
+
+
 def _fn_repo_platforms_create_repo_options() -> None:
     """grape_t_repo_platforms 补 create_repo_options 列（2026-11-20）。
 
