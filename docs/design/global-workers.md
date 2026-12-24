@@ -226,7 +226,7 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 |---|---|---|---|
 | **已发布对外契约** | `/api/settings/...scan-templates`、`/api/settings/...check`、`/api/devbox/credentials` | **200** + `status=queued` + `reason`（job 留队列等 Worker claim） | 已发布状态码/字段不可 break |
 | 已发布对外契约 | `/api/runtime/tasks/{id}/cancel`、`.../converge-event` | 保持既有语义（跨账号/不存在不新增归属校验，兼容 2.3.0） | 兼容期保留旧 200，安全整改另单跟踪 |
-| 管理台内部异步入口 | `/api/admin/global-workers/.../scan-jobs`（scan-templates、scan-jobs） | **200** + `status=queued` + additive `reason`（`NO_SCAN_EXECUTOR` / `NO_MATCHING_CAPABILITY`）；已有 queued/running 复用到同一 job | #7887：向前兼容，不再因无在线 Worker/能力暂不匹配返回 409；仍只由 Worker claim 执行 |
+| 管理台内部异步入口 | `/api/admin/global-workers/.../scan-templates`（**200**）、`.../scan-jobs`（保留既有 **202** 状态码声明） | `status=queued` + additive `reason`（`NO_SCAN_EXECUTOR` / `NO_MATCHING_CAPABILITY`）；已有 queued/running 复用到同一 job | #7887：向前兼容，不再因无在线 Worker/能力暂不匹配返回 409；scan-jobs 的 202 是既有内部契约、调用方只读 `job_id`/`status`；仍只由 Worker claim 执行 |
 | 管理台内部异步入口 | `/api/admin/global-workers/.../probe-jobs` | 无执行器 **409** + `error_group=WORKER_OFFLINE`；已入队 **202** | probe 仍走原有能力门禁 |
 
 已发布 settings 端点只在**能力不匹配**（在线 Worker 无该平台能力，属不可执行错误）时
@@ -238,7 +238,7 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 
 | HTTP | error_code（入口细分） | error_group | 触发条件 | 前端/调用方动作 |
 |---|---|---|---|---|
-| ~~409~~ → **200 queued** | `reason=NO_SCAN_EXECUTOR` | — | 管理台 scan：Provider 无在线 Worker（#7887 兼容软入队） | 提示“已入队，等待可用 Worker”，不再置灰按钮/提示不可执行 |
+| ~~409~~ → **200 / 202 queued** | `reason=NO_SCAN_EXECUTOR` | — | 管理台 scan：Provider 无在线 Worker（#7887 兼容软入队；scan-templates 200、scan-jobs 保留 202） | 提示“已入队，等待可用 Worker”，不再置灰按钮/提示不可执行 |
 | 409 | `NO_TEMPLATE_CHECK_EXECUTOR` | `WORKER_OFFLINE` | 模板校验：无在线 Worker | 同上 |
 | 409 | `NO_PROBE_EXECUTOR` | `WORKER_OFFLINE` | Probe：无在线 Worker | 同上 |
 | 409（probe） / **200 queued**（scan，`reason=NO_MATCHING_CAPABILITY`） | `NO_MATCHING_CAPABILITY` | 不带（能力不匹配，非离线） | 在线 Worker 无该平台能力 | probe 提示"Worker 不支持该平台"；scan 已入队等待能力匹配的 Worker/升级 Worker |
@@ -415,7 +415,7 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 | B | 同上 → `job_id` / `status` | 不存在 | additive：`job_id`（=`validation_job_id`）/ `status`（`queued`/`running`/…） | 纯新增字段，旧字段全保留 |
 | C | `POST /settings/sandbox-providers/{id}/scan-templates` | 控制面直连平台列举模板（同步） | Worker pull `scan` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_SCAN_EXECUTOR` | 只增 additive `job_id`/`worker_job_id`/`status`/`reason`；409 仅用于能力不匹配（`NO_MATCHING_CAPABILITY`） |
 | C | `POST /settings/sandbox-templates/{id}/check` | 控制面建箱 + kill（同步） | Worker `check_template` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_TEMPLATE_CHECK_EXECUTOR` | 同上；不在控制面回落直连 |
-| C | `/api/admin/global-workers/{id}/.../scan-jobs` | 控制面直连 / 无执行器 409 | **200** + `status=queued` + additive `reason`（无在线 Worker 或能力不匹配也软入队；同 Provider 已有 queued/running 复用原 job） | #7887：管理台 scan 与已发布 settings 对齐为向前兼容；仍只由 Worker claim 执行，mgmt 不回落 adapter |
+| C | `/api/admin/global-workers/{id}/.../scan-jobs` | 控制面直连 / 无执行器 409 | **202**（既有路由声明保留；scan-templates 为 200）+ `status=queued` + additive `reason`（无在线 Worker 或能力不匹配也软入队；同 Provider 已有 queued/running 复用原 job） | #7887：管理台 scan 与已发布 settings 对齐为向前兼容（状态码仅 scan-templates 保持 200）；仍只由 Worker claim 执行，mgmt 不回落 adapter |
 | C | `/api/admin/global-workers/{id}/.../probe-jobs` | 控制面直连探活 | **管理台内部入口（未进已发布快照）**：Worker `probe` job；无执行器 → 409，已入队 → 202 | 内部契约保留 409/202（前端按状态码分支） |
 | D | `POST /api/runtime/tasks/{task_id}/cancel` | 只校验任务行存在：跨账号 200 并把他人任务置 cancelled | 兼容期**保持旧语义不变**（存在即 200 取消）；安全归属校验另单跟踪 | 不新增 404，不在 2.3.1rc1 内破坏已发布契约 |
 | D | `POST /api/runtime/tasks/{task_id}/converge-event` | 只校验任务行存在：跨账号 200 可收敛他人事件 | 兼容期**保持旧语义不变**（存在即 200 收敛）；安全归属校验另单跟踪 | 同上 |
@@ -433,7 +433,7 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 
 共同前提：新 job_type（check_template/kill_sandbox/validate_cred）只投递给
 显式声明 capability 且 worker_version 非空的 Worker；老 Worker 不会拿到不会执行的 job。
-无 Worker 时端点仍 200（queued），调用方按 status/reason 提示"等待 Worker 上线"，而不是
+无 Worker 时端点仍返回成功（queued；已发布 settings/scan-templates 为 200，管理台 scan-jobs 保留 202），调用方按 status/reason 提示"等待 Worker 上线"，而不是
 把 409 当契约分支。
 
 文案纪律：personal/repo 不存在手工 API key UI/API；提示只能是 `aksk_missing` →
@@ -546,7 +546,7 @@ I1 唯一入口：所有沙箱操作都必须先产生 job（probe/health/scan/o
    cleanup/check_template/kill_sandbox），控制面不直接调 adapter。
 I2 唯一 claim：job 只能由凭据匹配的 Worker claim；控制面进程没有 claim 路径。
 I3 无执行器不回落控制面：probe 等入口无在线 Worker / 能力不匹配 -> 409（NO_*_EXECUTOR）；
-   管理台 scan 与已发布 settings scan/check 按向前兼容软入队 200（queued + reason），等 Worker 上线领取；
+   管理台 scan（scan-templates 200、scan-jobs 202）与已发布 settings scan/check（200）按向前兼容软入队（queued + reason），等 Worker 上线领取；
    任何情况下都不得回落控制面执行。
 I4 幂等：重复 claim/重复回报按 job 状态机处理；重复 kill 返回 already。
 I5 租约：claim 写 lease_until；Worker heartbeat 续租；过期回收 queued。
