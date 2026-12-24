@@ -112,6 +112,16 @@ def test_queue_concurrent_append_during_drain_keeps_rows(tmp_path):
     assert count == 50
 
 
+def test_actor_rta_prefix_is_worker():
+    from src.domains.mgmt.audit.bridge import _actor_from_scope
+
+    actor = _actor_from_scope({
+        "headers": [(b"authorization", b"Bearer rta_probe")],
+        "state": {},
+    })
+    assert actor.type == "worker"
+
+
 def test_queue_bad_row_quarantined_and_spool_failure_reported(tmp_path):
     conn, store = _store(tmp_path)
     spool = tmp_path / "spool"

@@ -20,7 +20,7 @@ from .mask import mask_body
 from .config import REQUEST_CAPTURE_BYTES, RESPONSE_CAPTURE_BYTES
 from .metrics import inc as _metric_inc
 from .model import Actor
-from .skip import SKIP_PATH_PREFIXES, resolve as resolve_skip
+from .skip import SKIP_PATH_PREFIXES, resolve as resolve_skip, skip_body_capture
 
 
 @dataclass(frozen=True)
@@ -127,14 +127,15 @@ class AuditMiddleware:
         status = {"code": 0}
         error: list[BaseException] = []
 
+        capture_body = method in WRITE_METHODS and not skip_body_capture(method, path)
         capture: dict[str, Any] = {"req": b"", "resp": b"",
                                    "req_truncated": False, "resp_truncated": False}
-        if method in WRITE_METHODS:
+        if capture_body:
             scope["_audit_capture"] = capture
 
         async def receive_wrapper() -> dict:
             message = await receive()
-            if method in WRITE_METHODS and message.get("type") == "http.request":
+            if capture_body and message.get("type") == "http.request":
                 chunk = message.get("body") or b""
                 room = REQUEST_CAPTURE_BYTES - len(capture["req"])
                 if room > 0:
@@ -146,7 +147,7 @@ class AuditMiddleware:
         async def send_wrapper(message: dict) -> None:
             if message.get("type") == "http.response.start":
                 status["code"] = int(message.get("status") or 0)
-            elif message.get("type") == "http.response.body" and method in WRITE_METHODS:
+            elif message.get("type") == "http.response.body" and capture_body:
                 chunk = message.get("body") or b""
                 room = RESPONSE_CAPTURE_BYTES - len(capture["resp"])
                 if room > 0:
@@ -157,8 +158,7 @@ class AuditMiddleware:
 
         started = time.perf_counter()
         try:
-            await self.app(scope, receive_wrapper if method in WRITE_METHODS else receive,
-                           send_wrapper)
+            await self.app(scope, receive_wrapper if capture_body else receive, send_wrapper)
         except BaseException as exc:
             error.append(exc)
             raise

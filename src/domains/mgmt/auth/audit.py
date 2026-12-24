@@ -103,6 +103,7 @@ EVENT_TYPES = frozenset({
     "session_token_rotate",
     "session_token_unknown",
     "issue_admin_confirmed",        # 仓库 admin 确认需求完成（Issue #393：人工终审留痕）
+    "issue_created",
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
     "task_result_overwritten",        # 自报冲正 CAS 覆盖终态 result_text（Issue #3604 / PR !2663 QA C3：系统态写须留痕，detail 只放 task_id/旧值摘要）
     "task_token_renewed",             # 任务会话 token 轮换（MR !3138 R7 C3：tk_ 续签是凭据生命周期写操作，必须可审计；detail 只放 task_id/agent_type/expires_at，不落 token 值）

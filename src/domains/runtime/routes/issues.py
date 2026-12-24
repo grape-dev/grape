@@ -6609,6 +6609,22 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         trigger_pipeline=_trigger_pipeline,
     )
     _created = await create_task_via_issue(b, user)
+    _created_num = (_created or {}).get("issue_number") or (_created or {}).get("number") or ""
+    if _created_num:
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit(
+                "issue_created",
+                user_id=str(user.get("id") or ""),
+                operator_id=str(user.get("id") or ""),
+                detail={
+                    "repo_key": _repo_key,
+                    "issue_number": str(_created_num),
+                    "task_id": str((_created or {}).get("task_id") or ""),
+                },
+            )
+        except Exception as _audit_exc:
+            log.warning(f"issues: create audit failed: {_audit_exc}")
     if _pr_ctx is not None:
         _num_out = (_created or {}).get("issue_number") or (_created or {}).get("number")
         if not _num_out:
