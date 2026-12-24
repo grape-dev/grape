@@ -5356,7 +5356,10 @@ def _serve_cached_worker_package(*, nginx_redirect: bool):
 
 
 @router.get("/grape-worker.tar.gz")
-def runtime_worker_package_public():
+def runtime_worker_package_public(
+    os_name: str | None = Query(None, alias="os", description="目标平台，如 windows；缺省=linux 双架构"),
+    arch: str | None = Query(None, description="目标架构（可选，Linux 仍双架构捆绑）"),
+):
     """公开下发 Worker 绿色安装包 tar.gz（无需鉴权）。
 
     包内仅含 worker 运行代码（无任何敏感信息，凭据由安装命令 --token 注入），
@@ -5364,6 +5367,8 @@ def runtime_worker_package_public():
       curl -fsSL <server>/api/runtime/grape-worker.tar.gz -o grape-worker.tar.gz
     只读缓存产物（Issue #6923）：失配优先发上一版、无包 503+Retry-After，
     重建统一走后台单飞构建（见 src/kernel/worker_package.py）。
+    Issue #4428：``?os=windows`` 取 Windows 变体（剥离 Linux 双架构 Python 运行时），
+    请求内构建该变体；无参保持 Linux 双架构只读缓存原行为。
 
     并发限制：同时下载不超过 PKG_DOWNLOAD_MAX_CONCURRENT（默认 3），
     超出返回 429 让 worker 重试。
@@ -5379,36 +5384,47 @@ def runtime_worker_package_public():
     _log_worker_package("public", "", phase="start")
     from src.kernel import worker_package as wp
     try:
-        pkg = wp.PKG_PATH
-        if not os.path.isfile(pkg):
-            # 只读缓存产物（Issue #6923）：无包冷启动不在请求内构建，后台单飞后 503
-            st = wp.background_build_status()
-            wp.start_background_build()
-            log.warning("worker package download no package route=public state=%s", st.get("state", ""))
-            if st.get("state") == "failed":
+        from src.kernel.worker_package import normalize_variant as _nv
+        if _nv(os_name) != wp._VARIANT_DEFAULT:
+            # Windows 变体（Issue #4428）：请求内构建并缓存（各变体独立缓存文件）
+            from src.kernel.worker_package import build_package
+            try:
+                pkg = build_package(platform="windows")
+            except Exception as e:
+                raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
+            if not pkg or not os.path.isfile(pkg):
+                raise HTTPException(status_code=500, detail={"code": 500, "message": "worker package not found"})
+        else:
+            pkg = wp.PKG_PATH
+            if not os.path.isfile(pkg):
+                # 只读缓存产物（Issue #6923）：无包冷启动不在请求内构建，后台单飞后 503
+                st = wp.background_build_status()
+                wp.start_background_build()
+                log.warning("worker package download no package route=public state=%s", st.get("state", ""))
+                if st.get("state") == "failed":
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"code": 503, "message": "worker package build failed, retry later",
+                                "build_state": "failed", "build_error": st.get("error", "")},
+                        headers={"Retry-After": "30"},
+                    )
                 raise HTTPException(
                     status_code=503,
-                    detail={"code": 503, "message": "worker package build failed, retry later",
-                            "build_state": "failed", "build_error": st.get("error", "")},
+                    detail={"code": 503, "message": "worker package build in progress, retry later",
+                            "build_state": "building"},
                     headers={"Retry-After": "30"},
                 )
-            raise HTTPException(
-                status_code=503,
-                detail={"code": 503, "message": "worker package build in progress, retry later",
-                        "build_state": "building"},
-                headers={"Retry-After": "30"},
-            )
-        try:
-            stale = wp.cache_stamp_stale()
-        except Exception as _e:  # noqa: BLE001
-            log.warning("worker_package: cache stamp check failed: %s", _e)
-            stale = False
-        if stale:
-            log.info(
-                "worker_package: serving stale cached package (stamp mismatch), "
-                "background rebuild scheduled: code=%s", wp.worker_code_version())
-            wp.start_background_build()
-        _log_worker_package("public", pkg, phase="package")
+            try:
+                stale = wp.cache_stamp_stale()
+            except Exception as _e:  # noqa: BLE001
+                log.warning("worker_package: cache stamp check failed: %s", _e)
+                stale = False
+            if stale:
+                log.info(
+                    "worker_package: serving stale cached package (stamp mismatch), "
+                    "background rebuild scheduled: code=%s", wp.worker_code_version())
+                wp.start_background_build()
+            _log_worker_package("public", pkg, phase="package")
         # P2-D: nginx X-Accel-Redirect mode — let nginx serve the file directly
         if os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
             _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
@@ -5431,14 +5447,31 @@ def runtime_worker_package_public():
 
 
 @router.get("/install/package")
-def runtime_install_package(credential_id: int = Depends(_require_credential)):
+def runtime_install_package(
+    credential_id: int = Depends(_require_credential),
+    os_name: str | None = Query(None, alias="os", description="目标平台，如 windows；缺省=linux 双架构"),
+    arch: str | None = Query(None, description="目标架构（可选，Linux 仍双架构捆绑）"),
+):
     """下发 Worker 安装包 tar.gz（rta_ 鉴权，只读缓存产物，Issue #6923）。
 
     见 worker-server-delivery-design.md §2.1。用法（安装脚本内部调用）：
-      curl -fsSL -H "Authorization: Bearer <rta_...>" <server>/api/runtime/install/package
+      curl -fsSL -H "Authorization: Bearer ***" <server>/api/runtime/install/package
     失配优先发上一版可用包 + 后台单飞重建；无包 503 + Retry-After（错误体可区分
     构建中/构建失败）。
+    Issue #4428：``?os=windows`` 取 Windows 变体（剥离 Linux 双架构 Python 运行时），
+    请求内构建该变体；无参保持 Linux 只读缓存原行为。
     """
+    from src.kernel.worker_package import normalize_variant as _nv
+    if os_name and _nv(os_name) != "linux":
+        from fastapi.responses import FileResponse
+        from src.kernel.worker_package import build_package
+        try:
+            pkg = build_package(platform=_nv(os_name))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
+        if not pkg or not os.path.isfile(pkg):
+            raise HTTPException(status_code=500, detail={"code": 500, "message": "worker package not found"})
+        return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
     return _serve_cached_worker_package(nginx_redirect=False)
 
 

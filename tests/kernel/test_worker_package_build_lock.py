@@ -210,6 +210,18 @@ def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):
     assert leftovers == [], f"失败后残留临时包: {leftovers}"
 
 
+def test_build_tmp_path_is_pid_unique():
+    """锁之外的第二道防线：临时文件名带 pid（并发构建互不截断）。
+
+    dev 演进（同进程多线程并发）：tmp 名在 pid 之外再带 threading.get_ident()，
+    断言放宽为「含 pid 段」并保留原子替换/入口清理两道防线断言。
+    """
+    src = SRC.read_text(encoding="utf-8")
+    assert 'tmp = f"{pkg_path}.tmp.{os.getpid()}.' in src, "临时文件名未按 pid 唯一化"
+    assert 'os.replace(tmp, pkg_path)' in src, "构建结果未做原子替换"
+    assert "_cleanup_stale_tmp(pkg_path)" in src, "构建入口未清理其它进程遗留的临时包"
+
+
 def test_parallel_build_package_produces_readable_archive(tmp_path):
     """Spec AC#4：真实并发 build_package() 不得产出截断包（gzip/tar 可解且清单齐全）。
 
