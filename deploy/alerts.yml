@@ -1031,7 +1031,7 @@ groups:
           severity: warning
         annotations:
           summary: "Task completed without handoff (compensation failed or disabled)"
-          description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
+          description: "Completion-time automatic downstream compensation is NOT implemented on the current mainline (no writer feeds this metric); the actual fallback is a one-shot resume of the original session. Self-healed tasks (HANDOFF_RECOVERED written by complete_task) are excluded from the in-app completed_no_handoff rule, which remains the authoritative repo-level signal for true broken chains (resume skipped/failed or no managed identity). See Issues #5484 and #7026."
 
       # Issue #6742：非幂等写读相位超时 → 写结果不可判定（不是普通读超时）。
       # remote_timeout 只说明没读到响应；本指标说明请求可能已落库，需回读目标表对账。

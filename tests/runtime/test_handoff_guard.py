@@ -302,3 +302,124 @@ def test_repo_key_isolation():
     rep = hg.check_task_handoff(task)
     assert rep["status"] == hg.STATUS_NOT_REQUIRED
     assert rep["reason"] == "issue_missing"
+
+
+# ---------------------------------------------------------------- 终态自愈标记（Issue #7026）
+
+RECOVERED = "HANDOFF_RECOVERED"
+
+
+def _task_row(number: int, errors: list, status: str = "running"):
+    tid = f"t-rec-{number}"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, "
+            "agent_type, prompt, status, issue_id, event_seq, started_at, errors) "
+            "VALUES (?, 'sess', 0, ?, 'coding', 'p', ?, ?, 0, "
+            "'2026-12-01T00:00:00+00:00', ?)",
+            (tid, REPO, status, f"#{number}", json.dumps(errors, ensure_ascii=False)),
+        )
+        db.commit()
+    task = _task(number)
+    task["id"] = tid
+    return task
+
+
+def _task_errors(tid: str) -> list:
+    with db_lock:
+        raw = db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (tid,)).fetchone()[0]
+    return json.loads(raw) if raw else []
+
+
+def test_recovered_prefilter_skips_check(monkeypatch):
+    """errors 无 MISSING/ALERTED → 直接返回 False，不做交接判定（零成本预过滤）。"""
+    scene = "scene-rec-prefilter"
+    _fresh(scene)
+    n = _issue(scene, 1030)
+    task = _task_row(n, [{"error_code": "BUSINESS_ERR"}])
+    monkeypatch.setattr(hg, "check_task_handoff",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("must not check")))
+    assert hg.mark_handoff_recovered(task) is False
+
+
+def test_recovered_written_when_final_handoff_ok():
+    """终态 ok（issue_waiting）→ 写入 RECOVERED（from/attempt/at），原始条目保留。"""
+    scene = "scene-rec-ok"
+    _fresh(scene)
+    n = _issue(scene, 1031, status="pending_review")
+    task = _task_row(n, [
+        {"error_code": "HANDOFF_MISSING", "attempt": 2},
+        {"error_code": "HANDOFF_RESUME_SKIPPED", "reason": "session_busy"},
+        {"error_code": "HANDOFF_RESUME", "attempt": 1, "source": "stream_end"},
+    ])
+    assert hg.mark_handoff_recovered(task) is True
+    entries = _task_errors(task["id"])
+    codes = [e.get("error_code") for e in entries]
+    assert codes.count(RECOVERED) == 1
+    recovered = next(e for e in entries if e.get("error_code") == RECOVERED)
+    assert recovered["from"] == "issue_waiting:pending_review"
+    assert recovered["attempt"] == 2
+    assert recovered.get("at")
+    # 原始 MISSING/RESUME 保留；SKIPPED 被终态事实取代
+    assert "HANDOFF_MISSING" in codes and "HANDOFF_RESUME" in codes
+    assert "HANDOFF_RESUME_SKIPPED" not in codes
+    missing = next(e for e in entries if e.get("error_code") == "HANDOFF_MISSING")
+    assert missing["attempt"] == 2
+
+
+def test_recovered_not_written_for_not_required():
+    """not_required（issue 已终态）不是交棒证据，不判自愈。"""
+    scene = "scene-rec-notreq"
+    _fresh(scene)
+    n = _issue(scene, 1032, status="completed")
+    task = _task_row(n, [{"error_code": "HANDOFF_MISSING", "attempt": 1}])
+    assert hg.mark_handoff_recovered(task) is False
+    assert RECOVERED not in [e.get("error_code") for e in _task_errors(task["id"])]
+
+
+def test_recovered_not_written_on_fail_open(monkeypatch):
+    """check 异常 fail-open（not_required/error）不得洗白真断链。"""
+    scene = "scene-rec-failopen"
+    _fresh(scene)
+    n = _issue(scene, 1033)
+    task = _task_row(n, [{"error_code": "HANDOFF_MISSING", "attempt": 1}])
+    monkeypatch.setattr(hg, "check_task_handoff",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
+    assert hg.mark_handoff_recovered(task) is False
+    assert RECOVERED not in [e.get("error_code") for e in _task_errors(task["id"])]
+
+
+def test_recovered_idempotent_on_reentry():
+    """已有 RECOVERED → 直接 True，不重复追加。"""
+    scene = "scene-rec-idem"
+    _fresh(scene)
+    n = _issue(scene, 1034, status="pending_review")
+    task = _task_row(n, [
+        {"error_code": "HANDOFF_MISSING", "attempt": 1},
+        {"error_code": RECOVERED, "from": "issue_waiting:pending_review", "attempt": 1},
+    ])
+    assert hg.mark_handoff_recovered(task) is True
+    assert [e.get("error_code") for e in _task_errors(task["id"])].count(RECOVERED) == 1
+
+
+def test_recovered_marker_never_raises():
+    """任务行缺失等异常 → False，不抛（标记失败绝不阻断收尾）。"""
+    assert hg.mark_handoff_recovered({"id": ""}) is False
+    assert hg.mark_handoff_recovered({"id": "t-not-exist",
+                                       "repo_key": REPO, "agent_type": "coding",
+                                       "issue_id": "#99999"}) is False
+
+
+def test_carry_codes_single_source():
+    """pin 集合收敛为单一事实源，含 RECOVERED 五码。"""
+    assert hg.HANDOFF_CARRY_CODES == frozenset({
+        "HANDOFF_MISSING", "HANDOFF_ALERTED", "HANDOFF_RESUME",
+        "HANDOFF_RESUME_SKIPPED", "HANDOFF_RECOVERED",
+    })
+    import inspect
+    src = inspect.getsource(hg)
+    assert src.count("HANDOFF_CARRY_CODES = frozenset(") == 1
