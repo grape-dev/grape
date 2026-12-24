@@ -53,4 +53,7 @@
       `redact("client-secret=abc123") == "client-secret=***"`（不得放宽既有打码范围）。
 - [ ] 已知敏感 key（`password` / `secret` / `token` / `api_key` / `access_token` 等）仍打码，
       `api_key=${API_KEY}` 等变量引用仍原样保留。
-- [ ] 既有测试（`tests/insight/test_obs_logs*.py`、`tests/runtime/test_issue_2933_*`）保持通过。
+- [ ] root 未被宿主配置时平台 logger 保持向 root 传播，root 上挂载的捕获 handler 能收到平台记录
+      （既有 `caplog` 用例在任意 pytest 版本下都能捕获）。
+- [ ] 既有测试（`tests/insight/test_obs_logs*.py`、`tests/runtime/test_issue_2933_*`、
+      `tests/runtime/test_log_redaction.py` 等依赖 `devops-bot` 日志捕获的用例）保持通过。

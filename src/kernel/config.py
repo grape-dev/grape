@@ -214,16 +214,21 @@ _handlers = [_h for _h in (_file_handler, _stream_handler) if _h is not None]
 if not _handlers:
     _handlers = [logging.NullHandler()]
 
-logging.basicConfig(
-    level=_LOG_LEVEL,
-    handlers=_handlers,
-)
+_root_logger = logging.getLogger()
+_root_configured = bool(_root_logger.handlers)
+if not _root_configured:
+    logging.basicConfig(
+        level=_LOG_LEVEL,
+        handlers=_handlers,
+    )
 log = logging.getLogger("devops-bot")
 log.setLevel(_LOG_LEVEL)
-for _h in _handlers:
-    log.addHandler(_h)
-log.propagate = False
+if _root_configured:
+    for _h in _handlers:
+        log.addHandler(_h)
+    log.propagate = False
 log.addFilter(_RequestIdFilter())
+del _root_logger, _root_configured
 
 
 def env_int(name: str, default: int, *, minimum: int = 1,
