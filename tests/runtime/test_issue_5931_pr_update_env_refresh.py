@@ -42,7 +42,7 @@ def _pr_updated_evt(sha: str = OLD_SHA, ref: str = "feat/issue-5931") -> dict:
 
 def test_apply_overrides_stale_env_head_with_authoritative_sha(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(
         repogit, "resolve_pr_head_from_api",
@@ -130,7 +130,7 @@ def test_inject_degrades_and_annotates_when_live_head_unresolved(monkeypatch):
 def test_qa_delivery_sha_full_chain_from_authoritative_a2a_head(monkeypatch):
     """真实装配链：A2A 权威 head → env 注入 → QA 交付 env 落 GRAPE_DELIVERY_SHA。"""
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     from src.domains.runtime.engine.repogit import (
         _build_qa_delivery_env, _delivery_info)
 

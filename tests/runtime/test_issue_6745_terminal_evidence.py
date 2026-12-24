@@ -416,7 +416,7 @@ class TestNormalCompletion:
         assert not _failure_info(seq)
 
     def test_failed_coding_that_called_tasks_complete_keeps_upstream_kind(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq = 67460
         _insert_event(seq, status="running")

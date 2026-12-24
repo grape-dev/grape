@@ -508,7 +508,7 @@ class TestIssueSummaryExcludesCurrent:
             db.commit()
 
     def test_excludes_current_issue(self):
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         from src.kernel.prompt_builder import build_devops_agent_prompt
         self._seed()
         try:
@@ -528,7 +528,7 @@ class TestIssueSummaryExcludesCurrent:
             self._clean()
 
     def test_no_exclude_includes_all(self):
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         self._seed()
         try:
             s = get_issue_summary(self.REPO)

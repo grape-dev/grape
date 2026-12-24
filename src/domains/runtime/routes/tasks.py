@@ -6,6 +6,7 @@
 - pre-upload: 创建需求前临时附件（Web 会话）
 - close / mine / 用户操作类均已移除或迁 /api/issues（见 tasks-issues-api-rebound-design.md）
 """
+from src.kernel.audit.decorators import audited
 from src.kernel.user_ids import has_user_id
 import asyncio
 import json
@@ -16,13 +17,13 @@ from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, get_user_token
 from src.api.auth_caps import is_worker_session
 from src.kernel.config import log, WORKSPACE_DIR
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.session_manager import (
     db, db_lock, get_chat_config, create_conversation, add_message,
 )
 
 
-from src.api.issues_center import (  # noqa: F401
+from src.domains.runtime.issues_center import (  # noqa: F401
     TaskCloseBody,
     TaskConfirmBody,
     TaskCreateBody,
@@ -222,6 +223,7 @@ def _feishu_api_for_ctx(ctx):
 
 
 @router.post("/notify", operation_id="tasks_notify", summary="Task assign/notify (Agent runtime)", description="Called by issue agents after assign/reassign/takeover: creates a task, refreshes the assignee, writes the conversation and sends static template + Feishu notifications. Session-only (tk_), repo scope must match.")
+@audited
 async def notify_task(body: TaskNotifyBody, request: Request,
                       user: dict = Depends(get_current_user_or_api_key)):
     """issue agent 分配/换人后调用：建任务 + 换人刷新 + Web conversation + 静态模板通知 + 飞书通知（不触发 ChatAgent）
@@ -309,6 +311,7 @@ def _notify_sync(body: TaskNotifyBody, request: Request, user: dict) -> dict:
 
 
 @router.post("/awaiting-input", operation_id="tasks_awaiting-input", summary="Declare task awaiting-input (Agent runtime)", description="[moved] awaiting-input 已迁移至 POST /api/issues/{issue_id}/awaiting-input（issue-explicit-awaiting-input-api-design.md）；本端点保留为 410 路由，避免旧调用方误用。")
+@audited
 def awaiting_input_task_moved(issue_number: int = 0, issue_id: int = 0):
     raise HTTPException(status_code=410, detail={"code": 410,
                                                  "message": "awaiting-input 已迁移至 POST /api/issues/{issue_id}/awaiting-input"})
@@ -359,7 +362,7 @@ def _issue_scene_cfg_for_task(repo_key: str, issue_id: str) -> dict | None:
     """解析任务关联场景配置（异常 → None = fail-open，不拿幽灵场景拦单）。"""
     try:
         from src.api.session_store import get_issue_scene
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         scene_id = ""
         sc = get_issue_scene(repo_key, issue_id)
         if sc and sc[0]:
@@ -387,7 +390,8 @@ def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
             return out
         from src.kernel.repo_key import parse_repo_key
         provider, owner, repo = parse_repo_key(repo_key)
-        from src.api.git_repo_api import _provider_module, _vcs_req, _vcs_url
+        from src.domains.runtime.vcs.git_repo_support import _vcs_req
+        from src.domains.runtime.vcs.git_repo_support import _provider_module, _vcs_url
         mod = _provider_module(provider)
         if mod is None:
             return out
@@ -526,7 +530,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     """
     from src.kernel.repo_key import to_repo_key
     from src.api.external_node_report import build_external_node_event
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     _raw_repo = str(body.repository or "").strip()
     if not _raw_repo:
@@ -616,7 +620,7 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         scene_id = "default"
     transition = None
     try:
-        from src.api.pipeline_config import get_pipeline_transition
+        from src.domains.mgmt.pipeline_config import get_pipeline_transition
         transition = get_pipeline_transition(
             scene_id, task.get("agent_type") or "", repo_key=repo_key)
     except Exception as e:  # noqa: BLE001 - 场景解析失败按显式 next_hop 兜底
@@ -731,6 +735,7 @@ def task_preflight(repo_key: str = Query(..., min_length=1),
     })
 
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.")
+@audited
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
     """Agent 动作收尾后显式自报完成（Issue #5439：锁等待有界退避重试包装）。"""
     from src.kernel import db_lock_metrics as _dlm
@@ -990,6 +995,7 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
 
 
 @router.post("/{task_id}/token/renew", operation_id="tasks_token_renew", summary="Renew task session token (Agent runtime)", description="Rotates the task-level tk_ session token and writes the new value back to agent_tasks.env_extra snapshot. Accepts a valid session token, or an expired-but-unrotated session token (possession proves the session) so an execution that outlived its TTL can self-heal; user/API-key callers need repo ownership. Does not change task state or rerun the node.")
+@audited
 def renew_task_token(task_id: str, request: Request):
     """执行期会话 token 续签（Issue #5248 T1）。
 

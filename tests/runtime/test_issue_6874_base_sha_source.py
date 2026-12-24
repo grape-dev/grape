@@ -152,7 +152,7 @@ def test_build_pr_missing_base_sha_uses_existing_snapshot():
 
 def test_apply_build_card_prechecks_open_pr(monkeypatch):
     from src.domains.runtime.engine import repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_issue_open_pr_base", _open_pr())
     monkeypatch.setattr(repogit, "resolve_repo_default_branch", lambda *a, **k: "main")

@@ -25,14 +25,24 @@ _MISSING = object()
 
 
 def _seed_qa(result, *, pr="0", issue="9", status="failed", head="",
-             issue_key="issue_number"):
+             issue_key="issue_number", failure_info=None, exit_code=None):
+    import json as _json
     payload = {issue_key: issue, "pr_number": pr, "context": result}
     if head:
         payload["_review_head_sha"] = head
+
+    def _on_insert(c, seq):
+        if failure_info is not None:
+            c.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                      (_json.dumps(failure_info, ensure_ascii=False), seq))
+        if exit_code is not None:
+            c.execute("UPDATE events SET exit_code=? WHERE seq=?", (exit_code, seq))
+
     return append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
         issue_id=f"#{issue}", source="a2a", agent_type="qa",
-        summary="A2A: → qa", payload=payload, status=status, result=result)
+        summary="A2A: → qa", payload=payload, status=status, result=result,
+        on_insert=_on_insert)
 
 
 def _age_event(seq, created_at="2026-12-11T07:00:00+00:00"):
@@ -117,7 +127,9 @@ class TestA2ANoPrDispatch(A2AGuardTestBase):
         return {"agent": "coding", "payload": payload}
 
     def _seed_old_infra(self):
-        seq = _seed_qa(OTHER_ISSUE_INFRA, pr="0", issue="9")
+        seq = _seed_qa(OTHER_ISSUE_INFRA, pr="0", issue="9",
+                       failure_info={"cause": "sandbox_evict", "exit_code": -1,
+                                     "duration": 2166})
         _age_event(seq)
         return seq
 
@@ -151,7 +163,9 @@ class TestA2ANoPrDispatch(A2AGuardTestBase):
 
     def test_real_pr_infra_still_blocks_with_origin(self):
         client = self._setup()
-        seq = _seed_qa(OTHER_ISSUE_INFRA, pr=PR, issue="5")
+        seq = _seed_qa(OTHER_ISSUE_INFRA, pr=PR, issue="5",
+                       failure_info={"cause": "sandbox_evict", "exit_code": -1,
+                                     "duration": 2166})
         _age_event(seq)
         resp = client.post("/api/a2a", json=self._body(pr=PR))
         assert resp.status_code == 200, resp.text

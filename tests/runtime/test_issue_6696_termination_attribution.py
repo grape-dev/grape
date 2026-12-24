@@ -346,7 +346,7 @@ def test_complete_task_structured_output_kept_on_signal(_iso):
                            task_errors=_frames(_attr("unknown")))
         status, _, _, result_text = _row(tid)
         assert status == "completed"
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         parsed = parse_agent_output_json(result_text or "")
         assert parsed and parsed.get("conclusion") == "done"
         assert "termination_signal" not in (result_text or "")

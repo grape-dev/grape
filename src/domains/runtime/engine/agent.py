@@ -5179,6 +5179,12 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                         f"reset context injected into env/prompt")
     except Exception as _rge:
         log.warning(f"task {tid}: worktree reset context inject failed: {_rge}")
+    # Issue #4619：上一轮超时保活的 WIP 快照只注入恢复提示/入口，不自动应用。
+    from src.domains.runtime.engine.worktree_guard import inject_wip_context
+    prompt, _wip_notified = inject_wip_context(task, env, prompt, wt_dir=cwd)
+    if _wip_notified:
+        log.warning(f"task {tid}: WIP snapshot restore context injected into "
+                    f"env/prompt")
     # Issue #2245（M2）：git 写权限自检——只读会话注入标记与降级提示，避免编码中途失败
     # Issue #4353：日志口径走 repogit.describe_git_write_mode（与 direct 端同源）——
     # refuse degrade（真冲突 / error_code=WORKSPACE_WORKTREE_CONFLICT）与
@@ -5542,7 +5548,9 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             if _outcome == "terminal":
                 return _abort_task_terminal(task, engine_name, env, _res, started,
                                             "at final flush")
-        if done is not None and not (isinstance(done, dict) and done.get("_error")):
+        _success = (done is not None
+                    and not (isinstance(done, dict) and done.get("_error")))
+        if _success:
             try:
                 await asyncio.to_thread(_submit_linked_repo_prs, task, env,
                                         task.get("repo_key") or "")
@@ -5551,6 +5559,16 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         await _report_llm_usage(client, tid, _usage_col, done)
         # done/complete/fail 由调用方（_wrap）在 timeout 外处理，防止网络重试超时覆盖完成状态
         _res.dispose()
+        if _success:
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    clear_wip_snapshot_for_task,
+                )
+                if clear_wip_snapshot_for_task(
+                        task, token=_get_task_token(task), remap=_remap_cwd):
+                    log.info(f"task {tid}: WIP snapshot cleared after completion")
+            except Exception as _wce:
+                log.warning(f"task {tid}: WIP snapshot cleanup failed: {_wce}")
         _cleanup_task_workdir(task, env)
         return done
     except CredentialRevokedError:
@@ -6485,6 +6503,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                if _will_retry:
+                                    from src.domains.runtime.engine.worktree_guard import (
+                                        wip_snapshot_for_task,
+                                    )
+                                    wip_snapshot_for_task(
+                                        t, token=_get_task_token(t),
+                                        remap=_remap_cwd)
                                 # Issue #4448：超时终止点登记 cause（done 上报带因；
                                 # 超时走 fail(-1) 路径时由下方上报点显式清理登记）
                                 record_task_term_cause(
@@ -7171,6 +7196,19 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
     from src.domains.runtime.agents.termination_attribution import (
         begin_upgrade_window, end_upgrade_window)
     begin_upgrade_window()
+    # Worker -> mgmt may be HTTPS; curl for bootstrap/download must trust the
+    # same CA as RuntimeClient. RUNTIME_TLS_INSECURE is test-only.
+    # Single trust-chain helper shared with the machine-pool pull worker
+    # self-upgrade (src/kernel/upgrade_trust.py): no second copy of the CA/env
+    # resolution.
+    from src.kernel.upgrade_trust import (
+        ca_bundle_path, curl_tls_args, expected_sha256 as _trust_sha256,
+        insecure_tls_allowed, verify_sha256_file,
+    )
+    _ca = ca_bundle_path()
+    _insecure = insecure_tls_allowed()
+    _curl_tls = curl_tls_args()
+
     fd, tmp_script = tempfile.mkstemp(suffix=suffix)
     try:
         os.close(fd)
@@ -7193,12 +7231,25 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         else:
             r = await asyncio.to_thread(
                 subprocess.run,
-                ["curl", "-fsSL", "--connect-timeout", "15", install_script_url, "-o", tmp_script],
+                ["curl", "-fsSL", "--connect-timeout", "15"] + _curl_tls +
+                [install_script_url, "-o", tmp_script],
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
             )
         if r.returncode != 0:
             log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
             return False
+
+        # Optional integrity pin for the downloaded install script. A full
+        # package signature needs a server-side artifact manifest; this gate
+        # stops an unsigned/mismatched script before it runs.
+        _expect = _trust_sha256("CLOUD_WORKER_UPGRADE_INSTALL_SHA256")
+        if _expect:
+            _matched, _actual = verify_sha256_file(tmp_script, _expect)
+            if not _matched:
+                log.error(f"Auto-upgrade: install script sha256 mismatch "
+                          f"expected={_expect} actual={_actual}; refusing to run")
+                return False
+            log.info("Auto-upgrade: install script sha256 verified")
 
         _install_dir = _own_install_dir()
 
@@ -7209,6 +7260,11 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
 
         _upgrade_env = strip_keyring_local_admin_env()
         _upgrade_env["TOKEN"] = token
+        if _ca:
+            _upgrade_env["CURL_CA_BUNDLE"] = _ca
+            _upgrade_env["SSL_CERT_FILE"] = _ca
+        elif _insecure:
+            _upgrade_env["CURL_CA_BUNDLE"] = ""
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")

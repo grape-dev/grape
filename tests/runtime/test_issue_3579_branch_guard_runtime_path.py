@@ -215,7 +215,7 @@ def _hook_path_without_python(tmp_path):
     """构造 PATH：只含钩子执行必需的 git/coreutils，不含 python3。"""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("git", "mktemp", "dirname", "rm", "cat"):
+    for name in ("git", "mktemp", "dirname", "rm", "cat", "mkdir", "tr"):
         target = shutil.which(name)
         assert target, name
         os.symlink(target, bindir / name)

@@ -25,6 +25,7 @@
 才享受完整一次性（R14）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import hashlib
 import hmac
@@ -255,6 +256,7 @@ def ctrl_resolve(task_id: str, request: Request):
 
 
 @control_router.post("/usage")
+@audited
 async def ctrl_usage(request: Request):
     """数据面 meter 上报收口（契约 §7 v1）。
 

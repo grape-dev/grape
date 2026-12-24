@@ -93,7 +93,7 @@ class TestIssue7103EventSkillPersistence:
         assert skill == payload["_a2a_queue"]["dispatch"]["skill_name"] == SKILL
 
     def test_requeue_syncs_empty_skill_column_from_snapshot(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
         seq = append_event(
             repo_key=RK, event_type="a2a_event", title="t",
@@ -253,7 +253,7 @@ class TestIssue7103AdditionalCreationPaths:
     def test_cross_pipeline_handoff_persists_bound_skill(self, monkeypatch):
         from src.domains.runtime.routes import webhook
         from src.domains.runtime.engine import a2a_skill_selection
-        from src.api import pipeline_config as api_pipeline_config
+        from src.domains.mgmt import pipeline_config as api_pipeline_config
         from src.api import session_store
         from src.domains.mgmt import pipeline_config as mgmt_pipeline_config
 
@@ -303,7 +303,7 @@ class TestIssue7103AdditionalCreationPaths:
     def test_terminal_replay_persists_resolved_skill(self, monkeypatch):
         from src.domains.runtime.engine import terminal_replay
         from src.domains.runtime.pipeline import event_pipeline
-        from src.api import a2a_dispatch
+        from src.domains.runtime import a2a_dispatch
 
         captured = {}
 

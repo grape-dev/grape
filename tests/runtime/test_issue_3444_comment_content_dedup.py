@@ -11,7 +11,7 @@ import json
 import pytest
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 from src.domains.runtime import event_store as es
 
 
@@ -245,7 +245,7 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
     """
 
     def test_compute_node_statuses_ignores_dedup_leftover(self):
-        from src.api.pipeline_status import (
+        from src.domains.runtime.pipeline_status import (
             compute_node_statuses, is_dedup_leftover_event,
             STATUS_COMPLETED, STATUS_SKIPPED as NODE_STATUS_SKIPPED)
         real = {"seq": 101, "agent_type": "issue", "status": "completed"}
@@ -263,7 +263,7 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
 
     def test_compute_node_statuses_leftover_alone_keeps_node_pending(self):
         """节点只有留痕（无真实事件）时维持待执行，不渲染成 skipped。"""
-        from src.api.pipeline_status import compute_node_statuses, STATUS_PENDING
+        from src.domains.runtime.pipeline_status import compute_node_statuses, STATUS_PENDING
         leftover = {"seq": 201, "agent_type": "issue", "status": "skipped",
                     "payload": {"_dedup": {"deduped": True}}}
         _, statuses = compute_node_statuses(
@@ -299,7 +299,7 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
     def test_stage_status_map_converges_skipped_deduped(self):
         """routes/pipeline STAGE_STATUS_MAP 与 EVENT_STATUS_MAP 单一来源：
         skipped/deduped 不再缺键回落 0(pending)。"""
-        from src.api.pipeline_status import EVENT_STATUS_MAP, STATUS_SKIPPED
+        from src.domains.runtime.pipeline_status import EVENT_STATUS_MAP, STATUS_SKIPPED
         from src.domains.runtime.routes.pipeline import STAGE_STATUS_MAP
         assert STAGE_STATUS_MAP is EVENT_STATUS_MAP
         for key in ("skipped", "deduped", "takeover", "pending", "running",
@@ -311,7 +311,7 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
     def test_end_to_end_duplicate_comment_keeps_real_status(self, monkeypatch):
         """回归：重复评论产生 skipped 留痕后，节点状态仍由真实事件（pending）决定，
         不被留痕覆盖成 skipped/pending-after-skipped 等错误口径。"""
-        from src.api.pipeline_status import (
+        from src.domains.runtime.pipeline_status import (
             compute_node_statuses, STATUS_PENDING, STATUS_SKIPPED as NODE_STATUS_SKIPPED)
         monkeypatch.setattr(es, "comment_dedup_now", lambda: 1700000000.0)
         _run(_issue_comment_payload(note="端到端同内容", cid=80091))

@@ -105,6 +105,10 @@ DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES = 20
 
 # 未通过核实的机器可读错误码（写 agent_tasks.errors / 事件 failure_info）。
 DELIVERY_UNVERIFIED_ERROR_CODE = "CODING_DELIVERY_UNVERIFIED"
+# 交付核实失败是「完成校验」阶段问题，不是执行超时：错误项自带归因元数据，
+# 归因侧直接采信一手证据，不再按 result_text 关键词猜阶段（Issue #7434）。
+COMPLETION_GATE_PHASE = "completion_gate"
+DELIVERY_UNVERIFIED_ERROR_TYPE = "DeliveryVerificationUnverified"
 
 # 组织派发节点（org-dispatch-cli）的交付物是「子 Issue + dispatch 记录」，不产 PR；
 # Issue #6390 的「A2A 零交付」只针对代码交付型 coding，不能把派发节点判失败。
@@ -329,9 +333,15 @@ def is_delivery_unverified(result) -> bool:
 
 
 def delivery_unverified_error_entry(result, skill: str = "") -> dict:
-    """统一构造 agent_tasks.errors 结构化错误项（错误码 + code + 原因 + 下一步 + skill）。"""
+    """统一构造 agent_tasks.errors 结构化错误项（错误码 + 归因 + 原因 + 下一步 + skill）。
+
+    ``phase``/``error_type`` 是该失败的一手归因元数据：worker、direct 与
+    瞬时降级转终态各收尾路径共用本入口，改一处即同源（Issue #7434）。
+    """
     r = result or {}
     entry = {"error_code": DELIVERY_UNVERIFIED_ERROR_CODE,
+             "phase": COMPLETION_GATE_PHASE,
+             "error_type": DELIVERY_UNVERIFIED_ERROR_TYPE,
              "code": r.get("code") or "",
              "message": r.get("reason") or "",
              "next_step": r.get("next_step") or _next_step_for_code(r.get("code")),

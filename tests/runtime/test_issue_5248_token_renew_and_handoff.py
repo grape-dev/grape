@@ -212,7 +212,7 @@ def test_cancelled_completed_node_next_hop_lightweight_handoff():
 
 def test_next_hop_dispatch_is_idempotent_no_duplicate_event():
     from src.domains.runtime.routes.tasks import _dispatch_next_hop
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     tid, _rid, _tok = _enqueue()
     task = {"id": tid, "repo_key": REPO, "issue_id": "#5248",
@@ -235,7 +235,7 @@ def test_next_hop_dispatch_is_idempotent_no_duplicate_event():
 
 def test_a2a_redo_allows_cancelled_source():
     from src.domains.runtime.routes.events import a2a_redo_event, A2ARedoBody
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     seq = append_event(repo_key=REPO, event_type="issue_comment", title="t",
                        issue_id="#5248", source="gitcode", agent_type="coding",
@@ -258,7 +258,7 @@ def test_a2a_redo_allows_cancelled_source():
 
 def test_node_work_completed_distinguishes_synthesized():
     from src.domains.runtime.engine import cascade_resume as cr
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     done = append_event(repo_key=REPO, event_type="a2a_event", title="t",
                         issue_id="#5248", agent_type="coding", status="completed",

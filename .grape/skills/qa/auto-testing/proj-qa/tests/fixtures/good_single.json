@@ -1,0 +1,10 @@
+{
+  "schema": "qa-verdict/v1",
+  "scene": "create-project",
+  "requirement_ref": "fixture#req-single",
+  "result": "PASS",
+  "deliverables": [
+    {"id": "A", "pass": true, "evidence": "单交付项回归，findings=0"}
+  ],
+  "notes": ["单交付项不应被新校验误判"]
+}

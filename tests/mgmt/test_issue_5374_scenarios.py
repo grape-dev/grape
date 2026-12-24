@@ -503,7 +503,7 @@ def test_s16_host_repo_path_a_persists_random_secret_without_clearing(monkeypatc
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
-    monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
+    monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
 
     repos_mod.host_repo(_Body(), user, provider="gitee")
     assert cleared == [], "路径 A 不得再清 secret（secret 即验签真源）"
@@ -642,7 +642,7 @@ def test_s19_host_repo_path_b_permission_uses_owner_classifier(monkeypatch):
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
-    monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
+    monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
 
     with pytest.raises(HTTPException) as ei:
         repos_mod.host_repo(_Body(), user, provider="gitee")

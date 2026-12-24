@@ -25,7 +25,9 @@ from fastapi.testclient import TestClient
 
 from src.api.main import app
 
-from src.api import auth_token, openapi
+from src.kernel.auth_sdk import auth_token
+
+from src.api import openapi
 
 from src.kernel.auth_sdk.jwt_utils import create_access_token
 
@@ -37,6 +39,7 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "settings_system_llm_status": ("get", "/api/settings/llm-credentials/system-status"),
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
@@ -161,6 +164,30 @@ EXPECTED_PUBLIC = {
     "agents_detail": ("get", "/api/agents/{name}/{owner}/{repo}"),
     "agents_update": ("put", "/api/agents/{name}/{owner}/{repo}"),
     "auth_beta_eligibility": ("get", "/api/auth/beta-eligibility"),
+    # A2：/api/authz/* 用户面权限配置端点纳入对外契约（与 mgmt 进程同一份路由）。
+    "authz_api_tokens": ("get", "/api/authz/api-tokens"),
+    "authz_repos": ("get", "/api/authz/repos"),
+    "authz_subject_upsert": ("post", "/api/authz/subjects/upsert"),
+    "authz_api_key_grants": ("put", "/api/authz/api-keys/{token_id}/grants"),
+    "authz_capabilities": ("get", "/api/authz/capabilities"),
+    "authz_roles": ("get", "/api/authz/roles"),
+    "authz_members": ("get", "/api/authz/members"),
+    "authz_role_capabilities": ("get", "/api/authz/roles/{role_id}/capabilities"),
+    "authz_role_capabilities_batch": ("get", "/api/authz/role-capabilities-batch"),
+    "authz_key_bindings": ("get", "/api/authz/key-bindings"),
+    "authz_role_upsert": ("put", "/api/authz/roles/{role_id}"),
+    "authz_role_delete": ("delete", "/api/authz/roles/{role_id}"),
+    "authz_simulate": ("post", "/api/authz/simulate"),
+    "authz_simulate_role": ("post", "/api/authz/simulate-role"),
+    "authz_simulate_key": ("post", "/api/authz/simulate-key"),
+    "authz_my_roles": ("get", "/api/authz/my-roles"),
+    "authz_my_bindings": ("get", "/api/authz/my-bindings"),
+    "authz_bindings": ("get", "/api/authz/bindings"),
+    "authz_bindings_create": ("post", "/api/authz/bindings"),
+    "authz_org_default_get": ("get", "/api/authz/org-default"),
+    "authz_org_default_put": ("put", "/api/authz/org-default"),
+    "authz_effective": ("get", "/api/authz/effective"),
+    "authz_decisions": ("get", "/api/authz/decisions"),
     # [基址刷新 2026-12-16] beta-apply 身份预填只读端点（实现已带 operation_id/
     # summary/security，基线重定时同步纳入）——补录以对齐 live OpenAPI，消除登记缺口。
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
@@ -666,6 +693,8 @@ EXPECTED_PUBLIC = {
     "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
     "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
     "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),
+    # 凭据延迟校验（§10.22.0）：pending/invalid 时重排队 Worker validate 作业（202）
+    "devbox_credentials_revalidate": ("post", "/api/devbox/credentials/revalidate"),
     "settings_runtime_credential_repo_bindings": ("put", "/api/settings/runtime-credentials/{cid}/repos"),
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
@@ -677,6 +706,26 @@ EXPECTED_PUBLIC = {
     "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
     # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
     "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
+    # 用户面新增端点：仓库 VCS 角色查询 / 组织 owner 转移
+    "repos_vcs_role": ("get", "/api/repos/{owner}/{repo}/vcs-role"),
+    "orgs_transfer_owner": ("post", "/api/orgs/{org_id}/transfer-owner"),
+    # [基线漂移修复 2026-12-23] Autopilot 管理面 14 个对外端点实现已带
+    # operation_id/summary/security 且已进 live schema，但 EXPECTED_PUBLIC 未登记；
+    # 干净 origin/dev 2306b9b468 复跑本测试同样红（dev 存量，非本分支引入）。
+    "list_tasks_api_autopilot_tasks_get": ("get", "/api/autopilot/tasks"),
+    "create_task_api_autopilot_tasks_post": ("post", "/api/autopilot/tasks"),
+    "list_skill_candidates_api_autopilot_skill_candidates_get": ("get", "/api/autopilot/skill-candidates"),
+    "get_task_api_autopilot_tasks__task_id__get": ("get", "/api/autopilot/tasks/{task_id}"),
+    "update_task_api_autopilot_tasks__task_id__put": ("put", "/api/autopilot/tasks/{task_id}"),
+    "delete_task_api_autopilot_tasks__task_id__delete": ("delete", "/api/autopilot/tasks/{task_id}"),
+    "trigger_task_api_autopilot_tasks__task_id__trigger_post": ("post", "/api/autopilot/tasks/{task_id}/trigger"),
+    "list_executions_api_autopilot_executions_get": ("get", "/api/autopilot/executions"),
+    "get_findings_api_autopilot_executions__exec_id__findings_get": ("get", "/api/autopilot/executions/{exec_id}/findings"),
+    "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post": ("post", "/api/autopilot/executions/{exec_id}/dispatch"),
+    "subscribe_task_api_autopilot_tasks__task_id__subscribe_post": ("post", "/api/autopilot/tasks/{task_id}/subscribe"),
+    "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete": ("delete", "/api/autopilot/tasks/{task_id}/subscribe"),
+    "get_subscription_api_autopilot_tasks__task_id__subscription_get": ("get", "/api/autopilot/tasks/{task_id}/subscription"),
+    "polish_instruction_api_autopilot_polish_post": ("post", "/api/autopilot/polish"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约
@@ -786,6 +835,13 @@ def test_x_token_scope_consistency():
                          # 意见反馈 user_only（Agent tk_ submit 为 dual）
                          "/api/feedback/mine": "get", "/api/feedback/{fid}": "delete"}
     for path, method in user_only_samples.items():
+        assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
+    # A14：API Key 管理端点允许 JWT + API Key、拒绝 session token → user_only
+    for path, method in (
+        ("/api/settings/api-keys", "get"),
+        ("/api/settings/api-keys", "post"),
+        ("/api/settings/api-keys/{key_id}", "delete"),
+    ):
         assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
 
     # Issue #3855：PATCH 技能元信息允许管理台 JWT（仅官方改名），

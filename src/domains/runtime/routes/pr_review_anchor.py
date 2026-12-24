@@ -11,6 +11,7 @@
 用户级 API Key/JWT 必须显式 repo_key，且仓库在托管范围内，无权返回 403。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -154,6 +155,7 @@ def get_pr_review_anchor(
         "唯一键 (repo_key, pr_number) 保证每 PR 一行，重复写幂等。"
         "会话 token（tk_/tko_）仅 agent_type ∈ {qa, sre} 可写，其余返回 403；"
         "用户级身份需对仓库有访问权限，否则返回 403。"))
+@audited
 def put_pr_review_anchor(
         body: ReviewAnchorBody,
         user: dict = Depends(get_current_user_or_api_key)):

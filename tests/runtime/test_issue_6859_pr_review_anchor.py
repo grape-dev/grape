@@ -18,7 +18,7 @@ os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
 from fastapi.testclient import TestClient
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.api.main import app
 from src.domains.runtime import pr_review_anchor as anchor
 from src.kernel.session_manager import db, db_lock
@@ -404,8 +404,8 @@ class TestAnchorOnlyDedupeSkipResponse(A2AGuardTestBase):
                 db.commit()
 
     def test_a2a_dispatch_anchor_only_fold_reports_anchor_semantics(self, monkeypatch):
-        from src.api.event_store import append_event, append_queued_a2a_event
-        from src.api import a2a_dispatch as dispatch_mod
+        from src.domains.runtime.event_store import append_event, append_queued_a2a_event
+        from src.domains.runtime import a2a_dispatch as dispatch_mod
         from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
 
         self._setup()

@@ -19,8 +19,8 @@ import pytest
 from fastapi import HTTPException
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
 )
 
@@ -103,6 +103,7 @@ def _seed_blocked_event(conn, lock):
 def _patch_access(monkeypatch, ev, allowed=True):
     from src.domains.mgmt import public as mgmt_public
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(mgmt_public, "user_can_manage_repo", lambda uid, repo_key: bool(allowed))
     monkeypatch.setattr(ev, "_audit_admin_action", lambda *a, **kw: None)
     monkeypatch.setattr(mgmt_public, "log_audit", lambda *a, **kw: None)

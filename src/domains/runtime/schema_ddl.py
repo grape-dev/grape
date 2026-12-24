@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS events (
     cascade_prev_event_status TEXT DEFAULT '',
     failure_info TEXT DEFAULT '',
     -- Issue #7715：PR 账本结构化影子列（应用写入时由 payload 提取；存量回填见
-    -- migration 202612220001），配套 (repo_key, pr_number, seq) 索引。
+    -- migration 202612220006），配套 (repo_key, pr_number, seq) 索引。
     pr_number VARCHAR(32) DEFAULT ''
 )
 """
@@ -237,7 +237,9 @@ CREATE TABLE IF NOT EXISTS chat_conversations (
     title TEXT DEFAULT '',
     status TEXT DEFAULT 'active',
     created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now'))
+    updated_at TEXT DEFAULT (datetime('now')),
+    deleted_at TEXT DEFAULT NULL,
+    deleted_by TEXT DEFAULT ''
 )
 """
 
@@ -439,7 +441,7 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     platform     VARCHAR(32) NOT NULL DEFAULT '',        -- cred_type=sandbox 时的沙箱平台(cubesandbox/devbox)
     -- Issue #6734：worker（凭据）维度总并发上限。同 credential_id 下全部引擎的
     -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
-    -- 存量未配置行为不变。老库由迁移 202612210002 补列，新库建表即带。
+    -- 存量未配置行为不变。老库由迁移 202612210004 补列，新库建表即带。
     max_concurrent INTEGER DEFAULT 0,
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,

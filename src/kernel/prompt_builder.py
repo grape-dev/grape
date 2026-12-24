@@ -2,6 +2,15 @@
 
 import json, os, re, sys
 
+from src.kernel.a2a_redispatch_fields import (
+    DISPATCHED_AT_FIELD,
+    PREVIOUS_EVENT_SEQ_FIELD,
+    PREVIOUS_HEAD_SHA_FIELD,
+    REDISPATCH_FIELD,
+    REFRESH_HEAD_SHA_FIELD,
+    SNAPSHOT_AT_FIELD,
+    STALE_FIELD,
+)
 from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 # 能力端口：kernel 不 import src.domains，域实现在装配层 src/api/contracts_wiring.py 绑定。
@@ -835,7 +844,7 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
         scene_id = resolve_scene_id(repo_key, str(issue_id or ""))
         if not scene_id:
             return None
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         # C1(架构守护 round-10): fallback/scene_id 不符 = 请求的场景未解析到,
         # mgmt 兜底的 default 节点不得当作真实绑定语义(mgmt 侧 :1897 口径)——
@@ -1347,7 +1356,7 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
                 texts.append(str(_a2a))
         except Exception:
             pass
-        from src.api.issues_center import _collect_issue_user_images
+        from src.domains.runtime.issues_center import _collect_issue_user_images
         collected = _collect_issue_user_images(owner, repo, issue_num, texts, repo_key=repo_key)
         # 缓存淘汰：超上限先清最旧一半（进程内 dict 保序，简单 LRU 近似）
         if len(_USER_IMAGE_CACHE) >= _USER_IMAGE_CACHE_MAX:
@@ -1427,7 +1436,7 @@ def _collect_comment_files_for_injection(repo_key: str, owner: str, repo: str, i
     if cached and now - cached[0] < _COMMENT_FILE_CACHE_TTL:
         collected = cached[1]
     else:
-        from src.api.issues_center import _collect_issue_comment_files_all
+        from src.domains.runtime.issues_center import _collect_issue_comment_files_all
         collected = _collect_issue_comment_files_all(
             owner, repo, issue_num, repo_key=repo_key)
         if len(_COMMENT_FILE_CACHE) >= _COMMENT_FILE_CACHE_MAX:
@@ -1521,7 +1530,7 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
 
     # 通过 tasks._attach_list 获取附件列表（自动适配 OBS/本地；Issue #4555 补 expires_at）
     try:
-        from src.api.issues_center import _attach_list
+        from src.domains.runtime.issues_center import _attach_list
     except ImportError:
         return
     _attachments = _attach_list(_owner, _rname, _issue_num)
@@ -1774,6 +1783,38 @@ def _build_soul_section(soul: str, soul_name: str = "", tag: str = "") -> str:
     )
 
 
+def _build_repeat_dispatch_section(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    redispatch = payload.get(REDISPATCH_FIELD)
+    stale = bool(payload.get(STALE_FIELD))
+    refresh_head = str(payload.get(REFRESH_HEAD_SHA_FIELD) or "").strip()
+    if not isinstance(redispatch, dict) and not stale and not refresh_head:
+        return ""
+    lines = ["\n## Repeat dispatch marker (Issue #3964)\n"]
+    if isinstance(redispatch, dict):
+        lines.append(
+            f"- Repeat dispatch for the same Issue and agent: "
+            f"{PREVIOUS_EVENT_SEQ_FIELD}="
+            f"{redispatch.get(PREVIOUS_EVENT_SEQ_FIELD, '-')}; "
+            f"{PREVIOUS_HEAD_SHA_FIELD}="
+            f"{redispatch.get(PREVIOUS_HEAD_SHA_FIELD) or '-'}; "
+            f"{DISPATCHED_AT_FIELD}="
+            f"{redispatch.get(DISPATCHED_AT_FIELD) or '-'}.\n")
+        lines.append(
+            "- Verify the live PR head and latest conclusion before acting, and "
+            "skip work already completed on the prior dispatch.\n")
+    if stale:
+        lines.append(
+            f"- {STALE_FIELD}=true; {SNAPSHOT_AT_FIELD}="
+            f"{payload.get(SNAPSHOT_AT_FIELD) or '-'}; "
+            "the live PR head or latest conclusion could not be read at dispatch, "
+            "so re-check the PR before acting.\n")
+    if refresh_head:
+        lines.append(f"- {REFRESH_HEAD_SHA_FIELD}={refresh_head}.\n")
+    return "".join(lines)
+
+
 def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=None, skill_path="", runtime_id=0,
                  agent_type="", soul="", soul_name=""):
     # Issue #6204：devops 类事件（A2A 交办、队列补派等合成事件）可能不带 payload 键，
@@ -1821,6 +1862,10 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         if pr_num:
             parts.append(f"A2A target PR: #{pr_num}\n")
         parts.append("Continue processing based on the context above.\n")
+
+    _repeat_section = _build_repeat_dispatch_section(payload)
+    if _repeat_section:
+        parts.append(_repeat_section)
 
     # Issue #4842：复核被审 PR 的 qa 注入 head sha 一致性锚点（与
     # repogit._INSPECTOR_AGENTS=("qa",) 对齐），避免把「分支名相同」误判成
@@ -2135,7 +2180,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                 pass
 
     try:
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         # Issue #6204：source/repository 缺省不裸读（缺键抛 KeyError）
         repo_key = f"{_source}:{repo}"
         # Issue #3375（B2）：PR 类事件的排除键必须用「关联 Issue 号」，不能用 PR 号——
@@ -2434,7 +2479,7 @@ def build_general_chat_prompt(message: str, repo_key: str = "", history: list = 
     # 添加事件上下文
     if repo_key:
         try:
-            from src.api.event_store import get_issue_summary
+            from src.domains.runtime.event_store import get_issue_summary
             summary = get_issue_summary(repo_key)
             if summary:
                 parts.append(build_untrusted_data_block(
@@ -2522,7 +2567,7 @@ def build_issue_chat_prompt(user_text: str, repo_key: str, history: list, conv: 
 
     # Issue 上下文：事件/评论摘要（取代旧 task_description 段，R2）
     try:
-        from src.api.event_store import get_issue_summary
+        from src.domains.runtime.event_store import get_issue_summary
         issue_summary = get_issue_summary(repo_key, exclude_issue=str(issue_number))
         if issue_summary:
             parts.append(build_untrusted_data_block("Issue Context", str(issue_summary), _UNTRUSTED_ISSUE_TEXT_MAX_CHARS))
@@ -2569,7 +2614,7 @@ def _build_agent_knowledge_section(repo_key: str, agent_type: str = "", issue_nu
         rows = _tokens.list_agent_knowledge_refs(repo_key, agent_type=agent_type,
                                                  issue_num=issue_num, scene_id=scene_id)
 
-        from src.api.knowledge import read_entry_content
+        from src.domains.mgmt.knowledge import read_entry_content
         for kid, scope, source, obs_key, file_path, content_hash in rows:
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
@@ -2583,7 +2628,7 @@ def _build_agent_knowledge_section(repo_key: str, agent_type: str = "", issue_nu
     except Exception:
         # 向后兼容：scene_knowledge_ref 表不存在时回退到 scope 三级注入（只查 agent 知识）
         try:
-            from src.api.knowledge import read_knowledge
+            from src.domains.mgmt.knowledge import read_knowledge
             k = read_knowledge(repo_key, agent_type=agent_type, issue_num=issue_num)
             for scope in ("project", "issue", "issue_agent"):
                 content = k.get(scope)
@@ -2661,7 +2706,7 @@ def _load_scene_recommend_config(repo_key: str) -> dict:
         fallback = config.get("fallback_scene", "") or ""
         rules = config.get("rules", []) or []
         # 读取时兜底过滤
-        from src.api.pipeline_config import get_scenes
+        from src.domains.mgmt.pipeline_config import get_scenes
         valid_ids = {s["id"] for s in get_scenes(repo_key=repo_key)}
         rules = [r for r in rules if isinstance(r, dict) and r.get("scene_id") in valid_ids]
         if fallback and fallback not in valid_ids:
@@ -2675,7 +2720,7 @@ def _sanitize_recommend_config(repo_key: str) -> dict | None:
 
     在场景删除时主动调用。返回修复后的 config（已写回 DB），或 None（无需修复）。
     """
-    from src.api.pipeline_config import get_scenes
+    from src.domains.mgmt.pipeline_config import get_scenes
     from src.kernel.config import log
 
     scenes = get_scenes(repo_key=repo_key)
@@ -2737,7 +2782,7 @@ def build_scene_recommender_prompt(evt, repo_key: str) -> str:
     parts.append(build_untrusted_data_block("Issue Title", title, _UNTRUSTED_SHORT_FIELD_MAX_CHARS))
     parts.append(build_untrusted_data_block("Issue Description", body, _UNTRUSTED_ISSUE_TEXT_MAX_CHARS))
 
-    from src.api.pipeline_config import get_scenes, get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config
     scenes = get_scenes(repo_key=repo_key)
     if not scenes:
         parts.append("\n## 可用开发场景\n> 该仓库未配置任何开发场景。")
@@ -3740,7 +3785,7 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
     if cached and now - cached[0] < _COMMENT_MEDIA_CACHE_TTL:
         collected = cached[1]
     else:
-        from src.api.issues_center import _collect_issue_media_attachments
+        from src.domains.runtime.issues_center import _collect_issue_media_attachments
         collected = _collect_issue_media_attachments(owner, repo, issue_num, texts, repo_key=repo_key)
         # 异常结果不缓存：下次组装可重试，避免瞬时失败被 TTL 固化为静默丢失
         if not collected.get("error"):

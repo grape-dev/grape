@@ -145,3 +145,35 @@ def test_empty_scene_list_falls_back_to_default(scene_db):
     assert _scene_caps(scene_db, 3) == ["scene:default"]
     assert json.loads(scene_db.execute(
         "SELECT scene_tags FROM agent_runtimes WHERE id=3").fetchone()[0]) == ["default"]
+
+
+def test_repeated_sync_with_unique_key_is_idempotent_and_silent(scene_db, caplog):
+    """重复 sync 不撞 (runtime_id, tag) 唯一键、不刷 Duplicate WARNING。
+
+    线上故障：``all`` 是无冒号派生行，旧实现的跳过判定只比较冒号行，导致每次
+    心跳都 DELETE 冒号行 + 无条件 INSERT all → Duplicate entry '<rid>-all'。
+    """
+    import logging
+
+    from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
+
+    # 线上 engine_capabilities 有 UNIQUE(runtime_id, tag)；内存库默认没建。
+    scene_db.execute("CREATE UNIQUE INDEX ux_ec_runtime_tag "
+                     "ON engine_capabilities(runtime_id, tag)")
+    _mk_engine(scene_db, 4, "opencode", 7, "repo", "o/r")
+    caplog.set_level(logging.WARNING)
+    for _ in range(3):
+        sync_derived_agent_tags(scene_db.cursor(), 4, "opencode", "repo",
+                                '["default", "default"]')
+    dup = scene_db.execute(
+        "SELECT tag, COUNT(*) FROM engine_capabilities WHERE runtime_id=4 "
+        "GROUP BY tag HAVING COUNT(*) > 1").fetchall()
+    assert dup == [], f"重复派生行: {dup}"
+    assert "Duplicate entry" not in caplog.text
+    assert "UNIQUE constraint" not in caplog.text
+    assert "sync_derived_agent_tags failed" not in caplog.text
+    # all 行只有一条，且派生维度仍完整。
+    assert scene_db.execute(
+        "SELECT COUNT(*) FROM engine_capabilities WHERE runtime_id=4 AND tag='all'"
+    ).fetchone()[0] == 1
+    assert _scene_caps(scene_db, 4) == ["scene:default"]

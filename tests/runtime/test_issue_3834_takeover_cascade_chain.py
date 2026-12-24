@@ -142,7 +142,7 @@ def _fake_dispatch(monkeypatch):
 
 def _patch_scene(monkeypatch, nodes):
     """替换场景配置，走真实的 _advance_stage / _next_agent_from_scene 解析。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **k: {"nodes": nodes})
     monkeypatch.setattr(pc, "get_next_node", lambda *a, **k: None)
 

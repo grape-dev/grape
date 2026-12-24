@@ -24,7 +24,7 @@ def test_org_dispatch_node_waits_for_terminal_batch(monkeypatch):
         "src.api.session_store.get_issue_scene",
         lambda repo_key, issue_id: ("custom-org-2270", 0))
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_pipeline_transition",
+        "src.domains.mgmt.pipeline_config.get_pipeline_transition",
         lambda scene_id, agent_role, repo_key="": {
             "node": {"id": "org_dispatch", "tag": "coding", "next": "org_aggregate"},
             "next_role": "qa",
@@ -60,7 +60,7 @@ def test_custom_demand_scene_wait_flag_waits(monkeypatch):
         "src.api.session_store.get_issue_scene",
         lambda repo_key, issue_id: ("custom-demand-2270", 0))
     monkeypatch.setattr(
-        "src.api.pipeline_config.get_pipeline_transition",
+        "src.domains.mgmt.pipeline_config.get_pipeline_transition",
         lambda scene_id, agent_role, repo_key="": {
             "node": {"id": "my_dispatch", "tag": "coding",
                      "skill": "my-dispatch-cli", "wait_for_dispatch": True,

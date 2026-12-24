@@ -604,6 +604,7 @@ jobs:
             tests/runtime/test_issue_2514_workspace_binding.py \
             tests/runtime/test_issue_2706_branch_guard_lease_fallback.py \
             tests/runtime/test_issue_2933_readonly_log_failopen.py \
+            tests/runtime/test_issue_7740_prepush_tmpdir.py \
             tests/runtime/test_issue_993_branch_guard.py -v \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_agent_linked_push_path_uses_guard \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_direct_linked_push_path_uses_guard

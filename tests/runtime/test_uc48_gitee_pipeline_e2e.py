@@ -37,7 +37,7 @@ def test_uc48_pipeline_zero_platform_literal():
     blob = json.dumps(pipes, ensure_ascii=False)
     for plat in ("gitee", "github", "huawei"):
         assert plat not in blob, f"场景图出现平台字面量 {plat}（装配必须平台无关）"
-    ep = _read("src/api/event_pipeline.py")
+    ep = _read("src/domains/runtime/pipeline/event_pipeline.py")
     # D29/S49 收敛注释在场（唯一允许的平台字面量点=评论投递族收敛说明）
     assert "评论投递族原先" in ep, "平台字面量收敛锚点（D29/S49）缺失"
 

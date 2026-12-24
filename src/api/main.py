@@ -491,7 +491,7 @@ def _start_active_user_tracker_task():
                     _purge_i = 0
                     from src.kernel.auth_sdk.auth_token import purge_expired_session_tokens
                     await asyncio.to_thread(purge_expired_session_tokens)
-                    from src.api.event_store import (
+                    from src.domains.runtime.event_store import (
                         purge_stale_comment_dispatch_guards,
                         purge_stale_event_guards,
                     )
@@ -525,6 +525,12 @@ async def lifespan(app: FastAPI):
         _configure_profile("grape-mgmt")
     except Exception as _pe:
         log.warning(f"profiling setup skipped: {_pe}")
+    # A13：authz 专属指标预注册（Tempo/Pyroscope 由进程级配置启用）
+    try:
+        from src.domains.authz.observability import install as _install_authz_obs
+        _install_authz_obs()
+    except Exception as _oe:
+        log.warning(f"authz observability setup skipped: {_oe}")
 
     # C3 复审：注册 kernel 安全轮换→mgmt audit 的审计桥（导入即注册）
     try:
@@ -670,7 +676,7 @@ async def lifespan(app: FastAPI):
             from src.domains.runtime.storage import get_storage
             if not get_storage():
                 return  # OBS 未启用，不需要同步
-            from src.api.knowledge import knowledge_sync_loop
+            from src.domains.mgmt.knowledge import knowledge_sync_loop
             await knowledge_sync_loop()
         _knowledge_sync_task = asyncio.create_task(_knowledge_sync_wrapper())
         log.info("Knowledge sync loop started")
@@ -680,7 +686,7 @@ async def lifespan(app: FastAPI):
     # Issue #103：知识写入队列消费者——后台兜底处理 pending 任务
     _knowledge_write_task = None
     try:
-        from src.api.knowledge import knowledge_write_worker
+        from src.domains.mgmt.knowledge import knowledge_write_worker
         _knowledge_write_task = asyncio.create_task(knowledge_write_worker())
         log.info("Knowledge write worker started")
     except Exception as e:
@@ -837,6 +843,14 @@ from src.domains.mgmt.routes.install import router as install_router
 
 app.include_router(install_router)
 app.include_router(admin_router)
+
+# 权限配置面（与四进程 mgmt 面同一份路由；契约渲染入口必须挂载，否则
+# /api/authz/* 只在 mgmt 进程可达而 /openapi.json 与 grape CLI 缺失命令）。
+from src.api import authz_config
+from src.domains.mgmt.routes import authz_admin
+
+app.include_router(authz_config.router)
+app.include_router(authz_admin.router)
 
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo，与 grape 托管 repos.py 区分）
 from src.api.git_repo_api import router as git_repo_router

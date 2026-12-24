@@ -6,7 +6,7 @@
 - 本模块为叶子：**不得 import routes.tasks / routes.issues**（防环形依赖）。
 
 P1 模块归位：issue / events / agent_tasks 属 runtime 域数据，实现自 src/api/ 迁入
-src/domains/runtime/；旧路径 src/api/issues_center.py 保留 sys.modules 别名
+src/domains/runtime/；旧路径 src/domains/runtime/issues_center.py 保留 sys.modules 别名
 （import / monkeypatch / 属性赋值作用在同一模块对象上）。
 """
 
@@ -2507,7 +2507,7 @@ def _batch_latest_pipeline_event_status(repo_issue_keys, cursor=None) -> dict:
     污染需求最新流水线态。每个 issue 只取 ``max(seq)`` 一条——即该需求当前流水线真实
     收尾态。
     """
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    from src.domains.runtime.pipeline_status import DEDUP_LEFTOVER_STATUSES
     from src.domains.runtime.event_store import _entity_type_where
     out: dict = {}
     if not repo_issue_keys:
@@ -2715,7 +2715,7 @@ def _review_checkpoint_invalidated(repo_key: str, issue_number: int) -> bool:
     """
     try:
         from src.api.session_store import get_issue_stage, get_issue_scene
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _issue_id = f"#{issue_number}"
         _st = get_issue_stage(repo_key, _issue_id) or {}
         _cur = (_st.get("stage") or "").strip()
@@ -2931,7 +2931,7 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     if not _num_s:
         return out
     try:
-        from src.api.pipeline_status import (DEDUP_LEFTOVER_STATUSES,
+        from src.domains.runtime.pipeline_status import (DEDUP_LEFTOVER_STATUSES,
                                             SYSTEM_TRACE_EVENT_TYPES)
         _leftover = tuple(DEDUP_LEFTOVER_STATUSES)
         _leftover_ph = ",".join("?" for _ in _leftover)
@@ -3162,7 +3162,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                     # Issue #1739：qa 失败保留失败原因与关联 PR，便于回流修复
                     # 走统一入口，以节点失败语义标注（与其余门禁点口径一致）
                     try:
-                        from src.api.qa_gate import gate_or_annotate
+                        from src.domains.runtime.qa_gate import gate_or_annotate
                         gate_or_annotate(repo_key, _num,
                                          node_failure={"status": _st,
                                                        "reason": "qa 节点失败"})
@@ -3176,7 +3176,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
         # pending_review，否则卡片停在原 stage（既进不了待审核列，也无人被通知）。
         # 我方能力保留：命中失败仍返回 qa_failed_blocked[*] 语义（调用方依赖该返回值）。
         try:
-            from src.api.qa_gate import gate_or_annotate
+            from src.domains.runtime.qa_gate import gate_or_annotate
             _qa_info = gate_or_annotate(repo_key, _num)
             if _qa_info.get("blocked"):
                 # 门禁只推进 stage、不改 status，「首次进入待审核」就是触达判据：
@@ -3328,7 +3328,7 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
         _qa_info: dict | None = None
         if _is_last_stage_node(repo_key, issue_number):
             try:
-                from src.api.qa_gate import gate_or_annotate
+                from src.domains.runtime.qa_gate import gate_or_annotate
                 _qa_info = gate_or_annotate(repo_key, issue_number)
                 if _qa_info.get("blocked"):
                     log.info(f"Issue #1739: qa failed → still route to pending_review "
@@ -3483,10 +3483,11 @@ def _get_issue_parent(repo_key: str, issue_number: int):
     return parent_num
 
 def _get_issue_title(repo_key: str, issue_number: int) -> str:
-    """从 events 表取该 issue 最新事件的标题（零 API 调用）。
-    
+    """取该 issue 的真实标题（零 API 调用）。
+
+    依次来自 events 表最新事件、issue_opened 事件 payload、本地 issue 表。
     跳过 title 为事件类型名（如 issue_opened/issue_updated）或 A2A 占位标题的行，
-    这些不是 Issue 真实标题。回退到 issue_opened 事件的 payload 中提取标题。
+    这些不是 Issue 真实标题。本地建档但没有 events 行的需求由 issue 表兜底。
     """
     _EVENT_TYPE_NAMES = {
         "issue_opened", "issue_updated", "issue_comment", "issue_labeled",
@@ -3522,6 +3523,16 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
                     _pt = _iss.get("title", "") or ""
                 if _pt and not _is_placeholder(_pt):
                     return _pt
+            # 本地需求表兜底：Grape 内创建的需求可能没有 events 行，
+            # issue.title 与需求详情页同源，「去对话」头部据此显示需求名称。
+            c.execute(
+                "SELECT title FROM issue WHERE repo_key=? AND issue_number=? "
+                "AND COALESCE(title,'')!='' ORDER BY id ASC LIMIT 1",
+                (repo_key, issue_number)
+            )
+            irow = c.fetchone()
+            if irow and not _is_placeholder(irow[0] or ""):
+                return (irow[0] or "").strip()
             return ""
         except Exception:
             return ""
@@ -7146,7 +7157,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     # 开关关闭：走智能推荐，不取 dev_scene；仓库零场景时下面直接报错。
                     _scene_for_precheck = ""
                 if not _scene_for_precheck:
-                    from src.api.pipeline_config import get_scenes
+                    from src.domains.mgmt.pipeline_config import get_scenes
                     if not get_scenes(repo_key=repo_key):
                         raise HTTPException(status_code=400, detail={
                             "code": 400,
@@ -7203,7 +7214,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     body.title.strip(), repo_key, _scene_for_precheck)
                 # Issue #6583：显式场景不满足节点链不得只回 400，落显式审计（含阶段与原因）。
                 try:
-                    from src.api.event_store import append_skipped_event
+                    from src.domains.runtime.event_store import append_skipped_event
                     from src.domains.runtime.pipeline.dispatch_closure import (
                         must_emit_failed)
                     _dec = _task_route_check.get("decision") or {}
@@ -7654,7 +7665,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                     f"keep scene {_scene_to_write or '-'} for recommender")
                         # Issue #6583：节点判定未命中不得静默返回，落显式审计（含原因与阶段）。
                         try:
-                            from src.api.event_store import append_skipped_event
+                            from src.domains.runtime.event_store import append_skipped_event
                             _dec = _sel.get("decision") or {}
                             append_skipped_event(
                                 repo_key, "issue_created", "task_type_no_matching_scene",
@@ -8674,7 +8685,7 @@ def _agent_status_candidates(issue_events: list, agent_type: str) -> list:
     """
     if not agent_type:
         return []
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    from src.domains.runtime.pipeline_status import DEDUP_LEFTOVER_STATUSES
     _skip = set(DEDUP_LEFTOVER_STATUSES) | {"skipped_takeover"}
     return [e for e in issue_events if e[2] == agent_type and str(e[3] or "") not in _skip]
 
@@ -8697,7 +8708,7 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
         {(repo_key, issue_id): [{agent, label, status, status_num, latest_seq, latest_title}, ...]}
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
-    from src.api.pipeline_status import (
+    from src.domains.runtime.pipeline_status import (
         DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
 
     out: dict = {}

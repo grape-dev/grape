@@ -254,7 +254,7 @@ def test_endpoint_dispatches_registered_repo_when_catalog_degraded(monkeypatch):
     行为不符；显式跳过后本用例锁住语义：白名单不得把注册表背书的非 gitcode 仓拒掉。
     """
     _seed_managed(REGISTERED_KEY)
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     import src.api.session_store as session_store
     import src.kernel.repo_key as repo_key_mod
     from src.domains.runtime import a2a_repo_scope
@@ -286,7 +286,7 @@ def test_endpoint_dispatches_registered_account_owner(monkeypatch):
     """
     _seed_managed(UNMANAGED_KEY, bot_username="grape_dev_bot")
     import src.api.session_store as session_store
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     from src.domains.runtime import a2a_repo_scope
     from src.domains.runtime.routes import webhook
 
@@ -309,7 +309,7 @@ def test_endpoint_dispatches_registered_account_owner(monkeypatch):
 def test_endpoint_dispatches_backfilled_account_owner(monkeypatch):
     """Issue #5466：未注册但可达性 ok + 补录完成 → 同样按注册证据放行。"""
     import src.api.session_store as session_store
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     from src.domains.runtime import a2a_repo_scope
     from src.domains.runtime.routes import webhook
 
@@ -442,7 +442,7 @@ def test_registered_repo_still_dispatches(monkeypatch):
     _seed_managed(REGISTERED_KEY)
     from src.domains.runtime.routes import webhook
     import src.api.session_store as session_store
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
 
     monkeypatch.setattr(webhook, "_authorize_a2a",
                         lambda request, repo_key: {"user_id": 1, "username": "u"})

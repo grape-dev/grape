@@ -215,12 +215,20 @@ def _event_row():
     return row
 
 
+def _event_failure_info():
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT failure_info FROM events WHERE seq=?", (WSEQ,))
+        row = c.fetchone()
+    return json.loads(row[0] or "{}") if row else {}
+
+
 @pytest.fixture()
 def _worker_hooks(monkeypatch):
     """屏蔽 complete_task 的外呼/推进副作用，记录自动推进调用。"""
     import src.domains.runtime.engine.service as svc
     import src.api.event_archive as event_archive
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.backend_health as backend_health
@@ -388,6 +396,12 @@ class TestTransientDegradeDeliveryGate:
         errs = json.loads(row[3] or "[]")
         assert any(isinstance(e, dict) and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED"
                    for e in errs), errs
+        fi = _event_failure_info()
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == blocked["reason"], fi
         assert not _worker_hooks["advances"]
         assert not _worker_hooks["notes"]
 
@@ -438,12 +452,12 @@ def _direct_env(monkeypatch, tmp_path):
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.engine.executor as executor_mod
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     import src.api.session_store as session_store
     import src.domains.runtime.engine.instances as instances
     import src.kernel.prompt_builder as pb
     import src.domains.runtime.issues_center as issues_center
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.insight.public as insight_public
     import src.domains.runtime.engine.transient_retry as transient_retry
     import src.domains.runtime.engine.repogit as repogit
@@ -622,13 +636,22 @@ class TestDirectExecPath:
 
         def _transient_stream(*a, **k):
             yield ("tool_use", {"cmd": "grape git push origin feat/issue-4440"})
-            yield ("done", {"exit_code": 1, "text": "", "oc_session_id": "",
+            yield ("done", {"exit_code": 1, "text": "已修复上游请求超时问题",
+                            "oc_session_id": "",
                             "errors": ["connection reset by peer"], "stderr": ""})
         monkeypatch.setattr(executor_mod, "stream_devops_agent", _transient_stream)
         _run_direct()
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "failed" and kw.get("exit_code") == 1
         assert "Coding 未交付" in (_direct_env["events"][-1]["result"] or "")
+        fi = (_direct_env["events"][-1].get("kw") or {}).get("failure_info") or {}
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert "无关联 PR" in str(fi.get("message") or ""), fi
+        assert "超时" not in str(fi.get("message") or ""), fi
+        assert fi.get("next_step"), fi
         assert not _direct_env["advances"]
 
 
@@ -639,7 +662,8 @@ class TestSharedEntrySourceGuard:
         """两条收尾路径必须调用同一 verify_coding_delivery（禁止两套逻辑分叉）。"""
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.engine.direct_executor as de
-        svc_src = inspect.getsource(svc.complete_task)
+        svc_src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         de_src = inspect.getsource(de._execute_agent_inner)
         assert "verify_coding_delivery" in svc_src, "worker 收尾必须调用统一核实入口"
         assert "verify_coding_delivery" in de_src, "direct 收尾必须调用统一核实入口"
@@ -647,7 +671,8 @@ class TestSharedEntrySourceGuard:
     def test_worker_gate_before_auto_advance(self):
         """核实必须在成功判定/自动推进之前（exit_code 覆盖先于 completed 分支）。"""
         import src.domains.runtime.engine.service as svc
-        src = inspect.getsource(svc.complete_task)
+        src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         assert src.index("verify_coding_delivery") < src.index(
             "_schedule_auto_advance_after_complete"), "核实入口必须在自动推进之前"
 
@@ -738,3 +763,48 @@ class TestA2AEnteredZeroDelivery:
         assert _direct_env["statuses"][-1][1] == "completed"
         assert _direct_env["statuses"][-1][2].get("exit_code") == 0
         assert _direct_env["advances"]
+
+
+class TestDeliveryAttribution:
+    """Issue #7434：交付核实失败的归因必须落 completion_gate，不看 result_text 关键词。"""
+
+    def test_worker_attribution_ignores_timeout_text(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[])
+        _seed_worker_task(skill="coding-cli-1", issue_id=A2A_ISSUE,
+                          event_type="a2a_event")
+        from src.domains.runtime.engine.service import complete_task
+        complete_task(WTASK, "已修复上游请求超时问题，仍未创建 PR", exit_code=0)
+        fi = _event_failure_info()
+        errs = json.loads(_task_row()[3] or "[]")
+        entry = next(e for e in errs if isinstance(e, dict)
+                     and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED")
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == entry.get("message"), fi
+        assert "超时" not in str(fi.get("message") or ""), fi
+
+    def test_direct_attribution_ignores_timeout_text(self, _vcs, _direct_env,
+                                                     monkeypatch):
+        import src.domains.runtime.engine.executor as executor_mod
+        _vcs(REPO, prs=[])
+
+        def _fake_stream_timeout(*a, **k):
+            yield ("done", {"exit_code": 0,
+                            "text": "已修复上游请求超时问题，仍未创建 PR",
+                            "oc_session_id": "", "errors": [], "stderr": ""})
+
+        monkeypatch.setattr(executor_mod, "stream_devops_agent", _fake_stream_timeout)
+        _run_direct()
+        ev = _direct_env["events"][-1]
+        fi = (ev.get("kw") or {}).get("failure_info") or {}
+        errs = [e[1] for e in _direct_env["errors"] if e[0] == DTASK]
+        entry = next(e for e in errs
+                     if isinstance(e, dict) and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED")
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == entry.get("message"), fi
+        assert "超时" not in str(fi.get("message") or ""), fi

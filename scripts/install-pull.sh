@@ -274,7 +274,7 @@ else
   PIP_CMD="$VENV/bin/pip"
 fi
 
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 _deps_installed() { "$VENV/bin/python" -c 'import aiohttp' >/dev/null 2>&1; }
 if _deps_installed; then

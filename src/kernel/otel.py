@@ -67,32 +67,103 @@ def start_external_span(kind: str, target: str, attrs: dict | None = None):
     return span
 
 
+def current_trace_id(span=None) -> str:
+    """当前（或指定）span 的 32 hex trace id；未启用/无有效 span → ""。
+
+    与 ``snapshot_trace_context`` 的 trace 段同源：调用方用它给业务 ID
+    （如 worker job 的 ``_trace_id``）与 Trace 对齐，而不是另起随机值。
+    """
+    try:
+        if not otel_enabled():
+            return ""
+        from opentelemetry import trace
+        sc = (span.get_span_context() if span is not None
+              else trace.get_current_span().get_span_context())
+        if not sc or not sc.is_valid:
+            return ""
+        return format(sc.trace_id, "032x")
+    except Exception:
+        return ""
+
+
+def traceparent_header(span=None) -> str:
+    """W3C ``traceparent`` 头（``00-<trace_id>-<span_id>-<flags>``）；不可用 → ""。
+
+    与 ``snapshot_trace_context`` 的区别：这里返回**裸 header 值**，可直接写进
+    job payload（``_traceparent``）并由 ``feature_span(..., traceparent=...)``
+    恢复，不需要 ``"traceparent|"`` 前缀（task 行的存储格式）。
+    """
+    try:
+        if not otel_enabled():
+            return ""
+        from opentelemetry import trace
+        sc = (span.get_span_context() if span is not None
+              else trace.get_current_span().get_span_context())
+        if not sc or not sc.is_valid:
+            return ""
+        return "00-%s-%s-%s" % (
+            format(sc.trace_id, "032x"),
+            format(sc.span_id, "016x"),
+            format(sc.trace_flags, "02x"),
+        )
+    except Exception:
+        return ""
+
+
 @contextmanager
-def feature_span(name: str, attrs: dict | None = None):
+def feature_span(name: str, attrs: dict | None = None, *, traceparent: str = ""):
     """业务特性 span（A13：新增特性接入 Tempo 的最小切口）。
 
-    - name: span 名（如 ``org.provision`` / ``org.dispatch.create_child``）
-    - attrs: 业务属性（org_id/repo_key/action 等，不含凭据）
+    - name: span 名（如 ``worker_job.enqueue`` / ``org.dispatch.create_child``）
+    - attrs: 业务属性（provider_id/job_type/job_id 等，不含凭据）
+    - traceparent: 上游 W3C traceparent；给出且有效时本 span 挂到同一 trace 的该
+      span 之下（跨进程链路：mgmt → job payload → Worker → report）。
     - OTel 未启用时零开销空上下文；异常记录 error.type/error.message。
     """
     if not otel_enabled():
         yield None
         return
     from opentelemetry import trace
-    tracer = trace.get_tracer("grape.feature")
-    with tracer.start_as_current_span(name) as span:
-        for k, v in (attrs or {}).items():
+    token = None
+    if traceparent:
+        token = _attach_traceparent(traceparent)
+    try:
+        tracer = trace.get_tracer("grape.feature")
+        with tracer.start_as_current_span(name) as span:
+            for k, v in (attrs or {}).items():
+                try:
+                    span.set_attribute(str(k)[:60], str(v)[:200])
+                except Exception as _attr_err:  # noqa: BLE001 — 埋点失败不阻断业务
+                    logging.getLogger(__name__).debug(
+                        f"otel span attribute skipped: {_attr_err}")
             try:
-                span.set_attribute(str(k)[:60], str(v)[:200])
+                yield span
+            except Exception as e:
+                span.set_attribute("error.type", type(e).__name__)
+                span.set_attribute("error.message", str(e)[:200])
+                span.record_exception(e)
+                raise
+    finally:
+        if token is not None:
+            try:
+                from opentelemetry import context as _otel_ctx
+                _otel_ctx.detach(token)
             except Exception:
                 pass
-        try:
-            yield span
-        except Exception as e:
-            span.set_attribute("error.type", type(e).__name__)
-            span.set_attribute("error.message", str(e)[:200])
-            span.record_exception(e)
-            raise
+
+
+def _attach_traceparent(traceparent: str):
+    """把 W3C traceparent 恢复成上下文并 attach；无效/异常返回 None（fail-open）。"""
+    try:
+        from opentelemetry import context as _otel_ctx
+        from opentelemetry.trace import get_current_span
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+        ctx = TraceContextTextMapPropagator().extract({"traceparent": str(traceparent)})
+        if not get_current_span(ctx).get_span_context().is_valid:
+            return None
+        return _otel_ctx.attach(ctx)
+    except Exception:
+        return None
 
 
 def annotate_current_span(**attrs: object) -> None:

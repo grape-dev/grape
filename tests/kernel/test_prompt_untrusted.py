@@ -189,7 +189,7 @@ def test_chat_inputs_strip_control_and_boundary_markers():
 
 
 def test_devops_issue_summary_is_wrapped_as_untrusted_data(monkeypatch):
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     monkeypatch.setattr(
@@ -213,7 +213,7 @@ def test_devops_issue_summary_is_wrapped_as_untrusted_data(monkeypatch):
 
 
 def test_scene_recommender_wraps_title_and_body_as_untrusted(monkeypatch):
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
     from src.kernel.prompt_builder import build_scene_recommender_prompt
 
     monkeypatch.setattr(pipeline_config, "get_scenes", lambda repo_key="": [])

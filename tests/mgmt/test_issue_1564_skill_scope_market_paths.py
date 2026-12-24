@@ -27,7 +27,7 @@ import pytest  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
 
 
 def _mk_skill_row(scope="user", owner="", sname="", agent_type="issue"):

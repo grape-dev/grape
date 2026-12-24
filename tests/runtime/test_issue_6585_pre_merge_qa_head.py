@@ -71,7 +71,7 @@ def _seed_qa_fail(num, head_sha):
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 

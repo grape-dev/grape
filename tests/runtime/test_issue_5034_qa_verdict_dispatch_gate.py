@@ -10,7 +10,7 @@
 """
 import json
 
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 
@@ -291,7 +291,7 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         def _fake_dispatch(repo_key, seq, agent_name, evt, **kwargs):
             return {"status": "ok", "seq": seq}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
         monkeypatch.setattr("src.api.session_store.set_issue_stage", lambda *a, **k: None)
 
         seq = service._create_auto_advance_a2a(

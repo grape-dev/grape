@@ -343,7 +343,8 @@ def test_reconcile_falls_back_to_role_broadcast_for_unbound_scene():
 
 
 def test_scene_node_patch_uses_node_role_tag(monkeypatch):
-    from src.api import deps, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import deps
     from src.domains.mgmt.auth import audit
     from src.domains.mgmt.routes import scenes
     from src.domains.runtime.engine import plugin_state
@@ -379,7 +380,8 @@ def test_scene_node_patch_uses_node_role_tag(monkeypatch):
 
 def test_scene_node_patch_marks_resolve_failure_as_unknown(monkeypatch):
     """解析失败 → plugin_declared_not_loaded=None + 错误位，不与「全部已装载」同形。"""
-    from src.api import deps, pipeline_config
+    from src.domains.mgmt import pipeline_config
+    from src.api import deps
     from src.domains.mgmt.auth import audit
     from src.domains.mgmt.routes import scenes
     from src.domains.runtime.engine import plugin_state

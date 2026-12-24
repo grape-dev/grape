@@ -507,7 +507,7 @@ def test_notify_send_failure_counted_not_raised():
     import asyncio
     from src.domains.insight.observability import alerts as al2
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     _set_rule("task_stuck", notify_channels="feishu")
     with _fake_feishu(_FakeApi(ok=False), open_id="ou_x"):
@@ -533,7 +533,7 @@ def test_test_notification_reports_reason():
     """测试通道：未绑定 open_id / 未配 bot 要给出**可操作的原因**，不能只说失败。"""
     import asyncio
     from src.domains.insight.observability import alerts as al2
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.api.main as api_main
 
     # 1) 未绑定飞书身份
@@ -864,7 +864,7 @@ def test_notify_repeat_suppression_and_state_writeback():
     import asyncio
     from src.domains.insight.observability.alert_policy import AGGREGATOR
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     _bind_open_id(UID, "ou_test_open_id")
     fake_api = _FakeApi(ok=True)
@@ -899,7 +899,7 @@ def test_notify_aggregate_buffers_then_flushes_summary():
     import asyncio
     from src.domains.insight.observability.alert_policy import AGGREGATOR
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     from datetime import timedelta as _td
 
     _bind_open_id(UID, "ou_test_open_id")
@@ -957,7 +957,7 @@ def _fake_feishu(fake_api, open_id="ou_test_open_id", has_ctx=True):
       engine_wiring.feishu_api(app_id)  → 共享 FeishuAsync
     两个桩必须成对出现，否则会掉进"无 api → skipped/failed"分支。
     """
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.domains.runtime.im.engine_wiring as ew
 
     orig = (ic._resolve_user_chat_bot, ic._get_feishu_open_id_by_user_id, ew.feishu_api)

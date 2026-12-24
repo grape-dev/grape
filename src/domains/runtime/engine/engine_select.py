@@ -150,7 +150,7 @@ def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = ""
     查询异常降级 None（不阻断派发，与 get_scene_engine_binding 同口径）。
     """
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_scene_engine_selector: scene query failed: {e}")
@@ -172,7 +172,7 @@ def get_scene_engine_uids(scene_id: str, agent_type: str, repo_key: str = "",
     本函数只返回显式 uids（空列表 = 未配 uid 模式）。
     """
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         return get_scene_engine_binding(scene_id, agent_type,
                                         repo_key=repo_key, user_id=user_id).get("engine_uids") or []
     except Exception as e:
@@ -2013,7 +2013,7 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
             # Issue #5938：与 explain/pool 统一读 get_scene_engine_binding——
             # Issue #1208 D11 后场景绑定落 engine_runtime_uids 并清空 engine_runtime_ids，
             # 只读 ids 会把已绑定场景误判为未绑定/全部离线。
-            from src.api.pipeline_config import get_scene_engine_binding
+            from src.domains.mgmt.pipeline_config import get_scene_engine_binding
             _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
             engine_ids = (_binding or {}).get("engine_ids") or []
             engine_uids = (_binding or {}).get("engine_uids") or []
@@ -2168,7 +2168,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
         # 时不静默回退全局模板行（原仅告警留痕，无结构化来源）。
         if repo_key:
             try:
-                from src.api.pipeline_config import scene_exists_in_repo
+                from src.domains.mgmt.pipeline_config import scene_exists_in_repo
                 if not scene_exists_in_repo(scene_id, repo_key, user_id=user_id):
                     # Issue #3790：上抛结构化来源 + 窗口收敛告警（替代每次派发一行 WARNING）
                     if source_out is not None:
@@ -2179,7 +2179,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
         # Issue #653：严格模式开关（engine-selection.json strict_scene_engines，默认 True）
         _strict_653 = bool(load_engine_selection().get("strict_scene_engines", True))
         try:
-            from src.api.pipeline_config import get_scene_engine_binding
+            from src.domains.mgmt.pipeline_config import get_scene_engine_binding
             _binding_653 = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
             ids = (_binding_653 or {}).get("engine_ids") or []
             # Issue #1208（D11/D12）：uid 池路径——uids 非空优先，按 uid 解析候选；
@@ -2400,7 +2400,7 @@ def get_scene_engine_priorities(scene_id: str, agent_type: str, repo_key: str = 
     if not scene_id:
         return ""
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
         if not isinstance(binding, dict) or binding.get("status") != "bound":
             return ""
@@ -3179,7 +3179,7 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
         try:
             # Issue #5938：explain 与派发/pool 同源读 binding（uids 优先、ids 回落），
             # 消除 D11 升格后 explain bound 为空的分叉。
-            from src.api.pipeline_config import get_scene_engine_binding
+            from src.domains.mgmt.pipeline_config import get_scene_engine_binding
             _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
             out["binding_status"] = (_binding or {}).get("status") or ""
             engine_ids = (_binding or {}).get("engine_ids") or []
@@ -3250,7 +3250,7 @@ def scene_binding_is_bound(scene_id: str, agent_type: str, repo_key: str = "",
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
     except Exception:
         return False
@@ -3279,7 +3279,7 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     cfg = load_engine_selection()
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
     except Exception as e:
         out["stage"] = "query_failed"
@@ -3372,7 +3372,7 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
         return f"场景未绑定引擎（scene=空, agent={agent_type}），请先为任务绑定场景"
     if repo_key:
         try:
-            from src.api.pipeline_config import scene_exists_in_repo
+            from src.domains.mgmt.pipeline_config import scene_exists_in_repo
             if not scene_exists_in_repo(scene_id, repo_key, user_id=user_id):
                 return (f"场景 {scene_id} 仓内不存在（仓库 {repo_key}，可能绑定了模板场景名"
                         f"而非仓内副本，Issue #541），请重新应用场景后再派发（agent={agent_type}，"
@@ -3732,7 +3732,7 @@ def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     try:
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         _binding = get_scene_engine_binding(
             scene_id, agent_type, repo_key=repo_key, user_id=user_id) or {}
     except Exception as _e:

@@ -76,7 +76,7 @@ def test_declared_baseline_without_sha_is_sha_unresolved_6874():
 
 
 def test_dispatch_marks_conflict_and_uses_scene_baseline(monkeypatch):
-    from src.api import a2a_dispatch
+    from src.domains.runtime import a2a_dispatch
     import src.domains.runtime.engine.repogit as repogit
 
     monkeypatch.setattr(
@@ -162,7 +162,7 @@ def test_env_contract_clears_missing_flags_when_baseline_resolves(monkeypatch):
 
 
 def test_a2a_build_pr_card_without_triad_annotates_undeclared(monkeypatch):
-    from src.api import a2a_dispatch
+    from src.domains.runtime import a2a_dispatch
 
     monkeypatch.setattr(
         a2a_dispatch, "_scene_work_branch_for_dispatch",

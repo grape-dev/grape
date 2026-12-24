@@ -118,9 +118,9 @@ class TestT11Backfill:
         # 迁移适配：monkeypatch（可回滚），避免裸赋值把连接泄漏给后续用例
         monkeypatch.setattr(sm, "db", mig_conn)
         monkeypatch.setattr(sm, "db_lock", __import__("threading").RLock())
-        from src.api import pipeline_config as pc
+        from src.domains.mgmt import pipeline_config as pc
         from src.domains.runtime.engine.engine_select import _engines_by_ids, _engines_by_uids
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         pc.invalidate_scene_cache()
         before_ids = get_scene_engine_binding("sc-valid", "coding", repo_key="")["engine_ids"]
         before = sorted(m["runtime_id"] for m in _engines_by_ids(before_ids, "", {}))
@@ -170,7 +170,7 @@ class TestLegacyDualWriteSaveCompat:
         import src.domains.mgmt.user.db as udb
         monkeypatch.setattr(udb, "db", c)
         monkeypatch.setattr(udb, "db_lock", __import__("threading").RLock())
-        from src.api import pipeline_config as pc
+        from src.domains.mgmt import pipeline_config as pc
         monkeypatch.setattr(pc, "_SCENE_CACHE", {})
         yield c
 

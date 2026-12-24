@@ -41,7 +41,7 @@ def save_db(monkeypatch):
     import src.domains.mgmt.user.db as udb
     monkeypatch.setattr(udb, "db", c)
     monkeypatch.setattr(udb, "db_lock", threading.RLock())
-    from src.api import pipeline_config as pc
+    from src.domains.mgmt import pipeline_config as pc
     monkeypatch.setattr(pc, "_SCENE_CACHE", {})
     yield c
     c.close()

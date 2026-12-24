@@ -118,7 +118,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
@@ -135,7 +135,7 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
         try:
-            from src.api.event_store import update_event_complete
+            from src.domains.runtime.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import failure_info_from_exception
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
@@ -386,7 +386,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
     reason.setdefault("at", datetime.utcnow().isoformat())
     conclusion = ""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         conclusion = ((parse_agent_output_json(str(result_text or "")) or {})
                       .get("conclusion") or "")
     except Exception:
@@ -499,7 +499,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     )
     from src.domains.runtime.engine.executor import stream_devops_agent
     from src.kernel.prompt_builder import build_devops_agent_prompt
-    from src.api.event_store import (
+    from src.domains.runtime.event_store import (
         update_event_config, update_event_status, update_event_complete, evaluate_agent_output, _extract_tool_command,
         append_skipped_event,
     )
@@ -1393,7 +1393,7 @@ if (_delivery_ctx or _pr_num) else "",
                             _rec_scene = ""
                             # 优先解析 JSON
                             try:
-                                from src.api.event_store import parse_agent_output_json
+                                from src.domains.runtime.event_store import parse_agent_output_json
                                 _scene_out = parse_agent_output_json(final_text) or {}
                                 _rec_scene = _scene_out.get("scene_id", "") or ""
                             except Exception:
@@ -1413,7 +1413,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
                                 log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
                                 # 重派 VOD（用匹配场景的 vod 技能）
-                                from src.api.pipeline_config import get_first_node, get_pipeline_config
+                                from src.domains.mgmt.pipeline_config import get_first_node, get_pipeline_config
                                 _vod_node = get_first_node(_rec_scene, repo_key=repo_key)
                                 if not _vod_node:
                                     _pcfg = get_pipeline_config(_rec_scene, repo_key=repo_key)
@@ -1572,7 +1572,7 @@ if (_delivery_ctx or _pr_num) else "",
         # 正向非零退出先按完成证据判定，命中则与退出码平权收敛 completed。
         # 负数退出是信号终止，归 termination_redispatch 专链，不在此覆盖。
         if exit_code > 0:
-            from src.api.event_store import parse_agent_output_json as _parse_ce
+            from src.domains.runtime.event_store import parse_agent_output_json as _parse_ce
             from src.domains.runtime.engine.completion_evidence import (
                 evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
             from src.domains.runtime.engine.service import (
@@ -1630,6 +1630,8 @@ if (_delivery_ctx or _pr_num) else "",
     _dv_failed = False
     _dv_pending = False
     _dv = {}
+    # Issue #7434：交付核实条目先于归因构造，归因侧采信其 phase/error_type。
+    _dv_entry = None
     if (new_status == "completed" and agent_type == "coding"
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
@@ -1649,10 +1651,11 @@ if (_delivery_ctx or _pr_num) else "",
                            else _dv_msg)
             log.warning(f"Exec agent: seq={seq} coding delivery unverified "
                         f"(code={_dv['code']}), demoting to failed")
+            _dv_entry = delivery_unverified_error_entry(_dv, skill_name)
             try:
                 from src.domains.runtime.engine.transient_retry import _append_task_error
                 if task_id:
-                    _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
+                    _append_task_error(task_id, _dv_entry)
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
         elif _dv.get("pending_recheck"):
@@ -1759,13 +1762,16 @@ if (_delivery_ctx or _pr_num) else "",
         # 瞬时降级被交付核实拒绝：与 worker 同口径落 exit_code=1 + 「Coding 未交付」前缀
         # （否则沿用原 exit_code 且 result 无原因——#4440 复审 Spec 3）。
         from src.domains.runtime.engine.delivery_verify import (
-            is_delivery_unverified, not_delivered_message)
+            delivery_unverified_error_entry, is_delivery_unverified,
+            not_delivered_message)
         if is_delivery_unverified(_dv_transient):
+            _dv = _dv_transient
             _dv_failed = True
             exit_code = 1
-            _dv_msg = not_delivered_message(_dv_transient)
+            _dv_msg = not_delivered_message(_dv)
             result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
                            else _dv_msg)
+            _dv_entry = delivery_unverified_error_entry(_dv, skill_name)
             log.warning(f"Exec agent: seq={seq} transient degrade blocked by delivery "
                         f"verify (code={_dv_transient.get('code')}), exit_code=1")
     # Issue #403：耗尽/不可重试判死 → 分类失败摘要写 result_text（区分上游抖动
@@ -1860,8 +1866,13 @@ if (_delivery_ctx or _pr_num) else "",
             _fail_errors_json = json.dumps([_asb_reason], ensure_ascii=False)
             log.warning(f"Exec agent: account security errors merge failed seq={seq}: {_ase}")
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
+    # Issue #7434：交付核实条目作为一手归因证据随收尾进入归因，phase_label 由
+    # build_failure_info 按 phase 派生。
+    _fi_errors = list(_exec_done_errors or [])
+    if _dv_entry:
+        _fi_errors.append(_dv_entry)
     _failure_info_arg = failure_info_for_stream(
-        new_status, _exec_done_errors, result_text, exit_code,
+        new_status, _fi_errors, result_text, exit_code,
         fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
     # 完成证据覆盖：completed 终态落完成证据标记（failure_info + errors），
@@ -1887,14 +1898,11 @@ if (_delivery_ctx or _pr_num) else "",
     if _dv_failed and isinstance(_failure_info_arg, dict):
         # Issue #6917：direct 收尾同样把交付核验根因写进 failure_info 的结构化
         # error_code，二次归因抑制不再只靠「Coding 未交付」文案兜底。
-        from src.domains.runtime.engine.delivery_verify import (
-            DELIVERY_UNVERIFIED_ERROR_CODE)
-        _failure_info_arg.update(
-            error_type="DeliveryVerificationUnverified",
-            error_code=_dv.get("error_code") or DELIVERY_UNVERIFIED_ERROR_CODE,
-            retryable=bool(_dv.get("retryable", False)),
-            suggested_action=_dv.get("suggested_action") or "",
-            next_step=_dv.get("next_step") or "")
+        # Issue #7434：phase/phase_label/message/next_step 与 worker 收尾同源。
+        from src.domains.runtime.agents.failure_info import (
+            merge_delivery_unverified_failure_info)
+        _failure_info_arg = merge_delivery_unverified_failure_info(
+            _failure_info_arg, _dv)
     elif _dv_pending:
         # Issue #6917：超时待复核（status 仍 completed）落 PR_QUERY_TIMEOUT failure_info。
         from src.domains.runtime.engine.delivery_verify import (
@@ -1973,7 +1981,7 @@ if (_delivery_ctx or _pr_num) else "",
         if _asb_reason:
             _concl = ""
             try:
-                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                from src.domains.runtime.event_store import parse_agent_output_json as _parse_asb_out
                 _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
                           or "")
             except Exception:
@@ -2057,7 +2065,7 @@ if (_delivery_ctx or _pr_num) else "",
     #   同口径，恢复 a2a_dispatch / events(redispatch) / webhook 三入口的人工闸。）
     if new_status == "completed" and issue_id and agent_type:
         try:
-            from src.api.issues_center import finalize_issue_to_pending_review
+            from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
             if _fin not in ("noop:not_last_node", "noop:not_issue", "noop:terminal"):
                 log.info(f"Exec agent: last-node finalize result={_fin} issue={issue_id}")

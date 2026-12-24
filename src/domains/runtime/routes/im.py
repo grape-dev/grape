@@ -13,13 +13,14 @@
 A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
 router = APIRouter(prefix="/api/im", tags=["im"])
@@ -220,6 +221,7 @@ class NotifyTestBody(BaseModel):
 
 
 @router.post("/notify-test")
+@audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
     """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
 
@@ -236,6 +238,7 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 
 
 @router.put("/installations/{installation_id}")
+@audited
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -257,7 +260,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     if scope == "user" and owner and uid and owner != uid:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.settings.write")
     mgmt.installation_set_status_any(new_status, installation_id)
     log.info(f"IM engine: installation {installation_id} status -> {new_status} (by user={user.get('id')})")
     _audit_im(user, request, f"installation_{new_status}",
@@ -318,6 +321,7 @@ def im_dingtalk_card_setup(
 
 
 @router.post("/dingtalk/card-setup")
+@audited
 async def im_dingtalk_card_setup_save(
     body: DingtalkCardSetupBody,
     request: Request,

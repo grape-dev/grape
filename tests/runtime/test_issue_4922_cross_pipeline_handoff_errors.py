@@ -129,7 +129,7 @@ def test_cross_pipeline_skip_exposes_structured_error_body():
             patch("src.domains.runtime.routes.webhook._a2a_register_repo"), \
             patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo",
                   return_value=True), \
-            patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
+            patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=None):
         resp = _client().post("/api/a2a", json=body)
 
     data = resp.json()

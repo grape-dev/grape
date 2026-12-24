@@ -30,7 +30,7 @@ ISSUE = "6598"
 
 
 def _clean():
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache()
     with db_lock:
         c = db.cursor()
@@ -82,7 +82,7 @@ def _seed_task(task_id: str, status: str, repo_key: str = REPO_KEY):
 
 
 def _expired_session_token(session_key: str, repo_key: str = REPO_KEY) -> str:
-    from src.api.auth_token import _sha256, issue_session_token
+    from src.kernel.auth_sdk.auth_token import _sha256, issue_session_token
     token = issue_session_token(session_key=session_key, repo_key=repo_key,
                                 agent_type="coding")
     with db_lock:

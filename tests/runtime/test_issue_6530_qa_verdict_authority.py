@@ -67,7 +67,7 @@ def _seed_event(agent, status, result="", payload=None, event_type="a2a_event"):
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 
@@ -75,7 +75,7 @@ def test_explicit_pass_with_negative_words_is_pass():
     _seed()
     _seed_event("qa", "completed",
                 "verdict=PASS（文档/兼容矩阵收敛口径）：以下兼容项不支持，上一轮 2 项失败已修复")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is False, info
     assert info["conclusion"] == "pass", info
@@ -86,7 +86,7 @@ def test_prefixed_qa_verdict_pass_is_pass():
     _seed()
     _seed_event("qa", "completed",
                 "QA verdict=PASS：PR #26（head=82ac973）不通过项 0，兼容性不支持项已记录")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["conclusion"] == "pass" and info["blocked"] is False, info
     assert info["verdict_source"] == "explicit", info
@@ -95,7 +95,7 @@ def test_prefixed_qa_verdict_pass_is_pass():
 def test_explicit_fail_still_blocks():
     _seed()
     _seed_event("qa", "completed", "verdict=FAIL：2 项需修复")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is True and info["conclusion"] == "fail", info
 
@@ -104,14 +104,14 @@ def test_latest_round_wins():
     _seed()
     _seed_event("qa", "completed", "verdict=FAIL：首轮不通过")
     _seed_event("qa", "completed", "QA verdict=PASS：PR #26（head=82ac973）复审通过")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["conclusion"] == "pass" and info["blocked"] is False, info
 
 
 def _render_annotation(qa_info, open_prs=None):
     _clear_annotation_cache()
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _cli.return_value.list_issue_comments.return_value = []
         _cli.return_value.post_issue_comment.return_value = {"id": 1}
@@ -129,7 +129,7 @@ def test_annotation_follows_qa_event_pr_via_gate_check():
     _seed_event("system", "completed", "updated",
                 payload={"issue_number": str(_NUM), "pr_number": 34},
                 event_type="pull_request_updated")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is True and info["pr_number"] == 26, info
     _body = _render_annotation(info)
@@ -139,7 +139,7 @@ def test_annotation_follows_qa_event_pr_via_gate_check():
 def test_annotation_uses_unique_inflight_pr_when_event_has_no_pr():
     _seed()
     _seed_event("qa", "completed", "verdict=FAIL：需修复")
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["pr_number"] == 0, info
     _body = _render_annotation(
@@ -150,7 +150,7 @@ def test_annotation_uses_unique_inflight_pr_when_event_has_no_pr():
 
 def test_annotation_marks_unassociated_without_unique_pr():
     _seed()
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     _body = _render_annotation(info)
     assert "未关联" in _body, _body
@@ -159,7 +159,7 @@ def test_annotation_marks_unassociated_without_unique_pr():
 def test_override_clear_releases_gate_and_writes_audit_event():
     _seed()
     _seed_event("qa", "completed", "verdict=FAIL：2 项需修复")
-    from src.api.qa_gate import override_qa_conclusion, qa_gate_check
+    from src.domains.runtime.qa_gate import override_qa_conclusion, qa_gate_check
     out = override_qa_conclusion(_REPO, _NUM, "clear", reason="已人工复核，风险可接受",
                                  actor="qa", pr_number=26)
     assert out["ok"] is True and out["seq"] > 0, out
@@ -171,7 +171,7 @@ def test_override_clear_releases_gate_and_writes_audit_event():
 def test_override_reregister_fail_blocks_again():
     _seed()
     _seed_event("qa", "completed", "verdict=PASS：通过")
-    from src.api.qa_gate import override_qa_conclusion, qa_gate_check
+    from src.domains.runtime.qa_gate import override_qa_conclusion, qa_gate_check
     out = override_qa_conclusion(_REPO, _NUM, "fail", reason="复核实为不通过",
                                  actor="qa", pr_number=26)
     assert out["ok"] is True, out
@@ -211,7 +211,7 @@ def test_qa_conclusion_route_allows_qa_when_owner_advanced_to_coding():
         app.dependency_overrides.clear()
     assert r.status_code == 200, r.text
     assert r.json().get("ok") is True, r.text
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     info = qa_gate_check(_REPO, _NUM)
     assert info["blocked"] is False, info
 

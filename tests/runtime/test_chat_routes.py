@@ -124,6 +124,160 @@ class TestConversations:
         finally:
             app.dependency_overrides[get_current_user] = lambda: {"id": UID, "username": USERNAME}
 
+    def test_delete_soft_marks_audit_and_hides_from_list(self, _client):
+        from src.kernel.repo_key import to_repo_key
+        repo_key = to_repo_key("grape-dev/grape")
+        conv_id = "conv_soft_%s" % uuid.uuid4().hex
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO chat_conversations "
+                "(id, user_id, repo_key, conv_type, issue_number) "
+                "VALUES (?,?,?,'task',42)", (conv_id, UID, repo_key))
+            c.execute("INSERT INTO chat_messages (conversation_id, role, content) VALUES (?,?,?)",
+                      (conv_id, "user", "keep me"))
+            db.commit()
+
+        r = _client.delete(f"/api/chat/conversations/{conv_id}")
+        assert r.status_code == 200
+
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT deleted_at, deleted_by, conv_type FROM chat_conversations WHERE id=?",
+                (conv_id,)).fetchone()
+            msg_count = c.execute(
+                "SELECT COUNT(*) FROM chat_messages WHERE conversation_id=?", (conv_id,)).fetchone()[0]
+        # 软删留痕：操作人/时刻/会话仍在，消息保留可恢复
+        assert row[0]  # deleted_at set
+        assert str(row[1]) == str(UID)
+        assert row[2] == "deleted"  # 任务会话释放业务键槽位
+        assert msg_count == 1
+
+        listed = [cv["id"] for cv in _client.get("/api/chat/conversations").json()["conversations"]]
+        assert conv_id not in listed
+
+    def test_ensure_issue_does_not_resurrect_deleted_conv(self, _client):
+        from src.kernel.repo_key import to_repo_key
+        owner = "chat-ensure-%s" % uuid.uuid4().hex[:8]
+        repo_key = to_repo_key(f"{owner}/grape")
+        conv_id = "conv_del_%s" % uuid.uuid4().hex
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT OR REPLACE INTO managed_repos "
+                "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                (repo_key, owner, "grape", f"{owner}/grape"))
+            c.execute(
+                "INSERT OR REPLACE INTO user_repos "
+                "(user_id, repo_key, is_join, is_admin) VALUES (?,?,1,1)",
+                (UID, repo_key))
+            c.execute(
+                "INSERT INTO chat_conversations "
+                "(id, user_id, repo_key, conv_type, issue_number) "
+                "VALUES (?,?,?,'task',77)", (conv_id, UID, repo_key))
+            db.commit()
+        try:
+            assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 200
+
+            r = _client.post("/api/chat/conversations/ensure-issue",
+                             json={"repo_key": repo_key, "issue_number": 77})
+            assert r.status_code == 200
+            body = r.json()
+            assert body.get("deleted") is True
+            assert body.get("conversation_id") == ""
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (UID, repo_key))
+                c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
+                db.commit()
+
+    def test_delete_clears_im_pointer_and_hidden_from_by_im(self, _client):
+        from src.kernel.session_manager import get_conversation_by_im
+        conv_id = "conv_im_%s" % uuid.uuid4().hex
+        chat_id = "chat_%s" % uuid.uuid4().hex
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO chat_conversations (id, user_id, repo_key, im_channel_id, conv_type) "
+                "VALUES (?,?,?,?,'general')", (conv_id, UID, "gitcode:org/x", chat_id))
+            db.commit()
+        assert get_conversation_by_im(chat_id, UID) is not None
+
+        assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 200
+
+        # 软删后 IM 接入指针解绑，按旧指针查不到已删会话
+        assert get_conversation_by_im(chat_id, UID) is None
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT im_channel_id FROM chat_conversations WHERE id=?", (conv_id,)).fetchone()
+        assert row and row[0] == ""
+
+    def test_delete_clears_issue_conversation_ref(self, _client):
+        from src.kernel.repo_key import to_repo_key
+        repo_key = to_repo_key("grape-dev/grape")
+        conv_id = "conv_ref_%s" % uuid.uuid4().hex
+        issue_number = uuid.uuid4().int % 1000000
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO chat_conversations (id, user_id, repo_key, conv_type, issue_number) "
+                "VALUES (?,?,?,'task',?)", (conv_id, UID, repo_key, issue_number))
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, conversation_id) "
+                "VALUES (?,?,?,?,?,?)", (str(UID), USERNAME, repo_key, issue_number, "t", conv_id))
+            db.commit()
+
+        assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 200
+
+        # 任务管线按 issue.conversation_id 追加结果；引用未清理就会继续写入已删会话
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT conversation_id FROM issue WHERE repo_key=? AND issue_number=?",
+                (repo_key, issue_number)).fetchone()
+            c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?",
+                      (repo_key, issue_number))
+            db.commit()
+        assert row is not None and row[0] == ""
+
+    def test_delete_aborts_when_issue_ref_clear_fails(self, _client, monkeypatch):
+        from src.kernel.repo_key import to_repo_key
+        from src.domains.runtime import public as runtime_public
+        repo_key = to_repo_key("grape-dev/grape")
+        conv_id = "conv_clear_fail_%s" % uuid.uuid4().hex
+        issue_number = uuid.uuid4().int % 1000000
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO chat_conversations (id, user_id, repo_key, conv_type, issue_number) "
+                "VALUES (?,?,?,'task',?)", (conv_id, UID, repo_key, issue_number))
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, conversation_id) "
+                "VALUES (?,?,?,?,?,?)", (str(UID), USERNAME, repo_key, issue_number, "t", conv_id))
+            db.commit()
+
+        def _boom(_conv_id):
+            raise RuntimeError("issue store unavailable")
+
+        monkeypatch.setattr(runtime_public, "clear_issue_conversation_ref_any", _boom)
+        assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 500
+        monkeypatch.undo()
+
+        with db_lock:
+            c = db.cursor()
+            conv_row = c.execute(
+                "SELECT deleted_at FROM chat_conversations WHERE id=?", (conv_id,)).fetchone()
+            issue_row = c.execute(
+                "SELECT conversation_id FROM issue WHERE repo_key=? AND issue_number=?",
+                (repo_key, issue_number)).fetchone()
+            c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?",
+                      (repo_key, issue_number))
+            db.commit()
+        assert conv_row is not None and conv_row[0] is None
+        assert issue_row is not None and issue_row[0] == conv_id
+
     def test_list_messages(self, _client):
         cid = _new_conv(_client)
         with db_lock:
@@ -139,6 +293,27 @@ class TestSend:
     def test_conv_not_found_404(self, _client):
         r = _client.post("/api/chat/send", json={"message": "hi", "conversation_id": "nope"})
         assert r.status_code == 404
+
+    def test_deleted_conv_write_paths_404(self, _client):
+        """Issue #7374：已软删会话不接受任何读写，统一 404（不让已删会话被继续写入）。"""
+        cid = _new_conv(_client)
+        with db_lock:
+            db.cursor().execute("INSERT INTO chat_messages (conversation_id, role, content) VALUES (?,?,?)",
+                                (cid, "user", "hi"))
+            db.commit()
+        assert _client.delete(f"/api/chat/conversations/{cid}").status_code == 200
+
+        assert _client.get(f"/api/chat/messages/{cid}").status_code == 404
+        assert _client.post("/api/chat/send", json={"message": "hi", "conversation_id": cid}).status_code == 404
+        assert _client.post("/api/chat/send/stream", json={"message": "hi", "conversation_id": cid}).status_code == 404
+        assert _client.post("/api/chat/submit", json={"message": "hi", "conversation_id": cid}).status_code == 404
+        assert _client.post("/api/chat/send/async", json={"message": "hi", "conversation_id": cid}).status_code == 404
+
+        # 已删会话不再新增消息
+        with db_lock:
+            n = db.cursor().execute(
+                "SELECT COUNT(*) FROM chat_messages WHERE conversation_id=?", (cid,)).fetchone()[0]
+        assert n == 1
 
     def test_no_backend_reply(self, _client):
         with patch("src.domains.runtime.routes.chat._get_chat_config", return_value={"backend": ""}):
@@ -450,7 +625,7 @@ class TestHelpers:
             fake_api = MagicMock()
             fake_api.send_card_to_user = AsyncMock()
             with patch("src.domains.runtime.im.engine_wiring.feishu_api", return_value=fake_api), \
-                 patch("src.api.issues_center._get_feishu_open_id", return_value="ou_1"):
+                 patch("src.domains.runtime.issues_center._get_feishu_open_id", return_value="ou_1"):
                 asyncio.run(_push_reply_to_feishu({"id": "c1", "im_channel_id": "oc_x"},
                                                   {"id": 1, "username": "u"}, "hi"))
             fake_api.send_card_to_user.assert_awaited_once()

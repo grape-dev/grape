@@ -1,7 +1,7 @@
 """进程装配能力自检与异常归因（Issue #4887）。
 
 背景：A2A 派发/事件路由在**没有装配层**（``src/api/contracts_wiring.py`` 未加载）
-或运行进程缺少模块（如 ``src.api.pipeline_status``）时，只在请求期抛
+或运行进程缺少模块（如 ``src.domains.runtime.pipeline_status``）时，只在请求期抛
 ``PortNotBound`` / ``ModuleNotFoundError``，并被压成通用 ``Unexpected server error``，
 没有端口名/模块名/堆栈，无法归因。
 
@@ -23,7 +23,7 @@ import traceback
 # 运行进程必须能在**本进程** import 的关键模块（仓库里有文件 ≠ 运行进程能 import）。
 DEFAULT_RUNTIME_MODULES = (
     "src.api.contracts_wiring",
-    "src.api.pipeline_status",
+    "src.domains.runtime.pipeline_status",
 )
 
 # 装配层负责绑定的关键 kernel 端口；缺失即「本进程没有装配能力」。

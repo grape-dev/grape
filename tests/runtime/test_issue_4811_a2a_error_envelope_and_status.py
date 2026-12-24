@@ -38,7 +38,7 @@ ISSUE = "5"
 
 
 def _clean():
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache()
     with db_lock:
         c = db.cursor()
@@ -55,7 +55,7 @@ def _clean():
 
 def _bind_issue_scene(scene_id: str, nodes: list):
     """Issue #4811 复审：落库真实场景节点，让端点走真实 _scene_node_check 分支。"""
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -255,7 +255,7 @@ class TestStatusMultiDimension:
         assert data["events"][0]["agent"] == "coding"
 
     def test_issue_dimension_lists_all_events_without_agent(self, client):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         r = client.post("/api/a2a", json=_body(key="task-4811:issue"))
         seq = r.json()["seq"]
         qa_seq = append_event(

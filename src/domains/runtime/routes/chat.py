@@ -1,4 +1,5 @@
 """Chat Agent 路由：对话、消息、配置、反馈"""
+from src.kernel.audit.decorators import audited
 
 import json, asyncio, tempfile, os, threading, time
 
@@ -57,7 +58,7 @@ from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel
 
-from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.deps import check_repo_access, get_current_user_or_api_key, require_no_session_token
 
 
 from src.domains.mgmt import public as mgmt_public
@@ -65,8 +66,9 @@ from src.domains.runtime import public as _rt
 
 from src.kernel.session_manager import (
     create_conversation, get_user_conversations, get_conversation,
+    get_conversation_by_repo_issue_type,
     add_message, get_messages, touch_conversation, update_conversation,
-    delete_messages_by_conv, delete_conversation,
+    soft_delete_conversation, has_deleted_task_conversation,
     get_chat_config as _get_chat_config,
     set_chat_config as _set_chat_config,
     mark_task_processing_by_conversation,
@@ -314,33 +316,58 @@ class NewConversationBody(BaseModel):
     repo_key: str = ""
 
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
+@audited
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
+    if body.repo_key:
+        check_repo_access(user, body.repo_key)
     cid = create_conversation(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
-@router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Deletes a conversation and its messages.")
-def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_token)):
+def _require_live_conversation(conv_id: str, user: dict, not_found: str = "对话不存在") -> dict:
+    """归属与存活校验：越权与已删统一返回 404，不泄露会话是否存在。"""
     conv = get_conversation(conv_id)
-    if not conv or str(conv["user_id"]) != str(user["id"]):
+    if not conv or str(conv["user_id"]) != str(user["id"]) or conv.get("deleted_at"):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": not_found})
+    return conv
+
+
+@router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Soft-deletes a conversation (records operator/time); its messages and workspace are kept for recovery.")
+@audited
+def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_token)):
+    _require_live_conversation(conv_id, user, "对话未找到")
+    # 先断开任务管线按 issue.conversation_id 的回写引用；清引用失败即中止删除，
+    # 避免会话已软删而引用悬空、任务结果继续写入已删会话。
+    try:
+        _rt.clear_issue_conversation_ref_any(conv_id)
+    except Exception as e:
+        log.error(f"[Chat delete] clear issue.conversation_id failed: conv={conv_id} err={e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "删除失败，请重试"})
+    if not soft_delete_conversation(conv_id, user["id"]):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "对话未找到"})
-    delete_messages_by_conv(conv_id)
-    delete_conversation(conv_id)
     return {"message": "对话已删除"}
 
 class EnsureIssueConvBody(BaseModel):
     repo_key: str
     issue_number: int
 
-@router.post("/conversations/ensure-issue", operation_id="chat_conversations_ensure_issue", summary="Ensure issue conversation", description="Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). Rebuilds a deleted 'Issue #N' conversation with task context.")
+@router.post("/conversations/ensure-issue", operation_id="chat_conversations_ensure_issue", summary="Ensure issue conversation", description="Finds or creates an Issue-scoped conversation by repo_key + issue_number (used by task-center jump). A conversation the user deleted is not silently rebuilt: the response carries deleted=true so the client can prompt.")
+@audited
 def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(require_no_session_token)):
     """基于 repo_key + issue_number 查找或新建任务会话（Task Center 跳转用）。
 
-    会话被删除后，Task Center 双击跳转时调用此接口重建「Issue #N」会话，
-    并写入任务上下文消息 + 从 GitCode Issue 补拉 agent 评论。
+    仅在无存活任务会话时新建，并写入任务上下文消息 + 从 GitCode Issue 补拉
+    agent 评论。会话已被用户删除的，返回 ``deleted=true`` 且不重建——删除是用户
+    意图，任务中心跳转不应把它悄悄复活（Issue #7374）。
     """
-    from src.api.issues_center import _ensure_task_conversation, _get_issue_title
+    from src.domains.runtime.issues_center import _ensure_task_conversation, _get_issue_title
     from src.kernel.repo_key import to_repo_key
+    check_repo_access(user, body.repo_key)
     rk = to_repo_key(body.repo_key)
+    # Issue #7374：该 Issue 曾删除会话且当前无存活任务会话时，不静默重建同名会话；
+    # 返回 deleted 标记给前端提示用户（新建请走「新建对话」）。
+    if (get_conversation_by_repo_issue_type(user["id"], rk, body.issue_number, conv_type="task") is None
+            and has_deleted_task_conversation(user["id"], rk, body.issue_number)):
+        return {"conversation_id": "", "deleted": True}
     title = ""
     try:
         title = _get_issue_title(rk, body.issue_number)
@@ -372,9 +399,7 @@ def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(re
 
 @router.get("/messages/{conv_id}", operation_id="chat_messages", summary="List conversation messages", description="Lists messages of a conversation (limit/before pagination).")
 def list_messages(conv_id: str, before: int = Query(0, ge=0), user: dict = Depends(require_no_session_token)):
-    conv = get_conversation(conv_id)
-    if not conv or str(conv["user_id"]) != str(user["id"]):
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "对话未找到"})
+    conv = _require_live_conversation(conv_id, user, "对话未找到")
     if not before and conv.get("conv_type") == "task" and conv.get("issue_number"):
         try:
             from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
@@ -458,6 +483,7 @@ def _is_task_stopped(task_id: str) -> bool:
     return bool(st and st.get("status") == "cancelled")
 
 @router.post("/tasks/{task_id}/cancel", operation_id="chat_task_cancel", summary="Cancel a running chat task", description="Stops the current reply generation without deleting messages (reuses #136 termination). Owner-only, idempotent for terminal tasks.")
+@audited
 def cancel_chat_task(task_id: str, request: Request,
                       user: dict = Depends(require_no_session_token)):
     """停止本人会话当前一轮生成（Issue #7346，与 #442 撤回解耦）。
@@ -520,6 +546,7 @@ def cancel_chat_task(task_id: str, request: Request,
     return {"cancelled": True, "task_id": task_id, "terminated": terminated}
 
 @router.post("/messages/{msg_id}/recall", operation_id="chat_recall_message", summary="Recall a message", description="Soft-deletes own user message and terminates the agent execution it triggered (reuses #136 stop mechanism). The original text is kept for re-editing.")
+@audited
 async def recall_chat_message(msg_id: int, user: dict = Depends(require_no_session_token)):
     """撤回本人已发送消息（Issue #442）。
 
@@ -600,7 +627,7 @@ async def _push_reply_to_feishu(conv: dict | None, user: dict, text: str):
         im_channel_id = (conv or {}).get("im_channel_id", "")
         if not im_channel_id:
             return
-        from src.api.issues_center import _get_feishu_open_id
+        from src.domains.runtime.issues_center import _get_feishu_open_id
         _repo_key = (conv or {}).get("repo_key", "")
         open_id = _get_feishu_open_id(user.get("username", ""), _repo_key)
         if not open_id and im_channel_id.startswith("ou_"):
@@ -900,13 +927,12 @@ router.include_router(_chat_files_mod.router)
 from src.api.chat_session_env import chat_session_env_extra, chat_repo_env
 
 @router.post("/send", operation_id="chat_send", summary="Send message", description="Sends a chat message and returns the full assistant reply (text/structured).")
+@audited
 async def send_message(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations，agent 端实时从 external_identities 获取
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
@@ -924,7 +950,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         _dev_action = command_action(_dev_cmd)
         if _dev_action == "confirm_done":
             try:
-                from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
                 confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent",
                                    extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                 add_message(conv_id, "assistant", "✅ 任务已确认完成")
@@ -933,7 +959,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 _chat_log.warning(f"Chat command confirm_done failed: {_e}")
         elif _dev_action == "cancel_task":
             try:
-                from src.api.issues_center import cancel_issue_task
+                from src.domains.runtime.issues_center import cancel_issue_task
                 cancel_issue_task(_task_repo_key, _task_issue_num)
                 add_message(conv_id, "assistant", "任务已取消")
                 return {"conversation_id": conv_id, "reply": "任务已取消", "task_command": "cancel"}
@@ -941,7 +967,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 _chat_log.warning(f"Chat command cancel failed: {_e}")
         elif _dev_action == "resume_task":
             try:
-                from src.api.issues_center import resume_issue_task
+                from src.domains.runtime.issues_center import resume_issue_task
                 resume_issue_task(_task_repo_key, _task_issue_num)
                 add_message(conv_id, "assistant", "任务已恢复")
                 return {"conversation_id": conv_id, "reply": "任务已恢复", "task_command": "resume"}
@@ -1118,13 +1144,12 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     return _result
 
 @router.post("/send/stream", operation_id="chat_send_stream", summary="Send message (SSE stream)", description="Sends a chat message over SSE: data:{delta} ... then data:{done}.")
+@audited
 async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
@@ -1597,6 +1622,7 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     return {"task_id": tid, "reply": "", "conversation_id": conv_id, "queued": True}
 
 @router.post("/feedback", operation_id="chat_feedback", summary="Submit feedback", description="Submits feedback on a chat turn (seq + type + comment).")
+@audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(require_no_session_token)):
     from src.kernel.session_manager import db, db_lock
 
@@ -2007,6 +2033,7 @@ def _purge_chat_im_binding(user_id: int, gitcode_user: str, old_app_id: str,
         log.warning(f"Chat IM: unbind cleanup failed: {e}")
 
 @router.put("/config", operation_id="chat_config_update", summary="Update chat config", description="Updates chat config.")
+@audited
 async def update_chat_config(body: dict, request: Request,
                              user: dict = Depends(require_no_session_token), repo: str = ""):
     im = body.get("im", {})
@@ -2346,6 +2373,7 @@ def _persist_stopped_reply(conv_id: str, chat_task_id: str, text: str, plugins, 
 
 
 @router.post("/submit", operation_id="chat_submit", summary="Submit (task scenario)", description="Submits a chat query and immediately returns {task_id, conversation_id, status}; the agent runs in the background.")
+@audited
 async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """提交 chat 查询 → 立即返回 {task_id, conversation_id, status}。
 
@@ -2361,9 +2389,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
@@ -2856,6 +2882,7 @@ _CHAT_TASK_TTL = 30 * 60
 
 
 @router.post("/send/async", operation_id="chat_send_async", summary="Send message (async)", description="Async message send: DB/engine work runs in executors. Local engines return a fallback stream; remote engines return task_id.")
+@audited
 async def send_message_async(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """异步发送消息：所有同步 DB/引擎操作在 run_in_executor 中执行，不阻塞 event loop。
 
@@ -2877,9 +2904,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     conv_id = body.conversation_id
     # Issue #344: 不再缓存明文 token 到 chat_conversations
     if conv_id:
-        conv = get_conversation(conv_id)
-        if not conv or str(conv["user_id"]) != str(user["id"]):
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
+        conv = _require_live_conversation(conv_id, user)
     else:
         conv_id = create_conversation(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
@@ -3351,6 +3376,7 @@ def _user_im_installations(user_id) -> dict:
 @router.post("/im/wechat/login/start", operation_id="chat_wechat_login_start",
              summary="Start WeChat ilink QR login",
              description="Requests an ilink bot QR code and returns login_id + qrcode_img_content; poll status until confirmed.")
+@audited
 async def chat_wechat_login_start(user: dict = Depends(require_no_session_token)):
     """取微信 ilink 绑定二维码（进程内状态机 TTL 10 分钟）。"""
     from src.domains.runtime.im.adapters.wechat.login import default_login_manager

@@ -34,7 +34,7 @@ def _swallow(coro, *a, **k):
 
 def _session_headers(repo_key="gitcode:org/test", agent_type="qa"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i672-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))

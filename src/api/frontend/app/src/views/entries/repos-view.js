@@ -59,7 +59,7 @@ window.switchSidebarTab = function (tab) {
 
 window.selectRepo = function (fullName, owner, name, repoKey) {
   // Issue #5483：大厅选仓时先带上仓库归属（托管清单已知时），并等 initSidebarRepos
-  // 回填 orgId / 反向对齐顶栏组织后再 nav('dash')。此前立即 nav 会让
+  // 回填 orgId / 反向对齐顶栏组织后再 nav('chat')。此前立即 nav 会让
   // ensureCurrentRepo 在组织对齐前用旧组织默认仓覆盖本次选择（大厅选 B 又回 A）。
   const orgMap = (globalThis.window && globalThis.window._managedRepoOrgMap) || {}
   const orgId = orgMap[repoKey] || orgMap[fullName] || ''
@@ -83,19 +83,19 @@ window.selectRepo = function (fullName, owner, name, repoKey) {
   if (sidebar) sidebar.style.display = 'flex'
   if (tb) tb.style.display = 'flex'
   if (title) title.textContent = globalThis.I18N.t('app.nav.dashboard')
-  const showDash = () => globalThis.app.nav('dash')
+  const showChat = () => globalThis.app.nav('chat')
   const ready = (globalThis.app && typeof globalThis.app.initSidebarRepos === 'function')
     ? globalThis.app.initSidebarRepos()
     : null
   if (ready && typeof ready.then === 'function') {
-    ready.then(showDash).catch(function (e) {
+    ready.then(showChat).catch(function (e) {
       // 对齐失败不阻塞进入工作台，但要留痕，避免组织回填/对齐异常被静默吞没。
       if (globalThis.console && typeof globalThis.console.warn === 'function') {
         globalThis.console.warn('[selectRepo] initSidebarRepos failed:', e)
       }
-      showDash()
+      showChat()
     })
-  } else showDash()
+  } else showChat()
 }
 
 window.platformIcon = function (provider, size) {

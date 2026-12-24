@@ -18,7 +18,7 @@ from typing import Any
 
 from src.api.event_bus import get_event_bus, GrapeEvent, EventDomain
 
-from src.api.pipeline_config import get_pipeline_config, get_node_by_tag, get_next_node, is_node_skipped
+from src.domains.mgmt.pipeline_config import get_pipeline_config, get_node_by_tag, get_next_node, is_node_skipped
 
 from src.kernel.config import log
 from src.kernel.db_registry import db_lock_held

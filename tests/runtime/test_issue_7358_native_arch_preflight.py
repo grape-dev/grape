@@ -15,7 +15,7 @@ import struct
 
 import pytest
 
-from src.api.pipeline_status import extract_result_summary
+from src.domains.runtime.pipeline_status import extract_result_summary
 from src.domains.runtime.engine import native_arch, prerender_skip
 from src.domains.runtime.engine import workspace_cache_env as wce
 from src.domains.runtime.engine.dependency_check import (

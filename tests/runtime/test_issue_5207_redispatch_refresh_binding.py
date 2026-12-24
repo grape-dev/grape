@@ -90,7 +90,7 @@ def test_resolve_scene_skill_binding_uses_scene_node(monkeypatch):
 
 def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
     """终态重建集成：enqueue 用刷新 skill，回执带 refreshed/effective_skill。"""
-    import src.api.event_store as est
+    import src.domains.runtime.event_store as est
     import src.domains.mgmt.user.db as udb
     import src.domains.runtime.engine.engine_select as esel
     import src.domains.runtime.engine.service as svc
@@ -139,6 +139,7 @@ def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
     monkeypatch.setattr(epl, "get_agent_workdir", lambda *a, **k: "/tmp/w")
     monkeypatch.setattr(est, "reset_event_terminal", MagicMock())
     monkeypatch.setattr(deps, "check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
 

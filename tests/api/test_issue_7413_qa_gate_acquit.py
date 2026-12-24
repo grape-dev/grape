@@ -51,7 +51,7 @@ def _seed_qa(result: str, structured: dict | None = None):
 def _run_pre_merge_gate():
     from src.api.git_repo_api import _pre_merge_qa_gate
     with patch("src.api.merge_gate.record_gate_log"), \
-            patch("src.api.qa_gate.annotate_qa_failures"):
+            patch("src.domains.runtime.qa_gate.annotate_qa_failures"):
         _pre_merge_qa_gate("org", "issue7413", 9, "gitcode", "tok", REPO,
                            pr_detail=_pr_detail(), detail_loaded=True)
 
@@ -362,7 +362,7 @@ def test_negated_absence_forms_do_not_block():
 
 
 def test_explicit_verdict_is_wording_independent():
-    from src.api.qa_gate import evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import evaluate_qa_conclusion
     _pass = evaluate_qa_conclusion("completed", "结论正文含失败/不兼容描述，verdict=PASS")
     assert _pass["verdict"] == "pass"
     assert _pass["source"] == "explicit"

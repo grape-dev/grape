@@ -75,7 +75,7 @@ def test_local_direct_redispatch_backfills_event_row_type(redispatch_mem_db, mon
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.pipeline import event_pipeline as epl
-    from src.api import event_store as est
+    from src.domains.runtime import event_store as est
     from src.api import deps as _deps
     from src.domains.mgmt.user import db as udb
     import src.api.session_store as sst
@@ -104,6 +104,7 @@ def test_local_direct_redispatch_backfills_event_row_type(redispatch_mem_db, mon
         "status": "failed", "payload": "{}", "source": "gitcode", "actor": "tester",
         "agent_type": "coding", "scene_id": ""})
     monkeypatch.setattr(_deps, "check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(_deps, "check_repo_write_access", lambda *a, **k: None)
     _meta = {}
     monkeypatch.setattr(udb, "get_meta_value", lambda k: _meta.get(k, ""))
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: _meta.__setitem__(k, v))

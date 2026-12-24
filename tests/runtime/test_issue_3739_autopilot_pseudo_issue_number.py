@@ -228,7 +228,7 @@ class TestPostResultToIssueRealNumberRegression:
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
         monkeypatch.setattr(
             "src.kernel.token_service.get_bot_identity_token", lambda rk: "tok-bot")
-        with patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+        with patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
             _post_result_to_issue(REPO, "3739", "✅ 已完成", "fake_token", "sre", RK,
                                   agent_result=False, task_id=tid)
         assert any(m == "GET" for m, _p in vcs_calls), "真实号照常 GET 评论列表（去重）"
@@ -245,7 +245,7 @@ class TestPostResultToIssueRealNumberRegression:
 class TestPostIssueCommentLedgeredGuard:
     def test_pseudo_number_short_circuits(self, vcs_forbidden, log_spy):
         from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
-        with patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+        with patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
             ok = _post_issue_comment_ledgered(REPO, PSEUDO, "hello", "fake_token", repo_key=RK)
         assert ok is False, "伪号必须返回 False（调用方据此走兜底）"
         assert ledger.called is False, "伪号不得记账"
@@ -254,7 +254,7 @@ class TestPostIssueCommentLedgeredGuard:
 
     def test_pr_subscription_pseudo_short_circuits(self, vcs_forbidden):
         from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
-        with patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+        with patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
             ok = _post_issue_comment_ledgered(REPO, PR_SUB_PSEUDO, "hello", "fake_token",
                                               repo_key=RK)
         assert ok is False
@@ -262,7 +262,7 @@ class TestPostIssueCommentLedgeredGuard:
 
     def test_real_number_still_posts(self, vcs_calls):
         from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
-        with patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+        with patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
             ok = _post_issue_comment_ledgered(REPO, "3739", "hi", "fake_token", repo_key=RK)
         assert ok is True
         assert len(vcs_calls) == 1 and vcs_calls[0][0] == "POST"

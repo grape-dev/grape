@@ -425,7 +425,7 @@ class TestHostRepoGithubBehavior:
             lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
         monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
                             lambda *a, **kw: None)
-        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+        monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
                             lambda *a, **kw: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com")
@@ -570,7 +570,7 @@ class TestHostRepoReuseBehavior:
             lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
         monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
                             lambda *a, **kw: None)
-        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+        monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
                             lambda *a, **kw: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com")
@@ -741,7 +741,7 @@ class TestRcBoundBotPrecheck:
             lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
         monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
                             lambda *a, **kw: None)
-        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+        monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
                             lambda *a, **kw: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com")

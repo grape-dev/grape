@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import time
+from urllib.parse import urlparse
 import threading
 import shlex
 from typing import Any, Iterator
@@ -224,6 +226,7 @@ class CubeSandboxInstance(CloudSandboxBase):
             api_key=self._config.get("api_key") or None,
             sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
             proxy_node_ip=self._config.get("proxy_node_ip") or None,
+            proxy_port=int(self._config.get("proxy_port") or 80),
             template_id=_tpl,
             timeout=int(self._config.get("timeout") or (_ttl + 60)),
             request_timeout=self._config.get("request_timeout", 30),
@@ -275,6 +278,7 @@ class CubeSandboxInstance(CloudSandboxBase):
                 api_key=self._config.get("api_key") or None,
                 sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
                 proxy_node_ip=self._config.get("proxy_node_ip") or None,
+                proxy_port=int(self._config.get("proxy_port") or 80),
                 request_timeout=self._config.get("request_timeout", 30),
             )
             self._sandbox = Sandbox.connect(sandbox_id, config=cfg)
@@ -805,6 +809,7 @@ class CubeSandboxProvider(CloudProviderBase):
                 api_key=self._config.get("api_key") or None,
                 sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
                 proxy_node_ip=self._config.get("proxy_node_ip") or None,
+                proxy_port=int(self._config.get("proxy_port") or 80),
                 request_timeout=3,
             )
             result = Sandbox.health(config=cfg)
@@ -864,6 +869,7 @@ class CubeSandboxProvider(CloudProviderBase):
                 api_key=self._config.get("api_key") or None,
                 sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
                 proxy_node_ip=self._config.get("proxy_node_ip") or None,
+                proxy_port=int(self._config.get("proxy_port") or 80),
                 request_timeout=10,
             )
             sb = Sandbox.connect(sandbox_id, config=cfg)
@@ -938,10 +944,12 @@ class CubeSandboxAdapter(E2BAdapterBase):
 
     _PROVIDER_FIELDS = {
         "platform", "name", "api_url", "api_key", "max_sandboxes", "provider_id",
-        "ssl_cert_content", "sandbox_domain", "proxy_node_ip",
+        "ssl_cert_content", "sandbox_domain", "proxy_node_ip", "proxy_port",
         "timeout", "request_timeout",
         "grape_server_url", "grape_cli_token",
         "egress_allow_out",
+        # 同 devbox：provider 级沙箱回连地址，历史白名单漏配会被静默丢弃。
+        "sandbox_server_url",
     }
 
     def build_provider(self, *, audit, credential, seccomp, alert_engine, config):
@@ -1048,7 +1056,51 @@ class CubeSandboxAdapter(E2BAdapterBase):
         for key in (raw or {}):
             if key not in known:
                 _log.warning(f"[cubesandbox] unknown extra_config field '{key}' discarded")
+        self._validate_proxy_fields(result)
         return result
+
+    @staticmethod
+    def _validate_proxy_fields(result: dict) -> None:
+        """Validate CubeProxy address/domain/port before persisting extra_config.
+
+        proxy_node_ip is a legacy key name; its value may be an IP or a hostname,
+        but never a URL. Rejecting schemes/paths here avoids a form value like
+        ``https://proxy.example`` being used as an httpx host later.
+        """
+        proxy = str(result.get("proxy_node_ip") or "").strip()
+        if proxy:
+            if "://" in proxy or any(ch in proxy for ch in ("/", "?", "#")):
+                raise ValueError("CubeProxy 地址只填 IP 或域名，不要带协议或路径")
+            if any(ch.isspace() for ch in proxy):
+                raise ValueError("CubeProxy 地址不能包含空格")
+            try:
+                ipaddress.ip_address(proxy)
+            except ValueError:
+                if not CubeSandboxAdapter._is_valid_hostname(proxy):
+                    raise ValueError("CubeProxy 地址不是合法 IP 或域名")
+            result["proxy_node_ip"] = proxy
+        domain = str(result.get("sandbox_domain") or "").strip().rstrip(".")
+        if domain:
+            if "://" in domain or any(ch in domain for ch in ("/", "?", "#")):
+                raise ValueError("沙箱域名不要带协议或路径")
+            if not CubeSandboxAdapter._is_valid_hostname(domain):
+                raise ValueError("沙箱域名不是合法域名")
+            result["sandbox_domain"] = domain
+        if result.get("proxy_port") not in (None, ""):
+            port = int(result["proxy_port"])
+            if port < 1 or port > 65535:
+                raise ValueError("CubeProxy 端口必须在 1~65535")
+            result["proxy_port"] = port
+
+    @staticmethod
+    def _is_valid_hostname(value: str) -> bool:
+        import re
+        if not value or len(value) > 253:
+            return False
+        labels = value.split(".")
+        if any(not label or len(label) > 63 for label in labels):
+            return False
+        return all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in labels)
 
     def health_check(self, config: dict) -> tuple:
         _cfg = config or {}
@@ -1075,6 +1127,8 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 api_url=config.get("api_url", ""),
                 api_key=config.get("api_key") or None,
                 sandbox_domain=config.get("sandbox_domain", "cube.app"),
+                proxy_node_ip=config.get("proxy_node_ip") or None,
+                proxy_port=int(config.get("proxy_port") or 80),
                 request_timeout=int(config.get("request_timeout", 10)),
             )
             infos = Template.list(config=cfg)
@@ -1100,6 +1154,8 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 api_url=config.get("api_url", ""),
                 api_key=config.get("api_key") or None,
                 sandbox_domain=config.get("sandbox_domain", "cube.app"),
+                proxy_node_ip=config.get("proxy_node_ip") or None,
+                proxy_port=int(config.get("proxy_port") or 80),
                 # [B2 数值五源] 默认 20s：对齐同文件元数据清点类调用的超时量级
                 # （既有 :240/:293 取 30、:1080/:1143 取 10，清点介于两者）。
                 # <undecided: 需平台 Sandbox.list P95 耗时分布测量后回填最终值>。
@@ -1118,10 +1174,20 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 _sid = it.get("sandboxID") or it.get("sandbox_id") or ""
                 if not _sid:
                     continue
+                _md = dict(it.get("metadata") or {})
                 out.append({
                     "sandbox_id": str(_sid),
                     "state": str(it.get("state") or "").lower(),
-                    "metadata": dict(it.get("metadata") or {}),
+                    "metadata": _md,
+                    # [P1 2026-12-19] Cube v1 list 明示含 sandboxID/templateID/state；别名/引擎
+                    # 平台未给就留空，由服务端“有值才写、不伪造”兜底。
+                    "template_id": str(it.get("templateID") or it.get("template_id")
+                                       or _md.get("grape_template_id") or _md.get("template_id") or ""),
+                    "template_name": str(it.get("templateName") or it.get("template_name")
+                                         or it.get("templateAlias") or it.get("alias")
+                                         or _md.get("grape_template_name") or ""),
+                    "engine_type": str(it.get("engineType") or it.get("engine_type")
+                                       or _md.get("grape_engine_type") or ""),
                 })
             return out
         except ImportError:
@@ -1156,8 +1222,7 @@ class CubeSandboxAdapter(E2BAdapterBase):
     def kill_sandbox(self, config: dict, sandbox_id: str) -> bool:
         try:
             _prov = CubeSandboxProvider(config=config)
-            _prov.kill_sandbox(sandbox_id)
-            return True
+            return bool(_prov.kill_sandbox(sandbox_id))
         except Exception as e:
             log.warning(f"[cubesandbox] kill {sandbox_id} failed: {e}")
             return False
@@ -1169,6 +1234,17 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 FormField(name="ssl_cert_content", type="textarea",
                           label="SSL 证书 (PEM)", help="粘贴 CA 证书内容",
                           placeholder="-----BEGIN CERTIFICATE-----"),
+            ]),
+            FormGroup(title="CubeProxy", fields=[
+                FormField(name="sandbox_domain", type="text",
+                          label="沙箱域名", default="cube.app",
+                          help="沙箱访问域名，例如 cube.app 或 a.example；有通配 DNS 时必填"),
+                FormField(name="proxy_node_ip", type="text",
+                          label="CubeProxy 地址（IP / 域名）", default="",
+                          help="无通配 DNS 时填 CubeProxy IP 或可解析的域名；有通配 DNS 时留空"),
+                FormField(name="proxy_port", type="number", default=80,
+                          label="CubeProxy 端口",
+                          help="HTTP 数据面默认 80；当前 SDK 数据面只发 http，HTTPS 需 CubeProxy/网关终止 TLS，不能只把端口改成 443"),
             ]),
         ])
 

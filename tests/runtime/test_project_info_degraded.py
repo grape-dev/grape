@@ -88,6 +88,43 @@ class TestUnindexedDetection:
         assert _codegraph_unindexed(["Run CodeGraph Index first"]) is True
 
 
+class TestStructuredDegradedContract:
+    """Issue #7425：降级态 machine-readable 原因 + 可执行替代取数 + 版本字段解耦。"""
+
+    def test_codegraph_unavailable_reason_and_fallback(self, _tmp_workspace, monkeypatch):
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded_reason"]["code"] == "codegraph_unavailable"
+        assert meta["degraded_reason"]["stage"]
+        assert meta["degraded_reason"]["detail"]
+        assert meta["fallback"], "降级态 fallback 至少一条"
+        assert all(item.get("command") for item in meta["fallback"])
+        assert "[Errno" not in meta.get("engine_version", "")
+        assert "Traceback" not in meta.get("engine_version", "")
+        assert meta["sections_available"]["caps.features"] is False
+
+    def test_unindexed_reason(self, _tmp_workspace, monkeypatch):
+        placeholder = "No files indexed. Run codegraph index first"
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: placeholder, lambda work: placeholder)
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded_reason"]["code"] == "codegraph_index_missing"
+        assert meta["fallback"]
+
+    def test_normal_clears_reason_and_fallback(self, _tmp_workspace, monkeypatch):
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
+        from src.domains.runtime.project_info.builder import build_project_info
+        build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded"] is False
+        assert meta["degraded_reason"] == {}
+        assert meta["fallback"] == []
+        assert meta["sections_available"]["caps.tech_stack"] is True
+
+
 class TestExistingDegradedBranchesUnchanged:
     def test_codegraph_unavailable_branch(self, _tmp_workspace, monkeypatch):
         monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
@@ -116,228 +153,88 @@ class TestExistingDegradedBranchesUnchanged:
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         assert "lock lost" in meta.get("note", "")
 
+class TestReadSideNormalization:
+    """Issue #7425：旧基线（无新字段）在读取侧补齐降级语义与章节可用性。"""
 
-class TestDegradedReasonsMeta:
-    """Issue #3439：各失败分支归一化 reason 写入 meta.degraded_reasons/degraded_reason_text。
+    def test_legacy_degraded_meta_normalized_from_files(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {
+            "project-graph.md": "# G\n\n## Architecture Overview\nreal content\n",
+            "project-capabilities.md": "# C\n\n## Tech Stack\nN/A\n",
+            ".metadata.json": "{}",
+        }
+        meta = {"degraded": True, "note": "codegraph unavailable, generated from README + GitCode API",
+                "engine_version": "[Errno 2] No such file or directory: 'codegraph'"}
+        files, meta = normalize_project_info_response(files, meta)
+        assert meta["degraded_reason"]["code"] == "codegraph_unavailable"
+        assert meta["degraded_reason"]["stage"] == "index"
+        assert meta["fallback"] and all(item.get("command") for item in meta["fallback"])
+        assert meta["engine_version"] == ""
+        assert meta["sections_available"]["graph.architecture"] is True
+        assert meta["sections_available"]["caps.tech_stack"] is False
+        assert json.loads(files[".metadata.json"])["engine_version"] == ""
 
-    degraded_reason 保持 Issue #2140 机器码语义；degraded_reasons 与它同表。
-    """
+    def test_legacy_normal_meta_clears_structured_fields(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {"project-graph.md": "# G\n\n## Architecture Overview\nreal\n", ".metadata.json": "{}"}
+        meta = {"degraded": False, "engine_version": "1.2.3",
+                "degraded_reason": {"code": "stale"}, "fallback": [{"source": "x", "command": "y"}]}
+        files, meta = normalize_project_info_response(files, meta)
+        assert meta["degraded_reason"] == {}
+        assert meta["fallback"] == []
+        assert meta["sections_available"]["graph.architecture"] is True
 
-    def _meta(self):
-        return json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
 
-    def test_codegraph_unavailable_reason(self, _tmp_workspace, monkeypatch):
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
-        from src.domains.runtime.project_info.builder import build_project_info
-        build_project_info("gitcode:org/test")
-        meta = self._meta()
-        reasons = meta.get("degraded_reasons") or []
-        assert reasons and reasons[0]["code"] == "codegraph_unavailable"
-        assert reasons[0].get("stage") and reasons[0].get("message")
-        # Issue #2140 机器码保留，人类可读说明落 degraded_reason_text
-        assert meta.get("degraded_reason") == "codegraph_unavailable"
-        assert "codegraph" in (meta.get("degraded_reason_text") or "")
-        # 兼容：degraded 布尔与 note 保留
-        assert meta.get("degraded") is True
-        assert "codegraph unavailable" in meta.get("note", "")
+class TestSectionAvailability:
+    """Issue #7425：占位/推断态文案从落盘文件读取时判为不可用，且键集固定。"""
 
-    def test_worktree_failed_reason(self, _tmp_workspace, monkeypatch):
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: True)
-        monkeypatch.setattr(
-            "src.domains.runtime.project_info.builder._ensure_analysis_worktree",
-            lambda repo_key, token="", default_branch="": None,
-        )
-        from src.domains.runtime.project_info.builder import build_project_info
-        build_project_info("gitcode:org/test")
-        meta = self._meta()
-        reasons = meta.get("degraded_reasons") or []
-        assert reasons and reasons[0]["code"] == "worktree_prepare_failed"
-        assert reasons[0]["stage"] == "analysis_worktree"
-        assert meta.get("degraded_reason") == "worktree_prepare_failed"
-        assert meta.get("degraded_reason_text")
+    def test_placeholders_are_unavailable_from_files(self):
+        from src.domains.runtime.project_info.builder import normalize_project_info_response
+        files = {
+            "project-graph.md": (
+                "# G\n\n## Architecture Overview\ncodegraph 不可用，降级生成\n"
+                "## Module Dependency Graph\nreal content\n"
+            ),
+            "project-capabilities.md": (
+                "# C\n\n## Tech Stack\nN/A\n"
+                "## Supported Features\n未发现 SKILL.md / skills/ 文档\n"
+            ),
+            ".metadata.json": "{}",
+        }
+        _, meta = normalize_project_info_response(files, {"degraded": False})
+        assert meta["sections_available"]["graph.architecture"] is False
+        assert meta["sections_available"]["graph.modules"] is True
+        assert meta["sections_available"]["caps.tech_stack"] is False
+        assert meta["sections_available"]["caps.features"] is False
 
-    def test_lock_lost_reason(self, _tmp_workspace, monkeypatch):
+    def test_lock_lost_uses_full_keyset(self, _tmp_workspace, monkeypatch):
         _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
         from src.domains.runtime.project_info.builder import build_project_info
         build_project_info("gitcode:org/test", renew_fn=lambda: False)
-        meta = self._meta()
-        reasons = meta.get("degraded_reasons") or []
-        assert reasons and reasons[0]["code"] == "unknown"
-        assert reasons[0]["stage"] == "build_lock"
-        assert meta.get("degraded_reason") == "unknown"
-        assert "锁" in meta.get("degraded_reason_text", "")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        expected = {
+            "graph.architecture", "graph.modules", "graph.chains", "graph.background_jobs",
+            "graph.error_handling", "graph.auth_security", "graph.deployment", "graph.key_files",
+            "caps.tech_stack", "caps.features", "caps.api", "caps.integrations",
+            "caps.skills_agents", "caps.data_model", "caps.config",
+        }
+        assert set(meta["sections_available"]) == expected
 
-    def test_index_missing_reason(self, _tmp_workspace, monkeypatch):
-        placeholder = "No files indexed. Run codegraph index first"
-        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: placeholder, lambda work: placeholder)
-        from src.domains.runtime.project_info.builder import build_project_info
-        build_project_info("gitcode:org/test")
-        meta = self._meta()
-        reasons = meta.get("degraded_reasons") or []
-        assert reasons and reasons[0]["code"] == "codegraph_unavailable"
-        assert reasons[0]["stage"] == "codegraph_index"
-        assert meta.get("degraded_reason") == "codegraph_unavailable"
-        assert "索引" in meta.get("degraded_reason_text", "")
 
-    def test_branches_probe_failure_recorded_not_degraded(self, _tmp_workspace, monkeypatch):
-        """分支探测失败（None）→ 回落 main/master，披露 branches_analyzed_empty 但不置 degraded。"""
-        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_branches",
-                            lambda repo_key, owner, rname, token="": (None, ""))
-        from src.domains.runtime.project_info.builder import build_project_info
-        r = build_project_info("gitcode:org/test")
-        assert r["degraded"] is False
-        meta = self._meta()
-        codes = [x["code"] for x in (meta.get("degraded_reasons") or [])]
-        assert "branches_analyzed_empty" in codes
-        assert meta.get("degraded_reason") == ""
-        assert meta.get("degraded") is False
+class TestStaleEngineVersionCleared:
+    """Issue #7425：旧基线 engine_version 的异常文本必须每次重算并清空。"""
 
-    def test_success_clears_reasons(self, _tmp_workspace, monkeypatch):
-        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "file-tree")
-        from src.domains.runtime.project_info.builder import build_project_info
-        build_project_info("gitcode:org/test")
-        meta = self._meta()
-        assert meta.get("degraded_reasons") == []
-        assert meta.get("degraded_reason") == ""
-        assert meta.get("degraded_reason_text") == ""
-
-    def test_reason_entry_normalization(self):
-        """归一化 helper：已知枚举原样产出，未知 code 回落 unknown 并保留原始 code。"""
-        from src.domains.runtime.project_info.builder import _degraded_reason_entry
-        e = _degraded_reason_entry("worktree_prepare_failed", "analysis_worktree", "副本失败")
-        assert e == {"code": "worktree_prepare_failed", "stage": "analysis_worktree", "message": "副本失败"}
-        unknown = _degraded_reason_entry("whatever", "", "自定义说明")
-        assert unknown["code"] == "unknown"
-        assert "whatever" in unknown["message"]
-
-    def test_docs_only_clears_stale_reasons(self, _tmp_workspace, monkeypatch):
-        """docs 基线成功产出时清空旧降级原因（防 degraded=false 但 reasons 残留）。"""
+    def test_old_exception_text_is_cleared(self, _tmp_workspace, monkeypatch):
         pi = _pi_dir()
         os.makedirs(pi, exist_ok=True)
-        json.dump(
-            {"degraded": True, "degraded_reason": "codegraph_unavailable",
-             "degraded_reason_text": "旧原因",
-             "degraded_reasons": [{"code": "codegraph_unavailable", "stage": "codegraph",
-                                   "message": "旧原因"}]},
-            open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8"),
-        )
-        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "", lambda work: "")
+        with open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8") as f:
+            json.dump({"engine_version": "[Errno 2] No such file or directory: 'codegraph'"}, f)
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
         monkeypatch.setattr(
-            "src.domains.runtime.project_info.builder._scan_markdown",
-            lambda work, parse=True: {"docs": [{"path": "README.md", "title": "readme",
-                                               "headings": [], "links": []}],
-                                      "doc_count": 1, "code_count": 0},
-        )
-        from src.domains.runtime.project_info.builder import build_project_info
-        r = build_project_info("gitcode:org/test")
-        assert r["degraded"] is False
-        meta = self._meta()
-        assert meta.get("degraded") is False
-        assert meta.get("degraded_reason") == ""
-        assert meta.get("degraded_reason_text") == ""
-        assert meta.get("degraded_reasons") == []
-
-
-class TestDegradedRendering:
-    """Issue #3439：渲染区分「本节未生成：<原因>」与「N/A（无对应内容）」。"""
-
-    def test_degraded_empty_section_shows_reason(self, _tmp_workspace, monkeypatch):
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._git_tree_paths", lambda repo_key: [])
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._api_tree_paths",
-                            lambda repo_key, owner, rname, token="": [])
+            "src.domains.runtime.project_info.builder._probe_codegraph_version",
+            lambda: ("", "[Errno 2] No such file or directory: 'codegraph'"))
         from src.domains.runtime.project_info.builder import build_project_info
         build_project_info("gitcode:org/test")
-        graph = open(os.path.join(_pi_dir(), "project-graph.md"), encoding="utf-8").read()
-        caps = open(os.path.join(_pi_dir(), "project-capabilities.md"), encoding="utf-8").read()
-        # degraded 空节 → 本节未生成：<原因>（不再伪装 N/A）
-        assert "本节未生成：" in graph
-        assert "codegraph" in graph
-        assert "本节未生成：" in caps
-        # 不再出现裸 N/A 伪装降级空节
-        assert "\nN/A\n" not in graph
-        assert "\nN/A\n" not in caps
-
-    def test_degraded_keeps_real_candidates(self, _tmp_workspace, monkeypatch):
-        """degraded 但 Key Files/Architecture 有 git tree 候选 → 候选保留，空节标注原因。"""
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._git_tree_paths",
-                            lambda repo_key: ["src", "src/api", "README.md", "src/config.py"])
-        from src.domains.runtime.project_info.builder import build_project_info
-        build_project_info("gitcode:org/test")
-        graph = open(os.path.join(_pi_dir(), "project-graph.md"), encoding="utf-8").read()
-        assert "src/config.py" in graph          # 候选保留
-        assert "本节未生成：" in graph             # 空节（如 Core Call Chains）标注原因
-
-    def test_non_degraded_empty_section_shows_na(self, _tmp_workspace, monkeypatch):
-        """非降级单节真空 → N/A（无对应内容），与降级区分。"""
-        def _explore(work, q, max_files=10):
-            return "" if q == ARCH_QUERY else "real content"
-
-        _patch_codegraph(monkeypatch, _explore, lambda work: "file-tree")
-        monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_files_section",
-                            lambda work, directory, max_depth=3: "")
-        from src.domains.runtime.project_info.builder import build_project_info
-        r = build_project_info("gitcode:org/test")
-        assert r["degraded"] is False
-        graph = open(os.path.join(_pi_dir(), "project-graph.md"), encoding="utf-8").read()
-        assert "N/A（无对应内容）" in graph
-        assert "本节未生成：" not in graph
-
-    def test_cap_helper_distinguishes(self):
-        from src.domains.runtime.project_info.builder import _cap
-        assert _cap("", 100) == "N/A（无对应内容）"
-        assert _cap(None, 100) == "N/A（无对应内容）"
-        assert _cap("   ", 100) == "N/A（无对应内容）"
-        assert _cap("", 100, missing_reason="codegraph 不可用") == "本节未生成：codegraph 不可用"
-        assert _cap("abc", 100) == "abc"
-
-
-class TestReasonPassthrough:
-    """Issue #3439：load_project_info / repos project info 原样透传新增 meta 字段。"""
-
-    def test_load_project_info_keeps_reason_fields(self, _tmp_workspace):
-        from src.repo_key import workspace_repo_dir
-        pi = os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info")
-        os.makedirs(pi, exist_ok=True)
-        meta = {
-            "degraded": True,
-            "note": "codegraph unavailable, generated from README + GitCode API",
-            "engine_version": "[Errno 2] No such file or directory: 'codegraph'",
-            "degraded_reasons": [{"code": "codegraph_unavailable", "stage": "codegraph",
-                                  "message": "codegraph 不可用，降级生成"}],
-            "degraded_reason": "codegraph_unavailable",
-            "degraded_reason_text": "codegraph 不可用，降级生成",
-        }
-        json.dump(meta, open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8"))
-        open(os.path.join(pi, "project-graph.md"), "w", encoding="utf-8").write("g")
-        open(os.path.join(pi, "project-capabilities.md"), "w", encoding="utf-8").write("c")
-        from src.domains.runtime.public import load_project_info
-        files, loaded = load_project_info("gitcode:org/test")
-        assert loaded.get("degraded_reasons") == meta["degraded_reasons"]
-        assert loaded.get("degraded_reason") == meta["degraded_reason"]
-        assert loaded.get("degraded_reason_text") == meta["degraded_reason_text"]
-        assert loaded.get("degraded") is True
-        assert "degraded_reason" in files.get(".metadata.json", "")
-
-    def test_prompt_section_shows_reason_code_and_text(self, _tmp_workspace):
-        """prompt 降级提示消费机器码 + 人类可读说明，缺失时回退 degraded_reasons[].code。"""
-        from src.repo_key import workspace_repo_dir
-        pi = os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info")
-        os.makedirs(pi, exist_ok=True)
-        meta = {
-            "degraded": True,
-            "degraded_reason": "analysis_error",
-            "degraded_reason_text": "分析过程异常：boom",
-            "degraded_reasons": [{"code": "analysis_error", "stage": "analysis",
-                                  "message": "分析过程异常：boom"}],
-        }
-        json.dump(meta, open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8"))
-        open(os.path.join(pi, "project-graph.md"), "w", encoding="utf-8").write("g")
-        open(os.path.join(pi, "project-capabilities.md"), "w", encoding="utf-8").write("c")
-        from src.kernel import prompt_builder
-        sec = prompt_builder._build_project_info_section("gitcode:org/test", agent_type="issue")
-        assert "analysis_error" in sec
-        assert "分析过程异常：boom" in sec
-        assert "该基线为降级生成" in sec
+        meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
+        assert meta["engine_version"] == ""
+        assert "codegraph" in meta["degraded_reason"]["detail"]

@@ -4,7 +4,7 @@
 - H1 GET /repos/{owner}/{repo}/project-info：JWT 补 check_repo_access
 - H2 POST /settings/runtime-credentials/{cid}/revoke：补 owner 校验
 - H3 PUT /runtime/runtimes/{rid}/tags|max-concurrent|scene-tags|alias：补归属校验
-- H4 /runtime/admin/*：require_no_session_token → require_admin
+- H4 /runtime/admin/*：公开读/恢复入口收紧为 require_jwt_only（交互式 JWT）
 - H5 GET /task-logs/{task_id}/info|messages|stream：补任务归属校验
 
 模式仿 test_repo_access_coverage.py：alice(uid=1) 拥有 gitcode:alice/repo1，
@@ -32,10 +32,12 @@ def _fake_user():
 @pytest.fixture
 def client():
     from src.api.main import app
-    from src.api.deps import get_current_user_or_api_key
+    from src.api.deps import get_current_user_or_api_key, _resolve_user_or_platform_admin
     app.dependency_overrides[get_current_user_or_api_key] = _fake_user
+    app.dependency_overrides[_resolve_user_or_platform_admin] = _fake_user
     yield TestClient(app)
     app.dependency_overrides.pop(get_current_user_or_api_key, None)
+    app.dependency_overrides.pop(_resolve_user_or_platform_admin, None)
 
 
 @pytest.fixture(autouse=True)
@@ -120,11 +122,18 @@ class TestH2CredRevoke:
 def _mk_runtime(scope="user", owner_id="1", repo_key=""):
     with db_lock:
         c = db.cursor()
+        token_hash = hashlib.sha256(secrets.token_bytes(16)).hexdigest()
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_id, owner_name, status) "
+            "VALUES (?,?,?,?,?,?, 'active')",
+            (token_hash, "s9_cred_" + secrets.token_hex(4), "s9_device",
+             scope, owner_id, "s9_alice"))
+        credential_id = c.lastrowid
         c.execute(
             "INSERT INTO agent_runtimes (credential_id, name, scope, owner_id, repo_key, status, "
-            "healthy, installed, last_seen_at) VALUES (0, 's9_rt', ?, ?, ?, 'online', 1, 1, "
+            "healthy, installed, last_seen_at) VALUES (?, 's9_rt', ?, ?, ?, 'online', 1, 1, "
             "'2026-11-01T00:00:00+00:00')",
-            (scope, owner_id, repo_key))
+            (credential_id, scope, owner_id, repo_key))
         rid = c.lastrowid
         db.commit()
     return rid
@@ -161,7 +170,7 @@ class TestH3RuntimeConfig:
 class TestH4AdminEndpoints:
     def test_unauthenticated_not_200(self):
         from src.api.main import app
-        # 真实 require_admin：无 token → 401/403（绝不能 200）
+        # 现行 require_jwt_only：无 token → 401/403（绝不能 200）
         with TestClient(app) as cli:
             r = cli.get("/api/runtime/admin/machine-health")
             assert r.status_code in (401, 403), r.text
@@ -170,8 +179,8 @@ class TestH4AdminEndpoints:
 
     def test_admin_200(self):
         from src.api.main import app
-        from src.api.deps import require_admin
-        app.dependency_overrides[require_admin] = lambda: {"id": 1, "username": "admin"}
+        from src.api.deps import require_jwt_only
+        app.dependency_overrides[require_jwt_only] = lambda: {"id": 1, "username": "admin", "auth_type": "jwt"}
         try:
             with TestClient(app) as cli:
                 r = cli.get("/api/runtime/admin/machine-health")
@@ -179,7 +188,7 @@ class TestH4AdminEndpoints:
                 r2 = cli.get("/api/runtime/admin/event-bus")
                 assert r2.status_code == 200, r2.text
         finally:
-            app.dependency_overrides.pop(require_admin, None)
+            app.dependency_overrides.pop(require_jwt_only, None)
 
 
 # ---------- H5 task-logs ----------

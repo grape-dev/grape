@@ -18,6 +18,18 @@ db, db_lock = db_pair("mgmt")
 
 # 事件类型
 EVENT_TYPES = frozenset({
+    "authz_grant",
+    "authz_revoke",
+    "authz_bundle_created",
+    "authz_legacy_api_key_backfill",
+    "authz_subject_created",
+    "authz_subject_status_changed",
+    "authz_org_default_changed",
+    "authz_repo_default_changed",
+    "authz_bundle_updated",
+    "authz_bundle_deleted",
+    "authz_org_purged",
+    "org_member_role_changed",
     "issue_status_failed_backfill",  # C3 审计：sweeper 批量把 processing 卡回填为 failed（Issue #5087）
     "issue_user_id_backfill",     # C3 审计：归属回填批量改写 issue.user_id（Issue #6125）
     "register",                    # 注册成功
@@ -53,6 +65,14 @@ EVENT_TYPES = frozenset({
     "admin_password_changed",        # admin 修改自己的密码
     "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # admin 保存平台凭据配置
+    "admin_provider_visibility_read_failed",  # Provider 归属读失败但按 fail-open 放行（detail 含 provider_id/异常类型，不落凭据）
+    "admin_provider_bound_worker_read_failed",  # Provider→Worker 绑定读失败但按 fail-open 放行清理（detail 只记 provider_id/异常类型）
+    "background_task_failed",        # 统一后台任务包装捕获到未处理异常（detail 只记 task/job/provider 与脱敏异常摘要，不新建表）
+    "task_llm_blocked",              # 认领资格闸：任务因缺 LLM 凭据留队列（不消费，配置后自动恢复）
+    # DevBox 凭据延迟校验（worker-pull，文档 §10.22.0）：结论只来自 Worker 回报。
+    "sandbox_credential_validated",  # 校验通过：provider valid/enabled（detail 只记 id/状态/来源）
+    "sandbox_credential_validation_failed",  # 校验失败：provider invalid/disabled + relay 回收结果
+    "pull_worker_upgrade_rejected",  # pull worker 自升级下载被信任链拒绝（非 https/缺 sha256/不匹配；detail 只记 reason/url/sha，不落 token）
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
     "managed_repo_metadata_update",  # 托管仓库展示元数据回写（C3：列表页改名刷新 UPDATE managed_repos；detail 只记 repo_key/变更字段，不落凭据）
@@ -95,7 +115,11 @@ EVENT_TYPES = frozenset({
     "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
+    "devbox_credential_reissued",    # DevBox 旧 appkey invalid → 回收旧 Key 后重新换发（§10.22.0；detail 只记新旧 credential/key id，不落 Key 明文）
+    "devbox_credential_reissue_failed",  # DevBox 换发失败但旧凭据保留（revoke 成功/mint 失败；detail 只记 credential/provider/owner/reason）
+    "devbox_reissue_rate_limited",   # 自动换发触达冷却/每小时上限转人工（detail 只记 owner/scope/attempts）
     "runtime_credential_max_concurrent_set",  # 凭据并发上限修改留痕（MR !4348 C3）
+    "runtime_credential_renamed",  # 凭据改名留痕（P1-1 横向越权整改：改他人 worker 名可劫持/混淆设备归属；detail 只记 cid/old/new/operator，不落 token）
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
@@ -201,6 +225,7 @@ EVENT_TYPES = frozenset({
     "repos_vcs_health_reset",       # 运维清除仓库级 VCS 熔断台账（repos.py::reset_repo_vcs_health，detail 只含状态与计数，不含 token）
     "repos_favorite_add",           # 项目关注（Issue #4962：repos.py::add_repo_favorite，detail 含 repo_key/is_favorite，不含凭据；幂等重复关注也算一次写调用）
     "repos_favorite_remove",        # 取消项目关注（Issue #4962：repos.py::remove_repo_favorite，detail 含 repo_key/is_favorite）
+    "repos_local_demo_ensure",      # GET /repos/member 补齐本地演示仓缓存与托管行（detail 含 repo_key/user_repo/managed_repo）
     "admin_auth_channels_saved",    # admin 保存登录渠道（admin/routes.py）
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
@@ -270,6 +295,12 @@ def log_audit(
     - ip: 请求 IP
     - detail: 附加信息（JSON，不可包含密码/验证码等敏感信息）
     """
+    from src.api.audit_boot import audit_enabled
+    if audit_enabled():
+        from src.domains.mgmt.audit.bridge import legacy_log_audit
+
+        return legacy_log_audit(event_type, user_id, operator_id, ip, detail)
+
     if event_type not in EVENT_TYPES:
         log.warning(f"Unknown audit event type: {event_type}")
         return
@@ -566,6 +597,9 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 if matched_total <= offset or len(page) >= limit:
                     continue
                 rec = dict(zip(cols, row))
+                from src.kernel.audit.privacy import unprotect_row
+
+                rec = unprotect_row(rec)
                 rec["detail"] = mask_detail(detail)
                 page.append(rec)
 

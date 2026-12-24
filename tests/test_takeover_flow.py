@@ -45,11 +45,35 @@ def _cleanup():
             ("DELETE FROM issue WHERE repo_key=?", (REPO,)),
             ("DELETE FROM session_api_tokens WHERE session_key LIKE 'takeover:%'", ()),
             ("DELETE FROM task_messages WHERE task_id LIKE 't_flow_%'", ()),
+            ("DELETE FROM user_repos WHERE repo_key=? AND user_id=1", (REPO,)),
+            ("DELETE FROM managed_repos WHERE repo_key=?", (REPO,)),
         ):
             try:
                 c.execute(sql, args)
             except Exception:
                 pass
+        db.commit()
+
+
+def _host_repo():
+    """把 REPO 登记为 user 1 的托管仓（user_repos + managed_repos）。
+
+    API Key 没有 repo 作用域，读闸门按「Key 所有者托管了该仓」判定
+    （check_repo_access → managed_repos）；本模块聚焦接管流程，用最小归属
+    数据表达「已登录用户拥有该仓」，不改被测逻辑。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (REPO, "o", "r", "o/r"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos "
+            "(user_id, repo_key, owner, name, is_admin, is_join) VALUES (?,?,?,?,1,1)",
+            (1, REPO, "o", "r"),
+        )
         db.commit()
 
 
@@ -80,6 +104,7 @@ def _seed(issue_number: int = 1, task_id: str = "t_flow_1", seq: int = 9001):
 @pytest.fixture()
 def client():
     _cleanup()
+    _host_repo()
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
         "id": 1, "username": "tester", "auth_type": "api_key", "token": "x", "token_type": "api_key",
     }
@@ -164,7 +189,11 @@ def test_unowned_session_is_denied_even_when_user_id_zero(client):
 
 
 def test_start_without_running_task_404(client):
+    # fixture 已铺 _host_repo()，但本用例又 _cleanup() 了一次（会连 managed_repos /
+    # user_repos 的归属行一起删掉），于是先撞新归属闸 -> 403。重新铺回归属行，
+    # 保持「有仓权限但无 running 任务 => 404 no_running_task」的原始语义。
     _cleanup()
+    _host_repo()
     r = _start(client, issue=999)
     assert r.status_code == 404
     assert r.json()["code"] == "no_running_task"
@@ -645,7 +674,7 @@ def test_abort_redispatches_node_by_default(client, monkeypatch):
 
     def _fake_redispatch(seq, user=None, **kw):
         calls.update({"seq": seq, "user": (user or {}).get("username")})
-        from src.api.event_store import reset_event_terminal
+        from src.domains.runtime.event_store import reset_event_terminal
         reset_event_terminal(seq)
         return {"status": "redispatched", "task_id": "t_new_8", "event_seq": seq}
 

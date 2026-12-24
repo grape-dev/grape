@@ -9,12 +9,13 @@
 2. **不提供平台基础设施接口**：DB 连接池、慢查询、主机拓扑、全租户数据一律不给，
    归 admin 健康中心（L2）。L1 只看用户自己的资产。
 """
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel
 
-from src.api.deps import require_org_member
+from src.api.deps import require_org_admin, require_org_member
 
 # 认证依赖走 owner 域 public（原 import runtime.routes.runtime 内部函数）
 from src.domains.runtime import public as _rt_auth
@@ -179,6 +180,7 @@ def obs_alerts(
                  "is still recorded). Only events on the caller's visible repositories can be "
                  "silenced; anything else returns 404."),
 )
+@audited
 def obs_alert_silence(
     event_id: int,
     minutes: int = 60,
@@ -196,10 +198,11 @@ def obs_alert_silence(
     summary="Enable/disable an alert rule",
     description="Enable or disable a user-facing alert rule.",
 )
+@audited
 def obs_alert_rule_toggle(
     rule_id: int,
     enabled: bool = True,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     # 只允许操作 level='user' 的规则（平台级规则属 L2）
@@ -216,10 +219,11 @@ def obs_alert_rule_toggle(
     summary="Update an alert rule threshold",
     description="Update the threshold of a user-facing alert rule.",
 )
+@audited
 def obs_alert_rule_threshold(
     rule_id: int,
     threshold: float,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -237,10 +241,11 @@ def obs_alert_rule_threshold(
                  "Comma-separated: 'feishu' (private message via the recipient's own chat bot), "
                  "'webhook' (OBS_ALERT_WEBHOOK_URL). Empty = record only, never push."),
 )
+@audited
 def obs_alert_rule_notify(
     rule_id: int,
     channels: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -264,6 +269,7 @@ def obs_alert_rule_notify(
                  "so the notification channel can be verified end to end. Returns reason=no_open_id / "
                  "no_bot / send_failed when it cannot be delivered."),
 )
+@audited
 async def obs_alert_test_notify(user: dict = Depends(require_org_member)):
     from src.domains.insight.observability import alerts as alerts_mod
     try:

@@ -150,7 +150,7 @@ class TestPluginStateContract:
         """C1 契约：scene.json node.plugins 声明 → declared 条目。"""
         from src.domains.runtime.engine import plugin_state
         monkeypatch.setattr(
-            "src.api.pipeline_config.get_pipeline_config",
+            "src.domains.mgmt.pipeline_config.get_pipeline_config",
             lambda scene_id, repo_key="": {
                 "nodes": [{"skill": "coding", "plugins": ["@huawei/obs"]}]
             },
@@ -166,7 +166,7 @@ class TestPluginStateContract:
         """C1 未合入/节点未声明 plugins → 空清单、不抛异常。"""
         from src.domains.runtime.engine import plugin_state
         monkeypatch.setattr(
-            "src.api.pipeline_config.get_pipeline_config",
+            "src.domains.mgmt.pipeline_config.get_pipeline_config",
             lambda scene_id, repo_key="": {"nodes": [{"skill": "coding"}]},
             raising=False,
         )
@@ -178,7 +178,7 @@ class TestPluginStateContract:
         _create_installed_plugins_table()
         _insert_plugin("@huawei/devkit")
         monkeypatch.setattr(
-            "src.api.pipeline_config.get_pipeline_config",
+            "src.domains.mgmt.pipeline_config.get_pipeline_config",
             lambda scene_id, repo_key="": {
                 "nodes": [{"skill": "coding", "plugins": ["@huawei/devkit", "@huawei/obs"]}]
             },

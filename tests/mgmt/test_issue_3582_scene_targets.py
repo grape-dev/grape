@@ -27,7 +27,7 @@ from src.api.db_setup import init_database  # noqa: E402
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.routes.webhook import _scene_node_check  # noqa: E402
 from src.api.scene_targets import resolve_scene_targets  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
 
 init_database()
 

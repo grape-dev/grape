@@ -14,7 +14,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 from src.kernel.issue_ident import synthetic_card_ref
 from src.kernel.session_manager import db, db_lock
 

@@ -190,7 +190,7 @@ def test_failure_summary_transient_unchanged():
 # ── 终态落地：fail_task 失败文案可行动（事件 result / result_text）──
 
 def test_fail_task_quota_result_text_is_actionable():
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.engine import service as svc
 
     seq = append_event(REPO, "a2a_event", title="issue4966")

@@ -86,7 +86,7 @@ class TestDirectExecutorDerivesFromRepository:
 class TestChatSessionEnvIncludesRepoIdentity:
     def test_chat_session_env_injects_repo_identity(self):
         from unittest.mock import patch
-        with patch("src.api.auth_token.issue_session_token", side_effect=Exception("skip token")):
+        with patch("src.kernel.auth_sdk.auth_token.issue_session_token", side_effect=Exception("skip token")):
             from src.api.chat_session_env import chat_session_env_extra
             env = chat_session_env_extra(99991, "conv-1660", "gitcode:Owner/Repo")
         assert env["REPO_FULL_NAME"] == "Owner/Repo"

@@ -161,7 +161,7 @@ def claim_for_redispatch(seq: int) -> bool:
                         "SELECT repo_key, issue_id, agent_type FROM events "
                         "WHERE seq=? LIMIT 1", (seq,)).fetchone()
                 if row:
-                    from src.api.event_store import (claim_event_guard,
+                    from src.domains.runtime.event_store import (claim_event_guard,
                                                      update_event_guard_seq)
                     claim_event_guard(row[0], row[1] or "#0", row[2] or "")
                     update_event_guard_seq(row[0], row[1] or "#0", row[2] or "", seq)

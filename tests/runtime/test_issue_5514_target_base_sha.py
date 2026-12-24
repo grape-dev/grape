@@ -64,7 +64,7 @@ def test_resolve_head_default_shape_unchanged(monkeypatch):
 
 
 def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "审查 PR #5514"}
@@ -80,7 +80,7 @@ def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
 
 
 def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -100,7 +100,7 @@ def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monke
 
 
 def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -218,7 +218,7 @@ def test_capture_base_false_preserves_structure(monkeypatch):
 
 def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
     """QA Spec 3：对齐派发显式清空 mismatch/redispatch，保留 base_sha_snapshot 审计。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -239,7 +239,7 @@ def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
 
 def test_first_dispatch_unresolved_is_explicit(monkeypatch):
     """QA Spec 2：首次即解析失败 → 显式 unresolved 卡片态，不再静默派发空快照。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发"}

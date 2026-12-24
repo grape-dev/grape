@@ -7,7 +7,7 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 
 from src.api.deps import require_no_session_token, require_org_member
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
 from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -1754,7 +1754,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
     try:
-        from src.api.pipeline_config import get_scenes, get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config
         scenes = get_scenes(repo_key=_actual_repo_key)
         # dev_scene 必须在可见场景列表中才加载，否则自动选中第一个标准场景
         # PR 订阅场景不作为 Dashboard 默认选中
@@ -2010,7 +2010,7 @@ def _host_partial_stale(updated_at: str, timeout: int = _HOST_PARTIAL_TIMEOUT_SE
         # Issue #2126: 存量数据/未知时间不得视为超时（Spec：空值视为未知，不做自动回收）
         return False
     try:
-        from src.api.time_utils import db_now_str
+        from src.kernel.time_utils import db_now_str
         return str(updated_at) <= db_now_str(-timeout)
     except Exception:
         return False

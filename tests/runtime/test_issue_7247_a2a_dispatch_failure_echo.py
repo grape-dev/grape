@@ -154,7 +154,7 @@ def test_startup_exception_before_event_returns_failed_not_dispatched():
     from fastapi.testclient import TestClient
     from src.api.main import app
 
-    with patch("src.api.event_store.append_event",
+    with patch("src.domains.runtime.event_store.append_event",
                side_effect=RuntimeError("模拟事件创建前启动异常")):
         r = TestClient(app).post("/api/a2a", json=_a2a_body())
 

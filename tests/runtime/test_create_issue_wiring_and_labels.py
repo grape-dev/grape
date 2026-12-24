@@ -65,7 +65,7 @@ def _capture(monkeypatch):
 def test_s32_release_subissue_uses_client(gitee_card, monkeypatch):
     """发布子单创建走统一命令层（gitee 卡路径 + form 语义）。"""
     captured = _capture(monkeypatch)
-    from src.api import issues_center as ic
+    from src.domains.runtime import issues_center as ic
     # 构造最小上下文：直接调内部函数段的平台建单路径——用 create_issue 断言即可
     from src.domains.runtime.vcs.api_client import VcsApiClient
     resp = VcsApiClient("gitee", "TK", "o", "r").create_issue("T-sub", "body-sub")
@@ -80,7 +80,7 @@ def test_s32_release_subissue_uses_client(gitee_card, monkeypatch):
 def test_s32_source_code_has_no_dual_issue_create_branch():
     """结构守卫：issues_center 建单处不再有 _provider == "github" 二分支建 Issue。"""
     import inspect
-    from src.api import issues_center as ic
+    from src.domains.runtime import issues_center as ic
     src = inspect.getsource(ic)
     assert 'if _provider == "github":\n            _resp = _post_github_issue' not in src
     assert '_resp = _post_github_issue(api_token or "", _owner' not in src

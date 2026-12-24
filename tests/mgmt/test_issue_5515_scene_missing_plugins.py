@@ -151,7 +151,7 @@ class TestApplySceneMissingPlugins:
         repo = _unique("o5515")
         repo_key = f"gitcode:{repo}/r"
         scene_id = _unique("custom-5515")
-        from src.api.pipeline_config import create_custom_scene
+        from src.domains.mgmt.pipeline_config import create_custom_scene
         create_custom_scene(
             scene_id=scene_id, name=scene_id, description="", repo_key=repo_key,
             nodes=_chain([

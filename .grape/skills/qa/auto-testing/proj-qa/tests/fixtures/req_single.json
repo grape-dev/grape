@@ -1,0 +1,8 @@
+{
+  "schema": "proj-requirement/v1",
+  "id": "fixture#req-single",
+  "deliverables": [
+    {"id": "A", "goal": "单交付项验收回归", "acceptance_ref": "A4", "pr_required": true}
+  ],
+  "multi_mode": false
+}

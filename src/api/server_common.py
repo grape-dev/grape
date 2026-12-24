@@ -12,6 +12,7 @@ Single source of truth for the pieces every Grape process needs:
 The legacy single-process entry (``src.api.main``) consumes this module too, so
 single-process and four-process mode share one implementation.
 """
+from src.kernel.audit.decorators import audited
 import os
 import time as _time
 import uuid as _uuid
@@ -29,6 +30,10 @@ from fastapi.routing import APIRoute
 from src.api.version_check import ensure_python_version
 # Issue #4248：全局异常处理器的唯一实现（本模块 build_app 只装配、不再内联一份）
 from src.api.exception_handlers import install_exception_handlers
+from src.api.startup_selfcheck import (
+    readiness_install_fields as _observability_readiness_fields,
+    mark_request_log_installed as _mark_request_log_installed,
+)
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
@@ -310,6 +315,21 @@ def _attach_request_log(app: FastAPI) -> None:
         健康探针路径跳过请求日志（但 request_id 仍注入）。"""
         rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
         request.scope["request_id"] = rid
+
+        # Issue #4087：git-repo 畸形路径（空 owner/repo 段）预路由拦截。本中间件是
+        # 唯一生效的 request-log 中间件（入口的 install_request_middleware 幂等 no-op），
+        # 故守卫随日志一起收敛到这里，保持原 #4087 的 400 + INVALID_REPO_FULL_NAME 语义。
+        try:
+            from src.api.middleware import _git_repo_identity_guard as _repo_guard
+            _bad_identity = _repo_guard(path=request.url.path)
+        except Exception:  # noqa: BLE001 - 守卫失败不得挡住正常请求
+            _bad_identity = None
+        if _bad_identity is not None:
+            _log.warning(f"{request.method} {request.url.path} status=400 "
+                         f"[invalid repo identity] request_id={rid}")
+            return JSONResponse(status_code=400, content={"detail": _bad_identity},
+                                headers={"X-Request-ID": rid})
+
         token_rid = request_id_var.set(rid)
 
         # W3C traceparent 兜底：BaseHTTPMiddleware 的 call_next 之后已不在 span 上下文，
@@ -474,6 +494,11 @@ def _attach_request_log(app: FastAPI) -> None:
             seq_var.reset(token_seq)
             trace_id_var.reset(token_tid)
             span_id_var.reset(token_sid)
+
+    _mark_request_log_installed(app)
+    from src.api.audit_boot import maybe_install_audit
+
+    maybe_install_audit(app)
 
 
 def _run_assembly_selfcheck() -> None:
@@ -689,16 +714,14 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
-        if _gsb_selftest_strict_ready():
-            _failing = _gsb_selftest_failing()
-            if _failing:
-                checks["gsb_selftest"] = "error: " + ",".join(_failing)
-                if status == "ok":
-                    status = "not_ready"
-                http_status = 503
+        # Issue #7244：可观测装配自检（request-log middleware + 全局异常处理器）。
+        # 漏装会让 5xx 应用侧静默；与索引自检同为非阻断信号（ok → degraded，不改 503）。
+        status, _observability_fields = _observability_readiness_fields(
+            app, checks, status)
         resp = JSONResponse(
             status_code=http_status,
-            content={"status": status, "checks": checks},
+            content={"status": status, "checks": checks,
+                     "observability_install": _observability_fields},
         )
         _readiness_cache["result"] = resp
         _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
@@ -752,7 +775,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         # misses / evictions / truncated_files / truncated_batches / size / caps).
         # Truncation is no longer visible only through warning logs.
         try:
-            from src.api.knowledge import knowledge_cache_stats
+            from src.domains.mgmt.knowledge import knowledge_cache_stats
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
@@ -827,6 +850,7 @@ def attach_internal_guard(app: FastAPI) -> None:
 
     @app.api_route("/internal/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                    include_in_schema=False)
+    @audited
     async def _internal_not_found(rest: str):  # noqa: ARG001
         raise HTTPException(status_code=404,
                             detail={"code": 404, "message": "internal endpoint not found"})

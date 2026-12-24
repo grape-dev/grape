@@ -167,7 +167,7 @@ class TestDispatchTrace:
             _rm_skill(s)
 
     def test_fail_event_persists_root_cause_category(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
         repo = _repo_key()
         try:
@@ -240,7 +240,7 @@ class TestA2A400:
             webhook, "_scene_node_check",
             lambda repo_key, issue_number, agent_name: {"in_scene": True})
         import src.api.session_store as session_store
-        import src.api.event_store as event_store
+        import src.domains.runtime.event_store as event_store
         monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo_key, agent: True)
         monkeypatch.setattr(
             session_store, "get_issue_scene",

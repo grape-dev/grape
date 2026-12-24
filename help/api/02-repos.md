@@ -299,7 +299,9 @@
 > JWT / API Key 维持用户通道现状。
 
 | Path | `{owner}` `{repo}` |
-| 出参 | `{files: {project-graph.md: "...", project-capabilities.md: "..."}, meta: {commit, branches, updated, degraded, degraded_reason, note}}` |
+| 出参 | `{repo_key, files: map<string,string>, files_index: [{path, bytes, available, reason_code}], meta}` |
+| 出参-形态 | `files` 为 path→content 字典（权威形态）；`files_index` 为同一数据的有序列表投影，按列表契约遍历即可，无需改字典消费方 |
+| 出参-降级 | `meta.degraded=true` 时 `meta.degraded_reason={code, detail, stage}` 给出机器可读原因，`meta.fallback=[{source, command}]` 给出可直接执行的替代取数（command 含 `<owner>/<repo>/<branch>` 占位符，如 `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single` / `grape git-repo contents --owner <owner> --repo <repo> --path README.md --ref <branch>`）；`meta.sections_available` 标注各章节是否有真实内容（勿字符串匹配字面 `N/A`）；`meta.engine_version` 只含版本串 |
 | 返回 | 200；403 会话 token 仓库作用域不匹配 |
 
 `meta.degraded_reason`（Issue #2140，机器可读原因码，`degraded=true` 时非空、`degraded=false` 时为空串）：

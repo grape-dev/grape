@@ -118,6 +118,7 @@ from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_met
 # grape_event_cascade_converge_degraded_total{missing}）。此前 1054 缺列导致收敛 100% 失败，
 # 只有一条被吞的 WARNING；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
+from src.kernel.runtime_swallow_metrics import install as _install_runtime_swallow_metrics
 # Issue #6048：agent_tasks 创建/入队失败指标（grape_create_task_failed_total{reason} /
 # grape_create_task_consecutive_failures{repo_key}）。此前创建失败只有一条日志、事件停在
 # running 由 sweeper 判死；收集器定义在 kernel，这里注册进本模块 registry。
@@ -181,7 +182,7 @@ from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
-from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
+from src.kernel.audit.metrics import install as _install_audit_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -193,6 +194,7 @@ from src.kernel.service_lifecycle import install_metrics as _install_service_lif
 _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
+_install_audit_metrics(registry)
 _install_claim_metrics(registry)
 _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)
@@ -208,6 +210,7 @@ _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
 _install_cascade_converge_metrics(registry)
+_install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
@@ -373,6 +376,17 @@ from src.domains.insight.observability.node_disk import (
 )
 
 _install_node_disk(registry)
+
+# A13：Worker 拉取式管理任务（§10.23）+ Provider 凭据校验的指标。收集器定义在
+# kernel（mgmt 业务代码只调 record_*，install 前 no-op，worker 包不带
+# prometheus_client 也能 import）；这里注册进本模块 registry，队列积压与过期租约
+# 在 on_metrics_scrape 抓取时现算（只在 enqueue/claim 刷新会停在旧深度）。
+from src.domains.insight.observability.worker_jobs import (
+    install as _install_worker_jobs,
+    collect_sandbox_worker_job_metrics,
+)
+
+_install_worker_jobs(registry)
 
 # Issue #4374：claim 磁盘预检跳过计数（grape_claim_skip_disk_total{host,reason}）。
 # 收集器定义在 kernel（runtime engine 可直接调用，不反向依赖 insight）。
@@ -1775,6 +1789,9 @@ def on_metrics_scrape():
     collect_node_policy_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13：Worker 拉取式管理任务队列积压/租约过期（DB 现算，enqueue/claim 之外
+    # 还要在抓取时刷新，否则队列排空后 gauge 会停在旧深度）。
+    collect_sandbox_worker_job_metrics()
     # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
     # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
     _refresh_security_rotation_pending()

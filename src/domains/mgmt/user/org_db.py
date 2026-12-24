@@ -120,6 +120,16 @@ _mg_db = _MgmtDbProxy()
 db = _mg_db
 
 
+def _authz_sync():
+    """authz 是可选内嵌能力；导入/执行失败都不能影响组织业务。"""
+    try:
+        from src.domains.authz import membership_sync
+        return membership_sync
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"authz membership_sync unavailable: {_e}")
+        return None
+
+
 def create_org(name: str, slug: str, owner_id: str, description: str = "",
                is_personal: int = 0, extra_fields: dict | None = None) -> dict | None:
     """创建组织并添加创建者为 owner。D105 第三批：org.id 用 uuid7_str 显式生成
@@ -155,6 +165,9 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
                 (org_id, owner_id)
             )
             db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.sync_owner(org_id, owner_id)
         org = get_org(org_id)
         if org and not is_personal:
             _seed_org_overview_basic(org)
@@ -285,7 +298,7 @@ def update_org(org_id: str, name: str | None = None,
         return c.fetchone() is not None
 
 
-def delete_org(org_id: str) -> bool:
+def delete_org(org_id: str, operator_id: str = "system") -> bool:
     """删除组织（个人组织不可删）。"""
     with db_lock:
         c = db.cursor()
@@ -299,6 +312,9 @@ def delete_org(org_id: str) -> bool:
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (org_id,))
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.purge_org(org_id, operator_id=operator_id)
         return True
 
 
@@ -330,7 +346,12 @@ def add_org_member(org_id: str, user_id: str, role: str = "member",
                 (org_id, user_id, role, invited_by)
             )
             db.commit()
-            return c.rowcount > 0
+            ok = c.rowcount > 0
+            if ok:
+                _sync = _authz_sync()
+                if _sync:
+                    _sync.sync_member(org_id, user_id, role)
+            return ok
     except Exception as e:
         log.warning(f"add_org_member failed: {e}")
         return False
@@ -345,7 +366,54 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
             (role, org_id, user_id)
         )
         db.commit()
-        return c.rowcount > 0
+        ok = c.rowcount > 0
+        if ok:
+            _sync = _authz_sync()
+            if _sync:
+                _sync.sync_member(org_id, user_id, role)
+        return ok
+
+
+def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:
+    """原子转移组织 owner：目标升 owner、原 owner 降 admin、organization.owner_id 同事务提交。
+
+    返回 ``ok`` / ``not_owner`` / ``target_not_member`` / ``target_is_owner``；
+    任何一步失败回滚，避免出现多 owner 或 owner_id 与成员角色不一致。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, current_owner_id))
+        row = c.fetchone()
+        if not row or row[0] != "owner":
+            return "not_owner"
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, target_user_id))
+        tr = c.fetchone()
+        if not tr:
+            return "target_not_member"
+        if tr[0] == "owner":
+            return "target_is_owner"
+        try:
+            c.execute("UPDATE org_member SET role='owner' WHERE org_id=? AND user_id=?",
+                      (org_id, target_user_id))
+            if c.rowcount == 0:
+                db.rollback()
+                return "target_not_member"
+            c.execute("UPDATE org_member SET role='admin' WHERE org_id=? AND user_id=?",
+                      (org_id, current_owner_id))
+            c.execute("UPDATE organization SET owner_id=? WHERE id=?", (target_user_id, org_id))
+            if c.rowcount == 0:
+                raise RuntimeError("ORGANIZATION_NOT_FOUND")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    sync = _authz_sync()
+    if sync:
+        sync.sync_member(org_id, target_user_id, "owner")
+        sync.sync_member(org_id, current_owner_id, "admin")
+    return "ok"
 
 
 def remove_org_member(org_id: str, user_id: str) -> bool:
@@ -367,6 +435,9 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
             (org_id, user_id)
         )
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.remove_member(org_id, user_id)
         return True
 
 

@@ -30,7 +30,7 @@
           </button>
         </div>
         <div class="rv-dd">
-          <button class="rv-dd-btn" @click="toggleOrgMenu">
+          <button class="rv-dd-btn" :title="spaceLabel" @click="toggleOrgMenu">
             <span class="rv-org-ic">🏢</span>
             <span class="lobby-org-name">{{ spaceLabel }}</span>
             <svg
@@ -51,7 +51,7 @@
           </div>
         </div>
         <div class="rv-dd">
-          <button class="rv-dd-btn" @click="toggleUserMenu">
+          <button class="rv-dd-btn" :title="userName" @click="toggleUserMenu">
             <span class="lobby-avatar">{{ avatar }}</span>
             <span class="lobby-user-name">{{ userName }}</span>
             <svg
@@ -76,7 +76,7 @@
     <main class="lobby-main">
       <!-- projects tab -->
       <div v-if="activeTab === 'projects'" class="lobby-content rv-content">
-        <div v-if="!projectsLoaded" class="loading">{{ t('repos.loading') }}</div>
+        <TinyLoadingTip v-if="!projectsLoaded" :text="t('repos.loading')" />
         <template v-else-if="projectsError">
           <div class="error">{{ t('repos.load_failed') }}</div>
         </template>
@@ -179,7 +179,7 @@
                   v-for="r in pageRepos"
                   :key="repoIdentity(r)"
                   class="project-card"
-                  @click="openRepoUrl(r)"
+                  @click="r.is_local_demo ? selectRepo(r) : openRepoUrl(r)"
                 >
                   <span class="project-card-ic">{{ initials(r) }}</span>
                   <div class="project-card-info">
@@ -295,7 +295,7 @@
       </div>
       <!-- workspace tab -->
       <div v-else class="lobby-content rv-content">
-        <div v-if="!wsLoaded" class="loading">{{ t('common.loading') }}</div>
+        <TinyLoadingTip v-if="!wsLoaded" :text="t('common.loading')" />
         <div v-else class="ws-empty">
           <div class="ws-empty-ic">🧭</div>
           <h2>{{ t('repos.lobby.ws_empty_title') }}</h2>
@@ -505,6 +505,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
@@ -791,7 +792,7 @@ function switchTab(tab) {
           const matched = saved && (hosted.find((r) => _savedRk && r.repo_key === _savedRk) ||
             hosted.find((r) => r.full_name === saved.fullName))
           const target = matched || hosted[0]
-          selectRepo(target.full_name, target.owner, target.name, target.repo_key)
+          selectRepo(target)
         } else {
           wsLoaded.value = true
         }
@@ -989,7 +990,7 @@ function selectRepoGlobal(fullName, owner, name, repoKey) {
   if (tb) tb.style.display = 'flex'
   if (title) title.textContent = t('app.nav.dashboard')
   G.app.initSidebarRepos()
-  G.app.nav('dash')
+  G.app.nav('chat')
 }
 
 function showBotCollaboratorPrompt(resp, fullName, owner, name, repoKey) {
@@ -1131,19 +1132,21 @@ function hostAndSelect(r, event) {
 //   in_managed=false → 徽标「未托管」+ 主按钮「加入并托管」
 // 判定本体在 lib/repos-managed.js（与排序、工作台提示同一实现），这里只做本地别名，
 // 免得三处各写一份兜底又写岔。
-const isManaged = isRepoManaged
+const isManaged = (repo) => !!(repo && repo.is_local_demo) || isRepoManaged(repo)
 function repoStatusClass(r) {
+  if (r?.is_local_demo) return 'project-card-status-none'
   if (!isManaged(r)) return 'project-card-status-none'
   return isHalfHosted(r) ? 'project-card-status-stale' : 'project-card-status-hosted'
 }
 function repoStatusText(r) {
+  if (r?.is_local_demo) return G.I18N.getLang() === 'en' ? 'Local demo' : '本地演示'
   return isManaged(r) ? t('repos.card.status_hosted') : t('repos.card.status_not_joined')
 }
 // 徽标只说「已托管/未托管」；凭据失效、webhook 漂移等结论统一由感叹号信标承接。
 // 失效（expired/denied）与缺项（missing/partial）都亮同一颗感叹号、跳同一个设置页入口，
 // 但文案分开说：失效是「已绑但用不了」，缺项是「没绑全」，混用一句会指错修复动作。
 function repoStatusTitle(r) {
-  if (!isManaged(r)) return ''
+  if (!isManaged(r) || r.is_local_demo) return ''
   if (isCredentialInvalid(r)) {
     return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.DENIED
       ? t('repos.card.status_credential_denied')
@@ -1167,7 +1170,7 @@ function isCredentialInvalid(r) {
 // 后端每行回 credential_complete + missing；老接口只有 host_status/credential_missing，
 // 故两条口径都要认，避免刷新前后信标闪没。
 function isHalfHosted(r) {
-  if (!isManaged(r)) return false
+  if (!isManaged(r) || r.is_local_demo) return false
   if (isCredentialInvalid(r)) return true
   if (r.credential_complete === false) return true
   if (Array.isArray(r.missing) && r.missing.length) return true
@@ -1536,13 +1539,38 @@ defineExpose({
   border-color: var(--a);
   color: var(--a);
 }
+.lobby-head > .lobby-brand {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.lobby-logo,
+.lobby-brand-name {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.lobby-brand-sub {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lobby-tabs {
+  flex: 0 0 auto;
+}
+.lobby-tabs .rs-tab {
+  white-space: nowrap;
+}
 .rv-head-right {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
 .rv-lang {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 2px;
   padding: 3px;
@@ -1561,20 +1589,44 @@ defineExpose({
 }
 .rv-dd {
   position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .rv-dd-btn {
   display: flex;
+  flex: 0 1 auto;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 5px 12px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--b);
   background: var(--c);
   color: var(--t);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+.rv-dd-btn > svg,
+.rv-org-ic,
+.lobby-avatar {
+  flex: 0 0 auto;
+}
+.lobby-org-name,
+.lobby-user-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rv-dd-btn:hover {
+  background: var(--hover-row);
+  border-color: var(--t3);
 }
 .rv-dd-menu {
   position: absolute;
@@ -1598,6 +1650,115 @@ defineExpose({
 }
 .rv-org-ic {
   font-size: 14px;
+}
+/* 顶栏随宽度收缩：压缩留白和次要文案，窄到放不下时把导航换行独占一行，避免控件互相覆盖 */
+@media (max-width: 1280px) {
+  .lobby-head {
+    gap: 14px;
+    padding: 14px 24px;
+  }
+  .lobby-brand-sub {
+    display: none;
+  }
+  .lobby-tabs .rs-tab {
+    padding: 7px 14px;
+  }
+  .rv-head-right {
+    gap: 8px;
+  }
+  :global(#pageContent .lobby-head .rv-lang button) {
+    padding: 3px 8px;
+  }
+  :global(#pageContent .lobby-head .rv-dd-btn) {
+    padding: 5px 10px;
+  }
+}
+@media (max-width: 1024px) {
+  .lobby-tabs .rs-tab {
+    padding: 7px 12px;
+  }
+  .lobby-user-name {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .lobby-head {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    row-gap: 10px;
+  }
+  .lobby-head > .lobby-brand,
+  .lobby-head > .rv-head-right {
+    flex: 0 1 auto;
+  }
+  .lobby-tabs {
+    order: 3;
+    flex: 1 1 100%;
+    margin: 0;
+  }
+  .lobby-tabs .rs-tab {
+    flex: 1 1 0;
+    text-align: center;
+  }
+}
+@media (max-width: 600px) {
+  .lobby-head {
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .lobby-brand {
+    gap: 8px;
+  }
+  .lobby-tabs .rs-tab {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  :global(#pageContent .lobby-head .rv-lang button) {
+    padding: 3px 7px;
+  }
+  :global(#pageContent .lobby-head .rv-dd-btn) {
+    padding: 4px 8px;
+  }
+}
+@media (max-width: 520px) {
+  .lobby-org-name {
+    display: none;
+  }
+}
+@media (max-width: 420px) {
+  .lobby-head {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .lobby-logo {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+  }
+  .lobby-brand {
+    gap: 7px;
+  }
+  .lobby-brand-name {
+    font-size: 15px;
+  }
+  .lobby-avatar {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+  }
+  .rv-head-right {
+    gap: 6px;
+  }
+  .rv-lang {
+    padding: 2px;
+  }
+  :global(#pageContent .lobby-head .rv-lang button) {
+    padding: 2px 6px;
+  }
+  :global(#pageContent .lobby-head .rv-dd-btn) {
+    gap: 5px;
+    padding: 4px 7px;
+  }
 }
 .rv-platform-bar {
   display: flex;

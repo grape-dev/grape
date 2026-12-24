@@ -1,4 +1,5 @@
 """Agent 路由：详情、配置、类型元数据"""
+from src.kernel.audit.decorators import audited
 
 import json
 import asyncio
@@ -13,13 +14,15 @@ from src.domains.mgmt.user import db as user_db
 from src.api.deps import get_current_user_or_api_key, get_bot_token, require_no_session_token
 
 from src.kernel.config import log
+from src.kernel.db_registry import DomainUnavailable
 
 # 会话/事件/引擎/技能表归运行域：读走 owner 域具名查询或组合原语
 from src.domains.runtime import public as _rt_agents  # noqa: E402
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+
 
 AGENT_TYPES = ["vod", "issue", "coding", "qa", "sre"]
 
@@ -41,7 +44,7 @@ def _update_scene_engine_ids(repo_key: str, agent_type: str, engine_ids: list[in
     模式（显式模式切换），调用方须在响应带 cleared_selector 警告。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.api.pipeline_config import _query_scene_by_id, update_custom_scene
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id, update_custom_scene
     # 查当前场景
     scene_id = ""
     try:
@@ -401,7 +404,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
                 _raw_total += _cnt
                 if r[0] in event_stats:
                     event_stats[r[0]] = _cnt
-            # Issue #4240：原始总数直接由同一份 GROUP BY 结果求和，含未知状态且不受 keyword 影响
+            # Issue #4240：原始总数由同一份分布求和，含未知状态与回执桶，不受 keyword 影响
             total_events_raw = _raw_total
         except Exception:
             pass
@@ -435,6 +438,23 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         except Exception as e:
             log.warning(f"agent events search query failed (keyword={keyword!r}): {e}")
 
+    # 事件列表与事件详情/看板同口径：留痕行下发 is_trace / trace_kind /
+    # receipt_kind / origin_event_seq，失败回执才能按业务结论着色而非按
+    # status=completed 显示成功（Issue #7421）。
+    # events 表归 runtime 域：装配统一走 runtime/public 入口
+    # attach_event_trace_origins（域内自持读通道与锁，A11），mgmt 不再
+    # `db_pair("runtime")` 直取跨域句柄；ImportError 显式上抛（CS3-01：
+    # 旧路径导入失败被吞会让回执装配恒定跳过、失败回执显示成功）。
+    try:
+        _rt_agents.attach_event_trace_origins(recent_events)
+    except ImportError:
+        raise
+    except DomainUnavailable as e:
+        log.warning(f"agent events trace origins unavailable: {e}")
+        raise
+    except Exception as e:  # noqa: BLE001 - 展示增强，不得影响详情读取
+        log.warning(f"agent events trace origins skipped: {e!r}")
+
     COLORS = {"vod": "var(--pk)", "issue": "var(--r)", "coding": "var(--a)", "qa": "var(--pu)", "sre": "var(--or)"}
     BGS = {"vod": "#fde8f0", "issue": "#fce5e5", "coding": "#e3edfd", "qa": "#f3e9fe", "sre": "#fef0e4"}
 
@@ -454,7 +474,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
     _eids = []  # Issue #524: 场景声明引擎集合（声明配置），供 declared/effective 区分
     try:
         from src.domains.runtime.public import instance_name
-        from src.api.pipeline_config import get_scene_engine_ids
+        from src.domains.mgmt.pipeline_config import get_scene_engine_ids
         from src.kernel.session_manager import db, db_lock
         # Issue #1310：凭据名（runtime_credentials.name）查询；本机直连（cid=0）回退 host_name
         def _lookup_worker_name(_p):
@@ -612,6 +632,7 @@ class AgentConfig(BaseModel):
     im_unbind: bool = False  # Issue #294：显式解绑标记（防普通保存误清既有 IM 绑定）
 
 @router.post("/{name}/{owner}/{repo}/clean", operation_id="agents_clean", summary="Clean agent session", description="Cleans an agent session by clearing runtime_session_id; a new session is created on the next event.")
+@audited
 def clean_agent_session(name: str, owner: str, repo: str,
                               user: dict = Depends(require_no_session_token)):
     """清理 Agent 会话：将 devops_agent_session.runtime_session_id 置空。
@@ -626,8 +647,9 @@ def clean_agent_session(name: str, owner: str, repo: str,
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     # 前缀按 managed_repos 解析（裸 to_repo_key 恒 gitcode:，gitee/github 托管仓会落到错行）
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    # 清会话是写动作：只读可见（组织成员）不授予写权限（Issue #6981）。
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.settings.write")
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -656,6 +678,7 @@ def clean_agent_session(name: str, owner: str, repo: str,
     return {"message": "Agent 会话已清理（runtime_session_id 已置空）", "cleaned": updated > 0, "agent_type": name}
 
 @router.put("/{name}/{owner}/{repo}", operation_id="agents_update", summary="Update agent config", description="Updates the agent session config (engine/skill/IM bindings).")
+@audited
 async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfig,
                               user: dict = Depends(require_no_session_token)):
     if name not in AGENT_TYPES:
@@ -665,8 +688,9 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     # 前缀按 managed_repos 解析（裸 to_repo_key 恒 gitcode:，gitee/github 托管仓会落到错行）
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    # 改 Agent 配置是写动作：只读可见（组织成员）不授予写权限（Issue #6981）。
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.settings.write")
 
     app_secret = ""
     # R25.9 回声治理：保存 Agent 配置不触碰 token——session 行只允许存用户显式
@@ -782,7 +806,7 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
         # 清空合法但响应必须带 cleared_selector 警告。
         if not rids:
             try:
-                from src.api.pipeline_config import get_pipeline_config
+                from src.domains.mgmt.pipeline_config import get_pipeline_config
                 # G-01（A6）：async 路由内同步读经 to_thread——dev_scene 单行
                 # fetchone 读持 db_lock 会卡事件循环（守卫实测该形态复发四次）
                 def _fetch_dev_scene_row(_rk):

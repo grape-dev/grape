@@ -76,7 +76,7 @@ def _cleanup_runtimes():
 # UT-01/02/03：_pool_only_local_direct 判定（显式 seed，隔离）
 
 def test_pool_only_local_direct_all_local():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2001, 0, "online", 1, "opencode", "global"),
                         (2002, 0, "online", 1, "codearts", "global")])
@@ -88,7 +88,7 @@ def test_pool_only_local_direct_all_local():
 
 def test_pool_only_local_direct_with_remote_returns_local():
     """方案 A 修复：存在 repo-scope 远端 worker（cred>0）时，只要还有本机 global direct，仍 self-run。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2003, 0, "online", 1, "opencode", "global"),
                         (2004, 99, "online", 1, "opencode", "repo")])
@@ -99,7 +99,7 @@ def test_pool_only_local_direct_with_remote_returns_local():
 
 
 def test_pool_only_local_direct_no_online_none():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2005, 0, "offline", 0, "opencode", "global"),
                         (2006, 0, "offline", 0, "codearts", "global")])
@@ -111,7 +111,7 @@ def test_pool_only_local_direct_no_online_none():
 # UT-05：仅 repo-scope 远端 worker（无本机 global direct）→ None
 
 def test_pool_only_local_direct_only_remote_repo_worker_none():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2011, 99, "online", 1, "opencode", "repo")])
         assert ep._pool_only_local_direct() is None
@@ -121,7 +121,7 @@ def test_pool_only_local_direct_only_remote_repo_worker_none():
 
 def test_pool_only_local_direct_remote_bot_local_repo_none():
     """本机 repo-scope（cred=0）但无 global direct → 不 self-run（本机 global 才作为部署方自跑）。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2012, 0, "online", 1, "opencode", "repo")])
         assert ep._pool_only_local_direct() is None
@@ -132,7 +132,7 @@ def test_pool_only_local_direct_remote_bot_local_repo_none():
 # UT-06：本机 local + global 均 cred=0 → 优先 global
 
 def test_pool_only_local_direct_global_beats_local():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2013, 0, "online", 1, "opencode", "local"),
                         (2014, 0, "online", 1, "codearts", "global")])
@@ -144,7 +144,7 @@ def test_pool_only_local_direct_global_beats_local():
 # UT-07：多枚本机 global → 优先级 opencode > codearts
 
 def test_pool_only_local_direct_priority_opencode_first():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2015, 0, "online", 1, "codearts", "global"),
                         (2016, 0, "online", 1, "opencode", "global")])
@@ -156,7 +156,7 @@ def test_pool_only_local_direct_priority_opencode_first():
 # UT-08：repo 远端 worker 与 global direct 混合（含时序差异）→ 仍返回本机 global
 
 def test_pool_only_local_direct_mixed_remotes_still_local():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     try:
         _seed_runtimes([(2017, 99, "online", 1, "hermes", "repo"),
                         (2018, 99, "online", 1, "opencode", "repo"),
@@ -169,7 +169,7 @@ def test_pool_only_local_direct_mixed_remotes_still_local():
 # UT-04：_enqueue_pipeline_task 广播 + 本机 global → self-run 回落
 
 def test_enqueue_broadcast_self_run_when_only_local():
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import event_archive as ea
     from src.domains.runtime.engine import service as svc
     from src.kernel.prompt_builder import build_devops_agent_prompt as _bdap
@@ -195,7 +195,7 @@ def test_enqueue_broadcast_self_run_when_only_local():
              patch.object(ep, "get_agent_workdir", return_value="/ws"), \
              patch("src.api.session_store.get_or_create_agent_session", return_value={"id": "es1"}), \
              patch("src.api.session_store.get_or_create_issue_session", return_value={"id": "is1", "runtime_session_id": ""}), \
-             patch("src.api.event_store.update_event_config", return_value=None):
+             patch("src.domains.runtime.event_store.update_event_config", return_value=None):
             ep._enqueue_pipeline_task(**kwargs)
     assert m_sda.called
     call_arg = m_sda.call_args[0][1]

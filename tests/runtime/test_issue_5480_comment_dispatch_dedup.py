@@ -15,7 +15,7 @@ import pytest
 
 from src.kernel.session_manager import db, db_lock
 from src.api import a2a_dispatch_idempotency as aid
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 from src.domains.runtime import event_store as es
 
 

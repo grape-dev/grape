@@ -35,7 +35,7 @@ def _now() -> datetime:
 
 
 def _dt(raw: Any) -> Optional[datetime]:
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     s = normalize_event_time(raw)
     if not s or not isinstance(s, str):
         return None
@@ -93,6 +93,19 @@ def snapshot_runtimes() -> Dict[str, int]:
             c = db.cursor()
             for params in prepared:
                 try:
+                    # 在线信号（SLO 可用率）：采样时刻心跳是否新鲜。时间口径按 UTC 解析，
+                    # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1）。
+                    online = 0
+                    try:
+                        from src.kernel.time_utils import normalize_event_time
+                        _ls = normalize_event_time(last_seen)
+                        _d = datetime.fromisoformat(str(_ls).replace("Z", "+00:00")) if _ls else None
+                        if _d is not None:
+                            if _d.tzinfo is None:
+                                _d = _d.replace(tzinfo=timezone.utc)
+                            online = 1 if (now - _d).total_seconds() <= ONLINE_WINDOW_SEC else 0
+                    except Exception:
+                        online = 0
                     c.execute(
                         "INSERT INTO obs_runtime_samples (runtime_id, device_name, sampled_at,"
                         " cpu_percent, memory_percent, disk_percent, bandwidth_percent,"

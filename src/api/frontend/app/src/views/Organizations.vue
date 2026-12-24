@@ -2,19 +2,11 @@
   <div class="org">
     <!-- 列表视图 -->
     <template v-if="!modalOnly && !detailId">
+      <AGBreadcrumb :items="listCrumbs" />
       <div class="org__bar">
         <h2>{{ createOnly ? t('create.title') : t('title') }}</h2>
         <div class="sp"></div>
-        <AGButton v-if="createOnly" variant="plain" @click="G.app._accountGoBack()">{{
-          t('back_to_workspace')
-        }}</AGButton>
-        <template v-else>
-          <!-- Issue #456：从个人中心进组织页后可一键回工作台 -->
-          <AGButton variant="plain" @click="G.app._accountGoBack()">{{
-            t('back_to_workspace')
-          }}</AGButton>
-          <AGButton @click="openCreate">{{ t('create_org') }}</AGButton>
-        </template>
+        <AGButton v-if="!createOnly" @click="openCreate">{{ t('create_org') }}</AGButton>
       </div>
       <div v-if="!createOnly" class="org__list">
         <div v-if="loading" class="org__hint">{{ t('loading') }}</div>
@@ -41,11 +33,7 @@
 
     <!-- 详情视图 -->
     <template v-else-if="!modalOnly">
-      <div class="org__back">
-        <AGButton variant="plain" size="sm" @click="closeDetail">{{
-          t('back_to_workspace')
-        }}</AGButton>
-      </div>
+      <AGBreadcrumb :items="detailCrumbs" />
       <div v-if="detailLoading" class="org__hint">{{ t('loading') }}</div>
       <div v-else-if="detailError" class="org__hint org__hint--err">{{ detailError }}</div>
       <template v-else-if="detail">
@@ -62,6 +50,15 @@
               </div>
               <div class="org__meta">{{ detail.slug || '' }}</div>
             </div>
+            <AGButton
+              v-if="canPermissionSettings"
+              class="org__permbtn"
+              variant="plain"
+              size="sm"
+              @click="openPermissionSettings"
+            >
+              {{ t('detail.permission_settings') }}
+            </AGButton>
           </div>
           <div class="org__desc-block">
             <div class="org__desc-label">{{ t('detail.description_label') }}</div>
@@ -95,7 +92,7 @@
           <strong>{{ t('detail.provision_failed_title') }}</strong>
           <p>{{ detail.provision_error ? _provisionErrText(detail.provision_error) : t('detail.provision_failed_fallback') }}</p>
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             size="sm"
             :disabled="retryingProvision"
             @click="retryProvision"
@@ -348,9 +345,9 @@
           <div class="org__mhead">
             <h3>{{ t('detail.members_title') }} ({{ members.length }})</h3>
             <AGButton
-              v-if="(detail.role === 'owner' || detail.role === 'admin') && !detail.is_personal"
+              v-if="canManageMembers && !detail.is_personal"
               size="sm"
-              @click="showAddMember = true"
+              @click="openAddMember"
             >
               {{ t('detail.add_member') }}
             </AGButton>
@@ -361,9 +358,25 @@
               <div class="org__mname">{{ m.nickname || m.username || '' }}</div>
               <div class="org__meta">{{ m.username || '' }}</div>
             </div>
-            <span :class="['org__role', `role-${m.role}`]">{{ m.role || '' }}</span>
+            <span :class="['org__role', `role-${m.role}`]">{{ roleName(m.role) }}</span>
             <AGButton
-              v-if="detail.role === 'owner' && m.role !== 'owner'"
+              v-if="canPermissionSettings && !detail.is_personal"
+              variant="plain"
+              size="sm"
+              @click="openMemberPermissions(m.user_id)"
+            >
+              {{ t('detail.member_permissions') }}
+            </AGButton>
+            <AGButton
+              v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"
+              variant="plain"
+              size="sm"
+              @click="transferOrgOwner(m)"
+            >
+              {{ t('detail.transfer_owner') }}
+            </AGButton>
+            <AGButton
+              v-if="canRemoveMember && m.role !== 'owner'"
               variant="danger"
               size="sm"
               @click="removeMember(m)"
@@ -375,14 +388,14 @@
 
         <AGCard class="org__dcard org__dactions">
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             variant="plain"
             @click="openEdit"
           >
             {{ t('detail.edit_org') || '编辑组织' }}
           </AGButton>
           <AGButton
-            v-if="!detail.is_personal && detail.role === 'owner'"
+            v-if="!detail.is_personal && canDeleteOrg"
             variant="danger"
             @click="deleteOrg"
           >
@@ -400,6 +413,9 @@
       :open="showCreate"
       :title="t('create.title')"
       :close-on-mask="false"
+      closable
+      :close-label="ct('common.close')"
+      size="lg"
       @close="closeCreate"
     >
       <div class="org__form org__form--create">
@@ -598,10 +614,8 @@
         </div>
       </div>
       <template #footer>
-        <AGButton size="sm" variant="plain" @click="closeCreate">{{
-          ct('common.cancel')
-        }}</AGButton>
-        <AGButton size="sm" :disabled="creating" @click="createOrg">
+        <AGButton size="md" variant="plain" @click="closeCreate">{{ ct('common.cancel') }}</AGButton>
+        <AGButton size="md" :disabled="creating" @click="createOrg">
           {{ creating ? t('create.creating') : t('create.confirm') }}
         </AGButton>
       </template>
@@ -635,6 +649,15 @@
           <label>{{ t('add_member.role_label') }}</label>
           <AGSelect v-model="addMemberForm.role" :options="roleOpts" />
         </div>
+        <div v-if="canGrantRoles && customRoles.length" class="org__field">
+          <label>{{ t('add_member.additional_label') }}</label>
+          <div class="org__custom-roles">
+            <label v-for="r in customRoles" :key="r.code" class="org__custom-role">
+              <input v-model="addMemberForm.additional_roles" type="checkbox" :value="r.code" />
+              <span>{{ r.name_zh || r.name_en || r.code }}</span>
+            </label>
+          </div>
+        </div>
       </div>
       <template #footer>
         <AGButton size="sm" variant="plain" @click="showAddMember = false">{{
@@ -646,7 +669,17 @@
       </template>
     </AGModal>
 
-    <!-- 编辑组织弹窗 -->
+    <!-- 添加成员后的权限引导 -->
+    <AGModal :open="memberSetup.open" :title="t('detail.member_setup.title')" @close="memberSetup.open = false">
+      <p class="tx t2">
+        {{ t('detail.member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
+        <template v-if="memberSetup.role === 'member'">{{ t('detail.member_setup.hint') }}</template>
+      </p>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="memberSetup.open = false">{{ t('detail.member_setup.later') }}</AGButton>
+        <AGButton size="sm" @click="configureNewMemberPermissions">{{ t('detail.member_setup.configure') }}</AGButton>
+      </template>
+    </AGModal>
     <AGModal :open="showEdit" :title="t('detail.edit_org') || '编辑组织'" @close="showEdit = false">
       <div class="org__form">
         <AGInput v-model="editForm.name" :label="t('create.name_label') || '名称'" />
@@ -963,8 +996,17 @@
 
 <script setup>
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  VISIBLE,
+  HIDDEN,
+  projectionKey,
+  projectEffective,
+  fetchEffective,
+  subjectRef,
+} from '@/lib/authzProjection.js'
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
@@ -999,6 +1041,90 @@ const error = ref('')
 const detailId = ref(props.initialDetailId ? String(props.initialDetailId) : null)
 const createOnly = computed(() => !!props.initialCreate && !detailId.value)
 const detail = ref(null)
+// 组织操作的能力码：服务端 PEP 是唯一授权点，这里只决定按钮显隐；
+// effective 未返回/失败一律按隐藏处理，切组织按 subject+capability+scope 重取。
+const ORG_ACCESS_CAPABILITIES = [
+  'org.member.grant',
+  'org.member.remove',
+  'org.role.grant',
+  'org.settings.write',
+  'org.settings.delete',
+  'org.repo.create',
+]
+const orgAccess = ref({})
+const orgAccessCache = new Map()
+let orgAccessGeneration = 0
+const canManageMembers = computed(() => orgAccess.value['org.member.grant'] === VISIBLE)
+const canGrantRoles = computed(() => orgAccess.value['org.role.grant'] === VISIBLE)
+const canPermissionSettings = computed(() => canGrantRoles.value || canManageMembers.value)
+const customRoles = ref([])
+function openPermissionSettings() {
+  if (!detailId.value) return
+  try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
+function openMemberPermissions(userId) {
+  if (!userId) return
+  try {
+    G.window.localStorage.setItem('current_org_id', String(detailId.value || ''))
+    G.window.localStorage.setItem('permission_preselect_member', String(userId))
+  } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
+function configureNewMemberPermissions() {
+  const userId = memberSetup.userId
+  memberSetup.open = false
+  openMemberPermissions(userId)
+}
+const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
+const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
+const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
+const canManageRepos = computed(
+  () =>
+    !!detail.value &&
+    !detail.value.is_personal &&
+    orgAccess.value['org.repo.create'] === VISIBLE,
+)
+function currentUserId() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+  } catch (e) {
+    return ''
+  }
+}
+async function orgCan(capability, orgId) {
+  const uid = currentUserId()
+  if (!uid || !orgId) return false
+  const subject = subjectRef(uid)
+  const scope = 'org:' + orgId
+  const key = projectionKey(subject, capability, scope)
+  if (orgAccessCache.has(key)) return orgAccessCache.get(key) === VISIBLE
+  const decision = await fetchEffective((url) => G.API.get(url), {
+    subject,
+    capability,
+    scope,
+  })
+  const state = projectEffective(decision)
+  // 失败结果不缓存：下一次进入同一组织重新判定，避免一次抖动永久隐藏。
+  if (!decision.error) orgAccessCache.set(key, state)
+  return state === VISIBLE
+}
+async function loadOrgAccess(orgId) {
+  const generation = ++orgAccessGeneration
+  orgAccess.value = {}
+  const states = {}
+  await Promise.all(
+    ORG_ACCESS_CAPABILITIES.map(async (capability) => {
+      states[capability] = (await orgCan(capability, orgId)) ? VISIBLE : HIDDEN
+    }),
+  )
+  if (generation !== orgAccessGeneration) return
+  orgAccess.value = states
+}
 const members = ref([])
 const repos = ref([])
 const repoMap = ref([])
@@ -1020,7 +1146,7 @@ const canUseOrgHub = computed(() => {
 const canUpgradeOrg = computed(
   () =>
     !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
+    canEditOrg.value
 )
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
@@ -1081,6 +1207,7 @@ const detailLoading = ref(false)
 const detailError = ref('')
 const showCreate = ref(false)
 const showAddMember = ref(false)
+const memberSetup = reactive({ open: false, username: '', userId: '', role: 'member' })
 const showEdit = ref(false)
 const creating = ref(false)
 const addingMember = ref(false)
@@ -1089,6 +1216,17 @@ const roleOpts = [
   { value: 'member', label: t('add_member.role_member') },
   { value: 'admin', label: t('add_member.role_admin') },
 ]
+// 成员表 role 与权限 bundle 一一对应，列表展示权限侧编码
+const ROLE_BUNDLE = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+function bundleRole(role) {
+  return ROLE_BUNDLE[role] || role || ''
+}
+function roleName(role) {
+  if (role === 'owner') return t('detail.role_owner')
+  if (role === 'admin') return t('detail.role_admin')
+  if (role === 'member') return t('detail.role_member')
+  return role || ''
+}
 const createForm = reactive({
   name: '',
   slug: '',
@@ -1103,7 +1241,7 @@ const namespaceProviders = ref([])
 const namespacesLoading = ref(false)
 const repoNameTouched = ref(false)
 const repoPathTouched = ref(false)
-const addMemberForm = reactive({ username: '', role: 'member' })
+const addMemberForm = reactive({ username: '', role: 'member', additional_roles: [] })
 const editForm = reactive({
   name: '',
   description: '',
@@ -1149,10 +1287,6 @@ function repoPageUrl(repo) {
 const orgRepo = computed(() => repos.value.find((r) => !!r.is_org_repo) || null)
 const linkedRepos = computed(() => repos.value.filter((r) => !r.is_org_repo))
 const repoMapRows = computed(() => repoMap.value || [])
-const canManageRepos = computed(
-  () => !!detail.value && !detail.value.is_personal &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
-)
 const filteredBindRepos = computed(() => {
   const q = String(bindRepoSearch.value || '').trim().toLowerCase()
   return (bindRepoOptions.value || []).filter((r) => {
@@ -1360,7 +1494,7 @@ function openRepoWorkspace(repo) {
       orgId: orgId,
     })
     if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
-    if (typeof G.app.nav === 'function') G.app.nav('dash')
+    if (typeof G.app.nav === 'function') G.app.nav('chat')
   } else if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
   } else if (G.app && typeof G.app.switchRepo === 'function') {
@@ -1559,6 +1693,21 @@ function closeDetail() {
   detail.value = null
   G.app._accountGoBack()
 }
+function goWorkspace() {
+  G.app._accountGoBack()
+}
+const listCrumbs = computed(function () {
+  return [
+    { label: ct('repos.tab.workspace'), onClick: goWorkspace },
+    { label: createOnly.value ? t('create.title') : t('title') },
+  ]
+})
+const detailCrumbs = computed(function () {
+  return [
+    { label: ct('repos.tab.workspace'), onClick: closeDetail },
+    { label: ct('organizations.workbench.title') },
+  ]
+})
 function closeCreate() {
   showCreate.value = false
   if (props.modalOnly) emit('close')
@@ -1701,6 +1850,7 @@ function loadDetail(id) {
     G.API.get('/orgs/' + id + '/repo-map').catch(function () {
       return { repos: [], summary: { total: 0, ready: 0, coverage: 0 } }
     }),
+    loadOrgAccess(String(id)),
   ])
     .then(function (results) {
       detail.value = results[0]
@@ -2070,14 +2220,20 @@ function openTransfer(repo) {
   transferring.value = false
   G.API.get('/orgs')
     .then(function (list) {
-      transferOrgs.value = (list || []).filter(function (o) {
-        return (
-          o &&
-          !o.is_personal &&
-          String(o.id) !== String(detailId.value) &&
-          (o.role === 'owner' || o.role === 'admin')
-        )
+      // 目标组织能否接收转移由能力码决定，不再按角色名过滤；判定失败按无权限隐藏。
+      var candidates = (list || []).filter(function (o) {
+        return o && !o.is_personal && String(o.id) !== String(detailId.value)
       })
+      return Promise.all(
+        candidates.map(function (o) {
+          return orgCan('org.repo.create', String(o.id)).then(function (ok) {
+            return ok ? o : null
+          })
+        }),
+      )
+    })
+    .then(function (rows) {
+      transferOrgs.value = (rows || []).filter(Boolean)
       if (!transferOrgs.value.length) {
         G.app.showToast(ct('organizations.workbench.repos.no_transfer_target'))
         return
@@ -2360,6 +2516,23 @@ function pickUser(u) {
   suggestions.value = []
 }
 
+function openAddMember() {
+  showAddMember.value = true
+  addMemberForm.username = ''
+  addMemberForm.role = 'member'
+  addMemberForm.additional_roles = []
+  customRoles.value = []
+  if (!canGrantRoles.value || !detailId.value) return
+  G.API.get('/authz/roles?org_id=' + encodeURIComponent(detailId.value))
+    .then(function (d) {
+      customRoles.value = (d.items || []).filter(function (r) {
+        return !r.is_system && String(r.org_id || '') === String(detailId.value)
+          && r.role_domain === 'org'
+      })
+    })
+    .catch(function () { customRoles.value = [] })
+}
+
 function addMember() {
   const username = addMemberForm.username.trim()
   if (!username) return G.app.showToast(t('add_member.username_required'))
@@ -2367,10 +2540,15 @@ function addMember() {
   G.API.post('/orgs/' + detailId.value + '/members', {
     username,
     role: addMemberForm.role,
+    additional_roles: addMemberForm.additional_roles || [],
   })
-    .then(function () {
+    .then(function (d) {
       showAddMember.value = false
       addingMember.value = false
+      memberSetup.username = username
+      memberSetup.userId = (d && d.user_id) || ''
+      memberSetup.role = (d && d.role) || addMemberForm.role
+      memberSetup.open = !!memberSetup.userId
       G.app.showToast(t('add_member.success'))
       loadDetail(detailId.value)
     })
@@ -2380,6 +2558,26 @@ function addMember() {
     })
 }
 
+function transferOrgOwner(m) {
+  G._grapeConfirm(
+    {
+      title: t('detail.transfer_owner'),
+      message: t('detail.transfer_owner_confirm', { name: m.username || m.user_id }),
+      confirmText: t('detail.transfer_owner'),
+      onConfirm: function () {
+        G.API.post('/orgs/' + detailId.value + '/transfer-owner', { user_id: m.user_id })
+          .then(function () {
+            G.app.showToast(t('detail.transfer_owner_success'))
+            loadDetail(detailId.value)
+          })
+          .catch(function (e) {
+            G.app.showToast((e && (e.error_code || e.message)) || t('detail.transfer_owner_failed'))
+          })
+      },
+    },
+    null
+  )
+}
 function removeMember(m) {
   G._grapeConfirm(
     {
@@ -2607,6 +2805,9 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
   margin-bottom: var(--s-3);
 }
+.org__permbtn {
+  margin-left: auto;
+}
 .org__dicon {
   width: 48px;
   height: 48px;
@@ -2684,9 +2885,7 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: var(--s-3);
 }
 .org__form--create {
-  max-height: min(68vh, 640px);
-  overflow-y: auto;
-  padding-right: 4px;
+  gap: 11px;
 }
 .org__form-row {
   display: flex;
@@ -2701,6 +2900,23 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: var(--f-caption);
   color: var(--c-text-2);
   font-weight: 600;
+}
+.org__custom-roles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+.org__custom-role {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: 13px;
+  color: var(--c-text);
+  font-weight: 400;
+}
+.org__custom-role input {
+  width: auto;
+  padding: 0;
 }
 .org__field input,
 .org__field textarea {
@@ -2717,6 +2933,21 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__field input:focus,
 .org__field textarea:focus {
   border-color: var(--c-accent);
+}
+.org__field .org__custom-role {
+  justify-content: flex-start;
+  width: 100%;
+}
+.org__field .org__custom-role input {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
+.org__field .org__custom-role span {
+  flex: 0 1 auto;
+  text-align: left;
 }
 .org__suggest-wrap {
   position: relative;
@@ -3132,12 +3363,12 @@ if (props.initialCreate && !props.initialDetailId) {
 }
 .org-repo__link {
   padding: 4px 10px;
-  border: 1px solid color-mix(in srgb, var(--c-accent) 30%, var(--glass-border));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--c-accent) 7%, var(--c-bg-elevated));
-  color: var(--c-accent);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
   transition: background 0.15s ease, border-color 0.15s ease;
@@ -3610,4 +3841,786 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text);
   font-size: 13px;
 }
+
+/* ── 组织详情：对齐工作台视觉规范 ── */
+.org {
+  --org-warn-ink: color-mix(in srgb, #f5a623 58%, var(--wb-ink, #1d1d1f));
+  padding: 24px 28px 40px;
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.org .org__back { margin-bottom: 12px; }
+.org .org__dcard {
+  box-sizing: border-box;
+  padding: 18px 20px !important;
+  margin-bottom: 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  box-shadow: none;
+}
+.org .org__dhead { gap: 14px; margin-bottom: 14px; align-items: center; }
+.org .org__dicon {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  color: transparent;
+  font-size: 0;
+}
+.org .org__dicon::before {
+  content: '';
+  display: block;
+  width: 20px;
+  height: 20px;
+  background: var(--wb-muted, #6e6e73);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16'/%3E%3Cpath d='M16 9h2a2 2 0 0 1 2 2v10'/%3E%3Cpath d='M2 21h20'/%3E%3Cpath d='M8 7h2M8 11h2M8 15h2'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16'/%3E%3Cpath d='M16 9h2a2 2 0 0 1 2 2v10'/%3E%3Cpath d='M2 21h20'/%3E%3Cpath d='M8 7h2M8 11h2M8 15h2'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.org .org__dname {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.org .org__dname .org__badge { margin-left: 0; }
+.org .org__badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.org .org__badge--legacy {
+  border-color: color-mix(in srgb, #f5a623 30%, var(--wb-line));
+  background: color-mix(in srgb, #f5a623 11%, var(--c));
+  color: var(--org-warn-ink);
+  font-weight: 600;
+}
+.org .org__badge--accent {
+  border-color: color-mix(in srgb, var(--wb-blue, #0071e3) 22%, transparent);
+  background: color-mix(in srgb, var(--wb-blue, #0071e3) 9%, var(--c));
+  color: var(--wb-blue, #0071e3);
+}
+.org .org__meta { color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.5; }
+.org .org__dhead .org__meta { margin-top: 3px; color: var(--wb-subtle, #86868b); }
+.org .org__desc-block {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--wb-side, #f7f7f8);
+}
+.org .org__desc-label {
+  margin-bottom: 4px;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+}
+.org .org__desc {
+  margin: 0;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.org .org__dmeta { margin-top: 12px; color: var(--wb-muted, #6e6e73); font-size: 12px; }
+.org .org-upgrade {
+  align-items: center;
+  gap: 16px;
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, #f5a623 28%, var(--wb-line));
+  border-radius: 12px;
+  background: color-mix(in srgb, #f5a623 7%, var(--c));
+}
+.org .org-upgrade__copy { flex: 1; min-width: 0; }
+.org .org-upgrade__copy strong {
+  display: block;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.org .org-upgrade__copy p { margin-top: 4px; color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.6; }
+.org .org-upgrade__err { color: var(--wb-btn-danger, #ff3b30) !important; }
+.org .org-upgrade > .a-btn { flex: none; }
+.org .org__hint { padding: 16px 4px; color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.55; }
+.org > .org__hint { text-align: center; }
+.org .org__hint--err { color: var(--wb-btn-danger, #ff3b30); font-size: 13px; }
+.org .org__hint--err:has(> strong) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--wb-btn-danger-line, #f3c2c0);
+  border-radius: 12px;
+  background: var(--wb-btn-danger-hover, #fdf1f1);
+  color: var(--wb-btn-danger, #ff3b30);
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+}
+.org .org__hint--err:has(> strong) strong { font-size: 13px; font-weight: 600; line-height: 1.5; }
+.org .org__hint--err:has(> strong) p { margin: 0; color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.6; }
+.org .org__hint--err:has(> strong) .a-btn { margin-top: 4px; }
+.org .org__dcard .org__hint:not(.org__hint--err) {
+  padding: 18px 16px;
+  border: 1px dashed var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-subtle, #86868b);
+  font-size: 12px;
+  text-align: center;
+}
+.org .org__mhead { gap: 12px; margin-bottom: 12px; }
+.org .org__mhead h3 {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.org .org__mhead h3 .org__meta { color: var(--wb-subtle, #86868b); font-size: 12px; font-weight: 400; }
+.org .org__mhead-actions { gap: 8px; }
+.org .org-repo-map__hint { margin: 0 0 10px; color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.55; }
+.org .org-repo-map__hint--legacy {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, #f5a623 26%, var(--wb-line));
+  border-radius: 8px;
+  background: color-mix(in srgb, #f5a623 7%, var(--c));
+  color: var(--org-warn-ink);
+  font-weight: 500;
+}
+.org .org-repo-section { margin-bottom: 10px; }
+.org .org-repo-section--org {
+  padding: 12px 14px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--wb-side, #f7f7f8);
+}
+.org .org-repo-section__head { margin-bottom: 8px; }
+.org .org-repo-section__title { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.org .org__repolist { gap: 8px; }
+.org .org__repolist-empty {
+  padding: 16px 14px;
+  border: 1px dashed var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-subtle, #86868b);
+  font-size: 12px;
+}
+.org .org-repo {
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c);
+  box-shadow: none;
+  transition: background-color .14s ease, border-color .14s ease;
+}
+.org .org-repo:hover {
+  border-color: var(--wb-field-line, #e3e3e7);
+  background: var(--wb-side, #f7f7f8);
+  transform: none;
+  box-shadow: none;
+}
+.org .org-repo--org { border-color: var(--wb-line, #ececee); background: var(--c); box-shadow: none; }
+.org .org-repo--org:hover { border-color: var(--wb-field-line, #e3e3e7); background: var(--wb-side, #f7f7f8); }
+.org .org-repo__icon {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+}
+.org .org-repo__name { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.org .org-repo__meta { color: var(--wb-subtle, #86868b); font-size: 12px; }
+.org .org-repo__purpose { color: var(--wb-muted, #6e6e73); font-size: 12px; line-height: 1.55; }
+.org .org-repo-map__branch,
+.org .org-repo-map__branch-hint { color: var(--wb-muted, #6e6e73); font-size: 12px; }
+.org .org-repo-map__branch--unset { color: var(--wb-subtle, #86868b); opacity: 1; }
+.org .org-repo__branch-select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 12px;
+}
+.org .org-repo-map__tag,
+.org .org-repo-map__status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.org .org-repo-map__status--ready {
+  border-color: color-mix(in srgb, #34c759 28%, var(--wb-line));
+  background: color-mix(in srgb, #34c759 9%, var(--c));
+  color: color-mix(in srgb, #34c759 60%, var(--wb-ink));
+}
+.org .org-repo-map__status--analyzing,
+.org .org-repo-map__status--queued {
+  border-color: color-mix(in srgb, var(--wb-blue, #0071e3) 22%, transparent);
+  background: color-mix(in srgb, var(--wb-blue, #0071e3) 8%, var(--c));
+  color: var(--wb-blue, #0071e3);
+}
+.org .org-repo-map__status--failed {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: var(--wb-btn-danger-hover, #fdf1f1);
+  color: var(--wb-btn-danger, #ff3b30);
+}
+.org .org-repo__link,
+.org .org-repo__link--btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: none;
+}
+.org .org-repo__link:hover,
+.org .org-repo__link--btn:hover {
+  border-color: var(--wb-field-line, #e3e3e7);
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-ink, #1d1d1f);
+}
+.org .org__mrow {
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.org .org__mrow:last-child { padding-bottom: 2px; border-bottom: 0; }
+.org .org__mavatar {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 50%;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+}
+.org .org__mname { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; line-height: 1.45; }
+.org .org__mrow .org__meta { color: var(--wb-subtle, #86868b); font-size: 12px; }
+.org .org__role {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 4px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.org .org__role.role-owner {
+  border-color: color-mix(in srgb, #34c759 28%, var(--wb-line));
+  background: color-mix(in srgb, #34c759 9%, var(--c));
+  color: color-mix(in srgb, #34c759 60%, var(--wb-ink));
+}
+.org .org__role.role-admin {
+  border-color: color-mix(in srgb, var(--wb-blue, #0071e3) 22%, transparent);
+  background: color-mix(in srgb, var(--wb-blue, #0071e3) 8%, var(--c));
+  color: var(--wb-blue, #0071e3);
+}
+.org .org__dactions { justify-content: flex-start; gap: 8px; padding: 14px 20px !important; }
+</style>
+
+<!-- 创建组织弹窗的控件尺度。AGInput / AGButton 的内部元素只带各自组件的 scopeId，
+     scoped 选择器命中不了，只能放在非 scoped 块里；所有选择器都挂在 .org__form--create
+     或 .org-create__btn 之下，不会落到页面其他表单。 -->
+<style>
+/* 创建组织弹窗外壳：宽度与高度随视口收缩并保持居中，内边距与表单的紧凑尺度对齐。 */
+.a-modal.a-modal--lg:has(.org__form--create) {
+  width: min(720px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(720px, calc(100vh - 48px));
+  border-radius: 14px;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__title {
+  padding: 16px 20px;
+  border-bottom: 1px solid #ececee;
+  color: #1d1d1f;
+  font-size: 15px;
+  font-weight: 700;
+}
+/* 标题文字的字形与行高对齐原型创建空间弹窗的标题栏。 */
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__title-text {
+  color: #1d1d1f;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", helvetica, arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+  letter-spacing: normal;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__close {
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font-weight: 400;
+  line-height: 1;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__close:hover {
+  color: inherit;
+  border: 0;
+  background: none;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
+  padding: 10px 24px;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer {
+  margin-top: 0;
+  padding: 9px 24px;
+  border-top-color: #ececee;
+  gap: 8px;
+}
+/* 弹窗底部按钮取原型通用按钮的尺寸、字重与主次配色。 */
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn {
+  gap: 6px;
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid #ececee;
+  border-radius: 10px;
+  background: #fff;
+  color: #1d1d1f;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", helvetica, arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  transition: background 0.14s, transform 0.05s;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--plain:not(:disabled):hover {
+  border-color: #ececee;
+  background: #ececee;
+  color: #1d1d1f;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--plain:not(:disabled):active {
+  transform: scale(0.98);
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--primary {
+  border-color: #1d1d1f;
+  background: #1d1d1f;
+  color: #fff;
+}
+.a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn--primary:not(:disabled):hover {
+  border-color: #000;
+  background: #000;
+  color: #fff;
+}
+
+.org__form--create .a-field {
+  gap: 3px;
+}
+.org__form--create .a-field > .a-field__label {
+  color: #6e6e73;
+  font-size: 12px;
+  font-weight: 600;
+}
+.org__form--create .a-field .a-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 11px;
+  border: 1px solid #ececee;
+  border-radius: 8px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 13px;
+}
+.org__form--create .a-field .a-input::placeholder {
+  color: #86868b;
+}
+.org__form--create .a-field .a-input:focus {
+  border-color: #0071e3;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.org__form--create .a-field .a-input--invalid {
+  border-color: var(--c-danger);
+}
+
+/* 组织仓库区块：与上方字段同一套标签 / 控件尺度。 */
+.org__form--create .repo-create {
+  gap: 10px;
+  padding-top: 10px;
+  border-top-color: #ececee;
+}
+.org__form--create .repo-create__title {
+  color: #1d1d1f;
+  font-size: 14px;
+  font-weight: 700;
+}
+.org__form--create .repo-create__sub {
+  font-size: 12px;
+  color: #86868b;
+}
+.org__form--create .repo-create__field {
+  gap: 3px;
+}
+.org__form--create .repo-create__field > label {
+  color: #6e6e73;
+  font-size: 12px;
+  font-weight: 600;
+}
+.org__form--create .repo-create__hint {
+  font-size: 11px;
+  color: #86868b;
+}
+.org__form--create .repo-create__hint--warn {
+  color: var(--c-warn, var(--c-text-3));
+}
+.org__form--create .repo-create__empty {
+  padding: 12px;
+  border-color: #e3e3e7;
+  border-radius: 8px;
+  color: #86868b;
+  font-size: 12px;
+}
+.org__form--create .repo-plat,
+.org__form--create .repo-vis__opt {
+  padding: 6px 10px;
+  border-color: #e3e3e7;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+}
+.org__form--create .repo-create__providers {
+  gap: 5px;
+}
+.org__form--create .repo-plat--active,
+.org__form--create .repo-vis__opt--active {
+  border-color: #0071e3;
+  box-shadow: inset 0 0 0 1px #0071e3;
+}
+.org__form--create .repo-plat__acct,
+.org__form--create .repo-plat__off {
+  font-size: 12px;
+}
+.org__form--create .repo-vis__txt b {
+  color: #1d1d1f;
+  font-size: 13px;
+  font-weight: 600;
+}
+.org__form--create .repo-vis__txt em {
+  font-size: 12px;
+  color: #86868b;
+}
+.org__form--create .repo-create .repo-name__input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 11px;
+  border-color: #ececee;
+  border-radius: 8px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 13px;
+}
+.org__form--create .repo-create .repo-name__input:focus {
+  border-color: #0071e3;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+/* 路径行含所有者下拉提示，用最小高度而非固定高度，避免提示换行时被裁。 */
+.org__form--create .repo-create .repo-path {
+  min-height: 0;
+  padding: 3px 8px;
+  border-color: #ececee;
+  border-radius: 8px;
+  background: #fff;
+  gap: 6px;
+}
+.org__form--create .repo-create .repo-path__owner,
+.org__form--create .repo-create .repo-path__input,
+.org__form--create .repo-create .repo-path__fixed {
+  color: #1d1d1f;
+  font-size: 13px;
+}
+.org__form--create .repo-create .repo-path__avatar {
+  width: 20px;
+  height: 20px;
+}
+
+@media (max-width: 600px) {
+  .a-modal.a-modal--lg:has(.org__form--create) {
+    max-height: calc(100vh - 32px);
+  }
+  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__body {
+    padding: 10px 16px;
+  }
+  .a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer {
+    padding: 9px 16px;
+  }
+}
+
+/* ── 组织页通用弹框（添加成员 / 编辑组织 / 关联仓库 / 转移等）：对齐工作台弹窗规范 ── */
+.a-modal:not(.a-modal--lg):has(.org__form) {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, .4);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow: hidden;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__title {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__title-text {
+  color: inherit;
+  font: inherit;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__close {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--wb-muted, #6e6e73);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__close:hover {
+  border: 0;
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__body {
+  padding: 18px 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-y: auto;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer {
+  flex-shrink: 0;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  white-space: nowrap;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease, transform .05s ease;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn--plain:not(:disabled):hover {
+  border-color: var(--wb-line, #ececee);
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn--primary {
+  border-color: var(--wb-ink, #1d1d1f);
+  background: var(--wb-ink, #1d1d1f);
+  color: var(--c);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn--primary:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, #000);
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, #000);
+  color: var(--c);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn--danger {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: var(--c);
+  color: var(--wb-btn-danger, #ff3b30);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn--danger:not(:disabled):hover {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: var(--wb-btn-danger-hover, #fdf1f1);
+  color: var(--wb-btn-danger, #ff3b30);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn:not(:disabled):active {
+  transform: scale(.98);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer .a-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, .45);
+  outline-offset: 1px;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__form { gap: 14px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__form-row { gap: 12px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field { gap: 6px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field label,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-field__label {
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-field { gap: 6px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field input:not([type='checkbox']):not([type='radio']),
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field textarea,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-field .a-input,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-select select,
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__search {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 38px;
+  min-height: 38px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  box-shadow: none;
+  outline: none;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field textarea {
+  height: auto;
+  min-height: 76px;
+  resize: vertical;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .a-select { width: 100%; }
+.a-modal:not(.a-modal--lg):has(.org__form) .a-select select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%2386868b'%3E%3Cpath d='M3.16 5.36a.61.61 0 0 1 .79-.07l.09.07L8 9.32l3.96-3.96a.61.61 0 0 1 .79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4 4.4a.61.61 0 0 1-.79.07l-.09-.07-4.4-4.4a.628.628 0 0 1 0-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 14px 14px;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field input::placeholder,
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field textarea::placeholder,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-field .a-input::placeholder,
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__search::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field input:focus,
+.a-modal:not(.a-modal--lg):has(.org__form) .org__field textarea:focus,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-field .a-input:focus,
+.a-modal:not(.a-modal--lg):has(.org__form) .a-select select:focus,
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__search:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__suggest {
+  margin-top: 4px;
+  max-height: 180px;
+  padding: 4px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c);
+  box-shadow: 0 10px 24px -8px rgba(0, 0, 0, .18);
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__suggest-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 0;
+  border-radius: 8px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org__suggest-item:hover { background: var(--wb-side, #f7f7f8); }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__suggest-name { font-weight: 600; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__form .org__meta { color: var(--wb-subtle, #86868b); font-size: 12px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org__form .org__hint {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  line-height: 1.55;
+  text-align: left;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__list {
+  padding: 4px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+}
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__item { border-radius: 8px; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__item:hover { background: var(--wb-side, #f7f7f8); }
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__name { color: var(--wb-ink, #1d1d1f); font-size: 13px; font-weight: 600; }
+.a-modal:not(.a-modal--lg):has(.org__form) .org-bind__meta { color: var(--wb-subtle, #86868b); font-size: 12px; }
+@media (max-width: 600px) {
+  .a-modal:not(.a-modal--lg):has(.org__form) .a-modal__title { padding: 14px 16px; }
+  .a-modal:not(.a-modal--lg):has(.org__form) .a-modal__body { padding: 14px 16px; }
+  .a-modal:not(.a-modal--lg):has(.org__form) .a-modal__footer { padding: 12px 16px; }
+}
+
 </style>

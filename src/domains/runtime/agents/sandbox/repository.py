@@ -83,11 +83,19 @@ class SandboxRepository:
             log.warning(f"repository: query_runtime_info failed: {e}")
         return {}
 
-    def query_sandbox_template(self, engine_name: str, runtime_id: int | None = None) -> tuple[str, str]:
+    def query_sandbox_template(self, engine_name: str, runtime_id: int | None = None,
+                               provider_id: str = "") -> tuple[str, str]:
+        """解析 (template_id, platform)。
+
+        ``provider_id`` 非空 = 按任务 provider 作用域解析：候选只认同 provider 的
+        模板行，且不再回退到「任意启用 provider」——跨 provider 取模板会让任务
+        拿到别的平台模板 id（Issue #24：DevBox 任务被次 provider 的失效模板拖失败）。
+        """
         try:
             db, db_lock = self._get_session()
             with db_lock:
                 c = db.cursor()
+                _scope_pid = str(provider_id or "").strip()
                 if engine_name:
                     from src.domains.runtime.agents.sandbox.backends import get_cloud_platforms, get_adapter
                     _cloud_platforms = sorted(
@@ -98,6 +106,9 @@ class SandboxRepository:
                         from src.domains.mgmt import public as _mg_tpl
                         _prio = {p_: i for i, p_ in enumerate(_cloud_platforms)}
                         _cands = _mg_tpl.sandbox_template_candidates(f'%"{engine_name}"%')
+                        if _scope_pid:
+                            _cands = [x for x in (_cands or [])
+                                      if str(x[1] or "") == _scope_pid]
                         if _cands:
                             _exact = f'["{engine_name}"]'
                             _platform_cache: dict[str, str] = {}
@@ -115,6 +126,10 @@ class SandboxRepository:
                             _tied = [x for x in _cands if _rank(x) == _best_rank]
                             _top = max(_tied, key=lambda x: str(x[3] or ""))
                             return _top[0] or "", _platform(_top) or ""
+                if _scope_pid:
+                    # 作用域内无可用模板：返回空，由调用方判 provider 不可用，
+                    # 绝不跨 provider 兜底（否则就是本次事故的「次 provider」）。
+                    return "", ""
                 from src.domains.runtime.agents.sandbox.backends import get_cloud_platforms as _get_cp
                 _cloud_list = _get_cp()
                 if not _cloud_list:

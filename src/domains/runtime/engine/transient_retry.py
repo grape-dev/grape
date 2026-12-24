@@ -369,14 +369,14 @@ def _has_push_evidence(cmd: str) -> bool:
 def has_write_evidence(tool_uses, result_text: str) -> bool:
     if result_text:
         try:
-            from src.api.event_store import parse_agent_output_json
+            from src.domains.runtime.event_store import parse_agent_output_json
             _out = parse_agent_output_json(result_text)
             if _out and _out.get("actions") and _out.get("conclusion"):
                 return True
         except Exception:
             pass
     try:
-        from src.api.event_store import _extract_tool_command
+        from src.domains.runtime.event_store import _extract_tool_command
     except Exception:
         _extract_tool_command = None
     for _tu in (tool_uses or []):

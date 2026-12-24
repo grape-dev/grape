@@ -213,7 +213,7 @@ def archive_old_usage(keep_days: int = ARCHIVE_KEEP_DAYS, batch: int = 2000) -> 
         cut_iso = cut.isoformat()
         # 本地格式边界：库侧 datetime('now') 写的是数据库本地时间（生产为 CST）
         try:
-            from src.api.time_utils import normalize_event_time as _nzt
+            from src.kernel.time_utils import normalize_event_time as _nzt
         except Exception:
             _nzt = None
         cut_local = (cut + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")

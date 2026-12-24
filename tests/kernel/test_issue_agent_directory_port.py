@@ -22,10 +22,10 @@ def bound_ports():
 def org_scene(monkeypatch):
     """组织场景:节点 id=org_vod/tag=vod + tag-only qa + disabled coding。"""
     from src.api.session_store import resolve_scene_id as _r
-    from src.api.pipeline_config import get_pipeline_config as _g
+    from src.domains.mgmt.pipeline_config import get_pipeline_config as _g
     monkeypatch.setattr(_r, "__wrapped__", _r, raising=False)
     import src.api.session_store as ss
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(ss, "resolve_scene_id",
                         lambda repo_key, issue_id="": "org_scene_1")
     monkeypatch.setattr(pc, "get_pipeline_config",
@@ -88,7 +88,7 @@ def test_fallback_scene_not_treated_as_real(bound_ports, monkeypatch):
     不符)时必须判「未解析到」——不得把兜底 default 节点当真实绑定,否则五 agent
     全标 dispatchable、按 routing rule 硬交办必被拒。"""
     import src.api.session_store as ss
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(ss, "resolve_scene_id",
                         lambda repo_key, issue_id="": "ghost-scene-xyz")
     monkeypatch.setattr(pc, "get_pipeline_config",

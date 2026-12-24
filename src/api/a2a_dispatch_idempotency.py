@@ -425,7 +425,7 @@ def record_comment_dispatch_skip(repo_key: str, issue_number, agent: str,
               f"body_sha256={body_sha256 or ''} fingerprint={fingerprint} "
               f"existing_seq={_seq} status={(info or {}).get('status', '')}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, event_type or "issue_comment",
             COMMENT_DISPATCH_DUPLICATE_REASON, detail,
@@ -776,7 +776,7 @@ def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
     detail = (f"target={agent} fingerprint={fingerprint} existing_seq={_seq} "
               f"status={(info or {}).get('status', '')}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_FINGERPRINT_DUPLICATE_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -825,7 +825,7 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
               + (f" recoverable={bool(recoverable)}" if recoverable is not None else "")
               + (f" ignorable={bool(ignorable)}" if ignorable is not None else ""))
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", _code, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -848,7 +848,7 @@ def record_pending_review_fallback(repo_key: str, issue_number, agent: str,
               f"pr={pr_number or ''} repository={repository} "
               f"block_code={block_code} fallback={HANDOFF_RESULT_PENDING_REVIEW}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -1024,7 +1024,7 @@ def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
     if _s:
         detail += f" summary={_s[:80]!r}"
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_SOURCE_DUPLICATE_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")

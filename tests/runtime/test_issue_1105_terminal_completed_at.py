@@ -34,9 +34,9 @@ def test_db(monkeypatch):
     """)
     _conn.commit()
     monkeypatch.setattr("src.kernel.session_manager.db", _conn)
-    monkeypatch.setattr("src.api.event_store.db", _conn)
+    monkeypatch.setattr("src.domains.runtime.event_store.db", _conn)
     from src.kernel.session_manager import db_lock
-    monkeypatch.setattr("src.api.event_store.db_lock", db_lock)
+    monkeypatch.setattr("src.domains.runtime.event_store.db_lock", db_lock)
     yield _conn
     _conn.close()
     os.unlink(_tmp.name)
@@ -61,19 +61,19 @@ class TestUpdateEventStatusTerminalCompletedAt:
     """update_event_status 非 failed 终态必须写 completed_at。"""
 
     def test_running_to_completed_sets_completed_at(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 1101, status="running")
         update_event_status(1101, "completed")
         assert _completed_at(test_db, 1101), "#1105: completed 终态必须落 completed_at"
 
     def test_running_to_cancelled_sets_completed_at(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 1102, status="running")
         update_event_status(1102, "cancelled")
         assert _completed_at(test_db, 1102), "#1105: cancelled 终态必须落 completed_at"
 
     def test_existing_completed_at_not_overwritten(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 1103, status="running")
         test_db.execute(
             "UPDATE events SET completed_at='2026-11-01T10:00:00+00:00' WHERE seq=1103")
@@ -87,19 +87,19 @@ class TestUpdateEventCompleteEmptyCompletedAt:
     """update_event_complete 传空 completed_at 时兜底赋值。"""
 
     def test_empty_completed_at_backfilled(self, test_db):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 1201, status="running")
         update_event_complete(1201, "completed", exit_code=0, completed_at="", result="ok")
         assert _completed_at(test_db, 1201), "#1105: 空 completed_at 必须兜底赋值"
 
     def test_none_completed_at_backfilled(self, test_db):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 1202, status="running")
         update_event_complete(1202, "failed", exit_code=1)  # completed_at 缺省 ""
         assert _completed_at(test_db, 1202), "#1105: 缺省 completed_at 必须兜底赋值"
 
     def test_explicit_completed_at_kept(self, test_db):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 1203, status="running")
         update_event_complete(1203, "completed", completed_at="2026-11-02T09:00:00+00:00")
         assert _completed_at(test_db, 1203) == "2026-11-02T09:00:00+00:00"

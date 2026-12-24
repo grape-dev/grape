@@ -13,6 +13,10 @@ class MgmtService(ABC):
     """管理域服务契约——供 Runtime（Event/Worker）与 Insight 调用。"""
 
     @abstractmethod
+    def authz_check(self, payload: dict) -> dict:
+        """授权 PDP 判定（只读语义；mgmt 本地执行，远端经 GSB authz/check）。"""
+
+    @abstractmethod
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         """B 校验 webhook token——返回 repo_key, webhook_token, bot_username, org_id, webhook_id。
 

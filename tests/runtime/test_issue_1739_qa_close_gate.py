@@ -96,14 +96,14 @@ def _issue_row():
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 
 # ===================== 统一判定 =====================
 
 def test_classify_qa_conclusion_text_forms():
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "审查完成：不通过（2 项）") == "fail"
     assert classify_qa_conclusion("completed", "Spec: 1 阻塞 + 2 次要") == "fail"
     assert classify_qa_conclusion("completed", "通过（2 条非阻塞建议）") == "pass"
@@ -114,14 +114,14 @@ def test_classify_qa_conclusion_text_forms():
 
 def test_classify_qa_conclusion_cancelled_is_fail():
     """Spec：status=cancelled 视为未通过，不得放行自动关闭。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("cancelled", "") == "fail"
     assert classify_qa_conclusion("canceled", "") == "fail"
 
 
 def test_classify_qa_conclusion_negation_forms():
     """否定语境不得误判 fail，“无法通过”不得误判 pass。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "无失败，0 failure，无阻塞") != "fail"
     assert classify_qa_conclusion("completed", "no fixes required") != "fail"
     assert classify_qa_conclusion("completed", "no failures") != "fail"
@@ -132,7 +132,7 @@ def test_classify_qa_conclusion_negation_forms():
 
 def test_qa_gate_blocks_completed_but_failed_text():
     _clear_annotation_cache()
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="PR #9 审查完成：不通过（1 项阻塞）")
     info = qa_gate_check(_REPO, _NUM)
@@ -142,7 +142,7 @@ def test_qa_gate_blocks_completed_but_failed_text():
 
 
 def test_qa_gate_blocks_cancelled_event():
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     _clear_annotation_cache()
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="")
@@ -158,13 +158,13 @@ def test_qa_gate_blocks_cancelled_event():
 
 def test_qa_gate_ignores_other_pipeline_events():
     """跨流水线（不同 scene_id）的 qa 结论不得误拦当前流水线。"""
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     _clear_annotation_cache()
     _seed(scene_id="scene-A")
     _add_event("qa", "completed", "pass，无阻塞", scene_id="scene-A")
     _add_event("qa", "failed", "不通过", scene_id="scene-B")
     _cfg = {"nodes": [{"id": "qa", "next": "done"}]}
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_cfg):
         info = qa_gate_check(_REPO, _NUM)
     assert info["qa_present"] is True
     assert info["blocked"] is False, info
@@ -173,7 +173,7 @@ def test_qa_gate_ignores_other_pipeline_events():
 # ===================== 自动结单 =====================
 
 def test_auto_finalize_blocked_when_qa_failed_status():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _clear_annotation_cache()
     _seed()
     _seed_events({**_ALL_COMPLETED, "qa": "failed"}, qa_result="[skill_mismatch] qa 未执行")
@@ -187,7 +187,7 @@ def test_auto_finalize_blocked_when_qa_failed_status():
 
 
 def test_auto_finalize_blocked_when_qa_completed_but_failed_text():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _clear_annotation_cache()
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="PR #9 审查完成：不通过（1 项阻塞）")
@@ -206,7 +206,7 @@ def test_auto_finalize_blocked_when_qa_completed_but_failed_text():
 
 
 def test_finalize_to_pending_review_when_qa_passed():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _clear_annotation_cache()
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="pass，无 Critical/Required")
@@ -224,7 +224,7 @@ def test_finalize_to_pending_review_when_qa_passed():
 
 
 def test_finalize_to_pending_review_when_pipeline_has_no_qa_node():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _clear_annotation_cache()
     _seed()
     _seed_events({k: v for k, v in _ALL_COMPLETED.items() if k != "qa"})
@@ -232,7 +232,7 @@ def test_finalize_to_pending_review_when_pipeline_has_no_qa_node():
         {"id": "vod", "next": "issue"}, {"id": "issue", "next": "coding"},
         {"id": "coding", "next": "sre"}, {"id": "sre", "next": "done"},
     ]}
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_no_qa_cfg), \
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_no_qa_cfg), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _inst = _cli.return_value
         _inst.get_issue_state.return_value = "open"
@@ -247,7 +247,7 @@ def test_finalize_to_pending_review_when_pipeline_has_no_qa_node():
 
 def test_review_pass_done_rejected_for_agents():
     """人工闸：agent 调 review-pass target=done 一律拒绝（不论 QA 结论）。"""
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _clear_annotation_cache()
     _seed(status="processing", stage="sre")
     with db_lock:
@@ -263,7 +263,7 @@ def test_review_pass_done_rejected_for_agents():
 
 def test_review_pass_processing_not_blocked_when_qa_failed():
     """qa 失败后继续处理（resume）不应被门禁阻断。"""
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _clear_annotation_cache()
     _seed(status="processing", stage="coding")
     with db_lock:
@@ -291,7 +291,7 @@ def test_create_pull_forces_auto_close_false_when_qa_failed():
         captured["payload"] = body
         return {"number": 9, "html_url": "https://example/9"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch.object(git_repo_api, "_provider", "gitcode"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -314,7 +314,8 @@ def test_annotation_dedupes_by_existing_remote_marker():
     _clear_annotation_cache()
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过")
-    from src.api import git_repo_api, qa_gate
+    from src.domains.runtime import qa_gate
+    from src.api import git_repo_api
     from src.api.git_repo_api import PRCreateBody, create_pull
 
     _info = qa_gate.qa_gate_check(_REPO, _NUM)
@@ -323,7 +324,7 @@ def test_annotation_dedupes_by_existing_remote_marker():
     def _fake_vcs_req(provider, method, url, token, body=None):
         return {"number": 9}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _cli.return_value.list_issue_comments.return_value = [
@@ -349,7 +350,7 @@ def test_create_pull_keeps_auto_close_true_when_qa_passed():
         captured["payload"] = body
         return {"number": 9}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient"):
         create_pull("org", "issue1739", PRCreateBody(
@@ -379,7 +380,7 @@ def test_merge_blocked_when_qa_failed():
                     "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.get_pull_base", return_value={"ref": "weekly-mys", "sha": "b"}), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
@@ -414,7 +415,7 @@ def test_merge_blocked_by_pr_issue_association_without_body_ref():
                     "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.get_pull_base", return_value={"ref": "weekly-mys", "sha": "b"}), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
@@ -449,7 +450,7 @@ def test_merge_fail_open_on_pr_detail_upstream_error():
     def _record_gate_log(*a, **k):
         captured["log"] = a
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.get_pull_base", return_value={"ref": "weekly-mys", "sha": "b"}), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
@@ -464,7 +465,7 @@ def test_merge_fail_open_on_pr_detail_upstream_error():
 
 def test_classify_qa_conclusion_trailing_negation_forms():
     """英文“critical: none / not required / required: none”不得误判 fail。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "critical: none") != "fail"
     assert classify_qa_conclusion("completed", "not required") != "fail"
     assert classify_qa_conclusion("completed", "required: none") != "fail"
@@ -473,7 +474,7 @@ def test_classify_qa_conclusion_trailing_negation_forms():
 
 def test_qa_gate_fail_open_on_scene_resolve_error():
     """场景解析异常必须放行，不得退化为 default 流水线判定。"""
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
     _clear_annotation_cache()
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过")
@@ -524,7 +525,7 @@ def test_create_pull_annotates_all_failed_issues():
     def _fake_vcs_req(provider, method, url, token, body=None):
         return {"number": 9}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _cli.return_value.list_issue_comments.return_value = []
@@ -556,7 +557,7 @@ def test_merge_annotates_all_failed_issues():
                     "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.get_pull_base", return_value={"ref": "weekly-mys", "sha": "b"}), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
@@ -577,7 +578,7 @@ def test_merge_annotates_all_failed_issues():
 
 def test_classify_qa_conclusion_chinese_negated_pass_is_fail():
     """中文否定式通过（没有/没/未/不）不得被“通过”吞成 pass。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "没有通过测试") == "fail"
     assert classify_qa_conclusion("completed", "没通过") == "fail"
     assert classify_qa_conclusion("completed", "没有通过") == "fail"
@@ -588,7 +589,7 @@ def test_classify_qa_conclusion_chinese_negated_pass_is_fail():
 
 def test_classify_qa_conclusion_chinese_trailing_negation():
     """中文后置否定（阻塞为零 / 阻塞 0 / 无不通过项）不得误判 fail。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "阻塞为零") != "fail"
     assert classify_qa_conclusion("completed", "阻塞 0") != "fail"
     assert classify_qa_conclusion("completed", "无不通过项") != "fail"
@@ -623,7 +624,7 @@ def test_create_pull_gates_and_annotates_when_auto_close_default_false():
     def _fake_vcs_req(provider, method, url, token, body=None):
         return {"number": 9}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _cli.return_value.list_issue_comments.return_value = []
@@ -653,9 +654,9 @@ def test_github_create_pull_keeps_closes_when_qa_passed():
         captured["payload"] = body
         return {"number": 1094}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
-            patch("src.api.qa_gate.collect_qa_failures", return_value=[]), \
+            patch("src.domains.runtime.qa_gate.collect_qa_failures", return_value=[]), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient"):
         create_pull("org", "issue1739", PRCreateBody(
             title="feat: #1739 test", head="feat/issue-1739", base="weekly-mys",
@@ -683,11 +684,11 @@ def test_github_create_pull_downgrades_to_related_when_qa_failed():
     _info = {"blocked": True, "qa_present": True, "event_seq": 1,
              "status": "completed", "conclusion": "fail",
              "reason": "审查完成：不通过"}
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
-            patch("src.api.qa_gate.collect_qa_failures",
+            patch("src.domains.runtime.qa_gate.collect_qa_failures",
                   return_value=[{"issue": _NUM, "info": _info}]), \
-            patch("src.api.qa_gate.annotate_qa_failures"), \
+            patch("src.domains.runtime.qa_gate.annotate_qa_failures"), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient"):
         create_pull("org", "issue1739", PRCreateBody(
             title="feat: #1739 test", head="feat/issue-1739", base="weekly-mys",
@@ -701,15 +702,15 @@ def test_github_create_pull_downgrades_to_related_when_qa_failed():
 
 def test_pr_link_uses_provider_specific_path():
     """GitCode 关联 PR 链接必须用 /merge_requests/{n}（/pull 会 404）。"""
-    from src.api.qa_gate import _pr_link
+    from src.domains.runtime.qa_gate import _pr_link
     assert _pr_link(_REPO, 1094).endswith("/merge_requests/1094")
     assert _pr_link("github:org/issue1739", 1094).endswith("/pull/1094")
 
 
 def test_review_pass_done_skips_qa_gate_entirely():
     """人工闸：target=done 直接拒绝，连 QA 门禁都不查（不做无意义标注）。"""
-    from src.api import qa_gate
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime import qa_gate
+    from src.domains.runtime.issues_center import _review_pass
     _clear_annotation_cache()
     _seed(status="processing", stage="sre")
     with db_lock:
@@ -742,7 +743,7 @@ def test_merge_reuses_single_pull_detail_request():
                     "base": {"ref": "weekly-mys", "sha": "b"}}
         return {"merged": True, "sha": "abc"}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
             patch("src.api.merge_gate.run_merge_gate", return_value={"decision": "passed"}), \
             patch("src.api.merge_gate.run_post_merge_gate", return_value={"decision": "passed"}), \
@@ -758,7 +759,7 @@ def test_merge_reuses_single_pull_detail_request():
 
 def test_classify_qa_conclusion_partial_negation_is_fail():
     """部分否定/未达标句式表示 QA 未通过，不得误判 pass 绕过门禁。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "未全部通过", "没有全部通过", "未完全通过", "未能全部通过",
         "通过率未达 100%", "未达到通过标准",
@@ -771,7 +772,7 @@ def test_classify_qa_conclusion_partial_negation_is_fail():
 
 def test_classify_qa_conclusion_partial_pass_positive_stays_pass():
     """真正的全量通过仍判 pass（避免把“全部通过/所有测试通过”误伤为 fail）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "全部通过") == "pass"
     assert classify_qa_conclusion("completed", "所有测试通过") == "pass"
     assert classify_qa_conclusion("completed", "all tests passed") == "pass"
@@ -780,7 +781,7 @@ def test_classify_qa_conclusion_partial_pass_positive_stays_pass():
 
 def test_classify_qa_conclusion_required_fixes_none_not_fail():
     """英文后置否定带前置修饰（required fixes: none）不得误判 fail。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion("completed", "required fixes: none") != "fail"
     assert classify_qa_conclusion("completed", "blocking issues: none") != "fail"
     assert classify_qa_conclusion("completed", "required fixes: 2") == "fail"
@@ -790,7 +791,7 @@ def test_classify_qa_conclusion_required_fixes_none_not_fail():
 
 def test_classify_qa_conclusion_reversed_unmet_standard_is_fail():
     """反向语序/部分否定（未达到 100% 通过率 / 测试未全通过）必须判 fail，不得被“通过”吞掉。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "未达到 100% 通过率", "未达到100%通过率", "测试未全通过",
         "未达到验收标准", "通过率未达到100%",
@@ -803,7 +804,7 @@ def test_classify_qa_conclusion_reversed_unmet_standard_is_fail():
 
 def test_classify_qa_conclusion_post_negation_count_zero_not_fail():
     """后置定量否定（未通过 0 项 / 0 tests failed）表示无未通过项，不得误判 fail。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _not_fail = [
         "未通过 0 项", "未通过项 0", "失败 0 项",
         "0 tests failed", "no tests failed",
@@ -820,7 +821,7 @@ def test_classify_qa_conclusion_zero_count_negation_not_fail():
     Issue CS3-08：零项段剔除后须先 _QA_NEGATION_RE.sub 再判失败词，
     否则「0 项（Critical），无违规」残留「违规」被误读为真实失败命中。
     """
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _pass_cases = [
         "0 项（Critical），无违规",
         "Spec 0 项，无需修复",
@@ -833,7 +834,7 @@ def test_classify_qa_conclusion_zero_count_negation_not_fail():
 
 def test_classify_qa_conclusion_pass_rate_non_full_is_fail():
     """中文“通过率非 100%”变体（不是/不足/未满/低于/仅/只）必须判 fail，不得绕过门禁。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "通过率不是100%", "通过率不足100%", "通过率未满100%", "通过率低于100%",
         "通过率不是 100%", "通过率不足 100 %", "通过率仅为80%", "通过率只有50%",
@@ -846,7 +847,7 @@ def test_classify_qa_conclusion_pass_rate_non_full_is_fail():
 
 def test_classify_qa_conclusion_english_auxiliary_and_fail_nouns_is_fail():
     """英文部分否定含助动词/介词、失败名词复数/进行时均须判 fail，不得 fail-open。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "not all tests have passed", "not all of the tests passed",
         "not all of the tests have passed",
@@ -872,9 +873,9 @@ def test_github_create_pull_respects_explicit_auto_close_false():
         captured["payload"] = body
         return {"number": 1094}
 
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+    with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), patch("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
-            patch("src.api.qa_gate.collect_qa_failures", return_value=[]), \
+            patch("src.domains.runtime.qa_gate.collect_qa_failures", return_value=[]), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient"):
         create_pull("org", "issue1739", PRCreateBody(
             title="feat: #1739 test", head="feat/issue-1739", base="weekly-mys",
@@ -923,7 +924,7 @@ def test_list_issue_comments_stops_when_upstream_ignores_page():
 
 def test_annotation_cache_is_lru_and_bounded():
     """进程内标注缓存按 LRU 淘汰最久未使用项，且不无界增长。"""
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
     _orig_max = qa_gate._ANNOTATED_MAX
     try:
@@ -946,7 +947,7 @@ def test_annotation_cache_is_lru_and_bounded():
 
 def test_classify_qa_conclusion_real_qa_summaries_are_fail():
     """本 Issue 真实 qa 事件 result：项数汇总型失败结论必须判 fail（AC1 不可绕过）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _real_fail_results = [
         # seq 62266
         "Standards: 发现 3 项（merge fail-open 失效、标注去重仅进程内、门禁样板重复）；"
@@ -981,7 +982,7 @@ def test_classify_qa_conclusion_real_qa_summaries_are_fail():
 
 def test_classify_qa_conclusion_real_pass_summary_stays_pass():
     """项数为 0 / 明确通过的真实汇总结论仍判 pass（不得误伤 AC3）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     assert classify_qa_conclusion(
         "completed",
         "Standards: 0 硬违规；Spec: 0 项；结论：通过；merge-danger: none") == "pass"
@@ -990,7 +991,7 @@ def test_classify_qa_conclusion_real_pass_summary_stays_pass():
 
 def test_classify_qa_conclusion_standards_only_summary_is_fail():
     """仅有 Standards 轴失败项时也必须判 fail（Standards-only 汇总不可放行）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "Standards: 3 项（命名不规范、样板重复、缺换行）；Spec: 0 项",
         "Standards: 3 项（命名不规范、样板重复、缺换行）；Spec: 0 项；结论：通过",
@@ -1002,7 +1003,7 @@ def test_classify_qa_conclusion_standards_only_summary_is_fail():
 
 def test_classify_qa_conclusion_explicit_pass_with_low_suggestions_is_pass():
     """显式通过 + 仅建议/低判断项汇总不应误拦（AC3）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _pass_cases = [
         "Spec: 1 项建议（命名可优化）；结论：通过",
         "Spec: 2 项（低：文档措辞建议）；结论：通过",
@@ -1014,7 +1015,7 @@ def test_classify_qa_conclusion_explicit_pass_with_low_suggestions_is_pass():
 
 def test_classify_qa_conclusion_english_quantifier_negation_is_fail():
     """英文量词否定（none/no/0 ... passed / not all of them passed）必须判 fail。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _fail_cases = [
         "none of the tests passed", "no tests passed", "0 tests passed",
         "not all of them passed", "not all of them have passed",
@@ -1028,7 +1029,7 @@ def test_classify_qa_conclusion_english_quantifier_negation_is_fail():
 
 def test_classify_qa_conclusion_zero_failure_rate_is_pass():
     """失败率为 0 / 失败数为 0 表示全量通过，不得误判 fail（AC3）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     _pass_cases = [
         "失败率为0", "失败率为 0%", "失败率0%", "失败数为 0", "0% 的失败率",
     ]
@@ -1041,7 +1042,7 @@ def test_classify_qa_conclusion_zero_failure_rate_is_pass():
 def test_qa_gate_prefers_structured_conclusion_over_result_text():
     """优先读取事件归档结构化 conclusion：result 显示通过、结构化结论为失败时仍须阻断。"""
     _clear_annotation_cache()
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     _seed()
     with db_lock:
         c = db.cursor()
@@ -1060,7 +1061,7 @@ def test_qa_gate_prefers_structured_conclusion_over_result_text():
 def test_qa_gate_uses_structured_next_step_when_conclusion_empty():
     """结构化 conclusion 为空时，next_step=a2a_coding 表示需修复，兜底判 fail。"""
     _clear_annotation_cache()
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     _seed()
     with db_lock:
         c = db.cursor()
@@ -1077,7 +1078,7 @@ def test_qa_gate_uses_structured_next_step_when_conclusion_empty():
 def test_qa_gate_structured_pass_does_not_block():
     """结构化结论为通过（Spec 0 项）时正常放行。"""
     _clear_annotation_cache()
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     _seed()
     with db_lock:
         c = db.cursor()

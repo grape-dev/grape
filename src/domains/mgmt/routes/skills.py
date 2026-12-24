@@ -1,4 +1,5 @@
 """Skills 路由：列表、上传、删除、个人技能转仓库技能"""
+from src.kernel.audit.decorators import audited
 
 from src.kernel.domain_db import cursor as _domain_cursor
 import io as _io
@@ -1045,6 +1046,7 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         return {"skills": skills, "total": total, "page": page, "page_size": page_size}
     return {"skills": skills}
 @router.post("/{skill_id}/like", operation_id="skills_like_toggle", summary="Toggle skill like", description="Toggles a skill like.")
+@audited
 def toggle_skill_like(skill_id: int, user: dict = Depends(require_no_session_token)):
     """点赞 toggle：已赞→取消，未赞→点赞"""
     from src.kernel.session_manager import db, db_lock
@@ -1612,6 +1614,7 @@ def list_skill_comments(skill_id: Annotated[int, Path(description="技能 id（�
 
 
 @router.post("/by-id/{skill_id}/comments", operation_id="skills_comments_create", summary="Post skill comment", description="Posts a plain-text user comment (login required, max 1000 chars).")
+@audited
 def create_skill_comment(skill_id: int, body: dict,
                          user: dict = Depends(require_no_session_token)):
     """发表技能评论（D11）：纯文本，限 1000 字。"""
@@ -1642,6 +1645,7 @@ def create_skill_comment(skill_id: int, body: dict,
 
 
 @router.post("/upload", operation_id="skills_upload", summary="Upload skill (user personal / repo)", description="Uploads a skill ZIP. scope=user stores a personal skill; scope=repo requires repo. agent_type is required.")
+@audited
 async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_current_user_or_api_key),
                        scope: str = Form("user"), repo: str = Form(""), agent_type: str = Form(""),
                        category_id: int = Form(0), cat_l1_id: int = Form(0),
@@ -1841,6 +1845,7 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 @router.delete("/by-id/{skill_id}", operation_id="skills_delete", summary="Delete skill", description="Deletes a skill by id after an ownership check. official undeletable; user=owner; repo=managed by caller.")
+@audited
 def delete_skill_by_id(skill_id: int, user: dict = Depends(require_no_session_token),
                         scope: str = "user", repo: str = ""):
     """删除技能——按主键 id 精确查询，查到后做归属校验，再删除。
@@ -1925,6 +1930,7 @@ VALID_SKILL_AGENT_TYPES = {"vod", "issue", "coding", "qa", "sre", "chat", "auto"
 @router.post("/by-id/{skill_id}/update", operation_id="skills_update",
              summary="Replace a skill package with a new ZIP (Issue #561)",
              description="Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo. Session tokens (tk_/tko_) may only update repo-scoped skills whose owner is their bound repository (Issue #219 write scope).")
+@audited
 async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
                              user: dict = Depends(get_current_user_or_api_key),
                              agent_type: str = Form(""), category_id: str = Form(""),
@@ -2139,6 +2145,7 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
 @router.patch("/{skill_id}", operation_id="skills_patch_meta",
               summary="Skill metadata edit without re-uploading the package",
               description="Issue #3202: updates tags/summary/description/category/agent_type in place. Issue #3855: official skills allow display_name edits by platform admins only (other fields and non-admin callers 403); user skills require ownership; repo skills require the caller to manage the repo. Refreshes updated_at without creating a new version row.")
+@audited
 def patch_skill_meta(skill_id: int, body: dict = Body(...),
                      user: dict = Depends(require_no_session_token_or_admin)):
     """免传包更新技能元信息（C8）：tags/summary/description/category/agent_type。
@@ -2318,6 +2325,7 @@ class ConvertSkillRequest(BaseModel):
     source_scope: str = "user"  # 源技能 scope：user 或 repo（默认 user 兼容旧调用）
 
 @router.post("/convert", operation_id="skills_convert", summary="Convert skill (cross scope)", description="Copies a skill between personal(user) and repo scope; the original record and directory are kept (copy, not move).")
+@audited
 def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_session_token)):
     """将技能在个人(scope=user)与仓库(scope=repo)之间双向复制。
 
@@ -2857,6 +2865,7 @@ def _drop_source_and_warm_cache(storage, src_key: str, dst_key: str, skill_id: i
 @router.post("/by-id/{skill_id}/convert", operation_id="skills_convert_scope",
              summary="Convert skill scope in place (user ↔ repo)",
              description="Issue #3976: moves a skill between personal(user) and repo scope in place, keeping the skill id, version history, scene references and likes. official skills are read-only.")
+@audited
 def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
                         user: dict = Depends(require_no_session_token)):
     """原地改 scope：校验 → 复制存储对象 → 更新归属 → 删除旧对象；失败回滚新对象。"""
@@ -2898,6 +2907,7 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
 @router.post("/by-id/{skill_id}/copy-to-repo", operation_id="skills_copy_to_repo",
              summary="Copy a personal skill to a repo skill",
              description="Issue #6499: one-click repair for a repo scene referencing a user-scope skill. Copies a personal skill into the target repo as a repo-scope skill (the source personal skill is kept). Idempotent: returns the existing repo skill when one with the same name already exists.")
+@audited
 def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
                        user: dict = Depends(require_no_session_token)):
     """Issue #6499：个人技能一键复制为仓库级技能（场景 scope 冲突的修复动作）。
@@ -2992,6 +3002,7 @@ def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
 @router.put("/by-id/{skill_id}/content", operation_id="skills_save_content",
             summary="Save personal skill SKILL.md without bumping version",
             description="Issue #3976: replaces the SKILL.md inside a personal skill package in place. Refreshes content_hash/updated_at but does NOT write a version row. official/repo skills are read-only.")
+@audited
 def save_skill_content(skill_id: int, body: SkillContentRequest,
                        user: dict = Depends(require_no_session_token)):
     """在线保存个人技能 SKILL.md：只替换包内正文与内容指纹，版本号不递增。"""
@@ -3054,6 +3065,7 @@ def save_skill_content(skill_id: int, body: SkillContentRequest,
 @router.post("/by-id/{skill_id}/ai-fill", operation_id="skills_ai_fill",
              summary="Suggest skill metadata from SKILL.md via platform LLM",
              description="Issue #3976: reads the skill's SKILL.md and asks the platform LLM to suggest summary/description/five intro slots/tags. Returns suggestions only (nothing persisted). official skills are read-only.")
+@audited
 async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
                              user: dict = Depends(require_no_session_token)):
     """AI 填写：读 SKILL.md → 平台 LLM → 返回结构化建议（不落库）。

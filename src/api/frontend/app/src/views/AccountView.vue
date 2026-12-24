@@ -1,23 +1,56 @@
 <template>
   <div class="ac">
-    <div class="cd">
-      <div class="cd-h">
-        <h2>{{ t('center_title') }}</h2>
-        <button class="bt bt-o ac__back" @click="G.app._accountGoBack()">
-          {{ t('back_to_workspace_btn') }}
-        </button>
+    <div class="ac__head">
+      <div>
+        <h1>{{ t('center_title') }}</h1>
+        <p>{{ t('center_desc') }}</p>
       </div>
-      <div class="stabs">
+    </div>
+    <div class="ac__layout">
+      <nav class="stabs ac__nav">
         <a
           v-for="tb in tabs"
           :key="tb.id"
           :class="{ ac: tab === tb.id }"
           @click="switchTab(tb.id)"
-          >{{ tb.label }}</a
         >
-      </div>
-      <div id="accountTabContent">
-        <div v-if="tabLoading" class="loading">{{ t('loading') }}</div>
+          <svg class="ac__nav-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <template v-if="tb.id === 'profile'">
+              <circle cx="12" cy="8" r="4" />
+              <path d="M4 21c0-4.2 3.6-6.5 8-6.5s8 2.3 8 6.5" />
+            </template>
+            <template v-else-if="tb.id === 'security'">
+              <rect x="4" y="10" width="16" height="10" rx="2" />
+              <path d="M8 10V7a4 4 0 018 0v3" />
+            </template>
+            <template v-else-if="tb.id === 'credentials'">
+              <circle cx="7.5" cy="15.5" r="4.5" />
+              <path d="M10.8 12.2 20 3M15.5 7.5l3 3L22 7l-3-3" />
+            </template>
+            <template v-else-if="tb.id === 'llm'">
+              <rect x="6" y="6" width="12" height="12" rx="2" />
+              <path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" />
+            </template>
+            <template v-else-if="tb.id === 'appearance'">
+              <path
+                d="M12 22a10 10 0 1 1 10-10c0 2.5-2 4-4 4h-1.5a2 2 0 0 0-1.2 3.6c.4.3.7.8.7 1.4a2 2 0 0 1-2 2z"
+              />
+              <circle cx="7.5" cy="10.5" r="1" />
+              <circle cx="12" cy="7.5" r="1" />
+              <circle cx="16.5" cy="10.5" r="1" />
+            </template>
+            <template v-else-if="tb.id === 'im'">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </template>
+            <template v-else>
+              <path d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 7l-3 10" />
+            </template>
+          </svg>
+          <span>{{ tb.label }}</span>
+        </a>
+      </nav>
+      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
+        <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
         <!-- ═══ profile ═══ -->
@@ -255,7 +288,15 @@
                   :title="hwAkRevealed ? t('hide_plaintext') : t('reveal_plaintext')"
                   @click="onRevealClick('ak')"
                 >
-                  {{ hwAkRevealed ? '🙈' : '👁' }}
+                  <svg v-if="hwAkRevealed" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A10.4 10.4 0 0112 5c5 0 9.3 3.1 11 7-1 2.3-2.8 4.3-5 5.6M6.3 6.3A11.9 11.9 0 001 12c1.7 3.9 6 7 11 7 1 0 2-.1 2.9-.4"
+                    />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M1 12c1.7-3.9 6-7 11-7s9.3 3.1 11 7c-1.7 3.9-6 7-11 7S2.7 15.9 1 12z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -276,7 +317,15 @@
                   :title="hwSkRevealed ? t('hide_plaintext') : t('reveal_plaintext')"
                   @click="onRevealClick('sk')"
                 >
-                  {{ hwSkRevealed ? '🙈' : '👁' }}
+                  <svg v-if="hwSkRevealed" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A10.4 10.4 0 0112 5c5 0 9.3 3.1 11 7-1 2.3-2.8 4.3-5 5.6M6.3 6.3A11.9 11.9 0 001 12c1.7 3.9 6 7 11 7 1 0 2-.1 2.9-.4"
+                    />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M1 12c1.7-3.9 6-7 11-7s9.3 3.1 11 7c-1.7 3.9-6 7-11 7S2.7 15.9 1 12z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -380,9 +429,22 @@
           <div class="cd">
             <div class="cd-h">
               <h2>API Keys</h2>
-              <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
-                {{ t('generate_key_btn') }}
-              </button>
+              <div class="ac__keyactions">
+                <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
+                  <option value="today">{{ t('validity_today') }}</option>
+                  <option value="30">{{ t('validity_30') }}</option>
+                  <option value="90">{{ t('validity_90') }}</option>
+                  <option value="180">{{ t('validity_180') }}</option>
+                  <option value="365">{{ t('validity_365') }}</option>
+                  <!-- 新建 Key 必须设置有效期；存量永久 Key 的展示仍用 validity_forever -->
+                </select>
+                <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
+                  {{ t('generate_key_btn') }}
+                </button>
+                <button class="bt bt-s bt-o ac__keybtn" @click="openPermissionSettings">
+                  {{ t('permission_settings_btn') }}
+                </button>
+              </div>
             </div>
             <div v-if="!apiKeys.length" class="tx t2 ac__keyempty">
               {{ t('no_api_keys_short') }}
@@ -397,11 +459,68 @@
                     · {{ t('last_used') }}: {{ fmtKeyTime(k.last_used_at) }}</template
                   >
                 </div>
+                <div class="ac__keymeta">
+                  {{ t('valid_until') }}:
+                  {{ k.status === 'permanent' ? t('validity_forever') : fmtKeyTime(k.valid_until) }}
+                  <span v-if="k.status === 'expired'" class="ac__keyexpired">{{ t('expired') }}</span>
+                </div>
+                <div class="ac__keyperm">
+                  <template v-if="k.permission_status === 'ungranted'">
+                    <span class="ac__keyperm-warn">{{ t('permission_key_ungranted') }}</span>
+                    <a class="ac__keyperm-link" @click="configureKey(k)">{{ t('permission_configure') }}</a>
+                  </template>
+                  <span v-else class="ac__keyperm-ok">
+                    {{ t('permission_key_granted', { count: k.grant_count || 0 }) }}
+                  </span>
+                </div>
               </div>
               <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
                 {{ t('revoke') }}
               </button>
             </div>
+          </div>
+        </template>
+
+<!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
+        <template v-else-if="tab === 'im'">
+          <ImChannel />
+        </template>
+        <template v-else-if="tab === 'permissions'">
+          <div class="cd">
+            <div class="cd-h">
+              <h2>{{ t('my_permissions_title') }}</h2>
+            </div>
+            <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
+              {{ t('my_permissions_empty') }}
+            </div>
+            <template v-if="myPermissions.length">
+              <template v-for="(group, orgName) in myPermissionGroups" :key="orgName">
+                <div class="myperm-section">{{ orgName }}</div>
+                <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                  <summary class="myperm-role-name">
+                    {{ b.bundle_name || b.bundle_code }}
+                    <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
+                    <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
+                  </summary>
+                  <div class="myperm-caps">
+                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
+                  </div>
+                </details>
+                <template v-for="(items, repo) in group.repos" :key="repo">
+                  <div class="myperm-repo">{{ repo }}</div>
+                  <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                    <summary class="myperm-role-name">
+                      {{ b.bundle_name || b.bundle_code }}
+                      <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
+                      <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
+                    </summary>
+                    <div class="myperm-caps">
+                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
+                    </div>
+                  </details>
+                </template>
+              </template>
+            </template>
           </div>
         </template>
       </div>
@@ -444,8 +563,12 @@
           <div class="ac__keybox">
             <code>{{ apiKeyModal.key }}</code>
           </div>
+          <p class="tx t2 ac__keyperm-hint">{{ t('api_key_permission_hint') }}</p>
           <div class="ac__modal-btns">
             <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
+            <button v-if="apiKeyModal.id" class="bt bt-s" @click="configureApiKeyPermissions">
+              {{ t('permission_configure') }}
+            </button>
             <button class="bt bt-o" @click="apiKeyModal.open = false">{{ t('close') }}</button>
           </div>
         </div>
@@ -473,7 +596,7 @@
           <div
             v-if="revealModal.autoFilled"
             class="tx t2"
-            style="margin: -4px 0 10px 120px; font-size: 11px"
+            style="margin: -8px 0 12px; font-size: 12px"
           >
             <span>{{ t('autofill_password_hint') }}</span>
             <a
@@ -511,6 +634,8 @@ import BindDialog from '../components/BindDialog.vue'
 import PatDialog from '../components/PatDialog.vue'
 import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
+import ImChannel from './ImChannel.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
@@ -522,6 +647,7 @@ function t(key, params) {
 }
 const DEFAULTS = {
   center_title: '个人中心',
+  center_desc: 'Manage your profile, credentials and preferences',
   back_to_workspace_btn: '返回工作台',
   loading: '加载中...',
   nav_profile: '个人资料',
@@ -530,6 +656,29 @@ const DEFAULTS = {
   llm_tab: 'LLM 凭据',
   appearance_tab: '外观',
   apikeys_tab: 'API Keys',
+im_tab: 'IM设置',
+  validity_label: '有效期',
+  validity_today: '当天',
+  validity_30: '30 天',
+  validity_90: '90 天',
+  validity_180: '180 天',
+  validity_365: '365 天',
+  validity_forever: '永久',
+  valid_until: '到期时间',
+  expired: '已过期',
+  permissions_tab: '我的权限',
+  permission_settings_btn: '权限设置',
+  my_permissions_title: '我的权限',
+  my_permissions_org: '组织级',
+  my_permissions_repo: '仓库',
+  my_permissions_empty: '当前组织没有生效的角色绑定',
+  source_vcs: 'VCS 角色同步',
+  source_link_org: '组织关联（历史）',
+  source_personal: '个人空间默认',
+  source_system: '系统',
+  source_manual: '手工授权',
+  capability_count: '{n} 项能力',
+  platform_scope: '平台',
   basic_info: '基本信息',
   username: '用户名',
   email_label: '邮箱',
@@ -655,6 +804,8 @@ const tabs = [
   { id: 'llm', label: t('llm_tab') },
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
+{ id: 'im', label: t('im_tab') },
+  { id: 'permissions', label: t('permissions_tab') },
 ]
 const tab = ref('profile')
 const tabLoading = ref(false)
@@ -2032,9 +2183,28 @@ function selectLang(l) {
     })
 }
 
+function capName(c) {
+  const en = G.I18N.getLang && G.I18N.getLang() === 'en'
+  return en ? (c.name_en || c.code) : (c.name_zh || c.code)
+}
 // ── apikeys ──
 const apiKeys = ref([])
-const apiKeyModal = reactive({ open: false, key: '' })
+// 业务要求（2026-12-21 确认）：API Key 有效期默认 90 天。
+const newKeyValidity = ref('90')
+const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
+function apiKeyValidUntil() {
+  const value = newKeyValidity.value
+  if (value === 'forever') return ''
+  const now = new Date()
+  if (value === 'today') {
+    const end = new Date(now)
+    end.setHours(23, 59, 59, 999)
+    return end.toISOString()
+  }
+  const days = Number(value)
+  if (!Number.isFinite(days) || days <= 0) return ''
+  return new Date(now.getTime() + days * 86400000).toISOString()
+}
 function showCreateApiKey() {
   G.app.showPrompt({
     title: t('enter_key_name_prompt'),
@@ -2044,9 +2214,12 @@ function showCreateApiKey() {
       return !!val
     },
     onConfirm: function (name) {
-      G.API.post('/settings/api-keys', { name: name })
+      G.API.post('/settings/api-keys', { name: name, valid_until: apiKeyValidUntil() })
         .then(function (d) {
           apiKeyModal.key = d.plaintext || d.key || ''
+          apiKeyModal.id = d.id || ''
+          apiKeyModal.name = d.name || name
+          apiKeyModal.subject_ref = d.subject_ref || (d.id ? 'key:' + d.id : '')
           apiKeyModal.open = true
           loadApiKeys()
         })
@@ -2244,7 +2417,73 @@ function loadTab() {
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
+} else if (tab.value === 'im') {
+    // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
+    tabLoading.value = false
+  } else if (tab.value === 'permissions') {
+    loadMyPermissions()
   }
+}
+function openPermissionSettings() {
+  G.app.nav('permissions', 'personal')
+}
+function configureKey(k) {
+  if (!k || !k.id) return
+  try {
+    localStorage.setItem('permission_preselect_key', String(k.id))
+  } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'personal')
+}
+function configureApiKeyPermissions() {
+  configureKey({ id: apiKeyModal.id })
+  apiKeyModal.open = false
+}
+function orgNameOf(orgId) {
+  const id = String(orgId || '')
+  return id === 'platform' ? t('platform_scope') : id
+}
+const myPermissions = ref([])
+const myPermissionGroups = computed(function () {
+  const groups = {}
+  const seen = {}
+  myPermissions.value.forEach(function (b) {
+    const scope = String(b.scope_ref || '')
+    const code = String(b.bundle_code || '')
+    const key = scope + '\u0000' + code
+    if (seen[key]) return
+    seen[key] = true
+    const orgName = String(b.scope_org || '').trim()
+      || (scope === 'platform' ? t('platform_scope') : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
+    if (!groups[orgName]) groups[orgName] = { roles: [], repos: {} }
+    if (scope.indexOf('/repo:') >= 0) {
+      const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)
+      ;(groups[orgName].repos[repo] = groups[orgName].repos[repo] || []).push(b)
+    } else {
+      groups[orgName].roles.push(b)
+    }
+  })
+  return groups
+})
+function bindingSource(grantedBy) {
+  const g = String(grantedBy || '')
+  if (g === 'vcs-role-sync') return t('source_vcs')
+  if (g === 'link-org') return t('source_link_org')
+  if (g === 'personal-default') return t('source_personal')
+  if (g === 'system' || !g) return t('source_system')
+  return t('source_manual')
+}
+function loadMyPermissions() {
+  tabLoading.value = true
+  tabError.value = ''
+  G.API.get('/authz/my-bindings')
+    .then(function (d) {
+      myPermissions.value = (d && d.items) || []
+      tabLoading.value = false
+    })
+    .catch(function (e) {
+      tabError.value = e.message || t('load_failed')
+      tabLoading.value = false
+    })
 }
 function loadApiKeys() {
   tabLoading.value = true
@@ -2277,11 +2516,7 @@ onMounted(function () {
 .ac {
   min-height: 100%;
 }
-.ac__back {
-  margin-left: auto;
-  font-size: 12px;
-  padding: 4px 12px;
-}
+
 .ac__mb {
   margin-bottom: 12px;
 }
@@ -2625,13 +2860,84 @@ onMounted(function () {
   color: var(--on-accent);
   border-color: var(--a);
 }
+.ac__keyactions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ac__validity {
+  font-size: 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-control);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+}
+.ac__keyexpired {
+  margin-left: 6px;
+  color: var(--c-danger, #d9534f);
+}
 .ac__keybtn {
   font-size: 12px;
   padding: 7px 16px;
 }
+.ac__keyactions .ac__keybtn {
+  height: 32px;
+  padding: 0 14px;
+  line-height: 30px;
+}
+.ac__keyactions .ac__validity {
+  height: 32px;
+}
 .ac__keyempty {
   padding: 16px;
   text-align: center;
+}
+.myperm-section {
+  margin: 14px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text-2);
+}
+.myperm-role {
+  padding: 6px 0 8px 10px;
+  border-left: 2px solid var(--b);
+  margin-bottom: 4px;
+}
+.myperm-repo {
+  margin: 8px 0 2px 12px;
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+.myperm-role-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.myperm-count {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--c-text-2);
+}
+.myperm-source {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--c-text-2);
+  opacity: 0.85;
+}
+.myperm-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+.myperm-cap {
+  font-size: 11px;
+  color: var(--c-text-2);
+  padding: 1px 7px;
+  border: 1px solid var(--b);
+  border-radius: 999px;
 }
 .ac__keyrow {
   display: flex;
@@ -2656,6 +2962,22 @@ onMounted(function () {
   color: var(--t3);
   margin-top: 2px;
 }
+.ac__keyperm {
+  font-size: 10px;
+  margin-top: 4px;
+}
+.ac__keyperm-warn {
+  color: var(--warn, #b26a00);
+}
+.ac__keyperm-ok {
+  color: var(--t3);
+}
+.ac__keyperm-link {
+  margin-left: 6px;
+  color: var(--p);
+  cursor: pointer;
+  text-decoration: underline;
+}
 .ac__revoke-btn {
   color: var(--r);
 }
@@ -2663,36 +2985,48 @@ onMounted(function () {
   position: fixed;
   inset: 0;
   z-index: 1001;
-  background: rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(6px);
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.28);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .ac__modal {
-  width: 440px;
-  max-width: 92vw;
-  background: var(--c);
-  border-radius: 16px;
-  padding: 26px;
-  max-height: 90vh;
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
   overflow-y: auto;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c);
+  color: var(--wb-ink, #1d1d1f);
+  padding: 18px 20px;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  font-size: 13px;
+  line-height: 1.55;
 }
 .ac__modal h3 {
+  margin: 0 0 14px;
   font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 12px;
+  font-weight: 700;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
 }
 .ac__modal-btns {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   justify-content: flex-end;
-  margin-top: 16px;
+  margin-top: 14px;
 }
 .ac__keywarn {
   color: var(--r);
   margin-bottom: 12px;
+}
+.ac__keyperm-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--t3);
 }
 .ac__keybox {
   background: var(--bg);

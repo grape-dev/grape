@@ -47,7 +47,7 @@ def _clean_scene(data=None):
 
 
 def _add_repo_scene(repo_key, scene_id, name="自定义场景", nodes=None):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id, name, "", repo_key, nodes or [{"id": "issue", "skill": "issue-v2", "tag": "issue"}])
     return scene_id
 
@@ -92,7 +92,7 @@ def _parse_vod_and_update(repo_key, issue_id, final_text, allow_override=True):
     import re as _re
     from src.api.session_store import set_scene_override_flag, get_scene_override_flag, set_issue_scene, get_issue_scene
     from src.domains.runtime.engine.engine_select import _repo_user_id
-    from src.api.event_store import parse_agent_output_json
+    from src.domains.runtime.event_store import parse_agent_output_json
     set_scene_override_flag(repo_key, issue_id, allow_override)
     if not get_scene_override_flag(repo_key, issue_id):
         return None

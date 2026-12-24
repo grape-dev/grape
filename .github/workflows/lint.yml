@@ -97,6 +97,9 @@ jobs:
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
+          # Issue #7421: failure/suspended/blocked receipts map by receipt outcome,
+          # not by the trace event's own completed status.
+          node tests/js/test_issue_7421_receipt_status.js
           # Issue #5231（PR #2719 复审 Required）：组织仓库清单的未托管/被其它
           # 组织占用项必须列出但不可勾选，banner 渲染 inventory.reason；两个
           # picker（shell + Vue）任一删掉该行为即红。
@@ -127,6 +130,8 @@ jobs:
           node tests/js/test_issue_6300_modal_verify_relay.js
           # Issue #6916: 技能页失焦恢复不重挂载；草稿回填/可见性与 watcher 落盘断言。
           node tests/js/test_issue_6916_skills_tab_restore.js
+          # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
+          node tests/js/test_runtimes_row_click_detail.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -165,6 +170,12 @@ jobs:
         # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
+        # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
+        # issue 引用断开、已删会话读写统一 404；任一退化即变红。
+        run: |
+          python -m pytest -q tests/runtime/test_chat_routes.py \
+            -k "delete_soft or ensure_issue_does_not or delete_clears or deleted_conv_write or delete_aborts"
       - name: "Issue #6989 sandbox skill materialize + skills search scope (pytest)"
         # 守卫不变式：SKILL.md 声明的 references 缺席、单文件写失败、缺 SKILL.md 都不得
         # 计为物化成功；降级恢复命令必须实跑可用；skills search 覆盖 official/repo/user
@@ -1368,6 +1379,8 @@ jobs:
       - name: Build (vue chunks + legacy shell translation)
         working-directory: src/api/frontend/app
         run: npm run build
+      - name: Permissions view no-read branch behavior regression (tests/js)
+        run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
       # Issue #7036：在真实构建产物上跑发布门禁——壳页/entry 缓存键必须等于产物内容

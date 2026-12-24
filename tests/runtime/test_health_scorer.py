@@ -338,7 +338,7 @@ class TestBroadcastNoRegression:
                  patch.object(health_scorer, 'get_health_score') as mock_score:
                 mock_score.return_value = {"health_score": 50, "consecutive_failures": 0}
                 # 不走场景，直接传 engine_ids 让 pick_engine 走多引擎选择路径
-                with patch("src.api.pipeline_config.get_scene_engine_ids",
+                with patch("src.domains.mgmt.pipeline_config.get_scene_engine_ids",
                            return_value=[900001, 900002]):
                     result = pick_engine("test/repo", "coding", scene_id="test-scene")
             # 全部不健康时降级兜底，应返回 900002（best_fallback mock）

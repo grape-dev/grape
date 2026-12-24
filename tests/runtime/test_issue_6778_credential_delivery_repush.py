@@ -222,7 +222,7 @@ def test_archive_notice_event_exposes_dirty_counts(monkeypatch):
         captured.update(kw)
         return 1
 
-    monkeypatch.setattr("src.api.event_store.append_event", _append)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", _append)
     repogit._record_workspace_archive_notice(
         "gitcode:o/r", 6778, "coding", "t_1", "/tmp/a.patch", 2, 3)
     assert captured["event_type"] == "workspace_archive"
@@ -359,7 +359,7 @@ class TestRepushRoute:
         monkeypatch.setattr("src.domains.mgmt.public.get_gitcode_token",
                             lambda **k: token)
         events = []
-        monkeypatch.setattr("src.api.event_store.append_event",
+        monkeypatch.setattr("src.domains.runtime.event_store.append_event",
                             lambda **kw: events.append(kw) or 1)
         monkeypatch.setattr(repogit, "repush_archived_bundle",
                             lambda *a, **k: dict(result or {}))

@@ -837,6 +837,14 @@
       "sources": [
         "PR #2372（#2364 节点级换技能端点）"
       ]
+    },
+    {
+      "operationId": "settings_system_llm_status",
+      "method": "get",
+      "path": "/api/settings/llm-credentials/system-status",
+      "sources": [
+        "devbase2 feat(admin): 系统 LLM 凭据运行状态端点（AdminSystemLlm 控制台 readiness）"
+      ]
     }
   ],
   "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list",

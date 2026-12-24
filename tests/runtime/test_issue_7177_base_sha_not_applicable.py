@@ -45,10 +45,10 @@ def test_not_applicable_fields_clear_unresolved():
 
 
 def test_apply_document_card_writes_not_applicable_and_clears_inherited(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(
-        "src.api.a2a_dispatch._target_branch_for_base_sha",
+        "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
     payload = {"issue_number": "7177", "context": "文档类单", "pr_number": 0,
                "target_base_sha": SHA_TIP,
@@ -70,7 +70,7 @@ def test_apply_document_card_writes_not_applicable_and_clears_inherited(monkeypa
 
 
 def test_needs_resolution_ignores_inherited_unresolved_for_non_code():
-    from src.api.a2a_dispatch import _needs_base_sha_resolution
+    from src.domains.runtime.a2a_dispatch import _needs_base_sha_resolution
 
     persisted = {"target_base_sha_unresolved": True,
                  "target_base_sha_error": "no_base_sha"}
@@ -102,7 +102,7 @@ def test_resolve_not_applicable_short_circuits_resolvers():
 
 def test_code_card_resolution_unchanged(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(
         repogit, "resolve_branch_tip_sha",

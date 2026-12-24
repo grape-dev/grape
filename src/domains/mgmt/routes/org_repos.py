@@ -1,5 +1,6 @@
 """Organization repository binding, unbinding and transfer APIs."""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import threading
 
@@ -570,10 +571,16 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     )
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
+    try:
+        from src.domains.authz.vcs_role_sync import sync_user_repo
+        sync_user_repo(user["id"], repo_key, trigger="org-bind")
+    except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断关联业务
+        log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
     return _repo_payload(row)
 
 
 @router.post("/{org_id}/repos", operation_id="org_repos_bind", summary="Link managed repository to organization")
+@audited
 def bind_repo(org_id: str, body: BindRepoBody, user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
@@ -592,6 +599,7 @@ class RepoBranchBody(BaseModel):
 
 @router.post("/{org_id}/repos/batch", operation_id="org_repos_bind_batch",
              summary="Batch link managed repositories")
+@audited
 def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                      user: dict = Depends(require_no_session_token)):
     """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。
@@ -699,6 +707,7 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
 @router.put("/{org_id}/repos/{repo_key:path}/branch",
             operation_id="org_repos_branch_update",
             summary="Update linked repository analysis branch")
+@audited
 def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
                        user: dict = Depends(require_no_session_token)):
     """切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。"""
@@ -731,6 +740,7 @@ def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
 
 @router.post("/{org_id}/repos/{repo_key:path}/transfer",
              operation_id="org_repos_transfer", summary="Transfer organization repository")
+@audited
 def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
                   user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
@@ -795,6 +805,7 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
 
 @router.delete("/{org_id}/repos/{repo_key:path}",
                operation_id="org_repos_unbind", summary="Unlink organization repository")
+@audited
 def unbind_repo(org_id: str, repo_key: str,
                 body: ConfirmBody | None = Body(default=None),
                 confirm: bool = False,
@@ -841,6 +852,7 @@ def list_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
 
 @router.post("/{org_id}/repo-map/analyze", operation_id="org_repo_map_analyze_all",
              summary="Analyze all organization repositories")
+@audited
 def analyze_org_repo_map(org_id: str, user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
@@ -883,6 +895,7 @@ def get_org_repo_map_summary(org_id: str, user: dict = Depends(require_org_api_u
 
 @router.post("/{org_id}/repo-map/sync", operation_id="org_repo_map_sync",
              summary="Ensure repository map documents exist in the org repository")
+@audited
 def sync_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
     _require_member(user["id"], org_id)
     _require_team_org(org_id)
@@ -916,6 +929,7 @@ def get_org_repo_map(org_id: str, repo_key: str, user: dict = Depends(require_or
 @router.post("/{org_id}/repo-map/{repo_key:path}/analyze",
              operation_id="org_repo_map_analyze_one",
              summary="Analyze one organization repository")
+@audited
 def analyze_one_org_repo_map(org_id: str, repo_key: str,
                              user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)

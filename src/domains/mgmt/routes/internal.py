@@ -11,6 +11,7 @@ token）。三库独立化方案 §D5 修订：mgmt 开放**只读白名单**内
 `attach_internal_routes("mgmt")` 只 include 这两个 router；原全量 `router` 已废弃。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Request
 
@@ -35,6 +36,12 @@ xwrite_router = APIRouter(prefix="/internal", tags=["internal-mgmt-xwrite"],
 
 
 # ---------- 只读白名单 ----------
+
+@readonly_router.post("/authz/check", operation_id="mgmt_authz_check")
+async def authz_check(body: dict) -> dict:
+    """A11：非 mgmt 进程经 GSB 调用的授权判定入口（本进程内 facade）。"""
+    return _get_local("mgmt").authz_check(body or {})
+
 
 @readonly_router.get("/repos/{repo_key:path}/webhook-config",
                      operation_id="mgmt_repo_webhook_config")
@@ -70,6 +77,7 @@ async def get_scene_engine_ids(scene_id: str) -> list:
 
 
 @readonly_router.post("/tokens/verify", operation_id="mgmt_token_verify")
+@audited
 async def verify_token(body: dict) -> dict:
     """会话令牌校验（只读语义：不落写；worker 鉴权链路必需）。"""
     return _get_local("mgmt").verify_session_token((body or {}).get("token_hash", ""))
@@ -106,6 +114,7 @@ async def get_knowledge(knowledge_id: int) -> dict:
 
 
 @readonly_router.post("/user-mapping", operation_id="mgmt_user_mapping_batch")
+@audited
 async def get_user_mapping_batch(body: dict) -> list:
     """N10 批量外部身份 → user_id（批量 ≤ 200）。"""
     return _mgmt_local().get_user_mapping_batch(list((body or {}).get("keys") or []))
@@ -158,6 +167,7 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
 
 
 @xwrite_router.post("/xwrite/apply", operation_id="mgmt_xwrite_apply")
+@audited
 async def xwrite_apply_http(request: Request, body: dict) -> dict:
     """HTTP 入口：执行补偿应用并落审计（QA F2）。
 

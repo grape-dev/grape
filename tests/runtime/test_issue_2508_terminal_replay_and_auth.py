@@ -15,7 +15,7 @@ from fastapi import FastAPI, Depends
 from fastapi.testclient import TestClient
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.event_store import (
+from src.domains.runtime.event_store import (
     append_event, find_terminal_event_replay, is_event_reissue,
     mark_event_reissue, update_event_complete,
 )
@@ -71,7 +71,7 @@ def _skips(reason="terminal_event_replay"):
 def test_completed_event_replay_is_skipped_and_audited():
     _clean()
     seq = _seed_event(status="completed")
-    from src.api.a2a_dispatch import run_a2a_dispatch
+    from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
     result = run_a2a_dispatch(REPO_KEY, seq, "coding", {})
     assert result["status"] == "skipped"
     assert result["skipped"] == "terminal_event_replay"
@@ -120,7 +120,7 @@ def test_reissue_marker_bypasses_terminal_replay():
     seq = _seed_event(status="completed")
     assert mark_event_reissue(seq) is True
     assert is_event_reissue(seq) is True
-    from src.api.a2a_dispatch import run_a2a_dispatch
+    from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
     result = run_a2a_dispatch(REPO_KEY, seq, "coding", {}, reissue=True)
     assert result.get("skipped") != "terminal_event_replay"
 
@@ -144,7 +144,7 @@ def _seed_runtime_session(agent="coding"):
 
 def test_redispatch_reissues_expired_task_token():
     _clean()
-    from src.api.auth_token import verify_session_token, _sha256
+    from src.kernel.auth_sdk.auth_token import verify_session_token, _sha256
     from src.domains.runtime.engine.service import enqueue_task
     from src.domains.runtime.engine.service import reissue_task_session_token
 
@@ -188,7 +188,7 @@ def test_queue_drain_not_cancelled_by_unrelated_terminal_event():
     _seed_event(status="completed", payload={
         "issue_number": "6401", "fingerprint": "fp-earlier",
         "idempotency_key": "idem-earlier"})
-    from src.api.event_store import append_queued_a2a_event
+    from src.domains.runtime.event_store import append_queued_a2a_event
     qseq = append_queued_a2a_event(
         REPO_KEY, issue_id="#6401", agent_type="coding",
         title="A2A: coding", summary="A2A: → coding",
@@ -210,7 +210,7 @@ def test_queue_drain_not_cancelled_by_unrelated_terminal_event():
 def test_failed_redispatch_does_not_leave_reissue_marker():
     """Spec B：重派在校验阶段失败（如自循环拦截 409）不得残留 __reissue。"""
     _clean()
-    from src.api.event_store import append_skipped_event
+    from src.domains.runtime.event_store import append_skipped_event
     seq = _seed_event(status="failed", payload={"issue_number": "6401"})
     with db_lock:
         db.cursor().execute(

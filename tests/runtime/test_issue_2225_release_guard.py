@@ -130,6 +130,7 @@ def test_update_issue_guard_blocks_before_upstream_write(monkeypatch):
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: calls.append((a, k)) or {"title": "t"})
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: calls.append((a, k)) or {"title": "t"})
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: 2225)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
@@ -150,6 +151,7 @@ def test_update_issue_guard_allows_matching_body(monkeypatch):
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: calls.append((a, k)) or {"title": "t"})
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: calls.append((a, k)) or {"title": "t"})
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: 2225)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
@@ -169,6 +171,7 @@ def _wire(monkeypatch, task_issue=2225):
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: calls.append((a, k)) or {"id": 999, "body": "ok"})
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: calls.append((a, k)) or {"id": 999, "body": "ok"})
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     if task_issue is not None:
         monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: task_issue)

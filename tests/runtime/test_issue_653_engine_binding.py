@@ -104,7 +104,7 @@ def _mk_scene(scene_id, agent_type, engine_ids, user_id=1, repo_key="owner/repo"
             "mode": "emit", "next": "done", "handoff": "complete"}
     if not omit_engine_key:
         node["engine_runtime_ids"] = engine_ids
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     _rk = repo_key.split(":")[-1] if ":" in repo_key else repo_key
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=_rk, nodes=[node])
@@ -123,34 +123,34 @@ class TestSceneEngineBinding:
     def test_bound(self):
         eng = _mk_engine("opencode-653a", credential_id=_mk_cred("c-653a"))
         _mk_scene("s653-bound", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-bound", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "bound"
         assert b["engine_ids"] == [eng]
 
     def test_unbound(self):
         _mk_scene("s653-unbound", "vod", [])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-unbound", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
         assert b["engine_ids"] == []
 
     def test_unbound_key_missing(self):
         _mk_scene("s653-nok", "vod", [], omit_engine_key=True)
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nok", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
 
     def test_no_node(self):
         eng = _mk_engine("opencode-653b", credential_id=_mk_cred("c-653b"))
         _mk_scene("s653-nonode", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nonode", "qa", repo_key="owner/repo", user_id=1)
         assert b["status"] == "no_node"
         assert b["engine_ids"] == []
 
     def test_no_scene(self):
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nonexistent", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "no_scene"
         assert b["engine_ids"] == []
@@ -158,7 +158,7 @@ class TestSceneEngineBinding:
     def test_get_scene_engine_ids_wrapper_compat(self):
         eng = _mk_engine("opencode-653c", credential_id=_mk_cred("c-653c"))
         _mk_scene("s653-wrap", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_ids
+        from src.domains.mgmt.pipeline_config import get_scene_engine_ids
         assert get_scene_engine_ids("s653-wrap", "vod", repo_key="owner/repo", user_id=1) == [eng]
         assert get_scene_engine_ids("s653-wrap", "qa", repo_key="owner/repo", user_id=1) == []
 
@@ -196,14 +196,14 @@ class TestPoolStrictSemantics:
 
     def test_query_exception_strict_returns_none(self, monkeypatch):
         """场景查询异常：严格模式 fail-closed → None（宁失败不跑飞）。"""
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",
                             lambda *a, **k: (_ for _ in ()).throw(_boom))
         assert es.get_scene_pool_engine_ids("s653-err", "vod", repo_key="owner/repo", user_id=1) is None
 
     def test_query_exception_non_strict_broadcast(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         _strict_off(monkeypatch)
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",
@@ -281,7 +281,7 @@ class TestDispatchFailureReason:
         assert str(dead) in reason
 
     def test_query_failure_reason(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         _mk_scene("s653-r3", "vod", [987657])  # 场景仓内存在（过 #541 存在性检查）
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",

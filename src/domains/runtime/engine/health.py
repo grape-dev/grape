@@ -107,7 +107,7 @@ def parse_dt(s: str) -> float | None:
             # 无时区值语义与存储层归一口径一致（Issue #512）：
             # mysql=naive 视为 CST(+08:00) 本地墙钟 → 转 UTC（防 MySQL 直连链路历史
             # CST 值按 UTC 解析被误判为"未来时间"）；sqlite=naive 视为 UTC（行为不变）
-            from src.api.time_utils import _db_backend
+            from src.kernel.time_utils import _db_backend
             if _db_backend() == "mysql":
                 dt = dt.replace(tzinfo=timezone(timedelta(hours=8), "CST"))
             else:

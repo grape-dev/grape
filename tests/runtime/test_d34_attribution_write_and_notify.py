@@ -104,7 +104,7 @@ def test_s54_issue_row_insert_no_source_zero():
 
 def test_s54_feishu_open_id_identity_first():
     """身份命中 → 经 user_id 查 open_id（um 平台列空也能通知到人）。"""
-    from src.api.issues_center import _get_feishu_open_id
+    from src.domains.runtime.issues_center import _get_feishu_open_id
     _seed_account(703, "carol_reg")
     _seed_identity(703, "gitcode", "g-703", "carol_platform")
     _seed_um(703, "gitcode_user", "", open_id="ou-carol")       # 平台列空，open_id 在
@@ -114,7 +114,7 @@ def test_s54_feishu_open_id_identity_first():
 
 def test_s54_feishu_open_id_um_fallback_unchanged():
     """特征锁：身份未命中、um 平台列有行 → 旧名字域路径不变。"""
-    from src.api.issues_center import _get_feishu_open_id
+    from src.domains.runtime.issues_center import _get_feishu_open_id
     _seed_um(703, "gitcode_user", "dave_platform", open_id="ou-dave")
     got = _get_feishu_open_id("dave_platform", repo_key="gitcode:d34test/web")
     assert got == "ou-dave"
@@ -122,5 +122,5 @@ def test_s54_feishu_open_id_um_fallback_unchanged():
 
 def test_s54_feishu_open_id_miss_empty():
     """特征锁：两级都未命中 → 空串（原语义保持）。"""
-    from src.api.issues_center import _get_feishu_open_id
+    from src.domains.runtime.issues_center import _get_feishu_open_id
     assert _get_feishu_open_id("ghost_login", repo_key="gitcode:d34test/web") == ""

@@ -74,7 +74,7 @@ class TestPreserveUserIdOnAssigneeChange:
 
     def test_existing_user_id_preserved_when_new_assignee_unmapped(self):
         """已有 user_id=CREATOR_UID 的卡片，assignee 变更为未注册用户后 user_id 不变。"""
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:
             c = db.cursor()
@@ -95,7 +95,7 @@ class TestEnsureIssueTaskWritesCreatedBy:
     """ensure_issue_task 建卡时写入 created_by。"""
 
     def test_insert_writes_created_by_from_sender(self):
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         ensure_issue_task(REPO, 101, title="new card", assignee=MAPPED, sender=MAPPED)
         row = _issue_row(REPO, 101)
         assert row is not None
@@ -103,7 +103,7 @@ class TestEnsureIssueTaskWritesCreatedBy:
 
     def test_insert_does_not_use_assignee_as_creator(self):
         """#805 创建人口径：assignee ≠ 创建人，仅有 assignee 时不臆造 created_by。"""
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         ensure_issue_task(REPO, 102, title="no sender", assignee=MAPPED)
         row = _issue_row(REPO, 102)
         assert row is not None
@@ -112,7 +112,7 @@ class TestEnsureIssueTaskWritesCreatedBy:
 
     def test_reuse_backfills_empty_created_by(self):
         """复用已有行时 created_by 为空且 sender 非空 → 回补。"""
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:
             c = db.cursor()
@@ -128,7 +128,7 @@ class TestEnsureIssueTaskWritesCreatedBy:
 
     def test_reuse_does_not_overwrite_existing_created_by(self):
         """复用时已有 created_by 非空 → 不覆写。"""
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:
             c = db.cursor()

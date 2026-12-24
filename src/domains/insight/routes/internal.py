@@ -13,6 +13,7 @@ MgmtServiceRemote / RuntimeServiceRemote 调用。
 FastAPI 对同步路由的标准处理就是丢进线程池，因此这里不加第二个执行器。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter
 
@@ -72,7 +73,8 @@ def get_dashboard_overview() -> dict:
 
 
 @router.post("/xwrite/apply", operation_id="insight_xwrite_apply", include_in_schema=False)
-def xwrite_apply(body: dict) -> dict:
+@audited
+async def xwrite_apply(body: dict) -> dict:
     """N13 补偿应用（insight 侧 W3 派生写；幂等键必填 + action 白名单）。"""
     from src.kernel import cross_write as xw
 

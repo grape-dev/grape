@@ -34,13 +34,13 @@ def _seed_issue(status="failed", stage="coding", owner="coding"):
 
 
 def _seed_completed_event(agent="coding"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     append_event(RK, "a2a_event", title=agent, issue_id=ISSUE_ID,
                  agent_type=agent, status="completed", payload={})
 
 
 def _seed_pending_comment(note="终态追补消息", cid=NUM + 1):
-    from src.api.event_store import append_terminal_suppressed_event
+    from src.domains.runtime.event_store import append_terminal_suppressed_event
     seq = append_terminal_suppressed_event(
         RK, event_type="issue_comment", title="note", issue_id=ISSUE_ID,
         source="gitcode", actor="realuser6845", summary="note",
@@ -118,7 +118,7 @@ class _Harness:
 
         monkeypatch.setattr("urllib.request.urlopen", _urlopen)
         monkeypatch.setattr(
-            "src.api.a2a_dispatch.run_a2a_dispatch",
+            "src.domains.runtime.a2a_dispatch.run_a2a_dispatch",
             lambda repo_key, seq, agent, evt, **kw:
             {"status": "ok", "seq": seq})
         monkeypatch.setattr(

@@ -28,7 +28,7 @@ _STATE_LABELS = {"provider": "gitcode",
 
 def _patch_aggregate(monkeypatch, ri, number: str = "4092"):
     """本地聚合命中路径的固定装置（与 test_issue_648 同口径）。"""
-    import src.api.pipeline_status as ps
+    import src.domains.runtime.pipeline_status as ps
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
     monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)

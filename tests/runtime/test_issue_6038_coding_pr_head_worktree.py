@@ -328,7 +328,7 @@ def test_issue6873_dispatch_card_carries_pr_head_ref():
 
 def test_issue6873_apply_injects_and_refreshes_pr_head_env(monkeypatch):
     """Issue #6873：派发 env 注入 GRAPE_PR_HEAD_REF，并刷新事件旧值。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     head_sha = "a" * 40
     monkeypatch.setattr(

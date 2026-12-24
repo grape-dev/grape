@@ -40,6 +40,7 @@ def _wire(monkeypatch, task_issue=TASK):
         return {"id": 9001, "title": "issue title", "body": "ok"}
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _fake_vcs_req)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake_vcs_req)
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     if task_issue is not None:
         monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: task_issue)
@@ -216,6 +217,7 @@ def test_flag_true_but_target_missing_is_409(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _not_found)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _not_found)
     client = _client()
     try:
         resp = client.post(f"/api/git-repo/o/hello/issues/{CHILD}/comments",
@@ -235,6 +237,7 @@ def test_flag_true_but_probe_failure_is_fail_closed(monkeypatch):
         raise RuntimeError("upstream 502")
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _boom)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _boom)
     client = _client()
     try:
         resp = client.post(f"/api/git-repo/o/hello/issues/{CHILD}/comments",

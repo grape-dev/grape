@@ -151,6 +151,7 @@ def test_git_repo_issues_get_404_marks_vcs_issue_missing(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
 
     r = client.get(f"/api/git-repo/{OWNER}/{REPO}/issues/468")
     assert r.status_code == 404
@@ -169,6 +170,7 @@ def test_git_repo_issues_get_plain_404_without_platform_row(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
 
     r = client.get(f"/api/git-repo/{OWNER}/{REPO}/issues/999")
     assert r.status_code == 404
@@ -186,6 +188,7 @@ def test_git_repo_comment_404_marks_vcs_issue_missing(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
 
     r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/468/comments",
                     json={"body": "hello"})
@@ -205,6 +208,7 @@ def test_git_repo_comment_platform_fallback_writes_event(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
 
     r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/468/comments",
                     json={"body": "hello on platform", "allow_platform_fallback": True})
@@ -240,6 +244,7 @@ def test_platform_fallback_write_failure_returns_502(monkeypatch):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
     # 模拟 append_event 吞异常后返回 0（写失败）
     monkeypatch.setattr(event_store, "append_event", lambda **k: 0)
 

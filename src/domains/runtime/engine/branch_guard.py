@@ -147,16 +147,19 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 2028-11（Issue #6075）：cannot-verify 归入「依赖未装配」，降级只读校验
 # （本地 tip 为远端 tip 快进后代 + 任务租约有效）通过后放行，不通过仍 fail-closed；
 # 错误码拆分 dependency-not-assembled / verification-failed；恢复指引指向真实入口。
-# Issue #7595：守卫自身异常/缺依赖/无解释器/只读/缺表一律 fail-closed 并带 reason_code；
-# 解释器链补 python 与 Windows py -3；临时目录按 TMPDIR/TEMP/TMP 取。
-# Issue #7595 复审：临时目录只交给 shell（mktemp/重定向/rm，stdin 由 shell 打开后交给
-# 解释器），MSYS/Cygwin 下经 cygpath -u 转 POSIX。模板语义变化必须递增版本号。
-# Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
-# Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，递增到 2028-11。
-# Issue #7112：本地钩子执行前探测 pnpm/PostgreSQL/数据库凭据、失败后按探测事实
-# 归因（skipped_env_missing 降级 / 严格模式硬失败），模板新增 shell 层门禁分支，
-# 版本递增到 2028-12；QA F1/F2 改为失败侧证据优先并先落库后打印，递增到 2028-13。
-HOOK_TEMPLATE_VERSION = "2028-13"
+# 2028-12（Issue #7112）：本地钩子（``pre-push.grape-local``，如 ``pnpm verify:fast``）
+# 执行前探测 pnpm / PostgreSQL / 数据库凭据，失败后按探测事实归因：环境缺失 →
+# ``skipped_env_missing`` 降级放行并回写 env_degrade，依赖齐全 → 仍硬失败；严格模式开关
+# ``GRAPE_PRE_PUSH_ENV_STRICT=1`` 恢复硬失败。模板新增 shell 层门禁分支，必须递增版本号，
+# 否则存量 worktree 的旧钩子永远不会带上这套语义。
+# 2028-13（Issue #7112 QA F1/F2）：降级改为「失败侧证据优先」——捕获本地钩子输出、
+# 仅 126/127 或命中缺失项才降级，先落库再打印；模板新增输出暂存与证据参数，再次递增。
+# 2028-14（Issue #7740）：stdin/输出暂存改为逐档探测可写临时目录（平台注入 →
+# TMPDIR/TEMP/TMP → 工作树），路径兼容 Windows 盘符/反斜杠与 MSYS；全部候选不可写
+# 时输出结构化错误并阻断，不再静默 fail-open。模板语义变化，必须递增版本号。
+# 2028-15（Issue #7740 QA）：唯一文件兜底改为按名称碰撞判定终止（无固定次数上限），
+# 写探测实际写入一个字节。模板语义变化，必须递增版本号。
+HOOK_TEMPLATE_VERSION = "2028-15"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -2412,6 +2415,94 @@ def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
         return
 
 
+def _pre_push_tmpdir_template() -> list[str]:
+    return [
+        'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
+        'STDIN_TMP=""',
+        'OUT_TMP=""',
+        'W_TMP_DIR=""',
+        'TMP_FILE=""',
+        'TMP_ATTEMPTED=""',
+        '_grape_probe_write() {',
+        '    ( printf x > "$1" ) 2>/dev/null',
+        '}',
+        '_grape_make_tmp() {',
+        '    _d="$1"',
+        '    _tag="$2"',
+        '    TMP_FILE=""',
+        '    [ -n "$_d" ] || return 1',
+        '    case "$_d" in */) _pfx="$_d" ;; *) _pfx="$_d/" ;; esac',
+        '    if command -v mktemp >/dev/null 2>&1; then',
+        '        TMP_FILE="$(mktemp "${_pfx}grape-pre-push-${_tag}.XXXXXX" 2>/dev/null)" || TMP_FILE=""',
+        '    fi',
+        '    if [ -n "$TMP_FILE" ]; then',
+        '        if _grape_probe_write "$TMP_FILE"; then return 0; fi',
+        '        rm -f "$TMP_FILE" 2>/dev/null || true',
+        '        TMP_FILE=""',
+        '    fi',
+        '    _i=0',
+        '    while :; do',
+        '        _p="${_pfx}grape-pre-push-${_tag}.$$.$_i"',
+        '        if ( set -C; : > "$_p" ) 2>/dev/null; then',
+        '            if _grape_probe_write "$_p"; then TMP_FILE="$_p"; return 0; fi',
+        '            rm -f "$_p" 2>/dev/null || true',
+        '            return 1',
+        '        fi',
+        '        [ -e "$_p" ] || [ -L "$_p" ] || return 1',
+        '        _i=$((_i + 1))',
+        '    done',
+        '}',
+        '_grape_try_tmpdir() {',
+        '    _raw="$1"',
+        '    [ -n "$_raw" ] || return 1',
+        "    _cand=\"$(printf '%s' \"$_raw\" | tr '\\\\' '/')\"",
+        '    while [ "${_cand%/}" != "$_cand" ] && [ "$_cand" != "/" ]; do _cand="${_cand%/}"; done',
+        '    [ -n "$_cand" ] || return 1',
+        '    case ";$TMP_ATTEMPTED;" in *";$_cand;"*) return 1 ;; esac',
+        '    TMP_ATTEMPTED="${TMP_ATTEMPTED}${TMP_ATTEMPTED:+;}${_cand}"',
+        '    mkdir -p "$_cand" 2>/dev/null || return 1',
+        '    _grape_make_tmp "$_cand" "in" || return 1',
+        '    W_TMP_DIR="$_cand"',
+        '    return 0',
+        '}',
+        '_grape_select_tmpdir() {',
+        '    _grape_try_tmpdir "$TASK_TMPDIR" && return 0',
+        '    _grape_try_tmpdir "$SESSION_DIR" && return 0',
+        '    _grape_try_tmpdir "$TMPDIR" && return 0',
+        '    _grape_try_tmpdir "$TEMP" && return 0',
+        '    _grape_try_tmpdir "$TMP" && return 0',
+        '    if [ -n "$ROOT" ]; then',
+        '        _grape_try_tmpdir "$ROOT/.tmp" && return 0',
+        '        _grape_try_tmpdir "$ROOT/.git" && return 0',
+        '    fi',
+        '    return 1',
+        '}',
+        '_grape_cleanup() {',
+        '    [ -z "$STDIN_TMP" ] || rm -f "$STDIN_TMP" 2>/dev/null || true',
+        '    [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP" 2>/dev/null || true',
+        '}',
+        'if ! _grape_select_tmpdir; then',
+        ('    echo "[branch-guard] ERROR guard=blocked '
+         'reason=pre_push_tmpdir_unwritable reason_detail=all_candidates_unwritable '
+         'attempted_dirs=\"${TMP_ATTEMPTED:-none}\" '
+         'hint=\"无法创建可写临时目录暂存 pre-push stdin，租约/漂移校验无法执行；'
+         '请检查 TMPDIR/TEMP/TMP 与工作树写权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+        '    exit 1',
+        'fi',
+        'STDIN_TMP="$TMP_FILE"',
+        'if _grape_make_tmp "$W_TMP_DIR" "out"; then OUT_TMP="$TMP_FILE"; fi',
+        'trap _grape_cleanup EXIT INT TERM HUP',
+        'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
+        ('    echo "[branch-guard] ERROR guard=blocked '
+         'reason=pre_push_stdin_stage_failed '
+         'tmp_dir=\"$W_TMP_DIR\" '
+         'hint=\"无法暂存 pre-push stdin，租约/漂移校验无法执行；'
+         '请检查临时目录空间与权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+        '    exit 1',
+        'fi',
+    ]
+
+
 def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
     """安装 pre-push 守卫（幂等）。
 
@@ -2479,38 +2570,19 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             # 内联解释器代码只写一份：主路径与门禁子模式共用同一来源，避免钩子里出现
             # 三份漂移的副本。
             f"GUARD_CODE={shlex.quote(code)}",
-            # Issue #7595：临时目录按 TMPDIR→TEMP→TMP→TASK_TMPDIR 解析。这个文件只由
-            # shell 使用（mktemp / 重定向 / rm，stdin 由 shell 打开后交给解释器），
-            # 故一律 POSIX：MSYS/Cygwin 下 TMPDIR/TEMP 常是原生 C:\ 形式，经
-            # cygpath -u 转回；暂存失败属守卫依赖不可用，阻断本次 push 并带 reason_code。
-            'TMP_BASE="${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}"',
-            'case "$(uname -s 2>/dev/null || true)" in *MINGW*|*MSYS*|*CYGWIN*)',
-            '    if command -v cygpath >/dev/null 2>&1; then TMP_BASE="$(cygpath -u "$TMP_BASE" 2>/dev/null || echo "$TMP_BASE")"; fi ;;',
-            'esac',
-            'STDIN_TMP="$(mktemp "$TMP_BASE/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
-            'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="$TMP_BASE/grape-pre-push.$$"; fi',
-            # Issue #7112：本地钩子输出留一份到临时文件，作为降级判定的一手证据
-            # （退出码 126/127 或输出命中缺失项才允许降级）。建不了临时文件就退回直连执行。
-            'OUT_TMP="$(mktemp "$TMP_BASE/grape-pre-push-out.XXXXXX" 2>/dev/null)" || OUT_TMP=""',
-            "trap 'rm -f \"$STDIN_TMP\" \"$OUT_TMP\"' EXIT INT TERM HUP",
-            'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
-            ('    echo "[branch-guard] BLOCKED 无法暂存 pre-push stdin（临时目录不可写）；'
-             'reason_code=dependency-unavailable；如需跳过本钩子可加 --no-verify" >&2'),
-            '    rm -f "$STDIN_TMP" 2>/dev/null || true',
-            "    exit 1",
-            "fi",
+            *_pre_push_tmpdir_template(),
             # Issue #3579：模块来源运行时按「部署态稳定根 → 当前 worktree 顶层」
             # 解析，不引用安装时 in-flight issue worktree 的绝对路径。
-            'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
-            # Issue #3579 QA 复审：部署态守卫模块优先（module_root 稳定时），
-            # push worktree 顶层降为兜底；module_root 为空串即未记录稳定根。
-            # Issue #7595：解释器发现链 GRAPE_PYTHON → VIRTUAL_ENV → 项目 .venv →
-            # PATH python3 → python → Windows py -3；缺失则阻断（reason_code=
-            # dependency-unavailable），不得以 0 静默放行。
-            'PY=""; PYARGS=""',
-            'if [ -n "${GRAPE_PYTHON:-}" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
-            'if [ -z "$PY" ] && [ -n "${VIRTUAL_ENV:-}" ]; then for _p in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/Scripts/python.exe" "$VIRTUAL_ENV/bin/python" "$VIRTUAL_ENV/Scripts/python"; do [ -x "$_p" ] && { PY="$_p"; break; }; done; fi',
-            'if [ -z "$PY" ] && [ -n "$ROOT" ]; then for _p in "$ROOT/.venv/bin/python3" "$ROOT/.venv/Scripts/python.exe" "$ROOT/.venv/bin/python" "$ROOT/.venv/Scripts/python"; do [ -x "$_p" ] && { PY="$_p"; break; }; done; fi',
+            # Issue #3579 QA 复审 Optional：解释器与 worker 实际解释器同源
+            # （scripts/start-worker.sh 的 GRAPE_PYTHON / .venv 前置）——
+            # GRAPE_PYTHON → 激活 venv → push worktree .venv → PATH python3；
+            # 全部运行时解析，缺失自动降级，不再因固化失效路径 exit 127。
+            'PY=""',
+            'if [ -n "$GRAPE_PYTHON" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
+            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then '
+            'PY="$VIRTUAL_ENV/bin/python3"; fi',
+            'if [ -z "$PY" ] && [ -n "$ROOT" ] && [ -x "$ROOT/.venv/bin/python3" ]; then '
+            'PY="$ROOT/.venv/bin/python3"; fi',
             'if [ -z "$PY" ]; then PY="$(command -v python3 2>/dev/null || true)"; fi',
             'if [ -z "$PY" ]; then PY="$(command -v python 2>/dev/null || true)"; fi',
             'if [ -z "$PY" ] && command -v py >/dev/null 2>&1; then PY="$(command -v py)"; PYARGS="-3"; fi',

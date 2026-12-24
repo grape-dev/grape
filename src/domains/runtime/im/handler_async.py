@@ -21,7 +21,7 @@ from src.domains.runtime.engine.executor import consume_stream_async
 
 from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
 
-from src.api.event_store import acquire_repo_lock as _acquire_repo_lock
+from src.domains.runtime.event_store import acquire_repo_lock as _acquire_repo_lock
 
 from src.api.chat_session_env import chat_session_env_extra
 
@@ -850,7 +850,7 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                 _conv_title = _title
             _issue_url = ""
             try:
-                from src.api.issues_center import _vcs_issue_url
+                from src.domains.runtime.issues_center import _vcs_issue_url
                 _issue_url = _vcs_issue_url(_rk, _nin_iss(_iss)) or ""
             except Exception:
                 _issue_url = ""

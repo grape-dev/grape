@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-import src.api.pipeline_config as pipeline_config
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 from src.domains.runtime.routes.webhook import _scene_node_order
 

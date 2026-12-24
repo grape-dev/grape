@@ -73,7 +73,7 @@ def test_list_and_count_share_one_query(monkeypatch, count):
 def test_detail_count_equals_list_across_aliases(monkeypatch):
     import src.domains.runtime.routes.issues as ri
     import src.domains.runtime.issues_center as ic
-    import src.api.pipeline_status as ps
+    import src.domains.runtime.pipeline_status as ps
 
     _patch_storage(monkeypatch, _keys(3))
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: list(REPO_ALIASES))

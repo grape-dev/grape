@@ -587,7 +587,7 @@ class TestUC16JwtSecretPersistence:
 
     def test_uc16_ephemeral_fallback_is_last_resort_only(self):
         """UC16: 随机兜底必须是最后回退（kid 池 → 强 JWT_SECRET → 随机），两层在前。"""
-        src = _read_src("src/api/jwt_utils.py")
+        src = _read_src("src/kernel/auth_sdk/jwt_utils.py")
         idx = src.find("def _get_signing_secret")
         func = src[idx:idx + 700]
         pool = func.find("if _SIGNING_SECRET and _SIGNING_KID:")
@@ -598,7 +598,7 @@ class TestUC16JwtSecretPersistence:
 
     def test_uc16_verify_fallback_keeps_legacy_no_kid_branch(self):
         """UC16: 无 kid 旧 token 回退 JWT_SECRET 的兼容分支保留（向前兼容）。"""
-        src = _read_src("src/api/jwt_utils.py")
+        src = _read_src("src/kernel/auth_sdk/jwt_utils.py")
         idx = src.find("def _get_verify_secret")
         func = src[idx:idx + 1200]
         body = func[func.find('"""', func.find('"""') + 3) + 3:]  # skip docstring
@@ -614,7 +614,7 @@ class TestUC16JwtSecretPersistence:
         code = (
             "from src.domains.mgmt.auth import security_config as sc\n"
             "sc._config = {'env': 'production'}\n"
-            "from src.api import jwt_utils\n"
+            "from src.kernel.auth_sdk import jwt_utils\n"
             "jwt_utils._SECRET_KEYS = {}\n"
             "jwt_utils._SIGNING_KID = ''\n"
             "jwt_utils._SIGNING_SECRET = ''\n"
@@ -634,7 +634,7 @@ class TestUC16JwtSecretPersistence:
         code = (
             "from src.domains.mgmt.auth import security_config as sc\n"
             "sc._config = {'env': 'production'}\n"
-            "from src.api import jwt_utils\n"
+            "from src.kernel.auth_sdk import jwt_utils\n"
             "import sys\n"
             "sys.exit(0 if jwt_utils.validate_jwt_secret() else 1)\n"
         )
@@ -645,7 +645,7 @@ class TestUC16JwtSecretPersistence:
 
     def test_uc16_dev_ephemeral_allowed_but_warned_in_log(self):
         """UC16: dev 无密钥允许随机兜底但必须打告警（运维检查点，spec UC16c 的日志锚）。"""
-        src = _read_src("src/api/jwt_utils.py")
+        src = _read_src("src/kernel/auth_sdk/jwt_utils.py")
         idx = src.find("def _ensure_dev_ephemeral_secret")
         func = src[idx:idx + 600]
         assert "log.warning" in func, "ephemeral fallback must log a warning (ops detection anchor)"

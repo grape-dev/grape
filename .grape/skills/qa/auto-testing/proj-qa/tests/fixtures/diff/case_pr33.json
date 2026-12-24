@@ -1,0 +1,18 @@
+{
+  "schema": "proj-qa/differential-fixture/v1",
+  "name": "case_pr33",
+  "why": "PR#33 反例基准：base/head 在既有 two-day 夹具上观察段逐字一致（findings=0），判非判别性；sha 钉 requirement 记录值，不使用实时 tip",
+  "base_sha": "ed1925a0dd623abb4b9d8f08604c92bb96a65064",
+  "head_sha": "cdb3343e",
+  "sha_source": "requirement:v1 comment 209628230 记录值（非实时 tip）",
+  "claim": ["credential"],
+  "cmd": "python3 skills/qa/skill-news-checker/scripts/check_news_report.py --fixture tests/fixtures/skill-news/two-day --workdir .differential-work",
+  "timeout": 600,
+  "expect": {
+    "exit": 3,
+    "result": "non_discriminative",
+    "base_exit": 0,
+    "head_exit": 0,
+    "observation_equal": true
+  }
+}

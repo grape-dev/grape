@@ -1,13 +1,18 @@
 <template>
   <div class="rtv">
+    <div v-if="showSunsetBanner" class="rtv-sunset-banner" role="status">
+      <span class="rtv-sunset-banner-ic" aria-hidden="true">!</span>
+      <div class="rtv-sunset-banner-body">
+        <div class="rtv-sunset-banner-title">{{ t('sunset_banner.title') }}</div>
+        <div class="rtv-sunset-banner-text">{{ t('sunset_banner.text') }}</div>
+      </div>
+    </div>
     <!-- ═══ 顶部工具栏：tab + 刷新 + 搜索 + 添加设备 ═══ -->
     <div class="rtv-toolbar">
-      <button :class="['bt', tab === 'engines' ? 'bt-p' : 'bt-o']" @click="switchTab('engines')">
-        {{ t('tab.engines') }}
-      </button>
-      <button :class="['bt', tab === 'workers' ? 'bt-p' : 'bt-o']" @click="switchTab('workers')">
-        {{ t('tab.workers') }}
-      </button>
+      <div class="wb-runtime-tabs">
+        <button type="button" :aria-pressed="tab === 'engines'" @click="switchTab('engines')">{{ t('tab.engines') }}</button>
+        <button type="button" :aria-pressed="tab === 'workers'" @click="switchTab('workers')">{{ t('tab.workers') }}</button>
+      </div>
       <div class="sp"></div>
       <button class="bt bt-o" @click="refreshRuntimes()">⟳ {{ t('refresh') }}</button>
       <div class="rtv-searchgrp">
@@ -55,16 +60,34 @@
 
     <!-- ═══ 加载/错误/空态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ tc('loading') }}</div>
-    <div v-else-if="isEmpty" class="rtv-empty">
-      <div class="rtv-empty-ic">🔧</div>
-      <div class="rtv-empty-t">暂无引擎</div>
-      <div class="rtv-empty-d">当前组织下暂无接入的引擎或设备</div>
-    </div>
+    <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
+    <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
+      <button class="rtv-addbtn" @click="openAddDevicePanel()">+ {{ t('action.add_device') }}</button>
+    </EmptyState>
 
     <!-- ═══ 主内容 ═══ -->
     <template v-else>
       <!-- 筛选标签栏 -->
+      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
+      <div v-if="summaryTotal > 0" class="wb-runtime-stats" :class="{ 'wb-runtime-stats--workers': tab === 'workers' }">
+        <div class="wb-runtime-stat">
+          <strong>{{ summaryTotal }}</strong>
+          <span>{{ t(tab === 'engines' ? 'workbench.engine_total' : 'workbench.worker_total') }}</span>
+        </div>
+        <div v-for="c in workbenchSummaryCounts" :key="c.k" class="wb-runtime-stat">
+          <strong>{{ c.n }}</strong>
+          <span><i :style="{ background: HEALTH_BADGE[c.k].color }"></i>{{ t('health.' + c.k) }}</span>
+        </div>
+      </div>
+
+      <section v-if="tab === 'engines' && availTypes.length" class="wb-runtime-distribution">
+        <h2>{{ t('workbench.engine_distribution') }}</h2>
+        <div>
+          <button v-for="type in availTypes" :key="type" type="button" class="rtv-chip" :class="{ on: filterType === type }" :aria-pressed="filterType === type" @click="toggleType(type)">
+            <span class="rtv-chip-dot" :style="{ background: ENGINE_DOT[type] || '#999' }"></span>{{ type }}
+          </button>
+        </div>
+      </section>
       <div class="rtv-filters">
         <span class="rtv-filter-lbl">筛选</span>
         <!-- 分组标题（用户 2026-11-18 裁定：范围 / 类型 / 归属 三组各带标题，只改文案不改行为） -->
@@ -76,18 +99,6 @@
           :class="['rtv-chip', { on: rtRange === opt.key }]"
           @click="setRange(opt.key)"
           >{{ t(opt.labelKey) }}</span
-        >
-        <!-- 范围组 → 引擎类型组：竖线分隔（用户 2026-11-18 裁定） -->
-        <span v-if="availTypes.length" class="rtv-chip-sep"></span>
-        <span v-if="availTypes.length" class="rtv-fgrp">{{ t('fgrp_type') }}</span>
-        <span
-          v-for="ty in availTypes"
-          :key="'t' + ty"
-          :class="{ on: filterType === ty }"
-          class="rtv-chip"
-          @click="toggleType(ty)"
-          ><span class="rtv-chip-dot" :style="{ background: ENGINE_DOT[ty] || '#999' }"></span
-          >{{ ty }}</span
         >
         <!-- 类型组/范围组 → 归属组：竖线按归属组自身渲染条件挂，不能挂在 availTypes 上
              （某些范围下没有已知类型档时，两根竖线会一起消失，两个「个人」就贴在一起了） -->
@@ -174,32 +185,161 @@
         >
       </div>
 
-      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
-      <div v-if="summaryTotal > 0" class="rtv-summary">
-        <span style="color: var(--t2); font-weight: 500">{{
-          t('stats.total', { count: summaryTotal })
-        }}</span>
-        <template v-for="c in summaryCounts" :key="c.k">
-          <span v-if="c.n" class="rtv-sum-item"
-            ><span class="rtv-sum-dot" :style="{ background: HEALTH_BADGE[c.k].color }"></span
-            >{{ t('health.' + c.k) }} {{ c.n }}</span
-          >
-        </template>
+      <!-- 图例 -->
+      <div class="rtv-legend">
+        <span class="rtv-legend-lbl">{{ t('devspace.legend_label') }}</span>
+        <span v-for="(v, k) in HEALTH_NAMES" :key="k" class="rtv-legend-item">
+          <span
+            class="rtv-sum-dot"
+            :style="{ background: (HEALTH_BADGE[k] || {}).color || 'var(--t3)' }"
+          ></span>
+          {{ t('health.' + v)
+          }}{{ k === 'recently_lost' ? '(<5min)' : k === 'about_to_gc' ? '(>6d)' : '' }}
+        </span>
       </div>
 
       <!-- Engines 卡片网格 -->
       <template v-if="tab === 'engines'">
         <div v-if="!filteredEngines.length">
-          <!-- Issue #1167：有筛选 → 内联「暂无引擎」（筛选栏保留）；无筛选 → 接入引导 -->
-          <div v-if="hasActiveFilters" class="ts t2" style="padding: 12px">
-            {{ t('empty.no_engines') }}
+          <EmptyState
+            :kind="hasActiveFilters ? 'search' : 'empty'"
+            :title="hasActiveFilters ? t('empty.search_title') : t('empty.no_engines_title')"
+            :desc="hasActiveFilters ? t('empty.search_desc') : t('empty.no_engines_sub')"
+          >
+            <button v-if="hasActiveFilters" class="bt bt-o" @click="clearFilters">
+              {{ t('empty.clear_filters') }}
+            </button>
+            <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
+              + {{ t('action.add_device') }}
+            </button>
+          </EmptyState>
+        </div>
+        <section v-if="filteredEngines.length" class="wb-runtime-list">
+          <header>
+            <h2>{{ t('workbench.engine_list') }}</h2>
+            <span>{{ t('stats.total', { count: summaryTotal }) }}</span>
+          </header>
+          <div class="wb-table-scroll">
+            <table class="wb-data-table">
+              <thead><tr>
+                <th scope="col">{{ t('label.worker') }}</th>
+                <th scope="col">{{ t('label.engine_type') }}</th>
+                <th scope="col">{{ t('label.version') }}</th>
+                <th scope="col">{{ t('workbench.status') }}</th>
+                <th scope="col">{{ t('label.skills_label') }}</th>
+                <th scope="col">{{ t('workbench.health_score') }}</th>
+                <th scope="col">{{ t('fgrp_scope') }}</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="rt in filteredEngines" :key="rt.id" @click="openEngineDetail(rt.id)">
+                  <td>
+                    <button class="wb-table-title" type="button" @click.stop="openEngineDetail(rt.id)">
+                      {{ rt.worker_name || (rt.is_local ? t('label.local') : engineDisplayName(rt)) || '—' }}
+                    </button>
+                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click.stop="copyEngineName(rt)">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
+                    </button>
+                    <small v-if="rt.alias" class="wb-runtime-alias">{{ rt.alias }}</small>
+                  </td>
+                  <td><span class="rtv-type-tag">{{ rt.name || '—' }}</span></td>
+                  <td class="rtv-td-ver">{{ rt.version ? 'v' + rt.version : '—' }}</td>
+                  <td>
+                    <span :class="['rtv-hbadge', rt.health || 'offline']"><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span>
+                    <span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))">?</span>
+                    <span v-if="workerVersionStale(rt)" class="rtv-vstale" :title="t('label.worker_version_stale_hint')">{{ t('label.worker_version_stale') }}</span>
+                    <span v-if="rt.is_sandbox && rt.platform_enabled === false" class="rtv-pdisabled" :title="t('label.platform_disabled_tip')">{{ t('label.platform_disabled') }}</span>
+                    <span v-if="rt.roles_disabled" class="rtv-rdisabled" :title="t('label.roles_disabled_tip')">{{ t('label.roles_disabled') }}</span>
+                    <span v-if="rt.spawn_fail_degraded" class="rtv-degraded" :title="t('label.spawn_fail_degraded_hint')">{{ t('label.spawn_fail_degraded') }}</span>
+                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click.stop="readdEngine(rt)">{{ t('label.readd') }}</button>
+                  </td>
+                  <td class="rtv-td-skills">{{ (rt.local_skills || []).length }}</td>
+                  <td v-html="healthScoreHtml(rt)"></td>
+                  <td><span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div v-else class="rtv-empty-guide">
-            <div class="rtv-empty-guide-t">{{ t('empty.no_engines_title') }}</div>
-            <div class="rtv-empty-guide-s">{{ t('empty.no_engines_sub') }}</div>
+        </section>
+        <!-- 分页器（TinyVUE Pager 外观，表格卡片外下方） -->
+        <div
+          v-if="filteredEngines.length"
+          class="tiny-pager tiny-pager__number"
+          role="navigation"
+          :aria-label="t('pager.nav')"
+        >
+          <div class="tiny-pager__group tiny-pager__pull-left">
+            <div class="tiny-pager__total">
+              <span>{{ t('pager.total') }}</span
+              ><span class="tiny-pager__total-num">{{ rtTotal }}</span>
+            </div>
+          </div>
+          <div class="tiny-pager__group tiny-pager__sizes">
+            <select
+              :value="enginePageSize"
+              class="tiny-pager__size-select"
+              :aria-label="t('pager.size')"
+              :title="t('pager.size')"
+              @change="setEnginePageSize($event.target.value)"
+            >
+              <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-prev"
+            :title="t('pager.prev')"
+            :aria-label="t('pager.prev')"
+            :disabled="page <= 1"
+            @click="goPage('engines', page - 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <ul class="tiny-pager__pages">
+              <li
+                v-for="(n, i) in enginePageButtons"
+                :key="'pg-' + i + '-' + n"
+                :role="n === '…' ? undefined : 'button'"
+                :tabindex="n === '…' ? undefined : 0"
+                :class="{ 'is-active': n === page, 'is-ellipsis': n === '…' }"
+                :aria-hidden="n === '…' ? 'true' : undefined"
+                :aria-current="n === page ? 'page' : undefined"
+                :aria-label="n === '…' ? undefined : t('pager.page_label', { page: n })"
+                @click="n !== '…' && goPage('engines', n)"
+                @keydown.enter.prevent="n !== '…' && goPage('engines', n)"
+              >
+                {{ n }}
+              </li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-next"
+            :title="t('pager.next')"
+            :aria-label="t('pager.next')"
+            :disabled="page >= Math.max(1, totalPages('engines'))"
+            @click="goPage('engines', page + 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <div class="tiny-pager__goto">
+              <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+              <input
+                :value="page"
+                type="text"
+                inputmode="numeric"
+                :aria-label="t('pager.goto_page')"
+                @change="engineGoto($event.target.value, $event.target)"
+                @keydown.enter.prevent="engineGoto($event.target.value, $event.target)"
+              />
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                t('pager.unit')
+              }}</span>
+            </div>
           </div>
         </div>
-        <div v-else class="rtv-grid">
+        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
           <div
             v-for="rt in filteredEngines"
             :key="rt.id"
@@ -316,26 +456,23 @@
             </div>
           </div>
         </div>
-        <div v-if="totalPages('engines') > 1" class="rtv-pager">
-          <button :disabled="page <= 1" @click="goPage('engines', page - 1)">‹</button>
-          <template v-for="pn in pageNums('engines')" :key="pn">
-            <span v-if="pn === '…'" class="rtv-ellipsis">…</span>
-            <button v-else :class="{ on: pn === page }" @click="goPage('engines', pn)">
-              {{ pn }}
-            </button>
-          </template>
-          <button :disabled="page >= totalPages('engines')" @click="goPage('engines', page + 1)">
-            ›
-          </button>
-          <span class="rtv-pager-sum">共 {{ rtTotal }} 条 / {{ totalPages('engines') }} 页</span>
-        </div>
       </template>
 
       <!-- Workers 卡片网格 -->
       <template v-else>
-        <div v-if="!devices.length" class="ts t2" style="padding: 12px">
-          {{ t('empty.no_workers') }}
-        </div>
+        <EmptyState
+          v-if="!devices.length"
+          :kind="hasActiveFilters ? 'search' : 'empty'"
+          :title="hasActiveFilters ? t('empty.search_title') : t('empty.no_workers')"
+          :desc="hasActiveFilters ? t('empty.search_desc') : t('empty.no_workers_sub')"
+        >
+          <button v-if="hasActiveFilters" class="bt bt-o" @click="clearFilters">
+            {{ t('empty.clear_filters') }}
+          </button>
+          <button v-else class="rtv-addbtn" @click="openAddDevicePanel()">
+            + {{ t('action.add_device') }}
+          </button>
+        </EmptyState>
         <div v-else class="rtv-grid">
           <div
             v-for="d in sortedDevices"
@@ -469,72 +606,71 @@
           <span class="rtv-pager-sum">共 {{ devTotal }} 条 / {{ totalPages('workers') }} 页</span>
         </div>
       </template>
-
-      <!-- 图例 -->
-      <div class="rtv-legend">
-        <span class="rtv-legend-lbl">{{ t('devspace.legend_label') }}</span>
-        <span v-for="(v, k) in HEALTH_NAMES" :key="k" class="rtv-legend-item">
-          <span
-            class="rtv-sum-dot"
-            :style="{ background: (HEALTH_BADGE[k] || {}).color || 'var(--t3)' }"
-          ></span>
-          {{ t('health.' + v)
-          }}{{ k === 'recently_lost' ? '(<5min)' : k === 'about_to_gc' ? '(>6d)' : '' }}
-        </span>
-      </div>
     </template>
 
     <!-- ═══ 引擎详情弹窗 ═══ -->
     <div v-if="engineDetail" class="rtv-modal-ov" @click.self="closeEngineDetail()">
-      <div class="rtv-engdetail">
+      <div class="rtv-engdetail" role="dialog" aria-modal="true" :aria-label="engineDetail.alias || engineDisplayName(engineDetail)">
         <div class="rtv-ed-head">
-          <span :class="['rtv-hbadge', engineDetail.health || 'offline']"
-            ><span class="rtv-dot7"></span>{{ healthLabel(engineDetail.health) }}</span
-          >
-          <span class="rtv-ed-name">{{
-            engineDetail.alias || engineDisplayName(engineDetail)
-          }}</span>
-          <span v-if="engineDetail.alias" class="rtv-ename-s"
-            >({{ engineDisplayName(engineDetail) }})</span
-          >
-          <button class="bt bt-o rtv-ed-alias" @click="editRuntimeAlias(engineDetail)">
-            {{ t('action.edit_alias') }}
-          </button>
-          <span v-if="engineDetail.is_local" class="rtv-localpill">{{
-            t('label.local_direct')
-          }}</span>
-          <button class="bt bt-o" style="margin-left: auto" @click="closeEngineDetail()">
-            {{ t('action.close') }}
-          </button>
+          <div class="rtv-ed-head-main">
+            <span class="rtv-ed-name">{{
+              engineDetail.alias || engineDisplayName(engineDetail)
+            }}</span>
+            <span v-if="engineDetail.alias" class="rtv-ename-s"
+              >({{ engineDisplayName(engineDetail) }})</span
+            >
+            <span :class="['rtv-hbadge', engineDetail.health || 'offline']"
+              ><span class="rtv-dot7"></span>{{ healthLabel(engineDetail.health) }}</span
+            >
+          </div>
+          <div class="rtv-ed-head-actions">
+            <span v-if="engineDetail.is_local" class="rtv-localpill">{{
+              t('label.local_direct')
+            }}</span>
+            <button type="button" class="bt bt-o rtv-ed-alias" @click="editRuntimeAlias(engineDetail)">
+              {{ t('action.edit_alias') }}
+            </button>
+            <button
+              type="button"
+              class="rtv-ed-close"
+              :aria-label="t('action.close')"
+              :title="t('action.close')"
+              @click="closeEngineDetail()"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="rtv-ed-body">
         <div class="rtv-ed-grid">
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_type') }}</span>
+            <span class="rtv-k">{{ t('label.engine_type') }}</span>
             {{ engineDetail.name }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.version') }}</span> v{{
+            <span class="rtv-k">{{ t('label.version') }}</span> v{{
               engineDetail.version || '—'
             }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.health_status') }}</span>
+            <span class="rtv-k">{{ t('label.health_status') }}</span>
             {{ engineDetail.healthy ? t('label.healthy') : t('label.unhealthy') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.worker') }}</span>
+            <span class="rtv-k">{{ t('label.worker') }}</span>
             {{ engineDetail.worker_name || (engineDetail.is_local ? t('label.local') : '—') }}
           </div>
           <!-- Issue #865：配置模型 + 最后使用 -->
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.model_configured') }}</span>
+            <span class="rtv-k">{{ t('label.model_configured') }}</span>
             <span :title="engineModelTooltip(engineDetail)" class="rtv-vellipsis">{{
               engineDetail.model_name || '—'
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.model_last_used') }}</span>
+            <span class="rtv-k">{{ t('label.model_last_used') }}</span>
             <span class="rtv-ts">{{
               recentModelList(engineDetail)[0]
                 ? relTime(recentModelList(engineDetail)[0].last_used_at)
@@ -542,12 +678,12 @@
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">IP</span>
+            <span class="rtv-k">IP</span>
             {{ engineDetail.worker_ip || '—' }}
           </div>
           <!-- Issue #4349：engine_uid 比对结果（DB 行 uid vs 引擎上报 uid，stale 标记） -->
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_uid') }}</span>
+            <span class="rtv-k">{{ t('label.engine_uid') }}</span>
             <span
               v-if="engineDetail.engine_uid_status === 'stale'"
               class="rtv-uid-stale"
@@ -559,19 +695,19 @@
             }}</span>
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.scope_label') }}</span>
+            <span class="rtv-k">{{ t('label.scope_label') }}</span>
             {{ scopeLabel(engineDetail.scope) }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.owner') }}</span>
+            <span class="rtv-k">{{ t('label.owner') }}</span>
             {{ engineDetail.owner || '—' }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">{{ t('label.installed') }}</span>
-            {{ installStateText(engineDetail) }}
+            <span class="rtv-k">{{ t('label.installed') }}</span>
+            {{ engineDetail.installed ? t('label.yes') : t('label.no') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k" style="min-width: 70px">健康分</span>
+            <span class="rtv-k">健康分</span>
             <span v-html="healthScoreHtml(engineDetail)"></span>
             <button
               v-if="healthCanReset(engineDetail)"
@@ -1112,12 +1248,7 @@
                   </div>
                 </div>
               </template>
-              <template v-else-if="credResult.loading">
-                <div class="rtv-sb-loading">
-                  <div class="rtv-spinner"></div>
-                  <div>{{ t('toast.refreshing') }}</div>
-                </div>
-              </template>
+              <TinyLoadingTip v-else-if="credResult.loading" :text="t('toast.refreshing')" />
               <template v-else>
                 <div class="rtv-credbox">
                   <div class="rtv-cred-warn">
@@ -1295,12 +1426,7 @@
                   </div>
                 </div>
               </template>
-              <template v-else-if="sbCredResult.loading">
-                <div class="rtv-sb-loading">
-                  <div class="rtv-spinner"></div>
-                  <div>{{ t('toast.refreshing') }}</div>
-                </div>
-              </template>
+              <TinyLoadingTip v-else-if="sbCredResult.loading" :text="t('toast.refreshing')" />
               <template v-else>
                 <div class="rtv-credbox">
                   <div class="rtv-cred-warn">
@@ -1407,10 +1533,7 @@
                   <button class="rtv-dev-refresh" @click="refreshDevspaceList()">↻</button>
                 </div>
                 <div class="rtv-dev-body">
-                  <div v-if="devspaceLoading" class="rtv-sb-loading">
-                    <div class="rtv-spinner purple"></div>
-                    <div>{{ t('devspace.loading') }}</div>
-                  </div>
+                  <TinyLoadingTip v-if="devspaceLoading" :text="t('devspace.loading')" />
                   <div v-else-if="devspaceError" class="rtv-dev-err">
                     <div class="rtv-dev-err-t">{{ devspaceError.title }}</div>
                     <div class="rtv-dev-err-d">{{ devspaceError.detail }}</div>
@@ -1514,6 +1637,42 @@
                   <label v-if="dbxExisting.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
                   <code v-if="dbxExisting.relay_key_name" class="rtv-cred-code">{{ dbxExisting.relay_key_name }}</code>
                   <div v-if="dbxExisting.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
+<!-- [凭据探测 12-22] 已有 appkey 的可用性来自 Worker list_templates
+                       回报：pending/valid/invalid。invalid 时点「重新校验」会自动
+                       回收旧 Key 再换发（无手工 API key 入口，AK/SK 见 General Settings）。
+                       [P1-5] 展示 validation_status/validation_error/effective_state：
+                       unknown（历史空态）绝不渲染成「可用」；effective_state 为
+                       blocked_* 时优先按阻断态展示。 -->
+                  <div
+                    v-if="dbxExisting.validation_status || dbxExisting.validation_effective_state"
+                    class="rtv-dbx-validation"
+                  >
+                    <DevboxValidationBadge
+                      :visible="true"
+                      :state="dbxValidationState(dbxExisting)"
+                      :label="dbxValidationLabel(dbxExisting)"
+                      :status="dbxExisting.validation_status || ''"
+                      :effective-state="dbxExisting.validation_effective_state || ''"
+                      :title="dbxExisting.validation_effective_state || ''"
+                    />
+                    <span class="rtv-cred-desc">{{ t('devbox.validation_label') }}</span>
+                  </div>
+                  <div v-if="dbxExisting.validation_error" class="rtv-cred-desc rtv-dbx-valerr">
+                    {{ dbxExisting.validation_error }}
+                  </div>
+                  <div v-if="dbxExisting.validation_reason" class="rtv-cred-desc">{{ dbxExisting.validation_reason }}</div>
+                  <div class="rtv-cred-btns" style="margin-top: 10px">
+                    <button class="bt bt-o" :disabled="dbxBusy" @click="doDevboxRevalidate()">{{ t('devbox.revalidate') }}</button>
+                    <button
+                      v-if="dbxValidationState(dbxExisting) === 'invalid'"
+                      class="bt bt-r rtv-dbx-regenerate"
+                      :disabled="dbxBusy"
+                      :title="t('devbox.existing_only_one')"
+                      @click="doDevboxRegenerateAfterRevoke()"
+                    >↻ {{ t('devbox.create') }} · {{ t('action.revoke') }}</button>
+                  </div>
+                  <div v-if="dbxError" class="rtv-cred-err">{{ dbxError.text }}</div>
+
                   <div class="rtv-cred-warn">
                     <svg
                       width="16"
@@ -1665,8 +1824,13 @@ import {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
+import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
+const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
@@ -1766,6 +1930,7 @@ const rtFacets = ref(null)
 const devFacets = ref(null)
 const page = ref(1)
 const devPage = ref(1)
+const enginePageSize = ref(PAGE_SIZE)
 const search = ref('')
 const searchDraft = ref('')
 const filterType = ref('')
@@ -1857,174 +2022,20 @@ const credExpanded = ref(false)
 const devExpanded = ref(false)
 // [DevBox 第四卡 12-02] admin 配置 devbox_relay_url 才渲染（feature flag 门控）
 const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
-const dbxExpanded = ref(false)
-const dbxBusy = ref(false)
-const dbxForm = reactive({ name: '', maxSandbox: 10 })
-const dbxResult = ref(null)
-// [12-03] 生成失败就地红字展示（配额满等确定性错误不该用转瞬即逝的 toast）。
-// 结构化：{text, url}——detail.console_url 存在时控制台字样渲染为超链接。
-const dbxError = ref(null)
-const DBX_CONSOLE_LABEL = t('devbox.console_label')
-// [DevBox 已生成态 12-03] 已持有的自动换发凭据（status 端点，无 secret）。
-// 每次展开都重查：吊销可在 Workers 卡发生，此处状态须跟得上。
-const dbxExisting = ref(null)
-// [LLM 凭据来源提示 12-04] 用户是否已配任一启用的 LLM 凭据（引擎专属/common 都算）。
-// null=查询失败不警示（false=黄底警示+去配置链接）。与 SandboxView _checkLlmCredReady 同口径
-// （/settings/llm-credentials credentials.some(enabled)）。
-const dbxLlmReady = ref(null)
-const dbxStatusBusy = ref(false)
-// [二期 12-05] 一键安装：池可用门（null=未知不干预）+ 安装进度轮询态
-// {status, host_name, device_name, failure_reason}，终态停表（spec §三-4）。
-const dbxPoolOk = ref(null)
-const dbxInstall = ref(null)
-let dbxInstallTimer = null
-function loadDevboxStatus() {
-  if (dbxStatusBusy.value) return
-  dbxStatusBusy.value = true
-  API()
-    .get('/devbox/credentials/status')
-    .then(function (d) {
-      dbxExisting.value = d && d.exists ? (d.credential || null) : null
-      dbxPoolOk.value = d ? !!d.auto_install_available : null
-    })
-    .catch(function () {
-      // 查询失败不挡表单（生成时服务端 409 闸仍兜底），只降级回生成视图
-      dbxExisting.value = null
-    })
-    .finally(function () {
-      dbxStatusBusy.value = false
-    })
-}
-function checkDbxLlmReady() {
-  // DevBox 凭据固定 scope=user（doDevboxAutoCreate 硬编码），来源即用户级凭据；
-  // 系统级 common 兜底不在此提示（属管理员语义，警示口径与 SandboxView 个人级一致）
-  dbxLlmReady.value = null
-  API()
-    .get('/settings/llm-credentials')
-    .then(function (d) {
-      dbxLlmReady.value = ((d && d.credentials) || []).some(function (r) { return r.enabled })
-    })
-    .catch(function () {
-      dbxLlmReady.value = null
-    })
-}
-watch(dbxExpanded, function (open) {
-  if (open && !dbxResult.value && !dbxInstall.value) loadDevboxStatus()
-  if (open) checkDbxLlmReady()
-  if (!open) stopDbxInstallPoll()  // 折叠即停轮询（后台任务仍在服务端跑，重展开不重启）
+const {
+  dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
+  dbxExisting, dbxLlmReady, dbxPoolOk, dbxInstall,
+  loadDevboxStatus, stopDbxInstallPoll, doDevboxAutoCreate,
+  dbxValidationState, dbxValidationLabel, doDevboxRevalidate, doDevboxRegenerateAfterRevoke,
+} = useDevboxCredentials({
+  api: () => G.API,
+  app: () => G.app,
+  t,
+  tc,
+  reload: resetPageAndReload,
+  revoke: revokeCredential,
+  devboxAutoEnabled,
 })
-// [二期 12-05] 一键安装轮询：5s 一查，终态（succeeded/failed/aborted）停表；
-// 查询失败静默续轮（网络抖动不该误报失败），组件卸载兜底停表。
-function startDbxInstallPoll(inst) {
-  dbxInstall.value = {
-    status: 'pending', host_name: (inst && inst.host_name) || '',
-    device_name: '', credential_name: '', failure_reason: '', log_excerpt: '',
-  }
-  pollDbxInstallOnce()
-  dbxInstallTimer = setInterval(pollDbxInstallOnce, 5000)
-}
-function pollDbxInstallOnce() {
-  API()
-    .get('/devbox/credentials/install-status')
-    .then(function (d) {
-      const r = d && d.record
-      if (!r) return
-      dbxInstall.value.status = r.status || 'pending'
-      dbxInstall.value.host_name = r.host_name || dbxInstall.value.host_name
-      dbxInstall.value.device_name = r.device_name || ''
-      dbxInstall.value.credential_name = r.credential_name || ''
-      dbxInstall.value.failure_reason = r.failure_reason || ''
-      dbxInstall.value.log_excerpt = r.log_excerpt || ''
-      if (r.status === 'succeeded' || r.status === 'failed' || r.status === 'aborted') {
-        stopDbxInstallPoll()
-        if (r.status === 'succeeded') {
-          app().showToast(t('devbox.install_succeeded', { name: r.credential_name || dbxResult?.name || '—' }))
-          resetPageAndReload()  // 设备/凭据列表刷新（worker 已注册为设备）
-        }
-      }
-    })
-    .catch(function () { /* 网络抖动静默续轮 */ })
-}
-function stopDbxInstallPoll(clearView) {
-  if (dbxInstallTimer) { clearInterval(dbxInstallTimer); dbxInstallTimer = null }
-  if (clearView) dbxInstall.value = null
-}
-// 卡片可见即预检（折叠态警示不依赖用户先展开）；feature flag 异步落定后触发
-watch(devboxAutoEnabled, function (on) {
-  if (on) checkDbxLlmReady()
-}, { immediate: true })
-function doDevboxAutoCreate() {
-  if (dbxBusy.value) return
-  dbxBusy.value = true
-  dbxError.value = null  // 重试前清旧错
-  API()
-    .post('/devbox/credentials', {
-      name: dbxForm.name, scope: 'user', repo_key: '',
-      max_sandboxes: (dbxForm.maxSandbox >= 1 && dbxForm.maxSandbox <= 20) ? dbxForm.maxSandbox : 10,
-    })
-    .then(function (d) {
-      // [二期 12-05] 排队成功（有健康安装机领活）→ 进一键安装轮询态，不再展示
-      // Token（token 已加密入任务，由安装机领活下发到目标机器，用户全程无感）。
-      // 未排队（池满/无机）→ 维持 Token+手动命令形态。
-      const inst = (d && d.install) || {}
-      if (inst.queued) {
-        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
-        app().showToast(t('credential.toast_generated'))
-        resetPageAndReload()
-        startDbxInstallPoll(inst)
-        return
-      }
-      // 一键安装命令 --server 用服务端权威地址（同沙箱凭据 §4.2 逻辑，简版：
-      // 缓存 5 分钟优先，未命中问 /health，失败回退 origin）——worker 装在云端机器，
-      // origin 可能是 127.0.0.1 不可达。
-      let serverUrl = G.window.location.origin
-      try {
-        const cached = JSON.parse(localStorage.getItem('grape_server_base') || 'null')
-        if (cached && cached.url && Date.now() - (cached.ts || 0) < 300000) serverUrl = cached.url
-      } catch (e) {}
-      const renderDbx = function () {
-        const token = d.token || ''
-        dbxResult.value = {
-          name: d.name, scope: d.scope, token: token,
-          relay_key_name: d.relay_key_name || '',
-          oneCmd: 'curl -fsSL ' + serverUrl + '/api/runtime/install | bash -s -- --token ' + token + ' --server ' + serverUrl,
-        }
-        // 生成成功即持有凭据：关闭结果态后再展开走「已生成」视图而非表单
-        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
-        app().showToast(t('credential.toast_generated'))
-        resetPageAndReload()  // 刷新凭据/引擎列表
-      }
-      if (serverUrl !== G.window.location.origin) {
-        renderDbx()
-        return
-      }
-      API()
-        .get('/health')
-        .then(function (h) {
-          const base = (h && h.server_base_url) || ''
-          if (base) {
-            serverUrl = base
-            try {
-              localStorage.setItem('grape_server_base', JSON.stringify({ url: base, ts: Date.now() }))
-            } catch (e) {}
-          }
-        })
-        .catch(function () {})
-        .then(renderDbx)
-    })
-    .catch(function (e) {
-      // [12-03] 失败就地红字展示（表单下方），不再用转瞬即逝的 toast——
-      // 配额满/限一枚这类确定性错误，用户需要时间读完并去平台侧处理。
-      // detail.console_url（13002 配额错）随文案携带，供超链接渲染。
-      dbxError.value = {
-        text: (e && e.message) || tc('request_failed_plain'),
-        url: (e && e.detail && e.detail.console_url) || '',
-      }
-    })
-    .finally(function () {
-      dbxBusy.value = false
-    })
-}
 const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
 const credResult = ref(null)
 // AI Devspace
@@ -2035,7 +2046,6 @@ const devspaceAuto = ref(false)
 let devspaceTimer = null
 let grapeUsername = ''
 
-// ═══ 工具 ═══
 const API = () => G.API
 const app = () => G.app
 function t(key, vars) {
@@ -2286,7 +2296,7 @@ const isEmpty = computed(
     !hasActiveFilters.value
 )
 function loadRuntimesData() {
-  let qs = '?page=' + page.value + '&page_size=' + PAGE_SIZE
+  let qs = '?page=' + page.value + '&page_size=' + enginePageSize.value
   // Issue #4952：搜索条件下发服务端，在分页切片前对全量可见集匹配
   if (search.value) qs += '&q=' + encodeURIComponent(search.value)
   // Issue #4952：type/scene/tag 下发服务端，在分页切片前对全量可见集过滤
@@ -2468,7 +2478,50 @@ function goPage(which, p) {
 }
 function totalPages(which) {
   const total = which === 'engines' ? rtTotal.value : devTotal.value
-  return Math.ceil(total / PAGE_SIZE)
+  const size = which === 'engines' ? enginePageSize.value : PAGE_SIZE
+  return Math.ceil(total / size)
+}
+// 引擎表格分页：首末固定 + 当前页前后各一页，其余折叠为省略号
+const enginePageButtons = computed(function () {
+  const pages = Math.max(1, totalPages('engines'))
+  if (pages <= 7) {
+    const all = []
+    for (let i = 1; i <= pages; i++) all.push(i)
+    return all
+  }
+  const cur = page.value
+  const set = new Set([1, pages, cur - 1, cur, cur + 1].filter(function (n) {
+    return n >= 1 && n <= pages
+  }))
+  const out = []
+  let prev = 0
+  Array.from(set)
+    .sort(function (a, b) {
+      return a - b
+    })
+    .forEach(function (n) {
+      if (prev && n - prev > 1) out.push('…')
+      out.push(n)
+      prev = n
+    })
+  return out
+})
+function setEnginePageSize(v) {
+  const n = parseInt(v, 10) || PAGE_SIZE
+  if (n === enginePageSize.value) return
+  enginePageSize.value = n
+  page.value = 1
+  loadRuntimesData()
+}
+// 跳页输入：非数字回落到当前页码，越界夹到首末页
+function engineGoto(raw, el) {
+  const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
+  if (!isNaN(n)) {
+    const tp = Math.max(1, totalPages('engines'))
+    const target = Math.min(Math.max(1, n), tp)
+    if (target !== page.value) goPage('engines', target)
+  }
+  if (el) el.value = String(page.value)
 }
 function pageNums(which) {
   const cur = which === 'engines' ? page.value : devPage.value
@@ -2574,6 +2627,9 @@ const summaryCounts = computed(() => {
   }
   return Object.keys(counts).map((k) => ({ k, n: counts[k] }))
 })
+const workbenchSummaryCounts = computed(() => summaryCounts.value.filter(({ k, n }) =>
+  k === 'online' || k === 'offline' || n > 0 || (tab.value === 'engines' && k === 'about_to_gc')
+))
 function sortByHealth(list) {
   return list.sort((a, b) => {
     const ha = HEALTH_ORDER[a.health || a.status || 'offline'] ?? 9
@@ -3343,6 +3399,12 @@ function doRevokeCredential(cid, force) {
     .post(url)
     .then((d) => {
       app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+// [P1-5] 吊销的是当前 DevBox 卡持有的凭据时，立即退出已生成态并回到
+      // 生成表单（否则「重新生成（先吊销）」后卡上仍显示旧凭据）。
+      if (dbxExisting.value && Number(dbxExisting.value.id) === Number(cid)) {
+        dbxExisting.value = null
+        loadDevboxStatus()
+      }
       // [DevBox 第四卡] relay Key 回收失败：模态弹窗（非 toast——清理是遗留待办，
       // 一闪而过会吞掉）。名称标识 + 跳转链接，用户清理完回来手动关闭。
       const cleanup = d && d.relay_key_cleanup
@@ -4036,34 +4098,9 @@ onBeforeUnmount(function () {
   --rtv-tg-chat: #38bdf8;
 }
 
-/* 暗色档：危险按钮（.bt-r）由实心红改成「卡片同色底 + 红描边 + 红字」。
+/* 暗色档：危险按钮由实心红改成「卡片同色底 + 红描边 + 红字」，由 app.css 的按钮皮肤统一。
  * 徽章/药丸不再各写一套暗色特例：统一 color-mix(基色, 提亮字 / 透明底)，基色由 --rtv-* 提档。 */
-:root[data-theme-mode='dark'] .rtv .bt-r {
-  background: var(--c) !important;
-  color: #ff453a !important;
-  border: 1px solid color-mix(in srgb, #ff453a 55%, transparent) !important;
-}
-:root[data-theme-mode='dark'] .rtv .bt-r:hover {
-  background: color-mix(in srgb, #ff453a 14%, transparent) !important;
-  border-color: #ff453a !important;
-}
-@media (prefers-color-scheme: dark) {
-  :root[data-theme-mode='auto'] .rtv .bt-r {
-    background: var(--c) !important;
-    color: #ff453a !important;
-    border: 1px solid color-mix(in srgb, #ff453a 55%, transparent) !important;
-  }
-  :root[data-theme-mode='auto'] .rtv .bt-r:hover {
-    background: color-mix(in srgb, #ff453a 14%, transparent) !important;
-    border-color: #ff453a !important;
-  }
-}
 
-/* 暗色下「浅底 accent 药丸」8% 透明度在黑底上看不见，抬到 18%（tint 随手 --a 走） */
-:root[data-theme-mode='dark'] .rtv .bt-p {
-  background: color-mix(in srgb, var(--a) 18%, transparent) !important;
-  border-color: color-mix(in srgb, var(--a) 28%, transparent) !important;
-}
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode='auto'] .rtv {
     --bg: #232326;
@@ -4110,74 +4147,86 @@ onBeforeUnmount(function () {
     --ring: 0 0 0 1px color-mix(in srgb, var(--r) 40%, transparent);
     --bar-bad: color-mix(in srgb, var(--r) 55%, var(--c));
   }
-  :root[data-theme-mode='auto'] .rtv .bt-p {
-    background: color-mix(in srgb, var(--a) 18%, transparent) !important;
-    border-color: color-mix(in srgb, var(--a) 28%, transparent) !important;
-  }
-}
-/* 工具栏/卡片按钮：对齐 origin/weekly-11 的 apple 主题口径
-   （apple-theme.css §6 + §22a：药丸 980px、13px、8px 18px、min-height 36px；
-    .bt-p 浅蓝底蓝字、.bt-o 白底蓝字、.bt-r 实心红） */
-.rtv :is(.bt, .bt-p, .bt-o, .bt-g, .bt-r) {
-  border-radius: 980px !important;
-  font-size: 13px !important;
-  padding: 8px 18px !important;
-  font-weight: 500 !important;
-  line-height: 1.2 !important;
-  min-height: 36px !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 6px !important;
-}
-.rtv .bt-p {
-  background: color-mix(in srgb, var(--a) 8%, transparent) !important;
-  color: var(--a) !important;
-  border: 1px solid color-mix(in srgb, var(--a) 12%, transparent) !important;
-}
-.rtv .bt-p:hover {
-  background: color-mix(in srgb, var(--a) 12%, transparent) !important;
-}
-.rtv .bt-o {
-  background: var(--c) !important;
-  color: var(--a) !important;
-  border: 1px solid var(--b) !important;
-}
-.rtv .bt-o:hover {
-  background: color-mix(in srgb, var(--a) 4%, transparent) !important;
-  border-color: var(--a) !important;
-}
-.rtv .bt-r {
-  background: var(--r) !important;
-  color: #fff !important;
-  border: none !important;
-}
-.rtv .bt-s {
-  padding: 5px 14px !important;
-  font-size: 12px !important;
-  min-height: 30px !important;
 }
 .rtv .loading,
 .rtv .error {
   padding: 40px;
   text-align: center;
 }
-/* 工具栏 */
-.rtv-toolbar {
+.rtv-sunset-banner {
   display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--rtv-warn) 35%, transparent);
+  border-left: 3px solid var(--rtv-warn);
+  border-radius: var(--rd);
+  background: var(--rtv-warn-soft-bg);
+  color: var(--rtv-warn-strong);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.rtv-sunset-banner-ic {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: var(--rtv-warn);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+.rtv-sunset-banner-body {
+  min-width: 0;
+}
+.rtv-sunset-banner-title {
+  font-weight: 600;
+}
+.rtv-sunset-banner-text {
+  opacity: 0.9;
+}
+/* 工具栏（按容器宽度自适应：宽屏单行，窄屏两行） */
+.rtv { container-type: inline-size; }
+.rtv-toolbar {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: "tabs refresh search add";
   gap: 8px;
   margin-bottom: 10px;
   align-items: center;
-  flex-wrap: wrap;
 }
+.rtv-toolbar > .wb-runtime-tabs { grid-area: tabs; }
+.rtv-toolbar > .bt { grid-area: refresh; justify-self: start; }
+.rtv-toolbar > .sp { display: none; }
 .rtv-searchgrp {
+  grid-area: search;
   display: flex;
   align-items: center;
-  flex: 1;
-  max-width: 300px;
+  width: 100%;
+  max-width: 420px;
+  min-width: 160px;
+}
+@container (max-width: 600px) {
+  .rtv-toolbar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "tabs refresh ."
+      "search search add";
+  }
+  .rtv-searchgrp {
+    max-width: none;
+    min-width: 0;
+  }
 }
 .rtv-search {
   flex: 1;
-  padding: 7px 12px 7px 14px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 12px 0 14px;
   border: 1px solid var(--b);
   border-radius: 10px 0 0 10px;
   font-size: 13px;
@@ -4192,7 +4241,9 @@ onBeforeUnmount(function () {
   background: var(--c);
 }
 .rtv-searchbtn {
-  padding: 7px 14px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 14px;
   border: 1px solid var(--b);
   border-left: none;
   border-radius: 0 10px 10px 0;
@@ -4208,7 +4259,9 @@ onBeforeUnmount(function () {
   color: var(--on-accent);
 }
 .rtv-addbtn {
-  margin-left: auto;
+  grid-area: add;
+  justify-self: end;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -4219,6 +4272,7 @@ onBeforeUnmount(function () {
   color: var(--on-accent);
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   box-shadow: 0 2px 12px rgba(59, 130, 246, 0.35);
   transition: all 0.2s;
@@ -4358,6 +4412,51 @@ onBeforeUnmount(function () {
   margin-left: 4px;
   cursor: help;
 }
+/* P1-5：DevBox 凭据校验徽标（invalid 失败态显著；unknown 不得伪装可用） */
+.rtv-dbx-validation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 8px;
+}
+.rtv-dbx-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--b);
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+  background: var(--bg2, rgba(127, 127, 127, 0.08));
+  color: var(--t2);
+}
+.rtv-dbx-badge.is-valid {
+  border-color: var(--g);
+  color: var(--g);
+}
+.rtv-dbx-badge.is-invalid {
+  border-color: var(--r);
+  color: var(--r);
+  background: rgba(220, 38, 38, 0.08);
+}
+.rtv-dbx-badge.is-validating {
+  border-color: var(--rtv-warn);
+  color: var(--rtv-warn);
+}
+.rtv-dbx-badge.is-unknown,
+.rtv-dbx-badge.is-pending {
+  color: var(--t3);
+}
+.rtv-dbx-valerr {
+  color: var(--r);
+  word-break: break-all;
+}
+.rtv-dbx-regenerate {
+  white-space: nowrap;
+}
+
 .rtv-empty-guide {
   display: flex;
   flex-direction: column;
@@ -4687,25 +4786,35 @@ onBeforeUnmount(function () {
   min-width: 0;
 }
 .rtv-ts {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
   flex-shrink: 0;
 }
 .rtv-models {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  overflow: hidden;
 }
 .rtv-model-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 12px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--b);
+  font-size: 12.5px;
   color: var(--t2);
   min-width: 0;
 }
+.rtv-model-row:first-child {
+  border-top: 0;
+}
 .rtv-model-row > .rtv-vellipsis {
   flex: 1;
+  color: var(--t);
+  font-weight: 500;
 }
 .rtv-k {
   color: var(--t3);
@@ -4815,11 +4924,10 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 8px 0;
+  margin: 0 0 10px;
+  padding: 0;
   font-size: 11px;
   color: var(--t3);
-  border-top: 1px dashed var(--b);
-  margin-top: 8px;
 }
 .rtv-legend-lbl {
   font-weight: 500;
@@ -4860,7 +4968,9 @@ onBeforeUnmount(function () {
   position: fixed;
   inset: 0;
   z-index: 1001;
-  background: rgba(0, 0, 0, 0.4);
+  padding: 16px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.28);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4868,56 +4978,135 @@ onBeforeUnmount(function () {
 /* 引擎详情 */
 .rtv-engdetail {
   background: var(--c);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
-  max-width: 680px;
-  width: 90%;
-  max-height: 85vh;
-  overflow: auto;
+  width: min(520px, calc(100vw - 32px));
+  max-width: 92vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
   padding: 0;
 }
 /* Issue #4917：固定头部 + 正文独立滚动——弹窗内滚动到底部时关闭按钮仍可见 */
 .rtv-ed-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  padding: 24px 24px 12px;
+  padding: 16px 20px;
   margin-bottom: 0;
-  flex-wrap: wrap;
+  flex-shrink: 0;
   position: sticky;
   top: 0;
   z-index: 2;
   background: var(--c);
   border-bottom: 1px solid var(--b);
 }
+.rtv-ed-head-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.rtv-ed-head-main .rtv-hbadge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 400;
+  gap: 4px;
+}
+.rtv-ed-head-main .rtv-dot7 {
+  width: 6px;
+  height: 6px;
+}
+.rtv-ed-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .rtv-ed-body {
-  padding: 16px 24px 24px;
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
 }
 .rtv-ed-name {
-  font-weight: 700;
-  font-size: 18px;
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 1.35;
+  color: var(--t);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rtv-ed-head-main .rtv-ename-s {
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-ed-alias {
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 4px;
+  flex-shrink: 0;
+}
+.rtv-ed-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--b);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+.rtv-ed-close:hover {
+  background: var(--bg);
+  color: var(--t);
+  border-color: var(--b);
+}
+.rtv-ed-close:focus-visible {
+  outline: 2px solid var(--a);
+  outline-offset: 2px;
 }
 .rtv-localpill {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   --tag: var(--rtv-sc-local);
   color: var(--tag);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 2px 8px;
 }
 .rtv-ed-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 20px;
+  gap: 12px 20px;
   font-size: 13px;
-  color: var(--t2);
-  margin-bottom: 20px;
+  color: var(--t);
+  margin-bottom: 16px;
+}
+.rtv-ed-grid .rtv-kv {
+  align-items: flex-start;
+  line-height: 1.55;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.rtv-ed-grid .rtv-k {
+  min-width: 72px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
 }
 .rtv-reset-btn {
   font-size: 11px;
@@ -4928,7 +5117,7 @@ onBeforeUnmount(function () {
 .rtv-ed-sec {
   border-top: 1px solid var(--b);
   padding-top: 16px;
-  margin-bottom: 16px;
+  margin-top: 16px;
 }
 .rtv-ed-last {
   margin-bottom: 0;
@@ -4937,21 +5126,24 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   margin-bottom: 10px;
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--t);
 }
 .rtv-ed-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px 10px;
 }
 .rtv-ed-taglbl {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   cursor: pointer;
-  padding: 2px 6px;
+  padding: 2px 4px;
 }
 .rtv-ed-taglbl input {
   width: 14px;
@@ -4968,14 +5160,16 @@ onBeforeUnmount(function () {
 }
 .rtv-tagdesc {
   color: var(--t3);
-  font-size: 11px;
+  font-size: 12px;
 }
 .rtv-ed-desc {
-  margin-top: 6px;
+  margin-top: 8px;
+  line-height: 1.5;
 }
 .rtv-muted {
   color: var(--t3);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .rtv-mcrow {
   display: flex;
@@ -4983,14 +5177,21 @@ onBeforeUnmount(function () {
   gap: 10px;
 }
 .rtv-mc-input {
-  width: 80px;
-  padding: 6px 10px;
+  width: 88px;
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 10px;
   border: 1px solid var(--b);
   border-radius: 8px;
-  font-size: 14px;
-  background: var(--bg);
+  font-size: 13px;
+  background: var(--c);
   color: var(--t);
   outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rtv-mc-input:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 16%, transparent);
 }
 .rtv-skcount {
   font-weight: 400;
@@ -4999,30 +5200,37 @@ onBeforeUnmount(function () {
 }
 .rtv-sksearch {
   width: 100%;
+  height: 34px;
   box-sizing: border-box;
-  padding: 6px 10px;
+  padding: 0 10px;
   border: 1px solid var(--b);
   border-radius: 8px;
   font-size: 13px;
-  background: var(--bg);
+  background: var(--c);
   color: var(--t);
   outline: none;
   margin-bottom: 8px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rtv-sksearch:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 16%, transparent);
 }
 .rtv-sklist {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .rtv-skitem {
-  padding: 8px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--b);
-  border-radius: 8px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background 0.15s, border-color 0.15s;
 }
 .rtv-skitem:hover {
   background: var(--bg);
+  border-color: var(--a);
 }
 .rtv-sk-name {
   font-weight: 600;
@@ -5030,13 +5238,14 @@ onBeforeUnmount(function () {
   color: var(--t);
 }
 .rtv-sk-desc {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
-  margin-top: 2px;
+  margin-top: 3px;
+  line-height: 1.5;
 }
 /* Issue #3169：插件面板 */
 .rtv-plugin-badge {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
   margin-left: 8px;
@@ -5053,13 +5262,13 @@ onBeforeUnmount(function () {
 .rtv-plugin-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   margin-bottom: 10px;
 }
 .rtv-plugin-item {
-  padding: 8px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--b);
-  border-radius: 8px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5075,12 +5284,12 @@ onBeforeUnmount(function () {
   flex-wrap: wrap;
 }
 .rtv-plugin-ver {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   color: var(--t3);
 }
 .rtv-plugin-hbadge {
-  font-size: 9px;
+  font-size: 11px;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--bg);
@@ -5096,7 +5305,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-fp {
   font-family: monospace;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--t3);
   max-width: 40%;
   overflow: hidden;
@@ -5110,12 +5319,12 @@ onBeforeUnmount(function () {
   flex-wrap: wrap;
 }
 .rtv-plugin-desired-h {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
   margin-right: 2px;
 }
 .rtv-plugin-dpill {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
 }
@@ -5140,7 +5349,7 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--t3);
   cursor: pointer;
   user-select: none;
@@ -5154,7 +5363,7 @@ onBeforeUnmount(function () {
   color: inherit;
   cursor: pointer;
   padding: 0 0 0 4px;
-  font-size: 10px;
+  font-size: 11px;
   opacity: 0.8;
 }
 .rtv-plugin-remove:hover {
@@ -5167,7 +5376,7 @@ onBeforeUnmount(function () {
   cursor: pointer;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .rtv-plugin-add:hover {
   color: var(--t);
@@ -5175,7 +5384,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-queue {
   margin-left: 4px;
-  font-size: 9px;
+  font-size: 10px;
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.16);
@@ -5183,7 +5392,7 @@ onBeforeUnmount(function () {
 }
 .rtv-plugin-seed {
   margin-left: 4px;
-  font-size: 9px;
+  font-size: 10px;
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.12);
@@ -5947,5 +6156,722 @@ onBeforeUnmount(function () {
   :root[data-theme-mode='auto'] .rtv .rtv-side-ov {
     background: rgba(0, 0, 0, 0.45);
   }
+}
+@media (max-width: 480px) {
+  .rtv-ed-head {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+  .rtv-ed-head-main {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+  }
+  .rtv-ed-head-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .rtv-ed-body {
+    padding: 16px;
+  }
+  .rtv-ed-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 引擎列表对齐原型 .card / .table：白卡 14px 圆角、12.5px 表格、等宽设备/版本、标签化引擎类型与范围 */
+#pageContent .rtv .wb-runtime-list {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+#pageContent .rtv .wb-runtime-list header {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+#pageContent .rtv .wb-runtime-list header h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+#pageContent .rtv .wb-runtime-list header span {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--wb-subtle, #86868b);
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  text-align: left;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table th {
+  padding: 9px 14px !important;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-subtle, #86868b);
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+  white-space: nowrap;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table td {
+  padding: 10px 14px !important;
+  border-top: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--wb-ink, #1d1d1f) 6%, var(--c, #fff));
+  font-size: 12.5px !important;
+  color: var(--wb-ink, #1d1d1f);
+  vertical-align: top;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table tr:last-child td {
+  border-bottom: 0;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table tbody tr {
+  cursor: pointer;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table tbody tr:hover {
+  background: var(--wb-row-hover, #fafafa);
+}
+#pageContent .rtv .wb-runtime-list .wb-table-title {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+}
+#pageContent .rtv .wb-runtime-list .wb-table-title:hover {
+  color: #0071e3;
+}
+#pageContent .rtv .wb-runtime-list .rtv-type-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #e8f1fd;
+  color: #1d5db3;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table td.rtv-td-ver {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px !important;
+  color: var(--wb-subtle, #86868b);
+}
+#pageContent .rtv .wb-runtime-list .wb-data-table td.rtv-td-skills {
+  color: var(--wb-subtle, #86868b);
+}
+#pageContent .rtv .wb-runtime-list .rtv-hbadge {
+  gap: 6px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+#pageContent .rtv .wb-runtime-list .rtv-dot7 {
+  width: 8px;
+  height: 8px;
+}
+#pageContent .rtv .wb-runtime-list .rtv-sbadge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+}
+:root[data-theme-mode='dark'] #pageContent .rtv .wb-runtime-list .rtv-type-tag {
+  background: color-mix(in srgb, #5b9eff 16%, var(--c, #1c1c1e));
+  color: #9cc4ff;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme-mode='auto'] #pageContent .rtv .wb-runtime-list .rtv-type-tag {
+    background: color-mix(in srgb, #5b9eff 16%, var(--c, #1c1c1e));
+    color: #9cc4ff;
+  }
+}
+/* 表格下方分页器（TinyVUE Pager 外观，与市场列表一致） */
+.tiny-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 0 0;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  box-sizing: border-box;
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: var(--wb-ink, #1d1d1f);
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: var(--wb-ink, #1d1d1f);
+}
+.tiny-pager__goto input {
+  box-sizing: border-box;
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: var(--wb-ink, #1d1d1f);
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: var(--wb-ink, #1d1d1f);
+  box-shadow: none;
+}
+
+/* 添加设备抽屉：对齐工作台视觉规范（中性表面、细描边卡片、灰底图标盒、38px 输入 + 平台焦点环） */
+.rtv .rtv-side-ov {
+  background: rgba(0, 0, 0, 0.28);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.rtv .rtv-sidebar {
+  width: 520px;
+  max-width: 92vw;
+  height: 100dvh;
+  background: var(--c, #fff);
+  border-left: 1px solid var(--wb-line, #ececee);
+  box-shadow: -16px 0 48px rgba(0, 0, 0, 0.12);
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-sidebar * {
+  box-sizing: border-box;
+}
+.rtv .rtv-sb-head {
+  padding: 16px 20px;
+  gap: 12px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  background: var(--c, #fff);
+}
+.rtv .rtv-sb-ic {
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8) !important;
+  color: var(--wb-ink, #1d1d1f);
+  box-shadow: none !important;
+}
+.rtv .rtv-sb-ic svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor !important;
+}
+.rtv .rtv-sb-title h3 {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.1px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-sb-title p {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.rtv .rtv-sb-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--wb-subtle, #86868b);
+  font-size: 13px;
+  line-height: 1;
+  transition: background 0.15s, color 0.15s;
+}
+.rtv .rtv-sb-close:hover {
+  background: var(--wb-hover, #ececee);
+  border-color: transparent;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-sb-body {
+  padding: 16px 20px 24px;
+}
+.rtv .rtv-sb-sec {
+  margin-bottom: 12px;
+}
+.rtv .rtv-sb-sec:last-child {
+  margin-bottom: 0;
+}
+.rtv .rtv-sb-opt,
+.rtv .rtv-sb-opt.dev {
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--c, #fff);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  transition: background 0.15s, border-color 0.15s;
+}
+.rtv .rtv-sb-opt:hover,
+.rtv .rtv-sb-opt.dev:hover {
+  background: var(--wb-side, #f7f7f8);
+  border-color: var(--wb-field-line, #e3e3e7) !important;
+  box-shadow: none;
+}
+.rtv .rtv-sb-opt-ic,
+.rtv .rtv-sb-opt-ic.dev {
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--wb-side, #f7f7f8) !important;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-sb-opt-ic svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor !important;
+}
+.rtv .rtv-sb-opt-t {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-sb-opt-d {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--wb-muted, #6e6e73);
+}
+.rtv .rtv-sb-chev {
+  width: 16px;
+  height: 16px;
+  color: var(--wb-subtle, #86868b);
+  stroke: currentColor !important;
+}
+.rtv .rtv-sb-area {
+  margin-top: 10px;
+}
+.rtv .rtv-credbox {
+  padding: 14px 16px;
+  background: var(--wb-side, #f7f7f8);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+}
+.rtv .rtv-cred-t {
+  margin-bottom: 12px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-cred-fld {
+  margin-bottom: 12px;
+}
+.rtv .rtv-cred-fld label,
+.rtv .rtv-cred-lbl {
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--wb-muted, #6e6e73);
+}
+.rtv .rtv-cred-fld label.rtv-cred-lbl2,
+.rtv .rtv-cred-lbl2 {
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-req {
+  font-weight: 400;
+  color: var(--rtv-warn, #d97706);
+}
+.rtv .rtv-cred-input {
+  height: 38px;
+  padding: 8px 12px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: none;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rtv textarea.rtv-cred-input {
+  height: auto;
+  min-height: 76px;
+  padding: 10px 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.rtv .rtv-cred-input::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+.rtv .rtv-cred-input:focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wb-blue, #0071e3) 16%, transparent);
+}
+.rtv select.rtv-cred-input {
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%2386868b'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.rtv .rtv-cred-disabled,
+.rtv .rtv-cred-input:disabled {
+  background: var(--wb-side, #f7f7f8) !important;
+  color: var(--wb-muted, #6e6e73);
+  cursor: not-allowed;
+}
+.rtv .rtv-cred-warn {
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid color-mix(in srgb, var(--rtv-warn, #d97706) 24%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--rtv-warn, #d97706) 10%, transparent);
+  color: var(--rtv-warn-strong, var(--rtv-warn, #d97706));
+  font-size: 12px;
+  line-height: 1.5;
+}
+.rtv .rtv-cred-warn svg {
+  stroke: currentColor !important;
+}
+.rtv .rtv-cred-code {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.rtv .rtv-cred-code.sm {
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+.rtv .rtv-cred-sub {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-cred-desc {
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--wb-muted, #6e6e73);
+}
+.rtv .rtv-cred-err {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--rtv-bad, #dc2626);
+}
+.rtv .rtv-cred-err-link {
+  color: var(--rtv-bad, #dc2626);
+  font-weight: 600;
+}
+.rtv .rtv-llm-hint {
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.rtv .rtv-llm-hint--warn {
+  border-color: color-mix(in srgb, var(--rtv-warn, #d97706) 24%, transparent);
+  background: color-mix(in srgb, var(--rtv-warn, #d97706) 10%, transparent);
+  color: var(--rtv-warn-strong, var(--rtv-warn, #d97706));
+}
+.rtv .rtv-sb-loading {
+  padding: 28px 16px;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+}
+.rtv .rtv-spinner,
+.rtv .rtv-spinner.purple {
+  width: 20px;
+  height: 20px;
+  margin-bottom: 10px;
+  border: 2px solid var(--wb-line, #ececee);
+  border-top-color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-devbox {
+  background: var(--c, #fff);
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+}
+.rtv .rtv-dev-head {
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  background: var(--wb-side, #f7f7f8) !important;
+  box-shadow: none !important;
+}
+.rtv .rtv-dev-head > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--wb-ink, #1d1d1f);
+  stroke: currentColor !important;
+}
+.rtv .rtv-dev-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-dev-auto {
+  font-size: 11px;
+  color: var(--wb-subtle, #86868b);
+}
+.rtv .rtv-dev-create,
+.rtv .rtv-dev-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.rtv .rtv-dev-refresh {
+  width: 28px;
+  padding: 0;
+  color: var(--wb-muted, #6e6e73);
+  font-size: 14px;
+}
+.rtv .rtv-dev-create:hover,
+.rtv .rtv-dev-refresh:hover {
+  background: var(--wb-hover, #ececee);
+}
+.rtv .rtv-dev-body {
+  background: var(--c, #fff);
+}
+.rtv .rtv-dev-empty,
+.rtv .rtv-dev-err {
+  padding: 28px 16px;
+}
+.rtv .rtv-dev-empty-t,
+.rtv .rtv-dev-err-t {
+  margin-bottom: 4px;
+  font-size: 13px;
+  color: var(--wb-muted, #6e6e73);
+}
+.rtv .rtv-dev-empty-d,
+.rtv .rtv-dev-err-d {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.rtv .rtv-dev-row {
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+}
+.rtv .rtv-dev-row:last-child {
+  border-bottom: 0;
+}
+.rtv .rtv-dev-row:hover {
+  background: var(--wb-side, #f7f7f8);
+}
+.rtv .rtv-dev-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.rtv .rtv-dev-status {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 400;
+}
+.rtv .rtv-dev-spec {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.rtv .rtv-dev-progbar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--wb-line, #ececee);
+}
+.rtv .rtv-dev-progfill {
+  border-radius: 999px;
+  background: var(--wb-ink, #1d1d1f);
 }
 </style>

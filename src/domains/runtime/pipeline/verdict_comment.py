@@ -70,7 +70,7 @@ def resolve_merge_heads(payload: dict) -> tuple[str, str]:
 def verdict_from_qa(status: str, result_text: str, structured: dict | None = None) -> str:
     """QA 事件终态 → 终裁词。无法判定时按合入事实记 ``已合入``。"""
     try:
-        from src.api.qa_gate import _qa_verdict_source
+        from src.domains.runtime.qa_gate import _qa_verdict_source
         verdict, _ = _qa_verdict_source(status, result_text, structured)
     except Exception:
         verdict = ""

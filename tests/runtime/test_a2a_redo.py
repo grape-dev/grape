@@ -45,7 +45,7 @@ def _clean():
 
 
 def _mk_event(status="completed", issue_id="#7", agent_type="coding"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     with db_lock:
         db.cursor().execute("DELETE FROM events WHERE repo_key=?", (REPO,))
         db.commit()

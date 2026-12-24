@@ -466,6 +466,12 @@
 
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
 
+### POST /api/orgs/{org_id}/transfer-owner — orgs_transfer_owner
+
+> scope：`user_only`
+
+参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
+
 ### GET /api/orgs/{org_id}/provision — orgs_provision_get
 
 > scope：`user_only`

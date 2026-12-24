@@ -4,6 +4,7 @@ Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职�
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
 只启动 Mgmt 进程定时任务（设计 §5.1 / §5.5 / §10）。
 """
+from src.kernel.audit.decorators import audited
 
 import asyncio, sys, os
 
@@ -168,6 +169,19 @@ def _bootstrap_mgmt_database_and_gates():
     from src.kernel.db_registry import assert_role_database, warn_domain_table_residency
     assert_role_database("mgmt")
     init_database()
+
+    # auth 内嵌 mgmt：启动期建表/种子；失败必须阻断启动。
+    from src.domains.authz import facade as _authz_facade
+    _authz = _authz_facade.init()
+    log.info(f"authz embedded ready: tables={_authz.get('tables')} schema={_authz.get('schema_version')}")
+    try:
+        from src.api.authz_plugin_gate import scan_installed_plugins
+        _plugin_report = scan_installed_plugins()
+        for _bad in _plugin_report.get("errors") or []:
+            log.warning(f"authz plugin manifest invalid: {_bad}")
+    except Exception as _plugin_exc:  # noqa: BLE001
+        log.warning(f"authz plugin manifest scan skipped: {_plugin_exc}")
+
     warn_domain_table_residency("mgmt")
     _load_accounts()
     try:
@@ -205,6 +219,12 @@ async def lifespan(app: FastAPI):
         import src.domains.mgmt.auth.audit  # noqa: F401
     except Exception as _ae:
         log.warning(f"security audit bridge setup skipped: {_ae}")
+    # A13：authz 专属指标预注册（Tempo/Pyroscope 由进程级配置启用）
+    try:
+        from src.domains.authz.observability import install as _install_authz_obs
+        _install_authz_obs()
+    except Exception as _oe:
+        log.warning(f"authz observability setup skipped: {_oe}")
     # 迁移前配置门禁、角色库检查、init_database()、账号/沙箱与迁移后 DB 门禁按安全顺序执行。
     _bootstrap_mgmt_database_and_gates()
 
@@ -321,7 +341,7 @@ async def lifespan(app: FastAPI):
             from src.domains.runtime.storage import get_storage
             if not get_storage():
                 return  # OBS 未启用，不需要同步
-            from src.api.knowledge import knowledge_sync_loop
+            from src.domains.mgmt.knowledge import knowledge_sync_loop
             await knowledge_sync_loop()
         _knowledge_sync_task = asyncio.create_task(_knowledge_sync_wrapper())
         log.info("Knowledge sync loop started")
@@ -331,7 +351,7 @@ async def lifespan(app: FastAPI):
     # 知识写入队列消费者（Issue #103）
     _knowledge_write_task = None
     try:
-        from src.api.knowledge import knowledge_write_worker
+        from src.domains.mgmt.knowledge import knowledge_write_worker
         _knowledge_write_task = asyncio.create_task(knowledge_write_worker())
         log.info("Knowledge write worker started")
     except Exception as e:
@@ -600,16 +620,19 @@ app = server_common.build_app(
 )
 
 # 管理域用户面路由（设计 §5.1 清单）
+from src.api import authz_config
 from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
     feishu_onboard, feishu_card, devstage, devbox, feedback, autopilot, orgs, org_repos, org_dispatches, community,
-    patrol, org_context_store, org_knowledge, org_audit, org_analysis,
+    patrol, org_context_store, org_knowledge, org_audit, org_analysis, authz_admin,
     categories as categories_routes, engines, install, version_gate,
 )
 from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1084: 插件市场货架
 from src.domains.mgmt.routes.plugins_agent import router as plugins_agent_router  # Issue #1090: Agent 协商
 from src.domains.mgmt.routes.plugin_exec import router as plugin_exec_router  # 插件执行
 from src.domains.mgmt.routes.plugin_market import router as plugin_market_router  # Issue #1079: L0 门禁
+
+app.include_router(authz_config.router)
 
 app.include_router(grape_auth.router)
 
@@ -651,6 +674,7 @@ app.include_router(feedback.router)
 
 app.include_router(autopilot.router)
 
+app.include_router(authz_admin.router)
 app.include_router(orgs.router)
 app.include_router(org_repos.router)
 app.include_router(org_dispatches.router)
@@ -724,6 +748,7 @@ app.include_router(pipeline.router)      # 仓库流水线展示
 # 上游不可达时返回带 available_endpoint/retry_hint 的结构化 502，调用方可编程改道。
 # event 进程挂载或网关 exact location 到位时，同一入口直接透传。
 @app.post("/api/pipeline/handoff", include_in_schema=False)
+@audited
 async def _pipeline_handoff_mgmt_proxy(request: Request):
     from src.api.pipeline_handoff_proxy import proxy_pipeline_handoff
     return await proxy_pipeline_handoff(request)
@@ -802,6 +827,42 @@ server_common.attach_internal_guard(app)
 
 server_common.attach_health(app, service_name="server", readiness=True)
 
+# 组织权限页：必须注册在 attach_frontend 的 SPA catch-all 之前，
+# 否则会被兜底成 index.html（实测踩过）。
+@app.get("/app/permissions/{tab}", include_in_schema=False)
+@app.get("/en/app/permissions/{tab}", include_in_schema=False)
+def _serve_permissions_shell(tab: str):
+    """权限页 path 路由：/app/permissions/<org|personal>（无 #）。"""
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "index.html")
+    if not os.path.isfile(page):
+        raise HTTPException(status_code=404, detail="index.html not found")
+    resp = FileResponse(page)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
+@app.get("/org-permissions", include_in_schema=False)
+def _serve_org_permissions_shell():
+    """旧独立地址跳转到公共壳：/app/permissions/org。"""
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse("/app/permissions/org", status_code=307)
+
+
+@app.get("/en/org-permissions", include_in_schema=False)
+def _serve_org_permissions_shell_en():
+    """英文旧地址跳转到公共壳：/en/app/permissions/org。"""
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse("/en/app/permissions/org", status_code=307)
+
+
+# 全接口 PEP：注册表 + shadow/enforce（默认 off，不改变现有守卫）
+from src.api import authz_global
+authz_global.install(app)
 server_common.attach_frontend(app)
 
 # ===== 可观察性中间件 / 请求日志（与 main.py 同款，单一实现源）=====

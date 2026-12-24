@@ -170,7 +170,7 @@ class TestRealResolveBlockedAtEnqueueCollectionPoint:
 
     def test_missing_injection_never_creates_task(self, monkeypatch, tmp_path):
         from src.api import session_store as ss
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime import event_store as evs
         from src.domains.runtime.engine import instances as inst
         from src.domains.runtime.pipeline import event_pipeline as ep
@@ -269,7 +269,7 @@ class TestDirectPathSharesGate:
     """
 
     def _seed_event(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=_REPO, event_type="a2a_event", title="issue6810direct",
             issue_id="#6810", source="a2a", agent_type="coding", actor="tester",

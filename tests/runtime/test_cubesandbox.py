@@ -713,6 +713,20 @@ class TestCubeSandboxProvider:
         assert result is True
         assert mock_sdk._killed is False  # 已停止不再 kill
 
+    def test_adapter_kill_sandbox_honors_provider_result(self, monkeypatch):
+        """Adapter 不得把 Provider 的失败吞成 True（否则台账假回收、箱体残留）。"""
+        from src.domains.runtime.agents.sandbox.backends import cubesandbox as cs
+
+        class _FailingProvider:
+            def __init__(self, config):
+                pass
+
+            def kill_sandbox(self, sandbox_id):
+                return False
+
+        monkeypatch.setattr(cs, "CubeSandboxProvider", _FailingProvider)
+        assert cs.CubeSandboxAdapter().kill_sandbox({}, "sb-false") is False
+
 
 # ============================================================
 # Issue #5452：幂等 repo ensure + 资产路径解耦
@@ -939,3 +953,107 @@ class TestEnsureRepo:
         assert os.path.isfile(os.path.join(repo, ".skills", "demo", "SKILL.md"))
         for root, dirs, _files in os.walk(assets):
             assert not any(".migrating." in d for d in dirs), (root, dirs)
+
+# ============================================================
+# P2-3：Cube __exit__ 必须 kill 并收敛台账（平台无关的统一退出语义）
+# ============================================================
+
+class TestExitKillConvergence:
+    """锁 Cube 的「任务正常结束 → 销毁平台箱 + 台账 killed」语义。
+
+    基类 ``__exit__`` 统一 ``kill(on_exit=True)``：cleanup 只 close 客户端、不销毁
+    平台箱；退出路径不 kill 会让 completed 任务留下永久 running 行。
+    ``CubeSandboxInstance.__exit__`` 必须继续委托基类，不得改成只 cleanup。
+    """
+
+    def _reporter(self):
+        states: list[str] = []
+
+        def _rep(**kw):
+            states.append(kw.get("state"))
+            return {"skipped": False, "state": kw.get("state")}
+
+        return states, _rep
+
+    def _ledger_spy(self, monkeypatch):
+        calls: list[tuple[str, str]] = []
+
+        class _Ledger:
+            def set_state(self, sandbox_id, state, **kw):
+                calls.append((sandbox_id, state))
+
+        from src.domains.runtime.agents.sandbox import ledger as ledger_mod
+        monkeypatch.setattr(ledger_mod, "get_ledger", lambda: _Ledger())
+        return calls
+
+    def test_normal_completion_kills_sandbox_and_reports_killed(self, monkeypatch):
+        """任务体正常结束（无异常）→ kill + killed 台账 + close，且不得保留 running。"""
+        states, rep = self._reporter()
+        ledger_calls = self._ledger_spy(monkeypatch)
+        inst = make_instance(state_reporter=rep)
+        sdk = MockSandboxSDK(sandbox_id="cube-exit-ok")
+
+        def _fake_create():
+            inst._sandbox = sdk
+            return sdk.sandbox_id
+
+        monkeypatch.setattr(inst, "_do_create", _fake_create)
+        monkeypatch.setattr(inst, "_post_create_hook", lambda: None)
+        monkeypatch.setattr(inst, "_init_sandbox", lambda: None)
+
+        with inst:
+            assert sdk._killed is False, "任务进行中不得提前 kill"
+
+        assert sdk._killed is True
+        assert sdk._closed is True, "退出仍须 close 客户端句柄"
+        assert inst._killed is True
+        assert states == ["creating", "running", "killed"], (
+            f"任务正常结束必须 creating→running→killed，实际 {states}")
+        assert ledger_calls == [(sdk.sandbox_id, "killed")]
+
+    def test_exit_kill_failure_reports_kill_failed_never_running(self, monkeypatch):
+        """kill 失败 → kill_failed（不补 running、不写 killed 台账），cleanup 照常。"""
+        states, rep = self._reporter()
+        ledger_calls = self._ledger_spy(monkeypatch)
+        inst = make_instance(state_reporter=rep)
+        sdk = MockSandboxSDK(sandbox_id="cube-exit-fail")
+        sdk.kill = MagicMock(side_effect=RuntimeError("platform 500"))
+        attach_mock_sandbox(inst, sdk)
+
+        inst.__exit__(None, None, None)
+
+        assert sdk._closed is True
+        assert inst._killed is False
+        assert states[-1] == "kill_failed"
+        assert "running" not in states, "kill 失败不得补 running 与 kill_failed 打架"
+        assert ledger_calls == [], "kill 失败不得写 killed 台账"
+
+    def test_exit_twice_is_idempotent_and_does_not_rekill(self, monkeypatch):
+        """已 killed 的箱再次退出不得重复打平台（404 会被误判成失败）。"""
+        states, rep = self._reporter()
+        self._ledger_spy(monkeypatch)
+        inst = make_instance(state_reporter=rep)
+        sdk = attach_mock_sandbox(inst)
+        sdk.kill = MagicMock()
+
+        inst.__exit__(None, None, None)
+        inst.__exit__(None, None, None)
+
+        assert sdk.kill.call_count == 1
+        assert sdk._closed is True
+        assert states == ["killed"]
+
+    def test_exit_without_sandbox_id_skips_platform_kill(self, monkeypatch):
+        """无 sandbox_id（未建箱/已清理）→ 不 kill、不写台账，只 close。"""
+        states, rep = self._reporter()
+        ledger_calls = self._ledger_spy(monkeypatch)
+        inst = make_instance(state_reporter=rep)
+        sdk = attach_mock_sandbox(inst, MockSandboxSDK())
+        inst._sandbox_id = ""
+
+        inst.__exit__(None, None, None)
+
+        assert sdk._killed is False
+        assert sdk._closed is True
+        assert states == []
+        assert ledger_calls == []

@@ -640,7 +640,7 @@ def _rate_limited_retry_after(exc: BaseException):
 def _rate_limit_drop_note(repo_key: str, item: dict, exc) -> str:
     """延后预算用尽时补一条 event_skipped，保持与旧「限流丢弃」同一口径可查。"""
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(repo_key, str(item.get("event_header") or ""),
                              "bot_open_recommend_rate_limited", "",
                              issue_id=getattr(exc, "issue_id", "") or "")

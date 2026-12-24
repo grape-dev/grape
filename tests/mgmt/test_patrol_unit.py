@@ -363,7 +363,7 @@ def test_t5_scene_missing_predicate():
         return _cfg_holder[0]
 
     import src.api.session_store as _ss
-    import src.api.pipeline_config as _pconf
+    import src.domains.mgmt.pipeline_config as _pconf
     _scene_id_holder = [""]
     _cfg_holder = [None]
     with patch.object(_ss, "get_issue_stage", _fake_stage), \

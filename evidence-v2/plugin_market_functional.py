@@ -44,7 +44,7 @@ def rec(name, ok, detail=""):
 
 # ── 账号：member / outsider ────────────────────────────────────────────────
 from src.domains.mgmt.auth.grape_account_db import create_grape_account
-from src.api.jwt_utils import create_access_token
+from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.domains.mgmt.auth.grape_account_db import get_token_version
 
 RK = "gitcode:qa/plug-repo"

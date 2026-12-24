@@ -8,71 +8,87 @@
             {{ t('conversation.new') }}
           </button>
         </div>
-        <div
-          v-for="c in convs"
-          :key="c.id"
-          :class="['conv-item', { cv__active: c.id === currentConvId }]"
-          @click="switchConversation(c.id)"
-        >
-          <div class="conv-title">{{ convTitle(c) }}</div>
-          <div class="conv-meta">{{ convMeta(c) }}</div>
-          <span class="conv-del" @click.stop="askDeleteConv(c, $event)">✕</span>
-        </div>
+        <section v-for="group in conversationGroups" :key="group.key" class="cv__group">
+          <h2>{{ t('workbench.' + group.key) }}</h2>
+          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]">
+            <button type="button" class="cv__conv-open" @click="switchConversation(c.id)">
+              <span class="conv-title">{{ convTitle(c) }}</span>
+              <time class="conv-meta" :title="convMeta(c)">{{ shortConversationTime(c, group.key) }}</time>
+            </button>
+            <button type="button" class="conv-del" :aria-label="t('workbench.delete')" @click.stop="askDeleteConv(c, $event)">✕</button>
+          </div>
+        </section>
         <div v-if="!convs.length" class="cv__emptylist">{{ t('conversation.empty_hint') }}</div>
       </div>
 
       <!-- 主区 -->
-      <div class="chat-main">
-        <div class="chat-hdr">
+      <div class="chat-main" :class="{ 'cv__welcome-state': showWelcome }">
+        <div v-if="!showWelcome" class="chat-hdr">
           <h2><span v-html="hdrTitle"></span></h2>
-          <span v-show="engineBadge" class="chat-engine-badge">{{ engineBadge }}</span>
         </div>
         <div id="chatBody" ref="chatBody" class="chat-body">
-          <div v-if="bodyLoading" class="cv__loading">{{ tc('loading') }}</div>
+          <TinyLoadingTip v-if="bodyLoading" :text="tc('loading')" />
           <div v-else-if="bodyError" class="error">{{ t('load_failed') }}</div>
-          <div v-else-if="!messages.length" class="cv__starthint">
-            {{ hasConv ? t('conversation.start_new') : t('conversation.start_hint') }}
+          <div v-else-if="showWelcome" class="cv__welcome">
+            <img class="cv__welcome-logo" :src="welcomeLogo" alt="" />
+            <h2>{{ userName ? t('workbench.greeting', { name: userName }) : t('workbench.greeting_generic') }}</h2>
+            <p>{{ t('workbench.subtitle') }}</p>
           </div>
           <template v-else>
-            <div
-              v-for="(m, i) in messages"
-              :key="m.id || i"
-              :class="['msg', m.role === 'user' ? 'r' : 'l', m.recalled ? 'chat-msg-recalled' : '']"
-              :data-msg-id="m.id || ''"
-            >
-              <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
-              <template v-if="m.recalled">
-                <span>{{ t('recall.hint') }}</span>
-                <a v-if="m.id" href="javascript:void(0)" @click.prevent="reEditRecalled(m)">{{
-                  t('recall.re_edit')
-                }}</a>
-              </template>
-              <template v-else>
-                <button
-                  v-if="m.role === 'user' && m.id"
-                  class="msg-recall-btn"
-                  type="button"
-                  :title="t('recall.action')"
-                  @click.stop="recallMessage(m, i)"
-                >
-                  ↺ {{ t('recall.action') }}
-                </button>
-                <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
-                <span v-html="renderMsg(m)"></span>
-                <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
-                <div
-                  v-if="m.role !== 'user' && m.plugins && m.plugins.length"
-                  class="chat-msg-plugins"
-                >
-                  <span v-for="pn in m.plugins" :key="pn" class="chat-msg-plugin"
-                    >🧩 {{ pn }}</span
+            <!-- Issue #6427：跨天日期分隔线；同日不重复，首条（前一条为空）也标日期 -->
+            <template v-for="m in messageRows" :key="m.id || m._i">
+              <div v-if="m.showDay" class="chat-day-sep">
+                {{ m.day }}
+              </div>
+              <div
+                :class="['msg', m.role === 'user' ? 'r' : 'l', m.recalled ? 'chat-msg-recalled' : '']"
+                :data-msg-id="m.id || ''"
+              >
+              <div v-if="m.role !== 'user' && !m.recalled" class="cv__msg-hd">
+                <img class="cv__msg-av" :src="welcomeLogo" alt="" />
+                <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
+                <span v-if="msgTime(m)" class="cv__msg-time">{{ msgTime(m) }}</span>
+              </div>
+                <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
+                <template v-if="m.recalled">
+                  <span>{{ t('recall.hint') }}</span>
+                  <a v-if="m.id" href="javascript:void(0)" @click.prevent="reEditRecalled(m)">{{
+                    t('recall.re_edit')
+                  }}</a>
+                </template>
+                <template v-else>
+                  <button
+                    v-if="m.role === 'user' && m.id"
+                    class="msg-recall-btn"
+                    type="button"
+                    :title="t('recall.action')"
+                    @click.stop="recallMessage(m, m._i)"
                   >
-                </div>
-              </template>
-            </div>
+                    ↺ {{ t('recall.action') }}
+                  </button>
+                  <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
+                  <span v-html="renderMsg(m)"></span>
+                  <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
+                  <div
+                    v-if="m.role !== 'user' && m.plugins && m.plugins.length"
+                    class="chat-msg-plugins"
+                  >
+                    <span v-for="pn in m.plugins" :key="pn" class="chat-msg-plugin"
+                      >🧩 {{ pn }}</span
+                    >
+                  </div>
+                </template>
+                <!-- Issue #6427：消息发送时间，取持久化的 created_at（本地时区） -->
+                <span v-if="m.clock" class="chat-msg-time">{{ m.clock }}</span>
+              </div>
+            </template>
           </template>
           <!-- 进行中任务的流式气泡 -->
           <div v-if="streaming" :id="streaming.elId" class="msg l">
+            <div class="cv__msg-hd">
+              <img class="cv__msg-av" :src="welcomeLogo" alt="" />
+              <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
+            </div>
             <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
@@ -147,143 +163,73 @@
 
         <!-- 输入区 -->
         <div class="chat-in">
-          <label class="chat-img-btn cv__tool-btn" :title="t('upload_image')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <circle cx="8.5" cy="8.5" r="1.5" />
-              <polyline points="21 15 16 10 5 21" />
-            </svg>
-            <input
-              type="file"
-              accept="image/*"
-              multiple
-              class="cv__hide"
-              @change="onImageSelect($event)"
-            />
-          </label>
-          <label class="chat-img-btn cv__tool-btn" :title="t('video_tooltip')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polygon points="23 7 16 12 23 17 23 7" />
-              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-            </svg>
-            <input type="file" accept="video/*" class="cv__hide" @change="onVideoSelect($event)" />
-          </label>
-          <label class="chat-img-btn cv__tool-btn" :title="t('file_tooltip')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-            </svg>
-            <input
-              type="file"
-              accept=".xlsx,.xlsm,.csv,.txt,.md,.json"
-              multiple
-              class="cv__hide"
-              @change="onFileSelect($event)"
-            />
-          </label>
           <textarea
             id="chatInput"
             v-model="draft"
             rows="1"
-            :placeholder="t('placeholder')"
+            :aria-label="t('workbench.placeholder')"
+            :placeholder="t('workbench.placeholder')"
             @input="onChatInput"
             @keydown.enter.exact.prevent="sendChatStream"
           ></textarea>
+          <details ref="attachmentMenu" class="cv__attachments">
+            <summary :title="t('workbench.attach')" :aria-label="t('workbench.attach')">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            </summary>
+            <div class="cv__attachment-options">
+              <button type="button" @click="openAttachment(imagePicker)">{{ t('upload_image') }}</button>
+              <button type="button" @click="openAttachment(videoPicker)">{{ t('upload_video') }}</button>
+              <button type="button" @click="openAttachment(filePicker)">{{ t('upload_file') }}</button>
+            </div>
+            <input ref="imagePicker" type="file" accept="image/*" multiple hidden @change="onImageSelect($event)" />
+            <input ref="videoPicker" type="file" accept="video/*" hidden @change="onVideoSelect($event)" />
+            <input ref="filePicker" type="file" :accept="fileAccept" multiple hidden @change="onFileSelect($event)" />
+          </details>
           <button
             id="chatModelBtn"
+            type="button"
             :class="['chat-inpicker-btn', { active: pickerOpen === 'model' }]"
-            :title="t('engine_config_tip')"
+            :title="engineTitle"
+            :aria-label="engineAriaLabel"
             @click="togglePicker('model')"
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-            >
-              <rect x="4" y="4" width="16" height="16" rx="2" />
-              <rect x="9" y="9" width="6" height="6" />
-              <line x1="9" y1="2" x2="9" y2="4" />
-              <line x1="15" y1="2" x2="15" y2="4" />
-              <line x1="9" y1="20" x2="9" y2="22" />
-              <line x1="15" y1="20" x2="15" y2="22" />
-              <line x1="20" y1="9" x2="22" y2="9" />
-              <line x1="20" y1="14" x2="22" y2="14" />
-              <line x1="2" y1="9" x2="4" y2="9" />
-              <line x1="2" y1="14" x2="4" y2="14" />
-            </svg>
+            <span class="cv__engine-name">
+              <span class="cv__engine-primary">{{ enginePrimary || t('engine_label') }}</span>
+              <span v-if="engineQualifier" class="cv__engine-qual">{{ engineQualifier }}</span>
+            </span>
+            <svg class="cv__engine-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
           </button>
           <button
             id="chatSkillBtn"
+            type="button"
             :class="['chat-inpicker-btn', { active: pickerOpen === 'skill' }]"
             :title="t('skill_config_tip')"
+            :aria-label="t('skill_config_tip')"
             @click="togglePicker('skill')"
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-            >
-              <path d="M12 2L2 7l10 5 10-5-10-5z" />
-              <path d="M2 17l10 5 10-5" />
-              <path d="M2 12l10 5 10-5" />
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
+              <path d="m3 12.5 9 4.5 9-4.5" />
+              <path d="m3 17 9 4.5 9-4.5" />
             </svg>
           </button>
           <button
             v-if="showPlugins"
             id="chatPluginBtn"
+            type="button"
             :class="['chat-inpicker-btn', { active: pickerOpen === 'plugin' }]"
             :title="t('plugin_config_tip')"
+            :aria-label="t('plugin_config_tip')"
             @click="togglePicker('plugin')"
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-            >
-              <path
-                d="M10 3a2 2 0 0 1 2 2v1h2a2 2 0 0 1 2 2v2h1a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-1v2a2 2 0 0 1-2 2h-2v1a2 2 0 0 1-4 0v-1H8a2 2 0 0 1-2-2v-2H5a2 2 0 0 1 0-4h1V8a2 2 0 0 1 2-2h2V5a2 2 0 0 1 2-2z"
-              />
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M10 3a2 2 0 0 1 2 2v1h2a2 2 0 0 1 2 2v2h1a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-1v2a2 2 0 0 1-2 2h-2v1a2 2 0 0 1-4 0v-1H8a2 2 0 0 1-2-2v-2H5a2 2 0 0 1 0-4h1V8a2 2 0 0 1 2-2h2V5a2 2 0 0 1 2-2Z" />
             </svg>
-            <span v-if="selectedPlugins.length" class="cv__plugin-count">{{
-              selectedPlugins.length
-            }}</span>
+            <span v-if="selectedPlugins.length" class="cv__plugin-count">{{ selectedPlugins.length }}</span>
           </button>
-          <button v-if="!streaming" class="bt bt-p" @click="sendChatStream">{{ t('send') }}</button>
+          <button v-if="!streaming" type="button" class="cv__send" :title="t('send')" :aria-label="t('send')" :disabled="!canSend" @click="sendChatStream">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13m11-11-7 20-4-9-9-4z" /></svg>
+          </button>
           <button
             v-else
             class="bt bt-p chat-stop-btn"
@@ -293,14 +239,21 @@
             {{ t('stop') }}
           </button>
         </div>
+        <div v-if="showWelcome" class="cv__suggestions">
+          <button v-for="prompt in welcomePrompts" :key="prompt" type="button" @click="useWelcomePrompt(prompt)">
+            {{ t('workbench.' + prompt) }}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7" /></svg>
+          </button>
+        </div>
+        <p v-if="showWelcome" class="cv__notice">{{ t('workbench.notice') }}</p>
       </div>
     </div>
 
-    <!-- ═══ 引擎/技能选择浮层 ═══ -->
+    <!-- ═══ 引擎选择浮层 ═══ -->
     <Teleport to="body">
-      <!-- 不用全屏遮罩：它 inset:0 会把另一个配置按钮的点击吃掉，
-           用户点「引擎配置」再点「技能配置」就变成「先关闭、没弹出」，观感是没反应。
-           改成 document 捕获阶段监听：点浮层和两个触发按钮以外的地方才关。 -->
+      <!-- 不用全屏遮罩：它 inset:0 会把触发按钮自身的点击吃掉，
+           变成「先关闭、没弹出」，观感是没反应。
+           改成 document 捕获阶段监听：点浮层和触发按钮以外的地方才关。 -->
       <div v-if="pickerOpen" class="chat-picker-anchor">
         <div v-if="pickerOpen === 'model'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('engine_label') }}</div>
@@ -314,35 +267,6 @@
               :class="['chat-picker-item', { active: isBackendActive(b), 'chat-picker-item--disabled': b.disabled }]"
               @click="saveModelConfig(b)"
             >
-              <span class="cv__pop-ic">
-                <svg
-                  v-if="b.scope === 'local'"
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <rect x="2" y="4" width="20" height="13" rx="2" />
-                  <path d="M8 21h8M12 17v4" />
-                </svg>
-                <svg
-                  v-else
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
-                </svg>
-              </span>
               <span class="cv__pop-name">{{ b.display_name || b.name }}</span>
               <!-- I4（#3396 收尾）：离线/失联引擎灰显 + 状态徽标，当前选中项也如实展示（不静默） -->
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
@@ -353,7 +277,7 @@
                   height="14"
                   viewBox="0 0 24 24"
                   fill="none"
-                  stroke="var(--a)"
+                  stroke="currentColor"
                   stroke-width="3"
                 >
                   <polyline points="20 6 9 17 4 12" />
@@ -367,20 +291,11 @@
           class="chat-picker-pop cv__pop show"
           :style="pickerStyle"
         >
-          <div class="cv__pop-label">
-            {{ t('plugin_label') }}
-            <span class="cv__plugin-hint">{{ t('plugin_multi_hint') }}</span>
-          </div>
-          <!-- #3355：installed 拉取失败整体降级市场全量时提示「清单可能含未安装」 -->
-          <div v-if="degradedMarket" class="cv__plugin-degraded">⚠️ {{ t('plugin.degraded_hint') }}</div>
-          <div class="cv__plugin-search">
-            <input
-              v-model="pluginSearch"
-              class="cv__plugin-search-in"
-              type="text"
-              :placeholder="t('plugin.search_placeholder')"
-            />
-          </div>
+          <div class="cv__pop-label">{{ t('plugin_label') }}</div>
+          <label class="cv__pop-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+            <input v-model="pluginSearch" type="text" :placeholder="t('plugin.search_placeholder')" />
+          </label>
           <div class="cv__pop-list">
             <div v-if="pluginLoading" class="cv__pop-hint">{{ tc('loading') }}</div>
             <div v-else-if="!hasVisiblePlugins" class="cv__pop-hint">
@@ -388,9 +303,7 @@
             </div>
             <template v-for="g in filteredPluginGroups" :key="g.key">
               <template v-if="g.items.length">
-                <div class="cv__plugin-group-hdr">
-                  {{ t('plugin.group_' + g.key) }} ({{ g.items.length }})
-                </div>
+                <div class="cv__pop-group">{{ t('plugin.group_' + g.key) }}</div>
                 <div
                   v-for="p in g.items"
                   :key="g.key + ':' + p.name"
@@ -398,46 +311,33 @@
                   @click="togglePlugin(p.name)"
                 >
                   <span class="cv__pop-name">{{ p.display_name || p.name }}</span>
-                  <span v-if="p._source === 'installed'" class="cv__plugin-src cv__plugin-src-inst"
-                    >✓ {{ t('plugin.source_installed') }}</span
-                  >
-                  <span v-else class="cv__plugin-src">🛒 {{ t('plugin.source_market') }}</span>
-                  <span class="cv__plugin-ver">v{{ p.version || '—' }}</span>
-                  <svg
-                    v-if="selectedPlugins.includes(p.name)"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="var(--a)"
-                    stroke-width="3"
-                  >
+                  <span v-if="p.version" class="cv__pop-meta">v{{ p.version }}</span>
+                  <span :class="['cv__pop-tag', { 'cv__pop-tag--inst': p._source === 'installed' }]">
+                    {{ p._source === 'installed' ? t('plugin.source_installed') : t('plugin.source_market') }}
+                  </span>
+                  <svg v-if="selectedPlugins.includes(p.name)" class="cv__pop-check" viewBox="0 0 24 24" aria-hidden="true">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
                 </div>
               </template>
             </template>
           </div>
-          <div v-if="selectedPlugins.length" class="cv__plugin-footer">
-            <label class="cv__plugin-default">
+          <div v-if="selectedPlugins.length" class="cv__pop-footer">
+            <label class="cv__pop-default">
               <input type="checkbox" :checked="saveAsDefault" @change="onToggleDefault" />
               {{ t('plugin.set_default') }}
             </label>
-            <span v-if="selectedUninstalled.length" class="cv__plugin-guide"
-              >⚠️ {{ t('plugin.install_guide') }}</span
-            >
-            <button class="bt bt-o bt-s" @click="clearPlugins">{{
-              t('plugin.clear')
-            }}</button>
+            <button type="button" class="cv__pop-clear" @click="clearPlugins">{{ t('plugin.clear') }}</button>
           </div>
         </div>
-        <div v-else class="chat-picker-pop cv__pop show" :style="pickerStyle">
+        <div v-else-if="pickerOpen === 'skill'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('skill_label') }}</div>
-          <div class="cv__scope-tabs">
+          <div class="cv__pop-tabs">
             <button
-              v-for="s in ['official', 'repo', 'user']"
+              v-for="s in SKILL_SCOPES"
               :key="s"
-              :class="['cv__scope-tab', { active: skillScope === s }]"
+              type="button"
+              :class="['cv__pop-tab', { active: skillScope === s }]"
               @click="switchSkillScope(s)"
             >
               {{ scopeLabel(s) }}
@@ -448,44 +348,24 @@
             <div v-else-if="!skillItems.length && skillScope !== 'official'" class="cv__pop-hint">
               {{ skillScope === 'repo' ? t('skill.no_repo_skill') : t('skill.no_personal_skill') }}
             </div>
-            <template v-if="skillScope === 'official'">
-              <div
-                :class="['chat-picker-item', { active: !configData.skill_id }]"
-                @click="saveSkillConfig(0)"
-              >
-                <span class="cv__pop-name">{{ t('skill.default_official') }}</span>
-                <svg
-                  v-if="!configData.skill_id"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="var(--a)"
-                  stroke-width="3"
-                >
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              </div>
-            </template>
+            <div
+              v-if="skillScope === 'official'"
+              :class="['chat-picker-item', { active: !configData.skill_id }]"
+              @click="saveSkillConfig(0)"
+            >
+              <span class="cv__pop-name">{{ t('skill.default_official') }}</span>
+              <svg v-if="!configData.skill_id" class="cv__pop-check" viewBox="0 0 24 24" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </div>
             <div
               v-for="s in skillItems"
               :key="s.id"
-              :class="[
-                'chat-picker-item',
-                { active: String(s.id) === String(configData.skill_id) },
-              ]"
+              :class="['chat-picker-item', { active: String(s.id) === String(configData.skill_id) }]"
               @click="saveSkillConfig(s.id)"
             >
               <span class="cv__pop-name">{{ s.display_name || s.name }}</span>
-              <svg
-                v-if="String(s.id) === String(configData.skill_id)"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="var(--a)"
-                stroke-width="3"
-              >
+              <svg v-if="String(s.id) === String(configData.skill_id)" class="cv__pop-check" viewBox="0 0 24 24" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
             </div>
@@ -564,6 +444,8 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+
 import { ONBOARD_POLL_MS } from '@/lib/onboard.js'
 import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'
 
@@ -608,40 +490,40 @@ const DEFAULTS = {
   'stop_failed': '停止失败: {msg}',
   back_to_bottom: '回到底部',
   upload_image: '上传图片',
+  upload_video: '上传视频',
+  upload_file: '上传文件',
   video_tooltip: '上传视频（≤50MB）',
+  file_tooltip: '上传文件（.xlsx/.xlsm/.csv/.txt/.md/.json，≤5MB）',
   remove_image: '移除图片',
+  remove_file: '移除文件',
   engine_config_tip: '切换引擎',
-  skill_config_tip: '选择技能',
   engine_label: '引擎',
   skill_label: '技能',
-  // Issue #3169：插件多选
-  plugin_config_tip: '选择插件',
+  skill_config_tip: '切换技能',
+  'skill.default_official': '默认官方技能（自动匹配）',
+  'skill.select_required': '请选择技能',
+  'skill.no_repo_skill': '该仓库暂无专属技能',
+  'skill.no_personal_skill': '暂无个人技能',
   plugin_label: '插件',
-  plugin_multi_hint: '可多选，随会话上下文提交',
-  'plugin.no_installed': '暂无已安装插件，去插件市场安装',
-  'plugin.clear': '清除全部',
-  // #3355：双源合并来源徽标 + 降级提示
-  'plugin.source_installed': '已安装',
-  'plugin.source_market': '市场',
-  'plugin.degraded_hint': '清单可能含未安装插件',
-  // Issue #5462：搜索 / 四组分组 / 会话默认 / 安装引导
+  plugin_config_tip: '选择插件',
+  'plugin.install_guide': '所选包含未安装插件，请先在插件市场安装',
   'plugin.search_placeholder': '搜索插件',
   'plugin.no_match': '没有匹配的插件',
+  'plugin.no_installed': '暂无可用插件',
+  'plugin.source_installed': '已安装',
+  'plugin.source_market': '市场',
   'plugin.group_installed': '已安装',
   'plugin.group_official': '官方',
   'plugin.group_repo': '仓库',
   'plugin.group_user': '个人',
-  'plugin.set_default': '设为会话默认',
-  'plugin.install_guide': '所选包含未安装插件，请先在插件市场安装',
+  'plugin.set_default': '设为默认',
+  'plugin.clear': '清除',
   current_engine: '当前',
   // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
   'engine.status_offline': '已离线',
   'engine.status_recently_lost': '已失联',
   'engine.status_about_to_gc': '已失联（即将回收）',
-  'skill.default_official': '默认（官方技能）',
-  'skill.no_repo_skill': '此仓库暂无 Chat 技能',
-  'skill.no_personal_skill': '暂无个人 Chat 技能',
   'conversation.new': '＋ 新会话',
   'conversation.default_title': '新会话',
   'conversation.empty_hint': '暂无会话',
@@ -649,6 +531,7 @@ const DEFAULTS = {
   'conversation.start_new': '开始新的对话',
   'conversation.delete_confirm': '删除此会话？',
   'conversation.deleted': '已删除',
+  'conversation.issue_deleted_hint': '该 Issue 会话已删除，可新建会话继续',
   'conversation.create_conv_failed': '创建会话失败',
   'conversation.create_failed': '创建会话失败',
   'conversation.delete_failed': '删除失败',
@@ -662,7 +545,6 @@ const DEFAULTS = {
   'recall.hint': '消息已撤回',
   'recall.re_edit': '重新编辑',
   'recall.failed': '撤回失败: {msg}',
-  'skill.select_required': '请选择一个技能',
   image_max_reached: '最多 {max} 张图片',
   image_max_exceeded: '最多 {max} 张图片，超出部分已忽略',
   image_too_large: '图片/视频过大',
@@ -690,15 +572,63 @@ const DEFAULTS = {
   'onboard.start_failed': '启动配置失败',
   'onboard.waiting_countdown': '等待确认（{time}）',
 }
-function scopeLabel(s) {
-  const key = 'chat.scope_short.' + (s === 'official' ? 'global' : s)
-  const v = G.I18N.t(key)
-  return v && v !== key ? v : s === 'official' ? '全局' : s === 'repo' ? '仓库' : '个人'
-}
 
 // ── 老壳共享工具 ──
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
+}
+// Issue #6427：消息时间按本地日展示——同日只给时分，跨天由日期分隔线区分。
+// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造时间。
+function localTimeOf(m) {
+  const formatted = String(fmtLocalTime(m && m.created_at) || '')
+  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/)
+  return match ? { day: match[1], clock: match[2] } : { day: '', clock: '' }
+}
+// CS4-25（架构守护 round-1）：流式 chunk 只改末位 agent 气泡的 _html，原
+// computed 每次把全部行 Object.assign 重建一遍，历史消息多时每 chunk 都是
+// 全量重建。这里按「消息引用」做行缓存：引用未变的行直接复用上一次的行对象，
+// 只有新增/替换（引用变化）才重算该行；末位行（流式气泡所在）不做拷贝、
+// 直接用源对象并就地补展示字段，让模板对 _html 的依赖落在响应式消息上，
+// chunk 到达只重渲染该行，不触发整表重建。非末位行保持拷贝语义不变。
+function rowExtras(list, i) {
+  const times = localTimeOf(list[i])
+  const prevDay = i > 0 ? localTimeOf(list[i - 1]).day : ''
+  return {
+    _i: i,
+    day: times.day,
+    clock: times.clock,
+    showDay: !!times.day && times.day !== prevDay,
+  }
+}
+let _messageRowCache = []
+const messageRows = computed(function computeMessageRows() {
+  const list = messages.value || []
+  const out = new Array(list.length)
+  const next = new Array(list.length)
+  for (let i = 0; i < list.length; i++) {
+    const hit = _messageRowCache[i]
+    if (hit && hit.src === list[i]) {
+      out[i] = hit.row
+      next[i] = hit
+      continue
+    }
+    const isLast = i === list.length - 1
+    const row = Object.assign(isLast ? list[i] : {}, list[i], rowExtras(list, i))
+    next[i] = { src: list[i], row: row }
+    out[i] = row
+  }
+  _messageRowCache = next
+  return out
+})
+function withCreatedAt(m, iso) {
+  return Object.assign({}, m, { created_at: iso || new Date().toISOString() })
+}
+function pushAgentBubble(list) {
+  list.push(withCreatedAt({ role: 'agent', content: '__stream__' }))
+  return list.length - 1
+}
+function recalledMessage(cur, id) {
+  return { role: 'user', id: id, recalled: true, created_at: cur && cur.created_at }
 }
 function vcsUrl(repoKey, path) {
   return G.window._vcsUrl ? G.window._vcsUrl(repoKey, path) : ''
@@ -765,8 +695,56 @@ let programmaticScroll = false
 let programmaticScrollTimer = 0
 const draft = ref('')
 const hdrTitle = ref('')
-const engineBadge = ref('')
-const hasConv = computed(() => !!currentConvId.value)
+const userName = G.document.getElementById('userName')?.textContent?.trim() || ''
+const attachmentMenu = ref(null)
+const imagePicker = ref(null)
+const videoPicker = ref(null)
+const filePicker = ref(null)
+function openAttachment(input) {
+  input?.click()
+  if (attachmentMenu.value) attachmentMenu.value.open = false
+}
+const welcomeLogo = '/static/img/workbench-chat-logo.jpg'
+const welcomePrompts = ['prompt_create', 'prompt_failures', 'prompt_loops', 'prompt_summary']
+const showWelcome = computed(() => !bodyLoading.value && !bodyError.value && !messages.value.length && !streaming.value)
+const canSend = computed(
+  () => Boolean(draft.value.trim() || pendingImages.value.length || pendingVideo.value || pendingFiles.value.length)
+)
+
+function localDay(date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+}
+
+const conversationGroups = computed(() => {
+  const today = new Date()
+  const yesterday = new Date(today)
+  yesterday.setDate(today.getDate() - 1)
+  const groups = { today: [], yesterday: [], earlier: [] }
+  const todayKey = localDay(today)
+  const yesterdayKey = localDay(yesterday)
+  for (const conversation of convs.value) {
+    const day = fmtLocalTime(conversation.created_at).slice(0, 10)
+    groups[day === todayKey ? 'today' : day === yesterdayKey ? 'yesterday' : 'earlier'].push(conversation)
+  }
+  return Object.entries(groups).filter(([, items]) => items.length).map(([key, items]) => ({ key, items }))
+})
+
+function shortConversationTime(conversation, group) {
+  const date = fmtLocalTime(conversation.created_at)
+  return group === 'earlier' ? date.slice(5, 10) : date.slice(11, 16)
+}
+
+function useWelcomePrompt(prompt) {
+  draft.value = t('workbench.' + prompt)
+  onDraftInput()
+  nextTick(() => {
+    const input = G.document.getElementById('chatInput')
+    if (input) {
+      input.focus()
+      autoResize({ target: input })
+    }
+  })
+}
 
 // props.openConvId 是外部导航参数：conv_id 直连 或 issue:N:repoKey
 let openTarget = props.openConvId || null
@@ -906,6 +884,7 @@ const MAX_VIDEO_SIZE = 50 * 1024 * 1024
 const MAX_FILES = 5
 const MAX_FILE_SIZE = 5 * 1024 * 1024
 const FILE_ACCEPT_EXTS = ['xlsx', 'xlsm', 'csv', 'txt', 'md', 'json']
+const fileAccept = FILE_ACCEPT_EXTS.map(ext => '.' + ext).join(',')
 const pendingImages = ref([])
 const pendingVideo = ref(null)
 const pendingFiles = ref([])
@@ -1113,6 +1092,11 @@ function loadConversations(autoSelect) {
   G.API.get('/chat/conversations' + (repoKey ? '?repo_key=' + encodeURIComponent(repoKey) : ''))
     .then(function (d) {
       convs.value = d.conversations || []
+      // 首条消息创建会话后由后端自动命名，只有列表带得回来：当前会话的标题在这里补刷。
+      const activeConv = convs.value.find(function (c) {
+        return c.id === currentConvId.value
+      })
+      if (activeConv) applyHdrTitle(activeConv)
       if (!convs.value.length) {
         messages.value = []
         bodyLoading.value = false
@@ -1126,6 +1110,7 @@ function loadConversations(autoSelect) {
             .then(function (r) {
               loadConversations(false)
               if (r.conversation_id) switchConversation(r.conversation_id)
+              else if (r.deleted) G.app.showToast(t('conversation.issue_deleted_hint'))
             })
             .catch(function () {
               if (convs.value.length) switchConversation(convs.value[0].id)
@@ -1151,30 +1136,23 @@ function loadConversations(autoSelect) {
     })
     .catch(function () {})
 }
+// 点「新对话」只重置界面，会话由 sendChatStream 在首条消息发出时按需创建：
+// 提前建会话会让左侧列表堆满没有消息的空条目。
 function newConversation() {
-  const repo = currentRepo()
-  G.API.post('/chat/conversations', repo ? { repo_key: repoKeyOf() } : {})
-    .then(function (d) {
-      if (currentConvId.value && currentConvId.value !== d.conversation_id) {
-        saveDraft(currentConvId.value, draft.value)
-        draft.value = ''
-        saveChatImages(currentConvId.value, pendingImages.value)
-        pendingImages.value = []
-        clearVideo()
-        clearFiles()
-      }
-      currentConvId.value = d.conversation_id
-      saveLastConv(d.conversation_id)
-      loadConversations()
-      messages.value = []
-      hdrTitle.value = ''
-      // Issue #5445：新会话默认处于底部并恢复跟随。
-      followBottom.value = true
-      showScrollBottom.value = false
-    })
-    .catch(function (e) {
-      G.app.showToast(t('conversation.create_failed') + (e.message ? ': ' + e.message : ''))
-    })
+  if (currentConvId.value) {
+    saveDraft(currentConvId.value, draft.value)
+    saveChatImages(currentConvId.value, pendingImages.value)
+  }
+  currentConvId.value = null
+  draft.value = ''
+  pendingImages.value = []
+  clearVideo()
+  clearFiles()
+  messages.value = []
+  hdrTitle.value = ''
+  // Issue #5445：新会话默认处于底部并恢复跟随。
+  followBottom.value = true
+  showScrollBottom.value = false
 }
 const delPopover = reactive({ open: false, show: false, ready: false, convId: '', pos: {} })
 let delPopoverReadyTimer = 0
@@ -1286,7 +1264,7 @@ function recallMessage(m, idx) {
           // 原地换成撤回提示（服务端软删除，刷新后该条不再返回）
           const cur = messages.value[idx]
           if (cur && (parseInt(cur.id, 10) || 0) === id) {
-            messages.value[idx] = { role: 'user', id: id, recalled: true }
+            messages.value[idx] = recalledMessage(cur, id)
           }
           // 终止该轮的前端表现：中止 SSE + 移除三点占位（后端已终止任务）
           if (streamAbort) {
@@ -1339,6 +1317,41 @@ function renderMsg(m) {
 }
 const convMeta2 = ref(null)
 
+function msgTime(m) {
+  const date = m && m.created_at ? fmtLocalTime(m.created_at) : ''
+  return date.length >= 16 ? date.slice(11, 16) : ''
+}
+
+// 头部标题唯一来源：会话元信息（列表项与详情同形状）。首条消息创建会话时只有列表有
+// 这条元信息，抽成独立入口才能让头部在发送后立刻有标题，而不是切走再切回才出现。
+function applyHdrTitle(conv) {
+  const titleBase = conv.title || 'Personal Assistant'
+  const stripped = stripIssuePrefix(titleBase)
+  const issueNumber = conv.conv_type === 'task' && conv.issue_number ? conv.issue_number : 0
+  if (issueNumber) {
+    const url = vcsUrl(conv.repo_key || '', '/issues/' + issueNumber)
+    // 编号只由前缀链接承担。剥不出名称时（旧会话标题就是「Issue #N」）不能回填 titleBase，
+    // 否则同一个 Issue 编号在头部渲染成两个相同链接。
+    const name = stripped.title || ''
+    let html =
+      '<a class="cv__hdr-issue" href="' +
+      url +
+      '" target="_blank" rel="noopener">Issue #' +
+      issueNumber +
+      '</a>'
+    if (name) {
+      html +=
+        '<span class="cv__hdr-sep" aria-hidden="true">·</span>' +
+        '<span class="cv__hdr-name">' +
+        linkifyIssueNumbers(esc(name), conv.repo_key || '') +
+        '</span>'
+    }
+    hdrTitle.value = html
+    return
+  }
+  hdrTitle.value = linkifyIssueNumbers(esc(stripped.title || titleBase), conv.repo_key || '')
+}
+
 function switchConversation(convId) {
   if (currentConvId.value !== convId) {
     // 切会话即中止上一个会话的 SSE：不中止会白占连接与定时器（事件已被 isOwnerConv 丢弃）；
@@ -1364,21 +1377,7 @@ function switchConversation(convId) {
       const msgs = d.messages || []
       const conv = d.conversation || {}
       convMeta2.value = conv
-      // 头部标题（Issue 前缀链接化）
-      const titleBase = conv.title || 'Personal Assistant'
-      const stripped = stripIssuePrefix(titleBase)
-      let safeTitle = esc(stripped.title || titleBase)
-      let prefix = ''
-      if (conv.conv_type === 'task' && conv.issue_number) {
-        const url = vcsUrl(conv.repo_key || '', '/issues/' + conv.issue_number)
-        prefix =
-          '<a href="' +
-          url +
-          '" target="_blank" rel="noopener">Issue #' +
-          conv.issue_number +
-          '</a> · '
-      }
-      hdrTitle.value = prefix + linkifyIssueNumbers(safeTitle, conv.repo_key || '')
+      applyHdrTitle(conv)
       messages.value = dedupeMessages(msgs)
       bodyLoading.value = false
       // Issue #5445：首次进入 / 切换会话强制定位最新消息（突破条件跟随）。
@@ -1549,7 +1548,7 @@ function doSend() {
   clearVideo()
   clearFiles()
   // 用户消息立即上屏
-  const userMsg = { role: 'user', content: msg }
+  const userMsg = withCreatedAt({ role: 'user', content: msg })
   messages.value.push(userMsg)
   // 流式占位气泡
   const tid = 't' + Date.now()
@@ -1559,7 +1558,7 @@ function doSend() {
     scrollBody(true)
   })
   const hasMedia = imgs.length > 0 || !!vid || files.length > 0
-  // Issue #3169：多选插件随会话上下文提交（plugins=选中插件名数组；后端 C2 能力清单注入生效）
+  // plugins=会话默认插件名数组，随消息提交后由后端注入 C2 能力清单
   const submitBody = {
     message: msg || t(files.length ? 'analyze_files_prompt' : 'analyze_images_prompt'),
     repo_key: repoKeyOf(),
@@ -1583,14 +1582,13 @@ function doSend() {
           )
         : '',
   }
-  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」。
-  // CS2-05（PR #2871 双轨第 24 轮）：不得加 length 守卫——用户取消全部插件后省略键会被
-  // 后端按 None 回退会话默认，「本条显式为空」被静默反转；#5462 验收「不勾=仅本条」。
+  // 始终显式携带 plugins：空数组表示本条消息不带插件。省略该键时后端按会话默认回退，
+  // 用户「本条取消全部」会被静默反转。
   if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId
-      // Issue #5462：非「会话默认」选择仅对本次消息生效 → 发送后恢复默认
+      // 未勾「设为会话默认」的选择只对本次消息生效，发送后回到会话默认
       if (showPlugins && !saveAsDefault.value) selectedPlugins.value = defaultPlugins.value.slice()
       // 未安装插件软引用引导（缺失仅告警，不阻塞）
       const missing = (r && r.plugin_warnings) || []
@@ -1638,7 +1636,7 @@ function finishStream(html, convId) {
   // convId 给了且已切走 → 不写 UI（否则 A 会话的失败气泡会追加到 B 会话列表）
   if (convId && currentConvId.value !== convId) return
   if (streaming.value) {
-    messages.value.push({ role: 'agent', content: '__stream__' })
+    pushAgentBubble(messages.value)
     const last = messages.value[messages.value.length - 1]
     last._html = html
     streaming.value = null
@@ -1713,8 +1711,7 @@ async function startStream(taskId, elId, convId) {
     let bubbleIdx = -1
     function upsertBubble(html) {
       if (bubbleIdx < 0) {
-        messages.value.push({ role: 'agent', content: '__stream__' })
-        bubbleIdx = messages.value.length - 1
+        bubbleIdx = pushAgentBubble(messages.value)
       }
       messages.value[bubbleIdx]._html = html
     }
@@ -1775,6 +1772,37 @@ async function startStream(taskId, elId, convId) {
 // ── 引擎/技能选择 ──
 const pickerOpen = ref(null)
 const configData = ref({})
+const selectedEngine = computed(function () {
+  return (configData.value && configData.value.selectedEngine) || {}
+})
+// 完整身份只用于 title 与选择浮层；按钮本体走 enginePrimary/engineQualifier 的主副表达
+const engineLabel = computed(function () {
+  const sel = selectedEngine.value
+  return sel.display_name || sel.name || ''
+})
+// 本机直连主名是引擎类型，远端主名是实例名（后端 name 已按此口径精简）
+const enginePrimary = computed(function () {
+  const sel = selectedEngine.value || {}
+  return sel.name || engineLabel.value || ''
+})
+// 副文本从后端已格式化的 display_name 取限定身份：本机形态「引擎（设备 直连）」取括号内，
+// 远端形态「实例 · 引擎」取中点末段；设备与连接词之间的末段空格统一换成中点节奏
+const engineQualifier = computed(function () {
+  const sel = selectedEngine.value || {}
+  const full = sel.display_name || ''
+  const paren = /[（(]([^（）()]+)[）)]\s*$/.exec(full)
+  if (paren) return paren[1].replace(/\s+(?=\S+$)/, ' · ')
+  const i = full.lastIndexOf(' · ')
+  return i >= 0 ? full.slice(i + 3) : ''
+})
+const engineTitle = computed(function () {
+  const tip = t('engine_config_tip')
+  return engineLabel.value ? engineLabel.value + ' · ' + tip : tip
+})
+const engineAriaLabel = computed(function () {
+  const tip = t('engine_config_tip')
+  return engineLabel.value ? tip + '：' + engineLabel.value : tip
+})
 const backends = ref([])
 // Issue: chat engine picker showed "loading..." forever when the engine list
 // legitimately came back empty (pure-scheduler deployment with no engines at
@@ -1792,20 +1820,60 @@ const enginesFailReason = ref('')
 function reasonLabel(code) {
   return t('engine_fail_reason.' + code) || code
 }
+// ── 选择浮层：引擎 / 技能 / 插件共用同一套定位与开合 ──
+const PICKER_BTN_IDS = { model: 'chatModelBtn', skill: 'chatSkillBtn', plugin: 'chatPluginBtn' }
+const SKILL_SCOPES = ['official', 'repo', 'user']
 const skillScope = ref('official')
 const skillItems = ref([])
 const skillLoading = ref(false)
-// 浮层是 position:fixed 且基础样式 opacity:0（靠 .show 才可见），
-// 旧实现既没加 .show 也没给定位 → 点了按钮 DOM 虽在、屏幕上一片空白。
+function scopeLabel(scope) {
+  const key = 'chat.scope_short.' + (scope === 'official' ? 'global' : scope)
+  const v = G.I18N.t(key)
+  return v && v !== key ? v : scope === 'official' ? '全局' : scope === 'repo' ? '仓库' : '个人'
+}
+function switchSkillScope(scope) {
+  skillScope.value = scope
+  loadSkillItems()
+}
+// 技能是会话级配置：选中即 PUT /chat/config，不随单条消息提交
+function loadSkillItems() {
+  skillLoading.value = true
+  const repo = repoKeyOf()
+  let qs = '?scope=' + skillScope.value
+  if (repo) qs += '&repo=' + encodeURIComponent(repo)
+  G.API.get('/skills' + qs)
+    .then(function (data) {
+      skillItems.value = (data.skills || []).filter(function (s) {
+        return s.agent_type === 'chat'
+      })
+      skillLoading.value = false
+    })
+    .catch(function () {
+      skillItems.value = []
+      skillLoading.value = false
+    })
+}
+function saveSkillConfig(skillId) {
+  if (skillScope.value !== 'official' && !skillId) {
+    G.app.showToast(t('skill.select_required'))
+    return
+  }
+  const repo = currentRepo()
+  const qs = repo ? '?repo=' + encodeURIComponent(repo.fullName) : ''
+  G.API.put('/chat/config' + qs, { skill_id: skillId })
+    .then(function () {
+      G.app.showToast(t('config.saved'))
+      if (configData.value) configData.value.skill_id = skillId
+    })
+    .catch(function (e) {
+      G.app.showToast(t('config.save_failed') + (e.message ? ': ' + e.message : ''))
+    })
+    .finally(closePicker)
+}
 const pickerStyle = ref({})
 function positionPicker() {
-  const btnId =
-    pickerOpen.value === 'skill'
-      ? 'chatSkillBtn'
-      : pickerOpen.value === 'plugin'
-        ? 'chatPluginBtn'
-        : 'chatModelBtn'
-  const btn = document.getElementById(btnId)
+  const btnId = PICKER_BTN_IDS[pickerOpen.value]
+  const btn = btnId ? G.document.getElementById(btnId) : null
   if (!btn) return
   const r = btn.getBoundingClientRect()
   const W = 300
@@ -1838,17 +1906,18 @@ function togglePicker(type) {
 }
 // 点浮层与触发按钮之外的地方关闭（捕获阶段，不阻挡按钮自身事件）
 function onPickerDocClick(ev) {
-  if (!pickerOpen.value) return
   const t = ev.target
-  if (!t || typeof t.closest !== 'function') return
+  const inside = t && typeof t.closest === 'function'
+  if (attachmentMenu.value && attachmentMenu.value.open && !(inside && t.closest('.cv__attachments'))) {
+    attachmentMenu.value.open = false
+  }
+  if (!pickerOpen.value) return
+  if (!inside) return
   if (t.closest('.chat-picker-pop')) return
   if (t.closest('#chatModelBtn') || t.closest('#chatSkillBtn') || t.closest('#chatPluginBtn')) return
   closePicker()
 }
-function switchSkillScope(s) {
-  skillScope.value = s
-  loadSkillItems()
-}
+
 function closePicker() {
   pickerOpen.value = null
 }
@@ -1878,22 +1947,18 @@ function loadConfigData() {
     .then(function (d) {
       configData.value = d
       backends.value = d._backends || []
-      // Issue #5462：会话默认插件回显；未手动选择时以默认值初始化选择态
+      // Issue #5462：会话默认插件回显，发送时随消息提交
       defaultPlugins.value = Array.isArray(d.plugins) ? d.plugins.slice() : []
-      if (showPlugins && !selectedPlugins.value.length) {
+      // 用户还没在本轮会话里改过选择时，消息级选择跟随会话默认
+      if (!selectedPlugins.value.length) {
         selectedPlugins.value = defaultPlugins.value.slice()
         saveAsDefault.value = defaultPlugins.value.length > 0
       }
+      skillScope.value =
+        d.skill_scope === 'repo' ? 'repo' : d.skill_scope === 'user' ? 'user' : 'official'
       backendsLoaded.value = true
       backendsError.value = !!d.engines_degraded
       enginesFailReason.value = String(d.engines_unavailable_reason || '')
-      skillScope.value =
-        d.skill_scope === 'repo' ? 'repo' : d.skill_scope === 'user' ? 'user' : 'official'
-      // 引擎徽标（Issue #400）
-      const sel = (d && d.selectedEngine) || {}
-      const name = sel.display_name || sel.name || ''
-      if (name) engineBadge.value = (sel.scope === 'local' ? '🖥' : '☁') + ' ' + name
-      else engineBadge.value = ''
     })
     .catch(function () {
       // PR #2865 QA O1: request failure must not leave the picker stuck on
@@ -1905,33 +1970,13 @@ function loadConfigData() {
       enginesFailReason.value = ''
     })
 }
-function loadSkillItems() {
-  skillLoading.value = true
-  const repo = repoKeyOf()
-  let qs = '?scope=' + skillScope.value
-  if (repo) qs += '&repo=' + encodeURIComponent(repo)
-  G.API.get('/skills' + qs)
-    .then(function (data) {
-      skillItems.value = (data.skills || []).filter(function (s) {
-        return s.agent_type === 'chat'
-      })
-      skillLoading.value = false
-    })
-    .catch(function () {
-      skillItems.value = []
-      skillLoading.value = false
-    })
-}
 
-// ── Issue #3169：插件多选；#3355 数据源口径：installed 骨架 ∪ 市场列表按 name 去重合并 ──
-// Issue #5462：搜索 + 四组分组（已安装/官方/仓库/个人）+ 会话默认持久化 + 未安装引导
+// ── 插件：选择对单条消息生效，勾「设为默认」才写回服务端会话默认 ──
+const defaultPlugins = ref([])
 const pluginItems = ref([])
 const pluginLoading = ref(false)
 const selectedPlugins = ref([])
-const degradedMarket = ref(false)
 const pluginSearch = ref('')
-const installedPluginNames = ref([])
-const defaultPlugins = ref([])
 const saveAsDefault = ref(false)
 const PLUGIN_GROUPS = ['installed', 'official', 'repo', 'user']
 
@@ -1971,14 +2016,9 @@ const filteredPluginGroups = computed(function () {
 const hasVisiblePlugins = computed(function () {
   return filteredPluginGroups.value.some(function (g) { return g.items.length > 0 })
 })
-const selectedUninstalled = computed(function () {
-  const names = {}
-  ;(installedPluginNames.value || []).forEach(function (n) { names[n] = true })
-  return selectedPlugins.value.filter(function (n) { return !names[n] })
-})
 
-// 双源合并：installed 为骨架（保留 version/来源徽标），市场列表补齐缺失条目；
-// 按 name 去重（installed 优先），市场补充项标注 _source='market'
+// 双源合并：已安装列表为骨架（带 version 与来源徽标），市场列表补齐缺失条目；
+// 按 name 去重且已安装优先，市场补充项标注 _source='market'
 function mergePluginItems(installed, market) {
   const out = (installed || []).map(function (p) {
     return Object.assign({}, p, { _source: 'installed' })
@@ -1999,29 +2039,25 @@ function mergePluginItems(installed, market) {
 function loadPluginItems() {
   if (!showPlugins) return
   pluginLoading.value = true
-  degradedMarket.value = false
   G.API.get('/plugins/installed')
     .then(function (inst) {
       const installed = (inst && inst.plugins) || []
-      installedPluginNames.value = installed.map(function (p) { return p.name })
-      // 市场列表补齐骨架（修复 C1 注册表未就绪时空列表）；带 repo 参数使仓库组随 currentRepo 过滤
+      // 市场列表补齐骨架（注册表未就绪时已安装列表可能为空）；带 repo 参数使仓库组随当前仓库过滤
       G.API.get(pluginMarketUrl())
         .then(function (mkt) {
           pluginItems.value = mergePluginItems(installed, (mkt && mkt.plugins) || [])
           pluginLoading.value = false
         })
         .catch(function () {
-          // 市场列表不可用 → 仅展示 installed 骨架
           pluginItems.value = mergePluginItems(installed, [])
           pluginLoading.value = false
         })
     })
     .catch(function () {
-      // 仅 installed 失败 → 整体降级市场全量，浮层提示「清单可能含未安装」
+      // 已安装清单不可用 → 退到市场全量，来源徽标标出「市场」，用户仍可挑选
       G.API.get(pluginMarketUrl())
         .then(function (d) {
           pluginItems.value = mergePluginItems([], (d && d.plugins) || [])
-          degradedMarket.value = true
           pluginLoading.value = false
         })
         .catch(function () {
@@ -2034,7 +2070,7 @@ function togglePlugin(name) {
   const i = selectedPlugins.value.indexOf(name)
   if (i >= 0) selectedPlugins.value.splice(i, 1)
   else selectedPlugins.value.push(name)
-  // 当前选择已不等于持久化默认 → 本次仅为「单条消息」生效
+  // 选择已回到持久化默认 → 本次不再是一次性覆盖
   saveAsDefault.value =
     defaultPlugins.value.length > 0 && pluginListEquals(selectedPlugins.value, defaultPlugins.value)
 }
@@ -2060,6 +2096,7 @@ function onToggleDefault(ev) {
   saveAsDefault.value = checked
   persistDefaultPlugins(checked ? selectedPlugins.value.slice() : [])
 }
+
 function saveModelConfig(b) {
   // I4（#3396 收尾）：离线/失联引擎不可选——前端短路，不再把失败延后到发消息
   if (b.disabled) {
@@ -2076,23 +2113,6 @@ function saveModelConfig(b) {
     .then(function () {
       G.app.showToast(t('config.saved'))
       loadConfigData()
-    })
-    .catch(function (e) {
-      G.app.showToast(t('config.save_failed') + (e.message ? ': ' + e.message : ''))
-    })
-    .finally(closePicker)
-}
-function saveSkillConfig(skillId) {
-  if (skillScope.value !== 'official' && !skillId) {
-    G.app.showToast(t('skill.select_required'))
-    return
-  }
-  const repo = currentRepo()
-  const qs = repo ? '?repo=' + encodeURIComponent(repo.fullName) : ''
-  G.API.put('/chat/config' + qs, { skill_id: skillId })
-    .then(function () {
-      G.app.showToast(t('config.saved'))
-      if (configData.value) configData.value.skill_id = skillId
     })
     .catch(function (e) {
       G.app.showToast(t('config.save_failed') + (e.message ? ': ' + e.message : ''))
@@ -2496,57 +2516,6 @@ onMounted(function () {
   color: var(--t3);
   align-self: center;
 }
-.cv__hide {
-  display: none;
-}
-/* Issue #5445：消息区「回到底部」浮层按钮 */
-.chat-main {
-  position: relative;
-}
-.cv__scrolldown {
-  position: absolute;
-  right: 24px;
-  bottom: 76px;
-  z-index: 20;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px;
-  border-radius: 16px;
-  border: 1px solid var(--b);
-  background: var(--c);
-  color: var(--t2);
-  font-size: 12px;
-  line-height: 1.4;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.cv__scrolldown:hover {
-  color: var(--a);
-  border-color: var(--a);
-}
-.cv__scrolldown-arrow {
-  font-size: 13px;
-  font-weight: 600;
-}
-@media (max-width: 768px) {
-  .cv__scrolldown {
-    right: 14px;
-    bottom: 68px;
-  }
-  .cv__scrolldown-label {
-    display: none;
-  }
-}
-.cv__tool-btn {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  border-radius: 6px;
-  color: var(--t3);
-}
 /* 选择浮层（复用壳里 .chat-picker-* 类） */
 .chat-picker-anchor {
   position: static;
@@ -2564,24 +2533,22 @@ onMounted(function () {
   transform-origin: 50% 100%;
 }
 .cv__pop-label {
-  font-size: 12.5px;
+  padding: 12px 14px 6px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--t2);
-  padding: 12px 16px 8px;
-  letter-spacing: -0.1px;
+  color: var(--wb-subtle, var(--t3));
 }
 .cv__pop-list {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px;
-  border-top: 1px solid var(--hairline);
+  padding: 4px 6px 6px;
 }
 .cv__pop-list::-webkit-scrollbar {
   width: 8px;
 }
 .cv__pop-list::-webkit-scrollbar-thumb {
-  background: var(--b);
+  background: var(--wb-line, var(--b));
   border: 2px solid transparent;
   background-clip: content-box;
   border-radius: 999px;
@@ -2592,22 +2559,13 @@ onMounted(function () {
 .cv__pop-hint {
   padding: 22px 16px;
   text-align: center;
-  color: var(--t3);
+  color: var(--wb-subtle, var(--t3));
   font-size: 12px;
   line-height: 1.6;
 }
-.cv__pop-ic {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  flex-shrink: 0;
-  color: var(--t3);
-}
 .cv__pop-name {
   flex: 1;
-  font-size: 12.5px;
+  font-size: 13px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2617,11 +2575,13 @@ onMounted(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
-  color: var(--a);
-  background: color-mix(in srgb, var(--a) 12%, transparent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--wb-blue, var(--a));
+  background: var(--wb-active, color-mix(in srgb, var(--a) 12%, transparent));
 }
 /* I4（#3396 收尾）：离线/失联引擎灰显不可选 + 右侧状态徽标 */
 .chat-picker-item--disabled {
@@ -2634,43 +2594,145 @@ onMounted(function () {
 .cv__pop-offline {
   margin-left: auto;
   flex-shrink: 0;
-  padding: 2px 8px;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
   color: var(--c-danger);
   background: var(--c-danger-soft);
 }
-.cv__scope-tabs {
+
+/* 技能作用域分段控件 */
+.cv__pop-tabs {
   display: flex;
   gap: 2px;
-  margin: 2px 12px 10px;
-  padding: 3px;
-  background: var(--chip-bg);
-  border-radius: 999px;
+  margin: 0 12px 8px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--wb-side, var(--bg));
 }
-.cv__scope-tab {
-  flex: 1;
-  padding: 5px 8px;
-  border: none;
-  border-radius: 999px;
-  font-size: 12px;
+.cv__pop-tab {
+  flex: 1 1 0;
+  padding: 5px 0;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
-  color: var(--t2);
+  color: var(--wb-muted, var(--t2));
+  font-size: 12.5px;
   cursor: pointer;
-  transition:
-    background 0.18s ease,
-    color 0.18s ease,
-    box-shadow 0.18s ease;
 }
-.cv__scope-tab:hover {
-  color: var(--t);
+.cv__pop-tab:hover {
+  color: var(--wb-ink, var(--t));
 }
-.cv__scope-tab.active {
+.cv__pop-tab.active {
   background: var(--c);
-  color: var(--t);
+  color: var(--wb-ink, var(--t));
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 2px #0002;
 }
+
+/* 插件搜索与分组 */
+.cv__pop-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 0 10px;
+  height: 32px;
+  border: 1px solid var(--wb-field-line, var(--b));
+  border-radius: 8px;
+  color: var(--wb-subtle, var(--t3));
+}
+.cv__pop-search:focus-within {
+  border-color: var(--wb-blue, var(--a));
+}
+.cv__pop-search svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.cv__pop-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--wb-ink, var(--t));
+  font-size: 12.5px;
+}
+.cv__pop-group {
+  padding: 10px 8px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--wb-subtle, var(--t3));
+}
+.cv__pop-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--wb-subtle, var(--t3));
+}
+.cv__pop-tag {
+  flex: none;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--wb-hover, var(--b));
+  color: var(--wb-muted, var(--t2));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.cv__pop-tag--inst {
+  background: var(--wb-active, color-mix(in srgb, var(--g) 14%, transparent));
+  color: var(--wb-blue, var(--g));
+}
+.cv__pop-check {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: var(--wb-blue, var(--a));
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.cv__pop-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 10px;
+}
+.cv__pop-default {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--wb-muted, var(--t2));
+  cursor: pointer;
+}
+.cv__pop-default input {
+  accent-color: var(--wb-blue, var(--a));
+}
+.cv__pop-clear {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wb-subtle, var(--t3));
+  font-size: 12px;
+  cursor: pointer;
+}
+.cv__pop-clear:hover {
+  background: var(--wb-hover, var(--b));
+  color: var(--wb-ink, var(--t));
+}
+
 /* 删除气泡（复用 .chat-del-* 壳类） */
 .cv__delpop {
 }
@@ -2778,104 +2840,13 @@ onMounted(function () {
 .conv-item :deep(a:hover) {
   text-decoration: underline;
 }
-
-/* Issue #3169：插件多选按钮徽标 + picker 浮层内插件行修饰 */
-.cv__plugin-count {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--a);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
-}
-#chatPluginBtn {
-  position: relative;
-}
-.cv__plugin-hint {
-  font-size: 10px;
+/* 编号链接与需求名称之间的分隔点：v-html 注入无 data-v，必须 :deep() */
+.chat-hdr :deep(.cv__hdr-sep) {
+  margin: 0 0.55em;
   font-weight: 400;
-  color: var(--t3);
-  margin-left: 6px;
 }
-.cv__plugin-ver {
-  font-size: 10px;
-  color: var(--t3);
-  margin-left: auto;
-  margin-right: 2px;
-}
-/* #3355：来源徽标 + 降级提示 */
-.cv__plugin-src {
-  font-size: 9px;
-  color: var(--t3);
-  background: var(--bg);
-  border-radius: 6px;
-  padding: 1px 6px;
-  white-space: nowrap;
-}
-.cv__plugin-src-inst {
-  color: var(--g);
-  background: rgba(52, 199, 89, 0.1);
-}
-.cv__plugin-degraded {
-  font-size: 10px;
-  color: var(--y);
-  background: rgba(212, 156, 15, 0.08);
-  border-radius: 8px;
-  padding: 4px 10px;
-  margin: 2px 12px 6px;
-}
-.cv__plugin-footer {
-  padding: 8px;
-  border-top: 1px solid var(--b);
-  display: flex;
-  justify-content: flex-end;
-}
-/* Issue #5462：搜索 / 四组分组 / 会话默认开关 / 未安装引导 / 消息角标 */
-.cv__plugin-search {
-  padding: 2px 12px 6px;
-}
-.cv__plugin-search-in {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 5px 9px;
-  font-size: 12px;
-  border: 1px solid var(--b);
-  border-radius: 8px;
-  background: var(--bg);
-  color: var(--t1);
-  outline: none;
-}
-.cv__plugin-group-hdr {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--t3);
-  padding: 7px 12px 3px;
-  text-transform: none;
-}
-.cv__plugin-default {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: var(--t2);
-  margin-right: auto;
-  cursor: pointer;
-}
-.cv__plugin-guide {
-  font-size: 10px;
-  color: var(--y);
-  margin-right: 8px;
-  align-self: center;
-}
+
+
 .chat-msg-plugins {
   margin-top: 5px;
   display: flex;
@@ -2889,5 +2860,26 @@ onMounted(function () {
   border-radius: 6px;
   padding: 1px 6px;
   white-space: nowrap;
+}
+/* Issue #6427：消息时间 + 跨天日期分隔线 */
+.chat-day-sep {
+  margin: 4px 0 10px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--c-text-3);
+}
+.chat-msg-time {
+  display: block;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--c-text-3);
+  text-align: right;
+}
+.msg.r .chat-msg-time {
+  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
+}
+.msg.r.chat-msg-recalled .chat-msg-time {
+  color: var(--c-text-3);
 }
 </style>

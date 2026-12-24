@@ -13,7 +13,7 @@ from pathlib import Path
 from src.kernel.config import log
 from src.kernel.db_health import is_sqlite_conn, wrap_with_health_tracking
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
 # 只在调用点解析（_accounts.x / _engines.x / _tokens.x），不在模块级取符号。
 from src.kernel.ports import _base as _ports_base
@@ -708,6 +708,7 @@ def _conv_row_to_dict(r) -> dict:
         "created_at": normalize_event_time(r[9]),
         "updated_at": normalize_event_time(r[10]),
         "conv_type": r[11] or "general", "issue_number": r[12] or 0,
+        "deleted_at": normalize_event_time(r[13]), "deleted_by": r[14] or "",
     }
 
 
@@ -792,11 +793,7 @@ def get_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) ->
 
 def get_conversation(conv_id: str) -> dict | None:
     row = _im.read_one_any("conversation_by_id", (conv_id,))
-    if not row:
-        return None
-    return {"id": row[0], "user_id": row[1], "agent_session_id": row[2] or "", "runtime_session_id": row[3] or "", "user_gitcode_token": row[4] or "", "repo_key": row[5] or "",
-            "im_channel_id": row[6], "title": row[7], "status": row[8], "created_at": normalize_event_time(row[9]), "updated_at": normalize_event_time(row[10]),
-            "conv_type": row[11] or "general", "issue_number": row[12] or 0}
+    return _conv_row_to_dict(row) if row else None
 
 
 def get_conversation_by_im(im_channel_id: str, user_id: str = "") -> dict | None:
@@ -807,9 +804,7 @@ def get_conversation_by_im(im_channel_id: str, user_id: str = "") -> dict | None
         row = _im.read_one_any("conversation_by_im", (im_channel_id,))
     if not row:
         return None
-    return {"id": row[0], "user_id": row[1], "agent_session_id": row[2] or "", "runtime_session_id": row[3] or "", "user_gitcode_token": row[4] or "", "repo_key": row[5] or "", "im_channel_id": row[6],
-            "title": row[7], "status": row[8], "created_at": normalize_event_time(row[9]), "updated_at": normalize_event_time(row[10]),
-            "conv_type": row[11] or "general", "issue_number": row[12] or 0}
+    return _conv_row_to_dict(row)
 
 
 def update_conversation(conv_id: str, **kwargs):
@@ -957,24 +952,25 @@ def get_messages(conversation_id: str, limit: int = 50, before_id: int = 0) -> l
     return [_row_to_msg(r) for r in rows]
 
 
-def delete_messages_by_conv(conversation_id: str):
-    _im.exec_any("messages_delete_by_conversation", (conversation_id,))
+def soft_delete_conversation(conv_id: str, deleted_by: int | str) -> bool:
+    """软删除会话（Issue #7374）：记 deleted_at/deleted_by，保留消息与工作目录可恢复。
+
+    任务会话把 conv_type 置为 'deleted' 以释放 `idx_chat_conv_repo_issue` 的业务键槽位
+    （该索引只约束 conv_type='task'）。仅对未删除行生效，返回是否真正删除
+    （0 行 = 不存在或已删，供路由判 404）。
+    """
+    return _im.exec_any("conversation_soft_delete", (str(deleted_by), conv_id)) > 0
 
 
-def delete_conversation(conv_id: str):
-    """删除会话 DB 记录 + 清理文件系统工作目录（防孤儿目录堆积）。"""
-    # 先查 user_id（目录路径需要），删 DB 后就查不到了
-    conv = get_conversation(conv_id)
-    _im.exec_any("conversation_delete", (conv_id,))
-    # 清理 chat 工作目录：{CHAT_CWD_BASE}/chat/{user_id}/{conv_id}/
-    if conv and conv.get("user_id"):
-        try:
-            from src.kernel.config import CHAT_CWD_BASE
-            wsd = os.path.join(CHAT_CWD_BASE, "chat", str(conv["user_id"]), conv_id)
-            if os.path.isdir(wsd):
-                shutil.rmtree(wsd, ignore_errors=True)
-        except Exception as e:
-            log.warning(f"delete_conversation cleanup wsd failed: {e}")
+def has_deleted_task_conversation(user_id: int, repo_key: str = "", issue_number=0) -> bool:
+    """该 Issue 是否已有被软删的会话（Issue #7374：任务中心跳转不再静默重建）。"""
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) if repo_key else ""
+    if not rk:
+        return False
+    return _im.read_one_any(
+        "conversation_deleted_by_repo_issue",
+        (user_id, rk, native_issue_number(issue_number or 0))) is not None
 
 
 # ====== chat_config CRUD（合并进 chat_agent_session）======

@@ -1346,7 +1346,7 @@ def _notify_subscribers(task_id: int, exec_id: int, status: str,
         card = build_exec_card(_task_name, _repo_key, exec_id, status,
                                result_summary, findings_result, _web_url)
         # 触达链：本人 bot + open_id（复用 issues_center 既有函数，不回落他人 bot）
-        from src.api.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
+        from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
         from src.domains.runtime.im.engine_wiring import feishu_api
         _loop = None
         try:
@@ -2868,7 +2868,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
 
 def _sweep_pending_self_report_timeouts() -> int:
     from src.domains.runtime.engine.service import update_task_status
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     from src.domains.runtime.agents.failure_info import claim_no_session_fail_seconds
     _CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     _cutoff_ts = datetime.now(timezone.utc).timestamp() - PENDING_SELF_REPORT_TIMEOUT_SECONDS

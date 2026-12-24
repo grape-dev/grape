@@ -1,65 +1,82 @@
 <template>
-  <div class="scn-card" @click="$emit('open')">
-    <div :class="['scn-card-bar', catBg]"></div>
+  <article class="scn-card wb-scene-card" @click="$emit('open')">
     <div class="scn-card-body">
-      <div class="scn-card-head">
-        <div :class="['scn-ic', catBg]">
-          <img
-            v-if="iconIsUrl"
-            :src="s.icon"
-            alt=""
-            :data-fallback="s.category_icon || '⚙'"
-            @error="onIconErr"
-          />
-          <template v-else>{{ iconText }}</template>
-        </div>
-        <div class="scn-card-title">{{ s.display_name || s.name }}</div>
-        <span v-if="s.is_featured" class="scn-star">🌟</span>
-        <span v-if="isAllOffline" class="scn-offline" :title="healthTitle"
-          >⛔ {{ tf('all_offline') }}</span
-        >
-        <span v-else-if="isDegraded" class="scn-offline scn-offline--warn" :title="healthTitle"
-          >⚠ {{ tf('health_degraded') }}</span
-        >
-      </div>
-      <div class="scn-card-desc" :title="descFull || defaultDesc">
+      <div v-if="catPath" :class="['scn-cat', catBg]">{{ catPath }}</div>
+      <h3 class="scn-card-title">{{ s.display_name || s.name }}</h3>
+      <p class="scn-card-desc" :title="descFull || defaultDesc">
         {{ descText }}
-      </div>
-      <div v-if="catPath" class="scn-cat">{{ catPath }}</div>
-      <div v-if="tags.length" class="scn-chips">
-        <span v-for="(t, i) in tags" :key="'t' + i" class="scn-chip">{{ t.name }}</span>
+      </p>
+      <div class="flow-ring">
+        <div class="ring-gauge">
+          <svg viewBox="0 0 132 132" aria-hidden="true">
+            <defs>
+              <linearGradient
+                v-for="seg in ringArcs"
+                :id="'ring-' + ringUid + '-' + seg.key"
+                :key="'g-' + seg.key"
+                gradientUnits="userSpaceOnUse"
+                :x1="seg.x1"
+                :y1="seg.y1"
+                :x2="seg.x2"
+                :y2="seg.y2"
+              >
+                <stop offset="0" :stop-color="seg.on ? 'var(--scope-user-1)' : 'var(--b)'" />
+                <stop offset="1" :stop-color="seg.on ? 'var(--pu)' : 'var(--b-strong)'" />
+              </linearGradient>
+            </defs>
+            <path
+              v-for="seg in ringArcs"
+              :key="'p-' + seg.key"
+              :d="seg.d"
+              :fill="'url(#ring-' + ringUid + '-' + seg.key + ')'"
+            />
+          </svg>
+          <div class="ring-center">
+            <b>{{ tf(ringCenterKey) }}</b>
+            <span>{{ tf('ring_sub') }}</span>
+          </div>
+        </div>
+        <div
+          v-for="stage in ringStages"
+          :key="stage.key"
+          :class="['ring-stage', stage.pos, { off: !stage.skills.length }]"
+        >
+          <div class="rs-name">{{ tf('ring_stage_' + stage.key) }}</div>
+          <div class="rs-skills">
+            <span v-for="(name, i) in stage.skills" :key="i" class="ln" :title="name">{{ name }}</span>
+          </div>
+        </div>
       </div>
       <div class="scn-card-foot">
         <span class="scn-meta">
-          {{ s.repo_count || 0 }} {{ tf('repos_in_use') }}
-        </span>
-        <span class="scn-like" @click.stop="$emit('like')">
-          {{ s.liked_by_me ? '❤️' : '🤍' }} <span>{{ s.like_count || 0 }}</span>
+          <b>{{ s.repo_count || 0 }}</b>{{ tf('repos_in_use') }}
         </span>
         <div class="scn-card-btns">
-          <button class="bt bt-o bt-s" @click.stop="$emit('apply')">{{ tf('apply_scene') }}</button>
-          <button
-            v-if="s.recommended_template"
-            class="bt bt-o bt-s"
-            @click.stop="$emit('experience')"
-          >
-            {{ tf('experience') }}
-          </button>
+          <button type="button" class="wb-scene-apply" @click.stop="$emit('apply')">{{ tf('apply_scene') }} →</button>
         </div>
       </div>
     </div>
-  </div>
+  </article>
 </template>
+
+<script>
+// 同页可能同时渲染多张卡片（精选与全部里是同一个场景），渐变色 id 必须逐实例唯一
+let ringSeq = 0
+</script>
 
 <script setup>
 import { computed } from 'vue'
 import { plainTextSummary } from '../lib/plainTextSummary.js'
+import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 
 const props = defineProps({ s: { type: Object, required: true } })
-defineEmits(['open', 'apply', 'experience', 'like'])
+defineEmits(['open', 'apply', 'experience'])
+
+const ringUid = ++ringSeq
+const STAGE_POS = ['t', 'r', 'l']
 
 const G = globalThis
-const CAT_BG = {
+const CAT_BY_ID = {
   1: 'bg-default',
   2: 'bg-harmony',
   3: 'bg-iac',
@@ -67,39 +84,100 @@ const CAT_BG = {
   5: 'bg-agent',
   6: 'bg-blog',
 }
+const CAT_BY_SLUG = {
+  'it-rd-infra': 'bg-iac',
+  'it-rd-ai-app': 'bg-agent',
+  'it-rd-mobile-dev': 'bg-harmony',
+  'it-rd-security-compliance': 'bg-rose',
+  'it-rd-cost-governance': 'bg-blog',
+  'it-rd-grape-platform': 'bg-skill',
+  'ops-content-goods': 'bg-blog',
+}
 const DEFAULTS = {
-  repos_in_use: '仓库在用',
+  repos_in_use: '个仓库在用',
   apply_scene: '应用',
   experience: '体验',
   no_description: '暂无描述',
-  all_offline: '全部离线',
-  health_degraded: '健康数据降级',
+  ring_center: '研发',
+  ring_center_ops: '运营',
+  ring_center_other: '其他',
+  ring_sub: 'LOOP',
+  ring_stage_understand: '需求理解',
+  ring_stage_implement: '需求实施',
+  ring_stage_validate: '需求验证',
 }
-const catBg = computed(() => CAT_BG[props.s.category_id] || 'bg-default')
-const health = computed(() => props.s.health || null)
-const isAllOffline = computed(() => !!(health.value && health.value.all_offline))
-const isDegraded = computed(() => !!(health.value && health.value.degraded))
-const healthTitle = computed(() => {
-  const h = health.value || {}
-  if (h.all_offline) {
-    const nodes = (h.offline_nodes || []).join(', ')
-    return nodes ? DEFAULTS.all_offline + ': ' + nodes : DEFAULTS.all_offline
-  }
-  return DEFAULTS.health_degraded
+const catSlug = computed(() => {
+  const c = props.s.category
+  if (!c || typeof c !== 'object') return ''
+  const l2 = c.l2 || {}
+  const l1 = c.l1 || {}
+  return String(l2.slug || l1.slug || '').trim().toLowerCase()
 })
-const tags = computed(() => (props.s.tags || []).slice(0, 3))
+const catBg = computed(
+  () => CAT_BY_SLUG[catSlug.value] || CAT_BY_ID[props.s.category_id] || 'bg-default'
+)
+// 技能按研发流程顺序排列，切到三个环节：理解收前两个、实施取中间一个、验证收其余
+const skillNames = computed(() => {
+  const raw = props.s.skills
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' && raw ? raw.split(',') : []
+  return list
+    .map((x) => (x && typeof x === 'object' ? x.name || x.skill || '' : x))
+    .map((x) => String(x == null ? '' : x).trim())
+    .filter(Boolean)
+})
+const stageGroups = computed(() => {
+  const list = skillNames.value
+  const n = list.length
+  if (!n) return [[], [], []]
+  if (n <= 2) return [list.slice(0, 1), list.slice(1, 2), []]
+  if (n === 3) return [list.slice(0, 1), list.slice(1, 2), list.slice(2)]
+  return [list.slice(0, 2), list.slice(2, 3), list.slice(3)]
+})
+const STAGE_KEYS = ['understand', 'implement', 'validate']
+const ringStages = computed(() =>
+  STAGE_KEYS.map((key, i) => ({ key, pos: STAGE_POS[i], skills: stageGroups.value[i] }))
+)
+// 弧段与三段流程同位：有技能的阶段按浅→深渐变点亮，否则画灰弧
+const ringArcs = computed(() =>
+  RING_ARCS.map((arc, i) => {
+    const { start, ...grad } = arc
+    return {
+      key: STAGE_KEYS[i],
+      on: stageGroups.value[i].length > 0,
+      d: taperedArcPath(start),
+      ...grad,
+    }
+  })
+)
+// 市场接口给的是分类路径字符串（如「IT研发 / 基础设施」），卡片只展示最末级分类。
 const catPath = computed(() => {
-  const c = props.s.category || {}
-  const l1 = c.l1 && c.l1.name
-  const l2 = c.l2 && c.l2.name
-  if (l1 && l2) return l1 + ' / ' + l2
-  return l1 || l2 || props.s.category_name || ''
+  const c = props.s.category
+  if (typeof c === 'string') {
+    const segs = c.split('/').map((x) => x.trim()).filter(Boolean)
+    return segs[segs.length - 1] || props.s.category_name || ''
+  }
+  const obj = c || {}
+  const l1 = obj.l1 && obj.l1.name
+  const l2 = obj.l2 && obj.l2.name
+  return l2 || l1 || props.s.category_name || ''
 })
-const iconIsUrl = computed(() => {
-  const v = props.s.icon || ''
-  return v.startsWith('http') || v.startsWith('/static/') || v.startsWith('/uploads/')
+// 环心类别词随一级领域变化：运营域显示「运营」、其他域显示「其他」，其余（IT研发 / 未分类）按研发口径。
+const ringCenterKey = computed(() => {
+  const c = props.s.category
+  let slug = ''
+  let name = ''
+  if (typeof c === 'string') {
+    name = c.split('/')[0].trim()
+    slug = name.toLowerCase()
+  } else if (c) {
+    const l1 = c.l1 || {}
+    slug = String(l1.slug || '').trim().toLowerCase()
+    name = String(l1.name || '').trim()
+  }
+  if (slug === 'operations' || name === '运营域' || name === 'Operations') return 'ring_center_ops'
+  if (slug === 'other' || name === '其他' || name === 'Other') return 'ring_center_other'
+  return 'ring_center'
 })
-const iconText = computed(() => props.s.icon || '⚙')
 const rawDesc = computed(() => props.s.market_description || props.s.description || '')
 const descFull = computed(() => plainTextSummary(rawDesc.value, 0))
 const defaultDesc = computed(() => tf('no_description'))
@@ -111,58 +189,13 @@ function tf(key) {
   const v = G.I18N.t(full)
   return v && v !== full ? v : DEFAULTS[key] || key
 }
-function onIconErr(e) {
-  e.target.style.display = 'none'
-  e.target.parentElement.innerText = e.target.dataset.fallback || '⚙'
-}
 </script>
 
 <style scoped>
-.scn-offline {
-  margin-left: 4px;
-  padding: 1px 6px;
-  border-radius: 8px;
-  font-size: 10px;
-  line-height: 1.5;
-  white-space: nowrap;
-  color: var(--c-danger);
-  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--c-danger) 35%, transparent);
-}
-.scn-offline--warn {
-  color: var(--c-warning);
-  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
-  border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
-}
-.scn-like {
-  cursor: pointer;
-  font-size: 11px;
-  color: var(--t2);
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-.scn-like span {
-  font-size: 11px;
-}
 .scn-cat {
   font-size: 10px;
   color: var(--t3);
   margin-top: 2px;
-}
-.scn-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
-}
-.scn-chip {
-  font-size: 10px;
-  line-height: 1;
-  padding: 2px 6px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--a) 12%, transparent);
-  color: var(--a);
 }
 /* scn-card / scn-card-bar / scn-card-body / scn-card-head / scn-card-title /
    scn-card-desc / scn-chain / scn-tag / scn-card-foot / scn-meta / scn-card-btns /

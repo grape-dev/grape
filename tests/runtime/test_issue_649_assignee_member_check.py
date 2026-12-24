@@ -75,9 +75,9 @@ class TestCreateIssueAssignee649:
     def test_no_assignee_creates_with_empty_assignee(self):
         """不传 assignee → 创建成功且上游请求 assignee 为空（不默认填创建者）。"""
         with patch("src.api.deps.get_user_token_for_repo", return_value="test_tok"), \
-             patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 649}) as _mock_post, \
-             patch("src.api.issues_center.ensure_issue_task", return_value=649):
+             patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 649}) as _mock_post, \
+             patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=649):
             resp = _create("t_649_no_assignee")
         assert resp.status_code == 200, resp.text
         assert resp.json()["issue_number"] == 649
@@ -89,11 +89,11 @@ class TestCreateIssueAssignee649:
     def test_no_assignee_skips_member_precheck(self):
         """assignee 为空时不触发成员预校验（无谓上游调用）。"""
         with patch("src.api.deps.get_user_token_for_repo", return_value="test_tok"), \
-             patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._gitcode_assignee_member_check",
+             patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._gitcode_assignee_member_check",
                    return_value="member") as _mock_chk, \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 649}), \
-             patch("src.api.issues_center.ensure_issue_task", return_value=649):
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 649}), \
+             patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=649):
             resp = _create("t_649_skip_check")
         assert resp.status_code == 200, resp.text
         _mock_chk.assert_not_called()
@@ -101,10 +101,10 @@ class TestCreateIssueAssignee649:
     def test_explicit_assignee_not_member_blocked_before_upstream(self):
         """显式 assignee 预校验非成员 → 403「非成员」语义错误，含 trace_id，不调用上游。"""
         with patch("src.api.deps.get_user_token_for_repo", return_value="test_tok"), \
-             patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._gitcode_assignee_member_check",
+             patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._gitcode_assignee_member_check",
                    return_value="not_member"), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 1}) as _mock_post:
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 1}) as _mock_post:
             resp = _create("t_649_not_member", assignee="stranger")
         assert resp.status_code == 403, resp.text
         detail = resp.json()["detail"]
@@ -120,11 +120,11 @@ class TestCreateIssueAssignee649:
     def test_explicit_assignee_member_passes_precheck(self):
         """成员 assignee（预校验 member）→ 预校验放行，上游正常带 assignee 创建。"""
         with patch("src.api.deps.get_user_token_for_repo", return_value="test_tok"), \
-             patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._gitcode_assignee_member_check",
+             patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._gitcode_assignee_member_check",
                    return_value="member"), \
-             patch("src.api.issues_center._create_issue_unified", return_value={"number": 650}) as _mock_post, \
-             patch("src.api.issues_center.ensure_issue_task", return_value=650):
+             patch("src.domains.runtime.issues_center._create_issue_unified", return_value={"number": 650}) as _mock_post, \
+             patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=650):
             resp = _create("t_649_member", assignee="maintainer")
         assert resp.status_code == 200, resp.text
         assert resp.json()["assignee"] == "maintainer", resp.text
@@ -133,10 +133,10 @@ class TestCreateIssueAssignee649:
     def test_precheck_unknown_upstream_403_nonmember_semantics(self):
         """预校验无法判定（unknown）→ 放行；上游 403 权限类 → 非成员语义 + trace_id + 上游原文。"""
         with patch("src.api.deps.get_user_token_for_repo", return_value="test_tok"), \
-             patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
-             patch("src.api.issues_center._gitcode_assignee_member_check",
+             patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
+             patch("src.domains.runtime.issues_center._gitcode_assignee_member_check",
                    return_value="unknown"), \
-             patch("src.api.issues_center._create_issue_unified",
+             patch("src.domains.runtime.issues_center._create_issue_unified",
                    side_effect=_post("user stranger has no permission to assign")):
             resp = _create("t_649_up_403", assignee="stranger")
         assert resp.status_code == 403, resp.text

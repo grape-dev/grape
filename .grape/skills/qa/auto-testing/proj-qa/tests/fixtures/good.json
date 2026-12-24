@@ -1,0 +1,11 @@
+{
+  "schema": "qa-verdict/v1",
+  "scene": "create-project",
+  "requirement_ref": "fixture#req-multi",
+  "result": "PASS",
+  "deliverables": [
+    {"id": "A", "pass": true, "evidence": "PR #100 含 scripts/check_verdict.py"},
+    {"id": "B", "pass": true, "evidence": "verdict 分项含 A/B 证据与 deliverable_id"}
+  ],
+  "notes": ["两交付项均分项判定，总 result 取最差项"]
+}

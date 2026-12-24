@@ -43,9 +43,9 @@ def test_db(monkeypatch):
     """)
     _conn.commit()
     monkeypatch.setattr("src.kernel.session_manager.db", _conn)
-    monkeypatch.setattr("src.api.event_store.db", _conn)
+    monkeypatch.setattr("src.domains.runtime.event_store.db", _conn)
     from src.kernel.session_manager import db_lock
-    monkeypatch.setattr("src.api.event_store.db_lock", db_lock)
+    monkeypatch.setattr("src.domains.runtime.event_store.db_lock", db_lock)
     yield _conn
     _conn.close()
     os.unlink(_tmp.name)
@@ -74,7 +74,7 @@ class TestUpdateEventCompleteResultFallback:
 
     def test_failed_events_are_not_silent(self, test_db):
         """AT-EVS-11：failed + 空 result + exit_code=1 → result 兜底非空且含诊断信息。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15031, status="running")
         update_event_complete(15031, "failed", exit_code=1, result="")
         status, result, exit_code, completed_at = _event(test_db, 15031)
@@ -86,7 +86,7 @@ class TestUpdateEventCompleteResultFallback:
 
     def test_failed_none_result_also_backfilled(self, test_db):
         """调用方未传 result（默认空串语义）→ 同样兜底。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15032, status="running")
         update_event_complete(15032, "failed", exit_code=-1)
         status, result, exit_code, _ = _event(test_db, 15032)
@@ -95,7 +95,7 @@ class TestUpdateEventCompleteResultFallback:
 
     def test_completed_empty_result_gets_default_summary(self, test_db):
         """completed + 空 result → 兜底非空摘要（终态事件都须可读）。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15033, status="running")
         update_event_complete(15033, "completed", exit_code=0, result="")
         status, result, _, _ = _event(test_db, 15033)
@@ -105,7 +105,7 @@ class TestUpdateEventCompleteResultFallback:
 
     def test_explicit_result_not_overwritten(self, test_db):
         """调用方显式传非空 result → 保持原语义，不覆盖。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15034, status="running")
         update_event_complete(15034, "failed", exit_code=1, result="引擎 OOM 崩溃")
         _, result, _, _ = _event(test_db, 15034)
@@ -117,7 +117,7 @@ class TestUpdateEventStatusLateReasonMerge:
 
     def test_late_reason_merged_into_failed_result(self, test_db):
         """已 completed 事件收到后到 failed 带原因写入 → 状态保持 completed，原因合并进 result。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15041, status="completed", result="任务完成")
         update_event_status(15041, "failed", result="worker 上报: 进程被 SIGKILL")
         status, result, _, _ = _event(test_db, 15041)
@@ -127,7 +127,7 @@ class TestUpdateEventStatusLateReasonMerge:
 
     def test_late_reason_merged_when_result_empty(self, test_db):
         """终态事件 result 为空 + 后到带原因写入 → result 直接补上原因。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15042, status="failed", result="")
         update_event_status(15042, "completed", result="迟到结构化产出: 已完成")
         status, result, _, _ = _event(test_db, 15042)
@@ -136,7 +136,7 @@ class TestUpdateEventStatusLateReasonMerge:
 
     def test_pure_flip_still_skipped(self, test_db):
         """回归：裸终态翻转（无原因）仍被保护 skip，result 不动。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15043, status="completed", result="原有结果")
         update_event_status(15043, "failed")
         status, result, _, _ = _event(test_db, 15043)
@@ -145,7 +145,7 @@ class TestUpdateEventStatusLateReasonMerge:
 
     def test_same_terminal_status_failed_fallback_unchanged(self, test_db):
         """回归：failed→failed 裸调用走 #476 空诊断回填（原有语义）。"""
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15044, status="failed", result="")
         update_event_status(15044, "failed")
         _, result, exit_code, _ = _event(test_db, 15044)
@@ -157,7 +157,7 @@ class TestBareFailedGuard:
     """裸 update_event_status(seq, failed) 调用点守卫（webhook 降级路径）。"""
 
     def test_bare_failed_on_running_event_backfills_result(self, test_db):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15051, status="running")
         update_event_status(15051, "failed")
         status, result, exit_code, _ = _event(test_db, 15051)
@@ -217,7 +217,7 @@ def svc_db(monkeypatch):
     monkeypatch.setattr(svc, "db", test_db)
     monkeypatch.setattr(svc, "db_lock", threading.Lock())
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db)
     monkeypatch.setattr(_sm, "db_lock", threading.Lock())
     monkeypatch.setattr(_es, "db", test_db)

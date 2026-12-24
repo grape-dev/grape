@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from src.api import merge_gate
-from src.api.git_repo_api import _pull_files_fetch_all
+from src.domains.runtime.vcs.git_repo_support import _pull_files_fetch_all
 from src.domains.runtime.vcs import files_enrich
 
 
@@ -35,7 +35,7 @@ def _install_upstream(monkeypatch, pages, *, provider="gitcode"):
         assert 1 <= page <= len(pages), f"请求了未准备的 page={page}"
         return pages[page - 1]
 
-    monkeypatch.setattr("src.api.git_repo_api._vcs_req", _req)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _req)
     return calls
 
 
@@ -114,9 +114,9 @@ def test_repo_has_single_pull_files_pagination_loop():
     hits = []
     for path in root.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        if '"/pulls/{' in text and "for page in range" in text:
+        if "for page in range(1, _PULL_FILES_MAX_PAGES" in text:
             hits.append(str(path.relative_to(root)))
-    assert hits == ["api/git_repo_api.py"], hits
+    assert hits == ["domains/runtime/vcs/git_repo_support.py"], hits
 
 def test_gitlab_top_level_diff_normalized_for_conflict_scan(monkeypatch):
     """GitLab `/changes` 的 diff 在**顶层 `.diff`**：取数出口必须归一到 `.patch.diff`。

@@ -41,13 +41,13 @@ def _identity_stub(github_token="tok-gh-user"):
 
 
 def _body(title: str):
-    from src.api.issues_center import TaskCreateBody
+    from src.domains.runtime.issues_center import TaskCreateBody
     return TaskCreateBody(repo_key=GH_REPO_KEY, title=title, description="d107",
                           assignee="", scene_id="", is_subtask_mode=0)
 
 
 def _run(body, seen):
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _fake_find(api_token, owner, repo, title, provider="", **kw):
         seen["find_token"] = api_token
@@ -60,11 +60,11 @@ def _run(body, seen):
                side_effect=_identity_stub()), \
          patch("src.domains.mgmt.user.db.get_github_token",
                return_value="tok-gh-host-or-bot"), \
-         patch("src.api.issues_center._find_open_issue_by_title",
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title",
                side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=91):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=91):
         return asyncio.run(create_task_via_issue(body, dict(USER)))
 
 
@@ -77,7 +77,7 @@ def test_github_issue_uses_requester_own_token():
     （测试库无 rc/global 行，base 顺手落到 user 层），钉不住顺序。
     """
     from types import SimpleNamespace
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     _cleanup(GH_REPO_KEY)
     seen = {}
@@ -96,9 +96,9 @@ def test_github_issue_uses_requester_own_token():
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=SimpleNamespace(ok=True, token="tok-gh-host-or-bot",
                                             source="repo_bot")) as _resolver, \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=91):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=91):
         result = asyncio.run(create_task_via_issue(_body("D107 用户优先"), dict(USER)))
     assert result.get("ok") is True, result
     assert seen.get("find_token") == "tok-gh-user", (
@@ -112,7 +112,7 @@ def test_github_issue_falls_back_to_host_token_when_user_has_none():
     _cleanup(GH_REPO_KEY)
     seen = {}
     body = _body("D107 回落宿主")
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _fake_find(api_token, owner, repo, title, provider="", **kw):
         seen["find_token"] = api_token
@@ -123,11 +123,11 @@ def test_github_issue_falls_back_to_host_token_when_user_has_none():
                side_effect=_identity_stub(github_token="")), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=SimpleNamespace(ok=True, token="tok-gh-host-or-bot", source="user")), \
-         patch("src.api.issues_center._find_open_issue_by_title",
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title",
                side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                lambda self, t, body="", assignee="", **kw: {"number": 92}), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=92):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=92):
         result = asyncio.run(create_task_via_issue(body, dict(USER)))
     assert result.get("ok") is True, result
     assert seen.get("find_token") == "tok-gh-host-or-bot", seen
@@ -139,7 +139,7 @@ def test_github_issue_falls_back_to_host_token_when_user_has_none():
 def test_github_issue_no_credential_still_400():
     """用户无凭据且宿主/bot 也缺席 → 400 明确提示，不静默沿用旧 token。"""
     from fastapi import HTTPException
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     _cleanup(GH_REPO_KEY)
     with patch("src.api.deps._get_oauth_token_from_identity",
@@ -161,7 +161,7 @@ def test_github_issue_no_credential_still_400():
 ])
 def test_non_github_issue_uses_requester_token(provider, repo_key):
     """非 github 平台：bot/仓库 token 在场也不改变——提单永远用调用者的凭据。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     user_token = f"tok-{provider}-user"
     _cleanup(repo_key)
 
@@ -184,11 +184,11 @@ def test_non_github_issue_uses_requester_token(provider, repo_key):
                return_value="tok-shared-bot"), \
          patch("src.domains.mgmt.public.get_repo_token_for",
                return_value="tok-shared-bot"), \
-         patch("src.api.issues_center._find_open_issue_by_title",
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title",
                side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                lambda self, t, body="", assignee="", **kw: {"number": 93}), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=93):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=93):
         result = asyncio.run(create_task_via_issue(body, dict(USER)))
     assert result.get("ok") is True, result
     assert seen.get("find_token") == user_token, (
@@ -197,7 +197,7 @@ def test_non_github_issue_uses_requester_token(provider, repo_key):
 
 def _run_with_dedup(seen, create_effects):
     """带查重真实的探针：_find 记录每次使用的 token，create_issue 按序列抛/成功。"""
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _find(api_token, owner, repo, title, provider="", **kw):
         seen.setdefault("find_tokens", []).append(api_token)
@@ -218,9 +218,9 @@ def _run_with_dedup(seen, create_effects):
          patch("src.domains.mgmt.user.db.get_github_token",
                return_value="tok-gh-host-or-bot"), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed") as _rc, \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=92):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=92):
         _rc.return_value = type("R", (), {"ok": True, "token": "BOT_TOK", "source": "rc"})()
         return asyncio.run(create_task_via_issue(_body("D107 查重回落"), dict(USER)))
 
@@ -250,7 +250,7 @@ def test_github_issue_403_fallback_retry_401_reports_401():
 
 def test_create_path_uses_human_token_single_entry():
     """建单链的调用者凭据取自 human_token.user_token（全仓单一入口，防两处漂移）。"""
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
     seen = {}
 
     def _find(api_token, owner, repo, title, provider="", **kw):
@@ -262,9 +262,9 @@ def test_create_path_uses_human_token_single_entry():
 
     with patch("src.domains.runtime.vcs.human_token.user_token",
                return_value="UT_SINGLE_ENTRY") as _entry, \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=93):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=93):
         _cleanup(GH_REPO_KEY)
         result = asyncio.run(create_task_via_issue(_body("D107 单一入口"), dict(USER)))
     assert result.get("ok") is True, result
@@ -280,7 +280,7 @@ def test_create_403_production_dict_form_retries_with_resolver_token():
     括号形态 → _http_code=0 → 直接 502，回落/刷新链不可达。本用例注入生产形态，
     断言用解析器 bot 凭据重试成功且身份回落被显式标注。
     """
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
     _cleanup(GH_REPO_KEY)
     seen = {"create": []}
 
@@ -295,9 +295,9 @@ def test_create_403_production_dict_form_retries_with_resolver_token():
 
     with patch("src.api.deps._get_oauth_token_from_identity", side_effect=_identity_stub()), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed") as _rc, \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=95):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=95):
         _rc.return_value = type("R", (), {"ok": True, "token": "BOT_TOK", "source": "rc"})()
         result = asyncio.run(create_task_via_issue(_body("D107 生产形态403"), dict(USER)))
     assert result.get("ok") is True, result
@@ -308,7 +308,7 @@ def test_create_403_production_dict_form_retries_with_resolver_token():
 def _run_create(seen, resolver_source="user", effects=None, refreshed="REFRESHED_TOK"):
     """公共探针：真实 create 链，可指定解析器来源与 create 序列（支持 dict 错误形态）。"""
     from types import SimpleNamespace
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _find(api_token, owner, repo, title, provider="", **kw):
         seen.setdefault("find", []).append(api_token)
@@ -326,10 +326,10 @@ def _run_create(seen, resolver_source="user", effects=None, refreshed="REFRESHED
     with patch("src.api.deps._get_oauth_token_from_identity", side_effect=_identity_stub()), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=SimpleNamespace(ok=True, token="BOT_TOK", source=resolver_source)), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _create), \
          patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=refreshed), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=91):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=91):
         return asyncio.run(create_task_via_issue(_body("D107 来源标注"), dict(USER)))
 
 
@@ -357,7 +357,7 @@ def test_github_create_401_refreshes_via_registry():
 def test_github_dedup_401_reauth_carries_provider_and_platform_text():
     """评审 B-1：GitHub 查重 401 的重授权出口必须带 provider=github、文案不得说 GitCode。"""
     from fastapi import HTTPException
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _find(api_token, owner, repo, title, provider="", **kw):
         if api_token == "tok-gh-user":
@@ -365,7 +365,7 @@ def test_github_dedup_401_reauth_carries_provider_and_platform_text():
         return None
 
     with patch("src.api.deps._get_oauth_token_from_identity", side_effect=_identity_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_find), \
          patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=""):
         with pytest.raises(HTTPException) as ei:
             asyncio.run(create_task_via_issue(_body("D107 查重401"), dict(USER)))
@@ -380,7 +380,7 @@ def test_github_dedup_401_reauth_carries_provider_and_platform_text():
 def test_create_403_fallback_unknown_failure_is_502():
     """评审 I-1：回落重试无状态码（连接类异常）必须 502，不能被吞成 403。"""
     from fastapi import HTTPException
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
 
     def _create(*a, **kw):
         if a[0] == "tok-gh-user":
@@ -389,10 +389,10 @@ def test_create_403_fallback_unknown_failure_is_502():
 
     _res = type("R", (), {"ok": True, "token": "BOT_TOK", "source": "rc"})()
     with patch("src.api.deps._get_oauth_token_from_identity", side_effect=_identity_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=_res), \
-         patch("src.api.issues_center._create_issue_unified", side_effect=_create):
+         patch("src.domains.runtime.issues_center._create_issue_unified", side_effect=_create):
         with pytest.raises(HTTPException) as ei:
             asyncio.run(create_task_via_issue(_body("D107 回落无状态码"), dict(USER)))
     assert ei.value.status_code == 502, ei.value.detail
@@ -401,7 +401,7 @@ def test_create_403_fallback_unknown_failure_is_502():
 def test_create_403_message_is_sanitized():
     """评审 I-2：403 兜底文案必须脱敏（不得回吐内部端点/凭据）。"""
     from fastapi import HTTPException
-    from src.api.issues_center import create_task_via_issue
+    from src.domains.runtime.issues_center import create_task_via_issue
     leak = str({"error": "HTTP 403",
                 "detail": "request to https://api.github.com/repos/o/r/issues?access_token=SECRET"})
 
@@ -410,10 +410,10 @@ def test_create_403_message_is_sanitized():
 
     _res = type("R", (), {"ok": True, "token": "BOT_TOK", "source": "rc"})()
     with patch("src.api.deps._get_oauth_token_from_identity", side_effect=_identity_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
                return_value=_res), \
-         patch("src.api.issues_center._create_issue_unified", side_effect=_create):
+         patch("src.domains.runtime.issues_center._create_issue_unified", side_effect=_create):
         with pytest.raises(HTTPException) as ei:
             asyncio.run(create_task_via_issue(_body("D107 403 脱敏"), dict(USER)))
     msg = ei.value.detail.get("message", "")

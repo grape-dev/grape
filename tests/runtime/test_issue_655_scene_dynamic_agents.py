@@ -39,7 +39,7 @@ def _swallow(coro, *a, **k):
 
 
 def _session_headers(repo_key=_REPO_KEY, agent_type="scene-extract"):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i655-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -84,7 +84,7 @@ def teardown_module():
 
 
 def _seed_scene():
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
     invalidate_scene_cache()
     scene_id = f"i655-{uuid.uuid4().hex[:8]}"
     with db_lock:
@@ -181,7 +181,7 @@ class TestFallbackWhitelist:
     def test_scene_resolve_failure_falls_back(self):
         scene_id = _seed_scene()
         cid = _seed_issue(issue_number=67, scene_id=scene_id)
-        with patch("src.api.pipeline_config.get_pipeline_config", side_effect=RuntimeError("db down")):
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", side_effect=RuntimeError("db down")):
             r = client.post(f"/api/issues/{cid}/pending-review",
                             headers=_session_headers(), json={"review_points": "x"})
         assert r.status_code == 403

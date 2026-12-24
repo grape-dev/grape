@@ -19,10 +19,25 @@ class GiteeProvider(GenericVcsProvider):
     """Gitee：卡驱动基座 + NamespaceCapability（组织空间）。"""
 
     supports_fetch_archive = False
-    supports_permission_probe = False
+    supports_permission_probe = True
+    permission_probe_returns_role_dict = True
 
     def __init__(self):
         super().__init__(_require_card("gitee"))
+
+    def get_collaborator_permission(self, api_token, owner, repo, username):
+        """Gitee 仓库详情带当前 token 的 permission(pull/push/admin)，归一为权限角色。"""
+        data = self._http("GET", f"/repos/{owner}/{repo}", api_token)
+        perm = (data or {}).get("permission") or {}
+        if not isinstance(perm, dict):
+            perm = {}
+        if perm.get("admin"):
+            return {"permission": perm, "role": "admin", "access_level": 50}
+        if perm.get("push"):
+            return {"permission": perm, "role": "developer", "access_level": 30}
+        if perm.get("pull"):
+            return {"permission": perm, "role": "read", "access_level": 20}
+        return {"permission": perm, "role": "read", "access_level": 20}
 
     def fetch_archive(self, owner, repo, branch="", token=""):
         return {"ok": False, "unsupported": True,

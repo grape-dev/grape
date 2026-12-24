@@ -93,7 +93,7 @@ def _mk_scene(scene_id, agent_type, engine_ids, repo_key="owner/repo", user_id=1
     nodes = [{"id": agent_type, "tag": agent_type, "skill": "test-skill",
               "mode": "emit", "next": "done", "handoff": "complete",
               "engine_runtime_ids": engine_ids}]
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=repo_key, nodes=nodes)
 

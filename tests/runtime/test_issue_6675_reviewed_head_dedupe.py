@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 
-from src.api.event_store import append_event, append_queued_a2a_event
+from src.domains.runtime.event_store import append_event, append_queued_a2a_event
 from src.domains.runtime.engine import qa_review_dispatch_guard as guard
 from src.domains.runtime.engine import qa_verdict_dispatch_guard as verdict_guard
 from src.domains.runtime import event_store
@@ -128,7 +128,7 @@ class TestReviewedHeadDedupe(A2AGuardTestBase):
             payload["delivery_sha"] = NEW_HEAD
             return {"delivery_sha": NEW_HEAD}
 
-        monkeypatch.setattr("src.api.a2a_dispatch.apply_a2a_sha_authority", _fake_apply)
+        monkeypatch.setattr("src.domains.runtime.a2a_dispatch.apply_a2a_sha_authority", _fake_apply)
         monkeypatch.setattr(
             "src.api.a2a_dispatch_idempotency.claim_source_dispatch",
             lambda *a, **k: ("claimed", 0))

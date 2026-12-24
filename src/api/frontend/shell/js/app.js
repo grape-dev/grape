@@ -19,6 +19,24 @@ function platformLabelOf(k) {
 }
 window.stripRepoPrefix = stripRepoPrefix;
 
+// 壳层在 Vue 视图挂载前的静态加载占位，DOM 与样式对齐 OpenTiny TinyLoading
+function wbTinyLoadingHtml(text) {
+  var label = String(text == null ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return '<div class="tiny-loading-tip" style="height:88px">' +
+    '<div class="tiny-loading tiny-loading__mask" data-tag="tiny-loading">' +
+    '<div class="tiny-loading__spinner tiny-loading__spinner-medium">' +
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+    '<defs><linearGradient id="wb-tl-a" x1="-1285.88" y1="25.63" x2="-1286.89" y2="25.13" gradientTransform="matrix(29.6 0 0 29.6 38096.4 -732.8)" gradientUnits="userSpaceOnUse">' +
+    '<stop offset="0" stop-color="#191919" stop-opacity="0"></stop><stop offset="1" stop-color="#191919"></stop></linearGradient></defs>' +
+    '<mask id="wb-tl-b" fill="none" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0">' +
+    '<path fill="url(#wb-tl-a)" d="M16 1.2c1 0 1.8.8 1.8 1.8S17 4.8 16 4.8C9.8 4.8 4.8 9.8 4.8 16s5 11.2 11.2 11.2 11.2-5 11.2-11.2c0-1 .8-1.8 1.8-1.8s1.8.8 1.8 1.8c0 8.2-6.6 14.8-14.8 14.8S1.2 24.2 1.2 16 7.8 1.2 16 1.2Z">' +
+    '<animateTransform attributeName="transform" attributeType="XML" type="rotate" from="0 16 16" to="360 16 16" dur="1s" repeatCount="indefinite"></animateTransform></path></mask>' +
+    '<g mask="url(#wb-tl-b)"><path d="M-.1 32H32V-.11H-.1V32Z" fill-rule="evenodd"></path></g></svg>' +
+    (label ? '<p class="tiny-loading__text">' + label + '</p>' : '') +
+    '</div></div></div>';
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 场景自定义环境变量（custom_fields）前端共享校验规则（Issue #236）
 // 供 dashboard.js / scene-market.js 复用：大写校验 + 保留冲突校验 + 密钥识别
@@ -170,7 +188,7 @@ const app = (() => {
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
-  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','plugins','sandbox'].filter(function (view) {
+  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
   });
 
@@ -180,7 +198,7 @@ const app = (() => {
   // 收敛为一份并集常量：合法 VIEWS 之外的历史遗留视图（scene-detail-local /
   // autopilot / autopilot-detail / organizations）一并纳入，多排无害（它们都不
   // 依赖仓库上下文，横幅/守卫跳过它们语义正确）。
-const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'plugins', 'sandbox'];
+const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'permissions', 'plugins', 'sandbox'];
 
 // Issue #4931：仅这些入口需要「无 currentRepo 时补一个默认仓库」。
 // NO_REPO_VIEWS 是「不依赖仓库即可渲染」的全集（含 #repos 大厅、settings/tasks 等），
@@ -188,9 +206,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 // （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
-  // Issue #6765：无 hash 进入工作台默认落需求中心。需要显式落项目场景的入口
+  // 无 hash 进入工作台默认落对话页；需要显式落项目场景的入口
   // （组织仓库 provisioning、仓库切换）各自 nav('dash')，不取默认视图。
-  function _defaultView() { return 'tasks'; }
+  function _defaultView() { return 'chat'; }
 
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
@@ -267,6 +285,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     try {
       const fn = _histReady ? 'pushState' : 'replaceState';
       if (window.history[fn]) {
+        // 面包屑要按进入路径展示上级页：把来源路由链路记进 history.state。
+        const cur = window.history.state;
+        const curTrail = cur && Array.isArray(cur.trail) ? cur.trail : [];
+        const trail = (cur && cur.view
+          ? curTrail.concat([{
+              view: cur.view,
+              param: cur.param !== undefined && cur.param !== null ? cur.param : null,
+              seq: cur.seq || null,
+            }])
+          : curTrail).slice(-6);
         // 把仓库上下文一并写入 history：跨仓跳转后按浏览器返回，先恢复来源仓库，
         // 再回放来源需求，避免「#tasks/20 在目标仓里查不到」。
         window.history[fn]({
@@ -274,6 +302,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           param: (param !== undefined && param !== null) ? param : null,
           seq: seq || null,
           repo: currentRepo(),
+          trail: trail,
         }, '', hash);
         _histReady = true;
       }
@@ -725,11 +754,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var _splitPinned = _partitionSidebarPinned(repos);
     var pinned = _splitPinned.pinned;
     var grouped = _splitPinned.grouped;
-    var orgRepos = [];
+    var _orgProjects = [];
     var normal = [];
+    var externalRepos = [];
     grouped.forEach(function(r) {
-      var isOrg = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
-      if (isOrg) orgRepos.push(r);
+      var scope = r.repo_scope || (r.org_id ? 'org' : 'personal');
+      if (scope === 'org') {
+        if (_isOrgRepo(r)) _orgProjects.push(r);
+        else normal.push(r);
+      } else if (scope === 'external') externalRepos.push(r);
       else normal.push(r);
     });
     var html = '';
@@ -748,9 +781,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = _prefixPin
-            ? _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
-            : (I18N.t('app.repo.org_project') || '组织项目');
+          _labelPin = _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         } else {
           _labelPin = r.full_name;
         }
@@ -760,18 +791,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     }
-    if (orgRepos.length) {
-      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
-      orgRepos.forEach(function(r) {
+    if (_orgProjects.length) {
+      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织') + '">';
+      _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
-        // 组织项目：隐藏具体仓库名（用户口径），但前缀优先用组织名区分多个组织；
-        // 组织名缺失时回落 owner。形如：github-g-test / 组织项目
+        // 组织自动仓库就是组织项目入口；关联仓库仍按真实仓库名展示。
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = _prefix
-          ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
-          : (I18N.t('app.repo.org_project') || '组织项目');
+        var _orgLabel = _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -788,10 +816,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var order = (window.__REPO_PLATFORMS__ || []).map(function(x) { return x && x.provider; })
       .filter(function(k) { return k && groups[k]; });
     Object.keys(groups).forEach(function(k) { if (order.indexOf(k) < 0) order.push(k); });
+    var _ctxForGroup = _orgContext();
     order.forEach(function(p) {
       var list = groups[p];
       if (!list || !list.length) return;
-      html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
+      var _groupLabel = (_ctxForGroup.isPersonal
+        ? (I18N.t('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
+      html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
         // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
@@ -807,6 +838,24 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     });
+    if (externalRepos.length) {
+      var _extGroups = {};
+      externalRepos.forEach(function(r) {
+        var p = _providerOfRepo(r) || 'gitcode';
+        (_extGroups[p] = _extGroups[p] || []).push(r);
+      });
+      Object.keys(_extGroups).forEach(function(p) {
+        html += '<optgroup label="' + _escOpt((I18N.t('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
+        _extGroups[p].forEach(function(r) {
+          var rk = r.repo_key || '';
+          html += '<option value="' + _escOpt(rk || r.full_name) + '"'
+            + (rk ? ' data-rk="' + _escOpt(rk) + '"' : '')
+            + (current && current.fullName === r.full_name ? ' selected' : '') + '>'
+            + _escOpt(r.full_name) + '</option>';
+        });
+        html += '</optgroup>';
+      });
+    }
     if (!repos.length && (q || (_sidebarProviders && _sidebarProviders.length))) {
       html += '<option value="" disabled>' + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</option>';
     }
@@ -893,12 +942,21 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     wrap.hidden = false;
   }
 
-  function _repoIconOfValue(val) {
+  function _providerOfValue(val) {
     var s = String(val || '');
     var i = s.indexOf(':');
-    var p = i > 0 ? s.slice(0, i) : 'gitcode';
-    return (typeof window.platformIcon === 'function') ? window.platformIcon(p, 13) : '';
+    return i > 0 ? s.slice(0, i) : 'gitcode';
   }
+
+  function _repoIconOfValue(val, size) {
+    return (typeof window.platformIcon === 'function')
+      ? window.platformIcon(_providerOfValue(val), size || 13) : '';
+  }
+
+  // 未选仓库时触发器左端的图标，与选中后的尺寸对齐。
+  var _REPO_SWAP_ICON = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none"'
+    + ' stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+    + '<path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg>';
 
   // Issue #6687：下拉项右侧置顶开关按 repo_key 回查仓库对象（含 is_favorite/favorite_at）。
   function _repoOfOptionValue(val) {
@@ -916,6 +974,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _renderRepoPickerList(sel) {
     var list = $('repoPickerList');
     if (!list || !sel) return;
+    var openTitle = I18N.t('app.repo.open_on_platform') || '在平台打开';
     var html = '';
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
@@ -923,11 +982,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       if (v === '') {
         return text ? '<div class="sb-repoopt-empty">' + _escOpt(text) + '</div>' : '';
       }
-      var isAdd = v === '__add__';
-      var icon = isAdd ? '' : _repoIconOfValue(v);
-      var cls = 'sb-repoopt' + (isAdd ? ' sb-repoopt-add' : '') + (o.selected ? ' is-selected' : '');
+      // 新增仓库入口固定在面板页脚，列表只留真实仓库。
+      if (v === '__add__') return '';
+      var rec = _repoOfOptionValue(v);
+      // 老仓库键可能不带平台前缀，按仓库记录补前缀，否则外链会落到错误的域名。
+      var recProv = rec ? _providerOfRepo(rec) : '';
+      var hrefVal = (v.indexOf(':') > 0 || !recProv) ? v : (recProv + ':' + v);
+      var icon = _repoIconOfValue(v, 17);
       // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
-      var rec = isAdd ? null : _repoOfOptionValue(v);
       var pinHtml = '';
       if (rec && rec.repo_key) {
         var fav = !!rec.is_favorite;
@@ -940,16 +1002,21 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
           + (fav ? '★' : '☆') + '</button>';
       }
-      return '<div class="sb-repoopt-row">'
-        + '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
+      return '<div class="sb-repoopt-row' + (o.selected ? ' is-selected' : '') + '">'
+        + '<button type="button" class="sb-repoopt" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
         + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
+        + '<a class="sb-repoopt-open" href="' + _escOpt(_vcsUrl(hrefVal, '')) + '"'
+        + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
+        + '" aria-label="' + _escOpt(openTitle) + '">'
+        + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
+        + '<path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg></a>'
         + pinHtml + '</div>';
     }
     Array.prototype.forEach.call(sel.children || [], function(child) {
+      // 平台由每行的平台图标表达，不再画分组标题（列表只有一种行样式）。
       if (child.tagName === 'OPTGROUP') {
-        html += '<div class="sb-repogroup">' + _escOpt(child.label || '') + '</div>';
         Array.prototype.forEach.call(child.children || [], function(o) { html += optHtml(o); });
       } else if (child.tagName === 'OPTION') {
         html += optHtml(child);
@@ -1009,6 +1076,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       label.removeAttribute('title');
       label.classList.add('is-placeholder');
     }
+    // 左端图标跟随当前仓库的平台；没有当前仓库时留「切换」图标，触发器不空一块。
+    var iconEl = $('repoPickerIcon');
+    if (iconEl) iconEl.innerHTML = (want && _repoIconOfValue(want, 17)) || _REPO_SWAP_ICON;
   }
 
   // 弹层尺寸唯一来源 = .sb-repopanel 上的 CSS 变量（--rp-max-h/--rp-min-w/--rp-edge/--rp-gap），
@@ -1033,7 +1103,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var edge = _repoPanelMetric('--rp-edge');
     var gap = _repoPanelMetric('--rp-gap');
     if (!minW || !capH || !edge || !gap) return;   // 变量缺失时不猜数值，保持 CSS 默认
-    var width = Math.max(r.width, minW);
+    // 面板宽度取设计宽度，但不得超过视口安全边：窄屏下等比收窄，避免右侧溢出一截。
+    var width = Math.min(Math.max(r.width, minW), vw - edge * 2);
     var maxH = Math.min(capH, vh - edge * 2);
     var left = Math.max(edge, Math.min(r.left, vw - width - edge));
     var top = r.bottom + gap;
@@ -1157,6 +1228,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // hash 路由只带视图与参数（#tasks/12），仓库维度放在路径里；解析器见 js/deeplink.js。
   function _appPathCtx() {
     try {
+      // 权限页是 no-repo 视图，路径 /app/permissions/<tab> 不按仓库深链解析
+      if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)(?:\/(?:roles|members))?\/?$/.test(window.location.pathname || '')) return null;
       const dl = window.GrapeDeepLink;
       return (dl && dl.parseAppPath) ? dl.parseAppPath(window.location.pathname || '') : null;
     } catch (e) { return null; }
@@ -1477,7 +1550,7 @@ function loadEngineMeta() {
     // 深链 hash 已经渲染好的视图（如 /login#event/9717），而 _restoreNavAfterLogin
     // 的「已有视图不覆盖」守卫又会因标记非空直接 return —— 页面永久停在「加载中」。
     window._currentView = '';
-    $('pageContent').innerHTML = '<div class="loading">' + I18N.t('common.loading') + '</div>';
+    $('pageContent').innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
@@ -1523,6 +1596,12 @@ function loadEngineMeta() {
   // 统一路由恢复：密码登录 / OAuth 登录 / 页面刷新共用
   // 优先级：hash 路由 > 有绑定→loadRepos > 无绑定→引导页
   function _restoreNavAfterLogin() {
+    // 权限页 path 路由优先，不依赖 hash
+    if (window.__PERM_TAB) {
+      nav('permissions', window.__PERM_TAB);
+      try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
+      return;
+    }
     // 已有视图（如 loadRepos 同步缓存路径已渲染）→ 不覆盖。
     // 例外：视图标记有值但主区只剩 loading 占位（登录流程 showApp 刚把它盖掉），
     // 那是"未渲染"而非"已渲染"——放行按 hash 重绘，否则深链永久卡在加载中。
@@ -1629,11 +1708,9 @@ function loadEngineMeta() {
       const displayName = d.nickname || d.username || 'User';
       $('userName').textContent = displayName;
       $('userAvatar').textContent = (displayName || 'U')[0].toUpperCase();
-      // 角色：仅当任一所托管仓库真实是 admin（managed_repos[].is_admin）才显示"管理员"，
-      // 修复：原逻辑用 managed_repos.length>0（"是否托管过仓库"）误判为管理员。
-      const _managed = d.managed_repos || [];
-      const _isAnyRepoAdmin = _managed.some(function(r) { return r.is_admin; });
-      $('userRole').textContent = _isAnyRepoAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+      // 角色由当前组织成员关系决定（_syncUserRoleByCapability）；
+      // 历史上这里按“任一所托管仓库 is_admin”写死，会把组织 owner 覆盖成成员。
+      try { _syncUserRoleByCapability(currentRepo() || {}, 'Member'); } catch (e) {}
       // 同步 toolbar 用户下拉的头像和名称
       var _tbAvatar = $('tbUserAvatar'); if (_tbAvatar) _tbAvatar.textContent = (displayName || 'U')[0].toUpperCase();
       var _tbName = $('tbUserName'); if (_tbName) _tbName.textContent = displayName;
@@ -1653,6 +1730,43 @@ function loadEngineMeta() {
       // 需求 18: OAuth 首次登录补全提示条
       _checkOAuthCompletion(d);
     }).catch(() => {});
+  }
+
+  // 侧栏角色文案：能力码优先（仓库设置写 = 管理员），effective 未返回/失败时回退
+  // dashData.role。文案只作呈现，直调接口仍由服务端 PEP 判定。
+  function _syncUserRoleByCapability(repo, fallbackRole) {
+    var el = $('userRole');
+    if (!el) return;
+    var apply = function (isAdmin) {
+      el.textContent = isAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+    };
+    var applyRole = function (role) {
+      if (role === 'owner') el.textContent = I18N.t('dashboard.owner') || '组织所有者';
+      else apply(role === 'admin');
+    };
+    var fallbackOrgRole = function () {
+      API.get('/orgs').then(function (data) {
+        var list = Array.isArray(data) ? data : ((data && data.items) || []);
+        var org = list.find(function (o) { return String(o.id) === String(orgId); });
+        if (!org && list.length === 1) org = list[0];
+        if (org && org.role) applyRole(String(org.role));
+        else apply(fallbackRole === 'Maintainer');
+      }).catch(function () { apply(fallbackRole === 'Maintainer'); });
+    };
+    var r = repo || {};
+    var orgId = '';
+    try {
+      var _oc = (typeof _orgContext === 'function') ? _orgContext() : null;
+      if (_oc && _oc.id) orgId = String(_oc.id);
+    } catch (e) {}
+    if (!orgId) orgId = String(
+      r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
+      || localStorage.getItem('current_org_id') || ''
+    );
+    if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
+    // 组织成员角色是用户实际所属（/orgs.role），authz 绑定可能滞后；
+    // 侧栏只表达“在当前组织是什么角色”，以成员关系为准。
+    fallbackOrgRole();
   }
 
   function _loadOrgSelect() {
@@ -1735,15 +1849,18 @@ function loadEngineMeta() {
   // 但组织按钮不是最右侧（用户按钮在其右），菜单会偏到按钮右边不相干的位置。
   // 注意：.tb 带 backdrop-filter，会成为 position:fixed 子元素的包含块，
   // 因此 left/top 必须换算成相对 .tb 的坐标，不能用视口坐标直接赋值。
+  // 菜单宽度由 CSS 固定（min(320px, 100vw - 32px)），且随视口收缩；
+  // 撑开后再量，否则 display:none 时 offsetWidth 为 0，回退宽度会把菜单顶出右边界。
   function _positionTbMenu(menu, btn) {
     if (!menu || !btn) return;
     var r = btn.getBoundingClientRect();
     var host = menu.closest('.tb') || menu.parentElement || document.body;
     var h = host.getBoundingClientRect();
-    var w = menu.offsetWidth || parseInt(menu.style.minWidth, 10) || 260;
-    var left = Math.max(8, Math.min(r.left - h.left, h.width - w - 8));
+    var vw = document.documentElement.clientWidth || window.innerWidth;
+    var w = menu.offsetWidth || 320;
+    var left = Math.max(8, Math.min(r.left, vw - w - 8));
     menu.style.right = 'auto';
-    menu.style.left = left + 'px';
+    menu.style.left = (left - h.left) + 'px';
     menu.style.top = (r.bottom - h.top + 6) + 'px';
   }
 
@@ -1752,32 +1869,60 @@ function loadEngineMeta() {
     if (!menu) return;
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbOrgs();
-      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
       menu.style.display = 'block';
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
+      $('tbOrgBtn').setAttribute('aria-expanded', 'true');
+      document.addEventListener('keydown', _closeOrgDropdownOnEscape);
       setTimeout(function() {
-        document.addEventListener('click', _closeOrgDropdownOnOutside);
+        if (menu.style.display !== 'none') document.addEventListener('click', _closeOrgDropdownOnOutside);
       }, 0);
     } else {
-      menu.style.display = 'none';
-      document.removeEventListener('click', _closeOrgDropdownOnOutside);
+      _closeOrgDropdown();
     }
+  }
+  window.addEventListener('resize', function() {
+    var menu = document.getElementById('tbOrgMenu');
+    if (menu && menu.style.display === 'block') {
+      _positionTbMenu(menu, document.getElementById('tbOrgBtn'));
+    }
+  });
+  function _closeOrgDropdown() {
+    var btn = $('tbOrgBtn');
+    var menu = $('tbOrgMenu');
+    if (menu) menu.style.display = 'none';
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('click', _closeOrgDropdownOnOutside);
+    document.removeEventListener('keydown', _closeOrgDropdownOnEscape);
+  }
+  function _closeOrgDropdownOnEscape(e) {
+    if (e.key !== 'Escape') return;
+    _closeOrgDropdown();
+    $('tbOrgBtn')?.focus();
   }
   function _closeOrgDropdownOnOutside(e) {
     var btn = document.getElementById('tbOrgBtn');
     var menu = document.getElementById('tbOrgMenu');
     if (btn && !btn.contains(e.target) && menu && !menu.contains(e.target)) {
-      menu.style.display = 'none';
-      document.removeEventListener('click', _closeOrgDropdownOnOutside);
+      _closeOrgDropdown();
     }
   }
   // 组织下拉底部统一入口：创建组织（列表页不再作为入口，创建动作放在组织切换器里）。
-  function _orgCreateMenuItem(menuId) {
+  function _orgCreateMenuItem(menuId, variant) {
+    var close = menuId === 'tbOrgMenu' ? 'app._closeOrgDropdown()' : 'document.getElementById(\'' + menuId + '\').style.display=\'none\'';
+    var action = '(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));' + close;
+    // 空间切换器与组织页共用这个入口，但两处对同一动作的称呼不同（空间 / 组织）。
+    var label = variant
+      ? (I18N.t("organizations.switch_org.create") || "＋ 创建空间")
+      : (I18N.t("organizations.create_org") || "＋ 创建组织");
+    if (variant) {
+      return '<div class="wb-space-foot"><div class="' + variant + '" onclick="' + action + '">' + label + '</div></div>';
+    }
     // 创建组织：优先在当前页面直接弹出创建弹窗（不切页）；全局函数未就绪时才回退到组织页。
     return '<div style="border-top:1px solid var(--b);margin-top:4px;padding-top:4px">'
-      + '<div onclick="(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));var m=document.getElementById(\'' + menuId + '\');if(m)m.style.display=\'none\'"'
+      + '<div onclick="' + action + '"'
       + ' style="cursor:pointer;padding:8px 12px;border-radius:8px;color:var(--a);font-size:12px;font-weight:600;display:flex;align-items:center;gap:7px"'
       + ' onmouseover="this.style.background=\'var(--bg)\'" onmouseout="this.style.background=\'transparent\'">'
-      + '<span>' + (I18N.t("organizations.create_org") || "＋ 创建组织") + '</span></div></div>';
+      + '<span>' + label + '</span></div></div>';
   }
 
   function _cacheOrgs(orgs) {
@@ -1931,18 +2076,20 @@ function loadEngineMeta() {
   }
 
   // 空态占位统一 builder：组织空态（_renderOrgEmptyWorkspace）与仓库维度空态
-  // （nav 的 _noRepoPlaceholder）骨架/内联样式同源，避免两份漂移。
+  // （nav 的 _noRepoPlaceholder）共用同一张占位卡，样式在工作台视图样式表里。
   // I18N.t 未命中返回 key 本身，故不再拼不可达的 `|| '中文兜底'` 链。
   function _repoEmptyPlaceholderHtml(opts) {
     var o = opts || {};
     var title = o.title || I18N.t('organizations.switch_org.no_repos');
     var hint = o.hint || '';
-    return '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:16px;padding:40px">' +
-      '<div style="font-size:48px">📦</div>' +
-      '<div style="font-size:16px;font-weight:600;color:var(--t1)">' + title + '</div>' +
-      (hint ? '<div style="font-size:13px;color:var(--t3);text-align:center;max-width:420px">' + hint + '</div>' : '') +
-      '<button onclick="app.goToRepos()" style="padding:10px 24px;border:none;border-radius:10px;background:var(--a);color:#fff;cursor:pointer;font-size:13px;font-weight:600">' +
+    return '<div class="wb-empty">' +
+      '<div class="wb-empty-card">' +
+      '<div class="wb-empty-ic" aria-hidden="true">📦</div>' +
+      '<div class="wb-empty-t">' + title + '</div>' +
+      (hint ? '<div class="wb-empty-d">' + hint + '</div>' : '') +
+      '<button type="button" class="btn-p wb-empty-btn" onclick="app.goToRepos()">' +
       I18N.t('app.repo.back_to_select') + '</button>' +
+      '</div>' +
       '</div>';
   }
 
@@ -2000,42 +2147,51 @@ function loadEngineMeta() {
     var menu = document.getElementById('tbOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (I18N.t("organizations.loading") || "加载中...") + '</div>';
+    menu.innerHTML = '<div class="wb-space-note">' + (I18N.t("organizations.loading") || "加载中...") + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (I18N.t("organizations.no_orgs") || "暂无组织") + '</div>'
-          + _orgCreateMenuItem('tbOrgMenu');
+        menu.innerHTML = '<div class="wb-space-note">' + (I18N.t("organizations.no_orgs") || "暂无组织") + '</div>'
+          + _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
         return;
       }
       var currentId = _ensureOrgContext(orgs);
-      var html = '';
+      var html = '<div class="wb-space-group">' + (I18N.t("organizations.switch_org.title") || "切换空间") + '</div>';
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
-        var bg = isActive ? 'var(--a)' : 'transparent';
-        var fg = isActive ? '#fff' : 'var(--t1)';
-        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
-        // 团队组织在行内提供「管理」入口；个人组织不显示，避免无意义的详情跳转。
+        var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
+        // 团队空间行尾提供「查看空间」入口，点击进入该空间详情（对齐现网「管理」行为，仅换文案）；
+        // 个人空间不显示，避免无意义的详情跳转。
         var manage = '';
-        if (!o.is_personal) {
-          manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'"'
-            + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
-            + (I18N.t("common.manage") || "管理") + '</span>';
+if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
+          manage = '<span role="button" class="wb-space-ov"'
+            + ' title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
+            + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
         }
-        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'" style="cursor:pointer;padding:8px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
-          + '<span style="font-size:14px">🏢</span>'
-          + '<div style="flex:1;min-width:0">'
-          + '<div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
-          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</div>'
-          + '</div>'
+        html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
+          + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
+          + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
+          + '<span class="wb-space-t">'
+          + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
+          + '<small>' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
+          + '</span>'
           + manage
           + '</div>';
       });
-      html += _orgCreateMenuItem('tbOrgMenu');
+      html += _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
       menu.innerHTML = html;
     }).catch(function() {
       menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (I18N.t("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
     });
+  }
+  // 顶栏与空间切换列表共用同一套首字母规则，避免两处展示不一致。
+  function _orgInitials(org) {
+    var label = org.is_personal ? org.name : (org.slug || org.name);
+    var words = String(label || '').trim().split(/[\s_-]+/).filter(Boolean);
+    var prefix = words.length > 1
+      ? words.slice(0, 2).map(function(word) { return Array.from(word)[0]; }).join('')
+      : Array.from(words[0] || '').slice(0, 2).join('');
+    return prefix.toUpperCase() || 'G';
   }
   function _updateTbOrgName() {
     // Issue #299: 显示当前已选空间名称（而非固定文本"我的组织"）
@@ -2053,6 +2209,9 @@ function loadEngineMeta() {
       var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
       if (current && current.name) {
         nameEl.textContent = current.name;
+        nameEl.title = current.name;
+        var initials = $('tbOrgInitials');
+        if (initials) initials.textContent = _orgInitials(current);
         nameEl.removeAttribute('data-i18n'); // 动态填充后移除 i18n 键，防止语言切换覆盖
       }
     }).catch(function() {});
@@ -2101,7 +2260,7 @@ function loadEngineMeta() {
         var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
         // 团队组织行内「管理」入口；个人组织不显示。
         var manage = '';
-        if (!o.is_personal) {
+        if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
@@ -2290,37 +2449,72 @@ function loadEngineMeta() {
     }
   }
 
+  // 用户菜单线框图标（对齐原型 .um-item svg：15px、1.7 线宽、跟随文字色）
+  var _UM_ICONS = {
+    profile: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"></path></svg>',
+    security: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 018 0v3"></path></svg>',
+    feedback: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8 8 0 01-8 8c-1.2 0-2.4-.3-3.4-.8L4 20l1.3-5.6A8 8 0 1121 11.5z"></path></svg>',
+    help: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M9.5 9a2.5 2.5 0 015 .5c0 1.5-2.5 2-2.5 3.5M12 17h.01"></path></svg>',
+    logout: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"></path><path d="M16 17l5-5-5-5M21 12H9"></path></svg>',
+  };
+
+  function _closeUserMenus() {
+    ['sbUserMenu', 'tbUserMenu', 'lobbyUserMenu'].forEach(function (id) {
+      var menu = document.getElementById(id);
+      if (menu) menu.style.display = 'none';
+    });
+    document.removeEventListener('click', _closeUserMenuOnOutside);
+    document.removeEventListener('click', _closeTbUserMenuOnOutside);
+    document.removeEventListener('click', _closeLobbyUserMenuOnOutside);
+  }
+
   function _buildUserMenuItems(includeSecurity) {
     // 统一用户菜单项（所有页面复用）
     // 顺序：用户设置 → 账号安全（可选）→ 反馈 → 帮助 → 退出登录
     // 反馈/帮助统一在此入口，toolbar 不再放独立按钮（避免重复）
-    var itemStyle = 'cursor:pointer;padding:8px 12px;border-radius:8px;font-size:13px;font-weight:500;display:flex;align-items:center;gap:6px;margin:2px 4px';
-    var hoverScript = ' onmouseover="this.style.background=\'var(--bg)\'" onmouseout="this.style.background=\'transparent\'"';
     var html = '';
     // 用户设置
-    html += '<div onclick="app.nav(\'account\',\'profile\')" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>👤</span><span>' + I18N.t('app.account.center_title') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'profile\')">'
+      + _UM_ICONS.profile + '<span>' + I18N.t('app.account.center_title') + '</span></button>';
     // 账号安全
     if (includeSecurity) {
-      html += '<div onclick="app.nav(\'account\',\'security\')" style="' + itemStyle + ';color:var(--a)"' + hoverScript + '>'
-        + '<span>🔒</span><span>' + I18N.t('app.login.account_security_menu') + '</span></div>';
+      html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'security\')">'
+        + _UM_ICONS.security + '<span>' + I18N.t('app.login.account_security_menu') + '</span></button>';
     }
     // 反馈
-    html += '<div onclick="openFeedbackDialog()" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>💬</span><span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();openFeedbackDialog()">'
+      + _UM_ICONS.feedback + '<span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></button>';
     // 帮助
-    html += '<div onclick="app.openHelp()" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
-      + '<span>📖</span><span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></div>';
+    html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.openHelp()">'
+      + _UM_ICONS.help + '<span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
     // 退出登录
-    html += '<div onclick="app.logout()" style="' + itemStyle + ';color:var(--r)"' + hoverScript + '>'
-      + '<span>↩</span><span>' + (I18N.t('app.logout') || '退出登录') + '</span></div>';
+    html += '<button type="button" class="um-item danger" onclick="app._closeUserMenus();app.logout()">'
+      + _UM_ICONS.logout + '<span>' + (I18N.t('app.logout') || '退出登录') + '</span></button>';
     return html;
+  }
+
+  function _umEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function _buildUserMenuHead() {
+    var u = {};
+    try { u = JSON.parse(localStorage.getItem('user') || '{}') || {}; } catch (e) {}
+    var nameEl = $('userName');
+    var roleEl = $('userRole');
+    var name = u.nickname || u.username || (nameEl && nameEl.textContent) || 'User';
+    var sub = u.email || (roleEl && roleEl.textContent) || '';
+    var initial = String(name || 'U').charAt(0).toUpperCase();
+    return '<div class="um-head"><span class="av">' + _umEsc(initial) + '</span>'
+      + '<div><b>' + _umEsc(name) + '</b><span>' + _umEsc(sub) + '</span></div></div>';
   }
 
   function _loadUserMenu() {
     var menu = document.getElementById('sbUserMenu');
     if (!menu) return;
-    menu.innerHTML = _buildUserMenuItems(true);
+    menu.innerHTML = _buildUserMenuHead() + _buildUserMenuItems(true);
   }
   function _closeLobbyUserMenuOnOutside(e) {
     var dropdown = document.getElementById('lobbyUserDropdown');
@@ -2406,8 +2600,8 @@ function loadEngineMeta() {
         if (window._currentView === 'repos') {
           selectRepo(first.full_name, first.owner, first.name, first.repo_key || '');
         } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
-          // 组织管理/组织流水线跟随组织切换，不要继续显示旧组织详情
-          nav(window._currentView, orgId);
+          // 从空间详情/组织页切换空间：进入目标空间工作台，而不是停留在详情页
+          nav('dash');
         } else if (window._currentView) {
           nav(window._currentView, _currentParam);
         }
@@ -2422,14 +2616,8 @@ function loadEngineMeta() {
         _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
-        // 切换组织后所有视图都重新加载（显示空态或刷新数据）
-        if (window._currentView === 'repos') {
-          goToRepos();
-        } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
-          nav(window._currentView, orgId);
-        } else if (window._currentView) {
-          nav(window._currentView, null, { orgEmpty: true });
-        }
+        // 目标组织无仓库：停在目标空间的工作台空态；空间详情只由「查看空间」入口进入
+        nav('dash', null, { orgEmpty: true });
       }
       // 刷新右上角组织名
       _updateTbOrgName();
@@ -2459,7 +2647,9 @@ function loadEngineMeta() {
     }
 
     function _switchToast() {
-      showToast(I18N.t(_sameOrg ? "organizations.switch_org.current" : "organizations.switch_org.success"));
+      showToast(_sameOrg
+        ? (I18N.t("organizations.switch_org.already_current") || "已在当前空间")
+        : I18N.t("organizations.switch_org.success"));
     }
 
     // 切到团队组织：进入该组织的「组织仓库」工作台（/app/<owner>/<org-repo>/#dash）。
@@ -2492,18 +2682,19 @@ function loadEngineMeta() {
             return;
           }
         }
-        // 组织仓库不存在（provisioning 未完成/失败）：先落到组织详情，便于查看状态。
+        // 组织仓库不存在（provisioning 未完成/失败）：停在目标空间的工作台空态，
+        // 不跳空间详情——详情只由「查看空间」入口进入。
         initSidebarRepos();
         _updateRepoOrgBadge();
         if (typeof _loadOrgSection === 'function') _loadOrgSection();
         _switchToast();
         _syncAppPathToRoot();
-        nav('organizations', orgId);
+        nav('dash', null, { orgEmpty: true });
       }).catch(function() {
         initSidebarRepos();
         _switchToast();
         _syncAppPathToRoot();
-        nav('organizations', orgId);
+        nav('dash', null, { orgEmpty: true });
       });
     }
 
@@ -2531,11 +2722,11 @@ function loadEngineMeta() {
               if (!_oid || _oid === _pid) _own.push(r);
             });
             if (_own.length) { _applyOrgRepoSelection(_own); return; }
-            // 个人空间没有自己的仓库：回仓库大堂，地址栏不指向任何组织的仓库
+            // 个人空间没有自己的仓库：停在目标空间的工作台空态，不跳空间详情
             _clearRepoContextForEmpty();
             _syncAppPathToRoot();
             initSidebarRepos();
-            goToRepos();
+            nav('dash', null, { orgEmpty: true });
             return;
           }
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
@@ -3273,6 +3464,8 @@ function loadEngineMeta() {
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     localStorage.setItem('sidebarTab', 'projects');
     window._currentView = 'repos';
+    // 仓库大厅是全屏页：随视图挂载的 Loop/设置页头与知识/市场标题按视图收起。
+    if (window.workbenchNavigation) window.workbenchNavigation.sync('repos');
 
     // 叠加轻量 loading 遮罩，不改动当前 DOM 布局
     let ov = document.getElementById('gotoReposOverlay');
@@ -3465,6 +3658,7 @@ function loadEngineMeta() {
     const btn = $('sbToggle');
     if (!btn) return;
     btn.classList.toggle('collapsed', collapsed);
+    btn.setAttribute?.('aria-expanded', String(_isNarrowScreen() ? $('sidebar').classList.contains('sb-drawer-open') : !collapsed));
   }
 
   // forceClose：窄屏 overlay 模式下点击遮罩关闭抽屉（不写回持久化）
@@ -3476,6 +3670,7 @@ function loadEngineMeta() {
       const open = sb.classList.contains('sb-drawer-open');
       if (forceClose && !open) return;
       sb.classList.toggle('sb-drawer-open', !open);
+      _updateToggleIcon(false);
       const ov = $('sbOverlay');
       if (ov) ov.classList.toggle('show', !open);
       return;
@@ -3504,6 +3699,7 @@ function loadEngineMeta() {
           _updateToggleIcon(collapsed);
         } else {
           sb.classList.remove('collapsed');
+          _updateToggleIcon(false);
         }
       }
       const ov = $('sbOverlay');
@@ -3579,6 +3775,14 @@ function loadEngineMeta() {
   }
 
   function nav(view, param, opts) {
+    // 离开权限页：先清掉 path 路由，避免 /app/permissions/... 残留到目标页
+    if (window.__PERM_TAB && view !== 'permissions') {
+      window.__PERM_TAB = '';
+      try {
+        var _pl = (typeof I18N !== 'undefined' && I18N.getLang && I18N.getLang() === 'en') ? '/en' : '';
+        window.history.replaceState(null, '', _pl + '/app/');
+      } catch (_) {}
+    }
     // Issue #3395：#plugins 深链（含 popstate 回放）在开关关闭时回退默认视图。
     if (view === 'plugins' && !PLUGINS_ENABLED) view = 'dash';
     // 组织流水线独立页面已下线：旧深链（#org-pipeline/<id>）回落到组织工作台详情。
@@ -3699,7 +3903,7 @@ function loadEngineMeta() {
       if (window.console && console.warn) {
         console.warn('[scene-detail] missing scene id, fallback to scene market', param);
       }
-      showToast(I18N.t('common.invalid_scene_param') || '场景参数缺失，已返回场景列表');
+      showToast(I18N.t('common.invalid_scene_param') || 'Loop 参数缺失，已返回 Loop 列表');
       nav('scene-market');
       return;
     }
@@ -3762,7 +3966,7 @@ function loadEngineMeta() {
 
     // Issue #67: 已在 knowledge 页面且 Vue 应用存在时，不覆盖 DOM（避免 Vue 虚拟 DOM 不一致）
     if (!(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
-      pc.innerHTML = '<div class="loading">' + I18N.t('common.loading') + '</div>';
+      pc.innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
     }
 
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
@@ -3772,6 +3976,8 @@ function loadEngineMeta() {
     window._navSignal = window._navAbortController.signal;
     window._tabSignal = null;  // 重置 tab signal
     window._currentView = view;
+    if (window.workbenchNavigation) window.workbenchNavigation.sync(view);
+    if ($('sidebar').classList.contains('sb-drawer-open')) toggleSidebar(true);
     // 需求24: 进入非引导页时显示未绑定提示条（在 _currentView 设置后检查）
     _showBindBannerIfNeeded();
     // 引擎引导横幅是仓库维度的提示：进入非仓库视图时隐藏（仅摘 DOM+复位
@@ -3849,14 +4055,15 @@ function loadEngineMeta() {
       window._dashboardEditing = false;
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       // Issue #501: 场景列表分页——不带 page 的老调用方不受影响，前端带 page 时后端按页切片
-      // 切换仓库时页码/搜索词归位，避免带着旧仓库的页码拉新仓库（越界返回空列表）
+      // 切换仓库时页码/搜索词/作用域归位，避免带着旧仓库的状态拉新仓库（越界返回空列表）
       if (window._sceneListRepo !== (repo.fullName || '')) {
         window._sceneListRepo = repo.fullName || '';
         window._sceneListPage = 1;
         window._sceneListQ = '';
+        window._sceneListOwner = '';
       }
-      // 检索参数（Issue #501 增量）：q 为空串时不携带，保持 URL 简洁。
-      // 必须在 loadDash 内部取值——闭包外取值会被 30s 自动刷新/_sceneReload 复用旧 q，静默丢搜索词
+      // 检索/作用域参数（Issue #501 增量）：为空时不携带，保持 URL 简洁。
+      // 必须在 loadDash 内部取值——闭包外取值会被 30s 自动刷新/_sceneReload 复用旧值，静默丢筛选
       const loadDash = () => {
         // Issue #4962：owner/name 必须有效，否则会在网络上打出
         // /api/dashboard/undefined/undefined（后端 403 → 用户看到「无访问权限」）。
@@ -3866,13 +4073,15 @@ function loadEngineMeta() {
         }
         const _q = (window._sceneListQ || '').trim();
         const _qParam = _q ? '&q=' + encodeURIComponent(_q) : '';
+        const _owner = (window._sceneListOwner || '').trim();
+        const _ownerParam = _owner ? '&created_by=' + encodeURIComponent(_owner) : '';
         const _sort = window._sceneListSort || 'id';
         const _sortParam = _sort !== 'id' ? '&sort=' + encodeURIComponent(_sort) : '';
         return Promise.all([
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
         // Issue #501 A 方案：卡片+技能链合并为 with-pipeline 单一来源（原 /scenes+with-pipeline
         // 双请求查同表同页数据双倍付费，30s 自动刷新每轮省 1 请求 1 次 DB 读）
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 20) + _qParam + _sortParam),
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 10) + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中不覆盖 UI，避免丢失用户正在进行的修改
@@ -3884,15 +4093,18 @@ function loadEngineMeta() {
         dashData._scenes = scenesData.scenes || [];
         // 分页角标/分页条用跨页总数 total（老后端无 total 时回退当前页条数）
         dashData._scenesTotal = (typeof scenesData.total === 'number') ? scenesData.total : (scenesData.scenes || []).length;
+        // 分段控件两个作用域的条数由 with-pipeline 按当前过滤对称带回：未过滤给
+        // mine_total，按人过滤给 all_total；字段缺省（老后端）时为 null。
+        dashData._scenesMineTotal = (typeof scenesData.mine_total === 'number') ? scenesData.mine_total : null;
+        dashData._scenesAllTotal = (typeof scenesData.all_total === 'number') ? scenesData.all_total : null;
         // A 方案：同一响应直接产出技能链映射，dashboard.js 不再二次拉 with-pipeline
         dashData._pipelines = {};
         (scenesData.scenes || []).forEach(s => { dashData._pipelines[s.id] = s.pipeline || {}; });
         dashData._owner = repo.owner;
         dashData._name = repo.name;
         renderDashboard(dashData);
-        // 同步侧边栏角色为「当前选中仓库」的真实角色（随仓库切换刷新）
-        const _curRole = dashData.role || 'Member';
-        $('userRole').textContent = _curRole === 'Maintainer' ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+        // 同步侧边栏角色文案（随仓库切换刷新）：能力码优先，effective 不可用时回退 dashData.role。
+        _syncUserRoleByCapability(repo, dashData.role || 'Member');
       }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;  // Issue #63: abort 静默
         if (window._currentView !== 'dash') return;  // stale guard
@@ -4000,12 +4212,16 @@ function loadEngineMeta() {
       title.textContent = I18N.t('app.account.center_title');
       // R13.2: 用户设置页不展示仓库信息——清空顶栏仓库名
       repoTitle.textContent = '';
-      // 用户设置：只隐藏侧边栏，保留顶栏，mainView 保持正常布局
-      var _accSb = $('sidebar'); if (_accSb) _accSb.style.display = 'none';
+      // 用户设置：保留侧边栏，与项目设置同在工作台右侧内容区展示
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
+    } else if (view === 'permissions') {
+      title.textContent = I18N.t('permissions.title');
+      repoTitle.textContent = '';
+      var _permSb = $('sidebar'); if (_permSb) _permSb.style.display = 'none';
+      _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });
     } else if (view === 'organizations') {
       title.textContent = param
-        ? (I18N.t('organizations.workbench.title') || '组织工作台')
+        ? (I18N.t('organizations.workbench.title') || '空间详情')
         : (I18N.t('app.nav.organizations') || '组织管理');
       repoTitle.textContent = '';
       // 组织管理页面隐藏左侧菜单，全屏展示。
@@ -5696,15 +5912,22 @@ function submitBetaApply() {
   }
 
   function showToast(msg, desc, duration, link) {
+    // Permission denials must stay visible long enough to read, in a prominent style.
+    var permissionNotice = /权限不足|无权|无权限|没有权限|permission denied|no permission|not authorized/i.test(String(msg || ''));
     // Issue #199: 先移除已有 Toast，避免连续提示叠加
-    var existing = document.querySelector('[role="status"].app-toast');
+    var existing = document.querySelector('.app-toast');
     if (existing) existing.remove();
     // desc 可以是数字（旧调用兼容：showToast(msg, 3000)）
     if (typeof desc === 'number') { duration = desc; desc = ''; }
-    var ms = typeof duration === 'number' ? duration : 3000;
+    var ms = typeof duration === 'number'
+      ? (permissionNotice ? Math.max(duration, 8000) : duration)
+      : (permissionNotice ? 8000 : 3000);
     var t = document.createElement('div');
-    t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
-    t.setAttribute('role', 'status');
+    t.style.cssText = permissionNotice
+      ? 'position:fixed;top:72px;left:50%;transform:translateX(-50%) translateY(-10px);background:#b42318;color:#fff;padding:14px 24px;border-radius:12px;font-size:14px;font-weight:600;line-height:1.6;z-index:10001;box-shadow:0 12px 44px rgba(0,0,0,.32);border:1px solid rgba(255,255,255,.35);white-space:pre-line;max-width:min(760px,86vw);opacity:0;transition:opacity .2s ease,transform .2s cubic-bezier(.25,.1,.25,1)'
+      : 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(10px);background:#101724;color:#fff;padding:10px 20px;border-radius:10px;font-size:13px;z-index:10000;box-shadow:0 8px 32px rgba(0,0,0,.18);white-space:pre-line;max-width:80vw;opacity:0;transition:opacity .25s ease,transform .25s cubic-bezier(.25,.1,.25,1)';
+    t.setAttribute('role', permissionNotice ? 'alert' : 'status');
+    if (permissionNotice) t.setAttribute('aria-live', 'assertive');
     t.classList.add('app-toast');
     // 有描述时显示主文案(粗体) + 描述(小字)
     if (desc) {
@@ -5795,12 +6018,11 @@ function submitBetaApply() {
     var o = opts || {};
     var overlay = document.createElement('div');
     overlay.id = 'grapeModalOverlay';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:1001;background:' +
-      (o.bg || 'rgba(0,0,0,.35)') + ';backdrop-filter:' +
-      (o.blur || 'blur(6px)') + ';-webkit-backdrop-filter:' +
-      (o.blur || 'blur(6px)') + ';display:flex;align-items:center;justify-content:center;padding:20px';
+    overlay.className = 'wb-app-modal-ov';
+    if (o.bg) overlay.style.background = o.bg;
+    if (o.blur) { overlay.style.backdropFilter = o.blur; overlay.style.webkitBackdropFilter = o.blur; }
     var box = document.createElement('div');
-    box.style.cssText = 'width:440px;max-width:92vw;background:var(--c);border-radius:16px;padding:26px;max-height:90vh;overflow-y:auto;box-shadow:0 12px 40px rgba(0,0,0,.12)';
+    box.className = 'wb-app-modal';
     box.innerHTML = html;
     overlay.appendChild(box);
     var closeOnOutside = o.closeOnOutside !== false;
@@ -5824,12 +6046,12 @@ function submitBetaApply() {
   function showPrompt(opts) {
     var o = opts || {};
     var box = showModal(
-      '<h3>' + _esc(o.title || '') + '</h3>' +
-      '<div class="srow" style="margin-top:12px"><input type="text" id="grapePromptInput" class="kb-input" placeholder="' +
+      '<div class="wb-app-prompt-head"><h3>' + _esc(o.title || '') + '</h3></div>' +
+      '<div class="wb-app-prompt-body"><input type="text" id="grapePromptInput" class="kb-input wb-app-prompt-input" placeholder="' +
       _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
-      '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
-      '<button class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
-      '<button class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
+      '<div class="wb-app-prompt-foot">' +
+      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
+      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );
@@ -5954,6 +6176,14 @@ function submitBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
+    // 权限页 path 路由：/app/permissions/<tab>，不写 hash
+    try {
+      var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)(?:\/(roles|members))?\/?$/);
+      if (_pm) {
+        window.__PERM_TAB = _pm[1];
+        sessionStorage.removeItem('currentRepo');
+      }
+    } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();
@@ -6198,7 +6428,7 @@ function submitBetaApply() {
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
   _baConsumeVerifyParams();
-  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

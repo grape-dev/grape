@@ -637,8 +637,9 @@ def test_contract_methods_registry_sync():
     #      → +Issue #3054 用户业务数据移交（runtime reconcile_engine_references /
     #        user_business_table_counts / transfer_user_business_data）
     #      → +Issue #5394 事件 seq 目标页同源（runtime.event_seq_page）
+    #      → +A11 authz GSB check / keyring contract mirror（mgmt +5）
     # 该常量只作快照计数（真门禁是上面的逐服务等价断言），ABC 面变化时同步更新。
-    assert total == 48
+    assert total == 53
 
 
 def test_public_primitives_registry_sync():

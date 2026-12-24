@@ -207,6 +207,20 @@ def test_both_startup_paths_export_the_migration_owner():
     assert '_mig_owner="mgmt"' in db3
 
 
+def test_authz_dsn_only_for_mgmt_and_nohup_backfill_trigger():
+    """A11/A14：authz DSN 只给 mgmt；nohup 对账后也触发旧 Key 回填。"""
+    import os
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sysd = open(os.path.join(root, "scripts/grape-systemd-run.sh"), encoding="utf-8").read()
+    db3 = open(os.path.join(root, "deploy/deploy3db.sh"), encoding="utf-8").read()
+    assert 'if [ "$role" = "mgmt" ]; then\n        export GRAPE_AUTHZ_DSN' in sysd
+    assert 'unset GRAPE_AUTHZ_DSN' in sysd
+    assert 'export GRAPE_AUTHZ_DSN="${GRAPE_AUTHZ_DSN:-$dsn}"' in db3
+    assert 'unset GRAPE_AUTHZ_DSN' in db3
+    assert 'scripts/authz_backfill_api_keys.py --apply' in db3
+
+
 # ── 第 3 轮 review（R1/M1/M2/M3/M4）新增守卫 ────────────────────────────────
 
 def test_migration_versions_are_unique_and_keep_the_shared_numbers():

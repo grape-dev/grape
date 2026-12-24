@@ -18,7 +18,7 @@ def _repo(tag="same-source"):
 def _seed_event(repo_key, *, issue_id="#6227", agent="qa", payload=None,
                 title="Issue #6227 同源派发", summary="A2A: → qa", status="running",
                 idempotency_key=""):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=repo_key, event_type="a2a_event", title=title, issue_id=issue_id,
         source="a2a", agent_type=agent, actor="tester", summary=summary,
@@ -114,7 +114,7 @@ class TestSourceDispatchClaim:
 
     def test_failed_bound_event_releases_claim(self):
         from src.api.a2a_dispatch_idempotency import claim_source_dispatch
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         repo = _repo("reclaim")
         payload = {"source_seq": 5150}
         s1 = _seed_event(repo, payload=payload)
@@ -127,7 +127,7 @@ class TestSourceDispatchClaim:
 class TestRunA2ADispatchSameSource:
     def test_second_same_source_event_is_skipped_and_audited(self, patch_dispatch):
         patch_dispatch()
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("dispatch")
         payload = {"issue_number": "6227", "source_seq": 9001, "context": "同一源事件"}
         s1 = _seed_event(repo, payload=payload)
@@ -153,7 +153,7 @@ class TestRunA2ADispatchSameSource:
 
     def test_force_bypasses_same_source_guard(self, patch_dispatch):
         patch_dispatch()
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("force")
         payload = {"issue_number": "6227", "source_seq": 9100}
         s1 = _seed_event(repo, payload=payload)
@@ -167,7 +167,7 @@ class TestRunA2ADispatchSameSource:
 
     def test_no_source_key_does_not_block_identical_titles(self, patch_dispatch):
         patch_dispatch()
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         repo = _repo("nokey")
         # 复现事故形态（seq=190363/190364）：仅同 title/summary/created_at，
         # payload 无 source_seq / idempotency_key / dispatch_fingerprint。

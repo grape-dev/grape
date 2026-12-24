@@ -8,7 +8,10 @@
     <!-- llm 子页签 -->
     <div v-if="curTab === 'llm'" class="cd">
       <template v-if="!repo">
-        <div class="ts t2">{{ t('settings.host.select_repo_first') }}</div>
+        <EmptyState
+          :title="t('settings.host.select_repo_first')"
+          :desc="t('settings.host.select_repo_desc')"
+        />
       </template>
       <template v-else>
         <LlmCredManager mode="repo" :repo-key="repoKey" />
@@ -19,10 +22,13 @@
         <h2>{{ t('settings.host.title') }}</h2>
       </div>
       <template v-if="!repo">
-        <div class="ts t2">{{ t('settings.host.select_repo_first') }}</div>
+        <EmptyState
+          :title="t('settings.host.select_repo_first')"
+          :desc="t('settings.host.select_repo_desc')"
+        />
       </template>
       <template v-else-if="!loaded">
-        <div class="loading">{{ t('settings.common.loading') }}</div>
+        <TinyLoadingTip :text="t('settings.common.loading')" />
       </template>
       <template v-else-if="error">
         <div class="error">{{ t('settings.common.load_failed', { msg: error }) }}</div>
@@ -137,6 +143,8 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis
@@ -681,11 +689,13 @@ onMounted(() => {
   margin-bottom: 8px;
   color: var(--r);
 }
+/* 皮肤由 .bt.bt-r 提供，这里只补这张卡片需要的尺寸 */
 .sv__unhost-btn {
-  background: var(--r);
-  color: var(--on-accent);
-  border: none;
   padding: 8px 16px;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    border-color 0.18s;
 }
 /* Issue #543：迁移卡 */
 .sv__migrate-desc {
@@ -697,21 +707,6 @@ onMounted(() => {
 }
 .sv__migrate-owner {
   background: var(--c);
-}
-/* 解除托管 = 危险次要按钮：透明底 + 红描边 + 红字，hover 实心红 */
-.sv__unhost-btn {
-  background: transparent;
-  color: var(--r);
-  border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
-  transition:
-    background 0.18s,
-    color 0.18s,
-    border-color 0.18s;
-}
-.sv__unhost-btn:hover {
-  background: var(--r);
-  border-color: var(--r);
-  color: var(--on-accent);
 }
 .sv__subtabs {
   margin-bottom: 12px;

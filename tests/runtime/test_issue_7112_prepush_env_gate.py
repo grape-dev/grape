@@ -70,7 +70,7 @@ def _bin_dir(tmp_path, pnpm=True):
     """只含钩子 shell 层必需工具（+可选假 pnpm）的 PATH，保证探测结果确定。"""
     bindir = Path(tmp_path) / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
-    for name in ("cat", "mktemp", "dirname", "rm", "git"):
+    for name in ("cat", "mktemp", "dirname", "rm", "git", "mkdir", "tr"):
         target = shutil.which(name)
         assert target, name
         (bindir / name).symlink_to(target)

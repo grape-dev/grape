@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.api import scene_precheck
+from src.domains.runtime import scene_precheck
 from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:foo/bar"
@@ -24,7 +24,7 @@ def _scene(nodes):
 
 
 def _patch_scene(monkeypatch, nodes):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     cfg = _scene(nodes)
     monkeypatch.setattr(pc, "get_pipeline_config",
@@ -263,7 +263,7 @@ def test_scene_node_duplicate(monkeypatch):
 
 def test_user_personal_scene_resolved(monkeypatch):
     _insert_user_scene("10001", [_node("coding", eids=[999999], skill="")])
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     # 标准解析未命中，回落 pipelines.json default（fallback）
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **kw: {
         "scene_id": "default", "fallback": True, "nodes": []})
@@ -321,7 +321,7 @@ def test_sre_empty_binding_not_flagged_after_3396(monkeypatch):
 
 def test_precheck_bypasses_scene_cache(monkeypatch):
     """预校验必须读实时场景配置：调用 get_pipeline_config 时 use_cache=False。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     seen = {}
     cfg = _scene([_node("vod", eids=[])])
@@ -336,7 +336,7 @@ def test_precheck_bypasses_scene_cache(monkeypatch):
 
 
 def test_fail_open_on_query_exception(monkeypatch):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     def _boom(*a, **kw):
         raise RuntimeError("db down")
@@ -352,7 +352,7 @@ def test_config_missing_uses_default_all_enabled(monkeypatch):
     # 契约：文件缺失 → 默认全开（仍校验），不是静默跳过
     monkeypatch.setattr(scene_precheck, "_PREHECK_CONFIG_PATH",
                         "/nonexistent/scene-precheck.json")
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **kw: {
         "scene_id": _SCENE_ID, "nodes": [_node("coding", eids=[999999])]})
     out = scene_precheck.precheck_scene(_SCENE_ID, _REPO, {"username": "me"})
@@ -380,7 +380,7 @@ def test_enforce_false_skips_all(monkeypatch):
 
 def test_api_block_returns_400_and_no_gitcode_create(monkeypatch):
     from fastapi import HTTPException
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     monkeypatch.setattr(ic, "_find_open_issue_by_title", lambda *a, **kw: None)
     monkeypatch.setattr(scene_precheck, "precheck_scene", lambda *a, **kw: {
@@ -408,7 +408,7 @@ def test_api_block_returns_400_and_no_gitcode_create(monkeypatch):
     assert detail["trace_id"] == "pc_test_trace"
 
 def test_webhook_failure_comment_contains_reason_code(monkeypatch):
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
 
     captured = {}
 

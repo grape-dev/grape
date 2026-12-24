@@ -49,7 +49,7 @@ def _seed_repo():
 
 
 def _mk_event(status="running", payload=None) -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue6003-test",
         issue_id="#7", source="a2a", agent_type="coding", actor="tester",
@@ -152,8 +152,8 @@ class TestDispatchCompensation:
 
     def test_failure_then_compensation_success_keeps_event_alive(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.event_store import update_event_complete
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-success"})
         ev = _handoff_event(seq, idem="issue6003-idem-success")
         calls = {"n": 0}
@@ -181,7 +181,7 @@ class TestDispatchCompensation:
 
     def test_exception_then_compensation_success_keeps_event_alive(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-exc"})
         ev = _handoff_event(seq, idem="issue6003-idem-exc")
         calls = {"n": 0}
@@ -203,7 +203,7 @@ class TestDispatchCompensation:
 
     def test_compensation_exhausted_writes_manual_redispatch_diagnostics(self):
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-fail"})
         ev = _handoff_event(seq, idem="issue6003-idem-fail")
         calls = {"n": 0}
@@ -240,7 +240,7 @@ class TestDispatchCompensation:
     def test_blocked_path_does_not_claim_compensation_exhausted(self):
         """blocked/unknown 未尝试补偿：保留人工重派，但不得声称「自动补偿已用尽」。"""
         from unittest.mock import patch
-        from src.api.a2a_dispatch import _on_handoff_dispatch
+        from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-blocked"})
         ev = _handoff_event(seq, idem="issue6003-idem-blocked")
         calls = {"n": 0}

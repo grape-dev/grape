@@ -75,7 +75,7 @@ def _seed_qa(status="completed", result="", structured=None, head_sha=""):
 
 
 def _clear_annotation_cache():
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
     qa_gate._annotated.clear()
 
 
@@ -83,7 +83,7 @@ def test_descriptive_fail_literal_not_blocking():
     """叙述句里的缺陷名「解析失败文案」不得把「审查通过」拦成 fail。"""
     _seed_issue()
     _seed_qa(result=_DESCRIPTIVE_TEXT)
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
 
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is False and info["conclusion"] == "pass", info
@@ -91,7 +91,7 @@ def test_descriptive_fail_literal_not_blocking():
 
 def test_descriptive_fail_in_summary_line_not_blocking():
     """项数汇总行内的描述性失败字面同口径豁免（覆盖规则 1 早于规则 5 的旁路）。"""
-    from src.api.qa_gate import _classify_qa_text
+    from src.domains.runtime.qa_gate import _classify_qa_text
 
     for _text in (
         "Standards: 1 项（解析失败文案）。审查通过。",
@@ -106,7 +106,7 @@ def test_descriptive_fail_in_summary_line_not_blocking():
 
 def test_descriptive_exemption_keeps_real_failures():
     """豁免只针对缺陷描述，真实失败语义仍判 fail（防过度剔除）。"""
-    from src.api.qa_gate import _classify_qa_text
+    from src.domains.runtime.qa_gate import _classify_qa_text
 
     for _text in ("不通过", "驳回", "需整改 2 项", "禁止合入",
                   "失败率为 30%", "测试失败，需返工", "3 tests failed",
@@ -125,7 +125,7 @@ def test_suggestion_only_unmet_standard_is_fail():
     收尾放行条件过宽会把「通过率不足 100%」「部分用例通过」中的「通过」
     子串读成 pass，实际含未达成事实，须判 fail。
     """
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
 
     for _text in (
         "Standards 1 项（建议项）：通过率不足 100%。",
@@ -142,7 +142,7 @@ def test_suggestion_only_unmet_standard_is_fail():
 
 def test_suggestion_only_explicit_pass_still_passes():
     """建议项 + 显式「结论：通过」→ pass（CS8-02 收紧不误杀正常放行）。"""
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
 
     for _text in (
         "结论：通过。Standards 1 项（建议项）。",
@@ -153,7 +153,7 @@ def test_suggestion_only_explicit_pass_still_passes():
 
 def test_hit_terms_cover_every_fail_path():
     """规则 1/4/6/7 任一失败路径都要给出命中明细，供 409 回执定位。"""
-    from src.api.qa_gate import _classify_qa_text_detail
+    from src.domains.runtime.qa_gate import _classify_qa_text_detail
 
     for _text, _expect in (
         ("Spec: 4 项需修复", "需修复"),
@@ -168,7 +168,7 @@ def test_hit_terms_cover_every_fail_path():
 
 def test_failed_status_path_has_hit_terms():
     """终态失败（status=failed）由状态判 fail，hit_terms 仍须非空（spec:35）。"""
-    from src.api.qa_gate import evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _verdict = evaluate_qa_conclusion("failed", "测试失败 3 项")
     assert _verdict["verdict"] == "fail", _verdict
@@ -180,7 +180,7 @@ def test_failed_status_path_has_hit_terms():
 def test_qa_gate_check_exposes_hit_terms():
     _seed_issue()
     _seed_qa(result=_FAIL_TEXT)
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
 
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is True and info["conclusion"] == "fail", info
@@ -220,7 +220,7 @@ def test_structured_verdict_overrides_text():
     _seed_issue()
     _seed_qa(result="不通过（文本误判）", structured={"verdict": "pass",
                                                 "conclusion": "审查通过"})
-    from src.api.qa_gate import qa_gate_check
+    from src.domains.runtime.qa_gate import qa_gate_check
 
     info = qa_gate_check(REPO, NUM)
     assert info["blocked"] is False and info["conclusion"] == "pass", info
@@ -228,7 +228,7 @@ def test_structured_verdict_overrides_text():
 
 def test_structured_and_next_step_fail_paths_have_hit_terms():
     """结构化 verdict=fail 与 next_step=a2a_coding 两条失败路径也要给出命中明细。"""
-    from src.api.qa_gate import evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _structured = evaluate_qa_conclusion(
         "completed", "review done", structured={"verdict": "fail"})
@@ -242,7 +242,7 @@ def test_structured_and_next_step_fail_paths_have_hit_terms():
 
 def test_explicit_text_verdict_fail_has_hit_terms():
     """显式 verdict=FAIL 的失败路径同样给出 hit_terms（spec:35 任一失败路径非空）。"""
-    from src.api.qa_gate import evaluate_qa_conclusion
+    from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _r = evaluate_qa_conclusion("completed", "审查完成，verdict=FAIL，需返工")
     assert _r["verdict"] == "fail", _r

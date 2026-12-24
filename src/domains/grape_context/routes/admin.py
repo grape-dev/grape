@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -175,6 +176,7 @@ def get_target(target_key: str,
 
 @router.put("/targets/{target_key:path}", operation_id="grape_context_target_put",
             summary="Configure grape-context target")
+@audited
 def put_target(target_key: str, body: TargetBody, request: Request,
                user: dict = Depends(require_no_session_token_or_admin)):
     normalized = _require_target_access(user, target_key, body.sources)
@@ -201,6 +203,7 @@ def put_target(target_key: str, body: TargetBody, request: Request,
 
 @router.post("/units/refresh", operation_id="grape_context_unit_refresh",
              summary="Refresh one grape-context unit")
+@audited
 def refresh_unit(body: RefreshBody, request: Request,
                  user: dict = Depends(require_no_session_token_or_admin)):
     normalized = _require_target_access(user, body.target_key)
@@ -226,6 +229,7 @@ def refresh_unit(body: RefreshBody, request: Request,
 
 @router.post("/due-scan", operation_id="grape_context_due_scan",
              summary="Request a grape-context due scan", status_code=202)
+@audited
 def due_scan(request: Request,
              user: dict = Depends(require_no_session_token_or_admin)):
     _require_admin(user)
@@ -244,6 +248,7 @@ def due_scan(request: Request,
 
 @router.post("/consolidate", operation_id="grape_context_consolidate",
              summary="Request grape-context consolidation", status_code=202)
+@audited
 def consolidate(body: AggregateBody, request: Request,
                 user: dict = Depends(require_no_session_token_or_admin)):
     if body.target_key:
@@ -268,6 +273,7 @@ def consolidate(body: AggregateBody, request: Request,
 
 @router.post("/governance/inspect", operation_id="grape_context_governance_inspect",
              summary="Request a grape-context governance inspection", status_code=202)
+@audited
 def inspect_governance(body: AggregateBody, request: Request,
                        user: dict = Depends(require_no_session_token_or_admin)):
     if body.target_key:
@@ -291,6 +297,7 @@ def inspect_governance(body: AggregateBody, request: Request,
 
 @router.post("/evolution/decide", operation_id="grape_context_evolution_decide",
              summary="Decide grape-context evolution action")
+@audited
 def decide_evolution(body: EvolutionBody, request: Request,
                      user: dict = Depends(require_no_session_token_or_admin)):
     target_key = _require_target_access(user, body.target_key)

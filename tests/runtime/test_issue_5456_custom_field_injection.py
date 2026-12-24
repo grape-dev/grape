@@ -138,7 +138,7 @@ class TestAuditClassification:
 class TestSceneInjection:
 
     def test_secret_and_plain_injected_together(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         import src.api.session_store as store
         from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -170,9 +170,9 @@ def _patch_autopilot_deps(monkeypatch, tmp_path):
                         lambda _id: "engine-1")
     monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name",
                         lambda _id: "inst-1")
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
-    monkeypatch.setattr("src.api.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
     monkeypatch.setattr("src.kernel.prompt_builder.resolve_task_server_env",
                         lambda *a, **k: {})
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: "")

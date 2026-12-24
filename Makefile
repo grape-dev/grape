@@ -78,24 +78,25 @@ sync-skills: ## Sync official skills from grape-skills repo
 # lint 的解释器由 scripts/grape-python.sh 选定：缺依赖时 helper 打印装包指引并失败，
 # 门禁随之中止，不随调用者 PATH 落到缺依赖的 python3 上。
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
-	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
-	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
-	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
-	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
-	"$$LINT_PYTHON" scripts/check_f811.py; \
-	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
-	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
-	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
-	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
+	$(PYTHON) -c "import src.api.main; print('import OK')"
+	$(PYTHON) scripts/check_import_boundaries.py
+	$(PYTHON) scripts/check_undefined_names.py
+	$(PYTHON) scripts/check_duplicate_defs.py
+	$(PYTHON) scripts/check_f811.py
+	$(PYTHON) scripts/check_async_blocking.py
+	$(PYTHON) scripts/check_db_lock_external_io.py
+	$(PYTHON) scripts/check_lock_heavy_ops.py
+	$(PYTHON) scripts/check_read_path_lock.py
+	$(PYTHON) scripts/check_pipeline_contract.py
 	$(PYTHON) scripts/check_im_seen_dedup.py
-	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
-	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
-	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
-	"$$LINT_PYTHON" scripts/check_frontend_syntax_target.py; \
-	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
-	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
-	"$$LINT_PYTHON" scripts/check-secrets.py; \
-	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+	$(PYTHON) scripts/engine_descriptor_drift.py
+	$(PYTHON) scripts/sandbox_manifest_drift.py
+	$(PYTHON) scripts/check_frontend_syntax_target.py
+	$(PYTHON) scripts/check_change_size.py --warn
+	$(PYTHON) scripts/check_metric_collectable.py --warn
+	$(PYTHON) scripts/check-secrets.py
+	$(PYTHON) scripts/check_comment_hygiene.py
+	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
@@ -103,7 +104,9 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 		tests/scripts/test_check_change_size.py \
 		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
-		tests/scripts/test_check_secrets_sql_literals.py
+		tests/scripts/test_check_secrets_sql_literals.py \
+		tests/scripts/test_check_import_boundaries.py \
+		tests/scripts/test_check_comment_hygiene.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

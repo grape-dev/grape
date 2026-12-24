@@ -1,5 +1,6 @@
 """Organization demand cross-repo dispatch APIs (Issue #2112)."""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
@@ -47,6 +48,7 @@ class CreateDispatchBody(BaseModel):
 
 @router.post("/{org_id}/dispatches", operation_id="org_dispatches_create",
              summary="Create organization cross-repo dispatch")
+@audited
 async def create(org_id: str, body: CreateDispatchBody,
                  user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
@@ -180,6 +182,7 @@ def detail(org_id: str, dispatch_id: str,
 
 @router.post("/{org_id}/dispatches/{dispatch_id}/cancel",
              operation_id="org_dispatches_cancel", summary="Cancel organization dispatch")
+@audited
 def cancel(org_id: str, dispatch_id: str,
            user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
@@ -189,6 +192,7 @@ def cancel(org_id: str, dispatch_id: str,
 
 @router.post("/{org_id}/dispatches/{dispatch_id}/targets/{repo_key:path}/retry",
              operation_id="org_dispatches_target_retry", summary="Retry failed dispatch target")
+@audited
 async def retry(org_id: str, dispatch_id: str, repo_key: str,
                 user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
