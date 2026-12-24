@@ -9,6 +9,11 @@ import {
   keyRowScopes,
 } from './helpers.js'
 
+// 数值五源（架构守护 B2，Issue #7909，docs/issue-7909/pending-values.md）：/authz/effective
+// 页内并发上限；单位=同时在途请求数，边界=超出的请求在 limitedEffective() 内 FIFO 排队不丢弃。
+// 当前值 6 取自 Chromium 每源 HTTP/1.1 连接默认上限 kNormal=6（net/socket/client_socket_pool_manager.cc，
+// https://chromium.googlesource.com/chromium/src/+/refs/heads/main/net/socket/client_socket_pool_manager.cc）。
+// 未做目标浏览器加载实测：<undecided: 需要 /authz/effective 扇出规模与耗时实测以收敛并发上限>。
 const MAX_EFFECTIVE_CONCURRENCY = 6
 
 /** 个人 API Key 授权编辑：加载绑定/范围、切换详情、保存/撤销授权。 */
