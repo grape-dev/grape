@@ -474,13 +474,13 @@ install_dir = sys.argv[1]
 sys.path.insert(0, install_dir)
 modules = (
     "src.kernel.config",
-    "src.kernel.lock",                       # branch_guard 租约依赖（Issue #2028）
-    "src.lock",                              # 存量别名入口（老导入方，Issue #2292）
+    "src.kernel.lock",
+    "src.lock",
     "src.kernel.session_manager",
     "src.domains.runtime.engine.agent",
     "src.domains.runtime.engine.branch_guard",
-    "src.domains.runtime.vcs.api_client",    # PR 查询依赖（Issue #2923）
-    "src.kernel.otel",                       # worker 侧埋点依赖（零第三方依赖，canonical 入口）
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
 )
 missing = []
 for name in modules:
@@ -1064,7 +1064,7 @@ import sys
 sys.path.insert(0, '$INSTALL_DIR')
 try:
     from src.domains.runtime.engine.codearts import write_trust_settings
-except ImportError:  # M0 之前的包，函数仍在 agents 命名空间
+except ImportError:
     from src.domains.runtime.agents.codearts import write_trust_settings
 write_trust_settings('$_oc_data', ['$INSTALL_DIR', '$_oc_tasks'])
 " && log "codearts folder trust configured (write_trust_settings: trustedFolders += $INSTALL_DIR)" && return 0

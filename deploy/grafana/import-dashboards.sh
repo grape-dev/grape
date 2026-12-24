@@ -133,7 +133,7 @@ ds_map = {"prometheus": prom, "loki": loki, "tempo": tempo}
 doc = json.load(open(src, encoding="utf-8"))
 rules = doc.get("rules", doc if isinstance(doc, list) else [])
 for r in rules:
-    r["folderUID"] = fuid            # 只在内存里改，不写回 repo 文件
+    r["folderUID"] = fuid
     for item in r.get("data", []):
         uid = item.get("datasourceUid")
         if uid in ds_map:

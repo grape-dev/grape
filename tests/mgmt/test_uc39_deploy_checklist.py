@@ -59,7 +59,7 @@ def test_uc39_2_plaintext_both_shapes_fail(tmp_path):
     conn.execute("INSERT INTO user_credentials VALUES (?,?,?,?,?,?)",
                  ("u2", 1, "probe_json", '{"token": "x"}', "t", "t"))
     conn.execute("INSERT INTO user_credentials VALUES (?,?,?,?,?,?)",
-                 ("u3", 1, "probe_bare", "ghp_AbCdEf1234567890abcdefABCDEF1234", "t", "t"))
+                 ("u3", 1, "probe_bare", "ghp_" + "AbCdEf1234567890abcdefABCDEF1234", "t", "t"))
     conn.execute("INSERT INTO grape_t_repo_credentials VALUES (?,?,?,?)",
                  ("uc39-r1-uuid", "gitee:o/r", "bot", "gho_Xx...cdef"))
     conn.commit()

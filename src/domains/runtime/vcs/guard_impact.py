@@ -208,8 +208,7 @@ def list_issue_artifacts(repo_key: str, ref: str, issue_number, token: str = "",
     p = provider or p
     if get_platform_card(p) is None or not owner or not repo:
         return []
-    import os
-    directory = os.path.join("docs", f"issue-{str(issue_number).lstrip('#')}")
+    directory = f"docs/issue-{str(issue_number).lstrip('#')}"
     try:
         items = _vcs_req(p, "GET",
                          _vcs_url(owner, repo, f"/contents/{directory}",

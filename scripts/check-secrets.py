@@ -116,14 +116,6 @@ def scan_sql_secret_literals(text: str) -> list[tuple]:
 
 
 ALLOW_MARK = "secrets-check: allow"
-ALLOW_TOKENS = {
-    "AKIAIOSFODNN7EXAMPLE",
-    "HPUA1RGZONSTYDPQLPZR",
-    "AK: HPUA1RGZONSTYDPQLPZR",
-    "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-    "ghp_AbCdEf1234567890abcdefABCDEF1234",
-    "-----BEGIN RSA PRIVATE KEY-----",
-}
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "release", "staging", ".pytest_cache"}
 SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".woff", ".woff2", ".ttf",
             ".zip", ".gz", ".tar", ".whl", ".pyc", ".pdf", ".so", ".bin", ".map"}
@@ -167,7 +159,7 @@ def scan(rel_paths: list) -> list:
                 continue
             for rx, desc in PATTERNS:
                 m = rx.search(line)
-                if m and m.group(0) not in ALLOW_TOKENS:
+                if m:
                     snippet = line.strip()
                     tok = m.group(0)
                     masked = tok[:10] + "…" if len(tok) > 12 else tok

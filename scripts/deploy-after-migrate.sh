@@ -40,7 +40,7 @@ else
 import sys
 try:
     from src.api.db_setup import init_database
-except Exception as exc:  # noqa: BLE001
+except Exception as exc:
     print(f"[FAIL] 迁移入口不可用: {exc}", file=sys.stderr)
     sys.exit(3)
 init_database()

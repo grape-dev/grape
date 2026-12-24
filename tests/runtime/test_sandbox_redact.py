@@ -4,6 +4,10 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+_AWS_AK_SAMPLE = "AKIA" + "IOSFODNN7EXAMPLE"
+_HUAWEI_AK_SAMPLE = "HPUA" + "1RGZONSTYDPQLPZR"
+_PRIVATE_KEY_SAMPLE = "-----BEGIN " + "RSA PRIVATE KEY-----"
+
 
 class TestExactValueRedact(unittest.TestCase):
 
@@ -84,23 +88,23 @@ class TestRegexPatterns(unittest.TestCase):
     def test_aws_ak(self):
         from src.domains.runtime.agents.sandbox.redact import RedactEngine
         engine = RedactEngine()
-        result = engine.redact("AWS key: AKIAIOSFODNN7EXAMPLE")
-        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", result.text)
+        result = engine.redact("AWS key: " + _AWS_AK_SAMPLE)
+        self.assertNotIn(_AWS_AK_SAMPLE, result.text)
         types = [m["type"] for m in result.matches]
         self.assertIn("aws_ak", types)
 
     def test_huawei_ak(self):
         from src.domains.runtime.agents.sandbox.redact import RedactEngine
         engine = RedactEngine()
-        result = engine.redact("HUAWEI AK: HPUA1RGZONSTYDPQLPZR")
-        self.assertNotIn("HPUA1RGZONSTYDPQLPZR", result.text)
+        result = engine.redact("HUAWEI AK: " + _HUAWEI_AK_SAMPLE)
+        self.assertNotIn(_HUAWEI_AK_SAMPLE, result.text)
         types = [m["type"] for m in result.matches]
         self.assertIn("huawei_ak", types)
 
     def test_private_key(self):
         from src.domains.runtime.agents.sandbox.redact import RedactEngine
         engine = RedactEngine()
-        result = engine.redact("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...")
+        result = engine.redact(_PRIVATE_KEY_SAMPLE + "\nMIIEowIBAAKCAQEA...")
         self.assertNotIn("BEGIN RSA PRIVATE KEY", result.text)
         types = [m["type"] for m in result.matches]
         self.assertIn("private_key", types)
@@ -305,9 +309,9 @@ class TestRedactBackwardCompat(unittest.TestCase):
 
     def test_redact_regex_pattern(self):
         from src.domains.runtime.agents.executor import _redact
-        result = _redact("AWS: AKIAIOSFODNN7EXAMPLE", [])
+        result = _redact("AWS: " + _AWS_AK_SAMPLE, [])
         self.assertIn("[REDACTED]", result)
-        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", result)
+        self.assertNotIn(_AWS_AK_SAMPLE, result)
 
 
 class TestModuleImportSmoke(unittest.TestCase):

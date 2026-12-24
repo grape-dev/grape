@@ -237,7 +237,7 @@ def _write_status(payload):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as _f:
             json.dump(payload, _f, ensure_ascii=False, indent=2)
-    except Exception as _e:  # 状态文件写不出不应影响启动
+    except Exception as _e:
         print(f"[entrypoint] WARN: cannot write engine status file {path}: {_e}", file=sys.stderr)
 
 if mid.startswith(pid + "/"):
@@ -275,7 +275,7 @@ if base and not no_list:
                         f"check LLM_BASE_URL (it must include the /v1 suffix if the API uses one)")
         elif code is not None:
             disc_err = f"http_{code} - {base.rstrip('/')}/models returned HTTP {code}"
-        elif kind in ("URLError", "HTTPError", "timeout", "TimeoutError", "socket.timeout"):  # noqa: E501
+        elif kind in ("URLError", "HTTPError", "timeout", "TimeoutError", "socket.timeout"):
             disc_err = f"unreachable - cannot reach {base} ({detail}); check the URL and outbound network"
         else:
             disc_err = f"discovery_failed - {kind}: {detail}"
