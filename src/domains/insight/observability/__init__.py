@@ -1418,6 +1418,29 @@ def record_runtime_env_contract_not_applicable(backend: str = "", agent_type: st
         *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
 
 
+ENGINE_EXIT_METRIC = "grape_engine_exit_total"
+
+ENGINE_EXIT = Counter(
+    ENGINE_EXIT_METRIC,
+    "Engine non-zero exits by kind (killed=-9/-15 platform kill vs crash=engine "
+    "own failure), backend and agent_type (Issue #6743). stderr_empty=true marks "
+    "the crash-without-last-words form (exit!=0 with empty stderr) — the "
+    "unattributable failure that needs its own alerting.",
+    ["kind", "backend", "agent_type", "stderr_empty"],
+    registry=registry,
+)
+
+
+def record_engine_exit_metric(backend: str = "", agent_type: str = "",
+                              kind: str = "", stderr_empty: bool = False) -> None:
+    """记一次引擎非零退出（标签截断 + 缺省归 unknown：不丢数、不加高基数标签）。"""
+    k = (kind or "").strip().lower()[:16] or "unknown"
+    b = (backend or "").strip().lower()[:40] or "unknown"
+    a = (agent_type or "").strip().lower()[:40] or "unknown"
+    ENGINE_EXIT.labels(kind=k, backend=b, agent_type=a,
+                       stderr_empty="true" if stderr_empty else "false").inc()
+
+
 # ===== 认证就绪标记发布（Issue #6562）=====
 # 只记「发布结果」，不记凭据值：channel=file/env，reason=ok/no_token/file_not_returned/
 # file_unusable。低基数字典值，repo/issue 号不进标签。
