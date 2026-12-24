@@ -1885,6 +1885,65 @@ def _group_read_failed(group_map) -> bool:
     return isinstance(group_map, dict) and "__read_error__" in group_map
 
 
+def _events_filter(repo_keys: list[str], numbers: "list[str] | None" = None):
+    """构造 events 聚合公共过滤子句与参数；编号集合为空返回 None（零 SQL）。"""
+    if numbers is not None and not numbers:
+        return None
+    if numbers is not None:
+        from src.kernel.issue_ident import issue_id_candidates
+        _iids: list = []
+        for _n in numbers:
+            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
+        if not _iids:
+            return None
+        _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
+        _num_params = _iids
+    else:
+        _num_clause = ""
+        _num_params = []
+    placeholders = ",".join("?" * len(repo_keys))
+    where = f"repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC"
+    return where, list(repo_keys) + _num_params
+
+
+def _fetch_event_rows(repo_keys: list[str], numbers: "list[str] | None",
+                      select_fn, log_label: str, on_rows=None):
+    built = _events_filter(repo_keys, numbers)
+    if built is None:
+        return None
+    where_sql, params = built
+    rows: list = []
+    read_failed = False
+    ctx: dict = {}
+    with runtime_read(_rt_db) as c:
+        try:
+            c.execute(f"SELECT {select_fn(c)} FROM events WHERE {where_sql}", params)
+            rows = c.fetchall()
+            if on_rows is not None:
+                ctx = on_rows(c, rows) or {}
+        except Exception as _db_err:
+            rows = []
+            read_failed = True
+            log.warning(f"{log_label} (repo_keys={repo_keys}): {_db_err}")
+    return rows, read_failed, ctx
+
+
+def _group_event_rows(rows: list, repo_keys: list[str], item_mapper) -> "IssueEventGroups":
+    out = IssueEventGroups()
+    for r in rows:
+        mapped = item_mapper(r)
+        if mapped is None:
+            continue
+        _entity_type, _row_repo_key, _iid, item = mapped
+        if _entity_type == "pull_request":
+            continue
+        n = _issue_group_key(_row_repo_key or (repo_keys[0] if repo_keys else ""), _iid)
+        if not n:
+            continue
+        out.setdefault(n, []).append(item)
+    return out
+
+
 def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = None) -> "IssueEventGroups":
     """仓库内 issue → events 列表（seq 升序，IssueEventGroups 带 read_failed 标记）。
 
@@ -1903,77 +1962,48 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
     Issue #6621 的任务状态投影不在此聚合：只有需要它的出口（issues detail）另行调用
     `_attach_event_task_status`，避免列表/标题/存在性判定等出口也去查 agent_tasks。
     """
-    from src.kernel.session_manager import db, db_lock
-    import json as _json
-    out = IssueEventGroups()
-    _read_failed = False
-    placeholders = ",".join("?" * len(repo_keys))
-    _num_clause = ""
-    _num_params: list = []
-    if numbers is not None:
-        # Issue #4162（QA round-14 N2②）：收窄查询兼容历史裸 N 行——候选集经内核
-        # issue_id_candidates（#n 与裸 n 双形态；归一化规则只在内核，路由层不内联）。
-        from src.kernel.issue_ident import issue_id_candidates
-        _iids: list = []
-        for _n in numbers:
-            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
-        if not _iids:
-            return IssueEventGroups()
-        _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
-        _num_params = _iids
-    with runtime_read(_rt_db) as c:
-        try:
-            # Issue #1938：补取 result 列（与事件列表/详情/PR 订阅三处调用点同口径），
-            # 供 fetch_display_meta 兜底识别存量（#587 时代）补偿记录的历史固定文案。
-            # 列序固定：0 seq … 8 created_at、9 entity_type（#252 PR 事件过滤）、
-            # 10 runtime、11 skill、12 result、13 completed_at（Issue #2050：
-            # 详情 view 的停滞判定要读末段完成时间，缺这列会让 stall_state 恒为 unknown）；
-            # 14 repo_key（Issue #4341：归组键的平台前缀来源）、15 exit_code、
-            # 16 failure_info（Issue #4902：事件级终态语义输入）。
-            # 本视图不取 structured_output/agent_logs（Issue 列表一次加载全仓库事件，
-            # 不加载整份执行日志）。
-            # Issue #4902 复审：failure_info 为后加列，存量库可能缺失——与事件写入
-            # 路径同口径做列存在性探测，缺失时以 NULL 占位保持列序稳定。
-            # started_at 追加在末尾（列序 17），供 Issue #6621 的 status_updated_at 取
-            # running 状态的写回时点，不改动既有列位。
-            from src.domains.runtime.event_store import _events_column_exists
-            _fi_select = ("failure_info"
-                          if _events_column_exists(c, "failure_info")
-                          else "NULL AS failure_info")
-            c.execute(
-                f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
-                f"created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
-                f"exit_code, {_fi_select}, started_at "
-                f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC",
-                repo_keys + _num_params)
-            rows = c.fetchall()
-            # Issue #1938：补偿归因（Issue 流水线/处理记录同口径标注）
-            from src.domains.runtime.engine import cascade as _cascade
-            _cascade_map = _cascade.fetch_display_meta(
-                c, [r[0] for r in rows], {r[0]: (r[12] or "") for r in rows}) if rows else {}
-        except Exception as _db_err:
-            rows = []
-            _cascade_map = {}
-            # Issue #4162（QA round-14 N2）：DB 读失败显式置 read_failed——
-            # 不再把读失败静默空化（0 条假阴性），消费方经 _group_read_failed 区分。
-            _read_failed = True
-            try:
-                log.warning(f"events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
-            except Exception:
-                pass
-        from src.domains.runtime.agents.failure_info import (
-            failure_info_for_status, parse_failure_info)
+    def _select(c):
+        # Issue #1938：补取 result 列（与事件列表/详情/PR 订阅三处调用点同口径），
+        # 供 fetch_display_meta 兜底识别存量（#587 时代）补偿记录的历史固定文案。
+        # 列序固定：0 seq … 8 created_at、9 entity_type（#252 PR 事件过滤）、
+        # 10 runtime、11 skill、12 result、13 completed_at（Issue #2050：
+        # 详情 view 的停滞判定要读末段完成时间，缺这列会让 stall_state 恒为 unknown）；
+        # 14 repo_key（Issue #4341：归组键的平台前缀来源）、15 exit_code、
+        # 16 failure_info（Issue #4902：事件级终态语义输入）。
+        # 本视图不取 structured_output/agent_logs（Issue 列表一次加载全仓库事件，
+        # 不加载整份执行日志）。
+        # Issue #4902 复审：failure_info 为后加列，存量库可能缺失——与事件写入
+        # 路径同口径做列存在性探测，缺失时以 NULL 占位保持列序稳定。
+        # started_at 追加在末尾（列序 17），供 Issue #6621 的 status_updated_at 取
+        # running 状态的写回时点，不改动既有列位。
+        from src.domains.runtime.event_store import _events_column_exists
+        _fi_select = ("failure_info"
+                      if _events_column_exists(c, "failure_info")
+                      else "NULL AS failure_info")
+        return (
+            "seq, issue_id, event_type, agent_type, title, actor, summary, status, "
+            "created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
+            f"exit_code, {_fi_select}, started_at")
+
+    def _on_rows(c, rows):
+        # Issue #1938：补偿归因（Issue 流水线/处理记录同口径标注）
+        from src.domains.runtime.engine import cascade as _cascade
+        return {
+            "cascade_map": _cascade.fetch_display_meta(
+                c, [r[0] for r in rows], {r[0]: (r[12] or "") for r in rows}) if rows else {},
+        }
+
+    fetched = _fetch_event_rows(repo_keys, numbers, _select, "events aggregate read failed",
+                                on_rows=_on_rows)
+    if fetched is None:
+        return IssueEventGroups()
+    rows, _read_failed, ctx = fetched
+    _cascade_map = ctx.get("cascade_map") or {}
+    from src.domains.runtime.agents.failure_info import failure_info_for_status
     from src.domains.runtime.engine.finish_reason import terminal_fields
-    for r in rows:
+
+    def _mapper(r):
         iid = r[1]
-        _entity_type = r[9] if len(r) > 9 else ""
-        # Issue #252: PR 事件不混入 issue 分组
-        if _entity_type == "pull_request":
-            continue
-        # 行 repo_key 优先（老库/伪游标无该列时退回查询键，仍是平台前缀语义）
-        n = _issue_group_key((r[14] if len(r) > 14 else "") or (repo_keys[0] if repo_keys else ""), iid)
-        if not n:
-            continue
         item = {
             "seq": r[0], "event_type": r[2], "agent_type": r[3] or "",
             "title": r[4] or r[2], "actor": r[5] or "",
@@ -2014,56 +2044,43 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
         item["cascade"] = _cm
         item["result_kind"] = _cm.get("result_kind", "agent")
         item["is_agent_conclusion"] = _cm.get("is_agent_conclusion", True)
-        out.setdefault(n, []).append(item)
+        return (
+            r[9] if len(r) > 9 else "",
+            r[14] if len(r) > 14 else "",
+            iid,
+            item,
+        )
+
+    out = _group_event_rows(rows, repo_keys, _mapper)
     out.read_failed = _read_failed
     return out
 
 
 def _list_events_by_issue(repo_keys: list[str], numbers=None) -> "IssueEventGroups":
     """列表页专用轻量事件聚合：只取计数/最新事件所需列，不读 result/payload。"""
-    out = IssueEventGroups()
-    if numbers is not None and not numbers:
-        return out
-    placeholders = ",".join("?" * len(repo_keys))
-    _num_clause = ""
-    _num_params: list = []
-    if numbers is not None:
-        from src.kernel.issue_ident import issue_id_candidates
-        _iids: list = []
-        for _n in numbers:
-            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
-        if not _iids:
-            return out
-        _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
-        _num_params = _iids
-    _read_failed = False
-    with runtime_read(_rt_db) as c:
-        try:
-            c.execute(
-                f"SELECT seq, issue_id, event_type, title, status, created_at, "
-                f"entity_type, repo_key FROM events "
-                f"WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} "
-                f"ORDER BY seq ASC",
-                repo_keys + _num_params)
-            rows = c.fetchall()
-        except Exception as _db_err:
-            rows = []
-            _read_failed = True
-            log.warning(f"list events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
-    for r in rows:
-        if len(r) > 6 and r[6] == "pull_request":
-            continue
-        _rk = (r[7] if len(r) > 7 and r[7] else (repo_keys[0] if repo_keys else ""))
-        n = _issue_group_key(_rk, r[1])
-        if not n:
-            continue
-        out.setdefault(n, []).append({
-            "seq": r[0],
-            "event_type": r[2],
-            "title": r[3] or r[2],
-            "status": r[4],
-            "created_at": normalize_event_time(r[5]),
-        })
+    def _select(_c):
+        return "seq, issue_id, event_type, title, status, created_at, entity_type, repo_key"
+
+    fetched = _fetch_event_rows(repo_keys, numbers, _select, "list events aggregate read failed")
+    if fetched is None:
+        return IssueEventGroups()
+    rows, _read_failed, _ctx = fetched
+
+    def _mapper(r):
+        return (
+            r[6] if len(r) > 6 else "",
+            r[7] if len(r) > 7 else "",
+            r[1],
+            {
+                "seq": r[0],
+                "event_type": r[2],
+                "title": r[3] or r[2],
+                "status": r[4],
+                "created_at": normalize_event_time(r[5]),
+            },
+        )
+
+    out = _group_event_rows(rows, repo_keys, _mapper)
     out.read_failed = _read_failed
     return out
 
@@ -2221,6 +2238,11 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
 _ATTACH_TTL = 15.0
+
+
+def _attach_cache_clear() -> None:
+    with _ATTACH_LOCK:
+        _ATTACH_CACHE.clear()
 
 
 def _issue_attachment_targets(repo_keys: list[str]) -> list[tuple[str, str]]:
@@ -5493,8 +5515,7 @@ async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
     safe_name = f"{uuid.uuid4().hex}{ext}"
     dir_name = str(issue_number) if issue_number else "pending"
     url = _attach_save(owner, rname, dir_name, safe_name, content)
-    with _ATTACH_LOCK:
-        _ATTACH_CACHE.clear()
+    _attach_cache_clear()
     log.info(f"Issue attachment uploaded: issue={issue_id} file={original_name} -> {safe_name} ({len(content)} bytes)")
     # Issue #648：已建单附件（issue_number 目录）同步「## 附件」链接清单评论到 VCS issue（best-effort 过渡方案）
     if issue_number:
@@ -5597,8 +5618,7 @@ def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(r
     owner, rname = split_owner_repo(repo_key)
     dir_name = str(issue_number) if issue_number else "pending"
     if _attach_delete(owner, rname, dir_name, filename):
-        with _ATTACH_LOCK:
-            _ATTACH_CACHE.clear()
+        _attach_cache_clear()
         log.info(f"Issue attachment deleted: issue={issue_id} file={filename}")
         return {"ok": True, "message": "已删除"}
     raise HTTPException(status_code=404, detail={"code": 404, "message": "附件不存在"})
@@ -5937,25 +5957,33 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
                 _part)
             _rows.extend(c.fetchall())
     _total_after = _runtime_status_write_gen()
+    _fresh = {i: None for i in _ids}
+    for _r in _rows:
+        _fresh[int(_r[0])] = issue_status_text(_r[1])
     with _issue_status_snapshot_lock:
+        _stable = _total_after == _total
         if not _reuse:
-            # 整窗重建：本次未回读到的主键记 None（行已删除，恒判漂移 → 重算）
-            _issue_status_snapshot["data"] = {i: None for i in _ids}
-            _issue_status_snapshot["ts"] = _now
-            _issue_status_snapshot["changes"] = _total_after
-            for _r in _rows:
-                _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
-        elif _total_after == _total:
+            if _stable:
+                # 整窗重建：仅在读前/读后写代一致时写入快照，避免把读窗口内
+                # 已提交写入之前的旧行集打上新写代（Issue #4022 写后即读）。
+                _issue_status_snapshot["data"] = dict(_fresh)
+                _issue_status_snapshot["ts"] = _now
+                _issue_status_snapshot["changes"] = _total_after
+                return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
+            # 读窗口内有写入（写代变化）→ 作废窗口，本次直接返回刚读到的行集。
+            _issue_status_snapshot["ts"] = 0.0
+            return _fresh
+        if _stable:
             # 仅补查快照缺失的主键（新翻页）且窗口内无写入 → 合并，窗口不变
             for _r in _rows:
                 _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
             for i in _queried:
                 if i not in _issue_status_snapshot["data"]:
                     _issue_status_snapshot["data"][i] = None
-        else:
-            # 补查期间有写入（写代变化）→ 作废窗口，下一次核对整窗刷新
-            _issue_status_snapshot["ts"] = 0.0
-        return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
+            return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
+        # 补查期间有写入（写代变化）→ 作废窗口，既往快照不可信，返回本次回读行集。
+        _issue_status_snapshot["ts"] = 0.0
+        return _fresh
 
 
 def _cached_list_is_current(payload) -> bool:

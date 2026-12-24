@@ -27,12 +27,12 @@
 - 缓存失效触发点缺失：PR 失败处置写入未清 `_PR_SUB_CACHE`，附件上传/删除未清 `_ATTACH_CACHE`；schema 探测并发冷 miss 无单飞。
 
 ## 本单改动
-- 新增 `_list_events_by_issue()`：列表专用事件聚合仅取 `seq/issue_id/event_type/title/status/created_at/entity_type/repo_key`，不读 `result/payload/failure_info`，不解析终端/级联；空编号零 SQL；读失败保留 `read_failed` 标记。
+- 新增 `_list_events_by_issue()`：列表专用事件聚合仅取 `seq/issue_id/event_type/title/status/created_at/entity_type/repo_key`，不读 `result/payload/failure_info`，不解析终端/级联；空编号零 SQL；读失败保留 `read_failed` 标记；与 `_group_events_by_issue()` 共享查询构造与分组 helper，仅列投影/行映射不同。
 - 新增 `_repo_live_keys()`：repo_key 存在性合并为一次 `runtime_read` 查询（无 `db_lock`）。
-- `_issue_status_by_ids()` / `_get_issue_title()` / 附件顶点 issue 行读取迁 `runtime_read`。
+- `_issue_status_by_ids()` / `_get_issue_title()` / 附件顶点 issue 行读取迁 `runtime_read`；状态快照仅在读前/读后写代一致时写入，不一致作废窗口，保持写后即读。
 - `_query_tasks()` 主查询补 `stage/scene_id` 列（兼容旧行形态），消除第二次 issue 查询；`_issue_stage_map()` 在 `issue` 表已覆盖全部编号时跳过 `issue_state` 兜底。
 - PR 处置写入清 `_PR_SUB_CACHE`；附件上传/删除清 `_ATTACH_CACHE`。
-- `schema_probe.column_exists()` 同键并发冷 miss 单飞，仅探测一次；失效清 in-flight 表。
+- `schema_probe.column_exists()` 同键并发冷 miss 单飞，仅探测一次；探测失败/失效后等待者循环 claim 重新登记，失效先唤醒等待者再清 in-flight 表。
 - 静态门禁 `configs/read_path_lock_baseline.json` 收紧（246 → 242）。
 
 ## 验收口径

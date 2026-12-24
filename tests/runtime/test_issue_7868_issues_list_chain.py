@@ -1,11 +1,13 @@
 """Issue #7868：/api/issues 列表链四类根因治理回归。
 
 覆盖：
-- 读路径去进程级 db_lock（repo key 探测 / 状态回读 / 标题读取 / 附件查询）；
+- 读路径去进程级 db_lock（repo key 探测 / 状态回读 / 标题读取 / 附件查询），
+  并经 list_repo_issues 端到端用真实 db_lock 持有状态观测；
+- 状态快照读前/读后写代一致性校验（写后即读）；
 - 列表事件聚合仅取轻量列（不读 result/payload/failure_info），空编号集合零 SQL；
 - issue 表已覆盖编号时跳过 issue_state 兜底查询（减少串行 SQL）；
-- schema_probe 同键并发冷 miss 单飞，只探测一次；
-- 缓存失效触发点：schema 缓存失效后重新探测。
+- 缓存失效触发点：PR 处置清 _PR_SUB_CACHE、附件上传/删除清 _ATTACH_CACHE；
+- schema_probe 同键并发冷 miss 单飞、失败后等待者重探、失效唤醒等待者。
 """
 from __future__ import annotations
 
@@ -32,7 +34,8 @@ def _mk_db():
             scene_user_id INTEGER, allow_scene_override INTEGER, org_id TEXT, created_by TEXT,
             status TEXT, title TEXT, task_description TEXT, user_id INTEGER,
             completed_reason TEXT, created_at TEXT, completed_at TEXT, parent_issue_number INTEGER,
-            conversation_id TEXT, vcs_exists INTEGER, vcs_checked_at TEXT, carried_context TEXT
+            conversation_id TEXT, vcs_exists INTEGER, vcs_checked_at TEXT, carried_context TEXT,
+            review_refs TEXT
         );
         CREATE TABLE issue_state (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,7 +47,20 @@ def _mk_db():
             seq INTEGER PRIMARY KEY, issue_id TEXT, event_type TEXT, agent_type TEXT,
             title TEXT, actor TEXT, summary TEXT, status TEXT, created_at TEXT,
             entity_type TEXT, runtime TEXT, skill TEXT, result TEXT, completed_at TEXT,
-            repo_key TEXT, exit_code INTEGER, failure_info TEXT, started_at TEXT, payload TEXT
+            repo_key TEXT, exit_code INTEGER, failure_info TEXT, started_at TEXT, payload TEXT,
+            scene_id TEXT
+        );
+        CREATE TABLE agent_tasks (
+            id TEXT PRIMARY KEY, event_seq INTEGER, status TEXT, created_at TEXT,
+            started_at TEXT, completed_at TEXT, repo_key TEXT, issue_id TEXT
+        );
+        CREATE TABLE grape_t_pr_failure_disposition (
+            id TEXT PRIMARY KEY, repo_key TEXT, pr_number INTEGER, event_seq INTEGER,
+            scene_id TEXT, action TEXT, reason TEXT, evidence TEXT, actor TEXT, created_at TEXT
+        );
+        CREATE TABLE grape_t_pr_intervention_ticket (
+            id TEXT PRIMARY KEY, repo_key TEXT, pr_number INTEGER, event_seq INTEGER,
+            scene_id TEXT, action TEXT, issue_number TEXT, actor TEXT, created_at TEXT
         );
         """
     )
@@ -78,6 +94,9 @@ def env(monkeypatch):
         def cursor(self):
             return _cursor()
 
+        def commit(self):
+            conn.commit()
+
     proxy = _Proxy()
 
     @contextlib.contextmanager
@@ -94,7 +113,16 @@ def env(monkeypatch):
     monkeypatch.setattr(ic, "runtime_read", _runtime_read)
     monkeypatch.setattr(ri, "_rt_db", proxy)
     monkeypatch.setattr(ic, "_rt_db", proxy)
+    from src.domains.runtime import schema_probe
+    schema_probe.invalidate_schema_cache("case-7868-fixture")
+    ri._pr_sub_cache_clear()
+    with ri._ATTACH_LOCK:
+        ri._ATTACH_CACHE.clear()
     yield _Env(conn, sqls)
+    schema_probe.invalidate_schema_cache("case-7868-fixture")
+    ri._pr_sub_cache_clear()
+    with ri._ATTACH_LOCK:
+        ri._ATTACH_CACHE.clear()
     conn.set_trace_callback(None)
     conn.close()
 
@@ -186,36 +214,90 @@ def test_stage_map_skips_redundant_fallback_when_issue_table_covers_all(env):
     assert fallback["99"]["stage"] == "sre"
 
 
+def _observe_real_db_lock(monkeypatch, modules):
+    """记录进入 runtime_read 时真实进程级 db_lock 是否被当前线程持有。"""
+    import src.kernel.session_manager as sm
+    held: list[bool] = []
+    for mod in modules:
+        _orig = mod.runtime_read
+
+        @contextlib.contextmanager
+        def _observed(_db, _orig=_orig):
+            held.append(sm.db_lock._is_owned())
+            with _orig(_db) as c:
+                yield c
+
+        monkeypatch.setattr(mod, "runtime_read", _observed)
+    return held
+
+
+def _patch_list_dependencies(monkeypatch, ri, ic, *, real_pr_cache: bool = False):
+    monkeypatch.setattr(ri, "_repo_keys_of", lambda owner, repo: [RK])
+    monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda user, keys: None)
+    monkeypatch.setattr(ri, "guard_repo_read", lambda user, perm, full: None)
+    monkeypatch.setattr(ri, "_repo_scene_options", lambda owner, repo, q="": [])
+    monkeypatch.setattr(ri, "_issue_attachments_batch", lambda repo_keys: {})
+    monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: 1)
+    monkeypatch.setattr(ic, "_nicknames_by_usernames", lambda usernames: {})
+    import src.domains.mgmt.public as mgmt_public
+    monkeypatch.setattr(mgmt_public, "get_repo_scene", lambda repo_key: "")
+    import src.domains.runtime.scene_name_resolve as scene_name_resolve
+    monkeypatch.setattr(scene_name_resolve, "resolve_scene_name", lambda *a, **k: ("", "none"))
+    if not real_pr_cache:
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda *a, **k: [])
+
+
+def _list_once(ri, user_id: int):
+    return ri.list_repo_issues(
+        "org", "issue7868", status="", sort_order="desc", mode="default",
+        assignees="", creators="", q="", statuses="", scene_id="", page=1,
+        per_page=0, recent_terminal=0, include_deleted=0, include_synthetic=0,
+        user={"id": user_id})
+
+
+def test_list_repo_issues_read_paths_lock_free_with_real_db_lock(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    from src.domains.runtime import issues_center as ic
+    _seed_events(env.conn)
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status, stage, title, created_by) "
+            "VALUES (1, ?, 11, 'active', 'coding', 't11', 'u1')", (RK,))
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status, stage, title, created_by) "
+            "VALUES (2, ?, 12, 'processing', 'qa', 't12', 'u1')", (RK,))
+        env.conn.execute(
+            "INSERT INTO events (seq, issue_id, event_type, agent_type, title, status, created_at, "
+            "entity_type, repo_key, payload) VALUES (21, '#12', 'a2a_event', 'qa', '真实标题', "
+            "'running', '2026-12-01 00:04:00', '', ?, '{}')", (RK,))
+    _patch_list_dependencies(monkeypatch, ri, ic)
+    held = _observe_real_db_lock(monkeypatch, [ri, ic])
+    first = _list_once(ri, 786801)
+    assert any(it.get("issue_number") == 12 for it in first["issues"])
+    second = _list_once(ri, 786801)
+    assert [it.get("status") for it in second["issues"]] == [it.get("status") for it in first["issues"]]
+    assert held and not any(held), "列表读路径不得持有真实 db_lock"
+    held.clear()
+    assert ic._get_issue_title(RK, 12) == "真实标题"
+    assert held and not any(held), "_get_issue_title 不得持有真实 db_lock"
+
+
 def test_repo_live_keys_single_query_and_lock_free(env, monkeypatch):
     from src.domains.runtime.routes import issues as ri
-    import src.kernel.session_manager as sm
-
-    @contextlib.contextmanager
-    def _no_lock():
-        raise AssertionError("read path must not take db_lock")
-        yield
-
-    monkeypatch.setattr(sm, "db_lock", _no_lock)
     with env.conn:
         env.conn.execute(
             "INSERT INTO issue (repo_key, issue_number, status) VALUES (?,?,?)",
             (RK, 1, "active"))
     env.sqls.clear()
+    held = _observe_real_db_lock(monkeypatch, [ri])
     assert ri._repo_live_keys([RK, RK_ALT]) == [RK]
     assert len([s for s in env.sqls if "FROM issue" in s]) == 1, "repo 探测应合并为一次查询"
     assert ri._repo_live_keys(["gitcode:org/none"]) == ["gitcode:org/none"]
+    assert held and not any(held)
 
 
 def test_issue_status_by_ids_reads_without_db_lock(env, monkeypatch):
     from src.domains.runtime.routes import issues as ri
-    import src.kernel.session_manager as sm
-
-    @contextlib.contextmanager
-    def _no_lock():
-        raise AssertionError("read path must not take db_lock")
-        yield
-
-    monkeypatch.setattr(sm, "db_lock", _no_lock)
     monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: 7)
     ri._issue_status_snapshot.update({"ts": 0.0, "changes": -1, "data": {}})
     with env.conn:
@@ -226,12 +308,89 @@ def test_issue_status_by_ids_reads_without_db_lock(env, monkeypatch):
             "INSERT INTO issue (id, repo_key, issue_number, status) VALUES (2, ?, 12, 'processing')",
             (RK,))
     env.sqls.clear()
+    held = _observe_real_db_lock(monkeypatch, [ri])
     out = ri._issue_status_by_ids([1, 2])
     assert out == {1: "active", 2: "processing"}
     assert len([s for s in env.sqls if "FROM issue" in s]) == 1
+    assert ri._issue_status_snapshot["changes"] == 7
     before = len(env.sqls)
     assert ri._issue_status_by_ids([]) == {}
     assert len(env.sqls) == before
+    assert held and not any(held)
+
+
+def test_issue_status_snapshot_not_written_on_write_gen_race(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    gens = iter([5, 6])
+    monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: next(gens))
+    ri._issue_status_snapshot.update({"ts": 0.0, "changes": -1, "data": {}})
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status) VALUES (1, ?, 11, 'active')",
+            (RK,))
+    out = ri._issue_status_by_ids([1])
+    assert out == {1: "active"}
+    assert ri._issue_status_snapshot["ts"] == 0.0, "读窗口写代变化必须作废快照"
+    assert ri._issue_status_snapshot["changes"] != 6
+    assert 1 not in ri._issue_status_snapshot["data"]
+
+
+def test_pr_disposition_invalidates_pr_sub_cache_end_to_end(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    from src.domains.runtime import issues_center as ic
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO events (seq, issue_id, event_type, agent_type, title, status, "
+            "created_at, entity_type, repo_key, result, scene_id, payload) "
+            "VALUES (40, '#pr_4321_scene7868', 'a2a_event', 'qa', 'PR 失败', 'failed', "
+            "'2026-12-01 00:05:00', '', ?, 'boom', 'scene7868', '{}')", (RK,))
+    _patch_list_dependencies(monkeypatch, ri, ic, real_pr_cache=True)
+    first = _list_once(ri, 786802)
+    pr1 = [it for it in first["issues"] if it.get("is_pr_event") and int(it.get("number") or 0) == 4321]
+    assert pr1 and pr1[0]["status"] == "failed"
+    assert ri._PR_SUB_CACHE, "首次列表应写入 PR 订阅缓存"
+    monkeypatch.setattr(ri, "_user_can_manage_repo", lambda repo_keys, user: True)
+    monkeypatch.setattr(
+        ri, "_pr_failed_event_row",
+        lambda repo_keys, pr_number, event_seq: (event_seq, "#pr_4321_scene7868", "failed", "scene7868"))
+    body = ri._PrDispositionBody(
+        event_seq=40, action="mark_disposed", reason="verified", evidence="", scene_id="scene7868")
+    ri.register_pr_disposition("org", "issue7868", 4321, body, user={"id": 1, "username": "u"})
+    assert ri._PR_SUB_CACHE == {}, "PR 处置写入后必须清空 _PR_SUB_CACHE"
+    second = _list_once(ri, 786803)
+    pr2 = [it for it in second["issues"] if it.get("is_pr_event") and int(it.get("number") or 0) == 4321]
+    assert pr2 and pr2[0]["status"] == "disposed"
+
+
+def test_attachment_upload_and_delete_clear_attach_cache(env, monkeypatch):
+    import asyncio
+    from src.domains.runtime.routes import issues as ri
+    from src.domains.runtime import issues_center as ic
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status) VALUES (7, ?, 0, 'active')",
+            (RK,))
+    held = _observe_real_db_lock(monkeypatch, [ri])
+
+    class _Upload:
+        filename = "note.txt"
+
+        async def read(self):
+            return b"hello"
+
+    monkeypatch.setattr(ic, "_attach_save", lambda *a, **k: "https://example.com/note.txt")
+    with ri._ATTACH_LOCK:
+        ri._ATTACH_CACHE[("stale",)] = (0.0, {})
+    asyncio.run(ri.upload_issue_attachment(7, _Upload(), user={"id": 1}))
+    assert ri._ATTACH_CACHE == {}, "附件上传后必须清空 _ATTACH_CACHE"
+
+    monkeypatch.setattr(ic, "_attach_delete", lambda *a, **k: True)
+    with ri._ATTACH_LOCK:
+        ri._ATTACH_CACHE[("stale",)] = (0.0, {})
+    out = ri.delete_issue_attachment(7, "a" * 32 + ".txt", user={"id": 1})
+    assert out["ok"] is True
+    assert ri._ATTACH_CACHE == {}, "附件删除后必须清空 _ATTACH_CACHE"
+    assert held and not any(held)
 
 
 def test_schema_probe_concurrent_cold_miss_single_flight():
@@ -291,3 +450,113 @@ def test_schema_probe_concurrent_cold_miss_single_flight():
     schema_probe.invalidate_schema_cache("case-7868-invalidated")
     assert schema_probe.column_exists(_SlowCursor(state), "t7868", "target_col") is True
     assert state["probes"] == 1, "schema 缓存失效后应重新探测一次"
+
+
+def test_schema_probe_waiter_retries_and_registers_after_failure():
+    from src.domains.runtime import schema_probe
+
+    class _FailOnceCursor:
+        cache_scope = "case-7868-fail-once"
+
+        def __init__(self, state, barrier):
+            self.state = state
+            self.barrier = barrier
+            self.last = ""
+
+        def execute(self, sql, params=None):
+            self.last = sql
+            if "schema_version" in sql:
+                try:
+                    self.barrier.wait(timeout=3)
+                except Exception:
+                    pass
+                return self
+            if "table_info" in sql:
+                with self.state["lock"]:
+                    self.state["probes"] += 1
+                    attempt = self.state["probes"]
+                if attempt == 1:
+                    raise RuntimeError("transient probe failure")
+                time.sleep(0.05)
+            return self
+
+        def fetchall(self):
+            return [(0, "id"), (1, "target_col")]
+
+        def fetchone(self):
+            return (1,) if "schema_version" in self.last else None
+
+    schema_probe.invalidate_schema_cache("case-7868-fail-once")
+    state = {"probes": 0, "lock": threading.Lock()}
+    barrier = threading.Barrier(2)
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def _worker():
+        try:
+            results.append(schema_probe.column_exists(
+                _FailOnceCursor(state, barrier), "t7868", "target_col"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not errors, errors
+    assert sorted(results) == [False, True], results
+    assert state["probes"] == 2, "首探失败后等待者必须重新登记并单独探测一次"
+
+
+def test_schema_invalidate_wakes_waiters_and_discards_old_flight():
+    from src.domains.runtime import schema_probe
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockingCursor:
+        cache_scope = "case-7868-invalidate-wake"
+
+        def __init__(self, state):
+            self.state = state
+            self.last = ""
+
+        def execute(self, sql, params=None):
+            self.last = sql
+            if "table_info" in sql:
+                with self.state["lock"]:
+                    self.state["probes"] += 1
+                if self.state["probes"] == 1:
+                    started.set()
+                    release.wait(timeout=5)
+            return self
+
+        def fetchall(self):
+            return [(0, "id"), (1, "target_col")]
+
+        def fetchone(self):
+            return (1,) if "schema_version" in self.last else None
+
+    schema_probe.invalidate_schema_cache("case-7868-invalidate-wake")
+    state = {"probes": 0, "lock": threading.Lock()}
+    results: list[bool] = []
+
+    def _worker():
+        results.append(schema_probe.column_exists(
+            _BlockingCursor(state), "t7868", "target_col"))
+
+    first = threading.Thread(target=_worker)
+    first.start()
+    assert started.wait(timeout=3), "首个探测未启动"
+    second = threading.Thread(target=_worker)
+    second.start()
+    time.sleep(0.2)
+    schema_probe.invalidate_schema_cache("case-7868-invalidate-wake")
+    second.join(timeout=3)
+    assert not second.is_alive(), "失效后等待者必须被唤醒并重新探测"
+    release.set()
+    first.join(timeout=3)
+    assert not first.is_alive()
+    assert results == [True, True], results
+    assert state["probes"] == 2, "失效后旧探测结果必须丢弃，等待者重新探测一次"
