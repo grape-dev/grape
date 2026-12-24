@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=18">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=453">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=454">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <link rel="stylesheet" href="/static/workbench.css?v=49">
@@ -24,7 +24,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='276';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='278';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -459,7 +459,7 @@ function _toggleAppLang(){
 <script type="module" src="/static-vue/viewjs/dashboard-view.js?v=8f2b609a"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=ca81f1ad"></script>
 <script type="module" src="/static-vue/viewjs/agent-view.js?v=692f1aa2"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=47153aa0"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=756aa06a"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=efdcea95"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=6b2afb0d"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=756aa06a"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=efdcea95"></script>
 <script type="module" src="/static-vue/viewjs/repos-view.js?v=f41ac766"></script>
 <script type="module" src="/static-vue/viewjs/issues-view.js?v=9aebfad2"></script>
 <script type="module" src="/static-vue/viewjs/account-view.js?v=8efc16d6"></script>

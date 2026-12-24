@@ -1,5 +1,5 @@
 {
-  "total": 246,
+  "total": 242,
   "items": {
     "src/domains/runtime/a2a_dispatch.py::_a2a_session_route": 1,
     "src/domains/runtime/a2a_dispatch.py::_a2a_sre_subscribed": 1,
@@ -168,7 +168,6 @@
     "src/domains/runtime/routes/issues.py::_fetch_pending_issue_row": 1,
     "src/domains/runtime/routes/issues.py::_issue_internal_id_by_number": 1,
     "src/domains/runtime/routes/issues.py::_issue_stage_status_by_id": 1,
-    "src/domains/runtime/routes/issues.py::_issue_status_by_ids": 1,
     "src/domains/runtime/routes/issues.py::_load_issue_repo_scene": 1,
     "src/domains/runtime/routes/issues.py::_read_status_row": 1,
     "src/domains/runtime/routes/issues.py::_resolve_workspace_target": 1,
@@ -177,13 +176,10 @@
     "src/domains/runtime/routes/issues.py::get_issue_clarifications": 1,
     "src/domains/runtime/routes/issues.py::get_issue_pipeline_by_id": 1,
     "src/domains/runtime/routes/issues.py::issue_awaiting_input": 3,
-    "src/domains/runtime/routes/issues.py::list_issue_attachments": 1,
     "src/domains/runtime/routes/issues.py::list_production_releases": 1,
-    "src/domains/runtime/routes/issues.py::list_repo_issues": 1,
     "src/domains/runtime/routes/issues.py::reactivate_issue_endpoint": 1,
     "src/domains/runtime/routes/issues.py::resume_issue": 1,
     "src/domains/runtime/routes/issues.py::start_issue": 1,
-    "src/domains/runtime/routes/issues.py::upload_issue_attachment": 1,
     "src/domains/runtime/routes/pipeline.py::_get_issue_pipeline": 1,
     "src/domains/runtime/routes/pipeline.py::_pipeline_window": 1,
     "src/domains/runtime/routes/pipeline.py::_resolve_scene_failed_ids": 1,

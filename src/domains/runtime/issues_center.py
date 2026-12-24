@@ -3498,8 +3498,7 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
     }
     def _is_placeholder(t):
         return not t or t in _EVENT_TYPE_NAMES or t.startswith("A2A:") or t.startswith("A2A (订阅):")
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             row = _issue_repo.select_latest_event_title(c, repo_key, f"#{issue_number}")
             if row:
@@ -8914,10 +8913,12 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         "SELECT id, assignee, repo_key, issue_number, title, task_description, conversation_id, "
         "status, completed_reason, created_at, completed_at, is_subtask_mode, parent_issue_number, parent_issue_id, created_by, org_id"
         + (", user_id" if include_user_id else "")
-        + ", vcs_exists, vcs_checked_at, carried_context"
+        + ", vcs_exists, vcs_checked_at, carried_context, stage, scene_id"
     )
     _vcs_idx = 16 + (1 if include_user_id else 0)
     _carried_idx = _vcs_idx + 2
+    _stage_idx = None
+    _scene_idx = None
     _limit_sql = ""
     if limit is not None and int(limit) > 0:
         _limit_sql = f" LIMIT {int(limit)} OFFSET {int(offset)}"
@@ -8925,6 +8926,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         try:
             c.execute(f"{_select} FROM issue WHERE {where} ORDER BY {order_by}{_limit_sql}", params)
             rows = c.fetchall()
+            _col_idx = {d[0]: i for i, d in enumerate(c.description or [])}
+            _stage_idx = _col_idx.get("stage")
+            _scene_idx = _col_idx.get("scene_id")
         except Exception as e:
             log.warning(f"Task query failed: {e}")
             rows = []
@@ -8932,7 +8936,15 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         return []
 
     _keys = [(r[2] or "", f"#{r[3]}") for r in rows]
-    _stage_map = _batch_fetch_issue_state(_keys)
+    if _stage_idx is not None and _scene_idx is not None:
+        _stage_map = {}
+        for r in rows:
+            _stage_map[(r[2] or "", f"#{r[3]}")] = {
+                "stage": r[_stage_idx] or "",
+                "scene_id": r[_scene_idx] or "",
+            }
+    else:
+        _stage_map = _batch_fetch_issue_state(_keys)
     _running = _batch_running_agent_tasks(_keys)
     # 创建人/负责人昵称一次批量查（按账号集合），列表/我的需求共用，杜绝逐行 N+1。
     _nick_map = _nicknames_by_usernames(

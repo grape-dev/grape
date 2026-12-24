@@ -595,6 +595,7 @@ class EventEngineAttribution:
         self._c = cursor
         self._events = {int(e["seq"]): e for e in events}
         self._task_runtime: dict[int, int] = {}
+        self._task_status: dict[int, str] = {}
         self._session_runtime: dict[tuple, int] = {}
         self._runtime_rows: dict[int, tuple | None] = {}
         self._scene_engine: dict[tuple, int] = {}
@@ -629,6 +630,11 @@ class EventEngineAttribution:
             if (ev.get("agent_type") or "") and _at != ev.get("agent_type"):
                 continue
             self._task_runtime[seq] = int(rid or 0)
+        for tseq, tstatus in self._fetchall(
+                "SELECT event_seq, status FROM agent_tasks "
+                f"WHERE event_seq IN ({ph}) ORDER BY created_at ASC, id ASC", seqs):
+            # #3960：未派发守卫需要「最近一条 task 状态」——ASC 扫描，后写覆盖即最新
+            self._task_status[int(tseq or 0)] = tstatus or ""
         pairs = sorted({(e.get("repo_key") or "", e.get("agent_type") or "")
                         for e in self._events.values()})
         conds = " OR ".join("(repo_key=? AND agent_type=? AND runtime_id>0)" for _ in pairs)
@@ -717,8 +723,9 @@ class EventEngineAttribution:
             return self._results[seq]
         ev = self._events.get(seq) or {}
         state = {"runtime_id": 0, "engine_name": "", "engine_instance": "",
-                 "engine_device": "", "engine_ip": ""}
+                 "engine_device": "", "engine_ip": "", "engine_pending": False}
         runtime_id = self._task_runtime.get(seq, 0)
+        _from_task = bool(runtime_id)
         if not runtime_id:
             runtime_id = self._scene_engine_id(ev)
             if not runtime_id:
@@ -730,15 +737,32 @@ class EventEngineAttribution:
             self._fill_engine(self._runtime_rows.get(runtime_id), state)
         name = (ev.get("runtime") or "").strip()
         if not state["engine_instance"] and name:
-            resolved = self._instance_id(name)
-            if resolved:
-                state["runtime_id"] = resolved
-                self._fill_engine(self._runtime_rows.get(resolved), state)
-            else:
-                row = self._runtime_by_name(name)
-                if row:
-                    state["runtime_id"] = int(row[0])
-                    self._fill_engine(row, state)
+            # #3960 未派发守卫（承接 #285 防"错误归因"口径）：最近一条 task 是
+            # queued/pending/failed/cancelled 且无任何真实绑定（task runtime_id>0 /
+            # 场景 / session）时，events.runtime 里的 bare 类型名（如派发未 claim、
+            # 池模式 pool:<type>）不是执行后回写值——不做实例名/类型名兜底，
+            # 前端显示"未派发"。task 行已被清理（!415 历史事件）或
+            # completed/running（broadcast 自跑回写）仍走兜底。
+            _ts = self._task_status.get(seq)
+            _guard = bool(_ts) and _ts not in ("completed", "running")
+            if not _guard:
+                resolved = self._instance_id(name)
+                if resolved:
+                    state["runtime_id"] = resolved
+                    self._fill_engine(self._runtime_rows.get(resolved), state)
+                else:
+                    row = self._runtime_by_name(name)
+                    if row:
+                        state["runtime_id"] = int(row[0])
+                        self._fill_engine(row, state)
+        # #3960：引擎来自场景/session 绑定或类型名兜底（非 task 真实派发），且任务
+        # 尚未跑完（最近 task 行存在且非 completed/running）→ 前端引擎名旁标「待派发」。
+        # 广播自跑/历史回写（completed/running）与 task 行已清理（!415，引擎确已执行）
+        # 不标。
+        if state["engine_instance"] and not _from_task:
+            _ts2 = self._task_status.get(seq)
+            if _ts2 and _ts2 not in ("completed", "running"):
+                state["engine_pending"] = True
         from src.domains.runtime.event_store import canonical_engine_type
         state["engine_type"] = canonical_engine_type(state["engine_name"])
         state["runtime_id"] = state["runtime_id"] or None
@@ -837,7 +861,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         payload["attachments"] = canonical_attachments(payload["attachments"])
 
     from src.domains.runtime.event_store import get_agent_logs
-    agent_logs, _agent_logs_truncated = get_agent_logs(seq)
+    agent_logs, _agent_logs_truncated = get_agent_logs(
+        seq, reader=lambda: runtime_read(_rt_db))
 
     _a2a_source_agent, _a2a_target_agent = "", ""
     if row[3] in ("a2a_event", "cross_scene_handoff"):
@@ -1061,6 +1086,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_ip"] = engine_ip
     result["runtime_id"] = _attribution.get("runtime_id")
     result["engine_type"] = _attribution.get("engine_type", "")
+    # #3960：详情透传「待派发」标记（场景/session 绑定且任务未跑完），前端引擎名旁标注
+    result["engine_pending"] = bool(_attribution.get("engine_pending"))
 
     engine_health = {"score": None, "total_tasks": 0, "failed_tasks": 0,
                      "consecutive_failures": 0, "heartbeat_alive": None}

@@ -892,6 +892,16 @@ jobs:
         # 本套件是唯一钉住该协议与「零误报」的面。
         run: |
           python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
+      - name: "Isolated PID namespace / procfs alignment regression (issue #7695)"
+        # 覆盖：PID namespace 与 /proc 挂载对齐 / 真实隔离探针 / strict fail-fast 与
+        # degrade 显式标记——被改坏时本套件在 CI 变红。
+        # 覆盖边界：ubuntu-latest 默认无 bwrap，本步先尝试安装 bubblewrap（失败不阻断）；
+        # 无 bwrap 或宿主禁止非特权 userns 时，TestIsolatedProbe 的真实隔离用例按
+        # 套件既有 skip 判据显式跳过（pytest 输出可见），装配 argv 与启动自检用例仍全量执行。
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap) \
+            || echo "bubblewrap unavailable; real isolated probe test will skip"
+          python -m pytest -q tests/runtime/test_issue_7695_isolated_pidns.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退

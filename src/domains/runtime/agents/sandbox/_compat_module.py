@@ -21,11 +21,12 @@ def _engine_overlay_root(backend_name: str) -> str:
     return (d.get("sandbox", {}).get("overlay_root") or "") if d else ""
 
 
-def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
+def build_bwrap_cmd(cwd: str, backend_name: str = "", *,
+                    force: bool = False, extra_ro_paths=()) -> list[str] | None:
     from src.domains.runtime.engine.os_adapter import is_windows
     if is_windows():
         return None
-    if not sandbox_enabled():
+    if not force and not sandbox_enabled():
         return None
     bwrap = _bwrap_bin()
     if not bwrap:
@@ -37,13 +38,19 @@ def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
         BWRAP_RO_SYSTEM, BWRAP_RO_ENGINE_COMMON, BWRAP_RO_ENGINE, BWRAP_RW_ENGINE,
     )
 
+    # --unshare-all 含 --unshare-pid：新建 PID namespace 后 --proc /proc 挂载
+    # 归该 namespace 的 procfs，getpid() 与 /proc/self 编号同源（Issue #7695）。
     opts = [bwrap, "--die-with-parent", "--unshare-all", "--share-net"]
 
+    _sys_ro = {os.path.expanduser(x) for x in BWRAP_RO_SYSTEM if x and os.path.isdir(x)}
     for p in BWRAP_RO_SYSTEM:
         if p and os.path.isdir(p):
             opts += ["--ro-bind", p, p]
 
     _ro = [os.path.expanduser(x) for x in BWRAP_RO_ENGINE_COMMON]
+    # 调用方补充的只读路径（探针需要解释器自身前缀时传入）避开系统挂载重复项。
+    _ro += [p for p in (os.path.expanduser(x) for x in (extra_ro_paths or ()))
+            if p and p not in _sys_ro]
     _ro += [os.path.expanduser(x) for x in BWRAP_RO_ENGINE.get(backend_name, ())]
     _seen = set()
     for p in _ro:

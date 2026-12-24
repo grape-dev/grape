@@ -2,6 +2,7 @@
 from src.kernel.audit.decorators import audited
 
 import json, os, re, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi.responses import JSONResponse
@@ -597,11 +598,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     - created_by（「个人」作用域）：按创建人精确过滤，列表与 total 同条件，
       前端只在切换作用域时传参，不传即全仓
     """
-    from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
+    from src.domains.mgmt.pipeline_config import (get_scenes, get_pipeline_config,
+                                                   count_scene_scopes)
     from src.kernel.repo_key import to_repo_key
     repo_key = _resolve_scene_repo_key(repo, user)
     _require_scene_repo_read(user, repo_key)
-    # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 int/None——规范化
     if not isinstance(page, int) or page < 1:
         page = None
     if not isinstance(page_size, int) or page_size < 1:
@@ -613,8 +614,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     created_by = created_by.strip()
     if sort not in ("id", "latest"):
         sort = "id"
-    # total 恒返回（COUNT 不拉 nodes_json）；不带 page 时与数组长度一致
-    _total = _count_scenes_from_db(repo_key, q=q, created_by=created_by)
+    _me = str(user.get("username") or "").strip()
+    _totals = count_scene_scopes(repo_key, q=q, created_by=created_by, mine=_me)
+    _total = int(_totals.get("total") or 0)
+    _mine_total = _totals.get("mine_total")
+    _all_total = _totals.get("all_total")
     if page is not None:
         _start = (page - 1) * page_size
         scene_list = get_scenes(repo_key=repo_key, limit=page_size, offset=_start,
@@ -622,44 +626,41 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     else:
         scene_list = get_scenes(repo_key=repo_key, q=q, sort=sort, created_by=created_by)
 
-    # Issue #980：显示名解析统一走共用 skill_display 层（skill_id 优先 →
-    # (scope, skill_name) → user/repo 上下文 → official 兜底），三档同名技能
-    # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    # 与派发侧 resolve_skill_id 同口径：场景节点展示不含个人档（allow_user=False），
-    # 避免「执行绑 repo 档、列表显示某人个人档名字」。
     skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
                                                 allow_user=False)
 
     from src.api.scene_targets import _attach_node_scope_checks
     result = []
+    _scope_cache: dict = {}
+    _skill_display_cache: dict = {}
     for s in scene_list:
-        # get_scenes 已返回 nodes，直接用；DB 查不到的（official 模板）回退 get_pipeline_config
         nodes = s.get("nodes")
         if nodes is not None:
             cfg = {"name": s["name"], "nodes": nodes, "onboarding": s.get("onboarding") or "repo-onboarding"}
         else:
             cfg = get_pipeline_config(s["id"], repo_key=repo_key) or {}
-        # 给每个 node 补 skill_display_name（Issue #980：node 带 skill_id 时
-        # 精确解析；否则按共用映射（含 user/repo/official 档位优先级））
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
-                # Issue #5999：soul-only 节点展示 soul_name；未配置时回落节点 tag/id。
                 if _node_soul(n):
                     n["skill_display_name"] = _node_soul_name(n)
                 else:
                     n["skill_display_name"] = ""
                 continue
             _sid = n.get("skill_id") or 0
-            n["skill_display_name"] = resolve_node_skill_display(
-                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
-                allow_user=False)
+            _display_key = (_sk, _sid)
+            if _display_key not in _skill_display_cache:
+                _skill_display_cache[_display_key] = resolve_node_skill_display(
+                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                    allow_user=False)
+            n["skill_display_name"] = _skill_display_cache[_display_key]
         # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
         # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(
-            cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx)
+            cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx,
+            cache=_scope_cache)
         # Issue #5486：组织场景输出 scene 级 ready + 缺失技能清单（与建单预检同源判据），
         # 供前端置灰不可选；普通场景 ready 恒 True，行为不变。
         _ready, _missing_skills = True, []
@@ -683,21 +684,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                        "is_pinned": int(s.get("is_pinned") or 0),
                        "pinned_at": s.get("pinned_at") or "",
                        "pipeline": cfg})
-    # total 用 COUNT 的结果（不带 page 时与数组长度一致；带 page 时是全量总数，
-    # 不能再取 len(result) —— 那是当前页条数，会让前端分页条永远只显示 1 页）
     if not _total:
         _total = len(result)
-    # 分段控件同时显示「全部」与「个人」条数，而一次请求只服务一个作用域：
-    # 未按人过滤时补算个人 COUNT，按人过滤时补算全部 COUNT（沿用同一检索词 q），
-    # 前端切换作用域会重挂视图，另一个计数只能靠同一响应带回。
-    _me = str(user.get("username") or "").strip()
-    _mine_total = None
-    _all_total = None
-    if _me:
-        if created_by:
-            _all_total = _count_scenes_from_db(repo_key, q=q)
-        else:
-            _mine_total = _count_scenes_from_db(repo_key, q=q, created_by=_me)
+    if not _me:
+        _mine_total = None
+        _all_total = None
     return {"scenes": result, "total": _total, "mine_total": _mine_total,
             "all_total": _all_total}
 
@@ -1189,6 +1180,10 @@ _SCENE_HEALTH_CACHE_TTL = _env_float(
     "SCENE_HEALTH_CACHE_TTL_SECONDS", 30.0)
 _SCENE_HEALTH_CACHE_MAX_ENTRIES = _env_int(
     "SCENE_HEALTH_CACHE_MAX_ENTRIES", 1024)
+# Issue #7864 B2：分支并发度 <undecided: 需要 GitCode 分支接口限流阈值与
+# 多并发实测吞吐/错误率>；默认 1 保持原串行语义，env override 可配置，
+# 测量数据到位后收敛最终值（见 docs/issue-7864/pending-values.md）。
+_BRANCHES_FETCH_WORKERS = _env_int("BRANCHES_FETCH_WORKERS", 1)
 _scene_health_cache: dict = {}
 _scene_health_cache_lock = threading.Lock()
 
@@ -2670,6 +2665,68 @@ def _detect_repo_provider(owner: str, repo: str) -> str:
         return _hits[0]
     return _provs[0]
 
+def _probe_initial_branch_pages(client, path: str, append_page):
+    data = client._card_or_legacy_get(f"{path}?per_page=100&page=1")
+    if isinstance(data, dict) and data.get("error"):
+        return 1, data
+    if not isinstance(data, list) or not data:
+        return 1, None
+    append_page(data)
+    if len(data) < 100:
+        return 1, None
+    if _BRANCHES_MAX_PAGES <= 1:
+        return 2, None
+    data2 = client._card_or_legacy_get(f"{path}?per_page=100&page=2")
+    if isinstance(data2, dict) and data2.get("error"):
+        return 2, data2
+    if not isinstance(data2, list) or not data2:
+        return 2, None
+    append_page(data2)
+    return (3 if len(data2) >= 100 else 2), None
+
+
+def _fetch_branch_pages_rolling(client, path: str, first_page: int, append_page):
+    next_page = first_page
+    workers = _BRANCHES_FETCH_WORKERS
+
+    def _fetch(_p):
+        try:
+            return True, client._card_or_legacy_get(
+                f"{path}?per_page=100&page={_p}")
+        except Exception as _e:
+            return False, _e
+
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        while next_page <= _BRANCHES_MAX_PAGES:
+            if pool is None:
+                batch = [next_page]
+                results = {next_page: _fetch(next_page)}
+            else:
+                batch = list(range(
+                    next_page,
+                    min(next_page + workers, _BRANCHES_MAX_PAGES + 1)))
+                if not batch:
+                    break
+                results = dict(zip(batch, pool.map(_fetch, batch)))
+            for page in batch:
+                ok, data = results.get(page, (False, None))
+                if not ok:
+                    return page, data
+                if isinstance(data, dict) and data.get("error"):
+                    return page, data
+                if not isinstance(data, list) or not data:
+                    return page, None
+                append_page(data)
+                if len(data) < 100:
+                    return page, None
+                next_page = page + 1
+        return next_page, None
+    finally:
+        if pool is not None:
+            pool.shutdown()
+
+
 @router.get("/branches/{owner}/{repo}", operation_id="scenes_branches", summary="List repo branches", description="Lists all repo branches (for the advanced-options work-branch picker). Optional provider/repo_key query param overrides platform detection (2026-10-24: same-name GitHub repos could shadow managed GitCode repos). Issue #542: results are cached in-process for 90s; pass refresh=1 to bypass the cache (response carries a `cached` flag).")
 def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str = "",
                        refresh: int = Query(0, description="1=绕过缓存强制刷新（手动刷新入口）"),
@@ -2730,26 +2787,20 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     _err = None
     _log_prefix = f"List branches failed for {_pname} {owner}/{repo}"
     truncated = False
+
+    def _append_page(data):
+        for b in data:
+            branches.append({
+                "name": b.get("name", ""),
+                "protected": bool(b.get("protected", False)),
+            })
+
     try:
-        page = 1
-        while page <= _BRANCHES_MAX_PAGES:
-            data = _client._card_or_legacy_get(f"{_path}?per_page=100&page={page}")
-            if isinstance(data, dict) and data.get("error"):
-                # Issue #4169：上游错误 dict（{"error":"HTTP 404","status_code":404,...}）
-                # 直接入统一分流，不再拼 RuntimeError 中转（原文不进响应体）
-                _err = data
-                break
-            if not isinstance(data, list) or not data:
-                break
-            for b in data:
-                branches.append({
-                    "name": b.get("name", ""),
-                    "protected": bool(b.get("protected", False)),
-                })
-            if len(data) < 100:
-                break
-            page += 1
-        truncated = page > _BRANCHES_MAX_PAGES
+        next_page, _err = _probe_initial_branch_pages(_client, _path, _append_page)
+        if _err is None and next_page == 3 and _BRANCHES_MAX_PAGES > 2:
+            next_page, _err = _fetch_branch_pages_rolling(
+                _client, _path, next_page, _append_page)
+        truncated = next_page > _BRANCHES_MAX_PAGES
     except HTTPException:
         raise
     except Exception as e:

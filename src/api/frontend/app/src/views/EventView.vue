@@ -811,8 +811,11 @@ const engineText = computed(() => {
     }
     inner =
       '<b>' +
-      esc(d.runtime || d.backend || 'OpenCode') +
+      esc(d.runtime || d.backend || t('engine_unknown')) +
       '</b>' +
+      (d.engine_pending
+        ? '<span class="ts t3"> · ' + esc(t('engine_pending')) + '</span>'
+        : '') +
       (d.engine_device ? '<span class="ts t3"> · ' + esc(d.engine_device) + '</span>' : '') +
       (d.engine_ip ? '<span class="ts t3"> · ' + esc(d.engine_ip) + '</span>' : '') +
       health

@@ -1,4 +1,5 @@
 """Pipeline 路由：Issue 工作流聚合展示"""
+import contextlib
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
@@ -77,10 +78,33 @@ class _DomainDbProxy:
 
 _rt_db = _DomainDbProxy()
 
+
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
+
+
+from src.domains.runtime.db_read import runtime_read_cursor as _runtime_read_cursor
+
+
+@contextlib.contextmanager
+def _read_cursor(db=None):
+    db = _rt_db if db is None else db
+    if type(db) is _DomainDbProxy:
+        with _runtime_read_cursor() as c:
+            yield c
+        return
+    from src.kernel import session_manager
+    with session_manager.db_lock:
+        c = db.cursor()
+        try:
+            yield c
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 # Issue #3444：状态映射收敛单一来源——直接复用 pipeline_status.EVENT_STATUS_MAP，
 # 消除本表缺 skipped/deduped（去重留痕）导致 issues_center status_num 回落 0(pending)
@@ -233,10 +257,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
         _iss_num = _issue_number_of(issue_id)
         if _iss_num is not None:
             try:
-                from src.kernel.session_manager import db_lock as _dl
-                _db = _rt_db
-                with _dl:
-                    _c = _db.cursor()
+                with _read_cursor() as _c:
                     _c.execute("SELECT title FROM issue WHERE repo_key=? AND issue_number=?", (repo_key, _iss_num))
                     _t = _c.fetchone()
                     if _t and _t[0] and not _is_placeholder(_t[0]):
@@ -498,11 +519,8 @@ def _running_issue_ids(repo_keys) -> set[str]:
     """按 repo 查 agent_tasks 中 queued/dispatched/running 的 issue_id 集合（前端 B 执行态派生）。"""
     if isinstance(repo_keys, str):
         repo_keys = [repo_keys]
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
     try:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             c.execute(
                 "SELECT DISTINCT issue_id FROM agent_tasks WHERE repo_key IN ({}) AND status IN ('queued','dispatched','running') AND issue_id NOT IN ('', '#0')".format(
                     ",".join("?" * len(repo_keys))
@@ -553,16 +571,13 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     场景判定用 SQL LEFT JOIN：issue.scene_id 权威、events.scene_id 兜底，
     走 idx_tasks_repo_issue(repo_key, issue_number) 等值查找，不扫全表。
     """
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
     _ph = ",".join("?" * len(repo_keys))
     need = max(1, int(need))
     # Issue #1312：审计事件与无归属事件不参与流水线聚合
     _exclude_clause = " AND e.event_type <> 'admin_action' AND e.issue_id NOT IN ('', '#0')"
     _join = ""
     _scene_clause, _scene_params = "", []
-    with db_lock:
-        c = db.cursor()
+    with _read_cursor() as c:
         # 场景过滤：issue.scene_id 权威、events.scene_id 兜底。
         # 原写法 LEFT JOIN issue + CAST(SUBSTR(e.issue_id,2)) 逐行换算 issue_number，
         # 1.6 万事件的仓库实测 39 秒（EXPLAIN：8911 行驱动 + 每行 33 次 ref 查找），
@@ -687,13 +702,11 @@ def _resolve_scene_failed_ids(failed_pairs, repo_keys: list, *, repo_key: str = 
     numbers = sorted({n for n in (_num_of(iid) for iid, _a in pairs) if n is not None})
     scene_of = {}
     if numbers:
-        from src.kernel.session_manager import db_lock
         _ph = ",".join("?" * len(repo_keys))
         for _start in range(0, len(numbers), 500):
             _batch = numbers[_start:_start + 500]
             try:
-                with db_lock:
-                    c = _rt_db.cursor()
+                with _read_cursor() as c:
                     c.execute(
                         f"SELECT issue_number, scene_id FROM issue WHERE repo_key IN ({_ph})"
                         f" AND issue_number IN ({','.join('?' * len(_batch))})",
@@ -730,7 +743,8 @@ def _attach_trace_origins(db, db_lock, events) -> None:
         return
     from src.domains.runtime.pipeline_status import attach_trace_origins_for
 
-    attach_trace_origins_for(db, db_lock, events)
+    _reader = _runtime_read_cursor if type(db) is _DomainDbProxy else None
+    attach_trace_origins_for(db, db_lock, events, reader=_reader)
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
@@ -792,8 +806,7 @@ def get_pipeline(owner: str, repo: str,
     with feature_span("pipeline.events_query",
                       {"repo_keys": len(_repo_keys),
                        "pushdown": 1 if _pushdown_ok else 0}) as _sp_ev:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             try:
                 _where = ("repo_key IN ({}) AND issue_id NOT IN ('', '#0') "
                           "AND event_type <> 'admin_action'").format(",".join("?" * len(_repo_keys)))
@@ -851,8 +864,7 @@ def get_pipeline(owner: str, repo: str,
             with feature_span("pipeline.issue_batch",
                               {"issue_nums": len(_iss_nums), "repo_keys": len(_repo_keys)}) as _sp_is:
                 try:
-                    with db_lock:
-                        c = db.cursor()
+                    with _read_cursor() as c:
                         c.execute(
                             "SELECT issue_number, title, stage, owner_agent, assignee, "
                             "scene_id, parent_issue_id, is_subtask_mode, status "
@@ -948,8 +960,7 @@ def get_pipeline(owner: str, repo: str,
     # 20 万 issue / 6 千事件编号时退化成平方级，这是 13s 耗时的主因。
     _issue_ids_set = set(issue_ids)
     try:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             # 索引友好写法：events(repo_key, issue_id) 等值查找，避免 20 万 issue × 全表扫描
             c.execute(
                 "SELECT i.issue_number, i.title FROM issue i "

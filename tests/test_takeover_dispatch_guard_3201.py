@@ -355,6 +355,7 @@ def test_skipped_dispatch_count_stops_at_next_takeover():
     _seed_event(first_seq + 2, status="skipped_takeover")
     first_sess = svc.get_session("tkos_3201_a")
     assert svc.skipped_dispatch_count(first_sess) == 2
+    assert svc.skipped_dispatch_counts([first_sess]) == [2]
 
     # 同一 Issue 的后续接管产生新的 skipped 事件，不得累加到上一会话。
     _seed_takeover(first_seq + 10, session_id="tkos_3201_b")
@@ -364,6 +365,7 @@ def test_skipped_dispatch_count_stops_at_next_takeover():
     assert svc.skipped_dispatch_count(first_sess) == 2, "已结束会话计数必须冻结在下一次接管前"
     second_sess = svc.get_session("tkos_3201_b")
     assert svc.skipped_dispatch_count(second_sess) == 2
+    assert svc.skipped_dispatch_counts([first_sess, second_sess]) == [2, 2]
 
 
 # ===== R1：手动重派（redispatch_event）统一守门 =====

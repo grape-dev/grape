@@ -14,10 +14,11 @@ import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
 
-# `--self-check` 任务路径 import 失败时的退出码：与 78（sysexits.h EX_CONFIG，
-# root 拒绝）区分；安装脚本按非零码中止升级并保留旧 worker。79 无标准定名，
-# 在此显式登记来源（Issue #3490 预检约定），仅供 scripts/install-worker.* 判定。
-_EXIT_PREFLIGHT_FAILED = 79
+# `--self-check` 预检失败退出码：复用 isolated_pidns.EXIT_PREFLIGHT_FAILED
+# （单一来源；来源登记见其定义处）。
+from src.domains.runtime.engine.isolated_pidns import (
+    EXIT_PREFLIGHT_FAILED as _EXIT_PREFLIGHT_FAILED,
+)
 
 _CODEARTS_ALLOW_PERMS = [
     {"permission": "browser", "pattern": "*", "action": "ask"},
@@ -7518,6 +7519,12 @@ def main():
                 log.info(f"contract guard: {_guard.get('detail')}")
     except Exception as _ge:
         log.warning(f"contract guard startup check failed: {_ge}")
+
+    # Issue #7695: isolated runtime PID namespace / procfs consistency
+    # self-check; shared gate (strict fail-fast / explicit degrade marker
+    # handling lives in isolated_pidns.run_startup_gate).
+    from src.domains.runtime.engine.isolated_pidns import run_startup_gate
+    run_startup_gate(log)
 
     import shutil as _sh
     from src.domains.runtime.engine.os_adapter import is_windows, codearts_tasks_dir as _os_codearts_dir

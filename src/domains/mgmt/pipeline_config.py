@@ -584,6 +584,49 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "", created_by: str = "")
             return 0
 
 
+def count_scene_scopes(repo_key: str = "", q: str = "", created_by: str = "",
+                       mine: str = "") -> dict:
+    if not repo_key:
+        return {"total": 0}
+    db, lock = _db()
+    cols = _get_scene_columns()
+    q_where, q_params = _scene_search_where(q, cols, "")
+    has_cb = "created_by" in cols
+    scope_user = created_by or mine
+    with lock:
+        c = db.cursor()
+        try:
+            if has_cb and scope_user:
+                c.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN created_by=? THEN 1 ELSE 0 END), 0) "
+                    "FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([scope_user, repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = int(row[1] or 0) if row else 0
+            else:
+                c.execute(
+                    "SELECT COUNT(*) FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = base
+        except Exception as e:
+            log.warning(f"count_scene_scopes failed: {e}")
+            if created_by:
+                return {"total": 0, "all_total": 0}
+            if mine:
+                return {"total": 0, "mine_total": 0}
+            return {"total": 0}
+    if created_by:
+        return {"total": scoped, "all_total": base}
+    if mine:
+        return {"total": base, "mine_total": scoped}
+    return {"total": base}
+
+
 def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
                q: str = "", sort: str = "id", minimal: bool = False,
                created_by: str = "") -> list[dict]:

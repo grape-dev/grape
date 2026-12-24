@@ -30,6 +30,17 @@ _LOCK = threading.Lock()
 _SCHEMA_EPOCH_META_KEY = "schema_epoch"
 #: (connection_scope, generation, db_epoch, table, column) -> bool
 _COLUMN_CACHE: dict[tuple, bool] = {}
+
+
+class _ColumnProbeFlight:
+    __slots__ = ("done",)
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+
+
+#: In-flight probe single-flight events keyed like _COLUMN_CACHE.
+_COLUMN_INFLIGHT: dict[tuple, _ColumnProbeFlight] = {}
 #: Process-level DDL generation; bumped on every invalidation.
 _DDL_GENERATION = 0
 
@@ -159,6 +170,10 @@ def invalidate_schema_cache(reason: str = "") -> int:
     with _LOCK:
         _DDL_GENERATION += 1
         _COLUMN_CACHE.clear()
+        _flights = list(_COLUMN_INFLIGHT.values())
+        for _flight in _flights:
+            _flight.done.set()
+        _COLUMN_INFLIGHT.clear()
         return _DDL_GENERATION
 
 
@@ -166,6 +181,20 @@ def clear_schema_cache() -> None:
     """Clear entries without bumping the generation (test helper)."""
     with _LOCK:
         _COLUMN_CACHE.clear()
+
+
+def _probe_column_exists(cursor, table: str, column: str) -> bool | None:
+    try:
+        if _is_mysql():
+            cursor.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1",
+                (table, column))
+            return cursor.fetchone() is not None
+        rows = cursor.execute(f"PRAGMA table_info({table})").fetchall()
+        return column in [r[1] for r in rows]
+    except Exception:
+        return None
 
 
 def column_exists(cursor, table: str, column: str) -> bool:
@@ -176,28 +205,30 @@ def column_exists(cursor, table: str, column: str) -> bool:
     except Exception:
         scope = None
     db_epoch = _db_schema_epoch(cursor)
-    generation = schema_cache_generation()
-    key = (scope, generation, db_epoch, str(table), str(column))
-    if scope is not None and db_epoch is not None:
+    if scope is None or db_epoch is None:
+        return bool(_probe_column_exists(cursor, table, column))
+    while True:
         with _LOCK:
+            generation = _DDL_GENERATION
+            key = (scope, generation, db_epoch, str(table), str(column))
             if key in _COLUMN_CACHE:
                 return _COLUMN_CACHE[key]
+            _flight = _COLUMN_INFLIGHT.get(key)
+            if _flight is None:
+                _flight = _ColumnProbeFlight()
+                _COLUMN_INFLIGHT[key] = _flight
+                break
+        _flight.done.wait()
+    value = None
     try:
-        if _is_mysql():
-            cursor.execute(
-                "SELECT 1 FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1",
-                (table, column))
-            value = cursor.fetchone() is not None
-        else:
-            rows = cursor.execute(f"PRAGMA table_info({table})").fetchall()
-            value = column in [r[1] for r in rows]
-    except Exception:
-        # Probe failure is not cached: the next call must retry.
-        return False
-    if scope is not None and db_epoch is not None:
+        value = _probe_column_exists(cursor, table, column)
+    finally:
         with _LOCK:
-            _COLUMN_CACHE[key] = bool(value)
+            if _COLUMN_INFLIGHT.get(key) is _flight:
+                _COLUMN_INFLIGHT.pop(key, None)
+                if value is not None:
+                    _COLUMN_CACHE[key] = bool(value)
+            _flight.done.set()
     return bool(value)
 
 
