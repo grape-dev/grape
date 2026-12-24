@@ -603,68 +603,140 @@
       </template>
     </AGModal>
 
-    <!-- ═══ 编辑个人 Loop（含 AI 快速编辑） ═══ -->
-    <AGModal :open="editCtx.open" :title="tt('loop_edit')" @close="editCtx.open = false">
-      <div class="sm__form sm__modal">
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('loop_name_label') }}</label>
-          <input v-model="editCtx.displayName" class="sm__scenename" maxlength="40" />
+    <!-- ═══ 编辑个人 Loop：结构与技能详情页【编辑信息】一致（卡片分区 + 每节/每段 AI） ═══ -->
+    <AGModal :open="editCtx.open" :title="tt('loop_edit')" size="lg" @close="editCtx.open = false">
+      <div class="me-wrap">
+        <!-- AI 指令行 -->
+        <div class="me-top">
+          <span class="me-cmd-ic">✦</span>
+          <input
+            v-model="editCtx.aiPrompt"
+            class="me-cmd-i"
+            maxlength="200"
+            :placeholder="tt('loop_ai_prompt_ph')"
+          />
+          <button
+            class="me-cmd-run"
+            :disabled="aiFilling || editCtx.saving"
+            @click="aiFillMeta('all')"
+          >
+            {{ aiFilling && editCtx.aiTarget === 'all' ? tt('loop_ai_running') : tt('loop_ai_regen_all') }}
+          </button>
         </div>
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('loop_desc_label') }}</label>
-          <textarea v-model="editCtx.description" class="sm__ta" rows="5" maxlength="400"></textarea>
-        </div>
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('loop_tags_label') }}</label>
-          <div class="sk__chip-input">
-            <span v-for="(t, i) in editCtx.tagsArr" :key="'et' + i" class="sk__chip sk__chip--edit">
-              {{ t }}<a class="sk__chip-x" @click="removeEditTag(i)">×</a>
-            </span>
-            <input
-              v-if="editCtx.tagsArr.length < 6"
-              v-model="editCtx.tagDraft"
-              class="sk__chip-entry"
-              :placeholder="tt('loop_tags_ph')"
-              @keydown.enter.prevent="commitEditTag()"
-              @blur="commitEditTag()"
-            />
+
+        <!-- 基本信息 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_basic') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="aiFilling || editCtx.saving"
+              @click="aiFillMeta('base')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'base' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_sec') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_name_label') }} <em>*</em></div>
+            <div class="me-r">
+              <input v-model="editCtx.displayName" class="me-i" maxlength="40" />
+              <span class="me-cnt">{{ (editCtx.displayName || '').length }}/40</span>
+            </div>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_desc_label') }}</div>
+            <div class="me-r">
+              <textarea
+                v-model="editCtx.description"
+                class="me-i me-ta"
+                rows="3"
+                maxlength="400"
+              ></textarea>
+              <span class="me-cnt">{{ (editCtx.description || '').length }}/400</span>
+            </div>
           </div>
         </div>
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('loop_intro_label') }}</label>
-          <input
+
+        <!-- 分类与标签 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_gen') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="aiFilling || editCtx.saving"
+              @click="aiFillMeta('tags')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'tags' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_retag') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_cat_label') }}</div>
+            <div class="me-r me-two">
+              <AGSelect v-model="editCtx.catL1" :options="editL1Opts" />
+              <AGSelect v-model="editCtx.catL2" :options="editL2Opts" />
+            </div>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_tags_label') }}</div>
+            <div class="me-r">
+              <div class="sk__chip-input">
+                <span v-for="(t, i) in editCtx.tagsArr" :key="'et' + i" class="sk__chip sk__chip--edit">
+                  {{ t }}<a class="sk__chip-x" @click="removeEditTag(i)">×</a>
+                </span>
+                <input
+                  v-if="editCtx.tagsArr.length < EDIT_MAX_TAGS"
+                  v-model="editCtx.tagDraft"
+                  class="sk__chip-entry"
+                  :placeholder="tt('loop_tags_ph')"
+                  @keydown.enter.prevent="commitEditTag()"
+                  @blur="commitEditTag()"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Loop 介绍：每段可单独让 AI 改写 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_intro') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="aiFilling || editCtx.saving"
+              @click="aiFillMeta('intro')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'intro' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_rewrite_intro') }}
+            </button>
+          </div>
+          <div
             v-for="slot in editIntroSlots"
             :key="'is-' + slot.key"
-            v-model="editCtx.intro[slot.key]"
-            class="sm__scenename sm__intro-input"
-            :placeholder="slot.title"
-          />
-        </div>
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('loop_ai_label') }}</label>
-          <input
-            v-model="editCtx.instruction"
-            class="sm__scenename"
-            maxlength="200"
-            :placeholder="tt('loop_ai_ph')"
-          />
-          <div class="sm__row">
-            <AGButton
-              size="sm"
-              variant="plain"
+            class="me-row me-row--ai"
+          >
+            <div class="me-l">{{ slot.title }}</div>
+            <div class="me-r">
+              <textarea
+                v-model="editCtx.intro[slot.key]"
+                class="me-i me-ta me-ta--intro"
+                rows="2"
+              ></textarea>
+            </div>
+            <button
+              class="me-row-ai"
               :disabled="aiFilling || editCtx.saving"
-              @click="doAiFill()"
-              >{{ aiFilling ? tt('loop_ai_running') : tt('loop_ai_edit') }}</AGButton
+              @click="aiFillMeta(slot.key)"
             >
-            <span v-if="editCtx.aiNote" class="sm__aihint">{{ editCtx.aiNote }}</span>
+              {{ aiFilling && editCtx.aiTarget === slot.key ? '…' : '✦' }}
+            </button>
           </div>
         </div>
       </div>
       <template #footer>
+        <span v-if="editCtx.aiNote" class="sm__foot-hint">{{ editCtx.aiNote }}</span>
         <AGButton size="sm" variant="plain" @click="editCtx.open = false">{{
           td2('common.cancel')
         }}</AGButton>
-        <AGButton size="sm" :disabled="editCtx.saving" @click="doSaveEdit">{{
+        <AGButton size="sm" :disabled="editCtx.saving || aiFilling" @click="doSaveEdit">{{
           td2('common.save')
         }}</AGButton>
       </template>
@@ -724,6 +796,15 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  "loop_sec_basic": "基本信息",
+  "loop_sec_gen": "分类与标签",
+  "loop_sec_intro": "Loop 介绍",
+  "loop_cat_label": "领域",
+  "loop_ai_sec": "AI 生成本节",
+  "loop_ai_retag": "AI 生成标签",
+  "loop_ai_rewrite_intro": "AI 改写介绍",
+  "loop_ai_regen_all": "全部重新生成",
+  "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）",
   "loop_intro": "Loop 介绍",
   "config_requirements": "配置要求",
   "req_secret_tag": "敏感",
@@ -1116,9 +1197,26 @@ const editCtx = reactive({
   tagsArr: [],
   tagDraft: '',
   intro: { scope: '', requirements: '', steps: '', products: '', review: '' },
-  instruction: '',
+  catL1: '0',
+  catL2: '0',
+  aiPrompt: '',
+  aiTarget: '',
   saving: false,
   aiNote: '',
+})
+// 分类下拉（与技能详情页编辑信息同口径：一级/二级联动）
+const editL1Opts = computed(function () {
+  return (catTree.value || []).map(function (c) {
+    return { value: String(c.id), label: c.name }
+  })
+})
+const editL2Opts = computed(function () {
+  var hit = (catTree.value || []).filter(function (c) {
+    return String(c.id) === String(editCtx.catL1)
+  })[0]
+  return (hit && hit.children ? hit.children : []).map(function (c) {
+    return { value: String(c.id), label: c.name }
+  })
 })
 const EDIT_MAX_TAGS = 6
 // 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径）
@@ -1174,30 +1272,54 @@ function openEdit() {
     products: intro.products || '',
     review: intro.review || '',
   }
-  editCtx.instruction = ''
+  editCtx.catL1 = String(d.cat_l1_id || 0)
+  editCtx.catL2 = String(d.cat_l2_id || 0)
+  editCtx.aiPrompt = ''
+  editCtx.aiTarget = ''
   editCtx.aiNote = ''
   editCtx.open = true
 }
-function doAiFill() {
+function aiFillMeta(target) {
+  // target: all / base / tags / intro / <intro slot key>
   const d = detail.value || {}
-  if (aiFilling.value) return
+  if (!d.id || aiFilling.value || editCtx.saving) return
+  const scope = target || 'all'
+  const extra = String(editCtx.aiPrompt || '').trim()
+  const slotTitle = (editIntroSlots.value.filter(function (x) { return x.key === scope })[0] || {}).title || ''
+  const focus = scope === 'all' ? '' : (slotTitle ? '只重写「' + slotTitle + '」这一项' : '')
+  const instruction = [extra, focus].filter(Boolean).join('；')
   aiFilling.value = true
+  editCtx.aiTarget = scope
   editCtx.aiNote = ''
   G.API.post('/scenes/market/ai-fill', {
     name: d.name || '',
     display_name: editCtx.displayName || d.display_name || '',
     description: editCtx.description || '',
     nodes: _detailNodesForAi(),
-    instruction: editCtx.instruction || '',
+    instruction: instruction,
+    target: scope,
   })
     .then(function (r) {
-      if (r.display_name) editCtx.displayName = r.display_name
-      if (r.description) editCtx.description = r.description
-      if (r.tags && r.tags.length) editCtx.tagsArr = r.tags.slice(0, EDIT_MAX_TAGS)
-      if (r.intro && typeof r.intro === 'object') {
+      if (!r) return
+      const intro = r.intro || {}
+      if (scope === 'all' || scope === 'base') {
+        if (r.display_name) editCtx.displayName = r.display_name
+        if (r.description) editCtx.description = r.description
+      }
+      if (scope === 'all' || scope === 'tags') {
+        if (r.tags && r.tags.length) editCtx.tagsArr = r.tags.slice(0, EDIT_MAX_TAGS)
+        if (r.cat_l1_id) {
+          editCtx.catL1 = String(r.cat_l1_id)
+          editCtx.catL2 = '0'
+        }
+      }
+      if (scope === 'all' || scope === 'intro') {
         Object.keys(editCtx.intro).forEach(function (k) {
-          if (r.intro[k]) editCtx.intro[k] = r.intro[k]
+          if (intro[k]) editCtx.intro[k] = String(intro[k])
         })
+      } else if (intro[scope]) {
+        // 单段改写：只落该段
+        editCtx.intro[scope] = String(intro[scope])
       }
       editCtx.aiNote = tt('loop_ai_done')
     })
@@ -1206,6 +1328,7 @@ function doAiFill() {
     })
     .finally(function () {
       aiFilling.value = false
+      editCtx.aiTarget = ''
     })
 }
 function doSaveEdit() {
@@ -1224,6 +1347,9 @@ function doSaveEdit() {
     description: editCtx.description || '',
   }
   if (editCtx.tagsArr.length) body.tags = editCtx.tagsArr.slice(0, EDIT_MAX_TAGS)
+  if (Number(editCtx.catL1)) body.cat_l1_id = Number(editCtx.catL1)
+  if (Number(editCtx.catL2)) body.cat_l2_id = Number(editCtx.catL2)
+  if (!Number(editCtx.catL1)) body.clear_category = true
   // 自定义 Loop 介绍：只提交非空槽位；全空则显式清空（回市场默认介绍）
   const introOut = {}
   Object.keys(editCtx.intro || {}).forEach(function (k) {
@@ -3710,5 +3836,198 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
   text-align: left;
   font-size: 12px;
   color: var(--t3);
+}
+</style>
+
+<style scoped>
+/* 编辑信息：与技能详情页同款卡片分区样式（me-* / sk__chip-*） */
+.me-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.me-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--c-bg);
+  border-radius: 16px;
+}
+.me-cmd-ic {
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.me-cmd-i {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--t);
+  padding: 0 4px;
+}
+.me-cmd-i::placeholder {
+  color: var(--c-text-3);
+}
+.me-cmd-run {
+  padding: 10px 20px;
+  border-radius: 10px;
+  border: none;
+  background: var(--t);
+  color: var(--c);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.me-cmd-run:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.me-card {
+  background: var(--c-bg);
+  border-radius: 24px;
+  padding: 6px 0 4px;
+}
+.me-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 24px 4px;
+}
+.me-hd-t {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text-3);
+  letter-spacing: 0.03em;
+}
+.me-sec-ai {
+  margin-left: auto;
+  padding: 5px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+.me-sec-ai:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.me-row {
+  position: relative;
+  display: flex;
+  gap: 22px;
+  padding: 12px 24px;
+  align-items: flex-start;
+}
+.me-l {
+  width: 116px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--c-text-2);
+  padding-top: 11px;
+  line-height: 1.4;
+}
+.me-l em {
+  font-style: normal;
+  color: var(--c-danger);
+  margin-left: 2px;
+}
+.me-r {
+  flex: 1;
+  min-width: 0;
+}
+.me-r.me-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.me-i {
+  width: 100%;
+  background: var(--c-bg-elevated);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 9px 13px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--t);
+  outline: none;
+}
+.me-i:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 4px var(--c-accent-glow);
+}
+.me-ta {
+  resize: vertical;
+  line-height: 1.65;
+}
+.me-ta--intro {
+  min-height: 74px;
+}
+.me-cnt {
+  float: right;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.me-row-ai {
+  position: absolute;
+  right: 16px;
+  top: 9px;
+  padding: 3px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+.me-row--ai:hover .me-row-ai,
+.me-row--ai:focus-within .me-row-ai {
+  opacity: 1;
+}
+.sk__chip-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--b);
+  border-radius: 6px;
+  background: var(--bg);
+  min-height: 34px;
+}
+.sk__chip-entry {
+  flex: 1;
+  min-width: 120px;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 12px;
+  color: var(--t);
+}
+.sk__chip--edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+  border: none;
+  color: var(--a);
+}
+.sk__chip-x {
+  cursor: pointer;
 }
 </style>

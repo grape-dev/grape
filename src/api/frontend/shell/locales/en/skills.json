@@ -546,5 +546,14 @@
   "apply_sync_skills_label": "Sync skills to repo",
   "apply_sync_skills_hint": "Use this loop's skills as repo skills (on apply, its skills are copied into repo skills; market skills will no longer follow official updates)",
   "apply_branch_auto_hint": "View or edit it in the Loop page after applying",
-  "loop_intro_label": "Loop overview (custom, optional)"
+  "loop_intro_label": "Loop overview (custom, optional)",
+  "loop_sec_basic": "Basic info",
+  "loop_sec_gen": "Category & tags",
+  "loop_sec_intro": "Loop overview",
+  "loop_cat_label": "Domain",
+  "loop_ai_sec": "AI for this section",
+  "loop_ai_retag": "AI tags",
+  "loop_ai_rewrite_intro": "AI rewrite overview",
+  "loop_ai_regen_all": "Regenerate all",
+  "loop_ai_prompt_ph": "Tell AI what this Loop emphasises (optional)"
 }

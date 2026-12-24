@@ -546,5 +546,14 @@
   "apply_sync_skills_label": "技能同步到技能仓库",
   "apply_sync_skills_hint": "将本 loop 的技能作为仓库技能（勾选后 loop 相关技能自动同步到仓库技能，市场技能将不随官方同步更新）",
   "apply_branch_auto_hint": "点击应用后可到 Loop 界面查看或修改",
-  "loop_intro_label": "Loop 介绍（自定义，可留空）"
+  "loop_intro_label": "Loop 介绍（自定义，可留空）",
+  "loop_sec_basic": "基本信息",
+  "loop_sec_gen": "分类与标签",
+  "loop_sec_intro": "Loop 介绍",
+  "loop_cat_label": "领域",
+  "loop_ai_sec": "AI 生成本节",
+  "loop_ai_retag": "AI 生成标签",
+  "loop_ai_rewrite_intro": "AI 改写介绍",
+  "loop_ai_regen_all": "全部重新生成",
+  "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）"
 }

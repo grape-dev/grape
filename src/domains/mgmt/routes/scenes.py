@@ -5017,8 +5017,21 @@ class SceneAiFillRequest(BaseModel):
     description: str = ""
     nodes: list = []
     instruction: str = ""
+    # 聚焦目标：all / base / tags / intro / <intro slot key>
+    target: str = ""
 
 
+# AI 聚焦目标 → 中文标签（单节/单段改写时明确告诉模型改写对象）
+_TARGET_LABEL = {
+    "base": "基本信息（display_name 与 description）",
+    "tags": "标签（tags）与分类建议",
+    "intro": "介绍（intro 全部字段）",
+    "scope": "介绍的「适用范围」（intro.scope）",
+    "requirements": "介绍的「配置要求」（intro.requirements）",
+    "steps": "介绍的「关键步骤」（intro.steps）",
+    "products": "介绍的「交付物」（intro.products）",
+    "review": "介绍的「人工评审点」（intro.review）",
+}
 _SCENE_AI_DESC_MAX = 400
 _SCENE_AI_TAG_MAX = 6
 
@@ -5078,8 +5091,11 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         f"description={body.description or '-'}\n"
         f"节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
         + (f"补充要求：{body.instruction.strip()[:500]}\n" if (body.instruction or "").strip() else "")
+        + (f"本次只重写：{_TARGET_LABEL.get((body.target or '').strip(), (body.target or '').strip()[:40])}，"
+           "其它字段留空\n" if (body.target or "").strip() not in ("", "all") else "")
         + "只输出 JSON：{\"display_name\": \"\", \"description\": \"\", \"tags\": [], "
-          "\"cat_l1_id\": 0, \"cat_l2_id\": 0}"
+          "\"intro\": {\"scope\": \"\", \"requirements\": \"\", \"steps\": \"\", "
+          "\"products\": \"\", \"review\": \"\"}, \"cat_l1_id\": 0, \"cat_l2_id\": 0}"
     )
     from src.kernel.llm import LLMConfigError, LLMRequestError, chat_completion_result
     try:
