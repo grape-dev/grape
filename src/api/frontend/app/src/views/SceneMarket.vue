@@ -12,8 +12,19 @@
         </div>
       </div>
       <div class="sm__body">
-        <!-- 精选场景 -->
-        <section v-if="featured.length" class="wb-market-section">
+        <!-- 二级 Tab：Loop 市场 / 个人 Loop 仓库（样式同技能页二级 tab） -->
+        <div class="sm__subtab">
+          <div class="seg-bar sm__seg">
+            <a :class="{ ac: loopTab === 'market' }" @click="switchLoopTab('market')">{{
+              tt('loop_tab_market')
+            }}</a>
+            <a :class="{ ac: loopTab === 'personal' }" @click="switchLoopTab('personal')">{{
+              tt('loop_tab_personal')
+            }}</a>
+          </div>
+        </div>
+        <!-- 精选场景（仅 Loop 市场） -->
+        <section v-if="loopTab === 'market' && featured.length" class="wb-market-section">
           <div class="sec-title">
             {{ tt('featured_scenes') }}
             <span class="actions">
@@ -38,7 +49,7 @@
         <section class="wb-market-section">
           <div class="cd-h apple-search sm__search">
             <h2>
-              {{ tt('all_scenes') }}
+              {{ loopTab === 'market' ? tt('all_scenes') : tt('personal_loops') }}
               <span class="sm__count">{{ total }}</span>
             </h2>
             <input
@@ -58,7 +69,7 @@
               {{ tt('sort_hot') }}
             </button>
           </div>
-          <div class="sm__axis">
+          <div v-if="loopTab === 'market'" class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l1') }}</span>
             <button
               type="button"
@@ -77,7 +88,7 @@
               {{ c.name }}
             </button>
           </div>
-          <div v-if="activeL1 && l2Options.length" class="sm__axis">
+          <div v-if="loopTab === 'market' && activeL1 && l2Options.length" class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l2') }}</span>
             <button
               type="button"
@@ -101,8 +112,8 @@
             <EmptyState
               v-else-if="!scenes.length"
               :kind="marketFilterActive ? 'search' : 'empty'"
-              :title="marketFilterActive ? tt('empty.search_title') : tt('no_scenes')"
-              :desc="marketFilterActive ? tt('empty.search_desc') : tt('no_scenes_desc')"
+              :title="emptyTitle"
+              :desc="emptyDesc"
             >
               <button v-if="marketFilterActive" class="bt bt-o" @click="clearMarketFilters">
                 {{ tt('empty.clear_filters') }}
@@ -141,7 +152,7 @@
             </div>
           </div>
         </section>
-        <div class="sm__cta">
+        <div v-if="loopTab === 'market'" class="sm__cta">
           <span class="sm__cta-ic">✦</span>
           <div class="sm__cta-body">
             <div class="sm__cta-title">{{ tt('wish_cta_title') }}</div>
@@ -188,6 +199,7 @@
                 <span v-if="isOfficial && detail.is_featured" class="tg sm__tgfeat"
                   >🌟 {{ tt('featured_tag') }}</span
                 >
+                <span v-if="isPersonal" class="tg sm__tgfeat">👤 {{ tt('loop_personal_tag') }}</span>
                 <span v-if="detail.version" class="tg tg-d sm__tg9">v{{ detail.version }}</span>
               </div>
               <div class="sm__ddesc" :title="detail.market_description || detail.description || ''">
@@ -210,7 +222,27 @@
               <span class="sm__drepos">{{ detail.repo_count || 0 }} {{ tt('repos_in_use') }}</span>
             </template>
             <div class="sm__dactions">
-              <AGButton class="sm__apply-btn" variant="plain" size="sm" @click="onApply(detail)">{{
+              <template v-if="isPersonal">
+                <AGButton class="sm__apply-btn" variant="plain" size="sm" @click="openEdit()">{{
+                  tt('loop_edit')
+                }}</AGButton>
+                <AGButton
+                  class="sm__apply-btn"
+                  variant="plain"
+                  size="sm"
+                  :disabled="aiFilling"
+                  @click="doAiFill()"
+                  >{{ aiFilling ? tt('loop_ai_running') : tt('loop_ai_edit') }}</AGButton
+                >
+                <AGButton
+                  class="sm__apply-btn"
+                  variant="danger"
+                  size="sm"
+                  @click="delConfirm.open = true"
+                  >{{ tt('loop_delete') }}</AGButton
+                >
+              </template>
+              <AGButton v-else class="sm__apply-btn" variant="plain" size="sm" @click="onApply(detail)">{{
                 tt('apply_scene')
               }}</AGButton>
             </div>
@@ -631,6 +663,67 @@
       </template>
     </AGModal>
 
+    <!-- ═══ 编辑个人 Loop（含 AI 快速编辑） ═══ -->
+    <AGModal :open="editCtx.open" :title="tt('loop_edit')" @close="editCtx.open = false">
+      <div class="sm__form sm__modal">
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('loop_name_label') }}</label>
+          <input v-model="editCtx.displayName" class="sm__scenename" maxlength="40" />
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('loop_desc_label') }}</label>
+          <textarea v-model="editCtx.description" class="sm__ta" rows="5" maxlength="400"></textarea>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('loop_tags_label') }}</label>
+          <input v-model="editCtx.tags" class="sm__scenename" :placeholder="tt('loop_tags_ph')" />
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('loop_ai_label') }}</label>
+          <input
+            v-model="editCtx.instruction"
+            class="sm__scenename"
+            maxlength="200"
+            :placeholder="tt('loop_ai_ph')"
+          />
+          <div class="sm__row">
+            <AGButton
+              size="sm"
+              variant="plain"
+              :disabled="aiFilling || editCtx.saving"
+              @click="doAiFill()"
+              >{{ aiFilling ? tt('loop_ai_running') : tt('loop_ai_edit') }}</AGButton
+            >
+            <span v-if="editCtx.aiNote" class="sm__aihint">{{ editCtx.aiNote }}</span>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="editCtx.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="editCtx.saving" @click="doSaveEdit">{{
+          td2('common.save')
+        }}</AGButton>
+      </template>
+    </AGModal>
+
+    <!-- ═══ 删除个人 Loop 确认 ═══ -->
+    <AGModal :open="delConfirm.open" :title="tt('loop_delete')" @close="delConfirm.open = false">
+      <div class="sm__conf sm__modal">
+        <span class="sm__warn-ic">⚠️</span>
+        <div class="sm__conf-desc">{{ tt('loop_delete_confirm') }}</div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="delConfirm.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" variant="danger" :disabled="delConfirm.saving" @click="doDelete">{{
+          tt('loop_delete')
+        }}</AGButton>
+      </template>
+    </AGModal>
+
     <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
     <SceneApplyGuideDialog
       :open="applyGuide.open"
@@ -669,6 +762,30 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  loop_tab_market: "Loop 市场",
+  loop_tab_personal: "个人 Loop 仓库",
+  personal_loops: "我的 Loop",
+  personal_empty_title: "个人 Loop 仓库还是空的",
+  personal_empty_desc: "在 Loop 详情里点「复制到个人仓库」，就能把仓库里的 Loop 收进这里。",
+  loop_personal_tag: "个人 Loop",
+  loop_edit: "编辑信息",
+  loop_ai_edit: "AI 快速编辑",
+  loop_ai_running: "生成中…",
+  loop_ai_label: "AI 快速编辑（可补充要求）",
+  loop_ai_ph: "例如：突出合规校验，读者是研发负责人",
+  loop_ai_done: "已按 AI 建议填好，可直接微调",
+  loop_ai_failed: "AI 编辑失败，请稍后重试",
+  loop_name_label: "Loop 名称",
+  loop_name_required: "请填写 Loop 名称",
+  loop_desc_label: "简介",
+  loop_tags_label: "标签",
+  loop_tags_ph: "用「、」或逗号分隔",
+  loop_edit_saved: "已保存",
+  loop_edit_failed: "保存失败",
+  loop_delete: "删除",
+  loop_delete_confirm: "删除后不可恢复，引用它的派发记录会失效。确定删除这个个人 Loop 吗？",
+  loop_deleted: "已删除",
+  loop_delete_failed: "删除失败",
   scenes_tab: 'Loop',
   anonymous: '用户',
   plugins_tab: '插件',
@@ -853,8 +970,10 @@ const pageSize = ref(20)
 const listLoading = ref(false)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
+const loopTab = ref('market') // market=Loop 市场（精选+官方模板） personal=个人 Loop 仓库
 function loadList() {
   listLoading.value = true
+  const isPersonalTab = loopTab.value === 'personal'
   let qs =
     '?sort=' +
     sort.value +
@@ -862,10 +981,11 @@ function loadList() {
     page.value +
     '&page_size=' +
     pageSize.value +
-    '&scope=official'
+    '&scope=' +
+    (isPersonalTab ? 'user' : 'official')
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
-  if (activeL1.value) qs += '&cat_l1_id=' + activeL1.value
-  if (activeL2.value) qs += '&cat_l2_id=' + activeL2.value
+  if (!isPersonalTab && activeL1.value) qs += '&cat_l1_id=' + activeL1.value
+  if (!isPersonalTab && activeL2.value) qs += '&cat_l2_id=' + activeL2.value
   G.API.get('/scenes/market' + qs)
     .then(function (d) {
       if (stale()) return
@@ -881,7 +1001,7 @@ function loadList() {
     })
 }
 function stale() {
-  return G.window._currentView !== 'scene-market:official'
+  return G.window._currentView !== 'scene-market:' + loopTab.value
 }
 
 function loadFeatured() {
@@ -921,7 +1041,8 @@ function loadMarket() {
   featuredAll.value = []
   featOffset.value = 0
   listLoading.value = true
-  G.window._currentView = 'scene-market:official'
+  loopTab.value = 'market'
+  G.window._currentView = 'scene-market:market'
   loadCategories()
   loadFeatured()
   loadList()
@@ -930,6 +1051,29 @@ function loadMarket() {
 const marketFilterActive = computed(function () {
   return !!(q.value.trim() || activeL1.value || activeL2.value)
 })
+const emptyTitle = computed(function () {
+  if (loopTab.value === 'personal') {
+    return marketFilterActive.value ? tt('empty.search_title') : tt('personal_empty_title')
+  }
+  return marketFilterActive.value ? tt('empty.search_title') : tt('no_scenes')
+})
+const emptyDesc = computed(function () {
+  if (loopTab.value === 'personal') {
+    return marketFilterActive.value ? tt('empty.search_desc') : tt('personal_empty_desc')
+  }
+  return marketFilterActive.value ? tt('empty.search_desc') : tt('no_scenes_desc')
+})
+function switchLoopTab(tab) {
+  if (tab === loopTab.value) return
+  loopTab.value = tab
+  page.value = 1
+  scenes.value = []
+  total.value = 0
+  G.window._currentView = 'scene-market:' + tab
+  if (tab === 'market') loadFeatured()
+  else featuredAll.value = []
+  loadList()
+}
 function clearMarketFilters() {
   qDraft.value = ''
   q.value = ''
@@ -991,6 +1135,132 @@ const detailErrorText = computed(function () {
   if (status === 404) return tt('error_scene_not_found')
   return tc('load_failed') + ': ' + (detailError.value || tc('load_failed'))
 })
+const isPersonal = computed(function () {
+  return !!(detail.value && detail.value.scope === 'user')
+})
+
+// ── 个人 Loop 仓库：编辑信息（含 AI 快速编辑）/ 删除 ──
+const aiFilling = ref(false)
+const editCtx = reactive({
+  open: false,
+  displayName: '',
+  description: '',
+  tags: '',
+  instruction: '',
+  saving: false,
+  aiNote: '',
+})
+const delConfirm = reactive({ open: false, saving: false })
+
+function _detailNodesForAi() {
+  const out = []
+  ;(detailSkills.value || []).forEach(function (sk) {
+    const skill = skillName(sk)
+    if (!skill) return
+    out.push({ id: sk.tag || sk.agent_type || '', skill: skill })
+  })
+  return out
+}
+function openEdit() {
+  const d = detail.value || {}
+  editCtx.displayName = d.display_name || d.name || ''
+  editCtx.description = d.description || ''
+  const tags = d.tags
+  editCtx.tags = Array.isArray(tags)
+    ? tags
+        .map(function (t) {
+          return typeof t === 'string' ? t : (t && t.name) || ''
+        })
+        .filter(Boolean)
+        .join('、')
+    : String(tags || '')
+  editCtx.instruction = ''
+  editCtx.aiNote = ''
+  editCtx.open = true
+}
+function doAiFill() {
+  const d = detail.value || {}
+  if (aiFilling.value) return
+  if (G.API.auth.requireLogin && !G.API.auth.requireLogin()) return
+  aiFilling.value = true
+  editCtx.aiNote = ''
+  G.API.post('/scenes/market/ai-fill', {
+    name: d.name || '',
+    display_name: editCtx.displayName || d.display_name || '',
+    description: editCtx.description || '',
+    nodes: _detailNodesForAi(),
+    instruction: editCtx.instruction || '',
+  })
+    .then(function (r) {
+      if (r.display_name) editCtx.displayName = r.display_name
+      if (r.description) editCtx.description = r.description
+      if (r.tags && r.tags.length) editCtx.tags = r.tags.join('、')
+      editCtx.aiNote = tt('loop_ai_done')
+    })
+    .catch(function (e) {
+      G.app.showToast((e && e.message) || tt('loop_ai_failed'))
+    })
+    .finally(function () {
+      aiFilling.value = false
+    })
+}
+function doSaveEdit() {
+  const d = detail.value || {}
+  if (!d.id) return
+  const name = (editCtx.displayName || '').trim()
+  if (!name) {
+    G.app.showToast(tt('loop_name_required'))
+    return
+  }
+  editCtx.saving = true
+  const body = {
+    name: d.name || '',
+    display_name: name,
+    description: editCtx.description || '',
+  }
+  const tagList = String(editCtx.tags || '')
+    .split(/[、,，\s]+/)
+    .map(function (t) {
+      return t.trim()
+    })
+    .filter(Boolean)
+  if (tagList.length) body.tags = tagList
+  G.API.put('/scenes/market/' + d.id, body)
+    .then(function () {
+      editCtx.open = false
+      editCtx.saving = false
+      G.app.showToast(tt('loop_edit_saved'))
+      loadDetailData(d.id)
+      if (loopTab.value === 'personal') loadList()
+    })
+    .catch(function (e) {
+      editCtx.saving = false
+      G.app.showToast((e && e.message) || tt('loop_edit_failed'))
+    })
+}
+function doDelete() {
+  const d = detail.value || {}
+  if (!d.id) return
+  delConfirm.saving = true
+  G.API.del('/scenes/market/' + d.id)
+    .then(function () {
+      delConfirm.saving = false
+      delConfirm.open = false
+      G.app.showToast(tt('loop_deleted'))
+      detailId.value = ''
+      detail.value = null
+      if (loopTab.value !== 'personal') {
+        loopTab.value = 'personal'
+        G.window._currentView = 'scene-market:personal'
+      }
+      loadList()
+    })
+    .catch(function (e) {
+      delConfirm.saving = false
+      G.app.showToast((e && e.message) || tt('loop_delete_failed'))
+    })
+}
+
 const isOfficial = computed(
   () => (detail.value && detail.value.scope) === 'official' || !detail.value
 )
@@ -3374,5 +3644,21 @@ body .a-modal:has(.sm__modal) .sm__hwlink {
 body .a-modal:has(.sm__modal) .sm__nameerr {
   color: var(--wb-btn-danger, #ff3b30);
   font-size: 12px;
+}
+</style>
+
+<style scoped>
+/* 二级 Tab（Loop 市场 / 个人 Loop 仓库）：与技能页 .sk__subtab 同构 */
+.sm__subtab {
+  text-align: left;
+  margin-bottom: 14px;
+}
+.sm__subtab .sm__seg {
+  margin-top: 0;
+}
+.sm__aihint {
+  margin-left: 10px;
+  font-size: 12px;
+  color: var(--t3);
 }
 </style>

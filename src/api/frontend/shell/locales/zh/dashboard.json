@@ -191,7 +191,7 @@
   "goto_market": "Loop 市场",
   "stat_total": "总数",
   "scene_recommend_rules": "智能推荐规则",
-"recommend_fallback": "兜底 Loop",
+  "recommend_fallback": "兜底 Loop",
   "recommend_fallback_hint": "当任务无法精确匹配任何规则时，走此 Loop",
   "recommend_use_fallback_default": "新 issue 默认使用兜底 Loop",
   "recommend_use_fallback_default_hint": "开启后，未显式选择 Loop 的新 issue 直接进入兜底 Loop，跳过智能推荐；显式选择的 Loop 不受影响。",
@@ -440,5 +440,8 @@
   "pr_subscription_enabled_badge": "已开启 PR 订阅",
   "scene_view_card": "卡片",
   "scene_view_table": "表格",
-  "scene_branch_running": "当前在跑分支：{branch}"
+  "scene_branch_running": "当前在跑分支：{branch}",
+  "copy_to_personal": "复制到个人仓库",
+  "copy_to_personal_ok": "已复制到个人 Loop 仓库：{{name}}（新建个人技能 {{copied}}、已存在跳过 {{skipped}}、官方技能保持市场引用 {{official}}）",
+  "copy_to_personal_failed": "复制到个人仓库失败"
 }

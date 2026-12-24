@@ -6682,8 +6682,9 @@ def list_scene_market(q: str = "", category_id: int = 0, sort: str = "latest",
     featured_only: 1=只查精选场景，0=全部。
     limit: >0 限制返回条数（精选场景用，不分页）。
     page/page_size: 分页参数（limit=0 时生效），page 从 1 开始。
-    scope: official / repo / org；空=普通市场（不返回 org 系统模板）。
+    scope: official / repo / org / user；空=普通市场（不返回 org 系统模板）。
       scope='repo': 查当前仓库下所有用户的仓库场景（scope='repo' AND repo_key=?）
+      scope='user': 查当前用户自己的个人场景（scope='user' AND source_user_id=user_id）
     返回 (rows, total)。
     """
     where = ["is_active=1"]
@@ -6708,6 +6709,11 @@ def list_scene_market(q: str = "", category_id: int = 0, sort: str = "latest",
         if scope == "repo" and repo_key:
             where.append("repo_key=?")
             params.append(repo_key)
+        elif scope == "user":
+            # 个人 Loop 仓库：只返回当前用户自己的个人场景（按 source_user_id 归属，
+            # 无归属记录不回显），避免 scope=user 变成「所有人个人场景」的越权列表。
+            where.append("coalesce(source_user_id,'')=?")
+            params.append(str(user_id or ""))
     else:
         # Organization templates are provisioned server-side and are not
         # ordinary market items. They remain queryable with scope='org'.

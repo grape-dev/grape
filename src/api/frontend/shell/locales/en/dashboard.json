@@ -187,7 +187,7 @@
   "goto_market": "Loop Marketplace",
   "stat_total": "Total",
   "scene_recommend_rules": "Smart Recommend Rules",
-"recommend_fallback": "Fallback Loop",
+  "recommend_fallback": "Fallback Loop",
   "recommend_fallback_hint": "When no rule matches, use this Loop",
   "recommend_use_fallback_default": "Use the fallback Loop for new issues by default",
   "recommend_use_fallback_default_hint": "When on, new issues without an explicit Loop go straight to the fallback Loop and skip smart recommendation; explicitly chosen Loops are unaffected.",
@@ -440,5 +440,8 @@
   "pr_subscription_enabled_badge": "PR subscription enabled",
   "scene_view_card": "Card",
   "scene_view_table": "Table",
-  "scene_branch_running": "Running branch: {branch}"
+  "scene_branch_running": "Running branch: {branch}",
+  "copy_to_personal": "Copy to personal repo",
+  "copy_to_personal_ok": "Copied to your personal Loop repo: {{name}} (skills created {{copied}}, reused {{skipped}}, official kept as market refs {{official}})",
+  "copy_to_personal_failed": "Copy to personal repo failed"
 }
