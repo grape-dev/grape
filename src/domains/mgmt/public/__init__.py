@@ -4365,7 +4365,7 @@ def sandbox_provider_credential_id(provider_id: str) -> int:
 def sandbox_provider_endpoint(provider_id: str) -> str:
     """provider 当前 endpoint（空值不覆盖语义要用它）。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT endpoint FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        c.execute("SELECT endpoint FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
@@ -4425,10 +4425,10 @@ def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
     _cred_id = 0
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT platform, endpoint, api_key_enc, runtime_credential_id "
-                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+                  "FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         _old = c.fetchone()
-        c.execute("UPDATE grape_t_sandbox_provider_config SET endpoint=%s, api_key_enc=%s, "
-                  "extra_config=%s, updated_by=%s WHERE id=%s",
+        c.execute("UPDATE grape_t_sandbox_provider_config SET endpoint=?, api_key_enc=?, "
+                  "extra_config=?, updated_by=? WHERE id=?",
                   (endpoint, api_key_enc, extra_config, updated_by, provider_id))
         _changed = int(c.rowcount or 0)
     if _old is not None and _changed:
@@ -4516,7 +4516,7 @@ def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_
     with db_registry.cursor("mgmt") as c:
         c.execute("INSERT INTO grape_t_sandbox_provider_config (id, platform, endpoint, api_key_enc, "
                   "extra_config, enabled, max_sandboxes, updated_by, runtime_credential_id) "
-                  "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  "VALUES (?,?,?,?,?,?,?,?,?)",
                   (provider_id, platform, endpoint, api_key_enc, extra_config, enabled,
                    max_sandboxes, updated_by, runtime_credential_id))
         return int(c.rowcount or 0)
@@ -4525,7 +4525,7 @@ def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_
 def sandbox_template_id(provider_id: str, template_id: str) -> str:
     """(provider, template_id) 对应的行 id；不存在返回空串。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=%s AND template_id=%s",
+        c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id=?",
                   (provider_id, template_id))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
@@ -4542,7 +4542,7 @@ def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_i
     with db_registry.cursor("mgmt") as c:
         c.execute("INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, "
                   "description, enabled, review_status, source_status, template_uid, created_by, created_at, updated_at) "
-                  "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (row_id, name, provider_id, template_id, alias, description, enabled,
                    review_status, source_status, template_uid, created_by, now_iso, now_iso))
         return int(c.rowcount or 0)
