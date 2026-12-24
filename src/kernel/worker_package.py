@@ -14,7 +14,7 @@ except Exception:  # noqa: BLE001
 from src.kernel.config import log
 # Issue #2695（#2695 移植）：部署门常量复用 kernel.cli_version 单一事实源
 #（worker_package/安装脚本/启动核对三方共用同一对象，禁止各自硬编码）。
-from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION  # noqa: F401  re-export for packager/tests
+from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION, parse_version, version_below  # noqa: F401  re-export for packager/tests
 # pre-push 分支守卫依赖清单单源（branch_guard 同源 re-export）；构建期覆盖校验与
 # import 冒烟取同一常量，避免打包清单与守卫自检漂移。
 from src.kernel.hook_deps import HOOK_DEP_MODULES
@@ -523,6 +523,29 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
                 raise
 
 
+def _grape_wheel_files(whl_dir: str) -> list[str]:
+    """wheels/ 下的 grape CLI 轮子（发行名 `grape` 或 `grape_cli`），排除依赖轮子。"""
+    out = []
+    for f in os.listdir(whl_dir):
+        if not f.endswith(".whl"):
+            continue
+        base = f.split("-", 1)[0].lower()
+        if base in ("grape", "grape_cli"):
+            out.append(f)
+    return out
+
+
+def _wheel_version(filename: str) -> tuple:
+    """从 `grape-0.1.5-py3-none-any.whl` / `grape_cli-0.3.4-...` 取版本元组；解析失败返回 ()。"""
+    parts = filename.split("-")
+    return parse_version(parts[1]) if len(parts) >= 2 else ()
+
+
+def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
+    return [f for f in _grape_wheel_files(whl_dir)
+            if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]
+
+
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
     """准备 grape-cli wheel（见 ``_ensure_grape_cli_wheel_impl``；非破坏性原子写入）。"""
     return _ensure_grape_cli_wheel_impl(whl_dir)
@@ -531,20 +554,18 @@ def _ensure_grape_cli_wheel(whl_dir: str) -> str:
 def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     """把 grape-cli 构建成 wheel 放入 wheels/（离线随包安装）。
 
-    - wheels/ 已含 `grape-*.whl` **且** `.grape-cli-built` 标记存在 → 跳过
+    - wheels/ 已含 grape 轮子**全部 >= 部署门** **且** `.grape-cli-built` 标记存在 → 跳过
       （标记证明该 wheel 是本进程构建的当前快照）；
     - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），`pip wheel` 产出到本次调用
       私有的 staging 目录，再逐文件 ``os.replace`` 到 wheels/。**不删除**其它构建
       正在读/快照的旧 grape wheel：同名覆盖即可自愈（#896 的同名陈旧 wheel 被新
       内容替换；旧版本由 ``_recycle_superseded_wheels`` 同标签回收，快照侧对回收
-      后的 ENOENT 补链同组当前最高版本，不会丢 grape-cli wheel）；
+      后的 ENOENT 补链同组当前最高版本，不会丢 grape-cli wheel）；重建前另删低于
+      部署门的轮子（Issue #7034：旧轮子不得随包下发）；
     - 失败仅告警：安装侧回退在线（现状兜底，不影响包构建）。
     """
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    try:
-        have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
-    except OSError:
-        have = False
+    have = bool(_grape_wheel_files(whl_dir)) and not _below_floor_grape_wheels(whl_dir)
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -571,6 +592,17 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
             _promote_wheels(stage, whl_dir)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        # Issue #7034：低于部署门的轮子不得随包下发（懒构建结果同样要过门）。
+        # 删除失败仅告警不中断；非破坏性写入下的兜底清理只针对低于门的旧轮子，
+        # 同名新内容已由 ``_promote_wheels`` 原子覆盖，其余版本由回收链处理。
+        for f in _below_floor_grape_wheels(whl_dir):
+            try:
+                os.remove(os.path.join(whl_dir, f))
+                log.warning(
+                    f"worker_package: removed grape wheel below deploy floor "
+                    f"{f} (< {'.'.join(map(str, GRAPE_CLI_MIN_VERSION))})")
+            except Exception as e:
+                log.warning(f"worker_package: failed to remove below-floor grape wheel {f}: {e}")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")

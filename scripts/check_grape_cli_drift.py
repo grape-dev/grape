@@ -34,7 +34,10 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from src.kernel.cli_version import resolve_cli_binary as _resolve_binary  # noqa: E402
+from src.kernel.cli_version import (  # noqa: E402  同源常量，禁二次实现阈值
+    GRAPE_CLI_MIN_VERSION, format_version, parse_version, version_below,
+    resolve_cli_binary as _resolve_binary)
+
 
 PREFIX = "[grape-cli-drift]"
 REQUIRED_OPTION = "--sha"
@@ -42,6 +45,15 @@ PROBE_ARGV = ["git-repo", "commits", "--help"]
 # `--sha` as a standalone long option in the help output (avoid matching
 # `--sha-xxx` style options if upstream ever adds one).
 _SHA_RE = re.compile(r"(?<![\w-])--sha(?![\w-])")
+
+
+def version_gate(version_text: str) -> str:
+    """部署门判定：'pass' | 'skip'（未知不判定）| 'fail'（低于部署门）。"""
+    cur = parse_version(version_text)
+    if not cur:
+        return "skip"
+    return "fail" if version_below(cur, GRAPE_CLI_MIN_VERSION) else "pass"
+
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -71,11 +83,28 @@ def main() -> int:
     if binary is None:
         print(
             f"{PREFIX} SKIP: grape CLI not found (GRAPE_CLI_BIN={configured}); "
-            "install grape-cli (>= 0.3.3) on this worker to enable the guard."
+            f"install grape-cli (>= {format_version(GRAPE_CLI_MIN_VERSION)}) "
+            "on this worker to enable the guard."
         )
         return 0
 
     version = _version(binary)
+    display_version = (
+        version[len("grape ") :] if version.lower().startswith("grape ") else version
+    )
+
+    # 版本下限闸（Issue #7034）：与 --sha 能力探测并列、都执行、都输出；未知保持 SKIP 语义。
+    gate = version_gate(display_version)
+    floor_fail = gate == "fail"
+    if floor_fail:
+        print(
+            f"{PREFIX} FAIL: grape {display_version} ({binary}) below deploy floor "
+            f"{format_version(GRAPE_CLI_MIN_VERSION)}."
+        )
+        print(f"{PREFIX} Hint: upgrade grape-cli to >= {format_version(GRAPE_CLI_MIN_VERSION)}.")
+    elif gate == "pass":
+        print(f"{PREFIX} PASS: grape {display_version} meets deploy floor "
+              f"{format_version(GRAPE_CLI_MIN_VERSION)} (version gate).")
 
     try:
         proc = _run([binary, *PROBE_ARGV])
@@ -88,15 +117,12 @@ def main() -> int:
 
     output = proc.stdout or ""
     has_sha = bool(_SHA_RE.search(output))
-    display_version = (
-        version[len("grape ") :] if version.lower().startswith("grape ") else version
-    )
     if proc.returncode == 0 and has_sha:
         print(
             f"{PREFIX} PASS: grape {display_version} supports "
             f"'git-repo commits --sha' ({binary})"
         )
-        return 0
+        return 1 if floor_fail else 0
 
     if not has_sha:
         reason = "the `--sha` option is missing"

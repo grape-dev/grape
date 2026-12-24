@@ -515,23 +515,25 @@ esac
 
 log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $TARGET_ARCH | Mode: $([ "$ROOT_MODE" = 1 ] && echo root/systemd || echo user/nohup)"
 
-# ===== 1. 准备 Python >= 3.10 =====
+# ===== 1. 准备 Python >= 3.12 =====
 # 优先级（bundled-first-2026-11-20）：包内自带解释器（python-<arch>/ 分目录，standalone
-# 免编译）→ 系统 python3.12/3.11/3.10/python3 兜底。
+# 免编译）→ 系统 python3.13/python3.12（均需 >= 3.12）/python3 兜底，最新版本先试；
+# 与 scripts/install-pull.sh 的 _pick_system_python 同一候选序列（源级守卫比对两处）。
 # 理由：包内 wheels 是按捆绑解释器版本打的（当前 cp312），优先用系统 Python 时
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
 pick_python() {
   # Issue #7595：发现链 python3.x → python3 → python → Windows/MSYS py -3。
-  for py in python3.12 python3.11 python3.10 python3 python; do
-    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+  # Issue #7034：候选与门槛同步收紧到 >= 3.12（低于 3.12 的解释器不随包使用）。
+  for py in python3.13 python3.12 python3 python; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       echo "$py"; return 0
     fi
   done
   if command -v py >/dev/null 2>&1; then
     _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
     _py_exe="${_py_exe%$'\r'}"
-    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       echo "$_py_exe"; return 0
     fi
   fi
@@ -540,7 +542,7 @@ pick_python() {
 PY=""   # 留空：第 3.5 步先试包内捆绑解释器，失败才回落到系统 Python
 _PY_SYSTEM="$(pick_python || true)"
 if [ -z "$_PY_SYSTEM" ]; then
-  log "No system Python>=3.10 found; bundled interpreter will be used (auto-detected after extraction)"
+  log "No system Python>=3.12 found; bundled interpreter will be used (auto-detected after extraction)"
 fi
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
@@ -942,7 +944,7 @@ mkdir -p "$INSTALL_DIR/data"
 # ===== 3.5 包内解释器补探测（解压后）+ 架构校验（Issue #515）=====
 # 双保险：① 按 TARGET_ARCH 选 python-<arch>/ 目录（与包内捆绑目录对应）；
 #         ② 试运行 --version 确认可执行（免解析 ELF，交叉架构/损坏包提前暴露）。
-# 不匹配 → 跳过包内解释器并引导安装系统 Python>=3.10，确保在线安装兜底路径可达
+# 不匹配 → 跳过包内解释器并引导安装系统 Python>=3.12，确保在线安装兜底路径可达
 # （旧实现：x86_64 机选中 aarch64 解释器 → venv 创建时 Exec format error 直接退出）。
 # 注：python/ 单目录为老主控旧包格式兜底（同样过 --version 校验，防交叉架构误选）。
 _pick_bundled_python() {
@@ -961,7 +963,7 @@ if [ -z "$PY" ]; then
     log "Using bundled Python (standalone, arch=$TARGET_ARCH, no system install needed)"
   else
     log "Warning: bundled Python for arch '$TARGET_ARCH' is missing or cannot run on this machine (arch mismatch or corrupted package)"
-    log "Hint: install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv), then retry"
+    log "Hint: install a system Python>=3.12 first (apt/yum install python3.12 python3.12-venv), then retry"
   fi
 fi
 if [ -z "$PY" ] && [ -n "$_PY_SYSTEM" ]; then
@@ -970,7 +972,7 @@ if [ -z "$PY" ] && [ -n "$_PY_SYSTEM" ]; then
       "Offline wheels are built for the bundled interpreter version -- if dependency install fails, retry online or use a package matching this Python version"
 fi
 if [ -z "$PY" ]; then
-  fail "Python>=3.10 not found; install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
+  fail "Python>=3.12 not found; install a system Python>=3.12 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
 fi
 log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 
@@ -979,7 +981,7 @@ log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 #   Level 1: ensurepip --upgrade
 #   Level 2: get-pip.py（curl 下载执行）
 #   Level 3: 删除 .venv 重建（site-packages 损坏，pip+aiohttp 都丢）
-_venv_python_ok() { "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; }
+_venv_python_ok() { "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; }
 _venv_pip_ok() { "$VENV/bin/python" -m pip --version >/dev/null 2>&1; }
 
 if [ ! -x "$VENV/bin/python" ] || ! _venv_python_ok; then
@@ -1088,10 +1090,61 @@ _install_grape_online() {
     && log "grape CLI installed (online): $VENV/bin/grape" \
     || log "Warning: grape-cli online install failed, no `grape` inside agent yet; worker runs fine without it"; return 0
 }
-# grape-cli-offline-fix-2026-11-20: 轮子名是 grape_cli-*.whl（下划线），发行名是 grape_cli；
-# 原写法 glob `grape-*.whl` + `pip install grape` 都匹配不上，离线分支形同虚设，永远走在线。
-if ls "$INSTALL_DIR/wheels"/grape*.whl >/dev/null 2>&1; then
-  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" grape_cli 2>/dev/null; then
+# 随包轮子发行名不定（`grape` 或 `grape_cli`），按文件路径安装可避开名字/glob 不匹配。
+# Issue #7034：低于部署门的随包轮子不得静默装入——低于下限只告警并回落在线。
+# 包内可能同时带多个 grape 轮子（重建残留 / 人工落轮），装入哪个不得取决于 glob 顺序。
+# 门禁值与 src/kernel/cli_version.py 同源，由 scripts/check_runtime_baseline.py 校验一致性。
+GRAPE_CLI_MIN_VERSION="0.3.4"
+# >>> bundled-grape-wheel-pick:begin（tests/kernel/test_install_worker_grape_wheel_pick.py 抽取执行，勿改标记）
+_grape_wheel_pick() {  # 输出 `PICK<TAB>path`（版本最高的过门轮子）与 `BELOW|UNPARSED<TAB>name`
+  "$VENV/bin/python" - "$GRAPE_CLI_MIN_VERSION" "$@" <<'PY'
+import re, sys
+
+floor = tuple(int(p) for p in sys.argv[1].split("."))
+
+
+def key(ver, width):
+    return ver + (0,) * (width - len(ver))
+
+
+best = None
+best_key = ()
+for path in sys.argv[2:]:
+    name = path.rsplit("/", 1)[-1]
+    m = re.match(r"^(?:grape|grape_cli)-(\d+(?:\.\d+)*)-", name, re.I)
+    if not m:
+        print("UNPARSED\t" + name)
+        continue
+    ver = tuple(int(p) for p in m.group(1).split("."))
+    width = max(len(ver), len(floor), len(best_key))
+    if key(ver, width) < key(floor, width):
+        print("BELOW\t" + name)
+        continue
+    if best is None or key(ver, width) > key(best_key, width):
+        best, best_key = path, ver
+if best:
+    print("PICK\t" + best)
+PY
+}
+# <<< bundled-grape-wheel-pick:end
+_GRAPE_WHEEL=""
+_grape_wheels=()
+for _w in "$INSTALL_DIR"/wheels/grape*.whl; do
+  [ -f "$_w" ] || continue
+  _grape_wheels+=("$_w")
+done
+if [ ${#_grape_wheels[@]} -gt 0 ]; then
+  while IFS=$'\t' read -r _kind _wpath; do
+    [ -n "$_kind" ] || continue          # 解析进程无输出（venv python 不可用）→ 空行，不算诊断
+    case "$_kind" in
+      PICK)  _GRAPE_WHEEL="$_wpath" ;;
+      BELOW) log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
+      *)     log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
+    esac
+  done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"
+fi
+if [ -n "$_GRAPE_WHEEL" ]; then
+  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" "$_GRAPE_WHEEL" 2>/dev/null; then
     chmod +x "$VENV/bin/grape" 2>/dev/null || true
     log "grape CLI installed (offline wheel, bundled): $VENV/bin/grape"
   else

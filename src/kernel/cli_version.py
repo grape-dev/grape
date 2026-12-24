@@ -20,7 +20,18 @@ import re
 import shutil
 
 # 部署门（#1934）：打包（worker_package）、安装（install-worker.sh/ps1）、启动核对共用。
-GRAPE_CLI_MIN_VERSION = (0, 3, 3)
+# Issue #7034：技能 Prerequisites 要求 grape CLI >= 0.3.4，部署门随之抬到同一版本线。
+GRAPE_CLI_MIN_VERSION = (0, 3, 4)
+
+# worker 会话解释器下限（Issue #7034）：随包解释器是 uv standalone 的 3.12
+# （worker_package._UV_INSTALL_REQUEST），随包依赖轮子按同一版本下载（cp312），部署镜像同为
+# python:3.12（deploy/Dockerfile）。低于 3.12 的宿主机装不了这些轮子，故安装期探测、启动核对、
+# 镜像构建断言与回归门禁共用本常量，不得各处各写一份。
+#
+# 与 pyproject `requires-python = ">=3.10"` 不是同一个轴：那是**仓库源码**自身的兼容下限
+# （源码在 3.10 上可 import，CI 据此跑测试），这里是**预装运行时**的版本基线。两者正常取值
+# 本就不同，不要为了「一致」抬 requires-python，也不要把 requires-python 纳入运行时门禁。
+MIN_PYTHON = (3, 12)
 
 # 功能门（#2695 / grape-cli #1634）：含该修复的首个已发布版本线。
 # 核对依据（2026-11-16）：grape-cli 已发布 v0.3.4（tag=`98b5288` 即 main HEAD；CHANGELOG [0.3.4]

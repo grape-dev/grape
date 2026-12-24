@@ -3688,27 +3688,44 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
             _resolution.get("target_base_sha_error") or "-")
 
 
+# Issue #5317 / #7034：qa 与 coding 任务执行的仓库脚本（如 `scripts/check-all.sh`）按
+# `GRAPE_PYTHON` → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3` 挑选可
+# `import fastapi` 的解释器。会话默认 python3 可能低于仓库要求的 3.12，缺依赖/版本不符时会把
+# 环境问题误判成代码回归，故派发 qa/coding 任务时显式注入部署 venv 解释器路径。
 DEFAULT_TASK_PYTHON = "/opt/grape/.venv/bin/python"
 
 
 def _resolve_task_python() -> str:
-    """qa 任务门禁解释器：`GRAPE_TASK_PYTHON` → `GRAPE_PYTHON` → 部署默认 venv。"""
+    """任务门禁解释器：显式 env → 安装目录 venv → 部署默认 venv（Issue #7034）。
+
+    安装目录不写死 `/opt/grape`（沙箱/`--dir` 实例各有独立 venv）；显式 env 缺失且安装目录
+    venv 未物化时退回部署默认路径，保持既有 qa 口径不回归。
+    """
     for _key in ("GRAPE_TASK_PYTHON", "GRAPE_PYTHON"):
         _val = (os.environ.get(_key) or "").strip()
         if _val:
             return _val
+    try:
+        from src.domains.runtime.engine.os_adapter import install_dir, venv_python
+        _cand = venv_python(install_dir())
+        if _cand and os.path.isfile(_cand):
+            return _cand
+    except Exception:
+        pass
     return DEFAULT_TASK_PYTHON
 
 
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
-    """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
+    """向 qa/coding 任务 env 注入 GRAPE_PYTHON（不覆盖显式值）。
 
-    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约。
+    Issue #5317 先覆盖 qa；Issue #7034 把 coding 一并纳入——两类任务都要拿 >= 3.12 解释器跑
+    仓库脚本/测试，缺省回退会把环境问题误判成代码回归。调用方已注入 GRAPE_PYTHON
+    （场景 custom_fields / 事件 _env_extra）时保持原值。
     Issue #6890：派发侧只注入候选路径，存在性/可执行性由执行侧 ``validate_task_interpreter``
     在真正运行任务的主机上校验——派发主机与 worker/沙箱不一定是同一台，按派发主机判定会
     误回退到沙箱里不存在的路径。
     """
-    if str(agent_type or "").strip().lower() != "qa":
+    if str(agent_type or "").strip().lower() not in ("qa", "coding"):
         return
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         append_dispatch_env_audit,
