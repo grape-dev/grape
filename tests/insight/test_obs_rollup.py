@@ -91,6 +91,25 @@ def test_snapshot_prunes_expired_samples():
         assert c.fetchone()[0] == 0, "过期采样应被清理"
 
 
+def test_snapshot_keeps_row_when_last_seen_unparseable(monkeypatch):
+    """心跳时间解析不出 → online=0 落库，不整行丢弃（采样缺失比「不在线」更难查）。"""
+    rid = _mk_cred("e")
+    from src.domains.runtime import public as runtime_public
+    monkeypatch.setattr(
+        runtime_public, "runtime_credential_sample_rows_any",
+        lambda: [(rid, PREFIX + "e", 12.5, 34.5, 56.5, 1.5, 90, "online", "not-a-time")],
+    )
+    rollup.snapshot_runtimes()
+
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT online FROM obs_runtime_samples WHERE runtime_id=?", (rid,))
+        rows = c.fetchall()
+    assert len(rows) == 1, "时间戳脏的采样行仍应落库"
+    assert rows[0][0] == 0, "解析不出心跳 → 不在线，不自造 1"
+
+
 def test_history_buckets_and_averages():
     rid = _mk_cred("d")
     # 6h 窗口、300s 桶：同一桶内两条 → 求平均

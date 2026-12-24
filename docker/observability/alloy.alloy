@@ -1,0 +1,51 @@
+// Grafana Alloy 采集配置：从 Docker 运行时读容器日志，写入 Loki。
+//
+// 采集路径是 docker.sock：Alloy 向运行时订阅容器的日志流，不挂载日志目录，
+// 因此容器换用别的日志驱动也照常工作。
+//
+// 指标不经过 Alloy：Prometheus 直接抓各进程的指标端口，少一跳。
+
+// 发现本编排的容器。filter 只保留带 compose project 标签的容器，
+// 宿主上其它项目的日志不会混进来。
+discovery.docker "grape" {
+  host = "unix:///var/run/docker.sock"
+
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project"]
+  }
+}
+
+// 给日志打上服务名与 project 标签，读取时可按进程过滤。
+discovery.relabel "grape" {
+  targets = discovery.docker.grape.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+
+  rule {
+    // 容器名区分同服务的多个副本；去掉运行时加的路径前缀。
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "grape" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.grape.output
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

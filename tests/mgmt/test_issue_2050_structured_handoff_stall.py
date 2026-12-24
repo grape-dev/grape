@@ -18,7 +18,7 @@ import pytest
 
 from src.api import patrol as patrol_mod
 from src.api import patrol_compensate as pc
-from src.api import pipeline_status as ps
+from src.domains.runtime import pipeline_status as ps
 from src.domains.runtime.routes.webhook import A2AHandoffBody, _handoff_result_of
 from patrol_fakes import FakeDb
 

@@ -74,6 +74,9 @@ def test_faro_upstream_unreachable_degrades_to_204_and_warns(monkeypatch, caplog
         r = client.post("/faro/collect", json={"events": []})
 
     assert r.status_code == 204, "上游不可达不得放大成 5xx"
+    assert r.headers["X-Grape-Faro"] == "degraded"
+    assert r.headers["X-Grape-Faro-Reason"] == "upstream_unavailable"
+    assert r.headers["Retry-After"].isdigit()
     warnings = [rec for rec in caplog.records
                 if rec.levelno == logging.WARNING
                 and "faro collect proxy error" in rec.getMessage()]
@@ -106,6 +109,8 @@ def test_faro_upstream_5xx_degrades_to_204(monkeypatch, caplog):
         with caplog.at_level(logging.DEBUG, logger="src.api.spa"):
             r = client.post("/faro/collect", json={"events": []})
         assert r.status_code == 204, "上游 5xx 不得透传成网关 5xx"
+        assert r.headers["X-Grape-Faro"] == "degraded"
+        assert r.headers["Retry-After"].isdigit()
         assert any("reason=upstream_unavailable" in rec.getMessage()
                    for rec in caplog.records if rec.levelno == logging.WARNING)
     finally:

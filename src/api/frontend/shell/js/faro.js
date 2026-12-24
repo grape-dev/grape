@@ -7,8 +7,10 @@
 (function () {
   'use strict';
   // 服务端未配 GRAPE_FARO_UPSTREAM 时页面注入 __FARO_ENABLED__=false（脚本通常整块不发，
-  // 但浏览器缓存了旧 HTML 时仍需此闸）→ 不上报，避免 /faro/collect 恒定 503 噪音
-  if (window.__FARO_ENABLED__ === false) { return; }
+  // 但浏览器缓存了旧 HTML 时仍需此闸）→ 不上报，避免 /faro/collect 恒定 503 噪音。
+  // __FEATURES__.rum 与 __FARO_ENABLED__ 同源；任一为 false 都按未启用处理（兼容旧页面只发前者）。
+  var FEATURES = window.__FEATURES__ || {};
+  if (window.__FARO_ENABLED__ === false || FEATURES.rum === false) { return; }
   var SDK = window.GrafanaFaroWebSdk;
   if (!SDK) { console.warn('[faro] SDK not loaded, telemetry disabled'); return; }
   var TRACING = window.GrafanaFaroWebTracing;

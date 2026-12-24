@@ -33,7 +33,7 @@ def setup_module():
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("test_issues_2082")
     # mine 端点走 require_org_member（JWT）——签真实 JWT 头（D105 UUID 兼容）
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     global _headers
     _headers = {"Authorization": "Bearer " + create_access_token(_uid["id"], _uid["username"], get_token_version(_uid["id"]))}

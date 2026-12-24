@@ -20,6 +20,7 @@ Tables: grape_t_install_hosts / grape_t_install_records (mgmt domain, migration
 a failed install NEVER touches the user credential (spec section 9: keep it,
 the manual install command still works).
 """
+from src.kernel.audit.decorators import audited
 import hashlib
 import os
 import secrets
@@ -29,7 +30,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from src.api.deps import require_admin
-from src.domains.mgmt.schema_ddl import INSTALL_HOST_DEFAULT_MAX_INSTANCES
+from src.domains.mgmt.schema_ddl import (
+    INSTALL_HOST_DEFAULT_MAX_INSTANCES,
+    INSTALL_HOST_DEFAULT_PLATFORM,
+)
 from src.kernel.config import log
 
 
@@ -200,11 +204,24 @@ def _host_is_private(host: str) -> bool:
     return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
 
 
+def _host_is_loopback(host: str) -> bool:
+    """回环（localhost/127.*/::1/0.0.0.0）：远端安装机不可达，不算对外基址。"""
+    if host in ("localhost", "::1", "0.0.0.0", "[::1]"):
+        return True
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 # 派生/探测开关与上次决策（用例里关掉探测，避免依赖测试机网络形态）
 _DETECT_LOCAL_IPS = True
 _PROBE_LOCAL_PORTS = True
 _LAST_PROBES: list = []
 _LAST_DECISION: tuple = ()
+# host -> 最近一次被拒的自报 origin（告警去噪用）
+_LAST_REJECT_WARN: dict = {}
 
 
 def _port_open(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -295,6 +312,40 @@ def _primary_base(cfg: dict) -> str:
     return ""
 
 
+def _explicit_base_configured(cfg: dict) -> bool:
+    """四个 install 键任一有非空白值 = 显式配置（与 `_primary_base` 同口径：
+    纯空白不算，否则会抑制 meta 回落）。"""
+    lst = cfg.get("install_host_base_urls")
+    if isinstance(lst, str) and lst.strip():
+        return True
+    if isinstance(lst, (list, tuple)) and any(str(p).strip() for p in lst):
+        return True
+    return any((cfg.get(k) or "").strip() for k in
+               ("install_host_base_url", "browser_callback_url", "server_base_url"))
+
+
+def _fallback_base() -> str:
+    """server-config.json 四个 install 键都未显式配置时的回落基址。
+
+    与全仓统一口径同源（get_server_base_url()：meta.server_base_url >
+    webhook_url 派生），不另造解析；回环地址对远端安装机不可达，视为未
+    配置（Issue #6667：生产只配 meta 时白名单不再恒空）。
+    """
+    try:
+        from src.domains.mgmt.user.db import get_server_base_url
+        raw = (get_server_base_url() or "").strip()
+    except Exception as e:  # noqa: BLE001 - meta 不可读：回落空，决策走 unset
+        log.warning(f"install: meta server_base_url unreadable, fallback empty: "
+                    f"{type(e).__name__}: {e}")
+        return ""
+    if not raw:
+        return ""
+    base = _norm_origin(raw)
+    if base and not _host_is_loopback(_origin_host(base)):
+        return raw
+    return ""
+
+
 def _derived_internal_origins(cfg: dict, primary_raw: str) -> list:
     """主基址是**公网 IP** 时，自动补内网候选（运维不用手填）。
 
@@ -337,12 +388,19 @@ def _derived_internal_origins(cfg: dict, primary_raw: str) -> list:
 def _install_base_decision() -> "tuple[list, str]":
     """(白名单, 默认下发基址)，并在**结果变化时**打一条可定位的日志。
 
-    claim 每 30s 调一次；只有决策变化才 log.info，避免刷屏。日志里带主基址、
-    主基址种类（域名/公网 IP/内网 IP）、每个内网候选的探测结论和最终选定值。
+    claim 每 30s 调一次；只有决策变化才 log.info，避免刷屏（kind=unset 例外：
+    空白名单是配置缺陷，常态打 warning 可诊断）。日志里带主基址、主基址种类
+    （域名/公网 IP/内网 IP）、每个内网候选的探测结论和最终选定值。
     """
     global _LAST_DECISION
     cfg = _server_config()
     primary_raw = _primary_base(cfg)
+    # 显式配置优先：四个键任一有非空白值就不回落（不把 meta 值合并进白名单，
+    # 否则等于为同一事实维护第二配置源，显式覆盖语义被稀释）。
+    explicit = _explicit_base_configured(cfg)
+    fallback = "" if explicit else _fallback_base()
+    if not primary_raw and fallback:
+        primary_raw = fallback
     allow_raw = []
     lst = cfg.get("install_host_base_urls")
     if isinstance(lst, str):
@@ -352,6 +410,8 @@ def _install_base_decision() -> "tuple[list, str]":
     for key in ("install_host_base_url", "browser_callback_url", "server_base_url"):
         if cfg.get(key):
             allow_raw.append(str(cfg[key]))
+    if fallback:
+        allow_raw.append(fallback)
     allow_raw += _derived_internal_origins(cfg, primary_raw)
     probes = list(_LAST_PROBES)
     allow = []
@@ -371,10 +431,17 @@ def _install_base_decision() -> "tuple[list, str]":
         cb = (cfg.get("browser_callback_url") or "").strip().rstrip("/")
         default = cb or ""
     sig = (primary_raw, kind, tuple(allow), default)
-    if sig != _LAST_DECISION:
+    if kind == "unset":
+        # 空白名单是配置缺陷（自报值必拒、bootstrap 命令为空）：常态可见可诊断，
+        # 不等变化。其余按变化打一条。
+        log.warning(f"install: base decision primary={primary_raw!r} kind=unset "
+                    f"allowlist={allow} -> default={default!r}; no external base "
+                    f"configured (install_host_base_urls / browser_callback_url / "
+                    f"server_base_url / meta.server_base_url)")
+    elif sig != _LAST_DECISION:
         log.info(f"install: base decision primary={primary_raw!r} kind={kind} "
                  f"allowlist={allow} probes={probes} -> default={default!r}")
-        _LAST_DECISION = sig
+    _LAST_DECISION = sig
     return allow, default
 
 
@@ -653,8 +720,9 @@ def _queue_install_record(owner_name: str, credential_id: int, token: str,
             c = db.cursor()
             c.execute(
                 "INSERT INTO grape_t_install_records "
-                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status) "
-                "VALUES (?,?,?,?,?,?,'pending')",
+                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status, "
+                "failure_reason, log_excerpt, dispatched_at, finished_at) "
+                "VALUES (?,?,?,?,?,?,'pending','','','','')",
                 (rid, owner_name or "", host["id"], credential_id, encrypt(token), device_name))
             db.commit()
     except Exception as e:  # noqa: BLE001 - capacity was already reserved: must roll back
@@ -698,6 +766,7 @@ class InstallHostBody(BaseModel):
                          "rta_ chain). The response contains the one-time "
                          "bootstrap command: run it ONCE on the target machine "
                          "(root). The token is shown only in this response.")
+@audited
 def create_install_host(body: InstallHostBody, user: dict = Depends(require_admin)):
     name = (body.name or "").strip() or f"install-host-{time.strftime('%Y%m%d%H%M%S')}"
     max_instances = int(body.max_instances)
@@ -722,6 +791,15 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
                 "message": f"server_url not in the install allowlist; add it to "
                            f"install_host_base_urls first ({', '.join(_allowed)})"})
         base = _want
+    if not base:
+        # 空命令会让前端回退展示裸 token（Issue #6667）：拒绝在铸凭据之前，
+        # 不留孤儿 host/凭据。
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "no external controller base URL configured for the install "
+                       "bootstrap command; set install_host_base_urls / "
+                       "install_host_base_url / server_base_url in "
+                       "configs/server-config.json, or meta.server_base_url"})
     uid, token, _ = _mint_pull_credential(name, user)
     cred_id = 0
     try:
@@ -738,9 +816,15 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
         hid = uuid7_str()
         with db_lock:
             c = db.cursor()
+            # 显式给出 NOT NULL TEXT 列的默认值：低版本 MySQL/MariaDB 的翻译层剥除 TEXT
+            # 默认值（见 mysql_compat.text_default_mode 的 strip 形态），省略列会 1364。
+            # 取值与 schema_ddl 两表 DDL 的默认值一致，SQLite/MySQL 行为无差。
             c.execute(
-                "INSERT INTO grape_t_install_hosts (id, name, credential_id, max_instances) "
-                "VALUES (?,?,?,?)", (hid, name, cred_id, max_instances))
+                "INSERT INTO grape_t_install_hosts "
+                "(id, name, credential_id, max_instances, platform, "
+                "last_install_at, last_error, last_server_url) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (hid, name, cred_id, max_instances, INSTALL_HOST_DEFAULT_PLATFORM, "", "", ""))
             db.commit()
     except Exception:
         # 注册是「铸凭据 + 插 host 行」两步：任一步失败都必须把已铸凭据吊销，
@@ -816,6 +900,7 @@ class InstallHostUpdate(BaseModel):
 
 @router.put("/api/admin/install-hosts/{hid}", operation_id="admin_install_host_update",
             summary="Update an install host (name / capacity / enable)")
+@audited
 def update_install_host(hid: str, body: InstallHostUpdate,
                         user: dict = Depends(require_admin)):
     row = _host_row(hid)
@@ -868,6 +953,7 @@ def update_install_host(hid: str, body: InstallHostUpdate,
 
 @router.delete("/api/admin/install-hosts/{hid}", operation_id="admin_install_host_delete",
                summary="Remove an install host (revokes its machine credential)")
+@audited
 def delete_install_host(hid: str, user: dict = Depends(require_admin)):
     row = _host_row(hid)
     if not row:
@@ -885,6 +971,8 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
         c = db.cursor()
         c.execute("DELETE FROM grape_t_install_hosts WHERE id=?", (hid,))
         db.commit()
+    # 自报被拒告警的去噪状态按 host 键控：host 删除后条目回收，不留残键
+    _LAST_REJECT_WARN.pop(hid, None)
     # historical audit rows keep host_id; records stay for traceability
     log.info(f"install: host removed id={hid} name={row[1]} credential_revoked={revoked}")
     # C3 审计（架构守护第 8 轮）：机器凭据吊销（随 host 删除联动）必须可归因——
@@ -1015,7 +1103,12 @@ def install_pending(ctx: dict = Depends(_require_pull_credential),
         c = db.cursor()
         _store, _warn = _resolve_reported(_reported, _allowed)
         if _warn:
-            log.warning(f"host {hid} {_warn}")
+            # claim 每 30s 一轮：同一被拒取值只告警一次，取值变化再告警（定位够用）。
+            if _LAST_REJECT_WARN.get(hid) != _reported:
+                log.warning(f"host {hid} {_warn}")
+                _LAST_REJECT_WARN[hid] = _reported
+        else:
+            _LAST_REJECT_WARN.pop(hid, None)
         if _store:
             c.execute("UPDATE grape_t_install_hosts SET last_server_url=? WHERE id=?",
                       (_store, hid))
@@ -1098,6 +1191,7 @@ class InstallReportBody(BaseModel):
 
 @router.post("/api/install/report", operation_id="install_report",
              summary="Pull-worker report: install result writeback")
+@audited
 def install_report(body: InstallReportBody,
                    ctx: dict = Depends(_require_pull_credential)):
     status = (body.status or "").strip().lower()

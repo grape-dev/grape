@@ -91,7 +91,7 @@ def _wire_real_guard_chain(monkeypatch, tmp_path, pr_detail, captured=None):
     db_file = tmp_path / "sessions.db"
     conn = sqlite3.connect(str(db_file))
     try:
-        conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, issue_id TEXT)")
+        conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, issue_id TEXT, env_extra TEXT DEFAULT '{}')")
         conn.execute("INSERT INTO agent_tasks (id, issue_id) "
                      "VALUES ('task:t-6025', '#6025')")
         conn.commit()

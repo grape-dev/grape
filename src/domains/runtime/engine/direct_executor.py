@@ -33,6 +33,23 @@ from src.domains.runtime.engine.repogit import (
     record_qa_delivery_env_build_failed,
 )
 
+def _terminal_side_write(fn, *args, **kwargs):
+    """Run a terminal side-write; a DB write lock must not turn a finished task
+    into a crash. update_task_status journals the terminal task/event write, so
+    dropping this payload on a lock loses only logs/config, and the replay still
+    converges the event. Non-lock errors keep the existing behavior.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:
+        from src.domains.runtime.engine.service import _is_db_locked
+        if _is_db_locked(e):
+            log.warning(f"Exec agent: terminal side-write skipped on db lock "
+                        f"({getattr(fn, '__name__', fn)}): {e}")
+            return None
+        raise
+
+
 def _elapsed_ms_since(started_at) -> int | None:
     """ISO started_at → 当前耗时毫秒；无法解析返回 None（Issue #6009 失败日志）。"""
     if not started_at:
@@ -48,8 +65,10 @@ def _elapsed_ms_since(started_at) -> int | None:
 
 
 # 有界并发池（替代无界 threading.Thread，见 engine-selection-design.md §9.3）
+from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
+
 _DIRECT_POOL = ThreadPoolExecutor(
-    max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
+    max_workers=_resolve_max_concurrent(),
     thread_name_prefix="ag-direct",
 )
 
@@ -100,11 +119,32 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.api.event_store import update_event_complete
-            update_event_complete(seq, "failed", exit_code=1,
-                                  completed_at=datetime.now(timezone.utc).isoformat(),
-                                  result=_msg)
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_msg)
+            except Exception as _fe:
+                log.warning(f"Exec agent: baseline block event terminal write failed #{seq}: {_fe}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: baseline block event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
@@ -112,25 +152,53 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
+        _crash_result = f"执行崩溃：{e}"
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.api.event_store import update_event_complete
-            from src.domains.runtime.agents.failure_info import failure_info_from_exception
-            update_event_complete(seq, "failed", exit_code=1,
-                                  completed_at=datetime.now(timezone.utc).isoformat(),
-                                  result=f"执行崩溃：{e}",
-                                  failure_info=failure_info_from_exception(e, _tb))
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_crash_result,
+                                     failure_info=failure_info_from_exception(e, _tb))
+            except Exception as _ee:
+                log.warning(f"Exec agent: crash event terminal write failed #{seq}: {_ee}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: crash event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
-                update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                update_task_status(task_id, "failed", exit_code=1, result_text=_crash_result)
             else:
-                _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                _update_direct_task(seq, "failed", exit_code=1, result_text=_crash_result)
         except Exception:
             pass
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     finally:
         # 清理 Future 记录
         with _DIRECT_FUTURES_LOCK:
@@ -242,6 +310,27 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
         _sv_err = _sme(_sv_887)
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
                   f"skill consistency refused: {_sv_err}")
+        # Issue #6695：注册源在、本轮工位没落地 —— 属派发途中的错误，按瞬时通道
+        # 回队交另一次派发（换引擎/worker，会重新下发取包通道并重新物化）；
+        # 重试预算耗尽或绑定非法（无原因码）才落判死，保持 #887 拒执行终态。
+        try:
+            from src.domains.runtime.engine.skill_materialize import (
+                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+        except Exception:
+            # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+            _REPULL_CAUSE = ""
+        if (task_id and _REPULL_CAUSE
+                and str(_sv_887.get("cause") or "") == _REPULL_CAUSE):
+            try:
+                from src.domains.runtime.engine.transient_retry import retry_transient_task
+                if retry_transient_task(task_id, 1, _sv_err):
+                    log.warning(f"Exec agent: seq={seq} skill materialize retryable "
+                                f"({_REPULL_CAUSE}); task requeued for another "
+                                f"engine/worker dispatch")
+                    return prompt, False
+            except Exception as _re:
+                log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
+                            f"failed: {_re}")
         if task_id:
             try:
                 from src.kernel.session_manager import db as _sdb, db_lock as _sdl
@@ -263,6 +352,9 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             "agent_type": agent_type, "repo_key": repo_key,
             "reason": (_sv_887.get("reason") or "")[:300],
             "source": _sv_887.get("source") or "",
+            # Issue #6862：失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+            "category": _sv_887.get("category") or "",
+            "expected_dir": _sv_887.get("expected_dir") or "",
             "local_cache": _sv_887.get("local_cache") or [],
             "missing_files": [f"{_sv_887.get('bound') or skill_name or ''}/SKILL.md（绑定技能未物化）"]
                             if (_sv_887.get("bound") or skill_name) else [],
@@ -345,7 +437,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
     reason.setdefault("at", datetime.utcnow().isoformat())
     conclusion = ""
     try:
-        from src.api.event_store import parse_agent_output_json
+        from src.domains.runtime.event_store import parse_agent_output_json
         conclusion = ((parse_agent_output_json(str(result_text or "")) or {})
                       .get("conclusion") or "")
     except Exception:
@@ -401,10 +493,49 @@ def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
     return result_text, _retry_info
 
 
+def _merge_failure_errors(*, task_id, done_errors=None, term_attr=None,
+                          verdict=None):
+    """把已落库诊断、信号归因条目与重派判定合并成 errors JSON（去重、同一截断口径）。
+
+    归因/判定是结构化 dict，`str()` 去重会失真，只对已转成文本的 ``done_errors``
+    截断去重；条数超上限时保留首条与最近几条，避免把最新归因挤出。
+    """
+    merged = []
+    if task_id:
+        from src.domains.runtime.engine.service import _task_errors_json
+        merged = [e for e in (_task_errors_json(task_id) or []) if str(e).strip()]
+    if isinstance(term_attr, dict) and term_attr:
+        from src.domains.runtime.agents.termination_attribution import attribution_entry
+        entry = attribution_entry(term_attr)
+        if entry and entry not in merged:
+            merged.insert(0, entry)
+    for e in done_errors or []:
+        s = str(e).strip()[:500]
+        if s and s not in merged:
+            merged.append(s)
+    if isinstance(verdict, dict) and verdict and verdict not in merged:
+        merged.append(verdict)
+    if not merged:
+        return None
+    # 截断策略：首条（最早归因）+ 最近 (TASK_ERROR_SLOTS - 1) 条（最新演化），
+    # 与 transient_retry.TASK_ERROR_SLOTS 对齐，避免不同截断口径导致槽位不一致。
+    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
+    if len(merged) > TASK_ERROR_SLOTS:
+        merged = merged[:1] + merged[-(TASK_ERROR_SLOTS - 1):]
+    return json.dumps(merged, ensure_ascii=False)
+
+
 def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                          backend: str, skill_name: str, evt: dict, runtime_id: int = 0,
                          task_id: str = ""):
     """_execute_agent 的实际逻辑（被顶层 try/except 包裹）。"""
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        ensure_policy_manager()
+    except Exception as _pe:
+        log.error("direct executor policy init failed (fail-closed): %s", type(_pe).__name__)
+        raise
+
     # 迁移注记（Phase 3）：本函数自 event_pipeline 原样迁出，执行链依赖的
     # pipeline 侧 helper 在此函数级延迟 import（模块级会成环）。
     from src.domains.runtime.pipeline.event_pipeline import (
@@ -419,7 +550,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     )
     from src.domains.runtime.engine.executor import stream_devops_agent
     from src.kernel.prompt_builder import build_devops_agent_prompt
-    from src.api.event_store import (
+    from src.domains.runtime.event_store import (
         update_event_config, update_event_status, update_event_complete, evaluate_agent_output, _extract_tool_command,
         append_skipped_event,
     )
@@ -574,6 +705,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _exec_done_errors = []  # R20.8a.1: done 事件 errors 用于 401 标记
     # Issue #5281: done 事件的 turn/stream 级 error 帧（一手失败证据），收口归因用
     _exec_done_error_frames = []
+    _exec_term_attr = None
     _exec_done_stderr = ""
     tool_uses = []
     agent_logs = []
@@ -884,6 +1016,8 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #4996：目标实现仓库建树/可写性在技能物化前探测；失败走任务失败，
     # 降级交付方式是 Issue 评论内联补丁。
+    # 目标仓为空时关联仓去重仍会读取本变量，故先绑定为空列表（Issue #6692）。
+    _target_wts = []
     try:
         from src.domains.runtime.engine import repogit as _rg_target
         _targets = _rg_target.target_linked_repos_from_env(env_extra)
@@ -932,6 +1066,12 @@ if (_delivery_ctx or _pr_num) else "",
     # `.knowledge` 与 `_skill_consistency` 校验一并搬（不能只移一半），否则目标目录
     # 先被物化占住 → worktree add 报 already exists。
     # agent_logs 随调用传入：#564/#887 标注在物化之后写入（读侧随写侧，复审 Required）。
+    try:
+        from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged
+        prompt = apply_skip_prerender_logged(None, env_extra, prompt, log,
+                                             f"Exec agent: seq={seq}")
+    except Exception as _pre_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade marker skipped: {_pre_e}")
     try:
         prompt, _mat_ok = _materialize_workdir_and_skill_gate(
             ws=ws, repo_key=repo_key, agent_type=agent_type, skill_name=skill_name,
@@ -1020,6 +1160,8 @@ if (_delivery_ctx or _pr_num) else "",
 
     # Issue #5176：Maven 本地仓库/wrapper home 落会话工作区（可写、跨命令复用），
     # 并从种子缓存预热常用依赖（如 h2）；非 Maven 项目零副作用。
+    # Issue #6568：JDK 候选清单一并注入（GRAPE_JAVA_HOME_CANDIDATES / GRAPE_JDK17_HOME），
+    # 显式 JAVA_HOME 不被覆盖；无 17 候选时提示会话自行提供。
     try:
         from src.domains.runtime.engine.workspace_cache_env import maybe_inject_maven_env
         _mvn = maybe_inject_maven_env(env_extra, ws)
@@ -1027,15 +1169,33 @@ if (_delivery_ctx or _pr_num) else "",
             log.info(f"Exec agent: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"Exec agent: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"Exec agent: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
+    # Issue #7358：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            maybe_inject_native_cache_env_logged,
+        )
+        maybe_inject_native_cache_env_logged(env_extra, ws, log, f"Exec agent: seq={seq}")
+    except Exception as _nc_e:
+        log.warning(f"Exec agent: seq={seq} native cache env inject failed: {_nc_e}")
     # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引（fail-closed）。
     try:
         from src.domains.runtime.engine.dependency_check import (
             DependencyError as _WsDepError, validate_workspace_execution_env,
         )
         validate_workspace_execution_env(
-            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra)
+            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
+             "worktree_dir": ws}, env_extra,
+            cwd=str(ws or ""))
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")
@@ -1061,11 +1221,15 @@ if (_delivery_ctx or _pr_num) else "",
         try:
             from src.kernel.prompt_builder import (
                 ensure_task_business_base_env as _ensure_biz_env,
+                is_task_business_base_degraded as _is_biz_degraded,
                 SERVER_URL_MISSING_CODE as _SRV_MISSING,
+                SERVER_URL_DEGRADED_CODE as _SRV_DEGRADED,
             )
             _svc_ok, _svc_msg = _ensure_biz_env(env_extra, where="direct")
             if not _svc_ok:
                 log.error(f"Exec agent: {_svc_msg}")
+                _svc_code = (_SRV_DEGRADED if _is_biz_degraded(env_extra)
+                             else _SRV_MISSING)
                 if task_id:
                     try:
                         from src.domains.runtime.engine.service import fail_task as _fail_svc
@@ -1073,7 +1237,7 @@ if (_delivery_ctx or _pr_num) else "",
                     except Exception as _fse:
                         log.warning(f"Exec agent: fail_task for server url missing failed: {_fse}")
                 _fail_event(seq, _svc_msg, diag={
-                    "code": _SRV_MISSING, "agent_type": agent_type,
+                    "code": _svc_code, "agent_type": agent_type,
                     "repo_key": repo_key, "issue_number": str(issue_id)})
                 return
         except Exception as _sbe:
@@ -1097,14 +1261,16 @@ if (_delivery_ctx or _pr_num) else "",
                     token=repo_gitcode_token, env=env_extra, task_id=task_id,
                     pr_number=_pr_num)
                 if _wt_list_dr:
-                    _preflight_dirs_dr = {w.get("worktree_dir") for w in (_target_wts or [])}
-                    env_extra["GRAPE_LINKED_WORKTREES"] = _json_lr_dr.dumps(
-                        [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list_dr if w.get("worktree_dir") not in _preflight_dirs_dr],
-                        ensure_ascii=False)
+                    env_extra["GRAPE_LINKED_WORKTREES"] = repogit.linked_worktrees_env_value(
+                        _wt_list_dr, _target_wts)
                     log.info(f"Exec agent: linked repos: {len(_wt_list_dr)} worktrees initialized for issue={_gnum_lr} agent={agent_type}")
     except Exception as e:
-        log.warning(f"Exec agent: linked repos worktree init failed: {e}")
+        log.error(f"Exec agent: linked repos worktree init failed: "
+                  f"code=LINKED_WORKTREES_INJECT_FAILED repo_key={repo_key} "
+                  f"agent_type={agent_type} issue_number={issue_id or ''} reason={e}")
+        from src.domains.runtime.engine.transient_retry import record_linked_worktrees_inject_failed
+        record_linked_worktrees_inject_failed(
+            task_id, repo_key, agent_type, e, issue_number=issue_id or "")
 
     # Issue-45 M2：direct 会话签发会话级临时 token（session_key=task_id 或 d_{seq}）
     # Issue #2267：会话 token 必须携带任务归属用户 id（此前固定 0，
@@ -1133,11 +1299,31 @@ if (_delivery_ctx or _pr_num) else "",
     # Issue #2225：direct 模式与 worker 同机执行，直接落会话级唯一暂存目录（缺失回退 mktemp）。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, inject_session_tmpdir_env, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir,
+            inject_session_tmpdir_env, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        env_extra.setdefault("GRAPE_ENGINE_NAME", backend or inst_name or "")
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
         ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env_extra, workspace=ws)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # fail-closed 置 failed，不再把已消失/不可写的 TASK_TMPDIR 交给下游工具调用。
+        _tmp_msg = (f"[session_tmpdir_unavailable] Issue #{_gnum or '?'} {agent_type} "
+                    f"任务临时目录不可用：{_tmp_e}")
+        log.error(f"Exec agent: {_tmp_msg}")
+        if task_id:
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_tmp
+                _fail_tmp(task_id, _tmp_msg, exit_code=1)
+            except Exception as _ft_e:
+                log.warning(f"Exec agent: fail_task for session tmpdir failed: {_ft_e}")
+        _fail_event(seq, _tmp_msg, diag={
+            "code": "session_tmpdir_unavailable", "agent_type": agent_type,
+            "repo_key": repo_key, "issue_number": str(_gnum),
+            "reason": str(_tmp_e)[:300]})
+        return
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 
@@ -1182,7 +1368,11 @@ if (_delivery_ctx or _pr_num) else "",
 
     try:
         for evt_type, data in stream_devops_agent(
-            prompt, ws, session_id=oc_session_id, event_type=evt.get("type", ""),
+            prompt, ws, session_id=oc_session_id,
+            # Issue #5030：取键口径统一 type / event_type，空值会传导成 worker env 的
+            # DEVOPS_EVENT_TYPE 缺失（stream_devops_agent 自身另有 issue_opened 兜底）。
+            event_type=str(evt.get("type") or evt.get("event_type") or ""),
+            event_seq=seq,
             backend_name=backend, account=exec_account, bot_token=repo_gitcode_token,
             agent_name=agent_name,
             agent_label=f"[Agent:{agent_type}|repo:{repo_name}|engine:{inst_name}]",
@@ -1235,6 +1425,15 @@ if (_delivery_ctx or _pr_num) else "",
                 # Issue #5281：turn/stream 级 error 帧（一手证据）单列保存，收口按它
                 # 写 failure_info.message，优先于任务自述的进度叙述。
                 _exec_done_error_frames = d.get("error_frames") or []
+                # 合成诊断（退出码标注 / OOM / 尾部采集等）以 synthetic 标记保留，
+                # 仅作失败原因兜底，不作为一手错误证据。
+                _exec_done_diagnostics = d.get("diagnostics") or []
+                # Issue #6696：信号终止归因的唯一生产点是 executor，error_frames
+                # 由调用方消费。
+                _exec_term_attr = d.get("termination_attribution")
+                if _exec_done_diagnostics:
+                    _exec_done_error_frames = (list(_exec_done_error_frames)
+                                               + list(_exec_done_diagnostics))
                 _exec_done_stderr = d.get("stderr") or ""
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 # 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD
@@ -1256,7 +1455,7 @@ if (_delivery_ctx or _pr_num) else "",
                             _rec_scene = ""
                             # 优先解析 JSON
                             try:
-                                from src.api.event_store import parse_agent_output_json
+                                from src.domains.runtime.event_store import parse_agent_output_json
                                 _scene_out = parse_agent_output_json(final_text) or {}
                                 _rec_scene = _scene_out.get("scene_id", "") or ""
                             except Exception:
@@ -1276,7 +1475,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
                                 log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
                                 # 重派 VOD（用匹配场景的 vod 技能）
-                                from src.api.pipeline_config import get_first_node, get_pipeline_config
+                                from src.domains.mgmt.pipeline_config import get_first_node, get_pipeline_config
                                 _vod_node = get_first_node(_rec_scene, repo_key=repo_key)
                                 if not _vod_node:
                                     _pcfg = get_pipeline_config(_rec_scene, repo_key=repo_key)
@@ -1285,8 +1484,9 @@ if (_delivery_ctx or _pr_num) else "",
                                         _vod_node = _nodes[0]
                                 if _vod_node:
                                     _vod_skill = _vod_node.get("skill", "vod")
-                                    log.info(f"智能推荐完成: redispatch VOD with skill={_vod_skill} for {issue_id}")
-                                    _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, evt, runtime_id)
+                                    _role = _redispatch_vod_after_recommend(repo_key, issue_id, _vod_skill, evt, runtime_id)
+                                    if _role:
+                                        log.info(f"智能推荐完成: redispatch role={_role} for {issue_id}")
                                 else:
                                     log.warning(f"智能推荐完成: no vod node for scene={_rec_scene}, skip redispatch")
                             else:
@@ -1367,6 +1567,12 @@ if (_delivery_ctx or _pr_num) else "",
                     result_text = _stored
         except Exception as _e:
             log.warning(f"Exec agent: self-reported result merge failed for {task_id}: {_e}")
+    # Issue #7358：降级跳过预渲染时强制在结果摘要前标注原因与受影响步骤。
+    try:
+        from src.domains.runtime.engine.prerender_skip import annotate_result_text
+        result_text = annotate_result_text(env_extra, result_text or "")
+    except Exception as _ann_e:
+        log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
     completed_at = datetime.utcnow().isoformat()
     duration = None
     try:
@@ -1381,6 +1587,8 @@ if (_delivery_ctx or _pr_num) else "",
     # 但 has_output=True 说明 Agent 已完成业务产出（PR/测试/评论/结构化 conclusion），
     # 信号终止常发生在引擎完成输出后的进程清理阶段，不应判为失败。
     _fake_completion = False
+    _completion_verdict = None
+    _post_error = None
     if exit_code == 0 or (has_output and exit_code < 0):
         new_status = "completed"
         if exit_code < 0:
@@ -1424,7 +1632,41 @@ if (_delivery_ctx or _pr_num) else "",
                 # 载荷累计失败达阈值即进 dead-letter，调度侧下一 tick 直接拒派。
                 _record_autopilot_payload_rejection(seq, repo_key, prompt)
     else:
-        new_status = "failed"
+        # 正向非零退出先按完成证据判定，命中则与退出码平权收敛 completed。
+        # 负数退出是信号终止，归 termination_redispatch 专链，不在此覆盖。
+        if exit_code > 0:
+            from src.domains.runtime.event_store import parse_agent_output_json as _parse_ce
+            from src.domains.runtime.engine.completion_evidence import (
+                evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
+            from src.domains.runtime.engine.service import (
+                _has_termination_attribution, get_task as _gt_ce)
+            from src.domains.runtime.handoff_guard import (
+                check_task_handoff, STATUS_OK as _HG_OK)
+            if not _has_termination_attribution(_exec_done_error_frames):
+                try:
+                    _ce_handoff = ""
+                    if task_id:
+                        _h = check_task_handoff(_gt_ce(task_id) or {}) or {}
+                        if str(_h.get("status") or "") == _HG_OK:
+                            _ce_handoff = _HG_OK
+                    _completion_verdict = evaluate_completion_evidence(
+                        structured_output=_parse_ce(result_text or "") or {},
+                        result_text=result_text or "",
+                        error_frames=_exec_done_error_frames,
+                        handoff_status=_ce_handoff, agent_type=agent_type)
+                except Exception as _ce_err:  # noqa: BLE001 - 判定失败退回退出码口径
+                    log.warning(f"Exec agent: seq={seq} completion evidence check "
+                                f"failed: {_ce_err}")
+                    _completion_verdict = None
+        if _completion_verdict and _completion_verdict.get("state") in (
+                COMPLETE, PENDING_VERIFY):
+            new_status = "completed"
+            exit_code = 0
+            log.info(f"Exec agent: seq={seq} exit_code overridden by completion "
+                     f"evidence state={_completion_verdict['state']} "
+                     f"evidence={_completion_verdict.get('evidence')}")
+        else:
+            new_status = "failed"
     # R20.8a.1: direct 模式 401 标记——不经过 fail_task，需在此补充标记
     # 基于 done 事件的 errors/stderr 字段判断，不扫 final_text
     if exit_code != 0 and repo_key:
@@ -1449,6 +1691,10 @@ if (_delivery_ctx or _pr_num) else "",
     # skill 未命中核实清单的工作流 applies=False 直接放行，行为零改动。
     # 无 issue_id 不再作为跳过条件（复审高：#4440 模块契约「无需求编号 → 未交付」）。
     _dv_failed = False
+    _dv_pending = False
+    _dv = {}
+    # Issue #7434：交付核实条目先于归因构造，归因侧采信其 phase/error_type。
+    _dv_entry = None
     if (new_status == "completed" and agent_type == "coding"
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
@@ -1468,12 +1714,27 @@ if (_delivery_ctx or _pr_num) else "",
                            else _dv_msg)
             log.warning(f"Exec agent: seq={seq} coding delivery unverified "
                         f"(code={_dv['code']}), demoting to failed")
+            _dv_entry = delivery_unverified_error_entry(_dv, skill_name)
             try:
                 from src.domains.runtime.engine.transient_retry import _append_task_error
                 if task_id:
-                    _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
+                    _append_task_error(task_id, _dv_entry)
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
+        elif _dv.get("pending_recheck"):
+            # Issue #6813：查询超时不判失败；Issue #6917：事件 result 首行带
+            # PR_QUERY_TIMEOUT 分型，并把结构化待复核记录落库供复核钩子消费。
+            _dv_pending = True
+            _dv_msg = not_delivered_message(_dv)
+            result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
+                           else _dv_msg)
+            try:
+                from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+                from src.domains.runtime.engine.transient_retry import _append_task_error
+                if task_id:
+                    _append_task_error(task_id, pending_recheck_entry(_dv, skill_name))
+            except Exception as _dve:
+                log.warning(f"Exec agent: pending recheck record failed for seq={seq}: {_dve}")
     # Issue #5370：codearts 拒绝写 + 零产出（direct 收尾路径）——与 worker 端
     # service.complete_task 共用 delivery_verify 的 fail-closed 结构：判定「输出含拒绝写
     # 证据 ∧ 工作区无 git 改动/commit」同时成立时，成功终态改判 failed + 原因码
@@ -1519,10 +1780,37 @@ if (_delivery_ctx or _pr_num) else "",
     except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
         _asb_reason = None
         log.warning(f"Exec agent: account security detect failed for seq={seq}: {_asbe}")
+    if new_status == "completed" and int(exit_code or 0) == 0:
+        from src.domains.runtime.engine.service import (
+            _recover_completion_write_error)
+        _recovered = _recover_completion_write_error(
+            result_text, runtime_id=runtime_id, task_id=task_id or "")
+        _post_error = _recovered["post_error"]
+        result_text = _recovered["result_text"]
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
         _mark_session_idle(repo_key)
+    # Issue #6696：信号终止归因在场时由专链判定可恢复性并幂等重派一次；回队成功后
+    # 事件已由标准回队入口置回 pending，跳过本次终态写入。结构化失败（交付未核实/
+    # 拒绝写/账号安全）已把 exit_code 抬到非负，专链内部据此跳过；退出码符号由专链
+    # 判定，此处不前置复检，与 complete_task/fail_task 保持同一守卫集合。
+    _term_rd_direct = None
+    if new_status == "failed" and task_id:
+        try:
+            from src.domains.runtime.engine import termination_redispatch as _trd
+            from src.domains.runtime.engine.service import get_task as _gt_task
+            _term_rd_direct = _trd.handle_task_failure(
+                task_id, _gt_task(task_id) or {}, exit_code=exit_code,
+                task_errors=_exec_done_error_frames)
+            if _term_rd_direct and _term_rd_direct.get("action") in (
+                    _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
+                log.info(f"Exec agent: seq={seq} termination redispatch "
+                         f"{_term_rd_direct.get('action')}, skip terminal write")
+                return
+        except Exception as _tre:  # noqa: BLE001 - 判定失败退回既有恢复链
+            log.warning(f"Exec agent: seq={seq} termination redispatch check failed: {_tre}")
+            _term_rd_direct = None
     # Issue #403：瞬时上游抖动自动重试（判定层收口，direct 执行路径）。
     # new_status 判定完成后、终态写入（任务+事件）之前拦截：可重试（瞬时分类
     # ∧ 无写操作证据 ∧ attempts 未耗尽）则退避 requeue 并跳过终态写入。
@@ -1535,7 +1823,8 @@ if (_delivery_ctx or _pr_num) else "",
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")
             if retry_transient_task(task_id, exit_code, _err_txt, has_output=has_output,
                                     tool_uses=tool_uses, result_text=result_text or "",
-                                    delivery_out=_dv_transient):
+                                    delivery_out=_dv_transient,
+                                    error_frames=_exec_done_error_frames):
                 log.info(f"Exec agent: seq={seq} transient retry scheduled, skip terminal write")
                 return
         except Exception as _e:
@@ -1543,13 +1832,16 @@ if (_delivery_ctx or _pr_num) else "",
         # 瞬时降级被交付核实拒绝：与 worker 同口径落 exit_code=1 + 「Coding 未交付」前缀
         # （否则沿用原 exit_code 且 result 无原因——#4440 复审 Spec 3）。
         from src.domains.runtime.engine.delivery_verify import (
-            is_delivery_unverified, not_delivered_message)
+            delivery_unverified_error_entry, is_delivery_unverified,
+            not_delivered_message)
         if is_delivery_unverified(_dv_transient):
+            _dv = _dv_transient
             _dv_failed = True
             exit_code = 1
-            _dv_msg = not_delivered_message(_dv_transient)
+            _dv_msg = not_delivered_message(_dv)
             result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
                            else _dv_msg)
+            _dv_entry = delivery_unverified_error_entry(_dv, skill_name)
             log.warning(f"Exec agent: seq={seq} transient degrade blocked by delivery "
                         f"verify (code={_dv_transient.get('code')}), exit_code=1")
     # Issue #403：耗尽/不可重试判死 → 分类失败摘要写 result_text（区分上游抖动
@@ -1604,21 +1896,31 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: failure attribution summary failed for seq={seq}: {_e}")
             if not (result_text or "").strip():
                 result_text = f"任务失败（exit_code={exit_code}）"
-        # 合并而非覆盖：保留 #403 transient retry 等已写入的诊断记录
+        # 合并而非覆盖：保留 #403 transient retry 等已写入的诊断记录。
         try:
-            _merged = []
-            if task_id:
-                from src.domains.runtime.engine.service import _task_errors_json
-                _merged = [e for e in (_task_errors_json(task_id) or [])
-                           if str(e).strip()]
-            for _e in _exec_done_errors:
-                _s = str(_e).strip()[:500]
-                if _s and _s not in _merged:
-                    _merged.append(_s)
-            if _merged:
-                _fail_errors_json = json.dumps(_merged)
+            _fail_errors_json = _merge_failure_errors(
+                task_id=task_id, done_errors=_exec_done_errors,
+                term_attr=_exec_term_attr,
+                verdict=_term_rd_direct.get("entry")
+                if isinstance(_term_rd_direct, dict) else None)
         except Exception as _e:
             log.warning(f"Exec agent: errors merge for seq={seq} failed: {_e}")
+    elif (new_status == "failed" and isinstance(_exec_term_attr, dict)
+            and _exec_term_attr):
+        # Issue #6696：干净信号终止（无 done errors）也必须把归因落 agent_tasks.errors，
+        # 否则失败条目无 termination_source、事件详情无从查询；result_text 为空时给
+        # 事件 result 一个可读摘要（取自归因，不污染结构化输出）。
+        try:
+            from src.domains.runtime.agents.termination_attribution import (
+                attribution_summary)
+            if not (result_text or "").strip():
+                result_text = attribution_summary(_exec_term_attr) or result_text
+            _fail_errors_json = _merge_failure_errors(
+                task_id=task_id, term_attr=_exec_term_attr,
+                verdict=_term_rd_direct.get("entry")
+                if isinstance(_term_rd_direct, dict) else None)
+        except Exception as _e:
+            log.warning(f"Exec agent: attribution-only errors for seq={seq} failed: {_e}")
     if _asb_reason:
         # 结构化 errors（error_code 可聚合）合并既有诊断，首条保护式保留原有归因。
         try:
@@ -1633,66 +1935,168 @@ if (_delivery_ctx or _pr_num) else "",
         except Exception as _ase:
             _fail_errors_json = json.dumps([_asb_reason], ensure_ascii=False)
             log.warning(f"Exec agent: account security errors merge failed seq={seq}: {_ase}")
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.service import (
+            _completion_post_error_error_entry, _task_errors_json)
+        _post_entry = _completion_post_error_error_entry(_post_error, agent_type)
+        try:
+            _merged = []
+            if task_id:
+                _merged = [e for e in (_task_errors_json(task_id) or [])
+                           if str(e).strip()]
+            _merged.append(_post_entry)
+            _fail_errors_json = json.dumps(
+                (_merged[:1] + _merged[1:][-4:]) if len(_merged) > 5 else _merged,
+                ensure_ascii=False)
+        except Exception as _pse:
+            _fail_errors_json = json.dumps([_post_entry], ensure_ascii=False)
+            log.warning(f"Exec agent: post error merge failed seq={seq}: {_pse}")
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
+    # Issue #7434：交付核实条目作为一手归因证据随收尾进入归因，phase_label 由
+    # build_failure_info 按 phase 派生。
+    _fi_errors = list(_exec_done_errors or [])
+    if _dv_entry:
+        _fi_errors.append(_dv_entry)
     _failure_info_arg = failure_info_for_stream(
-        new_status, _exec_done_errors, result_text, exit_code,
+        new_status, _fi_errors, result_text, exit_code,
         fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
+    # 完成证据覆盖：completed 终态落完成证据标记（failure_info + errors），
+    # status 沿用 completed，不阻断下游。
+    if (_completion_verdict and new_status == "completed"
+            and int(exit_code or 0) == 0):
+        from src.domains.runtime.engine.completion_evidence import (
+            completion_error_entry, completion_failure_info)
+        _failure_info_arg = completion_failure_info(_completion_verdict)
+        _ce_entry = completion_error_entry(_completion_verdict)
+        if _ce_entry:
+            try:
+                from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+                from src.domains.runtime.engine.service import _task_errors_json
+                _ce_items = [e for e in parse_task_errors(
+                    _task_errors_json(task_id) if task_id else None)
+                    if e not in (None, "", [])]
+                if _ce_entry not in _ce_items:
+                    _ce_items.append(_ce_entry)
+                _fail_errors_json = json.dumps(_ce_items, ensure_ascii=False)
+            except Exception as _ce_err:  # noqa: BLE001 - 标记落库失败不阻断收尾
+                log.warning(f"Exec agent: seq={seq} completion mark record failed: {_ce_err}")
+    if _dv_failed and isinstance(_failure_info_arg, dict):
+        # Issue #6917：direct 收尾同样把交付核验根因写进 failure_info 的结构化
+        # error_code，二次归因抑制不再只靠「Coding 未交付」文案兜底。
+        # Issue #7434：phase/phase_label/message/next_step 与 worker 收尾同源。
+        from src.domains.runtime.agents.failure_info import (
+            merge_delivery_unverified_failure_info)
+        _failure_info_arg = merge_delivery_unverified_failure_info(
+            _failure_info_arg, _dv)
+    elif _dv_pending:
+        # Issue #6917：超时待复核（status 仍 completed）落 PR_QUERY_TIMEOUT failure_info。
+        from src.domains.runtime.engine.delivery_verify import (
+            pending_recheck_failure_info)
+        _failure_info_arg = pending_recheck_failure_info(_dv)
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.service import (
+            _completion_post_error_failure_info, _merge_preserving_failure_info)
+        _failure_info_arg = _merge_preserving_failure_info(
+            _failure_info_arg, _completion_post_error_failure_info(_post_error))
     # 事件侧账号安全拦截按 failed 归档（任务侧是 blocked「需人工处理」）。
     _event_status = "failed" if new_status in ("failed", "blocked") else new_status
-    if task_id:
-        from src.domains.runtime.engine.service import update_task_status
-        if _fail_errors_json is not None:
-            update_task_status(task_id, new_status, exit_code=exit_code,
-                               result_text=result_text, errors=_fail_errors_json)
-            # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
-            # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
-            # 只落库不通知，用户在 IM 侧看不到任务挂了。
-            if new_status == "failed":
-                try:
-                    from src.domains.runtime.engine.service import (
-                        _notify_terminal_failure, get_task)
-                    _tk = get_task(task_id)
-                    if _tk:
-                        _notify_terminal_failure(task_id, _tk, result_text,
-                                                 exit_code or 1, "", "failed")
-                except Exception as _ne:
-                    log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
+    _category_kw = {}
+    if _post_error and new_status == "completed":
+        from src.domains.runtime.engine.finish_reason_terms import (
+            FINISH_COMPLETED_WITH_ERRORS)
+        _category_kw["failure_category"] = FINISH_COMPLETED_WITH_ERRORS
+    # Issue #4522：事件终态先行——先详写事件终态（真实 agent_logs/结构化产出 +
+    # result），再写任务终态。任务终态先落时 update_task_status 事务内的级联收敛
+    # 会把仍活跃的事件提前收敛成「回报丢失补偿」（report_missing=1），随后
+    # update_event_complete 被「已终态 → skip overwrite」挡掉，真实 payload 全丢。
+    # 事件已终态时级联按既有语义 no-op，正常本地完成零补偿标记。
+    from src.domains.runtime.engine.cascade import (
+        detailed_terminal_begin, detailed_terminal_end)
+    from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+    _dt_marked = detailed_terminal_begin(task_id) if task_id else False
+    try:
+        _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
+        try:
+            _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
+                                 duration=duration, agent_logs=agent_logs,
+                                 completed_at=completed_at, result=result_text,
+                                 task_id=task_id or "", failure_info=_failure_info_arg)
+        except Exception as _ee:
+            log.error(f"Exec agent: event terminal write failed for seq={seq}: {_ee}")
+        # update_event_complete 内部吞异常（只记 WARNING），是否真落库须回读确认；
+        # 未落库时撤短路标记，由任务终态的级联兜底收敛事件（真实丢报口径）。
+        _event_terminal_written = False
+        try:
+            from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+            with _ev_lock:
+                _ev_row = _ev_db.cursor().execute(
+                    "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+            _event_terminal_written = bool(
+                _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+        except Exception as _re:
+            log.warning(f"Exec agent: event terminal readback failed for seq={seq}: {_re}")
+        if not _event_terminal_written and _dt_marked:
+            detailed_terminal_end(task_id)
+            _dt_marked = False
+            log.warning(f"Exec agent: seq={seq} event terminal not written, "
+                        f"cascade fallback re-armed for task {task_id} (Issue #4522)")
+        if task_id:
+            from src.domains.runtime.engine.service import update_task_status
+            if _fail_errors_json is not None:
+                update_task_status(task_id, new_status, exit_code=exit_code,
+                                   result_text=result_text, errors=_fail_errors_json,
+                                   **_category_kw)
+                # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
+                # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
+                # 只落库不通知，用户在 IM 侧看不到任务挂了。
+                if new_status == "failed":
+                    try:
+                        from src.domains.runtime.engine.service import (
+                            _notify_terminal_failure, get_task)
+                        _tk = get_task(task_id)
+                        if _tk:
+                            _notify_terminal_failure(task_id, _tk, result_text,
+                                                     exit_code or 1, "", "failed")
+                    except Exception as _ne:
+                        log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
+            else:
+                update_task_status(task_id, new_status, exit_code=exit_code,
+                                   result_text=result_text, **_category_kw)
+                # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
+                if new_status == "failed":
+                    try:
+                        from src.domains.runtime.engine.service import (
+                            _notify_terminal_failure, get_task)
+                        _tk = get_task(task_id)
+                        if _tk:
+                            _notify_terminal_failure(task_id, _tk, result_text,
+                                                     exit_code or 1, "", "failed")
+                    except Exception as _ne:
+                        log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
         else:
-            update_task_status(task_id, new_status, exit_code=exit_code, result_text=result_text)
-            # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
-            if new_status == "failed":
-                try:
-                    from src.domains.runtime.engine.service import (
-                        _notify_terminal_failure, get_task)
-                    _tk = get_task(task_id)
-                    if _tk:
-                        _notify_terminal_failure(task_id, _tk, result_text,
-                                                 exit_code or 1, "", "failed")
-                except Exception as _ne:
-                    log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
-    else:
-        _update_direct_task(seq, new_status, exit_code=exit_code,
-                            result_text=result_text, errors=_fail_errors_json)
-    update_event_config(seq, inst_name, skill_name, started_at)
-    update_event_complete(seq, _event_status, exit_code=exit_code, duration=duration,
-                          agent_logs=agent_logs, completed_at=completed_at, result=result_text,
-                          task_id=task_id or "", failure_info=_failure_info_arg)
+            _update_direct_task(seq, new_status, exit_code=exit_code,
+                                result_text=result_text, errors=_fail_errors_json,
+                                failure_category=_category_kw.get("failure_category"))
+    finally:
+        if _dt_marked:
+            detailed_terminal_end(task_id)
     log.info(f"Exec agent: seq={seq} -> {new_status}, duration={duration}s, logs={len(agent_logs)}, result={result_text[:80]}\n")
 
     # Issue #242: coding agent 成功完成后，向关联仓库提交 PR（direct 模式）
     # 遍历 GRAPE_LINKED_WORKTREES，对每个有改动的关联仓库 worktree 执行 push + create_pr_for_repo
     if new_status == "completed" and agent_type == "coding" and env_extra.get("GRAPE_LINKED_WORKTREES"):
         try:
-            _submit_direct_linked_prs(env_extra, repo_key, issue_id, repo_gitcode_token)
+            _submit_direct_linked_prs(env_extra, repo_key, issue_id, repo_gitcode_token,
+                                      task_id=task_id or f"d_{seq}")
         except Exception as _le:
             log.warning(f"Exec agent: direct linked PR submit failed: {_le}")
 
     # 多任务模式：父任务 Issue Agent 完成后 → stage=done（不 A2A coding，子任务由 webhook 自动触发）
-    if new_status == "completed" and agent_type == "issue" and issue_id:
+    if new_status == "completed" and agent_type == "issue" and issue_id and not _post_error:
         try:
             from src.api.session_store import is_subtask_mode_enabled, set_issue_stage
             if is_subtask_mode_enabled(repo_key, issue_id):
@@ -1709,7 +2113,7 @@ if (_delivery_ctx or _pr_num) else "",
         if _asb_reason:
             _concl = ""
             try:
-                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                from src.domains.runtime.event_store import parse_agent_output_json as _parse_asb_out
                 _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
                           or "")
             except Exception:
@@ -1773,7 +2177,7 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"scene deploy_url register failed: {_e}")
 
     # Issue #51: SRE（最后节点）完成后 → 设 stage=pending_review 等待开发者审核
-    if new_status == "completed" and agent_type == "sre" and issue_id:
+    if new_status == "completed" and agent_type == "sre" and issue_id and not _post_error:
         try:
             from src.api.session_store import get_issue_stage, set_issue_stage
             _st = get_issue_stage(repo_key, issue_id)
@@ -1791,9 +2195,9 @@ if (_delivery_ctx or _pr_num) else "",
     # （Issue #3482 第四轮 Required：本钩子原在 event_pipeline 旧副本收尾清单内，随
     #   #699 唯一实现迁移搬回此处——与 worker 端 complete_task() 的 pending_review 钩子
     #   同口径，恢复 a2a_dispatch / events(redispatch) / webhook 三入口的人工闸。）
-    if new_status == "completed" and issue_id and agent_type:
+    if new_status == "completed" and issue_id and agent_type and not _post_error:
         try:
-            from src.api.issues_center import finalize_issue_to_pending_review
+            from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
             if _fin not in ("noop:not_last_node", "noop:not_issue", "noop:terminal"):
                 log.info(f"Exec agent: last-node finalize result={_fin} issue={issue_id}")
@@ -1802,7 +2206,7 @@ if (_delivery_ctx or _pr_num) else "",
 
     # Issue #2118/#2270：本地 direct 收尾也按场景 next/handoff 自动推进，与远程
     # worker 的 complete_task() 保持同一钩子清单（避免 coding 完成后停在中间节点）。
-    if new_status == "completed" and issue_id and agent_type:
+    if new_status == "completed" and issue_id and agent_type and not _post_error:
         try:
             from src.domains.runtime.engine.service import run_auto_advance_hook
             _adv = run_auto_advance_hook(task_id or "", repo_key, issue_id,

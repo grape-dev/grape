@@ -53,6 +53,7 @@ def env(monkeypatch):
     monkeypatch.setattr(ev, "_rt_db", conn)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", _Lock())
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     # 操作者判据固定为不可用，使留痕成为唯一判定源，用例不依赖实库 bot 名单
     # 与配置级别解析。
     monkeypatch.setattr(ev, "_self_loop_actor_verdict", lambda evt, actor: None)

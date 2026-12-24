@@ -3,6 +3,7 @@
 Posts CRUD + comments + likes + file upload. Auth via get_current_user (JWT).
 Tables created in db_setup.py init_database().
 """
+from src.kernel.audit.decorators import audited
 import os, uuid
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
 from pydantic import BaseModel
@@ -110,6 +111,7 @@ def get_stats():
 
 
 @router.post('/posts')
+@audited
 def create_post(body: CreatePostBody, user: dict = Depends(get_current_user)):
     """Create a new post. Requires login."""
     if not body.title.strip():
@@ -175,6 +177,7 @@ def get_post(pid: int):
 
 
 @router.post('/posts/{pid}/like')
+@audited
 def toggle_like(pid: int, user: dict = Depends(get_current_user)):
     """Toggle like on a post. Requires login."""
     uid = user.get('id', 0)
@@ -207,6 +210,7 @@ def toggle_like(pid: int, user: dict = Depends(get_current_user)):
 
 
 @router.post('/posts/{pid}/comments')
+@audited
 def add_comment(pid: int, body: CreateCommentBody, user: dict = Depends(get_current_user)):
     """Add a comment to a post. Requires login."""
     if not body.content.strip():
@@ -234,6 +238,7 @@ def add_comment(pid: int, body: CreateCommentBody, user: dict = Depends(get_curr
 
 
 @router.post('/upload/image')
+@audited
 async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """Upload an image for community posts. Returns URL for Markdown embedding."""
     ext = os.path.splitext(file.filename or '')[1].lower()
@@ -253,6 +258,7 @@ async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_cu
 
 
 @router.post('/upload/md')
+@audited
 async def upload_md(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """Upload a .md file and return its text content for the post editor."""
     ext = os.path.splitext(file.filename or '')[1].lower()

@@ -150,10 +150,15 @@ def register_git_exclude(cwd: str, patterns) -> bool:
         return False
 
 
-def write_task_env_file(cwd: str, items: dict) -> "str | None":
-    if not items:
+def write_task_env_file(cwd: str, items: dict, suffix: str = "",
+                        prefix: str = "") -> "str | None":
+    if not items and not suffix and not prefix:
         return None
-    content = render_env_lines(items)
+    content = prefix + render_env_lines(items)
+    if suffix:
+        # Issue #6872：可执行尾段（会话临时目录每调用复校验）追加在 export 之后，
+        # 这样尾段能看到声明值并在需要时覆盖为持久目录。
+        content = content + ("\n" if content else "") + suffix
     if not content:
         return None
     try:
@@ -184,13 +189,38 @@ def write_task_env_file(cwd: str, items: dict) -> "str | None":
 
 
 def apply_task_env_channel(env: dict, cwd: str, items: dict) -> "str | None":
-    if not items:
+    items = dict(items or {})
+    # 会话键（GRAPE_SESSION_TMP_KEY）命中敏感名正则，executor 的 split_task_env 会把它
+    # 从 env 移到 items；事实源/复校验需要完整视图，故以 items 打底、env 覆盖（env 的
+    # TASK_TMPDIR 等必填路径是权威值）。只用 env 会让 file-channel 形态下 key 缺失 →
+    # 决策不落盘、guard 不生成。
+    fact_src = dict(items)
+    fact_src.update(env or {})
+    # Issue #6872 A1：会话临时目录的决策（TASK_TMPDIR/SESSION_DIR/scope/fallback）并入
+    # 任务环境文件，成为 shell 工具调用可读的跨调用单一事实源；不依赖调用方是否传入。
+    suffix = ""
+    try:
+        from src.domains.runtime.engine.session_tmpdir import (
+            render_session_tmpdir_guard, session_tmpdir_fact_items)
+        for key, value in session_tmpdir_fact_items(fact_src).items():
+            items.setdefault(key, value)
+        suffix = render_session_tmpdir_guard(fact_src)
+    except Exception as exc:  # noqa: BLE001 - 事实源/复校验失败不得阻断任务，但须留痕
+        log.warning("task_env_file: session tmpdir fact source failed: %s", exc)
+    if not items and not suffix:
         return None
-    path = write_task_env_file(cwd, items)
+    # Issue #7320：引擎自带 BASH_ENV 时串联而非覆盖——新文件先 source 原文件再落
+    # 事实项与复校验尾段，原引擎初始化语义保持不变；链式文件不再嵌套。
+    existing = str(env.get("BASH_ENV") or "").strip()
+    prefix = ""
+    if suffix and existing and not os.path.basename(existing).startswith(ENV_FILE_PREFIX):
+        prefix = "if [ -r %s ]; then . %s 2>/dev/null || true; fi\n" % (
+            shlex.quote(existing), shlex.quote(existing))
+    path = write_task_env_file(cwd, items, suffix=suffix, prefix=prefix)
     if not path:
         env.update(items)
         return None
     env[ENV_FILE_VAR] = path
-    if not (env.get("BASH_ENV") or "").strip():
+    if not existing or suffix:
         env["BASH_ENV"] = path
     return path

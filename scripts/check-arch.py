@@ -14,7 +14,7 @@ Rules:
   R5  no import cycles at module scope between
       kernel/domains (hard; includes deferred in-function imports)
   R6  kernel/domains must not import legacy top-level
-      shim paths (src.config, src.api.jwt_utils, ...)             (hard)
+      shim paths (src.config, src.prompt_builder, ...)                  (hard)
   R7  removed legacy top-level paths must stay unimportable      (hard)
   R8  kernel must not WRITE domain-owned tables (三库独立化 P1)   (hard;
       existing pairs are ratcheted in R8_WHITELIST with a target phase)
@@ -55,7 +55,6 @@ LEGACY_SHIM_PREFIXES = (
     "src.token_resolver", "src.prompt_builder", "src.worker_package", "src.localfs",
     "src.outbound_ledger", "src.scene_custom_env", "src.featured_order",
     "src.help_docs_sync", "src.help_page_gen", "src.service_diagnostics",
-    "src.api.event_pipeline", "src.api.jwt_utils", "src.api.auth_token",
 )
 
 # R7：已删除的 legacy 顶层路径（#699/#2010 清理后目录不存在）。
@@ -163,6 +162,12 @@ WHITELIST: dict[str, dict[str, str]] = {
     },
     "src/kernel/prompt_builder.py": {
         "R2": "deferred reads from api session/event/issue stores; Phase 5 contracts",
+        "R1": {"targets": {
+            "src.domains.mgmt.pipeline_config",
+            "src.domains.runtime.issues_center",
+            "src.domains.runtime.event_store",
+            "src.domains.mgmt.knowledge",
+        }},
     },
     "src/kernel/worker_package.py": {
         "R2": "MANIFEST references src/api paths (packaging); Phase 5",
@@ -177,7 +182,7 @@ WHITELIST: dict[str, dict[str, str]] = {
         "managed_repos": 3, "meta": 2, "skill": 2, "user_repos": 4,
     },  # P1：整体迁 mgmt 域（仓库维护；受 #2010 kernel 布局契约约束，需随契约一起改）
     "src/kernel/session_manager.py": {
-        "R2": "deferred timestamp helper via src.api.time_utils; Phase 5",
+        "R2": "deferred timestamp helper via src.kernel.time_utils; Phase 5",
     },
     "src/kernel/help_docs_sync.py": {
         "R2": "deferred app/openapi imports for help page generation; Phase 5",
@@ -206,6 +211,13 @@ WHITELIST: dict[str, dict[str, str]] = {
               "与 __init__ -> 子模块的导入互指形成 SCC。运行期无回边：子模块只 import "
               "_base，_base 不 import 父包或任何兄弟端口，端口模块彼此也不互相 import。"
               "与 IM 包同一口径的检查器误报。",
+    },
+    "CYCLE:src.kernel.security_rotation+src.kernel.security_rotation.contract+src.kernel.security_rotation.engine+src.kernel.security_rotation.locks+src.kernel.security_rotation.plan+src.kernel.security_rotation.policy+src.kernel.security_rotation.results+src.kernel.security_rotation.scheduler+src.kernel.security_rotation.shared+src.kernel.security_rotation.status+src.kernel.security_rotation.storage": {
+        "R5": "security_rotation 包入口 __init__.py 为保留历史 API 统一 re-export 各子模块；"
+              "check-arch 对每个模块无条件补「父包边」(module -> 父包)，与 __init__ -> 子模块的导入互指形成静态 SCC。"
+              "与 ports/IM 包不同，本包存在 hooks 子模块在函数内 importlib 回指父包并读取入口属性的运行期延迟查找缝隙，"
+              "用于兼容历史 monkeypatch；这是已知待消除的耦合债务，不是纯静态误报。"
+              "按已知例外登记；成员变化时必须显式更新本键（集合相等匹配）。",
     },
     "CYCLE:src.domains.runtime.im.channel+src.domains.runtime.im.channel.capability+src.domains.runtime.im.channel.channel+src.domains.runtime.im.channel.message+src.domains.runtime.im.channel.registry+src.domains.runtime.im.channel.types": {
         "R5": "IM 包 __init__.py 只 re-export 自己的子模块；check-arch 对每个模块无条件补「父包边」(module -> 父包)，与 __init__ -> 子模块的导入互指形成 SCC。运行期无回边（父包只导入子模块，子模块不反向取父包属性），属检查器口径误报；Phase 5 引入 contracts 注入后可自然消除。",

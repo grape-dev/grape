@@ -17,7 +17,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import src.runtime  # noqa: F401,E402  先入 runtime 破环形导入
 
 REPO = os.environ.get("IM_CHECK_REPO", "gitcode:XOcto/hello-blog-10")
 ISSUE = int(os.environ.get("IM_CHECK_ISSUE", "0") or 0)

@@ -45,7 +45,7 @@ def _mk_row(issue_number, status="active", title="t"):
 
 class TestIncludeSyntheticMocked:
     def _patch(self, monkeypatch, items, pr_items=None):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         import src.domains.mgmt.user.org_db as orgdb
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [_REPO])

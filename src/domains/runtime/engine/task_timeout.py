@@ -5,6 +5,8 @@ import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from src.domains.runtime.engine.no_progress_policy import tier_no_progress_threshold
+
 #: 全局兜底超时（秒）——与旧硬编码 3600 保持一致，未配置路径行为不回退
 DEFAULT_TASK_TIMEOUT = 3600.0
 
@@ -20,16 +22,17 @@ DEFAULT_TIMEOUT_RETRIES = 1
 #: 重试前退避间隔（秒）
 DEFAULT_RETRY_BACKOFF_SEC = 30.0
 
-#: Issue #2793：running 无新日志/无进展超时自愈默认阈值（秒）。实测假死表现为
-#: 6 分钟仅 1 条日志后无产出；600s 不误伤常见长命令静默，且可按 skill/repo 调低。
-DEFAULT_NO_PROGRESS_TIMEOUT_SEC = 600.0
-
 #: Issue #2793：单任务无进展自动重派次数上限（与 timeout_retries 对齐，防雪崩）。
 #: Issue #3741 起 0 的语义是「不重派、命中即收口 failed(reason=no_progress)」——
 #: 上限耗尽不再「留给原失败路径」（原路径要等 3600s 超时，期间空转任务继续占用引擎）。
 DEFAULT_NO_PROGRESS_RETRIES = 1
 
 DEFAULT_NO_PROGRESS_ENABLED = True
+
+#: Issue #6745：终态诊断随 errors 落库时使用的失败阶段标签——补偿路径据此把
+#: 无进展挂起与超时同进程退出区分开，无需再从文案反推。
+NO_PROGRESS_FAILURE_PHASE = "stalled"
+TIMEOUT_FAILURE_PHASE = "timeout"
 
 #: Issue #3741：连续相同 tool+input 指纹的步数阈值（0 = 关闭指纹判据）。
 #: 实测死循环表现为同一条 `sleep 115; tail ...; pgrep ...` 重复 43 次（约 115s/次），
@@ -43,7 +46,7 @@ REPEAT_STEP_BUDGET_SECONDS = 120.0
 
 #: Issue #3741：指纹判据的参与窗口（秒；0 = 自动推导
 #: max(no_progress_timeout_sec, repeat_steps × REPEAT_STEP_BUDGET_SECONDS)）。
-#: 为什么不能直接复用 no_progress_timeout_sec：600s 阈值 ÷ 115s/步只有约 5 步落在窗口内，
+#: 为什么不能直接复用 no_progress_timeout_sec：默认阈值 ÷ 115s/步只有约 5 步落在窗口内，
 #: 8 步阈值在窗口内永远不可能连续命中 → 主场景（死循环空转）不被识别。
 DEFAULT_NO_PROGRESS_REPEAT_WINDOW_SEC = 0
 
@@ -225,7 +228,7 @@ def retry_backoff_sec(cfg: Optional[Dict[str, Any]] = None) -> float:
 #   5. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
 #      no_progress_repeat_steps / no_progress_repeat_window_sec
 #   6. 进程 env 同名变量
-#   7. 默认值（600s / 1 次 / 开启）
+#   7. 默认值（分档基础阈值 / 1 次 / 开启，见 no_progress_policy）
 # 非法值（0/负/NaN/非数字/坏 JSON）一律静默回退下一层，坏配置不得拖垮主链路。
 
 
@@ -292,7 +295,10 @@ def no_progress_timeout_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] 
     v = _positive_number(os.environ.get(_NO_PROGRESS_TIMEOUT_ENV))
     if v is not None:
         return v, f"env:{_NO_PROGRESS_TIMEOUT_ENV}"
-    return DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "default"
+    # Issue #6792：显式配置全未命中时按任务类型分档（推理型取
+    # no_progress_policy.DEFAULT_NO_PROGRESS_TIMEOUT_SEC / 长耗时 2400s）；
+    # 未归类任务回落同一基础值，来源 token 为 "default"。
+    return tier_no_progress_threshold(task)
 
 
 def no_progress_retries(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> int:

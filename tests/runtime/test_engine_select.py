@@ -92,7 +92,7 @@ def _mk_scene(scene_id, agent_type, engine_ids, scope="user", user_id=1, repo_ke
     nodes = [{"id": agent_type, "tag": agent_type, "skill": "test-skill",
               "mode": "emit", "next": "done", "handoff": "complete",
               "engine_runtime_ids": engine_ids}]
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     # weekly-02: create_custom_scene 签名移除 scope/user_id，场景按 repo_key 关联
     # 测试统一用 "owner/repo" 作为 repo_key，与 pick_engine("owner/repo", ...) 对齐
     _rk = repo_key or "owner/repo"

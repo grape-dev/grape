@@ -52,10 +52,24 @@ def test_migration_sql_lives_in_owner_domain():
 
 # ── 契约二：映射表（唯一、slug 全可复算、与生产注册表集合对齐） ──
 
-#: 生产注册表（skill-description.json）实际发布的官方技能 74 条。
+#: 生产注册表（skill-description.json）实际发布的官方技能。
 #: 独立硬编码快照，与被测映射表不同源——映射表/注册表任一漂移都在单测阶段暴露。
-#: 映射表当前 76 条 = 本集合 74 条 + 2 条 dev-only 死条目（见 KNOWN_DEV_ONLY）。
 REGISTRY_OFFICIAL_SKILLS = frozenset({
+    "article-coding",
+    "article-issue",
+    "article-qa",
+    "article-sre",
+    "article-vod",
+    "grape-skill-coding",
+    "open-source-compliance-review",
+    "org-aggregate-cli",
+    "org-dispatch-cli",
+    "org-intake-cli",
+    "proj-coding",
+    "proj-issue",
+    "proj-qa",
+    "proj-sre",
+    "proj-vod",
     "_template", "ai-blog-generation", "auto-review-pr", "blog-issue",
     "blog-manager", "blog-publish", "blog-vod", "build-debug",
     "changelog-gen", "chat", "chat-cli", "cloud-deploy",

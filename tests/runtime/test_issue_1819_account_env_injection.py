@@ -119,7 +119,7 @@ class TestFailedTaskSnapshotAccount:
         evt = _a2a_evt(account="owner/repo", actor="", issue_number="5")
         evt["account"] = "owner/repo"
         with patch("src.prompt_builder.build_devops_agent_prompt", return_value=""), \
-             patch("src.api.event_pipeline._get_task_repo_token", return_value=""):
+             patch("src.domains.runtime.pipeline.event_pipeline._get_task_repo_token", return_value=""):
             _create_failed_task(_REPO_KEY, 0, "qa", "opencode", "qa-skill", "", 0, evt,
                                 issue_id="#5")
         with db_lock:
@@ -167,7 +167,7 @@ class TestInjectionSourcesNoLongerUseRepository:
     def test_run_pipeline_uses_resolver_not_owner_fallback(self):
         import inspect
         import src.domains.runtime.pipeline.event_pipeline as ep
-        src = inspect.getsource(ep.run_pipeline)
+        src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
         assert 'split_owner_repo(evt["repository"])' not in src
         assert "resolve_actor_account(evt, repo_key)" in src
 

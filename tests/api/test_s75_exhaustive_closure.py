@@ -69,7 +69,7 @@ def test_s75_no_ident_isdigit_gates():
     ISSUE_NUMBER 不注入/cancelled 检查跳过/SRE 回填跳过/附件 prompt 跳过）。"""
     offenders = []
     for f, pats in (
-        ("src/api/event_pipeline.py", [r"_issue_num\.isdigit\(\)"]),
+        ("src/domains/runtime/pipeline/event_pipeline.py", [r"_issue_num\.isdigit\(\)"]),
         ("src/prompt_builder.py", [r"_issue_num\.isdigit\(\)"]),
         ("src/domains/runtime/engine/service.py", [r"_issue_num\.isdigit\(\)",
                                     r"_issue_id[^ ]*\.isdigit\(\)"]),

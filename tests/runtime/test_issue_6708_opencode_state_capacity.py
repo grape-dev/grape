@@ -90,13 +90,11 @@ class TestPrune:
             backup_dir=str(tmp_path / "backups"))
         assert res.result == m._RESULT_OK, res.to_dict()
         assert res.pruned_sessions == 3
-        # 3 个过期会话 × 3 条消息 × (message + session_message) = 18 行
         assert res.pruned_messages == 18
         assert res.after_bytes <= before
         assert res.backup_path and os.path.isfile(res.backup_path)
         assert res.integrity_after == "ok"
         assert _ids(str(db), "session") == {"s_rec3", "s_rec1", "s_new"}
-        # 子表不得残留已删会话的孤儿行
         for table in ("message", "session_message", "part", "session_input",
                       "todo", "session_share"):
             assert not (_ids(str(db), table) & {"s_old40", "s_old30", "s_old20"})
@@ -137,7 +135,6 @@ class TestThresholdAndFailure:
         assert out.reason in ("integrity_before_failed", "open_failed")
         assert out.error
         assert m.metrics_snapshot(str(db))["opencode_state_db_cleanup_failed_total"] >= 1
-        # Spec「不静默」：失败必须落告警行本身（含结构化 metric 标签），不能只测返回值。
         warning = [r for r in caplog.records if "OPENCODE_STATE_DB_CLEANUP_FAILED" in r.getMessage()]
         assert warning, "回收失败必须输出 OPENCODE_STATE_DB_CLEANUP_FAILED 告警行"
         assert "metric=grape_opencode_state_db_cleanup_failed_total" in warning[0].getMessage()
@@ -145,7 +142,6 @@ class TestThresholdAndFailure:
     def test_forced_reclaim_still_over_threshold_reports_warning(self, tmp_path, caplog):
         import logging
         db = tmp_path / "opencode.db"
-        # 6 个近期会话全部活跃：强制轮也删不动 → 回收成功但体积仍超阈值。
         sessions = [(f"s{i}", NOW - 3600) for i in range(6)]
         _make_db(db, sessions)
         m.reset_metrics()
@@ -168,7 +164,6 @@ class TestThresholdAndFailure:
         db_bytes = os.path.getsize(db)
         m.reset_metrics()
         snap = m.metrics_snapshot(str(db))
-        # *_bytes = 主库文件；*_total_bytes = 主库 + WAL 合计。
         assert snap["opencode_state_db_bytes"] == db_bytes
         assert snap["opencode_state_db_wal_bytes"] == 4096
         assert snap["opencode_state_db_total_bytes"] == db_bytes + 4096

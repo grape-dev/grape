@@ -1,13 +1,18 @@
 """Dashboard 路由：仓库概览、指标、Agent 状态、运维可观察性"""
 
+import hashlib
+
 from fastapi import APIRouter, Depends
+
+import threading
+from collections import OrderedDict
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 # 托管仓库列表走 owner 域 public（原 import mgmt.user.db 内部函数）
 
 from src.api.deps import require_no_session_token, require_org_member
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
 from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -15,6 +20,7 @@ from src.domains.runtime.agents.failure_info import parse_failure_info
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
 from src.domains.mgmt import public as _mgmt_dash
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
 
@@ -949,8 +955,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("runtimes", _e)
         try:
-            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
-                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled = r
+            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo):
+                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
                 # 跳过已注销（revoked）凭据绑定的远端引擎（与 Workers 视图一致）。
                 # Issue #417：吊销=物理删除凭据行，LEFT JOIN 得 NULL（cred_pk 为 None）
                 # 的孤儿 agent_runtimes 行同样跳过——否则已吊销设备在 runtime 表残留显示
@@ -967,23 +973,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         _seen_ts = 0
                     if _seen_ts and (now_ts - _seen_ts) > 7 * 86400:
                         continue
-                # 远端引擎跟随 Worker scope 过滤（与 Workers 视图一致）
-                if (cid or 0) > 0 and repo:
-                    # 仓库级看板：global + 自己的 user + 该 repo 的 worker
-                    pass  # repo 级过滤由前端按需处理，后端不过滤
-                elif (cid or 0) > 0:
-                    # 全局看板：global scope worker 的引擎才展示给所有用户
-                    # user scope worker 的引擎只展示给 owner
-                    _cred_scope = ''
-                    _cred_owner = ''
-                    try:
-                        _cr = _rt_dash.dashboard_credential_scope_owner(cid)
-                        if _cr:
-                            _cred_scope, _cred_owner = _cr[0] or '', _cr[1] or ''
-                    except Exception:
-                        pass
-                    if _cred_scope == 'user' and _cred_owner != _uname:
-                        continue
                 base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
                 mode = "remote" if (cid or 0) > 0 else "local"
                 # 引擎探测结果：本机用内存（engine_probe），远端用 DB（心跳上报）
@@ -995,6 +984,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         "latency": rprobe_latency or 0,
                         "last_probe": rprobe_last or "",
                         "error": rprobe_error or "",
+                        "reason": rprobe_reason or "",
                     }
                 # 探活失败 = 引擎跑不了活（#3928 四态 degraded/unavailable），判据单一
                 # 来源在 runtime 域；探针自身异常 / 从未探过不判死（不把「没探过」画成离线）。
@@ -1044,6 +1034,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "probe_latency": _probe.get("latency", 0),
                     "probe_last": _probe.get("last_probe", ""),
                     "probe_error": _probe.get("error", ""),
+                    "probe_reason": _probe.get("reason", ""),
                 })
                 # 引擎健康分（Issue #134 展示增强）
                 try:
@@ -1162,6 +1153,80 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
         sources.append({"source": _wname, "id": int(_cred_id) if _cred_id.isdigit() else 0})
     return {"sources": sources}
 
+
+#: ops 错误日志的指纹分组口径（Issue #5291）。面板从日志尾部倒序取数，一条消息刷屏
+#: 就把其它告警挤出可见窗口（实测 300/300 全为同一条拒绝日志）。因此分组前必须深读
+#: 超过 limit 的行——只折叠不深读，减的是行数，救不回被挤掉的告警。组数封顶，防止
+#: 大量唯一文案把内存与响应规模撑大。
+_ERRLOG_COLLECT_FACTOR = 8
+_ERRLOG_COLLECT_MAX = 5000
+_ERRLOG_MAX_GROUPS = 200
+
+_ERRLOG_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_ERRLOG_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_ERRLOG_HEX_RE = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
+_ERRLOG_NUM_RE = re.compile(r"\d+")
+
+
+def _errlog_fingerprint(message: str) -> str:
+    """消息 → 12 位指纹：把时间戳/UUID/十六进制/数字折叠成占位符后取模板 sha1。
+
+    这些正是同一条消息逐次变化的部分（时间戳、task id 后缀、请求 id），折叠后同一
+    洪泛源落到同一个组键；纯数字折叠同时覆盖计数类文案里的计数上升。
+    """
+    tpl = _ERRLOG_TS_RE.sub("<ts>", message or "")
+    tpl = _ERRLOG_UUID_RE.sub("<uuid>", tpl)
+    tpl = _ERRLOG_HEX_RE.sub("<hex>", tpl)
+    tpl = _ERRLOG_NUM_RE.sub("<n>", tpl)
+    tpl = " ".join(tpl.lower().split())
+    return hashlib.sha1(tpl.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _group_error_log_entries(entries: list) -> list:
+    """同指纹条目合并成一行，保持首次出现顺序。
+
+    样例取组内第一条被解析到的条目（尾部倒序读，即最新那条），原有字段一律不改；
+    只有确实被折叠过（count>1）的组才追加 count/first_ts/last_ts，非重复告警的响应
+    与分组前逐字段一致。组数达 ``_ERRLOG_MAX_GROUPS`` 后不再建组，后续条目原样透传——
+    封顶限的是分组状态，不是告警条数；丢条目会让面板重新读不到真实告警。
+    """
+    groups: dict[tuple, dict] = {}
+    sequence: list = []           # 组键（tuple）或封顶后透传的原始条目（dict）
+    for entry in entries:
+        key = (entry.get("source", ""), entry.get("level", ""),
+               _errlog_fingerprint(entry.get("message", "")))
+        group = groups.get(key)
+        ts = str(entry.get("ts") or "")
+        if group is None:
+            if len(groups) >= _ERRLOG_MAX_GROUPS:
+                sequence.append(entry)
+                continue
+            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
+            sequence.append(key)
+            continue
+        group["count"] += 1
+        if ts:
+            if not group["first_ts"] or ts < group["first_ts"]:
+                group["first_ts"] = ts
+            if not group["last_ts"] or ts > group["last_ts"]:
+                group["last_ts"] = ts
+    grouped = []
+    for item in sequence:
+        if isinstance(item, dict):      # 封顶后的透传条目：字段原样，不加计数字段
+            grouped.append(item)
+            continue
+        group = groups[item]
+        entry = group["entry"]
+        if group["count"] > 1:
+            entry = dict(entry)
+            entry["count"] = group["count"]
+            entry["first_ts"] = group["first_ts"]
+            entry["last_ts"] = group["last_ts"]
+        grouped.append(entry)
+    return grouped
+
 @router.get("/ops/error-logs", operation_id="dashboard_ops_error_logs")
 async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_org_member)):
     """最近错误/警告日志。
@@ -1184,6 +1249,9 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     allowed_levels = {"ERROR", "WARNING"}
     if level and level.upper() in allowed_levels:
         allowed_levels = {level.upper()}
+
+    # 解析器深读上限（> limit）：指纹分组要靠这段深读把被洪泛挡在窗口外的条目读进来
+    _collect_cap = min(max(int(limit), 1) * _ERRLOG_COLLECT_FACTOR, _ERRLOG_COLLECT_MAX)
 
     # repo/user_id 过滤条件
     _repo_filter = ""
@@ -1249,7 +1317,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                     entry = _json.loads(line)
                     if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                         entries.append(entry)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
                 except (_json.JSONDecodeError, ValueError):
                     continue
@@ -1301,7 +1369,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                         entry = _json.loads(line)
                         if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                             entries.append(entry)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     except Exception:
                         pass
@@ -1318,7 +1386,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "message": m.group(4)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     continue
                 m2 = _re_simple.match(line)
@@ -1331,7 +1399,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "request_id": "-", "message": m2.group(2)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
         except Exception:
             pass
@@ -1343,14 +1411,14 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     old_log_dir = os.path.dirname(LOG_DIR)  # data/
     _parse_text_log(os.path.join(old_log_dir, "devops-bot.log"))
     for rotated in sorted(_glob.glob(os.path.join(old_log_dir, "devops-bot.log.*")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_text_log(rotated)
 
     # 3. Worker 日志（data/logs/workers/*.log，JSON 格式，含 worker_id/worker_name）
     _worker_dir = os.path.join(LOG_DIR, "workers")
     for _wf in sorted(_glob.glob(os.path.join(_worker_dir, "*.log")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_json_log(_wf)
 
@@ -1363,7 +1431,12 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     if source:
         entries = [e for e in entries if e.get("source") == source or (source == "主控" and (e.get("source") == "主控"))]
 
-    return {"entries": entries, "files": files_read, "count": len(entries)}
+    # 同指纹折叠：洪泛只占一行，被它挤在窗口外的告警随深读结果一并返回
+    raw_count = len(entries)
+    entries = _group_error_log_entries(entries)[:limit]
+
+    return {"entries": entries, "files": files_read, "count": len(entries),
+            "raw_count": raw_count}
 
 @router.get("/ops/timeline", operation_id="dashboard_ops_timeline")
 async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_member)):
@@ -1541,7 +1614,8 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     return result
 
 def _check_host_status(owner: str, repo: str, repo_key: str,
-                       webhook_state: str = None) -> str:
+                       webhook_state: str | None = None,
+                       detail: dict | None = None) -> str:
     """方案 X（F-2 落地）：纯本地判定托管状态，零 GitCode API 调用。
 
     - webhook 检测：读本地 managed_repos.webhook_id，>0 即视为存在；Issue #4241 起
@@ -1552,20 +1626,34 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
     - Issue #2126: partial 超过 30 分钟仍在复查时按诊断步骤重新判定——bot 相关步骤收敛为 bot_missing，
       仅 webhook 相关步骤且 webhook 已存在才收敛为完整；空/未知时间不做回收（视为未知）。
     - 不调用任何远程 API，避免 429；真实"webhook 被手动删除"的漏报由 repair-host 手动确认兜底。
+    - Issue #7632：`webhook_pending`（失败对账复用/归属回收待核实）是**持久标记**，本函数
+      原样保留并返回，不按「webhook_id>0 即正常」清空（否则未回读密钥的仓会假就绪）。
     - `webhook_state` 由调用方传入时复用（同一请求只读一次三态，QA Notice）；None 时自行读取。
     """
     from src.kernel.config import log as _log
     try:
         from src.domains.mgmt.public import get_host_detail, set_host_status, _get_managed_webhook_id
         webhook_id = _get_managed_webhook_id(repo_key)
-        detail = get_host_detail(repo_key)
+        detail = detail if detail is not None else get_host_detail(repo_key)
         cur = detail.get("status", "")
+        # Issue #6677：推送凭据失效/无权限是本请求无法自动收敛的实测结论，
+        # 只能由重新绑定或下一次成功使用清除（此处保留，不得被"正常"分支冲掉）。
+        if cur in ("credential_expired", "credential_denied"):
+            return cur
         if not webhook_id:
             # webhook 从未建立 → webhook_missing
             if cur != "webhook_missing":
                 set_host_status(repo_key, "webhook_missing", "create_webhook",
                                 detail.get("error") or "webhook 未创建")
             return "webhook_missing"
+        # Issue #7632：``webhook_pending`` 是「hook id 保留但与上游尚未核对/尚未重新托管」
+        # 的持续标记（失败对账复用、组织归属回收都会落它）。它必须**留在库里**：
+        #   - 组织能力/重托管判定（org_provision._binding_hook_ready）靠它拦住「假就绪」；
+        #   - 这里若按「webhook_id>0 即正常」清成空串，未回读到验签密钥的仓会在第一次
+        #     打开看板后就显示已托管，投递继续静默验签失败（正是本 Issue 要消灭的形态）。
+        # 只有真正成功托管/修复/对账复核（各自显式 set_host_status(repo_key, "")）才清。
+        if cur == "webhook_pending":
+            return cur
         # webhook 存在：
         # Issue #4241：地址漂移三态——落盘注册地址与当前权威 webhook_url 前缀不一致
         # → webhook_stale（前端显示「需修复托管」，复用 repair-host 回写后自愈）。
@@ -1621,7 +1709,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     # 权限校验：用户必须有权访问该仓库
     from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    _access_repo = check_repo_access(user, repo_key)
 
     # 跨平台 repo_key 候选：DB 中可能是 gitcode: 或 github: 前缀
     _owner_repo = f"{owner}/{repo}"
@@ -1633,51 +1721,55 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     from src.domains.runtime import public as runtime_public
 
     recent_events = []
-    try:
-        _rows_d1 = runtime_public.query_events_any(
-            "seq, event_type, agent_type, title, summary, status, created_at",
-            f"repo_key IN ({_rk_placeholders})", tuple(_repo_keys), "seq DESC", 5)
+    agent_recent_events = {}
+    all_types = ["vod", "issue", "coding", "qa", "sre"]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        _f_ev = pool.submit(runtime_public.dashboard_recent_events_any, _repo_keys, all_types, 2, 5)
+        _f_sess = pool.submit(runtime_public.agent_sessions_with_runtime, _repo_keys)
+        try:
+            _ev_batch = _f_ev.result()
+        except Exception:
+            _ev_batch = None
+        try:
+            _sess_rows = _f_sess.result()
+        except Exception:
+            _sess_rows = []
+    if _ev_batch:
+        _rows_d1 = _ev_batch.get("overall") or []
         recent_events = [
             {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
              "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
             for r in _rows_d1
         ]
-    except Exception:
-        pass
+        _grouped: dict = {t: [] for t in all_types}
+        for r in sorted(_ev_batch.get("by_type") or [], key=lambda x: x[0], reverse=True):
+            at = r[2] or ""
+            bucket = _grouped.setdefault(at, [])
+            if len(bucket) >= 2:
+                continue
+            bucket.append({
+                "seq": r[0], "event_type": r[1], "agent_type": at, "title": r[3] or r[1],
+                "summary": r[4] or r[3] or r[1], "status": r[5],
+                "created_at": normalize_event_time(r[6]),
+            })
+        for atype in all_types:
+            agent_recent_events[atype] = _grouped.get(atype) or []
+    else:
+        for atype in all_types:
+            agent_recent_events[atype] = []
 
     agent_sessions = []
-    try:
-        agent_sessions = []
-        for r in runtime_public.agent_sessions_with_runtime(_repo_keys):
-            _backend = r[1] or ""
-            # 凭据已吊销的引擎视为不可用（revoke 后旧行保留但实际无法执行）：
-            # 本机直连（rc.status=''，无凭据行）与 active 正常显示，revoked 置空走前端红字
-            if _backend and r[5] not in ("", "active"):
-                _backend = ""
-            agent_sessions.append({
-                "agent_type": r[0], "backend": _backend, "status": r[2], "last_active_at": normalize_event_time(r[3]),
-                "enable": bool(r[4]) if r[4] is not None else True})
-    except Exception:
-        pass
-
-    # 每个 Agent 的最近 2 个事件（供 Dashboard Agent 卡片展示，替代假数据）
-    agent_recent_events = {}
-    try:
-        for atype in ["vod", "issue", "coding", "qa", "sre"]:
-            _rows_C = runtime_public.query_events_any(
-                "seq, event_type, agent_type, title, summary, status, created_at",
-                f"repo_key IN ({_rk_placeholders}) AND agent_type=?",
-                tuple(_repo_keys) + (atype,), "seq DESC", 2)
-            agent_recent_events[atype] = [
-                {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
-                 "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
-                for r in _rows_C
-            ]
-    except Exception:
-        pass
+    for r in _sess_rows:
+        _backend = r[1] or ""
+        if _backend and r[5] not in ("", "active"):
+            _backend = ""
+        agent_sessions.append({
+            "agent_type": r[0], "backend": _backend, "status": r[2],
+            "last_active_at": normalize_event_time(r[3]),
+            "enable": bool(r[4]) if r[4] is not None else True})
 
     agent_types_present = {a["agent_type"] for a in agent_sessions}
-    all_types = ["vod", "issue", "coding", "qa", "sre"]
     for atype in all_types:
         if atype not in agent_types_present:
             from src.api.session_store import get_agent_type_enable
@@ -1702,14 +1794,31 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     # 获取用户角色
     role = "Member"
-    try:
-        repos = _mgmt_dash.managed_repos_for_user(user["id"])
-        for r in repos:
-            if r["repo_owner"] == owner and r["repo_name"] == repo:
-                role = "Maintainer" if r.get("is_admin") else "Member"
-                break
-    except Exception:
-        pass
+    _actual_repo_key = repo_key
+    if _access_repo:
+        _actual_repo_key = _access_repo.get("repo_key") or repo_key
+        role = "Maintainer" if _access_repo.get("is_admin") else "Member"
+    else:
+        try:
+            repos = _mgmt_dash.managed_repos_for_user(user["id"])
+            for r in repos:
+                if r["repo_owner"] == owner and r["repo_name"] == repo:
+                    role = "Maintainer" if r.get("is_admin") else "Member"
+                    break
+        except Exception:
+            pass
+        try:
+            from src.kernel.domain_read import mgmt_lib
+            _mg = mgmt_lib()
+            _hit = _mg.find_repo_key_in(list(_repo_keys)) if _mg is not None else None
+            if _hit is not None:
+                _actual_repo_key = _hit
+            else:
+                _hit_key = _mgmt_dash.repo_key_in_candidates(_repo_keys)
+                if _hit_key:
+                    _actual_repo_key = _hit_key
+        except Exception:
+            pass
 
     event_counts = {"pending": 0, "running": 0, "completed": 0, "failed": 0}
     for ev in recent_events:
@@ -1722,49 +1831,50 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     scenes = []
     scene_nodes = []
-    # 查 DB 中实际使用的 repo_key（可能是 github: 前缀）
-    _actual_repo_key = repo_key
-    try:
-        from src.kernel.domain_read import mgmt_lib
-        _mg = mgmt_lib()
-        _hit = _mg.find_repo_key_in(list(_repo_keys)) if _mg is not None else None
-        if _hit is not None:
-            _actual_repo_key = _hit
-        else:
-            # managed_repos 归 mgmt 域：lib 不可用时走该域原语（单库回落进程库）
-            _hit_key = _mgmt_dash.repo_key_in_candidates(_repo_keys)
-            if _hit_key:
-                _actual_repo_key = _hit_key
-    except Exception:
-        pass
-    try:
-        from src.api.pipeline_config import get_scenes, get_pipeline_config
-        scenes = get_scenes(repo_key=_actual_repo_key)
-        # dev_scene 必须在可见场景列表中才加载，否则自动选中第一个标准场景
-        # PR 订阅场景不作为 Dashboard 默认选中
-        scene_ids = {s["id"] for s in scenes}
-        if scenes:
-            if not dev_scene or dev_scene not in scene_ids:
-                dev_scene = scenes[0]["id"]
-            cfg = get_pipeline_config(dev_scene, repo_key=_actual_repo_key)
-            if cfg:
-                scene_nodes = cfg.get("nodes", [])
-        else:
-            dev_scene = ""
-    except Exception as e:
-        log.warning(f"Dashboard: scene load failed: {e}")
+    def _skill_map_cached():
+        from src.api.skill_display import build_skill_display_map
+        _uid_ctx = user.get("id", "")
+        _k = ("skill_map", repo_key, str(_uid_ctx))
+        _v, _hit = _meta_cache_get(_k)
+        if not _hit:
+            _v = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx, allow_user=False)
+            _meta_cache_put(_k, _v)
+        return _v
 
-    # 为每个 agent 附带场景信息（skill / enabled_in_scene / engine_runtime_ids）
-    # engine_runtime_ids 只从场景 node 读取（为空 = 全广播/兜底）
+    with ThreadPoolExecutor(max_workers=2) as _pool:
+        _f_skill = _pool.submit(_skill_map_cached)
+        try:
+            from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config
+            _scenes_key = ("scenes", _actual_repo_key)
+            scenes, _scenes_hit = _meta_cache_get(_scenes_key)
+            if not _scenes_hit:
+                scenes = get_scenes(repo_key=_actual_repo_key)
+                _meta_cache_put(_scenes_key, scenes)
+            scenes = scenes or []
+            scene_ids = {s["id"] for s in scenes}
+            if scenes:
+                if not dev_scene or dev_scene not in scene_ids:
+                    dev_scene = scenes[0]["id"]
+                _cfg_key = ("pipeline_cfg", _actual_repo_key, dev_scene)
+                cfg, _cfg_hit = _meta_cache_get(_cfg_key)
+                if not _cfg_hit:
+                    cfg = get_pipeline_config(dev_scene, repo_key=_actual_repo_key)
+                    if cfg:
+                        _meta_cache_put(_cfg_key, cfg)
+                if cfg:
+                    scene_nodes = cfg.get("nodes", [])
+            else:
+                dev_scene = ""
+        except Exception as e:
+            log.warning(f"Dashboard: scene load failed: {e}")
+        try:
+            skill_display_map = _f_skill.result()
+        except Exception:
+            skill_display_map = {}
+
     scene_by_agent = {n.get("tag") or n.get("id", ""): n for n in scene_nodes}
-    # Issue #980：显示名解析统一走共用 skill_display 层（skill_id 优先 →
-    # (scope, skill_name) → user/repo 上下文 → official 兜底），三档同名技能
-    # 不再被 official 映射一律覆盖成官方名。
-    from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
+    from src.api.skill_display import resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    # 与派发侧 resolve_skill_id 同口径：dashboard 展示场景节点时不含个人档（allow_user=False）。
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
-                                                allow_user=False)
     for ag in agent_sessions:
         at = ag.get("agent_type", "")
         node = scene_by_agent.get(at)
@@ -1796,7 +1906,6 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     _filter_org_id = 0 if _is_personal_org else _org_id
     agent_engines = {}
     try:
-        from src.domains.runtime.public import query_engines
         from src.domains.runtime.public import instance_name, to_display
         from src.domains.runtime.engine.instances import page_type_of_instance
         _uname = user.get("username") or ""
@@ -1819,17 +1928,24 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 _n = ""
             _cred_name_cache[_cid] = _n
             return _n
+        _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+        _eng_key = ("engines", repo_key, _uname, _filter_org_id)
+        _eng_batch, _eng_hit = _meta_cache_get(_eng_key)
+        if not _eng_hit:
+            _eng_batch = runtime_public.query_engines_batch(repo_key, username=_uname)
+            _meta_cache_put(_eng_key, _eng_batch)
         for atype in all_types:
             # Issue #3396：SRE 不再有「只查 user+repo」的特例。原
             # sre-repo-worker-relax §1.3 把 global 池挡在候选之外（UID 时代 SRE 执行部署/
             # 运维命令，广播责任边界不清）；#3396 已删除调度侧 `_sre_no_broadcast` 并放行
             # global 池，若候选列表仍按旧口径过滤，会出现「调度允许但界面选不到引擎」——
             # 用户实测「选择引擎-SRE 没有引擎列表」即此。现与其它角色同口径查四档。
-            engines = (query_engines(repo_key, "global", agent_type=atype)
-                       + query_engines(repo_key, "user", agent_type=atype, username=_uname)
-                       + query_engines(repo_key, "repo", agent_type=atype)
-                       + query_engines(repo_key, "local", agent_type=atype, username=_uname))
-            _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+            engines = []
+            for _sc in ("global", "user", "repo", "local"):
+                for _e in (_eng_batch.get(_sc) or []):
+                    _tags = _e.get("tags") or []
+                    if atype in _tags or "all" in _tags:
+                        engines.append(_e)
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
             _now = _time.time()
@@ -1844,7 +1960,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             # 组织隔离过滤（Issue #2265 / org_id 归一）：公共引擎（NULL/0/'0'/'' 归一后
             # 为 ''）是平台共享资源；只隔离确实属于其它组织的引擎。
             from src.kernel.org_scope import filter_engines_by_org
-            _deduped = filter_engines_by_org(_deduped, _filter_org_id)
+            _deduped = filter_engines_by_org(_deduped, _filter_org_id, viewer=_uname)
             agent_engines[atype] = [{"id": e["runtime_id"],
                                      # Issue #1208：本机直连无凭据 device_name，展示名用 host_name 兜底（与设置页同口径）
                                      "name": instance_name(e["name"],
@@ -1915,24 +2031,23 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     # 方案 F-2：实时复查托管状态（bot 是否维护者 + webhook 是否存在），更新 host_status
     # Issue #4241：webhook 三态本请求只读一次——既作为 _check_host_status 的漂移判据，
     # 也透出给前端替换「Webhook 正常」静态标签（stale 时不能再显示正常）。
-    _webhook_state_value = None
-    try:
-        from src.domains.mgmt.public import webhook_state as _webhook_state_read
-        _webhook_state_value = _webhook_state_read(_actual_repo_key)
-    except Exception:
-        _webhook_state_value = None
+    _hh_key = ("host_health", _actual_repo_key)
+    _hh, _hh_hit = _meta_cache_get(_hh_key)
+    if not _hh_hit:
+        _hh = _mgmt_dash.dashboard_host_health_any(_actual_repo_key)
+        if any(_hh.get(k) is not None for k in ("webhook_state", "host_detail", "push_health")):
+            _meta_cache_put(_hh_key, _hh)
+    _hh = _hh or {}
+    _webhook_state_value = _hh.get("webhook_state")
+    _host_detail = _hh.get("host_detail")
+    _push_health = _hh.get("push_health") or {}
     host_status = _check_host_status(owner, repo, _actual_repo_key,
-                                     webhook_state=_webhook_state_value)
+                                     webhook_state=_webhook_state_value,
+                                     detail=_host_detail)
     if _webhook_state_value is None:
         _webhook_state_value = ""
-    # Issue #2126: 同步透出失败步骤/原因与结构化缺失项
-    try:
-        from src.domains.mgmt.public import get_host_detail
-        _host_detail = get_host_detail(_actual_repo_key)
-        _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception:
-        _host_detail = {"step": "", "error": "", "updated_at": ""}
-        _host_missing = _host_missing_items(host_status)
+    _host_detail = _host_detail or {"step": "", "error": "", "updated_at": ""}
+    _host_missing = _host_missing_items(host_status, _host_detail.get("step", "") if _host_detail else "")
 
     # 读取当前场景的高级选项（工作分支 + 自定义 key:value）
     advanced_options = {}
@@ -1946,8 +2061,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
+    from src.domains.mgmt.public import repo_url as _repo_page_url
+
     return {
         "repo": _actual_repo_key,
+        "web_url": _repo_page_url(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,
@@ -1957,7 +2075,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         "agent_engines": agent_engines,
         "scene_nodes": scene_nodes,
         "host_status": host_status,
-        # Issue #4241：ok / stale / absent / unknown（前端据此渲染「Webhook 正常/需修复」标签）
+        # Issue #6677：推送凭据健康与到期登记/最近校验（只读投影，零上游调用）
+        "push_credential_health": _push_health.get("push_credential_health") or "",
+        "expires_at": _push_health.get("expires_at") or "",
+        "checked_at": _push_health.get("checked_at") or "",
+        # Issue #4241: ok / stale / absent / unknown（前端据此渲染「Webhook 正常/需修复」标签）
         "webhook_state": _webhook_state_value,
         # Issue #3354: 透出失败步骤与可读原因，供前端「托管失败，点击重试」展示
         "host_step": _host_detail.get("step", ""),
@@ -1967,6 +2089,40 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 import re
 
 from src.kernel.repo_key import repo_key_candidates
+
+
+_META_CACHE_LOCK = threading.RLock()
+_META_CACHE_TTL = 45.0
+_META_CACHE_MAX = 512
+_META_CACHE: OrderedDict = OrderedDict()
+
+
+def _meta_cache_get(key):
+    import time as _t
+    with _META_CACHE_LOCK:
+        hit = _META_CACHE.get(key)
+        if hit is None:
+            return None, False
+        ts, val = hit
+        if (_t.monotonic() - ts) > _META_CACHE_TTL:
+            _META_CACHE.pop(key, None)
+            return None, False
+        _META_CACHE.move_to_end(key)
+        return val, True
+
+
+def _meta_cache_put(key, val):
+    import time as _t
+    now = _t.monotonic()
+    with _META_CACHE_LOCK:
+        _META_CACHE[key] = (now, val)
+        _META_CACHE.move_to_end(key)
+        stale = [k for k, (ts, _) in list(_META_CACHE.items()) if (now - ts) > _META_CACHE_TTL]
+        for k in stale:
+            _META_CACHE.pop(k, None)
+        while len(_META_CACHE) > _META_CACHE_MAX:
+            _META_CACHE.popitem(last=False)
+    return val
 
 
 _HOST_PARTIAL_TIMEOUT_SECONDS = 1800  # Issue #2126: 长期 partial 超时回收阈值（30 分钟）
@@ -1982,7 +2138,7 @@ def _host_partial_stale(updated_at: str, timeout: int = _HOST_PARTIAL_TIMEOUT_SE
         # Issue #2126: 存量数据/未知时间不得视为超时（Spec：空值视为未知，不做自动回收）
         return False
     try:
-        from src.api.time_utils import db_now_str
+        from src.kernel.time_utils import db_now_str
         return str(updated_at) <= db_now_str(-timeout)
     except Exception:
         return False
@@ -2011,3 +2167,7 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
             return ["token"]
         return ["bot"]
     return []
+
+
+
+add_subgroup_routes(router)

@@ -13,6 +13,8 @@
 from abc import ABC, abstractmethod
 
 from src.kernel.config import log
+# Issue #7632 CS1-14/CS2-05：三态 hook 查询解析与异常类共用 kernel 单点。
+from src.kernel.hook_lookup import CONFIG_URL_FIELD, hook_url, pick_hook_id
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import im as _im
 from src.kernel.ports import repos as _repos
@@ -113,6 +115,7 @@ class RepoCapability(ABC):
     #: Issue #5993 能力位：默认平台不具备归档读取/权限探针，适配器覆写方法并置 True。
     supports_fetch_archive: bool = False
     supports_permission_probe: bool = False
+    permission_probe_returns_role_dict: bool = False
     supports_assignee_member_check: bool = False
 
     def fetch_archive(self, owner: str, repo: str, branch: str = "",
@@ -431,14 +434,19 @@ class GenericVcsProvider(VCSProvider):
     def find_existing_webhook(self, api_token, owner, repo, webhook_url):
         """D42/S62 端口：查指向 webhook_url 的已有 webhook（id 或 None）。
 
-        FR-5.1 同语义：hooks 列表为空（token 权限不足）返回 None 不误判。
+        三态契约：返回 id = 命中；返回 None = 读到完整 hooks 列表且无匹配（空列表
+        代表尚无 hook，首次托管常态）；非列表响应、权限/网络错误抛出（无法判定——
+        权限不足由上游以状态码拒绝，不会被折成空列表）。命中同 URL 但响应缺 id
+        属于无法判定的畸形响应，与通用/GitHub/GitLab finder 同口径抛错，不得当成
+        「确认不存在」。
         """
         hooks = self._http("GET", f"/repos/{owner}/{repo}/hooks?per_page=100", api_token)
-        if not isinstance(hooks, list):
-            return None
-        ids = [h.get("id") for h in hooks if isinstance(h, dict)
-               and (h.get("url") == webhook_url or h.get("config", {}).get("url") == webhook_url)]
-        return ids[0] if ids else None
+        # Issue #7632 CS1-14：三态解析共用 kernel 单点，platform 只给匹配器。
+        return pick_hook_id(
+            hooks,
+            lambda h: (hook_url(h) == webhook_url
+                       or hook_url(h, CONFIG_URL_FIELD) == webhook_url),
+            label="find_existing_webhook", owner=owner, repo=repo)
 
     def fetch_repos_with_role(self, api_token) -> "list[dict]":
         """D42/S62 端口：拉用户仓库列表（含 is_admin 标注）。
@@ -565,16 +573,26 @@ class GenericVcsProvider(VCSProvider):
         resp = self._http("POST", f"/repos/{owner}/{repo}/hooks", api_token, _body)
         return int(resp.get("id", 0) or 0)
 
-    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url):
+    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url, webhook_secret=""):
         """D38/S58 端口：托管仓库 webhook 创建（bot token 鉴权）。
 
-        凭据形态由适配器内聚（D36 同款"能力/形态在适配器，调用方零分支"）：
-        Gitee 系 v5 password=bot_token；GitHub secret=""（存量语义）；
-        卡平台走基座 generic 形态。调用方（user/db 升级链）只传
-        (bot_token, owner, repo, url)，不感知平台。
+        凭据形态由适配器内聚（D36 同款"能力/形态在适配器，调用方零分支）：
+        Gitee 系 v5 password=webhook_secret；GitHub secret=webhook_secret（可空）。
+        调用方（user/db 升级链）只传 (bot_token, owner, repo, url[, secret])，不感知平台。
+
+        2026-12-19：新增 ``webhook_secret``。调用方**必须**给随机密钥——为空直接抛错
+        （fail-closed，禁止退化成 bot token 当 password），不再有 legacy 回落。
         """
+        secret = webhook_secret or self._require_rebuild_secret()
         return self.setup_webhook(bot_token, owner, repo, webhook_url,
-                                  webhook_secret=bot_token)
+                                  webhook_secret=secret)
+
+    @staticmethod
+    def _require_rebuild_secret() -> str:
+        """空密钥一律 fail-closed（无灰度）：禁止退化成访问凭据当 hook password。"""
+        raise RuntimeError(
+            "setup_repo_webhook: webhook_secret 为空（禁止用访问凭据充当 hook password；"
+            "调用方须生成仓库级随机密钥并落库）")
 
     def remove_webhook(self, api_token, owner, repo, hook_id):
         try:

@@ -15,8 +15,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import src.api.issues_center as issues_center
-import src.api.pipeline_config as pipeline_config
+import src.domains.runtime.issues_center as issues_center
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 import src.domains.mgmt.public as mgmt_public
 import src.domains.runtime.engine.service as engine_service

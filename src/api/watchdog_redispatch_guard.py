@@ -31,6 +31,7 @@ from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
+    QA_VERDICT_PASS_WITH_MUSTFIX,
     TERMINAL_ISSUE_STAGES,
     TERMINAL_TASK_STATUSES,
 )
@@ -185,7 +186,7 @@ def _resolve_scene_key(repo_key: str, issue_number):
     if not repo_key or not num:
         return None
     try:
-        from src.api.qa_gate import _issue_scene_key
+        from src.domains.runtime.qa_gate import _issue_scene_key
         return _issue_scene_key(repo_key, num)
     except Exception as exc:
         log.debug(f"[watchdog-redispatch] scene resolve failed "
@@ -328,7 +329,7 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
         last_failure = _payload_dict(last[7]) if len(last) > 7 and last[7] else {}
         last_duration = last[8] if len(last) > 8 else None
         try:
-            from src.api.qa_gate import evaluate_qa_conclusion
+            from src.domains.runtime.qa_gate import evaluate_qa_conclusion
             _eval = evaluate_qa_conclusion(
                 last_status, last_result or "", structured=last_structured,
                 failure_info=last_failure, exit_code=last_exit,
@@ -357,7 +358,8 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "criteria_source": "issue.stage", "external_block": False,
                 "qa_passed": False, "matched_marker": stage}
 
-    if last is not None and last_agent == "qa" and last_verdict == "pass":
+    if (last is not None and last_agent == "qa"
+            and last_verdict in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX)):
         return {"terminal": True, "reason": "qa_passed",
                 "criteria_source": f"pipeline.segment.seq={last[0]}",
                 "external_block": False, "qa_passed": True,
@@ -434,7 +436,7 @@ def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict
 def _qa_segment_verdict(row) -> str:
     """对一条 QA 流水线段做结论归一（pass / 其它），复用 qa_gate 单源判定。"""
     try:
-        from src.api.qa_gate import evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import evaluate_qa_conclusion
         structured = _payload_dict(row[4]) if len(row) > 4 and row[4] else None
         exit_code = row[6] if len(row) > 6 else None
         failure_info = _payload_dict(row[7]) if len(row) > 7 and row[7] else {}
@@ -491,7 +493,8 @@ def detect_unconsumed_artifacts(repo_key: str, issue_number,
             last_coding = max(last_coding, seq)
         elif agent == "qa":
             saw_qa = True
-            if seg_status == "completed" and _qa_segment_verdict(row) == "pass":
+            if (seg_status == "completed"
+                    and _qa_segment_verdict(row) in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX)):
                 last_qa_pass = max(last_qa_pass, seq)
     if saw_qa and last_coding and last_coding > last_qa_pass:
         return {"hit": True, "reason": UNREVIEWED_HEAD_REASON,

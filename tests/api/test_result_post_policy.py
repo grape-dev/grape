@@ -94,7 +94,7 @@ def _make_mock_open(captured, existing_comments=None):
 
 @pytest.fixture(autouse=True)
 def _clean_policy_env(monkeypatch):
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.delenv("GRAPE_RESULT_POST_POLICY", raising=False)
     monkeypatch.setattr(ep, "_RESULT_POST_POLICY_WARNED", False)
 
@@ -153,7 +153,7 @@ class TestPolicyReading:
         assert _result_post_policy() == expected
 
     def test_invalid_falls_back_strict_and_warns_once(self, monkeypatch):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         monkeypatch.setenv("GRAPE_RESULT_POST_POLICY", "weird")
         calls = []
         monkeypatch.setattr(ep.log, "warning", lambda *a, **k: calls.append(a))
@@ -282,7 +282,7 @@ class TestSuppressionLedger:
         assert len(recs) == 1, "同任务同文本重复抑制只记一条"
 
     def test_db_error_does_not_raise(self, monkeypatch):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         tid = "t_1545_dberr"
         _seed_task(tid=tid)
 
@@ -303,13 +303,13 @@ class TestSuppressionLedger:
 # =====================================================================
 
 class TestCallSitesExplicit:
-    # 路径按 arch 布局（Issue #699 起 src/api/event_pipeline.py、src/token_resolver.py 均为
+    # 路径按 arch 布局（Issue #699 起 src/domains/runtime/pipeline/event_pipeline.py、src/token_resolver.py 均为
     # sys.modules 别名 shim，实现分别在 domains/runtime/pipeline 与 kernel）。
     FILES = [
         "src/domains/runtime/pipeline/event_pipeline.py",
         "src/domains/runtime/engine/direct_executor.py",
         "src/domains/runtime/engine/service.py",
-        "src/api/pr_merged_sre_retry.py",
+        "src/domains/runtime/pr_merged_sre_retry.py",
         "src/kernel/token_resolver.py",
     ]
     NAMES = {"_post_result_to_issue", "_post_result_to_pr"}

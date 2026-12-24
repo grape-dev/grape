@@ -1,0 +1,89 @@
+{
+  "modules": [
+    {
+      "module": "org.audit",
+      "reason": "组织审计读接口，先跑 shadow 观察越权比例",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.member",
+      "reason": "成员读写接口存在未映射动作，补映射后再 enforce",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.observability",
+      "reason": "可观测性读接口范围推导依赖 org 上下文，先 shadow 校验 scope",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.repo",
+      "reason": "组织仓库生命周期接口含托管状态流转，先 shadow 校验",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.role",
+      "reason": "角色配置面经 BFF 显式守卫，全局层先 shadow 对齐",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.settings",
+      "reason": "组织设置写接口含凭据/默认档变更，先 shadow 观察",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "platform.scene_market",
+      "reason": "平台场景市场上架管理，先 shadow 核对平台管理员授权",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.autopilot",
+      "reason": "自动化任务触发面广，先 shadow 收集 deny 原因",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.code",
+      "reason": "代码读写/推送高影响面，先 shadow 验证 scope 与档位",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.issue",
+      "reason": "Issue 生命周期接口量大，先 shadow 观察越权比例",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.knowledge",
+      "reason": "知识库读写与发布动作未全部映射，先 shadow",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.pipeline",
+      "reason": "流水线只读入口，先 shadow 校验 runtime 进程凭据",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.pull_request",
+      "reason": "PR 合并/删除涉及凭据档位收窄，先 shadow 观察",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "repo.scene",
+      "reason": "项目场景应用会改仓库状态，先 shadow 校验 apply 权限",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "self.credential",
+      "reason": "本人凭据读写经显式守卫，全局层先 shadow 对齐",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "self.im",
+      "reason": "IM 渠道读写绑定会话身份，先 shadow 校验 self 作用域",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "self.runtime",
+      "reason": "Agent 运行时接口量最大，先 shadow 观察 deny 原因",
+      "review_on": "2027-03-31"
+    }
+  ]
+}

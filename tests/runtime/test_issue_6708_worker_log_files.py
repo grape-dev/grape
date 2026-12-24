@@ -22,6 +22,5 @@ class TestWorkerLogFiles:
 
         files = cleanup._worker_log_files()
 
-        assert str(logs_dir / "inproc.log") not in files      # handler 持有 → 排除
-        # 重定向目标（LOG_DIR 之外的 worker.log）不受排除影响，过滤是选择性的
+        assert str(logs_dir / "inproc.log") not in files
         assert os.path.join(str(tmp_path), "worker.log") in files

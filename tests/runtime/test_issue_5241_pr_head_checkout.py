@@ -1,12 +1,12 @@
 """Issue #5241：PR 优化场景（场景 B）预置 worktree 必须检出 PR head。
 
-背景：coding 承接 PR 优化时，服务端预置的 `feat/issue-N-pr-P` 工位分支从
-`origin/main` 创建（仅含旧内容），而 PR head 是另一个分支，Agent 直读读不到
-待修改文件，需手工 checkout。
+背景：coding 承接 PR 优化时，服务端预置的工位分支从 `origin/main` 创建
+（仅含旧内容），而 PR head 是另一个分支，Agent 直读读不到待修改文件，需手工
+checkout。
 
 修复后：
 1. 作者类（coding）带 pr_number 时，建树层解析 PR head（delivery_sha/ref 或
-   `pulls get`），`feat/issue-N-pr-P` 分支基于 PR head tip 创建；
+   `pulls get`），本地分支名对齐 PR head ref（Issue #6873）并基于 PR head tip 创建；
 2. 分支 tracking 指向 `origin/<PR head ref>`，不再指向 `origin/base`；
 3. worktree 标记落 `pr_head_available/ref/sha/head_check`，供 Agent Step 0 校验；
 4. PR head 无法解析/拉取时**显式告警降级**到基线（marker 记 degraded_unresolved +
@@ -103,14 +103,15 @@ def test_coding_pr_worktree_checked_out_at_pr_head(src_repo, monkeypatch):
 
 
 def test_coding_pr_branch_tracks_pr_head_ref(src_repo, monkeypatch):
-    """分支二：仍用独立 `feat/issue-N-pr-P` 分支，但基于 PR head tip 且 tracking PR head。"""
+    """分支二：本地分支名对齐 PR head ref（Issue #6873），并 tracking PR head。"""
     pr_sha = _commit(src_repo, "pr.txt", "pr-change\n", branch="feat/issue-5241")
     _fake_pr_head(monkeypatch, pr_sha, "feat/issue-5241")
 
     wt = repogit.ensure_issue_worktree(RK, "coding", ISSUE, pr_number=PR)
 
     branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
-    assert branch == f"feat/issue-{ISSUE}-pr-{PR}"
+    assert branch == "feat/issue-5241", \
+        "Issue #6873：PR 优化工位分支名必须等于 PR head ref"
     assert _upstream(wt) == "origin/feat/issue-5241", \
         "tracking 必须指向 PR head，而不是 origin/main"
     assert _git(["merge-base", "--is-ancestor", pr_sha, "HEAD"], wt).returncode == 0

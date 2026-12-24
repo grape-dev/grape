@@ -83,7 +83,7 @@ def _guard_count(seq):
 
 
 def _claim_guard(seq, issue_id="#3877"):
-    from src.api.event_store import claim_event_guard, update_event_guard_seq
+    from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
     assert claim_event_guard(REPO, issue_id, "coding")
     update_event_guard_seq(REPO, issue_id, "coding", seq)
 

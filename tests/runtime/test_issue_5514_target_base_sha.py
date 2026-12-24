@@ -64,7 +64,7 @@ def test_resolve_head_default_shape_unchanged(monkeypatch):
 
 
 def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "审查 PR #5514"}
@@ -80,7 +80,7 @@ def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
 
 
 def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -100,7 +100,7 @@ def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monke
 
 
 def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -108,8 +108,12 @@ def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
     evt = {"payload": payload}
     fields = apply_a2a_sha_authority(RK, 0, "coding", evt, payload)
 
+    # Issue #6874：既有快照本身即已解析的派发基准，PR base.sha 缺失时复用它，
+    # 不得把卡片改标 unresolved（否则下游误判无基线而重复实现）。
     assert fields["target_base_sha"] == BASE_OLD, "解析失败不得丢掉既有快照"
-    assert fields.get("target_base_sha_unresolved") is True
+    assert fields["target_base_sha_source"] == "existing_snapshot"
+    assert fields.get("target_base_sha_unresolved") is False
+    assert fields.get("target_base_sha_error") == ""
 
 
 # ---------------------------------------------------------------- env / prompt / merge
@@ -141,7 +145,7 @@ def test_prompt_declares_snapshot_basis_and_mismatch():
                     "target_base_sha": BASE_OLD, "target_base_ref": "weekly-mys"},
     }
     prompt = build_devops_agent_prompt(evt, [], "", [], agent_type="qa")
-    assert "目标 base sha（派发当刻快照" in prompt
+    assert "## Target base sha (snapshot at dispatch" in prompt
     assert BASE_OLD in prompt
     assert "base_sha_mismatch" in prompt
 
@@ -214,7 +218,7 @@ def test_capture_base_false_preserves_structure(monkeypatch):
 
 def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
     """QA Spec 3：对齐派发显式清空 mismatch/redispatch，保留 base_sha_snapshot 审计。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -235,7 +239,7 @@ def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
 
 def test_first_dispatch_unresolved_is_explicit(monkeypatch):
     """QA Spec 2：首次即解析失败 → 显式 unresolved 卡片态，不再静默派发空快照。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发"}

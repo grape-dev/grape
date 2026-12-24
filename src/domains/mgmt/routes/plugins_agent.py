@@ -22,6 +22,7 @@ Issue #4081（契约漂移可观测化，过渡期语义）：
 作用域约束：session_token 请求的 repo_key/agent_type 取自 token 本身，不接受
 越库上报；JWT/API Key 请求需显式携带 repo_key。
 """
+from src.kernel.audit.decorators import audited
 import logging
 
 from fastapi import APIRouter, Depends, Request
@@ -83,6 +84,7 @@ def _resolve_scope(user: dict, body_repo_key: str = "", body_agent_type: str = "
                  "comment-channel payload when the queue is unavailable. Always 200 - never "
                  "blocks the task core path. Session-token requests are repo/agent scoped by "
                  "the token itself."))
+@audited
 def report_missing(body: ReportMissingBody, user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.insight.observability import PLUGIN_MISSING_REPORT
     from src.domains.runtime.engine.plugin_state import collect_plugin_capabilities

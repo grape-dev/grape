@@ -120,6 +120,16 @@ _mg_db = _MgmtDbProxy()
 db = _mg_db
 
 
+def _authz_sync():
+    """authz 是可选内嵌能力；导入/执行失败都不能影响组织业务。"""
+    try:
+        from src.domains.authz import membership_sync
+        return membership_sync
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"authz membership_sync unavailable: {_e}")
+        return None
+
+
 def create_org(name: str, slug: str, owner_id: str, description: str = "",
                is_personal: int = 0, extra_fields: dict | None = None) -> dict | None:
     """创建组织并添加创建者为 owner。D105 第三批：org.id 用 uuid7_str 显式生成
@@ -155,6 +165,9 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
                 (org_id, owner_id)
             )
             db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.sync_owner(org_id, owner_id)
         org = get_org(org_id)
         if org and not is_personal:
             _seed_org_overview_basic(org)
@@ -190,6 +203,26 @@ def get_org_by_slug(slug: str) -> dict | None:
             return None
         cols = [d[0] for d in c.description]
         return dict(zip(cols, row))
+
+
+def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
+    """按载体仓反查组织 id（Issue #7632：孤儿行放行只认 DB 已记录的归属事实）。
+
+    ``organization.org_repo_key`` 是组织创建时写入的载体仓记录，是「该仓属于该组织」
+    的既有事实来源；``managed_repos.org_id`` 为空（托管失败/归属回收）时用它判定，
+    不引入新字段、也不采信请求体自报的 org_id。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return []
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT id FROM organization "
+            "WHERE LOWER(COALESCE(org_repo_key,''))=LOWER(?) AND COALESCE(id,'')<>''",
+            (rk,),
+        )
+        return [str(r[0]) for r in c.fetchall() if r and r[0]]
 
 
 def list_user_orgs(user_id: str) -> list[dict]:
@@ -265,7 +298,7 @@ def update_org(org_id: str, name: str | None = None,
         return c.fetchone() is not None
 
 
-def delete_org(org_id: str) -> bool:
+def delete_org(org_id: str, operator_id: str = "system") -> bool:
     """删除组织（个人组织不可删）。"""
     with db_lock:
         c = db.cursor()
@@ -279,6 +312,9 @@ def delete_org(org_id: str) -> bool:
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (org_id,))
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.purge_org(org_id, operator_id=operator_id)
         return True
 
 
@@ -310,7 +346,12 @@ def add_org_member(org_id: str, user_id: str, role: str = "member",
                 (org_id, user_id, role, invited_by)
             )
             db.commit()
-            return c.rowcount > 0
+            ok = c.rowcount > 0
+            if ok:
+                _sync = _authz_sync()
+                if _sync:
+                    _sync.sync_member(org_id, user_id, role)
+            return ok
     except Exception as e:
         log.warning(f"add_org_member failed: {e}")
         return False
@@ -325,7 +366,54 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
             (role, org_id, user_id)
         )
         db.commit()
-        return c.rowcount > 0
+        ok = c.rowcount > 0
+        if ok:
+            _sync = _authz_sync()
+            if _sync:
+                _sync.sync_member(org_id, user_id, role)
+        return ok
+
+
+def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:
+    """原子转移组织 owner：目标升 owner、原 owner 降 admin、organization.owner_id 同事务提交。
+
+    返回 ``ok`` / ``not_owner`` / ``target_not_member`` / ``target_is_owner``；
+    任何一步失败回滚，避免出现多 owner 或 owner_id 与成员角色不一致。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, current_owner_id))
+        row = c.fetchone()
+        if not row or row[0] != "owner":
+            return "not_owner"
+        c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+                  (org_id, target_user_id))
+        tr = c.fetchone()
+        if not tr:
+            return "target_not_member"
+        if tr[0] == "owner":
+            return "target_is_owner"
+        try:
+            c.execute("UPDATE org_member SET role='owner' WHERE org_id=? AND user_id=?",
+                      (org_id, target_user_id))
+            if c.rowcount == 0:
+                db.rollback()
+                return "target_not_member"
+            c.execute("UPDATE org_member SET role='admin' WHERE org_id=? AND user_id=?",
+                      (org_id, current_owner_id))
+            c.execute("UPDATE organization SET owner_id=? WHERE id=?", (target_user_id, org_id))
+            if c.rowcount == 0:
+                raise RuntimeError("ORGANIZATION_NOT_FOUND")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    sync = _authz_sync()
+    if sync:
+        sync.sync_member(org_id, target_user_id, "owner")
+        sync.sync_member(org_id, current_owner_id, "admin")
+    return "ok"
 
 
 def remove_org_member(org_id: str, user_id: str) -> bool:
@@ -347,6 +435,9 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
             (org_id, user_id)
         )
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.remove_member(org_id, user_id)
         return True
 
 
@@ -379,8 +470,26 @@ def get_personal_org_id(user_id: str) -> str:
         return str(row[0]) if row else ""
 
 
+def _read_personal_flag(org_id: str) -> bool:
+    """读组织个人标记的免锁通道（``reader("mgmt")``：短连接只读，不取进程级 db_lock）。"""
+    from src.kernel.bulk_read import reader
+
+    with reader("mgmt") as c:
+        c.execute(
+            "SELECT is_personal FROM organization WHERE id=?",
+            (org_id,)
+        )
+        row = c.fetchone()
+        return bool(row and row[0])
+
+
 def is_org_personal(org_id: str) -> bool:
-    """判断指定组织是否是个人组织。"""
+    """判断指定组织是否是个人组织。
+
+    写事务内（如 provisioning 刚写入组织行）必须走本函数：``db_lock`` 内的共享连接
+    才能看到同事务未提交的行。请求只读路径用 :func:`is_org_personal_read`，避免长事务
+    持锁时把只读请求一起排队。
+    """
     if not org_id:
         return False
     with db_lock:
@@ -391,6 +500,23 @@ def is_org_personal(org_id: str) -> bool:
         )
         row = c.fetchone()
         return bool(row and row[0])
+
+
+def is_org_personal_read(org_id: str) -> bool:
+    """判断指定组织是否是个人组织（只读免锁版本，供请求读路径使用）。"""
+    if not org_id:
+        return False
+    return _read_personal_flag(org_id)
+
+
+def org_exists(org_id: str) -> bool:
+    """判断组织是否仍存在；用于识别指向已删除组织的孤儿 org_id。"""
+    if not org_id:
+        return False
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
+        return c.fetchone() is not None
 
 
 def get_org_id_by_repo_key(repo_key: str) -> str:
@@ -504,13 +630,14 @@ def claim_org_provision_retry(org_id: str) -> bool:
 
 
 def get_managed_repo_binding(repo_key: str) -> dict | None:
-    """读取 managed_repos 的组织关联字段。"""
+    """读取 managed_repos 的组织关联字段（含 host_status，Issue #7632 待核对判定用）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
-            "COALESCE(analysis_branch,'') AS analysis_branch "
+            "COALESCE(analysis_branch,'') AS analysis_branch, "
+            "COALESCE(host_status,'') AS host_status "
             "FROM managed_repos WHERE repo_key=?",
             (repo_key,),
         )
@@ -545,6 +672,9 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
                 "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
                 "m.org_id, m.is_org_repo, m.linked_by, m.linked_at, m.created_at, "
                 "COALESCE(m.analysis_branch,'') AS analysis_branch, "
+                # Issue #7632：批量投影必须带上 host_status，否则列表页按
+                # webhook_id>0 判就绪，会把 webhook_pending 误判为可用（详情页却未就绪）。
+                "COALESCE(m.host_status,'') AS host_status, "
                 "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
                 "COALESCE(o.is_personal,0) AS org_personal "
                 "FROM managed_repos m LEFT JOIN organization o ON o.id = m.org_id "
@@ -574,11 +704,34 @@ def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
             "UPDATE managed_repos "
             "SET org_id=?, is_org_repo=1, linked_by=?, "
             "linked_at=COALESCE(NULLIF(linked_at, ''), datetime('now')) "
-            "WHERE repo_key=? AND COALESCE(org_id, '') IN ('', ?)",
+            "WHERE repo_key=? AND (COALESCE(org_id, '') IN ('', ?) "
+            "                      OR COALESCE(org_id, '') NOT IN "
+            "                         (SELECT id FROM organization))",
             (org_id, user_id, repo_key, org_id),
         )
         db.commit()
         return c.rowcount > 0
+
+
+def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
+    """把托管行的归属退回未归属（只改归属字段，不删行、不删凭据与历史数据）。
+
+    Issue #7632：webhook_id 不再清零——清零不可逆，重托管一旦失败（上游 5xx /
+    超时），本地 hook 记录已永久丢失，组织仓就此不可用。改为保留 id 并落
+    ``webhook_pending``（待与上游核对）：重托管路径的 find_webhook 对账决定复用
+    或重建，只有对账确认上游无 hook 才清 id（secret 始终保留为可恢复副本）。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET org_id='', is_org_repo=0, linked_by='', "
+            "linked_at='', host_status='webhook_pending', host_step='org_reclaim', "
+            "host_error='组织归属回收，webhook 待与上游核对', "
+            "host_updated_at=datetime('now') WHERE repo_key=? AND org_id=?",
+            (repo_key, org_id),
+        )
+        db.commit()
+        return int(c.rowcount or 0)
 
 
 def clear_org_repo_flag(repo_key: str, org_id: str) -> int:
@@ -728,6 +881,10 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
         return "not_hosted"
     current_org = str(row[0] or "")
     current_is_org_repo = int(row[1] or 0)
+    if current_org and not org_exists(current_org):
+        # 孤儿归属（组织已删除）：视为未归属，允许当前组织重绑。
+        current_org = ""
+        current_is_org_repo = 0
     target_org_id = str(org_id)
     force_org_repo = bool(is_org_repo) and not current_is_org_repo
     if current_org == target_org_id and not force_org_repo:
@@ -757,8 +914,13 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             ).fetchone()
             if not row:
                 return "not_hosted"
-            latest_org = str(row[0] or "")
+            latest_org_raw = str(row[0] or "")
+            latest_org = latest_org_raw
             latest_is_org_repo = int(row[1] or 0)
+            if latest_org and not org_exists(latest_org):
+                # 孤儿归属（组织已删除）：视为未归属，允许重绑。
+                latest_org = ""
+                latest_is_org_repo = 0
             force_org_repo = bool(is_org_repo) and not latest_is_org_repo
             if latest_org == target_org_id and not force_org_repo:
                 return "already_bound"
@@ -781,7 +943,7 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                 "analysis_branch=COALESCE(NULLIF(?, ''), analysis_branch) "
                 "WHERE repo_key=? AND COALESCE(org_id, 0)=?",
                 (target_org_id, int(bool(is_org_repo)), user_id,
-                 str(analysis_branch or ""), repo_key, latest_org),
+                 str(analysis_branch or ""), repo_key, latest_org_raw),
             )
             if c.rowcount <= 0:
                 db.rollback()

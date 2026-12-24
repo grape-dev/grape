@@ -7,13 +7,13 @@
 
 本契约把「双前缀等价」钉死：
 - 两条 POST 路径都注册且指向**同一 endpoint**（禁止复制实现造成行为漂移）；
-- 两路径均不返回 405；未配 `GRAPE_FARO_UPSTREAM` 时均 503 且响应体一致；
+- 两路径均不返回 405；未配 `GRAPE_FARO_UPSTREAM` 时均 204 + `X-Grape-Faro: disabled`；
 - 跨源 403、超限 413 分支两路径行为一致（前缀不同不得绕过安全语义）；
 - 配置上游时 204 透传对两前缀等价；
 - GET 两个前缀都不是上报通道：`/api/faro/collect` 走 `api/` 前缀兜底 404，
   `/faro/collect` 命中 SPA 兜底 200 HTML（既有页面语义，不在本单范围）；
 - `api/` 前缀的其他未注册路径仍 404（兜底语义不漂移）；
-- 访问日志把两前缀的 feature-off 503 都记为 debug，不升级为 ERROR。
+- 访问日志里两前缀的 feature-off 请求（204）不出现 ERROR/警告级记录。
 """
 import pytest
 from fastapi import FastAPI
@@ -48,21 +48,21 @@ def test_both_prefixes_registered_on_same_endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
-def test_post_never_405_and_disabled_503(monkeypatch, path):
-    """核心回归：POST 不再 405；未配上游时两路径均 503 且响应体一致。"""
+def test_post_never_405_and_disabled_204(monkeypatch, path):
+    """核心回归：POST 不再 405；未配上游时两路径均 204 + 可识别 header（Issue #6619）。"""
     client = TestClient(_spa_app(monkeypatch, upstream=None))
     r = client.post(path, content=b"{}", headers={"content-type": "application/json"})
-    assert r.status_code == 503, f"{path} 应 503 disabled（未配 GRAPE_FARO_UPSTREAM）"
-    assert r.text == '{"error":"faro relay disabled"}'
+    assert r.status_code == 204, f"{path} 应 204 disabled（未配 GRAPE_FARO_UPSTREAM）"
+    assert r.headers["X-Grape-Faro"] == "disabled"
 
 
-def test_disabled_bodies_identical_across_prefixes(monkeypatch):
-    """两路径 503 响应体逐字节一致（等价性，而非各自实现凑巧同码）。"""
+def test_disabled_headers_identical_across_prefixes(monkeypatch):
+    """两路径 disabled 响应头等价（等价性，而非各自实现凑巧同码）。"""
     client = TestClient(_spa_app(monkeypatch, upstream=None))
     a = client.post("/faro/collect", content=b"{}", headers={"content-type": "application/json"})
     b = client.post("/api/faro/collect", content=b"{}", headers={"content-type": "application/json"})
-    assert a.status_code == b.status_code == 503
-    assert a.text == b.text
+    assert a.status_code == b.status_code == 204
+    assert a.headers["X-Grape-Faro"] == b.headers["X-Grape-Faro"] == "disabled"
 
 
 @pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
@@ -165,8 +165,8 @@ def _install_middleware(app):
 
 @pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
 @pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
-def test_feature_off_503_logged_debug_for_both_prefixes(install, path, monkeypatch, caplog):
-    """未配上游时两前缀的 503 访问日志都降为 debug，不升级为 ERROR（feature-off 噪音）。"""
+def test_feature_off_not_logged_as_error(install, path, monkeypatch, caplog):
+    """未配上游时两前缀都回 204：访问日志不得出现 ERROR/警告（feature-off 不是事故）。"""
     import logging
 
     app = _spa_app(monkeypatch, upstream=None)
@@ -176,10 +176,7 @@ def test_feature_off_503_logged_debug_for_both_prefixes(install, path, monkeypat
     with caplog.at_level(logging.DEBUG, logger="devops-bot"):
         r = client.post(path, content=b"{}", headers={"content-type": "application/json"})
 
-    assert r.status_code == 503
-    records = [rec for rec in caplog.records
-               if path in rec.getMessage() and "status=503" in rec.getMessage()]
-    assert len(records) == 1, [(rec.levelname, rec.getMessage()) for rec in records]
-    assert records[0].levelno == logging.DEBUG, (records[0].levelname, records[0].getMessage())
-    assert not any(rec.levelno >= logging.ERROR for rec in caplog.records), \
-        [(rec.levelname, rec.getMessage()) for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert r.status_code == 204
+    bad = [rec for rec in caplog.records
+           if path in rec.getMessage() and rec.levelno >= logging.WARNING]
+    assert not bad, [(rec.levelname, rec.getMessage()) for rec in bad]

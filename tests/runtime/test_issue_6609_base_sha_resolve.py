@@ -102,14 +102,14 @@ def test_resolve_failure_returns_explicit_error_never_default_branch():
 
     no_branch = resolve_target_base_sha(RK)
     assert no_branch["target_base_sha"] == ""
-    assert no_branch["target_base_sha_error"] == "target_branch_unresolved"
+    assert no_branch["target_base_sha_error"] == "no_associated_pr"
 
     not_found = resolve_target_base_sha(
         RK, target_branch=BRANCH,
         branch_resolver=lambda repo_key, branch: {
             "sha": "", "error": "target_branch_not_found"})
     assert not_found["target_base_sha"] == ""
-    assert not_found["target_base_sha_error"] == "target_branch_not_found"
+    assert not_found["target_base_sha_error"] == "no_associated_pr"
 
 
 # ---------------------------------------------------------------- dispatch
@@ -128,7 +128,7 @@ def test_build_pr_number_zero_uses_branch_tip(monkeypatch):
 
 
 def test_apply_pr_zero_unresolved_refresh_marks_redispatch(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _tip_resolver(monkeypatch)
     payload = {"issue_number": "6609", "context": "建 PR 派发",
@@ -147,7 +147,7 @@ def test_apply_pr_zero_unresolved_refresh_marks_redispatch(monkeypatch):
 
 
 def test_apply_pr_zero_existing_snapshot_is_last_resort(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _tip_resolver(monkeypatch, sha="", error="target_branch_not_found")
     payload = {"issue_number": "6609", "context": "建 PR 派发",
@@ -161,24 +161,29 @@ def test_apply_pr_zero_existing_snapshot_is_last_resort(monkeypatch):
 
 
 def test_apply_pr_zero_empty_payload_stays_skipped():
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     assert apply_a2a_sha_authority(RK, 0, "coding", {}, {"context": "x"}) == {}
 
 
-def test_apply_pr_zero_non_build_card_stays_skipped(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+def test_apply_pr_zero_non_build_card_marks_not_applicable(monkeypatch):
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
-    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不写 base 快照/unresolved。
+    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不解析 base——
+    # Issue #7177 起显式写 not_applicable，而不是留空或 unresolved。
     monkeypatch.setattr(
-        "src.api.a2a_dispatch._target_branch_for_base_sha",
+        "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
     payload = {"issue_number": "6609", "context": "QA 审查"}
     evt = {"payload": payload, "issue_id": "#6609"}
     fields = apply_a2a_sha_authority(RK, 0, "qa", evt, payload)
 
-    assert fields == {}
-    assert "target_base_sha_unresolved" not in payload
+    assert fields["target_base_sha_not_applicable"] is True
+    assert fields["target_base_sha_source"] == "not_applicable"
+    assert fields["target_base_sha_unresolved"] is False
+    assert fields["target_base_sha_error"] == ""
+    assert "target_base_sha_unresolved" not in payload or \
+        payload["target_base_sha_unresolved"] is False
 
 
 def test_event_echo_surfaces_base_snapshot_and_error():
@@ -236,7 +241,7 @@ def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
 
 def test_resolve_endpoint_returns_sha_and_backfills(monkeypatch):
     import src.domains.runtime.routes.webhook as webhook
-    from src.api import event_store
+    from src.domains.runtime import event_store
 
     class _Scope:
         resolved = True

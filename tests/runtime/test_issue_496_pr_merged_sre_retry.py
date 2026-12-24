@@ -37,7 +37,7 @@ def _clean():
 
 
 def _mk_event(status="failed", result="场景绑定的引擎全部离线（scene=scene-496, agent=sre）"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(_REPO, "pull_request_merged", title="fix: #496 t", issue_id="#496",
                        agent_type="sre", summary="PR #496 已合并", status=status,
                        result=result, scene_id="scene-496", entity_type="pull_request")
@@ -67,7 +67,7 @@ class TestPRMergedSRERetry:
     @pytest.fixture(autouse=True)
     def _setup(self):
         _clean()
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         mod._reset_registry()
         yield
         _clean()
@@ -75,7 +75,7 @@ class TestPRMergedSRERetry:
 
     def test_T1_exhausted_marks_result_keeps_failed(self, monkeypatch):
         """引擎持续离线 → 耗尽后 result 追加终止说明，状态保持 failed。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         seq = _mk_event()
         monkeypatch.setattr(es, "get_scene_pool_engine_ids",
@@ -91,7 +91,7 @@ class TestPRMergedSRERetry:
 
     def test_T2_recovery_redispatches(self, monkeypatch):
         """引擎恢复 → 事件复位 running 并重新入队。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -115,7 +115,7 @@ class TestPRMergedSRERetry:
 
     def test_T3_only_pr_merged_sre_scheduled(self):
         """非 pull_request_merged 或非 sre → 不调度。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         assert mod.schedule_pr_merged_sre_retry(**_params(0)) is False
         p = _params(1, evt={"type": "issue_comment"})
         assert mod.schedule_pr_merged_sre_retry(**p) is False
@@ -127,7 +127,7 @@ class TestPRMergedSRERetry:
 
     def test_T4_taken_over_skips_redispatch(self, monkeypatch):
         """事件已复位 running（被人工重派等）→ 不重复派发。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
         seq = _mk_event(status="running", result="")
@@ -160,7 +160,7 @@ class TestPRMergedSRERetry:
         monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 0)
         monkeypatch.setattr(es, "get_scene_pool_engine_ids",
                             lambda *a, **kw: None)
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         monkeypatch.setattr(mod, "schedule_pr_merged_sre_retry", _fake_schedule)
 
         attrs = {"action": "merge", "target_branch": "branch-496", "iid": 91,
@@ -195,7 +195,7 @@ class TestPRMergedSRERetry:
         monkeypatch _schedule_attempt 为 no-op：仅验证去重语义，
         不挂真实 threading.Timer（避免测试进程残留长定时器）。
         """
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         monkeypatch.setattr(mod, "_schedule_attempt", lambda *a, **kw: None)
         p = _params(12345)
         assert mod.schedule_pr_merged_sre_retry(**p) is True
@@ -204,7 +204,7 @@ class TestPRMergedSRERetry:
     def test_T7_broadcast_backend_fallback_opencode(self, monkeypatch):
         """T7 审查修复回归：plugin 广播 + engine_id=0 + backend 为空 →
         兜底 "opencode" 入队，不 raise（与 run_pipeline 广播分支语义一致）。"""
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
         seq = _mk_event()

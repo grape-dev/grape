@@ -124,14 +124,19 @@ def test_idle_engine_unclaimed_gets_one_grace_then_claim_succeeds(monkeypatch):
 
     svc._check_stale_queued_tasks()
 
-    status, _rt, errors, _rid = _row("t_i5360_claim")
-    assert status == "queued", f"空闲引擎存在时硬窗口命中 unclaimed 应先宽限，实际 {status}"
-    assert svc._UNCLAIMED_GRACE_MARKER in (errors or ""), (
-        f"必须持久化宽限标记，实际 errors={errors!r}")
-    assert _wake_calls, "授予宽限时必须主动触发 claim 拉取"
-
-    got = svc.claim_by_tag("coding", 53601)
-    assert got and got["id"] == "t_i5360_claim", f"宽限后本机/远端应能认领，实际 {got!r}"
+    status, _rt, errors, rid = _row("t_i5360_claim")
+    # Issue #7400：服务端补偿只投递 bound-claim 身份（不代替引擎认领——认领后没有
+    # 执行器会悬空），目标引擎据此自行原子认领并执行；投递后仍由一次性宽限兜底。
+    assert status == "queued", f"补偿投递阶段任务应保持 queued，实际 {status}"
+    assert int(rid or 0) == 0
+    assert _wake_calls, "补偿投递时必须定向唤醒目标引擎"
+    _wakes = lc.take_directed_wake([53601])
+    assert _wakes and _wakes[0]["task_id"] == "t_i5360_claim", (
+        f"应向目标引擎投递 bound claim 身份，实际 {_wakes!r}")
+    got = svc.claim_by_tag("coding", 53601,
+                           expected_task_id=_wakes[0]["task_id"],
+                           expected_event_seq=_wakes[0]["event_seq"])
+    assert got and got["id"] == "t_i5360_claim", f"目标引擎应能按身份认领，实际 {got!r}"
     assert _row("t_i5360_claim")[0] == "running", "认领后应转 running 进入执行通道"
 
 
@@ -141,6 +146,8 @@ def test_grace_exhausted_without_claimer_fails_with_clear_reason(monkeypatch):
     from src.domains.runtime.engine import service as svc
 
     _healthy(monkeypatch)
+    # 隔离 #7400 服务端补偿，覆盖「真无 claimer」时宽限用尽的既有语义。
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
     _mk_engine(53602, tag="coding")
     _mk_task("t_i5360_dead", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
@@ -157,6 +164,8 @@ def test_grace_exhausted_without_claimer_fails_with_clear_reason(monkeypatch):
     assert "未被认领" in (errors or ""), f"文案应为未被认领，实际 {errors!r}"
     assert "Issue #5360" in (errors or ""), (
         f"判死原因必须说明已复查/宽限，实际 {errors!r}")
+    assert "[unclaimed_grace]" in (errors or "") and "exhausted" in (errors or ""), (
+        f"用尽态必须保留两态可辨标记，实际 {errors!r}")
 
 
 # ===== 3. all_busy 不覆盖：不宽限，首个硬窗口直接判死 =====
@@ -188,6 +197,8 @@ def test_selector_track_gets_one_grace_then_fails(monkeypatch):
     import src.domains.runtime.engine.engine_select as es
 
     _healthy(monkeypatch)
+    # 隔离 #7400 服务端补偿，覆盖 selector 宽限两态语义。
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
     # 空闲引擎存在（unclaimed）→ selector 轨应复用分类尺子后给一次宽限。

@@ -137,10 +137,10 @@ class TestExistingWebhookSelfHeal:
         ("", True, "rebuild"),
         # owner 模式且密钥可校准 → 复用
         ("known-secret", True, "reuse"),
-        # 路径 A 但残留路径 B 密钥（密码不一致）→ 先删后建
-        ("stale-secret", False, "rebuild"),
-        # 路径 A 且无密钥 → 同 bot token 的旧 hook 可复用
-        ("", False, "reuse"),
+        # 路径 A 且库内已有密钥 → 复用（上游错位的存量由轮换引擎按回读修复）
+        ("stale-secret", False, "reuse"),
+        # 路径 A 且无密钥 → 2026-12-19（无灰度）改为删旧重建（新随机密钥收敛）
+        ("", False, "rebuild"),
     ])
     def test_decision(self, stored_secret, owner_mode, expected):
         # Issue #5374 把 #5464 的决策表并入唯一实现 `resolve_webhook_reuse`
@@ -185,6 +185,8 @@ class TestRepairHostUnbindResidue:
             return 654
 
         monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: "owner-token")
+        # 无托管人 → 会先过认领闸门；本用例只验残留 hook 的重建路径
+        monkeypatch.setattr(repos_mod, "_claim_allowed", lambda *a, **k: True)
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com/webhook/gitcode")
@@ -789,7 +791,7 @@ class TestHostRepoStaleRcIntegration:
         from src.domains.mgmt.auth import credential_resolver as CR
         from src.domains.insight import public as insight
         from src.api import session_store
-        from src.api import onboarding
+        from src.domains.runtime import onboarding
 
         user = {"id": 5464, "username": "i5464u"}
         seen = {"deleted": [], "invites": [], "hooks": []}

@@ -104,7 +104,7 @@ def _seed_issue_state(repo_key, issue_id, stage="coding"):
 
 
 def _headers(repo_key):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i4341-{uuid.uuid4().hex}", repo_key=repo_key,
         agent_type="coding", user_id="")
@@ -339,7 +339,7 @@ def _seed_task(task_id, repo_key, issue_id, seq):
 
 
 def _task_headers(task_id, repo_key):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tk = auth_token.issue_session_token(session_key=task_id, repo_key=repo_key,
                                         agent_type="coding", user_id="")
     return {"Authorization": f"Bearer {tk}"}

@@ -1,0 +1,18 @@
+{
+  "schema": "proj-qa/differential-fixture/v1",
+  "name": "claim_unresolved",
+  "why": "PR 声称修复 credential 提示，但被审树所指路径命中 0，应判 REJECT",
+  "dirs": {
+    "head": {
+      "files": {
+        "build_news_report.py": "def render(items):\n    return '\\n'.join(items)\n"
+      }
+    }
+  },
+  "claim": ["credential"],
+  "claim_path": ["build_news_report.py"],
+  "expect": {
+    "exit": 5,
+    "result": "claim_unresolved"
+  }
+}

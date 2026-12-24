@@ -10,14 +10,26 @@
       <div class="beta__step-title">{{ t('step_basic') }}</div>
       <div class="beta__field">
         <label>{{ t('lbl_platform') }} <span class="beta__req">*</span></label>
-        <select v-model="form.fAccountType">
+        <select v-model="form.fAccountType" :disabled="verifyLocked">
           <option v-if="!platformOptions.length" value="" disabled>…</option>
           <option v-for="p in platformOptions" :key="p.provider" :value="p.provider">{{ p.name }}</option>
         </select>
       </div>
       <div class="beta__field">
         <label>{{ t('lbl_username') }} <span class="beta__req">*</span></label>
-        <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')" />
+        <div class="beta__code-row">
+          <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')"
+                 :disabled="verifyLocked" />
+          <!-- Issue #6300 A 档：用我的渠道账号验证——走一次 OAuth 只取身份，
+               回调后服务端签发核验凭据，页面自动填渠道与账号名并锁定。
+               按钮与邮箱验证码按钮同款小按钮（beta__code-btn），放输入框右侧。 -->
+          <button v-if="!verifyLocked" type="button" class="beta__code-btn"
+                  :disabled="verifying || !form.fAccountType"
+                  @click="startVerify">{{ t('btn_verify_short') }}</button>
+        </div>
+        <p v-if="verifyLocked" class="beta__hint beta__hint--ok">
+          {{ t('verify_locked', { platform: accountPlatformName }) }}
+        </p>
         <p v-if="accountCheckStatus === 'not_found'" class="beta__hint beta__hint--error">
           {{ t('err_account_not_found', { platform: accountPlatformName }) }}
         </p>
@@ -335,7 +347,7 @@ const identities = [
   { type: 'opc', icon: '💼', key: 'id_opc', descKey: 'id_opc_desc' },
   { type: 'other', icon: '📋', key: 'id_other', descKey: 'id_other_desc' },
 ]
-const educationOpts = ['edu_bachelor', 'edu_master', 'edu_phd', 'opt_other']
+const educationOpts = ['edu_bachelor', 'edu_master', 'edu_phd', 'edu_teacher', 'opt_other']
 const majorOpts = ['major_cs', 'major_ai', 'major_ds', 'major_ee', 'major_stem', 'major_business', 'opt_other']
 const companySizeOpts = ['size_1_10', 'size_11_50', 'size_51_200', 'size_201_1000', 'size_1000_plus']
 const roleOpts = ['role_dev', 'role_architect', 'role_pm', 'role_pjm', 'role_mgmt', 'opt_other']
@@ -405,6 +417,11 @@ const emailConfigured = ref(null)
 const codeSending = ref(false)
 const codeCooldown = ref(0)
 const emailVerifyMessage = ref('')
+// Issue #6300 A 档：归属核验态
+const verifying = ref(false)
+const verifyLocked = ref(false)
+const verifyToken = ref('')
+// B 档多绑定时保持手填（不替用户猜），不引入未渲染的选择状态
 let codeTimer = null
 
 // 语言包：zh 永远装载（提供提交用规范文本），当前语言用于显示
@@ -610,8 +627,42 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
+  // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
+  // 登录态 token 取主应用同源共享的 localStorage('token')，以 Bearer 头
+  // 同源请求；未登录无 token → 401 → 静默降级手填路径（与匿名语义一致）。
+  async function _verifiedIdentities() {
+    let token = ''
+    try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式 */ }
+    return fetch('/api/auth/beta-apply/verified-identities', {
+      headers: token ? { 'Authorization': 'Bearer ' + token } : {},
+    })
+  }
   const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
+  // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
+  const vTok = params.get('verify_token')
+  if (vTok) {
+    pendingVerifyLogin.value = params.get('verify_login') || ''
+    consumeVerifyToken(vTok, params.get('verify_provider') || platform || '')
+    return   // 凭据路径短路：不再读 prefill/登录预填（互斥）
+  }
+  // Issue #6300 B 档：浏览器已有平台登录态 → 取该账号已绑定身份自动带入
+  // （只在有登录态时成功；匿名/未登录静默跳过=手填路径）。
+  try {
+    const r = await _verifiedIdentities()
+    if (r.ok) {
+      const d = await r.json()
+      const items = (d && d.identities) || []
+      if (items.length === 1) {
+        // 单一绑定：自动带入并锁定（多绑定不猜——保持手填，用户自己选）
+        form.fAccountType = items[0].provider
+        form.fAccountName = items[0].username
+        verifyLocked.value = true
+        // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
+        verifyToken.value = ''
+      }
+    }
+  } catch (e) { /* 未登录/接口异常：静默走手填 */ }
   const prefillTicket = params.get('prefill_ticket')
   if (platform) form.fAccountType = platform
   // #3054 加固后用户名不再走 URL（XSS 面）；白名单拦截时服务端签发一次性
@@ -648,6 +699,7 @@ function startCooldown(sec) {
 const _SUBMIT_ERROR_KEYS = {
   REASON_REQUIRED: 'err_reason',
   BETA_APPLY_USERNAME_NOT_FOUND: 'err_username_not_found',
+  CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
 }
 
 // 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
@@ -733,6 +785,41 @@ function buildSurveyData() {
   return null
 }
 
+// Issue #6300 A 档：「用我的渠道账号验证」——弹窗走 OAuth（mode=verify，
+// 只取身份不建号不落会话）；回调重定向回本页并带 verify_token 参数。
+function startVerify() {
+  verifying.value = true
+  // 当前页跳转（非弹窗）：授权完成后回调 302 回本页带 verify_token，
+  // onMounted 读取并锁定——弹窗模式需要 postMessage 协议，申请页不做。
+  fetch('/api/auth/login/' + encodeURIComponent(form.fAccountType) + '?mode=verify', {
+    headers: { 'Content-Type': 'application/json' },
+  })
+    .then((r) => r.json())
+    .then((d) => {
+      if (d && d.redirect_url) window.location.href = d.redirect_url
+      else {
+        verifying.value = false
+        showToast(t('err_verify_start'))
+      }
+    })
+    .catch(() => {
+      verifying.value = false
+      showToast(t('err_verify_start'))
+    })
+}
+
+// 回调带凭据回页：验签前的本地消费——锁定渠道与账号名（提交时随表单带凭据）。
+function consumeVerifyToken(tok, provider) {
+  verifyToken.value = tok
+  if (provider) form.fAccountType = provider
+  form.fAccountName = pendingVerifyLogin.value || form.fAccountName
+  verifyLocked.value = true
+}
+
+// OAuth 回调把 login 放进 URL hash（#6300 由服务端 redirect 的
+// verify_login 参数携带，与 token 一起）——与 prefill 同读法。
+let pendingVerifyLogin = ref('')
+
 function submitForm() {
   const accountName = form.fAccountName.trim()
   const email = form.fEmail.trim()
@@ -761,6 +848,9 @@ function submitForm() {
     phone: form.fPhone.trim(),
     reason: form.fReason.trim(),
     surveyData,
+    // Issue #6300：归属核验凭据（A 档签发）；B 档登录预填标记为空 token
+    // 但 verified 判定在服务端按提交账号与登录预填一致性处理。
+    verifyToken: verifyToken.value || '',
   }
   fetch('/api/settings/beta-apply/submit', {
     method: 'POST',
@@ -923,6 +1013,9 @@ function submitForm() {
 }
 .beta__hint--field {
   margin: 0 0 var(--s-3) 0;
+}
+.beta__hint--ok {
+  color: var(--c-success);
 }
 .beta__hint--error {
   color: var(--c-danger);

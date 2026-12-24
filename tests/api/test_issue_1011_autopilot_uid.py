@@ -138,7 +138,7 @@ class TestCreateUpdate:
     def test_create_uid_mode_upgrades(self, env, monkeypatch):
         conn, user = env
         monkeypatch.setattr(ap, "check_repo_access", lambda *a, **k: None)
-        body = ap.CreateTaskBody(name="i1011_task", instruction="x",
+        body = ap.CreateTaskBody(name="i1011_task", repo_key="gitcode:a/b", instruction="x",
                                  engine_runtime_uids=[UID_A, UID_B])
         resp = ap.create_task(body, user)
         row = conn.execute("SELECT engine_runtime_uids, engine_runtime_ids FROM autopilot_tasks WHERE id=?", (resp["id"],)).fetchone()
@@ -149,7 +149,7 @@ class TestCreateUpdate:
         conn, user = env
         monkeypatch.setattr(ap, "check_repo_access", lambda *a, **k: None)
         rids = _rids(conn)
-        body = ap.CreateTaskBody(name="i1011_task", instruction="x",
+        body = ap.CreateTaskBody(name="i1011_task", repo_key="gitcode:a/b", instruction="x",
                                  engine_runtime_ids=[rids["i1011-a"]])
         resp = ap.create_task(body, user)
         row = conn.execute("SELECT engine_runtime_uids, engine_runtime_ids FROM autopilot_tasks WHERE id=?", (resp["id"],)).fetchone()
@@ -159,7 +159,7 @@ class TestCreateUpdate:
         conn, user = env
         monkeypatch.setattr(ap, "check_repo_access", lambda *a, **k: None)
         rids = _rids(conn)
-        body = ap.CreateTaskBody(name="i1011_task", instruction="x",
+        body = ap.CreateTaskBody(name="i1011_task", repo_key="gitcode:a/b", instruction="x",
                                  engine_runtime_uids=[UID_A], engine_runtime_ids=[rids["i1011-a"]])
         with pytest.raises(HTTPException) as ei:
             ap.create_task(body, user)

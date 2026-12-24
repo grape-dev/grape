@@ -31,15 +31,15 @@ def _read(rel: str) -> str:
 def test_uc8_knowledge_read_candidates_live():
     """UC8：知识读侧前缀不一致实弹——库中行存 gitcode: 前缀，读侧传裸键/
     异前缀（github:）均能命中（修复前精确匹配 → 静默丢注入）。"""
-    from src.api.knowledge import _query_knowledge_obs
+    from src.domains.mgmt.knowledge import _query_knowledge_obs
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE agent_shared_knowledge (id INTEGER PRIMARY KEY, repo_key TEXT, "
                  "scope TEXT, agent_type TEXT, issue_num INTEGER, status TEXT, archived INTEGER, "
                  "obs_key TEXT, content_hash TEXT, name TEXT)")
     conn.execute("INSERT INTO agent_shared_knowledge (repo_key, scope, status, archived, obs_key, content_hash) "
                  "VALUES ('gitcode:o/r', 'baseline', 'accepted', 0, 'obs/k1', 'h1')")
-    with patch("src.api.knowledge.db", conn), \
-         patch("src.api.knowledge.db_lock", threading.RLock()):
+    with patch("src.domains.mgmt.knowledge.db", conn), \
+         patch("src.domains.mgmt.knowledge.db_lock", threading.RLock()):
         # 裸键入参命中前缀行
         assert _query_knowledge_obs("o/r", "baseline", "", 0) == ("obs/k1", "h1")
         # 异前缀入参命中

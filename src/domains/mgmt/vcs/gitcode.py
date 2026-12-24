@@ -93,10 +93,6 @@ class GitCodeProvider(GenericVcsProvider):
     def setup_webhook(self, api_token, owner, repo, webhook_url, webhook_secret=""):
         return _repos.setup_webhook(api_token, owner, repo, webhook_url, webhook_password=webhook_secret)
 
-    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url):
-        # D38/S58：存量形态 v5 password=bot_token（形态在适配器，调用方零分支）
-        return _repos.setup_webhook(bot_token, owner, repo, webhook_url, webhook_password=bot_token)
-
     def remove_webhook(self, api_token, owner, repo, hook_id):
         try:
             _repos.remove_webhook(api_token, owner, repo, int(hook_id))

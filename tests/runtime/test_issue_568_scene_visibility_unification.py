@@ -31,7 +31,7 @@ from src.api.db_setup import init_database  # noqa: E402
 init_database()
 
 from src.domains.runtime.routes.webhook import _scene_node_check, _refresh_issue_scene_after_handoff  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
 
 REPO_A = "gitcode:i568/repo-a"   # issue 归属仓库（场景归属）
 REPO_B = "gitcode:i568/repo-b"   # 会话 token 绑定仓库（repo 作用域 miss）
@@ -105,8 +105,8 @@ def _seed_agent_task(session_key, repo_key, issue_id):
 
 def _no_file_or_market_fallback():
     """屏蔽 market/pipelines 兜底（确定性复现 repo 作用域 miss / 404）。"""
-    return patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
-           patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None)
+    return patch("src.domains.mgmt.pipeline_config._load_pipelines_file", return_value={}), \
+           patch("src.domains.mgmt.pipeline_config._load_official_scene_from_market", return_value=None)
 
 
 # ===== 1. 两路节点集合一致 =====
@@ -142,7 +142,7 @@ def test_nodes_consistent_official_fallback_source():
     # 两路均兜底到 pipelines.json default（or 语义）→ 一致节点集合
     a2a = _scene_node_check(REPO_A, ISSUE_NO, "vod")
     assert a2a["scene_id"] == "nope-i568-scene"
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     fallback_cfg = get_pipeline_config("nope-i568-scene", repo_key=REPO_A)
     assert a2a["nodes"] == (fallback_cfg or {}).get("nodes") or []
 
@@ -240,7 +240,7 @@ def test_refresh_issue_scene_after_handoff_updates_binding():
     from src.domains.runtime.pipeline.event_pipeline import _resolve_scene_id
     assert _resolve_scene_id(REPO_A, f"#{ISSUE_NO}") == SID
     # 刷新后的 scene_id 可查且节点有效
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     cfg = get_pipeline_config(SID, repo_key=REPO_A)
     assert [n["id"] for n in cfg["nodes"]] == ["vod", "issue", "coding", "qa"]
 
@@ -264,7 +264,7 @@ def test_cross_pipeline_handoff_target_scene_not_found():
     # the existence gate is stubbed open here.
 
     with patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo", return_value=True), \
-         patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
+         patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=None):
         res = _cross_pipeline_handoff(
             REPO_A, str(ISSUE_NO), "nope-i568-scene", "vod",
             {}, "", None, "", "i568/repo-a", "i568")
@@ -276,7 +276,7 @@ def test_cross_pipeline_handoff_refreshes_issue_scene():
     from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
     _seed_scene(REPO_A, SID, NODES)
     _seed_issue(REPO_A, ISSUE_NO, "stale-i568-scene")
-    with patch("src.api.event_store.append_event", return_value=1), \
+    with patch("src.domains.runtime.event_store.append_event", return_value=1), \
          patch("src.api.event_bus.get_event_bus", side_effect=RuntimeError("no bus in test")), \
          patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline", side_effect=None):
         res = _cross_pipeline_handoff(

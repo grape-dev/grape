@@ -30,7 +30,7 @@ COMMENTS_PATH = f"/api/git-repo/{OWNER}/{REPO}/issues/55/comments"
 
 def _issue_token(repo_key: str = f"gitcode:{OWNER}/{REPO}") -> str:
     """签发真实会话级 tk_ token（与生产链路同构：幂等层按 token 派生 repo_key）。"""
-    from src.api.auth_token import issue_session_token
+    from src.kernel.auth_sdk.auth_token import issue_session_token
     return issue_session_token(session_key="sess-2084-test", repo_key=repo_key,
                                agent_type="vod", user_id=0)
 

@@ -156,12 +156,15 @@ def test_p9_github_column_path_regression():
 
 # ──────────────── ⑥ 存量列回落（live-w10 实锤场景） ────────────────
 
-def test_p9_gitee_legacy_column_fallback_true():
-    """⑥ gitee（空卡列平台）rc 单表无凭据、但旧列 bot_gitee_token 有值
-    （live-w10 存量数据形态：老部署无 rc 表、凭据落旧列）→ True。
+def test_p9_gitee_legacy_column_not_trusted():
+    """⑥ gitee（空卡列平台）历史列不再采信：单一事实源 = rc 单表。
 
-    修复前恒 False（终态口径只查 rc，存量列数据失真——与白名单行式化
-    「行式双读存量列」同教训）。"""
+    旧契约（P9）允许「rc 无行但 bot_gitee_token 有值 → has_bot_token=True」。
+    Issue #6876 收敛后该回落被删除，理由是可执行性：运行侧 ``RepoBotToken`` 对
+    空卡列平台直接返回空（token_resolver：卡列空 = 无物理列），存量值只能靠
+    D106 回填迁入 rc 后才可用。若列表仍报 True，用户会看到「有凭据」而任务
+    拿不到令牌 —— 与判定侧 is_hosted=False 同样自相矛盾。
+    """
     rk = _iso("gitee")
     _seed("gitee", rk, col_token="p9_legacy_gitee_tok")
     client = _client()
@@ -170,22 +173,22 @@ def test_p9_gitee_legacy_column_fallback_true():
         assert r.status_code == 200, r.text[:300]
         hit = [x for x in r.json()["repos"] if x["repo_key"] == rk]
         assert hit, f"仓库应在列表: {r.json()['repos'][:2]}"
-        assert hit[0]["has_bot_token"] is True, \
-            "gitee 存量列（bot_gitee_token）有值应经回落路径判 True"
+        assert hit[0]["has_bot_token"] is False, \
+            "终态平台历史列不采信（与判定/运行同源），存量值须回填 rc 才可见"
     finally:
         client.app.dependency_overrides.clear()
         _cleanup(rk)
 
 
-def test_p9_gitee_legacy_column_token_value_via_get_bot_token():
-    """⑥b get_bot_token_by_repo 对 gitee 存量列同样取得到值（同一读序实现）。"""
+def test_p9_gitee_legacy_column_token_not_returned_by_get_bot_token():
+    """⑥b get_bot_token_by_repo 对 gitee 历史列不返回值（与存在性同一读序）。"""
     from src.domains.mgmt.user.db import get_bot_token_by_repo
     rk = _iso("gitee")
     _seed("gitee", rk, col_token="p9_legacy_gitee_tok2")
     try:
         owner, name = rk.split(":", 1)[1].split("/")
-        assert get_bot_token_by_repo(owner, name) == "p9_legacy_gitee_tok2", \
-            "取值接口应与存在性判定同一读序（存量列回落）"
+        assert get_bot_token_by_repo(owner, name) == "", \
+            "取值与存在性必须同一读序：历史列不采信时不得返回值"
     finally:
         _cleanup(rk)
 

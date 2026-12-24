@@ -23,7 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
@@ -50,12 +50,15 @@ def _clean():
 
 @pytest.fixture
 def api_user():
-    from src.api.deps import require_no_session_token, require_no_session_token_or_admin
+    from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+                              require_runtime_read)
     user = {"id": "u6678", "username": "tester"}
     app.dependency_overrides[require_no_session_token] = lambda: user
     app.dependency_overrides[require_no_session_token_or_admin] = lambda: user
+    app.dependency_overrides[require_runtime_read] = lambda: user
     yield user
-    for dep in (require_no_session_token, require_no_session_token_or_admin):
+    for dep in (require_no_session_token, require_no_session_token_or_admin,
+                require_runtime_read):
         app.dependency_overrides.pop(dep, None)
 
 

@@ -262,7 +262,7 @@ class TestIdempotencyAndGuard:
         assert row[4] in ("", None), "no-op 路径不得写入补偿归因"
 
     def test_guard_released_and_dedup_unblocked(self):
-        from src.api.event_store import claim_event_guard, update_event_guard_seq
+        from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
         _insert_event(19412, status="running")
         _insert_task("task-1938-m", 19412, status="dispatched")
         assert claim_event_guard(REPO, "#1938", "coding")

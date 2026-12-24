@@ -172,10 +172,15 @@ def test_company_org_view_int_org_id_visible():
     assert "t3167-company-cred" in {d["name"] for d in devices["devices"]}
 
 
-def test_company_org_view_strict_isolation_kept():
-    """非个人组织严格隔离不回归：其他组织的 int org_id 引擎仍不可见。"""
+def test_owner_personal_engine_visible_across_orgs():
+    """个人档跟人走：属主在团队组织视图能看到自己的个人引擎，其他人看不到。"""
     from src.domains.mgmt.routes.settings import get_agent_runtimes
     _create_cred("t3167-other-cred", "t3167-engine-other", "user", _PERSONAL_ORG)
 
     names = {rt["name"] for rt in get_agent_runtimes(user=_user(str(_COMPANY_ORG)))["runtimes"]}
-    assert "t3167-engine-other" not in names, "非个人组织不得看到其他组织引擎"
+    assert "t3167-engine-other" in names, "属主应能看到自己的个人引擎"
+    stranger = {"id": 999, "username": "stranger", "auth_type": "jwt",
+                "org_id": str(_COMPANY_ORG)}
+    names_stranger = {rt["name"] for rt in
+                      get_agent_runtimes(user=stranger)["runtimes"]}
+    assert "t3167-engine-other" not in names_stranger, "其他人的个人引擎不可见"

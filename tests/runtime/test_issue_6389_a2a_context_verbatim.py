@@ -16,7 +16,7 @@ HEAD_SHA = "d7b86e8e79447502d183e8430f868890991ea73c"
 
 
 def _seed_event(context: str, pr_number: str = "22") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
@@ -38,7 +38,7 @@ def _event_payload(seq: int) -> dict:
 
 def test_bare_comment_id_context_survives_handoff_verbatim(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": HEAD_SHA, "ref": "feat/issue-22", "reason": ""})
@@ -59,7 +59,7 @@ def test_bare_comment_id_context_survives_handoff_verbatim(monkeypatch):
 
 def test_head_sha_and_comment_id_are_not_cross_rewritten(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": HEAD_SHA, "ref": "feat/issue-22", "reason": ""})
@@ -83,7 +83,7 @@ def test_head_sha_and_comment_id_are_not_cross_rewritten(monkeypatch):
 def test_verdict_guard_head_reads_delivery_sha_not_stale_context(monkeypatch):
     """context 原样保留后，下游门禁必须读权威 delivery_sha 而非正文旧 head。"""
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import _event_head_sha
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",

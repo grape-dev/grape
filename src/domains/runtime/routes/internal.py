@@ -9,6 +9,7 @@ MgmtServiceRemote / InsightServiceRemote 调用。
 服务端一律用 Local 实现（get_local_service），否则 remote 模式下会 HTTP 回环自调用。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, HTTPException
 
@@ -36,6 +37,7 @@ async def list_events(repo_key: str, limit: int = 50) -> list:
 
 
 @router.post("/events/status-counts", operation_id="runtime_events_status_counts", include_in_schema=False)
+@audited
 async def get_event_status_counts(body: dict) -> dict:
     """供 RuntimeServiceRemote.get_event_status_counts() 调用。"""
     return {"rows": _get_local("runtime").get_event_status_counts(
@@ -43,6 +45,7 @@ async def get_event_status_counts(body: dict) -> dict:
 
 
 @router.post("/events/search", operation_id="runtime_events_search_internal", include_in_schema=False)
+@audited
 async def search_events(body: dict) -> dict:
     """供 RuntimeServiceRemote.search_events() 调用。"""
     return _get_local("runtime").search_events(
@@ -51,6 +54,7 @@ async def search_events(body: dict) -> dict:
 
 
 @router.post("/events/seq-page", operation_id="runtime_events_seq_page_internal", include_in_schema=False)
+@audited
 async def event_seq_page(body: dict) -> dict:
     """供 RuntimeServiceRemote.event_seq_page() 调用（Issue #5394）。"""
     page = _get_local("runtime").event_seq_page(
@@ -89,6 +93,7 @@ async def list_engine_tags(runtime_id: int, enabled_only: int = 1) -> dict:
 
 
 @router.post("/agent-sessions/row", operation_id="runtime_agent_session_row", include_in_schema=False)
+@audited
 async def get_agent_session_row(body: dict) -> dict:
     """供 RuntimeServiceRemote.get_agent_session_row() 调用（repo_keys 走 body）。"""
     return {"row": _get_local("runtime").get_agent_session_row(
@@ -102,6 +107,7 @@ async def get_credential_health_rows() -> list:
 
 
 @router.post("/tasks/inflight-count", operation_id="runtime_tasks_inflight_count", include_in_schema=False)
+@audited
 async def get_inflight_task_count(body: dict) -> dict:
     """供 RuntimeServiceRemote.get_inflight_task_count() 调用（repo_keys 走 body）。"""
     return {"count": _get_local("runtime").get_inflight_task_count(body.get("repo_keys") or [])}
@@ -135,6 +141,7 @@ async def get_issue_card(repo_key: str, issue_number: str) -> dict:
 
 
 @router.post("/issues/{repo_key}/{issue_number}/state", operation_id="runtime_issue_state_update", include_in_schema=False)
+@audited
 async def update_issue_state(repo_key: str, issue_number: int, body: dict) -> dict:
     """供 RuntimeServiceRemote.update_issue_state() 调用。"""
     return _get_local("runtime").update_issue_state(repo_key, issue_number, body)
@@ -196,12 +203,14 @@ async def get_meta_namespace(namespace: str) -> dict:
 
 
 @router.post("/tasks/batch", operation_id="runtime_tasks_batch", include_in_schema=False)
+@audited
 async def get_tasks_batch(body: dict) -> list:
     """N11 批量任务摘要（列表页一屏一次）。"""
     return _get_local("runtime").get_tasks_batch(list((body or {}).get("task_ids") or []))
 
 
 @router.post("/stats/tasks", operation_id="runtime_stats_tasks", include_in_schema=False)
+@audited
 async def get_task_stats(body: dict) -> dict:
     """N12 任务聚合统计。"""
     body = body or {}
@@ -218,6 +227,7 @@ async def business_table_counts(user_id: str) -> dict:
 
 @router.post("/reconcile-engine-references", operation_id="runtime_reconcile_engine_refs",
              include_in_schema=False)
+@audited
 async def reconcile_engine_references(body: dict) -> dict:
     """N15 引擎引用对账（跨域写；幂等可重放）。"""
     body = body or {}
@@ -228,6 +238,7 @@ async def reconcile_engine_references(body: dict) -> dict:
 
 @router.post("/transfer-user-business-data", operation_id="runtime_transfer_user_data",
              include_in_schema=False)
+@audited
 async def transfer_user_business_data(body: dict) -> dict:
     """N16 占位账号合并：本域业务数据归属转移（幂等）。"""
     body = body or {}
@@ -236,6 +247,7 @@ async def transfer_user_business_data(body: dict) -> dict:
 
 
 @router.post("/xwrite/apply", operation_id="runtime_xwrite_apply", include_in_schema=False)
+@audited
 async def xwrite_apply(body: dict) -> dict:
     """N13 跨域写补偿应用（幂等键必填；action 白名单）。"""
     from src.domains.runtime import public as _rt

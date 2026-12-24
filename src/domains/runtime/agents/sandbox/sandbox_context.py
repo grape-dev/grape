@@ -103,6 +103,7 @@ def build_context(task: dict) -> SandboxContext:
             clone_identity_error = str(e)
             log.warning(f"build_context: clone username resolve failed ({repo_full_name}): {e}")
 
+    from src.domains.runtime.public import runtime_info_platform
     return SandboxContext(
         task_id=task.get("id") or "",
         issue_id=task.get("issue_id") or "",
@@ -116,7 +117,7 @@ def build_context(task: dict) -> SandboxContext:
         sandbox_provider=task.get("sandbox_provider") or "",
         template_id=_ri.get("template_id") or "",
         provider_id=_ri.get("provider_id") or 0,
-        platform=_ri.get("platform") or "",
+        platform=runtime_info_platform(_ri),
         skill_name=task.get("skill") or "",
         skill_id=task.get("skill_id") or 0,
         repo_url=repo_url,

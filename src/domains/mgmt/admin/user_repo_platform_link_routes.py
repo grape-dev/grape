@@ -1,5 +1,6 @@
 """UserRepoPlatformLink（用户↔代码托管平台）：GET 只读；DELETE=用户禁用（不动凭据）。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter
 
@@ -48,6 +49,7 @@ def get_user_link(user_id: str, repo_provider: str, admin: dict = Depends(requir
 
 
 @router.delete("/{user_id}/{repo_provider}", summary="用户禁用该平台（写 disabled_by_user，不删凭据）")
+@audited
 def disable_platform(user_id: str, repo_provider: str, admin: dict = Depends(require_admin)):
     from src.domains.platform.public import on_platform_disabled
 

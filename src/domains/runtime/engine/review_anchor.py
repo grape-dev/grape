@@ -158,7 +158,7 @@ def record_anchor_observation(seq, key: str, obs: dict) -> None:
     if not seq or not key or not isinstance(obs, dict):
         return
     try:
-        from src.api.event_store import merge_event_payload
+        from src.domains.runtime.event_store import merge_event_payload
         merge_event_payload(int(seq), {key: obs})
     except Exception as e:  # noqa: BLE001 - 观测落库失败不阻断派发
         log.warning(f"review anchor: merge event payload failed seq={seq} key={key}: {e}")

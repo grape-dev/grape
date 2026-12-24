@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.api.pipeline_status import (
+from src.domains.runtime.pipeline_status import (
     STATUS_COMPLETED,
     STATUS_RUNNING,
     compute_node_statuses,

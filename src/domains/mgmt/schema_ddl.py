@@ -820,10 +820,23 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now')),
     UNIQUE(user_id, engine_type))"""),
+    ("grape_t_system_llm_credentials", """CREATE TABLE IF NOT EXISTS grape_t_system_llm_credentials (
+    id TEXT PRIMARY KEY,
+    engine_type VARCHAR(64) NOT NULL DEFAULT 'common',
+    provider VARCHAR(64) NOT NULL,
+    api_key_enc TEXT NOT NULL,
+    base_url VARCHAR(512) DEFAULT '',
+    model VARCHAR(128) DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    created_by VARCHAR(64) DEFAULT '',
+    updated_by VARCHAR(64) DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(engine_type))"""),
     ("grape_t_sandbox_templates", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_templates (
     id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL DEFAULT '', -- uid-guard: allow FK to grape_t_sandbox_provider_config.id (mgmt.public resolves it with WHERE id=%s; settings JOINs t.provider_id = pc.id); the column name refers to the provider's id — not a platform slug, not the template row id
     name VARCHAR(255) NOT NULL,
-    provider VARCHAR(64) NOT NULL,
     template_id VARCHAR(255) NOT NULL,
     alias VARCHAR(255) DEFAULT '',
     description VARCHAR(512) DEFAULT '',
@@ -833,6 +846,7 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     enabled INTEGER DEFAULT 1,
     last_check_at VARCHAR(64) DEFAULT '',
     last_check_status VARCHAR(32) DEFAULT '',
+    template_uid VARCHAR(36) DEFAULT NULL,
     last_check_error VARCHAR(512) DEFAULT '',
     created_at VARCHAR(64) NOT NULL,
     updated_at VARCHAR(64) NOT NULL,
@@ -1000,6 +1014,82 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot (
 """
 
 
+# ===== 组织上下文快照正文（Issue #6570：脱离单实例磁盘，读侧 DB 优先）=====
+# 每条 manifest 条目一行正文；hash 用于读取时校验 DB/本地一致性。
+# content 用 MEDIUMTEXT：单文件预算 64KB + 截断标注会超过 TEXT 的 65,535 字节上限。
+_ORG_CONTEXT_SNAPSHOT_FILE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
+    snapshot_id  TEXT NOT NULL DEFAULT '',        -- 关联 grape_t_org_context_snapshot.id
+    rel          TEXT NOT NULL DEFAULT '',        -- manifest 相对路径（org-context/...）
+    section      TEXT NOT NULL DEFAULT '',        -- l0/l1/l2/l3/knowledge
+    size         INTEGER NOT NULL DEFAULT 0,
+    hash         TEXT NOT NULL DEFAULT '',        -- sha256(正文)
+    content      MEDIUMTEXT NOT NULL DEFAULT '',
+    created_at   TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (snapshot_id, rel)
+)
+"""
+
+
+# ===== grape-context targets and scheduling queue =====
+_GRAPE_CONTEXT_TARGET_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    base_branch TEXT,
+    publish_state TEXT NOT NULL DEFAULT '',
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    aggregate_state_json TEXT NOT NULL DEFAULT '{}',
+    evolution_fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_GRAPE_CONTEXT_UNIT_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_unit (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unit_key TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    force_flag INTEGER NOT NULL DEFAULT 0,
+    source_ref_json TEXT NOT NULL DEFAULT '{}',
+    source_hash TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    generated_json TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '',
+    aggregate_delta_json TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (target_key, kind, unit_key)
+)
+"""
+
+_GRAPE_CONTEXT_WEBHOOK_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_webhook (
+    id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    event_header TEXT NOT NULL DEFAULT '',
+    delivery_id TEXT NOT NULL,
+    payload_json MEDIUMTEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, delivery_id)
+)
+"""
+
 # ===== Issue #2150：组织上下文（brief/policy/decision）存储 =====
 # 每 org 每 kind 仅 1 条 active：由发布事务内行锁降级旧 active 实现（MySQL 无部分唯一索引）。
 # 正文直接落 content 列（上下文片段，非知识库正文，后者走 file_path/obs_key 索引）。
@@ -1099,13 +1189,15 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
 # route-level default is env-tunable
 # (GRAPE_INSTALL_HOST_DEFAULT_MAX_INSTANCES in routes/install.py).
 INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
+#: 机器池平台的默认值：DDL 默认值与 routes/install.py 显式 INSERT 共用（单源）。
+INSTALL_HOST_DEFAULT_PLATFORM = "devbox"
 _INSTALL_HOSTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
     id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增——同 patrol_findings 等新表硬性要求）
     name               TEXT NOT NULL DEFAULT '',
     credential_id      INTEGER NOT NULL DEFAULT 0,  -- uid-guard: allow machine-pool local FK to runtime_credentials.id (same column convention as agent_runtimes.credential_id; not a cross-process uid carrier)
     max_instances      INTEGER NOT NULL DEFAULT {INSTALL_HOST_DEFAULT_MAX_INSTANCES},
-    platform           TEXT NOT NULL DEFAULT 'devbox',
+    platform           TEXT NOT NULL DEFAULT '{INSTALL_HOST_DEFAULT_PLATFORM}',
     enabled            INTEGER NOT NULL DEFAULT 1,
     current_instances  INTEGER NOT NULL DEFAULT 0,
     last_install_at    TEXT NOT NULL DEFAULT '',

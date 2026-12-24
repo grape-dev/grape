@@ -4,12 +4,14 @@ import logging
 import os
 import threading
 import time
+import weakref
 from typing import Any, Callable, Iterator
 
 from ..types import (
     ExecutionMode, Capability, CredentialMode, CommandResult,
     ExecHandle, HealthStatus, UnsupportedCapability,
 )
+from src.kernel.git_limits import resolve_clone_timeout
 from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase,
     HEALTH_FAILURE_CHECKER, HEALTH_FAILURE_UNREACHABLE,
@@ -18,6 +20,49 @@ from .cloud_base import (
 from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id  # noqa: F401
 
 log = logging.getLogger(__name__)
+
+# [B2 数值来源登记 · 闸二条件] devbox 维护命令超时秒数——命名常量替代裸字面量。
+# 来源：沿用 devbox 沙箱维护链（bash 检查/DNS 修复/公网探测/env 探针/工作区状态与刷新等）
+# 的历史实测值（15/5/10/15/30/10）；环境变量可覆盖（与 agent.py _ACP_PROBE_TIMEOUT 同惯例，
+# 5~600s 合法窗，30s 级维护命令与 10s 级探针同窗放宽）。
+def _maint_timeout(raw_env: str, default: float) -> float:
+    raw = (os.environ.get(raw_env) or '').strip()
+    try:
+        val = float(raw) if raw else default
+        if 5 <= val <= 600:
+            return val
+        log.warning(f"{raw_env}={raw!r} out of 5~600s, using default {default}s")
+    except ValueError:
+        log.warning(f"{raw_env}={raw!r} not numeric, using default {default}s")
+    return default
+
+_MAINT_CMD_TIMEOUT = _maint_timeout("DEVBOX_MAINT_CMD_TIMEOUT", 15)
+_MAINT_BASH_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_BASH_CHECK_TIMEOUT", 5)
+_MAINT_DNS_FIX_TIMEOUT = _maint_timeout("DEVBOX_MAINT_DNS_FIX_TIMEOUT", 10)
+_MAINT_NET_PROBE_TIMEOUT = _maint_timeout("DEVBOX_MAINT_NET_PROBE_TIMEOUT", 15)
+_MAINT_GIT_OP_TIMEOUT = _maint_timeout("DEVBOX_MAINT_GIT_OP_TIMEOUT", 30)
+_MAINT_ORIGIN_CHECK_TIMEOUT = _maint_timeout("DEVBOX_MAINT_ORIGIN_CHECK_TIMEOUT", 10)
+
+# 同 repo 的工作区更新/克隆串行化——两个任务在同一工作区互踩的代价
+# 高于少量排队。锁按 repo_key 弱引用持有：有等待者的 key 复用同一把锁，队列排空后
+# 条目随最后一个引用消失，长驻 worker 的锁表不随处理过的 repo 数增长。
+_REPO_CLONE_LOCKS: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+    weakref.WeakValueDictionary())
+_REPO_CLONE_LOCKS_GUARD = threading.Lock()
+
+_GIT_ASKPASS_SCRIPT = (
+    '#!/bin/sh\ncase "$1" in\nUsername*) echo "$GIT_BOT_USERNAME";; \n'
+    'Password*) echo "$GIT_BOT_TOKEN";; \nesac\n'
+)
+
+
+def _repo_clone_lock(key: str) -> threading.Lock:
+    with _REPO_CLONE_LOCKS_GUARD:
+        lock = _REPO_CLONE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_CLONE_LOCKS[key] = lock
+        return lock
 
 
 class DevBoxSandbox(CloudSandboxBase):
@@ -45,6 +90,10 @@ class DevBoxSandbox(CloudSandboxBase):
         grape_cli_token: str = "",
         engine_type: str = "",
         state_reporter=None,
+        # 台账 attribution：每个状态上报都会把该值写进 grape_t_cloud_sandboxes.provider_id，
+        # 而认领容量闸、僵尸箱回收、吊销级联、平台列改名跟随都按这列定位 Provider。
+        # 缺省 0 会让台账行无归属，Provider 的 max_sandboxes 就数不到自己在跑的箱。
+        provider_id: "int | str" = 0,
     ):
         super().__init__(
             issue_id=issue_id,
@@ -54,6 +103,7 @@ class DevBoxSandbox(CloudSandboxBase):
             user_id=user_id,
             engine_type=engine_type,
             state_reporter=state_reporter,
+            provider_id=provider_id,
         )
         self._devbox = devbox_client
         self._template = template
@@ -113,7 +163,7 @@ class DevBoxSandbox(CloudSandboxBase):
             return
         cmds = self._sandbox.commands
 
-        def _safe_run(cmd: str, timeout: float = 15, check: bool = False):
+        def _safe_run(cmd: str, timeout: float = _MAINT_CMD_TIMEOUT, check: bool = False):
             handle = cmds.run(cmd, background=True, timeout=timeout)
             try:
                 return handle.wait(check=check)
@@ -125,12 +175,14 @@ class DevBoxSandbox(CloudSandboxBase):
                     handle._events = None
                 return handle.wait(check=check)
 
-        _bash_check = _safe_run("test -x /bin/bash && echo ok || echo missing", timeout=5)
+        _bash_check = _safe_run("test -x /bin/bash && echo ok || echo missing",
+                                 timeout=_MAINT_BASH_CHECK_TIMEOUT)
         if "ok" not in (getattr(_bash_check, 'stdout', '') or ""):
             log.warning(f"[devbox] /bin/bash missing or not executable, creating wrapper")
             try:
                 self._sandbox.files.write("/tmp/bash_wrapper", "#!/bin/sh\nexec /bin/sh \"$@\"\n")
-                _safe_run("cp /tmp/bash_wrapper /bin/bash && chmod +x /bin/bash", timeout=5)
+                _safe_run("cp /tmp/bash_wrapper /bin/bash && chmod +x /bin/bash",
+                          timeout=_MAINT_BASH_CHECK_TIMEOUT)
             except Exception as _be:
                 log.warning(f"[devbox] create /bin/bash wrapper failed: {_be}")
 
@@ -140,30 +192,34 @@ class DevBoxSandbox(CloudSandboxBase):
             'echo "nameserver 223.5.5.5" > /etc/resolv.conf && '
             'echo "nameserver 119.29.29.29" >> /etc/resolv.conf && '
             'echo "nameserver 8.8.8.8" >> /etc/resolv.conf',
-            timeout=10,
+            timeout=_MAINT_DNS_FIX_TIMEOUT,
         )
         r = _safe_run(
             "curl -s --connect-timeout 5 -o /dev/null -w '%{http_code}' https://pypi.tuna.tsinghua.edu.cn/simple/ ",
-            timeout=15,
+            timeout=_MAINT_NET_PROBE_TIMEOUT,
         )
         if "200" not in (getattr(r, 'stdout', '') or ""):
             raise RuntimeError(f"devbox sandbox public network unreachable: {getattr(r, 'stdout', '')}")
         log.info(f"[devbox] DNS fixed, public network OK for {self._sandbox_id}")
 
-        r = _safe_run("which python3 2>/dev/null || which python 2>/dev/null", timeout=5)
+        r = _safe_run("which python3 2>/dev/null || which python 2>/dev/null",
+                        timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _py = (getattr(r, 'stdout', '') or '').strip() or 'python3'
-        r = _safe_run(f"{_py} --version 2>&1", timeout=5)
+        r = _safe_run(f"{_py} --version 2>&1",
+                       timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _py_ver = (getattr(r, 'stdout', '') or getattr(r, 'stderr', '') or '').strip()
         if not _py_ver:
             raise RuntimeError("Python not found in devbox sandbox (tried python3/python)")
         log.info(f"[devbox] Python detected: {_py} ({_py_ver})")
 
-        r = _safe_run("df -m --output=avail /tmp | tail -1", timeout=5)
+        r = _safe_run("df -m --output=avail /tmp | tail -1",
+                       timeout=_MAINT_BASH_CHECK_TIMEOUT)
         _avail_mb = 0
         try:
             _avail_mb = int((getattr(r, 'stdout', '') or '0').strip())
-        except Exception:
-            pass
+        except (TypeError, ValueError) as _de:
+            log.warning(f"[devbox] disk-space probe unparsable, treating as 0MB: {_de}")
+            _avail_mb = 0
         if _avail_mb < 300:
             raise RuntimeError(
                 f"devbox sandbox disk space insufficient: {_avail_mb}MB available on /tmp, "
@@ -196,7 +252,7 @@ class DevBoxSandbox(CloudSandboxBase):
         self._sandbox.files.write(path, content)
 
     def get_home(self) -> str:
-        r = self._sandbox.commands.run("echo $HOME", timeout=5, background=True, check=False).wait(check=False)
+        r = self._sandbox.commands.run("echo $HOME", timeout=_MAINT_BASH_CHECK_TIMEOUT, background=True, check=False).wait(check=False)
         return getattr(r, "stdout", "").strip() or "/root"
 
     def upload_skill(self, obs_url: str) -> None:
@@ -241,38 +297,144 @@ class DevBoxSandbox(CloudSandboxBase):
     def _clone_repo(self) -> None:
         if not self._sandbox or not self._repo_url or not self._bot_token:
             return
+        _lock = _repo_clone_lock(getattr(self, "repo_key", "") or self._repo_url or self._REPO_DIR)
+        with _lock:
+            self._clone_repo_locked()
+
+    def _ensure_git_askpass(self) -> None:
+        """fetch 与 clone 共用一份 askpass；接管/回连时 /tmp 可能已无此脚本。"""
+        self._sandbox.files.write("/tmp/_git_askpass.sh", _GIT_ASKPASS_SCRIPT)
+        self.run_cmd("chmod +x /tmp/_git_askpass.sh", timeout=5)
+
+    def _clone_repo_locked(self) -> None:
         import shlex as _shlex
-        # 幂等检查——已 clone 则跳过
+        # 已有工作区（接管/回连同一沙箱）走增量更新，避免重建整棵历史。
         _ec, _out = self.run_cmd(f"test -d {self._REPO_DIR}/.git && echo exists", timeout=5)
         if "exists" in _out:
-            log.info(f"[devbox] repo already cloned at {self._REPO_DIR}, skip")
-            return
+            _outcome = self._refresh_workspace()
+            if _outcome != "rebuild":
+                return
+            # fetch 在干净工作树上失败（远端分支删除/浅历史损坏）→ 清理后重 clone。
+            self.run_cmd(f"rm -rf {_shlex.quote(self._REPO_DIR)}",
+                         timeout=_MAINT_GIT_OP_TIMEOUT)
         # 写 GIT_ASKPASS 脚本——git 调用时从环境变量读用户名与 token（都不落脚本/命令行）
         # 用户名不能写死 "bot"：gitee 的 clone_auth=basic_password 要求真实账号名，
         # 由 executor 经 clone_endpoint.clone_username 派生后传进来（GIT_BOT_USERNAME）。
-        _askpass_script = '#!/bin/sh\ncase "$1" in\nUsername*) echo "$GIT_BOT_USERNAME";; \nPassword*) echo "$GIT_BOT_TOKEN";; \nesac\n'
-        self._sandbox.files.write("/tmp/_git_askpass.sh", _askpass_script)
-        # P1-1 修复：走 run_cmd（background=True + 重连），不走 cmds.run
-        self.run_cmd("chmod +x /tmp/_git_askpass.sh", timeout=5)
+        self._ensure_git_askpass()
         self.run_cmd(
             'git config --global user.name "Grape Bot" && '
             'git config --global user.email "bot@grape.local"',
             timeout=10,
         )
         branch_arg = f"-b {_shlex.quote(self._work_branch)}" if self._work_branch else ""
-        _clone_ec, _clone_out = self.run_cmd(
-            # 2>&1 必须留：run_cmd 只回 stdout，而 git 的错误（DNS/TLS/401/
-            # 不可达）全部写 stderr。缺了它，现场只剩 `exit=128 output=`，
-            # 无法归因（event #267 复盘：沙箱内 clone 失败无人能判 DNS 还是网络）。
-            f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {branch_arg} {_shlex.quote(self._repo_url)} {self._REPO_DIR} 2>&1",
-            timeout=120,
-            envs={"GIT_BOT_TOKEN": self._bot_token,
-                  "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"},
-        )
+
+        def _clone_once():
+            return self.run_cmd(
+                # 2>&1 必须留：run_cmd 只回 stdout，而 git 的错误（DNS/TLS/401/
+                # 不可达）全部写 stderr。缺了它，现场只剩 `exit=128 output=`，
+                # 无法归因（event 复盘：沙箱内 clone 失败无人能判 DNS 还是网络）。
+                f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {branch_arg} {_shlex.quote(self._repo_url)} {self._REPO_DIR} 2>&1",
+                timeout=resolve_clone_timeout(),
+                envs={"GIT_BOT_TOKEN": self._bot_token,
+                      "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"},
+            )
+
+        _clone_ec, _clone_out = _clone_once()
+        if (_clone_ec != 0 and self._REPO_DIR in str(_clone_out)
+                and "already exists and is not an empty directory" in str(_clone_out)):
+            # 目录存在但没有 .git（模板预置目录 / 上次克隆中断 / 技能先落盘）：
+            # 上面 `test -d .git` 不成立，直接 clone 必报 destination exists。
+            # 无 git 元数据就没有可保留的提交，清掉后重试一次，幂等收敛。
+            log.warning("[devbox] stale non-git workspace at "
+                        f"{self._REPO_DIR}; cleaning before retry clone")
+            self.run_cmd(f"rm -rf {_shlex.quote(self._REPO_DIR)}",
+                         timeout=_MAINT_GIT_OP_TIMEOUT)
+            _clone_ec, _clone_out = _clone_once()
         if _clone_ec != 0:
             log.error(f"[devbox] git clone failed exit={_clone_ec} output={_clone_out[:200]}")
             raise RuntimeError(f"git clone failed (exit={_clone_ec}): {_clone_out[:200]}")
         log.info(f"[devbox] repo cloned for {self._sandbox_id}")
+
+    def _refresh_workspace(self) -> str:
+        """增量更新已有工作区，返回 updated / kept / rebuild。
+
+        reset --hard 只能在工作树干净时执行：接管/回连同一沙箱时，工作区可能带
+        agent 未提交的成果，抹掉即不可逆。无目标分支时也不更新——空 refspec 的
+        fetch 加 reset FETCH_HEAD 会落到远端默认分支，非本任务分支。干净工作树
+        但本地分支领先任一远端分支时同样不更新——checkout -B 会把那些已提交未
+        推送的成果移出分支指针，沙箱收尾后只剩 reflog。以上都保留现有工作区
+        （kept），由调用方记录并继续。
+        """
+        import shlex as _shlex
+        if not self._work_branch:
+            log.info("[devbox] no work branch; keep existing workspace without fetch")
+            return "kept"
+        _repo = _shlex.quote(self._REPO_DIR)
+        _st_ec, _st_out = self.run_cmd(
+            f"git -C {_repo} status --porcelain 2>/dev/null",
+                             timeout=_MAINT_GIT_OP_TIMEOUT)
+        if _st_ec != 0 or _st_out.strip():
+            log.warning("[devbox] workspace has local changes; keep it without update "
+                        "to preserve uncommitted work")
+            return "kept"
+        _ahead_ec, _ahead_out = self.run_cmd(
+            f"git -C {_repo} rev-list --count HEAD --not --remotes 2>/dev/null",
+                             timeout=_MAINT_GIT_OP_TIMEOUT)
+        if _ahead_ec != 0 or _ahead_out.strip() not in ("", "0"):
+            log.warning("[devbox] workspace has unpushed commits; keep it without update "
+                        "to preserve them")
+            return "kept"
+        if not self._workspace_origin_matches():
+            # 固定工作区跨 repo 复用：origin 指向别的仓库时，同名分支会拉进旧仓库内容。
+            # 重建 clone 才能保证工作树属于当前 repo，不静默沿用旧 origin。
+            log.warning("[devbox] workspace origin differs from %s; rebuild clone", self._repo_url)
+            return "rebuild"
+        self._ensure_git_askpass()
+        if self._fetch_repo():
+            log.info(f"[devbox] repo updated via shallow fetch at {self._REPO_DIR}")
+            return "updated"
+        return "rebuild"
+
+    def _workspace_origin_matches(self) -> bool:
+        """工作区 origin 与当前 repo_url 一致才允许增量 fetch。"""
+        import shlex as _shlex
+        _ec, _out = self.run_cmd(
+            f"git -C {_shlex.quote(self._REPO_DIR)} remote get-url origin 2>/dev/null",
+            timeout=_MAINT_ORIGIN_CHECK_TIMEOUT)
+        return _ec == 0 and _out.strip() == self._repo_url
+
+    def _fetch_repo(self) -> bool:
+        """浅克隆增量更新：fetch --depth 1 --prune 后切到远端分支。
+
+        浅克隆必须带 --depth 1，缺了会把全部历史拉回来（比重建还慢）。
+        checkout -B 已把分支与工作树重置到 FETCH_HEAD，无需再 reset。
+        调用方保证工作树干净且本地分支不领先远端。返回 False 表示 fetch/切换失败，
+        由调用方决定回退。
+        """
+        import shlex as _shlex
+        _repo = _shlex.quote(self._REPO_DIR)
+        _branch = _shlex.quote(self._work_branch)
+        _envs = {"GIT_BOT_TOKEN": self._bot_token,
+                 "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"}
+        _fetch_ec, _fetch_out = self.run_cmd(
+            f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_repo} "
+            f"fetch --depth 1 --prune origin {_branch} 2>&1",
+            timeout=resolve_clone_timeout(), envs=_envs,
+        )
+        if _fetch_ec != 0:
+            log.warning(f"[devbox] git fetch failed exit={_fetch_ec} output={_fetch_out[:200]}")
+            return False
+        _co_ec, _co_out = self.run_cmd(
+            f"GIT_ASKPASS=/tmp/_git_askpass.sh git -C {_repo} "
+            f"checkout -B {_branch} FETCH_HEAD 2>&1",
+            # 切换紧接 fetch，沿用同一份 git 窗口（git_limits 单一事实源）：单列一个更短的
+            # 上限在大仓库上会先超时，随后落到调用方的清理重建路径，同一沙箱反复重建。
+            timeout=resolve_clone_timeout(), envs=_envs,
+        )
+        if _co_ec != 0:
+            log.warning(f"[devbox] git checkout failed exit={_co_ec} output={_co_out[:200]}")
+            return False
+        return True
 
 
 
@@ -324,8 +486,12 @@ class DevBoxSandbox(CloudSandboxBase):
 
 
     def send_stdin(self, data: str | bytes) -> None:
-        if self._sandbox and hasattr(self._sandbox.commands, 'send_stdin'):
-            self._sandbox.commands.send_stdin(data)
+        if not (self._sandbox and hasattr(self._sandbox.commands, 'send_stdin')):
+            # 声明了 INTERACTIVE_STDIN 的 provider 必须能真把正文写进命令通道：
+            # 静默返回会让引擎收到空 message，只留 CLI usage 的 exit=1。
+            raise RuntimeError(
+                "devbox commands.send_stdin unavailable; interactive stdin cannot be delivered")
+        self._sandbox.commands.send_stdin(data)
 
     def close_stdin(self) -> None:
         if self._sandbox and hasattr(self._sandbox.commands, 'close_stdin'):
@@ -357,8 +523,8 @@ class DevBoxSandbox(CloudSandboxBase):
         if self._sandbox:
             try:
                 self._sandbox.close()
-            except Exception:
-                pass
+            except Exception as _ce:
+                log.warning(f"[devbox] sandbox close failed: {_ce}")
             self._sandbox = None
 
     # ---- 仓库配置 override ----
@@ -464,8 +630,8 @@ class DevBoxExecHandle:
         # 重连用 _connect_events（带 Keepalive-Ping-Interval: 50）
         # [事件线格式修复 2026-12-01] EnvD 实际线格式与此前假设的
         # {"type":"stdout","data":...} 不同——正典形态（SDK _OutputCollector.add）：
-        #   {"event":{"data":{"stdout":"<base64>"}}}（stderr 同构，pty 归并 stdout）
-        #   {"event":{"end":{"exitCode":N}}}（缺 exitCode 默认 0）
+        # {"event":{"data":{"stdout":"<base64>"}}}（stderr 同构，pty 归并 stdout）
+        # {"event":{"end":{"exitCode":N}}}（缺 exitCode 默认 0）
         # 旧解析全部 miss → CLI 引擎（opencode run）stdout 全丢、exit_code 恒 -1。
         import base64 as _b64
         import codecs as _codecs
@@ -545,8 +711,11 @@ class DevBoxExecHandle:
                 return
 
     def send_stdin(self, data: str | bytes) -> None:
-        if self._handle:
-            self._handle.send_stdin(data)
+        if self._handle is None:
+            # 一次性 handle 没有可用命令通道：静默丢弃会让引擎收到空 message，
+            # 失败只表现为 CLI usage 的 exit=1。
+            raise RuntimeError("devbox exec handle has no live command channel for stdin")
+        self._handle.send_stdin(data)
 
     def close_stdin(self) -> None:
         if self._handle:
@@ -685,6 +854,7 @@ class DevBoxProvider(CloudProviderBase):
             envs=envs,
             engine_type=kwargs.get("engine_type", ""),
             state_reporter=kwargs.get("state_reporter"),
+            provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
             grape_server_url=self._config.get("grape_server_url", ""),
             grape_cli_token=self._config.get("grape_cli_token", ""),
         )
@@ -694,6 +864,7 @@ class DevBoxProvider(CloudProviderBase):
             issue_id=issue_id,
             repo_key=repo_key,
             devbox_client=self._get_client(),
+            provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
         )
         sb._sandbox_id = sandbox_id
         sb._do_connect(sandbox_id)
@@ -718,7 +889,7 @@ class DevBoxAdapter(E2BAdapterBase):
     display_name = "DevBox"
     priority = 100
     is_cloud = True
-    # Issue #5398：建箱期 configure_repo → _clone_repo 真会 git clone，工作目录存在
+    # 建箱期 configure_repo → _clone_repo 真会 git clone，工作目录存在
     # `.git`，PR 订阅 QA 可在该 head 上检出并只读取证——不得按「无 worktree」降级。
     materializes_repo = True
 
@@ -749,6 +920,10 @@ class DevBoxAdapter(E2BAdapterBase):
         "platform", "name", "api_url", "api_key", "max_sandboxes", "provider_id",
         "gateway_url", "gateway_ip", "gateway_skip_tls_verify",
         "timeout", "grape_server_url", "grape_cli_token",
+        # 沙箱回连地址（provider 级、可由运维显式配置）。历史白名单漏了它，
+        # normalize_db_config/validate_extra_config 会以 "unknown field" 丢弃 →
+        # worker 候选链永远看不到 provider 声明的可达地址（2026-12-24 e2e 实测）。
+        "sandbox_server_url",
         # 换发档案（第四卡自动换发链写入，吊销时凭此回收 relay Key）——非运行配置，
         # 但必须过 validate_extra_config 白名单，否则入参层被静默丢弃后
         # revoke_relay_key_for_credential 恒拿不到 key_id（回收链断，Key 配额泄漏）。
@@ -863,6 +1038,53 @@ class DevBoxAdapter(E2BAdapterBase):
             log.warning(f"[devbox] list_templates failed: {e}")
             raise
 
+    def list_sandboxes(self, config: dict) -> list[dict] | None:
+        """列出本 Provider 的沙箱（cleanup 维护 job 用）。
+
+        返回 None 表示「该适配器/环境不支持枚举」（SDK 未安装）；调用方
+        （worker cleanup）据此判定 unsupported 并结束 job，而不是抛
+        AttributeError 让 job 反复重试进死信。SDK 侧分页按 next_token 取到完。
+        """
+        try:
+            from devbox import DevBox
+        except ImportError:
+            return None
+        try:
+            client = DevBox(
+                api_key=config.get("api_key") or None,
+                api_url=config.get("api_url") or None,
+                gateway_url=config.get("gateway_url") or None,
+            )
+
+            def _g(o, k, d=""):
+                v = getattr(o, k, None) if not isinstance(o, dict) else o.get(k)
+                return v if v is not None else d
+
+            out = []
+            token = None
+            for _ in range(50):          # 防御性上限：5000 箱，够清理探针残留
+                page = client.sandboxes.list(limit=100, next_token=token)
+                items = getattr(page, "items", None)
+                if items is None:
+                    items = page
+                for sb in (items or []):
+                    state = _g(sb, "state", "")
+                    state = str(getattr(state, "value", state) or "")
+                    md = _g(sb, "metadata", {}) or {}
+                    out.append({
+                        "sandbox_id": str(_g(sb, "sandbox_id") or _g(sb, "sandboxId")
+                                          or _g(sb, "sandboxID") or _g(sb, "id") or ""),
+                        "state": state.lower(),
+                        "metadata": dict(md) if isinstance(md, dict) else {},
+                    })
+                token = getattr(page, "next_token", None)
+                if not token:
+                    break
+            return out
+        except Exception as e:  # noqa: BLE001 - 网络/鉴权错误交给 job 重试
+            log.warning(f"[devbox] list_sandboxes failed: {e}")
+            raise
+
     def health_check(self, config: dict) -> tuple:
         _cfg = config or {}
         _target = str(_cfg.get("api_url") or _cfg.get("gateway_url") or "").strip()
@@ -884,8 +1106,7 @@ class DevBoxAdapter(E2BAdapterBase):
     def kill_sandbox(self, config: dict, sandbox_id: str) -> bool:
         try:
             _prov = DevBoxProvider(config=config)
-            _prov.kill_sandbox(sandbox_id)
-            return True
+            return bool(_prov.kill_sandbox(sandbox_id))
         except Exception as e:
             log.warning(f"[devbox] kill {sandbox_id} failed: {e}")
             return False
@@ -1061,8 +1282,8 @@ class DevBoxTransport:
             self.sandbox.run_command(
                 f"rm -rf {self.workdir}", timeout=5, background=False, merge_credentials=False
             )
-        except Exception:
-            pass
+        except Exception as _re:
+            log.warning(f"[devbox] workdir cleanup failed path={self.workdir}: {_re}")
         self._started = False
         self.read_offset = 0
         self.buf = b""

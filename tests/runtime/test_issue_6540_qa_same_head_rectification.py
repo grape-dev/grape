@@ -8,29 +8,16 @@
 """
 import json
 
-from src.api.event_store import append_event
 from src.kernel.session_manager import db, db_lock
-from tests.runtime._a2a_guard_support import REPO_KEY, A2AGuardTestBase
+from tests.runtime._a2a_guard_support import (
+    REPO_KEY, A2AGuardTestBase, append_qa_event,
+)
+
+_append_qa_event = append_qa_event
 
 PR = "564"
 HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
 KEY_R5 = "coding-pr564-fix-qa-r5"
-
-
-def _append_qa_event(result="QA 复审完成", head=HEAD, status="completed",
-                     key="", extra_payload=None):
-    payload = {"issue_number": "5", "pr_number": PR, "context": result}
-    if head:
-        payload["_review_head_sha"] = head
-    if key:
-        payload["idempotency_key"] = key
-    if extra_payload:
-        payload.update(extra_payload)
-    return append_event(
-        repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
-        issue_id="#5", source="a2a", agent_type="qa", summary="A2A: → qa",
-        payload=payload, status=status, result=result,
-        idempotency_key=(key or ""))
 
 
 class TestQACommentOnlyRectificationGuard(A2AGuardTestBase):

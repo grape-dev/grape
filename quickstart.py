@@ -14,17 +14,23 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
+import json
+import math
 import os
 import platform
 import secrets
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 VENV = HERE / ".venv"
@@ -71,17 +77,48 @@ def docker_cmd() -> list[str] | None:
 def compose_file() -> Path | None:
     """定位 compose 文件：仓库根目录或 deploy/ 下（两种布局都支持）。"""
     for cand in (HERE / "docker-compose.yml", HERE / "docker-compose.yaml",
-                 HERE / "deploy" / "docker-compose.yml", HERE / "deploy" / "docker-compose.yaml"):
-        if cand.exists():
+                 HERE / "deploy" / "docker-compose.yml", HERE / "deploy" / "docker-compose.yaml",
+                 HERE / "compose.yaml", HERE / "compose.yml", HERE / "compose.dev.yaml"):
+        if cand.is_file():
             return cand
     return None
 
 
+def gateway_service(cf: Path | None) -> str | None:
+    if cf and cf.parent == HERE / "deploy":
+        return "nginx"
+    if cf and cf.name.startswith("compose."):
+        return "gateway"
+    return None
+
+
 def layout_label(cf: Path | None) -> str:
-    """按 compose 文件位置给出自释性的布局说法（不暴露内部分支代号）。"""
-    if cf and cf.parent.name == "deploy":
+    if gateway_service(cf):
         return "四进程 compose 布局（nginx 入口）"
     return "单服务 compose 布局"
+
+
+def docker_entry(dc: list[str], cf: Path | None) -> str:
+    service = gateway_service(cf)
+    if not service:
+        # 单服务布局直接发布应用端口，没有独立网关。
+        return "http://localhost:8080"
+
+    command = dc + ["port", service, "80"]
+    try:
+        result = subprocess.run(command, cwd=str(HERE), capture_output=True, text=True)
+    except OSError as exc:
+        die(f"无法查询网关端口：{' '.join(command)} — {exc}")
+    mapping = result.stdout.strip()
+    if result.returncode or not mapping:
+        reason = result.stderr.strip() or ("未返回端口映射" if not mapping else mapping)
+        die(f"网关端口查询失败（退出码 {result.returncode}）：{' '.join(command)} — {reason}")
+    host, _, port = mapping.splitlines()[0].rpartition(":")
+    if not host or not port.isdecimal() or not 0 < int(port) <= 65535:
+        die(f"网关端口映射无效：{' '.join(command)} — {mapping}")
+    if host in ("0.0.0.0", "[::]", "::"):
+        host = "localhost"
+    return f"http://{host}" if port == "80" else f"http://{host}:{port}"
 
 
 def port_busy(port: int) -> bool:
@@ -90,14 +127,17 @@ def port_busy(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def http_code(url: str, timeout: float = 2.0) -> str:
+def healthy(url: str, timeout: float) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return str(r.status)
-    except urllib.error.HTTPError as e:
-        return str(e.code)
-    except Exception:
-        return "无响应"
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            data = json.load(response)
+            if response.status != 200 or not isinstance(data, dict):
+                return False
+            if url.endswith("/api/health"):
+                return data.get("server") == "ok"
+            return data.get("service") == "webhook" and data.get("status") == "ok"
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
 
 
 def probe() -> dict:
@@ -119,9 +159,9 @@ def probe() -> dict:
     node = shutil.which("node")
     if node:
         v = subprocess.run([node, "-v"], capture_output=True, text=True).stdout.strip()
-        ok(f"Node.js：{v}（执行引擎 CLI 用，可选）")
+        ok(f"Node.js：{v}")
     else:
-        warn("Node.js：未找到（仅影响执行引擎 CLI，平台本身可跑）")
+        warn("Node.js：未找到，本地构建前端时需要 Node.js 和 npm")
 
     dc = docker_cmd()
     if dc:
@@ -180,7 +220,7 @@ def ensure_venv() -> Path:
     if vp.exists() and not python_ok_marker(vp):
         die(f".venv 已存在，但其 Python 低于 3.10（{vp}）。\n"
             "    删掉旧环境后重跑即可按当前解释器重建：rm -rf .venv && python quickstart.py")
-    if python_ok_marker(vp):
+    if vp.exists():
         ok(f".venv 已存在：{vp}")
         return vp
     r = subprocess.run([sys.executable, "-m", "venv", str(VENV)])
@@ -190,19 +230,162 @@ def ensure_venv() -> Path:
     return venv_python()
 
 
+def metadata_digest(base: Path, paths: list[Path]) -> str:
+    # 目录时间无法反映已有文件的原地修改。
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            digest.update(path.relative_to(base).as_posix().encode() + b"\0")
+            digest.update(f"{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\n".encode())
+    return digest.hexdigest()
+
+
+def package_metadata() -> str:
+    roots = [VENV / "Lib/site-packages"] if IS_WIN else (VENV / "lib").glob("python*/site-packages")
+    paths = [VENV / "pyvenv.cfg"]
+    for root in roots:
+        paths.extend(root.glob("*.dist-info/METADATA"))
+        paths.extend(root.glob("*.egg-info/PKG-INFO"))
+    return metadata_digest(VENV, paths)
+
+
+def validate_cache_and_refresh_stamp(stamp: Path, metadata: str, content: Callable[[], str]) -> bool:
+    if not stamp.exists():
+        return False
+    previous, _, digest = stamp.read_text().partition(":")
+    if not digest:
+        return False
+    if metadata == previous:
+        return True
+    if content() != digest:
+        return False
+    stamp.write_text(f"{metadata}:{digest}")
+    return True
+
+
 def install_deps(vp: Path, mirror: bool) -> None:
     step("安装依赖")
     req = HERE / "requirements.txt"
     if not req.exists():
         die("当前目录不是 grape 仓库根目录（缺 requirements.txt）。请把 quickstart.py 放到已 clone 的 grape 仓库根目录后再执行。")
+    stamp = VENV / ".grape-requirements"
+
+    requirements = hashlib.sha256(req.read_bytes()).hexdigest()
+
+    def environment_state() -> str:
+        packages = subprocess.check_output([
+            str(vp), "-c",
+            "from importlib.metadata import distributions; "
+            "print(sorted((d.name, d.version) for d in distributions() if d.name))",
+        ], cwd=HERE)
+        return requirements + hashlib.sha256(packages).hexdigest()
+
+    if validate_cache_and_refresh_stamp(stamp, requirements + package_metadata(), environment_state):
+        ok("Python 依赖已就绪")
+        return
     args = [str(vp), "-m", "pip", "install", "-r", str(req)]
     if mirror:
         args += ["-i", MIRROR]
-    subprocess.run([str(vp), "-m", "pip", "install", "--upgrade", "pip"], capture_output=True)
-    r = subprocess.run(args)
+    stamp.unlink(missing_ok=True)
+    r = subprocess.run(args, cwd=HERE)
     if r.returncode != 0:
         die(f"依赖安装失败。手动排障：{' '.join(args)}（国内网络可加 --mirror）")
+    stamp.write_text(f"{requirements}{package_metadata()}:{environment_state()}")
     ok("requirements.txt 安装完成")
+
+
+def fingerprint_files(base: Path, paths: list[Path]) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        if path.is_file():
+            digest.update(path.relative_to(base).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def frontend_inputs(frontend: Path) -> list[Path]:
+    app = frontend / "app"
+    inputs = [app / "vite.config.js", app / "index.html", app / "browser-baseline.json"]
+    for root in (app / "src", app / "public", app / "scripts", frontend / "shell/js"):
+        inputs.extend(root.rglob("*"))
+    return inputs
+
+
+def frontend_outputs(frontend: Path) -> list[Path]:
+    # Vite 拆出的共享模块也会影响登录页，入口文件存在不足以证明构建完整。
+    return [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
+
+
+def ensure_npm_toolchain() -> str:
+    npm = shutil.which("npm.cmd" if IS_WIN else "npm")
+    node = shutil.which("node")
+    if not npm or not node:
+        die("请安装 Node.js（含 npm，推荐 22.12 或更高版本）后重新启动。")
+    version = subprocess.check_output([node, "-p", "process.versions.node"], text=True).strip()
+    major, minor = map(int, version.split(".")[:2])
+    if not (major == 20 and minor >= 19 or (major, minor) >= (22, 12)):
+        die(f"Node.js {version} 不满足前端构建要求（^20.19.0 或 >=22.12.0）。")
+    return npm
+
+
+def ensure_frontend_deps(app: Path, npm: str, manifests: list[Path], lock: str, no_install: bool) -> None:
+    vite = app / "node_modules" / ".bin" / ("vite.cmd" if IS_WIN else "vite")
+    deps = VENV / ".grape-npm"
+    installed = vite.is_file()
+    if installed and deps.exists():
+        installed = deps.read_text() == lock
+    elif installed:
+        installed = all(p.stat().st_mtime_ns <= vite.stat().st_mtime_ns for p in manifests)
+    if not installed:
+        if no_install:
+            die("前端依赖缺失或已变更，请去掉 --no-install 重新启动。")
+        if subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=app).returncode:
+            die(f"前端依赖安装失败：在 {app} 执行 npm ci")
+    deps.write_text(lock)
+
+
+def verify_build_outputs(frontend: Path) -> None:
+    outputs = (
+        frontend / "static-dist/bundle-manifest.json",
+        frontend / "static-dist/viewjs/login-view.js",
+        frontend / "static-dist/assets/css/app.css",
+        frontend / "shell-dist/js/api.js",
+    )
+    missing = [str(p) for p in outputs if not p.is_file()]
+    if missing:
+        die("构建后缺少前端资源：" + ", ".join(missing))
+
+
+def prepare_frontend(no_install: bool) -> None:
+    frontend = HERE / "src/api/frontend"
+    app = frontend / "app"
+    manifests = [app / "package.json", app / "package-lock.json"]
+    lock = fingerprint_files(app, manifests)
+    inputs = frontend_inputs(frontend)
+    key = lock + metadata_digest(frontend, inputs)
+    stamp = VENV / ".grape-frontend"
+    outputs = frontend_outputs(frontend)
+
+    def build_content() -> str:
+        return lock + fingerprint_files(frontend, inputs) + fingerprint_files(frontend, outputs)
+
+    if validate_cache_and_refresh_stamp(stamp, key + metadata_digest(frontend, outputs), build_content):
+        ok("前端资源已就绪")
+        return
+
+    step("构建前端")
+    npm = ensure_npm_toolchain()
+    stamp.unlink(missing_ok=True)
+    ensure_frontend_deps(app, npm, manifests, lock, no_install)
+    if subprocess.run([npm, "run", "build"], cwd=app).returncode:
+        die(f"前端构建失败：在 {app} 执行 npm run build")
+    verify_build_outputs(frontend)
+    outputs = frontend_outputs(frontend)
+    stamp.write_text(f"{key}{metadata_digest(frontend, outputs)}:{build_content()}")
 
 
 def prepare_files() -> None:
@@ -228,7 +411,7 @@ def run_doctor(vp: Path, skip: bool, strict: bool) -> None:
     if not doc.exists():
         warn("未找到 scripts/doctor.py，跳过")
         return
-    r = subprocess.run([str(vp), str(doc)])
+    r = subprocess.run([str(vp), str(doc)], cwd=HERE)
     if r.returncode == 0:
         ok("自检通过")
     elif strict:
@@ -237,38 +420,90 @@ def run_doctor(vp: Path, skip: bool, strict: bool) -> None:
         warn("自检有告警，继续启动（--strict 可令其失败即停）")
 
 
-def wait_health(url: str, seconds: int) -> bool:
-    for _ in range(seconds):
-        if http_code(url) == "200":
-            return True
-        time.sleep(1)
+def positive_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        die(f"{name} 必须为正数（秒）")
+    if not math.isfinite(value) or value <= 0:
+        die(f"{name} 必须为正数（秒）")
+    return value
+
+
+def health_timing() -> tuple[float, float]:
+    return (
+        positive_seconds("GRAPE_QUICKSTART_POLL_INTERVAL", 1),
+        positive_seconds("GRAPE_QUICKSTART_PROBE_TIMEOUT", 5),
+    )
+
+
+def wait_health(urls: list[str], seconds: int, proc: subprocess.Popen | None = None,
+                *, timing: tuple[float, float] | None = None) -> bool:
+    poll_interval, probe_timeout = timing or health_timing()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for url in urls:
+            if proc is not None and proc.poll() is not None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not healthy(url, min(probe_timeout, remaining)):
+                break
+        else:
+            return proc is None or proc.poll() is None
+        time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
     return False
 
 
+def stop_native(proc: subprocess.Popen, timeout: float) -> None:
+    if proc.poll() is not None:
+        return
+    if IS_WIN:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"])
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def start_native(vp: Path, production: bool, foreground: bool) -> None:
+    # 配置错误会退出启动器，必须在创建子进程前完成校验。
+    timing = health_timing()
+    stop_timeout = positive_seconds("GRAPE_QUICKSTART_STOP_TIMEOUT", 45)
     step("启动服务")
     args = [str(vp), "-m", "src.api.run"] + ([] if production else ["--dev"])
-    shape = "生产形态（3000 + 8080）" if production else "开发模式（单端口 3000）"
-    (HERE / "logs").mkdir(exist_ok=True)
-    log = HERE / "logs" / "start.log"
+    urls = ["http://127.0.0.1:3000/api/health"]
+    if production:
+        urls.append("http://127.0.0.1:8080/health")
+    log = HERE / "logs/start.log"
     if foreground:
-        print(f"\n前台启动（{shape}）。Ctrl-C 停止；后台运行请去掉 --foreground。\n", flush=True)
-        os.execv(str(vp), args)
-        return
-    f = open(log, "ab")
-    kwargs: dict = {"stdout": f, "stderr": subprocess.STDOUT, "cwd": str(HERE), "stdin": subprocess.DEVNULL}
-    if IS_WIN:
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        print("前台运行，按 Ctrl-C 停止服务。", flush=True)
+        proc = subprocess.Popen(args, cwd=HERE)
+        if not IS_WIN:
+            signal.signal(signal.SIGTERM, lambda *_: proc.terminate())
     else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(args, **kwargs)
-    f.close()
-    ok(f"已后台启动（pid {proc.pid}），日志：{log}")
-    if wait_health("http://localhost:3000/api/health", 90):
-        ok("健康检查通过：/api/health = 200")
-    else:
-        warn(f"90 秒内未就绪，请看日志：{log}")
-    print(f"\n访问 http://localhost:3000   ·   停止：{'taskkill /PID ' + str(proc.pid) + ' /F' if IS_WIN else 'kill ' + str(proc.pid)}")
+        log.parent.mkdir(exist_ok=True)
+        flags = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+                 if IS_WIN else {"start_new_session": True})
+        with log.open("ab") as out:
+            proc = subprocess.Popen(args, cwd=HERE, stdout=out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, **flags)
+        stop = f"taskkill /PID {proc.pid} /T /F" if IS_WIN else f"kill {proc.pid}"
+        print(f"后台进程 {proc.pid}，日志：{log}，停止：{stop}", flush=True)
+    if not wait_health(urls, 90, proc, timing=timing):
+        if proc.returncode is not None:
+            warn(f"服务提前退出，退出码 {proc.returncode}")
+            sys.exit(proc.returncode or 1)
+        stop_native(proc, stop_timeout)
+        die("90 秒内未就绪，已停止本次启动。" + ("" if foreground else f"日志：{log}"))
+    ok("健康检查通过：" + "、".join(urls))
+    print("访问 http://localhost:3000", flush=True)
+    if foreground:
+        sys.exit(proc.wait())
 
 
 def ensure_jwt(env: Path) -> str:
@@ -293,8 +528,9 @@ def ensure_jwt(env: Path) -> str:
 
 
 def start_docker(dc: list[str]) -> None:
+    timing = health_timing()
     cf = compose_file()
-    if cf and cf.parent != HERE:
+    if cf:
         dc = dc + ["-f", str(cf)]
     step("Docker：配置文件与密钥" + (f"（{cf.relative_to(HERE) if cf else 'docker-compose.yml'}）" if cf else ""))
     env = HERE / ".env"
@@ -308,36 +544,27 @@ def start_docker(dc: list[str]) -> None:
 
     step("Docker：构建并启动")
     # compose 的 .env 插值按 compose 文件所在目录解析，必须显式指向仓库根的 .env
-    up = dc + ["--env-file", str(env), "up", "-d", "--build"]
+    dc = dc + ["--env-file", str(env)]
+    up = dc + ["up", "-d", "--build"]
     r = subprocess.run(up, cwd=str(HERE))
     if r.returncode != 0:
         die(f"compose 启动失败。排障：{' '.join(dc)} logs --tail=50")
     ok(f"容器已启动（{' '.join(dc)}）")
 
     step("Docker：等待 /api/health")
-    # 两种布局都要兼容：四进程 compose 布局入口是 nginx(80)，单服务布局是 8080
-    probed = 0
-    healthy = None
-    for url in ("http://localhost/api/health", "http://localhost:8080/api/health"):
-        budget = 180 if probed == 0 else 60
-        probed += 1
-        if wait_health(url, budget):
-            healthy = url
-            break
-    if healthy:
-        ok(f"健康检查通过：{healthy} = 200")
-    else:
-        warn(f"180 秒内未就绪。排障：{' '.join(dc)} logs --tail=50")
+    entry = docker_entry(dc, cf)
+    if not wait_health([entry + "/api/health"], 180, timing=timing):
+        die(f"180 秒内未就绪。排障：{' '.join(dc)} logs --tail=50")
     label = layout_label(cf)
-    entry = "http://localhost" if (cf and cf.parent.name == "deploy") else "http://localhost（80）或 http://localhost:8080"
     print(f"\n入口 {entry}（{label}）   ·   停止：{' '.join(dc)} down   ·   清库：{' '.join(dc)} down -v（会删 grape-data 卷）")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(add_help=True, description="Grape 一键安装与启动（跨平台）")
     ap.add_argument("--check", action="store_true", help="只探测环境与选路，不安装")
-    ap.add_argument("--docker", action="store_true", help="强制 Docker 路径")
-    ap.add_argument("--native", action="store_true", help="强制原生路径")
+    mode_args = ap.add_mutually_exclusive_group()
+    mode_args.add_argument("--docker", action="store_true", help="强制 Docker 路径")
+    mode_args.add_argument("--native", action="store_true", help="强制原生路径")
     ap.add_argument("--foreground", action="store_true", help="前台运行")
     ap.add_argument("--production", action="store_true", help="生产形态（3000 + 8080）")
     ap.add_argument("--mirror", action="store_true", help="依赖走 PyPI 阿里云镜像")
@@ -354,7 +581,7 @@ def main() -> None:
     if not info["py_ok"] and info.get("alt") and not a.docker:
         cand, ver = info["alt"]
         step(f"用 Python {ver} 重新执行本脚本（{cand}）")
-        os.execv(cand, [cand, str(Path(__file__).resolve()), *sys.argv[1:]])
+        sys.exit(subprocess.call([cand, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=HERE))
     if a.docker:
         mode = "docker"
     elif a.native:
@@ -376,11 +603,16 @@ def main() -> None:
         start_docker(info["docker"])
         return
 
+    ports = (3000, 8080) if a.production else (3000,)
+    busy = [str(p) for p in ports if p in info["busy"]]
+    if busy:
+        die(f"端口 {', '.join(busy)} 已被占用，请先停止已有服务。")
     vp = ensure_venv()
     if a.no_install:
         warn("已按 --no-install 跳过依赖安装")
     else:
         install_deps(vp, a.mirror)
+    prepare_frontend(a.no_install)
     prepare_files()
     run_doctor(vp, a.skip_doctor, a.strict)
     start_native(vp, a.production, a.foreground)

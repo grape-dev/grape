@@ -8,7 +8,7 @@ import re
 
 
 def test_no_int_cast_on_issue_num_in_pipeline_trigger():
-    src = open("src/api/issues_center.py", encoding="utf-8").read()
+    src = open("src/domains/runtime/issues_center.py", encoding="utf-8").read()
     assert not re.search(r'int\(issue_num\)', src), \
         "issues_center.py 出现 int(issue_num) 强转——字符串 ident 平台建单后同步触发会炸"
 

@@ -52,8 +52,8 @@ db = _DbProxy()
 db_lock = _DbLockProxy()
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
     "src.domains.runtime.engine.service",
 )
@@ -74,7 +74,7 @@ def _mock_db(monkeypatch):
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
     _dbs.init_database()
     # 每测试重置 Issue #565 限流窗口（进程内模块级状态）
-    from src.api import event_pipeline as _ep
+    from src.domains.runtime.pipeline import event_pipeline as _ep
     _ep._BOT_OPEN_RECOMMEND_WINDOWS.clear()
     yield
     for _m in list(sys.modules.values()):
@@ -95,7 +95,7 @@ def _mock_db(monkeypatch):
         pass
     _conn.close()
 
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 RK = "gitcode:test/i565"
 
@@ -177,9 +177,9 @@ def _dispatch_patches(handler_self_loop=True):
         patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"),
         patch("src.domains.runtime.engine.engine_select.get_scene_pool_engine_ids", return_value=""),
         patch("src.domains.runtime.engine.engine_select._repo_user_id", return_value=1),
-        patch("src.api.event_pipeline.is_plugin_mode", return_value=True),
+        patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", return_value=True),
         patch("src.domains.runtime.engine.service.get_execution_mode", return_value="remote"),
-        patch("src.api.event_pipeline._enqueue_pipeline_task",
+        patch("src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task",
               side_effect=_fake_enqueue),
         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""),
         patch("src.domains.runtime.project_info.builder.maybe_refresh_project_info", lambda *a, **k: None),
@@ -210,7 +210,7 @@ class TestT1BotIssueOpenedRecommends:
         _events_before = _events_count()
         assert _events_before == 1, "应产生 1 条 issue_opened 事件"
         # 3) 2026-11-04 反转：默认放开 → bot 建单推荐完成后重派 VOD，继续跑完整流水线
-        with patch("src.api.event_store.append_event", return_value=1) as _ae, \
+        with patch("src.domains.runtime.event_store.append_event", return_value=1) as _ae, \
              patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=None), \
              patch.object(ep, "_fail_event"):
             ep._redispatch_vod_after_recommend(RK, "#201", "vod",
@@ -219,7 +219,7 @@ class TestT1BotIssueOpenedRecommends:
                             "（GRAPE_BOT_OPENED_FULL_PIPELINE 默认 1）")
         # 3b) 开关显式置 0 → 回退旧行为：scene-only，不新增事件
         with patch("src.kernel.config.GRAPE_BOT_OPENED_FULL_PIPELINE", False), \
-             patch("src.api.event_store.append_event", return_value=1) as _ae2:
+             patch("src.domains.runtime.event_store.append_event", return_value=1) as _ae2:
             ep._redispatch_vod_after_recommend(RK, "#201", "vod",
                                                {"_bot_opened": True, "payload": {}}, 0)
         assert not _ae2.called, "开关置 0 时必须回退 scene-only（Issue #565 旧行为）"
@@ -235,7 +235,7 @@ class TestT1BotIssueOpenedRecommends:
         redispatch_calls = []
         with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
              patch("src.domains.runtime.engine.engine_select._repo_user_id", return_value=1), \
-             patch("src.api.pipeline_config.get_first_node",
+             patch("src.domains.mgmt.pipeline_config.get_first_node",
                    return_value={"skill": "vod", "tag": "vod"}), \
              patch("src.domains.runtime.pipeline.event_pipeline._redispatch_vod_after_recommend",
                    side_effect=lambda rk, iid, skill, evt, rid:

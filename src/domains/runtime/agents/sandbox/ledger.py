@@ -7,6 +7,11 @@ import threading
 import time
 import uuid
 
+from src.kernel.sandbox_states import (
+    ABNORMAL_TERMINAL_SANDBOX_STATES,
+    RECLAIMABLE_SANDBOX_STATES,
+)
+
 log = logging.getLogger("devops-bot")
 
 LEDGER_FILENAME = "sandboxes.jsonl"
@@ -26,11 +31,12 @@ def _env_int(name: str, default: int, lo: int = 1) -> int:
 
 MAX_ROWS = _env_int("CLOUD_WORKER_LEDGER_MAX_ROWS", 1000, lo=10)
 
-# 终态：不再是收割候选
-TERMINAL_STATES = ("killed", "lost")
+# 台账状态词表来自 kernel 单一来源（与主控对账 sweeper 共用，避免两侧分叉）：
+# 终态 = 沙箱确定死亡，不再是收割候选；
+# 未终结 = creating 无 id 超时、running 租约过期、kill_failed 待重试。
+TERMINAL_STATES = tuple(sorted(ABNORMAL_TERMINAL_SANDBOX_STATES))
 
-# 未终结（收割候选）：creating 无 id 超时、running 租约过期、kill_failed 待重试
-OPEN_STATES = ("creating", "running", "kill_failed")
+OPEN_STATES = tuple(sorted(RECLAIMABLE_SANDBOX_STATES))
 
 # 时间窗常量（依据 issue-4453 spec §5 关键设计值表逐项登记；无来源的标 <undecided>）
 # 临时默认（env 可覆盖）：测量完成前以默认 120s 生效，登记于 docs/issue-4453/spec.md §5
@@ -185,7 +191,11 @@ class SandboxLedger:
 
     def _update(self, rec: dict, **fields) -> dict:
         merged = dict(rec)
+        _old_state = str(rec.get("state") or "")
+        _new_state = str(fields.get("state") or "")
         merged.update({k: v for k, v in fields.items() if v is not None})
+        if _new_state and _new_state != _old_state and "generation" not in fields:
+            merged["generation"] = int(rec.get("generation") or 0) + 1
         merged["updated_at"] = _now()
         return self._write_locked(merged)
 
@@ -212,6 +222,7 @@ class SandboxLedger:
             "provider_id": str(provider_id or ""),
             "platform": platform or "",
             "state": "creating",
+            "generation": 1,
             "created_at": now,
             "updated_at": now,
             "lease_expires_at": now + _ttl,

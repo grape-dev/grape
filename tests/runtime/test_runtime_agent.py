@@ -155,19 +155,20 @@ class TestDiscoverLocalRuntimes:
             out = ra._discover_local_runtimes()
         assert out[0]["healthy"] is False
 
-@pytest.mark.skipif(_is_win, reason="POSIX-only: pgrep/readlink/killpg")
+@pytest.mark.skipif(_is_win, reason="POSIX-only: pgrep/readlink/cwd")
 class TestKillStaleEngine:
     def test_kills_matching_pid(self):
-        import signal
         task = {"cwd": "/home/grape/org/repo"}
         with patch("os.path.expanduser", return_value="/home/zhangsan"), \
              patch("subprocess.run", return_value=MagicMock(stdout="1234\n")) as m_run, \
              patch("os.readlink", return_value="/home/zhangsan/org/repo/x"), \
-             patch("os.getpgid", return_value=99), \
-             patch("os.killpg") as m_kill:
+             patch("src.domains.runtime.engine.os_adapter.terminate_process_tree",
+                   return_value={"killed": [1234], "escaped": [], "failed": [],
+                                 "escalated": False}) as m_term:
             ra._kill_stale_engine(task)
-        # SIGTERM 必发（首个调用）；随后还有 os.killpg(pgid, 0) 存活探测
-        assert m_kill.call_args_list[0] == ((99, signal.SIGTERM),)
+        # sweep 路径按 cwd 枚举候选并保留 cwd 反查：底层收到匹配到的 pid 与 workspace。
+        assert m_term.call_args.args[0] == 1234
+        assert m_term.call_args.kwargs.get("workspace")
         # pgrep 已执行（无 TTY 环境下不再因 os.getlogin() ENXIO 跳过，Issue #522）
         pgrep_cmd = m_run.call_args_list[0][0][0]
         assert pgrep_cmd[:4] == ["pgrep", "-u", ra._current_username(), "-f"]
@@ -175,9 +176,9 @@ class TestKillStaleEngine:
     def test_no_processes(self):
         with patch("subprocess.run", return_value=MagicMock(stdout="")), \
              patch("os.readlink", side_effect=FileNotFoundError), \
-             patch("os.getpgid"), patch("os.killpg") as m_kill:
+             patch("src.domains.runtime.engine.os_adapter.terminate_process_tree") as m_term:
             ra._kill_stale_engine({})
-        m_kill.assert_not_called()
+        m_term.assert_not_called()
 
 class TestRegisterNoEngines:
     """Issue #471 C1：无引擎 worker 注册成功即成功，引擎列表为空是正常状态。"""

@@ -284,7 +284,7 @@ def test_route_cross_org_isolation_enforced(route_user):
 
 def test_route_session_token_rejected(route_user):
     """路由级令牌作用域：tk_ 会话令牌仍被 PUT 拒绝（user_only 契约不回退）。"""
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     _seed_scene()
     _seed_org(ORG_A)
     _seed_member(ORG_A, route_user["id"])
@@ -338,7 +338,7 @@ def test_route_update_scene_cross_org_isolation(route_user):
 
 def test_route_create_update_session_token_rejected(route_user):
     """create/update 的 user_only 契约不回退：tk_ 会话令牌仍 403。"""
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     _seed_scene()
     _seed_org(ORG_A)
     _seed_member(ORG_A, route_user["id"])
@@ -430,7 +430,7 @@ def _update(linked_repos, user_id=USER_ID):
 
 
 def _read_linked_column():
-    from src.api.pipeline_config import _query_scene_by_id
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id
     scene = _query_scene_by_id(SCENE_ID, repo_key=RK) or {}
     return scene.get("linked_repos") or []
 
@@ -440,7 +440,7 @@ def test_create_scene_validates_linked_repo_access():
     _seed_user_repo(UNMANAGED, name="unmanaged5083")
     created = _create([{"repo_key": UNMANAGED, "branch": "dev"}])
     scene_id = created["scene_id"]
-    from src.api.pipeline_config import _query_scene_by_id
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id
     scene = _query_scene_by_id(scene_id, repo_key=RK) or {}
     assert scene.get("linked_repos") == [{"repo_key": UNMANAGED, "branch": "dev"}]
 

@@ -20,7 +20,7 @@ import pytest  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.pipeline_config import (  # noqa: E402
+from src.domains.mgmt.pipeline_config import (  # noqa: E402
     create_custom_scene, invalidate_scene_cache)
 
 
@@ -223,7 +223,7 @@ class TestFourEntryConsistency:
             _validate_scene_skill_scope, audit_scene_skill_scope,
             get_scene_detail)
         from src.domains.runtime.pipeline.event_pipeline import _evaluate_skill_scope
-        from src.api import scene_precheck
+        from src.domains.runtime import scene_precheck
 
         repo, scene_id, s_user, s_repo, nodes = self._setup()
         try:
@@ -368,7 +368,7 @@ class TestA2A400StructuredFields:
         from src.api.deps import get_user_or_none
         from src.domains.runtime.routes import webhook as wh
         import src.api.session_store as store
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         import src.domains.mgmt.user.db as user_db
 
         repo = _repo_key()

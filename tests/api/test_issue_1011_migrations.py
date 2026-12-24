@@ -188,6 +188,44 @@ class TestRederiveBackfill:
         db_setup._migration_1011_backfill_rederive_engine_uids(conn)
         assert conn.execute("SELECT engine_uid FROM agent_runtimes WHERE name='opencode'").fetchone()[0] == PLAIN_UID
 
+    def test_alias_duplicate_row_converges_instead_of_conflicting(self, conn):
+        """归一后 alias 行与 canonical 行同库：重派生收敛而不撞唯一索引。
+
+        canonical 行已持 canonical uid（`hwcloud`）；alias 行（`aishell`）归一后派到
+        同一个 uid。裸 UPDATE 会撞 `idx_agent_runtimes_engine_uid`，异常被吞后引用
+        轨道单独改绑 → 行 uid 与引用分叉。重行应让出 uid（置 NULL）入报告，其引用
+        轨道改绑到持有者。
+        """
+        conn.execute("CREATE UNIQUE INDEX idx_agent_runtimes_engine_uid "
+                     "ON agent_runtimes(engine_uid)")
+        canon_uid = derive_engine_uid(CRED_UID, "hwcloud", "global", "", "")
+        alias_uid = derive_engine_uid(CRED_UID, "aishell", "global", "", "")
+        assert canon_uid != alias_uid
+        conn.execute(
+            "INSERT INTO agent_runtimes (name, credential_id, engine_uid, credential_uid) "
+            "VALUES ('hwcloud', 1, ?, ?)", (canon_uid, CRED_UID))
+        keeper_id = conn.execute("SELECT id FROM agent_runtimes WHERE name='hwcloud'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO agent_runtimes (name, credential_id, engine_uid, credential_uid) "
+            "VALUES ('aishell', 1, ?, ?)", (alias_uid, CRED_UID))
+        alias_id = conn.execute("SELECT id FROM agent_runtimes WHERE name='aishell'").fetchone()[0]
+        conn.execute("INSERT INTO agent_type_runtime_pool (agent_type, runtime_id, engine_uid) "
+                     "VALUES ('coding', ?, ?)", (alias_id, alias_uid))
+        conn.execute("UPDATE agent_runtimes SET engine_uid=NULL WHERE name='opencode'")
+        conn.commit()
+
+        _add_anchor_columns(conn)
+        report = db_setup._migration_1011_backfill_rederive_engine_uids(conn)
+
+        assert conn.execute("SELECT engine_uid FROM agent_runtimes WHERE name='hwcloud'")\
+            .fetchone()[0] == canon_uid, "持有者 uid 不变"
+        assert conn.execute("SELECT engine_uid FROM agent_runtimes WHERE name='aishell'")\
+            .fetchone()[0] is None, "重行让出 uid（唯一索引无冲突）"
+        assert conn.execute("SELECT engine_uid FROM agent_type_runtime_pool")\
+            .fetchone()[0] == canon_uid, "重行引用改绑到持有者 uid"
+        assert any(d["runtime_id"] == alias_id and d["kept_id"] == keeper_id
+                   for d in report["duplicated_engine_rows"])
+
 
 # ---------------------------------------------------------------------------
 # 报告补写（已盖章存量库）

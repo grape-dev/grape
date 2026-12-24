@@ -3,7 +3,7 @@ import sys, os
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 
 class TestWorkdir:

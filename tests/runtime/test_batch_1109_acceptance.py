@@ -90,7 +90,7 @@ def test_1564_violation_projection_shape():
 @pytest.mark.skip(reason="被测对象随 Vue 迁移下线（本 PR 删除 src/api/static/js/pages/* 与 admin.js）：断言改写到 Vue 源为后续专项，不得以跳过冒充已覆盖")
 def test_1579_note_hook_pr_number_sources():
     """PR 号来源链：payload 结构化字段 > URL 兜底；Note Hook 的 iid(评论 id) 不得当 PR 号。"""
-    from src.api.event_pipeline import _extract_pr_number
+    from src.domains.runtime.pipeline.event_pipeline import _extract_pr_number
     # 1) payload 的 merge_request.iid 命中
     num, src = _extract_pr_number({}, {"merge_request": {"iid": 1011}}, "note_hook_pr")
     assert (num, src) == ("1011", "payload")
@@ -193,7 +193,7 @@ def test_1546_agent_task_id_direct_lookup_and_legacy_fallback():
 @pytest.mark.skip(reason="被测对象随 Vue 迁移下线（本 PR 删除 src/api/static/js/pages/* 与 admin.js）：断言改写到 Vue 源为后续专项，不得以跳过冒充已覆盖")
 def test_1599_resume_stage_and_review_outcome():
     """哨兵 owner_agent 回落 issue；noop 拆出机器可读 reason；不改写名义 status。"""
-    from src.api.issues_center import _resume_stage
+    from src.domains.runtime.issues_center import _resume_stage
     from src.api.routes.issues import _review_outcome
     assert _resume_stage("pending_review") == "issue"
     assert _resume_stage("bot_takeover") == "issue"
@@ -208,7 +208,7 @@ def test_1599_resume_stage_and_review_outcome():
 
 def test_1599_status_stage_convergence_on_resume():
     """pending_review 恢复：status 翻回 processing，stage 从 pending_review 回落到真实节点。"""
-    from src.api.issues_center import _resume_issue_waiting, _read_issue_status
+    from src.domains.runtime.issues_center import _resume_issue_waiting, _read_issue_status
     repo, num = f"gitcode:t{_sfx()}/r", int(_sfx(), 16) % 900000 + 100000
     with db_lock:
         c = db.cursor()
@@ -235,7 +235,7 @@ def test_1599_status_stage_convergence_on_resume():
 # ============================== #1545 ==============================
 def test_1545_post_policy_strict_clean_off():
     """strict：无结构化 conclusion 即不回帖；clean：报错文本不回帖；off：应当照贴。"""
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
 
     err = "HTTP 500 upstream error: socket timeout"
     structured = "已修复 3 个文件，测试通过。"
@@ -257,7 +257,7 @@ def test_1545_post_policy_strict_clean_off():
 
 def test_1545_policy_off_restores_posting():
     """policy=off = 关闭抑制、恢复照贴（修复前实现返回空串＝全抑制，与本断言冲突）。"""
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
     os.environ["GRAPE_RESULT_POST_POLICY"] = "off"
     try:
         out = ep._apply_agent_result_policy("已修复 3 个文件。", "已修复 3 个文件。", "", "t", 1, "r", 1, "coding")
@@ -270,7 +270,7 @@ def test_1545_policy_off_restores_posting():
 def test_1573_pr_merged_resumes_pending_review_then_advances():
     """qa 阶段 pending_review + PR 合并 → 先恢复 processing，再推进 stage qa→sre。"""
     from src.api.session_store import set_issue_stage
-    from src.api.issues_center import _resume_issue_waiting, _read_issue_status
+    from src.domains.runtime.issues_center import _resume_issue_waiting, _read_issue_status
     repo, num = f"gitcode:t{_sfx()}/r", int(_sfx(), 16) % 900000 + 100000
     with db_lock:
         c = db.cursor()

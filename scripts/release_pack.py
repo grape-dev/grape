@@ -251,6 +251,20 @@ def pack_backend(ts):
         print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/api.js")
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
+    # Issue #7036：出包前跑前端发布门禁——键与产物摘要绑定 / 产物 build_commit 不旧于
+    # 源码 / 无 .bak-* 残留。半旧产物混包会让同号键下发两份不同 bundle，任一断言未过
+    # 即中止出包（旧 bundle 输入非 0 退出的验收见
+    # tests/api/test_verify_frontend_release.py）。
+    gate = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "verify_frontend_release.py")],
+        cwd=ROOT, capture_output=True, text=True,
+        timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT)
+    if gate.returncode != 0:
+        print(f"[FATAL] 前端发布门禁未通过（exit={gate.returncode}）：")
+        print(gate.stdout.strip())
+        if gate.stderr.strip():
+            print(gate.stderr.strip())
+        sys.exit(1)
     # Issue #3756：登记表缺件即 FATAL（与 static-dist 缺产物同口径）。
     assert_contracts_ready(ROOT)
     make_subtar_gz(_backend_file_items(), out)
@@ -288,6 +302,12 @@ def _parse_dsn(dsn):
 # 只用于打包时把「域实例不可达」快速暴露；dev build-007 实测三域连接 7.8~10ms（同 VPC，3 次采样），
 # 10s 约为实测 p100 的 1000 倍，纯粹是失败上限而非正常路径预算。可用环境变量覆盖。
 DB_CONNECT_TIMEOUT = int(os.environ.get("GRAPE_PACK_DB_CONNECT_TIMEOUT", "10"))
+
+# 前端发布门禁子进程上限：门禁自身只做本地文件/摘要比对（grading 4 项），实测 <2s；
+# 300s 不是预算而是「别无限挂着」的安全上限，可用环境变量覆盖。真正的耗时测量
+# （CI 与发版机 p50/p99）登记在 Issue #7037 的待决策 3，测量到位后再改这个值。
+RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
+    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 def _ownership_map():
     """读 configs/table_ownership.json（唯一权威）：表名 -> 归属域。"""
@@ -658,6 +678,15 @@ def gen_install_md(ts, sub_pkgs):
 > 包版本: {ts} (git: {git_ver})
 > 包名: {pkg_name}
 > OBS 下载: {obs_base}/{pkg_name}
+
+## 0. 前端产物纪律 (Issue #7036)
+
+- 本包的壳页缓存键（`viewjs/*.js?v=`、注入 CSS `?v=`）为产物内容摘要（sha256 前 8 位），
+  出包时已由 scripts/verify_frontend_release.py 门禁校验：键与产物绑定、产物 build_commit
+  不旧于源码、产物目录无 `.bak-*` 残留。
+- 发版机部署时禁止单文件替换 `static-dist/viewjs` 下发（同号两份 bundle 的根因）；
+  任何手工备份必须移出 `static-dist/viewjs`（移到产物目录外），目录内残留 `.bak-*`
+  会被下次门禁拦下。
 
 ## 1. 部署拓扑
 

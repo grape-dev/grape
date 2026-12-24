@@ -8,6 +8,10 @@ __pycache__
 .gitignore
 .env
 *.md
+# help/ 是 help.html 的生成源（src/kernel/help_page_gen.py 渲染 help/usage|api|reference|developer
+# 下的 markdown，启动期生成 /static/help.html）。上面的 *.md 会把源全部挡在镜像外，
+# 导致镜像里 COPY help 只得到一个空目录、帮助中心页面为空。
+!help/**/*.md
 docs/
 skills/tools/
 skills/huawei-cloud-ecs-servers/

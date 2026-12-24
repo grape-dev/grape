@@ -5,12 +5,14 @@
 const G = globalThis
 const API = () => G.API
 
-const state = { loaded: false, loading: false, metas: [], dot: {}, icon: {} }
+const state = { loaded: false, promise: null, metas: [], dot: {}, icon: {} }
 
+// 返回同一份请求的 Promise：调用方 await 后重渲染，颜色/图标才可见
+// （state 非响应式，meta 到达不会自己触发视图更新）。
 export function loadEngineMeta() {
-  if (state.loaded || state.loading) return
-  state.loading = true
-  API()
+  if (state.loaded) return Promise.resolve()
+  if (state.promise) return state.promise
+  state.promise = API()
     .get('/engines/meta')
     .then(function (d) {
       const metas = (d && d.engines) || []
@@ -25,8 +27,10 @@ export function loadEngineMeta() {
       state.loaded = true
     })
     .catch(function () {
-      state.loading = false
+      // 失败不缓存，下一次调用可重试
+      state.promise = null
     })
+  return state.promise
 }
 
 export function engineMetas() {

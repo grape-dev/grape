@@ -25,8 +25,8 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from src.api.main import app  # noqa: E402
-from src.api import auth_token  # noqa: E402
-import src.kernel.auth_sdk.auth_token as _auth_token_impl  # noqa: E402  # canonical（src.api.auth_token 是 sys.modules 别名）
+from src.kernel.auth_sdk import auth_token  # noqa: E402
+import src.kernel.auth_sdk.auth_token as _auth_token_impl  # noqa: E402  # canonical（src.kernel.auth_sdk.auth_token 是 sys.modules 别名）
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.storage import StorageBackend  # noqa: E402
 

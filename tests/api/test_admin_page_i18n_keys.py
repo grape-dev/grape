@@ -8,6 +8,10 @@
 本守卫把「视图里出现的字面 key」与「两份语言包的键集」绑死：缺一个就红。
 边界：只扫字面 key —— `t('page.col_' + k)` / `t('page.health_' + s)` 这类拼前缀的
 动态用法不扫（反向「死词条」也不扫：本文件有大量前缀拼接键，硬扫会全是假红）。
+
+错误码词条：`AdminView.vue` 的 `errMsg` 用 `t('error.' + error_code)` 渲染后端错误码，
+`error` 段缺词条会显示裸 key；这里锁住 `admin_refresh` / `require_admin` 查库异常返回的
+503 `ADMIN_AUTH_UNAVAILABLE`，zh/en 两侧都必须有非空文案。
 """
 import json
 import pathlib
@@ -19,6 +23,8 @@ VIEWS = ROOT / "src" / "api" / "frontend" / "app" / "src" / "views"
 
 # t('page.some_key' 与 t('page.some_key', '兜底文案') 两种形态都要覆盖
 _KEY = re.compile(r"t\(\s*'page\.([a-z0-9_]+)'")
+# 管理端认证与 reset-password 二次确认相关的错误码；AdminView 以 t('error.' + code) 取文案
+_LOCKED_ERROR_CODES = ("ADMIN_AUTH_UNAVAILABLE", "ADMIN_REAUTH_REQUIRED", "ADMIN_REAUTH_FAILED")
 
 
 def _locale_page_keys(lang: str) -> set[str]:
@@ -45,3 +51,18 @@ def test_every_page_key_in_view_exists_in_both_locales():
             f"{lang}/admin.json 缺少视图在用的 page.* 词条（缺失时 t() 静默回退中文兜底，"
             f"英文界面会显示中文）：{json.dumps(missing, ensure_ascii=False)}"
         )
+
+
+def test_admin_auth_error_codes_have_locale_text():
+    problems = []
+    for lang in ("zh", "en"):
+        data = json.loads((LOCALES / lang / "admin.json").read_text(encoding="utf-8"))
+        error = data.get("error") or {}
+        for code in _LOCKED_ERROR_CODES:
+            value = error.get(code)
+            if not isinstance(value, str) or not value.strip():
+                problems.append(f"{lang}/admin.json error.{code}")
+    assert not problems, (
+        "admin.json 缺少错误码词条（AdminView 的 errMsg 用 t('error.' + code)，"
+        f"缺词条会显示裸 key）：{problems}"
+    )

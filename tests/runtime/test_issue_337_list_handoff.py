@@ -55,7 +55,7 @@ _ensure_db()
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.routes.issues import targets_issue, handoff_issue, IssueHandoffBody  # noqa: E402
-from src.api.issues_center import get_handoff_targets  # noqa: E402
+from src.domains.runtime.issues_center import get_handoff_targets  # noqa: E402
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -360,7 +360,7 @@ def test_handoff_requires_target_scene_id():
 def test_handoff_skipped_duplicate_transparent():
     """目标场景已有 running a2a_event → _cross_pipeline_handoff 拦截，端点透传 skipped。"""
     from unittest.mock import patch
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     _set_issue(200, "source-scene")
     _seed_scenes()
     append_event(

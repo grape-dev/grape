@@ -73,6 +73,32 @@ def _http(url: str, method: str = "GET", timeout: float = 30.0, headers: dict | 
         return -1, str(e)[:60]
 
 
+def _post_json(url: str, timeout: float = 10.0) -> tuple[int, str]:
+    """POST 空 JSON 体探测路由行为（空体不构成合法 handoff，无派发副作用）。"""
+    req = urllib.request.Request(url, data=b"{}", method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - 读不到体不影响状态码判定
+            body = ""
+        return e.code, body
+    except Exception as e:  # noqa: BLE001
+        return -1, str(e)[:120]
+
+
+def _has_endpoint_hint(body: str) -> bool:
+    try:
+        data = json.loads(body or "")
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(data, dict) and all(
+        k in data for k in ("available_endpoint", "retry_hint", "reason"))
+
+
 def fetch_routes(port: int) -> dict[str, set[str]]:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/openapi.json", timeout=20) as r:
@@ -295,6 +321,26 @@ def main() -> int:
             if code == 404:
                 public_problems.append({"kind": "public-404", "path": path})
 
+    # Issue #6986：POST /api/pipeline/handoff 不再允许裸 405。mgmt 必须反代 event
+    # 并回传上游状态；代理不可用时必须是带可用端点提示的结构化 502/405。
+    handoff_post: dict[str, int] = {}
+    for role in ("mgmt", "event"):
+        port = ports.get(role)
+        if not port or not routes.get(role):
+            continue
+        code, text = _post_json(f"http://127.0.0.1:{port}/api/pipeline/handoff")
+        handoff_post[role] = code
+        if code == -1:
+            continue  # 已由 liveness 报出
+        if role == "mgmt" and code == 405:
+            problems.append({"kind": "handoff-post-bare-405", "role": role,
+                             "port": port, "status": code,
+                             "detail": "mgmt 对 pipeline handoff 未反代 event，仍回裸 405"})
+        elif code in (405, 502) and not _has_endpoint_hint(text):
+            problems.append({"kind": "handoff-post-missing-hint", "role": role,
+                             "port": port, "status": code,
+                             "detail": "错误信封缺少 available_endpoint/retry_hint/reason"})
+
     problems.extend(config_conflicts)
 
     report = {
@@ -303,6 +349,7 @@ def main() -> int:
         "alive_routes": alive,
         "nginx_rules": len(rules),
         "checked_paths": len(all_paths),
+        "handoff_post": handoff_post,
         "problems": problems,
         "public_problems": public_problems,
     }

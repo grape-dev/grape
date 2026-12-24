@@ -5,7 +5,7 @@
     <div v-else-if="error" class="mfd__hint">{{ error }}</div>
     <template v-else-if="item">
       <div class="mfd__actions">
-        <AGButton variant="plain" size="sm" @click="back">{{ t('back_to_list') }}</AGButton>
+        <AGBreadcrumb :items="crumbs" style="margin-bottom: 0; flex: 1" />
         <AGButton variant="danger" size="sm" @click="del($event)">{{ t('delete') }}</AGButton>
       </div>
 
@@ -116,11 +116,12 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 const G = globalThis
 
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 
 const props = defineProps({ feedbackId: { type: [String, Number], default: '' } })
 
@@ -165,6 +166,12 @@ function fmtTime(s, len) {
 function back() {
   G.app.nav('my-feedback')
 }
+const crumbs = computed(function () {
+  return [
+    { label: t('my_feedback'), onClick: back },
+    { label: t('detail_title') },
+  ]
+})
 function openAttach() {
   window.open(item.value.attachment_url, '_blank')
 }
@@ -224,6 +231,7 @@ onMounted(function () {
 }
 .mfd__actions {
   display: flex;
+  align-items: center;
   gap: var(--s-2);
   margin-bottom: var(--s-3);
 }

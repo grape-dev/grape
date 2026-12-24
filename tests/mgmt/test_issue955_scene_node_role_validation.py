@@ -88,7 +88,7 @@ def _mk_scene(scene_id, nodes, repo_key="955/repo", user_id=1):
         except Exception:
             pass
         db.commit()
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=repo_key, nodes=nodes)
 
@@ -124,7 +124,7 @@ class TestSceneNodeRoleValidation:
         assert "prepare" in ei.value.detail["message"]
 
     def test_update_scene_invalid_role_400(self):
-        from src.api.pipeline_config import create_custom_scene
+        from src.domains.mgmt.pipeline_config import create_custom_scene
         from src.domains.mgmt.routes.scenes import update_scene, UpdateSceneRequest, SceneNodeInput
         create_custom_scene(scene_id="s955-upd", name="s955-upd", description="",
                             repo_key="gitcode:955/repo",
@@ -155,7 +155,7 @@ class TestEngineBindingIdFirst:
         _mk_scene("s955-bind", [{"id": "vod", "tag": "准备工作", "skill": "vod",
                                  "mode": "emit", "next": "done", "handoff": "complete",
                                  "engine_runtime_ids": [eng]}])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s955-bind", "vod", repo_key="955/repo", user_id=1)
         assert b["status"] == "bound"
         assert b["engine_ids"] == [eng]
@@ -166,7 +166,7 @@ class TestEngineBindingIdFirst:
         _mk_scene("s955-fb", [{"id": "stage_1", "tag": "issue", "skill": "issue-advance",
                                "mode": "emit", "next": "done", "handoff": "complete",
                                "engine_runtime_ids": [eng]}])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s955-fb", "issue", repo_key="955/repo", user_id=1)
         assert b["status"] == "bound"
         assert b["engine_ids"] == [eng]
@@ -178,7 +178,7 @@ class TestEngineBindingIdFirst:
              "next": "coding", "handoff": "a2a"},
             {"id": "coding", "tag": "开发阶段", "skill": "implementation", "mode": "emit",
              "next": "done", "handoff": "complete"}])
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         node = get_node_by_tag("s955-nbt", "coding", repo_key="955/repo")
         assert node is not None
         assert node["skill"] == "implementation"
@@ -187,7 +187,7 @@ class TestEngineBindingIdFirst:
         _mk_scene("s955-nbt2", [
             {"id": "stage_x", "tag": "coding", "skill": "impl-x", "mode": "emit",
              "next": "done", "handoff": "complete"}])
-        from src.api.pipeline_config import get_node_by_tag
+        from src.domains.mgmt.pipeline_config import get_node_by_tag
         node = get_node_by_tag("s955-nbt2", "coding", repo_key="955/repo")
         assert node is not None
         assert node["skill"] == "impl-x"
@@ -320,7 +320,7 @@ class TestApplySceneIdFirst:
 
     def test_apply_scene_agent_type_from_id_not_display_tag(self, monkeypatch):
         """tag=中文阶段名 + id=vod 的节点在 apply 路径 agent_type 取 'vod'。"""
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         import src.domains.mgmt.routes.scenes as scenes_mod
 
         eng = _mk_engine("opencode-955ap", credential_id=_mk_cred("c-955ap"),

@@ -147,7 +147,7 @@ def _seed_issue(status="completed", stage="done", number=77):
 
 def _seed_sre_event(number=77, sha=_SHA, status="completed"):
     """建一条已完成 sre 验收事件（payload 携带候选 SHA + 验收证据）。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title=f"Task #{number}",
         issue_id=f"#{number}", source="a2a", agent_type="sre", actor="sre",
@@ -379,7 +379,7 @@ class TestCreateSuccess:
 class TestResultBranches:
     def test_fill_deployed_success(self):
         """exit 0 + deploy_url 证据 → deployed_success（子单终态）。"""
-        from src.api.issues_center import create_release_subissue, _backfill_release_subissue_result
+        from src.domains.runtime.issues_center import create_release_subissue, _backfill_release_subissue_result
         _clean()
         tid = _seed_issue(status="completed", number=130)
         _seed_sre_event(number=130, sha=_SHA)
@@ -397,7 +397,7 @@ class TestResultBranches:
 
     def test_fill_deploy_failed(self):
         """exit != 0 → deploy_failed，失败原因可查询。"""
-        from src.api.issues_center import _backfill_release_subissue_result
+        from src.domains.runtime.issues_center import _backfill_release_subissue_result
         _clean()
         tid = _seed_issue(status="completed", number=131)
         _seed_sre_event(number=131, sha=_SHA)
@@ -412,7 +412,7 @@ class TestResultBranches:
 
     def test_fill_not_executed(self):
         """exit 0 但无部署证据 → not_executed（阶段 completed 不视为发布成功）。"""
-        from src.api.issues_center import _backfill_release_subissue_result
+        from src.domains.runtime.issues_center import _backfill_release_subissue_result
         _clean()
         tid = _seed_issue(status="completed", number=132)
         _seed_sre_event(number=132, sha=_SHA)
@@ -426,7 +426,7 @@ class TestResultBranches:
 
     def test_completed_stage_is_not_release_success(self):
         """源需求仍是 completed，但发布结果独立判定——两者互不穿透。"""
-        from src.api.issues_center import _backfill_release_subissue_result
+        from src.domains.runtime.issues_center import _backfill_release_subissue_result
         _clean()
         tid = _seed_issue(status="completed", number=133)
         _seed_sre_event(number=133, sha=_SHA)
@@ -439,7 +439,7 @@ class TestResultBranches:
 
 def _create_direct(number, sha=_SHA):
     """绕过 HTTP 直建发布子单（供回填三分支测试用），返回 (sub_issue_number, seq)。"""
-    from src.api.issues_center import create_release_subissue
+    from src.domains.runtime.issues_center import create_release_subissue
     out = create_release_subissue(
         repo_key=REPO_KEY, issue_number=number, candidate_sha=sha,
         target_env=_ENV, evidence_ref=_EVIDENCE,
@@ -454,7 +454,7 @@ class TestBackfillIntegration:
     def _mk_sre_task_for_subissue(self, sub_num):
         """为发布子单建 sre 事件 + agent_tasks 行（普通 sre 任务，无旁路锚点）。"""
         import json as _json
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.engine.service import enqueue_task
         _seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title=f"Sub #{sub_num}",
@@ -519,7 +519,7 @@ class TestBackfillIntegration:
     def test_normal_sre_task_unaffected(self):
         """普通 sre 任务（非发布子单）→ 钩子零影响（不报错不回填）。"""
         from src.domains.runtime.engine.service import complete_task
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.engine.service import enqueue_task
         _clean()
         # 普通需求（无 release 字段）走正常 sre
@@ -543,7 +543,7 @@ class TestBackfillIntegration:
 class TestStateMachineIntact:
     def test_task_status_flows_completed_single_revert_exit(self):
         """_TASK_STATUS_FLOWS：completed 仅新增 Issue #1408 的 pending_review 撤销出口。"""
-        from src.api.issues_center import _TASK_STATUS_FLOWS
+        from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
         assert _TASK_STATUS_FLOWS.get("completed") == ("pending_review",)
         assert "completed" in _TASK_STATUS_FLOWS
 
@@ -617,7 +617,7 @@ class TestReviewFixesPR799:
     def test_r2_fail_task_normal_sre_unaffected(self):
         """R2 保险：普通 sre 任务（非发布子单）fail_task 零影响。"""
         from src.domains.runtime.engine.service import fail_task
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.engine.service import enqueue_task
         _clean()
         _seed_issue(status="completed", number=164)
@@ -653,7 +653,7 @@ class TestReviewFixesPR799:
 
     def _mk_sre_task_for_subissue(self, sub_num):
         """建带发布子单上下文的 sre 事件 + agent_tasks 行（同 TestBackfillIntegration）。"""
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.engine.service import enqueue_task
         _seq = append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title=f"Sub #{sub_num}",
@@ -716,11 +716,11 @@ class TestReviewFixesPR818:
     def test_race_unique_violation_maps_to_409(self):
         """R1：并发绕过前置查询命中唯一约束（_sync_release_fields 抛唯一冲突）→ 409 duplicate。"""
         import sqlite3 as _sq
-        from src.api.issues_center import create_release_subissue, ProductionReleaseError
+        from src.domains.runtime.issues_center import create_release_subissue, ProductionReleaseError
         _clean()
         _seed_issue(status="completed", number=181)
         _seed_sre_event(number=181, sha=_SHA)
-        with mock.patch("src.api.issues_center._sync_release_fields",
+        with mock.patch("src.domains.runtime.issues_center._sync_release_fields",
                         side_effect=_sq.IntegrityError(
                             "UNIQUE constraint failed: issue.repo_key, issue.parent_issue_number")):
             try:
@@ -739,11 +739,11 @@ class TestReviewFixesPR818:
 
     def test_bind_failure_raises_archive_failed(self):
         """R2：绑定要素落库失败（非唯一冲突）→ 显式 release_archive_failed，不再静默 200。"""
-        from src.api.issues_center import create_release_subissue, ProductionReleaseError
+        from src.domains.runtime.issues_center import create_release_subissue, ProductionReleaseError
         _clean()
         _seed_issue(status="completed", number=182)
         _seed_sre_event(number=182, sha=_SHA)
-        with mock.patch("src.api.issues_center._sync_release_fields",
+        with mock.patch("src.domains.runtime.issues_center._sync_release_fields",
                         side_effect=RuntimeError("db locked")):
             try:
                 create_release_subissue(
@@ -760,7 +760,7 @@ class TestReviewFixesPR818:
 
     def test_stage_failure_raises_archive_failed(self):
         """R2：set_issue_stage 失败 → 显式 release_archive_failed（子单不得无阶段路由返回 200）。"""
-        from src.api.issues_center import create_release_subissue, ProductionReleaseError
+        from src.domains.runtime.issues_center import create_release_subissue, ProductionReleaseError
         _clean()
         _seed_issue(status="completed", number=183)
         _seed_sre_event(number=183, sha=_SHA)
@@ -781,7 +781,7 @@ class TestReviewFixesPR818:
 
     def test_is_release_subissue_accepts_hash_prefixed_id(self):
         """Optional-3：issue_opened 回声 issue_id 形如 '#N' 也能识别（原 int('#N') 恒 False）。"""
-        from src.api.issues_center import is_release_subissue
+        from src.domains.runtime.issues_center import is_release_subissue
         _clean()
         tid = _seed_issue(status="completed", number=184)
         _seed_sre_event(number=184, sha=_SHA)
@@ -794,7 +794,7 @@ class TestReviewFixesPR818:
 
     def test_is_release_subissue_title_prefix_fallback(self):
         """Optional-3：绑定字段落库前的竞态窗口，标题前缀 `发布子单：` 兜底识别。"""
-        from src.api.issues_center import is_release_subissue
+        from src.domains.runtime.issues_center import is_release_subissue
         _clean()
         with db_lock:
             c = db.cursor()

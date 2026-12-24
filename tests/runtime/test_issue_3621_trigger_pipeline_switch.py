@@ -93,15 +93,15 @@ def _create(body_overrides: dict) -> dict:
 
     以同步桩替换 run_pipeline（记录调用），避免真实流水线异步派生事件污染后续用例。
     """
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     body = TaskCreateBody(repo_key=REPO, title="Issue3621 Test Task",
                           description="Test description", **body_overrides)
     with patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
                return_value={"number": 200}), \
-         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
-         patch("src.api.issues_center._get_issue_title", return_value=""), \
+         patch("src.domains.runtime.issues_center._get_user_id_by_gitcode", return_value=1), \
+         patch("src.domains.runtime.issues_center._get_issue_title", return_value=""), \
          patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline",
                side_effect=_pipeline_stub):
         return asyncio.run(create_task_via_issue(body, USER))
@@ -172,7 +172,7 @@ class TestLaterTriggerOfCreatedIssue:
     @_fresh
     def test_trigger_created_issue_enters_pipeline_once(self):
         """对 stage=created 挂单触发：入链（stage=vod + issue_opened 事件），重复触发 409 幂等"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         assert _stage_of("#200") == "created"
@@ -212,7 +212,7 @@ class TestLaterTriggerOfCreatedIssue:
     @_fresh
     def test_trigger_non_created_stage_rejected(self):
         """stage=vod（已入链）触发 → 409 拒绝"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
         from src.api.session_store import set_issue_stage
 
         set_issue_stage(REPO, "#300", "vod", "vod")
@@ -223,7 +223,7 @@ class TestLaterTriggerOfCreatedIssue:
     @_fresh
     def test_trigger_failure_rolls_back_to_created(self):
         """run_pipeline 抛错：回滚 stage=created（无事件），可再次触发而不卡死"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         with patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline",
@@ -237,7 +237,7 @@ class TestLaterTriggerOfCreatedIssue:
     @_fresh
     def test_trigger_failure_after_event_landed_is_success(self):
         """run_pipeline 落事件后才抛错：事件已存在视为入链成功（不误报 502/不卡死）"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
 
@@ -261,7 +261,7 @@ class TestLaterTriggerOfCreatedIssue:
     @_fresh
     def test_trigger_without_event_rolls_back_and_retryable(self):
         """run_pipeline 返回但未落事件：回滚 created，随后可成功重试（不永久 409）"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
 
@@ -310,7 +310,7 @@ class TestTriggerAuditTrail:
     @_fresh
     def test_trigger_success_writes_audit_with_required_detail(self):
         """触发成功：写 issue_pipeline_triggered_from_created，detail 携带仓/单/阶段/actor/seq"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         audits = []
@@ -339,7 +339,7 @@ class TestTriggerAuditTrail:
     @_fresh
     def test_audit_failure_warns_but_never_blocks_trigger(self):
         """审计写入抛错：仅 warning 降级，触发主链路照常成功（QA C3：审计失败不阻断）"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         assert _create({"trigger_pipeline": False})["created"] is True
         with patch("src.domains.mgmt.public.log_audit",
@@ -391,7 +391,7 @@ class TestHttpEntryLayer:
     def test_create_route_parses_string_false(self):
         """HTTP 建单入口：字符串 "false" 必须解析为 False（不能 bool("false") → True）"""
         with _http_client() as client, \
-                patch("src.api.issues_center.create_task_via_issue",
+                patch("src.domains.runtime.issues_center.create_task_via_issue",
                       new=AsyncMock(return_value={"ok": True})) as m:
             resp = client.post("/api/issues/owner/issue3621-test",
                                json={"repo_key": REPO, "title": "T", "description": "D",
@@ -403,7 +403,7 @@ class TestHttpEntryLayer:
     @_fresh
     def test_create_route_parses_string_true(self):
         with _http_client() as client, \
-                patch("src.api.issues_center.create_task_via_issue",
+                patch("src.domains.runtime.issues_center.create_task_via_issue",
                       new=AsyncMock(return_value={"ok": True})) as m:
             resp = client.post("/api/issues/owner/issue3621-test",
                                json={"repo_key": REPO, "title": "T", "description": "D",
@@ -445,7 +445,7 @@ class TestReviewFixStatusGuardInClaim:
     @_fresh
     def test_cancelled_created_issue_rejected_400(self):
         """stage=created + status=cancelled：直接调用触发实现 → 400（终态守卫在核心层生效）"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         self._insert_created_issue("cancelled")
         with patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline") as m:
@@ -457,7 +457,7 @@ class TestReviewFixStatusGuardInClaim:
 
     @_fresh
     def test_completed_created_issue_rejected_400(self):
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         self._insert_created_issue("completed")
         with patch("src.domains.runtime.pipeline.event_pipeline.run_pipeline") as m:
@@ -470,7 +470,7 @@ class TestReviewFixStatusGuardInClaim:
     def test_cancel_race_window_blocked_by_cas(self):
         """并发取消窗口（读取 status 通过后、CAS 前被取消）→ CAS 0 行 → 400，不触发"""
         import src.domains.runtime.issues_center as ic
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         self._insert_created_issue("active")
 
@@ -545,7 +545,7 @@ class TestReviewFixRollbackRestoresStatus:
     @_fresh
     def test_no_event_rollback_restores_active_status(self):
         """run_pipeline 已把 status 同步为 processing 但未落事件 → 回滚后 status=active"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         self._create_pending()
 
@@ -568,7 +568,7 @@ class TestReviewFixRollbackRestoresStatus:
     @_fresh
     def test_rollback_preserves_cancelled_status(self):
         """认领后、触发过程中被取消（status=cancelled）→ 回滚保留终态，不复活为 active"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         self._create_pending()
 
@@ -603,7 +603,7 @@ class TestReviewFixTriggerEventCount:
 
     @_fresh
     def test_bypass_event_does_not_block_trigger(self):
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         with db_lock:
             c = db.cursor()
@@ -634,7 +634,7 @@ class TestReviewFixTriggerEventCount:
     @_fresh
     def test_pipeline_event_still_blocks_retrigger(self):
         """触发类事件存在 → 仍 409（幂等不破坏）"""
-        from src.api.issues_center import trigger_pending_issue_pipeline
+        from src.domains.runtime.issues_center import trigger_pending_issue_pipeline
 
         with db_lock:
             c = db.cursor()

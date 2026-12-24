@@ -27,3 +27,18 @@ export function stripRepoPrefix(raw) {
   }
   return s
 }
+
+// repo_key → { provider, bare }。provider 归一为小写（与后端 canonical_repo_key 同口径），
+// 为 '' 表示该键没有平台前缀，展示层不得再各写一份 `indexOf(':')` 解析。
+export function splitRepoProvider(raw) {
+  const s = String(raw || '')
+  const bare = stripRepoPrefix(s)
+  if (bare !== s) return { provider: s.slice(0, s.indexOf(':')).toLowerCase(), bare }
+  // stripRepoPrefix 只认小写前缀；比较口径额外容忍大写写法，否则同一仓库的两种
+  // 写法会判成不同仓（大小写差异静默丢行）。
+  const i = s.indexOf(':')
+  if (i > 0 && /^[A-Za-z][A-Za-z0-9_-]*$/.test(s.slice(0, i)) && s.slice(i + 1).indexOf('/') > 0) {
+    return { provider: s.slice(0, i).toLowerCase(), bare: s.slice(i + 1) }
+  }
+  return { provider: '', bare: s }
+}

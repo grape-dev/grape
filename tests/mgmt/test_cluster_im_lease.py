@@ -184,7 +184,7 @@ class TestHeartbeatFutureGuard:
 
 class TestNotifyObservability:
     def test_resolve_miss_reasons(self):
-        from src.api import issues_center as ic
+        from src.domains.runtime import issues_center as ic
         # no_bm
         assert ic._resolve_user_chat_bot(None, 1) is None
         # 无会话记录 → no_session_row
@@ -199,7 +199,7 @@ class TestNotifyObservability:
         （原用例语义是"会话行有 app_id 但 BotManager 内存里没有"，bm 参数已弃用，
         现在等价于"没有本人安装行"这条负路径。）
         """
-        from src.api import issues_center as ic
+        from src.domains.runtime import issues_center as ic
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM chat_agent_session WHERE user_id=91001")
@@ -211,7 +211,7 @@ class TestNotifyObservability:
 
     def test_pending_review_notify_skip_no_ctx_counter(self):
         import asyncio as _a
-        from src.api import issues_center as ic
+        from src.domains.runtime import issues_center as ic
         ic._IM_NOTIFY_COUNTERS.clear()
         _a.run(ic._run_pending_review_notify(None, None, 1, "", "", "审核点", "ref",
                                              "gitcode:org/test", 1, {}))
@@ -222,7 +222,7 @@ class TestNotifyObservability:
     def test_pending_review_notify_send_ok_counter(self):
         import asyncio as _a
         from unittest.mock import AsyncMock
-        from src.api import issues_center as ic
+        from src.domains.runtime import issues_center as ic
         ic._IM_NOTIFY_COUNTERS.clear()
         ctx = type("Ctx", (), {"name": "chat_bot_cli_x"})()
         api = AsyncMock()

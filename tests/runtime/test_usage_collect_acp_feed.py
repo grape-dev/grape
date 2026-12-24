@@ -220,6 +220,56 @@ class TestCloudIsolation:
         assert got[0]["input"] == 42 and got[0]["model"] == "m", "主机账本 999 不得混入"
 
 
+class TestHostSharedHwcloudLog:
+    """主机级 `~/.hwcloud/logs/hwcloud.log` 是所有任务共享的日志（Issue #6456）。
+
+    没有 start() 基线就没有可信起点——整文件回读会把历史行计入本次任务；老版本
+    行没有 cwd 键，无法归属到任何任务——两种都不读不算，绝不冒充本次用量。
+    """
+
+    def _host_log(self, tmp_path):
+        d = tmp_path / ".hwcloud" / "logs"
+        d.mkdir(parents=True)
+        return str(d / "hwcloud.log")
+
+    @staticmethod
+    def _line(cwd, sid, model="glm-5.3", inp=10, out=2):
+        o = {"msg": "agent end", "prompt_tokens": inp, "completion_tokens": out}
+        if cwd is not None:
+            o["cwd"] = cwd
+        if sid is not None:
+            o["session_id"] = sid
+        if model:
+            o["model"] = model
+        return json.dumps(o) + "\n"
+
+    def test_host_log_not_read_without_start_baseline(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import usage_collect as uc
+        path = self._host_log(tmp_path)
+        with open(path, "w", encoding="utf-8") as f:
+            # 老版本 CLI 的历史行：没有 cwd/session 键，行级过滤无法排除
+            f.write(self._line(None, None, model="", inp=111))
+        monkeypatch.setattr(uc, "_home_dir", lambda home="": str(tmp_path))
+
+        col = uc.UsageCollector("hwcloud", cwd="/tmp/this-task", session_id="this-sid")
+        assert col.finish() == [], "无 start() 基线时主机共享日志不得整文件回读串账"
+
+    def test_host_log_reads_only_attributed_lines_beyond_baseline(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import usage_collect as uc
+        path = self._host_log(tmp_path)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self._line("/tmp/this-task", "this-sid", inp=111))  # start 之前的历史行
+        monkeypatch.setattr(uc, "_home_dir", lambda home="": str(tmp_path))
+
+        col = uc.UsageCollector("hwcloud", cwd="/tmp/this-task", session_id="this-sid")
+        col.start()
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(self._line("/tmp/this-task", "this-sid", inp=7))  # 本次新增、可归属
+            f.write(self._line(None, "this-sid", inp=5))              # 新增但无 cwd——无法归属
+        got = col.finish()
+        assert [(r["model"], r["input"]) for r in got] == [("glm-5.3", 7)], got
+
+
 class TestReplayIdempotency:
     def test_same_record_yields_same_dedup_key(self):
         """服务端稳定键：同 (task_id, source, model, turn) 重放 → 同一个 dedup_key。"""

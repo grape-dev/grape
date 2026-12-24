@@ -166,16 +166,16 @@ def notify_env(sched):
         api = "apiX"
     # 用 sys.modules 打桩三个依赖模块 —— 必须保存并在 teardown 原样还原，
     # 否则后续测试文件会拿到缺属性的假模块（曾导致 test_table* 大面积 ImportError）。
-    _stub_names = ("src.api.main", "src.api.issues_center", "src.kernel.prompt_builder")
+    _stub_names = ("src.api.main", "src.domains.runtime.issues_center", "src.kernel.prompt_builder")
     _saved_mods = {n: sys.modules.get(n) for n in _stub_names}
     fm = types.ModuleType("src.api.main")
     fm.bot_manager = _BM()
     sys.modules["src.api.main"] = fm
-    ic = types.ModuleType("src.api.issues_center")
+    ic = types.ModuleType("src.domains.runtime.issues_center")
     ic._get_feishu_open_id_by_user_id = lambda uid: "ou-X"
     # A2 M2 后的契约：返回 BotContext（有 app_id），api 由调用方按 app_id 取共享客户端
     ic._resolve_user_chat_bot = lambda bm, uid: types.SimpleNamespace(app_id="appX")
-    sys.modules["src.api.issues_center"] = ic
+    sys.modules["src.domains.runtime.issues_center"] = ic
     pb = types.ModuleType("src.kernel.prompt_builder")
     pb._resolve_server_url = lambda rid=0: "http://web"
     sys.modules["src.kernel.prompt_builder"] = pb

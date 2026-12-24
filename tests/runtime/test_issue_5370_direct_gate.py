@@ -80,13 +80,13 @@ def _direct_env(monkeypatch, tmp_path):
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.engine.executor as executor_mod
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     import src.api.session_store as session_store
     import src.domains.runtime.engine.instances as instances
     import src.kernel.prompt_builder as pb
     import src.domains.runtime.engine.repogit as repogit
     import src.domains.runtime.engine.transient_retry as transient_retry
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.insight.public as insight_public
 
     ws = _clean_git_ws(tmp_path)

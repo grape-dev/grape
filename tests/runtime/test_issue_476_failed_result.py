@@ -50,7 +50,7 @@ def _clean():
 
 def _mk_event(status="running", result="", issue_id="#7", agent_type="sre",
               event_type="a2a_event", repo_key=_REPO) -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(
         repo_key=repo_key, event_type=event_type,
         title="issue476-test", issue_id=issue_id, source="a2a",
@@ -209,7 +209,7 @@ class TestUpdateEventStatusDefense:
         _clean()
 
     def test_bare_failed_backfills_diag(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         seq = _mk_event(status="running")
         update_event_status(seq, "failed")
         row = _row(seq)
@@ -219,7 +219,7 @@ class TestUpdateEventStatusDefense:
         assert row[2], f"裸 failed 应回填 completed_at，实际 {row[2]!r}"
 
     def test_explicit_result_preserved(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         seq = _mk_event(status="running")
         update_event_status(seq, "failed", result="用户手动终止事件")
         row = _row(seq)
@@ -227,7 +227,7 @@ class TestUpdateEventStatusDefense:
         assert row[3] == "用户手动终止事件", f"显式 result 应优先，实际 {row[3]!r}"
 
     def test_completed_not_affected(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         seq = _mk_event(status="running")
         update_event_status(seq, "completed")
         row = _row(seq)

@@ -393,6 +393,24 @@
 
 ---
 
+## 沙箱模板扫描 / 校验与 DevBox 凭据（A14 已发布契约口径）
+
+已发布契约（`contracts/released/2.3.0.json` 登记的 operation）保持 2xx 语义：异步化
+只以 additive 字段表达，**不把 200 改 202**，也**不用 409 表达「暂时没有在线 Worker」**。
+
+| 端点 | operationId | 已发布状态码 | 无在线 Worker 时 | additive 字段 | 409 保留条件 |
+|---|---|---|---|---|---|
+| `POST /api/settings/sandbox-providers/{provider_id}/scan-templates` | `settings_sandbox_provider_scan_templates` | 200 | 200 + `status=queued` + `reason=NO_SCAN_EXECUTOR` | `job_id` / `worker_job_id` / `status` / `reason` | 仅能力不匹配：`error_code=NO_MATCHING_CAPABILITY` |
+| `POST /api/settings/sandbox-templates/{tpl_id}/check` | `settings_sandbox_template_check` | 200 | 200 + `status=queued` + `reason=NO_TEMPLATE_CHECK_EXECUTOR` | 同上 + `error` | 同上（能力不匹配） |
+| `POST /api/devbox/credentials` | `devbox_credentials_auto_create` | 200 | 200 + `status=queued`（校验 job 已入队） | `job_id` / `status`（同 `validation_job_id` / `validation_status`） | 仅业务冲突：已有 valid 凭据 `already_valid` |
+
+- `templates_detected`：字段保留、OpenAPI 类型保持 `integer`、恒返回 `0`，标
+  `deprecated: true`，计划 2.4.0 移除；新调用方读 `job_id` / `validation_status`。
+
+- 管理台内部异步入口（`/api/admin/global-workers/...` 的 scan/probe job）不属于上述
+  已发布契约，保留 409/202 语义，见
+  `docs/design/global-workers.md` §10.22.6。
+
 ## 错误返回（全端点通用）
 
 | 码 | message（英文） | 场景 |

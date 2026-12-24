@@ -12,18 +12,29 @@ Issue #4295：新增 ``LockAcquireTimeout`` 专用处理器——进程级 ``db_
 是**本进程繁忙**（可重试），与「上游 VCS 故障」的 502 语义分离，统一返回
 **503 + ``Retry-After``** 并记录带 owner/holder 的 ERROR，前端据此做"稍后自动重试"。
 """
+import json
 import traceback
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from src.domains.mgmt.repo_hosting import UnhostedRepoError
+from src.api.startup_selfcheck import (
+    EXCEPTION_HANDLERS_ATTR,
+    log_install_state,
+)
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 
-_INSTALLED_ATTR = "_grape_exception_handlers_installed"
+_INSTALLED_ATTR = EXCEPTION_HANDLERS_ATTR
+
+# Issue #7395：建单缺省 repo_key 由 FastAPI 校验成 422，需补稳定错误码。
+_AUTOPILOT_CREATE_PATH = "/api/autopilot/tasks"
+_REPO_KEY_REQUIRED = "REPO_KEY_REQUIRED"
 
 RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
 # Issue #5439：锁重试预算耗尽后的建议回退间隔——2s 远短于实际拥塞窗口（约 6 分钟
@@ -38,8 +49,6 @@ _EXC_REPR_MAX = 800
 _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
 
-# Issue #7003：5xx 响应通用文案的唯一来源——路由自构造 HTTPException(500)、
-# 全局兜底处理器与 run_webhook 入口共用同一文案，客户端口径不分叉。
 INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 
 
@@ -80,9 +89,6 @@ def exception_log_fields(exc: BaseException) -> dict:
     }
 
 
-# Issue #6976：h11 在响应 send/EndOfMessage 阶段因客户端提前断开抛出的精确形态。
-# 仅白名单等值命中——``Too much data for declared Content-Length`` 等属服务端
-# 写超量的真实缺陷，必须仍走 500 + ERROR，不得借同类型被吞掉。
 _H11_CLIENT_ABORT_MESSAGES = frozenset({
     "Too little data for declared Content-Length",
 })
@@ -99,7 +105,7 @@ def is_client_abort_error(exc: BaseException) -> bool:
         return True
     try:
         import h11
-    except Exception:  # pragma: no cover - 无 h11 的环境无该形态可判
+    except Exception:
         return False
     if isinstance(exc, h11.LocalProtocolError) and str(exc) in _H11_CLIENT_ABORT_MESSAGES:
         return True
@@ -186,6 +192,9 @@ def install_exception_handlers(app: FastAPI) -> None:
     if getattr(app.state, _INSTALLED_ATTR, False):
         return
     setattr(app.state, _INSTALLED_ATTR, True)
+    # Issue #7244：启动日志显式声明 request middleware / 异常处理器的安装结果，
+    # 漏装时巡检能直接看到（/healthz 同步暴露同一份布尔位）。
+    log_install_state(app)
 
     @app.exception_handler(LockAcquireTimeout)
     async def db_lock_timeout_handler(request: Request, exc: LockAcquireTimeout):
@@ -220,6 +229,25 @@ def install_exception_handlers(app: FastAPI) -> None:
         # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
         return JSONResponse(status_code=403, content={"detail": exc.as_body()})
 
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(request: Request, exc: RequestValidationError):
+        """Issue #7395：autopilot 建单缺省 repo_key 的 422 追加稳定错误码。
+
+        仅命中 ``POST /api/autopilot/tasks`` 且校验错误定位到 ``repo_key`` 时补充
+        ``error_code``；其余校验错误委托 FastAPI 默认处理器，保持原有 422 契约不变。
+        默认响应体经 ``jsonable_encoder`` 序列化，直接复用可避免把 ``ctx`` 中的
+        异常对象原样输出。
+        """
+        if request.method == "POST" and request.url.path == _AUTOPILOT_CREATE_PATH:
+            for err in exc.errors():
+                loc = [str(part) for part in err.get("loc", ())]
+                if "repo_key" in loc:
+                    resp = await request_validation_exception_handler(request, exc)
+                    body = json.loads(resp.body.decode())
+                    body["error_code"] = _REPO_KEY_REQUIRED
+                    return JSONResponse(status_code=resp.status_code, content=body)
+        return await request_validation_exception_handler(request, exc)
+
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         """Issue #4811：A2A 失败信封顶层化，同时保留 ``detail`` 副本。
@@ -232,8 +260,6 @@ def install_exception_handlers(app: FastAPI) -> None:
         """
         detail = exc.detail
         headers = getattr(exc, "headers", None)
-        # status_code >= 500 统一经 log_api_error 落一条可诊断 ERROR（沿
-        # __cause__/__context__ 带出原始异常）；4xx 不落 ERROR。
         if exc.status_code >= 500:
             cause = exc.__cause__ or exc.__context__
             rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)

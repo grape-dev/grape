@@ -156,7 +156,7 @@ class TestDispatchGuard:
         import asyncio
         import sqlite3
         import json as _json
-        import src.api.issues_center as issues_center
+        import src.domains.runtime.issues_center as issues_center
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE autopilot_executions (id INTEGER PRIMARY KEY, task_id INTEGER, findings_json TEXT)")
         conn.execute("CREATE TABLE autopilot_tasks (id INTEGER PRIMARY KEY, repo_key TEXT)")

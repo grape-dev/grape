@@ -16,6 +16,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import block_actions_to_inbound, envelope_payload, event_to_inbound
 from .outbound import SlackApiError, SlackClient, SlackSender
@@ -29,7 +30,6 @@ log = logging.getLogger(__name__)
 _install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0
-SEEN_MAX = 2000
 OPEN_TIMEOUT = 10.0
 PING_INTERVAL = 20.0
 
@@ -48,14 +48,6 @@ _PERMANENT_ERRORS = frozenset({
 
 ConnectionOpener = Callable[[str], Awaitable[str]]
 LeaseChecker = Callable[[], bool]
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
 
 
 def is_permanent_credentials_error(message: str) -> bool:
@@ -159,7 +151,7 @@ class SlackChannel(Channel):
                 url, ping_interval=PING_INTERVAL, ping_timeout=PING_INTERVAL,
                 open_timeout=OPEN_TIMEOUT, close_timeout=5, max_size=2 ** 23)
 
-        seen: dict = {mid: None for mid in self._seen_loader(self.bot_token)}
+        seen: dict = load_seen(self._seen_loader(self.bot_token))
         try:
             async with ws_connect(ws_url) as ws:
                 self._ws = ws
@@ -233,13 +225,11 @@ class SlackChannel(Channel):
             return
 
         key = msg.event_id or envelope_id
-        if key in seen:
+        if not mark_seen(
+                seen, key, max_size=SEEN_MAX,
+                persist=lambda mid, _app=self.bot_token: self._seen_persist(_app, mid)):
             log.info("[slack] duplicate event dropped: %s", key[:24])
             return
-        seen[key] = None
-        self._seen_persist(self.bot_token, key)
-        if len(seen) > SEEN_MAX:
-            _trim_seen(seen, SEEN_MAX)
 
         self._remember_route(msg)
         self.handled_envelopes.append(envelope_id)

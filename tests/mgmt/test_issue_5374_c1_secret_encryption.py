@@ -37,6 +37,10 @@ def _purge():
                       (f"%{_PREFIX}%",))
         except Exception:
             pass
+        try:
+            c.execute("DELETE FROM user_repos WHERE repo_key LIKE ?", (f"%{_PREFIX}%",))
+        except Exception:
+            pass
         _mg_db.commit()
 
 
@@ -187,6 +191,24 @@ def test_missing_kid_fails_closed_without_leaking_value(caplog):
     assert bad not in caplog.text and "deadkid" not in caplog.text
 
 
+def test_verify_token_bad_webhook_envelope_falls_back_to_legacy_bot_token(monkeypatch):
+    """第 2 档坏信封不得提前返回空串，必须继续回落第 3 档旧 bot token。"""
+    from src.domains.mgmt.user import db as mgmt_db
+
+    rk = _rk("badwt")
+    bad = "deadkid:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAA"
+    with db_lock:
+        c = mgmt_db._mg_db.cursor()
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, webhook_secret, github_webhook_token) VALUES (?,?,?,?,?,?,?)",
+            (rk, "o", _PREFIX, f"o/{_PREFIX}", 1, "", bad))
+        mgmt_db._mg_db.commit()
+    monkeypatch.setattr(mgmt_db, "get_repo_bot_token_no_global",
+                        lambda repo_key: "OLD-BOT-TOKEN")
+    assert mgmt_db.get_webhook_verify_token(rk) == "OLD-BOT-TOKEN"
+
+
 # ===========================================================================
 # D. 读点一致性
 # ===========================================================================
@@ -222,3 +244,28 @@ def test_global_swap_encodes_before_db_write():
     src_text = inspect.getsource(config_store.global_bot_token_swap)
     assert "_encode_webhook_secret as _enc_ws" in src_text, "换发路径必须加密后才落库"
     assert "_wh_secret_db" in src_text, "落库参数与写 hook 的明文密文必须分开"
+
+def test_get_managed_repos_decrypts_legacy_token_columns():
+    from src.domains.mgmt.user.db import (
+        _encrypt_repo_secret, _mg_db, db_lock, get_managed_repos,
+    )
+
+    rk = _rk("managed")
+    uid = 987654321
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, bot_gitcode_token, gitcode_webhook_token, bot_username, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (rk, "o", _PREFIX, f"o/{_PREFIX}", 0,
+             _encrypt_repo_secret("BOT-PLAIN"), _encrypt_repo_secret("HOOK-PLAIN"),
+             "bot", "2026-12-19 00:00:00"))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,?,?)", (uid, rk, "o", _PREFIX, 1, 1))
+        _mg_db.commit()
+
+    row = next(r for r in get_managed_repos(uid) if r["repo_key"] == rk)
+    assert row["bot_gitcode_token"] == "BOT-PLAIN"
+    assert row["gitcode_webhook_token"] == "HOOK-PLAIN"

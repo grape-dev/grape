@@ -10,6 +10,10 @@ domain references it, not the other way round.
 # 修好凭据/权限/配置后由人工「重置并重试」，不属于可自动重试的瞬时失败。
 TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed", "blocked")
 ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running", "pending_self_report")
+# 占用并发槽的任务状态：queued 尚未占槽，故不等于 ACTIVE_TASK_STATUSES。
+# 认领侧空槽判定（engine.service）与面板在飞计数（runtime.public.queue_triage）
+# 共用本集合：词表增删状态只改这里，两侧 SQL 口径才不会各自漂移。
+SLOT_OCCUPYING_TASK_STATUSES = tuple(s for s in ACTIVE_TASK_STATUSES if s != "queued")
 
 # Issue #6475：派发期 engine_unavailable 失败快照被同一事件的兜底执行接管后，
 # 该快照行不再代表业务结果，落非失败终态（cancelled）+ 独立错误码，避免

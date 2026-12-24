@@ -6,7 +6,8 @@
 本用例在同一台 MySQL 上用独立 scratch 库还原这条链：
   1. 建老形态表（org_id INT）并塞存量行；
   2. 直接写 '' → 断言 1366（证明用例确实咬合缺陷）；
-  3. 调 _widen_mysql_org_ids() → 列变字符串族、存量值 '1'/'2' 保留、哨兵 0 → ''；
+  3. 执行声明式迁移（db_setup._uuid_pk_org_domain_migration().run(conn)）
+     → 列变字符串族、存量值 '1'/'2' 保留、哨兵 0 → ''；
   4. 同一条 '' 写入成功；重复调用零改动（幂等）。
 
 本机演练（conftest 会清空 DEVOPS_DB_* 防误连生产库，故本用例用独立变量名）：
@@ -84,6 +85,12 @@ def _col_types(conn, table):
         return dict(c.fetchall())
 
 
+def _run(conn):
+    """声明式迁移入口（与注册迁移 202611190100 同一对象、同一执行路径）。"""
+    from src.api.db_setup import _uuid_pk_org_domain_migration
+    _uuid_pk_org_domain_migration().run(conn)
+
+
 def test_empty_sentinel_into_int_org_id_raises_1366(scratch_db):
     """缺陷咬合证明：字符串不能写进 INT org_id 列（线上报错原文）。"""
     import pymysql
@@ -94,22 +101,24 @@ def test_empty_sentinel_into_int_org_id_raises_1366(scratch_db):
     assert ei.value.args[0] == 1366, ei.value
 
 
-def test_widen_mysql_org_ids_converts_and_is_idempotent(scratch_db):
-    from src.api.db_setup import _widen_mysql_org_ids
+def test_org_domain_migration_converts_and_is_idempotent(scratch_db, monkeypatch):
+    # 本用例用裸 pymysql 连接，后端判定要显式指到 MySQL 分支（conftest 强制 sqlite）
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    _run(scratch_db)
 
-    altered = _widen_mysql_org_ids(scratch_db)
     # 本 fixture 建了 organization(id, owner_id) + org_member(org_id, invited_by)
-    # + runtime_credentials(org_id) 共 5 列
-    assert altered == 5, f"应转换 5 列，实际 {altered}"
-
-    types = _col_types(scratch_db, "runtime_credentials")
-    assert types["org_id"] in ("text", "mediumtext", "longtext", "varchar"), types
+    # + runtime_credentials(org_id) 全部列应转字符串族
+    for table, col in (("organization", "id"), ("organization", "owner_id"),
+                       ("org_member", "org_id"), ("org_member", "invited_by"),
+                       ("runtime_credentials", "org_id")):
+        assert _col_types(scratch_db, table)[col] in (
+            "text", "mediumtext", "longtext", "varchar"), (table, col)
 
     with scratch_db.cursor() as c:
         c.execute("SELECT id, owner_id FROM organization ORDER BY id")
         assert c.fetchall() == (("1", "1"), ("2", "2"))     # 存量值保值字符串化
         c.execute("SELECT org_id, invited_by FROM org_member ORDER BY id")
-        # invited_by 与 SQLite 分支同口径（_ORG_SENTINEL_COLS）：0 → ''
+        # invited_by 与 SQLite 分支同口径（_ORG_TEXT_COLS 哨兵改写）：0 → ''
         assert c.fetchall() == (("1", ""), ("2", "1"))
         c.execute("SELECT org_id FROM runtime_credentials")
         assert c.fetchall() == (("",),)                      # 哨兵 0 → ''
@@ -119,8 +128,23 @@ def test_widen_mysql_org_ids_converts_and_is_idempotent(scratch_db):
         c.execute("INSERT INTO runtime_credentials (token_hash, name, owner_name, org_id) "
                   "VALUES ('h3','c3','u3','')")
 
-    # 幂等：第二遍零改动
-    assert _widen_mysql_org_ids(scratch_db) == 0
+    # 幂等：第二遍零改动（列型与数据都不再变化，且不再下发任何 ALTER）
+    from src.api.uuid_pk_migration import UuidPkMigration
+    traced = []
+    real = UuidPkMigration._dangerous_ddl
+
+    def spy(self, c_, ddl):
+        traced.append(ddl)
+        return real(self, c_, ddl)
+
+    monkeypatch.setattr(UuidPkMigration, "_dangerous_ddl", spy)
+    _run(scratch_db)
+    assert not [d for d in traced if d.upper().startswith(("ALTER", "DROP"))], traced
+    assert _col_types(scratch_db, "runtime_credentials")["org_id"] in (
+        "text", "mediumtext", "longtext", "varchar")
+    with scratch_db.cursor() as c:
+        c.execute("SELECT org_id FROM runtime_credentials ORDER BY id")
+        assert c.fetchall() == (("",), ("",))
 
 
 def test_cross_domain_view_is_skipped_not_written(scratch_db, monkeypatch):
@@ -130,7 +154,7 @@ def test_cross_domain_view_is_skipped_not_written(scratch_db, monkeypatch):
     UPDATE 会改写 owner 基表。这里用同库视图模拟「本库非 owner」形态（代码只判
     TABLE_TYPE，不依赖跨 schema）。
     """
-    from src.api.db_setup import _org_columns_not_text, _widen_mysql_org_ids
+    from src.api.db_setup import _org_columns_not_text
 
     # 本用例用裸 pymysql 连接，后端判定要显式指到 MySQL 分支（conftest 强制 sqlite）
     monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
@@ -141,14 +165,33 @@ def test_cross_domain_view_is_skipped_not_written(scratch_db, monkeypatch):
         c.execute("INSERT INTO base_events (id, org_id) VALUES (1, 0)")
         c.execute("CREATE VIEW events AS SELECT id, org_id FROM base_events")
 
-    altered = _widen_mysql_org_ids(scratch_db)
-    # fixture 的 5 列基表照转；events 是视图 → 不计入
-    assert altered == 5, f"视图不应计入 altered，实际 {altered}"
-
+    _run(scratch_db)
+    # fixture 的 5 列基表照转；events 是视图 → 不 ALTER、不 UPDATE
     with scratch_db.cursor() as c:
         c.execute("SELECT org_id FROM base_events")
         assert c.fetchall() == ((0,),)          # 没有穿透改写 owner 基表
     assert "org_id" in _col_types(scratch_db, "events")   # 视图仍在、未被 ALTER
+    assert _col_types(scratch_db, "organization")["id"] in (
+        "text", "mediumtext", "longtext", "varchar")
 
     # 视图列快照不得把「转换未完成」判出来（否则非 owner 域永不盖章）
     assert not [b for b in _org_columns_not_text(scratch_db) if b[0] == "events"]
+
+def test_mysql_varchar_shorter_than_36_is_widened(scratch_db, monkeypatch):
+    """存量字符串族但长度 <36 的主键/唯一键成员必须加宽，防 UUID 静默截断。"""
+    monkeypatch.setattr("src.kernel.mysql_compat.get_db_backend", lambda: "mysql")
+    with scratch_db.cursor() as c:
+        c.execute("ALTER TABLE organization MODIFY id VARCHAR(10) NOT NULL")
+        c.execute("ALTER TABLE org_member MODIFY org_id VARCHAR(10) NOT NULL")
+    _run(scratch_db)
+    with scratch_db.cursor() as c:
+        c.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH "
+            "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
+            "AND ((TABLE_NAME='organization' AND COLUMN_NAME='id') "
+            "  OR (TABLE_NAME='org_member' AND COLUMN_NAME='org_id'))")
+        lengths = {(r[0], r[1]): r[2] for r in c.fetchall()}
+        assert lengths[("organization", "id")] >= 36, lengths
+        assert lengths[("org_member", "org_id")] >= 36, lengths
+        c.execute("SELECT id FROM organization ORDER BY id")
+        assert c.fetchall() == (("1",), ("2",))

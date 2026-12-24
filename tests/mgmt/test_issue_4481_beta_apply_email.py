@@ -812,14 +812,18 @@ def test_submit_rate_window_recovers_after_expiry(monkeypatch):
 
 
 def test_send_code_maps_server_faults_to_5xx_not_429():
-    """复审 Required：邮件/落库故障不得伪装成限流（客户端会按限流退避）。"""
+    """复审 Required：邮件/落库故障不得伪装成限流（客户端会按限流退避）。
+
+    Issue #7042：上游故障统一 503（不再是 502）+ `Retry-After`，与 auth 发码入口同码同状态。
+    """
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": False, "error_code": "CODE_SEND_FAILED",
                              "message": "验证码发送失败"}):
         r = client.post("/api/settings/beta-apply/send-code", json={"email": _email()})
-    assert r.status_code == 502, "上游邮件服务故障应为 5xx"
+    assert r.status_code == 503, "上游邮件服务故障应为可重试的 503"
     assert r.json()["detail"]["error_code"] == "CODE_SEND_FAILED"
+    assert r.headers.get("Retry-After") == "30", "5xx 必须带默认 Retry-After"
 
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
@@ -828,6 +832,7 @@ def test_send_code_maps_server_faults_to_5xx_not_429():
         r = client.post("/api/settings/beta-apply/send-code", json={"email": _email()})
     assert r.status_code == 503, "验证码落库失败应为 5xx"
     assert r.json()["detail"]["error_code"] == "CODE_STORE_FAILED"
+    assert r.headers.get("Retry-After") == "30"
 
 
 def test_send_code_maps_ip_limit_to_429():
@@ -841,12 +846,12 @@ def test_send_code_maps_ip_limit_to_429():
 
 
 def test_send_code_unknown_failure_code_defaults_to_5xx():
-    """无 error_code 的失败（如邮件服务抛 RuntimeError）按上游故障 502，不能回落 429。"""
+    """无 error_code 的失败（如邮件服务抛 RuntimeError）按上游故障 503，不能回落 429。"""
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": False, "message": "SMTP connect failed"}):
         r = client.post("/api/settings/beta-apply/send-code", json={"email": _email()})
-    assert r.status_code == 502
+    assert r.status_code == 503
     assert r.json()["detail"]["error_code"] == "CODE_SEND_FAILED"
 
 
@@ -941,9 +946,12 @@ def test_metrics_record_send_code_results():
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": False, "error_code": "CODE_SEND_FAILED", "message": "发信失败"}):
         r = client.post("/api/settings/beta-apply/send-code", json={"email": _email("metrics2")})
-    assert r.status_code == 502
+    assert r.status_code == 503
     assert reg.get_sample_value(
         "grape_beta_apply_send_code_total", {"result": "send_failed"}) == 1.0
+    assert reg.get_sample_value(
+        "grape_beta_apply_send_code_failure_total", {"reason": "upstream_unavailable"}) == 1.0, \
+        "Issue #7042：失败原因维度必须可查询"
 
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",

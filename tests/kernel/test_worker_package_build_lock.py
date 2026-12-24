@@ -5,10 +5,12 @@
 worker/insight）都会调 build_package()，进程内 threading.Lock 挡不住跨进程：
 多个进程同时往同一个 `PKG_PATH + ".tmp"` 写 gzip 流 → 包被交叉覆盖成截断文件。
 """
+import io
 import os
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -45,12 +47,165 @@ def test_cross_process_lock_serializes(tmp_path):
     assert enters[1] - enters[0] > 0.5, f"两次进入未串行: {enters}"
 
 
-def test_build_tmp_path_is_pid_unique():
-    """锁之外的第二道防线：临时文件名带 pid，两个构建不会互相截断。"""
-    src = SRC.read_text(encoding="utf-8")
-    assert 'tmp = f"{PKG_PATH}.tmp.{os.getpid()}"' in src, "临时文件名未按 pid 唯一化"
-    assert 'os.replace(tmp, PKG_PATH)' in src, "构建结果未做原子替换"
-    assert "_cleanup_stale_tmp()" in src, "构建入口未清理其它进程遗留的临时包"
+def test_same_process_threads_use_distinct_tmp(monkeypatch, tmp_path):
+    """同进程双线程并发构建各写各自的临时包，不得共用同一 tmp 互相截断。
+
+    routes/runtime.py 允许并发（最多 5）调用 build_package；只按 pid 命名临时包会让
+    两个线程写同一文件、互相 os.replace 半包。这里用两个线程真实构建，记录每次
+    `tarfile.open(..., "w:gz")` 用到的临时包路径，断言二者不同且最终产物可解。
+    """
+    import src.kernel.worker_package as wp
+
+    cache = tmp_path
+    monkeypatch.setattr(wp, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(wp, "PKG_PATH", str(cache / "grape-worker.tar.gz"))
+    monkeypatch.setattr(wp, "VERSION_PATH", str(cache / "VERSION"))
+    monkeypatch.setattr(wp, "WHEELS_DIR", str(cache / "wheels"))
+    (cache / "wheels").mkdir()
+    monkeypatch.setattr(wp, "MANIFEST", ["pyproject.toml"])
+    monkeypatch.setattr(wp, "_find_pythons", lambda: {})
+    monkeypatch.setattr(wp, "_ensure_wheels", lambda py_version="": str(cache / "wheels"))
+    monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: d)
+    monkeypatch.setattr(wp, "package_version", lambda force=False: "h-fixed")
+    monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-fixed")
+    # 强制两个线程都走真实整包写 + 提交替换（绕过缓存命中短路）
+    monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
+    monkeypatch.setattr(wp, "_cache_usable_cheap", lambda *a, **k: False)
+
+    tmp_names: list[str] = []
+    lock = threading.Lock()
+    orig_open = wp.tarfile.open
+
+    def _open(name, mode="r", *a, **k):
+        if mode == "w:gz":
+            with lock:
+                tmp_names.append(str(name))
+        return orig_open(name, mode, *a, **k)
+
+    monkeypatch.setattr(wp.tarfile, "open", _open)
+
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def _build():
+        try:
+            results.append(wp.build_package())
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=_build) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+
+    assert not errors, errors
+    assert len(results) == 2, results
+    assert len(set(tmp_names)) == 2, f"两个线程共用了同一临时包路径: {tmp_names}"
+    with tarfile.open(cache / "grape-worker.tar.gz", "r:gz") as tar:
+        names = set(tar.getnames())
+    assert "grape-worker/VERSION" in names, names
+    assert "grape-worker/SHA256SUMS" in names, names
+
+
+def _isolated_wp(monkeypatch, cache):
+    import src.kernel.worker_package as wp
+    monkeypatch.setattr(wp, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(wp, "PKG_PATH", str(cache / "grape-worker.tar.gz"))
+    monkeypatch.setattr(wp, "VERSION_PATH", str(cache / "VERSION"))
+    monkeypatch.setattr(wp, "WHEELS_DIR", str(cache / "wheels"))
+    (cache / "wheels").mkdir()
+    monkeypatch.setattr(wp, "MANIFEST", ["pyproject.toml"])
+    monkeypatch.setattr(wp, "_find_pythons", lambda: {})
+    monkeypatch.setattr(wp, "_ensure_wheels", lambda py_version="": str(cache / "wheels"))
+    monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: d)
+    monkeypatch.setattr(wp, "package_version", lambda force=False: "h-fixed")
+    monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-fixed")
+    return wp
+
+
+def test_second_build_reuses_cached_package(monkeypatch, tmp_path):
+    """同版本二次构建命中缓存：不重写 PKG（mtime 不变）。"""
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    p1 = wp.build_package()
+    mtime1 = os.path.getmtime(p1)
+    p2 = wp.build_package()
+    assert p1 == p2
+    assert os.path.getmtime(p2) == mtime1, "缓存命中路径仍重写了安装包（应直接复用）"
+
+
+def test_cache_usable_cheap_rejects_empty_stamp(monkeypatch, tmp_path):
+    """包内 VERSION 戳读不到（空串）不得判定可复用：无法验证代码/依赖指纹。
+
+    提交阶段若把空戳当可用，会丢弃本进程刚构建、自校验一致的包，转而复用缓存目录里
+    一个无法验证的旧包（升级窗口期旧进程产出旧戳包的同一失效面）。
+    """
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    pkg = tmp_path / "grape-worker.tar.gz"
+    pkg.write_bytes(b"pkg")
+    (tmp_path / "VERSION").write_text("h-fixed", encoding="utf-8")
+    token = wp._pkg_file_token(str(pkg))
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "", token) is False, \
+        "空戳被判为可复用（会换回无法验证的缓存包）"
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "h-fixed", token) is True
+
+
+def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
+    """取戳后 PKG 被并发替换：锁内复核文件身份不一致，不得把对方包判为命中。
+
+    取戳（``_cached_pkg_code_version``）在锁外、复核在锁内；另一进程在两步之间把
+    ``PKG_PATH`` 换成包内戳不同的包并写入相同 VERSION 时，只用锁外读到的戳判定会让
+    本线程返回对方的坏包、删掉自己刚构建的 tmp。这里在提交锁内注入替换，断言
+    ``build_package`` 最终落盘的是本进程构建的包（内含 ``code_ver``）。
+    """
+    import tarfile
+
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
+    # 先构建出一个 stamp == code_ver 的可用缓存包
+    wp.build_package()
+
+    def _bad_pkg(path):
+        with tarfile.open(path, "w:gz") as tar:
+            data = b"bad-stamp"
+            info = tarfile.TarInfo("grape-worker/VERSION")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+    real_cleanup = wp._cleanup_stale_tmp
+
+    def _cleanup_and_swap():
+        real_cleanup()
+        # 模拟另一进程在「取戳 → 锁内复核」之间替换 PKG_PATH（同为 ver 的新包）
+        tmp_bad = str(tmp_path / "other.tar.gz")
+        _bad_pkg(tmp_bad)
+        os.replace(tmp_bad, wp.PKG_PATH)
+
+    monkeypatch.setattr(wp, "_cleanup_stale_tmp", _cleanup_and_swap)
+
+    pkg = wp.build_package()
+
+    with tarfile.open(pkg, "r:gz") as tar:
+        stamp = tar.extractfile("grape-worker/VERSION").read().decode().strip()
+    assert stamp == "h-fixed", f"返回了并发替换的坏包（stamp={stamp!r}），未按身份令牌重写"
+
+
+def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):
+    """整包写途中断失败后，本次临时包必须被清理，不在缓存目录留半截文件。"""
+    wp = _isolated_wp(monkeypatch, tmp_path)
+
+    def _boom(*a, **k):
+        raise RuntimeError("write sha256sums boom")
+
+    monkeypatch.setattr(wp, "_write_sha256sums", _boom)
+    try:
+        wp.build_package()
+    except RuntimeError:
+        pass
+    else:  # pragma: no cover - 期望抛错
+        raise AssertionError("构建失败未抛出")
+    leftovers = [n for n in os.listdir(tmp_path) if ".tmp." in n]
+    assert leftovers == [], f"失败后残留临时包: {leftovers}"
 
 
 def test_parallel_build_package_produces_readable_archive(tmp_path):

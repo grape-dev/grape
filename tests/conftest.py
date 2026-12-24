@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 import os
 import sys
+import base64
 
 # Ensure src/ is in path（唯一权威路径引导；pytest.ini pythonpath=src 兜底）
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
@@ -38,6 +39,9 @@ os.environ["OBS_WEBHOOK_REJECTS"] = "sync"
 # Issue #3751 同族：runtime 凭据拒绝台账（grape_t_obs_runtime_credential_rejects）共用同一种写线程，
 # 同一失效形态 → 测试同样走 sync 模式（同一 `write_rows` SQL 出口同步落库，行为等价）。
 os.environ["OBS_RUNTIME_CRED_REJECTS"] = "sync"
+os.environ["GRAPE_AUDIT_ENABLED"] = "0"
+if not os.environ.get("GRAPE_DB_ENCRYPTION_KEY"):
+    os.environ["GRAPE_DB_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(os.urandom(32)).decode()
 
 # S106（孤儿 inode 根因修复）：删除残留测试库必须发生在"任何模块建立 db 连接之前"。
 # 旧实现把删除放在 session fixture（_ensure_test_db）里——pytest 先收集/导入测试
@@ -139,6 +143,81 @@ def _reset_db_path():
     _test_db = os.path.join(ROOT, "data", "test_sessions.db")
     os.environ["DEVOPS_DB_PATH"] = _test_db
     yield
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_schema_probe_cache():
+    """清空 schema_probe 进程级列缓存的测试隔离（Issue #7715）。
+
+    同一 pytest 进程内不同用例会各自建临时库/改表结构；缓存跨用例残留会让
+    column_exists 读到上一用例的表结构。生产靠迁移/ALTER 入口失效，测试用
+    例前后统一清空，避免顺序污染。
+    """
+    try:
+        from src.domains.runtime import schema_probe
+        schema_probe.clear_schema_cache()
+    except Exception:
+        yield
+        return
+    schema_probe.clear_schema_cache()
+    yield
+    schema_probe.clear_schema_cache()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_user_attribution_cache():
+    """每个测试前后清空归属解析的进程内正/负缓存（Issue #6125）。
+
+    `issues_center._get_user_id_by_gitcode` 自带 TTL 缓存（负 60s / 正 300s）。同一
+    pytest 进程里不同用例会对同一 (provider, login) 先 miss 后命中（或反之），
+    缓存不复位会让「种子写入后应命中」的用例读到上一个用例的 miss —— 表现为随机红。
+    """
+    try:
+        from src.domains.runtime.issues_center import clear_attribution_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    clear_attribution_cache()
+    yield
+    clear_attribution_cache()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_pr_subscription_cache():
+    """每个测试前后清空 PR 订阅伪卡片的进程内 TTL 缓存（30s）。
+
+    `issues._query_pr_subscription_events` 结果按入参缓存 30s（列表页每次打开都调它，
+    未缓存时整仓扫 #pr_% 事件是单点最大 CPU 消耗）。同一 pytest 进程里前一个用例
+    已经缓存了某仓的卡片，后一个用例改了库里的 PR 轮次再断言就仍读到旧卡片 ——
+    表现为「单跑绿、文件里跑红」。缓存不复位会让这类用例随机红。
+    """
+    try:
+        from src.domains.runtime.routes.issues import _pr_sub_cache_clear
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    _pr_sub_cache_clear()
+    yield
+    _pr_sub_cache_clear()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_scene_cache():
+    """每个测试前后清空场景节点进程内 TTL 缓存（Issue #7100 R1，60s）。
+
+    缓存是进程级的，前一用例把某 (repo_key, scene_id) 的 nodes_json 缓存后，后一
+    用例改了场景表/monkeypatch 访问器再断言就会读到旧节点。只清本模块，不改其它
+    缓存口径；import 失败的用例不需要隔离。
+    """
+    try:
+        from src.domains.runtime.pipeline import scene_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    scene_cache.invalidate_scene_cache()
+    yield
+    scene_cache.invalidate_scene_cache()
+
 
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
@@ -299,7 +378,7 @@ def redispatch_mem_db(monkeypatch):
     _lock = threading.RLock()
     # redispatch_event 内部均为函数级 import：patch 模块属性即可全部生效
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
     monkeypatch.setattr(_sm, "db_lock", _lock, raising=False)
     monkeypatch.setattr(_es, "db", test_db, raising=False)

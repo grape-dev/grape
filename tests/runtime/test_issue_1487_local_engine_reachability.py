@@ -70,7 +70,7 @@ def setup_db(monkeypatch):
     monkeypatch.setattr(svc, "db", test_db)
     monkeypatch.setattr(svc, "db_lock", threading.RLock())
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db)
     monkeypatch.setattr(_sm, "db_lock", threading.RLock())
     monkeypatch.setattr(_es, "db", test_db)
@@ -342,6 +342,7 @@ def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid: True, raising=False)
+    monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
     c = setup_db
     _mk_engine(c, 401, "eng-ok", cred=0, tag="all")
     _mk_task(c, "t_c2", [401], tag="coding",

@@ -1,0 +1,9 @@
+{
+  "schema": "proj-requirement/v1",
+  "id": "fixture#req-multi",
+  "deliverables": [
+    {"id": "A", "goal": "proj-qa 分项 verdict 强制化", "acceptance_ref": "A1/A2", "pr_required": true},
+    {"id": "B", "goal": "分项证据与 feedback deliverable_id", "acceptance_ref": "A3/A5", "pr_required": true}
+  ],
+  "multi_mode": true
+}

@@ -79,7 +79,10 @@ def test_coding_new_worktree_relocates_at_session_start(workspace):
     assert not repogit.gitdir_in_shared_base(REPO, session)
     assert status.get("writable") is True
     assert env.get("GRAPE_GIT_WRITABLE") == "true"
-    assert env.get("GRAPE_GIT_DIR") == session
+    # Issue #7064：检出根变量指向 worktree 根，真实 gitdir 仍从 status 暴露。
+    assert env.get("GRAPE_GIT_DIR") == os.path.abspath(wt)
+    assert env.get("GRAPE_WORKTREE_DIR") == os.path.abspath(wt)
+    assert status.get("gitdir") == session
     with open(os.path.join(session, "objects", "info", "alternates"),
               encoding="utf-8") as f:
         assert os.path.join(repogit.repo_base_dir(REPO), "objects") in f.read()

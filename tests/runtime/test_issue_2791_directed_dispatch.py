@@ -73,7 +73,7 @@ def _mk_scene(scene_id, agent_type, engine_ids, user_id=1, repo_key="gitcode:o/r
     node = {"id": agent_type, "tag": agent_type, "skill": "test-skill",
             "mode": "emit", "next": "done", "handoff": "complete",
             "engine_runtime_ids": engine_ids}
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=repo_key, nodes=[node])
 
@@ -136,7 +136,7 @@ def _clean_tables(monkeypatch):
 
 def _capture_enqueue(monkeypatch, tmp_path):
     """把统一入队口下沉到「交给执行层的确定性路由参数」这一层来断言。"""
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
 
     captured = []
     monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **k: None)
@@ -146,7 +146,7 @@ def _capture_enqueue(monkeypatch, tmp_path):
     monkeypatch.setattr("src.api.session_store.get_or_create_issue_session",
                         lambda *a, **k: {"id": "is-2791"})
     monkeypatch.setattr("src.api.session_store.guard_issue_session_pointer", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name",
                         lambda *a, **k: "opencode-1")
     monkeypatch.setattr("src.kernel.prompt_builder.build_devops_agent_prompt", lambda *a, **k: "p-2791")
@@ -304,7 +304,7 @@ class TestLegacyA2ADispatchDirected:
     def _legacy_dispatch(self, monkeypatch, evt, num):
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
         from src.api.session_store import set_issue_scene
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         set_issue_scene(REPO, f"#{num}", "default")
         return run_a2a_dispatch(
             REPO, 88021, "coding", evt, skill_name="test-skill", skill_id=0,

@@ -7,7 +7,7 @@
 import pytest
 
 from src.kernel.session_manager import db, db_lock
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 
 
 REPO = "gitcode:test/orgrepo"

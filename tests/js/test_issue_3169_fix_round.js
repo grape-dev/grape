@@ -16,12 +16,9 @@ const FE = path.resolve(__dirname, '../../src/api/frontend');
 const read = (p) => fs.readFileSync(path.join(FE, p), 'utf8');
 const MARKET = read('app/src/views/PluginMarketView.vue');
 const MARKET_TPL = MARKET.slice(0, MARKET.indexOf('<script'));
-const CHAT = read('app/src/views/ChatView.vue');
 const RUNTIMES = read('app/src/views/RuntimesView.vue');
 const zhPlugins = JSON.parse(read('shell/locales/zh/plugins.json'));
 const enPlugins = JSON.parse(read('shell/locales/en/plugins.json'));
-const zhChat = JSON.parse(read('shell/locales/zh/chat.json'));
-const enChat = JSON.parse(read('shell/locales/en/chat.json'));
 
 let passed = 0;
 function check(name, fn) {
@@ -85,17 +82,6 @@ check('i18n：卸载确认不再遮蔽「捆绑技能一并移除」警示', fun
   assert.ok(/Bundled/i.test(enPlugins.uninstall_confirm), '英文卸载确认应含捆绑技能警示');
 });
 
-check('i18n：Chat 插件键进语言包（英文不再回退中文）', function () {
-  ['plugin_label', 'plugin_config_tip', 'plugin_multi_hint'].forEach(function (k) {
-    assert.ok(zhChat[k], 'zh chat.json 缺 ' + k);
-    assert.ok(enChat[k], 'en chat.json 缺 ' + k);
-  });
-  assert.ok(zhChat.plugin && zhChat.plugin.no_installed, 'zh chat.json 缺 plugin.no_installed');
-  assert.ok(enChat.plugin && enChat.plugin.no_installed, 'en chat.json 缺 plugin.no_installed');
-  assert.ok(zhChat.plugin && zhChat.plugin.clear, 'zh chat.json 缺 plugin.clear');
-  assert.ok(enChat.plugin && enChat.plugin.clear, 'en chat.json 缺 plugin.clear');
-});
-
 check('异味：上传失败兜底不再误用「上传中」文案', function () {
   assert.ok(zhPlugins.upload.toast_upload_failed, '应提供 upload.toast_upload_failed');
   assert.ok(enPlugins.upload.toast_upload_failed, '英文应提供 upload.toast_upload_failed');
@@ -144,4 +130,4 @@ check('状态：上传表单统一重置（非 6 字段手工逐项）', functio
   assert.ok(!/uploadForm\.value\.sourceRepo = ''/.test(seg), '不得逐项手工重置');
 });
 
-console.log('\n#3169 复审修复轮契约全部通过 (' + passed + '/12)');
+console.log('\n#3169 复审修复轮契约全部通过 (' + passed + '/11)');

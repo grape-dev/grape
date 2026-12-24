@@ -87,7 +87,7 @@ class TestEnsureIssueTaskBackfill:
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status) "
                 "VALUES (0, ?, ?, 53, 'legacy zero row', 'active')", (MAPPED, REPO))
             db.commit()
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         tid = ensure_issue_task(REPO, 53, title="legacy zero row", assignee=MAPPED)
         assert tid is not None
         assert _issue_user_id(REPO, 53) == 771
@@ -101,7 +101,7 @@ class TestEnsureIssueTaskBackfill:
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status) "
                 "VALUES (771, ?, ?, 54, 'ok row', 'active')", (MAPPED, REPO))
             db.commit()
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         ensure_issue_task(REPO, 54, title="ok row", assignee=MAPPED)
         assert _issue_user_id(REPO, 54) == 771
 

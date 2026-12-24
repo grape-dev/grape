@@ -398,7 +398,7 @@ async def test_engine_stop_health_and_rollback(db_path):
 
 def test_dedup_store_two_phase(db_path):
     run_startup_migration(db_path)
-    store = SqliteDedupStore(db_path)
+    store = SqliteDedupStore()
     assert store.try_claim("inst-1", "m-1", "tok") is True
     assert store.seen("inst-1", "m-1") is True
     assert store.try_claim("inst-1", "m-1", "tok2") is False

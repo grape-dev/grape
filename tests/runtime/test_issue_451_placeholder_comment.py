@@ -200,8 +200,9 @@ class TestCompleteTaskFallback:
     def test_fallback_text_no_agent_agent(self):
         """Issue #679：complete_task 不再拼接任何「任务已完成」兜底文案。"""
         import inspect
-        from src.domains.runtime.engine.service import complete_task
-        src = inspect.getsource(complete_task)
+        from src.domains.runtime.engine import service as _svc
+        src = inspect.getsource(_svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (_svc.COMPLETE_TASK_STAGE_FUNCS + _svc.COMPLETE_TASK_STAGE_HELPERS))
         # 兜底文案应使用简洁形式，不含「（{agent_type} agent）」
         assert "任务已完成（" not in src, \
             "complete_task 不应再使用「任务已完成（xxx agent）」占位文案"
@@ -233,7 +234,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：result_text 为空时不发评论。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", "", "fake_token", "qa", agent_result=False)
         assert "body" not in captured, \
@@ -243,7 +244,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：纯 JSON 无 conclusion 时不发评论。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", '{"foo": "bar"}', "fake_token", "qa", agent_result=False)
         assert "body" not in captured, \
@@ -253,7 +254,7 @@ class TestIssue679SkipEmptyPosting:
         """PR 订阅回帖：纯文本正文正常发布（行为不变）。"""
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         captured = {}
-        with patch("src.api.event_pipeline._is_github_repo", return_value=False), \
+        with patch("src.domains.runtime.pipeline.event_pipeline._is_github_repo", return_value=False), \
              patch("urllib.request.urlopen", side_effect=_make_mock_urlopen(captured)):
             _post_result_to_pr("test/repo", "33", "conclusion: 审查通过", "fake_token", "qa", agent_result=False)
         assert "body" in captured, "PR 回帖：纯文本正文应正常发布"
@@ -274,7 +275,8 @@ class TestIssue679SkipEmptyPosting:
         """service handler 发帖链：result_text 为空时不调用 post_issue_comment。"""
         import inspect
         from src.domains.runtime.engine import service as _svc
-        src = inspect.getsource(_svc.complete_task)
+        src = inspect.getsource(_svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (_svc.COMPLETE_TASK_STAGE_FUNCS + _svc.COMPLETE_TASK_STAGE_HELPERS))
         assert 'or "任务已完成。"' not in src, \
             "complete_task 不应再对 result_text 做「任务已完成。」兜底"
         assert "if _result_text:" in src, \

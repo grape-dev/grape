@@ -15,6 +15,7 @@
 - 读取：同上；会话 token 亦可零参自动定位当前任务。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -109,6 +110,7 @@ def _resolve_task_id(user: dict, requested: str) -> str:
         "expected_old_sha 做 CAS：与当前 task_sha 不一致时返回 409 + "
         "结构化 error_code=COMMIT_BINDING_CONFLICT（含 current_task_sha），调用方据此重读后重试。"
         "会话 token（tk_）自动取 session_key 作为 task_id。"))
+@audited
 def write_task_commit_binding(
         body: CommitBindingBody,
         user: dict = Depends(get_current_user_or_api_key)):

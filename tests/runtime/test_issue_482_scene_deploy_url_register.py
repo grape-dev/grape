@@ -216,7 +216,8 @@ def test_direct_path_calls_scene_register():
 
 
 def test_remote_path_calls_scene_register():
-    from src.domains.runtime.engine.service import complete_task
-    src = inspect.getsource(complete_task)
+    from src.domains.runtime.engine import service as _svc
+    src = inspect.getsource(_svc.complete_task) + "".join(
+        inspect.getsource(f) for f in (_svc.COMPLETE_TASK_STAGE_FUNCS + _svc.COMPLETE_TASK_STAGE_HELPERS))
     assert "register_scene_deploy_url" in src, (
         "complete_task must call register_scene_deploy_url (Issue #482 remote path)")

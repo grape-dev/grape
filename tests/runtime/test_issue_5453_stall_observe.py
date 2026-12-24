@@ -42,7 +42,7 @@ def test_sweep_notification_carries_stage_minutes_reason(monkeypatch):
     monkeypatch.setattr(so, "compute_progress_snapshot",
                         lambda *a, **kw: snapshot)
     monkeypatch.setattr(so, "evaluate_stall", lambda *a, **kw: stall)
-    monkeypatch.setattr(so, "effective_threshold", lambda s, b: b)
+    monkeypatch.setattr(so, "effective_threshold", lambda s, b, task=None: b)
     monkeypatch.setattr(so, "_append_stall_diagnostic", lambda *a, **kw: True)
     monkeypatch.setattr(so, "record_observability_timeline", lambda *a, **kw: 1)
     monkeypatch.setattr(so, "build_retry_url", lambda t: "https://x/e/9")
@@ -125,3 +125,28 @@ def test_notify_issue_event_accepts_issue_title_contract(monkeypatch):
     assert captured["event_key"] == "coding:ep1"
     assert captured["stage"] == "coding"
     assert captured["question_text"] == "选哪个？"
+
+
+def test_sweep_long_running_tier_keeps_sre_window(monkeypatch):
+    """Issue #6792：无显式观测配置时 sre/iac 观测基值取分档 2400s，900s 静默不报停摆。"""
+    snapshot = {
+        "status": "running",
+        "effective_silent_sec": 900,
+        "effective_progress": {"last_at": "2026-01-01T00:00:00", "long_running_hint": True},
+        "device_health": {"healthy": True, "status": "online"},
+        "log_connected": True,
+        "heartbeat_at": "2026-01-01T00:14:00",
+    }
+    task = {"id": "t_sre_tier", "repo_key": "gitcode:o/r", "issue_id": "#6792",
+            "agent_type": "sre", "skill": "sre", "status": "running"}
+    monkeypatch.setattr(so, "stall_observe_enabled", lambda cfg=None: True)
+    monkeypatch.setattr(so, "_load_running_tasks", lambda limit=200: [task])
+    monkeypatch.setattr(so, "stall_threshold_sec", lambda t, cfg=None: (600.0, "default"))
+    monkeypatch.setattr(so, "_load_task_messages", lambda tid, limit=200: [])
+    monkeypatch.setattr(so, "compute_progress_snapshot", lambda *a, **kw: snapshot)
+    monkeypatch.setattr(so, "_observe_blocked_error_stream", lambda *a, **kw: None)
+    calls = []
+    monkeypatch.setattr(so, "dispatch_observability_notification",
+                        lambda **kw: calls.append(kw) or {})
+    assert so.sweep_stall_observability(now_epoch=time.time()) == 0
+    assert not calls, "sre 900s 静默低于 2400s 分档阈值，不得误报停摆"

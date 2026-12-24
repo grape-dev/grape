@@ -12,7 +12,7 @@ import json
 from unittest.mock import patch, MagicMock
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 
 RK = "gitcode:test/i1615"

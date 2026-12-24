@@ -4,9 +4,11 @@ import json
 import os
 import random
 import threading
+import time
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 CLAIMER_ENABLED = os.environ.get("GRAPE_LOCAL_CLAIMER", "1").strip().lower() in ("1", "true", "yes", "on")
 
@@ -30,6 +32,49 @@ _WAKE_LOCK = threading.Lock()
 _WAKE_LOOP = None
 _WAKE_EVENT = None
 
+# Issue #7400：按 runtime_id 的定向唤醒。服务端判死前补偿不直接认领任务——认领
+# 后没有执行器会悬空——而是把 bound claim 的 expected 身份（task_id + event_seq）
+# 投递给目标引擎：本机 claimer 循环由 request_claim_now 唤醒后自行认领，远端 worker
+# 从心跳回执的 wake_claims 取到身份后自行 claim_by_tag_bound/claim_bound 并执行。
+# 投递失败按 fail-open 处理（只影响提前拉取，不改判死结论）。
+_DIRECTED_WAKE: dict[int, dict] = {}
+_DIRECTED_WAKE_TTL_SECONDS = 30.0
+# 数值五源（架构守护 MR !4337 B2 Critical，登记：docs/issue-7397/pending-values.md
+# 代登记（归属 Issue #7400））：
+#   1. 取值来源：Issue #7400 定向唤醒条目 TTL 新增，非既有配置迁移
+#   2. 上游约束：本机 claimer 循环 3s 轮询；远端 worker 按心跳周期取走 wake_claims
+#   3. 影响面：唤醒投递有效期=值本身（30s 内未消费的定向唤醒过期作废，判死补偿
+#      不重试；过期后只能等 900s 硬窗口 sweep 兜底）
+#   4. 回退路径：env GRAPE_LOCAL_CLAIMER_WAKE_TTL 可覆盖（默认保留现值 30）
+#   5. 定案证据：<undecided: 需要 worker 心跳间隔分布（p99）与判死补偿触发频率实测
+#      来收敛（窗口过短心跳慢的 worker 错过唤醒，过长则条目在内存里滞留更久）>
+# 定向唤醒表容量上限（架构守护 MR !4337 第 2 轮 B2 Critical）：字典只能涨不能缩
+# 时（全部条目都未过期），旧实现只在超 4096 后清过期条目、清不掉就放任无限增长，
+# 长期运行内存泄漏。数值五源（登记：docs/issue-7397/pending-values.md 代登记，
+# 归属 Issue #7400）：
+#   1. 取值来源：Issue #7400 定向唤醒表容量上限新增，非既有配置迁移
+#   2. 上游约束：正常态条目 30s TTL 内被心跳消费，存量应远小于 4096；容量只在
+#      心跳全线停摆的异常态触底
+#   3. 影响面：表大小上限=值本身（超限按最旧优先真淘汰，即使未过期；被淘汰的
+#      唤醒等 900s 硬窗口 sweep 兜底，不重试）
+#   4. 回退路径：env GRAPE_DIRECTED_WAKE_CAPACITY 可覆盖（默认保留现值 4096）
+#   5. 定案证据：<undecided: 需要注册引擎规模与判死补偿触发频率实测来收敛
+#      （容量过小正常唤醒被挤掉，过大则异常态滞留内存更多）>
+_DIRECTED_WAKE_CAPACITY = 4096
+
+
+def _directed_wake_capacity() -> int:
+    """定向唤醒表容量上限（GRAPE_DIRECTED_WAKE_CAPACITY 可覆盖，默认 4096）。"""
+    return env_positive_int("GRAPE_DIRECTED_WAKE_CAPACITY",
+                            _DIRECTED_WAKE_CAPACITY)
+
+
+def _directed_wake_ttl_seconds() -> float:
+    """定向唤醒条目 TTL（GRAPE_LOCAL_CLAIMER_WAKE_TTL 可覆盖，默认 30s）。"""
+    return env_positive_float("GRAPE_LOCAL_CLAIMER_WAKE_TTL",
+                              _DIRECTED_WAKE_TTL_SECONDS)
+
+
 
 def request_claim_now() -> bool:
     with _WAKE_LOCK:
@@ -43,6 +88,90 @@ def request_claim_now() -> bool:
         log.debug(f"local_claimer: wake request failed: {_e}")
         return False
     return True
+
+
+def _register_directed_claim(runtime_id, task_id: str = "", event_seq: int = 0,
+                             tag: str = "") -> bool:
+    """登记一条定向唤醒，并尽力提前唤醒本机 claimer 循环。
+
+    返回是否登记成功（runtime_id 合法）；本机加唤醒失败只影响提前拉取，远端
+    worker 仍会从下一次心跳回执取到该条目，故不以 request_claim_now 结果为准。
+    """
+    try:
+        _rid = int(runtime_id)
+    except (TypeError, ValueError):
+        _rid = 0
+    if _rid > 0:
+        _now = time.monotonic()
+        with _WAKE_LOCK:
+            _DIRECTED_WAKE[_rid] = {
+                "ts": _now,
+                "task_id": str(task_id or ""),
+                "event_seq": int(event_seq or 0),
+                "tag": str(tag or ""),
+            }
+            _cap = _directed_wake_capacity()
+            if _cap < 1:
+                _cap = 1
+            if len(_DIRECTED_WAKE) > _cap:
+                # 超容量按最旧优先真淘汰（即使未过期）：被淘汰的唤醒不重试，
+                # 等 900s 硬窗口 sweep 兜底（同过期语义）。
+                _overflow = len(_DIRECTED_WAKE) - _cap
+                _oldest = sorted(_DIRECTED_WAKE.items(),
+                                 key=lambda _kv: _kv[1].get("ts", 0))[:_overflow]
+                for _k, _ in _oldest:
+                    _DIRECTED_WAKE.pop(_k, None)
+    request_claim_now()
+    return _rid > 0
+
+
+def request_claim_for_runtime(runtime_id) -> bool:
+    """Issue #7400：定向唤醒目标引擎（不带任务身份，仅请求尽快拉取）。"""
+    return _register_directed_claim(runtime_id)
+
+
+def request_bound_claim_for_runtime(runtime_id, task_id: str, event_seq: int,
+                                    tag: str = "") -> bool:
+    """Issue #7400：把一条 bound claim 请求投递给目标引擎。
+
+    服务端补偿不直接认领（认领后无执行器会悬空），而是下发 expected 身份，由引擎
+    在同一原子 claim 里自行认领并执行；本机唤醒 claimer 循环，远端随心跳下发。
+    """
+    return _register_directed_claim(runtime_id, task_id, event_seq, tag)
+
+
+def take_directed_wake(runtime_ids) -> list[dict]:
+    """消费并返回仍在 TTL 内的定向唤醒条目（心跳回执用）。
+
+    每条含 ``runtime_id`` / ``task_id`` / ``event_seq`` / ``tag``。一次性语义：
+    读取即清除，避免同一唤醒在后续心跳里无限重复；过期标记顺带清理。
+    """
+    if not runtime_ids:
+        return []
+    _now = time.monotonic()
+    _out: list[dict] = []
+    with _WAKE_LOCK:
+        _cutoff = _now - _directed_wake_ttl_seconds()
+        for _k, _v in list(_DIRECTED_WAKE.items()):
+            if _v.get("ts", 0) < _cutoff:
+                _DIRECTED_WAKE.pop(_k, None)
+        for _raw in runtime_ids:
+            try:
+                _rid = int(_raw)
+            except (TypeError, ValueError):
+                continue
+            _entry = _DIRECTED_WAKE.pop(_rid, None)
+            if _entry is None:
+                continue
+            if (_now - _entry.get("ts", 0)) > _directed_wake_ttl_seconds():
+                continue
+            _out.append({
+                "runtime_id": _rid,
+                "task_id": _entry.get("task_id", ""),
+                "event_seq": _entry.get("event_seq", 0),
+                "tag": _entry.get("tag", ""),
+            })
+    return _out
 
 
 async def _wait_next_claim_cycle() -> None:

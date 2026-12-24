@@ -81,7 +81,7 @@ def test_s51_resolve_by_platform_login_miss_shapes():
 
 def test_s51_issues_center_identity_first_um_fallback():
     """身份命中优先于 um；身份未命中回退 um（存量行为保持）。"""
-    from src.api.issues_center import _get_user_id_by_gitcode
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
     # 场景 1：注册名(alice_reg) ≠ 平台登录名(alice_platform)，um 无行 → 身份域命中
     _seed_account(101, "alice_reg")
     _seed_identity(101, "gitcode", "g-1", "alice_platform")

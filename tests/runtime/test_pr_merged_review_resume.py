@@ -94,9 +94,9 @@ def _merged_payload():
 
 
 def _run_pipeline(monkeypatch):
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.engine_select as es
-    import src.api.pr_merged_sre_retry as retry_mod
+    import src.domains.runtime.pr_merged_sre_retry as retry_mod
     monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 0)
     monkeypatch.setattr(es, "get_scene_pool_engine_ids", lambda *a, **kw: None)
     monkeypatch.setattr(retry_mod, "schedule_pr_merged_sre_retry", lambda *a, **kw: True)
@@ -148,7 +148,7 @@ class TestPRMergedReviewResume:
     def test_awaiting_input_not_resumed_stage_advances(self, monkeypatch):
         """C1-3：awaiting_input 不恢复，stage 仍推进 sre。"""
         _seed_issue("awaiting_input", "qa")
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         calls = []
         monkeypatch.setattr(ic, "_resume_issue_waiting",
                             lambda rk, n: calls.append((rk, n)) or True)
@@ -159,7 +159,7 @@ class TestPRMergedReviewResume:
     def test_idle_coding_stage_still_advances_to_sre(self, monkeypatch):
         """合入事件在 coding 阶段到达且编码未在跑 → 推进到 sre（sre_merge_exempt）。"""
         _seed_issue("pending_review", "coding")
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         monkeypatch.setattr(ic, "_resume_issue_waiting", lambda rk, n: True)
         _run_pipeline(monkeypatch)
         # status 取决于派发结果（无可用引擎时回落 failed），阶段口径才是本用例的目标
@@ -168,7 +168,7 @@ class TestPRMergedReviewResume:
     def test_stage_before_code_does_not_advance(self, monkeypatch):
         """平台还没走到编码（stage=issue）→ 既不恢复也不推进。"""
         _seed_issue("pending_review", "issue")
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         calls = []
         monkeypatch.setattr(ic, "_resume_issue_waiting",
                             lambda rk, n: calls.append((rk, n)) or True)
@@ -219,7 +219,7 @@ class TestAutoFinalizeRegression:
 
     def test_pending_review_still_noop(self):
         """C2：pending_review 仍返回 noop:pending_review。"""
-        from src.api.issues_center import finalize_issue_to_pending_review
+        from src.domains.runtime.issues_center import finalize_issue_to_pending_review
         _seed_issue("pending_review", "sre")
         self._seed_events(self._ALL_COMPLETED)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -230,7 +230,7 @@ class TestAutoFinalizeRegression:
 
     def test_processing_all_completed_to_pending_review(self):
         """人工闸：processing + 全节点 completed → pending_review（不再 completed）。"""
-        from src.api.issues_center import finalize_issue_to_pending_review
+        from src.domains.runtime.issues_center import finalize_issue_to_pending_review
         _seed_issue("processing", "sre")
         self._seed_events(self._ALL_COMPLETED)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:

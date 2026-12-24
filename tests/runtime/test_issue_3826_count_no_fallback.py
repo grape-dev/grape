@@ -88,7 +88,8 @@ def _three_db_topology(monkeypatch, runtime_dsn: "str | None" = _RUNTIME_DSN):
 
 
 _MINE_DEFAULTS = dict(status="", repo_key="", sort_order="desc", mode="default",
-                      created_by_me="", assignees="", creators="", statuses="", q="")
+                      created_by_me="", assignees="", creators="", statuses="",
+                      scene_id="", q="")
 
 
 def _stub_queries(monkeypatch, items):
@@ -196,13 +197,18 @@ def test_count_failure_log_carries_route_target_pid_host(monkeypatch, caplog):
 
 
 def test_count_failure_log_reports_local_route(monkeypatch, caplog):
-    """单库/本域拓扑：route=local，目标是进程主库名（DEVOPS_DB_NAME）。"""
+    """单库/本域拓扑：route=local，目标是进程主库名（DEVOPS_DB_NAME）。
+
+    本地 SQLite 读已走线程只读连接（``db_read._thread_reader_conn``），不再经
+    ``session_manager.db``，因此打桩点同步迁到新读通道。
+    """
     monkeypatch.delenv("GRAPE_DOMAIN_LIB", raising=False)
     for d in ("MGMT", "RUNTIME", "INSIGHT"):
         monkeypatch.delenv(f"GRAPE_DSN_{d}", raising=False)
     monkeypatch.setenv("DEVOPS_DB_NAME", _PROCESS_DB)
-    import src.kernel.session_manager as sm
-    monkeypatch.setattr(sm, "db", _FailingMain(RuntimeError("process db down")), raising=False)
+    import src.domains.runtime.db_read as db_read
+    monkeypatch.setattr(db_read, "_thread_reader_conn",
+                        lambda: _FailingMain(RuntimeError("process db down")))
 
     with caplog.at_level("WARNING"):
         assert rt._count_issues("1=1", [], label="issues") is None
@@ -260,4 +266,5 @@ def test_no_third_bare_issue_count_in_src():
 def test_route_level_issue_count_lives_in_single_helper():
     helper = inspect.getsource(rt._count_issues)
     assert "SELECT COUNT(*) FROM issue WHERE {where}" in helper
-    assert "_rt_db.cursor()" in helper, "COUNT 收口必须走 runtime 域代理"
+    assert "runtime_read(_rt_db)" in helper, "COUNT 收口必须走 runtime_read(_rt_db) 单一读通道"
+    assert "_rt_db.cursor()" not in helper, "COUNT 不得另起库分支/裸游标（与 runtime_read 重复）"

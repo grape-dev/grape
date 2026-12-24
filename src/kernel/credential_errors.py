@@ -82,6 +82,19 @@ FAILURE_LAYER_RECOVERY: dict[str, str] = {
         "request-id 可用于向 GitCode 核对鉴权记录"),
 }
 
+#: `token_resolve` 层按**凭据来源**分流的恢复指引（Issue #7347）。
+#: chat 会话（以及 USER_SCOPE / 接管分支）用的是**用户本人**凭据：上游 403 说明本人账号
+#: 对该仓无权限，处置是补本人账号的成员/读权限或换绑有权限的本人账号。套用上面的仓库
+#: 凭据文案会让人去仓库设置找「bot token」这个与本次失败无关的配置项——用户反馈的误导
+#: 文案即由此而来。只有 ``token_resolve`` 层按来源分流：`vcs_proxy` 是通道层、
+#: `repo_scope` 是作用域层，与凭据属于谁无关。
+TOKEN_RESOLVE_RECOVERY_BY_SOURCE: dict[str, str] = {
+    "user": (
+        "已解析的本人凭据被上游拒绝：请确认你本人的平台账号是该仓库成员且有该仓库读权限，"
+        "或在个人设置重新绑定有权限的本人平台账号后重试；"
+        "request-id 可用于向平台核对鉴权记录"),
+}
+
 
 class CredentialErrorCode(str, Enum):
     """凭据读侧稳定错误码（API detail.error_code 值域）。"""
@@ -107,6 +120,13 @@ class CredentialErrorCode(str, Enum):
     # 424 语义：可自助修复的凭据能力缺失（补齐 scope / 换凭据即恢复），不是服务端故障，
     # 也不是仓库不存在；换券端点与推送预检共用本码，CLI 侧据此输出结构化指引且不重试。
     WORKFLOW_SCOPE_REQUIRED = "WORKFLOW_SCOPE_REQUIRED"
+    # ---- Issue #6814：会话级 token 通道的凭据类型拒绝 ----
+    # 403 发生在 `_repo_token` 的凭据类型校验（未到达上游），配 failure_layer=vcs_proxy。
+    # 与上游 403（TOKEN_PERMISSION_INSUFFICIENT + token_resolve）成对判别：
+    #   vcs_proxy      → 凭据类型/通道不支持，换 provider 或改走会话 token；
+    #   token_resolve  → 上游无该仓可见性，需换 provider 或补协作者。
+    # HTTP 状态码仍为 403，不覆盖 #6026 账号安全码与 #6045 repo_archived 码。
+    SESSION_CREDENTIAL_TYPE_UNSUPPORTED = "SESSION_CREDENTIAL_TYPE_UNSUPPORTED"
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -168,6 +188,11 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "Workflows 写权限；仓库级/平台级 Bot 令牌由维护者更换。"
         "降级路径：把 CI 文件改动拆到独立提交/任务，交由具备该权限的凭据或人工通道交付，"
         "本次任务不带 .github/workflows/* 推送。"),
+    # ---- Issue #6814：会话级 token 通道不接受该凭据类型 ----
+    CredentialErrorCode.SESSION_CREDENTIAL_TYPE_UNSUPPORTED.value: (
+        "Git 仓库接口仅接受会话级临时 token（agent 专用）或任务接管 token："
+        "当前凭据类型（用户 API Key / Web 会话 JWT）不代表任务内的 agent，换 provider 无益；"
+        "请改用任务会话 token 重试"),
 }
 
 # Issue #6174：workflow 能力位键名（平台卡字段名即契约键，CLI/前端按此对齐）。
@@ -237,6 +262,8 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
     # Issue #6174：workflow 能力缺失同样是「可自助修复的配置缺失」→ 424
     CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: 424,
+    # Issue #6814：凭据类型不支持仍按 403（#549/#558 状态码契约不变）
+    CredentialErrorCode.SESSION_CREDENTIAL_TYPE_UNSUPPORTED.value: 403,
 }
 
 
@@ -287,27 +314,37 @@ def classify_failure_layer(status_code, text: str = "") -> str:
     return CredentialFailureLayer.VCS_PROXY.value
 
 
-def auth_failure_recovery(layer: str, provider_name: str = "") -> str:
-    """失败层 → 可执行恢复指引（未注册层回落解析层文案）。"""
+def auth_failure_recovery(layer: str, provider_name: str = "",
+                          credential_source: str = "") -> str:
+    """失败层 → 可执行恢复指引（未注册层回落解析层文案；token_resolve 按凭据来源分流）。
+
+    ``credential_source`` 只对 ``token_resolve`` 生效：该层是「解析出的凭据被上游拒绝」，
+    处置取决于凭据属于谁（用户本人 / 仓库 bot），见 ``TOKEN_RESOLVE_RECOVERY_BY_SOURCE``。
+    """
+    _layer = str(layer or "")
     guidance = FAILURE_LAYER_RECOVERY.get(
-        str(layer or ""), FAILURE_LAYER_RECOVERY[CredentialFailureLayer.TOKEN_RESOLVE.value])
+        _layer, FAILURE_LAYER_RECOVERY[CredentialFailureLayer.TOKEN_RESOLVE.value])
+    if _layer in ("", CredentialFailureLayer.TOKEN_RESOLVE.value):
+        guidance = TOKEN_RESOLVE_RECOVERY_BY_SOURCE.get(
+            str(credential_source or ""), guidance)
     if provider_name:
         return f"{provider_name}: {guidance}"
     return guidance
 
 
 def auth_failure_fields(status_code, text: str = "", layer: str = "",
-                        provider_name: str = "") -> dict:
+                        provider_name: str = "", credential_source: str = "") -> dict:
     """构造鉴权失败的结构化字段（并入 HTTPException.detail 的纯增量字段）。
 
     返回 ``failure_layer`` / ``failure_category`` / ``recovery``；``layer`` 显式给出时
-    不再按文案推断（作用域拒绝等已知层由调用方直接声明）。
+    不再按文案推断（作用域拒绝等已知层由调用方直接声明）。``credential_source`` 用于
+    恢复指引分流（#7347），缺省空串 = 既有输出逐字不变。
     """
     _layer = str(layer or "") or classify_failure_layer(status_code, text)
     return {
         "failure_layer": _layer,
         "failure_category": FAILURE_CATEGORY_AUTH,
-        "recovery": auth_failure_recovery(_layer, provider_name),
+        "recovery": auth_failure_recovery(_layer, provider_name, credential_source),
     }
 
 
@@ -486,6 +523,7 @@ __all__ = [
     "CREDENTIAL_ERROR_HTTP_STATUS",
     "FAILURE_CATEGORY_AUTH",
     "FAILURE_LAYER_RECOVERY",
+    "TOKEN_RESOLVE_RECOVERY_BY_SOURCE",
     "RepoCredentialRejectedError",
     "as_repo_credential_error",
     "repo_key_label",

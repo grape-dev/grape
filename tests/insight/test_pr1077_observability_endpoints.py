@@ -1,7 +1,7 @@
 """PR #1077 新增写端点的拒绝面原子断言。
 
 覆盖 QA 原子层的 BLOCK 项：`POST /faro/collect` 与 `POST /api/runtime/traces`
-此前没有任何原子引用。这里只断言最关键的拒绝面（未配置 → 503 disabled、
+此前没有任何原子引用。这里只断言最关键的拒绝面（未配置 → 204 disabled、
 超限 → 413），不依赖外部 faro/LGTM 服务，可在 CI 离线执行。
 """
 import os
@@ -22,11 +22,11 @@ def _faro_app(monkeypatch, upstream: str, max_body: int):
 
 
 def test_faro_collect_disabled_when_upstream_not_configured(monkeypatch):
-    """未配置 GRAPE_FARO_UPSTREAM → 503（不再回落到硬编码内网地址）。"""
+    """未配置 GRAPE_FARO_UPSTREAM → 204 + X-Grape-Faro: disabled（不再回落到硬编码内网地址）。"""
     client = TestClient(_faro_app(monkeypatch, upstream="", max_body=1024))
     r = client.post("/faro/collect", json={"events": []})
-    assert r.status_code == 503
-    assert "disabled" in r.text
+    assert r.status_code == 204
+    assert r.headers["X-Grape-Faro"] == "disabled"
 
 
 def test_faro_collect_rejects_oversized_payload(monkeypatch):

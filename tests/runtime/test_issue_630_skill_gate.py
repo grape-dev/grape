@@ -164,7 +164,7 @@ class TestSkillsByIdNameResolution:
     """GET /api/skills/by-id/{name}：name→sid 解析（Issue #630 反馈②，422→200）。"""
 
     def _headers(self, uid, uname):
-        from src.api.jwt_utils import create_access_token
+        from src.kernel.auth_sdk.jwt_utils import create_access_token
         return {"Authorization": "Bearer " + create_access_token(uid, uname, 0)}
 
     def test_by_name_user_scope_returns_200(self):
@@ -255,7 +255,7 @@ class TestPipelineEnqueueGate:
     """Issue #630：_enqueue_pipeline_task enqueue 前门禁——空壳技能阻断派发。"""
 
     def test_gate_blocks_empty_shell_skill(self, monkeypatch, tmp_path):
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
 
         sname = f"pipeshell630_{uuid.uuid4().hex[:6]}"
         _dir = os.path.join(user_db.SKILL_DIR, "8", sname)
@@ -286,7 +286,7 @@ class TestPipelineEnqueueGate:
 
     def test_gate_passes_configured_ok_skill(self, monkeypatch, tmp_path):
         """技能未配置（推荐模式）不阻断，正常入队（Spec 风险表：不误伤）。"""
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
 
         failed = []
         monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **k: None)
@@ -299,7 +299,7 @@ class TestPipelineEnqueueGate:
                             lambda *a, **k: {"id": "is-630"})
         monkeypatch.setattr("src.api.session_store.guard_issue_session_pointer",
                             lambda *a, **k: None)
-        monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name", lambda *a, **k: "opencode-1")
         monkeypatch.setattr("src.kernel.prompt_builder.build_devops_agent_prompt", lambda *a, **k: "prompt-630")
         monkeypatch.setattr("src.kernel.prompt_builder._resolve_server_url", lambda *a, **k: "http://srv")

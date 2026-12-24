@@ -29,6 +29,7 @@ from src.domains.runtime.engine.finish_reason_terms import (
     FINISH_BLOCKED_PERMISSION,
     FINISH_CANCELLED,
     FINISH_COMPLETED,
+    FINISH_COMPLETED_WITH_ERRORS,
     FINISH_FAILED,
     FINISH_PROVIDER_EMPTY_RESPONSE,
     FINISH_REASONS,
@@ -38,8 +39,21 @@ from src.domains.runtime.engine.finish_reason_terms import (
     is_retriable_finish_reason,
 )
 from src.domains.runtime.engine.provider_check import classify_provider_response
+from src.domains.runtime.engine.result_validity import (
+    has_completion_write_error_signal,
+    error_entries as _error_entries,
+)
 
 TERMINAL_STATUSES = ("completed", "success", "failed", "cancelled", "timeout_failed")
+
+# Issue #6692 R1: advisory error codes that record non-fatal side-effects
+# (env injection failure, model-config alert). These must not influence
+# finish_reason derivation — a completed task with an advisory error
+# entry stays completed, not blocked_permission/timeout.
+_ADVISORY_ERROR_CODES = frozenset({
+    "LINKED_WORKTREES_INJECT_FAILED",
+    "MODEL_CONFIG_ALERT",
+})
 
 _PERMISSION_HINTS = (
     "permission denied",
@@ -133,8 +147,33 @@ def _has_any(text: str, hints) -> bool:
     return False
 
 
+def _filter_advisory_errors(errors):
+    """Remove entries whose ``error_code`` is advisory before text extraction.
+
+    Mirrors the filtering in ``_structured_signal_text`` so that the free-text
+    path (``_signal_text``) and ``derive_stalled`` apply the same advisory
+    suppression as the structured/completed path (Issue #6692 / CS3-08).
+    """
+    if isinstance(errors, str):
+        text = errors.strip()
+        if text[:1] in "[{":
+            try:
+                return _filter_advisory_errors(json.loads(text))
+            except (TypeError, ValueError):
+                return errors
+        return errors
+    if isinstance(errors, dict):
+        if errors.get("error_code") in _ADVISORY_ERROR_CODES:
+            return ""
+        return errors
+    if isinstance(errors, (list, tuple, set)):
+        return [_f for _f in (_filter_advisory_errors(e) for e in errors) if _f]
+    return errors
+
+
 def _signal_text(failure_info=None, errors=None, result="") -> str:
-    return " ".join(p for p in (text_of(failure_info), text_of(errors),
+    return " ".join(p for p in (text_of(failure_info),
+                                text_of(_filter_advisory_errors(errors)),
                                 str(result or "")) if p)
 
 
@@ -142,25 +181,27 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
     parts = []
     info = failure_info if isinstance(failure_info, dict) else {}
     parts.extend(str(info.get(k) or "") for k in ("phase", "error_code", "reason"))
-    entries = errors
-    if isinstance(entries, str):
-        text = entries.strip()
-        if text[:1] in "[{":
-            try:
-                entries = json.loads(text)
-            except (TypeError, ValueError):
-                pass
-    if isinstance(entries, dict):
-        entries = [entries]
-    elif not isinstance(entries, (list, tuple, set)):
-        entries = [entries] if entries is not None else []
-    for entry in entries:
+    for entry in _error_entries(errors):
         if isinstance(entry, dict):
+            # Issue #6692 R1: advisory error codes (linked-worktrees env
+            # inject failure, model-config alert) must not pollute the
+            # finish_reason signal — a completed task with an advisory
+            # error entry should not be reclassified as blocked_permission
+            # or timeout because the advisory reason happens to contain
+            # "Permission denied" or "timed out".
+            if entry.get("error_code") in _ADVISORY_ERROR_CODES:
+                continue
             parts.extend(str(entry.get(k) or "")
                          for k in ("phase", "error_code", "reason"))
         elif isinstance(entry, str) and entry.strip():
             parts.append(entry.strip())
     return " ".join(p for p in parts if p)
+
+
+def _has_completion_write_error(result, errors=None, failure_info=None) -> bool:
+    """收尾写操作失败是否已确认（结构化错误码优先，短错误文本兜底）。"""
+    return has_completion_write_error_signal(
+        result_text=result, errors=errors, failure_info=failure_info)
 
 
 def _looks_empty_provider_response(*texts) -> bool:
@@ -217,6 +258,8 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         # completed 但非零退出 → 不是成功完成。
         if code is not None and code != 0:
             return FINISH_FAILED
+        if _has_completion_write_error(result, errors, failure_info):
+            return FINISH_COMPLETED_WITH_ERRORS
         return FINISH_COMPLETED
 
     text = _signal_text(failure_info, errors, result)
@@ -249,7 +292,8 @@ def derive_stalled(*, finish_reason="", errors=None, result="",
         return True
     if finish_reason == FINISH_COMPLETED:
         explicit_text = " ".join(
-            p for p in (text_of(failure_info), text_of(errors)) if p)
+            p for p in (text_of(failure_info),
+                        text_of(_filter_advisory_errors(errors))) if p)
         return _has_any(explicit_text, _STREAM_LOST_HINTS)
     text = _signal_text(failure_info, errors, result)
     if _has_any(text, _STALL_FLAG_HINTS):
@@ -307,6 +351,7 @@ def completion_mismatch(*, pipeline_status: str, review_status: str,
 
 __all__ = [
     "FINISH_COMPLETED",
+    "FINISH_COMPLETED_WITH_ERRORS",
     "FINISH_TIMEOUT",
     "FINISH_STALLED",
     "FINISH_BLOCKED_PERMISSION",

@@ -19,7 +19,13 @@ from src.api.auth_caps import is_worker_or_api_key
 
 from src.kernel.config import log
 
-from src.domains.runtime.engine.service import list_task_messages, list_wrote_files
+from src.domains.runtime.engine.service import (
+    list_task_messages, list_wrote_files,
+)
+from src.domains.mgmt import public as mgmt_public
+from src.domains.runtime.engine.log_redaction import (
+    log_redact_engine, redact_message, redact_text,
+)
 
 router = APIRouter(prefix="/api/task-logs", tags=["task-logs"])
 
@@ -30,6 +36,22 @@ _HEARTBEAT_S = 15
 # 本进程 SSE 每 _TAIL_POLL_S 秒查一次 task_messages（共享 DB）补发增量。
 # 延迟 = 尾随周期 + ingestion 批处理（~0.2s），1.5s 可接受；环境变量可调。
 _TAIL_POLL_S = float(os.getenv("TASK_LOG_TAIL_POLL_S", "1.5"))
+
+# 读侧 messages/stream/info 共用同一脱敏入口，对存量/跨主控行兜底（掩码幂等）；
+# info 的提示词回显用占位串形态，规则相同。
+def _read_engine(task=None, *, placeholder: bool = False):
+    """按任务构建读侧引擎：平台凭据全集 + 本任务 VCS token。"""
+    token = ""
+    if task:
+        try:
+            token = mgmt_public.task_token(task)
+        except Exception as e:
+            log.warning(f"task-log read: task token unavailable: {type(e).__name__}")
+    return log_redact_engine([token], placeholder=placeholder)
+
+
+def _mask_messages(messages, engine):
+    return [redact_message(m, engine) for m in (messages or [])]
 
 
 _WROTE_FILES_SCHEMA = {
@@ -83,21 +105,21 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     prompt 为 agent 接收到的完整上下文（截断至 8000 字符），prompt_full_length 为原始长度。
     """
     from src.kernel.session_manager import db_lock
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     # 三库模式：agent_tasks / agent_runtimes / runtime_credentials 三张表都属 runtime 域，
     # 而 `/api/task-logs/*` 路由挂在 mgmt 进程（nginx 把其余路径都发给 38081）——用进程主库
     # 会撞 `Table 'grape_stage_mgmt.agent_tasks' doesn't exist`（1146），事件详情页的
     # 「查看实时日志」整块 500。改走 runtime 域游标：本进程即 runtime 时用主库，
     # 三库跨进程时新建 runtime 连接，单库/测试拓扑回落进程库。
     from src.domains.runtime.engine.service import _rt_db as _task_db
-    _require_task_access(task_id, user)
+    task = _require_task_access(task_id, user)
     with db_lock:
         c = _task_db.cursor()
         c.execute(
             """SELECT ar.name, ar.version, rc.name, rc.last_ip, rc.owner_name, t.prompt,
                       t.created_at, t.started_at, t.completed_at, t.status, t.issue_id, t.event_seq, t.repo_key,
                       rc.cpu_percent, rc.memory_percent, rc.disk_percent, rc.load_avg, rc.spec, t.runtime_id,
-                      COALESCE(rc.credential_uid,'')
+                      COALESCE(rc.credential_uid,''), t.env_extra
                FROM agent_tasks t
                LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id
                LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id
@@ -115,6 +137,19 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     # （install-worker.sh:112-113 sandbox-worker-<cred_uid8>）。credential_id 不下发（跨主控撞号，
     # 且服务名不按 id 命名——spec 2026-11-14-eventview-cred-uid8-fix 拍板①）。
     _cred_uid8 = ((row[19] or "") if len(row) > 19 else "")[:8]
+    # Issue #6890：派发期声明注入审计（仅变量名/状态）供任务日志信息条展示缺失变量。
+    _dispatch_audit = {"items": [], "missing": []}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        from src.domains.runtime.pipeline.dispatch_env_declaration import (
+            parse_dispatch_env_audit,
+        )
+        _raw_env = (row[20] if len(row) > 20 else None)
+        if _raw_env:
+            _dec = decrypt_env_extra(_raw_env, task_id=task_id, plaintext_policy="report")
+            _dispatch_audit = parse_dispatch_env_audit(_dec if isinstance(_dec, dict) else {})
+    except Exception as _da_e:  # noqa: BLE001 - 审计读取失败不阻断任务信息展示
+        log.warning("task_logs: dispatch env audit read failed task=%s: %s", task_id, _da_e)
     # 云引擎四段名派生 provider（与 dashboard.py:1789 同口径，[沙箱迁移 i7]）；普通引擎为空
     _sandbox_provider = (agent_name or "").split(":")[2] if (agent_name or "").count(":") >= 3 else ""
     # Issue #1255：执行模型（用量优先、配置模型回落，与事件详情同一取值函数，口径一致）
@@ -128,9 +163,10 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     ver = _m.group(1) if _m else str(agent_version or "")
     # Issue #3818：任务详情回显同源脱敏——autopilot prompt 里的预签名 query / 口令
     # 不应通过执行详情接口再泄露一次；全文长度保留原始值，便于排查截断。
-    from src.domains.runtime.engine.payload_guard import redact as _payload_redact
+    from src.domains.runtime.engine.model_state import engine_model_state
+    # Issue #7104：与 messages/stream 同一脱敏入口；提示词回显维持占位串形态。
     _prompt_len = len(prompt or "")
-    _prompt = _payload_redact(prompt or "")
+    _prompt = redact_text(prompt or "", _read_engine(task, placeholder=True))
     _PROMPT_CAP = 8000
     return {
         "agent_name": agent_name or "",
@@ -158,17 +194,24 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
         "credential_uid8": _cred_uid8,
         "sandbox_provider": _sandbox_provider,
         "wrote_files": list_wrote_files(task_id),
+        "dispatch_env_missing": _dispatch_audit.get("missing") or [],
         "model": model_summary.get("model", ""),
         "model_source": model_summary.get("source", "unknown"),
         "models": model_summary.get("models", []),
+        # Issue #6456：实时日志段与事件详情同一状态机，running 不再显示「未知」
+        "model_state": engine_model_state(
+            str(status or ""), str(task_id),
+            model_summary.get("models") if isinstance(model_summary.get("models"), list) else [],
+            str(agent_name or ""),
+            bool(model_summary.get("usage_present"))),
     }
 
 @router.get("/{task_id}/messages", operation_id="task_logs_messages", summary="Task messages", description="Incremental messages: everything after `since` (monotonic seq).")
 def get_task_messages(task_id: str, user: dict = Depends(require_no_session_token),
                             since: int = Query(0, ge=0)):
     """增量拉取：since 之后的消息（seq 单调递增）。"""
-    _require_task_access(task_id, user)
-    return list_task_messages(task_id, since=since)
+    task = _require_task_access(task_id, user)
+    return _mask_messages(list_task_messages(task_id, since=since), _read_engine(task))
 
 @router.get("/{task_id}/stream", operation_id="task_logs_stream", summary="Task message stream (SSE)", description="SSE live stream: buffered messages after `since`, then a live subscription with heartbeat.")
 async def stream_task_messages(task_id: str, request: Request,
@@ -180,13 +223,14 @@ async def stream_task_messages(task_id: str, request: Request,
     超时则查 task_messages（共享 DB）补发 since=last_seq 之后的增量——
     解决双主 fanout 不互通导致远端 worker 事件面板不刷新（#379）。
     """
-    _require_task_access(task_id, user)
+    task = _require_task_access(task_id, user)
     from src.domains.runtime.engine.task_log_stream import subscribe, unsubscribe, sse_frame
 
     async def gen():
+        engine = _read_engine(task)
         last_seq = since
         try:
-            initial = list_task_messages(task_id, since=since)
+            initial = _mask_messages(list_task_messages(task_id, since=since), engine)
             for m in initial:
                 yield sse_frame(m)
             if initial:
@@ -201,6 +245,7 @@ async def stream_task_messages(task_id: str, request: Request,
                     break
                 try:
                     payload = await asyncio.wait_for(q.get(), timeout=_TAIL_POLL_S)
+                    payload = redact_message(payload, engine)
                     yield sse_frame(payload)
                     _sq = payload.get("seq")
                     if isinstance(_sq, int) and _sq > last_seq:
@@ -208,7 +253,7 @@ async def stream_task_messages(task_id: str, request: Request,
                     idle = 0.0
                 except asyncio.TimeoutError:
                     try:
-                        tailed = list_task_messages(task_id, since=last_seq)
+                        tailed = _mask_messages(list_task_messages(task_id, since=last_seq), engine)
                         for m in tailed:
                             yield sse_frame(m)
                             _sq = m.get("seq")

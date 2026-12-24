@@ -531,8 +531,9 @@ class TestR10IssueCommentDedup:
     def test_t2_22_r10_dedup_checks_existing_comments(self):
         """T2-22: fail_task R10 发帖前查 issue 已有评论是否含"Token 已过期"关键词。"""
         import inspect
-        from src.domains.runtime.engine.service import fail_task
-        source = inspect.getsource(fail_task)
+        from src.domains.runtime.engine import service as _svc
+        source = inspect.getsource(_svc.fail_task) + "".join(
+            inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
         # 验证去重逻辑存在
         assert "Token 已过期" in source, \
             "fail_task R10 should check for 'Token 已过期' in existing comments"
@@ -651,8 +652,9 @@ class TestR10CommentTokenGithubDispatch:
         R18.6.9: 评论 token 通过 handler.get_comment_token() 获取，不再内联 if-else 分流。
         """
         import inspect
-        from src.domains.runtime.engine.service import fail_task
-        source = inspect.getsource(fail_task)
+        from src.domains.runtime.engine import service as _svc
+        source = inspect.getsource(_svc.fail_task) + "".join(
+            inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
         # R18: 验证 detect_and_mark_expired 调用
         assert "detect_and_mark_expired" in source, "R18: fail_task should call detect_and_mark_expired"
         # R18.6.9: 验证通过 handler.get_comment_token() 获取评论 token
@@ -666,8 +668,9 @@ class TestR10CommentTokenGithubDispatch:
         R18.6.9: 评论 token 通过 handler.get_comment_token() 获取，不再内联 if-else 分流。
         """
         import inspect
-        from src.domains.runtime.engine.service import fail_task
-        source = inspect.getsource(fail_task)
+        from src.domains.runtime.engine import service as _svc
+        source = inspect.getsource(_svc.fail_task) + "".join(
+            inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
         # R18.6.9: 验证通过 handler.get_comment_token() 获取评论 token
         assert "get_comment_token" in source, "R18.6.9: fail_task should call handler.get_comment_token()"
         assert "create_action_handler" in source, "R18.6.9: fail_task should create action handler"

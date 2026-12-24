@@ -99,7 +99,7 @@ class TestSceneSkillScopeRepairAudit:
 
         # update_custom_scene → no-op (don't actually write)
         monkeypatch.setattr(
-            "src.api.pipeline_config.update_custom_scene",
+            "src.domains.mgmt.pipeline_config.update_custom_scene",
             lambda *a, **kw: None)
 
         # DB stub: one scene with a node referencing a user-scope skill

@@ -109,10 +109,11 @@ class GitHubProvider(GenericVcsProvider):
         return self._repo_scoped(_repos.setup_github_webhook, api_token, owner, repo,
                                  webhook_url, webhook_secret, _owner=owner, _repo=repo)
 
-    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url):
+    def setup_repo_webhook(self, bot_token, owner, repo, webhook_url, webhook_secret=""):
         # D38/S58：存量形态 secret=""（bot token 不作 webhook 凭据，形态在适配器）
+        # 2026-12-19：调用方传 secret 时用它（random 模式 GitHub 也应签名投递）
         return self._repo_scoped(_repos.setup_github_webhook, bot_token, owner, repo,
-                                 webhook_url, "", _owner=owner, _repo=repo)
+                                 webhook_url, webhook_secret, _owner=owner, _repo=repo)
 
     def remove_webhook(self, api_token, owner, repo, hook_id):
         try:

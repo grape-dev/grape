@@ -163,7 +163,7 @@ def test_batch2_legacy_int_sub_jwt_authenticates(tmp_path):
     db_setup.init_database()
     # 其 `from src.kernel.session_manager import db` 旧绑定需重挂（按名，避开父包旧属性）
     gdb_mod = _rebind("src.domains.mgmt.auth.grape_account_db")
-    jwt_utils = _rebind("src.api.jwt_utils")
+    jwt_utils = _rebind("src.kernel.auth_sdk.jwt_utils")
     deps = _rebind("src.api.deps")
     # Issue #343 一次性 +1 是既有设计（老 JWT 本就应失效一次）——用迁移后实际 ver 签发，
     # 本用例锁的是「int 形态 sub 能命中字符串化老 id」这一向前兼容点
@@ -186,7 +186,7 @@ def test_batch2_ownership_str_int_compat(tmp_path):
     importlib.reload(db_setup)
     db_setup.init_database()
     gdb_mod = _rebind("src.domains.mgmt.auth.grape_account_db")
-    jwt_utils = _rebind("src.api.jwt_utils")
+    jwt_utils = _rebind("src.kernel.auth_sdk.jwt_utils")
     deps = _rebind("src.api.deps")
     # 存量形态会话 + 消息（user_id 整型 24，老代码写入形态）
     from src.kernel.session_manager import db as smdb, db_lock as smdl

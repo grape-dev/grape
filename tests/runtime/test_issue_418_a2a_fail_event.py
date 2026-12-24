@@ -93,7 +93,7 @@ def _latest_a2a_event():
 
 
 def _mk_event(status="running") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event",
         title="issue418-test", issue_id="#0", source="a2a",
@@ -235,7 +235,10 @@ class TestA2AEarlyExitFailEvent:
             client = TestClient(app)
             r = _post(client, _a2a_body())
         assert r.status_code == 200, r.text
-        assert r.json().get("seq") == 0, r.text
+        _resp = r.json()
+        assert _resp.get("seq") and _resp.get("event_seq") == _resp.get("seq"), r.text
+        assert _resp.get("dispatch_outcome") == "dispatched_failed", r.text
+        assert _resp.get("failure_info", {}).get("error_code") == "a2a_dispatch_exception", r.text
         row = _latest_a2a_event()
         assert row is not None, "未生成 a2a_event 行"
         _seq, status, exit_code, completed_at, result = row

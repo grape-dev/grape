@@ -19,6 +19,7 @@ import uuid as _uuid
 from fastapi import FastAPI, Request
 
 from src.kernel.config import request_id_var, repo_var, user_var, log as _log
+from src.api.startup_selfcheck import REQUEST_LOG_ATTR, mark_request_log_installed
 
 # ── meta URL 自愈探测的进程内缓存（Issue: 压测下 UI 卡顿）───────────────────
 # 每个带登录态的请求原本要同步查 2~3 次 meta（webhook_url / server_base_url），
@@ -118,7 +119,16 @@ def _git_repo_identity_guard(path: str) -> dict | None:
 
 
 def install_request_middleware(app: FastAPI) -> None:
-    """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。"""
+    """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。
+
+    Issue #7244：装配幂等。``build_app`` 已装同一职责的 request-log 中间件
+    （``server_common._attach_request_log``），入口再调本函数不得叠加第二个——两层
+    都会对同一次 5xx 落一条 access-log ERROR，把「一次故障」计成两条。已装即 no-op。
+    """
+
+    if getattr(app.state, REQUEST_LOG_ATTR, False):
+        return
+    mark_request_log_installed(app)
 
     @app.middleware("http")
     async def request_id_and_log_middleware(request: Request, call_next):
@@ -174,7 +184,7 @@ def install_request_middleware(app: FastAPI) -> None:
         _auth = request.headers.get("Authorization", "")
         if _auth.startswith("Bearer "):
             try:
-                from src.api.jwt_utils import verify_access_token
+                from src.kernel.auth_sdk.jwt_utils import verify_access_token
                 _payload = verify_access_token(_auth[7:])
                 if _payload and _payload.get("sub"):
                     _uid = str(_payload["sub"])
@@ -250,11 +260,7 @@ def install_request_middleware(app: FastAPI) -> None:
                     "duration_ms": round(duration),
                 }
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                # RUM 反代未配置（GRAPE_FARO_UPSTREAM 空）时 /faro/collect 与 /api/faro/collect 固定 503：
-                # 这是 feature-off 状态而非事故，前端会持续上报 → 降到 debug，避免刷 ERROR。
-                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
-                    _log.debug(msg, extra=extra)
-                elif status >= 500:
+                if status >= 500:
                     # Issue #3699：中继禁用（配置缺失）是 feature-off，非事故 → debug；
                     # 其他 5xx（含上游 LGTM 故障透传）保持 ERROR，不被误抑制。
                     if relay_disabled:
@@ -288,3 +294,7 @@ def install_request_middleware(app: FastAPI) -> None:
             repo_var.reset(token_repo)
             reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)
+
+    from src.api.audit_boot import maybe_install_audit
+
+    maybe_install_audit(app)

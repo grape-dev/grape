@@ -178,7 +178,8 @@ def test_s11_scene_linked_repo_can_take_credentials(monkeypatch):
     _wire(monkeypatch)
     import src.domains.mgmt.routes.repos as repos_mod
     monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
-                        lambda user: frozenset({"gitcode:a/r", "gitcode:b/r"}))
+                        lambda user: {"gitcode:a/r": "scene_linked_repos",
+                                    "gitcode:b/r": "scene_linked_repos"})
     tok = _repo_platform_token("b", "r", _session("gitcode:a/r", session_key="t1"),
                                "gitcode")
     assert tok == OWNER_PAT
@@ -189,7 +190,7 @@ def test_s12_non_linked_repo_rejected_with_scope_gap_text(monkeypatch):
     _wire(monkeypatch)
     import src.domains.mgmt.routes.repos as repos_mod
     monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
-                        lambda user: frozenset({"gitcode:a/r"}))
+                        lambda user: {"gitcode:a/r": "scene_linked_repos"})
     with pytest.raises(HTTPException) as ei:
         _repo_platform_token("b", "r", _session("gitcode:a/r", session_key="t1"),
                              "gitcode")
@@ -203,7 +204,8 @@ def test_s13_linked_repo_without_credentials_reports_unhosted(monkeypatch):
     _wire(monkeypatch, host_user_id="", owner_token="")
     import src.domains.mgmt.routes.repos as repos_mod
     monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
-                        lambda user: frozenset({"gitcode:a/r", "gitcode:b/r"}))
+                        lambda user: {"gitcode:a/r": "scene_linked_repos",
+                                    "gitcode:b/r": "scene_linked_repos"})
     with pytest.raises(HTTPException) as ei:
         _repo_platform_token("b", "r", _session("gitcode:a/r", session_key="t1"),
                              "gitcode")
@@ -212,7 +214,7 @@ def test_s13_linked_repo_without_credentials_reports_unhosted(monkeypatch):
 def test_issue_implementation_repo_can_take_git_credential(monkeypatch):
     _wire(monkeypatch)
     import src.domains.mgmt.routes.repos as repos_mod
-    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: frozenset())
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: {})
     monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key",
                         lambda user: "gitcode:b/r")
     tok = _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
@@ -223,7 +225,7 @@ def test_scene_linked_repo_can_take_git_credential(monkeypatch):
     _wire(monkeypatch)
     import src.domains.mgmt.routes.repos as repos_mod
     monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
-                        lambda user: frozenset({"gitcode:b/r"}))
+                        lambda user: {"gitcode:b/r": "scene_linked_repos"})
     monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key", lambda user: "")
     tok = _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
     assert tok == OWNER_PAT
@@ -232,10 +234,53 @@ def test_scene_linked_repo_can_take_git_credential(monkeypatch):
 def test_issue_implementation_repo_without_credential_returns_424(monkeypatch):
     _wire(monkeypatch, owner_token="")
     import src.domains.mgmt.routes.repos as repos_mod
-    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: frozenset())
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: {})
     monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key",
                         lambda user: "gitcode:b/r")
     with pytest.raises(HTTPException) as ei:
         _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
     assert ei.value.status_code == 424
     assert "授权仓库未托管 git 凭据" in ei.value.detail["message"]
+
+
+def test_scope_denial_exposes_member_sources_for_audit(monkeypatch):
+    """Issue #6853：403 诊断带作用域成员及来源，签发/拒绝可审计追溯。"""
+    _wire(monkeypatch)
+    import src.domains.mgmt.routes.repos as repos_mod
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
+                        lambda user: {"gitcode:a/r": "task_repo"})
+    monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key", lambda user: "")
+    with pytest.raises(HTTPException) as ei:
+        _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
+    detail = ei.value.detail
+    assert detail["scope_members"] == [{"repo_key": "gitcode:a/r", "source": "task_repo"}]
+    assert detail["issued_at"]
+
+
+def test_issue_body_declared_target_can_take_git_credential(monkeypatch):
+    """Issue #6853 端到端：正文声明目标仓 → 换券集合纳入 → 目标仓签发成功。"""
+    _wire(monkeypatch)
+    import src.domains.mgmt.public as mgmt_public
+    import src.domains.runtime.public as rt
+    import src.domains.runtime.engine.target_repo_dispatch as trd
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    host = "gitcode:feedback/practicehub"
+    target = "gitcode:Lingxi-HandsOn/practices-codearts-docs"
+    monkeypatch.setattr(rt, "task_issue_repo", lambda task_id: ("#5", host))
+    monkeypatch.setattr("src.api.session_store.resolve_scene_id",
+                        lambda repo_key, issue_id="": "scene-1")
+    monkeypatch.setattr(mgmt_public, "scene_linked_repos_any",
+                        lambda scene_id, repo_key: ("", "{}"))
+    monkeypatch.setattr("src.api.session_store.get_scene_advanced_options",
+                        lambda repo_key, scene_id: {})
+    monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key", lambda user: "")
+    monkeypatch.setenv("GRAPE_ISSUE_TARGET_ALLOWED_ORGS", "Lingxi-HandsOn")
+    monkeypatch.setattr(
+        trd, "fetch_issue_body",
+        lambda repo_key, issue, **kw: "## 目标\n- **目标仓库**：Lingxi-HandsOn/practices-codearts-docs\n")
+
+    tok = _repo_platform_token(
+        "Lingxi-HandsOn", "practices-codearts-docs",
+        _session(host, session_key="task-1"), "gitcode")
+    assert tok == OWNER_PAT

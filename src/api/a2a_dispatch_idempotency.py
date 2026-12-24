@@ -425,7 +425,7 @@ def record_comment_dispatch_skip(repo_key: str, issue_number, agent: str,
               f"body_sha256={body_sha256 or ''} fingerprint={fingerprint} "
               f"existing_seq={_seq} status={(info or {}).get('status', '')}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, event_type or "issue_comment",
             COMMENT_DISPATCH_DUPLICATE_REASON, detail,
@@ -520,7 +520,8 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
                                fingerprint: str, window_seconds: int | None = None,
-                               bind_event_seq: int = 0) -> tuple:
+                               bind_event_seq: int = 0,
+                               claim_timeout_seconds: int | None = None) -> tuple:
     """尝试占位 fingerprint（A13：结果单点埋点）。
 
     返回 ``("claimed", 0)`` 表示本路派发获得执行权；
@@ -531,17 +532,23 @@ def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
     首次 INSERT 直接用该 seq 落 ``event_seq``/``status=running``，窗口过期或失败
     回收的 UPDATE 也一次性绑定该 seq，避免 claim 与 bind 分属两次事务期间崩溃
     残留 ``event_seq=0`` 空占位阻塞后续合法重派（Issue #6227 复审）。
+
+    ``claim_timeout_seconds`` 非空时，未绑定事件（``event_seq=0``）的占位在超过
+    该时长后允许原子回收——覆盖「claim 后、事件落库前进程中断」留下的空占位
+    （Issue #7007 生命周期锚：TTL 是月度窗口，不能让一次崩溃阻塞整段 TTL）。
     """
     out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
                                            fingerprint, window_seconds,
-                                           bind_event_seq=bind_event_seq)
+                                           bind_event_seq=bind_event_seq,
+                                           claim_timeout_seconds=claim_timeout_seconds)
     _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
     return out
 
 
 def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                                      fingerprint: str, window_seconds: int | None = None,
-                                     bind_event_seq: int = 0) -> tuple:
+                                     bind_event_seq: int = 0,
+                                     claim_timeout_seconds: int | None = None) -> tuple:
     if not (repo_key and fingerprint):
         return "claimed", 0
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -550,6 +557,10 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
     cutoff = datetime.now(timezone.utc).replace(microsecond=0)
     from datetime import timedelta
     cutoff_s = (cutoff - timedelta(seconds=max(window, 1))).isoformat()
+    _claim_cutoff_s = ""
+    _claim_timeout = int(claim_timeout_seconds or 0)
+    if _claim_timeout > 0:
+        _claim_cutoff_s = (cutoff - timedelta(seconds=_claim_timeout)).isoformat()
     num = _issue_num(issue_number)
     _row = _row_id(repo_key, fingerprint)
     try:
@@ -579,13 +590,21 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                     db.rollback()
                 except Exception:
                     pass
-            # 2) 已有行：窗口过期则条件 UPDATE 抢占（原子，只有一路 rowcount=1）。
+            # 2) 已有行：窗口过期 / 空占位超时则条件 UPDATE 抢占（原子，只有一路
+            # rowcount=1）。空占位（event_seq=0）用 claim 超时单独判定，避免 TTL
+            # 窗口内一次「claim 后崩溃」阻塞整段窗口（Issue #7007）。
+            _reclaim_where = "first_seen_at < ?"
+            _reclaim_params = [cutoff_s]
+            if _claim_cutoff_s:
+                _reclaim_where += " OR (event_seq=0 AND first_seen_at < ?)"
+                _reclaim_params.append(_claim_cutoff_s)
             c.execute(
                 "UPDATE grape_t_a2a_dispatch_fingerprint "
                 "SET last_seen_at=?, event_seq=?, status=?, window_seconds=?, "
-                "first_seen_at=? WHERE repo_key=? AND fingerprint=? AND first_seen_at < ?",
+                "first_seen_at=? WHERE repo_key=? AND fingerprint=? AND ("
+                + _reclaim_where + ")",
                 (now, _init_event_seq, _init_status, window, now,
-                 repo_key, fingerprint, cutoff_s))
+                 repo_key, fingerprint, *_reclaim_params))
             if int(getattr(c, "rowcount", 0) or 0) > 0:
                 db.commit()
                 return "claimed", 0
@@ -677,6 +696,56 @@ def bind_dispatch_fingerprint(repo_key: str, fingerprint: str, event_seq: int,
         return False
 
 
+def upsert_dispatch_fingerprint(repo_key: str, fingerprint: str,
+                                issue_number, agent: str, event_seq: int,
+                                status: str = "running",
+                                window_seconds: int | None = None) -> bool:
+    """把台账行绑定到事件，缺失时新建（force 首派无占位行时不会命中 0 行）。
+
+    与 ``bind_dispatch_fingerprint`` 只 UPDATE 不同：force 跳过 claim 后可能既无
+    占位也无旧绑定，这里的插入保证锚始终建立；已有行则刷新 event_seq/status，
+    并把 first_seen_at 推进到本次，让 TTL 从最新交棒事件起算。
+    """
+    if not (repo_key and fingerprint and event_seq):
+        return False
+    window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
+    num = _issue_num(issue_number)
+    _ensure_table()
+    now = _now_iso()
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+
+            def _refresh_binding():
+                c.execute(
+                    "UPDATE grape_t_a2a_dispatch_fingerprint "
+                    "SET event_seq=?, status=?, last_seen_at=?, first_seen_at=?, "
+                    "window_seconds=? WHERE repo_key=? AND fingerprint=?",
+                    (int(event_seq), str(status or "running"), now, now, window,
+                     repo_key, fingerprint))
+
+            _refresh_binding()
+            if int(getattr(c, "rowcount", 0) or 0) == 0:
+                try:
+                    c.execute(
+                        "INSERT INTO grape_t_a2a_dispatch_fingerprint "
+                        "(id, repo_key, fingerprint, issue_id, agent_type, event_seq, "
+                        "status, window_seconds, first_seen_at, last_seen_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (_row_id(repo_key, fingerprint), repo_key, fingerprint,
+                         f"#{num}", str(agent or ""), int(event_seq),
+                         str(status or "running"), window, now, now))
+                except Exception:  # noqa: BLE001 - 并发插入撞唯一键 → 再 UPDATE
+                    db.rollback()
+                    _refresh_binding()
+            db.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: upsert bind failed seq={event_seq}: {exc}")
+        return False
+
+
 def release_dispatch_fingerprint(repo_key: str, fingerprint: str) -> None:
     """事件落库失败时释放占位，避免窗口内后续派发被空占位长期阻塞。"""
     if not (repo_key and fingerprint):
@@ -707,7 +776,7 @@ def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
     detail = (f"target={agent} fingerprint={fingerprint} existing_seq={_seq} "
               f"status={(info or {}).get('status', '')}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_FINGERPRINT_DUPLICATE_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -756,7 +825,7 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
               + (f" recoverable={bool(recoverable)}" if recoverable is not None else "")
               + (f" ignorable={bool(ignorable)}" if ignorable is not None else ""))
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", _code, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -779,7 +848,7 @@ def record_pending_review_fallback(repo_key: str, issue_number, agent: str,
               f"pr={pr_number or ''} repository={repository} "
               f"block_code={block_code} fallback={HANDOFF_RESULT_PENDING_REVIEW}")
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
@@ -801,6 +870,32 @@ _SOURCE_SEQ_KEYS = ("source_event_seq", "source_seq", "ref_seq")
 # a2a 业务去重键兜底字段（payload 内）；与 _VOLATILE_KEYS 中剔除的派生键不同，
 # 这些是落库时显式写入的业务幂等标识。
 _SOURCE_BIZ_KEYS = ("idempotency_key", "dispatch_fingerprint", "fingerprint")
+
+# Issue #7406：同一源事件可扇往不同目标场景/节点，目标维度和 source_seq 一起
+# 描述一次派发；缺这两维时交棒会被折叠成同源重复。
+_SOURCE_SCENE_KEYS = ("target_scene_id", "target_scene", "scene_id")
+_SOURCE_NODE_KEYS = ("target_node", "node_id", "node")
+
+
+def _source_target_scope(payload, target_scene_id: str = "",
+                         target_node: str = "") -> tuple:
+    """取源派发的目标场景/节点：payload 显式优先，入参作为缺省回落。"""
+    _p = payload if isinstance(payload, dict) else {}
+    scene = ""
+    for _key in _SOURCE_SCENE_KEYS:
+        scene = str(_p.get(_key) or "").strip()
+        if scene:
+            break
+    if not scene:
+        scene = str(target_scene_id or "").strip()
+    node = ""
+    for _key in _SOURCE_NODE_KEYS:
+        node = str(_p.get(_key) or "").strip()
+        if node:
+            break
+    if not node:
+        node = str(target_node or "").strip()
+    return scene, node
 
 
 def _source_seq_and_scope(payload) -> tuple:
@@ -824,7 +919,9 @@ def _source_seq_and_scope(payload) -> tuple:
     return 0, ""
 
 
-def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str:
+def compute_source_dispatch_key(repository, issue_number, agent, payload,
+                                target_scene_id: str = "",
+                                target_node: str = "") -> str:
     """同源派发去重键：``a2asrc:<sha256(repo|issue|agent|basis)>``。
 
     ``basis`` 取值优先级：
@@ -834,11 +931,21 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
        ``fingerprint`` 非空 → ``biz:<key>``；
     3. 两者皆无 → 返回空串（无法判定同源，不拦截；title/summary 仅佐证）。
 
+    Issue #7406：目标场景/节点（payload 显式优先，缺省用入参回落）追加到 basis，
+    使同一 source_seq 扇往不同场景的交棒各自成键；目标维度缺失时 basis 与旧格式
+    一致，缺场景的旧 payload 行为不变。
+
     命名空间 ``a2asrc:`` 与落库侧 ``a2afp:`` 指纹台账隔离，互不复用。
     """
     seq, scope = _source_seq_and_scope(payload)
+    scene, node = _source_target_scope(payload, target_scene_id, target_node)
+    dims = ""
+    if scene:
+        dims += f":scene:{scene}"
+    if node:
+        dims += f":node:{node}"
     if seq > 0:
-        basis = f"seq:{scope}:{seq}"
+        basis = f"seq:{scope}:{seq}{dims}"
     else:
         _p = payload if isinstance(payload, dict) else {}
         biz = ""
@@ -848,7 +955,7 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
                 break
         if not biz:
             return ""
-        basis = f"biz:{biz}"
+        basis = f"biz:{biz}{dims}"
     repo = str(repository or "").strip().lower()
     num = _issue_num(issue_number)
     role = str(agent or "").strip().lower()
@@ -857,7 +964,9 @@ def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str
 
 
 def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict,
-                          event_seq: int, window_seconds: int | None = None) -> tuple:
+                          event_seq: int, window_seconds: int | None = None,
+                          target_scene_id: str = "",
+                          target_node: str = "") -> tuple:
     """原子抢占「同源派发权」；返回 ``(kind, info)``。
 
     - ``("claimed", 0)``：本事件获得派发权（已绑定事件 seq）；
@@ -867,7 +976,9 @@ def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict
 
     同源判据只取派发入口已携带的 ``payload``（``evt`` 的 payload/payload_raw），
     不再回读 ``events``：evt 未带同源键即视为无法判定同源（no_key 放行），避免
-    多余的事件直读。同源键复用 ``claim_dispatch_fingerprint`` 的
+    多余的事件直读。Issue #7406：``target_scene_id`` / ``target_node`` 作为
+    payload 缺场景时的回落值参与同源键，调用方通常传解析后的目标场景。
+    同源键复用 ``claim_dispatch_fingerprint`` 的
     ``UNIQUE(repo_key, fingerprint)`` 跨进程原子占位，并以 ``bind_event_seq`` 把
     「校验 + 置 running」合并进同一台账事务，杜绝 claim→bind 分属两事务期间崩溃
     残留 ``event_seq=0`` 空占位阻塞合法重派。同一事件 seq 再次到达时台账指向
@@ -879,7 +990,9 @@ def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict
         _seq = 0
     if _seq <= 0:
         return "no_key", 0
-    key = compute_source_dispatch_key(repo_key, issue_number, agent, payload)
+    key = compute_source_dispatch_key(
+        repo_key, issue_number, agent, payload,
+        target_scene_id=target_scene_id, target_node=target_node)
     if not key:
         return "no_key", 0
     kind, info = claim_dispatch_fingerprint(
@@ -902,7 +1015,8 @@ def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
         _seq = 0
     detail = (f"target={agent} existing_seq={_seq} "
               f"status={(info or {}).get('status', '')} "
-              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'}")
+              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'} "
+              f"dedup_of_seq={_seq}")
     _t = str(title or "").strip()
     _s = str(summary or "").strip()
     if _t:
@@ -910,7 +1024,7 @@ def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
     if _s:
         detail += f" summary={_s[:80]!r}"
     try:
-        from src.api.event_store import append_skipped_event
+        from src.domains.runtime.event_store import append_skipped_event
         append_skipped_event(
             repo_key, "a2a_event", A2A_SOURCE_DUPLICATE_REASON, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")

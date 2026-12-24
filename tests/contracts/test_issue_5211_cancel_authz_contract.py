@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from src.api.jwt_utils import create_access_token  # noqa: E402
+from src.kernel.auth_sdk.jwt_utils import create_access_token  # noqa: E402
 from src.api.main import app  # noqa: E402
 from src.domains.mgmt.auth import grape_account_db  # noqa: E402
 

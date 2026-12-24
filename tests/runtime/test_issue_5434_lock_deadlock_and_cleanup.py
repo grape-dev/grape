@@ -14,7 +14,7 @@ import time
 import pytest
 
 import src.api.pipeline_executor as px
-import src.api.a2a_dispatch as a2a
+import src.domains.runtime.a2a_dispatch as a2a
 from src.domains.runtime.engine import table_maintenance as tm
 
 
@@ -81,7 +81,7 @@ def test_run_a2a_dispatch_propagates_timeout_not_fallback(monkeypatch):
 def test_requeue_queued_event_rolls_running_back_to_queued():
     import json
 
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import _requeue_queued_event
     from src.kernel.session_manager import db, db_lock
 
@@ -219,7 +219,7 @@ def test_claim_respects_not_before_backoff_then_dispatches(monkeypatch):
     """带 blocking_seqs 的普通排队事件也必须等 `_not_before` 到期才可 claim。"""
     from datetime import datetime, timedelta, timezone
 
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
 
     repo = "gitcode:owner/backoff-5434"
@@ -241,7 +241,7 @@ def test_claim_respects_not_before_backoff_then_dispatches(monkeypatch):
         seen.append(seq)
         return {"status": "ok", "seq": seq, "agent": agent}
 
-    monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+    monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
 
     assert drain_queued_a2a(prior) == [], "未到期的 _not_before 不得被 drain 派发"
     assert seen == []
@@ -257,7 +257,7 @@ def test_claim_respects_not_before_backoff_then_dispatches(monkeypatch):
 
 def test_requeue_skips_when_dispatch_already_materialized():
     """超时只取消 wait_for；agent_tasks 已存在 = 派发已开始，不得回滚二次派发。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import _requeue_queued_event
 
     repo = "gitcode:owner/materialized-5434"
@@ -275,7 +275,7 @@ def test_requeue_skips_when_dispatch_already_materialized():
 
 def test_deferred_handoff_failure_requeues_running_event():
     """deferred handoff 投递失败必须回滚 queued，不能留 running 空洞。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     repo = "gitcode:owner/deferred-5434"
     _clean_repo(repo)
@@ -353,7 +353,7 @@ def test_lock_aware_dispatch_stress_no_acquire_timeout(monkeypatch):
 
 def test_drain_clears_queue_and_keeps_handoff_count(monkeypatch):
     """验收 5：drain 后排队清零、交棒次数等于入队条数（不降不重）。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
 
     repo = "gitcode:owner/drainclear-5434"
@@ -374,11 +374,11 @@ def test_drain_clears_queue_and_keeps_handoff_count(monkeypatch):
     def _fake_dispatch(repo_key, seq, agent, evt, **kw):
         seen.append(seq)
         # 模拟 listener 收敛该事件，释放 stage guard 供同批下一条 claim。
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq, "completed", result="ok")
         return {"status": "ok", "seq": seq, "agent": agent}
 
-    monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+    monkeypatch.setattr("src.domains.runtime.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
 
     dispatched = drain_queued_a2a(prior)
     assert sorted(dispatched) == sorted(qseqs), "drain 应派发全部到期排队事件"

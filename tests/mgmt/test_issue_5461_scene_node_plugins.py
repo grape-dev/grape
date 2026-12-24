@@ -115,7 +115,7 @@ def test_candidates_endpoint_returns_triple_and_installed(monkeypatch):
 def test_patch_node_plugins_writes_back_and_audits(monkeypatch):
     from src.domains.mgmt.routes import scenes
     import src.api.deps as deps
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
     import src.domains.mgmt.auth.audit as audit
 
     nodes = [{"id": "coding", "tag": "coding", "plugins": [],
@@ -159,7 +159,7 @@ def test_patch_node_plugins_drops_stale_pending_on_rebind(monkeypatch):
     """QA 复审：单点改绑替换 plugins 后，被移出新清单的旧 plugin_pending 必须清除。"""
     from src.domains.mgmt.routes import scenes
     import src.api.deps as deps
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
 
     nodes = [{"id": "coding", "tag": "coding",
               "plugins": ["p5461-stale-missing"],
@@ -201,7 +201,7 @@ def test_patch_node_plugins_blocks_user_scope(monkeypatch):
     from fastapi import HTTPException
     from src.domains.mgmt.routes import scenes
     import src.api.deps as deps
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
 
     nodes = [{"id": "coding", "tag": "coding", "plugins": []}]
     monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
@@ -271,7 +271,7 @@ def test_create_scene_over_http_persists_plugin_confirmation(monkeypatch):
 
 def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
     """PUT 保存同样不得丢弃个人档确认标记（SceneNodeInput.model_dump 边界）。"""
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
     import uuid
 
     scene_id = "i5461-http-update-" + uuid.uuid4().hex[:8]
@@ -318,7 +318,7 @@ def test_strip_personal_plugins_merges_existing_pending():
 def test_market_apply_returns_cleared_plugins_and_pending(monkeypatch):
     """Spec 中 3：市场应用回执含 cleared_plugins，未安装插件落 plugin_pending。"""
     import json
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
     import src.domains.mgmt.user.db as user_db
     from src.domains.mgmt.routes import scenes
 
