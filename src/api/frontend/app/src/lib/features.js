@@ -14,3 +14,25 @@ export function isFeatureEnabled(name, fallback = true) {
 export function pluginsEnabled() {
   return isFeatureEnabled('plugins', true)
 }
+
+function boundedInt(value, fallback, low, high) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(low, Math.min(high, Math.round(n)))
+}
+
+export function uiConfig() {
+  const raw = featureFlags().ui
+  const ui = raw && typeof raw === 'object' ? raw : {}
+  const pageSizeDefault = boundedInt(ui.page_size_default, 12, 1, 200)
+  const sizes = Array.isArray(ui.page_sizes)
+    ? ui.page_sizes.map(n => boundedInt(n, NaN, 1, 200)).filter(n => Number.isFinite(n))
+    : []
+  if (!sizes.length) sizes.push(pageSizeDefault)
+  return {
+    hoverCloseDelayMs: boundedInt(ui.hover_close_delay_ms, 200, 0, 5000),
+    dragThresholdPx: boundedInt(ui.drag_threshold_px, 4, 0, 100),
+    pageSizeDefault: sizes.includes(pageSizeDefault) ? pageSizeDefault : sizes[0],
+    pageSizes: sizes,
+  }
+}

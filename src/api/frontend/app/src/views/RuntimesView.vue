@@ -1833,7 +1833,7 @@ import {
   mergeInstalledRows as mergeRtPluginRows,
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
+import { pluginsEnabled, isFeatureEnabled, uiConfig } from '@/lib/features'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -1916,9 +1916,11 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
-// 来源：c) 复用 LOOP 既有同口径常量（DashboardView.vue PAGE_SIZES）；rationale 与测量方法见
-// docs/issue-7754/pending-values.md「PAGE_SIZE_DEFAULT」<undecided: 需列表页性能与可用性测试/明确产品要求>。
-const PAGE_SIZE_OPTIONS = [12, 24, 48]
+// B2 待定数值：分页档位来自服务端下发 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// env GRAPE_FE_PAGE_SIZES / GRAPE_FE_PAGE_SIZE_DEFAULT 覆盖；默认值
+// <undecided: 需列表页性能与可用性测试/明确产品要求>，登记见 docs/10-design/grape-context/pending-values.md。
+const _UI = uiConfig()
+const PAGE_SIZE_OPTIONS = _UI.pageSizes
 
 // ═══ 状态 ═══
 const tab = ref('engines')
@@ -1936,8 +1938,8 @@ const rtFacets = ref(null)
 const devFacets = ref(null)
 const page = ref(1)
 const devPage = ref(1)
-const enginePageSize = ref(PAGE_SIZE_OPTIONS[0])
-const devPageSize = ref(PAGE_SIZE_OPTIONS[0])
+const enginePageSize = ref(_UI.pageSizeDefault)
+const devPageSize = ref(_UI.pageSizeDefault)
 const search = ref('')
 const searchDraft = ref('')
 const filterType = ref('')
@@ -2500,14 +2502,14 @@ const workerPageButtons = computed(function () {
   return pagerButtons('workers')
 })
 function setEnginePageSize(v) {
-  const n = parseInt(v, 10) || PAGE_SIZE_OPTIONS[0]
+  const n = parseInt(v, 10) || _UI.pageSizeDefault
   if (n === enginePageSize.value) return
   enginePageSize.value = n
   page.value = 1
   loadRuntimesData()
 }
 function setWorkerPageSize(v) {
-  const n = parseInt(v, 10) || PAGE_SIZE_OPTIONS[0]
+  const n = parseInt(v, 10) || _UI.pageSizeDefault
   if (n === devPageSize.value) return
   devPageSize.value = n
   devPage.value = 1

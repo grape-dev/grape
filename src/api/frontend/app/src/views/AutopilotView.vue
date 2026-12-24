@@ -1162,6 +1162,7 @@
 
 <script setup>
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
+import { uiConfig } from '../lib/features.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
@@ -1477,9 +1478,11 @@ const filtered = computed(() => {
   return list
 })
 // ═══ 分页（卡片 / 表格共用，客户端切片；每页条数与页码挂 window 与 LOOP 同口径） ═══
-// 来源：c) 复用 LOOP 既有同口径常量（DashboardView.vue PAGE_SIZES）；rationale 与测量方法见
-// docs/issue-7754/pending-values.md「PAGE_SIZE_DEFAULT」<undecided: 需列表页性能与可用性测试/明确产品要求>。
-const PAGE_SIZES = [12, 24, 48]
+// B2 待定数值：分页档位来自服务端下发 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// env GRAPE_FE_PAGE_SIZES / GRAPE_FE_PAGE_SIZE_DEFAULT 覆盖；默认值
+// <undecided: 需列表页性能与可用性测试/明确产品要求>，登记见 docs/10-design/grape-context/pending-values.md。
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1501,7 +1504,7 @@ function pt(key, params) {
   })
 }
 const initialApPageSize = Number(G.window._autopilotPageSize)
-const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : PAGE_SIZES[0])
+const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : _UI.pageSizeDefault)
 const initialApPage = Math.floor(Number(G.window._autopilotPage))
 const apPage = ref(initialApPage > 0 ? initialApPage : 1)
 const apGotoDraft = ref(String(apPage.value))

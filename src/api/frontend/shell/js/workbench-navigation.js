@@ -12,9 +12,14 @@
   const defaults = [primary, discovery].map(group => Array.from(group.children, link => link.id));
   const links = new Map(defaults.flat().map(id => [id, document.getElementById(id)]));
   const storageKey = 'grape.workbench.menu.v1';
-  // 来源：e) 四源未命中 → 待定（rationale 与测量方法见 docs/issue-7754/pending-values.md
-  // 「UI_HOVER_CLOSE_DELAY_MS」<undecided: 需交互可用性测试/明确产品要求>）。
-  const UI_HOVER_CLOSE_DELAY_MS = 200;
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+  // env GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS 覆盖；默认值 <undecided: 需交互可用性测试/明确产品要求>，
+  // rationale 与测量方法登记见 docs/10-design/grape-context/pending-values.md。
+  const UI_HOVER_CLOSE_DELAY_MS = (function () {
+    const ui = window.__FEATURES__ && window.__FEATURES__.ui;
+    const n = ui ? Number(ui.hover_close_delay_ms) : NaN;
+    return isFinite(n) ? n : 0;
+  })();
   let dialog;
   let menuOverlay;
   let discoveryPinned = false;

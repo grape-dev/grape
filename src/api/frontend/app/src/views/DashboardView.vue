@@ -1826,7 +1826,7 @@ import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
-import { pluginsEnabled } from '../lib/features.js'
+import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
@@ -1936,7 +1936,8 @@ watch(sceneView, function (v) {
 const sceneMineTotal = ref(null)
 const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
-const PAGE_SIZES = [12, 24, 48]
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1958,7 +1959,7 @@ function pt(key, params) {
   })
 }
 const initialScenePageSize = Number(G.window._sceneListPageSize)
-const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : 12)
+const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : _UI.pageSizeDefault)
 const sceneGotoDraft = ref(String(scenePage.value))
 const scenePagerTotal = computed(() =>
   Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length

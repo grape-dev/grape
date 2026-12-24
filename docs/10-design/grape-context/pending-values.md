@@ -32,3 +32,9 @@ The configuration defaults in `src/domains/grape_context/adapters/config_clock.p
 | `GRAPE_CONTEXT_RELEVANCE_CACHE_SECONDS` | 5 s | environment | Event-process cache for configured target-bindings check; collapses burst webhooks to one management query per window | Target-config propagation delay requirement versus webhook query load |
 | `_CONFIRM_ATTEMPTS` / `_CONFIRM_INTERVAL_SECONDS` | 5 / 1 s | code constant | Bounded read-after-merge confirmation | VCS default-branch visibility lag after merge |
 | Linked PR pagination (`max_pages=2`) | 2 pages | code constant | Bound on upstream reads | Linked PR page distribution per issue |
+| `GITHUB_GET_ATTEMPTS` | 3 | `GITHUB_GET_ATTEMPTS` | Provisional retry attempt cap; `<undecided: 需要上游 GitHub 错误率/限流配额与重试收益测量>` | Sustained upstream GitHub error rate, rate-limit quota, and retry gain measurement |
+| `GITHUB_RETRY_BACKOFF_BASE_SECONDS` | 0.4 s | `GITHUB_RETRY_BACKOFF_BASE_SECONDS` | Provisional linear backoff base; `<undecided: 需要上游错误恢复时延测量>` | Upstream GitHub error recovery-time distribution |
+| `UI_HOVER_CLOSE_DELAY_MS` | 200 ms | `GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS` | Provisional hover-close delay for discovery menu; `<undecided: 需要交互可用性测试/明确产品要求>` | Interaction usability test and explicit product requirement |
+| `UI_DRAG_THRESHOLD_PX` | 4 px | `GRAPE_FE_UI_DRAG_THRESHOLD_PX` | Provisional drag-vs-click threshold; `<undecided: 需要交互可用性测试/明确产品要求>` | Interaction usability test and explicit product requirement |
+| `PAGE_SIZE_DEFAULT` | 12 | `GRAPE_FE_PAGE_SIZE_DEFAULT` | Provisional default page size; `<undecided: 需要列表页性能与可用性测试/明确产品要求>` | List-page performance and usability test, or explicit product requirement |
+| `PAGE_SIZES` / `PAGE_SIZE_OPTIONS` | 12, 24, 48 | `GRAPE_FE_PAGE_SIZES` | Provisional page-size options; `<undecided: 需要列表页性能与可用性测试/明确产品要求>` | List-page performance and usability test, or explicit product requirement |

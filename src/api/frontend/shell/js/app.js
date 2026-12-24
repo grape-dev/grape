@@ -187,12 +187,17 @@ const app = (() => {
   // Issue #3395：插件市场前端入口开关——唯一数据源 = 服务端 shell 注入的
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
-  // 来源：e) 四源未命中 → 待定（rationale 与测量方法见 docs/issue-7754/pending-values.md
-  // 「UI_DRAG_THRESHOLD_PX」<undecided: 需交互可用性测试/明确产品要求>）。
-  const UI_DRAG_THRESHOLD_PX = 4;
-  // 来源：e) 四源未命中 → 待定（rationale：沿用 LOOP 分页首档；测量方法见 docs/issue-7754/pending-values.md
-  // 「PAGE_SIZE_DEFAULT」<undecided: 需列表页性能与可用性测试/明确产品要求>）。
-  const PAGE_SIZE_DEFAULT = 12;
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+  // env GRAPE_FE_UI_DRAG_THRESHOLD_PX / GRAPE_FE_PAGE_SIZE_DEFAULT 覆盖；默认值
+  // <undecided: 需交互可用性测试/明确产品要求> / <undecided: 需列表页性能与可用性测试/明确产品要求>，
+  // rationale 与测量方法登记见 docs/10-design/grape-context/pending-values.md。
+  const _UI_CFG = (window.__FEATURES__ && window.__FEATURES__.ui) || {};
+  function _uiNum(v) {
+    var n = Number(v);
+    return isFinite(n) ? n : 0;
+  }
+  const UI_DRAG_THRESHOLD_PX = _uiNum(_UI_CFG.drag_threshold_px);
+  const PAGE_SIZE_DEFAULT = _uiNum(_UI_CFG.page_size_default) || 1;
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
   const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;

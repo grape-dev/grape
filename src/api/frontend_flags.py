@@ -10,6 +10,9 @@ env：
 - ``GRAPE_FEATURE_PLUGINS``：默认 ``1``（开启）。仅 ``0/false/no/off`` 视为关闭。
 - ``GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS`` / ``_INTERVAL_MS`` / ``_MAX_TRIES``：
   侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
+- ``GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS`` / ``GRAPE_FE_UI_DRAG_THRESHOLD_PX`` /
+  ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
+  前端交互阈值与分页档位（B2 待定数值），默认 200 / 4 / 12 / 12,24,48。
 """
 from __future__ import annotations
 
@@ -34,7 +37,8 @@ def plugins_enabled() -> bool:
 
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
-    flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
+    flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
+             "ui": ui_config()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
@@ -61,16 +65,69 @@ _SIDEBAR_FILL_ENV = (
 )
 
 
+def _bounded_env_int(env_name: str, default: int, low: int, high: int) -> int:
+    raw = str(os.environ.get(env_name, "")).strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
 def sidebar_fill_config() -> dict:
     """侧边栏兜底填充节奏（env 覆盖 + 区间钳制；非法值回落默认）。"""
     out: dict = {}
     for key, env_name, default, low, high in _SIDEBAR_FILL_ENV:
-        raw = str(os.environ.get(env_name, "")).strip()
+        out[key] = _bounded_env_int(env_name, default, low, high)
+    return out
+
+
+# ---- B2 待定数值：前端交互阈值与分页档位 ----
+# 架构守护 B2（魔鬼数字）：这些值原先散落在 shell JS / Vue 视图里，来源均未命中。
+# 现在改为**配置项**——服务端在这里下发（window.__FEATURES__.ui），部署侧可用 env 覆盖，
+# 不用重打前端产物：GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS / GRAPE_FE_UI_DRAG_THRESHOLD_PX /
+# GRAPE_FE_PAGE_SIZE_DEFAULT / GRAPE_FE_PAGE_SIZES（逗号分隔）。
+# 默认值只是临时工作值，不是已定论：<undecided: 需交互可用性测试/明确产品要求>、
+# <undecided: 需列表页性能与可用性测试/明确产品要求>；rationale 与测量方法登记见
+# docs/10-design/grape-context/pending-values.md。
+_UI_ENV = (
+    ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", 200, 0, 5000),
+    ("drag_threshold_px", "GRAPE_FE_UI_DRAG_THRESHOLD_PX", 4, 0, 100),
+    ("page_size_default", "GRAPE_FE_PAGE_SIZE_DEFAULT", 12, 1, 200),
+)
+_PAGE_SIZES_ENV = "GRAPE_FE_PAGE_SIZES"
+_PAGE_SIZE_MIN = 1
+_PAGE_SIZE_MAX = 200
+# 临时默认档位，登记见 docs/10-design/grape-context/pending-values.md「PAGE_SIZES」。
+_PAGE_SIZES_DEFAULT = (12, 24, 48)
+
+
+def page_sizes_config() -> list[int]:
+    """分页档位（env 逗号分隔覆盖；非法/空回落默认；单项区间钳制、去重保序）。"""
+    raw = str(os.environ.get(_PAGE_SIZES_ENV, "")).strip()
+    out: list[int] = []
+    if raw:
         try:
-            value = int(raw) if raw else default
+            for part in raw.split(","):
+                value = max(_PAGE_SIZE_MIN, min(_PAGE_SIZE_MAX, int(part.strip())))
+                if value not in out:
+                    out.append(value)
         except ValueError:
-            value = default
-        out[key] = max(low, min(high, value))
+            out = []
+    if not out:
+        out = list(_PAGE_SIZES_DEFAULT)
+    return out
+
+
+def ui_config() -> dict:
+    """前端交互阈值与分页档位（env 覆盖 + 区间钳制；非法值回落临时默认）。"""
+    out: dict = {}
+    for key, env_name, default, low, high in _UI_ENV:
+        out[key] = _bounded_env_int(env_name, default, low, high)
+    out["page_sizes"] = page_sizes_config()
+    if out["page_size_default"] not in out["page_sizes"]:
+        out["page_size_default"] = min(
+            out["page_sizes"], key=lambda n: (abs(n - out["page_size_default"]), n))
     return out
 
 

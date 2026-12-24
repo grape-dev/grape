@@ -2550,12 +2550,16 @@ def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
     return "；".join(parts)
 
 
-# 值 = 3；来源：e) 四源未命中 → 待定；rationale 与测量方法见 docs/issue-7754/pending-values.md
-# 「GITHUB_GET_ATTEMPTS」<undecided: 需上游 GitHub 错误率/限流配额与重试收益测量>；env GITHUB_GET_ATTEMPTS：空白/非法回落 3，<1 夹紧。
-_GITHUB_GET_ATTEMPTS = 3
-# 值 = 0.4s；来源：e) 四源未命中 → 待定；rationale 与测量方法见 docs/issue-7754/pending-values.md
-# 「GITHUB_RETRY_BACKOFF_BASE_SECONDS」<undecided: 需上游错误恢复时延测量>；env GITHUB_RETRY_BACKOFF_BASE_SECONDS：空白/非法/非有限回落 0.4，<0 夹紧到 0。
-_GITHUB_RETRY_BACKOFF_BASE_SECONDS = 0.4
+# 配置项：env GITHUB_GET_ATTEMPTS / GITHUB_RETRY_BACKOFF_BASE_SECONDS 覆盖；下面只是临时工作默认值
+# <undecided: 需上游 GitHub 错误率/限流配额与重试收益测量>、<undecided: 需上游错误恢复时延测量>，
+# rationale 与测量方法登记见 docs/10-design/grape-context/pending-values.md。
+# env 空白/非法回落默认，attempts <1 夹紧、backoff <0 夹紧到 0。
+_GITHUB_RETRY_DEFAULTS = {
+    "get_attempts": 3,
+    "retry_backoff_base_seconds": 0.4,
+}
+_GITHUB_GET_ATTEMPTS = _GITHUB_RETRY_DEFAULTS["get_attempts"]
+_GITHUB_RETRY_BACKOFF_BASE_SECONDS = _GITHUB_RETRY_DEFAULTS["retry_backoff_base_seconds"]
 
 
 def _github_get_attempts() -> int:
