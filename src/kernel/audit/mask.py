@@ -1,10 +1,10 @@
-"""写入前脱敏（fail-closed）：凭据永不落、正文不落、邮箱/手机掩码、IP/identifier 加密。
+"""写入前脱敏（fail-closed）：凭据永不落、正文不落、邮箱/手机/PII 掩码或摘要。
 
 键名先做分词（camelCase / 下划线 / 连字符），再按 token 归类：
 - sensitive → [REDACTED]（并记录 redacted_keys，保留"该字段存在"的取证信息）
 - content   → 丢弃，只留 len + sha256[:12]
 值层面的 PII（邮箱/手机/IP）按字段语义处理：
-- email/phone 默认掩码；IP/identifier 走 AES-256-GCM 确定性加密（缺密钥置空）；
+- email/phone 默认掩码；IP 做网段掩码；identifier 做掩码；
   subject_ref 用 PBKDF2 便于跨事件聚类
 """
 from __future__ import annotations

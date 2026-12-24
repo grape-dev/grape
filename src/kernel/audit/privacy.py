@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import functools
 import hashlib
-import hmac
 import ipaddress
+import logging
 import os
 from typing import Any
+
+from .config import IP_HASH_BYTES, IP_HASH_ITERATIONS
+
+log = logging.getLogger("devops-bot")
+_KEY_WARNED = False
 
 
 def _hash_key() -> bytes | None:
@@ -14,7 +20,11 @@ def _hash_key() -> bytes | None:
     try:
         from src.kernel import crypto
         return crypto._get_key()
-    except Exception:
+    except Exception as exc:
+        global _KEY_WARNED
+        if not _KEY_WARNED:
+            log.warning(f"audit privacy: ip hash key unavailable: {exc}")
+            _KEY_WARNED = True
         return None
 
 
@@ -37,6 +47,17 @@ def mask_ip(value: Any) -> str:
     return ":".join(address.exploded.split(":")[:3]) + "::/48"
 
 
+@functools.lru_cache(maxsize=2048)
+def _ip_digest(text: str, key: bytes) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        text.encode("utf-8"),
+        b"grape-audit:ip:v1:" + key,
+        IP_HASH_ITERATIONS,
+        dklen=IP_HASH_BYTES,
+    ).hex()
+
+
 def ip_ref(value: Any) -> str:
     text = str(value or "").strip()
     if not text or text.startswith("enc:v2:"):
@@ -44,12 +65,7 @@ def ip_ref(value: Any) -> str:
     key = _hash_key()
     if not key:
         return ""
-    digest = hmac.new(
-        key,
-        b"grape-audit:ip:v1:" + text.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return digest[:32]
+    return _ip_digest(text, key)
 
 
 def protect_row(row: dict[str, Any]) -> dict[str, Any]:

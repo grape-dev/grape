@@ -38,7 +38,7 @@ def _db():
     return conn
 
 
-def test_admin_audit_query_filters_and_decrypts():
+def test_admin_audit_query_filters_and_masks():
     conn = _db()
     page = query(conn, page=0, size=10, actor="alice", actor_scope="user")
     assert page["total"] == 1
