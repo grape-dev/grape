@@ -958,7 +958,7 @@ def _api_key_must_own_repo(user: dict, repo_key: str) -> None:
     raise _api_key_repo_denied()
 
 
-def check_repo_access(user: dict, repo_key: str) -> None:
+def check_repo_access(user: dict, repo_key: str) -> dict | None:
     """校验当前用户是否有权**读**指定仓库。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
@@ -1023,10 +1023,10 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     repos = user_db.get_managed_repos(uid)
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
-            return  # 用户有权访问
+            return r
     # Issue #6981：组织成员读本组织托管仓（不看 user_repos），与上一步同一候选集口径。
     if _mgmt_pub.repo_readable_by_membership(uid, rk):
-        return
+        return None
     # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
     # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted

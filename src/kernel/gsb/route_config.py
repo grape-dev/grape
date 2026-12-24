@@ -296,7 +296,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "repo_credential_target_any", "repo_requires_workflow_write", "resolve_actor_user_id", "sandbox_provider_uid",
         "scene_created_by_any", "scene_owner_uid_any", "sender_identities_by_installation", "session_token_set_expiry_by_prefix",
         "set_autopilot_dispatch_state_any", "set_credential_health_any", "upsert_host_failure", "user_can_access_repo",
-        "user_can_manage_repo", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
+        "user_can_manage_repo", "dashboard_host_health_any", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
         "workflows_capability_for_credential",
         # Issue #4087/#7136 守卫族：runtime 路由与 api 层经公共门面调用，静态镜像补齐
         # （消除 test_public_primitives_registry_sync 的存量漂移；无新增导出）
@@ -424,7 +424,9 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "module_for", "native_issue_number", "new_out_track_id", "node_agent_role",
         "node_matches_agent_role", "norm_repo", "normalize_dedup_level",
         "notify_stats", "now_iso", "obs_overview_credential_status_rows_any",
-        "obs_overview_task_rows_any", "online_credential_count_any", "outbox_counts",
+        "obs_overview_task_rows_any",
+        "dashboard_recent_events_any", "query_engines_batch",
+        "online_credential_count_any", "outbox_counts",
         "outbox_get_row", "outbox_list_rows", "outbox_recent_undelivered",
         "outbox_requeue_for_retry", "parse_card_action", "parse_dt",
         "patrol_dispatch_stall_threshold_seconds", "pr_web_path",

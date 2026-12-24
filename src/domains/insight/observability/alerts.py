@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import os
 import time
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.kernel.config import log
 
@@ -31,6 +32,40 @@ from src.domains.insight.observability import alert_policy as _policy
 # 超时失败签名走 owner 域 public（原 import runtime.engine.task_timeout 内部模块）
 from src.domains.runtime import public as _rt_timeout
 _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
+
+_SHORT_CACHE_LOCK = threading.RLock()
+_SHORT_CACHE_TTL = 10.0
+_SHORT_CACHE_MAX = 512
+_SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
+
+
+def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
+    with _SHORT_CACHE_LOCK:
+        hit = _SHORT_CACHE[bucket].get(key)
+        if hit is None:
+            return None, False
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
+            _SHORT_CACHE[bucket].pop(key, None)
+            return None, False
+        return hit[1], True
+
+
+def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    now = time.monotonic()
+    with _SHORT_CACHE_LOCK:
+        table = _SHORT_CACHE[bucket]
+        table[key] = (now, val)
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
+    return val
+
+
+def _short_cache_clear(bucket: str) -> None:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket].clear()
 
 # ===== 种子规则 =====
 # 与 deploy/alerts.yml 一一对应（seed_source 记原名）。Issue #3847 把原单条 10% 的
@@ -522,6 +557,9 @@ def seed_rules() -> int:
 
 def list_rules(level: str = "") -> List[Dict[str, Any]]:
     """规则列表。level='user' 过滤用户面可见规则；空=全部（平台面用）。"""
+    cached, hit = _short_cache_get("rules", level)
+    if hit:
+        return [dict(r) for r in cached]
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: List[Dict[str, Any]] = []
@@ -542,7 +580,9 @@ def list_rules(level: str = "") -> List[Dict[str, Any]]:
             out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_rules failed: {e}")
-    return out
+        return out
+    _short_cache_put("rules", level, out)
+    return [dict(r) for r in out]
 
 
 def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
@@ -554,6 +594,7 @@ def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
             c.execute("UPDATE obs_alert_rules SET enabled=?, updated_at=? WHERE id=?",
                       (1 if enabled else 0, _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_enabled failed: {e}")
@@ -569,6 +610,7 @@ def set_rule_threshold(rule_id: int, threshold: float) -> bool:
             c.execute("UPDATE obs_alert_rules SET threshold=?, updated_at=? WHERE id=?",
                       (float(threshold), _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_threshold failed: {e}")
@@ -584,6 +626,7 @@ def set_rule_notify(rule_id: int, channels: str) -> bool:
             c.execute("UPDATE obs_alert_rules SET notify_channels=?, updated_at=? WHERE id=?",
                       (channels or "", _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_notify failed: {e}")
@@ -623,6 +666,7 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             c.execute(f"UPDATE obs_alert_rules SET {sets}, updated_at=? WHERE id=?",
                       tuple(clean.values()) + (_iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         log.info(f"obs alert policy updated: rule={rule_id} {clean}")
         return {"ok": True, "errors": [], "applied": clean}
     except Exception as e:
@@ -2176,57 +2220,119 @@ def _notify_webhook(rule: Dict[str, Any], event: Dict[str, Any], text: str = "")
 
 # ---------------------------------------------------------------- 用户面查询
 
-def firing_summary(user: Dict[str, Any], repo: str = "") -> Dict[str, Any]:
+class AlertScope(NamedTuple):
+    branches: List[Tuple[str, List[Any]]]
+    empty: bool
+
+
+def _scope_branches(user: Dict[str, Any], repo: str = "") -> AlertScope:
+    """把可见范围拆成 repo 维与设备维两段可走索引的独立谓词（`level='user'` 已含在每段）。
+    越权仓库抛 RepoNotVisible（404），不静默返回空。返回 `(branches, empty)`；
+    `empty=True` 表示调用者一个可见范围都没有。
+    """
+    from src.domains.insight.observability.overview import RepoNotVisible, visible_repo_keys
+    visible = set(visible_repo_keys(user))
+    if repo:
+        from src.kernel.repo_key import to_repo_key
+        want = {to_repo_key(repo), to_repo_key(repo, "github")}
+        hit = sorted(want & visible)
+        if not hit:
+            raise RepoNotVisible(repo)
+        visible = set(hit)
+    if not visible:
+        return AlertScope([], True)
+    dim_keys = visible_runtime_dim_keys(user, sorted(visible))
+    ph = ",".join("?" * len(visible))
+    branches: List[Tuple[str, List[Any]]] = []
+    if dim_keys:
+        dph = ",".join("?" * len(dim_keys))
+        branches.append((
+            "level='user' AND dim_key IN (" + dph + ") AND substr(dim_key, 1, 8) = 'runtime:'"
+            f" AND COALESCE(repo_key,'') NOT IN ({ph})",
+            list(dim_keys) + list(sorted(visible)),
+        ))
+    branches.append((f"level='user' AND repo_key IN ({ph})", list(sorted(visible))))
+    return AlertScope(branches, False)
+
+
+def alert_scope(user: Dict[str, Any], repo: str = "") -> AlertScope:
+    return _scope_branches(user, repo)
+
+
+def _clone_firing_summary(res: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if res is None:
+        return None
+    out = dict(res)
+    out["by_severity"] = dict(res.get("by_severity") or {})
+    if res.get("latest") is not None:
+        out["latest"] = dict(res["latest"])
+    return out
+
+
+def firing_summary(user: Dict[str, Any], repo: str = "",
+                   scope: Optional[AlertScope] = None) -> Dict[str, Any]:
     """横幅用：可见范围内 `status='firing'` 的**独立计数**（不受请求的 `status`/`limit` 影响）。
 
-    与 `list_events` 共用 `_event_scope` 的可见范围，但口径固定为 firing + 聚合计数：
-    面板分页（`limit`）或 `?status=resolved` 都不该改变"当前有几条在触发"。
-    `by_severity` 保持 5 档全量（缺失档补 0，经 `normalize_severity`），别退化成"只报出现过的原始串"。
+    与 `list_events` 共用同一份可见范围分支（可由路由传入复用，单请求只解析一次）；
+    口径固定为 firing + 聚合计数：面板分页（`limit`）或 `?status=resolved` 都不该改变
+    "当前有几条在触发"。`by_severity` 保持 5 档全量（缺失档补 0，经 `normalize_severity`）。
     """
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     empty_summary = {"firing": 0, "critical": 0, "latest": None, "escalated": 0,
                      "deferred": 0, "by_severity": {s: 0 for s in _policy.SEVERITIES}}
-    where, params, empty = _event_scope(user, repo)
+    branches, empty = scope if scope is not None else _scope_branches(user, repo)
     if empty:
         return empty_summary
+    cache_key = tuple((clause, tuple(params)) for clause, params in branches)
+    cached, cache_hit = _short_cache_get("firing", cache_key)
+    if cache_hit:
+        return _clone_firing_summary(cached) or empty_summary
     by_sev = {s: 0 for s in _policy.SEVERITIES}
     total = critical = esc = deferred = 0
     latest = None
     try:
-        # 锁内只 execute、锁外 fetch（A7 门禁：不在 db_lock 里做 bulk scan）
-        c = db.cursor()
-        with db_lock:
-            c.execute("SELECT severity, COUNT(*),"
-                      " SUM(CASE WHEN COALESCE(escalated_at,'') <> '' THEN 1 ELSE 0 END),"
-                      " SUM(CASE WHEN COALESCE(notify_deferred,0) = 1 THEN 1 ELSE 0 END)"
-                      f" FROM obs_alert_events WHERE {where} AND status='firing'"
-                      " GROUP BY severity", tuple(params))
-        for _sev, _n, _esc, _dfr in c.fetchall():
-            _n = int(_n or 0)
-            total += _n
-            esc += int(_esc or 0)
-            deferred += int(_dfr or 0)
-            by_sev[_policy.normalize_severity(_sev)] += _n
-            if _policy.severity_rank(_sev) <= _policy.SEVERITY_RANK["severe"]:
-                critical += _n
-        with db_lock:
-            c.execute("SELECT id, rule_name, level, severity, status, source, metric, value,"
-                      " threshold, dim_key, repo_key, first_fired_at, last_seen_at, resolved_at,"
-                      " silenced_until, notify_count, last_notified_at, escalated_at, notify_deferred"
-                      f" FROM obs_alert_events WHERE {where} AND status='firing'"
-                      " ORDER BY last_seen_at DESC, id DESC LIMIT 1", tuple(params))
-        _desc = list(getattr(c, "description", None) or [])
-        row = c.fetchone()
-        if row:
-            latest = dict(zip([d[0] for d in _desc], row))
+        for clause, params in branches:
+            c_sev = db.cursor()
+            c_latest = db.cursor()
+            with db_lock:
+                c_sev.execute("SELECT severity, COUNT(*),"
+                              " SUM(CASE WHEN COALESCE(escalated_at,'') <> '' THEN 1 ELSE 0 END),"
+                              " SUM(CASE WHEN COALESCE(notify_deferred,0) = 1 THEN 1 ELSE 0 END)"
+                              f" FROM obs_alert_events WHERE {clause} AND status='firing'"
+                              " GROUP BY severity", tuple(params))
+                c_latest.execute(
+                    "SELECT id, rule_name, level, severity, status, source, metric, value,"
+                    " threshold, dim_key, repo_key, first_fired_at, last_seen_at, resolved_at,"
+                    " silenced_until, notify_count, last_notified_at, escalated_at, notify_deferred"
+                    f" FROM obs_alert_events WHERE {clause} AND status='firing'"
+                    " ORDER BY last_seen_at DESC, id DESC LIMIT 1", tuple(params))
+                _desc = [d[0] for d in (getattr(c_latest, "description", None) or [])]
+            _sev_rows = c_sev.fetchall()
+            row = c_latest.fetchone()
+            for _sev, _n, _esc, _dfr in _sev_rows or []:
+                _n = int(_n or 0)
+                total += _n
+                esc += int(_esc or 0)
+                deferred += int(_dfr or 0)
+                by_sev[_policy.normalize_severity(_sev)] += _n
+                if _policy.severity_rank(_sev) <= _policy.SEVERITY_RANK["severe"]:
+                    critical += _n
+            if row:
+                cand = dict(zip([d[0] for d in _desc], row))
+                if latest is None or (str(cand.get("last_seen_at") or ""), int(cand.get("id") or 0)) > (
+                        str(latest.get("last_seen_at") or ""), int(latest.get("id") or 0)):
+                    latest = cand
+        if latest is not None:
             _dim = str(latest.get("dim_key") or "")
             latest["scope_kind"] = "device" if _dim.startswith("runtime:") else "repo"
     except Exception as e:
         log.warning(f"obs firing_summary failed: {e}")
         return empty_summary
-    return {"firing": total, "critical": critical, "latest": latest,
-            "escalated": esc, "deferred": deferred, "by_severity": by_sev}
+    result = {"firing": total, "critical": critical, "latest": latest,
+              "escalated": esc, "deferred": deferred, "by_severity": by_sev}
+    _short_cache_put("firing", cache_key, result)
+    return _clone_firing_summary(result) or empty_summary
 
 
 def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List[str]:
@@ -2251,75 +2357,52 @@ def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List
     return [f"runtime:{i}" for i in ids]
 
 
-def _event_scope(user: Dict[str, Any], repo: str = "") -> Tuple[str, List[Any], bool]:
-    """用户面事件的可见范围条件（`list_events` 与 `firing_summary` 共用一份口径）。
-
-    两类可见性（并集）：仓库维度 `repo_key` 在可见仓库内；设备维度 `runtime:<cred_id>` 在本人可见设备内。
-    返回 `(where_sql, params, empty)`：`empty=True` 表示调用者一个可见范围都没有（调用方直接返回空）。
-    越权仓库抛 `RepoNotVisible`（404），不静默返回空。
-    """
-    from src.domains.insight.observability.overview import RepoNotVisible, visible_repo_keys
-    visible = set(visible_repo_keys(user))
-    if repo:
-        from src.kernel.repo_key import to_repo_key
-        want = {to_repo_key(repo), to_repo_key(repo, "github")}
-        hit = sorted(want & visible)
-        if not hit:
-            raise RepoNotVisible(repo)
-        visible = set(hit)
-    if not visible:
-        return "", [], True
-
-    dim_keys = visible_runtime_dim_keys(user, sorted(visible))
-    ph = ",".join("?" * len(visible))
-    where = f"level='user' AND (repo_key IN ({ph})"
-    params: List[Any] = list(sorted(visible))
-    if dim_keys:
-        dph = ",".join("?" * len(dim_keys))
-        # 注意：这里**不能写** `LIKE 'runtime:%'`——SQL 里出现字面 `%` 且同时带参数时，
-        # pymysql 会把它当格式符（unsupported format character / not enough arguments），
-        # 异常又被本函数的 try 吞掉 → 用户面事件列表会**静默丢掉全部告警类事件**（真机踩到）。
-        # 用 substr 判定前缀，两个后端都支持，且没有 `%`。
-        where += f" OR (dim_key IN ({dph}) AND substr(dim_key, 1, 8) = 'runtime:')"
-        params.extend(dim_keys)
-    where += ")"
-    return where, params, False
-
-
 def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
-                repo: str = "", q: str = "") -> List[Dict[str, Any]]:
-    """用户面事件列表：**只出 level='user'** 且落在调用者可见范围内的事件（分页/筛选由调用方定）。"""
+                repo: str = "", q: str = "",
+                scope: Optional[AlertScope] = None
+                ) -> List[Dict[str, Any]]:
+    """用户面事件列表：**只出 level='user'** 且落在调用者可见范围内的事件（分页/筛选由调用方定）。
+
+    可见范围拆成 repo 维与设备维两段可走索引的查询各自取 limit 条后合并（去重、按时间排序、
+    截断到 limit），避免跨列 OR 挡住索引。
+    """
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
-    where, params, empty = _event_scope(user, repo)
+    branches, empty = scope if scope is not None else _scope_branches(user, repo)
     if empty:
         return []
-    sql = ("SELECT id, rule_name, level, severity, status, source, metric, value, threshold,"
-           " dim_key, repo_key, first_fired_at, last_seen_at, resolved_at, silenced_until,"
-           " notify_count, last_notified_at, escalated_at, notify_deferred"
-           " FROM obs_alert_events"
-           f" WHERE {where}")
-    if status:
-        sql += " AND status=?"
-        params.append(status)
-    if q:
-        # 关键字检索：`LIKE ?` + 参数绑定（SQL 文本里不出现字面 `%`，见上面 substr 那段注释）
-        sql += " AND (rule_name LIKE ? OR dim_key LIKE ?)"
-        params.extend([f"%{q}%"] * 2)
-    sql += " ORDER BY last_seen_at DESC, id DESC LIMIT ?"
-    params.append(int(limit))
-    out: List[Dict[str, Any]] = []
+    base = ("SELECT id, rule_name, level, severity, status, source, metric, value, threshold,"
+            " dim_key, repo_key, first_fired_at, last_seen_at, resolved_at, silenced_until,"
+            " notify_count, last_notified_at, escalated_at, notify_deferred"
+            " FROM obs_alert_events")
+    merged: Dict[Any, Dict[str, Any]] = {}
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(sql, tuple(params))
-            cols = [d[0] for d in c.description]
-            out = [dict(zip(cols, r)) for r in c.fetchall()]
+        c = db.cursor()
+        for clause, params in branches:
+            sql = base + f" WHERE {clause}"
+            p: List[Any] = list(params)
+            if status:
+                sql += " AND status=?"
+                p.append(status)
+            if q:
+                sql += " AND (rule_name LIKE ? OR dim_key LIKE ?)"
+                p.extend([f"%{q}%"] * 2)
+            sql += " ORDER BY last_seen_at DESC, id DESC LIMIT ?"
+            p.append(int(limit))
+            with db_lock:
+                c.execute(sql, tuple(p))
+                cols = [d[0] for d in c.description]
+            rows = c.fetchall()
+            for r in rows:
+                d = dict(zip(cols, r))
+                if d.get("id") not in merged:
+                    merged[d.get("id")] = d
     except Exception as e:
         log.warning(f"obs list_events failed: {e}")
-    # scope_kind：面板要给设备级事件加标注。**只看维度前缀**——设备事件写库时
-    # `repo_key` 可能是该设备关联的仓库（gap.py 取 credentials.repo_key），拿 repo_key 判会把
-    # 绝大多数 user-scope 设备告警标成 repo，徽标就不出现了。
+        return []
+    out = sorted(merged.values(),
+                 key=lambda ev: (str(ev.get("last_seen_at") or ""), int(ev.get("id") or 0)),
+                 reverse=True)[:int(limit)]
     for ev in out:
         _dim = str(ev.get("dim_key") or "")
         ev["scope_kind"] = "device" if _dim.startswith("runtime:") else "repo"
