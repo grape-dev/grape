@@ -185,7 +185,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     ph = ",".join("?" * len(repo_keys))
     args: List[Any] = list(repo_keys)
     sql = (
-        "SELECT substr(created_at, 1, 16) AS bk,"
+        "SELECT substr(created_at, 1, 19) AS bk,"
         " CASE WHEN substr(created_at, 11, 1) = 'T' THEN substr(created_at, 20) ELSE '' END AS tz,"
         " model_key, model_raw, source,"
         " COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
@@ -207,7 +207,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
         return []
     for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:
         out.append({
-            "created_at": f"{bk}:00{tz or ''}",
+            "created_at": f"{bk}{tz or ''}",
             "model_key": model_key, "model_raw": model_raw, "source": source,
             "input_tokens": i_in, "output_tokens": i_out,
             "cache_read_tokens": i_cr, "cache_write_tokens": i_cw,

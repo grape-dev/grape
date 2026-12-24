@@ -1874,7 +1874,6 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                     _tags = _e.get("tags") or []
                     if atype in _tags or "all" in _tags:
                         engines.append(_e)
-            _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
             _now = _time.time()

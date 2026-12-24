@@ -634,6 +634,19 @@ def repo_dims(repo: str, user: Optional[Dict[str, Any]] = None,
     key = sorted(want)[0]
     return [f"repo:{key}"]
 
+def _repo_dims_from_visible(repo: str, visible: set) -> List[str]:
+    from src.kernel.repo_key import to_repo_key
+    sk = str(repo or "").strip()
+    if not sk:
+        return []
+    want = set(repo_key_candidates(to_repo_key(sk)))
+    hit = sorted(want & set(visible))
+    if not hit:
+        from src.domains.insight.observability.overview import RepoNotVisible
+        raise RepoNotVisible(sk)
+    return [f"repo:{hit[0]}"]
+
+
 def scope_dims(slo: Dict[str, Any], user: Optional[Dict[str, Any]] = None,
                global_scope: bool = False, repo: str = "") -> List[str]:
     """算一条 SLO 时用哪些维度：
@@ -670,12 +683,6 @@ def _visible_in(slo: Dict[str, Any], keys: set) -> bool:
     sk = str(slo.get("scope_key") or "")
     return sk in keys or f"gitcode:{sk}" in keys
 
-def _visible(slo: Dict[str, Any], user: Optional[Dict[str, Any]]) -> bool:
-    """L1 可见性：仓库范围的 SLO 只对可见该仓库的人出。"""
-    if (slo.get("scope_type") or "global") != "repo" or not slo.get("scope_key"):
-        return True
-    return _visible_in(slo, _visible_set(user))
-
 def _dims_from(slo: Dict[str, Any], global_scope: bool, visible_dims: List[str]) -> List[str]:
     if global_scope:
         return ["global"]
@@ -702,12 +709,15 @@ def list_summaries(user: Optional[Dict[str, Any]] = None, global_scope: bool = F
     visible_set: set = set()
     visible_dims: List[str] = ["global"] if global_scope else []
     repo_dims_fixed: Optional[List[str]] = None
-    if not global_scope:
-        if repo:
-            repo_dims_fixed = repo_dims(repo, user=user, check_visible=True)
+    if repo:
+        if global_scope:
+            repo_dims_fixed = repo_dims(repo, user=user, check_visible=False)
+        else:
+            visible_set = _visible_set(user)
+            repo_dims_fixed = _repo_dims_from_visible(repo, visible_set)
+    elif not global_scope:
         visible_set = _visible_set(user)
-        if not repo:
-            visible_dims = [f"repo:{k}" for k in sorted(visible_set)]
+        visible_dims = [f"repo:{k}" for k in sorted(visible_set)]
 
     entries: List[Tuple[Dict[str, Any], List[str], datetime, datetime]] = []
     layout: List[Optional[Tuple[Any, List[str]]]] = []
@@ -763,8 +773,8 @@ def detail(slo_id: int, user: Optional[Dict[str, Any]] = None, global_scope: boo
     if not global_scope:
         if slo.get("sli_type") == SLI_AVAIL:
             return None
-        repo_dims_fixed = repo_dims(repo, user=user, check_visible=True) if repo else None
         visible_set = _visible_set(user)
+        repo_dims_fixed = _repo_dims_from_visible(repo, visible_set) if repo else None
         if not _visible_in(slo, visible_set):
             return None
         if repo:

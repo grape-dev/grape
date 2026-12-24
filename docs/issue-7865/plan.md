@@ -14,7 +14,7 @@
   - host detail 单请求只读一次并复用。
 - `src/domains/insight/observability/overview.py`
   - `_fetch_tasks` 传入窗口粗筛 `since`。
-  - `_fetch_usage` 改 SQL `SUM` + `GROUP BY`（模型、分钟桶、来源），Python 侧仍做精确窗口与分桶。
+  - `_fetch_usage` 改 SQL `SUM` + `GROUP BY`（模型、秒级时间桶、来源），保留秒级精度，Python 侧仍做精确窗口与分桶。
 - `src/domains/insight/observability/alerts.py` + `routes/observability.py`
   - `_scope_branches` 单次解析可见范围并拆成设备维/仓库维互斥两段谓词。
   - 路由 `obs_alerts` 解析一次并透传给 `firing_summary`/`list_events`。
@@ -31,5 +31,5 @@
 ## 风险
 
 - 进程缓存仅覆盖低变更元数据且 45s TTL，失败不写缓存；权限与可见范围不缓存。
-- 用量 SQL 聚合按分钟桶，精确窗口与跨时区归一仍由 Python 兜底。
+- 用量 SQL 聚合按秒级时间桶（不截断到分钟），精确窗口与跨时区归一仍由 Python 兜底。
 - 本期零 DDL、零迁移、不触碰 `table_ownership.json`。

@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.kernel.config import log
 
@@ -2176,7 +2176,12 @@ def _notify_webhook(rule: Dict[str, Any], event: Dict[str, Any], text: str = "")
 
 # ---------------------------------------------------------------- 用户面查询
 
-def _scope_branches(user: Dict[str, Any], repo: str = "") -> Tuple[List[Tuple[str, List[Any]]], bool]:
+class AlertScope(NamedTuple):
+    branches: List[Tuple[str, List[Any]]]
+    empty: bool
+
+
+def _scope_branches(user: Dict[str, Any], repo: str = "") -> AlertScope:
     """把可见范围拆成 repo 维与设备维两段可走索引的独立谓词（`level='user'` 已含在每段）。
 
     越权仓库抛 RepoNotVisible（404），不静默返回空。返回 `(branches, empty)`；
@@ -2192,7 +2197,7 @@ def _scope_branches(user: Dict[str, Any], repo: str = "") -> Tuple[List[Tuple[st
             raise RepoNotVisible(repo)
         visible = set(hit)
     if not visible:
-        return [], True
+        return AlertScope([], True)
     dim_keys = visible_runtime_dim_keys(user, sorted(visible))
     ph = ",".join("?" * len(visible))
     branches: List[Tuple[str, List[Any]]] = []
@@ -2204,11 +2209,11 @@ def _scope_branches(user: Dict[str, Any], repo: str = "") -> Tuple[List[Tuple[st
             list(dim_keys) + list(sorted(visible)),
         ))
     branches.append((f"level='user' AND repo_key IN ({ph})", list(sorted(visible))))
-    return branches, False
+    return AlertScope(branches, False)
 
 
 def firing_summary(user: Dict[str, Any], repo: str = "",
-                   scope: Optional[Tuple[List[Tuple[str, List[Any]]], bool]] = None) -> Dict[str, Any]:
+                   scope: Optional[AlertScope] = None) -> Dict[str, Any]:
     """横幅用：可见范围内 `status='firing'` 的**独立计数**（不受请求的 `status`/`limit` 影响）。
 
     与 `list_events` 共用同一份可见范围分支（可由路由传入复用，单请求只解析一次）；
@@ -2226,22 +2231,24 @@ def firing_summary(user: Dict[str, Any], repo: str = "",
     total = critical = esc = deferred = 0
     latest = None
     try:
-        c = db.cursor()
         for clause, params in branches:
+            c_sev = db.cursor()
+            c_latest = db.cursor()
             with db_lock:
-                c.execute("SELECT severity, COUNT(*),"
-                          " SUM(CASE WHEN COALESCE(escalated_at,'') <> '' THEN 1 ELSE 0 END),"
-                          " SUM(CASE WHEN COALESCE(notify_deferred,0) = 1 THEN 1 ELSE 0 END)"
-                          f" FROM obs_alert_events WHERE {clause} AND status='firing'"
-                          " GROUP BY severity", tuple(params))
-                _sev_rows = c.fetchall()
-                c.execute("SELECT id, rule_name, level, severity, status, source, metric, value,"
-                          " threshold, dim_key, repo_key, first_fired_at, last_seen_at, resolved_at,"
-                          " silenced_until, notify_count, last_notified_at, escalated_at, notify_deferred"
-                          f" FROM obs_alert_events WHERE {clause} AND status='firing'"
-                          " ORDER BY last_seen_at DESC, id DESC LIMIT 1", tuple(params))
-                _desc = list(getattr(c, "description", None) or [])
-                row = c.fetchone()
+                c_sev.execute("SELECT severity, COUNT(*),"
+                              " SUM(CASE WHEN COALESCE(escalated_at,'') <> '' THEN 1 ELSE 0 END),"
+                              " SUM(CASE WHEN COALESCE(notify_deferred,0) = 1 THEN 1 ELSE 0 END)"
+                              f" FROM obs_alert_events WHERE {clause} AND status='firing'"
+                              " GROUP BY severity", tuple(params))
+                c_latest.execute(
+                    "SELECT id, rule_name, level, severity, status, source, metric, value,"
+                    " threshold, dim_key, repo_key, first_fired_at, last_seen_at, resolved_at,"
+                    " silenced_until, notify_count, last_notified_at, escalated_at, notify_deferred"
+                    f" FROM obs_alert_events WHERE {clause} AND status='firing'"
+                    " ORDER BY last_seen_at DESC, id DESC LIMIT 1", tuple(params))
+                _desc = [d[0] for d in (getattr(c_latest, "description", None) or [])]
+            _sev_rows = c_sev.fetchall()
+            row = c_latest.fetchone()
             for _sev, _n, _esc, _dfr in _sev_rows or []:
                 _n = int(_n or 0)
                 total += _n
@@ -2287,44 +2294,9 @@ def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List
     return [f"runtime:{i}" for i in ids]
 
 
-def _event_scope(user: Dict[str, Any], repo: str = "") -> Tuple[str, List[Any], bool]:
-    """用户面事件的可见范围条件（`list_events` 与 `firing_summary` 共用一份口径）。
-
-    两类可见性（并集）：仓库维度 `repo_key` 在可见仓库内；设备维度 `runtime:<cred_id>` 在本人可见设备内。
-    返回 `(where_sql, params, empty)`：`empty=True` 表示调用者一个可见范围都没有（调用方直接返回空）。
-    越权仓库抛 `RepoNotVisible`（404），不静默返回空。
-    """
-    from src.domains.insight.observability.overview import RepoNotVisible, visible_repo_keys
-    visible = set(visible_repo_keys(user))
-    if repo:
-        from src.kernel.repo_key import to_repo_key
-        want = {to_repo_key(repo), to_repo_key(repo, "github")}
-        hit = sorted(want & visible)
-        if not hit:
-            raise RepoNotVisible(repo)
-        visible = set(hit)
-    if not visible:
-        return "", [], True
-
-    dim_keys = visible_runtime_dim_keys(user, sorted(visible))
-    ph = ",".join("?" * len(visible))
-    where = f"level='user' AND (repo_key IN ({ph})"
-    params: List[Any] = list(sorted(visible))
-    if dim_keys:
-        dph = ",".join("?" * len(dim_keys))
-        # 注意：这里**不能写** `LIKE 'runtime:%'`——SQL 里出现字面 `%` 且同时带参数时，
-        # pymysql 会把它当格式符（unsupported format character / not enough arguments），
-        # 异常又被本函数的 try 吞掉 → 用户面事件列表会**静默丢掉全部告警类事件**（真机踩到）。
-        # 用 substr 判定前缀，两个后端都支持，且没有 `%`。
-        where += f" OR (dim_key IN ({dph}) AND substr(dim_key, 1, 8) = 'runtime:')"
-        params.extend(dim_keys)
-    where += ")"
-    return where, params, False
-
-
 def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
                 repo: str = "", q: str = "",
-                scope: Optional[Tuple[List[Tuple[str, List[Any]]], bool]] = None
+                scope: Optional[AlertScope] = None
                 ) -> List[Dict[str, Any]]:
     """用户面事件列表：**只出 level='user'** 且落在调用者可见范围内的事件（分页/筛选由调用方定）。
 

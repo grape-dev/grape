@@ -6,4 +6,5 @@
 - [x] slo：scope 复用、rollup 批量 series 分组
 - [x] 回归测试：tests/insight/test_issue_7865_slow_api_governance.py
 - [x] 既有相关测试验证：overview/slo/alerts/gap/dashboard 相关用例
-- [ ] 发布 PR 并通知 QA
+- [x] QA 复审修复：移除测试注释、用量秒级桶精度、管理台 SLO repo 维、alerts 锁内 fetch 与 scope 对象化、死代码清理
+- [x] 发布 PR 并通知 QA
