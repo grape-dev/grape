@@ -1353,6 +1353,12 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_7052_skill_package_robustness.py \
                             tests/mgmt/test_skill_materialize.py
+      - name: "Windows task tmpdir native path normalization regression (issue #7691)"
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中：POSIX/MSYS 声明值
+        # 未归一为原生路径（Windows 落盘到 /tmp 不可写）、标准临时变量漏注入、装配期
+        # 可写探针失败仍静默放行，都会被改回且不变红。Windows 侧另有 windows-smoke 入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest

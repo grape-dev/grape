@@ -66,6 +66,15 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_5371_probe_budget.py -v
 
+      - name: "Windows task tmpdir native path regression (issue #7691)"
+        # Issue #7691 QA REQ-D15：归一逻辑此前只靠 Linux 下的 monkeypatch 模拟验证，
+        # 真机 Windows 的临时根/盘符形态与 MSYS 声明值无人持续复算。本步在
+        # windows-latest 上实跑同一套件（用例已钉住 GetTempPathW 查询面，不依赖 runner 的
+        # 真实临时根），让「/tmp 落到不可写路径」类回归在 CI 变红。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
+
 
   linux-backend:
     runs-on: ubuntu-latest
