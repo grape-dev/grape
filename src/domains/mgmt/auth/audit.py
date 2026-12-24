@@ -65,7 +65,7 @@ EVENT_TYPES = frozenset({
     "admin_password_changed",        # admin 修改自己的密码
     "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # 历史沿用：admin 保存平台凭据配置（保留旧查询兼容）
-    # #7887：管理台写操作按真实动作落 event_type，不再统一塞 admin_config_saved；
+    # 兼容改造：管理台写操作按真实动作落 event_type，不再统一塞 admin_config_saved；
     # detail 保留旧字段/动作名，查询层对 admin_config_saved 提供历史别名。
     "admin_config_updated",
     "admin_job_redriven",

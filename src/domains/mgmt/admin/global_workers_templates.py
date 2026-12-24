@@ -200,7 +200,7 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
     """同步模板扫描（Worker pull）：入队 scan job 并等待 Worker 回执。
 
     唯一执行面 = Worker（文档 §10.23）：控制面不再 import adapter / 调
-    ``list_templates``。无在线 Worker 或平台能力暂不匹配时按 #7887 软入队：
+    ``list_templates``。无在线 Worker 或平台能力暂不匹配时按 兼容改造 软入队：
     正常返回 200 + status=queued + additive reason（job 等 Worker 上线/能力
     补齐后 claim），不再直接 409。Worker 回执后用 mgmt 侧
     ``reconcile_sandbox_scan_result`` 落库（纯 DB 写），并把真实
@@ -220,7 +220,7 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
             provider_id, error_code="NO_SCAN_EXECUTOR",
             message="no online Worker bound to this provider; scan is Worker-pull only")
     except HTTPException as _exc:
-        # #7887：管理台扫描入口改为入队即返回（additive 200/queued），
+        # 兼容改造：管理台扫描入口改为入队即返回（additive 200/queued），
         # 无在线 Worker 或平台能力暂不匹配都不再直接 409；job 留队列等 Worker
         # 上线/能力补齐后 claim。已发布 settings 端点的 409 语义不变。
         if int(getattr(_exc, "status_code", 0) or 0) != 409:
@@ -633,7 +633,7 @@ def _scan_wait_error_sink(job_id: str, provider_id: str, admin: dict):
 def admin_create_scan_job(provider_id: str, admin: dict = Depends(require_admin)):
     """异步扫描：返回 job_id；同 Provider 已有 queued/running 任务时复用。
 
-    #7887：管理台内部入口改为软入队；无在线 Worker 或平台能力暂不匹配时不
+    兼容改造：管理台内部入口改为软入队；无在线 Worker 或平台能力暂不匹配时不
     直接 409，正常落 queued job（additive reason 字段），等 Worker 上线/能力
     补齐后 claim。在线可用 Worker 时仍保留原有后台等待审计路径。
     """

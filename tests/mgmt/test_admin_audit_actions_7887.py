@@ -1,4 +1,4 @@
-"""Issue #7887：管理台审计按真实动作事件类型落库 + 旧 admin_config_saved 查询兼容。"""
+"""兼容修复：管理台审计按真实动作事件类型落库 + 旧 admin_config_saved 查询兼容。"""
 from __future__ import annotations
 
 import sqlite3

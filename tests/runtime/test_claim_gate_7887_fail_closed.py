@@ -1,4 +1,4 @@
-"""Issue #7887：claim_gate 五处异常路径 fail-closed + 老库缺列安全降级。"""
+"""兼容修复：claim_gate 五处异常路径 fail-closed + 老库缺列安全降级。"""
 from __future__ import annotations
 
 import pytest

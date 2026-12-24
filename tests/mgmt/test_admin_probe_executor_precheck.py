@@ -336,7 +336,7 @@ def test_cached_probe_returns_http_200_and_force_keeps_202(provider):
     assert r2["job_id"] and r2["status"] == "queued"
 
 def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
-    """#7887：管理台 scan-jobs 无在线执行器/能力不匹配均软入队，不直接 409。"""
+    """兼容改造：管理台 scan-jobs 无在线执行器/能力不匹配均软入队，不直接 409。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_create_scan_job
 
     pid, cid = provider
@@ -378,7 +378,7 @@ def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
 
 
 def test_scan_templates_soft_queues_when_no_executor(provider):
-    """#7887：管理台 scan-templates 无在线执行器时返回 200 形状 queued，不 409。"""
+    """兼容改造：管理台 scan-templates 无在线执行器时返回 200 形状 queued，不 409。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_scan_templates
 
     pid, cid = provider

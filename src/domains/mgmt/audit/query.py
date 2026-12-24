@@ -13,7 +13,7 @@ from typing import Any
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.audit.mask import mask_payload
 
-#: 历史 event_type=admin_config_saved 的查询兼容映射（#7887）：新写入按真实动作
+#: 历史 event_type=admin_config_saved 的查询兼容映射（兼容改造）：新写入按真实动作
 #: 落 event_type，但管理台旧筛选/看板仍按 admin_config_saved 过滤，需一并命中。
 ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({
     "admin_config_saved", "admin_config_updated",

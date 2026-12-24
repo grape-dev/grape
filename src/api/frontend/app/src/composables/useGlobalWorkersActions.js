@@ -569,7 +569,7 @@ async function scan() {
     const epoch = ++scanPollEpoch
     const reason = String(d.reason || '')
     if (reason === 'NO_SCAN_EXECUTOR' || reason === 'NO_MATCHING_CAPABILITY') {
-      // #7887：无在线 Worker/能力暂不匹配时服务端已软入队；明确告知等待 Worker，
+      // 兼容改造：无在线 Worker/能力暂不匹配时服务端已软入队；明确告知等待 Worker，
       // 不再把按钮置灰或误报为失败。
       setNotice('success', tr('scan_queued_for_worker'))
     }

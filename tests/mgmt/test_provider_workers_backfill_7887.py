@@ -1,4 +1,4 @@
-"""Issue #7887：存量 Provider 的 provider_workers 绑定回填回归。"""
+"""兼容修复：存量 Provider 的 provider_workers 绑定回填回归。"""
 from __future__ import annotations
 
 import sqlite3

@@ -251,7 +251,7 @@ def test_admin_async_scan_job(monkeypatch):
                              max_sandboxes=5, template_governance="review"),
             request=None, admin=_admin())
         pid = str(out["provider_id"])
-        # #7887：无在线 Worker 时不在入队前 409，而是正常落 queued job，
+        # 兼容改造：无在线 Worker 时不在入队前 409，而是正常落 queued job，
         # 返回 additive reason=NO_SCAN_EXECUTOR；mgmt 不 import adapter。
         res = admin_create_scan_job(pid, admin=_admin())
         assert res["status"] == "queued" and res["job_id"]
@@ -802,7 +802,7 @@ def _audit(action: str) -> dict:
 
     with db_lock:
         c = db.cursor()
-        # #7887：真实动作落 event_type，不再统一 admin_config_saved；
+        # 兼容改造：真实动作落 event_type，不再统一 admin_config_saved；
         # 这里按 detail.action 查最近 admin 写操作（兼容新旧行）。
         c.execute("SELECT detail FROM audit_logs WHERE event_type LIKE 'admin_%' "
                   "ORDER BY seq DESC LIMIT 400")

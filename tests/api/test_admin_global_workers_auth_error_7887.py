@@ -1,4 +1,4 @@
-"""Issue #7887 前端：401/403 显式 authError + 重新登录提示，scan 软入队兼容。"""
+"""兼容修复 前端：401/403 显式 authError + 重新登录提示，scan 软入队兼容。"""
 from __future__ import annotations
 
 import json
