@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 511,
-  "min_endpoint_count": 459,
+  "endpoint_count": 517,
+  "min_endpoint_count": 465,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "feat(api): publish 10 autopilot endpoints under JWT+API Key contract after auth dependency change",
-  "source_commit": "100fa122a"
+  "change_reason": "merge gitcode/dev into dev-cdd-protal 20261224",
+  "source_commit": "0b5904898"
 }

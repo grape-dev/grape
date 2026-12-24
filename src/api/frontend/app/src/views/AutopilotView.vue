@@ -1478,9 +1478,9 @@ const filtered = computed(() => {
   return list
 })
 // ═══ 分页（卡片 / 表格共用，客户端切片；每页条数与页码挂 window 与 LOOP 同口径） ═══
-// B2 待定数值：分页档位来自服务端下发 window.__FEATURES__.ui（src/api/frontend_flags.py），
-// env GRAPE_FE_PAGE_SIZES / GRAPE_FE_PAGE_SIZE_DEFAULT 覆盖；默认值
-// <undecided: 需列表页性能与可用性测试/明确产品要求>，登记见 docs/10-design/grape-context/pending-values.md。
+// B2 待定数值：分页档位只读服务端下发的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// 未配置时为 <undecided: ...> 占位，前端不写入默认值/边界，此时不分页展示全部；登记见
+// docs/10-design/grape-context/pending-values.md。
 const _UI = uiConfig()
 const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
@@ -1509,8 +1509,14 @@ const initialApPage = Math.floor(Number(G.window._autopilotPage))
 const apPage = ref(initialApPage > 0 ? initialApPage : 1)
 const apGotoDraft = ref(String(apPage.value))
 const apTotal = computed(() => filtered.value.length)
-const apPagerVisible = computed(() => loaded.value && !loadError.value && apTotal.value > 0)
-const apTotalPages = computed(() => Math.max(1, Math.ceil(apTotal.value / apPageSize.value)))
+const apPagerVisible = computed(
+  () => loaded.value && !loadError.value && apTotal.value > 0
+    && PAGE_SIZES.length > 0 && apPageSize.value != null
+)
+const apTotalPages = computed(() => {
+  if (!apPageSize.value) return 1
+  return Math.max(1, Math.ceil(apTotal.value / apPageSize.value))
+})
 const apPageNums = computed(() => {
   const tp = apTotalPages.value
   const cur = apPage.value
@@ -1533,6 +1539,7 @@ const apPageNums = computed(() => {
   return nums
 })
 const apPagedTasks = computed(() => {
+  if (!apPageSize.value) return filtered.value
   const cur = Math.min(apPage.value, apTotalPages.value)
   const start = (cur - 1) * apPageSize.value
   return filtered.value.slice(start, start + apPageSize.value)

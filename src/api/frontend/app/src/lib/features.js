@@ -15,24 +15,21 @@ export function pluginsEnabled() {
   return isFeatureEnabled('plugins', true)
 }
 
-function boundedInt(value, fallback, low, high) {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return fallback
-  return Math.max(low, Math.min(high, Math.round(n)))
+function configuredNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 export function uiConfig() {
   const raw = featureFlags().ui
   const ui = raw && typeof raw === 'object' ? raw : {}
-  const pageSizeDefault = boundedInt(ui.page_size_default, 12, 1, 200)
   const sizes = Array.isArray(ui.page_sizes)
-    ? ui.page_sizes.map(n => boundedInt(n, NaN, 1, 200)).filter(n => Number.isFinite(n))
+    ? ui.page_sizes.filter(n => typeof n === 'number' && Number.isFinite(n))
     : []
-  if (!sizes.length) sizes.push(pageSizeDefault)
+  const defaultSize = configuredNumber(ui.page_size_default)
   return {
-    hoverCloseDelayMs: boundedInt(ui.hover_close_delay_ms, 200, 0, 5000),
-    dragThresholdPx: boundedInt(ui.drag_threshold_px, 4, 0, 100),
-    pageSizeDefault: sizes.includes(pageSizeDefault) ? pageSizeDefault : sizes[0],
+    hoverCloseDelayMs: configuredNumber(ui.hover_close_delay_ms),
+    dragThresholdPx: configuredNumber(ui.drag_threshold_px),
+    pageSizeDefault: sizes.length ? defaultSize : null,
     pageSizes: sizes,
   }
 }

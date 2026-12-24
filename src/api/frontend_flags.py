@@ -12,7 +12,8 @@ env：
   侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
 - ``GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS`` / ``GRAPE_FE_UI_DRAG_THRESHOLD_PX`` /
   ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
-  前端交互阈值与分页档位（B2 待定数值），默认 200 / 4 / 12 / 12,24,48。
+  前端交互阈值与分页档位（B2 待定数值）；未配置或非法时下发
+  ``<undecided: ...>`` 占位，不写入具体默认值。
 """
 from __future__ import annotations
 
@@ -83,51 +84,65 @@ def sidebar_fill_config() -> dict:
 
 
 # ---- B2 待定数值：前端交互阈值与分页档位 ----
-# 架构守护 B2（魔鬼数字）：这些值原先散落在 shell JS / Vue 视图里，来源均未命中。
-# 现在改为**配置项**——服务端在这里下发（window.__FEATURES__.ui），部署侧可用 env 覆盖，
-# 不用重打前端产物：GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS / GRAPE_FE_UI_DRAG_THRESHOLD_PX /
-# GRAPE_FE_PAGE_SIZE_DEFAULT / GRAPE_FE_PAGE_SIZES（逗号分隔）。
-# 默认值只是临时工作值，不是已定论：<undecided: 需交互可用性测试/明确产品要求>、
-# <undecided: 需列表页性能与可用性测试/明确产品要求>；rationale 与测量方法登记见
+# 五源来源未确认前不下发具体默认值/钳制边界：未配置或非法时保留
+# <undecided: ...> 占位，仅部署 env 显式提供合法值时下发；登记见
 # docs/10-design/grape-context/pending-values.md。
-_UI_ENV = (
-    ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", 200, 0, 5000),
-    ("drag_threshold_px", "GRAPE_FE_UI_DRAG_THRESHOLD_PX", 4, 0, 100),
-    ("page_size_default", "GRAPE_FE_PAGE_SIZE_DEFAULT", 12, 1, 200),
+_UI_UNDECIDED_HOVER = "<undecided: 需要交互可用性测试/明确产品要求>"
+_UI_UNDECIDED_DRAG = "<undecided: 需要交互可用性测试/明确产品要求>"
+_UI_UNDECIDED_PAGE_DEFAULT = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
+_UI_UNDECIDED_PAGE_SIZES = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
+
+_UI_INT_ENV = (
+    ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", _UI_UNDECIDED_HOVER),
+    ("drag_threshold_px", "GRAPE_FE_UI_DRAG_THRESHOLD_PX", _UI_UNDECIDED_DRAG),
+    ("page_size_default", "GRAPE_FE_PAGE_SIZE_DEFAULT", _UI_UNDECIDED_PAGE_DEFAULT),
 )
 _PAGE_SIZES_ENV = "GRAPE_FE_PAGE_SIZES"
-_PAGE_SIZE_MIN = 1
-_PAGE_SIZE_MAX = 200
-# 临时默认档位，登记见 docs/10-design/grape-context/pending-values.md「PAGE_SIZES」。
-_PAGE_SIZES_DEFAULT = (12, 24, 48)
+
+_NON_NEGATIVE_INT_RE = re.compile(r"\d+")
+_POSITIVE_INT_RE = re.compile(r"\d*[1-9]\d*")
 
 
-def page_sizes_config() -> list[int]:
-    """分页档位（env 逗号分隔覆盖；非法/空回落默认；单项区间钳制、去重保序）。"""
+def _env_non_negative_int(env_name: str) -> int | None:
+    raw = str(os.environ.get(env_name, "")).strip()
+    if not raw or not _NON_NEGATIVE_INT_RE.fullmatch(raw):
+        return None
+    return int(raw)
+
+
+def _env_positive_int(env_name: str) -> int | None:
+    raw = str(os.environ.get(env_name, "")).strip()
+    if not raw or not _POSITIVE_INT_RE.fullmatch(raw):
+        return None
+    return int(raw)
+
+
+def page_sizes_config() -> list[int] | str:
     raw = str(os.environ.get(_PAGE_SIZES_ENV, "")).strip()
+    if not raw:
+        return _UI_UNDECIDED_PAGE_SIZES
     out: list[int] = []
-    if raw:
-        try:
-            for part in raw.split(","):
-                value = max(_PAGE_SIZE_MIN, min(_PAGE_SIZE_MAX, int(part.strip())))
-                if value not in out:
-                    out.append(value)
-        except ValueError:
-            out = []
-    if not out:
-        out = list(_PAGE_SIZES_DEFAULT)
-    return out
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not _POSITIVE_INT_RE.fullmatch(token):
+            return _UI_UNDECIDED_PAGE_SIZES
+        value = int(token)
+        if value not in out:
+            out.append(value)
+    return out if out else _UI_UNDECIDED_PAGE_SIZES
 
 
 def ui_config() -> dict:
-    """前端交互阈值与分页档位（env 覆盖 + 区间钳制；非法值回落临时默认）。"""
     out: dict = {}
-    for key, env_name, default, low, high in _UI_ENV:
-        out[key] = _bounded_env_int(env_name, default, low, high)
-    out["page_sizes"] = page_sizes_config()
-    if out["page_size_default"] not in out["page_sizes"]:
-        out["page_size_default"] = min(
-            out["page_sizes"], key=lambda n: (abs(n - out["page_size_default"]), n))
+    for key, env_name, placeholder in _UI_INT_ENV:
+        value = (_env_positive_int(env_name)
+                 if key == "page_size_default" else _env_non_negative_int(env_name))
+        out[key] = value if value is not None else placeholder
+    sizes = page_sizes_config()
+    out["page_sizes"] = sizes
+    if isinstance(sizes, list) and isinstance(out["page_size_default"], int):
+        if out["page_size_default"] not in sizes:
+            out["page_sizes"] = sorted(sizes + [out["page_size_default"]])
     return out
 
 

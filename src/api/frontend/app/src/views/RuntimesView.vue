@@ -326,7 +326,7 @@
           </div>
         </div>
         <div
-          v-if="filteredEngines.length"
+          v-if="filteredEngines.length && PAGE_SIZE_OPTIONS.length && enginePageSize"
           class="tiny-pager tiny-pager__number"
           role="navigation"
           :aria-label="t('pager.nav')"
@@ -539,7 +539,7 @@
           </div>
         </div>
         <div
-          v-if="sortedDevices.length"
+          v-if="sortedDevices.length && PAGE_SIZE_OPTIONS.length && devPageSize"
           class="tiny-pager tiny-pager__number"
           role="navigation"
           :aria-label="t('pager.nav')"
@@ -1916,9 +1916,9 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
-// B2 待定数值：分页档位来自服务端下发 window.__FEATURES__.ui（src/api/frontend_flags.py），
-// env GRAPE_FE_PAGE_SIZES / GRAPE_FE_PAGE_SIZE_DEFAULT 覆盖；默认值
-// <undecided: 需列表页性能与可用性测试/明确产品要求>，登记见 docs/10-design/grape-context/pending-values.md。
+// B2 待定数值：分页档位只读服务端下发的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// 未配置时为 <undecided: ...> 占位，前端不写入默认值/边界，此时一次拉取全部；登记见
+// docs/10-design/grape-context/pending-values.md。
 const _UI = uiConfig()
 const PAGE_SIZE_OPTIONS = _UI.pageSizes
 
@@ -2284,8 +2284,13 @@ const isEmpty = computed(
     !devices.value.length &&
     !hasActiveFilters.value
 )
+function pagedQuery(currentPage, pageSize) {
+  return pageSize
+    ? '?page=' + currentPage + '&page_size=' + pageSize
+    : '?page_size=0'
+}
 function loadRuntimesData() {
-  let qs = '?page=' + page.value + '&page_size=' + enginePageSize.value
+  let qs = pagedQuery(page.value, enginePageSize.value)
   // Issue #4952：搜索条件下发服务端，在分页切片前对全量可见集匹配
   if (search.value) qs += '&q=' + encodeURIComponent(search.value)
   // Issue #4952：type/scene/tag 下发服务端，在分页切片前对全量可见集过滤
@@ -2338,7 +2343,7 @@ function readdEngine(rt) {
 }
 
 function loadRuntimeDevices() {
-  let qs = '?page=' + devPage.value + '&page_size=' + devPageSize.value
+  let qs = pagedQuery(devPage.value, devPageSize.value)
   if (filterScope.value) qs += '&scope=' + encodeURIComponent(filterScope.value)
   if (rtRange.value && rtRange.value !== 'all') qs += '&range=' + encodeURIComponent(rtRange.value)
   if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
@@ -2468,6 +2473,7 @@ function goPage(which, p) {
 function totalPages(which) {
   const total = which === 'engines' ? rtTotal.value : devTotal.value
   const size = which === 'engines' ? enginePageSize.value : devPageSize.value
+  if (!size) return 1
   return Math.ceil(total / size)
 }
 function pagerButtons(which) {
@@ -2502,15 +2508,15 @@ const workerPageButtons = computed(function () {
   return pagerButtons('workers')
 })
 function setEnginePageSize(v) {
-  const n = parseInt(v, 10) || _UI.pageSizeDefault
-  if (n === enginePageSize.value) return
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === enginePageSize.value) return
   enginePageSize.value = n
   page.value = 1
   loadRuntimesData()
 }
 function setWorkerPageSize(v) {
-  const n = parseInt(v, 10) || _UI.pageSizeDefault
-  if (n === devPageSize.value) return
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === devPageSize.value) return
   devPageSize.value = n
   devPage.value = 1
   loadRuntimeDevices()
@@ -2654,7 +2660,9 @@ function refreshRuntimes() {
       if (tab.value === 'workers') {
         loadRuntimeDevices()
         API()
-          .get('/settings/agent-runtimes?page=1&page_size=' + enginePageSize.value)
+          .get('/settings/agent-runtimes?' + (enginePageSize.value
+            ? 'page=1&page_size=' + enginePageSize.value
+            : 'page_size=0'))
           .then(function (d) {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []

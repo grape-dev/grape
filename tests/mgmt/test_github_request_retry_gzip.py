@@ -68,6 +68,26 @@ def test_get_retries_with_exponential_jitter_and_decodes_gzip(monkeypatch):
     assert delays == [0.5, 1.0]
 
 
+def test_get_without_configured_attempts_does_not_retry(monkeypatch):
+    monkeypatch.delenv("GITHUB_GET_ATTEMPTS", raising=False)
+    monkeypatch.delenv("GITHUB_RETRY_BACKOFF_BASE_SECONDS", raising=False)
+    opened = []
+    delays = []
+
+    def fake_open(req, timeout=None):
+        opened.append(req)
+        raise ConnectionResetError("reset by peer")
+
+    monkeypatch.setattr(upstream_http, "open_with_policy", fake_open)
+    monkeypatch.setattr(rm.time, "sleep", lambda seconds: delays.append(seconds))
+
+    with pytest.raises(ConnectionResetError):
+        rm._github_req_with_headers("GET", "https://api.github.com/repos/o/r", token="t")
+
+    assert len(opened) == 1
+    assert delays == []
+
+
 def test_read_github_body_detects_gzip_magic_without_header():
     compressed = gzip.compress(b'{"ok": true}')
     assert rm._read_github_body(_FakeResponse(compressed, {})) == '{"ok": true}'

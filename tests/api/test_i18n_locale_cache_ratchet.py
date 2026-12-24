@@ -75,11 +75,13 @@ LOCALE_FINGERPRINT = '4c5512cfed423661'
 # （index 280→281 / admin -6→-7 / register,forgot 233→234），重算指纹。
 # 2026-12-24：英文模板分类改为简洁筛选名并补「云原生开发 / IaC 开发」词条，
 # 四页再抬一档（index 281→282 / admin -7→-8 / register,forgot 234→235），重算指纹。
+# 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
+# （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
 CACHE_VER = {
-    'index.html': ('282', '53'),
-    'admin.html': ('20261224-8', '20261114-23'),
-    'register.html': ('235', '45'),
-    'forgot.html': ('235', '45'),
+    'index.html': ('283', '53'),
+    'admin.html': ('20261224-9', '20261114-23'),
+    'register.html': ('236', '45'),
+    'forgot.html': ('236', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

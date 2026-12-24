@@ -1964,10 +1964,14 @@ const sceneGotoDraft = ref(String(scenePage.value))
 const scenePagerTotal = computed(() =>
   Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length
 )
-const scenePagerVisible = computed(() => scenePagerTotal.value > 0)
-const sceneTotalPages = computed(() =>
-  Math.max(1, Math.ceil(scenePagerTotal.value / scenePageSize.value))
+const scenePagerVisible = computed(
+  () => scenePagerTotal.value > 0 && PAGE_SIZES.length > 0 && scenePageSize.value != null
 )
+const sceneTotalPages = computed(() => {
+  const size = scenePageSize.value
+  if (size == null) return 1
+  return Math.max(1, Math.ceil(scenePagerTotal.value / size))
+})
 const scenePageNums = computed(() => {
   const tp = sceneTotalPages.value
   const cur = scenePage.value
