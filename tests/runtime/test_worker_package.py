@@ -602,6 +602,9 @@ class TestInstallEndpoints:
         r = client.get("/api/runtime/install/latest", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
         assert r.json()["version"]
+        # Issue #6923：下载端点只读缓存产物——先预热缓存，端点不再请求内构建
+        import src.kernel.worker_package as wp
+        wp.build_package()
         r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
         assert r.headers["content-type"] == "application/gzip"
@@ -611,8 +614,101 @@ class TestInstallEndpoints:
 
     def test_bad_token_rejected(self):
         client, _ = self._auth_client()
-        r = client.get("/api/runtime/install/latest", headers={"Authorization": "Bearer rta_wrong"})
+        r = client.get("/api/runtime/install/package", headers={"Authorization": "Bearer rta_wrong"})
         assert r.status_code == 401
+
+
+class TestWorkerPackageDownloadEndpointsReadOnly:
+    """Issue #6923：下载端点只读缓存产物（命中直出 / 冷启动 503+Retry-After / 失配发上一版+后台重建 / 错误体可区分构建中与失败）。"""
+
+    def _client(self):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        return TestClient(app)
+
+    def _fake_pkg(self, monkeypatch, content=b"prev-good-package-bytes"):
+        import src.kernel.worker_package as wp
+        with open(wp.PKG_PATH, "wb") as f:
+            f.write(content)
+
+    def _no_bg_build(self, monkeypatch, status=None):
+        import src.kernel.worker_package as wp
+        started = []
+        monkeypatch.setattr(wp, "start_background_build",
+                            lambda: started.append(1) or (status or {"state": "building"}))
+        if status is not None:
+            monkeypatch.setattr(wp, "background_build_status", lambda: dict(status))
+        return started
+
+    def test_cold_start_no_package_returns_503_with_retry_after(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        assert not os.path.exists(wp.PKG_PATH)
+        started = self._no_bg_build(monkeypatch, {"state": "building"})
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers, r.headers
+        assert started, "冷启动应登记后台构建"
+        body = r.json()
+        assert "构建中" in body["detail"]["message"] or "in progress" in body["detail"]["message"], body
+
+    def test_failed_build_error_body_is_distinguishable(self, monkeypatch):
+        self._no_bg_build(monkeypatch, {"state": "failed", "error": "boom"})
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers
+        body = r.json()
+        msg = body["detail"]["message"]
+        assert "失败" in msg or "failed" in msg, body
+        assert "构建中" not in msg and "in progress" not in msg, body
+
+    def test_cache_hit_serves_package_bytes_without_build(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"cached-pkg-payload-6923"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: False)
+        started = self._no_bg_build(monkeypatch)
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"] == "application/gzip"
+        assert r.content == payload
+        assert not started, "缓存命中不应触发后台构建"
+
+    def test_stale_stamp_serves_last_good_package_and_kicks_bg_build(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"last-good-pkg-6923"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: True)
+        started = self._no_bg_build(monkeypatch)
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 200, r.text
+        assert r.content == payload, "失配时应优先下发上一版可用包"
+        assert started, "失配时应触发后台单飞重建"
+
+    def test_auth_endpoint_same_readonly_semantics(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"authed-last-good-pkg"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: True)
+        started = self._no_bg_build(monkeypatch)
+        client, token = TestInstallEndpoints()._auth_client()
+        r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200, r.text
+        assert r.content == payload
+        assert started, "鉴权端点失配时同样触发后台重建"
+
+    def test_auth_endpoint_cold_start_503(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        assert not os.path.exists(wp.PKG_PATH)
+        started = self._no_bg_build(monkeypatch, {"state": "building"})
+        client, token = TestInstallEndpoints()._auth_client()
+        r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers
+        assert started
 
 class TestNormalizeWorkerVersion:
     """B5: worker_package.normalize_worker_version 老版本串兼容。"""

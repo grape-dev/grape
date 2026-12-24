@@ -1500,34 +1500,126 @@ def _write_sha256sums(tar: tarfile.TarFile, members: list[tuple[str, bytes]]):
     tar.addfile(info, io.BytesIO(content))
 
 
-def _build_async():
-    """后台构建安装包（daemon 线程，异常仅告警）。"""
+#: 构建耗时超过该阈值打 WARNING（Issue #6923 可观测要求），失败打 ERROR 带 pkg/code 戳。
+_BUILD_SLOW_SECONDS = float(os.environ.get("WORKER_PACKAGE_BUILD_SLOW_SECONDS", "10"))
+
+
+def _rebuild_trigger_stamp() -> str:
+    """重建触发戳（窄口径，Issue #6923）：只对真正决定包重内容的输入做哈希。
+
+    输入 = 双架构 python 运行时目录 + 固化 wheels 内容 + worker_package.py 自身。
+    全量 ``package_version()``（含 git commit 等）不再作缓存戳——与包内容无关的
+    源码变更（tests/docs/无关提交）不再触发 79MB 全量重建。代码（manifest）变更
+    由 ``.rebuild-stamp`` 里的 code 组分 + 包内 VERSION 第二道防线继续覆盖，
+    worker 自更新比对语义不变。
+    """
+    h = hashlib.sha256()
+    try:
+        with open(__file__, "rb") as fh:
+            h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
+    except Exception:
+        h.update(b"unreadable")
+    h.update(_pythons_fingerprint(_scan_pythons()).encode("utf-8"))
+    h.update(_wheels_fingerprint().encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _stamp_marker_path() -> str:
+    """缓存戳 marker 路径（按当前 CACHE_DIR 动态求值，测试隔离替换 CACHE_DIR 后仍指向隔离目录）。"""
+    return os.path.join(CACHE_DIR, ".rebuild-stamp")
+
+
+def _current_stamp_value() -> str:
+    """缓存戳当前值：``<窄口径戳>:<代码版本>``。"""
+    return f"{_rebuild_trigger_stamp()}:{worker_code_version()}"
+
+
+def cache_stamp_stale() -> bool:
+    """缓存包是否失配（无包 / marker 与当前戳不一致）。供下载端点判定「发上一版 + 后台重建」。"""
+    if not os.path.isfile(PKG_PATH):
+        return True
+    try:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        return True
+    return cur != _current_stamp_value()
+
+
+# 后台构建单飞（Issue #6923）：同一时刻至多一个构建，并发下载合并到同一结果。
+# 锁内只登记（状态翻转 + 起线程），构建 IO 全部在后台线程内。
+_bg_build_lock = threading.Lock()
+_bg_build_state = {"state": "idle", "since": 0.0, "gen": 0, "error": ""}
+
+#: 闩锁存活期（Issue #6923 复审）：`state=building` 超过该时长视为构建卡死，允许接管重登记。
+#: 构建内部（pip 下载 wheels / uv python install）没有总超时，线程也可能被 BaseException 打断；
+#: 没有存活期时一次卡死会永久闭锁单飞——有包时无限发上一版、无包时永久 503，直到进程重启。
+_BG_BUILD_STALE_SECONDS = float(os.environ.get("WORKER_PACKAGE_BG_BUILD_STALE_SECONDS", "900"))
+
+
+def background_build_status() -> dict:
+    """后台构建状态快照（state=idle|building|ok|failed，含起始时刻与失败原因）。"""
+    with _bg_build_lock:
+        return dict(_bg_build_state)
+
+
+def _finish_bg_build(gen: int, state: str, error: str) -> None:
+    """复位后台构建状态，但只对登记自己那一代的构建生效。
+
+    卡死被接管后 gen 已递增，旧线程迟到结束时不得覆盖新构建的闩锁（否则并发起第二个构建）。
+    """
+    with _bg_build_lock:
+        if _bg_build_state.get("gen") == gen:
+            _bg_build_state.update(state=state, error=error)
+
+
+def _bg_build_worker(gen: int) -> None:
+    """后台构建线程体：构建成功置 ok；失败置 failed 并保留错误摘要。"""
     try:
         build_package()
-        log.info(f"worker_package: async prebuild done -> {PKG_PATH}")
-    except Exception as e:
-        log.warning(f"worker_package: async prebuild failed: {e}")
+    except Exception as e:  # noqa: BLE001
+        log.error(
+            f"worker_package: background build failed: {e}"
+            f" (code={_compute_worker_code_version()})")
+        _finish_bg_build(gen, "failed", str(e)[:200])
+    except BaseException as e:  # noqa: BLE001
+        # build_package 对 BaseException 明确 re-raise：同样要复位闩锁，否则线程退出即永久卡死
+        log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
+        _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
+        raise
+    else:
+        _finish_bg_build(gen, "ok", "")
+
+
+def start_background_build() -> dict:
+    """登记一次后台单飞构建（幂等：在飞即合并等待同一结果，不重复起构建）。"""
+    import time as _time
+    with _bg_build_lock:
+        if _bg_build_state["state"] == "building":
+            age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
+            if age <= _BG_BUILD_STALE_SECONDS:
+                return dict(_bg_build_state)
+            log.warning(
+                f"worker_package: background build running {age:.0f}s > "
+                f"{_BG_BUILD_STALE_SECONDS:.0f}s, treat as stuck and take over")
+        gen = int(_bg_build_state.get("gen") or 0) + 1
+        _bg_build_state.update(state="building", since=_time.monotonic(), gen=gen, error="")
+        snapshot = dict(_bg_build_state)
+    threading.Thread(target=_bg_build_worker, args=(gen,), daemon=True,
+                     name="worker-pkg-bgbuild").start()
+    return snapshot
 
 
 def ensure_package_ready():
-    """确保安装包缓存就绪：缺失或过期时异步后台构建，不阻塞调用方。
+    """确保安装包缓存就绪：缺失或失配时登记后台单飞构建，不阻塞调用方。
 
     凭据生成/安装包下载等入口调用：用户生成凭据后立即有一键安装包可用，
     避免首次下载时才同步打包（耗时数秒至数分钟，含 wheels 下载）。
-    幂等：缓存有效（VERSION 与当前版本一致）时直接返回。
+    幂等：缓存有效（窄口径戳与代码版本一致）时直接返回。
     """
-    if os.path.isfile(PKG_PATH):
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            cur = ""
-        try:
-            if cur == package_version():
-                return  # 已就绪
-        except Exception:
-            pass
-    threading.Thread(target=_build_async, daemon=True, name="worker-pkg-prebuild").start()
+    if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
+        return
+    start_background_build()
 
 
 def _cached_pkg_code_version() -> str:
@@ -1644,11 +1736,11 @@ def _cache_is_current() -> bool:
     旧值（见 ``_cached_pkg_code_version`` 事故复盘）——不一致即判定失效并重建。
     """
     try:
-        with open(VERSION_PATH, encoding="utf-8") as f:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
             cur = f.read().strip()
     except Exception:
         cur = ""
-    if not (os.path.isfile(PKG_PATH) and cur == package_version()):
+    if not (os.path.isfile(PKG_PATH) and cur == _current_stamp_value()):
         return False
     _stamp = _cached_pkg_code_version()
     # 空戳 = 读包失败/无包，无法证明包内容与当前代码一致，不得复用；与提交阶段
@@ -1741,6 +1833,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
     os.makedirs(CACHE_DIR, exist_ok=True)
     if _cache_is_current():
         return PKG_PATH
+
+    # 构建耗时纳入可观测（Issue #6923）：慢构建 WARNING / 失败 ERROR，均带 pkg/code 戳
+    import time as _time
+    _t0 = _time.monotonic()
 
     # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
     # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
@@ -1891,13 +1987,28 @@ def build_package(*, validate_manifest: bool = True) -> str:
             os.replace(tmp, PKG_PATH)
             with open(VERSION_PATH, "w", encoding="utf-8") as f:
                 f.write(ver)
+            # 缓存戳 marker（窄口径，Issue #6923）：重建后 python/wheels 可能被补齐/
+            # 重下，取新鲜值；与提交同事务在短锁内落盘
+            with open(_stamp_marker_path(), "w", encoding="utf-8") as f:
+                f.write(f"{_rebuild_trigger_stamp()}:{code_ver}")
+        # 构建耗时纳入可观测（Issue #6923）：慢构建 WARNING
+        _elapsed = _time.monotonic() - _t0
+        if _elapsed > _BUILD_SLOW_SECONDS:
+            log.warning(
+                f"worker_package: build took {_elapsed:.1f}s "
+                f"code={code_ver}, slow build")
         return PKG_PATH
-    except BaseException:
+    except BaseException as e:
         # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
         try:
             os.remove(tmp)
         except OSError:
             pass
+        # 构建失败可观测（Issue #6923）：ERROR 带 pkg/code 戳与耗时
+        log.error(
+            f"worker_package: build failed after {_time.monotonic() - _t0:.1f}s: "
+            f"pkg={_cached_pkg_code_version() or 'none'} "
+            f"code={_compute_worker_code_version()} err={e}")
         raise
     finally:
         # 私有 wheels 快照随本次构建结束一并清理（含成功/失败/复用返回路径）

@@ -5285,6 +5285,57 @@ def _log_worker_package(route: str, pkg: str, *, phase: str) -> None:
     log.info("worker package download end route=%s bytes=%s", route, size)
 
 
+def _serve_cached_worker_package(*, nginx_redirect: bool):
+    """只读下发缓存中的 worker 安装包（Issue #6923），不在请求内构建。
+
+    - 缓存包存在：直接下发（失配时优先发上一版可用包，标记 stale 并登记后台
+      单飞重建——可用性优先，重建在后台收敛）；
+    - 无任何可用包（冷启动）：登记后台单飞构建后返回 503 + Retry-After，
+      错误体按后台构建状态区分「构建中/上次构建失败」。
+    """
+    from fastapi.responses import FileResponse, Response
+    from src.kernel import worker_package as wp
+    pkg = wp.PKG_PATH
+    if not os.path.isfile(pkg):
+        # 先取状态再登记：刚失败的构建在错误体里可区分「构建失败」（登记后仍会重启一次构建）
+        st = wp.background_build_status()
+        wp.start_background_build()
+        if st.get("state") == "failed":
+            raise HTTPException(
+                status_code=503,
+                detail={"code": 503, "message": "worker package build failed, retry later",
+                        "build_state": "failed", "build_error": st.get("error", "")},
+                headers={"Retry-After": "30"},
+            )
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "message": "worker package build in progress, retry later",
+                    "build_state": "building"},
+            headers={"Retry-After": "30"},
+        )
+    try:
+        stale = wp.cache_stamp_stale()
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"worker_package: cache stamp check failed: {_e}")
+        stale = False
+    if stale:
+        log.info(
+            f"worker_package: serving stale cached package (stamp mismatch), "
+            f"background rebuild scheduled: code={wp.worker_code_version()}")
+        wp.start_background_build()
+    if nginx_redirect and os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
+        _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
+        return Response(
+            headers={
+                "Content-Type": "application/gzip",
+                "Content-Disposition": 'attachment; filename="grape-worker.tar.gz"',
+                "X-Accel-Redirect": f"/_internal/{_nginx_path}",
+            },
+            status_code=200,
+        )
+    return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
+
+
 @router.get("/grape-worker.tar.gz")
 def runtime_worker_package_public():
     """公开下发 Worker 绿色安装包 tar.gz（无需鉴权）。
@@ -5292,7 +5343,8 @@ def runtime_worker_package_public():
     包内仅含 worker 运行代码（无任何敏感信息，凭据由安装命令 --token 注入），
     供「凭据申请页一键安装命令」直接 curl 下载：
       curl -fsSL <server>/api/runtime/grape-worker.tar.gz -o grape-worker.tar.gz
-    首次请求动态打包 + 缓存（代码变更自动重建，见 src/worker_package.py）。
+    只读缓存产物（Issue #6923）：失配优先发上一版、无包 503+Retry-After，
+    重建统一走后台单飞构建（见 src/kernel/worker_package.py）。
 
     并发限制：同时下载不超过 PKG_DOWNLOAD_MAX_CONCURRENT（默认 3），
     超出返回 429 让 worker 重试。
@@ -5306,22 +5358,43 @@ def runtime_worker_package_public():
             raise HTTPException(status_code=429, detail={"code": 429, "message": "too many concurrent downloads, retry later"})
         _pkg_download_count += 1
     _log_worker_package("public", "", phase="start")
+    from src.kernel import worker_package as wp
     try:
-        from fastapi.responses import FileResponse, Response
-        from src.kernel.worker_package import build_package
+        pkg = wp.PKG_PATH
+        if not os.path.isfile(pkg):
+            # 只读缓存产物（Issue #6923）：无包冷启动不在请求内构建，后台单飞后 503
+            st = wp.background_build_status()
+            wp.start_background_build()
+            log.warning("worker package download no package route=public state=%s", st.get("state", ""))
+            if st.get("state") == "failed":
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": 503, "message": "worker package build failed, retry later",
+                            "build_state": "failed", "build_error": st.get("error", "")},
+                    headers={"Retry-After": "30"},
+                )
+            raise HTTPException(
+                status_code=503,
+                detail={"code": 503, "message": "worker package build in progress, retry later",
+                        "build_state": "building"},
+                headers={"Retry-After": "30"},
+            )
         try:
-            pkg = build_package()
-        except Exception as e:
-            log.warning("worker package download build failed route=public: %s", e)
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
-        if not pkg or not os.path.isfile(pkg):
-            log.warning("worker package download artifact missing route=public")
-            raise HTTPException(status_code=500, detail={"code": 500, "message": "worker package not found"})
+            stale = wp.cache_stamp_stale()
+        except Exception as _e:  # noqa: BLE001
+            log.warning("worker_package: cache stamp check failed: %s", _e)
+            stale = False
+        if stale:
+            log.info(
+                "worker_package: serving stale cached package (stamp mismatch), "
+                "background rebuild scheduled: code=%s", wp.worker_code_version())
+            wp.start_background_build()
         _log_worker_package("public", pkg, phase="package")
         # P2-D: nginx X-Accel-Redirect mode — let nginx serve the file directly
         if os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
             _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
             _log_worker_package("public", pkg, phase="end")
+            from fastapi.responses import Response
             return Response(
                 headers={
                     "Content-Type": "application/gzip",
@@ -5331,6 +5404,7 @@ def runtime_worker_package_public():
                 status_code=200,
             )
         _log_worker_package("public", pkg, phase="end")
+        from fastapi.responses import FileResponse
         return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
     finally:
         with _pkg_download_lock:
@@ -5339,20 +5413,14 @@ def runtime_worker_package_public():
 
 @router.get("/install/package")
 def runtime_install_package(credential_id: int = Depends(_require_credential)):
-    """下发 Worker 安装包 tar.gz（rta_ 鉴权，首次请求动态打包 + 缓存）。
+    """下发 Worker 安装包 tar.gz（rta_ 鉴权，只读缓存产物，Issue #6923）。
 
     见 worker-server-delivery-design.md §2.1。用法（安装脚本内部调用）：
       curl -fsSL -H "Authorization: Bearer <rta_...>" <server>/api/runtime/install/package
+    失配优先发上一版可用包 + 后台单飞重建；无包 503 + Retry-After（错误体可区分
+    构建中/构建失败）。
     """
-    from fastapi.responses import FileResponse
-    from src.kernel.worker_package import build_package
-    try:
-        pkg = build_package()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
-    if not pkg or not os.path.isfile(pkg):
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "worker package not found"})
-    return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
+    return _serve_cached_worker_package(nginx_redirect=False)
 
 
 
