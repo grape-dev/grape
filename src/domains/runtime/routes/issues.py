@@ -309,8 +309,6 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
-# Issue #3944：tk_ 会话作用域 403 的默认 detail。文案不回显行归属/会话绑定仓库，
-# 防 tk_ 借 403 探测 id 归属仓库。各端点可经 detail 参数仅覆盖资源措辞。
 _SESSION_SCOPE_DENIED_DETAIL = {"code": 403, "message": "会话 token 无权访问该仓库事件"}
 
 
@@ -1536,8 +1534,6 @@ def get_issue_status(issue_id: str,
             )
         row = c.fetchone()
     if not row:
-        # Issue #3944：404 细分（reason/issue_id/suggestion 可编程判定），状态码与
-        # 原 `code`/`message` 文案保持向后兼容（message 仍为「需求不存在」）。
         raise HTTPException(status_code=404, detail={
             "code": 404, "reason": "issue_id_not_found",
             "issue_id": issue_id,
@@ -1545,9 +1541,6 @@ def get_issue_status(issue_id: str,
             "suggestion": "该 id 可能来自其它数据域/部署（跨域 id 互不可见）；"
                           "请用 issues detail --owner/--repo/--number 重新解析当前域的 id，"
                           "不要用跨域 id 轮询"})
-    # Issue #3944：tk_ 会话 token 仓库作用域校验——与 detail 同口径，行 repo_key 经
-    # `to_repo_key` + `repo_key_candidates` 归一为跨平台候选集（裸键/带前缀差异下
-    # detail 放行、status get 不再误 403）；文案不回显仓库标识。
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     _scope_keys = repo_key_candidates(to_repo_key(row[2] or ""))
     _enforce_session_repo_scope(user, _scope_keys, detail={
@@ -1571,7 +1564,6 @@ def get_issue_status(issue_id: str,
         "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
         "issue_number": _native_issue_number(row[3]),
         "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
-        # Issue #3944：作用域标注（跨域 id 不可互验时调用方可显式判定）
         "data_scope": data_scope(),
         "review_point": {
             "status": "pending_review" if _in_place else "",
@@ -4556,7 +4548,6 @@ def get_issue_detail(owner: str, repo: str, number: str,
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
-            # Issue #3944：VCS 纯透传分支（source=vcs，无内部卡片）同样标注作用域
             "data_scope": data_scope(),
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
@@ -4665,12 +4656,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
         log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
             "events": events, "pipeline": pipeline,
-            # Issue #3944：detail 出参标注数据域/部署作用域（跨域 id 靠本字段判定）
             "data_scope": data_scope()}
-    # Issue #3944 复审：duplicate_card_count/ids 的生产暴露出口——重复行存在时附带
-    # 诊断字段（唯一行生产常态不输出，零噪声）；经 resolve_issue_card_ids 单源读点。
-    # 语义：duplicate_card_count = 除权威（最小 id）行之外的重复行数；
-    #       duplicate_card_ids = 重复行 id（不含权威行），len == count。
     if base.get("issue_id") is not None:
         from src.domains.runtime.issues_center import resolve_issue_card_ids
         for _rk in repo_keys:

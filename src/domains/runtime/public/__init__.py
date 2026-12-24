@@ -2413,8 +2413,6 @@ def reassign_repo_org_id(repo_key: str, org_id: str) -> dict[str, int]:
 # ---------- 命名查询白名单（P4 读路径：删视图后跨域读走 lib） ----------
 # 为什么不是"任意 SQL 直通"：跨域读也要有边界。这里只登记**用到的具体查询**，
 # 调用方传查询名 + 参数，未知查询名直接 KeyError —— 不给远端开任意读口子。
-# Issue #3944：issue_id_by_repo_number 的 %s/? 双栈共享同一文本源（仅占位符方言差异），
-# 补 `ORDER BY id` 稳定选取最小 id（首次建档权威行），防重复行时解析漂移。
 _ISSUE_ID_BY_REPO_NUMBER_SQL_S = (
     "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s ORDER BY id LIMIT 1")
 _ISSUE_ID_BY_REPO_NUMBER_SQL_Q = _ISSUE_ID_BY_REPO_NUMBER_SQL_S.replace("%s", "?")

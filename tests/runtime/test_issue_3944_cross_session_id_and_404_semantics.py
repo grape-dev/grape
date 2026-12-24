@@ -19,7 +19,6 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-# Issue #3944：测试内固定作用域标识，避免受宿主机 GRAPE_HOSTNAME / server_base_url 影响
 os.environ["GRAPE_DATA_DOMAIN"] = "test-domain-3944"
 os.environ["GRAPE_DEPLOYMENT_ID"] = "test-deploy-3944"
 
@@ -87,7 +86,6 @@ def setup_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
-        # Issue #5413：detail 入口校验仓库已托管；测试仓先登记为已托管
         c.execute("INSERT OR REPLACE INTO managed_repos "
                   "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
@@ -105,7 +103,6 @@ def teardown_module():
         db.commit()
 
 
-# ===================== resolve_issue_card_ids 三态（稳定选取口径） =====================
 
 class TestResolveIssueCardIds:
     def test_no_row_returns_none(self):
@@ -139,7 +136,6 @@ class TestResolveIssueCardIds:
             id_c = _insert_card(9103)
             out = resolve_issue_card_ids(REPO_KEY, 9103)
             assert out["issue_id"] == min(id_a, id_b, id_c)
-            # 统一语义：count = 除权威行外的重复行数；ids 仅重复行（不含权威行）
             assert out["duplicate_card_count"] == 2
             assert out["duplicate_card_count"] == len(out["duplicate_card_ids"])
             assert sorted(out["duplicate_card_ids"]) == sorted([id_b, id_c])
@@ -149,7 +145,6 @@ class TestResolveIssueCardIds:
             _restore_issue_unique_index()
 
 
-# ===================== 跨会话 issue_id 恒定性（issues detail） =====================
 
 def _drop_issue_unique_index_if_exists():
     """测试脚手架：临时摘掉 (repo_key, issue_number) 唯一索引，注入历史重复行。
@@ -191,7 +186,7 @@ class TestCrossSessionIdStability:
         _drop_issue_unique_index_if_exists()
         try:
             _first = _insert_card(9201)
-            _second = _insert_card(9201)  # 历史残留重复行（唯一索引被临时摘除）
+            _second = _insert_card(9201)
             r1 = client.get(f"/api/issues/{OWNER}/{REPO}/9201", headers=_session_headers())
             r2 = client.get(f"/api/issues/{OWNER}/{REPO}/9201", headers=_session_headers())
             assert r1.status_code == 200, r1.text
@@ -254,7 +249,6 @@ class TestCrossSessionIdStability:
             _restore_issue_unique_index()
 
 
-# ===================== status get 404 语义细分 + 会话作用域 403 =====================
 
 class TestStatusGetSemantics:
     def test_404_reason_issue_id_not_found(self):
@@ -324,7 +318,6 @@ class TestStatusGetSemantics:
         assert d["id"] == cid
         assert d["repo_key"] == REPO_KEY
         assert d["issue_number"] == 9302
-        # Issue #3944：作用域标注
         assert d["data_scope"]["data_domain"] == "test-domain-3944"
         assert d["data_scope"]["deployment_id"] == "test-deploy-3944"
 
@@ -332,13 +325,12 @@ class TestStatusGetSemantics:
         """QA Spec#3（#3944 复审）：status get 作用域判定经 to_repo_key/repo_key_candidates
         归一——行 repo_key 为裸键（无平台前缀）时，带前缀的会话 token 仍放行（与 detail 同口径）。"""
         _clean(9304)
-        cid = _insert_card(9304, repo_key=f"{OWNER}/{REPO}")  # 裸键 legacy 行
+        cid = _insert_card(9304, repo_key=f"{OWNER}/{REPO}")
         r = client.get(f"/api/issues/{cid}/status", headers=_session_headers(repo_key=REPO_KEY))
         assert r.status_code == 200, r.text
         assert r.json()["id"] == cid
 
 
-# ===================== detail data_scope 标注 =====================
 
 class TestDetailDataScope:
     def test_detail_carries_data_scope(self):
@@ -406,7 +398,6 @@ class TestDetailDataScope:
             r2 = client.get(f"/api/issues/{OWNER}/{REPO}/9402", headers=_jwt_headers())
             assert r2.status_code == 200, r2.text
             d2 = r2.json()
-            # 补建后的常规内部行路径（不再带 synced_by_fallback）同样带 data_scope
             assert "synced_by_fallback" not in d2
             assert d2["data_scope"]["data_domain"] == "test-domain-3944"
 

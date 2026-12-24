@@ -20,10 +20,10 @@ from __future__ import annotations
 
 import os
 
-try:  # engine_host 自带兜底，异常仅发生在极端导入期
+try:
     from src.kernel.host_identity import engine_host
-except Exception:  # pragma: no cover - 导入期兜底
-    def engine_host() -> str:  # type: ignore[misc]
+except Exception:
+    def engine_host() -> str:
         return "unknown"
 
 
@@ -62,8 +62,6 @@ def _domain_from_base_url() -> str:
         base = _server_base_url()
         if not base:
             return ""
-        # 形态 http(s)://host[:port][/path]——取 netloc 再去端口（端口属部署细节，
-        # 同域不同端口不应被视为两个数据域）
         rest = base.split("://", 1)[-1]
         host = rest.split("/", 1)[0].split(":", 1)[0].strip()
         return host or ""
