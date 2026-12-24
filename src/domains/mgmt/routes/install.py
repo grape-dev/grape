@@ -30,7 +30,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from src.api.deps import require_admin
-from src.domains.mgmt.schema_ddl import INSTALL_HOST_DEFAULT_MAX_INSTANCES
+from src.domains.mgmt.schema_ddl import (
+    INSTALL_HOST_DEFAULT_MAX_INSTANCES,
+    INSTALL_HOST_DEFAULT_PLATFORM,
+)
 from src.kernel.config import log
 
 
@@ -654,8 +657,9 @@ def _queue_install_record(owner_name: str, credential_id: int, token: str,
             c = db.cursor()
             c.execute(
                 "INSERT INTO grape_t_install_records "
-                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status) "
-                "VALUES (?,?,?,?,?,?,'pending')",
+                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status, "
+                "failure_reason, log_excerpt, dispatched_at, finished_at) "
+                "VALUES (?,?,?,?,?,?,'pending','','','','')",
                 (rid, owner_name or "", host["id"], credential_id, encrypt(token), device_name))
             db.commit()
     except Exception as e:  # noqa: BLE001 - capacity was already reserved: must roll back
@@ -740,9 +744,15 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
         hid = uuid7_str()
         with db_lock:
             c = db.cursor()
+            # 显式给出 NOT NULL TEXT 列的默认值：低版本 MySQL/MariaDB 的翻译层剥除 TEXT
+            # 默认值（见 mysql_compat.text_default_mode 的 strip 形态），省略列会 1364。
+            # 取值与 schema_ddl 两表 DDL 的默认值一致，SQLite/MySQL 行为无差。
             c.execute(
-                "INSERT INTO grape_t_install_hosts (id, name, credential_id, max_instances) "
-                "VALUES (?,?,?,?)", (hid, name, cred_id, max_instances))
+                "INSERT INTO grape_t_install_hosts "
+                "(id, name, credential_id, max_instances, platform, "
+                "last_install_at, last_error, last_server_url) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (hid, name, cred_id, max_instances, INSTALL_HOST_DEFAULT_PLATFORM, "", "", ""))
             db.commit()
     except Exception:
         # 注册是「铸凭据 + 插 host 行」两步：任一步失败都必须把已铸凭据吊销，
