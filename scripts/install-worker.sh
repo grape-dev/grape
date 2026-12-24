@@ -300,7 +300,11 @@ regex_escape_path() {
 _interpreter_argv0_paths() {
   local _err _out _rc=0
   [ -x "$VENV/bin/python" ] || return 0
-  _err="$INSTALL_DIR/data/.own-pat.$$.err"
+  _err="$(mktemp "${TMPDIR:-/tmp}/grape-own-pat.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_err" ]; then
+    mkdir -p "$INSTALL_DIR/data" 2>/dev/null || true
+    _err="$INSTALL_DIR/data/.own-pat.$$.err"
+  fi
   _out="$("$VENV/bin/python" - "$INSTALL_DIR" 2>"$_err" <<'PY'
 import os, sys
 root = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip(os.sep)
@@ -345,15 +349,24 @@ PY
   [ -n "$_out" ] && printf '%s\n' "$_out"
   return 0
 }
-# 往限域 alternation 追加一个路径候选（已含该路径则原样返回，空串从该候选起）
+# 往限域 alternation 追加一个路径候选（已按项精确判重，含该路径则原样返回，空串从该候选起）
 _pat_add() {
-  local _pat="${1:-}" _cand="${2:-}" _esc
+  local _pat="${1:-}" _cand="${2:-}" _esc _inner _rest _item
   _esc="$(regex_escape_path "$_cand")"
   if [ -z "$_pat" ]; then printf '%s\n' "$_esc"; return 0; fi
-  case "$_pat" in
-    *"$_esc"*) printf '%s\n' "$_pat" ;;
-    *) printf '(%s|%s)\n' "$_pat" "$_esc" ;;
+  _inner="$_pat"
+  case "$_inner" in
+    "("*")") _inner="${_inner#(}"; _inner="${_inner%)}" ;;
   esac
+  _rest="$_inner"
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      *"|"*) _item="${_rest%%|*}"; _rest="${_rest#*|}" ;;
+      *) _item="$_rest"; _rest="" ;;
+    esac
+    if [ "$_item" = "$_esc" ]; then printf '%s\n' "$_pat"; return 0; fi
+  done
+  printf '(%s|%s)\n' "$_inner" "$_esc"
 }
 # 本实例 agent 的限域模式（Issue #6503），单次自报产出两行：
 #   实例段 = venv 解释器路径 + 自报的、落在实例目录内的真实路径，可直接交给 pgrep/pkill；
@@ -380,9 +393,10 @@ own_agent_patterns() {
   printf '%s\n' "$OWN_AGENT_INSIDE"
   printf '%s\n' "$OWN_AGENT_SHARED"
 }
-# 候选只在首次判活/停进程时计算：venv 在第 4 步才创建，脚本顶层初始化时
+# 候选只能在 venv 就绪后计算：venv 在第 4 步才创建，脚本顶层初始化时
 # $VENV/bin/python 尚不存在，自报会退化成 venv 单候选，macOS 共享 app bundle 段
-# 为空，后续判活/停进程仍空匹配。venv 创建或重建后调用 reset 令缓存失效重算。
+# 为空，后续判活/停进程仍空匹配。venv 创建或重建后调用 reset 令缓存失效，随后
+# 在父 shell 显式调用 _own_agent_patterns_init 重算（子 shell 内的赋值不回父 shell）。
 _own_agent_patterns_reset() {
   _OWN_AGENT_PAT_LOADED=""
   OWN_AGENT_INSIDE=""
@@ -642,9 +656,9 @@ proc_cwd() {
 # 也不静默掩盖可能的漏判，见 #6503）。
 own_agent_pids() {
   local _inside _shared _root _pid _cwd _unknown="" _mark
-  { read -r _inside; read -r _shared; } <<EOF || true
-$(own_agent_patterns)
-EOF
+  [ -n "${_OWN_AGENT_PAT_LOADED:-}" ] || _own_agent_patterns_init
+  _inside="${OWN_AGENT_INSIDE:-}"
+  _shared="${OWN_AGENT_SHARED:-}"
   pgrep -f "${_inside}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null || true
   [ -n "$_shared" ] || return 0
   _root="$(cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" || _root="$INSTALL_DIR"
@@ -1454,6 +1468,11 @@ if [ "$VENV_REUSED" = "1" ]; then
   _cleanup_stale_venv_trees "$_PY_MM"
   _remove_legacy_grape "$_PY_MM"
 fi
+# 候选表在本 shell 预热一次：生产调用点都在命令替换子 shell 里（$(own_agent_pids)），
+# 子 shell 内的赋值回不到父 shell；若只在子 shell 内惰性初始化，每次判活都会重新
+# fork 解释器自报。venv 与 pip 就绪后（含 venv 重建路径）在此显式初始化，子 shell
+# 继承缓存标志与候选值。
+_own_agent_patterns_init
 # Issue #699 Phase 0: requirements-worker.txt merged into pyproject.toml [worker] extra.
 # [沙箱迁移生效性修复 2026-11-10] 列表必须与 pyproject.toml [project.optional-dependencies]
 # worker 保持一致（声明与消费同源）——此前 pyproject 加了 cubesandbox/requests/cryptography
@@ -2886,7 +2905,7 @@ EOF
   # worker-install-e2e B 档实测），普通档扩到 90s。
   _reg_wait_seconds="$(reg_wait_seconds)"
   _reg_timeout_loops="$((_reg_wait_seconds / 3))"
-  # 限域判活复用进程内缓存候选表（首次调用时由解释器自报一次，venv 创建/重建后失效重算）
+  # 限域判活复用父 shell 预热的候选表（venv 就绪后自报一次，命令替换子 shell 继承缓存）
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
   # v3: 每轮重新取 start_ts(空则该轮等属性稳定), 且回退窗口改为宽窗口(-15min,

@@ -217,7 +217,7 @@ def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
 
 
 def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
-    """候选表按进程缓存：多次判活/停进程不重复 fork 解释器（F1/Required 性能面）。"""
+    """候选表在父 shell 预热：生产路径多次 $(own_agent_pids) 只自报一次（F1/Required）。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
     venv_py = os.path.join(dir_a, ".venv", "bin", "python")
     os.makedirs(os.path.dirname(venv_py), exist_ok=True)
@@ -228,17 +228,55 @@ def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
                 f"printf 'inside\\t%s\\n' {shlex.quote(venv_py)}\n")
     os.chmod(venv_py, 0o755)
     h = harness.build_harness(
-        'own_agent_patterns >/dev/null\n'
-        'own_agent_pids >/dev/null\n'
-        'own_agent_patterns >/dev/null\n'
+        '_own_agent_patterns_init\n'
+        'echo "OWN1=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
+        'echo "OWN2=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
+        'echo "PATS=$(own_agent_patterns | tr "\\n" ";")" >> "$CALLS"\n'
         'echo "REPORTS=$(wc -l < ' + shlex.quote(counter) + ' | tr -d \" \")" >> "$CALLS"\n'
         'echo done\n',
         install_dir=dir_a, module=AGENT_MODULE,
         registry_dir=registry, registry_lock=lock)
     r = harness.run(h)
     assert r.returncode == 0, f"harness 失败: {r.stderr}"
-    assert "REPORTS=1" in _calls(dir_a), \
-        f"解释器自报每个进程只应执行一次: {_calls(dir_a)}"
+    log = _calls(dir_a)
+    assert "REPORTS=1" in log, \
+        f"父 shell 预热后命令替换多次判活只应自报一次: {log}"
+    assert "OWN1=" in log and "OWN2=" in log, f"命令替换判活路径须被执行: {log}"
+
+
+def test_patterns_prewarmed_in_parent_shell_after_venv_ready():
+    """第 4 步 venv 就绪后须在父 shell 顶层显式预热候选表（命令替换子 shell 不回写）。"""
+    text = harness.script_text()
+    idx_venv = text.find('PIP_CMD="$VENV/bin/pip3"')
+    assert idx_venv != -1, "install-worker.sh 应包含 venv/pip 就绪段"
+    match = re.search(r"^_own_agent_patterns_init$", text, re.M)
+    assert match is not None, "venv 就绪后须在顶层显式调用 _own_agent_patterns_init"
+    assert match.start() > idx_venv, \
+        "顶层预热的 _own_agent_patterns_init 须位于 venv 与 pip 就绪之后"
+
+
+def test_pat_add_dedups_by_exact_candidate_not_substring(tmp_path):
+    """候选去重按整项等值：子串候选不得被当作已存在而吞掉，重复项不重复追加。"""
+    dir_a, _, registry, lock = _sandbox(tmp_path)
+    h = harness.build_harness(
+        'a="$(regex_escape_path /x/bin/python)"\n'
+        'b="$(_pat_add "$a" /x/bin/python3)"\n'
+        'echo "ADD1=$b" >> "$CALLS"\n'
+        'echo "DUP_BASE=$(_pat_add "$b" /x/bin/python)" >> "$CALLS"\n'
+        'echo "DUP_NEW=$(_pat_add "$b" /x/bin/python3)" >> "$CALLS"\n'
+        'echo done\n',
+        install_dir=dir_a, module=AGENT_MODULE,
+        registry_dir=registry, registry_lock=lock)
+    r = harness.run(h)
+    assert r.returncode == 0, f"harness 失败: {r.stderr}"
+    lines = _calls(dir_a).splitlines()
+    add1 = [ln for ln in lines if ln.startswith("ADD1=")][0][len("ADD1="):]
+    dup_base = [ln for ln in lines if ln.startswith("DUP_BASE=")][0][len("DUP_BASE="):]
+    dup_new = [ln for ln in lines if ln.startswith("DUP_NEW=")][0][len("DUP_NEW="):]
+    assert add1 == "(/x/bin/python|/x/bin/python3)", \
+        f"子串候选不得被误判为已存在: {add1}"
+    assert dup_base == add1, f"已存在候选不应重复追加: {dup_base}"
+    assert dup_new == add1, f"已存在候选不应重复追加: {dup_new}"
 
 
 def test_own_agent_patterns_initialized_after_venv_creation(tmp_path):
