@@ -84,11 +84,6 @@ _REF_404_TTL_MAX = 300
 # 单进程负缓存常驻内存与命中率未实测 → <undecided: 10000 条常驻内存与 404 命中率实测>。
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
-# 孪生平台（同仓另一平台行）的编号空间与主平台不同：主平台 #67xx 在孪生侧可能
-# 只到 #38。该路径上「编号不存在」的 404 是永久事实（不会自愈），按 24h 落负
-# 缓存，避免 confirm-done 每 60s 重探同一缺失编号。只作用于外关前的存在性探针；
-# 通用读路径仍按 [_REF_404_TTL_MIN, _REF_404_TTL_MAX] 的短 TTL 回收，让新建编号/
-# 新授权能尽快重探。
 REF_404_PERMANENT_TTL = 24 * 60 * 60
 
 
@@ -134,7 +129,6 @@ def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
 
 def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
                      ttl: "int | None" = None) -> dict:
-    # 显式 TTL 供「永久缺失」语义（孪生编号探针）覆盖默认短 TTL；仍不低于下限。
     ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
@@ -669,8 +663,6 @@ class VcsApiClient:
         if isinstance(d, dict) and "error" not in d:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
-            # 上游明确 404 = ref_not_found：写入负缓存（落 1 条可归因告警）。
-            # quiet_404 + 显式 neg_cache_ttl 供「预期缺失」的孪生编号探针使用。
             return remember_ref_404(_rk, issue_number,
                                     str(d.get("detail", "") or ""),
                                     warn=not quiet_404, ttl=neg_cache_ttl)

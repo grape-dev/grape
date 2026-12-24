@@ -2176,15 +2176,11 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
             _m_p = parse_repo_key(_m_rk)[0]
             if _m_p != "github":
                 continue  # 只外关 github 孪生（旧口径，单向）
-            # 孪生平台编号空间与主平台不同（GitHub 侧编号远少于 GitCode），先校验
-            # 该编号确有镜像件再关闭；缺失是预期，记 skipped 而不是 failed。
             _attempted.add(_m_p)
             result[_m_p] = _try_close_issue_for_repo(
                 _m_rk, issue_number, user, require_mirrored_number=True)
     # 无绑定 → github 键保持 skipped
 
-    # message 只由主平台结果派生：孪生侧的编号空间差异/凭据问题不是调用方的错误，
-    # 否则主平台关闭成功后仍会回「Issue 关闭失败」误导调用方（Issue #6718）。
     _primary_out = result.get(_primary, "skipped")
     if _primary_out == "bot_token_failed":
         from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
@@ -2194,7 +2190,6 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
         # 只剩一个 failed 值、无任何提示。
         result["message"] = "Issue 关闭失败：仓库未配置可用凭据或上游拒绝，请检查仓库凭据与成员权限"
 
-    # skipped 是孪生编号未镜像的预期结果；按平台分桶留一条可巡检的计数。
     log.info(f"confirm-done: close result primary={_primary}:{_primary_out} "
              f"skipped={sum(1 for _p in _attempted if result.get(_p) == 'skipped')} "
              f"failed={sum(1 for _p in _attempted if result.get(_p) == 'failed')}")
@@ -2224,9 +2219,6 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
     def _close_with(token: str) -> str:
         client = VcsApiClient(provider, token, owner, repo)
         if require_mirrored_number:
-            # 编号映射校验先于 close：404 属预期（孪生编号空间不同），静默探针并
-            # 按 24h 永久负缓存落盘（TTL 内零上游调用）；存在时直接用返回的 state
-            # 做幂等判断，省一次 get_issue_state 往返。
             try:
                 info = client.get_issue(issue_number, quiet_404=True,
                                         neg_cache_ttl=REF_404_PERMANENT_TTL)
@@ -2255,7 +2247,6 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
                 log.info(f"confirm-done: {repo_key}#{issue_number} already closed, skipping")
                 return "skipped"
         else:
-            # 幂等检查：已 closed 则跳过
             try:
                 state = client.get_issue_state(issue_number)
                 if state == "closed":
@@ -2263,7 +2254,6 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
                     return "skipped"
             except Exception as e:
                 log.warning(f"confirm-done: get_issue_state {repo_key}#{issue_number} failed: {e}")
-                # 查询失败不阻断关闭尝试
         try:
             resp = client.close_issue(issue_number)
             if isinstance(resp, dict) and "error" not in resp:
