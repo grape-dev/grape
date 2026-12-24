@@ -121,6 +121,20 @@ const { pathToFileURL } = require('url');
       ),
       ['repo.code.read'],
     );
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      false,
+    );
+    decisions[mod.capabilityKey('org:acme/repo:B', 'repo.code.read')] = { allow: false, error: true, loading: false };
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      true,
+    );
+    decisions[mod.capabilityKey('org:acme/repo:B', 'repo.code.read')] = { allow: false, error: false, loading: true };
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      true,
+    );
   });
 
   const appDir = path.resolve(__dirname, '../../src/api/frontend/app');
@@ -282,6 +296,8 @@ const { pathToFileURL } = require('url');
       'org:team/repo:B|repo.code.push': false,
     };
     const puts = [];
+    const toasts = [];
+    const failCaps = new Set();
     const api = {
       get: async (url) => {
         if (url.includes('/authz/key-bindings')) return { items: bindings };
@@ -289,6 +305,7 @@ const { pathToFileURL } = require('url');
         if (url.startsWith('/authz/effective')) {
           const params = new URLSearchParams(url.split('?')[1] || '');
           const key = params.get('scope') + '|' + params.get('capability');
+          if (failCaps.has(params.get('capability'))) throw new Error('effective unavailable');
           return { allow: allowMap[key] === true };
         }
         return { items: [] };
@@ -308,7 +325,7 @@ const { pathToFileURL } = require('url');
     ]);
     const admin = useKeyAdmin({
       API: api, orgId, tokens, caps, call, t: (k) => k,
-      G: { app: { showToast: () => {} } }, orgNameOf: (x) => x, scopeLabel: (x) => x, setTab: () => {},
+      G: { app: { showToast: (msg) => toasts.push(msg) } }, orgNameOf: (x) => x, scopeLabel: (x) => x, setTab: () => {},
     });
     await admin.editKey('9');
     const orgRow = admin.keyRows.value[0];
@@ -335,6 +352,16 @@ const { pathToFileURL } = require('url');
     const rowA = admin.keyRows.value[1];
     await admin.selectAllKeyRow(rowA);
     assert.deepStrictEqual(rowA.capabilities, ['repo.code.read', 'repo.code.push']);
+
+    puts.length = 0;
+    toasts.length = 0;
+    failCaps.add('repo.code.push');
+    await admin.editKey('9');
+    const failedRow = admin.keyRows.value[1];
+    await admin.saveKeyRow(failedRow);
+    assert.strictEqual(puts.length, 0);
+    assert.deepStrictEqual(toasts, ['capability_check_failed']);
+
     delete global.localStorage;
     delete global.window;
     passed++;

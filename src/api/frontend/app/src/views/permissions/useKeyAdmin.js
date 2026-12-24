@@ -3,10 +3,13 @@ import { fetchEffective, subjectRef } from '../../lib/authzProjection.js'
 import {
   capabilityKey,
   capabilityState,
+  capabilitiesUnverified,
   currentUserId,
   filterGrantableCapabilities,
   keyRowScopes,
 } from './helpers.js'
+
+const MAX_EFFECTIVE_CONCURRENCY = 6
 
 /** 个人 API Key 授权编辑：加载绑定/范围、切换详情、保存/撤销授权。 */
 export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab }) {
@@ -23,6 +26,25 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   let keyRowSeq = 0
   let keyDecisionSeq = 0
   const keyPending = new Map()
+  let effectiveActive = 0
+  const effectiveWaiting = []
+  function limitedEffective(run) {
+    return new Promise((resolve, reject) => {
+      const attempt = () => {
+        if (effectiveActive >= MAX_EFFECTIVE_CONCURRENCY) {
+          effectiveWaiting.push(attempt)
+          return
+        }
+        effectiveActive += 1
+        Promise.resolve().then(run).then(resolve, reject).finally(() => {
+          effectiveActive -= 1
+          const next = effectiveWaiting.shift()
+          if (next) next()
+        })
+      }
+      attempt()
+    })
+  }
 
   function bindingCaps(b) {
     return Array.isArray(b && b.capabilities) ? b.capabilities : []
@@ -140,9 +162,11 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
         if (existing && !existing.loading && !existing.error) continue
         if (keyPending.has(key)) { tasks.push(keyPending.get(key)); continue }
         patchDecisions({ [key]: { allow: false, error: false, loading: true } })
-        const task = fetchEffective((url) => API.get(url), { subject, capability: code, scope })
+        const task = limitedEffective(() => (
+          seq !== keyDecisionSeq ? Promise.resolve(null) : fetchEffective((url) => API.get(url), { subject, capability: code, scope })
+        ))
           .then((decision) => {
-            if (seq !== keyDecisionSeq) return
+            if (seq !== keyDecisionSeq || !decision) return
             patchDecisions({
               [key]: {
                 allow: decision.allow === true && !decision.error,
@@ -219,8 +243,12 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
       : [`org:${row.org_id}`]
     const codes = keyCapsFor(row).map((c) => c.code)
+    const selected = row.capabilities || []
     await ensureDecisionsFor(scopes, codes)
-    const capabilities = filterGrantableCapabilities(keyDecisions.value, scopes, row.capabilities || [])
+    if (capabilitiesUnverified(keyDecisions.value, scopes, selected)) {
+      return G.app.showToast(t('capability_check_failed'))
+    }
+    const capabilities = filterGrantableCapabilities(keyDecisions.value, scopes, selected)
     try {
       for (const scope of scopes) {
         await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {

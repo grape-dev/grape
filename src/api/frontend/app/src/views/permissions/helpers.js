@@ -93,6 +93,16 @@ export function filterGrantableCapabilities(decisions, scopes, capabilities) {
   )
 }
 
+export function capabilitiesUnverified(decisions, scopes, capabilities) {
+  for (const code of capabilities || []) {
+    for (const scope of scopes || []) {
+      const decision = decisions && decisions[capabilityKey(scope, code)]
+      if (!decision || decision.loading || decision.error) return true
+    }
+  }
+  return false
+}
+
 export function currentUserId() {
   try {
     const token = localStorage.getItem('token') || ''
