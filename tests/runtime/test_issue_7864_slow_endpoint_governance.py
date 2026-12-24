@@ -165,7 +165,8 @@ def test_pipeline_window_uses_read_cursor_without_db_lock(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(pipeline_route, "_read_cursor",
+    assert type(pipeline_route._rt_db) is pipeline_route._DomainDbProxy
+    monkeypatch.setattr(pipeline_route, "_runtime_read_cursor",
                         lambda: contextlib.nullcontext(_Cursor()))
     monkeypatch.setattr(sm, "db_lock", _LockBoom())
     ordered, total, failed = pipeline_route._pipeline_window(
