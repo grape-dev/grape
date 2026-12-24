@@ -2965,78 +2965,27 @@ def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
             "code": 400, "message": "仅个人技能可复制为仓库技能"})
     target_owner, repo = _resolve_convert_target("repo", body.repo, user)
 
-    existing = _rt_skills.read_one_any(
-        "skill_id_repo_owner", (skill_name, target_owner))
-    if existing:
+    # 复制链只有一份实现（skill_personal）：读源包、写对象、落归属/版本/文件清单、
+    # 刷缓存、写审计。这里只做权限/scope 校验与 HTTP 语义映射（QA CS1-14）。
+    from src.domains.mgmt import skill_personal
+    res = skill_personal.ensure_repo_skill(int(skill_id), target_owner, user)
+    reason = str(res.get("reason") or "")
+    if not res.get("skill_id"):
+        status = {"storage_disabled": 503, "source_object_missing": 409,
+                  "conflict": 409, "upsert_failed": 502}.get(reason, 502)
+        message = {
+            "storage_disabled": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。",
+            "source_object_missing": "源技能包对象缺失（历史数据未迁移），无法复制",
+            "conflict": f"技能 {skill_name} 记录写入失败（同名冲突）",
+        }.get(reason, f"技能归属写入失败（{reason}）")
+        raise HTTPException(status_code=status, detail={"code": status, "message": message})
+    new_id = int(res["skill_id"])
+    if not res.get("copied"):
         return {"message": f"仓库已存在同名技能 {skill_name}，无需复制",
-                "skill_id": int(existing[0]), "target_skill_id": int(existing[0]),
+                "skill_id": new_id, "target_skill_id": new_id,
                 "copied": False, "scope": "repo", "repo": repo}
-
-    from src.domains.runtime.public import (
-        get_skill_storage, skill_key, zip_cache_put, mem_cache_invalidate)
-    from src.domains.mgmt.user.db import (
-        get_skill_object_key, upsert_skill_obs, get_skill_by_id)
-    storage = get_skill_storage()
-    if storage is None:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "message": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。"})
-    src_key = get_skill_object_key(int(skill_id))
-    if not src_key:
-        raise HTTPException(status_code=409, detail={
-            "code": 409, "message": "源技能包对象缺失（历史数据未迁移），无法复制"})
-    try:
-        src_bytes = storage.read_bytes(src_key)
-    except Exception as e:  # noqa: BLE001 - 存储读取失败按不可用处理
-        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能包读取失败: {e}"})
-    if not src_bytes:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "message": "源技能包对象缺失，复制失败"})
-
-    meta = get_skill_by_id(int(skill_id)) or {}
-    display_row = _rt_skills.read_one_any(
-        "skill_display_name_by_id", (int(skill_id),))
-    display_name = (display_row or [None])[0]
-    content_hash = hashlib.sha256(src_bytes).hexdigest()
-    dst_key = skill_key("repo", target_owner, skill_name)
-    storage.save_bytes(dst_key, src_bytes)
-    try:
-        new_id = upsert_skill_obs(
-            "repo", target_owner, skill_name, meta.get("agent_type") or "",
-            meta.get("description") or "", dst_key, str(user.get("id") or ""),
-            int(row[4] or 0), content_hash, display_name=display_name)
-    except Exception as e:  # noqa: BLE001 - 写入失败回滚新对象
-        try:
-            storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
-            from src.kernel.config import log as _log
-            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key}: {e}")
-        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能归属写入失败: {e}"})
-    if not new_id:
-        try:
-            storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
-            from src.kernel.config import log as _log
-            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key} (conflict)")
-        raise HTTPException(status_code=409, detail={
-            "code": 409, "message": f"技能 {skill_name} 记录写入失败（同名冲突）"})
-
-    try:
-        _record_skill_version(int(new_id), "1.0.0", "从个人技能复制为仓库技能", user)
-        _replace_skill_files(int(new_id), _list_zip_entries(src_bytes))
-    except Exception as e:  # noqa: BLE001 - 附加元数据失败不阻断主流程
-        from src.kernel.config import log as _log
-        _log.warning(f"skill copy-to-repo: detail metadata write failed: {e}")
-    zip_cache_put(dst_key, src_bytes, content_hash, int(new_id))
-    mem_cache_invalidate(dst_key)
-
-    from src.domains.mgmt.auth import audit as _skill_audit
-    _skill_audit.log_audit("skill_copied_to_repo", user_id=user_id,
-                           operator_id=user_id,
-                           detail={"source_skill_id": int(skill_id),
-                                   "target_skill_id": int(new_id),
-                                   "repo": repo})
     return {"message": f"技能 {skill_name} 已复制为仓库 {repo} 的技能",
-            "skill_id": int(new_id), "target_skill_id": int(new_id),
+            "skill_id": new_id, "target_skill_id": new_id,
             "copied": True, "scope": "repo", "repo": repo}
 
 

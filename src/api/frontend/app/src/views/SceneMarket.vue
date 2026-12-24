@@ -1195,6 +1195,24 @@ const isPersonal = computed(function () {
 })
 
 // ── 个人 Loop 仓库：编辑信息（含 AI 快速编辑）/ 删除 ──
+// 介绍槽位注册表（与后端 scenes.INTRO_SLOTS 同序同键）：标题与渲染都由它派生，
+// 新增/下线一段只改这里，避免前后端多处硬编码（QA CS1-11）。
+const INTRO_SLOTS = [
+  { key: 'scope', titleKey: 'slot_scope' },
+  { key: 'requirements', titleKey: 'config_requirements' },
+  { key: 'products', titleKey: 'slot_products' },
+  { key: 'review', titleKey: 'slot_review' },
+]
+function freshIntro() {
+  const out = {}
+  INTRO_SLOTS.forEach(function (sl) { out[sl.key] = '' })
+  return out
+}
+function introSlotsWithTitles() {
+  return INTRO_SLOTS.map(function (sl) {
+    return { key: sl.key, title: tt(sl.titleKey) }
+  })
+}
 const aiFilling = ref(false)
 const editCtx = reactive({
   open: false,
@@ -1202,7 +1220,7 @@ const editCtx = reactive({
   description: '',
   tagsArr: [],
   tagDraft: '',
-  intro: { scope: '', requirements: '', steps: '', products: '', review: '' },
+  intro: freshIntro(),
   catL1: '0',
   catL2: '0',
   aiPrompt: '',
@@ -1233,15 +1251,8 @@ const EDIT_MAX_TAGS = 6
 // AI 填写是后台作业：1.2s 轮询一次、90s 上限（后端作业保留 10 分钟）
 const AI_FILL_POLL_INTERVAL_MS = 1200
 const AI_FILL_POLL_MAX_MS = 90000
-// 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径）
-const editIntroSlots = computed(function () {
-  return [
-    { key: 'scope', title: tt('slot_scope') },
-    { key: 'requirements', title: tt('config_requirements') },
-    { key: 'products', title: tt('slot_products') },
-    { key: 'review', title: tt('slot_review') },
-  ]
-})
+// 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径，来自注册表）
+const editIntroSlots = computed(introSlotsWithTitles)
 function commitEditTag() {
   var v = String(editCtx.tagDraft || '').trim()
   editCtx.tagDraft = ''
@@ -1488,17 +1499,15 @@ const hasCustomRequirements = computed(function () {
   var intro = (detail.value && detail.value.intro) || {}
   return !!String(intro.requirements || '').trim()
 })
-// Loop 介绍卡（在上）：概述 / 适用范围 / 配置要求 / 关键步骤 / 交付物 / 评审点 / 依赖
+// Loop 介绍卡（在上）：概述 / 适用范围 / 配置要求 / 产出说明 / 人工评审点（四段注册表派生）
 const introCardSections = computed(function () {
   var intro = (detail.value && detail.value.intro) || {}
   var sections = [{ key: 'ov', title: tt('scene_intro'), text: fullSummary.value }]
-  if (intro.scope) sections.push({ key: 'scope', title: tt('slot_scope'), text: intro.scope })
-  if (String(intro.requirements || '').trim()) {
-    sections.push({ key: 'req', title: tt('config_requirements'), text: intro.requirements })
-  }
-  if (intro.products) sections.push({ key: 'products', title: tt('slot_products'), text: intro.products })
-  if (intro.review) sections.push({ key: 'review', title: tt('slot_review'), text: intro.review })
-  if (intro.depends) sections.push({ key: 'depends', title: tt('slot_depends'), text: intro.depends })
+  introSlotsWithTitles().forEach(function (sl) {
+    if (String(intro[sl.key] || '').trim()) {
+      sections.push({ key: sl.key, title: sl.title, text: intro[sl.key] })
+    }
+  })
   return sections
     .filter(function (x) {
       return String(x.text || '').trim()
@@ -1784,24 +1793,8 @@ const applyCtx = reactive({
   owner: '',
   repoName: '',
   workBranch: '',
-  branches: [],
-  showNewBranch: false,
-  newBranchName: '',
-  newBranchRef: '',
-  fields: [],
   busy: false,
 })
-const branchOpts = computed(() =>
-  applyCtx.branches.map(function (b) {
-    return { value: b.name, label: b.name + (b.protected ? ' 🔒' : '') }
-  })
-)
-const branchRefOpts = computed(() =>
-  applyCtx.branches.map(function (b) {
-    return { value: b.name, label: b.name }
-  })
-)
-const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
 
 function currentRepoFullName() {
   try {
@@ -1874,12 +1867,6 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.sceneName = sceneName || ''
   applyCtx.sceneNameError = ''
   applyCtx.isHwCloudScene = !!isHwCloudScene
-  applyCtx.workBranch = 'main' // 老代码语义：默认选中 main，分支列表回来后校正（含 catch 兜底，勿留空——select :value 空值匹配不到 option 会显示空白）
-  applyCtx.branches = [{ name: 'main' }]
-  applyCtx.showNewBranch = false
-  applyCtx.newBranchName = ''
-  applyCtx.newBranchRef = ''
-  applyCtx.fields = []
   applyCtx.busy = false
   applyCtx.repoSceneNames = []
   applyCtx.autoRenamed = false
@@ -1897,120 +1884,11 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
       applyCtx.sceneNameError = tt('apply_scene_name_conflict')
     }
   })
-  // 加载分支列表
-  G.API.get('/scenes/branches/' + owner + '/' + repoName)
-    .then(function (b) {
-      if (!applyCtx.open) return
-      applyCtx.branches = b && b.branches && b.branches.length ? b.branches : [{ name: 'main' }]
-      applyCtx.workBranch = applyCtx.branches.some(function (x) {
-        return x.name === 'main'
-      })
-        ? 'main'
-        : applyCtx.branches[0].name
-    })
-    .catch(function () {
-      // 分支列表拉取失败（如仓库 bot token 失效 502）：保留 main 兜底且必须选中，否则下拉显示空白
-      applyCtx.branches = [{ name: 'main' }]
-      applyCtx.workBranch = 'main'
-    })
-  // 华为云场景：注入 AK/SK 只读配置项
-  if (isHwCloudScene) {
-    G.API.get('/settings/credentials')
-      .then(function (credData) {
-        var hw = (credData && credData.huawei_cloud) || {}
-        addField('HUAWEICLOUD_SDK_AK', hw.ak || '', { readOnlyKey: true })
-        addField('HUAWEICLOUD_SDK_SK', hw.sk || '', { readOnlyKey: true })
-      })
-      .catch(function () {
-        addField('HUAWEICLOUD_SDK_AK', '', { readOnlyKey: true })
-        addField('HUAWEICLOUD_SDK_SK', '', { readOnlyKey: true })
-      })
-  }
+  // 分支与自定义配置不再由弹窗维护：工作分支由系统在应用时自动生成
   // weekly-09：无覆盖语义——每次应用都是全新场景，不再回填旧高级选项
 }
-function addField(name, value, opts) {
-  opts = opts || {}
-  var isSec = cfComputeIsSecret(name, opts.isSecret)
-  applyCtx.fields.push({
-    name: name || '',
-    value: value || '',
-    readOnlyKey: !!opts.readOnlyKey,
-    preset: !!opts.preset,
-    isSecret: isSec,
-    reveal: false,
-    scope: Array.isArray(opts.scope) ? opts.scope.slice() : [opts.scope || 'all'],
-    description: opts.description || '',
-  })
-}
-function fInputType(f) {
-  return f.readOnlyKey || f.isSecret ? 'password' : 'text'
-}
-function cfNameError(f) {
-  return !f.preset && G._cfNameError ? G._cfNameError(f.name) : ''
-}
-function scopeToggle(f, a) {
-  if (a === 'all') {
-    if (f.scope.indexOf('all') >= 0) f.scope = ['all']
-  } else {
-    var i = f.scope.indexOf('all')
-    if (i >= 0) f.scope.splice(i, 1)
-  }
-}
-function cfComputeIsSecret(name, isSecret) {
-  if (isSecret === true) return true
-  if (isSecret === false) return false
-  var up = (name || '').trim().toUpperCase()
-  return ['_KEY', '_SK', '_SECRET', '_TOKEN', '_PASSWORD', '_PWD', '_CREDENTIALS'].some(
-    function (s) {
-      return up.endsWith(s)
-    }
-  )
-}
-function createBranch() {
-  var branchName = (applyCtx.newBranchName || '').trim()
-  var refs = applyCtx.newBranchRef || 'main'
-  if (!branchName) {
-    G.app.showToast(td2('dashboard.branch_name_empty') || '分支名不能为空')
-    return
-  }
-  G.API.post('/scenes/branches/' + applyCtx.owner + '/' + applyCtx.repoName, {
-    branch_name: branchName,
-    refs: refs,
-  })
-    .then(function () {
-      G.app.showToast(td2('dashboard.branch_created') || '分支已创建')
-      return G.API.get('/scenes/branches/' + applyCtx.owner + '/' + applyCtx.repoName)
-    })
-    .then(function (b) {
-      applyCtx.branches = (b && b.branches) || []
-      applyCtx.workBranch = branchName
-      applyCtx.newBranchName = ''
-      applyCtx.showNewBranch = false
-    })
-    .catch(function (e) {
-      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || '创建失败')
-    })
-}
-function autoWorkBranch() {
-  // 工作分支由系统自动生成（应用后可在 Loop 界面查看/修改）
-  var base = String(applyCtx.sceneName || applyCtx.sceneId || 'loop')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40) || 'loop'
-  var stamp = new Date()
-  var pad = function (n) {
-    return (n < 10 ? '0' : '') + n
-  }
-  return (
-    'loop/' + base + '-' + String(stamp.getFullYear()).slice(2) + pad(stamp.getMonth() + 1) +
-    pad(stamp.getDate()) + pad(stamp.getHours()) + pad(stamp.getMinutes())
-  )
-}
 function confirmApply() {
-  // 应用弹窗不再展示自定义配置：提交空集合，服务端按「预设声明保护」保留模板预设项
-  var fields = []
+  // 应用弹窗当前只收场景名称；自定义配置与工作分支不再展示（服务端保留预设声明保护）
   // weekly-09：场景名称必填（空名/撞名时弹窗保留，改名重试）
   var sceneDisplayName = (applyCtx.sceneName || '').trim()
   if (!sceneDisplayName) {
@@ -2019,15 +1897,7 @@ function confirmApply() {
   }
   applyCtx.busy = true
   applyCtx.open = false
-  doApplyScene(
-    applyCtx.sceneId,
-    applyCtx.owner,
-    applyCtx.repoName,
-    applyCtx.workBranch || autoWorkBranch(),
-    fields,
-    sceneDisplayName,
-    false
-  )
+  doApplyScene(applyCtx.sceneId, applyCtx.owner, applyCtx.repoName, sceneDisplayName)
 }
 // ── 应用后凭据/缺件引导（Issue #5515）──
 // 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
@@ -2066,8 +1936,7 @@ function goPluginDetail(name) {
   applyGuideProceed = null
   if (name && G.app && typeof G.app.nav === 'function') G.app.nav('plugins', name)
 }
-function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName,
-                      syncSkills) {
+function doApplyScene(sceneId, owner, repoName, sceneDisplayName) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
   // 技能同步能力保留在后端；UI 当前不展示该勾选项，按「不同步」提交
   var reqBody = { display_name: sceneDisplayName || '', sync_skills: false }

@@ -3159,10 +3159,9 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     # 自定义 Loop 介绍：只写非空槽位；显式传空 dict 视为清空（改回市场默认介绍）
     intro_json: str | None = None
     if body.intro is not None:
+        # 槽位白名单走注册表（CS1-11）：只收前端可编辑的四段，避免游离子段写回
         _slots = {k: str(body.intro.get(k) or "").strip()
-                  for k in ("scope", "requirements", "steps", "products",
-                            "constraints", "review", "depends")
-                  if isinstance(body.intro, dict)}
+                  for k in INTRO_SLOTS if isinstance(body.intro, dict)}
         intro_json = json.dumps({k: v for k, v in _slots.items() if v}, ensure_ascii=False) \
             if any(_slots.values()) else ""
 
@@ -4936,6 +4935,127 @@ def _require_personal_scene_owner(scene: dict, user: dict, action: str) -> None:
             "code": 403, "message": f"只有个人 Loop 的属主可以{action}"})
 
 
+# ---- 复制 Loop 到个人仓库：技能同步 / 模板字段 / 建行 + 引用索引 / 审计 ----
+def _loop_source_meta(scene_id: str, repo_key: str) -> "tuple[str, int]":
+    """源 Loop 的图标与来源市场 id（展示字段缺失不阻断复制）。"""
+    try:
+        with _domain_cursor("mgmt") as c:
+            row = c.execute(
+                "SELECT coalesce(icon,''), coalesce(market_scene_id,0) FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND repo_key=? AND is_active=1 "
+                "ORDER BY updated_at DESC, id DESC LIMIT 1", (scene_id, repo_key)).fetchone()
+        if row:
+            return row[0] or "", int(row[1] or 0)
+    except Exception as e:  # noqa: BLE001 - 展示字段缺失不阻断复制
+        log.warning(f"copy_scene_to_personal: source meta read failed: {e}")
+    return "", 0
+
+
+def _loop_copy_skills(nodes: list, repo_key: str, uid: str, user: dict,
+                      copy_skills: bool) -> dict:
+    """按技能来源把节点技能复制成个人技能，返回分类结果并就地回写 node.skill_id。
+
+    官方市场技能保持引用；已是本人的个人技能跳过；其余（仓库技能）复制同名个人技能。
+    """
+    from src.domains.mgmt import skill_personal
+    from src.domains.mgmt.user.db import get_skill_by_id, resolve_skill_id
+
+    out = {"copied": [], "skipped": [], "official": [], "failed": []}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("skill") or "").strip()
+        if not name:
+            continue
+        sid = int(node.get("skill_id") or 0)
+        row = get_skill_by_id(sid) if sid else None
+        if not row:
+            resolved = resolve_skill_id(name, repo_key=repo_key, user_id=uid, allow_user=True)
+            row = get_skill_by_id(resolved) if resolved else None
+        scope = str((row or {}).get("scope") or "")
+        if scope == "official":
+            if row:
+                node["skill_id"] = int(row.get("id") or 0)
+            out["official"].append(name)
+            continue
+        if scope == "user" and str((row or {}).get("owner_id") or "") == uid:
+            if row:
+                node["skill_id"] = int(row.get("id") or 0)
+            out["skipped"].append(name)
+            continue
+        if not row or not copy_skills:
+            # 内置包 / 未登记技能 / 明确不复制：保持按名引用
+            node["skill_id"] = 0
+            continue
+        res = skill_personal.ensure_personal_skill(int(row.get("id") or 0), user)
+        if res.get("skill_id"):
+            node["skill_id"] = int(res["skill_id"])
+            out["copied" if res.get("copied") else "skipped"].append(name)
+        else:
+            out["failed"].append({"skill": name, "reason": res.get("reason") or "copy_failed"})
+    return out
+
+
+def _loop_market_template(src_market_id: int) -> dict:
+    """沿用来源市场模板的分类/标签/推荐模板/市场简介，避免个人仓库卡片信息缺失。"""
+    empty = {"cat": 0, "l1": 0, "l2": 0, "tags": "", "rec": "", "md": "", "icon": ""}
+    if not src_market_id:
+        return empty
+    try:
+        from src.domains.mgmt.user.db import get_scene_market_by_id
+        _m = get_scene_market_by_id(int(src_market_id)) or {}
+        return {"cat": int(_m.get("category_id") or 0),
+                "l1": int(_m.get("cat_l1_id") or 0), "l2": int(_m.get("cat_l2_id") or 0),
+                "tags": _m.get("tags") or "", "rec": _m.get("recommended_template") or "",
+                "md": _m.get("market_description") or "", "icon": _m.get("icon") or ""}
+    except Exception as e:  # noqa: BLE001 - 模板字段缺失只影响卡片外观
+        log.warning(f"copy_scene_to_personal: market template read failed: {e}")
+        return empty
+
+
+def _insert_personal_loop(*, name: str, display: str, src: dict, nodes: list, uid: str,
+                          username: str, icon: str, tpl: dict):
+    """写入个人 Loop 行（唯一索引冲突转 409）并重建技能引用索引。"""
+    from src.domains.mgmt.user.db import create_scene_market
+
+    try:
+        market_id = create_scene_market(
+            name=name, display_name=display,
+            description=src.get("description") or "", scope="user", repo_key="",
+            source_user_id=uid, nodes_json=json.dumps(nodes, ensure_ascii=False),
+            icon=icon, category_id=tpl["cat"] or 1, recommended_template=tpl["rec"],
+            onboarding=src.get("onboarding") or "repo-onboarding", created_by=username,
+            market_description=tpl["md"], cat_l1_id=tpl["l1"], cat_l2_id=tpl["l2"],
+            tags=_personal_tags(tpl["tags"]))
+    except Exception as e:  # noqa: BLE001 - 唯一索引冲突转 409
+        err = str(e).upper()
+        if "UNIQUE" in err or "DUPLICATE" in err:
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "message": f"个人 Loop 仓库里已有同名 Loop '{name}'"})
+        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+    try:
+        from src.domains.runtime.public import _rebuild_scene_skill_ref
+        _rebuild_scene_skill_ref(market_id, nodes, name, "")
+    except Exception as e:  # noqa: BLE001 - 引用索引失败不阻断（个人 Loop 不参与派发解析）
+        log.warning(f"copy_scene_to_personal: rebuild scene_skill_ref failed: {e}")
+    return market_id
+
+
+def _audit_loop_copy(uid: str, repo_key: str, scene_id: str, market_id: int, res: dict) -> None:
+    """复制 Loop 的审计（事件类型已在 auth/audit.EVENT_TYPES 登记）。"""
+    from src.domains.mgmt.auth import audit as _scene_audit
+    try:
+        _scene_audit.log_audit("scene_copied_to_personal",
+                               user_id=uid, operator_id=uid,
+                               detail={"source_repo": repo_key, "source_scene": scene_id,
+                                       "target_market_id": market_id,
+                                       "copied_skills": res["copied"],
+                                       "skipped_skills": res["skipped"],
+                                       "failed_skills": res["failed"]})
+    except Exception as e:  # noqa: BLE001 - 审计失败不回滚复制结果
+        log.warning(f"copy_scene_to_personal: audit failed: {e}")
+
+
 @router.post("/{scene_id}/copy-to-personal", operation_id="scenes_copy_to_personal",
              summary="Copy a loop into the personal loop repo",
              description="Copies the current repo loop into the caller's personal loop repo "
@@ -4951,10 +5071,7 @@ def copy_scene_to_personal(scene_id: str, body: CopySceneToPersonalRequest | Non
     需求口径：官方市场技能不复制（保持市场引用）；非官方技能在个人技能仓库补同名技能，
     同名已存在则跳过。源 Loop 不受影响。
     """
-    from src.domains.mgmt import skill_personal
     from src.domains.mgmt.pipeline_config import _query_scene_by_id
-    from src.domains.mgmt.user.db import (
-        create_scene_market, get_skill_by_id, resolve_skill_id)
     from src.api.deps import check_repo_access
 
     body = body or CopySceneToPersonalRequest()
@@ -4962,134 +5079,30 @@ def copy_scene_to_personal(scene_id: str, body: CopySceneToPersonalRequest | Non
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
     check_repo_access(user, repo_key)
-
     src = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not src:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"Loop '{scene_id}' 不存在"})
 
-    # 源 Loop 的展示字段（图标/市场模板来源）
-    src_icon, src_market_id = "", 0
-    try:
-        with _domain_cursor("mgmt") as c:
-            row = c.execute(
-                "SELECT coalesce(icon,''), coalesce(market_scene_id,0) FROM devops_pipeline_scene "
-                "WHERE scene_id=? AND repo_key=? AND is_active=1 "
-                "ORDER BY updated_at DESC, id DESC LIMIT 1", (scene_id, repo_key)).fetchone()
-        if row:
-            src_icon, src_market_id = row[0] or "", int(row[1] or 0)
-    except Exception as e:  # noqa: BLE001 - 展示字段缺失不阻断复制
-        log.warning(f"copy_scene_to_personal: source meta read failed: {e}")
-
     uid = str(user.get("id") or "")
     username = user.get("username") or ""
-
+    src_icon, src_market_id = _loop_source_meta(scene_id, repo_key)
     nodes = json.loads(json.dumps(src.get("nodes") or [], ensure_ascii=False))
-    copied_skills: list[str] = []
-    skipped_skills: list[str] = []
-    official_skills: list[str] = []
-    failed_skills: list[dict] = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        name = str(node.get("skill") or "").strip()
-        if not name:
-            continue
-        sid = int(node.get("skill_id") or 0)
-        row = get_skill_by_id(sid) if sid else None
-        if not row:
-            resolved = resolve_skill_id(name, repo_key=repo_key, user_id=uid, allow_user=True)
-            row = get_skill_by_id(resolved) if resolved else None
-        scope = str((row or {}).get("scope") or "")
-        if scope == "official":
-            # grape 技能市场的技能：保持市场引用，不进个人技能仓库
-            if row:
-                node["skill_id"] = int(row.get("id") or 0)
-            official_skills.append(name)
-            continue
-        if scope == "user" and str((row or {}).get("owner_id") or "") == uid:
-            if row:
-                node["skill_id"] = int(row.get("id") or 0)
-            skipped_skills.append(name)
-            continue
-        if not row:
-            # 内置包 / 未登记技能：保持按名引用，不做复制
-            node["skill_id"] = 0
-            continue
-        if not body.copy_skills:
-            node["skill_id"] = 0
-            continue
-        res = skill_personal.ensure_personal_skill(int(row.get("id") or 0), user)
-        if res.get("skill_id"):
-            node["skill_id"] = int(res["skill_id"])
-            if res.get("copied"):
-                copied_skills.append(name)
-            else:
-                skipped_skills.append(name)
-        else:
-            failed_skills.append({"skill": name, "reason": res.get("reason") or "copy_failed"})
+    res = _loop_copy_skills(nodes, repo_key, uid, user, bool(body.copy_skills))
 
-    taken = _personal_scene_names(uid)
-    name = _free_personal_name(body.name or src.get("name") or "", taken)
+    base_name = body.name or src.get("name") or ""
+    name = _free_personal_name(base_name, _personal_scene_names(uid))
     display = (body.display_name or src.get("display_name") or name).strip()[:40] or name
-    if name != (body.name or src.get("name") or ""):
+    if name != base_name:
         display = f"{display}（副本）"[:40]
 
-    # 市场模板来源：分类/标签/推荐模板/市场简介沿用，避免个人仓库卡片信息缺失
-    m_cat = 0
-    m_l1, m_l2, m_tags, m_rec, m_md = 0, 0, "", "", ""
-    if src_market_id:
-        try:
-            from src.domains.mgmt.user.db import get_scene_market_by_id
-            _m = get_scene_market_by_id(int(src_market_id)) or {}
-            m_cat = int(_m.get("category_id") or 0)
-            m_l1, m_l2 = int(_m.get("cat_l1_id") or 0), int(_m.get("cat_l2_id") or 0)
-            m_tags = _m.get("tags") or ""
-            m_rec = _m.get("recommended_template") or ""
-            m_md = _m.get("market_description") or ""
-            src_icon = src_icon or (_m.get("icon") or "")
-        except Exception as e:  # noqa: BLE001 - 模板字段缺失只影响卡片外观
-            log.warning(f"copy_scene_to_personal: market template read failed: {e}")
-
-    try:
-        market_id = create_scene_market(
-            name=name, display_name=display,
-            description=src.get("description") or "", scope="user", repo_key="",
-            source_user_id=uid, nodes_json=json.dumps(nodes, ensure_ascii=False),
-            icon=src_icon, category_id=m_cat or 1, recommended_template=m_rec,
-            onboarding=src.get("onboarding") or "repo-onboarding", created_by=username,
-            market_description=m_md, cat_l1_id=m_l1, cat_l2_id=m_l2, tags=_personal_tags(m_tags))
-    except Exception as e:  # noqa: BLE001 - 唯一索引冲突转 409
-        err = str(e).upper()
-        if "UNIQUE" in err or "DUPLICATE" in err:
-            raise HTTPException(status_code=409, detail={
-                "code": 409, "message": f"个人 Loop 仓库里已有同名 Loop '{name}'"})
-        raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
-
-    try:
-        from src.domains.runtime.public import _rebuild_scene_skill_ref
-        _rebuild_scene_skill_ref(market_id, nodes, name, "")
-    except Exception as e:  # noqa: BLE001 - 引用索引失败不阻断（个人 Loop 不参与派发解析）
-        log.warning(f"copy_scene_to_personal: rebuild scene_skill_ref failed: {e}")
-
-    from src.domains.mgmt.auth import audit as _scene_audit
-    try:
-        _scene_audit.log_audit("scene_copied_to_personal",
-                               user_id=uid, operator_id=uid,
-                               detail={"source_repo": repo_key, "source_scene": scene_id,
-                                       "target_market_id": market_id,
-                                       "copied_skills": copied_skills,
-                                       "skipped_skills": skipped_skills,
-                                       "official_skills": official_skills})
-    except Exception:  # noqa: BLE001 - 审计失败不回滚
-        pass
-
-    return {
-        "market_id": int(market_id), "name": name, "display_name": display,
-        "scope": "user", "source_repo": repo_key, "source_scene": scene_id,
-        "skills": {"copied": copied_skills, "skipped": skipped_skills,
-                   "official": official_skills, "failed": failed_skills},
-        "message": f"已复制到个人 Loop 仓库：{display}",
-    }
+    tpl = _loop_market_template(src_market_id)
+    market_id = _insert_personal_loop(
+        name=name, display=display, src=src, nodes=nodes, uid=uid, username=username,
+        icon=src_icon or tpl["icon"], tpl=tpl)
+    _audit_loop_copy(uid, repo_key, scene_id, market_id, res)
+    return {"market_id": market_id, "name": name, "display_name": display,
+            "skills": {"copied": res["copied"], "skipped": res["skipped"],
+                       "official": res["official"], "failed": res["failed"]}}
 
 
 class SceneAiFillRequest(BaseModel):
@@ -5112,6 +5125,10 @@ _TARGET_LABEL = {
     "products": "介绍的「交付物」（intro.products）",
     "review": "介绍的「人工评审点」（intro.review）",
 }
+#: 介绍槽位注册表（单一事实源）：生成提示词、落库校验、前端渲染同序同键。
+#: 说明口径变更时只改这里 + 前端 `INTRO_SLOTS`，不要再散落硬编码。
+INTRO_SLOTS = ("scope", "requirements", "products", "review")
+
 # AI 填写字段上限（五源登记：① 与既有 skills ai-fill 同口径 ② 前端 .me-cnt 计数一致
 # ③ 场景详情卡片的展示宽度 ④ intro 四段在卡片内单行渲染的行数上限 ⑤ 模型输出预算）
 _SCENE_AI_DESC_MAX = 400          # 简介（与 skills ai-fill 一致）
@@ -5123,12 +5140,28 @@ _SCENE_AI_TAG_ITEM_MAX = 20       # 单个标签字数
 _SCENE_AI_TARGET_MAX = 40         # 聚焦目标词的字数上限
 
 
-def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
-    """生成 Loop 元信息（同步核心函数，只被异步作业调用）。
+def _scene_category_lines() -> "tuple[list, dict]":
+    """取一次分类树，返回 (提示词行, {l1: {l2...}})；缺失时为空（不阻断生成）。"""
+    lines: list[str] = []
+    valid: dict[int, set[int]] = {}
+    try:
+        from src.domains.mgmt.user.db import list_scene_categories
+        for c in list_scene_categories() or []:
+            cid = int(c.get("id") or 0)
+            kids = c.get("children") or []
+            valid[cid] = {int(k.get("id") or 0) for k in kids}
+            if kids:
+                lines.append(f"- {c.get('id')}={c.get('name')}；"
+                             f"子领域 " + "、".join(f"{k.get('id')}={k.get('name')}" for k in kids))
+            else:
+                lines.append(f"- {c.get('id')}={c.get('name')}")
+    except Exception:  # noqa: BLE001 - 分类树缺失不阻断生成
+        return [], {}
+    return lines, valid
 
-    QA A4（PR #4659）：新增开放接口要求 <200ms 返回，而这里是一次 2–4s 的 LLM 调用，
-    因此对外只暴露「提交作业 + 轮询结果」两个端点，本函数不作为 HTTP 入口。
-    """
+
+def _ai_fill_skill_lines(body: SceneAiFillRequest) -> list[str]:
+    """节点技能 → 提示词行（agent:显示名，去重保序）。"""
     from src.domains.runtime.public import read_one_any
 
     skills: list[str] = []
@@ -5142,20 +5175,20 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
         row = read_one_any("skill_display_name_official", (name,))
         label = (row or [None])[0] or name
         skills.append(f"{agent or '-'}:{label}")
-    cat_lines = []
-    try:
-        from src.domains.mgmt.user.db import list_scene_categories
-        for c in list_scene_categories() or []:
-            kids = c.get("children") or []
-            if kids:
-                cat_lines.append(f"- {c.get('id')}={c.get('name')}；"
-                                 f"子领域 " + "、".join(f"{k.get('id')}={k.get('name')}" for k in kids))
-            else:
-                cat_lines.append(f"- {c.get('id')}={c.get('name')}")
-    except Exception:  # noqa: BLE001 - 分类树缺失不阻断生成
-        cat_lines = []
+    return skills
 
-    prompt = (
+
+def _ai_fill_prompt(body: SceneAiFillRequest, skills: list[str], cat_lines: list[str]) -> str:
+    """构造 AI 填写提示词（字段口径与上限全部来自具名常量）。"""
+    target = (body.target or "").strip()
+    target_line = ""
+    if target not in ("", "all"):
+        label = _TARGET_LABEL.get(target, target[:_SCENE_AI_TARGET_MAX])
+        target_line = f"本次只重写：{label}，其它字段留空\n"
+    instruction_line = ""
+    if (body.instruction or "").strip():
+        instruction_line = f"补充要求：{body.instruction.strip()[:_SCENE_AI_INSTRUCTION_MAX]}\n"
+    return (
         "你是 Loop（流水线场景）详情页的信息编辑。请阅读下面的 Loop 配置，只输出一个 JSON 对象，"
         "不要代码块、不要解释。\n"
         "行文规范：\n"
@@ -5167,7 +5200,7 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
         f"- display_name: 不超过 {_SCENE_AI_NAME_MAX} 字的中文名称，体现业务结果而非节点名\n"
         f"- description: {_SCENE_AI_DESC_MAX} 字以内的简介，2-4 句\n"
         f"- tags: 最多 {_SCENE_AI_TAG_MAX} 个中文标签\n"
-        f"- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），"
+        "- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），"
         f"各不超过 {_SCENE_AI_INTRO_MAX} 字：\n"
         "  · scope=适用范围：2 句内，写清覆盖哪类项目与触发，再用一句说明不做什么\n"
         "  · requirements=配置要求：**只列用户必须自己准备的外部凭据**，一行一项，"
@@ -5180,23 +5213,57 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
         "- 以上各行都用换行分隔，**禁止使用冒号或顿号的解释式写法**（不要写「名称：说明」），"
         "需要补充用途时用括号写在名称后面\n"
         "- cat_l1_id / cat_l2_id: 从分类清单里选最贴近的一项，无法判断则填 0\n"
-        f"分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
+        "分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
         f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
         f"description={body.description or '-'}\n"
-        f"节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
-        + (f"补充要求：{body.instruction.strip()[:_SCENE_AI_INSTRUCTION_MAX]}\n"
-           if (body.instruction or "").strip() else "")
-        + (f"本次只重写：{_TARGET_LABEL.get((body.target or '').strip(),
-                                              (body.target or '').strip()[:_SCENE_AI_TARGET_MAX])}，"
-           "其它字段留空\n" if (body.target or "").strip() not in ("", "all") else "")
+        "节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
+        + instruction_line + target_line
         + "只输出 JSON：{\"display_name\": \"\", \"description\": \"\", \"tags\": [], "
           "\"intro\": {\"scope\": \"\", \"requirements\": \"\", "
           "\"products\": \"\", \"review\": \"\"}, \"cat_l1_id\": 0, \"cat_l2_id\": 0}"
     )
+
+
+def _ai_fill_normalize(data: dict, valid_l2: dict) -> dict:
+    """模型输出归一：长度上限、去重、分类落树；空结果由调用方转 502。"""
+    display = str(data.get("display_name") or "").strip()[:_SCENE_AI_NAME_MAX]
+    desc = str(data.get("description") or "").strip()[:_SCENE_AI_DESC_MAX]
+    tags: list[str] = []
+    for t in (data.get("tags") if isinstance(data.get("tags"), list) else []):
+        t = str(t or "").strip()
+        if t and t not in tags:
+            tags.append(t[:_SCENE_AI_TAG_ITEM_MAX])
+        if len(tags) >= _SCENE_AI_TAG_MAX:
+            break
+    intro_in = data.get("intro") if isinstance(data.get("intro"), dict) else {}
+    intro_out = {}
+    for _k in INTRO_SLOTS:
+        _v = str(intro_in.get(_k) or "").strip()
+        if _v:
+            intro_out[_k] = _v[:_SCENE_AI_INTRO_MAX]
+    l1, l2 = int(data.get("cat_l1_id") or 0), int(data.get("cat_l2_id") or 0)
+    if l1 or l2:
+        if l1 not in valid_l2:
+            l1, l2 = 0, 0
+        elif l2 and l2 not in valid_l2.get(l1, set()):
+            l2 = 0
+    return {"display_name": display, "description": desc, "tags": tags,
+            "intro": intro_out, "cat_l1_id": l1, "cat_l2_id": l2}
+
+
+def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
+    """生成 Loop 元信息（同步核心函数，只被异步作业调用）。
+
+    QA A4（PR #4659）：新增开放接口要求 <200ms 返回，而这里是一次 2–4s 的 LLM 调用，
+    因此对外只暴露「提交作业 + 轮询结果」两个端点，本函数不作为 HTTP 入口。
+    """
     from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError, LLMRequestError,
                                 chat_completion_result)
+
+    skills = _ai_fill_skill_lines(body)
+    cat_lines, valid_l2 = _scene_category_lines()
+    prompt = _ai_fill_prompt(body, skills, cat_lines)
     try:
-        # 预算沿用 kernel/llm.py 的 AI_FILL_MAX_TOKENS（过小会把 JSON 截断成空结果 → 502）
         result = chat_completion_result(prompt, max_tokens=AI_FILL_MAX_TOKENS,
                                         caller="scenes.ai_fill")
     except LLMConfigError as e:
@@ -5206,50 +5273,17 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"AI 填写失败: {e}"})
 
     raw = getattr(result, "text", "") or ""
-    data: dict = {}
     try:
         m = re.search(r"\{.*\}", raw, re.S)
         data = json.loads(m.group(0)) if m else {}
     except Exception:  # noqa: BLE001 - 模型输出非严格 JSON 时按空结果处理
         data = {}
-    display = str(data.get("display_name") or "").strip()[:_SCENE_AI_NAME_MAX]
-    desc = str(data.get("description") or "").strip()[:_SCENE_AI_DESC_MAX]
-    tags_in = data.get("tags") if isinstance(data.get("tags"), list) else []
-    tags = []
-    for t in tags_in:
-        t = str(t or "").strip()
-        if t and t not in tags:
-            tags.append(t[:_SCENE_AI_TAG_ITEM_MAX])
-        if len(tags) >= _SCENE_AI_TAG_MAX:
-            break
-    intro_in = data.get("intro") if isinstance(data.get("intro"), dict) else {}
-    intro_out = {}
-    for _k in ("scope", "requirements", "steps", "products", "review"):
-        _v = str(intro_in.get(_k) or "").strip()
-        if _v:
-            intro_out[_k] = _v[:_SCENE_AI_INTRO_MAX]
-    if not display and not desc and not intro_out:
+    out = _ai_fill_normalize(data, valid_l2)
+    if not out["display_name"] and not out["description"] and not out["intro"]:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 未返回可用内容，请补充配置或稍后重试"})
-    # 分类建议必须落在现有分类树上，否则一律回 0（前端下拉不接受无效 id）
-    l1, l2 = int(data.get("cat_l1_id") or 0), int(data.get("cat_l2_id") or 0)
-    if l1 or l2:
-        valid_l2: dict[int, set[int]] = {}
-        try:
-            from src.domains.mgmt.user.db import list_scene_categories
-            for c in list_scene_categories() or []:
-                valid_l2[int(c.get("id") or 0)] = {int(k.get("id") or 0)
-                                                  for k in (c.get("children") or [])}
-        except Exception:  # noqa: BLE001 - 分类树缺失时清空建议
-            valid_l2 = {}
-        if l1 not in valid_l2:
-            l1 = 0
-        if not l1 or (l2 and l2 not in valid_l2.get(l1, set())):
-            l2 = 0 if not l1 or l2 not in valid_l2.get(l1, set()) else l2
-    return {"display_name": display, "description": desc, "tags": tags,
-            "intro": intro_out,
-            "cat_l1_id": l1, "cat_l2_id": l2,
-            "model": getattr(result, "model", "") or ""}
+    out["model"] = getattr(result, "model", "") or ""
+    return out
 
 
 @router.post("/market/ai-fill", operation_id="scenes_market_ai_fill",

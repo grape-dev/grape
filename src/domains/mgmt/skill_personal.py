@@ -111,39 +111,20 @@ def _zip_from_local_skill_dir(row: dict) -> bytes:
     return buf.getvalue()
 
 
-def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
-                           user: dict) -> dict:
-    from src.domains.mgmt.user.db import (
-        get_skill_by_id, get_skill_object_key, upsert_skill_obs)
-    from src.domains.runtime.public import (
-        get_skill_storage, skill_key, zip_cache_put, mem_cache_invalidate, read_one_any,
-        exec_any)
-    from src.kernel.id_gen import uuid7_str
-    from datetime import datetime
+def _target_skill_id(skill_name: str, target_scope: str, target_owner: str, user: dict) -> int:
+    """目标 scope 里是否已有同名技能；有则返回其 id（幂等复用），无则 0。"""
+    from src.domains.runtime.public import read_one_any
 
-    row = get_skill_by_id(int(skill_id)) or {}
-    skill_name = str(row.get("skill_name") or "").strip()
-    if not skill_name:
-        return {"skill_id": 0, "skill_name": "", "scope": target_scope, "copied": False,
-                "reason": "missing_skill"}
-
-    owner = target_owner or ""
-    if not owner:
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "no_owner"}
     if target_scope == "user":
-        existing = find_personal_skill(skill_name, user)
-    else:
-        _row = read_one_any("skill_id_repo_owner", (skill_name, owner))
-        existing = int(_row[0]) if _row and _row[0] else 0
-    if existing:
-        return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "exists"}
+        return find_personal_skill(skill_name, user)
+    _row = read_one_any("skill_id_repo_owner", (skill_name, target_owner))
+    return int(_row[0]) if _row and _row[0] else 0
 
-    storage = get_skill_storage()
-    if storage is None:
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "storage_disabled"}
+
+def _read_source_payload(skill_id: int, row: dict, storage) -> bytes:
+    """取源技能包字节；对象键缺失时回落到本地快照打包（官方技能就是这样落盘的）。"""
+    from src.domains.mgmt.user.db import get_skill_object_key
+
     src_key = get_skill_object_key(int(skill_id))
     payload = b""
     if src_key:
@@ -153,67 +134,117 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
             log.warning(f"skill_personal: read source package failed id={skill_id}: {exc}")
             payload = b""
     if not payload:
-        # 官方技能没有对象键（由场景同步落到本地 .grape/skills）——从本地快照打包
         payload = _zip_from_local_skill_dir(row)
-    if not payload:
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "source_object_missing"}
+    return payload
+
+
+def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes,
+                   target_scope: str, target_owner: str, user: dict,
+                   storage) -> "tuple[int, str, str]":
+    """写目标对象并落归属行，返回 ``(new_id, dst_key, reason)``；失败时 new_id=0。"""
+    from src.domains.mgmt.user.db import upsert_skill_obs
+    from src.domains.runtime.public import read_one_any, skill_key
 
     content_hash = hashlib.sha256(payload).hexdigest()
-    # 个人技能的对象键 scope 段是 custom（owner 段放用户 id），不是 "user"
-    # 个人档对象键 scope 段是 custom；仓库档是 repo
-    dst_key = (skill_key("custom", owner, skill_name) if target_scope == "user"
-               else skill_key("repo", owner, skill_name))
+    # 个人技能的对象键 scope 段是 custom（owner 段放用户 id）；仓库档是 repo
+    dst_key = (skill_key("custom", target_owner, skill_name) if target_scope == "user"
+               else skill_key("repo", target_owner, skill_name))
     storage.save_bytes(dst_key, payload)
     display_row = read_one_any("skill_display_name_by_id", (int(skill_id),))
     display_name = (display_row or [None])[0]
     try:
         new_id = upsert_skill_obs(
-            target_scope, owner, skill_name, row.get("agent_type") or "",
-            row.get("description") or "", dst_key, str(user.get("id") or ""), 0,
-            content_hash, display_name=display_name)
+            target_scope, target_owner, skill_name, row.get("agent_type") or "",
+            row.get("description") or "", dst_key, str(user.get("id") or ""),
+            int(row.get("category_id") or 0), content_hash, display_name=display_name)
     except Exception as exc:  # noqa: BLE001 - 写入失败回滚新对象
-        try:
-            storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
-            pass
+        _rollback_object(storage, dst_key)
         log.warning(f"skill_personal: upsert failed id={skill_id}: {exc}")
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "upsert_failed"}
+        return 0, dst_key, "upsert_failed"
     if not new_id:
-        try:
-            storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001
-            pass
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "conflict"}
+        _rollback_object(storage, dst_key)
+        return 0, dst_key, "conflict"
+    return int(new_id), dst_key, ""
+
+
+def _rollback_object(storage, dst_key: str) -> None:
+    """写入失败时删掉刚落的对象，避免留下孤儿包。"""
+    try:
+        storage.delete_object(dst_key)
+    except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+        pass
+
+
+def _write_skill_detail(new_id: int, payload: bytes, target_scope: str, user: dict) -> None:
+    """补版本行与文件清单；附加元数据失败不影响包本体（只告警）。"""
+    from src.domains.runtime.public import exec_any
+    from src.kernel.id_gen import uuid7_str
+    from datetime import datetime
 
     try:
         exec_any("skill_version_insert", (
-            uuid7_str(), int(new_id), VERSION_INITIAL, "从仓库技能复制到个人技能" if target_scope == "user" else "从个人技能复制到仓库技能",
+            uuid7_str(), int(new_id), VERSION_INITIAL,
+            "从仓库技能复制到个人技能" if target_scope == "user" else "从个人技能复制到仓库技能",
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             str(user.get("username") or user.get("id") or "")[:120]))
-        entries = _zip_entries(payload)
-        if entries:
-            for path, size in entries:
-                exec_any("skill_file_insert", (uuid7_str(), int(new_id), path, int(size)))
+        for path, size in _zip_entries(payload):
+            exec_any("skill_file_insert", (uuid7_str(), int(new_id), path, int(size)))
     except Exception as exc:  # noqa: BLE001 - 附加元数据失败不阻断主流程
         log.warning(f"skill_personal: metadata write failed id={new_id}: {exc}")
-    zip_cache_put(dst_key, payload, content_hash, int(new_id))
-    mem_cache_invalidate(dst_key)
 
+
+def _announce_copy(skill_id: int, new_id: int, skill_name: str, payload: bytes,
+                   dst_key: str, target_scope: str, target_owner: str, user: dict) -> None:
+    """刷缓存并写审计（归属用真实用户 id：repo 档 owner 是 repo_key，不能当操作人）。"""
+    from src.domains.runtime.public import zip_cache_put, mem_cache_invalidate
+
+    zip_cache_put(dst_key, payload, hashlib.sha256(payload).hexdigest(), int(new_id))
+    mem_cache_invalidate(dst_key)
     try:
         from src.domains.mgmt.auth import audit as _audit
-        # 归属口径：user_id/operator_id 必须是真实用户 id；repo 档的 owner 是 repo_key，
-        # 直接写会把仓库 key 记成操作人（QA C3）。user 缺失时才退回 owner。
-        _actor = str((user or {}).get("id") or owner) if isinstance(user, dict) else str(owner)
+        _actor = str((user or {}).get("id") or target_owner) if isinstance(user, dict) else str(target_owner)
         _audit.log_audit("skill_copied_to_personal" if target_scope == "user"
-                             else "skill_copied_to_repo", user_id=_actor, operator_id=_actor,
+                         else "skill_copied_to_repo", user_id=_actor, operator_id=_actor,
                          detail={"source_skill_id": int(skill_id),
                                  "target_skill_id": int(new_id),
                                  "skill_name": skill_name})
     except Exception:  # noqa: BLE001 - 审计失败不回滚
         pass
-    log.info(f"skill_personal: copied skill {skill_name} ({skill_id} -> {new_id}) owner={owner}")
-    return {"skill_id": int(new_id), "skill_name": skill_name, "scope": target_scope,
+    log.info(f"skill_personal: copied skill {skill_name} ({skill_id} -> {new_id}) owner={target_owner}")
+
+
+def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
+                           user: dict) -> dict:
+    """把技能复制到目标 scope（幂等）。编排读源 → 写包 → 补元数据 → 缓存/审计。"""
+    from src.domains.mgmt.user.db import get_skill_by_id
+    from src.domains.runtime.public import get_skill_storage
+
+    def _fail(skill_name: str, reason: str) -> dict:
+        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
+                "copied": False, "reason": reason}
+
+    row = get_skill_by_id(int(skill_id)) or {}
+    skill_name = str(row.get("skill_name") or "").strip()
+    if not skill_name:
+        return _fail("", "missing_skill")
+    if not target_owner:
+        return _fail(skill_name, "no_owner")
+    existing = _target_skill_id(skill_name, target_scope, target_owner, user)
+    if existing:
+        return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
+                "copied": False, "reason": "exists"}
+    storage = get_skill_storage()
+    if storage is None:
+        return _fail(skill_name, "storage_disabled")
+    payload = _read_source_payload(int(skill_id), row, storage)
+    if not payload:
+        return _fail(skill_name, "source_object_missing")
+    new_id, dst_key, reason = _write_package(
+        int(skill_id), row, skill_name, payload, target_scope, target_owner, user, storage)
+    if not new_id:
+        return _fail(skill_name, reason)
+    _write_skill_detail(new_id, payload, target_scope, user)
+    _announce_copy(int(skill_id), new_id, skill_name, payload, dst_key,
+                   target_scope, target_owner, user)
+    return {"skill_id": new_id, "skill_name": skill_name, "scope": target_scope,
             "copied": True, "reason": ""}
