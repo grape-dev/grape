@@ -2350,9 +2350,12 @@ async def flush_aggregates() -> Dict[str, int]:
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
-        if g.get("escalated_ids") and (did_send or int(stats.get("failed") or 0) <= before_failed):
-            _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
-                                            g.get("rule_name"), "", now_iso)
+        if g.get("escalated_ids"):
+            if did_send:
+                _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
+            elif int(stats.get("failed") or 0) <= before_failed:
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
     return stats
 
 

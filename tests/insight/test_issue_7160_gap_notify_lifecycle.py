@@ -686,6 +686,20 @@ def test_aggregate_escalation_keeps_channel_severity_and_marks_escalated(monkeyp
         return True
 
     monkeypatch.setattr(al, "_send_event_text", _fake_send)
+    marks = []
+    orig_mark_escalated = al._mark_escalated
+    orig_mark_undeliverable = al._mark_escalation_undeliverable
+
+    def _record_escalated(ids, now_iso):
+        marks.append("escalated")
+        return orig_mark_escalated(ids, now_iso)
+
+    def _record_undeliverable(ids, rule_name, dim_key, now_iso):
+        marks.append("undeliverable")
+        return orig_mark_undeliverable(ids, rule_name, dim_key, now_iso)
+
+    monkeypatch.setattr(al, "_mark_escalated", _record_escalated)
+    monkeypatch.setattr(al, "_mark_escalation_undeliverable", _record_undeliverable)
     al._policy.AGGREGATOR.clear()
     try:
         s = _notify(esc)
@@ -703,5 +717,6 @@ def test_aggregate_escalation_keeps_channel_severity_and_marks_escalated(monkeyp
         assert "升级" in sent[0]["text"] and "critical" in sent[0]["text"], sent
         row = _events(rule_name="runtime_silent", dim_key=dim)[0]
         assert (row["escalated_at"] or "").strip(), row
+        assert marks == ["escalated"], marks
     finally:
         al._policy.AGGREGATOR.clear()
