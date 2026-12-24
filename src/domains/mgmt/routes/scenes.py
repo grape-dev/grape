@@ -634,6 +634,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
 
     from src.api.scene_targets import _attach_node_scope_checks
     result = []
+    _scope_cache: dict = {}
+    _skill_display_cache: dict = {}
     for s in scene_list:
         # get_scenes 已返回 nodes，直接用；DB 查不到的（official 模板）回退 get_pipeline_config
         nodes = s.get("nodes")
@@ -653,13 +655,17 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                     n["skill_display_name"] = ""
                 continue
             _sid = n.get("skill_id") or 0
-            n["skill_display_name"] = resolve_node_skill_display(
-                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
-                allow_user=False)
+            _display_key = (_sk, _sid)
+            if _display_key not in _skill_display_cache:
+                _skill_display_cache[_display_key] = resolve_node_skill_display(
+                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                    allow_user=False)
+            n["skill_display_name"] = _skill_display_cache[_display_key]
         # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
         # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(
-            cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx)
+            cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx,
+            cache=_scope_cache)
         # Issue #5486：组织场景输出 scene 级 ready + 缺失技能清单（与建单预检同源判据），
         # 供前端置灰不可选；普通场景 ready 恒 True，行为不变。
         _ready, _missing_skills = True, []

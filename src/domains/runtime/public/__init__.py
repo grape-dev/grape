@@ -10816,6 +10816,7 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
+skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 # 租约续期（progress/status/attach/renew 心跳）与运行代际围栏（409 stale_run）。
 renew_takeover_lease = _takeover_impl.renew_takeover_lease

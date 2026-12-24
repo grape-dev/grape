@@ -39,14 +39,15 @@ REASON_SKILL_UNRESOLVABLE = "skill_unresolvable"
 
 
 def _attach_node_scope_checks(nodes: list, repo_key: str,
-                             scene_id: str = "", operator_id="") -> list:
+                             scene_id: str = "", operator_id="",
+                             cache: dict | None = None) -> list:
     """为场景节点附加 resolvable/scope_check（Issue #1721，纯增量）。
 
     复制每个节点后附加字段，确保不修改 get_pipeline_config 的缓存对象。
     同一响应内按 skill_id/技能名/身份缓存判定结果，避免重复节点触发多次查询。
     """
     result = []
-    _cache: dict = {}
+    _cache: dict = cache if cache is not None else {}
     for node in nodes or []:
         if not isinstance(node, dict):
             result.append(node)
