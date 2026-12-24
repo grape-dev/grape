@@ -606,7 +606,7 @@
     <!-- ═══ 编辑个人 Loop：结构与技能详情页【编辑信息】一致（卡片分区 + 每节/每段 AI） ═══ -->
     <AGDrawer
       :open="editCtx.open"
-      :title="tt('loop_edit') + (detail.name ? ' — ' + detail.name : '')"
+      :title="editDrawerTitle"
       :subtitle="tt('loop_tab_personal')"
       xwide
       @close="editCtx.open = false"
@@ -1212,6 +1212,11 @@ const editCtx = reactive({
   aiNote: '',
 })
 // 分类下拉（与技能详情页编辑信息同口径：一级/二级联动）
+// 抽屉标题：detail 可能为 null（抽屉关着也会渲染标题表达式），必须兜空
+const editDrawerTitle = computed(function () {
+  const d = detail.value || {}
+  return tt('loop_edit') + (d.name ? ' — ' + d.name : '')
+})
 const editL1Opts = computed(function () {
   return (catTree.value || []).map(function (c) {
     return { value: String(c.id), label: c.name }
