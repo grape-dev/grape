@@ -7,7 +7,7 @@ import logging
 import os
 from typing import Any
 
-from .config import IP_HASH_BYTES, IP_HASH_ITERATIONS
+from .config import IP_HASH_BYTES, IP_HASH_CACHE_SIZE, IP_HASH_ITERATIONS
 
 log = logging.getLogger("devops-bot")
 _KEY_WARNED = False
@@ -47,7 +47,7 @@ def mask_ip(value: Any) -> str:
     return ":".join(address.exploded.split(":")[:3]) + "::/48"
 
 
-@functools.lru_cache(maxsize=2048)
+@functools.lru_cache(maxsize=IP_HASH_CACHE_SIZE)
 def _ip_digest(text: str, key: bytes) -> str:
     return hashlib.pbkdf2_hmac(
         "sha256",

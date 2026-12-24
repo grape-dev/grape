@@ -12,7 +12,7 @@ Primary source rationale:
 - write retries 5 from src/kernel/cross_write.py:23
 - queue drain 60 seconds from src/kernel/chat_queue_metrics.py:70
 - query value items 100 from src/api/git_repo_api.py
-- audit ip hash 16 bytes / 120000 iterations from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
+- audit ip hash 16 bytes / 120000 iterations / 2048-entry LRU from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
 """
 from __future__ import annotations
 
@@ -62,3 +62,4 @@ QUEUE_BATCH_SIZE = _env_int("GRAPE_AUDIT_QUEUE_BATCH_SIZE", 200)
 
 IP_HASH_ITERATIONS = _env_int("GRAPE_AUDIT_IP_HASH_ITERATIONS", 120000)
 IP_HASH_BYTES = _env_int("GRAPE_AUDIT_IP_HASH_BYTES", 16)
+IP_HASH_CACHE_SIZE = _env_int("GRAPE_AUDIT_IP_HASH_CACHE_SIZE", 2048)
