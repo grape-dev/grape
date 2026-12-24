@@ -2636,6 +2636,9 @@ _ORG_TEXT_COLS = (
 ) + tuple((_t, "org_id") for _t in _ORG_ID_TABLES)
 
 
+_ORG_TEXT_MIGRATION_VERSION = "202611190100"
+
+
 def _widen_mysql_org_ids(conn=None) -> int:
     """MySQL 侧 org 域列字符串化 + 哨兵 0 → ''（D105 第三批，升级库专用）。
 
