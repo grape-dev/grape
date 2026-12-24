@@ -3,6 +3,7 @@
   "no_attachments": "No attachments",
   "upload_attach": "Upload attachment",
   "attach_load_failed": "Failed to load attachments",
+  "desc_load_failed": "Failed to load description",
   "deploy_hint": "Deploy URL (optional)",
   "deploy_placeholder": "https://...",
   "detail_title": "Requirement Detail",

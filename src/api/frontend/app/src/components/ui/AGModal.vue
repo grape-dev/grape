@@ -44,7 +44,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -57,7 +57,15 @@ const props = defineProps({
 defineEmits(['close'])
 
 const langVer = ref(0)
-try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) { /* ignore */ }
+function onLangChange() {
+  langVer.value += 1
+}
+onMounted(() => {
+  window.addEventListener('grape:langchange', onLangChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('grape:langchange', onLangChange)
+})
 
 const closeText = computed(() => {
   void langVer.value

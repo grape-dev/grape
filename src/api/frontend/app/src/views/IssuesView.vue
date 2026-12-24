@@ -578,6 +578,12 @@
           @click="onDetailCardClick"
         ></div>
         <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div v-if="descLoadFailed" class="isk-attach-card" role="alert">
+          <div class="isk-card-tt">{{ td('desc_load_failed') }}</div>
+          <button type="button" class="tsk-btn tsk-btn-ghost" @click="retryDetailDescription">
+            {{ t('board.retry') }}
+          </button>
+        </div>
         <div class="isk-attach-card">
           <div class="isk-card-tt">{{ td('attachments') }}</div>
           <div class="isk-attach-list">
@@ -1118,6 +1124,7 @@ const sessionExpired = ref(false)
 let pollFailures = 0
 let pollIntervalMs = POLL_INTERVAL_MS
 const attachments = reactive({ state: 'idle', list: [] })
+const descLoadFailed = ref(false)
 const pipeline = reactive({
   loading: false,
   data: null,
@@ -1244,6 +1251,7 @@ const ISSUE_DEFAULTS = {
   no_attachments: '暂无附件',
   upload_attach: '上传附件',
   attach_load_failed: '附件加载失败',
+  desc_load_failed: '描述加载失败',
   deploy_hint: '部署地址（可选）',
   deploy_placeholder: 'https://...',
   'cross_pipeline.issue_label': '需求',
@@ -3247,6 +3255,7 @@ function openDetailFromBoard(tk) {
 function closeDetail() {
   detailView.value = null
   prQaHtml.value = ''
+  descLoadFailed.value = false
 }
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene
@@ -3284,6 +3293,7 @@ const prDetailCrumbs = computed(function () {
   ]
 })
 function hydrateDetailDescription(tk) {
+  descLoadFailed.value = false
   if (!tk || tk.task_description || tk.is_pr_event) return
   const parts = stripRepoPrefix(tk.repo_key || '').split('/')
   if (parts.length < 2 || !tk.issue_number) return
@@ -3303,7 +3313,15 @@ function hydrateDetailDescription(tk) {
       if (desc) detailView.value.task_description = desc
       if (d.body && !detailView.value.body) detailView.value.body = d.body
     })
-    .catch(function () {})
+    .catch(function (err) {
+      if (!detailView.value || String(detailView.value.id) !== String(taskId)) return
+      descLoadFailed.value = true
+      console.warn('[IssuesView] hydrateDetailDescription failed:', err && (err.message || err))
+    })
+}
+function retryDetailDescription() {
+  const tk = detailView.value
+  if (tk) hydrateDetailDescription(tk)
 }
 function loadDetailExtras(tk) {
   hydrateDetailDescription(tk)
