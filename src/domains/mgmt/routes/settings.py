@@ -5970,9 +5970,6 @@ def scan_sandbox_templates(provider_id: str, user: dict = Depends(require_no_ses
     _sub = submit_worker_job_soft(provider_id, "scan",
                                   created_by=(user.get("username") or "admin"))
     _res = _sub.result
-    # A14：已发布契约的 added_templates / existing_templates 是列表字段，existing 是
-    # 已存在计数；真实清单在 reconcile 结果里（job 结果以 scan 子字典保存），queued
-    # （未拿到回执）时才为空。
     _scan = _res.get("scan") if isinstance(_res.get("scan"), dict) else {}
 
     def _num(key: str) -> int:

@@ -337,7 +337,6 @@ def _require_worker_executor(provider_id: str, *, error_code: str,
         raise HTTPException(status_code=409, detail={
             "code": error_code,
             "error_code": error_code,
-            # A14：无在线 Worker 的统一错误组；入口细分码保持 error_code 不变。
             "error_group": "WORKER_OFFLINE",
             "http_status": 409,
             "executor_count": int(detail.get("executor_count") or 0),

@@ -549,7 +549,9 @@ def _inventory_apply_status_fields(out, flat, pids, exec_snaps,
                 _w.update(_st)
     except Exception as _st_err:  # noqa: BLE001 - 展示降级：缺字段不阻断列表
         log.warning(f"worker/llm status for provider list skipped: {_st_err}")
-def _inventory_apply_worker_states(flat, cred_map: dict, online: dict,
+
+
+def _inventory_apply_worker_states(flat, cred_map: dict,
                                    runtime_ok: bool) -> None:
     """Worker 行四层状态按 Worker 维度派生（不继承 Provider 聚合结论）。
 
@@ -559,11 +561,8 @@ def _inventory_apply_worker_states(flat, cred_map: dict, online: dict,
       · effective_state / reason：离线或心跳过期 -> blocked_no_worker / NO_EXECUTOR，
         在线 -> 凭据校验闸（pending / invalid），**不继承 blocked_no_llm**
         （LLM 属 Provider/执行面维度，Provider 行由 provider_status_fields 负责）。
-    ``online`` 参数保留仅为兼容原调用签名（心跳判定以 last_seen 为准，避免两套在
-    线口径打架），实际不参与派生。WebUI 主徽标只读 worker_state，语义仍是
-    「该 Worker 在线/离线」，前端不需要改。
+    WebUI 主徽标只读 worker_state，语义仍是「该 Worker 在线/离线」。
     """
-    del online  # 口径统一：last_seen 心跳窗口即在线判据
     try:
         from datetime import datetime as _wdt
         from datetime import timezone as _wtz
@@ -657,7 +656,7 @@ def admin_list_sandbox_inventory(q: str = "", admin: dict = Depends(require_admi
     _flat = _inventory_flat_workers(out, _cred_map, _online)
     _exec_snaps = _inventory_apply_executor_fields(out, _pids, _cred_map, _runtime_ok)
     _inventory_apply_status_fields(out, _flat, _pids, _exec_snaps, _scopes, _tpl_rows)
-    _inventory_apply_worker_states(_flat, _cred_map, _online, _runtime_ok)
+    _inventory_apply_worker_states(_flat, _cred_map, _runtime_ok)
     _inventory_apply_capability_fields(out, _flat)
     return {"providers": out, "workers": _flat}
 

@@ -17,7 +17,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VUE = ROOT / "src/api/frontend/app/src/views/RuntimesView.vue"
 ADMIN_VUE = ROOT / "src/api/frontend/app/src/views/AdminGlobalWorkersTabs.vue"
-# 2026-12-24 组件拆分：admin 侧 Provider 表单（含 API key 输入）在 ProviderForm.vue。
 ADMIN_PROVIDER_FORM = (ROOT / "src/api/frontend/app/src/views/components"
                        / "AdminGlobalWorkers" / "ProviderForm.vue")
 # 2026-12-23 UI 拆分：校验徽标/文案样式在组件，状态归一与换发动作在 composable。

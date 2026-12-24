@@ -10845,8 +10845,6 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
     _status_map = {str(t.get("template_id") or ""): str(t.get("status") or "").lower()
                    for t in scanned}
     added = updated = disabled = 0
-    # A14：除计数外回填「新增/已存在」模板清单——已发布契约的
-    # added_templates/existing_templates 是列表字段，旧实现恒空会让调用方丢数据。
     added_ids: list[str] = []
     existing_ids: list[str] = []
     _alias_map = {str(t.get("template_id") or ""): str(t.get("alias") or t.get("name") or "")
@@ -10925,6 +10923,7 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
             if int(c.rowcount or 0):
                 added += int(c.rowcount or 0)
                 added_ids.append(tid)
+
     def _brief(ids):
         return [{"template_id": i, "name": _name_map.get(i, ""),
                  "alias": _alias_map.get(i, "")} for i in ids]

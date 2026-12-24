@@ -54,11 +54,9 @@ def test_reconcile_returns_real_added_updated_disabled_counts():
     assert out["added"] == 1, "新模板要真实计入 added（旧 worker 分支恒 0 的失真已修）"
     assert out["updated"] == 1, "已存在且命中的模板计入 updated"
     assert out["disabled"] == 1, "平台快照缺失的模板要计入 disabled"
-    # A14：已发布契约还要求 added_templates / existing_templates 列表（旧实现恒空）
     assert [x.get("template_id") for x in out.get("added_templates") or []] == ["tpl-new"]
     assert [x.get("template_id") for x in out.get("existing_templates") or []] == ["tpl-keep"]
     assert out["added_templates"][0].get("alias") == "new"
-    # 已发布契约元素字段是 name（template_id + name）；alias 仅作 additive 附加
     assert out["added_templates"][0].get("name") == "new"
     assert out["existing_templates"][0].get("name") == "tpl-keep"
     with db_registry.cursor_for("mgmt") as c:

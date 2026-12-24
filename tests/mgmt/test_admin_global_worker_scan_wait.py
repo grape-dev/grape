@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import inspect
 import logging
 import threading
 import time
@@ -77,14 +76,62 @@ def test_scan_wait_error_sink_writes_audit():
             db.commit()
 
 
-def test_scan_wait_is_started_through_background_wrapper():
-    src = inspect.getsource(tpl.admin_create_scan_job)
-    assert "spawn_background" in src, "scan 等待必须走统一后台包装"
-    assert "threading.Thread(" not in src, "不得再裸起 daemon 线程"
+def test_scan_wait_is_started_through_background_wrapper(monkeypatch):
+    import threading
+    import src.domains.mgmt.admin.global_workers_support as gws
+    import src.domains.mgmt.public as mgmt_public
+    import src.kernel.session_manager as sm
+
+    calls: list = []
+    monkeypatch.setattr(tpl, "spawn_background",
+                        lambda fn, *args, **kw: calls.append((fn, args, kw)))
+    monkeypatch.setattr(gws, "_require_worker_executor", lambda *a, **kw: None)
+    monkeypatch.setattr(mgmt_public, "enqueue_sandbox_worker_job",
+                        lambda *a, **kw: "scan-job-1")
+    monkeypatch.setattr(tpl, "_wait_scan_job", lambda *a, **kw: None)
+
+    rows = [("pid-1",), None]
+
+    class _FakeCursor:
+        def execute(self, sql, params=None):
+            return self
+
+        def fetchone(self):
+            return rows.pop(0)
+
+    class _Db:
+        def cursor(self):
+            return _FakeCursor()
+
+    monkeypatch.setattr(sm, "db", _Db())
+    monkeypatch.setattr(sm, "db_lock", threading.Lock())
+
+    out = tpl.admin_create_scan_job("pid-1", admin={"username": "tester"})
+    assert out["job_id"] == "scan-job-1"
+    assert len(calls) == 1
+    fn, args, kw = calls[0]
+    assert fn is tpl._wait_scan_job
+    assert args == ("scan-job-1", "pid-1", {"username": "tester"})
+    assert kw["name"] == "scan-wait:scan-job-1"
+    assert callable(kw["on_error"])
 
 
-def test_probe_origin_fill_is_started_through_background_wrapper():
+def test_probe_origin_fill_is_started_through_background_wrapper(monkeypatch):
     from src.domains.runtime.routes import runtime as rt
-    src = inspect.getsource(rt._schedule_probe_origin_fill)
-    assert "spawn_background" in src, "probe 归因回填必须走统一后台包装"
-    assert "threading.Thread(" not in src, "不得再裸起 daemon 线程"
+
+    calls: list = []
+    audited: list = []
+    monkeypatch.setattr(rt, "spawn_background",
+                        lambda fn, *args, **kw: calls.append((fn, args, kw)))
+    monkeypatch.setattr(rt, "_audit_probe_origin_fill_failed",
+                        lambda *args: audited.append(args))
+    rt._schedule_probe_origin_fill("job-1", "sb-1", "pid-1")
+    assert len(calls) == 1
+    fn, args, kw = calls[0]
+    assert fn is rt._fill_probe_origin
+    assert args == ("job-1", "sb-1", "pid-1")
+    assert kw["name"] == "probe-origin:job-1"
+    err = RuntimeError("failure")
+    kw["on_error"](err, "probe-origin:job-1")
+    assert audited and audited[0][0] == "job-1"
+    assert audited[0][-1] is err

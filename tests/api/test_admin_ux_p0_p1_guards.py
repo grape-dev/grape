@@ -22,7 +22,6 @@ APP = FRONTEND / "app" / "src"
 ADMIN_HTML = FRONTEND / "shell" / "admin.html"
 ADMIN_VIEW = APP / "views" / "AdminView.vue"
 GW_PAGE = APP / "views" / "AdminGlobalWorkersTabs.vue"
-# 2026-12-24 组件拆分：列表/面板/展示函数/共享样式在 components/AdminGlobalWorkers。
 GW_DIR = APP / "views" / "components" / "AdminGlobalWorkers"
 GW_CSS = GW_DIR / "global-workers.css"
 GW_STATE = APP / "composables" / "useGlobalWorkersState.js"

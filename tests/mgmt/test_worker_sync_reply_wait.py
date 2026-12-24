@@ -162,6 +162,7 @@ def test_admin_scan_templates_returns_queued_on_pending(monkeypatch):
     assert seen.get("pending_on_timeout") is True
     assert seen.get("reply_wait_sec") == 0, "admin 入口必须显式零等待"
 
+
 def test_admin_kill_sandbox_returns_queued_on_pending(monkeypatch):
     """admin kill_sandbox（第 4 入口）：pending → 200-shape queued，0 等待（A4）。"""
     import src.domains.contracts.sandbox_provider_contract as spc

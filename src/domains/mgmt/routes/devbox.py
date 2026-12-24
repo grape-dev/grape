@@ -866,7 +866,7 @@ def _queue_credential_validation(provider_id: str, credential_id: int,
 class DevBoxCredentialCreateResponse(BaseModel):
     """POST /api/devbox/credentials 响应（HTTP 200）。
 
-    A14 契约兼容：``templates_detected`` 是过渡期兼容字段——保留但标记
+    ``templates_detected`` 是过渡期兼容字段——保留但标记
     deprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，
     探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /
     ``validation_status``。
@@ -912,7 +912,7 @@ class DevBoxCredentialCreateResponse(BaseModel):
              "provisioned devbox credential per user; revoke first to regenerate. "
              "Relay keys are rolled back (deleted) if the credential cannot be "
              "stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected "
-             "is deprecated, always 0 (int), and removed in 2.4.0 (A14 compat window).")
+             "is deprecated, always 0 (int), and removed in 2.4.0.")
 @audited
 def create_devbox_credential(body: DevBoxAutoCredBody,
                              user: dict = Depends(require_jwt_only)):
