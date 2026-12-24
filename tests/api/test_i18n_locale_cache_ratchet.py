@@ -28,7 +28,7 @@ LOCALES = SHELL / "locales"
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
 # 2026-12-24（同步 dev 65786e0183）：dev 侧语言包改动与本次 admin 词条并集成一棵树，
 # 四页 cacheVer 再抬一档（index 283→284 / admin -9→-10 / register,forgot 236→237），重算指纹。
-LOCALE_FINGERPRINT = '76825c067deeb89e'
+LOCALE_FINGERPRINT = '7d1ca35762d89d98'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -80,10 +80,10 @@ LOCALE_FINGERPRINT = '76825c067deeb89e'
 # 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
 # （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
 CACHE_VER = {
-    'index.html': ('285', '53'),
-    'admin.html': ('20261224-11', '20261114-23'),
-    'register.html': ('238', '45'),
-    'forgot.html': ('238', '45'),
+    'index.html': ('286', '53'),
+    'admin.html': ('20261224-12', '20261114-23'),
+    'register.html': ('239', '45'),
+    'forgot.html': ('239', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
