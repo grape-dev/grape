@@ -80,6 +80,13 @@ def test_ip_mask_prefix_single_source():
     assert privacy.IPV6_MASK_PREFIX == audit_config.IPV6_MASK_PREFIX
 
 
+def test_ip_candidates_share_mask_prefix(monkeypatch):
+    monkeypatch.setattr(audit_common, "IPV4_MASK_PREFIX", 24)
+    assert audit_common.ip_candidates("203.0.113")
+    monkeypatch.setattr(audit_common, "IPV4_MASK_PREFIX", 32)
+    assert audit_common.ip_candidates("203.0.113") == []
+
+
 def test_admin_audit_query_cursor_pagination():
     conn = _db()
     first = query(conn, size=1)

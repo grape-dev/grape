@@ -61,11 +61,15 @@ def mask_ip(value: Any) -> str:
     except ValueError:
         return "***"
     if isinstance(address, ipaddress.IPv4Address):
+        if IPV4_MASK_PREFIX >= address.max_prefixlen:
+            return str(address)
         groups = len(address.exploded.split("."))
-        keep = max(1, min(IPV4_MASK_PREFIX // (address.max_prefixlen // groups), groups - 1))
+        keep = IPV4_MASK_PREFIX // (address.max_prefixlen // groups)
         return ".".join(address.exploded.split(".")[:keep]) + ".*"
+    if IPV6_MASK_PREFIX >= address.max_prefixlen:
+        return str(address)
     groups = len(address.exploded.split(":"))
-    keep = max(1, min(IPV6_MASK_PREFIX // (address.max_prefixlen // groups), groups - 1))
+    keep = IPV6_MASK_PREFIX // (address.max_prefixlen // groups)
     return ":".join(address.exploded.split(":")[:keep]) + f"::/{IPV6_MASK_PREFIX}"
 
 

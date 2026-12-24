@@ -11,7 +11,7 @@ from typing import Any
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.audit.mask import mask_payload
 
-from .common import add_eq, add_eq_encrypted, as_int as _as_int, decrypt_row, normalize_time
+from .common import add_eq, add_eq_encrypted, as_int as _as_int, map_row, normalize_time
 
 _normalize_time = normalize_time
 MAX_LIMIT = QUERY_MAX_LIMIT
@@ -23,6 +23,7 @@ _EXPORT_COLUMNS = (
     "trace_id", "span_id", "request_id", "ts_utc", "created_at", "hash_version",
     "prev_hash", "curr_hash",
 )
+_EXPORT_FIELDS = {name: name for name in _EXPORT_COLUMNS}
 
 
 def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
@@ -93,8 +94,8 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
 def _row_to_item(columns: list[str], row: Any, *, mask: bool,
                  hmac_secret: bytes | None) -> dict:
     raw = dict(zip(columns, row))
-    raw = decrypt_row(raw)
-    item = {name: raw.get(name, "") for name in _EXPORT_COLUMNS}
+    item = map_row(raw, _EXPORT_FIELDS)
+    item = {name: item.get(name, "") for name in _EXPORT_COLUMNS}
     detail = raw.get("detail") or "{}"
     if isinstance(detail, str):
         try:

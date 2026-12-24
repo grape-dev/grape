@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from src.kernel.audit.config import IPV4_MASK_PREFIX
+from src.kernel.audit.config import IP_KEYWORD_MAX_CANDIDATES, IPV4_MASK_PREFIX
 from src.kernel.audit.privacy import (
     USER_TARGET_TYPES,
     encrypt_field,
@@ -45,6 +45,11 @@ def normalize_time(value: str, *, end: bool = False) -> str:
 
 def decrypt_row(raw: dict[str, Any]) -> dict[str, Any]:
     return unprotect_row(raw)
+
+
+def map_row(raw: dict[str, Any], fields: dict[str, str]) -> dict[str, Any]:
+    plain = decrypt_row(raw)
+    return {out: plain.get(source) for out, source in fields.items()}
 
 
 def add_in(where: list[str], params: list[Any], column: str, value: str) -> None:
@@ -128,9 +133,13 @@ def ip_candidates(term: str) -> list[str]:
         return [str(ipaddress.ip_address(text))]
     except ValueError:
         pass
+    if IPV4_MASK_PREFIX >= ipaddress.IPv4Address("0.0.0.0").max_prefixlen:
+        return []
     try:
         network = ipaddress.ip_network(f"{text}.0/{IPV4_MASK_PREFIX}", strict=False)
     except ValueError:
+        return []
+    if network.num_addresses > IP_KEYWORD_MAX_CANDIDATES:
         return []
     return [str(host) for host in network]
 

@@ -12,8 +12,8 @@ from .common import (
     add_eq_encrypted,
     add_in,
     as_int,
-    decrypt_row,
     keyword_condition,
+    map_row,
     normalize_time,
 )
 
@@ -24,6 +24,40 @@ _SELECT_COLUMNS = (
     " source, user_agent, trace_id, span_id, request_id, ts_utc, created_at,"
     " hash_version, detail"
 )
+_ADMIN_FIELDS = {
+    "id": "id",
+    "seq": "seq",
+    "eventUid": "event_uid",
+    "eventType": "event_type",
+    "domain": "domain",
+    "opType": "op_type",
+    "actorId": "actor_id",
+    "actorType": "actor_type",
+    "operatorId": "operator_id",
+    "subjectId": "subject_id",
+    "targetType": "target_type",
+    "targetId": "target_id",
+    "repoKey": "repo_key",
+    "ip": "ip",
+    "method": "method",
+    "route": "route",
+    "operationId": "operation_id",
+    "status": "status",
+    "result": "result",
+    "durationMs": "duration_ms",
+    "errorCode": "error_code",
+    "source": "source",
+    "userAgent": "user_agent",
+    "traceId": "trace_id",
+    "spanId": "span_id",
+    "requestId": "request_id",
+    "tsUtc": "ts_utc",
+    "createdAt": "created_at",
+    "hashVersion": "hash_version",
+    "detail": "detail",
+    "prevHash": "prev_hash",
+    "currHash": "curr_hash",
+}
 
 
 def _usernames(conn: Any, items: list[dict[str, Any]]) -> None:
@@ -56,44 +90,44 @@ def _usernames(conn: Any, items: list[dict[str, Any]]) -> None:
 
 
 def _row_to_item(raw: dict[str, Any], *, include_hashes: bool = False) -> dict[str, Any]:
-    raw = decrypt_row(raw)
+    plain = map_row(raw, _ADMIN_FIELDS)
     item: dict[str, Any] = {
-        "id": as_int(raw.get("id")),
-        "seq": as_int(raw.get("seq")),
-        "eventUid": raw.get("event_uid"),
-        "eventType": raw.get("event_type"),
-        "domain": raw.get("domain"),
-        "opType": raw.get("op_type"),
-        "actorId": raw.get("actor_id"),
+        "id": as_int(plain.get("id")),
+        "seq": as_int(plain.get("seq")),
+        "eventUid": plain.get("eventUid"),
+        "eventType": plain.get("eventType"),
+        "domain": plain.get("domain"),
+        "opType": plain.get("opType"),
+        "actorId": plain.get("actorId"),
         "actorUsername": None,
-        "actorType": raw.get("actor_type"),
-        "operatorId": raw.get("operator_id"),
-        "subjectId": raw.get("subject_id"),
+        "actorType": plain.get("actorType"),
+        "operatorId": plain.get("operatorId"),
+        "subjectId": plain.get("subjectId"),
         "subjectUsername": None,
-        "targetType": raw.get("target_type"),
-        "targetId": raw.get("target_id"),
-        "repoKey": raw.get("repo_key"),
-        "ip": mask_ip(raw.get("ip")),
-        "method": raw.get("method"),
-        "route": raw.get("route"),
-        "operationId": raw.get("operation_id"),
-        "status": as_int(raw.get("status")),
-        "result": raw.get("result"),
-        "durationMs": as_int(raw.get("duration_ms")),
-        "errorCode": raw.get("error_code"),
-        "source": raw.get("source"),
-        "userAgent": raw.get("user_agent"),
-        "traceId": raw.get("trace_id"),
-        "spanId": raw.get("span_id"),
-        "requestId": raw.get("request_id"),
-        "tsUtc": raw.get("ts_utc"),
-        "createdAt": raw.get("created_at"),
-        "hashVersion": as_int(raw.get("hash_version")),
-        "detail": raw.get("detail"),
+        "targetType": plain.get("targetType"),
+        "targetId": plain.get("targetId"),
+        "repoKey": plain.get("repoKey"),
+        "ip": mask_ip(plain.get("ip")),
+        "method": plain.get("method"),
+        "route": plain.get("route"),
+        "operationId": plain.get("operationId"),
+        "status": as_int(plain.get("status")),
+        "result": plain.get("result"),
+        "durationMs": as_int(plain.get("durationMs")),
+        "errorCode": plain.get("errorCode"),
+        "source": plain.get("source"),
+        "userAgent": plain.get("userAgent"),
+        "traceId": plain.get("traceId"),
+        "spanId": plain.get("spanId"),
+        "requestId": plain.get("requestId"),
+        "tsUtc": plain.get("tsUtc"),
+        "createdAt": plain.get("createdAt"),
+        "hashVersion": as_int(plain.get("hashVersion")),
+        "detail": plain.get("detail"),
     }
     if include_hashes:
-        item["prevHash"] = raw.get("prev_hash")
-        item["currHash"] = raw.get("curr_hash")
+        item["prevHash"] = plain.get("prevHash")
+        item["currHash"] = plain.get("currHash")
     return item
 
 

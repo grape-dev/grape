@@ -130,9 +130,9 @@ def test_ip_mask_and_pseudonym_ref():
 def test_ip_mask_derives_groups_from_prefix(monkeypatch):
     from src.kernel.audit import privacy
 
-    monkeypatch.setattr(privacy, "IPV4_MASK_PREFIX", 16)
+    monkeypatch.setattr(privacy, "IPV4_MASK_PREFIX", 32)
     monkeypatch.setattr(privacy, "IPV6_MASK_PREFIX", 64)
-    assert privacy.mask_ip("203.0.113.9") == "203.0.*"
+    assert privacy.mask_ip("203.0.113.9") == "203.0.113.9"
     assert privacy.mask_ip("2001:db8:abcd:1234::1") == "2001:0db8:abcd:1234::/64"
 
 
