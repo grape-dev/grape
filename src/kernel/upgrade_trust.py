@@ -13,6 +13,9 @@ neither runtime module has to import the other (or mgmt).
 Gates:
 - transport: HTTPS only; plain HTTP is accepted only with the explicit
   ``GRAPE_ALLOW_INSECURE=1`` opt-in (local/testing escape hatch, default deny).
+  The provider-side explicit HTTP opt-in ``GRAPE_ALLOW_INSECURE_HTTP=1`` is
+  accepted as an alias so an internal-HTTP deployment does not need two flags;
+  the default remains deny and HTTPS is unchanged.
 - integrity: caller-supplied sha256 pin (env names differ per face). Callers
   decide whether a missing pin is fatal; both worker faces verify the pin when
   present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
@@ -73,8 +76,15 @@ def curl_tls_args() -> list[str]:
 
 
 def allow_insecure_install_url() -> bool:
-    """Plain-HTTP download opt-in: ``GRAPE_ALLOW_INSECURE=1`` only."""
-    return _env_flag("GRAPE_ALLOW_INSECURE")
+    """Plain-HTTP download opt-in.
+
+    ``GRAPE_ALLOW_INSECURE=1`` is the install-download switch; the existing
+    provider HTTP switch ``GRAPE_ALLOW_INSECURE_HTTP=1`` is accepted as a
+    compatible alias for deployments that already enabled internal HTTP.
+    Both are explicit opt-ins; the default remains HTTPS-only.
+    """
+    return (_env_flag("GRAPE_ALLOW_INSECURE")
+            or _env_flag("GRAPE_ALLOW_INSECURE_HTTP"))
 
 
 def check_install_url(url: str) -> "tuple[bool, str]":
@@ -85,7 +95,8 @@ def check_install_url(url: str) -> "tuple[bool, str]":
     if scheme == "http" and allow_insecure_install_url():
         return True, "insecure_http_allowed"
     return False, ("install script URL must be https (set GRAPE_ALLOW_INSECURE=1 "
-                   f"only for local testing); got {scheme or 'missing'} scheme")
+                   "or GRAPE_ALLOW_INSECURE_HTTP=1 explicitly for internal HTTP); "
+                   f"got {scheme or 'missing'} scheme")
 
 
 def expected_sha256(env_name: str) -> str:

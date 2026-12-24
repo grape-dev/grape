@@ -461,6 +461,12 @@ General Settings、凭据/配额/平台故障 → 管理员。
   在旧 Worker 仍在线期间，新 job 留在队列等待，管理台/接口按 `queued + reason` 提示，不把
   能力不匹配当成 409 失败。若需保留旧 Worker 只跑旧 job，不要批量替换其运行包与 systemd
   配置；升级前先用只读方式确认 `worker_version`/capability 上报。
+- **内网 HTTP 控制面下的 Worker 自升级**：pull worker 自升级下载安装脚本的信任闸默认仍
+  只接受 HTTPS；如果平台入口本身是内网 `http://`，部署侧需显式设置
+  `GRAPE_ALLOW_INSECURE=1`（或复用已为内网 HTTP 配置的 `GRAPE_ALLOW_INSECURE_HTTP=1`），
+  否则会以 `insecure_url` 拒绝自升级并写审计 `pull_worker_upgrade_rejected`。两者都是显式
+  opt-in，默认不放宽；建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker
+  的自动升级下载路径不变，旧 Worker 不受影响。
 
 ### 10.22.13 数值来源与调优
 

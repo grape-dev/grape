@@ -74,9 +74,21 @@ def test_self_upgrade_refuses_http_by_default(monkeypatch, tmp_path, caplog):
 def test_self_upgrade_http_opt_in_still_runs(monkeypatch, tmp_path):
     pull_worker, spawned, _audits = _setup(monkeypatch, tmp_path)
     monkeypatch.setenv("GRAPE_ALLOW_INSECURE", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     monkeypatch.setenv("GRAPE_PULL_WORKER_SHA256", _SHA)
     pull_worker._maybe_self_upgrade(_Client("http://ctrl.test"), "new")
     assert len(spawned) == 1, "显式 GRAPE_ALLOW_INSECURE=1 时才允许 http"
+    assert spawned[0][0] == "systemd-run"
+
+
+def test_self_upgrade_http_accepts_provider_opt_in_alias(monkeypatch, tmp_path):
+    pull_worker, spawned, audits = _setup(monkeypatch, tmp_path)
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE", raising=False)
+    monkeypatch.setenv("GRAPE_ALLOW_INSECURE_HTTP", "1")
+    monkeypatch.setenv("GRAPE_PULL_WORKER_SHA256", _SHA)
+    pull_worker._maybe_self_upgrade(_Client("http://ctrl.test"), "new")
+    assert len(spawned) == 1, "已开启内网 HTTP 的部署无需再配第二个开关"
+    assert audits == []
     assert spawned[0][0] == "systemd-run"
 
 
