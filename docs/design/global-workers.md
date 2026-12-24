@@ -46,7 +46,9 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
 ```text
 执行面：唯一执行面 = Worker pull。mgmt 只入队 job、读 job 结果/台账。
   - scan / check_template / kill_sandbox / probe / health / observe / cleanup 全部由
-    Worker claim 执行；无在线 Worker → 409（NO_*_EXECUTOR），不回落控制面。
+    Worker claim 执行；任何入口都不回落控制面。无在线 Worker 时 probe/observe/kill 等
+    执行器闸入口仍 409（NO_*_EXECUTOR）；已发布 settings scan/check 与管理台 scan 按
+    向前兼容软入队（200/202 + status=queued + reason；settings 能力不匹配仍 409）。
   - 执行器选择开关（worker/mgmt/auto 三态、"仅 Worker 管理模式"开关）已删除，
     不存在可切回控制面直连的配置项。
   - settings 入口（scan/check_template）语义是"入队 + 有界等待（默认 5s）Worker 回执"；
@@ -57,7 +59,8 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
     （`WORKER_SCAN_TIMEOUT_SEC` 等）解耦：上界内拿到回执 → 200 + 结果；
     上界到点仍未回执 → 200 + additive `status=queued` + `reason=WORKER_REPLY_PENDING`
     （job 继续在队列/租约里跑，前端按 `worker_job_id` 轮询），**不再用 503/504 表达慢 Worker**；
-    无执行器仍是 409（`NO_*_EXECUTOR`），不静默直连。
+    无执行器：probe/observe/kill 等仍 409（`NO_*_EXECUTOR`）；scan 等软入队路径回
+    200/202 + `status=queued` + `reason`，不静默直连。
 
 DevBox 凭据校验也走 worker-pull（延迟校验）：
   DevBox 凭据签发只加密落库，Provider validation_status=pending（enabled 保留 1），
@@ -241,7 +244,7 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 | ~~409~~ → **200 / 202 queued** | `reason=NO_SCAN_EXECUTOR` | — | 管理台 scan：Provider 无在线 Worker（#7887 兼容软入队；scan-templates 200、scan-jobs 保留 202） | 提示“已入队，等待可用 Worker”，不再置灰按钮/提示不可执行 |
 | 409 | `NO_TEMPLATE_CHECK_EXECUTOR` | `WORKER_OFFLINE` | 模板校验：无在线 Worker | 同上 |
 | 409 | `NO_PROBE_EXECUTOR` | `WORKER_OFFLINE` | Probe：无在线 Worker | 同上 |
-| 409（probe） / **200 queued**（scan，`reason=NO_MATCHING_CAPABILITY`） | `NO_MATCHING_CAPABILITY` | 不带（能力不匹配，非离线） | 在线 Worker 无该平台能力 | probe 提示"Worker 不支持该平台"；scan 已入队等待能力匹配的 Worker/升级 Worker |
+| 409（probe） / **200 / 202 queued**（scan，`reason=NO_MATCHING_CAPABILITY`） | `NO_MATCHING_CAPABILITY` | 不带（能力不匹配，非离线） | 在线 Worker 无该平台能力 | probe 提示"Worker 不支持该平台"；scan 已入队等待能力匹配的 Worker/升级 Worker |
 | 409 | `PROVIDER_NOT_FOUND` / `TEMPLATE_NOT_FOUND` | — | 资源不存在 | 刷新列表 |
 | 202 | —（`job_id` + `status`） | — | 已入队 | 轮询 job，不阻塞请求 |
 
@@ -425,8 +428,8 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 ```text
 当前契约版本  200 + additive job_id/status（settings scan/check 与 devbox 均保持 200，
               不改 202）；templates_detected 保留但 deprecated、类型 int 恒 0；
-              管理台内部 scan/probe 409 带 error_group=WORKER_OFFLINE
-              （已发布 settings 端点不再 409，仅能力不匹配例外）；
+              管理台内部 probe 409 带 error_group=WORKER_OFFLINE
+              （管理台 scan 已软入队 queued+reason；已发布 settings 端点不再 409，仅能力不匹配例外）；
               cancel/converge 保持既有 200 语义（安全归属校验另单跟踪）
 下一个不兼容版本  移除 templates_detected（届时按 breaking_changes 登记 + 契约版本递增）
 ```
@@ -458,8 +461,9 @@ General Settings、凭据/配额/平台故障 → 管理员。
   `kill_sandbox`/`check_template`）只投递给声明对应 capability 且 `worker_version` 非空的
   Worker；**老 Worker 不会 claim 不会执行的 job，旧有 Worker 逻辑保持可运行**。开启
   DevBox 异步校验或使用新扫描/kill/check 前，先升级至少一个支持对应 capability 的 Worker；
-  在旧 Worker 仍在线期间，新 job 留在队列等待，管理台/接口按 `queued + reason` 提示，不把
-  能力不匹配当成 409 失败。若需保留旧 Worker 只跑旧 job，不要批量替换其运行包与 systemd
+  在旧 Worker 仍在线期间，新 job 留在队列等待，管理台 scan 按 `queued + reason` 提示
+  （不把能力不匹配当成 409 失败；已发布 settings scan/check 对能力不匹配仍按既有契约 409）。
+  若需保留旧 Worker 只跑旧 job，不要批量替换其运行包与 systemd
   配置；升级前先用只读方式确认 `worker_version`/capability 上报。
 - **内网 HTTP 控制面下的 Worker 自升级**：pull worker 自升级下载安装脚本的信任闸默认仍
   只接受 HTTPS；但 Worker 已把控制面地址显式配置为 `http://` 的既有部署继续允许走 HTTP
@@ -570,7 +574,8 @@ health / observe / cleanup；"控制面执行器选择开关"的 mgmt/auto 回�
 
 ```text
 静态：grep 确认控制面侧无沙箱 adapter 直连（注释/类型除外）。
-运行时：停掉所有 Worker，调用 scan/check/kill -> 409，不产生沙箱。
+运行时：停掉所有 Worker，调用 probe/observe/kill -> 409；调用 settings scan/check 与管理台
+scan -> 200/202 + status=queued + reason（settings scan/check 能力不匹配仍 409）；不产生沙箱、不回落控制面。
 正向：起 Worker -> job 被 claim，结果回写，审计/trace 可关联。
 回归：删除任一 job_type 或改错 claim 条件，对应用例必须红。
 ```
