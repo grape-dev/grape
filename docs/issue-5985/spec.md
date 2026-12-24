@@ -15,7 +15,7 @@
 
 ## 范围
 
-- In：`scripts/check-doc-redaction.py` 的 `--diff` 分支参数校验、`scan_diff` 统计与输出回显；`tests/scripts/` 回归用例；本目录 spec/plan/task。
+- In：`scripts/check-doc-redaction.py` 的 `--diff` 分支参数校验、`scan_diff` 统计与输出回显；`tests/` 根目录回归用例（可由 `unittest discover -s tests` 直接发现）；本目录 spec/plan/task。
 - Out：`PATTERNS` 规则表、`--files` / `--dir` 两条入口的行为、`scripts/check-all.sh` 的调用口径（其已确保 `GRAPE_PR_DIFF` 非空才调用）。
 
 ## 验收

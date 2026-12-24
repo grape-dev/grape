@@ -27,4 +27,4 @@
 
 ## 测试
 
-- `tests/scripts/test_check_doc_redaction_diff.py`：缺参/空参 rc=2；命中 rc=1 且回显范围；安全改动 rc=0 且 `1 个文件 / 1 行新增`；无改动 rc=0 且 `0 个文件 / 0 行新增`。
+- `tests/test_check_doc_redaction_diff.py`：缺参/空参/无效引用 rc=2；命中 rc=1 且回显范围；安全改动 rc=0 且 `1 个文件 / 1 行新增`；无改动 rc=0 且 `0 个文件 / 0 行新增`；删除文件计入变更文件数。
