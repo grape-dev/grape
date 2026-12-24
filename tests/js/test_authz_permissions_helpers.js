@@ -362,6 +362,25 @@ const { pathToFileURL } = require('url');
     assert.strictEqual(puts.length, 0);
     assert.deepStrictEqual(toasts, ['capability_check_failed']);
 
+    failCaps.clear();
+    puts.length = 0;
+    toasts.length = 0;
+    await admin.editKey('9');
+    const switchedRow = admin.keyRows.value[0];
+    assert.deepStrictEqual(switchedRow.capabilities, ['org.member.read', 'org.member.grant']);
+    switchedRow.kind = 'repo';
+    await admin.changeKeyRowKind(switchedRow);
+    assert.strictEqual(switchedRow.repo, '');
+    assert.deepStrictEqual(switchedRow.capabilities, []);
+    switchedRow.repo = 'A';
+    await admin.changeKeyRowRepo(switchedRow);
+    switchedRow.capabilities.push('repo.code.read');
+    await admin.saveKeyRow(switchedRow);
+    assert.strictEqual(puts.length, 1);
+    assert.strictEqual(puts[0].body.scope, 'org:team/repo:A');
+    assert.deepStrictEqual(puts[0].body.capabilities, ['repo.code.read']);
+    assert.deepStrictEqual(toasts, ['grant_saved']);
+
     delete global.localStorage;
     delete global.window;
     passed++;

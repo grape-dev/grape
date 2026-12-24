@@ -215,6 +215,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   }
   async function changeKeyRowKind(row) {
     row.repo = ''
+    row.capabilities = []
     await ensureRowDecisions(row)
   }
   async function changeKeyRowRepo(row) {
