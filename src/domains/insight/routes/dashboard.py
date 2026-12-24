@@ -15,6 +15,7 @@ from src.domains.runtime.agents.failure_info import parse_failure_info
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
 from src.domains.mgmt import public as _mgmt_dash
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
 
@@ -2044,6 +2045,5 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
     return []
 
 
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 add_subgroup_routes(router)

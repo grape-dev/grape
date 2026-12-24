@@ -7,6 +7,7 @@ from src.kernel.time_utils import normalize_event_time
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident
 from src.domains.runtime.pipeline.owner_display import resolve_human_owner
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 
 class _OwnedCursor:
@@ -1032,6 +1033,5 @@ def get_pipeline(owner: str, repo: str,
     }
 
 
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 add_subgroup_routes(router)

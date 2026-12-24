@@ -54,6 +54,7 @@ from src.kernel.credential_errors import (
     workflow_scope_required_detail as _workflow_scope_required_detail,
 )
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -7846,6 +7847,5 @@ def get_repo_workspace(owner: str, repo: str,
     return resp
 
 
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 add_subgroup_routes(router)

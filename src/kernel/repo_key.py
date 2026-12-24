@@ -957,6 +957,26 @@ def repo_key_in_params(repo: str) -> "tuple[str, tuple[str, ...]]":
     return ",".join("?" * len(_cands)), _cands
 
 
+def issue_path_segment(provider: str) -> str:
+    """Issue 网页路径段：GitLab 方言 `-/issues`，其余 `issues`（后端单一真源）。"""
+    return "-/issues" if _dialect_of(provider) == "gitlab" else "issues"
+
+
+def pr_path_segment(provider: str) -> str:
+    """PR/MR 网页路径段：平台卡能力位优先，其次方言缺省（后端单一真源）。"""
+    path = ""
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+        if card is not None:
+            path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("pr_web_path lookup degraded provider=%r: %s", provider, exc)
+        path = ""
+    if not path:
+        path = "-/merge_requests" if _dialect_of(provider) == "gitlab" else "pull"
+    return path
+
+
 def issue_web_url(repo_key: str, issue_number) -> str:
     """issue 的平台 web 链接（D16/S26）：host/路径从平台卡方言派生，无平台分支。
 
@@ -964,7 +984,7 @@ def issue_web_url(repo_key: str, issue_number) -> str:
     """
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
-    seg = "-/issues" if _dialect_of(provider) == "gitlab" else "issues"
+    seg = issue_path_segment(provider)
     return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{seg}/{issue_number}"
 
 
@@ -978,16 +998,7 @@ def pr_web_url(repo_key: str, pr_number) -> str:
     """PR 的平台 web 链接：host/scheme/路径均从平台卡派生（不按 provider 写死）。"""
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
-    path = ""
-    try:
-        card = _vcs_cards.get_platform_card(provider)
-        if card is not None:
-            path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
-    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
-        _log.warning("pr_web_path lookup degraded provider=%r: %s", provider, exc)
-        path = ""
-    if not path:
-        path = ("-/merge_requests" if _dialect_of(provider) == "gitlab" else "pull")
+    path = pr_path_segment(provider)
     return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{path}/{pr_number}"
 
 

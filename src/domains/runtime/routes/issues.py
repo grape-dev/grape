@@ -47,6 +47,7 @@ from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
     is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 
 # A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：issues 写路径结果计数。
@@ -7680,6 +7681,5 @@ _EVENT_PAYLOAD_MAX_EVENTS = 200
 
 _EVENT_PAYLOAD_MAX_CHARS = 32768
 
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 add_subgroup_routes(router)

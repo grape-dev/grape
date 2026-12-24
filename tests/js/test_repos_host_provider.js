@@ -101,10 +101,10 @@ check('平台目录未给 scheme 时不凭空回落 https；Observability 不再
     path.resolve(__dirname, '../../src/api/frontend/app/src/views/ObservabilityView.vue'), 'utf8');
   assert.ok(!obs.includes("https://gitcode.com/'"), 'Observability 不应硬编码 gitcode 域名');
   assert.ok(/platformVcsUrl/.test(obs), 'Observability Issue 链接应走平台目录');
-  assert.ok(/platformDialect/.test(obs), 'Observability 应支持 GitLab 方言路径');
+  assert.ok(/platformVcsUrl/.test(obs), 'Observability 应只消费 platformVcsUrl');
 });
 
-check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接按方言拼', function () {
+check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接走 platformVcsUrl', function () {
   const appJs = fs.readFileSync(
     path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js'), 'utf8');
   const start = appJs.indexOf('function _vcsUrl(');
@@ -115,9 +115,10 @@ check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接按方
     path.resolve(__dirname, '../../src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
   const di = dash.indexOf('function pipeIssueUrl(');
   const dashBody = dash.slice(di, dash.indexOf('\n}', di) + 2);
-  assert.ok(dashBody.includes("'/-/issues/'"),
-    'GitLab 方言应拼 /-/issues/');
-  assert.ok(/platformDialect/.test(dashBody), '应按下发方言决定 Issue 路径');
+  assert.ok(/platformVcsUrl/.test(dashBody),
+    'Dashboard Issue 链接应消费 platformVcsUrl 单一真源');
+  assert.ok(!dashBody.includes("'/-/issues/'"),
+    'Dashboard 不再本地重复 GitLab 路径映射');
 });
 
 console.log('\nprovider 推导全部通过 (' + passed + '/7)');
