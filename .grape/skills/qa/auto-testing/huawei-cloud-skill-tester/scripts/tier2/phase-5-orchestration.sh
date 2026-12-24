@@ -207,7 +207,7 @@ def parse_skill_md(skill_dir):
     return {
         'triggers': triggers,
         'resource_types': rtypes,
-        'commands': [],  # commands are too brittle to parse from SKILL.md; only phase-1 has them
+        'commands': [],
     }
 
 for sp in sp_list:

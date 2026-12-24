@@ -306,7 +306,7 @@ skill_paths = sys.argv[1:]
 all_caps = {}
 all_resources = {}
 all_commands = {}
-all_orchestrated = []   # every skill in this orchestration (not just ones with phase-1)
+all_orchestrated = []
 
 def _phases_dir(skill_dir):
     parent = os.path.dirname(skill_dir)

@@ -460,7 +460,7 @@ if os.path.isfile(test_vars_path):
             if cmd_raw.startswith('python3 scripts/') or cmd_raw.startswith('python3 ./scripts/'):
                 exe = 'script'
             elif cmd_raw.startswith('python3 -c '):
-                exe = 'cli'  # one-liner SDK import check, run as bash
+                exe = 'cli'
             elif cmd_raw.startswith('hcloud '):
                 exe = 'cli'
             is_write_cmd = any(kw in cmd_raw.lower() for kw in ['create', 'delete', 'update', 'activate', 'reclaim', 'destroy'])

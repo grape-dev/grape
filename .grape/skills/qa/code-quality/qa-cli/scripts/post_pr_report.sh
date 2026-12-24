@@ -156,7 +156,7 @@ path, marker, out = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-except Exception as exc:  # noqa: BLE001
+except Exception as exc:
     print("PARSE_ERROR:%s" % exc, file=sys.stderr)
     sys.exit(2)
 items = data if isinstance(data, list) else (data.get("comments") or data.get("items") or [])

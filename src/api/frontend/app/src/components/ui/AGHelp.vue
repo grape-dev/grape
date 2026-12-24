@@ -51,7 +51,7 @@ const helpAria = computed(() => {
   try {
     const tpl = window.I18N && window.I18N.t('common.help_aria')
     if (tpl && tpl !== 'common.help_aria') return String(tpl).replace('{title}', props.title || '')
-  } catch (e) { /* ignore */ }
+  } catch (e) {   }
   return `说明：${props.title || ''}`
 })
 
@@ -60,7 +60,7 @@ const helpEmpty = computed(() => {
   try {
     const v = window.I18N && window.I18N.t('common.help_empty')
     if (v && v !== 'common.help_empty') return v
-  } catch (e) { /* ignore */ }
+  } catch (e) {   }
   return '暂无说明（可在配置文件 _fields 补充）'
 })
 

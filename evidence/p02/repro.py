@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #5430 证据链①（A1 主链）：A1-only 上传派生 B1 + A1 形态 install 可装。
-
-运行：`python3 evidence/p02/repro.py`（退出码 0 = 全绿）
-
-修复前（dev 基线）事实：
-- zip 仅含 A1 `plugin.json` → `POST /api/plugins/upload` 400
-  `PLUGIN_MANIFEST_MISSING`（plugins.py 插件根只认 manifest.json）；
-- A1 形态 `credentials={name,...}` / `bundled_skills={name,path}` →
-  `POST /api/plugins/install` 400「credentials 条目缺少 key」。
-
-修复后（本 PR）逐条断言：
-1. A1-only 上传 200 且响应 `manifest_derived=true`；
-2. 市场详情 `manifest` 即派生 B1（直映字段 / category 六枚举 / entry / capabilities.tools）；
-3. 存储包内含派生 `manifest.json`（随包存储，安装侧读同一份）；
-4. A1 形态 install 200，读取归一化为注册表口径（credentials.key / skill_name）。
-"""
 import json
 import sys
 
@@ -25,8 +9,6 @@ A1_PLUGIN_JSON = {
     "name": "ev5430-a1-demo",
     "version": "1.0.0",
     "description": "A1 creator 产出示例",
-    # A1 schema（contracts/plugin.schema.json）additionalProperties=false：
-    # display_name/author/category 不是合法字段，creator 不应产出（QA 复审判断项③）
     "compat": {"engines": ["dsh"]},
     "adapters": [{
         "id": "http-api",
@@ -50,7 +32,6 @@ def main() -> int:
     ev = Evidence("Issue #5430 证据①：A1-only 上传派生 B1 + A1 形态 install")
     client, headers, fake, ctx = make_client()
     try:
-        # 1) A1-only 上传
         zip_bytes = zip_package("ev5430-a1-demo", {
             "plugin.json": json.dumps(A1_PLUGIN_JSON, ensure_ascii=False),
             "README.md": "# a1 demo",
@@ -65,7 +46,6 @@ def main() -> int:
         if not plugin_id:
             return ev.finish()
 
-        # 2) 市场详情 manifest = 派生 B1
         d = detail(client, headers, plugin_id)
         ev.check("市场详情 200", d.status_code == 200, f"status={d.status_code}")
         manifest = json.loads(d.json().get("manifest") or "{}")
@@ -91,7 +71,6 @@ def main() -> int:
         ev.check("capabilities.tools 由 commands[].name 推导",
                  manifest.get("capabilities", {}).get("tools") == ["search", "fetch"],
                  f"tools={manifest.get('capabilities', {}).get('tools')!r}")
-        # Issue #5430 QA 复审判断项②：派生 B1 只是卡片投影，详情透出 A1 原文
         pj = d.json().get("plugin_json") or ""
         try:
             pj_obj = json.loads(pj)
@@ -102,7 +81,6 @@ def main() -> int:
                  and pj_obj.get("adapters") == A1_PLUGIN_JSON["adapters"],
                  f"plugin_json.credentials={pj_obj.get('credentials')!r}")
 
-        # 3) 存储包内含派生 manifest.json
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             row = db.execute(
@@ -117,7 +95,6 @@ def main() -> int:
         ev.check("存储包内含派生 manifest.json",
                  "ev5430-a1-demo/manifest.json" in names, f"namelist={names}")
 
-        # 4) A1 形态 install
         install_body = {
             "name": "ev5430-a1-install",
             "version": "1.0.0",

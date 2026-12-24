@@ -89,7 +89,6 @@ def load_phase(sp, p):
         return None
 
 def build_phase_0(pd):
-    """Phase 0: install-check → directory integrity + install/uninstall/reinstall"""
     if not pd: return None
     r = pd.get('result', {})
     di = r.get('directory_integrity', {})
@@ -108,7 +107,6 @@ def build_phase_0(pd):
     }
 
 def build_phase_1(pd):
-    """Phase 1: skill-analysis → metadata, commands, capabilities, resource_types"""
     if not pd: return None
     r = pd.get('result', {})
     return {
@@ -123,7 +121,6 @@ def build_phase_1(pd):
     }
 
 def build_phase_2(pd):
-    """Phase 2: tech-research → per-command CLI/SDK/API availability"""
     if not pd: return None
     r = pd.get('result', {})
     research = r.get('research', [])
@@ -134,7 +131,6 @@ def build_phase_2(pd):
     }
 
 def build_phase_3(pd):
-    """Phase 3: test-case-generation → functional + API cases"""
     if not pd: return None
     r = pd.get('result', {})
     return {
@@ -144,7 +140,6 @@ def build_phase_3(pd):
     }
 
 def build_phase_4(pd):
-    """Phase 4: test-execution → per-case results + manual items"""
     if not pd: return None
     r = pd.get('result', {})
     return {
@@ -156,7 +151,6 @@ def build_phase_4(pd):
     }
 
 def build_phase_5(pd):
-    """Phase 5: orchestration → conflict scan + data flow + parallel load"""
     if not pd: return None
     r = pd.get('result', {})
     target_skills = pd.get('target', {}).get('skills', [])
@@ -169,7 +163,6 @@ def build_phase_5(pd):
     }
 
 def build_phase_6(pd):
-    """Phase 6: full-flow → E2E scenario steps"""
     if not pd: return None
     r = pd.get('result', {})
     scenario = r.get('scenario', {})
@@ -195,7 +188,6 @@ PHASE_BUILDERS = {
 all_skills = []
 
 def _phase_reason(p, summ, detail):
-    """#62-008: 构造非 pass phase 的具体原因。"""
     v = summ.get('verdict', 'unknown')
     if v == 'pass':
         return ''
@@ -304,7 +296,7 @@ total_cases = total_pass = total_fail = total_warn = total_skip = total_error = 
 total_manual = 0
 total_resources = 0
 total_issues = 0
-overall_verdict = 'pass'  # default
+overall_verdict = 'pass'
 
 for skill in all_skills:
     for ps in skill['phases_summary']:

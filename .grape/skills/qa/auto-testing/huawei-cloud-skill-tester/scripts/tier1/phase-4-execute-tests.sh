@@ -426,7 +426,7 @@ for tc in cases:
                 cmd_text = tc.get('command', '')
                 for m in re.finditer(r'request\.(\w+)\s*=\s*[\'\"]{2}', cmd_text):
                     missing_params.append(m.group(1))
-                missing_params = list(dict.fromkeys(missing_params))  # dedupe
+                missing_params = list(dict.fromkeys(missing_params))
                 entry['error'] = f'[参数校验] {output[:200]}'
                 entry['missing_params'] = missing_params
                 entry['manual_test_hint'] = f"需手工测试: API 需要业务数据参数 {missing_params}，请提供真实值后重试"
