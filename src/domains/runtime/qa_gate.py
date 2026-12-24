@@ -3005,14 +3005,6 @@ def _issue_inflight_pr(repo_key: str, issue_number, head_sha: str = "") -> int:
         return 0
 
 
-# PR/MR 网页路径段：provider 模块能力位 PR_WEB_PATH（gitcode=merge_requests /
-# gitee=pulls / github=pull / gitlab=merge_requests），业务侧零平台判断。
-def _pr_web_path(provider: str) -> str:
-    from src.domains.runtime.vcs.providers import _MODULES
-    _m = _MODULES.get(provider or "")
-    return getattr(_m, "PR_WEB_PATH", "pull") or "pull"
-
-
 def _pr_link(repo_key: str, pr_number: int) -> str:
     if not pr_number:
         return ""

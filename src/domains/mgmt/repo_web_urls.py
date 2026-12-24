@@ -10,7 +10,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from src.kernel.issue_ident import native_issue_number
-from src.kernel.repo_key import parse_repo_key
+from src.kernel.repo_key import normalize_scheme, parse_repo_key
 
 
 def _platform_card(provider: str):
@@ -34,8 +34,7 @@ def _is_gitlab(provider: str) -> bool:
 
 def _scheme(provider: str) -> str:
     card = _platform_card(provider)
-    scheme = str(getattr(card, "scheme", "") or "").strip().lower()
-    return scheme if scheme in ("http", "https") else "https"
+    return normalize_scheme(getattr(card, "scheme", ""), "https")
 
 
 def repo_url(repo_key: str) -> str:
@@ -68,9 +67,14 @@ def pr_path_segment(provider: str) -> str:
     """PR/MR 网页路径段：平台卡能力位/方言统一派生（无 provider 固定值）。"""
     try:
         from src.domains.runtime.public import pr_web_path
-        return pr_web_path(str(provider or "")) or "pull"
-    except Exception:
-        return "-/merge_requests" if _is_gitlab(provider) else "pull"
+        path = pr_web_path(str(provider or ""))
+        if path:
+            return path
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "PR web path lookup degraded provider=%s: %s", provider, exc)
+    return "-/merge_requests" if _is_gitlab(provider) else "pull"
 
 
 def pr_url(repo_key: str, pr_number) -> str:

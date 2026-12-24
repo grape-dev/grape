@@ -970,6 +970,12 @@ def issue_web_url(repo_key: str, issue_number) -> str:
     return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{seg}/{issue_number}"
 
 
+def normalize_scheme(value, default: str = "https") -> str:
+    """归一平台协议值：仅接受 http/https，缺失或非法回退 default。"""
+    s = str(value or "").strip().lower()
+    return s if s in ("http", "https") else str(default or "https").strip().lower()
+
+
 def pr_web_url(repo_key: str, pr_number) -> str:
     """PR 的平台 web 链接：host/scheme/路径均从平台卡派生（不按 provider 写死）。"""
     provider, owner, repo = parse_repo_key(repo_key)
@@ -979,8 +985,9 @@ def pr_web_url(repo_key: str, pr_number) -> str:
         card = _vcs_cards.get_platform_card(provider)
         if card is not None:
             path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
-    except Exception:
-        pass
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("pr_web_path lookup degraded provider=%r: %s", provider, exc)
+        path = ""
     if not path:
         path = ("-/merge_requests" if _dialect_of(provider) == "gitlab" else "pull")
     return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{path}/{pr_number}"
@@ -990,8 +997,8 @@ def _scheme_for_provider(provider: str) -> str:
     try:
         card = _vcs_cards.get_platform_card(provider)
         if card is not None:
-            scheme = str(getattr(card, "scheme", "") or "").strip().lower()
-            if scheme in ("http", "https"):
+            scheme = normalize_scheme(getattr(card, "scheme", ""), "")
+            if scheme:
                 return scheme
     except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
         _log.warning("repo_key scheme lookup degraded provider=%r: %s", provider, exc)

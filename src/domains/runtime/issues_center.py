@@ -4146,7 +4146,11 @@ def _pr_web_url_fallback(provider: str, owner: str, repo: str, pr_number: int) -
     try:
         repo_key = f"{provider}:{owner}/{repo}" if provider else f"{owner}/{repo}"
         return pr_web_url(repo_key, pr_number)
-    except Exception:
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "PR web URL derivation failed provider=%s repo=%s/%s: %s",
+            provider, owner, repo, exc)
         return ""
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.repo_key import normalize_scheme
 
 _DEFAULT_CLONE_AUTH = "x_access_token"
 
@@ -54,8 +55,8 @@ def _card(provider: str):
 def clone_scheme(provider: str) -> str:
     """克隆协议：跟平台卡 HTTP/HTTPS 一致（缺省 https，不按 provider 写死）。"""
     card = _card(provider)
-    scheme = str(getattr(card, "scheme", "") or "").strip().lower() if card is not None else ""
-    return scheme if scheme in ("http", "https") else "https"
+    return normalize_scheme(
+        getattr(card, "scheme", "") if card is not None else "", "https")
 
 
 def clone_host(provider: str) -> str:

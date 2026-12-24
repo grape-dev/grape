@@ -633,7 +633,7 @@ class EventEngineAttribution:
         for tseq, tstatus in self._fetchall(
                 "SELECT event_seq, status FROM agent_tasks "
                 f"WHERE event_seq IN ({ph}) ORDER BY created_at ASC, id ASC", seqs):
-            # #3960：未派发守卫需要「最近一条 task 状态」——ASC 扫描，后写覆盖即最新
+            # 未派发守卫需要「最近一条 task 状态」——ASC 扫描，后写覆盖即最新
             self._task_status[int(tseq or 0)] = tstatus or ""
         pairs = sorted({(e.get("repo_key") or "", e.get("agent_type") or "")
                         for e in self._events.values()})
@@ -737,7 +737,7 @@ class EventEngineAttribution:
             self._fill_engine(self._runtime_rows.get(runtime_id), state)
         name = (ev.get("runtime") or "").strip()
         if not state["engine_instance"] and name:
-            # #3960 未派发守卫（承接 #285 防"错误归因"口径）：最近一条 task 是
+            # 未派发守卫（防"错误归因"口径）：最近一条 task 是
             # queued/pending/failed/cancelled 且无任何真实绑定（task runtime_id>0 /
             # 场景 / session）时，events.runtime 里的 bare 类型名（如派发未 claim、
             # 池模式 pool:<type>）不是执行后回写值——不做实例名/类型名兜底，
@@ -755,7 +755,7 @@ class EventEngineAttribution:
                     if row:
                         state["runtime_id"] = int(row[0])
                         self._fill_engine(row, state)
-        # #3960：引擎来自场景/session 绑定或类型名兜底（非 task 真实派发），且任务
+        # 引擎来自场景/session 绑定或类型名兜底（非 task 真实派发），且任务
         # 尚未跑完（最近 task 行存在且非 completed/running）→ 前端引擎名旁标「待派发」。
         # 广播自跑/历史回写（completed/running）与 task 行已清理（!415，引擎确已执行）
         # 不标。
@@ -1086,7 +1086,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_ip"] = engine_ip
     result["runtime_id"] = _attribution.get("runtime_id")
     result["engine_type"] = _attribution.get("engine_type", "")
-    # #3960：详情透传「待派发」标记（场景/session 绑定且任务未跑完），前端引擎名旁标注
+    # 详情透传「待派发」标记（场景/session 绑定且任务未跑完），前端引擎名旁标注
     result["engine_pending"] = bool(_attribution.get("engine_pending"))
 
     engine_health = {"score": None, "total_tasks": 0, "failed_tasks": 0,

@@ -6774,13 +6774,6 @@ def _transport_providers() -> frozenset:
     return frozenset(_repo_listable_providers())
 
 
-def _clone_host(provider: str) -> str:
-    """按平台卡取 clone/web 域名（无卡时回退 provider key 自身）。"""
-    from src.domains.runtime.public import get_platform_card
-    card = get_platform_card(provider)
-    return ((card.host if card and card.host else "") or provider or "").strip()
-
-
 def _provider_display(provider: str) -> str:
     """平台展示名（卡 name；无卡回退 provider key）。"""
     from src.domains.runtime.public import get_platform_card

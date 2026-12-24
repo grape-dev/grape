@@ -11161,5 +11161,7 @@ def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
 try:
     from src.kernel.subgroup_routing import install_managed_repo_keys_loader as _install_loader
     _install_loader(managed_repo_keys_lookup)
-except Exception:
-    pass
+except (ImportError, AttributeError, RuntimeError, TypeError) as _exc:
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "managed repo keys projection loader registration failed: %s", _exc)
