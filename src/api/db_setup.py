@@ -1343,11 +1343,6 @@ def _create_indexes():
         # P2-B (): Composite index for OR-pair queries (repo_key=? AND issue_id=?)
         # Eliminates full table scan in _batch_fetch_agent_statuses / _batch_fetch_pr_issue_keys
         "CREATE INDEX IF NOT EXISTS idx_events_repo_issue ON events(repo_key, issue_id)",
-        # A2A 去重 / status 查询按 issue+agent+活跃态收敛。
-        "CREATE INDEX IF NOT EXISTS idx_events_repo_issue_agent_status "
-        "ON events(repo_key, issue_id, agent_type, status)",
-        # 去重账本回填按 created_at 范围扫描，避免全表扫描。
-        "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at)",
         "CREATE INDEX IF NOT EXISTS idx_agent_sessions_repo ON devops_agent_session(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_event_route_config_repo ON event_route_config(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_bot_seen_messages_app_id ON bot_seen_messages(app_id)",
@@ -16245,3 +16240,16 @@ register_migration(
 # no such table: distributed_locks。迁移只补共享库；worker 本地库由启动自检兜底。
 register_migration(**_M_DISTRIBUTED_LOCKS)
 
+
+# ===== Issue #7419：events 查询索引走注册式迁移（202612240005 / 202612240006）=====
+# 合并改号：202612180001 已被 issue7455-vcs-legacy-auth-metrics-columns 占用，
+# 顺延取当前树最大号 202612240004 之后（202612240005 / 202612240006）。
+# 存量库已盖 legacy-stamp，启动不跑老轨 _create_indexes()，写在那里的补索引在存量
+# 环境永远建不出来（新库/CI 因老轨首跑而全绿）。索引登记为注册式迁移，老轨中的
+# 重复 DDL 同时删除；LEGACY_INDEX_DDL_FROZEN 与其断言语义不变。
+from src.domains.runtime.migrations.events_lookup_indexes import (  # noqa: E402
+    MIGRATION_REPO_ISSUE_AGENT_STATUS as _M_EVENTS_AGENT_STATUS_IDX,
+    MIGRATION_CREATED_AT as _M_EVENTS_CREATED_AT_IDX,
+)
+register_migration(**_M_EVENTS_AGENT_STATUS_IDX)
+register_migration(**_M_EVENTS_CREATED_AT_IDX)

@@ -1928,6 +1928,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
+        # Issue #6708：opencode 状态库 + 探活失败归因指标（口径同 acp：模型字段恒有
+        # 默认值，随心跳一并写回；列由注册式迁移 202612240002 补齐）。
         for _oc_col, _oc_val in (("opencode_state_db_bytes", body.opencode_state_db_bytes),
                                  ("opencode_state_db_wal_bytes", body.opencode_state_db_wal_bytes),
                                  ("opencode_state_db_total_bytes", body.opencode_state_db_total_bytes),
