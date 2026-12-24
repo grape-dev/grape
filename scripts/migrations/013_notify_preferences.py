@@ -33,17 +33,16 @@ COLUMNS = (
 
 
 def _columns(conn) -> list[str]:
-    try:
-        return [r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})").fetchall()]
-    except Exception:
-        try:
-            rows = conn.execute(
-                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (TABLE,)
-            ).fetchall()
-            return [r[0] for r in rows]
-        except Exception:
-            return []
+    from src.kernel.mysql_compat import get_db_backend
+
+    if get_db_backend() == "mysql":
+        rows = conn.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (TABLE,)
+        ).fetchall()
+        return [r[0] for r in rows or []]
+    rows = conn.execute(f"PRAGMA table_info({TABLE})").fetchall()
+    return [r[1] for r in rows or []]
 
 
 def ensure_notify_preferences(conn) -> dict:
@@ -63,8 +62,9 @@ def main(argv=None) -> int:
         print("--dry-run 与 --apply 不能同时给", file=sys.stderr)
         return 2
 
+    from src.kernel.mysql_compat import get_db_backend
     from src.kernel.session_manager import db
-    backend = "mysql" if os.environ.get("DEVOPS_DB_BACKEND", "").lower() == "mysql" else "sqlite"
+    backend = get_db_backend()
     cols_before = _columns(db)
     if args.dry_run:
         print(f"backend={backend} dry_run=True table={TABLE} exists={bool(cols_before)}")

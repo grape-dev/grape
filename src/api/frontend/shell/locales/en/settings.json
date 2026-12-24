@@ -200,6 +200,6 @@
     "load_failed": "Load failed",
     "empty_repos": "No repository overrides",
     "repo_exists": "This repository override already exists",
-  "repo_invalid": "Enter a repository key"
+    "repo_invalid": "Enter a repository key"
   }
 }

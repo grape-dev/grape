@@ -69,16 +69,8 @@ def _norm_repo_key(repo_key: Any) -> str:
     return to_repo_key(str(repo_key or "").strip())
 
 
-def _load_two_rows(user_id: Any, repo_key: str = "") -> tuple[dict, dict]:
+def _rows_for_pair(rows: list[dict] | None, repo_key: str = "") -> tuple[dict, dict]:
     rk = _norm_repo_key(repo_key)
-    try:
-        from src.domains.mgmt import public as mgmt_public
-
-        rows = mgmt_public.notify_pref_rows_any(user_id, rk)
-    except Exception as exc:  # noqa: BLE001 - fail open to default receive
-        log.warning("[im-notify] preference lookup failed user=%s repo=%s: %s",
-                    user_id, rk, exc)
-        return {}, {}
     global_row: dict = {}
     repo_row: dict = {}
     for row in rows or []:
@@ -91,12 +83,31 @@ def _load_two_rows(user_id: Any, repo_key: str = "") -> tuple[dict, dict]:
     return global_row, repo_row
 
 
+def _load_two_rows(user_id: Any, repo_key: str = "") -> tuple[dict, dict]:
+    from src.kernel import im_notify_pref_metrics as metrics
+
+    rk = _norm_repo_key(repo_key)
+    try:
+        from src.domains.mgmt import public as mgmt_public
+
+        rows = mgmt_public.notify_pref_rows_any(user_id, rk)
+    except Exception as exc:  # noqa: BLE001 - fail open to default receive
+        metrics.record_lookup_failure("rows")
+        log.warning("[im-notify] preference lookup failed user=%s repo=%s: %s",
+                    user_id, rk, exc)
+        return {}, {}
+    return _rows_for_pair(rows, repo_key)
+
+
 def _load_all_rows(user_id: Any) -> list[dict]:
+    from src.kernel import im_notify_pref_metrics as metrics
+
     try:
         from src.domains.mgmt import public as mgmt_public
 
         return list(mgmt_public.notify_pref_list_by_user_any(user_id) or [])
     except Exception as exc:  # noqa: BLE001 - fail open to default view
+        metrics.record_lookup_failure("list")
         log.warning("[im-notify] preference list failed user=%s: %s", user_id, exc)
         return []
 
@@ -139,8 +150,8 @@ def resolve(user_id: Any, repo_key: str = "") -> dict:
     return {**merged, "global_row": global_row, "repo_row": repo_row or None}
 
 
-def allow(user_id: Any, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
-    resolved = resolve(user_id, repo_key)
+def _decide_pair(global_row: dict, repo_row: dict, kind: str) -> tuple[bool, str]:
+    resolved = _merge_pair(global_row, repo_row)
     if not resolved["master"]:
         return False, resolved["master_layer"]
     kind_key = str(kind or "task")
@@ -149,6 +160,67 @@ def allow(user_id: Any, repo_key: str = "", kind: str = "task") -> tuple[bool, s
         return True, resolved["master_layer"]
     decision_layer = resolved["layers"].get(column, LAYER_DEFAULT)
     return bool(resolved["fields"].get(kind_key, True)), decision_layer
+
+
+def allow(user_id: Any, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
+    from src.kernel import im_notify_pref_metrics as metrics
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    uid = norm_uid(user_id or 0)
+    if not uid:
+        metrics.record_decision("allowed", LAYER_DEFAULT, kind)
+        return True, LAYER_DEFAULT
+    with feature_span("im.notify_pref.decision", {"kind": str(kind or "task")}), \
+            feature_profile({"feature": "im.notify_pref", "operation": "decision"}):
+        global_row, repo_row = _load_two_rows(uid, repo_key)
+        decision = _decide_pair(global_row, repo_row, kind)
+    metrics.record_decision(
+        "allowed" if decision[0] else "denied", decision[1], kind)
+    return decision
+
+
+def decide_many(entries: list[tuple[Any, str, str]]) -> list[tuple[bool, str]]:
+    from src.kernel import im_notify_pref_metrics as metrics
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    entries = list(entries or [])
+    if not entries:
+        return []
+    uids = list(dict.fromkeys(
+        uid for uid in (norm_uid(entry[0] or 0) for entry in entries) if uid))
+    rows_by_uid: dict | None = None
+    if uids:
+        try:
+            from src.domains.mgmt import public as mgmt_public
+
+            rows = mgmt_public.notify_pref_list_by_users_any(uids)
+            rows_by_uid = {}
+            for row in rows or []:
+                rows_by_uid.setdefault(
+                    norm_uid(row.get("user_id") or 0), []).append(row)
+        except Exception as exc:  # noqa: BLE001 - fail open to default receive
+            metrics.record_lookup_failure("batch")
+            log.warning("[im-notify] preference batch lookup failed users=%d: %s",
+                        len(uids), exc)
+    results: list[tuple[bool, str]] = []
+    with feature_span("im.notify_pref.decision_batch", {"count": len(entries)}), \
+            feature_profile({"feature": "im.notify_pref", "operation": "decide_many"}):
+        for entry in entries:
+            uid = norm_uid(entry[0] or 0)
+            repo_key = entry[1] if len(entry) > 1 else ""
+            kind = entry[2] if len(entry) > 2 else "task"
+            if not uid or rows_by_uid is None:
+                decision = (True, LAYER_DEFAULT)
+            else:
+                global_row, repo_row = _rows_for_pair(
+                    rows_by_uid.get(uid, []), repo_key)
+                decision = _decide_pair(global_row, repo_row, kind)
+            metrics.record_decision(
+                "allowed" if decision[0] else "denied", decision[1], kind)
+            results.append(decision)
+    return results
 
 
 def _raw_fields(row: dict | None) -> dict:

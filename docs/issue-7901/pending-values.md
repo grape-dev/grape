@@ -10,3 +10,11 @@ SQL DDL/migrations, and the Web settings form (`SettingsView.vue`).
 Adding or removing a kind requires updating all of these surfaces together.
 A single shared registry across Python, SQL, and Vue layers is deferred to
 avoid introducing cross-layer code generation in this change.
+
+## grape-cli follow-up (cross-repo)
+
+The new user-facing API endpoints (`GET/PUT /api/im/notify-prefs` and
+`GET/PUT/DELETE /api/im/notify-prefs/repos/{repo_key}`) are not yet exposed
+through the `grape` CLI (`grape-dev/grape-cli` is a separate repository).
+Adding `grape im notify-prefs ...` commands that consume this PR's OpenAPI
+contract is tracked as a cross-repo follow-up for maintainer confirmation.

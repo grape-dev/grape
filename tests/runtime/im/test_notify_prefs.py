@@ -275,7 +275,7 @@ def test_bot_notify_commands(pref_db, monkeypatch):
     assert "/notify" in EG._QUICK_CMD_HELP
 
 
-def test_migration_013_idempotent_and_dual_dialect():
+def _load_migration_013():
     import importlib.util
     from pathlib import Path
     root = Path(__file__).resolve().parents[3]
@@ -283,6 +283,11 @@ def test_migration_013_idempotent_and_dual_dialect():
     spec = importlib.util.spec_from_file_location("migrations_013_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def test_migration_013_idempotent_and_dual_dialect():
+    module = _load_migration_013()
     conn = sqlite3.connect(":memory:")
     first = module.ensure_notify_preferences(conn)
     second = module.ensure_notify_preferences(conn)
@@ -298,3 +303,120 @@ def test_migration_013_idempotent_and_dual_dialect():
     mysql_ddl = translate_sql(_NOTIFY_PREF_DDL)
     assert "CREATE TABLE IF NOT EXISTS" in mysql_ddl
     assert "grape_t_notify_pref" in mysql_ddl
+    for col in module.COLUMNS:
+        assert col in mysql_ddl
+    assert "UNIQUE (user_id, repo_key)" in mysql_ddl
+    upsert = (
+        "INSERT INTO grape_t_notify_pref (user_id, repo_key, master, updated_at) "
+        "VALUES (?, ?, ?, datetime('now')) "
+        "ON CONFLICT(user_id, repo_key) DO UPDATE SET master=excluded.master, "
+        "updated_at=datetime('now')")
+    mysql_upsert = translate_sql(upsert)
+    assert "ON DUPLICATE KEY UPDATE master=VALUES(master)" in mysql_upsert
+    assert "datetime(" not in mysql_upsert
+
+
+def test_migration_013_columns_failure_propagates():
+    module = _load_migration_013()
+
+    class _Broken:
+        def execute(self, *args, **kwargs):
+            raise RuntimeError("db down")
+
+    with pytest.raises(RuntimeError, match="db down"):
+        module._columns(_Broken())
+
+
+def test_pref_save_is_single_statement_upsert(pref_db, monkeypatch):
+    import src.kernel.session_manager as sm
+    from src.domains.mgmt import public as mgmt_public
+
+    log: list[str] = []
+
+    class _CursorProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            log.append(sql)
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _ConnProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def cursor(self):
+            return _CursorProxy(self._inner.cursor())
+
+        def commit(self):
+            return self._inner.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(sm, "db", _ConnProxy(sm.db))
+    mgmt_public.notify_pref_save_any(402, "", {"master": True, "kind_task": False})
+    assert len(log) == 1
+    assert "ON CONFLICT(user_id, repo_key) DO UPDATE SET" in log[0]
+    mgmt_public.notify_pref_save_any(402, "", {"kind_awaiting": False})
+    assert len(log) == 2
+    assert "ON CONFLICT(user_id, repo_key) DO UPDATE SET" in log[1]
+    assert _allow(402, "", "task") == (False, "global")
+    assert _allow(402, "", "awaiting") == (False, "global")
+    assert _allow(402, "", "done") == (True, "default")
+
+
+def test_pref_decision_metric_collectable(pref_db):
+    from prometheus_client import generate_latest
+    from src.domains.insight import observability
+
+    _put(601, {"master": False})
+    assert _allow(601, "", "task") == (False, "global")
+    text = generate_latest(observability.registry).decode()
+    assert ('grape_im_notify_pref_decisions_total'
+            '{decision="denied",kind="task",layer="global"}') in text
+
+
+def test_outbox_batch_prefetches_pref_once(pref_db, clean_notify, monkeypatch):
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime.im import notify as N, outbox as OB
+
+    conn = sqlite3.connect(pref_db)
+    conn.execute(
+        "INSERT OR REPLACE INTO grape_t_channel_lease "
+        "(lease_key, channel_type, installation_id, lease_owner, updated_at) "
+        "VALUES ('feishu:inst-3','feishu','inst-3','owner-A','2026-11-12 00:00:00')")
+    conn.commit()
+    conn.close()
+    _put(302, {"master": False})
+    for uid, tid in ((302, "batch-302"), (303, "batch-303")):
+        OB.enqueue(out_track_id=tid, installation_id="inst-3", channel_type="feishu",
+                   channel_chat_id="oc_batch",
+                   payload={"kind": "task", "text": "x", "repo_key": "gitcode:o/r",
+                            "user_id": uid},
+                   expires_at=OB.new_expiry())
+    calls = []
+    original = mgmt_public.notify_pref_list_by_users_any
+
+    def _counting(uid_list):
+        calls.append(list(uid_list))
+        return original(uid_list)
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("per-row pref lookup must not run")
+
+    monkeypatch.setattr(mgmt_public, "notify_pref_list_by_users_any", _counting)
+    monkeypatch.setattr(mgmt_public, "notify_pref_rows_any", _forbidden)
+    channel = FakeChannel()
+    consumer = OB.OutboxConsumer(
+        FakeEngine({"inst-3": channel}, instance_id="owner-A"),
+        instance_id="owner-A")
+    assert _run(consumer.run_once()) == 2
+    assert calls == [[302, 303]]
+    assert channel.calls == 1
+    assert OB.get_row("batch-302")["status"] == "failed"
+    assert OB.get_row("batch-302")["last_error"] == "pref_off"
+    assert OB.get_row("batch-303")["status"] == "sent"

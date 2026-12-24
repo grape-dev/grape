@@ -2796,11 +2796,6 @@ _ANY_QUERIES: dict[str, str] = {
         "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
         "kind_pipeline_failed FROM grape_t_notify_pref "
         "WHERE user_id=? ORDER BY repo_key"),
-    "notify_pref_row_one": (
-        "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
-        "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
-        "kind_pipeline_failed FROM grape_t_notify_pref "
-        "WHERE user_id=? AND repo_key=?"),
     "notify_pref_delete_repo": (
         "DELETE FROM grape_t_notify_pref "
         "WHERE user_id=? AND repo_key=? AND repo_key<>''"),
@@ -7609,6 +7604,21 @@ def notify_pref_list_by_user_any(user_id: Any) -> list[dict]:
     return _notify_pref_dicts(read_all_any("notify_pref_list_by_user", (str(user_id),)))
 
 
+def notify_pref_list_by_users_any(user_ids: list[Any]) -> list[dict]:
+    """批量列出多个用户的全部偏好行（outbox 批次判定一次取全）。"""
+    uids = list(dict.fromkeys(str(u) for u in (user_ids or []) if str(u)))
+    if not uids:
+        return []
+    marks = ", ".join("?" for _ in uids)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
+            "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
+            "kind_pipeline_failed FROM grape_t_notify_pref "
+            f"WHERE user_id IN ({marks})", tuple(uids))
+        return _notify_pref_dicts(c.fetchall() or [])
+
+
 def _notify_pref_bool(value: Any):
     if value is None:
         return None
@@ -7625,21 +7635,16 @@ def notify_pref_save_any(user_id: Any, repo_key: str, fields: dict) -> None:
         return
     uid = str(user_id)
     rk = str(repo_key or "")
+    cols = ["user_id", "repo_key"] + list(updates)
+    marks = ", ".join("?" for _ in cols)
+    set_sql = ", ".join(f"{col}=excluded.{col}" for col in updates)
     with _any_cursor(write=True) as c:
-        row = c.execute(_any_sql("notify_pref_row_one"), (uid, rk)).fetchone()
-        if row:
-            set_sql = ", ".join(f"{col}=?" for col in updates)
-            c.execute(
-                f"UPDATE grape_t_notify_pref SET {set_sql}, updated_at=datetime('now') "
-                "WHERE user_id=? AND repo_key=?",
-                tuple(updates.values()) + (uid, rk))
-        else:
-            cols = ["user_id", "repo_key"] + list(updates)
-            marks = ", ".join("?" for _ in cols)
-            c.execute(
-                "INSERT INTO grape_t_notify_pref (" + ", ".join(cols) + ", updated_at) "
-                "VALUES (" + marks + ", datetime('now'))",
-                (uid, rk) + tuple(updates.values()))
+        c.execute(
+            "INSERT INTO grape_t_notify_pref (" + ", ".join(cols) + ", updated_at) "
+            "VALUES (" + marks + ", datetime('now')) "
+            "ON CONFLICT(user_id, repo_key) DO UPDATE SET "
+            + set_sql + ", updated_at=datetime('now')",
+            (uid, rk) + tuple(updates.values()))
 
 
 def notify_pref_delete_repo_any(user_id: Any, repo_key: str) -> int:

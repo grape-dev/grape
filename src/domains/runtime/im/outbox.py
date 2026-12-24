@@ -813,7 +813,8 @@ class OutboxConsumer:
             dedup_metrics.outbox_poll_inc("idle")
             return 0
         dedup_metrics.outbox_poll_inc("claimed")
-        from src.domains.runtime.im.notify import _deliver, build_cards_from_payload, pref_denied
+        from src.domains.runtime.im.notify import (_deliver, build_cards_from_payload,
+                                                 pref_denied_many)
         sent: list[str] = []
         failed: list[tuple[str, str]] = []
         paused_skips: list[dict] = []
@@ -822,20 +823,31 @@ class OutboxConsumer:
         # 多渠并发投递（2026-11-18）：逐行顺序 await 会让先排到的渠道先到、另一个晚 1~2s，
         # 用户侧体感「不是同时收到」。这里按行并发，但同一 (installation, chat) 内用锁串行保序。
         _locks: dict[tuple, "asyncio.Lock"] = {}
+        _pref_entries: list[tuple] = []
+        _pref_row_ids: list[int] = []
+        for _row in rows:
+            _payload = _row.get("payload") or {}
+            _uid = norm_uid(_payload.get("user_id") or 0)
+            if _uid:
+                _pref_entries.append((
+                    _uid,
+                    str(_payload.get("repo_key") or ""),
+                    str(_payload.get("kind") or "task"),
+                ))
+                _pref_row_ids.append(id(_row))
+        _pref_denied_by_row: dict[int, bool] = {}
+        if _pref_entries:
+            try:
+                _flags = await asyncio.to_thread(pref_denied_many, _pref_entries)
+                _pref_denied_by_row = dict(zip(_pref_row_ids, _flags))
+            except Exception as _e:
+                log.debug("[outbox] pref batch check skipped: %s", _e)
 
         async def _deliver_one(_row):
             _payload = _row.get("payload") or {}
             _chat = _row.get("channel_chat_id") or ""
-            _uid = norm_uid(_payload.get("user_id") or 0)
-            if _uid:
-                _kind = str(_payload.get("kind") or "task")
-                _rk = str(_payload.get("repo_key") or "")
-                try:
-                    if await asyncio.to_thread(pref_denied, _uid, _rk, _kind):
-                        return _row, _payload, _chat, False, False, "pref_off"
-                except Exception as _e:
-                    log.debug("[outbox] pref check skipped track=%s: %s",
-                              _row.get("out_track_id"), _e)
+            if _pref_denied_by_row.get(id(_row)):
+                return _row, _payload, _chat, False, False, "pref_off"
             _target = {"installation_id": _row["installation_id"],
                        "channel_type": _row["channel_type"]}
             _lock = _locks.setdefault((_row["installation_id"], _chat), asyncio.Lock())

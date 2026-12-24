@@ -69,6 +69,22 @@ def pref_denied(user_id: int | str, repo_key: str, kind: str) -> bool:
     return True
 
 
+def pref_denied_many(entries: list[tuple[int | str, str, str]]) -> list[bool]:
+    from src.domains.runtime.im import notify_pref
+
+    decisions = notify_pref.decide_many(entries)
+    out: list[bool] = []
+    for (user_id, repo_key, kind), (allowed, layer) in zip(entries, decisions):
+        if allowed:
+            out.append(False)
+            continue
+        _bump("skipped_pref_off")
+        log.info("[im-notify] skipped_pref_off uid=%s repo_key=%s kind=%s layer=%s",
+                 user_id, repo_key, kind, layer)
+        out.append(True)
+    return out
+
+
 
 _KIND_META = {
     "task": ("📋 信息知会", None),
@@ -1258,4 +1274,5 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
 __all__ = ["notify_user", "notify_issue_event", "notify_issue_event_async",
            "notify_repo_group", "schedule_notify",
            "build_card", "build_cards_from_payload", "active_targets", "p2p_chat_id",
-           "stats", "issue_url", "resolve_engine", "set_running_app", "pref_denied"]
+           "stats", "issue_url", "resolve_engine", "set_running_app", "pref_denied",
+           "pref_denied_many"]
