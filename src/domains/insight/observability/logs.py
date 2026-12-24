@@ -53,22 +53,50 @@ _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 # Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
 # 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
 # 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
+_SENSITIVE_KEYS = frozenset({
+    "access_token", "refresh_token", "session_token", "auth_token", "bearer_token",
+    "id_token", "client_secret", "secret_key", "private_key", "access_key",
+    "api_key", "apikey", "csrf_token", "xsrf_token",
+    "password", "passwd", "pwd", "secret", "token",
+    "my_password",
+    "db_password", "database_password", "mysql_password", "postgres_password",
+    "redis_password", "mongo_password",
+    "private_token", "gitlab_token", "amz_security_token",
+})
+_HEADER_PREFIX = "x_"
+_VALUE_END = r"\s\"',;()\[\]{}<>。，、；：）】」"
 _TOKEN_RES = [
-    re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
-    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^\s\"',;]+)"),
-    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
+    re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat_)[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"(?P<key>[A-Za-z][A-Za-z0-9_-]*)(?P<sep>\s*[=:]\s*)[\"']?"
+               r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
+               r"|[^" + _VALUE_END + r"]+)"),
+    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),
     re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
+               r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
+               r"|[^" + _VALUE_END + r"]+)"),
 ]
+
+
+def _is_sensitive_key(ident: str) -> bool:
+    """标识符是否凭据 key（`-` 与 `_` 视为同一分隔符后整标识符等值，`X-` 头取其后缀）。"""
+    key = ident.lower().replace("-", "_")
+    if key in _SENSITIVE_KEYS:
+        return True
+    return key.startswith(_HEADER_PREFIX) and key[len(_HEADER_PREFIX):] in _SENSITIVE_KEYS
+
 
 _UNCERTAIN_MARKER = " <redacted?>"
 
 
-def _mask_keep_reference(pattern, masker, text, uncertain_lines):
-    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。"""
+def _mask_keep_reference(pattern, masker, text, uncertain_lines, interest=None):
+    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。
+
+    `interest` 为候选命中过滤：返回 False 的命中整段不动（不做引用判定，也不登记不确定行）。
+    """
 
     def _repl(m):
+        if interest is not None and not interest(m):
+            return m.group(0)
         value = m.groupdict().get("value")
         if value is not None:
             if is_reference_or_placeholder(value):
@@ -103,7 +131,10 @@ def redact(text: str) -> str:
     s = str(text)
     uncertain_lines = set()
     s = _TOKEN_RES[0].sub(lambda m: m.group(1) + "***", s)
-    s = _mask_keep_reference(_TOKEN_RES[1], lambda m: f"{m.group(1)}=***", s, uncertain_lines)
+    s = _mask_keep_reference(_TOKEN_RES[1],
+                             lambda m: f"{m.group('key')}{m.group('sep')}***",
+                             s, uncertain_lines,
+                             interest=lambda m: _is_sensitive_key(m.group("key")))
     s = _mask_keep_reference(_TOKEN_RES[2], lambda m: f"://{m.group(1)}:***@", s, uncertain_lines)
     s = _mask_keep_reference(_TOKEN_RES[3], lambda m: m.group(1) + "***", s, uncertain_lines)
     s = _mark_uncertain(s, uncertain_lines)

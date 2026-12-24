@@ -205,7 +205,7 @@ if _log_dir_error:
 # 导入期一次性临时变量，用完即删，避免残留为模块公开属性。
 del _log_init_stage, _log_dir_error
 
-_stream_handler = logging.StreamHandler()
+_stream_handler = logging.StreamHandler(sys.stderr)
 _stream_handler.setLevel(_LOG_LEVEL)
 _stream_handler.setFormatter(_JsonFormatter())
 _stream_handler.addFilter(_RequestIdFilter())
@@ -214,12 +214,21 @@ _handlers = [_h for _h in (_file_handler, _stream_handler) if _h is not None]
 if not _handlers:
     _handlers = [logging.NullHandler()]
 
-logging.basicConfig(
-    level=_LOG_LEVEL,
-    handlers=_handlers,
-)
+_root_logger = logging.getLogger()
+_root_configured = bool(_root_logger.handlers)
+if not _root_configured:
+    logging.basicConfig(
+        level=_LOG_LEVEL,
+        handlers=_handlers,
+    )
 log = logging.getLogger("devops-bot")
+log.setLevel(_LOG_LEVEL)
+if _root_configured:
+    for _h in _handlers:
+        log.addHandler(_h)
+    log.propagate = False
 log.addFilter(_RequestIdFilter())
+del _root_logger, _root_configured
 
 
 def env_int(name: str, default: int, *, minimum: int = 1,
