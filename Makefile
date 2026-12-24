@@ -75,28 +75,27 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
-# lint 使用上方 PYTHON 变量选定的解释器（venv/bin/python 优先，否则 python3）；
-# 运行前需确保该解释器已安装门禁依赖。
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
-	$(PYTHON) -c "import src.api.main; print('import OK')"
-	$(PYTHON) scripts/check_import_boundaries.py
-	$(PYTHON) scripts/check_undefined_names.py
-	$(PYTHON) scripts/check_duplicate_defs.py
-	$(PYTHON) scripts/check_f811.py
-	$(PYTHON) scripts/check_async_blocking.py
-	$(PYTHON) scripts/check_db_lock_external_io.py
-	$(PYTHON) scripts/check_lock_heavy_ops.py
-	$(PYTHON) scripts/check_read_path_lock.py
-	$(PYTHON) scripts/check_pipeline_contract.py
-	$(PYTHON) scripts/check_im_seen_dedup.py
-	$(PYTHON) scripts/engine_descriptor_drift.py
-	$(PYTHON) scripts/sandbox_manifest_drift.py
-	$(PYTHON) scripts/check_frontend_syntax_target.py
-	$(PYTHON) scripts/check_change_size.py --warn
-	$(PYTHON) scripts/check_metric_collectable.py --warn
-	$(PYTHON) scripts/check-secrets.py
-	$(PYTHON) scripts/check_comment_hygiene.py
-	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
+	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
+	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
+	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
+	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
+	"$$LINT_PYTHON" scripts/check_f811.py; \
+	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
+	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
+	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
+	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
+	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
+	"$$LINT_PYTHON" scripts/check_im_seen_dedup.py; \
+	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
+	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
+	"$$LINT_PYTHON" scripts/check_frontend_syntax_target.py; \
+	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
+	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
+	"$$LINT_PYTHON" scripts/check-secrets.py; \
+	"$$LINT_PYTHON" scripts/check_comment_hygiene.py; \
+	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
