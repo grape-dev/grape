@@ -679,15 +679,48 @@ def _derive_engine_error_code(meta: dict, version: str) -> str:
     return ENGINE_ERROR_MISSING
 
 
-def normalize_project_info_meta(meta: dict) -> dict:
+def _project_info_files_unindexed(files) -> bool:
+    if not isinstance(files, dict) or not files:
+        return False
+    texts = []
+    for name in (_GRAPH_FILE, _CAP_FILE):
+        if name in files:
+            texts.append(_content_text(files.get(name)))
+    if not texts:
+        return False
+    return _codegraph_unindexed(texts)
+
+
+def normalize_project_info_meta(meta: dict, files: dict | None = None) -> dict:
     """读取侧统一归一：净化 engine_version 并为旧基线派生结构化引擎原因。"""
     if not isinstance(meta, dict) or not meta:
         return meta
+    meta = dict(meta)
     version = _sanitize_engine_version(str(meta.get("engine_version") or ""))
     meta["engine_version"] = version
-    code = str(meta.get("engine_error_code") or "")
+    code = str(meta.get("engine_error_code") or "").strip()
+    legacy_unindexed = (
+        not bool(meta.get("degraded"))
+        and not code
+        and _project_info_files_unindexed(files)
+    )
+    if legacy_unindexed:
+        existing_note = str(meta.get("note") or "").strip()
+        if not existing_note or any(m in existing_note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+            existing_note = "codegraph index missing (no files listed)"
+        meta["degraded"] = True
+        meta["note"] = existing_note
+        meta["degraded_reason"] = {
+            "code": "codegraph_index_missing",
+            "detail": "codegraph listed no indexed files",
+            "stage": "index",
+        }
+        meta["fallback"] = _degraded_fallback()
     if not code and bool(meta.get("degraded")):
-        code = _derive_engine_error_code(meta, version)
+        if legacy_unindexed:
+            code = ENGINE_ERROR_INDEX_MISSING if version else ENGINE_ERROR_PROBE_FAILED
+        else:
+            code = _derive_engine_error_code(meta, version)
     meta["engine_error_code"] = code
     meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code, "") if code else ""
     reason = meta.get("degraded_reason")
@@ -697,6 +730,9 @@ def normalize_project_info_meta(meta: dict) -> dict:
             reason = dict(reason)
             reason["detail"] = cleaned
             meta["degraded_reason"] = reason
+    note = str(meta.get("note") or "").strip()
+    if note and any(m in note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+        meta["note"] = _clean_engine_detail(note, code)
     return meta
 
 
@@ -905,7 +941,7 @@ def normalize_project_info_response(files: dict, meta: dict) -> tuple[dict, dict
     if (not isinstance(stored, dict) or not stored
             or (has_content and not any(stored.values()))):
         meta["sections_available"] = _sections_available_from_files(files)
-    normalize_project_info_meta(meta)
+    meta = normalize_project_info_meta(meta, files)
     if ".metadata.json" in files:
         files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
     return files, meta

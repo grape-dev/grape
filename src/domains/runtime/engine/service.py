@@ -2906,6 +2906,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
     try:
         from src.kernel.config import WORKSPACE_DIR
         from src.kernel.repo_key import split_owner_repo
+        from src.domains.runtime.project_info.builder import normalize_project_info_meta
         owner, rname = split_owner_repo(repo_key)
 
         try:
@@ -2934,8 +2935,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
                         meta = json.loads(files[".metadata.json"])
                     except Exception:
                         meta = {}
-                from src.domains.runtime.project_info.builder import normalize_project_info_meta
-                meta = normalize_project_info_meta(meta)
+                meta = normalize_project_info_meta(meta, files)
                 files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
                 return files, meta
 
@@ -2960,8 +2960,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
                     meta = json.load(f)
             except Exception:
                 meta = {}
-        from src.domains.runtime.project_info.builder import normalize_project_info_meta
-        meta = normalize_project_info_meta(meta)
+        meta = normalize_project_info_meta(meta, files)
         if files:
             files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
         return files, meta
@@ -2981,6 +2980,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
     try:
         from src.kernel.config import WORKSPACE_DIR
         from src.kernel.repo_key import split_owner_repo
+        from src.domains.runtime.project_info.builder import normalize_project_info_meta
         owner, rname = split_owner_repo(repo_key)
 
         try:
@@ -3009,8 +3009,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
                         meta = json.loads(files[".metadata.json"]["content"])
                     except Exception:
                         meta = {}
-                from src.domains.runtime.project_info.builder import normalize_project_info_meta
-                meta = normalize_project_info_meta(meta)
+                meta = normalize_project_info_meta(meta, files)
                 files[".metadata.json"] = {"content": json.dumps(meta, ensure_ascii=False), "obs_key": ""}
                 return files, meta
 
@@ -3035,8 +3034,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
                     meta = json.load(f)
             except Exception:
                 meta = {}
-        from src.domains.runtime.project_info.builder import normalize_project_info_meta
-        meta = normalize_project_info_meta(meta)
+        meta = normalize_project_info_meta(meta, files)
         if files:
             files[".metadata.json"] = {"content": json.dumps(meta, ensure_ascii=False), "obs_key": ""}
         return files, meta

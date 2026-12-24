@@ -649,8 +649,9 @@ class TestEngineErrorMeta:
             json.dump(meta, f)
 
     def _read_meta(self, b):
-        return json.load(open(os.path.join(b._pi_dir("gitcode:org/test"), ".metadata.json"),
-                              encoding="utf-8"))
+        path = os.path.join(b._pi_dir("gitcode:org/test"), ".metadata.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
 
     def test_engine_missing_returns_structured_reason(self, _tmp_workspace, monkeypatch):
         b = self._patch_build(
@@ -728,3 +729,27 @@ class TestEngineErrorMeta:
             "engine_version": "",
         })
         assert m3["engine_error_code"] == "engine_probe_failed"
+        m4 = b.normalize_project_info_meta({
+            "degraded": True,
+            "degraded_reason": {"code": "codegraph_unavailable", "detail": "", "stage": "index"},
+            "engine_version": "0.9.0",
+            "note": "[Errno 2] No such file or directory: 'codegraph'",
+        })
+        assert "Errno 2" not in m4["note"]
+        assert m4["note"]
+
+    def test_normalize_legacy_degraded_false_unindexed_baseline(self):
+        import src.domains.runtime.project_info.builder as b
+        files = {
+            "project-graph.md": (
+                "# Project Graph\n\n## Architecture Overview\n"
+                "No symbols indexed yet. Run `codegraph init`.\n"
+            ),
+        }
+        m = b.normalize_project_info_meta(
+            {"degraded": False, "engine_version": "1.2.3", "note": ""}, files)
+        assert m["degraded"] is True
+        assert m["degraded_reason"]["code"] == "codegraph_index_missing"
+        assert m["engine_error_code"] == "engine_index_missing"
+        assert m["engine_error_hint"]
+        assert m["fallback"]
