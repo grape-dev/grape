@@ -93,7 +93,7 @@ def test_escalation_due_only_after_threshold_and_once():
     assert p.escalation_due({}, old, now) is None          # 未配置不升级
     silenced = {**old, "silenced_until": (now + timedelta(hours=1)).isoformat()}
     expired = {**old, "silenced_until": (now - timedelta(minutes=1)).isoformat()}
-    assert p.escalation_due(rule, silenced, now) is None    # 静默生效中不提名升级
+    assert p.escalation_due(rule, silenced, now) is None
     assert p.escalation_due(rule, expired, now) is not None
 
 
