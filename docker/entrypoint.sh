@@ -31,6 +31,10 @@ case "$ROLE" in
     # uvicorn 多 worker 会让每个子进程各起一套认领器与线程池，同一任务被重复认领；
     # 并发调执行池，不调 uvicorn worker 数。
     WORKERS="${GRAPE_WORKERS:-1}"
+    # Issue #7697：Android/Gradle 工具链默认落点，与镜像预置层、compose 注入一致
+    export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/opt/gradle-user-home}"
+    export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+    export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
     ;;
   insight)
     APP="src.api.grape_insight_server:app"; PORT="${GRAPE_PORT:-38084}"
@@ -103,6 +107,19 @@ if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
   printf '{"server_base_url":"%s","webhook_url":"%s"}\n' "${PUBLIC_BASE_URL%/}" "$_webhook" \
     > /app/configs/server-config.json
   echo "[entrypoint] server-config.json written from PUBLIC_BASE_URL" >&2
+fi
+
+# Issue #7697：worker 启动时检查 Gradle 8.13 / Android SDK 35 可用性。预检只告警不阻断启动
+# （脚本自身以 env_missing 快速返回，避免把环境缺失留到构建超时）；非 worker 角色不检查。
+# 入口在镜像里位于 /usr/local/bin，按入口目录相对定位会指到 /scripts（不存在），
+# 因此脚本位置固定为 $GRAPE_APP_ROOT/scripts —— 与两个 Dockerfile 的 COPY 落点一致。
+_ANDROID_PREFLIGHT_SH="${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"
+if [ -f "$_ANDROID_PREFLIGHT_SH" ]; then
+  # shellcheck source=scripts/android_preflight.sh
+  . "$_ANDROID_PREFLIGHT_SH"
+  android_toolchain_preflight "$ROLE"
+elif [ "$ROLE" = "worker" ]; then
+  echo "[entrypoint] warning: android toolchain preflight helper missing at $_ANDROID_PREFLIGHT_SH" >&2
 fi
 
 # shellcheck disable=SC2086

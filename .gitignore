@@ -124,6 +124,8 @@ scripts/check_*.py
 !scripts/check_grape_cli_env.py
 # Issue #7578：依赖清单驱动预检（check-all.sh / doctor.py 引用；审查环境缺包会让 pytest 收集整体中断）
 !scripts/check_declared_deps.py
+# Issue #7697：worker 运行期 Gradle/Android SDK 环境预检（entrypoint 与调用方引用，须入库）
+!scripts/check_gradle_android_env.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py

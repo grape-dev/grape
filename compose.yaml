@@ -134,6 +134,10 @@ services:
       - grape-config:/home/grape/.config
       - grape-cache:/home/grape/.cache
       - grape-local:/home/grape/.local
+      # Issue #7697：Gradle wrapper 缓存与依赖缓存都写在 GRADLE_USER_HOME 下，
+      # 而本编排根文件系统只读——不挂卷时构建任务写不进缓存目录。首次挂载由镜像
+      # 预置层的内容初始化（含 Gradle 8.13 分发包），属主随镜像内的 chown 保持 grape。
+      - grape-gradle-cache:/opt/gradle-user-home
     ports:
       - "${GRAPE_WORKER_PUBLISH:-127.0.0.1:38083}:38083"
     tmpfs:
@@ -239,6 +243,8 @@ volumes:
   grape-cache:
   # 引擎在 PATH 里查找 ~/.local/bin，该目录需存在且可写。
   grape-local:
+  # Issue #7697：Gradle 分发包与依赖缓存（worker 根文件系统只读，缓存必须落卷）。
+  grape-gradle-cache:
   # 采集栈的持久化数据。启用 observability profile 时才被创建。
   grape-prometheus:
   grape-loki:

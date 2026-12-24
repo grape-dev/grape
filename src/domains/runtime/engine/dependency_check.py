@@ -2,10 +2,12 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("devops-bot")
@@ -55,6 +57,33 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 # 显式开启时把 home 缓存（puppeteer/playwright 默认下载点）也纳入校验。
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
+
+# ===================== Issue #7697：Android 构建任务的工具链快失败 =====================
+# 容器入口的预检只写一行告警：缺工具链不是启动阻断条件。真正被浪费的是构建阶段——
+# 缺分发包/SDK 时 gradlew 要么从公网拉包、要么跑满构建超时，任务白占着执行池若干分钟
+# 才记 BLOCKED。判定只走 scripts/check_gradle_android_env.py 的退出码，本模块不复制
+# 它的判据（工具链口径只在那个脚本里变化）。
+ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
+ANDROID_GRADLE_BUILD_FILES = (
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+# Android 插件声明即「需要 SDK」的判据：普通 JVM Gradle 工程同样要 JDK 与分发包，
+# 但不需要 android-<sdk>/build-tools，按「是 Gradle 工程」一律要求会把它们全部拦掉。
+ANDROID_GRADLE_PLUGINS = (
+    "com.android.application", "com.android.library", "com.android.test",
+    "com.android.dynamic-feature")
+# 模块常见于根目录下一层（settings.gradle 的 include），再深一层覆盖嵌套模块。
+ANDROID_PROJECT_SCAN_DEPTH = 2
+ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
+ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
+ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
+# 插件也可经版本目录别名声明（alias(libs.plugins.android.application)）：构建脚本里
+# 没有插件 id，只有别名，判据必须落到目录里那条插件定义上。
+ANDROID_VERSION_CATALOG = "gradle/libs.versions.toml"
+ANDROID_VERSION_CATALOG_ALIAS_REF = re.compile(
+    r"alias\s*\(\s*libs\s*\.\s*plugins\s*\.([A-Za-z0-9_.]+)\s*\)")
+_TOML_SECTION = re.compile(r"^\[([^\]]+)\]$")
+_TOML_PLUGIN_ID = re.compile(r"\bid\s*=\s*[\"']([^\"']+)[\"']")
+_TOML_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
 
 
 class LLMCredentialInjectionError(Exception):
@@ -312,7 +341,171 @@ def _native_arch_missing(task: dict, env: dict) -> list:
     return missing
 
 
-def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
+def _android_checker_path() -> str:
+    """定位镜像/源码树里的预检脚本；找不到返回空串（调用方跳过，不据此判缺失）。"""
+    marker = Path(ANDROID_TOOLCHAIN_CHECKER)
+    candidates: list[Path] = []
+    app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
+    if app_root:
+        candidates.append(Path(app_root) / marker)
+    # 源码树里 scripts/ 与本文件所在目录同级：逐级上溯查找，不依赖文件层级深度。
+    candidates.extend(parent / marker for parent in Path(__file__).resolve().parents)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _version_catalog_path(base: Path) -> Path | None:
+    """版本目录文件的落点：工作区根，或工作区所在仓库根的 ``gradle/libs.versions.toml``。
+
+    工作区可能是仓库里的模块目录（别名指向的目录在仓库根），因此按仓库根再找一次。
+    """
+    direct = base / ANDROID_VERSION_CATALOG
+    if direct.is_file():
+        return direct
+    for parent in base.parents:
+        if (parent / ".git").exists():
+            candidate = parent / ANDROID_VERSION_CATALOG
+            return candidate if candidate.is_file() else None
+    return None
+
+
+def _accessor_path(key: str) -> str:
+    """目录键 → Gradle 访问器路径：``-``/``_``/``.`` 在 ``libs.plugins.<path>`` 里都成点。"""
+    return re.sub(r"[-_.]+", ".", key.strip().strip("'\""))
+
+
+def _catalog_android_aliases(catalog: Path) -> set[str]:
+    """版本目录 ``[plugins]`` 里插件 id 属于 Android 的条目，按访问器路径返回。
+
+    条目有 ``key = "id"`` 与 ``key = { id = "…" }`` 两种写法，内联表允许跨行。
+    """
+    try:
+        with open(catalog, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(ANDROID_BUILD_FILE_READ_LIMIT).splitlines()
+    except OSError:
+        return set()
+    aliases: set[str] = set()
+    section = ""
+    entry = ""
+    for raw in lines:
+        line = raw.strip()
+        if entry:
+            entry = f"{entry} {line}"
+        else:
+            if not line or line.startswith("#"):
+                continue
+            header = _TOML_SECTION.match(line)
+            if header:
+                section = header.group(1).strip()
+                continue
+            entry = line
+        if entry.count("{") > entry.count("}"):
+            continue
+        key, sep, value = entry.partition("=")
+        entry = ""
+        if section != "plugins" or not sep:
+            continue
+        ids = _TOML_PLUGIN_ID.findall(value) or _TOML_QUOTED.findall(value)[:1]
+        if any(plugin in plugin_id for plugin_id in ids for plugin in ANDROID_GRADLE_PLUGINS):
+            aliases.add(_accessor_path(key))
+    return aliases
+
+
+def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH) -> bool:
+    """工作区是否是 Android 构建：Gradle 构建脚本里声明了 Android 插件。
+
+    插件既可能写成字面量 ``id "com.android.application"``，也可能经版本目录别名
+    ``alias(libs.plugins.android.application)`` 声明——后者的判据是目录里登记的 id。
+    只看插件声明，不看目录名与仓库名——判定对象是「这次构建需不需要 Android SDK」，
+    项目叫什么与它无关。
+    """
+    try:
+        base = Path(cwd)
+    except TypeError:
+        return False
+    if not base.is_dir():
+        return False
+    catalog = _version_catalog_path(base)
+    aliases = _catalog_android_aliases(catalog) if catalog else set()
+    level = [base]
+    remaining = max(depth, 1)
+    while level:
+        next_level: list[Path] = []
+        for cur in level:
+            for name in ANDROID_GRADLE_BUILD_FILES:
+                build_file = cur / name
+                if not build_file.is_file():
+                    continue
+                try:
+                    with open(build_file, "r", encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(ANDROID_BUILD_FILE_READ_LIMIT)
+                except OSError:
+                    continue
+                if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
+                    return True
+                if aliases:
+                    for alias in ANDROID_VERSION_CATALOG_ALIAS_REF.findall(text):
+                        if _accessor_path(alias) in aliases:
+                            return True
+            if remaining:
+                try:
+                    for entry in cur.iterdir():
+                        if (entry.is_dir() and not entry.name.startswith(".")
+                                and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
+                            next_level.append(entry)
+                except OSError:
+                    continue
+        level = next_level
+        remaining -= 1
+    return False
+
+
+def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = "",
+                              run=None) -> str:
+    """Android 构建任务缺工具链时返回一条诊断，否则返回空串。
+
+    诊断带上预检脚本给出的 component/expected/hint 与 ``code=env_missing``，让任务失败原因
+    与容器入口那条告警同源；其余工程（含普通 JVM Gradle）零副作用，不做任何判定。
+    """
+    env = env if isinstance(env, dict) else {}
+    cwd = cwd or str(task.get("cwd") or "")
+    if not cwd or not is_android_gradle_project(cwd):
+        return ""
+    checker = _android_checker_path()
+    if not checker:
+        log.warning(f"android toolchain preflight skipped: {ANDROID_TOOLCHAIN_CHECKER} "
+                    f"not found (task={task.get('id', '')})")
+        return ""
+    if run is None:
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                  check=False, env={**os.environ, **env})
+    try:
+        proc = run([sys.executable, checker, "--json"], ANDROID_TOOLCHAIN_CHECK_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - 预检自身故障不阻断任务，交给构建阶段暴露
+        log.warning(f"android toolchain preflight failed to run (skipped, "
+                    f"task={task.get('id', '')}): {exc}")
+        return ""
+    if int(getattr(proc, "returncode", 1) or 0) == 0:
+        return ""
+    detail = {}
+    try:
+        detail = json.loads(getattr(proc, "stdout", "") or "{}")
+    except Exception:  # noqa: BLE001 - 非 JSON 出参只留原始首行
+        detail = {}
+    component = str(detail.get("component") or "toolchain")
+    expected = str(detail.get("expected") or "")
+    hint = str(detail.get("hint") or (getattr(proc, "stdout", "") or "").strip()[:200])
+    return (
+        f"Android build toolchain unavailable (code=env_missing, component={component}, "
+        f"expected={expected}, exit={getattr(proc, 'returncode', '?')}, task={task.get('id', '')}, "
+        f"agent={task.get('agent_type', '')}): {hint}")
+
+
+def validate_workspace_execution_env(task: dict, env: dict | None = None,
+                                     cwd: str = "") -> None:
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
     agent_type = task.get("agent_type") or ""
@@ -352,6 +545,12 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
     except Exception as _nae:  # noqa: BLE001 - 校验器故障按跳过处理，不阻断任务
         # 探测失败不等于产物架构错误，校验器自身故障不阻断任务。
         log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
+
+    # Issue #7697：Android 构建缺工具链时在此收口（env_missing），不让一次注定超时的
+    # 构建占住执行池；非 Android 工程不产生任何判定。
+    _android_missing = android_toolchain_missing(task, env, cwd=cwd)
+    if _android_missing:
+        missing.append(_android_missing)
 
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
