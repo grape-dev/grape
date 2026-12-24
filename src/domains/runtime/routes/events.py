@@ -3643,7 +3643,6 @@ def list_events(owner: str, repo: str,
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
     _enforce_repo_session_read_scope(user, _cand)
-
     from src.api.deps import guard_repo_read
     guard_repo_read(user, "repo.pipeline.read", repo_key)
 

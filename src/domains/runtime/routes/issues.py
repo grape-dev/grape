@@ -457,6 +457,18 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
+def _session_scope_denied(repo_keys: list[str]) -> HTTPException:
+    """会话作用域 403 的唯一出口（#7405：reason 由单一原语 ``deny_fields`` 派生）。
+
+    放行判据（会话仓 ∪ 场景关联仓）由 ``_enforce_session_repo_scope`` 持有，这里只
+    把拒绝原因交给原语；reason 取自平台侧事实（仓级不可达台账 / 托管登记），不看
+    调用方凭据。
+    """
+    from src.api.event_scope_reason import deny_fields
+    _target = next((k for k in repo_keys or [] if k), "")
+    return HTTPException(status_code=403, detail=deny_fields(_target))
+
+
 def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
     """repo 作用域会话（tk_/tko_）限定其绑定仓库：请求 repo_keys 含该仓才放行。
 
@@ -481,17 +493,20 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
     if any(same_repo_key(_tok_repo, k) for k in repo_keys if k):
         return
     if is_worker_session(user):
-        try:
-            from src.api.session_repo_scope import allowed_repo_keys
-            _allowed = allowed_repo_keys(user)
-        except Exception:
-            _allowed = []
-        if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
-            return
-    raise HTTPException(
-        status_code=403,
-        detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
-
+        _tok_repo = user.get("repo_key") or ""
+        if _tok_repo:
+            # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
+            from src.kernel.repo_key import same_repo_key
+            if any(same_repo_key(_tok_repo, k) for k in repo_keys):
+                return
+            try:
+                from src.api.session_repo_scope import allowed_repo_keys
+                _allowed = allowed_repo_keys(user)
+            except Exception:
+                _allowed = []
+            if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
+                return
+            raise _session_scope_denied(repo_keys)
 def _pr_card_review_map(rows: list) -> dict:
     """Issue #5246：PR 订阅伪卡片 → 审核点态（载体行 `issue_number=pr_*`）。
 
@@ -2914,6 +2929,9 @@ def get_issue_status(issue_id: str,
                         _fb_repo, _pr_info["issue_number"])
                 return _fb_out
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    # Issue #7405：status 与 detail/events/pipeline 共用同一会话作用域出口；目标仓来自
+    # 台账行（路径参数是内部 id），同一 (token, target) 必须得到同一 decision/reason。
+    _enforce_session_repo_scope(user, [row[2]])
     # Issue #4024：审核点态读回与置位/详情聚合同源（单一事实源 = 本行 status + stage）
     from src.domains.runtime.pipeline_status import derive_review_status
     _status = (row[1] or "")
@@ -7159,9 +7177,10 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
+    # Issue #7405：与 detail/events/status 共用同一会话作用域出口——同一
+    # (token, target) 在所有读入口得到同一 decision/reason。
     _enforce_session_repo_scope(user, repo_keys)
-    guard_repo_read(user, "repo.pipeline.read", repo_keys[0])
-    # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
+    guard_repo_read(user, "repo.pipeline.read", repo_keys[0])    # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
     # 20261127：只取目标编号的事件（原实现整仓全量扫描，单请求 1~4 秒）。
     group_map = _group_events_by_issue(repo_keys, [num] if num else None)

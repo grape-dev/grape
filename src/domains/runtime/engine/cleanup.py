@@ -2987,7 +2987,17 @@ async def sweep_tasks_loop() -> None:
                 cleaned += _starved
             except Exception as e:
                 log.warning(f"Task sweeper starved sweep failed: {e}")
-            # 交付核验超时落下的待复核记录按周期复核——查到关联 PR 即结案，
+            # Issue #7405：上游不可达仓的任务兜底收敛——warn 档只按仓汇总告警，
+            # enforce 档经 fail_task 置 failed 并通知归属人；已终态任务不匹配（幂等）。
+            try:
+                from src.domains.runtime.vcs.unreachable_task_convergence import (
+                    sweep_unreachable_repo_tasks_once)
+                _unreach = await _aio.to_thread(sweep_unreachable_repo_tasks_once)
+                if _unreach.get("failed"):
+                    cleaned += int(_unreach.get("failed") or 0)
+            except Exception as e:
+                log.warning(f"Task sweeper unreachable-repo convergence failed: {e}")
+            # Issue #6917：交付核验超时落下的待复核记录按周期复核——查到关联 PR 即结案，
             # 避免「待复核」只有写入没有闭合路径。
             try:
                 from src.domains.runtime.engine.delivery_verify import (
@@ -3267,7 +3277,14 @@ def sweep_tasks_once() -> int:
         cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor, commit=_commit)
     except Exception as e:
         log.warning(f"sweeper starved-task sweep failed: {e}")
-    # 待复核记录周期复核结案（与 sweep_tasks_loop 同口径）。
+    # Issue #7405：上游不可达仓的任务兜底收敛（与 sweep_tasks_loop 同口径）。
+    try:
+        from src.domains.runtime.vcs.unreachable_task_convergence import (
+            sweep_unreachable_repo_tasks_once)
+        cleaned += int(sweep_unreachable_repo_tasks_once().get("failed") or 0)
+    except Exception as e:
+        log.warning(f"sweeper unreachable-repo convergence failed: {e}")
+    # Issue #6917：待复核记录周期复核结案（与 sweep_tasks_loop 同口径）。
     try:
         from src.domains.runtime.engine.delivery_verify import (
             recheck_pending_deliveries_once)
