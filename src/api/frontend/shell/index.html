@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=18">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=454">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=471">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <link rel="stylesheet" href="/static/workbench.css?v=49">
@@ -24,7 +24,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='279';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='283';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -135,9 +135,12 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
 .sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
-  border:none;border-radius:6px;background:transparent;color:#c7c7cc;font-size:14px;line-height:1;cursor:pointer}
+  border:none;border-radius:6px;background:transparent;color:#c7c7cc;line-height:1;cursor:pointer}
+.sb-repoopt-pin svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;
+  stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
 .sb-repoopt-pin.on{color:var(--rp-pin)}
+.sb-repoopt-pin.on svg{width:18px;height:18px;fill:currentColor;stroke:none}
 [data-theme-mode="dark"] .sb-repoopt-open:hover,
 [data-theme-mode="dark"] .sb-repoopt-pin:hover,
 [data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
@@ -456,31 +459,31 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=8f2b609a"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=853898d3"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=ca81f1ad"></script>
-<script type="module" src="/static-vue/viewjs/agent-view.js?v=692f1aa2"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=6b2afb0d"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=756aa06a"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=efdcea95"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=f41ac766"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=9aebfad2"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=8efc16d6"></script>
+<script type="module" src="/static-vue/viewjs/agent-view.js?v=0958722d"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=94ebc076"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=ebb60956"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=69a74290"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=f831316b"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=e8b429fc"></script>
 <script type="module" src="/static-vue/viewjs/permissions-view.js?v=cb3daad6"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=f57c9c1c"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=51e6ea30"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=e8ec39e1"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=233cb180"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=0d255380"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=305c0070"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=81f64cf3"></script>
-<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=1ae3f8fb"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=a3332c91"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=6c3dfd79"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=4545b561"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=761315b5"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=0648d401"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=6ffabec8"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=f145b2bc"></script>
+<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=889fca0c"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback.js?v=ab1be5a4"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=f2bc0e2a"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=eb6504dd"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=dc7ded49"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=3ed5efb5"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=f331ed4e"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
-<script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
+<script src="/static/js/platform-icons.js?v=3" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/workbench-navigation.js?v=16" defer></script>
-<script src="/static/js/app.js?v=389" defer></script>
+<script src="/static/js/workbench-navigation.js?v=19" defer></script>
+<script src="/static/js/app.js?v=394" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=d2bee52d"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=b6dc49c6"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 <!-- Help Drawer -->

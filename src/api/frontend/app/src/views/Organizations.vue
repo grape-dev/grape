@@ -1275,14 +1275,15 @@ function repoIcon(repo) {
   return typeof G.platformIcon === 'function' ? G.platformIcon(repoProvider(repo), 16) : '📦'
 }
 function repoPageUrl(repo) {
+  if (repo && repo.web_url) return repo.web_url
   const key = String((repo && repo.repo_key) || '')
   const provider = repoProvider(repo)
-  const host =
-    (typeof G.platformHost === 'function' && G.platformHost(provider)) || 'gitcode.com'
   const fullName =
     String((repo && repo.full_name) || '').trim() || key.split(':').slice(-1)[0]
   if (!fullName) return '#'
-  return 'https://' + host + '/' + fullName
+  const url =
+    typeof G.platformRepoUrl === 'function' ? G.platformRepoUrl(provider, fullName) : ''
+  return url || '#'
 }
 const orgRepo = computed(() => repos.value.find((r) => !!r.is_org_repo) || null)
 const linkedRepos = computed(() => repos.value.filter((r) => !r.is_org_repo))

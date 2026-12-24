@@ -182,11 +182,14 @@
   filter: none !important;
 }
 #pageContent .cv .conv-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   background: transparent;
   border: 0;
   border-radius: 8px;
   margin: 0;
-  padding: 7px 9px;
+  padding: 7px 5px 7px 9px;
   min-height: 0;
   color: var(--wb-muted);
   font-size: 14px !important;
@@ -206,10 +209,12 @@
 }
 #pageContent .cv .cv__newbar + .cv__group h2 { padding-top: 0; }
 #pageContent .cv .cv__conv-open {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  min-width: 0;
+  width: auto;
   min-height: 0;
   padding: 0;
   border: 0;
@@ -219,10 +224,40 @@
   cursor: pointer;
   text-align: left;
 }
-#pageContent .cv .cv__conv-open .conv-title { flex: 1; min-width: 0; margin: 0; font-size: 14px !important; font-weight: inherit; color: inherit; line-height: inherit; }
-#pageContent .cv .cv__conv-open .conv-meta { margin: 0; color: var(--wb-subtle); font-size: 10.5px !important; white-space: nowrap; }
-#pageContent .cv .conv-del { background: var(--wb-hover); border: 0; color: var(--wb-muted); }
-#pageContent .cv .conv-item:focus-within .conv-del { opacity: 1; visibility: visible; }
+#pageContent .cv .cv__conv-open .conv-title { flex: 1; min-width: 0; margin: 0; padding-right: 0; font-size: 14px !important; font-weight: inherit; color: inherit; line-height: inherit; }
+#pageContent .cv .cv__conv-open .conv-meta { flex: none; margin: 0; color: var(--wb-subtle); font-size: 10.5px !important; white-space: nowrap; }
+#pageContent .cv .conv-del {
+  position: static;
+  transform: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wb-subtle);
+  font-size: 11px !important;
+  line-height: 1;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s ease, color .15s ease, background .15s ease;
+}
+#pageContent .cv .conv-item:hover .conv-del,
+#pageContent .cv .conv-item:focus-within .conv-del {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+#pageContent .cv .conv-del:hover,
+#pageContent .cv .conv-del:focus-visible { background: var(--wb-hover); color: var(--r, #dc2828); }
+@media (hover: none) {
+  #pageContent .cv .conv-del { visibility: visible; opacity: 1; pointer-events: auto; }
+}
 #pageContent .cv .chat-hdr {
   flex: none;
   min-width: 0;
@@ -252,6 +287,56 @@
 #pageContent .cv .chat-body {
   background: var(--c);
   padding: 30px max(14px, calc((100% - 768px) / 2)) 40px;
+}
+#pageContent .cv .cv__scrolldown {
+  position: sticky;
+  bottom: -24px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: fit-content;
+  height: 32px;
+  margin: 4px auto 0;
+  padding: 0 12px;
+  border: 1px solid var(--wb-field-line);
+  border-radius: 999px;
+  background: var(--c);
+  color: var(--wb-ink);
+  box-shadow: 0 6px 24px -12px #00000029;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .15s ease, box-shadow .15s ease, transform .12s ease;
+}
+#pageContent .cv .cv__scrolldown:hover {
+  background: var(--wb-hover);
+}
+#pageContent .cv .cv__scrolldown:active {
+  transform: scale(.97);
+}
+#pageContent .cv .cv__scrolldown:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--wb-ink) 18%, transparent);
+  outline-offset: 2px;
+}
+#pageContent .cv .cv__scrolldown-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--wb-muted);
+}
+#pageContent .cv .cv__scrolldown-arrow svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+#pageContent .cv .cv__scrolldown:hover .cv__scrolldown-arrow {
+  color: var(--wb-ink);
 }
 #pageContent .cv .chat-body .msg {
   max-width: none;
@@ -285,6 +370,10 @@
   text-align: right;
 }
 #pageContent .cv .chat-body .msg.r.chat-msg-recalled {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
   width: auto;
   max-width: 100%;
   margin: 0 0 26px;
@@ -292,9 +381,47 @@
   border-radius: 0;
   background: transparent;
   color: var(--wb-subtle);
-  font-size: 11px !important;
-  font-style: italic;
+  font-size: 12px !important;
+  font-style: normal;
+  line-height: 1.5;
   text-align: right;
+}
+#pageContent .cv .chat-body .msg.r .msg-recall-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  left: -36px;
+  top: 50%;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--wb-line);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--wb-muted);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity .15s ease, color .15s ease, border-color .15s ease, background .15s ease;
+}
+#pageContent .cv .chat-body .msg.r:hover .msg-recall-btn,
+#pageContent .cv .chat-body .msg.r:focus-within .msg-recall-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+#pageContent .cv .chat-body .msg.r .msg-recall-btn:hover,
+#pageContent .cv .chat-body .msg.r .msg-recall-btn:focus-visible {
+  color: var(--r, #dc2828);
+  border-color: var(--r, #dc2828);
+  background: color-mix(in srgb, var(--r, #dc2828) 6%, var(--c));
+}
+#pageContent .cv .chat-body .msg.r .msg-recall-btn svg { display: block; width: 15px; height: 15px; }
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled .msg-recall-btn { display: none; }
+@media (hover: none) {
+  #pageContent .cv .chat-body .msg.r .msg-recall-btn { opacity: 1; pointer-events: auto; }
+}
+@media (max-width: 767px) {
+  #pageContent .cv .chat-body .msg.r .msg-recall-btn { left: -34px; width: 26px; height: 26px; }
 }
 #pageContent .cv .chat-body .msg p { margin: 0 0 10px; }
 #pageContent .cv .chat-body .msg p:last-child { margin-bottom: 0; }
@@ -305,7 +432,24 @@
 #pageContent .cv .chat-body .msg.r a:hover { text-decoration: underline; background: transparent; border-radius: 0; }
 #pageContent .cv .chat-body .msg.r.chat-msg-recalled a,
 #pageContent .cv .chat-body .msg.r.chat-msg-recalled a:link,
-#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:visited { color: var(--a); }
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:visited {
+  color: var(--a);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-decoration: none;
+  transition: color .15s ease;
+}
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:hover {
+  color: color-mix(in srgb, var(--a) 78%, var(--wb-ink));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#pageContent .cv .chat-body .msg.r.chat-msg-recalled a:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid color-mix(in srgb, var(--a) 55%, transparent);
+  outline-offset: 2px;
+}
 #pageContent .cv .cv__msg-hd {
   display: flex;
   align-items: center;
@@ -330,6 +474,7 @@
   #pageContent .cv .chat-hdr { padding: 11px 14px 10px; gap: 8px; }
   #pageContent .cv .chat-hdr h2 { font-size: 16px !important; }
   #pageContent .cv .chat-body { padding: 20px 14px 28px; }
+  #pageContent .cv .cv__scrolldown { bottom: -16px; }
   #pageContent .cv .chat-body .msg { margin-bottom: 20px; }
   #pageContent .cv .chat-body .msg.r { max-width: 88%; }
   #pageContent .cv .cv__msg-who { font-size: 12px; }
@@ -1122,7 +1267,7 @@
 #pageContent .lobby:has(.rv-content)::before,
 #pageContent .lobby:has(.rv-content)::after { display: none; }
 #pageContent .lobby .project-page { padding-inline: var(--wb-pad); }
-#pageContent .lobby :is(.project-card, .template-card, .project-stat, .lobby-empty),
+#pageContent .lobby :is(.project-card, .template-card, .lobby-empty),
 #pageContent .org :is(.org__card, .org__dcard) {
   border: 1px solid var(--wb-line);
   border-radius: var(--wb-card-radius);
@@ -1151,13 +1296,6 @@
   #pageContent .obv .obv-bigtabs a { align-items: flex-start; padding: 9px 12px; text-align: left; }
   #pageContent .obv .obv-subtabs { grid-column: 2; grid-row: 2; }
   #pageContent .obv .obv-content { grid-column: 2; grid-row: 3; min-width: 0; }
-  #pageContent .rtv .rtv-grid:has(> .rtv-ecard) { grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--wb-line); border-radius: 14px; }
-  #pageContent .rtv .rtv-ecard { border: 0; border-radius: 0; border-bottom: 1px solid var(--wb-line); box-shadow: none; }
-  #pageContent .rtv .rtv-ecard:first-child { border-radius: 14px 14px 0 0; }
-  #pageContent .rtv .rtv-ecard:last-child { border-radius: 0 0 14px 14px; border-bottom: 0; }
-  #pageContent .rtv .rtv-ecard:only-child { border-radius: 14px; }
-  #pageContent .rtv .rtv-ecard:hover { background: var(--wb-row-hover); transform: none; }
-  #pageContent .rtv .rtv-ecard-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 @media (max-width: 1080px) {
   #pageContent .kv-root .kb-grid .scn-card-body { grid-template-columns: minmax(0, 1fr) auto; }
@@ -1679,6 +1817,7 @@
 
 #pageContent .dbv .wb-loop-card .wb-loop-desc {
   display: -webkit-box;
+  min-height: 3.1em;
   margin: 7px 0 0;
   overflow: hidden;
   font-size: 12.5px;
@@ -2232,11 +2371,8 @@
 }
 #pageContent .rtv .wb-runtime-distribution > div { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px; }
 #pageContent .rtv .wb-runtime-distribution .rtv-chip { margin: 0; font: inherit; font-size: 12px; }
-#pageContent .rtv .wb-runtime-cards { display: none; }
 @media (max-width: 768px) {
   #pageContent .rtv .wb-runtime-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #pageContent .rtv .wb-runtime-list { display: none; }
-  #pageContent .rtv .wb-runtime-cards { display: grid; }
 }
 @media (min-width: 1120px) {
   #pageContent .obv .obv-shell { grid-template-columns: 210px minmax(0, 1fr); grid-template-rows: auto auto auto 1fr; }
@@ -2259,7 +2395,7 @@
   .rc, .rtv-ecard, .rtv-wcard, .imc__pcard, .imc__cfg,
   .isk-bcard, .isk-list, .ap-hero, .dbv-headcard, .dbv-scenecard, .dbv-emptycard,
   .ap-stat, .pl__stat, .obv-kpi, .stat-card, .apv-grid, .scn-card, .dbv-marketcard,
-  .project-card, .template-card, .project-stat, .lobby-empty, .org__card, .org__dcard,
+  .project-card, .template-card, .lobby-empty, .org__card, .org__dcard,
   .wb-runtime-stat, .wb-runtime-list, .wb-runtime-distribution
 ) {
   border-color: var(--wb-card-line);
@@ -2606,10 +2742,40 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#pageContent .isk .isk-detail-card > .isk-card .isk-desc,
-#pageContent .isk .isk-detailpage > .isk-card .isk-desc {
+#pageContent .isk .isk-detail-card > .isk-card .isk-row > b.isk-desc,
+#pageContent .isk .isk-detailpage > .isk-card .isk-row > b.isk-desc,
+#pageContent .isk .isk-detail-card > .isk-card .isk-row > .isk-desc-wrap > b.isk-desc,
+#pageContent .isk .isk-detailpage > .isk-card .isk-row > .isk-desc-wrap > b.isk-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  width: 100%;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.7;
+  text-align: left;
+  color: var(--wb-ink);
   white-space: pre-wrap;
+  overflow: visible;
+  text-overflow: clip;
   word-break: break-word;
+}
+#pageContent .isk .isk-detail-card > .isk-card .isk-row > .isk-desc-wrap,
+#pageContent .isk .isk-detailpage > .isk-card .isk-row > .isk-desc-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+#pageContent .isk .isk-detail-card:not(.isk-desc-open) > .isk-card .isk-row > .isk-desc-wrap > b.isk-desc,
+#pageContent .isk .isk-detailpage:not(.isk-desc-open) > .isk-card .isk-row > .isk-desc-wrap > b.isk-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
 }
 /* 详情状态复用看板胶囊：同一组 --isk-status-* 变量，与表格、看板的胶囊同内距同字阶。 */
 #pageContent .isk .isk-detail-card > .isk-card .isk-row .tsk-tag,
@@ -2659,7 +2825,7 @@ body {
 :is(#mainView #pageContent, #adminVueHost)
   :is(.bt, .btn, .btn-p, .btn-o, .btn-sm, .btn-del-sm, .tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .tsk-btn-ok,
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
-    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action, .cr-platform-act, .cr-vis-act,
+    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
     .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
@@ -2725,7 +2891,7 @@ body {
 :is(#mainView #pageContent, #adminVueHost)
   :is(.bt, .btn, .btn-p, .btn-o, .btn-sm, .btn-del-sm, .tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .tsk-btn-ok,
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
-    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action, .cr-platform-act, .cr-vis-act,
+    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
     .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
@@ -2777,7 +2943,7 @@ body {
 :is(#mainView #pageContent, #adminVueHost)
   :is(.bt, .btn, .btn-p, .btn-o, .btn-sm, .btn-del-sm, .tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .tsk-btn-ok,
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
-    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action, .cr-platform-act, .cr-vis-act,
+    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
     .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
@@ -2800,7 +2966,7 @@ body {
 :is(#mainView #pageContent, #adminVueHost)
   :is(.bt, .btn, .btn-p, .btn-o, .btn-sm, .btn-del-sm, .tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .tsk-btn-ok,
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
-    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action, .cr-platform-act, .cr-vis-act,
+    .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
     .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
@@ -3563,17 +3729,6 @@ body {
   border-color: var(--wb-btn-fill-hover);
   background: var(--wb-btn-fill-hover);
   color: var(--wb-btn-on-fill);
-}
-
-#mainView #pageContent .sm .wb-market-section .feat-row {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  --ring-scale: .84;
-}
-@media (max-width: 1240px) {
-  #mainView #pageContent .sm .wb-market-section .feat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); --ring-scale: 1; }
-}
-@media (max-width: 760px) {
-  #mainView #pageContent .sm .wb-market-section .feat-row { grid-template-columns: 1fr; }
 }
 
 #mainView #pageContent .sm .wb-market-section .sec-title {

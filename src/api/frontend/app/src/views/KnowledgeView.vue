@@ -134,11 +134,11 @@
             v-if="!loading && filteredList.length"
             class="tiny-pager tiny-pager__number"
             role="navigation"
-            aria-label="分页"
+            :aria-label="t('pager.nav')"
           >
               <div class="tiny-pager__group tiny-pager__pull-left">
                 <div class="tiny-pager__total">
-                  <span>总条数：</span>
+                  <span>{{ t('pager.total') }}</span>
                   <span class="tiny-pager__total-num">{{ total }}</span>
                 </div>
               </div>
@@ -146,7 +146,7 @@
                 <select
                   v-model.number="pageSize"
                   class="tiny-pager__size-select"
-                  aria-label="每页显示条数"
+                  :aria-label="t('pager.size')"
                   @change="changePage(1)"
                 >
                   <option :value="10">10</option>
@@ -158,8 +158,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-prev"
-                title="上一页"
-                aria-label="上一页"
+                :title="t('pager.prev')"
+                :aria-label="t('pager.prev')"
                 :disabled="page <= 1"
                 @click="changePage(page - 1)"
               >
@@ -183,8 +183,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-next"
-                title="下一页"
-                aria-label="下一页"
+                :title="t('pager.next')"
+                :aria-label="t('pager.next')"
                 :disabled="page >= totalPages"
                 @click="changePage(page + 1)"
               >
@@ -192,16 +192,16 @@
               </button>
               <div class="tiny-pager__group">
                 <div class="tiny-pager__goto">
-                  <span class="tiny-pager__goto-text">跳至</span>
+                  <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
                   <input
                     v-model="gotoDraft"
                     type="text"
                     inputmode="numeric"
-                    aria-label="跳至页码"
+                    :aria-label="t('pager.goto_page')"
                     @change="applyGoto"
                     @keydown.enter.prevent="applyGoto"
                   />
-                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                 </div>
               </div>
             </div>
@@ -704,13 +704,13 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 const G = globalThis
 
 const AGENT_TYPES = [
-  { value: '', label: '全部 Agent', desc: '' },
-  { value: 'vod', label: 'VOD', desc: '需求分析、拆解 Issue、规划开发路径' },
-  { value: 'issue', label: 'Issue', desc: '需求拆解、任务规划、Issue 管理' },
-  { value: 'coding', label: 'Coding', desc: '代码实现、修复缺陷、创建 PR' },
-  { value: 'qa', label: 'QA', desc: '代码审查、测试验证、质量把关' },
-  { value: 'sre', label: 'SRE', desc: '部署发布、监控告警、运维排障' },
-  { value: 'chat', label: 'Chat', desc: '对话交互、知识沉淀、流程控制' },
+  { value: '', label_key: 'agent_all', desc_key: '' },
+  { value: 'vod', label: 'VOD', desc_key: 'agent_desc_vod' },
+  { value: 'issue', label: 'Issue', desc_key: 'agent_desc_issue' },
+  { value: 'coding', label: 'Coding', desc_key: 'agent_desc_coding' },
+  { value: 'qa', label: 'QA', desc_key: 'agent_desc_qa' },
+  { value: 'sre', label: 'SRE', desc_key: 'agent_desc_sre' },
+  { value: 'chat', label: 'Chat', desc_key: 'agent_desc_chat' },
 ]
 
 const view = ref('list')
@@ -736,7 +736,15 @@ const page = ref(1)
 const pageSize = ref(10)
 const total = ref(0)
 const detail = ref(null)
-const agentTypes = AGENT_TYPES
+const agentTypes = computed(function () {
+  return AGENT_TYPES.map(function (a) {
+    return {
+      value: a.value,
+      label: a.label_key ? t(a.label_key) : a.label || a.value,
+      desc: a.desc_key ? t(a.desc_key) : '',
+    }
+  })
+})
 const addScenePopover = ref(false)
 const sceneSearch = ref('')
 const sceneSelected = ref([])

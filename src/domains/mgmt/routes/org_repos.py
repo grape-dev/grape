@@ -227,9 +227,17 @@ def _normalize_repo_key(body: BindRepoBody) -> str:
     return to_repo_key(raw, provider=provider)
 
 
+def _repo_web_url(repo_key: str) -> str:
+    from src.domains.mgmt.repo_web_urls import repo_url
+
+    return repo_url(repo_key)
+
+
 def _repo_payload(row: dict) -> dict:
+    _rk = row.get("repo_key", "")
     return {
-        "repo_key": row.get("repo_key", ""),
+        "repo_key": _rk,
+        "web_url": _repo_web_url(_rk),
         "repo_owner": row.get("repo_owner", ""),
         "repo_name": row.get("repo_name", ""),
         "full_name": row.get("full_name", ""),
@@ -343,6 +351,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         bound_org = str(binding.get("org_id") or "")
         item = {
             "repo_key": key,
+            "web_url": _repo_web_url(key),
             "repo_owner": _owner,
             "repo_name": _name,
             "full_name": str(inv.get("full_name") or f"{_owner}/{_name}".strip("/")),

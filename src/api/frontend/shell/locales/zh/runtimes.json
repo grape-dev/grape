@@ -11,7 +11,8 @@
   "scope": {
     "global": "全局",
     "repo": "仓库",
-    "user": "个人"
+    "user": "个人",
+    "local": "本机"
   },
   "health": {
     "online": "在线",
@@ -392,6 +393,7 @@
   "fgrp_range": "范围",
   "fgrp_type": "引擎",
   "fgrp_scope": "归属",
+  "filter_label": "筛选",
   "rt_range_all": "全部",
   "rt_range_repo": "仓库",
   "rt_range_user": "个人",
@@ -445,5 +447,9 @@
     "max_sandboxes": "沙箱实例并发数上限",
     "max_sandboxes_ph": "1-20",
     "max_sandboxes_desc": "该凭据下同时存活的沙箱实例上限（默认 10，范围 1-20）；运行期按此扩容与回收"
-  }
+  },
+  "clear": "清除",
+  "health_score": "健康分",
+  "health_lost": " · 失联",
+  "health_failures": "连续失败{{n}}"
 }

@@ -620,5 +620,18 @@
   "obs_partial": "部分数据不可用（后端降级）",
   "page_empty_hint": "本页没有 Worker（列表刚变短），点这里回到第一页",
   "metrics_stale": "无实时采样（心跳已断，指标为历史值）",
-  "metrics_stale_min": "无实时采样 · 最后心跳 {{n}} 分钟前"
+  "metrics_stale_min": "无实时采样 · 最后心跳 {{n}} 分钟前",
+  "pager": {
+    "nav": "分页",
+    "total": "总条数：",
+    "size": "每页显示条数",
+    "prev": "上一页",
+    "next": "下一页",
+    "goto": "跳至",
+    "goto_page": "跳至页码",
+    "unit": "页"
+  },
+  "col_health_score": "健康分",
+  "health_lost": " · 失联",
+  "health_failures": "连失{{n}}"
 }

@@ -523,7 +523,17 @@
     "field_channel": "Channel",
     "field_os": "OS",
     "field_plugin_version": "Plugin version",
-    "value_unknown": "Unknown"
+    "value_unknown": "Unknown",
+    "field_task": "Task",
+    "field_engine": "Engine",
+    "context_fail_summary_colon": "Failure summary: ",
+    "not_dispatched": "Not dispatched",
+    "context_health_score": " · Health score ",
+    "file_too_large": "Attachment cannot exceed {max}MB (currently {size}KB)",
+    "uploading_suffix": " (Uploading...)",
+    "upload_failed": "Upload failed",
+    "upload_failed_detail": "Upload failed ({msg})",
+    "upload_failed_colon": "Upload failed: "
   },
   "back_home": "← Repo Hub",
   "pipeline": {

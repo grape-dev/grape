@@ -139,5 +139,7 @@
   "readme_loading": "加载中...",
   "section_pipeline": "💡 流水线预览（{id}）",
   "view_source": "查看源代码 ↗",
-  "template_desc": "模板描述"
+  "template_desc": "模板描述",
+  "readme_empty": "该模板暂无文档",
+  "readme_failed": "文档加载失败"
 }
