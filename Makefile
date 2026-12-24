@@ -12,11 +12,12 @@
 #   make clean   - remove build artifacts and caches
 #   make docker  - build and run via docker-compose (from deploy/)
 
-PYTHON ?= $(shell [ -x venv/bin/python ] && echo venv/bin/python || echo python3)
+# 解释器：优先仓库自带的 venv/，其次 .venv/，否则 python3。门禁探测、lint 首行与
+# make test 必须同一解释器——否则仅存在 .venv/ 时探测通过而 pytest 仍 ModuleNotFoundError。
+PYTHON ?= $(shell if [ -x venv/bin/python ]; then echo venv/bin/python; elif [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 PORT ?= 3000
 VENV ?= .venv
-# 测试解释器：优先仓库自带的 venv/ 或 .venv/（本仓库部署用 venv/），否则退回 PYTHON
-TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
+TEST_PYTHON ?= $(PYTHON)
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 # PR 增量门禁（Issue #6882）：变更对比基线必须显式传 GATE_BASE=origin/<合入分支>
@@ -41,7 +42,11 @@ install-all: ## Install with all optional dependencies (mysql, obs, im, dev)
 install-worker: ## Install worker-only dependencies
 	$(PYTHON) -m pip install -e ".[worker]"
 
-test: ## Run pytest test suite
+.PHONY: gate-env
+gate-env: ## Probe gate toolchain + repo import chain; exit 3 when the machine cannot run the gates (Issue #5417)
+	@$(PYTHON) scripts/check_gate_env.py
+
+test: gate-env ## Run pytest test suite
 	$(PYTHON) -m pytest tests/ -v
 
 deploy-preflight: ## Verify gateway /api/runtime* upstream ownership (Issue #3764)
@@ -91,7 +96,7 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
-lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
+lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
 	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
 	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \

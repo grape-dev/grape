@@ -1001,9 +1001,19 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "prometheus_client>=0.20",
                # Issue #5329：QA 工位 make lint（F811 门禁）需要 ruff，随 worker venv 预置；
                # 版本带与 pyproject [dev]/[worker] 一致，基线受 ruff 规则版本影响。
-               "ruff>=0.6,<0.18"]
+               "ruff>=0.6,<0.18",
+               # Issue #5417：QA 会话复用 worker venv 跑门禁（make lint 尾段 / make test），
+               # pytest 及其 pytest.ini 直接依赖的两个插件（asyncio_mode / timeout）
+               # 缺一即 ModuleNotFoundError，读数上与「PR 真失败」不可区分。
+               "pytest>=7.4",
+               "pytest-asyncio>=0.23",
+               "pytest-timeout>=2.2",
+               # Issue #5417：D85 把 SQLAlchemy 列为 worker 必需（ORM 导入链）。本清单与
+               # requirements-worker.txt、pyproject [worker] 同步声明；缺它 QA 复跑
+               # tests/runtime 即 ModuleNotFoundError。
+               "sqlalchemy>=2.0"]
 
-# 非 PyPI 依赖 → wheel 的构建来源（pip download 无法触达；pip wheel 从 git 源构建）。
+# git 源 wheel 的构建来源（部分出口 pip download 不可达；pip wheel 从 git 源构建）。
 # 纯 Python 包（py3-none-any）全平台通用，不需要进 WHEEL_PLATFORMS 矩阵。
 _GIT_WHEEL_SOURCES: dict[str, str] = {
     "devbox-sdk":
@@ -1240,7 +1250,7 @@ def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -
 
 
 def _build_local_wheel_git(dest: str) -> bool:
-    """非 PyPI/不可达依赖（_GIT_WHEEL_SOURCES）的 git 源 wheel 兜底构建。
+    """出口撞反爬墙时不可达的依赖（_GIT_WHEEL_SOURCES）的 git 源 wheel 兜底构建。
 
     devbox-sdk 已在 PyPI（0.1.0，官方文档 python -m pip install devbox-sdk），
     但部分部署出口会撞 pypi.org 的 Client Challenge 反爬墙（12-02 本机实测：

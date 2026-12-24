@@ -49,6 +49,12 @@ opentelemetry-exporter-otlp-proto-http>=1.27,<2
 pymysql>=1.1
 DBUtils>=3.0
 prometheus_client>=0.20
+# Issue #5417: devbox-sdk is declared here together with pyproject [worker] and the
+# worker install manifests; the "one manifest, one answer" guard compares them.
+# PyPI has 0.1.0; the git source (_GIT_WHEEL_SOURCES in
+# src/kernel/worker_package.py) builds the wheel as the fallback when an egress
+# hits PyPI's anti-scrape wall.
+devbox-sdk>=0.1
 # Issue #2092: cryptography is required at runtime for MySQL 8
 # caching_sha2_password authentication (PyMySQL has no hard dependency on it);
 # also backs credential decryption on the worker task path. Keep in sync with
@@ -71,3 +77,15 @@ openpyxl>=3.1
 # ruff with the worker deps. Version band mirrors pyproject [dev]/[worker]: the F811
 # baseline is tied to the ruff rule version, so keep it pinned (ruff>=0.6,<0.18).
 ruff>=0.6,<0.18
+
+# Issue #5417: QA review sessions reuse the worker venv (start-worker.sh puts
+# $WORKER_DIR/.venv/bin first on PATH) and must be able to rerun the repo gates:
+# `make lint` ends with a pytest segment and `make test` is pytest itself. Without
+# pytest the gate dies on ModuleNotFoundError, which reads the same as a real PR
+# failure (REQ-D15 reconciliation needs the two to be distinguishable).
+# Plugins are the ones pytest.ini actually consumes: asyncio_mode = auto
+# (pytest-asyncio), timeout = 120 (pytest-timeout). Other dev plugins
+# (cov/randomly/xdist/rerunfailures) are not used by the gates, so they stay out.
+pytest>=7.4
+pytest-asyncio>=0.23
+pytest-timeout>=2.2
