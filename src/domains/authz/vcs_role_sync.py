@@ -122,7 +122,8 @@ def _active_repo_bindings(subject_id: str, scope: str) -> list[dict]:
 
 def _revoke_sync(ref: str, code: str, scope: str) -> bool:
     try:
-        res = service.revoke(ref, code, scope)
+        res = service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                             operator_source="system:vcs_role_sync")
         return bool(res.get("revoked"))
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] revoke failed scope={scope} code={code}: {exc}")

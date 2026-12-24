@@ -287,6 +287,7 @@ def log_audit(
     operator_id: "str | int" = 0,
     ip: str = "",
     detail: "dict | None" = None,
+    operator_type: str = "",
 ) -> None:
     """记录审计日志。
 
@@ -301,7 +302,8 @@ def log_audit(
     if audit_enabled():
         from src.domains.mgmt.audit.bridge import legacy_log_audit
 
-        return legacy_log_audit(event_type, user_id, operator_id, ip, detail)
+        return legacy_log_audit(event_type, user_id, operator_id, ip, detail,
+                                operator_type=operator_type)
 
     if event_type not in EVENT_TYPES:
         log.warning(f"Unknown audit event type: {event_type}")

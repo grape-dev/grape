@@ -45,6 +45,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/authz", tags=["authz"])
 
 
+def _operator_id(user: dict) -> str:
+    return str(user.get("id") or user.get("username") or "")
+
+
 def _org(org_id: str) -> str:
     return f"org:{org_id or 'unknown'}"
 
@@ -218,20 +222,26 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
         if not caps:
             for bundle in (code, legacy_code):
                 try:
-                    authz_local.revoke(subject=ref, bundle=bundle, scope=req.scope, org_id=req.org_id)
+                    authz_local.revoke(subject=ref, bundle=bundle, scope=req.scope,
+                                       org_id=req.org_id, operator_id=_operator_id(user),
+                                       operator_type="user", operator_source="jwt")
                 except ValueError:
                     pass
             return {"revoked": True, "bundle": code}
         authz_local.upsert_role(code, req.org_id, {"capabilities": caps})
         try:
-            authz_local.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+            authz_local.revoke(subject=ref, bundle=code, scope=req.scope,
+                               org_id=req.org_id, operator_id=_operator_id(user),
+                               operator_type="user", operator_source="jwt")
         except ValueError:
             pass
         granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope,
                                     org_id=req.org_id, granted_by=str(user.get("id") or ""))
         if legacy_code != code:
             try:
-                authz_local.revoke(subject=ref, bundle=legacy_code, scope=req.scope, org_id=req.org_id)
+                authz_local.revoke(subject=ref, bundle=legacy_code, scope=req.scope,
+                                   org_id=req.org_id, operator_id=_operator_id(user),
+                                   operator_type="user", operator_source="jwt")
             except ValueError:
                 pass
         return {"revoked": False, "granted": granted, "capabilities": caps, "bundle": code}
@@ -614,7 +624,9 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
         guard_scope(user, "org.member.grant", req.scope, fail_closed=True)
         if req.op == "revoke":
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
-                                    scope=req.scope, org_id=req.org_id)
+                                      scope=req.scope, org_id=req.org_id,
+                                      operator_id=_operator_id(user),
+                                      operator_type="user", operator_source="jwt")
         # 角色域必须与作用域一致：组织级作用域不能授仓库角色，反之亦然。
         # 个人空间是组织作用域携带仓库读基线，允许其保留 repo 角色（仍不经 API 授 owner）。
         org_scope_id = req.org_id

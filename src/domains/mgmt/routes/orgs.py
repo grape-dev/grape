@@ -777,9 +777,13 @@ def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted
                          org_id=org_id, granted_by=granted_by)
             granted.append(code)
     except Exception:
+        operator_id = str(granted_by or "system")
         for code in granted:
             try:
-                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id,
+                              operator_id=operator_id,
+                              operator_type="system" if operator_id == "system" else "user",
+                              operator_source="rollback:org_invite")
             except Exception:  # noqa: BLE001 - 回滚尽力而为
                 pass
         raise

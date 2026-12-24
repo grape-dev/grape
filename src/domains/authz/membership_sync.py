@@ -115,7 +115,8 @@ def converge_role(ref: str, org_id: str, bundle: str) -> dict:
             granted = True
             continue
         try:
-            service.revoke(ref, code, scope)
+            service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                           operator_source="system:membership_sync")
             revoked.append(code)
         except ValueError as exc:  # 最后 owner 不该被历史漂移绑定的清理带走
             if str(exc) != "LAST_OWNER_PROTECTED":
@@ -157,7 +158,8 @@ def remove_member(org_id: str, user_id: str) -> None:
             return
         for code in _ORG_BUNDLES:
             try:
-                service.revoke(ref, code, scope)
+                service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                               operator_source="system:membership_sync")
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"authz remove_member revoke {code} org={org_id} user={user_id}: {exc}")
     except Exception as exc:  # noqa: BLE001
