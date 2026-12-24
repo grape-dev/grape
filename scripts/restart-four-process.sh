@@ -25,8 +25,8 @@ fi
 PY="$REPO_ROOT/venv/bin/python"
 LOG_PREFIX="/tmp/grape"
 
-# 加载 .env（uvicorn 直启不读 .env；JWT_SECRET 等共享配置必须四进程一致，
-# 否则各进程 fallback 到进程内随机密钥 → 跨进程 JWT 校验 401 死循环）
+# 加载 .env（uvicorn 直启不读 .env；数据库/追踪等共享配置需四进程一致）。
+# Issue #7912：worker 子进程不继承 JWT_SECRET，worker 侧验签密钥来自 configs/security.json 池。
 if [ -f "$REPO_ROOT/.env" ]; then
     set -a
     # shellcheck disable=SC1091
@@ -54,13 +54,17 @@ stop_old() {
 start_one() {
     local role="$1" module="$2" port="$3" metrics_port="$4" log="$5"
     echo "[restart] starting $role on :$port (metrics :$metrics_port)"
-    METRICS_ADDR="127.0.0.1:$metrics_port" \
-    GRAPE_OTLP_ENDPOINT="${GRAPE_OTLP_ENDPOINT:-http://127.0.0.1:4317}" \
-    GRAPE_TRACE_SERVICE="grape-$role" \
-    GRAPE_TRACE_RATIO="${GRAPE_TRACE_RATIO:-0.5}" \
-        nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 \
-        >> "${LOG_PREFIX}-${log}.log" 2>&1 &
-    echo $! > "/tmp/grape-four-${role}.pid"
+    (
+        # Issue #7912：worker 是 agent 执行容器，进程环境不含 JWT_SECRET。
+        if [ "$role" = "worker" ]; then unset JWT_SECRET; fi
+        METRICS_ADDR="127.0.0.1:$metrics_port" \
+        GRAPE_OTLP_ENDPOINT="${GRAPE_OTLP_ENDPOINT:-http://127.0.0.1:4317}" \
+        GRAPE_TRACE_SERVICE="grape-$role" \
+        GRAPE_TRACE_RATIO="${GRAPE_TRACE_RATIO:-0.5}" \
+            nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 \
+            >> "${LOG_PREFIX}-${log}.log" 2>&1 &
+        echo $! > "/tmp/grape-four-${role}.pid"
+    )
 }
 
 if ! "$PY" scripts/verify_nginx_upstream.py; then

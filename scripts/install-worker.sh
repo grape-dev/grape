@@ -1803,6 +1803,7 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
+unset JWT_SECRET
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
 # （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：
 # scripts/codearts_cli_data_provision.sh（与 systemd ExecStartPre 同源）。

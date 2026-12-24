@@ -75,7 +75,10 @@ if [ "$WRITES_CONFIGS" = "1" ]; then mkdir -p "$CONFIGS"; fi
 derive_engine_identity
 
 # ---------- 1) JWT_SECRET ----------
-if [ -z "${JWT_SECRET:-}" ]; then
+# Issue #7912：worker 是 agent 执行容器，不读取/生成/导出 JWT_SECRET。
+if [ "$ROLE" = "worker" ]; then
+  echo "[entrypoint] worker role: JWT_SECRET not generated, not exported"
+elif [ -z "${JWT_SECRET:-}" ]; then
   if [ -f "$DATA/.jwt_secret" ]; then
     JWT_SECRET=$(cat "$DATA/.jwt_secret")
     JWT_SRC="volume"
@@ -439,4 +442,6 @@ if [ -n "${DEVOPS_DB_HOST:-}" ] && [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] \
 fi
 
 # ---------- 5) 交回原始 CMD ----------
+# Issue #7912：worker 进程环境契约——不含 JWT_SECRET（含 env_file 注入的）。
+if [ "$ROLE" = "worker" ]; then unset JWT_SECRET; fi
 exec "$@"
