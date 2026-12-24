@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Optional
 
-from src.api.deps import require_no_session_token_or_admin
+from src.api.deps import TOKEN_TYPE_ADMIN, require_no_session_token_or_admin
 from src.kernel.config import log
 
 router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
@@ -29,7 +29,7 @@ router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 def _require_admin(user: dict):
     """校验 admin 权限：管理台 JWT（token_type=admin）、平台管理员标记或 admin_accounts.is_super。"""
     if (user.get("is_admin") or user.get("is_platform_admin")
-            or str(user.get("token_type") or "") == "admin"):
+            or str(user.get("token_type") or "") == TOKEN_TYPE_ADMIN):
         return
     if not user.get("id") and not user.get("username"):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
