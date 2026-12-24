@@ -1546,6 +1546,17 @@ _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH"
 # 已由 Issue #6419 的声明一致性告警接管（显式告警、以声明为准补齐），不再降级。
 _RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID",)
 
+# Issue #6664：PR 事件卸载掉了 GRAPE_ISSUE_ID——PR 订阅以 `#pr_*` 伪号或无 Issue 的
+# 派发标记（GRAPE_PR_TICKET_ID / ISSUE_NUMBER_MISSING）承载审核点，没有 issue 表卡片主键。
+_RUNTIME_CONTRACT_PR_EVENT_ENV = tuple(
+    _v for _v in _RUNTIME_CONTRACT_ENV if _v != "GRAPE_ISSUE_ID")
+_RUNTIME_CONTRACT_CHAT_ENV = ("DEVOPS_EVENT_TYPE", "ACCOUNT")
+_RUNTIME_CONTRACT_SCOPE_ENV = {
+    "non_issue": _RUNTIME_CONTRACT_CHAT_ENV,
+    "pr_event": _RUNTIME_CONTRACT_PR_EVENT_ENV,
+    "issue": _RUNTIME_CONTRACT_ENV,
+}
+
 # 连续「三变量全缺」的告警阈值：单条任务缺变量只是 WARNING（24h 949 条淹没在噪声里），
 # 连续 N 次全缺说明派发侧整条链路丢 env（正是 #3905 的生产形态），必须升级为 ERROR。
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
@@ -1697,23 +1708,27 @@ def _runtime_contract_scope(env: dict, event_type: str, agent_type: str = "",
     Issue #6299：改为**显式** ``agent_type``（+ 标签前缀/事件类型）分级，不再用
     「env 里是否带 ISSUE_NUMBER」推断是否为 Issue 域——派发侧丢号时会把 issue 任务
     误降为 chat 域，形成假阴性。chat / autopilot 仅校验 DEVOPS_EVENT_TYPE + ACCOUNT；
-    其它 / 未知 agent_type 回退原有「Issue 上下文或事件类型」判据，兼容旧标签。
+    其它 / 未知 agent_type 走 Issue 必需集，兼容旧标签。
     """
     _et = (event_type or "").strip().lower()
     _at = (agent_type or "").strip().lower()
     _lk = (label_kind or "").strip().lower()
-    if _at == "chat" or _lk == "chat" or _et == "chat" \
-            or _at.startswith("autopilot") or _lk.startswith("autopilot") \
-            or _et.startswith("autopilot"):
-        return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
-    if _at and _at != "unknown":
-        return _RUNTIME_CONTRACT_ENV
-    # agent_type 不可解析（如 event-conv 标签）→ 回退旧判据，避免整类任务失去校验
-    _issue_scoped = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
-        bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
-    if not _issue_scoped and (_et.startswith("autopilot") or _et == "chat"):
-        return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
-    return _RUNTIME_CONTRACT_ENV
+    _non_issue = _at == "chat" or _lk == "chat" or _et == "chat" \
+        or _at.startswith("autopilot") or _lk.startswith("autopilot") \
+        or _et.startswith("autopilot")
+    _pr_carrier = _et.startswith("pull_request") or _et.startswith("note_hook_pr") \
+        or bool(str(env.get("GRAPE_PR_TICKET_ID") or "").strip()) \
+        or bool(str(env.get("ISSUE_NUMBER_MISSING") or "").strip())
+    _pr_exempt = _pr_carrier \
+        and not str(env.get("GRAPE_ISSUE_ID") or "").strip() \
+        and not str(env.get("GRAPE_ISSUE_ID_RESOLVE_FAILED") or "").strip()
+    if _non_issue:
+        _scope = "non_issue"
+    elif _pr_exempt:
+        _scope = "pr_event"
+    else:
+        _scope = "issue"
+    return _RUNTIME_CONTRACT_SCOPE_ENV[_scope]
 
 def _canonicalize_repo_identity_env(env: dict, *, repo_key: str = "") -> list:
     """仓库改名后把 REPO_* 三元组改写为上游规范名（Issue #5407）。
@@ -2051,6 +2066,10 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
     # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
     # grape_runtime_env_contract_missing_total{var="DEVOPS_EVENT_TYPE"} 每次 +2。
+    # Issue #6664：PR 事件契约口径切换为 pr_event 时打 INFO（GRAPE_ISSUE_ID 豁免可追溯）。
+    if _scope == _RUNTIME_CONTRACT_PR_EVENT_ENV:
+        log.info(f"{label}runtime env contract scope=pr_event ({_alert_dims}); "
+                 f"GRAPE_ISSUE_ID exempt")
     _event_type_missing = not (env.get("DEVOPS_EVENT_TYPE") or "").strip()
     if _event_type_missing:
         log.warning(f"{label}DEVOPS_EVENT_TYPE_MISSING: task continues with empty event "
