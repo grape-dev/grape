@@ -117,37 +117,86 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_msg)
+            except Exception as _fe:
+                log.warning(f"Exec agent: baseline block event terminal write failed #{seq}: {_fe}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: baseline block event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
+        _crash_result = f"执行崩溃：{e}"
+        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
-            from src.domains.runtime.agents.failure_info import failure_info_from_exception
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_crash_result,
+                                     failure_info=failure_info_from_exception(e, _tb))
+            except Exception as _ee:
+                log.warning(f"Exec agent: crash event terminal write failed #{seq}: {_ee}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: crash event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
-                update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                update_task_status(task_id, "failed", exit_code=1, result_text=_crash_result)
             else:
-                _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=f"执行崩溃：{e}",
-                                 failure_info=failure_info_from_exception(e, _tb))
+                _update_direct_task(seq, "failed", exit_code=1, result_text=_crash_result)
         except Exception:
             pass
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     finally:
         # 清理 Future 记录
         with _DIRECT_FUTURES_LOCK:
@@ -1958,48 +2007,81 @@ if (_delivery_ctx or _pr_num) else "",
         from src.domains.runtime.engine.finish_reason_terms import (
             FINISH_COMPLETED_WITH_ERRORS)
         _category_kw["failure_category"] = FINISH_COMPLETED_WITH_ERRORS
-    if task_id:
-        from src.domains.runtime.engine.service import update_task_status
-        if _fail_errors_json is not None:
-            update_task_status(task_id, new_status, exit_code=exit_code,
-                               result_text=result_text, errors=_fail_errors_json,
-                               **_category_kw)
-            # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
-            # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
-            # 只落库不通知，用户在 IM 侧看不到任务挂了。
-            if new_status == "failed":
-                try:
-                    from src.domains.runtime.engine.service import (
-                        _notify_terminal_failure, get_task)
-                    _tk = get_task(task_id)
-                    if _tk:
-                        _notify_terminal_failure(task_id, _tk, result_text,
-                                                 exit_code or 1, "", "failed")
-                except Exception as _ne:
-                    log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
+    # Issue #4522：事件终态先行——先详写事件终态（真实 agent_logs/结构化产出 +
+    # result），再写任务终态。任务终态先落时 update_task_status 事务内的级联收敛
+    # 会把仍活跃的事件提前收敛成「回报丢失补偿」（report_missing=1），随后
+    # update_event_complete 被「已终态 → skip overwrite」挡掉，真实 payload 全丢。
+    # 事件已终态时级联按既有语义 no-op，正常本地完成零补偿标记。
+    from src.domains.runtime.engine.cascade import (
+        detailed_terminal_begin, detailed_terminal_end)
+    from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+    _dt_marked = detailed_terminal_begin(task_id) if task_id else False
+    try:
+        _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
+        try:
+            _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
+                                 duration=duration, agent_logs=agent_logs,
+                                 completed_at=completed_at, result=result_text,
+                                 task_id=task_id or "", failure_info=_failure_info_arg)
+        except Exception as _ee:
+            log.error(f"Exec agent: event terminal write failed for seq={seq}: {_ee}")
+        # update_event_complete 内部吞异常（只记 WARNING），是否真落库须回读确认；
+        # 未落库时撤短路标记，由任务终态的级联兜底收敛事件（真实丢报口径）。
+        _event_terminal_written = False
+        try:
+            from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+            with _ev_lock:
+                _ev_row = _ev_db.cursor().execute(
+                    "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+            _event_terminal_written = bool(
+                _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+        except Exception as _re:
+            log.warning(f"Exec agent: event terminal readback failed for seq={seq}: {_re}")
+        if not _event_terminal_written and _dt_marked:
+            detailed_terminal_end(task_id)
+            _dt_marked = False
+            log.warning(f"Exec agent: seq={seq} event terminal not written, "
+                        f"cascade fallback re-armed for task {task_id} (Issue #4522)")
+        if task_id:
+            from src.domains.runtime.engine.service import update_task_status
+            if _fail_errors_json is not None:
+                update_task_status(task_id, new_status, exit_code=exit_code,
+                                   result_text=result_text, errors=_fail_errors_json,
+                                   **_category_kw)
+                # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
+                # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
+                # 只落库不通知，用户在 IM 侧看不到任务挂了。
+                if new_status == "failed":
+                    try:
+                        from src.domains.runtime.engine.service import (
+                            _notify_terminal_failure, get_task)
+                        _tk = get_task(task_id)
+                        if _tk:
+                            _notify_terminal_failure(task_id, _tk, result_text,
+                                                     exit_code or 1, "", "failed")
+                    except Exception as _ne:
+                        log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
+            else:
+                update_task_status(task_id, new_status, exit_code=exit_code,
+                                   result_text=result_text, **_category_kw)
+                # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
+                if new_status == "failed":
+                    try:
+                        from src.domains.runtime.engine.service import (
+                            _notify_terminal_failure, get_task)
+                        _tk = get_task(task_id)
+                        if _tk:
+                            _notify_terminal_failure(task_id, _tk, result_text,
+                                                     exit_code or 1, "", "failed")
+                    except Exception as _ne:
+                        log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
         else:
-            update_task_status(task_id, new_status, exit_code=exit_code,
-                               result_text=result_text, **_category_kw)
-            # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
-            if new_status == "failed":
-                try:
-                    from src.domains.runtime.engine.service import (
-                        _notify_terminal_failure, get_task)
-                    _tk = get_task(task_id)
-                    if _tk:
-                        _notify_terminal_failure(task_id, _tk, result_text,
-                                                 exit_code or 1, "", "failed")
-                except Exception as _ne:
-                    log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
-    else:
-        _update_direct_task(seq, new_status, exit_code=exit_code,
-                            result_text=result_text, errors=_fail_errors_json,
-                            failure_category=_category_kw.get("failure_category"))
-    _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
-    _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
-                         duration=duration, agent_logs=agent_logs, completed_at=completed_at,
-                         result=result_text, task_id=task_id or "",
-                         failure_info=_failure_info_arg)
+            _update_direct_task(seq, new_status, exit_code=exit_code,
+                                result_text=result_text, errors=_fail_errors_json,
+                                failure_category=_category_kw.get("failure_category"))
+    finally:
+        if _dt_marked:
+            detailed_terminal_end(task_id)
     log.info(f"Exec agent: seq={seq} -> {new_status}, duration={duration}s, logs={len(agent_logs)}, result={result_text[:80]}\n")
 
     # Issue #242: coding agent 成功完成后，向关联仓库提交 PR（direct 模式）
