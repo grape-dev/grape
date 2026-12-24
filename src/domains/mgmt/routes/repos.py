@@ -711,10 +711,16 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     except Exception as e:  # noqa: BLE001 - 判定失败回退为原 webhook 口径（不阻断列表）
         log.warning(f"_filter_repos credential state failed: {e}")
     # Issue #6677：推送凭据健康投影（只读库；路径 A/B 各自取状态，零上游调用）。
+    # 只对本次用户仓库列表里已托管的仓做投影（此前传全平台 managed.keys()，
+    # 用户只有几个仓也要为上千个托管仓算一遍，是全站仓库/观测接口的最大热点）。
+    _health_keys = list(dict.fromkeys(
+        to_repo_key(r.get("repo_key", "") or r.get("full_name", ""))
+        for r in repos))
+    _health_keys = [k for k in _health_keys if k and k in managed]
     _health_states = {}
     try:
         from src.domains.mgmt.user.credential_health import push_credential_health_bulk
-        _health_states = push_credential_health_bulk(list(managed.keys()))
+        _health_states = push_credential_health_bulk(_health_keys)
     except Exception as e:  # noqa: BLE001 - 健康投影失败按空值（未知）展示
         log.warning(f"_filter_repos push credential health failed: {e}")
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）

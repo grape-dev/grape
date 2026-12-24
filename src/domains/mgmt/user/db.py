@@ -476,15 +476,18 @@ def get_credential(user_id: "int | str", provider: str, kind: str = "",
     pick = None  # (updated_at, -priority, config_json)
     with db_lock:
         c = _mg_db.cursor()
-        for prov, k, prio in cands:
-            c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
-                      "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
-                      (user_id, prov, k))
-            row = c.fetchone()
-            if row and row[0]:
-                cand = (str(row[1] or ""), -prio, row[0])
-                if pick is None or cand[:2] > pick[:2]:
-                    pick = cand
+        try:
+            for prov, k, prio in cands:
+                c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
+                          "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
+                          (user_id, prov, k))
+                row = c.fetchone()
+                if row and row[0]:
+                    cand = (str(row[1] or ""), -prio, row[0])
+                    if pick is None or cand[:2] > pick[:2]:
+                        pick = cand
+        finally:
+            c.close()
     if pick is None:
         return None
     _err: dict = {}
@@ -2684,13 +2687,25 @@ def _repo_bot_token_value(repo_key: str) -> str:
     _col = _safe_token_column(provider)
     with db_lock:
         c = _mg_db.cursor()
-        # ① 卡声明列（gitcode/github 终态）
-        if _col:
+        try:
+            # ① 卡声明列（gitcode/github 终态）
+            if _col:
+                try:
+                    c.execute(
+                        f"SELECT {_col} FROM managed_repos "
+                        f"WHERE repo_key=? AND {_col}!='' LIMIT 1", (repo_key,))
+                    row = c.fetchone()
+                    if row:
+                        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                        _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
+                        if _tok:
+                            return _tok
+                except Exception:
+                    pass
+            # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
             try:
-                c.execute(
-                    f"SELECT {_col} FROM managed_repos "
-                    f"WHERE repo_key=? AND {_col}!='' LIMIT 1", (repo_key,))
-                row = c.fetchone()
+                # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
+                row = _insight_public.repo_credential_meta(repo_key, "bot")
                 if row:
                     from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
                     _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
@@ -2698,18 +2713,9 @@ def _repo_bot_token_value(repo_key: str) -> str:
                         return _tok
             except Exception:
                 pass
-        # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
-        try:
-            # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
-            row = _insight_public.repo_credential_meta(repo_key, "bot")
-            if row:
-                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-                _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
-                if _tok:
-                    return _tok
-        except Exception:
-            pass
-        return ""
+            return ""
+        finally:
+            c.close()
 
 
 def get_bot_token_by_repo(repo_owner: str, repo_name: str) -> str:
@@ -3178,13 +3184,16 @@ def get_host_user_id(repo_key: str) -> "str | int":
     try:
         with db_lock:
             c = _mg_db.cursor()
-            c.execute(
-                "SELECT host_user_id FROM managed_repos WHERE repo_key=? LIMIT 1",
-                (repo_key,),
-            )
-            row = c.fetchone()
-            if row and str(row[0] or "") not in ("", "0"):
-                return str(row[0])
+            try:
+                c.execute(
+                    "SELECT host_user_id FROM managed_repos WHERE repo_key=? LIMIT 1",
+                    (repo_key,),
+                )
+                row = c.fetchone()
+                if row and str(row[0] or "") not in ("", "0"):
+                    return str(row[0])
+            finally:
+                c.close()
     except Exception as e:
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0

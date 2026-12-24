@@ -206,14 +206,34 @@ def load_db_backend_config() -> dict:
     return default
 
 
+#: get_db_backend 的配置文件缓存。key/value 放在同一个 entry 元组里，一次赋值发布：
+#: 两个独立键在并发下可能出现「读到新 key、旧 value」的错配（CS7.10）。
+_DB_BACKEND_CACHE: dict = {"entry": None}
+
+
 def get_db_backend() -> str:
-    """当前数据库后端：环境变量 DEVOPS_DB_BACKEND 优先，其次配置文件，默认 sqlite。"""
+    """当前数据库后端：环境变量 DEVOPS_DB_BACKEND 优先，其次配置文件，默认 sqlite。
+
+    配置文件结果按 (路径, mtime) 缓存：总览这类聚合每行时间都要归一一次后端口径，
+    原实现每次调用都 open+json.load 一次配置文件（实测 4 万行 ≈ 1s 文件 I/O）。
+    """
     env = os.environ.get("DEVOPS_DB_BACKEND", "").lower()
     if env in ("mysql", "rds", "1", "true"):
         return "mysql"
     if env in ("sqlite", "0", "false"):
         return "sqlite"
-    return load_db_backend_config().get("backend", "sqlite")
+    path = _DB_BACKEND_CONFIG_PATH
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (path, mtime)
+    entry = _DB_BACKEND_CACHE["entry"]
+    if entry and entry[0] == key and entry[1] is not None:
+        return entry[1]
+    value = load_db_backend_config().get("backend", "sqlite")
+    _DB_BACKEND_CACHE["entry"] = (key, value)
+    return value
 
 
 def mysql_config() -> dict:
