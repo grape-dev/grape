@@ -200,9 +200,8 @@ def _keyword_condition(conn: Any, term: str) -> tuple[str, list[Any]]:
         for column in ("actor_id", "operator_id", "subject_id", "target_id"):
             clauses.append(f"{column} IN ({placeholders})")
             params.extend(encrypted_ids)
-    if exact:
-        clauses.append("target_id = ?")
-        params.append(exact)
+    clauses.append("((target_type IS NULL OR target_type <> 'user') AND target_id LIKE ?)")
+    params.append(like)
     encrypted_ips = [
         encrypted for candidate in _ip_candidates(term)
         for encrypted in [encrypt_field(candidate)]

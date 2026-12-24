@@ -32,7 +32,7 @@ def _db():
     conn.execute(
         "INSERT INTO audit_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (2, 2, "e2", "http_write", "runtime", "", "anonymous", "0", "",
-         "action", "", "", "", "", "POST", "/api/runtime/heartbeat",
+         "action", "issue", "4592", "", "", "POST", "/api/runtime/heartbeat",
          "runtime_heartbeat", 200, "success", 2, "", "middleware", "ua",
          "t2", "s2", "r2", "2026-12-24 00:00:01", "2026-12-24 00:00:01", 1,
          "{}", "p2", "h2"),
@@ -67,4 +67,5 @@ def test_admin_audit_query_keyword_matches_encrypted_fields():
         page = query(conn, page=0, size=10, keyword=term)
         assert page["total"] == 1, term
         assert page["items"][0]["id"] == 1, term
+    assert query(conn, keyword="4592")["items"][0]["id"] == 2
     assert query(conn, keyword="heartbeat")["items"][0]["id"] == 2
