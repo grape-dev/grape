@@ -549,5 +549,7 @@
   "loop_ai_retag": "AI tags",
   "loop_ai_rewrite_intro": "AI rewrite overview",
   "loop_ai_regen_all": "Regenerate all",
-  "loop_ai_prompt_ph": "Tell AI what this Loop emphasises (optional)"
+  "loop_ai_prompt_ph": "Tell AI what this Loop emphasises (optional)",
+  "loop_apply_synced": " (synced {n} skills into repo skills)",
+  "loop_ai_timeout": "AI generation timed out, please retry"
 }

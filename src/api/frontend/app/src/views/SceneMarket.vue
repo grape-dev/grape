@@ -814,6 +814,8 @@ const keyDefaults = {
   "loop_ai_retag": "AI 生成标签",
   "loop_ai_rewrite_intro": "AI 改写介绍",
   "loop_ai_regen_all": "全部重新生成",
+  "loop_apply_synced": "（已同步 {n} 个技能到仓库技能）",
+  "loop_ai_timeout": "AI 生成超时，请稍后重试",
   "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）",
   "loop_intro": "Loop 介绍",
   "config_requirements": "配置要求",
@@ -1228,6 +1230,9 @@ const editL2Opts = computed(function () {
   })
 })
 const EDIT_MAX_TAGS = 6
+// AI 填写是后台作业：1.2s 轮询一次、90s 上限（后端作业保留 10 分钟）
+const AI_FILL_POLL_INTERVAL_MS = 1200
+const AI_FILL_POLL_MAX_MS = 90000
 // 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径）
 const editIntroSlots = computed(function () {
   return [
@@ -1287,6 +1292,21 @@ function openEdit() {
   editCtx.aiNote = ''
   editCtx.open = true
 }
+// 轮询 AI 填写作业：1.2s 一次、最长 90s；作业过期（404）直接提示重试，不静默失败
+function pollAiFillJob(jobId, waited) {
+  return G.API.get('/scenes/market/ai-fill/' + encodeURIComponent(jobId)).then(function (r) {
+    if (!r) throw new Error(tt('loop_ai_failed'))
+    if (r.status === 'done') return r.result || {}
+    if (r.status === 'failed') throw new Error(r.error || tt('loop_ai_failed'))
+    if (waited >= AI_FILL_POLL_MAX_MS) throw new Error(tt('loop_ai_timeout'))
+    return new Promise(function (resolve) {
+      setTimeout(resolve, AI_FILL_POLL_INTERVAL_MS)
+    }).then(function () {
+      return pollAiFillJob(jobId, waited + AI_FILL_POLL_INTERVAL_MS)
+    })
+  })
+}
+
 function aiFillMeta(target) {
   // target: all / base / tags / intro / <intro slot key>
   const d = detail.value || {}
@@ -1299,14 +1319,20 @@ function aiFillMeta(target) {
   aiFilling.value = true
   editCtx.aiTarget = scope
   editCtx.aiNote = ''
-  G.API.post('/scenes/market/ai-fill', {
+  const payload = {
     name: d.name || '',
     display_name: editCtx.displayName || d.display_name || '',
     description: editCtx.description || '',
     nodes: _detailNodesForAi(),
     instruction: instruction,
     target: scope,
-  })
+  }
+  // 异步作业：提交拿 job_id，再轮询结果（接口 <200ms，LLM 生成在后台跑）
+  G.API.post('/scenes/market/ai-fill', payload)
+    .then(function (job) {
+      if (!job || !job.job_id) throw new Error('AI 作业创建失败')
+      return pollAiFillJob(job.job_id, 0)
+    })
     .then(function (r) {
       if (!r) return
       const intro = r.intro || {}
@@ -2049,7 +2075,9 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
     .then(function (r) {
       var sceneIdLocal = r.scene_id
       var _synced = (r && r.synced_skills) || []
-      var syncedMsg = _synced.length ? '（已同步 ' + _synced.length + ' 个技能到仓库技能）' : ''
+      var syncedMsg = _synced.length
+        ? String(tt('loop_apply_synced')).replace('{n}', String(_synced.length))
+        : ''
       var navAfter = function (extraMsg) {
         G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + syncedMsg + (extraMsg || ''))
         var curFull = currentRepoFullName()

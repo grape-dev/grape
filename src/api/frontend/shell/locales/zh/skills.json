@@ -549,5 +549,7 @@
   "loop_ai_retag": "AI 生成标签",
   "loop_ai_rewrite_intro": "AI 改写介绍",
   "loop_ai_regen_all": "全部重新生成",
-  "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）"
+  "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）",
+  "loop_apply_synced": "（已同步 {n} 个技能到仓库技能）",
+  "loop_ai_timeout": "AI 生成超时，请稍后重试"
 }

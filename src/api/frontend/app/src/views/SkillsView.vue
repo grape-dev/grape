@@ -1225,7 +1225,7 @@ const KEY2_DEFAULTS = {
   'action.ai_fill': 'AI 填写',
   'action.ai_filling': 'AI 填写中...',
   'toast.convert_success': '复制成功',
-  'toast.convert_failed': '转换失败: {{msg}}',
+  'toast.convert_failed': '复制失败: {{msg}}',
   'toast.skill_md_saved': 'SKILL.md 已保存（版本号不变）',
   'toast.skill_md_failed': '保存失败: {{msg}}',
   'toast.skill_md_empty': 'SKILL.md 内容不能为空',

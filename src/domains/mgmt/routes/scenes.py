@@ -1704,6 +1704,21 @@ def _scene_bad_request(message: str, error_code: str) -> HTTPException:
         "code": 400, "error_code": error_code, "message": message})
 
 
+def _ensure_scene_readable(scene: dict, user: dict) -> None:
+    """个人 Loop（scope=user）只对属主可见/可用。
+
+    QA A9（PR #4659）：列表按属主过滤、编辑/删除有守卫，但按 market_id 的读/用入口
+    （详情、应用、体验、评论、实践、赞踩）此前只按 id 取行——非属主可枚举 id 读取并
+    应用他人的个人 Loop。这里统一收敛成一处守卫，非属主按「不存在」处理（404），
+    不泄露该 id 是否存在。
+    """
+    if str((scene or {}).get("scope") or "") != "user":
+        return
+    if str((scene or {}).get("source_user_id") or "") != str((user or {}).get("id") or ""):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "SCENE_NOT_FOUND", "message": "场景不存在"})
+
+
 def _load_scene_or_404(market_id: int):
     """Return the market scene row, raising the shared 404 when it is absent."""
     from src.domains.mgmt.user.db import get_scene_market_by_id
@@ -1765,7 +1780,7 @@ def list_scene_practices(market_id: str, page: int = Query(default=1, ge=1),
                          user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.mgmt.user.db import list_scene_practices as _list
     mid = _scene_id_or_4xx(market_id)
-    _load_scene_or_404(mid)
+    _ensure_scene_readable(_load_scene_or_404(mid), user)
     practices, total = _list(mid, user.get("id", 0), page, page_size)
     return {"practices": practices, "total": total, "page": page,
             "page_size": page_size}
@@ -1779,7 +1794,7 @@ def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
                           user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import create_scene_practice as _create
     mid = _scene_id_or_4xx(market_id)
-    _load_scene_or_404(mid)
+    _ensure_scene_readable(_load_scene_or_404(mid), user)
     title = (payload.title or "").strip()
     description = (payload.description or "").strip()
     how = (payload.how or "").strip()
@@ -1818,7 +1833,7 @@ def list_scene_comments(market_id: str,
     """场景用户评论（Issue #6780）：默认最新在前，每页 20 条、上限 50。"""
     from src.domains.mgmt.user.db import list_scene_comments as _list
     mid = _scene_id_or_4xx(market_id)
-    _load_scene_or_404(mid)
+    _ensure_scene_readable(_load_scene_or_404(mid), user)
     page = max(1, int(page or 1))
     page_size = min(_SCENE_COMMENT_PAGE_MAX,
                     max(1, int(page_size or _SCENE_COMMENT_PAGE_DEFAULT)))
@@ -1836,7 +1851,7 @@ def create_scene_comment(market_id: str, payload: SceneCommentRequest,
     """发表场景评论（Issue #6780）：纯文本，限 1000 字，写审计。"""
     from src.domains.mgmt.user.db import create_scene_comment as _create
     mid = _scene_id_or_4xx(market_id)
-    _load_scene_or_404(mid)
+    _ensure_scene_readable(_load_scene_or_404(mid), user)
     content = (payload.content or "").strip()
     if not content:
         raise _scene_bad_request("评论内容不能为空", "SCENE_COMMENT_EMPTY")
@@ -1863,7 +1878,7 @@ def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
                        user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_scene_reaction as _set
     mid = _scene_id_or_4xx(market_id)
-    _load_scene_or_404(mid)
+    _ensure_scene_readable(_load_scene_or_404(mid), user)
     if payload.value not in (1, -1, 0):
         raise _scene_bad_request("value 必须是 1 / -1 / 0", "REACTION_VALUE_INVALID")
     result = _set(mid, user.get("id", 0), payload.value)
@@ -1899,6 +1914,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     market_id = market_id_int
 
     scene = _load_scene_or_404(market_id)
+    _ensure_scene_readable(scene, user)
 
     # 解析 nodes_json，批量查 scene_skill_ref + skill 表（避免 N+1）
     skills_detail = []
@@ -2094,6 +2110,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     scene = get_scene_market_by_id(market_id)
     if not scene:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+    _ensure_scene_readable(scene, user)
     if (scene.get("scope") or "").lower() == "org":
         raise HTTPException(status_code=400, detail={
             "code": 400,
@@ -2288,6 +2305,7 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
     scene = get_scene_market_by_id(market_id)
     if not scene:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+    _ensure_scene_readable(scene, user)
 
     if not scene["recommended_template"]:
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
@@ -2389,6 +2407,7 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     scene = get_scene_market_by_id(market_id)
     if not scene:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+    _ensure_scene_readable(scene, user)
 
     if not scene["recommended_template"]:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "该场景暂无体验模板，无法体验"})
@@ -2623,6 +2642,7 @@ def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_to
     scene = get_scene_market_by_id(market_id)
     if not scene:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+    _ensure_scene_readable(scene, user)
 
     liked, like_count = _toggle(user.get("id", 0), market_id)
     return {"liked": liked, "like_count": like_count}
@@ -5092,16 +5112,23 @@ _TARGET_LABEL = {
     "products": "介绍的「交付物」（intro.products）",
     "review": "介绍的「人工评审点」（intro.review）",
 }
-_SCENE_AI_DESC_MAX = 400
-_SCENE_AI_TAG_MAX = 6
+# AI 填写字段上限（五源登记：① 与既有 skills ai-fill 同口径 ② 前端 .me-cnt 计数一致
+# ③ 场景详情卡片的展示宽度 ④ intro 四段在卡片内单行渲染的行数上限 ⑤ 模型输出预算）
+_SCENE_AI_DESC_MAX = 400          # 简介（与 skills ai-fill 一致）
+_SCENE_AI_TAG_MAX = 6             # 标签个数
+_SCENE_AI_NAME_MAX = 40           # 名称（前端 maxlength=40 同源）
+_SCENE_AI_INTRO_MAX = 140         # 单段介绍（生成与落库同一口径，避免 140 生成 / 120 截断）
+_SCENE_AI_INSTRUCTION_MAX = 500   # 用户补充要求进提示词的字数上限
+_SCENE_AI_TAG_ITEM_MAX = 20       # 单个标签字数
+_SCENE_AI_TARGET_MAX = 40         # 聚焦目标词的字数上限
 
 
-@router.post("/market/ai-fill", operation_id="scenes_market_ai_fill",
-             summary="AI fill loop metadata",
-             description="Generates personal-loop metadata (display_name/description/tags) from the "
-                         "current node skills and an optional instruction. Loop 编辑信息的 AI 快速编辑。")
-def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_session_token)):
-    """Loop 编辑信息的 AI 快速编辑：按节点技能与现有字段生成名称/简介/标签。"""
+def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
+    """生成 Loop 元信息（同步核心函数，只被异步作业调用）。
+
+    QA A4（PR #4659）：新增开放接口要求 <200ms 返回，而这里是一次 2–4s 的 LLM 调用，
+    因此对外只暴露「提交作业 + 轮询结果」两个端点，本函数不作为 HTTP 入口。
+    """
     from src.domains.runtime.public import read_one_any
 
     skills: list[str] = []
@@ -5137,10 +5164,11 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         "- 中文全角标点，禁止「→」或「->」流程箭头\n"
         "- 读者是使用者，不是实现者：只写他要准备什么、做什么、拿到什么，不解释内部机制\n"
         "字段要求：\n"
-        f"- display_name: 不超过 40 字的中文名称，体现业务结果而非节点名\n"
+        f"- display_name: 不超过 {_SCENE_AI_NAME_MAX} 字的中文名称，体现业务结果而非节点名\n"
         f"- description: {_SCENE_AI_DESC_MAX} 字以内的简介，2-4 句\n"
         f"- tags: 最多 {_SCENE_AI_TAG_MAX} 个中文标签\n"
-        "- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），各不超过 140 字：\n"
+        f"- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），"
+        f"各不超过 {_SCENE_AI_INTRO_MAX} 字：\n"
         "  · scope=适用范围：2 句内，写清覆盖哪类项目与触发，再用一句说明不做什么\n"
         "  · requirements=配置要求：**只列用户必须自己准备的外部凭据**，一行一项，"
         "例如「华为云 AK/SK」「飞书机器人 Webhook」；**不要写平台内置凭据**"
@@ -5156,16 +5184,21 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
         f"description={body.description or '-'}\n"
         f"节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
-        + (f"补充要求：{body.instruction.strip()[:500]}\n" if (body.instruction or "").strip() else "")
-        + (f"本次只重写：{_TARGET_LABEL.get((body.target or '').strip(), (body.target or '').strip()[:40])}，"
+        + (f"补充要求：{body.instruction.strip()[:_SCENE_AI_INSTRUCTION_MAX]}\n"
+           if (body.instruction or "").strip() else "")
+        + (f"本次只重写：{_TARGET_LABEL.get((body.target or '').strip(),
+                                              (body.target or '').strip()[:_SCENE_AI_TARGET_MAX])}，"
            "其它字段留空\n" if (body.target or "").strip() not in ("", "all") else "")
         + "只输出 JSON：{\"display_name\": \"\", \"description\": \"\", \"tags\": [], "
           "\"intro\": {\"scope\": \"\", \"requirements\": \"\", "
           "\"products\": \"\", \"review\": \"\"}, \"cat_l1_id\": 0, \"cat_l2_id\": 0}"
     )
-    from src.kernel.llm import LLMConfigError, LLMRequestError, chat_completion_result
+    from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError, LLMRequestError,
+                                chat_completion_result)
     try:
-        result = chat_completion_result(prompt, max_tokens=900, caller="scenes.ai_fill")
+        # 预算沿用 kernel/llm.py 的 AI_FILL_MAX_TOKENS（过小会把 JSON 截断成空结果 → 502）
+        result = chat_completion_result(prompt, max_tokens=AI_FILL_MAX_TOKENS,
+                                        caller="scenes.ai_fill")
     except LLMConfigError as e:
         raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
     except LLMRequestError as e:
@@ -5179,14 +5212,14 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         data = json.loads(m.group(0)) if m else {}
     except Exception:  # noqa: BLE001 - 模型输出非严格 JSON 时按空结果处理
         data = {}
-    display = str(data.get("display_name") or "").strip()[:40]
+    display = str(data.get("display_name") or "").strip()[:_SCENE_AI_NAME_MAX]
     desc = str(data.get("description") or "").strip()[:_SCENE_AI_DESC_MAX]
     tags_in = data.get("tags") if isinstance(data.get("tags"), list) else []
     tags = []
     for t in tags_in:
         t = str(t or "").strip()
         if t and t not in tags:
-            tags.append(t[:20])
+            tags.append(t[:_SCENE_AI_TAG_ITEM_MAX])
         if len(tags) >= _SCENE_AI_TAG_MAX:
             break
     intro_in = data.get("intro") if isinstance(data.get("intro"), dict) else {}
@@ -5194,7 +5227,7 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
     for _k in ("scope", "requirements", "steps", "products", "review"):
         _v = str(intro_in.get(_k) or "").strip()
         if _v:
-            intro_out[_k] = _v[:120]
+            intro_out[_k] = _v[:_SCENE_AI_INTRO_MAX]
     if not display and not desc and not intro_out:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 未返回可用内容，请补充配置或稍后重试"})
@@ -5217,6 +5250,38 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
             "intro": intro_out,
             "cat_l1_id": l1, "cat_l2_id": l2,
             "model": getattr(result, "model", "") or ""}
+
+
+@router.post("/market/ai-fill", operation_id="scenes_market_ai_fill",
+             summary="Submit loop AI fill job",
+             description="Submits an async job that generates personal-loop metadata "
+                         "(display_name/description/tags/intro) from the current node skills and an "
+                         "optional instruction. Returns 202 with a job id; poll "
+                         "`GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new "
+                         "endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
+             status_code=202)
+@audited
+def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_session_token)):
+    """提交 AI 填写作业（异步）：立即返回 job_id，前端轮询取结果。"""
+    from src.domains.mgmt import scene_ai_jobs
+    job_id = scene_ai_jobs.submit(lambda: _ai_fill_generate(body), kind="scene.ai_fill")
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/market/ai-fill/{job_id}", operation_id="scenes_market_ai_fill_result",
+            summary="Poll loop AI fill job",
+            description="Returns the async AI-fill job status: running / done (with result) / failed "
+                        "(with error). Unknown or expired job ids return 404 and the caller should "
+                        "resubmit.")
+def market_ai_fill_result(job_id: str, user: dict = Depends(require_no_session_token)):
+    """轮询 AI 填写作业：running / done / failed；作业过期或跨进程时 404（前端重提交）。"""
+    from src.domains.mgmt import scene_ai_jobs
+    payload = scene_ai_jobs.result(job_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "AI_FILL_JOB_NOT_FOUND",
+            "message": "作业不存在或已过期，请重新发起"})
+    return payload
 
 
 @router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).",

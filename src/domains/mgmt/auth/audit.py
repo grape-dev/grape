@@ -18,6 +18,11 @@ db, db_lock = db_pair("mgmt")
 
 # 事件类型
 EVENT_TYPES = frozenset({
+    # 个人 Loop / 技能复制（PR #4659）：三条业务事件若未登记会被 audit 层静默丢弃
+    "scene_copied_to_personal",
+    "skill_copied_to_personal",
+    "skill_copied_to_repo",
+    "skill_copied_to_user",
     "authz_grant",
     "authz_revoke",
     "authz_bundle_created",

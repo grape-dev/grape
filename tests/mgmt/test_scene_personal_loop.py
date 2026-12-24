@@ -144,5 +144,71 @@ class LocalSkillSnapshotTest(unittest.TestCase):
         up.assert_not_called()
 
 
+
+class PersonalSceneVisibilityTest(unittest.TestCase):
+    """QA A9（PR #4659）：按 market_id 的读/用入口必须收敛到同一属主守卫。"""
+
+    def test_non_owner_read_is_404(self):
+        scene = {"scope": "user", "source_user_id": "owner-1"}
+        with self.assertRaises(HTTPException) as ctx:
+            S._ensure_scene_readable(scene, {"id": "other"})
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_owner_read_passes(self):
+        S._ensure_scene_readable({"scope": "user", "source_user_id": "owner-1"}, {"id": "owner-1"})
+
+    def test_repo_and_official_scenes_are_not_owner_gated(self):
+        for scope in ("official", "repo", "org"):
+            S._ensure_scene_readable({"scope": scope, "source_user_id": ""}, {"id": "any"})
+
+
+class AiFillJobTest(unittest.TestCase):
+    """QA A4（PR #4659）：AI 填写是异步作业，提交立即返回 job_id，轮询取结果。"""
+
+    def test_submit_returns_job_id_and_result_becomes_done(self):
+        from src.domains.mgmt import scene_ai_jobs
+
+        job_id = scene_ai_jobs.submit(lambda: {"display_name": "x"})
+        self.assertTrue(job_id)
+        for _ in range(50):
+            payload = scene_ai_jobs.result(job_id)
+            if payload and payload["status"] == "done":
+                break
+            import time as _t
+            _t.sleep(0.02)
+        self.assertEqual(payload["status"], "done")
+        self.assertEqual(payload["result"], {"display_name": "x"})
+
+    def test_failed_job_reports_error_text(self):
+        from src.domains.mgmt import scene_ai_jobs
+
+        def _boom():
+            raise RuntimeError("model down")
+
+        job_id = scene_ai_jobs.submit(_boom)
+        for _ in range(50):
+            payload = scene_ai_jobs.result(job_id)
+            if payload and payload["status"] == "failed":
+                break
+            import time as _t
+            _t.sleep(0.02)
+        self.assertEqual(payload["status"], "failed")
+        self.assertIn("model down", payload["error"])
+
+    def test_unknown_job_returns_none(self):
+        from src.domains.mgmt import scene_ai_jobs
+        self.assertIsNone(scene_ai_jobs.result("nope"))
+
+
+class AuditEventTypesTest(unittest.TestCase):
+    """QA C3（PR #4659）：三条复制类业务审计必须登记在白名单，否则写入即被丢弃。"""
+
+    def test_copy_event_types_registered(self):
+        from src.domains.mgmt.auth import audit
+        for et in ("scene_copied_to_personal", "skill_copied_to_personal",
+                   "skill_copied_to_repo", "skill_copied_to_user"):
+            self.assertIn(et, audit.EVENT_TYPES)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -204,8 +204,11 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
 
     try:
         from src.domains.mgmt.auth import audit as _audit
+        # 归属口径：user_id/operator_id 必须是真实用户 id；repo 档的 owner 是 repo_key，
+        # 直接写会把仓库 key 记成操作人（QA C3）。user 缺失时才退回 owner。
+        _actor = str((user or {}).get("id") or owner) if isinstance(user, dict) else str(owner)
         _audit.log_audit("skill_copied_to_personal" if target_scope == "user"
-                             else "skill_copied_to_repo", user_id=owner, operator_id=owner,
+                             else "skill_copied_to_repo", user_id=_actor, operator_id=_actor,
                          detail={"source_skill_id": int(skill_id),
                                  "target_skill_id": int(new_id),
                                  "skill_name": skill_name})
