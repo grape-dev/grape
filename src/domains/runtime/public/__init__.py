@@ -8968,13 +8968,13 @@ def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
     parts: list[str] = [
         "SELECT 'all' AS k, * FROM ("
         f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
-        f" ORDER BY seq DESC LIMIT {ol})"]
+        f" ORDER BY seq DESC LIMIT {ol}) AS overall_events"]
     args: list[Any] = list(keys)
     for atype in types:
         parts.append(
             "SELECT 'type' AS k, * FROM ("
             f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
-            f" ORDER BY seq DESC LIMIT {lim})")
+            f" ORDER BY seq DESC LIMIT {lim}) AS type_events")
         args.extend(keys)
         args.append(atype)
     sql = " UNION ALL ".join(parts)

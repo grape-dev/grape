@@ -318,6 +318,35 @@ def test_dashboard_recent_events_single_query_returns_both(monkeypatch):
             db.commit()
 
 
+def test_dashboard_recent_events_derived_tables_have_alias(monkeypatch):
+    import re
+    from contextlib import contextmanager
+    from src.domains.runtime import public as RP
+    sqls = []
+    orig = RP._any_cursor
+
+    @contextmanager
+    def _spy(write=False):
+        with orig(write) as c:
+            class _Cur:
+                def execute(self, sql, args=()):
+                    sqls.append(sql)
+                    return c.execute(sql, args)
+
+                def fetchall(self):
+                    return c.fetchall()
+
+            yield _Cur()
+
+    monkeypatch.setattr(RP, "_any_cursor", _spy)
+    RP.dashboard_recent_events_any(["gitcode:org/7865-alias"], ["coding", "qa"], 2, 3)
+    assert len(sqls) == 1
+    parts = sqls[0].split(" UNION ALL ")
+    assert len(parts) == 3
+    for part in parts:
+        assert re.search(r"FROM \(.*\)\s+AS\s+\w+$", part, re.S), part
+
+
 def test_obs_alerts_parses_scope_once(monkeypatch):
     from src.domains.insight.observability import overview as _ov
     calls = {"n": 0}
