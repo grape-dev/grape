@@ -264,8 +264,11 @@ function loadUseKeyAdmin() {
 
   const viewBtn = keyTable.match(/<button class="bt bt-s bt-o"\s+:aria-expanded="([^"]+)"\s+:aria-controls="([^"]+)"/);
   assert.ok(viewBtn, 'view button aria bindings missing');
-  const editBtn = keyTable.match(/<button v-if="canMember" class="bt bt-s bt-o"\s+:aria-expanded="([^"]+)"\s+aria-controls="([^"]+)"/);
+  const editBtn = keyTable.match(/<button class="bt bt-s bt-o"\s+:aria-expanded="([^"]+)"\s+aria-controls="([^"]+)"/);
   assert.ok(editBtn, 'edit button aria bindings missing');
+  assert.ok(!keyTable.includes('v-if="canMember"'), 'API key actions must not gate on org membership (issue #7841)');
+  const editorOpenCond = src.match(/<div v-if="([^"]+)"\s+id="key-editor-panel"/)[1];
+  assert.ok(!editorOpenCond.includes('canMember'), 'editor panel must open without org membership (issue #7841)');
   const inlineTpl = keyTable.slice(keyTable.indexOf('<tr v-if="keyDetailId === k.id"'));
   const inlineCond = inlineTpl.match(/<tr v-if="([^"]+)"/)[1];
   const panelTpl = inlineTpl.match(/<div[^>]*class="perm-inline-panel"[^>]*>/)[0];
@@ -292,11 +295,15 @@ function loadUseKeyAdmin() {
   assert.strictEqual(evalExpr(panelLabelExpr, openState), 'key_detail');
   assert.strictEqual(evalExpr(editBtn[1], { ...base, keyEditorOpen: true, keyId: '1' }), true);
   assert.strictEqual(evalExpr(editBtn[1], { ...base, keyEditorOpen: true, keyId: '2' }), false);
+  assert.strictEqual(evalExpr(editorOpenCond, { ...base, keyEditorOpen: true, canMember: false }), true);
 
   assert.strictEqual(evalExpr(ungrantedCond, { ...base, keyScopes: {} }), true);
   assert.strictEqual(evalExpr(ungrantedCond, openState), false);
   assert.strictEqual(evalExpr(loadingExpr, { ...openState, keyDetailLoading: true }), true);
   assert.ok(inlineTpl.includes("t('go_grant')"), 'go-grant entry missing from inline panel');
+  const goGrantBtn = inlineTpl.match(/<button[^>]*@click="editKey\(k\.id\)"[^>]*>\{\{\s*t\('go_grant'\)\s*\}\}/);
+  assert.ok(goGrantBtn, 'go-grant button missing from inline panel');
+  assert.ok(!goGrantBtn[0].includes('v-if='), 'go-grant entry must not gate on org membership (issue #7841)');
   assert.ok(inlineTpl.includes("t('loading')"), 'loading state missing from inline panel');
   assert.ok(inlineTpl.includes('keyDetailShown'), 'detail rows missing from inline panel');
   console.log('  ✓ inline panel renders per-key ARIA state and detail branches');

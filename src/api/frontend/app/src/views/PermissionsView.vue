@@ -228,7 +228,7 @@
                         <div :id="'key-detail-' + k.id" class="perm-inline-panel" role="region" :aria-label="t('key_detail')">
                           <template v-if="!(keyScopes[k.id] || []).length">
                             <span class="tx t2">{{ t('ungranted') }}</span>
-                            <button v-if="canMember" type="button" class="bt bt-s bt-p" @click="editKey(k.id)">{{ t('go_grant') }}</button>
+                            <button type="button" class="bt bt-s bt-p" @click="editKey(k.id)">{{ t('go_grant') }}</button>
                           </template>
                           <span v-else-if="keyDetailLoading" class="tx t2">{{ t('loading') }}</span>
                           <template v-else>
@@ -247,7 +247,7 @@
             </div>
           </div>
 
-          <div v-if="keyEditorOpen && canMember"
+          <div v-if="keyEditorOpen"
             id="key-editor-panel"
             ref="keyEditorEl"
             class="cd key-editor"
