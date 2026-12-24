@@ -25,7 +25,7 @@ LOCALES = SHELL / "locales"
 
 # 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
-LOCALE_FINGERPRINT = '0215a7cef6e2341f'
+LOCALE_FINGERPRINT = '0c360eda00fb0704'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -71,10 +71,10 @@ LOCALE_FINGERPRINT = '0215a7cef6e2341f'
 # 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
 # （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
 CACHE_VER = {
-    'index.html': ('280', '53'),
-    'admin.html': ('20261224-6', '20261114-23'),
-    'register.html': ('233', '45'),
-    'forgot.html': ('233', '45'),
+    'index.html': ('281', '53'),
+    'admin.html': ('20261224-7', '20261114-23'),
+    'register.html': ('234', '45'),
+    'forgot.html': ('234', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
