@@ -238,10 +238,6 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
-# ===== 错误日志问题签名指纹库（Issue #6767）=====
-# 巡检把 W/E 消息归一化为 signature，持久化 signature → issue 映射：已映射的只累计
-# 复发次数，未映射的才进入建单候选。baseline_rate 是近窗滚动均值，用于突增判据。
-# 主键是归一化后的 signature 本身（`grape_t_` 前缀 + 字符串主键，禁自增 id）。
 _OBS_LOG_SIGNATURES_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
     signature     VARCHAR(191) NOT NULL PRIMARY KEY,

@@ -1075,8 +1075,6 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability runtime sampler start failed: {e}")
 
-    # 错误日志签名指纹巡检（Issue #6767）：按 signature 聚合 obs_log 上一窗计数，落指纹库
-    # 并给出「跳过/新建/告警」自证统计。间隔 0 关闭；建单与历史 issue 检索由调用方执行。
     try:
         from src.domains.insight.observability import log_signatures as _obs_log_sig
         from src.domains.insight.observability import loops as _obs_loops_sig

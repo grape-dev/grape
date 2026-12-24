@@ -18,34 +18,30 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.kernel.config import log
 
 TABLE = "grape_t_obs_log_signatures"
-#: 主键列宽：MySQL utf8mb4 下 191 字符仍在索引长度上限内。
 MAX_SIGNATURE_LEN = 191
-#: 计数器列宽。recur_count 记「命中映射后又出现的窗口数」，不是消息条数。
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
-#: 突增判据：本窗计数 > 基线 × 该倍数 → 告警。
 SPIKE_MULTIPLIER = 3.0
-#: 基线取近 N 个窗口的滚动均值（窗口不足 N 时按已见窗口数递增）。
 BASELINE_WINDOW = 12
-#: 至少见过这么多窗口才用基线判突增，避免首个窗口自己比自己。
-MIN_BASELINE_WINDOWS = 2
+MIN_BASELINE_WINDOWS = 1
 
 _COLUMNS = ("signature", "issue_number", "first_seen", "last_seen", "recur_count",
             "baseline_rate", "windows_seen", "last_count", "last_window",
             "source", "updated_by", "updated_at")
 
 _URL_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s'\"<>)\]}]+")
+_QUERY_RE = re.compile(r"(?i)\?[^\s'\"<>)\]}]*")
+_PATH_RE = re.compile(r"(?<![\w.])/(?:[\w.%~:+-]+/)*[\w.%~:+-]+")
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
 _DATE_RE = re.compile(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b")
-#: 带 id/编号语义的键值对：丢弃值，保留键，同族才不会被实例编号打散。
 _ID_KV_RE = re.compile(
     r"(?i)\b(trace[_-]?id|span[_-]?id|request[_-]?id|runtime[_-]?id|task[_-]?id|"
     r"session[_-]?id|user[_-]?id|correlation[_-]?id)\s*[=:]\s*[^\s,;\"']+")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
-_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -61,6 +57,8 @@ def normalize_message(message: str) -> str:
     """
     text = str(message or "")
     text = _URL_RE.sub("<url>", text)
+    text = _QUERY_RE.sub("<query>", text)
+    text = _PATH_RE.sub("<path>", text)
     text = _UUID_RE.sub("<uuid>", text)
     text = _ISO_TS_RE.sub("<ts>", text)
     text = _DATE_RE.sub("<date>", text)
@@ -87,9 +85,6 @@ def signature_for(component: str, message: str) -> str:
             digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:8]
             sig = f"{sig[:MAX_SIGNATURE_LEN - len(digest) - 1]}~{digest}"
     return sig
-
-
-# ---------------------------------------------------------------- 迁移实现
 
 
 def _migration_conn():
@@ -121,9 +116,6 @@ def verify_table(conn: Any = None) -> None:
     if not ds._table_present(target.cursor(), TABLE):
         raise RuntimeError(f"obs-log-signatures post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     log.info(f"obs-log-signatures post_check 通过：{TABLE} 在位")
-
-
-# ---------------------------------------------------------------- 指纹库读写
 
 
 def _row_dict(row: Any) -> Dict[str, Any]:
@@ -213,7 +205,7 @@ def _is_spike(count: int, prev: Dict[str, Any]) -> bool:
     if prev["windows_seen"] < MIN_BASELINE_WINDOWS:
         return False
     base = float(prev["baseline_rate"])
-    return base > 0 and float(count) > SPIKE_MULTIPLIER * base
+    return float(count) > SPIKE_MULTIPLIER * base
 
 
 def record_window(counts: Dict[str, int], *, window_key: str,
@@ -224,9 +216,9 @@ def record_window(counts: Dict[str, int], *, window_key: str,
     `counts` 是 `{signature: 本窗消息条数}`，`window_key` 标识窗口（同 key 重复调用
     不重复累计复发/基线，用于巡检循环重启后的幂等重放）。返回：
     - `skipped`：已映射 signature，本窗只累计复发（附 issue_number / recur_count）
-    - `created`：本轮首次出现、尚未映射的新 signature（调用方据此建单后回写映射）
+    - `created`：本轮首次出现、尚未映射的新 signature（同窗重放仍归入此处）
     - `pending`：此前已出现但仍未映射的 signature（不重复告警）
-    - `spikes`：本窗计数 > 基线阈值的 family（含已映射与新签名）
+    - `spikes`：已有记录的族本窗计数 > 基线阈值
     - `stats` / `summary`：每轮自证统计
     """
     from src.kernel.db_registry import cursor_for
@@ -259,13 +251,14 @@ def record_window(counts: Dict[str, int], *, window_key: str,
                 continue
 
             prev = _row_dict(row)
+            same_window = prev["last_window"] == key
             new_state = dict(prev)
             new_state["last_seen"] = stamp
             new_state["last_count"] = count
             new_state["source"] = source or prev["source"]
             new_state["updated_by"] = updated_by or prev["updated_by"]
             new_state["updated_at"] = stamp
-            if prev["last_window"] != key:
+            if not same_window:
                 new_state["last_window"] = key
                 new_state["windows_seen"] = prev["windows_seen"] + 1
                 new_state["baseline_rate"] = _rolling_baseline(
@@ -282,7 +275,7 @@ def record_window(counts: Dict[str, int], *, window_key: str,
                  new_state["last_window"], new_state["source"], new_state["updated_by"],
                  new_state["updated_at"], sig))
 
-            spike = prev["last_window"] != key and _is_spike(count, prev)
+            spike = not same_window and _is_spike(count, prev)
             if spike:
                 spikes.append({"signature": sig,
                                "count": count,
@@ -294,6 +287,8 @@ def record_window(counts: Dict[str, int], *, window_key: str,
                     "windows_seen": new_state["windows_seen"]}
             if prev["issue_number"] > 0:
                 skipped.append(item)
+            elif same_window and prev["windows_seen"] <= 1:
+                created.append({"signature": sig, "count": count})
             else:
                 pending.append(item)
 
@@ -303,7 +298,7 @@ def record_window(counts: Dict[str, int], *, window_key: str,
         "skipped_families": len(skipped),
         "created": len(created),
         "pending": len(pending),
-        "alerts": len(created) + len(spikes),
+        "alerts": len(spikes),
         "spike_alerts": len(spikes),
         "window_key": key,
     }
@@ -316,9 +311,6 @@ def record_window(counts: Dict[str, int], *, window_key: str,
         log.info(f"obs log signatures: {summary}（抓取 {fetched} 条, "
                  f"待映射 {len(pending)}, 突增 {len(spikes)}）")
     return result
-
-
-# ---------------------------------------------------------------- 巡检入口
 
 
 def aggregate_window(start_iso: str, end_iso: str) -> Dict[str, int]:
@@ -346,9 +338,11 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
     `window_key` 取窗口结束时间按 `interval_sec` 对齐的桶号，重复调用同一桶不会重复
     累计复发次数与基线。
     """
-    end = now or datetime.now(timezone.utc)
-    start = end - timedelta(seconds=max(1, int(interval_sec)))
-    bucket = int(end.timestamp()) // max(1, int(interval_sec))
+    interval = max(1, int(interval_sec))
+    moment = now or datetime.now(timezone.utc)
+    bucket = int(moment.timestamp()) // interval
+    end = datetime.fromtimestamp(bucket * interval, tz=timezone.utc)
+    start = end - timedelta(seconds=interval)
     window_key = f"bucket:{bucket}"
     counts = aggregate_window(start.isoformat(), end.isoformat())
     return record_window(counts, window_key=window_key, source=source,

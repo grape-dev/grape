@@ -14058,10 +14058,7 @@ register_migration(
 )
 
 
-# ===== Issue #6767：grape_t_obs_log_signatures 建表 =====
-# `_NEW_TABLES` 只在新装库首跑，存量库必须由注册式迁移自己建（fn 幂等：表缺失才建）。
-# SQL 与存活性实现住属主域 insight：`log_signatures.ensure_table / verify_table`。
-from src.domains.insight.observability.log_signatures import (  # noqa: E402
+from src.domains.insight.observability.log_signatures import (
     ensure_table as _fn_grape_t_obs_log_signatures_table,
     verify_table as _postcheck_grape_t_obs_log_signatures_table,
 )
