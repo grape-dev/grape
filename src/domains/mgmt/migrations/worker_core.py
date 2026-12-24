@@ -21,6 +21,7 @@ from __future__ import annotations
 WORKER_JOBS = "grape_t_sandbox_worker_jobs"
 WORKER_EVENTS = "grape_t_sandbox_worker_job_events"
 PROVIDER_WORKERS = "grape_t_sandbox_provider_workers"
+PROVIDER_CONFIG = "grape_t_sandbox_provider_config"
 
 LEGACY_SCAN_JOBS = "grape_t_sandbox_scan_jobs"
 LEGACY_PROBE_JOBS = "grape_t_sandbox_probe_jobs"
@@ -239,7 +240,7 @@ def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
         f"{prefix} INTO {PROVIDER_WORKERS} "
         "(provider_id, credential_id, role, created_by, created_at) "
         "SELECT id, runtime_credential_id, 'primary', 'legacy-backfill', ? "
-        "FROM grape_t_sandbox_provider_config "
+        f"FROM {PROVIDER_CONFIG} "
         "WHERE COALESCE(runtime_credential_id, 0) > 0"
     )
 
@@ -253,7 +254,7 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
     provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
     回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
     """
-    legacy_cfg = "grape_t_sandbox_provider_config"
+    legacy_cfg = PROVIDER_CONFIG
     if not _table_exists(c, legacy_cfg):
         return 0
     if "runtime_credential_id" not in _cols(c, legacy_cfg):
@@ -291,6 +292,29 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
             "provider_workers 回填未收敛：缺少绑定行的 Provider "
             + ", ".join(missing[:20]))
     return changed
+
+
+def ensure_provider_worker_bindings(conn=None) -> int:
+    """公共入口：幂等回填 provider_workers primary 绑定行（返回新增/提升行数）。
+
+    供 202612240004 版本化迁移调用，避免外部模块直接引用本文件的私有 helper。
+    """
+    from src.kernel.session_manager import db, db_lock
+
+    if conn is None:
+        conn = db
+    with db_lock:
+        c = conn.cursor()
+        added = _backfill_provider_worker_bindings(c, conn)
+        conn.commit()
+    return added
+
+
+def provider_config_columns(c) -> set:
+    """公共入口：旧 Provider 配置表现有列（缺表返回空集合）。"""
+    if not _table_exists(c, PROVIDER_CONFIG):
+        return set()
+    return _cols(c, PROVIDER_CONFIG)
 
 
 def _index_names(cursor, table: str) -> set:

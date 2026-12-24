@@ -26,7 +26,11 @@ LOCALES = SHELL / "locales"
 # 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
-LOCALE_FINGERPRINT = '68cca894f15e822b'
+# 2026-12-24：#7887 admin 全局 Worker 面板新增 auth_expired_* / overview_* /
+# scan_queued_for_worker / scan_queue_tip 与 relogin 等词条（合入 dev 后并集），
+# 四页 cacheVer 同步再抬一档（index 279→280 / admin 20261224-5→-6 /
+# register,forgot 232→233），并重算 LOCALE_FINGERPRINT。
+LOCALE_FINGERPRINT = '2723238d0082877f'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -72,10 +76,10 @@ LOCALE_FINGERPRINT = '68cca894f15e822b'
 # 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
 # （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
 CACHE_VER = {
-    'index.html': ('279', '53'),
-    'admin.html': ('20261224-5', '20261114-23'),
-    'register.html': ('232', '45'),
-    'forgot.html': ('232', '45'),
+    'index.html': ('280', '53'),
+    'admin.html': ('20261224-6', '20261114-23'),
+    'register.html': ('233', '45'),
+    'forgot.html': ('233', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

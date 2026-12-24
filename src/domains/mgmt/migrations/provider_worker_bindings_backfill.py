@@ -7,33 +7,24 @@ versions).  This migration re-runs the same idempotent backfill under a new
 version so existing installations converge as well: every Provider with
 ``runtime_credential_id > 0`` gets a ``provider_workers`` binding row.
 
-The SQL lives in :func:`worker_core._backfill_provider_worker_bindings` (single
+The SQL lives in ``worker_core.ensure_provider_worker_bindings`` (single
 source, dialect aware ``INSERT OR IGNORE`` / ``INSERT IGNORE``); this module only
 adds the versioned entry point and a post-check.
 """
 from __future__ import annotations
 
 from src.domains.mgmt.migrations.worker_core import (
+    PROVIDER_CONFIG,
     PROVIDER_WORKERS,
-    _backfill_provider_worker_bindings,
-    _cols,
-    _table_exists,
+    ensure_provider_worker_bindings,
+    provider_config_columns,
 )
-
-LEGACY_PROVIDER_CONFIG = "grape_t_sandbox_provider_config"
+from src.kernel.ddl_safety import table_exists
 
 
 def ensure_provider_worker_bindings_backfill(conn=None) -> int:
     """Idempotently backfill primary bindings; returns rows inserted."""
-    from src.kernel.session_manager import db, db_lock
-
-    if conn is None:
-        conn = db
-    with db_lock:
-        c = conn.cursor()
-        added = _backfill_provider_worker_bindings(c, conn)
-        conn.commit()
-    return added
+    return ensure_provider_worker_bindings(conn)
 
 
 def verify_provider_worker_bindings_backfill(conn=None) -> None:
@@ -48,16 +39,14 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
 
     conn = conn if conn is not None else db
     c = conn.cursor()
-    if not _table_exists(c, LEGACY_PROVIDER_CONFIG):
-        return
-    cfg_cols = _cols(c, LEGACY_PROVIDER_CONFIG)
+    cfg_cols = provider_config_columns(c)
     if "runtime_credential_id" not in cfg_cols:
         return
-    if not _table_exists(c, PROVIDER_WORKERS):
+    if not table_exists(c, PROVIDER_WORKERS):
         raise RuntimeError(
             f"202612240004 post_check 未收敛：缺表 {PROVIDER_WORKERS}")
     missing = c.execute(
-        f"SELECT COUNT(*) FROM {LEGACY_PROVIDER_CONFIG} p "
+        f"SELECT COUNT(*) FROM {PROVIDER_CONFIG} p "
         f"WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
         f"SELECT 1 FROM {PROVIDER_WORKERS} w "
         f"WHERE w.provider_id = p.id AND w.credential_id = p.runtime_credential_id)"

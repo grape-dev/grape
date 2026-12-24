@@ -109,6 +109,20 @@ def test_check_install_url_http_opt_in_runs(monkeypatch):
     assert check_install_url("http://ctrl.test/install", configured_base="https://ctrl.test")[0]
 
 
+def test_check_install_url_malformed_url_or_port_denies_without_raising(monkeypatch):
+    from src.kernel.upgrade_trust import check_install_url
+
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    for url, base in (
+        ("http://ctrl.test:99999/install", "http://ctrl.test"),
+        ("http://ctrl.test:notaport/install", "http://ctrl.test:notaport"),
+        ("http://[::1/install", "http://ctrl.test"),
+        ("http:///install", ""),
+    ):
+        allowed, _reason = check_install_url(url, configured_base=base)
+        assert not allowed, (url, base)
+
+
 def test_self_upgrade_runs_without_sha256_pin(monkeypatch, tmp_path):
     pull_worker, spawned, audits = _setup(monkeypatch, tmp_path)
     monkeypatch.delenv("GRAPE_PULL_WORKER_SHA256", raising=False)

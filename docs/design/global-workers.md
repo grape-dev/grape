@@ -248,10 +248,10 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 响应体形状（409）：
 
 ```json
-{"code": "NO_SCAN_EXECUTOR", "error_code": "NO_SCAN_EXECUTOR",
+{"code": "NO_PROBE_EXECUTOR", "error_code": "NO_PROBE_EXECUTOR",
  "error_group": "WORKER_OFFLINE", "http_status": 409,
  "executor_count": 0, "executor_state": "none", "executor_mode": "worker",
- "message": "no online Worker bound to this provider; scan is Worker-pull only"}
+ "message": "no online Worker bound to this provider; probe is Worker-pull only"}
 ```
 
 #### cancel / converge 兼容期语义

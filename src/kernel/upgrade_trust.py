@@ -95,16 +95,25 @@ def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]"
     """(allowed, reason). HTTPS always; HTTP only under explicit opt-in or when
     the URL targets the same origin as an HTTP controller base the worker is
     already configured with (backward compatible with plain-HTTP deployments)."""
-    parts = urlsplit(str(url or ""))
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return False, "install script URL is not a valid URL"
     scheme = str(parts.scheme or "").strip().lower()
     if scheme == "https":
         return True, ""
     if scheme == "http":
         if allow_insecure_install_url():
             return True, "insecure_http_allowed"
-        base = urlsplit(str(configured_base or ""))
-        if str(base.scheme or "").strip().lower() == "http" \
-                and _http_origin(parts) == _http_origin(base):
+        # A malformed base or an unparsable port must deny, never raise:
+        # urlsplit/`.port` raise ValueError on e.g. "http://ctrl:99999".
+        try:
+            base = urlsplit(str(configured_base or ""))
+            same_origin = (str(base.scheme or "").strip().lower() == "http"
+                           and _http_origin(parts) == _http_origin(base))
+        except ValueError:
+            same_origin = False
+        if same_origin:
             return True, "insecure_http_matches_controller"
     return False, ("install script URL must be https (or match an explicitly "
                    "configured http controller; set "
