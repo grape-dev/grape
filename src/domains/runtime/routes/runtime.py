@@ -1032,14 +1032,14 @@ class _HeartbeatBodyBase(BaseModel):
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 ）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
-    opencode_state_db_bytes: float = 0.0
-    opencode_state_db_wal_bytes: float = 0.0
-    opencode_state_db_total_bytes: float = 0.0
-    opencode_state_db_growth_bytes: float = 0.0
-    opencode_state_db_cleanup_counts: str = ""
-    opencode_state_db_bytes_freed_total: float = 0.0
-    opencode_state_db_cleanup_failed_total: int = 0
-    probe_failure_reason_counts: str = ""
+    opencode_state_db_bytes: float | None = None
+    opencode_state_db_wal_bytes: float | None = None
+    opencode_state_db_total_bytes: float | None = None
+    opencode_state_db_growth_bytes: float | None = None
+    opencode_state_db_cleanup_counts: str | None = None
+    opencode_state_db_bytes_freed_total: float | None = None
+    opencode_state_db_cleanup_failed_total: int | None = None
+    probe_failure_reason_counts: str | None = None
     # 进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
     # （同 /：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
     proc_orphan_removed_total: int | None = None
@@ -1892,8 +1892,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  ("opencode_state_db_bytes_freed_total", body.opencode_state_db_bytes_freed_total),
                                  ("opencode_state_db_cleanup_failed_total", body.opencode_state_db_cleanup_failed_total),
                                  ("probe_failure_reason_counts", body.probe_failure_reason_counts)):
-            _set.append(f"{_oc_col}=?")
-            _vals.append(_oc_val)
+            if _oc_val is not None:
+                _set.append(f"{_oc_col}=?")
+                _vals.append(_oc_val)
         # 进程 orphan 巡检计数同口径——只在携带时写（列由迁移 202612160006 补）。
         for _po_col, _po_val in (("proc_orphan_removed_total",
                                   body.proc_orphan_removed_total),
