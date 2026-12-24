@@ -2211,7 +2211,9 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
     from src.kernel.repo_key import parse_repo_key
     from src.domains.runtime.vcs.api_client import VcsApiClient, REF_404_PERMANENT_TTL
     from src.domains.runtime.vcs.human_token import write_tokens, refresh_user_token
-    from src.domains.runtime.vcs.token_error import is_auth_error_exc, is_auth_error_result
+    from src.domains.runtime.vcs.token_error import (
+        is_auth_error_exc, is_auth_error_result,
+        extract_http_status_from_exc, extract_http_status_from_result)
     provider, owner, repo = parse_repo_key(repo_key)
     if not owner or not repo:
         return "skipped"
@@ -2225,6 +2227,10 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
             except Exception as e:
                 if is_auth_error_exc(e):
                     return "auth_error"
+                if extract_http_status_from_exc(e) == 403:
+                    log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
+                                f"probe forbidden: {e}")
+                    return "failed"
                 log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
                             f"probe failed: {e}")
                 return "skipped"
@@ -2235,7 +2241,21 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
             if "error" in info:
                 if is_auth_error_result(info):
                     return "auth_error"
-                if (str(info.get("status_code", "")) == "404"
+                _probe_status = extract_http_status_from_result(info)
+                if _probe_status is None:
+                    _raw_status = info.get("status_code")
+                    if _raw_status is not None:
+                        try:
+                            _probe_status = int(_raw_status)
+                        except (TypeError, ValueError):
+                            _probe_status = None
+                if _probe_status == 401:
+                    return "auth_error"
+                if _probe_status == 403:
+                    log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
+                                f"probe forbidden: {info}")
+                    return "failed"
+                if (_probe_status == 404
                         or info.get("error_code") == "ref_not_found"):
                     log.info(f"confirm-done: {repo_key}#{issue_number} not mirrored "
                              f"(number space differs), skipping close")
