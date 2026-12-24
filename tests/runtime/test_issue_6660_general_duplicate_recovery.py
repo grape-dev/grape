@@ -71,7 +71,6 @@ def test_persistent_duplicate_raises_structured_retryable_error(monkeypatch):
     assert err.retryable is True
     assert err.code == "conversation_create_conflict"
     assert err.conv_type == "general"
-    # 绝不静默复用：#5444 语义——general 撞键不返回既有会话 id
     assert sm.get_user_conversations(USER_ID, repo_key=REPO) == []
 
 

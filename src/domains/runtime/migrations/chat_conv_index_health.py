@@ -24,7 +24,6 @@ from src.kernel.config import log
 TABLE = "chat_conversations"
 INDEX_NAME = "idx_chat_conv_repo_issue"
 DEDUPE_COLUMN = "conv_dedupe_key"
-#: 旧形态：mysql_compat 丢弃 WHERE 子句后降级成的四列全列唯一索引
 FULL_COLUMNS = ("user_id", "repo_key", "issue_number", "conv_type")
 
 REMEDIATION = ("python3 scripts/migrations/010_chat_conv_partial_unique_mysql.py "
@@ -91,7 +90,7 @@ def inspect_chat_conv_index(conn=None) -> dict:
             (TABLE, DEDUPE_COLUMN))
         row = cur.fetchone()
         has_col = bool(row and int(row[0] or 0))
-    except Exception as e:  # noqa: BLE001 - 巡检不得因查询失败中断/误报
+    except Exception as e:
         log.warning(f"[chat-conv-index] 索引形态读取失败，本轮跳过: {e}")
         report["state"] = STATE_UNKNOWN
         return report
@@ -149,11 +148,10 @@ async def chat_conv_index_health_loop() -> None:
                     await asyncio.to_thread(check_chat_conv_index_health)
                 finally:
                     release_lock(LOCK_KEY)
-            # 未抢到锁 = 其它实例在巡检，跳过本轮
         except asyncio.CancelledError:
             log.info("[chat-conv-index] 巡检循环已取消")
             raise
-        except Exception as e:  # noqa: BLE001 - 巡检异常不终止循环
+        except Exception as e:
             log.warning(f"[chat-conv-index] 巡检循环异常: {e}")
         await asyncio.sleep(check_interval_seconds())
 

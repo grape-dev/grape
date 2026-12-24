@@ -24,14 +24,12 @@ def test_legacy_full_column_unique_is_unhealthy():
 
 def test_missing_index_and_half_migrated_column():
     assert h.classify_index_state([], False) == h.STATE_INDEX_MISSING
-    # 生成列已加但索引没建 = 迁移做了一半，仍不健康
     assert h.classify_index_state([], True) == h.STATE_INDEX_MISSING
     assert (h.classify_index_state(["conv_dedupe_key"], False)
             == h.STATE_DEDUPE_COLUMN_MISSING)
 
 
 def test_unrecognised_shape_is_mismatch_not_healthy():
-    # 任何非目标形态都不得判健康：mysql_compat 放宽/漂移时也要被这条抓住
     assert (h.classify_index_state(["user_id", "conv_dedupe_key"], True)
             == h.STATE_INDEX_SHAPE_MISMATCH)
 
@@ -49,7 +47,6 @@ class _FakeCur:
         self._cols, self._has_col = cols, has_col
 
     def execute(self, sql, params=()):
-        # 两条查询共用同一游标：索引列序 / 生成列计数各一次
         self._sql = sql
 
     def fetchall(self):

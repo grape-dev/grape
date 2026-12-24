@@ -24,7 +24,6 @@ HEALTHY_GAUGE = "grape_chat_conv_index_healthy"
 UNHEALTHY_TOTAL_METRIC = "grape_chat_conv_index_unhealthy_total"
 DUPLICATE_TOTAL_METRIC = "grape_chat_conv_duplicate_total"
 
-#: 不健康原因（与 chat_conv_index_health 的状态枚举一一对应）
 UNHEALTHY_REASONS = (
     "legacy_full_unique",
     "index_missing",
@@ -32,7 +31,6 @@ UNHEALTHY_REASONS = (
     "dedupe_column_missing",
 )
 
-#: 撞键后的结局：新 cid 重试成功 / 重试后仍撞键
 DUPLICATE_OUTCOMES = ("recovered", "unresolved")
 
 _LOCK = threading.Lock()
@@ -68,7 +66,7 @@ def install(registry: Any) -> bool:
                     registry=registry,
                 ),
             }
-        except ValueError:  # pragma: no cover - 同一 registry 重复注册
+        except ValueError:
             return False
         _INSTALLS.append(inst)
         return True

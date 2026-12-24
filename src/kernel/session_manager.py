@@ -635,6 +635,11 @@ def _is_constraint_error(exc: Exception) -> bool:
     return 'integrity' in msg or 'constraint' in msg or 'duplicate' in msg or '1062' in str(exc)
 
 
+def _is_unique_key_violation(exc: Exception) -> bool:
+    msg = str(exc)
+    return "1062" in msg or "Duplicate" in msg or "UNIQUE" in msg
+
+
 # ====== chat_conversations CRUD ======
 
 class ConversationDuplicateUnresolved(RuntimeError):
@@ -708,7 +713,7 @@ def _create_general_after_duplicate(exc: Exception, insert, *, user_id: int,
         new_cid = str(uuid.uuid4())
         insert(new_cid)
     except Exception as again:
-        if not ("1062" in str(again) or "Duplicate" in str(again) or "UNIQUE" in str(again)):
+        if not _is_unique_key_violation(again):
             raise
         _dup_metrics.observe_duplicate(conv_type, "unresolved")
         raise ConversationDuplicateUnresolved(
@@ -747,8 +752,7 @@ def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "
         _insert(cid)
         return cid
     except Exception as exc:
-        msg = str(exc)
-        if not ("1062" in msg or "Duplicate" in msg or "UNIQUE" in msg):
+        if not _is_unique_key_violation(exc):
             raise
         _want = native_issue_number(_issue_no)
         if not _is_task_conv:

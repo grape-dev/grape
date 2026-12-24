@@ -109,10 +109,6 @@ from src.kernel.release_guard_metrics import install as _install_release_guard_m
 # Issue #4183：任务会话 get-or-create 失败指标（grape_task_conversation_ensure_failed_total{reason}）。
 # 旧 Issue 重派撞唯一索引后的「1062 兜底仍查不到」由 WARNING 升级为可巡检指标。
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
-# Issue #6660：chat_conversations 防重索引形态巡检 + general 撞键结局
-# （grape_chat_conv_index_healthy / _unhealthy_total{reason} / _duplicate_total{conv_type,outcome}）。
-# 生产库残留旧的全列唯一索引（迁移 010 未执行）时此前只在业务 500 与一条启动期 WARNING 上暴露，
-# 这里变成可巡检、可告警的序列。收集器定义在 kernel，这里注册进本域 registry。
 from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 # Issue #3999：stage 解析 ident 观测指标（grape_gsb_issue_card_invalid_ident_total{provider}）。
 # provider hop 420/422 的成因已由 #4065 消除，本指标把「ident 无法归一为卡片主键」
