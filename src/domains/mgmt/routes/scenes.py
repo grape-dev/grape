@@ -2061,8 +2061,9 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_
 
 class MarketApplyBody(BaseModel):
     display_name: str = ""
-    # 应用时把 Loop 引用的个人技能同步成仓库技能（默认同步），避免应用后出现 skill_pending
-    sync_skills: bool = True
+    # 应用时把 Loop 的技能同步成仓库技能；默认不同步（与前端勾选默认一致），
+    # 勾选后官方/个人技能都落成仓库技能并回绑节点
+    sync_skills: bool = False
 
 @router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).")
 @audited
@@ -2112,7 +2113,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # 仓库技能并回绑节点——应用后的 Loop 用仓库技能，不再跟随官方市场更新；仍解析不到的
     # 才按原口径剥离为 skill_pending。
     _synced_skills: list[dict] = []
-    if (body.sync_skills if body else True):
+    if (body.sync_skills if body else False):
         from src.domains.mgmt import skill_personal
         from src.domains.mgmt.user.db import get_skill_by_id, resolve_skill_id
         _uid = str(user.get("id") or "")

@@ -735,7 +735,7 @@ const keyDefaults = {
   "loop_intro": "Loop 介绍",
   "config_requirements": "配置要求",
   "req_secret_tag": "敏感",
-  "apply_sync_skills_label": "技能同步",
+  "apply_sync_skills_label": "技能同步到技能仓库",
   "apply_sync_skills_hint": "将本 loop 的技能作为仓库技能（勾选后 loop 相关技能自动同步到仓库技能，市场技能将不随官方同步更新）",
   "apply_branch_auto_hint": "点击应用后可到 Loop 界面查看或修改",
   "loop_intro_label": "Loop 介绍（自定义，可留空）",
@@ -1629,8 +1629,8 @@ const applyCtx = reactive({
   newBranchName: '',
   newBranchRef: '',
   fields: [],
-  // 应用时把 Loop 引用的个人技能同步成仓库技能（默认勾选）
-  syncSkills: true,
+  // 应用时把 Loop 的技能同步成仓库技能（默认不勾选，需用户显式选择）
+  syncSkills: false,
   busy: false,
 })
 const branchOpts = computed(() =>
