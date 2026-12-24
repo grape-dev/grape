@@ -54,7 +54,7 @@ def attr_db(tmp_path, monkeypatch):
     _conn.close()
 
 
-def _seed_runtime(conn, rid, name="opencode", device="worker-001", ip="10.0.0.10"):
+def _seed_runtime(conn, rid, name="opencode", device="worker-001", ip="127.0.0.1"):
     conn.execute(
         "INSERT INTO agent_runtimes (id, credential_id, name, status, healthy) VALUES (?,?,?, 'online', 1)",
         (rid, rid, name))
