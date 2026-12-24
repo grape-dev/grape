@@ -129,12 +129,26 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
             evaluated += 1
             dim = f"runtime:{int(rid)}"
             seen.append(dim)
+            ls = _dt(last_seen)
+            open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if str(device_state or "active") in ("offline_pending", "retired"):
+                if ls is not None and open_ev is not None:
+                    silent_sec = (now - ls).total_seconds()
+                    if (silent_sec <= GAP_MAX_STALE_SEC
+                            and al._policy.parse_escalation(rule.get("escalate_json"))
+                            and not (open_ev.get("escalated_at") or "").strip()):
+                        c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
+                                  " WHERE id=?",
+                                  (round(silent_sec, 1), _iso(now), _iso(now), open_ev["id"]))
+                        if open_cache is not None:
+                            _cached_ev = open_cache.get((int(rule["id"]), dim))
+                            if _cached_ev is not None:
+                                _cached_ev["value"] = round(silent_sec, 1)
+                                _cached_ev["last_seen_at"] = _iso(now)
+                        continue
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1
                 continue
-            ls = _dt(last_seen)
-            open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if ls is None:
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1

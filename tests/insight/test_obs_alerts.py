@@ -39,6 +39,7 @@ def _clean():
         except Exception:
             pass
         db.commit()
+    al._short_cache_clear("firing")
 
 def _grant(repo_key):
     from src.kernel.session_manager import db, db_lock
@@ -87,6 +88,7 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
+        al._short_cache_clear("rules")
 
 @pytest.fixture(autouse=True)
 def _setup():

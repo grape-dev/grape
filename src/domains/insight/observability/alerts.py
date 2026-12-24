@@ -1469,6 +1469,47 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
+def _scan_open_event_policy(c, rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
+                            new_events: List[Dict[str, Any]], seen_ids: set,
+                            now: datetime, now_iso: str, detail_fn=None) -> None:
+    name = rule["name"]
+    metric = rule["metric"]
+    thr = float(rule["threshold"])
+    for _cached in list(open_evs.values()):
+        open_ev = dict(_cached)
+        open_ev.update({"rule_name": name, "level": rule.get("level") or "user",
+                        "metric": metric, "threshold": thr,
+                        "severity": rule.get("severity") or "warning"})
+        if int(open_ev["id"]) in seen_ids:
+            continue
+        esc = _policy.escalation_due(rule, open_ev, now)
+        if esc:
+            c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
+                      " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
+            open_ev["escalated"] = True
+            open_ev["severity"] = esc["severity"]
+            open_ev["_escalate_channels"] = esc.get("channels") or ""
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+            log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
+                     f"after={esc['after_sec']}s → {esc['severity']}")
+            continue
+        renominate = False
+        if int(open_ev.get("notify_deferred") or 0) == 1:
+            renominate = (not open_ev.get("last_notified_at")) and \
+                _policy.in_notify_window(
+                    _policy.parse_notify_window(rule.get("notify_window_json")), now)
+        elif _policy.repeat_due(rule, open_ev, now):
+            renominate = True
+        if renominate:
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+
+
 
 def _joint_rule_row() -> Optional[Dict[str, Any]]:
     """联合规则的启用行（未 seed / 被停用 → None，本段整体跳过）。"""
@@ -1973,43 +2014,11 @@ def evaluate_rules() -> Dict[str, Any]:
             try:
                 # 走整轮预取缓存（等价于原"逐规则查一次 status='firing'"，但不再发查询）：
                 # 缓存里同时含本轮新建的开放事件（新建时已写入），已收口的条目已移除。
-                for _cached in list(_open_by_rule.get(rule_id, {}).values()):
-                    open_ev = dict(_cached)
-                    open_ev.update({"rule_name": name, "level": r.get("level") or "user",
-                                    "metric": metric, "threshold": thr,
-                                    "severity": r.get("severity") or "warning"})
-                    if int(open_ev["id"]) in _seen_ids:
-                        continue
-                    esc = _policy.escalation_due(r, open_ev, now)
-                    if esc:
-                        c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
-                                  " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
-                        open_ev["escalated"] = True
-                        open_ev["severity"] = esc["severity"]
-                        open_ev["_escalate_channels"] = esc.get("channels") or ""
-                        if metric == "serial_pr_blocked":
-                            open_ev["detail"] = _serial_pr_detail_text(
-                                repo_m, open_ev.get("repo_key") or "")
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
-                        log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
-                                 f"after={esc['after_sec']}s → {esc['severity']}")
-                        continue
-                    # 之前因通知时段只记录（notify_deferred=1）→ 窗口内补推一次；
-                    # 或 repeat_sec 到期 / 从未通知过 → 重新提名（"还在告警"）
-                    renominate = False
-                    if int(open_ev.get("notify_deferred") or 0) == 1:
-                        renominate = (not open_ev.get("last_notified_at")) and \
-                            _policy.in_notify_window(
-                                _policy.parse_notify_window(r.get("notify_window_json")), now)
-                    elif _policy.repeat_due(r, open_ev, now):
-                        renominate = True
-                    if renominate:
-                        if metric == "serial_pr_blocked":
-                            open_ev["detail"] = _serial_pr_detail_text(
-                                repo_m, open_ev.get("repo_key") or "")
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
+                _scan_open_event_policy(
+                    c, r, _open_by_rule.get(rule_id, {}), new_events, _seen_ids,
+                    now, now_iso,
+                    detail_fn=((lambda rk: _serial_pr_detail_text(repo_m, rk))
+                               if metric == "serial_pr_blocked" else None))
             except Exception as e:
                 log.warning(f"obs alert policy scan failed (rule={name}): {e}")
         db.commit()
@@ -2038,39 +2047,9 @@ def evaluate_rules() -> Dict[str, Any]:
             for r in rules:
                 if (r.get("kind") or "metric") != "gap":
                     continue
-                rule_id = int(r["id"])
-                name = r["name"]
-                metric = r["metric"]
-                thr = float(r["threshold"])
-                for _cached in list(_open_by_rule.get(rule_id, {}).values()):
-                    open_ev = dict(_cached)
-                    open_ev.update({"rule_name": name, "level": r.get("level") or "user",
-                                    "metric": metric, "threshold": thr,
-                                    "severity": r.get("severity") or "warning"})
-                    if int(open_ev["id"]) in _seen_ids:
-                        continue
-                    esc = _policy.escalation_due(r, open_ev, now)
-                    if esc:
-                        c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
-                                  " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
-                        open_ev["escalated"] = True
-                        open_ev["severity"] = esc["severity"]
-                        open_ev["_escalate_channels"] = esc.get("channels") or ""
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
-                        log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
-                                 f"after={esc['after_sec']}s → {esc['severity']}")
-                        continue
-                    renominate = False
-                    if int(open_ev.get("notify_deferred") or 0) == 1:
-                        renominate = (not open_ev.get("last_notified_at")) and \
-                            _policy.in_notify_window(
-                                _policy.parse_notify_window(r.get("notify_window_json")), now)
-                    elif _policy.repeat_due(r, open_ev, now):
-                        renominate = True
-                    if renominate:
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
+                _scan_open_event_policy(
+                    c, r, _open_by_rule.get(int(r["id"]), {}), new_events, _seen_ids,
+                    now, now_iso)
             db.commit()
     except Exception as e:
         log.warning(f"obs alert policy scan failed (gap): {e}")

@@ -183,3 +183,51 @@ def test_silent_over_7d_retires_and_revoked_is_untouched():
 
     rt_public.touch_device_credential_any(NAME_RETIRED, _iso(_now()), "", 0, 0, 0, 0, 0, 0, "")
     assert _device_state(rid) == "active"
+
+
+def test_default_escalation_reachable_before_offline_pending_resolves():
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(minutes=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 86400, "severity": "critical", "channels": "feishu"}')
+    r1 = al.evaluate_rules()
+    dim = f"runtime:{rid}"
+    fired = [e for e in r1["new_events"]
+             if e.get("dim_key") == dim and e.get("rule_name") == "runtime_silent"]
+    assert fired and fired[0]["severity"] == "warning", r1["new_events"]
+
+    from src.kernel.session_manager import db, db_lock
+    now = _now()
+    last_seen = now - timedelta(seconds=86520)
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE runtime_credentials SET last_seen_at=? WHERE id=?",
+                  (_iso(last_seen), rid))
+        c.execute("UPDATE obs_alert_events SET first_fired_at=? WHERE dim_key=?",
+                  (_iso(last_seen + timedelta(seconds=900)), dim))
+        db.commit()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    assert _device_state(rid) == "offline_pending"
+    al.evaluate_rules()
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing", row
+    assert not (row["escalated_at"] or "").strip()
+
+    last_seen2 = now - timedelta(seconds=87360)
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE runtime_credentials SET last_seen_at=? WHERE id=?",
+                  (_iso(last_seen2), rid))
+        c.execute("UPDATE obs_alert_events SET first_fired_at=? WHERE dim_key=?",
+                  (_iso(last_seen2 + timedelta(seconds=900)), dim))
+        db.commit()
+    r3 = al.evaluate_rules()
+    esc = [e for e in r3["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc and esc[0]["severity"] == "critical", r3["new_events"]
+    row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
+
+    al.evaluate_rules()
+    row3 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row3["status"] == "resolved", row3

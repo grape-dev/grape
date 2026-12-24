@@ -8,11 +8,11 @@
 ## 改动点
 
 1. runtime 域
-   - `src/domains/runtime/migrations/runtime_credentials_device_state.py`：注册式迁移 `202612240007`，`ADD COLUMN device_state VARCHAR(24) DEFAULT 'active'`、`device_state_at VARCHAR(64) DEFAULT ''`，`_ensure_column(strict=True, raise_on_guard=True)` + post_check。
+   - `src/domains/runtime/migrations/runtime_credentials_device_state.py`：注册式迁移 `202612240010`，`ADD COLUMN device_state VARCHAR(24) DEFAULT 'active'`、`device_state_at VARCHAR(64) DEFAULT ''`，`_ensure_column(strict=True, raise_on_guard=True)` + post_check。
    - `schema_ddl.py`：新装库 `runtime_credentials` 建表带两列。
    - `public/__init__.py`：gap 探测行与静默名单行带出 `device_state`；新增 `mark_silent_devices(offline_pending_sec=86400, retired_sec=7d)` 幂等迁移（仅非 revoked 且 `last_seen_at` 非空）；心跳写路径（`touch_device_credential_any` / `touch_credential_metrics` / `heartbeat_consolidated` / 注册与心跳路由）恢复 `active`。
 2. insight 域
-   - `gap.py`：`probe_all()` 增加返回 `events`；`_probe_runtimes` 解包 `device_state`，`offline_pending`/`retired` 直接 resolve 不重开；新建事件回填 open 缓存。
+   - `gap.py`：`probe_all()` 增加返回 `events`；`_probe_runtimes` 解包 `device_state`，`offline_pending`/`retired` 在升级链未完成升级前保持开放事件、升级后 resolve 不重开；新建事件回填 open 缓存。
    - `alerts.py`：`SEED_RULES.runtime_silent` 补通知与升级默认值；`seed_rules()` 插入带策略字段并对存量空配置按 `seed_source` 幂等回填；`evaluate_rules()` 合并 gap 事件进 `new_events`，并对 gap 开放事件执行升级/复推策略扫描。
    - `main.py`：30s 循环低频（每 10 tick / 5 分钟）调用 `mark_silent_devices`，失败仅 `loops.fail("obs_alert", e)` 不阻塞求值。
 

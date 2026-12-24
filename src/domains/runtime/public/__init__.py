@@ -34,6 +34,28 @@ from src.kernel.task_states import TERMINAL_TASK_STATUSES
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
 # runtime 域公共层——routes 与 im 两侧同源引用，消除「IM handler 反向依赖路由模块」。
 # 页名对齐导航实际标签（O1：现词表为「Workers 设备」，「Agent Runtimes」已不在导航）。
+_RESTORE_DEVICE_STATE_BY_ID_SQL = (
+    "UPDATE runtime_credentials SET device_state='active', device_state_at={p}"
+    " WHERE id={p} AND device_state!='active'")
+_RESTORE_DEVICE_STATE_BY_DEVICE_SQL = (
+    "UPDATE runtime_credentials SET device_state='active', device_state_at={p}"
+    " WHERE device_name={p} AND scope='global' AND device_state!='active'")
+
+
+def restore_device_state_by_id_cursor(c, credential_id: int, now: str,
+                                     placeholder: str = "?") -> int:
+    c.execute(_RESTORE_DEVICE_STATE_BY_ID_SQL.format(p=placeholder),
+              (now, int(credential_id)))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
+def restore_device_state_by_device_cursor(c, hostname: str, now: str,
+                                          placeholder: str = "?") -> int:
+    c.execute(_RESTORE_DEVICE_STATE_BY_DEVICE_SQL.format(p=placeholder),
+              (now, hostname))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
 CHAT_ENGINE_UNAVAILABLE_REPLY = (
     "⚠️ 引擎查询失败或无可用引擎，请重试，或在「Workers 设备」页检查引擎接入"
 )
@@ -2035,9 +2057,7 @@ def touch_credential_metrics(hostname: str, last_seen_at: str, last_ip: str = ""
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
                    bandwidth_percent, bandwidth_mbps, load_avg, hostname))
         n = int(c.rowcount or 0)
-        c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at=%s "
-                  "WHERE device_name=%s AND scope='global' AND device_state!='active'",
-                  (last_seen_at, hostname))
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at, "%s")
         return n
 
 
@@ -2103,8 +2123,7 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent,
                    tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, hostname))
         n = int(getattr(c, "rowcount", 0) or 0)
-        c.execute(_any_sql("runtime_credential_restore_device_state_by_device"),
-                  (last_seen_at, hostname))
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at)
         return n
 
 
@@ -3069,7 +3088,8 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
            "a2a_storm_event_times", "a2a_storm_skip_rows",
            "runtime_credentials_gap_rows_any", "runtime_credentials_silent_rows_any",
-           "mark_silent_devices", "restore_device_state_any",
+           "mark_silent_devices", "restore_device_state_by_id_cursor",
+           "restore_device_state_by_device_cursor",
            "agent_task_activity_rows_any", "runtime_credentials_gap_rows",
            "runtime_credentials_silent_rows", "agent_task_activity_rows",
            # 免鉴权健康端点就绪快照（insight/routes/health.py；任意拓扑）
@@ -4043,18 +4063,12 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, "
         "memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, "
         "bandwidth_mbps=?, load_avg=? WHERE device_name=? AND scope='global'"),
-    "runtime_credential_restore_device_state_by_device": (
-        "UPDATE runtime_credentials SET device_state='active', device_state_at=?"
-        " WHERE device_name=? AND scope='global' AND device_state!='active'"),
-    "runtime_credential_restore_device_state_by_id": (
-        "UPDATE runtime_credentials SET device_state='active', device_state_at=?"
-        " WHERE id=? AND device_state!='active'"),
     "runtime_credential_lifecycle_rows": (
         "SELECT id, last_seen_at, device_state FROM runtime_credentials"
         " WHERE status != 'revoked' AND last_seen_at IS NOT NULL AND last_seen_at != ''"),
     "runtime_credential_set_device_state": (
         "UPDATE runtime_credentials SET device_state=?, device_state_at=?"
-        " WHERE id=? AND COALESCE(device_state, 'active')=?"),
+        " WHERE id=? AND COALESCE(device_state, 'active')=? AND last_seen_at=?"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
     # [架构守护 3.0 · #4348 A11] mgmt 审计旧值取数收敛为 runtime 具名查询，
@@ -5066,17 +5080,10 @@ def mark_silent_devices(offline_pending_sec: float = 24 * 3600,
             if not target:
                 continue
             c.execute(_any_sql("runtime_credential_set_device_state"),
-                      (target, now_iso, rid, cur))
+                      (target, now_iso, rid, cur, last_seen))
             if int(getattr(c, "rowcount", 0) or 0):
                 out[target] += 1
     return out
-
-
-def restore_device_state_any(runtime_id: int, now: str = "") -> int:
-    from datetime import datetime, timezone
-
-    ts = now or datetime.now(timezone.utc).isoformat()
-    return exec_any("runtime_credential_restore_device_state_by_id", (ts, int(runtime_id)))
 
 
 def agent_task_activity_rows_any() -> list[tuple]:
