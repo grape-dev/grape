@@ -88,6 +88,9 @@ from src.domains.mgmt.scene_market_detail_schema import (
     _SCENE_WISH_DDL,
     _SCENE_COMMENT_DDL,
 )
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
@@ -15839,6 +15842,7 @@ register_migration(
     post_check=_post_pr_note_dispatch_dedupe,
 )
 
+
 from src.domains.runtime.migrations.comment_dispatch_ledger import (  # noqa: E402
     ensure_comment_dispatch_ledger_table as _fn_comment_dispatch_ledger,
     verify_comment_dispatch_ledger_table as _post_comment_dispatch_ledger,
@@ -16155,3 +16159,9 @@ register_migration(
     fn=_fn_pr_read_ledger,
     post_check=_post_pr_read_ledger,
 )
+
+# ===== Issue #7196：distributed_locks 注册式补建（202612170004）=====
+# 老轨 _NEW_TABLES 只在新装库首跑，存量库/worker 进程不建这张表 → 守卫抢锁
+# no such table: distributed_locks。迁移只补共享库；worker 本地库由启动自检兜底。
+register_migration(**_M_DISTRIBUTED_LOCKS)
+
