@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '452',
+        'all-views.css': '453',
         'api.js': '46',
         'app.css': '18',
         'app.js': '389',
