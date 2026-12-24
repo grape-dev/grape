@@ -13023,6 +13023,11 @@ def heartbeat_consolidated(credential_id: int, runtime_ids: list[int], client_ip
             "UPDATE runtime_credentials SET last_seen_at=?, last_ip=? WHERE id=? AND status='active'",
             (now, client_ip, credential_id)
         )
+        c.execute(
+            "UPDATE runtime_credentials SET device_state='active', device_state_at=?"
+            " WHERE id=? AND device_state!='active'",
+            (now, credential_id)
+        )
         if runtime_ids:
             ph = ",".join("?" for _ in runtime_ids)
             c.execute(

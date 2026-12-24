@@ -285,6 +285,8 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "runtime_silent", "kind": "gap", "level": "user", "metric": "gap_runtime",
         "comparator": "gt", "threshold": 900, "window_sec": 0, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
+        "notify_channels": "feishu",
+        "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
         "description": "引擎/设备超过 15 分钟没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
@@ -624,6 +626,21 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
+        try:
+            c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
+                      " WHERE seed_source='GrapeGapRuntimeSilent'")
+            for _rid, _chans, _esc in c.fetchall():
+                _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
+                _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
+                _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
+                if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
+                    c.execute("UPDATE obs_alert_rules SET notify_channels=?, escalate_json=?"
+                              " WHERE id=?", (_new_chans, _new_esc, _rid))
+                    if c.rowcount:
+                        log.warning("obs alert rule runtime_silent notify/escalation backfilled")
+                        n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule runtime_silent backfill failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
@@ -632,10 +649,13 @@ def seed_rules() -> int:
                 c.execute(
                     "INSERT INTO obs_alert_rules (name, kind, level, metric, comparator, threshold,"
                     " window_sec, for_sec, severity, dim_filter, enabled, notify_channels,"
-                    " description, seed_source) VALUES (?,?,?,?,?,?,?,?,?,'',?,'',?,?)",
+                    " description, seed_source, escalate_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)",
                     (r["name"], r.get("kind") or "metric", r["level"], r["metric"],
                      r["comparator"], r["threshold"], r["window_sec"], r["for_sec"],
-                     r["severity"], int(r.get("enabled", 1)), r["description"], r["seed_source"]))
+                     r["severity"], int(r.get("enabled", 1)),
+                     r.get("notify_channels") or "", r["description"], r["seed_source"],
+                     r.get("escalate_json") or ""))
                 n += 1
             except Exception as e:
                 log.warning(f"obs seed rule {r['name']} failed: {e}")
@@ -1998,12 +2018,62 @@ def evaluate_rules() -> Dict[str, Any]:
         log.info(f"obs alerts: evaluated={evaluated} fired={fired} resolved={resolved}")
 
     # 数据缺失探测（P1-3）：独立于指标阈值，走 gap.py（'该报数却没报'）
-    gap_stats = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
+    gap_stats = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0, "events": []}
     try:
         from src.domains.insight.observability import gap as _gap
         gap_stats = _gap.probe_all(_open_cache)
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
+    _gap_events = gap_stats.get("events") or []
+    for _ge in _gap_events:
+        if int(_ge.get("id") or 0):
+            _seen_ids.add(int(_ge["id"]))
+    new_events.extend(_gap_events)
+    _open_by_rule = {}
+    for (_rid, _dim), _ev in _open_cache.items():
+        _open_by_rule.setdefault(_rid, {})[_dim] = _ev
+    try:
+        with db_lock:
+            c = db.cursor()
+            for r in rules:
+                if (r.get("kind") or "metric") != "gap":
+                    continue
+                rule_id = int(r["id"])
+                name = r["name"]
+                metric = r["metric"]
+                thr = float(r["threshold"])
+                for _cached in list(_open_by_rule.get(rule_id, {}).values()):
+                    open_ev = dict(_cached)
+                    open_ev.update({"rule_name": name, "level": r.get("level") or "user",
+                                    "metric": metric, "threshold": thr,
+                                    "severity": r.get("severity") or "warning"})
+                    if int(open_ev["id"]) in _seen_ids:
+                        continue
+                    esc = _policy.escalation_due(r, open_ev, now)
+                    if esc:
+                        c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
+                                  " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
+                        open_ev["escalated"] = True
+                        open_ev["severity"] = esc["severity"]
+                        open_ev["_escalate_channels"] = esc.get("channels") or ""
+                        _seen_ids.add(int(open_ev["id"]))
+                        new_events.append(open_ev)
+                        log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
+                                 f"after={esc['after_sec']}s → {esc['severity']}")
+                        continue
+                    renominate = False
+                    if int(open_ev.get("notify_deferred") or 0) == 1:
+                        renominate = (not open_ev.get("last_notified_at")) and \
+                            _policy.in_notify_window(
+                                _policy.parse_notify_window(r.get("notify_window_json")), now)
+                    elif _policy.repeat_due(r, open_ev, now):
+                        renominate = True
+                    if renominate:
+                        _seen_ids.add(int(open_ev["id"]))
+                        new_events.append(open_ev)
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs alert policy scan failed (gap): {e}")
 
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}

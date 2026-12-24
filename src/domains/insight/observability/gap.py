@@ -59,9 +59,8 @@ def _gap_rules() -> List[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- 探测
 
-def probe_all(open_cache=None) -> Dict[str, int]:
-    """跑一轮数据缺失探测（由 30s 告警循环调用）。返回 {gap_fired, gap_resolved, gap_evaluated}。"""
-    out = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
+def probe_all(open_cache=None) -> Dict[str, Any]:
+    out = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0, "events": []}
     try:
         rules = _gap_rules()
     except Exception as e:
@@ -73,23 +72,41 @@ def probe_all(open_cache=None) -> Dict[str, int]:
         target = str(r.get("metric") or "")
         try:
             if target == "gap_runtime":
-                f, v, ev = _probe_runtimes(r, open_cache)
+                f, v, ev, events = _probe_runtimes(r, open_cache)
             elif target == "gap_repo":
-                f, v, ev = _probe_repos(r, open_cache)
+                f, v, ev, events = _probe_repos(r, open_cache)
             else:
                 continue
             out["gap_fired"] += f
             out["gap_resolved"] += v
             out["gap_evaluated"] += ev
+            out["events"].extend(events)
         except Exception as e:
             log.warning(f"obs gap probe {target} failed: {e}")
     if out["gap_fired"] or out["gap_resolved"]:
-        log.info(f"obs gap: {out}")
+        log.info(f"obs gap: { {k: v for k, v in out.items() if k != 'events'} }")
     return out
 
 
+def _new_gap_event(rule: Dict[str, Any], metric: str, dim: str, repo_key: str,
+                   value: float, thr: float, first_fired_at: str, now_iso: str,
+                   ev_id: int, open_cache=None) -> Dict[str, Any]:
+    ev = {"id": ev_id, "rule_name": rule.get("name") or "", "level": rule.get("level") or "user",
+          "severity": rule.get("severity") or "warning", "metric": metric,
+          "value": float(value), "threshold": float(thr), "dim_key": dim,
+          "repo_key": repo_key or "", "metric_name": metric, "detail": "",
+          "first_fired_at": first_fired_at, "silenced_until": ""}
+    if open_cache is not None and ev_id:
+        open_cache[(int(rule["id"]), dim)] = {
+            "id": ev_id, "dim_key": dim, "repo_key": repo_key or "",
+            "first_fired_at": first_fired_at, "last_seen_at": now_iso,
+            "value": float(value), "silenced_until": "", "last_notified_at": "",
+            "escalated_at": "", "notify_deferred": 0, "notify_count": 0,
+        }
+    return ev
+
+
 def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
-    """设备/引擎静默：last_seen_at 落后超过 threshold 秒。"""
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
     from src.kernel.owner_db import db_pair
@@ -97,26 +114,28 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     thr = float(rule.get("threshold") or 900)
     now = _now()
     fired = resolved = evaluated = 0
+    events: List[Dict[str, Any]] = []
     rows: List[tuple] = []
     try:
-        # 基集归 runtime 域：任意拓扑原语（自有 DSN → runtime 库；单库 → 进程库）。
-        # 原实现在 insight 进程库直查 runtime_credentials，三库拓扑下必 1146。
         rows = rt_public.runtime_credentials_gap_rows_any()
     except Exception as e:
         log.warning(f"obs gap runtime list failed: {e}")
-        return 0, 0, 0
+        return 0, 0, 0, events
 
     seen: List[str] = []
     with db_lock:
         c = db.cursor()
-        for rid, device, name, last_seen, repo_key, _org_id, _scope in rows:
+        for rid, device, name, last_seen, repo_key, _org_id, _scope, device_state in rows:
             evaluated += 1
             dim = f"runtime:{int(rid)}"
             seen.append(dim)
+            if str(device_state or "active") in ("offline_pending", "retired"):
+                if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+                    resolved += 1
+                continue
             ls = _dt(last_seen)
             open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if ls is None:
-                # 从未上报过（没装成/没用过）→ 不算缺失
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1
                 continue
@@ -133,6 +152,12 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
                          round(silent_sec, 1), thr, dim, repo_key or "",
                          _iso(silent_since), _iso(now)))
                     fired += 1
+                    ev_id = int(getattr(c, "lastrowid", 0) or 0)
+                    ev = _new_gap_event(rule, "gap_runtime", dim, repo_key or "",
+                                        round(silent_sec, 1), thr, _iso(silent_since),
+                                        _iso(now), ev_id, open_cache)
+                    if ev_id:
+                        events.append(ev)
                     log.info(f"obs gap: 设备静默 {device or name or rid} "
                              f"最后上报 {last_seen}（已 {silent_sec / 60:.0f} 分钟）")
                 else:
@@ -146,13 +171,12 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
                   (int(rule["id"]),))
         for (dim_key,) in c.fetchall():
             if dim_key not in seen and al._resolve_open(c, int(rule["id"]), dim_key, now, open_cache):
-                resolved += 1        # 设备被删除/退役 → 相关事件收口
+                resolved += 1
         db.commit()
-    return fired, resolved, evaluated
+    return fired, resolved, evaluated, events
 
 
 def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
-    """仓库静默（默认关闭）：近 window_sec 有活动，最近 threshold 秒完全没有任务活动。"""
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
     from src.kernel.owner_db import db_pair
@@ -160,13 +184,13 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
     thr = float(rule.get("threshold") or 3600)
     active_window = float(rule.get("window_sec") or 21600)
     now = _now()
+    events: List[Dict[str, Any]] = []
     rows: List[tuple] = []
     try:
-        # 任务活动行归 runtime 域（同 _probe_runtimes 的口径）。
         rows = rt_public.agent_task_activity_rows_any()
     except Exception as e:
         log.warning(f"obs gap repo list failed: {e}")
-        return 0, 0, 0
+        return 0, 0, 0, events
 
     last_act: Dict[str, datetime] = {}
     for repo_key, created_at, started_at, completed_at in rows:
@@ -197,11 +221,18 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
                          rule.get("severity") or "warning", "gap_repo", round(idle, 1), thr, dim,
                          repo_key, _iso(dt + timedelta(seconds=thr)), _iso(now)))
                     fired += 1
+                    ev_id = int(getattr(c, "lastrowid", 0) or 0)
+                    ev = _new_gap_event(rule, "gap_repo", dim, repo_key,
+                                        round(idle, 1), thr, _iso(dt + timedelta(seconds=thr)),
+                                        _iso(now), ev_id, open_cache)
+                    if ev_id:
+                        events.append(ev)
                     log.info(f"obs gap: 仓库静默 {repo_key} 最后活动 {_iso(dt)}"
                              f"（已 {idle / 60:.0f} 分钟无任务活动）")
                 else:
                     c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
-                              " WHERE id=?", (round(idle, 1), _iso(now), _iso(now), open_ev["id"]))
+                              " WHERE id=?",
+                              (round(idle, 1), _iso(now), _iso(now), open_ev["id"]))
             else:
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1
@@ -211,7 +242,7 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
             if dim_key not in seen and al._resolve_open(c, int(rule["id"]), dim_key, now, open_cache):
                 resolved += 1
         db.commit()
-    return fired, resolved, evaluated
+    return fired, resolved, evaluated, events
 
 
 # ---------------------------------------------------------------- L2 静默名单
@@ -231,14 +262,15 @@ def silent_targets(include_retired: bool = True) -> Dict[str, Any]:
         # 基集归 runtime 域（与探测同一口径）：原实现在 insight 进程库直查
         # runtime_credentials，三库拓扑下 1146 → L2 静默名单恒为空。
         for (rid, name, device, scope, owner, org_id, last_seen, status,
-             repo_key) in rt_public.runtime_credentials_silent_rows_any():
+             repo_key, device_state) in rt_public.runtime_credentials_silent_rows_any():
             ls = _dt(last_seen)
             if ls is None:
                 runtimes.append({"id": int(rid), "name": name or "", "device_name": device or "",
                                  "scope": scope or "", "owner_name": owner or "",
                                  "org_id": str(org_id or ""), "last_seen_at": "",
                                  "silent_sec": None, "never_reported": True,
-                                 "beyond_retire_window": False, "repo_key": repo_key or ""})
+                                 "beyond_retire_window": False, "repo_key": repo_key or "",
+                                 "status": status or "", "device_state": device_state or "active"})
                 continue
             silent = (now - ls).total_seconds()
             runtimes.append({"id": int(rid), "name": name or "", "device_name": device or "",
@@ -246,7 +278,8 @@ def silent_targets(include_retired: bool = True) -> Dict[str, Any]:
                              "org_id": str(org_id or ""), "last_seen_at": _iso(ls),
                              "silent_sec": round(silent, 1), "never_reported": False,
                              "beyond_retire_window": silent > GAP_MAX_STALE_SEC,
-                             "repo_key": repo_key or "", "status": status or ""})
+                             "repo_key": repo_key or "", "status": status or "",
+                             "device_state": device_state or "active"})
     except Exception as e:
         log.warning(f"obs gap silent_targets runtime failed: {e}")
 
