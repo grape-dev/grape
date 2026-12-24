@@ -108,7 +108,9 @@ def scan_diff(base: str) -> tuple:
     """只扫描 git diff base..HEAD 的新增行（PR 门禁口径：只审本次引入内容）。
 
     返回 (hits, stats)；stats = {"files": 变更文件数, "added": 新增行数}，供门禁回显
-    扫描范围——「扫了 0 个文件」与「扫了 N 个文件无命中」在结论行上必须可区分。
+    变更文件数取 diff --name-only，涵盖删除、二进制与纯重命名；新增行数只从
+    -U0 的新增行累计。扫描范围固定为 base..HEAD，与回显口径一致，不受工作区
+    未提交改动影响。
 
     全文件扫描会把文件里的存量行也算违规（历史代码本来就是内部仓库口径），
     反而让门禁无法接入 CI。这里用 `git diff -U0` 取新增行做精确判定。
@@ -117,7 +119,11 @@ def scan_diff(base: str) -> tuple:
 
     try:
         out = subprocess.run(
-            ["git", "diff", "-U0", base, "--", "."],
+            ["git", "diff", "-U0", base, "HEAD", "--", "."],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        changed = subprocess.run(
+            ["git", "diff", "--name-only", base, "HEAD", "--", "."],
             capture_output=True, text=True, check=True,
         ).stdout
     except Exception as e:  # pragma: no cover
@@ -127,12 +133,10 @@ def scan_diff(base: str) -> tuple:
     hits = []
     cur_file = ""
     new_ln = 0
-    files = set()
     added = 0
     for line in out.splitlines():
         if line.startswith("+++ b/"):
             cur_file = line[6:]
-            files.add(cur_file)
             continue
         if line.startswith("@@"):
             # @@ -a,b +c,d @@
@@ -156,14 +160,11 @@ def scan_diff(base: str) -> tuple:
             continue
         else:
             new_ln += 1
-    return hits, {"files": len(files), "added": added}
+    return hits, {"files": len([p for p in changed.splitlines() if p.strip()]), "added": added}
 
 
 def main() -> int:
     args = sys.argv[1:]
-    # PR 门禁用法（推荐）：check-doc-redaction.py --diff <base-sha>  只扫新增行。
-    # base 是调用方声明的基线，不能代猜：回落值（如 HEAD~1）在多提交 PR 上漏扫前序提交，
-    # 而漏扫与无命中在输出上不可区分，门禁会空转变绿。缺参/空白参数一律失败退出。
     if args and args[0] == "--diff":
         if len(args) < 2 or not args[1].strip():
             print(
