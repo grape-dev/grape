@@ -693,9 +693,10 @@ jobs:
           python -m pytest -q tests/runtime/test_transient_retry.py \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
-      - name: "Issue #7181 file service byte semantics / fs capability regression"
+      - name: "Issue #7181/#7642 file service byte semantics / fs capability regression"
         run: |
           python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_issue_7642_file_bytes_readonly_atomic.py \
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
       - name: "Skill package materialize / dispatch robustness regression (issue #7052)"
