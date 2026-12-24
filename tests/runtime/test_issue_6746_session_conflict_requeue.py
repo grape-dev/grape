@@ -122,6 +122,23 @@ def test_conflict_requeue_counts_and_excludes_engine(conflict_db):
     assert "SESSION_SLOT_CONFLICT" in errs and f'"engine_id": {RID}' in errs
 
 
+def test_conflict_requeue_keeps_targeted_task_runtime(conflict_db):
+    from src.domains.runtime.engine import service as svc
+    _seed_running(conflict_db)
+    conflict_db.execute(
+        "UPDATE agent_tasks SET pool_agent_type='', runtime_id=? WHERE id=?",
+        (RID, TID))
+    conflict_db.commit()
+
+    assert svc.requeue_task(TID, session_conflict=True) is True
+    row = conflict_db.execute(
+        "SELECT status, runtime_id, pool_engine_ids FROM agent_tasks WHERE id=?",
+        (TID,)).fetchone()
+    assert row[0] == "queued"
+    assert row[1] == RID, "定向任务冲突回炉不得改写 runtime_id"
+    assert row[2] == "", "定向任务不得被改写为候选池"
+
+
 def test_conflict_requeue_exhausts_to_failed(conflict_db):
     from src.domains.runtime.engine import service as svc
     _seed_running(conflict_db)

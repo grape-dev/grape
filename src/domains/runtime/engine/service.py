@@ -7569,7 +7569,7 @@ def _requeue_session_conflict(task_id, row, expect_started_at):
         _pool_ids_raw = (_par[2] if _par else "") or ""
         _pool_uids_raw = (_par[3] if _par else "") or ""
         _agent_type = (_par[4] if _par else "") or ""
-        if (_pool_agent_type or _pool_tag) and ((not cols) or ("pool_engine_ids" in cols)):
+        if _pool_agent_type and ((not cols) or ("pool_engine_ids" in cols)):
             _candidates = _conflict_engine_candidates(
                 c, _rejecting_rid, _pool_ids_raw, _pool_uids_raw,
                 (_pool_tag, _pool_agent_type, _agent_type, "all"))
