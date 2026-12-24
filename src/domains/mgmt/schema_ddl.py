@@ -753,6 +753,23 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_inbound_message (
 )
 """
 
+_NOTIFY_PREF_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_notify_pref (
+    user_id              VARCHAR(64) NOT NULL,
+    repo_key             VARCHAR(191) NOT NULL DEFAULT '',
+    master               INTEGER DEFAULT NULL,
+    kind_task            INTEGER DEFAULT NULL,
+    kind_awaiting        INTEGER DEFAULT NULL,
+    kind_pending_review  INTEGER DEFAULT NULL,
+    kind_done            INTEGER DEFAULT NULL,
+    kind_error           INTEGER DEFAULT NULL,
+    kind_handoff_alert   INTEGER DEFAULT NULL,
+    kind_pipeline_failed INTEGER DEFAULT NULL,
+    updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, repo_key)
+)
+"""
+
 # 顺序即建表顺序（inbound_message 依赖 installation/dedup 的语义，仅逻辑上相关，无外键）
 CHANNEL_TABLE_DDL = (
     ("grape_t_channel_installation", _CHANNEL_INSTALLATION_DDL),

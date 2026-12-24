@@ -2784,6 +2784,26 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, channel_type, config FROM grape_t_channel_installation "
         "WHERE scope='user' AND owner_user_id=? AND status='active' "
         "ORDER BY updated_at DESC"),
+    # ── IM 通知用户级偏好（grape_t_notify_pref 归 mgmt；runtime/im/notify_pref 读写原语）──
+    # 全部开关列可空三态（NULL=未指定）：调用方按字段级合并，SQL 只做原样存取。
+    "notify_pref_rows_both": (
+        "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
+        "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
+        "kind_pipeline_failed FROM grape_t_notify_pref "
+        "WHERE user_id=? AND repo_key IN ('', ?)"),
+    "notify_pref_list_by_user": (
+        "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
+        "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
+        "kind_pipeline_failed FROM grape_t_notify_pref "
+        "WHERE user_id=? ORDER BY repo_key"),
+    "notify_pref_row_one": (
+        "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
+        "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
+        "kind_pipeline_failed FROM grape_t_notify_pref "
+        "WHERE user_id=? AND repo_key=?"),
+    "notify_pref_delete_repo": (
+        "DELETE FROM grape_t_notify_pref "
+        "WHERE user_id=? AND repo_key=? AND repo_key<>''"),
     # 扫码换新机器人后退役旧安装用：按 app 定位刚 upsert 出来的那条，以及迁身份时列旧行
     "installation_user_id_by_app": (
         "SELECT id FROM grape_t_channel_installation "
@@ -7564,6 +7584,69 @@ def installation_user_active_rows_any(owner_user_id: Any, cursor: Any = None) ->
     with _owner_cursor(cursor) as c:
         c.execute(_any_sql("installation_user_active_rows"), (str(owner_user_id),))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+_NOTIFY_PREF_FIELDS = (
+    "master", "kind_task", "kind_awaiting", "kind_pending_review",
+    "kind_done", "kind_error", "kind_handoff_alert", "kind_pipeline_failed",
+)
+
+
+def _notify_pref_dicts(rows) -> list[dict]:
+    keys = ("user_id", "repo_key") + _NOTIFY_PREF_FIELDS
+    return [dict(zip(keys, tuple(r))) for r in (rows or [])]
+
+
+def notify_pref_rows_any(user_id: Any, repo_key: str = "", cursor: Any = None) -> list[dict]:
+    """取某用户的全局行与指定仓库覆盖行（一次查询，≤1 次 DB 往返）。"""
+    with _owner_cursor(cursor) as c:
+        c.execute(_any_sql("notify_pref_rows_both"), (str(user_id), str(repo_key or "")))
+        return _notify_pref_dicts(c.fetchall() or [])
+
+
+def notify_pref_list_by_user_any(user_id: Any) -> list[dict]:
+    """列出某用户的全部偏好行（含 `repo_key=''` 全局行）。"""
+    return _notify_pref_dicts(read_all_any("notify_pref_list_by_user", (str(user_id),)))
+
+
+def _notify_pref_bool(value: Any):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1 if value else 0
+    return 1 if bool(value) else 0
+
+
+def notify_pref_save_any(user_id: Any, repo_key: str, fields: dict) -> None:
+    """写入显式指定字段；未传字段保持原值/NULL（供三态未指定语义）。"""
+    updates = {k: _notify_pref_bool(v) for k, v in (fields or {}).items()
+               if k in _NOTIFY_PREF_FIELDS}
+    if not updates:
+        return
+    uid = str(user_id)
+    rk = str(repo_key or "")
+    with _any_cursor(write=True) as c:
+        row = c.execute(_any_sql("notify_pref_row_one"), (uid, rk)).fetchone()
+        if row:
+            set_sql = ", ".join(f"{col}=?" for col in updates)
+            c.execute(
+                f"UPDATE grape_t_notify_pref SET {set_sql}, updated_at=datetime('now') "
+                "WHERE user_id=? AND repo_key=?",
+                tuple(updates.values()) + (uid, rk))
+        else:
+            cols = ["user_id", "repo_key"] + list(updates)
+            marks = ", ".join("?" for _ in cols)
+            c.execute(
+                "INSERT INTO grape_t_notify_pref (" + ", ".join(cols) + ", updated_at) "
+                "VALUES (" + marks + ", datetime('now'))",
+                (uid, rk) + tuple(updates.values()))
+
+
+def notify_pref_delete_repo_any(user_id: Any, repo_key: str) -> int:
+    """删除仓库覆盖行（不动全局行 `repo_key=''`）。"""
+    if not str(repo_key or ""):
+        return 0
+    return int(exec_any("notify_pref_delete_repo", (str(user_id), str(repo_key))) or 0)
 
 
 def installation_id_by_user_app_any(app_id: str, owner_user_id: str) -> str:

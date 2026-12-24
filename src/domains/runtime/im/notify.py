@@ -35,6 +35,7 @@ _STATS: dict[str, int] = {
     "sent_failed": 0,
     "skipped_offline": 0,
     "skipped_no_binding": 0,
+    "skipped_pref_off": 0,
     "degraded_text": 0,
     "deduped": 0,
     "queued": 0,
@@ -54,6 +55,18 @@ def _reset_for_tests() -> None:
     _DEDUPE.clear()
     for k in _STATS:
         _STATS[k] = 0
+
+
+def pref_denied(user_id: int | str, repo_key: str, kind: str) -> bool:
+    from src.domains.runtime.im import notify_pref
+
+    allowed, layer = notify_pref.allow(user_id, repo_key, kind)
+    if allowed:
+        return False
+    _bump("skipped_pref_off")
+    log.info("[im-notify] skipped_pref_off uid=%s repo_key=%s kind=%s layer=%s",
+             user_id, repo_key, kind, layer)
+    return True
 
 
 
@@ -819,6 +832,8 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     uid = norm_uid(user_id or 0)
     if not uid:
         return {"skipped": "no_user", "sent": [], "failed": []}
+    if pref_denied(uid, repo_key, kind):
+        return {"skipped": "pref_off", "sent": [], "failed": []}
     key = f"{uid}:{kind}:{repo_key}:{issue_number}:{event_key}"
     if dedupe:
         now = time.time()
@@ -947,6 +962,8 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
 
     uid = norm_uid(user_id or 0)
     if not uid:
+        return False
+    if pref_denied(uid, repo_key, kind):
         return False
     try:
         targets = active_targets(uid)
@@ -1241,4 +1258,4 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
 __all__ = ["notify_user", "notify_issue_event", "notify_issue_event_async",
            "notify_repo_group", "schedule_notify",
            "build_card", "build_cards_from_payload", "active_targets", "p2p_chat_id",
-           "stats", "issue_url", "resolve_engine", "set_running_app"]
+           "stats", "issue_url", "resolve_engine", "set_running_app", "pref_denied"]

@@ -70,6 +70,7 @@ from src.domains.mgmt.schema_ddl import (
     _COMMUNITY_COMMENTS_DDL,
     _COMMUNITY_LIKES_DDL,
     CHANNEL_TABLE_DDL,
+    _NOTIFY_PREF_DDL,
     _ORG_DISPATCH_DDL,
     _ORG_DISPATCH_TARGET_DDL,
     _ORG_DISPATCH_AGGREGATE_DDL,
@@ -658,6 +659,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
 # 只在 owner 进程建表（与 db_setup 里 ensure_channel_schema 的域闸门同源），
 # 避免三库模式下每个进程各建一份同名基表。
 _NEW_TABLES.extend(CHANNEL_TABLE_DDL)
+_NEW_TABLES.append(("grape_t_notify_pref", _NOTIFY_PREF_DDL))
 
 # ===== Organization（组织）特性 =====
 _NEW_TABLES.extend([
@@ -16206,3 +16208,9 @@ register_migration(
 # 每次缓存未命中整仓扫事件与 payload；写路径经 dirty 队列增量重建单 PR。
 from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY  # noqa: E402
 register_migration(**_M_PR_SUB_SUMMARY)
+# ===== IM 通知用户级偏好表（202612240004）=====
+# 偏好表归 mgmt，新装库由 _NEW_TABLES 建出；存量库靠本登记式迁移补建（幂等）。
+from src.domains.mgmt.migrations.notify_preferences_table import (  # noqa: E402
+    MIGRATION as _M_NOTIFY_PREFERENCES,
+)
+register_migration(**_M_NOTIFY_PREFERENCES)

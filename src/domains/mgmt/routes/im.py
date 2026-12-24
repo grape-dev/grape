@@ -484,6 +484,73 @@ def im_installation_recover(installation_id: str, body: RecoverBody,
             "health": health or res.get("health") or {}}
 
 
+class NotifyPrefBody(BaseModel):
+    master: bool | None = None
+    kind_task: bool | None = None
+    kind_awaiting: bool | None = None
+    kind_pending_review: bool | None = None
+    kind_done: bool | None = None
+    kind_error: bool | None = None
+    kind_handoff_alert: bool | None = None
+    kind_pipeline_failed: bool | None = None
+
+
+@router.get("/notify-prefs", operation_id="im_notify_prefs_get",
+            summary="Get user notification preferences")
+def im_notify_prefs_get(user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.public import notify_pref_get
+    return notify_pref_get(user.get("id"))
+
+
+@router.put("/notify-prefs", operation_id="im_notify_prefs_put",
+            summary="Update user notification preferences")
+@audited
+def im_notify_prefs_put(body: NotifyPrefBody, request: Request,
+                        user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.public import notify_pref_put
+    fields = body.model_dump(exclude_unset=True)
+    res = notify_pref_put(user.get("id"), fields)
+    _audit_im(user, request, "notify_pref_update",
+              extra={"fields": sorted(fields.keys())})
+    return res
+
+
+@router.get("/notify-prefs/repos/{repo_key:path}",
+            operation_id="im_notify_pref_repo_get",
+            summary="Get repository notification override")
+def im_notify_pref_repo_get(repo_key: str,
+                            user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.public import notify_pref_get_repo
+    return notify_pref_get_repo(user.get("id"), repo_key)
+
+
+@router.put("/notify-prefs/repos/{repo_key:path}",
+            operation_id="im_notify_pref_repo_put",
+            summary="Update repository notification override")
+@audited
+def im_notify_pref_repo_put(repo_key: str, body: NotifyPrefBody, request: Request,
+                            user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.public import notify_pref_put
+    fields = body.model_dump(exclude_unset=True)
+    res = notify_pref_put(user.get("id"), fields, repo_key)
+    _audit_im(user, request, "notify_pref_repo_update", scope="user",
+              extra={"repo_key": repo_key, "fields": sorted(fields.keys())})
+    return res
+
+
+@router.delete("/notify-prefs/repos/{repo_key:path}",
+               operation_id="im_notify_pref_repo_delete",
+               summary="Delete repository notification override")
+@audited
+def im_notify_pref_repo_delete(repo_key: str, request: Request,
+                               user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.public import notify_pref_delete_repo, notify_pref_get_repo
+    deleted = notify_pref_delete_repo(user.get("id"), repo_key)
+    _audit_im(user, request, "notify_pref_repo_delete", scope="user",
+              extra={"repo_key": repo_key, "deleted": bool(deleted)})
+    return {"deleted": bool(deleted), **notify_pref_get_repo(user.get("id"), repo_key)}
+
+
 class NotifyTestBody(BaseModel):
     kind: str = "task"
     text: str = "这是一条多渠道通知测试。"

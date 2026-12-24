@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+
+import pytest
+
+from tests.runtime.im.conftest import FakeChannel, FakeEngine
+
+
+def _user(uid=1):
+    return {"id": uid, "username": "tester", "auth_type": "jwt"}
+
+
+class _Req:
+    class client:
+        host = "127.0.0.1"
+
+
+@pytest.fixture()
+def pref_db(tmp_path, monkeypatch):
+    path = str(tmp_path / "pref.db")
+    monkeypatch.setenv("DEVOPS_DB_PATH", path)
+    from src.domains.runtime.im import engine_wiring
+    engine_wiring._reset_backend_cache()
+    engine_wiring.run_startup_migration(path)
+    import src.kernel.session_manager as sm
+    probe = sqlite3.connect(path, check_same_thread=False)
+    probe.execute("PRAGMA busy_timeout=5000")
+    monkeypatch.setattr(sm, "db", probe, raising=False)
+    yield path
+    probe.close()
+    engine_wiring._reset_backend_cache()
+
+
+@pytest.fixture()
+def clean_notify():
+    from src.domains.runtime.im import notify as N
+    N._reset_for_tests()
+    yield
+    N._reset_for_tests()
+
+
+def _run(coro):
+    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+
+
+def _put(uid, fields, repo_key=""):
+    from src.domains.runtime.public import notify_pref_put
+    return notify_pref_put(uid, fields, repo_key)
+
+
+def _allow(uid, repo_key, kind):
+    from src.domains.runtime.public import notify_pref_allow
+    return notify_pref_allow(uid, repo_key, kind)
+
+
+def test_pref_decision_matrix(pref_db):
+    assert _allow(101, "gitcode:o/r", "pending_review") == (True, "default")
+
+    _put(102, {"master": False})
+    assert _allow(102, "", "task") == (False, "global")
+    assert _allow(102, "gitcode:o/r", "stalled") == (False, "global")
+
+    _put(103, {"kind_pending_review": False})
+    assert _allow(103, "", "pending_review") == (False, "global")
+    assert _allow(103, "", "task") == (True, "default")
+
+    _put(104, {"master": False, "kind_task": False})
+    _put(104, {"master": True, "kind_task": True}, "gitcode:o/r")
+    assert _allow(104, "", "task")[0] is False
+    assert _allow(104, "gitcode:o/r", "task") == (True, "repo")
+    assert _allow(104, "gitcode:o/r", "stalled")[0] is True
+    assert _allow(104, "gitcode:o/r", "done")[0] is True
+
+    _put(105, {"master": True, "kind_task": False})
+    _put(105, {"kind_done": False}, "gitcode:o/r")
+    assert _allow(105, "gitcode:o/r", "task") == (False, "global")
+    assert _allow(105, "gitcode:o/r", "done") == (False, "repo")
+    assert _allow(105, "gitcode:o/r", "error")[0] is True
+    assert _allow(105, "gitcode:o/r", "runtime_blocked")[0] is True
+
+
+def test_notify_gates_and_stats(pref_db, clean_notify, monkeypatch, caplog):
+    from src.domains.runtime.im import notify as N
+    _put(201, {"master": False})
+    res = _run(N.notify_user(201, "task", "x", repo_key="gitcode:o/r",
+                             issue_number=1,
+                             targets=[{"installation_id": "i", "channel_type": "feishu", "chat_id": "c"}],
+                             engine=FakeEngine({})))
+    assert res["skipped"] == "pref_off"
+    assert res["sent"] == []
+    assert N.stats()["skipped_pref_off"] == 1
+    assert "layer=global" in caplog.text
+
+    monkeypatch.setattr(N, "active_targets", lambda uid: [
+        {"installation_id": "i", "channel_type": "feishu"}])
+    assert N.enqueue_user_notify(201, "awaiting", "y", repo_key="gitcode:o/r") is False
+    assert N.stats()["skipped_pref_off"] == 2
+    from src.domains.runtime.im import outbox as OB
+    assert OB.counts().get("pending", 0) == 0
+
+
+def test_no_preference_default_delivery_unchanged(pref_db, clean_notify):
+    from src.domains.runtime.im import notify as N
+    channel = FakeChannel()
+    engine = FakeEngine({"inst-1": channel})
+    res = _run(N.notify_user(202, "awaiting", "hello",
+                             repo_key="gitcode:o/r", issue_number=2,
+                             targets=[{"installation_id": "inst-1",
+                                       "channel_type": "feishu",
+                                       "chat_id": "oc_1"}],
+                             engine=engine, dedupe=False))
+    assert res["sent"] == ["feishu"]
+    assert len(channel.sent) == 1
+    assert N.stats()["skipped_pref_off"] == 0
+
+
+def test_outbox_relay_rechecks_pref_and_marks_terminal(pref_db, clean_notify):
+    from src.domains.runtime.im import notify as N, outbox as OB
+    conn = sqlite3.connect(pref_db)
+    conn.execute(
+        "INSERT OR REPLACE INTO grape_t_channel_lease "
+        "(lease_key, channel_type, installation_id, lease_owner, updated_at) "
+        "VALUES ('feishu:inst-1','feishu','inst-1','owner-A','2026-11-12 00:00:00')")
+    conn.commit()
+    conn.close()
+
+    _put(301, {"master": False})
+    tid = OB.out_track_id(301, "task", "gitcode:o/r", 3, "feishu", "inst-1")
+    OB.enqueue(out_track_id=tid, installation_id="inst-1", channel_type="feishu",
+               channel_chat_id="oc_1",
+               payload={"kind": "task", "text": "x", "repo_key": "gitcode:o/r",
+                        "user_id": 301},
+               expires_at=OB.new_expiry())
+    channel = FakeChannel()
+    engine = FakeEngine({"inst-1": channel}, instance_id="owner-A")
+    consumer = OB.OutboxConsumer(engine, instance_id="owner-A")
+    assert _run(consumer.run_once()) == 1
+    assert channel.calls == 0
+    row = OB.get_row(tid)
+    assert row["status"] == "failed"
+    assert row["last_error"] == "pref_off"
+    assert row["attempt_count"] == 0
+    assert N.stats()["skipped_pref_off"] == 1
+    assert _run(consumer.run_once()) == 0
+    assert channel.calls == 0
+
+
+def test_outbox_group_row_not_gated_by_user_pref(pref_db, clean_notify):
+    from src.domains.runtime.im import outbox as OB
+    conn = sqlite3.connect(os.environ["DEVOPS_DB_PATH"])
+    conn.execute(
+        "INSERT OR REPLACE INTO grape_t_channel_lease "
+        "(lease_key, channel_type, installation_id, lease_owner, updated_at) "
+        "VALUES ('feishu:inst-2','feishu','inst-2','owner-A','2026-11-12 00:00:00')")
+    conn.commit()
+    conn.close()
+    tid = OB.out_track_id(0, "pipeline_failed", "gitcode:o/r", 4, "feishu", "inst-2")
+    OB.enqueue(out_track_id=tid, installation_id="inst-2", channel_type="feishu",
+               channel_chat_id="oc_group", chat_type="group",
+               payload={"kind": "pipeline_failed", "text": "x",
+                        "repo_key": "gitcode:o/r", "user_id": 0},
+               expires_at=OB.new_expiry())
+    channel = FakeChannel()
+    consumer = OB.OutboxConsumer(FakeEngine({"inst-2": channel}, instance_id="owner-A"),
+                                 instance_id="owner-A")
+    assert _run(consumer.run_once()) == 1
+    assert channel.calls == 1
+    assert OB.get_row(tid)["status"] == "sent"
+
+
+def test_api_pref_roundtrip_and_unspecified_fields(pref_db):
+    from src.domains.mgmt.routes import im as IM
+    body = IM.NotifyPrefBody(kind_task=False)
+    view = IM.im_notify_prefs_put(body, _Req(), user=_user(401))
+    assert view["master"] is None
+    assert view["kind_task"] is False
+    assert view["kind_awaiting"] is None
+    assert view["effective"]["kind_task"] is False
+    assert view["effective"]["kind_awaiting"] is True
+
+    view2 = IM.im_notify_prefs_put(IM.NotifyPrefBody(master=True), _Req(), user=_user(401))
+    assert view2["master"] is True
+    assert view2["kind_task"] is False
+    assert view2["kind_awaiting"] is None
+
+    cleared = IM.im_notify_prefs_put(IM.NotifyPrefBody(kind_task=None), _Req(), user=_user(401))
+    assert cleared["kind_task"] is None
+
+    repo_view = IM.im_notify_pref_repo_put("gitcode:o/r", IM.NotifyPrefBody(master=False),
+                                           _Req(), user=_user(401))
+    assert repo_view["repo_key"] == "gitcode:o/r"
+    assert repo_view["master"] is False
+    assert repo_view["kind_task"] is None
+    assert repo_view["effective"]["master"] is False
+
+    global_view = IM.im_notify_prefs_get(user=_user(401))
+    assert global_view["repos"][0]["repo_key"] == "gitcode:o/r"
+
+    deleted = IM.im_notify_pref_repo_delete("gitcode:o/r", _Req(), user=_user(401))
+    assert deleted["deleted"] is True
+    assert deleted["effective"]["master"] is True
+
+
+def test_bot_notify_commands(pref_db, monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.domains.runtime.im import handler_async as H
+    monkeypatch.setattr(H, "get_user_id_by_app_id", lambda *a, **k: 501)
+    egress = AsyncMock()
+
+    async def _cmd(text):
+        await H.process_command_async(object(), egress, text, "oc_1", "sender",
+                                      H.db, account="app", msg_id="m1")
+        return egress.reply_card.call_args[0][2]
+
+    reply = _run(_cmd("/notify off task"))
+    assert "任务知会：静音" in reply
+    assert _allow(501, "", "task")[0] is False
+
+    reply = _run(_cmd("通知开启 task"))
+    assert "任务知会：接收" in reply
+    assert _allow(501, "", "task")[0] is True
+
+    reply = _run(_cmd("/notify repo gitcode:o/r off pending_review"))
+    assert "gitcode:o/r" in reply
+    assert "待审核：静音" in reply
+    assert _allow(501, "gitcode:o/r", "pending_review")[0] is False
+    assert _allow(501, "", "pending_review")[0] is True
+
+    reply = _run(_cmd("通知关全部"))
+    assert "总开关：静音" in reply
+    assert _allow(501, "", "done")[0] is False
+
+    assert "/notify" in H._HELP_CARD
+    from src.domains.runtime.im.engine import egress as EG
+    assert "/notify" in EG._QUICK_CMD_HELP
+
+
+def test_migration_013_idempotent_and_dual_dialect():
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[3]
+    path = root / "scripts" / "migrations" / "013_notify_preferences.py"
+    spec = importlib.util.spec_from_file_location("migrations_013_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    conn = sqlite3.connect(":memory:")
+    first = module.ensure_notify_preferences(conn)
+    second = module.ensure_notify_preferences(conn)
+    assert first["missing"] == [] and second["missing"] == []
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({module.TABLE})")]
+    assert cols.count("repo_key") == 1
+    for col in module.COLUMNS:
+        assert cols.count(col) == 1
+    conn.close()
+
+    from src.kernel.mysql_compat import translate_sql
+    from src.domains.mgmt.schema_ddl import _NOTIFY_PREF_DDL
+    mysql_ddl = translate_sql(_NOTIFY_PREF_DDL)
+    assert "CREATE TABLE IF NOT EXISTS" in mysql_ddl
+    assert "grape_t_notify_pref" in mysql_ddl

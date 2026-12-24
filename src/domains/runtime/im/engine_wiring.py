@@ -106,6 +106,10 @@ _MIGRATION_005_PATH = os.path.join(
     _repo_root(__file__), "scripts", "migrations", "005_outbox_purge_index.py",
 )
 
+_MIGRATION_013_PATH = os.path.join(
+    _repo_root(__file__), "scripts", "migrations", "013_notify_preferences.py",
+)
+
 _CURRENT_ENGINE: "Optional[object]" = None
 
 
@@ -186,6 +190,16 @@ def _load_migration_005():
     return module
 
 
+def _load_migration_013():
+    spec = importlib.util.spec_from_file_location("migrations_013", _MIGRATION_013_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("migrations_013", module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run_startup_migration(db_path: str) -> dict:
     migrations = _load_migration_module()
     conn = _connect(db_path)
@@ -215,6 +229,13 @@ def run_startup_migration(db_path: str) -> dict:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
             log.warning("[startup-migration] 005 purge index failed: %s", e)
+        try:
+            if not _own_tbl.should_skip("grape_t_notify_pref"):
+                mig013 = _load_migration_013()
+                if mig013 is not None:
+                    mig013.ensure_notify_preferences(conn)
+        except Exception as e:
+            log.warning("[startup-migration] 013 notify preferences table failed: %s", e)
         # （已移除）conn.execute(_MESSAGE_TABLE) —— 见文件头说明：渠道入站消息表归 mgmt，
         # 本进程不再建表；此处 commit 保留，用于上面 004/005 两个本域迁移的落库。
         conn.commit()

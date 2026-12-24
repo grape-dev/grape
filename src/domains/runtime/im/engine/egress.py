@@ -335,6 +335,7 @@ _QUICK_CMD_HELP = (
     "/task — 任务列表\n"
     "/new — 新建会话\n"
     "/where — 当前位置\n"
+    "/notify — 通知偏好\n"
     "/help — 本帮助"
 )
 

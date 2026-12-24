@@ -588,6 +588,167 @@ def _autopilot_dedup_confirm_card(exec_id: int, finding_id: str, scene_id: str, 
     )))
     return Card(title="疑似重复确认", tone=Tone.WARNING, blocks=tuple(blocks))
 
+_NOTIFY_KINDS = ("task", "awaiting", "pending_review", "done", "error",
+                 "handoff_alert", "pipeline_failed")
+_NOTIFY_KIND_LABELS = {
+    "task": "任务知会",
+    "awaiting": "待澄清",
+    "pending_review": "待审核",
+    "done": "完成",
+    "error": "失败",
+    "handoff_alert": "异常需确认",
+    "pipeline_failed": "流水线失败",
+}
+_NOTIFY_KIND_ALIASES = {
+    "task": "task", "任务": "task", "任务知会": "task",
+    "awaiting": "awaiting", "待澄清": "awaiting", "waiting_input": "awaiting",
+    "pending_review": "pending_review", "待审核": "pending_review",
+    "done": "done", "完成": "done",
+    "error": "error", "失败": "error",
+    "handoff_alert": "handoff_alert", "异常需确认": "handoff_alert",
+    "pipeline_failed": "pipeline_failed", "流水线失败": "pipeline_failed",
+}
+_NOTIFY_PREF_FIELDS = ("master",) + tuple(f"kind_{k}" for k in _NOTIFY_KINDS)
+_NOTIFY_HELP = (
+    "**🔔 通知偏好命令**\n"
+    "/notify — 查看生效状态\n"
+    "/notify off|on — 关闭/开启全部\n"
+    "/notify off|on <类别> — 关闭/开启某类\n"
+    "/notify repo <仓库> off|on [类别] — 仓库覆盖\n"
+    "/notify repo <仓库> clear — 移除仓库覆盖\n"
+    "/notify reset — 清空全局设置\n"
+    "类别：task / awaiting / pending_review / done / error / handoff_alert / pipeline_failed\n"
+    "中文：通知状态 / 通知关全部 / 通知开启 <类别> / 通知关闭 <类别>"
+)
+
+
+def _notify_kind_of(token: str) -> str:
+    return _NOTIFY_KIND_ALIASES.get(str(token or "").strip().lower(), "")
+
+
+def _notify_onoff(value) -> str:
+    return "接收" if value else "静音"
+
+
+def _notify_pref_render(view: dict, *, repo_key: str = "", note: str = "") -> str:
+    lines = ["**🔔 通知偏好**"]
+    if note:
+        lines.insert(0, f"**{note}**\n")
+    if repo_key:
+        lines.append(f"仓库：{repo_key}")
+    effective = view.get("effective") or {}
+    lines.append(f"总开关：{_notify_onoff(effective.get('master', True))}")
+    for kind in _NOTIFY_KINDS:
+        col = f"kind_{kind}"
+        lines.append(f"{_NOTIFY_KIND_LABELS[kind]}：{_notify_onoff(effective.get(col, True))}")
+    if not repo_key:
+        repos = view.get("repos") or []
+        if repos:
+            lines.append("")
+            lines.append("仓库覆盖：")
+            for item in repos:
+                parts = []
+                if item.get("master") is not None:
+                    parts.append(f"总开关 {_notify_onoff(item.get('effective', {}).get('master'))}")
+                for kind in _NOTIFY_KINDS:
+                    col = f"kind_{kind}"
+                    if item.get(col) is not None:
+                        parts.append(
+                            f"{_NOTIFY_KIND_LABELS[kind]} "
+                            f"{_notify_onoff(item.get('effective', {}).get(col))}")
+                summary = "，".join(parts) if parts else "继承全局"
+                lines.append(f"- {item.get('repo_key', '')}：{summary}")
+    return "\n".join(lines)
+
+
+def _notify_pref_reply(uid, args: list) -> str:
+    from src.domains.runtime.public import (
+        notify_pref_delete_repo,
+        notify_pref_get,
+        notify_pref_get_repo,
+        notify_pref_put,
+    )
+
+    if not args or str(args[0]).lower() in ("status", "show", "查看", "状态"):
+        return _notify_pref_render(notify_pref_get(uid))
+
+    sub = str(args[0]).lower()
+    if sub in ("reset", "default", "重置"):
+        fields = {name: None for name in _NOTIFY_PREF_FIELDS}
+        return _notify_pref_render(notify_pref_put(uid, fields))
+
+    if sub in ("on", "enable", "开", "开启", "off", "disable", "关", "关闭"):
+        enabled = sub in ("on", "enable", "开", "开启")
+        kind = _notify_kind_of(args[1]) if len(args) > 1 else ""
+        if len(args) > 1 and not kind:
+            return _NOTIFY_HELP
+        field = f"kind_{kind}" if kind else "master"
+        return _notify_pref_render(notify_pref_put(uid, {field: enabled}))
+
+    if sub == "repo":
+        if len(args) < 2:
+            return _NOTIFY_HELP
+        from src.kernel.repo_key import to_repo_key
+        repo_key = to_repo_key(str(args[1]))
+        if len(args) == 2:
+            return _notify_pref_render(notify_pref_get_repo(uid, repo_key), repo_key=repo_key)
+        action = str(args[2]).lower()
+        if action in ("clear", "delete", "reset", "移除", "删除"):
+            deleted = notify_pref_delete_repo(uid, repo_key)
+            note = "已移除仓库覆盖" if deleted else "该仓库无覆盖设置"
+            return _notify_pref_render(notify_pref_get_repo(uid, repo_key),
+                                       repo_key=repo_key, note=note)
+        enabled = None
+        kind = ""
+        for token in args[2:]:
+            low = str(token).lower()
+            if low in ("on", "enable", "开", "开启") and enabled is None:
+                enabled = True
+            elif low in ("off", "disable", "关", "关闭") and enabled is None:
+                enabled = False
+            elif not kind:
+                candidate = _notify_kind_of(token)
+                if candidate:
+                    kind = candidate
+        if enabled is None:
+            return _NOTIFY_HELP
+        field = f"kind_{kind}" if kind else "master"
+        return _notify_pref_render(notify_pref_put(uid, {field: enabled}, repo_key),
+                                   repo_key=repo_key)
+
+    return _NOTIFY_HELP
+
+
+def _notify_pref_command(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    head = s.split()[0].lower()
+    if head == "/notify":
+        return s
+    if head == "/notify-pref":
+        return "/notify " + " ".join(s.split()[1:])
+    compact = s
+    if re.match(r"^通知(?:状态|概览|查看)$", compact):
+        return "/notify status"
+    if re.match(r"^通知(?:全部)?(?:关闭|关|静音|开启|开|打开)$", compact):
+        enabled = bool(re.search(r"(开启|开|打开)", compact))
+        return "/notify on" if enabled else "/notify off"
+    if re.match(r"^通知(?:全部)?(?:关闭|关|静音|开启|开|打开)(?:全部)?$", compact):
+        enabled = bool(re.search(r"(开启|开|打开)", compact))
+        return "/notify on" if enabled else "/notify off"
+    m = re.match(r"^通知(?:关闭|关|静音|开启|开|打开)\s+(\S+)$", compact)
+    if m and _notify_kind_of(m.group(1)):
+        enabled = bool(re.match(r"^通知(?:开启|开|打开)", compact))
+        kind = _notify_kind_of(m.group(1))
+        return f"/notify {'on' if enabled else 'off'} {kind}"
+    m = re.match(r"^通知仓库\s+(\S+)\s+(.+)$", compact)
+    if m:
+        rest = m.group(2).replace("移除", "clear").replace("删除", "clear")
+        return f"/notify repo {m.group(1)} {rest}"
+    return ""
+
+
 async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                                 text: str, chat_id: str, sender_id: str, db,
                                 account: str = "", msg_id: str = "",
@@ -602,6 +763,14 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
     _ctype = _channel_type_of({"channel_type": channel_type})
     _unbound_hint = _unbound_user_hint(_ctype)
     uid = get_user_id_by_app_id(account, sender_id or sender_open_id) or 0
+
+    _notify_ctl = _notify_pref_command(text)
+    if _notify_ctl:
+        if not uid:
+            return f"❌ 未找到关联平台用户（{_unbound_hint}）"
+        _reply = _notify_pref_reply(uid, _notify_ctl.split()[1:])
+        await egress.reply_card(ctx, msg_id, _reply)
+        return ""
 
     if cmd == "/repo":
         if not uid:
@@ -1161,6 +1330,7 @@ _HELP_CARD = (
     "/where — 当前位置\n"
     "/cancel — 取消选择\n"
     "/clean — 清除会话缓存\n"
+    "/notify — 通知偏好（私聊指令）\n"
     "/help — 本帮助\n\n"
     "回复数字选择 · `0` 取消"
 )
@@ -1378,6 +1548,13 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
 
         if text.startswith("/"):
             result = await process_command_async(ctx, egress, text, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
+            if result:
+                await egress.reply_text(ctx, msg_id, result)
+            return
+
+        _notify_cmd = _notify_pref_command(text)
+        if _notify_cmd:
+            result = await process_command_async(ctx, egress, _notify_cmd, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
             if result:
                 await egress.reply_text(ctx, msg_id, result)
             return

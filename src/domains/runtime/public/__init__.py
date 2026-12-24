@@ -11813,6 +11813,49 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     return _impl(out_track_id)
 
 
+def notify_pref_resolve(user_id, repo_key: str = "") -> dict:
+    """解析某用户在指定仓库下的合并偏好。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.resolve(user_id, repo_key)
+
+
+def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task", *,
+                      layer: str = "user") -> tuple[bool, str]:
+    """偏好判定（单一收口函数）：返回 (allowed, deciding_layer)。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.allow(user_id, repo_key, kind, layer=layer)
+
+
+def notify_pref_get(user_id) -> dict:
+    """读取用户全局偏好与仓库覆盖列表。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_prefs(user_id)
+
+
+def notify_pref_get_repo(user_id, repo_key: str) -> dict:
+    """读取指定仓库的覆盖行与合并后生效状态。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_repo_pref(user_id, repo_key)
+
+
+def notify_pref_put(user_id, fields: dict, repo_key: str = "") -> dict:
+    """写入显式指定字段（未传字段保持未指定/NULL）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.put_prefs(user_id, fields, repo_key)
+
+
+def notify_pref_delete_repo(user_id, repo_key: str) -> bool:
+    """删除仓库覆盖行，回落到全局偏好。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.delete_repo_pref(user_id, repo_key)
+
+
 def channel_health_rows() -> list:
     """渠道健康快照（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。
 
