@@ -126,8 +126,10 @@ def provider_for_repo(owner_repo: str = "", repo_key: str = "") -> str:
     except Exception:
         providers = []
     matched = []
-    for candidate in providers:
-        if _managed_repo_keys_ci(canonical_repo_key(f"{candidate}:{bare}")):
+    candidates = {p: canonical_repo_key(f"{p}:{bare}") for p in providers}
+    stored = {k.lower() for k in _managed_repo_keys_ci_many(list(candidates.values()))}
+    for candidate, key in candidates.items():
+        if key.lower() in stored:
             matched.append(candidate)
     if "/" in bare:
         namespaces = [p for p in matched if _namespace_provider(p)]
@@ -241,23 +243,26 @@ def repo_key_claim_fold(value: str) -> str:
 
 
 def _managed_repo_keys_ci(key: str) -> "set[str]":
-    """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。
+    """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。"""
+    return _managed_repo_keys_ci_many([key])
 
-    经 kernel.owner_db("mgmt") 直读 owner 库（三库拓扑连对 mgmt 库；单库/测试
-    形态回落进程主库），kernel 不 import domains（check-arch R1；对齐
-    kernel/gsb/route_config.py 的既有形态）。`?` 占位符由 db_registry 的
-    _CompatConn 按 owner 方言翻译。
-    """
+
+def _managed_repo_keys_ci_many(keys) -> "set[str]":
+    """managed_repos 中与任一候选键大小写不敏感相等的 repo_key 集合（单次查询）。"""
+    wanted = [str(k or "").lower() for k in keys if k]
+    if not wanted:
+        return set()
     from src.kernel.owner_db import owner_db, owner_lock
     try:
         with owner_lock("mgmt"):
             c = owner_db("mgmt").cursor()
+            placeholders = ",".join("?" * len(wanted))
             rows = c.execute(
-                "SELECT repo_key FROM managed_repos WHERE LOWER(repo_key)=LOWER(?)",
-                (key,)).fetchall()
+                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
+                tuple(wanted)).fetchall()
         return {str(r[0]) for r in rows if r and r[0]}
     except Exception as e:
-        _log.warning(f"resolve_repo_key_ci DB lookup failed ({key!r}): {e}")
+        _log.warning(f"resolve_repo_key_ci DB lookup failed ({wanted!r}): {e}")
         return set()
 
 
@@ -965,11 +970,6 @@ def _scheme_for_provider(provider: str) -> str:
             scheme = str(getattr(card, "scheme", "") or "").strip().lower()
             if scheme in ("http", "https"):
                 return scheme
-            from urllib.parse import urlsplit
-            for field in ("api_base", "download_base"):
-                parsed = (urlsplit(str(getattr(card, field, "") or "")).scheme or "").lower()
-                if parsed in ("http", "https"):
-                    return parsed
     except Exception:
         pass
     return "https"
