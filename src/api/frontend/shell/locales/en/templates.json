@@ -139,5 +139,7 @@
   "readme_loading": "Loading...",
   "section_pipeline": "💡 Pipeline preview ({id})",
   "view_source": "View source ↗",
-  "template_desc": "Template description"
+  "template_desc": "Template description",
+  "readme_empty": "No documentation for this template",
+  "readme_failed": "Failed to load documentation"
 }

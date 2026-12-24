@@ -98,7 +98,8 @@
     "saved": "Saved",
     "save_failed": "Save failed: {{msg}}",
     "created": "Created",
-    "create_failed": "Create failed: {{msg}}"
+    "create_failed": "Create failed: {{msg}}",
+    "repo_required": "Select a specific repository first (top left; GitHub and GitCode are separate)"
   },
   "engine_picker": {
     "scope_global": "Global",
@@ -289,5 +290,11 @@
   },
   "deleted": "Deleted",
   "delete_failed": "Delete failed: {{msg}}",
-  "op_failed": "Operation failed: {{msg}}"
+  "op_failed": "Operation failed: {{msg}}",
+  "tpl_issue_patrol_i": "1. List all open issues\n2. Find stale issues with no updates for over 7 days\n3. Check for blocked issues and their blockers\n4. Summarize the patrol report: stale count, blocked count, and suggested closures",
+  "tpl_pr_review_i": "1. List all open PRs\n2. Find PRs unreviewed for over 24 hours\n3. Tag each with author and summary\n4. Remind the team to review",
+  "tpl_bug_triage_i": "1. List all unprioritized backlog issues\n2. Assess severity of each\n3. Set priority labels\n4. Add assessment notes",
+  "tpl_weekly_report_i": "1. Collect issues completed in the past 7 days\n2. Collect in-progress issues\n3. Identify blocked issues\n4. Write a structured weekly report",
+  "tpl_dep_audit_i": "1. Run dependency audit tools\n2. Identify packages with security vulnerabilities\n3. List outdated dependencies\n4. Output remediation suggestions",
+  "tpl_doc_check_i": "1. List code changes from the past 7 days\n2. Check whether related docs were updated\n3. Identify new features missing documentation\n4. Output a documentation checklist"
 }

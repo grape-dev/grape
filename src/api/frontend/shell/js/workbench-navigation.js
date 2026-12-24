@@ -15,6 +15,7 @@
   let dialog;
   let menuOverlay;
   let discoveryPinned = false;
+  let discoveryCloseTimer = null;
 
   function menuText(key) {
     const full = 'app.workbench_menu.' + key;
@@ -29,7 +30,14 @@
     return element;
   }
 
+  function cancelDiscoveryClose() {
+    if (discoveryCloseTimer === null) return;
+    clearTimeout(discoveryCloseTimer);
+    discoveryCloseTimer = null;
+  }
+
   function setDiscovery(open) {
+    cancelDiscoveryClose();
     panel.hidden = !open;
     trigger.setAttribute('aria-expanded', String(open));
     if (!open) discoveryPinned = false;
@@ -205,10 +213,18 @@
     discoveryPinned = open;
   });
   discover.addEventListener('pointerenter', event => {
+    cancelDiscoveryClose();
     if (event.pointerType === 'mouse' && window.matchMedia('(min-width: 769px)').matches) setDiscovery(true);
   });
   discover.addEventListener('pointerleave', () => {
-    if (!discoveryPinned && !discover.contains(document.activeElement)) setDiscovery(false);
+    if (discoveryPinned || discover.contains(document.activeElement)) return;
+    cancelDiscoveryClose();
+    discoveryCloseTimer = setTimeout(() => {
+      discoveryCloseTimer = null;
+      if (!discoveryPinned && !discover.matches(':hover') && !discover.contains(document.activeElement)) {
+        setDiscovery(false);
+      }
+    }, 200);
   });
   document.addEventListener('click', event => {
     if (!discover.contains(event.target) || event.target.closest('.wb-discover-panel a')) setDiscovery(false);

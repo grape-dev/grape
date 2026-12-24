@@ -14,6 +14,8 @@
     "created_at": "创建时间",
     "completed_at": "完成时间",
     "no_description": "描述",
+    "expand_desc": "展开全部",
+    "collapse_desc": "收起",
     "view_issue": "查看 Issue",
     "go_conversation": "去对话",
     "copy_task": "复制需求"
@@ -188,7 +190,8 @@
     "blocked_pr_unknown_verify": "PR 状态不可核实，无法判定是否需要补验或排查调度",
     "summary_no_failures": "未发现失败事件，无需处置。",
     "summary_undisposed": "，已有未处置失败",
-    "summary_all_disposed": "，失败均已处置"
+    "summary_all_disposed": "，失败均已处置",
+    "modal_title": "介入解决 PR#{{n}}"
   },
   "pr_detail": {
     "view_pr": "查看 PR",
@@ -201,5 +204,14 @@
     "trigger_time": "触发时间",
     "event_count": "事件数",
     "qa_review_result": "QA 审查结果"
-  }
+  },
+  "delete_attachment": "删除",
+  "go_rebind": "去换绑 →",
+  "attach_create_hint": "（可选，创建 Issue 时同步附加）",
+  "time_just_now": "刚刚",
+  "time_minutes_ago": "{{n}}分钟前",
+  "time_hours_ago": "{{n}}小时前",
+  "qa_no_content": "暂无审查内容",
+  "qa_no_result": "暂无审查结果",
+  "load_failed": "加载失败"
 }

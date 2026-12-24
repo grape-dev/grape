@@ -1,6 +1,6 @@
 """GitCode 仓库托管管理：获取管理员仓库、创建/删除 webhook"""
 
-import json, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
+import gzip, http.client, json, time, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
 
 import requests as _requests
 
@@ -2549,6 +2549,31 @@ def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
     return "；".join(parts)
 
 
+_GITHUB_GET_ATTEMPTS = 3
+
+
+def _read_github_body(resp) -> str:
+    raw = resp.read()
+    if isinstance(raw, bytes):
+        encoding = ""
+        try:
+            encoding = str(resp.headers.get("Content-Encoding") or "").lower() if resp.headers else ""
+        except Exception:  # noqa: BLE001 - 响应头缺失/异常不影响解码
+            encoding = ""
+        if "gzip" in encoding or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return raw.decode()
+    return raw
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason if isinstance(exc.reason, BaseException) else exc
+    return isinstance(exc, (http.client.HTTPException, ConnectionError, TimeoutError))
+
+
 def _github_req_with_headers(method: str, url: str, token: str = "",
                              body: dict | None = None,
                              _resolve_rename: bool = True) -> tuple[dict, dict]:
@@ -2571,6 +2596,7 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
         "User-Agent": "Grape-DevOps",
     }
     if token:
@@ -2595,28 +2621,41 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
             from src.kernel.upstream_http import open_with_policy as _open_policy
             # Issue #5407：上游唯一入口跟随一次 3xx（307/308 原样重放），由
             # `_FollowOnceRedirect` 保证 method/body 不丢；urllib 默认对 307 POST 直接抛错。
-            with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
-                raw = resp.read().decode()
-                resp_headers = {str(k).lower(): str(v)
-                                for k, v in (resp.headers.items() if resp.headers else [])}
-                if _resolve_rename:
-                    # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
-                    try:
+            _attempts = _GITHUB_GET_ATTEMPTS if method.upper() == "GET" else 1
+            _attempt = 1
+            while True:
+                try:
+                    with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
+                        raw = _read_github_body(resp)
+                        resp_headers = {str(k).lower(): str(v)
+                                        for k, v in (resp.headers.items() if resp.headers else [])}
                         _final_url = str(getattr(resp, "geturl", lambda: url)() or url)
-                        if _final_url and _final_url != url:
-                            _remember_github_rename(url, _final_url, token)
-                    except Exception as _rn_e:  # noqa: BLE001 - 改名回写失败不影响请求
-                        log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
-                if _span is not None:
-                    try:
-                        _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
-                    except Exception:  # noqa: BLE001 - 属性写入绝不影响请求
-                        pass
-                log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
-                         f"{getattr(resp, 'status', 0)} {(_time.monotonic() - _t0) * 1000:.0f}ms")
-                if raw.strip():
-                    return json.loads(raw), resp_headers
-                return {}, resp_headers
+                        _status = int(getattr(resp, "status", 0) or 0)
+                    break
+                except Exception as _re:
+                    if _attempt >= _attempts or not _is_transient_transport_error(_re):
+                        raise
+                    log.warning(f"vcs upstream github {method} {_p.path or '/'} transient "
+                                f"{type(_re).__name__}: {_re}; retry {_attempt}/{_attempts - 1}")
+                    time.sleep(0.4 * _attempt)
+                    _attempt += 1
+            if _resolve_rename:
+                # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
+                try:
+                    if _final_url and _final_url != url:
+                        _remember_github_rename(url, _final_url, token)
+                except Exception as _rn_e:  # noqa: BLE001 - 改名回写失败不影响请求
+                    log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
+            if _span is not None:
+                try:
+                    _span.set_attribute("http.status_code", _status)
+                except Exception:  # noqa: BLE001 - 属性写入绝不影响请求
+                    pass
+            log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
+                     f"{_status} {(_time.monotonic() - _t0) * 1000:.0f}ms")
+            if raw.strip():
+                return json.loads(raw), resp_headers
+            return {}, resp_headers
     except urllib.error.HTTPError as e:
         raw = e.read().decode(errors="replace")
         from src.kernel.upstream_http import is_redirect_code as _is_redirect

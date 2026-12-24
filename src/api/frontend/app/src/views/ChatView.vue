@@ -92,19 +92,23 @@
             <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
-        </div>
 
-        <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
-        <button
-          v-show="showScrollBottom"
-          class="cv__scrolldown"
-          type="button"
-          :title="t('back_to_bottom')"
-          @click="scrollToBottom"
-        >
-          <span class="cv__scrolldown-arrow">↓</span>
-          <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
-        </button>
+          <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
+          <button
+            v-show="showScrollBottom"
+            class="cv__scrolldown"
+            type="button"
+            :title="t('back_to_bottom')"
+            @click="scrollToBottom"
+          >
+            <span class="cv__scrolldown-arrow" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3.2v8.2M4.4 8l3.6 3.6L11.6 8"></path>
+              </svg>
+            </span>
+            <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
+          </button>
+        </div>
 
         <!-- 图片/视频预览区 -->
         <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
@@ -267,7 +271,7 @@
               :class="['chat-picker-item', { active: isBackendActive(b), 'chat-picker-item--disabled': b.disabled }]"
               @click="saveModelConfig(b)"
             >
-              <span class="cv__pop-name">{{ b.display_name || b.name }}</span>
+              <span class="cv__pop-name">{{ localEngineDisplayName(b.display_name || b.name) }}</span>
               <!-- I4（#3396 收尾）：离线/失联引擎灰显 + 状态徽标，当前选中项也如实展示（不静默） -->
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
               <span v-if="isBackendActive(b)" class="cv__pop-cur">
@@ -459,6 +463,14 @@ function t(key, params) {
   const full = 'chat.' + key
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : DEFAULTS[key] || key
+}
+function localEngineDisplayName(name) {
+  const raw = String(name || '')
+  if (G.I18N.getLang() !== 'en' || !raw) return raw
+  const direct = t('direct')
+  const m = /^(.*?)[（(]([^（）()]+?)\s+直连[）)]\s*$/.exec(raw)
+  if (m) return m[1] + ' (' + m[2].trim() + ' ' + direct + ')'
+  return raw.replace(/直连/g, direct)
 }
 function tc(key) {
   const full = 'common.' + key
@@ -1001,7 +1013,7 @@ function onImageSelect(ev) {
       }
       const reader = new FileReader()
       reader.onload = function (e) {
-        pendingImages.value.push({ data: e.target.result, name: file.name || '图片' })
+        pendingImages.value.push({ data: e.target.result, name: file.name || t('image_fallback') })
         loaded++
         if (loaded === toLoad || pendingImages.value.length === MAX_IMAGES) {
           saveChatImages(currentConvId.value, pendingImages.value)
@@ -1614,7 +1626,7 @@ function doSend() {
     .catch(function (e) {
       pendingStop = false
       stopping.value = false
-      finishStream(renderMarkdown((e && e.message) || '请求失败'))
+      finishStream(renderMarkdown((e && e.message) || t('request_failed')))
       // 发送失败 → 恢复草稿（文本未上服务器不能丢）
       if (convId && !draft.value) {
         draft.value = msg
@@ -1799,18 +1811,18 @@ const selectedEngine = computed(function () {
 // 完整身份只用于 title 与选择浮层；按钮本体走 enginePrimary/engineQualifier 的主副表达
 const engineLabel = computed(function () {
   const sel = selectedEngine.value
-  return sel.display_name || sel.name || ''
+  return localEngineDisplayName(sel.display_name || sel.name || '')
 })
 // 本机直连主名是引擎类型，远端主名是实例名（后端 name 已按此口径精简）
 const enginePrimary = computed(function () {
   const sel = selectedEngine.value || {}
-  return sel.name || engineLabel.value || ''
+  return localEngineDisplayName(sel.name || engineLabel.value || '')
 })
 // 副文本从后端已格式化的 display_name 取限定身份：本机形态「引擎（设备 直连）」取括号内，
 // 远端形态「实例 · 引擎」取中点末段；设备与连接词之间的末段空格统一换成中点节奏
 const engineQualifier = computed(function () {
   const sel = selectedEngine.value || {}
-  const full = sel.display_name || ''
+  const full = localEngineDisplayName(sel.display_name || '')
   const paren = /[（(]([^（）()]+)[）)]\s*$/.exec(full)
   if (paren) return paren[1].replace(/\s+(?=\S+$)/, ' · ')
   const i = full.lastIndexOf(' · ')

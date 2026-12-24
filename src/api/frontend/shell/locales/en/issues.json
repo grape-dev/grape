@@ -14,6 +14,8 @@
     "created_at": "Created",
     "completed_at": "Completed",
     "no_description": "Description",
+    "expand_desc": "Show more",
+    "collapse_desc": "Show less",
     "view_issue": "View Issue",
     "go_conversation": "Open Conversation",
     "copy_task": "Copy Requirement"
@@ -188,7 +190,8 @@
     "blocked_pr_unknown_verify": "PR status unverifiable, cannot determine if verification or investigation needed",
     "summary_no_failures": "No failure events found, no disposition needed.",
     "summary_undisposed": ", has undisposed failures",
-    "summary_all_disposed": ", all failures disposed"
+    "summary_all_disposed": ", all failures disposed",
+    "modal_title": "Intervene PR #{{n}}"
   },
   "pr_detail": {
     "view_pr": "View PR",
@@ -201,5 +204,14 @@
     "trigger_time": "Trigger Time",
     "event_count": "Event Count",
     "qa_review_result": "QA Review Result"
-  }
+  },
+  "delete_attachment": "Delete",
+  "go_rebind": "Rebind now →",
+  "attach_create_hint": " (optional, attached when the issue is created)",
+  "time_just_now": "Just now",
+  "time_minutes_ago": "{{n}} min ago",
+  "time_hours_ago": "{{n}} h ago",
+  "qa_no_content": "No review content",
+  "qa_no_result": "No review results",
+  "load_failed": "Failed to load"
 }

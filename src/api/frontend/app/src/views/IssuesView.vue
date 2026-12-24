@@ -570,7 +570,13 @@
             </template>
           </div>
         </div>
-        <div class="isk-detail-card" v-html="detailCardHtml"></div>
+        <div
+          ref="detailCardEl"
+          class="isk-detail-card"
+          :class="{ 'isk-desc-open': descExpanded, 'isk-desc-overflow': descOverflow }"
+          v-html="detailCardHtml"
+          @click="onDetailCardClick"
+        ></div>
         <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
         <div class="isk-attach-card">
           <div class="isk-card-tt">{{ td('attachments') }}</div>
@@ -587,7 +593,7 @@
               <span v-else class="isk-attach-clip">📎</span>
               <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
               <span class="isk-muted">{{ formatSize(a.size) }}</span>
-              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
+              <button class="isk-attach-del" @click="deleteAttach(a.filename)">{{ td('delete_attachment') }}</button>
             </div>
           </div>
           <label v-if="detailView.status === 'active'" class="isk-upload-label">
@@ -946,7 +952,7 @@
               </div>
               <div v-if="modal.sceneWarn" class="isk-scene-warn">
                 ⚠️ {{ modal.sceneWarn.reason }}
-                <a @click="goSceneRebind">去换绑 →</a>
+                <a @click="goSceneRebind">{{ td('go_rebind') }}</a>
               </div>
               <!-- Issue #3508：健康探测接口失败兜底——可读错误 + 重试，不白屏 -->
               <div v-else-if="modal.sceneHealth.error" class="isk-scene-warn">
@@ -970,7 +976,7 @@
             <!-- 附件（创建/PR介入） -->
             <div v-if="modal.mode !== 'copy'" class="isk-fld">
               <span style="font-size: 12px"
-                >附件 <span class="isk-fld-hint">（可选，创建 Issue 时同步附加）</span></span
+                >{{ td('attachments') }} <span class="isk-fld-hint">{{ td('attach_create_hint') }}</span></span
               >
               <div class="isk-attach-row">
                 <div v-for="(a, i) in createAttachments" :key="i" class="isk-attach-chip">
@@ -981,7 +987,7 @@
                 </div>
               </div>
               <label class="isk-upload-label">
-                ⬆ 添加附件
+                ⬆ {{ td('upload_attach') }}
                 <input type="file" multiple style="display: none" @change="onModalAttachSelect" />
               </label>
             </div>
@@ -1003,7 +1009,7 @@
 
 <script setup>
 import {
-  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+  h, ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -1082,6 +1088,9 @@ const loaded = ref(false)
 const props = defineProps({ initialParam: { type: [String, Number], default: null } })
 const tasks = ref([]) // Issue #926：已加载卡片缓存（分屏增量追加，不是全量）
 const detailView = ref(null) // 全屏详情（看板/深链）
+const detailCardEl = ref(null)
+const descExpanded = ref(false)
+const descOverflow = ref(false)
 const query = ref('')
 const queryDraft = ref('')
 const page = ref(1) // 列表页码（服务端分页口径；非仓库分屏时本地切页）
@@ -1228,6 +1237,8 @@ const ISSUE_DEFAULTS = {
   'detail.view_issue': '查看 Issue ↗',
   'detail.go_conversation': '进入对话',
   'detail.copy_task': '复制需求',
+  'detail.expand_desc': '展开全部',
+  'detail.collapse_desc': '收起',
   'cross_pipeline.handoff_btn': '移交到其他流水线',
   attachments: '附件',
   no_attachments: '暂无附件',
@@ -1344,13 +1355,9 @@ function tp(key, params) {
   return v && v !== full ? v : key
 }
 function tc(key) {
-  const map = {
-    save: '保存',
-    cancel: '取消',
-    loading: '加载中...',
-    confirm: '确认',
-  }
-  return map[key] || key
+  const full = 'common.' + key
+  const v = G.I18N.t(full)
+  return v && v !== full ? v : key
 }
 
 // ═══════════ 工具函数 ═══════════
@@ -1463,10 +1470,10 @@ function fmtEventTime(utcStr) {
   let diff = Date.now() - d.getTime()
   if (diff < 0) diff = 0
   const mins = Math.floor(diff / 60000)
-  if (mins < 1) return '刚刚'
-  if (mins < 60) return mins + '分钟前'
+  if (mins < 1) return td('time_just_now')
+  if (mins < 60) return td('time_minutes_ago', { n: mins })
   const hours = Math.floor(mins / 60)
-  if (hours < 24) return hours + '小时前'
+  if (hours < 24) return td('time_hours_ago', { n: hours })
   const pad = (n) => String(n).padStart(2, '0')
   return (
     pad(d.getMonth() + 1) +
@@ -2464,7 +2471,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(t('task_mode'))}</span><b>${subtaskBadge}${esc(parentIssue)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.created_at'))}</span><b>${esc(fmtLocal(tk.created_at).substring(0, 16))}</b></div>
       ${tk.completed_at ? `<div class="isk-row"><span>${esc(td('detail.completed_at'))}</span><b>${esc(fmtLocal(tk.completed_at).substring(0, 16))}</b></div>` : ''}
-      ${tk.task_description ? `<div class="isk-row"><span>${esc(td('detail.no_description') || '任务描述')}</span><b class="isk-desc">${esc(tk.task_description)}</b></div>` : ''}
+      ${tk.task_description ? `<div class="isk-row isk-row-desc"><span>${esc(td('detail.no_description') || '任务描述')}</span><div class="isk-desc-wrap"><b class="isk-desc">${esc(tk.task_description)}</b><button type="button" class="isk-desc-toggle" data-isk-desc-toggle aria-expanded="false"><span class="isk-desc-toggle-more">${esc(td('detail.expand_desc'))}</span><span class="isk-desc-toggle-less">${esc(td('detail.collapse_desc'))}</span></button></div></div>` : ''}
     </div>`
 })
 
@@ -2591,7 +2598,7 @@ const reviewBannerHtml = computed(() => {
   return html
 })
 
-// ═══════════ 流水线卡片（等价老 _renderPipelineSection，data-isk-act 委托） ═══════════
+// ═══════════ 流水线卡片 ═══════════
 function pipelineData() {
   // Issue #4707：data 若属于别的需求（切换详情时旧帧按「保留旧帧」策略仍在），对本需求视为空，
   // 避免把上一条需求的流水线/节点画到当前卡片上；「保留旧帧」只服务本需求刷新在途/失败。
@@ -2604,25 +2611,11 @@ const pipelineCardHtml = computed(() => {
   const nodes = data.nodes || []
   const events = data.events || []
   if (!nodes.length && !events.length) return ''
-  // Issue #329: 接续来源标注
-  const sourceIssue =
-    data.source_issue_number ||
-    (data.carried_context && data.carried_context.source_issue_number) ||
-    ''
-  const sourceScene =
-    (data.carried_context && data.carried_context.source_scene_name) ||
-    (data.carried_context && data.carried_context.source_scene_id) ||
-    ''
   let html = ''
   // 流水线：节点推进状态（整卡可点进流水线页）
-  if (nodes.length > 0 || sourceIssue || data.failed_node_name) {
-    html += '<div class="isk-card isk-card-click" data-isk-act="pipepage">'
-    html += '<div class="isk-card-tt">' + esc(t('pipeline_scene')) + '</div>'
-    if (sourceIssue) {
-      let label = '⇄ 接续自 #' + sourceIssue
-      if (sourceScene) label += '（' + sourceScene + '）'
-      html += `<div class="isk-contin">${label}</div>`
-    }
+  if (nodes.length > 0 || data.failed_node_name) {
+    html += '<div class="isk-card">'
+    html += '<div class="isk-card-tt" data-isk-noop="1">' + esc(t('pipeline_scene')) + '</div>'
     // Issue #2432：失败节点提示（失败状态 + 失败节点名，不展示失败原因）
     if (data.failed_node_name) {
       html +=
@@ -2676,12 +2669,9 @@ const pipelineCardHtml = computed(() => {
         const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
         // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
         const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
-        const clickAttr = clickable
-          ? nodeSeq
-            ? ` data-isk-jump="${nodeSeq}"`
-            : ' data-isk-act="pipepage"'
-          : ''
-        const cursor = clickable ? ';cursor:pointer' : ''
+        const jumpable = clickable && !!nodeSeq
+        const clickAttr = jumpable ? ` data-isk-jump="${nodeSeq}"` : ' data-isk-noop="1"'
+        const cursor = jumpable ? ';cursor:pointer' : ''
         const icon = isCompleted
           ? '✓'
           : isFailed
@@ -2693,7 +2683,7 @@ const pipelineCardHtml = computed(() => {
                 : isSkipped
                   ? '–'
                   : i + 1
-        html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
+        html += `<div class="isk-fnode"${clickAttr} style="cursor:${jumpable ? 'pointer' : 'default'}">`
         html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
         html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
         if (isPassedFail) {
@@ -2851,16 +2841,14 @@ const pipelineFallback = computed(() => {
 })
 // 流水线卡片内点击：委托分发（v-html 坑，批8同款）
 function onPipelineClick(ev) {
+  if (ev.target.closest('[data-isk-noop]')) {
+    ev.stopPropagation()
+    return
+  }
   const jump = ev.target.closest('[data-isk-jump]')
   if (jump) {
     ev.stopPropagation()
     jumpToNodeEvent(Number(jump.dataset.iskJump))
-    return
-  }
-  const act = ev.target.closest('[data-isk-act="pipepage"]')
-  if (act) {
-    ev.stopPropagation()
-    jumpToPipePage()
   }
 }
 function jumpToNodeEvent(seq) {
@@ -2874,9 +2862,10 @@ function jumpToNodeEvent(seq) {
 }
 function jumpToPipePage() {
   const tk = currentDetailTask()
-  if (!tk || !tk.repo_key) return
-  setRepoFromKey(tk.repo_key)
-  const issueNum = tk.issue_number || ''
+  if (!tk) return
+  const rk = tk.repo_key || currentRepoKey()
+  if (rk) setRepoFromKey(rk)
+  const issueNum = tk.issue_number || tk.number || ''
   app().nav('pipe', issueNum ? String(issueNum) : undefined)
 }
 function setRepoFromKey(repoKeyRaw) {
@@ -2919,7 +2908,10 @@ const DISPATCH_STATUS_LABELS = {
   creating: '创建中',
 }
 function dispatchStatusLabel(status) {
-  return DISPATCH_STATUS_LABELS[String(status || '')] || String(status || '—')
+  const code = String(status || '')
+  const full = 'tasks.dispatch.status_' + code
+  const v = G.I18N.t(full)
+  return (v && v !== full ? v : DISPATCH_STATUS_LABELS[code]) || (code || '—')
 }
 function dispatchTaskOrgId(tk) {
   // 只认 Issue 自己的组织归属；不回退 localStorage，避免跨组织同号议题误读批次。
@@ -3196,7 +3188,7 @@ function renderQaHistory(qaHistory) {
         } else if (result) {
           body = qaResultTextHtml(result)
         } else {
-          body = '<div class="isk-muted isk-qa-small">暂无审查内容</div>'
+          body = '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_content')) + '</div>'
         }
         return (
           '<div class="isk-qa-item' +
@@ -3221,7 +3213,8 @@ function loadPrQa() {
   const hist = tk.qa_history || []
   if (hist.length > 0) {
     prQaHtml.value =
-      renderQaHistory(hist) || '<div class="isk-muted isk-qa-small">暂无审查结果</div>'
+      renderQaHistory(hist) ||
+      '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_result')) + '</div>'
     return
   }
   API()
@@ -3229,7 +3222,8 @@ function loadPrQa() {
     .then(function (data) {
       const result = data.result || data.summary || ''
       if (!result) {
-        prQaHtml.value = '<div class="isk-muted isk-qa-small">暂无审查结果</div>'
+        prQaHtml.value =
+          '<div class="isk-muted isk-qa-small">' + esc(td('qa_no_result')) + '</div>'
         return
       }
       const info = qaVerdict({ status: data.status, result: result })
@@ -3239,7 +3233,8 @@ function loadPrQa() {
       prQaHtml.value = qaBadgeHtml(info) + body
     })
     .catch(function () {
-      prQaHtml.value = '<div class="isk-muted isk-qa-small">加载失败</div>'
+      prQaHtml.value =
+        '<div class="isk-muted isk-qa-small">' + esc(td('load_failed')) + '</div>'
     })
 }
 
@@ -3288,7 +3283,30 @@ const prDetailCrumbs = computed(function () {
     { label: num ? 'PR #' + num : td('detail_title') },
   ]
 })
+function hydrateDetailDescription(tk) {
+  if (!tk || tk.task_description || tk.is_pr_event) return
+  const parts = stripRepoPrefix(tk.repo_key || '').split('/')
+  if (parts.length < 2 || !tk.issue_number) return
+  const taskId = tk.id
+  API()
+    .get(
+      '/issues/' +
+        encodeURIComponent(parts[0]) +
+        '/' +
+        encodeURIComponent(parts[1]) +
+        '/' +
+        tk.issue_number
+    )
+    .then(function (d) {
+      if (!d || !detailView.value || String(detailView.value.id) !== String(taskId)) return
+      const desc = d.task_description || d.body || ''
+      if (desc) detailView.value.task_description = desc
+      if (d.body && !detailView.value.body) detailView.value.body = d.body
+    })
+    .catch(function () {})
+}
 function loadDetailExtras(tk) {
+  hydrateDetailDescription(tk)
   // 附件
   attachments.state = 'loading'
   attachments.list = []
@@ -3336,6 +3354,28 @@ function retryDetailPipeline() {
   const tk = detailTarget.value
   if (tk) loadDetailExtras(tk)
 }
+function onDetailCardClick(e) {
+  const btn = e.target && e.target.closest && e.target.closest('[data-isk-desc-toggle]')
+  if (!btn) return
+  descExpanded.value = !descExpanded.value
+  btn.setAttribute('aria-expanded', descExpanded.value ? 'true' : 'false')
+}
+function syncDescOverflow() {
+  const root = detailCardEl.value
+  const desc = root && root.querySelector('.isk-desc')
+  if (!desc || descExpanded.value) return
+  descOverflow.value = desc.scrollHeight > desc.clientHeight + 1
+}
+watch(
+  detailCardHtml,
+  async function () {
+    descExpanded.value = false
+    descOverflow.value = false
+    await nextTick()
+    syncDescOverflow()
+  },
+  { flush: 'post' }
+)
 // 详情目标变化时刷新异步区
 watch(detailTarget, function (tk) {
   if (tk && !detailView.value) loadDetailExtras(tk) // 列表模式切换选中
@@ -3713,7 +3753,8 @@ function loadAssignees() {
 }
 function modalTitle() {
   if (modal.mode === 'copy') return t('copy.modal_title')
-  if (modal.mode === 'pr') return '介入解决 PR#' + (modal.task ? modal.task.issue_number : '')
+  if (modal.mode === 'pr')
+    return td('pr_intervention.modal_title', { n: modal.task ? modal.task.issue_number : '' })
   if (modal.mode === 'cross') return '⇄ ' + (td('cross_pipeline.modal_title') || '跨流水线移交')
   return t('create.modal_title')
 }
@@ -4432,7 +4473,7 @@ function saveDeployUrl() {
   if (!repo) return
   const url = deployDraft.value.trim()
   if (url && !url.startsWith('http://') && !url.startsWith('https://')) {
-    app().showToast(td('save_failed', { msg: 'URL 必须以 http:// 或 https:// 开头' }))
+    app().showToast(td('save_failed', { msg: G.I18N.t('dashboard.deploy_url_invalid') }))
     return
   }
   API()
@@ -4699,6 +4740,8 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         number: d.number,
         org_id: d.org_id || '',
         title: d.title || '',
+        task_description: d.task_description || d.body || '',
+        body: d.body || d.task_description || '',
         status: d.task_status || 'active',
         task_status: d.task_status || '',
         stage: d.stage || '',
@@ -4889,6 +4932,7 @@ onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
   G.window.addEventListener('grape:session-expired', onSessionExpired)
   G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
+  G.window.addEventListener('resize', syncDescOverflow)
   // Issue #341: 纯数字 param 视为深链 issue_number
   if (
     props.initialParam !== undefined &&
@@ -4921,6 +4965,7 @@ onMounted(function () {
 onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-expired', onSessionExpired)
   G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
+  G.window.removeEventListener('resize', syncDescOverflow)
   disarmLoadWatchdog()
   stopPoll()
   if (deployLongPressTimer) clearTimeout(deployLongPressTimer)
@@ -5274,11 +5319,22 @@ onBeforeUnmount(function () {
   border: none;
   box-shadow: none;
 }
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) {
+  height: auto;
+}
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) > .isk-layout {
+  flex: 0 0 auto;
+}
+.isk:has(> .isk-layout > .isk-list > .wb-table-scroll) > .isk-layout > .isk-list {
+  height: auto;
+  overflow: visible;
+}
 .isk-list > .wb-table-scroll {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
   width: 100%;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: visible;
 }
 .isk-list > .isk-list-emp {
   flex: 1 1 auto;
@@ -5526,9 +5582,6 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-card-rel) {
   position: relative;
 }
-.isk :deep(.isk-card-click) {
-  cursor: pointer;
-}
 .isk :deep(.isk-card-tt) {
   font-size: 12px;
   font-weight: 600;
@@ -5536,6 +5589,9 @@ onBeforeUnmount(function () {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   margin-bottom: 10px;
+}
+.isk :deep(.isk-card-tt[data-isk-noop]) {
+  cursor: default;
 }
 .isk :deep(.isk-row) {
   display: flex;
@@ -5572,6 +5628,32 @@ onBeforeUnmount(function () {
   line-height: 1.5;
   white-space: pre-wrap;
   width: 100%;
+}
+.isk-detail-card :deep(.isk-desc-toggle) {
+  display: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--a, #0071e3);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.isk-detail-card.isk-desc-overflow :deep(.isk-desc-toggle) {
+  display: inline-flex;
+}
+.isk-detail-card :deep(.isk-desc-toggle):hover {
+  text-decoration: underline;
+}
+.isk-detail-card :deep(.isk-desc-toggle-less) {
+  display: none;
+}
+.isk-detail-card.isk-desc-open :deep(.isk-desc-toggle-more) {
+  display: none;
+}
+.isk-detail-card.isk-desc-open :deep(.isk-desc-toggle-less) {
+  display: inline;
 }
 .isk :deep(.isk-link) {
   color: var(--a, #0071e3);
@@ -5704,17 +5786,7 @@ onBeforeUnmount(function () {
   padding: 0 12px;
   font-size: 12px;
 }
-.isk :deep(.isk-contin) {
-  font-size: 11px;
-  color: var(--a, #0071e3);
-  background: rgba(0, 113, 227, 0.06);
-  border-radius: 8px;
-  padding: 6px 10px;
-  margin-bottom: 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+
 /* Issue #539：需求级待审横幅（阶段执行完成 ≠ 需求/生产发布完成） */
 .isk :deep(.isk-review-banner) {
   font-size: 11px;
