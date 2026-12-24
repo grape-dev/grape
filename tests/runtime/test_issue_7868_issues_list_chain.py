@@ -189,6 +189,26 @@ def test_list_events_read_failure_is_distinguishable(env, monkeypatch):
     assert ri._group_read_failed(out) is True
 
 
+def test_group_events_skips_pr_rows_before_parse(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    from src.domains.runtime.agents import failure_info
+    from src.domains.runtime.engine import finish_reason
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO events (seq, issue_id, event_type, agent_type, title, status, "
+            "created_at, entity_type, repo_key, result, failure_info, started_at) "
+            "VALUES (90, '#99', 'pull_request_opened', 'qa', 'PR', 'failed', "
+            "'2026-12-01 00:00:00', 'pull_request', ?, 'boom', ?, NULL)",
+            (RK, '{"error_type":"X"}'))
+
+    def _boom(*_a, **_k):
+        raise AssertionError("pull_request event must not be parsed")
+
+    monkeypatch.setattr(failure_info, "parse_failure_info", _boom)
+    monkeypatch.setattr(finish_reason, "terminal_fields", _boom)
+    assert ri._group_events_by_issue([RK], numbers=["99"]) == {}
+
+
 def test_stage_map_skips_redundant_fallback_when_issue_table_covers_all(env):
     from src.domains.runtime.routes import issues as ri
     with env.conn:
@@ -333,6 +353,27 @@ def test_issue_status_snapshot_not_written_on_write_gen_race(env, monkeypatch):
     assert ri._issue_status_snapshot["ts"] == 0.0, "读窗口写代变化必须作废快照"
     assert ri._issue_status_snapshot["changes"] != 6
     assert 1 not in ri._issue_status_snapshot["data"]
+
+
+def test_issue_status_reuse_write_race_requeries_all_ids(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status) VALUES (1, ?, 11, 'active')",
+            (RK,))
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status) VALUES (2, ?, 12, 'processing')",
+            (RK,))
+    with ri._issue_status_snapshot_lock:
+        ri._issue_status_snapshot.update(
+            {"ts": ri._time_cache.time(), "changes": 7, "data": {1: "active"}})
+    gens = iter([7, 8, 8])
+    monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: next(gens))
+    env.sqls.clear()
+    out = ri._issue_status_by_ids([1, 2])
+    assert out == {1: "active", 2: "processing"}
+    assert ri._issue_status_snapshot["ts"] == 0.0, "补查写代变化必须作废快照"
+    assert len([s for s in env.sqls if "FROM issue" in s]) == 2
 
 
 def test_pr_disposition_invalidates_pr_sub_cache_end_to_end(env, monkeypatch):
@@ -515,6 +556,15 @@ def test_schema_invalidate_wakes_waiters_and_discards_old_flight():
     started = threading.Event()
     release = threading.Event()
 
+    class _SignalingEvent(threading.Event):
+        def __init__(self):
+            super().__init__()
+            self.waiting = threading.Event()
+
+        def wait(self, timeout=None):
+            self.waiting.set()
+            return super().wait(timeout)
+
     class _BlockingCursor:
         cache_scope = "case-7868-invalidate-wake"
 
@@ -549,9 +599,12 @@ def test_schema_invalidate_wakes_waiters_and_discards_old_flight():
     first = threading.Thread(target=_worker)
     first.start()
     assert started.wait(timeout=3), "首个探测未启动"
+    with schema_probe._LOCK:
+        flight = next(iter(schema_probe._COLUMN_INFLIGHT.values()))
+    flight.done = _SignalingEvent()
     second = threading.Thread(target=_worker)
     second.start()
-    time.sleep(0.2)
+    assert flight.done.waiting.wait(timeout=3), "等待者未登记"
     schema_probe.invalidate_schema_cache("case-7868-invalidate-wake")
     second.join(timeout=3)
     assert not second.is_alive(), "失效后等待者必须被唤醒并重新探测"

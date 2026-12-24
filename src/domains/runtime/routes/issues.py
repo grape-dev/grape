@@ -2003,6 +2003,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
     from src.domains.runtime.engine.finish_reason import terminal_fields
 
     def _mapper(r):
+        if len(r) > 9 and r[9] == "pull_request":
+            return None
         iid = r[1]
         item = {
             "seq": r[0], "event_type": r[2], "agent_type": r[3] or "",
@@ -2067,6 +2069,8 @@ def _list_events_by_issue(repo_keys: list[str], numbers=None) -> "IssueEventGrou
     rows, _read_failed, _ctx = fetched
 
     def _mapper(r):
+        if len(r) > 6 and r[6] == "pull_request":
+            return None
         return (
             r[6] if len(r) > 6 else "",
             r[7] if len(r) > 7 else "",
@@ -5947,16 +5951,24 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
     if _reuse and not _missing:
         with _issue_status_snapshot_lock:
             return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
-    _rows: list = []
     _queried = _missing if _reuse else _ids
-    with runtime_read(_rt_db) as c:
-        for _start in range(0, len(_queried), _ISSUE_STATUS_REFRESH_CHUNK):
-            _part = _queried[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
-            c.execute(
-                f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
-                _part)
-            _rows.extend(c.fetchall())
+
+    def _read_status_rows(subset):
+        rows: list = []
+        with runtime_read(_rt_db) as c:
+            for _start in range(0, len(subset), _ISSUE_STATUS_REFRESH_CHUNK):
+                _part = subset[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
+                c.execute(
+                    f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
+                    _part)
+                rows.extend(c.fetchall())
+        return rows
+
+    _rows = _read_status_rows(_queried)
     _total_after = _runtime_status_write_gen()
+    if _reuse and _total_after != _total and _queried != _ids:
+        _rows = _read_status_rows(_ids)
+        _total_after = _runtime_status_write_gen()
     _fresh = {i: None for i in _ids}
     for _r in _rows:
         _fresh[int(_r[0])] = issue_status_text(_r[1])

@@ -207,10 +207,10 @@ def column_exists(cursor, table: str, column: str) -> bool:
     db_epoch = _db_schema_epoch(cursor)
     if scope is None or db_epoch is None:
         return bool(_probe_column_exists(cursor, table, column))
-    generation = schema_cache_generation()
-    key = (scope, generation, db_epoch, str(table), str(column))
     while True:
         with _LOCK:
+            generation = _DDL_GENERATION
+            key = (scope, generation, db_epoch, str(table), str(column))
             if key in _COLUMN_CACHE:
                 return _COLUMN_CACHE[key]
             _flight = _COLUMN_INFLIGHT.get(key)
