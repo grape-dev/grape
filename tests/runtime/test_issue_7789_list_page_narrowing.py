@@ -35,7 +35,7 @@ class _RecordingObs:
         return f"https://obs.example/{key}?Expires={expires}"
 
 
-def test_attachment_batch_with_numbers_queries_only_page_prefixes(monkeypatch):
+def test_attachment_batch_queries_repo_prefix_once(monkeypatch):
     import src.domains.runtime.routes.issues as ri
     import src.domains.runtime.storage as storage_mod
 
@@ -44,11 +44,11 @@ def test_attachment_batch_with_numbers_queries_only_page_prefixes(monkeypatch):
     monkeypatch.setattr(storage_mod, "get_storage", lambda: fake)
     ri._ATTACH_CACHE.clear()
 
-    batch = ri._issue_attachments_batch_uncached([REPO], numbers=["2"])
+    batch = ri._issue_attachments_batch_uncached([REPO])
 
-    assert list(batch) == ["2"]
+    assert sorted(batch) == ISSUE_NUMBERS
     assert len(fake.prefixes) == 1
-    assert fake.prefixes[0].endswith("/2/")
+    assert fake.prefixes[0] == "issue_attachments/own/repo7789/"
 
 
 def test_repo_attachment_map_shared_across_board_columns(monkeypatch):
@@ -153,7 +153,7 @@ def test_repo_list_cache_single_flights_same_key(monkeypatch):
     assert len(out) == 4 and all(r == {"owner": "own/a", "repo": "repo"} for r in out)
 
 
-def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
+def test_paged_list_uses_repo_attachment_map_and_narrows_events_pr(monkeypatch):
     import src.domains.runtime.issues_center as ic
     import src.domains.mgmt.user.org_db as orgdb
     import src.domains.runtime.routes.issues as ri
@@ -183,7 +183,7 @@ def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
     monkeypatch.setattr(ri, "_issue_stage_map",
                         lambda ks, numbers=None, include_detail=False: calls["stage"].append(list(numbers or [])) or {})
     monkeypatch.setattr(ri, "_issue_attachments_batch",
-                        lambda ks, numbers=None: calls["attach"].append(numbers) or {})
+                        lambda ks: calls["attach"].append(None) or {})
     monkeypatch.setattr(ri, "_repo_scene_options", lambda o, r, q="": [])
     monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
     monkeypatch.setattr(ic, "_build_creator_filter", lambda a, clauses, params: None)
@@ -264,7 +264,7 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
     ]
 
 
-def test_attachment_batch_local_backend_narrows_to_page_dirs(tmp_path, monkeypatch):
+def test_attachment_batch_local_backend_returns_repo_map(tmp_path, monkeypatch):
     import src.domains.runtime.issues_center as ic
     import src.domains.runtime.routes.issues as ri
     import src.domains.runtime.storage as storage_mod
@@ -278,9 +278,10 @@ def test_attachment_batch_local_backend_narrows_to_page_dirs(tmp_path, monkeypat
     monkeypatch.setattr(ic, "_attach_base_dir", lambda owner, rname, num="": str(base))
     ri._ATTACH_CACHE.clear()
 
-    batch = ri._issue_attachments_batch_uncached(["gitcode:own/repo7789"], numbers=["2"])
+    batch = ri._issue_attachments_batch_uncached(["gitcode:own/repo7789"])
 
-    assert list(batch) == ["2"]
+    assert sorted(batch) == ["1", "2"]
+    assert [it["filename"] for it in batch["1"]] == ["a.md"]
     assert [it["filename"] for it in batch["2"]] == ["b.md"]
 
 
@@ -426,3 +427,25 @@ def test_basic_fields_bypasses_stale_list_cache(monkeypatch):
     second = ri.list_repo_issues("own", "repo7789basic", **params)
     assert second["issues"][0]["status"] == "pending_review"
     assert state["calls"] == 2
+
+
+def test_attachment_batch_timeout_warns_and_serves_uncached(monkeypatch, caplog):
+    import src.domains.runtime.routes.issues as ri
+
+    ri._ATTACH_CACHE.clear()
+    key = (tuple(sorted([REPO])),)
+    ri._ATTACH_INFLIGHT[key] = {
+        "event": threading.Event(), "result": None, "error": None}
+    monkeypatch.setattr(ri, "_ATTACH_FLIGHT_WAIT_SECONDS", 0.01)
+    calls = []
+
+    def _fresh(ks):
+        calls.append(list(ks))
+        return {"2": [{"filename": "f.md", "url": "u", "size": 1, "is_image": False}]}
+
+    monkeypatch.setattr(ri, "_issue_attachments_batch_uncached", _fresh)
+    out = ri._issue_attachments_batch([REPO])
+    assert list(out) == ["2"]
+    assert calls == [[REPO]]
+    assert "timed out" in caplog.text
+    ri._ATTACH_INFLIGHT.pop(key, None)

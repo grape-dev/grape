@@ -65,6 +65,48 @@ def conn():
     c.close()
 
 
+def _flush_summary(c, repo_keys, pr_number=0):
+    scopes = S._scopes_of(repo_keys)
+    aliases = S._aliases_by_scope(repo_keys)
+    S.ensure_schema(c)
+    changed = []
+    for scope in scopes:
+        alias_keys = aliases.get(scope)
+        scope_sql, params = S._scope_predicate(scope, aliases=alias_keys)
+        c.execute(
+            f"SELECT repo_key, issue_id FROM {S.DIRTY_TABLE} WHERE {scope_sql}", params)
+        rows = c.fetchall() or []
+        targets = set()
+        for raw_rk, iid in rows:
+            n = S.parse_pr_number_from_issue_id(iid)
+            if n > 0 and (not pr_number or n == int(pr_number)):
+                targets.add(n)
+        c.execute(f"SELECT initialized FROM {S.STATE_TABLE} WHERE repo_key=?", (scope,))
+        st = c.fetchone()
+        initialized = bool(st and int(st[0] or 0))
+        did_change = False
+        if not initialized:
+            S.backfill_repo_summaries(c, scope, aliases=alias_keys)
+            did_change = True
+            c.execute(f"DELETE FROM {S.DIRTY_TABLE} WHERE {scope_sql}", params)
+            targets = set()
+        for n in sorted(targets):
+            S.rebuild_pr_summary(c, scope, n, aliases=alias_keys)
+            did_change = True
+        if did_change:
+            if targets:
+                for raw_rk, iid in rows:
+                    if S.parse_pr_number_from_issue_id(iid) in targets:
+                        c.execute(
+                            f"DELETE FROM {S.DIRTY_TABLE} WHERE repo_key=? AND issue_id=?",
+                            (raw_rk, iid))
+            c.execute(
+                f"UPDATE {S.STATE_TABLE} SET generation=generation+1 WHERE repo_key=?",
+                (scope,))
+            changed.append(scope)
+    return changed
+
+
 def _insert(conn, status="completed", result="", payload=None, type_="a2a_event"):
     cur = conn.cursor()
     cur.execute(
@@ -80,7 +122,7 @@ def test_one_summary_row_independent_of_event_volume(conn):
     for i in range(50):
         _insert(conn, "completed", f"ok-{i}")
     cur = conn.cursor()
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     rows = S.fetch_full_rows(cur, [RK])
     assert len(rows) == 1
@@ -92,7 +134,7 @@ def test_one_summary_row_independent_of_event_volume(conn):
     # Doubling event volume keeps the summary row count at one (O(PR), not O(events)).
     for i in range(50):
         _insert(conn, "completed", f"extra-{i}")
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     rows2 = S.fetch_full_rows(cur, [RK])
     assert len(rows2) == 1
@@ -104,7 +146,7 @@ def test_one_summary_row_independent_of_event_volume(conn):
 def test_update_status_and_disposition_refresh_card(conn):
     fail_seq = _insert(conn, "failed", "boom", payload={"head_sha": "abc1234"})
     cur = conn.cursor()
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     row = S.fetch_full_rows(cur, [RK])[0]
     assert row[5] == "failed"
@@ -116,7 +158,7 @@ def test_update_status_and_disposition_refresh_card(conn):
         "VALUES (?,?,?,?)", ("d1", RK, PR, fail_seq))
     conn.commit()
     S.mark_pr_subscription_dirty(cur, RK, f"#pr_{PR}")
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     row = S.fetch_full_rows(cur, [RK])[0]
     assert row[5] == "disposed"
@@ -125,12 +167,12 @@ def test_update_status_and_disposition_refresh_card(conn):
 def test_deleted_pr_event_removes_summary(conn):
     _insert(conn, "completed", "ok")
     cur = conn.cursor()
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     assert len(S.fetch_full_rows(cur, [RK])) == 1
     conn.execute("DELETE FROM events WHERE repo_key=?", (RK,))
     conn.commit()
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     assert S.fetch_full_rows(cur, [RK]) == []
 
@@ -187,6 +229,35 @@ def test_scope_batches_are_bounded_and_resumable(conn):
     cur.execute(f"SELECT COUNT(*) FROM {S.CARD_TABLE}")
     assert cur.fetchone()[0] == 7
 
+
+
+def test_initialization_scans_missing_scope_only_once(conn, monkeypatch):
+    cur = conn.cursor()
+    rk = "gitcode:test/init-once"
+    for pr in range(1, 4):
+        cur.execute(
+            "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title, "
+            "status, result, scene_id, payload) VALUES (?,?,?,?,?,?,?,?,?)",
+            (rk, f"#pr_{pr}_s", "a2a_event", "qa", f"title-{pr}", "completed",
+             "", SCENE, "{}"))
+    conn.commit()
+    scope = S.repo_scope(rk)
+    S._INIT_QUEUES.pop(scope, None)
+    calls = []
+    orig = S._missing_card_pr_numbers
+
+    def _scan(c, sc, aliases):
+        calls.append(sc)
+        return orig(c, sc, aliases)
+
+    monkeypatch.setattr(S, "_missing_card_pr_numbers", _scan)
+    for _ in range(3):
+        out = S.initialize_scope_batch(cur, scope, max_prs=1)
+        conn.commit()
+    assert out["done"] is True
+    assert calls == [scope]
+    cur.execute(f"SELECT COUNT(*) FROM {S.CARD_TABLE} WHERE repo_key=?", (scope,))
+    assert cur.fetchone()[0] == 3
 
 def test_maintenance_drain_batch_initializes_then_drains_dirty(conn, monkeypatch):
     import threading
@@ -290,7 +361,7 @@ def test_flush_backfills_existing_schema_when_state_uninitialized(conn):
     c = conn.cursor()
     conn.execute("DELETE FROM grape_t_pr_subscription_state WHERE repo_key=?", ("test/i7799",))
     conn.commit()
-    S.flush_pr_subscription_summary(c, [RK])
+    _flush_summary(c, [RK])
     conn.commit()
     rows = S.fetch_full_rows(c, [RK])
     assert [int(r[1]) for r in rows] == [7820]
@@ -306,7 +377,7 @@ def test_multi_key_alias_merges_history_and_disposition(conn):
         "VALUES (?,?,?,?)", ("d-alias-1", RK_ALIAS, PR, fail_seq))
     conn.commit()
     S.mark_pr_subscription_dirty(cur, RK_ALIAS, f"#pr_{PR}")
-    S.flush_pr_subscription_summary(cur, [RK, RK_ALIAS])
+    _flush_summary(cur, [RK, RK_ALIAS])
     conn.commit()
     rows = S.fetch_full_rows(cur, [RK])
     assert len(rows) == 1, "same logical repo aliases must collapse to one card"
@@ -321,7 +392,7 @@ def test_q_matches_literal_substring_not_like_wildcards(conn):
     _insert_under(conn, RK, 7833, "completed", title="100%_done")
     _insert_under(conn, RK, 7834, "completed", title="100x_done")
     cur = conn.cursor()
-    S.flush_pr_subscription_summary(cur, [RK])
+    _flush_summary(cur, [RK])
     conn.commit()
     assert S.count_light_rows(cur, [RK], q="abc_def") == 1
     assert [int(r[1]) for r in S.fetch_light_rows(cur, [RK], q="abc_def")] == [7831]

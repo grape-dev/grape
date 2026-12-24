@@ -1,7 +1,8 @@
 # Issue #7789 — Tasks
 
-- [x] T1 add page-number filter to `_issue_attachments_batch*`
-- [x] T2 add light mode and multi-PR SQL narrowing to `_query_pr_subscription_events`
-- [x] T3 wire page narrowing + `fields=basic` projection into `list_repo_issues`
-- [x] T4 add regression tests
-- [x] T5 regenerate OpenAPI contract artifact and update issues API docs
+- [x] T1 repository-level attachment batch map with shared cache and timeout fallback
+- [x] T2 light mode and multi-PR SQL narrowing in `_query_pr_subscription_events`
+- [x] T3 summary window + page-only PR hydration + `fields=basic` projection
+- [x] T4 background summary maintenance, lease, bounded initialization batches
+- [x] T5 observability wiring and numeric-source documentation
+- [x] T6 regression tests and OpenAPI contract artifact refresh

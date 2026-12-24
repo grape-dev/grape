@@ -4,9 +4,9 @@ The issue-center list route used to scan every PR-subscription event row for a
 repo (with the full ``payload`` column) on each cache miss and aggregate in
 Python.  This module keeps one compact per-(repo scope, pr_number) summary row
 containing only the data the list/detail card needs, maintained from event
-writes via a small dirty queue.  Read requests flush pending dirty PRs and then
-read O(page) summary rows without touching the events table or its payload
-column.
+writes via a small dirty queue.  Read requests only read materialized rows (O(page)); a background maintenance
+thread drains the dirty queue and initialization work without holding request
+threads or the runtime write lock.
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import os
 import threading
 
 from src.kernel.config import log
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 from src.domains.runtime.pr_event_helpers import (
     _pr_event_scene,
     _pr_json_dict,
@@ -414,9 +416,8 @@ def _pr_state_from_types(types: set) -> str:
     return ""
 
 
-def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
+def _rebuild_pr_summary_impl(c, repo_key_or_scope: str, pr_number: int,
                        aliases: list[str] | None = None) -> None:
-    """Recompute one PR summary across all alias keys of its logical repo scope."""
     pr_number = int(pr_number)
     if pr_number <= 0:
         return
@@ -527,6 +528,16 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
                 raise _ins_exc
 
 
+
+def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
+                       aliases: list[str] | None = None) -> None:
+    """Recompute one PR summary across all alias keys of its logical repo scope."""
+    with feature_span("pr_summary.rebuild", {"operation": "rebuild"}), \
+            feature_profile({"feature": "pr_summary", "operation": "rebuild"}):
+        _rebuild_pr_summary_impl(c, repo_key_or_scope, pr_number, aliases=aliases)
+
+
+
 def backfill_repo_summaries(c, repo_key_or_scope: str,
                             aliases: list[str] | None = None) -> int:
     """Build all PR summaries for one repo scope once; returns number of PRs built."""
@@ -558,55 +569,6 @@ def backfill_repo_summaries(c, repo_key_or_scope: str,
     return len(pr_nums)
 
 
-def flush_pr_subscription_summary(c, repo_keys: list[str], pr_number: int = 0) -> list[str]:
-    """Flush dirty PR rows for repo_keys; also initializes a repo once if needed.
-    Returns repo scopes that had any summary change (generation bumped)."""
-    scopes = _scopes_of(repo_keys)
-    if not scopes:
-        return []
-    aliases_by_scope = _aliases_by_scope(repo_keys)
-    ensure_schema(c)
-    changed: list[str] = []
-    for scope in scopes:
-        alias_keys = aliases_by_scope.get(scope)
-        scope_sql, scope_params = _scope_predicate(scope, aliases=alias_keys)
-        c.execute(
-            f"SELECT repo_key, issue_id FROM {DIRTY_TABLE} WHERE {scope_sql}",
-            scope_params)
-        dirty_rows = c.fetchall() or []
-        target_prs = set()
-        for _raw_rk, iid in dirty_rows:
-            n = parse_pr_number_from_issue_id(iid)
-            if n > 0 and (not pr_number or n == int(pr_number)):
-                target_prs.add(n)
-        c.execute(f"SELECT initialized FROM {STATE_TABLE} WHERE repo_key=?", (scope,))
-        st = c.fetchone()
-        initialized = bool(st and int(st[0] or 0))
-        did_change = False
-        if not initialized:
-            backfill_repo_summaries(c, scope, aliases=alias_keys)
-            did_change = True
-            # Backfill reflects current events; stale dirty rows add nothing.
-            c.execute(f"DELETE FROM {DIRTY_TABLE} WHERE {scope_sql}", scope_params)
-            target_prs = set()
-        for n in sorted(target_prs):
-            rebuild_pr_summary(c, scope, n, aliases=alias_keys)
-            did_change = True
-        if did_change:
-            if target_prs:
-                for raw_rk, iid in dirty_rows:
-                    if parse_pr_number_from_issue_id(iid) in target_prs:
-                        c.execute(
-                            f"DELETE FROM {DIRTY_TABLE} WHERE repo_key=? AND issue_id=?",
-                            (raw_rk, iid))
-            c.execute(
-                f"UPDATE {STATE_TABLE} SET generation=generation+1 WHERE repo_key=?",
-                (scope,))
-            changed.append(scope)
-    return changed
-
-
-
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
@@ -627,6 +589,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+#: docs/issue-7789/numeric-basis.md
 _MAINT_BATCH_PR_LIMIT = _env_int("GRAPE_PR_SUMMARY_MAINT_BATCH", 8)
 _MAINT_IDLE_SECONDS = _env_float("GRAPE_PR_SUMMARY_MAINT_IDLE", 1.0)
 _MAINT_PAUSE_SECONDS = _env_float("GRAPE_PR_SUMMARY_MAINT_PAUSE", 0.2)
@@ -640,6 +603,8 @@ _MAINT_THREAD = None
 _MAINT_PENDING: list[str] = []
 _MAINT_PENDING_SET: set[str] = set()
 _MAINT_LAST_SCOPE = ""
+_INIT_QUEUES: dict[str, list[int]] = {}
+_INIT_QUEUES_LOCK = threading.Lock()
 
 
 def _maintenance_running() -> bool:
@@ -720,13 +685,27 @@ def initialize_scope_batch(c, scope: str, aliases: list[str] | None = None,
                            max_prs: int = 0) -> dict:
     limit = max(1, int(max_prs or _MAINT_BATCH_PR_LIMIT))
     aliases = aliases or scope_alias_keys(scope)
-    missing = _missing_card_pr_numbers(c, scope, aliases)
-    if not missing:
+    with _INIT_QUEUES_LOCK:
+        pending = _INIT_QUEUES.get(scope)
+        if pending is None:
+            pending = _missing_card_pr_numbers(c, scope, aliases)
+            _INIT_QUEUES[scope] = pending
+    if not pending:
+        with _INIT_QUEUES_LOCK:
+            _INIT_QUEUES.pop(scope, None)
         _mark_scope_initialized(c, scope)
         return {"changed": True, "done": True}
-    for n in missing[:limit]:
+    batch = pending[:limit]
+    for n in batch:
         rebuild_pr_summary(c, scope, n, aliases=aliases)
-    if len(missing) <= limit:
+    with _INIT_QUEUES_LOCK:
+        queue = _INIT_QUEUES.get(scope)
+        if queue is not None and queue[:len(batch)] == batch:
+            del queue[:len(batch)]
+        remaining = len(queue) if queue is not None else 0
+        if remaining <= 0:
+            _INIT_QUEUES.pop(scope, None)
+    if remaining <= 0:
         _mark_scope_initialized(c, scope)
         return {"changed": True, "done": True}
     return {"changed": True, "done": False}
@@ -786,7 +765,7 @@ def _next_dirty_scope(c) -> str:
     return scopes[0]
 
 
-def drain_pr_summary_maintenance_once() -> bool:
+def _drain_pr_summary_maintenance_once_impl() -> bool:
     from src.kernel.owner_db import db_pair
     rt_db, rt_lock = db_pair("runtime")
     with rt_lock:
@@ -821,6 +800,12 @@ def drain_pr_summary_maintenance_once() -> bool:
             except Exception as exc:
                 log.debug(f"pr_subscription_summary: maint cursor close failed: {exc}")
 
+
+
+def drain_pr_summary_maintenance_once() -> bool:
+    with feature_span("pr_summary.maintain", {"operation": "drain"}), \
+            feature_profile({"feature": "pr_summary", "operation": "maintain"}):
+        return _drain_pr_summary_maintenance_once_impl()
 
 def _maintenance_lease_acquire() -> bool:
     try:
@@ -960,28 +945,6 @@ def count_light_rows(c, repo_keys: list[str], pr_number: int = 0,
     c.execute(f"SELECT COUNT(*) FROM {CARD_TABLE} WHERE {where}", params)
     row = c.fetchone()
     return int(row[0] or 0) if row else 0
-
-
-def fetch_payload(c, repo_key: str, pr_number: int) -> dict:
-    scope = repo_scope(repo_key)
-    if not scope:
-        return {}
-    c.execute(
-        f"SELECT payload_json, event_count, latest_seq, latest_title, latest_status, "
-        f"card_status, latest_created_at FROM {CARD_TABLE} WHERE repo_key=? AND pr_number=?",
-        (scope, int(pr_number)))
-    row = c.fetchone()
-    if not row:
-        return {}
-    try:
-        meta = json.loads(row[0] or "{}")
-    except Exception as exc:
-        log.debug(f"pr_subscription_summary: payload json parse failed: {exc}")
-        meta = {}
-    meta["_event_count"] = int(row[1] or 0)
-    meta["_latest_seq"] = int(row[2] or 0)
-    meta["_card_status"] = row[5] or ""
-    return meta
 
 
 def migration_ensure(conn=None) -> None:
@@ -1152,11 +1115,3 @@ def cache_state(c, repo_keys: list[str]) -> dict:
         "generation": int(row[0] or 0),
         "initialized": int(row[1] or 0) >= len(scopes),
     }
-
-
-def repo_generation(c, repo_keys: list[str]) -> int:
-    return int(cache_state(c, repo_keys).get("generation") or 0)
-
-
-def has_dirty(c, repo_keys: list[str]) -> bool:
-    return bool(cache_state(c, repo_keys).get("dirty"))

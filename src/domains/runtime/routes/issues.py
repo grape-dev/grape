@@ -42,6 +42,8 @@ from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 from src.kernel.db_errors import DB_ERRORS
 from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
@@ -968,6 +970,7 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
                     f"ORDER BY id ASC", repo_keys)
             _review_rows = c.fetchall()
         except Exception:
+            log.warning("issues: PR review rows query failed", exc_info=True)
             degraded = True
         try:
             if len(pr_numbers) <= _PR_SUMMARY_DETAIL_QUERY_MAX_PRS:
@@ -1074,46 +1077,21 @@ def _build_pr_cards_from_summary(rows: list, repo_keys: list[str],
             scene_filter=scene_filter, event_seq=event_seq)
         if _task_status == "failed" and _diag.get("disposed"):
             _task_status = "disposed"
-        items.append({
-            "id": -pr_num,
-            "issue_number": pr_num,
-            "number": pr_num,
-            "state": "closed" if _task_status in ("completed", "cancelled", "disposed") else "open",
-            "incomplete": False,
-            "title": ev.get("title") or "",
-            "task_description": "",
-            "conversation_id": "",
-            "status": _task_status,
-            "completed_reason": "",
-            "created_at": ev.get("created_at") or "",
-            "completed_at": "",
-            "is_subtask_mode": 0,
-            "parent_issue_number": 0,
-            "parent_issue_id": "",
-            "scene_id": "",
-            "scene_name": "",
-            "scene_source": "",
-            "stage": "",
-            "is_running": _status == "running",
-            "agent_statuses": [],
-            "repo_key": repo_keys[0] if repo_keys else "",
-            "is_pr_event": True,
-            "pr_seq": ev.get("seq"),
-            "qa_history": [{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
-            "events_count": int(r[7] or 0),
-            "latest_event": {"seq": ev.get("seq"), "status": ev.get("status"),
-                             "title": ev.get("title"), "created_at": ev.get("created_at")},
-            "assignee": ev.get("actor") or "",
-            "assignee_nickname": _actor_nick_map.get(str(ev.get("actor") or "").strip().lower(), ""),
-            "review_point": {
+        items.append(_pr_subscription_card(
+            pr_num, ev, task_status=_task_status,
+            repo_key=repo_keys[0] if repo_keys else "",
+            event_counts={str(pr_num): int(r[7] or 0)},
+            qa_history=[{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
+            assignee_nickname=_actor_nick_map.get(str(ev.get("actor") or "").strip().lower(), ""),
+            review_point={
                 "status": "pending_review" if _in_place else "",
                 "references": (_rev.get("references") or "") if _in_place else "",
             },
-            "review_status": _review_status,
-            "diagnosis": _diag,
-            "disposed": bool(_diag.get("disposed")),
-            "failure_events": _diag.get("failure_events", []),
-        })
+            review_status=_review_status,
+            diagnosis=_diag,
+            disposed=bool(_diag.get("disposed")),
+            failure_events=_diag.get("failure_events", []),
+        ))
     return items, degraded
 
 
@@ -1176,10 +1154,12 @@ class _PrSummaryNotReady(RuntimeError):
 
 
 def _pr_summary_ready_query(repo_keys: list[str], fn):
-    if not _pr_summary_ready(repo_keys):
-        raise _PrSummaryNotReady("PR summary not initialized")
-    with runtime_read(_rt_db) as c:
-        return fn(c, _pr_summary)
+    with feature_span("pr_summary.read", {"operation": "ready_query"}), \
+            feature_profile({"feature": "pr_summary", "operation": "read"}):
+        if not _pr_summary_ready(repo_keys):
+            raise _PrSummaryNotReady("PR summary not initialized")
+        with runtime_read(_rt_db) as c:
+            return fn(c, _pr_summary)
 
 
 def _load_pr_summary_light_window(repo_keys: list[str], q: str, statuses_set: set,
@@ -1227,7 +1207,44 @@ def _hydrate_pr_cards_by_numbers(repo_keys: list[str], pr_numbers: list[int],
     return _pr_summary_single_flight(_key, _go, copy_result=True)
 
 
+def _finalize_pr_page_cards(stubs: list[dict], repo_keys: list[str], basic: bool) -> list[dict]:
+    if basic:
+        out: list[dict] = []
+        for stub in stubs:
+            status = stub.get("status") or ""
+            out.append({
+                "number": int(stub.get("issue_number") or 0),
+                "title": stub.get("title") or "",
+                "state": "closed" if status in ("completed", "cancelled", "disposed") else "open",
+                "status": status,
+                "is_pr_event": True,
+            })
+        return out
+    card_map = _hydrate_pr_cards_by_numbers(
+        repo_keys, [int(it.get("issue_number") or 0) for it in stubs])
+    out = []
+    for stub in stubs:
+        num = int(stub.get("issue_number") or 0)
+        card = card_map.get(num)
+        if card is None:
+            raise RuntimeError(f"summary hydrate missing PR #{num}")
+        card.setdefault("attachments", [])
+        card.setdefault("creator", "")
+        out.append(card)
+    return out
+
+
 def _query_pr_subscription_events_via_summary(repo_keys: list[str], scene_filter: str = "",
+                                              event_seq: int = 0, pr_number: int = 0,
+                                              cache: bool = False):
+    with feature_span("pr_summary.read", {"operation": "full"}), \
+            feature_profile({"feature": "pr_summary", "operation": "read"}):
+        return _query_pr_subscription_events_via_summary_impl(
+            repo_keys, scene_filter=scene_filter, event_seq=event_seq,
+            pr_number=pr_number, cache=cache)
+
+
+def _query_pr_subscription_events_via_summary_impl(repo_keys: list[str], scene_filter: str = "",
                                               event_seq: int = 0, pr_number: int = 0,
                                               cache: bool = False):
     """Materialized fast path; returns ``(items, handled)``.
@@ -1299,12 +1316,12 @@ def _pr_subscription_card(pr_num: int, ev: dict, *, task_status: str,
         "number": pr_num,
         "state": "closed" if task_status in ("completed", "cancelled", "disposed") else "open",
         "incomplete": False,
-        "title": ev["title"],
+        "title": ev.get("title") or "",
         "task_description": "",
         "conversation_id": "",
         "status": task_status,
         "completed_reason": "",
-        "created_at": ev["created_at"],
+        "created_at": ev.get("created_at") or "",
         "completed_at": "",
         "is_subtask_mode": 0,
         "parent_issue_number": 0,
@@ -1317,12 +1334,12 @@ def _pr_subscription_card(pr_num: int, ev: dict, *, task_status: str,
         "agent_statuses": [],
         "repo_key": repo_key,
         "is_pr_event": True,
-        "pr_seq": ev["seq"],
+        "pr_seq": ev.get("seq"),
         "qa_history": qa_history,
         "events_count": event_counts.get(str(pr_num), 0),
-        "latest_event": {"seq": ev["seq"], "status": ev["status"],
-                         "title": ev["title"], "created_at": ev["created_at"]},
-        "assignee": ev["actor"],
+        "latest_event": {"seq": ev.get("seq"), "status": ev.get("status"),
+                         "title": ev.get("title") or "", "created_at": ev.get("created_at") or ""},
+        "assignee": ev.get("actor") or "",
         "assignee_nickname": assignee_nickname,
         "review_point": review_point,
         "review_status": review_status,
@@ -2728,6 +2745,8 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
 # temporary_url 有效期 7 天，缓存 15 秒既不会让新附件不可见，又能把并发打回 1 次。
 # 锁内 double-check：避免 6 个线程同时 miss 后各自去枚举（缓存击穿）。
 # （此缓存层曾在 clarify to_thread 提交中被误删，QA G1 判 BLOCKED；此处恢复。）
+#: docs/issue-7789/numeric-basis.md
+_ATTACH_FLIGHT_WAIT_SECONDS = _env_float("GRAPE_ISSUE_ATTACH_FLIGHT_TIMEOUT", 5.0)
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
 _ATTACH_TTL = 15.0
@@ -2762,29 +2781,14 @@ def _issue_attachment_targets(repo_keys: list[str]) -> list[tuple[str, str]]:
     return out
 
 
-def _normalized_attachment_numbers(numbers) -> "tuple[str, ...] | None":
-    """Normalize an optional issue-number page filter for attachment batch reads."""
-    if numbers is None:
-        return None
-    return tuple(sorted({str(n).strip() for n in numbers if str(n or "").strip()}))
-
-
 _ATTACH_INFLIGHT: dict[tuple, dict] = {}
 
 
-def _issue_attachments_batch(repo_keys: list[str], numbers=None) -> dict[str, list[dict]]:
-    """仓库级附件清单（按 (repo_keys, numbers) 单飞，不跨 key 串行）。
-
-    旧实现把 OBS/本地枚举包在进程级 _ATTACH_LOCK 里：任意一个（可能是慢网络
-    或超时的）仓库枚举都会卡住同进程所有需求列表请求。这里把锁缩到缓存/单飞
-    表登记，枚举在锁外执行；同 key 并发请求只跑一次，不同 key 互不阻塞。
-    """
+def _issue_attachments_batch(repo_keys: list[str]) -> dict[str, list[dict]]:
+    """仓库级附件清单（按 repo_keys 单飞，不跨 key 串行）。"""
     import copy as _copy
     import time as _time
-    _nums = _normalized_attachment_numbers(numbers)
-    _ck = (tuple(sorted(repo_keys or [])), _nums)
-    if _nums is not None and not _nums:
-        return {}
+    _ck = (tuple(sorted(repo_keys or [])),)
     _now = _time.time()
     _hit = _ATTACH_CACHE.get(_ck)
     if _hit and (_now - _hit[0]) < _ATTACH_TTL:
@@ -2802,14 +2806,17 @@ def _issue_attachments_batch(repo_keys: list[str], numbers=None) -> dict[str, li
             _ATTACH_INFLIGHT[_ck] = flight
             leader = True
     if not leader:
-        flight["event"].wait(timeout=20.0)
+        flight["event"].wait(timeout=_ATTACH_FLIGHT_WAIT_SECONDS)
         if flight.get("error") is not None:
             raise flight["error"]
         if flight.get("result") is None:
-            return {}
+            log.warning(
+                f"issues: attachment batch single-flight timed out after "
+                f"{_ATTACH_FLIGHT_WAIT_SECONDS}s; serving uncached")
+            return _issue_attachments_batch_uncached(repo_keys)
         return _copy.deepcopy(flight["result"])
     try:
-        _fresh = _issue_attachments_batch_uncached(repo_keys, numbers=_nums)
+        _fresh = _issue_attachments_batch_uncached(repo_keys)
         with _ATTACH_LOCK:
             _ATTACH_CACHE[_ck] = (_now, _copy.deepcopy(_fresh))
             if len(_ATTACH_CACHE) > 32:
@@ -2826,22 +2833,8 @@ def _issue_attachments_batch(repo_keys: list[str], numbers=None) -> dict[str, li
         flight["event"].set()
 
 
-def _issue_attachments_batch_uncached(repo_keys: list[str], numbers=None) -> dict[str, list[dict]]:
-    """Issue #648 性能修复：按仓库前缀一次 ListObjects 拉全量附件清单，内存按 issue 编号分组。
-
-    原实现（_issue_attachments）逐卡调一次 OBS list（~16-110ms），几百卡串行 = 十几秒，
-    是需求中心列表接口慢的根因（#648 引入）。OBS/本地两种后端均走 storage 一次前缀枚举。
-    返回 {issue_number_str: [ {filename,url,size,is_image}, ... ]}，无附件的编号不在 map 中。
-    分页 cursor 循环拉全量（OBS 单次 max_keys=1000）。
-
-    Issue #7033：候选 repo_key 先经 `_issue_attachment_targets` 归并为唯一存储前缀，
-    多平台别名不再重复枚举同一批对象；附件判据走 `_attach_filename`，与清单接口同口径。
-    Issue #7789：`numbers` 非 None 时只枚举当前页编号的附件前缀（OBS）/子目录（本地），
-    分页列表不再扫全仓附件前缀。
-    """
-    _nums = _normalized_attachment_numbers(numbers)
-    if _nums is not None and not _nums:
-        return {}
+def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[dict]]:
+    """按仓库前缀一次 ListObjects 拉全量附件清单，内存按 issue 编号分组。"""
     result: dict[str, list[dict]] = {}
     for owner, rname in _issue_attachment_targets(repo_keys):
         try:
@@ -2857,8 +2850,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str], numbers=None) -> dic
                 prefix_key = _attach_obs_key(owner, rname, "", "").rstrip("/")
                 _prefix = prefix_key.rsplit("issue_attachments/", 1)[-1]
                 _prefix = f"issue_attachments/{_prefix}".rstrip("/") + "/"
-                _prefixes = ([_prefix] if _nums is None
-                             else [f"{_prefix}{_n}/" for _n in _nums])
+                _prefixes = [_prefix]
                 _items: list[dict] = []
                 for _list_prefix in _prefixes:
                     _cursor: str | None = ""
@@ -2889,8 +2881,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str], numbers=None) -> dic
                 from src.domains.runtime.issues_center import _attach_base_dir, _attach_url
                 base = _attach_base_dir(owner, rname, "")
                 if _os.path.isdir(base):
-                    _entries = (_os.listdir(base) if _nums is None
-                                else [n for n in _nums if _os.path.isdir(_os.path.join(base, n))])
+                    _entries = _os.listdir(base)
                     for num in _entries:
                         d = _os.path.join(base, num)
                         if not _os.path.isdir(d):
@@ -6909,29 +6900,7 @@ def list_repo_issues(owner: str, repo: str,
                     _page = _merged[min(_offset, _pr_count_total):][:per_page]
                     _page_issues_out = [it for it in _page if not it.get("is_pr_event")]
                     _page_pr_stubs = [it for it in _page if it.get("is_pr_event")]
-                    if _basic:
-                        _page_pr_out: list[dict] = []
-                        for _stub in _page_pr_stubs:
-                            _st = _stub.get("status") or ""
-                            _page_pr_out.append({
-                                "number": int(_stub.get("issue_number") or 0),
-                                "title": _stub.get("title") or "",
-                                "state": "closed" if _st in ("completed", "cancelled", "disposed") else "open",
-                                "status": _st,
-                                "is_pr_event": True,
-                            })
-                    else:
-                        _card_map = _hydrate_pr_cards_by_numbers(
-                            repo_keys, [int(_it.get("issue_number") or 0) for _it in _page_pr_stubs])
-                        _page_pr_out: list[dict] = []
-                        for _stub in _page_pr_stubs:
-                            _num = int(_stub.get("issue_number") or 0)
-                            _card = _card_map.get(_num)
-                            if _card is None:
-                                raise RuntimeError(f"summary hydrate missing PR #{_num}")
-                            _card.setdefault("attachments", [])
-                            _card.setdefault("creator", "")
-                            _page_pr_out.append(_card)
+                    _page_pr_out = _finalize_pr_page_cards(_page_pr_stubs, repo_keys, _basic)
                     issues = _page_issues_out
                     _page_pr = _page_pr_out
                     _page_row_count = len(_page)
@@ -6988,29 +6957,7 @@ def list_repo_issues(owner: str, repo: str,
                             _page_issues_out.append(_it)
                         else:
                             _page_pr_stubs.append(_it)
-                    if _basic:
-                        _page_pr_out = []
-                        for _stub in _page_pr_stubs:
-                            _st = _stub.get("status") or ""
-                            _page_pr_out.append({
-                                "number": int(_stub.get("issue_number") or 0),
-                                "title": _stub.get("title") or "",
-                                "state": "closed" if _st in ("completed", "cancelled", "disposed") else "open",
-                                "status": _st,
-                                "is_pr_event": True,
-                            })
-                    else:
-                        _card_map = _hydrate_pr_cards_by_numbers(
-                            repo_keys, [int(_it.get("issue_number") or 0) for _it in _page_pr_stubs])
-                        _page_pr_out = []
-                        for _stub in _page_pr_stubs:
-                            _num = int(_stub.get("issue_number") or 0)
-                            _card = _card_map.get(_num)
-                            if _card is None:
-                                raise RuntimeError(f"summary hydrate missing PR #{_num}")
-                            _card.setdefault("attachments", [])
-                            _card.setdefault("creator", "")
-                            _page_pr_out.append(_card)
+                    _page_pr_out = _finalize_pr_page_cards(_page_pr_stubs, repo_keys, _basic)
                     issues = _page_issues_out
                     _page_pr = _page_pr_out
                     _page_row_count = len(issues) + len(_page_pr)

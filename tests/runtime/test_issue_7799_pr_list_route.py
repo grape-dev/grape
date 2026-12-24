@@ -23,6 +23,48 @@ RK = "gitcode:org/i7799"
 RK_ALIAS = "github:org/i7799"
 REPO_KEYS = [RK, RK_ALIAS]
 
+def _flush_summary(c, repo_keys, pr_number=0):
+    scopes = S._scopes_of(repo_keys)
+    aliases = S._aliases_by_scope(repo_keys)
+    S.ensure_schema(c)
+    changed = []
+    for scope in scopes:
+        alias_keys = aliases.get(scope)
+        scope_sql, params = S._scope_predicate(scope, aliases=alias_keys)
+        c.execute(
+            f"SELECT repo_key, issue_id FROM {S.DIRTY_TABLE} WHERE {scope_sql}", params)
+        rows = c.fetchall() or []
+        targets = set()
+        for raw_rk, iid in rows:
+            n = S.parse_pr_number_from_issue_id(iid)
+            if n > 0 and (not pr_number or n == int(pr_number)):
+                targets.add(n)
+        c.execute(f"SELECT initialized FROM {S.STATE_TABLE} WHERE repo_key=?", (scope,))
+        st = c.fetchone()
+        initialized = bool(st and int(st[0] or 0))
+        did_change = False
+        if not initialized:
+            S.backfill_repo_summaries(c, scope, aliases=alias_keys)
+            did_change = True
+            c.execute(f"DELETE FROM {S.DIRTY_TABLE} WHERE {scope_sql}", params)
+            targets = set()
+        for n in sorted(targets):
+            S.rebuild_pr_summary(c, scope, n, aliases=alias_keys)
+            did_change = True
+        if did_change:
+            if targets:
+                for raw_rk, iid in rows:
+                    if S.parse_pr_number_from_issue_id(iid) in targets:
+                        c.execute(
+                            f"DELETE FROM {S.DIRTY_TABLE} WHERE repo_key=? AND issue_id=?",
+                            (raw_rk, iid))
+            c.execute(
+                f"UPDATE {S.STATE_TABLE} SET generation=generation+1 WHERE repo_key=?",
+                (scope,))
+            changed.append(scope)
+    return changed
+
+
 _EVENTS_DDL = """
 CREATE TABLE events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,7 +249,7 @@ def test_page_merge_order_matches_legacy_and_never_overshoots_page(route_env):
     for i in range(1, 101):
         route_env["insert_event"](i, created_at=f"2026-12-20T10:{i:03d}:00+08:00")
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     out = route_env["call_route"](page=6, per_page=10, mode="time", sort_order="desc")
     assert len(out["issues"]) == 10, "merged page must never exceed per_page"
@@ -228,7 +270,7 @@ def test_q_literal_semantics_and_status_filter_match_legacy(route_env):
     route_env["insert_event"](701, title="abc_def")
     route_env["insert_event"](702, title="abcXdef")
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     out = route_env["call_route"](q="abc_def", page=1, per_page=10)
     assert [it["issue_number"] for it in out["issues"]] == [701]
@@ -251,7 +293,7 @@ def test_q_literal_semantics_and_status_filter_match_legacy(route_env):
     assert out["has_more"] == legacy["has_more"] is False
 
     route_env["insert_event"](703, status="failed", title="needs-fix")
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     out2 = route_env["call_route"](statuses="failed", page=1, per_page=10)
     assert [it["issue_number"] for it in out2["issues"]] == [703]
@@ -262,7 +304,7 @@ def test_version_diagnosis_fields_match_legacy(route_env):
     route_env["insert_event"](801, status="failed", payload={"head_sha": "aaaa111"})
     route_env["insert_event"](801, status="completed", payload={"head_sha": "bbbb222"})
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     out = route_env["call_route"](q="pr-801", page=1, per_page=10)
     legacy = route_env["call_route"](legacy=True, q="pr-801", page=1, per_page=10)
@@ -280,13 +322,13 @@ def test_version_diagnosis_fields_match_legacy(route_env):
 def test_read_your_writes_after_raw_event_write_and_disposition(route_env):
     route_env["insert_event"](901, status="completed")
     cur = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(cur, REPO_KEYS)
+    _flush_summary(cur, REPO_KEYS)
     route_env["conn"].commit()
     first = route_env["call_route"](q="pr-901", page=1, per_page=10)
     assert first["issues"][0]["status"] == "completed"
 
     new_seq = route_env["insert_event"](901, status="failed", payload={"head_sha": "dddd444"})
-    S.flush_pr_subscription_summary(cur, REPO_KEYS)
+    _flush_summary(cur, REPO_KEYS)
     route_env["conn"].commit()
     second = route_env["call_route"](q="pr-901", page=1, per_page=10)
     assert second["issues"][0]["status"] == "failed"
@@ -335,7 +377,7 @@ def test_list_page_does_not_scan_events_payload(route_env):
     for i in range(1, 31):
         route_env["insert_event"](i)
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     route_env["state"]["events_sql"].clear()
     out = route_env["call_route"](page=1, per_page=5, mode="time", sort_order="desc")
@@ -350,14 +392,14 @@ def test_light_window_rows_independent_of_event_history(route_env):
         for _ in range(5):
             route_env["insert_event"](i)
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     total_a, rows_a = ri._load_pr_summary_light_window(
         REPO_KEYS, "", set(), 5, 0, "time", "desc")
     for i in range(1, 31):
         for _ in range(15):
             route_env["insert_event"](i)
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     total_b, rows_b = ri._load_pr_summary_light_window(
         REPO_KEYS, "", set(), 5, 0, "time", "desc")
@@ -369,7 +411,7 @@ def test_light_window_single_flight_dedupes_concurrent_requests(route_env, monke
     for i in range(1, 6):
         route_env["insert_event"](i)
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, REPO_KEYS)
+    _flush_summary(c, REPO_KEYS)
     route_env["conn"].commit()
     calls = {"n": 0}
     lock = threading.Lock()
@@ -408,7 +450,7 @@ def test_mixed_case_repo_key_summary_matches_legacy(route_env):
     mp.setattr(ri, "_repo_keys_of", lambda owner, repo: keys)
     route_env["insert_event"](501, repo_key=mixed)
     c = route_env["conn"].cursor()
-    S.flush_pr_subscription_summary(c, keys)
+    _flush_summary(c, keys)
     route_env["conn"].commit()
     out = route_env["call_route"](page=1, per_page=10)
     nums = [it["issue_number"] for it in out["issues"]]
@@ -427,9 +469,9 @@ def test_list_route_never_mutates_summary_or_waits_for_backfill(route_env, monke
     monkeypatch.setattr(owner_db, "db_pair",
                         lambda *a, **k: (_ for _ in ()).throw(
                             AssertionError("request path must not take db_pair write lock")))
-    monkeypatch.setattr(S, "flush_pr_subscription_summary",
+    monkeypatch.setattr(S, "drain_pr_summary_maintenance_once",
                         lambda *a, **k: (_ for _ in ()).throw(
-                            AssertionError("request path must not flush summary")))
+                            AssertionError("request path must not run maintenance")))
     route_env["state"]["events_sql"].clear()
     out = route_env["call_route"](q="uninit-card", page=1, per_page=10)
     assert [it["issue_number"] for it in out["issues"]] == [1101]
