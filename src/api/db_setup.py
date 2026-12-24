@@ -94,6 +94,7 @@ from src.domains.runtime.migrations.ensure_distributed_locks_table import (
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
+    _SERIAL_PR_RELEASES_DDL,
     _AGENT_SESSIONS_TABLE_DDL,
     _AGENT_TYPE_DDL,
     _SKILL_DDL,
@@ -452,6 +453,8 @@ _NEW_TABLES = [
     ("events", _EVENTS_TABLE_DDL),
     ("grape_t_webhook_inbox", _WEBHOOK_INBOX_DDL),
     ("event_skipped", _EVENT_SKIPPED_DDL),
+    # Issue #6704：串行 PR 人工放行记录（存量库由 runtime public 懒建，_NEW_TABLES 覆盖新装库）
+    ("grape_t_serial_pr_releases", _SERIAL_PR_RELEASES_DDL),
     ("engine_capabilities", _ENGINE_CAPABILITIES_DDL),
     ("event_action_filter", _EVENT_ACTION_FILTER_DDL),
     ("chat_conversations", _CHAT_CONVERSATIONS_DDL),

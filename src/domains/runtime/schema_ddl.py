@@ -51,6 +51,22 @@ CREATE TABLE IF NOT EXISTS event_skipped (
 )
 """
 
+# ===== 串行 PR 人工放行记录（Issue #6704）=====
+# 归 runtime（与 events 同域：放行改写的是 events 生命周期事实的解读）。
+# 表名/主键随 PR #2157 架构复审 A6/A12 口径：grape_t_ 前缀 + 写入方生成的 32 位 UUID 主键，
+# 禁自增 id。created_at 由写入方统一写 ISO(UTC)：字符串比较即时间比较。
+# 存量库不跑 _create_tables，由 runtime public 读侧懒建（webhook_inbox 同型）。
+_SERIAL_PR_RELEASES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_serial_pr_releases (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    repo_key    TEXT NOT NULL DEFAULT '',
+    pr_number   INTEGER NOT NULL DEFAULT 0,
+    released_by TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT ''
+)
+"""
+
 _AGENT_SESSIONS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS devops_agent_session (
     id TEXT PRIMARY KEY,

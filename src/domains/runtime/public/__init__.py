@@ -9332,9 +9332,105 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
             continue
         waiting.append((str(repo_key or "").strip(), str(issue_id or "").strip(), _since))
 
+    # 人工放行（Issue #6704）：TTL 内的 (repo, pr) 不计阻塞（也不阻塞后序建 PR）。
+    # 懒建放行表（存量库不跑 _create_tables）；建不出来按「无放行记录」降级，不影响阻塞口径。
+    _released = _serial_pr_released_pairs_snapshot()
+
     return evaluate_serial_pr_blocks(
         list(latest.values()), now_ts, serial_pr_block_threshold_seconds(),
-        serial_pr_release_on_timeout(), waiting_issues=waiting)
+        serial_pr_release_on_timeout(), waiting_issues=waiting, released=_released)
+
+
+#: Issue #6704：放行表是否已在本进程内确保在位（懒建只做一次，之后纯查询）。
+_serial_pr_releases_ready = False
+
+
+def serial_pr_manual_release(repo_key: str, pr_number: int, released_by: str = "",
+                             reason: str = "") -> dict:
+    """人工放行一个当前被串行门阻塞的 PR（Issue #6704）。
+
+    仅接受当前实际处于阻塞态的 PR（防审计表被任意 pr_number 污染）；未阻塞返回
+    ``pr_not_blocked``，指标查询失败返回 ``metrics_unavailable``。写一行
+    ``grape_t_serial_pr_releases``（审计：谁、何时、为何放行），TTL
+    （``GRAPE_SERIAL_PR_RELEASE_TTL_DAYS``，默认 30 天）内该 (repo, pr) 不再计入
+    serial_pr_blocked 指标、不再阻塞后序建 PR。幂等：TTL 内重复放行不重复写；
+    TTL 过期后 PR 仍 opened 会重新计阻塞，再次放行将插入新审计行。
+    返回 ``{ok, already_released, blocked_before, blocked_after, released_at}``；
+    命中的 firing 告警事件由 insight 侧 ``resolve_serial_pr_events`` 收口。
+    """
+    import uuid as _uuid
+
+    from src.domains.runtime.engine.serial_pr_guard import serial_pr_release_ttl_seconds
+    rk = str(repo_key or "").strip()
+    pr = int(pr_number or 0)
+    if not rk or pr <= 0:
+        return {"ok": False, "reason": "bad_request"}
+    before = serial_pr_block_metrics()
+    if before is None:
+        return {"ok": False, "reason": "metrics_unavailable"}
+    before_n = int((before.get(rk) or {}).get("serial_pr_blocked") or 0)
+    blocked_prs = {int(it.get("pr_number") or 0)
+                   for it in (before.get(rk) or {}).get("blocked_items") or []}
+    now_iso = _dt_now_iso()
+    try:
+        with _any_cursor(write=True) as c:
+            _ensure_serial_pr_releases_table(c)
+            ttl_cutoff = _dt_cutoff_iso(serial_pr_release_ttl_seconds())
+            c.execute("SELECT 1 FROM grape_t_serial_pr_releases WHERE repo_key=? AND pr_number=?"
+                      " AND created_at >= ? LIMIT 1", (rk, pr, ttl_cutoff))
+            if c.fetchone():
+                return {"ok": True, "already_released": True,
+                        "blocked_before": before_n, "blocked_after": before_n,
+                        "released_at": ""}
+            if pr not in blocked_prs:
+                return {"ok": False, "reason": "pr_not_blocked", "blocked_before": before_n}
+            c.execute("INSERT INTO grape_t_serial_pr_releases"
+                      " (id, repo_key, pr_number, released_by, reason, created_at)"
+                      " VALUES (?,?,?,?,?,?)",
+                      (_uuid.uuid4().hex, rk, pr, str(released_by or ""), str(reason or ""), now_iso))
+    except Exception as _e:  # noqa: BLE001 - 放行写失败只影响本动作，不抛给路由层之外的链路
+        log.warning(f"serial_pr_manual_release: write failed repo={rk} pr={pr}: {_e}")
+        return {"ok": False, "reason": "write_failed", "blocked_before": before_n}
+    after = serial_pr_block_metrics() or {}
+    after_n = int((after.get(rk) or {}).get("serial_pr_blocked") or 0)
+    log.info(f"serial_pr_manual_release: repo={rk} pr={pr} by={released_by or '-'}"
+             f" reason={reason or '-'} blocked {before_n} -> {after_n}")
+    return {"ok": True, "already_released": False, "blocked_before": before_n,
+            "blocked_after": after_n, "released_at": now_iso}
+
+
+def _ensure_serial_pr_releases_table(cursor) -> None:
+    """懒建放行表（存量库不跑 _create_tables）；进程内只建一次，之后纯查询。"""
+    global _serial_pr_releases_ready
+    if _serial_pr_releases_ready:
+        return
+    from src.domains.runtime.schema_ddl import _SERIAL_PR_RELEASES_DDL
+    cursor.execute(_SERIAL_PR_RELEASES_DDL)
+    _serial_pr_releases_ready = True
+
+
+def _dt_now_iso() -> str:
+    from datetime import datetime as _d, timezone as _t
+    return _d.now(_t.utc).isoformat()
+
+
+def _dt_cutoff_iso(seconds: float) -> str:
+    from datetime import datetime as _d, timedelta as _td, timezone as _t
+    return (_d.now(_t.utc) - _td(seconds=float(seconds or 0))).isoformat()
+
+
+def _serial_pr_released_pairs_snapshot() -> set:
+    """TTL 内的 (repo_key, pr_number) 放行集合；查不到按「无放行记录」降级并留痕。"""
+    from src.domains.runtime.engine.serial_pr_guard import serial_pr_release_ttl_seconds
+    try:
+        with _any_cursor() as c:
+            _ensure_serial_pr_releases_table(c)
+            c.execute("SELECT repo_key, pr_number FROM grape_t_serial_pr_releases"
+                      " WHERE created_at >= ?", (_dt_cutoff_iso(serial_pr_release_ttl_seconds()),))
+            return {(str(r[0] or "").strip(), int(r[1] or 0)) for r in (c.fetchall() or [])}
+    except Exception as _e:  # noqa: BLE001 - 降级为无放行记录，不改变阻塞口径，但不得静默
+        log.warning(f"serial_pr_released_pairs_snapshot: query failed: {_e}")
+        return set()
 
 
 def runtime_with_credential(runtime_id) -> tuple | None:
