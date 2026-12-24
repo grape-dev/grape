@@ -490,6 +490,12 @@
             <div class="cd-h">
               <h2>{{ t('my_permissions_title') }}</h2>
             </div>
+            <div v-if="personalOwnerState && personalOwnerState.needs_restore" class="ac__permrestore">
+              <p class="tx t2">{{ t('personal_owner_missing_hint') }}</p>
+              <button class="bt bt-p" :disabled="restoringOwner" @click="restorePersonalOwner">
+                {{ t('restore_personal_owner') }}
+              </button>
+            </div>
             <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
               {{ t('my_permissions_empty') }}
             </div>
@@ -672,6 +678,9 @@ im_tab: 'IM设置',
   my_permissions_org: '组织级',
   my_permissions_repo: '仓库',
   my_permissions_empty: '当前组织没有生效的角色绑定',
+  personal_owner_missing_hint: '个人空间所有者权限缺失，可在此恢复。',
+  restore_personal_owner: '恢复所有者权限',
+  personal_owner_restored: '个人空间所有者权限已恢复',
   source_vcs: 'VCS 角色同步',
   source_link_org: '组织关联（历史）',
   source_personal: '个人空间默认',
@@ -2442,6 +2451,8 @@ function orgNameOf(orgId) {
   const id = String(orgId || '')
   return id === 'platform' ? t('platform_scope') : id
 }
+const personalOwnerState = ref(null)
+const restoringOwner = ref(false)
 const myPermissions = ref([])
 const myPermissionGroups = computed(function () {
   const groups = {}
@@ -2472,9 +2483,47 @@ function bindingSource(grantedBy) {
   if (g === 'system' || !g) return t('source_system')
   return t('source_manual')
 }
+function currentPersonalOrgId() {
+  try {
+    return G.window.localStorage.getItem('current_org_id') || ''
+  } catch (e) {
+    return ''
+  }
+}
+function loadPersonalOwnerState() {
+  const orgId = currentPersonalOrgId()
+  if (!orgId) {
+    personalOwnerState.value = null
+    return Promise.resolve()
+  }
+  return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/personal-owner')
+    .then(function (d) {
+      personalOwnerState.value = d || null
+    })
+    .catch(function () {
+      personalOwnerState.value = null
+    })
+}
+function restorePersonalOwner() {
+  const orgId = currentPersonalOrgId()
+  if (!orgId || restoringOwner.value) return
+  restoringOwner.value = true
+  G.API.post('/orgs/' + encodeURIComponent(orgId) + '/personal-owner/restore', {})
+    .then(function () {
+      G.app.showToast(t('personal_owner_restored'))
+      return loadPersonalOwnerState().then(loadMyPermissions)
+    })
+    .catch(function (e) {
+      G.app.showToast((e && (e.message || e.error_code)) || t('load_failed'))
+    })
+    .finally(function () {
+      restoringOwner.value = false
+    })
+}
 function loadMyPermissions() {
   tabLoading.value = true
   tabError.value = ''
+  loadPersonalOwnerState()
   G.API.get('/authz/my-bindings')
     .then(function (d) {
       myPermissions.value = (d && d.items) || []
@@ -2888,6 +2937,17 @@ onMounted(function () {
 }
 .ac__keyactions .ac__validity {
   height: 32px;
+}
+.ac__permrestore {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-danger);
+  border-radius: 10px;
+  background: var(--c-danger-soft);
 }
 .ac__keyempty {
   padding: 16px;

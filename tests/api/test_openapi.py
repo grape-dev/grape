@@ -379,6 +379,8 @@ EXPECTED_PUBLIC = {
     "orgs_delete": ("delete", "/api/orgs/{org_id}"),
     "orgs_detail": ("get", "/api/orgs/{org_id}"),
     "orgs_leave": ("post", "/api/orgs/{org_id}/leave"),
+    "orgs_personal_owner_get": ("get", "/api/orgs/{org_id}/personal-owner"),
+    "orgs_personal_owner_restore": ("post", "/api/orgs/{org_id}/personal-owner/restore"),
     "orgs_list": ("get", "/api/orgs"),
     "orgs_members_add": ("post", "/api/orgs/{org_id}/members"),
     "orgs_members_list": ("get", "/api/orgs/{org_id}/members"),

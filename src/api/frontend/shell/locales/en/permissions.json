@@ -117,5 +117,9 @@
   "scope_permissions_tip": "View permissions in this scope",
   "capability_not_owned": "You do not have this permission",
   "capability_check_failed": "Unable to verify this permission. Try again later.",
-  "capability_checking": "Checking permission…"
+  "capability_checking": "Checking permission…",
+    "personal_space_readonly_hint": "Members and roles in a personal space are read-only; owners and roles cannot be removed.",
+  "personal_owner_missing_hint": "The personal space owner permission is missing and can be restored here.",
+  "restore_personal_owner": "Restore owner permissions",
+  "personal_owner_restored": "Personal space owner permissions restored"
 }

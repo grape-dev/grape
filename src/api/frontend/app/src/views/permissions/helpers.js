@@ -8,7 +8,8 @@ import {
 } from '../../lib/authzProjection.js'
 
 export const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
-export const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
+export const ORG_PRIMARY_PERSONAL = { ...ORG_PRIMARY, owner: 'personal-owner' }
+export const ORG_SYSTEM_BUNDLES = ['org-owner', 'personal-owner', 'org-admin', 'org-member']
 
 const CATEGORY_EN = {
   '需求中心': 'Issue center', '评审中心': 'Review center', '代码中心': 'Code center',
@@ -120,24 +121,28 @@ export function roleName(role, t) {
   return role || ''
 }
 
-export function memberAdditionalGrants(m, bindings) {
-  const primary = ORG_PRIMARY[m.role] || ''
+function primaryBundle(role, isPersonal) {
+  const map = isPersonal ? ORG_PRIMARY_PERSONAL : ORG_PRIMARY
+  return map[role] || ''
+}
+export function memberAdditionalGrants(m, bindings, isPersonal) {
+  const primary = primaryBundle(m.role, isPersonal)
   return bindings.filter((b) =>
     b.subject_ref === `grape:${m.user_id}` && b.status === 'active' && b.bundle_code !== primary
   )
 }
-export function memberOrgExtras(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) =>
+export function memberOrgExtras(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) =>
     !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) < 0
   )
 }
-export function memberOrgConflicts(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) =>
+export function memberOrgConflicts(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) =>
     !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) >= 0
   )
 }
-export function memberRepoGrants(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) => !!scopeRepo(b.scope_ref))
+export function memberRepoGrants(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) => !!scopeRepo(b.scope_ref))
 }
 
 export function useAccessGate(API, orgId) {
@@ -172,13 +177,14 @@ export function useAccessGate(API, orgId) {
 }
 
 /** 权限页视图层包装：把标签/绑定/当前组织收敛为模板直接可用的小函数。 */
-export function createPermissionHelpers({ t, bindings, orgId, categoryLabel }) {
+export function createPermissionHelpers({ t, bindings, orgId, categoryLabel, isPersonal }) {
+  const personal = () => !!(isPersonal && isPersonal.value !== undefined ? isPersonal.value : isPersonal)
   return {
     grouped: (list) => groupedCaps(list, categoryLabel, t('other')),
     scopeOf: (kind, repo) => scopeOfOrg(kind, repo, orgId.value),
     roleName: (role) => roleName(role, t),
-    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value),
-    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value),
-    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value),
+    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value, personal()),
+    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value, personal()),
+    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value, personal()),
   }
 }

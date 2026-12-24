@@ -275,9 +275,9 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict], int]
             service.revoke(ref, code, scope)
             counts["remove"] += 1
         except ValueError as exc:  # noqa: BLE001
-            if str(exc) == "LAST_OWNER_PROTECTED":
+            if str(exc) in ("LAST_OWNER_PROTECTED", "PERSONAL_OWNER_PROTECTED"):
                 protected.append({"scope": scope, "subject": ref, "bundle": code,
-                                  "reason": "LAST_OWNER_PROTECTED"})
+                                  "reason": str(exc)})
                 continue
             failed += 1
             print(f"  WARN revoke {ref} {code} {scope}: {exc}")

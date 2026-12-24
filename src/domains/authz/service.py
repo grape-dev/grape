@@ -539,14 +539,22 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     if not cur:
         return {"revoked": 0}
     if _is_owner_bundle(bundle) and "/repo:" not in scope_ref:
+        target_kind = str(subject.get("kind") or "")
+        if (str(bundle.get("code") or "") == "personal-owner"
+                and str(scope_ref).startswith("org:") and target_kind == "human"):
+            raise ValueError("PERSONAL_OWNER_PROTECTED")
         row = c.execute(
             "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
             " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
             " WHERE b.scope_ref=? AND b.status='active'"
+            " AND s.kind='human'"
             " AND u.code IN ('org-owner','personal-owner')",
             (scope_ref,),
         ).fetchone()
-        if int((dict(row).get("n") if row else 0) or 0) <= 1:
+        human_owners = int((dict(row).get("n") if row else 0) or 0)
+        remaining = human_owners - (1 if target_kind == "human" else 0)
+        if remaining < 1:
             raise ValueError("LAST_OWNER_PROTECTED")
     t = now()
     c.execute(

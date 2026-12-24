@@ -101,10 +101,15 @@ def converge_role(ref: str, org_id: str, bundle: str) -> dict:
     sub = _subject(ref)
     if not sub:
         return {"granted": False, "revoked": [], "protected": False}
+    current = _active_codes(sub["id"], scope)
+    if (bundle != "personal-owner"
+            and any(code in ("personal-owner", "org-owner") for code in current)
+            and _owner_bundle(org_id) == "personal-owner"):
+        return {"granted": False, "revoked": [], "protected": True}
     granted = False
     revoked: list[str] = []
     protected = False
-    for op, code in plan_converge(_active_codes(sub["id"], scope), bundle):
+    for op, code in plan_converge(current, bundle):
         if op == "grant":
             service.grant(ref, code, scope, granted_by="system")
             granted = True
