@@ -144,9 +144,11 @@ def _repo_bot_cache_get(key: tuple):
     return entry
 
 
-#: 不入缓存的解析来源：存储读失败（``error``）以及「rc 读失败后 legacy 回落」
-#: （``legacy_rc_error``）。两者都是瞬时故障态，缓存会把错误冻结一个 TTL 窗口。
-_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error"})
+#: 不入缓存的解析来源：存储读失败（``error``）、「rc 读失败后 legacy 回落」
+#: （``legacy_rc_error``），以及 Issue #6605 的两个 rc schema 缺失态——视图修复
+#: （--repair + 重启）前不该把降级结论冻结进 TTL 窗口。
+_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error",
+                                  "rc_schema_missing", "legacy_rc_schema_missing"})
 
 
 def _repo_bot_cache_put(key: tuple, source: str, value: str, cred_id: str = "") -> None:
@@ -505,6 +507,71 @@ def _legacy_fallback_log(repo_key: str, field: str) -> None:
         log.debug(_msg)
 
 
+# ── Issue #6605：rc 读路径 schema 守卫（每进程探测一次）─────────────────────────
+# grape_t_repo_credentials 归 insight；非 owner 库只有跨域视图（列快照）或没有视图，
+# 缺列/缺关系时 rc 查询必然 miss/报错并逐请求回落 legacy 列（rc miss 刷告警）。
+# 探测原语在 owner 域（insight public.repo_credential_schema_ready），kernel 经
+# tokens 端口转发——R1 禁止 kernel import domains，探测不新增反向依赖。
+#: 决议后的 rc 契约状态：``None`` = 探测不可用（端口未提供该符号/探测自身失败），
+#: 不拦截读路径、保持原行为；dict = 可信探测结果（ready/missing/probe_ok）。
+_rc_schema_guard_state: "dict | None" = None
+_rc_schema_guard_resolved: bool = False
+_rc_schema_guard_warned: bool = False
+_RC_SCHEMA_MIGRATION = "202611220001"
+_RC_SCHEMA_REMEDIATION = (
+    "确认 owner(insight) 库 grape_t_repo_credentials 基表在位后，执行 "
+    "python3 scripts/domain_view_freshness.py --repair 重建非 owner 库跨域视图，"
+    "再按 scripts/backfill_repo_bot_credentials.py（dry-run→备份→apply→verify→stamp）"
+    "完成回填并重启进程")
+
+
+def reset_rc_schema_guard() -> None:
+    """清空 rc 契约守卫状态（测试/运维复检用；纯进程内状态，无外部副作用）。"""
+    global _rc_schema_guard_state, _rc_schema_guard_resolved, _rc_schema_guard_warned
+    _rc_schema_guard_state = None
+    _rc_schema_guard_resolved = False
+    _rc_schema_guard_warned = False
+
+
+def _rc_schema_probe_impl() -> dict:
+    """rc 契约探测（tokens 端口转发 insight public 的实现；旧绑定无该符号则抛错）。"""
+    return _tokens.repo_credential_schema_ready()
+
+
+def _rc_schema_state() -> "dict | None":
+    """rc 契约列状态，每进程探测一次；探测不可用 → None（不拦截，现行为）。
+
+    ``probe_ok=False``（探测自身失败：连接/方言异常）同样返回 None——探测失败
+    绝不能伪装成「rc 关系缺失」把读路径拦掉（#3897 同口径）。
+    """
+    global _rc_schema_guard_state, _rc_schema_guard_resolved
+    if _rc_schema_guard_resolved:
+        return _rc_schema_guard_state
+    _rc_schema_guard_resolved = True
+    _rc_schema_guard_state = None
+    try:
+        probed = _rc_schema_probe_impl()
+    except Exception:  # PortNotBound / 旧实现无该符号：不拦截
+        return None
+    if isinstance(probed, dict) and probed.get("probe_ok"):
+        _rc_schema_guard_state = probed
+    return _rc_schema_guard_state
+
+
+def _warn_rc_schema_missing(missing) -> None:
+    """rc 契约列缺失的一次性 ERROR（含表/缺列/期望迁移/修复命令；每进程一条）。"""
+    global _rc_schema_guard_warned
+    if _rc_schema_guard_warned:
+        return
+    _rc_schema_guard_warned = True
+    log.error(
+        "RepoBotToken: grape_t_repo_credentials 契约列缺失（missing=%s）——"
+        "rc 读取停用（本进程跳过 rc 查询，rc miss 每次解析回落 legacy 列）；"
+        "期望迁移 %s；remediation: %s",
+        ",".join(str(m) for m in (missing or [])) or "unknown",
+        _RC_SCHEMA_MIGRATION, _RC_SCHEMA_REMEDIATION)
+
+
 class RepoBotToken(TokenStrategy):
     """第 2 级：managed_repos.{token_storage_field}
 
@@ -547,35 +614,47 @@ class RepoBotToken(TokenStrategy):
     def _resolve_bot_token(self, repo_key: str, field: str) -> "tuple[str, str, str]":
         """真正解析 bot token，返回 ``(token, source, cred_id)``。
 
-        source ∈ {``rc``, ``legacy``, ``legacy_rc_error``, ``none``, ``error``}：
-        ``error`` = 存储读失败、``legacy_rc_error`` = rc 读失败后回落的 legacy 值——
-        二者均不写缓存（瞬时故障不该被冻结一个 TTL）；``none`` = rc miss 且 legacy
-        列空（含 rc miss 标记，正是要缓存的那类重复解析）。
+        source ∈ {``rc``, ``legacy``, ``legacy_rc_error``, ``none``, ``error``,
+        ``rc_schema_missing`` / ``legacy_rc_schema_missing``（Issue #6605）}：
+        ``error`` = 存储读失败、``legacy_rc_error`` = rc 读失败后回落的 legacy 值；
+        ``*_rc_schema_missing`` = rc 契约列缺失（视图快照漂移）下跳过 rc 查询的
+        miss/回落——三者均不写缓存（瞬时/漂移态不该被冻结一个 TTL）；``none`` =
+        rc miss 且 legacy 列空（含 rc miss 标记，正是要缓存的那类重复解析）。
         审计口径 =「一次实际存储读一行」：缓存命中不经过本函数，故写入随缓存降频
         （Issue #3740 明列的写放大待消除项）。
         """
         _rc_error = False
+        # Issue #6605：rc 契约列守卫——缺列/缺关系（跨域视图快照漂移）时不发必然
+        # miss/报错的 rc 查询，直接落 legacy 回落分支；探测不可用则维持原行为。
+        _state = _rc_schema_state()
+        _rc_schema_missing = bool(_state is not None and not _state.get("ready", True))
+        if _rc_schema_missing:
+            _warn_rc_schema_missing(_state.get("missing"))
         # S82：grape_t_repo_credentials 唯一权威（rc 优先无条件；列=历史回落）
         # D99：cred_type 归一='bot'（值域 {'bot','webhook'}，平台由 repo_key 承载）
-        try:
-            _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
-            if _rc and _rc.get("value"):
-                # D90-N4（拍板 1A/2B/3A）：bot token 消费审计（全量，Core 通道）
-                try:
-                    from src.kernel.persistence.credential_usage_log import log_usage
-                    log_usage(_rc.get("id") or "", 0,
-                              credential_kind="repo_credentials",
-                              executor_context="token_resolve",
-                              operation="repo_bot_hit", repo_key=repo_key)
-                except Exception:
-                    pass  # 审计失败不阻断
-                return _rc["value"], "rc", str(_rc.get("id") or "")
-        except Exception as _rc_err:
-            _rc_error = True
-            log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
+        if not _rc_schema_missing:
+            try:
+                _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
+                if _rc and _rc.get("value"):
+                    # D90-N4（拍板 1A/2B/3A）：bot token 消费审计（全量，Core 通道）
+                    try:
+                        from src.kernel.persistence.credential_usage_log import log_usage
+                        log_usage(_rc.get("id") or "", 0,
+                                  credential_kind="repo_credentials",
+                                  executor_context="token_resolve",
+                                  operation="repo_bot_hit", repo_key=repo_key)
+                    except Exception:
+                        pass  # 审计失败不阻断
+                    return _rc["value"], "rc", str(_rc.get("id") or "")
+            except Exception as _rc_err:
+                _rc_error = True
+                log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
         # F4/D106（终态第一批）：卡列空平台（gitee/gitlab）无物理列——
         # legacy 列回落分支对其不存在，直接返回空（不触发下方 SQL 报错噪音）。
+        # Issue #6605：rc schema 缺失的 miss 用独立 source（不入缓存，见 _UNCACHEABLE_SOURCES）。
         if not field:
+            if _rc_schema_missing:
+                return "", "rc_schema_missing", ""
             return "", ("error" if _rc_error else "none"), ""
         # ------------------------------------------------------------------
         # LEGACY 列回落分支（F4/D106 显式标记）：
@@ -618,8 +697,14 @@ class RepoBotToken(TokenStrategy):
                 # 瞬时 rc 故障不该把 legacy 结果冻结一个 TTL；下一次解析必须
                 # 重新尝试 rc，避免过期 legacy token 被缓存拖过一个窗口
                 # （复审 Required#3）。source 用独立标记，缓存层据此跳过。
+                if _rc_schema_missing:
+                    # rc schema 缺失下的 legacy 命中：可用性优先仍回落，但结论不缓存
+                    return (_tokens.repo_secret_decrypt(raw),
+                            "legacy_rc_schema_missing", "")
                 return (_tokens.repo_secret_decrypt(raw),
                         ("legacy_rc_error" if _rc_error else "legacy"), "")
+            if _rc_schema_missing:
+                return "", "rc_schema_missing", ""
             return "", ("error" if _rc_error else "none"), ""
         except Exception as e:
             log.warning(f"RepoBotToken._fetch: {e}")

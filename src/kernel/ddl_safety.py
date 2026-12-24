@@ -158,6 +158,37 @@ def table_columns(c, table: str) -> list:
     return [str(r[1]) for r in table_info_rows(c, table)]
 
 
+_TABLE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def table_columns_probe(c, table: str) -> "tuple[set[str], str]":
+    """表的列集合探测（双方言；``(columns, error)``）。
+
+    与 ``table_columns`` 的区别：探测自身失败（驱动/权限/方言异常）返回
+    ``error != ""``——调用方必须与「真无列」区分，不得把探不到伪装成缺列
+    （Issue #6605 口径：域读路径守卫与 db_setup 的探列先例同语义）。
+    ``columns`` 为空集且 ``error == ""`` = 表/列确实不存在（1146 类漂移）。
+    """
+    if not _TABLE_IDENT_RE.match(str(table or "")):
+        return set(), f"illegal table identifier: {table!r}"
+    try:
+        rows = None
+        try:
+            # PRAGMA 成功（含空行集）即权威结果：空 = 表不存在（sqlite/兼容层均如此），
+            # 不得因空而回退 information_schema——sqlite 上会把「缺表」误报成探测失败。
+            rows = c.execute(f"PRAGMA table_info({table})").fetchall()
+        except Exception:  # noqa: BLE001 - 裸 MySQL 游标无 PRAGMA（1064），走回退
+            rows = None
+        if rows is not None:
+            return {str(r[1]) for r in (rows or [])}, ""
+        rows = c.execute(
+            "SELECT COLUMN_NAME FROM information_schema.columns "
+            f"WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{table}'").fetchall() or []
+        return {str(r[0]) for r in rows}, ""
+    except Exception as e:  # noqa: BLE001 - 探测失败显式上报
+        return set(), str(e)
+
+
 def table_exists(c, table: str) -> bool:
     return bool(table_info_rows(c, table))
 

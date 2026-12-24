@@ -100,6 +100,16 @@ def _resolve_user_id(user_id: str = "") -> str:
 
 
 def _read_registry_plugins(repo_key: str = "", user_id: str = "") -> list:
+    """读取插件安装注册表 installed 条目（#1089 挂点⑤；description 作能力说明）。
+
+    数据源 = 安装注册表 `grape_t_plugin_registry`（安装事实）；市场表
+    `grape_t_plugin` 只答在架，不答已装（#5431）。
+    Issue #5509：按当前仓 + 当前用户过滤三档归属；表不存在/查询失败 → []。
+    Issue #6605：scope/owner_id 契约列缺失（跨域视图快照漂移）→ 不发必然 1054
+    的 SQL，直接返回 []（每进程一条 ERROR，见 _registry_scope_columns_present）。
+    """
+    if not _registry_scope_columns_present():
+        return []
     try:
         from src.kernel.session_manager import db, db_lock
         visible, params = _visibility_sql(repo_key, user_id)
@@ -123,6 +133,18 @@ def _read_registry_plugins(repo_key: str = "", user_id: str = "") -> list:
 
 
 def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set | None:
+    """读取当前 context 可见的被停用插件名（Issue #5490 / #5509）。
+
+    只按可见归属行取 disabled：同一名字的个人停用不应影响他人/本仓的 org 行。
+    CS3-01（PR #3058 双轨第 1 轮 Critical）：读取失败返回 **None**（不是空集）——
+    调用方据此把 B5/自报等未过滤来源整体降级，只保留注册表（自带
+    visibility_sql 过滤）兜底，防止停用名单失效让 disabled 插件重新进入能力链。
+    「确认无停用」仍返回空集，与失败可区分。
+    Issue #6605：scope/owner_id 契约列缺失 → 不发 SQL、返回 None（fail-closed
+    与读取失败同语义，走既有 registry-only 降级链）。
+    """
+    if not _registry_scope_columns_present():
+        return None
     try:
         from src.kernel.session_manager import db
         visible, params = _visibility_sql(repo_key, user_id)
@@ -136,6 +158,18 @@ def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set | 
 
 
 def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set | None:
+    """当前 context 不可见的 user/repo 安装名（防止 B5/自报跨用户串味）。
+
+    同名存在任一可见行时不隐藏；org 行始终可见。
+    CS3-01（PR #3058 双轨第 1 轮 Critical）：读取失败返回 **None**——调用方据此
+    放弃 B5/自报（未过滤）来源，只保留注册表兜底；返回空集 = 确认无隐藏，
+    与失败可区分。否则 user/repo 档不可见名单失效，其他用户/仓库的插件名
+    会被注入当前任务 prompt（跨用户串味）。
+    Issue #6605：scope/owner_id 契约列缺失（r.scope 别名同样 1054）→ 不发 SQL、
+    返回 None（fail-closed）。
+    """
+    if not _registry_scope_columns_present():
+        return None
     try:
         from src.kernel.session_manager import db
         visible, params = _visibility_sql(repo_key, user_id)
@@ -179,8 +213,11 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     # 旧形态 fail-open（空集放行全部）会让 disabled 复活 + 跨用户串味。
     filters_ok = disabled is not None and hidden is not None
     if not filters_ok:
-        log.warning("plugin_state: visibility filters unavailable -> registry-only "
-                    f"source (repo={repo_key or '-'}, user={user_id or '-'})")
+        # Issue #6605：降级告警每进程每原因一次（原逐请求 WARNING 在缺列场景刷屏）
+        _registry_only_warn_once("filters",
+                                  f"repo={repo_key or '-'}, user={user_id or '-'}, "
+                                  f"disabled={'none' if disabled is None else 'ok'}, "
+                                  f"hidden={'none' if hidden is None else 'ok'}")
 
     def _drop_disabled(items):
         return [x for x in items
@@ -598,8 +635,7 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     # CS3-01（Issue #5490 复审）：disabled 名单读取失败（None）→ 缓存/合并链整体跳过，
     # 只走注册表单源（get_installed_plugins 内部已按 filters_ok 降级）。
     if disabled is None:
-        log.warning("plugin_state: disabled-names unavailable -> registry-only "
-                    f"(repo={repo_key or '-'})")
+        _registry_only_warn_once("disabled", f"repo={repo_key or '-'}")
         return get_installed_plugins(repo_key, runtime_id, user_id)
     if cached and now - cached[0] < _CAP_CACHE_TTL:
         return [x for x in cached[1] if x and x.get("name") not in disabled][:PLUGIN_LIST_MAX]
@@ -624,3 +660,83 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     if merged:
         _CAP_CACHE[cache_key] = (now, list(merged))
     return list(merged)
+
+
+# ── Issue #6605：grape_t_plugin_registry 可见性契约列守卫 ─────────────────────
+# 生产根因：非 owner 库只有跨域视图（建视图时刻的列快照）或没有视图，scope/owner_id
+# （迁移 202612040006）不在位 → visibility_sql 的每条读取都 1054 → except 吞掉 →
+# registry-only 降级 + 逐请求 WARNING 刷屏。守卫口径：
+#   · 每进程探测一次（列在位与否在进程生命周期内不变，修复需重启，见部署顺序）；
+#   · 缺列：一条 ERROR（表/缺列/期望迁移版本/修复命令），三个读函数不再发 SQL——
+#     disabled/hidden 返回 None（fail-closed，复用既有 registry-only 降级链），
+#     registry 返回 []；
+#   · 探测走 schema_probe 双方言（MySQL 查 information_schema，视图列也在其中；
+#     sqlite 走 PRAGMA）。探测失败口径不对称是有意的：column_exists 自身失败
+#     按缺列（fail-closed，守住安全过滤）；外层组装失败按在位（fail-open，
+#     守卫故障不拦读取）——与 token_resolver 侧「凭据读取保可用」的 fail-open
+#     互补：安全过滤宁可误降级，凭据读取宁可多试一次。
+_REGISTRY_SCOPE_COLUMNS = ("scope", "owner_id")
+_REGISTRY_SCOPE_MIGRATION = "202612040006"
+_REGISTRY_SCOPE_REMEDIATION = (
+    "owner 库执行迁移 202612040006 后跑 "
+    "python3 scripts/domain_view_freshness.py --repair 重建非 owner 库跨域视图"
+    "（scripts/view_create_missing_allowlist.txt 已登记 grape_t_plugin_registry），"
+    "再重启进程")
+_registry_scope_state: "bool | None" = None
+#: registry-only 降级已告警的原因（每进程每原因一次，请求增加不新增告警）。
+_REGISTRY_ONLY_WARNED: set = set()
+
+
+def reset_registry_scope_probe() -> None:
+    """清空契约列探测与告警去重状态（测试/进程内复检用；无外部副作用）。"""
+    global _registry_scope_state
+    _registry_scope_state = None
+    _REGISTRY_ONLY_WARNED.clear()
+
+
+def _registry_scope_columns_present() -> bool:
+    """grape_t_plugin_registry 的 scope/owner_id 契约列在当前库是否在位。
+
+    每进程探测一次并缓存；缺列只产出一条 ERROR（含修复命令）。
+
+    探测失败的两种口径（均不抛异常，读取继续按降级链走）：
+      · ``column_exists`` 自身失败（方言/权限异常）→ 返回 False，按缺列处理
+        ——fail-closed：这里守住的是**安全过滤**（disabled/hidden 可见性名单），
+        探测故障误判缺列只是退到 registry-only 降级，误判在位才会放行越权数据；
+      · 外层组装探测（import/cursor）失败 → 缺列清单为空，按列在位处理
+        ——fail-open：守卫自身故障不应拦截读取（保持原行为），读取路径随后
+        自行失败并走各自的既有降级。
+    """
+    global _registry_scope_state
+    if _registry_scope_state is not None:
+        return _registry_scope_state
+    from src.kernel.session_manager import db
+    missing: list[str] = []
+    try:
+        from src.domains.runtime.schema_probe import column_exists
+        c = db.cursor()
+        missing = [col for col in _REGISTRY_SCOPE_COLUMNS
+                   if not column_exists(c, "grape_t_plugin_registry", col)]
+    except Exception as _e:  # noqa: BLE001 - 守卫自身故障不拦读取（保持原行为）
+        log.warning(f"plugin_state: registry scope probe failed: {_e}")
+        missing = []
+    if missing:
+        log.error(
+            "plugin_state: schema drift — grape_t_plugin_registry 缺列 %s"
+            "（期望迁移 %s，当前库为基表或跨域视图快照）；可见性读取停用（disabled/"
+            "hidden 返回 None、registry 兜底为空），不发必然 1054 的 SQL；"
+            "remediation: %s", ",".join(missing), _REGISTRY_SCOPE_MIGRATION,
+            _REGISTRY_SCOPE_REMEDIATION)
+        _registry_scope_state = False
+    else:
+        _registry_scope_state = True
+    return _registry_scope_state
+
+
+def _registry_only_warn_once(reason: str, detail: str) -> None:
+    """registry-only 降级告警：每进程每原因一次（不随请求数放大）。"""
+    if reason in _REGISTRY_ONLY_WARNED:
+        return
+    _REGISTRY_ONLY_WARNED.add(reason)
+    log.warning(f"plugin_state: visibility filters unavailable -> registry-only "
+                f"source ({detail})")

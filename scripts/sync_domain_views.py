@@ -38,6 +38,7 @@ import sys
 import pymysql
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from view_ddl_builder import ViewDDLError, build_view_ddl, check_ident  # noqa: E402
 
 DEFAULT_OWNER_DB = "grape_runtime_db"
@@ -51,7 +52,12 @@ DEFAULT_SYNC_TABLES = (
     # 属 60 个快赢视图之一），不再作为默认同步目标；确需恢复须先评审 view-allowlist。
     # 阶段 1 扩展（2026-11-12）：mgmt 侧同样缺这张跨域表 → 启动刷
     # "Table 'grape_dev_mgmt.grape_t_repo_credentials' doesn't exist"，VCS 凭据链路受影响
+    # Issue #6605：rc 归属 insight（table_ownership.json）——owner 库经 owner_db_for
+    # 推导为 insight 域库名，不再按默认 runtime owner 同步（runtime 无基表 → 恒 SKIP）。
     "grape_t_repo_credentials",
+    # Issue #6605：plugin_state 的可见性过滤（scope/owner_id，迁移 202612040006）在
+    # 非 mgmt 进程读跨域视图；视图缺列 → 1054 → registry-only 降级。
+    "grape_t_plugin_registry",
     # 接管会话（weekly-11）：owner=runtime，mgmt 的接入路由与 insight 只读
     "takeover_sessions",
     # 沙箱控制面 13 表（PR #1507 sandbox-uuid 线，owner 见 table_ownership.json；
@@ -88,6 +94,42 @@ def _split_list(raw: str) -> tuple[str, ...]:
         if item and item not in out:
             out.append(item)
     return tuple(out)
+
+
+# ── Issue #6605：per-table owner 解析 ──────────────────────────────────────────
+# 默认 owner 库（runtime）只对 runtime 归属的表成立；rc 归 insight、plugin_registry
+# 归 mgmt——按 configs/table_ownership.json（归属唯一权威）推导各域库名，否则
+# 「owner 侧不是基表」恒 SKIP，非 owner 库视图永远建不起来。
+_PROD_DOMAIN_DB = {"runtime": "grape_runtime_db", "mgmt": "grape_mgmt_db",
+                  "insight": "grape_insight_db"}
+_DEV_DOMAIN_DB = {"runtime": "grape_dev_runtime", "mgmt": "grape_dev_mgmt",
+                  "insight": "grape_dev_insight"}
+
+
+def _domain_db_map(default_owner_db: str) -> dict:
+    """按默认 owner 库名的族（grape_dev_* / grape_*_db）给三域推导库名。"""
+    if default_owner_db.startswith("grape_dev_"):
+        return dict(_DEV_DOMAIN_DB)
+    if default_owner_db in _PROD_DOMAIN_DB.values():
+        return dict(_PROD_DOMAIN_DB)
+    return {}   # 未知命名族（自定义库名）：回落默认 owner 库，由表存在性 SKIP 兜底
+
+
+def owner_db_for(table: str, default_owner_db: str) -> str:
+    """表的真实 owner 库名（Issue #6605）：归属唯一权威是 table_ownership.json。
+
+    未登记表 / 归属域库名不可推导 → 返回 ``default_owner_db``（保持旧行为：
+    owner 侧不是基表时 main 循环按 SKIP 处理，不误建）。
+    """
+    try:
+        from src.kernel.table_ownership import owner_map
+
+        owner = owner_map().get(table)
+    except Exception:  # noqa: BLE001 - 清单不可读时按默认 owner 处理
+        owner = None
+    if not owner:
+        return default_owner_db
+    return _domain_db_map(default_owner_db).get(owner, default_owner_db)
 
 
 
@@ -256,15 +298,20 @@ def main():
     changed = 0
     denied = 0
     for table in sync_tables:
-        base_type = table_type(owner, owner_db, table)
+        # Issue #6605：非 runtime 归属的表按归属域推导 owner 库（rc→insight、
+        # plugin_registry→mgmt）；未登记表保持默认 owner 库不变。
+        table_owner_db = owner_db_for(table, owner_db)
+        if table_owner_db != owner_db:
+            print(f"owner({table}) = {table_owner_db}（table_ownership.json 归属推导）")
+        base_type = table_type(owner, table_owner_db, table)
         if base_type != "BASE TABLE":
             print(f"SKIP {table}: owner 侧不是基表（{base_type}）")
             continue
-        cols = columns(owner, owner_db, table)
+        cols = columns(owner, table_owner_db, table)
         if not cols:
             print(f"SKIP {table}: owner 侧无列信息")
             continue
-        ddl = build_view_ddl(owner_db, table, cols)
+        ddl = build_view_ddl(table_owner_db, table, cols)
         for target in target_dbs:
             if not args.skip_allowlist and table not in allowed_for(allowed, target):
                 print(f"DENY {target}.{table}: 不在视图白名单（只减不增；"
