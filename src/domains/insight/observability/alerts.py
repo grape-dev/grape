@@ -35,6 +35,7 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 
 _SHORT_CACHE_LOCK = threading.RLock()
 _SHORT_CACHE_TTL = 10.0
+_SHORT_CACHE_MAX = 512
 _SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
 
 
@@ -50,8 +51,15 @@ def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
 
 
 def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    now = time.monotonic()
     with _SHORT_CACHE_LOCK:
-        _SHORT_CACHE[bucket][key] = (time.monotonic(), val)
+        table = _SHORT_CACHE[bucket]
+        table[key] = (now, val)
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
     return val
 
 

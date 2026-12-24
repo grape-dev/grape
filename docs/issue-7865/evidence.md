@@ -7,7 +7,7 @@
 
 | 接口 | 优化前（代码走查基线） | 优化后（本地实测 / 用例断言） |
 |------|------------------------|--------------------------------|
-| dashboard | 最近事件 6 次（1 全量 + 5 类型）、`query_engines` 20 次（5 类型 × 4 档）、场景/管线配置/技能映射每次重查、host/webhook/push 3 次、事件指标 5 条 SQL，合计约 40+ 次串行后台查询 | 冷缓存全请求后台原语 10 次：`check_repo_access`(1，含托管列表与实际 repo_key/角色复用) + `dashboard_recent_events_any`(1) + `agent_sessions_with_runtime`(1) + `get_scenes`(1) + `get_pipeline_config`(1) + `build_skill_display_map`(1) + `query_engines_batch`(1) + `dashboard_host_health_any`(1) + `event_dashboard_metrics`(1) + `pipeline_scene_advanced_options`(1)；独立只读查询走小并发池；45s 内热缓存进一步跳过元数据/引擎/主机健康原语 |
+| dashboard | 最近事件 6 次（1 全量 + 5 类型）、`query_engines` 20 次（5 类型 × 4 档）、场景/管线配置/技能映射每次重查、host/webhook/push 3 次、事件指标 5 条 SQL，合计约 40+ 次串行后台查询 | 冷缓存全请求后台原语 10 次（口径为**公开原语调用次数**，非内部 SQL 次数：`query_engines_batch` 内部 4 档 4 次查询、`dashboard_host_health_any` 内部 webhook/host/push 3 次读取，故实际 SQL 次数高于 10）：`check_repo_access`(1，含托管列表与实际 repo_key/角色复用) + `dashboard_recent_events_any`(1) + `agent_sessions_with_runtime`(1) + `get_scenes`(1) + `get_pipeline_config`(1) + `build_skill_display_map`(1) + `query_engines_batch`(1) + `dashboard_host_health_any`(1) + `event_dashboard_metrics`(1) + `pipeline_scene_advanced_options`(1)；独立只读查询走小并发池；45s 内热缓存进一步跳过元数据/引擎/主机健康原语 |
 | overview | `agent_tasks` 无窗口全量拉取、`obs_llm_usage` 明细拉回 Python、tasks/usage/engines 串行 | `obs_overview_task_rows_any` 下推 `since` 窗口粗筛；`_fetch_usage` SQL `SUM/GROUP BY`（模型+秒级桶+来源）；三块取数并发（单测断言各调用 1 次且不在主线程执行） |
 | alerts | `firing_summary` 与 `list_events` 各解析一次 scope（2 次 `visible_repo_keys` + 2 次 `credential_ids_visible`）；跨列 OR；`list_events` 锁内 `fetchall` | `obs_alerts` 路由调用 `alert_scope` 一次（单测断言 1 次），两段互斥谓词复用；`firing_summary`/`list_events` 锁内只 execute、锁外 fetch；规则列表与 firing 计数 10s 短 TTL 缓存 |
 | slo | `list_summaries` 逐条 SLO 解析可见范围并逐条 `metric_rollup.series`（查询数随 SLO 数 × 窗口组合增长） | 可见范围单次解析（单测断言 `visible_repo_keys` 1 次）；`metric_rollup.series_multi` 单次 SQL 覆盖不同窗口分组（单测用 30d/7d 混合 6 条 SLO 断言 `series_multi` 仅 1 次调用） |
@@ -26,7 +26,7 @@
 
 命令：`python3 -m pytest tests/insight/test_issue_7865_slow_api_governance.py -q`
 
-结果：`13 passed`（覆盖窗口过滤、批量事件、用量聚合与秒级精度、管理台 SLO repo 维、SLO 跨窗口单次批量查询、可见范围越权 404、空范围降级、rollup 回退、overview 并行取数、dashboard 缓存边界与线程安全、alerts scope 单次解析）。
+结果：`12 passed`（覆盖窗口过滤、看板事件单查询、用量聚合与秒级精度、管理台 SLO repo 维、SLO 跨窗口单次批量查询、可见范围越权 404、空范围降级、rollup 回退、overview 并行取数、dashboard 缓存边界与线程安全、alerts scope 单次解析）。
 
 ## 4. 待部署后复测项
 

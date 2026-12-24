@@ -52,34 +52,6 @@ def test_task_rows_window_filter_keeps_active_and_drops_old():
     _clean_tasks()
 
 
-def test_recent_events_by_agent_types_limits_per_type():
-    from src.kernel.session_manager import db, db_lock
-    from src.domains.runtime.public import recent_events_by_agent_types_any
-    repo = "gitcode:org/7865-events"
-    with db_lock:
-        c = db.cursor()
-        c.execute("DELETE FROM events WHERE repo_key=?", (repo,))
-        for i in range(4):
-            for at in ("coding", "qa"):
-                c.execute(
-                    "INSERT INTO events (repo_key, seq, event_type, agent_type, title, summary,"
-                    " status, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (repo, 786500 + i + (100 if at == "qa" else 0), "a2a_event", at,
-                     f"t{i}", f"s{i}", "completed", _iso(datetime.now(timezone.utc))))
-        db.commit()
-    try:
-        rows = recent_events_by_agent_types_any([repo], ["coding", "qa"], 2)
-        by_type = {}
-        for r in rows:
-            by_type.setdefault(r[2], []).append(r[0])
-        assert len(by_type["coding"]) == 2 and len(by_type["qa"]) == 2
-        assert max(by_type["coding"]) >= 786502 and max(by_type["qa"]) >= 786602
-    finally:
-        with db_lock:
-            db.cursor().execute("DELETE FROM events WHERE repo_key=?", (repo,))
-            db.commit()
-
-
 def test_overview_usage_aggregates_by_model_and_bucket():
     from src.kernel.session_manager import db, db_lock
     uid = 7865

@@ -1546,7 +1546,8 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     return result
 
 def _check_host_status(owner: str, repo: str, repo_key: str,
-                       webhook_state: str = "", detail: dict | None = None) -> str:
+                       webhook_state: str | None = None,
+                       detail: dict | None = None) -> str:
     """方案 X（F-2 落地）：纯本地判定托管状态，零 GitCode API 调用。
 
     - webhook 检测：读本地 managed_repos.webhook_id，>0 即视为存在；Issue #4241 起
@@ -1562,7 +1563,6 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
     - `webhook_state` 由调用方传入时复用（同一请求只读一次三态，QA Notice）；None 时自行读取。
     """
     from src.kernel.config import log as _log
-    detail = detail or {}
     try:
         from src.domains.mgmt.public import get_host_detail, set_host_status, _get_managed_webhook_id
         webhook_id = _get_managed_webhook_id(repo_key)
@@ -1971,13 +1971,14 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             _meta_cache_put(_hh_key, _hh)
     _hh = _hh or {}
     _webhook_state_value = _hh.get("webhook_state")
-    _host_detail = _hh.get("host_detail") or {"step": "", "error": "", "updated_at": ""}
+    _host_detail = _hh.get("host_detail")
     _push_health = _hh.get("push_health") or {}
     host_status = _check_host_status(owner, repo, _actual_repo_key,
-                                     webhook_state=_webhook_state_value or "",
+                                     webhook_state=_webhook_state_value,
                                      detail=_host_detail)
     if _webhook_state_value is None:
         _webhook_state_value = ""
+    _host_detail = _host_detail or {"step": "", "error": "", "updated_at": ""}
     _host_missing = _host_missing_items(host_status, _host_detail.get("step", "") if _host_detail else "")
 
     # 读取当前场景的高级选项（工作分支 + 自定义 key:value）

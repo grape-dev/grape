@@ -8011,16 +8011,16 @@ def dashboard_host_health_any(repo_key: str) -> dict:
     out: dict = {"webhook_state": None, "host_detail": None, "push_health": None}
     try:
         out["webhook_state"] = webhook_state(repo_key)
-    except Exception:
-        pass
+    except Exception as _e:
+        log.warning(f"dashboard: webhook state unavailable ({repo_key}): {_e}")
     try:
         out["host_detail"] = get_host_detail(repo_key)
-    except Exception:
-        pass
+    except Exception as _e:
+        log.warning(f"dashboard: host detail unavailable ({repo_key}): {_e}")
     try:
         out["push_health"] = push_credential_health_any(repo_key)
-    except Exception:
-        pass
+    except Exception as _e:
+        log.warning(f"dashboard: push credential health unavailable ({repo_key}): {_e}")
     return out
 
 

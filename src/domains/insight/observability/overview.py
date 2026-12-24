@@ -199,10 +199,10 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     sql += " GROUP BY bk, tz, model_key, model_raw, source"
     out: List[Dict[str, Any]] = []
     try:
+        c = db.cursor()
         with db_lock:
-            c = db.cursor()
             c.execute(sql, tuple(args))
-            rows = c.fetchall()
+        rows = c.fetchall()
     except Exception:
         return []
     for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:

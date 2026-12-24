@@ -3068,7 +3068,6 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "agent_runtime_health_snapshot_any",
            "runtime_credential_sample_rows_any",
            "obs_overview_task_rows_any", "obs_overview_credential_status_rows_any",
-           "recent_events_by_agent_types_any",
            "skill_agent_type_by_priority_any", "skill_rebind_candidate_rows_any",
            # QA 结论门禁读口（src/api/qa_gate.py；events 本域）
            "qa_gate_latest_event_any", "qa_gate_latest_pr_payload_any",
@@ -8954,34 +8953,6 @@ def obs_overview_task_rows_any(repo_keys, since: str = "") -> list[tuple]:
             c.execute(sql, tuple(args))
             out.extend(tuple(r) for r in (c.fetchall() or []))
     return out
-
-
-def recent_events_by_agent_types_any(repo_keys, agent_types, per_type_limit: int = 2) -> list[tuple]:
-    """按 agent_type 各取最近 N 条事件（7 列，列序同 query_events_any 的看板投影）。
-
-    单条 SQL 内按类型各自 LIMIT（UNION ALL 子查询），替代调用方逐类型循环查询。
-    空仓库键/空类型返回 `[]` 且零 SQL。
-    """
-    keys = [str(k) for k in (repo_keys or []) if k]
-    types = [str(t) for t in (agent_types or []) if t]
-    if not keys or not types:
-        return []
-    ph = ", ".join(["?", ] * len(keys))
-    lim = max(1, int(per_type_limit))
-    sel = "seq, event_type, agent_type, title, summary, status, created_at"
-    parts: list[str] = []
-    args: list[Any] = []
-    for atype in types:
-        parts.append(
-            f"SELECT * FROM (SELECT {sel} FROM events"
-            f" WHERE repo_key IN ({ph}) AND agent_type=?"
-            f" ORDER BY seq DESC LIMIT {lim})")
-        args.extend(keys)
-        args.append(atype)
-    sql = " UNION ALL ".join(parts)
-    with _any_cursor() as c:
-        c.execute(sql, tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
 
 
 def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,

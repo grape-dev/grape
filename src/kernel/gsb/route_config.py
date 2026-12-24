@@ -417,7 +417,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "module_for", "native_issue_number", "new_out_track_id", "node_agent_role",
         "node_matches_agent_role", "norm_repo", "normalize_dedup_level",
         "notify_stats", "now_iso", "obs_overview_credential_status_rows_any",
-        "obs_overview_task_rows_any", "recent_events_by_agent_types_any",
+        "obs_overview_task_rows_any",
         "dashboard_recent_events_any", "query_engines_batch",
         "online_credential_count_any", "outbox_counts",
         "outbox_get_row", "outbox_list_rows", "outbox_recent_undelivered",

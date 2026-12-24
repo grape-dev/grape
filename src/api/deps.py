@@ -943,7 +943,7 @@ def check_repo_access(user: dict, repo_key: str) -> dict | None:
     repos = user_db.get_managed_repos(uid)
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
-            return r  # 用户有权访问
+            return r
     # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
     # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted

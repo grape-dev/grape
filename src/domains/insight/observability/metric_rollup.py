@@ -894,7 +894,7 @@ def series_multi(specs: List[Dict[str, Any]]) -> List[Dict[str, List[Dict[str, A
     ph_d = ",".join("?" * len(all_dims))
     ph_m = ",".join("?" * len(all_mets))
     ph_r = ",".join("?" * len(all_res))
-    sql = (f"SELECT metric, bucket_start, value, cnt, dim_key FROM obs_metric_rollup"
+    sql = (f"SELECT metric, bucket_start, value, cnt, dim_key, resolution FROM obs_metric_rollup"
            f" WHERE resolution IN ({ph_r}) AND metric IN ({ph_m}) AND dim_key IN ({ph_d})")
     args: List[Any] = [*all_res, *all_mets, *all_dims]
     if lo is not None:
@@ -906,16 +906,17 @@ def series_multi(specs: List[Dict[str, Any]]) -> List[Dict[str, List[Dict[str, A
     sql += " ORDER BY bucket_start"
     rows: List[tuple] = []
     try:
+        c = db.cursor()
         with db_lock:
-            c = db.cursor()
             c.execute(sql, tuple(args))
-            rows = list(c.fetchall())
+        rows = list(c.fetchall())
     except Exception as e:
         log.warning(f"obs rollup series_multi failed: {e}")
         return [empty_result(s) for s in specs]
     for spec, info in zip(specs, norm):
         sel = [r[:4] for r in rows
                if r[0] in info["mets"] and r[4] in info["dims"]
+               and r[5] == info["resolution"]
                and r[1] and info["start"] <= r[1] <= info["end"]]
         agg = _aggregate_series_rows(sel)
         out = {m: agg.get(m, []) for m in (spec.get("metrics") or []) if m}
