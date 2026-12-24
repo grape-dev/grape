@@ -217,9 +217,11 @@ export function useGlobalWorkersState({
     } catch (e) {
       error.value = e.message
       loadError.value = e.message
-      noteAdminAuthError(e, authError, tr)
-      providers.value = []
-      workers.value = []
+      if (noteAdminAuthError(e, authError, tr)) {
+        // 仅 401 会话过期清空列表；403 权限不足/瞬时错误保留已加载数据。
+        providers.value = []
+        workers.value = []
+      }
     } finally {
       loading.value = false
     }
