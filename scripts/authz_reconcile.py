@@ -272,7 +272,8 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict], int]
                 print(f"  WARN grant {ref} {code} {scope}: {exc}")
             continue
         try:
-            service.revoke(ref, code, scope)
+            service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                           operator_source="system:authz_reconcile")
             counts["remove"] += 1
         except ValueError as exc:  # noqa: BLE001
             if str(exc) in ("LAST_OWNER_PROTECTED", "PERSONAL_OWNER_PROTECTED"):
