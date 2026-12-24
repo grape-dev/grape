@@ -1075,13 +1075,20 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("tasks", _e)
 
+    # 任务段降级时计数下发 null：0 与「这次没拿到」在前端画出来的东西一样（0 vs —）。
+    # 列表字段保持 []（同一次失败下本来就是空，前端按空列表画空态）。
+    _tasks_degraded = "tasks" in _degraded
+    if _tasks_degraded:
+        task_status_counts = issue_stats = today_stats = task_by_source = None
+        in_progress = None
+
     return {
         "timestamp": now_iso,
         "tasks": {
             "status_counts": task_status_counts,
             "issue_stats": issue_stats,
             "in_progress": in_progress,
-            "stuck_count": len(stuck_tasks),
+            "stuck_count": None if _tasks_degraded else len(stuck_tasks),
             "stuck_tasks": stuck_tasks,
             "failed_tasks": failed_tasks,
             "error_code_counts": error_code_counts,
