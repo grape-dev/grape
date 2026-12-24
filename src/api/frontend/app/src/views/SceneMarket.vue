@@ -457,14 +457,6 @@
           ☁ {{ td('hw_hint') }}
           <a class="sm__hwlink" @click="G.app.nav('settings')">{{ td('hw_goto_settings') }}</a>
         </div>
-        <!-- 工作分支：应用时自动生成，不再让用户选；可在 Loop 界面查看/修改 -->
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ tt('apply_sync_skills_label') }}</label>
-          <label class="sm__check">
-            <input v-model="applyCtx.syncSkills" type="checkbox" />
-            <span>{{ tt('apply_sync_skills_hint') }}</span>
-          </label>
-        </div>
       </div>
       <template #footer>
         <span class="sm__foot-hint">{{ tt('apply_branch_auto_hint') }}</span>
@@ -1629,8 +1621,6 @@ const applyCtx = reactive({
   newBranchName: '',
   newBranchRef: '',
   fields: [],
-  // 应用时把 Loop 的技能同步成仓库技能（默认不勾选，需用户显式选择）
-  syncSkills: false,
   busy: false,
 })
 const branchOpts = computed(() =>
@@ -1868,7 +1858,7 @@ function confirmApply() {
     applyCtx.workBranch || autoWorkBranch(),
     fields,
     sceneDisplayName,
-    applyCtx.syncSkills !== false
+    false
   )
 }
 // ── 应用后凭据/缺件引导（Issue #5515）──
@@ -1911,7 +1901,8 @@ function goPluginDetail(name) {
 function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName,
                       syncSkills) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
-  var reqBody = { display_name: sceneDisplayName || '', sync_skills: syncSkills !== false }
+  // 技能同步能力保留在后端；UI 当前不展示该勾选项，按「不同步」提交
+  var reqBody = { display_name: sceneDisplayName || '', sync_skills: false }
   G.API.post('/scenes/market/' + sceneId + '/apply?owner=' + owner + '&repo=' + repoName, reqBody)
     .then(function (r) {
       var sceneIdLocal = r.scene_id
