@@ -3,7 +3,11 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
-from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
+from src.kernel.audit.config import (
+    IPV4_SEARCH_BITS,
+    QUERY_DEFAULT_LIMIT,
+    QUERY_MAX_LIMIT,
+)
 from src.kernel.config import log
 from src.kernel.audit.privacy import encrypt_field, mask_ip, unprotect_row
 
@@ -177,7 +181,7 @@ def _ip_candidates(term: str) -> list[str]:
     except ValueError:
         pass
     try:
-        network = ipaddress.ip_network(f"{text}.0/24", strict=False)
+        network = ipaddress.ip_network(f"{text}.0/{IPV4_SEARCH_BITS}", strict=False)
     except ValueError:
         return []
     return [str(host) for host in network]

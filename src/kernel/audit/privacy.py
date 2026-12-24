@@ -9,7 +9,13 @@ import logging
 import os
 from typing import Any
 
-from .config import IP_HASH_BYTES, IP_HASH_CACHE_SIZE, IP_HASH_ITERATIONS
+from .config import (
+    IP_HASH_BYTES,
+    IP_HASH_CACHE_SIZE,
+    IP_HASH_ITERATIONS,
+    IP_MASK_GROUPS,
+    IPV6_MASK_BITS,
+)
 
 log = logging.getLogger("devops-bot")
 _PREFIX = "enc:v2:"
@@ -42,7 +48,7 @@ def mask_ip(value: Any) -> str:
         return ""
     if text.startswith(_PREFIX):
         return "***"
-    if text.endswith(".*") or text.endswith("::/48"):
+    if text.endswith(".*") or text.endswith(f"::/{IPV6_MASK_BITS}"):
         return text
     if "," in text:
         return ",".join(mask_ip(part.strip()) for part in text.split(","))
@@ -51,8 +57,8 @@ def mask_ip(value: Any) -> str:
     except ValueError:
         return "***"
     if isinstance(address, ipaddress.IPv4Address):
-        return ".".join(address.exploded.split(".")[:3]) + ".*"
-    return ":".join(address.exploded.split(":")[:3]) + "::/48"
+        return ".".join(address.exploded.split(".")[:IP_MASK_GROUPS]) + ".*"
+    return ":".join(address.exploded.split(":")[:IP_MASK_GROUPS]) + f"::/{IPV6_MASK_BITS}"
 
 
 @functools.lru_cache(maxsize=IP_HASH_CACHE_SIZE)

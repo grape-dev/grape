@@ -13,6 +13,7 @@ Primary source rationale:
 - queue drain 60 seconds from src/kernel/chat_queue_metrics.py:70
 - query value items 100 from src/api/git_repo_api.py
 - audit ip hash 16 bytes / 120000 iterations / 2048-entry LRU from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
+- audit ip mask IPv4 /24 + IPv6 /48 and search /24 from docs/issue-3878/plan.md
 """
 from __future__ import annotations
 
@@ -63,3 +64,6 @@ QUEUE_BATCH_SIZE = _env_int("GRAPE_AUDIT_QUEUE_BATCH_SIZE", 200)
 IP_HASH_ITERATIONS = _env_int("GRAPE_AUDIT_IP_HASH_ITERATIONS", 120000)
 IP_HASH_BYTES = _env_int("GRAPE_AUDIT_IP_HASH_BYTES", 16)
 IP_HASH_CACHE_SIZE = _env_int("GRAPE_AUDIT_IP_HASH_CACHE_SIZE", 2048)
+IP_MASK_GROUPS = _env_int("GRAPE_AUDIT_IP_MASK_GROUPS", 3)
+IPV6_MASK_BITS = _env_int("GRAPE_AUDIT_IPV6_MASK_BITS", 48)
+IPV4_SEARCH_BITS = _env_int("GRAPE_AUDIT_IPV4_SEARCH_BITS", 24)
