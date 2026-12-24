@@ -25,6 +25,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   const keyDetailId = ref('')
   const keyDetail = ref([])
   const keyDetailScope = ref('')
+  const keyDetailLoading = ref(false)
   const keyScopes = ref({})
   const keyDecisions = ref({})
   let keyBindings = []
@@ -50,55 +51,93 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       attempt()
     })
   }
+  const keyEditorHighlight = ref(false)
+  const keyEditSeq = ref(0)
+  let keyDetailReq = 0
+  let keyEditorTimer = null
 
   function bindingCaps(b) {
     return Array.isArray(b && b.capabilities) ? b.capabilities : []
+  }
+  function clearEditorHighlight() {
+    if (keyEditorTimer) {
+      clearTimeout(keyEditorTimer)
+      keyEditorTimer = null
+    }
+    keyEditorHighlight.value = false
+  }
+  function triggerEditorFeedback() {
+    clearEditorHighlight()
+    keyEditorHighlight.value = true
+    keyEditSeq.value += 1
+    keyEditorTimer = setTimeout(() => {
+      keyEditorHighlight.value = false
+      keyEditorTimer = null
+    }, 1800)
   }
   async function fetchKeyBindings() {
     const r = await call('GET', '/authz/key-bindings')
     keyBindings = r.items || []
     return keyBindings
   }
-  async function loadKeyDetail(id, scope) {
+  async function loadKeyDetail(id, scope, seq) {
     const all = scope ? keyBindings : await fetchKeyBindings()
+    if (seq !== keyDetailReq) return
     const active = all.filter((b) => b.subject_ref === `key:${id}` && b.status === 'active')
     const targets = scope ? active.filter((b) => String(b.scope_ref || '') === String(scope)) : active
     keyDetail.value = targets.map((b) => ({ ...b, caps: bindingCaps(b) }))
   }
   async function toggleKey(id) {
     keyEditorOpen.value = false
+    clearEditorHighlight()
+    keyDetailReq += 1
+    const seq = keyDetailReq
     if (keyDetailId.value === id && !keyDetailScope.value) {
       keyDetailId.value = ''
       keyDetail.value = []
+      keyDetailLoading.value = false
       return
     }
     keyDetailId.value = id
     keyDetailScope.value = ''
+    keyDetail.value = []
+    keyDetailLoading.value = true
     try {
-      await loadKeyDetail(id, '')
+      await loadKeyDetail(id, '', seq)
     } catch (e) {
       /* call() already surfaced the error */
+    } finally {
+      if (seq === keyDetailReq) keyDetailLoading.value = false
     }
   }
   async function showKeyScope(id, scope) {
     if (!scope) return
+    keyDetailReq += 1
+    const seq = keyDetailReq
     if (keyDetailId.value === id && keyDetailScope.value === scope) {
       keyDetailId.value = ''
       keyDetailScope.value = ''
       keyDetail.value = []
+      keyDetailLoading.value = false
       return
     }
     keyDetailId.value = id
     keyDetailScope.value = scope
+    keyDetail.value = []
+    keyDetailLoading.value = true
     try {
       if (!keyBindings.length) await fetchKeyBindings()
+      if (seq !== keyDetailReq) return
       // Reuse freshly loaded bindings when possible; only refetch on a miss/cold cache.
       if (!keyBindings.some((b) => b.subject_ref === `key:${id}` && b.status === 'active')) {
         await fetchKeyBindings()
+        if (seq !== keyDetailReq) return
       }
-      await loadKeyDetail(id, scope)
+      await loadKeyDetail(id, scope, seq)
     } catch (e) {
       /* call() already surfaced the error */
+    } finally {
+      if (seq === keyDetailReq) keyDetailLoading.value = false
     }
   }
   async function loadKeyScopes(list) {
@@ -302,11 +341,14 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   async function editKey(id) {
     keyEditorOpen.value = true
     keyId.value = String(id)
+    keyDetailReq += 1
     keyDetailId.value = ''
     keyDetailScope.value = ''
     keyDetail.value = []
     resetKeyDecisions()
+    keyDetailLoading.value = false
     setTab('personal')
+    triggerEditorFeedback()
     try {
       await loadKeySelection()
     } catch (e) {
@@ -314,7 +356,8 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     }
   }
   return {
-    keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
+    keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
+    keyScopes, keyEditorHighlight, keyEditSeq,
     fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
     keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
     loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,

@@ -196,38 +196,69 @@
           <p class="tx t2">{{ t('apikey_intro') }}</p>
           <div class="cd">
             <div class="cd-h"><h2>{{ t('apikey_list') }}</h2></div>
-            <table class="tbl">
-              <thead><tr><th>{{ t('col_name') }}</th><th>{{ t('col_grant_scope') }}</th><th>{{ t('col_created') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
-              <tbody>
-                <tr v-for="k in tokens" :key="k.id">
-                  <td>{{ k.name || t('unnamed') }}</td>
-                  <td>
-                    <button v-for="s in keyScopes[k.id] || []" :key="s" type="button"
-                      class="perm-chip perm-chip-btn" :class="{ 'is-active': keyDetailId === k.id && keyDetailScope === s }"
-                      :aria-expanded="keyDetailId === k.id && keyDetailScope === s"
-                      :title="t('scope_permissions_tip')"
-                      @click="showKeyScope(k.id, s)">{{ scopeLabel(s) }}</button>
-                    <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
-                  </td>
-                  <td class="tx t2">{{ k.created_at || '—' }}</td>
-                  <td>
-                    <button class="bt bt-s bt-o" @click="toggleKey(k.id)">{{ t('view') }}</button>
-                    <button class="bt bt-s bt-o" @click="editKey(k.id)">{{ t('edit') }}</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            <div v-if="keyDetailId" class="perm-detail">
-              <div v-for="g in keyDetailShown" :key="g.scope_ref + g.bundle_code" class="perm-kv">
-                <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
-                <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
-                <span v-if="!(g.caps || []).length" class="tx t2">{{ t('none') }}</span>
-              </div>
+            <div class="tw">
+              <table class="tbl">
+                <thead><tr><th>{{ t('col_name') }}</th><th>{{ t('col_grant_scope') }}</th><th>{{ t('col_created') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
+                <tbody>
+                  <template v-for="k in tokens" :key="k.id">
+                    <tr>
+                      <td>{{ k.name || t('unnamed') }}</td>
+                      <td>
+                        <button v-for="s in keyScopes[k.id] || []" :key="s" type="button"
+                          class="perm-chip perm-chip-btn" :class="{ 'is-active': keyDetailId === k.id && keyDetailScope === s }"
+                          :aria-expanded="keyDetailId === k.id && keyDetailScope === s"
+                          :title="t('scope_permissions_tip')"
+                          @click="showKeyScope(k.id, s)">{{ scopeLabel(s) }}</button>
+                        <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
+                      </td>
+                      <td class="tx t2">{{ k.created_at || '—' }}</td>
+                      <td>
+                        <button class="bt bt-s bt-o"
+                          :aria-expanded="keyDetailId === k.id"
+                          :aria-controls="'key-detail-' + k.id"
+                          @click="toggleKey(k.id)">{{ t('view') }}</button>
+                        <button class="bt bt-s bt-o"
+                          :aria-expanded="keyEditorOpen && String(keyId) === String(k.id)"
+                          aria-controls="key-editor-panel"
+                          @click="editKey(k.id)">{{ t('edit') }}</button>
+                      </td>
+                    </tr>
+                    <tr v-if="keyDetailId === k.id" class="perm-expand-row">
+                      <td :colspan="4">
+                        <div :id="'key-detail-' + k.id" class="perm-inline-panel" role="region" :aria-label="t('key_detail')">
+                          <template v-if="!(keyScopes[k.id] || []).length">
+                            <span class="tx t2">{{ t('ungranted') }}</span>
+                            <button v-if="canMember" type="button" class="bt bt-s bt-p" @click="editKey(k.id)">{{ t('go_grant') }}</button>
+                          </template>
+                          <span v-else-if="keyDetailLoading" class="tx t2">{{ t('loading') }}</span>
+                          <template v-else>
+                            <div v-for="g in keyDetailShown" :key="g.scope_ref + g.bundle_code" class="perm-kv">
+                              <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
+                              <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
+                              <span v-if="!(g.caps || []).length" class="tx t2">{{ t('none') }}</span>
+                            </div>
+                          </template>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
             </div>
           </div>
 
-          <div class="cd" v-if="keyEditorOpen">
-            <div class="cd-h"><h2>{{ t('grant_apikey') }}</h2></div>
+          <div v-if="keyEditorOpen && canMember"
+            id="key-editor-panel"
+            ref="keyEditorEl"
+            class="cd key-editor"
+            :class="{ 'is-highlight': keyEditorHighlight }"
+            role="region"
+            :aria-label="editingKeyName ? t('editing_key', { name: editingKeyName }) : t('grant_apikey')"
+            tabindex="-1">
+            <div class="cd-h">
+              <h2>{{ t('grant_apikey') }}</h2>
+              <span v-if="editingKeyName" class="perm-editing-key" role="status">{{ t('editing_key', { name: editingKeyName }) }}</span>
+            </div>
             <div class="srow">
               <label>{{ t('key') }}</label>
               <select v-model="keyId" class="ipt" @change="loadKeySelection">
@@ -313,7 +344,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import {
   createPermissionLabels,
   scopeRepo as _scopeRepo,
@@ -499,12 +530,33 @@ async function loadOrg() {
   }
 }
 const {
-  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
+  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
+  keyScopes, keyEditorHighlight, keyEditSeq,
   fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
   keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
   loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
   changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
 } = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
+const keyEditorEl = ref(null)
+const editingKeyName = computed(() => {
+  const k = tokens.value.find((x) => String(x.id) === String(keyId.value))
+  if (k) return k.name || t('unnamed')
+  return keyId.value ? t('unnamed') : ''
+})
+function prefersReducedMotion() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+watch(keyEditSeq, async () => {
+  await nextTick()
+  const el = keyEditorEl.value
+  if (!el) return
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' })
+  }
+  if (typeof el.focus === 'function') el.focus({ preventScroll: true })
+})
 const keyDetailShown = computed(() => {
   const rows = keyDetail.value || []
   const scope = keyDetailScope.value
@@ -583,10 +635,19 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .perm-inline input { width: 14px; height: 14px; margin: 0; }
 .key-scope { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
+.perm-expand-row td { padding: 0 10px 10px; background: var(--bg); }
+.perm-expand-row:hover td { background: var(--bg); }
+.perm-inline-panel { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--c); }
+.key-editor { scroll-margin-top: 16px; transition: border-color .2s, box-shadow .2s; }
+.key-editor:focus { outline: none; }
+.key-editor:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.key-editor.is-highlight { border-color: var(--c-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 22%, transparent); }
+.perm-editing-key { font-size: 12px; font-weight: 600; color: var(--c-accent); }
 .perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
 .perm-result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); font-size: 13px; }
 .ipt { min-height: 32px; padding: 6px 10px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); color: var(--t); font-size: 13px; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .tbl th, .tbl td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--b); }
 .tbl th { color: var(--t2); font-weight: 500; }
+@media (prefers-reduced-motion: reduce) { .key-editor { transition: none; } }
 </style>
