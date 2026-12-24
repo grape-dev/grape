@@ -541,7 +541,7 @@ def _probe_reuse_response(job_id: str, provider_id: str, exec_fields: dict,
     return payload
 
 
-# 值 = 2；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（Provider 级 probe 并发上限）；
+# 值 = 2；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（Provider 级 probe 并发上限）；
 #   实测状态：未测（平台侧探活并发与 429 误伤率实测后定档，见 §10.22.13）。
 # env PROBE_PROVIDER_MAX_CONCURRENCY：空白/非法回落 2，<1 夹紧。
 _PROBE_PROVIDER_MAX_CONCURRENCY_DEFAULT = 2

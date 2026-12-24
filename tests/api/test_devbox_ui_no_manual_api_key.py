@@ -17,6 +17,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VUE = ROOT / "src/api/frontend/app/src/views/RuntimesView.vue"
 ADMIN_VUE = ROOT / "src/api/frontend/app/src/views/AdminGlobalWorkersTabs.vue"
+# 2026-12-24 组件拆分：admin 侧 Provider 表单（含 API key 输入）在 ProviderForm.vue。
+ADMIN_PROVIDER_FORM = (ROOT / "src/api/frontend/app/src/views/components"
+                       / "AdminGlobalWorkers" / "ProviderForm.vue")
 # 2026-12-23 UI 拆分：校验徽标/文案样式在组件，状态归一与换发动作在 composable。
 DEVBOX_BADGE = ROOT / "src/api/frontend/app/src/views/components/DevboxValidationBadge.vue"
 DEVBOX_COMPOSABLE = ROOT / "src/api/frontend/app/src/composables/useDevboxCredentials.js"
@@ -87,7 +90,7 @@ def test_existing_credential_exposes_validation_state_and_revalidate():
                 "validation_invalid", "revalidate"):
         assert key in zh and key in en, f"缺 devbox.{key}（zh/en 都要）"
     # admin 侧 Provider 表单仍保留 API key（global=Admin Provider，合法）
-    admin = ADMIN_VUE.read_text(encoding="utf-8")
+    admin = ADMIN_PROVIDER_FORM.read_text(encoding="utf-8")
     assert 'v-model.trim="pform.api_key"' in admin
 
 

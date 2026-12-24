@@ -280,7 +280,11 @@ def test_ui_badges_and_i18n_guard():
     文案已迁到 shell/locales/{zh,en}/admin.json 的 admin.global_workers.*，组件只留 t(key)
     与主题令牌：断言要按当前实现分别检查两处，不能再去组件里找中文字面量。
     """
-    src = open(VUE, encoding="utf-8").read()
+    gw_dir = os.path.join(
+        ROOT, "src/api/frontend/app/src/views/components/AdminGlobalWorkers")
+    src = (open(VUE, encoding="utf-8").read() + "\n"
+           + open(os.path.join(gw_dir, "display.js"), encoding="utf-8").read() + "\n"
+           + open(os.path.join(gw_dir, "global-workers.css"), encoding="utf-8").read())
     ui_zh = json.dumps(_gw("zh"), ensure_ascii=False)
     ui_en = json.dumps(_gw("en"), ensure_ascii=False)
     assert "function validationState(" in src
@@ -288,11 +292,11 @@ def test_ui_badges_and_i18n_guard():
     assert "function validationLabel(" in src and "function validationTitle(" in src
     assert "gw-val-chip" in src and "is-blocked_pending_validation" in src
     assert "is-blocked_invalid_credential" in src
-    # Provider 行与 Worker 行都挂徽标（拆分后徽标在 WorkerTable/ProviderTable）
+    # 徽标锚点在 ProviderTable.vue（components/ 根），AdminGlobalWorkers 子目录为拆分产物
     _comp = pathlib.Path(os.path.join(
         ROOT, "src/api/frontend/app/src/views/components"))
     _all = src + "".join(
-        f.read_text(encoding="utf-8") for f in _comp.glob("*.vue"))
+        f.read_text(encoding="utf-8") for f in _comp.rglob("*.vue"))
     assert _all.count("validationChipVisible(") >= 2
     assert "待校验" in ui_zh
     assert "校验失败" in ui_zh

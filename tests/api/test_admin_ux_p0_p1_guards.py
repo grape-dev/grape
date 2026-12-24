@@ -22,12 +22,29 @@ APP = FRONTEND / "app" / "src"
 ADMIN_HTML = FRONTEND / "shell" / "admin.html"
 ADMIN_VIEW = APP / "views" / "AdminView.vue"
 GW_PAGE = APP / "views" / "AdminGlobalWorkersTabs.vue"
+# 2026-12-24 组件拆分：列表/面板/展示函数/共享样式在 components/AdminGlobalWorkers。
+GW_DIR = APP / "views" / "components" / "AdminGlobalWorkers"
+GW_CSS = GW_DIR / "global-workers.css"
 GW_STATE = APP / "composables" / "useGlobalWorkersState.js"
+GW_DATA = APP / "composables" / "useGlobalWorkersData.js"
 VITE_CONFIG = FRONTEND / "app" / "vite.config.js"
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _gw_bundle(*extra: str) -> str:
+    """页面 + 拆分后的组件/展示函数/共享样式 + 额外源码，按整体校验。"""
+    parts = [_read(GW_PAGE)]
+    for p in sorted(GW_DIR.rglob("*")):
+        if p.is_file() and p.suffix in (".vue", ".js", ".css"):
+            parts.append(_read(p))
+    for name in extra:
+        path = {"data": GW_DATA}.get(name)
+        if path is not None:
+            parts.append(_read(path))
+    return "\n".join(parts)
 
 
 def _relative_luminance(rgb):
@@ -56,7 +73,8 @@ def test_p0_1_admin_shell_loads_ag_component_css_and_has_modal_fallback():
     # shipping an invisible confirmation modal.
     assert "AG component CSS bundle missing" in vite
     assert "admin-view.css missing .a-modal__mask fallback" in vite
-    assert "viewcss/admin-view.css?v=9" in html
+    assert re.search(r"viewcss/admin-view\.css\?v=\d+", html)
+    assert re.search(r"/static-vue/assets/ag-ui\.css\?v=\d+", html)
 
     view = _read(ADMIN_VIEW)
     mask = re.search(r"\.a-modal__mask\s*\{([^}]*)\}", view, re.S)
@@ -101,7 +119,8 @@ def test_p0_2_admin_sidebar_is_a_narrow_screen_drawer():
 
 
 def test_p1_6_contrast_tokens_meet_aa():
-    page = _read(GW_PAGE)
+    # 亮色 token 在 Tabs.vue 的 :root 块，暗色覆盖在拆分后的 global-workers.css。
+    page = _gw_bundle()
     # Light health green (可用 / 能力完整 / 执行器).
     assert "--gw-green: #15803d;" in page
     # Dark health green and blue text (over #303033 card).
@@ -124,7 +143,7 @@ def test_p1_7_errors_are_independent_from_empty_state_and_retryable():
     assert "const loadError = ref('')" in state
     assert "loadError.value = e.message" in state
 
-    page = _read(GW_PAGE)
+    page = _gw_bundle("data")
     assert 'class="gw-error-state"' in page
     assert 'role="alert"' in page
     assert 'data-testid="providers-error"' in page
@@ -149,7 +168,7 @@ def test_p1_8_deep_links_are_explicit_and_global_workers_gets_overview():
     # recognized before that fallback.
     assert "view.value = 'cfg'\n    G.history.replaceState({}, '', '/admin')" in view
 
-    page = _read(GW_PAGE)
+    page = _gw_bundle()
     assert 'data-testid="gw-landing"' in page
     assert "if (pview.value === 'overview') return path" in page
     assert "pview.value = 'overview'" in page
@@ -157,9 +176,10 @@ def test_p1_8_deep_links_are_explicit_and_global_workers_gets_overview():
 
 
 def test_narrow_screen_containers_can_shrink():
-    page = _read(GW_PAGE)
-    assert re.search(r"\.gw\{[^}]*min-width:0", page)
+    page = _gw_bundle()
+    css = _read(GW_CSS)
+    assert re.search(r"\.gw\{[^}]*min-width:0", page, re.S)
     assert re.search(r"\.mn\s*\{[^}]*min-width:\s*0", _read(ADMIN_VIEW))
-    narrow = page.split("@media(max-width:900px)", 1)[1]
+    narrow = css.split("@media(max-width:900px)", 1)[1]
     assert ".gw-toolbar .gw-search" in narrow
     assert "min-width:0" in narrow

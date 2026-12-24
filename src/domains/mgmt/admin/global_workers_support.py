@@ -44,11 +44,11 @@ _GOVERNANCE = {"legacy", "review"}
 # 供需要「改 env 即生效」的调用点使用。逐值「来源（五源）/实测状态」注在常量旁，
 # 汇总表见设计文档 §10.22.13「数值来源与调优」。
 
-# 值 = 120；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>；实测状态：未测
+# 值 = 120；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；实测状态：未测
 #   （待测：按平台/模板数量分档各采 ≥50 次首扫端到端，取 p95 回填 §10.22.13）。
 # env WORKER_SCAN_TIMEOUT_SEC：空白/非法回落 120；<5 夹紧。
 _WORKER_SCAN_TIMEOUT_SEC_DEFAULT = 120
-# 值 = 120；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>；实测状态：未测
+# 值 = 120；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；实测状态：未测
 #   （待测：kill 端到端 ≥50 次 p95；与 scan 共用同一窗口，避免两个入口阻塞上限分叉）。
 # env WORKER_KILL_TIMEOUT_SEC：空白/非法回落 120；<5 夹紧。
 _WORKER_KILL_TIMEOUT_SEC_DEFAULT = 120
@@ -75,7 +75,7 @@ WORKER_KILL_TIMEOUT_SEC = worker_kill_timeout_sec()
 #   （待测：最大 Provider 整轮扫描 p99 ×1.5，≥30 次，回填 §10.22.13）。
 # env SCAN_JOB_TIMEOUT_SEC：空白/非法回落 600；低于回收下限 → 夹紧到下限。
 _SCAN_JOB_TIMEOUT_SEC_DEFAULT = 600
-# 值 = 60；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（防「仍在跑的慢 job 被
+# 值 = 60；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（防「仍在跑的慢 job 被
 #   误杀」的硬地板，不是业务阈值）；实测状态：未测（待测：首扫 p95 反向校验）。
 # env SCAN_JOB_TIMEOUT_FLOOR：空白/非法回落 60；<5 夹紧。
 _SCAN_JOB_TIMEOUT_SEC_FLOOR_DEFAULT = 60

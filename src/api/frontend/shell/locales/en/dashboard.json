@@ -437,5 +437,8 @@
   "loop_stat_summary": "Requirements {total} · Closure rate {rate}%",
   "loop_stat_issue": "Requirements",
   "loop_stat_rate_title": "Requirement closure rate {rate}%",
-  "pr_subscription_enabled_badge": "PR subscription enabled"
+  "pr_subscription_enabled_badge": "PR subscription enabled",
+  "scene_view_card": "Card",
+  "scene_view_table": "Table",
+  "scene_branch_running": "Running branch: {branch}"
 }

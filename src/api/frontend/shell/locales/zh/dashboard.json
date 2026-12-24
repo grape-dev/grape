@@ -437,5 +437,8 @@
   "loop_stat_summary": "需求量 {total} · 需求闭环率 {rate}%",
   "loop_stat_issue": "需求",
   "loop_stat_rate_title": "需求闭环率 {rate}%",
-  "pr_subscription_enabled_badge": "已开启 PR 订阅"
+  "pr_subscription_enabled_badge": "已开启 PR 订阅",
+  "scene_view_card": "卡片",
+  "scene_view_table": "表格",
+  "scene_branch_running": "当前在跑分支：{branch}"
 }

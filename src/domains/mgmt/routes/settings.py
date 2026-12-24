@@ -5971,16 +5971,26 @@ def scan_sandbox_templates(provider_id: str, user: dict = Depends(require_no_ses
                                   created_by=(user.get("username") or "admin"))
     _res = _sub.result
     # A14：已发布契约的 added_templates / existing_templates 是列表字段，existing 是
-    # 已存在计数；回执里带真实清单（reconcile 产出），queued（未拿到回执）时才为空。
-    _added_tpls = list(_res.get("added_templates") or [])
-    _existing_tpls = list(_res.get("existing_templates") or [])
-    _out = {"scanned": int(_res.get("scanned") or 0),
-            "valid": int(_res.get("valid") or 0),
-            "existing": len(_existing_tpls) if _existing_tpls
-                        else max(0, int(_res.get("updated") or 0)),
-            "added": int(_res.get("added") or 0),
-            "disabled": int(_res.get("disabled") or 0),
-            "updated": int(_res.get("updated") or 0),
+    # 已存在计数；真实清单在 reconcile 结果里（job 结果以 scan 子字典保存），queued
+    # （未拿到回执）时才为空。
+    _scan = _res.get("scan") if isinstance(_res.get("scan"), dict) else {}
+
+    def _num(key: str) -> int:
+        raw = _scan.get(key, _res.get(key))
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    _added_tpls = list((_scan.get("added_templates") or _res.get("added_templates")) or [])
+    _existing_tpls = list(
+        (_scan.get("existing_templates") or _res.get("existing_templates")) or [])
+    _out = {"scanned": _num("scanned"),
+            "valid": _num("valid"),
+            "existing": len(_existing_tpls) if _existing_tpls else max(0, _num("updated")),
+            "added": _num("added"),
+            "disabled": _num("disabled"),
+            "updated": _num("updated"),
             "added_templates": _added_tpls, "existing_templates": _existing_tpls,
             "worker_job_id": _sub.job_id, "job_id": _sub.job_id,
             "executor": _sub.executor, "status": _sub.status}
