@@ -115,6 +115,21 @@ def sync_vcs_role(user_id, repo_key: str, *, trigger: str = "") -> dict:
     return vcs_role_sync.sync_user_repo(user_id, repo_key, trigger=trigger)
 
 
+def refresh_vcs_role(user_id, repo_key: str, *, trigger: str = "") -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.refresh_user_role(user_id, repo_key, trigger=trigger or "manual")
+
+
+def vcs_sync_status() -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.sync_status()
+
+
+def vcs_sync_gate() -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.enforce_gate()
+
+
 def backfill_vcs_roles(*, dry_run: bool = False, limit: int = 0) -> dict:
     from src.domains.authz import vcs_role_sync
     return vcs_role_sync.backfill_vcs_roles(dry_run=dry_run, limit=limit)

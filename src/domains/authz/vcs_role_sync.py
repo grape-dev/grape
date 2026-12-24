@@ -7,6 +7,10 @@ legacy `link-org` 绑定保留不自动撤；`unknown` 只标记 stale、不动�
 
 from __future__ import annotations
 
+import json
+import os
+import threading
+import time
 from datetime import datetime, timezone
 
 from src.domains.authz import db, service
@@ -314,13 +318,15 @@ def list_backfill_candidates() -> list[dict]:
         return []
 
     scope_to_repo: dict[str, str] = {}
-    for _uid, rk in list(cands):
+    pair_scope: dict[tuple[str, str], str] = {}
+    for uid, rk in list(cands):
         try:
             scope = repo_scope_for(rk)
         except Exception:  # noqa: BLE001
             scope = ""
         if scope:
             scope_to_repo[scope] = rk
+            pair_scope[(uid, rk)] = scope
     try:
         rows = db.conn().execute(
             "SELECT DISTINCT b.scope_ref, s.external_ref"
@@ -333,28 +339,610 @@ def list_backfill_candidates() -> list[dict]:
             scope, ref = str(r[0] or ""), str(r[1] or "")
             rk = scope_to_repo.get(scope)
             if rk and ref.startswith("grape:"):
-                cands.add((ref[len("grape:"):], rk))
+                uid = ref[len("grape:"):]
+                cands.add((uid, rk))
+                pair_scope[(uid, rk)] = scope
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] backfill binding scan failed: {exc}")
 
-    return [{"uid": uid, "repo_key": rk} for uid, rk in sorted(cands)]
+    return [{"uid": uid, "repo_key": rk, "scope": pair_scope.get((uid, rk), "")}
+            for uid, rk in sorted(cands)]
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value
+
+
+def _meta_get(key: str) -> str:
+    try:
+        row = db.conn().execute(
+            "SELECT v FROM grape_t_auth_meta WHERE k=?", (key,)
+        ).fetchone()
+        return str(row["v"]) if row else ""
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] meta read failed key={key}: {exc}")
+        return ""
+
+
+def _meta_set(key: str, value) -> None:
+    text = str(value)[:255]
+    try:
+        c = db.conn()
+        cur = c.execute("SELECT v FROM grape_t_auth_meta WHERE k=?", (key,)).fetchone()
+        if cur:
+            c.execute("UPDATE grape_t_auth_meta SET v=? WHERE k=?", (text, key))
+        else:
+            c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES(?,?)", (key, text))
+        c.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] meta write failed key={key}: {exc}")
+
+
+def _mgmt_rows(sql: str, params: tuple = ()) -> list:
+    try:
+        from src.domains.mgmt.user import db as user_db
+        with user_db.db_lock:
+            cur = user_db.db.cursor()
+            cur.execute(sql, params)
+            return list(cur.fetchall())
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] mgmt query failed: {exc}")
+        return []
+
+
+def _repo_key_for_scope(scope_ref: str) -> str:
+    scope = str(scope_ref or "")
+    if not scope.startswith("org:") or "/repo:" not in scope:
+        return ""
+    org_id, repo_name = scope[4:].split("/repo:", 1)
+    rows = _mgmt_rows(
+        "SELECT repo_key FROM managed_repos WHERE repo_name=? AND COALESCE(org_id,'')=?",
+        (repo_name, org_id),
+    )
+    for r in rows:
+        if r and r[0]:
+            return _canonical_repo_key(str(r[0]))
+    rows = _mgmt_rows(
+        "SELECT m.repo_key FROM managed_repos m"
+        " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
+        " WHERE m.repo_name=? AND o.id=?",
+        (repo_name, org_id),
+    )
+    for r in rows:
+        if r and r[0]:
+            return _canonical_repo_key(str(r[0]))
+    return ""
+
+
+def list_repo_related_users(repo_key: str) -> list[str]:
+    rk = _canonical_repo_key(repo_key)
+    users: set[str] = set()
+    for r in _mgmt_rows(
+            "SELECT DISTINCT user_id FROM user_repos WHERE LOWER(repo_key)=LOWER(?)", (rk,)):
+        uid = str(r[0] or "").strip() if r else ""
+        if uid and uid != "0":
+            users.add(uid)
+    for r in _mgmt_rows(
+            "SELECT DISTINCT COALESCE(host_user_id,'') FROM managed_repos"
+            " WHERE LOWER(repo_key)=LOWER(?)", (rk,)):
+        uid = str(r[0] or "").strip() if r else ""
+        if uid and uid != "0":
+            users.add(uid)
+    try:
+        scope = repo_scope_for(rk)
+    except Exception:  # noqa: BLE001
+        scope = ""
+    if scope:
+        try:
+            rows = db.conn().execute(
+                "SELECT DISTINCT s.external_ref FROM grape_t_auth_binding b"
+                " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+                " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+                " WHERE b.status='active' AND b.scope_ref=?"
+                " AND u.code IN ('repo-viewer','repo-developer','repo-maintainer','repo-admin')",
+                (scope,),
+            ).fetchall()
+            for r in rows:
+                ref = str(r[0] or "")
+                if ref.startswith("grape:") and ref[6:]:
+                    users.add(ref[6:])
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[VCS_ROLE_SYNC] repo binding subjects scan failed: {exc}")
+    return sorted(users)
+
+
+def list_user_sync_candidates(uid) -> list[str]:
+    uid_s = str(uid or "").strip()
+    if not uid_s:
+        return []
+    repos: set[str] = set()
+    for r in _mgmt_rows("SELECT repo_key FROM user_repos WHERE user_id=?", (uid_s,)):
+        if r and r[0]:
+            repos.add(_canonical_repo_key(str(r[0])))
+    for r in _mgmt_rows(
+            "SELECT repo_key FROM managed_repos WHERE host_user_id=?", (uid_s,)):
+        if r and r[0]:
+            repos.add(_canonical_repo_key(str(r[0])))
+    try:
+        ref = _subject_ref(uid_s)
+        rows = db.conn().execute(
+            "SELECT DISTINCT b.scope_ref FROM grape_t_auth_binding b"
+            " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+            " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " WHERE s.external_ref=? AND b.status='active'"
+            " AND u.code IN ('repo-viewer','repo-developer','repo-maintainer','repo-admin')",
+            (ref,),
+        ).fetchall()
+        for r in rows:
+            rk = _repo_key_for_scope(str(r[0] or ""))
+            if rk:
+                repos.add(rk)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] user binding scan failed uid={uid_s}: {exc}")
+    return sorted(repos)
+
+
+def _spawn_async(fn, name: str) -> None:
+    threading.Thread(target=fn, name=name[:64], daemon=True).start()
+
+
+_PENDING_LOCK = threading.Lock()
+_PENDING: dict[str, threading.Timer] = {}
+
+
+def _safe_sync(uid: str, repo_key: str, trigger: str) -> None:
+    try:
+        sync_user_repo(uid, repo_key, trigger=trigger)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] async sync failed uid={uid} repo={repo_key}: {exc}")
+
+
+def enqueue_sync(uid, repo_key: str, *, trigger: str = "") -> bool:
+    uid_s = str(uid or "").strip()
+    rk = str(repo_key or "").strip()
+    if not uid_s or not rk:
+        return False
+    _spawn_async(lambda: _safe_sync(uid_s, rk, trigger),
+                 f"vcs-sync-{uid_s}-{rk}")
+    return True
+
+
+def enqueue_repo_users(repo_key: str, *, trigger: str = "",
+                       extra_users=None) -> int:
+    rk = _canonical_repo_key(repo_key)
+    users = set(list_repo_related_users(rk))
+    for uid in extra_users or ():
+        uid_s = str(uid or "").strip()
+        if uid_s and uid_s != "0":
+            users.add(uid_s)
+    if not users:
+        return 0
+    ordered = sorted(users)
+
+    def _run():
+        for uid in ordered:
+            _safe_sync(uid, rk, trigger)
+
+    _spawn_async(_run, f"vcs-sync-repo-{rk}")
+    return len(ordered)
+
+
+def _debounce_seconds() -> float:
+    value = _env_float("GRAPE_AUTHZ_SYNC_DEBOUNCE_SECONDS", 1.0)
+    return max(0.0, value)
+
+
+def _schedule_debounced(key: str, fn, name: str) -> bool:
+    delay = _debounce_seconds()
+    if delay <= 0:
+        _spawn_async(fn, name)
+        return True
+    with _PENDING_LOCK:
+        if key in _PENDING:
+            return False
+
+        def _fire():
+            with _PENDING_LOCK:
+                _PENDING.pop(key, None)
+            fn()
+
+        timer = threading.Timer(delay, _fire)
+        timer.daemon = True
+        _PENDING[key] = timer
+        timer.start()
+        return True
+
+
+def enqueue_user_candidates(uid, *, trigger: str = "login") -> bool:
+    uid_s = str(uid or "").strip()
+    if not uid_s:
+        return False
+
+    def _run():
+        for rk in list_user_sync_candidates(uid_s):
+            _safe_sync(uid_s, rk, trigger)
+
+    return _schedule_debounced(f"user:{uid_s}", _run, f"vcs-sync-user-{uid_s}")
+
+
+def refresh_user_role(uid, repo_key: str, *, trigger: str = "manual") -> dict:
+    return sync_user_repo(uid, repo_key, trigger=trigger)
+
+
+_MEMBER_EVENT_TOKENS = ("member", "membership", "repository_member", "repo_member")
+
+
+def _canon_event_header(event_header: str) -> str:
+    text = str(event_header or "").strip().lower()
+    if text.endswith(" hook"):
+        text = text[:-5].strip()
+    return text.replace(" ", "_")
+
+
+def parse_member_event(provider: str, repo_key: str, event_header: str,
+                       payload: dict) -> dict | None:
+    if not isinstance(payload, dict):
+        return None
+    canon = _canon_event_header(event_header)
+    object_kind = str(payload.get("object_kind") or "").strip().lower()
+    if not (any(tok in canon for tok in _MEMBER_EVENT_TOKENS)
+            or object_kind in _MEMBER_EVENT_TOKENS):
+        return None
+    obj = payload.get("object_attributes")
+    obj = obj if isinstance(obj, dict) else {}
+    action = str(payload.get("action") or obj.get("action")
+                 or payload.get("event") or "").strip().lower()
+    login = ""
+    for key in ("member", "user", "target_user", "assignee", "object_attributes"):
+        candidate = payload.get(key)
+        if not isinstance(candidate, dict):
+            continue
+        for field_name in ("login", "username", "name", "external_login"):
+            value = str(candidate.get(field_name) or "").strip()
+            if value:
+                login = value
+                break
+        if login:
+            break
+    if not login:
+        for field_name in ("member_login", "username", "user_name", "login"):
+            value = str(payload.get(field_name) or "").strip()
+            if value:
+                login = value
+                break
+    return {"provider": str(provider or "").strip().lower(),
+            "repo_key": repo_key, "action": action or "update", "login": login}
+
+
+def handle_member_event(provider: str, repo_key: str, event_header: str,
+                        payload: dict) -> dict:
+    parsed = parse_member_event(provider, repo_key, event_header, payload)
+    if parsed is None:
+        return {"handled": False}
+    action = parsed["action"]
+    login = parsed["login"]
+    if not login:
+        return {"handled": True, "enqueued": False, "action": action,
+                "reason": "MEMBER_LOGIN_MISSING"}
+    uid = 0
+    try:
+        from src.domains.mgmt.public import resolve_user_id_by_platform_login
+        uid = resolve_user_id_by_platform_login(parsed["provider"], login) or 0
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] member user lookup failed provider={provider}: {exc}")
+    if not uid:
+        return {"handled": True, "enqueued": False, "action": action,
+                "reason": "USER_NOT_MAPPED"}
+    enqueued = enqueue_sync(str(uid), parsed["repo_key"],
+                            trigger=f"webhook-member:{action}")
+    return {"handled": True, "enqueued": bool(enqueued), "action": action,
+            "uid": str(uid)}
+
+
+def _binding_snapshot_state(uid, repo_key: str, scope_ref: str) -> dict:
+    state = {"scope": scope_ref, "sync": [], "legacy": [], "manual": [],
+             "subject_exists": False}
+    if not scope_ref:
+        return state
+    ref = _subject_ref(uid)
+    try:
+        sub = service.get_subject(ref)
+        if sub is None:
+            return state
+        state["subject_exists"] = True
+        active = _active_repo_bindings(sub["id"], scope_ref)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] inspect failed repo={repo_key}: {exc}")
+        state["error"] = True
+        return state
+    state["sync"] = [r["code"] for r in active
+                     if str(r.get("granted_by") or "") == _SYNC_SOURCE]
+    state["legacy"] = [r["code"] for r in active
+                       if str(r.get("granted_by") or "") == _LEGACY_SOURCE]
+    state["manual"] = [r["code"] for r in active
+                       if str(r.get("granted_by") or "") not in (_SYNC_SOURCE, _LEGACY_SOURCE)]
+    return state
+
+
+def _apply_probed_snapshot(uid, repo_key: str, snapshot: dict, *,
+                           scope: str | None = None, trigger: str = "") -> dict:
+    save_snapshot(uid, repo_key, snapshot)
+    result = apply_snapshot(uid, repo_key, snapshot, scope=scope)
+    result["trigger"] = trigger
+    return result
+
+
+def _plan_change(uid, repo_key: str, snapshot: dict, scope_ref: str) -> dict:
+    state, target = project_snapshot(snapshot or {})
+    plan = {"state": state, "target": target, "action": "noop",
+            "add": [], "remove": [], "manual_override": False}
+    if not scope_ref:
+        plan["action"] = "skip_scope_unresolved"
+        return plan
+    current = _binding_snapshot_state(uid, repo_key, scope_ref)
+    if current.get("error"):
+        plan["action"] = "error"
+        return plan
+    sync_codes = list(current["sync"])
+    legacy_codes = list(current["legacy"])
+    manual_codes = list(current["manual"])
+    if state == "unknown":
+        plan["action"] = "preserve_unknown"
+        return plan
+    if manual_codes:
+        plan["manual_override"] = True
+        plan["remove"] = sync_codes
+        plan["action"] = "manual_override"
+        return plan
+    if state == "denied":
+        plan["remove"] = sync_codes
+        plan["action"] = "revoked_denied"
+        return plan
+    if legacy_codes:
+        plan["action"] = "preserve_legacy"
+        return plan
+    if not target:
+        plan["remove"] = sync_codes
+        plan["action"] = "revoked_no_target"
+        return plan
+    plan["add"] = [target] if target not in sync_codes else []
+    plan["remove"] = [code for code in sync_codes if code != target]
+    plan["action"] = "synced" if plan["add"] or plan["remove"] else "noop"
+    return plan
+
+
+def _record_last_run(out: dict) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _meta_set("vcs_role_sync_last_run_at", ts)
+    _meta_set("vcs_role_sync_last_result", "ok" if int(out.get("failed") or 0) == 0 else "failed")
+    counts = {k: int(out.get(k) or 0) for k in
+              ("candidates", "add", "remove", "keep", "unknown",
+               "manual_override", "legacy", "failed")}
+    _meta_set("vcs_role_sync_last_counts", json.dumps(counts, separators=(",", ":")))
+
+
+def reconcile_vcs_roles(*, dry_run: bool = False, limit: int = 0,
+                        batch_size: int | None = None,
+                        rate_limit_seconds: float | None = None,
+                        probe=None) -> dict:
+    candidates = list_backfill_candidates()
+    out = {"dry_run": bool(dry_run), "candidates": len(candidates),
+           "add": 0, "remove": 0, "keep": 0, "unknown": 0,
+           "manual_override": 0, "legacy": 0, "failed": 0, "applied": 0,
+           "items": []}
+    if limit and int(limit) > 0:
+        todo = candidates[:int(limit)]
+    else:
+        todo = candidates
+    size = batch_size if batch_size is not None else int(_env_float("GRAPE_AUTHZ_SYNC_BATCH_SIZE", 0))
+    if size and size > 0:
+        todo = todo[:size]
+    rate = (rate_limit_seconds if rate_limit_seconds is not None
+            else _env_float("GRAPE_AUTHZ_SYNC_RATE_LIMIT_SECONDS", 0.0))
+    probe_fn = probe or probe_snapshot
+    for index, item in enumerate(todo):
+        uid = str(item.get("uid") or "")
+        rk = str(item.get("repo_key") or "")
+        if not uid or not rk:
+            continue
+        scope_ref = str(item.get("scope") or "")
+        if not scope_ref:
+            try:
+                scope_ref = repo_scope_for(rk)
+            except Exception:  # noqa: BLE001
+                scope_ref = ""
+        try:
+            snapshot = probe_fn(uid, rk)
+        except Exception as exc:  # noqa: BLE001
+            out["failed"] += 1
+            out["items"].append({"uid": uid, "repo_key": rk, "action": "probe_failed",
+                                 "error": str(exc)[:200]})
+            log.warning(f"[VCS_ROLE_SYNC] reconcile probe failed uid={uid} repo={rk}: {exc}")
+            continue
+        plan = _plan_change(uid, rk, snapshot, scope_ref)
+        action = plan["action"]
+        if action == "preserve_unknown":
+            out["unknown"] += 1
+        elif action == "manual_override":
+            out["manual_override"] += 1
+        elif action == "preserve_legacy":
+            out["legacy"] += 1
+        out["add"] += len(plan["add"])
+        out["remove"] += len(plan["remove"])
+        if action in ("noop", "preserve_unknown", "manual_override", "preserve_legacy"):
+            out["keep"] += 1
+        if action != "noop":
+            out["items"].append({
+                "uid": uid, "repo_key": rk, "action": action,
+                "state": plan["state"], "add": list(plan["add"]),
+                "remove": list(plan["remove"]),
+            })
+        if dry_run:
+            continue
+        try:
+            _apply_probed_snapshot(uid, rk, snapshot, scope=scope_ref,
+                                   trigger="reconcile")
+            out["applied"] += 1
+        except Exception as exc:  # noqa: BLE001
+            out["failed"] += 1
+            log.warning(f"[VCS_ROLE_SYNC] reconcile apply failed uid={uid} repo={rk}: {exc}")
+        if rate > 0 and index + 1 < len(todo):
+            time.sleep(rate)
+    if not dry_run:
+        _record_last_run(out)
+    return out
 
 
 def backfill_vcs_roles(*, dry_run: bool = False, limit: int = 0) -> dict:
-    """一次性存量回填；dry_run 仅统计候选，不探测、不写任何表。"""
+    return reconcile_vcs_roles(dry_run=dry_run, limit=limit)
+
+
+def _parse_iso_utc(text: str) -> float | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _sync_thresholds() -> dict:
+    min_cov = _env_float("GRAPE_AUTHZ_SYNC_MIN_COVERAGE", 0.8)
+    max_unknown = _env_float("GRAPE_AUTHZ_SYNC_MAX_UNKNOWN_RATIO", 0.2)
+    interval = _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INTERVAL_SECONDS", 300.0)
+    if interval <= 0:
+        interval = 300.0
+    max_age = _env_float("GRAPE_AUTHZ_SYNC_MAX_AGE_SECONDS", max(900.0, interval * 3))
+    return {"min_coverage": min_cov, "max_unknown_ratio": max_unknown,
+            "max_age_seconds": max_age}
+
+
+def sync_status() -> dict:
     candidates = list_backfill_candidates()
-    out = {"dry_run": dry_run, "candidates": len(candidates),
-           "applied": 0, "unknown": 0, "failed": 0}
-    if dry_run:
-        return out
-    todo = candidates[:limit] if limit and limit > 0 else candidates
-    for item in todo:
+    total = len(candidates)
+    active_pairs: set[tuple[str, str]] = set()
+    try:
+        rows = db.conn().execute(
+            "SELECT DISTINCT s.external_ref, b.scope_ref FROM grape_t_auth_binding b"
+            " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+            " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " WHERE b.status='active' AND b.granted_by='vcs-role-sync'"
+            " AND u.code IN ('repo-viewer','repo-developer','repo-maintainer','repo-admin')"
+        ).fetchall()
+        for r in rows:
+            ref = str(r[0] or "")
+            if ref.startswith("grape:"):
+                active_pairs.add((ref[6:], str(r[1] or "")))
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] status binding scan failed: {exc}")
+    synced = sum(1 for c in candidates
+                 if (str(c.get("uid") or ""), str(c.get("scope") or "")) in active_pairs)
+    coverage = (synced / total) if total else 1.0
+    pending = max(0, total - synced)
+    snapshot_rows = 0
+    unknown_rows = 0
+    for r in _mgmt_rows(
+            "SELECT COALESCE(vcs_role_state,''), COUNT(*) FROM user_repos"
+            " GROUP BY COALESCE(vcs_role_state,'')"):
+        state = str(r[0] or "") if r else ""
+        count = int(r[1] or 0) if r and len(r) > 1 else 0
+        snapshot_rows += count
+        if state == "unknown":
+            unknown_rows += count
+    unknown_ratio = (unknown_rows / snapshot_rows) if snapshot_rows else 0.0
+    last_run_at = _meta_get("vcs_role_sync_last_run_at")
+    last_result = _meta_get("vcs_role_sync_last_result")
+    thresholds = _sync_thresholds()
+    alerts: list[str] = []
+    if last_result == "failed":
+        alerts.append("last_reconcile_failed")
+    if total > 0:
+        if coverage < thresholds["min_coverage"]:
+            alerts.append("coverage_below_threshold")
+        if unknown_ratio > thresholds["max_unknown_ratio"]:
+            alerts.append("unknown_ratio_too_high")
+        last_ts = _parse_iso_utc(last_run_at)
+        if last_ts is None:
+            alerts.append("reconcile_never_run")
+        elif (time.time() - last_ts) > thresholds["max_age_seconds"]:
+            alerts.append("reconcile_stale")
+    status = {
+        "ok": not alerts,
+        "alerts": alerts,
+        "candidates": total,
+        "synced": synced,
+        "pending": pending,
+        "coverage": round(coverage, 4),
+        "unknown": unknown_rows,
+        "snapshot_rows": snapshot_rows,
+        "unknown_ratio": round(unknown_ratio, 4),
+        "last_run_at": last_run_at,
+        "last_result": last_result,
+        "thresholds": thresholds,
+    }
+    try:
+        from src.domains.authz import observability as _obs
+        _obs.observe_vcs_sync(status)
+    except Exception:  # noqa: BLE001
+        pass
+    return status
+
+
+def enforce_gate() -> dict:
+    status = sync_status()
+    return {"ok": bool(status["ok"]), "alerts": list(status["alerts"]),
+            "coverage": status["coverage"], "pending": status["pending"],
+            "unknown_ratio": status["unknown_ratio"],
+            "last_run_at": status["last_run_at"],
+            "last_result": status["last_result"],
+            "thresholds": status["thresholds"]}
+
+
+_SYNC_TASKS: set = set()
+
+
+def start_vcs_role_sync_scheduler(interval: float | None = None):
+    from src.domains.mgmt.user.periodic_worker import (
+        run_periodic_loop, start_periodic_task,
+    )
+
+    interval_s = float(interval if interval is not None else
+                       _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INTERVAL_SECONDS", 300.0))
+    if interval_s <= 0:
+        interval_s = 300.0
+    initial = _env_float("GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", 60.0)
+    if initial < 0:
+        initial = 0.0
+
+    async def _cycle():
+        import asyncio
         try:
-            res = sync_user_repo(item["uid"], item["repo_key"], trigger="backfill")
-            out["applied"] += 1
-            if res.get("state") == "unknown":
-                out["unknown"] += 1
+            await asyncio.to_thread(reconcile_vcs_roles)
+            status = await asyncio.to_thread(sync_status)
+            if status.get("alerts"):
+                log.warning(
+                    f"[VCS_ROLE_SYNC] gate alerts={','.join(status['alerts'])} "
+                    f"coverage={status['coverage']} pending={status['pending']}"
+                )
         except Exception as exc:  # noqa: BLE001
-            out["failed"] += 1
-            log.warning(f"[VCS_ROLE_SYNC] backfill failed item={item}: {exc}")
-    return out
+            log.warning(f"[VCS_ROLE_SYNC] reconcile cycle failed: {exc}")
+
+    def _factory():
+        return run_periodic_loop("vcs role sync", interval_s, initial, _cycle)
+
+    return start_periodic_task("vcs-role-sync-reconcile", _factory, _SYNC_TASKS,
+                               f"VCS role sync scheduler (interval={interval_s}s)")
+
+
+async def stop_vcs_role_sync_scheduler():
+    from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
+    await stop_periodic_tasks(_SYNC_TASKS, "VCS role sync scheduler")

@@ -3068,6 +3068,21 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
 
+    try:
+        from src.domains.authz.vcs_role_sync import handle_member_event
+        _member = handle_member_event("gitcode", f"gitcode:{repo}", event_header, payload)
+    except Exception as _me:
+        log.warning(f"Webhook member sync dispatch failed repo={repo}: {_me}")
+        _member = {"handled": False}
+    if _member.get("handled"):
+        log.info(f"Webhook member sync: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} enqueued={_member.get('enqueued')} "
+                 f"reason={_member.get('reason', '')}")
+        return {"status": "ok", "event_type": event_header,
+                "member_sync": bool(_member.get("enqueued")),
+                "action": _member.get("action", ""),
+                "message": "member sync enqueued" if _member.get("enqueued") else "member sync skipped"}
+
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
         if result.get("status") == "repo_deleted":
@@ -3201,6 +3216,21 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             return JSONResponse(status_code=403, content={"code": 403, "message": "invalid token"})
 
     log.info(f"GitHub Webhook: verified, repo={repo}, event={event_header}")
+
+    try:
+        from src.domains.authz.vcs_role_sync import handle_member_event
+        _member = handle_member_event("github", f"github:{repo}", event_header, payload)
+    except Exception as _me:
+        log.warning(f"GitHub Webhook member sync dispatch failed repo={repo}: {_me}")
+        _member = {"handled": False}
+    if _member.get("handled"):
+        log.info(f"GitHub Webhook member sync: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} enqueued={_member.get('enqueued')} "
+                 f"reason={_member.get('reason', '')}")
+        return {"status": "ok", "event_type": event_header,
+                "member_sync": bool(_member.get("enqueued")),
+                "action": _member.get("action", ""),
+                "message": "member sync enqueued" if _member.get("enqueued") else "member sync skipped"}
 
     try:
         _gh_payload = json.loads(body)

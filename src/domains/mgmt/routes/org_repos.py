@@ -572,8 +572,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
     try:
-        from src.domains.authz.vcs_role_sync import sync_user_repo
-        sync_user_repo(user["id"], repo_key, trigger="org-bind")
+        from src.domains.authz.vcs_role_sync import enqueue_repo_users
+        enqueue_repo_users(repo_key, trigger="org-bind", extra_users=[user["id"]])
     except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断关联业务
         log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
     return _repo_payload(row)
@@ -790,6 +790,11 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
             "target_org_id": target_org_id,
         },
     )
+    try:
+        from src.domains.authz.vcs_role_sync import enqueue_repo_users
+        enqueue_repo_users(source_key, trigger="org-transfer", extra_users=[user["id"]])
+    except Exception as exc:  # noqa: BLE001 - 权限同步不得阻断迁移业务
+        log.warning(f"org repo transfer vcs role sync failed repo={source_key}: {exc}")
     _schedule_context_sync(org_id)
     _schedule_context_sync(target_org_id)
     try:
