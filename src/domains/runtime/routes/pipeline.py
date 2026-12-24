@@ -84,11 +84,7 @@ AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 
 
-def _read_cursor():
-    from src.kernel import db_registry
-    if db_registry.db_lock_held():
-        return db_registry.cursor_for("runtime")
-    return db_registry.read_cursor_for("runtime")
+from src.domains.runtime.db_read import runtime_read_cursor as _read_cursor
 
 # Issue #3444：状态映射收敛单一来源——直接复用 pipeline_status.EVENT_STATUS_MAP，
 # 消除本表缺 skipped/deduped（去重留痕）导致 issues_center status_num 回落 0(pending)

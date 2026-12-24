@@ -1910,6 +1910,10 @@ TASK_TIMEOUT_FAILED = "timeout_failed"
 TASK_BLOCKED = "blocked"
 
 _TASK_COLUMNS_LIST = [c.strip() for c in _TASK_COLUMNS.split(",")]
+_STATUS_VIEW_COLUMNS = (
+    "id", "status", "result_text", "exit_code", "errors",
+    "created_at", "started_at", "completed_at",
+)
 
 _TASK_SIGNAL_COLUMNS = ("stream_ended", "self_reported")
 
@@ -4943,24 +4947,24 @@ def lookup_task_by_event_seq(runtime_id, expected_event_seq) -> dict | None:
 
 
 def get_task_status_view(task_id) -> dict | None:
+    _cols = [x for x in _STATUS_VIEW_COLUMNS if x in _table_columns("agent_tasks")]
     with _rt_read_ctx() as c:
         c.execute(
-            "SELECT id, status, result_text, exit_code, errors, "
-            "created_at, started_at, completed_at "
-            "FROM agent_tasks WHERE id=?",
+            f"SELECT {', '.join(_cols)} FROM agent_tasks WHERE id=?",
             (task_id,))
         row = c.fetchone()
     if not row:
         return None
+    _row = dict(zip(_cols, row))
     return {
-        "id": row[0],
-        "status": row[1],
-        "result_text": row[2] or "",
-        "exit_code": row[3],
-        "errors": row[4] or "",
-        "created_at": row[5],
-        "started_at": row[6],
-        "completed_at": row[7],
+        "id": _row.get("id"),
+        "status": _row.get("status"),
+        "result_text": _row.get("result_text") or "",
+        "exit_code": _row.get("exit_code"),
+        "errors": _row.get("errors") or "",
+        "created_at": _row.get("created_at"),
+        "started_at": _row.get("started_at"),
+        "completed_at": _row.get("completed_at"),
     }
 
 

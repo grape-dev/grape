@@ -615,6 +615,10 @@ def count_scene_scopes(repo_key: str = "", q: str = "", created_by: str = "",
                 scoped = base
         except Exception as e:
             log.warning(f"count_scene_scopes failed: {e}")
+            if created_by:
+                return {"total": 0, "all_total": 0}
+            if mine:
+                return {"total": 0, "mine_total": 0}
             return {"total": 0}
     if created_by:
         return {"total": scoped, "all_total": base}

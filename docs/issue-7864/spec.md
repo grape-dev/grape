@@ -26,7 +26,7 @@
 - `/api/takeover/sessions`：批量统计忽略派发数，列表读路径出锁。
 - `/api/scenes/with-pipeline`：作用域计数合并单 SQL，节点技能判定与显示名请求级复用。
 - `/api/pipeline/{owner}/{repo}`：窗口、事件、issue 批量、任务表、执行态、留痕解析全部走只读免锁通道。
-- `/api/scenes/branches/{owner}/{repo}`：多页分支拉取改并发，保持串行停止/截断语义。
+- `/api/scenes/branches/{owner}/{repo}`：多页分支拉取改滚动窗口并发，保持串行停止/截断语义（短页/错误即停，不再提交后续批次）。
 - `/api/issues/{issue_id}/pipeline`：issue 回读与留痕解析走只读免锁通道。
 - `/api/events/detail/{id}`：agent logs 读取支持免锁只读通道。
 - `/api/runtime/tasks/{task_id}/status`：状态轮询改窄列查询，不解密 `env_extra`、不 join runtime 表。

@@ -5683,24 +5683,22 @@ def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
     """
     if not event_seq:
         return [], False
+    def _read_logs(c):
+        rows = c.execute(
+            f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+            "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
+            (event_seq, max_rows + 1)).fetchall()
+        row = c.execute(
+            "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        return rows, row
+
     try:
         if reader is not None:
             with reader() as c:
-                rows = c.execute(
-                    f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                    "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
-                    (event_seq, max_rows + 1)).fetchall()
-                row = c.execute(
-                    "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+                rows, row = _read_logs(c)
         else:
             with db_lock:
-                c = db.cursor()
-                rows = c.execute(
-                    f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                    "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
-                    (event_seq, max_rows + 1)).fetchall()
-                row = c.execute(
-                    "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+                rows, row = _read_logs(db.cursor())
         sub_items = [_agent_log_row_item(r) for r in reversed(rows)]
         legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
         return _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)

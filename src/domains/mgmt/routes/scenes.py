@@ -2,6 +2,7 @@
 from src.kernel.audit.decorators import audited
 
 import json, os, re, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi.responses import JSONResponse
@@ -62,7 +63,6 @@ _DEFAULT_WORK_BRANCH = "main"
 # 与 VcsApiClient.paginate_pages 的默认 max_pages=20 对齐；校验侧
 # org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
 _BRANCHES_MAX_PAGES = 20
-_BRANCHES_FETCH_WORKERS = 5
 
 # Issue #6780：场景评论分页/长度口径与技能评论对齐（默认 20，上限 50，纯文本 ≤1000 字）。
 _SCENE_COMMENT_PAGE_DEFAULT = 20
@@ -1180,6 +1180,10 @@ _SCENE_HEALTH_CACHE_TTL = _env_float(
     "SCENE_HEALTH_CACHE_TTL_SECONDS", 30.0)
 _SCENE_HEALTH_CACHE_MAX_ENTRIES = _env_int(
     "SCENE_HEALTH_CACHE_MAX_ENTRIES", 1024)
+# Issue #7864 B2：分支并发度 <undecided: 需要 GitCode 分支接口限流阈值与
+# 多并发实测吞吐/错误率>；默认 1 保持原串行语义，env override 可配置，
+# 测量数据到位后收敛最终值（见 docs/issue-7864/pending-values.md）。
+_BRANCHES_FETCH_WORKERS = _env_int("BRANCHES_FETCH_WORKERS", 1)
 _scene_health_cache: dict = {}
 _scene_health_cache_lock = threading.Lock()
 
@@ -2661,6 +2665,60 @@ def _detect_repo_provider(owner: str, repo: str) -> str:
         return _hits[0]
     return _provs[0]
 
+def _probe_initial_branch_pages(client, path: str, append_page):
+    data = client._card_or_legacy_get(f"{path}?per_page=100&page=1")
+    if isinstance(data, dict) and data.get("error"):
+        return 1, data
+    if not isinstance(data, list) or not data:
+        return 1, None
+    append_page(data)
+    if len(data) < 100:
+        return 1, None
+    if _BRANCHES_MAX_PAGES <= 1:
+        return 2, None
+    data2 = client._card_or_legacy_get(f"{path}?per_page=100&page=2")
+    if isinstance(data2, dict) and data2.get("error"):
+        return 2, data2
+    if not isinstance(data2, list) or not data2:
+        return 2, None
+    append_page(data2)
+    return (3 if len(data2) >= 100 else 2), None
+
+
+def _fetch_branch_pages_rolling(client, path: str, first_page: int, append_page):
+    next_page = first_page
+    while next_page <= _BRANCHES_MAX_PAGES:
+        batch = list(range(
+            next_page,
+            min(next_page + _BRANCHES_FETCH_WORKERS, _BRANCHES_MAX_PAGES + 1)))
+        if not batch:
+            break
+
+        def _fetch(_p):
+            try:
+                return True, client._card_or_legacy_get(
+                    f"{path}?per_page=100&page={_p}")
+            except Exception as _e:
+                return False, _e
+
+        with ThreadPoolExecutor(
+                max_workers=min(_BRANCHES_FETCH_WORKERS, len(batch))) as pool:
+            results = dict(zip(batch, pool.map(_fetch, batch)))
+        for page in batch:
+            ok, data = results.get(page, (False, None))
+            if not ok:
+                return page, data
+            if isinstance(data, dict) and data.get("error"):
+                return page, data
+            if not isinstance(data, list) or not data:
+                return page, None
+            append_page(data)
+            if len(data) < 100:
+                return page, None
+            next_page = page + 1
+    return next_page, None
+
+
 @router.get("/branches/{owner}/{repo}", operation_id="scenes_branches", summary="List repo branches", description="Lists all repo branches (for the advanced-options work-branch picker). Optional provider/repo_key query param overrides platform detection (2026-10-24: same-name GitHub repos could shadow managed GitCode repos). Issue #542: results are cached in-process for 90s; pass refresh=1 to bypass the cache (response carries a `cached` flag).")
 def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str = "",
                        refresh: int = Query(0, description="1=绕过缓存强制刷新（手动刷新入口）"),
@@ -2721,6 +2779,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     _err = None
     _log_prefix = f"List branches failed for {_pname} {owner}/{repo}"
     truncated = False
+
     def _append_page(data):
         for b in data:
             branches.append({
@@ -2728,53 +2787,11 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
                 "protected": bool(b.get("protected", False)),
             })
 
-    next_page = 1
     try:
-        data = _client._card_or_legacy_get(f"{_path}?per_page=100&page=1")
-        if isinstance(data, dict) and data.get("error"):
-            _err = data
-        elif isinstance(data, list) and data:
-            _append_page(data)
-            if len(data) >= 100:
-                next_page = 2
-                if _BRANCHES_MAX_PAGES > 1:
-                    data2 = _client._card_or_legacy_get(f"{_path}?per_page=100&page=2")
-                    if isinstance(data2, dict) and data2.get("error"):
-                        _err = data2
-                    elif isinstance(data2, list) and data2:
-                        _append_page(data2)
-                        if len(data2) >= 100:
-                            next_page = 3
-                            if _BRANCHES_MAX_PAGES > 2:
-                                from concurrent.futures import ThreadPoolExecutor
-                                _pages = list(range(3, _BRANCHES_MAX_PAGES + 1))
-
-                                def _fetch(_p):
-                                    try:
-                                        return True, _client._card_or_legacy_get(
-                                            f"{_path}?per_page=100&page={_p}")
-                                    except Exception as _e:
-                                        return False, _e
-
-                                with ThreadPoolExecutor(
-                                        max_workers=min(_BRANCHES_FETCH_WORKERS, len(_pages))) as _pool:
-                                    _results = dict(zip(_pages, _pool.map(_fetch, _pages)))
-                                for _p in _pages:
-                                    _ok, _data = _results.get(_p, (False, None))
-                                    if not _ok:
-                                        _err = _data
-                                        break
-                                    if isinstance(_data, dict) and _data.get("error"):
-                                        _err = _data
-                                        break
-                                    if not isinstance(_data, list) or not _data:
-                                        next_page = _p
-                                        break
-                                    _append_page(_data)
-                                    if len(_data) < 100:
-                                        next_page = _p
-                                        break
-                                    next_page = _p + 1
+        next_page, _err = _probe_initial_branch_pages(_client, _path, _append_page)
+        if _err is None and next_page == 3 and _BRANCHES_MAX_PAGES > 2:
+            next_page, _err = _fetch_branch_pages_rolling(
+                _client, _path, next_page, _append_page)
         truncated = next_page > _BRANCHES_MAX_PAGES
     except HTTPException:
         raise
