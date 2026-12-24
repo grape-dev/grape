@@ -15,6 +15,7 @@ from src.domains.runtime.agents.failure_info import parse_failure_info
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
 from src.domains.mgmt import public as _mgmt_dash
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
 
@@ -949,7 +950,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("runtimes", _e)
         try:
-            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
+            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo):
                 rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
                 # 跳过已注销（revoked）凭据绑定的远端引擎（与 Workers 视图一致）。
                 # Issue #417：吊销=物理删除凭据行，LEFT JOIN 得 NULL（cred_pk 为 None）
@@ -966,23 +967,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     except Exception:
                         _seen_ts = 0
                     if _seen_ts and (now_ts - _seen_ts) > 7 * 86400:
-                        continue
-                # 远端引擎跟随 Worker scope 过滤（与 Workers 视图一致）
-                if (cid or 0) > 0 and repo:
-                    # 仓库级看板：global + 自己的 user + 该 repo 的 worker
-                    pass  # repo 级过滤由前端按需处理，后端不过滤
-                elif (cid or 0) > 0:
-                    # 全局看板：global scope worker 的引擎才展示给所有用户
-                    # user scope worker 的引擎只展示给 owner
-                    _cred_scope = ''
-                    _cred_owner = ''
-                    try:
-                        _cr = _rt_dash.dashboard_credential_scope_owner(cid)
-                        if _cr:
-                            _cred_scope, _cred_owner = _cr[0] or '', _cr[1] or ''
-                    except Exception:
-                        pass
-                    if _cred_scope == 'user' and _cred_owner != _uname:
                         continue
                 base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
                 mode = "remote" if (cid or 0) > 0 else "local"
@@ -1970,8 +1954,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
+    from src.domains.mgmt.public import repo_url as _repo_page_url
+
     return {
         "repo": _actual_repo_key,
+        "web_url": _repo_page_url(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,
@@ -2039,3 +2026,7 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
             return ["token"]
         return ["bot"]
     return []
+
+
+
+add_subgroup_routes(router)

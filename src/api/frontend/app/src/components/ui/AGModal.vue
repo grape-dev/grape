@@ -17,8 +17,8 @@
               v-if="closable"
               type="button"
               class="a-modal__close"
-              :aria-label="closeLabel"
-              :title="closeLabel"
+              :aria-label="closeText"
+              :title="closeText"
               @click="$emit('close')"
             >
               <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -44,19 +44,38 @@
 </template>
 
 <script setup>
-defineProps({
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+
+const props = defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, default: '' },
-  // 点遮罩是否关闭：表单型弹窗（如创建组织）关掉它，避免误点丢失已填内容，
-  // 只允许显式「取消 / X」关闭。默认保持既有行为。
   closeOnMask: { type: Boolean, default: true },
   closable: { type: Boolean, default: false },
-  closeLabel: { type: String, default: '关闭' },
-  // 尺寸：md 为默认玻璃卡片；lg 为整页式表单弹窗（标题栏 / 滚动内容区 / 按钮栏三段式，
-  // 实白底、去毛玻璃），由 .a-modal--lg 一组样式承担，默认值对既有调用方零影响。
+  closeLabel: { type: String, default: '' },
   size: { type: String, default: 'md' },
 })
 defineEmits(['close'])
+
+const langVer = ref(0)
+function onLangChange() {
+  langVer.value += 1
+}
+onMounted(() => {
+  window.addEventListener('grape:langchange', onLangChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('grape:langchange', onLangChange)
+})
+
+const closeText = computed(() => {
+  void langVer.value
+  if (props.closeLabel) return props.closeLabel
+  try {
+    const v = window.I18N && window.I18N.t('common.close')
+    if (v && v !== 'common.close') return v
+  } catch (e) { /* ignore */ }
+  return '关闭'
+})
 </script>
 
 <style scoped>

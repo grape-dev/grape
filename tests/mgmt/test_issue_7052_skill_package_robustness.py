@@ -221,16 +221,17 @@ def _quiet_token_probe(monkeypatch):
         lambda rk: type("L", (), {"level": "repo"})())
 
 
-def test_missing_grape_cli_blocks_task_start(monkeypatch, _quiet_token_probe):
+def test_missing_grape_cli_warns_without_blocking(monkeypatch, _quiet_token_probe, caplog):
+    # 缺 CLI 不再 fail-closed：agent 可按 skill 指导自行下载/安装 grape CLI，只告警留痕。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
-    with pytest.raises(dependency_check.DependencyError) as exc:
+    with caplog.at_level("WARNING"):
         dependency_check.validate_task_dependencies(_task(), "opencode")
 
-    msg = str(exc.value)
-    assert "grape" in msg
-    assert "not found" in msg
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("grape" in m and "not found" in m for m in msgs), msgs
+    assert any("runtime CLI dependency missing" in m for m in msgs), msgs
 
 
 def test_grape_cli_name_form_is_resolved_via_path(monkeypatch):
@@ -269,16 +270,16 @@ def test_unknown_cli_version_warns_without_blocking(monkeypatch, _quiet_token_pr
     assert any("version unverifiable" in r.getMessage() for r in caplog.records)
 
 
-def test_chat_role_also_requires_grape_cli(monkeypatch, _quiet_token_probe):
-    # chat 与其它 CLI 角色同口径：缺 CLI 同样 fail-closed（F3）。
+def test_chat_role_also_warns_on_missing_grape_cli(monkeypatch, _quiet_token_probe, caplog):
+    # chat 与其它 CLI 角色同口径：缺 CLI 同样告警留痕，但不阻断（F3）。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
-    with pytest.raises(dependency_check.DependencyError) as exc:
+    with caplog.at_level("WARNING"):
         dependency_check.validate_task_dependencies(
             _task(agent_type="chat", skill="", prompt="reply"), "opencode")
 
-    assert "grape" in str(exc.value)
+    assert any("'grape' not found for chat" in r.getMessage() for r in caplog.records)
 
 
 def test_stale_grape_cli_only_warns(monkeypatch, _quiet_token_probe, caplog):
@@ -373,3 +374,142 @@ def test_cloud_materialize_drops_obs_key_and_keeps_init():
     assert "scripts/__init__.py" in written
     assert "__obs_key__" not in written
     assert prompt == "/fake/skills"
+
+
+def test_cloud_execute_task_missing_cli_logs_and_continues(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from src.domains.runtime.engine import cloud_worker as cw
+
+    class _Client:
+        def __init__(self):
+            self.messages = []
+
+        async def report_messages(self, tid, msgs):
+            self.messages.extend(msgs)
+            return True
+
+        async def fail(self, *a, **k):
+            return None
+
+        async def report_sandbox_status(self, *a, **k):
+            return None
+
+        async def report_progress(self, *a, **k):
+            return None
+
+        async def get_task_state(self, *a, **k):
+            return "running"
+
+        async def requeue(self, *a, **k):
+            return {"recycled": False}
+
+        async def get_provider_active_sandboxes(self, *a, **k):
+            return {}
+
+    class _Sandbox:
+        _sandbox_id = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            return True
+
+        def run_cmd(self, *a, **k):
+            return 0, ""
+
+    class _Materializer:
+        def __init__(self, **kw):
+            pass
+
+        async def materialize(self, task, prompt):
+            return prompt
+
+    class _UsageReporter:
+        def __init__(self, *a, **k):
+            pass
+
+        async def feed_and_report(self, *a, **k):
+            return None
+
+        async def export_ledgers(self, *a, **k):
+            return None
+
+        async def drain(self, *a, **k):
+            return None
+
+    class _Services:
+        async def revoke_proxy_token(self, *a, **k):
+            return None
+
+    async def _fake_env(client, tid, _log, extras=None):
+        return {}, 1, []
+
+    async def _fake_repo_state(sandbox):
+        return "unknown"
+
+    async def _fake_probe_egress(sandbox, env):
+        return True, "", env.get("GRAPE_SERVER_URL", "")
+
+    async def _fake_dispatch(*a, **k):
+        yield "done", {"ok": True}
+
+    client = _Client()
+    monkeypatch.setattr(cw, "_get_task_env_with_retry", _fake_env)
+    monkeypatch.setattr(cw, "_degrade_delivery_head_check_for_no_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(cw, "_sandbox_server_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(cw, "_probe_sandbox_egress", _fake_probe_egress)
+    monkeypatch.setattr(cw, "_cloud_repo_state", _fake_repo_state)
+    monkeypatch.setattr(cw, "probe_sandbox_cli", lambda sandbox: {"status": "missing"})
+    monkeypatch.setattr(cw, "_CloudUsageReporter", _UsageReporter)
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.sandbox_context.build_context",
+        lambda task: SimpleNamespace(
+            provider_id=0, sandbox_provider="", template_id="", repo_url="",
+            bot_token="", work_branch="dev", clone_username="",
+            clone_identity_error="", engine_type="", repo_key="gitcode:org/repo"))
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.sandbox_manager.prepare",
+        lambda **kw: _Sandbox())
+    monkeypatch.setattr(
+        "src.domains.runtime.engine.worker_services.create_worker_services",
+        lambda **kw: _Services())
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.materializer.DefaultMaterializer",
+        _Materializer)
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.materializer.CloudSandboxSink",
+        lambda sandbox: object())
+    monkeypatch.setattr(
+        "src.domains.runtime.engine.agent.backend_for_engine",
+        lambda name: "opencode")
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.executor.get_backend",
+        lambda name: object())
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.executor.dispatch_execution_async",
+        _fake_dispatch)
+    monkeypatch.setattr(
+        "src.domains.runtime.engine.checkpoint.record_activity",
+        lambda *a, **k: None)
+
+    task = {
+        "id": "t_7930",
+        "agent_type": "coding",
+        "event_type": "devops",
+        "repo_key": "gitcode:org/repo",
+        "issue_id": "#7930",
+        "prompt": "do work",
+        "server_url": "http://example.test",
+        "repo_gitcode_token": "test-token",
+    }
+    result = asyncio.run(cw._cloud_execute_task(client, task, "opencode"))
+
+    logs = [m.get("data", "") for m in client.messages if m.get("type") == "log"]
+    assert any("cli_dependency_missing" in line for line in logs), logs
+    assert "_error" not in result, result
+    assert result.get("ok") is True, result

@@ -16,7 +16,7 @@
       class="ag-help-btn"
       :aria-expanded="open ? 'true' : 'false'"
       :aria-controls="pid"
-      :aria-label="`说明：${title || ''}`"
+      :aria-label="helpAria"
       @click.stop="toggle"
       @keydown.esc="close"
     >?</button>
@@ -26,7 +26,7 @@
         <p v-if="what" class="what">{{ what }}</p>
         <p v-if="values" class="vals">{{ labelValues }}<code>{{ values }}</code></p>
         <p v-if="note" class="note">{{ note }}</p>
-        <p v-if="!what && !values && !note" class="what">暂无说明（可在配置文件 _fields 补充）</p>
+        <p v-if="!what && !values && !note" class="what">{{ helpEmpty }}</p>
       </div>
     </Teleport>
   </span>
@@ -35,7 +35,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref } from 'vue'
 
-defineProps({
+const props = defineProps({
   title: { type: String, default: '' },
   what: { type: String, default: '' },
   values: { type: String, default: '' },
@@ -54,6 +54,24 @@ const labelValues = computed(() => {
     if (v && v !== 'admin.page.values_label') return v
   } catch (e) { /* 忽略 */ }
   return '取值：'
+})
+
+const helpAria = computed(() => {
+  void langVer.value
+  try {
+    const tpl = window.I18N && window.I18N.t('common.help_aria')
+    if (tpl && tpl !== 'common.help_aria') return String(tpl).replace('{title}', props.title || '')
+  } catch (e) { /* ignore */ }
+  return `说明：${props.title || ''}`
+})
+
+const helpEmpty = computed(() => {
+  void langVer.value
+  try {
+    const v = window.I18N && window.I18N.t('common.help_empty')
+    if (v && v !== 'common.help_empty') return v
+  } catch (e) { /* ignore */ }
+  return '暂无说明（可在配置文件 _fields 补充）'
 })
 
 const open = ref(false)

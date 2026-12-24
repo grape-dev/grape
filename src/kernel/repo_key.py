@@ -102,6 +102,44 @@ def _namespace_provider(provider: str) -> bool:
     return bool(card is not None and getattr(card, "dialect", "") == "gitlab")
 
 
+def provider_for_repo(owner_repo: str = "", repo_key: str = "") -> str:
+    """解析仓库的真实平台前缀：请求上下文/显式 repo_key/仓库登记（不再默认 gitcode）。"""
+    bare = str(owner_repo or "").strip().strip("/")
+    if bare and ":" in bare:
+        head, _, rest = bare.partition(":")
+        rest = rest.strip().strip("/")
+        if head and rest:
+            return head.strip().lower()
+    _ctx = current_request_provider(bare)
+    if _ctx:
+        return _ctx
+    rk = str(repo_key or "").strip()
+    if rk and ":" in rk:
+        prov, _, rest = rk.partition(":")
+        rest_bare = rest.strip().strip("/")
+        if prov and (not bare or rest_bare.lower() == bare.lower()):
+            return prov.strip().lower()
+    if not bare or "/" not in bare:
+        return ""
+    try:
+        providers = sorted(p.lower() for p in _catalog_providers() if p)
+    except Exception:
+        providers = []
+    matched = []
+    candidates = {p: canonical_repo_key(f"{p}:{bare}") for p in providers}
+    stored = {k.lower() for k in _managed_repo_keys_ci_many(list(candidates.values()))}
+    for candidate, key in candidates.items():
+        if key.lower() in stored:
+            matched.append(candidate)
+    if "/" in bare:
+        namespaces = [p for p in matched if _namespace_provider(p)]
+        if len(namespaces) == 1:
+            return namespaces[0]
+    if len(matched) == 1:
+        return matched[0]
+    return ""
+
+
 def parse_repo_key(repo_key: str) -> tuple[str, str, str]:
     """gitcode:owner/repo → (provider, owner, repo)。无前缀时 provider 默认 'gitcode'。
 
@@ -205,24 +243,25 @@ def repo_key_claim_fold(value: str) -> str:
 
 
 def _managed_repo_keys_ci(key: str) -> "set[str]":
-    """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。
+    """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。"""
+    return _managed_repo_keys_ci_many([key])
 
-    经 kernel.owner_db("mgmt") 直读 owner 库（三库拓扑连对 mgmt 库；单库/测试
-    形态回落进程主库），kernel 不 import domains（check-arch R1；对齐
-    kernel/gsb/route_config.py 的既有形态）。`?` 占位符由 db_registry 的
-    _CompatConn 按 owner 方言翻译。
-    """
-    from src.kernel.owner_db import owner_db, owner_lock
-    try:
-        with owner_lock("mgmt"):
-            c = owner_db("mgmt").cursor()
-            rows = c.execute(
-                "SELECT repo_key FROM managed_repos WHERE LOWER(repo_key)=LOWER(?)",
-                (key,)).fetchall()
-        return {str(r[0]) for r in rows if r and r[0]}
-    except Exception as e:
-        _log.warning(f"resolve_repo_key_ci DB lookup failed ({key!r}): {e}")
+
+def _managed_repo_keys_ci_many(keys) -> "set[str]":
+    """managed_repos 中与任一候选键大小写不敏感相等的 repo_key 集合（经 mgmt 投影口）。"""
+    wanted = [str(k or "").lower() for k in keys if k]
+    if not wanted:
         return set()
+    try:
+        from src.kernel.subgroup_routing import lookup_managed_repo_keys
+        rows = lookup_managed_repo_keys(tuple(wanted))
+    except Exception as e:
+        _log.warning(f"resolve_repo_key_ci projection lookup failed ({wanted!r}): {e}")
+        return set()
+    if rows is None:
+        _log.warning(f"resolve_repo_key_ci projection unavailable ({wanted!r})")
+        return set()
+    return {str(r).strip() for r in rows if str(r or "").strip()}
 
 
 def repo_keys_ci(repo_key: str) -> "set[str]":
@@ -457,7 +496,9 @@ def _identity_provider(repository: str = "", repo_key: str = "") -> str:
     """身份切分所用的 provider 方言：取带 `provider:` 前缀的那一侧，缺省 gitcode。
 
     REPO_FULL_NAME（repository）通常是剥前缀的裸名，方言只能从 `repo_key` 拿；
-    两者都带前缀时以 `repository` 为准（它是身份事实源）。
+    两者都带前缀时以 `repository` 为准（它是身份事实源）。两者都无前缀时，
+    用请求上下文或仓库登记解析真实 provider，避免把 GitLab 子组仓库按
+    gitcode 的首段切分判成非法。
     """
     for raw in (repository, repo_key):
         s = str(raw or "").strip()
@@ -466,6 +507,19 @@ def _identity_provider(repository: str = "", repo_key: str = "") -> str:
         prov, _, rest = s.partition(":")
         if prov and rest:
             return prov
+    probe = from_repo_key(str(repository or "").strip())
+    if not probe or probe.startswith("chat:"):
+        probe = from_repo_key(str(repo_key or "").strip())
+    if probe and not probe.startswith("chat:") and "/" in probe:
+        from src.kernel.db_errors import DB_ERRORS
+
+        try:
+            resolved = provider_for_repo(probe)
+            if resolved:
+                return resolved
+        except DB_ERRORS as exc:
+            _identity_warn(f"derive_repo_identity: provider_for_repo degraded "
+                           f"(repository={repository!r}, probe={probe!r}): {exc}")
     return "gitcode"
 
 
@@ -672,7 +726,7 @@ def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
     return bool(_name) and _name.lower() == low_owner
 
 
-def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode",
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "",
                         owner_id: str = "", owner_owns_repo: "bool | None" = None) -> str:
     """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
@@ -701,6 +755,9 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     自建 GitLab 实例卡（``dialect: gitlab``）同理需在卡注册表内。
     """
     o = str(owner or "").strip()
+    _provider_hint = provider
+    if not _provider_hint and ":" in o:
+        _provider_hint = o.partition(":")[0].strip().lower()
     # Issue #5403：裸 owner 与 `provider:<owner>` 等价——校验前先归一前缀，
     # 避免前缀写法绕过 bot 判定、裸写法又被同名误杀。
     if ":" in o:
@@ -708,7 +765,8 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     r = str(repo or "").strip()
     if not o or not r or o in (".", "..") or r in (".", "..") or "/" in r:
         return REPO_IDENTITY_ERR_INVALID
-    if "/" in o and not _namespace_provider(provider or "gitcode"):
+    resolved_provider = _provider_hint or provider_for_repo(f"{o}/{r}")
+    if "/" in o and not _namespace_provider(resolved_provider or "gitcode"):
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
     if low in _RESERVED_OWNER_SEGMENTS:
@@ -899,6 +957,26 @@ def repo_key_in_params(repo: str) -> "tuple[str, tuple[str, ...]]":
     return ",".join("?" * len(_cands)), _cands
 
 
+def issue_path_segment(provider: str) -> str:
+    """Issue 网页路径段：GitLab 方言 `-/issues`，其余 `issues`（后端单一真源）。"""
+    return "-/issues" if _dialect_of(provider) == "gitlab" else "issues"
+
+
+def pr_path_segment(provider: str) -> str:
+    """PR/MR 网页路径段：平台卡能力位优先，其次方言缺省（后端单一真源）。"""
+    path = ""
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+        if card is not None:
+            path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("pr_web_path lookup degraded provider=%r: %s", provider, exc)
+        path = ""
+    if not path:
+        path = "-/merge_requests" if _dialect_of(provider) == "gitlab" else "pull"
+    return path
+
+
 def issue_web_url(repo_key: str, issue_number) -> str:
     """issue 的平台 web 链接（D16/S26）：host/路径从平台卡方言派生，无平台分支。
 
@@ -906,16 +984,34 @@ def issue_web_url(repo_key: str, issue_number) -> str:
     """
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
-    seg = "-/issues" if _dialect_of(provider) == "gitlab" else "issues"
-    return f"https://{host}/{owner}/{repo}/{seg}/{issue_number}"
+    seg = issue_path_segment(provider)
+    return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{seg}/{issue_number}"
+
+
+def normalize_scheme(value, default: str = "https") -> str:
+    """归一平台协议值：仅接受 http/https，缺失或非法回退 default。"""
+    s = str(value or "").strip().lower()
+    return s if s in ("http", "https") else str(default or "https").strip().lower()
 
 
 def pr_web_url(repo_key: str, pr_number) -> str:
-    """PR 的平台 web 链接（D16/S26）：host 从平台卡派生；gitlab 方言用 merge_requests 路径。"""
+    """PR 的平台 web 链接：host/scheme/路径均从平台卡派生（不按 provider 写死）。"""
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
-    path = "merge_requests" if _dialect_of(provider) == "gitlab" else "pulls"
-    return f"https://{host}/{owner}/{repo}/{path}/{pr_number}"
+    path = pr_path_segment(provider)
+    return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{path}/{pr_number}"
+
+
+def _scheme_for_provider(provider: str) -> str:
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+        if card is not None:
+            scheme = normalize_scheme(getattr(card, "scheme", ""), "")
+            if scheme:
+                return scheme
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("repo_key scheme lookup degraded provider=%r: %s", provider, exc)
+    return "https"
 
 
 def _dialect_of(provider: str) -> str:
@@ -923,8 +1019,8 @@ def _dialect_of(provider: str) -> str:
         card = _vcs_cards.get_platform_card(provider)
         if card is not None:
             return card.dialect
-    except Exception:
-        pass
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("repo_key dialect lookup degraded provider=%r: %s", provider, exc)
     # D44/S65：方言回退=映射表（数据非分支）
     return _DIALECT_FALLBACK.get(provider or "", "github")
 

@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Document repo issue list fields projection and PR summary window",
-  "source_commit": "705f3b5847"
+  "change_reason": "merge dev into fix/req-center-list-latency-dev: combine PR subscription summary endpoints (#7789/#7799) with dev contract",
+  "source_commit": "unknown"
 }

@@ -187,6 +187,15 @@ const app = (() => {
   // Issue #3395：插件市场前端入口开关——唯一数据源 = 服务端 shell 注入的
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py）。
+  // 未配置时服务端下发 <undecided: ...> 占位，前端不写入默认值/钳制边界；
+  // 登记见 docs/10-design/grape-context/pending-values.md。
+  const _UI_CFG = (window.__FEATURES__ && window.__FEATURES__.ui) || {};
+  function _uiNum(v) {
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  }
+  const UI_DRAG_THRESHOLD_PX = _uiNum(_UI_CFG.drag_threshold_px);
+  const PAGE_SIZE_DEFAULT = Array.isArray(_UI_CFG.page_sizes) ? _uiNum(_UI_CFG.page_size_default) : null;
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
   const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
@@ -412,12 +421,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + (I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
     }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
-    var _dom = (typeof window.platformHost === 'function' && window.platformHost(_prov)) || 'gitcode.com';
-    var _repoLink = 'https://' + _dom + '/' + _fn;
+    var _repoLink = repo.web_url || repo.webUrl || '';
+    if (!_repoLink && typeof window.platformRepoUrl === 'function') {
+      _repoLink = window.platformRepoUrl(_prov, _fn);
+    }
     var _logo = (typeof window.platformIcon === 'function')
       ? '<span style="margin-right:5px;color:var(--t2)">' + window.platformIcon(_prov || 'gitcode', 14) + '</span>'
       : '';
     var _label = labelOverride || _fn;
+    if (!_repoLink) {
+      return _logo + '<span style="color:var(--t2);font-weight:500">' + _label + '</span>';
+    }
     return `${_logo}<a href="${_repoLink}" target="_blank" rel="noopener" style="color:var(--a);font-weight:500;text-decoration:none" title="打开 ${_fn}">${_label} ↗</a>`;
   }
 
@@ -787,7 +801,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         }
         html += '<option value="' + _escOpt(_valPin) + '"'
           + (_rkPin ? ' data-rk="' + _escOpt(_rkPin) + '"' : '') + selected + '>'
-          + _escOpt('★ ' + _labelPin) + '</option>';
+          + _escOpt(_labelPin) + '</option>';
       });
       html += '</optgroup>';
     }
@@ -909,9 +923,52 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   // ── Issue #5269：仓库选择弹层（搜索内嵌 + 来源多选 + 平台分组，对齐「选择引擎」）──
+  function _bindRepoChipScroll(wrap) {
+    if (!wrap || wrap._chipScrollBound) return;
+    wrap._chipScrollBound = true;
+    wrap.addEventListener('wheel', function(ev) {
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      wrap.scrollLeft += ev.deltaY;
+      ev.preventDefault();
+    }, { passive: false });
+    var dragging = false, moved = false, startX = 0, startLeft = 0, suppress = false;
+    wrap.addEventListener('pointerdown', function(ev) {
+      if (ev.pointerType === 'touch' || ev.button !== 0) return;
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      dragging = true; moved = false; startX = ev.clientX; startLeft = wrap.scrollLeft;
+    });
+    wrap.addEventListener('pointermove', function(ev) {
+      if (!dragging) return;
+      var dx = ev.clientX - startX;
+      var passed = UI_DRAG_THRESHOLD_PX === null ? dx !== 0 : Math.abs(dx) > UI_DRAG_THRESHOLD_PX;
+      if (passed) { moved = true; wrap.classList.add('is-dragging'); }
+      if (!moved) return;
+      wrap.scrollLeft = startLeft - dx;
+      ev.preventDefault();
+    });
+    function endDrag() {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove('is-dragging');
+      if (moved) { suppress = true; setTimeout(function() { suppress = false; }, 0); }
+      moved = false;
+    }
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    wrap.addEventListener('pointerleave', endDrag);
+    wrap.addEventListener('click', function(ev) {
+      if (!suppress) return;
+      suppress = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+    }, true);
+  }
+
   function _renderRepoProviderChips() {
     var wrap = $('repoProviderChips');
     if (!wrap) return;
+    _bindRepoChipScroll(wrap);
     // 与列表同作用域：来源标签只呈现当前组织作用域内真实可见的来源，
     // 否则跨组织账号会看到「有该来源标签、筛选却是 0 条」（架构守护附加观察）。
     // Issue #6376：来源标签同样等组织就绪后再取可见集合；未就绪不渲染，避免闪现未过滤来源。
@@ -979,6 +1036,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
       var text = String(o.textContent == null ? '' : o.textContent);
+      var _slash = text.lastIndexOf('/');
+      var shortText = _slash >= 0 ? text.slice(_slash + 1).trim() : text;
       if (v === '') {
         return text ? '<div class="sb-repoopt-empty">' + _escOpt(text) + '</div>' : '';
       }
@@ -988,6 +1047,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       // 老仓库键可能不带平台前缀，按仓库记录补前缀，否则外链会落到错误的域名。
       var recProv = rec ? _providerOfRepo(rec) : '';
       var hrefVal = (v.indexOf(':') > 0 || !recProv) ? v : (recProv + ':' + v);
+      var openUrl = (rec && (rec.web_url || rec.webUrl)) || _vcsUrl(hrefVal, '');
       var icon = _repoIconOfValue(v, 17);
       // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
       var pinHtml = '';
@@ -1000,14 +1060,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
           + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
           + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
-          + (fav ? '★' : '☆') + '</button>';
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.4l2.62 5.31 5.86.85-4.24 4.13 1 5.84L12 16.78l-5.24 2.75 1-5.84L3.52 9.56l5.86-.85z"/></svg></button>';
       }
       return '<div class="sb-repoopt-row' + (o.selected ? ' is-selected' : '') + '">'
         + '<button type="button" class="sb-repoopt" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
-        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
-        + '<a class="sb-repoopt-open" href="' + _escOpt(_vcsUrl(hrefVal, '')) + '"'
++ '<span class="sb-repoopt-text">' + _escOpt(shortText) + '</span></button>'
+        + '<a class="sb-repoopt-open" href="' + _escOpt(openUrl) + '"'
         + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
         + '" aria-label="' + _escOpt(openTitle) + '">'
         + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
@@ -1068,7 +1128,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
     if (text) {
-      label.textContent = text;
+      var shown = text;
+      var slash = shown.lastIndexOf('/');
+      if (slash >= 0) shown = shown.slice(slash + 1).trim() || shown;
+      label.textContent = shown;
       label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
@@ -1554,10 +1617,23 @@ function loadEngineMeta() {
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
-    loadProfile().then(() => {
+    Promise.all([loadProfile(), _loadVcsCatalog()]).then(() => {
       _bootRestore();
     }).catch(() => {
       _bootRestore();  // profile 失败时也走统一路由恢复（深链仓库 → hash 路由 → 引导页/loadRepos）
+    });
+  }
+
+  function _loadVcsCatalog() {
+    if (typeof window.platformSetCatalog !== 'function') return Promise.resolve([]);
+    return API.get('/settings/vcs/platforms').then(function(d) {
+      var platforms = (d && d.platforms) || [];
+      window.platformSetCatalog(platforms);
+      return platforms;
+    }).catch(function(err) {
+      // 平台目录加载失败时显式降级为空目录，交由后端权威判定绑定态。
+      if (typeof console !== 'undefined' && console.warn) console.warn('[vcs-catalog] load failed', err);
+      return [];
     });
   }
 
@@ -4077,11 +4153,15 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         const _ownerParam = _owner ? '&created_by=' + encodeURIComponent(_owner) : '';
         const _sort = window._sceneListSort || 'id';
         const _sortParam = _sort !== 'id' ? '&sort=' + encodeURIComponent(_sort) : '';
+        const _scenePs = window._sceneListPageSize || PAGE_SIZE_DEFAULT;
+        const _scenePageQs = _scenePs
+          ? '&page=' + (window._sceneListPage || 1) + '&page_size=' + _scenePs
+          : '';
         return Promise.all([
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
         // Issue #501 A 方案：卡片+技能链合并为 with-pipeline 单一来源（原 /scenes+with-pipeline
         // 双请求查同表同页数据双倍付费，30s 自动刷新每轮省 1 请求 1 次 DB 读）
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 10) + _qParam + _ownerParam + _sortParam),
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + _scenePageQs + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中不覆盖 UI，避免丢失用户正在进行的修改
@@ -6437,10 +6517,12 @@ function _vcsUrl(repoKey, path) {
   var i = rk.indexOf(':');
   var prov = i > 0 ? rk.slice(0, i) : '';
   var repoPath = i > 0 ? rk.slice(i + 1) : rk;
-  // 域名按平台目录取（platform-icons.js），未知平台不回退到 gitcode——宁可返空也不给错链
-  var dom = (typeof window.platformHost === 'function' && window.platformHost(prov)) || '';
-  if (!dom) dom = 'gitcode.com';
-  return 'https://' + dom + '/' + repoPath + (path || '');
+  if (!repoPath) return '';
+  if (typeof window.platformVcsUrl === 'function') {
+    return window.platformVcsUrl(prov, repoPath, path || '');
+  }
+  var url = (typeof window.platformRepoUrl === 'function' && window.platformRepoUrl(prov, repoPath)) || '';
+  return url ? url + (path || '') : '';
 }
 document.addEventListener('DOMContentLoaded', function() {
   // 等 i18n 语言包异步加载完成后初始化，避免刷新页面时 I18N.t() 返回 key

@@ -78,9 +78,13 @@ def classify_base_sha_error(low_error: str, *, has_associated_pr: bool) -> str:
     """把低层解析错误归并为卡片上的三个原因码（Issue #7191）。
 
     VCS 不可达/查询异常优先归 ``vcs_error``；关联 PR 存在但取不到 base 归
-    ``pr_base_missing``；其余（没有可用的关联 PR）归 ``no_associated_pr``。
+    ``pr_base_missing``；``target_branch_unresolved`` 表示卡片未声明目标分支，
+    与「没有关联 PR」不是同一状态，原样保留（Issue #7290 闸门按未声明放行）；
+    其余（没有可用的关联 PR）归 ``no_associated_pr``。
     """
     code = str(low_error or "").strip().split(":", 1)[0].strip().lower()
+    if code == ERROR_TARGET_BRANCH_UNRESOLVED and not has_associated_pr:
+        return ERROR_TARGET_BRANCH_UNRESOLVED
     if code in _VCS_ERROR_CODES:
         return ERROR_VCS
     if has_associated_pr:

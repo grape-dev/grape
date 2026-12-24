@@ -25,6 +25,8 @@ _WEBHOOK_DECLARATION_FIELDS = (
     "webhook_redact_keys",
     "webhook_object_family_paths",
 )
+# 后增卡能力位：存量表/契约整卡行没有该列或为空时，回落文件卡声明（避免旧卡缺省漂移）。
+_CARD_EXTENSION_FIELDS = ("pr_web_path", "scheme")
 
 
 _ABSENT_SCALARS = (None, "")
@@ -338,7 +340,7 @@ class PlatformCardAssembler:
         # D1（Issue #5302）：归一化声明位是文件卡新增字段，存量表行没有这些列。
         # 表/契约整卡覆盖时缺失即「未声明」——回落到文件卡声明，避免升级后
         # 动作词表/正文路径静默丢失（与上面凭据列同一「显式声明优先」口径）。
-        for key in _WEBHOOK_DECLARATION_FIELDS:
+        for key in _WEBHOOK_DECLARATION_FIELDS + _CARD_EXTENSION_FIELDS:
             if _declaration_absent(merged, key) and key in base:
                 merged[key] = base[key]
         return merged

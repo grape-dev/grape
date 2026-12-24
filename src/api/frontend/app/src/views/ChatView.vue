@@ -10,7 +10,7 @@
         </div>
         <section v-for="group in conversationGroups" :key="group.key" class="cv__group">
           <h2>{{ t('workbench.' + group.key) }}</h2>
-          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]">
+          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]" :title="convTitle(c)">
             <button type="button" class="cv__conv-open" @click="switchConversation(c.id)">
               <span class="conv-title">{{ convTitle(c) }}</span>
               <time class="conv-meta" :title="convMeta(c)">{{ shortConversationTime(c, group.key) }}</time>
@@ -62,9 +62,13 @@
                     class="msg-recall-btn"
                     type="button"
                     :title="t('recall.action')"
+                    :aria-label="t('recall.action')"
                     @click.stop="recallMessage(m, m._i)"
                   >
-                    ↺ {{ t('recall.action') }}
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M9 14 4 9l5-5" />
+                      <path d="M4 9h10a6 6 0 0 1 6 6v1" />
+                    </svg>
                   </button>
                   <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
                   <span v-html="renderMsg(m)"></span>
@@ -78,8 +82,6 @@
                     >
                   </div>
                 </template>
-                <!-- Issue #6427：消息发送时间，取持久化的 created_at（本地时区） -->
-                <span v-if="m.clock" class="chat-msg-time">{{ m.clock }}</span>
               </div>
             </template>
           </template>
@@ -92,19 +94,23 @@
             <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
-        </div>
 
-        <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
-        <button
-          v-show="showScrollBottom"
-          class="cv__scrolldown"
-          type="button"
-          :title="t('back_to_bottom')"
-          @click="scrollToBottom"
-        >
-          <span class="cv__scrolldown-arrow">↓</span>
-          <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
-        </button>
+          <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
+          <button
+            v-show="showScrollBottom"
+            class="cv__scrolldown"
+            type="button"
+            :title="t('back_to_bottom')"
+            @click="scrollToBottom"
+          >
+            <span class="cv__scrolldown-arrow" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3.2v8.2M4.4 8l3.6 3.6L11.6 8"></path>
+              </svg>
+            </span>
+            <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
+          </button>
+        </div>
 
         <!-- 图片/视频预览区 -->
         <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
@@ -267,7 +273,7 @@
               :class="['chat-picker-item', { active: isBackendActive(b), 'chat-picker-item--disabled': b.disabled }]"
               @click="saveModelConfig(b)"
             >
-              <span class="cv__pop-name">{{ b.display_name || b.name }}</span>
+              <span class="cv__pop-name">{{ localEngineDisplayName(b.display_name || b.name) }}</span>
               <!-- I4（#3396 收尾）：离线/失联引擎灰显 + 状态徽标，当前选中项也如实展示（不静默） -->
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
               <span v-if="isBackendActive(b)" class="cv__pop-cur">
@@ -460,6 +466,14 @@ function t(key, params) {
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : DEFAULTS[key] || key
 }
+function localEngineDisplayName(name) {
+  const raw = String(name || '')
+  if (G.I18N.getLang() !== 'en' || !raw) return raw
+  const direct = t('direct')
+  const m = /^(.*?)[（(]([^（）()]+?)\s+直连[）)]\s*$/.exec(raw)
+  if (m) return m[1] + ' (' + m[2].trim() + ' ' + direct + ')'
+  return raw.replace(/直连/g, direct)
+}
 function tc(key) {
   const full = 'common.' + key
   const v = G.I18N.t(full)
@@ -579,12 +593,12 @@ const DEFAULTS = {
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
 }
-// Issue #6427：消息时间按本地日展示——同日只给时分，跨天由日期分隔线区分。
-// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造时间。
+// Issue #6427：跨天由日期分隔线区分，按本地日取 created_at。
+// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造日期。
 function localTimeOf(m) {
   const formatted = String(fmtLocalTime(m && m.created_at) || '')
-  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/)
-  return match ? { day: match[1], clock: match[2] } : { day: '', clock: '' }
+  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}$/)
+  return match ? { day: match[1] } : { day: '' }
 }
 // CS4-25（架构守护 round-1）：流式 chunk 只改末位 agent 气泡的 _html，原
 // computed 每次把全部行 Object.assign 重建一遍，历史消息多时每 chunk 都是
@@ -598,7 +612,6 @@ function rowExtras(list, i) {
   return {
     _i: i,
     day: times.day,
-    clock: times.clock,
     showDay: !!times.day && times.day !== prevDay,
   }
 }
@@ -1001,7 +1014,7 @@ function onImageSelect(ev) {
       }
       const reader = new FileReader()
       reader.onload = function (e) {
-        pendingImages.value.push({ data: e.target.result, name: file.name || '图片' })
+        pendingImages.value.push({ data: e.target.result, name: file.name || t('image_fallback') })
         loaded++
         if (loaded === toLoad || pendingImages.value.length === MAX_IMAGES) {
           saveChatImages(currentConvId.value, pendingImages.value)
@@ -1141,6 +1154,10 @@ function loadConversations(autoSelect) {
 // 点「新对话」只重置界面，会话由 sendChatStream 在首条消息发出时按需创建：
 // 提前建会话会让左侧列表堆满没有消息的空条目。
 function newConversation() {
+  if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
+  streaming.value = null
+  pendingStop = false
+  stopping.value = false
   if (currentConvId.value) {
     saveDraft(currentConvId.value, draft.value)
     saveChatImages(currentConvId.value, pendingImages.value)
@@ -1152,6 +1169,8 @@ function newConversation() {
   clearFiles()
   messages.value = []
   hdrTitle.value = ''
+  bodyLoading.value = false
+  bodyError.value = false
   // Issue #5445：新会话默认处于底部并恢复跟随。
   followBottom.value = true
   showScrollBottom.value = false
@@ -1376,6 +1395,7 @@ function switchConversation(convId) {
   bodyError.value = false
   G.API.get('/chat/messages/' + convId)
     .then(function (d) {
+      if (currentConvId.value !== convId) return
       const msgs = d.messages || []
       const conv = d.conversation || {}
       convMeta2.value = conv
@@ -1438,6 +1458,7 @@ function switchConversation(convId) {
       })
     })
     .catch(function () {
+      if (currentConvId.value !== convId) return
       bodyLoading.value = false
       bodyError.value = true
     })
@@ -1597,26 +1618,26 @@ function doSend() {
       if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
       // Issue #6840：task 会话回复在 Issue 待澄清时等价 clarify，直接回执不再起流。
       if (r.status === 'clarified') {
-        finishStream(renderMarkdown(r.reply || t('clarified_sent')))
+        finishStream(renderMarkdown(r.reply || t('clarified_sent')), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       if (r.status === 'error') {
-        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)))
+        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)), cid)
         clearStoredTask(cid)
         loadConversations()
         return
       }
       setStoredTask(cid, { task_id: r.task_id, conv_id: cid, el_id: tid, status: 'running' })
+      if (currentConvId.value !== cid) return
       startStream(r.task_id, tid, cid)
     })
     .catch(function (e) {
       pendingStop = false
       stopping.value = false
-      finishStream(renderMarkdown((e && e.message) || '请求失败'))
-      // 发送失败 → 恢复草稿（文本未上服务器不能丢）
-      if (convId && !draft.value) {
+      finishStream(renderMarkdown((e && e.message) || t('request_failed')), convId)
+      if (convId && currentConvId.value === convId && !draft.value) {
         draft.value = msg
         saveDraft(convId, msg)
       }
@@ -1721,7 +1742,7 @@ async function startStream(taskId, elId, convId) {
       signal: ac.signal,
     })
     if (!resp.ok || !resp.body) {
-      finishStream(tc('error') || '错误')
+      finishStream(tc('error') || '错误', convId)
       clearStoredTask(convId)
       return
     }
@@ -1799,18 +1820,18 @@ const selectedEngine = computed(function () {
 // 完整身份只用于 title 与选择浮层；按钮本体走 enginePrimary/engineQualifier 的主副表达
 const engineLabel = computed(function () {
   const sel = selectedEngine.value
-  return sel.display_name || sel.name || ''
+  return localEngineDisplayName(sel.display_name || sel.name || '')
 })
 // 本机直连主名是引擎类型，远端主名是实例名（后端 name 已按此口径精简）
 const enginePrimary = computed(function () {
   const sel = selectedEngine.value || {}
-  return sel.name || engineLabel.value || ''
+  return localEngineDisplayName(sel.name || engineLabel.value || '')
 })
 // 副文本从后端已格式化的 display_name 取限定身份：本机形态「引擎（设备 直连）」取括号内，
 // 远端形态「实例 · 引擎」取中点末段；设备与连接词之间的末段空格统一换成中点节奏
 const engineQualifier = computed(function () {
   const sel = selectedEngine.value || {}
-  const full = sel.display_name || ''
+  const full = localEngineDisplayName(sel.display_name || '')
   const paren = /[（(]([^（）()]+)[）)]\s*$/.exec(full)
   if (paren) return paren[1].replace(/\s+(?=\S+$)/, ' · ')
   const i = full.lastIndexOf(' · ')
@@ -2882,25 +2903,11 @@ onMounted(function () {
   padding: 1px 6px;
   white-space: nowrap;
 }
-/* Issue #6427：消息时间 + 跨天日期分隔线 */
+/* Issue #6427：跨天日期分隔线 */
 .chat-day-sep {
   margin: 4px 0 10px;
   text-align: center;
   font-size: 10px;
-  color: var(--c-text-3);
-}
-.chat-msg-time {
-  display: block;
-  margin-top: 4px;
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--c-text-3);
-  text-align: right;
-}
-.msg.r .chat-msg-time {
-  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
-}
-.msg.r.chat-msg-recalled .chat-msg-time {
   color: var(--c-text-3);
 }
 </style>

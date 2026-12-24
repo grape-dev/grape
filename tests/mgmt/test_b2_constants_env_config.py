@@ -1,6 +1,6 @@
 """B2：非超时数值「默认值 + env 可配」回归看护（2026-12-24）。
 
-覆盖 5 组常量，每组断言三件事（按常量分组，不逐值单开用例）：
+覆盖各常量组，每组断言三件事（按常量分组，不逐值单开用例）：
 
 - env 覆盖生效（调用时解析，无需重载模块 / 重启）；
 - 非法或空白值回落默认（沿用 ``src/kernel/env_values`` 口径，不抛异常）；
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from src.api import frontend_flags as ff
 from src.domains.mgmt.admin import executor_precheck as ep
 from src.domains.mgmt.admin import global_workers_probe as gwp
 from src.domains.mgmt.admin import global_workers_support as gws
@@ -20,6 +21,7 @@ from src.domains.mgmt.admin import global_workers_templates as gwt
 from src.domains.runtime.migrations import sandbox_origin_backfill_batched as sob
 from src.kernel import background as bg
 from src.domains.mgmt.routes import devbox
+from src.domains.mgmt.user import repo_manager as rm
 from src.kernel import sandbox_orphan as so
 from src.kernel import worker_job_contract as wjc
 
@@ -48,6 +50,8 @@ _ENVS = (
     "SCAN_WAIT_BACKOFF_FIRST_SEC",
     "SCAN_WAIT_BACKOFF_MAX_SEC",
     "PROBE_PROVIDER_MAX_CONCURRENCY",
+    "GITHUB_GET_ATTEMPTS",
+    "GITHUB_RETRY_BACKOFF_BASE_SECONDS",
 )
 
 
@@ -84,6 +88,7 @@ def test_documented_defaults_are_stable():
     assert gwt._SCAN_WAIT_BACKOFF_FIRST_SEC == 0.2
     assert gwt._SCAN_WAIT_BACKOFF_MAX_SEC == 1.6
     assert gwp._PROBE_PROVIDER_MAX_CONCURRENCY_DEFAULT == 2
+    assert not hasattr(rm, "_GITHUB_RETRY_DEFAULTS")
 
 
 # ── 组 1：worker job claim / 重试 ────────────────────────────────────────────
@@ -331,3 +336,71 @@ def test_backfill_batch_size_invalid_falls_back(monkeypatch):
 def test_backfill_batch_size_floor_clamped(monkeypatch):
     monkeypatch.setenv("SANDBOX_ORIGIN_BACKFILL_BATCH", "-3")
     assert sob.backfill_batch_size() == 1
+
+
+# ── 组 8：GitHub GET 重试次数 / 退避基址 ─────────────────────────────────────
+def test_github_get_retry_env_override(monkeypatch):
+    monkeypatch.setenv("GITHUB_GET_ATTEMPTS", "5")
+    monkeypatch.setenv("GITHUB_RETRY_BACKOFF_BASE_SECONDS", "1.5")
+    assert rm._github_get_attempts() == 5
+    assert rm._github_retry_backoff_base_seconds() == 1.5
+
+
+@pytest.mark.parametrize("bad", ["abc", "", "  ", "1.5"])
+def test_github_get_attempts_invalid_is_unset(monkeypatch, bad):
+    monkeypatch.setenv("GITHUB_GET_ATTEMPTS", bad)
+    assert rm._github_get_attempts() is None
+
+
+@pytest.mark.parametrize("bad", ["abc", "", "  ", "nan", "inf", "-1"])
+def test_github_retry_backoff_invalid_is_unset(monkeypatch, bad):
+    monkeypatch.setenv("GITHUB_RETRY_BACKOFF_BASE_SECONDS", bad)
+    assert rm._github_retry_backoff_base_seconds() is None
+
+
+def test_github_retry_unset_disables_retry_and_backoff(monkeypatch):
+    monkeypatch.delenv("GITHUB_GET_ATTEMPTS", raising=False)
+    monkeypatch.delenv("GITHUB_RETRY_BACKOFF_BASE_SECONDS", raising=False)
+    assert rm._github_get_attempts() is None
+    assert rm._github_retry_backoff_base_seconds() is None
+    assert rm._github_retry_delay_seconds(1, 3) is None
+
+
+def test_github_get_retry_zero_or_negative_is_unset(monkeypatch):
+    monkeypatch.setenv("GITHUB_GET_ATTEMPTS", "0")
+    monkeypatch.setenv("GITHUB_RETRY_BACKOFF_BASE_SECONDS", "-1")
+    assert rm._github_get_attempts() is None
+    assert rm._github_retry_backoff_base_seconds() is None
+
+
+def test_ui_config_unset_uses_undecided_placeholders(monkeypatch):
+    for name in ("GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", "GRAPE_FE_UI_DRAG_THRESHOLD_PX",
+                 "GRAPE_FE_PAGE_SIZE_DEFAULT", "GRAPE_FE_PAGE_SIZES"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = ff.ui_config()
+    for key in ("hover_close_delay_ms", "drag_threshold_px", "page_size_default", "page_sizes"):
+        assert isinstance(cfg[key], str) and cfg[key].startswith("<undecided:")
+
+
+def test_ui_config_env_override(monkeypatch):
+    monkeypatch.setenv("GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", "250")
+    monkeypatch.setenv("GRAPE_FE_UI_DRAG_THRESHOLD_PX", "6")
+    monkeypatch.setenv("GRAPE_FE_PAGE_SIZE_DEFAULT", "16")
+    monkeypatch.setenv("GRAPE_FE_PAGE_SIZES", "16,32")
+    cfg = ff.ui_config()
+    assert cfg["hover_close_delay_ms"] == 250
+    assert cfg["drag_threshold_px"] == 6
+    assert cfg["page_size_default"] == 16
+    assert cfg["page_sizes"] == [16, 32]
+
+
+def test_ui_config_invalid_env_keeps_placeholders(monkeypatch):
+    monkeypatch.setenv("GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", "-1")
+    monkeypatch.setenv("GRAPE_FE_UI_DRAG_THRESHOLD_PX", "abc")
+    monkeypatch.setenv("GRAPE_FE_PAGE_SIZE_DEFAULT", "0")
+    monkeypatch.setenv("GRAPE_FE_PAGE_SIZES", "16,abc")
+    cfg = ff.ui_config()
+    assert isinstance(cfg["hover_close_delay_ms"], str)
+    assert isinstance(cfg["drag_threshold_px"], str)
+    assert isinstance(cfg["page_size_default"], str)
+    assert isinstance(cfg["page_sizes"], str)

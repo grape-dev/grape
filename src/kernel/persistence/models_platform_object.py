@@ -63,6 +63,8 @@ class RepoPlatformModel(Base):
     name = Column("name", Text, default="")
     dialect = Column("dialect", Text, default="")
     host = Column("host", Text, default="")
+    scheme = Column("scheme", Text, default="")
+    pr_web_path = Column("pr_web_path", Text, default="")
     api_base = Column("api_base", Text, default="")
     api_auth = Column("api_auth", Text, default="")
     webhook_path = Column("webhook_path", Text, default="")

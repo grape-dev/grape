@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.repo_key import normalize_scheme
 
 _DEFAULT_CLONE_AUTH = "x_access_token"
 
@@ -49,6 +50,13 @@ def _card(provider: str):
     from src.domains.runtime.vcs.platform_card import get_platform_card
 
     return get_platform_card(provider or "")
+
+
+def clone_scheme(provider: str) -> str:
+    """克隆协议：跟平台卡 HTTP/HTTPS 一致（缺省 https，不按 provider 写死）。"""
+    card = _card(provider)
+    return normalize_scheme(
+        getattr(card, "scheme", "") if card is not None else "", "https")
 
 
 def clone_host(provider: str) -> str:
@@ -108,7 +116,7 @@ def clone_url(repo_key: str) -> str:
     if not owner or not repo:
         raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
                                  code="repo_key_invalid")
-    return f"https://{clone_host(provider)}/{owner}/{repo}.git"
+    return f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git"
 
 
 def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
@@ -165,7 +173,7 @@ def clone_params(repo_key: str, token: str = "") -> dict:
         "provider": provider,
         "owner": owner,
         "repo": repo,
-        "clone_url": f"https://{clone_host(provider)}/{owner}/{repo}.git",
+        "clone_url": f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git",
         "clone_auth": clone_auth(provider),
         "username": username,
         "username_source": username_source,

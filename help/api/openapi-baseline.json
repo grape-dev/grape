@@ -3370,7 +3370,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "session_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/repos/{owner}/{repo}/workspace": {
@@ -3444,7 +3444,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "session_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/authz/api-tokens": {
@@ -49282,8 +49282,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "705f3b5847",
-  "x-generated-at": "2026-12-24T11:33:53.999658+00:00",
-  "change_reason": "Document repo issue list fields projection and PR summary window",
-  "updated_at": "2026-12-24T11:34:30.067879+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-24T15:55:56.559958+00:00",
+  "change_reason": "merge dev into fix/req-center-list-latency-dev: combine PR subscription summary endpoints (#7789/#7799) with dev contract",
+  "updated_at": "2026-12-24T15:56:27.454595+00:00"
 }

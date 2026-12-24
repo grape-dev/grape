@@ -26,6 +26,7 @@
   },
   "name": "GitCode",
   "dialect": "github",
+  "pr_web_path": "merge_requests",
   "host": "gitcode.com",
   "webhook_path": "/webhook/gitcode",
   "event_header": "X-GitCode-Event",

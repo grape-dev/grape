@@ -10,6 +10,10 @@ env：
 - ``GRAPE_FEATURE_PLUGINS``：默认 ``1``（开启）。仅 ``0/false/no/off`` 视为关闭。
 - ``GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS`` / ``_INTERVAL_MS`` / ``_MAX_TRIES``：
   侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
+- ``GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS`` / ``GRAPE_FE_UI_DRAG_THRESHOLD_PX`` /
+  ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
+  前端交互阈值与分页档位（B2 待定数值）；未配置或非法时下发
+  ``<undecided: ...>`` 占位，不写入具体默认值。
 """
 from __future__ import annotations
 
@@ -34,7 +38,8 @@ def plugins_enabled() -> bool:
 
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
-    flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
+    flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
+             "ui": ui_config()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
@@ -61,16 +66,83 @@ _SIDEBAR_FILL_ENV = (
 )
 
 
+def _bounded_env_int(env_name: str, default: int, low: int, high: int) -> int:
+    raw = str(os.environ.get(env_name, "")).strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
 def sidebar_fill_config() -> dict:
     """侧边栏兜底填充节奏（env 覆盖 + 区间钳制；非法值回落默认）。"""
     out: dict = {}
     for key, env_name, default, low, high in _SIDEBAR_FILL_ENV:
-        raw = str(os.environ.get(env_name, "")).strip()
-        try:
-            value = int(raw) if raw else default
-        except ValueError:
-            value = default
-        out[key] = max(low, min(high, value))
+        out[key] = _bounded_env_int(env_name, default, low, high)
+    return out
+
+
+# ---- B2 待定数值：前端交互阈值与分页档位 ----
+# 五源来源未确认前不下发具体默认值/钳制边界：未配置或非法时保留
+# <undecided: ...> 占位，仅部署 env 显式提供合法值时下发；登记见
+# docs/10-design/grape-context/pending-values.md。
+_UI_UNDECIDED_HOVER = "<undecided: 需要交互可用性测试/明确产品要求>"
+_UI_UNDECIDED_DRAG = "<undecided: 需要交互可用性测试/明确产品要求>"
+_UI_UNDECIDED_PAGE_DEFAULT = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
+_UI_UNDECIDED_PAGE_SIZES = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
+
+_UI_INT_ENV = (
+    ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", _UI_UNDECIDED_HOVER),
+    ("drag_threshold_px", "GRAPE_FE_UI_DRAG_THRESHOLD_PX", _UI_UNDECIDED_DRAG),
+    ("page_size_default", "GRAPE_FE_PAGE_SIZE_DEFAULT", _UI_UNDECIDED_PAGE_DEFAULT),
+)
+_PAGE_SIZES_ENV = "GRAPE_FE_PAGE_SIZES"
+
+_NON_NEGATIVE_INT_RE = re.compile(r"\d+")
+_POSITIVE_INT_RE = re.compile(r"\d*[1-9]\d*")
+
+
+def _env_non_negative_int(env_name: str) -> int | None:
+    raw = str(os.environ.get(env_name, "")).strip()
+    if not raw or not _NON_NEGATIVE_INT_RE.fullmatch(raw):
+        return None
+    return int(raw)
+
+
+def _env_positive_int(env_name: str) -> int | None:
+    raw = str(os.environ.get(env_name, "")).strip()
+    if not raw or not _POSITIVE_INT_RE.fullmatch(raw):
+        return None
+    return int(raw)
+
+
+def page_sizes_config() -> list[int] | str:
+    raw = str(os.environ.get(_PAGE_SIZES_ENV, "")).strip()
+    if not raw:
+        return _UI_UNDECIDED_PAGE_SIZES
+    out: list[int] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not _POSITIVE_INT_RE.fullmatch(token):
+            return _UI_UNDECIDED_PAGE_SIZES
+        value = int(token)
+        if value not in out:
+            out.append(value)
+    return out if out else _UI_UNDECIDED_PAGE_SIZES
+
+
+def ui_config() -> dict:
+    out: dict = {}
+    for key, env_name, placeholder in _UI_INT_ENV:
+        value = (_env_positive_int(env_name)
+                 if key == "page_size_default" else _env_non_negative_int(env_name))
+        out[key] = value if value is not None else placeholder
+    sizes = page_sizes_config()
+    out["page_sizes"] = sizes
+    if isinstance(sizes, list) and isinstance(out["page_size_default"], int):
+        if out["page_size_default"] not in sizes:
+            out["page_sizes"] = sorted(sizes + [out["page_size_default"]])
     return out
 
 

@@ -620,5 +620,18 @@
   "obs_partial": "Partially degraded (backend section failed)",
   "page_empty_hint": "No workers on this page (the list just shrank) - click to go back to page one",
   "metrics_stale": "No live sample (heartbeat lost, values are historical)",
-  "metrics_stale_min": "No live sample · last heartbeat {{n}} min ago"
+  "metrics_stale_min": "No live sample · last heartbeat {{n}} min ago",
+  "pager": {
+    "nav": "Pagination",
+    "total": "Total:",
+    "size": "Items per page",
+    "prev": "Previous page",
+    "next": "Next page",
+    "goto": "Go to",
+    "goto_page": "Jump to page",
+    "unit": "page"
+  },
+  "col_health_score": "Health score",
+  "health_lost": " · offline",
+  "health_failures": "{{n}} missed"
 }
