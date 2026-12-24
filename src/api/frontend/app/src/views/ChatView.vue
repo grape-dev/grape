@@ -10,7 +10,7 @@
         </div>
         <section v-for="group in conversationGroups" :key="group.key" class="cv__group">
           <h2>{{ t('workbench.' + group.key) }}</h2>
-          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]">
+          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]" :title="convTitle(c)">
             <button type="button" class="cv__conv-open" @click="switchConversation(c.id)">
               <span class="conv-title">{{ convTitle(c) }}</span>
               <time class="conv-meta" :title="convMeta(c)">{{ shortConversationTime(c, group.key) }}</time>
@@ -62,9 +62,13 @@
                     class="msg-recall-btn"
                     type="button"
                     :title="t('recall.action')"
+                    :aria-label="t('recall.action')"
                     @click.stop="recallMessage(m, m._i)"
                   >
-                    ↺ {{ t('recall.action') }}
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M9 14 4 9l5-5" />
+                      <path d="M4 9h10a6 6 0 0 1 6 6v1" />
+                    </svg>
                   </button>
                   <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
                   <span v-html="renderMsg(m)"></span>
@@ -78,8 +82,6 @@
                     >
                   </div>
                 </template>
-                <!-- Issue #6427：消息发送时间，取持久化的 created_at（本地时区） -->
-                <span v-if="m.clock" class="chat-msg-time">{{ m.clock }}</span>
               </div>
             </template>
           </template>
@@ -591,12 +593,12 @@ const DEFAULTS = {
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
 }
-// Issue #6427：消息时间按本地日展示——同日只给时分，跨天由日期分隔线区分。
-// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造时间。
+// Issue #6427：跨天由日期分隔线区分，按本地日取 created_at。
+// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造日期。
 function localTimeOf(m) {
   const formatted = String(fmtLocalTime(m && m.created_at) || '')
-  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/)
-  return match ? { day: match[1], clock: match[2] } : { day: '', clock: '' }
+  const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}$/)
+  return match ? { day: match[1] } : { day: '' }
 }
 // CS4-25（架构守护 round-1）：流式 chunk 只改末位 agent 气泡的 _html，原
 // computed 每次把全部行 Object.assign 重建一遍，历史消息多时每 chunk 都是
@@ -610,7 +612,6 @@ function rowExtras(list, i) {
   return {
     _i: i,
     day: times.day,
-    clock: times.clock,
     showDay: !!times.day && times.day !== prevDay,
   }
 }
@@ -2894,25 +2895,11 @@ onMounted(function () {
   padding: 1px 6px;
   white-space: nowrap;
 }
-/* Issue #6427：消息时间 + 跨天日期分隔线 */
+/* Issue #6427：跨天日期分隔线 */
 .chat-day-sep {
   margin: 4px 0 10px;
   text-align: center;
   font-size: 10px;
-  color: var(--c-text-3);
-}
-.chat-msg-time {
-  display: block;
-  margin-top: 4px;
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--c-text-3);
-  text-align: right;
-}
-.msg.r .chat-msg-time {
-  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
-}
-.msg.r.chat-msg-recalled .chat-msg-time {
   color: var(--c-text-3);
 }
 </style>
