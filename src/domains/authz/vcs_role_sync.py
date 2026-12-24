@@ -334,6 +334,10 @@ class CandidateScanError(RuntimeError):
     """候选扫描失败：调用方必须 fail-closed（不得当作空候选）。"""
 
 
+class SnapshotScanError(RuntimeError):
+    """快照/状态读取失败：调用方必须 fail-closed（不得当作空快照）。"""
+
+
 def list_backfill_candidates() -> list[dict]:
     """候选 = (user_repos) ∪ (managed_repos.host_user_id) ∪ (已有仓库级绑定主体)。"""
     from src.domains.mgmt.public import read_all_any
@@ -428,12 +432,14 @@ def _meta_set(key: str, value) -> None:
         log.warning(f"[VCS_ROLE_SYNC] meta write failed key={key}: {exc}")
 
 
-def _mgmt_rows(name: str, params: tuple = ()) -> list:
+def _mgmt_rows(name: str, params: tuple = (), *, strict: bool = False) -> list:
     try:
         from src.domains.mgmt.public import read_all_any
         return list(read_all_any(name, params) or ())
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] mgmt query failed name={name}: {exc}")
+        if strict:
+            raise
         return []
 
 
@@ -1206,20 +1212,27 @@ def _sync_thresholds() -> dict:
 def _snapshot_state_map() -> dict[tuple[str, str], str]:
     out: dict[tuple[str, str], str] = {}
     try:
-        for r in db.conn().execute(
-                "SELECT user_id, repo_key, state FROM grape_t_auth_vcs_snapshot").fetchall():
-            if not r:
-                continue
-            d = dict(r) if hasattr(r, "keys") else {
-                "user_id": r[0], "repo_key": r[1], "state": r[2]}
-            uid = str(d.get("user_id") or "").strip()
-            rk = str(d.get("repo_key") or "").strip().lower()
-            state = str(d.get("state") or "").strip().lower()
-            if uid and rk and state:
-                out[(uid, rk)] = state
+        rows = db.conn().execute(
+            "SELECT user_id, repo_key, state FROM grape_t_auth_vcs_snapshot").fetchall()
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] snapshot table scan failed: {exc}")
-    for r in _mgmt_rows("vcs_sync_user_repo_states"):
+        raise SnapshotScanError(str(exc)) from exc
+    for r in rows:
+        if not r:
+            continue
+        d = dict(r) if hasattr(r, "keys") else {
+            "user_id": r[0], "repo_key": r[1], "state": r[2]}
+        uid = str(d.get("user_id") or "").strip()
+        rk = str(d.get("repo_key") or "").strip().lower()
+        state = str(d.get("state") or "").strip().lower()
+        if uid and rk and state:
+            out[(uid, rk)] = state
+    try:
+        state_rows = _mgmt_rows("vcs_sync_user_repo_states", strict=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] snapshot state scan failed: {exc}")
+        raise SnapshotScanError(str(exc)) from exc
+    for r in state_rows:
         if not r or len(r) < 3:
             continue
         uid = str(r[0] or "").strip()
@@ -1266,7 +1279,13 @@ def sync_status() -> dict:
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] status binding scan failed: {exc}")
         scan_failed = True
-    snapshot_state = _snapshot_state_map()
+    snapshot_scan_failed = False
+    try:
+        snapshot_state = _snapshot_state_map()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] status snapshot scan failed: {exc}")
+        snapshot_state = {}
+        snapshot_scan_failed = True
     synced = 0
     pending = 0
     manual_override = 0
@@ -1298,6 +1317,8 @@ def sync_status() -> dict:
     alerts: list[str] = []
     if scan_failed:
         alerts.append("candidate_scan_failed")
+    if snapshot_scan_failed:
+        alerts.append("snapshot_scan_failed")
     if last_result == "failed":
         alerts.append("last_reconcile_failed")
     if total > 0:

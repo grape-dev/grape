@@ -719,6 +719,45 @@ def test_status_binding_scan_failure_fails_closed(env, monkeypatch):
     assert "candidate_scan_failed" in status["alerts"]
     assert sync.enforce_gate(status)["ok"] is False
 
+
+def test_status_snapshot_table_failure_fails_closed(env, monkeypatch):
+    _, sync, _ = env
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [])
+    real_conn = sync.db.conn()
+
+    class _SnapshotsDown:
+        def execute(self, sql, params=()):
+            if "grape_t_auth_vcs_snapshot" in sql:
+                raise RuntimeError("snapshot table down")
+            return real_conn.execute(sql, params)
+
+        def commit(self):
+            return real_conn.commit()
+
+    monkeypatch.setattr(sync.db, "conn", lambda: _SnapshotsDown())
+    status = sync.sync_status()
+    assert status["ok"] is False
+    assert "snapshot_scan_failed" in status["alerts"]
+    assert sync.enforce_gate(status)["ok"] is False
+
+
+def test_status_snapshot_state_mgmt_failure_fails_closed(env, monkeypatch):
+    _, sync, _ = env
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [])
+    from src.domains.mgmt import public as mgmt_public
+
+    def _read_all(name, params=()):
+        if name == "vcs_sync_user_repo_states":
+            raise RuntimeError("mgmt down")
+        return []
+
+    monkeypatch.setattr(mgmt_public, "read_all_any", _read_all)
+    status = sync.sync_status()
+    assert status["ok"] is False
+    assert "snapshot_scan_failed" in status["alerts"]
+    assert sync.enforce_gate(status)["ok"] is False
+
+
 def test_batch_repo_key_resolution_queries_once_per_scope_family(env, monkeypatch):
     import contextlib
 
@@ -920,3 +959,6 @@ def test_manual_refresh_resolves_repo_key_by_query_provider(env):
     assert refreshed == [("u1", "github:acme/R", "manual")]
     assert res["provider"] == "github"
     assert res["repo_key"] == "github:acme/R"
+
+
+
