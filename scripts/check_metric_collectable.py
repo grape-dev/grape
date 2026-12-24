@@ -21,16 +21,60 @@ import subprocess
 import sys
 from pathlib import Path
 
-# ``\s*`` 覆盖换行，故 hunk 内 ``Counter(`` 换行后再写指标名的跨行定义同样命中。
 COUNTER_RE = re.compile(r"\bCounter\s*\(\s*[\"']([^\"']+)[\"']")
 COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
+
+
+def _unquote_git_path(path: str) -> str:
+    if not (len(path) >= 2 and path[0] == '"' and path[-1] == '"'):
+        return path
+    inner = path[1:-1]
+    escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch != "\\" or i + 1 >= len(inner):
+            out.append(ch)
+            i += 1
+            continue
+        nxt = inner[i + 1]
+        if nxt in escapes:
+            out.append(escapes[nxt])
+            i += 2
+        elif nxt in "01234567" and i + 3 < len(inner):
+            try:
+                out.append(chr(int(inner[i + 1:i + 4], 8)))
+                i += 4
+            except ValueError:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out)
+
+
+def _header_path(line: str, marker: str, prefix: str) -> str | None:
+    if not line.startswith(marker):
+        return None
+    raw = line[len(marker):].strip()
+    if raw == "/dev/null":
+        return ""
+    path = _unquote_git_path(raw)
+    if path.startswith(prefix):
+        return path[len(prefix):]
+    return None
 
 
 def added_blocks(diff_text: str) -> list[str]:
     """``src/`` 下 .py 新增行按 hunk 聚合的文本块。
 
-    跨行 ``Counter(`` 定义的相邻两行必须拼在一起才能匹配，而拼接只能在单个
-    hunk 内进行：按文件或整段 diff 拼接，会把不同位置的新增行连成假定义。
+    ``COUNTER_RE`` 的 ``\\s*`` 覆盖换行，故 hunk 内相邻新增行必须拼在一起才能命中
+    跨行 ``Counter(`` 定义；拼接只能在单个 hunk 的连续新增行内进行：按文件或整段
+    diff 拼接，或跨越 hunk 边界、删除行、上下文行拼接，都会把不同位置的新增行连成
+    假定义。diff 文件头只认 ``--- a/``、``--- /dev/null``、``+++ b/``、
+    ``+++ /dev/null``（含 git 引号路径），避免内容以 ``--`` 开头的删除行被误当文件头。
     """
     blocks: list[str] = []
     current = ""
@@ -42,16 +86,29 @@ def added_blocks(diff_text: str) -> list[str]:
             pending.clear()
 
     for line in (diff_text or "").splitlines():
-        if line.startswith("+++ b/"):
-            flush()
-            current = line[len("+++ b/"):]
-        elif line.startswith(("+++", "---")):
+        if line.startswith("diff --git "):
             flush()
             current = ""
-        elif line.startswith("@@"):
+            continue
+        if line.startswith("--- "):
+            old_path = _header_path(line, "--- ", "a/")
+            if old_path is not None:
+                flush()
+                current = ""
+                continue
+        if line.startswith("+++ "):
+            new_path = _header_path(line, "+++ ", "b/")
+            if new_path is not None:
+                flush()
+                current = new_path
+                continue
+        if line.startswith("@@"):
             flush()
-        elif line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
+            continue
+        if line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
             pending.append(line[1:])
+        else:
+            flush()
     flush()
     return blocks
 
