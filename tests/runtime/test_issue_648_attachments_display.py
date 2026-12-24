@@ -42,7 +42,7 @@ def _clean():
 
 class TestMarkdownBlock:
     def test_image_and_file(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         md = _attachments_markdown_block([
             {"filename": "a.png", "url": "http://u/a.png", "is_image": True},
             {"filename": "b.md", "url": "http://u/b.md", "is_image": False},
@@ -50,12 +50,12 @@ class TestMarkdownBlock:
         assert md == "\n\n## 附件\n![a.png](http://u/a.png)\n[b.md](http://u/b.md)"
 
     def test_empty(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         assert _attachments_markdown_block([]) == ""
         assert _attachments_markdown_block(None) == ""
 
     def test_invalid_entries_skipped(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         md = _attachments_markdown_block([
             {"filename": "", "url": "http://u/x"},
             {"filename": "y", "url": ""},
@@ -69,7 +69,7 @@ class TestMarkdownBlock:
 
 class TestSyncComment:
     def _run(self, monkeypatch, provider="gitcode", token="tok", client_impl=None):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
         calls = []
@@ -106,7 +106,7 @@ class TestSyncComment:
 
     def test_obs_url_resigned_long_lived(self, monkeypatch):
         # Issue #648 Required: 同步评论不得写 7 天签名 URL；OBS 启用时按对象键重签长效链接
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -138,7 +138,7 @@ class TestSyncComment:
     def test_obs_signature_with_slash_keeps_real_filename(self, monkeypatch):
         # 回归（2026-11-06 实障）：OBS 签名串可含 "/"，按整串 rsplit 会把签名碎片
         # 当文件名 → 重签发的是不存在的对象键，评论链接 404。
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -169,7 +169,7 @@ class TestSyncComment:
 
     def test_resign_failure_falls_back_to_original_url(self, monkeypatch):
         # 重签异常降级：仍用原 URL 发评论（best-effort 不阻塞）
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -196,7 +196,7 @@ class TestSyncComment:
 
 class TestIssueAttachmentsHelper:
     def test_aggregate(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         monkeypatch.setattr(ic, "_attach_list",
                             lambda o, r, n: [{"filename": f"{n}.md", "url": "http://u", "size": 5,
@@ -205,7 +205,7 @@ class TestIssueAttachmentsHelper:
             {"filename": "85.md", "url": "http://u", "size": 5, "is_image": False}]
 
     def test_first_repo_key_hit(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         monkeypatch.setattr(ic, "_attach_list",
                             lambda o, r, n: [{"filename": "x", "url": "http://x", "size": 1,
@@ -213,7 +213,7 @@ class TestIssueAttachmentsHelper:
         assert ri._issue_attachments([REPO_KEY_ALT, REPO], 3)[0]["filename"] == "x"
 
     def test_exception_degrades_to_empty(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         def boom(o, r, n):
             raise RuntimeError("storage down")
@@ -230,9 +230,9 @@ class TestIssueAttachmentsHelper:
 
 class TestDetailEndpoint:
     def test_detail_has_attachments(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
-        import src.api.pipeline_status as ps
+        import src.domains.runtime.pipeline_status as ps
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
         monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
@@ -255,9 +255,9 @@ class TestDetailEndpoint:
                                         "size": 9, "is_image": False}]
 
     def test_detail_no_attachments(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
-        import src.api.pipeline_status as ps
+        import src.domains.runtime.pipeline_status as ps
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
         monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
@@ -281,7 +281,7 @@ class TestDetailEndpoint:
 
 class TestListEndpoint:
     def _patch(self, monkeypatch, items, atts):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         import src.domains.mgmt.user.org_db as orgdb
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
@@ -371,7 +371,7 @@ class TestUploadSync:
             return c.lastrowid
 
     def test_sync_called_for_created_issue(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         issue_id = self._insert_issue(85)
         monkeypatch.setattr(ic, "_attach_save", lambda o, r, d, f, content: "http://u/85/doc.md")
@@ -385,7 +385,7 @@ class TestUploadSync:
                                           "is_image": False})]
 
     def test_pending_path_no_sync(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         issue_id = self._insert_issue(0)
         monkeypatch.setattr(ic, "_attach_save", lambda o, r, d, f, content: "http://u/p/doc.md")

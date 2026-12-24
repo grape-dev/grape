@@ -53,7 +53,7 @@ def _rm_skill(sname):
 
 
 def _cleanup_scene(repo_key, scene_id):
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     with db_lock:
         db.cursor().execute(
             "DELETE FROM devops_pipeline_scene WHERE scene_id=? AND repo_key=?",
@@ -63,7 +63,7 @@ def _cleanup_scene(repo_key, scene_id):
 
 
 def _create_scene(repo_key, scene_id, nodes):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(
         scene_id=scene_id, name=f"scene-{scene_id}", description="issue 6499",
         repo_key=repo_key, nodes=nodes)
@@ -92,13 +92,13 @@ class TestScenePrecheck:
     """R2：建单预检把不可解析细分出 scope_mismatch 根因。"""
 
     def _patch(self, monkeypatch, nodes):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         cfg = {"scene_id": "scene_6499", "name": "s", "nodes": nodes}
         monkeypatch.setattr(pc, "get_pipeline_config",
                             lambda scene_id, repo_key="", use_cache=True: cfg)
 
     def test_scope_mismatch_has_root_cause_and_repair(self, monkeypatch):
-        from src.api import scene_precheck
+        from src.domains.runtime import scene_precheck
         owner, repo = _repo_parts()
         sname = f"usk6499_{_unique()}"
         try:

@@ -324,12 +324,17 @@ class TestInstalledWorkerPaths:
 class TestProductionStartupPaths:
     def test_static_unit_prioritizes_go_and_runs_probe(self):
         content = _STATIC_UNIT.read_text(encoding="utf-8")
-        path_line = next(line for line in content.splitlines() if line.startswith("Environment=PATH="))
+        lines = content.splitlines()
+        user = next(line.split("=", 1)[1] for line in lines if line.startswith("User="))
+        home = f"/home/{user}"
+        path_line = next(line for line in lines if line.startswith("Environment=PATH="))
         tokens = path_line.split("=", 2)[2].split(":")
         assert tokens.index("/usr/local/go/bin") < tokens.index("/usr/bin")
-        pre_lines = [line for line in content.splitlines() if line.startswith("ExecStartPre=")]
+        assert tokens.index(f"{home}/.local/bin") < tokens.index("/usr/local/go/bin")
+        pre_lines = [line for line in lines if line.startswith("ExecStartPre=")]
         probe_lines = [line for line in pre_lines if "go_toolchain_probe.py" in line]
         assert probe_lines and "[go-probe]" in probe_lines[0]
+        assert f"${{DEVOPS_WORKSPACE_DIR:-{home}/grape-workspaces}}" in probe_lines[0]
 
     def test_systemd_run_worker_runs_probe_before_start_worker(self, tmp_path):
         repo = tmp_path / "repo"

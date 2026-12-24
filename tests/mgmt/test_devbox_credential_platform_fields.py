@@ -10,9 +10,14 @@ gateway_ip/gateway_skip_tls_verify）——后端生成前按 adapter 校验（r
   400，不造"有凭据无平台"孤儿凭据。
 - 未知键必须被 adapter 过滤（不落库）。
 """
+import base64 as _b64
 import json
 import os
 import uuid
+
+# 测试用合成密钥（32 bytes，非真实 secret；同 test_devbox_credential_route.py）
+os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
+                      _b64.urlsafe_b64encode(bytes(range(32))).decode())
 
 import pytest
 from fastapi import HTTPException
@@ -97,6 +102,7 @@ class TestDevboxCredentialPlatformFields:
                   platform_endpoint="https://devbox.example.com",
                   platform_api_key="sk-dbx-test",
                   platform_extra_config={
+                      "relay_key_id": "rk-fields-test",
                       "gateway_url": "https://t1-12345.devbox-s2.hwtunnel.com",
                       "gateway_ip": "10.0.0.9",
                       "gateway_skip_tls_verify": True,
@@ -222,12 +228,21 @@ class TestDevboxCredentialPlatformFields:
         assert "FROM runtime_credentials" not in gate_src, "gate must not query runtime_credentials directly"
         assert "_existing_auto_credential_info(owner_name)[0]" in inspect.getsource(_existing_auto_credential), \
             "409 gate must delegate to the unique implementation, not re-implement the query"
-        # 行为①：只有手动凭据（无 relay 档案）→ 闸门放行
+        # 行为①：只有无 relay 档案的存量 Provider → 闸门放行。
+        # 新 API 已禁止 personal/repo 手填 key（P1-7），这里先建自动凭据再清掉
+        # relay 档案，复现历史手填/演示 Provider 的数据形态，保住闸门判据断言。
         name_manual = f"dbx-manual-{uuid.uuid4().hex[:6]}"
         resp_m = create_runtime_credential(
             _body(name_manual, platform_endpoint="https://devbox.example.com",
-                  platform_api_key="sk-manual"), user=_user())
+                  platform_api_key="sk-legacy",
+                  platform_extra_config={"relay_key_id": "rk-legacy"}), user=_user())
         try:
+            from src.kernel.session_manager import db as _db, db_lock as _db_lock
+            with _db_lock:
+                _c = _db.cursor()
+                _c.execute("UPDATE grape_t_sandbox_provider_config SET extra_config='{}' "
+                           "WHERE runtime_credential_id=?", (resp_m["id"],))
+                _db.commit()
             assert _existing_auto_credential(_user()["username"]) is None, \
                 "manual devbox credential (no relay archive) must not trip the gate"
         finally:

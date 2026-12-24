@@ -695,6 +695,9 @@ def test_half_open_writer_has_release_paths():
     src = inspect.getsource(session_guard)
     assert "session_circuit_half_open=1" in src, "半开置位点消失？本守门需同步更新"
     assert "session_circuit_half_open=0" in src, "半开占位缺少清零路径（Critical 复发）"
-    assert "note_claim_outcome" in inspect.getsource(_svc.update_task_status), (
+    # 终态写实现在重试包装内的 `_update_task_status_once`（Issue #6784 给终态写加
+    # 写锁重试/落盘补写），公共入口每轮都落到它，收口不变量不变。
+    terminal_impl = getattr(_svc, "_update_task_status_once", _svc.update_task_status)
+    assert "note_claim_outcome" in inspect.getsource(terminal_impl), (
         "终态必须收口 session 认领结果（note_claim_outcome），否则取消 / 非 session "
         "失败会让占位永久残留")

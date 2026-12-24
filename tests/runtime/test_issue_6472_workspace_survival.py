@@ -280,7 +280,7 @@ class TestWorkspaceRoutesEndToEnd:
         from src.domains.runtime.routes import issues as issues_routes
         monkeypatch.setattr(issues_routes, "_rt_db", _RouteDb((REPO, "6472")))
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-        monkeypatch.setattr("src.api.event_store.append_event", lambda **k: 1)
+        monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **k: 1)
         monkeypatch.setattr(
             "src.domains.runtime.engine.stall_observe.record_disposal_timeline",
             lambda **k: None)

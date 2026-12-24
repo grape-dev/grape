@@ -52,13 +52,24 @@ def _seed_session_and_runtime(repo_key="gitcode:issue4767/r", agent_type="coding
     return sid, rid
 
 
-def _new_task(repo_key="gitcode:issue4767/r", agent_type="coding", user_id=0):
+def _new_task(repo_key="gitcode:issue4767/r", agent_type="coding", user_id=0,
+              status="queued"):
+    """建任务；status="running" 模拟 worker 已 claim（fail 上报的真实前置状态）。
+
+    fail_task 对 queued 任务有 #4888 迟到上报幂等保护（queued 非终态，不得被
+    迟到的 worker failed 上报覆写），因此验证失败回填必须先把任务推进到 running。
+    """
     sid, rid = _seed_session_and_runtime(repo_key, agent_type)
-    return enqueue_task(
+    tid = enqueue_task(
         agent_session_id=sid, runtime_id=rid, prompt="p", cwd=".",
         event_type="test", account="", user_id=user_id,
         repo_key=repo_key, agent_type=agent_type, skill="i4767skill",
     )
+    if status != "queued":
+        with db_lock:
+            db.cursor().execute("UPDATE agent_tasks SET status=? WHERE id=?", (status, tid))
+            db.commit()
+    return tid
 
 
 def _cleanup(task_ids):
@@ -72,7 +83,8 @@ def _cleanup(task_ids):
         db.commit()
 
 
-SELECTOR = "src.domains.runtime.agents.sandbox.llm_cred_selector.select_llm_cred"
+# runtime_task_env 现走 select_llm_cred_ex（返回 (row, source)），patch 目标必须同步。
+SELECTOR = "src.domains.runtime.agents.sandbox.llm_cred_selector.select_llm_cred_ex"
 
 
 class TestEnvAssemblyInternalError:
@@ -128,7 +140,7 @@ class TestEnvAssemblyDbLock:
         tid = _new_task()
         try:
             with patch(SELECTOR, side_effect=[sqlite3.OperationalError("database is locked"),
-                                              ("openai", "sk-i4767", "", "m1")]) as _sel:
+                                              (("openai", "sk-i4767", "", "m1"), "user")]) as _sel:
                 got = runtime_task_env(tid, credential_id=1)
             assert "llm_cred_missing" not in got
             assert got["env"].get("_LLM_API_KEY") == "sk-i4767"
@@ -153,7 +165,7 @@ class TestTrueMissingCredPathUnchanged:
         from src.domains.runtime.routes.runtime import runtime_task_env, LLM_CRED_MISSING
         tid = _new_task()
         try:
-            with patch(SELECTOR, return_value=None):
+            with patch(SELECTOR, return_value=(None, "")):
                 got = runtime_task_env(tid, credential_id=1)
             assert got.get("llm_cred_missing") is True
             assert got.get("llm_cred_source") == "user"
@@ -170,7 +182,7 @@ class TestErrorCodeBackfillOnFail:
     """AC2：error_code 回填 worker 终态 task_errors / failure_info。"""
 
     def test_fail_task_writes_error_code_into_task_errors(self):
-        tid = _new_task()
+        tid = _new_task(status="running")
         try:
             fail_task(tid, "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试",
                       exit_code=-1, error_code="ENV_ASSEMBLY_INTERNAL")
@@ -185,7 +197,7 @@ class TestErrorCodeBackfillOnFail:
             _cleanup([tid])
 
     def test_fail_task_without_error_code_keeps_legacy_text_errors(self):
-        tid = _new_task()
+        tid = _new_task(status="running")
         try:
             fail_task(tid, "plain failure text i4767", exit_code=-1)
             with db_lock:

@@ -34,6 +34,11 @@ OTHER_BRANCH = "other"
 
 BLOCKED_TOTAL_METRIC = "grape_release_guard_blocked_total"
 
+# fail-open 计数（Issue #6811）：任务 Issue 查询失败导致跨单写守卫静默放行时累加。
+# 按 backend 限枚举打标签，控制基数；session_key 只留在进程内计数，不进指标标签。
+FAIL_OPEN_TOTAL_METRIC = "grape_release_guard_fail_open_total"
+FAIL_OPEN_BACKENDS = ("mysql", "sqlite", "unknown")
+
 # 突增告警：默认 15 分钟窗口内 >20 次（Issue #4446 spec 口径），夹到 1..100000 防误配
 ALERT_THRESHOLD_ENV = "GRAPE_RELEASE_GUARD_ALERT_THRESHOLD"
 DEFAULT_ALERT_THRESHOLD = 20
@@ -60,8 +65,10 @@ _INSTALLS: list[dict] = []
 _WINDOW: deque = deque()
 # 每个 branch 的窗口内计数（便于日志/测试直接读取，不依赖 Prometheus 抓取）
 _BRANCH_WINDOW: dict[str, int] = {}
+# fail-open 进程内计数（按 backend）；指标未安装时也可读取，便于测试/诊断。
+_FAIL_OPEN_COUNTS: dict[str, int] = {}
 # 告警去重状态（Issue #6690）：键 (branch, operation_key) → {"events": deque, "alerted": bool}。
-# 同一窗口内首次越阈发一条 ERROR，后续拦截只累加计数并以 INFO 采样更新；
+# 同一窗口内首次越阈发一条 ERROR，后续拦截每次以 INFO 记一条（仅降级、不采样）；
 # 键的事件全部出窗后状态随之清除，窗口滚动后可再次告警。
 _KEY_WINDOWS: dict[tuple[str, str], dict] = {}
 
@@ -97,6 +104,12 @@ def install(registry: Any) -> bool:
                     ["branch"],
                     registry=registry,
                 ),
+                "fail_open": Counter(
+                    FAIL_OPEN_TOTAL_METRIC,
+                    "Release guard task-issue lookup fail-open events by backend.",
+                    ["backend"],
+                    registry=registry,
+                ),
             }
         except ValueError:  # pragma: no cover - 同一 registry 重复注册
             return False
@@ -107,6 +120,34 @@ def install(registry: Any) -> bool:
 def _norm_branch(branch) -> str:
     b = (branch or "").strip().lower()
     return b if b in BRANCHES else OTHER_BRANCH
+
+
+def _norm_fail_open_backend(backend) -> str:
+    b = (backend or "").strip().lower()
+    return b if b in FAIL_OPEN_BACKENDS else "unknown"
+
+
+def observe_fail_open(backend) -> int:
+    """记录一次 fail-open（守卫降级），返回该 backend 的进程内累计计数。
+
+    计数写所有已安装 registry；未安装时只累加进程内计数。按 backend 限枚举打标签，
+    不含 session_key，避免标签基数随会话数膨胀。
+    """
+    b = _norm_fail_open_backend(backend)
+    with _LOCK:
+        _FAIL_OPEN_COUNTS[b] = _FAIL_OPEN_COUNTS.get(b, 0) + 1
+        n = _FAIL_OPEN_COUNTS[b]
+        for inst in _INSTALLS:
+            inst["fail_open"].labels(backend=b).inc()
+    return n
+
+
+def fail_open_count(backend=None) -> int:
+    """进程内 fail-open 累计计数；给 backend 时只该 backend 的计数。"""
+    with _LOCK:
+        if backend is None:
+            return sum(_FAIL_OPEN_COUNTS.values())
+        return _FAIL_OPEN_COUNTS.get(_norm_fail_open_backend(backend), 0)
 
 
 def alert_threshold() -> int:
@@ -205,6 +246,7 @@ def reset_window() -> None:
         _WINDOW.clear()
         _BRANCH_WINDOW.clear()
         _KEY_WINDOWS.clear()
+        _FAIL_OPEN_COUNTS.clear()
 
 
 def reset_installs() -> None:

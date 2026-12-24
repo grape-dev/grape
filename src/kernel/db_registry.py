@@ -235,6 +235,38 @@ def warn_if_cross_domain_fallback(domain: str) -> None:
 #: 优先级高于 owner_map 顺序取样——external_identities 是 1146 事故的实锤表。
 _CRITICAL_SAMPLE_TABLES = ("external_identities",)
 _SAMPLE_TABLES_PER_DOMAIN = 3
+#: 启动自检告警去重的键：(域, 表) 已 log 过就不再 log。四入口各自调用一次，
+#: 同一张表在同一进程里重复刷屏没有信息增量；`problems` 返回值保持全量，调用方口径不变。
+_warned_residency: set[tuple[str, str]] = set()
+
+
+def reset_residency_warnings() -> None:
+    """清空自检告警去重集合（测试与显式重新自检用）。"""
+    with _lock:
+        _warned_residency.clear()
+
+
+def _warn_residency_once(domain: str, subject: str, msg: str) -> None:
+    key = (domain, subject)
+    with _lock:
+        if key in _warned_residency:
+            return
+        _warned_residency.add(key)
+    log.warning(msg)
+
+
+def _residency_hint(table: str, excluded: set[str]) -> str:
+    """缺席表的处置提示：豁免名单内/外两类缺席的运维处置相反。
+
+    豁免名单（`_residency_sample_exclude`）是「外部写入方表」的唯一显式登记；
+    不在名单里的缺席，要么本仓迁移缺失，要么是未登记的外部写入方表——
+    两个方向都给出，运维按 provenance 取证后择一收口。
+    """
+    if table in excluded:
+        return ("外部写入方表已登记 _residency_sample_exclude（本次缺席属预期，"
+                "确认 _provenance 取证仍然成立即可）")
+    return ("本仓应有 DDL 而迁移缺失：补对应域的迁移；"
+            "若写入方在本仓之外，则取证登记 _residency_sample_exclude")
 
 
 def warn_domain_table_residency(role: str = "") -> list[str]:
@@ -249,6 +281,11 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
 
     与 assert_role_database 的分工：后者 fail-fast 校验「本进程主库」；
     本函数只 WARNING 校验「跨域 DSN 的表归属」，不阻断启动（应急可先跑）。
+
+    缺席的分类：豁免名单（`_residency_sample_exclude`）内/外的缺席给出相反的处置提示——
+    名单内是外部写入方表的预期缺席，名单外是本仓迁移缺失或未登记的外部写入方。
+    同进程同 (域, 对象) 只 log 一次——DSN 解析失败与连接失败按错误类型并入键，
+    先出现的一类不会静默掉另一类；`problems` 仍返回全量，调用方口径不变。
     """
     problems: list[str] = []
     if not lib_enabled():
@@ -269,7 +306,7 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
             db_name = str(parse_dsn(dsn).get("database") or "")
         except Exception as e:  # noqa: BLE001
             msg = f"[db-guard] {dom} 域 DSN 解析失败（GRAPE_DSN_{dom.upper()} 配置错误？）：{e}"
-            log.warning(msg)
+            _warn_residency_once(dom, "dsn-parse-error", msg)
             problems.append(msg)
             continue
         tables = sorted(t for t, o in owners.items() if o == dom)
@@ -293,8 +330,9 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
                     if not cur.fetchone():
                         msg = (f"[db-guard] 域表归属错配：{dom} 域关键表 {t} 不在 "
                                f"DSN 库 {db_name}（GRAPE_DSN_{dom.upper()} 指向的库缺表，"
-                               f"按域路由的读写必然 1146）")
-                        log.warning(msg)
+                               f"按域路由的读写必然 1146）——"
+                               f"{_residency_hint(t, excluded)}")
+                        _warn_residency_once(dom, t, msg)
                         problems.append(msg)
             finally:
                 try:
@@ -303,14 +341,14 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
                     pass
         except Exception as e:  # noqa: BLE001 - 自检失败不阻断启动
             msg = f"[db-guard] {dom} 域表归属自检连接失败（domain={dom}）：{e}"
-            log.warning(msg)
+            _warn_residency_once(dom, "connect-error", msg)
             problems.append(msg)
     role_dom = ROLE_DOMAIN.get((role or "").strip().lower())
     if role_dom and role_dom != "mgmt" and not dsn_of("mgmt"):
         msg = (f"[db-guard] role={role} 检测到域 DSN（三库拓扑）但缺少 GRAPE_DSN_MGMT："
                f"mgmt 域表（external_identities 等）跨域读将回落本进程库并触发 1146"
                f"——请补 GRAPE_DSN_MGMT（参考 grape-systemd-run.sh 的 GRAPE_3DB_ENV）")
-        log.warning(msg)
+        _warn_residency_once(role_dom, "role-mgmt-dsn", msg)
         problems.append(msg)
     return problems
 
@@ -1129,6 +1167,15 @@ def _pool_generation(domain: str) -> int:
     """该域当前的池代次（reset 时递增）。"""
     with _lock:
         return _pool_gen.get(domain, 0)
+
+
+def pool_generation(domain: str) -> int:
+    """该域当前的池代次（``reset_domain`` 换库/重连时递增）。
+
+    按连接失效的进程级缓存（如场景列集合）用它做键的一部分：代次是进程级取值，
+    不随工作线程的本地连接变化，避免进程级单槽缓存被线程本地连接反复覆盖。
+    """
+    return _pool_generation(domain)
 
 
 def _pool_bump_generation(domains) -> None:

@@ -155,7 +155,7 @@ class TestResolveIssueStageAgent:
     """分阶段路由映射表（L2）回归：覆盖各 stage×event 归属。"""
 
     def _resolve(self, event_type, stage, issue_id="#5"):
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         from src.api.session_store import set_issue_stage
         set_issue_stage("gitcode:org/test", issue_id, stage, stage)
         try:

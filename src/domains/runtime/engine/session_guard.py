@@ -174,15 +174,21 @@ def _runtime_name(runtime_id: int) -> str:
         return ""
 
 
+_SESSION_COLS = (
+    "COALESCE(session_fail_streak,0), COALESCE(session_fail_total,0), "
+    "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
+    "COALESCE(session_last_error_code,''), COALESCE(session_last_failure_at,''), "
+    "COALESCE(session_last_success_at,''), COALESCE(llm_provider_ok,1), "
+    "COALESCE(llm_provider_reason,''), COALESCE(credential_circuit_open,0), "
+    "COALESCE(credential_circuit_opened_at,''), COALESCE(credential_circuit_closed_at,'')"
+)
+
+
 def _session_row(c, runtime_id: int):
     try:
         return c.execute(
-            "SELECT COALESCE(session_fail_streak,0), COALESCE(session_fail_total,0), "
-            "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
-            "COALESCE(session_last_error_code,''), COALESCE(session_last_failure_at,''), "
-            "COALESCE(session_last_success_at,''), COALESCE(llm_provider_ok,1), "
-            "COALESCE(llm_provider_reason,'') "
-            "FROM agent_runtimes WHERE id=?", (int(runtime_id),)).fetchone()
+            "SELECT " + _SESSION_COLS +
+            " FROM agent_runtimes WHERE id=?", (int(runtime_id),)).fetchone()
     except Exception as e:
         log.debug(f"session_guard: session row read skipped (runtime={runtime_id}): {e}")
         return None
@@ -239,7 +245,7 @@ def _claim_allowed_cursor(c, runtime_id: int, row, now: float | None = None):
     rid = int(runtime_id or 0)
     if not row:
         return True, False
-    _streak, _total, until, half, _code, _fat, _sat, llm_ok, _lpreason = row
+    _streak, _total, until, half, _code, _fat, _sat, llm_ok, _lpreason, *_cred = row
     if session_eligible(until, half, llm_ok, now):
         return True, False
     if int(half or 0) == 0:
@@ -305,30 +311,27 @@ def session_circuit_open(runtime_id: int, now: float | None = None) -> bool:
     return _circuit_open_now(until, streak, code, now)
 
 
-def session_state(runtime_id: int) -> dict:
-    default = {
-        "session_timeout_streak": 0,
-        "session_failure_total": 0,
-        "session_circuit_open": False,
-        "session_circuit_until": "",
-        "session_circuit_half_open": False,
-        "session_last_error_code": "",
-        "session_last_failure_at": "",
-        "session_last_success_at": "",
-        "llm_provider_ok": True,
-        "llm_provider_reason": "",
-    }
-    rid = int(runtime_id or 0)
-    if not rid:
-        return default
-    try:
-        with _lock():
-            row = _session_row(_db().cursor(), rid)
-    except Exception:
-        return default
-    if not row:
-        return default
-    streak, total, until, half, code, fat, sat, llm_ok, lpreason = row
+_SESSION_DEFAULT = {
+    "session_timeout_streak": 0,
+    "session_failure_total": 0,
+    "session_circuit_open": False,
+    "session_circuit_until": "",
+    "session_circuit_half_open": False,
+    "session_last_error_code": "",
+    "session_last_failure_at": "",
+    "session_last_success_at": "",
+    "llm_provider_ok": True,
+    "llm_provider_reason": "",
+    "credential_circuit_open": False,
+    "credential_circuit_opened_at": "",
+    "credential_circuit_closed_at": "",
+}
+
+
+def _session_payload(row) -> dict:
+    """Issue #6864：单行与批量共用同一转换口径，禁止两处各写一份（口径会漂）。"""
+    (streak, total, until, half, code, fat, sat, llm_ok, lpreason,
+     cred_open, cred_opened, cred_closed) = row
     return {
         "session_timeout_streak": int(streak or 0),
         "session_failure_total": int(total or 0),
@@ -340,7 +343,76 @@ def session_state(runtime_id: int) -> dict:
         "session_last_success_at": sat or "",
         "llm_provider_ok": bool(int(llm_ok if llm_ok is not None else 1)),
         "llm_provider_reason": lpreason or "",
+        "credential_circuit_open": bool(int(cred_open or 0)),
+        "credential_circuit_opened_at": cred_opened or "",
+        "credential_circuit_closed_at": cred_closed or "",
     }
+
+
+def session_state(runtime_id: int) -> dict:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return dict(_SESSION_DEFAULT)
+    try:
+        with _lock():
+            row = _session_row(_db().cursor(), rid)
+    except Exception:
+        return dict(_SESSION_DEFAULT)
+    if not row:
+        return dict(_SESSION_DEFAULT)
+    return _session_payload(row)
+
+
+def normalize_runtime_ids(runtime_ids) -> list[int]:
+    """把调用方给的 id 列表归一成去重后的正整数序列（单条/批量/读档路径同口径）。
+
+    字符串 id 不归一会让 dict 键（int）与查询入参失配，批量入口静默全未命中并逐台回落，
+    刚消除的读放大原样回归（架构审查 CS1-14）。
+    """
+    ids = []
+    seen = set()
+    for rid in runtime_ids or []:
+        try:
+            rid = int(rid or 0)
+        except (TypeError, ValueError):
+            continue
+        if rid and rid not in seen:
+            seen.add(rid)
+            ids.append(rid)
+    return ids
+
+
+def session_states(runtime_ids) -> dict:
+    """Issue #6864：批量 session 态（一次 IN 查询），供列表页一次性取。
+
+    引擎列表逐台调 session_state 会把 N 次读 agent_runtimes 全排进全局
+    db_lock（实测 340 台 → 340 次/请求）。批量失败或某 id 无行时不给该 id，
+    调用方回落 session_state —— 返回口径与单条完全一致（共用 _session_payload）。
+    """
+    ids = normalize_runtime_ids(runtime_ids)
+    out = {}
+    if not ids:
+        return out
+    try:
+        with _lock():
+            marks = ",".join("?" * len(ids))
+            rows = _db().cursor().execute(
+                "SELECT id, " + _SESSION_COLS +
+                " FROM agent_runtimes WHERE id IN (" + marks + ")", tuple(ids)).fetchall()
+    except Exception as e:  # noqa: BLE001 - 观测字段缺失不得阻断列表主链路
+        log.warning(f"session_guard: session rows bulk read failed for {len(ids)} ids: {e}")
+        return out
+    _bad = 0
+    for row in rows or []:
+        try:
+            # 整段 row[1:] 交给 _session_payload：列集增删随之自动对齐，不写死列数下标
+            out[int(row[0])] = _session_payload(row[1:])
+        except Exception:
+            _bad += 1
+            continue
+    if _bad:
+        log.warning(f"session_guard: session bulk rows undecodable: {_bad}/{len(rows or [])}")
+    return out
 
 
 def _audit(c, runtime_id: int, name: str, kind: str, detail: dict) -> None:
@@ -437,6 +509,62 @@ def note_session_misconfigured(runtime_id: int, payload: dict | None = None) -> 
     return note_session_failure(runtime_id, ENGINE_MISCONFIGURED, payload)
 
 
+def note_credential_circuit_open(runtime_id: int) -> dict:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with _lock():
+            d = _db()
+            c = d.cursor()
+            if not _session_row(c, rid):
+                return {}
+            c.execute(
+                "UPDATE agent_runtimes SET credential_circuit_open=1, "
+                "credential_circuit_opened_at=?, credential_circuit_closed_at='' "
+                "WHERE id=?", (now_iso, rid))
+            _audit(c, rid, _runtime_name(rid), "credential_circuit_open",
+                   {"opened_at": now_iso})
+            d.commit()
+    except Exception as e:
+        log.warning(f"session_guard: note_credential_circuit_open failed (runtime={rid}): {e}")
+        return {}
+    return {"credential_circuit_open": True,
+            "credential_circuit_opened_at": now_iso,
+            "credential_circuit_closed_at": ""}
+
+
+def note_credential_circuit_closed(runtime_id: int) -> dict:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with _lock():
+            d = _db()
+            c = d.cursor()
+            row = _session_row(c, rid)
+            if not row:
+                return {}
+            state = _session_payload(row)
+            if not state["credential_circuit_open"]:
+                return {}
+            cred_opened = state["credential_circuit_opened_at"]
+            c.execute(
+                "UPDATE agent_runtimes SET credential_circuit_open=0, "
+                "credential_circuit_closed_at=? WHERE id=?", (now_iso, rid))
+            _audit(c, rid, _runtime_name(rid), "credential_circuit_closed",
+                   {"opened_at": cred_opened or "", "closed_at": now_iso})
+            d.commit()
+    except Exception as e:
+        log.warning(f"session_guard: note_credential_circuit_closed failed (runtime={rid}): {e}")
+        return {}
+    return {"credential_circuit_open": False,
+            "credential_circuit_opened_at": cred_opened or "",
+            "credential_circuit_closed_at": now_iso}
+
+
 def note_session_success_cursor(c, runtime_id: int) -> None:
     rid = int(runtime_id or 0)
     if not rid:
@@ -444,7 +572,7 @@ def note_session_success_cursor(c, runtime_id: int) -> None:
     row = _session_row(c, rid)
     if not row:
         return
-    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason = row
+    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason, *_cred = row
     if not int(streak or 0) and not until and not int(half or 0):
         return
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -480,7 +608,7 @@ def note_claim_outcome(c, runtime_id: int, status: str = "") -> dict:
     row = _session_row(c, rid)
     if not row:
         return {}
-    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason = row
+    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason, *_cred = row
     _status = (status or "").strip().lower()
     if _status == "completed":
         note_session_success_cursor(c, rid)
@@ -502,7 +630,7 @@ def note_session_probe_started(c, runtime_id: int) -> None:
     row = _session_row(c, rid)
     if not row:
         return
-    _streak, _total, until, half, code, _fat, _sat, llm_ok, _lp = row
+    _streak, _total, until, half, code, _fat, _sat, llm_ok, _lp, *_cred = row
     if not until or int(half or 0) != 0 or int(llm_ok if llm_ok is not None else 1) == 0:
         return
     ts = _ts(until)
@@ -562,13 +690,14 @@ def has_other_session_engine(task: dict, exclude_runtime_id: int) -> bool:
         with _lock():
             rows = _db().cursor().execute(
                 "SELECT ar.id, COALESCE(ar.probe_status,''), COALESCE(ar.worker_version,''), "
-                "COALESCE(ar.credential_id,0), COALESCE(ar.installed,0), "
-                "COALESCE(ar.healthy,0), COALESCE(ar.backend_status,''), "
+                "COALESCE(ar.credential_id,0), ar.installed, "
+                "ar.healthy, COALESCE(ar.backend_status,''), "
                 "COALESCE(ar.circuit_open_until,''), COALESCE(ar.circuit_half_open,0), "
                 "COALESCE(ar.session_circuit_until,''), "
                 "COALESCE(ar.session_circuit_half_open,0), COALESCE(ar.llm_provider_ok,1), "
                 "(SELECT COUNT(*) FROM agent_tasks t WHERE t.runtime_id=ar.id "
-                " AND t.status IN ('dispatched','running')) "
+                " AND t.status IN ('dispatched','running')), "
+                "ar.status, ar.last_seen_at "
                 "FROM agent_runtimes ar WHERE ar.id<>? AND EXISTS ("
                 "SELECT 1 FROM engine_capabilities ec WHERE ec.runtime_id=ar.id "
                 "AND ec.enabled=1 AND (ec.tag=? OR ec.tag='all'))",
@@ -581,16 +710,17 @@ def has_other_session_engine(task: dict, exclude_runtime_id: int) -> bool:
     now = datetime.now(timezone.utc).timestamp()
     for (rid, probe_status, worker_version, cred_id, installed, healthy, backend_status,
          circuit_until, circuit_half, session_until, session_half, llm_ok,
-         active) in rows or []:
+         active, status, last_seen_at) in rows or []:
         if not claim_eligible(backend_status or "", circuit_until or "", circuit_half, now):
             continue
         if not session_eligible(session_until or "", session_half, llm_ok, now, active=active):
             continue
         if not _has_verified_executor(
                 probe_status or "", worker_version or "",
-                credential_id=int(cred_id or 0), installed=bool(installed),
-                healthy=bool(healthy), backend_status=backend_status or "",
-                cooldown_gate_passed=True):
+                credential_id=int(cred_id or 0), installed=installed,
+                healthy=healthy, backend_status=backend_status or "",
+                cooldown_gate_passed=True, status=status or "",
+                last_seen_at=last_seen_at):
             continue
         return True
     return False

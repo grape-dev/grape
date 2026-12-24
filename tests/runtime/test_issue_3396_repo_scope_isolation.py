@@ -132,7 +132,10 @@ class TestRepoScopeIsolation:
         rid_a = _mk_repo_engine("repo_a3", REPO_A)
         rid_b = _mk_repo_engine("repo_b3", REPO_B)
         _join_repo(REPO_A)
-        got = _rids(query_engines("", "repo", agent_type="chat", username=USERNAME))
+        # username-only 形态：真实入口（resolve_chat_engine）已带 user_id，此处补齐同款调用，
+        # 断言语义不变（已加入/可见仓的引擎进候选，未加入的排除）
+        got = _rids(query_engines("", "repo", agent_type="chat", username=USERNAME,
+                                  user_id=_uid["id"]))
         assert rid_a in got, "自己已加入仓库的引擎应可作候选"
         assert rid_b not in got, "未加入的仓库引擎不得进入候选"
 

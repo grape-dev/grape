@@ -49,9 +49,10 @@
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|:---:|------|
 | `name` | string | ✅ | Key 名称（≤64 字符） |
+| `valid_until` | string | 否 | UTC ISO-8601 过期时间；缺省/空串默认当前时间 + 90 天（存量 Key 仍为永久） |
 
-| 出参 | `{"id", "key": "grape_xxx", "name", "message"}`（**明文仅此一次返回**，DB 存 SHA-256） |
-| 返回 | 200；400 name 空/超长；500 生成失败（同名已存在） |
+| 出参 | `{"id", "key": "grape_xxx", "name", "valid_until", "subject_ref", "permission_status", "message"}`（**明文仅此一次返回**，DB 存 SHA-256） |
+| 返回 | 200；400 name 空/超长、valid_until 非法或早于当前时间（`VALID_UNTIL_INVALID`）；500 生成失败（同名已存在） |
 
 ### GET /api/settings/api-keys — 列出我的 API Key
 

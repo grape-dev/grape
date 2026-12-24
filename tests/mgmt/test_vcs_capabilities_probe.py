@@ -19,7 +19,7 @@ def test_fetch_archive_capability_follows_adapter_port():
 def test_permission_probe_capability_follows_adapter_port():
     assert caps.can_probe_permission("gitcode") is True
     assert caps.can_probe_permission("github") is True
-    assert caps.can_probe_permission("gitee") is False
+    assert caps.can_probe_permission("gitee") is True
     assert caps.can_probe_permission("gitlab") is False
 
 

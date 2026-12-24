@@ -33,8 +33,8 @@ def _clean():
 
 
 def _seed(agent, status="completed", offset=0, ctx="seed"):
-    from src.api.event_store import append_event
-    from src.api.time_utils import db_now_str
+    from src.domains.runtime.event_store import append_event
+    from src.kernel.time_utils import db_now_str
     seq = append_event(repo_key=REPO, event_type="a2a_event", title=f"A2A: {agent}",
                        issue_id=f"#{NUM}", source="a2a", agent_type=agent,
                        summary=f"A2A: → {agent}",

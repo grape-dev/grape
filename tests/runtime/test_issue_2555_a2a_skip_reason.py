@@ -264,9 +264,12 @@ class TestDedupAndGuardSkipResponses:
                 REPO, 2555, "coding", "scene-1", "duplicate_key",
                 {"seq": 42, "status": "completed"})
         data = json.loads(resp.body)
-        assert data["ok"] is False
-        assert data["skipped"] == "duplicate_key"
-        assert data["reason"] == "duplicate_key:42"
+        # Issue #6531：duplicate_key 已改判幂等成功（ok=true/已派发），
+        # 定位字段 existing_seq/status 保持不变，供旧消费方归因。
+        assert data["ok"] is True
+        assert data["handoff_result"] == "ok"
+        assert data["already_dispatched"] is True
+        assert data["dedup_kind"] == "duplicate_key"
         assert data["detail"]["existing_seq"] == 42
         assert data["detail"]["status"] == "completed"
 
@@ -285,7 +288,7 @@ class TestCrossPipelineEndpoint:
 
     def test_target_scene_not_found_has_ok_reason_detail(self):
         from unittest.mock import patch
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=None):
             resp = _client().post("/api/a2a", json=self._scene_body())
         # oracle: platform A14 (MR !2638) - target_scene_not_found keeps HTTP 200
         # (weekly-13 #2614 semantics).
@@ -303,7 +306,7 @@ class TestCrossPipelineEndpoint:
         # covers the node-mismatch branch only, so open the gate explicitly.
         with patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo",
                    return_value=True), \
-                patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
+                patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_cfg):
             resp = _client().post("/api/a2a", json=self._scene_body(target_node="vod"))
         # oracle: platform A14 (MR !2638) - target_scene_missing_node keeps HTTP 200.
         assert resp.status_code == 200, resp.text
@@ -414,6 +417,13 @@ class TestSubscriptionEndpoint:
         assert data["skipped"] == "pr_subscription_a2a_disabled"
         assert data["reason"] and "PR 订阅" in data["reason"]
         assert data["detail"]["issue_number"] == 2555
+        # Issue #7056：禁用回执必须给出可执行降级动作（替代交办 / 人工步骤）。
+        assert data["degraded_actions"]
+        assert any("pulls comments create" in a for a in data["degraded_actions"])
+        # 替代交办必须由真实 Issue 流水线发起，不能把命令交给已被禁用的 PR 订阅会话。
+        assert any("真实 Issue" in a for a in data["degraded_actions"])
+        assert not any(a.lstrip().startswith("grape a2a handoff")
+                       for a in data["degraded_actions"])
 
     def test_sre_subscribed_has_reason(self):
         from unittest.mock import patch

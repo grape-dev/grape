@@ -31,7 +31,7 @@ def setup_module():
     uid = grape_account_db.create_grape_account("test_issues_683", email=None, password="test123")
     if not uid:
         uid = grape_account_db.get_grape_account_by_username("test_issues_683")
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     token = create_access_token(uid["id"], uid["username"], get_token_version(uid["id"]))
     _headers["Authorization"] = f"Bearer {token}"

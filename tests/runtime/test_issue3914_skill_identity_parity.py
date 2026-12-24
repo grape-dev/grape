@@ -139,7 +139,7 @@ def _patch_pr_sub_dispatch(ep, monkeypatch, captured):
 
 
 def test_pr_subscription_extra_passes_resolved_skill_id(monkeypatch):
-    import src.api.event_store as es_store
+    import src.domains.runtime.event_store as es_store
     monkeypatch.setattr(es_store, "append_event", lambda **k: 4711)
     import src.domains.runtime.pipeline.event_pipeline as ep
     captured = []
@@ -157,7 +157,7 @@ def test_pr_subscription_extra_passes_resolved_skill_id(monkeypatch):
 
 
 def test_pr_subscription_redispatch_passes_resolved_skill_id(monkeypatch):
-    import src.api.event_store as es_store
+    import src.domains.runtime.event_store as es_store
     import src.domains.mgmt.public as mp
     monkeypatch.setattr(mp, "scene_active_nodes_any",
                         lambda repo_key, scene_id: (1, json.dumps(
@@ -177,7 +177,7 @@ def test_pr_subscription_redispatch_passes_resolved_skill_id(monkeypatch):
 
 def test_pr_subscription_extra_unresolved_id_keeps_name_fallback(monkeypatch):
     """场景节点无 skill_id（老场景）→ 仍传 0 + 空路径，按名降级语义不变。"""
-    import src.api.event_store as es_store
+    import src.domains.runtime.event_store as es_store
     monkeypatch.setattr(es_store, "append_event", lambda **k: 4712)
     import src.domains.runtime.pipeline.event_pipeline as ep
     captured = []

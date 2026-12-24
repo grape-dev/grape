@@ -28,13 +28,13 @@ _STATE_LABELS = {"provider": "gitcode",
 
 def _patch_aggregate(monkeypatch, ri, number: str = "4092"):
     """本地聚合命中路径的固定装置（与 test_issue_648 同口径）。"""
-    import src.api.pipeline_status as ps
+    import src.domains.runtime.pipeline_status as ps
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
     monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
     # Issue #5413：detail 新增仓库托管前置校验；本文件聚焦 state/labels 出口，托管判定固定为真。
     monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
-    monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {number: {"stage": "coding"}})
+    monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None, **kw: {number: {"stage": "coding"}})
     monkeypatch.setattr(ri, "_task_status_map", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {number: []})
     monkeypatch.setattr(ri, "_issue_title_map", lambda ks, numbers=None: {})
@@ -62,11 +62,25 @@ class TestDetailStateLabels4092:
         # 既有出口字段不受影响
         assert out["stage"] == "coding" and out["number"] == 4092
 
+    def test_aggregate_path_exposes_priority_and_issue_type(self, monkeypatch):
+        """Issue #7088：detail 顶层透出 VCS 回读的 priority/issue_type。"""
+        import src.domains.runtime.routes.issues as ri
+        _patch_aggregate(monkeypatch, ri)
+        monkeypatch.setattr(ri, "_vcs_issue_lookup", lambda o, r, n, u: {
+            "provider": "gitcode",
+            "issue": {"id": 991, "number": 4092, "state": "opened", "labels": [],
+                      "priority": 3, "issue_type": "Task-任务"},
+        })
+        out = ri.get_issue_detail("own", "repo4092", "4092",
+                                  user={"id": 1, "auth_type": "jwt"})
+        assert out["priority"] == 3
+        assert out["issue_type"] == "Task-任务"
+
     def test_vcs_fallback_path_exposes_labels_too(self, monkeypatch):
         """本地未命中 → VCS 兜底出口同样带 labels（此前只有 state）。"""
         import src.domains.runtime.routes.issues as ri
         _patch_aggregate(monkeypatch, ri)
-        monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
+        monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None, **kw: {})
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_vcs_issue_lookup", lambda o, r, n, u: dict(_STATE_LABELS))
         out = ri.get_issue_detail("own", "repo4092", "4092",
@@ -89,7 +103,7 @@ class TestDetailStateLabels4092:
         """VCS 兜底出口 state=None/labels=None → 归一成 ""/[]（两条出口同一实现）。"""
         import src.domains.runtime.routes.issues as ri
         _patch_aggregate(monkeypatch, ri)
-        monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
+        monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None, **kw: {})
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_vcs_issue_lookup",
                             lambda o, r, n, u: {"provider": "gitcode",

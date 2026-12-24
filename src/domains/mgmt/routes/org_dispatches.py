@@ -1,7 +1,8 @@
 """Organization demand cross-repo dispatch APIs (Issue #2112)."""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -16,9 +17,13 @@ from src.domains.mgmt.org_dispatch import (
 )
 from src.domains.mgmt.routes.org_repos import (
     _error,
-    _require_admin,
     _require_member,
     _require_team_org,
+)
+from src.domains.mgmt.routes.org_guard import (
+    guard_dispatch_cancel,
+    guard_dispatch_create,
+    guard_dispatch_retry,
 )
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
@@ -43,10 +48,11 @@ class CreateDispatchBody(BaseModel):
 
 @router.post("/{org_id}/dispatches", operation_id="org_dispatches_create",
              summary="Create organization cross-repo dispatch")
+@audited
 async def create(org_id: str, body: CreateDispatchBody,
                  user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_create(user, org_id)
     payload, status = await create_dispatch(
         org_id,
         org_issue_number=native_issue_number(body.org_issue_number),
@@ -92,16 +98,22 @@ def scene_catalog(org_id: str, repo_key: str = "", include: str = "",
             summary="List organization dispatches")
 def list_items(org_id: str, limit: int = 50, offset: int = 0,
                org_issue_number: str = "",
+               org_repo_key: str = "",
                user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
     _require_member(user["id"], org_id)
     return list_dispatches(org_id, limit=limit, offset=offset,
-                           org_issue_number=org_issue_number)
+                           org_issue_number=org_issue_number,
+                           org_repo_key=org_repo_key)
 
 
 @router.get("/{org_id}/dispatches/{dispatch_id}/context",
             operation_id="org_dispatches_context",
-            summary="Get dispatch context snapshot")
+            summary="Get dispatch context snapshot",
+            responses={
+                403: {"description": "Dispatch context is not visible to this organization"},
+                404: {"description": "Organization dispatch not found"},
+            })
 def context(org_id: str, dispatch_id: str,
             user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
@@ -119,7 +131,44 @@ def context(org_id: str, dispatch_id: str,
             403, "ORG_DISPATCH_FORBIDDEN",
             "Dispatch context is not visible to this organization",
         )
+    # 既有端点保持 200：快照缺失由 degraded/warnings 表达，既有 CLI/集成以
+    # 非 2xx 判失败，改成 410 会把「空上下文降级继续」变成整链报错。
     return bundle
+
+
+@router.get("/{org_id}/dispatches/{dispatch_id}/context/files",
+            operation_id="org_dispatches_context_file",
+            summary="Get one dispatch context snapshot file",
+            responses={
+                403: {"description": "Dispatch context is not visible to this organization"},
+                404: {"description": "Dispatch context file not found"},
+                410: {"description": "Organization context snapshot is unavailable"},
+            })
+def context_file(org_id: str, dispatch_id: str,
+                 path: str = Query(..., min_length=1, description="manifest 相对路径"),
+                 user: dict = Depends(require_org_api_user)):
+    _require_team_org(org_id)
+    _require_member(user["id"], org_id)
+    from src.domains.mgmt.org_context_snapshot import (
+        DispatchContextStatus,
+        dispatch_context_file_read,
+    )
+
+    entry, status = dispatch_context_file_read(org_id, dispatch_id, path)
+    if status == DispatchContextStatus.NOT_FOUND:
+        raise _error(404, "ORG_DISPATCH_CONTEXT_FILE_NOT_FOUND",
+                     "Dispatch context file not found")
+    if status == DispatchContextStatus.FORBIDDEN:
+        raise _error(
+            403, "ORG_DISPATCH_FORBIDDEN",
+            "Dispatch context is not visible to this organization",
+        )
+    if status == DispatchContextStatus.SNAPSHOT_MISSING:
+        raise _error(
+            410, "ORG_CONTEXT_SNAPSHOT_UNAVAILABLE",
+            "Organization context snapshot is unavailable",
+        )
+    return entry
 
 
 @router.get("/{org_id}/dispatches/{dispatch_id}", operation_id="org_dispatches_detail",
@@ -133,19 +182,21 @@ def detail(org_id: str, dispatch_id: str,
 
 @router.post("/{org_id}/dispatches/{dispatch_id}/cancel",
              operation_id="org_dispatches_cancel", summary="Cancel organization dispatch")
+@audited
 def cancel(org_id: str, dispatch_id: str,
            user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_cancel(user, org_id, dispatch_id)
     return cancel_dispatch(org_id, dispatch_id, user=user)
 
 
 @router.post("/{org_id}/dispatches/{dispatch_id}/targets/{repo_key:path}/retry",
              operation_id="org_dispatches_target_retry", summary="Retry failed dispatch target")
+@audited
 async def retry(org_id: str, dispatch_id: str, repo_key: str,
                 user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_retry(user, org_id, dispatch_id)
     if not (repo_key or "").strip():
         raise _error(400, "INVALID_TARGET", "repo_key is required")
     return await retry_target(org_id, dispatch_id, repo_key, user=user)

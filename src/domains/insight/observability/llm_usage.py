@@ -58,6 +58,10 @@ _TOKEN_FIELDS: Dict[str, Sequence[str]] = {
 
 _MODEL_SEP_RE = re.compile(r"[\s_]+")
 
+# 模型名缺失/无效的哨兵值（Issue #6456）：写侧归一与读取侧 effective_model
+# 共用——空串在页面上不显示内容、感知不到缺数据，归一后各表面口径一致且可显示。
+MODEL_UNKNOWN = "unknown"
+
 def _to_int(v: Any) -> int:
     if isinstance(v, bool) or v is None:
         return 0
@@ -98,6 +102,17 @@ def normalize_model(name: str) -> str:
 
 def normalize_provider(name: str) -> str:
     return (name or "").strip().lower()
+
+def effective_model(m_key: Any, m_raw: Any = "") -> str:
+    """读取侧统一口径（Issue #6456）：model_key 无效（空/unknown）时回落 model_raw，
+    仍无效返回 ``MODEL_UNKNOWN`` 哨兵。总览占比/引擎面板用它把缺模型名的量级
+    归一成可显示的哨兵行；``task_model_summary`` 不折算哨兵行（哨兵短路配置
+    回落，见其 docstring），两个消费面口径刻意不同。
+    """
+    m = str(m_key or "").strip()
+    if not m or m.lower() == MODEL_UNKNOWN:
+        m = str(m_raw or "").strip()
+    return m or MODEL_UNKNOWN
 
 def stable_seq(source: str, model_key: str, turn: int = 0) -> int:
     """确定性 seq:同一 (source, model, turn) 永远得到同一个值。
@@ -198,7 +213,7 @@ def archive_old_usage(keep_days: int = ARCHIVE_KEEP_DAYS, batch: int = 2000) -> 
         cut_iso = cut.isoformat()
         # 本地格式边界：库侧 datetime('now') 写的是数据库本地时间（生产为 CST）
         try:
-            from src.api.time_utils import normalize_event_time as _nzt
+            from src.kernel.time_utils import normalize_event_time as _nzt
         except Exception:
             _nzt = None
         cut_local = (cut + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
@@ -290,7 +305,9 @@ def record_usage(task_id: str, usages: Iterable[Dict[str, Any]], source: str = "
             c = db.cursor()
             for u in items:
                 model_raw = str(u.get("model") or u.get("model_raw") or "")
-                model_key = normalize_model(model_raw) or "unknown"
+                # 取不到模型名归一 MODEL_UNKNOWN 哨兵（Issue #6456）：stable_seq
+                # 只要求 model_key 确定性，哨兵同样稳定，幂等不受影响。
+                model_key = normalize_model(model_raw) or MODEL_UNKNOWN
                 turn = _to_int(u.get("turn"))
                 seq = stable_seq(source, model_key, turn)
                 tok = normalize_tokens(u)
@@ -327,30 +344,110 @@ def record_usage(task_id: str, usages: Iterable[Dict[str, Any]], source: str = "
     log.info(f"llm_usage: run_kind={kind} subject={subject} source={source} rows={written}")
     return written
 
+_BROKER_INSERT_SQL = (
+    "INSERT INTO obs_llm_usage ("
+    "dedup_key, task_id, seq, turn, source, repo_key, scene_id, agent_type, engine_id, user_id,"
+    " run_id, run_kind, domain, status, upstream_ms, stream_bytes, client_aborted, updated_at"
+    ") VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, datetime('now'))"
+    " ON CONFLICT(dedup_key) DO UPDATE SET "
+    "domain=excluded.domain, status=excluded.status, upstream_ms=excluded.upstream_ms,"
+    " stream_bytes=excluded.stream_bytes, client_aborted=excluded.client_aborted,"
+    " repo_key=excluded.repo_key, scene_id=excluded.scene_id, agent_type=excluded.agent_type,"
+    " engine_id=excluded.engine_id, user_id=excluded.user_id,"
+    " updated_at=datetime('now')"
+)
+
+BROKER_SOURCE = "llm_broker"
+
+
+def record_broker_usage(task_id: str, events) -> int:
+    """llm-broker 数据面 meter 落账（契约 §7 v1，2026-12-06）。
+
+    与 record_usage 的区别（网络事实行，非 token 行）：
+    - seq 由数据面显式传入（按请求序），不经 stable_seq 哈希——meter 行的幂等锚
+      是「task_id:node:broker_seq」（node 维度隔离不同数据面进程各自的 seq 空间），
+      与引擎行的 stable_seq 键空间不相交；
+    - 不做「token 全 0 跳过」——broker 行 token 列恒 0（不解析请求体），网络事实
+      列才是内容；全 0 跳过会把每条 broker 行都扔掉；
+    - 归属反查与引擎行同源（_attribution），保证两 source 行的 repo/user 维度一致，
+      对账比对有共同锚。
+
+    异常吞掉不上抛（观测数据不拖垮转发路径），返回实际写入数。
+    """
+    items = [e for e in (events or []) if isinstance(e, dict)]
+    if not task_id or not items:
+        return 0
+    # 归属反查（引擎行同款 _attribution）在 db_pair lock 之外拿——契约 §7.1/§7.2
+    # 的对账锚要求两 source 行 repo/user 同源；查不到落空值不阻塞。
+    attr = _attribution(task_id)
+    written = 0
+    try:
+        from src.kernel.owner_db import db_pair
+        conn, lock = db_pair("insight")
+        with lock:
+            c = conn.cursor()
+            for e in items:
+                seq = _to_int(e.get("seq"))
+                if seq is None or seq < 0:
+                    continue
+                # b 前缀与引擎行键空间隔离；node 维度区分不同数据面进程的 seq 空间
+                # （embedded 与 external 各自进程内计数，同 task 重叠即撞键互相覆盖）。
+                # node 为空的事件保留旧键形态——旧数据面/旧批次的行仍按原键幂等。
+                node = str(e.get("node") or "").strip()
+                dedup = f"{task_id}:b{node}:{seq}" if node else f"{task_id}:b{seq}"
+                c.execute(_BROKER_INSERT_SQL, (
+                    dedup,
+                    task_id, seq, BROKER_SOURCE,
+                    attr.get("repo_key", ""), attr.get("scene_id", ""),
+                    attr.get("agent_type", ""), int(attr.get("engine_id", 0) or 0),
+                    str(attr.get("user_id", "0") or "0"),
+                    task_id,                # run_id
+                    str(e.get("domain") or ""),
+                    _to_int(e.get("status")),
+                    _to_int(e.get("upstream_ms")),
+                    _to_int(e.get("stream_bytes")),
+                    _to_int(e.get("client_aborted")),
+                ))
+                written += 1
+            conn.commit()
+    except Exception as e:
+        log.warning(f"llm_usage: broker record failed task={task_id}: {e}")
+        return 0
+    log.info(f"llm_usage: broker meter rows={written} task={task_id}")
+    return written
+
+
 def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
     """任务执行模型的统一取值口径（事件详情页/实时日志弹窗共用，防止口径漂移）。
 
     取值优先级：
     1. 实际使用模型：obs_llm_usage WHERE task_id=? AND run_kind='task'，按 model_key 聚合
        SUM(input_tokens+output_tokens) 降序取主模型；并列时按 model_key 字典序升序兜底，
-       同一任务重复请求结果稳定不抖动。model_key 为空或 unknown 时用 model_raw，两者皆空的行跳过。
+       同一任务重复请求结果稳定不抖动。model_key 无效（空/unknown）回落 model_raw，
+       key 与 raw 皆无效的行**跳过**（不折算哨兵——折算会让第 2 层恒不可达）。
        source='usage'。
     2. 配置模型回落：runtime_id 关联 agent_runtimes.model_name（缺列/空值跳过），source='config'。
     3. 皆空：model=''、source='unknown'，前端统一占位。
 
-    返回 {"model": str, "source": 'usage'|'config'|'unknown', "models": [{model, tokens, input, output}](top3)}。
+    返回 {"model": str, "source": 'usage'|'config'|'unknown',
+    "models": [{model, tokens, input, output}](top3), "usage_present": bool}。
+    ``usage_present``：该任务在台账里是否落过用量行（与模型名有效与否无关）——
+    落过行但全部缺名的任务由它区分「已采集缺名」与「一行都没落」。
     安全：只返回模型名字符串与 token 数，SELECT 不触及 base_url/api_key/provider 凭据。
     token 占比口径固定为 input+output（不含 cache/reasoning），与 #1229 看板一致。
     """
     agg: Dict[str, int] = {}
     agg_in: Dict[str, int] = {}
     agg_out: Dict[str, int] = {}
+    usage_present = False
     try:
         for r in task_usage(task_id):
-            mk = (r.get("model_key") or "").strip()
-            if not mk or mk.lower() == "unknown":
-                mk = (r.get("model_raw") or "").strip()
-            if not mk:
+            usage_present = True
+            mk = effective_model(r.get("model_key"), r.get("model_raw"))
+            if mk == MODEL_UNKNOWN:
+                # 取不到真实模型名的行不折算进聚合：折算会让下面 `if agg` 恒命中，
+                # 「配置模型回落」层在任何一条缺模型名行面前成为死代码。
+                # 占位交给终端的 source='unknown' 分支 + 前端 i18n。
                 continue
             in_toks = int(r.get("input_tokens") or 0)
             out_toks = int(r.get("output_tokens") or 0)
@@ -362,7 +459,7 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
         log.warning(f"llm_usage: task_model_summary usage agg failed task={task_id}: {e}")
     if agg:
         ranked = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))
-        return {"model": ranked[0][0], "source": "usage",
+        return {"model": ranked[0][0], "source": "usage", "usage_present": True,
                 "models": [{"model": m, "tokens": _plain(t),
                             "input": _plain(agg_in.get(m, 0)),
                             "output": _plain(agg_out.get(m, 0))}
@@ -375,10 +472,12 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
             from src.domains.runtime import public as runtime_public
             name = runtime_public.runtime_model_name_any(int(runtime_id))
             if name:
-                return {"model": name, "source": "config", "models": []}
+                return {"model": name, "source": "config", "models": [],
+                        "usage_present": usage_present}
     except Exception as e:
         log.warning(f"llm_usage: task_model_summary config fallback failed task={task_id}: {e}")
-    return {"model": "", "source": "unknown", "models": []}
+    return {"model": "", "source": "unknown", "models": [],
+            "usage_present": usage_present}
 
 def _plain(v: Any) -> Any:
     """pymysql 会把 SUM/REAL 列返回成 Decimal——转成 JSON 可序列化的原始类型。"""

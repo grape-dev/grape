@@ -41,6 +41,10 @@ dependencies = [
     "sqlalchemy>=2.0",
     "paramiko>=3.0",
     "prometheus_client>=0.20",
+    # pyroscope-io 2.x 只发布 Requires-Python >= 3.11 的轮子：标记后 3.10 环境
+    # 不装该包（SDK 惰性 import、endpoint 门控——3.10 上 profile 项保持零成本关闭，
+    # 不再让 pip 解析失败把整个安装面打崩）。
+    "pyroscope-io>=2.0; python_version >= \"3.11\"",
     "psutil>=5.9",
     "croniter>=3.0",
     # --- Plugin manifest schema validation (plugin_market validator, Draft 2020-12) ---
@@ -94,6 +98,7 @@ worker = [
     # domain DB — a missing pymysql fails the task stream on every packed worker.
     "pymysql>=1.1",
     "DBUtils>=3.0",
+    "prometheus_client>=0.20",
     # Issue #5329：QA 工位走 make lint（scripts/check_f811.py 的 F811 门禁）时需要 ruff；
     # QA 会话复用 worker venv，故把 ruff 随 worker 依赖预置，避免 QA 环境因缺工具恒红。
     # 版本带与 [dev] 上限一致：F811 基线受 ruff 规则版本影响。
@@ -113,9 +118,10 @@ dev = [
     # Issue #4158：F811 重定义门禁（scripts/check_f811.py 的静态姊妹检查）
     # 此前无依赖，ruff 仅「装了才用」；显式固定下限，避免门禁因缺工具静默降级。
     # 上限固定到 0.18：F811 命中数受 ruff 规则版本影响，scripts/check_f811.py 的
-    # 基线（configs/f811_baseline.json = 72）与 ruff 版本绑定；升级 ruff 必须
+    # 基线（configs/f811_baseline.json = 66）与 ruff 版本绑定；升级 ruff 必须
     # 同时跑 `python3 scripts/check_f811.py --update-baseline` 收紧/校准基线。
     "ruff>=0.6,<0.18",
+    "promql-parser>=0.6",
 ]
 # All optional features (equivalent to old requirements.txt)
 all = [

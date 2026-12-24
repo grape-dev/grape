@@ -119,6 +119,9 @@ PORT_TARGETS: dict[str, tuple[str, ...]] = {
         # 公开包装（bot cache invalidation / repo secret decrypt）只在此模块；
         # 排在最后，先命中的候选优先，不改变既有符号解析。
         "src.domains.mgmt.public",
+        # Issue #6605：rc 契约列探测原语（repo_credential_schema_ready）只在
+        # insight public（rc 表 owner 域）；排末位，前面候选先命中、既有符号解析不变。
+        "src.domains.insight.public",
     ),
     "repos": (
         "src.domains.mgmt.user.repo_manager",

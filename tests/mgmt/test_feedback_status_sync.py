@@ -3,7 +3,7 @@
 覆盖：
 - derive_feedback_status：stage / task_status 推导（#673/#22 共用口径）
 - sync_feedback_statuses：已转换反馈状态联动更新；只升不降（不覆盖 admin 手工终态）
-- 未转换（issue_url=''）/ 无 issue_id 的反馈不受同步影响
+- 内部联动只看 issue_id：url 为空的历史行也纳入（Issue #7025）；无 issue_id 的行不受影响
 """
 from src.kernel.session_manager import db, db_lock
 from src.api.db_setup import init_database
@@ -138,21 +138,20 @@ class TestSyncFeedbackStatuses:
             _cleanup_feedback(fid)
             _cleanup_issue(iid)
 
-    def test_sync_skips_unconverted(self):
+    def test_sync_covers_rows_with_empty_issue_url(self):
+        """Issue #7025：内部联动只看 issue_id；url 为空的历史行也纳入，不再整批跳过。"""
         iid = _insert_issue(stage="done", status="completed")
         f1 = _insert_feedback(status="open", issue_url="", issue_id=iid)
         f2 = _insert_feedback(status="open", issue_url="u", issue_id=None)
         try:
-            with db_lock:
-                before = {r[0]: r[1] for r in db.execute(
-                    "SELECT id, status FROM user_feedback WHERE id IN (?,?)",
-                    (f1, f2)).fetchall()}
             sync_feedback_statuses()
             with db_lock:
                 after = {r[0]: r[1] for r in db.execute(
                     "SELECT id, status FROM user_feedback WHERE id IN (?,?)",
                     (f1, f2)).fetchall()}
-            assert before == after
+            assert after[f1] == FEEDBACK_STATUS_RESOLVED
+            # 无内部映射的行归外部支路，内部联动不碰
+            assert after[f2] == FEEDBACK_STATUS_OPEN
         finally:
             _cleanup_feedback(f1, f2)
             _cleanup_issue(iid)

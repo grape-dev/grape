@@ -32,10 +32,10 @@ def setup_db(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.routes.runtime as rt
     # event_store 必须同批替换：claim 回收的 force-fail 分支与 recover-orphans 判死
-    # 回写都会函数内 from src.api.event_store import update_event_complete——该模块
+    # 回写都会函数内 from src.domains.runtime.event_store import update_event_complete——该模块
     # 全局 db 是首次 import 时绑定的连接对象，若不替换会在真测试库上回写（组合运行
     # 时还会因模块级绑定与 monkeypatch undo 时序产生"closed database"串扰）。
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
 
     test_db = sqlite3.connect(":memory:", check_same_thread=False)
     test_db.executescript("""

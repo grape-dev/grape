@@ -63,5 +63,8 @@
 >
 > **同段在途 PR 阻塞**：Coding 默认「同段恒 1 个在途 PR」，前序 PR 待 review 时会延后建 PR。
 > 平台对超过 `GRAPE_SERIAL_PR_BLOCK_HOURS`（默认 4 小时）仍未合入/关闭的 PR 产生
-> `serial_pr_blocked` 告警（含仓库、PR、阻塞时长）；开启
-> `GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT` 后超时不再判阻塞（超时解除串行，后序 Issue 可先建 PR）。
+> `serial_pr_blocked` 告警（含仓库、PR、阻塞时长），并对最长阻塞超过 24h/72h/7d 分别
+> 按 warning/severe/critical 分级升级；开启 `GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT` 后超时
+> 不再判阻塞（超时解除串行，后序 Issue 可先建 PR），也可调人工放行端点
+> `POST /api/obs/alerts/serial-pr/release`（body: `repo` / `pr_number` / 可选 `reason`）
+> 放行指定 PR，放行记录在 `GRAPE_SERIAL_PR_RELEASE_TTL_DAYS`（默认 30 天）内生效。

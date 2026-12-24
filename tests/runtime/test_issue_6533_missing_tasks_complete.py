@@ -120,7 +120,7 @@ _WITH_COMPLETE_MESSAGES = [
 
 class TestMissingTasksComplete:
     def test_failure_without_tasks_complete_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65330, "t6533_missing"
         _seed_event(seq)
@@ -137,7 +137,7 @@ class TestMissingTasksComplete:
         assert "MissingTasksComplete" in _event_result(seq)
 
     def test_failure_with_tasks_complete_not_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65331, "t6533_present"
         _seed_event(seq)
@@ -150,7 +150,7 @@ class TestMissingTasksComplete:
         assert fi["error_type"] == "ProcessExitError"
 
     def test_completed_round_not_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65332, "t6533_success"
         _seed_event(seq)
@@ -159,7 +159,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq) == {}
 
     def test_no_messages_not_judged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65333, "t6533_nomessage"
         _seed_event(seq)
@@ -172,7 +172,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_non_coding_agent_not_judged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65334, "t6533_qa"
         _seed_event(seq, agent_type="qa")
@@ -182,7 +182,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_uses_event_seq_task(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq, tid = 65335, "t6533_eventseq"
         _seed_event(seq)
@@ -195,7 +195,7 @@ class TestMissingTasksComplete:
         assert fi["upstream_error_type"] == "ProcessExitError"
 
     def test_status_entry_falls_back_to_event_agent_logs(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65336
         _seed_event(seq)
@@ -212,7 +212,7 @@ class TestMissingTasksComplete:
         assert fi["last_agent_message"] == "已完成实现，正在收尾"
 
     def test_status_entry_child_table_complete_not_flagged(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65338
         _seed_event(seq)
@@ -227,7 +227,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_reads_direct_msg_shape(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65339
         _seed_event(seq, agent_logs=json.dumps([
@@ -242,7 +242,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_unknown_exit_code_not_flagged(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65340
         _seed_event(seq)
@@ -255,7 +255,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_user_message_not_used_as_agent_summary(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65337, "t6533_user"
         _seed_event(seq)

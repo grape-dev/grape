@@ -28,7 +28,7 @@ HOT_PATH = [
     "src/kernel/prompt_builder.py",
     "src/kernel/session_manager.py",
     "src/kernel/mysql_compat.py",
-    "src/api/time_utils.py",
+    "src/kernel/time_utils.py",
     "src/api/session_store.py",
 ]
 

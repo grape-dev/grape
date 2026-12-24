@@ -21,7 +21,7 @@ from src.domains.runtime.engine.executor import consume_stream_async
 
 from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
 
-from src.api.event_store import acquire_repo_lock as _acquire_repo_lock
+from src.domains.runtime.event_store import acquire_repo_lock as _acquire_repo_lock
 
 from src.api.chat_session_env import chat_session_env_extra
 
@@ -850,7 +850,7 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                 _conv_title = _title
             _issue_url = ""
             try:
-                from src.api.issues_center import _vcs_issue_url
+                from src.domains.runtime.issues_center import _vcs_issue_url
                 _issue_url = _vcs_issue_url(_rk, _nin_iss(_iss)) or ""
             except Exception:
                 _issue_url = ""
@@ -1632,7 +1632,8 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                            has_valid_session=has_valid_session,
                                            user_id=str(user_id or ""))
         if image_description:
-            prompt = prompt + "\n\n" + image_description
+            from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+            prompt = prompt + "\n\n" + sanitize_untrusted_media_analysis(image_description)
             log.info(f"Chat prompt with image desc injected ({len(prompt)} chars total)")
         log.info(f"Chat prompt ({len(prompt)} chars, repo={repository}, engine={_engine_name}, has_session={has_valid_session})")
 

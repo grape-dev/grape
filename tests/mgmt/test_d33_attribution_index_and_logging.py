@@ -66,7 +66,7 @@ def test_s53_attribution_index_exists():
 
 def test_s53_identity_failure_logs_and_falls_back(caplog):
     """resolver 异常 → 不吞：log.warning 留痕 + 回退 um 兜底（行为锁）。"""
-    from src.api.issues_center import _get_user_id_by_gitcode
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
     _seed_account(601, "alice")
     _seed_um(601, "gitcode_user", "alice_platform")
     with patch("src.domains.mgmt.auth.grape_account_db.resolve_user_id_by_platform_login",
@@ -80,7 +80,7 @@ def test_s53_identity_failure_logs_and_falls_back(caplog):
 
 def test_s53_identity_hit_unchanged(caplog):
     """特征锁：resolver 正常命中路径行为不变、无告警噪音。"""
-    from src.api.issues_center import _get_user_id_by_gitcode
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
     from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_platform_login
     _seed_account(601, "alice")
     with db_lock:

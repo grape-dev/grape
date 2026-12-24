@@ -108,7 +108,7 @@ class TestPrSubscriptionPoolNoneFailClosed:
     def test_all_four_branches_guard_pool_none(self):
         # 四个 PR 订阅 gate 调用点：pool 模式 pool_engine_ids=None 必须走 _fail_scene_all_offline
         import inspect
-        from src.api import event_pipeline as ep
+        from src.domains.runtime.pipeline import event_pipeline as ep
         for fn_name in ("_dispatch_pr_subscription_extra", "_dispatch_pr_subscription_redispatch"):
             src = inspect.getsource(getattr(ep, fn_name))
             guards = len(re.findall(r'_pool_ids2? is None', src))

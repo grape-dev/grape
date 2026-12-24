@@ -252,13 +252,19 @@ async def _replay_messages(client, queue: WorkerReportQueue, entry: dict):
         # 网络错误：保留下轮重放
         return
     except ReportBatchError as e:
-        # 单条仍 4xx（超限/坏请求）：再走一次拆批（单条）→仍失败发占位后出队
+        # 单条仍 4xx（超限/坏请求/418）：再走一次拆批（单条）→仍失败发占位。
+        # 占位两次都没送达时事实未落地，条目必须保留下轮重放（不得按已处理出队）。
         try:
-            await degrade_failed_batch(
+            _res = await degrade_failed_batch(
                 lambda msgs: client.report_messages(real_tid, msgs),
                 real_tid, [message], e, enqueue=None)
         except Exception as _e:
             log.warning(f"worker_report_queue: messages degrade {task_id} failed: {_e}")
+            return
+        if _res.get("retry"):
+            log.warning(f"worker_report_queue: messages {task_id} placeholder undelivered, "
+                        f"keeping entry for next replay")
+            return
         queue.remove(task_id)
     except Exception as e:
         log.warning(f"worker_report_queue: replay messages {task_id} failed: {e}")

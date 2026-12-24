@@ -4,7 +4,7 @@ import pytest
 from unittest.mock import patch as _p
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 from src.api import session_store as ss
 from src.domains.runtime.pipeline.event_pipeline import _resolve_issue_stage_agent
 
@@ -87,6 +87,10 @@ class TestStageRoutingHelper:
         assert _resolve_issue_stage_agent(RK, "pull_request_opened", PR_PAYLOAD, "qa") == "issue"
 
     def test_done_no_dispatch(self):
+        ss.set_issue_stage(RK, "#5", "qa", "qa")
+        with db_lock:
+            db.cursor().execute("UPDATE issue SET status='completed' WHERE repo_key=? AND issue_number=5", (RK,))
+            db.commit()
         ss.set_issue_stage(RK, "#5", "done", "done")
         assert _resolve_issue_stage_agent(RK, "issue_comment", ISSUE_PAYLOAD, "issue") == ""
         assert _resolve_issue_stage_agent(RK, "pull_request_updated", PR_PAYLOAD, "qa") == ""

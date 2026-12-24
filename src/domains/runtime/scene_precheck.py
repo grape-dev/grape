@@ -280,10 +280,15 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
 
 def _ownership_problem(rows: list[dict], repo_key: str,
                        names: set[str], uids: set[str]) -> dict | None:
-    from src.kernel.repo_key import from_repo_key
-    current_repo = (from_repo_key(repo_key or "") or "").strip()
+    from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
+    from src.domains.runtime.public import repo_set_excludes
+    current_repo = repo_key_claim_fold((from_repo_key(repo_key or "") or "").strip())
     names_lower = {n.lower() for n in names if n}
     uid_set = {u for u in uids if u}
+    # Issue #5237：repo 档归属 = 凭据绑定集合 ∪ 主仓库，判据归一在
+    # runtime.public.credential_repo_set（与保存/派发/探测同一事实源）；
+    # 按凭据缓存，同一凭据的多个引擎只读一次。
+    _repo_sets: dict[int, set] = {}
     for row in rows:
         scope = row.get("scope") or ""
         owner = row.get("owner_id") or ""
@@ -297,9 +302,18 @@ def _ownership_problem(rows: list[dict], repo_key: str,
             return {"engine_id": row["runtime_id"], "reason": "user",
                     "owner": owner or owner_name}
         elif scope == "repo":
-            owner_norm = (from_repo_key(owner) or "").strip()
-            if owner_norm and current_repo and owner_norm != current_repo:
-                return {"engine_id": row["runtime_id"], "reason": "repo", "owner": owner_norm}
+            _cred_id = int(row.get("credential_id") or 0)
+            _own = _repo_sets.get(_cred_id)
+            if _own is None:
+                # 归属规则收口在 runtime.public.credential_repo_set_with_primary
+                # （union+读故障回退+轮级缓存的唯一实现，log_tag 标注本调用面）。
+                from src.domains.runtime.public import credential_repo_set_with_primary
+                _own = credential_repo_set_with_primary(
+                    _cred_id, owner, cache=_repo_sets, log_tag="scene_precheck")
+                _repo_sets[_cred_id] = _own
+            if repo_set_excludes(_own, current_repo):
+                return {"engine_id": row["runtime_id"], "reason": "repo",
+                        "owner": ", ".join(sorted(_own))}
     return None
 
 def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
@@ -519,7 +533,7 @@ def _scene_unresolved(scene: dict | None, scene_id: str) -> bool:
             or bool(scene.get("scene_id") and scene.get("scene_id") != scene_id))
 
 def _load_user_scene_nodes(scene_id: str, uids: set[str]):
-    from src.api.pipeline_config import _query_user_market_scene_nodes
+    from src.domains.mgmt.pipeline_config import _query_user_market_scene_nodes
     for uid in sorted(uids):
         try:
             numeric_uid = int(uid)
@@ -549,7 +563,7 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
         out["warnings"].append("no scene selected, skip precheck")
         return out
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         # 预校验判断的是「此刻能不能执行」：必须读真实配置，不能命中 60s 进程缓存
         # （双主各自持有缓存，另一台删/改场景后本机仍会用幽灵节点判定并发拦单）。
         scene = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False)
@@ -564,7 +578,7 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
             # fail-closed 明确阻断，避免普通仓库产出不可执行的组织场景任务。
             problems = out["problems"]
             try:
-                from src.api.pipeline_config import scene_is_org_scoped, _repo_is_org_repo
+                from src.domains.mgmt.pipeline_config import scene_is_org_scoped, _repo_is_org_repo
                 if scene_is_org_scoped(scene_id) and not _repo_is_org_repo(repo_key):
                     _append_problem(
                         problems, cfg, "org_scene_requires_org_repo", scene_id,

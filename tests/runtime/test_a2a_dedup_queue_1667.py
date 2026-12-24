@@ -190,7 +190,7 @@ class TestA2ADedupQueue1667:
         assert sdata["queued_count"] >= 1
         assert any(e["queue_seq"] == queue_seq for e in sdata["queued"])
 
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="前序完成")
         qev = self._event(queue_seq)
         assert qev["status"] == "running", "前序终态后排队事件应被自动派发"
@@ -246,7 +246,7 @@ class TestA2ADedupQueue1667:
         forced = client.post("/api/a2a", json=self._body(context="force 覆盖上下文", force=True)).json()
         assert forced["seq"] > 0 and forced["seq"] != first_seq
         assert self._event(queue_seq)["status"] == "cancelled"
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="前序完成")
         assert self._tasks_for(queue_seq) == [], "被 force 取代的排队事件不应再派发"
 
@@ -288,8 +288,8 @@ class TestA2ADedupQueue1667:
             _rk = c.execute("SELECT repo_key FROM events WHERE seq=?", (first_seq,)).fetchone()[0]
 
         from concurrent.futures import ThreadPoolExecutor
-        from src.api.a2a_context import a2a_context_key
-        from src.api.event_store import append_queued_a2a_event
+        from src.kernel.a2a_context import a2a_context_key
+        from src.domains.runtime.event_store import append_queued_a2a_event
 
         ctx_key = a2a_context_key("", "并发排队上下文")
 

@@ -13,13 +13,14 @@
 A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
 router = APIRouter(prefix="/api/im", tags=["im"])
@@ -91,6 +92,12 @@ def _masked_config(raw: str) -> dict:
     out = {"app_id": str(cfg.get("app_id", ""))}
     out["app_secret"] = "********" if cfg.get("app_secret") else ""
     return out
+
+
+def _wechat_binding_incomplete(channel_type: str, raw: str) -> bool:
+    """占位符判定复用 runtime public，避免与连接循环的判定分叉（Issue #5100）。"""
+    from src.domains.runtime.public import wechat_installation_unbound as _impl
+    return _impl(channel_type, raw)
 
 
 def _connected_ids() -> set:
@@ -208,6 +215,7 @@ def im_installations(
             "connected_on": str(_local_instance_id() if inst_id in local_connected
                                 else lease_owners.get(inst_id, "")),
             "updated_at": str(updated or ""),
+            "unbound": _wechat_binding_incomplete(ctype, config),
         })
     return {"installations": out, "total": len(out)}
 
@@ -220,6 +228,7 @@ class NotifyTestBody(BaseModel):
 
 
 @router.post("/notify-test")
+@audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
     """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
 
@@ -236,6 +245,7 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 
 
 @router.put("/installations/{installation_id}")
+@audited
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -257,7 +267,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     if scope == "user" and owner and uid and owner != uid:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.settings.write")
     mgmt.installation_set_status_any(new_status, installation_id)
     log.info(f"IM engine: installation {installation_id} status -> {new_status} (by user={user.get('id')})")
     _audit_im(user, request, f"installation_{new_status}",
@@ -318,6 +328,7 @@ def im_dingtalk_card_setup(
 
 
 @router.post("/dingtalk/card-setup")
+@audited
 async def im_dingtalk_card_setup_save(
     body: DingtalkCardSetupBody,
     request: Request,

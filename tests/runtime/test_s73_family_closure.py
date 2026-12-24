@@ -99,8 +99,8 @@ def test_s73_pipeline_no_bare_int_ident_cast():
     强转（gitee 字符串 ident 崩）——统一走 _native_issue_number。"""
     offenders = []
     for path, patterns in (
-        ("src/api/event_pipeline.py", [r"int\(_issue_num\)", r"int\(issue_number\)"]),
-        ("src/api/issues_center.py", [r"int\(issue_number\)"]),
+        ("src/domains/runtime/pipeline/event_pipeline.py", [r"int\(_issue_num\)", r"int\(issue_number\)"]),
+        ("src/domains/runtime/issues_center.py", [r"int\(issue_number\)"]),
     ):
         src = open(path, encoding="utf-8").read()
         for pat in patterns:

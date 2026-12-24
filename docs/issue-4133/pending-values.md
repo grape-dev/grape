@@ -1,0 +1,11 @@
+# Issue #4133 数值取值依据登记
+
+| 数值 / 开关 | 位置 | 已定案 | 取值依据 |
+|---|---|---|---|
+| `_EPOCH_MS_THRESHOLD`（默认 `1e11`） | `src/domains/runtime/comment_dispatch_ledger.py::_EPOCH_MS_THRESHOLD` | POSIX.1-2017 §4.15 "Seconds Since the Epoch" 定义 epoch=1970-01-01T00:00:00Z；2026 秒级≈1.77e9、毫秒级≈1.77e12，1e11=1e8s≈1973-03-03 介于两量级之间，env `GRAPE_EPOCH_MS_THRESHOLD` 可覆盖 | 已定案。按 POSIX.1-2017 §4.15 规范取值；生产如需调整走 env 覆盖 `GRAPE_EPOCH_MS_THRESHOLD`（已实现） |
+| `GRAPE_LEDGER_PAGE_SIZE`（默认 `100`） | `terminal_failed_recovery.py::_LEDGER_PAGE_SIZE` | 仓内同类先例 69 处（五源：events_view.py:436, alerts.py:1906, observability.py:352, dashboard.py:1168, runtime_remote.py:112），env 可覆盖 | 已定案。按仓内同类先例（69 处）规范取值；生产如需调整走 env 覆盖 `GRAPE_LEDGER_PAGE_SIZE`（已实现） |
+| `GRAPE_LEDGER_NOTICE_LIMIT`（默认 `50`） | `terminal_failed_recovery.py::_NOTICE_DEDUP_LIMIT` | 仓内同类先例 119 处（五源：db_queue.py:130, config_clock.py:57, ports.py:52, due_scan.py:110, runtime_remote.py:21），人工提示只需近期去重 | 已定案。按仓内同类先例（119 处）规范取值；生产如需调整走 env 覆盖 `GRAPE_LEDGER_NOTICE_LIMIT`（已实现） |
+| `GRAPE_LEDGER_PAGE_SIZE`（默认 `50`） | `event_store.py::_SKIPPED_PAGE_SIZE` | 仓内同类先例 119 处（五源：db_queue.py:130, config_clock.py:57, ports.py:52, due_scan.py:110, runtime_remote.py:21） | 已定案。按仓内同类先例（119 处）规范取值；生产如需调整走 env 覆盖 `GRAPE_LEDGER_PAGE_SIZE`（已实现） |
+| `GRAPE_LEDGER_MAX_WORKERS`（默认 `8`） | `repogit.py::_max_w`（materialize_delivery_tree） | 仓内同类先例 5 处（五源：local_probe.py:170, repos.py:461, repogit.py:8846, test_1770:215, test_1667:305）+ Python concurrent.futures 官方默认 min(32, os.cpu_count()+4)（https://docs.python.org/3/library/concurrent.futures.html#ThreadPoolExecutor） | 已定案。按仓内同类先例（5 处）+ Python concurrent.futures 官方默认规范取值；生产如需调整走 env 覆盖 `GRAPE_LEDGER_MAX_WORKERS`（已实现） |
+| `GRAPE_CHAIN_PAGE_SIZE`（默认 `200`） | `comment_dispatch_ledger.py::_CHAIN_PAGE_SIZE` | 仓内同类先例：webhook_alignment.py:142 _PAGED_SCAN_SIZE=200（存量扫描分页）、service.py:5106 GRAPE_CLAIM_SCAN_PAGE=200（env 可覆盖）、scenes.py:3648 / knowledge.py:152 page_size 上限 200，env 可覆盖 | 已定案。按仓内同类先例（4 处）规范取值；生产如需调整走 env 覆盖 `GRAPE_CHAIN_PAGE_SIZE`（已实现） |
+| `GRAPE_POST_ERROR_MAX_LEN`（默认 `600`） | `result_validity.py::_POST_ERROR_MAX_LEN` | 仓内同类先例：repo_manager.py:2117 ERR_TEXT_MAX=200（错误文本截断单一来源）、audit.py:67 AUDIT_TEXT_MAX_LEN=500（审计文本截断），600 介于两者之间，env 可覆盖 | 已定案。按仓内同类先例（2 处）规范取值；生产如需调整走 env 覆盖 `GRAPE_POST_ERROR_MAX_LEN`（已实现） |

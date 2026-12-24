@@ -28,6 +28,22 @@ def _db_backend() -> str:
         return "sqlite"
 
 
+def _parse_to_utc(raw) -> datetime:
+    """单一时区解析入口：带时区（'Z' / '±HH:MM'）直转 UTC，无时区按 backend 语义补时区。
+
+    无法解析即抛异常——调用方决定原样返回（展示侧）还是拒绝（过滤条件）。
+    """
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        dt = datetime.fromisoformat(s[:-1] + "+00:00")
+    elif len(s) > 10 and ("+" in s[10:] or "-" in s[10:]):
+        dt = datetime.fromisoformat(s)
+    else:
+        dt = datetime.fromisoformat(s.replace(" ", "T"))
+        dt = dt.replace(tzinfo=_CST if _db_backend() == "mysql" else timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def normalize_event_time(raw) -> str:
     """把存储层时间字符串统一为 UTC ISO（带 +00:00 偏移）。
 
@@ -44,21 +60,20 @@ def normalize_event_time(raw) -> str:
     if not s:
         return s
     try:
-        # 带时区：Z 结尾或 +HH:MM / -HH:MM 偏移
-        if s.endswith("Z"):
-            dt = datetime.fromisoformat(s[:-1] + "+00:00")
-        elif len(s) > 10 and ("+" in s[10:] or "-" in s[10:]):
-            dt = datetime.fromisoformat(s)
-        else:
-            # 无时区：按 backend 语义补时区
-            dt = datetime.fromisoformat(s.replace(" ", "T"))
-            if _db_backend() == "mysql":
-                dt = dt.replace(tzinfo=_CST)
-            else:
-                dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+        return _parse_to_utc(s).isoformat()
     except Exception:
         return s
+
+
+def parse_event_time(raw) -> datetime:
+    """严格口径的同一解析入口：解析失败抛 ValueError，空值同样抛错。
+
+    过滤条件必须走这里：``normalize_event_time`` 对坏值原样返回，字面串下推 SQL
+    做字典序比较会静默错位（Issue #6936：`+08:00` 窗口右移 8h，恒 0 行）。
+    """
+    if raw is None or not str(raw).strip():
+        raise ValueError(f"empty time value: {raw!r}")
+    return _parse_to_utc(raw)
 
 
 def db_now_str(offset_seconds: int = 0) -> str:

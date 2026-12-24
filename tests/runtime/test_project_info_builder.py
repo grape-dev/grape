@@ -284,9 +284,10 @@ class TestBuildProjectInfoTokenPassing:
 class TestCapHelper:
     def test_empty_returns_na(self):
         from src.domains.runtime.project_info.builder import _cap
-        assert _cap("", 100) == "N/A"
-        assert _cap(None, 100) == "N/A"
-        assert _cap("   ", 100) == "N/A"
+        # Issue #3439：非降级真空占位从裸 N/A 改为「N/A（无对应内容）」
+        assert _cap("", 100) == "N/A（无对应内容）"
+        assert _cap(None, 100) == "N/A（无对应内容）"
+        assert _cap("   ", 100) == "N/A（无对应内容）"
 
     def test_within_limit_returns_original(self):
         from src.domains.runtime.project_info.builder import _cap
@@ -352,11 +353,13 @@ class TestContentEnrich:
         assert "sections_char_counts" in meta
 
     def test_branches_fallback_when_api_empty(self, _tmp_workspace, monkeypatch):
-        """分支 API 失败 → 回落 main/master（build 不降级）。"""
+        """分支 API 失败（探测不可判定，非确认空仓）→ 回落 main/master（build 不降级）。"""
         self._mock_all(monkeypatch)
         monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_files_section", lambda work, directory, max_depth=3: "")
         monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_branches",
-                            lambda repo_key, owner, rname, token="": ([], ""))
+                            lambda repo_key, owner, rname, token="": (None, ""))
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_latest_commit",
+                            lambda repo_key, owner, rname, token="": None)
         from src.domains.runtime.project_info.builder import build_project_info
         from src.kernel.repo_key import workspace_repo_dir
         r = build_project_info("gitcode:org/test")
@@ -619,3 +622,134 @@ class TestDegradedModuleCandidates:
         assert len(full) == 0
         short = [r for r in caplog.records if "codegraph unavailable" in r.getMessage()]
         assert len(short) == 1
+
+
+class TestEngineErrorMeta:
+    """Issue #7671：引擎不可用的结构化错误码、engine_version 净化与无索引降级语义。"""
+
+    def _patch_build(self, monkeypatch, *, available, probe, explore="", files="src/app.py\n"):
+        import src.domains.runtime.project_info.builder as b
+        monkeypatch.setattr(b, "_codegraph_available", lambda: available)
+        monkeypatch.setattr(b, "_probe_codegraph_version", lambda: probe)
+        monkeypatch.setattr(b, "_fetch_latest_commit",
+                            lambda repo_key, owner, rname, token="": "abc123")
+        monkeypatch.setattr(b, "_fetch_branches",
+                            lambda repo_key, owner, rname, token="": (["main"], "main"))
+        monkeypatch.setattr(b, "_ensure_analysis_worktree",
+                            lambda repo_key, token="", default_branch="": "/fake/work")
+        monkeypatch.setattr(b, "_codegraph_explore",
+                            lambda work, q, max_files=10: explore)
+        monkeypatch.setattr(b, "_codegraph_files", lambda work: files)
+        return b
+
+    def _seed_meta(self, b, meta):
+        pi = b._pi_dir("gitcode:org/test")
+        os.makedirs(pi, exist_ok=True)
+        with open(os.path.join(pi, ".metadata.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+
+    def _read_meta(self, b):
+        path = os.path.join(b._pi_dir("gitcode:org/test"), ".metadata.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_engine_missing_returns_structured_reason(self, _tmp_workspace, monkeypatch):
+        b = self._patch_build(
+            monkeypatch, available=False,
+            probe=("", "[Errno 2] No such file or directory: 'codegraph'"))
+        self._seed_meta(b, {"engine_version": "[Errno 2] No such file or directory: 'codegraph'"})
+        r = b.build_project_info("gitcode:org/test")
+        assert r["degraded"] is True
+        meta = self._read_meta(b)
+        assert meta["degraded"] is True
+        assert meta["engine_version"] == ""
+        assert meta["engine_error_code"] == "engine_missing"
+        assert "codegraph" in meta["engine_error_hint"]
+        assert "Errno 2" not in json.dumps(meta, ensure_ascii=False)
+
+    def test_engine_available_without_index_marks_index_missing(self, _tmp_workspace, monkeypatch):
+        b = self._patch_build(monkeypatch, available=True, probe=("1.2.3", ""),
+                              explore="", files="")
+        r = b.build_project_info("gitcode:org/test")
+        assert r["degraded"] is True
+        meta = self._read_meta(b)
+        assert meta["degraded"] is True
+        assert meta["engine_version"] == "1.2.3"
+        assert meta["engine_error_code"] == "engine_index_missing"
+        assert "codegraph init" in meta["engine_error_hint"]
+
+    def test_engine_available_indexed_overwrites_polluted_version(self, _tmp_workspace, monkeypatch):
+        b = self._patch_build(monkeypatch, available=True, probe=("1.2.3", ""),
+                              explore="real code content", files="src/app.py\n")
+        self._seed_meta(b, {"engine_version": "[Errno 2] No such file or directory: 'codegraph'"})
+        r = b.build_project_info("gitcode:org/test")
+        assert r["degraded"] is False
+        meta = self._read_meta(b)
+        assert meta["degraded"] is False
+        assert meta["engine_version"] == "1.2.3"
+        assert meta["engine_error_code"] == ""
+        assert meta["engine_error_hint"] == ""
+
+    def test_engine_probe_failed_returns_probe_error(self, _tmp_workspace, monkeypatch):
+        b = self._patch_build(monkeypatch, available=True, probe=("", "timeout after 30s"),
+                              explore="", files="")
+        b.build_project_info("gitcode:org/test")
+        meta = self._read_meta(b)
+        assert meta["engine_version"] == ""
+        assert meta["engine_error_code"] == "engine_probe_failed"
+        assert meta["engine_error_hint"] != ""
+
+    def test_unindexed_markers_cover_new_cli_copy(self):
+        import src.domains.runtime.project_info.builder as b
+        assert b._codegraph_unindexed(["No symbols indexed yet. Run `codegraph init`."]) is True
+        assert b._codegraph_unindexed(["Index not found for this repository"]) is True
+        assert b._codegraph_unindexed(["src/\n  api/\n  runtime/"]) is False
+
+    def test_normalize_legacy_polluted_meta(self):
+        import src.domains.runtime.project_info.builder as b
+        m = b.normalize_project_info_meta({
+            "degraded": True,
+            "degraded_reason": {"code": "codegraph_unavailable",
+                                "detail": "codegraph executable not found on PATH", "stage": "index"},
+            "engine_version": "[Errno 2] No such file or directory: 'codegraph'",
+        })
+        assert m["engine_version"] == ""
+        assert m["engine_error_code"] == "engine_missing"
+        assert m["engine_error_hint"]
+        m2 = b.normalize_project_info_meta({
+            "degraded": True,
+            "degraded_reason": {"code": "codegraph_unavailable", "detail": "", "stage": "index"},
+            "engine_version": "1.2.3",
+        })
+        assert m2["engine_version"] == "1.2.3"
+        assert m2["engine_error_code"] == "engine_index_missing"
+        m3 = b.normalize_project_info_meta({
+            "degraded": True,
+            "degraded_reason": {"code": "codegraph_unavailable", "detail": "timeout after 30s", "stage": "index"},
+            "engine_version": "",
+        })
+        assert m3["engine_error_code"] == "engine_probe_failed"
+        m4 = b.normalize_project_info_meta({
+            "degraded": True,
+            "degraded_reason": {"code": "codegraph_unavailable", "detail": "", "stage": "index"},
+            "engine_version": "0.9.0",
+            "note": "[Errno 2] No such file or directory: 'codegraph'",
+        })
+        assert "Errno 2" not in m4["note"]
+        assert m4["note"]
+
+    def test_normalize_legacy_degraded_false_unindexed_baseline(self):
+        import src.domains.runtime.project_info.builder as b
+        files = {
+            "project-graph.md": (
+                "# Project Graph\n\n## Architecture Overview\n"
+                "No symbols indexed yet. Run `codegraph init`.\n"
+            ),
+        }
+        m = b.normalize_project_info_meta(
+            {"degraded": False, "engine_version": "1.2.3", "note": ""}, files)
+        assert m["degraded"] is True
+        assert m["degraded_reason"]["code"] == "codegraph_index_missing"
+        assert m["engine_error_code"] == "engine_index_missing"
+        assert m["engine_error_hint"]
+        assert m["fallback"]

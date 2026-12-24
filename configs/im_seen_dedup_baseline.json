@@ -1,0 +1,7 @@
+{
+  "src/domains/runtime/im/adapters/dingtalk/channel.py::private_seen_dict": 1,
+  "src/domains/runtime/im/adapters/slack/channel.py::private_seen_dict": 1,
+  "src/domains/runtime/im/adapters/telegram/channel.py::private_seen_dict": 2,
+  "src/domains/runtime/im/adapters/wechat/channel.py::private_seen_dict": 1,
+  "src/domains/runtime/im/adapters/wecom/channel.py::private_seen_dict": 1
+}

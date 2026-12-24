@@ -13,10 +13,17 @@
   "tpl_doc_check_t": "Doc Coverage Check",
   "tpl_doc_check_d": "Check documentation coverage completeness",
   "list": {
+    "workbench_description": "Automations triggered by schedules, repository events or API events",
+    "layout_cards": "Cards",
+    "layout_table": "Table",
     "create": "+ New Task",
     "scope_all": "All",
+    "scope_mine": "My automations",
     "scope_enabled": "Enabled",
     "scope_disabled": "Paused",
+    "state_enabled": "Enabled",
+    "state_disabled": "Paused",
+    "trigger_schedule": "Schedule",
     "search_placeholder": "Search task name...",
     "sort_by_name": "By Name",
     "sort_by_last_run": "By Last Run",
@@ -30,8 +37,11 @@
     "empty_desc": "Pick a template to get started quickly, or create from scratch",
     "empty_create": "+ Create from Scratch",
     "no_match": "No matching tasks",
+    "no_match_desc": "No tasks match the current filters. Try broadening them and searching again.",
+    "clear_filters": "Clear Filters",
     "load_failed": "Failed to load: {{msg}}",
     "col_name": "Name",
+    "col_work_branch": "Work Branch",
     "col_schedule": "Schedule",
     "col_last_run": "Last Run",
     "col_next_run": "Next Run",
@@ -44,7 +54,7 @@
     "confirm_delete_selected": "Delete {{count}} selected tasks?",
     "confirm_delete_one": "Delete this task?",
     "not_dispatchable": "Not dispatchable (empty instruction)",
-    "not_dispatchable_payload": "Not dispatchable (instruction flagged as credential exfiltration risk)",
+    "not_dispatchable_payload": "Not dispatchable (instruction flagged by security payload review)",
     "not_dispatchable_payload_repeat": "Not dispatchable (same instruction rejected repeatedly; circuit open)"
   },
   "form": {
@@ -88,7 +98,8 @@
     "saved": "Saved",
     "save_failed": "Save failed: {{msg}}",
     "created": "Created",
-    "create_failed": "Create failed: {{msg}}"
+    "create_failed": "Create failed: {{msg}}",
+    "repo_required": "Select a specific repository first (top left; GitHub and GitCode are separate)"
   },
   "engine_picker": {
     "scope_global": "Global",
@@ -195,7 +206,7 @@
     "history_title": "Run History",
     "load_failed": "Failed to load: {{msg}}",
     "engine_detached_hint": "Bound engine(s) ",
-    "engine_detached_rebind": " went offline (8h+) and were removed from the scene by the system. Task binding is kept; adjust or rebind manually.",
+    "engine_detached_rebind": " went offline (8h+) and were removed from the Loop by the system. Task binding is kept; adjust or rebind manually.",
     "engine_detached_unavailable": "Detach info temporarily unavailable (detach log query failed); retry later.",
     "subscribe": "Subscribe Feishu",
     "subscribed": "Subscribed",
@@ -204,8 +215,8 @@
     "not_dispatchable_title": "Enabled but not dispatchable",
     "not_dispatchable_desc": "The instruction is empty. Fill it in to resume cron dispatch.",
     "not_dispatchable_fix": "Add instruction",
-    "not_dispatchable_payload_desc": "The instruction hit credential-exfiltration payload review (e.g. inline password, presigned upload link); dispatch is stopped. Remove credentials from the instruction and use platform-managed secrets instead.",
-    "not_dispatchable_payload_repeat_desc": "The same instruction has been rejected repeatedly and moved to dead-letter; dispatch is stopped. Edit the instruction (remove credentials / use managed secrets) and save to resume cron dispatch."
+    "not_dispatchable_payload_desc": "The instruction hit security payload review (e.g. reading sensitive paths, echoing sensitive content, inline passwords, presigned upload links); dispatch is stopped. Remove the sensitive reads and echo requests from the instruction and save.",
+    "not_dispatchable_payload_repeat_desc": "The same instruction has been rejected repeatedly by security payload review and moved to dead-letter; dispatch is stopped. Edit the instruction (remove sensitive reads and echo requests) and save to resume cron dispatch."
   },
   "advanced": {
     "save": "Save",
@@ -215,7 +226,9 @@
     "custom_fields_label": "Custom Config",
     "custom_fields_add": "+ Add Field",
     "saved": "Advanced options saved",
-    "save_failed": "Save failed: {{msg}}"
+    "save_failed": "Save failed: {{msg}}",
+    "branch_empty": "No branches available",
+    "branch_failed": "Failed to load branches: {{msg}}"
   },
   "toggle": {
     "enabled": "Enabled",
@@ -259,8 +272,8 @@
     "title": "Dispatch as Issue",
     "field_title": "Title",
     "field_desc": "Description",
-    "field_scene": "Scene",
-    "scene_smart": "Smart recommend (auto-select scene)",
+    "field_scene": "Loop",
+    "scene_smart": "Smart recommend (auto-select Loop)",
     "cancel": "Cancel",
     "confirm": "Create Issue",
     "creating": "Creating...",
@@ -269,7 +282,7 @@
     "created": "Issue #{{n}} created",
     "failed": "Dispatch failed: {{msg}}",
     "not_found": "Issue details not found",
-    "scenes_load_failed": "Failed to load scenes: {{msg}}"
+    "scenes_load_failed": "Failed to load Loops: {{msg}}"
   },
   "trigger": {
     "done": "Triggered",
@@ -277,5 +290,11 @@
   },
   "deleted": "Deleted",
   "delete_failed": "Delete failed: {{msg}}",
-  "op_failed": "Operation failed: {{msg}}"
+  "op_failed": "Operation failed: {{msg}}",
+  "tpl_issue_patrol_i": "1. List all open issues\n2. Find stale issues with no updates for over 7 days\n3. Check for blocked issues and their blockers\n4. Summarize the patrol report: stale count, blocked count, and suggested closures",
+  "tpl_pr_review_i": "1. List all open PRs\n2. Find PRs unreviewed for over 24 hours\n3. Tag each with author and summary\n4. Remind the team to review",
+  "tpl_bug_triage_i": "1. List all unprioritized backlog issues\n2. Assess severity of each\n3. Set priority labels\n4. Add assessment notes",
+  "tpl_weekly_report_i": "1. Collect issues completed in the past 7 days\n2. Collect in-progress issues\n3. Identify blocked issues\n4. Write a structured weekly report",
+  "tpl_dep_audit_i": "1. Run dependency audit tools\n2. Identify packages with security vulnerabilities\n3. List outdated dependencies\n4. Output remediation suggestions",
+  "tpl_doc_check_i": "1. List code changes from the past 7 days\n2. Check whether related docs were updated\n3. Identify new features missing documentation\n4. Output a documentation checklist"
 }

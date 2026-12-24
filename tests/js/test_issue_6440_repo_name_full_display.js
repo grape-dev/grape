@@ -4,7 +4,7 @@
  * 运行：node tests/js/test_issue_6440_repo_name_full_display.js
  *
  * 验证点：
- *   T1 侧边栏列表项与已选值允许换行，不再 ellipsis 截断
+ *   T1 侧边栏触发器与列表项单行省略，完整名称靠 tooltip 展示
  *   T2 侧边栏列表项/触发器带完整名称 tooltip
  *   T3 关联选择器选项与已选值同样可读全名（换行 + tooltip）
  *   T4 搜索/来源分组行为不变（过滤函数仍在）
@@ -28,20 +28,20 @@ const ok = (cond, msg) => {
   count += 1;
 };
 
-// T1 侧边栏允许换行、去掉 ellipsis
-ok(/\.sb-sel \.sb-repopick-label\{[^}]*white-space:normal/.test(html),
-   'T1 已选值允许换行');
-ok(!/\.sb-sel \.sb-repopick-label\{[^}]*text-overflow:ellipsis/.test(html),
-   'T1 已选值不再 ellipsis');
-ok(/\.sb-repopanel\{[^}]*--rp-min-w:360px/.test(html),
-   'T1 弹层最小宽度提升到 360px');
-ok(/\.sb-repoopt-text\{[^}]*white-space:normal/.test(html),
-   'T1 列表项文本允许换行');
-ok(!/\.sb-repoopt-text\{[^}]*text-overflow:ellipsis/.test(html),
-   'T1 列表项文本不再 ellipsis');
+// T1 触发器与列表项单行省略，完整名称由 title 悬浮展示（参考项目切换器）
+ok(/\.sb-sel \.sb-repopick-label\{[^}]*text-overflow:ellipsis/.test(html),
+   'T1 已选值单行省略');
+ok(/\.sb-sel \.sb-repopick-label\{[^}]*white-space:nowrap/.test(html),
+   'T1 已选值不换行');
+ok(/\.sb-repopanel\{[^}]*--rp-min-w:280px/.test(html),
+   'T1 弹层最小宽度与项目切换菜单一致');
+ok(/\.sb-repoopt-text\{[^}]*text-overflow:ellipsis/.test(html),
+   'T1 列表项文本单行省略');
+ok(/\.sb-repoopt-text\{[^}]*white-space:nowrap/.test(html),
+   'T1 列表项文本不换行');
 
 // T2 tooltip 全名
-ok(/<button type="button" class="' \+ cls \+ '" data-val="' \+ _escOpt\(v\)[\s\S]*?title="' \+ _escOpt\(text\)/.test(appSrc),
+ok(/<button type="button" class="sb-repoopt" data-val="' \+ _escOpt\(v\)[\s\S]{0,60}?title="' \+ _escOpt\(text\)/.test(appSrc),
    'T2 侧边栏列表项带全名 title');
 ok(/label\.setAttribute\('title', text\)/.test(appSrc),
    'T2 触发器 label 同步全名 title');

@@ -27,7 +27,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 from fastapi import FastAPI, Depends
 from fastapi.testclient import TestClient
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.api.deps import get_current_user_or_api_key
 from src.domains.runtime.engine.service import (
     enqueue_task, session_token_for_execution, sync_task_session_token,
@@ -563,6 +563,22 @@ class TestRuntimeTaskEnvSync:
             # Issue #990 只同步 token，不向 runtime env 强制/覆盖 GRAPE_CLI_MODE
             assert "GRAPE_CLI_MODE" not in got["env"]
             assert auth_token.verify_session_token(token) is not None
+        finally:
+            _cleanup([tid])
+
+    def test_env_extra_plain_returned_without_merging_into_env(self):
+        """新字段：/env 单独返回明文 env 快照，但不并进 env（Issue #990 契约不变）。"""
+        tid = _new_task(env_extra={"FOO_SNAPSHOT": "bar", "GRAPE_CLI_MODE": "x"})
+        try:
+            got = self._env(tid)
+            assert got.get("env_extra_included") is True
+            plain = got.get("env_extra_plain") or {}
+            assert plain.get("FOO_SNAPSHOT") == "bar"
+            # 快照里的键（如 GRAPE_CLI_MODE，服务端会更新其值）只在 env_extra_plain 里，
+            # 不并入 env（Issue #990 契约）。
+            assert "GRAPE_CLI_MODE" in plain
+            assert "FOO_SNAPSHOT" not in got["env"]
+            assert "GRAPE_CLI_MODE" not in got["env"]
         finally:
             _cleanup([tid])
 

@@ -1,8 +1,8 @@
 <template>
   <div class="ag" :style="{ '--agent-hue': hueOf(name) }">
+    <AGBreadcrumb :items="eventHistoryCrumbs" />
     <!-- Agent 头卡（Liquid Glass + agent-hue 染色） -->
     <div class="ag__head">
-      <button class="ag__back" @click="backToPipeline">← {{ t('agents.event.back_to_pipeline') }}</button>
       <div class="ag__icon">{{ meta.icon || '?' }}</div>
       <div class="ag__info">
         <h2>{{ typeDisplay }}</h2>
@@ -140,9 +140,12 @@
 import { ref, computed } from 'vue'
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
 // Issue #5415：阶段顺序与流水线/事件页共用同一常量（仅引用，不改既有高亮逻辑）
 import { STAGE_ORDER } from '@/lib/stage-meta.js'
+// Issue #7421：事件列表与详情/看板共用回执展示映射，失败回执不得显示成功
+import { eventDisplay } from '@/lib/event-receipt-status.js'
 
 const G = globalThis
 
@@ -317,9 +320,17 @@ function issueLink(ev) {
   return num && ev.repo_key ? G._vcsUrl(ev.repo_key, path) : ''
 }
 function statusCls(ev) {
+  const ds = eventDisplay(ev)
+  if (ds.isReceipt) return ds.cls
   return ev.status === 'failed' ? 'tr' : ev.status === 'completed' ? 'tgx' : 'ty'
 }
 function statusText(ev) {
+  const ds = eventDisplay(ev)
+  if (ds.isReceipt) {
+    const key = 'events.' + ds.labelKey
+    const val = t(key)
+    return val !== key ? val : ds.labelKey
+  }
   const key = 'common.status.' + ev.status
   const val = t(key)
   return val !== key ? val : ev.status
@@ -337,6 +348,12 @@ function backToPipeline() {
     if (G.app && typeof G.app.nav === 'function') G.app.nav('pipe')
   }
 }
+const eventHistoryCrumbs = computed(function () {
+  return [
+    { label: t('app.nav.pipeline'), onClick: backToPipeline },
+    { label: t('agents.event.history_title') },
+  ]
+})
 
 function firstPage() {
   page.value = 1
@@ -460,15 +477,16 @@ onMounted(function () {
   align-self: flex-start;
   padding: 5px 10px;
   border: 1px solid var(--glass-border);
-  border-radius: var(--r-control);
+  border-radius: 10px;
   background: var(--c-bg);
-  color: var(--c-text-2);
+  color: var(--c-text);
   font-size: var(--f-caption);
+  font-weight: 600;
   cursor: pointer;
 }
 .ag__back:hover {
-  color: var(--c-text);
-  border-color: var(--c-accent);
+  background: var(--hover-row);
+  border-color: color-mix(in srgb, var(--c-text) 16%, var(--glass-border));
 }
 .ag__src {
   font-size: var(--f-caption);

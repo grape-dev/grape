@@ -23,7 +23,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from fastapi.testclient import TestClient
 from src.api.main import app
-from src.api.jwt_utils import create_access_token
+from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.domains.mgmt.auth import grape_account_db
 
 client = TestClient(app)
@@ -124,7 +124,7 @@ def test_query_tasks_normalizes_string_issue_number(seeded, monkeypatch):
     `_query_tasks` 响应构造层必须把 DB 返回的字符串编号归一为 int；
     修复前 `"issue_number": r[3]` 直出 str → 本断言红。
     """
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     db, db_lock = _db()
     uid, uname, info = seeded
     # 与 _query_tasks SELECT 列序一致（include_user_id=False）：17 列
@@ -204,7 +204,7 @@ IDENT = "IKSQ4O"
 
 def test_query_tasks_keeps_non_numeric_ident(seeded, monkeypatch):
     """归一层：字母 ident 原样透传（不 int()、不抛错）。"""
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     db, db_lock = _db()
     uid, uname, info = seeded
     injected = [

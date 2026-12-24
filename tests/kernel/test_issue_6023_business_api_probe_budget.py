@@ -48,20 +48,29 @@ class TestProbeBudget:
     def test_default_budget_covers_public_tls_roundtrip(self):
         assert pb._BUSINESS_PROBE_DEFAULT_TIMEOUT >= 3.0
 
-    def test_slow_public_health_within_budget_is_reachable(self):
-        """慢于旧 1s 预算的 TLS/网关往返仍判可达。"""
+    def test_slow_public_health_hands_over_to_issues_stage(self):
+        """慢于 health 阶段预算的 TLS/网关往返：判定权交给 issues 阶段，仍判可达。
+
+        #7602 分阶段预算后，health 不再独占共享预算——需要更长往返的候选由
+        issues 阶段（保底 ≥ budget/2）确认，因此慢链路仍不会被误判不可达。
+        """
         _clear()
         seen = {}
 
         def slow_health(base_url, timeout):
-            seen["timeout"] = timeout
+            seen["health"] = timeout
             return timeout >= 1.2
+
+        def reachable_issues(base_url, timeout):
+            seen["issues"] = timeout
+            return True
 
         try:
             with patch.object(pb, "_probe_health", side_effect=slow_health), \
-                 patch.object(pb, "_probe_business_issues", return_value=False):
+                 patch.object(pb, "_probe_business_issues", side_effect=reachable_issues):
                 assert pb._probe_business_api(BIZ) is True
-            assert seen["timeout"] >= 1.2
+            assert seen["health"] <= pb._HEALTH_STAGE_BUDGET_CAP
+            assert seen["issues"] >= pb._business_probe_timeout() / 2
         finally:
             _clear()
 
@@ -121,13 +130,14 @@ class TestDefaultProbeChain:
 
 
 class TestFailureLogging:
-    def test_failure_defaults_to_warning_with_structured_fields(self, caplog):
+    def test_failure_logs_structured_fields_and_returns_degraded(self, caplog):
         try:
             with caplog.at_level(logging.WARNING, logger="devops-bot"):
-                _url, source = _resolve_with_failing_stages()
+                url, source = _resolve_with_failing_stages()
         finally:
             _clear()
-        assert source == "unreachable_fallback"
+        assert url == ""
+        assert source == "degraded"
         text = caplog.text
         assert "business API injection guard failed" in text
         assert "Issue #3766" in text
@@ -135,7 +145,7 @@ class TestFailureLogging:
         assert "stages=[" in text
         assert "health=" in text and "issues=" in text
         assert "ms)" in text
-        assert any(r.levelno == logging.WARNING for r in caplog.records)
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
 
     def test_consecutive_failures_escalate_to_error(self, caplog):
         _clear()
@@ -192,5 +202,10 @@ class TestErrorClassification:
     def test_budget_exhaustion_is_timeout(self):
         assert pb._classify_probe_error(3.0, 3.0) == "timeout"
 
-    def test_fast_rejection_is_unreachable(self):
-        assert pb._classify_probe_error(0.01, 3.0) == "unreachable"
+    def test_fast_rejection_is_connect_error(self):
+        assert pb._classify_probe_error(0.01, 3.0) == "connect_error"
+
+    def test_status_code_is_specific(self):
+        assert pb._classify_probe_error(0.01, 3.0, status=301) == "http_301"
+        assert pb._classify_probe_error(0.01, 3.0, status=403) == "http_403"
+        assert pb._classify_probe_error(0.01, 3.0, status=404) == "http_404"

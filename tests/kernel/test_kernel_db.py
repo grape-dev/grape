@@ -68,12 +68,188 @@ def test_table_registry_coverage():
 
 
 def test_schema_mode_disabled_by_default(monkeypatch):
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     from src.kernel import db as kdb
     importlib.reload(kdb)
     assert kdb.schema_mode_enabled() is False
     sql = "SELECT * FROM managed_repos WHERE repo_key=?"
     assert kdb.qualify_sql(sql) == sql
+
+
+def test_schema_mode_default_follows_topology(monkeypatch):
+    """未设 GRAPE_SCHEMA_MODE 时按拓扑取默认：SQLite 恒关，MySQL 统一拓扑开、分库关。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+
+    # SQLite：无 env → 关；即使声明 unified / 默认库名 → 仍关
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # MySQL + 统一拓扑声明 → 默认开（即使库名非默认三名）
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
+    assert kdb.schema_mode_enabled() is True
+
+    # MySQL + 主连接库名 ∈ SCHEMAS → 默认开（未声明拓扑）
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is True
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_runtime")
+    assert kdb.schema_mode_enabled() is True
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_insight")
+    assert kdb.schema_mode_enabled() is True
+
+    # MySQL + 领域分库命名 → 默认关
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt_db")
+    assert kdb.schema_mode_enabled() is False
+
+    # MySQL + 未提供库名（无法判拓扑）→ 保守关闭
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "")
+    assert kdb.schema_mode_enabled() is False
+
+
+def test_schema_mode_mysql_database_source(monkeypatch, tmp_path):
+    """库名取自连接本身（mysql_config）：DEVOPS_DB_URL 与 configs/db-backend.json 同样生效。"""
+    import json
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+
+    # URL 接线：统一拓扑库名 → 开
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:pw@127.0.0.1:3306/grape_mgmt")
+    assert kdb.schema_mode_enabled() is True
+    # 同一来源的领域分库库名 → 关
+    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:pw@127.0.0.1:3306/example_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # 配置文件接线（configs/db-backend.json）：无 env 库名/URL 时同样生效
+    from src.kernel import mysql_compat
+    cfg = tmp_path / "db-backend.json"
+    cfg.write_text(json.dumps({"backend": "mysql", "mysql": {"database": "grape_insight"}}), encoding="utf-8")
+    monkeypatch.delenv("DEVOPS_DB_URL", raising=False)
+    monkeypatch.setattr(mysql_compat, "_DB_BACKEND_CONFIG_PATH", str(cfg))
+    assert kdb.schema_mode_enabled() is True
+    cfg.write_text(json.dumps({"backend": "mysql", "mysql": {"database": "grape_insight_db"}}), encoding="utf-8")
+    assert kdb.schema_mode_enabled() is False
+
+
+def test_schema_mode_topology_explicit_overrides(monkeypatch):
+    """GRAPE_DB_TOPOLOGY 显式声明覆盖自动检测；GRAPE_SCHEMA_MODE 最优先。"""
+    from src.kernel import db as kdb
+    importlib.reload(kdb)
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+
+    # split 强制关：即使库名碰巧等于注册 schema
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "split")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt")
+    assert kdb.schema_mode_enabled() is False
+
+    # 显式 GRAPE_SCHEMA_MODE 最优先
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "0")
+    assert kdb.schema_mode_enabled() is False
+    monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "split")
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    assert kdb.schema_mode_enabled() is True
+
+
+def test_qualify_sql_bypassed_on_split_topology(monkeypatch):
+    """分库拓扑下 init_db 下发的 DDL 为裸表名——经真实 MySQL 连接层捕获最终 SQL。
+
+    断言落在 mysql_compat 送到驱动的语句上（qualify_sql → translate_sql → 驱动），
+    只对 qualify_sql 直调属恒真：关闭态它本就恒等返回，init_db 下发路径坏掉也不会变红。
+    """
+    sent = []
+
+    class _RawCursor:
+        rowcount = 0
+        lastrowid = 0
+        description = None
+
+        def execute(self, sql, params=None):
+            sent.append(sql)
+            return self
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    class _RawConn:
+        def cursor(self):
+            return _RawCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def ping(self, *a, **kw):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
+    monkeypatch.delenv("DEVOPS_DB_URL", raising=False)
+    monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
+    monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)
+    monkeypatch.setenv("DB_POOL_DISABLED", "1")
+
+    from src.kernel import mysql_compat as mc
+    monkeypatch.setattr(mc, "_pymysql_connect", lambda **kw: _RawConn())
+    conn = mc.MySQLCompatDB(**mc.mysql_config())
+
+    # init_db 的迁移段与本次开关无关：只保留 DDL 下发路径，其余桩空
+    from src.kernel import table_ownership
+    monkeypatch.setattr(table_ownership, "should_skip", lambda *a, **kw: False)
+    from src.kernel import session_manager as sm
+    monkeypatch.setattr(sm, "db", conn)
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(user_db, "db", conn)
+    monkeypatch.setattr(user_db, "_mg_db", conn)
+    monkeypatch.setattr(user_db, "_migrate_repo_key_tables", lambda: None)
+    monkeypatch.setattr(user_db, "_cleanup_expired_oauth_states", lambda: None)
+    monkeypatch.setattr(user_db, "cleanup_expired_exchange_codes", lambda: None)
+    import src.domains.mgmt.user.legacy_column_migrations as lcm
+    import src.domains.mgmt.user.credentials_backfill_n1 as cbn
+    monkeypatch.setattr(lcm, "run", lambda: None)
+    monkeypatch.setattr(cbn, "run", lambda: None)
+
+    user_db.init_db()
+    ddl = [s for s in sent if s.lstrip().upper().startswith("CREATE TABLE IF NOT EXISTS USER_CREDENTIALS")]
+    assert ddl, f"init_db 未下发 user_credentials 建表语句，捕获到：{sent}"
+    assert all("grape_mgmt." not in s for s in sent)
+    assert "CREATE TABLE IF NOT EXISTS user_credentials" in ddl[0]
+
+    # 对照：同一路径开 schema mode 必须改写为限定名——证明捕获的是真实下发 SQL
+    sent.clear()
+    monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+    user_db.init_db()
+    ddl = [s for s in sent if "user_credentials" in s and "CREATE TABLE" in s.upper()]
+    assert ddl and "grape_mgmt.user_credentials" in ddl[0]
 
 
 # ===== qualify_sql 改写安全面 =====
@@ -107,6 +283,29 @@ def test_qualify_sql_basic(schema_mode):
     assert kdb.qualify_sql(
         "SELECT * FROM events e JOIN managed_repos r ON e.repo_key=r.repo_key"
     ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
+
+
+def test_qualify_sql_rewrites_create_index_on_table(schema_mode):
+    """Issue #7226：索引 DDL 的 ON <表> 定向改写；JOIN...ON 不得误改。"""
+    kdb = schema_mode
+    assert kdb.qualify_sql(
+        "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    ) == (
+        "CREATE UNIQUE INDEX uq_active_email ON mgmt_grape_accounts(email) "
+        "WHERE status IN (0, 1, 3) AND email IS NOT NULL"
+    )
+    assert kdb.qualify_sql(
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON events(repo_key)"
+    ) == "CREATE INDEX IF NOT EXISTS idx_events_repo_key ON rt_events(repo_key)"
+    # JOIN 的 ON 是连接条件，不是表名位置，必须原样保留
+    assert kdb.qualify_sql(
+        "SELECT * FROM events e JOIN managed_repos r ON e.repo_key=r.repo_key"
+    ) == "SELECT * FROM rt_events e JOIN mgmt_managed_repos r ON e.repo_key=r.repo_key"
+    # 未注册表名不改写
+    assert kdb.qualify_sql(
+        "CREATE INDEX idx_x ON not_a_registry_table(col)"
+    ) == "CREATE INDEX idx_x ON not_a_registry_table(col)"
 
 
 def test_qualify_sql_skips_literals_and_columns(schema_mode):

@@ -25,7 +25,7 @@ import pytest  # noqa: E402
 from src.api.db_setup import init_database  # noqa: E402
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.routes.webhook import _scene_node_check  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
 
 init_database()
 
@@ -216,6 +216,27 @@ def test_t4b_cross_repo_scene_id_is_forbidden(monkeypatch):
     r = client.get("/api/scenes/scene-other?issue_number=40",
                    headers={"Authorization": f"Bearer {tk}"})
     _assert_error(r, 403, "scene_forbidden")
+
+
+def test_t4c_lookup_unavailable_fails_closed(monkeypatch):
+    """Issue #7399：归属反查不可用 → 403 scene_forbidden + degraded，不得 fail-open 放行。"""
+    _set_issue(41, "scene-4502")
+    _set_scene("scene-4502", [{"id": "coding"}])
+    _set_managed_repo(REPO)
+    import src.domains.runtime.public as rt
+
+    def _fail(name, params=()):
+        raise RuntimeError("(1146, \"Table 'grape_prod_mgmt.issue' doesn't exist\")")
+
+    monkeypatch.setattr(rt, "read_one_any", _fail)
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+    tk = _make_session_token()
+    client = TestClient(app)
+    r = client.get("/api/scenes/auto?issue_number=41",
+                   headers={"Authorization": f"Bearer {tk}"})
+    _assert_error(r, 403, "scene_forbidden")
+    assert r.json()["detail"]["degraded"] == "issue_repo_lookup_failed", r.text
 
 
 def test_t5_direct_scene_lookup_semantics_preserved(monkeypatch):

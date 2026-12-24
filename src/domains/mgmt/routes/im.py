@@ -13,13 +13,14 @@
 A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
 # src.auth 只存在于主控（审计实现归主控）；worker 包不含该目录。
@@ -151,8 +152,13 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
     health_rows = _channel_health_map()
     # Issue #3799 审查：暂停总览同样按可见安装裁剪（不泄露全局其它用户渠道状态）
     visible = _visible_installation_ids(user)
+    unbound = _unbound_installation_ids()
     scoped_health = [r for r in health_rows.values()
                      if str(r.get("installation_id") or "") in visible]
+    # 占位符行（未完成扫码）不是风控暂停：其历史 pause/firing 是早期连接尝试的残留，
+    # 计入暂停/告警总览会让「未完成绑定」长期占用风控位（Issue #5100）。
+    bound_health = [r for r in scoped_health
+                    if str(r.get("installation_id") or "") not in unbound]
     return {
         "mode": mode,                                   # on | off（data/im_engine_mode 优先）
         "active_engine": "new" if eng is not None else "idle",  # 旧 legacy 链路已下线
@@ -169,9 +175,10 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
         "outbox": _outbox_status(),
         # Issue #3799：渠道风控暂停总览（明细见 GET /api/im/channels/health）
         "channel_health": {
-            "paused": sum(1 for r in scoped_health if r.get("paused")),
-            "firing": sum(1 for r in scoped_health
+            "paused": sum(1 for r in bound_health if r.get("paused")),
+            "firing": sum(1 for r in bound_health
                           if r.get("alert_state") == "firing"),
+            "unbound": len(scoped_health) - len(bound_health),
             "tracked": len(scoped_health),
         },
     }
@@ -207,12 +214,14 @@ def im_outbound(status: str = "", limit: int = 50,
 
 
 @router.post("/outbound/{out_track_id}/retry")
+@audited
 def im_outbound_retry(out_track_id: str,
                       user: dict = Depends(get_current_user_or_api_key)):
     """手动重发（#2261 C）：failed/expired → pending（消费者 ≤1s 接力重投）。"""
     from src.domains.runtime.public import outbox_get_row, outbox_requeue_for_retry
     row = outbox_get_row(out_track_id)
-    if not row:
+    visible = _visible_installation_ids(user)
+    if not row or str(row.get("installation_id") or "") not in visible:
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "outbox 行不存在", "out_track_id": out_track_id})
     if row.get("status") not in ("failed", "expired"):
@@ -264,9 +273,12 @@ def im_installations(
     lease_owners = _lease_connected_owners()
     connected = set(local_connected) | set(lease_owners)
     health_map = _channel_health_map()
+    visible = _visible_installation_ids(user)
     out = []
     for r in rows or []:
         inst_id, ctype, scope, owner, repo_key, config, status, updated = r
+        if str(inst_id or "") not in visible:
+            continue
         scope = str(scope or "user")
         if scope == "user":
             if uid and str(owner or "") not in ("", uid):
@@ -293,6 +305,7 @@ def im_installations(
             "connected_on": str(_instance_id() if inst_id in local_connected
                                 else lease_owners.get(str(inst_id), "")),
             "updated_at": str(updated or ""),
+            "unbound": _wechat_unbound(ctype, config),
             # Issue #3799：渠道健康（未记录过的安装 → 默认 active）
             "paused": bool(health.get("paused")),
             "last_pause_at": health.get("last_pause_at", ""),
@@ -300,6 +313,25 @@ def im_installations(
             "health": health,
         })
     return {"installations": out, "total": len(out)}
+
+
+def _wechat_unbound(channel_type: str, config: str) -> bool:
+    """Placeholder-binding judgment, shared with the runtime channel loop."""
+    from src.domains.runtime.public import wechat_installation_unbound as _impl
+    return _impl(channel_type, config)
+
+
+def _unbound_installation_ids() -> set[str]:
+    """安装表里未完成扫码的微信行 id（健康聚合据此剔除其残留暂停/告警）。"""
+    conn = _db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, channel_type, config FROM grape_t_channel_installation"
+        ).fetchall()
+    finally:
+        conn.close()
+    return {str(r[0] or "") for r in rows or []
+            if _wechat_unbound(r[1], r[2])}
 
 
 def _channel_health_map() -> dict:
@@ -373,18 +405,24 @@ def im_channel_health(user: dict = Depends(get_current_user_or_api_key)):
     """
     rows = _channel_health_map()
     visible = _visible_installation_ids(user)
+    unbound = _unbound_installation_ids()
+    # 未完成扫码的占位符行不进入风控面板（Issue #5100）：它们没有可暂停的会话，
+    # 历史 pause/firing 只是早期连接尝试的残留，单列 unbound 计数即可。
     values = sorted((r for r in rows.values()
-                     if str(r.get("installation_id") or "") in visible),
+                     if str(r.get("installation_id") or "") in visible
+                     and str(r.get("installation_id") or "") not in unbound),
                     key=lambda r: r.get("last_pause_at_ts") or 0.0, reverse=True)
     return {
         "channels": values,
         "total": len(values),
         "paused": sum(1 for r in values if r.get("paused")),
         "firing": sum(1 for r in values if r.get("alert_state") == "firing"),
+        "unbound": len(visible & unbound),
     }
 
 
 @router.post("/installations/{installation_id}/recover")
+@audited
 def im_installation_recover(installation_id: str, body: RecoverBody,
                             request: Request,
                             user: dict = Depends(get_current_user_or_api_key)):
@@ -416,7 +454,7 @@ def im_installation_recover(installation_id: str, body: RecoverBody,
     if scope == "user" and owner and uid and owner != uid:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        check_repo_write_access(user, repo_key, "repo.settings.write")
 
     from src.domains.runtime.public import channel_health_rows, channel_recover_channel
     res = channel_recover_channel(installation_id, action, engine=_engine())
@@ -454,6 +492,7 @@ class NotifyTestBody(BaseModel):
 
 
 @router.post("/notify-test")
+@audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
     """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
 
@@ -470,6 +509,7 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 
 
 @router.put("/installations/{installation_id}")
+@audited
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -495,7 +535,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
         if scope == "user" and owner and uid and owner != uid:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
         if scope == "repo":
-            check_repo_access(user, repo_key)
+            check_repo_write_access(user, repo_key, "repo.settings.write")
         conn.execute(
             "UPDATE grape_t_channel_installation SET status=?, updated_at=datetime('now') WHERE id=?",
             (new_status, installation_id),
@@ -571,6 +611,7 @@ def im_dingtalk_card_setup(
 
 
 @router.post("/dingtalk/card-setup")
+@audited
 async def im_dingtalk_card_setup_save(
     body: DingtalkCardSetupBody,
     request: Request,

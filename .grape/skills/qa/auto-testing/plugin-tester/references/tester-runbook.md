@@ -9,9 +9,9 @@
 ## Step 0 · 前置（必须最先）
 
 ```bash
-grape --version                       # >= 0.3.2，否则按 grape-cli-installation.md 自装
+grape --version                       # >= 0.3.4，否则按 grape-cli-installation.md 自装
 grape refresh
-echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-none}"
+echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-none}"
 grape tasks current --json-out
 grape git config user.name  "$BOT_USERNAME"
 grape git config user.email "$BOT_USERNAME@noreply.git.com"

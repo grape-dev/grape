@@ -38,9 +38,6 @@ from src.domains.runtime.vcs.redact import redact_text
 # 与 src/domains/runtime/storage/scene_sync.py 同源：grape-dev/grape-skills）
 _OFFICIAL_SKILLS_REPO = "grape-dev/grape-skills"
 
-# 项目自身组件反馈标识（CLI / 平台）→ 一律进官方技能仓（official-repo-config-unify-design.md §3.2）
-_OFFICIAL_COMPONENT_KINDS = {"cli", "platform"}
-
 # 是否向官方技能仓提交官方技能 / CLI / 平台反馈 Issue；默认允许（1），私有部署可设 0 关闭
 GRAPE_FEEDBACK_OFFICIAL_ISSUE = os.environ.get("GRAPE_FEEDBACK_OFFICIAL_ISSUE", "1").strip()
 
@@ -403,8 +400,11 @@ def _find_existing_open_issue(provider, owner, repo, token, title):
 
 
 def _fetch_pending(limit: int):
-    """取待转换行：issue_url='' AND is_deleted=0，且
-    source='agent'，或 source='user' 且带仓库上下文（repo_key 非空，Issue #673）。
+    """取待转换行：issue_url='' AND is_deleted=0，未挂内部 issue_id（已挂单的行其
+    内部 Issue 即转换目标，不参与建单），且 source='agent'，或 source='user' 且带
+    仓库上下文（repo_key 非空，Issue #673）。官方支路例外：source='agent' 且
+    skill_scope='official' 或 feedback_kind ∈ {cli, platform} 的转换目标是官方技能仓
+    的新单，内部 issue_id 只是任务归属，即使带内部 issue_id 仍入队。
 
     SQL 与入选口径都在 mgmt owner 域（`user_feedback` 归 mgmt，本文件属 api 进程）：
     `feedback_pending_conversions` 走任意拓扑原语，单库 / 三库同一份语句。
@@ -433,8 +433,8 @@ def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
     """
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
-    is_user = (row.get("source") or "agent") == "user"
-    to_repo = is_user or (scope != "official" and kind not in _OFFICIAL_COMPONENT_KINDS)
+    to_repo = not _mgmt_public.feedback_routes_to_official(
+        row.get("source"), scope, kind)
     if to_repo:
         # 仓库路由：目标必须由行上的 repo_key 解出（缺 repo_key = 不可路由）
         if not (row.get("repo_key") or "").strip():
@@ -614,9 +614,8 @@ def _resolve_target(row):
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
     # 用户反馈（Issue #673）：一律按反馈所属仓库路由（带 repo_key 才会进入待转换队列），
-    # 与 repo/user 技能类同路（语义一致，合并分支避免路由规则膨胀）
-    is_user = (row.get("source") or "agent") == "user"
-    if is_user or (scope != "official" and kind not in _OFFICIAL_COMPONENT_KINDS):
+    # 与 repo/user 技能类同路。官方支路判定以 mgmt owner 域口径为准，各调用方不分叉。
+    if not _mgmt_public.feedback_routes_to_official(row.get("source"), scope, kind):
         provider, owner, repo = _repo_target(row.get("repo_key") or "")
         token = _repo_bot_token(row.get("repo_key") or "")
         return (provider, owner, repo, token)

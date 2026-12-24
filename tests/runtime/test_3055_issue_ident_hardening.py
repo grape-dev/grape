@@ -139,7 +139,7 @@ def test_session_store_accepts_ident():
     from src.api.session_store import (
         set_issue_stage, get_issue_stage, get_issue_status, set_issue_scene,
     )
-    _seed_issue()
+    _seed_issue(status="completed")
     set_issue_stage(REPO_KEY, IDENT, "done", "qa")
     set_issue_scene(REPO_KEY, IDENT, "scene-3055")
     row = _issue_row()
@@ -255,6 +255,24 @@ def test_mismatch_scoped_by_provider():
     assert _issue_repo_mismatch(REPO_KEY, IDENT) == ""
 
 
+def test_other_repo_lookup_uses_runtime_read_port(monkeypatch):
+    """Issue #7399：归属反查走 runtime 域读口；读口异常必须上抛，不得吞成「无他仓同号」。"""
+    from src.domains.runtime import public as rt
+    from src.domains.runtime.a2a_repo_scope import IssueRepoLookupError, IssueRepoScope
+
+    seen = []
+
+    def _fail(name, params=()):
+        seen.append((name, params))
+        raise RuntimeError("(1146, \"Table 'grape_prod_mgmt.issue' doesn't exist\")")
+
+    monkeypatch.setattr(rt, "read_one_any", _fail)
+    with pytest.raises(IssueRepoLookupError):
+        IssueRepoScope(REPO_KEY).other_repo_with_issue("77")
+    assert seen == [("issue_other_repo_by_number",
+                     (77, REPO_KEY, len("gitee") + 1, "gitee:"))]
+
+
 # ------------------------------------------------------------------ 守卫
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -266,7 +284,7 @@ _CLOSURE_MODULES = [
     "src/api/patrol.py",
     "src/api/patrol_compensate.py",
     "src/api/issue_vcs_index.py",
-    "src/api/qa_gate.py",
+    "src/domains/runtime/qa_gate.py",
     "src/domains/runtime/event_store.py",
     "src/domains/runtime/pipeline/event_pipeline.py",
     "src/domains/runtime/routes/webhook.py",
@@ -289,7 +307,7 @@ _CLOSURE_MODULES = [
 _ALLOWED_LINES = {
     ("src/domains/runtime/pipeline/event_pipeline.py", 1016),   # PR 号 _numeric_value
     ("src/domains/runtime/pipeline/event_pipeline.py", 5358),   # PR 号 exclude
-    ("src/api/qa_gate.py", 656),                                # PR 号
+    ("src/domains/runtime/qa_gate.py", 656),                                # PR 号
 }
 
 

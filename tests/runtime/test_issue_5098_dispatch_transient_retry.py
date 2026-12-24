@@ -76,7 +76,7 @@ def setup_db(monkeypatch):
     monkeypatch.setattr(svc, "db", test_db)
     monkeypatch.setattr(svc, "db_lock", threading.Lock())
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db)
     monkeypatch.setattr(_sm, "db_lock", threading.Lock())
     monkeypatch.setattr(_es, "db", test_db)
@@ -297,7 +297,7 @@ def test_scene_transient_retry_ids_only_for_transient(setup_db, monkeypatch):
     def _binding_tag(scene_id, agent_type, repo_key="", user_id=0):
         return {"engine_ids": [2], "engine_uids": []}
 
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     monkeypatch.setattr(pc, "get_scene_engine_binding", _binding_ids)
     assert es.scene_transient_retry_engine_ids("s", "coding", repo_key="gitcode:x/r") == [1]
@@ -315,7 +315,7 @@ def test_scene_transient_retry_ids_mixed_retries(setup_db, monkeypatch):
     _mk_engine(c, 2, "eng-notag", tag="other")
     c.commit()
 
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_scene_engine_binding",
                         lambda *a, **kw: {"engine_ids": [1, 2], "engine_uids": []})
     assert es.scene_transient_retry_engine_ids("s", "coding", repo_key="gitcode:x/r") == [1, 2]
@@ -368,7 +368,14 @@ def test_legacy_pipeline_retry_resolution_precedes_none_early_return():
     import inspect
     from src.domains.runtime.pipeline import event_pipeline as ep
 
-    src = inspect.getsource(ep.run_pipeline)
+    src = ""
+    for stage in ep.PIPELINE_STAGE_FUNCS:
+        _stage_src = inspect.getsource(stage)
+        if "_resolve_transient_dispatch_retry_5098(" in _stage_src \
+                and "if engine_id is None:" in _stage_src:
+            src = _stage_src
+            break
+    assert src, "未找到同时含重试解析与 None 早退的派发段"
     _resolve_at = src.index("_resolve_transient_dispatch_retry_5098(")
     _none_at = src.index("if engine_id is None:")
     assert _resolve_at < _none_at, "重试解析被早退块挡住将导致单绑定引擎全不可达时不可达"
@@ -400,7 +407,7 @@ def test_retry_prune_preserves_pinned_model_config_alert(setup_db, monkeypatch):
 def test_dispatch_entries_resolve_retry_before_none_early_return():
     """源级守卫：a2a / pipeline_executor 两入口的瞬时重试解算须先于 None 早退。"""
     import inspect
-    from src.api import a2a_dispatch as a2a
+    from src.domains.runtime import a2a_dispatch as a2a
     from src.api import pipeline_executor as px
 
     src_a2a = inspect.getsource(a2a.run_a2a_dispatch)
@@ -422,7 +429,7 @@ def test_legacy_a2a_enqueue_passes_backfilled_pool_engine_ids():
     （仅 runtime_id=0）都不处理，瞬时不可达既不重试也不判死（#5098）。
     """
     import inspect
-    from src.api import a2a_dispatch as a2a
+    from src.domains.runtime import a2a_dispatch as a2a
 
     src = inspect.getsource(a2a.run_a2a_dispatch)
     assert "pool_engine_ids=_a2a_pool_eids" in src, \

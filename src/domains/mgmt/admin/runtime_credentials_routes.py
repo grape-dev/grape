@@ -6,6 +6,7 @@ public 原语（A11），吊销走 settings 侧显式 admin_override 能力参�
 不伪造 owner 身份、confirm 透传保留沙箱 409 门禁与二次确认）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -29,6 +30,7 @@ class RevokeBody(BaseModel):
 
 @router.post("/global", operation_id="admin_global_credential_issue",
              summary="Issue a global-scope runtime credential (admin console only)")
+@audited
 def admin_issue_global_credential(body: GlobalCredBody, admin: dict = Depends(require_admin)):
     """管理台发放全局级凭据：薄转发到 settings.create_runtime_credential。
 
@@ -74,6 +76,7 @@ def admin_list_global_credentials(admin: dict = Depends(require_admin)):
 
 @router.post("/global/{cid}/revoke", operation_id="admin_global_credential_revoke",
              summary="Revoke a global-scope runtime credential (admin console only)")
+@audited
 def admin_revoke_global_credential(cid: int, body: RevokeBody = None,
                                    admin: dict = Depends(require_admin)):
     """管理台吊销全局级凭据：删除凭据行 + 级联清理（复用 settings revoke 全链）。

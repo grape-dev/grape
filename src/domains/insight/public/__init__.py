@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from src.kernel import db_registry
+from src.kernel.ddl_safety import table_columns_probe as _table_columns_probe
 
 
 _REPO_CRED_QUERIES: dict[str, str] = {
@@ -195,6 +196,48 @@ def exec_any(name: str, params: tuple = ()) -> int:
 
 # ---------- 仓库凭据（grape_t_repo_credentials 归 insight：唯一权威读写口）----------
 
+# ── Issue #6605：rc 读路径 schema 守卫（每进程一次探测）─────────────────────────
+# 非 owner 库只有跨域视图（列快照）或没有视图：缺列/缺关系时 RepoBotToken 的 rc
+# 查询必然 miss/报错并逐请求回落 legacy 列。kernel 的 token_resolver 经 tokens
+# 端口调本原语做读前守卫；探测走 kernel 的双方言 table_columns（探列单一入口），
+# 列缺失即「视图快照过期或关系缺失」（关系缺失表现为契约列全缺）。
+_RC_CONTRACT_COLUMNS = ("id", "repo_key", "cred_type", "value")
+_rc_schema_state: "dict | None" = None
+
+
+def reset_rc_schema_probe() -> None:
+    """清空 rc 契约探测缓存（测试/运维复检用；无外部副作用）。"""
+    global _rc_schema_state
+    _rc_schema_state = None
+
+
+def repo_credential_schema_ready() -> dict:
+    """rc 表契约列是否在位：``{ready, missing, probe_ok}``（每进程缓存）。
+
+    - ``ready=False, probe_ok=True`` → 关系缺失（列全缺）或视图快照缺列，调用方
+      应跳过 rc 查询并一次性告警；
+    - ``probe_ok=False`` → 探测自身失败（连接/方言异常），调用方不得据此拦截读路径
+      （保持原行为），与 #3897「探测异常只 WARN 不伪装缺列」同口径。
+    """
+    global _rc_schema_state
+    if _rc_schema_state is not None:
+        return _rc_schema_state
+    state: dict = {"ready": False, "missing": list(_RC_CONTRACT_COLUMNS), "probe_ok": False}
+    try:
+        with _any_cursor() as c:
+            present, probe_error = _table_columns_probe(c, "grape_t_repo_credentials")
+        if probe_error:
+            state = {"ready": False, "missing": [], "probe_ok": False, "error": probe_error}
+        else:
+            missing = [col for col in _RC_CONTRACT_COLUMNS if col not in present]
+            state = {"ready": not missing, "missing": missing, "probe_ok": True}
+    except Exception as _e:  # noqa: BLE001 - 探测失败不拦截读路径
+        state = {"ready": False, "missing": [], "probe_ok": False, "error": str(_e)}
+        log.warning(f"insight: rc schema probe failed: {_e}")
+    _rc_schema_state = state
+    return state
+
+
 def _invalidate_token_resolve_cache(repo_key: str) -> None:
     """Issue #3740：rc 写路径失效 kernel 的 RepoBotToken 解析缓存。
 
@@ -219,6 +262,35 @@ def repo_credential_value(repo_key: str, cred_type: str) -> str:
 def repo_credential_meta(repo_key: str, cred_type: str) -> tuple | None:
     """读 (value, 行 id) 一次查询（value 与审计锚点同事务一致）；无行返回 None。"""
     return read_one_any("repo_cred_value_id", (repo_key, cred_type))
+
+
+#: 批量读单次最多带多少个 repo_key（IN 列表上限；与列表接口一页 ≤500 对齐）
+_BULK_IN_LIMIT = 500
+
+
+def repo_credential_values_map(repo_keys, cred_type: str) -> dict[str, str]:
+    """批量读多仓同一凭据类型的值：``{repo_key: value}``（缺行不在字典里）。
+
+    列表页此前逐仓 ``repo_credential_value`` 读到期日，N 个仓 = N 次查库（CS4-13）。
+    仓库键按 ``_BULK_IN_LIMIT`` 分块执行 ``IN`` 查询取回全部，占位符按实际键数
+    生成、值全部走参数绑定。
+    """
+    keys = [str(k) for k in dict.fromkeys(repo_keys or []) if k]
+    if not keys:
+        return {}
+    out: dict[str, str] = {}
+    for start in range(0, len(keys), _BULK_IN_LIMIT):
+        chunk = keys[start:start + _BULK_IN_LIMIT]
+        marks = ",".join("?" for _ in chunk)
+        with _any_cursor() as c:
+            rows = c.execute(
+                "SELECT repo_key, value FROM grape_t_repo_credentials "
+                f"WHERE cred_type=? AND repo_key IN ({marks})",
+                (cred_type, *chunk),
+            ).fetchall() or []
+        for r in rows:
+            out[str(r[0])] = str(r[1] or "")
+    return out
 
 
 def set_repo_credential_derived_from(cred_id: str, derived_from: str) -> int:
@@ -441,14 +513,15 @@ def rollup_dim_keys(exclude: str = "global") -> list[str]:
     return [r[0] for r in read_all_any("rollup_dim_keys", (exclude,))]
 
 
-__all__ += ["list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
+__all__ += ["repo_credential_schema_ready", "reset_rc_schema_probe",
+            "list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
             "rollup_dim_keys", "record_api_latency_any",
             "repo_credential_value", "repo_credential_meta", "upsert_repo_credential_value",
             "upsert_repo_credentials",
             "clear_repo_credential_value", "any_repo_credential", "repo_keys_sharing_value",
             "repo_keys_with_nonempty_credential",
             "list_repo_credentials_with_nonempty_value", "update_repo_credential_values",
-            "list_repo_credentials_without_id", "list_usage_detail_window"]
+            "list_repo_credentials_without_id", "list_usage_detail_window", "USAGE_DETAIL_COLS"]
 
 
 # ---------- 观测表聚合（obs_llm_usage 归 insight）----------
@@ -478,23 +551,29 @@ def aggregate_llm_usage(engine_ids: list[int]) -> list[tuple]:
 #   ① 本域明细窗口读（本函数）；② runtime public `task_issue_ids()` 批量取映射；
 #   ③ 调用方在 Python 内连接补 issue_id（缺失即 LEFT JOIN 的 NULL 侧）。
 #
-# 列序与原宽 SQL 的 `u.*` 侧逐字一致（task_id..cost_usd）；`?` 占位符，双方言同一文本。
+# 列序即 `USAGE_DETAIL_COLS`（读方按同一常量取键名，不在别处重排）；`?` 占位符，双方言同一文本。
+# 首列 `id` 是分页游标（PK，插入序单调）：LIMIT 只是页大小，截断顺序由 ORDER BY 定死。
 
-_USAGE_DETAIL_SQL = (
-    "SELECT task_id, agent_type, engine_id, repo_key, run_kind, run_id, created_at, "
-    "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, "
-    "cost_usd FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
+USAGE_DETAIL_COLS: tuple[str, ...] = (
+    "id", "task_id", "agent_type", "engine_id", "repo_key", "run_kind", "run_id", "created_at",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+    "cost_usd")
+
+_USAGE_DETAIL_SQL = ("SELECT " + ", ".join(USAGE_DETAIL_COLS) +
+                     " FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
 
 
 def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engine_ids=None,
-                             task_id: str = "", limit: int = 20000) -> list[tuple]:
+                             task_id: str = "", limit: int = 20000, after_id: int = 0) -> list[tuple]:
     """窗口内 LLM 用量明细（不含 issue_id，见本节头注释）。
 
-    过滤口径与原 `tokens._scope` 逐字一致：
+    过滤口径与 `tokens._scope` 一致：
     - `repo_keys` / `engine_ids` 两组谓词**OR** 连接并整体加括号；两组皆空 → 不过滤（L2）；
-    - `engine_ids` 里的假值（0/空串）丢弃（原实现 `[int(x) for x in ids if x]` 同口径），
-      `repo_keys` 保留调用方给出的全部候选（原实现只判 `if keys`，不逐项过滤）；
-    - `task_id` 非空 → 追加等值过滤；`limit` 恒附加（原 SQL 末尾 `LIMIT ?`）。
+    - `engine_ids` 里的假值（0/空串）丢弃，`repo_keys` 保留调用方给出的全部候选（不逐项过滤）；
+    - `task_id` 非空 → 追加等值过滤；`after_id` 非零 → 键集游标 `id > ?`（AND，不并入
+      repo/engine 的 OR 组），供调用方分页取尽窗口；
+    - `limit` 恒附加（页大小）；末尾 `ORDER BY id ASC` 使截断面确定（无序截断会按存储顺序
+      丢弃任意行）。
     """
     conds: list[str] = []
     args: list = [start_lo, start_hi]
@@ -514,7 +593,10 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
     if task_id:
         sql += " AND task_id = ?"
         args.append(str(task_id))
-    sql += " LIMIT ?"
+    if int(after_id) > 0:
+        sql += " AND id > ?"
+        args.append(int(after_id))
+    sql += " ORDER BY id ASC LIMIT ?"
     args.append(max(1, int(limit)))
     with _any_cursor() as c:
         c.execute(sql, tuple(args))
@@ -636,6 +718,22 @@ def record_no_progress_scan_failure() -> None:
     return _impl()
 
 
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """停摆重派计数（runtime scheduler → insight Prometheus 指标，Issue #6792）。"""
+    from src.domains.insight.observability import (
+        record_no_progress_redispatch as _impl,
+    )
+    return _impl(engine_switched)
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新停摆重派成功率 Gauge（Issue #6792）。"""
+    from src.domains.insight.observability import (
+        set_no_progress_redispatch_success_ratio as _impl,
+    )
+    return _impl(ratio)
+
+
 def record_llm_usage(provider: str, model: str, input_tokens: int, output_tokens: int,
                      cache_tokens: int = 0) -> None:
     """Prometheus 侧 LLM token 埋点（与用量台账同源）。"""
@@ -649,11 +747,44 @@ def record_usage(task_id: str, usages, source: str = "report", run_kind: str = "
     from src.domains.insight.observability.llm_usage import record_usage as _impl
     return _impl(task_id, usages, source=source, run_kind=run_kind, run_id=run_id, attr=attr)
 
+def record_broker_usage(task_id: str, events) -> int:
+    """llm-broker 数据面 meter 网络事实行写入（契约 §7 v1）；异常内吞不上抛。
+
+    跨域入口（runtime 域 embedded 数据面直调本函数，external 经控制面
+    /api/runtime/llm-broker/usage 端点同函数落库——两档同一路径）。
+    """
+    from src.domains.insight.observability.llm_usage import record_broker_usage as _impl
+    return _impl(task_id, events)
+
+
+def record_broker_ctrl(task_id: str, result: str, node_id: str = "", ticket_fp: str = "",
+                       key_fp: str = "", remote_ip: str = "", http_status: int = 0) -> bool:
+    """LLM broker 控制面调用审计（阶段 1 加固）。
+
+    返回 True=已落库；False=失败（实现内记 ERROR + 计数，不静默）。
+    审计不得影响端点可用性，因此不向上抛。
+    """
+    from src.domains.insight.observability.broker_ctrl_audit import safe_record
+    return safe_record(task_id=task_id, result=result, node_id=node_id, ticket_fp=ticket_fp,
+                       key_fp=key_fp, remote_ip=remote_ip, http_status=http_status)
+
 
 def task_model_summary(task_id: str, runtime_id: int = 0) -> dict:
     """任务执行模型的统一取值口径（用量优先、配置模型回落、皆空 unknown）。"""
     from src.domains.insight.observability.llm_usage import task_model_summary as _impl
     return _impl(task_id, runtime_id)
+
+
+def effective_model(m_key: Any, m_raw: Any = "") -> str:
+    """读取侧统一模型名口径：model_key 无效（空/unknown）回落 model_raw，仍无效归一 unknown。"""
+    from src.domains.insight.observability.llm_usage import effective_model as _impl
+    return _impl(m_key, m_raw)
+
+
+def model_unknown() -> str:
+    """模型名缺失/无效的哨兵值（写侧归一与 effective_model 共用，Issue #6456）。"""
+    from src.domains.insight.observability.llm_usage import MODEL_UNKNOWN as _impl
+    return _impl
 
 
 def master_usage_for_task(task_id: str, engine: str, cwd: str = "", session_id: str = "",
@@ -685,9 +816,11 @@ def new_run_id(prefix: str) -> str:
 __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_enqueued", "record_task_dispatched", "record_task_terminal",
             "record_task_failed", "record_no_progress_scan_failure",
+            "record_no_progress_redispatch",
+            "set_no_progress_redispatch_success_ratio",
             "record_llm_usage", "record_usage",
             "record_repo_dispatch_lease_wait", "record_repo_dispatch_busy",
-            "task_model_summary", "master_usage_for_task", "master_run", "new_run_id"]
+            "task_model_summary", "effective_model", "model_unknown", "master_usage_for_task", "master_run", "new_run_id"]
 
 
 # ===== observability 观测面（告警/循环/缺口/事件视图/指标序列/SLO/日志/注册表）=====

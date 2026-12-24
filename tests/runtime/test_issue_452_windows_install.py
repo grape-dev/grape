@@ -10,6 +10,7 @@
 """
 import os
 import sys
+import subprocess
 import tempfile
 import importlib
 
@@ -265,36 +266,14 @@ class TestPyprojectDeps:
             assert dep in content, f"pyproject.toml 应在 optional-dependencies 中包含 {dep}"
 
 
-class TestStartPs1:
-    """P1: start.ps1 Windows 启动脚本测试"""
-
-    def test_start_ps1_exists(self):
-        """start.ps1 存在"""
-        path = os.path.join(_PROJECT_ROOT, "start.ps1")
-        assert os.path.exists(path), "start.ps1 应存在"
-
-    def test_start_ps1_has_venv_creation(self):
-        """start.ps1 包含虚拟环境创建逻辑"""
-        path = os.path.join(_PROJECT_ROOT, "start.ps1")
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-        assert "venv" in content, "start.ps1 应包含 venv 创建"
-        # start.ps1 uses venv python directly rather than Activate.ps1
-        assert "VenvPython" in content or "Activate" in content, "start.ps1 应使用 venv python"
-
-    def test_start_ps1_has_env_copy(self):
-        """start.ps1 包含 .env.example 复制逻辑"""
-        path = os.path.join(_PROJECT_ROOT, "start.ps1")
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-        assert ".env.example" in content or "env.example" in content
-
-    def test_start_ps1_has_doctor(self):
-        """start.ps1 包含 doctor.py 自检调用"""
-        path = os.path.join(_PROJECT_ROOT, "start.ps1")
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-        assert "doctor" in content, "start.ps1 应调用 doctor.py"
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher")
+def test_windows_launcher_forwards_help(tmp_path):
+    result = subprocess.run(
+        [os.path.join(_PROJECT_ROOT, "start.bat"), "--help"],
+        cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"--skip-doctor" in result.stdout
 
 
 class TestDockerfileFix:
@@ -325,7 +304,7 @@ class TestReadmeCrossPlatform:
         path = os.path.join(_PROJECT_ROOT, "README.md")
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
-        assert "PowerShell" in content or "start.ps1" in content, "README 应包含 Windows 指引"
+        assert "PowerShell" in content or "quickstart.py" in content, "README 应包含 Windows 指引"
 
     def test_readme_has_venv(self):
         """README.md 包含虚拟环境指引"""
@@ -346,7 +325,7 @@ class TestReadmeCrossPlatform:
         path = os.path.join(_PROJECT_ROOT, "README.zh.md")
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
-        assert "PowerShell" in content or "start.ps1" in content, "README.zh.md 应包含 Windows 指引"
+        assert "PowerShell" in content or "quickstart.py" in content, "README.zh.md 应包含 Windows 指引"
 
     def test_readme_has_version_matrix(self):
         """README.md 包含 Python 版本矩阵"""

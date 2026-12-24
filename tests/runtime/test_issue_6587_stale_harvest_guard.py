@@ -223,7 +223,7 @@ class TestHarvestHoldIntegration:
 
     def test_reconcile_suspends_instead_of_failing(self, monkeypatch):
         from src.kernel.session_manager import db, db_lock
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
         self._clean()
         try:
@@ -270,7 +270,7 @@ class TestReceiptDoesNotMaskFailed:
 
     def test_failed_backfill_survives_receipt(self):
         from src.kernel.session_manager import db, db_lock
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.pipeline_failure_notify import record_terminal_receipt
         from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
         self._clean()

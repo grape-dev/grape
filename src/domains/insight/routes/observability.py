@@ -9,12 +9,13 @@
 2. **不提供平台基础设施接口**：DB 连接池、慢查询、主机拓扑、全租户数据一律不给，
    归 admin 健康中心（L2）。L1 只看用户自己的资产。
 """
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel
 
-from src.api.deps import require_org_member
+from src.api.deps import require_org_admin, require_org_member
 
 # 认证依赖走 owner 域 public（原 import runtime.routes.runtime 内部函数）
 from src.domains.runtime import public as _rt_auth
@@ -54,6 +55,89 @@ def obs_overview(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "overview failed"})
 
 @router.get(
+    "/queue-triage",
+    operation_id="obs_queue_triage",
+    summary="Queue triage: waiting tasks timeline + idle runtimes",
+    description=(
+        "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns "
+        "waiting tasks (queued/dispatched, not yet started) with their four-point timeline "
+        "(enqueued / queue baseline / session created / task started) and derived "
+        "queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' "
+        "correlation. Results are restricted to repositories visible to the caller; an "
+        "out-of-scope ?repo returns 404."
+    ),
+)
+def obs_queue_triage(
+    repo: str = "",
+    wait_threshold_seconds: int | None = None,
+    no_session_timeout_seconds: int | None = None,
+    idle_threshold_seconds: int | None = None,
+    limit: int | None = None,
+    user: dict = Depends(require_org_member),
+):
+    """排队体检：等待任务时间线 + 空闲引擎（runtime 空闲但任务排队）。
+
+    可见性口径与 /overview 同源（``overview._scope_keys``）：越权仓库 404，
+    可见范围为空直接返回空结果，不降级为全量。
+    """
+    from src.domains.insight.observability.overview import (
+        RepoNotVisible, _scope_keys, is_personal_scope,
+    )
+    from src.domains.runtime import public as _rt_public
+    # Issue #4471 复审 F5：未显式传阈值时取 sweeper 同源 env（显式 query 仍可覆盖），
+    # 避免面板默认 breached 写死 900/600 与已调低的 sweeper/告警口径分叉。
+    if wait_threshold_seconds is None or no_session_timeout_seconds is None:
+        _tw, _tn = _rt_public.waiting_claim_thresholds()
+        if wait_threshold_seconds is None:
+            wait_threshold_seconds = _tw
+        if no_session_timeout_seconds is None:
+            no_session_timeout_seconds = _tn
+    # Issue #4471 复审 F1：idle 阈值同样取同源 env（显式 query 仍可覆盖）。
+    if idle_threshold_seconds is None:
+        idle_threshold_seconds = _rt_public.idle_engine_threshold()
+    try:
+        keys = _scope_keys(user, repo)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    if not keys:
+        return {
+            "generated_at": "", "wait_threshold_seconds": int(wait_threshold_seconds),
+            "no_session_timeout_seconds": int(no_session_timeout_seconds),
+            "idle_threshold_seconds": int(idle_threshold_seconds),
+            "repo_keys_truncated": False,
+            "repo_keys_total": 0,
+            "summary": {"waiting_total": 0, "breached_total": 0, "idle_runtimes": 0,
+                        "waiting_while_idle": 0},
+            "waiting": [], "idle_runtimes": [], "waiting_while_idle": [],
+        }
+    _org_id = str(user.get("org_id") or "")
+    _is_personal = is_personal_scope(_org_id)
+    # 复审 F1/B2: 可见仓库截断上界具名常量(waiting_claim.REPO_KEYS_CAP,
+    # <undecided: 可见仓库数量分布 p95 实测定值>), 截断对调用方显式可见——
+    # 回显 repo_keys_truncated 与 repo_keys_total, 静默漏仓正是 #4471 要治的形态。
+    from src.domains.runtime.engine.waiting_claim import (
+        REPO_KEYS_CAP, TRIAGE_LIMIT_DEFAULT, TRIAGE_LIMIT_MAX)
+    _truncated = len(keys) > REPO_KEYS_CAP
+    _limit_val = max(1, min(int(limit or TRIAGE_LIMIT_DEFAULT), TRIAGE_LIMIT_MAX))
+    try:
+        resp = _rt_public.queue_triage(
+            repo_keys=keys[:REPO_KEYS_CAP],
+            wait_threshold_seconds=int(wait_threshold_seconds),
+            no_session_timeout_seconds=int(no_session_timeout_seconds),
+            idle_threshold_seconds=int(idle_threshold_seconds),
+            limit=_limit_val,
+            org_id=_org_id, personal_org=_is_personal,
+            uname=str(user.get("username") or ""),
+        )
+        resp["repo_keys_truncated"] = _truncated
+        resp["repo_keys_total"] = len(keys)
+        return resp
+    except Exception as e:
+        log.warning(f"obs/queue-triage failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "queue triage failed"})
+
+
+@router.get(
     "/alerts",
     operation_id="obs_alerts",
     summary="Observability alerts (banner + panel)",
@@ -74,12 +158,10 @@ def obs_alerts(
     from src.domains.insight.observability import alerts as alerts_mod
     try:
         _limit = max(1, min(int(limit or 50), 200))
-        # 口径：`events` 按请求参数分页/筛选；`summary` 是**独立的 firing 计数**（固定 status='firing'，
-        # 不受 `?status=` / `?limit=` 影响），两者共用同一份可见范围（`alerts._event_scope`）。
-        # 否则 `?status=resolved` 会把横幅打成"当前无告警"，`?limit=10` 会把 12 条告警报成 10 条。
+        _scope = alerts_mod.alert_scope(user, repo)
         return {
-            "summary": alerts_mod.firing_summary(user, repo=repo),
-            "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
+            "summary": alerts_mod.firing_summary(user, repo=repo, scope=_scope),
+            "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo, scope=_scope),
             "rules": alerts_mod.list_rules(level="user"),
         }
     except RepoNotVisible:
@@ -96,6 +178,7 @@ def obs_alerts(
                  "is still recorded). Only events on the caller's visible repositories can be "
                  "silenced; anything else returns 404."),
 )
+@audited
 def obs_alert_silence(
     event_id: int,
     minutes: int = 60,
@@ -113,10 +196,11 @@ def obs_alert_silence(
     summary="Enable/disable an alert rule",
     description="Enable or disable a user-facing alert rule.",
 )
+@audited
 def obs_alert_rule_toggle(
     rule_id: int,
     enabled: bool = True,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     # 只允许操作 level='user' 的规则（平台级规则属 L2）
@@ -133,10 +217,11 @@ def obs_alert_rule_toggle(
     summary="Update an alert rule threshold",
     description="Update the threshold of a user-facing alert rule.",
 )
+@audited
 def obs_alert_rule_threshold(
     rule_id: int,
     threshold: float,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -154,10 +239,11 @@ def obs_alert_rule_threshold(
                  "Comma-separated: 'feishu' (private message via the recipient's own chat bot), "
                  "'webhook' (OBS_ALERT_WEBHOOK_URL). Empty = record only, never push."),
 )
+@audited
 def obs_alert_rule_notify(
     rule_id: int,
     channels: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -181,6 +267,7 @@ def obs_alert_rule_notify(
                  "so the notification channel can be verified end to end. Returns reason=no_open_id / "
                  "no_bot / send_failed when it cannot be delivered."),
 )
+@audited
 async def obs_alert_test_notify(user: dict = Depends(require_org_member)):
     from src.domains.insight.observability import alerts as alerts_mod
     try:
@@ -188,6 +275,56 @@ async def obs_alert_test_notify(user: dict = Depends(require_org_member)):
     except Exception as e:
         log.warning(f"obs/alerts/test-notify failed user={user.get('id')}: {e}")
         return {"ok": False, "reason": "exception", "message": str(e)}
+
+class SerialPRReleaseBody(BaseModel):
+    repo: str
+    pr_number: int
+    reason: str = ""
+
+@router.post(
+    "/alerts/serial-pr/release",
+    operation_id="obs_alert_serial_pr_release",
+    summary="Manually release a blocked serial PR",
+    description=(
+        "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only "
+        "repositories visible to the caller can be released (404 otherwise), and only "
+        "PRs currently in the blocked state are accepted (404); invalid arguments return "
+        "400 and a failed release write returns 5xx. The PR is "
+        "excluded from the blocked metrics for the release TTL "
+        "(GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events "
+        "are resolved immediately, and the release is audited (who/when/why). Returns the "
+        "repository's blocked count before and after the release."
+    ),
+)
+def obs_alert_serial_pr_release(body: SerialPRReleaseBody,
+                                user: dict = Depends(require_org_member)):
+    from src.domains.insight.observability import alerts as alerts_mod
+    from src.domains.insight.observability.overview import visible_repo_keys
+    from src.domains.runtime import public as runtime_public
+    from src.kernel.repo_key import to_repo_key
+
+    rk = to_repo_key(str(body.repo or ""))
+    if rk not in set(visible_repo_keys(user)):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    res = runtime_public.serial_pr_manual_release(
+        rk, int(body.pr_number or 0),
+        released_by=str(user.get("username") or ""), reason=str(body.reason or ""))
+    if not res.get("ok"):
+        reason = str(res.get("reason") or "")
+        if reason == "bad_request":
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "bad request"})
+        if reason == "pr_not_blocked":
+            raise HTTPException(status_code=404,
+                                detail={"code": 404, "message": "pr not found or not blocked"})
+        # write_failed / metrics_unavailable 属服务端故障，不是「PR 不存在」
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "release failed"})
+    resolved_n = alerts_mod.resolve_serial_pr_events(rk)
+    return {"ok": True, "repo": rk, "pr_number": int(body.pr_number or 0),
+            "blocked_before": res.get("blocked_before"),
+            "blocked_after": res.get("blocked_after"),
+            "already_released": bool(res.get("already_released")),
+            "resolved_events": resolved_n}
+
 
 class LogRecordBody(BaseModel):
     ts: str = ""
@@ -247,8 +384,9 @@ def obs_logs_ingest(body: LogIngestBody, credential_id: int = Depends(_require_c
     description=(
         "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted "
         "to repositories visible to the caller; rows without repository context (process/platform "
-        "logs) are never returned here. Filters: level, source, repo, task_id, trace_id, keyword, "
-        "time range; newest first."
+        "logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, "
+        "trace_id, keyword, time range; newest first. Rows without a task/engine key carry "
+        "task_id=null / runtime_id=null."
     ),
 )
 def obs_logs(
@@ -256,6 +394,7 @@ def obs_logs(
     source: str = "",
     repo: str = "",
     task_id: str = "",
+    runtime_id: int = 0,
     trace_id: str = "",
     q: str = "",
     since: str = "",
@@ -265,10 +404,13 @@ def obs_logs(
     user: dict = Depends(require_org_member),
 ):
     from src.domains.insight.observability import logs as logs_mod
+    from src.domains.insight.observability.time_window import InvalidTimeRange
     try:
         return logs_mod.query(user, level=level, source=source, repo=repo, task_id=task_id,
-                              trace_id=trace_id, q=q, since=since, until=until,
-                              limit=limit, offset=offset)
+                              runtime_id=runtime_id, trace_id=trace_id, q=q,
+                              since=since, until=until, limit=limit, offset=offset)
+    except InvalidTimeRange as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     except RepoNotVisible:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except Exception as e:
@@ -346,7 +488,7 @@ def obs_trace_by_issue(
 )
 def obs_trace_stamp(user: dict = Depends(require_org_member)):
     from src.domains.insight.observability import trace as trace_mod
-    n = trace_mod.stamp_missing()
+    n = trace_mod.stamp_missing(trigger="manual", op="manual_stamp")
     return {"ok": True, "stamped": n}
 
 @router.get(
@@ -415,6 +557,83 @@ def obs_runtime_history(
     return data
 
 @router.get(
+    "/lock-hold",
+    operation_id="obs_lock_hold",
+    summary="db lock hold windows (10min buckets, p95/p99/over-threshold)",
+    description=(
+        "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): "
+        "per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and "
+        "holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. "
+        "Series is regression-consistent with the watchdog log samples of the same owner."
+    ),
+)
+def obs_lock_hold(
+    owner: str = "",
+    service: str = "",
+    hours: int = 6,
+    user: dict = Depends(require_org_member),
+):
+    from datetime import datetime, timedelta, timezone
+    from src.domains.insight.observability import metric_rollup
+    from src.domains.insight.observability.alert_policy import (
+        JOINT_LOCK_OVER_S,
+    )
+    try:
+        span = max(1, min(int(hours or 6), 24 * 40))
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=span)
+        rows = metric_rollup.lock_hold_windows(start, end, owner=owner, service=service)
+        return {"window_hours": span, "owner": owner, "service": service,
+                "threshold_hold_s": JOINT_LOCK_OVER_S,
+                "rows": rows, "total": len(rows)}
+    except Exception as e:
+        log.warning(f"obs/lock-hold failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "lock-hold failed"})
+
+
+class IncidentIssueBody(BaseModel):
+    dedup_key: str
+    issue_url: str
+
+
+@router.post(
+    "/incident-issue",
+    operation_id="obs_incident_issue_register",
+    summary="Register the issue covering an incident",
+    description=(
+        "Attach the link of the issue that already covers this incident to the incident "
+        "ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows "
+        "inside the 6h family window, so subsequent joint alerts and fallback filing reuse it "
+        "instead of prompting a duplicate issue. Unknown dedup_key returns 404."
+    ),
+)
+def obs_incident_issue_register(
+    payload: IncidentIssueBody,
+    user: dict = Depends(require_org_member),
+):
+    from src.domains.insight.observability import alerts as alerts_mod
+    try:
+        updated = alerts_mod.register_incident_issue(payload.dedup_key, payload.issue_url)
+    except Exception as e:
+        log.warning(f"obs/incident-issue failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "incident-issue failed"})
+    if not updated:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "incident not found"})
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _mgmt_public.log_audit(
+            "obs_incident_issue_register",
+            user_id=user.get("id") or user.get("user_id") or 0,
+            operator_id=user.get("id") or user.get("user_id") or 0,
+            detail={"dedup_key": payload.dedup_key, "issue_url": payload.issue_url,
+                    "updated_rows": int(updated)},
+        )
+    except Exception as audit_exc:
+        log.warning(f"obs/incident-issue audit failed dedup_key={payload.dedup_key}: {audit_exc}")
+    return {"ok": True, "dedup_key": payload.dedup_key, "updated": updated}
+
+
+@router.get(
     "/events",
     operation_id="obs_events",
     summary="Unified event view (multi-source)",
@@ -459,6 +678,70 @@ def obs_events(
     except Exception as e:
         log.warning(f"obs/events failed user={user.get('id')}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "events failed"})
+
+
+@router.get(
+    "/pr-family",
+    operation_id="obs_pr_family",
+    summary="Error-family PR patrol (read-only)",
+    description=(
+        "Issue #6727: read-only patrol correlating error-family issue -> fix PR -> "
+        "promotion PR (dev-* -> dev). Returns a fixed-column table "
+        "(issue/pr/base/head/age/blocking_codes/parent_pr/needs_action_by), promotion PRs "
+        "singled out, and alert rows where only the parent PR escalates (children are "
+        "annotated blocked-on-parent). Idempotent, no write side effects. Scope restricted "
+        "to the caller's visible repositories; an out-of-scope ?repo returns 404."
+    ),
+)
+def obs_pr_family(
+    repo: str = "",
+    age_hours: float = 0,
+    promotion_age_hours: float = 0,
+    user: dict = Depends(require_org_member),
+):
+    """错误族 PR 滞留巡检（只读）。age 阈值缺省取环境配置（默认 24h）。"""
+    from src.domains.insight.observability import pr_family
+    from src.domains.insight.observability.overview import RepoNotVisible
+
+    try:
+        return pr_family.patrol(
+            user, repo=repo,
+            age_hours=age_hours if age_hours > 0 else None,
+            promotion_age_hours=promotion_age_hours if promotion_age_hours > 0 else None)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/pr-family failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "pr-family failed"})
+
+
+@router.get(
+    "/pr-family/recurrence",
+    operation_id="obs_pr_family_recurrence",
+    summary="Error-family recurrence check before filing an issue (read-only)",
+    description=(
+        "Issue #6727: read-only pre-filing check. Given an existing family issue and its "
+        "repository, returns the existing issue number plus in-flight (not yet merged) PR "
+        "numbers with create_new=false — backfill the existing issue instead of filing a "
+        "new one. Reuses the patrol's in-flight PR query; no write side effects."
+    ),
+)
+def obs_pr_family_recurrence(
+    repo: str = "",
+    issue: str = "",
+    user: dict = Depends(require_org_member),
+):
+    """建单前复发判定（只读）：存量单在途 PR 未合入 → 不新建。"""
+    from src.domains.insight.observability import pr_family
+    from src.domains.insight.observability.overview import RepoNotVisible
+
+    try:
+        return pr_family.recurrence_check(user, repo=repo, issue=issue)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/pr-family/recurrence failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "recurrence failed"})
 
 @router.get(
     "/events/failed-result-gap",
@@ -743,12 +1026,15 @@ def obs_plugin_calls(
     """插件调用明细（plugin_audit.query 直出：组合筛选 + facets + 分页）。"""
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
+    from src.domains.insight.observability.time_window import InvalidTimeRange
     try:
         return pa.query(user, plugin=plugin, command=command, adapter=adapter,
                         outcome=outcome, repo=repo, task_id=task_id, q=q,
                         since=since, until=until,
                         duration_min=duration_min, duration_max=duration_max,
                         limit=limit, offset=offset)
+    except InvalidTimeRange as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     except RepoNotVisible:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except Exception as e:

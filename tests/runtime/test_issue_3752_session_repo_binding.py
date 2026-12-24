@@ -153,6 +153,7 @@ class TestEnvInjection:
              "issue_id": "#15", "worktree_dir": foreign}, env, "p")
         assert env["GRAPE_GIT_WRITABLE"] == "false"
         assert env["GRAPE_GIT_DIR"] == ""
+        assert env["GRAPE_WORKTREE_DIR"] == ""
         assert env[repogit.REPO_MISMATCH_ENV] == "true"
         assert env[repogit.REPO_MISMATCH_EXPECTED_ENV] == "github:yangaiwu/hello_kimi"
         assert env[repogit.REPO_MISMATCH_ACTUAL_ENV] == "grape-dev/grape"

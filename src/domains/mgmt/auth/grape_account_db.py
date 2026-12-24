@@ -332,6 +332,31 @@ def get_grape_account_by_id(user_id: str) -> "dict | None":
         return None
     return _row_to_account(row)
 
+
+def get_grape_account_by_id_read(user_id: str) -> "dict | None":
+    """按 ID 查询 Grape 账号（只读免锁通道）。
+
+    请求读路径用本函数，避免长事务持 ``db_lock`` 时把只读请求一起排队。写事务内
+    需同事务可见性的调用仍用 :func:`get_grape_account_by_id`。
+    """
+    try:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute(
+                "SELECT id, username, email, password_hash, nickname, avatar_url, "
+                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
+                "email_is_placeholder, created_by_oauth "
+                "FROM grape_accounts WHERE id=?",
+                (user_id,),
+            )
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"Get grape account (read) failed: {e}")
+        return None
+    if not row:
+        return None
+    return _row_to_account(row)
+
 def get_grape_account_by_username(username: str, strict: bool = False) -> "dict | None":
     """按用户名查询 Grape 账号。
 
@@ -779,7 +804,7 @@ def get_user_identities(grape_user_id: str, strict: bool = False) -> list[dict]:
             raise
         return []
 
-def list_platform_links(grape_user_id: str, strict: bool = False) -> list[dict]:
+def list_platform_links(grape_user_id: str, strict: bool = False, read_only: bool = False) -> list[dict]:
     """用户在各平台的标识统一视图 = 身份行 ∪ 凭据域 `<p>_pat`（A 批裁定）。
 
     对象模型（2026-11-13 用户拍板）：PAT 是「仓库执行凭据」，不是身份绑定——
@@ -799,6 +824,10 @@ def list_platform_links(grape_user_id: str, strict: bool = False) -> list[dict]:
     strict（2026-11-18）：三个来源扫描内部都吞异常（容错语义不变）；strict=True
     时改成"任一来源扫描失败就抛错"，供破坏性写路径（_prune_dangling_links）把
     "读不出来"与"确实没有"区分开——否则缺了来源的并集会误导剪枝逻辑。
+
+    read_only（Issue #7401）：请求只读路径传 True，凭据域改走免锁只读通道，避免
+    mine 等读接口在长事务持 ``db_lock`` 时排队。写事务内需同事务可见性的调用保持
+    默认 False。
     """
     out: list[dict] = []
     seen: set = set()
@@ -845,7 +874,7 @@ def list_platform_links(grape_user_id: str, strict: bool = False) -> list[dict]:
         from src.domains.mgmt.user.db import get_credentials
         # include_unreadable=True（2026-11-18）：密文解不开的行不能再当"没配"——
         # 那会把"配置坏了，请重配"渲染成"你绑的不是代码托管平台"，并把整块列表打回引导页。
-        for cred in get_credentials(grape_user_id, include_unreadable=True):
+        for cred in get_credentials(grape_user_id, include_unreadable=True, read_only=read_only):
             provider = str(cred.get("provider") or "")
             kind = str(cred.get("kind") or "")
             if kind:

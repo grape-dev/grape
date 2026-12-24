@@ -99,7 +99,7 @@ _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed
 
 
 def test_pending_review_when_all_nodes_completed():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events(_ALL_COMPLETED)
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -115,7 +115,7 @@ def test_pending_review_when_all_nodes_completed():
 
 
 def test_failed_node_falls_back_pending_review():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events({**_ALL_COMPLETED, "qa": "failed"})
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -129,7 +129,7 @@ def test_failed_node_falls_back_pending_review():
 
 
 def test_running_event_noop():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events({**_ALL_COMPLETED, "sre": "running"})
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -140,7 +140,7 @@ def test_running_event_noop():
 
 
 def test_pending_review_status_not_auto_finalized():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     # Issue #1599：set_issue_stage 推进阶段时会清理 pending_review 漂移，
     # 此用例直接构造「stage=sre + status=pending_review」的显式待审核行，验证自动结单守卫。
     _seed(status="processing", stage="sre")
@@ -157,7 +157,7 @@ def test_pending_review_status_not_auto_finalized():
 
 
 def test_middle_node_not_finalized():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="qa")
     _seed_events({**_ALL_COMPLETED, "sre": "pending"})
     _res = finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "qa", source="test")
@@ -166,7 +166,7 @@ def test_middle_node_not_finalized():
 
 
 def test_terminal_idempotent():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="completed", stage="done")
     _seed_events(_ALL_COMPLETED)
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -177,7 +177,7 @@ def test_terminal_idempotent():
 
 
 def test_pr_pseudo_issue_id_noop():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _res = finalize_issue_to_pending_review(_REPO, "#pr_123_scene_x", "sre", source="test")
     assert _res == "noop:not_issue", _res
 
@@ -200,7 +200,7 @@ def _seed_github_mirror():
 
 def test_no_vcs_close_on_last_node_with_github_mirror():
     """人工闸：末节点收尾不再关 VCS Issue（GitCode 与 GitHub 镜像都不动）。"""
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed_github_mirror()
     try:
         _seed(status="processing", stage="sre")
@@ -222,7 +222,7 @@ def test_no_vcs_close_on_last_node_with_github_mirror():
 
 def test_no_vcs_close_single_repo():
     """无镜像时也不关 GitCode 本仓（关闭动作只归人工 confirm-done）。"""
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events(_ALL_COMPLETED)
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -236,7 +236,7 @@ def test_no_vcs_close_single_repo():
 
 def test_misconfigured_next_not_treated_as_last_node():
     """Suggestion: next 指向不存在节点（配置笔误）→ 判非末节点，不触发自动结单。"""
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events(_ALL_COMPLETED)
     _bad_cfg = {"nodes": [
@@ -244,7 +244,7 @@ def test_misconfigured_next_not_treated_as_last_node():
         {"id": "coding", "next": "qa"}, {"id": "qa", "next": "sre"},
         {"id": "sre", "next": "dn"},   # 笔误：指向不存在节点
     ]}
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_bad_cfg):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_bad_cfg):
         _res = finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
         assert _res == "noop:not_last_node", _res
     assert _issue_row()[0] == "processing"
@@ -252,7 +252,7 @@ def test_misconfigured_next_not_treated_as_last_node():
 
 def test_terminal_compensates_stage_alignment():
     """Suggestion: status=completed 但 stage 未对齐 → 后续事件读 status 反向对齐 stage=done。"""
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="completed", stage="sre")   # 模拟 set_issue_stage 历史失败残留
     _seed_events(_ALL_COMPLETED)
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -278,7 +278,7 @@ def test_dedup_leftover_after_all_completed_still_finalizes(real_form, leftover_
     「最新事件」会把 sre 覆盖成 skipped → noop:node_pending:sre，末节点完成也无法
     进入待人工确认。兼容 events.issue_id 带/不带 `#` 两种历史形态。
     """
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _seed_events(_ALL_COMPLETED, issue_id=real_form)
     _seed_dedup_leftover(leftover_form, agent_type="sre")
@@ -294,7 +294,7 @@ def test_dedup_leftover_after_all_completed_still_finalizes(real_form, leftover_
 
 def test_dedup_leftover_alone_does_not_count_as_completed():
     """对照：节点只有 skipped 留痕（无真实完成事件）时仍视为未完成 → noop。"""
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed(status="processing", stage="sre")
     _events = {k: v for k, v in _ALL_COMPLETED.items() if k != "sre"}
     _seed_events(_events)

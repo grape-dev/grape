@@ -85,7 +85,7 @@ def install_mock_db(monkeypatch, mock_db):
         "src.kernel.session_manager",
         "src.api.session_store",
         "src.domains.runtime.pipeline.event_pipeline",
-        "src.api.event_store",
+        "src.domains.runtime.event_store",
         "src.domains.mgmt.routes.feishu_onboard",
         "src.domains.mgmt.routes.grape_auth",
         "src.domains.mgmt.user.db",

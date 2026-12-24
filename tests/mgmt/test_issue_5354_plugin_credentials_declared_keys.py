@@ -32,7 +32,7 @@ _plugin_names: list[str] = []
 def setup_module():
     global _uid, _headers
     from src.domains.mgmt.auth.grape_account_db import create_grape_account, get_grape_account_by_username
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     _uname = f"test_plugin_cred_{uuid.uuid4().hex[:8]}"
     _uid = create_grape_account(_uname, "", "test123") or get_grape_account_by_username(_uname)

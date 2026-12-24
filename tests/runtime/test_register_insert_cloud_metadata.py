@@ -39,7 +39,17 @@ def _insert_credential(cursor, lock, uid, token):
     return cid
 
 
-def test_register_insert_branch_writes_cloud_metadata():
+def test_register_insert_branch_writes_cloud_metadata(monkeypatch):
+    """注册首插必须写全云元数据（含 engine_type/provider_id/template_id 锚）。
+
+    [P1 2026-12-19 锚落库修复] 云锚在 worker 上报里位于 ``runtime_info`` JSON 内，
+    注册链路先按凭据绑定净化 provider_id 再取锚；单库测试拓扑没有 mgmt DSN，
+    净化会 fail-closed 剔除 provider_id（provider_not_bound）。真实 worker 的凭据
+    在平台侧已绑定 provider，这里用契约桩还原本绑定态，避免用例验证的是「未绑定」
+    分支而不是「锚应落库」。
+    """
+    import src.domains.contracts.sandbox_control as _sc
+    monkeypatch.setattr(_sc, "sandbox_provider_ids_by_credential", lambda cid: [2])
     c = _client()
     from src.kernel.session_manager import db, db_lock
     uid = f"repro-guard-{uuid.uuid4().hex[:8]}"
@@ -64,7 +74,8 @@ def test_register_insert_branch_writes_cloud_metadata():
         assert r.status_code == 200, r.text[:200]
         with db_lock:
             d = db.cursor()
-            d.execute("SELECT runtime_type, provider, runtime_info FROM agent_runtimes "
+            d.execute("SELECT runtime_type, provider, runtime_info, engine_type, provider_id, "
+                       "template_id FROM agent_runtimes "
                        "WHERE credential_id=? AND name=?", (cred_id, engine_name))
             row = d.fetchone()
         assert row, "首插引擎行应存在"
@@ -72,6 +83,9 @@ def test_register_insert_branch_writes_cloud_metadata():
         assert row[1] == prov_name, f"provider 应为 {prov_name!r}，实际 {row[1]!r}"
         assert json.loads(row[2] or "{}").get("platform") == "cubesandbox", \
             f"runtime_info 应含平台元数据，实际 {row[2][:80]!r}"
+        assert row[3] == "opencode", f"engine_type 锚应落库，实际 {row[3]!r}"
+        assert row[4] == "2", f"provider_id 锚应落库，实际 {row[4]!r}"
+        assert row[5] == "tpl-x", f"template_id 锚应落库，实际 {row[5]!r}"
     finally:
         with db_lock:
             d = db.cursor()

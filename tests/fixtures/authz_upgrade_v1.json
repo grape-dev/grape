@@ -1,0 +1,12 @@
+{
+  "version": "authz-v1-20261208",
+  "subjects": [
+    {"ref": "grape:1", "kind": "human"}
+  ],
+  "bundles": [
+    {"code": "测试角色", "org_id": "acme", "capabilities": ["org.member.read"]}
+  ],
+  "bindings": [
+    {"subject": "grape:1", "bundle": "测试角色", "scope": "org:acme"}
+  ]
+}

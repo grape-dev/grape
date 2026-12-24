@@ -1,7 +1,7 @@
 """进程装配能力自检与异常归因（Issue #4887）。
 
 背景：A2A 派发/事件路由在**没有装配层**（``src/api/contracts_wiring.py`` 未加载）
-或运行进程缺少模块（如 ``src.api.pipeline_status``）时，只在请求期抛
+或运行进程缺少模块（如 ``src.domains.runtime.pipeline_status``）时，只在请求期抛
 ``PortNotBound`` / ``ModuleNotFoundError``，并被压成通用 ``Unexpected server error``，
 没有端口名/模块名/堆栈，无法归因。
 
@@ -23,7 +23,7 @@ import traceback
 # 运行进程必须能在**本进程** import 的关键模块（仓库里有文件 ≠ 运行进程能 import）。
 DEFAULT_RUNTIME_MODULES = (
     "src.api.contracts_wiring",
-    "src.api.pipeline_status",
+    "src.domains.runtime.pipeline_status",
 )
 
 # 装配层负责绑定的关键 kernel 端口；缺失即「本进程没有装配能力」。
@@ -149,6 +149,22 @@ def attribution_for_exception(exc: BaseException) -> dict:
     return info
 
 
+def _ca_bundle_diagnostic() -> dict:
+    """relay TLS CA 解析结果（Issue #7523）：只记录，不参与 ``ok``/``enforce``。"""
+    try:
+        from src.kernel.otel import resolve_ca_bundle
+
+        info = resolve_ca_bundle()
+        return {
+            "path": info.get("path", ""),
+            "source_var": info.get("source_var", ""),
+            "exists": bool(info.get("exists")),
+            "fallback": bool(info.get("fallback")),
+        }
+    except Exception:
+        return {"path": "", "source_var": "", "exists": False, "fallback": False}
+
+
 def check_assembly(*, role: str = "", required_ports=None,
                    required_modules=None) -> dict:
     """按角色校验端口绑定与关键模块导入，返回结构化报告。"""
@@ -177,6 +193,7 @@ def check_assembly(*, role: str = "", required_ports=None,
         "missing_ports": missing,
         "required_modules": _mods,
         "missing_modules": module_failures,
+        "ca_bundle": _ca_bundle_diagnostic(),
         "hint": "；".join(hint_parts),
     }
 

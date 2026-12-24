@@ -136,7 +136,7 @@ def test_sweep_handles_legacy_naive_timestamp_with_activity():
 def test_timeout_failed_keeps_session_token(monkeypatch):
     from src.domains.runtime.engine import service
     calls = []
-    import src.api.auth_token as auth_token
+    import src.kernel.auth_sdk.auth_token as auth_token
     monkeypatch.setattr(auth_token, "revoke_session_token", lambda tid: calls.append(tid))
 
     _seed_task("t_1071_token_to", "running", started_at=_iso(-60))
@@ -273,7 +273,7 @@ def test_revive_only_once():
 
 def test_event_terminal_guard_unaffected_without_flag():
     """不带窄口子参数时，failed → completed 仍被拒绝（回归 seq#2488 保护）。"""
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     evt = 91075
     _seed_event(evt, "failed")
     update_event_complete(evt, "completed", exit_code=0, completed_at=_iso(), result="attempt")

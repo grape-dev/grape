@@ -1,6 +1,6 @@
 from .api import Sandbox, SandboxProvider
 from .types import SandboxMode, AlertSeverity, WhitelistRule, CompiledRule
-from .errors import SandboxUnavailableError
+from .errors import SandboxUnavailableError, SandboxProviderUnavailable
 from .manager import SandboxManager
 from .alert import AlertEngine, NullAlertEngine, Alert
 from .redact import RedactEngine, NullRedactEngine, RedactResult
@@ -15,7 +15,7 @@ sandbox_manager = SandboxManager()
 __all__ = [
     "sandbox_manager", "SandboxManager",
     "Sandbox", "SandboxProvider",
-    "SandboxMode", "SandboxUnavailableError",
+    "SandboxMode", "SandboxUnavailableError", "SandboxProviderUnavailable",
     "AlertSeverity", "AlertEngine", "NullAlertEngine", "Alert",
     "RedactEngine", "NullRedactEngine", "RedactResult",
     "WhitelistRule", "CompiledRule", "RuleCache",

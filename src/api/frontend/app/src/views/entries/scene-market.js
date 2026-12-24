@@ -15,8 +15,30 @@ function mount(props) {
   _app = createApp(SceneMarket, props)
   _app.mount(el)
 }
-window.renderSceneMarket = function () {
+window.renderSceneMarket = function (scopeParam) {
+  canonicalizeMarketRoute(scopeParam)
   mount()
+}
+// Issue #6780：仓库场景作用域已下线。旧深链（#scene-market/repo、?scope=repo）
+// 统一收敛到单一场景市场，避免落到空白页。
+function canonicalizeMarketRoute(scopeParam) {
+  var legacy = false
+  var raw = String(scopeParam == null ? '' : scopeParam).trim().toLowerCase()
+  if (raw === 'repo' || raw === 'official') {
+    legacy = true
+  }
+  var hash = window.location.hash || ''
+  if (/#scene-market\/(repo|official)/i.test(hash)) legacy = true
+  var search = window.location.search || ''
+  if (/[?&]scope=(repo|official)/i.test(search)) legacy = true
+  if (!legacy) return
+  try {
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({ view: 'scene-market', param: null }, '', '#scene-market')
+    }
+  } catch (e) {
+    /* replaceState 在隐私模式等场景可能抛错，忽略 */
+  }
 }
 function isMissingMarketId(marketId) {
   return marketId === undefined || marketId === null || marketId === '' ||

@@ -36,12 +36,20 @@ _UPDATE_STATE = {
     "closed": "close", "close": "close",
 }
 
+def _gc_priority_severity(value, neutral, native, ctx):
+    # 上游创建契约的优先级入参是 `issue_severity`（企业空间配置的 ID 文本），
+    # 回读字段 `priority` 是整数——按 ID 文本转发，写后由调用方回读比对。
+    native["issue_severity"] = str(value)
+
+
 _RULES = {
     ("issues", "query"): {"state": {"native": "state", "values": _QUERY_STATE}},
     ("issues", "create"): {
         "title": "title",
         "body": "body",
         "assignee": "assignee",
+        "priority": {"native": "issue_severity", "transform": _gc_priority_severity},
+        "issue_type": "issue_type",
     },
     ("issues", "update"): {
         "labels": "labels",

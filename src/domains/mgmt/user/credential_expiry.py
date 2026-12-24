@@ -26,6 +26,7 @@ STATE_NONE = "none"
 STATE_OK = "ok"
 STATE_SOON = "soon"
 STATE_EXPIRED = "expired"
+STATE_DENIED = "denied"
 STATE_UNKNOWN = "unknown"
 
 
@@ -70,6 +71,7 @@ class CredentialExpiry:
 
 
 def repo_credential_health(expires_at: str = "", *, marked_expired: bool = False,
+                           marked_denied: bool = False,
                            has_credential: bool = False) -> dict:
     """仓库维度凭据健康状态（Issue #4411；到期判定的唯一处仍是本模块）。
 
@@ -88,6 +90,8 @@ def repo_credential_health(expires_at: str = "", *, marked_expired: bool = False
     snap = CredentialExpiry.parse(expires_at)
     if marked_expired:
         out["state"] = STATE_EXPIRED
+    elif marked_denied:
+        out["state"] = STATE_DENIED
     else:
         out["state"] = snap.state
     if snap.at:

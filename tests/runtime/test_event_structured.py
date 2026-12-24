@@ -56,7 +56,7 @@ def _get_cols():
 # ── ST-01：update_event_complete 写结构化 ──
 
 def test_update_event_complete_writes_structured_output():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     _seed_event(8250)
     assert "structured_output" in _get_cols(), "events.structured_output 列缺失（需阶段A加列）"
 
@@ -87,17 +87,17 @@ def _detail(seq):
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     from unittest.mock import patch
     uid = grape_account_db.create_grape_account("evstruct_user", email=None, password="pwd")
-    if not uid:
+    if not isinstance(uid, dict):
         uid = grape_account_db.get_grape_account_by_username("evstruct_user")
     token = create_access_token(uid["id"], uid["username"], get_token_version(uid["id"]))
-    with patch("src.api.deps.check_repo_access", return_value=None):
+    with patch("src.api.deps.guard_repo_read", return_value=None):
         return TestClient(app).get(
             f"/api/events/detail/{seq}",
             headers={"Authorization": "Bearer " + token})
 
 
 def test_event_detail_reads_structured_output_first():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     from unittest.mock import patch
     _seed_event(8252, "#6")
     structured = {
@@ -188,7 +188,7 @@ def test_stop_finalize_does_not_touch_file():
     path = _ev_path(8266)
     assert not os.path.exists(path), "阶段B应停写：finalize 后不应创建 event.json"
     # events 表数据仍应写入（structured_output）
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     update_event_complete(8266, "completed", result="c",
                           structured_output={"actions": [], "conclusion": "c", "artifacts": [], "next_step": "", "issue_summary": "s"})
     with db_lock:

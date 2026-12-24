@@ -14,6 +14,7 @@ Seam：monkeypatch 模块依赖 + 真实 sqlite 落库断言（不比对 SQL 文
 from __future__ import annotations
 
 import contextlib
+import re
 import sqlite3
 
 from src.domains.runtime import issues_center as ic
@@ -25,7 +26,7 @@ def _issue_db() -> sqlite3.Connection:
         "CREATE TABLE issue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, assignee TEXT,"
         " repo_key TEXT, issue_number, title TEXT, task_description TEXT, conversation_id TEXT,"
         " status TEXT, is_subtask_mode INTEGER, parent_issue_number, parent_issue_id TEXT,"
-        " org_id TEXT, created_by TEXT, stage TEXT);"
+        " org_id TEXT, created_by TEXT, stage TEXT, no_dispatch INTEGER);"
     )
     return c
 
@@ -113,12 +114,16 @@ def test_ensure_issue_card_minimal_insert_writes_stage():
     """``runtime.public.ensure_issue_card`` 的最小建档行同样补 stage（同类兄弟路径）。
 
     该路径的插入走具名 SQL 注册表 + ``exec_any``（跨域连接由拓扑决定），单测直接断言
-    注册串：列清单含 stage 且值字面量为 'vod'。
+    注册串：列清单含 stage 且该列取占位符（由 ensure_issue_card 传参）。
     """
     from src.domains.runtime import public as rt_public
 
     _sql = rt_public._ANY_QUERIES["issue_card_ensure_insert_plain"]
-    assert "stage" in _sql, "最小建档 INSERT 必须写 stage 列"
+    _cols = [c.strip() for c in re.search(r"INSERT INTO issue \(([^)]*)\)", _sql).group(1).split(",")]
+    _vals = [v.strip() for v in re.search(r"VALUES \(([^)]*)\)", _sql).group(1).split(",")]
+    assert "stage" in _cols, "最小建档 INSERT 必须写 stage 列"
+    assert len(_cols) == len(_vals), "列清单与占位符数量必须一致"
     # #4354 合并后 stage 改由 ensure_issue_card 按合成/真实卡传参（synthetic/pr | vod），
-    # SQL 里保留占位符即可，不再写字面量默认值。
-    assert "(?,?,?,?,'active',?,?)" in _sql
+    # 列值是占位符而非字面量；status 仍固定为 'active'。
+    assert _vals[_cols.index("status")] == "'active'"
+    assert _vals[_cols.index("stage")] == "?"

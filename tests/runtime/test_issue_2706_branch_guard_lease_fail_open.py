@@ -1,18 +1,18 @@
-"""Issue #2706：pre-push 守卫租约层 fail-open（缺 lock 模块不再阻断 push）。
+"""Issue #2706 / #7595：pre-push 守卫租约层 fail-closed（缺 lock 模块阻断 push）。
 
 背景（user feedback #7415，第 8 次同类复发）：#2292 已把租约三函数的 lock 导入迁到
 canonical ``src.kernel.lock``，但导入仍无异常兜底——部署树缺 ``src/kernel/lock.py``
 （或 lock 初始化异常）时，``acquire_branch_lease`` 直接抛 ImportError，把守卫自身的
-包缺陷升级成「阻断全部 grape git push」，违反模块文档「守卫自身查询异常 → fail-open +
-告警」契约；agent 只能 ``--no-verify`` 绕行，分支租约/漂移校验全部丢失。
+包缺陷升级成异常穿透；Issue #7595 起守卫依赖缺失一律非成功态（阻断 + 原因码），
+不再按无租约放行。
 
 本用例固化：
 1. 三处租约函数的 lock 导入统一走 ``_lock_module()`` 收敛点（源码级断言，防三处漂移）；
-2. lock 不可用时 fail-open：``acquire_branch_lease`` 返回 ``{"ok": True, "degraded": True}``
-   按无租约放行，且打可定位 WARNING（模块名 + 修复指引）；``release_branch_lease`` /
-   ``_lease_holder`` 不上抛；
+2. lock 不可用时 fail-closed：``acquire_branch_lease`` 返回 ``{"ok": False, "degraded": True}``
+   非成功体并带 ``dependency-unavailable`` 原因码，且打可定位 WARNING（模块名 + 修复指引）；
+   ``release_branch_lease`` / ``_lease_holder`` 不上抛；
 3. builtins.__import__ 级模拟真实部署形态（`from src.kernel import lock` 抛 ImportError）
-   仍 fail-open，而非只测自造桩点；
+   仍 fail-closed 阻断，而非只测自造桩点；
 4. 正常环境租约语义不回归；真实违规（租约冲突）仍 fail-closed 阻断。
 """
 
@@ -93,20 +93,21 @@ def test_lease_lock_imports_go_through_single_convergence_point():
     assert source.count("from src.kernel import lock") <= 1
 
 
-# ===================== 2. fail-open 降级（AC2） =====================
+# ===================== 2. fail-closed 非成功态（AC2） =====================
 
-def test_acquire_fail_open_when_lock_module_unavailable(monkeypatch, rec_warn):
-    """lock 不可用：按无租约放行（ok=True + degraded），不抛 ImportError。"""
+def test_acquire_fail_closed_when_lock_module_unavailable(monkeypatch, rec_warn):
+    """lock 不可用：fail-closed 非成功体（ok=False + degraded），不抛 ImportError。"""
     _unavailable(monkeypatch)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, expected_remote_sha="sha-1")
-    assert lease["ok"] is True, "守卫自身缺陷不得阻断 push（fail-open 契约）"
+    assert lease["ok"] is False, "守卫依赖缺失必须 fail-closed"
     assert lease.get("degraded") is True
     assert lease.get("reason") == "guard_lock_unavailable"
+    assert lease.get("reason_code") == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert lease.get("lock_key") == bg.lease_key(REPO_KEY, BRANCH)
-    assert "fail-open" in lease.get("message", "")
+    assert "阻断" in lease.get("message", "")
 
 
-def test_acquire_fail_open_warning_is_locatable(monkeypatch, rec_warn):
+def test_acquire_fail_closed_warning_is_locatable(monkeypatch, rec_warn):
     """降级 WARNING 必须可定位：含缺失模块与可执行修复指引（防只留裸异常）。"""
     real_import = builtins.__import__
     real_import_module = bg.importlib.import_module
@@ -122,19 +123,20 @@ def test_acquire_fail_open_warning_is_locatable(monkeypatch, rec_warn):
         return real_import_module(name, *a, **k)
 
     # 同时拦截两种导入形态：收敛点无论用 import 语句还是 importlib.import_module，
-    # 「真实部署树缺 lock」都必须触发 fail-open 降级 + 可定位告警。
+    # 「真实部署树缺 lock」都必须触发 fail-closed 阻断 + 可定位告警。
     monkeypatch.setattr(builtins, "__import__", _fake_import)
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import_module)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert rec_warn.warnings, "降级必须打告警，不得静默"
+    assert lease["ok"] is False and lease.get("degraded") is True
+    assert lease.get("reason_code") == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
+    assert rec_warn.warnings, "阻断必须留痕，不得静默"
     joined = "\n".join(rec_warn.warnings)
     assert "src.kernel.lock" in joined, "告警指名模块（可定位）"
-    assert "fail-open" in joined
+    assert "fail-closed" in joined
     assert "install-worker" in joined or "升级" in joined, "告警带可执行修复指引"
 
 
-def test_release_fail_open_silent_when_lock_module_unavailable(monkeypatch):
+def test_release_fail_closed_silent_when_lock_module_unavailable(monkeypatch):
     """lock 不可用：release 静默返回不上抛（finally 路径异常不得翻转判定，#2028 教训）。"""
     _unavailable(monkeypatch)
     assert bg.release_branch_lease(REPO_KEY, BRANCH, task_id="t_task") is None
@@ -150,15 +152,15 @@ def test_branch_lease_context_degrades_without_raising(monkeypatch):
     """branch_lease 上下文管理器在降级态正常 yield/退出（服务端直调路径不炸）。"""
     _unavailable(monkeypatch)
     with bg.branch_lease(REPO_KEY, BRANCH, task_id="t_task") as lease:
-        assert lease["ok"] is True and lease.get("degraded") is True
+        assert lease["ok"] is False and lease.get("degraded") is True
 
 
-def test_acquire_fail_open_on_real_import_error(monkeypatch, rec_warn):
-    """真实部署形态：lock 导入抛 ImportError 仍 fail-open。
+def test_acquire_fail_closed_on_real_import_error(monkeypatch, rec_warn):
+    """真实部署形态：lock 导入抛 ImportError 仍 fail-closed。
 
     同时拦截 builtins.__import__（import 语句形态）与 ``importlib.import_module``
     （Issue #2706 收敛点的实现形态），模拟部署树缺 ``src/kernel/lock.py``：
-    无论收敛点用哪种导入机制，真缺模块都必须降级放行而非上抛。
+    无论收敛点用哪种导入机制，真缺模块都必须阻断而非上抛。
     """
     real_import = builtins.__import__
     real_import_module = bg.importlib.import_module
@@ -176,7 +178,7 @@ def test_acquire_fail_open_on_real_import_error(monkeypatch, rec_warn):
     monkeypatch.setattr(builtins, "__import__", _fake_import)
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import_module)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
-    assert lease["ok"] is True and lease.get("degraded") is True
+    assert lease["ok"] is False and lease.get("degraded") is True
     joined = "\n".join(rec_warn.warnings)
     assert "src.kernel.lock" in joined or "cannot import name" in joined
     bg.release_branch_lease(REPO_KEY, BRANCH)
@@ -205,7 +207,7 @@ def test_lease_functions_normal_path_not_regressed():
 # ===================== 4. 真实违规仍 fail-closed（AC4） =====================
 
 def test_hook_still_blocks_on_lease_conflict(monkeypatch, capsys):
-    """fail-open 只兜守卫自身异常：租约冲突等正常拦截仍 return 1（#2028 边界）。"""
+    """fail-closed 只兜守卫自身依赖：租约冲突等正常拦截仍 return 1（#2028 边界）。"""
     monkeypatch.setattr(
         bg, "acquire_branch_lease",
         lambda *a, **k: {"ok": False, "reason": "branch_locked",

@@ -16,6 +16,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import (CARD_CALLBACK_TOPIC, build_ack_frame, card_callback_to_inbound,
                       event_to_inbound, out_track_id_of)
@@ -29,7 +30,6 @@ log = logging.getLogger(__name__)
 _install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0
-SEEN_MAX = 2000
 DINGTALK_OPENAPI = "https://api.dingtalk.com"
 BOT_CALLBACK_TOPIC = "/v1.0/im/bot/messages/get"
 OPEN_TIMEOUT = 10.0
@@ -117,14 +117,6 @@ def _frames_debug() -> bool:
     return os.environ.get("GRAPE_IM_DEBUG_FRAMES", "0") == "1"
 
 
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
-
-
 class DingtalkChannel(Channel):
 
     def __init__(
@@ -176,7 +168,7 @@ class DingtalkChannel(Channel):
             except Exception as e:
                 log.warning("[dingtalk:%s] lease check error: %s", app_id, e)
 
-        seen: dict = {mid: None for mid in self._seen_loader(app_id)}
+        seen: dict = load_seen(self._seen_loader(app_id))
         try:
             ws_url, err_code = await self._endpoint(app_id, app_secret)
         except ChannelError:
@@ -252,13 +244,10 @@ class DingtalkChannel(Channel):
                         msg.source.chat_id, _wh,
                         staff_id=str(_data.get("senderStaffId") or ""),
                         chat_type=str(_data.get("conversationType") or ""))
-                if msg.message_id:
-                    if msg.message_id in seen:
-                        continue
-                    seen[msg.message_id] = None
-                    self._seen_persist(app_id, msg.message_id)
-                    if len(seen) > SEEN_MAX:
-                        _trim_seen(seen, SEEN_MAX)
+                if not mark_seen(
+                        seen, msg.message_id, max_size=SEEN_MAX,
+                        persist=lambda mid: self._seen_persist(app_id, mid)):
+                    continue
 
                 t = asyncio.get_running_loop().create_task(
                     self._safe_handle(ctx, msg))

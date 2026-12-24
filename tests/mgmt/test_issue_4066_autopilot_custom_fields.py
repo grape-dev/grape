@@ -58,7 +58,8 @@ def env(tmp_path, monkeypatch):
 
 def _create(user, fields):
     return ap.create_task(ap.CreateTaskBody(
-        name="issue4066_task", instruction="巡检", custom_fields=fields), user)
+        name="issue4066_task", repo_key="gitcode:acme/demo",
+        instruction="巡检", custom_fields=fields), user)
 
 
 def _stored(conn, task_id=None):

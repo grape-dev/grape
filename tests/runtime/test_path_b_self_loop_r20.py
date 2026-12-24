@@ -13,32 +13,64 @@ from unittest.mock import patch, MagicMock
 
 
 class TestCheckDeveloperCommand:
-    """R20.1.2: 开发者指令检测。"""
+    """R20.1.2: 开发者指令检测。
 
-    def test_done_command(self):
-        from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("please /done") is True
+    指令只认「整条评论/消息就是指令」；夹在句子里的关键词是在跟人说话，不是指令。
+    断言直接打生产入口 ``parse_developer_command``，不测只为兼容保留的包装。
+    """
 
-    def test_cancel_command(self):
-        from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("/cancel this task") is True
+    def test_done_command_exact(self):
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("/done") == "done"
+        assert parse_developer_command("  /done。 ") == "done"
+
+    def test_keyword_inside_a_sentence_is_not_a_command(self):
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("please /done") == ""
+        assert parse_developer_command("/cancel this task") == ""
+        assert parse_developer_command("I will mark it /done once the build passes") == ""
 
     def test_resume_command(self):
-        from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("/resume") is True
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("/resume") == "resume"
 
-    def test_chinese_done(self):
-        from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("完成任务") is True
+    def test_chinese_natural_language_is_not_a_command(self):
+        """中文状态描述不是指令：纪要正文会把它当状态罗列写出来。"""
+        from src.domains.runtime.developer_commands import parse_developer_command
+        for _text in ("完成任务", "确认完成", "任务完成",
+                      "纪要：\n- T-11 任务完成\n- T-10 完成任务"):
+            assert parse_developer_command(_text) == "", _text
+
+    def test_command_token_on_its_own_line(self):
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("补充说明\n/done") == "done"
+        assert parse_developer_command("please\n/cancel\nthanks") == "cancel"
 
     def test_no_command(self):
-        from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("just a normal comment") is False
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("just a normal comment") == ""
 
     def test_empty(self):
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("") == ""
+        assert parse_developer_command(None) == ""
+
+    def test_command_action_single_table(self):
+        """指令→动作名只此一份：每条指令都有动作，未知指令没有。"""
+        from src.domains.runtime.developer_commands import (
+            command_action, parse_developer_command)
+        for _text in ("/done", "/cancel", "/resume"):
+            assert command_action(parse_developer_command(_text)), _text
+        assert command_action("") == ""
+        assert command_action("nonsense") == ""
+
+    def test_compat_wrapper_delegates(self):
+        """check_developer_command 为兼容保留，判定必须与解析入口一致。"""
+        from src.domains.runtime.developer_commands import parse_developer_command
         from src.domains.runtime.pipeline.event_pipeline import check_developer_command
-        assert check_developer_command("") is False
-        assert check_developer_command(None) is False
+        for _text in ("/done", "  /done。 ", "please /done", "I will mark it /done once the build passes",
+                      "", "just a normal comment"):
+            assert check_developer_command(_text) is bool(parse_developer_command(_text)), _text
 
 
 class TestCheckRunningTask:

@@ -99,10 +99,10 @@
   }
 }
 
-/* ── 按钮语言（2026-11-12 三改：全面对齐 theme-lab pilot）────────────────
- * pilot 的 AGButton 口径：药丸 999px、主要=实心 accent + 白字、次要=透明 + 描边 + 彩字 hover 实心、
- * 删除=红描边红字 hover 实心红、小号 12px、内距 4px 14px、禁用透明度 0.4。
- * 这里只做「几何统一」（圆角/字号/内距），颜色各自继承自己的角色，避免把主次关系改乱。
+/* ── 按钮语言（全平台同一套皮肤：10px 圆角、600 字重）────────────────────
+ * 主按钮墨色实底白字，次按钮白底描边墨字，危险按钮红描边红字 hover 实心红；
+ * 尺寸仍由各视图的类分档（12px / 4-14 与主按钮 13px / 7-18）。
+ * 这里只统一几何，颜色由 app.css 的 --btn-* 与各视图的角色负责。
  * 前缀 #pageContent / #adminVueHost 是为了压过各视图 scoped 的 (0,2,0) 规则。 */
 :is(#pageContent, #adminVueHost) :where(.tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .ap-btn, .ap-btn-d, .btn, .btn-o,
 .btn-p, .btn-sm, .lang-btn, .rv-dd-btn, .project-new-btn, .project-refresh-btn,
@@ -110,7 +110,8 @@
 .ev__tl-btn, .kb-page-btn, .pl__pbtn, .template-card-item-btn,
 .apv-logbtn, .fb-file-btn, .ac__modebtn, .isk-deploy-btn, .dbv-addbtn-sm, .ap-nd-engbtn,
 .msg-recall-btn, .chat-inpicker-btn, .tmpl-page-btn, .top1000-pager button, .project-pager button) {
-  border-radius: 999px;
+  border-radius: var(--btn-radius, 10px);
+  font-weight: 600;
   font-size: 12px;
   padding: 4px 14px;
   line-height: 1.6;
@@ -125,9 +126,9 @@
   font-size: 13px;
   padding: 7px 18px;
 }
-/* 登录大按钮：只跟药丸，不改字号 */
+/* 登录大按钮：只跟圆角，不改字号 */
 :is(#adminVueHost, #pageContent) :is(.lbtn) {
-  border-radius: 999px;
+  border-radius: var(--btn-radius, 10px);
 }
 /* 图标型小按钮（只放一个字形）不撑内距 */
 :is(#pageContent, #adminVueHost) :is(.msg-recall-btn, .chat-inpicker-btn, .ev__tl-btn) {

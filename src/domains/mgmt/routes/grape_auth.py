@@ -5,6 +5,7 @@
 - grape_auth.py 新增 Grape 独立账号体系路由
 - 前端按需调用新旧路由，迁移完成后逐步废弃旧路由
 """
+from src.kernel.audit.decorators import audited
 
 import re
 
@@ -102,17 +103,17 @@ def _raise_send_code_failure(verdict: dict, scene: str) -> None:
 
     旧实现一律 ``_rate_limit_detail`` → 429，把 SMTP/Resend 故障伪装成「被限流」，
     客户端无意义退避、运维无法从状态码区分「provider 未配置」与「上游不可用」。
+
+    Issue #7042：状态码 / detail / 响应头全部取自 ``send_failure_response``，5xx 带
+    ``Retry-After``，与内测申请入口同错误码同状态码。
     """
     verdict = verdict or {}
-    status = auth_verification.send_failure_status(verdict)
-    if status == 429:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(verdict))
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    reason = auth_verification.send_failure_reason(verdict)
-    log.warning("auth send-code failed: scene=%s reason=%s error_code=%s", scene, reason, error_code)
-    raise HTTPException(status_code=status, detail={
-        "code": status, "error_code": error_code,
-        "message": verdict.get("message") or "验证码服务暂不可用，请稍后重试"})
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    if status != 429:
+        log.warning("auth send-code failed: scene=%s reason=%s error_code=%s",
+                    scene, auth_verification.send_failure_reason(verdict),
+                    verdict.get("error_code") or "CODE_SEND_FAILED")
+    raise HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
 def _get_client_ip(request: Request) -> str:
@@ -261,6 +262,22 @@ def _email_change_error_detail(exc) -> dict:
     return detail
 
 
+def _email_change_http_error(exc) -> HTTPException:
+    """领域错误 → HTTPException（Issue #7042：发码 5xx 带 ``Retry-After``）。
+
+    5xx 只由发码失败产生，领域服务已按 ``send_failure_retry_after`` 填好等待秒数；
+    4xx 的 ``retry_after`` 保持在 detail 里（限流语义），不加响应头以免改变既有契约。
+    """
+    detail = _email_change_error_detail(exc)
+    if exc.require_factor is not None:
+        detail["require_factor"] = exc.require_factor.value
+    headers = None
+    retry_after = int(getattr(exc, "retry_after", 0) or 0)
+    if exc.status >= 500 and retry_after > 0:
+        headers = {"Retry-After": str(retry_after)}
+    return HTTPException(status_code=exc.status, detail=detail, headers=headers)
+
+
 def _email_deliverable(account: dict | None) -> bool:
     """账号当前邮箱是否可作为收件地址（Issue #3469 D）。
 
@@ -305,6 +322,7 @@ def _validate_username(username: str) -> str | None:
     return None
 
 @router.post("/register/send-code")
+@audited
 def register_send_code(body: RegisterSendCodeBody, request: Request):
     """发送注册验证码。"""
     email = body.email.lower().strip()
@@ -367,6 +385,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
     return {"message": "验证码已发送"}
 
 @router.post("/register/verify")
+@audited
 def register_verify(body: RegisterVerifyBody, request: Request, response: Response):
     """验证注册验证码并创建账号。"""
     email = body.email.lower().strip()
@@ -425,6 +444,7 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     return {"token": access, "user": {"id": account["id"], "username": account["username"], "email": email}}
 
 @router.post("/login")
+@audited
 def login(body: LoginBody, request: Request, response: Response):
     """统一密码登录（identifier + password）。
 
@@ -494,6 +514,7 @@ def login(body: LoginBody, request: Request, response: Response):
     }
 
 @router.post("/forgot-password/send-code")
+@audited
 def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request):
     """发送密码重置验证码。
 
@@ -526,6 +547,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
     return {"message": "验证码已发送"}
 
 @router.post("/forgot-password/reset")
+@audited
 def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
     """验证码重置密码。"""
     email = body.email.lower().strip()
@@ -562,6 +584,7 @@ def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
     return {"message": "密码重置成功"}
 
 @router.post("/change-password")
+@audited
 def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_only),
                     request: Request = None, response: Response = None):
     """修改密码（需登录态）。"""
@@ -601,6 +624,7 @@ def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_o
     return {"token": access}
 
 @router.post("/set-password/send-code")
+@audited
 def set_password_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
     """发送设置密码验证码（无密码用户）。"""
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
@@ -629,6 +653,7 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
     return {"message": "验证码已发送"}
 
 @router.post("/set-password")
+@audited
 def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
                  request: Request = None, response: Response = None):
     """设置密码（无密码用户）。"""
@@ -678,6 +703,7 @@ def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
     return {"message": "密码设置成功", "token": access}
 
 @router.post("/change-email/send-code")
+@audited
 def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(require_jwt_only),
                            request: Request = None):
     """发送邮箱变更验证码。"""
@@ -696,14 +722,12 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
         result = EmailChangeService().request_code(
             EmailChangeRequest(user_id=str(user["id"]), new_email=body.new_email, ip=ip))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     return {"message": result.message, "require_factor": result.require_factor.value}
 
 @router.post("/change-email")
+@audited
 def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
                  request: Request = None):
     """邮箱变更（或首次设置邮箱）。"""
@@ -718,10 +742,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
             user_id=str(user["id"]), new_email=body.new_email, code=body.code, ip=ip,
             password=body.password, old_email_code=body.old_email_code))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     auth_audit.log_audit("email_change", user_id=user["id"], ip=ip,
                          detail={"old_email": auth_audit.mask_email(changed.old_email),
@@ -730,6 +751,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
     return {"message": "邮箱变更成功"}
 
 @router.post("/delete-account/send-code")
+@audited
 def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
     """发送账号注销验证码。"""
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
@@ -797,6 +819,7 @@ def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "
     return {"redirect_url": result["redirect_url"]}
 
 @router.post("/delete-account")
+@audited
 def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_only),
                    request: Request = None):
     """账号注销（软删除，进入 30 天冷静期）。"""
@@ -924,6 +947,7 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
     return {"message": "账号已注销，进入 30 天冷静期。冷静期内可联系管理员恢复账号，30 天后数据将永久删除"}
 
 @router.post("/unlock/send-code")
+@audited
 def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     """发送账号解锁验证码。"""
     ip = _get_client_ip(request)
@@ -954,6 +978,7 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     return {"message": "验证码已发送"}
 
 @router.post("/unlock")
+@audited
 def unlock(body: UnlockBody, request: Request):
     """验证码解锁账号。"""
     ip = _get_client_ip(request)
@@ -1008,6 +1033,7 @@ def bind_provider(provider: str, popup: bool = False, prompt: str = "",
     return {"redirect_url": result["redirect_url"]}
 
 @router.delete("/bind/{provider}")
+@audited
 def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(require_jwt_only), request: Request = None):
     """解绑第三方平台。"""
     ip = _get_client_ip(request) if request else ""
@@ -1166,6 +1192,25 @@ def get_identities(user: dict = Depends(require_no_session_token)):
     identities = get_user_identities(user["id"])
     return {"identities": identities}
 
+@router.get("/beta-apply/verified-identities", operation_id="auth_beta_apply_verified_identities",
+            summary="Beta-apply identity prefill for logged-in users",
+            description="Issue #6300 B 档：已登录用户进申请页时，取该账号已绑定的"
+                        "第三方身份自动带入（无需再走一次授权）。多绑定时返回全部"
+                        "由前端让用户选，不自动猜；未绑定返回空列表。")
+def beta_apply_verified_identities(user: dict = Depends(require_no_session_token)):
+    identities = get_user_identities(user["id"])
+    items = [
+        {"provider": str(i.get("provider") or ""),
+         "username": str(i.get("external_login") or "")}
+        for i in (identities or [])
+        if i.get("provider") and i.get("external_login")
+    ]
+    # B 档只做「预填+锁定」，与 A 档凭据链不同：已登录事实就是归属证据，
+    # 提交体无 prefill 字段、服务端不把 B 档并入核验判定（verified=false，
+    # 走上游人工复核）——本端点只返回数据面（审查 F3：按现状如实描述，
+    # 不虚构不存在的服务端契约）。
+    return {"identities": items}
+
 @router.get("/me", operation_id="grape_auth_me")
 def get_me(user: dict = Depends(require_no_session_token)):
     """获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。"""
@@ -1227,6 +1272,7 @@ class UpdateProfileBody(BaseModel):
     avatar_url: "str | None" = None
 
 @router.put("/profile", operation_id="grape_auth_update_profile")
+@audited
 def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_session_token)):
     """更新昵称/头像。"""
     # Issue #4342：按「字段是否显式出现在请求体」决定下发——只改昵称时
@@ -1606,7 +1652,14 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     # 必须走登录，否则会被静默当成绑定，用户表现为「点了登录进不去」。
     extra_state = {"login_flow": True}
     is_login_flow = True
-    if request and (mode or "").strip().lower() != "login":
+    # Issue #6300 A 档：mode=verify（内测申请页「验证我的账号」入口）——只取身份不建号
+    # 不写登录会话，回调命中 verify 分支签发核验凭据。显式优先级高于 #4962 的登录入口
+    # 自动化（两者互斥：verify 是匿名申请页发起，本来就不带 JWT）。
+    _mode = (mode or "").strip().lower()
+    if _mode == "verify":
+        extra_state = {"verify_flow": True}
+        is_login_flow = False
+    elif request and _mode != "login":
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
             token = auth_header[7:].strip()
@@ -1656,6 +1709,71 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     if is_login_flow:
         OAuthStateStore.add(resp, request, nonce)
     return resp
+
+def _handle_oauth_verify(request, provider, user_info, popup=False):
+    """Issue #6300 A 档：verify 流程回调处理——只取身份，签发核验凭据。
+
+    与登录/绑定/注销共用了 OAuth 前置（state 校验、换 token、取 userinfo），
+    但到这一步即分流短路：**不建号、不绑定、不写登录会话、不落身份表、
+    不消耗 refresh_token**——申请人完成一次第三方授权，只为了向服务端证明
+    「我是这个 login 的主人」。
+
+    回页重定向到申请页并带 ``verify_token`` 与 ``verify_login``（后者展示
+    「已核验的账号名」用）。**注意口径**：与 #3054 的「第三方用户名不进 URL」
+    不同——这里 login 由服务端从第三方 userinfo 取回（非用户可控输入，不
+    构成反射型 XSS 面），凭据短 TTL + 单次性收敛暴露窗口。凭据本身是无状态
+    签名（beta_apply_verify），四台主控任一台提交都能验。
+    """
+    from fastapi.responses import RedirectResponse
+    from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential
+
+    # 架构闸 C2：verify 新增的外部调用链（exchange_token/get_user_info）成功时
+    # 无接口日志——在此记一次链路日志（provider/结果，不含任何 token）。
+    from src.kernel.config import log as _klog
+    external_login = str(user_info.get("external_login") or "")
+    if not external_login:
+        _klog.info(
+            "beta-apply verify oauth: provider=%s result=no_external_id", provider)
+        return _oauth_error_redirect(request, "no_external_id", popup=popup)
+
+    _klog.info(
+        "beta-apply verify oauth: provider=%s result=ok login=%s",
+        provider, external_login[:3] + "***")
+    token = issue_verify_credential(provider, external_login)
+    from src.kernel import beta_apply_metrics as ba_metrics
+    ba_metrics.record_verify("issued")
+    # 架构闸 C3：归属核验的签发/接受是审核侧回写白名单的授权依据，判定过程
+    # 必须可审计（计数器只有聚合值，没有账号/渠道/时间/拒绝原因维度）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit(
+            "beta_apply_verify_issued", user_id=0,
+            ip=request.client.host if request.client else "",
+            detail={"provider": provider,
+                    "login": auth_audit.mask_identifier(external_login)})
+    except Exception:  # noqa: BLE001 - 审计失败不影响核验链路
+        pass
+    # verify_login 与凭据一起回页：凭据里有 login 但前端读不出（签名体），
+    # 页面需要展示「已核验的账号名」并锁定输入框。login 是服务端从第三方
+    # userinfo 取的（非用户手填），出现在 URL 不构成 #3054 的用户可控 XSS 面
+    # （可控输入才会被反射）。编码纪律：**原值直传，由 _build_redirect_url
+    # urlencode 统一编码一次**（#3054 P0-3 不变量）；前端 URLSearchParams.get /
+    # 中继页 params.get 各自动解一层=原值。此前在此处先 quote 一遍会被
+    # urlencode 二次编码，含 @/空格/非 ASCII 的 login 回页带残码，提交
+    # 验签 mismatch_login 400（审查 F1）。
+    
+    # verify 支持 both 整页回跳与 popup 中继：
+    # - popup=False（独立申请页）：302 回 /static-vue/beta-apply?verify_token=…
+    #   由页面 onMounted 消费；
+    # - popup=True（登录页申请内测弹窗）：走 oauth-popup-callback.html 中继，
+    #   postMessage 回父窗口（app.js 监听 action=verify），不卸载登录页。
+    url = _build_redirect_url(
+        request, "/static-vue/beta-apply",
+        {"verify_token": token, "verify_provider": provider,
+         "verify_login": external_login},
+        popup=popup)
+    return RedirectResponse(url=url, status_code=302)
+
 
 def _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=False):
     """注销 OAuth 认证流程（需求 14 修正）。"""
@@ -2251,6 +2369,7 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
 
     binding_user_id = state_data.get("binding_user_id")
     delete_account_user_id = state_data.get("delete_account_user_id")
+    verify_flow = bool(state_data.get("verify_flow"))   # Issue #6300 A 档
 
     from src.domains.mgmt.auth.providers import exchange_token, get_user_info, get_redirect_uri
     # 加固项 §10.6：从 state 恢复 redirect_uri（与发起时绝对一致）
@@ -2329,6 +2448,11 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
         return resp
 
     # 分流
+    # Issue #6300 A 档：verify 流程优先于一切用户态分支——它是匿名申请页发起的
+    # 「只取身份」授权：不建号、不绑定、不写登录会话、不消耗 refresh_token；
+    # 直接用取到的第三方身份签发核验凭据，重定向回申请页（带凭据）。
+    if verify_flow:
+        return _handle_oauth_verify(request, provider, user_info, popup=popup)
     if delete_account_user_id:
         return _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=popup)
     if binding_user_id:
@@ -2345,6 +2469,7 @@ class ExchangeCodeBody(BaseModel):
     code: str
 
 @router.post("/exchange")
+@audited
 def exchange_token(body: ExchangeCodeBody, request: Request, response: Response):
     """P0-3: 用一次性 exchange_code 换取 JWT access_token。
 
@@ -2393,6 +2518,7 @@ class OAuthAssociateSendCodeBody(BaseModel):
     email: str
 
 @router.post("/login/{provider}/associate/send-code")
+@audited
 def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, request: Request):
     """关联页发送邮箱验证码——用于 OAuth 关联时验证所有权。
 
@@ -2427,6 +2553,7 @@ class OAuthAssociateBody(BaseModel):
     code: str = ""             # 邮箱验证码验证方式
 
 @router.post("/login/{provider}/associate")
+@audited
 def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, response: Response):
     """OAuth 未绑定用户关联已有 Grape 账号。
 
@@ -2575,6 +2702,7 @@ class OAuthRegisterBody(BaseModel):
     lang: str = ""
 
 @router.post("/login/{provider}/register")
+@audited
 def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, response: Response):
     """OAuth 未绑定用户注册新 Grape 账号并绑定。
 
@@ -2776,6 +2904,7 @@ class TransferBindBody(BaseModel):
     expires_in: int = 0
 
 @router.post("/transfer-bind")
+@audited
 def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only), request: Request = None):
     """转移第三方绑定到当前登录账号。
 
@@ -3003,6 +3132,7 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
     return consumed, popup, is_login_flow, None
 
 @router.post("/callback/{provider}")
+@audited
 def saml_callback(request: Request, provider: str,
                   SAMLResponse: str = Form(""), RelayState: str = Form("")):
     """D28/S48：SAML ACS 回调（POST binding）——仅 type=saml 渠道走此入口。

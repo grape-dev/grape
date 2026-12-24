@@ -38,7 +38,7 @@ def _seed_events(rows):
 
 
 def _call():
-    from src.api.issues_center import _batch_fetch_pr_issue_keys
+    from src.domains.runtime.issues_center import _batch_fetch_pr_issue_keys
     keys = [(_REPO, "#3"), (_REPO, "#7"), (_REPO, "#99")]
     return _batch_fetch_pr_issue_keys(keys)
 

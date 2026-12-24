@@ -19,8 +19,11 @@ VENV ?= .venv
 TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
+# PR 增量门禁（Issue #6882）：变更对比基线必须显式传 GATE_BASE=origin/<合入分支>
+# （默认 HEAD 会造成空 diff 静默通过——D6② 禁止形态，故不给默认值）
+GATE_ARGS ?=
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -58,40 +61,67 @@ test-domains: ## Run tests per domain in isolated processes (stable order; see t
 		$(TEST_PYTHON) -m pytest tests/$$d -q --continue-on-collection-errors || rc=1; \
 	done; exit $$rc
 
-test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（复审 N-4）
-	@rc=0; for f in tests/js/test_*.js; do \
-		echo "== $$f"; node "$$f" >/dev/null || { rc=1; echo "FAILED: $$f"; }; \
-	done; exit $$rc
+test-js: ## Run the node test suite (tests/js/**, tests/api/js/**)
+	@rc=0; n=0; for f in tests/js/test_*.js tests/api/js/test_*.js; do \
+		[ -f "$$f" ] || continue; \
+		echo "== $$f"; n=$$((n + 1)); \
+		node "$$f" >/dev/null || { rc=1; echo "FAILED: $$f"; }; \
+	done; \
+	if [ "$$n" -eq 0 ]; then \
+		echo "test-js: 未匹配到任何 JS 用例（glob 失配，禁止静默通过）" >&2; \
+		exit 1; \
+	fi; \
+	exit $$rc
 
 test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
 
+test-runtime-baseline: ## tests/runtime 基线已知失败（quarantine）判定：只对新增/滞留条目判红（Issue #5177）
+	$(TEST_PYTHON) scripts/run_runtime_tests.py tests/runtime
+test-incremental: ## Run PR incremental gate (Issue #6882): guards always run + mapped business domains
+	@if [ -z "$(GATE_BASE)" ] || [ "$(GATE_BASE)" = "HEAD" ]; then \
+		echo "test-incremental: 必须显式传 GATE_BASE=origin/<合入分支>（默认/HEAD 会造成空 diff 静默通过，D6② 禁止）" >&2; \
+		exit 2; \
+	fi
+	$(TEST_PYTHON) scripts/pr_incremental_gate.py --base "$(GATE_BASE)" --head HEAD $(GATE_ARGS)
+
 run: ## Start the API server (dev mode)
-	$(PYTHON) start_server.py
+	$(PYTHON) quickstart.py --native --foreground
 
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
-	$(PYTHON) -c "import src.api.main; print('import OK')"
-	$(PYTHON) scripts/check_undefined_names.py
-	$(PYTHON) scripts/check_duplicate_defs.py
-	$(PYTHON) scripts/check_f811.py
-	$(PYTHON) scripts/check_async_blocking.py
-	$(PYTHON) scripts/check_db_lock_external_io.py
-	$(PYTHON) scripts/engine_descriptor_drift.py
-	$(PYTHON) scripts/sandbox_manifest_drift.py
-	$(PYTHON) scripts/check_frontend_syntax_target.py
-	$(PYTHON) scripts/check_change_size.py --warn
-	$(PYTHON) scripts/check_metric_collectable.py --warn
-	$(PYTHON) scripts/check-secrets.py
-	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
+	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
+	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
+	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
+	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
+	"$$LINT_PYTHON" scripts/check_f811.py; \
+	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
+	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
+	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
+	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
+	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
+	"$$LINT_PYTHON" scripts/check_im_seen_dedup.py; \
+	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
+	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
+	"$$LINT_PYTHON" scripts/check_frontend_syntax_target.py; \
+	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
+	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
+	"$$LINT_PYTHON" scripts/check-secrets.py; \
+	"$$LINT_PYTHON" scripts/check_comment_hygiene.py; \
+	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
+		tests/mgmt/test_issue6776_skill_overview_regeneration.py \
 		tests/scripts/test_check_change_size.py \
+		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
-		tests/scripts/test_check_secrets_sql_literals.py
+		tests/scripts/test_check_secrets_sql_literals.py \
+		tests/scripts/test_check_import_boundaries.py \
+		tests/scripts/test_check_comment_hygiene.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

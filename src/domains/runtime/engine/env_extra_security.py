@@ -55,11 +55,34 @@ def is_sensitive_env_key(name: str) -> bool:
     return any(s in n for s in _SENSITIVE_ENV_SUBSTRINGS)
 
 
+def _redact_embedded_json(text: str):
+    """Redact a JSON object/array string in place, or pass a plain string through.
+
+    A component object can carry a secret under a non-sensitive-looking parent key
+    (``AI_MODELS`` → ``{"image": {"key": ...}}``); redacting only the top-level key
+    names would let the secret out. Non-JSON strings are ordinary values and are kept.
+    """
+    stripped = text.strip()
+    if not stripped or stripped.startswith(ENVELOPE_PREFIX):
+        return text
+    if stripped[0] not in "{[":
+        return text
+    try:
+        parsed = json.loads(stripped)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(_redact_env_value(parsed), ensure_ascii=False)
+    return text
+
+
 def _redact_env_value(value):
     if isinstance(value, dict):
         return _redact_env_mapping(value)
     if isinstance(value, list):
         return [_redact_env_value(v) for v in value]
+    if isinstance(value, str):
+        return _redact_embedded_json(value)
     return value
 
 
@@ -513,3 +536,28 @@ def decrypt_env_extra(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
         plaintext_policy=plaintext_policy, agent_type=agent_type,
         credential_id=credential_id)
     return env
+
+
+def resolve_env_extra_snapshot(raw, *, task_id: str = "", credential_id=None) -> tuple[dict, bool, str]:
+    """worker 读侧统一入口：返回 (env, ok, status)。
+
+    decrypt_env_extra 会吞掉异常（失败返回 {}），调用方无法据此判断失败；本函数用
+    with_status 版本：status 非空即失败。dict/空值视为无需解密（ok=True）。
+    """
+    if isinstance(raw, dict):
+        return dict(raw), True, ""
+    if not raw:
+        return {}, True, ""
+    env, status = decrypt_env_extra_with_status(
+        raw, task_id=task_id, row_kind="agent_tasks",
+        plaintext_policy="report", credential_id=credential_id)
+    if status:
+        return {}, False, status
+    return (env if isinstance(env, dict) else {}), True, ""
+
+
+def use_api_env_snapshot(included, plain) -> tuple[dict, bool]:
+    """服务端 /env 是否给出可用快照：只以 included 为准（空 dict 也是合法快照）。"""
+    if not included:
+        return {}, False
+    return (dict(plain) if isinstance(plain, dict) else {}), True

@@ -45,7 +45,8 @@ grape issues pipeline --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE
 grape issues confirm done / status
 # Issue 事件历史（读 Session 历史，防重复分析）
 grape issues events --owner {owner} --repo {repo} --number {n} --json-out
-grape issues awaiting-input --issue_id ${GRAPE_ISSUE_ID:-{issue_id}} --json '{"questions":"...","reason":"..."}' --json-out
+# questions 收字符串或字符串数组（数组按换行拼接、去空项）
+grape issues awaiting-input --issue_id ${GRAPE_ISSUE_ID:-{issue_id}} --json '{"questions":["问题1","问题2"],"reason":"..."}' --json-out
 grape issues create --owner {owner} --repo {repo} --json '{"title":"...","description":"...","assignee":"{user}"}'
 # `--owner` `--repo` `--status` `--sort_order` `--mode` `--assignees` `--json-out`   Issue 列表（阶段/状态聚合）
 grape issues list

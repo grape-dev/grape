@@ -94,9 +94,10 @@ def test_hosting_unsupported_platform_is_explicit():
 def test_transport_providers_and_clone_host():
     provs = repos_mod._transport_providers()
     assert {"gitcode", "gitee", "github", "gitlab"} <= set(provs)
-    assert repos_mod._clone_host("gitee") == "gitee.com"
-    assert repos_mod._clone_host("gitcode") == "gitcode.com"
-    assert repos_mod._clone_host("gitlab") == "gitlab.com"
+    from src.domains.runtime.public import get_platform_card
+    assert get_platform_card("gitee").host == "gitee.com"
+    assert get_platform_card("gitcode").host == "gitcode.com"
+    assert get_platform_card("gitlab").host == "gitlab.com"
 
 
 # ─────────── 4. 探活：按 repo_key provider 打对应平台 ───────────

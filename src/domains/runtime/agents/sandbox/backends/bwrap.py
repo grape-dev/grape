@@ -597,7 +597,6 @@ class BwrapSandbox:
                 # 外部 API key 不进沙箱 env——通过引擎配置文件传入（--ro-bind 只读）
                 # 只保留 grape 内部 token（不是外部 API key）
                 _SAFE_TOKENS = {"GRAPE_API_KEY", "GRAPE_SESSION_TOKEN",
-                                "GRAPE_PROXY_TOKEN",
                                 "BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
                                 # hermes LLM Key——config.yaml 用 ${ENV_VAR} 引用，必须保留
                                 "HERMES_API_KEY",

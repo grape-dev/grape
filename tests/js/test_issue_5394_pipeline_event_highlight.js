@@ -70,7 +70,8 @@ test('AgentView 持久高亮 + 自动滚动 + 返回入口', () => {
   const back = fnBody(AGENT, 'backToPipeline');
   assert.match(back, /G\.app\.nav\('pipe', sourceIssue\.value\)/, '返回流水线未带 issue 以保留选中行');
   assert.match(back, /G\.window\.history\.back\(\)/, '缺少 history.back 兜底');
-  assert.match(AGENT, /agents\.event\.back_to_pipeline/, '头卡缺少返回按钮文案');
+  assert.match(AGENT, /eventHistoryCrumbs/, '缺少返回流水线的面包屑');
+  assert.match(AGENT, /agents\.event\.history_title/, '面包屑缺少事件历史当前项');
   assert.match(AGENT, /agents\.event\.from_context/, '头卡缺少来源上下文文案');
 });
 

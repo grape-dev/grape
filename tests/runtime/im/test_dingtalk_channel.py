@@ -330,11 +330,11 @@ def test_permanent_credentials_error_classification():
 
 def test_trim_seen_evicts_oldest_in_insertion_order():
     """FIFO 裁剪：按插入序淘汰最旧 msgId（替换 set 迭代序的随机裁剪）。"""
-    from src.domains.runtime.im.adapters.dingtalk.channel import _trim_seen
+    from src.domains.runtime.im.adapters.common.seen import trim_seen
     seen = {f"m{i}": None for i in range(10)}
-    _trim_seen(seen, 8)          # 保留最新 8//2=4 条
+    trim_seen(seen, 8)          # 保留最新 8//2=4 条
     assert list(seen) == ["m6", "m7", "m8", "m9"]
-    _trim_seen(seen, 8)          # 已在限内：无操作
+    trim_seen(seen, 8)          # 已在限内：无操作
     assert list(seen) == ["m6", "m7", "m8", "m9"]
 
 

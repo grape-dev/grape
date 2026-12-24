@@ -388,22 +388,22 @@ class TestSandboxManagerProviderConfigInjection:
         assert call_count[0] == 1  # 仍然只调了 1 次
         assert p1 is p2  # 同一实例
 
-    def test_select_provider_from_context_unknown_provider_logs_error(self):
-        """provider 不在 registry → 打 error 日志 → fallback bwrap 或 None。"""
+    def test_select_provider_from_context_unknown_provider_fails_closed(self):
+        """provider 不在 registry → 带 provider 锚的任务 fail-closed（不回落 bwrap）。"""
+        from src.domains.runtime.agents.sandbox.errors import SandboxProviderUnavailable
         from src.domains.runtime.agents.sandbox.manager import SandboxManager
         from src.domains.runtime.agents.sandbox.sandbox_context import SandboxContext
 
-        # 空 registry → provider 不在 → bwrap 也不在 → None
-        mgr = SandboxManager(registry={})
+        # registry 里带 bwrap 也不许用：任务有 provider 锚，云 provider 缺失必须失败
+        mgr = SandboxManager(registry={"bwrap": lambda **kw: MagicMock()})
         mgr.set_provider_configs({"unknown_provider": {}})
 
         ctx = SandboxContext(sandbox_provider="unknown_provider")
-        # mock detect_capabilities 返回 bwrap 不可用
-        with patch("src.domains.runtime.agents.sandbox.detect.detect_capabilities", return_value={"bwrap_available": False}):
-            provider, template_id = mgr._select_provider_from_context(ctx, "unknown")
-        # bwrap 不可用 → (None, "")
-        assert provider is None
-        assert template_id == ""
+        with patch("src.domains.runtime.agents.sandbox.detect.detect_capabilities", return_value={"bwrap_available": True}):
+            with pytest.raises(SandboxProviderUnavailable) as exc:
+                mgr._select_provider_from_context(ctx, "unknown")
+        assert exc.value.code == "provider_unavailable"
+        assert exc.value.reason == "not_in_registry"
 
 
 # ---------------------------------------------------------------------------

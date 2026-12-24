@@ -18,8 +18,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.api import scene_precheck
-import src.api.pipeline_config as pipeline_config
+from src.domains.runtime import scene_precheck
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 import src.domains.runtime.engine.service as engine_service
 from src.domains.runtime.engine.service import _auto_advance_after_complete
@@ -263,7 +263,7 @@ def test_scene_precheck_still_blocks_unknown_skill(monkeypatch):
 
 def test_org_scene_real_issue_creation_passes_precheck(monkeypatch):
     """真实走 create_task_via_issue：预校验不 mock，org 技能靠内置包放行。"""
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     _patch_scene(monkeypatch)
     monkeypatch.setattr(ic, "_find_open_issue_by_title", lambda *a, **kw: None)
@@ -304,14 +304,14 @@ def _patch_advance(monkeypatch, *, stage, transition, events, stages, stage_sets
                         lambda repo_key, issue_id, st, owner, **kw: stage_sets.append((st, owner)))
     monkeypatch.setattr(pipeline_config, "get_pipeline_transition",
                         lambda *a, **kw: transition)
-    import src.api.event_store as es
+    import src.domains.runtime.event_store as es
     monkeypatch.setattr(es, "append_event", lambda **kw: events.append(kw) or 777)
-    import src.api.a2a_dispatch as ad
+    import src.domains.runtime.a2a_dispatch as ad
     dispatched = []
     _result = dispatch_result or {"status": "ok", "seq": 777}
     monkeypatch.setattr(ad, "run_a2a_dispatch",
                         lambda *a, **kw: dispatched.append((a, kw)) or _result)
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     monkeypatch.setattr(ic, "_get_issue_title", lambda *a, **kw: "组织需求")
     return dispatched
 

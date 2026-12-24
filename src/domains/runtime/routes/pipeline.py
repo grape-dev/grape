@@ -1,11 +1,13 @@
 """Pipeline 路由：Issue 工作流聚合展示"""
+import contextlib
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident
 from src.domains.runtime.pipeline.owner_display import resolve_human_owner
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 
 class _OwnedCursor:
@@ -77,15 +79,38 @@ class _DomainDbProxy:
 
 _rt_db = _DomainDbProxy()
 
+
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 
+
+from src.domains.runtime.db_read import runtime_read_cursor as _runtime_read_cursor
+
+
+@contextlib.contextmanager
+def _read_cursor(db=None):
+    db = _rt_db if db is None else db
+    if type(db) is _DomainDbProxy:
+        with _runtime_read_cursor() as c:
+            yield c
+        return
+    from src.kernel import session_manager
+    with session_manager.db_lock:
+        c = db.cursor()
+        try:
+            yield c
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
 # Issue #3444：状态映射收敛单一来源——直接复用 pipeline_status.EVENT_STATUS_MAP，
 # 消除本表缺 skipped/deduped（去重留痕）导致 issues_center status_num 回落 0(pending)
 # 的口径不一致；takeover→running 语义同值保留。
-from src.api.pipeline_status import EVENT_STATUS_MAP as STAGE_STATUS_MAP  # noqa: E402
+from src.domains.runtime.pipeline_status import EVENT_STATUS_MAP as STAGE_STATUS_MAP  # noqa: E402
 
 # Issue #2925 / 架构闸 A8 整改：标题兜底的实现（占位判定单一事实源、缓存三件套、
 # 窗口收敛编排、写回护栏）已下沉到 `src/domains/runtime/pipeline/title_backfill.py`；
@@ -181,7 +206,7 @@ def _scene_label_for_event(scene_id: str, get_pipe_cfg, repo_key: str, pipe_cfg_
     try:
         _cfg = get_pipe_cfg(scene_id) if get_pipe_cfg else None
         if not _cfg:
-            from src.api.pipeline_config import get_pipeline_config
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
             _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
             if pipe_cfg_cache is not None:
                 pipe_cfg_cache[scene_id] = _cfg
@@ -233,10 +258,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
         _iss_num = _issue_number_of(issue_id)
         if _iss_num is not None:
             try:
-                from src.kernel.session_manager import db_lock as _dl
-                _db = _rt_db
-                with _dl:
-                    _c = _db.cursor()
+                with _read_cursor() as _c:
                     _c.execute("SELECT title FROM issue WHERE repo_key=? AND issue_number=?", (repo_key, _iss_num))
                     _t = _c.fetchone()
                     if _t and _t[0] and not _is_placeholder(_t[0]):
@@ -296,9 +318,8 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     # `_backfill_window_titles`（有界并发 + 负缓存），此处不再逐条串行外呼
     # （Issue #2925：原实现 97 条 → 22~37s，且写回口径失配导致永不收敛）。
     # 统一计算节点状态（与任务详情页共享同一套逻辑）
-    from src.api.pipeline_status import (
-        compute_node_statuses, STATUS_COMPLETED, STATUS_FAILED, STATUS_FAILED_PASSED,
-        STATUS_RUNNING)
+    from src.domains.runtime.pipeline_status import (
+        compute_node_statuses, STATUS_COMPLETED, STATUS_FAILED, STATUS_RUNNING)
 
     # 优先从批量 stage_map 取（消除 get_issue_stage/get_issue_scene N+1）
     _st = (stage_map or {}).get(issue_id) or {}
@@ -306,7 +327,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     _scene_id = _st.get("scene_id", "")
     _pipe_cfg = get_pipe_cfg(_scene_id) if _scene_id and get_pipe_cfg else None
     if not _pipe_cfg and _scene_id:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _pipe_cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
         if pipe_cfg_cache is not None:
             pipe_cfg_cache[_scene_id] = _pipe_cfg
@@ -335,16 +356,12 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
             }
         else:
             _latest_event = None
-        # Issue #6539：失败节点展示名随阶段下发（已越过（曾失败）仍保留曾失败节点名，
-        # 与 STATUS_FAILED 共用同一解析链，避免前端回退到原始节点 id）。
         stages.append({"agent": n.get("id", ""),
                        "failed_node": n.get("failed_node", "") or "",
                        "failed_node_name": n.get("failed_node_name", "") or "",
                        "latest_event": _latest_event})
 
-    # Issue #6539：已越过（STATUS_FAILED_PASSED）的失败不阻断整体完成判定；
-    # 仅未被后续阶段越过的 STATUS_FAILED 才把整条流水线判为 Failed。
-    all_done = all(s in (STATUS_COMPLETED, STATUS_FAILED_PASSED) for s in stage_statuses)
+    all_done = all(s == STATUS_COMPLETED for s in stage_statuses)
     any_failed = any(s == STATUS_FAILED for s in stage_statuses)
     any_running = any(s == STATUS_RUNNING for s in stage_statuses)
 
@@ -441,7 +458,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     if scene_id:
         _cfg = get_pipe_cfg(scene_id) if get_pipe_cfg else None
         if not _cfg:
-            from src.api.pipeline_config import get_pipeline_config
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
             _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
         if _cfg:
             issue_pipeline_config = _cfg
@@ -459,7 +476,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     else:
         display_issue_id = issue_id
 
-    from src.api.pipeline_status import attach_stall_state, extract_failed_node
+    from src.domains.runtime.pipeline_status import attach_stall_state, extract_failed_node
     _failed_node, _failed_node_name = extract_failed_node(_nodes, stage_statuses)
     _out = {
         "issue_id": display_issue_id,
@@ -489,7 +506,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
                        confirm_minutes=confirm_minutes, issue_state=_issue_native_state)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
-        from src.api.pipeline_status import attach_observability
+        from src.domains.runtime.pipeline_status import attach_observability
         # Issue #5361：终态前置门与顶层停滞判定同口径（补齐 task_status/issue_state）。
         attach_observability(_out, [repo_key], issue_events,
                              issue_state=_issue_native_state, stage=stage,
@@ -503,11 +520,8 @@ def _running_issue_ids(repo_keys) -> set[str]:
     """按 repo 查 agent_tasks 中 queued/dispatched/running 的 issue_id 集合（前端 B 执行态派生）。"""
     if isinstance(repo_keys, str):
         repo_keys = [repo_keys]
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
     try:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             c.execute(
                 "SELECT DISTINCT issue_id FROM agent_tasks WHERE repo_key IN ({}) AND status IN ('queued','dispatched','running') AND issue_id NOT IN ('', '#0')".format(
                     ",".join("?" * len(repo_keys))
@@ -529,7 +543,7 @@ def _pipeline_event_pred(alias: str):
     都不能作为「最新一条」参与判定。返回 (sql, params)。
     """
     from src.api.pipeline_constants import NON_PIPELINE_EVENT_TYPES
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES, SYSTEM_TRACE_EVENT_TYPES
+    from src.domains.runtime.pipeline_status import DEDUP_LEFTOVER_STATUSES, SYSTEM_TRACE_EVENT_TYPES
 
     skip_types = tuple(NON_PIPELINE_EVENT_TYPES) + tuple(SYSTEM_TRACE_EVENT_TYPES)
     # Issue #3201：skipped_takeover 是被 active 接管守门忽略的事件，不参与节点状态
@@ -545,41 +559,26 @@ def _pipeline_event_pred(alias: str):
     return sql, (*skip_types, *skip_statuses)
 
 
-def _agent_rank_case(alias: str) -> str:
-    """阶段先后序号 = `AGENT_ORDER` 位置（与 compute_node_statuses 的节点顺序同源）。
-
-    只用执行段 tag；未知 agent 落 NULL，使「更靠后」比较为假——宁可保留失败，
-    也不凭无法确定的顺序把真实失败清零。
-    """
-    whens = " ".join(f"WHEN '{a}' THEN {i}" for i, a in enumerate(AGENT_ORDER))
-    return f"CASE {alias}.agent_type {whens} ELSE NULL END"
-
-
 def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     """Issue #1077-P：把「要构建哪几条流水线」下推到 SQL。
 
     返回 (ordered_ids, total, failed_ids)：
       ordered_ids : 按最新事件倒序的 issue（已按场景过滤），只取前 need 条
       total       : 该范围（全仓/单场景）的 issue 总数（用于 history_total）
-      failed_ids  : 其中「整条流水线失败」的 issue 集合：存在一条 status='failed' 的
-                    参与聚合事件，它既是该阶段的最新事件，又没有被更靠后阶段节点的
-                    「最新」进入事件越过（与 compute_node_statuses 的 STATUS_FAILED /
-                    passed_failure_indices 同口径：按各 agent 的最新事件判进入态，
-                    而不是任一历史事件）。
+      failed_pairs: {(issue_id, agent_type)}——某 agent 最新参与聚合事件 status='failed'
+                    （与 compute_node_statuses 的状态码 3 同口径）。调用方还需按该
+                    issue 所属场景的节点集合收口，见 `_resolve_scene_failed_ids`。
 
     场景判定用 SQL LEFT JOIN：issue.scene_id 权威、events.scene_id 兜底，
     走 idx_tasks_repo_issue(repo_key, issue_number) 等值查找，不扫全表。
     """
-    from src.kernel.session_manager import db_lock
-    db = _rt_db
     _ph = ",".join("?" * len(repo_keys))
     need = max(1, int(need))
     # Issue #1312：审计事件与无归属事件不参与流水线聚合
     _exclude_clause = " AND e.event_type <> 'admin_action' AND e.issue_id NOT IN ('', '#0')"
     _join = ""
     _scene_clause, _scene_params = "", []
-    with db_lock:
-        c = db.cursor()
+    with _read_cursor() as c:
         # 场景过滤：issue.scene_id 权威、events.scene_id 兜底。
         # 原写法 LEFT JOIN issue + CAST(SUBSTR(e.issue_id,2)) 逐行换算 issue_number，
         # 1.6 万事件的仓库实测 39 秒（EXPLAIN：8911 行驱动 + 每行 33 次 ref 查找），
@@ -626,29 +625,14 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
 
             (*repo_keys, *_scene_params))
         total = c.fetchone()[0]
-        # ③ 失败集合：存在一条 status='failed' 的参与聚合事件，它既是该阶段的最新
-        # 事件，又没有被「更靠后阶段」节点的「最新」进入事件越过。阶段先后按
-        # AGENT_ORDER 判定，与 compute_node_statuses/passed_failure_indices 同口径：
-        # - 仅凭 seq 全局比较会把「后段失败后回退前置阶段重跑」（qa failed 之后
-        #   coding running）误判为已越过；
-        # - e2 必须同时是该 agent 的最新参与聚合事件，否则后段节点被更晚的
-        #   cancelled/pending 覆盖时，历史 running 会冒充「已进入」而在
-        #   passed_failure_indices 里判成未越过，导致菜单 failed_count 与流水线
-        #   Failed 结论分叉（coding failed / sre running / sre cancelled）。
-        # 审计/元数据、系统留痕、去重留痕都不算推进证据。
+        # ③ 失败集合：每个 (issue, agent) 取最新参与聚合事件后判 failed。
         # 不用窗口函数：ROW_NUMBER 是 MySQL 8.0 才有的，5.7 直接 1064，
         # 而这整块一旦抛错就退化成「全仓构建」的 fallback（见调用方 except），
         # 场景页会静默显示所有场景的流水线。NOT EXISTS 语义等价，SQLite/MySQL 5.7 都能跑。
         _pred_e, _pred_e_params = _pipeline_event_pred("e")
-        _pred_e2, _pred_e2_params = _pipeline_event_pred("e2")
         _pred_e3, _pred_e3_params = _pipeline_event_pred("e3")
-        _pred_e4, _pred_e4_params = _pipeline_event_pred("e4")
-        _rank_e = _agent_rank_case("e")
-        _rank_e2 = _agent_rank_case("e2")
-        # 「新进入」= running/completed/failed/takeover（takeover 映射为 running）。
-        _entered = "'running','completed','failed','takeover'"
         c.execute(
-            f"SELECT DISTINCT e.issue_id FROM events e {_join} "
+            f"SELECT DISTINCT e.issue_id, e.agent_type FROM events e {_join} "
             f"WHERE e.repo_key IN ({_ph}){_exclude_clause} AND e.agent_type != ''"
             f"{_scene_clause} AND e.status = 'failed' AND {_pred_e}"
             # 本条失败仍是该阶段的最新参与聚合事件：同阶段重跑的新事件会覆盖失败，
@@ -656,23 +640,98 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
             f" AND NOT EXISTS (SELECT 1 FROM events e3"
             f"                 WHERE e3.repo_key = e.repo_key AND e3.issue_id = e.issue_id"
             f"                   AND e3.agent_type = e.agent_type AND e3.seq > e.seq"
-            f"                   AND {_pred_e3})"
-            # 只有更靠后阶段的「最新」进入事件才越过前置失败，且回退前置阶段的重跑不算。
-            f" AND NOT EXISTS (SELECT 1 FROM events e2"
-            f"                 WHERE e2.repo_key = e.repo_key AND e2.issue_id = e.issue_id"
-            f"                   AND e2.seq > e.seq AND e2.status IN ({_entered})"
-            f"                   AND {_rank_e2} > {_rank_e} AND {_pred_e2}"
-            # e2 必须是该后段 agent 的最新参与聚合事件：被更晚的 cancelled/pending
-            # 覆盖后，历史 running 不再是该节点的当前状态，不能当作越过证据。
-            f"                   AND NOT EXISTS (SELECT 1 FROM events e4"
-            f"                                   WHERE e4.repo_key = e2.repo_key"
-            f"                                     AND e4.issue_id = e2.issue_id"
-            f"                                     AND e4.agent_type = e2.agent_type"
-            f"                                     AND e4.seq > e2.seq AND {_pred_e4}))",
-            (*repo_keys, *_scene_params, *_pred_e_params, *_pred_e3_params,
-             *_pred_e2_params, *_pred_e4_params))
-        failed = {r[0] for r in c.fetchall()}
-    return ordered, total, failed
+            f"                   AND {_pred_e3})",
+            (*repo_keys, *_scene_params, *_pred_e_params, *_pred_e3_params))
+        failed_pairs = {(r[0], r[1]) for r in c.fetchall()}
+    return ordered, total, failed_pairs
+
+
+def _scene_node_tags(scene_id: str, repo_key: str, cfg_cache: dict = None) -> set:
+    """场景配置里可作为 agent 匹配键的集合（节点的 tag 与 id 都收）。
+
+    行结论 `compute_node_statuses` 既按节点 `id` 匹配事件、也回落 `tag`；失败集合
+    只认其中一个键时，`id != tag` 的场景会重新出现「行 Failed、计数 0」的反向分叉。
+    未知场景回落 AGENT_ORDER，与行构建时的节点兜底同口径。
+    结算结果按 ("tags", scene_id) 缓存在同一个配置缓存里，缺配置也不会逐对重查。
+    """
+    key = ("tags", scene_id)
+    if cfg_cache is not None and key in cfg_cache:
+        return cfg_cache[key]
+    cfg = cfg_cache.get(scene_id) if cfg_cache is not None else None
+    if cfg is None and scene_id:
+        try:
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
+            cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+        except Exception as _e:
+            log.warning(f"[pipeline] scene config load failed (scene={scene_id!r}): {_e}")
+            cfg = None
+        if cfg_cache is not None:
+            cfg_cache[scene_id] = cfg
+    tags = set()
+    for n in ((cfg or {}).get("nodes") or []):
+        if not isinstance(n, dict):
+            continue
+        for _k in ("tag", "id"):
+            _v = str(n.get(_k) or "").strip()
+            if _v:
+                tags.add(_v)
+    if not tags:
+        tags = set(AGENT_ORDER)
+    if cfg_cache is not None:
+        cfg_cache[key] = tags
+    return tags
+
+
+def _resolve_scene_failed_ids(failed_pairs, repo_keys: list, *, repo_key: str = "",
+                              cfg_cache: dict = None) -> set:
+    """Issue #3961：把失败对收口到「该 issue 所属场景的节点集合」。
+
+    失败集合原先按全仓口径取（不限定场景节点），而行结论由 compute_node_statuses
+    只遍历场景节点，于是同一个响应里可以 failed_count>=1 而所有行都是 Released。
+    agent 不在该 issue 场景的节点集合内，就不算这条流水线的失败。
+    取不到 issue 归属（PR 伪 issue、无 issue 行）时按 AGENT_ORDER 兜底，宁可多算不漏算。
+    issue 号按 500 一批查询：失败对是全仓口径，整仓一次 IN 可能越过驱动的参数上限。
+    """
+    pairs = set(failed_pairs or ())
+    if not pairs:
+        return set()
+
+    def _num_of(issue_id) -> int | None:
+        _s = str(issue_id or "")
+        return int(_s[1:]) if (_s.startswith("#") and _s[1:].isdigit()) else None
+
+    numbers = sorted({n for n in (_num_of(iid) for iid, _a in pairs) if n is not None})
+    scene_of = {}
+    if numbers:
+        _ph = ",".join("?" * len(repo_keys))
+        for _start in range(0, len(numbers), 500):
+            _batch = numbers[_start:_start + 500]
+            try:
+                with _read_cursor() as c:
+                    c.execute(
+                        f"SELECT issue_number, scene_id FROM issue WHERE repo_key IN ({_ph})"
+                        f" AND issue_number IN ({','.join('?' * len(_batch))})",
+                        (*repo_keys, *_batch))
+                    for num, sid in c.fetchall():
+                        scene_of[int(num)] = str(sid or "").strip()
+            except Exception as _e:
+                log.warning(
+                    f"[pipeline] failed-count scene lookup failed "
+                    f"(offset={_start}, size={len(_batch)}): {_e}")
+    # 每个场景只解析一次节点集合，避免失败对数量放大成 N 次配置查询
+    agents_by_scene = {}
+    for iid, agent in pairs:
+        _n = _num_of(iid)
+        _sid = scene_of.get(_n, "") if _n is not None else ""
+        agents_by_scene.setdefault(_sid, set()).add(str(agent or ""))
+    tags_by_scene = {sid: _scene_node_tags(sid, repo_key, cfg_cache) for sid in agents_by_scene}
+    failed_ids = set()
+    for iid, agent in pairs:
+        _n = _num_of(iid)
+        _sid = scene_of.get(_n, "") if _n is not None else ""
+        if str(agent or "") in tags_by_scene[_sid]:
+            failed_ids.add(iid)
+    return failed_ids
 
 
 def _attach_trace_origins(db, db_lock, events) -> None:
@@ -683,9 +742,10 @@ def _attach_trace_origins(db, db_lock, events) -> None:
     """
     if not events:
         return
-    from src.api.pipeline_status import attach_trace_origins_for
+    from src.domains.runtime.pipeline_status import attach_trace_origins_for
 
-    attach_trace_origins_for(db, db_lock, events)
+    _reader = _runtime_read_cursor if type(db) is _DomainDbProxy else None
+    attach_trace_origins_for(db, db_lock, events, reader=_reader)
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
@@ -703,8 +763,8 @@ def get_pipeline(owner: str, repo: str,
     _rk_scoped = bool(_rk_bare) and _rk_bare.lower() == _owner_repo.lower()
     repo_key = _rk_in if _rk_scoped else to_repo_key(_owner_repo)
 
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import guard_repo_read
+    guard_repo_read(user, "repo.pipeline.read", repo_key)
 
     # 同时查各平台前缀的事件（用户可能切换了 provider）
     # S104/D78：候选集卡派生（合并重同步——weekly-10 版回退成写死
@@ -721,12 +781,17 @@ def get_pipeline(owner: str, repo: str,
     # （每次还做一次后端探测）单独就占 0.8s。
     _scene_filter = str(scene_id or "").strip()
     _need = 1 + max(int(history_offset or 0), 0) + int(history_limit)
+    # 场景配置缓存（同仓库内 scene_id 去重，消除 get_pipeline_config N+1）；
+    # 失败集合收口也要用同一份缓存，故在窗口查询之前建立。
+    _pipe_cfg_cache = {}
     from src.kernel.otel import feature_span
     with feature_span("pipeline.window_pushdown",
                       {"repo_keys": len(_repo_keys), "need": _need,
                        "scene_filter": 1 if _scene_filter else 0}) as _sp_win:
         try:
-            _win_ids, _issues_total, _failed_ids = _pipeline_window(_repo_keys, _scene_filter, _need)
+            _win_ids, _issues_total, _failed_pairs = _pipeline_window(_repo_keys, _scene_filter, _need)
+            _failed_ids = _resolve_scene_failed_ids(
+                _failed_pairs, _repo_keys, repo_key=repo_key, cfg_cache=_pipe_cfg_cache)
             _pushdown_ok = True
         except Exception as _e:
             log.warning(f"pipeline window pushdown failed, fallback to full load: {_e}")
@@ -742,8 +807,7 @@ def get_pipeline(owner: str, repo: str,
     with feature_span("pipeline.events_query",
                       {"repo_keys": len(_repo_keys),
                        "pushdown": 1 if _pushdown_ok else 0}) as _sp_ev:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             try:
                 _where = ("repo_key IN ({}) AND issue_id NOT IN ('', '#0') "
                           "AND event_type <> 'admin_action'").format(",".join("?" * len(_repo_keys)))
@@ -801,8 +865,7 @@ def get_pipeline(owner: str, repo: str,
             with feature_span("pipeline.issue_batch",
                               {"issue_nums": len(_iss_nums), "repo_keys": len(_repo_keys)}) as _sp_is:
                 try:
-                    with db_lock:
-                        c = db.cursor()
+                    with _read_cursor() as c:
                         c.execute(
                             "SELECT issue_number, title, stage, owner_agent, assignee, "
                             "scene_id, parent_issue_id, is_subtask_mode, status "
@@ -829,9 +892,7 @@ def get_pipeline(owner: str, repo: str,
                     except Exception as _se:
                         log.debug(f"[pipeline] span attribute failed (issue rows): {_se}")
 
-    # 场景配置缓存（同仓库内 scene_id 去重，消除 get_pipeline_config N+1）
-    _pipe_cfg_cache = {}
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     def _get_pipe_cfg(scene_id):
         if scene_id not in _pipe_cfg_cache:
             _pipe_cfg_cache[scene_id] = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
@@ -900,8 +961,7 @@ def get_pipeline(owner: str, repo: str,
     # 20 万 issue / 6 千事件编号时退化成平方级，这是 13s 耗时的主因。
     _issue_ids_set = set(issue_ids)
     try:
-        with db_lock:
-            c = db.cursor()
+        with _read_cursor() as c:
             # 索引友好写法：events(repo_key, issue_id) 等值查找，避免 20 万 issue × 全表扫描
             c.execute(
                 "SELECT i.issue_number, i.title FROM issue i "
@@ -943,7 +1003,7 @@ def get_pipeline(owner: str, repo: str,
     history = pipelines[_h_start:_h_end] if len(pipelines) > 1 else []
     _has_more = (_offset + history_limit) < history_total
 
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     # 注：此前的占位局部变量与入参 scene_id 同名会互相覆盖，改为独立变量名（语义仍是「按场景取配置」）
     _scene_cfg_id = ""
     pipeline_config = get_pipeline_config(_scene_cfg_id) if _scene_cfg_id else None
@@ -971,3 +1031,7 @@ def get_pipeline(owner: str, repo: str,
         "tasks_without_events": tasks_without_events,
         "has_tasks_without_events": len(tasks_without_events) > 0,
     }
+
+
+
+add_subgroup_routes(router)

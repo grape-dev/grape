@@ -8,6 +8,7 @@
 
 对应设计文档：docs/new-version2/feishu-qr-app-onboarding-plan.md
 """
+from src.kernel.audit.decorators import audited
 
 import asyncio
 
@@ -377,6 +378,7 @@ def _guard_and_create_task(user_id, task_id, bot_type, repo_key) -> None:
 
 
 @router.post("/start", operation_id="feishu_onboard_start", summary="Start Feishu scan onboarding", description="Creates a scan-onboarding task and returns task_id; poll status for the QR/result.")
+@audited
 async def start_onboard(body: StartBody, user: dict = Depends(require_no_session_token)):
     """创建扫码任务，返回 task_id（前端轮询 status 获取二维码/结果）。"""
     if body.bot_type not in ("chat_bot", "vod_bot"):
@@ -426,6 +428,7 @@ class CancelBody(BaseModel):
     task_id: str = ""
 
 @router.post("/cancel", operation_id="feishu_onboard_cancel", summary="Cancel Feishu onboarding", description="Cancels an in-progress scan task. connected tasks cancel idempotently without affecting saved config.")
+@audited
 def cancel_onboard(body: CancelBody, user: dict = Depends(require_no_session_token)):
     """取消进行中的扫码任务。已 connected 的任务取消为幂等，不影响已保存配置。"""
     t = _get_task(body.task_id)

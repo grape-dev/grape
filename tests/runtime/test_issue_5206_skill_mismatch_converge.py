@@ -217,5 +217,6 @@ def test_guard_exit_points_wired_to_converge():
     pe = inspect.getsource(event_pipeline._fail_event)
     assert "converge_skill_mismatch_failure" in pe
     assert "skill_gate" in inspect.getsource(event_pipeline)
-    ft = inspect.getsource(service.fail_task)
+    ft = inspect.getsource(service.fail_task) + "".join(
+        inspect.getsource(f) for f in (service.FAIL_TASK_STAGE_FUNCS + service.FAIL_TASK_STAGE_HELPERS))
     assert "converge_skill_mismatch_failure" in ft

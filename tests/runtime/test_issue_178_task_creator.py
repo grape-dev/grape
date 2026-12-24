@@ -17,7 +17,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 from unittest.mock import patch, MagicMock
 
 from src.domains.runtime.routes import tasks as tasks_mod
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 from fastapi.testclient import TestClient
 from src.api.main import app
 from src.api.deps import get_current_user, get_current_user_or_api_key
@@ -201,7 +201,7 @@ def test_user_a_creates_task_assignee_is_a():
     client = TestClient(app)
     # Issue #343: _gitcode_api_with_refresh 已删除，建单走 bot token + _post_gitcode_issue
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=_req_fake), \
-         patch("src.api.issues_center._post_gitcode_issue", side_effect=_issue_post_fake), \
+         patch("src.domains.runtime.issues_center._post_gitcode_issue", side_effect=_issue_post_fake), \
          patch("src.api.deps.get_user_token_for_repo", return_value="bot_token_178"):
         r = client.post("/api/issues/test_ab/demo", headers=_headers_a,
                         json={"repo_key": "test_ab/demo", "title": "用户A的任务", "description": "desc"})
@@ -221,7 +221,7 @@ def test_user_b_creates_task_assignee_is_b():
     _cleanup_issues("gitcode:test_ab/demo")
     client = TestClient(app)
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=_req_fake), \
-         patch("src.api.issues_center._post_gitcode_issue", side_effect=_issue_post_fake), \
+         patch("src.domains.runtime.issues_center._post_gitcode_issue", side_effect=_issue_post_fake), \
          patch("src.api.deps.get_user_token_for_repo", return_value="bot_token_179"):
         r = client.post("/api/issues/test_ab/demo", headers=_headers_b,
                         json={"repo_key": "test_ab/demo", "title": "用户B的任务", "description": "desc"})

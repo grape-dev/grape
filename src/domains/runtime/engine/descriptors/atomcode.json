@@ -24,7 +24,7 @@
       "--ephemeral"
     ]
   },
-  "model_config_path": "",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {
@@ -32,6 +32,6 @@
     "session_resume": false
   },
   "usage": {
-    "mode": "event_stream"
+    "mode": "atomcode_session"
   }
 }

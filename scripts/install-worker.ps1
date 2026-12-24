@@ -5,6 +5,11 @@
 #   或带参数：
 #   & ([scriptblock]::Create((irm https://<grape主控>/api/runtime/install.ps1))) -Token <rta_...> -Server https://<grape主控>
 #
+# 安装/升级末尾会幂等注册开机自启计划任务（非管理员等失败仅告警并给出手工修复命令）。
+# 已安装的节点可单独执行 .\install-worker.ps1 -RegisterAtStartup [-Dir 安装目录]。
+# 权限、S4U（无交互桌面/网络共享凭据/EFS）、日志与退出码、修复与卸载步骤见
+# docs/deployment/windows-worker-autostart.md。
+#
 # 流程：
 #   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息）
 #   2. 解压到用户目录（默认 $HOME\grape，-Dir 可改）
@@ -22,7 +27,8 @@ param(
     [string]$Dir = "",
     [switch]$Force,
     # Issue #3874: skip the hermes model-config alignment check and only register opencode.
-    [switch]$SkipEngineCheck
+    [switch]$SkipEngineCheck,
+    [switch]$RegisterAtStartup
 )
 
 $ErrorActionPreference = "Stop"
@@ -108,6 +114,138 @@ function Show-WorkerLogTail {
     Log "----- end log tail -----"
 }
 
+# 安装目录可含空格：-File 的参数要自带引号，否则 Start-Process 按空格拆成多个参数。
+function Start-WorkerLauncher([string]$ScriptPath) {
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $ScriptPath) -WindowStyle Hidden -PassThru | Out-Null
+}
+
+# 统一的安装目录归一化口径：配置目录与计划任务命名必须共用，尾随分隔符/大小写不得分叉。
+function Get-NormalizedWorkerPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $trimmed = $full.TrimEnd('\', '/')
+    if ($trimmed -match '^[A-Za-z]:$') { return $trimmed + '\' }
+    if (-not $trimmed) { return $full }
+    return $trimmed
+}
+
+function Test-DefaultWorkerInstallDir([string]$InstallDir) {
+    $actual = Get-NormalizedWorkerPath $InstallDir
+    $default = Get-NormalizedWorkerPath (Join-Path $HOME "grape")
+    return [string]::Equals($actual, $default, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# 从既有计划任务的 -File 参数提取动作脚本路径；旧任务可能没有 WorkingDirectory，不能据此判冲突。
+function Get-WorkerTaskScriptPath($Task) {
+    if (-not $Task -or -not $Task.Actions) { return $null }
+    foreach ($act in @($Task.Actions)) {
+        $raw = [string]$act.Arguments
+        if (-not $raw) { continue }
+        $m = [regex]::Match($raw, '-File\s+(?:"([^"]+)"|(\S+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $m.Success) { continue }
+        $candidate = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        if (-not $candidate) { continue }
+        if (-not [System.IO.Path]::IsPathRooted($candidate) -and $act.WorkingDirectory) {
+            $candidate = Join-Path ([string]$act.WorkingDirectory) $candidate
+        }
+        try { return (Get-NormalizedWorkerPath $candidate) } catch { return $candidate }
+    }
+    return $null
+}
+
+function Test-TaskUsesWorkerScript($Task, [string]$ScriptPath) {
+    $expected = Get-NormalizedWorkerPath $ScriptPath
+    $taskScript = Get-WorkerTaskScriptPath $Task
+    if ($taskScript -and [string]::Equals($taskScript, $expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    # 兜底只认 -File 的完整路径 token，路径后必须是引号/空白/结尾，避免 start-worker.ps1.bak
+    # 或其它参数文本含该路径的任务被当成同一脚本。
+    if ($Task -and $Task.Actions) {
+        $pattern = '-File\s+"?' + [regex]::Escape($expected) + '(?:"|\s|$)'
+        foreach ($act in @($Task.Actions)) {
+            $raw = [string]$act.Arguments
+            if ($raw -and [regex]::IsMatch($raw, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Register-WorkerStartup([string]$InstallDir) {
+    $root = Get-NormalizedWorkerPath $InstallDir
+    $scriptPath = Join-Path $root "start-worker.ps1"
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw "Missing worker launcher: $scriptPath"
+    }
+
+    $name = "GrapeWorker"
+    if (-not (Test-DefaultWorkerInstallDir $root)) {
+        # 自定义目录各有独立的 runtime.env，不能相互覆盖计划任务。
+        # 后缀取路径哈希的前若干字节（每字节两位十六进制），足以区分同机不同安装目录。
+        $taskNameSuffixBytes = 8
+        $bytes = [Text.Encoding]::UTF8.GetBytes($root.ToUpperInvariant())
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $name += "-" + [BitConverter]::ToString($hash.ComputeHash($bytes), 0, $taskNameSuffixBytes).Replace("-", "")
+        } finally { $hash.Dispose() }
+    }
+
+    $existingTasks = @(Get-ScheduledTask -TaskPath "\")
+    $targetExisting = $existingTasks | Where-Object { $_.TaskName -eq $name } | Select-Object -First 1
+    if ($targetExisting -and -not (Test-TaskUsesWorkerScript $targetExisting $scriptPath)) {
+        $otherScript = Get-WorkerTaskScriptPath $targetExisting
+        throw "Task $name already exists for another worker script ($otherScript)."
+    }
+    $legacyTasks = @($existingTasks | Where-Object {
+        $_.TaskName -ne $name -and (Test-TaskUsesWorkerScript $_ $scriptPath)
+    })
+
+    $exe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $argsLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $argsLine -WorkingDirectory $root
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    try {
+        Register-ScheduledTask -TaskName $name -TaskPath "\" -Action $action -Trigger $trigger `
+            -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    } catch {
+        throw "Cannot register $name. Retry -RegisterAtStartup in an elevated PowerShell as $user. $_"
+    }
+    foreach ($legacy in $legacyTasks) {
+        try {
+            Unregister-ScheduledTask -TaskName $legacy.TaskName -TaskPath "\" -Confirm:$false -ErrorAction Stop
+            Log "Removed legacy startup task $($legacy.TaskName) for the same worker script"
+        } catch {
+            throw "Registered $name but cannot remove legacy task $($legacy.TaskName): $_"
+        }
+    }
+    Log "Registered startup task $name for $user ($root)"
+}
+
+function Register-WorkerStartup-OnInstall {
+    try {
+        Register-WorkerStartup $InstallRoot
+    } catch {
+        Log "Warning: startup task not registered: $($_.Exception.Message)"
+        Log "Registration needs an elevated PowerShell for the install account; run the manual repair command:"
+        $manualCommand = "powershell -NoProfile -ExecutionPolicy Bypass -Command `"& ([scriptblock]::Create((irm $Server/api/runtime/install.ps1))) -RegisterAtStartup -Dir '$Dir'`""
+        Log "  $manualCommand"
+    }
+    Log "Startup task guide (permissions, limitations, repair): docs/deployment/windows-worker-autostart.md"
+}
+
+if (-not $Dir) { $Dir = Join-Path $HOME "grape" }
+$InstallRoot = Get-NormalizedWorkerPath $Dir
+$IsDefaultWorkerDir = Test-DefaultWorkerInstallDir $InstallRoot
+if ($RegisterAtStartup) {
+    Register-WorkerStartup $InstallRoot
+    return
+}
+
 # ===== 参数校验 =====
 if (-not $Token) {
     # 尝试从环境变量读取
@@ -122,11 +260,6 @@ if (-not $Server) {
     Log "No -Server specified, using default $Server (add -Server https://<your-controller> if incorrect)"
 }
 $Server = $Server.TrimEnd('/')
-
-if (-not $Dir) {
-    # 设备名复用块要按 $Dir 定位实例 runtime.env，必须先落定默认安装目录。
-    $Dir = Join-Path $HOME "grape"
-}
 
 if (-not $Device) {
     # 已有安装记录过设备名就沿用。auto-upgrade 重跑本脚本时不带 -Device，
@@ -161,9 +294,8 @@ $Venv = Join-Path $Dir ".venv"
 # repo already consumes GRAPE_CONFIG_DIR with three other semantics) so the
 # worker-side read consumes it instead of re-deriving. Default-dir installs do
 # NOT export the key at all (shared paths, no env pollution).
-$DefaultDir = Join-Path $HOME "grape"
-if (([System.IO.Path]::GetFullPath($Dir)) -ne ([System.IO.Path]::GetFullPath($DefaultDir))) {
-    $CfgDir = Join-Path $Dir "etc"
+if (-not $IsDefaultWorkerDir) {
+    $CfgDir = Join-Path $InstallRoot "etc"
     Log "Config dir: $CfgDir (custom install dir, instance-private)"
 } else {
     $CfgDir = Join-Path $HOME ".grape"
@@ -175,11 +307,14 @@ Log "Install dir: $Dir | Device: $Device | Server: $Server"
 
 # ===== 1. 准备 Python >= 3.10 =====
 function Find-Python {
-    $candidates = @("python", "python3", "py")
-    foreach ($py in $candidates) {
+    # Issue #7595：发现链 python3 → python → py -3（与 install-worker.sh 及
+    # branch_guard 钩子模板同序；py 走 -3 明确选 Python 3）。
+    $candidates = @(@("python3", @()), @("python", @()), @("py", @("-3")))
+    foreach ($cand in $candidates) {
+        $py = $cand[0]; $pyArgs = $cand[1]
         try {
             $cmd = Get-Command $py -ErrorAction Stop
-            $ver = & $py -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
+            $ver = & $py @pyArgs -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
             if ($ver) {
                 $parts = $ver.Split('.')
                 if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10)) {
@@ -258,8 +393,8 @@ function restore_upgrade_backup {
     # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
     # Set the fact key process-level instead: the child inherits it.
     # Custom -Dir installs only (default dir keeps the shared path, no key).
-    if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+    if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+    Start-WorkerLauncher $startScript
     Start-Sleep -Seconds 5
     $restoredProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
         Test-GrapeAgentProcess $_
@@ -433,8 +568,9 @@ if ($expectedVersion) {
         # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
         # Set the fact key process-level instead: the child inherits it.
         # Custom -Dir installs only (default dir keeps the shared path, no key).
-        if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+        if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+        Start-WorkerLauncher $startScript
+        Register-WorkerStartup-OnInstall
         Log "Worker started (no reinstall needed)"
         exit 0
     }
@@ -619,15 +755,79 @@ if (Test-Path $EnvFile) {
     }
 }
 
+# >>> mc-derive-ps1:begin（tests/deploy/check_issue_4515_ps1_derive.ps1 抽取本段执行，勿改标记）
+# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
+# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
+# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
+# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
+$LegacyMaxConcurrentDefault = 20
+$MaxConcurrentCap = 20
+function Resolve-WorkerMaxConcurrent {
+    # 输出「并发值 + 来源（explicit|derived）」，判据与 install-worker.sh 的
+    # _derive_max_concurrent 同口径。TotalMemoryBytes 为 0 = 读不到宿主内存，回退上限。
+    param(
+        [string]$EnvValue = $null,
+        [string]$OldValue = $null,
+        [string]$OldSource = $null,
+        [long]$TotalMemoryBytes = 0
+    )
+    $max = $null
+    $envNum = 0L
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+        $max = $envNum
+    } else {
+        $oldNum = 0L
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+                -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
+            $max = $oldNum
+        }
+    }
+    if ($null -ne $max) {
+        return [pscustomobject]@{ Value = $max; Source = 'explicit' }
+    }
+    if ($TotalMemoryBytes -gt 0) {
+        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        if ($max -lt 1) { $max = 1 }
+        if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+    } else {
+        $max = $MaxConcurrentCap
+    }
+    return [pscustomobject]@{ Value = $max; Source = 'derived' }
+}
+# <<< mc-derive-ps1:end
+
+$OldMaxValue = $null
+$OldMaxSource = $null
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -ErrorAction SilentlyContinue)) {
+        if (-not $OldMaxValue -and $line -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$') { $OldMaxValue = $Matches[1] }
+        if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
+    }
+}
+$TotalMemoryBytes = 0
+try {
+    $TotalMemoryBytes = [long](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+} catch {
+    $TotalMemoryBytes = 0
+}
+$mc = Resolve-WorkerMaxConcurrent -EnvValue $env:RUNTIME_MAX_CONCURRENT_TASKS -OldValue $OldMaxValue `
+    -OldSource $OldMaxSource -TotalMemoryBytes $TotalMemoryBytes
+$MaxConcurrent = $mc.Value
+$MaxConcurrentSource = $mc.Source
+if ($MaxConcurrentSource -eq 'derived' -and $OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+    Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+}
+
 $envContent = @"
 RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
+RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).
-$(if ($CfgDir -eq (Join-Path $Dir "etc")) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
+$(if (-not $IsDefaultWorkerDir) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
 # GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)
 "@
 
@@ -838,8 +1038,8 @@ if (Test-Path $workerLog) {
 # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
 # Set the fact key process-level instead: the child inherits it.
 # Custom -Dir installs only (default dir keeps the shared path, no key).
-if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+Start-WorkerLauncher $startScript
 
 # 启动验证 + 失败回滚（与 Linux install-worker.sh 对齐）：
 # 1. 进程存活检查（最多 30s × 1s，保持不变 = 快速失败路径）
@@ -1082,6 +1282,7 @@ if (-not $regOk) {
 }
 
 if ($regOk) {
+    Register-WorkerStartup-OnInstall
     Log "Started in background and registered (pid $($workerProc.ProcessId)), log: $workerLog"
 } else {
     Log "Agent alive but not registered after ${regElapsed}s, rolling back..."

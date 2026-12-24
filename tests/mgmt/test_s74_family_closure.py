@@ -62,7 +62,7 @@ def gitee_card():
 def test_s74_attachment_sync_comment_gitee(gitee_card):
     """gitee 仓附件同步评论：VcsApiClient(provider=gitee) + provider 感知
     token（原 gitcode 门禁 + gitcode 专用 token 列 → 整族静默跳过）。"""
-    from src.api.issues_center import sync_issue_attachment_comment
+    from src.domains.runtime.issues_center import sync_issue_attachment_comment
     calls = []
 
     def _fake_create(self, title, body="", assignee=""):
@@ -78,7 +78,7 @@ def test_s74_attachment_sync_comment_gitee(gitee_card):
     with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="gt-1") as m_tok, \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.post_issue_comment", _fake_post), \
-         patch("src.api.issues_center._attachments_markdown_block",
+         patch("src.domains.runtime.issues_center._attachments_markdown_block",
                return_value="![a](http://obs/a.png)"), \
          patch("src.domains.runtime.storage.get_storage", return_value=None):
         ok = sync_issue_attachment_comment("gitee:acme/web", 701, att)

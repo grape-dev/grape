@@ -213,7 +213,8 @@ def _fetch_rebuilt_doc_text(owner: str, repo: str, path: str, ref: str, p: str,
     try:
         import base64
 
-        from src.api.git_repo_api import _vcs_req, _vcs_url
+        from src.api.git_repo_api import _vcs_req
+        from src.api.git_repo_api import _vcs_url
         info = _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + path,
                                             {"ref": ref}, p), token)
         if not isinstance(info, dict):
@@ -230,7 +231,8 @@ def _fetch_rebuilt_doc_text(owner: str, repo: str, path: str, ref: str, p: str,
 def _pull_head_ref(owner: str, repo: str, number: int, p: str, token: str) -> str:
     """取 PR head sha/ref（读取重建文档全文的定位点）；失败返回空串。"""
     try:
-        from src.api.git_repo_api import _vcs_req, _vcs_url
+        from src.api.git_repo_api import _vcs_req
+        from src.api.git_repo_api import _vcs_url
         pr = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
         head = (pr or {}).get("head") or {} if isinstance(pr, dict) else {}
         return head.get("sha") or head.get("ref") or ""
@@ -351,7 +353,8 @@ def get_pull_base(owner: str, repo: str, number: int, p: str, token: str) -> dic
     fail-open：任何异常返回空值（post-merge 扫描降级到 merge commit 路径）。
     """
     try:
-        from src.api.git_repo_api import _vcs_req, _vcs_url
+        from src.api.git_repo_api import _vcs_req
+        from src.api.git_repo_api import _vcs_url
         pr = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
         base = (pr or {}).get("base") or {} if isinstance(pr, dict) else {}
         return {"ref": base.get("ref") or "", "sha": base.get("sha") or ""}
@@ -422,7 +425,8 @@ def run_post_merge_gate(owner: str, repo: str, number: int, p: str, token: str,
              "structure_hard_hits": {}, "structure_soft_hits": {},
              "structure_details": {}}
     try:
-        from src.api.git_repo_api import _vcs_req, _vcs_url
+        from src.api.git_repo_api import _vcs_req
+        from src.api.git_repo_api import _vcs_url
         files = None
         if base_ref:
             commits = _vcs_req(p, "GET", _vcs_url(owner, repo, "/commits",

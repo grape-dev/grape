@@ -1,11 +1,12 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 453,
-  "min_endpoint_count": 407,
+  "endpoint_count": 517,
+  "min_endpoint_count": 465,
   "groups": [
     "a2a",
     "agents",
     "auth",
+    "authz",
     "categories",
     "chat",
     "dashboard",
@@ -42,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
-  "source_commit": "76015ba84c"
+  "change_reason": "merge gitcode/dev into dev-cdd-protal 20261224",
+  "source_commit": "0b5904898"
 }

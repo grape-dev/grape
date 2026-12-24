@@ -62,8 +62,8 @@ def _capture_event_logs(monkeypatch):
 class TestTimeoutInfo:
     def test_reports_configured_and_effective(self, monkeypatch):
         info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
-        assert info["configured"] == 120.0
-        assert info["effective"] == 120.0
+        assert info["configured"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
+        assert info["effective"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
         assert info["clamped"] is False
 
     def test_clamped_by_watchdog_is_visible(self, monkeypatch):
@@ -143,8 +143,8 @@ class TestEnsureRepoBaseTimeoutRetry:
             repogit.GIT_FETCH_TIMEOUT_NETWORK,
             repogit.GIT_FETCH_TIMEOUT_UNKNOWN)
         assert "凭据" in data["hint"]
-        assert data["timeout_configured"] == 120.0
-        assert data["timeout_effective"] == 120.0
+        assert data["timeout_configured"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
+        assert data["timeout_effective"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
         assert "timed out" in data["stderr"]
         assert "elapsed_sec" in data
 

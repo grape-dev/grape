@@ -105,7 +105,10 @@ def test_uc42_1c_sensitive_fields_and_storage_mode():
     # spec 字段面：storage_mode 在册（形态位已在类型契约中）
     spec = lookup("gitcode_pat")
     assert spec.storage_mode == "encrypted"
-    assert spec.fields == (("token", True, True),)  # 三元组 (name, required, sensitive)
+    # 三元组 (name, required, sensitive)；Issue #6677 起到期登记为可选字段。
+    assert spec.fields[0] == ("token", True, True)
+    assert ("expires_at", False, False) in spec.fields
+    assert ("expires_source", False, False) in spec.fields
 
 
 # ──────────────── UC42② PAT 注册表等价 ────────────────

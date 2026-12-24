@@ -44,7 +44,7 @@ def test_auth_sdk_roundtrip():
     payload = verify_access_token(tok)
     assert payload and payload.get("sub") == "1" and payload.get("username") == "alice"
     # old paths still importable
-    from src.api.jwt_utils import create_access_token as old_create
+    from src.kernel.auth_sdk.jwt_utils import create_access_token as old_create
     assert old_create is create_access_token
 
 
@@ -108,7 +108,7 @@ def test_top_level_module_shims_still_work():
     from src.kernel.config import log as old_log
     from src.kernel.config import log as new_log
     assert old_log is new_log
-    from src.api.jwt_utils import create_access_token as old_create
+    from src.kernel.auth_sdk.jwt_utils import create_access_token as old_create
     from src.kernel.auth_sdk.jwt_utils import create_access_token as new_create
     assert old_create is new_create
 

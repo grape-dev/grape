@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
+from src.api.startup_selfcheck import readiness_install_fields as _observability_readiness_fields
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
@@ -159,6 +160,20 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
                     status = "degraded"
         except Exception as _ske:
             checks["skill_consistency"] = f"error: {_ske}"
+        # Issue #7226：启动期建索引失败（原只 log.warning）在 readiness 暴露为 degraded，
+        # 避免「进程能起但唯一/查询索引静默缺失」。非阻断：只把 ok 降为 degraded，不改 503。
+        try:
+            from src.api.db_setup import index_create_failures as _idx_failures
+            _failed_idx = _idx_failures()
+            if _failed_idx:
+                checks["indexes"] = (
+                    f"degraded: {len(_failed_idx)} failed ({', '.join(_failed_idx)})")
+                if status == "ok":
+                    status = "degraded"
+            else:
+                checks["indexes"] = "ok"
+        except Exception as _ixe:  # noqa: BLE001  # 信号缺失不影响 readiness
+            checks["indexes"] = f"unknown: {_ixe}"
         # Issue #3588：数据库文件失效/恢复信号（db_status / wal_valid）。
         # 非阻断信号项——失效判定已由上面的 DB 探活决定，这里只暴露自愈代理
         # 的观测信号（ok / stale / recovered），不改 readiness 终态。
@@ -170,9 +185,14 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         except Exception as _dhe:  # noqa: BLE001  # 信号缺失不影响 readiness
             checks["db_status"] = "unknown"
             checks["wal_valid"] = True
+        # Issue #7244：可观测装配自检（request-log middleware + 全局异常处理器）。
+        # 非阻断信号：漏装只降 ok → degraded，让巡检看到，不改 503。
+        status, _observability_fields = _observability_readiness_fields(
+            app, checks, status)
         resp = JSONResponse(
             status_code=http_status,
-            content={"status": status, "checks": checks, "service": service_name},
+            content={"status": status, "checks": checks, "service": service_name,
+                     "observability_install": _observability_fields},
         )
         _readiness_cache["result"] = resp
         _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
@@ -223,7 +243,7 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         # misses / evictions / truncated_files / truncated_batches / size / ttl).
         # Truncation is no longer visible only through warning logs.
         try:
-            from src.api.knowledge import knowledge_cache_stats
+            from src.domains.mgmt.knowledge import knowledge_cache_stats
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}

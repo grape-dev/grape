@@ -15,6 +15,10 @@ import asyncio
 import json
 
 import pytest
+
+# 可选平台 SDK（仅 pyproject im extra / requirements-local.txt），缺席只跳过本模块，
+# 不得让整轮收集以 ImportError rc=2 中断（Issue #7578）。
+pytest.importorskip("lark_oapi", reason="lark_oapi SDK 未安装：飞书用例跳过")
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 from lark_oapi.ws.enum import FrameType, MessageType
 from websockets.exceptions import ConnectionClosedError
@@ -142,7 +146,12 @@ def _channel(frames=(), handler=None, lease_checker=None, seen=None,
     sender = FeishuSender(reply_text=None, reply_card=None)
     ws = ws if ws is not None else FakeWS(frames)
     conn = FakeConnect(ws)
-    persisted = []
+
+    def _seen_check(app, mid):
+        if mid in seen_store:
+            return False
+        seen_store.add(mid)
+        return True
 
     async def _endpoint(app_id, app_secret):
         if isinstance(endpoint, Exception):
@@ -156,13 +165,13 @@ def _channel(frames=(), handler=None, lease_checker=None, seen=None,
         endpoint_fetcher=_endpoint,
         ws_connect=conn,
         lease_checker=lease_checker,
-        seen_loader=lambda app: seen_store,
-        seen_persist=lambda app, mid: persisted.append(mid),
+        seen_check=_seen_check,
+        seen_flush=lambda app: 0,
         seen_cleanup=lambda app: None,
         ping_interval=9999,   # 测试不触发应用层 PING
         **kw,
     )
-    return ch, ws, conn, persisted
+    return ch, ws, conn, seen_store
 
 
 async def _wait_until(cond, timeout=2.0):
@@ -250,12 +259,12 @@ async def _test_seen_dedup_drops_duplicate_message_id_impl():
         return None
 
     frames = [_msg_event("m1"), _msg_event("m1"), _msg_event("m2")]
-    ch, ws, conn, persisted = _channel(frames, handler=handler)
+    ch, ws, conn, seen_ids = _channel(frames, handler=handler)
     with pytest.raises(ChannelError):
         await ch.connect(CancelContext())
     await _wait_until(lambda: len(handled) == 2)
     assert [m.message_id for m in handled] == ["m1", "m2"]
-    assert sorted(persisted) == ["m1", "m2"]
+    assert seen_ids == {"m1", "m2"}
 
 
 async def _test_handler_receives_translated_inbound_impl():

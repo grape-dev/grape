@@ -81,7 +81,7 @@ def test_s49_post_comment_gitee_endpoint(gitee_card):
     from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
     calls, fake = _mock_transport([{"id": 99}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
         _post_issue_comment_ledgered("acme/web", 5, "hello", "tok-g",
                                       repo_key="gitee:acme/web")
     assert len(calls) == 1
@@ -99,7 +99,7 @@ def test_s49_post_comment_github_endpoint():
     from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
     calls, fake = _mock_transport([{"id": 7}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
         _post_issue_comment_ledgered("octo/app", 3, "hi", "tok-h",
                                       repo_key="github:octo/app")
     c = calls[0]
@@ -114,7 +114,7 @@ def test_s49_post_comment_gitcode_endpoint():
     from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
     calls, fake = _mock_transport([{"id": 8}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
         _post_issue_comment_ledgered("acme/web", 6, "hi", "tok-c",
                                       repo_key="gitcode:acme/web")
     c = calls[0]
@@ -139,7 +139,7 @@ def test_s49_pr_comment_dialect_paths(gitee_card, gitlab_card):
     _set_cards({"gitee": GITEE_CARD})
     calls, fake = _mock_transport([{"id": 1}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_pr("acme/web", "5", "plain conclusion text", "tok-g",
                            "vod", repo_key="gitee:acme/web")
     assert calls[0]["url"] == "https://gitee.com/api/v5/repos/acme/web/pulls/5/comments?access_token=tok-g"
@@ -147,7 +147,7 @@ def test_s49_pr_comment_dialect_paths(gitee_card, gitlab_card):
     # github：PR 共用 issue 评论 API
     calls, fake = _mock_transport([{"id": 1}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_pr("octo/app", "5", "plain conclusion text", "tok-h",
                            "vod", repo_key="github:octo/app")
     assert calls[0]["url"] == "https://api.github.com/repos/octo/app/issues/5/comments"
@@ -156,7 +156,7 @@ def test_s49_pr_comment_dialect_paths(gitee_card, gitlab_card):
     _set_cards({"gitlab": GITLAB_CARD})
     calls, fake = _mock_transport([{"id": 1}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_pr("acme/web", "5", "plain conclusion text", "tok-l",
                            "vod", repo_key="gitlab:acme/web")
     assert calls[0]["url"] == "https://gitlab.example.com/api/v4/projects/acme%2Fweb/merge_requests/5/notes"
@@ -180,7 +180,7 @@ def test_s49_post_result_to_issue_dedup_skip(gitee_card):
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
     calls, fake = _mock_transport([[{"body": "agent 已经发过 [vod Agent] 结论"}]])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_issue("acme/web", "5", "new conclusion text", "tok-g",
                               "vod", repo_key="gitee:acme/web")
     methods = [c["method"] for c in calls]
@@ -209,7 +209,7 @@ def test_s49_post_result_to_issue_dedup_skip_when_sync_ack(gitee_card):
          "created_at": "2026-12-09T06:53:49Z"},
     ]])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_issue("acme/web", "5", "new conclusion text", "tok-g",
                               "vod", repo_key="gitee:acme/web", task_id="t_dedup_ack")
     assert [c["method"] for c in calls] == ["GET"]
@@ -225,7 +225,7 @@ def test_s49_post_result_to_issue_posts_when_ack_is_stale(gitee_card):
         {"body": "用户评论：请再跟进一下", "created_at": "2026-12-09T05:20:00Z"},
     ], {"id": 42}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment"):
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
         _post_result_to_issue("acme/web", "5", "new conclusion text", "tok-g",
                               "vod", repo_key="gitee:acme/web", task_id="t_dedup_stale")
     assert [c["method"] for c in calls] == ["GET", "POST"]
@@ -236,7 +236,7 @@ def test_s49_post_result_to_issue_posts_when_no_agent_comment(gitee_card):
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
     calls, fake = _mock_transport([[], {"id": 42}])
     with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
-         patch("src.api.event_pipeline._ledger_record_comment") as ledger:
+         patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment") as ledger:
         _post_result_to_issue("acme/web", "5", "my conclusion", "tok-g",
                               "vod", repo_key="gitee:acme/web")
     assert [c["method"] for c in calls] == ["GET", "POST"]

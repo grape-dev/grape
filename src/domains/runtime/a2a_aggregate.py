@@ -86,6 +86,7 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
             summary=f"A2A: → {role} (org aggregate recheck)",
             payload=payload, status="queued", scene_id=scene_id,
             idempotency_key=idem,
+            skill=str(node.get("skill") or ""),
         )
     except Exception as exc:  # noqa: BLE001 - 持久化失败不阻断批次 sweeper
         log.warning(f"org-aggregate: persist recheck event failed dispatch={dispatch_id}: {exc}")

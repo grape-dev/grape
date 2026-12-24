@@ -46,7 +46,7 @@ def _row(seq):
 
 # ---------- 契约（纯逻辑，无 DB） ----------
 
-from src.api import event_pipeline as ep  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
 from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST  # noqa: E402
 
 
@@ -70,6 +70,14 @@ def test_task_insert_row_missing_column_raises():
 
     with pytest.raises(ValueError):
         ep._task_insert_row(_TASK_COLUMNS_LIST, **kw)
+
+
+def test_task_insert_row_supplies_registered_nullable_default():
+    """登记的可空列缺值时供给默认值，不再整条丢弃（未登记列仍抛错）。"""
+    kw = {c: "" for c in _TASK_COLUMNS_LIST}
+    kw.pop("attachments")
+    row = ep._task_insert_row(_TASK_COLUMNS_LIST, **kw)
+    assert row[_TASK_COLUMNS_LIST.index("attachments")] == "[]"
 
 
 # ---------- DB 回归：direct / failed 创建 ----------

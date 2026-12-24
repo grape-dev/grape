@@ -12,7 +12,7 @@ qa↔coding 互相 downstream_running 的交办死锁。
 """
 import os
 
-from src.api.event_store import append_event, update_event_complete
+from src.domains.runtime.event_store import append_event, update_event_complete
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 

@@ -72,6 +72,24 @@ def normalize_plugin_names(names) -> list[str]:
     return _norm_names(names)
 
 
+def parse_plugin_names(raw) -> list[str]:
+    """期望/已装插件列（JSON 串 / 列表，条目可为 dict）→ 保序去重名称列表。
+
+    ``agent_runtimes.desired_plugins`` 等列以 JSON 串落库，调用侧既可能拿到原始串
+    也可能拿到已解析列表；统一在此解码，避免多处各写一份 JSON 解析。
+    """
+    if isinstance(raw, str):
+        try:
+            import json
+            raw = json.loads(raw) if raw.strip() else []
+        except (TypeError, ValueError):
+            raw = [raw] if raw.strip() else []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return normalize_plugin_names(
+        [item.get("name") if isinstance(item, dict) else item for item in raw])
+
+
 def _load_agent_description() -> dict:
     """读取 configs/agent-description.json（挂点③ agent.plugins 的声明源）。"""
     import json

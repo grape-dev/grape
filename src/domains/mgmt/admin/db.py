@@ -119,6 +119,40 @@ def get_admin_token_version(admin_id: int) -> int:
     return row[0] if row else -1
 
 
+def get_admin_auth_state(admin_id: int) -> dict | None:
+    """require_admin 的查库锚点：账号存在性 + token_version（权威值）。
+
+    账号不存在返回 None（调用方 fail-closed 401）；不再只凭 token_version 数字比对
+    （-1 与缺失都视为不存在）。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT token_version, username, is_super FROM admin_accounts WHERE id=?",
+                  (admin_id,))
+        row = c.fetchone()
+    if not row:
+        return None
+    return {"token_version": row[0] if row[0] is not None else 0,
+            "username": row[1] or "",
+            "is_super": bool(row[2])}
+
+
+def verify_admin_password_by_id(admin_id: int, password: str) -> bool:
+    """管理员当前密码校验（敏感操作 step-up 用，按 admin_accounts.id）。"""
+    if not password:
+        return False
+    from src.domains.mgmt.auth.password import verify_password
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT password_hash FROM admin_accounts WHERE id=?", (admin_id,))
+        row = c.fetchone()
+    if not row or not row[0]:
+        return False
+    # 只把 verify_password 明确判定的「口令不匹配/坏哈希」当 False；后端异常
+    # 向上抛给路由按 503 处理，不能伪装成管理员密码错误。
+    return bool(verify_password(password, row[0]))
+
+
 def increment_admin_token_version(admin_id: int) -> int:
     """改密/logout 时 +1——旧 admin JWT 全部失效，返回新版本号"""
     with db_lock:

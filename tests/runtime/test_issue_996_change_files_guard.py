@@ -230,7 +230,7 @@ def test_prompt_shows_all_deleted_paths():
 
 
 def test_payload_view_survives_large_payload():
-    from src.api.event_payload_view import payload_view_from_json
+    from src.kernel.event_payload_view import payload_view_from_json
     payload = {
         "padding": "x" * 40000,
         "files": {"added": [], "modified": [],

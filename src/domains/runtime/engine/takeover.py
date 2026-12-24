@@ -16,6 +16,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.issue_ident import native_issue_number
 from src.kernel.lock import acquire_lock, release_lock
 from src.kernel.owner_db import db_pair
+from src.domains.runtime.db_read import runtime_read_cursor as _takeover_read_cursor
 db, db_lock = db_pair("runtime")
 ST_ACTIVE = "active"
 ST_FINISHED = "finished"
@@ -202,7 +203,7 @@ def _backfill_finished_event_terminal(sess: dict, outcome: str, *, summary: str 
                                       artifacts: list | None = None,
                                       issue_summary: str = "",
                                       next_agent: str = "") -> str:
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     seq = int(sess.get("event_seq") or 0)
     if not seq or str(sess.get("status") or "") != ST_FINISHED:
@@ -275,6 +276,28 @@ def find_running_task(repo_key: str, issue_number: str) -> dict | None:
             (repo_key, issue_id),
         )
         return _row_dict(c, c.fetchone())
+
+
+def _wip_task_token(task: dict) -> str:
+    try:
+        from src.domains.mgmt import public as _mgmt_token
+        return str(_mgmt_token.task_token(task or {}) or "")
+    except Exception:
+        return ""
+
+
+def _wip_snapshot_for_task(task: dict) -> dict:
+    """同机接管/重排前保活该任务 worktree 的未提交改动；失败只记录不阻断。"""
+    try:
+        from src.domains.runtime.engine.agent import _remap_cwd
+        from src.domains.runtime.engine import worktree_guard
+        task = task or {}
+        return worktree_guard.wip_snapshot_for_task(
+            task, token=_wip_task_token(task), remap=_remap_cwd)
+    except Exception as e:  # noqa: BLE001 - 保活失败不得阻断接管/重派
+        log.warning(f"takeover: WIP snapshot exception "
+                    f"task={(task or {}).get('id') or '-'}: {e}")
+        return {}
 
 
 def get_task(task_id: str) -> dict | None:
@@ -360,44 +383,82 @@ def active_takeover_in_repo(repo_key: str) -> dict | None:
         return None
 
 
+def _normalize_takeover_targets(sessions):
+    resolved = []
+    pairs = []
+    for sess in sessions:
+        if not sess:
+            resolved.append(None)
+            continue
+        repo_key = str(sess.get("repo_key") or "")
+        issue_id = str(sess.get("issue_id") or "")
+        try:
+            event_seq = int(sess.get("event_seq") or 0)
+        except (TypeError, ValueError):
+            event_seq = 0
+        if not repo_key or not issue_id:
+            resolved.append(None)
+            continue
+        if not issue_id.startswith("#"):
+            issue_id = f"#{issue_id}"
+        resolved.append((repo_key, issue_id, event_seq))
+        if (repo_key, issue_id) not in pairs:
+            pairs.append((repo_key, issue_id))
+    return resolved, pairs
+
+
+def _load_takeover_skip_sources(pairs):
+    pair_sql = " OR ".join("(repo_key=? AND issue_id=?)" for _ in pairs)
+    pair_params = [value for pair in pairs for value in pair]
+    boundaries: dict[tuple[str, str], list[int]] = {}
+    skipped: dict[tuple[str, str], list[int]] = {}
+    with _takeover_read_cursor() as c:
+        c.execute(
+            f"SELECT repo_key, issue_id, event_seq FROM takeover_sessions WHERE {pair_sql}",
+            tuple(pair_params))
+        for repo_key, issue_id, seq in c.fetchall():
+            boundaries.setdefault((repo_key, issue_id), []).append(int(seq or 0))
+        c.execute(
+            f"SELECT repo_key, issue_id, seq FROM events WHERE status='skipped_takeover' "
+            f"AND ({pair_sql}) ORDER BY seq",
+            tuple(pair_params))
+        for repo_key, issue_id, seq in c.fetchall():
+            skipped.setdefault((repo_key, issue_id), []).append(int(seq))
+    return boundaries, skipped
+
+
+def _count_target_skips(resolved, boundaries, skipped):
+    counts = [0] * len(resolved)
+    for idx, item in enumerate(resolved):
+        if not item:
+            continue
+        repo_key, issue_id, event_seq = item
+        next_values = [seq for seq in boundaries.get((repo_key, issue_id), []) if seq > event_seq]
+        next_seq = min(next_values) if next_values else 0
+        total = 0
+        for seq in skipped.get((repo_key, issue_id), []):
+            if seq > event_seq and (next_seq == 0 or seq < next_seq):
+                total += 1
+        counts[idx] = total
+    return counts
+
+
+def skipped_dispatch_counts(sessions: list[dict | None]) -> list[int]:
+    resolved, pairs = _normalize_takeover_targets(sessions)
+    if not pairs:
+        return [0] * len(sessions)
+    try:
+        boundaries, skipped = _load_takeover_skip_sources(pairs)
+    except Exception as e:
+        log.warning(f"takeover: count skipped dispatches failed: {e}")
+        return [0] * len(sessions)
+    return _count_target_skips(resolved, boundaries, skipped)
+
+
 def skipped_dispatch_count(sess: dict | None) -> int:
     if not sess:
         return 0
-    repo_key = str(sess.get("repo_key") or "")
-    issue_id = str(sess.get("issue_id") or "")
-    event_seq = int(sess.get("event_seq") or 0)
-    if not repo_key or not issue_id:
-        return 0
-    if not issue_id.startswith("#"):
-        issue_id = f"#{issue_id}"
-    next_seq = 0
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT MIN(event_seq) FROM takeover_sessions "
-                "WHERE repo_key=? AND issue_id=? AND event_seq>?",
-                (repo_key, issue_id, event_seq),
-            )
-            row = c.fetchone()
-            next_seq = int(row[0] or 0) if row else 0
-    except Exception as e:
-        log.warning(f"takeover: query next takeover boundary failed: {e}")
-    sql = ("SELECT COUNT(*) FROM events WHERE repo_key=? AND issue_id=? "
-           "AND status='skipped_takeover' AND seq>?")
-    params: list[Any] = [repo_key, issue_id, event_seq]
-    if next_seq > 0:
-        sql += " AND seq<?"
-        params.append(next_seq)
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(sql, params)
-            row = c.fetchone()
-            return int(row[0] or 0) if row else 0
-    except Exception as e:
-        log.warning(f"takeover: count skipped dispatches failed: {e}")
-        return 0
+    return skipped_dispatch_counts([sess])[0]
 
 
 def skipped_dispatch_message(count: int) -> str:
@@ -431,8 +492,7 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active",
             db.commit()
     except Exception as e:
         log.warning(f"takeover: expire stale sessions failed: {e}")
-    with db_lock:
-        c = db.cursor()
+    with _takeover_read_cursor() as c:
         c.execute(sql, args)
         return [_row_dict(c, r) for r in c.fetchall()]
 
@@ -605,7 +665,7 @@ def mark_backfilled_conclusion(event_seq: int, *, prev: dict,
 def _next_agent_from_scene(repo_key: str, issue_number: str,
                            current_agent: str) -> tuple[str, bool]:
     try:
-        from src.api.pipeline_config import get_next_node
+        from src.domains.mgmt.pipeline_config import get_next_node
         from src.api.session_store import get_issue_scene
         from src.api.pipeline_constants import DISPATCHABLE_AGENTS
         from src.domains.runtime.engine.engine_select import node_matches_agent_role
@@ -615,7 +675,7 @@ def _next_agent_from_scene(repo_key: str, issue_number: str,
             scene_id = (sc[0] if sc and sc[0] else "") or ""
         except Exception:
             scene_id = ""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         for n in cfg.get("nodes") or []:
             if not node_matches_agent_role(n, current_agent):
@@ -668,7 +728,7 @@ def _issue_row(repo_key: str, issue_number: str) -> dict:
 
 def _segments(repo_key: str, issue_id: str) -> list[dict]:
     try:
-        from src.api.event_store import get_events
+        from src.domains.runtime.event_store import get_events
         evts = get_events(repo_key, issue_id=issue_id, limit=50) or []
         return [{"agent": e.get("agent_type") or "", "seq": e.get("seq") or 0,
                  "status": e.get("status") or ""} for e in evts]
@@ -1375,7 +1435,18 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
                            carried_context: str = "", history_meta: dict | None = None,
                            project_files: list[str] | None = None,
                            knowledge_files: list[str] | None = None,
+                           clone_command: str = "",
                            host_os: str = "") -> str:
+    from src.kernel.prompt_untrusted import (
+        DEFAULT_HISTORY_ITEM_MAX_CHARS,
+        DEFAULT_INLINE_FIELD_MAX_CHARS,
+        sanitize_untrusted_inline,
+        sanitize_untrusted_issue_text,
+        sanitize_untrusted_media_analysis,
+    )
+    a2a_context = sanitize_untrusted_media_analysis(str(a2a_context or ""))
+    carried_context = sanitize_untrusted_media_analysis(str(carried_context or ""))
+    original_prompt = sanitize_untrusted_media_analysis(str(original_prompt or ""))
     _win = normalize_host_os(host_os) == "windows"
     _env_file = ".grape-takeover-env.ps1" if _win else ".grape-takeover-env.sh"
     _env_load = script_invocation(host_os, "env")
@@ -1411,8 +1482,12 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         f"1) 先 `{_env_load}` 载入任务环境变量（仓库/分支/Issue/token）；"
         "token 同时在 `.grape-takeover-token`（0600），CLI 会通过 `GRAPE_AUTH_FILE` 读取。"
         f"当前宿主环境：{_shell_hint}。",
-        f"2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）："
-        f"`grape git clone {repo}.git .`；再看 `$GRAPE_WORK_BRANCH` 是否需要切分支"
+        (f"2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）：`{clone_command}`；"
+         if str(clone_command or "").strip() else
+         "2) 若目录里**还没有代码**（接管时新建，远端产物未迁移）：平台未解析出仓库 clone 地址，"
+         "请先向用户确认或从仓库设置取完整 URL 后再克隆，不要用省略平台 host 的裸仓库路径"
+         "（git 会当本地相对路径）；")
+        + "再看 `$GRAPE_WORK_BRANCH` 是否需要切分支"
         "（非空且不存在时从默认分支新建同名分支）。已有代码则跳过。",
         (f"3) 技能已物化到 `.grape-takeover-skills/{skill}/`（含 references/），直接读 SKILL.md 并遵守其中规则"
          f"（`.skills/` 是 worker 的目录，可能已过期或被清理，不要用；下文原始 prompt 里的 `.skills/` 路径请按此条替换）。"
@@ -1420,7 +1495,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
          f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 而目录里没有时，"
          "用 `grape skills detail` 取回。"),
     ]
-    _pf = [x for x in (project_files or []) if x]
+    _pf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (project_files or []) if x]
     if _pf:
         lines.append(
             "4) 项目图谱已放在工作目录根部（由平台 codegraph 生成，**开工前先读前两个**）："
@@ -1432,7 +1508,8 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         )
     lines.append("")
 
-    _kf = [x for x in (knowledge_files or []) if x]
+    _kf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
+           for x in (knowledge_files or []) if x]
     if _kf:
         lines += ["## 项目知识（已沉淀）", "以下文件已放在工作目录，按需阅读：", ""]
         lines += [f"- `{rel}`" for rel in _kf[:20]]
@@ -1463,8 +1540,10 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
             t = (m.get("type") or "").strip()
             who = "用户" if (m.get("actor") or "") not in ("", "agent") else ""
             tool = (m.get("tool") or "").strip()
-            content = str(m.get("content") or "")[:500]
-            output = str(m.get("output") or "")[:500]
+            content = sanitize_untrusted_issue_text(
+                str(m.get("content") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
+            output = sanitize_untrusted_issue_text(
+                str(m.get("output") or ""), DEFAULT_HISTORY_ITEM_MAX_CHARS)
             prefix = f"[{who}] " if who else ""
             if t == "step_start":
                 rendered.append(f"\n--- {content} ---")
@@ -1532,6 +1611,23 @@ def _derive_task_cwd(repo_key: str, agent_type: str, task: dict) -> str:
         return ""
 
 
+def _sanitize_env_repo_full_name(env: dict, repo_key: str) -> str:
+    """拒绝注入 env 里的非法 ``REPO_FULL_NAME``（Issue #7350），返回写入后的值。
+
+    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时落空串（拒绝
+    注入），不再保留原非法值。空/伪仓库原样返回，不计入指标。
+    """
+    if not isinstance(env, dict):
+        return ""
+    current = str(env.get("REPO_FULL_NAME") or "").strip()
+    if not current:
+        return current
+    from src.kernel.repo_key import sanitize_injected_repo_full_name
+    env["REPO_FULL_NAME"] = sanitize_injected_repo_full_name(
+        current, repo_key, source="takeover")
+    return env["REPO_FULL_NAME"]
+
+
 def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: int,
                  user: dict, platform_meta: dict | None = None,
                  cancel_ok: bool = True, cancel_error: str = "",
@@ -1560,7 +1656,7 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
 
     pipeline_cfg: dict = {}
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         pipeline_cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
     except Exception as e:
         log.warning(f"takeover: pipeline config failed: {e}")
@@ -1610,6 +1706,9 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     # gitlab:grp/sub/proj 会切成 owner=grp、name=sub/proj，gitcode:owner/ 会得到空
     # REPO_NAME（正是 #4087 的 404/405 根因）。env 内已有值（入队快照）时不覆盖。
     from src.kernel.repo_key import derive_repo_identity, from_repo_key
+    # Issue #7350：快照里的 REPO_FULL_NAME 可能是账号名/纯属主名（旧任务的非法注入），
+    # 注入前拒绝该值并登记指标：由 repo_key 派生合法全名，派不出时落空串。
+    _sanitize_env_repo_full_name(env, repo_key)
     _tko_full, _tko_owner, _tko_name = derive_repo_identity(from_repo_key(repo_key), repo_key)
     env.update({
         "GRAPE_SERVER_URL": base,
@@ -1662,6 +1761,21 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     skill_assets = _skill_assets(task, user, warnings)
     knowledge = _knowledge_assets(task, scene_id, warnings)
 
+    # clone 地址与指令同走 runtime public 单一派生入口（平台卡 host）；代理不可用时
+    # 回落直连地址，直连也失败则留空，由 prompt 渲染转只读提示。
+    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+    try:
+        from src.domains.runtime.public import bootstrap_clone_command as _bootstrap_clone_command
+        from src.domains.runtime.public import resolve_clone_url as _resolve_url
+
+        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
+        _bundle_clone_url = _resolve_url(repo_key, _proxy_base)
+        _bundle_clone_command = _bootstrap_clone_command(repo_key, url=_bundle_clone_url)
+    except Exception as _clone_err:
+        log.warning(f"takeover: clone endpoint resolve failed ({repo_key}): {_clone_err}")
+        _bundle_clone_url = ""
+        _bundle_clone_command = ""
+
     repo_short = repo_key.split(":", 1)[-1]
     prompt = render_takeover_prompt(
         repo=repo_short, issue_number=issue_number, agent_type=agent_type,
@@ -1677,22 +1791,11 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         original_prompt=_clip_text(task.get("prompt") or ""),
         a2a_context=a2a_context, carried_context=carried_context,
         history_meta=history_meta,
+        clone_command=_bundle_clone_command,
         host_os=host_os,
     )
     scripts = build_script_assets(host_os=host_os, env=env, takeover_id=session_id)
 
-    # clone 地址单点派生（平台卡 host）；过去写死 gitcode.com，非 gitcode 仓的接管
-    # 会给 agent 一个错平台的 clone_url。派生失败留空优于给错地址。
-    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
-    try:
-        from src.domains.runtime.vcs.clone_endpoint import clone_url as _clone_url
-        from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _proxy_url
-
-        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
-        _bundle_clone_url = _proxy_url(repo_key, _proxy_base) if _proxy_base else _clone_url(repo_key)
-    except Exception as _clone_err:
-        log.warning(f"takeover: clone endpoint resolve failed ({repo_key}): {_clone_err}")
-        _bundle_clone_url = ""
     # clone 用户名：basic_password 平台（gitee）只能由本次令牌派生（Issue #6100）；
     # 失败显式留空并记录 error code，不再回退卡 bot_username / owner。
     _bundle_clone_user = ""
@@ -1936,7 +2039,8 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             except Exception as _pe:
                 log.warning(f"takeover: merge event run payload failed (ignored): {_pe}")
 
-        # ④ 取消原任务（内部：槽位释放 / 事件级联 cancelled / 撤销 worker tk_）
+        # ④ 同机接管前保活原任务未提交改动，再取消原任务
+        wip_snapshot = _wip_snapshot_for_task(task)
         cancel_ok, cancel_err = True, ""
         try:
             _skip = rt._SKIP_TAKEOVER_ABORT_ON_CANCEL.set(True)
@@ -1988,7 +2092,8 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         log.info(f"takeover: started {session_id} task={task_id} issue={issue_id} "
                  f"cancel_ok={cancel_ok} mark={mark_status} reused=False")
         return {"reused": False, "session": sess, "bundle": bundle,
-                "mark_status": mark_status, "cancel_ok": cancel_ok, "cancel_error": cancel_err}
+                "mark_status": mark_status, "cancel_ok": cancel_ok,
+                "cancel_error": cancel_err, "wip_snapshot": wip_snapshot}
     finally:
         if lock_held:
             try:
@@ -2138,7 +2243,7 @@ def _advance_stage(repo_key: str, issue_number: str, current_agent: str) -> tupl
         log.debug(f"takeover.py best-effort skipped: {_e}")
     nodes: list[dict] = []
     try:
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id or "default", repo_key=repo_key) or {}
         nodes = cfg.get("nodes") or []
     except Exception as e:
@@ -2358,7 +2463,7 @@ def _a2a_internal_base(runtime_id: int = 0, exclude: set[str] | None = None) -> 
 
 def _a2a_dispatch_base(runtime_id: int = 0, exclude: set[str] | None = None) -> str:
     try:
-        from src.api.a2a_dispatch import resolve_a2a_dispatch_target
+        from src.domains.runtime.a2a_dispatch import resolve_a2a_dispatch_target
         return resolve_a2a_dispatch_target(int(runtime_id or 0),
                                            exclude=exclude)["base"]
     except Exception as _e:  # noqa: BLE001 — 共享解析器异常仍须回退本机候选
@@ -2480,7 +2585,7 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                     auth_headers: dict | None = None, base_url: str = "") -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:
@@ -2911,7 +3016,8 @@ def _terminate_local_engine(cwd: str, engine_name: str) -> tuple[bool, bool | No
 
 def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
                           actor: str = "system/requeue", revoke_worker: bool = True,
-                          expected_started_at: str | None = None) -> dict:
+                          expected_started_at: str | None = None,
+                          reissue_token: bool = True) -> dict:
     out: dict = {
         "task_id": str(task_id or ""),
         "reason": str(reason or REQUEUE_TERMINATE_DEFAULT_REASON)[:200],
@@ -2920,10 +3026,13 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
         "takeover_session_id": "",
         "generation": None,
         "worker_token_revoked": False,
+        "token_reissued": None,
+        "token_snapshot": "",
         "process_killed": False,
         "process_exited": None,
         "handoff_path": "",
         "event_seq": 0,
+        "wip_snapshot": {},
     }
     tid = str(task_id or "")
     if not tid:
@@ -2935,10 +3044,12 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             c = db.cursor()
             row = c.execute(
                 "SELECT repo_key, issue_id, agent_type, event_seq, status, started_at, "
-                "cwd, engine_name_snapshot FROM agent_tasks WHERE id=?",
+                "cwd, engine_name_snapshot, env_extra, user_id, account "
+                "FROM agent_tasks WHERE id=?",
                 (tid,)).fetchone()
             task_ctx = dict(zip(("repo_key", "issue_id", "agent_type", "event_seq",
-                                 "status", "started_at", "cwd", "engine_name_snapshot"),
+                                 "status", "started_at", "cwd", "engine_name_snapshot",
+                                 "env_extra", "user_id", "account"),
                                 row)) if row else {}
             srow = c.execute(
                 "SELECT id, repo_key, issue_id, event_seq, agent_type, generation "
@@ -3011,7 +3122,27 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             out["worker_token_revoked"] = bool(revoke_session_token_immediate(tid))
         except Exception as e:  # noqa: BLE001
             log.warning(f"takeover: requeue terminate revoke tk_ failed task={tid}: {e}")
-    # 4) 尽力终止本机旧引擎进程并等待退出（远端 worker 由 token/run_token 失效兜底）。
+    # 3b) 重派前的旧 tk_ 已被即时吊销，requeue 的新执行必须换发并回写新 token
+    # （Issue #7006）。重签失败时快照里的废 token 由共享实现移除（结果记入
+    # token_snapshot），token_reissued=False 让调用方/上游可见；下一次执行前 sync
+    # 上下文完整则补签自愈，缺上下文则不带废 token 起跑，首个平台调用失败即被归因。
+    if revoke_worker and reissue_token:
+        try:
+            from src.domains.runtime.engine.service import reissue_task_session_token
+            _reissue = reissue_task_session_token(tid)
+            out["token_reissued"] = bool(_reissue.get("token"))
+            out["token_snapshot"] = str(_reissue.get("snapshot") or "")
+        except Exception as e:  # noqa: BLE001 - 换发失败不阻断重派，但必须留痕
+            out["token_reissued"] = False
+            log.warning(f"takeover: requeue terminate reissue tk_ failed task={tid}: {e}")
+        if not out["token_reissued"]:
+            log.warning(f"takeover: requeue terminate task={tid} has no reissued token "
+                        f"(snapshot={out['token_snapshot'] or 'unknown'}); next execution "
+                        "self-heals via env sync or fails fast without a usable token")
+    # 4) 同机重排/终止前保活未提交改动，再尽力终止本机旧引擎进程并等待退出
+    # （远端 worker 由 token/run_token 失效兜底）。
+    out["wip_snapshot"] = _wip_snapshot_for_task(
+        {"id": tid, **task_ctx})
     if revoke_worker:
         out["process_killed"], out["process_exited"] = _terminate_local_engine(
             str(task_ctx.get("cwd") or ""), str(task_ctx.get("engine_name_snapshot") or ""))
@@ -3042,6 +3173,8 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                 summary=(f"重派前终止旧实例（reason={out['reason']}, "
                          f"takeover_session={sid or 'none'}, generation={out['generation']}, "
                          f"worker_tk_revoked={out['worker_token_revoked']}, "
+                         f"token_reissued={out['token_reissued']}, "
+                         f"token_snapshot={out['token_snapshot'] or 'none'}, "
                          f"process_exited={out['process_exited']}）"),
                 payload={
                     "action": REQUEUE_TERMINATE_ACTION,
@@ -3052,6 +3185,8 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                     "generation": out["generation"],
                     "reason": out["reason"],
                     "worker_token_revoked": out["worker_token_revoked"],
+                    "token_reissued": out["token_reissued"],
+                    "token_snapshot": out["token_snapshot"],
                     "process_killed": out["process_killed"],
                     "process_exited": out["process_exited"],
                     "scratch_handoff_path": out["handoff_path"],
@@ -3068,11 +3203,12 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
 
 def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
                                actor: str = "system/requeue", revoke_worker: bool = True,
-                               expected_started_at: str | None = None) -> dict:
+                               expected_started_at: str | None = None,
+                               reissue_token: bool = True) -> dict:
     try:
         return terminate_for_requeue(
             task_id, reason=reason, actor=actor, revoke_worker=revoke_worker,
-            expected_started_at=expected_started_at)
+            expected_started_at=expected_started_at, reissue_token=reissue_token)
     except Exception as e:  # noqa: BLE001 - 终止失败不阻断调用方重派主路径
         log.warning(f"takeover: terminate_for_requeue_safe failed task={task_id}: {e}")
         return {"task_id": str(task_id or ""), "terminated": False, "skipped": "error",
@@ -3082,7 +3218,7 @@ def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_
 def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch: bool = True) -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
 
     sess = get_session(session_id)
     if not sess:
@@ -3112,7 +3248,8 @@ def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch:
     if redispatch and event_seq:
         try:
             from src.domains.runtime.routes.events import redispatch_event_internal
-            res = redispatch_event_internal(event_seq, user) or {}
+            # Issue #6820：重派默认按场景当前绑定自愈；这里显式固定意图，不依赖缺省值。
+            res = redispatch_event_internal(event_seq, user, refresh_binding=True) or {}
             redispatch_info = {"ok": True, **{k: res.get(k) for k in ("status", "task_id", "event_seq")}}
             log.info(f"takeover: aborted {session_id} → redispatch seq={event_seq} "
                      f"task={redispatch_info.get('task_id')} status={redispatch_info.get('status')}")

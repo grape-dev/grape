@@ -134,7 +134,7 @@ class TestDbTables:
 
     def test_probe_existing_tables_skips_missing(self):
         """清理探测：缺表不进入待删集合（降级不报错）"""
-        from src.api.onboarding import _probe_existing_tables
+        from src.domains.runtime.onboarding import _probe_existing_tables
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE events (repo_key TEXT)")
         existing = _probe_existing_tables(conn.cursor())
@@ -143,7 +143,7 @@ class TestDbTables:
 
     def test_cleanup_stale_repo_data_no_crash(self):
         """真实测试库上清理流程完整执行不抛错（含 pipeline_instances/issue_state）"""
-        from src.api.onboarding import cleanup_stale_repo_data
+        from src.domains.runtime.onboarding import cleanup_stale_repo_data
         rk = f"gitcode:issue455-{uuid.uuid4().hex[:6]}"
         cleanup_stale_repo_data(rk)  # 不应抛异常（缺表已降级/建表已补齐）
 

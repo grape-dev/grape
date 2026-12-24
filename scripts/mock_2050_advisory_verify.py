@@ -76,7 +76,7 @@ def patch_runtime(con, lock):
     import src.session_manager as sm
     sm.db = con
     sm.db_lock = lock
-    from src.api import pipeline_config
+    from src.domains.mgmt import pipeline_config
     pipeline_config.invalidate_scene_cache()
     pipeline_config._SCENE_COLUMNS_CACHE = None
     return sm
@@ -183,7 +183,7 @@ class DispatchSpy:
 def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     from src.api import patrol as p
     from src.api import patrol_compensate as pc
-    from src.api import pipeline_status as ps
+    from src.domains.runtime import pipeline_status as ps
 
     results: list[tuple[str, bool, str]] = []
 

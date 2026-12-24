@@ -22,25 +22,25 @@ tools:
 
 > 动手前先确认工具链就绪；**grape CLI 是公开可安装的**（`gitcode.com/grape-dev/grape-cli`），未装/版本过低时**自行安装**（见 `references/grape-cli-installation.md`），无需等待管理员。
 
-1. **grape CLI 版本满足（必须 ≥ 0.3.2）**：
+1. **grape CLI 版本满足（必须 ≥ 0.3.4，`GRAPE_AUTH_FILE` 支持起点；低于此版本不要按三态放行）**：
    ```bash
    grape --version
    ```
-   - 未装或版本 < 0.3.2 → 按 `references/grape-cli-installation.md` **自行安装/升级**，装好后再验证一次。
+   - 未装或版本 < 0.3.4 → 按 `references/grape-cli-installation.md` **自行安装/升级**，装好后再验证一次。
 2. **刷新契约到最新**（避免本地缓存过期导致命令/参数不识别；执行前必做）：
    ```bash
    grape refresh
    ```
    - ⚠️ 契约权威 = `grape commands` 实列；不猜命令名。
-3. **认证与环境变量就绪**：`$GRAPE_SESSION_TOKEN` 已注入、`$REPO_OWNER`/`$REPO_NAME`/`$ISSUE_NUMBER` 有值（用 `${VAR:+ok}` 校验，不要打印 token）：
+3. **认证与环境变量就绪**：`$GRAPE_AUTH_READY=1` 或可读的 `$GRAPE_AUTH_FILE`（scrub 引擎下 `$GRAPE_SESSION_TOKEN` 为空属正常）、`$REPO_OWNER`/`$REPO_NAME`/`$ISSUE_NUMBER` 有值（用 `${VAR:+ok}` 校验，不要打印 token；**token 为空≠未认证**，以 `auth_ready=1` 或 `auth_file=set` 为准）：
    ```bash
-   echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER scene=${GRAPE_SCENE_ID:+set}"
+   echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER scene=${GRAPE_SCENE_ID:+set}"
    ```
 4. **外部工具探测（jq / python3）**：jq 可能是坏桩，**必须功能探活**（`command -v` 不可信）；不可用时用 python3 兜底：
    ```bash
    echo '{}' | jq -e . >/dev/null 2>&1 && echo "jq=ok" || echo "jq=unavailable → 使用 python3 兜底"
    ```
-5. **安装后仍不可用 / 认证缺失** → 输出「前置检查未通过：<原因>」并结束任务；通过后才读取 `validator-runbook.md` 进入处理流程。
+5. **安装后仍不可用 / 三种凭据通道均不可用（`GRAPE_AUTH_READY=1`、token 非空、`GRAPE_AUTH_FILE` 可读且非空皆无；token 为空本身不算）** → 输出「前置检查未通过：<原因>」并结束任务；通过后才读取 `validator-runbook.md` 进入处理流程。
 
 ## 环境变量（服务端已注入，直接使用）
 

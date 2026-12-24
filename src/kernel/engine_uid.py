@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import json
 import uuid
 
 # 项目固定 namespace（Issue #646 专用，一经发布不可变更，否则全量 uid 漂移）。
@@ -45,6 +46,27 @@ def _norm_uid(value) -> str:
     return "" if value is None else str(value).strip().lower()
 
 
+def _runtime_info_anchor_source(rt: dict) -> dict:
+    """注册 payload 里的 ``runtime_info``（JSON 串或 dict）→ 锚字段来源 dict。
+
+    i5 cloud_worker 把云锚放在 ``runtime_info`` JSON 里上报（见 cloud_worker
+    ``_runtime_entries``：``runtime_info = {"engine_type", "platform", "provider_id",
+    "template_id", "template_db_id", ...}``），payload 顶层只有 name/provider/
+    runtime_type 等展示字段。这里把 runtime_info 归一为 dict 供取锚；非法 JSON、
+    非对象、空值一律返回 ``{}``（纯函数，不抛异常——注册链路不能因脏上报崩）。
+    """
+    raw = rt.get("runtime_info")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        return obj if isinstance(obj, dict) else {}
+    return {}
+
+
 def cloud_anchor_from_runtime_info(rt: dict) -> tuple:
     """从 worker 注册 payload 的 runtime 条目提取云引擎不可变身份锚。
 
@@ -59,21 +81,39 @@ def cloud_anchor_from_runtime_info(rt: dict) -> tuple:
       grape_t_sandbox_provider_config.provider_uid / grape_t_sandbox_templates.template_uid，
       UUIDv4 创建时一次性生成终身不变；升格后 id 可不透传，uid 已足够定位行）
 
+    [P1 2026-12-19 锚落库修复] 锚既可放在条目顶层（p1 spec 的平铺形态），也可放在
+    ``runtime_info`` JSON 内（cloud_worker 实际上报形态）。此前只读顶层键，注册链路
+    传进来的是 ``{**rt, "runtime_info": <净化后 JSON>}``，于是锚恒为空 →
+    agent_runtimes.engine_type/provider_id/template_id 首插落 ''（云元数据丢失，
+    见 tests/runtime/test_register_insert_cloud_metadata.py）。取锚顺序：顶层非空
+    优先，缺省回退 runtime_info 同名键（含别名），两者都没有 → 空。
+
     返回五元组 ``(engine_type, provider_id, template_id, provider_uid, template_uid)``。
     普通引擎（本机 PATH 发现 / 普通 worker）不携带这些键 → 全空五元组，
     走 legacy 派生（name 本身稳定=锚，存量 uid 零漂移）。
     """
     if not isinstance(rt, dict):
         return ("", "", "", "", "")
-    engine_type = rt.get("engine_type") if rt.get("engine_type") is not None else rt.get("engine")
-    template_id = (rt.get("template_id")
-                   if rt.get("template_id") is not None else rt.get("template_db_id"))
+    _ri = _runtime_info_anchor_source(rt)
+
+    def _pick(*keys):
+        """按「顶层非空 → runtime_info 非空」顺序取第一个有值的键（含别名）。"""
+        for _src in (rt, _ri):
+            for _k in keys:
+                _v = _src.get(_k)
+                if _v is not None and str(_v).strip() != "":
+                    return _v
+        return None
+
+    engine_type = _pick("engine_type", "engine")
+    template_id = _pick("template_id", "template_db_id")
+    provider_id = _pick("provider_id")
     return (
         "" if engine_type is None else str(engine_type).strip(),
-        "" if rt.get("provider_id") is None else str(rt.get("provider_id")).strip(),
+        "" if provider_id is None else str(provider_id).strip(),
         "" if template_id is None else str(template_id).strip(),
-        _norm_uid(rt.get("provider_uid")),
-        _norm_uid(rt.get("template_uid")),
+        _norm_uid(_pick("provider_uid")),
+        _norm_uid(_pick("template_uid")),
     )
 
 

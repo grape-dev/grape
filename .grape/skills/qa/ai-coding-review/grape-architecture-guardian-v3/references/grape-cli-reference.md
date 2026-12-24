@@ -42,8 +42,8 @@ grape git-repo issues comments create --owner {owner} --repo {repo} --number {n}
 
 # 审核点（Medium 级，flow_nodes=pending-review）
 grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out
-grape issues review-pass --json '{"target":"done|processing"}' --json-out
-grape issues review-reject --json '{"reason":"..."}' --json-out
+grape issues review-pass --issue_id {issue_id} --json '{"target":"done|processing"}' --json-out
+grape issues review-reject --issue_id {issue_id} --json '{"reason":"..."}' --json-out
 
 # 收尾 / 交办
 grape scenes detail --scene_id {scene_id} --json-out                              # A2A 前节点核验

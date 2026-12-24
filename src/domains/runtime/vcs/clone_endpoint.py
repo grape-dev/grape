@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.repo_key import normalize_scheme
 
 _DEFAULT_CLONE_AUTH = "x_access_token"
 
@@ -49,6 +50,13 @@ def _card(provider: str):
     from src.domains.runtime.vcs.platform_card import get_platform_card
 
     return get_platform_card(provider or "")
+
+
+def clone_scheme(provider: str) -> str:
+    """克隆协议：跟平台卡 HTTP/HTTPS 一致（缺省 https，不按 provider 写死）。"""
+    card = _card(provider)
+    return normalize_scheme(
+        getattr(card, "scheme", "") if card is not None else "", "https")
 
 
 def clone_host(provider: str) -> str:
@@ -108,7 +116,24 @@ def clone_url(repo_key: str) -> str:
     if not owner or not repo:
         raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
                                  code="repo_key_invalid")
-    return f"https://{clone_host(provider)}/{owner}/{repo}.git"
+    return f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git"
+
+
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    """自举物化仓库的 `grape git clone` 指令，clone 实参是平台卡派生的完整 URL。
+
+    裸 `owner/repo.git` 会被 git 当本地相对路径。`url` 让调用方传入已按代理改写过的
+    地址；派生失败返回空串，由调用方决定回退。
+    """
+    target = str(url or "").strip()
+    if not target:
+        try:
+            target = clone_url(repo_key)
+        except CloneEndpointError:
+            return ""
+    depth_flag = f"--depth {int(depth)} " if depth else ""
+    return f"grape git clone {depth_flag}{target} {dest}".strip()
 
 
 def proxy_clone_url(repo_key: str, base_url: str) -> str:
@@ -124,6 +149,18 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     return f"{_base}/api/git-proxy/{owner}/{repo}.git"
 
 
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    """实际用于 clone 的地址：配置代理时走代理，代理不可用时回落平台卡直连地址。"""
+    _base = str(proxy_base or "").strip()
+    if _base:
+        try:
+            return proxy_clone_url(repo_key, _base)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"clone_endpoint: proxy clone url resolve failed "
+                        f"({repo_key}): {exc}")
+    return clone_url(repo_key)
+
+
 def clone_params(repo_key: str, token: str = "") -> dict:
     from src.kernel.repo_key import parse_repo_key
 
@@ -136,7 +173,7 @@ def clone_params(repo_key: str, token: str = "") -> dict:
         "provider": provider,
         "owner": owner,
         "repo": repo,
-        "clone_url": f"https://{clone_host(provider)}/{owner}/{repo}.git",
+        "clone_url": f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git",
         "clone_auth": clone_auth(provider),
         "username": username,
         "username_source": username_source,
@@ -199,6 +236,20 @@ _VCS_TOKEN_ENV_RE = re.compile(r"^(?:BOT|USER)_(?:[A-Z0-9]+_)*TOKEN$")
 
 def is_vcs_token_env(name: str) -> bool:
     return bool(_VCS_TOKEN_ENV_RE.match(str(name or "")))
+
+
+#: askpass helper 直接读取的键，不是 BOT_<PROVIDER>_TOKEN 形态，但同样是长期凭据。
+_ASKPASS_BOT_TOKEN_ENV = "GIT_BOT_TOKEN"
+
+
+def is_long_lived_vcs_token_env(name: str) -> bool:
+    """执行环境出口是否必须剔除的长期 VCS 凭据键。
+
+    ACP 与云沙箱两个出口共用本谓词，避免一处按 ``is_vcs_token_env``、另一处再
+    额外硬编码 ``GIT_BOT_TOKEN``，新增凭据键时两边口径不再分叉。
+    """
+    _n = str(name or "")
+    return _n == _ASKPASS_BOT_TOKEN_ENV or is_vcs_token_env(_n)
 
 
 def vcs_token_env_names(repo_key: str) -> tuple[str, str]:

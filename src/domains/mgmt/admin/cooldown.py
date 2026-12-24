@@ -203,6 +203,26 @@ def _cleanup_audit_logs():
     哈希链完整性由 prev_hash/curr_hash 保证，删除旧日志不影响新日志的链式校验
     （新日志的 prev_hash 指向删除前最后一条的 curr_hash，删除后 prev_hash 仍可追溯）。
     """
+    from src.api.audit_boot import audit_enabled
+    if audit_enabled():
+        try:
+            from src.domains.mgmt.audit.retention import cleanup
+
+            result = cleanup(
+                db, db_lock,
+                dialect=("mysql" if get_db_backend() == "mysql" else "sqlite"),
+                on_error=lambda exc: log.warning(
+                    f"Cooldown: audit retention failed: {exc}"),
+            )
+            if result["deleted"]:
+                log.info(f"Cooldown: audit retention deleted={result['deleted']} "
+                         f"archived={result.get('archived', 0)} "
+                         f"batches={result['batches']} days={result['days']} "
+                         f"cutoff={result['cutoff']}")
+            return
+        except Exception as e:
+            log.warning(f"Cooldown: audit retention unavailable, fallback 180d: {e}")
+
     import time
     cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 15552000))  # 180 天
     try:

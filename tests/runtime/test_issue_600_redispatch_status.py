@@ -53,7 +53,7 @@ def test_mark_redispatched_converts_failed_to_cancelled():
 # UT-2：重派接管后（旧事件 cancelled + 新事件 completed），节点状态取最新事件 → completed
 
 def test_node_status_follows_latest_event_after_redispatch():
-    from src.api.pipeline_status import compute_node_statuses
+    from src.domains.runtime.pipeline_status import compute_node_statuses
     _seed_event(9203, status="failed")
     from src.domains.runtime.routes.events import _mark_event_redispatched
     _mark_event_redispatched(9203, 9204, "A2A")
@@ -70,7 +70,7 @@ def test_node_status_follows_latest_event_after_redispatch():
 # UT-3：旧失败事件改标 cancelled 后不参与 any_failed 聚合
 
 def test_cancelled_superseded_event_not_counted_as_failed():
-    from src.api.pipeline_status import compute_node_statuses
+    from src.domains.runtime.pipeline_status import compute_node_statuses
     events = [
         {"seq": 9205, "agent_type": "qa", "status": "failed"},
     ]

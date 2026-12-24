@@ -11,6 +11,7 @@ v3.0 重构：
 """
 
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -23,7 +24,7 @@ from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel, field_validator
 
-from src.api.deps import get_current_user, check_repo_access
+from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 
 from src.kernel.config import log
 
@@ -71,8 +72,36 @@ def _compute_next_run(cron_expr: str) -> str:
     except Exception:
         return ""
 
-def _check_task_access(user: dict, task_id: int) -> dict:
-    """校验 task 归属并返回 task dict（含 repo_key）。"""
+def _reject_missing_task_repo_key(user: dict, task_id: int) -> None:
+    """任务行 repo_key 为空时显式拒绝并告警（Issue #7395）。
+
+    空 repo_key 意味着无法做「仓库可见」归属校验；旧实现跳过校验静默放行，
+    等于该任务对任意登录用户可操作。存量空值不迁移（用户拍板），但访问路径
+    一律按数据异常处理。
+    """
+    log.warning(
+        f"Autopilot: task {task_id} has empty repo_key, access denied "
+        f"user={user.get('username', '')} id={user.get('id', '')}")
+    raise HTTPException(status_code=409, detail={
+        "code": 409,
+        "error_code": "TASK_REPO_KEY_MISSING",
+        "message": "任务缺少仓库归属，禁止操作",
+    })
+
+def _reject_blank_repo_key() -> None:
+    """repo_key 为空串/纯空白时拒绝为 400（Issue #7395，create/update 共用）。"""
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "error_code": "REPO_KEY_REQUIRED",
+        "message": "repo_key 不能为空",
+    })
+
+def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> dict:
+    """校验 task 归属并返回 task dict（含 repo_key）。
+
+    ``write_capability`` 非空 = 该端点会改任务/派发执行：读可见（组织成员）不足以放行，
+    再走仓库写闸门（Issue #6981）。
+    """
     with db_lock:
         c = db.cursor()
         row = c.execute(
@@ -80,12 +109,15 @@ def _check_task_access(user: dict, task_id: int) -> dict:
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
-    task_repo_key = row[1] or ""
-    if task_repo_key:
-        check_repo_access(user, task_repo_key)
+    task_repo_key = (row[1] or "").strip()
+    if not task_repo_key:
+        _reject_missing_task_repo_key(user, task_id)
+    check_repo_access(user, task_repo_key)
+    if write_capability:
+        check_repo_write_access(user, task_repo_key, write_capability)
     return {"id": row[0], "repo_key": task_repo_key}
 
-def _check_exec_access(user: dict, exec_id: int) -> dict:
+def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> dict:
     """校验 execution 归属并返回 dict（含 task_id, repo_key）。"""
     # executions 归运行域、tasks 归本域：跨域 JOIN 拆成两次查询（Python 内连接）
     _ex = _rt_ap.read_one_any("autopilot_execution_brief", (exec_id,))
@@ -95,10 +127,17 @@ def _check_exec_access(user: dict, exec_id: int) -> dict:
         c = db.cursor()
         _t = c.execute("SELECT repo_key FROM autopilot_tasks WHERE id=?",
                        (int(_ex[1]),)).fetchone()
-    row = (int(_ex[0]), int(_ex[1]), (_t[0] if _t else ""))
-    repo_key = row[2] or ""
-    if repo_key:
-        check_repo_access(user, repo_key)
+    if not _t:
+        # 任务行已删除：执行记录失去归属来源，与 task 不存在同口径返回 404，
+        # 不能误报成「任务缺仓库归属」的 409。
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+    row = (int(_ex[0]), int(_ex[1]), _t[0])
+    repo_key = (row[2] or "").strip()
+    if not repo_key:
+        _reject_missing_task_repo_key(user, row[1])
+    check_repo_access(user, repo_key)
+    if write_capability:
+        check_repo_write_access(user, repo_key, write_capability)
     return {"id": row[0], "task_id": row[1], "repo_key": repo_key}
 
 def _validate_engine_runtime_ids(user: dict, repo_key: str, engine_ids: list) -> None:
@@ -284,7 +323,7 @@ def _payload_rejection(instruction: str, action: str, task_id: int = 0,
         f"payload_hash={_pg.payload_hash_prefix(instruction)}")
     return {
         "code": 400,
-        "message": "指令命中凭据外传载荷审查，已拒绝入库",
+        "message": "指令命中安全载荷审查，已拒绝入库",
         "reason_code": "payload_rejected",
         "findings": _kinds,
     }
@@ -377,7 +416,7 @@ def _row_to_task(row) -> dict:
 
 class CreateTaskBody(BaseModel):
     name: str
-    repo_key: str = ""
+    repo_key: str
     instruction: str = ""
     skill_name: str = ""
     cron: str = "0 9 * * *"
@@ -445,7 +484,7 @@ class UpdateTaskBody(BaseModel):
 
 @router.get("/tasks")
 def list_tasks(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     repo_key: str = Query("", description="按仓库筛选"),
     enabled: Optional[int] = Query(None, description="按启用状态筛选 (0/1)"),
 ):
@@ -540,7 +579,7 @@ def list_tasks(
 
 @router.get("/skill-candidates")
 def list_skill_candidates(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     repo_key: str = Query("", description="当前仓库 repo_key（owner/repo 或 provider:owner/repo）"),
     q: str = Query("", description="搜索词（skill_name/display_name/description）"),
     scope: str = Query("", description="按作用域过滤：repo / official / user；空 = 不过滤"),
@@ -563,7 +602,7 @@ def list_skill_candidates(
 
 
 @router.get("/tasks/{task_id}")
-def get_task(task_id: int, user: dict = Depends(get_current_user)):
+def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """获取单个自动化任务详情。"""
     _check_task_access(user, task_id)
     with db_lock:
@@ -576,6 +615,7 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     task = _row_to_task(row)
+    task["display_name"] = _skill_display_name(task.get("skill_name") or "")
     # 引擎绑定真实性同步 §5.1b：详情同样带 engine_detached 提示（与列表口径一致）
     try:
         from src.domains.runtime.public import get_detached_engine_hints
@@ -609,7 +649,8 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
     return task
 
 @router.post("/tasks")
-def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
+@audited
+def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """创建自动化任务。"""
     # 规范化 repo_key：平台必须跟用户选的走，绝不拿同名仓顶替平台。
     # 旧实现把前缀剥掉，在 get_managed_repos 返回的 set 里找「同 base 的任意一行」命中即用：
@@ -619,19 +660,24 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     # 不偷偷换平台）；裸 owner/repo → 唯一候选兜底；多候选 → 409 让用户先选平台。
     from src.kernel.repo_key import to_repo_key, from_repo_key
     from src.domains.mgmt.repo_key_resolve import pick_requested_repo_key
-    if body.repo_key:
-        from src.domains.mgmt.user.db import get_managed_repos
-        _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
-        _rk_fixed, _cands = pick_requested_repo_key(body.repo_key, _user_repos)
-        if not _rk_fixed and _cands:
-            raise HTTPException(status_code=409, detail={
-                "code": 409,
-                "error_code": "REPO_PLATFORM_AMBIGUOUS",
-                "message": "同名仓库在多个平台都有托管，请先选择具体平台再建任务",
-                "candidates": _cands,
-            })
-        body.repo_key = _rk_fixed
-        check_repo_access(user, body.repo_key)
+    # Issue #7395：repo_key 必填。缺省/None 由 pydantic 校验成 422（带 REPO_KEY_REQUIRED），
+    # 空串/纯空白在路由层拒绝为 400——两者都先于任何仓库解析，避免空键跳过归属校验。
+    if not body.repo_key.strip():
+        _reject_blank_repo_key()
+    from src.domains.mgmt.user.db import get_managed_repos
+    _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
+    _rk_fixed, _cands = pick_requested_repo_key(body.repo_key, _user_repos)
+    if not _rk_fixed and _cands:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "error_code": "REPO_PLATFORM_AMBIGUOUS",
+            "message": "同名仓库在多个平台都有托管，请先选择具体平台再建任务",
+            "candidates": _cands,
+        })
+    body.repo_key = _rk_fixed
+    check_repo_access(user, body.repo_key)
+    # 建任务会按仓库落调度行：只读可见不够（Issue #6981）。
+    check_repo_write_access(user, body.repo_key, "repo.autopilot.create")
     # Issue #1011 姊妹字段：uids 与 ids 双非空拒绝（两字段不同时非空）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     # Issue #486: 服务端校验 engine_runtime_ids 归属（与 #277 引擎可见性口径一致）
@@ -673,12 +719,17 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     return {"id": task_id, "message": "task created", "next_run_at": next_run}
 
 @router.put("/tasks/{task_id}")
-def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user)):
+@audited
+def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
     """更新自动化任务（部分更新）。"""
-    task = _check_task_access(user, task_id)
+    # Issue #7395：禁止把任务的 repo_key 清空（清空即失去归属校验）。
+    if body.repo_key is not None and not body.repo_key.strip():
+        _reject_blank_repo_key()
+    task = _check_task_access(user, task_id, "repo.autopilot.update")
     # 如果要改 repo_key，校验新仓库归属
     if body.repo_key:
         check_repo_access(user, body.repo_key)
+        check_repo_write_access(user, body.repo_key, "repo.autopilot.update")
     # Issue #1011 姊妹字段：双非空拒绝（提交侧两字段都带非空值）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     # Issue #486: engine_runtime_ids 服务端归属校验（生效仓库 = 提交的 repo_key 或任务原 repo_key）
@@ -759,9 +810,10 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
     return {"message": "task updated"}
 
 @router.delete("/tasks/{task_id}")
-def delete_task(task_id: int, user: dict = Depends(get_current_user)):
+@audited
+def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """删除自动化任务（同时删除关联执行记录）。"""
-    _check_task_access(user, task_id)
+    _check_task_access(user, task_id, "repo.autopilot.delete")
     # P3-5h：autopilot_executions 在 runtime 域（task 本身是 mgmt 域，仍本地删）。
     # 跨域删除先于本域删除，且不再压在本域 db_lock 里（跨域事务不该被 mgmt 串行锁放大）。
     from src.kernel.domain_read import runtime_lib as _rt_lib_dt
@@ -785,9 +837,10 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"message": "task deleted"}
 
 @router.post("/tasks/{task_id}/trigger")
-async def trigger_task(task_id: int, user: dict = Depends(get_current_user)):
+@audited
+async def trigger_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """手动触发自动化任务执行。"""
-    _check_task_access(user, task_id)
+    _check_task_access(user, task_id, "repo.autopilot.trigger")
     from src.domains.runtime.public import trigger_task_now
     result = await trigger_task_now(task_id)
     if not result["ok"]:
@@ -797,7 +850,7 @@ async def trigger_task(task_id: int, user: dict = Depends(get_current_user)):
 
 @router.get("/executions")
 def list_executions(
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user_or_api_key),
     task_id: Optional[int] = Query(None, description="按任务 ID 筛选"),
     status: Optional[str] = Query(None, description="按状态筛选"),
     limit: int = Query(50, ge=1, le=200),
@@ -813,11 +866,31 @@ def list_executions(
     # 如果指定了 task_id，校验归属
     if task_id is not None:
         _check_task_access(user, task_id)
+    # 未指定 task_id 时只聚合同一用户可见仓库的任务执行，不能全局直出。
+    _visible_ids: set[int] | None = None
+    if task_id is None:
+        with db_lock:
+            c = db.cursor()
+            _task_rows = c.execute("SELECT id, repo_key FROM autopilot_tasks").fetchall()
+        _by_repo: dict[str, set[int]] = {}
+        for _tid, _rk in _task_rows or []:
+            _by_repo.setdefault(str(_rk or ""), set()).add(int(_tid))
+        _visible_ids = set()
+        for _rk, _tids in _by_repo.items():
+            if not _rk:
+                _visible_ids.update(_tids)
+                continue
+            try:
+                check_repo_access(user, _rk)
+                _visible_ids.update(_tids)
+            except Exception:
+                continue
     # v3.0: autopilot_executions 不再有 issue_number 列（旧字段物理保留则兼容读取）
     # C2 口径：autopilot_executions 归运行域 —— 分页读整段走归属域原语（两条拓扑同一语句），
     # 连「迁移兼容列探测」也由归属域在本域连接上完成（原实现是在 mgmt 连接上探测运行域表，
     # 三库拓扑下恒探测为空）。repo_key_map 始终来自本域 autopilot_tasks。
-    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset)
+    _page = _rt_ap.list_autopilot_executions(task_id, status or "", limit, offset,
+                                             task_ids=_visible_ids)
     _cols = ("id", "task_id", "status", "retry_count", "result", "error", "started_at",
              "completed_at", "created_at", "agent_type", "findings_json",
              "issue_number", "agent_task_id")
@@ -836,7 +909,7 @@ def list_executions(
             ).fetchall()
             repo_key_map = {t[0]: t[1] or "" for t in tk_rows}
     # Issue #258: 查 agent_task_ids（复用 _find_agent_task_ids）
-    from src.api.issues_center import _find_agent_task_ids
+    from src.domains.runtime.issues_center import _find_agent_task_ids
     executions = []
     for r in rows:
         exec_id = r[0]
@@ -885,7 +958,7 @@ def list_executions(
     return {"executions": executions, "total": total, "limit": limit, "offset": offset}
 
 @router.get("/executions/{exec_id}/findings")
-def get_findings(exec_id: int, user: dict = Depends(get_current_user)):
+def get_findings(exec_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """获取执行结果的问题列表。"""
     _check_exec_access(user, exec_id)
     # 执行记录归运行域：单行读走归属域原语（任意拓扑）。
@@ -1067,7 +1140,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
         pass
 
     # 调 create_task_via_issue（调用方传的 title/desc/scene_id 优先，否则用 finding 原值）
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     log.info(f"[dispatch-debug] exec={exec_id} fid={finding_id} scene_id={scene_id!r} title={title!r}")
     issue_body = TaskCreateBody(
         repo_key=repo_key,
@@ -1089,9 +1162,10 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
     return {"ok": False, "message": f"创建 Issue 失败: {result}"}
 
 @router.post("/executions/{exec_id}/dispatch")
-async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user)):
+@audited
+async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user_or_api_key)):
     """将某个 finding 派发为真实 Issue，走完整流水线。"""
-    exec_info = _check_exec_access(user, exec_id)
+    exec_info = _check_exec_access(user, exec_id, "repo.issue.create")
     log.info(f"[dispatch-debug] body.scene_id={body.scene_id!r} body.title={body.title!r}")
 
     # 权限/仓库校验后走共用核心（权限模型与路由原本一致）；
@@ -1119,7 +1193,8 @@ def _check_subscription_table() -> bool:
         return False
 
 @router.post("/tasks/{task_id}/subscribe")
-def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
+@audited
+def subscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1137,7 +1212,8 @@ def subscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"ok": True, "subscribed": True}
 
 @router.delete("/tasks/{task_id}/subscribe")
-def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user)):
+@audited
+def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """退订任务飞书通知（幂等：不存在也返回成功）。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1150,7 +1226,7 @@ def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user)):
     return {"ok": True, "subscribed": False}
 
 @router.get("/tasks/{task_id}/subscription")
-def get_subscription(task_id: int, user: dict = Depends(get_current_user)):
+def get_subscription(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """查询当前用户对此任务的订阅状态（详情页按钮渲染用）。"""
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
@@ -1166,7 +1242,8 @@ class PolishBody(BaseModel):
     instruction: str = ""
 
 @router.post("/polish")
-async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user)):
+@audited
+async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user_or_api_key)):
     """用 LLM 润色巡检指令，返回优化后的指令内容。"""
     if not body.instruction or not body.instruction.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "巡检指令不能为空"})

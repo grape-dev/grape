@@ -80,7 +80,7 @@ def setup_db(monkeypatch):
     """)
     _lock = threading.RLock()
     import src.kernel.session_manager as _sm
-    import src.api.event_store as _es
+    import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
     monkeypatch.setattr(_sm, "db_lock", _lock, raising=False)
     monkeypatch.setattr(_es, "db", test_db, raising=False)
@@ -131,8 +131,8 @@ class _FakeBus:
 def _common_patches(monkeypatch, bus, plugin=True):
     from unittest.mock import MagicMock
     from src.domains.runtime.routes import events as ev
-    from src.api import event_pipeline as epl
-    from src.api import event_store as est
+    from src.domains.runtime.pipeline import event_pipeline as epl
+    from src.domains.runtime import event_store as est
     from src.api import event_bus as ebus
     from src.api import deps as _deps
     from src.domains.mgmt.user import db as udb

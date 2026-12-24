@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine.skill_materialize import SKILL_REPULL_CAUSE
 
 # 上游瞬时特征（小写匹配）。保守面：未命中任何特征 → 不重试。
 # 独命中，要求与网络/流/鉴权上下文佐证，避免普通业务失败文本误分类为可重试。
@@ -58,6 +59,80 @@ TRANSIENT_PATTERNS = [
 ]
 _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 
+# Issue #6741：hermes 网关断连是「turn 结果未知」而非任务失败。与通用 gateway timeout
+# 区分。本处是断连签名与分类名的唯一来源：恢复触发（agents 层）与失败分类（engine 层）
+# 都从这里取，任一侧不得再各写一份，否则改一处漏一处会让「能分类却不 probe」。
+GATEWAY_DISCONNECTED = "gateway_disconnected"
+_GATEWAY_DISCONNECT_RE = re.compile(
+    r"gateway\s+disconnected|turn\s+outcome\s+is\s+unknown", re.I)
+# 结构化判据：网关的断连原因写在 JSON-RPC error.data 里，现场载荷（Issue #6741 原文）
+# 只有 ``{"details": "Gateway disconnected; turn outcome is unknown. ..."}``。
+# 网关私有补充键：只有网关自身才产的键，判定与对外文案共用这一份清单。判定按键名认定
+# 断连（``details``/``message``/``reason`` 是任何失败都可能携带的通用描述键，裸
+# ``gateway`` 只是容器名，按键名直判会把无关错误也算成断连，这几类只按内容匹配签名）；
+# 脱敏侧据此把私有键从对外文案里剔掉——``gateway_session_id`` 是原始会话 id，可据此对
+# 该网关发起 ``session/resume``，随 ``data`` 整段外发即绕开 ``session_id`` 字段的掩码。
+GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
+#: 承载散文的载荷键（内容可能是断连签名）：判定与断连原因取数共用这一份清单。
+GATEWAY_DATA_TEXT_KEYS = ("details", "message", "reason", "gateway")
+
+
+def data_without_private_keys(data):
+    """``error.data`` 进对外文案前剔掉网关私有键（容器逐层下探）。
+
+    拍平文案会落 ``errors``（写进任务记录）并被 ``failure_info.message`` 取作失败主
+    字段；``data`` 整段拼进去时 ``gateway_session_id`` 就随之外发，绕开 ``session_id``
+    字段的掩码。只剔私有键，其余键原样保留，其它引擎的 ``data`` 文案不受影响。
+    """
+    if isinstance(data, dict):
+        return {k: data_without_private_keys(v) for k, v in data.items()
+                if k not in GATEWAY_PRIVATE_DATA_KEYS}
+    if isinstance(data, (list, tuple)):
+        return [data_without_private_keys(v) for v in data]
+    return data
+
+
+def _gateway_disconnect_in(data, depth: int = 0) -> bool:
+    """结构化载荷判定：网关键名认定，散文键（含裸 ``gateway``）只认内容签名。
+
+    散文键的值可能是嵌套对象（``{"gateway": {"details": ...}}``）；只下探一层，
+    更深的载荷不当作断连证据。
+    """
+    if not isinstance(data, dict):
+        return False
+    if any(k in data for k in GATEWAY_PRIVATE_DATA_KEYS):
+        return True
+    for key in GATEWAY_DATA_TEXT_KEYS:
+        val = data.get(key)
+        if isinstance(val, str):
+            if _GATEWAY_DISCONNECT_RE.search(val):
+                return True
+        elif isinstance(val, dict) and depth == 0 and _gateway_disconnect_in(val, 1):
+            return True
+    return False
+
+
+def is_gateway_disconnect(text=None, data=None) -> bool:
+    """网关断连判定唯一入口：结构化 error.data 优先，文案签名兜底。"""
+    if _gateway_disconnect_in(data):
+        return True
+    return bool(_GATEWAY_DISCONNECT_RE.search(str(text or "")))
+
+
+def frames_indicate_gateway_disconnect(error_frames) -> bool:
+    """结构化归因帧里的断连分类：与文案签名同源的判定入口。
+
+    收尾侧把断连事实写进 ``error_frames`` 的 ``error_class``（分类名），
+    ``error_kind`` 只承载引擎行为码，此处仍一并兼容，避免既有帧来源被漏读；
+    重派闸门读帧而不只读拍平文案，避免 300 字符预算裁掉 data 签名后误回落瞬时分类。
+    """
+    for frame in error_frames or []:
+        if not isinstance(frame, dict):
+            continue
+        if GATEWAY_DISCONNECTED in (frame.get("error_kind"), frame.get("error_class")):
+            return True
+    return False
+
 # Issue #5098：派发/认领期绑定引擎瞬时不可达（离线/心跳过期/后端降级）→ 可重试；
 # 无对应标签能力 / scope 不匹配 / 引擎行缺失属配置性永久错误 → 不重试。
 TRANSIENT = "upstream_transient"
@@ -71,6 +146,11 @@ AUTH_CONFIG = "auth_config"
 CONFIG_ERROR = "config_error"
 QUOTA_EXHAUSTED = "quota_exhausted"
 TASK_FAILURE = "task_failure"
+#: Issue #6695：绑定技能未物化且注册源重拉未落地——技能在注册源里、只是本轮工位
+#: 没落下，换引擎或换 worker 重派会重新下发取包通道并重新物化，属派发途中的错误
+#: 而非任务内容错误（注册源根本没有该技能才落 TASK_FAILURE 终态）。
+#: 单一定义源在 skill_materialize（拒执行文案与归类必须同一个字符串，各写一份会静默漂移）。
+SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 #: 累计窗口（秒）：24h 内反复命中同一配置错位才算「配置故障」，跨窗重置
@@ -80,12 +160,21 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 #: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
-_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
+#: 自动重派白名单。gateway_disconnected 不在其中：resume 只在网关侧查会话，回
+#: sessionId 而不报告上一 turn 的完成态，任务可能已经做完；重派等于把工作再发一遍，
+#: 与网关原文 "do not resend the work" 相悖。该分类落 manual_intervention，
+#: 由运维按 failure_info 的 session_id/resume_outcome 决定是否续做。
+_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
+              SKILL_MATERIALIZE)
+
+#: 重派预算耗尽的记录码子集。终态摘要挑选记录与收敛文案判定「预算已耗尽」
+#: 必须同源，各写一份字面量会在码表变更时静默漂移。
+EXHAUSTED_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED",
+                         "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
 
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
-SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
-                       "DISPATCH_TRANSIENT_RETRY_EXHAUSTED",
+SUMMARY_ERROR_CODES = (*EXHAUSTED_ERROR_CODES, "TRANSIENT_RETRY",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
 
 
@@ -95,8 +184,7 @@ def resolve_failure_retry_record(errors) -> dict:
     if not _recs:
         return {}
     _ex = next((e for e in _recs
-                if e.get("error_code") in ("TRANSIENT_RETRY_EXHAUSTED",
-                                           "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")),
+                if e.get("error_code") in EXHAUSTED_ERROR_CODES),
                _recs[-1])
     return {
         "error_class": _ex.get("error_class") or "",
@@ -104,6 +192,7 @@ def resolve_failure_retry_record(errors) -> dict:
         "max": _ex.get("max") or len(_recs),
         "reason": _ex.get("reason") or "",
         "error_code": _ex.get("error_code") or "",
+        "exhausted": _ex.get("error_code") in EXHAUSTED_ERROR_CODES,
     }
 
 _NON_TRANSIENT_RECORD_CODES = {
@@ -191,6 +280,11 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "category": "config_error"}
     except Exception:
         pass
+    # Issue #6695：技能物化失败的原因码优先于文本永久特征——拒执行文案含
+    # "not materialized" 一类措辞，会被下面的 _PERMANENT_CAUSE_RE 误判成永久。
+    if _txt and SKILL_MATERIALIZE in _txt:
+        return {"error_class": SKILL_MATERIALIZE, "transient": True, "reason": _txt[:300],
+                "category": "skill_materialize"}
     # Issue #3820：模型名不存在（404 + Model not found）→ config_error，不可重试
     if _txt:
         try:
@@ -234,6 +328,12 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "category": _category}
     except Exception as _le:
         log.warning(f"transient_retry: infra classification failed: {_le}")
+    # Issue #6741：网关断连单独成类，便于 failure_info 与值班按签名聚合。transient
+    # 是自动重派闸门：turn 结果未知时重发会把可能已完成的工作再做一遍，因此置 False，
+    # 由 manual_intervention 交接（分类本身仍独立于 task_failure）。
+    if _txt and is_gateway_disconnect(_txt):
+        return {"error_class": GATEWAY_DISCONNECTED, "transient": False, "reason": _txt[:300],
+                "category": _category}
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300],
                 "category": _category}
@@ -269,14 +369,14 @@ def _has_push_evidence(cmd: str) -> bool:
 def has_write_evidence(tool_uses, result_text: str) -> bool:
     if result_text:
         try:
-            from src.api.event_store import parse_agent_output_json
+            from src.domains.runtime.event_store import parse_agent_output_json
             _out = parse_agent_output_json(result_text)
             if _out and _out.get("actions") and _out.get("conclusion"):
                 return True
         except Exception:
             pass
     try:
-        from src.api.event_store import _extract_tool_command
+        from src.domains.runtime.event_store import _extract_tool_command
     except Exception:
         _extract_tool_command = None
     for _tu in (tool_uses or []):
@@ -387,6 +487,7 @@ _CLASS_LABELS = {
     INFRA: "基础设施中断（沙箱驱逐/信号终止/执行器不可达）",
     EMPTY_OUTPUT: "exit 0 空输出（模型流静默中断）",
     DISPATCH_UNREACHABLE: "派发期引擎瞬时不可达",
+    GATEWAY_DISCONNECTED: "引擎网关断连（turn 结果未知，需按 session id 确认后续做）",
     DISPATCH_PERMANENT: "派发期引擎配置性不可用",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
     CONFIG_ERROR: "模型配置错误（不可重试）",
@@ -464,6 +565,15 @@ def _notify_retry(task_id, attempt: int, max_retries: int, error_class: str, rea
 
 TASK_ERROR_SLOTS = 5
 
+#: LINKED_WORKTREES_INJECT_FAILED 条目 reason 文本的存储截断长度（字符）。
+# 五源：① 代码默认 ② 环境变量（未接入）③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# 影响面：agent_tasks.errors 中注入失败原因的单条长度上界，决定截断后是否还够排障归因。
+# 回退路径：无 env 覆盖，改值须发版。
+# <undecided: 需要 LINKED_WORKTREES_INJECT_FAILED 原因文本长度分布 P99 与排障实际
+# 读取长度实测，才能把该值从 policy bound 收敛为实测上界；待决策项已在
+# docs/issue-6583/pending-values.md 登记>
+LINKED_WORKTREES_REASON_MAX_CHARS = 300
+
 
 def parse_task_errors(raw) -> list:
     if not raw:
@@ -499,6 +609,7 @@ def _prune_task_errors(entries, slots: int = TASK_ERROR_SLOTS) -> list:
 
 
 def _append_task_error(task_id, entry: dict):
+    """把一条瞬态错误追加到任务的 errors 日志。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
@@ -508,6 +619,25 @@ def _append_task_error(task_id, entry: dict):
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(_prune_task_errors(errs)), task_id))
         db.commit()
+
+
+def record_linked_worktrees_inject_failed(task_id, repo_key, agent_type, reason,
+                                          issue_number=""):
+    """记录一条 LINKED_WORKTREES_INJECT_FAILED 错误条目。
+
+    单一记录入口，避免 worker / direct 两处重复构造条目；结构化字段
+    ``error_code/repo_key/agent_type/issue_number/reason`` 与 ERROR 日志同源。
+    """
+    try:
+        if task_id:
+            _append_task_error(task_id, {
+                "error_code": "LINKED_WORKTREES_INJECT_FAILED",
+                "repo_key": repo_key,
+                "agent_type": agent_type,
+                "issue_number": str(issue_number or ""),
+                "reason": str(reason)[:LINKED_WORKTREES_REASON_MAX_CHARS]})
+    except Exception as _le:
+        log.warning(f"linked repos error record failed: {_le}")
 
 
 def _is_model_config_alert(entry) -> bool:
@@ -644,7 +774,7 @@ def _do_requeue(task_id, expected_started_at=None):
                  datetime.now(timezone.utc).isoformat(),
                  json.dumps(_carried + [{
                      "error_code": "TRANSIENT_RETRY",
-                     "attempt": (attempts_hint or 0) + 1,
+                     "attempts": (attempts_hint or 0) + 1,
                      "retryable": True,
                      "suggested_action": ACTION_REDISPATCH,
                      "note": "prior-round errors archived to event agent_logs; "
@@ -723,7 +853,8 @@ def _do_requeue(task_id, expected_started_at=None):
 
 def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool = False,
                           tool_uses=None, result_text: str = "",
-                          delivery_out: dict | None = None) -> bool:
+                          delivery_out: dict | None = None,
+                          error_frames=None) -> bool:
     if not task_id:
         return False
     try:
@@ -760,6 +891,14 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
             error_text = str(_stored_errors)
 
     _cls = classify_stream_failure(exit_code, error_text, has_output)
+    # 结构化归因帧优先于文本签名：拍平文案受 300 字符预算截断，长 message 下网关
+    # 断连签名（在 error.data 里）会被裁掉而回落成瞬时分类 → 自动重派与「turn 可能
+    # 已完成、不要再发一遍」相悖。帧里的 error_class 是收尾侧同一判定的原始结论。
+    if (frames_indicate_gateway_disconnect(error_frames)
+            and _cls.get("error_class") != GATEWAY_DISCONNECTED):
+        _cls = {"error_class": GATEWAY_DISCONNECTED, "transient": False,
+                "reason": _cls.get("reason") or "",
+                "category": _cls.get("category") or "unknown"}
     if not _cls["transient"]:
         # 非瞬时失败（auth_config/task_failure）：不重试，但把分类结果记进
         # errors——fail_task 终态摘要按 TRANSIENT_RETRY* 记录触发，配置类错误
@@ -811,6 +950,16 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                 log.warning(f"transient_retry: task {task_id} transient degrade blocked "
                             f"by coding delivery verify (code={_dv.get('code')})")
                 return False
+            if _dv and _dv.get("pending_recheck"):
+                # Issue #6813：查询超时不判失败，落结构化待复核记录供复核钩子消费。
+                # Issue #6917：落库失败不能静默吞掉——记录丢失会让复核链断在这里，
+                # 与 service/direct_executor 同伴一致留 WARNING 可追溯。
+                from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+                try:
+                    _append_task_error(task_id, pending_recheck_entry(_dv))
+                except Exception as e:
+                    log.warning(f"transient_retry: pending recheck record failed for "
+                                f"{task_id}: {e}")
             _degrade_note = (f"收尾瞬时故障降级为完成：实质产出已留痕，收尾动作遇"
                              f"{_cls['error_class']}（{_cls['reason'][:150]}），未重试")
             try:
@@ -866,7 +1015,7 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         return False
 
     _append_task_error(task_id, {
-        "error_code": "TRANSIENT_RETRY", "attempt": _attempts + 1,
+        "error_code": "TRANSIENT_RETRY", "attempts": _attempts + 1,
         "max": retry_max(), "error_class": _cls["error_class"],
         "reason": _cls["reason"][:200],
         **failure_hints(_cls["error_class"])})

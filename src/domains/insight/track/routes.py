@@ -19,6 +19,7 @@
 4. **全局 QPS 上限** + **队列水位分级降级**（80% 起匿名拒绝，100% 回 503）。
 5. 数值出处统一登记在 docs/track-ingest-budget.md（B2 口径：每个常量都能回到一行 rationale）。
 """
+from src.kernel.audit.decorators import audited
 import os
 import threading
 import time
@@ -273,6 +274,7 @@ def collect(
                         403: {"description": "凭证类型不允许"}, 404: {"description": "通道未启用"},
                         429: {"description": "签发配额用尽"},
                         503: {"description": "过载"}})
+@audited
 def device_token(
     request: Request,
     payload: dict = Body(...),

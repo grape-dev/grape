@@ -182,7 +182,10 @@ def test_merge_soft_hit_warns_and_passes(monkeypatch, _client):
     r = _merge(_client, number=92)
     assert r.status_code == 200
     rows = _gate_rows(92)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "warned"), ("post_merge", "alarmed")]
+    # Issue #7171：另落一条 post_merge_landed_sha；门禁相位断言只看 pre/post_merge。
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "warned"),
+                                                        ("post_merge", "alarmed")]
 
 
 def test_merge_clean_pr_passes(monkeypatch, _client):
@@ -192,9 +195,13 @@ def test_merge_clean_pr_passes(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req_dispatch(files))
     r = _merge(_client, number=93)
     assert r.status_code == 200
-    assert r.json() == {"merged": True, "sha": "sha752"}
+    body = r.json()
+    assert body["merged"] is True and body["sha"] == "sha752"
+    assert body["landed_sha"] == "sha752"
     rows = _gate_rows(93)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "passed"), ("post_merge", "passed")]
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "passed"),
+                                                        ("post_merge", "passed")]
 
 
 def test_merge_gate_fail_open_on_scan_error(monkeypatch, _client):
@@ -213,15 +220,18 @@ def test_run_merge_gate_unit(monkeypatch):
     """run_merge_gate 单元：blocked/warned 决策与命中明细。"""
     monkeypatch.setattr("src.api.git_repo_api._vcs_req",
                         lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "blocked" and g["hard_hits"] == {"f.py": 1}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req",
                         lambda p, m, u, t: [{"filename": "f.py", "patch": "+=======\n"}])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [{"filename": "f.py", "patch": "+=======\n"}])
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "warned" and g["soft_hits"] == {"f.py": 1}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", lambda p, m, u, t: [])
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [])
     assert run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)["decision"] == "passed"
 
 
@@ -243,6 +253,7 @@ def test_run_merge_gate_paginates_over_100_files(monkeypatch):
         return []
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "blocked" and g["hard_hits"] == {"runbook.md": 1}
     assert len(calls) == 2  # 首页满 100 → 继续翻页；次页 1 条 <100 → 停止
@@ -259,6 +270,7 @@ def test_run_post_merge_gate_scans_base_compare(monkeypatch):
         return {}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_post_merge_gate(OWNER, REPO, 7, "gitcode", BOT, "main", "base0", "sha752")
     assert g["decision"] == "warned" and g["soft_hits"] == {"b.md": 1}
 
@@ -272,6 +284,7 @@ def test_run_post_merge_gate_fallback_merge_commit(monkeypatch):
         return {}
 
     monkeypatch.setattr("src.api.git_repo_api._vcs_req", _fake)
+    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_post_merge_gate(OWNER, REPO, 7, "gitcode", BOT, "", "", "sha752")
     assert g["decision"] == "blocked" and g["hard_hits"] == {"m.py": 1}
 
@@ -286,8 +299,11 @@ def test_merge_post_merge_bypass_residue_alarm(monkeypatch, _client):
     r = _merge(_client, number=96)
     assert r.status_code == 200
     rows = _gate_rows(96)
-    assert [(x[0], x[1]) for x in rows] == [("pre_merge", "passed"), ("post_merge", "alarmed")]
-    assert "base_file.md" in rows[1][2]  # 命中来自 base 分支 compare，非 PR files
+    assert [(x[0], x[1]) for x in rows
+            if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "passed"),
+                                                        ("post_merge", "alarmed")]
+    _post_row = [x for x in rows if x[0] == "post_merge"][0]
+    assert "base_file.md" in _post_row[2]  # 命中来自 base 分支 compare，非 PR files
 
 
 def test_record_gate_log_best_effort():

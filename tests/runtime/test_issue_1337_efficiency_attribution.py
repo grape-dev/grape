@@ -297,7 +297,7 @@ def test_issue_row_with_null_user_id_tokens_fall_into_unassigned(_issue_user_id_
 # --------------------------------------------- D：INSERT 补 created_by
 
 def test_ensure_assignee_task_card_writes_created_by():
-    from src.api.issues_center import _ensure_assignee_task_card
+    from src.domains.runtime.issues_center import _ensure_assignee_task_card
     _seed_account(_UID_BASE + 4, "dave")
     task_id = _ensure_assignee_task_card(_UID_BASE + 4, "", REPO, 631,
                                          "t", "d")

@@ -338,7 +338,7 @@ def test_scene_binding_without_priorities_is_empty(monkeypatch):
 
 def test_scene_pool_priorities_json(monkeypatch):
     """get_scene_engine_priorities 产出稳定 JSON；未配置返回空串。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.domains.runtime.engine.engine_select as es
     monkeypatch.setattr(pc, "get_scene_engine_binding", lambda *a, **k: {
         "status": "bound", "engine_ids": [11, 12],
@@ -573,7 +573,7 @@ def test_priority_default_constant_single_source():
     assert service.ENGINE_PRIORITY_DEFAULT == pc.ENGINE_PRIORITY_DEFAULT == 9
     import inspect
     gate_src = inspect.getsource(service._claim_priority_gate)
-    assert "from src.api.pipeline_config import ENGINE_PRIORITY_DEFAULT" not in gate_src, \
+    assert "from src.domains.mgmt.pipeline_config import ENGINE_PRIORITY_DEFAULT" not in gate_src, \
         "_claim_priority_gate 不得函数内重复 import 常量"
 
 

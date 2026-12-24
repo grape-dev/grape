@@ -56,6 +56,11 @@ def _cleanup(monkeypatch):
 def env(monkeypatch):
     """铺设一套真实数据；yield 出 (user, upstream_calls)。"""
     _cleanup(monkeypatch)
+    # Issue #6911 新增「同会话成功写事件」来源：同文件先前的放行用例会在台账留下
+    # PR #1 写行，令后续「外来 PR」用例误放行；本组用例隔离该来源，继续只验证
+    # #6383 的三条归属信号。
+    from src.kernel import outbound_ledger as _ol
+    monkeypatch.setattr(_ol, "session_touched_pr", lambda *a, **k: False)
     db, lock = _db()
     with lock:
         c = db.cursor()

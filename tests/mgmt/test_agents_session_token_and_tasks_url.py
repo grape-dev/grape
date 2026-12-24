@@ -49,10 +49,17 @@ def test_s35_session_token_column_from_card(gitee_card):
     assert create_provider("github").session_token_field() == "repo_github_token"
     assert create_provider("gitcode").session_token_field() == "repo_gitcode_token"
     assert create_provider("gitee").session_token_field() == "repo_gitee_token"
-    # agents 源码级：token 列走 session_token_field
+    # agents 源码级：token 列走 create_provider(...).session_token_field() 调用链
     import inspect
+    import re
     from src.domains.mgmt.routes import agents
-    assert 'create_provider(_provider).session_token_field()' in inspect.getsource(agents)
+    src = inspect.getsource(agents)
+    provider_alias = re.search(
+        r"from src\.domains\.mgmt\.vcs import create_provider as (\w+)", src)
+    assert provider_alias, "agents 未从平台卡工厂派生会话 token 列"
+    assert re.search(
+        rf"\b{re.escape(provider_alias.group(1))}\([^)]*\)\.session_token_field\(\)", src
+    ), "agents token 列未经过 create_provider(...).session_token_field() 派生"
 
 
 def test_s34_tasks_issue_url_card_driven(gitee_card):

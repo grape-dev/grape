@@ -249,7 +249,7 @@ def setup_module():
             "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
             (SK1790_REPO_KEY, "org-1790", "repo-1790", SK1790_REPO))
         db.commit()
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     with db_lock:
         c = db.cursor()
         c.execute("SELECT token_version FROM grape_accounts WHERE id=?", (_uid["id"],))

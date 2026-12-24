@@ -145,7 +145,7 @@ class TestConnectionPool:
 class TestSceneConfigCache:
     def test_cache_put_and_get(self):
         """Cache stores and retrieves results within TTL."""
-        from src.api.pipeline_config import _cache_put, _cache_get, _SCENE_CACHE, _SCENE_CACHE_LOCK
+        from src.domains.mgmt.pipeline_config import _cache_put, _cache_get, _SCENE_CACHE, _SCENE_CACHE_LOCK
         _SCENE_CACHE.clear()
         _cache_put("scene1", "repo1", {"name": "Test Scene"})
         result, hit = _cache_get("scene1", "repo1")
@@ -154,7 +154,7 @@ class TestSceneConfigCache:
 
     def test_cache_miss_returns_none(self):
         """Cache miss returns (None, False)."""
-        from src.api.pipeline_config import _cache_get, _SCENE_CACHE
+        from src.domains.mgmt.pipeline_config import _cache_get, _SCENE_CACHE
         _SCENE_CACHE.clear()
         result, hit = _cache_get("nonexistent", "norepo")
         assert hit is False
@@ -162,20 +162,20 @@ class TestSceneConfigCache:
 
     def test_cache_expiry(self):
         """Cache entries expire after TTL."""
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             _cache_put, _cache_get, _SCENE_CACHE, _SCENE_CACHE_TTL,
         )
         _SCENE_CACHE.clear()
         _cache_put("scene1", "repo1", {"name": "Test"})
         # Manually expire the entry
-        with patch("src.api.pipeline_config.time.time", return_value=time.time() + _SCENE_CACHE_TTL + 1):
+        with patch("src.domains.mgmt.pipeline_config.time.time", return_value=time.time() + _SCENE_CACHE_TTL + 1):
             result, hit = _cache_get("scene1", "repo1")
         assert hit is False
         assert result is None
 
     def test_invalidate_specific_key(self):
         """invalidate_scene_cache removes specific (scene_id, repo_key) entry."""
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             _cache_put, _cache_get, invalidate_scene_cache, _SCENE_CACHE,
         )
         _SCENE_CACHE.clear()
@@ -189,7 +189,7 @@ class TestSceneConfigCache:
 
     def test_invalidate_by_repo_key(self):
         """invalidate_scene_cache(repo_key=X) removes all entries for that repo."""
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             _cache_put, _cache_get, invalidate_scene_cache, _SCENE_CACHE,
         )
         _SCENE_CACHE.clear()
@@ -206,7 +206,7 @@ class TestSceneConfigCache:
 
     def test_invalidate_all(self):
         """invalidate_scene_cache() with no args clears entire cache."""
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             _cache_put, _cache_get, invalidate_scene_cache, _SCENE_CACHE,
         )
         _cache_put("s1", "r1", {"name": "A"})
@@ -216,7 +216,7 @@ class TestSceneConfigCache:
 
     def test_cache_none_result(self):
         """None results are cached to avoid repeated misses."""
-        from src.api.pipeline_config import _cache_put, _cache_get, _SCENE_CACHE
+        from src.domains.mgmt.pipeline_config import _cache_put, _cache_get, _SCENE_CACHE
         _SCENE_CACHE.clear()
         _cache_put("missing", "repo", None)
         result, hit = _cache_get("missing", "repo")

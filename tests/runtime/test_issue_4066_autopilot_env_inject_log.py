@@ -28,10 +28,10 @@ def _patch_autopilot_deps(monkeypatch, tmp_path, *, server_env=None):
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.pick_engine", lambda *a, **k: 1)
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.engine_name", lambda _id: "engine-1")
     monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name", lambda _id: "inst-1")
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
-    monkeypatch.setattr("src.api.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
-    monkeypatch.setattr("src.api.event_pipeline._materialize_direct_workdir", lambda *a, **k: "prompt")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._materialize_direct_workdir", lambda *a, **k: "prompt")
     monkeypatch.setattr("src.kernel.prompt_builder.resolve_task_server_env",
                         lambda *a, **k: dict(server_env or {}))
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: "")
@@ -133,7 +133,7 @@ def test_empty_custom_fields_emits_no_summary(monkeypatch, tmp_path, caplog):
 
 def test_scene_env_platform_key_not_overridden(monkeypatch):
     """场景注入路径同口径：平台上下文（GRAPE_ORG_ID）不被场景 custom_fields 覆盖。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.api.session_store as store
     from src.domains.runtime.pipeline import event_pipeline as ep
 

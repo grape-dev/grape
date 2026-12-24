@@ -21,6 +21,47 @@ from datetime import datetime, timezone
 
 # ===== 测试用 DB fixture =====
 
+@pytest.fixture(autouse=True)
+def _mgmt_public_reads_test_db(test_db, monkeypatch):
+    """A11：selector 只经 mgmt.public 读 user/repo/system，不再直查 mgmt 表。
+
+    生产里这些表归 mgmt 域所有；测试把 mgmt.public 的读端口重定向到本文件的
+    隔离 sqlite 库，返回形状与 mgmt.public 一致：
+    (provider, api_key_enc, base_url, model)，无行返回 ()。
+    """
+    def _one(sql, args):
+        row = test_db.execute(sql, args).fetchone()
+        return tuple(row) if row else ()
+
+    def _user_row(user_id, engine_type="common", any_user=False):
+        if any_user:
+            return _one(
+                "SELECT provider, api_key_enc, base_url, model "
+                "FROM grape_t_user_llm_credentials "
+                "WHERE engine_type=? AND enabled=1 LIMIT 1", (engine_type,))
+        return _one(
+            "SELECT provider, api_key_enc, base_url, model "
+            "FROM grape_t_user_llm_credentials "
+            "WHERE user_id=? AND engine_type=? AND enabled=1 LIMIT 1",
+            (user_id, engine_type))
+
+    def _repo_row(repo_key, engine_type):
+        return _one(
+            "SELECT provider, api_key_enc, base_url, model "
+            "FROM grape_t_repo_llm_credentials "
+            "WHERE repo_key=? AND engine_type=? AND enabled=1 LIMIT 1",
+            (repo_key, engine_type))
+
+    def _system_row(engine_type="common"):
+        return _one(
+            "SELECT provider, api_key_enc, base_url, model "
+            "FROM grape_t_system_llm_credentials "
+            "WHERE engine_type=? AND enabled=1 LIMIT 1", (engine_type,))
+
+    monkeypatch.setattr("src.domains.mgmt.public.user_llm_credential_row", _user_row)
+    monkeypatch.setattr("src.domains.mgmt.public.repo_llm_credential_row", _repo_row)
+    monkeypatch.setattr("src.domains.mgmt.public.system_llm_credential_row", _system_row)
+
 @pytest.fixture
 def test_db():
     """创建内存 SQLite 测试 DB。"""
@@ -41,6 +82,29 @@ CREATE TABLE grape_t_user_llm_credentials (
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now')),
     UNIQUE(user_id, engine_type)
+)""")
+    c.execute("""
+CREATE TABLE grape_t_repo_llm_credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_key VARCHAR(255) NOT NULL,
+    engine_type VARCHAR(64) NOT NULL DEFAULT 'common',
+    provider VARCHAR(64) NOT NULL,
+    api_key_enc TEXT NOT NULL,
+    base_url VARCHAR(512) DEFAULT '',
+    model VARCHAR(128) DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    UNIQUE(repo_key, engine_type)
+)""")
+    c.execute("""
+CREATE TABLE grape_t_system_llm_credentials (
+    id TEXT PRIMARY KEY,
+    engine_type VARCHAR(64) NOT NULL DEFAULT 'common',
+    provider VARCHAR(64) NOT NULL,
+    api_key_enc TEXT NOT NULL,
+    base_url VARCHAR(512) DEFAULT '',
+    model VARCHAR(128) DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    UNIQUE(engine_type)
 )""")
     conn.commit()
     yield conn
@@ -124,6 +188,39 @@ class TestSelectLlmCred:
 
         row = select_llm_cred(test_db.cursor(), 1, "hermes")
         assert row is None  # 两个都 disabled
+
+
+    def test_t6b_global_mode_uses_system_credential_only(self):
+        """global Provider uses the system credential, never the user key."""
+        from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
+        with patch("src.domains.mgmt.public.system_llm_credential_row",
+                   return_value=("system", "enc_system", "https://system.example/v1", "m-system")):
+            with patch("src.domains.mgmt.public.user_llm_credential_row",
+                       return_value=("custom", "enc_user", "https://user.example/v1", "m-user")):
+                with patch("src.domains.runtime.agents.sandbox.llm_cred_selector.decrypt",
+                           return_value="system_key"):
+                    row = select_llm_cred(None, 1, "hermes", mode="global", repo_key="")
+        assert row is not None
+        assert row[0] == "system"
+        assert row[1] == "system_key"
+
+    def test_t6b2_global_mode_fails_closed_without_system_credential(self):
+        """global Provider must not fall back to a user credential."""
+        from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
+        with patch("src.domains.mgmt.public.system_llm_credential_row", return_value=()):
+            with patch("src.domains.mgmt.public.user_llm_credential_row",
+                       return_value=("custom", "enc_user", "", "m-user")):
+                row = select_llm_cred(None, 1, "hermes", mode="global", repo_key="")
+        assert row is None
+
+    def test_t6c_repo_mode_does_not_fall_back_to_user(self):
+        """repo Provider 保持严格隔离：仓库没配也不回退用户级。"""
+        from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
+        with patch("src.domains.mgmt.public.repo_llm_credential_row", return_value=()):
+            with patch("src.domains.mgmt.public.user_llm_credential_row",
+                       return_value=("custom", "enc_user", "", "m")):
+                row = select_llm_cred(None, 1, "hermes", mode="repo", repo_key="no-such-repo")
+        assert row is None
 
 
 # ===== T7: UNIQUE 约束 =====

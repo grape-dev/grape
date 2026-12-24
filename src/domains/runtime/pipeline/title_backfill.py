@@ -14,7 +14,10 @@ _EVENT_TYPE_NAMES = frozenset({
     "deploy_start", "deploy_failure", "deploy_finish",
     "assignee_changed", "cross_scene_handoff",
 })
-_PLACEHOLDER_PREFIXES = ("A2A:", "A2A (订阅):", "PR 订阅 QA:")
+# Issue #6563：a2a_event 标题只承载 Issue 标题。带链路语义的标题（如
+# "Cross-pipeline handoff → <场景>/<节点>"）按占位处理并回填为 Issue 标题。
+_PLACEHOLDER_PREFIXES = ("A2A:", "A2A (订阅):", "PR 订阅 QA:",
+                         "Cross-pipeline handoff", "Cross-pipeline A2A")
 
 
 def _is_placeholder_title(t: str) -> bool:

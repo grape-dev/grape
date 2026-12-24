@@ -1,5 +1,6 @@
 """OAuthChannel（登录渠道）：GET 集合/单条；写只走子资源 credentials / enabled。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -115,6 +116,7 @@ def get_channel(channel: str, admin: dict = Depends(require_admin)):
 
 
 @router.put("/{channel}/credentials", summary="写 OAuth 客户端凭据（加密列，未知键拒绝）")
+@audited
 def set_credentials(channel: str, body: ChannelCredentialsBody, admin: dict = Depends(require_admin)):
     from sqlalchemy import update
 
@@ -142,6 +144,7 @@ def set_credentials(channel: str, body: ChannelCredentialsBody, admin: dict = De
 
 
 @router.put("/{channel}/enabled", summary="登录渠道开关（DB 权威）")
+@audited
 def set_enabled(channel: str, body: EnabledBody, admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import OAuthChannelRepo
 

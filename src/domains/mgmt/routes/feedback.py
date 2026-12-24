@@ -9,6 +9,7 @@ weekly-08 对外改造：
 - list/stats/status 为管理端点 = require_admin（堵住原本无鉴权漏洞）；
 - tk_ 提交由服务端从 token 权威解析仓库/任务/agent/技能（不信任请求体）。
 """
+from src.kernel.audit.decorators import audited
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
 from pydantic import BaseModel
 from datetime import datetime, timezone
@@ -179,6 +180,39 @@ def _client_ctx_columns_ready() -> bool:
             "feedback: user_feedback 缺客户端上下文三列（迁移 202611270007 未生效？）；"
             "本进程降级为不含三列的老 SQL，渠道/版本/系统暂为空。修复迁移后重启即恢复。")
     return ready
+
+
+def _feedback_issue_url(repo_key, issue_number) -> str:
+    """关联 Issue 的浏览器地址：平台卡驱动现算，解析不出返回空串。
+
+    建单落库与只读回填共用同一口径 —— 平台卡缺失时 `repo_issue_url` 返回空串，
+    即保持 `issue_url=''` 的「未转换」语义（转换器 claim / release / mark_converted
+    以空串为独占哨兵），绝不写 NULL。
+    """
+    if not (repo_key and issue_number):
+        return ''
+    from src.domains.mgmt.public import repo_issue_url
+
+    return repo_issue_url(repo_key, issue_number) or ''
+
+
+def _backfill_issue_urls(items: list) -> list:
+    """只读补齐 `issue_url`：库内为空且 repo_key+issue_number 有值时现算回填。
+
+    `issue_url=''` 是转换器独占的占位哨兵，本函数只改响应对象、不写库：
+    已转换的行保持原值，历史「有单号无链接」的行因此不需要数据迁移。
+    官方支路的链接来自官方单而非当前任务 Issue，不在此回填。
+    """
+    from src.domains.mgmt.public import feedback_routes_to_official
+    for it in items:
+        if it.get("issue_url"):
+            continue
+        if feedback_routes_to_official(
+                it.get("source"), it.get("skill_scope"), it.get("feedback_kind")):
+            continue
+        it["issue_url"] = _feedback_issue_url(
+            it.get("repo_key"), it.get("issue_number"))
+    return items
 
 
 def _annotate_issue_states(items: list) -> list:
@@ -414,6 +448,7 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
 @router.post('/feedback', operation_id="feedback_submit",
              summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key.",
              tags=["feedback"])
+@audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
     """提交问题反馈（写入 grape_db user_feedback 表）。
 
@@ -469,6 +504,12 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
     skill_id = skill.get("skill_id")
     skill_name = skill.get("skill_name") or ''
     skill_scope = skill.get("skill_scope") or ''
+    # 挂在既有 Issue 上的反馈（agent 反馈常态）不走转换器，落库时就把链接写好。
+    # 官方支路的 issue_url 由转换器建出官方单后回写，此处留空串（未转换哨兵），
+    # 否则会预填当前任务 Issue 的错误链接并把该行挡在待转换队列外。
+    from src.domains.mgmt.public import feedback_routes_to_official
+    issue_url = ('' if feedback_routes_to_official(source, skill_scope, body.feedback_kind)
+                 else _feedback_issue_url(repo_key, issue_number))
 
     # Issue #4588：客户端上下文三字段只对 source='user' 生效；agent（tk_）恒空串
     # （agent 的渠道/版本/系统由服务端已知的运行环境描述，不信任 body）。
@@ -494,12 +535,14 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         except Exception:
             engine_info = ''
     has_ctx = _client_ctx_columns_ready()
+    # `_base_cols` 与 `_base_vals` 成对：增删列必须同步改占位符个数（`status` 是
+    # 位置固定的字面量 'open'，两侧都按它分段）。
     _base_cols = (
         "user_id, username, category, title, description, page_url, repo_key, "
         "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
-        "issue_number, agent_type, engine_info, fail_summary, source, "
+        "issue_number, issue_url, agent_type, engine_info, fail_summary, source, "
         "skill_id, skill_name, skill_scope, feedback_kind")
-    _base_vals = "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?"
+    _base_vals = "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?,?"
     _cols = _base_cols + (", client_channel, plugin_version, client_os" if has_ctx else "")
     if has_ctx:
         _vals = _base_vals + ",?,?,?)"
@@ -509,8 +552,8 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
                body.category, body.title, body.description,
                body.page_url or '', repo_key,
                body.attachment_url or '', body.attachment_name or '',
-               event_seq, task_id, issue_id, issue_number, agent_type, engine_info,
-               fail_summary, source, skill_id, skill_name, skill_scope,
+               event_seq, task_id, issue_id, issue_number, issue_url, agent_type,
+               engine_info, fail_summary, source, skill_id, skill_name, skill_scope,
                body.feedback_kind or '')
     if has_ctx:
         _params = _params + (client_channel, plugin_version, client_os)
@@ -598,7 +641,8 @@ def list_feedback(
                 f"SELECT id, user_id, username, category, title, description, "
                 f"page_url, repo_key, attachment_url, attachment_name, status, priority, "
                 f"handler_name, handler_remark, handled_at, created_at, updated_at, "
-                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number, issue_id"
+                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number, issue_id, "
+                f"feedback_kind"
                 + (", client_channel, plugin_version, client_os" if has_ctx else "") +
                 f" FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 tuple(params + [size, page * size]))
@@ -618,11 +662,13 @@ def list_feedback(
                 "source": r[17] or 'user', "skill_id": r[18], "skill_name": r[19] or '',
                 "skill_scope": r[20] or '', "issue_url": r[21] or '', "issue_number": r[22] or '',
                 "issue_id": r[23],
-                "client_channel": (r[24] if has_ctx else '') or '',
-                "plugin_version": (r[25] if has_ctx else '') or '',
-                "client_os": (r[26] if has_ctx else '') or '',
+                "feedback_kind": r[24] or '',
+                "client_channel": (r[25] if has_ctx else '') or '',
+                "plugin_version": (r[26] if has_ctx else '') or '',
+                "client_os": (r[27] if has_ctx else '') or '',
             })
         _annotate_issue_states(items)
+        _backfill_issue_urls(items)
 
         # 统计
         stats = _get_stats()
@@ -636,6 +682,7 @@ def list_feedback(
 @router.put('/feedback/{fid}/status', operation_id="feedback_status",
             summary="Update feedback status (admin)", description="Updates feedback status/priority/handler (admin-only).",
             tags=["feedback"])
+@audited
 def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_admin)):
     """更新反馈状态（仅 admin 管理台调用）。
 
@@ -710,6 +757,7 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
 @router.delete('/feedback/{fid}', operation_id="feedback_delete",
                summary="Delete feedback (own)", description="Soft-deletes own feedback (user-only, ownership 403).",
                tags=["feedback"])
+@audited
 def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
     """删除反馈（软删除，仅本人可操作）。
 
@@ -769,7 +817,8 @@ def my_feedback(
             c.execute(
                 "SELECT id, category, title, description, attachment_url, attachment_name, "
                 "status, priority, handler_name, handler_remark, created_at, updated_at, "
-                "source, skill_name, issue_url, issue_number, issue_id, repo_key"
+                "source, skill_name, issue_url, issue_number, issue_id, repo_key, skill_scope, "
+                "feedback_kind"
                 + (", client_channel, plugin_version, client_os" if has_ctx else "")
                 + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (uid, size, (page - 1) * size))
@@ -785,12 +834,14 @@ def my_feedback(
                 "source": r[12] or 'user', "skill_name": r[13] or '',
                 "issue_url": r[14] or '', "issue_number": r[15] or '',
                 "issue_id": r[16], "repo_key": r[17] or '',
+                "skill_scope": r[18] or '', "feedback_kind": r[19] or '',
                 # Issue #4588：客户端上下文三字段（旧行为空串）
-                "client_channel": (r[18] if has_ctx else '') or '',
-                "plugin_version": (r[19] if has_ctx else '') or '',
-                "client_os": (r[20] if has_ctx else '') or '',
+                "client_channel": (r[20] if has_ctx else '') or '',
+                "plugin_version": (r[21] if has_ctx else '') or '',
+                "client_os": (r[22] if has_ctx else '') or '',
             })
         _annotate_issue_states(items)
+        _backfill_issue_urls(items)
         return {"items": items, "total": total, "page": page,
                 "total_pages": max(1, (total + size - 1) // size)}
     except Exception as e:
@@ -874,6 +925,7 @@ def _get_stats():
 @router.post('/feedback/upload', operation_id="feedback_upload",
              summary="Upload feedback attachment", description="Uploads a feedback attachment (image or zip, <=5MB), user-only.",
              tags=["feedback"])
+@audited
 async def upload_feedback_attachment(file: UploadFile = File(...),
                                      user: dict = Depends(require_no_session_token)):
     """上传反馈附件（图片或 zip 文件）。

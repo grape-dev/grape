@@ -14,6 +14,11 @@ import asyncio
 import json
 import time
 
+import pytest
+
+# 可选平台 SDK（仅 pyproject im extra / requirements-local.txt），缺席只跳过本模块，
+# 不得让整轮收集以 ImportError rc=2 中断（Issue #7578）。
+pytest.importorskip("lark_oapi", reason="lark_oapi SDK 未安装：飞书用例跳过")
 from lark_oapi.ws.enum import FrameType, MessageType
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
@@ -201,8 +206,8 @@ def _drive(frames):
         ch = FeishuChannel(
             cfg, sender=object(),
             ws_connect=lambda url, **kw: _FakeWs(frames),
-            seen_loader=lambda app_id: set(),   # don't touch the real dedup store
-            seen_persist=lambda *a, **k: None,
+            seen_check=lambda app_id, mid: True,   # don't touch the real dedup store
+            seen_flush=lambda *a, **k: 0,
             seen_cleanup=lambda *a, **k: None,
             bot_info_fetcher=lambda a, s: asyncio.sleep(0, result=(BOT_OPEN_ID, "")),
         )

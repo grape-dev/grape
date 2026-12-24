@@ -51,7 +51,8 @@ def rt_db(tmp_path, monkeypatch):
         CREATE TABLE agent_runtimes (
             id INTEGER PRIMARY KEY, credential_id INTEGER, name TEXT,
             engine_uid TEXT, status TEXT DEFAULT 'offline', last_seen_at TEXT,
-            busy_slots INTEGER DEFAULT 0, scene_tags TEXT, runtime_info TEXT,
+            busy_slots INTEGER DEFAULT 0, installed INTEGER DEFAULT 1,
+            scene_tags TEXT, runtime_info TEXT,
             role_tags TEXT, tags_user_set INTEGER DEFAULT 0
         );
         CREATE TABLE agent_tasks (
@@ -67,6 +68,9 @@ def rt_db(tmp_path, monkeypatch):
     lock = threading.RLock()
     monkeypatch.setattr(rt, "db", conn, raising=True)
     monkeypatch.setattr(rt, "db_lock", lock, raising=True)
+    import src.kernel.session_manager as sm
+    monkeypatch.setattr(sm, "db", conn, raising=True)
+    monkeypatch.setattr(sm, "db_lock", lock, raising=True)
     return conn
 
 
@@ -116,3 +120,29 @@ def test_v2_heartbeat_persists_opencode_and_probe_metrics(rt_db):
         " FROM runtime_credentials WHERE id=7").fetchone()
     assert row == (111.0, 22.0, 133.0, 44.0, '{"ok": 1}', 555.0, 2,
                    '{"disk_io_error": 3}'), "v2 心跳必须把 opencode/probe 指标透传落库"
+
+
+def test_minimal_heartbeat_preserves_opencode_and_probe_metrics(rt_db):
+    """最小在线态心跳不带指标时，已落库的 opencode/probe 指标不得被清零。"""
+    carried = rt.HeartbeatBody(
+        runtime_ids=[1],
+        opencode_state_db_bytes=111.0,
+        opencode_state_db_wal_bytes=22.0,
+        opencode_state_db_total_bytes=133.0,
+        opencode_state_db_growth_bytes=44.0,
+        opencode_state_db_cleanup_counts='{"ok": 1}',
+        opencode_state_db_bytes_freed_total=555.0,
+        opencode_state_db_cleanup_failed_total=2,
+        probe_failure_reason_counts='{"disk_io_error": 3}',
+    )
+    asyncio.run(rt.runtime_heartbeat(carried, _Req(), credential_id=7))
+    minimal = rt.HeartbeatBody(runtime_ids=[1])
+    asyncio.run(rt.runtime_heartbeat(minimal, _Req(), credential_id=7))
+    row = rt_db.execute(
+        "SELECT opencode_state_db_bytes, opencode_state_db_wal_bytes,"
+        " opencode_state_db_total_bytes, opencode_state_db_growth_bytes,"
+        " opencode_state_db_cleanup_counts, opencode_state_db_bytes_freed_total,"
+        " opencode_state_db_cleanup_failed_total, probe_failure_reason_counts"
+        " FROM runtime_credentials WHERE id=7").fetchone()
+    assert row == (111.0, 22.0, 133.0, 44.0, '{"ok": 1}', 555.0, 2,
+                   '{"disk_io_error": 3}'), "最小在线态心跳把 opencode/probe 指标抹掉了"

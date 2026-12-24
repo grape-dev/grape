@@ -111,6 +111,9 @@
   "gitcode_reauth_required": "GitCode authorization expired, redirecting to re-authorize...",
   "github_reauth_required": "GitHub authorization expired, redirecting to re-authorize...",
   "github_reauth_token_hint": "GitHub OAuth is not configured. Please configure a GitHub token under Account Settings → Credentials.",
+  "permission_denied_title": "Permission denied",
+  "permission_denied_with_detail": "Permission denied: {detail}",
+  "permission_denied_missing": "Permission denied: missing \"{capability}\" permission. Contact an administrator to grant access.",
   "request_failed": "Request failed ({{status}})",
   "request_failed_plain": "Request failed",
   "network_upload_error": "Network error, upload failed",
@@ -130,6 +133,12 @@
   "host_status_webhook_mismatch_compact": "signing secret mismatch",
   "host_status_partial": "Hosting setup for this project is incomplete; some Grape features are unavailable",
   "host_status_partial_compact": "Hosting partially completed",
+  "host_status_credential_expired": "The upstream rejected this project's push credential (expired or revoked); rebinding is required",
+  "host_status_credential_expired_compact": "Push credential expired",
+  "host_status_credential_denied": "This project's push credential has no write permission; re-authorize or add the account back as a collaborator",
+  "host_status_credential_denied_compact": "No write permission",
   "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable",
-  "invalid_scene_param": "Scene parameters missing; returned to scene list"
+  "invalid_scene_param": "Loop parameters missing; returned to Loop list",
+  "help_aria": "Help: {title}",
+  "help_empty": "No description yet (add it under _fields in the config file)"
 }

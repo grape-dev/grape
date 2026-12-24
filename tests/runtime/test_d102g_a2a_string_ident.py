@@ -65,7 +65,7 @@ def test_d102g_a2a_endpoint_accepts_ident():
 def test_d102g_resolve_card_id_accepts_ident():
     """resolve_issue_card_id 字符串 ident 不再被门槛拦（GRAPE_ISSUE_ID 可解析）。"""
     import inspect
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
     src = inspect.getsource(event_pipeline.resolve_issue_card_id)
     assert "isdigit" not in src, \
         "resolve_issue_card_id 仍保留 isdigit 门槛（ident 被拒→GRAPE_ISSUE_ID 恒空）"

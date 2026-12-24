@@ -10,6 +10,8 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+from src.domains.runtime.engine.liveness import EFFECTIVE_PROGRESS_EVENT_TYPES
+
 log = logging.getLogger("devops-bot")
 
 #: 默认落盘间隔（秒）——超时被杀前至少有一个可用快照的粒度
@@ -28,6 +30,7 @@ _ACTIVITY_PHASE: Dict[str, str] = {}
 #: 值带执行代次（task + 尝试序号）：登记与读取只在同代次内可见，回队后的新 attempt
 #: 在尚未产生 tool 调用时不会被上一轮的落盘计数回填成本轮进度。
 _ACTIVITY_TOOL_COUNT: Dict[str, Tuple[int, int]] = {}
+_EFFECTIVE_PROGRESS_TS: Dict[str, float] = {}
 _ACTIVITY_LOCK = threading.Lock()
 
 
@@ -44,10 +47,15 @@ def record_activity(task_id: str, ts: Optional[float] = None,
     tid = str(task_id or "")
     if not tid:
         return
+    _now = time.monotonic() if ts is None else float(ts)
+    _phase = str(phase or "").strip().lower()
+    _effective = bool(_phase) and _phase in EFFECTIVE_PROGRESS_EVENT_TYPES
     with _ACTIVITY_LOCK:
-        _ACTIVITY_TS[tid] = time.monotonic() if ts is None else float(ts)
+        _ACTIVITY_TS[tid] = _now
         if phase:
             _ACTIVITY_PHASE[tid] = str(phase)
+        if _effective:
+            _EFFECTIVE_PROGRESS_TS[tid] = _now
 
 
 def last_activity_phase(task_id: str) -> str:
@@ -70,6 +78,19 @@ def last_activity_age(task_id: str, now: Optional[float] = None) -> Optional[flo
     return max(0.0, cur - ts)
 
 
+def last_effective_progress_age(task_id: str,
+                                now: Optional[float] = None) -> Optional[float]:
+    tid = str(task_id or "")
+    if not tid:
+        return None
+    with _ACTIVITY_LOCK:
+        ts = _EFFECTIVE_PROGRESS_TS.get(tid)
+    if ts is None:
+        return None
+    cur = time.monotonic() if now is None else float(now)
+    return max(0.0, cur - ts)
+
+
 def clear_activity(task_id: str) -> None:
     tid = str(task_id or "")
     if not tid:
@@ -78,6 +99,7 @@ def clear_activity(task_id: str) -> None:
         _ACTIVITY_TS.pop(tid, None)
         _ACTIVITY_PHASE.pop(tid, None)
         _ACTIVITY_TOOL_COUNT.pop(tid, None)
+        _EFFECTIVE_PROGRESS_TS.pop(tid, None)
 
 
 def record_tool_progress(task_id: str, tool_count: int, attempt: int = 0) -> None:
