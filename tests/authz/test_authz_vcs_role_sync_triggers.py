@@ -412,3 +412,154 @@ def test_probe_and_reconcile_emit_spans(env, monkeypatch):
         lambda *a, **k: {"state": "ok", "role": "developer", "access_level": 30})
     sync.probe_snapshot("u1", "github:acme/R")
     assert "ext:vcs github:acme/R" in rec
+
+
+def test_member_webhook_routes_persist_inbox_for_both_providers(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+
+    from src.domains.authz import vcs_role_sync as sync
+    from src.domains.runtime.routes import webhook as wh
+
+    persisted = []
+    monkeypatch.setattr(wh, "_webhook_config",
+                        lambda repo, provider: {"webhook_token": "tok"})
+    monkeypatch.setattr(wh, "persist_webhook_event",
+                        lambda rk, prov, eh, body, headers: persisted.append(
+                            (rk, prov, eh)
+                        ) or {"id": f"in-{prov}", "duplicate": False})
+    monkeypatch.setattr(sync, "parse_member_event",
+                        lambda provider, rk, eh, payload: (
+                            {"action": payload.get("action", "")}
+                            if eh in ("member", "membership") else None))
+
+    body = json.dumps({"action": "added", "member": {"login": "alice"},
+                       "repository": {"full_name": "acme/R"}}).encode()
+    scope = {
+        "type": "http", "method": "POST", "path": "/webhook/gitcode",
+        "headers": [(b"x-gitcode-token", b"tok"), (b"x-gitcode-event", b"member")],
+        "client": ("127.0.0.1", 1234), "query_string": b"",
+    }
+    gitcode = asyncio.run(wh._gitcode_webhook_impl(Request(scope), body))
+    assert gitcode["member_sync"] is True
+    assert gitcode["inbox_id"] == "in-gitcode"
+    assert persisted[0] == ("gitcode:acme/R", "gitcode", "member")
+
+    github = asyncio.run(wh._process_github_webhook(
+        body, {"X-GitHub-Event": "membership", "X-GitHub-Token": "tok"}))
+    assert github["member_sync"] is True
+    assert github["inbox_id"] == "in-github"
+    assert persisted[1] == ("github:acme/R", "github", "membership")
+
+
+def test_org_bind_and_transfer_enqueue_repo_users(env):
+    from src.domains.mgmt.routes import org_repos
+
+    _, sync, monkeypatch = env
+    calls = []
+    monkeypatch.setattr(sync, "enqueue_repo_users",
+                        lambda rk, *, trigger="", extra_users=(): calls.append(
+                            (rk, trigger, list(extra_users or []))))
+    monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "get_managed_repo_binding", lambda rk: {
+        "repo_key": rk, "org_id": "", "is_org_repo": 0,
+        "repo_owner": "acme", "repo_name": "R", "full_name": "acme/R"})
+    monkeypatch.setattr(org_repos, "is_org_personal", lambda oid: False)
+    monkeypatch.setattr(org_repos, "org_exists", lambda oid: False)
+    monkeypatch.setattr(org_repos, "_resolve_analysis_branch", lambda rk, req="": "main")
+    monkeypatch.setattr(org_repos, "bind_managed_repo_to_org", lambda *a, **k: "ok")
+    monkeypatch.setattr(org_repos, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "_schedule_context_sync", lambda *a, **k: None)
+    monkeypatch.setattr(org_repos, "_schedule_repo_map_analysis", lambda *a, **k: None)
+
+    user = {"id": 7}
+    org_repos._bind_one({"id": "org-1"}, "org-1", user, "gitcode:acme/R")
+    assert calls == [("gitcode:acme/R", "org-bind", [7])]
+
+    monkeypatch.setattr(org_repos, "_require_team_org",
+                        lambda oid: {"id": oid, "max_repos": 10})
+    monkeypatch.setattr(org_repos, "_require_admin", lambda *a, **k: "owner")
+    monkeypatch.setattr(org_repos, "_normalize_repo_key",
+                        lambda body: "gitcode:acme/R")
+    monkeypatch.setattr(org_repos, "_binding_or_404", lambda rk, oid: {
+        "repo_key": rk, "org_id": oid, "is_org_repo": 0,
+        "repo_owner": "acme", "repo_name": "R", "full_name": "acme/R"})
+    monkeypatch.setattr(org_repos, "transfer_managed_repo_to_org",
+                        lambda *a, **k: "transferred")
+    import src.domains.mgmt.org_analysis as org_analysis
+    monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
+                        lambda *a, **k: None)
+
+    result = org_repos.transfer_repo(
+        "org-1", "gitcode:acme/R",
+        org_repos.TransferRepoBody(target_org_id="org-2"), user)
+    assert result["repo_key"] == "gitcode:acme/R"
+    assert calls[1] == ("gitcode:acme/R", "org-transfer", [7])
+
+
+def test_scheduler_starts_cycles_and_drains_inflight_batch(env, monkeypatch):
+    import asyncio
+    import threading
+
+    _, sync, _ = env
+    monkeypatch.setenv("GRAPE_AUTHZ_SYNC_RECONCILE_INITIAL_DELAY_SECONDS", "0")
+    monkeypatch.setattr(sync, "_SYNC_TASKS", set())
+    started, release, drained = threading.Event(), threading.Event(), threading.Event()
+    cycles = []
+
+    def reconcile():
+        cycles.append("reconcile")
+        started.set()
+        release.wait(2)
+        drained.set()
+
+    monkeypatch.setattr(sync, "reconcile_vcs_roles", reconcile)
+    monkeypatch.setattr(sync, "sync_status",
+                        lambda: {"ok": True, "alerts": [], "coverage": 1.0})
+
+    async def _main():
+        task = sync.start_vcs_role_sync_scheduler(interval=3600)
+        assert task is not None and task in sync._SYNC_TASKS
+        for _ in range(300):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set() and cycles == ["reconcile"]
+        asyncio.get_running_loop().call_later(0.1, release.set)
+        await sync.stop_vcs_role_sync_scheduler()
+        assert drained.is_set()
+        assert sync._SYNC_TASKS == set()
+
+    asyncio.run(_main())
+
+
+def test_sync_status_updates_observability_gauges(env, monkeypatch):
+    _, sync, _ = env
+    from src.domains.authz import observability as obs
+
+    values = {key: [] for key in obs._VCS_SYNC_ANCHORS}
+
+    class _Gauge:
+        def __init__(self, key):
+            self.key = key
+
+        def set(self, value):
+            values[self.key].append(value)
+
+    monkeypatch.setattr(obs, "_VCS_SYNC_GAUGES",
+                        {key: _Gauge(key) for key in obs._VCS_SYNC_ANCHORS})
+    monkeypatch.setattr(sync, "list_backfill_candidates", lambda: [
+        {"uid": "u1", "repo_key": "gitcode:acme/R", "scope": "org:acme/repo:R"}])
+    sync.apply_snapshot("u1", "gitcode:acme/R",
+                        {"state": "ok", "vcs_role": "developer"})
+    sync._meta_set("vcs_role_sync_last_run_at",
+                   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    sync._meta_set("vcs_role_sync_last_result", "ok")
+    status = sync.sync_status()
+    assert status["ok"] is True and status["coverage"] == 1.0
+    assert values["coverage"][-1] == 1.0
+    assert values["pending"][-1] == 0.0
+    assert values["unknown_ratio"][-1] == 0.0
+    assert values["ok"][-1] == 1.0
+    assert values["last_run_timestamp"][-1] > 0.0
