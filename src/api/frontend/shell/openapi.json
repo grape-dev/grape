@@ -18296,7 +18296,7 @@
           "skills"
         ],
         "summary": "Copy a repo skill to the personal skill repo",
-        "description": "Copies a repo-scope skill into the caller's personal skill repo (scope=user). The source repo skill is kept; idempotent: returns the existing personal skill when one with the same name already exists.",
+        "description": "Internal UI channel: called by the web app only; no grape CLI command is exposed in this change. Copies a repo-scope skill into the caller's personal skill repo (scope=user). The source repo skill is kept; idempotent: returns the existing personal skill when one with the same name already exists.",
         "operationId": "skills_copy_to_user",
         "parameters": [
           {
@@ -22077,7 +22077,7 @@
           "scenes"
         ],
         "summary": "Copy a loop into the personal loop repo",
-        "description": "Copies the current repo loop into the caller's personal loop repo (scene_market scope=user, source_user_id=caller). Skills coming from the official grape skill market stay referenced; repo/user-scope skills are copied into the personal skill repo unless a personal skill with the same name already exists (idempotent). Name collisions inside the personal repo get a -copy suffix.",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Copies the current repo loop into the caller's personal loop repo (scene_market scope=user, source_user_id=caller). Skills coming from the official grape skill market stay referenced; repo/user-scope skills are copied into the personal skill repo unless a personal skill with the same name already exists (idempotent). Name collisions inside the personal repo get a -copy suffix.",
         "operationId": "scenes_copy_to_personal",
         "parameters": [
           {
@@ -22157,7 +22157,7 @@
           "scenes"
         ],
         "summary": "Submit loop AI fill job",
-        "description": "Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
         "operationId": "scenes_market_ai_fill",
         "requestBody": {
           "content": {
@@ -22209,7 +22209,7 @@
           "scenes"
         ],
         "summary": "Poll loop AI fill job",
-        "description": "Returns the async AI-fill job status: running / done (with result) / failed (with error). Unknown or expired job ids return 404 and the caller should resubmit.",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Returns the async AI-fill job status: running / done (with result) / failed (with error). Unknown or expired job ids return 404 and the caller should resubmit.",
         "operationId": "scenes_market_ai_fill_result",
         "parameters": [
           {
@@ -49591,6 +49591,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4af7602c36",
-  "x-generated-at": "2026-12-24T15:00:35.030540+00:00"
+  "x-source-commit": "47905a0455",
+  "x-generated-at": "2026-12-24T15:12:04.472296+00:00"
 }
