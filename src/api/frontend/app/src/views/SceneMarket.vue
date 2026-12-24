@@ -604,11 +604,17 @@
     </AGModal>
 
     <!-- ═══ 编辑个人 Loop：结构与技能详情页【编辑信息】一致（卡片分区 + 每节/每段 AI） ═══ -->
-    <AGModal :open="editCtx.open" :title="tt('loop_edit')" size="lg" @close="editCtx.open = false">
-      <div class="me-wrap">
-        <!-- AI 指令行 -->
-        <div class="me-top">
-          <span class="me-cmd-ic">✦</span>
+    <AGDrawer
+      :open="editCtx.open"
+      :title="tt('loop_edit') + (detail.name ? ' — ' + detail.name : '')"
+      :subtitle="tt('loop_tab_personal')"
+      xwide
+      @close="editCtx.open = false"
+    >
+      <div class="me">
+        <!-- AI 指令条（与技能详情页同款） -->
+        <div class="me-cmd">
+          <div class="me-cmd-ic">✦</div>
           <input
             v-model="editCtx.aiPrompt"
             class="me-cmd-i"
@@ -740,7 +746,7 @@
           td2('common.save')
         }}</AGButton>
       </template>
-    </AGModal>
+    </AGDrawer>
 
     <!-- ═══ 删除个人 Loop 确认 ═══ -->
     <AGModal :open="delConfirm.open" :title="tt('loop_delete')" @close="delConfirm.open = false">
@@ -773,6 +779,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import AGDrawer from '@/components/ui/AGDrawer.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
@@ -3841,20 +3848,29 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
 
 <style scoped>
 /* 编辑信息：与技能详情页同款卡片分区样式（me-* / sk__chip-*） */
-.me-wrap {
+.me {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  padding-bottom: 4px;
 }
-.me-top {
+.me-cmd {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px;
   background: var(--c-bg);
-  border-radius: 16px;
+  border-radius: 22px;
+  padding: 8px;
 }
 .me-cmd-ic {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--c-bg-elevated);
+  color: var(--a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 16px;
   flex-shrink: 0;
 }

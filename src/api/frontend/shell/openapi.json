@@ -45949,6 +45949,11 @@
             "type": "string",
             "title": "Instruction",
             "default": ""
+          },
+          "target": {
+            "type": "string",
+            "title": "Target",
+            "default": ""
           }
         },
         "type": "object",
@@ -49041,8 +49046,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "44583f304f",
-  "x-generated-at": "2026-12-24T11:46:26.960196+00:00",
+  "x-source-commit": "be3ec14321",
+  "x-generated-at": "2026-12-24T11:53:35.506269+00:00",
   "tags": [],
   "x-contract-missing-groups": [],
   "x-contract-missing-operations": 0,
