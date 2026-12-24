@@ -188,7 +188,7 @@ def test_backfill_migration_failure_is_not_swallowed(monkeypatch):
         conn.close()
 
 
-def test_new_migration_202612240004_backfills_after_004_already_stamped():
+def test_new_migration_202612250001_backfills_after_004_already_stamped():
     """202612230004 已盖章的库：只跑 pending 新迁移即可完成回填并过后置校验。"""
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
@@ -198,7 +198,7 @@ def test_new_migration_202612240004_backfills_after_004_already_stamped():
         "202612230007", "202612230008",
     }
     pending = [m for m in db_setup._MIGRATIONS if m.version not in applied]
-    target = [m for m in pending if m.version == "202612240004"]
+    target = [m for m in pending if m.version == "202612250001"]
     assert len(target) == 1, [m.version for m in pending]
     mig = target[0]
     assert mig.name == "provider-worker-bindings-backfill"
@@ -213,7 +213,7 @@ def test_new_migration_202612240004_backfills_after_004_already_stamped():
         conn.commit()
 
         # 回填前 post_check 必须拦截（不允许空跑盖章）。
-        with pytest.raises(RuntimeError, match="202612240004 post_check"):
+        with pytest.raises(RuntimeError, match="202612250001 post_check"):
             mig.post_check(conn)
 
         mig.fn(conn)
@@ -242,7 +242,7 @@ def test_migration_promotes_existing_member_binding_for_primary_credential():
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
 
-    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612240004"][0]
+    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612250001"][0]
     conn = _make_db([("p-member", "cube", "https://cube.example", 505,
                       "2026-12-01 10:00:00")])
     try:
@@ -269,7 +269,7 @@ def test_migration_skips_shared_credential_conflict_with_error_log(caplog):
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
 
-    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612240004"][0]
+    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612250001"][0]
     conn = _make_db([
         ("p-a", "cube", "https://cube.example", 606, "2026-12-01 10:00:00"),
         ("p-b", "cube", "https://cube.example", 606, "2026-12-01 10:00:00"),

@@ -15693,7 +15693,7 @@ register_migration(
     post_check=_post_worker_core,
 )
 
-# ===== Provider/Worker primary 绑定回填补号（202612240004）=====
+# ===== Provider/Worker primary 绑定回填补号（202612250001）=====
 # 202612230004 已盖章的库不会再执行其函数体，回填需以新版本号补跑一次；
 # fn 复用 worker_core 的幂等回填，post_check 校验有凭据的 Provider 均有绑定。
 from src.domains.mgmt.migrations.provider_worker_bindings_backfill import (  # noqa: E402
@@ -15701,7 +15701,7 @@ from src.domains.mgmt.migrations.provider_worker_bindings_backfill import (  # n
     verify_provider_worker_bindings_backfill as _post_bindings_backfill,
 )
 register_migration(
-    version="202612240004",
+    version="202612250001",
     name="provider-worker-bindings-backfill",
     kind="backfill",
     domains=("mgmt",),
@@ -16191,3 +16191,10 @@ register_migration(
     fn=_fn_pr_read_ledger,
     post_check=_post_pr_read_ledger,
 )
+
+
+# ===== Issue #7799：PR 订阅卡片物化汇总（202612240004）=====
+# 读路径只查每 PR 一行的汇总（最新事件/计数/最近历史/失败诊断事实），不再
+# 每次缓存未命中整仓扫事件与 payload；写路径经 dirty 队列增量重建单 PR。
+from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY  # noqa: E402
+register_migration(**_M_PR_SUB_SUMMARY)

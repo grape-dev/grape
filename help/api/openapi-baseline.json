@@ -3370,7 +3370,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "session_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/repos/{owner}/{repo}/workspace": {
@@ -3444,7 +3444,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "session_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/authz/api-tokens": {
@@ -7353,6 +7353,100 @@
               "type": "integer",
               "title": "Number"
             }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
+    "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize": {
+      "post": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Materialize PR head tree",
+        "description": "Issue #6807: materializes the PR head tree to a writable directory without depending on any workspace gitdir being writable. `sha` defaults to the current pulls get head.sha; `dir` is required and must be under a server materialize root. Each written file is verified against its git blob id; `content_verified` is false when any entry could not be materialized or was skipped, and no tree is exported in that case. Writes the tree, a detached `.git/HEAD` pointing at the reviewed commit, and a manifest; returns the file count, content digest and the `git rev-parse HEAD` metadata sha. The live PR head is re-read and any drift is reported (head_drift/live_head_sha).",
+        "operationId": "gitrepo_pulls_materialize",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Number"
+            }
+          },
+          {
+            "name": "sha",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "PR head sha; empty resolves via pulls get",
+              "default": "",
+              "title": "Sha"
+            },
+            "description": "PR head sha; empty resolves via pulls get"
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "target writable directory (absolute)",
+              "title": "Dir"
+            },
+            "description": "target writable directory (absolute)"
           }
         ],
         "responses": {
@@ -25334,6 +25428,19 @@
               "title": "Include Synthetic"
             },
             "description": "Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(full|basic)$",
+              "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。",
+              "default": "full",
+              "title": "Fields"
+            },
+            "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"
           }
         ],
         "responses": {
@@ -39848,7 +39955,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39863,7 +39969,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39878,7 +39983,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39898,7 +40002,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39943,7 +40046,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39994,7 +40096,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40009,7 +40110,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40070,7 +40170,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40152,7 +40251,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40167,7 +40265,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -48822,12 +48919,113 @@
   },
   "x-changelog": {
     "version": "2.3.1rc1",
-    "added": [],
+    "added": [
+      "/api/a2a/base-sha/resolve",
+      "/api/a2a/cancel",
+      "/api/a2a/supersede",
+      "/api/auth/beta-apply/verified-identities",
+      "/api/authz/api-keys/{token_id}/grants",
+      "/api/authz/api-tokens",
+      "/api/authz/bindings",
+      "/api/authz/capabilities",
+      "/api/authz/decisions",
+      "/api/authz/effective",
+      "/api/authz/key-bindings",
+      "/api/authz/members",
+      "/api/authz/my-bindings",
+      "/api/authz/my-roles",
+      "/api/authz/org-default",
+      "/api/authz/repos",
+      "/api/authz/role-capabilities-batch",
+      "/api/authz/roles",
+      "/api/authz/roles/{role_id}",
+      "/api/authz/roles/{role_id}/capabilities",
+      "/api/authz/simulate",
+      "/api/authz/simulate-key",
+      "/api/authz/simulate-role",
+      "/api/authz/subjects/upsert",
+      "/api/autopilot/executions",
+      "/api/autopilot/executions/{exec_id}/dispatch",
+      "/api/autopilot/executions/{exec_id}/findings",
+      "/api/autopilot/polish",
+      "/api/autopilot/skill-candidates",
+      "/api/autopilot/tasks",
+      "/api/autopilot/tasks/{task_id}",
+      "/api/autopilot/tasks/{task_id}/subscribe",
+      "/api/autopilot/tasks/{task_id}/subscription",
+      "/api/autopilot/tasks/{task_id}/trigger",
+      "/api/chat/file/{conv_id}/{filename}",
+      "/api/chat/tasks/{task_id}/cancel",
+      "/api/devbox/credentials",
+      "/api/devbox/credentials/install-status",
+      "/api/devbox/credentials/revalidate",
+      "/api/devbox/credentials/status",
+      "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
+      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
+      "/api/git-repo/{owner}/{repo}/review-materials",
+      "/api/issues/{issue_id}/qa-conclusion",
+      "/api/issues/{issue_id}/reactivate",
+      "/api/issues/{issue_id}/workspace/rebuild",
+      "/api/issues/{issue_id}/workspace/repush",
+      "/api/issues/{issue_id}/workspace/reset",
+      "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
+      "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
+      "/api/issues/{owner}/{repo}/scene-options",
+      "/api/obs/incident-issue",
+      "/api/obs/lock-hold",
+      "/api/obs/plugin-calls",
+      "/api/obs/plugin-calls/summary",
+      "/api/obs/plugin-coverage",
+      "/api/obs/pr-family",
+      "/api/obs/pr-family/recurrence",
+      "/api/obs/queue-triage",
+      "/api/obs/sandbox-resource",
+      "/api/obs/sandbox-setup",
+      "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/provision/upgrade",
+      "/api/orgs/{org_id}/transfer-owner",
+      "/api/plugin-market/convert",
+      "/api/plugins/install-requests",
+      "/api/plugins/{name}/status",
+      "/api/repos/favorite",
+      "/api/repos/{owner}/{repo_name}/host-request",
+      "/api/repos/{owner}/{repo_name}/host-user",
+      "/api/repos/{owner}/{repo_name}/rehost",
+      "/api/repos/{owner}/{repo}/host-failure",
+      "/api/repos/{owner}/{repo}/issue-closed-autoclose",
+      "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/repos/{owner}/{repo}/vcs-role",
+      "/api/runtime/admin/machine-health/{runtime_id}/recalc",
+      "/api/runtime/credentials/{cid}/worker-instances",
+      "/api/runtime/pr-review-anchor",
+      "/api/runtime/runtimes/{runtime_id}/broadcast",
+      "/api/runtime/sandbox-lifecycle-events",
+      "/api/scenes/market/wishes",
+      "/api/scenes/market/{market_id}/comments",
+      "/api/scenes/market/{market_id}/practices",
+      "/api/scenes/market/{market_id}/reaction",
+      "/api/scenes/plugins/{agent_type}",
+      "/api/scenes/skill-scope-repair",
+      "/api/scenes/{scene_id}/custom-env/detect",
+      "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
+      "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
+      "/api/settings/agent-runtimes/{rid}/desired-plugins",
+      "/api/settings/llm-credentials/system-status",
+      "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/{cid}/max-concurrent",
+      "/api/settings/runtime-credentials/{cid}/repos",
+      "/api/skills/by-id/{skill_id}/copy-to-repo",
+      "/api/tasks/commit-binding",
+      "/api/tasks/preflight",
+      "/api/track/collect",
+      "/api/track/device-token",
+      "/api/version-gate"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
-    "baseline_available": false,
+    "baseline_available": true,
     "breaking": [
       {
         "operationId": "gitrepo_issues_update",
@@ -49042,7 +49240,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 510,
+  "x-endpoint-count": 511,
   "x-groups": [
     "a2a",
     "agents",
@@ -49084,8 +49282,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0b5904898",
-  "x-generated-at": "2026-12-24T09:34:24.997485+00:00",
-  "change_reason": "merge gitcode/dev into dev-cdd-protal 20261224",
-  "updated_at": "2026-12-24T09:36:35.335355+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-24T15:55:56.559958+00:00",
+  "change_reason": "merge dev into fix/req-center-list-latency-dev: combine PR subscription summary endpoints (#7789/#7799) with dev contract",
+  "updated_at": "2026-12-24T15:56:27.454595+00:00"
 }

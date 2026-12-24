@@ -250,7 +250,7 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
     )
     # 兼容改造：管理台扫描入口改为入队即返回（additive 200/queued），
     # 无在线 Worker 或平台能力暂不匹配都不再直接 409；job 留队列等 Worker
-    # 上线/能力补齐后 claim。已发布 settings 端点的 409 语义不变。
+    # 上线/能力补齐后 claim。已发布 settings 端点无执行器软入队、能力不匹配仍 409。
     _soft_reason = _scan_soft_reason(provider_id)
     if _soft_reason:
         _soft = _enqueue_scan_job_reusing_active(

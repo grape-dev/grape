@@ -455,12 +455,14 @@ General Settings、凭据/配额/平台故障 → 管理员。
 - **存量 Provider 绑定回填（向前兼容）**：升级迁移会为 `runtime_credential_id > 0` 的旧
   Provider 幂等补一行 `role=primary` 绑定到 `grape_t_sandbox_provider_workers`（SQLite/MySQL
   均用各自 `INSERT OR IGNORE`，不覆盖已有绑定，不改旧 `runtime_credential_id` 字段语义）。
+  迁移版本号为 **202612250001**（由 202612240004 改号，避免与 dev 分支 issue #7799 的
+  202612240004 撞号导致迁移被跳过）。
   旧库缺表/缺列时按启动迁移建表补列，不要求先升级 Worker；旧 Worker 仍通过原凭据匹配路径
   工作。新绑定行只用于承载能力/版本上报，Worker 上报能力前保持空值，管理台按“未知/待上报”
   处理，不误判为离线。
   - **共享凭据脏数据不阻断启动**：若存量库存在多个 Provider 共用同一
     `runtime_credential_id`（`provider_workers.credential_id` 唯一约束只能保留一条绑定），
-    回填与 `202612240004 post_check` 对该凭据的 Provider 记 `ERROR` 日志（含 credential_id）
+    回填与 `202612250001 post_check` 对该凭据的 Provider 记 `ERROR` 日志（含 credential_id）
     并跳过，不抛错、不阻断迁移盖章与服务启动；其它原因造成的真实缺绑定行仍抛错。
     上线前建议预检：
     `SELECT runtime_credential_id, COUNT(*) FROM grape_t_sandbox_provider_config WHERE COALESCE(runtime_credential_id,0)>0 GROUP BY runtime_credential_id HAVING COUNT(*)>1;`
@@ -520,7 +522,7 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | 10s（下限 1） | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一上限，不重复定义常量） | <undecided: 见“需要的测量”> | 公网端点请求超时上限；clamp_timeout 在调用时读取 |
 | `SANDBOX_ORIGIN_BACKFILL_BATCH` | 500（下限 1） | `SANDBOX_ORIGIN_BACKFILL_BATCH` | e) 四源未命中（仅历史回填批大小） | <undecided: 需要大表回填锁持有时间实测> | 分批回填每条 SELECT/UPDATE 的行数上限 |
 | `PROVIDER_BINDING_PROMOTE_CHUNK` | 200（下限 1） | `PROVIDER_BINDING_PROMOTE_CHUNK` | b) SQLite 默认 999 参数上限留余量（200 对=400 参数） | <undecided: 需要批量回填耗时/锁持有时间实测> | 提升 primary 绑定的分片对数 |
-| `SCAN_SOFT_QUEUE_BACKOFF_MS` | 3000,6000,15000,30000（ms，逐项 >0） | `globalThis.__GRAPE_SCAN_BACKOFF_MS`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 软入队 queued 轮询退避；待测 Worker 上线延迟分布后定档，非法项整条回落默认 |
+| `SCAN_SOFT_QUEUE_BACKOFF_MS` | 3000,6000,15000,30000（ms，逐项 >0） | `globalThis.__GRAPE_SCAN_BACKOFF_MS`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 软入队 queued 轮询退避；待测 Worker 上线延迟分布后定档，非法项过滤后保留有效项、无有效项回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_SEC` | 5,15,60,300（逐项下限 1） | `WORKER_JOB_RETRY_BACKOFF_SEC`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 失败后重试成功所需间隔分布 p95 定档；任一项非法 → 整条回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | 600（下限 1） | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | e) 四源未命中 | <undecided: 见“需要的测量”> | 须 ≥ 序列末档，否则退避被截平 |
 | `CLOUD_SANDBOX_DESYNC_GRACE_S` | 120s（下限夹紧到 `CLOUD_SANDBOX_DESYNC_GRACE_MIN_S`） | `CLOUD_SANDBOX_DESYNC_GRACE_S` | a) §10.22.8「sweeper 120s desync 宽限 + 15min 轮询」兜底口径 | 未测 | 收尾两跳（杀箱 → killed → complete）间隔 p95 |
