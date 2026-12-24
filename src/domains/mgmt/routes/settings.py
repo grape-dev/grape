@@ -4433,39 +4433,17 @@ class BetaApplyBody(BaseModel):
     verifyToken: str = ""
 
 
-#: 限流类错误码：客户端该退避重试 → 429。其余错误码是「服务端/上游故障」→ 5xx。
-_RATE_LIMIT_ERROR_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
-#: 服务端故障错误码 → HTTP 状态。分开映射是为了让运维从状态码就能定位故障面：
-#: 502=上游邮件服务（SMTP/Resend）发不出去，503=验证码落库失败（本地库不可用）。
-_SERVER_FAULT_ERROR_CODES = {
-    "CODE_SEND_FAILED": 502,
-    "CODE_STORE_FAILED": 503,
-}
-
-
 def _verification_failure(verdict: dict) -> HTTPException:
-    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 5xx 分流）。
+    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 503）。
 
-    复审（PR #2378 Required）：此前一律映射 429——邮件服务故障被伪装成「被限流」，
-    客户端会按限流策略无意义退避重试，运维也无法从状态码区分「客户端太快」与
-    「邮件服务挂了」。错误码与状态码现在同口径：`RATE_LIMITED` / `IP_LIMITED` → 429，
-    `CODE_SEND_FAILED` → 502，`CODE_STORE_FAILED` → 503，未知码按上游故障 502 处理
-    （不能用 429 兜底，否则又会把故障标成限流）。
+    状态码、detail 与响应头一律取自 ``auth.verification.send_failure_response``：
+    同一 error_code 在内测申请与 auth 各发码入口必须同状态码。502 属网关语义的
+    「上游无效响应」，浏览器与客户端都按不可重试处理，不能用来表达发信失败。
     """
-    verdict = verdict or {}
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    if error_code in _RATE_LIMIT_ERROR_CODES:
-        status = 429
-    else:
-        status = _SERVER_FAULT_ERROR_CODES.get(error_code, 502)
-    default_message = "请求过于频繁，请稍后再试" if status == 429 else "验证码服务暂不可用，请稍后重试"
-    detail = {"code": status, "error_code": error_code,
-              "message": verdict.get("message") or default_message}
-    if status == 429:
-        retry_after = verdict.get("retry_after")
-        if retry_after:
-            detail["retry_after"] = int(retry_after)
-    return HTTPException(status_code=status, detail=detail)
+    from src.domains.mgmt.auth import verification as auth_verification
+
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    return HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
 # ── 申请提交的滥用防护（PR #2378 Required）────────────────────────────────
@@ -4563,6 +4541,8 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
     verdict = auth_verification.send_code(email, "beta_apply", get_client_ip(request))
     ba_metrics.record_send_code(ba_metrics.send_code_result_from_verdict(verdict))
     if not verdict.get("ok"):
+        # Issue #7042：失败原因维度单独计数，result 维度语义不变（避免既有查询断裂）
+        ba_metrics.record_send_code_failure(auth_verification.send_failure_reason(verdict))
         raise _verification_failure(verdict)
     return {"success": True, "email_configured": True}
 

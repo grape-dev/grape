@@ -11,6 +11,7 @@ registry 调 ``install(registry)`` 注入，口径与 ``src/kernel/claim_metrics
 ``src/kernel/comment_metrics.py`` 一致）：
 
     grape_beta_apply_send_code_total{result}        Counter  申请页发码结果
+    grape_beta_apply_send_code_failure_total{reason} Counter 申请页发码失败原因（Issue #7042）
     grape_beta_apply_submit_total{result}           Counter  申请提交结果（含转发失败）
     grape_beta_apply_sync_total{action,reason}      Counter  建号/登录后的申请邮箱同步结果
 
@@ -77,9 +78,19 @@ VERIFY_RESULTS = (
     "present",         # 提交未携带凭据（未核验路径，仍放行）
 )
 
+#: 发码失败原因（与 ``auth/verification.SEND_FAILURE_REASONS`` 同词表，标签基数有界）。
+SEND_CODE_FAILURE_REASONS = (
+    "rate_limited",         # 限流（429）
+    "store_unavailable",    # 验证码落库失败
+    "upstream_unavailable", # 邮件下游失败
+    "circuit_open",         # 熔断打开，未调用下游
+    "inflight_saturated",   # 并发闸满，未调用下游
+)
+
 # ===== 收集器（install 前为 None，调用点全部 no-op）=====
 
 _SEND_CODE: Any = None
+_SEND_CODE_FAILURE: Any = None
 _SUBMIT: Any = None
 _SYNC: Any = None
 _CHECK: Any = None
@@ -94,7 +105,7 @@ def install(registry: Any) -> None:
     换一个 registry（测试里常见）则重新绑定，避免旧 registry 的计数继续被读到
     （与 ``claim_metrics.install`` 同口径）。
     """
-    global _SEND_CODE, _SUBMIT, _SYNC, _CHECK, _VERIFY, _INSTALL_REGISTRY
+    global _SEND_CODE, _SEND_CODE_FAILURE, _SUBMIT, _SYNC, _CHECK, _VERIFY, _INSTALL_REGISTRY
     from prometheus_client import Counter
 
     if _INSTALL_REGISTRY is registry and _SEND_CODE is not None:
@@ -104,6 +115,14 @@ def install(registry: Any) -> None:
             "grape_beta_apply_send_code_total",
             "Beta apply e-mail verification code requests by result (Issue #4481).",
             ["result"],
+            registry=registry,
+        )
+        # Issue #7042：``result`` 只回答「成功/失败」，故障期看不出是下游发信、落库
+        # 还是熔断——排障要靠原因维度，且原因取自封闭词表，标签基数有界。
+        _new_send_code_failure = Counter(
+            "grape_beta_apply_send_code_failure_total",
+            "Beta apply e-mail verification code failures by reason (Issue #7042).",
+            ["reason"],
             registry=registry,
         )
         _new_submit = Counter(
@@ -137,6 +156,7 @@ def install(registry: Any) -> None:
     except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
         return
     _SEND_CODE = _new_send_code
+    _SEND_CODE_FAILURE = _new_send_code_failure
     _SUBMIT = _new_submit
     _SYNC = _new_sync
     _CHECK = _new_check
@@ -156,6 +176,11 @@ def _inc(metric: Any, **labels: str) -> None:
 def record_send_code(result: str) -> None:
     """记一次申请页发码结果（result 取 ``SEND_CODE_RESULTS`` 之一）。"""
     _inc(_SEND_CODE, result=str(result or "failed"))
+
+
+def record_send_code_failure(reason: str) -> None:
+    """记一次申请页发码失败原因（reason 取 ``SEND_CODE_FAILURE_REASONS`` 之一）。"""
+    _inc(_SEND_CODE_FAILURE, reason=str(reason or "upstream_unavailable"))
 
 
 def record_submit(result: str) -> None:

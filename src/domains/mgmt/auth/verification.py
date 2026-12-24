@@ -29,7 +29,13 @@ from src.kernel.config import log
 
 from src.kernel.session_manager import db, db_lock
 
-from src.domains.mgmt.auth.email_service import get_email_service, is_dev_verification_code
+from src.domains.mgmt.auth.email_service import (
+    SendOutcome,
+    get_email_service,
+    is_dev_verification_code,
+)
+
+from src.domains.mgmt.auth.send_guard import get_send_guard
 
 from src.domains.mgmt.auth import verification_code as _vo
 from src.domains.mgmt.auth.verification_store import (
@@ -331,6 +337,26 @@ SEND_RATE_LIMIT_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
 #: 发码失败的统一归类（Issue #6292）：其它错误码是服务端/上游故障 → 503。
 #: 两种 503 必须可区分：provider 未配置 = ``EMAIL_NOT_CONFIGURED``（路由在发码前判），
 #: 上游邮件服务不可用 = ``CODE_SEND_FAILED``；落库失败 = ``CODE_STORE_FAILED``。
+#:
+#: 失败 reason 的封闭词表（Issue #7042）：日志字段、熔断拒绝原因与
+#: ``grape_beta_apply_send_code_failure_total{reason}`` 共用一份取值，标签基数因此有界。
+SEND_FAILURE_REASONS = (
+    "rate_limited",         # 限流（429）
+    "store_unavailable",    # 验证码落库失败
+    "upstream_unavailable", # 邮件下游失败
+    "circuit_open",         # 熔断打开，未调用下游
+    "inflight_saturated",   # 并发闸满，未调用下游
+)
+
+#: 5xx 的默认重试间隔（秒）：客户端据此退避，避免故障期重试放大。
+DEFAULT_RETRY_AFTER_SECONDS = 30
+
+_DEFAULT_FAILURE_MESSAGES = {
+    429: "请求过于频繁，请稍后再试",
+    503: "验证码服务暂不可用，请稍后重试",
+}
+
+
 def send_failure_status(verdict: dict) -> int:
     """发码失败 verdict → HTTP 状态：限流 429，其余服务端故障 503。"""
     code = (verdict or {}).get("error_code") or "CODE_SEND_FAILED"
@@ -338,13 +364,90 @@ def send_failure_status(verdict: dict) -> int:
 
 
 def send_failure_reason(verdict: dict) -> str:
-    """发码失败 verdict → 结构化日志 reason（便于 Loki 检索区分故障面）。"""
-    code = (verdict or {}).get("error_code") or "CODE_SEND_FAILED"
+    """发码失败 verdict → 结构化日志 reason（便于 Loki 检索区分故障面）。
+
+    verdict 自带 ``reason``（熔断 / 并发闸在未调用下游时就置位）优先采信，但只接受
+    词表内取值——其它值按 error_code 归类，避免日志与指标出现无界标签。
+    """
+    verdict = verdict or {}
+    explicit = str(verdict.get("reason") or "")
+    if explicit in SEND_FAILURE_REASONS:
+        return explicit
+    code = verdict.get("error_code") or "CODE_SEND_FAILED"
     if code in SEND_RATE_LIMIT_CODES:
         return "rate_limited"
     if code == "CODE_STORE_FAILED":
         return "store_unavailable"
     return "upstream_unavailable"
+
+
+def send_failure_retry_after(verdict: dict) -> int:
+    """客户端应等待的秒数：verdict 显式 ``retry_after`` 优先。
+
+    5xx 无显式值时取 ``DEFAULT_RETRY_AFTER_SECONDS``（可重试契约）；429 只透传限流器
+    给出的窗口（限流器未给则 0，行为与既有 ``detail.retry_after`` 一致）。
+    """
+    verdict = verdict or {}
+    explicit = verdict.get("retry_after")
+    if explicit:
+        try:
+            return max(0, int(explicit))
+        except (TypeError, ValueError):
+            pass
+    return 0 if send_failure_status(verdict) == 429 else DEFAULT_RETRY_AFTER_SECONDS
+
+
+def send_failure_detail(verdict: dict) -> dict:
+    """发码失败的响应体（状态码 / error_code / message；429 附 ``retry_after``）。"""
+    verdict = verdict or {}
+    status = send_failure_status(verdict)
+    detail = {
+        "code": status,
+        "error_code": verdict.get("error_code") or "CODE_SEND_FAILED",
+        "message": verdict.get("message") or _DEFAULT_FAILURE_MESSAGES.get(status, ""),
+    }
+    if status == 429:
+        retry_after = send_failure_retry_after(verdict)
+        if retry_after:
+            detail["retry_after"] = retry_after
+    return detail
+
+
+def send_failure_headers(verdict: dict) -> dict:
+    """发码失败的响应头：5xx 必带 ``Retry-After``，429 有窗口时同样带上。"""
+    retry_after = send_failure_retry_after(verdict)
+    if retry_after <= 0:
+        return {}
+    return {"Retry-After": str(retry_after)}
+
+
+def send_failure_response(verdict: dict) -> tuple[int, dict, dict]:
+    """发码失败的唯一构造入口：``(status, detail, headers)``。
+
+    所有发码入口（beta-apply / auth / change-email）都从这里取，同一 error_code 因此
+    必然同状态码——路由层各留一份映射表时，``CODE_SEND_FAILED`` 会一边 502 一边 503。
+    """
+    return (send_failure_status(verdict), send_failure_detail(verdict),
+            send_failure_headers(verdict))
+
+
+def _log_send_failure(scene: str, verdict: dict, outcome) -> None:
+    """发信失败的结构化日志（Issue #7042）。
+
+    只打印排查必需的字段：scene / error_code / reason / provider / downstream_status /
+    异常类型。收件邮箱与 provider 响应原文都不进日志——前者是客户端可控明文，后者可能
+    夹带凭据与配额细节。
+    """
+    log.warning(
+        "verification send-code failed: scene=%s error_code=%s reason=%s provider=%s "
+        "downstream_status=%s exception=%s",
+        scene,
+        (verdict or {}).get("error_code") or "CODE_SEND_FAILED",
+        send_failure_reason(verdict),
+        getattr(outcome, "provider", "") or "unknown",
+        getattr(outcome, "downstream_status", 0) or "unknown",
+        getattr(outcome, "error_type", "") or "unknown",
+    )
 
 
 def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
@@ -378,17 +481,37 @@ def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
     # P1-5 修复：先发邮件，成功后再写 DB。
     # 旧实现先写 DB 后发邮件——邮件发送失败时验证码已落库，用户收不到邮件但验证码存在。
     # P0-2 修复：send_verification_code 返回 False 时（SMTP/Resend 发送失败）不写 DB。
+    #
+    # 发送闸（Issue #7042）：限流判定已完成（429 语义优先），真正的下游调用前过熔断与
+    # in-flight 上限——故障期快速失败，不再让排队请求占满线程池。
+    guard = get_send_guard()
+    blocked = guard.acquire()
+    if blocked:
+        log.warning(
+            "verification send-code blocked: scene=%s error_code=%s reason=%s",
+            scene, "CODE_SEND_FAILED", blocked)
+        return {"ok": False, "error_code": "CODE_SEND_FAILED", "reason": blocked,
+                "message": "验证码服务暂不可用，请稍后重试"}
     try:
-        result = get_email_service().send_verification_code(email, code, scene)
-        if not result:
-            log.warning(f"Email send returned False for {email} scene={scene}")
-            return {"ok": False, "error_code": "CODE_SEND_FAILED", "message": "验证码发送失败"}
+        outcome = get_email_service().send_verification_code(email, code, scene)
+        if not outcome:
+            guard.release(False)
+            failed = {"ok": False, "error_code": "CODE_SEND_FAILED",
+                      "message": "验证码发送失败"}
+            _log_send_failure(scene, failed, outcome)
+            return failed
+        guard.release(True)
     except RuntimeError as e:
+        # provider 未配置属配置问题，不计入下游失败（中性结算，不推进熔断计数）
+        guard.release(None)
         log.warning(f"Email service error: {e}")
         return {"ok": False, "message": str(e)}
     except Exception as e:
-        log.warning(f"Send verification code email failed: {e}")
-        return {"ok": False, "error_code": "CODE_SEND_FAILED", "message": "验证码发送失败"}
+        guard.release(False)
+        failed = {"ok": False, "error_code": "CODE_SEND_FAILED",
+                  "message": "验证码发送失败"}
+        _log_send_failure(scene, failed, SendOutcome(False, error_type=type(e).__name__))
+        return failed
 
     # 邮件发送成功 → 存储验证码到 DB
     try:
