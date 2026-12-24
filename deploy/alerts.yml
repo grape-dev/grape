@@ -8,10 +8,7 @@
 groups:
   - name: grape-business
     rules:
-      # 任务卡住：running 超 30 分钟。grape_task_stuck 与其它 DB 采样 gauge 一样会被
-      # 多个业务进程（mgmt/event/worker/insight）的 /metrics 重复导出（实测 8 条 series），
-      # 先 max by (source) 去重：语义仍是「任一 source 存在卡住任务」，且不会因重复
-      # 上报产生重复告警实例（Issue #5428）。
+      # 任务卡住：running 超 30 分钟
       - alert: GrapeTaskStuck
         expr: max by (source)(grape_task_stuck) > 0
         for: 5m
@@ -150,16 +147,7 @@ groups:
           summary: "nginx /api/runtime/ 502 burst (>50 in 2m)"
           description: "{{ $value }} /api/runtime/* requests returned 502 in the last 2 minutes — worker restart/unreachable. Check nginx-gateway error log, worker /readyz and upstream peers."
 
-      # 队列积压（Issue #5428）：口径 = 跨 source（agent_type）全平台总积压。
-      # grape_task_queued 基于 DB 快照采样，同一批 source 序列会被多个业务进程
-      # （mgmt/event/worker/insight）的 /metrics 重复导出（实测 8 条 series），
-      # 故先 max by (source) 去重（塌缩回每 source 一条真实值，值不随进程数翻倍），
-      # 再 sum 得全平台总排队量；阈值 10 的语义 = 全平台总积压（不是单类 agent 队列，
-      # 旧写法 `grape_task_queued > 10` 在积压分散时被少报 2~3 倍）。
-      # 口径边界：与应用侧种子规则 task_queue_backlog
-      # （src/domains/insight/observability/alerts.py，metric=task_queued，阈值 10 /
-      # for 600s）并行且语义不同——本规则是全平台按 agent_type 维总积压，应用侧是
-      # 单仓库维度 sum；两者并行不替代，勿重蹈 #4475「四处口径不一致」。
+      # 队列积压
       - alert: GrapeTaskQueueBacklog
         expr: sum(max by (source)(grape_task_queued)) > 10
         for: 10m

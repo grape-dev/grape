@@ -889,11 +889,6 @@ jobs:
                             tests/mgmt/test_issue_6022_pull_stats_contract.py
 
       - name: "Queue backlog alert total semantics regression (issue #5428)"
-        # QA 复审 Required：本单新增口径守卫 tests/deploy/test_issue_5428_alerts_backlog.py
-        # 此前只在本地跑过——`make lint` 只执行 AST 门禁、不跑 pytest，本 job 为显式
-        # 文件清单式 pytest、无全量兜底，合入后规则退回单类 agent 队列口径 / 看板叠乘
-        # 多进程 series / PromQL 语法破坏都不会变红（与 #3750/#3751/#3878/#4354 同一
-        # 复审判据）。promql-parser 由 pyproject dev 依赖提供，缺失即失败不跳过。
         run: |
           python -m pytest -q tests/deploy/test_issue_5428_alerts_backlog.py
 

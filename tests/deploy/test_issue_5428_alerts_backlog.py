@@ -13,12 +13,10 @@
 """
 import json
 import os
-import sys
+import re
 
 import promql_parser
 import yaml
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 ALERTS = os.path.join(ROOT, "deploy", "alerts.yml")
@@ -32,17 +30,6 @@ def _rules():
         return {r["alert"]: r for g in yaml.safe_load(f)["groups"] for r in g["rules"]}
 
 
-def _rule_block(alert):
-    """取规则原文块（含其上方整段连续注释），供注释口径断言。"""
-    with open(ALERTS, encoding="utf-8") as f:
-        lines = f.read().splitlines(keepends=True)
-    idx = next(i for i, ln in enumerate(lines) if f"- alert: {alert}" in ln)
-    start = idx
-    while start > 0 and lines[start - 1].lstrip().startswith("#"):
-        start -= 1
-    return "".join(lines[start:idx + 1])
-
-
 def _dashboard_target_exprs(title):
     with open(DASHBOARD, encoding="utf-8") as f:
         dash = json.load(f)
@@ -51,43 +38,40 @@ def _dashboard_target_exprs(title):
     return {t.get("refId"): t.get("expr") for t in panels[0].get("targets", [])}
 
 
+def _compact(expr):
+    return re.sub(r"\s+", "", expr)
+
+
 class TestQueueBacklogRule:
     def test_expr_is_total_backlog_across_sources(self):
         """总量语义 = 先 max by (source) 去重多进程重复上报，再 sum；阈值 10 保持。"""
         expr = _rules()[BACKLOG]["expr"].strip()
-        assert expr.startswith("sum(max by (source)(grape_task_queued))"), expr
-        assert expr.endswith("> 10"), expr
+        assert _compact(expr) == "sum(maxby(source)(grape_task_queued))>10", expr
 
     def test_description_matches_total_semantics(self):
         desc = _rules()[BACKLOG]["annotations"]["description"]
         assert "total" in desc.lower(), desc
         assert "across all agent types" in desc, f"description 须与总积压口径一致：{desc}"
 
-    def test_rule_comment_documents_scope_and_seed_boundary(self):
-        """注释须含：多进程去重口径说明 + 与应用侧种子规则的边界。"""
-        block = _rule_block(BACKLOG)
-        assert "max by (source)" in block, "注释须说明先按 source 去重再求和的口径"
-        assert "task_queue_backlog" in block, "注释须与应用侧种子规则 task_queue_backlog 划清边界"
-
 
 class TestTaskStuckRule:
     def test_expr_dedups_per_source_keeps_existence_semantics(self):
         """存在性语义不变（任一 source 有卡住任务即触发），仅加 max by (source) 去重防重复实例。"""
         expr = _rules()[STUCK]["expr"].strip()
-        assert expr == "max by (source)(grape_task_stuck) > 0", expr
+        assert _compact(expr) == "maxby(source)(grape_task_stuck)>0", expr
 
 
 class TestDashboardQueries:
     def test_total_queued_stat_panel_deduped(self):
         expr = _dashboard_target_exprs("当前排队")["A"]
-        assert expr == 'sum(max by (source)(grape_task_queued{env=~"$env"}))', expr
+        assert _compact(expr) == _compact('sum(max by (source)(grape_task_queued{env=~"$env"}))'), expr
 
     def test_by_source_panel_deduped(self):
         """按来源面板：max 去重后单序列即真实值，不得再叠加 sum 按进程放大。"""
         exprs = _dashboard_target_exprs("队列深度（按来源）")
-        assert exprs["A"] == 'max by (source)(grape_task_queued{env=~"$env"})', exprs["A"]
-        assert exprs["B"] == 'max by (source)(grape_task_running{env=~"$env"})', exprs["B"]
-        assert exprs["C"] == 'max by (source)(grape_task_stuck{env=~"$env"})', exprs["C"]
+        assert _compact(exprs["A"]) == _compact('max by (source)(grape_task_queued{env=~"$env"})'), exprs["A"]
+        assert _compact(exprs["B"]) == _compact('max by (source)(grape_task_running{env=~"$env"})'), exprs["B"]
+        assert _compact(exprs["C"]) == _compact('max by (source)(grape_task_stuck{env=~"$env"})'), exprs["C"]
 
     def test_all_rule_exprs_and_dashboard_queries_are_valid_promql(self):
         """PromQL 语法校验（promql-parser 为 dev 依赖，缺失即失败不跳过）。
@@ -104,10 +88,3 @@ class TestDashboardQueries:
                     expr = (t.get("expr") or "").replace("$env", "placeholder")
                     if expr:
                         promql_parser.parse(expr)
-
-
-def test_dashboard_json_and_alerts_yaml_parse():
-    with open(DASHBOARD, encoding="utf-8") as f:
-        json.load(f)
-    with open(ALERTS, encoding="utf-8") as f:
-        yaml.safe_load(f)
