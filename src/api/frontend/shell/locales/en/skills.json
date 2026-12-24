@@ -483,7 +483,6 @@
   "slot_review": "Review Checkpoints",
   "slot_depends": "Prerequisites",
   "slot_products": "Outputs",
-  "slot_nodes": "Node Responsibilities",
   "intro_empty": "Not provided",
   "scene_vars_title": "Variables",
   "scene_var_default": "Default: ",

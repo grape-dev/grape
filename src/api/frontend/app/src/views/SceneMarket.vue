@@ -842,7 +842,6 @@ const keyDefaults = {
   slot_steps: '使用方法',
   slot_review: '人工评审点',
   slot_depends: '前置依赖',
-  slot_nodes: '节点职责说明',
   slot_products: '产出说明',
   intro_empty: '暂无说明',
   scene_vars_title: '变量说明',
