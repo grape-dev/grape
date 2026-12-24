@@ -1221,9 +1221,12 @@ def _qa_verdict_suggestions(kind: str, gate_reason: str, pr_number,
     或试错即可确定 force / task_kind 的适用条件。
     """
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-        REASON_POLICY_BLOCKED,
+        REASON_POLICY_BLOCKED, REASON_VERDICT_INCONCLUSIVE,
     )
 
+    if gate_reason == REASON_VERDICT_INCONCLUSIVE:
+        return [_qa_verdict_suggestion_retry_qa(),
+                _qa_verdict_suggestion_force()]
     if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         return [_qa_verdict_suggestion_retry_qa()]
     if gate_reason == REASON_POLICY_BLOCKED:
@@ -1256,6 +1259,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
         REASON_POLICY_BLOCKED,
+        REASON_VERDICT_INCONCLUSIVE,
         REASON_VERDICT_MUSTFIX_DUPLICATE,
     )
 
@@ -1389,6 +1393,45 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "conflict_reason": skipped,
                  "suggestion": _suggestions,
                  **_origin_extra}
+    elif gate_reason == REASON_VERDICT_INCONCLUSIVE:
+        reason = f"qa_verdict_inconclusive:{verdict_seq}"
+        skipped = "qa_verdict_inconclusive"
+        error_code = "A2A_QA_VERDICT_INCONCLUSIVE"
+        _evidence_status = str((gate or {}).get("evidence_status") or "")
+        _evidence_basis = str((gate or {}).get("evidence_basis") or "")
+        detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
+                  f"evidence_status={_evidence_status or '-'} "
+                  f"basis={_evidence_basis or '-'} "
+                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
+        response_detail = {
+            "verdict": "",
+            "reason_code": "qa_verdict_inconclusive",
+            "evidence_status": _evidence_status,
+            "evidence_basis": _evidence_basis,
+            "next_step": "retry_qa",
+            "retry_agent": "qa",
+        }
+        skip_message = (
+            "latest QA event is not a terminal structured verdict "
+            f"(seq={verdict_seq} status={_evidence_status or '-'}): its text is "
+            "worker progress/heartbeat, not a review conclusion; coding "
+            "remediation was NOT dispatched. Retry QA or handle manually.")
+        skip_reason_code = "qa_verdict_inconclusive"
+        skip_retryable = True
+        criterion = ("最新 QA 事件仍在运行，或是没有结构化结论的失败会话"
+                     "（其文本是 worker 心跳/进度快照，不是审查结论）；"
+                     "不派发 coding 整改，请重试 QA 或人工处理")
+        extra = {"existing_seq": 0,
+                 "pr_number": str(pr_number or ""),
+                 "verdict_seq": verdict_seq,
+                 "verdict": "",
+                 "evidence_status": _evidence_status,
+                 "evidence_basis": _evidence_basis,
+                 "criterion": criterion,
+                 "next_step": "retry_qa",
+                 "conflict_reason": skipped,
+                 "suggestion": _suggestions,
+                 **_origin_extra}
     else:
         reason = f"qa_verdict_head_aligned:{verdict_seq}"
         skipped = "qa_verdict_head_aligned"
@@ -1415,7 +1458,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "conflict_reason": skipped,
                  "suggestion": _suggestions,
                  **_anchor_extra, **_origin_extra}
-    if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
+    if gate_reason in (QA_INFRA_ERROR_RETRY_REASON, REASON_VERDICT_INCONCLUSIVE):
         message = skip_message
     else:
         message = (f"{reason} — {criterion}. "

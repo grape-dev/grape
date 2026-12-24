@@ -3,7 +3,8 @@
 relay 调用全 mock（不依赖外网/AK/SK 真值）；核心锁四件事：
 - admin 未配置 devbox_relay_url → 404（功能关闭）
 - 已有 active devbox 凭据 → 409 先查后签（零 relay 调用）
-- 签发后探活/落库失败 → relay Key 回滚删除（不留配额泄漏）
+- 回滚防泄漏：落库失败 → mgmt 立即删 relay Key；[P1-2] 探活失败（已下沉
+  Worker）→ Worker 回报 invalid 只落状态、默认保 Key 档案，回收留给显式吊销/换发
 - 吊销回收：extra 带 relay_key_id 才回收，成功带 cleanup_url
 """
 import json
@@ -103,6 +104,7 @@ class TestDevboxAutoProvision:
 
     def test_status_returns_brief_without_secret(self, devbox_enabled, monkeypatch, pool_ok):
         """[已生成态 12-03] 已有凭据 → id/name/scope，不回 token/AK/SK；
+        [延迟校验 12-22] 同响应带 validation_* 派生态（读 Provider 校验状态）；
         [二期 12-05] 同响应带 auto_install_available。"""
         from src.domains.mgmt.routes import devbox
         from src.domains.runtime import public as rt_public
@@ -110,10 +112,19 @@ class TestDevboxAutoProvision:
                             lambda o: (42, "grape-x-1203"))
         monkeypatch.setattr(rt_public, "read_one_any",
                             lambda name, params=(): ("grape-x", "user"))
+        monkeypatch.setattr(devbox, "_provider_validation_for_credential",
+                            lambda cid: {"validation_status": "invalid",
+                                         "validation_error": "401 Unauthorized",
+                                         "effective_state": "blocked_invalid_credential",
+                                         "reason": "CREDENTIAL_INVALID"})
         r = devbox.devbox_credential_status(user=_user())
         assert r == {"exists": True, "credential": {
             "id": 42, "name": "grape-x", "scope": "user",
-            "relay_key_name": "grape-x-1203"},
+            "relay_key_name": "grape-x-1203",
+            "validation_status": "invalid",
+            "validation_error": "401 Unauthorized",
+            "validation_effective_state": "blocked_invalid_credential",
+            "validation_reason": "CREDENTIAL_INVALID"},
             "auto_install_available": True}
         assert "token" not in r["credential"] and "api_key" not in r["credential"]
 
@@ -143,10 +154,10 @@ class TestDevboxAutoProvision:
             devbox.devbox_credential_status(user=_user())
         assert ei.value.status_code == 404
 
-    def test_quota_exceeded_returns_actionable_400(self, devbox_enabled, monkeypatch):
-        """[配额适配 12-03] 实测平台超额回 200 包络 error_code=13002（非 HTTP 4xx）
-        → 必须转成可行动的 400（上限 20 枚 + 去 DevBox 控制台清理），不能落
-        通用 502「请稍后重试」——配额满重试无意义。在 urllib 层注入真实响应形态。"""
+    def test_quota_exceeded_returns_actionable_409(self, devbox_enabled, monkeypatch):
+        """[配额适配 12-03 / 换发限额 12-22] 平台超额回 error_code=13002
+        → 转成可行动的 409 ``credential_quota_exceeded``（去 DevBox 控制台清理），
+        不能落通用 502「请稍后重试」——配额满重试无意义。"""
         import io
         import urllib.request as _ur
         from src.domains.mgmt.routes import devbox
@@ -160,7 +171,8 @@ class TestDevboxAutoProvision:
         with pytest.raises(HTTPException) as ei:
             devbox._relay_request("POST", "/open-api-public/v1/relay/api-key",
                                   "ak", "sk", body={"name": "x", "scope": "devbox"})
-        assert ei.value.status_code == 400
+        assert ei.value.status_code == 409
+        assert ei.value.detail["reason"] == "credential_quota_exceeded"
         msg = ei.value.detail["message"]
         assert "上限" in msg and "API Key 控制台" in msg
         assert ei.value.detail["console_url"] == \
@@ -188,7 +200,8 @@ class TestDevboxAutoProvision:
         with pytest.raises(HTTPException) as ei:
             devbox._relay_request("POST", "/open-api-public/v1/relay/api-key",
                                   "ak", "sk", body={"name": "x", "scope": "devbox"})
-        assert ei.value.status_code == 400
+        assert ei.value.status_code == 409
+        assert ei.value.detail["reason"] == "credential_quota_exceeded"
         assert "上限" in ei.value.detail["message"]
 
     def test_missing_aksk_400(self, devbox_enabled, monkeypatch):
@@ -205,31 +218,99 @@ class TestDevboxAutoProvision:
                 devbox.DevBoxAutoCredBody(name="t"), user=_user())
         assert ei.value.status_code == 400
 
-    def test_probe_failure_rolls_back_relay_key(self, devbox_enabled, monkeypatch):
-        """签发成功但探活失败 → relay Key 已删除（回滚，防配额泄漏）"""
+    def test_probe_failure_keeps_relay_key_for_explicit_reclaim(self, devbox_enabled, monkeypatch):
+        """签发成功、探活失败（Worker 回报 invalid）→ 只落 invalid，保 Key 档案。
+
+        [延迟校验 12-22] 探活已下沉 Worker（mgmt 零直连，文档 §10.22.0）：
+        - 创建链路不得实例化/调用 DevBoxAdapter（探活不在控制面）；
+        [P1-2] Worker 回报 invalid 默认**不永久删** relay Key：删掉 Key 会让
+        「revoke 成功 + mint 失败」后的重试永远被 409 reissue_requires_revoke 堵住；
+        回收改由显式吊销/换发执行（删除成功才清档案）。
+        """
+        import sys
         from src.domains.mgmt.routes import devbox
+        from src.domains.mgmt.routes import settings
+        from src.domains.mgmt.routes import install as _ir
+        from src.domains.mgmt import provider_validation as pv
+        from src.domains.mgmt.auth import audit as _audit
+        import src.kernel.db_registry as db_registry
+
         relay = _RelayMock()
         monkeypatch.setattr(devbox, "_relay_request", relay)
         monkeypatch.setattr(devbox, "_get_ak_sk", lambda u: ("ak", "sk"))
         monkeypatch.setattr(devbox, "_existing_auto_credential", lambda o: None)
+        # 单库测试拓扑可能残留同 owner 的凭据行：候选扫描固定为空，锁定「首次签发」路径。
+        monkeypatch.setattr(devbox._cred_src, "credential_candidates",
+                            lambda *a, **k: [])
+        # 落库/入队/安装不在本用例射程：mock 掉避免真实写库与顺序耦合。
+        monkeypatch.setattr(settings, "create_runtime_credential",
+                            lambda body, user: {"id": 7, "provider_id": "p-7",
+                                                "token": "rta_x", "name": "n",
+                                                "scope": "user"})
+        monkeypatch.setattr(devbox, "_queue_credential_validation",
+                            lambda provider_id, credential_id, created_by="": {
+                                "status": "pending", "job_id": "job-x",
+                                "queued": True, "reason": "queued"})
+        monkeypatch.setattr(_ir, "install_pool_available", lambda: False)
+
+        # 控制面一旦实例化/调用 DevBoxAdapter 即记录（探活必须由 Worker 执行）。
+        probed = []
 
         class _BoomAdapter:
             def list_templates(self, cfg):
+                probed.append(cfg)
                 raise RuntimeError("connect timeout")
-        import sys
-        monkeypatch.setitem(sys.modules, "src.domains.runtime.agents.sandbox.backends.devbox",
+        monkeypatch.setitem(sys.modules,
+                            "src.domains.runtime.agents.sandbox.backends.devbox",
                             type(sys)("devbox-fake"))
         fake_mod = sys.modules["src.domains.runtime.agents.sandbox.backends.devbox"]
         fake_mod.DevBoxAdapter = _BoomAdapter
 
-        with pytest.raises(HTTPException) as ei:
-            devbox.create_devbox_credential(
-                devbox.DevBoxAutoCredBody(name="t"), user=_user())
-        assert ei.value.status_code == 502
-        # 回滚：mint(POST /relay/api-key) + delete(DELETE /relay/api-keys/rk-1) 各一次
-        # （[动词修复 12-02] 实测真动词是 DELETE，POST 会 APIGW.0101 不存在）
-        assert ("DELETE", "/open-api-public/v1/relay/api-keys/rk-1") in relay.calls, \
-            "probe failure must roll back the minted relay key"
+        out = devbox.create_devbox_credential(
+            devbox.DevBoxAutoCredBody(name="t"), user=_user())
+        assert out["id"] == 7 and out["validation_status"] == "pending"
+        assert probed == [], "探活必须由 Worker 执行，mgmt 不得直连沙箱管理面"
+        assert relay.calls == [("POST", "/open-api-public/v1/relay/api-key")], \
+            "提交阶段只允许签发一次，不得在 mgmt 侧探活"
+
+        # [P1-2] Worker 回报探活失败（invalid）→ 只落 invalid/disabled，默认保留
+        # relay Key 档案：删 Key 会让「revoke 成功 + mint 失败」后的重试无路可走
+        # （旧 Key 已不存在、档案还在 → 409 reissue_requires_revoke）。
+        monkeypatch.setattr(_audit, "log_audit", lambda *a, **k: None)
+
+        class _MgmtCursor:
+            rowcount = 1
+
+            def execute(self, *a):
+                pass
+
+            def fetchone(self):
+                # 生产 SELECT 取 7 列（provider_validation.apply_result）：
+                # validation_status, enabled, runtime_credential_id, platform,
+                # endpoint, api_key_enc, extra_config
+                return ("pending", 1, 7, "devbox",
+                        "https://devbox.example", None,
+                        json.dumps({"relay_key_id": "rk-1"}))
+
+        class _MgmtCtx:
+            def __enter__(self):
+                return _MgmtCursor()
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(db_registry, "cursor_for", lambda *a, **k: _MgmtCtx())
+        # 平台清理处理器：本用例只验证「默认不回收」，用桩回答「有档案」。
+        monkeypatch.setitem(
+            pv._CLEANUP_HANDLERS, "devbox",
+            lambda credential_id, *, reclaim: {"status": "retained"})
+
+        res = pv.apply_result("p-7", ok=False, error="connect timeout", source="worker")
+        assert res["status"] == "invalid"
+        assert res.get("relay_cleanup") is None
+        assert res.get("relay_key_retained") is True
+        assert ("DELETE", "/open-api-public/v1/relay/api-keys/rk-1") not in relay.calls, \
+            "invalid 默认不得永久删 relay Key（显式吊销/换发才回收）"
 
     def test_credential_create_failure_preserves_status(self, devbox_enabled, monkeypatch):
         """[CS3-04] 凭据落库抛 409 时回滚已签发 relay Key 并原样抛出 409，
@@ -240,6 +321,10 @@ class TestDevboxAutoProvision:
         monkeypatch.setattr(devbox, "_relay_request", relay)
         monkeypatch.setattr(devbox, "_get_ak_sk", lambda u: ("ak", "sk"))
         monkeypatch.setattr(devbox, "_existing_auto_credential", lambda o: None)
+        # 单库测试拓扑可能残留同 owner 的候选凭据：固定为空，锁定「首次签发」路径，
+        # 否则解析器会复用既有 Key 而不触发落库失败。
+        monkeypatch.setattr(devbox._cred_src, "credential_candidates",
+                            lambda *a, **k: [])
 
         class _OkAdapter:
             def list_templates(self, cfg):
@@ -277,14 +362,20 @@ class TestRelayKeyRevoke:
         class _Cur:
             def __init__(self, rows): self._rows = rows; self.i = 0
             def execute(self, *a): pass
-            def fetchone(self): return self._rows[self.i] if self.i < len(self._rows) else None
+            def fetchone(self):
+                row = self._rows[self.i] if self.i < len(self._rows) else None
+                self.i += 1
+                return row
         import src.kernel.session_manager as sm
         rows = [
+            ("prov-rk-9", "primary"),  # provider_workers mapping（新口径优先）
             (json.dumps({"relay_key_id": "rk-9", "relay_key_name": "grape-zjj-1"}),),
-            ("zjj",),  # owner_name
+            (77, json.dumps({"relay_key_id": "rk-9",
+                             "relay_key_name": "grape-zjj-1"})),  # reclaim 回写取行
         ]
         class _Db:
             def cursor(self): return _Cur(rows)
+            def commit(self): pass
         monkeypatch.setattr(sm, "db", _Db(), raising=False)
         monkeypatch.setattr(sm, "db_lock", type("L", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: False})(), raising=False)
         relay = _RelayMock()
@@ -307,10 +398,18 @@ class TestRelayKeyRevoke:
         import src.kernel.session_manager as sm
 
         class _Cur:
+            def __init__(self):
+                self._rows = [("prov-rk-78", "primary"),
+                              (json.dumps({"ssl_cert_content": "x"}),)]
+                self.i = 0
             def execute(self, *a): pass
-            def fetchone(self): return (json.dumps({"ssl_cert_content": "x"}),)
+            def fetchone(self):
+                row = self._rows[self.i] if self.i < len(self._rows) else None
+                self.i += 1
+                return row
         class _Db:
             def cursor(self): return _Cur()
+            def commit(self): pass
         monkeypatch.setattr(sm, "db", _Db(), raising=False)
         monkeypatch.setattr(sm, "db_lock", type("L", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: False})(), raising=False)
         assert devbox.revoke_relay_key_for_credential(78) is None
@@ -384,33 +483,41 @@ class TestDevboxInstallStatus:
 
 class TestDevboxApiUrlOverride:
     """[devbox_api_url 12-09] 管理面端点 meta 覆盖生效：admin 配了就走覆盖值，
-    未配置回落生产常量（QA 复审补齐面的生效用例）。"""
+    未配置回落生产常量（QA 复审补齐面的生效用例）。
+
+    [延迟校验 12-22] mgmt 不再自己探活：端点覆盖值随凭据落库写进 Provider
+    ``endpoint``，Worker 探活读同一端点——这里锁「覆盖值到达落库入参」。
+    """
 
     def test_meta_override_reaches_probe_cfg(self, monkeypatch, devbox_enabled):
-        """admin 配置 devbox_api_url → 探活 cfg.api_url 用覆盖值（不落生产常量）。"""
+        """admin 配置 devbox_api_url → 落库 Provider endpoint 用覆盖值
+        （Worker 探活读该端点，不落生产常量）。"""
         from src.domains.mgmt.routes import devbox
+        from src.domains.mgmt.routes import settings
+        from src.domains.mgmt.routes import install as _ir
         from src.domains.mgmt.user import db as user_db
         monkeypatch.setattr(user_db, "get_meta_value",
                             lambda k: "https://devbox.test" if k == "devbox_api_url" else "https://relay.test" if k == "devbox_relay_url" else "")
         _seen = {}
         monkeypatch.setattr(devbox, "_get_ak_sk", lambda u: ("ak", "sk"))
         monkeypatch.setattr(devbox, "_existing_auto_credential", lambda o: None)
+        # 单库测试拓扑可能残留同 owner 的候选凭据：固定为空，锁定「首次签发」路径。
+        monkeypatch.setattr(devbox._cred_src, "credential_candidates",
+                            lambda *a, **k: [])
         monkeypatch.setattr(devbox, "_relay_request", _RelayMock())
+        monkeypatch.setattr(devbox, "_queue_credential_validation",
+                            lambda provider_id, credential_id, created_by="": {
+                                "status": "pending", "job_id": "job-x",
+                                "queued": True, "reason": "queued"})
+        monkeypatch.setattr(_ir, "install_pool_available", lambda: False)
 
-        class _CaptureAdapter:
-            def list_templates(self, cfg):
-                _seen["api_url"] = cfg.get("api_url")
-                return []
-        import sys
-        monkeypatch.setitem(sys.modules, "src.domains.runtime.agents.sandbox.backends.devbox",
-                            type(sys)("devbox-fake2"))
-        fake_mod = sys.modules["src.domains.runtime.agents.sandbox.backends.devbox"]
-        fake_mod.DevBoxAdapter = _CaptureAdapter
+        def _create(body, user):
+            _seen["api_url"] = body.platform_endpoint
+            return {"id": 1, "provider_id": "p-1", "token": "rta_x",
+                    "name": body.name, "scope": body.scope}
+        # 落库侧 mock 掉避免真实写库；捕获的 platform_endpoint 即证覆盖值生效。
+        monkeypatch.setattr(settings, "create_runtime_credential", _create)
 
-        # 空模板列表视为探活通过（templates or []），落库成败不在本用例射程；
-        # 探活 cfg 已捕获覆盖值即证。落库侧 mock 掉避免真实写库。
-        monkeypatch.setattr("src.domains.mgmt.routes.settings.create_runtime_credential",
-                            lambda body, user: {"id": 1, "token": "rta_x", "name": "n", "scope": "user"})
         devbox.create_devbox_credential(
             devbox.DevBoxAutoCredBody(name="t"), user=_user())
         assert _seen.get("api_url") == "https://devbox.test"

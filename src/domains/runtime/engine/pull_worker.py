@@ -15,6 +15,12 @@ from src.domains.runtime.engine.pull_worker_state import (
     write_whoami_cache as _write_whoami_cache,
 )
 from src.domains.runtime.engine.worker_retire import retire_unit
+from src.kernel.upgrade_trust import (
+    check_install_url,
+    download_ssl_context,
+    expected_sha256,
+    verify_sha256_file,
+)
 
 log = logging.getLogger("devops-bot")
 
@@ -68,6 +74,27 @@ def _upgrade_launch_cmd(path: str, client: "RuntimeClient") -> list:
     return base
 
 
+def _audit_upgrade_rejected(reason: str, detail: dict) -> None:
+    """Trust-chain refusal -> audit event (best-effort; never masks the refusal)."""
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("pull_worker_upgrade_rejected", detail={
+            "reason": reason,
+            **{str(k): str(v)[:200] for k, v in (detail or {}).items()}})
+    except Exception as e:  # noqa: BLE001 - audit write must not turn a refusal into a crash
+        log.warning(f"[pull] self-upgrade audit write failed: {e}")
+
+
+def _refuse_upgrade(reason: str, detail: dict, path: str = "") -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError as _ue:  # noqa: BLE001 - 清理临时包失败不影响拒绝语义
+            log.warning(f"[pull] temp package cleanup failed path={path}: {_ue}")
+    log.warning(f"[pull] self-upgrade refused ({reason}): {detail}")
+    _audit_upgrade_rejected(reason, detail)
+
+
 def _maybe_self_upgrade(client: RuntimeClient, latest: str) -> None:
     if not latest or latest == _local_version():
         return
@@ -77,14 +104,33 @@ def _maybe_self_upgrade(client: RuntimeClient, latest: str) -> None:
     _maybe_self_upgrade.last_try = now
     log.info(f"[pull] package VERSION {_local_version()!r} < latest {latest!r}; "
              "re-running bootstrap (idempotent upgrade)")
-    import urllib.request
     import tempfile
+    import urllib.request
+    url = str(client.base or "").rstrip("/") + _UPGRADE_SCRIPT
+    # 信任链 1/2：HTTPS only（http 需显式 GRAPE_ALLOW_INSECURE，默认拒绝）。
+    allowed, why = check_install_url(url)
+    if not allowed:
+        _refuse_upgrade("insecure_url", {"url": url, "detail": why})
+        return
+    path = ""
     try:
-        with urllib.request.urlopen(client.base + _UPGRADE_SCRIPT, timeout=30) as resp:
+        with urllib.request.urlopen(url, timeout=30,
+                                    context=download_ssl_context()) as resp:
             content = resp.read().decode("utf-8", "replace")
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
             f.write(content)
             path = f.name
+        # 信任链 2/2：sha256 钉住安装脚本；未提供也拒绝执行（fail-closed）。
+        expected = expected_sha256("GRAPE_PULL_WORKER_SHA256")
+        if not expected:
+            _refuse_upgrade("sha256_missing",
+                            {"url": url, "env": "GRAPE_PULL_WORKER_SHA256"}, path)
+            return
+        matched, actual = verify_sha256_file(path, expected)
+        if not matched:
+            _refuse_upgrade("sha256_mismatch",
+                            {"url": url, "expected": expected, "actual": actual}, path)
+            return
         os.chmod(path, 0o700)
         subprocess.Popen(_upgrade_launch_cmd(path, client),
                          start_new_session=True,

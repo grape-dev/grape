@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import logging
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -325,8 +327,8 @@ def set_repo_vcs_health(repo_key: str, fields: dict[str, Any]) -> int:
         finally:
             try:
                 c.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _e:  # noqa: BLE001
+                logging.getLogger(__name__).debug("close cursor failed: %s", _e)
 
 
 def ensure_repo_row(repo_key: str, repo_owner: str, repo_name: str, full_name: str = "") -> int:
@@ -4076,14 +4078,66 @@ def record_outbound_ledger(provider: str, repo_key: str, content_type: str, cont
               origin_channel, origin_task, content_hash, created_at))
 
 
+# ── 插件安装注册表（mgmt 归属）──────────────────────────────────────────────
+def plugin_registry_readable() -> bool:
+    """安装注册表可读性探针：能查询即 True（空表也算可读）。
+
+    读不到（表缺失 / 连接不可用）时**原样抛异常**——调用方（runtime 的插件状态
+    判定）据此区分「已装事实未知」与「确实未装载」，不得把不可读当成未装载。
+    """
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT 1 FROM grape_t_plugin_registry LIMIT 1")
+        c.fetchone()
+    return True
+
+
 # ── 沙箱 provider / template 注册（worker 上报链）────────────────────────────
 # 这些表归 mgmt（管理面配置，多租户共享）。runtime 侧的 worker 上报只调下面这些
 # 原语，不再自己写 SQL；编排（加密、引擎白名单校验）仍留在 runtime。
+def sandbox_provider_by_id(provider_id: str) -> dict:
+    """Provider 行（同域契约读口；通用层不得直接拼 SQL）。
+
+    返回 {provider_id, platform, endpoint, api_key_present,
+          runtime_credential_id, validation_status, enabled}；不存在 -> {}。
+    """
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {}
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT id, platform, endpoint, api_key_enc, runtime_credential_id, "
+                  "validation_status, enabled FROM grape_t_sandbox_provider_config "
+                  "WHERE id=?", (pid,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    return {"provider_id": str(row[0]), "platform": str(row[1] or ""),
+            "endpoint": str(row[2] or ""),
+            "api_key_present": bool(str(row[3] or "").strip()),
+            "runtime_credential_id": int(row[4] or 0),
+            "validation_status": str(row[5] or ""),
+            "enabled": int(row[6] or 0)}
+
+
 def sandbox_provider_by_credential(credential_id: int) -> tuple:
-    """按 runtime_credential_id 取 (id, api_key_enc, extra_config)；无行返回 ()。"""
+    """按 credential 取 (id, api_key_enc, extra_config)；无行返回 ()。
+
+    优先 provider_workers mapping（一个 Provider 多 Worker）；
+    旧库/旧 Provider 回退 runtime_credential_id 一对一列。
+    """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
-                  "WHERE runtime_credential_id=%s", (credential_id,))
+        try:
+            c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
+                      "WHERE credential_id=? LIMIT 1", (credential_id,))
+            _m = c.fetchone()
+        except Exception:
+            _m = None
+        _pid = str(_m[0]) if _m else ""
+        if _pid:
+            c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
+                      "WHERE id=?", (_pid,))
+        else:
+            c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
+                      "WHERE runtime_credential_id=?", (credential_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
 
@@ -4091,32 +4145,110 @@ def sandbox_provider_by_credential(credential_id: int) -> tuple:
 def sandbox_provider_ids_by_credential(credential_id: int) -> list[str]:
     """该凭据关联的 provider id 列表（吊销前的在制动静检查用）。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_t_sandbox_provider_config WHERE runtime_credential_id=%s",
+        try:
+            c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
+                      "WHERE credential_id=?", (credential_id,))
+            ids = [str(r[0]) for r in c.fetchall()]
+        except Exception:
+            ids = []
+        c.execute("SELECT id FROM grape_t_sandbox_provider_config WHERE runtime_credential_id=?",
                   (credential_id,))
-        return [str(r[0]) for r in c.fetchall()]
+        for r in c.fetchall():
+            if str(r[0]) not in ids:
+                ids.append(str(r[0]))
+        return ids
+
+
+def sandbox_provider_ids_all() -> list[str]:
+    """全部 Provider id（含 disabled）：周期对账 / 探针清理按库内全量扫描。
+
+    原调用点（``src/api/server_tasks.py`` 的模板对账与 probe 清理循环）在 db_lock
+    下直查 mgmt 表；改经本原语后只见 provider id 列表，连接路由由
+    ``cursor_for("mgmt")`` 单一决定（三库拓扑缺 DSN 时显式失败，不静默串库）。
+    """
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT id FROM grape_t_sandbox_provider_config")
+        return [str(r[0]) for r in (c.fetchall() or []) if r[0]]
+
+
+def sandbox_provider_owner_context(provider_id: str) -> dict:
+    """Provider ownership anchors for authorization: primary credential + creator.
+
+    `runtime_credential_id` is the primary credential (0 for legacy/system
+    providers); `updated_by` is the creator/owner name fallback used only for
+    those legacy rows. ``{}`` when the provider does not exist (callers must
+    fail closed).
+    """
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT runtime_credential_id, updated_by FROM "
+                  "grape_t_sandbox_provider_config WHERE id=?", (str(provider_id),))
+        row = c.fetchone()
+    if not row:
+        return {}
+    try:
+        _rid = int(row[0] or 0)
+    except (TypeError, ValueError):
+        _rid = 0
+    return {"runtime_credential_id": _rid, "updated_by": str(row[1] or "")}
+
+
+def sandbox_provider_owner_contexts(provider_ids) -> dict:
+    """Batch form of `sandbox_provider_owner_context` (one query per page)."""
+    _ids = [str(x) for x in (provider_ids or []) if x]
+    if not _ids:
+        return {}
+    _ph = ",".join("?" * len(_ids))
+    with db_registry.cursor("mgmt") as c:
+        c.execute(f"SELECT id, runtime_credential_id, updated_by FROM "
+                  f"grape_t_sandbox_provider_config WHERE id IN ({_ph})", tuple(_ids))
+        rows = c.fetchall()
+    out: dict = {}
+    for row in rows:
+        try:
+            _rid = int(row[1] or 0)
+        except (TypeError, ValueError):
+            _rid = 0
+        out[str(row[0])] = {"runtime_credential_id": _rid,
+                            "updated_by": str(row[2] or "")}
+    return out
 
 
 def sandbox_providers_by_credential(credential_id: int) -> list[tuple]:
     """(id, platform, endpoint, api_key_enc, extra_config, max_sandboxes) —— enabled 的 provider 行。
 
-    原 SQL 把它和 runtime_credentials LEFT JOIN 在一起（跨库）；凭据侧列由调用方本域再查。
+    mapping 优先；旧 runtime_credential_id 回退，保证存量 Worker 不受影响。
     """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id, platform, endpoint, api_key_enc, extra_config, max_sandboxes "
-                  "FROM grape_t_sandbox_provider_config "
-                  "WHERE enabled=1 AND runtime_credential_id=%s", (credential_id,))
+        try:
+            c.execute(
+                "SELECT id, platform, endpoint, api_key_enc, extra_config, max_sandboxes "
+                "FROM grape_t_sandbox_provider_config "
+                "WHERE (enabled=1 OR COALESCE(validation_status,'')='pending') "
+                "AND (runtime_credential_id=? OR id IN "
+                "(SELECT provider_id FROM grape_t_sandbox_provider_workers WHERE credential_id=?))",
+                (credential_id, credential_id))
+        except Exception:
+            c.execute("SELECT id, platform, endpoint, api_key_enc, extra_config, max_sandboxes "
+                      "FROM grape_t_sandbox_provider_config "
+                      "WHERE (enabled=1 OR COALESCE(validation_status,'')='pending') "
+                      "AND runtime_credential_id=?", (credential_id,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def usernames_by_ids(user_ids) -> dict:
-    """{user_id: username} —— 沙箱列表把 created_by 还原成 owner 名（原 LEFT JOIN user_accounts）。"""
-    keys = [int(x) for x in (user_ids or []) if x]
+    """{user_id: username} —— 沙箱列表把 created_by 还原成 owner 名（原 LEFT JOIN user_accounts）。
+
+    grape_accounts.id 是 VARCHAR（UUID），不能 int() 强转——历史实现对 UUID owner
+    抛 ValueError，导致 /api/runtime/cloud-sandboxes 整页 500（实测）。键按原值
+    str 归一，兼容历史整数 id 行。
+    """
+    keys = [str(x) for x in (user_ids or []) if str(x or "").strip()]
     if not keys:
         return {}
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
         c.execute(f"SELECT id, username FROM grape_accounts WHERE id IN ({ph})", tuple(keys))
-        return {r[0]: (r[1] or "") for r in c.fetchall()}
+        return {str(r[0]): (r[1] or "") for r in c.fetchall()}
 
 
 def nicknames_by_usernames(usernames) -> dict:
@@ -4283,11 +4415,99 @@ def sandbox_provider_kill_config(provider_id: str) -> dict:
 
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
                             extra_config: str, updated_by: str) -> int:
+    """更新 Provider 接入配置（runtime worker 重报同用）。
+
+    [旧 valid 失效] DevBox 的 api_key/endpoint 实际变更后，旧校验结论不再成立：
+    同一次调用里重置 ``validation_status='pending'`` 并幂等入队 ``validate_cred``
+    （见 :func:`requeue_provider_validation`）。非 DevBox 平台行为不变。
+    """
+    _revalidate = False
+    _cred_id = 0
     with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT platform, endpoint, api_key_enc, runtime_credential_id "
+                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        _old = c.fetchone()
         c.execute("UPDATE grape_t_sandbox_provider_config SET endpoint=%s, api_key_enc=%s, "
                   "extra_config=%s, updated_by=%s WHERE id=%s",
                   (endpoint, api_key_enc, extra_config, updated_by, provider_id))
-        return int(c.rowcount or 0)
+        _changed = int(c.rowcount or 0)
+    if _old is not None and _changed:
+        _platform = str(_old[0] or "").strip().lower()
+        _conn_changed = (str(endpoint or "") != str(_old[1] or "")
+                         or str(api_key_enc or "") != str(_old[2] or ""))
+        _revalidate = bool(_platform == "devbox" and _conn_changed)
+        try:
+            _cred_id = int(_old[3] or 0)
+        except (TypeError, ValueError):
+            _cred_id = 0
+    if _revalidate:
+        requeue_provider_validation(provider_id, _cred_id, updated_by)
+    return _changed
+
+
+def requeue_provider_validation(provider_id: str, credential_id: int = 0,
+                                created_by: str = "") -> dict:
+    """连接配置变更后重开校验：Provider 置 pending + 幂等入队 ``validate_cred``。
+
+    不新建存储：唯一权威仍是 Provider 行的 ``validation_status`` 与既有 worker
+    job 表。状态写入复用 :func:`provider_validation.reset_pending`（清
+    validation_error/validated_at），入队复用既有 ``enqueue_sandbox_worker_job``
+    原语；无 Worker 时 job 保持 ``queued``，绝不伪造 ``valid``。
+
+    幂等：已有 queued/running 的 ``validate_cred`` job 时复用，不重复入队。
+    返回 ``{provider_id, status, job_id, queued, reason, deduplicated}``。
+    """
+    pid = str(provider_id or "").strip()
+    info = {"provider_id": pid, "status": "", "job_id": "", "queued": False,
+            "reason": "", "deduplicated": False}
+    if not pid:
+        info["reason"] = "provider_id_required"
+        return info
+    from src.domains.mgmt.provider_validation import reset_pending
+    try:
+        reset_pending(pid)
+    except Exception as e:  # noqa: BLE001 - 状态写失败不阻断配置更新，留 revalidate 入口
+        log.error(f"provider revalidate: pending write failed provider={pid}: {e}")
+        info["reason"] = "validation_state_write_failed"
+        info["error"] = str(e)[:300]
+        return info
+    from src.domains.mgmt.provider_validation import (
+        invalidate_stale_jobs,
+        reusable_validation_job,
+        validate_cred_payload,
+    )
+    _payload = validate_cred_payload(pid, int(credential_id or 0))
+    _fp = str(_payload.get("config_fingerprint") or "")
+    info["status"] = "pending"
+    # [P0] 配置已变 → 先作废指纹不一致的在途 job（旧结论不得背书新配置），
+    # 再按新指纹幂等去重；租约过期的 running 也不再挡新 job。
+    try:
+        invalidate_stale_jobs(pid, _fp)
+    except Exception as e:  # noqa: BLE001 - 清理失败不阻断重开校验
+        log.warning(f"provider revalidate: stale job invalidation failed provider={pid}: {e}")
+    _job_id = ""
+    try:
+        _job_id = reusable_validation_job(pid, _fp)
+    except Exception as e:  # noqa: BLE001 - 去重读失败按未入队处理（宁可多一条）
+        log.warning(f"provider revalidate: dedupe read failed provider={pid}: {e}")
+        _job_id = ""
+    if _job_id:
+        info.update({"queued": True, "job_id": _job_id,
+                     "reason": "already_queued", "deduplicated": True})
+        return info
+    try:
+        info["job_id"] = enqueue_sandbox_worker_job(
+            pid, "validate_cred", created_by=str(created_by or "")[:64],
+            payload=_payload)
+        info["queued"] = True
+        info["reason"] = "queued"
+    except Exception as e:  # noqa: BLE001 - 入队失败不回滚配置；revalidate 入口可补偿
+        # 新建 DevBox Provider 的唯一校验入口：入队失败必须 ERROR 级留痕，并把
+        # 错误放回 info 由调用方写进响应体（不能静默留 pending 等首次 claim 自愈）。
+        log.error(f"provider revalidate: validate_cred enqueue failed provider={pid}: {e}")
+        info["reason"] = "enqueue_failed"
+        info["error"] = str(e)[:300]
+    return info
 
 
 def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_key_enc: str,
@@ -4313,14 +4533,51 @@ def sandbox_template_id(provider_id: str, template_id: str) -> str:
 
 def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_id: str,
                             alias: str, description: str, enabled: int,
-                            created_by: str, now_iso: str) -> int:
+                            created_by: str, now_iso: str, template_uid: str = "",
+                            review_status: str = "draft",
+                            source_status: str = "unknown") -> int:
+    if not template_uid:
+        from src.kernel.sandbox_uid import new_row_uid
+        template_uid = new_row_uid()
     with db_registry.cursor("mgmt") as c:
         c.execute("INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, "
-                  "description, enabled, created_by, created_at, updated_at) "
-                  "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  "description, enabled, review_status, source_status, template_uid, created_by, created_at, updated_at) "
+                  "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                   (row_id, name, provider_id, template_id, alias, description, enabled,
-                   created_by, now_iso, now_iso))
+                   review_status, source_status, template_uid, created_by, now_iso, now_iso))
         return int(c.rowcount or 0)
+
+
+def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: str = "",
+                                 description: str = "", now: str = "",
+                                 probe_done: bool = False, probe_ok: bool = False,
+                                 engines=None, source_error: str = "") -> str:
+    """UPSERT metadata for an already-registered template after Worker report."""
+    import json
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id=?",
+                  (provider_id, template_id))
+        row = c.fetchone()
+        if not row:
+            return ""
+        rid = row[0]
+        c.execute(
+            "UPDATE grape_t_sandbox_templates SET "
+            "name=CASE WHEN name='' THEN ? ELSE name END, "
+            "alias=CASE WHEN alias='' THEN ? ELSE alias END, "
+            "description=CASE WHEN ?!='' THEN ? ELSE description END, "
+            "source_status='ready', last_seen_at=?, source_checked_at=?, missing_since='', "
+            "last_check_at=?, last_check_status=?, last_check_error=?, updated_at=? "
+            "WHERE id=?",
+            (name or template_id, name or "", description, description, now, now, now,
+             "failed" if source_error else "ok", (source_error or "")[:500], now, rid))
+        if probe_done:
+            c.execute(
+                "UPDATE grape_t_sandbox_templates SET probe_status=?, probe_error='', "
+                "engines=?, last_probe_at=?, last_check_at=?, updated_at=? WHERE id=?",
+                ("ok" if probe_ok else "failed", json.dumps(list(engines or []), ensure_ascii=False),
+                 now, now, now, rid))
+        return str(rid)
 
 
 def sandbox_template_row(provider_id: str, template_id: str) -> tuple:
@@ -4464,6 +4721,46 @@ def user_llm_credential_row(user_id, engine_type: str = "common", any_user: bool
     return _exec_llm_cred_row(sql, args)
 
 
+def system_llm_credential_row(engine_type: str = "common") -> tuple:
+    """(provider, api_key_enc, base_url, model) —— 系统级 LLM 凭据，enabled=1 首条。
+
+    全局场景唯一允许的 LLM 来源；不读取 user/repo 凭据。
+    """
+    return _exec_llm_cred_row(
+        "SELECT provider, api_key_enc, base_url, model FROM grape_t_system_llm_credentials "
+        "WHERE engine_type=%s AND enabled=1 LIMIT 1",
+        (engine_type,))
+
+
+def system_llm_configured_engine_types() -> set:
+    """已启用的系统 LLM 引擎集合（``engine_type``，含 ``common``）。
+
+    管理台列表按 Provider 判「系统 LLM 是否配置」时，逐 (provider, engine) 调
+    ``system_llm_credential_row`` 会形成 N+1；配置状态只取决于「该 engine_type 是否
+    存在 enabled=1 的行」，一条 DISTINCT 查询即可得出同一结论（行内容由选择器按需读）。
+    读失败原样抛出，由调用方降级 unknown（不伪造「未配置」）。
+    """
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT DISTINCT engine_type FROM grape_t_system_llm_credentials "
+                  "WHERE enabled=1")
+        return {str(r[0] or "").strip() for r in (c.fetchall() or []) if r}
+
+
+def list_system_llm_credentials() -> list[dict]:
+    """管理台列表：不回显 api_key 明文，只返回 has_key。"""
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT id, engine_type, provider, api_key_enc, base_url, model, enabled, "
+                  "created_by, updated_by, created_at, updated_at "
+                  "FROM grape_t_system_llm_credentials ORDER BY engine_type")
+        rows = c.fetchall()
+    return [
+        {"id": r[0], "engine_type": r[1], "provider": r[2], "has_key": bool(r[3]),
+         "base_url": r[4], "model": r[5], "enabled": bool(r[6]),
+         "created_by": r[7], "updated_by": r[8], "created_at": r[9], "updated_at": r[10]}
+        for r in rows
+    ]
+
+
 def engine_sandbox_whitelist_rows(backend_name: str) -> list[tuple]:
     """(id, backend_name, domain, method, path_prefix, scheme, port) —— 该后端的完整白名单行。"""
     with db_registry.cursor("mgmt") as c:
@@ -4552,6 +4849,158 @@ def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
         return [(r[0], r[1] or "", int(r[2] or 0)) for r in (c.fetchall() or [])]
 
 
+def sandbox_provider_validation_states(provider_ids) -> dict:
+    """Provider 凭据校验状态（worker-pull 延迟校验；mgmt 单一写者）。
+
+    返回 ``{provider_id: {validation_status, validation_error, validated_at,
+    validation_job_active, effective_state, reason}}``。``validating`` 是读时派生态
+    （stored=pending 且存在 running 校验 job），不落库——Worker 丢租约后不会把
+    Provider 永久钉在 validating。状态机与写路径见
+    ``src.domains.mgmt.provider_validation``。
+    """
+    from src.domains.mgmt.provider_validation import read_states
+    return read_states(provider_ids)
+
+
+def sandbox_templates_for_backfill() -> list[tuple]:
+    """(provider_id, template_id, name) —— 全量模板行，probe 历史行回填匹配用。
+
+    回填只做「同 provider 唯一前缀命中」，匹配逻辑留在 runtime
+    (``engine.sandbox_template_backfill``)；本原语只负责把行取回来，SQL 与连接
+    路由归 mgmt 域。
+    """
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT provider_id, template_id, name FROM grape_t_sandbox_templates")
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def sandbox_template_ready(provider_id: str, engine_type: str = "",
+                           template_id: str = "") -> tuple:
+    """(ready, reason) —— 该 provider 名下的模板/绑定是否可被调度。
+
+    Issue #24 根因：引擎 runtime_info 里的 template_id 会随平台模板删除而失效，
+    但注册表（enabled/last_check_status）与绑定（status）仍是旧值。认领/建箱前
+    必须按 provider 作用域同时校验两侧，否则会把一个已失效的模板当成「次 provider」
+    来跑，失败再把整个任务拖死。
+
+    ready 判定：
+      - (provider_id, template_id) 行存在、enabled=1、last_check_status 为 ok/ready、
+        missing_since 为空；
+      - 若存在该 (provider, engine_type) 绑定，则必须有一条 active 绑定指向该行；
+        没有绑定时保持历史行为（放行），由建箱失败兜底。
+    """
+    _pid = str(provider_id or "").strip()
+    _tid = str(template_id or "").strip()
+    _engine = str(engine_type or "").strip()
+    if not _pid or not _tid:
+        return (True, "no_template_scope")
+    try:
+        with db_registry.cursor("mgmt") as c:
+            try:
+                c.execute("SELECT id, enabled, COALESCE(last_check_status,''), "
+                          "COALESCE(missing_since,'') FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                row = c.fetchone()
+            except Exception:
+                # 旧库缺 missing_since：降级两列判定，不让缺列把模板全判死
+                c.execute("SELECT id, enabled, COALESCE(last_check_status,'') "
+                          "FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                _r = c.fetchone()
+                row = (_r[0], _r[1], _r[2], "") if _r else None
+            if not row:
+                return (False, "template_not_registered")
+            _row_id, _enabled, _status, _missing = (
+                str(row[0] or ""), row[1], str(row[2] or "").lower(), str(row[3] or ""))
+            if not int(_enabled or 0):
+                return (False, "template_disabled")
+            if _status not in ("", "ok", "ready"):
+                return (False, f"template_{_status or 'unverified'}")
+            if _missing:
+                return (False, "template_missing")
+            try:
+                c.execute("SELECT template_id, status FROM grape_t_engine_template_binding "
+                          "WHERE provider_id=%s AND engine_type=%s", (_pid, _engine))
+                _bindings = c.fetchall() or []
+            except Exception as _be:  # noqa: BLE001 - 绑定表缺失按无绑定放行
+                _bindings = []
+                log.warning(f"sandbox_template_ready: binding probe failed "
+                            f"(provider={_pid} engine={_engine or '-'}): {_be}")
+            if _bindings:
+                _active = [b for b in _bindings
+                           if str(b[1] or "").strip().lower() in ("active", "enabled", "1")]
+                if not any(str(b[0] or "") == _row_id for b in _active):
+                    return (False, "binding_disabled")
+            return (True, "ready")
+    except Exception as e:  # noqa: BLE001 - 读失败 fail-open，交给建箱失败兜底
+        log.warning(f"sandbox_template_ready probe failed "
+                    f"(provider={_pid} template={_tid}): {e}")
+        return (True, "probe_failed")
+
+
+def sandbox_template_unavailable(provider_id: str, template_id: str, error: str = "") -> int:
+    """收敛失效模板：置 not_found/停用，并停用指向该行的绑定。返回受影响行数。"""
+    from datetime import datetime, timezone
+    _pid = str(provider_id or "").strip()
+    _tid = str(template_id or "").strip()
+    if not _pid or not _tid:
+        return 0
+    _now = datetime.now(timezone.utc).isoformat()
+    _n = 0
+    try:
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            _row = None
+            try:
+                c.execute("SELECT id FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                _row = c.fetchone()
+            except Exception:
+                _row = None
+            try:
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
+                    "last_check_status='not_found', last_check_error=%s, "
+                    "last_check_at=%s, missing_since=%s, updated_at=%s "
+                    "WHERE provider_id=%s AND template_id=%s",
+                    (str(error or "template not found on platform")[:500], _now, _now,
+                     _now, _pid, _tid))
+            except Exception:
+                # 旧库缺 missing_since：只写 enabled/status/error
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
+                    "last_check_status='not_found', last_check_error=%s, "
+                    "last_check_at=%s, updated_at=%s "
+                    "WHERE provider_id=%s AND template_id=%s",
+                    (str(error or "template not found on platform")[:500], _now, _now,
+                     _pid, _tid))
+            _n += int(c.rowcount or 0)
+            if _row and _row[0]:
+                c.execute(
+                    "UPDATE grape_t_engine_template_binding SET status='disabled', "
+                    "updated_at=%s WHERE provider_id=%s AND template_id=%s "
+                    "AND status<>'disabled'", (_now, _pid, str(_row[0])))
+                _n += int(c.rowcount or 0)
+    except Exception as e:  # noqa: BLE001 - 收敛失败只留痕，不阻断回队
+        log.warning(f"sandbox_template_unavailable converge failed "
+                    f"(provider={_pid} template={_tid}): {e}")
+        return 0
+    log.warning(f"sandbox_template_unavailable: provider={_pid} template={_tid} "
+                f"rows={_n} error={(str(error or ''))[:200]}")
+    return _n
+
+
+def engine_provider_template(runtime_id) -> tuple:
+    """runtime_id → (provider_id, engine_type, template_id)；读不到返回空三元组。
+
+    A11：``agent_runtimes`` 归 runtime 域所有，本函数只做兼容委托；真正的读取在
+    ``contracts.sandbox_jobs_contract.engine_provider_template``（实现仍在
+    runtime.public），mgmt 不再持有 runtime 连接。
+    """
+    from src.domains.contracts.sandbox_jobs_contract import engine_provider_template as _impl
+
+    return tuple(_impl(runtime_id) or ("", "", ""))
+
+
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
     """(template_id, provider_id, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
 
@@ -4573,6 +5022,16 @@ def sandbox_template_provider_of(template_id: str) -> tuple:
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
+
+
+def template_policy_for_scope(scope: str):
+    """模板治理策略（按凭据 scope）。runtime 侧只经本入口取策略。
+
+    薄包装：策略表与判定留在 ``mgmt.template_policy``，本函数不复制任何逻辑。
+    """
+    from src.domains.mgmt.template_policy import policy_for_scope as _impl
+
+    return _impl(scope)
 
 
 def engine_sandbox_mode(runtime_id, engine_name: str) -> tuple:
@@ -6312,10 +6771,11 @@ def api_token_insert(user_id, token_sha256: str, name: str, created_at: str,
                      valid_until: str | None = None) -> int:
     """插入用户级 API Key（只存 sha256）；NULL valid_until = 永久。"""
     with _any_cursor(write=True) as c:
+        # MySQL 的 TEXT 不支持字面量 DEFAULT，scopes 必须显式写入（默认公开范围）。
         cur = c.execute(
-            "INSERT INTO api_tokens (user_id, token_sha256, name, created_at, valid_until) "
-            "VALUES (?,?,?,?,?)",
-            (user_id, token_sha256, name, created_at, valid_until or None))
+            "INSERT INTO api_tokens (user_id, token_sha256, name, scopes, created_at, valid_until) "
+            "VALUES (?,?,?,?,?,?)",
+            (user_id, token_sha256, name, '["public"]', created_at, valid_until or None))
         return int(getattr(cur, "lastrowid", 0) or 0)
 
 
@@ -8746,6 +9206,1729 @@ def bot_token_status():
     """repo_bot_status 模块只读代理（runtime 域唯一合法入口，QA A10/F2）。"""
     from src.domains.mgmt import repo_bot_status as _impl
     return _impl
+
+
+def sandbox_provider_governance_by_credential(credential_id: int) -> str:
+    """该 credential 所属 Provider 的模板治理模式（legacy/review）；无行返回 legacy。
+
+    runtime register 用它决定是否强制 device binding；admin 全局 Worker 新 Provider
+    为 review，存量 Provider 为 legacy，避免旧 Worker 重装被 409 拦住。
+    """
+    try:
+        with db_registry.cursor("mgmt") as c:
+            c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
+                      "WHERE credential_id=? LIMIT 1", (credential_id,))
+            row = c.fetchone()
+            pid = str(row[0]) if row else ""
+            if not pid:
+                c.execute("SELECT id FROM grape_t_sandbox_provider_config "
+                          "WHERE runtime_credential_id=?", (credential_id,))
+                row = c.fetchone()
+                pid = str(row[0]) if row else ""
+            if pid:
+                c.execute("SELECT template_governance FROM grape_t_sandbox_provider_config WHERE id=?",
+                          (pid,))
+                row = c.fetchone()
+                return str(row[0] or "legacy") if row else "legacy"
+    except Exception as _e:  # 探测语义：mgmt 无独立 DSN（单库/测试拓扑）→ 回退进程库
+        log.debug(f"sandbox provider governance: mgmt DSN probe failed, fallback: {_e}")
+    # 单库/测试拓扑：mgmt public 无独立 DSN，回退进程库（仅同库时可用）
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c2 = db.cursor()
+            c2.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
+                       "WHERE credential_id=? LIMIT 1", (credential_id,))
+            r2 = c2.fetchone()
+            pid2 = str(r2[0]) if r2 else ""
+            if not pid2:
+                c2.execute("SELECT id FROM grape_t_sandbox_provider_config "
+                           "WHERE runtime_credential_id=?", (credential_id,))
+                r2 = c2.fetchone()
+                pid2 = str(r2[0]) if r2 else ""
+            if not pid2:
+                return "legacy"
+            c2.execute("SELECT template_governance FROM grape_t_sandbox_provider_config WHERE id=?",
+                       (pid2,))
+            r2 = c2.fetchone()
+            return str(r2[0] or "legacy") if r2 else "legacy"
+    except Exception:
+        return "legacy"
+
+
+def update_sandbox_worker_capabilities(credential_id: int, *, worker_version: str = "",
+                                       job_types=None, updated_at: str = "") -> int:
+    """Record a Worker's declared capability snapshot on its provider_workers row.
+
+    Owned by mgmt: runtime heartbeat/claim reach it only through this named
+    primitive (runtime.public.persist_worker_capabilities). Returns the affected
+    row count; 0 means the credential is not bound to any Provider.
+    """
+    import json
+    from datetime import datetime, timezone
+
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        return 0
+    if cid <= 0:
+        return 0
+    declared: list[str] = []
+    for item in (job_types or []):
+        name = str(item or "").strip().lower()
+        if name and name not in declared:
+            declared.append(name)
+    stamp = str(updated_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("UPDATE grape_t_sandbox_provider_workers SET worker_version=?, "
+                  "supported_job_types=?, capabilities_updated_at=? "
+                  "WHERE credential_id=?",
+                  (str(worker_version or "").strip()[:64], json.dumps(declared),
+                   stamp[:64], cid))
+        return int(c.rowcount or 0)
+
+
+# ---------- Worker Probe Jobs (Phase 1: pull/claim/report) ----------
+def _worker_job_contract():
+    """Lazy access to the single source of truth for worker-job contract knobs."""
+    from src.kernel import worker_job_contract as _c
+    return _c
+
+
+def _backfill_legacy_devbox_validation(provider_ids) -> None:
+    """[P1-3] legacy DevBox Provider（validation_status=''）首次参与 claim 时自愈。
+
+    新闸门把 DevBox '' 视为「未校验」而非 valid；存量 Provider 没有任何
+    validate_cred job，若不补种会永久领不到业务 job（升级即停摆）。claim 入口
+    把它们置 pending 并入队 validate_cred（幂等：已有 queued/running 不重复入队），
+    下一轮 Worker 即可领取校验 job、通过后恢复业务派发。Cube 等其他平台不动。
+    """
+    ids = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if not ids:
+        return
+    ph = ",".join("?" * len(ids))
+    try:
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT id, runtime_credential_id FROM grape_t_sandbox_provider_config "
+                      f"WHERE id IN ({ph}) AND COALESCE(platform,'')='devbox' "
+                      "AND COALESCE(validation_status,'')=''", tuple(ids))
+            rows = c.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 补种失败不得阻断 claim 主流程
+        log.warning(f"worker job claim: legacy devbox validation scan failed: {e}")
+        return
+    for pid, cid in rows:
+        pid = str(pid or "")
+        if not pid:
+            continue
+        try:
+            # 与配置变更同一条重开链：pending + 指纹入队 + 旧指纹 job 作废/同指纹去重。
+            info = requeue_provider_validation(pid, int(cid or 0), "legacy_backfill")
+            if info.get("queued"):
+                log.info(f"[worker-job] legacy devbox provider={pid} backfilled to "
+                         f"pending + validate_cred queued "
+                         f"(reason={info.get('reason')})")
+        except Exception as e:  # noqa: BLE001 - 单个 Provider 失败不影响其它
+            log.warning(f"worker job claim: legacy devbox backfill failed provider={pid}: {e}")
+
+
+def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
+                            worker_version: str = "", lease_seconds=None,
+                            platforms=None, max_attempts: int | None = None,
+                            credential_id: int = 0, capabilities=None,
+                            limit: int = 1) -> list:
+    """Atomically claim up to ``limit`` queued worker jobs for the given providers.
+
+    Worker-pull 契约（文档 §10.22 / §10.23；常量唯一来源
+    ``src.kernel.worker_job_contract``）：
+    - ``limit`` clamp 1..100（默认 1）；``lease_seconds`` 是本次租约覆盖
+      （clamp 30..3600，默认 5 × 心跳 = 600s）。
+    - 只投递「能力声明允许」的 job_type：老 Worker（无 capabilities）只能拿到历史
+      类型（probe/health/scan/observe/cleanup）；check_template / kill_sandbox
+      必须显式声明且 worker_version 非空，否则不投递（不是 claim 后判失败）。
+    - 退避未到期（next_attempt_at 在未来）的 job 不投递；attempt 达到
+      max_attempts（行级覆盖，默认 5）的 queued job 直接进 dead_letter，
+      不再空转排队。
+    - Provider 级互斥：同 Provider 已有未过期 running 时跳过（串行执行）。
+    - 资格条件（Provider enabled / 平台校验 / 能力白名单 / 模板）由
+      ``src.domains.mgmt.claim_eligibility`` 的 Specification 组合生成 SQL 片段与
+      参数，与原内联 WHERE 等价（同一事务/锁/limit/退避/互斥语义不变）。模板
+      READY 属入队期约束（设计 §10.7.4），claim 不重复筛模板行——``TemplateReadySpec``
+      参与组合但输出 no-op 谓词并带 reason；retired/disabled 模板绑定 job 的清理
+      与拦截由入队/巡检专项（P2）处理。
+
+    返回 list（可能为空）；空结果的 reason 由调用方用
+    ``worker_job_contract.claim_reason`` 结合 queued 类型给出。
+    """
+    import json as _json
+    import time as _time
+    from src.kernel.otel import current_trace_id, feature_span, traceparent_header
+    _t0 = _time.time()
+    ids = [str(x) for x in (provider_ids or []) if x]
+    if not ids:
+        return []
+    # [P1-3] legacy DevBox '' → 置 pending + 补种 validate_cred（否则升级后
+    # 这些 Provider 既非 valid 又无校验 job，业务永久停摆）。
+    _backfill_legacy_devbox_validation(ids)
+    _ct = _worker_job_contract()
+    _allowed, _cap_reason = _ct.declared_job_types(capabilities, worker_version)
+    if not _allowed:
+        log.info(f"worker job claim filtered: credential={int(credential_id or 0)} "
+                 f"reason={_cap_reason or 'NO_CAPABLE_JOB'}")
+        return []
+    ph = ",".join("?" * len(ids))
+    from datetime import datetime, timedelta, timezone
+    import os
+    try:
+        _default_max = _ct.max_attempts_value(
+            max_attempts if max_attempts is not None
+            else os.environ.get("PROBE_MAX_ATTEMPTS", ""))
+    except Exception:
+        _default_max = _ct.MAX_ATTEMPTS_DEFAULT
+    _lease = _ct.worker_claim_lease_seconds(lease_seconds)
+    _wanted = _ct.claim_limit(limit)
+    _platforms = [str(x) for x in (platforms or []) if x]
+    # 资格条件任一来源（Specification 组合）：能力白名单 ∧
+    # (validate_cred 分支 ∨ 业务分支)，片段/参数由 mgmt 同域模块生成。
+    from src.domains.mgmt.claim_eligibility import claim_eligibility_sql
+    _elig = claim_eligibility_sql(_allowed)
+    _now = datetime.now(timezone.utc).isoformat()
+    jobs: list = []
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        # Requeue jobs whose worker lease expired (crash / lost worker).
+        # [P1-4] legacy running 行的 lease_until 可能是 ''（旧 Worker 包从不写租约）。
+        # 只按 lease 判过期会让这些行永久 running：同 Provider 互斥永不解除，队列
+        # 永久停摆。回退到 claimed_at → started_at → updated_at，且用本次租约窗口
+        # 作为陈旧阈值——刚领取的旧行不会被立刻重排（避免双执行）。
+        _legacy_cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=int(_lease))
+        ).isoformat()
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='queued', claimed_by='', "
+            "claim_credential_id=0, lease_until='', started_at='', updated_at=? "
+            "WHERE provider_id IN (" + ph + ") "
+            "AND status='running' AND ("
+            "(lease_until<>'' AND lease_until < ?) OR "
+            "(lease_until='' AND COALESCE(NULLIF(claimed_at,''), NULLIF(started_at,''), "
+            "NULLIF(updated_at,''), '') < ?))",
+            (_now,) + tuple(ids) + (_now, _legacy_cutoff))
+        # Jobs that exhausted retries must not stay queued forever -> dead_letter.
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='dead_letter', dead_letter_at=?, "
+            "error=CASE WHEN error='' THEN 'job exceeded max attempts' ELSE error END, "
+            "finished_at=?, updated_at=? "
+            "WHERE provider_id IN (" + ph + ") AND status='queued' "
+            "AND attempt >= COALESCE(NULLIF(max_attempts,0), ?)",
+            (_now, _now, _now) + tuple(ids) + (_default_max,))
+    for _slot in range(_wanted):
+        _claimed = False
+        for _ in range(5):
+            with db_registry.cursor_for("mgmt", write=True) as c:
+                _plat_sql, _plat_params = "", []
+                if _platforms:
+                    _plat_sql = " AND p.platform IN (" + ",".join("?" * len(_platforms)) + ")"
+                    _plat_params = list(_platforms)
+                c.execute(
+                    "SELECT j.id, j.provider_id FROM grape_t_sandbox_worker_jobs j "
+                    "JOIN grape_t_sandbox_provider_config p ON p.id=j.provider_id "
+                    f"WHERE j.provider_id IN ({ph}) AND j.status='queued' "
+                    f"AND {_elig['fragment']} "
+                    "AND (j.next_attempt_at IS NULL OR j.next_attempt_at='' "
+                    "     OR j.next_attempt_at<=?) "
+                    "AND j.attempt < COALESCE(NULLIF(j.max_attempts,0), ?)" + _plat_sql +
+                    # 凭据绑定：claim_credential_id>0 的 job 只允许该凭据领取。
+                    " AND (j.claim_credential_id=0 OR j.claim_credential_id=?)"
+                    " AND NOT EXISTS (SELECT 1 FROM grape_t_sandbox_worker_jobs r "
+                    "  WHERE r.provider_id=j.provider_id AND r.status='running' "
+                    "  AND r.lease_until > ?)"
+                    " ORDER BY j.created_at LIMIT 1",
+                    tuple(ids) + tuple(_elig["params"]) + (_now, _default_max,
+                                                          *_plat_params,
+                                                          int(credential_id or 0), _now))
+                row = c.fetchone()
+                if not row:
+                    break
+                job_id = str(row[0])
+                _prov = str(row[1] or "")
+                # P1-7：先锁 Provider 行（MySQL FOR UPDATE；SQLite 用写事务串行化），
+                # 再复核同 provider 是否有未过期 running；避免跨副本双重领取。
+                try:
+                    c.execute("SELECT id FROM grape_t_sandbox_provider_config "
+                              "WHERE id=? FOR UPDATE", (_prov,))
+                except Exception as _fe:
+                    log.debug(f"worker job claim: FOR UPDATE unsupported, rely on write txn: {_fe}")
+                c.execute("SELECT 1 FROM grape_t_sandbox_worker_jobs "
+                          "WHERE provider_id=? AND status='running' AND lease_until > ? "
+                          "AND id<>? LIMIT 1", (_prov, _now, job_id))
+                if c.fetchone():
+                    continue
+                now = datetime.now(timezone.utc)
+                lease = (now + timedelta(seconds=_lease)).isoformat()
+                c.execute(
+                    "UPDATE grape_t_sandbox_worker_jobs SET status='running', claimed_by=?, "
+                    "claim_credential_id=?, claimed_at=?, lease_until=?, started_at=?, "
+                    "attempt=attempt+1, worker_version=?, updated_at=? "
+                    "WHERE id=? AND status='queued' "
+                    "AND (claim_credential_id=0 OR claim_credential_id=?)",
+                    (worker_name, int(credential_id or 0), now.isoformat(), lease,
+                     now.isoformat(), worker_version or "", now.isoformat(), job_id,
+                     int(credential_id or 0)))
+                if int(c.rowcount or 0) != 1:
+                    continue
+                c.execute(
+                    "SELECT id, provider_id, template_db_id, template_ref, status, "
+                    "claimed_by, lease_until, attempt, job_type, claim_credential_id, "
+                    "payload_json FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                    (job_id,))
+                j = c.fetchone()
+                if not j:
+                    continue
+                try:
+                    _raw_payload = j[10] or ""
+                    _payload = _json.loads(_raw_payload or "{}")
+                except Exception:
+                    _payload = {}
+                if not isinstance(_payload, dict):
+                    _payload = {}
+                _trace_id = str(_payload.get("_trace_id") or "")
+                _parent_tp = str(_payload.get("_traceparent") or "")
+                # A13：claim 是 enqueue 的子 span（父上下文来自 payload 的 W3C
+                # traceparent）；同事务把 claim span 的 traceparent 回写 payload，
+                # 让 Worker 执行与 report 继续挂同一条 trace。
+                with feature_span("worker_job.claim", {
+                        "feature": "worker_job", "operation": "claim",
+                        "provider_id": str(j[1] or ""), "job_type": j[8] or "probe",
+                        "job_id": str(j[0]), "trace_id": _trace_id},
+                        traceparent=_parent_tp) as _span:
+                    _span_trace_id = current_trace_id(_span)
+                    if _span_trace_id:
+                        _trace_id = _span_trace_id
+                    _claim_tp = traceparent_header(_span)
+                    if _claim_tp:
+                        _payload["_traceparent"] = _claim_tp
+                        try:
+                            c.execute(
+                                "UPDATE grape_t_sandbox_worker_jobs SET payload_json=?, "
+                                "updated_at=? WHERE id=?",
+                                (_json.dumps(_payload, ensure_ascii=False),
+                                 now.isoformat(), str(j[0])))
+                        except Exception as _te:  # noqa: BLE001 — 埋点失败不改 claim 结果
+                            log.debug(f"worker job claim traceparent write skipped: {_te}")
+                    try:
+                        if _span is not None and _span.is_recording():
+                            _span.set_attribute("trace_id", _trace_id)
+                    except Exception as _e:  # noqa: BLE001
+                        logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
+                    _bump_worker_job_metric(str(j[8] or "probe"), "claimed")
+                    _probe_job_event(c, str(j[0]), str(j[1]), "claimed", worker_name,
+                                     {"attempt": int(j[7] or 0), "lease_until": j[6],
+                                      "worker_version": worker_version or "",
+                                      "trace_id": _trace_id})
+                    log.info(f"[worker-job] claimed job={j[0]} type={j[8] or 'probe'} "
+                             f"provider={j[1]} worker={worker_name or '-'} "
+                             f"trace_id={_trace_id or '-'}")
+                    jobs.append({"job_id": j[0], "provider_id": j[1], "template_db_id": j[2],
+                                 "template_ref": j[3] or "", "status": j[4],
+                                 "payload": _payload,
+                                 "claimed_by": j[5] or "", "lease_until": j[6] or "",
+                                 "attempt": int(j[7] or 0), "job_type": j[8] or "probe",
+                                 "claim_credential_id": int(j[9] or 0)})
+                _claimed = True
+                break
+        if not _claimed:
+            break
+    _record_worker_job_claim(_time.time() - _t0)
+    if jobs:
+        refresh_worker_job_queue_gauge()
+    return jobs
+
+def _apply_credential_validation(provider_id: str, ok: bool, *,
+                                 error: str = "", actor: str = "",
+                                 fingerprint: str = "") -> dict:
+    """把 Worker 的 validate_cred 结论落到 Provider（mgmt 单一写者）。"""
+    from src.domains.mgmt.provider_validation import apply_result
+    return apply_result(str(provider_id), ok=ok, error=error,
+                        source="worker", actor=actor, fingerprint=fingerprint)
+
+
+def _mark_kill_sandbox_ledger(sandbox_id: str, state: str, provider_id: str,
+                              reason: str, now: str) -> int:
+    """kill_sandbox 结论 → runtime 沙箱台账（经跨域契约端口，mgmt 不直写 runtime 表）。
+
+    幂等：runtime 侧只推进 creating/running/kill_failed 的行，已 killed/lost 的终态
+    行不再改写（重复/迟到回报不覆盖既有结论）。写失败向上抛出——调用方据此把 job
+    转失败通道重试，而不是「job 成功、台账没动」。
+    """
+    sid = str(sandbox_id or "").strip()
+    if not sid:
+        return 0
+    from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
+    return int(get_sandbox_origin_port().mark_sandbox_terminal(
+        sid, str(state), now, str(reason)[:500], str(provider_id or ""),
+        terminal_reason=str(reason)) or 0)
+
+
+def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
+                                 payload, now, job_fingerprint, trace_id, job_id):
+    """非 probe job 的业务推进，必须早于 job 终态写入。
+
+    [P1-5] 原实现先写 ``succeeded`` 再做 scan/validate 业务推进：业务动作抛错时
+    job 已终态，重试入口消失，台账/Provider 状态永久不一致。现在业务推进失败会
+    向上抛出，report 把 job 转失败通道（可重试），绝不落 succeeded。
+    """
+    _res = dict(res or {})
+    if job_type == "validate_cred":
+        # 状态机唯一推进口：ok → valid；invalid → invalid。幂等/指纹比对在 apply_result。
+        _vres = _apply_credential_validation(
+            str(provider_id),
+            str(_res.get("status") or "").strip().lower() == "ok",
+            error=str(_res.get("error") or ""),
+            actor=worker_name, fingerprint=job_fingerprint)
+        return {**_res, "validation": _vres}
+    if job_type == "scan":
+        # [P1-3] truncated 快照只能「补/更新看到的」，不得据此判定未出现的模板消失
+        # （否则 >N 模板的 Provider 每次 scan 都误禁用后半段）。
+        _truncated = bool(_res.get("templates_truncated") or _res.get("truncated"))
+        _scan_kw = {"actor": worker_name or "worker-scan"}
+        if _truncated:
+            # 兼容既有调用形状：只有真的截断才追加新 kwarg（完整快照不改变
+            # reconcile 的既有签名契约）。
+            _scan_kw["truncated"] = True
+        _counts = reconcile_sandbox_scan_result(
+            str(provider_id), _res.get("templates") or [], **_scan_kw) or {}
+        # 计数回写 job 行（与 admin 端 _record_scan_counts 同口径）。
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET scan_total=?, scan_done=?, "
+            "scan_failed=?, scan_added=?, scan_disabled=?, scan_updated=?, "
+            "updated_at=? WHERE id=?",
+            (int(_counts.get("scanned") or 0),
+             int(_counts.get("valid") or 0), 0,
+             int(_counts.get("added") or 0),
+             int(_counts.get("disabled") or 0),
+             int(_counts.get("updated") or 0), now, job_id))
+        return {**_res, "scan": _counts, "templates_truncated": _truncated}
+    if job_type == "cleanup":
+        _killed = list(_res.get("killed") or [])
+        _rejected = []
+        if _killed:
+            from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
+            _port = get_sandbox_origin_port()
+            for _sid in _killed:
+                # P1-2：只允许终止本 job/provider 的行；0 行 = 他人/不存在/已终态。
+                _n = _port.mark_sandbox_terminal(
+                    str(_sid), "killed", now,
+                    "probe cleanup killed stale probe",
+                    provider_id=str(provider_id),
+                    terminal_reason="probe_cleanup")
+                if int(_n or 0) <= 0:
+                    _rejected.append(str(_sid))
+        if _rejected:
+            return {**_res, "killed_rejected": _rejected}
+        return _res
+    if job_type == "kill_sandbox":
+        # [P1-1] kill_sandbox 结果必须回写台账（原先只有同步 admin 路由写，
+        # 超时/异步/Worker 重试路径全丢）。succeeded 分支：killed → 台账 killed；
+        # kill_failed（平台未确认销毁）→ kill_failed，交给孤儿清扫重试。
+        _sid = str(_res.get("sandbox_id")
+                   or (payload or {}).get("sandbox_id") or "")
+        _kst = str(_res.get("status") or "").strip().lower()
+        _res["sandbox_id"] = _sid
+        if _kst == "killed":
+            _n = _mark_kill_sandbox_ledger(
+                _sid, "killed", str(provider_id), "worker_kill_succeeded", now)
+            _res["ledger_state"] = "killed" if int(_n or 0) > 0 else ""
+        elif _kst in ("kill_failed", "failed"):
+            _n = _mark_kill_sandbox_ledger(
+                _sid, "kill_failed", str(provider_id), "worker_kill_failed", now)
+            _res["ledger_state"] = "kill_failed" if int(_n or 0) > 0 else ""
+        return _res
+    return _res
+
+
+def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
+                             engines=None, error: str = "", result: dict | None = None,
+                             credential_id: int = 0) -> dict:
+    """Write a claimed worker job result (retry / backoff / dead-letter aware).
+
+    可靠性口径（文档 §10.23）：
+    - 幂等：job 已是终态 → ``idempotent``；非 running → ``ignored``（重复回报不重复计数）；
+    - 失败回报：attempt 在 claim 时已 +1；未超 max_attempts（行级覆盖，默认 5）→
+      ``queued`` + ``next_attempt_at``（5/15/60/300s 退避，封顶 600s）；超限 →
+      ``dead_letter`` + ``dead_letter_at``（等待人工 redrive）；
+    - 不可重试失败（probe 台账缺失 / WORKER_UPGRADE_REQUIRED）→ 直接 ``failed``：
+      旧 Worker 包重试也不会补出台账，需要升级后重新入队；
+    - probe 成功必须有 ``probe:<job_id>`` 台账行（bind_probe_sandbox rowcount>0），
+      mgmt 直连执行路径已删除，这条是唯一成功判据。
+
+    A13：整段 report 包在 ``worker_job.report`` span 里。父上下文优先取 Worker
+    回报里带的 ``result._traceparent``（Worker 执行 span），否则取 job payload 里
+    claim 回写的 traceparent；都没有则新起 root（OTel 未配置时全是 no-op）。
+    """
+    from src.kernel.otel import current_trace_id, feature_span, otel_enabled
+    _payload_tid = _payload_tp = ""
+    if otel_enabled():
+        # 未配置 OTel 时不读 payload：no-op 路径连一次额外 SELECT 都不产生。
+        _payload_tid, _payload_tp = _worker_job_trace_context(job_id)
+    _result_tp = ""
+    if isinstance(result, dict):
+        _result_tp = str(result.get("_traceparent") or "")
+    with feature_span("worker_job.report", {
+            "feature": "worker_job", "operation": "report",
+            "job_id": str(job_id or ""), "trace_id": _payload_tid},
+            traceparent=(_result_tp or _payload_tp)) as _span:
+        try:
+            if _span is not None and _span.is_recording():
+                _span.set_attribute("trace_id",
+                                    current_trace_id(_span) or _payload_tid)
+        except Exception as _e:  # noqa: BLE001 — 埋点失败不改 report 结果
+            logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
+        _out = _report_sandbox_probe_job_impl(
+            job_id, worker_name=worker_name, status=status, engines=engines,
+            error=error, result=result, credential_id=credential_id, _span=_span)
+        try:
+            if _span is not None and _span.is_recording() and isinstance(_out, dict):
+                _span.set_attribute("status", str(_out.get("status") or ""))
+                if _out.get("idempotent"):
+                    _span.set_attribute("idempotent", True)
+                if _out.get("ignored"):
+                    _span.set_attribute("ignored", True)
+        except Exception as _e:  # noqa: BLE001
+            logging.getLogger(__name__).debug("span finalize failed: %s", _e)
+        return _out
+
+
+def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str,
+                                   engines=None, error: str = "", result: dict | None = None,
+                                   credential_id: int = 0, _span=None) -> dict:
+    """report 的业务实现（span 由公开入口 ``report_sandbox_probe_job`` 包裹）。"""
+    import json
+    from datetime import datetime, timezone
+    wanted = str(status or "").strip().lower()
+    if wanted not in ("succeeded", "failed"):
+        raise ValueError("status must be succeeded or failed")
+    _ct = _worker_job_contract()
+    # A：白名单口径不变——只保留 runtime 注册表内的引擎名并去重。
+    from src.domains.contracts.sandbox_jobs_contract import engine_types
+    _engine_types = set(engine_types())
+    names = []
+    for e in (engines or []):
+        name = e.get("engine") if isinstance(e, dict) else e
+        name = (name or "").strip()
+        if name and name in _engine_types and name not in names:
+            names.append(name)
+    now = datetime.now(timezone.utc).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("SELECT provider_id, template_db_id, template_ref, claimed_by, status, job_type, "
+                  "worker_version, claim_credential_id, payload_json, attempt, max_attempts, "
+                  "next_attempt_at "
+                  "FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        row = c.fetchone()
+        if not row:
+            return {}
+        provider_id, template_db_id, template_ref = row[0], row[1], str(row[2] or "")
+        claimed_by, current, job_type = row[3] or "", row[4] or "", str(row[5] or "probe")
+        # A13：provider_id/job_type 只有本函数解析出来；补到 report span 上。
+        try:
+            if _span is not None and _span.is_recording():
+                _span.set_attribute("provider_id", str(provider_id or ""))
+                _span.set_attribute("job_type", job_type)
+        except Exception as _e:  # noqa: BLE001 — 埋点失败不改 report 结果
+            logging.getLogger(__name__).debug("span provider attribute failed: %s", _e)
+        _worker_version = str(row[6] or "")
+        _claim_cid = int(row[7] or 0)
+        _attempt = int(row[9] or 0) if len(row) > 9 else 0
+        _max_attempts = row[10] if len(row) > 10 else None
+        # A13：report 侧从 payload_json 取回 claim 时的 trace_id（无新列）。
+        _trace_id = ""
+        _job_fp = ""
+        _pj: dict = {}
+        try:
+            _raw_payload = row[8] if len(row) > 8 else ""
+            _parsed = json.loads(_raw_payload or "{}")
+            if isinstance(_parsed, dict):
+                _pj = _parsed
+                _trace_id = str(_pj.get("_trace_id") or "")
+                # [P0] claim 时写进 payload 的配置指纹：回报时比对，配置已变 → 结论丢弃。
+                _job_fp = str(_pj.get("config_fingerprint") or "")
+        except Exception:
+            _trace_id = ""
+            _job_fp = ""
+            _pj = {}
+        # [P2-1] 新 job 以 claim_credential_id 为准；旧 job 回退 claimed_by 精确匹配。
+        if _claim_cid > 0:
+            if int(credential_id or 0) != _claim_cid:
+                raise PermissionError("probe job is claimed by another credential")
+        elif claimed_by and worker_name and claimed_by != worker_name:
+            raise PermissionError("probe job is claimed by another worker")
+        if current in ("succeeded", "failed", "cancelled", "dead_letter"):
+            # 重复回报：返回既有终态，不重复计数、不重复退避。
+            return {"job_id": job_id, "status": current, "idempotent": True,
+                    "attempts": _attempt}
+        if current != "running":
+            return {"job_id": job_id, "status": current, "ignored": True,
+                    "attempts": _attempt}
+
+        _res = result if isinstance(result, dict) else {}
+        _ledger_missing = bool(_res.get("ledger_missing"))
+        _non_retryable = _ledger_missing
+        # 非 probe job：成功即终态；失败按可靠性口径进入重试或 DLQ。
+        if job_type != "probe":
+            if wanted == "succeeded":
+                # 校验结论只有 ok/invalid 两种；未知结论不得写成 succeeded 后
+                # 又静默不推进状态（会让 pending 永远 pending）。
+                if job_type == "validate_cred":
+                    _vr = str(_res.get("status") or "").strip().lower()
+                    if _vr not in ("ok", "invalid"):
+                        wanted = "failed"
+                        _non_retryable = True
+                        error = (f"validate_cred result status must be ok/invalid, "
+                                 f"got {_vr or '(empty)'}")[:512]
+            if wanted == "succeeded":
+                # [P1-5] 业务推进先于终态（同一 report 事务边界）：失败则不落
+                # succeeded，交给失败通道重试；否则 job 已终态而业务动作没发生。
+                try:
+                    _res = _advance_worker_job_business(
+                        c, provider_id, job_type, worker_name, _res,
+                        payload=_pj, now=now, job_fingerprint=_job_fp,
+                        trace_id=_trace_id, job_id=job_id)
+                except Exception as _be:  # noqa: BLE001 - 业务失败 → job 可重试
+                    log.warning(f"[worker-job] business advance failed job={job_id} "
+                                f"type={job_type}: {_be}")
+                    error = (f"business advance failed: {_be}")[:512]
+                    wanted = "failed"
+                    _non_retryable = False
+            if wanted == "succeeded":
+                _row_res = {**_res, "_trace_id": _trace_id} if _trace_id else _res
+                c.execute(
+                    "UPDATE grape_t_sandbox_worker_jobs SET status='succeeded', result_json=?, "
+                    "error='', finished_at=?, updated_at=? WHERE id=? AND status='running'",
+                    (json.dumps(_row_res, ensure_ascii=False), now, now, job_id))
+                c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+                _st_row = c.fetchone()
+                if not _st_row or str(_st_row[0] or "") != "succeeded":
+                    return {"job_id": job_id, "status": current, "ignored": True}
+                _record_worker_job_duration(job_id, job_type, "succeeded")
+                _bump_worker_job_metric(job_type, "succeeded")
+                log.info(f"[worker-job] reported job={job_id} type={job_type} "
+                         f"status=succeeded worker={worker_name or '-'} "
+                         f"trace_id={_trace_id or '-'}")
+                _probe_job_event(c, job_id, provider_id, "reported", worker_name,
+                                 {"job_type": job_type, "status": "succeeded",
+                                  "result": _res, "trace_id": _trace_id})
+                if job_type == "validate_cred":
+                    # 状态机唯一推进口：ok → valid/enabled；invalid → invalid/disabled
+                    # + 尽力回收 relay Key（幂等，见 provider_validation.apply_result）。
+                    _vres = _apply_credential_validation(
+                        str(provider_id),
+                        str(_res.get("status") or "").strip().lower() == "ok",
+                        error=str(_res.get("error") or ""),
+                        actor=worker_name, fingerprint=_job_fp)
+                    _res = {**(_res or {}), "validation": _vres}
+                if job_type == "check_template":
+                    # check_template 结果回写模板台账：软入队时这些模板被写成
+                    # last_check_status='queued'，ready 判定只认 ok/ready——不回写就
+                    # 永远进不了建箱。按 job 行上的 template_db_id/template_ref 定位。
+                    try:
+                        _ct_res = _res if isinstance(_res, dict) else {}
+                        _ct_ok = str(_ct_res.get("status") or "").strip().lower() in ("ok", "ready", "valid")
+                        _ct_err = "" if _ct_ok else str(_ct_res.get("error") or "template check failed")[:500]
+                        c.execute(
+                            "SELECT template_db_id, template_ref FROM grape_t_sandbox_worker_jobs "
+                            "WHERE id=?", (job_id,))
+                        _ct_row = c.fetchone() or ("", "")
+                        _ct_db, _ct_ref = str(_ct_row[0] or ""), str(_ct_row[1] or "")
+                        _ct_where = "provider_id=? AND (id=? OR template_id=?)" if _ct_db                             else "provider_id=? AND template_id=?"
+                        _ct_args = ((str(provider_id), _ct_db, _ct_ref) if _ct_db
+                                    else (str(provider_id), _ct_ref))
+                        c.execute(
+                            "UPDATE grape_t_sandbox_templates SET last_check_status=?, "
+                            "last_check_error=?, last_check_at=?, updated_at=? WHERE " + _ct_where,
+                            ("ok" if _ct_ok else "failed", _ct_err, now, now) + _ct_args)
+                    except Exception as _ce:  # noqa: BLE001 - 回写失败不回滚 job 终态
+                        log.warning(f"[worker-job] check_template writeback failed job={job_id}: {_ce}")
+                # scan 的 reconcile + 计数回写只有一处：上面 _advance_worker_job_business
+                # 的 scan 分支（P1-5 业务推进先于终态）。这里原先又跑了一遍，第二次
+                # reconcile 面对「模板已落库」的快照会把 added 重算成 0 并覆盖第一次的
+                # 正确计数；幂等标记用 scan_done>0 也判不出来（0 是合法计数）。
+                # 回归见 tests/mgmt/test_scan_lease_timeout.py::test_report_scan_success_calls_reconcile。
+                if job_type == "cleanup":
+                    _killed = list((_res or {}).get("killed") or [])
+                    _rejected = []
+                    if _killed:
+                        try:
+                            from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
+                            _port = get_sandbox_origin_port()
+                            for _sid in _killed:
+                                try:
+                                    _n = _port.mark_sandbox_terminal(
+                                        str(_sid), "killed", now,
+                                        "probe cleanup killed stale probe",
+                                        provider_id=str(provider_id))
+                                except Exception as _one:
+                                    log.warning(f"cleanup ledger mark failed sid={_sid}: {_one}")
+                                    _n = 0
+                                # P1-2：只允许终止本 job/provider 的行；0 行 = 他人/不存在，
+                                # 不得静默当作已清理。
+                                if int(_n or 0) <= 0:
+                                    _rejected.append(str(_sid))
+                        except Exception as _le:
+                            log.warning(f"cleanup ledger mark failed: {_le}")
+                    if _rejected:
+                        _res = {**(_res or {}), "killed_rejected": _rejected}
+                    return {"job_id": job_id, "provider_id": provider_id,
+                            "job_type": job_type, "status": "succeeded", "result": _res}
+                return {"job_id": job_id, "provider_id": provider_id,
+                        "job_type": job_type, "status": "succeeded", "result": _res}
+            # wanted == failed：退避重试 or 进 DLQ。
+            if job_type == "kill_sandbox":
+                # [P1-1] 失败分支同样回写台账：平台箱状态未确认，落 kill_failed
+                # 交孤儿清扫重试；已 killed 的终态行不会被覆盖。
+                _ksid = str(_res.get("sandbox_id")
+                            or (_pj or {}).get("sandbox_id") or "")
+                try:
+                    _mark_kill_sandbox_ledger(
+                        _ksid, "kill_failed", str(provider_id),
+                        f"kill_sandbox job failed: {error}", now)
+                except Exception as _ke:  # noqa: BLE001 - 台账不可写不阻断 job 终态
+                    log.warning(f"[worker-job] kill_sandbox ledger writeback on failure "
+                                f"missed job={job_id}: {_ke}")
+            return _finish_worker_job_failure(
+                c, job_id, provider_id, job_type, worker_name, error, _res,
+                _attempt, _max_attempts, now, _trace_id,
+                retryable=not _non_retryable, worker_version=_worker_version,
+                template_db_id=template_db_id, job_fingerprint=_job_fp)
+        # ---- probe job ----
+        probe_status = "ok" if wanted == "succeeded" else "failed"
+        if wanted == "succeeded":
+            # 服务端核验：probe 成功的必要证据是 runtime 台账里存在 probe:<job_id> 行。
+            # bind 契约的 UPDATE 必写 observed_at，故 rowcount>0 可作存在性证明；
+            # 0 行 = 数据面从未把创建状态落账 → job 不得 succeeded（UI 不显示成功）。
+            _bound = 0
+            try:
+                from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
+                _bound = int(get_sandbox_origin_port().bind_probe_sandbox(
+                    job_id, str(provider_id), template_ref, names, now) or 0)
+            except Exception as _be:
+                log.warning(f"probe ledger bind failed for {job_id}: {_be}")
+            if _bound <= 0:
+                _ledger_missing = True
+                wanted = "failed"
+                probe_status = "failed"
+                error = (f"probe ledger missing: no sandbox-status recorded for probe job "
+                         f"{job_id}" + (f" ({error})" if error else ""))
+                # [9991 旧包门禁 2026-12-18] claim 后没有台账 = 该 Worker 包还是旧的
+                # （不认识 probe ledger 契约）。能拿到 worker_version 才判升级；拿不到
+                # 只保留 ledger_missing，不臆造版本结论。
+                if _worker_version:
+                    error = (f"WORKER_UPGRADE_REQUIRED: worker package {_worker_version} "
+                             "predates the probe ledger contract; upgrade the Worker "
+                             f"package and re-probe ({error})")[:512]
+        if wanted == "failed":
+            # 台账缺失 = 旧包，重试无意义；其余失败按退避重试。
+            return _finish_worker_job_failure(
+                c, job_id, provider_id, job_type, worker_name, error, _res,
+                _attempt, _max_attempts, now, _trace_id,
+                retryable=not _ledger_missing, worker_version=_worker_version,
+                template_db_id=template_db_id, job_fingerprint=_job_fp,
+                probe_result={"engines": names, "probe_status": "failed",
+                              "ledger_missing": _ledger_missing,
+                              "error_code": ("WORKER_UPGRADE_REQUIRED"
+                                             if (_ledger_missing and _worker_version) else ""),
+                              "worker_version": (_worker_version
+                                                 if (_ledger_missing and _worker_version) else ""),
+                              "_trace_id": _trace_id})
+        # Probe succeeded even with zero engines: the template is probed,
+        # it simply has no usable engine and therefore must not be published.
+        probe_result = {"engines": names, "probe_status": "ok",
+                        "_trace_id": _trace_id}
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='succeeded', result_json=?, error='', "
+            "finished_at=?, updated_at=? WHERE id=? AND status='running'",
+            (json.dumps(probe_result, ensure_ascii=False), now, now, job_id))
+        c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        _st_row = c.fetchone()
+        if not _st_row or str(_st_row[0] or "") != "succeeded":
+            return {"job_id": job_id, "status": current, "ignored": True}
+        _record_worker_job_duration(job_id, job_type, "succeeded")
+        _bump_worker_job_metric(job_type, "succeeded")
+        log.info(f"[worker-job] reported job={job_id} type=probe "
+                 f"status=succeeded worker={worker_name or '-'} "
+                 f"trace_id={_trace_id or '-'}")
+        _probe_job_event(c, job_id, provider_id, "reported", worker_name,
+                         {"status": "succeeded", "probe_status": probe_status,
+                          "engines": names, "trace_id": _trace_id})
+        c.execute(
+            "UPDATE grape_t_sandbox_templates SET engines=?, probe_status=?, "
+            "probe_error='', last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
+            (json.dumps(names, ensure_ascii=False), probe_status, now, now,
+             f"worker:{worker_name or '-'}", template_db_id))
+        return {"job_id": job_id, "provider_id": provider_id,
+                "template_db_id": template_db_id, "status": "succeeded",
+                "probe_status": probe_status, "engines": names}
+
+
+def _finish_worker_job_failure(c, job_id, provider_id, job_type, worker_name, error,
+                               res, attempt, max_attempts, now, trace_id,
+                               *, retryable: bool = True, worker_version: str = "",
+                               template_db_id: str = "",
+                               job_fingerprint: str = "",
+                               probe_result: dict | None = None) -> dict:
+    """失败态落库：未超限 → queued + 退避；超限/不可重试 → failed / dead_letter。
+
+    调用方必须已确认 job 仍为 running（状态机幂等，重复回报不会重复计数）。
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+    _ct = _worker_job_contract()
+    next_status, delay = _ct.retry_decision(attempt, max_attempts, retryable=retryable)
+    if probe_result is not None:
+        _payload = dict(probe_result)
+    else:
+        _payload = {**(res or {})}
+    if trace_id:
+        _payload["_trace_id"] = trace_id
+    _payload["attempt"] = int(attempt or 0)
+    _err = (error or "")[:512]
+    if next_status == "queued":
+        _next = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='queued', claimed_by='', "
+            "claim_credential_id=0, lease_until='', started_at='', "
+            "finished_at='', "
+            "next_attempt_at=?, error=?, result_json=?, updated_at=? "
+            "WHERE id=? AND status='running'",
+            (_next, _err, json.dumps(_payload, ensure_ascii=False), now, job_id))
+        c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        _st = c.fetchone()
+        if not _st or str(_st[0] or "") != "queued":
+            return {"job_id": job_id, "status": "running", "ignored": True}
+        _bump_worker_job_metric(job_type, "retried")
+        _bump_job_retry_metric(job_type)
+        log.warning(f"[worker-job] retry scheduled job={job_id} type={job_type} "
+                    f"attempt={attempt} delay={delay}s trace_id={trace_id or '-'}")
+        _probe_job_event(c, job_id, provider_id, "retry_scheduled", worker_name,
+                         {"job_type": job_type, "attempt": int(attempt or 0),
+                          "delay_seconds": delay, "next_attempt_at": _next,
+                          "error": _err[:200], "trace_id": trace_id})
+        return {"job_id": job_id, "provider_id": provider_id, "job_type": job_type,
+                "status": "queued", "retryable": True, "attempts": int(attempt or 0),
+                "next_attempt_at": _next, "error": _err}
+    # 终态：dead_letter（可重试但超限）或 failed（不可重试）。
+    final = "dead_letter" if retryable else "failed"
+    if final == "dead_letter":
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='dead_letter', dead_letter_at=?, "
+            "finished_at=?, error=?, result_json=?, updated_at=? "
+            "WHERE id=? AND status='running'",
+            (now, now, _err, json.dumps(_payload, ensure_ascii=False), now, job_id))
+        _bump_job_dead_letter_metric(job_type)
+    else:
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='failed', finished_at=?, error=?, "
+            "result_json=?, updated_at=? WHERE id=? AND status='running'",
+            (now, _err, json.dumps(_payload, ensure_ascii=False), now, job_id))
+    c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+    _st = c.fetchone()
+    if not _st or str(_st[0] or "") != final:
+        return {"job_id": job_id, "status": "ignored", "ignored": True}
+    _bump_worker_job_metric(job_type, final)
+    _record_worker_job_duration(job_id, job_type, final)
+    log.warning(f"[worker-job] {final} job={job_id} type={job_type} "
+                f"attempt={attempt} worker={worker_name or '-'} "
+                f"trace_id={trace_id or '-'} error={_err[:200]}")
+    _probe_job_event(c, job_id, provider_id, final, worker_name,
+                     {"job_type": job_type, "attempt": int(attempt or 0),
+                      "error": _err[:200], "trace_id": trace_id})
+    if job_type == "probe":
+        _not_found = ("not found" in _err.lower() or "404" in _err.lower())
+        c.execute(
+            "UPDATE grape_t_sandbox_templates SET probe_status='failed', probe_error=?, "
+            "source_status=CASE WHEN ? THEN 'missing' ELSE source_status END, "
+            "last_probe_at=?, updated_at=?, updated_by=?, "
+            "review_status=CASE WHEN review_status='published' THEN 'draft' ELSE review_status END, "
+            "enabled=CASE WHEN review_status='published' THEN 0 ELSE enabled END WHERE id=?",
+            (_err or "worker probe failed", 1 if _not_found else 0,
+             now, now, f"worker:{worker_name or '-'}", template_db_id))
+    if job_type == "validate_cred":
+        # [P0] 终态失败必须落可见错误态：否则 Provider 永远 pending/validating，
+        # 页面无从发现 job 已死，也没有 redrive 线索。同一游标/事务落库。
+        try:
+            from src.domains.mgmt.provider_validation import note_job_terminal_failure
+            note_job_terminal_failure(c, str(provider_id), error=_err, now=now,
+                                      attempts=int(attempt or 0),
+                                      fingerprint=job_fingerprint)
+        except Exception as _ve:  # noqa: BLE001 - 标注失败不得吞掉 job 终态
+            log.warning(f"[worker-job] validate_cred terminal state note failed "
+                        f"provider={provider_id}: {_ve}")
+    return {"job_id": job_id, "provider_id": provider_id, "job_type": job_type,
+            "status": final, "retryable": False, "attempts": int(attempt or 0),
+            "dead_letter_at": now if final == "dead_letter" else "", "error": _err}
+
+def sandbox_probe_job_provider(job_id: str) -> dict:
+    """Server-derived job ownership; never trust the worker-supplied provider id."""
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT provider_id, template_db_id, claimed_by, status, "
+                  "claim_credential_id FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        row = c.fetchone()
+        if not row:
+            return {}
+        return {"provider_id": row[0], "template_db_id": row[1],
+                "claimed_by": row[2] or "", "status": row[3] or "",
+                "claim_credential_id": int(row[4] or 0)}
+
+
+def sandbox_probe_job_context(job_id: str) -> dict:
+    """Server-authored probe job identity for write authorization.
+
+    Returns provider_id/template_ref/template_name/status for the job (mgmt-owned).
+    Never trusts worker-supplied provider/template. ``{}`` when the job does not
+    exist — callers must fail closed.
+    """
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(
+            "SELECT j.provider_id, j.template_db_id, j.template_ref, j.status, "
+            "COALESCE(t.name, ''), j.claimed_by, j.claim_credential_id "
+            "FROM grape_t_sandbox_worker_jobs j "
+            "LEFT JOIN grape_t_sandbox_templates t ON t.id = j.template_db_id "
+            "WHERE j.id = ?", (str(job_id),))
+        row = c.fetchone()
+        if not row:
+            return {}
+    return {"provider_id": str(row[0] or ""), "template_db_id": str(row[1] or ""),
+            "template_ref": str(row[2] or ""), "status": str(row[3] or ""),
+            "template_name": str(row[4] or ""), "claimed_by": str(row[5] or ""),
+            "claim_credential_id": int(row[6] or 0)}
+
+
+def renew_sandbox_probe_job(job_id: str, *, worker_name: str,
+                            lease_seconds: int = 600, credential_id: int = 0) -> dict:
+    """Extend a running probe lease; only the current claimant may renew.
+
+    [P2-1] 新 job 以 ``claim_credential_id`` 比对；旧 job（该列为 0）只允许
+    ``claimed_by`` 与 worker_name 精确匹配，绝不按 provider 兜底放宽。
+    """
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    lease = (now + timedelta(seconds=max(30, int(lease_seconds or 600)))).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("SELECT claimed_by, claim_credential_id, status "
+                  "FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        _ident = c.fetchone()
+        if not _ident:
+            return {}
+        _claimed_by, _claim_cid, _status = (str(_ident[0] or ""),
+                                            int(_ident[1] or 0), str(_ident[2] or ""))
+        if _status != "running":
+            return {}
+        if _claim_cid > 0:
+            if int(credential_id or 0) != _claim_cid:
+                raise PermissionError("probe job is claimed by another credential")
+        elif _claimed_by and worker_name and _claimed_by != str(worker_name):
+            raise PermissionError("probe job is claimed by another worker")
+        c.execute("UPDATE grape_t_sandbox_worker_jobs SET lease_until=?, updated_at=? "
+                  "WHERE id=? AND status='running' AND claimed_by=?",
+                  (lease, now.isoformat(), job_id, worker_name))
+        if int(c.rowcount or 0) != 1:
+            return {}
+        c.execute("SELECT provider_id FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        _row = c.fetchone()
+        _probe_job_event(c, job_id, (_row[0] if _row else ""), "heartbeat", worker_name,
+                         {"lease_until": lease})
+        return {"job_id": job_id, "lease_until": lease}
+
+
+
+def _probe_job_event(c, job_id: str, provider_id: str, action: str,
+                     worker: str = "", detail: dict | None = None) -> None:
+    """Best-effort audit event; never break claim/report on event write failure."""
+    try:
+        import json
+        from datetime import datetime, timezone
+        from src.kernel.sandbox_uid import new_row_uid
+        c.execute(
+            "INSERT INTO grape_t_sandbox_worker_job_events "
+            "(id, job_id, provider_id, action, worker, detail_json, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (new_row_uid(), job_id, str(provider_id or ""), action[:32],
+             str(worker or "")[:191],
+             json.dumps(detail or {}, ensure_ascii=False)[:4000],
+             datetime.now(timezone.utc).isoformat()))
+    except Exception as e:  # noqa: BLE001 - audit is best-effort
+        log.warning(f"probe job event write failed: {e}")
+
+
+
+def acquire_probe_claim_slot(credential_id: int, min_interval_sec: float = 2.0) -> dict:
+    """DB-backed cross-replica claim rate limit（纯派生，不建表）。
+
+    口径（同 key / 同窗口 / 同 limit）：
+    - key = 凭据（``claim_credential_id``），不是 Provider。
+    - window = ``min_interval_sec``（调用方 ``PROBE_CLAIM_MIN_INTERVAL_SEC``，默认 2s）。
+    - limit = ``PROBE_CLAIM_MAX_PER_WINDOW``（默认 1，与原限速表“一凭据一窗口
+      最多一次”同语义）。
+
+    判据完全来自 ``grape_t_sandbox_worker_jobs`` 的 claim 事实：
+    窗口内 ``claim_credential_id=? AND claimed_at>cutoff`` 的行数就是已用槽位；
+    每次 claim 都在同一事务里写 ``claimed_at``/``claim_credential_id``
+    （见 ``claim_sandbox_probe_job`` 的 UPDATE），时间用服务端 UTC。
+    不建表、不加列；走索引 ``idx_worker_jobs_claimed_at(claim_credential_id,
+    claimed_at)``。COUNT 后 claim 存在极窄竞争窗口（与原表读改写同级）；
+    真正的双领由 claim 的行条件更新兜底。读失败 fail-open 并留 warning。
+    Returns {"allowed": bool, "retry_after": int}.
+    """
+    import os
+    from datetime import datetime, timedelta, timezone
+    try:
+        interval = max(0.0, float(min_interval_sec or 0))
+    except Exception:
+        interval = 2.0
+    try:
+        limit = max(1, int(os.environ.get("PROBE_CLAIM_MAX_PER_WINDOW", "1") or "1"))
+    except Exception:
+        limit = 1
+    if interval <= 0:
+        return {"allowed": True, "retry_after": 0}
+    now = datetime.now(timezone.utc)  # 服务端时间，不用客户端
+    cutoff_s = (now - timedelta(seconds=interval)).isoformat()
+    _cid = int(credential_id)
+    try:
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            c.execute("SELECT COUNT(*), MIN(claimed_at) "
+                      "FROM grape_t_sandbox_worker_jobs "
+                      "WHERE claim_credential_id=? AND claimed_at<>'' AND claimed_at>?",
+                      (_cid, cutoff_s))
+            row = c.fetchone() or (0, None)
+            used = int(row[0] or 0)
+            if used < limit:
+                return {"allowed": True, "retry_after": 0}
+            retry = max(1, int(interval))
+            try:
+                oldest = datetime.fromisoformat(str(row[1] or ""))
+                retry = max(1, int(interval - (now - oldest).total_seconds()) + 1)
+            except (TypeError, ValueError) as _te:
+                retry = max(1, int(interval))
+                log.debug(f"probe claim rate retry_after parse skipped: {_te}")
+            return {"allowed": False, "retry_after": retry}
+    except Exception as e:  # noqa: BLE001 - fail-open on infra read failure
+        log.warning(f"probe claim rate DB check failed: {e}")
+        return {"allowed": True, "retry_after": 0}
+
+
+def purge_sandbox_worker_job_events(retention_days: int = 30) -> int:
+    """Delete old worker job audit events; called with process-local throttling."""
+    from datetime import datetime, timedelta, timezone
+    try:
+        days = max(1, int(retention_days or 30))
+    except Exception:
+        days = 30
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("DELETE FROM grape_t_sandbox_worker_job_events WHERE created_at < ?", (cutoff,))
+        return int(c.rowcount or 0)
+
+
+def purge_sandbox_scan_jobs(retention_days: int = 30) -> int:
+    """Delete terminal scan job rows older than ``retention_days`` (A7).
+
+    scan job 是 worker_jobs 里 ``job_type='scan'`` 的行：保留期清理只作用于终态
+    （succeeded / failed）；queued / running 永不按时间删——它们先由
+    ``_expire_stale_scan_jobs`` 判 failed，再进入本清理。终态集合显式钉死，
+    避免未来新增中间态被静默当终态清掉。
+    调用方负责进程内节流（见 ``global_workers_templates._maybe_purge_scan_jobs``）。
+    """
+    from datetime import datetime, timedelta, timezone
+    try:
+        days = max(1, int(retention_days or 30))
+    except Exception:
+        days = 30
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("DELETE FROM grape_t_sandbox_worker_jobs "
+                  "WHERE job_type='scan' AND status IN ('succeeded','failed') "
+                  "AND created_at < ?", (cutoff,))
+        return int(c.rowcount or 0)
+
+
+
+def sandbox_probe_origin(job_id: str, provider_id: str = "") -> dict:
+    """Resolve an opaque probe job id to server-side origin (type/template/engine).
+
+    The worker only sends the opaque job id; type/template/engine are derived
+    here, never trusted from the data plane.
+    """
+    import json
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT id, provider_id, template_ref, template_db_id, job_type, status, "
+                  "result_json FROM grape_t_sandbox_worker_jobs WHERE id=?", (str(job_id),))
+        row = c.fetchone()
+    if not row:
+        return {}
+    if str(provider_id or "") not in ("", "0") and str(row[1] or "") != str(provider_id):
+        return {}
+    engines = []
+    try:
+        _res = json.loads(row[6] or "{}") if isinstance(row[6], (str, bytes)) else (row[6] or {})
+        engines = list((_res or {}).get("engines") or [])
+    except Exception as _pe:  # 探测语义：result_json 坏串按无引擎收口
+        log.debug(f"probe origin: result_json unparsable, engines=[]: {_pe}")
+    return {"origin_kind": "probe", "origin_job_id": str(row[0]),
+            "template_id": str(row[2] or ""), "template_db_id": str(row[3] or ""),
+            "job_type": str(row[4] or ""), "status": str(row[5] or ""),
+            "engine_type": str(engines[0].get("engine") if engines and isinstance(engines[0], dict) else (engines[0] if engines else "") or "")}
+
+
+def list_active_sandbox_worker_jobs(provider_id: str, job_type: str = "") -> list:
+    """Active (queued/running) management jobs for a provider, for dedupe."""
+    _sql = ("SELECT id, job_type FROM grape_t_sandbox_worker_jobs "
+            "WHERE provider_id=? AND status IN ('queued','running')")
+    _args = [provider_id]
+    if job_type:
+        _sql += " AND job_type=?"
+        _args.append(str(job_type)[:16])
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(_sql, tuple(_args))
+        return [(str(r[0]), str(r[1] or "")) for r in (c.fetchall() or [])]
+
+
+def purge_terminal_sandbox_worker_jobs(retention_days: int = 90,
+                                       dry_run: bool = True) -> dict:
+    """清理过期 sandbox worker job 台账（仅 succeeded/failed/cancelled）。
+
+    活跃 queued/running 永不删除；默认 dry-run，返回将删/已删数量。表归 mgmt
+    （控制面台账），SQL 只在本域一份；runtime.public 的同名管理入口转发到这里，
+    调用方与返回结构不变。
+    """
+    from datetime import datetime, timedelta, timezone
+    _days = max(1, int(retention_days or 90))
+    _cut = (datetime.now(timezone.utc) - timedelta(days=_days)).isoformat()
+    _where = ("WHERE status IN ('succeeded','failed','cancelled') "
+              "AND COALESCE(NULLIF(finished_at,''), updated_at) < ?")
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs " + _where, (_cut,))
+        _would = int((c.fetchone() or [0])[0] or 0)
+        _deleted = 0
+        if not dry_run and _would:
+            c.execute("DELETE FROM grape_t_sandbox_worker_jobs " + _where, (_cut,))
+            _deleted = int(c.rowcount or 0)
+    return {"retention_days": _days, "cutoff": _cut, "dry_run": bool(dry_run),
+            "would_delete": _would, "deleted": _deleted}
+
+
+# ── A13 观测接入：Worker 拉取式管理任务 ─────────────────────────────────────
+# 指标 grape_sandbox_worker_jobs_total{job_type,status}：job_type 与台账同口径
+# （按 16 字符截断），status = enqueued / succeeded / failed；终态与入队分开计数，
+# 二者比率即「丢单率」。
+# 不变量：指标失败绝不阻断主流程——惰性注册、缺 prometheus_client 降级 None、
+# 递增异常只 debug。锚点复用同一 Counter 避免 DuplicateTimeseries；不复用
+# obs_counter 是因为它在 runtime 域内部，mgmt 直连即新增跨域引用。
+# 注：job 计数的收集器唯一定义在 src/kernel/sandbox_worker_metrics.py，本域不再
+# 自建 Counter（早期自建版与 kernel 同名注册冲突，ValueError 被吞后所有调用点
+# 静默 no-op）。`_bump_worker_job_metric` 直接委托 kernel `record_job_event`。
+
+
+def _bump_worker_job_metric(job_type: str, status: str) -> None:
+    """A13：worker job 计数（enqueued/claimed/succeeded/failed/...），失败只留痕。"""
+    try:
+        from src.kernel import sandbox_worker_metrics as _swm
+
+        _swm.record_job_event(job_type, status)
+    except Exception as _e:  # noqa: BLE001 - 指标失败绝不影响主流程
+        log.debug(f"worker job metric skipped ({job_type}/{status}): "
+                  f"{type(_e).__name__}: {_e}")
+
+
+_JOB_QUEUE_GAUGE = "grape_sandbox_worker_jobs_queued"
+_JOB_CLAIM_HIST = "grape_sandbox_worker_job_claim_seconds"
+_JOB_DURATION_HIST = "grape_sandbox_worker_job_duration_seconds"
+_JOB_RETRY_COUNTER = "grape_sandbox_job_retries_total"
+_JOB_DLQ_COUNTER = "grape_sandbox_job_dead_letter_total"
+_worker_job_extra_metrics: dict = {}
+_worker_job_extra_lock = threading.Lock()
+
+
+def _worker_job_extra_metric(name, kind):
+    """惰性注册并缓存额外 job 指标（失败返回 None，绝不抛）。"""
+    with _worker_job_extra_lock:
+        if name in _worker_job_extra_metrics:
+            return _worker_job_extra_metrics[name]
+        obj = None
+        try:
+            from prometheus_client import Counter as _Counter
+            from prometheus_client import Gauge as _Gauge
+            from prometheus_client import Histogram as _Histogram
+
+            from src.domains.insight import public as _ins_pub
+            _registry = _ins_pub.prometheus_registry()
+            _anchor = getattr(_registry, "_grape_worker_job_extra", None)
+            if _anchor is None:
+                _anchor = {}
+                setattr(_registry, "_grape_worker_job_extra", _anchor)
+            obj = _anchor.get(name)
+            if obj is None:
+                # a13 的 kernel 收集器可能已在同一 registry 注册同名指标；重复注册会让
+                # /metrics 抛 DuplicateTimeseries（整包导不出）。注册点唯一在 kernel，
+                # 这里优先复用现成收集器，而不是再建一个。
+                obj = (getattr(_registry, "_names_to_collectors", None) or {}).get(name)
+            if obj is None:
+                if kind == "gauge":
+                    obj = _Gauge(name, "Sandbox worker jobs queued by job_type (A13/§10.23).",
+                                 ["job_type"], registry=_registry)
+                elif kind == "histogram":
+                    obj = _Histogram(name, "Sandbox worker job timing (A13/§10.23).",
+                                     ["job_type", "status"], registry=_registry,
+                                     buckets=(0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800))
+                else:
+                    obj = _Counter(name, "Sandbox worker job retries/dead-letters (A13/§10.23).",
+                                   ["job_type"], registry=_registry)
+                _anchor[name] = obj
+        except Exception as _e:  # noqa: BLE001 - 指标不可用绝不阻断任务
+            obj = None
+            log.debug(f"worker job metric {name} unavailable: {type(_e).__name__}: {_e}")
+        _worker_job_extra_metrics[name] = obj
+        return obj
+
+
+def refresh_worker_job_queue_gauge() -> None:
+    """刷新 queued 深度 gauge（按 job_type）；失败只留痕。"""
+    try:
+        g = _worker_job_extra_metric(_JOB_QUEUE_GAUGE, "gauge")
+        if g is None:
+            return
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT job_type, COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                      "WHERE status='queued' GROUP BY job_type")
+            rows = c.fetchall() or []
+        for job_type, count in rows:
+            g.labels(job_type=str(job_type or "probe")[:16]).set(int(count or 0))
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"worker job queue gauge skipped: {type(_e).__name__}: {_e}")
+
+
+def sandbox_worker_job_snapshot() -> list:
+    """A13/§10.23：抓取侧队列快照 —— 按 job_type 的 queued / lease_expired 计数。
+
+    只用台账既有列（status / job_type / lease_until），不扫 payload；
+    异常上抛，由 ``collect_sandbox_worker_job_metrics`` 统一吞掉并留痕。
+    """
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(
+            "SELECT job_type, "
+            "SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END) AS queued, "
+            "SUM(CASE WHEN status='running' AND lease_until IS NOT NULL "
+            "         AND lease_until <> '' AND lease_until < ? THEN 1 ELSE 0 END) "
+            "AS lease_expired "
+            "FROM grape_t_sandbox_worker_jobs GROUP BY job_type", (now,))
+        rows = c.fetchall() or []
+    return [{"job_type": str(r[0] or "unknown"), "queued": int(r[1] or 0),
+             "lease_expired": int(r[2] or 0)} for r in rows]
+
+
+def refresh_sandbox_worker_job_gauges() -> None:
+    """A13/§10.23：抓取时把队列深度 / 过期租约写进 kernel 指标（失败只留痕）。
+
+    注册点唯一在 ``src.kernel.sandbox_worker_metrics.install``；这里只做
+    DB → ``set_queue_depth`` / ``set_lease_expired`` 的接线，绝不自行创建
+    collector（同名重复注册会让 /metrics 整包 500）。
+    """
+    try:
+        from src.kernel import sandbox_worker_metrics as _metrics
+        for row in sandbox_worker_job_snapshot() or []:
+            _metrics.set_queue_depth(row.get("job_type"), row.get("queued"))
+            _metrics.set_lease_expired(row.get("job_type"), row.get("lease_expired"))
+    except Exception as _e:  # noqa: BLE001 - 采样失败不得拖垮 /metrics
+        log.debug(f"worker job gauges refresh skipped: {type(_e).__name__}: {_e}")
+
+
+def _record_worker_job_claim(seconds: float) -> None:
+    """claim 往返耗时；收集器唯一定义在 kernel（标签 ["job_type"]）。"""
+    try:
+        from src.kernel import sandbox_worker_metrics as _swm
+
+        _swm.observe_claim("claim", seconds)
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"worker job claim histogram skipped: {_e}")
+
+
+def _record_worker_job_duration(job_id: str, job_type: str, status: str) -> None:
+    """claim(stated_at) → report 的耗时直方图；读不到 started_at 时跳过。"""
+    try:
+        h = _worker_job_extra_metric(_JOB_DURATION_HIST, "histogram")
+        if h is None:
+            return
+        from datetime import datetime, timezone
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT started_at FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+            row = c.fetchone()
+        raw = str((row or [""])[0] or "")
+        if not raw:
+            return
+        _started = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if _started.tzinfo is None:
+            _started = _started.replace(tzinfo=timezone.utc)
+        secs = (datetime.now(timezone.utc) - _started).total_seconds()
+        h.labels(job_type=str(job_type or "probe")[:16],
+                 status=str(status or "")[:16]).observe(max(0.0, secs))
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"worker job duration histogram skipped: {_e}")
+
+
+def _bump_job_retry_metric(job_type: str) -> None:
+    try:
+        cnt = _worker_job_extra_metric(_JOB_RETRY_COUNTER, "counter")
+        if cnt is not None:
+            cnt.labels(job_type=str(job_type or "probe")[:16]).inc()
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"job retry metric skipped: {_e}")
+
+
+def _bump_job_dead_letter_metric(job_type: str) -> None:
+    try:
+        cnt = _worker_job_extra_metric(_JOB_DLQ_COUNTER, "counter")
+        if cnt is not None:
+            cnt.labels(job_type=str(job_type or "probe")[:16]).inc()
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"job dead-letter metric skipped: {_e}")
+
+
+def new_worker_job_trace_id() -> str:
+    """A13：worker job 的兜底 trace_id（16 hex，仅在 OTel 未启用/span 无效时使用）。
+
+    OTel 已配置时由 ``enqueue_sandbox_worker_job`` 用真实 span 的 32 hex trace id
+    覆盖本值，并把 W3C ``traceparent`` 写进 ``payload_json._traceparent``；未配置
+    时这里保证日志/结果仍有一个可核对的 ID（no-op 不得影响主流程）。
+    """
+    return uuid.uuid4().hex[:16]
+
+
+def _worker_job_trace_context(job_id: str) -> tuple[str, str]:
+    """读 job payload 里的 (trace_id, traceparent)，供 report 侧恢复父上下文。
+
+    只读 payload_json 一列；表/列缺失或 JSON 非法一律返回 ("", "")——A13 埋点
+    失败绝不能挡住 report。返回值里的 traceparent 是裸 W3C 头值。
+    """
+    try:
+        import json as _json
+        with db_registry.cursor_for("mgmt") as _c:
+            _c.execute("SELECT payload_json FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                       (job_id,))
+            _row = _c.fetchone()
+        _payload = _json.loads((_row[0] if _row else "") or "{}")
+        if not isinstance(_payload, dict):
+            return "", ""
+        return (str(_payload.get("_trace_id") or ""),
+                str(_payload.get("_traceparent") or ""))
+    except Exception:  # noqa: BLE001 — 埋点失败 fail-open
+        return "", ""
+
+
+def enqueue_sandbox_worker_job(provider_id: str, job_type: str, created_by: str = "",
+                               template_ref: str = "", payload: dict | None = None,
+                               claim_credential_id: int = 0,
+                               dedupe_active: bool = False) -> str:
+    """Queue a management job for a worker (health/scan); no control-plane Cube call.
+
+    ``claim_credential_id`` > 0 表示「该 job 只允许这张凭据（这台 Worker）claim」，
+    默认 0 = 不限定（历史 job 语义不变）。
+
+    ``dedupe_active`` = True 时同 provider/job_type 已有 queued/running 行则复用其 id
+    （INSERT ... WHERE NOT EXISTS 与入队同事务，跨副本也不会建出两条活跃行）。
+
+    A13：入队是这条 trace 的根 span（``worker_job.enqueue``）。OTel 已配置时用
+    span 的真实 trace id 覆盖 ``_trace_id``，并把 W3C traceparent 写进
+    ``payload_json._traceparent``；未配置时 span=no-op，仅保留 16 hex 兜底 ID。
+    """
+    import json
+    from datetime import datetime, timezone
+    from src.kernel.otel import current_trace_id, feature_span, traceparent_header
+    from src.kernel.sandbox_uid import new_row_uid
+    jid = new_row_uid()
+    now = datetime.now(timezone.utc).isoformat()
+    _job_type = str(job_type or "probe").strip().lower()[:16]
+    from src.kernel.worker_job_contract import ALL_JOB_TYPES
+    if _job_type not in ALL_JOB_TYPES:
+        raise ValueError(f"unknown sandbox worker job_type: {_job_type!r}")
+    _payload = dict(payload or {})
+    _trace_id = new_worker_job_trace_id()
+    with feature_span("worker_job.enqueue", {
+            "feature": "worker_job", "operation": "enqueue",
+            "provider_id": str(provider_id or ""), "job_type": _job_type,
+            "job_id": jid}) as _span:
+        _span_trace_id = current_trace_id(_span)
+        if _span_trace_id:
+            _trace_id = _span_trace_id
+        _payload["_trace_id"] = _trace_id
+        _traceparent = traceparent_header(_span)
+        if _traceparent:
+            _payload["_traceparent"] = _traceparent
+        try:
+            if _span is not None and _span.is_recording():
+                _span.set_attribute("trace_id", _trace_id)
+        except Exception as _e:  # noqa: BLE001
+            logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            if dedupe_active:
+                c.execute(
+                    "INSERT INTO grape_t_sandbox_worker_jobs "
+                    "(id, provider_id, template_db_id, template_ref, status, created_by, "
+                    "created_at, updated_at, job_type, payload_json, claim_credential_id) "
+                    "SELECT ?,?,?,?,?,?,?,?,?,?,? FROM (SELECT 1) AS _one WHERE NOT EXISTS ("
+                    "SELECT 1 FROM grape_t_sandbox_worker_jobs WHERE provider_id=? "
+                    "AND job_type=? AND status IN ('queued','running'))",
+                    (jid, provider_id, "", str(template_ref or ""), "queued",
+                     created_by or "admin", now, now, _job_type,
+                     json.dumps(_payload, ensure_ascii=False),
+                     int(claim_credential_id or 0), provider_id, _job_type))
+                if int(c.rowcount or 0) != 1:
+                    c.execute("SELECT id FROM grape_t_sandbox_worker_jobs "
+                              "WHERE provider_id=? AND job_type=? "
+                              "AND status IN ('queued','running') "
+                              "ORDER BY created_at DESC LIMIT 1", (provider_id, _job_type))
+                    _row = c.fetchone()
+                    return str(_row[0]) if _row else ""
+            else:
+                c.execute("INSERT INTO grape_t_sandbox_worker_jobs "
+                          "(id, provider_id, template_db_id, template_ref, status, created_by, "
+                          "created_at, updated_at, job_type, payload_json, claim_credential_id) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                          (jid, provider_id, "", str(template_ref or ""), "queued",
+                           created_by or "admin", now, now, _job_type,
+                           json.dumps(_payload, ensure_ascii=False),
+                           int(claim_credential_id or 0)))
+    # A13：入队即计数（job_type/enqueued）；指标失败绝不回滚已入队 job。
+    _bump_worker_job_metric(_job_type, "enqueued")
+    refresh_worker_job_queue_gauge()
+    log.info(f"[worker-job] enqueued job={jid} type={_job_type} "
+             f"provider={provider_id} trace_id={_trace_id}")
+    return jid
+
+
+def get_sandbox_worker_job(job_id: str) -> dict:
+    with db_registry.cursor_for("mgmt") as c:
+        try:
+            c.execute("SELECT id, provider_id, status, result_json, error, claimed_by, "
+                      "job_type, created_at, updated_at, attempt, max_attempts, "
+                      "next_attempt_at, dead_letter_at, lease_until, started_at, finished_at, "
+                      "worker_version, payload_json, claim_credential_id "
+                      "FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                      (job_id,))
+            row = c.fetchone()
+        except Exception:
+            # 兼容未迁移旧库（缺 payload_json/claim_credential_id 列）：基础列照常可读。
+            c.execute("SELECT id, provider_id, status, result_json, error, claimed_by, "
+                      "job_type, created_at, updated_at, attempt, max_attempts, "
+                      "next_attempt_at, dead_letter_at, lease_until, started_at, finished_at, "
+                      "worker_version FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                      (job_id,))
+            row = c.fetchone()
+        if not row:
+            return {}
+        import json
+        try:
+            result = json.loads(row[3] or "{}")
+        except Exception:
+            result = {}
+        try:
+            payload = json.loads(row[17] or "{}") if len(row) > 17 else {}
+        except Exception:
+            payload = {}
+        return {"job_id": row[0], "provider_id": row[1], "status": row[2] or "",
+                "result": result, "error": row[4] or "", "claimed_by": row[5] or "",
+                "job_type": row[6] or "probe", "created_at": row[7] or "",
+                "updated_at": row[8] or "", "attempts": int(row[9] or 0),
+                "max_attempts": int(row[10] or 0) if len(row) > 10 else 0,
+                "next_attempt_at": (row[11] or "") if len(row) > 11 else "",
+                "dead_letter": str(row[2] or "") == "dead_letter",
+                "dead_letter_at": (row[12] or "") if len(row) > 12 else "",
+                "lease_until": (row[13] or "") if len(row) > 13 else "",
+                "started_at": (row[14] or "") if len(row) > 14 else "",
+                "finished_at": (row[15] or "") if len(row) > 15 else "",
+                "worker_version": (row[16] or "") if len(row) > 16 else "",
+                "payload": payload if isinstance(payload, dict) else {},
+                "claim_credential_id": (int(row[18] or 0) if len(row) > 18 else 0)}
+
+def run_sandbox_worker_job(provider_id: str, job_type: str, created_by: str = "",
+                           timeout_sec: int = 120, template_ref: str = "",
+                           payload: dict | None = None, *,
+                           reply_wait_sec: int | None = None,
+                           pending_on_timeout: bool = False) -> dict:
+    """Queue a management job and wait for the Worker result (control-plane no Cube API).
+
+    A4：**请求内等待**与 **job 自身超时**解耦。
+    - ``reply_wait_sec``：请求线程最多等多久（默认 ``WORKER_SYNC_REPLY_WAIT_SEC``=5s）；
+      它是请求侧上界，不是 job 的存活期——job 仍在队列/租约里按 ``timeout_sec`` 跑。
+    - ``pending_on_timeout=True``：等满上界仍无回执时不判失败，返回
+      ``{"ok": True, "pending": True, "status": "queued", "job_id": ...,
+      "reason": "WORKER_REPLY_PENDING"}``，由调用方以 additive 字段回 200，
+      前端按 job_id 轮询（契约零破坏：状态码与字段名都不变）。
+    - 默认（``pending_on_timeout=False``）保持既有语义：超时返回 ok=False。
+    """
+    import time
+    jid = enqueue_sandbox_worker_job(provider_id, job_type, created_by,
+                                     template_ref=template_ref, payload=payload)
+    _job_timeout = max(5, int(timeout_sec or 120))
+    if reply_wait_sec is None:
+        from src.kernel import worker_job_contract as _ct
+        _reply_wait = _ct.sync_reply_wait_sec()
+    else:
+        _reply_wait = max(0, int(reply_wait_sec))
+    _budget = min(_reply_wait, _job_timeout) if pending_on_timeout else _job_timeout
+    if pending_on_timeout and _budget <= 0:
+        # A4-hard：默认不等待——入队即 additive 返回 queued（P95 = 入队 DB 写）。
+        return {"ok": True, "pending": True, "status": "queued", "job_id": jid,
+                "reason": "WORKER_REPLY_PENDING", "result": {}}
+    deadline = time.time() + _budget
+    while time.time() < deadline:
+        job = get_sandbox_worker_job(jid) or {}
+        if job.get("status") == "succeeded":
+            return {"ok": True, "job_id": jid, "result": job.get("result") or {}}
+        if job.get("status") == "failed":
+            return {"ok": False, "job_id": jid, "error": job.get("error") or "worker job failed"}
+        time.sleep(0.5)
+    if pending_on_timeout:
+        # A4：请求侧上界到点 → additive queued（job 继续等 Worker，不判失败/不 502）。
+        return {"ok": True, "pending": True, "status": "queued", "job_id": jid,
+                "reason": "WORKER_REPLY_PENDING", "result": {}}
+    return {"ok": False, "job_id": jid, "error": "worker job timed out"}
+
+
+# ── 文档 §10.23：job 可靠性 / DLQ / 能力协商 / 指标（mgmt 单一写者）───────────
+def has_pending_sandbox_worker_jobs(provider_ids) -> bool:
+    """Provider 集合里是否有 queued/running 的 worker job（claim 空转闸）。
+
+    ``probe-jobs/claim`` 在算容量快照之前先问这一条：空队列时容量（沙箱台账 +
+    agent_tasks 跨域读）纯属浪费。包含 running 是为了不饿死租约过期重排——
+    claim 的 requeue 步骤只在真正执行 claim 时发生，只看 queued 会永久跳过重排。
+    """
+    ids = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if not ids:
+        return False
+    ph = ",".join("?" * len(ids))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT 1 FROM grape_t_sandbox_worker_jobs "
+                  "WHERE provider_id IN (" + ph + ") "
+                  "AND status IN ('queued','running') LIMIT 1", tuple(ids))
+        return bool(c.fetchone())
+
+
+def queued_sandbox_worker_job_types(provider_ids) -> list:
+    """Provider 集合里当前 queued 的 job_type（claim 空结果的 reason 依据）。"""
+    ids = [str(x) for x in (provider_ids or []) if x]
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT DISTINCT job_type FROM grape_t_sandbox_worker_jobs "
+                  "WHERE provider_id IN (" + ph + ") AND status='queued'", tuple(ids))
+        return [str(r[0] or "") for r in (c.fetchall() or []) if str(r[0] or "")]
+
+
+def list_dead_letter_sandbox_worker_jobs(provider_id: str = "", limit: int = 100) -> list:
+    """列出 dead_letter job（运维排查/重投入口）。"""
+    _limit = max(1, min(500, int(limit or 100)))
+    _sql = ("SELECT id, provider_id, job_type, attempt, max_attempts, error, "
+            "dead_letter_at, created_at, updated_at FROM grape_t_sandbox_worker_jobs "
+            "WHERE status='dead_letter'")
+    _args = []
+    if provider_id:
+        _sql += " AND provider_id=?"
+        _args.append(str(provider_id))
+    _sql += " ORDER BY dead_letter_at DESC LIMIT ?"
+    _args.append(_limit)
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(_sql, tuple(_args))
+        rows = c.fetchall() or []
+    return [{"job_id": r[0], "provider_id": r[1], "job_type": r[2] or "probe",
+             "attempts": int(r[3] or 0), "max_attempts": int(r[4] or 0),
+             "error": r[5] or "", "dead_letter_at": r[6] or "",
+             "created_at": r[7] or "", "updated_at": r[8] or "",
+             "dead_letter": True} for r in rows]
+
+
+def redrive_sandbox_worker_job(job_id: str, *, operator: str = "") -> dict:
+    """手动重投 dead_letter/failed job：重置 attempt 与退避，回到 queued。
+
+    只允许重投终态失败行；queued/running/succeeded 一律 409（避免重复执行）。
+    """
+    import json
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("SELECT provider_id, job_type, status, attempt, error, payload_json "
+                  "FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+        row = c.fetchone()
+        if not row:
+            return {}
+        _status = str(row[2] or "")
+        if _status not in ("dead_letter", "failed"):
+            return {"job_id": job_id, "status": _status, "redriven": False,
+                    "error": f"job status={_status} is not redrivable"}
+        c.execute(
+            "UPDATE grape_t_sandbox_worker_jobs SET status='queued', attempt=0, "
+            "claimed_by='', claim_credential_id=0, claimed_at='', lease_until='', "
+            "started_at='', finished_at='', next_attempt_at='', dead_letter_at='', "
+            "error='', updated_at=? WHERE id=? AND status=?",
+            (now, job_id, _status))
+        if int(c.rowcount or 0) != 1:
+            return {"job_id": job_id, "status": _status, "redriven": False,
+                    "error": "state changed concurrently"}
+        if str(row[1] or "") == "validate_cred":
+            # [P1-2] redrive 只把 job 拉回 queued 不够：claim_eligibility 的
+            # validate_cred 分支只领 pending/validating（及 DevBox legacy ''），
+            # invalid 的 Provider 会让重投的 job 永远领不到。这里同事务解除闸门。
+            _pid = str(row[0] or "")
+            from src.domains.mgmt.provider_validation import config_fingerprint
+            _fp = config_fingerprint(_pid, cursor=c)
+            if _fp:
+                # 配置可能在 job 死掉后修过：把 payload 的指纹刷新为当前配置，
+                # 否则 Worker 回报的还是旧指纹，apply_result 会按 stale 丢弃，
+                # Provider 永远停在 pending（redrive 白投一次）。
+                try:
+                    _pj = json.loads((row[5] if len(row) > 5 else "") or "{}")
+                except Exception:
+                    _pj = {}
+                if not isinstance(_pj, dict):
+                    _pj = {}
+                if str(_pj.get("config_fingerprint") or "") != _fp:
+                    _pj["config_fingerprint"] = _fp
+                    c.execute("UPDATE grape_t_sandbox_worker_jobs SET payload_json=?, "
+                              "updated_at=? WHERE id=?",
+                              (json.dumps(_pj, ensure_ascii=False), now, job_id))
+            c.execute(
+                "UPDATE grape_t_sandbox_provider_config SET validation_status='pending', "
+                "validation_error='', validated_at='', updated_at=? "
+                "WHERE id=? AND COALESCE(validation_status,'')<>'pending'",
+                (now, _pid))
+        _probe_job_event(c, job_id, row[0], "redriven", operator,
+                         {"from_status": _status, "previous_error": str(row[4] or "")[:200]})
+    _bump_worker_job_metric(str(row[1] or "probe"), "redriven")
+    log.info(f"[worker-job] redriven job={job_id} from={_status} by={operator or '-'}")
+    return {"job_id": job_id, "provider_id": row[0], "job_type": row[1] or "probe",
+            "status": "queued", "redriven": True, "attempts": 0}
+
+
+def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
+                                  actor: str = "", now: str = "",
+                                  truncated: bool = False) -> dict:
+    """把 Worker scan 快照应用到模板台账（纯 DB 写，不触平台 API）。
+
+    与旧 mgmt 直连 scan 同一口径：
+    - 新模板 INSERT（draft/enabled=0；INSERT IGNORE 幂等）；
+    - 消失/失败模板 enabled=0 + review_status=disabled + missing_since 二次确认；
+    - description 指纹变化 → 回到 draft 并要求重新 probe（计入 disabled）。
+
+    [P1-3] ``truncated=True`` = 快照只含前 N 条（平台模板 >N）。此时 **不得**把
+    未出现在快照里的模板判为 missing/禁用——那会把后半段模板每轮 scan 全部误
+    禁用；只对快照内可见的模板做新增/更新。
+    返回 {scanned, valid, added, updated, disabled, truncated}，供 scan job 与 API 回填。
+    """
+    import json
+    from datetime import datetime, timezone
+    from src.kernel.mysql_compat import get_db_backend
+    from src.kernel.sandbox_uid import new_row_uid
+
+    _now = now or datetime.now(timezone.utc).isoformat()
+    _actor = actor or "worker-scan"
+    _verb = "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+    scanned = [t for t in (live_templates or []) if isinstance(t, dict)]
+    valid = [t for t in scanned if t.get("template_id")
+             and str(t.get("status", "")).lower() in ("ready", "ok")]
+    if not valid:
+        # 空/全失败结果不能作为「全部模板已删除」的依据（平台抖动/权限问题）。
+        return {"scanned": len(scanned), "valid": 0, "added": 0,
+                "updated": 0, "disabled": 0, "skipped": "empty scan",
+                "truncated": bool(truncated)}
+    _live = {}
+    for t in valid:
+        _tid = str(t.get("template_id") or "")
+        if _tid:
+            _live[_tid] = t
+    _status_map = {str(t.get("template_id") or ""): str(t.get("status") or "").lower()
+                   for t in scanned}
+    added = updated = disabled = 0
+    # A14：除计数外回填「新增/已存在」模板清单——已发布契约的
+    # added_templates/existing_templates 是列表字段，旧实现恒空会让调用方丢数据。
+    added_ids: list[str] = []
+    existing_ids: list[str] = []
+    _alias_map = {str(t.get("template_id") or ""): str(t.get("alias") or t.get("name") or "")
+                  for t in valid}
+    with db_registry.cursor_for("mgmt", write=True) as _rc:
+        _rc.execute("SELECT id, template_id, review_status, probe_status, description, "
+                    "missing_since FROM grape_t_sandbox_templates WHERE provider_id=?",
+                    (provider_id,))
+        _existing = list(_rc.fetchall() or [])
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        for _row_id, _tid, _review, _probe, _desc, _missing in _existing:
+            _tid = str(_tid)
+            _review = str(_review or "draft")
+            _probe = str(_probe or "")
+            _desc = str(_desc or "")
+            if _tid not in _live:
+                if truncated:
+                    # 快照被截断：没出现 ≠ 平台已删除，跳过 missing/禁用判定。
+                    continue
+                _src = "failed" if _status_map.get(_tid) == "failed" else "missing"
+                _err = f"source template {_tid} is {_src} in provider scan"
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET enabled=0, review_status='disabled', "
+                    "source_status=?, source_checked_at=?, "
+                    "missing_since=CASE WHEN missing_since='' THEN ? ELSE missing_since END, "
+                    "probe_status=CASE WHEN probe_status='ok' THEN 'stale' ELSE probe_status END, "
+                    "probe_error=?, updated_at=?, updated_by=? WHERE id=?",
+                    (_src, _now, _now, _err[:500], _now, _actor, _row_id))
+                disabled += 1
+                continue
+            _new_desc = str(_live[_tid].get("description") or "")
+            if _desc and _new_desc and _desc != _new_desc:
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET description=?, review_status='draft', "
+                    "probe_status='stale', enabled=0, source_status='ready', last_seen_at=?, "
+                    "source_checked_at=?, missing_since='', probe_error=?, updated_at=?, "
+                    "updated_by=? WHERE id=?",
+                    (_new_desc, _now, _now, "template revision changed; re-probe required",
+                     _now, _actor, _row_id))
+                disabled += 1
+                continue
+            _next_review = _review
+            _demote = 0
+            if _review == "published" and _probe != "ok":
+                _next_review = "draft"
+                _demote = 1
+            if _review in ("offline", "offline_pending", "needs_reprobe", "unknown", ""):
+                _next_review = "draft"
+            c.execute(
+                "UPDATE grape_t_sandbox_templates SET source_status='ready', last_seen_at=?, "
+                "source_checked_at=?, missing_since='', review_status=?, "
+                "enabled=CASE WHEN ?=1 THEN 0 ELSE enabled END, "
+                "description=CASE WHEN ?!='' THEN ? ELSE description END, updated_at=? WHERE id=?",
+                (_now, _now, _next_review, _demote, _new_desc, _new_desc, _now, _row_id))
+            updated += 1
+            existing_ids.append(_tid)
+        for t in valid:
+            tid = str(t["template_id"])
+            c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? "
+                      "AND template_id=?", (provider_id, tid))
+            if c.fetchone():
+                continue
+            c.execute(
+                f"{_verb} INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, alias, description, preinstalled, "
+                "disk_size_mb, enabled, source, review_status, visibility, template_uid, "
+                "source_status, last_seen_at, source_checked_at, created_at, updated_at, created_by) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (new_row_uid(), t.get("name") or t.get("alias") or tid, provider_id, tid, "",
+                 t.get("description", ""), "{}", 0, 0, "worker-scan", "draft", "global",
+                 new_row_uid(), "ready", _now, _now, _now, _now, _actor))
+            if int(c.rowcount or 0):
+                added += int(c.rowcount or 0)
+                added_ids.append(tid)
+    def _brief(ids):
+        return [{"template_id": i, "alias": _alias_map.get(i, "")} for i in ids]
+
+    return {"scanned": len(scanned), "valid": len(valid), "added": added,
+            "updated": updated, "disabled": disabled, "truncated": bool(truncated),
+            "added_templates": _brief(added_ids),
+            "existing_templates": _brief(existing_ids)}
 
 
 # ── grape-context storage wrappers ──

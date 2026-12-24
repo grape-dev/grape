@@ -6,32 +6,28 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 """
 from src.kernel.audit.decorators import audited
 
-import asyncio, collections, contextlib, hashlib, json, os, threading
+import asyncio, collections, contextlib, hashlib, json, os, threading, time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
-# Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
+# trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel, create_model, field_validator, model_validator
-from src.kernel.policy_metrics import POLICY_METRIC_KEYS
-from src.api.deps import (require_jwt_only, require_no_session_token, require_no_session_token_or_admin,
+from pydantic import BaseModel, field_validator, model_validator
+from src.api.deps import (require_admin, require_jwt_only, require_no_session_token,
+                           require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
                            require_runtime_read, get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
+from src.kernel.background import spawn_background
 from src.kernel.config import log
 from src.kernel.domain_db import cursor as _domain_cursor
 from src.domains.runtime.engine import stale_uid as _stale_uid
 
 from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
 
-# One-time degradation guard for policy node metrics (P1): the metrics table is
-# observability-only and must never fail a worker heartbeat when its migration
-# is missing/broken.  Warn once per process, keep heartbeating.
-_POLICY_NODE_METRICS_DEGRADED_WARNED = False
-
-# Issue #4347：鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
+# 鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
 from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
@@ -41,37 +37,37 @@ from src.kernel.sandbox_states import (
     ABNORMAL_TERMINAL_SANDBOX_STATES, KILL_RETRY_SANDBOX_STATES, LIVE_SANDBOX_STATES,
 )
 from src.domains.runtime.engine import service
-# Issue #3396：角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（Issue #955 角色全集）。
+# 角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（角色全集）。
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
 from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_TAGS, _PRIO_GLOBAL
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
-# Issue #6187（D）：探活间隔缺省/解析的单源（与 worker 周期探测、insight 循环共用），
-# 新鲜窗口 = 2×本值。两份不同步（600 vs 1800）会让窗口短于探测周期，#700 healthy
+# （D）：探活间隔缺省/解析的单源（与 worker 周期探测、insight 循环共用），
+# 新鲜窗口 = 2×本值。两份不同步（600 vs 1800）会让窗口短于探测周期， healthy
 # 抖动复发；复审 F2：解析收敛到 probe_defaults，非法值三面一致回退告警。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
-# Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
+# （A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
 from src.domains.runtime.task_access import (
     engine_visible, ensure_session_runtime_read, ensure_task_access,
     ensure_task_user_access, load_user_visibility, task_visible,
 )
-# Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
+# 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
 # 环境故障长期不恢复）后心跳降级 healthy=0 并在 probe_error 附修复指引；
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt
 
 _PROBE_SPAWN_FAIL_TRIP = max(1, int(os.environ.get("RUNTIME_PROBE_SPAWN_FAIL_TRIP", "50")))
 
-# Issue #4846 复审（Optional）：runtime_id=0 终态任务兜底以最近 N 条为候选上限，
+# 复审（Optional）：runtime_id=0 终态任务兜底以最近 N 条为候选上限，
 # 避免历史任务累积后 id IN (...) 触达 SQL 变量上限或拖慢列表接口。
-# 数值出处（Issue #4888 审查 F2，2026-12-02）：500 为**保守工程缺省**——低于
-# SQLite 默认 999 SQL 变量上限且对「无主终态任务归因」的命中率在 #4846 现场
+# 数值出处（审查 F2，2026-12-02）：500 为**保守工程缺省**——低于
+# SQLite 默认 999 SQL 变量上限且对「无主终态任务归因」的命中率在 现场
 # 观测中已足够；env 可调（RUNTIME_ATTRIBUTION_FALLBACK_LIMIT）便于存量超大的
 # 环境放宽。精确值登记为待测量项（TODO-measure：按 runtime_id=0 终态任务的
 # 时间分布回溯窗口定值，勿凭直觉调整）。
 try:
     # CS3-08（QA 双轨第 21 轮 Required）：坏 env 值（如 "500s"）不得炸模块 import
     # ——本模块是路由链依赖，炸了整个 runtime 路由不可用。与 sandbox_capacity / service 容量 env
-    # 同口径：回落缺省 500 并留 warning（出处同上：#4888 F2 保守
+    # 同口径：回落缺省 500 并留 warning（出处同上： F2 保守
     # 工程缺省，坏值不改变语义，仅可见性降级）。
     _FALLBACK_TASK_SCAN_LIMIT = max(1, int(os.environ.get("RUNTIME_ATTRIBUTION_FALLBACK_LIMIT", "500")))
 except (TypeError, ValueError):
@@ -282,13 +278,13 @@ _pkg_download_lock = threading.Lock()
 
 
 # ===== rta_ 凭据认证中间件（M3，D2 凭据隔离）=====
-# Issue #3878：凭据拒绝可观测——被撤权凭据的重注册风暴（生产实测单引擎 24h 1,190 条
+# 凭据拒绝可观测——被撤权凭据的重注册风暴（生产实测单引擎 24h 1,190 条
 # 也没有任何聚合告警。这里两件事：
-#   1. 拒绝日志补齐可对表字段：token hash 前 8 位（可对 runtime_credentials.token_hash）、
-#      UA、请求体可获取的 device_name/engine 名/runtime_ids、凭据候选诊断
-#      （该 hash 是否曾有行、是否已吊销；吊销行带出候选凭据与引擎行）；
-#   2. 按 (ip, hash8) 滑动窗口聚合：窗口内达阈值发**一条**聚合 ERROR（每 key
-#      每窗口至多一条，不逐条刷屏）+ Prometheus 计数器，alerts.yml 消费。
+# 1. 拒绝日志补齐可对表字段：token hash 前 8 位（可对 runtime_credentials.token_hash）、
+# UA、请求体可获取的 device_name/engine 名/runtime_ids、凭据候选诊断
+# （该 hash 是否曾有行、是否已吊销；吊销行带出候选凭据与引擎行）；
+# 2. 按 (ip, hash8) 滑动窗口聚合：窗口内达阈值发**一条**聚合 ERROR（每 key
+# 每窗口至多一条，不逐条刷屏）+ Prometheus 计数器，alerts.yml 消费。
 
 _CRED_REJECT_STATE: dict = {}
 _CRED_REJECT_LOCK = threading.Lock()
@@ -633,7 +629,7 @@ def _credential_reject_fields(request: Request, token: str, hash8: str, row=None
         cred_part = "reason=not_rta_credential"
     else:
         cred_part = cred_hint or "cred=unknown(no row for this hash)"
-    # Issue #3751：拒绝日志字段——不可逆指纹替代明文前缀（#860），并补
+    # 拒绝日志字段——不可逆指纹替代明文前缀（），并补
     # path / method / cred_id / status / reason 以区分被拒动作与凭据失效态。
     try:
         from src.domains.insight.public import token_fingerprint
@@ -701,8 +697,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
             record_runtime_credential_reject,
             token_fingerprint,
         )
-        # 台账/采样键与 #3878 的 IP 归一同源（可信 peer / 受信反代 XFF）：
-        # 伪造或轮换 XFF 不能拆散维度（Issue #3751 复审口径）。
+        # 台账/采样键与 的 IP 归一同源（可信 peer / 受信反代 XFF）：
+        # 伪造或轮换 XFF 不能拆散维度（复审口径）。
         ip_log = clean_runtime_credential_ip(ip_log)
         _path = clean_runtime_credential_path(_path)
         fp = token_fingerprint(token) if token else "none"
@@ -710,7 +706,7 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     except Exception as _ie:  # noqa: BLE001 - 诊断不可用不改变 401 语义
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override)
-    # 预算摘要的凭据维度同样只用不可逆指纹（#860 / Issue #3751 验收）：
+    # 预算摘要的凭据维度同样只用不可逆指纹（/ 验收）：
     # 明文前缀即使只有 10 字符也是凭据材料，429/封禁摘要不得重新落一份。
     outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
     if outcome.log_line:
@@ -760,7 +756,7 @@ def _auth_credential(request: Request) -> int:
     row = _credential_row_by_hash(h)
     if row and (row[3] or "") == "active":
         return row[0]
-    # 凭据校验失败要留痕（Issue #3878：字段可对表定位 + 聚合告警，见 `_reject_credential`）。
+    # 凭据校验失败要留痕（：字段可对表定位 + 聚合告警，见 `_reject_credential`）。
     # 诊断复用上面这一行的查询结果，不再按 hash 重复查凭据行。
     _reject_credential(request, ip, token, row, h[:8], None,
                        {"code": 401, "message": "runtime credential revoked or not found"})
@@ -969,7 +965,7 @@ class RuntimeRegBody(BaseModel):
     cli_version: str = ""
     runtimes: list[dict] = []
     local_skills: list[dict] = []
-    # Issue #6759：Worker 进程身份（register/heartbeat 同源）。旧 worker 不传 →
+    # Worker 进程身份（register/heartbeat 同源）。旧 worker 不传 →
     # 回退 device_name 作实例键，行为不变。
     instance_id: str = ""
     host_name: str = ""
@@ -989,7 +985,7 @@ class LogLineBody(BaseModel):
     message: str = ""
 
 
-class _HeartbeatBodyBase(BaseModel):
+class HeartbeatBody(BaseModel):
     """心跳 body。
 
     Issue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，
@@ -1002,7 +998,7 @@ class _HeartbeatBodyBase(BaseModel):
     cpu_percent: float | None = None
     memory_percent: float | None = None
     disk_percent: float | None = None
-    # Issue #4374：节点级磁盘容量（可用/总量/inode）。整数绝对值，缺省 None =
+    # 节点级磁盘容量（可用/总量/inode）。整数绝对值，缺省 None =
     # 本次心跳未上报（旧 worker / 最小在线态心跳），服务端不得覆盖已有真实值。
     disk_avail_bytes: int | None = None
     disk_total_bytes: int | None = None
@@ -1017,49 +1013,41 @@ class _HeartbeatBodyBase(BaseModel):
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
     acp_resume_skipped_total: int = 0
-    # Issue #4445：缺省 None = 本次心跳没上报（最小在线态心跳不携带指标），不覆盖旧值；
+    # 缺省 None = 本次心跳没上报（最小在线态心跳不携带指标），不覆盖旧值；
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
-    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
-    # 未上报，不覆盖旧值（同 #4445）。
+    # 会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值（同 ）。
     session_tmpdir_space_fallback_total: int | None = None
     session_tmpdir_high_usage_total: int | None = None
     session_tmpdir_unavailable_total: int | None = None
-    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
-    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
+    # （第 4 轮复审 F1）：codearts per-task 数据目录残留
+    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 ）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
-    # Issue #6887：进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
-    # （同 #4445/#5370：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
+    # 进程 orphan 巡检最近一轮计数。None=本次心跳没上报，不覆盖旧值
+    # （同 /：最小在线态心跳不带指标，默认 0 会把巡检计数刷成 0）。
     proc_orphan_removed_total: int | None = None
     proc_orphan_kept_total: int | None = None
     proc_orphan_escalated_total: int | None = None
     proc_orphan_failed_total: int | None = None
-    # Issue #7455 R5：legacy_env 通道累计 401/403。None=本次心跳没上报，不覆盖旧值
-    # （同 #4445/#5370：最小心跳不带指标，默认 0 会把累计量刷成 0）。
+    # R5：legacy_env 通道累计 401/403。None=本次心跳没上报，不覆盖旧值
+    # （同 /：最小心跳不带指标，默认 0 会把累计量刷成 0）。
     vcs_legacy_auth_failures_401: int | None = None
     vcs_legacy_auth_failures_403: int | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}
-    # Issue #6759：续租活跃 Worker 实例（缺省=旧 worker，不续租）。
+    # 续租活跃 Worker 实例（缺省=旧 worker，不续租）。
     instance_id: str = ""
     device_name: str = ""
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+    # 能力声明（可缺省=旧 worker 不上报；上报即落 provider_workers 三列，best-effort）。
+    capabilities: dict | list | None = None
+    worker_version: str = ""
 
-
-# Prompt policy gate cumulative counts are derived from the single canonical key
-# list in kernel.policy_metrics. Stored in grape_t_node_metrics (migration
-# 202612210001), not on runtime_credentials. None = not carried by this
-# heartbeat => keep the previous value.
-HeartbeatBody = create_model(
-    "HeartbeatBody",
-    __base__=_HeartbeatBodyBase,
-    __doc__=_HeartbeatBodyBase.__doc__,
-    **{metric_key: (int | None, None) for metric_key in POLICY_METRIC_KEYS},
-)
 
 
 def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
@@ -1133,12 +1121,12 @@ class CompleteBody(BaseModel):
     work_dir: str = ""
     engine: str = ""
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
-    # Issue #5281：引擎 turn/stream 级 error 帧（一手失败证据），服务端据此写
+    # 引擎 turn/stream 级 error 帧（一手失败证据），服务端据此写
     # failure_info.message 并标记 error_source；旧 worker 不传则空列表，行为不变。
-    # Issue #6445：帧可为文本，或带 error_kind/retriable 的 dict（结构化分类码
+    # 帧可为文本，或带 error_kind/retriable 的 dict（结构化分类码
     # 随帧送达 failure_info，终态推导不依赖文案指纹）。
     task_errors: list[Union[str, dict]] = []
-    # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
+    # worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
     # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
     write_denied: bool = False
 
@@ -1150,7 +1138,7 @@ class FailBody(BaseModel):
     # 服务端据此回填 agent_tasks.errors 与 events.failure_info.error_code。
     run_token: str = ""
     error_code: str = ""
-    # Issue #6445：无 assistant 文本的失败（no content 形态）只在文字里带引擎指纹，
+    # 无 assistant 文本的失败（no content 形态）只在文字里带引擎指纹，
     # 服务端文本判据要求「provider 错误标记 + 空内容指纹」同在场，快照错误文本
     # 不含标记 → 空响应判据失效。帧随 fail 上报送达结构化 error_kind 后，恢复决策
     # 不再依赖文案。旧 worker 不传则空列表，行为不变。
@@ -1165,9 +1153,9 @@ class RequeueBody(BaseModel):
     """
     force: bool = False
     run_token: str = ""
-    #: Issue #5400：容量预检排队原因码（``sandbox_capacity_queue``）。非空 → 服务端按
-    #: 「排队回池」处理：保留 created_at（FIFO/唤醒序）、不写 RECENT_FORCE_REQUEUE、
-    #: 记连续 throttle 并在 ≥3 次后停放退避。
+    #：容量预检排队原因码（``sandbox_capacity_queue``）。非空 → 服务端按
+    #「排队回池」处理：保留 created_at（FIFO/唤醒序）、不写 RECENT_FORCE_REQUEUE、
+    #记连续 throttle 并在 ≥3 次后停放退避。
     queue_wait: str = ""
 
 
@@ -1226,6 +1214,37 @@ def _parse_ri_platform(ri_raw) -> str:
     from src.domains.runtime.public import runtime_info_platform
     return runtime_info_platform(ri_raw)
 
+def _sanitize_ri_provider_id(ri_val, credential_id: int):
+    """P2-3：runtime_info.provider_id 必须是该凭据绑定的 Provider，否则剔除。
+
+    注册保持兼容（不 403）：伪造/错绑的 provider_id 不落库，平台/模板等其余
+    runtime_info 字段保留；查询失败按“无绑定”处理（fail-closed）。
+    """
+    try:
+        obj = (json.loads(ri_val) if isinstance(ri_val, str) and ri_val.strip()
+               else (ri_val if isinstance(ri_val, dict) else {}))
+    except Exception:
+        return ri_val
+    if not isinstance(obj, dict):
+        return ri_val
+    pid = str(obj.get("provider_id") or "").strip()
+    if not pid:
+        return ri_val
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+        allowed = {str(x) for x in (sandbox_provider_ids_by_credential(int(credential_id)) or [])}
+    except Exception as _e:  # noqa: BLE001 - 读失败 => 视为未绑定（fail-closed）
+        log.warning(f"register provider binding lookup failed credential={credential_id}: {_e}")
+        allowed = set()
+    if pid in allowed:
+        return ri_val
+    log.warning(f"register rejected runtime_info.provider_id: credential={credential_id} "
+                f"provider={pid} reason=provider_not_bound")
+    obj.pop("provider_id", None)
+    obj.pop("provider_uid", None)
+    return json.dumps(obj, ensure_ascii=False)
+
+
 @router.post("/register", operation_id="runtime_register", summary="Register worker engines", description="Worker credential auth + idempotent agent_runtimes upsert by instance key; returns authoritative runtime ids.")
 @audited
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
@@ -1235,13 +1254,21 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
     多 worker 注册同名引擎并存，互不覆盖 cli_path/version/credential_id。
     """
     registered = []
-    # Issue #6759：本次注册若与同凭据下其它活跃实例冲突，随回包下发诊断提示
+    # 本次注册若与同凭据下其它活跃实例冲突，随回包下发诊断提示
     # （worker 侧据此在自身日志打印设备名/工作目录，不再只藏在服务端日志里）。
     instance_conflicts: list[dict] = []
     client_ip = _client_ip(request)
+    # Admin 全局 Worker review Provider：首次 register 绑定 device，后续不同 device 拒绝。
+    # legacy Provider 不强制，避免存量 Worker 重装/改名被 409 拦截。
+    _device_governance = "legacy"
+    try:
+        from src.domains.contracts import sandbox_control as _mg_bind
+        _device_governance = _mg_bind.sandbox_provider_governance_by_credential(credential_id)
+    except Exception as _bg_e:  # noqa: BLE001 - 治理查询失败不阻断旧链路
+        log.debug(f"register device governance lookup skipped: {_bg_e}")
     with db_lock:
         c = db.cursor()
-        # Issue #417：鉴权（_auth_credential）在 db_lock 外，吊销与注册存在竞态——
+        # 鉴权（_auth_credential）在 db_lock 外，吊销与注册存在竞态——
         # 鉴权通过后凭据被 revoke 物理删除，此处会以失效 credential_id 重新 INSERT
         # agent_runtimes（已吊销设备被残留 worker 复活）。锁内复核凭据仍存在且 active。
         c.execute("SELECT id, device_name, name FROM runtime_credentials "
@@ -1249,9 +1276,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         cred_ident = c.fetchone()
         if not cred_ident:
             raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
-        # Issue #6759：登记本次注册为活跃实例并续租，识别「同一稳定身份被多实例占用」。
-        # 实例台账以 credential_uid 为稳定引用（不用会随表重建失效的行 id）；
-        # 台账缺表（滚动升级窗口）不阻断注册主链路。
+        # 登记本次注册为活跃实例并续租，识别「同一稳定身份被多实例占用」。
         from src.domains.runtime.public import ensure_credential_uid as _ensure_cred_uid
         _cred_uid = _ensure_cred_uid(credential_id, c)
         _tracked: dict = {}
@@ -1270,10 +1295,15 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             instance_conflicts.append(_conflict)
             log.warning("worker_identity_conflict: " + json.dumps(
                 _conflict, ensure_ascii=False))
-        # 回填 device_name + 来源 IP。同凭据有多活跃实例时保留既有设备名作为稳定标识，
-        # 不因后注册实例的 device_name 静默切换执行环境（改名/覆盖在此显式记录）。
         _existing_dev = (cred_ident[1] or "").strip()
         _new_dev = (body.device_name or "").strip()
+        # 设备治理（review）与实例台账并存：绑定设备不匹配时仍拒绝注册。
+        if (_device_governance == "review" and _existing_dev and _new_dev
+                and _existing_dev != _new_dev):
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "error_code": "DEVICE_MISMATCH",
+                "message": "this credential is already bound to another device",
+                "bound_device": _existing_dev})
         _now_iso = datetime.now(timezone.utc).isoformat()
         if _existing_dev and _new_dev and _existing_dev != _new_dev and _conflict:
             log.warning("worker_device_name_conflict: " + json.dumps({
@@ -1319,7 +1349,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             except Exception as _acc_e:
                 # 账号域不可用不阻断注册主链路（owner_id 保持凭据行原值），但要留痕
                 log.debug(f"register owner_id align by username skipped ({cred_row[1]}): {_acc_e}")
-        # Issue #646：注册前确保凭据有 credential_uid（UUIDv4，一次性终身不变）；
+        # 注册前确保凭据有 credential_uid（UUIDv4，一次性终身不变）；
         # engine_uid 由服务端按自然键（credential_uid|name|scope|owner_id|host_name）
         # 确定性派生（UUIDv5）——本机 worker 零配置，重复注册/表重建 uid 不漂移。
         # 这两条链路碰的表全归 runtime 域（configs/table_ownership.json），原语在
@@ -1336,7 +1366,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         from src.domains.runtime.engine.engine_select import merge_duplicate_engine_rows
         _rid_map = merge_duplicate_engine_rows(credential_id, c)
         for rt in body.runtimes or []:
-            # Issue #7041：写侧归一——name 的引擎段取 engines meta 的 canonical/alias
+            # 写侧归一——name 的引擎段取 engines meta 的 canonical/alias
             # （AISHELL→hwcloud），display/uid 身份只落 display_name/engine_uid/
             # instance_name。未命中 canonical/alias 时保留原值（fail-closed，不猜前缀）。
             # _raw_name 保留原值：display_name 兜底与 upsert 的别名行匹配沿用旧键。
@@ -1348,7 +1378,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # 未上报 display_name 时不能把 canonical 名当展示名落库：旧 hwcloud
             # 实例的展示名是 aishell（D1 旧名），直接落 name 会让它变成 hwcloud。
             _display_fallback = engine_display_name(_raw_name)
-            # CLI 同名防误识别（2026-11-10，QA #1190 I3 整改）：显式 installed 为假值
+            # CLI 同名防误识别（2026-11-10， I3 整改）：显式 installed 为假值
             # 的引擎（如经能力判别排除的非 dsh 版同名 aishell 工具）不建行、不点亮——
             # 旧循环会把它 UPDATE installed=1 status=online，假行成为派单黑洞（DevSpace
             # 假 aishell-dsh 实证）。字面 False/0/"false" 三形态都命中；已有同名行顺手
@@ -1357,7 +1387,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # 不在此列（向后兼容——旧包误报 True 需 worker 升级后才被此层拦截）。
             _inst_raw = rt.get("installed")
             if _inst_raw is not None and str(_inst_raw).strip().lower() in ("false", "0"):
-                # Issue #3928 根因修复：旧实现只写 installed=0 就 continue，既不改
+                # 根因修复：旧实现只写 installed=0 就 continue，既不改
                 # healthy 也不记录后端能力，CLI 被移除后的存量行一直 healthy=1 继续认领
                 #（17641 codearts-cred0 缺 CLI 的注册侧成因）。现在同步标记不可用并熔断。
                 _cap0 = rt.get("backend_capability") if isinstance(rt.get("backend_capability"), dict) else {}
@@ -1386,16 +1416,22 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         f"(credential={credential_id}); no runtime row to mark")
                 continue
             _ls_json = skills_by_name.get(name, "[]")
-            # Issue #646：engine_uid 优先查找（UUIDv5 稳定键，表重建 uid 不漂移）；
-            # 未迁移旧库（缺 engine_uid 列）回退 #654 legacy 匹配。
-            # Issue #868 交叉预警修正：云引擎（i5 四段名，engine_type/provider_id/
+            # engine_uid 优先查找（UUIDv5 稳定键，表重建 uid 不漂移）；
+            # 未迁移旧库（缺 engine_uid 列）回退 legacy 匹配。
+            # 交叉预警修正：云引擎（i5 四段名，engine_type/provider_id/
             # template_id 不可变锚透传）派生时 name 不参与——模板/Provider 改名
             # （name 随 refresh 刷新）uid 不漂移；普通引擎无锚走 legacy 公式零回归。
-            # Issue #868 种子分量 id→uid 升格：i5 透传 provider_uid/template_uid
+            # 种子分量 id→uid 升格：i5 透传 provider_uid/template_uid
             # （UUIDv4 终身不变）时种子切 uid 公式（id/name 均不参与，表重建/
             # 库恢复零漂移）；仅 id 锚（老 worker）沿用 id 公式（过渡）。
-            _anchor = cloud_anchor_from_runtime_info(rt)
-            # Issue #7041：uid 种子取归一后的 name（= 落库值），与 db_setup 的
+
+            # P1-4：先按凭据绑定列表净化 runtime_info.provider_id/provider_uid，
+            # 再计算 cloud anchor，避免伪造 anchor 被写进 engine_uid/agent_runtimes。
+            _ri_sanitized = _sanitize_ri_provider_id(
+                rt.get("runtime_info") or "{}", credential_id)
+            _anchor = cloud_anchor_from_runtime_info(
+                {**rt, "runtime_info": _ri_sanitized})
+            # uid 种子取归一后的 name（= 落库值），与 db_setup 的
             # 646/1011 重派生（按库中 name 派生）同一输入。用归一前的 _raw_name
             # 播种会让同一行在注册与重派生两路得到两个 uid，重派生期整轨 rebase。
             _engine_uid = derive_engine_uid(_cred_uid, name, cred_scope, owner_id, "",
@@ -1407,20 +1443,20 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # 注册的命中行始终由下方 (credential_id, lower(name)) 查询决定——按
             # engine_uid 预查一次的行为已移除（其结果从未被消费，只是每注册多付一次
             # 查询）；存量行 engine_uid 的比对走下方 _row_uid 单列读通道。
-            # Issue #654：upsert 查找键收敛为 (credential_id, lower(name))——
+            # upsert 查找键收敛为 (credential_id, lower(name))——
             # scope/owner_id/org_id/repo_key 是凭据派生属性，命中既有行后原地同步，
             # 引擎 id 天然稳定（scope 往返切换不再 INSERT 新行 + id 全量变更）。
             # 多行历史脏数据时取 MAX(id)（与 scope 切换去重「保留最新行」口径一致，
             # 重复行已由上方 merge_duplicate_engine_rows 合并）。
 
-            # Issue #7041：归一后新旧名都可能命中同一逻辑引擎（存量 AISHELL 行 vs
+            # 归一后新旧名都可能命中同一逻辑引擎（存量 AISHELL 行 vs
             # 本次 hwcloud）；先认 canonical 行，再回退原值行，避免归一改名后另插重复行。
             c.execute("SELECT id, scope, owner_id, repo_key, org_id, desired_plugins FROM agent_runtimes "
                       "WHERE credential_id=? AND lower(name) IN (?,?) "
                       "ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, id DESC LIMIT 1",
                       (credential_id, name, _raw_name, name))
             row = c.fetchone()
-            # Issue #868 / #7041：命中行的存量 engine_uid——与本次派生值不同说明
+            # / ：命中行的存量 engine_uid——与本次派生值不同说明
             # 身份过了变换（锚定过渡，或归一改名让无锚引擎的种子变了），UPDATE 前
             # 必须先按映射改绑引用轨道，否则池/能力/任务/消息引用落空成孤儿。
             # 未迁移旧库（缺 engine_uid 列）读失败 → 无从比对，按空处理。
@@ -1433,7 +1469,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 except Exception:
                     _row_uid = ""
 
-            # Issue #658：role_tags 显式声明（JSON 数组）；空列表不覆盖已有手工配置
+            # role_tags 显式声明（JSON 数组）；空列表不覆盖已有手工配置
             _role_tags_json = ""
             try:
                 _rt = rt.get("role_tags") or []
@@ -1441,32 +1477,32 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     _role_tags_json = json.dumps([str(t).strip().lower() for t in _rt if str(t).strip()], ensure_ascii=False)
             except Exception:
                 _role_tags_json = ""
-            # Issue #865：配置模型（worker 上报本机配置解析结果；空=未上报，
-            # 不覆盖既有值——未升级 worker 重注册不会抹掉历史/兜底值，同 #658 模式）
+            # 配置模型（worker 上报本机配置解析结果；空=未上报，
+            # 不覆盖既有值——未升级 worker 重注册不会抹掉历史/兜底值，同 模式）
             # 注意：UPDATE/INSERT 两个分支都要用，定义必须提到分支外
             _model_name = str(rt.get("model") or "").strip()[:120]
-            _ri_val = rt.get("runtime_info") or "{}"
+            _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
             _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
             if row:
                 rid = row[0]
                 _row_desired_json = row[5] or "[]"
 
-                # Issue #700：降级守卫——已 healthy 且探活新鲜的行不被 worker
+                # 降级守卫——已 healthy 且探活新鲜的行不被 worker
                 # 瞬时 ACP 握手超时打回 0（UPDATE 的 1→0 方向过守卫）
-                # （健康值经 _register_healthy_guard，其余字段保留 #654/#658/凭据同步）；
-                # Issue #646：注册回写 engine_uid/credential_uid 稳定键。
+                # （健康值经 _register_healthy_guard，其余字段保留 //凭据同步）；
+                # 注册回写 engine_uid/credential_uid 稳定键。
                 # [2026-11-15 空壳修复] 云元数据三值定义已提升至 if row 分支外（本函数
                 # 上方），INSERT 分支同用——原只在 UPDATE try 内定义，新引擎行首插
                 # 落列默认 local/'{}'/''，M1 E2E 引擎 30 空壳根因。
                 try:
                     # [沙箱迁移 e1ab9a6bc] 注册回写 runtime_type/runtime_info/provider——
                     # 云引擎（cloud_worker）的平台/模板元数据；本地引擎保持 local/{} 零变化
-                    # Issue #1496：status+last_seen_at 改走统一写入口 apply_runtime_state
+                    # status+last_seen_at 改走统一写入口 apply_runtime_state
                     # （同事务写，含遗留 health 列派生同步），消除在线态二次写窗口。
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
-                    # Issue #865：配置模型（worker 上报本机配置解析结果；空=未上报，
-                    # 不覆盖既有值——同 #658 模式）。参数顺序：rid 必须最后（#865 基线
+                    # 配置模型（worker 上报本机配置解析结果；空=未上报，
+                    # 不覆盖既有值——同 模式）。参数顺序：rid 必须最后（基线
                     # 缺陷修复——占位符与参数错位会让整个 UPDATE 失败）。
                     _model_name = str(rt.get("model") or "").strip()[:120]
                     c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
@@ -1482,7 +1518,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
                               + (rid,))
                 except Exception:
-                    # 未迁移旧库（缺 uid 列）降级 legacy 更新（保留 #654/#658/#700 语义）
+                    # 未迁移旧库（缺 uid 列）降级 legacy 更新（保留 // 语义）
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
                     c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
@@ -1495,7 +1531,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
                               + (rid,))
                 else:
-                    # Issue #868 锚定过渡 / Issue #7041 归一改名：命中行存量 uid 与
+                    # 锚定过渡 / 归一改名：命中行存量 uid 与
                     # 本次派生值不一致 → 注册即按映射改绑（引擎行 uid + 池/能力/
                     # 任务/会话引用轨道整体 rebase，不留孤儿，改名/合流零漂移）
                     if _row_uid and _row_uid != _engine_uid:
@@ -1506,7 +1542,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                              "new_engine_uid": _engine_uid, "report": _rb},
                             ensure_ascii=False))
 
-                # Issue #654：凭据派生属性原地同步（纵深防御：即使 scope 切换路径
+                # 凭据派生属性原地同步（纵深防御：即使 scope 切换路径
                 # 漏改，注册也会把引擎行拉回与凭据一致），变化时输出结构化事件。
                 if ((row[1] or "") != cred_scope or (row[2] or "") != owner_id
                         or (row[3] or "") != (cred_repo_key or "")
@@ -1524,7 +1560,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             else:
                 try:
                     c.execute(
-                        # 合并: HEAD #865 模型三字段 + #646 uid 稳定键 + role_tags
+                        # 合并: HEAD 模型三字段 + uid 稳定键 + role_tags
                         # [2026-11-15 空壳修复] 首次 INSERT 补 runtime_info/provider/
                         # runtime_type 三列——与 UPDATE 分支（:441-470 云元数据回写）同源
                         # 同值。原 INSERT 不含这三列 → 新引擎行落列默认 local/'{}'/''；
@@ -1533,6 +1569,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         # hash 含本地列表全量），空壳永不回填 → 认领时 build_context
                         # 读到 provider='' 误判本地引擎 → dispatch_execution only for
                         # cloud sandbox, got BwrapSandbox（M1 E2E 引擎 30 实证：
+
                         # INSERT 空壳，靠第二轮 UPDATE 或手工修才转 cloud）。
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
@@ -1543,7 +1580,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 except Exception:
-                    # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 #654/#658/#865 语义）
+                    # 未迁移旧库（缺 uid 列）降级 legacy 插入（保留 // 语义）
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
@@ -1564,7 +1601,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         (_display_fallback, rid, name))
                 except Exception as _dn_e:  # noqa: BLE001 - 展示名修复失败不阻断注册
                     log.debug(f"register: display_name repair failed for {name}: {_dn_e}")
-            # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生
+            # B：云引擎 max_concurrent 由 provider max_sandboxes 派生
             # （min(现值, max_sandboxes)，只向下收敛）——认领准入的容量闸按 provider
             # 容量判定，引擎并发上限与之对齐才不会有「准入 20 / provider 1」的空转。
             # 未上报 provider 锚 / provider 配置缺行 / 读失败 → 不改动（fail-open）。
@@ -1574,8 +1611,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _apply_mc(c, rid, _ri_type, _ri_val)
             except Exception as _mc_e:
                 log.warning(f"register: derive max_concurrent failed for {name}: {_mc_e}")
-            # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
-            # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 #1982 healthy 语义）。
+            # 注册上报的后端能力落库（available 清熔断；unavailable
+            # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 healthy 语义）。
             try:
                 _cap = rt.get("backend_capability")
                 if isinstance(_cap, dict) and _cap.get("status"):
@@ -1585,7 +1622,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         str(_cap.get("checked_at") or ""))
             except Exception as _cap_e:
                 log.warning(f"register: backend capability apply failed for {name}: {_cap_e}")
-            # Issue #4346：LLM provider 注册/启用期校验——worker 上报的 provider 状态
+            # LLM provider 注册/启用期校验——worker 上报的 provider 状态
             # 落库；明确缺失 → llm_provider_ok=0 + healthy=0（存量行不进调度池，
             # 派发链路不再产生 `No LLM provider configured` 500）。
             try:
@@ -1594,7 +1631,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
             except Exception as _pc_e:
                 log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
-            # Issue #4526（B 档）：模型对齐结论落库——worker 对 hermes/opencode 上报
+            # （B 档）：模型对齐结论落库——worker 对 hermes/opencode 上报
             # model_alignment{status,reason,checked_at,consecutive_failures}；misaligned
             # 只把该引擎 healthy=0（服务端不派单），同机其它引擎与代码升级不受影响。
             try:
@@ -1604,7 +1641,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     rt.get("model_alignment") if isinstance(rt.get("model_alignment"), dict) else None)
             except Exception as _ma_e:
                 log.warning(f"register: model alignment apply failed for {name}: {_ma_e}")
-            # Issue #1011：锚快照持久化（engine_type/provider_id/template_id/
+            # 锚快照持久化（engine_type/provider_id/template_id/
             # provider_uid/template_uid 五列，001 迁移加列）——派生源修正后
             # 存量行可离线重算（002 重派派生迁移消费）；未迁移旧库缺列时降级跳过。
             try:
@@ -1615,7 +1652,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                      _anchor[3] or "", _anchor[4] or "", rid))
             except Exception:
                 pass
-            # Issue #6562：执行侧 env 可见性上报（可选字段 env_visibility，见 worker 探针）。
+            # 执行侧 env 可见性上报（可选字段 env_visibility，见 worker 探针）。
             # 只存键清单与判定，不落任何令牌值；verdict 仅 ok/fail，其它归一 unknown。
             _ev = rt.get("env_visibility") if isinstance(rt, dict) else None
             if isinstance(_ev, dict):
@@ -1640,7 +1677,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                         (_ev_json, _ev_verdict, _ev_at, rid))
                 except Exception as _ev_e:
                     log.warning(f"runtime_register: env_visibility store failed rid={rid}: {_ev_e}")
-            # Issue #3396 A8b：声明即收窄——worker 上报的 role_tags 播种为角色能力行，
+            # A8b：声明即收窄——worker 上报的 role_tags 播种为角色能力行，
             # 特殊场景机器（如 only-sre）升级后仍只认领声明角色；
             # 未声明维持存量口径：自动补 'all'（任意角色可认领）；
             # tags_user_set=1 或已有非 all 角色行 → 不覆盖。
@@ -1656,7 +1693,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             except Exception:
                 _declared = []
             _seeded = seed_role_caps_from_declared(c, rid, _declared, _user_set)
-            # Issue #3396 后续：补齐判定只看角色行（旧口径用「任意一行」→ 派生行会
+            # 后续：补齐判定只看角色行（旧口径用「任意一行」→ 派生行会
             # 永久挡住补 all）。声明非法/为空 → 补 all；UI 手工清空（user_set）→ 不动。
             if not _seeded:
                 try:
@@ -1674,7 +1711,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # 导致新机器 agent_tags 为空、前端按 tags 过滤时被漏掉——sre-personal-machine 修复）
             from src.domains.mgmt.routes.settings import _sync_agent_tags
             _sync_agent_tags(rid, c)
-            # Issue #1208：三维度派生标签（engine:/scope:/scene:）落 capabilities 冒号行
+            # 三维度派生标签（engine:/scope:/scene:）落 capabilities 冒号行
             # + JSON 快照刷新（selector 圈池数据底座；注册链先写，心跳链幂等收敛）
             try:
                 from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags as _sdat
@@ -1796,7 +1833,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                    ("acp_resume_skipped_total", body.acp_resume_skipped_total)):
             _set.append(f"{_acp_col}=?")
             _vals.append(_acp_val)
-        # Issue #4445：janitor 累计量只在本次心跳真的携带时写，避免最小在线态心跳清零。
+        # janitor 累计量只在本次心跳真的携带时写，避免最小在线态心跳清零。
         for _jan_col, _jan_val in (("tmp_janitor_removed_items_total",
                                     body.tmp_janitor_removed_items_total),
                                    ("tmp_janitor_removed_bytes_total",
@@ -1810,7 +1847,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)
-        # Issue #5370（第 4 轮复审 F1）：codearts 残留快照同口径——只在携带时写，
+        # （第 4 轮复审 F1）：codearts 残留快照同口径——只在携带时写，
         # 避免最小在线态心跳把 sweeper 的最近扫描值清零（列由迁移 202612030001 补）。
         for _ca_col, _ca_val in (("codearts_tasks_residual_dirs",
                                   body.codearts_tasks_residual_dirs),
@@ -1819,7 +1856,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
-        # Issue #6887：进程 orphan 巡检计数同口径——只在携带时写（列由迁移 202612160006 补）。
+        # 进程 orphan 巡检计数同口径——只在携带时写（列由迁移 202612160006 补）。
         for _po_col, _po_val in (("proc_orphan_removed_total",
                                   body.proc_orphan_removed_total),
                                  ("proc_orphan_kept_total",
@@ -1831,7 +1868,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _po_val is not None:
                 _set.append(f"{_po_col}=?")
                 _vals.append(_po_val)
-        # Issue #7455 R5：legacy_env 通道累计量同口径——只在携带时写
+        # R5：legacy_env 通道累计量同口径——只在携带时写
         # （列由迁移 202612180001 补，供 insight 转节点序列）。
         for _vc_col, _vc_val in (("vcs_legacy_auth_failures_401",
                                   body.vcs_legacy_auth_failures_401),
@@ -1842,37 +1879,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
-        # Prompt policy counters live in the dedicated node metrics table (not
-        # runtime_credentials): None = not carried => keep old value.
-        # P1: observability write must be isolated from the heartbeat path.  A
-        # missing/broken metrics table degrades policy metrics only; it must not
-        # turn every heartbeat into HTTP 500 and mark healthy workers offline.
-        try:
-            for _pp_key in POLICY_METRIC_KEYS:
-                _pp_val = getattr(body, _pp_key, None)
-                if _pp_val is None:
-                    continue
-                c.execute(
-                    "INSERT INTO grape_t_node_metrics"
-                    " (credential_id, metric_key, metric_value, updated_at)"
-                    " VALUES (?, ?, ?, ?)"
-                    " ON CONFLICT(credential_id, metric_key) DO UPDATE SET"
-                    " metric_value=excluded.metric_value, updated_at=excluded.updated_at",
-                    (credential_id, _pp_key, int(_pp_val), now),
-                )
-        except Exception as _ppm_err:
-            global _POLICY_NODE_METRICS_DEGRADED_WARNED
-            if not _POLICY_NODE_METRICS_DEGRADED_WARNED:
-                _POLICY_NODE_METRICS_DEGRADED_WARNED = True
-                log.warning(
-                    "runtime_heartbeat: policy node metrics degraded "
-                    "(write skipped, heartbeat continues) credential=%s: %s",
-                    credential_id, _ppm_err)
-            else:
-                log.debug(
-                    "runtime_heartbeat: policy node metrics still degraded "
-                    "credential=%s: %s", credential_id, _ppm_err)
-        # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
+        # 心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
         # 活跃实例租约提前过期；实例行缺失时不由心跳重建（注册缺失不应被心跳掩盖）。
         if body.instance_id or body.workdir or body.host_name:
             try:
@@ -1892,7 +1899,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id IN ({ph}) AND credential_id=?",
                       [now] + body.runtime_ids + [credential_id])
             # worker 上报的引擎探测结果写入 DB（probe_* 列已由 db_setup.py 自动迁移添加）
-            # Issue #490：按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
+            # 按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
             # 不递增/重置 probe_fail_count、不动 healthy，避免心跳重放导致计数虚增与 Runtime 误摘除。
             if body.probe_results:
                 for _pname, _pdata in body.probe_results.items():
@@ -1900,11 +1907,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     _platency = (_pdata.get("latency") or 0) if isinstance(_pdata, dict) else 0
                     _plast = (_pdata.get("last_probe") or now) if isinstance(_pdata, dict) else now
                     _perror = (_pdata.get("error") or "") if isinstance(_pdata, dict) else ""
-                    # probe_deep 的失败分类（Issue #6758）：与 probe_error 分开落库，
+                    # probe_deep 的失败分类（）：与 probe_error 分开落库，
                     # 运维据此区分鉴权过期/网络/模型响应慢，不必读被截断的错误串。
                     _preason = ((str(_pdata.get("reason") or "")
                                 if isinstance(_pdata, dict) else ""))[:32]
-                    # Issue #7470：启动期并发占用不是引擎失败。按唯一判据归一为
+                    # 启动期并发占用不是引擎失败。按唯一判据归一为
                     # concurrent_occupied 落库，使健康分级、后端能力闸与认领闸读到同一状态。
                     from src.domains.runtime.engine.health import (
                         PROBE_CONCURRENT_STATUS as _CONCURRENT_STATUS,
@@ -1912,7 +1919,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     _concurrent = _is_concurrent(_pstatus, _preason, _perror)
                     if _concurrent:
                         _pstatus = _CONCURRENT_STATUS
-                    # Issue #7041：注册写已把 name 收敛为 canonical，探针上报可能仍是
+                    # 注册写已把 name 收敛为 canonical，探针上报可能仍是
                     # 别名（如 AISHELL）；匹配前按同一 descriptor 归一，canonical 与原值
                     # 同时命中，避免别名上报时探活状态静默漏落库。
                     from src.domains.runtime.engine.instances import normalize_engine_name
@@ -1938,9 +1945,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
                         continue
-                    # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
-                    # ok 清熔断；degraded 只挡认领不碰 #1982 healthy 阈值）。
-                    # Issue #7470：并发占用观测不驱动能力闸——它既不能摘认领资格，
+                    # 新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
+                    # ok 清熔断；degraded 只挡认领不碰 healthy 阈值）。
+                    # 并发占用观测不驱动能力闸——它既不能摘认领资格，
                     # 也不能改写已有熔断（缺的是可用性证据，不是失败证据）。
                     if _prid and not _concurrent:
                         try:
@@ -1959,7 +1966,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # 新观测（last_probe 不同 / 旧 Worker 无 last_probe 回退 now 每次不同）：
                     # probe_status 联动 healthy：ok→升级（纠正 --version 误判），fail→降级（实际不能干活）
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
-                    # Issue #7470：启动期并发占用（concurrent_occupied）不是引擎失败——
+                    # 启动期并发占用（concurrent_occupied）不是引擎失败——
                     # 只刷新探活观测，不加 probe_fail_count、不改 healthy，避免开流水线瞬间清零。
                     if _concurrent:
                         c.execute(
@@ -1977,7 +1984,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             "WHERE id=?",
                             (_pstatus, _platency, _plast, _perror, _preason, _prid)
                         )
-                        # Issue #2133：连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
+                        # 连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
                         if _prid:
                             try:
                                 from src.domains.runtime.engine import recovery as _recovery
@@ -2003,9 +2010,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             except Exception as _rce:
                                 log.warning(f"runtime probe break hook failed (runtime={_prid}): {_rce}")
                     elif _pstatus == "spawn_failed":
-                        # Issue #1982：子进程起不来（fd 打满/资源不足）= 环境故障，
+                        # 子进程起不来（fd 打满/资源不足）= 环境故障，
                         # 不计入「探活连续失败」（probe_fail_count），偶发资源紧张不摘除引擎。
-                        # Issue #1982 复审：但持续资源类故障不能让引擎永远 healthy 继续接单——
+                        # 复审：但持续资源类故障不能让引擎永远 healthy 继续接单——
                         # 独立计数 probe_spawn_fail_count，连续达到 _PROBE_SPAWN_FAIL_TRIP 次
                         # （env RUNTIME_PROBE_SPAWN_FAIL_TRIP 可调，默认 50）后降级 healthy=0，
                         # probe_error 附修复指引；下次 ok 探活清零计数并恢复 healthy=1。
@@ -2036,7 +2043,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         log.warning(f"runtime probe spawn_failed (not counted as consecutive failure, "
                                     f"spawn_fail_count={_sf_count}/{_PROBE_SPAWN_FAIL_TRIP}): "
                                     f"engine={_pname} credential={credential_id} error={_perror[:200]}")
-                        # Issue #2133：spawn_failed 连续计数 + 持续时长 → 强告警 / degraded 标记（不摘除）
+                        # spawn_failed 连续计数 + 持续时长 → 强告警 / degraded 标记（不摘除）
                         if _prid:
                             try:
                                 from src.domains.runtime.engine import recovery as _recovery
@@ -2082,7 +2089,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                   (_actual, _rid))
             except Exception as _bre:
                 log.warning(f"heartbeat busy_slots reconcile failed: {_bre}")
-            # Issue #1208：心跳链派生标签刷新（scene_tags 维护/scope 切换随心跳幂等收敛；
+            # 心跳链派生标签刷新（scene_tags 维护/scope 切换随心跳幂等收敛；
             # 只动冒号派生行，用户手设能力行不触碰）
             try:
                 from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags as _sdat_hb
@@ -2098,7 +2105,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             _et_hb = (json.loads(_hb_row[4] or "{}").get("engine_type") or "")
                         except Exception:
                             _et_hb = ""
-                        # Issue #3396 后续：心跳兜底改成「角色行为空就补」——
+                        # 后续：心跳兜底改成「角色行为空就补」——
                         # 有声明按声明（A8b 声明即收窄），无声明补 all。
                         # 2026-11-24：不再用 tags_user_set 做闸门——清空已被前端+接口双层
                         # 禁止（EMPTY_ROLE_TAGS），`user_set=1 且零角色行`只剩历史遗留，
@@ -2175,12 +2182,22 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")
 
+    _declared_fields = getattr(body, "model_fields_set", ())
+    if "capabilities" in _declared_fields or "worker_version" in _declared_fields:
+        try:
+            from src.domains.runtime.public import persist_worker_capabilities
+            persist_worker_capabilities(credential_id, body.capabilities,
+                                        str(getattr(body, "worker_version", "") or ""))
+        except Exception as _cap_e:  # noqa: BLE001 - 能力落库失败不影响心跳
+            log.warning(f"runtime_heartbeat: capability persist skipped "
+                        f"credential={credential_id}: {_cap_e}")
+
     # 返回 worker 代码版本（仅 git commit，不含 wheels/python 指纹）
     # worker 端对比此版本号决定是否自动升级
     from src.kernel.worker_package import worker_code_version
     _latest_ver = worker_code_version()
 
-    # Issue #7400：服务端判死前补偿不直接认领（认领后无执行器会悬空），而是把 bound
+    # 服务端判死前补偿不直接认领（认领后无执行器会悬空），而是把 bound
     # claim 的 expected 身份随本次心跳回执一次性下发给对应 runtime；新 worker 取
     # wake_claims 自行 claim_by_tag_bound/claim_bound 并执行，旧 worker 忽略未知字段。
     _wake_claims: list[dict] = []
@@ -2296,10 +2313,11 @@ def _cache_env_int(name: str, default: int) -> int:
 # 失效钩子。
 # 数值口径（平台待决策清单 / 五源占位法，非实测最终值，登记见
 # docs/issue-6501/pending-values.md）：
-#   _DISPATCH_BLOCK_CACHE_TTL=5.0 <undecided: 需要前端轮询刷新间隔与可接受
-#     陈旧度、单引擎 dispatch 查询耗时实测来收敛（TTL 内状态陈旧窗口=值本身）>
-#   _DISPATCH_BLOCK_CACHE_MAX=1024 <undecided: 需要单进程活跃 runtime_id
-#     基数峰值测量>
+# _DISPATCH_BLOCK_CACHE_TTL=5.0 <undecided: 需要前端轮询刷新间隔与可接受
+# 陈旧度、单引擎 dispatch 查询耗时实测来收敛（TTL 内状态陈旧窗口=值本身）>
+# _DISPATCH_BLOCK_CACHE_MAX=1024 <undecided: 需要单进程活跃 runtime_id
+# 基数峰值测量>
+
 # 两者保留 env override，测量数据到位后收敛最终值。
 _DISPATCH_BLOCK_CACHE: dict[int, tuple[float, dict]] = {}
 _DISPATCH_BLOCK_CACHE_LOCK = threading.Lock()
@@ -2364,7 +2382,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             provider_capacity_reader=machine_health_capacity_reader,
             health_rows=_health_rows)
     except Exception as _e:  # noqa: BLE001
-        # A8-2（QA 16:40 Medium）：与 scenes engine-status 同口径 fail-closed——
+        # A8-2（:40 Medium）：与 scenes engine-status 同口径 fail-closed——
         # 批量判定降级不静默缺省（否则徽章按健康分显绿，与场景页「拒派/未知」
         # 同刻互相矛盾），显式写拒派 + health_unavailable + query_failed 明细。
         log.warning(f"machine-health: dispatch decision batch failed: {_e}")
@@ -2381,7 +2399,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
-            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            # worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
@@ -2435,10 +2453,10 @@ class RuntimeClaimBody(BaseModel):
     prefer_fallback: bool = False
     expected_task_id: str = ""
     expected_event_seq: int = 0
-    # Issue #4360：允许接管当前 stage 的 queued 节点（占位 task）。
+    # 允许接管当前 stage 的 queued 节点（占位 task）。
     # 默认 false：placeholder 对 claim_by_tag 不可见，行为与现状一致。
     allow_queue: bool = False
-    # Issue #7186：长轮询 hold 上限（秒）。缺省 0 = 立即返回，旧 worker 行为不变。
+    # 长轮询 hold 上限（秒）。缺省 0 = 立即返回，旧 worker 行为不变。
     wait_seconds: float = 0.0
 
     @model_validator(mode="after")
@@ -2449,7 +2467,7 @@ class RuntimeClaimBody(BaseModel):
         return self
 
 
-# Issue #7186：hold 期间按此周期重新查询队列，每次查询独立释放锁后再等待。
+# hold 期间按此周期重新查询队列，每次查询独立释放锁后再等待。
 # 3s 沿用 CLOUD_WORKER_POLL_INTERVAL 的既有轮询节奏（cloud_worker.py 默认值）。
 RUNTIME_CLAIM_HOLD_RECHECK_SECONDS = 3.0
 # hold 硬上限 = 2× worker 默认 hold（RUNTIME_CLAIM_WAIT_SECONDS 默认 30）：够把 hold 调到
@@ -2504,7 +2522,7 @@ def _require_runtime_admin(runtime_id: int, user: dict) -> None:
     auth_type = user.get("auth_type", "jwt")
     if is_worker_or_api_key(user):
         return
-    # Issue #3350：引擎行在 runtime 域（注册/心跳写 runtime 库），必须按域取连接；
+    # 引擎行在 runtime 域（注册/心跳写 runtime 库），必须按域取连接；
     # 用进程库（mgmt）查 → runtime 库的引擎恒 404。
     with _runtime_cursor() as c:
         c.execute("SELECT scope, owner_id, repo_key FROM agent_runtimes WHERE id=?", (runtime_id,))
@@ -2534,10 +2552,18 @@ def _require_runtime_owned(runtime_id: int, credential_id: int) -> None:
 
     他人 runtime_id → 403（fail-closed，不泄露任务信息）。
     """
+    # 生产端点由 _require_credential 保证 credential_id>0；<=0 仅出现在
+    # legacy/单测脚手架（无凭据上下文的历史 runtime），此时不做归属判定。
+    try:
+        _cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        _cid = 0
+    if _cid <= 0:
+        return
     with db_lock:
         c = db.cursor()
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=? AND credential_id=?",
-                  (runtime_id, credential_id))
+                  (runtime_id, _cid))
         if not c.fetchone():
             raise HTTPException(status_code=403, detail={
                 "code": 403, "message": "runtime not owned by this credential"})
@@ -2594,7 +2620,7 @@ def _attach_skill_obs(task: dict) -> None:
             return
         _okey = _resolve_task_skill_object_key(task)
         if not _okey:
-            # [rebase 并入 2026-11-12] 基线 #617：skill 按名未命中 → 按 agent_type 回退
+            # [rebase 并入 2026-11-12] 基线 ：skill 按名未命中 → 按 agent_type 回退
             # 官方检查器（worker 无库，服务端解析后以 skill_fallback 下发：名字 + id，
             # worker 物化其 zip 并提示 `grape skills detail --skill_id <id>`）
             try:
@@ -2693,6 +2719,9 @@ async def runtime_claim(runtime_id: int, request: Request, body: RuntimeClaimBod
 
 def _claim_once(runtime_id: int, request: Request, body: RuntimeClaimBody | None,
                 credential_id: int):
+    # P1-1（2026-12-19）：claim 入口必须与 claim-bound 同口径校验 runtime 归属，
+    # 否则持有任意有效 rta_ 的 worker 可代领他人引擎名下任务。
+    _require_runtime_owned(runtime_id, credential_id)
     task = service.claim(
         runtime_id,
         expected_task_id=(body.expected_task_id or None) if body else None,
@@ -2770,20 +2799,20 @@ def _get_tags_impl(runtime_id: int, credential_id: int):
     return {"tags": tags}
 
 
-# ===== Issue #4767：env 组装（LLM 凭据注入）异常处理拆分 =====
+# ===== env 组装（LLM 凭据注入）异常处理拆分 =====
 # 瞬态服务端异常（db_lock 超时 / schema 漂移 / select_llm_cred 异常）此前被
 # catch-all 压成通用「环境准备失败」，与「用户真缺 LLM 凭据」混淆且失败现场
 # 无 task_id/异常类型不可检索。拆分后：
 # - except 分支按子阶段结构化记录（task_id + 异常类名 + 子阶段），落
-#   log.error + report_messages（task_messages/agent_logs 可按 task_id 检索）；
+# log.error + report_messages（task_messages/agent_logs 可按 task_id 检索）；
 # - 返回语义拆分：真缺凭据 → LLM_CRED_MISSING（文案不变）；组装异常 →
-#   env_error + ENV_ASSEMBLY_*（db_lock 类先短退避重试一次再判失败）。
+# env_error + ENV_ASSEMBLY_*（db_lock 类先短退避重试一次再判失败）。
 
 ENV_ASSEMBLY_DB_LOCK = "ENV_ASSEMBLY_DB_LOCK"
 ENV_ASSEMBLY_INTERNAL = "ENV_ASSEMBLY_INTERNAL"
 LLM_CRED_MISSING = "LLM_CRED_MISSING"
 
-# Issue #4767 子阶段名 → Issue #4783 兼容阶段名（llm_cred_stage 下发值）。
+# 子阶段名 → 兼容阶段名（llm_cred_stage 下发值）。
 # 两套命名在日志/告警侧并存：4767 用具体环节，4783 用分布阶段。
 _LLM_STAGE_ALIAS = {
     "runtime_engine_lookup": "runtime_lookup",
@@ -2864,50 +2893,44 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
             try:
                 # 原来是四表 JOIN 且用 json_extract（SQLite 方言）—— 三库/MySQL 下必然失败，
                 # 一直被 except 吞掉等于从未生效。改为分步读 + Python 解析 JSON。
+                # [2026-12-22] 推导下沉到 runtime.agents.llm_availability.resolve_llm_scope：
+                # claim 资格闸与 env 组装共用同一份实现，避免两侧口径漂移
+                # （闸门说「没配置」、env 组装又说「有」）。
+                from src.domains.runtime.agents.llm_availability import resolve_llm_scope
                 with db_lock:
                     c = db.cursor()
                     c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
                     _t_row = c.fetchone()
-                    _prov_id = ""
-                    if _t_row and _t_row[0]:
-                        c.execute("SELECT runtime_info FROM agent_runtimes WHERE id=?", (_t_row[0],))
-                        _r_row = c.fetchone()
-                        if _r_row and _r_row[0]:
-                            try:
-                                _prov_id = str(json.loads(_r_row[0]).get("provider_id") or "")
-                            except (ValueError, TypeError):
-                                _prov_id = ""
-                    _scope_row = None
-                    if _prov_id:
-                        from src.domains.mgmt import public as _mg_prov
-                        _cred_id = _mg_prov.sandbox_provider_credential_id(_prov_id)
-                        if _cred_id:
-                            c.execute("SELECT scope, repo_key FROM runtime_credentials WHERE id=?",
-                                      (_cred_id,))
-                            _scope_row = c.fetchone()
+                    _rid_scope = int((_t_row[0] if _t_row else 0) or 0)
+                    _scope = resolve_llm_scope(c, _rid_scope, task_repo_key or "")
+                _llm_mode = str(_scope.get("mode") or "user")
+                _llm_repo_key = str(_scope.get("repo_key") or "")
             except Exception:
                 pass
-            if _scope_row and (_scope_row[0] in ("global", "repo")):
-                _llm_mode = "repo"
-                _llm_repo_key = task_repo_key or (_scope_row[1] or "")
 
             _stage = "select_llm_cred"
-            from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
+            from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred_ex
             with db_lock:
                 c = db.cursor()
-                _llm_row = select_llm_cred(c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
+                _llm_row, _cred_source = select_llm_cred_ex(
+                    c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
             if _llm_row:
                 env["_LLM_PROVIDER"], env["_LLM_API_KEY"], env["_LLM_BASE_URL"], env["_LLM_MODEL"] = _llm_row
+                env["llm_cred_source"] = _cred_source or _llm_mode
+                env["llm_scope"] = _llm_mode
                 return None
             # spec A：显式失败标记 + 指引（worker 据此不建箱）
-            # Issue #4767：真缺凭据路径文案与行为不变，仅新增 error_code 供终态回填。
-            _src_zh = "仓库设置" if _llm_mode == "repo" else "用户设置"
-            return {"llm_cred_missing": True, "llm_cred_source": _llm_mode,
+            # 真缺凭据路径文案与行为不变，仅新增 error_code 供终态回填。
+            # 2026-12-16：global 场景只允许系统凭据，失败提示改指向管理台，禁止引向用户设置。
+            _src_zh = "仓库设置" if _llm_mode == "repo" else ("管理台 → 系统 LLM 凭据" if _llm_mode == "global" else "用户设置")
+            _source_out = "repo" if _llm_mode == "repo" else ("system" if _llm_mode == "global" else "user")
+            _level = "系统级" if _llm_mode == "global" else ("仓库级" if _llm_mode == "repo" else "个人级")
+            return {"llm_cred_missing": True, "llm_cred_source": _source_out,
                     "error_code": LLM_CRED_MISSING,
-                    "llm_cred_hint": f"缺少 LLM 凭据：该任务使用{'仓库级' if _llm_mode == 'repo' else '个人级'}沙箱平台，"
-                                     f"请在【{_src_zh} → LLM 凭据】为引擎 {engine_type or 'common'} 配置后重试"}
+                    "llm_cred_hint": f"缺少 LLM 凭据：该任务使用{_level}沙箱平台，"
+                                     f"请在【{_src_zh}】为引擎 {engine_type or 'common'} 配置后重试"}
         except Exception as _e:
-            # Issue #4767：组装异常不再被吞成「凭据不可读」——按子阶段结构化记录
+            # 组装异常不再被吞成「凭据不可读」——按子阶段结构化记录
             # （task_id + 异常类名 + error_code），异常原文（可能含 schema/表名）只进
             # 服务端日志与 task_messages，不进用户文案。
             _code = _classify_env_assembly_exc(_e)
@@ -2918,7 +2941,7 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
                          f"attempt={_attempt} backoff={_backoff}s")
                 _time.sleep(_backoff)
                 continue
-            # [Issue #4783] 结构化巡检行：专用异常携带 task_id/注入阶段/异常类型，
+            # [] 结构化巡检行：专用异常携带 task_id/注入阶段/异常类型，
             # 前缀保持 llm_cred_missing 便于既有告警规则继续匹配，cause 只取类型名。
             from src.domains.runtime.engine.dependency_check import LLMCredentialInjectionError
             _inj = LLMCredentialInjectionError(task_id=task_id,
@@ -3013,7 +3036,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     跨账号/跨 runtime 读取 → 404（与任务不存在同形），拒绝路径不查询/组装
     任何 env，密钥不进进程内存。
     """
-    # Issue #4422：fail-closed 对象级授权——先于任何 env 组装/密钥读取。
+    # fail-closed 对象级授权——先于任何 env 组装/密钥读取。
     ensure_task_access(task_id, credential_id)
     import json as _json
     from src.kernel.session_manager import db, db_lock
@@ -3038,22 +3061,22 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _task_agent_type = (_r[1] or "") if _r else ""
     except Exception:
         pass
-    # Issue #1858：worker 执行前重拉任务 env 时，按任务 runtime 下发三面基址，
+    # worker 执行前重拉任务 env 时，按任务 runtime 下发三面基址，
     # 覆盖历史任务/旧快照（此前只下发凭据，旁路路径仍可能缺 GRAPE_A2A_BASE_URL）。
     try:
         from src.kernel.prompt_builder import resolve_task_server_env
         env.update(resolve_task_server_env(_task_runtime_id))
     except Exception as _base_e:
         log.warning(f"runtime_task_env service base resolve failed for task={task_id}: {_base_e}")
-    # Issue #990：会话 token 与 shell 环境快照同步——valid 时复用快照 token，
+    # 会话 token 与 shell 环境快照同步——valid 时复用快照 token，
     # 失效/轮换时签发新 token 并回写 agent_tasks.env_extra，随后返回给 worker。
-    # Issue #990：只同步 GRAPE_SESSION_TOKEN，不覆盖任务快照中的其它显式 env
+    # 只同步 GRAPE_SESSION_TOKEN，不覆盖任务快照中的其它显式 env
     # （如 GRAPE_CLI_MODE），避免超出 Spec 范围改变 CLI 作用域语义。
     from src.domains.runtime.engine.service import sync_task_session_token
     session_token = sync_task_session_token(task_id)
     if session_token:
         env["GRAPE_SESSION_TOKEN"] = session_token
-    # Issue #1745：跨场景转交后，任务快照中的 GRAPE_SCENE_ID 可能仍是源场景；
+    # 跨场景转交后，任务快照中的 GRAPE_SCENE_ID 可能仍是源场景；
     # 执行前按 Issue 当前归属场景（issues detail.scene_id 同源）校正，PR 订阅任务保留订阅语义。
     try:
         from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
@@ -3077,13 +3100,13 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _raw_ee, task_id=task_id, row_kind="agent_tasks",
                 plaintext_policy="report", credential_id=credential_id)
             if isinstance(_ee_env, dict) and not _ee_status:
-                # 不直接并进 env：/env 仅含本次新鲜 env；快照由 worker 自行合并（#990 契约）。
+                # 不直接并进 env：/env 仅含本次新鲜 env；快照由 worker 自行合并（契约）。
                 _env_extra_included = True
             else:
                 _ee_env = {}
     except Exception as _ee_err:  # noqa: BLE001 - 合并不成不影响既有 env 组装
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
-    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
     # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
     # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
     _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
@@ -3097,10 +3120,10 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
-    # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
+    # 组装段拆到 _assemble_llm_credentials——except 分支按子阶段
     # 结构化记录（可按 task_id 检索），真缺凭据（LLM_CRED_MISSING，文案不变）
     # 与组装异常（env_error + ENV_ASSEMBLY_*）返回语义分离。
-    # Issue #4783：异常分支仍下发 llm_cred_stage/llm_cred_cause（由 helper 内
+    # 异常分支仍下发 llm_cred_stage/llm_cred_cause（由 helper 内
     # LLMCredentialInjectionError 统一产出），worker 据此对 env_error 有限重试。
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
     if _llm_payload is not None:
@@ -3197,7 +3220,7 @@ def _audit_task_custom_fields(task_id: str, requested, credential_id: int) -> di
     `requested` 为 None 时审计当前来源下全部已配置字段（仅用于服务端失败诊断，
     不对外暴露字段全集）。
     """
-    # Issue #5456 归域：与 _load_autopilot_custom_fields 同 owner 域口径，
+    # 归域：与 _load_autopilot_custom_fields 同 owner 域口径，
     # 读 agent_tasks 走 runtime 域连接（scan_pgconn 棘轮项）。
     with _dbreg.read_cursor_for("runtime") as c:
         row = c.execute(
@@ -3366,7 +3389,9 @@ def _claim_by_tag_impl(runtime_id: int, tag: str,
     """Claim task by tag + scope isolation (event-dispatch-redesign-v2.md 2.4).
 
     Workers with engine tags can claim tasks matching their tag and scope.
+    [P1-1 2026-12-19] 入口先校验 runtime 归属（与 claim-bound 一致）。
     """
+    _require_runtime_owned(runtime_id, credential_id)
     task = service.claim_by_tag(
         tag, runtime_id,
         expected_task_id=(body.expected_task_id or None) if body else None,
@@ -3499,12 +3524,12 @@ def runtime_task_lookup(runtime_id: int,
     return {"task": task}
 
 
-# ===== Issue #1011：claim-by-uid 协议 v2 端点（双端点并存期）=====
+# ===== claim-by-uid 协议 v2 端点（双端点并存期）=====
 # 设计（docs/issue-868/claim-by-uid-v2-protocol-spec.md §2.1 勘误后口径）：
 # - v2 路由只做寻址键转换（uid → runtime_id），随后**直接调用 v1 路由函数**，
-#   服务层逻辑与 v1 完全共用（语义零漂移）；
+# 服务层逻辑与 v1 完全共用（语义零漂移）；
 # - uid 命中 → 按该引擎行认领；uid 失效 + body.runtime_id 命中 → 回退 id 认领
-#   （并存期兜底）；双失效 → 404 UNKNOWN_ENGINE_UID（绝不静默 200 空任务）；
+# （并存期兜底）；双失效 → 404 UNKNOWN_ENGINE_UID（绝不静默 200 空任务）；
 # - v1 端点保留不变（旧 worker 唯一路径），v1 流量归零后阶段 5 统一下线。
 
 class RuntimeClaimBodyV2(RuntimeClaimBody):
@@ -3738,7 +3763,7 @@ async def runtime_heartbeat_v2(body: HeartbeatBodyV2, request: Request,
         return resolved_ids, stale_uids
 
     resolved_ids, stale_uids = await asyncio.to_thread(_resolve_uids)
-    # Issue #4349（stale 刷屏治理）：stale 段由每 uid 一条 WARNING 改为
+    # （stale 刷屏治理）：stale 段由每 uid 一条 WARNING 改为
     # 一次性 ERROR + 按 (uid, credential_id) 窗口限频；每次失效照常计入
     # grape_runtime_v2_stale_uid_total{source="heartbeat"}，同请求携带的
     # body.runtime_ids 尽力关联到报告（/runtimes 详情的 stale 标记来源）。
@@ -3754,7 +3779,7 @@ async def runtime_heartbeat_v2(body: HeartbeatBodyV2, request: Request,
     for rid in (body.runtime_ids or []):
         if rid not in merged:
             merged.append(rid)
-    # Issue #4349（心跳丢失可观测）：stale_uids 非空且无 runtime_ids 回退 →
+    # （心跳丢失可观测）：stale_uids 非空且无 runtime_ids 回退 →
     # 本次心跳的引擎状态整体丢弃（响应虽回 engine_uids_stale 计数，但此前
     # 无指标/日志，SRE 只能靠日志行数发现）。显式计数
     # grape_runtime_v2_heartbeat_uid_lost_total + 按凭据限频 ERROR。
@@ -3806,7 +3831,7 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
                            engine=body.engine, run_token=body.run_token,
-                           # Issue #5281：v2 必须同步透传一手错误帧，否则按 uid 上报
+                           # v2 必须同步透传一手错误帧，否则按 uid 上报
                            # 的任务失败原因仍会退化成进度叙述。
                            task_errors=body.task_errors,
                            write_denied=body.write_denied)
@@ -3886,8 +3911,8 @@ def runtime_task_start(task_id: str, body: TaskStartBody | None = None,
     # [ghost-running] Receipt state-machine guard:
     # 1) a terminal task must never be flipped back to running by a late receipt;
     # 2) the task must still be bound to an engine owned by this credential
-    #    (a requeued task has runtime_id=0, so a stale receipt is rejected instead
-    #    of leaving a running row with no engine and no started_at);
+    # (a requeued task has runtime_id=0, so a stale receipt is rejected instead
+    # of leaving a running row with no engine and no started_at);
     # 3) running with started_at set -> idempotent return for worker retries.
     _st = str(t.get("status") or "").strip().lower()
     if _st in ("completed", "failed", "cancelled", "timeout_failed"):
@@ -3919,14 +3944,14 @@ def runtime_task_progress(task_id: str, body: ProgressBody, credential_id: int =
 
 @router.post("/tasks/{task_id}/messages")
 def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int = Depends(_require_credential)):
-    # [Issue #4422] 同口径归属校验：按 task_id 写任务消息同样要求凭据归属。
+    # [] 同口径归属校验：按 task_id 写任务消息同样要求凭据归属。
     ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if task and task.get("status") in ("failed", "cancelled", "completed"):
         raise HTTPException(status_code=410, detail={"code": 410, "message": f"task already {task.get('status')}"})
     # 自动修复：worker 上报了消息说明已在执行，但 task_start 可能调用失败
     # 导致 status 仍为 queued/dispatched → 自动更新为 running
-    # Issue #4449 竞态守卫（PR !2367 E2E 发现）：刚被 force 回队的任务处于保护窗口
+    # 竞态守卫（PR !2367 E2E 发现）：刚被 force 回队的任务处于保护窗口
     # （容量预检排队），此时到达的 worker 消息是回队前的滞后批——翻回 running 不写
     # started_at 会让 claim 永不重认领（永久僵尸）。宁可迟转（窗口 60s 后照常翻转），
     # 不可卡死。
@@ -3951,7 +3976,7 @@ def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int =
             log.warning(f"auto-fix skipped: task={task_id} status={task.get('status')} "
                         f"credential_id={credential_id} reason={_msg_why} "
                         f"(stale worker receipt on reassigned task)")
-    # Issue #975（QA 复审 Spec #1）：批次回执带 seq 范围——只对 dict 消息预留/计数
+    # （QA 复审 Spec #1）：批次回执带 seq 范围——只对 dict 消息预留/计数
     # （service.report_messages 跳过非 dict，不消耗 seq，计入即假回执）；同步兜底路径
     # 直接采用实际落库回执，异步路径返回预约范围（实际范围以服务端落库日志为准）
     _count = sum(1 for m in (body.messages or []) if isinstance(m, dict))
@@ -4025,10 +4050,10 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "stale report (run_token mismatch), task likely requeued or rerun"})
     _usage = {"session_id": body.session_id, "work_dir": body.work_dir, "engine": body.engine,
-              # Issue #5370：零产出判非成功的 worker 侧证据（complete_task 消费）
+              # 零产出判非成功的 worker 侧证据（complete_task 消费）
               "write_denied": bool(body.write_denied)}
     service.set_task_signal(task_id, "stream_ended")
-    # Issue #5281：worker 上报的 turn/stream 级 error 帧透传收口，作为 failure_info
+    # worker 上报的 turn/stream 级 error 帧透传收口，作为 failure_info
     # 的首选证据源（无帧时收口继续按进程退出信息兜底）。
     service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code,
                                    usage=_usage, task_errors=body.task_errors)
@@ -4042,7 +4067,7 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
 
 @router.post("/tasks/{task_id}/fail")
 def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends(_require_credential)):
-    # [Issue #4422] 同口径归属校验：任务终态写入按 task_id，跨归属 fail 404。
+    # [] 同口径归属校验：任务终态写入按 task_id，跨归属 fail 404。
     ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
@@ -4069,9 +4094,9 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
                                                        f"another engine ({_fail_why})"})
     # 透传 worker 上报的真实 exit_code（旧硬编码 1 → 死 session 检测的"连续3次负数"
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
-    # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）一并透传，供
+    # error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）一并透传，供
     # fail_task 回填 task_errors 与 failure_info。
-    # Issue #6445：error 帧一并透传，fail_task 从中取结构化 error_kind 判恢复。
+    # error 帧一并透传，fail_task 从中取结构化 error_kind 判恢复。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
                       exit_code=body.exit_code, error_code=body.error_code,
                       task_errors=body.task_errors)
@@ -4091,7 +4116,7 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
     #1071 活跃度守卫会拒收回队（recycled=False → 任务悬在 running）。force 跳过该守卫
     并把 created_at 推到队尾，避免同一任务被立即重认领形成热循环。
     """
-    # [Issue #4422] 同口径归属校验：requeue 改写任务状态，跨归属请求 404。
+    # [] 同口径归属校验：requeue 改写任务状态，跨归属请求 404。
     ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
@@ -4100,6 +4125,22 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
                               expect_started_at=body.run_token or None,
                               queue_wait=str(body.queue_wait or ""))
     return {"status": "requeued", "recycled": ok}
+
+
+def _owned_active_task_ids(c, runtime_id: int, task_ids) -> set:
+    """活跃白名单裁剪：只保留该 runtime 名下的任务（P1-2）。
+
+    白名单来自请求体（调用方自报），若不校验归属，可把他人任务 id 塞进本 runtime
+    的白名单——虽不影响他人行，但会让状态语义/排障口径失真。仍以 runtime_id 为
+    唯一作用域，绝不放宽 SELECT。
+    """
+    _ids = [str(x) for x in (task_ids or []) if x]
+    if not _ids:
+        return set()
+    _ph = ",".join("?" * len(_ids))
+    c.execute(f"SELECT id FROM agent_tasks WHERE runtime_id=? AND id IN ({_ph})",
+              (int(runtime_id), *_ids))
+    return {str(r[0]) for r in (c.fetchall() or [])}
 
 
 @router.post("/runtimes/{runtime_id}/recover-orphans")
@@ -4128,7 +4169,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
     （NULL 兜底 created_at）距 now 不足 RECOVER_GRACE_SECONDS（默认 300s，
     覆盖队列出队+引擎冷启动上界）直接 skipped，attempts 不变、不回炉。
     """
-    # Issue #1495：活跃窗口单点收敛到 task_activity 具名常量（数值沿用 1200s 不变，
+    # 活跃窗口单点收敛到 task_activity 具名常量（数值沿用 1200s 不变，
     # 原 RECOVER_ACTIVITY_WINDOW 环境变量口除名——「一处定义」硬约束）；
     # 判定改走 has_recent_activity（Python 侧解析 epoch 比较），消除 TEXT 列逐字节
     # 比较对 created_at 写入格式的隐含依赖（表默认值空格格式行 / 无微秒 ISO 行）。
@@ -4140,17 +4181,19 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
     _now = datetime.now(timezone.utc)
     _active_cutoff = (_now - timedelta(seconds=RECOVER_ACTIVITY_WINDOW)).isoformat()
     _grace_cutoff_dt = _now - timedelta(seconds=RECOVER_GRACE_SECONDS)
-    # Issue #1750 P1-A：worker 自报活跃白名单（请求体可选，缺省空集合）。
+    # P1-A：worker 自报活跃白名单（请求体可选，缺省空集合）。
     # 白名单是「调用方主动声明」的正向信号，优先级最高——命中即跳过往返，
     # 静默型长任务（长时间无 task_messages）不再被误判孤儿。
-    _active_whitelist = set((body.active_task_ids if body else []) or [])
-    # 「认领了但从未启动引擎会话」判死阈值（事件 #9733）：worker 把任务 claim 成 running，
+    # [P1-2 2026-12-19] 白名单只接受该 runtime 名下的任务（见下方过滤）；入口同时
+    # 校验 runtime 归属，防止他人的 engine 触发本 runtime 的恢复流程。
+    _active_whitelist_raw = set((body.active_task_ids if body else []) or [])
+    # 「认领了但从未启动引擎会话」判死阈值（事件 ）：worker 把任务 claim 成 running，
     # 却始终没有写 runtime_session_id（引擎进程压根没起来），此时回炉 queued 只会被同一个
     # worker 再 claim 一次再卡一遍 —— 用户看到的就是永久 running 且 agent 没有任何输出。
     # 用比 300s 宽限期更短的阈值单独判死，让故障更早暴露（引擎冷启动上界 90s 足够）。
     from src.domains.runtime.agents.failure_info import (
         ENGINE_START_FAILURE_ERROR_TYPE, claim_no_session_fail_seconds,
-        engine_start_failure_text)
+        engine_never_started, engine_start_failure_text)
     CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     # 近期仍在上报消息的任务视为活跃，不参与孤儿回收（窗口需大于回收判定的静默容忍度）
     RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
@@ -4158,8 +4201,10 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
     _fail_reason_by_tid: dict[str, str] = {}
     _fail_error_type_by_tid: dict[str, str] = {}
     skipped_active_reason = {}
+    _require_runtime_owned(runtime_id, credential_id)
     with db_lock:
         c = db.cursor()
+        _active_whitelist = _owned_active_task_ids(c, runtime_id, _active_whitelist_raw)
         # 一并取出「最近一次上报消息的时刻」：引擎说得出话就说明它还活着。
         # 缺这一条时，长任务在两步之间静默超过回收窗口就被判孤儿、回炉重认领，
         # 再卡再回炉，循环里每轮都去抢同一行 events（实测 1205 lock wait timeout），
@@ -4183,7 +4228,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
             _seq_by_tid[tid] = ev_seq
         for (tid, attempts, rid, _ev_seq, started_at, created_at, _rsid, _last_msg,
              _pool_tag, _pool_type, _agent_type, _recovery) in rows:
-            # Issue #1750 P1-A：白名单命中 → worker 自报仍在跑，直接 skipped_active。
+            # P1-A：白名单命中 → worker 自报仍在跑，直接 skipped_active。
             # 位置在年龄闸门与活跃窗口之前（白名单优先级最高）：静默型长任务即使
             # 超龄且窗口内无消息，也绝不会被回炉。
             if tid in _active_whitelist:
@@ -4208,12 +4253,12 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                     _age_seconds = (_now - _age_dt0).total_seconds()
                 except Exception:
                     _age_seconds = None
-            # 「认领但从未启动会话」→ 直接判死，不进无限回炉（事件 #9733 实锤：
+            # 「认领但从未启动会话」→ 直接判死，不进无限回炉（事件 实锤：
             # worker 认领后引擎进程没起来，runtime_session_id 恒空、task_messages 恒 0，
             # 回炉后同一 worker 再次认领再次卡住，用户侧表现为永久 running 且无任何输出）。
-            # Issue #6507：超阈值首轮即判死——回队只会被同一引擎再认领再次卡住，
+            # 超阈值首轮即判死——回队只会被同一引擎再认领再次卡住，
             # 最终耗尽尝试；与 sweeper 的 sweep_no_session 同阈值、同文案、同归因。
-            if (not (_rsid or "").strip()) and _age_seconds is not None \
+            if engine_never_started(_rsid, _last_msg) and _age_seconds is not None \
                     and _age_seconds >= CLAIM_NO_SESSION_FAIL_SECONDS:
                 _fail_txt = engine_start_failure_text(
                     _age_seconds, CLAIM_NO_SESSION_FAIL_SECONDS)
@@ -4236,7 +4281,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 _fail_reason_by_tid[tid] = _fail_txt
                 _fail_error_type_by_tid[tid] = ENGINE_START_FAILURE_ERROR_TYPE
                 continue
-            # 年龄闸门（Issue #370）：started_at（NULL 兜底 created_at）距 now 不足
+            # 年龄闸门（）：started_at（NULL 兜底 created_at）距 now 不足
             # 宽限期 → 直接 skipped，防止刚派发的新任务被误判孤儿反复回炉。
             # 时间戳解析失败保守跳过闸门，继续后续活跃度检查（保持旧行为：回收）。
             if _age_seconds is not None:
@@ -4305,7 +4350,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 from src.domains.runtime.engine.service import release_busy_slot
                 release_busy_slot(rid, cursor=c)
         db.commit()
-    # Issue #5248（T2）：引擎重启续跑强制重铸会话 token。被回炉（recovered）的任务
+    # （T2）：引擎重启续跑强制重铸会话 token。被回炉（recovered）的任务
     # 会由重启后的 worker 重新 claim 执行，旧进程手里的 tk_ 可能已过期/被撤销——
     # 不沿用旧值，强制走 sync_task_session_token(force=True) 轮换并回写 env_extra，
     # 与 cascade_resume.revive_and_reissue 同一 token 重签发原语。
@@ -4317,7 +4362,7 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 log.warning(f"recover-orphans: token reissue returned empty for task {_tid}")
         except Exception as _tke:  # noqa: BLE001 - 换发失败不阻断判死/回炉主流程
             log.warning(f"recover-orphans: token reissue failed for task {_tid}: {_tke}")
-    # Issue #369：attempts 封顶判死 → 完整回写关联事件诊断字段
+    # attempts 封顶判死 → 完整回写关联事件诊断字段
     # （result/exit_code/completed_at，对齐 event_pipeline._fail_event 语义；
     # update_event_complete 终态保护天然幂等，双主 scp 同步两侧重复回写安全）
     for tid in force_failed:
@@ -4436,10 +4481,10 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
             raise _takeover_context_not_found(issue_number) from None
         raise
     messages = service.list_task_messages_recent(task_id, limit=200)
-    # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
+    # （QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
     # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
-    # Issue #6083：解密后的明文不得直接出网——按键名脱敏后再序列化（敏感键占位符），
+    # 解密后的明文不得直接出网——按键名脱敏后再序列化（敏感键占位符），
     # 拒绝服务端正则覆盖不到的键（GRAPEKEY/GRAFANAKEY 等）明文泄露。
     env_extra_error = ""
     try:
@@ -4489,7 +4534,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
     _raw_env = task.get("env_extra") or {}
     _env_extra = redact_env_extra(_raw_env)
-    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 派发期声明注入审计（仅变量名/状态，无值）随快照返回，
     # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         parse_dispatch_env_audit,
@@ -4544,7 +4589,12 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
 @router.post("/tasks/{task_id}/cancel", operation_id="runtime_task_cancel", summary="Cancel task", description="Cancels a task (status=cancelled); the worker exits on the next heartbeat.")
 @audited
 def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
-    """取消任务（M2-5）：置 cancelled；执行侧由 worker 感知退出。"""
+    """取消任务（M2-5）：置 cancelled；执行侧由 worker 感知退出。
+
+    [P1-5 2026-12-19] 入口先按任务可见性校验归属（跨账号 404，不泄露任务存在性）。
+    """
+    from src.domains.runtime.task_access import ensure_task_user_access
+    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
@@ -4565,13 +4615,18 @@ def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
                          "task's terminal status. Idempotent; safe to call repeatedly.")
 @audited
 def converge_event(task_id: str, user: dict = Depends(require_no_session_token)):
-    """Issue #587：回报丢失补偿重试入口——按任务终态强制收敛关联事件（幂等）。"""
+    """Issue #587：回报丢失补偿重试入口——按任务终态强制收敛关联事件（幂等）。
+
+    [P1-5 2026-12-19] 与 cancel 同口径：先校验任务归属，再收敛/审计。
+    """
+    from src.domains.runtime.task_access import ensure_task_user_access
+    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     _res = service.converge_event_to_task(task_id)
     log.info(f"converge-event: task={task_id} by={user.get('username', '')} result={_res.get('status')}")
-    # Issue #587 审查修复：补偿收敛同为管理端修复操作，与 terminate/redispatch 一致强制审计留痕
+    # 审查修复：补偿收敛同为管理端修复操作，与 terminate/redispatch 一致强制审计留痕
     if task.get("event_seq"):
         try:
             from src.domains.runtime.routes.events import _audit_admin_action
@@ -4856,7 +4911,7 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
     vis = load_user_visibility(user)
     scope_visible = bool(vis.get("admin")) or cid in vis["credential_ids"]
     with _domain_cursor("runtime") as c:
-        # Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底计入
+        # runtime_id=0 的终态任务按事件侧引擎归属兜底计入
         # （与设备视图同一归属函数，单一来源），--status 过滤口径一致。
         fallback_ids = _terminal_task_ids_by_event_engine(c, rids, status)
         if fallback_ids:
@@ -4925,7 +4980,7 @@ def list_credential_worker_instances(cid: int, user: dict = Depends(require_no_s
 
 def _server_url() -> str:
     try:
-        # Issue #471 E1（QA 建议）：register 响应的 server_url 是 worker 回连地址
+        # E1（QA 建议）：register 响应的 server_url 是 worker 回连地址
         # （设备/CLI 回连服务端用），与 devstage RUNTIME_SERVER_URL / 任务 server_url
         # 同语义——对齐 get_worker_connect_url（未配置回退 server_base_url）。
         from src.domains.mgmt.public import get_worker_connect_url
@@ -5059,6 +5114,37 @@ def runtime_install_latest(credential_id: int = Depends(_require_credential)):
     return {"version": worker_code_version()}
 
 
+def _package_sha256(path: str) -> str:
+    """包文件 sha256（下载接口日志用；30MB 级，流式读）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _log_worker_package(route: str, pkg: str, *, phase: str) -> None:
+    """下载接口四段日志：start / package（大小+版本+校验）/ end。"""
+    try:
+        size = os.path.getsize(pkg)
+    except OSError:
+        size = -1
+    if phase == "start":
+        log.info("worker package download start route=%s", route)
+        return
+    if phase == "package":
+        try:
+            from src.kernel.worker_package import package_version
+
+            ver = package_version()
+        except Exception:  # noqa: BLE001 - 版本只用于日志，读失败不阻断下载
+            ver = ""
+        log.info("worker package download package route=%s file=%s bytes=%s version=%s sha256=%s",
+                 route, os.path.basename(pkg), size, ver, _package_sha256(pkg))
+        return
+    log.info("worker package download end route=%s bytes=%s", route, size)
+
+
 @router.get("/grape-worker.tar.gz")
 def runtime_worker_package_public():
     """公开下发 Worker 绿色安装包 tar.gz（无需鉴权）。
@@ -5079,18 +5165,23 @@ def runtime_worker_package_public():
         if _pkg_download_count >= _PKG_DOWNLOAD_LIMIT:
             raise HTTPException(status_code=429, detail={"code": 429, "message": "too many concurrent downloads, retry later"})
         _pkg_download_count += 1
+    _log_worker_package("public", "", phase="start")
     try:
         from fastapi.responses import FileResponse, Response
         from src.kernel.worker_package import build_package
         try:
             pkg = build_package()
         except Exception as e:
+            log.warning("worker package download build failed route=public: %s", e)
             raise HTTPException(status_code=500, detail={"code": 500, "message": f"build worker package failed: {e}"})
         if not pkg or not os.path.isfile(pkg):
+            log.warning("worker package download artifact missing route=public")
             raise HTTPException(status_code=500, detail={"code": 500, "message": "worker package not found"})
+        _log_worker_package("public", pkg, phase="package")
         # P2-D: nginx X-Accel-Redirect mode — let nginx serve the file directly
         if os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
             _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
+            _log_worker_package("public", pkg, phase="end")
             return Response(
                 headers={
                     "Content-Type": "application/gzip",
@@ -5099,6 +5190,7 @@ def runtime_worker_package_public():
                 },
                 status_code=200,
             )
+        _log_worker_package("public", pkg, phase="end")
         return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
     finally:
         with _pkg_download_lock:
@@ -5174,7 +5266,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
       由前端依据 degraded 区分「确实无引擎」与「查询失败」，不做误引导。
     """
     from src.domains.mgmt.public import get_server_base_url  # 跨域走 owner public
-    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（Issue #6073 F3，QA A8）
+    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（F3，QA A8）
     from src.domains.runtime.engine.executor import discover_backends
     from src.kernel.repo_key import from_repo_key
 
@@ -5185,7 +5277,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     _user = user.get("username") or ""
     _uid = str(user.get("id") or "")
     _org_id = user.get("org_id", 0) or 0
-    # Issue #6073 F3：org 可见性比较统一 settings._org_key 字符串口径（哨兵族
+    # F3：org 可见性比较统一 settings._org_key 字符串口径（哨兵族
     # ''/'0'/'None'/0/None 折叠 ''，uuid 组织原样），与写侧 runtime_register 同源。
     # 旧 SQL `ar.org_id=0` 在 SQLite 是 TEXT 比较（'' ≠ 0）、MySQL 却把 '' 转 0，
     # 经 runtime_register 落库 '' 的在线引擎在 SQLite 侧恒被过滤 → needs_worker 误报。
@@ -5193,7 +5285,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     # repo 匹配值：单一真源等值匹配（engine_onboarding_repo_key）——带前缀原样、
     # 裸形态查 managed_repos 定唯一前缀。不做多形态撒网 IN（跨平台同名仓库泄漏）。
     _rk = engine_onboarding_repo_key(repo or "")
-    # Issue #3857：agent_runtimes / runtime_credentials 属 runtime 域，此前用进程主库
+    # agent_runtimes / runtime_credentials 属 runtime 域，此前用进程主库
     # （持进程锁的 session_manager 连接）读取——三库拓扑下 mgmt 进程主库没有这两张表，必 1146；
     # 异常被下面 except 吞成 WARNING，remote 恒空、needs_worker 恒 true（4 台主控约
     # 216 条/小时）。改走内核唯一路由 `cursor_for("runtime")`：domain → 域连接；
@@ -5211,6 +5303,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
             # 列名修复：此前误用 runtime_credentials 的列名（device_name/owner_name）
             # 查 agent_runtimes——SQLite 抛 no such column 被 except 吞掉，
             # remote 恒空、有在线 worker 的部署也被误报 needs_worker=true。
+
             # 归属三态（注册链路 runtime.py:160-202）：user-scope 行
             # owner_id=str(grape_accounts.id)；repo-scope 行 owner_id=仓库全名
             # （须 JOIN runtime_credentials.owner_name 才能按用户名覆盖）；
@@ -5228,7 +5321,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
             )
             _cols = [d[0] for d in (c.description or [])]
             _all = [{k: row[i] for i, k in enumerate(_cols)} for row in (c.fetchall() or [])]
-            # Issue #6073 F3：org 隔离判定移入 Python 侧 _org_key 过滤（不再让
+            # F3：org 隔离判定移入 Python 侧 _org_key 过滤（不再让
             # SQLite TEXT '' / MySQL ''→0 的转换差异决定可见性）。语义不变：
             # 未归属哨兵族（''）与本人组织可见；他组织引擎不计数、不展示。
             # 个人/本机档跟人走：本查询已限定本人/本人凭据，组织维度不再挡住它们。
@@ -5244,7 +5337,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     except Exception as e:
         degraded = True
         degraded_reason = "query_failed"
-        # 路由定位字段（同 #3826/#3865 口径）：单行日志即可回答「本进程连的是哪个库」，
+        # 路由定位字段（同 / 口径）：单行日志即可回答「本进程连的是哪个库」，
         # 避免「旧进程未重启」与「仍在打 mgmt 库」两种根因在日志上同形。
         _route = "unknown"
         try:
@@ -5489,7 +5582,7 @@ def set_runtime_tags(runtime_id: int, body: dict, request: Request,
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
         # 先写 engine_capabilities：先删旧标签，再插新标签。
-        # Issue #3396 复审（2026-11-20）：只删「平铺角色行」，保留冒号派生行
+        # 复审（2026-11-20）：只删「平铺角色行」，保留冒号派生行
         # （engine:/scene:/scope: 由 sync_derived_agent_tags 维护）。此前无条件 DELETE
         # 会把派生行一并清掉，需等下一次心跳重派生，窗口内按场景/作用域筛引擎会漏这台。
         c.execute("DELETE FROM engine_capabilities WHERE runtime_id=? AND tag NOT LIKE '%:%'",
@@ -5510,7 +5603,7 @@ def set_runtime_tags(runtime_id: int, body: dict, request: Request,
         if not _dbreg.uses_own_dsn("runtime"):
             db.commit()
     log.info(f"Runtime tags set: rid={runtime_id} tags={tags} (engine_capabilities → agent_tags synced)")
-    # Issue #3396 F2（C3）：标签写入审计，经 mgmt public 写（runtime 域不直连 audit_logs）。
+    # F2（C3）：标签写入审计，经 mgmt public 写（runtime 域不直连 audit_logs）。
     try:
         from src.domains.mgmt.public import log_audit as _log_audit
         _log_audit("engine_tag_change", operator_id=user.get("id") or 0,
@@ -5547,7 +5640,7 @@ def set_runtime_broadcast(runtime_id: int, body: BroadcastBody, request: Request
         if not _dbreg.uses_own_dsn("runtime"):
             db.commit()
     log.info(f"Runtime broadcast set: rid={runtime_id} broadcast_enabled={_enabled}")
-    # Issue #3396 F2（C3）同口径审计：经 mgmt public 写（runtime 域不直连 audit_logs）。
+    # F2（C3）同口径审计：经 mgmt public 写（runtime 域不直连 audit_logs）。
     try:
         from src.domains.mgmt.public import log_audit as _log_audit
         _log_audit("engine_broadcast_change", operator_id=user.get("id") or 0,
@@ -5577,7 +5670,7 @@ def set_runtime_max_concurrent(runtime_id: int, body: MaxConcurrentBody,
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
-        # Issue #4814 Required-2：人工设置即「来源=manual」——容量闸的 provider 派生
+        # Required-2：人工设置即「来源=manual」——容量闸的 provider 派生
         # （apply_cloud_max_concurrent / reconcile）此后不得再自动改写该值，否则用户
         # 手工配的并发上限会被 provider max_sandboxes 覆盖掉且无从区分。
         try:
@@ -5673,7 +5766,7 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
-        # Issue #1208：场景标签变更必须同步派生标签（scene: 冒号行 + agent_tags 快照），
+        # 场景标签变更必须同步派生标签（scene: 冒号行 + agent_tags 快照），
         # 否则 selector 的 scene: 维度仍读到旧的 engine_capabilities 行，出现「改了场景却 0 命中」。
         row = c.execute("SELECT r.name, COALESCE(r.credential_id,0), COALESCE(r.scope,'global'), "
                         "COALESCE(r.engine_uid,''), COALESCE(rc.scope,''), COALESCE(r.runtime_info,'') "
@@ -5729,17 +5822,18 @@ def set_runtime_alias(runtime_id: int, body: AliasBody,
 # - 本端点透传 body（protobuf/json/gzip 原样，零解析）→ OTLP_RELAY_TARGET/v1/traces
 # - 鉴权复用 _require_credential（与 claim 同款）；失败透传状态码，业务零影响
 # 目标值按请求现读环境变量（不要恢复成模块级常量）：
-#   ① 模块导入时快照 env，运维改了 OTLP_RELAY_TARGET 却没重启进程，端点会一直回
-#      503「trace relay disabled」，nginx 日志里只有一行 503，分不清「没配」和
-#      「配了没重启」。
-#   ② 换一种不带该 env 的启动方式（自定义 EnvironmentFile / 手工起进程）同样会
-#      静默回 503。现读后 env 变更立即生效；真没配时降级 503 并留一条限频告警。
+# ① 模块导入时快照 env，运维改了 OTLP_RELAY_TARGET 却没重启进程，端点会一直回
+# 503「trace relay disabled」，nginx 日志里只有一行 503，分不清「没配」和
+# 「配了没重启」。
+
+# ② 换一种不带该 env 的启动方式（自定义 EnvironmentFile / 手工起进程）同样会
+# 静默回 503。现读后 env 变更立即生效；真没配时降级 503 并留一条限频告警。
 def _relay_target() -> str:
     return (os.environ.get("OTLP_RELAY_TARGET") or "").strip()
 
 
 _relay_warn_ts = 0.0
-# Issue #3749：启动自检只跑一次（进程内）；与请求期提示共用 _warn_relay_disabled
+# 启动自检只跑一次（进程内）；与请求期提示共用 _warn_relay_disabled
 # 的 10 分钟窗口，避免启动就 WARN 一次、首个请求又 WARN 一次。
 _relay_selfcheck_done = False
 
@@ -5757,7 +5851,7 @@ def _warn_relay_disabled() -> None:
                 "（.env / systemd EnvironmentFile）中配置后中继即启用。")
 
 
-# Issue #3699：禁用态是**配置态确定性分支**（不是事故）——给响应加确定性标记头，
+# 禁用态是**配置态确定性分支**（不是事故）——给响应加确定性标记头，
 # 让访问日志分级能精确区分「中继自己拒绝的 503」与「上游 LGTM 故障透传的 5xx」。
 # 告警频次由 _warn_relay_disabled 的 10 分钟窗口统一节制（13 台 worker × 每 5s 一批，
 # 逐条告警会刷屏）。
@@ -5769,11 +5863,12 @@ from fastapi.responses import Response as _RelayResponse
 # _relay_total 置 None），结果是中继一直在转发、指标却只有 HELP/TYPE 没有任何样本。
 # 只保留本处定义；创建失败要留痕，不能再静默降级。
 #
-# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
+# （合入评审分支后重新收敛）：本模块会在同一进程内被重新导入
 # （tests/conftest.py 的 sys.modules 逐用例隔离、进程内 reload），而 insight registry 由
 # 会话级夹具提前载入并跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，
-# `_relay_total` 又被 except 吞成 None，中继打点整体静默（#3749 的五条指标用例与本单
+# `_relay_total` 又被 except 吞成 None，中继打点整体静默（的五条指标用例与本单
 # 打点用例实测变红）。所以构造成功后把对象挂在 registry 上做锚点，重导入直接复用同一个
+
 # collector：指标连续、sample 的 label 口径不变，且全仓仍只有这一处构造。
 _RELAY_COUNTER_ANCHOR = "_grape_trace_relay_requests_total"
 
@@ -5872,10 +5967,10 @@ async def runtime_traces_relay(request: Request,
                                credential_id: int = Depends(_require_credential)):
     target = _relay_target()
     if not target:
-        # Issue #3699：配置缺失是确定性禁用（重试无意义）。body/状态码契约不变，
+        # 配置缺失是确定性禁用（重试无意义）。body/状态码契约不变，
         # 只加标记头供访问日志精确降噪；补配置提示按 10 分钟限频（见 _warn_relay_disabled）。
         _warn_relay_disabled()
-        # Issue #3749：禁用态也要计入 status="503"——否则「没配」永远进不了指标/告警。
+        # 禁用态也要计入 status="503"——否则「没配」永远进不了指标/告警。
         _relay_count("503")
         return _RelayResponse(status_code=503,
                               content='{"detail":"trace relay disabled"}',
@@ -5888,7 +5983,7 @@ async def runtime_traces_relay(request: Request,
         return _RelayResponse(status_code=413,
                               content='{"detail":"payload too large"}',
                               media_type="application/json")
-    # Issue #4000：客户端（worker OTLP exporter 经网关）在 body 读完前断开时，Starlette
+    # 客户端（worker OTLP exporter 经网关）在 body 读完前断开时，Starlette
     # 抛 `ClientDisconnect`（`str()` 为空）。此前该异常落在 `try` 之外、一路冒到全局处理器，
     # 表现为该端点 500 且 `API error (...): ` detail 为空——客户端早已断开，却把「客户端
     # 主动中止」记成服务端故障（污染 5xx 口径，worker 出口按 5xx 重试放大）。
@@ -5972,7 +6067,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
 
 
 class SandboxStatusBody(BaseModel):
-    # Issue #4447：worker 侧 issue_id / provider_id 可能是 int（任务行 / coerce_provider_id），
+    # worker 侧 issue_id / provider_id 可能是 int（任务行 / coerce_provider_id），
     # 而 Pydantic v2 不做 int→str 隐式转换，原 str 声明会让每次上报 422 且被静默吞掉。
     # 接收端放宽为 int|str 并统一归一为 str，落库口径不变；其它类型显式 422。
     issue_id: "int | str" = ""
@@ -5986,10 +6081,17 @@ class SandboxStatusBody(BaseModel):
     engine_type: str = ""
     provider_id: "int | str" = ""
     error: str = ""   # [沙箱迁移] state=setup_failed 时的失败原因（建箱/引擎初始化异常）
-    # Issue #5432：provider 显式生命周期事件（created/evicted/oom_killed/host_shutdown）；
+    # provider 显式生命周期事件（created/evicted/oom_killed/host_shutdown）；
     # 缺省时由 state 推导（running/creating → created，evicted/oom_killed/host_shutdown 同名）。
     event_type: str = ""
     event_seq: "int | str" = ""   # 可选：调用方已知事件序号时直接对齐，否则按 task 反查
+    instance_id: str = ""         # 复用 grape_t_cloud_sandboxes.id；创建前绑定
+    # desired/observed read model (2026-12-17): Worker 观测版本与墓碑
+    worker_id: str = ""
+    generation: int = 0
+    observed_at: str = ""
+    desired_state: str = ""
+    tombstone: int = 0
 
     @field_validator("issue_id", "provider_id", mode="before")
     @classmethod
@@ -6006,26 +6108,44 @@ class SandboxStatusBody(BaseModel):
         raise ValueError("must be a string or integer")
 
 
-def _get_task_user_id(task_id: str) -> int:
+def _get_task_row(task_id: str):
+    """[P0-1 2026-12-19] 从 runtime 属主库读任务归属（列是 id，不是 task_id）。
+
+    缺行 -> 404；读失败 -> 503。绝不吞异常返回 0/""，否则 user/repo scope
+    会因空归属跳过校验（fail-open）。
+    """
+    _tid = str(task_id or "").strip()
+    if not _tid:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "TASK_NOT_FOUND", "message": "task not found"})
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT user_id FROM agent_tasks WHERE task_id=?", (task_id,))
+        from src.kernel import db_registry as _dbreg
+        with _dbreg.cursor_for("runtime") as c:
+            c.execute("SELECT user_id, repo_key FROM agent_tasks WHERE id=?", (_tid,))
             row = c.fetchone()
-            return int(row[0]) if row and row[0] else 0
-    except Exception:
-        return 0
+    except HTTPException:
+        raise
+    except Exception as _e:  # noqa: BLE001 - 归属读失败必须 fail-closed，不能跳过校验
+        log.warning(f"task owner lookup failed task={_tid}: {_e}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "TASK_LOOKUP_FAILED",
+            "message": "task owner lookup failed"})
+    if not row:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "TASK_NOT_FOUND", "message": "task not found"})
+    return row
+
+
+def _get_task_user_id(task_id: str) -> str:
+    # user_id 在库里是 TEXT（真实用户 id 可能是 UUID）；按字符串比较，避免 int()
+    # 在合法任务上抛 ValueError。空值仍视为「无归属」，由 user scope fail-closed。
+    row = _get_task_row(task_id)
+    return str(row[0] or "")
 
 
 def _get_task_repo_key(task_id: str) -> str:
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT repo_key FROM agent_tasks WHERE task_id=?", (task_id,))
-            row = c.fetchone()
-            return row[0] or "" if row else ""
-    except Exception:
-        return ""
+    row = _get_task_row(task_id)
+    return row[1] or ""
 
 
 def _check_task_access(task_id: str, cred: CredentialContext) -> int:
@@ -6039,7 +6159,9 @@ def _check_task_access(task_id: str, cred: CredentialContext) -> int:
 
     if cred.scope == 'repo':
         _task_repo = _get_task_repo_key(task_id)
-        if cred.repo_key and _task_repo:
+        if cred.repo_key:
+            if not _task_repo:
+                raise HTTPException(status_code=403, detail={"code": 403, "message": "forbidden"})
             try:
                 from src.kernel.repo_key import from_repo_key
                 _cred_norm = (from_repo_key(cred.repo_key) or cred.repo_key).strip()
@@ -6052,29 +6174,495 @@ def _check_task_access(task_id: str, cred: CredentialContext) -> int:
 
     if cred.scope == 'user':
         _task_user_id = _get_task_user_id(task_id)
-        try:
-            _cred_user_id = int(cred.owner_id or 0)
-        except (ValueError, TypeError):
-            _cred_user_id = 0
-        if _cred_user_id and _task_user_id and _cred_user_id != _task_user_id:
+        _cred_user_id = str(cred.owner_id or "")
+        if not _task_user_id:
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "forbidden"})
+        if _cred_user_id and _cred_user_id != _task_user_id:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "forbidden"})
         return _task_user_id
 
     return _get_task_user_id(task_id)
 
 
-@router.post("/tasks/{task_id}/sandbox-status")
-def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: CredentialContext = Depends(_require_credential_ctx)):
-    """[沙箱迁移] cloud_worker 上报沙箱创建/状态变更（无 DB，通过此端点写 grape_t_cloud_sandboxes 表）。
+class SandboxObservedBody(BaseModel):
+    provider_id: "int | str" = ""
+    instance_id: str = ""
+    sandbox_id: str = ""
+    state: str = "running"
+    generation: int = 0
+    observed_at: str = ""
+    task_id: str = ""
+    # [P1 2026-12-19] observe 收养平台箱时的模板/引擎元数据：有值才落库，空值不覆盖、不伪造。
+    template_id: str = ""
+    template_name: str = ""
+    engine_type: str = ""
 
-    - state=killed → UPDATE state='killed'（P2-14：不 DELETE，防 fire-and-forget 乱序复活）
-    - 新沙箱创建 → 同 task_id 旧 running/creating 标 stale
-    - INSERT OR IGNORE + UPDATE（只推进 live 行）
+    @field_validator("provider_id", mode="before")
+    @classmethod
+    def _norm_obs_pid(cls, v):
+        return str(v if v is not None else "")
+
+
+class SandboxObservedBatchBody(BaseModel):
+    events: list[SandboxObservedBody] = []
+
+
+def _validate_observed_task(task_id: str, provider_id: str, cred) -> str:
+    """P1-1：observed 的 task 必须存在、可访问且与 provider 一致；probe: 不当 task。"""
+    _task = str(task_id or "")
+    if not _task:
+        return ""
+    if _task.startswith("probe:"):
+        return ""
+    _check_task_access(_task, cred)
+    _ctx = _task_provider_context(_task)
+    _tpid = str(_ctx.get("provider_id") or "")
+    if _tpid and str(provider_id or "") != _tpid:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "SANDBOX_PROVIDER_MISMATCH",
+            "message": "observed task belongs to another provider"})
+    return _task
+
+
+def _apply_sandbox_observed(body: SandboxObservedBody, cred, worker_id: str) -> bool:
+    from datetime import datetime, timezone
+    from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
+    _pid = str(body.provider_id or "")
+    _sid = str(body.sandbox_id or "").strip()
+    if not _pid or not _sid:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "provider_id/sandbox_id required"})
+    _state = str(body.state or "running").strip()[:32]
+    _gen = max(0, int(body.generation or 0))
+    _now = datetime.now(timezone.utc).isoformat()
+    _obs = str(body.observed_at or _now)[:64]
+    _iid = str(getattr(body, "instance_id", "") or "")
+    # [架构修正 2026-12-19] Probe 不是 Task：旧 Worker 仍可能把 ``probe:<job_id>``
+    # 当作本地 task 身份随 observed 上报。服务端不得把它当任务写回台账。
+    if _state not in _REPORTABLE_SANDBOX_STATES:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "SANDBOX_STATE_INVALID",
+            "message": f"state '{_state}' is not reportable"})
+    _task = _validate_observed_task(getattr(body, "task_id", ""), _pid, cred)
+    # [P1 2026-12-19] observe 收养平台箱时的模板/引擎元数据：有值才落库，空值不覆盖、不伪造。
+    _tpl_id = str(getattr(body, "template_id", "") or "").strip()[:191]
+    _tpl_name = str(getattr(body, "template_name", "") or "").strip()[:255]
+    _eng_type = str(getattr(body, "engine_type", "") or "").strip()[:64]
+    with db_lock:
+        c = db.cursor()
+        # P1-3：同 sandbox_id 已存在时 provider 必须一致（空 provider 的 legacy
+        # 行允许本次观测补齐 provider；跨 provider 一律拒绝）。
+        c.execute("SELECT provider_id, task_id FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+                  (_sid,))
+        _rowp = c.fetchone()
+        if _rowp is not None and str(_rowp[0] or "") not in ("", _pid):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_PROVIDER_MISMATCH",
+                "message": "sandbox row belongs to another provider"})
+        _existing_task = str(_rowp[1] or "") if _rowp is not None else ""
+        if _existing_task and _task and _existing_task != _task:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_TASK_MISMATCH",
+                "message": "sandbox row belongs to another task"})
+        if _iid:
+            c.execute(
+                "UPDATE grape_t_cloud_sandboxes SET provider_id=?, sandbox_id=CASE WHEN ?!='' THEN ? ELSE sandbox_id END, "
+                "state=?, observed_at=?, worker_id=?, generation=CASE WHEN ?>0 THEN ? ELSE generation+1 END, "
+                "last_refresh_at=?, task_id=CASE WHEN ?!='' THEN ? ELSE task_id END, "
+                "template_id=CASE WHEN ?!='' THEN ? ELSE template_id END, "
+                "template_name=CASE WHEN ?!='' THEN ? ELSE template_name END, "
+                "engine_type=CASE WHEN ?!='' THEN ? ELSE engine_type END "
+                "WHERE id=? AND (provider_id=? OR provider_id='') "
+                "AND (?=0 OR ?>generation OR (?=generation AND state=?)) "
+                "AND (state NOT IN ('killed','lost') OR ? IN ('killed','lost'))",
+                (_pid, _sid, _sid, _state, _obs, worker_id, _gen, _gen, _now,
+                 _task, _task,
+                 _tpl_id, _tpl_id, _tpl_name, _tpl_name, _eng_type, _eng_type, _iid,
+                 _pid, _gen, _gen, _gen, _state, _state))
+            if int(c.rowcount or 0) > 0:
+                db.commit()
+                return True
+        c.execute(
+            "UPDATE grape_t_cloud_sandboxes SET provider_id=?, state=?, observed_at=?, "
+            "worker_id=?, generation=CASE WHEN ?>0 THEN ? ELSE generation+1 END, "
+            "desired_state=CASE WHEN ? IN ('killed','lost') THEN ? ELSE desired_state END, "
+            "last_refresh_at=?, task_id=CASE WHEN ?!='' THEN ? ELSE task_id END, "
+            "template_id=CASE WHEN ?!='' THEN ? ELSE template_id END, "
+            "template_name=CASE WHEN ?!='' THEN ? ELSE template_name END, "
+            "engine_type=CASE WHEN ?!='' THEN ? ELSE engine_type END "
+            "WHERE sandbox_id=? AND (provider_id=? OR provider_id='') "
+            "AND (?=0 OR ?>generation OR (?=generation AND state=?)) "
+            "AND (state NOT IN ('killed','lost') OR ? IN ('killed','lost'))",
+            (_pid, _state, _obs, worker_id, _gen, _gen, _state, _state, _now,
+             _task, _task,
+             _tpl_id, _tpl_id, _tpl_name, _tpl_name, _eng_type, _eng_type, _sid,
+             _pid, _gen, _gen, _gen, _state, _state))
+        applied = int(c.rowcount or 0) > 0
+        if not applied:
+            from src.kernel.sandbox_uid import new_row_uid as _nru_obs
+            # [P1 2026-12-19] 观测收养：既无 task 归属也无模板元数据的平台箱无法归属，
+            # 不得作为正常 running 长期保留（否则列表出现“无 task/无模板”的幽灵 running 行）。
+            _ins_state, _ins_error = _state, ""
+            if _state in LIVE_SANDBOX_STATES and not _task and not _tpl_id:
+                _ins_state = "lost"
+                _ins_error = ("unattributed observed sandbox: no task_id and no template metadata; "
+                              "recorded lost until ownership is established")[:500]
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_cloud_sandboxes "
+                "(id, issue_id, repo_key, sandbox_id, provider, provider_id, state, created_at, "
+                "last_refresh_at, agent_installed, task_id, created_by, template_id, template_name, "
+                "engine_type, last_error, desired_state, observed_at, worker_id, generation) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (_nru_obs(), "", "", _sid, "", _pid, _ins_state, _now, _now, 0,
+                 _task, 0, _tpl_id, _tpl_name, _eng_type, _ins_error,
+                 _ins_state, _obs, worker_id, _gen or 1))
+            applied = int(c.rowcount or 0) > 0
+        db.commit()
+    return applied
+
+
+
+@router.post("/sandbox-instances/observed")
+def runtime_sandbox_observed(body: SandboxObservedBody,
+                             cred: CredentialContext = Depends(_require_credential_ctx)):
+    """Worker 上报单实例 observed；worker_id 由 token 推导，不信任请求体。"""
+    from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+    _pid = str(body.provider_id or "")
+    try:
+        _allowed = sandbox_provider_ids_by_credential(int(cred.id)) or []
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"code": 503, "message": "provider auth unavailable"}) from exc
+    if _pid not in _allowed:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "provider not bound to credential"})
+    # P1-3：observed 的 task_id 也必须属于该 provider（伪造 task 归属 → 403）。
+    _obs_task = str(getattr(body, "task_id", "") or "").strip()
+    if _obs_task and not _obs_task.startswith("probe:"):
+        _tctx = _task_provider_context(_obs_task)
+        if not _tctx:
+            log.warning(f"observed rejected reason=task_not_found "
+                        f"credential={int(cred.id)} task={_obs_task} provider={_pid}")
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_TASK_NOT_FOUND",
+                "message": "observed task does not exist"})
+        _tpid = str(_tctx.get("provider_id") or "")
+        if _tpid and _tpid != _pid:
+            log.warning(f"observed rejected reason=task_provider_mismatch "
+                        f"credential={int(cred.id)} task={_obs_task} "
+                        f"task_provider={_tpid} provider={_pid}")
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_PROVIDER_MISMATCH",
+                "message": "observed task belongs to another provider"})
+    _worker_id = f"credential:{int(cred.id)}"
+    applied = _apply_sandbox_observed(body, cred, _worker_id)
+    return {"status": "ok", "applied": applied, "sandbox_id": body.sandbox_id,
+            "state": _state_of(body), "generation": int(body.generation or 0)}
+
+
+def _state_of(body) -> str:
+    return str(body.state or "running")
+
+
+@router.post("/sandbox-observations")
+def runtime_sandbox_observations(body: SandboxObservedBatchBody,
+                                 cred: CredentialContext = Depends(_require_credential_ctx)):
+    """Batch observed events from one Worker (token-derived worker_id)."""
+    from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+    try:
+        _allowed = set(sandbox_provider_ids_by_credential(int(cred.id)) or [])
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"code": 503, "message": "provider auth unavailable"}) from exc
+    _worker_id = f"credential:{int(cred.id)}"
+    accepted = rejected = 0
+    for ev in (body.events or []):
+        if str(ev.provider_id or "") not in _allowed:
+            rejected += 1
+            continue
+        try:
+            if _apply_sandbox_observed(ev, cred, _worker_id):
+                accepted += 1
+            else:
+                rejected += 1
+        except HTTPException:
+            # P1-1：state 400 / task 403 必须显式返回，不能静默计入 rejected。
+            raise
+        except Exception:
+            rejected += 1
+    return {"status": "ok", "accepted": accepted, "rejected": rejected}
+
+
+def _fill_probe_origin(job_id: str, sandbox_id: str, provider_id: str) -> None:
+    """Attach probe origin/template/engine to a freshly-committed ledger row.
+
+    Runs only after the sandbox-status write has committed, on a background thread:
+    the cross-domain resolve (mgmt probe job) must never slow down or fail the
+    data-plane state report. Attribution is enrichment, not a precondition.
     """
-    _task_user_id = _check_task_access(task_id, cred)
+    try:
+        from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
+        origin = get_sandbox_origin_port().resolve_probe_origin(
+            str(job_id), str(provider_id or ""))
+    except Exception as _e:  # noqa: BLE001 - enrichment failure must not break reporting
+        log.warning(f"probe origin resolve skipped: {_e}")
+        return
+    if not origin:
+        return
+    try:
+        # runtime owner connection via the registry: same DB as the endpoint write,
+        # still correct when the runtime domain runs on a dedicated DSN.
+        from src.kernel import db_registry as _dbreg
+        with _dbreg.cursor_for("runtime", write=True) as c:
+            # sandbox_id is the row identity: new probe rows carry no task id, and
+            # legacy rows used task_id=probe:<job>. Match the row, not a fake task.
+            c.execute(
+                "UPDATE grape_t_cloud_sandboxes SET origin_kind='probe', origin_job_id=?, "
+                "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
+                "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END "
+                "WHERE sandbox_id=?",
+                (str(origin.origin_job_id), str(origin.template_id),
+                 str(origin.engine_type), str(sandbox_id)),
+            )
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"probe origin apply failed: {_e}")
+
+
+def _audit_probe_origin_fill_failed(job_id: str, sandbox_id: str, provider_id: str,
+                                    error: BaseException) -> None:
+    """probe 归因回填后台任务失败的审计留痕（沿用 mgmt 既有审计通道，不新建表）。
+
+    归因是 enrichment，失败不影响主流程；但静默丢失会让「这条沙箱来自哪次 probe」
+    永远查不到，所以统一写一条 ``background_task_failed``（detail 只放标识与异常
+    类型，不落凭据/请求体）。
+    """
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("background_task_failed",
+                   detail={"action": "probe_origin_fill_failed",
+                           "job_id": str(job_id),
+                           "sandbox_id": str(sandbox_id),
+                           "provider_id": str(provider_id or ""),
+                           "error_type": type(error).__name__,
+                           "error": str(error)[:300]})
+    except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断主流程
+        log.warning(f"probe origin fill audit failed job={job_id}: {_audit_e}")
+
+
+def _schedule_probe_origin_fill(job_id: str, sandbox_id: str, provider_id: str) -> None:
+    """Fire-and-forget probe attribution after the ledger row is committed (sync route).
+
+    走统一后台任务包装（``spawn_background``），不再裸起 daemon 线程：句柄被保存、
+    异常统一 log.error 并写审计，线程启动失败仍按原语义只告警（归因不是前置条件）。
+    """
+    try:
+        spawn_background(
+            _fill_probe_origin, str(job_id), str(sandbox_id), str(provider_id or ""),
+            name=f"probe-origin:{job_id}"[:60],
+            on_error=lambda exc, _name: _audit_probe_origin_fill_failed(
+                job_id, sandbox_id, provider_id, exc))
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"probe origin thread start failed: {_e}")
+
+
+# ---------------------------------------------------------------------------
+# Probe sandbox-status authorization (Probe is not a Task)
+# ---------------------------------------------------------------------------
+# job_id -> (expires_monotonic, server-derived context). The provider binding and
+# template of a probe job are immutable; the status only moves forward. Entries are
+# cached **only for writable statuses** so an unknown/queued job can never poison the
+# cache for the worker that legitimately claims it a moment later.
+_PROBE_JOB_CTX_TTL_SEC = 60.0
+_PROBE_JOB_CTX_MAX = 1024
+# P2-2：只有 running 的 job 接受 sandbox-status 写入；终态一律不可再写。
+_PROBE_JOB_ACTIVE_STATUS = ("running",)
+_probe_job_ctx_cache: "collections.OrderedDict[str, tuple[float, dict]]" = collections.OrderedDict()
+_probe_job_ctx_lock = threading.Lock()
+
+
+def _probe_job_context(job_id: str) -> dict:
+    """Mgmt-owned probe job identity for the probe sandbox-status write path.
+
+    Cross-domain (mgmt) read, short-TTL cached per job_id (60s): a data-plane status
+    report must not pay a cross-domain round trip on every create/kill, and the job is
+    opaque to the worker. Fail-closed: any lookup error/timeout returns ``{}`` and the
+    caller denies the write (never fail-open).
+    """
+    _jid = str(job_id or "").strip()
+    if not _jid:
+        return {}
+    _now = time.monotonic()
+    with _probe_job_ctx_lock:
+        _hit = _probe_job_ctx_cache.get(_jid)
+        if _hit and _hit[0] > _now:
+            _probe_job_ctx_cache.move_to_end(_jid)
+            return dict(_hit[1])
+        if _hit:
+            _probe_job_ctx_cache.pop(_jid, None)
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_probe_job_context
+        _ctx = sandbox_probe_job_context(_jid) or {}
+    except Exception as _e:  # noqa: BLE001 - authority read failure = deny
+        log.warning(f"probe sandbox-status: job authority lookup failed job={_jid}: {_e}")
+        return {}
+    if not _ctx or not str(_ctx.get("provider_id") or ""):
+        return {}
+    if str(_ctx.get("status") or "") in _PROBE_JOB_ACTIVE_STATUS:
+        with _probe_job_ctx_lock:
+            _probe_job_ctx_cache[_jid] = (_now + _PROBE_JOB_CTX_TTL_SEC, dict(_ctx))
+            _probe_job_ctx_cache.move_to_end(_jid)
+            while len(_probe_job_ctx_cache) > _PROBE_JOB_CTX_MAX:
+                _probe_job_ctx_cache.popitem(last=False)
+    return _ctx
+
+
+def _probe_claim_identity_matches(job: dict, credential_id: int, worker_name: str) -> bool:
+    """P2-1：probe job 身份校验。
+
+    新 job 以落库 ``claim_credential_id`` 为准（同 provider 另一凭据也无法冒名）；
+    旧 job（无该字段/为 0）只允许 ``claimed_by`` 与本次 worker_name 精确匹配，
+    不放宽、不做 provider 级兜底。
+    """
+    try:
+        _cid = int((job or {}).get("claim_credential_id") or 0)
+    except (TypeError, ValueError):
+        _cid = 0
+    if _cid > 0:
+        return _cid == int(credential_id)
+    _claimed = str((job or {}).get("claimed_by") or "")
+    return bool(_claimed) and _claimed == str(worker_name or "")
+
+
+def _evict_probe_job_context(job_id: str) -> None:
+    """P2-2：probe job 进入终态后主动失效 60s 身份缓存。"""
+    _jid = str(job_id or "").strip()
+    if not _jid:
+        return
+    with _probe_job_ctx_lock:
+        _probe_job_ctx_cache.pop(_jid, None)
+
+
+def _clear_probe_job_context_cache() -> None:
+    """Test/ops hook: drop cached job identities (provider binding changes)."""
+    with _probe_job_ctx_lock:
+        _probe_job_ctx_cache.clear()
+
+
+def _credential_provider_ids(cred: CredentialContext) -> set[str]:
+    """Provider ids bound to this credential; 503 (deny) when the binding read fails."""
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+        return {str(x) for x in (sandbox_provider_ids_by_credential(int(cred.id)) or [])}
+    except Exception as _e:  # noqa: BLE001 - fail closed: no binding list -> no write
+        log.warning(f"sandbox-status: provider binding read failed "
+                    f"credential={int(cred.id)}: {_e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "error_code": "PROVIDER_AUTH_UNAVAILABLE",
+                    "message": "provider binding lookup unavailable"}) from _e
+
+
+def _apply_killed_status(c, body, *, worker_id: str, now: str, obs: str,
+                         expected_provider_id: str = "") -> tuple[bool, str, bool]:
+    """把 ``state=killed`` 落到台账。返回 ``(applied, row_state, idempotent)``。
+
+    [P0 2026-12-18] terminal 是权威终态：只要当前行仍 live（creating/running）就写 killed，
+    不受上报里较小的 generation 影响——worker 的 generation 取自它自己的本地沙箱账本，
+    可能落后于 observed 通道推进的主控代次；旧条件会让「平台箱已销毁」的行永久停在
+    running（killed 返回 200、rowcount=0，上报方以为成功）。generation 只用于
+    running/creating 的乱序防护，terminal 行不参与旧代次丢弃。
+
+    rowcount=0 时必须区分「已 terminal（幂等）」与「仍 live 但竞争未命中 / 行缺失」：
+    后者返回 applied=False，调用方据此留 warning，绝不冒充 applied=True。
+
+    ``expected_provider_id`` 非空时（Probe 路由）只允许终止该 provider 的行，避免知道
+    别的 sandbox_id 就能跨 provider 打终态。
+    """
+    from src.kernel.sandbox_states import LIVE_SANDBOX_STATES, TERMINAL_SANDBOX_STATES
+    _sid = str(getattr(body, "sandbox_id", "") or "")
+    _gen = max(0, int(getattr(body, "generation", 0) or 0))
+    _live_now = tuple(sorted(LIVE_SANDBOX_STATES))
+    _ph = ",".join("?" * len(_live_now))
+    # P1-3：非空 provider 行必须与权威 provider 一致；空 provider 的 legacy 行
+    # 允许本次上报认领（写入时同样限定 live 状态）。
+    _provider_clause = (" AND (provider_id=? OR provider_id='')"
+                        if expected_provider_id else "")
+    _provider_args = (str(expected_provider_id),) if expected_provider_id else ()
+    c.execute(
+        "UPDATE grape_t_cloud_sandboxes SET state='killed', last_refresh_at=?, "
+        "observed_at=?, worker_id=?, "
+        "generation=CASE WHEN ?>generation THEN ? ELSE generation+1 END, "
+        "desired_state=CASE WHEN ?!='' THEN ? ELSE desired_state END, "
+        "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
+        f"WHERE sandbox_id=? AND state IN ({_ph}){_provider_clause}",
+        (now, obs, worker_id, _gen, _gen,
+         getattr(body, "desired_state", "") or "killed",
+         getattr(body, "desired_state", "") or "killed",
+         getattr(body, "error", "") or "", (getattr(body, "error", "") or "")[:300],
+         _sid, *_live_now, *_provider_args),
+    )
+    if int(getattr(c, "rowcount", 0) or 0) > 0:
+        return True, "killed", False
+    c.execute("SELECT state FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (_sid,))
+    _row = c.fetchone()
+    _state = str((_row[0] if _row else "") or "")
+    return False, _state, _state in TERMINAL_SANDBOX_STATES
+
+
+# P1-3（2026-12-19）：status 上报允许的台账状态（其余一律 400，防任意字符串落库）。
+_REPORTABLE_SANDBOX_STATES = frozenset({
+    "creating", "running", "killed", "lost", "kill_failed", "setup_failed",
+})
+
+
+def _task_provider_context(task_id: str) -> dict:
+    """任务 -> 权威归属 {provider_id, issue_id, repo_key}（P1-3）。
+
+    数据面 body 不再直写 issue_id/repo_key/provider_id：它们由任务行与其 runtime
+    的 provider_id 派生。表缺失（单库 legacy / 测试拓扑）返回 {} 表示无派生上下文；
+    其它 DB 异常向上抛（fail-closed，不静默当“无归属”）。
+    """
+    if not str(task_id or "").strip():
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT t.issue_id, t.repo_key, t.runtime_id, r.provider_id "
+                      "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id=t.runtime_id "
+                      "WHERE t.id=?", (str(task_id),))
+            row = c.fetchone()
+    except Exception as _e:
+        _msg = str(_e).lower()
+        if "no such table" in _msg or "doesn't exist" in _msg or "1146" in _msg:
+            return {}
+        raise
+    if not row:
+        return {}
+    return {"provider_id": str(row[3] or ""), "issue_id": str(row[0] or ""),
+            "repo_key": str(row[1] or ""), "runtime_id": row[2] or 0}
+
+
+def _sandbox_row_provider(c, sandbox_id: str) -> str:
+    """已存在台账行的 provider_id（行不存在返回 None）。"""
+    c.execute("SELECT provider_id FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+              (str(sandbox_id or ""),))
+    row = c.fetchone()
+    return None if row is None else str(row[0] or "")
+
+
+def _apply_sandbox_status_write(*, task_id: str, body: SandboxStatusBody,
+                                cred: CredentialContext, created_by: int,
+                                origin_kind: str, origin_job_id: str,
+                                probe: bool = False,
+                                expected_provider_id: str = "") -> dict:
+    """Single ledger-write path shared by the task and probe sandbox-status routes.
+
+    调用方已完成授权与服务端派生（provider/template/origin），这里只负责落台账：
+    - ``task_id`` 是真任务 id；Probe 行为 ``""``，身份由 origin_kind/origin_job_id 承载；
+    - killed 是权威终态（P0 语义），live 行直接收口；
+    - 非 live 行不被续租复活；
+    - 台账提交后才异步补 probe 归属，绝不阻塞上报。
+    """
     _now = datetime.now(timezone.utc).isoformat()
     _created = False
     _applied = False
+    _write_ok = False
     _ledger_state = ""
     # live 词表取 kernel 单一来源：creating/running 之外的状态（killed/lost/stale/
     # orphaned/kill_failed）都不由 status 上报推进。
@@ -6082,76 +6670,294 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
     _ph_live = ",".join("?" * len(_live_states))
     # 表 owner=runtime（configs/table_ownership.json）。本端点在 runtime 域进程内运行，
     # 写走进程主库即属主库，不做跨域写；读侧（列表/kill/计数）才需按域解析兜底历史落库。
+    _worker_id = f"credential:{int(cred.id)}"
+    _tpl_id, _engine_type = body.template_id, body.engine_type
+    if str(body.state or "") not in _REPORTABLE_SANDBOX_STATES:
+        log.warning(f"sandbox-status rejected reason=invalid_state "
+                    f"credential={int(cred.id)} sandbox={body.sandbox_id or '-'} "
+                    f"state={str(body.state or '-')[:32]}")
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "SANDBOX_STATE_INVALID",
+            "message": "unsupported sandbox state"})
     try:
+        # P1-3：同一 sandbox_id 已存在时，provider 必须一致（空 provider 的
+        # legacy 行允许本次上报认领并补齐 provider；跨 provider 一律 403）。
+        with db_lock:
+            _c0 = db.cursor()
+            _row_pid = _sandbox_row_provider(_c0, body.sandbox_id)
+        if _row_pid is not None and expected_provider_id \
+                and _row_pid and _row_pid != str(expected_provider_id):
+            log.warning(f"sandbox-status rejected reason=provider_mismatch "
+                        f"credential={int(cred.id)} sandbox={body.sandbox_id or '-'} "
+                        f"row_provider={_row_pid} expected={expected_provider_id}")
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_PROVIDER_MISMATCH",
+                "message": "sandbox row belongs to another provider"})
         if body.state == 'killed':
-            # 2026-12-07：killed 台账必须带 last_error——此前只改 state，
-            # egress_blocked 的真因（哪个 URL/什么码）落库即丢，事件只剩一个词。
-            # 事件采集放在锁外：与主线一致，写锁只圈台账写。
+            # [P0 2026-12-18] terminal 权威：live 行直接写 killed，不做 generation 旧代次丢弃；
+            # 见 ``_apply_killed_status``。rowcount=0 不再冒充 applied=True。
             with db_lock:
                 c = db.cursor()
-                c.execute(
-                    "UPDATE grape_t_cloud_sandboxes SET state='killed', last_refresh_at=?, "
-                    "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
-                    "WHERE sandbox_id=?",
-                    (_now, body.error or "", (body.error or "")[:300], body.sandbox_id),
-                )
+                _obs = (body.observed_at or _now)[:64]
+                _applied, _ledger_state, _idempotent = _apply_killed_status(
+                    c, body, worker_id=_worker_id, now=_now, obs=_obs,
+                    expected_provider_id=expected_provider_id)
                 db.commit()
-            _record_lifecycle_event_safely(task_id, body, _now, created=False)
-            return {"status": "ok", "applied": True, "state": "killed"}
+            if _applied:
+                _record_lifecycle_event_safely(task_id, body, _now, created=False)
+            elif not _idempotent:
+                log.warning(f"sandbox-status: killed not applied for "
+                            f"{body.sandbox_id or '-'}: row_state={_ledger_state or 'missing'} "
+                            f"gen={int(body.generation or 0)}")
+            if _idempotent:
+                return {"status": "ok", "applied": False, "state": _ledger_state or "killed",
+                        "idempotent": True}
+            return {"status": "ok", "applied": _applied,
+                    "state": _ledger_state or ("killed" if _applied else "")}
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "UPDATE grape_t_cloud_sandboxes SET state='stale' "
-                "WHERE task_id=? AND state IN ('running', 'creating') AND sandbox_id != ?",
-                (task_id, body.sandbox_id))
+            # 同一 task 的新沙箱让旧 live 行 stale。Probe 行没有 task 身份（task_id=''），
+            # 这条 sweep 绝不能按空 task_id 去 stale 别人的行。
+            if task_id:
+                _sweep_provider = (" AND (provider_id=? OR provider_id='')"
+                                   if expected_provider_id else "")
+                _sweep_args = ((task_id, body.sandbox_id) + ((str(expected_provider_id),)
+                                if expected_provider_id else ()))
+                c.execute(
+                    "UPDATE grape_t_cloud_sandboxes SET state='stale' "
+                    "WHERE task_id=? AND state IN ('running', 'creating') AND sandbox_id != ?"
+                    + _sweep_provider, _sweep_args)
             from src.kernel.sandbox_uid import new_row_uid as _nru_cs
+            _gen = max(0, int(body.generation or 0)) or 1
+            _obs = (body.observed_at or _now)[:64]
+            # [P1 2026-12-19] Probe 回填若缺 template_id，不得静默落一条“正常”箱行：
+            # 建档即明确 setup_failed 并留可检索原因（后续状态上报不会再推进非 live 行）。
+            _ins_state, _ins_error = body.state, (body.error or "")
+            if probe and not str(body.template_id or "").strip():
+                _ins_state = "setup_failed"
+                _ins_error = ("probe status missing template_id; refusing normal ledger row "
+                              f"(reported state={body.state or '-'})")[:500]
+                log.warning(f"sandbox-status: probe {body.sandbox_id or '-'} has no template_id; "
+                            f"recorded setup_failed")
             c.execute(
                 "INSERT OR IGNORE INTO grape_t_cloud_sandboxes "
-                "(id, issue_id, repo_key, sandbox_id, provider, provider_id, state, created_at, last_refresh_at, agent_installed, task_id, created_by, "
-                "template_id, template_name, engine_type, last_error) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, issue_id, repo_key, sandbox_id, provider, provider_id, state, created_at, "
+                "last_refresh_at, agent_installed, task_id, created_by, template_id, "
+                "template_name, engine_type, last_error, desired_state, observed_at, worker_id, "
+                "generation, origin_kind, origin_job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (_nru_cs(), body.issue_id, body.repo_key, body.sandbox_id, body.provider,
-                 body.provider_id or "",
-                 body.state, _now, _now, body.agent_installed, task_id, _task_user_id or 0,
-                 body.template_id, body.template_name, body.engine_type, body.error or ""),
+                 body.provider_id or "", _ins_state, _now, _now, body.agent_installed,
+                 task_id, created_by or 0, _tpl_id, body.template_name,
+                 _engine_type, _ins_error, body.desired_state or _ins_state,
+                 _obs, _worker_id, _gen, origin_kind, origin_job_id),
             )
             _created = c.rowcount == 1
-            # 模板/引擎快照列不随 UPDATE 覆盖（建箱时固化；老上报无值时补写）
-            # 状态保护：只允许推进 live 行（creating/running）。非 live 的 killed / lost /
-            # stale / orphaned / kill_failed 都是已终结或杀箱待重试，worker 的无条件续租会把
-            # 它们写回 running——强杀失败写下的 kill_failed 行被续租复活后，sweeper 的重试
-            # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
+            _gen = max(0, int(body.generation or 0))
+            _obs = (body.observed_at or _now)[:64]
             c.execute(
-                "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
+                "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, "
+                "agent_installed=?, "
                 # 首报可能漏 provider_id（旧 worker / 异步上报分支），后续续租必须能补写；
                 # 已有值不被覆盖，避免一次空上报把已知归属抹掉。
-                "provider_id=CASE WHEN (provider_id IS NULL OR provider_id='') AND ?!='' "
-                "THEN ? ELSE provider_id END, "
+                # body 缺省时回退到任务派生的 expected_provider_id（Probe/异步路径）。
+                "provider_id=CASE WHEN provider_id IS NOT NULL AND provider_id!='' "
+                "THEN provider_id WHEN ?!='' THEN ? ELSE ? END, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
-                "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
-                f"WHERE sandbox_id=? AND state IN ({_ph_live})",
+                "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END, "
+                "observed_at=?, worker_id=?, "
+                "origin_kind=CASE WHEN origin_kind IN ('', 'unknown') THEN ? ELSE origin_kind END, "
+                "origin_job_id=CASE WHEN origin_kind IN ('', 'unknown') THEN ? ELSE origin_job_id END, "
+                "generation=CASE WHEN ?>0 THEN ? ELSE generation+1 END, "
+                "desired_state=CASE WHEN ?!='' THEN ? ELSE desired_state END "
+                f"WHERE sandbox_id=? AND state IN ({_ph_live}) "
+                + ("AND (provider_id=? OR provider_id='')" if expected_provider_id else "")
+                + " AND (?=0 OR ?>generation OR (?=generation AND state=?))",
                 (body.provider, body.state, _now, body.agent_installed,
                  body.provider_id or "", body.provider_id or "",
+                 str(expected_provider_id or ""),
                  body.template_id, body.template_name, body.engine_type,
-                 body.error or "", body.error or "", body.sandbox_id) + _live_states)
-            _applied = int(getattr(c, "rowcount", 0) or 0) > 0
-            # 回读生效状态交给调用方（续租侧据此判断本轮上报是否被台账拒绝）。
-            c.execute("SELECT state FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+                 body.error or "", body.error or "", _obs, _worker_id,
+                 origin_kind, origin_job_id,
+                 _gen, _gen, body.desired_state or "", body.desired_state or "",
+                 body.sandbox_id) + _live_states
+                + ((str(expected_provider_id),) if expected_provider_id else ())
+                + (_gen, _gen, _gen, body.state))
+            # 新建行本身即应用成功；SQLite UPDATE 对「值未变化」的 rowcount 可能为 0，
+            # 不能据此把首次创建判成未应用。
+            _applied = bool(_created) or int(getattr(c, "rowcount", 0) or 0) > 0
+            c.execute("SELECT state, generation FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
                       (body.sandbox_id,))
             _row = c.fetchone()
             _ledger_state = str((_row[0] if _row else "") or "")
             db.commit()
+            _write_ok = True
+    except HTTPException:
+        # P1-3：跨 provider / 非法状态是明确的拒绝语义，必须冒泡为 403/400，
+        # 不能被下面的宽 except 吞成 200 {"status":"error"}。
+        raise
     except Exception as e:
         log.warning(f"sandbox-status write failed: {e}")
         return {"status": "error", "detail": str(e)}
+    # 台账已提交后才补归属：跨域查询（mgmt probe job）走后台线程，不阻塞上报。
+    # 仅首建行触发一次；后续 template/engine 由 probe 成功的 bind 契约补齐。
+    if _write_ok and _created and probe and str(body.sandbox_id or ""):
+        _schedule_probe_origin_fill(
+            str(origin_job_id), str(body.sandbox_id), str(body.provider_id or ""))
     if not _applied:
         log.warning(f"sandbox-status: report not applied for {body.sandbox_id}: "
                     f"ledger state={_ledger_state or '-'} (only live rows advance)")
-    # Issue #5432：平台侧生命周期事件采集（在台账写成功后落，失败不阻断上报）。
+    # 平台侧生命周期事件采集（在台账写成功后落，失败不阻断上报）。
     _record_lifecycle_event_safely(task_id, body, _now, created=_created)
     return {"status": "ok", "applied": _applied, "state": _ledger_state}
+
+
+@router.post("/tasks/{task_id}/sandbox-status")
+def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: CredentialContext = Depends(_require_credential_ctx)):
+    """[沙箱迁移] cloud_worker 上报**任务**沙箱创建/状态变更（写 grape_t_cloud_sandboxes）。
+
+    - state=killed → UPDATE state='killed'（P2-14：不 DELETE，防 fire-and-forget 乱序复活）
+    - 新沙箱创建 → 同 task_id 旧 running/creating 标 stale
+    - INSERT OR IGNORE + UPDATE（只推进 live 行）
+
+    [架构修正 2026-12-19] Probe 不是 Task：``probe:<job_id>`` 曾把探针塞进本端点，既绕过
+    task 授权又把假 task 身份写进台账。现在 Probe 走
+    ``POST /api/runtime/probe-jobs/{job_id}/sandbox-status``；本端点对 ``probe:`` 前缀
+    明确 410 USE_PROBE_ENDPOINT（旧 Worker 只会收到明确错误，不会越权写入）。
+    provider_id 非空时必须是本 credential 绑定的 provider（空值保持本地/非云任务兼容）。
+    """
+    _tid = str(task_id)
+    if _tid.startswith("probe:"):
+        log.warning(f"sandbox-status rejected reason=use_probe_endpoint "
+                    f"credential={int(cred.id)} task={_tid}")
+        raise HTTPException(status_code=410, detail={
+            "code": 410, "error_code": "USE_PROBE_ENDPOINT",
+            "message": "probe sandbox-status must use "
+                       "POST /api/runtime/probe-jobs/{job_id}/sandbox-status"})
+    _task_user_id = _check_task_access(_tid, cred)
+    # P1-3：任务归属由 ``agent_tasks.runtime_id -> agent_runtimes.provider_id`` 派生，
+    # 不允许因 body.provider_id 空而跳过作用域；body 与派生物冲突直接 403。
+    _tctx = _task_provider_context(_tid)
+    _derived_pid = str(_tctx.get("provider_id") or "")
+    _pid = str(body.provider_id or "")
+    if _derived_pid:
+        if _pid and _pid != _derived_pid:
+            log.warning(f"sandbox-status rejected reason=derived_provider_mismatch "
+                        f"credential={int(cred.id)} task={_tid} "
+                        f"body_provider={_pid} derived={_derived_pid}")
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SANDBOX_PROVIDER_MISMATCH",
+                "message": "provider_id does not match the task's runtime provider"})
+        body.provider_id = _derived_pid
+        _pid = _derived_pid
+    if _pid and _pid not in _credential_provider_ids(cred):
+        log.warning(f"sandbox-status rejected reason=provider_not_bound "
+                    f"credential={int(cred.id)} task={_tid} provider={_pid}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROVIDER_NOT_BOUND",
+            "message": "provider not bound to this credential"})
+    # issue/repo 从已校验任务派生，禁止 body 直写（防伪造归属）。
+    if _tctx:
+        body.issue_id = str(_tctx.get("issue_id") or "")
+        body.repo_key = str(_tctx.get("repo_key") or "")
+    return _apply_sandbox_status_write(
+        task_id=_tid, body=body, cred=cred, created_by=_task_user_id,
+        origin_kind="task", origin_job_id=_tid,
+        expected_provider_id=_derived_pid)
+
+
+@router.post("/probe-jobs/{job_id}/sandbox-status",
+             operation_id="runtime_probe_job_sandbox_status",
+             summary="Report sandbox lifecycle for a claimed probe job")
+def runtime_probe_job_sandbox_status(job_id: str, body: SandboxStatusBody,
+                                     cred: CredentialContext = Depends(_require_credential_ctx)):
+    """Probe 数据面状态上报（独立路由；Probe 是 Job，不是 Task）。
+
+    授权与服务端派生：
+    1. job 必须存在（``sandbox_probe_job_context``），由 mgmt 域权威给出 provider/模板；
+    2. job.provider_id 必须绑定在本 rta credential 上——知道 job id 也不能跨 provider 写；
+    3. body.provider_id 非空时必须等于 job.provider_id；为空则用 job.provider_id，
+       绝不信任空白（服务端派生）；
+    4. 只有 running/succeeded 的 job 接受上报（创建/终态窗口），其他 status 409；
+    5. origin_kind=probe / origin_job_id=job_id / template 由服务端写；台账 task_id=''，
+       不再伪造 ``probe:<job_id>`` task 身份。
+    任何不满足 → 403/404/409，拒绝写台账。
+    """
+    _jid = str(job_id or "").strip()
+    # D/P2-5：写路径不再使用 60s 身份缓存做授权/状态判断；每次回源 mgmt。
+    from src.domains.contracts.sandbox_control import sandbox_probe_job_context
+    try:
+        _ctx = sandbox_probe_job_context(_jid)
+    except Exception as _ctx_e:  # noqa: BLE001 - 权威读失败 fail-closed，不 500
+        log.warning(f"probe sandbox-status job lookup failed job={_jid}: {_ctx_e}")
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "PROBE_JOB_NOT_FOUND",
+            "message": "probe job not found"})
+    if not _ctx:
+        log.warning(f"probe sandbox-status rejected reason=job_not_found "
+                    f"credential={int(cred.id)} job={_jid or '-'}")
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "PROBE_JOB_NOT_FOUND",
+            "message": "probe job not found"})
+    # P2-4/P2-5：写台账前回源 job 最新状态/claim 身份（缓存只用于模板展示）；
+    # 终态或身份不符一律拒绝，避免同 provider 另一凭据拿 job_id 写台账。
+    from src.domains.contracts.sandbox_control import sandbox_probe_job_provider
+    _fresh = sandbox_probe_job_provider(_jid) or {}
+    if not _fresh:
+        _evict_probe_job_context(_jid)
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "PROBE_JOB_NOT_FOUND",
+            "message": "probe job not found"})
+    _worker_name = (cred.owner_name or cred.owner_id
+                     or f"credential-{cred.id}")
+    if not _probe_claim_identity_matches(_fresh, cred.id, _worker_name):
+        log.warning(f"probe sandbox-status rejected reason=claim_identity_mismatch "
+                    f"credential={int(cred.id)} job={_jid}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROBE_JOB_CLAIM_MISMATCH",
+            "message": "probe job is claimed by another credential"})
+    _job_pid = str(_fresh.get("provider_id") or _ctx.get("provider_id") or "")
+    _bound = _credential_provider_ids(cred)
+    if _job_pid not in _bound:
+        log.warning(f"probe sandbox-status rejected reason=provider_not_bound "
+                    f"credential={int(cred.id)} job={_jid} provider={_job_pid or '-'}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROVIDER_NOT_BOUND",
+            "message": "provider not bound to this credential"})
+    _body_pid = str(body.provider_id or "")
+    if _body_pid and _body_pid != _job_pid:
+        log.warning(f"probe sandbox-status rejected reason=provider_mismatch "
+                    f"credential={int(cred.id)} job={_jid} provider={_job_pid} "
+                    f"body_provider={_body_pid}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROBE_PROVIDER_MISMATCH",
+            "message": "provider_id does not match this probe job"})
+    _job_status = str(_fresh.get("status") or _ctx.get("status") or "")
+    if _job_status not in _PROBE_JOB_ACTIVE_STATUS:
+        _evict_probe_job_context(_jid)
+        log.warning(f"probe sandbox-status rejected reason=job_not_active "
+                    f"credential={int(cred.id)} job={_jid} provider={_job_pid} "
+                    f"status={_job_status or '-'}")
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "error_code": "PROBE_JOB_NOT_ACTIVE",
+            "message": f"probe job status {_job_status or 'unknown'} cannot write ledger"})
+    # 服务端派生：provider 必填（不信任空值），模板优先取 job 行；job 缺模板引用时
+    # 保留上报值，落库前的 empty-template 守卫仍会把它记成 setup_failed。
+    body.provider_id = _job_pid
+    _tpl_ref = str(_ctx.get("template_ref") or "")
+    if _tpl_ref:
+        body.template_id = _tpl_ref
+    _tpl_name = str(_ctx.get("template_name") or "")
+    if _tpl_name:
+        body.template_name = _tpl_name
+    # Probe 行没有 issue/repo 归属：服务端清空，不让数据面伪造任务上下文。
+    body.issue_id = ""
+    body.repo_key = ""
+    return _apply_sandbox_status_write(
+        task_id="", body=body, cred=cred, created_by=0,
+        origin_kind="probe", origin_job_id=_jid, probe=True,
+        expected_provider_id=_job_pid)
 
 
 def _record_lifecycle_event_safely(task_id: str, body, now: str, *, created: bool = False):
@@ -6190,7 +6996,7 @@ def _record_sandbox_lifecycle_event(task_id: str, body, now: str, *, created: bo
     if _seq in (None, ""):
         try:
             # agent_tasks 归 runtime（见 configs/table_ownership.json），读走域连接
-            # 不直连进程库（三库拓扑下进程库未必是本域库，Issue #3527 口径）。
+            # 不直连进程库（三库拓扑下进程库未必是本域库， 口径）。
             rows = _fetch_across_domains(
                 "SELECT event_seq FROM agent_tasks WHERE id=? LIMIT 1",
                 (task_id,), ("runtime",))
@@ -6203,7 +7009,7 @@ def _record_sandbox_lifecycle_event(task_id: str, body, now: str, *, created: bo
     if _provider_id:
         try:
             # provider 稳定键在 mgmt 域（provider_uid），经 owner public 取，不直读配置表。
-            from src.domains.mgmt import public as _mg_prov
+            from src.domains.contracts import sandbox_control as _mg_prov
             _provider_uid = _mg_prov.sandbox_provider_uid(_provider_id)
         except Exception as e:  # noqa: BLE001 - uid 解析失败不阻断事件采集
             log.warning(
@@ -6440,6 +7246,57 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
         return 0
 
 
+def _is_platform_admin_user(user: dict) -> bool:
+    """平台管理员判定（管理台 JWT / 历史 is_admin 标记）。"""
+    u = user or {}
+    return str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin"))
+
+
+def _cloud_sandbox_visible_repo_keys(user: dict):
+    """P1-4：非管理员可列的仓库集合；None=全量，[]=无权限，list=过滤集合。"""
+    if _is_platform_admin_user(user):
+        return None
+    uid = str((user or {}).get("id") or "")
+    if not uid:
+        return []
+    try:
+        from src.domains.mgmt.public import get_managed_repos
+        repos = get_managed_repos(uid) or []
+    except Exception as _e:  # noqa: BLE001 - 归属读失败 fail-closed
+        log.warning(f"cloud-sandboxes: managed_repos read failed user={uid}: {_e}")
+        return []
+    keys = set()
+    for r in repos:
+        k = str((r or {}).get("repo_key") or "")
+        if k:
+            keys.add(k)
+            if ":" in k:
+                keys.add(k.split(":", 1)[1])
+    return sorted(keys)
+
+
+def _user_may_manage_provider(user: dict, provider_id: str) -> bool:
+    """P1-4：kill 时校验 provider 归属（平台管理员或 provider owner 本人）。"""
+    if _is_platform_admin_user(user):
+        return True
+    _pid = str(provider_id or "")
+    if not _pid:
+        return False
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_owner_context
+        _owner = sandbox_provider_owner_context(_pid) or {}
+    except Exception as _e:  # noqa: BLE001 - fail-closed
+        log.warning(f"kill cloud sandbox: provider owner lookup failed provider={_pid}: {_e}")
+        return False
+    _rid = int(_owner.get("runtime_credential_id") or 0)
+    _username = str((user or {}).get("username") or "")
+    if _rid:
+        _ctx = _credential_owner_contexts([_rid]).get(_rid) or {}
+        return bool(_username) and str(_ctx.get("owner_name") or "") == _username
+    _updated_by = str(_owner.get("updated_by") or "")
+    return bool(_updated_by) and _updated_by == _username
+
+
 @router.get("/cloud-sandboxes", operation_id="runtime_cloud_sandboxes", summary="List cloud sandboxes",
             description="Lists all cloud sandboxes with state, provider, kill_attempts. Supports pagination, search, and filtering.")
 def runtime_list_cloud_sandboxes(
@@ -6491,9 +7348,18 @@ def runtime_list_cloud_sandboxes(
     if state:
         extra_conditions.append("s.state=?")
         extra_params.append(state)
+    if not repo_key:
+        # P1-4：无 repo_key 不再全量；按用户 managed_repos 收敛（admin 仍全量）。
+        _visible = _cloud_sandbox_visible_repo_keys(user)
+        if _visible is not None:
+            if not _visible:
+                return {"total": 0, "page": page, "page_size": page_size, "sandboxes": []}
+            extra_conditions.append(
+                "s.repo_key IN (" + ",".join(["?"] * len(_visible)) + ")")
+            extra_params.extend(_visible)
     extra_where = (" AND " + " AND ".join(extra_conditions)) if extra_conditions else ""
     # 沙箱表 owner=runtime：域序必须 runtime 优先，否则会先读历史 mgmt 空表 → total=0
-    # 遮蔽真实数据（Issue #3527）。保留 mgmt 作为 1146 回退，兼容迁移前的历史落库位置。
+    # 遮蔽真实数据（）。保留 mgmt 作为 1146 回退，兼容迁移前的历史落库位置。
     # JOIN 要求同库，三库拓扑下必须拆：这里只查本域单表，两个 mgmt 列留 NULL 占位，
     # 由下面的富化段批量补齐（列数与顺序保持不变，下游下标不动）。
     _domains = ("runtime",)
@@ -6502,7 +7368,8 @@ def runtime_list_cloud_sandboxes(
         "s.agent_installed, s.kill_attempts, s.created_at, s.last_refresh_at, "
         "s.task_id, s.created_by, NULL, "
         "s.template_id, s.template_name, s.engine_type, s.last_error, "
-        "NULL "
+        "NULL, s.desired_state, s.observed_at, s.worker_id, "
+        "s.generation "
         "FROM grape_t_cloud_sandboxes s "
     )
     offset = (page - 1) * page_size
@@ -6552,7 +7419,8 @@ def runtime_list_cloud_sandboxes(
         if _owner_ids:
             _u_map = _mg_sb.usernames_by_ids(_owner_ids)
         if _prov_ids:
-            _pcred_map = _mg_sb.sandbox_provider_credential_ids(_prov_ids)
+            from src.domains.contracts.sandbox_control import                 sandbox_provider_credential_ids as _sc_pcids
+            _pcred_map = _sc_pcids(_prov_ids)
 
     def _p_ri(_raw):
         try:
@@ -6581,8 +7449,16 @@ def runtime_list_cloud_sandboxes(
             "template_id": (r[13] or _ri.get("template_id", "")),
             "template_name": (r[14] or _ri.get("template_name", "")),
             "last_error": (r[16] or ""),
+            "desired_state": (r[18] or ""),
+            "observed_state": (r[5] or ""),
+            "observed_at": (r[19] or ""),
+            "worker_id": (r[20] or ""),
+            "generation": int(r[21] or 0),
         })
 
+    from src.domains.runtime.public import sandbox_freshness
+    for _sb in sandboxes:
+        _sb["freshness"] = sandbox_freshness(_sb.get("observed_at") or "")
     return {"total": total, "page": page, "page_size": page_size, "sandboxes": sandboxes}
 
 
@@ -6647,7 +7523,9 @@ def runtime_sandbox_lifecycle_events(
                responses={200: {"description": "killed / already_killed / kill_pending"},
                            409: {"description": "not_killable: sandbox row is orphaned, nothing to kill"}})
 @audited
-def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_session_token)):
+def runtime_kill_cloud_sandbox(
+        sandbox_id: str,
+        user: dict = Depends(require_no_session_token_or_admin)):
     """[沙箱迁移] 强杀云沙箱。BOLA 校验后调 provider.kill_sandbox。"""
     from src.api.deps import check_repo_write_access
     # [provider 列语义修复 2026-10-30] grape_t_cloud_sandboxes.provider 列存引擎名第三段
@@ -6655,7 +7533,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     # 统一经 provider_id JOIN spc.platform 取键(与模板检查链路同款修法);
     # provider_id 缺失的旧行回退 provider 列原文(可能仍失败, 报错可见)。
     # 原 SQL LEFT JOIN spc.platform（跨域）→ 拆成本域单表 + mgmt public 补 platform。
-    # 表 owner=runtime：A14 取代 #3527 语义——读桥退役，读/写均收敛 runtime 单源，
+    # 表 owner=runtime：A14 取代 语义——读桥退役，读/写均收敛 runtime 单源，
     # 历史 mgmt 落库位置不再兜底（读 mgmt、写 runtime 的不一致窗口随读桥一并消除）。
     _kill_rows, _hit_domain = _fetch_across_domains_with_hit(
         "SELECT provider, state, repo_key, provider_id "
@@ -6666,23 +7544,34 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     _platform_key = ""
     if row[3]:
         try:
-            from src.domains.mgmt import public as _mg_plat
+            from src.domains.contracts import sandbox_control as _mg_plat
             _platform_key = _mg_plat.sandbox_provider_platform(row[3])
         except Exception as _e:  # noqa: BLE001 - 补不到就回退 provider 列原文
             log.warning(f"kill cloud sandbox: platform lookup failed ({_e})")
     provider_name, state, sandbox_repo_key = _platform_key or row[0], row[1], row[2] or ""
     if sandbox_repo_key:
         check_repo_write_access(user, sandbox_repo_key, "repo.task.cancel")
+    elif not _is_platform_admin_user(user):
+        # P1-4：无仓库归属的行不允许普通用户直接 kill（无法证明归属）。
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "SANDBOX_KILL_FORBIDDEN",
+            "message": "sandbox has no repo_key; only platform admin may kill it"})
+    # P1-4：即使是仓库可见，也必须是 provider owner/管理员才能强杀。
+    if not _user_may_manage_provider(user, str(row[3] or "")):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "SANDBOX_PROVIDER_NOT_OWNED",
+            "message": "only the provider owner may kill this sandbox"})
     # kill 是「确保已停止」语义，按台账状态区分平台箱是否确定已销毁：
     # - killed/lost：沙箱确定死亡（ABNORMAL_TERMINAL），台账已终结，再调平台只会把
-    #   终态改写掉 → 幂等回 200 already_killed。
+    # 终态改写掉 → 幂等回 200 already_killed。
     # - kill_failed：本轮杀箱失败，平台箱可能仍活；重试由沙箱孤儿清扫每轮负责，路由
-    #   侧不重复发起 → 回 200 kill_pending 并保留 state 作为失败原因，不得与确定死亡
-    #   同状态，否则调用方无法区分「已经没了」和「没杀掉」。
+    # 侧不重复发起 → 回 200 kill_pending 并保留 state 作为失败原因，不得与确定死亡
+    # 同状态，否则调用方无法区分「已经没了」和「没杀掉」。
     # - stale：被同 task 新箱取代的历史行（吊销懒清扫/same-task 取代均不清 provider_id），
-    #   平台旧箱可能仍存活 → 继续走平台 kill。
+    # 平台旧箱可能仍存活 → 继续走平台 kill。
+
     # - orphaned：凭据吊销后 provider_id 已清零，平台箱可能仍活着却无凭据可调；台账行
-    #   保留即用户去平台手动清理的对账依据 → 回 409 可区分语义，不伪「已杀」。
+    # 保留即用户去平台手动清理的对账依据 → 回 409 可区分语义，不伪「已杀」。
     # kill 是破坏性终态操作，幂等命中与实际生效都必须留结构化事件痕
     # （engine_change_event 同风格，JSON 单行可检索），事后对账才有链路。
     def _log_kill_event(status: str, extra: "dict | None" = None):
@@ -6709,51 +7598,60 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
             "message": "provider credential revoked; platform sandbox cleanup is manual",
             "reconciliation": "grape_t_cloud_sandboxes row preserved as orphaned",
         })
-    from src.domains.runtime.agents.sandbox.backends import default_registry
-    registry = default_registry()
-    factory = registry.get(provider_name)
-    if not factory:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": f"provider '{provider_name}' not in registry"})
     try:
-        provider = factory(None, None, None, None)
-        if hasattr(provider, 'kill_sandbox'):
-            success = provider.kill_sandbox(sandbox_id)
-            if success:
-                # A14 取代 #3527 语义（2026-11-28）：读/写均 runtime 单源（读桥已随本条
-                # 一并退役，见 _fetch_across_domains docstring）。写 0 行 → 显式报错
-                # （正确失败），不静默写进非 owner 库。取代理由见
-                # docs/issue-3527/a14-runtime-single-source.md。
-                _now_iso = datetime.now(timezone.utc).isoformat()
-                try:
-                    _updated = _mark_sandbox_killed_on_domain("runtime", sandbox_id, _now_iso)
-                except Exception as _e:  # noqa: BLE001
-                    _updated = 0
-                    log.warning(f"kill writeback to runtime failed for {sandbox_id}: {_e}")
-                if not _updated:
-                    # 平台箱已销毁、台账未回写：破坏性动作确已发生，此分支自证留痕，
-                    # 否则事后只剩 500 响应文本，事件链与孤儿清扫对不上账。
-                    _log_kill_event("killed_ledger_writeback_failed",
-                                    {"provider": provider_name})
-                    _msg = (f"provider killed sandbox {sandbox_id} but ledger row "
-                            f"update failed in runtime domain")
-                    raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
-                _log_kill_event("killed", {"provider": provider_name})
-                return {"status": "killed"}
-            # [Issue #4453 S-C5] 强杀失败必须回写台账：state='kill_failed' +
-            # kill_attempts+1 + last_refresh_at 刷新。此前这里直接返回 kill_failed，
-            # 台账行永久停留 creating/running → 凭据吊销门禁（S-C2 判据）被永久堵死；
-            # kill_attempts 也从未有过真实写者（列表 API 读到的恒是 0）。
-            _now_fail = datetime.now(timezone.utc)
-            _written = _write_kill_failed_runtime_only(
-                sandbox_id, _now_fail.isoformat(),
-                error="platform kill_sandbox returned failure")
-            if not _written:
-                log.warning(f"kill_failed writeback missed ledger row for {sandbox_id} "
-                            f"(runtime domain)")
-            _log_kill_event("kill_failed", {"kill_attempts_updated": bool(_written)})
-            return {"status": "kill_failed",
-                    "kill_attempts_updated": bool(_written)}
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "provider has no kill_sandbox method"})
+        # Worker-pull only（文档 §10.23）：控制面只入队 + 有界等待 Worker 结果，
+        # 平台 kill 只发生在 Worker 侧；没有在线 Worker → 409，不回落 mgmt 直连。
+        from src.domains.mgmt.public import (
+            get_sandbox_worker_job as _get_kill_job,
+            run_sandbox_worker_job as _run_kill_job,
+        )
+        _kr = _run_kill_job(str(row[3] or ""), "kill_sandbox",
+                            created_by=str(user.get("username") or ""),
+                            timeout_sec=120,
+                            payload={"sandbox_id": sandbox_id})
+        if not _kr.get("ok"):
+            _kj = _get_kill_job(str(_kr.get("job_id") or "")) or {}
+            if str(_kj.get("status") or "") == "queued":
+                raise HTTPException(status_code=409, detail={
+                    "code": 409, "error_code": "NO_SANDBOX_EXECUTOR",
+                    "message": "no online Worker can execute kill_sandbox for this provider; "
+                               "the job stays queued until a Worker claims it"})
+            raise HTTPException(status_code=503, detail={
+                "code": 503,
+                "message": _kr.get("error") or "worker kill job failed; worker update required"})
+        _kres = _kr.get("result") or {}
+        success = str(_kres.get("status") or "") == "killed"
+        _provider_label = str(_kres.get("provider") or provider_name or "")
+        if success:
+            # A14 取代 语义（2026-11-28）：读/写均 runtime 单源。
+            _now_iso = datetime.now(timezone.utc).isoformat()
+            try:
+                _updated = _mark_sandbox_killed_on_domain("runtime", sandbox_id, _now_iso)
+            except Exception as _e:  # noqa: BLE001
+                _updated = 0
+                log.warning(f"kill writeback to runtime failed for {sandbox_id}: {_e}")
+            if not _updated:
+                # 平台箱已销毁（Worker 回报 killed）、台账未回写：破坏性动作确已发生，
+                # 此分支自证留痕，否则事后只剩 500 响应文本。
+                _log_kill_event("killed_ledger_writeback_failed",
+                                {"provider": _provider_label})
+                _msg = (f"worker killed sandbox {sandbox_id} but ledger row "
+                        f"update failed in runtime domain")
+                raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
+            _log_kill_event("killed", {"provider": _provider_label})
+            return {"status": "killed"}
+        # [S-C5] 强杀失败必须回写台账：state='kill_failed' +
+        # kill_attempts+1 + last_refresh_at 刷新（UI/门禁依赖该状态收敛）。
+        _now_fail = datetime.now(timezone.utc)
+        _written = _write_kill_failed_runtime_only(
+            sandbox_id, _now_fail.isoformat(),
+            error="worker kill_sandbox job returned failure")
+        if not _written:
+            log.warning(f"kill_failed writeback missed ledger row for {sandbox_id} "
+                        f"(runtime domain)")
+        _log_kill_event("kill_failed", {"kill_attempts_updated": bool(_written)})
+        return {"status": "kill_failed",
+                "kill_attempts_updated": bool(_written)}
     except HTTPException:
         raise
     except Exception as e:
@@ -6800,6 +7698,270 @@ def runtime_revoke_proxy_token(task_id: str, cred: CredentialContext = Depends(_
         return {"status": "error", "detail": str(e)}
 
 
+_PROBE_CLAIM_GATE: dict = {}
+_PROBE_CLAIM_GATE_LOCK = __import__("threading").Lock()
+
+
+@router.post("/probe-jobs/claim", operation_id="runtime_probe_job_claim",
+             summary="Claim one queued template probe job for this worker")
+def runtime_claim_probe_job(body: dict | None = None,
+                            cred: CredentialContext = Depends(_require_credential_ctx)):
+    """Claim queued worker jobs (probe/health/scan/observe/cleanup/check_template/kill).
+
+    契约（文档 §10.22/§10.23，常量唯一来源 ``src.kernel.worker_job_contract``）：
+    - ``limit`` 默认 1、上限 100；``timeout_s`` 覆盖本次租约（clamp 30..3600）；
+    - ``capabilities`` / ``worker_version`` 参与投递过滤：老 Worker 只拿历史类型，
+      新类型（check_template/kill_sandbox）需显式声明且版本非空；
+    - 响应同时给 ``job``（首个，兼容老 Worker）与 ``jobs``（全量）；
+      空结果带 ``reason``（能力不匹配/暂无可取 job），不静默。
+    """
+    from src.domains.contracts.sandbox_control import (
+        claim_sandbox_probe_job,
+        has_pending_sandbox_worker_jobs,
+        queued_sandbox_worker_job_types,
+        sandbox_provider_ids_by_credential,
+    )
+    from src.kernel.worker_job_contract import claim_reason, claim_request_options
+    import os
+    from src.domains.contracts.sandbox_control import acquire_probe_claim_slot
+    _opts = claim_request_options(body)
+    if isinstance(body, dict) and any(
+            key in body for key in ("capabilities", "job_types", "worker_version")):
+        try:
+            from src.domains.runtime.public import persist_worker_capabilities
+            persist_worker_capabilities(
+                int(cred.id),
+                body.get("capabilities") if "capabilities" in body else body.get("job_types"),
+                _opts["worker_version"])
+        except Exception as _cap_e:  # noqa: BLE001 - 能力落库失败不影响 claim
+            log.warning(f"probe claim: capability persist skipped "
+                        f"credential={cred.id}: {_cap_e}")
+    try:
+        _interval = max(0.0, float(os.environ.get("PROBE_CLAIM_MIN_INTERVAL_SEC", "2") or "2"))
+    except Exception:
+        _interval = 2.0
+    _slot = acquire_probe_claim_slot(cred.id, _interval)
+    if not _slot.get("allowed"):
+        # Rate limiting is normal backpressure, not an error: return an empty
+        # claim so the Worker simply polls again instead of logging a failure.
+        return {"job": None, "jobs": [], "rate_limited": True,
+                "retry_after": int(_slot.get("retry_after") or 2)}
+    provider_ids = sandbox_provider_ids_by_credential(cred.id)
+    if not provider_ids:
+        return {"job": None, "jobs": [], "reason": "NO_PROVIDER_BOUND"}
+    # [评审 3] 空转闸：该 credential 的 Provider 上没有任何 queued/running 任务时，
+    # 不必算容量快照（跨域读沙箱台账 + agent_tasks）。Worker 15s 轮询在空队列下
+    # 打的正是这两张表；先问一条 LIMIT 1 再决定是否进容量判定。
+    if not has_pending_sandbox_worker_jobs(provider_ids):
+        return {"job": None, "jobs": [], "reason": "NO_QUEUED_JOB",
+                "executor": "worker", "limit": _opts["limit"],
+                "timeout_s": _opts["lease_seconds"]}
+    # Second capacity gate: admin checked at enqueue, but tasks may fill the pool
+    # between enqueue and claim. max=0 is fail-open, matching the claim gate.
+    try:
+        from src.domains.runtime.public import sandbox_provider_capacity_snapshot
+        _reserve = max(0, int(os.environ.get("PROBE_CAPACITY_RESERVE", "1") or "1"))
+        _snap = sandbox_provider_capacity_snapshot(provider_ids) or []
+        _room = []
+        for _p in _snap:
+            _max = int(_p.get("max") or 0)
+            _active = int(_p.get("active") or 0)
+            if _max <= 0 or _active < max(1, _max - _reserve):
+                _room.append(str(_p.get("provider_id") or ""))
+        if _snap:
+            provider_ids = [x for x in provider_ids if x in _room] or provider_ids[:0]
+    except Exception as _cap_err:  # noqa: BLE001 - capacity read fail-open
+        log.warning(f"probe claim capacity check skipped: {_cap_err}")
+    if not provider_ids:
+        return {"job": None, "jobs": [], "reason": "NO_CAPACITY"}
+    worker_name = (_opts["worker_name"] or cred.owner_name or cred.owner_id
+                   or f"credential-{cred.id}")
+    _allowed = _opts["allowed_job_types"]
+    if not _allowed:
+        log.warning(f"worker claim has no permitted job_type: credential={int(cred.id)} "
+                    f"reason={_opts['capability_reason'] or 'NO_CAPABLE_JOB'}")
+        return {"job": None, "jobs": [], "executor": "worker",
+                "reason": _opts["capability_reason"] or "NO_CAPABLE_JOB",
+                "allowed_job_types": [], "limit": _opts["limit"],
+                "timeout_s": _opts["lease_seconds"]}
+    jobs = claim_sandbox_probe_job(
+        provider_ids, worker_name=worker_name,
+        worker_version=_opts["worker_version"], platforms=_opts["platforms"],
+        credential_id=int(cred.id), capabilities=_opts["capabilities"],
+        limit=_opts["limit"], lease_seconds=_opts["lease_seconds"])
+    _reason = claim_reason(queued_sandbox_worker_job_types(provider_ids),
+                           _allowed, _opts["capability_reason"]) if not jobs else ""
+    _out = {"job": (jobs[0] if jobs else None), "jobs": jobs,
+            "executor": "worker", "limit": _opts["limit"],
+            "timeout_s": _opts["lease_seconds"],
+            "allowed_job_types": _allowed}
+    if _reason:
+        _out["reason"] = _reason
+    return _out
+
+
+@router.post("/probe-jobs/{job_id}/heartbeat", operation_id="runtime_probe_job_heartbeat",
+             summary="Renew a running template probe lease")
+def runtime_heartbeat_probe_job(job_id: str, body: dict | None = None,
+                                cred: CredentialContext = Depends(_require_credential_ctx)):
+    from src.domains.contracts.sandbox_control import (renew_sandbox_probe_job,
+                                                       sandbox_probe_job_provider,
+                                                       sandbox_provider_ids_by_credential)
+    job = sandbox_probe_job_provider(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "probe job not found"})
+    if str(job.get("provider_id") or "") not in sandbox_provider_ids_by_credential(cred.id):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "provider not bound to this worker"})
+    worker_name = (str((body or {}).get("worker_name") or "").strip()[:191]
+                   or cred.owner_name or cred.owner_id or f"credential-{cred.id}")
+    # P2-1：身份以落库 claim_credential_id 为准（旧 job 回退 claimed_by 精确匹配）。
+    if not _probe_claim_identity_matches(job, cred.id, worker_name):
+        log.warning(f"probe heartbeat denied reason=claim_identity_mismatch "
+                    f"credential={int(cred.id)} job={job_id}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROBE_JOB_CLAIM_MISMATCH",
+            "message": "probe job is claimed by another credential"})
+    from src.kernel.worker_job_contract import worker_claim_lease_seconds
+    result = renew_sandbox_probe_job(
+        job_id, worker_name=worker_name, credential_id=int(cred.id),
+        lease_seconds=worker_claim_lease_seconds((body or {}).get("timeout_s")))
+    if not result:
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "probe job is not running for this worker"})
+    return result
+
+
+@router.post("/probe-jobs/{job_id}/result", operation_id="runtime_probe_job_result",
+             summary="Report a claimed template probe result")
+def runtime_report_probe_job(job_id: str, body: dict,
+                             cred: CredentialContext = Depends(_require_credential_ctx)):
+    from src.domains.contracts.sandbox_control import (report_sandbox_probe_job,
+                                                       sandbox_probe_job_provider,
+                                                       sandbox_provider_ids_by_credential)
+    job = sandbox_probe_job_provider(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "probe job not found"})
+    allowed = sandbox_provider_ids_by_credential(cred.id)
+    if str(job.get("provider_id") or "") not in allowed:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "provider not bound to this worker"})
+    _body = body or {}
+    _engines = _body.get("engines") or []
+    if not isinstance(_engines, list) or len(_engines) > 64:
+        raise HTTPException(status_code=422, detail={"code": 422, "message": "invalid engines"})
+    worker_name = (str(_body.get("worker_name") or "").strip()[:191]
+                   or cred.owner_name or cred.owner_id or f"credential-{cred.id}")
+    if not _probe_claim_identity_matches(job, cred.id, worker_name):
+        log.warning(f"probe result denied reason=claim_identity_mismatch "
+                    f"credential={int(cred.id)} job={job_id}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROBE_JOB_CLAIM_MISMATCH",
+            "message": "probe job is claimed by another credential"})
+    try:
+        result = report_sandbox_probe_job(
+            job_id, worker_name=worker_name, credential_id=int(cred.id),
+            status=(body or {}).get("status") or "failed",
+            engines=_engines,
+            error=str(_body.get("error") or "")[:512],
+            result=_body.get("result") if isinstance(_body.get("result"), dict) else {})
+    except PermissionError:
+        # P2-1：身份不符必须是 403，不能冒泡成 500。
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PROBE_JOB_CLAIM_MISMATCH",
+            "message": "probe job is claimed by another credential"})
+    if not result:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "probe job not found"})
+    # P2-2：终态结果落库后立刻失效进程内 job 身份缓存，避免 60s 内还能写台账。
+    _terminal = str(result.get("status") or "") in ("succeeded", "failed", "cancelled")
+    if not _terminal:
+        try:
+            _terminal = str((sandbox_probe_job_provider(job_id) or {}).get("status") or "") \
+                in ("succeeded", "failed", "cancelled")
+        except Exception:  # noqa: BLE001 - 回读失败不阻断结果返回
+            _terminal = False
+    if _terminal:
+        _evict_probe_job_context(job_id)
+    return result
+
+
+def _sandbox_provider_owner_contexts(provider_ids) -> dict:
+    """Provider ownership anchors from the mgmt domain (fail-closed -> {})."""
+    _ids = [str(x) for x in (provider_ids or []) if x]
+    if not _ids:
+        return {}
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_owner_contexts
+        return sandbox_provider_owner_contexts(_ids) or {}
+    except Exception as _e:  # noqa: BLE001 - authority read failure => deny all
+        log.warning(f"sandbox provider owner lookup failed: {_e}")
+        return {}
+
+
+def _credential_owner_contexts(cred_ids) -> dict:
+    """{cred_id: {owner_name, org_id}} from the runtime-owned credential table."""
+    _ids = sorted({int(x) for x in (cred_ids or []) if int(x or 0) > 0})
+    if not _ids:
+        return {}
+    from src.kernel.bulk_read import reader
+    _ph = ",".join("?" * len(_ids))
+    with reader() as c:
+        c.execute(f"SELECT id, owner_name, org_id FROM runtime_credentials "
+                  f"WHERE id IN ({_ph})", tuple(_ids))
+        _rows = c.fetchall()
+    return {int(r[0]): {"owner_name": str(r[1] or ""), "org_id": str(r[2] or "")}
+            for r in _rows}
+
+
+def _same_credential_owner(a: dict, b: dict) -> bool:
+    """同一 owner 身份（用户名 + 组织）——合法多 Worker 共用同一 Provider。"""
+    if not a or not b:
+        return False
+    _an, _bn = str(a.get("owner_name") or ""), str(b.get("owner_name") or "")
+    return bool(_an) and _an == _bn and str(a.get("org_id") or "") == str(b.get("org_id") or "")
+
+
+def _provider_config_allowed(cred_id: int, caller: dict, owner: dict, primary: dict) -> bool:
+    """Provider-configs 纵深：只向同一 owner 的凭据下发 Provider 配置（含明文 key）。
+
+    - 主凭据自己：允许；
+    - 同一 Provider 的其他 Worker 凭据：主凭据 owner 与调用方 owner 一致才允许
+      （合法多 Worker 保持可用）；
+    - legacy Provider（runtime_credential_id=0）：`updated_by` 必须等于调用方 owner；
+    - 未知 owner / 读取失败：拒绝。
+    """
+    _rid = int((owner or {}).get("runtime_credential_id") or 0)
+    if _rid and _rid == int(cred_id):
+        return True
+    if _rid:
+        return _same_credential_owner((primary or {}).get(_rid), caller)
+    _updated_by = str((owner or {}).get("updated_by") or "")
+    return bool(_updated_by) and _updated_by == str((caller or {}).get("owner_name") or "")
+
+
+def _provider_primary_credential(pid: str) -> dict:
+    """(runtime_credential_id, updated_by) for a provider; 503 on read failure."""
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_owner_context
+        return sandbox_provider_owner_context(str(pid)) or {}
+    except Exception as _e:  # noqa: BLE001 - fail closed
+        log.warning(f"provider ownership lookup failed provider={pid}: {_e}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "PROVIDER_OWNER_UNAVAILABLE",
+            "message": "provider ownership lookup unavailable"}) from _e
+
+
+def _may_rotate_provider_connection(credential_id: int, owner_ctx: dict,
+                                    owner_name: str) -> bool:
+    """只有 Provider 的 primary/owner 凭据能轮换 endpoint/api_key；member 一律拒绝。
+
+    `runtime_credential_id` 是主凭据；legacy Provider 无主凭据时回退 `updated_by`
+    与该上报凭据 owner 的一致性。未知 owner => False。
+    """
+    _rid = int((owner_ctx or {}).get("runtime_credential_id") or 0)
+    if _rid:
+        return _rid == int(credential_id)
+    _updated_by = str((owner_ctx or {}).get("updated_by") or "")
+    return bool(_updated_by) and _updated_by == str(owner_name or "")
+
+
 @router.get("/provider-configs", operation_id="runtime_provider_configs",
             summary="Dispatch provider configs to cloud_worker",
             description="Returns provider configs with decrypted api_key, scoped to the credential's own providers only. rta_ token can only see providers bound to itself (runtime_credential_id=cred id). v3: returns {providers: [...]} by provider_id.")
@@ -6818,15 +7980,31 @@ def runtime_provider_configs(cred: CredentialContext = Depends(_require_credenti
     providers = []
     # 原 SQL 把 mgmt 的 provider 配置和本域 runtime_credentials 做跨库 LEFT JOIN。
     # 拆成：mgmt public 取 provider 行 + 本域按 cred.id 取凭据列（rc.id 恒等于该凭据 id）。
-    from src.domains.mgmt import public as _mg_pv
+    from src.domains.contracts import sandbox_control as _mg_pv
     from src.kernel.bulk_read import reader
     _prov_rows = _mg_pv.sandbox_providers_by_credential(cred.id)
     with reader() as c:
-        c.execute("SELECT name, scope, credential_uid FROM runtime_credentials WHERE id=?", (cred.id,))
-        _rc_row = c.fetchone() or ("", "", "")
+        c.execute("SELECT name, scope, credential_uid, owner_name, org_id "
+                  "FROM runtime_credentials WHERE id=?", (cred.id,))
+        _rc_row = c.fetchone() or ("", "", "", "", "")
     _rc_name, _rc_scope, _rc_uid = _rc_row[0] or "", _rc_row[1] or "", _rc_row[2] or ""
-    rows = [(p_[0], _rc_name, p_[1], p_[2], p_[3], p_[4], p_[5], _rc_scope, _rc_uid)
-            for p_ in _prov_rows]
+    _rc_owner, _rc_org = _rc_row[3] or "", _rc_row[4] or ""
+    # [P0 2026-12-19] 纵深：mapping 命中只证明“被 attach 过”，不证明同一 owner。
+    # 未经 owner 授权的 attach 已在 settings 侧阻断，这里再按 provider 主凭据 owner
+    # 过滤一遍，绝不把他人 Provider 的明文 api_key 下发给 member。
+    _owners = _sandbox_provider_owner_contexts([p_[0] for p_ in _prov_rows])
+    _primary_ctx = _credential_owner_contexts(
+        [(_owners.get(str(p_[0])) or {}).get("runtime_credential_id") for p_ in _prov_rows])
+    _caller_ctx = {"owner_name": _rc_owner, "org_id": _rc_org}
+    rows = []
+    for p_ in _prov_rows:
+        _owner = _owners.get(str(p_[0])) or {}
+        if not _provider_config_allowed(int(cred.id), _caller_ctx, _owner, _primary_ctx):
+            log.warning(f"provider-configs denied provider={p_[0]} credential={int(cred.id)} "
+                        f"reason=owner_mismatch")
+            continue
+        rows.append((p_[0], _rc_name, p_[1], p_[2], p_[3], p_[4], p_[5],
+                     _rc_scope, _rc_uid))
     for pid, name, platform, endpoint, api_key_enc, extra_json, max_sandboxes, credential_scope, _cred_uid in rows:
         try:
             extra = json.loads(extra_json) if extra_json else {}
@@ -6890,21 +8068,22 @@ def runtime_provider_active_sandboxes(provider_id: str, task_id: str = "",
     # 归属：grape_t_sandbox_provider_config 归 mgmt，跨域读写一律经 mgmt public
     # （sandbox_provider_owned_by / sandbox_provider_capacity_config），本文件不直查该表；
     # grape_t_cloud_sandboxes 归 runtime，读保留域解析（1146 回退 mgmt 历史落库位置）。
-    from src.domains.mgmt.public import (sandbox_provider_capacity_config,
-                                         sandbox_provider_owned_by)
+    from src.domains.contracts.sandbox_control import (sandbox_provider_capacity_config,
+                                                       sandbox_provider_owned_by)
 
     if not sandbox_provider_owned_by(provider_id, cred.id):
         raise HTTPException(status_code=403,
                             detail={"code": 403, "message": "provider not bound to this credential"})
     cfg = sandbox_provider_capacity_config(provider_id)
     max_sandboxes = int(cfg.get("max") or 0)
-    # [Issue #4814 兼容回归修复 2026-12-02] task_id 为空（旧版 worker 包的预检不带
+    # [兼容回归修复 2026-12-02] task_id 为空（旧版 worker 包的预检不带
     # 自身排除参数，8070 真机实测自锁热循环 531 条消息）→ 回落「只数台账活性」旧口径：
     # 旧 worker 自己的在途认领若被计入占位，max=1 的 provider 即判满 → 预检回队 →
     # 再认领 → 热循环永不建箱（改前同任务可正常跑通，属新口径×旧包组合回归）。
     # 语义=旧 worker 预检行为不劣于改前；S-C6 同源判据不变（仍只经 runtime public）。
     # 新 worker 带 task_id 时继续用「台账活性 + 在途占位」精确口径（与认领准入闸同源）。
-    # [Issue #4453 S-C6 同判据] 流控计数**必须**与吊销门禁同源：此前这里复制了一份
+
+    # [S-C6 同判据] 流控计数**必须**与吊销门禁同源：此前这里复制了一份
     # `WHERE provider_id=? AND state IN ('creating','running')` 的 SQL，只看状态不看
     # 活性 → 僵尸行算作活跃，流控误报「资源满」而实际平台早无此箱（egress 失败/
     # worker 被杀留下的残留）。改调 runtime public 的同一活性三态判据，禁止再复制 SQL。
@@ -6912,7 +8091,7 @@ def runtime_provider_active_sandboxes(provider_id: str, task_id: str = "",
     inflight = 0
     try:
         from src.domains.runtime import public as _rt_active
-        # Issue #4814 D：inflight 与 active_count 必须同口径（active 恒含在途占位），
+        # D：inflight 与 active_count 必须同口径（active 恒含在途占位），
         # 无 task_id 时也计算（仅「排除自身」依赖 task_id），否则同一响应会出现
         # 「active=台账+占位」而「inflight=0」的分叉。
         _has_task_id = bool(str(task_id or "").strip())
@@ -6932,7 +8111,7 @@ def runtime_provider_active_sandboxes(provider_id: str, task_id: str = "",
         active_count = 0
         inflight = 0
     return {"active_count": active_count, "max_sandboxes": max_sandboxes,
-            # Issue #4814 D：容量闸口径与认领准入/看板同源（配置存在、max>0 且
+            # D：容量闸口径与认领准入/看板同源（配置存在、max>0 且
             # active>=max 才算满；缺行/未启用 → fail-open 恒 False）。
             "at_capacity": bool(cfg.get("configured") and cfg.get("enabled")
                                 and max_sandboxes > 0 and active_count >= max_sandboxes),
@@ -7029,7 +8208,15 @@ def runtime_skill_egress(skill_name: str = "", skill_id: int = 0,
 @router.get("/admin/sandbox/engines", operation_id="runtime_sandbox_engines",
             summary="查询引擎维度沙箱开关")
 def get_engine_sandbox_config(user: dict = Depends(require_no_session_token)):
-    """[沙箱迁移] 查询沙箱开关配置（全局 + 引擎维度，2e13b015d）。"""
+    """[沙箱迁移] 查询沙箱开关配置（全局 + 引擎维度，2e13b015d）。
+
+    The route stays on the public contract (dependency chain unchanged); admin
+    authorization is enforced inside so the label matches the permission.
+    """
+    if not _is_platform_admin_user(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "ADMIN_ONLY",
+            "message": "admin only"})
     _global_on = True
     _engines = []
     try:
@@ -7112,10 +8299,21 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         # 原 cred_id=0 兜底分支（cloud-local.key 时代无凭据上报）删除——端点本身
         # 已 _require_credential（必须 rta_），credential_id 恒>0，兜底为死代码；
         # Provider 只能由「生成沙箱凭据」诞生，生命周期=凭据生命周期。
-        from src.domains.mgmt import public as _mg_pc
+        from src.domains.contracts import sandbox_control as _mg_pc
         row = _mg_pc.sandbox_provider_by_credential(credential_id) or None
         if row:
             pid, _old_key, _old_extra = row[0], row[1], (row[2] or "")
+            # [P0 2026-12-19] 只有 Provider primary/owner 凭据可轮换 endpoint/api_key；
+            # member 只能做模板补报，不能改他人平台连接（否则可劫持后续调度去向）。
+            _owner_ctx = _provider_primary_credential(pid)
+            _rotate = bool(endpoint or body.api_key)
+            if _rotate and not _may_rotate_provider_connection(
+                    int(credential_id), _owner_ctx, _owner_name):
+                log.warning(f"sandbox provider report denied: credential={int(credential_id)} "
+                            f"provider={pid} reason=member_cannot_rotate")
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "PROVIDER_PRIMARY_ONLY",
+                    "message": "only the provider primary credential may update endpoint/api_key"})
             _new_key = _enc(body.api_key) if body.api_key else _old_key
             # extra 合并：保留 DB 已有非空项（proxy_node_ip 等），证书覆盖
             try:
@@ -7126,7 +8324,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             # [endpoint 直接入库] 空值不覆盖——endpoint/api_key 权威源在库（生成时入库/
             # 页面编辑），worker 上报已降级为模板补报（不带 endpoint/api_key）
             # 表归 mgmt：SQL 在 mgmt public 一份
-            from src.domains.mgmt import public as _mg_pub
+            from src.domains.contracts import sandbox_control as _mg_pub
             _old_ep = _mg_pub.sandbox_provider_endpoint(pid)
             _mg_pub.update_sandbox_provider(
                 pid, (endpoint or _old_ep), _new_key,
@@ -7135,32 +8333,107 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.kernel.sandbox_uid import new_row_uid as _nru_pc
             pid = _nru_pc()
             # 表归 mgmt：INSERT 走 mgmt public（INSERT 不带 scope/user_id/repo_key，范围由凭据承担）
-            from src.domains.mgmt import public as _mg_pub_ins
+            from src.domains.contracts import sandbox_control as _mg_pub_ins
             _mg_pub_ins.insert_sandbox_provider(
                 pid, platform, endpoint, _enc(body.api_key) if body.api_key else "",
                 _extra_json, 1, 10, _owner_name or "sandbox-worker", credential_id)
+        # Scope 决定初始化语义：global 由 Admin 治理；user/repo 由用户自助开通。
+        _cred_scope = ""
+        try:
+            from src.domains.runtime.public import credential_scope_owner
+            _scope_info = credential_scope_owner(int(credential_id))
+            _cred_scope = str((_scope_info or ("", ""))[0] or "").lower()
+        except Exception:
+            _cred_scope = ""
+        from src.domains.mgmt.public import template_policy_for_scope
+        _tpl_policy = template_policy_for_scope(_cred_scope)
+        _user_provisioning = _tpl_policy.auto_probe
         _tpl_upserted = 0
+        _tpl_added = 0
+        _tpl_updated = 0
+        _now_tpl = datetime.now(timezone.utc).isoformat()
+        _eng_map: dict = {}
+        for te in (body.template_engines or []):
+            if not isinstance(te, dict):
+                continue
+            _te_tid = str(te.get("template_id") or "").strip()
+            if not _te_tid:
+                continue
+            _names = []
+            for eng in (te.get("engines") or []):
+                if isinstance(eng, dict):
+                    _en = str(eng.get("engine") or "").strip()
+                    if _en:
+                        _names.append(_en)
+            _eng_map[_te_tid] = _names
         for t in (body.templates or []):
             if not isinstance(t, dict):
                 continue
             _tid = (t.get("template_id") or "").strip()
             if not _tid:
                 continue
-            from src.domains.mgmt import public as _mg_pub_tpl
-            if _mg_pub_tpl.sandbox_template_id(pid, _tid):
+            _tst = str(t.get("status") or "ready").lower()
+            if _tst not in ("ready", "ok"):
                 continue
-            from src.kernel.sandbox_uid import new_row_uid as _nru_tp
-            _mg_pub_tpl.insert_sandbox_template(
-                _nru_tp(), t.get("alias") or _tid, pid, _tid,
-                t.get("alias") or "", t.get("description") or "", 1,
-                _owner_name or "sandbox-worker", datetime.now(timezone.utc).isoformat())
+            from src.domains.mgmt import public as _mg_pub_tpl
+            _exists = _mg_pub_tpl.sandbox_template_id(pid, _tid)
+            if not _exists:
+                from src.kernel.sandbox_uid import new_row_uid as _nru_tp
+                _mg_pub_tpl.insert_sandbox_template(
+                    _nru_tp(), t.get("alias") or _tid, pid, _tid,
+                    t.get("alias") or "", t.get("description") or "",
+                    _tpl_policy.initial_enabled,
+                    _owner_name or "sandbox-worker", _now_tpl,
+                    review_status=_tpl_policy.initial_review_status,
+                    source_status="ready")
+                _tpl_added += 1
+            else:
+                _tpl_updated += 1
+            _probe_done = _tid in _eng_map
+            _mg_pub_tpl.update_sandbox_template_scan(
+                pid, _tid, name=t.get("alias") or "",
+                description=t.get("description") or "", now=_now_tpl,
+                probe_done=_probe_done, probe_ok=bool(_eng_map.get(_tid)),
+                engines=_eng_map.get(_tid) or [])
             _tpl_upserted += 1
+        # Probe evidence is engine/provider-scoped. A user provider may not
+        # have a template row for every scanned template yet, but a successful
+        # build+--version still proves the engine can run; record it on the
+        # runtime independently of template binding so claim does not stay
+        # ``probe_status=pending``.
+        _now_iso = datetime.now(timezone.utc).isoformat()
+        _probe_engines_seen: set[str] = set()
+        for te in (body.template_engines or []):
+            if not isinstance(te, dict):
+                continue
+            for eng in (te.get("engines") or []):
+                if isinstance(eng, dict):
+                    _et_seen = (eng.get("engine") or "").strip()
+                    if _et_seen:
+                        _probe_engines_seen.add(_et_seen)
+        if _probe_engines_seen:
+            _ph = ",".join(["?"] * len(_probe_engines_seen))
+            c.execute(
+                f"UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
+                f"probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
+                f"WHERE runtime_type='cloud' AND provider_id=? "
+                f"AND engine_type IN ({_ph})",
+                (_now_iso, str(pid), *sorted(_probe_engines_seen)))
         # [引擎探测 spec] 模板引擎探测结果 → binding UPSERT（detected 语义）
         # manual 恒赢：已有 manual binding 的 (provider_id, engine_type) 不降级不改写；
         # detected 直接 enabled=1 参与调度（用户裁定 2026-11-02：无需前端勾选）。
         # 引擎类型校验 = ENGINE_REGISTRY（白名单边界与探测侧一致）。
         _engines_bound = 0
-        _now_iso = datetime.now(timezone.utc).isoformat()
+        if _user_provisioning:
+            # User provisioning probe results are enough to make the newly
+            # registered runtime claimable. Template binding can lag when the
+            # user provider has no local template row yet; do not leave the
+            # runtime stuck at probe_status=pending.
+            c.execute(
+                "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
+                "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
+                "WHERE runtime_type='cloud' AND credential_id=?",
+                (_now_iso, int(credential_id)))
         for te in (body.template_engines or []):
             if not isinstance(te, dict):
                 continue
@@ -7217,29 +8490,37 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 _mg_pub_up.upsert_sandbox_template_binding(
                     pid, _et, _tpl_db_id, (eng.get("version") or "")[:64], _now_iso)
                 _engines_bound += 1
-                # Issue #4888：模板探测成功（建箱 + 引擎 --version）是云端沙箱引擎的
+                # 模板探测成功（建箱 + 引擎 --version）是云端沙箱引擎的
                 # 可执行证据——写入对应 cloud runtime 的 probe 证据，health_scorer
                 # 据此在平台恢复后 10 分钟窗口内消除 consecutive_failures（仅靠心跳
                 # 不能证明沙箱能建能跑）。
-                # PR #2481 复审（Optional）：这里**只写 probe 证据**，不动 `healthy`。
+                # 复审（Optional）：这里**只写 probe 证据**，不动 `healthy`。
                 # 无条件 `healthy=1` 会把注册链按 `llm_provider_ok=0` / backend 不可用
                 # 置下的 `healthy=0`（见同文件注册侧 apply_registration_state /
                 # backend_health.observe_capability）覆盖回来，把本该排除的引擎重新
                 # 放回调度池——healthy 的判定口径归既有 probe/capability 链路所有。
                 try:
+                    # ``agent_runtimes.template_id`` may hold either the template
+                    # database id or the platform template ref, depending on the
+                    # registration payload. Match both so user-scoped workers get
+                    # their probe evidence written instead of staying ``pending``.
                     c.execute(
                         "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
                         "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
-                        "WHERE runtime_type='cloud' AND provider_id=? AND template_id=? "
-                        "AND engine_type=?",
-                        (_now_iso, str(pid), str(_tpl_db_id), _et))
+                        "WHERE runtime_type='cloud' AND provider_id=? "
+                        "AND (template_id=? OR template_id=?) AND engine_type=?",
+                        (_now_iso, str(pid), str(_tpl_db_id), str(_te_tid), _et))
                 except Exception as _pe:
                     log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")
+    # scan 计数口径（文档 §10.22.6）：Worker scan 回填真实 added/updated，
+    # disabled 由 mgmt 侧 reconcile_sandbox_scan_result 在 job 终态时计算。
     return {"provider_id": pid, "templates_upserted": _tpl_upserted,
-            "engines_detected": _engines_bound, "status": "ok"}
+            "added": _tpl_added, "updated": _tpl_updated, "disabled": 0,
+            "engines_detected": _engines_bound, "status": "ok",
+            "auto_probe": bool(_tpl_policy.auto_probe)}
 
 
 class ContractGuardSignalBody(BaseModel):
@@ -7353,7 +8634,7 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
 
-# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
 # 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
 from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
 

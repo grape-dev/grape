@@ -25,3 +25,23 @@ def test_local_engine_requires_installed_and_healthy():
     assert _has_verified_executor("", "", credential_id=0, installed=True, healthy=1) is True
     assert _has_verified_executor("", "", credential_id=0, installed=False, healthy=1) is False
     assert _has_verified_executor("", "", credential_id=0, installed=True, healthy=0) is False
+
+
+def test_expired_circuit_allows_one_half_open_trial():
+    """Cooldown-gate parity with backend_health.claim_eligible (issue #98).
+
+    An ``unavailable`` cloud engine whose circuit already expired used to be
+    rejected forever: the claim gate never let it run, so it could never reach
+    task_success recovery. After the cooldown expires (and dispatch candidate
+    filtering already accepts it via claim_eligible) one half-open trial is
+    allowed; a still-open circuit keeps rejecting.
+    """
+    assert _has_verified_executor(
+        "ok", "2.0.0", credential_id=9, installed=True, healthy=1,
+        backend_status="unavailable", cooldown_gate_passed=True) is True
+    assert _has_verified_executor(
+        "ok", "2.0.0", credential_id=9, installed=True, healthy=1,
+        backend_status="unavailable", cooldown_gate_passed=False) is False
+    assert _has_verified_executor(
+        "ok", "2.0.0", credential_id=9, installed=True, healthy=1,
+        backend_status="degraded", cooldown_gate_passed=True) is True

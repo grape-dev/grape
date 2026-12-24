@@ -4328,6 +4328,8 @@ def _claim_runtime_candidates(runtime_id, deterministic_only: bool = False) -> l
 _CLAIM_REVIEW_COLUMNS = (
     "id", "status", "runtime_id", "pool_agent_type", "pool_engine_ids",
     "pool_engine_uids", "pool_selector", "issue_session_id", "agent_session_id",
+    # 云沙箱 claim 门要判「该任务有没有可用 LLM」，需要归属字段（只多两列，同一行）
+    "user_id", "repo_key",
 )
 _CLAIM_REVIEW_SELECT = ", ".join(_CLAIM_REVIEW_COLUMNS)
 
@@ -4362,6 +4364,45 @@ def _active_session_snapshot(cursor) -> tuple[set, set]:
     return active_issue, active_agent
 
 
+def _runtime_provider_template_ready(runtime_id) -> bool:
+    """本引擎 provider 模板/绑定是否可调度（Issue #24 次 provider 闸门）。
+
+    认领侧只做 provider 作用域判定：runtime → (provider_id, engine_type, template_id)，
+    由 mgmt 模板注册表 + 绑定表给出 ready/reason。失效模板的引擎不得作为回池任务的
+    次副本；定向任务不走此闸，交执行层收敛。
+
+    依赖 mgmt ``sandbox_template_ready`` 的新实现（注册表 enabled/last_check_status
+    + 绑定 status 双判定），本函数不自持进程内缓存；判定按「一轮 claim」复用一次，
+    由 ``_claim_prepare_candidates`` 写入快照，避免逐候选重复探测。读失败 fail-open。
+    """
+    try:
+        _rid = int(runtime_id or 0)
+    except (TypeError, ValueError):
+        return True
+    if _rid <= 0:
+        return True
+    try:
+        from src.domains.mgmt.public import sandbox_template_ready
+        from src.domains.runtime.public import engine_provider_template
+        _pid, _eng, _tid = engine_provider_template(_rid)
+    except Exception as e:  # noqa: BLE001 - fail-open，保留认领能力
+        log.warning(f"claim: provider template probe failed runtime={_rid}: {e}")
+        return True
+    if not (_pid and _tid):
+        return True
+    try:
+        _ready, _reason = sandbox_template_ready(_pid, _eng, _tid)
+    except Exception as e:  # noqa: BLE001 - fail-open
+        log.warning(f"claim: provider template readiness probe failed "
+                    f"runtime={_rid} provider={_pid}: {e}")
+        return True
+    if not _ready:
+        log.warning(f"claim: engine {_rid} provider template not ready "
+                    f"({_reason or '-'}); skip as secondary provider")
+        return False
+    return True
+
+
 def _claim_guard_snapshot(cursor, runtime_id) -> dict:
     """runtime 级守卫数据一次取齐：engine_uid / agent_tags / 磁盘判定。"""
     engine_uid = ""
@@ -4383,7 +4424,28 @@ def _claim_guard_snapshot(cursor, runtime_id) -> dict:
     except Exception as _e:
         log.debug(f"claim: disk snapshot unavailable for {runtime_id}: {_e}")
         disk = None
-    return {"engine_uid": engine_uid, "tags": tags, "disk": disk}
+    cloud = None
+    try:
+        from src.domains.runtime.engine.claim_cloud_gate import cloud_claim_snapshot
+        cloud = cloud_claim_snapshot(cursor, runtime_id)
+    except Exception as _e:
+        log.debug(f"claim: cloud gate snapshot unavailable for {runtime_id}: {_e}")
+        cloud = None
+    return {"engine_uid": engine_uid, "tags": tags, "disk": disk, "cloud": cloud}
+
+
+def _note_cloud_skip(task_id, runtime_id, reason: str, snapshot: dict) -> None:
+    """云沙箱门跳过：只记账，不写库（写 blocked_reason 由锁外调用方做）。"""
+    try:
+        from src.domains.runtime.engine import claim_metrics as _cm
+        for fn in ("note_cloud_gate_skip", "note_claim_skip"):
+            f = getattr(_cm, fn, None)
+            if f:
+                f(reason, runtime_id=runtime_id, task_id=task_id)
+                break
+    except Exception as _e:
+        log.debug(f"claim cloud gate metric skipped: {_e}")
+    log.info(f"claim guard [cloud]: engine {runtime_id} skip task {task_id} reason={reason}")
 
 
 def _claim_uid_pool_allows(raw: str, engine_uid: str) -> bool:
@@ -4406,41 +4468,27 @@ def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dic
     纯判定、无副作用：磁盘判定只在快照命中阻断时返回 ``"disk"``，指标与取证日志
     由预筛侧 `_note_disk_decision` 按 runtime 记账一次，锁内复核不重复记账。
     """
-    if not row:
-        return "missing"
-    if str(row.get("status") or "") != "queued":
-        return "state"
+    from src.domains.runtime.engine.claim_gate import task_block_reason
+    _decision = snapshot.get("disk")
+    _block = task_block_reason(
+        row, runtime_id, allow_broadcast=allow_broadcast,
+        engine_uid=snapshot.get("engine_uid") or "",
+        tags=snapshot.get("tags"),
+        disk_blocked=bool(_decision and _decision[2]),
+        provider_template_ready=snapshot.get("provider_template_ready"))
+    if not _block.allowed:
+        return _block.reason
     task_id = row.get("id")
-    _rid = int(row.get("runtime_id") or 0)
-    if _rid != runtime_id:
-        if _rid != 0 or not (row.get("pool_agent_type") or ""):
-            return "route"
-        _pids = str(row.get("pool_engine_ids") or "").strip()
-        if not allow_broadcast and _pids in ("", "[]"):
-            return "broadcast"
-    raw_sel = row.get("pool_selector") or ""
-    _tags = snapshot.get("tags")
-    if raw_sel and _tags is not None and _selector_blocks_with_tags(raw_sel, _tags):
-        log.info(f"claim guard [selector]: engine {runtime_id} mismatch "
-                 f"pool_selector={raw_sel} of task {task_id}, skip (Issue #1208)")
-        return "selector"
-    decision = snapshot.get("disk")
-    if decision and decision[2]:
-        return "disk"
-    raw_pids = row.get("pool_engine_ids") or ""
-    if raw_pids:
-        try:
-            allowed = json.loads(raw_pids)
-            if allowed and runtime_id not in allowed:
-                if _claim_uid_pool_allows(
-                        row.get("pool_engine_uids") or "", snapshot.get("engine_uid") or ""):
-                    allowed = None
-            if allowed and runtime_id not in allowed:
-                _log_pool_skip_once(task_id, runtime_id, allowed)
-                return "pool"
-        except Exception as _swallow_e:
-            log.warning(f"_claim_row_skip_reason: swallowed exception: {_swallow_e}")
-            _record_swallowed("service._claim_row_skip_reason")
+    # 云沙箱门：provider 不可用 / 容量满 / 无可用 LLM → 不消费任务（local 不受影响）。
+    try:
+        from src.domains.runtime.engine.claim_cloud_gate import cloud_skip_reason
+        _cloud_reason = cloud_skip_reason(snapshot.get("cloud"), row)
+        if _cloud_reason:
+            _note_cloud_skip(task_id, runtime_id, _cloud_reason, snapshot)
+            return _cloud_reason
+    except Exception as _swallow_e:
+        log.warning(f"_claim_row_skip_reason: cloud gate swallowed: {_swallow_e}")
+        _record_swallowed("service._claim_row_skip_reason.cloud")
     _isid = str(row.get("issue_session_id") or "")
     _asid = str(row.get("agent_session_id") or "")
     if _isid:
@@ -4471,14 +4519,40 @@ def _claim_prepare_candidates(runtime_id, candidate_ids) -> tuple[list, dict, di
     snapshot = dict(snapshot)
     snapshot["active_issue"] = active_issue
     snapshot["active_agent"] = active_agent
+    # 只有存在池候选（runtime_id=0）时才探测 provider 模板就绪，且一轮
+    # claim 只探测一次（写入快照复用）；空转轮询不额外压库。
+    if any(int((_r or {}).get("runtime_id") or 0) == 0 for _r in rows.values()):
+        snapshot["provider_template_ready"] = _runtime_provider_template_ready(runtime_id)
     if snapshot.get("disk"):
         _note_disk_decision(candidate_ids[0], runtime_id, snapshot["disk"])
     try:
-        eligible = [
-            _tid for _tid in candidate_ids
-            if not _claim_row_skip_reason(
-                rows.get(str(_tid)), runtime_id, allow_broadcast, snapshot)
-        ]
+        eligible = []
+        _llm_blocked = []
+        for _tid in candidate_ids:
+            _row = rows.get(str(_tid))
+            _reason = _claim_row_skip_reason(_row, runtime_id, allow_broadcast, snapshot)
+            if _reason:
+                if _reason == "cloud_llm_unavailable":
+                    _llm_blocked.append((_tid, _row))
+                continue
+            eligible.append(_tid)
+        # 锁外写 blocked_reason（配置恢复后自动可领；写失败不影响本轮认领）
+        if _llm_blocked:
+            try:
+                from src.domains.runtime import public as _rt_public
+                _snap = snapshot.get("cloud") or {}
+                for _tid, _row in _llm_blocked:
+                    _rt_public.mark_task_llm_blocked(
+                        str(_tid),
+                        reason=str(((_snap.get("llm_reasons") or {}).get(str(_tid)))
+                                   or "no_user_credential"),
+                        message="该任务没有可用 LLM 凭据：未被领取，配置后自动恢复",
+                        hint="在用户/仓库/系统 LLM 凭据区配置对应 engine 或 common 凭据",
+                        source="",
+                        engine_type=str(_snap.get("engine_type") or ""),
+                        mode=str(_snap.get("mode") or "user"))
+            except Exception as _be:
+                log.warning(f"claim: llm blocked marker failed: {_be}")
     except Exception as _e:
         log.warning(f"claim: lock-free candidate prefilter failed: {_e}")
         return [], {}, {}
@@ -4520,12 +4594,24 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
         try:
-            try:
-                from src.domains.runtime.engine import backend_health as _bh_claim
-                if not _bh_claim.claim_allowed(runtime_id, cursor=c):
-                    return None
-            except Exception as _bhe:
-                log.warning(f"claim: backend health gate failed for {runtime_id}: {_bhe}")
+            from src.domains.runtime.engine.claim_gate import engine_claim_block
+            # 定向认领是 worker 主动按 runtime_id 取活：身份已由本次调用证明，
+            # 不重复用探活/健康行判死；后端可用性与容量仍与 claim_by_tag 同尺。
+            _egate = engine_claim_block(c, runtime_id, check_executor=False,
+                                        check_capacity=False)
+            if not _egate.allowed:
+                try:
+                    from src.kernel.claim_metrics import record_rejected as _rec_rej
+                    _rec_rej(runtime_id, _egate.reason)
+                except Exception as _me:  # noqa: BLE001 - 指标失败不影响拒绝结论
+                    log.debug(f"claim gate: reject metric failed for {runtime_id}: {_me}")
+                _log_claim_reject_throttled(
+                    runtime_id, _egate.reason,
+                    detail=(f", {_egate.detail}" if _egate.detail else ""))
+                return None
+            if _claim_capacity_gate(c, runtime_id):
+                _rt_db.commit()
+                return None
             try:
                 _bound = (expected_task_id is not None
                           or expected_event_seq is not None
@@ -4536,26 +4622,10 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 log.warning(f"claim: env visibility gate failed for {runtime_id}: {_eve}")
             _allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
             if expected_task_id is not None or _allow_broadcast:
-                _pool_match_sql = "(runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))"
+                _pool_match_sql = "(runtime_id=? OR (COALESCE(runtime_id,0)=0 AND pool_agent_type != ''))"
             else:
                 _pool_match_sql = "runtime_id=?"
 
-            if _claim_capacity_gate(c, runtime_id):
-                _rt_db.commit()
-                return None
-            try:
-                c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?",
-                          (runtime_id,))
-                _wcred = c.fetchone()
-                _wcid = int(_wcred[0] or 0) if _wcred else 0
-            except Exception as _e_cid:
-                log.warning(f"claim: credential_id read failed runtime={runtime_id}, "
-                            f"worker concurrency gate fail-closed: {_e_cid}")
-                _rt_db.commit()
-                return None
-            if _wcid and _worker_saturated(c, _wcid):
-                _rt_db.commit()
-                return None
             _pk_sql, _pk_param = _claim_park_fragment(c)
             if expected_task_id is not None:
                 c.execute(f"""
@@ -4602,12 +4672,28 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             _evt_seq = None
             for task_id in _cand:
                 if _is_bound:
-                    if _selector_guard_blocks(c, task_id, runtime_id):
+                    from src.domains.runtime.engine.claim_gate import task_claim_block
+                    _tblock = task_claim_block(c, runtime_id, task_id,
+                                               allow_broadcast=_allow_broadcast)
+                    if not _tblock.allowed:
+                        log.info(f"claim: bound task {task_id} not claimable "
+                                 f"({_tblock.reason}), reject")
                         db.commit()
                         return None
-                    if _disk_guard_blocks(c, task_id, runtime_id):
-                        db.commit()
-                        return None
+                    # 云沙箱门：定向认领同样不得消费不可执行任务（local 不受影响）。
+                    try:
+                        from src.domains.runtime.engine.claim_cloud_gate import (
+                            cloud_claim_snapshot as _ccs, cloud_skip_reason as _csr)
+                        _csnap = _ccs(c, runtime_id)
+                        if _csnap:
+                            _brow = _claim_review_rows(c, [task_id]).get(str(task_id)) or {}
+                            if _csr(_csnap, _brow):
+                                _note_cloud_skip(task_id, runtime_id,
+                                                 _csr(_csnap, _brow), {"cloud": _csnap})
+                                db.commit()
+                                return None
+                    except Exception as _cge:
+                        log.debug(f"claim: bound cloud gate skipped: {_cge}")
                 else:
                     if _claim_row_skip_reason(
                             _lock_rows.get(str(task_id)), runtime_id,
@@ -4832,6 +4918,31 @@ def get_task(task_id) -> dict | None:
     return _t
 
 
+def lookup_task_by_event_seq(runtime_id, expected_event_seq) -> dict | None:
+    """按 (runtime_id, event_seq) 精确查询许可目标任务（Issue #520），只读。
+
+    许可对号协议：worker 拿到许可后只认「event_seq 对号」的那个任务，
+    避免并按/错领。命中返回身份字段，未命中返回 None（许可保留等待入队）。
+    """
+    try:
+        _rid = int(runtime_id or 0)
+        _seq = int(expected_event_seq or 0)
+    except (TypeError, ValueError):
+        return None
+    if _rid <= 0 or _seq <= 0:
+        return None
+    with _rt_read_ctx() as c:
+        c.execute(
+            "SELECT id, issue_id, event_seq, agent_type, created_at FROM agent_tasks "
+            "WHERE runtime_id=? AND event_seq=? LIMIT 1",
+            (_rid, _seq))
+        row = c.fetchone()
+    if not row:
+        return None
+    return {"task_id": row[0], "issue_id": row[1], "event_seq": row[2],
+            "agent_type": row[3], "created_at": row[4]}
+
+
 def _has_verified_executor(probe_status: str, worker_version: str,
                            credential_id: int = 0, installed=None, healthy=None,
                            backend_status: str = "", cooldown_gate_passed: bool = False) -> bool:
@@ -4848,6 +4959,12 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     Issue #3928：probe_status 的 fail/failed/spawn_failed/model_unreachable 与
     backend_status 的 degraded/unavailable、healthy=0 一律拒绝认领（worker_version
     不再短路放行）；pending/unknown 保留旧兼容，避免老 worker 全量停摆。
+
+    冷却过期（``cooldown_gate_passed=True``，与 ``backend_health.claim_eligible``
+    同尺）后放行一次半开试探——degraded 与 unavailable 同一口径。否则
+    backend_status=unavailable 的云引擎会永久拒领：认领被拒 → 无 task_success
+    → 永远无法恢复（2026-12-24 issue #98 实证：probe ok/online 的 3350 因
+    stale unavailable 排队 8 分钟未认领，而派发候选过滤已按 claim_eligible 放行）。
     """
     _ps = (probe_status or "").strip().lower()
     _bs = (backend_status or "").strip().lower()
@@ -4861,7 +4978,7 @@ def _has_verified_executor(probe_status: str, worker_version: str,
         if not _local_degraded_ok:
             return False
     if _bs in ("degraded", "unavailable"):
-        if not (cooldown_gate_passed and _bs == "degraded"):
+        if not cooldown_gate_passed:
             return False
     if healthy is not None and not bool(healthy):
         return False
@@ -5120,10 +5237,10 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
     ``uid_hint``：user scope 的用户 id，由 _claim_by_tag_plan 在 db_lock 之外解析好
     传进来（审查 M-02：别在锁内做跨域 username → uid 解析）；为 0 时才就地解析。
     """
-    _tag_match = ("(t.pool_tag!='' AND t.runtime_id=0)" if tag == "all"
-                  else "(t.pool_tag=? AND t.runtime_id=0)")
-    _tag_match_noprefix = ("(pool_tag!='' AND runtime_id=0)" if tag == "all"
-                           else "(pool_tag=? AND runtime_id=0)")
+    _tag_match = ("(t.pool_tag!='' AND COALESCE(t.runtime_id,0)=0)" if tag == "all"
+                  else "(t.pool_tag=? AND COALESCE(t.runtime_id,0)=0)")
+    _tag_match_noprefix = ("(pool_tag!='' AND COALESCE(runtime_id,0)=0)" if tag == "all"
+                           else "(pool_tag=? AND COALESCE(runtime_id,0)=0)")
     params: list = [] if tag == "all" else [tag]
     if scope == "repo":
         _match_ph, _match_args = _claim_repo_match(_claim_repo_set(owner_id, repos))
@@ -5225,8 +5342,8 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         q.issue_session_id != '' → 与活跃行 issue_session_id 相同即阻塞
         q.issue_session_id == '' → 与活跃行 agent_session_id（含空串）相同即阻塞
     """
-    _tag_match = ("(t.pool_tag!='' AND t.runtime_id=0)" if tag == "all"
-                  else "(t.pool_tag=? AND t.runtime_id=0)")
+    _tag_match = ("(t.pool_tag!='' AND COALESCE(t.runtime_id,0)=0)" if tag == "all"
+                  else "(t.pool_tag=? AND COALESCE(t.runtime_id,0)=0)")
     params: list = [] if tag == "all" else [tag]
     where = f"{_tag_match} AND t.status='queued'{ph_guard_t}{extra_where or ''}"
     if scope == "repo":
@@ -5334,9 +5451,20 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
         _has_event_type = "event_type" in _task_cols
     _explicit_only = not _broadcast_enabled
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
-            "repos": tuple(_repos), "has_event_type": _has_event_type, "candidates": None}
+            "repos": tuple(_repos), "has_event_type": _has_event_type, "candidates": None,
+            "half_open_probe": False}
     if expected_task_id is not None:
         return plan
+    # 冷却已过的半开试探要在锁外的健康分闸前就知道；判定放在本函数已有的只读
+    # 快照里做一次，既保持「健康闸不进锁」的纪律，又不拿熔断期的 healthy=0 二次拒绝。
+    try:
+        from src.domains.runtime.engine.claim_gate import (
+            _runtime_probe_state, half_open_probe_pending)
+        with _rt_read_ctx() as _pc:
+            plan["half_open_probe"] = half_open_probe_pending(
+                _runtime_probe_state(_pc, runtime_id))
+    except Exception as _pe:  # noqa: BLE001 - 读失败按非探测（保持阻断）
+        log.debug(f"claim_by_tag: half-open probe check skipped for {runtime_id}: {_pe}")
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
     _ph = "" if (allow_queue or not plan["has_event_type"]) else (
         f" AND COALESCE(t.event_type,'') <> '{_PET}'")
@@ -5419,8 +5547,8 @@ def _claim_engine_healthy(runtime_id: int) -> bool:
     return _ok
 
 
-def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_event_seq=None,
-                 allow_queue: bool = False) -> dict | None:
+def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expected_event_seq=None,
+                 allow_queue: bool = False, _llm_blocked=None) -> dict | None:
     """按标签认领任务 + scope 隔离（event-dispatch-redesign-v2.md §2.4）
 
     scope=global → 可认领所有仓库的 queued 任务
@@ -5453,7 +5581,9 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
         return None
 
     # 健康闸与角色集都在锁外完成（临界区只保留单行校验 + 原子 UPDATE）。
-    if not _claim_engine_healthy(runtime_id):
+    # 冷却已过的半开试探放行：健康分闸读的是熔断期留下的 healthy/score，若这里再拒
+    # 一次，backend_status=unavailable 的引擎永远拿不到自证恢复的那次执行。
+    if not _claim_engine_healthy(runtime_id) and not _plan.get("half_open_probe"):
         try:
             from src.domains.runtime.engine.instances import runtime_instance_name as _rin_h
             _eng_disp = _rin_h(runtime_id)
@@ -5478,58 +5608,31 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
     with lock_owner("claim_by_tag"), db_lock:
         c = _rt_db.cursor()
         try:
-            _cooldown_gate_passed = False
-            try:
-                from src.domains.runtime.engine import backend_health as _bh_tag
-                if not _bh_tag.claim_allowed(runtime_id, cursor=c):
-                    return None
-                _cooldown_gate_passed = True
-            except Exception as _bhe:
-                log.warning(f"claim_by_tag: backend health gate failed for {runtime_id}: {_bhe}")
-
-            _probe_status = ""
-            _cred_id, _installed, _healthy = 0, False, False
-            _backend_status, _worker_version, _max_concurrent = "", "", None
-            try:
-                c.execute(
-                    "SELECT probe_status, credential_id, installed, healthy, "
-                    "COALESCE(backend_status,''), worker_version, max_concurrent "
-                    "FROM agent_runtimes WHERE id=?", (runtime_id,))
-                _pv = c.fetchone()
-            except Exception:
-                _pv = None
-                try:
-                    c.execute("SELECT probe_status, credential_id, installed, healthy "
-                              "FROM agent_runtimes WHERE id=?", (runtime_id,))
-                    _pv = c.fetchone()
-                except Exception:
-                    _pv = None
-            if _pv:
-                _probe_status = _pv[0] or ""
-                _cred_id = _pv[1] or 0
-                _installed = bool(_pv[2])
-                _healthy = bool(_pv[3])
-                _backend_status = (_pv[4] or "") if len(_pv) > 4 else ""
-                _worker_version = (_pv[5] or "") if len(_pv) > 5 else ""
-                _max_concurrent = _pv[6] if len(_pv) > 6 else None
-            if not _has_verified_executor(_probe_status, _worker_version,
-                                          credential_id=_cred_id,
-                                          installed=_installed, healthy=_healthy,
-                                          backend_status=_backend_status,
-                                          cooldown_gate_passed=_cooldown_gate_passed):
-                _reject_reason = _claim_reject_reason(
-                    _probe_status, _cred_id, _installed, _healthy,
-                    _backend_status, _cooldown_gate_passed)
+            from src.domains.runtime.engine.claim_gate import engine_claim_block
+            _egate = engine_claim_block(c, runtime_id, check_capacity=False)
+            if not _egate.allowed:
                 try:
                     from src.kernel.claim_metrics import record_rejected as _rec_rej
-                    _rec_rej(runtime_id, _reject_reason)
-                except Exception:  # noqa: BLE001 - best-effort: observability/metrics emission must not affect main path
-                    pass
+                    _rec_rej(runtime_id, _egate.reason)
+                except Exception as _me:  # noqa: BLE001 - 指标失败不影响拒绝结论
+                    log.debug(f"claim gate: reject metric failed for {runtime_id}: {_me}")
                 _log_claim_reject_throttled(
-                    runtime_id, _reject_reason,
-                    detail=(f", credential_id={_cred_id}, installed={'y' if _installed else 'n'}"
-                            f", healthy={'y' if _healthy else 'n'}"))
+                    runtime_id, _egate.reason,
+                    detail=(f", {_egate.detail}" if _egate.detail else ""))
                 return None
+            _probe_status = ""
+            _cred_id, _max_concurrent = 0, None
+            try:
+                _pv = c.execute(
+                    "SELECT COALESCE(probe_status,''), COALESCE(credential_id,0), "
+                    "max_concurrent FROM agent_runtimes WHERE id=?",
+                    (runtime_id,)).fetchone()
+            except Exception:
+                _pv = None
+            if _pv:
+                _probe_status = _pv[0] or ""
+                _cred_id = int(_pv[1] or 0)
+                _max_concurrent = _pv[2]
             try:
                 _note_claim_gate_open(runtime_id, _probe_status)
             except Exception:  # noqa: BLE001 - best-effort: optional metadata lookup with default fallback
@@ -5543,13 +5646,9 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             _active_before = _real_active_count(c, runtime_id)
             if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None
-            if _worker_saturated(c, _cred_id):
-                return None
-
             if _claim_capacity_gate(c, runtime_id):
                 _rt_db.commit()
                 return None
-
             _candidate_ids = _plan["candidates"]
             if expected_task_id is not None:
                 sql, params = _claim_candidate_sql(
@@ -5602,6 +5701,22 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     if _disk_guard_blocks(c, task_id, runtime_id):
                         return None
                     # 校验通过 → 不跳过，落到下方原子 UPDATE（bound 不走 FIFO 跳段守卫）
+                # 云沙箱门（claim-by-tag 通道）：provider 不可用 / 容量满 / 无可用 LLM
+                # → 不消费任务；local runtime 的 snapshot 为 None，不受影响。
+                try:
+                    from src.domains.runtime.engine.claim_cloud_gate import (
+                        cloud_claim_snapshot as _ccs2, cloud_skip_reason as _csr2)
+                    _csnap2 = _ccs2(c, runtime_id)
+                    if _csnap2:
+                        _crow2 = _claim_review_rows(c, [task_id]).get(str(task_id)) or {}
+                        _creason2 = _csr2(_csnap2, _crow2)
+                        if _creason2:
+                            _note_cloud_skip(task_id, runtime_id, _creason2, {"cloud": _csnap2})
+                            if _creason2 == "cloud_llm_unavailable" and _llm_blocked is not None:
+                                _llm_blocked.append((str(task_id), _csnap2))
+                            continue
+                except Exception as _cge2:
+                    log.debug(f"claim_by_tag cloud gate skipped: {_cge2}")
                 if not _is_bound:
                     c.execute("SELECT pool_engine_ids, pool_tag FROM agent_tasks WHERE id=?", (task_id,))
                     _pe_row = c.fetchone()
@@ -5613,10 +5728,16 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                         log.info(f"claim_by_tag: engine {runtime_id} caps={_engine_roles} mismatch "
                                  f"task {task_id} pool_tag={_task_pool_tag} (Issue #658/#3396), skip")
                         _skip = True
-                    if not _skip and _selector_guard_blocks(c, task_id, runtime_id):
-                        _skip = True
-                    if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
-                        _skip = True
+                    if not _skip:
+                        from src.domains.runtime.engine.claim_gate import task_claim_block
+                        _tblock = task_claim_block(c, runtime_id, task_id,
+                                                   allow_broadcast=True,
+                                                   check_route=False,
+                                                   check_pool=False)
+                        if not _tblock.allowed:
+                            log.info(f"claim_by_tag: task {task_id} not claimable "
+                                     f"({_tblock.reason}), skip")
+                            _skip = True
                     if _pe_row and _pe_row[0]:
                         import json as _json
                         try:
@@ -5776,6 +5897,31 @@ _BUSY_SLOT_DECREMENT_SQL = (
     "CASE WHEN busy_slots > 0 THEN busy_slots - 1 ELSE 0 END WHERE id=?"
 )
 
+
+
+
+def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None,
+                 expected_event_seq=None, allow_queue: bool = False) -> dict | None:
+    """claim-by-tag 入口：impl 返回后（锁已释放）补写 LLM blocked_reason。"""
+    _blocked: list = []
+    out = _claim_by_tag_impl(tag, runtime_id, expected_task_id,
+                             expected_event_seq, allow_queue, _llm_blocked=_blocked)
+    if _blocked:
+        try:
+            from src.domains.runtime import public as _rt_public
+            for _tid, _snap in _blocked:
+                _rt_public.mark_task_llm_blocked(
+                    str(_tid),
+                    reason=str(((_snap.get("llm_reasons") or {}).get(str(_tid)))
+                               or "no_user_credential"),
+                    message="该任务没有可用 LLM 凭据：未被领取，配置后自动恢复",
+                    hint="在用户/仓库/系统 LLM 凭据区配置对应 engine 或 common 凭据",
+                    source="",
+                    engine_type=str(_snap.get("engine_type") or ""),
+                    mode=str(_snap.get("mode") or "user"))
+        except Exception as _be:
+            log.warning(f"claim_by_tag: llm blocked marker failed: {_be}")
+    return out
 
 def _real_active_count(cursor, runtime_id: int) -> int:
     """该引擎当前真实 running/dispatched 任务数（方案 D 唯一事实源）。
@@ -9247,7 +9393,7 @@ def _complete_task_delivery_verify(state):
     state.dv_failed = is_delivery_unverified(state.dv_result)
     from src.domains.runtime.engine.delivery_verify import is_delivery_pending
     state.dv_pending = is_delivery_pending(state.dv_result)
-    # Issue #7434：交付核实条目先于归因构造，归因侧采信其 phase/error_type。
+    # 交付核实条目先于归因构造，归因侧采信其 phase/error_type。
     state.dv_entry = None
     if state.dv_failed:
         state.exit_code = 1
@@ -9456,9 +9602,9 @@ def _complete_task_event_complete(state):
         state.result_show = _worker_failure_phrasing(
             state.task, state.result_text, state.result_show, state.exit_code)
         from src.domains.runtime.agents.failure_info import failure_info_for_exit
-        # Issue #5281：失败原因取一手证据（worker 上报的 turn/stream 级 error 帧），
+        # 失败原因取一手证据（worker 上报的 turn/stream 级 error 帧），
         # result_text 仅作 progress 辅助——不得把它当失败原因复用。
-        # Issue #7434：交付核实拒绝瞬时降级发生在归因之前，按最终 dv_result
+        # 交付核实拒绝瞬时降级发生在归因之前，按最终 dv_result
         # 补构造条目，保证归因先于落库拿到一手归因元数据。
         if state.dv_failed and not state.dv_entry:
             from src.domains.runtime.engine.delivery_verify import (

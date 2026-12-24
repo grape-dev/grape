@@ -55,6 +55,9 @@ REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
 # Platform policy block (prompt injection / command guard) is a deterministic
 # terminal distinct from QA fail: never dispatch coding remediation from it.
 REASON_POLICY_BLOCKED = "qa_policy_blocked"
+# 最新 QA 事件不是终态，或失败会话没有 QA 的结构化 verdict：它的 result 是
+# 运行进度/心跳而不是审查结论，不能据它派发 coding 整改，只能人工处置或重试 QA。
+REASON_VERDICT_INCONCLUSIVE = "qa_verdict_inconclusive"
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
 # 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
@@ -409,22 +412,26 @@ def read_latest_qa_verdict(repo_key: str, pr_number,
             repo_key, _pr, issue_number=issue_number)
         if not evt:
             return {}, ""
-        from src.domains.runtime.qa_gate import evaluate_qa_conclusion
+        from src.domains.runtime.qa_gate import (
+            evaluate_dispatch_qa_conclusion,
+        )
 
         payload = evt.get("payload") or {}
         result = evt.get("result") or ""
         summary = evt.get("summary") or ""
         structured = evt.get("structured")
         # 一次检测同时拿到 verdict 与 infra 明细，避免 classify 后二次探测漂移。
-        _eval = evaluate_qa_conclusion(
+        _eval = evaluate_dispatch_qa_conclusion(
             evt.get("status") or "", result, structured,
             failure_info=evt.get("failure_info"),
             exit_code=evt.get("exit_code"), duration=evt.get("duration"))
         verdict = _eval.get("verdict") or "unknown"
+        conclusive = bool(_eval.get("conclusive", True))
         conclusion = ""
         if isinstance(structured, dict):
             conclusion = str(structured.get("conclusion") or "").strip()
-        if not conclusion:
+        # 非结论性证据不得当结论文本回带（失败会话的 result 是心跳/进度快照）。
+        if conclusive and not conclusion:
             conclusion = result.strip()
         _idem_key = event_idempotency_key(payload, evt.get("idempotency_key") or "")
         info = {
@@ -440,6 +447,9 @@ def read_latest_qa_verdict(repo_key: str, pr_number,
             "idempotency_key": _idem_key,
             "mustfix_unresolved": int(_eval.get("mustfix_unresolved") or 0),
             "mustfix_summary": str(_eval.get("mustfix_summary") or ""),
+            "conclusive": conclusive,
+            "evidence_basis": str(_eval.get("basis") or ""),
+            "evidence_source": str(_eval.get("source") or ""),
         }
         if verdict == QA_VERDICT_INFRA_ERROR:
             _infra = _eval.get("infra") or {}
@@ -638,7 +648,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "adopted_tip_sha": "", "pushed_commit_sha": "",
            "previous_verdict_seq": 0, "previous_verdict_head_sha": "",
            "new_required_count": 0, "reanchor_field": "",
-           "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0}
+           "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0,
+           "conclusive": True, "evidence_status": "", "evidence_basis": "",
+           "evidence_source": ""}
     _pr = _normalize_pr(pr_number)
     _payload = dispatch_payload or {}
     _issue = _payload_issue_number(_payload)
@@ -669,6 +681,19 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                    infra_signal=info.get("infra_signal") or "",
                    infra_duration=info.get("infra_duration"),
                    infra_reason_code=info.get("infra_reason_code") or "")
+        if not bool(info.get("conclusive", True)):
+            out.update(action="block", reason=REASON_VERDICT_INCONCLUSIVE,
+                       verdict="",
+                       evidence_status=str(info.get("status") or ""),
+                       evidence_basis=str(info.get("evidence_basis") or ""),
+                       evidence_source=str(info.get("evidence_source") or ""))
+            log.warning(
+                f"qa verdict guard: no structured QA conclusion "
+                f"(repo={repo_key} pr=#{_pr} seq={out['verdict_seq']} "
+                f"status={out['evidence_status'] or '-'} "
+                f"basis={out['evidence_basis'] or '-'}); "
+                f"coding remediation not dispatched, retry qa or handle manually")
+            return out
         verdict = out["verdict"]
         # Issue #6939：含未闭环必修（verdict 明确为 pass_with_mustfix，或 pass 且计数>0）
         # 时不得按「已审完」去重拒绝，应放行 coding 修复；fail 仍走整改去重口径。

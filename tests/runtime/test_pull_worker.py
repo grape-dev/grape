@@ -183,8 +183,12 @@ def test_heartbeat_self_upgrade_on_stale_version(monkeypatch, tmp_path):
 
     real_urlopen = urllib.request.urlopen
     real_tmp = tempfile.NamedTemporaryFile
+    _body = b"#!/bin/bash\nexit 0\n"
+    import hashlib
+    # 信任链：pull worker 自升级现在必须带 sha256 钉（fail-closed）。
+    monkeypatch.setenv("GRAPE_PULL_WORKER_SHA256", hashlib.sha256(_body).hexdigest())
     monkeypatch.setattr(urllib.request, "urlopen",
-                        lambda url, timeout=None: _Resp(b"#!/bin/bash\nexit 0\n"))
+                        lambda url, timeout=None, context=None: _Resp(_body))
     monkeypatch.setattr(tempfile, "NamedTemporaryFile",
                         lambda *a, **k: real_tmp("w", suffix=".sh", delete=False,
                                                  dir=str(tmp_path)))

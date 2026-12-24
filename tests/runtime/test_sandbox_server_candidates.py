@@ -226,3 +226,64 @@ def test_create_loop_normalizes_service_base_env_after_winner():
     """接线断言：建箱循环胜出后必须调用归一（只测纯函数会漏接线）。"""
     src = open(cloud_worker.__file__, encoding="utf-8").read()
     assert "_normalize_service_base_env_to_winner(env, _winner)" in src
+
+
+# ---- [devbox e2e 2026-12-24] provider 声明的回连地址被丢弃/读错层 ----
+
+def test_candidate_reads_normalized_top_level_provider_hint(monkeypatch):
+    """normalize_db_config 拍平后的 provider 行（顶层 sandbox_server_url）必须进候选。
+
+    实案：DB/provider 配了可达隧道，worker 只读 nested extra_config → 候选里只剩
+    环境变量(stale/不可达)与旧 cache，任务稳定 egress_blocked。
+    """
+    _env(monkeypatch, CLOUD_WORKER_SANDBOX_SERVER_URL=None,
+         CLOUD_WORKER_SERVER_URL="http://internal.test:8080", RUNTIME_SERVER_URL=None)
+    monkeypatch.setattr(cloud_worker, "_provider_configs",
+                        {7: {"platform": "devbox",
+                             "sandbox_server_url": "http://declared.test/grape"}},
+                        raising=False)
+    cands = cloud_worker._sandbox_server_candidates(7)
+    assert "http://declared.test/grape" in cands
+    # provider 级声明优先于 worker 内部地址（与 nested 形态同一序位）
+    assert cands.index("http://declared.test/grape") < cands.index("http://internal.test:8080")
+
+
+def test_provider_adapters_keep_sandbox_server_url_hint():
+    """devbox / cubesandbox 的字段白名单必须保留 provider 级 sandbox_server_url。
+
+    实案日志：[devbox] unknown field 'sandbox_server_url' in db config, discarding
+    ——配置层丢字段后，worker 连「有这个候选」都不知道。
+    """
+    from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxAdapter
+    from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxAdapter
+    for adapter in (DevBoxAdapter(), CubeSandboxAdapter()):
+        cfg = adapter.normalize_db_config({
+            "platform": "devbox", "name": "n", "endpoint": "http://p.test",
+            "api_key": "k", "max_sandboxes": 10,
+            "provider_id": "00000000-0000-4000-8000-000000000000",
+            "extra_config": '{"sandbox_server_url": "https://tunnel.test/grape"}',
+        })
+        assert cfg.get("sandbox_server_url") == "https://tunnel.test/grape"
+        assert adapter.validate_extra_config(
+            {"sandbox_server_url": "https://tunnel.test/grape"}
+        ).get("sandbox_server_url") == "https://tunnel.test/grape"
+
+
+def test_probe_handles_self_signed_and_reports_curl_rc():
+    """探测语义是可达性：-k 防自签误判；--connect-timeout 快速落到下一候选；
+    失败时保留 curl rc/错误文本（SDK 抛异常只剩 status 28 的教训）。
+    """
+    sb = _Sandbox("http_code=000\ncurl: (28) Connection timed out\n rc=28", )
+    ok, msg, url = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "https://203.0.113.10:8443"}))
+    assert not ok and "rc=28" in msg and url.endswith("/api/health")
+    cmd = sb.calls[-1]
+    assert "-skS" in cmd  # -k: 自签/私网证书不误判为不可达；-S 保留错误文本
+    assert "--connect-timeout 8" in cmd
+    assert "http_code=" in cmd
+
+    # 自签但网络可达：-k 之下 200 必须判通过
+    sb2 = _Sandbox("http_code=200\n rc=0")
+    ok2, msg2, _ = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb2, {"GRAPE_SERVER_URL": "https://203.0.113.10:8443"}))
+    assert ok2 and "200" in msg2

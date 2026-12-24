@@ -1,20 +1,17 @@
-"""Issue #4809：终态回执核验与云沙箱孤儿判据（纯函数，零依赖）。
+"""终态回执核验与云沙箱孤儿判据（纯函数，kernel 层零域依赖）。
 
-放在 kernel 层，供 worker 收尾路径（client）、对账 sweeper（cleanup/runtime）与
-public 活性判据共用，避免判定逻辑多处复制（与 ``sandbox_status_metrics`` 同口径：
-kernel 不 import domains）。
-
-两条判据：
-- ``terminal_ack_ok``：HTTP 2xx 还不够，必须业务体确认落地才算 ack。一次「200 但
-  status=error / 业务未写入」被当成成功正是本单 silent timeout 后终态静默丢失的根因。
-- ``sandbox_orphan_reason``：**双条件**孤儿（状态错位 + last_activity 超阈值），
-  真实在跑任务（task 非终态）一律豁免——对齐 Issue #4371 反向误判风险。
+- ``terminal_ack_ok``：HTTP 2xx 之外还必须业务体确认落地才算 ack；
+- ``sandbox_orphan_reason``：双条件孤儿（状态错位 + last_activity 超阈值），
+  非终态任务一律豁免；
+- ``desync_grace_ok``：异常终态沙箱 + 任务仍 dispatched/running 的结算宽限，
+  避免把「杀箱 → 报 killed → 报 complete」收尾中的任务误收敛。
 """
 from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
 
+from src.kernel.env_values import env_int
 from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
@@ -23,7 +20,7 @@ from src.kernel.task_states import TERMINAL_TASK_STATUSES
 TERMINAL_TASK_STATES = frozenset(TERMINAL_TASK_STATUSES)
 
 # 「任务仍活、worker 可能已死」的判死集合，同时是 desync 收敛的写入集合。
-# 只取已派发/在跑的任务：``queued``（#4888 回队、runtime_id=0 待重新认领）与
+# 只取已派发/在跑的任务：``queued``（ 回队、runtime_id=0 待重新认领）与
 # ``pending_self_report``（主控重启后等 worker 自报，工作区仍在使用）不在此集合。
 # 调度侧对 ``pending_self_report`` 一律不判死（超时由
 # ``_sweep_pending_self_report_timeouts`` 收口），按它杀箱只会得到「箱被杀、任务不动」，
@@ -34,14 +31,13 @@ LIVE_TASK_STATES = DESYNC_TASK_STATES
 # 业务体里代表「已落地」的 status 取值（含老服务端通用 ok）
 _ACK_STATUSES = frozenset({"ok", "completed", "failed"})
 
-# 孤儿窗口单一来源：kernel 判据与 sweeper 都读这里，避免 1800 在两处漂移。
-# 来源：明确业务要求（`docs/issue-4809/spec.md` 验收「无存活 >30 分钟无进展的 running 行」，
-# 30 分钟即默认 900s 周期的 2 倍，保证连续两轮无续租才判孤儿）。
-# 缺省值与扫描周期同源派生：读同一个 ``SWEEPER_INTERVAL_SECONDS`` env（``cleanup._SWEEP_INTERVAL``
-# 的注入源，kernel 不 import domains），窗口 = 2 × 周期。运维把周期调大（如 ≥1800）时窗口
-# 跟着抬高，续租间隔不会反超判死窗口——否则真实在跑的箱会被误回收（#4371 反向误判，
-# REQ-D14：两处独立常量无派生/校验即是该事故形态）。显式 ``CLOUD_SANDBOX_ORPHAN_WINDOW_S``
-# 仍最高优先；它与派生值都小于下限时取下限。
+# 孤儿窗口单一来源：kernel 判据与 sweeper 都读这里，避免两处常量漂移；来源是业务要求
+# 「无存活 >30 分钟无进展的 running 行」，30 分钟 = 900s 周期的 2 倍（连续两轮无续租才判）。
+# 缺省值与扫描周期同源派生：读同一个 ``SWEEPER_INTERVAL_SECONDS`` env
+# （``cleanup._SWEEP_INTERVAL`` 注入源，kernel 不 import domains），窗口 = 2 × 周期；
+# 周期调大（如 ≥1800）时窗口跟着抬高，续租间隔不会反超判死窗口，否则真实在跑的箱
+# 会被误回收（REQ-D14：两处独立常量无派生/校验即是该形态）。显式
+# ``CLOUD_SANDBOX_ORPHAN_WINDOW_S`` 仍最高优先；它与派生值都小于下限时取下限。
 
 # 窗口下限：只挡住「窗口配到分钟级以下」的误配；真实阈值由 ``orphan_window_s()`` 的
 # 派生链承担（周期 env → 2 × 周期 → 显式窗口覆盖），``DEFAULT_ORPHAN_WINDOW_S`` 仅为
@@ -177,6 +173,56 @@ def sandbox_orphan_reason(*, state, task_status, last_refresh_at, now_iso,
                           window_s if window_s is not None else orphan_window_s()):
         return ""  # 刚续租，给 worker 自己收尾的窗口
     return f"task_{'terminal' if terminal else 'missing'}+stale_refresh"
+
+
+# desync 结算宽限：worker 正常收尾是「杀箱 → 上报 killed → 上报 complete」，
+# sweeper 若恰好落进两步之间的缝隙，会把马上要完成的任务收敛成 failed（随后的
+# 终态回报被拒）。故「异常终态 + 任务非终态」必须再叠加**结算静默**条件才算回报
+# 丢失：终态行与任务最近执行消息两个时间锚都要超过宽限。
+# 值 = 120；来源：a) 已有业务要求——设计文档 §10.22.8 的「sweeper 120s desync
+#   宽限 + 15min 轮询」兜底口径；实测状态：未测（收尾两跳间隔 p95 回填 §10.22.13）。
+# env CLOUD_SANDBOX_DESYNC_GRACE_S：空白/非法回落 120；低于下限 → 夹紧到下限。
+DEFAULT_DESYNC_GRACE_S = 120
+# 值 = 30；来源：e) 四源未命中（不构成来源）→ <undecided: 见 docs/issue-7754/pending-values.md 对应项的测量方法>（防「秒级误配」的硬地板，
+#   本身不是业务阈值）；实测状态：未测（需收尾两跳最短耗时分布，见 §10.22.13）。
+# env CLOUD_SANDBOX_DESYNC_GRACE_MIN_S：空白/非法回落 30；<1 夹紧。
+DESYNC_GRACE_MIN_S = 30
+
+
+def desync_grace_min_s() -> int:
+    """宽限下限（秒）：env ``CLOUD_SANDBOX_DESYNC_GRACE_MIN_S``，非法回落 30，<1 夹紧。"""
+    return env_int("CLOUD_SANDBOX_DESYNC_GRACE_MIN_S", DESYNC_GRACE_MIN_S, minimum=1)
+
+
+def desync_grace_s(window_s: int | None = None) -> int:
+    """desync 结算宽限（秒）：``CLOUD_SANDBOX_DESYNC_GRACE_S`` 覆盖，默认 120。
+
+    下限 ``desync_grace_min_s()``（挡住「配到秒级」把宽限配没的误配）；传入孤儿窗口时
+    取 ``min(宽限, 窗口)``——结算宽限没有理由比判孤儿窗口更宽松。
+    """
+    value = env_int("CLOUD_SANDBOX_DESYNC_GRACE_S",
+                    DEFAULT_DESYNC_GRACE_S, minimum=1)
+    floor = desync_grace_min_s()
+    value = max(floor, value)
+    if window_s is not None:
+        try:
+            value = min(value, max(floor, int(window_s)))
+        except (TypeError, ValueError):
+            # 非法 window_s：保留 env/default 解析出的宽限，没有更窄的窗口可夹。
+            return value
+    return value
+
+
+def desync_grace_ok(*, last_refresh_at, last_activity_at, now_iso,
+                    grace_s: int | None = None) -> bool:
+    """异常终态行是否已「结算静默」超过宽限（两枚时间锚都不再新鲜）。
+
+    空/不可解析的时间锚按陈旧处理（沿用 ``_refresh_stale`` 口径）：没有证据表明
+    worker 还在收尾，就按回报丢失兜底。
+    """
+    grace = desync_grace_s() if grace_s is None else max(1, int(grace_s))
+    return (_refresh_stale(last_refresh_at, now_iso, grace)
+            and _refresh_stale(last_activity_at, now_iso, grace))
 
 
 def stale_running_orphan_reason(*, task_status, last_refresh_at, last_activity_at,

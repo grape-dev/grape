@@ -29,6 +29,8 @@ import subprocess
 from src.kernel.config import log
 
 _UNIT_RE = re.compile(r"([A-Za-z0-9@_.\\-]+\.service)")
+#: 只认 worker unit；SSH 会话 cgroup 里的 sshd.service 不得被退役。
+_WORKER_UNIT_PREFIXES = ("sandbox-worker-", "grape-pull-worker-")
 
 
 def _unit_from_cgroup(path: str = "/proc/self/cgroup") -> str:
@@ -37,7 +39,8 @@ def _unit_from_cgroup(path: str = "/proc/self/cgroup") -> str:
             text = f.read()
     except OSError:
         return ""
-    hits = _UNIT_RE.findall(text)
+    hits = [u for u in _UNIT_RE.findall(text)
+            if u.startswith(_WORKER_UNIT_PREFIXES)]
     return hits[-1] if hits else ""
 
 
@@ -66,6 +69,9 @@ _SYSTEMCTL_TIMEOUT = float(os.getenv("GRAPE_WORKER_RETIRE_SYSTEMCTL_TIMEOUT", "3
 
 def retire_unit(reason: str) -> bool:
     unit = resolve_unit_name()
+    if unit and not unit.startswith(_WORKER_UNIT_PREFIXES):
+        log.error(f"[retire] refusing to retire non-worker unit {unit} ({reason})")
+        return False
     if not unit:
         log.error(f"[retire] retire requested ({reason}) but the unit name is unknown -- stop this worker manually")
         return False

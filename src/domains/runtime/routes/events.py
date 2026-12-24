@@ -927,8 +927,10 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     _failure_idx = _col_names.index("failure_info") if "failure_info" in _col_names else -1
     if _has_failure_info and _failure_idx >= 0 and _failure_idx < len(row) and row[_failure_idx]:
         try:
-            from src.domains.runtime.agents.failure_info import parse_failure_info
-            _failure_info = parse_failure_info(row[_failure_idx]) or None
+            from src.domains.runtime.agents.failure_info import (
+                failure_info_for_status)
+            _failure_info = failure_info_for_status(
+                row[10], row[_failure_idx]) or None
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
@@ -1341,18 +1343,36 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
         _record_swallowed("events.terminate_event")
 
     cancelled = False
+    _event_status = "failed"
+    _converged = False
     if task_id:
         try:
             from src.domains.runtime.engine.service import (
-                get_task, cancel_task, fail_task,
-                runtime_execution_kind, EXEC_MODE_REMOTE,
+                get_task, cancel_task, fail_task, converge_event_to_task,
+                runtime_execution_kind, EXEC_MODE_REMOTE, TASK_TERMINAL_STATUSES,
             )
             _task = get_task(task_id)
+            _task_status = str((_task or {}).get("status") or "")
             _is_worker = (
                 _task
                 and runtime_execution_kind(_task.get("runtime_id") or 0) == EXEC_MODE_REMOTE
             )
-            if _is_worker:
+            if _task_status in TASK_TERMINAL_STATUSES:
+                # 任务已终态、事件仍活跃时终止必须走收敛：按任务终态
+                # 收敛事件并释放 event_active_guard，不得把已完成倒写成 failed。
+                _converged = True
+                try:
+                    _conv = converge_event_to_task(task_id)
+                    _event_status = str(_conv.get("event_status_after")
+                                        or _task_status or "failed")
+                    log.info(f"Event terminate: seq={seq} task={task_id} terminal "
+                             f"({_task_status}); converged event -> {_event_status}")
+                except Exception as _ce:
+                    # 收敛失败也不回写 failed（会毁掉已完成任务的事件终态）。
+                    _event_status = _task_status
+                    log.warning(f"Event terminate: converge terminal task {task_id} "
+                                f"failed: {_ce}")
+            elif _is_worker:
                 if _task.get("event_seq"):
                     try:
                         from datetime import datetime, timezone
@@ -1382,29 +1402,32 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
         except Exception as e:
             log.warning(f"Event terminate: task cancel/fail failed: {e}")
 
-    try:
-        from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
-        dc = cancel_direct_task(seq)
-        if dc:
-            cancelled = True
-            log.info(f"Event terminate: seq={seq} direct cancel={dc}")
-    except Exception as e:
-        log.warning(f"Event terminate: cancel_direct_task failed: {e}")
+    if not _converged:
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
+            dc = cancel_direct_task(seq)
+            if dc:
+                cancelled = True
+                log.info(f"Event terminate: seq={seq} direct cancel={dc}")
+        except Exception as e:
+            log.warning(f"Event terminate: cancel_direct_task failed: {e}")
 
-    try:
-        from src.domains.runtime.agents.failure_info import build_failure_info
-        _terminate_reason = "用户手动终止事件（terminate）"
-        update_event_status(
-            seq, "failed", result=_terminate_reason,
-            failure_info=build_failure_info(
-                error_type="CancelledByUser", phase="cancelled",
-                message=_terminate_reason))
-    except Exception as e:
-        log.warning(f"Event terminate: update_event_status failed: {e}")
+    if not _converged:
+        try:
+            from src.domains.runtime.agents.failure_info import build_failure_info
+            _terminate_reason = "用户手动终止事件（terminate）"
+            update_event_status(
+                seq, "failed", result=_terminate_reason,
+                failure_info=build_failure_info(
+                    error_type="CancelledByUser", phase="cancelled",
+                    message=_terminate_reason))
+        except Exception as e:
+            log.warning(f"Event terminate: update_event_status failed: {e}")
 
     _audit_admin_action(row[1] or "", seq, "terminate", user, task_id=task_id)
 
-    return {"message": f"事件 {seq} 终止请求已发送", "cancelled": cancelled}
+    return {"message": f"事件 {seq} 终止请求已发送", "cancelled": cancelled,
+            "event_status": _event_status}
 
 
 def _mark_event_redispatched(seq: int, new_seq, channel: str):

@@ -25,6 +25,14 @@ EXEMPT_FILES 并写明理由；只有"修复删除了吞噬点"才允许下调�
 > 只拦新增语义不变；本次重锚前已逐条比对 arch 树，merge 比 arch 多的 61 处均落在我方最佳努力吞异常
 > 文件（service.py/event_pipeline/agent.py/git_repo_api/token_resolver/repo_key/prompt_builder 等），
 > 属合并前已审阅登记的族，随架构搬移重锚。
+> 2026-12-24 重锚（基线按 dev@e260c6bee381 重算）：旧基线快照 1274 点/256 文件已落后于
+> dev 树——dev@e260c6bee381 实测 1341 点/319 文件，dev 侧 89 个文件高于旧基线（属基线
+> 快照过期，不是分支回潮）。本次按 dev 实测值逐文件重算基线（未上调任何文件的 dev 事实，
+> 只是把过期快照对齐到 dev）；语义仍为「只拦相对 dev 新增」：
+> - 每文件基线 = dev@e260c6bee381 实测计数（含 0，0 即该文件必须保持零吞噬点）；
+> - 全树上限 = DEV_BASELINE_TOTAL（dev 实测总数），不得放宽；
+> - 相对 dev 新增的 8 处（本分支新文件 kernel/sandbox_worker_metrics.py 的指标埋点
+>   fail-open）未走基线/豁免，已改为 log.debug 留痕（保留"埋点失败不影响主流程"语义）。
 """
 import json
 import re
@@ -33,6 +41,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 BASELINE_PATH = Path(__file__).resolve().parents[1] / "silent_except_baseline.json"
+
+#: 基线锚点：dev@e260c6bee381d5d9fc922f93c5e440e3cf164e8f 全树实测（2026-12-24 重算）。
+DEV_BASELINE_SHA = "e260c6bee381d5d9fc922f93c5e440e3cf164e8f"
+#: dev 锚点全树静默 except 总数 = 基线合计（整体上限，不得放宽）。
+DEV_BASELINE_TOTAL = 1341
 
 # 匹配 `except ...: pass/continue`（行尾注释已剥离，同物理行形态）
 _SILENT_EXCEPT = re.compile(r"^\s*except\b.*:\s*(pass|continue)\s*$")
@@ -88,7 +101,7 @@ EXEMPT_FILES: dict = {
     # 退出码 3 + systemd 反复重启抢端口（d594cba3a 修的就是这个 crash loop）。
     # scanner 只认「except ...: pass/continue」的形态，无法区分这种 await-cancelled 场景。
     ('domains/runtime/im/outbox.py', 'except asyncio.CancelledError:'): 1,
-    # ── 组Y 上游 aishell-dsh phase-2（#2045）新增：均为协议/计量链路的 fail-open ──
+    # ── 组Y 上游 aishell-dsh phase-2（）新增：均为协议/计量链路的 fail-open ──
     # ACP JSON-RPC：会话收尾/管道写失败吞掉，避免污染上层任务状态
     ('domains/runtime/agents/aishell_acp.py', 'except Exception:'): 1,
     # 用量采集：解析/换算失败按"无用量"处理，绝不影响任务本身
@@ -96,7 +109,7 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/engine/usage_collect.py', 'except ValueError:'): 1,
     # ── 组X 合并后新入库文件（2026-11-12）：全部为 fail-open 语义 ──
     # 遥测上报：OTel SDK 任一失败（无 collector / 网络抖动 / 属性缺失）不得影响业务主流程，
-    #   上报路径必须彻底 fail-open（本仓可观测性铁律）
+    # 上报路径必须彻底 fail-open（本仓可观测性铁律）
     ('kernel/otel.py', 'except Exception:'): 8,
     # 凭据用量队列：空队列取数与满队列入队都是流控常态，非异常
     ('kernel/persistence/credential_usage_log.py', 'except (queue.Empty, queue.Full):'): 1,
@@ -111,7 +124,7 @@ EXEMPT_FILES: dict = {
     # _pflag 卡优先解析（S40-S42，2026-11-13 代理能力位上翻）：两处均为
     # 卡读取异常回退 default/模块开关=存量语义（组1 同族 fail-open）。
     # 注：同键两行会被 dict 字面量后定义覆盖，计数合并为 2。
-    # 2026-11-25：+1 为 issues/{n} 404/403 前写熔断台账（PR #2157 合入基线带入，
+    # 2026-11-25：+1 为 issues/{n} 404/403 前写熔断台账（合入基线带入，
     # 台账失败不得改变 404/403 契约），故合并为 3。
     ('api/git_repo_api.py', 'except Exception:'): 3,
     # 方言/host 卡查询回退（映射表为数据非分支）
@@ -131,13 +144,13 @@ EXEMPT_FILES: dict = {
     ('domains/mgmt/routes/repos.py', 'except Exception:'): 2,
     # provider/卡展示名回退
 
-    # ── 组3 PR#1318 验收/平台化新增（2026-11-12 QA 第3轮登记）：均为刻意 fail-open ──
+    # ── 组3 验收/平台化新增（2026-11-12 QA 第3轮登记）：均为刻意 fail-open ──
     # 上游 issue number 解析（gitee IK* 字符串/None 混型），坏条目跳过不炸列表
     ('api/issue_vcs_index.py', 'except (TypeError, ValueError):'): 1,
     # bot token 三段读序（卡列→rc 单表→存量列回落）逐步探测：表/列不存在=走下一段
     # （P9：老库无 rc 表、卡列平台无物理列均为合法形态，靠异常探测非错误）；
     # grape_account_db 白名单改名联动的豁免已并入下方组2同键条目（4→5）
-    # PR#1507 增量（+2→共 7）：server_config/meta URL 回退探测族（两段探测
+    # 增量（+2→共 7）：server_config/meta URL 回退探测族（两段探测
     # 第二段，异常即回退默认值，探测语义本体）
     ('domains/mgmt/user/db.py', 'except Exception:'): 7,
     # ── 组2 幂等迁移/存量兼容（duplicate column、旧形态探测尽力而为）──
@@ -149,7 +162,7 @@ EXEMPT_FILES: dict = {
     ('domains/mgmt/user/legacy_column_migrations.py', 'except Exception:'): 2,
     # 幂等补列/回填，失败=目标形态已达成（两条 ALTER 合并进一个循环后只剩 1 处）
     ('domains/mgmt/user/credentials_backfill_n1.py', 'except Exception:'): 1,
-    # duplicate column 幂等语义（行内注释已声明）；+1 = PR#1318 白名单改名联动
+    # duplicate column 幂等语义（行内注释已声明）；+1 = 白名单改名联动
     # （渠道无老列的新装/未声明列存量跳过该渠道 UPDATE，fail-open 刻意）
     ('domains/mgmt/auth/grape_account_db.py', 'except Exception:'): 5,
     # 回填搬家解密防御（解不开=非本密钥体系→跳过不动）+ rollback
@@ -162,7 +175,7 @@ EXEMPT_FILES: dict = {
     ('api/main.py', 'except Exception:'): 2,
     # /metrics 背景采集失败留空
     ('domains/runtime/issues_center.py', 'except Exception:'): 1,
-    # 场景名缓存解析防御；PR#1507 合入增量（+5→共 6）：模板异步校验三处
+    # 场景名缓存解析防御； 合入增量（+5→共 6）：模板异步校验三处
     # （校验失败不阻塞写路径）+ LLM 凭据权限预检（预检失败落显式 403 fail-closed）
     ('domains/mgmt/routes/settings.py', 'except Exception:'): 6,
     # 规则已删除，重载失败不阻断响应
@@ -191,37 +204,38 @@ EXEMPT_FILES: dict = {
     # 本条为补登记（非 PR 新增吞噬点）。
 
     # ── arch-weekly-11-zj 线合入登记（2026-11-12 rebase onto arch-weekly-11）──
-    # 均为 zj 线 #1982/#2133/#2134/#2041 已审阅的 fail-open/幂等收尾语义，
+    # 均为 zj 线 /// 已审阅的 fail-open/幂等收尾语义，
     # docstring/注释内声明吞错意图，主错误路径另有 log.warning。
-    # 理由：#1982 fd 泄漏修复族——_close_proc_pipes 幂等关管道 / 收尾兜底
+    # 理由： fd 泄漏修复族——_close_proc_pipes 幂等关管道 / 收尾兜底
     # terminate+关管道 / reader 线程 join 超时后放行（作用域收尾绝不反向阻断）。
-    # ── PR#1507 增量合并（+4→共 8）：云沙箱收尾族——iso_home rmtree /
+    # ── 增量合并（+4→共 8）：云沙箱收尾族——iso_home rmtree /
     # devbox close_stdin 500 契约容错 / handle.kill 尽力而为×2（kill 失败
     # 后主路径已另行 yield done(exit_code=-1)，非静默降级）。
     ('domains/runtime/agents/executor.py', 'except Exception:'): 8,
     ('domains/runtime/engine/acp_bootstrap.py', 'except Exception:'): 7,
-    # 理由：#2134/#1982 bootstrap 改造——子进程终止链（kill/socket close/wait/
+    # 理由：/ bootstrap 改造——子进程终止链（kill/socket close/wait/
     # stdin flush）收尾尽力而为 + 引擎 bin 路径探测候选循环逐个试错（探不到
     # 换下一个候选，探测语义本体）。
-    # 2026-11-25（PR #2157）：recovery.py 原登记 1 处已在本分支重构时改成
+    # 2026-11-25（）：recovery.py 原登记 1 处已在本分支重构时改成
     # `except Exception: has_detach = False`（显式赋值非静默），豁免行随之删除。
-    # 理由：#2133 引擎自动恢复链——恢复步骢单项失败不阻断整体恢复循环
+    # 理由： 引擎自动恢复链——恢复步骢单项失败不阻断整体恢复循环
     # （循环内 continue，失败已 log.warning 留痕）。
     ('domains/runtime/engine/worktree_guard.py', 'except Exception:'): 2,
-    # 理由：#2041 归档守卫族——bundle/补丁归档的幂等收尾（归档失败走
+    # 理由： 归档守卫族——bundle/补丁归档的幂等收尾（归档失败走
     # 「拒绝删除、宁可残留」主路径，吞噬点均为快照收尾尽力而为）。
 
-    # ── PR#1507（feat/sandbox-uuid-onto-arch-weekly-11）QA 原子回归第 4 轮登记（2026-11-17）──
+    # ── （feat/sandbox-uuid-onto-arch-weekly-11）QA 原子回归第 4 轮登记（2026-11-17）──
     # 本轮为 sandbox 子系统合入增量（head vs base dd992f15a multiset diff 实测 146 处
     # 新增静默 except）。全部逐点过目后按族登记，族语义如下：
     # ① 沙箱生命周期收尾族：kill/close/rmtree/unlink/rename/close_stdin/shutdown 等
-    #   幂等收尾——清理失败绝不反向阻断任务/沙箱主路径（同 #1982 fd 收口族）；
+    # 幂等收尾——清理失败绝不反向阻断任务/沙箱主路径（同 fd 收口族）；
     # ② 探测语义本体族：optional import / CDLL / 路径候选 / IP 归一化 / JSON 坏行
-    #   / EAGAIN 非阻塞读 / 旧库缺列探测——异常即「走下一段/默认值」的探测本体；
+    # / EAGAIN 非阻塞读 / 旧库缺列探测——异常即「走下一段/默认值」的探测本体；
     # ③ 尽力而为旁路族：report_progress/report_messages/progress_cb/遥测/Prom 计数/
-    #   审计旁路——上报失败不影响业务主流程（可观测性 fail-open 铁律）；
+    # 审计旁路——上报失败不影响业务主流程（可观测性 fail-open 铁律）；
+
     # ④ fail-closed 兜底族：sandbox_admin 管理员预检与 utils/crypto 读失败吞掉后
-    #   落显式 403 / RuntimeError——吞错后走拒绝/必炸路径，非静默降级。
+    # 落显式 403 / RuntimeError——吞错后走拒绝/必炸路径，非静默降级。
     # 基线文件未上调（守卫门规则）；settings.py 增量已并入上方既有键（1→6）。
     # ── api/session_store.py（场景 mapping 卡回退（读不到配置按无 mapping 处理，存量子项路径））──
     ('api/session_store.py', 'except Exception:'): 1,
@@ -239,8 +253,6 @@ EXEMPT_FILES: dict = {
     ('domains/mgmt/routes/scenes.py', 'except (TypeError, ValueError):'): 1,
     ('domains/mgmt/routes/scenes.py', 'except Exception:'): 1,
 
-    # ── domains/runtime/agents/executor.py（policy 模块 ImportError 探测（模块不可用=Null 模式跳过，探测语义本体））──
-    ('domains/runtime/agents/executor.py', 'except ImportError:'): 1,
 
     # ── domains/runtime/agents/hermes_acp.py（per-task HERMES_HOME overlay 写入/清理收尾尽力而为 + 管道 close 幂等收尾（关闭失败无害，作用域收尾不反向阻断任务））──
     ('domains/runtime/agents/hermes_acp.py', 'except Exception:'): 7,
@@ -270,8 +282,8 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except FileNotFoundError:'): 1,
     ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except ValueError:'): 1,
 
-    # ── domains/runtime/agents/sandbox/backends/devbox.py（devbox 句柄 close_stdin/kill/workdir 清理幂等收尾（CloseStdin 500=契约容错，主错误另有上抛路径））──
-    ('domains/runtime/agents/sandbox/backends/devbox.py', 'except Exception:'): 5,
+    # ── domains/runtime/agents/sandbox/backends/devbox.py（devbox 句柄 close_stdin/kill 幂等收尾（CloseStdin 500=契约容错，主错误另有上抛路径）；磁盘探测解析/沙箱 close/workdir 清理 3 处已改 log.warning）──
+    ('domains/runtime/agents/sandbox/backends/devbox.py', 'except Exception:'): 2,
 
     # ── domains/runtime/agents/sandbox/bootstrap.py（审计路径候选逐个试错（不可写换下一个候选，探测语义本体））──
     ('domains/runtime/agents/sandbox/bootstrap.py', 'except (PermissionError, OSError):'): 1,
@@ -331,7 +343,7 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/engine/cloud_worker.py', 'except (Exception, _aio.CancelledError):'): 2,
     ('domains/runtime/engine/cloud_worker.py', 'except (Exception, _aio.CancelledError, _aio.TimeoutError):'): 1,
     ('domains/runtime/engine/cloud_worker.py', 'except (Exception, asyncio.CancelledError):'): 2,
-    # QA G-6（PR #1847）：泄漏看护 add / 批末 kill / 看护超时三处已改为 log.debug 留痕，
+    # QA G-6（）：泄漏看护 add / 批末 kill / 看护超时三处已改为 log.debug 留痕，
     # 该形态登记数随之 18 → 16（不得整体上调基线抵消，只按下调收口）；
     # 2026-12-06 变基 dev@7d8e3f46b0 后实测 14 处（新基线再收口 2 处），同步下调。
     ('domains/runtime/engine/cloud_worker.py', 'except Exception:'): 14,
@@ -359,7 +371,7 @@ EXEMPT_FILES: dict = {
     # 12 处均为同一族的「探测语义本体」，无业务分支可被吞掉。
     ('domains/runtime/engine/metrics_collect.py', 'except Exception:'): 12,
 
-    # ── PR #2157 分支带入的迁移/探测类新文件（arch-weekly-11 合入前登记，2026-11-25）──
+    # ── 分支带入的迁移/探测类新文件（arch-weekly-11 合入前登记，2026-11-25）──
     # 理由：都是「探测/清理语义本体」——失败即走降级分支，没有业务分支被吞掉；
     # 每处都在调用点另有显式留痕（log / 计数器 / 返回值），pass 只是收尾。
     # repo_vcs_health_columns：迁移末游标 close 的 best-effort 收尾（关不掉不影响 DDL 结论）。
@@ -379,7 +391,7 @@ EXEMPT_FILES: dict = {
     # event_store：终态收敛后 WAL checkpoint 尽力而为（锁已释放，失败只影响落盘时机）。
     ('domains/runtime/event_store.py', 'except Exception:'): 1,
 
-    # ── domains/runtime/engine/stale_uid.py（Issue #4349 带入的新文件，2026-11-25 登记）──
+    # ── domains/runtime/engine/stale_uid.py（带入的新文件，2026-11-25 登记）──
     # 理由：stale uid 上报链的「探测/计量旁路」——三处均不影响主返回（first_in_window）。
     # runtime_ids 归一：坏 runtime_id（非 int）跳过，只收正整数（探测语义本体）。
     ('domains/runtime/engine/stale_uid.py', 'except (TypeError, ValueError):'): 1,
@@ -411,8 +423,16 @@ def _current_counts():
     return counts, details, exempt_pool
 
 
+def _load_baseline():
+    """载入基线：`_reason` 等非计数元数据键不参与比较（int 才是文件计数）。"""
+    raw = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    data = {k: v for k, v in raw.items() if isinstance(v, int)}
+    assert data, "基线无可计数条目"
+    return data
+
+
 def test_silent_except_ratchet():
-    baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    baseline = _load_baseline()
     counts, details, exempt_pool = _current_counts()
 
     regressions = []
@@ -439,12 +459,28 @@ def test_silent_except_ratchet():
 
 
 def test_ratchet_baseline_self_check():
-    """基线自检：基线文件覆盖 src/ 全部当前命中（口径一致性），且非空。"""
-    baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    """基线自检：基线覆盖真实文件、当前值不高于 dev 基线、全树总数不超 dev 上限。"""
+    baseline = _load_baseline()
     counts, _, _ = _current_counts()
     assert baseline, "基线文件为空——扫描器口径坏了"
+    # 基线按 dev 实测重算：合计必须等于锚点总数（防手滑上调基线虚报）
+    assert sum(baseline.values()) == DEV_BASELINE_TOTAL, (
+        f"基线合计 {sum(baseline.values())} != dev@{DEV_BASELINE_SHA[:10]} 实测 "
+        f"{DEV_BASELINE_TOTAL}（基线只许按 dev 实测重算，不得放宽整体上限）"
+    )
     # 基线只许包含真实存在且计数≥当前的文件（防手滑上调基线虚报）
     for rel_with_src, n in baseline.items():
         rel = rel_with_src[len("src/"):] if rel_with_src.startswith("src/") else rel_with_src
         assert (SRC_ROOT / rel).exists(), f"基线指向不存在的文件: {rel_with_src}"
-        assert counts.get(rel, 0) <= n, f"基线 {rel_with_src}={n} 小于当前 {counts.get(rel)}（口径漂移）"
+        # 当前值与 dev 基线一致或更低（高于即相对 dev 新增吞噬点）
+        cur = counts.get(rel, 0)
+        assert cur <= n, (
+            f"{rel_with_src}: 当前 {cur} 高于 dev@{DEV_BASELINE_SHA[:10]} 基线 {n}"
+            "（相对 dev 新增静默 except）"
+        )
+    # 全树总数复核：当前合计不得高于 dev 实测总数（口径收紧，不允许整体放宽）
+    total = sum(counts.values())
+    assert total <= DEV_BASELINE_TOTAL, (
+        f"全树静默 except 总数 {total} 高于 dev@{DEV_BASELINE_SHA[:10]} 实测 "
+        f"{DEV_BASELINE_TOTAL}（整体上限不得放宽）"
+    )

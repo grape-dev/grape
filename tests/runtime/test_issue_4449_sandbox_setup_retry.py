@@ -121,8 +121,11 @@ def _stats_entry():
     ("resource exhausted on provider", ssr.REASON_NO_MORE_RESOURCE, True),
     ("quota exceeded for tenant", ssr.REASON_QUOTA_EXCEEDED, True),
     ("insufficient quota", ssr.REASON_QUOTA_EXCEEDED, True),
-    ("template tpl-qa not found", ssr.REASON_USER_CONFIG, False),
-    ("no such template: x", ssr.REASON_USER_CONFIG, False),
+    # Issue #24：模板缺失是 provider 作用域失效，不是任务配置错误——应换引擎重试，
+    # 不再按 user_config 直接判死。
+    ("template tpl-qa not found", ssr.REASON_PROVIDER_TEMPLATE, True),
+    ("no such template: x", ssr.REASON_PROVIDER_TEMPLATE, True),
+    ("template provider template unavailable: pid=x", ssr.REASON_PROVIDER_TEMPLATE, True),
     ("invalid api key for provider", ssr.REASON_USER_CONFIG, False),
     ("401 unauthorized", ssr.REASON_USER_CONFIG, False),
     ("boom: unknown failure", ssr.REASON_OTHER, False),
@@ -134,10 +137,11 @@ def test_classify_setup_error(text, reason, retryable):
     assert cls["retryable"] is retryable
 
 
-def test_user_config_wins_over_capacity_words():
-    """模板不存在时即便文案带 resource 字样也不得判可重试（白名单保守面）。"""
+def test_provider_template_wins_over_capacity_words():
+    """模板失效归因 provider 作用域：文案带 resource 字样也不得判成容量类退避。"""
     cls = ssr.classify_setup_error("template not found: resource pool unknown")
-    assert cls["reason"] == ssr.REASON_USER_CONFIG and cls["retryable"] is False
+    assert cls["reason"] == ssr.REASON_PROVIDER_TEMPLATE
+    assert cls["reason"] not in ssr.RETRYABLE_REASONS
 
 
 # ── 文案往返 ──────────────────────────────────────────────────
@@ -220,7 +224,7 @@ def test_fail_task_backoff_ladder_5_15_45():
 
 def test_fail_task_non_retryable_goes_failed_with_reason():
     _seed_task()
-    svc.fail_task(TID, "sandbox setup failed: template tpl-x not found "
+    svc.fail_task(TID, "sandbox setup failed: api_key invalid "
                        "[reason=user_config]", exit_code=-1)
     row = _task_row()
     assert row[0] == "failed"
@@ -263,7 +267,7 @@ def test_handle_task_failure_returns_states():
     assert ssr.handle_task_failure(TID, {"status": "running"}, "boom") is None
     assert ssr.handle_task_failure(
         TID, {"status": "running"},
-        "sandbox setup failed: template missing [reason=user_config]") == "classified"
+        "sandbox setup failed: credential missing [reason=user_config]") == "classified"
     assert ssr.handle_task_failure(
         TID, {"status": "running"},
         "sandbox setup failed: no more resource [reason=no_more_resource]") == "scheduled"

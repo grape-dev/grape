@@ -371,6 +371,17 @@ from src.domains.insight.observability.node_disk import (
 
 _install_node_disk(registry)
 
+# A13：Worker 拉取式管理任务（§10.23）+ Provider 凭据校验的指标。收集器定义在
+# kernel（mgmt 业务代码只调 record_*，install 前 no-op，worker 包不带
+# prometheus_client 也能 import）；这里注册进本模块 registry，队列积压与过期租约
+# 在 on_metrics_scrape 抓取时现算（只在 enqueue/claim 刷新会停在旧深度）。
+from src.domains.insight.observability.worker_jobs import (
+    install as _install_worker_jobs,
+    collect_sandbox_worker_job_metrics,
+)
+
+_install_worker_jobs(registry)
+
 # Issue #4374：claim 磁盘预检跳过计数（grape_claim_skip_disk_total{host,reason}）。
 # 收集器定义在 kernel（runtime engine 可直接调用，不反向依赖 insight）。
 from src.kernel.claim_disk_metrics import install as _install_claim_disk_metrics
@@ -1721,6 +1732,9 @@ def on_metrics_scrape():
     collect_node_policy_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13：Worker 拉取式管理任务队列积压/租约过期（DB 现算，enqueue/claim 之外
+    # 还要在抓取时刷新，否则队列排空后 gauge 会停在旧深度）。
+    collect_sandbox_worker_job_metrics()
     # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
     # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
     _refresh_security_rotation_pending()

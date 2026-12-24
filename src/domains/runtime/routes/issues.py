@@ -1092,10 +1092,12 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
             "started_at": normalize_event_time(r[13]) if len(r) > 13 and r[13] else "",
             "completed_at": normalize_event_time(r[14]) if len(r) > 14 and r[14] else "",
         }
-        if isinstance(_ev["failure_info"], str) and _ev["failure_info"]:
+        if isinstance(_ev["failure_info"], str):
             try:
-                from src.domains.runtime.agents.failure_info import parse_failure_info
-                _ev["failure_info"] = parse_failure_info(_ev["failure_info"])
+                from src.domains.runtime.agents.failure_info import (
+                    failure_info_for_status)
+                _ev["failure_info"] = failure_info_for_status(
+                    _ev.get("status"), _ev["failure_info"])
             except Exception:
                 _ev["failure_info"] = {}
         elif not isinstance(_ev["failure_info"], dict):
@@ -1954,7 +1956,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
                 log.warning(f"events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
             except Exception:
                 pass
-        from src.domains.runtime.agents.failure_info import parse_failure_info
+        from src.domains.runtime.agents.failure_info import (
+            failure_info_for_status, parse_failure_info)
     from src.domains.runtime.engine.finish_reason import terminal_fields
     for r in rows:
         iid = r[1]
@@ -1992,7 +1995,7 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
         _fi = {}
         if _raw_fi:
             try:
-                _fi = parse_failure_info(_raw_fi)
+                _fi = failure_info_for_status(item.get("status"), _raw_fi)
             except Exception:
                 _fi = {}
         item["exit_code"] = _exit_code
@@ -2328,7 +2331,8 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
     """读 event.json 组装 pipeline 路线图（跨 provider 双查）。"""
     from src.api.event_archive import load_event_json
     from src.domains.runtime.engine.finish_reason import terminal_fields
-    from src.domains.runtime.agents.failure_info import parse_failure_info
+    from src.domains.runtime.agents.failure_info import (
+        failure_info_for_status, parse_failure_info)
     for rk in repo_keys:
         try:
             arch = load_event_json(rk, number)
@@ -2343,7 +2347,8 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
                 if _fi is None:
                     _fi = op.get("failure_info")
                 if isinstance(_fi, str):
-                    _fi = parse_failure_info(_fi)
+                    _fi = failure_info_for_status(
+                        seg.get("status", ""), _fi)
                 _exit_code = seg.get("exit_code")
                 if _exit_code is None:
                     _exit_code = op.get("exit_code")
@@ -2411,6 +2416,11 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 "artifacts": _out.get("artifacts", []),
                 "issue_summary": _out.get("issue_summary", ev.get("summary", "")),
             }
+        from src.domains.runtime.agents.failure_info import failure_info_for_status
+        # completed 行不展示历史失败态；失败归因只对 failed/terminated 有效。
+        _fi_read = failure_info_for_status(ev.get("status"), ev.get("failure_info") or {}) or {}
+        if not isinstance(_fi_read, dict):
+            _fi_read = {}
         # Issue #4902：段级终态三元组（事件行已推导；缺失时按 status/result 兜底）。
         _terms = {
             "finish_reason": ev.get("finish_reason") or "",
@@ -2421,15 +2431,13 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
             _terms = terminal_fields(
                 status=ev.get("status"),
                 result=(ev.get("result") or ev.get("summary")),
-                failure_info=ev.get("failure_info"),
+                failure_info=_fi_read,
                 stalled=ev.get("stalled"))
         seg.update(_terms)
         seg["output"].update(_terms)
         # Issue #6586：失败事件透出结构化诊断（failure_info），无下游日志时用派发侧
         # 失败摘要补位；无关联任务时以事件 result/failure_info 生成 result_ref。
-        _fi = ev.get("failure_info") or {}
-        if not isinstance(_fi, dict):
-            _fi = {}
+        _fi = _fi_read
         if _fi:
             seg["output"]["failure_info"] = _fi
         if not seg.get("logs") and _fi.get("message"):

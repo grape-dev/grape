@@ -20,6 +20,7 @@ from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 from src.domains.runtime.agents.failure_info import (
+    failure_info_for_status,
     finalize_failure_info,
     failure_info_json,
     parse_failure_info,
@@ -384,7 +385,7 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
         _idx = 2
         if _has_fi and len(row) > _idx and row[_idx]:
             try:
-                info = parse_failure_info(row[_idx]) or {}
+                info = failure_info_for_status(row[0], row[_idx]) or {}
             except Exception as _pe:
                 log.warning(f"read_event_failure parse failed seq={seq}: {_pe}")
         _idx += 1 if _has_fi else 0
@@ -4175,7 +4176,7 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
                 "created_at": row[5] or "", "completed_at": row[6] or "",
                 "exit_code": row[8],
                 "duration": row[9],
-                "failure_info": parse_failure_info(row[10]),
+                "failure_info": failure_info_for_status(row[1], row[10]),
                 "mustfix_unresolved": _mustfix,
                 "mustfix_summary": (summarize_unresolved_required(_blob)
                                     if _mustfix else "")}
@@ -4254,7 +4255,7 @@ def find_qa_events_after_seq_by_pr(repo_key: str, pr_number, after_seq: int,
                     "created_at": row[5] or "", "completed_at": row[6] or "",
                     "exit_code": row[8],
                     "duration": row[9],
-                    "failure_info": parse_failure_info(row[10])})
+                    "failure_info": failure_info_for_status(row[1], row[10])})
     return out
 
 

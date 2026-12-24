@@ -216,6 +216,8 @@ def _sandbox_db():
         "sandbox_id TEXT, provider TEXT, provider_id TEXT, state TEXT, created_at TEXT, "
         "last_refresh_at TEXT, agent_installed INTEGER, task_id TEXT, created_by INTEGER, "
         "template_id TEXT, template_name TEXT, engine_type TEXT, last_error TEXT, "
+        "desired_state TEXT, observed_at TEXT, worker_id TEXT, generation INTEGER DEFAULT 0, "
+        "origin_kind TEXT, origin_job_id TEXT, "
         "UNIQUE(sandbox_id))")
     return conn
 
@@ -232,6 +234,7 @@ def test_endpoint_accepts_int_ids_and_stores_str(monkeypatch):
 
     monkeypatch.setattr(runtime_routes, "db", _FakeDb())
     monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+    monkeypatch.setattr(runtime_routes, "_credential_provider_ids", lambda cred: {"1"})
 
     cred = runtime_routes.CredentialContext(
         id=1, scope="global", owner_name="", owner_id="", repo_key="")
@@ -260,6 +263,7 @@ def test_endpoint_never_revives_non_live_ledger_row(monkeypatch):
 
     monkeypatch.setattr(runtime_routes, "db", _FakeDb())
     monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+    monkeypatch.setattr(runtime_routes, "_credential_provider_ids", lambda cred: {"1"})
 
     conn.execute(
         "INSERT INTO grape_t_cloud_sandboxes (id, sandbox_id, state, task_id) "
@@ -276,6 +280,120 @@ def test_endpoint_never_revives_non_live_ledger_row(monkeypatch):
         "SELECT state, agent_installed FROM grape_t_cloud_sandboxes "
         "WHERE sandbox_id='s1'").fetchone()
     assert row == ("kill_failed", None), "非 live 行的状态与安装态都不得被上报覆盖"
+
+
+# ---------------------------------------------------------------------------
+# 5. probe 契约：装饰器必须挂在真正的 handler 上 + 归属由服务端派生
+# ---------------------------------------------------------------------------
+
+def test_sandbox_status_route_registered_on_handler():
+    """回归：helper 不得插在装饰器与 handler 之间（那会把 4 个内部形参暴露成 query）。"""
+    routes = [r for r in runtime_routes.router.routes
+              if getattr(r, "path", "") == "/api/runtime/tasks/{task_id}/sandbox-status"]
+    assert routes, "sandbox-status 路由必须注册"
+    assert routes[0].endpoint.__name__ == "runtime_sandbox_status"
+
+
+def _patch_probe_job(monkeypatch, provider_id="prov-uuid", template_ref=""):
+    """[D/P2-5 fail-closed] probe 写路径回源 mgmt 契约取 job 身份 + claim 归属。
+
+    单库测试拓扑没有 mgmt DSN，直查 grape_t_sandbox_worker_jobs 会 404；用契约桩
+    模拟「running 且已被本凭据（id=1）认领的 job」。路由在调用时
+    ``from ...sandbox_control import sandbox_probe_job_context``，所以桩打在契约模块上
+    才生效（旧的 runtime 模块级 _probe_job_context 已不被写路径使用）。
+    """
+    import src.domains.contracts.sandbox_control as sc
+    monkeypatch.setattr(sc, "sandbox_probe_job_context", lambda jid: {
+        "provider_id": provider_id, "template_ref": template_ref,
+        "template_name": "", "status": "running", "claimed_by": "",
+        "claim_credential_id": 1})
+    monkeypatch.setattr(sc, "sandbox_probe_job_provider", lambda jid: {
+        "provider_id": provider_id, "template_db_id": "", "claimed_by": "",
+        "status": "running", "claim_credential_id": 1})
+
+
+def test_probe_status_stamps_origin_and_schedules_attribution(monkeypatch):
+    conn = _sandbox_db()
+
+    class _FakeDb:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr(runtime_routes, "db", _FakeDb())
+    monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+    scheduled = []
+    monkeypatch.setattr(runtime_routes, "_schedule_probe_origin_fill",
+                        lambda *a: scheduled.append(a))
+    _patch_probe_job(monkeypatch, provider_id="prov-uuid", template_ref="tpl-test")
+    monkeypatch.setattr(runtime_routes, "_credential_provider_ids",
+                        lambda cred: {"prov-uuid"})
+
+    cred = runtime_routes.CredentialContext(
+        id=1, scope="global", owner_name="", owner_id="", repo_key="")
+    body = runtime_routes.SandboxStatusBody(
+        sandbox_id="sbx-1", state="creating", provider="devbox",
+        provider_id="prov-uuid",
+        # [P1 2026-12-19] probe 回填必须带平台模板引用；缺模板会记 setup_failed，
+        # 模板语义由 test_cleanup_p0_template_provenance 覆盖，本测试只验证归属派生。
+        template_id="tpl-test")
+    out = runtime_routes.runtime_probe_job_sandbox_status("job-1", body, cred)
+    assert out == {"status": "ok", "applied": True, "state": "creating"}
+
+    row = conn.execute(
+        "SELECT origin_kind, origin_job_id, task_id, created_by "
+        "FROM grape_t_cloud_sandboxes WHERE sandbox_id='sbx-1'").fetchone()
+    # Worker 不报 origin_kind；服务端从 job 派生归属，台账不再写假 task_id。
+    assert row == ("probe", "job-1", "", 0)
+    assert scheduled == [("job-1", "sbx-1", "prov-uuid")], \
+        "台账提交后必须触发一次异步归属补写"
+
+
+def test_endpoint_advances_existing_live_row(monkeypatch):
+    """回归：``state IN (...)`` 绑定参数错位会让 UPDATE 永不命中（MySQL 还报 1292）。
+
+    错位现场：``... sandbox_id, gen, gen, gen, state) + live_states`` 与 SQL 里
+    ``sandbox_id / IN(?,?) / (?=0 ...)`` 的占位顺序不一致，``state`` 被拿去和
+    ``generation`` 比较，二次上报（creating→running）永远更新不到台账。
+    """
+    conn = _sandbox_db()
+
+    class _FakeDb:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr(runtime_routes, "db", _FakeDb())
+    monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+    monkeypatch.setattr(runtime_routes, "_credential_provider_ids", lambda cred: {"1"})
+    conn.execute(
+        "INSERT INTO grape_t_cloud_sandboxes (id, sandbox_id, state, task_id, provider_id) "
+        "VALUES ('row1', 's1', 'creating', 't1', '1')")
+
+    cred = runtime_routes.CredentialContext(
+        id=1, scope="global", owner_name="", owner_id="", repo_key="")
+    body = runtime_routes.SandboxStatusBody(
+        issue_id=4443, repo_key="r", sandbox_id="s1", state="running",
+        provider="devbox", provider_id=1, agent_installed=1)
+
+    out = runtime_routes.runtime_sandbox_status("t1", body, cred)
+    assert out == {"status": "ok", "applied": True, "state": "running"}
+    row = conn.execute(
+        "SELECT state, agent_installed FROM grape_t_cloud_sandboxes "
+        "WHERE sandbox_id='s1'").fetchone()
+    assert row == ("running", 1)
+
+
+@pytest.fixture(autouse=True)
+def _task_owner_rows(monkeypatch):
+    """P0-1 后任务访问走真实 runtime 库；本文件测状态机/契约，用最小归属桩。"""
+    import src.domains.runtime.routes.runtime as _rr
+    monkeypatch.setattr(_rr, "_get_task_row", lambda tid: (1, ""))
+
 
 # ---------------------------------------------------------------------------
 # 5. Issue #7484：live 行续租补写 provider_id
@@ -303,6 +421,10 @@ def _cred():
 
 def test_live_update_backfills_empty_provider_id(monkeypatch):
     """首报漏 provider_id 时，后续续租把它补上；已知值不被空上报抹掉。"""
+    # 合并后状态上报强制 provider 作用域（sandbox_control 契约）；单库测试拓扑
+    # 没有 mgmt DSN，作用域读会 503——本用例只验证 #7484 归属回填。
+    monkeypatch.setattr(runtime_routes, "_credential_provider_ids",
+                        lambda cred: {"prov-7484"})
     conn = _patch_sandbox_db(monkeypatch)
     conn.execute(
         "INSERT INTO grape_t_cloud_sandboxes (id, sandbox_id, state, task_id, provider_id) "

@@ -14180,7 +14180,7 @@
           "settings"
         ],
         "summary": "Health check a sandbox provider",
-        "description": "v3 §3.1.6：健康检查。通过 adapter.health_check。",
+        "description": "v3 §3.1.6：健康检查。控制面只入队，Worker 执行并上报。",
         "operationId": "settings_sandbox_provider_health",
         "parameters": [
           {
@@ -14360,7 +14360,7 @@
           "settings"
         ],
         "summary": "Scan platform templates and import new ones",
-        "description": "扫描 Provider 平台侧模板，自动导入未登记的有效模板。\n\n解耦设计：扫描能力由 adapter 的 list_templates(config) 提供\n（返回统一格式 [{template_id,name,status,description}]，不支持返回 None），\n本端点不感知任何具体平台 API。有效性 = status 为 ready/ok。\n已按 template_id 去重——DB 中已有的不重复导入。",
+        "description": "扫描 Provider 平台侧模板，自动导入未登记的有效模板。\n\n执行面（文档 §10.23）：Worker pull。控制面只入队 scan job 并有界等待回执，\n平台列表调用只发生在 Worker 侧；无在线 Worker 仍返回 HTTP 200 +\nstatus=queued + worker_job_id（additive，job 等 Worker 上线后 claim），\n不再用 409 改变既有调用方契约。\nWorker 回执后由 mgmt 侧 reconcile 落库（纯 DB 写，不触平台 API）。\n有效性 = status 为 ready/ok；已按 template_id 去重。",
         "operationId": "settings_sandbox_provider_scan_templates",
         "parameters": [
           {
@@ -14891,6 +14891,60 @@
           },
           "required": true
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/llm-credentials/system-status": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Global system LLM readiness",
+        "description": "Per-engine readiness. An enabled common credential is the universal fallback.",
+        "operationId": "settings_system_llm_status",
+        "parameters": [
+          {
+            "name": "engine_types",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Engine Types"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -27500,7 +27554,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/admin/sandbox/engines": {
@@ -27509,7 +27563,7 @@
           "runtime"
         ],
         "summary": "查询引擎维度沙箱开关",
-        "description": "[沙箱迁移] 查询沙箱开关配置（全局 + 引擎维度，2e13b015d）。",
+        "description": "[沙箱迁移] 查询沙箱开关配置（全局 + 引擎维度，2e13b015d）。\n\nThe route stays on the public contract (dependency chain unchanged); admin\nauthorization is enforced inside so the label matches the permission.",
         "operationId": "runtime_sandbox_engines",
         "responses": {
           "200": {
@@ -38592,7 +38646,7 @@
           "devbox"
         ],
         "summary": "Create DevBox sandbox credential via AK/SK auto-provision",
-        "description": "Auto-provisions a DevBox sandbox credential: signs the user's Huawei Cloud AK/SK (from General Settings) against the admin-configured relay endpoint to mint a DevBox API key, probes the sandbox API, then reuses the standard sandbox credential chain. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if any step after minting fails.",
+        "description": "Resolves the DevBox credential source for the current user: an already-bound DevBox API key is reused as-is; otherwise the user's Huawei Cloud AK/SK (from General Settings) is signed against the admin-configured relay endpoint to mint a new DevBox API key. The credential is stored with the standard sandbox credential chain (encrypted) and a validate_cred Worker job is queued. Returns 200 with validation pending (contract-stable): the control plane never calls the sandbox API. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if the credential cannot be stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected is deprecated, always 0 (int), and removed in 2.4.0 (A14 compat window).",
         "operationId": "devbox_credentials_auto_create",
         "requestBody": {
           "content": {
@@ -38603,6 +38657,67 @@
             }
           },
           "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevBoxCredentialCreateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials/revalidate": {
+      "post": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Re-queue DevBox credential validation via a Worker job",
+        "description": "Re-runs the deferred credential validation for the current user's DevBox credential. Personal/repo credentials are probed first: valid credentials are kept (409 already_valid), pending ones stay queued, and invalid/missing ones are re-minted via AK/SK only after the old relay key is reclaimed (409 reissue_requires_revoke when it cannot be reclaimed; 400 aksk_missing when no AK/SK is configured). Optionally, admins may pass provider_id (global path): it only probes the Provider's already-bound API key and never exchanges credentials. The control plane never calls the sandbox API: the job stays queued until a bound Worker claims it. 409 when already valid or validating, or when the provider's credential reference is broken (credential_missing / api_key_missing).",
+        "operationId": "devbox_credentials_revalidate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DevBoxRevalidateBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
@@ -39456,6 +39571,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39470,6 +39586,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39484,6 +39601,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39503,6 +39621,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39547,6 +39666,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39597,6 +39717,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39611,6 +39732,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39671,6 +39793,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -39752,6 +39875,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39766,6 +39890,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -41837,6 +41962,57 @@
         "title": "GlobalCredBody",
         "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
       },
+      "GlobalWorkerBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform",
+            "default": ""
+          },
+          "provider_mode": {
+            "type": "string",
+            "title": "Provider Mode",
+            "default": "new"
+          },
+          "provider_id": {
+            "type": "string",
+            "title": "Provider Id",
+            "default": ""
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint",
+            "default": ""
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "default": ""
+          },
+          "extra_config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Extra Config"
+          },
+          "max_sandboxes": {
+            "type": "integer",
+            "title": "Max Sandboxes",
+            "default": 10
+          },
+          "template_governance": {
+            "type": "string",
+            "title": "Template Governance",
+            "default": "review"
+          }
+        },
+        "type": "object",
+        "title": "GlobalWorkerBody"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -42188,71 +42364,26 @@
             "title": "Pid",
             "default": 0
           },
-          "policy_untrusted_blocked_total": {
+          "capabilities": {
             "anyOf": [
               {
-                "type": "integer"
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Policy Untrusted Blocked Total"
+            "title": "Capabilities"
           },
-          "policy_deny_prompt_injection_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Deny Prompt Injection Total"
-          },
-          "policy_shadow_match_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Shadow Match Total"
-          },
-          "policy_tool_denied_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Tool Denied Total"
-          },
-          "policy_error_prompt_injection_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Error Prompt Injection Total"
-          },
-          "policy_error_command_guard_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Error Command Guard Total"
+          "worker_version": {
+            "type": "string",
+            "title": "Worker Version",
+            "default": ""
           }
         },
         "type": "object",
@@ -42597,71 +42728,26 @@
             "title": "Pid",
             "default": 0
           },
-          "policy_untrusted_blocked_total": {
+          "capabilities": {
             "anyOf": [
               {
-                "type": "integer"
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Policy Untrusted Blocked Total"
+            "title": "Capabilities"
           },
-          "policy_deny_prompt_injection_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Deny Prompt Injection Total"
-          },
-          "policy_shadow_match_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Shadow Match Total"
-          },
-          "policy_tool_denied_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Tool Denied Total"
-          },
-          "policy_error_prompt_injection_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Error Prompt Injection Total"
-          },
-          "policy_error_command_guard_total": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Error Command Guard Total"
+          "worker_version": {
+            "type": "string",
+            "title": "Worker Version",
+            "default": ""
           },
           "engine_uids": {
             "items": {
@@ -43993,6 +44079,17 @@
         "title": "ProbeIn",
         "description": "探测草稿：填了未保存的新配置时按草稿探（先验通再保存）。\n\n字段语义：None=调用方没带（回落已保存配置，兼容 API 老用法）；\n非空=草稿值；空串=**显式空着**——external 下拦住（「origin 未填」），\n与保存口径一致（保存时必填校验拦空串，探测也不该静默偷用旧 origin\n造成「不填也能探通→以为能保存」的假阳性）。"
       },
+      "ProbeJobBody": {
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ProbeJobBody"
+      },
       "ProgressBodyV2": {
         "properties": {
           "summary": {
@@ -44223,6 +44320,128 @@
         ],
         "title": "ProjectInfoResponse"
       },
+      "ProviderCreateBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint"
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key"
+          },
+          "extra_config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Extra Config"
+          },
+          "max_sandboxes": {
+            "type": "integer",
+            "title": "Max Sandboxes",
+            "default": 10
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "platform",
+          "endpoint",
+          "api_key"
+        ],
+        "title": "ProviderCreateBody"
+      },
+      "ProviderDeleteBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ProviderDeleteBody"
+      },
+      "ProviderUpdateBody": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "endpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoint"
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "extra_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Config"
+          },
+          "max_sandboxes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Sandboxes"
+          },
+          "template_governance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Template Governance"
+          }
+        },
+        "type": "object",
+        "title": "ProviderUpdateBody"
+      },
       "PutOVCredentialBody": {
         "properties": {
           "ov_api_key": {
@@ -44342,6 +44561,17 @@
           "code"
         ],
         "title": "RegisterVerifyBody"
+      },
+      "ReissueBody": {
+        "properties": {
+          "reset_device_binding": {
+            "type": "boolean",
+            "title": "Reset Device Binding",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ReissueBody"
       },
       "RepoAction": {
         "properties": {
@@ -44713,6 +44943,17 @@
         "type": "object",
         "title": "RevokeBody"
       },
+      "RevokeWorkerBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RevokeWorkerBody"
+      },
       "RollbackBody": {
         "properties": {
           "version": {
@@ -44877,6 +45118,11 @@
             "title": "Max Sandboxes",
             "default": 10
           },
+          "provider_id": {
+            "type": "string",
+            "title": "Provider Id",
+            "default": ""
+          },
           "max_concurrent": {
             "type": "integer",
             "title": "Max Concurrent",
@@ -45007,6 +45253,83 @@
         ],
         "title": "RuntimeTagsProbeSignalBody",
         "description": "Issue #4082：worker 标签探活失败信号（按 host/reason 计数）。\n\nreason 取值见 `RUNTIME_TAGS_PROBE_REASONS`（id_missing/unauthorized/not_found/no_tags/other，\nother = worker 归并的契约外失败如 HTTP 403/422）；契约外 reason 服务端按 unknown 兜底计数\n（不丢数、不告警）；host/pid/ts 仅供服务端日志甄别（worker sink 就地补充）；runtime_id/detail 只进日志。"
+      },
+      "SandboxObservedBatchBody": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SandboxObservedBody"
+            },
+            "type": "array",
+            "title": "Events",
+            "default": []
+          }
+        },
+        "type": "object",
+        "title": "SandboxObservedBatchBody"
+      },
+      "SandboxObservedBody": {
+        "properties": {
+          "provider_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Provider Id",
+            "default": ""
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "sandbox_id": {
+            "type": "string",
+            "title": "Sandbox Id",
+            "default": ""
+          },
+          "state": {
+            "type": "string",
+            "title": "State",
+            "default": "running"
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation",
+            "default": 0
+          },
+          "observed_at": {
+            "type": "string",
+            "title": "Observed At",
+            "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "default": ""
+          },
+          "template_id": {
+            "type": "string",
+            "title": "Template Id",
+            "default": ""
+          },
+          "template_name": {
+            "type": "string",
+            "title": "Template Name",
+            "default": ""
+          },
+          "engine_type": {
+            "type": "string",
+            "title": "Engine Type",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SandboxObservedBody"
       },
       "SandboxProviderReportBody": {
         "properties": {
@@ -45139,6 +45462,36 @@
             ],
             "title": "Event Seq",
             "default": ""
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "worker_id": {
+            "type": "string",
+            "title": "Worker Id",
+            "default": ""
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation",
+            "default": 0
+          },
+          "observed_at": {
+            "type": "string",
+            "title": "Observed At",
+            "default": ""
+          },
+          "desired_state": {
+            "type": "string",
+            "title": "Desired State",
+            "default": ""
+          },
+          "tombstone": {
+            "type": "integer",
+            "title": "Tombstone",
+            "default": 0
           }
         },
         "type": "object",
@@ -45821,6 +46174,42 @@
         ],
         "title": "SubjectUpsert"
       },
+      "SystemLLMBody": {
+        "properties": {
+          "engine_type": {
+            "type": "string",
+            "title": "Engine Type",
+            "default": "common"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": "custom"
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "default": ""
+          },
+          "base_url": {
+            "type": "string",
+            "title": "Base Url",
+            "default": ""
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "SystemLLMBody"
+      },
       "TaskAwaitingInputBody": {
         "properties": {
           "questions": {
@@ -46031,6 +46420,35 @@
         },
         "type": "object",
         "title": "TaskStartBody"
+      },
+      "TemplatePublishBody": {
+        "properties": {
+          "engine_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Engine Types"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "TemplatePublishBody"
+      },
+      "ToggleBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ToggleBody"
       },
       "ToggleLoginWhitelistBody": {
         "properties": {
@@ -46743,6 +47161,19 @@
           "token"
         ],
         "title": "VerifyTokenBody"
+      },
+      "WorkerUpdateBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "WorkerUpdateBody"
       },
       "_IssueClarifyBody": {
         "properties": {
@@ -47664,6 +48095,109 @@
         },
         "type": "object",
         "title": "DevBoxAutoCredBody"
+      },
+      "DevBoxCredentialCreateResponse": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id",
+            "default": 0
+          },
+          "token": {
+            "type": "string",
+            "title": "Token",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "default": ""
+          },
+          "relay_key_name": {
+            "type": "string",
+            "title": "Relay Key Name",
+            "default": ""
+          },
+          "provider_id": {
+            "type": "string",
+            "title": "Provider Id",
+            "default": ""
+          },
+          "reused": {
+            "type": "boolean",
+            "title": "Reused",
+            "default": false
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": ""
+          },
+          "validation_status": {
+            "type": "string",
+            "title": "Validation Status",
+            "default": ""
+          },
+          "validation_job_id": {
+            "type": "string",
+            "title": "Validation Job Id",
+            "default": ""
+          },
+          "job_id": {
+            "type": "string",
+            "title": "Job Id",
+            "description": "异步校验 Worker job id（与 validation_job_id 同值）；200 入队后用于轮询",
+            "default": ""
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "校验任务状态（queued/running/valid/invalid/pending）",
+            "default": "queued"
+          },
+          "templates_detected": {
+            "type": "integer",
+            "title": "Templates Detected",
+            "description": "已废弃，下一版本（2.4.0）移除；过渡期固定返回 0（类型保持 int）。原同步探活模板探测结果，现由 Worker validate_cred 异步回报，请改读 validation_status / job_id",
+            "default": 0,
+            "deprecated": true
+          },
+          "validation": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Validation"
+          },
+          "install": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Install"
+          }
+        },
+        "type": "object",
+        "title": "DevBoxCredentialCreateResponse",
+        "description": "POST /api/devbox/credentials 响应（HTTP 200）。\n\nA14 契约兼容：``templates_detected`` 是过渡期兼容字段——保留但标记\ndeprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，\n探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /\n``validation_status``。"
+      },
+      "DevBoxRevalidateBody": {
+        "properties": {
+          "provider_id": {
+            "type": "string",
+            "title": "Provider Id",
+            "default": ""
+          },
+          "credential_id": {
+            "type": "integer",
+            "title": "Credential Id",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "DevBoxRevalidateBody",
+        "description": "重校验入参（可选）：带 provider_id = admin 对指定 Provider 重校验。\n\ncredential_id 可覆盖 body 解析结果（诊断悬空引用时显式指定），缺省用\nProvider 已绑定的 runtime_credential_id。"
       }
     },
     "securitySchemes": {
@@ -47724,6 +48258,7 @@
       "/api/chat/tasks/{task_id}/cancel",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
+      "/api/devbox/credentials/revalidate",
       "/api/devbox/credentials/status",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
@@ -47770,6 +48305,7 @@
       "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
       "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
       "/api/settings/agent-runtimes/{rid}/desired-plugins",
+      "/api/settings/llm-credentials/system-status",
       "/api/settings/llm-credentials/{cred_id}/toggle",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
@@ -47995,11 +48531,31 @@
         "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
         "since": "2.3.1rc1",
         "pr": "#4365"
+      },
+      {
+        "operationId": "runtime_task_cancel",
+        "field": "失败响应（跨账号 / 跨归属）",
+        "was": "只校验任务是否存在：任务行存在即执行取消，跨账号调用返回 200 并把他人任务置 cancelled（不校验任务归属）",
+        "now": "先经 ensure_task_user_access 校验归属：任务不存在（task_not_found）/ 跨账号（cross_account）/ 跨运行时（cross_runtime）统一 404 + detail=\"not found\"；有归属调用仍 200，取消语义不变",
+        "reason": "D1 既有端点 404 语义变更公告：用户侧 cancel 未验归属是越权写（见 docs/weekly-09/multi-platform-decouple/d105h-authz-audit-sweep9.md L2）——宁可显式 404，也不静默改他人任务",
+        "migration": "调用方按状态码分支：404 = 任务不可操作（不存在或无权），不要重试 / 不要换 task_id 重放 / 不要当 5xx 重试；需要跨账号运维时改用平台管理员 token",
+        "since": "2.3.1rc1",
+        "pr": "feat/admin-global-worker@67c07f1a4b (D1)"
+      },
+      {
+        "operationId": "runtime_task_converge_event",
+        "field": "失败响应（跨账号 / 跨归属）",
+        "was": "只校验任务是否存在：任务行存在即收敛关联事件并写审计，跨账号调用返回 200（可触发他人事件收敛）",
+        "now": "先经 ensure_task_user_access 校验归属：任务不存在（task_not_found）/ 跨账号（cross_account）/ 跨运行时（cross_runtime）统一 404 + detail=\"not found\"；有归属调用仍 200（幂等），行为不变",
+        "reason": "D1 既有端点 404 语义变更公告：converge-event 是管理端补偿入口，跨账号收敛会伪造他人事件终态与审计留痕——fail-closed 到 404",
+        "migration": "调用方按状态码分支：404 = 任务不可操作（不存在或无权），不要重试；管理端跨账号补偿须使用平台管理员 token",
+        "since": "2.3.1rc1",
+        "pr": "feat/admin-global-worker@67c07f1a4b (D1)"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 504,
+  "x-endpoint-count": 506,
   "x-groups": [
     "a2a",
     "agents",
@@ -48041,6 +48597,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0ff4453032",
-  "x-generated-at": "2026-12-23T14:04:08.020831+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-23T16:24:15.536810+00:00"
 }

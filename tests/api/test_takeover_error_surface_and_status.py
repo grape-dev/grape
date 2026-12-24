@@ -17,6 +17,30 @@ from src.domains.runtime.issues_center import _batch_fetch_agent_statuses
 from src.kernel.ports import PortNotBound
 
 REPO = "gitcode:probe/errsurf"
+UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
+
+
+def _grant_repo(uid):
+    """把 REPO 登记为该 uid 的托管仓（user_repos + managed_repos）。
+
+    API Key 没有 repo 作用域，读闸门按「Key 所有者托管了该仓」判定
+    （check_repo_access → managed_repos）；本模块聚焦接管错误面，用最小归属
+    数据表达「该账号拥有此仓」，让 403 语义停在被测的会话归属（not_owner）上。
+    """
+    db, lock = svc.db, svc.db_lock
+    with lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (REPO, "probe", "errsurf", "probe/errsurf"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos "
+            "(user_id, repo_key, owner, name, is_admin, is_join) VALUES (?,?,?,?,1,1)",
+            (uid, REPO, "probe", "errsurf"),
+        )
+        db.commit()
 
 
 def _cleanup():
@@ -29,6 +53,8 @@ def _cleanup():
             ("DELETE FROM events WHERE repo_key=?", (REPO,)),
             ("DELETE FROM issue WHERE repo_key=?", (REPO,)),
             ("DELETE FROM session_api_tokens WHERE session_key LIKE 'takeover:%'", ()),
+            ("DELETE FROM user_repos WHERE repo_key=?", (REPO,)),
+            ("DELETE FROM managed_repos WHERE repo_key=?", (REPO,)),
         ):
             try:
                 c.execute(sql, args)
@@ -64,6 +90,8 @@ def _seed(issue_number=101, task_id="t_err_101", seq=9101, event_status="running
 @pytest.fixture()
 def client():
     _cleanup()
+    _grant_repo(1)
+    _grant_repo(UUID_USER)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
         "id": 1, "username": "tester", "auth_type": "api_key", "token": "x", "token_type": "api_key",
     }
@@ -238,10 +266,8 @@ def test_tko_can_read_own_session_for_git_credential(client):
     assert "不可续期" in _body["renew_message"]
 
 
-UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
-
-
 def _as(client, uid, name="uuid-user"):
+    _grant_repo(uid)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
         "id": uid, "username": name, "auth_type": "api_key", "token": "x", "token_type": "api_key",
     }

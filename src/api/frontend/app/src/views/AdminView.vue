@@ -1,5 +1,6 @@
 <template>
   <div class="admv-root">
+    <GwIconSprite />
     <!-- ===== Login ===== -->
     <div v-if="!loggedIn" class="admv-login">
       <div class="lbox">
@@ -39,7 +40,12 @@
 
     <!-- ===== Main frame ===== -->
     <div v-else class="admv-main">
-      <div class="sb">
+      <div
+        id="adminSidebar"
+        :class="['sb', { 'is-open': sidebarOpen }]"
+        role="navigation"
+        :aria-label="t('nav.sidebar')"
+      >
         <div class="sb-h">
           <div class="logo-s">
             <img class="sq" :src="'/static/img/grape-logo.jpg?v=1'" alt="A" />
@@ -47,46 +53,52 @@
           </div>
           <div class="tagline">Config Center</div>
         </div>
-        <div class="sb-nav">
+        <div class="sb-nav" @click="closeSidebar">
           <div class="grp">{{ t('nav.config_center') }}</div>
           <a :class="{ act: view === 'cfg' }" @click="showCfg"
-            ><span class="ic">⚙</span><span>{{ t('nav.credentials') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-settings"/></svg></span><span>{{ t('nav.credentials') }}</span></a
           >
           <a :class="{ act: view === 'channels' }" @click="view = 'channels'"
-            ><span class="ic">🔐</span><span>{{ t('nav.channels') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-lock"/></svg></span><span>{{ t('nav.channels') }}</span></a
           >
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
-            ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-grid"/></svg></span><span>{{ t('nav.platforms') }}</span></a
           >
           <!-- [机器池二期 12-05] 安装机池管理：添加/容量/启停/吊销（spec §三-4） -->
           <a :class="{ act: view === 'ih' }" @click="showInstallHosts"
-            ><span class="ic">🖥</span><span>{{ t('nav.install_hosts') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-worker"/></svg></span><span>{{ t('nav.install_hosts') }}</span></a
           >
           <a :class="{ act: view === 'gcred' }" @click="showGcred"
-            ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-shield"/></svg></span><span>{{ t('nav.gcred') }}</span></a
+          >
+          <a :class="{ act: view === 'gworker' }" @click="goView('gworker')"
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-globe"/></svg></span><span>{{ t('nav.gworker') }}</span></a
+          >
+          <a :class="{ act: view === 'sysllm' }" @click="goView('sysllm')"
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-cpu"/></svg></span><span>{{ t('nav.sysllm') }}</span></a
           >
           <a :class="{ act: view === 'broker' }" @click="showBroker"
-            ><span class="ic">🔀</span><span>{{ t('nav.broker') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-plug"/></svg></span><span>{{ t('nav.broker') }}</span></a
           >
           <div class="grp">{{ t('nav.user_management') }}</div>
           <a :class="{ act: view === 'authz' }" @click="view = 'authz'"
-            ><span class="ic">🔐</span><span>{{ t('nav.authz') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-lock"/></svg></span><span>{{ t('nav.authz') }}</span></a
           >
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
-            ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-users"/></svg></span><span>{{ t('nav.user_list') }}</span></a
           >
           <a :class="{ act: view === 'wl' }" @click="showWhitelist"
-            ><span class="ic">📋</span><span>{{ t('nav.whitelist') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-templates"/></svg></span><span>{{ t('nav.whitelist') }}</span></a
           >
           <a :class="{ act: view === 'lwl' }" @click="showLoginWhitelist"
-            ><span class="ic">🔐</span><span>{{ t('nav.login_whitelist') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-lock"/></svg></span><span>{{ t('nav.login_whitelist') }}</span></a
           >
           <div class="grp">{{ t('nav.account') }}</div>
           <a @click="openPwdModal('self')"
-            ><span class="ic">🔑</span><span>{{ t('nav.change_password') }}</span></a
+            ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-key"/></svg></span><span>{{ t('nav.change_password') }}</span></a
           >
         </div>
-        <div class="sb-ft">
+        <div class="sb-ft" @click="closeSidebar">
           <div class="ft-row">
             <div class="ft-user">
               <span class="badge">A</span><span>{{ adminUser }}</span>
@@ -103,9 +115,30 @@
           <a class="out" @click="doLogout">{{ t('nav.logout') }}</a>
         </div>
       </div>
+      <div
+        class="sb-ov"
+        :class="{ 'is-open': sidebarOpen }"
+        aria-hidden="true"
+        @click="closeSidebar"
+      ></div>
       <div class="mn">
         <!-- topbar -->
         <div class="tb">
+          <button
+            type="button"
+            class="sb-toggle"
+            :class="{ on: sidebarOpen }"
+            :aria-label="t('nav.toggle_sidebar')"
+            :aria-expanded="sidebarOpen ? 'true' : 'false'"
+            aria-controls="adminSidebar"
+            @click="toggleSidebar"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
           <div class="bc">
             <b v-if="view === 'cfg'">{{ t('config.title') }}</b>
             <b v-if="view === 'ih'">{{ t('ih.title') }}</b>
@@ -119,11 +152,13 @@
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
             <b v-else-if="view === 'authz'">{{ t('authz.title') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
+            <b v-else-if="view === 'gworker'">{{ t('nav.gworker') }}</b>
+            <b v-else-if="view === 'sysllm'">{{ t('nav.sysllm') }}</b>
             <b v-else-if="view === 'broker'">{{ t('broker.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
-              <span class="search-ic">🔍</span>
+              <span class="search-ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-search"/></svg></span>
               <input
                 v-model="userSearch"
                 class="ipt"
@@ -190,6 +225,8 @@
             <p v-else class="admv-gcred-empty">{{ t('gcred.list_empty') }}</p>
           </div>
         </div>
+        <AdminGlobalWorkers v-if="view === 'gworker'" />
+        <AdminSystemLlm v-if="view === 'sysllm'" :api="api" />
         <!-- [机器池二期 12-05] 安装机池：表单 → 一次性 bootstrap 命令 → 池列表（在线 join 心跳链） -->
         <div v-if="view === 'ih'" class="ct admv-gcred">
           <p class="admv-gcred-tip">{{ t('ih.tip') }}</p>
@@ -497,7 +534,7 @@
             </tbody>
           </table>
           <div v-else class="empty-state">
-            <div class="empty-ic">🔍</div>
+            <div class="empty-ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-search"/></svg></div>
             <div class="empty-tx">{{ t('users.no_results') }}</div>
           </div>
           <div class="pager-bar">
@@ -788,10 +825,15 @@ function isPwdTooShort(p) {
 // migrated from legacy/js/admin.js. This page does NOT live in the app.js shell —
 // it is its own document (admin.html) with its own I18N namespace "admin.*".
 // Behavior-equivalent migration, no visual upgrades (visual debt tracked separately).
-import { reactive, ref, computed, watch } from 'vue'
+import { reactive, ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import GwIconSprite from '../components/GwIconSprite.vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
+import AdminGlobalWorkers from './AdminGlobalWorkersTabs.vue'
+import AdminSystemLlm from './AdminSystemLlm.vue'
 import AdminAuthz from './AdminAuthz.vue'
+// 单一 refresh 入口：与 useAdminApi.js 的 401 兜底共用同一份实现（PR #4478 复审）。
+import { refreshAdminToken } from '../composables/useAdminApi.js'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
@@ -805,6 +847,93 @@ const loginPass = ref('')
 const loginErr = ref('')
 const adminUser = ref('admin')
 const view = ref('cfg')
+
+// ---- Narrow-screen sidebar drawer ------------------------------------------
+// The admin console is used on phones to revoke workers / inspect alerts. At
+// <=900px the sidebar becomes an overlay drawer: off-canvas by default, a
+// hamburger opens it, overlay/Esc closes it, and the body scroll is locked
+// while it is open (same pattern as the main app shell).
+const sidebarOpen = ref(false)
+const sidebarNarrow = ref(false)
+
+function closeSidebar() {
+  sidebarOpen.value = false
+}
+function toggleSidebar() {
+  if (!sidebarNarrow.value) return
+  sidebarOpen.value = !sidebarOpen.value
+}
+function syncSidebarViewport() {
+  sidebarNarrow.value = G.innerWidth <= 900
+  if (!sidebarNarrow.value) closeSidebar()
+}
+function onAdminKeydown(e) {
+  if (e.key === 'Escape' && sidebarOpen.value) {
+    e.preventDefault()
+    closeSidebar()
+  }
+}
+watch(sidebarOpen, (open) => {
+  if (G.document && G.document.body) {
+    G.document.body.classList.toggle('admv-sb-lock', open && sidebarNarrow.value)
+  }
+})
+onMounted(() => {
+  syncSidebarViewport()
+  G.addEventListener('keydown', onAdminKeydown)
+  G.addEventListener('resize', syncSidebarViewport)
+})
+onUnmounted(() => {
+  G.removeEventListener('keydown', onAdminKeydown)
+  G.removeEventListener('resize', syncSidebarViewport)
+  if (G.document && G.document.body) G.document.body.classList.remove('admv-sb-lock')
+})
+
+// ---- Admin resource routes -------------------------------------------------
+// The admin console is a standalone document. Global Worker resources and the
+// system LLM credential page use real path URLs so refresh / share / deep links
+// work; other admin views stay /admin.
+const GW_HOME = '/admin/global-workers/providers'
+const SYSLLM_PATH = '/admin/system-llm'
+function setAdminPath(v) {
+  const p = v === 'gworker' ? GW_HOME : v === 'sysllm' ? SYSLLM_PATH : '/admin'
+  if (G.location.pathname !== p) G.history.replaceState({}, '', p)
+}
+function goView(v) {
+  closeSidebar()
+  const same = view.value === v
+  view.value = v
+  setAdminPath(v)
+  // Already on the Global Workers view (e.g. its overview landing): the page
+  // component stays mounted, so tell it to re-apply the new resource URL.
+  if (same && v === 'gworker') G.dispatchEvent(new Event('popstate'))
+}
+function applyAdminRoute() {
+  const path = String(G.location.pathname || '').replace(/\/+$/, '') || '/'
+  if (path === SYSLLM_PATH) {
+    view.value = 'sysllm'
+  } else if (path === '/admin/global-workers' || path.startsWith('/admin/global-workers/')) {
+    // /admin/global-workers is the overview landing page; its own router keeps
+    // the URL and renders the overview instead of silently redirecting to the
+    // provider list.
+    view.value = 'gworker'
+  } else if (path === '/admin') {
+    view.value = 'cfg'
+  } else {
+    view.value = 'cfg'
+    G.history.replaceState({}, '', '/admin')
+  }
+}
+watch(view, (v) => {
+  if (v === 'gworker') {
+    if (!G.location.pathname.startsWith('/admin/global-workers')) G.history.replaceState({}, '', GW_HOME)
+  } else if (v === 'sysllm') {
+    if (G.location.pathname !== SYSLLM_PATH) G.history.replaceState({}, '', SYSLLM_PATH)
+  } else if (G.location.pathname !== '/admin') {
+    G.history.replaceState({}, '', '/admin')
+  }
+  closeSidebar()
+})
 const lang = ref(initLang())
 const openMenuId = ref(null)
 
@@ -929,6 +1058,27 @@ function errMsg(e) {
   return t('error.' + code)
 }
 
+// 管理台 access token 15 分钟有效；refresh_token 是 7 天滚动 cookie。
+// 用户面已有 refresh 逻辑，管理台这里补同样的主动续期 + 401 兜底。
+let adminRefreshTimer = null
+async function refreshAdminSession() {
+  if (!getToken()) return
+  // 统一走 refreshAdminToken()（useAdminApi.js）：本页不再自己 fetch /api/admin/refresh，
+  // 否则同一条续期链在「401 兜底」与「主动续期」各有一份，失败口径会分叉。
+  const token = await refreshAdminToken()
+  if (token) setToken(token)
+  // 刷新失败不在这里跳登录：下一次 API 401 会走统一登出路径
+}
+function startAdminRefreshTimer() {
+  if (adminRefreshTimer) return
+  adminRefreshTimer = setInterval(refreshAdminSession, 10 * 60 * 1000)
+}
+function stopAdminRefreshTimer() {
+  if (adminRefreshTimer) { clearInterval(adminRefreshTimer); adminRefreshTimer = null }
+}
+startAdminRefreshTimer()
+onUnmounted(stopAdminRefreshTimer)
+
 async function api(path, opts) {
   opts = opts || {}
   opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {})
@@ -941,22 +1091,18 @@ async function api(path, opts) {
     return await jsonFetch(url, opts)
   } catch (err) {
     if (err && err.status === 401 && path.indexOf('/login') < 0) {
-      // P1-2: try refresh once, then redirect to login
-      try {
-        const d = await jsonFetch('/api/admin/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-          credentials: 'same-origin',
-        })
-        setToken(d.token)
-        opts.headers['Authorization'] = 'Bearer ' + d.token
+      // P1-2: 续期只走 refreshAdminToken() 这一个入口（与 useAdminApi.js 的 401 兜底同源），
+      // 失败再回登录态；不再在本页复制一份 /api/admin/refresh 调用。
+      const token = await refreshAdminToken()
+      if (token) {
+        setToken(token)
+        opts.headers['Authorization'] = 'Bearer ' + token
         return await jsonFetch(url, opts)
-      } catch (e2) {
-        setToken(null)
-        loggedIn.value = false
-        loginErr.value = ''
-        throw err
       }
+      setToken(null)
+      loggedIn.value = false
+      loginErr.value = ''
+      throw err
     }
     throw err
   }
@@ -968,7 +1114,10 @@ async function jsonFetch(url, opts) {
   if (!r.ok) {
     const e = new Error((data && data.detail && data.detail.message) || 'UNKNOWN')
     e.status = r.status
-    e.error_code = (data && data.detail && data.detail.error_code) || 'UNKNOWN'
+    // 401（会话过期）/ 403（权限不足）分开兜底：后端没给 error_code 时也要落到对应文案，
+    // 不能都塌成「操作失败」，更不能把 401 说成平台 API Key 无效。
+    const _fallbackCode = r.status === 401 ? 'SESSION_EXPIRED' : (r.status === 403 ? 'FORBIDDEN' : 'UNKNOWN')
+    e.error_code = (data && data.detail && data.detail.error_code) || _fallbackCode
     // Issue #4224：受限管理员调管理接口 → 统一进强制改密弹窗，避免满屏“加载失败”
     if (e.error_code === 'PASSWORD_CHANGE_REQUIRED') { pwdModal.forced = true; pwdModal.open = true }
     // 409 影响面预检要把统计读出来（关闭平台前弹窗展示），否则前端只能干瞪眼
@@ -995,7 +1144,8 @@ function doLogin() {
       loggedIn.value = true
       // Issue #4224：服务端在受限态下只签发 pwd_change 作用域 token，弹窗不可跳过
       if (d.pwd_initial) openPwdModal(true)
-      showCfg()
+      applyAdminRoute()
+      if (view.value === 'cfg') showCfg()
     })
     .catch((e) => {
       loginErr.value = errMsg(e)
@@ -1014,6 +1164,7 @@ function doLogout() {
 // ---------- config ----------
 function showCfg() {
   view.value = 'cfg'
+  setAdminPath('cfg')
   api('/config')
     .then((d) => {
       const c = d.config || {}
@@ -1672,7 +1823,11 @@ if (getToken()) {
         })
         .catch(() => true)
     })
-    .then((go) => { if (go !== false) showCfg() })
+    .then((go) => {
+      if (go === false) return
+      applyAdminRoute()
+      if (view.value === 'cfg') showCfg()
+    })
     .catch(() => {})
 }
 </script>
@@ -1884,6 +2039,37 @@ if (getToken()) {
   display: flex;
   min-height: 100vh;
 }
+/* 汉堡按钮只在 ≤900px 出现；桌面端保持原固定侧栏（不改变现有布局）。 */
+.sb-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--t2, #5b667b);
+  cursor: pointer;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    border-color 0.18s;
+}
+.sb-toggle:hover {
+  background: var(--bg, #f5f6f8);
+  border-color: var(--b, #e3e6ee);
+  color: var(--t, #101724);
+}
+.sb-toggle.on {
+  color: var(--a, #3168e0);
+  background: color-mix(in srgb, var(--a, #3168e0) 10%, transparent);
+}
+.sb-ov {
+  display: none;
+}
 .sb {
   width: 232px;
   background: #0c1222;
@@ -1958,6 +2144,8 @@ if (getToken()) {
   width: 18px;
   text-align: center;
 }
+.sb-nav a .ic .gw-ic{width:16px;height:16px;margin:0;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.search-wrap .search-ic .gw-ic,.empty-state .empty-ic .gw-ic{width:16px;height:16px;margin:0}
 .sb-ft {
   padding: 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
@@ -2585,4 +2773,169 @@ if (getToken()) {
 .admv-broker-kv b { font-weight: 600; word-break: break-all; text-align: right; }
 .admv-broker-kv b.ok { color: var(--g, #16a34a); }
 .admv-broker-kv b.bad { color: var(--r, #dc2828); }
+
+/* ── AGModal：管理台独立文档只加载 admin-view.css + tokens.css，Vite 把
+   AGModal.vue 的 scoped CSS 拆到了共享 AG 组件块（ag-ui.css），admin.html 未
+   引入它 → 确认弹窗完全没有样式并落到视口外（UX 审计 P0-1）。这里补一份
+   admin 兜底样式，admin.html 同时显式引入 ag-ui.css，双保险。 */
+.a-modal__mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.a-modal {
+  width: min(92vw, 520px);
+  min-width: 0;
+  max-width: min(92vw, 520px);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px;
+  border: 1px solid var(--b, #e3e6ee);
+  border-radius: var(--r2, 14px);
+  background: var(--c, #fff);
+  color: var(--t, #101724);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.26),
+    0 4px 16px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+}
+.a-modal__title {
+  flex-shrink: 0;
+  margin-bottom: 12px;
+  font-size: 17px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.a-modal__body {
+  min-height: 0;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.a-modal__footer {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+/* AGModal.vue 自己的 scoped 规则是 `.a-modal__mask[data-v-*]`（0,2,0），
+   会压过上面同优先级的兜底。重复写一个 class 把优先级提到同一档、靠加载
+   顺序（admin-view.css 在 ag-ui.css 之后）确保遮罩足够深、z-index 压过
+   .gw-pop（1400）和表格。 */
+.a-modal__mask.a-modal__mask {
+  z-index: 2000;
+  background: rgba(0, 0, 0, 0.46);
+}
+
+/* P1-6：深色下蓝字/激活导航对比度（原 #0a84ff on #303033 = 3.61:1、
+   白字 on #0a84ff = 3.65:1）。文本提亮、激活底压深到 ≥4.5:1。 */
+:root {
+  --admv-link-text: var(--a, #3168e0);
+  --admv-link-bg: var(--a, #3168e0);
+  --admv-nav-active: var(--a, #3168e0);
+}
+:root[data-theme-mode='dark'] {
+  --admv-link-text: #4da3ff;
+  --admv-link-bg: #005bbf;
+  --admv-nav-active: #005bbf;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme-mode='auto'] {
+    --admv-link-text: #4da3ff;
+    --admv-link-bg: #005bbf;
+    --admv-nav-active: #005bbf;
+  }
+}
+.btn-o {
+  color: var(--admv-link-text);
+  border-color: color-mix(in srgb, var(--admv-link-text) 42%, transparent);
+}
+.btn-o:hover {
+  background: var(--admv-link-bg);
+  border-color: var(--admv-link-bg);
+  color: #fff;
+}
+.s-btn {
+  color: var(--admv-link-text);
+  border-color: color-mix(in srgb, var(--admv-link-text) 42%, transparent);
+}
+.s-btn:hover {
+  background: var(--admv-link-bg);
+  border-color: var(--admv-link-bg);
+}
+.m-btn-o {
+  color: var(--admv-link-text);
+  border-color: color-mix(in srgb, var(--admv-link-text) 42%, transparent);
+}
+.sb-nav a.act {
+  background: var(--admv-nav-active);
+  color: #fff;
+}
+
+/* ── P0-2：≤900px 侧栏抽屉 ────────────────────────────────────────────
+   侧栏脱离文档流（fixed），内容区占满全宽；汉堡 + 遮罩 + body 滚动锁。 */
+@media (max-width: 900px) {
+  .sb-toggle {
+    display: inline-flex;
+  }
+  .admv-main {
+    min-width: 0;
+  }
+  .sb {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 1099;
+    width: 232px;
+    height: 100vh;
+    transform: translateX(-232px);
+    transition: transform 0.28s cubic-bezier(0.25, 0.1, 0.25, 1);
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.18);
+  }
+  .sb.is-open {
+    transform: translateX(0);
+  }
+  .sb-ov {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 1098;
+    background: rgba(0, 0, 0, 0.42);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.24s ease;
+  }
+  .sb-ov.is-open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .mn {
+    width: 100%;
+    min-width: 0;
+  }
+  .tb {
+    padding: 0 14px;
+    gap: 8px;
+  }
+  .tb .bc {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ct {
+    max-width: none;
+    padding: 16px 14px;
+  }
+}
+body.admv-sb-lock {
+  overflow: hidden;
+}
 </style>

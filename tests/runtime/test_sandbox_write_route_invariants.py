@@ -90,27 +90,32 @@ def test_no_new_master_direct_write_calls():
     assert problems == [], "检测到新增主控直连写:\n" + "\n".join(problems)
 
 
-def test_check_template_write_sequence_is_create_then_kill():
-    """模板检查的调用序列 = 先建箱后销毁（行为冻结，与基线一致）。"""
-    src = inspect.getsource(settings_routes._do_check_template)
-    create = src.find("create_sandbox(")
-    kill = src.find(".kill(")
-    assert create != -1, "模板检查未建箱"
-    assert kill != -1, "模板检查未销毁"
-    assert create < kill, "模板检查调用序列异常：kill 早于建箱"
+def test_check_template_has_no_control_plane_write_sequence():
+    """模板检查已 job 化（§10.23）：控制面不得再建箱/kill，旧直连函数已删除。"""
+    assert not hasattr(settings_routes, "_do_check_template")
+    src = inspect.getsource(settings_routes.check_sandbox_template)
+    assert "submit_worker_job" in src, "模板检查未走统一 Worker job 提交"
+    assert "create_sandbox(" not in src, "模板检查仍在控制面建箱"
+    from src.domains.mgmt import job_submission
+    assert (job_submission.job_policy("check_template").guard_error_code
+            == "NO_TEMPLATE_CHECK_EXECUTOR"), "模板检查缺少无执行器 409 闸"
 
-
-def test_readonly_scan_and_health_stay_direct_legit():
-    """只读扫描/健康检查主控直连合法保留（设计划线，不得被写守卫误伤）。"""
+def test_readonly_scan_and_health_are_worker_delegated():
+    """管理面 scan 固定 Worker pull（§10.23）：无 env 开关，控制面不调平台 API。"""
     scan_src = inspect.getsource(settings_routes.scan_sandbox_templates)
     health_src = inspect.getsource(settings_routes.health_sandbox_provider)
-    assert "adapter.list_templates(" in scan_src, "只读扫描直连被移除"
-    assert "adapter.health_check(" in health_src, "健康检查直连被移除"
+    assert "WORKER_ONLY_MANAGEMENT" not in scan_src, "扫描不应再有 mgmt 回落开关"
+    assert "list_templates(" not in scan_src, "扫描仍由主控直连平台"
+    assert "submit_worker_job" in scan_src, "扫描未走统一 Worker job 提交"
+    from src.domains.mgmt import job_submission
+    assert job_submission.job_policy("scan").guard_error_code == "NO_SCAN_EXECUTOR", \
+        "扫描缺少无执行器 409 闸"
+    assert "adapter.health_check(" not in health_src, "健康检查仍由主控直连"
+    assert "enqueue_sandbox_worker_job" in health_src, "健康检查未下发 Worker"
     # 只读调用不匹配写 pattern
     for pattern in _WRITE_PATTERNS.values():
         assert not pattern.search(scan_src)
         assert not pattern.search(health_src)
-
 
 def test_artificial_new_write_call_is_red():
     """人为造漂移必红：新增一处主控直连 create_sandbox 必须被检出。"""

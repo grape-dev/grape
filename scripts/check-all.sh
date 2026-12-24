@@ -153,6 +153,12 @@ fi
 # Issue #4158：顶层同名定义门禁——同模块重复 def/class 会后者覆盖前者（通知链路
 # 静默退回旧实现、reason=no_ctx 丢消息）。基线 0，扫描根缺失/解析失败显式 FAIL。
 "$PY" scripts/check_duplicate_defs.py || exit 1
+# [Provider 单一读口] Provider 两张表与运行域 runtime_credentials 的数据访问只允许
+# 在 src/domains/mgmt/provider_credential_ref.py：admin/sandbox_providers.py 与
+# routes/settings.py 出现 `FROM grape_t_sandbox_provider*` / `FROM runtime_credentials`
+# 即失败（含 DELETE FROM；仓库内允许 SQL，模块外不允许）。语义回归见同批新增的
+# 仓库契约 / admin-settings 组合用例。
+"$PY" -m pytest -q tests/mgmt/test_provider_sql_convergence_gate.py || exit 1
 # Issue #4158（PR #2077 复审 Optional）：F811 重定义棘轮——顶层同名门禁看不见 import
 # 别名/局部重定义，全仓 72 处存量此前无任何门禁调用。基线入库，新增即失败。
 # 退出码分类（Issue #6518）：2 = ruff 环境缺失 → 醒目 SKIP 并继续后续检查组

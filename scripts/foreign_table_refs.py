@@ -52,7 +52,8 @@ _SCHEMA_TO_DOMAIN = {
     "grape_runtime_db": "runtime",
     "grape_insight_db": "insight",
 }
-BASELINE_FIELDS = ["table", "owner_domain", "consumer", "refs"]
+#: `reason` 只做账务说明（允许登记的存量/误报要写清为什么），不参与判定。
+BASELINE_FIELDS = ["table", "owner_domain", "consumer", "refs", "reason"]
 
 
 def load_owner(path: Path) -> dict[str, str]:
@@ -159,7 +160,24 @@ def load_baseline(path: Path) -> dict[tuple[str, str], int]:
     return base
 
 
-def write_baseline(path: Path, rows: list[dict]) -> dict[tuple[str, str], int]:
+def load_baseline_reasons(path: Path) -> dict[tuple[str, str], str]:
+    """(table, consumer) → 登记理由；没有 reason 列/空值视为无理由。"""
+    reasons: dict[tuple[str, str], str] = {}
+    if not path.is_file():
+        return reasons
+    with path.open(newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if not row.get("table") or not row.get("consumer"):
+                continue
+            reason = (row.get("reason") or "").strip()
+            if reason:
+                reasons[(row["table"].strip(), row["consumer"].strip())] = reason
+    return reasons
+
+
+def write_baseline(path: Path, rows: list[dict],
+                   reasons: dict[tuple[str, str], str] | None = None,
+                   ) -> dict[tuple[str, str], int]:
     pairs = cross_pairs(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
@@ -171,21 +189,27 @@ def write_baseline(path: Path, rows: list[dict]) -> dict[tuple[str, str], int]:
                 "owner_domain": next(r["owner_domain"] for r in rows if r["table"] == table),
                 "consumer": consumer,
                 "refs": n,
+                # 收紧基线时保留已登记理由（--update-baseline 不得静默丢账）
+                "reason": (reasons or {}).get((table, consumer), ""),
             })
     return pairs
 
 
-def check(rows: list[dict], baseline: dict[tuple[str, str], int]) -> tuple[list[str], list[str]]:
+def check(rows: list[dict], baseline: dict[tuple[str, str], int],
+          reasons: dict[tuple[str, str], str] | None = None,
+          ) -> tuple[list[str], list[str]]:
     """返回 (violations, improvements)。新 pair 或计数上升 → violation。"""
     current = cross_pairs(rows)
     violations: list[str] = []
     improvements: list[str] = []
+    reasons = reasons or {}
     for key, n in sorted(current.items()):
         allowed = baseline.get(key)
+        note = f"（登记理由：{reasons[key]}）" if reasons.get(key) else ""
         if allowed is None:
-            violations.append(f"新增跨域引用 {key[0]}←{key[1]}: {n} 处（未在 allowlist）")
+            violations.append(f"新增跨域引用 {key[0]}←{key[1]}: {n} 处（未在 allowlist）{note}")
         elif n > allowed:
-            violations.append(f"跨域引用上升 {key[0]}←{key[1]}: {allowed} → {n}")
+            violations.append(f"跨域引用上升 {key[0]}←{key[1]}: {allowed} → {n}{note}")
         elif n < allowed:
             improvements.append(f"下降 {key[0]}←{key[1]}: {allowed} → {n}")
     for key in sorted(set(baseline) - set(current)):
@@ -214,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     rows = scan(Path(args.src), owner)
     baseline_path = Path(args.baseline)
     base = load_baseline(baseline_path)
+    reasons = load_baseline_reasons(baseline_path)
 
     if args.out:
         fields = ["table", "owner_domain", "sql_references", "consumer_domains", "consumer_files"]
@@ -235,13 +260,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.update_baseline:
         if base:
-            violations, _ = check(rows, base)
+            violations, _ = check(rows, base, reasons)
             if violations:
                 print("拒绝刷新基线：存在新增/上升的外域引用，先修代码：", file=sys.stderr)
                 for v in violations:
                     print("  " + v, file=sys.stderr)
                 return 1
-        pairs = write_baseline(baseline_path, rows)
+        pairs = write_baseline(baseline_path, rows, reasons)
         print(f"baseline updated: {len(pairs)} pairs, {sum(pairs.values())} refs")
         return 0
 
@@ -251,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         if not baseline_path.exists():
             print(f"基线文件不存在：{baseline_path}", file=sys.stderr)
             return 2
-        violations, improvements = check(rows, base)
+        violations, improvements = check(rows, base, reasons)
         for i in improvements[:20]:
             print("  ↓ " + i)
         if len(improvements) > 20:

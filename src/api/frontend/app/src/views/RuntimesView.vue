@@ -1630,6 +1630,42 @@
                   <label v-if="dbxExisting.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
                   <code v-if="dbxExisting.relay_key_name" class="rtv-cred-code">{{ dbxExisting.relay_key_name }}</code>
                   <div v-if="dbxExisting.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
+<!-- [凭据探测 12-22] 已有 appkey 的可用性来自 Worker list_templates
+                       回报：pending/valid/invalid。invalid 时点「重新校验」会自动
+                       回收旧 Key 再换发（无手工 API key 入口，AK/SK 见 General Settings）。
+                       [P1-5] 展示 validation_status/validation_error/effective_state：
+                       unknown（历史空态）绝不渲染成「可用」；effective_state 为
+                       blocked_* 时优先按阻断态展示。 -->
+                  <div
+                    v-if="dbxExisting.validation_status || dbxExisting.validation_effective_state"
+                    class="rtv-dbx-validation"
+                  >
+                    <DevboxValidationBadge
+                      :visible="true"
+                      :state="dbxValidationState(dbxExisting)"
+                      :label="dbxValidationLabel(dbxExisting)"
+                      :status="dbxExisting.validation_status || ''"
+                      :effective-state="dbxExisting.validation_effective_state || ''"
+                      :title="dbxExisting.validation_effective_state || ''"
+                    />
+                    <span class="rtv-cred-desc">{{ t('devbox.validation_label') }}</span>
+                  </div>
+                  <div v-if="dbxExisting.validation_error" class="rtv-cred-desc rtv-dbx-valerr">
+                    {{ dbxExisting.validation_error }}
+                  </div>
+                  <div v-if="dbxExisting.validation_reason" class="rtv-cred-desc">{{ dbxExisting.validation_reason }}</div>
+                  <div class="rtv-cred-btns" style="margin-top: 10px">
+                    <button class="bt bt-o" :disabled="dbxBusy" @click="doDevboxRevalidate()">{{ t('devbox.revalidate') }}</button>
+                    <button
+                      v-if="dbxValidationState(dbxExisting) === 'invalid'"
+                      class="bt bt-r rtv-dbx-regenerate"
+                      :disabled="dbxBusy"
+                      :title="t('devbox.existing_only_one')"
+                      @click="doDevboxRegenerateAfterRevoke()"
+                    >↻ {{ t('devbox.create') }} · {{ t('action.revoke') }}</button>
+                  </div>
+                  <div v-if="dbxError" class="rtv-cred-err">{{ dbxError.text }}</div>
+
                   <div class="rtv-cred-warn">
                     <svg
                       width="16"
@@ -1783,6 +1819,8 @@ import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
+import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -1976,185 +2014,20 @@ const credExpanded = ref(false)
 const devExpanded = ref(false)
 // [DevBox 第四卡 12-02] admin 配置 devbox_relay_url 才渲染（feature flag 门控）
 const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
-const dbxExpanded = ref(false)
-const dbxBusy = ref(false)
-const dbxForm = reactive({ name: '', maxSandbox: 10 })
-const dbxResult = ref(null)
-// [12-03] 生成失败就地红字展示（配额满等确定性错误不该用转瞬即逝的 toast）。
-// 结构化：{text, url}——detail.console_url 存在时控制台字样渲染为超链接。
-const dbxError = ref(null)
-const DBX_CONSOLE_LABEL = t('devbox.console_label')
-// [DevBox 已生成态 12-03] 已持有的自动换发凭据（status 端点，无 secret）。
-// 每次展开都重查：吊销可在 Workers 卡发生，此处状态须跟得上。
-const dbxExisting = ref(null)
-// [LLM 凭据来源提示 12-04] 用户是否已配任一启用的 LLM 凭据（引擎专属/common 都算）。
-// null=查询失败不警示（false=黄底警示+去配置链接）。与 SandboxView _checkLlmCredReady 同口径
-// （/settings/llm-credentials credentials.some(enabled)）。
-const dbxLlmReady = ref(null)
-const dbxStatusBusy = ref(false)
-// [二期 12-05] 一键安装：池可用门（null=未知不干预）+ 安装进度轮询态
-// {status, host_name, device_name, failure_reason}，终态停表（spec §三-4）。
-const dbxPoolOk = ref(null)
-const dbxInstall = ref(null)
-let dbxInstallTimer = null
-function loadDevboxStatus() {
-  if (dbxStatusBusy.value) return
-  dbxStatusBusy.value = true
-  API()
-    .get('/devbox/credentials/status')
-    .then(function (d) {
-      dbxExisting.value = d && d.exists ? (d.credential || null) : null
-      dbxPoolOk.value = d ? !!d.auto_install_available : null
-    })
-    .catch(function () {
-      // 查询失败不挡表单（生成时服务端 409 闸仍兜底），只降级回生成视图
-      dbxExisting.value = null
-    })
-    .finally(function () {
-      dbxStatusBusy.value = false
-    })
-}
-function checkDbxLlmReady() {
-  // DevBox 凭据固定 scope=user（doDevboxAutoCreate 硬编码），来源即用户级凭据；
-  // 系统级 common 兜底不在此提示（属管理员语义，警示口径与 SandboxView 个人级一致）
-  dbxLlmReady.value = null
-  API()
-    .get('/settings/llm-credentials')
-    .then(function (d) {
-      dbxLlmReady.value = ((d && d.credentials) || []).some(function (r) { return r.enabled })
-    })
-    .catch(function () {
-      dbxLlmReady.value = null
-    })
-}
-watch(dbxExpanded, function (open) {
-  if (open && !dbxResult.value && !dbxInstall.value) loadDevboxStatus()
-  if (open) checkDbxLlmReady()
-  if (!open) stopDbxInstallPoll()  // 折叠即停轮询（后台任务仍在服务端跑，重展开不重启）
+const {
+  dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
+  dbxExisting, dbxLlmReady, dbxPoolOk, dbxInstall,
+  loadDevboxStatus, stopDbxInstallPoll, doDevboxAutoCreate,
+  dbxValidationState, dbxValidationLabel, doDevboxRevalidate, doDevboxRegenerateAfterRevoke,
+} = useDevboxCredentials({
+  api: () => G.API,
+  app: () => G.app,
+  t,
+  tc,
+  reload: resetPageAndReload,
+  revoke: revokeCredential,
+  devboxAutoEnabled,
 })
-// [二期 12-05] 一键安装轮询：5s 一查，终态（succeeded/failed/aborted）停表；
-// 查询失败静默续轮（网络抖动不该误报失败），组件卸载兜底停表。
-function startDbxInstallPoll(inst) {
-  dbxInstall.value = {
-    status: 'pending', host_name: (inst && inst.host_name) || '',
-    device_name: '', credential_name: '', failure_reason: '', log_excerpt: '',
-  }
-  pollDbxInstallOnce()
-  dbxInstallTimer = setInterval(pollDbxInstallOnce, 5000)
-}
-function pollDbxInstallOnce() {
-  API()
-    .get('/devbox/credentials/install-status')
-    .then(function (d) {
-      const r = d && d.record
-      if (!r) return
-      dbxInstall.value.status = r.status || 'pending'
-      dbxInstall.value.host_name = r.host_name || dbxInstall.value.host_name
-      dbxInstall.value.device_name = r.device_name || ''
-      dbxInstall.value.credential_name = r.credential_name || ''
-      dbxInstall.value.failure_reason = r.failure_reason || ''
-      dbxInstall.value.log_excerpt = r.log_excerpt || ''
-      if (r.status === 'succeeded' || r.status === 'failed' || r.status === 'aborted') {
-        stopDbxInstallPoll()
-        if (r.status === 'succeeded') {
-          app().showToast(t('devbox.install_succeeded', { name: r.credential_name || dbxResult?.name || '—' }))
-          resetPageAndReload()  // 设备/凭据列表刷新（worker 已注册为设备）
-        }
-      }
-    })
-    .catch(function () { /* 网络抖动静默续轮 */ })
-}
-function stopDbxInstallPoll(clearView) {
-  if (dbxInstallTimer) { clearInterval(dbxInstallTimer); dbxInstallTimer = null }
-  if (clearView) dbxInstall.value = null
-}
-// 卡片可见即预检（折叠态警示不依赖用户先展开）；feature flag 异步落定后触发
-watch(devboxAutoEnabled, function (on) {
-  if (on) checkDbxLlmReady()
-}, { immediate: true })
-function doDevboxAutoCreate() {
-  if (dbxBusy.value) return
-  dbxBusy.value = true
-  dbxError.value = null  // 重试前清旧错
-  API()
-    .post('/devbox/credentials', {
-      name: dbxForm.name, scope: 'user', repo_key: '',
-      max_sandboxes: (dbxForm.maxSandbox >= 1 && dbxForm.maxSandbox <= 20) ? dbxForm.maxSandbox : 10,
-    })
-    .then(function (d) {
-      // [二期 12-05] 排队成功（有健康安装机领活）→ 进一键安装轮询态，不再展示
-      // Token（token 已加密入任务，由安装机领活下发到目标机器，用户全程无感）。
-      // 未排队（池满/无机）→ 维持 Token+手动命令形态。
-      const inst = (d && d.install) || {}
-      if (inst.queued) {
-        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
-        app().showToast(t('credential.toast_generated'))
-        resetPageAndReload()
-        startDbxInstallPoll(inst)
-        return
-      }
-      // 一键安装命令 --server 用服务端权威地址（同沙箱凭据 §4.2 逻辑，简版：
-      // 缓存 5 分钟优先，未命中问 /health，失败回退 origin）——worker 装在云端机器，
-      // origin 可能是 127.0.0.1 不可达。
-      let serverUrl = G.window.location.origin
-      try {
-        const cached = JSON.parse(localStorage.getItem('grape_server_base') || 'null')
-        if (cached && cached.url && Date.now() - (cached.ts || 0) < 300000) serverUrl = cached.url
-      } catch (e) {}
-      const renderDbx = function () {
-        const token = d.token || ''
-        dbxResult.value = {
-          name: d.name, scope: d.scope, token: token,
-          relay_key_name: d.relay_key_name || '',
-          oneCmd: 'curl -fsSL ' + serverUrl + '/api/runtime/install | bash -s -- --token ' + token + ' --server ' + serverUrl,
-        }
-        // 生成成功即持有凭据：关闭结果态后再展开走「已生成」视图而非表单
-        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
-        app().showToast(t('credential.toast_generated'))
-        resetPageAndReload()  // 刷新凭据/引擎列表
-      }
-      if (serverUrl !== G.window.location.origin) {
-        renderDbx()
-        return
-      }
-      API()
-        .get('/health')
-        .then(function (h) {
-          const base = (h && h.server_base_url) || ''
-          if (base) {
-            serverUrl = base
-            try {
-              localStorage.setItem('grape_server_base', JSON.stringify({ url: base, ts: Date.now() }))
-            } catch (e) {}
-          }
-        })
-        .catch(function () {})
-        .then(renderDbx)
-    })
-    .catch(function (e) {
-      // [12-03] 失败就地红字展示（表单下方），不再用转瞬即逝的 toast——
-      // 配额满/限一枚这类确定性错误，用户需要时间读完并去平台侧处理。
-      // detail.console_url（13002 配额错）随文案携带，供超链接渲染。
-      dbxError.value = {
-        text: (e && e.message) || tc('request_failed_plain'),
-        url: (e && e.detail && e.detail.console_url) || '',
-      }
-    })
-    .finally(function () {
-      dbxBusy.value = false
-    })
-}
-const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
-const credResult = ref(null)
-// AI Devspace
-const devspaces = ref([])
-const devspaceLoading = ref(false)
-const devspaceError = ref(null)
-const devspaceAuto = ref(false)
-let devspaceTimer = null
-let grapeUsername = ''
-
-// ═══ 工具 ═══
 const API = () => G.API
 const app = () => G.app
 function t(key, vars) {
@@ -3493,6 +3366,12 @@ function doRevokeCredential(cid, force) {
     .post(url)
     .then((d) => {
       app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+// [P1-5] 吊销的是当前 DevBox 卡持有的凭据时，立即退出已生成态并回到
+      // 生成表单（否则「重新生成（先吊销）」后卡上仍显示旧凭据）。
+      if (dbxExisting.value && Number(dbxExisting.value.id) === Number(cid)) {
+        dbxExisting.value = null
+        loadDevboxStatus()
+      }
       // [DevBox 第四卡] relay Key 回收失败：模态弹窗（非 toast——清理是遗留待办，
       // 一闪而过会吞掉）。名称标识 + 跳转链接，用户清理完回来手动关闭。
       const cleanup = d && d.relay_key_cleanup
@@ -4464,6 +4343,51 @@ onBeforeUnmount(function () {
   margin-left: 4px;
   cursor: help;
 }
+/* P1-5：DevBox 凭据校验徽标（invalid 失败态显著；unknown 不得伪装可用） */
+.rtv-dbx-validation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 8px;
+}
+.rtv-dbx-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--b);
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+  background: var(--bg2, rgba(127, 127, 127, 0.08));
+  color: var(--t2);
+}
+.rtv-dbx-badge.is-valid {
+  border-color: var(--g);
+  color: var(--g);
+}
+.rtv-dbx-badge.is-invalid {
+  border-color: var(--r);
+  color: var(--r);
+  background: rgba(220, 38, 38, 0.08);
+}
+.rtv-dbx-badge.is-validating {
+  border-color: var(--rtv-warn);
+  color: var(--rtv-warn);
+}
+.rtv-dbx-badge.is-unknown,
+.rtv-dbx-badge.is-pending {
+  color: var(--t3);
+}
+.rtv-dbx-valerr {
+  color: var(--r);
+  word-break: break-all;
+}
+.rtv-dbx-regenerate {
+  white-space: nowrap;
+}
+
 .rtv-empty-guide {
   display: flex;
   flex-direction: column;

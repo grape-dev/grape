@@ -126,6 +126,19 @@ def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> st
 def claim_no_session_fail_seconds() -> int:
     """无会话判死阈值：两条回收路径共用，调用时读 env，避免 import 固化后彼此分叉。"""
     return int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
+
+
+def engine_never_started(runtime_session_id, last_message_at=None) -> bool:
+    """引擎是否**从未**启动（判死「认领无会话」的唯一口径）。
+
+    判据是两条同时成立：会话 id 为空 **且** 该任务从未产生过任何 task_messages。
+    只看「最近 N 秒无消息」会把长工具调用/长推理的静默窗口当成「引擎没起来」：
+    2026-12-24 devbox 全链实测，coding/qa 各因 3~4 分钟静默被误杀，而两个任务
+    当时都已上报上百条消息（引擎显然在跑）。有消息 = 引擎拉起过的实证，静默回收
+    交给普通孤儿/僵死路径，不再落「引擎启动失败」终态。
+    """
+    return (not str(runtime_session_id or "").strip()) \
+        and not str(last_message_at or "").strip()
 # Issue #6745：无进展挂起是独立失败形态——original task 无错误证据、事件仍在活跃时
 # 被判死，不能笼统归 ProcessExitError；error_kind 提供与 error_type 并行的机器可读码。
 NO_PROGRESS_HANG = "NoProgressHang"
@@ -1270,6 +1283,28 @@ def parse_failure_info(raw) -> dict:
         if _engines:
             out["engines"] = _engines
     return out
+
+
+# 事件行读侧口径：completed 优先。任务可能先失败、再（晚到 complete）成功；
+# 失败归因若继续挂在 completed 行上，UI / 统计 / finish_reason 会把已完成任务
+# 显示成失败态。失败归因只对 failed/terminated 终态有效，completed/cancelled
+# 行只保留完成证据类字段（完成证据/待复核/超时结论）；历史失败明细仍能在
+# events 行（失败事件本身、agent_logs）里查到，不因读侧过滤而丢失。
+_FAILURE_ATTRIBUTION_STATUSES = frozenset({"failed", "terminated"})
+_COMPLETION_EVIDENCE_KEYS = frozenset({
+    "completion_evidence", "completion_reason", "pending_recheck",
+    "exit_code_ignored_with_completion_evidence", "awaiting_verify",
+})
+
+
+def failure_info_for_status(status, raw) -> dict:
+    """按事件终态读 failure_info：completed 行不得展示失败态。"""
+    info = parse_failure_info(raw)
+    if not isinstance(info, dict):
+        return {}
+    if str(status or "").strip().lower() in _FAILURE_ATTRIBUTION_STATUSES:
+        return info
+    return {k: v for k, v in info.items() if k in _COMPLETION_EVIDENCE_KEYS}
 
 
 def finalize_failure_info(raw, *, result: str = "", exit_code=None,

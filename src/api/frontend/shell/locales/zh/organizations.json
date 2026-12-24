@@ -152,8 +152,6 @@
     "username_placeholder": "输入用户名搜索（如 songspace）",
     "role_label": "角色",
     "role_owner": "组织所有者",
-    "role_admin": "组织管理员",
-    "role_member": "组织成员",
     "permission_settings": "权限设置",
     "member_permissions": "权限",
     "transfer_owner": "转移所有权",

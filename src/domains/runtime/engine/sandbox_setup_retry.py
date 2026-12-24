@@ -15,9 +15,16 @@ REASON_NO_MORE_RESOURCE = "no_more_resource"
 REASON_QUOTA_EXCEEDED = "quota_exceeded"
 REASON_USER_CONFIG = "user_config"
 REASON_OTHER = "other"
+#provider 作用域的模板失效（平台已删模板 / 绑定停用）。不是任务配置错误：
+#任务应换一个就绪引擎重试，且该 provider 必须收敛出候选（）。
+REASON_PROVIDER_TEMPLATE = "provider_template_unavailable"
+#provider 锚任务 fail-closed（provider 未注册/未配置/health 失败/endpoint 被拒）。
+#与 agents/sandbox/errors.py 的 SandboxProviderUnavailable.code 对齐。
+REASON_PROVIDER_UNAVAILABLE = "provider_unavailable"
 
-#: 可重试 reason（平台容量/配额类：瞬时，等待资源回收即可）
-RETRYABLE_REASONS = (REASON_NO_MORE_RESOURCE, REASON_QUOTA_EXCEEDED)
+#可重试 reason（平台容量/配额类：瞬时，等待资源回收即可；provider 不可用：换健康引擎）
+RETRYABLE_REASONS = (REASON_NO_MORE_RESOURCE, REASON_QUOTA_EXCEEDED,
+                     REASON_PROVIDER_UNAVAILABLE)
 
 
 STATS_CODE = "SANDBOX_SETUP_STATS"
@@ -26,15 +33,15 @@ EXHAUSTED_CODE = "SANDBOX_SETUP_RETRY_EXHAUSTED"
 METRIC_LOG_TAG = "[SANDBOX_SETUP_METRIC]"
 ALERT_LOG_TAG = "[SANDBOX_SETUP_ALERT]"
 
-#: worker 侧失败文案里的机器可读 reason 标记（server 侧 parse_setup_reason 消费）
+#worker 侧失败文案里的机器可读 reason 标记（server 侧 parse_setup_reason 消费）
 _REASON_TAG_RE = re.compile(r"\[reason=([a-z_]+)\]")
 _RETRY_EXHAUSTED_TAG = "[retry_exhausted]"
 
-#: 默认退避梯度（秒）。engine-probe 批内 3/8/15 是另一条链路，不共用、不叠加。
+#默认退避梯度（秒）。engine-probe 批内 3/8/15 是另一条链路，不共用、不叠加。
 DEFAULT_BACKOFFS = (5, 15, 45)
 
-#: user_config（不可重试）：模板不存在 / 凭据缺失或失效 / 鉴权失败。
-#: 但绝不能因为文本里带 "resource" 就被误判成可重试。
+#user_config（不可重试）：模板不存在 / 凭据缺失或失效 / 鉴权失败。
+#但绝不能因为文本里带 "resource" 就被误判成可重试。
 
 _USER_CONFIG_RE = re.compile(
     r"template[\s\S]{0,40}(not\s*found|does\s*not\s*exist|不存在|missing)"
@@ -52,7 +59,7 @@ _NO_MORE_RESOURCE_RE = re.compile(
     re.I,
 )
 
-#: quota_exceeded：平台配额类（与 provider 级 max_sandboxes 流控解耦）。
+#quota_exceeded：平台配额类（与 provider 级 max_sandboxes 流控解耦）。
 _QUOTA_RE = re.compile(
     r"quota[\s\S]{0,30}(exceeded|exhausted|insufficient|limit|full)"
     r"|(exceeded|exhausted|insufficient)[\s\S]{0,20}quota",
@@ -60,8 +67,38 @@ _QUOTA_RE = re.compile(
 )
 
 
+#provider 模板失效（平台侧删除/不可见）。优先于 user_config：模板缺失归因到
+#provider 作用域，由调度换引擎，而不是把任务判成「用户配置错误」直接失败。
+_PROVIDER_TEMPLATE_RE = re.compile(
+    r"provider\s*template\s*unavailable"
+    r"|template[\s\S]{0,80}(not\s*found|does\s*not\s*exist|no\s*such|不存在|缺失|missing)"
+    r"|no\s*such\s*template",
+    re.I,
+)
+
+
+def _is_provider_unavailable(error: Any, text: str) -> bool:
+    try:
+        from src.domains.runtime.agents.sandbox.errors import SandboxProviderUnavailable
+        if isinstance(error, SandboxProviderUnavailable):
+            return True
+    except Exception as _ie:  # noqa: BLE001 - 局部导入失败（循环/裁剪部署）退回文案判定
+        log.warning(f"sandbox provider errors import failed, fallback to text: {_ie}")
+    #文案兜底：异常类型经字符串化传输丢失时，靠稳定 code 标记识别。
+    return bool(text) and "provider_unavailable" in text.lower()
+
+
 def classify_setup_error(error: Any) -> Dict[str, Any]:
     _txt = str(error or "")
+    #fail-closed：有 provider 锚的任务云沙箱不可用不是任务配置错误——回池换一个
+    #健康引擎即可继续，必须可重试（与 SandboxProviderConfigError 同一语义）。
+    #类型优先（errors.SandboxProviderUnavailable.code），文案 code 标记只作兜底。
+    if _is_provider_unavailable(error, _txt):
+        return {"reason": REASON_PROVIDER_UNAVAILABLE, "retryable": True,
+                "matched": "provider_unavailable"}
+    if _txt and _PROVIDER_TEMPLATE_RE.search(_txt):
+        return {"reason": REASON_PROVIDER_TEMPLATE, "retryable": True,
+                "matched": "provider_template_unavailable"}
     if _txt and _USER_CONFIG_RE.search(_txt):
         return {"reason": REASON_USER_CONFIG, "retryable": False, "matched": "user_config"}
     if _txt and _NO_MORE_RESOURCE_RE.search(_txt):
@@ -121,9 +158,9 @@ def backoff_for(attempt: int) -> int:
     return ladder[idx]
 
 
-#: 预检 max_sandboxes 脏值/缺失兜底（不能当「恒满」，否则每次预检都回队 → 无限排队）。
-#: 临时默认（env 可覆盖，登记于 docs/issue-4449/spec.md §5）
-#: <undecided: 需 provider 配额分布测量定兜底值>
+#预检 max_sandboxes 脏值/缺失兜底（不能当「恒满」，否则每次预检都回队 → 无限排队）。
+#临时默认（env 可覆盖，登记于 docs/issue-4449/spec.md §5）
+#<undecided: 需 provider 配额分布测量定兜底值>
 
 def _env_int(name: str, default: int, lo: int = 1) -> int:
     try:
@@ -469,6 +506,83 @@ def _notify_retry(task_id: str, attempt: int, reason: str, delay: int) -> None:
         log.warning(f"sandbox_setup_retry: notify retry failed for {task_id}: {e}")
 
 
+def provider_template_retry_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("SANDBOX_PROVIDER_TEMPLATE_RETRY_LIMIT", "2")))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _provider_template_context(task: Optional[dict]) -> tuple:
+    """task → (provider_id, engine_type, template_id)。读 mgmt 运行时行派生。"""
+    _rid = 0
+    try:
+        _rid = int((task or {}).get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        _rid = 0
+    if _rid <= 0:
+        return ("", "", "")
+    try:
+        from src.domains.runtime.public import engine_provider_template
+        return tuple(engine_provider_template(_rid) or ("", "", ""))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sandbox_setup_retry: provider template resolve failed "
+                    f"(runtime={_rid}): {e}")
+        return ("", "", "")
+
+
+def _handle_provider_template_failure(task_id: str, task: Optional[dict],
+                                      error: Any) -> str:
+    """provider 模板失效：收敛该 provider 的模板/绑定 → 回池换引擎重试。
+
+    Issue #24：失效模板不再按 user_config 把任务判死，也不再让该 provider 继续
+    作为次副本被调度（收敛后 claim 侧模板闸门会跳过它）。
+    """
+    _pid, _eng, _tid = _provider_template_context(task)
+    if _pid and _tid:
+        try:
+            from src.domains.contracts.sandbox_registry_contract import sandbox_template_unavailable
+            _n = sandbox_template_unavailable(_pid, _tid, str(error))
+            log.warning(f"sandbox_setup_retry: provider template converged "
+                        f"(provider={_pid} template={_tid} rows={_n})")
+        except Exception as e:  # noqa: BLE001 - 收敛失败仍要回队换引擎
+            log.warning(f"sandbox_setup_retry: provider template converge failed "
+                        f"(provider={_pid} template={_tid}): {e}")
+    _used = 0
+    try:
+        _used = int((task or {}).get("attempts") or 0)
+    except (TypeError, ValueError):
+        _used = 0
+    _limit = provider_template_retry_limit()
+    if _used >= _limit:
+        record_setup_failure(task_id, reason=REASON_PROVIDER_TEMPLATE,
+                             provider=_pid or "", error=str(error), retryable=True,
+                             exhausted=True)
+        log.error(f"{ALERT_LOG_TAG} task {task_id} provider template unavailable "
+                  f"retry exhausted (provider={_pid or '-'} template={_tid or '-'} "
+                  f"attempts={_used}/{_limit}) — 无就绪引擎可用，需修复模板绑定")
+        return "exhausted"
+    record_setup_failure(task_id, reason=REASON_PROVIDER_TEMPLATE,
+                         provider=_pid or "", error=str(error), retryable=True,
+                         retry_scheduled=True)
+    # 立即回池（不排退避 Timer）：失效 provider 已收敛，换一个就绪引擎即可继续。
+    _requeue_for_retry(task_id, REASON_PROVIDER_TEMPLATE, _used + 1)
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_tasks SET attempts=COALESCE(attempts,0)+1 "
+                      "WHERE id=?", (task_id,))
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 计数失败只留痕，上限判断退化不影响正确性
+        log.warning(f"sandbox_setup_retry: provider template attempts bump failed "
+                    f"{task_id}: {e}")
+    log.info(f"sandbox_setup_retry: task {task_id} provider template unavailable "
+             f"(provider={_pid or '-'} template={_tid or '-'}) → requeued to pool "
+             f"(attempt {_used + 1}/{_limit})")
+    return "requeued"
+
+
 def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
                         exit_code: int = -1) -> Optional[str]:
     reason = parse_setup_reason(error)
@@ -491,6 +605,11 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
         except Exception:
             _provider = ""
 
+    if reason == REASON_PROVIDER_TEMPLATE:
+        return _handle_provider_template_failure(task_id, task, error)
+
+    #provider_unavailable 也在名单内：fail-closed 的 provider 不可用按退避回队换引擎，
+    #绝不能落到下面「不可重试 → 判死」分支（provider 作用域不得判死任务）。
     retryable = reason in RETRYABLE_REASONS
     if not retryable:
         stats = record_setup_failure(task_id, reason=reason, provider=_provider,

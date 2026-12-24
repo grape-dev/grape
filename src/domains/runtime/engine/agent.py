@@ -7185,6 +7185,19 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
     from src.domains.runtime.agents.termination_attribution import (
         begin_upgrade_window, end_upgrade_window)
     begin_upgrade_window()
+    # Worker -> mgmt may be HTTPS; curl for bootstrap/download must trust the
+    # same CA as RuntimeClient. RUNTIME_TLS_INSECURE is test-only.
+    # Single trust-chain helper shared with the machine-pool pull worker
+    # self-upgrade (src/kernel/upgrade_trust.py): no second copy of the CA/env
+    # resolution.
+    from src.kernel.upgrade_trust import (
+        ca_bundle_path, curl_tls_args, expected_sha256 as _trust_sha256,
+        insecure_tls_allowed, verify_sha256_file,
+    )
+    _ca = ca_bundle_path()
+    _insecure = insecure_tls_allowed()
+    _curl_tls = curl_tls_args()
+
     fd, tmp_script = tempfile.mkstemp(suffix=suffix)
     try:
         os.close(fd)
@@ -7207,12 +7220,25 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         else:
             r = await asyncio.to_thread(
                 subprocess.run,
-                ["curl", "-fsSL", "--connect-timeout", "15", install_script_url, "-o", tmp_script],
+                ["curl", "-fsSL", "--connect-timeout", "15"] + _curl_tls +
+                [install_script_url, "-o", tmp_script],
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
             )
         if r.returncode != 0:
             log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
             return False
+
+        # Optional integrity pin for the downloaded install script. A full
+        # package signature needs a server-side artifact manifest; this gate
+        # stops an unsigned/mismatched script before it runs.
+        _expect = _trust_sha256("CLOUD_WORKER_UPGRADE_INSTALL_SHA256")
+        if _expect:
+            _matched, _actual = verify_sha256_file(tmp_script, _expect)
+            if not _matched:
+                log.error(f"Auto-upgrade: install script sha256 mismatch "
+                          f"expected={_expect} actual={_actual}; refusing to run")
+                return False
+            log.info("Auto-upgrade: install script sha256 verified")
 
         _install_dir = _own_install_dir()
 
@@ -7223,6 +7249,11 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
 
         _upgrade_env = strip_keyring_local_admin_env()
         _upgrade_env["TOKEN"] = token
+        if _ca:
+            _upgrade_env["CURL_CA_BUNDLE"] = _ca
+            _upgrade_env["SSL_CERT_FILE"] = _ca
+        elif _insecure:
+            _upgrade_env["CURL_CA_BUNDLE"] = ""
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")

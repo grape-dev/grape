@@ -1632,6 +1632,11 @@ def latest_qa_event(repo_key: str, issue_number) -> dict | None:
         # Issue #6133：扩展列 seq,status,result,summary,structured_output,
         # exit_code,duration,failure_info；旧库回退到 5/4 列时按长度兜底。
         _failure_info = _fail_info(_row[7]) if len(_row) > 7 and _row[7] else {}
+        if _failure_info and str(_row[1] or "").strip().lower() not in (
+                "failed", "terminated"):
+            from src.domains.runtime.agents.failure_info import (
+                failure_info_for_status)
+            _failure_info = failure_info_for_status(_row[1], _row[7])
         # Issue #6585：完整查询在末尾追加 payload，用于取被审 head；旧库回退查询
         # 无该列时留空，由合入门禁按 stale-unknown 放行。
         _reviewed_head = ""
@@ -2633,6 +2638,85 @@ def evaluate_qa_conclusion(status: str, text: str,
     return {"verdict": _verdict, "infra": None, "source": _source,
             "hit_terms": _hits,
             "mustfix_unresolved": _mustfix, "mustfix_summary": _mustfix_summary}
+
+
+# 派发门禁的 QA 证据口径。QA 会话跑在隔离工作区/沙箱里，它的「运行中」事件和
+# 被静默超时回收的失败事件里，result 往往是 worker 进度快照或心跳占位文本；
+# 这些文本不是 QA 的审查结论，读它会把「任务还在跑」误判成 verdict=fail，
+# 于是同一个 PR 被一轮轮重复派发 coding 整改。所以派发门禁只承认两类证据：
+# 终态事件，以及 QA 自己写下的结构化 verdict 字段。
+_QA_DISPATCH_CONCLUSIVE_STATUSES = frozenset(
+    {"completed", "success", "succeeded", *_SKIPPED_STATUSES})
+_QA_DISPATCH_FAILURE_STATUSES = frozenset(
+    {"failed", "failure", "error", "cancelled", "canceled", "superseded",
+     "terminated", "timeout_failed"})
+_QA_DISPATCH_TERMINAL_STATUSES = (_QA_DISPATCH_CONCLUSIVE_STATUSES
+                                  | _QA_DISPATCH_FAILURE_STATUSES)
+
+
+def _structured_verdict_of(structured) -> str:
+    """结构化 verdict 字段（verdict/qa_verdict/result_verdict）归一后的取值。"""
+    if not isinstance(structured, dict):
+        return ""
+    for _key in _STRUCTURED_VERDICT_KEYS:
+        _verdict = _normalize_verdict_token(structured.get(_key))
+        if _verdict:
+            return _verdict
+    return ""
+
+
+def evaluate_dispatch_qa_conclusion(status: str, text: str,
+                                    structured: dict | None = None,
+                                    failure_info: dict | None = None,
+                                    exit_code=None, duration=None) -> dict:
+    """QA 派发门禁的结论判定：终态事件 + 结构化 verdict 才可驱动 coding 派发。
+
+    在 :func:`evaluate_qa_conclusion` 之上加一层证据约束，返回字段另含
+    ``conclusive`` / ``basis``：
+
+    - 非终态事件（running/queued/...）：``conclusive=False``。任务还在跑，
+      调用方必须等待或重试，不得据事件文本派发整改；
+    - 失败会话（failed/cancelled/...）：只承认 QA 自己写下的结构化 verdict；
+      没有时 ``conclusive=False``（文本可能只是进度快照/心跳），但结构化
+      failure 证明是基础设施中断时仍归一为 ``infra_error``（可重试）；
+    - completed/skipped：沿用既有归一口径（结论文本本来就是 QA 的产出）。
+    """
+    _st = (status or "").strip().lower()
+    if _st not in _QA_DISPATCH_TERMINAL_STATUSES:
+        return {"verdict": "unknown", "infra": None, "source": "status",
+                "hit_terms": [], "mustfix_unresolved": 0, "mustfix_summary": "",
+                "conclusive": False,
+                "basis": f"status={_st or '-'} is not a terminal QA event"}
+    if _st in _QA_DISPATCH_FAILURE_STATUSES:
+        _verdict = _structured_verdict_of(structured)
+        if _verdict:
+            return {"verdict": _verdict, "infra": None, "source": "structured",
+                    "hit_terms": [], "mustfix_unresolved": 0,
+                    "mustfix_summary": "", "conclusive": True, "basis": ""}
+        _infra = detect_qa_infra_termination(
+            status, "", structured=structured, failure_info=failure_info,
+            exit_code=exit_code, duration=duration)
+        if _infra.get("policy_blocked"):
+            return {"verdict": QA_VERDICT_POLICY_BLOCKED, "infra": None,
+                    "source": "policy", "hit_terms": [],
+                    "mustfix_unresolved": 0, "mustfix_summary": "",
+                    "conclusive": True, "basis": ""}
+        if _infra.get("infra") and not _qa_has_review_finding(structured, ""):
+            return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra,
+                    "source": "infra", "hit_terms": [],
+                    "mustfix_unresolved": 0, "mustfix_summary": "",
+                    "conclusive": True, "basis": ""}
+        return {"verdict": "unknown", "infra": None,
+                "source": "no_structured_verdict", "hit_terms": [],
+                "mustfix_unresolved": 0, "mustfix_summary": "",
+                "conclusive": False,
+                "basis": (f"status={_st} terminal failure session has no "
+                          "structured verdict")}
+    _result = evaluate_qa_conclusion(
+        status, text, structured=structured, failure_info=failure_info,
+        exit_code=exit_code, duration=duration)
+    _result.update(conclusive=True, basis="")
+    return _result
 
 
 def _verdict_consistent_reason(verdict: str, text: str) -> str:

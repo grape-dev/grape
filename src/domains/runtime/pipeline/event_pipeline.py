@@ -5540,6 +5540,15 @@ def _stage_normalize(state):
             state.evt["repository"] = from_repo_key(state.repo_key)
     except Exception as e:
         log.warning(f"run_pipeline canonicalize repo_key failed (repo_key={state.repo_key!r}): {e}")
+    if state.replay and state.repo_key_override and not state.evt.get("repository"):
+        # 重派回放：事件行已带权威 repo_key，但历史 raw payload 可能缺 repository。
+        # 不补会让 run_pipeline 在路由前直接 skip（repository=''），重派空转无派发。
+        try:
+            _bare = from_repo_key(state.repo_key)
+            if _bare and "/" in _bare:
+                state.evt["repository"] = _bare
+        except Exception as _rbe:
+            log.warning(f"run_pipeline replay repository fill failed: {_rbe}")
     if not _normalize_account(state.account):
         state.evt["account"] = resolve_actor_account(state.evt, state.repo_key)
     state.event_type = state.evt.get("type", "unknown")
