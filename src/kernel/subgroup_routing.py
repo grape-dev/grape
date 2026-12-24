@@ -19,8 +19,9 @@ from starlette.routing import Match
 
 _log = logging.getLogger("devops-bot")
 
-_PATH_DECISIONS: dict[tuple[str, str], tuple[float, bool]] = {}
+_PATH_DECISIONS: dict[tuple[object, ...], tuple[float, bool]] = {}
 _PATH_DECISIONS_LOCK = threading.Lock()
+_PATH_DECISIONS_MAX = 1024
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
 _ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
 # 仓库路径投影由 mgmt.public 注册（A11：kernel 不直读 mgmt 归属表）。
@@ -215,20 +216,51 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     return True
 
 
+def _decision_cache_key(candidate: str, raw_path: str) -> tuple[object, ...]:
+    """稳定缓存键：候选仓库路径 + 相对路径形状（动态 issue/PR 号归一）。"""
+    cparts = candidate.split("/") if candidate else []
+    parts = raw_path.split("/") if raw_path else []
+    suffix: tuple[str, ...] = ()
+    for idx in range(len(parts) - len(cparts), -1, -1):
+        if cparts and parts[idx:idx + len(cparts)] == cparts:
+            suffix = tuple(
+                "#" if _ISSUE_LIKE_IDENT_RE.match(seg) else seg
+                for seg in parts[idx + len(cparts):]
+            )
+            break
+    return (candidate, suffix)
+
+
+def _prune_decisions_locked(now: float, ttl: float) -> None:
+    expired = [k for k, (at, _d) in _PATH_DECISIONS.items() if now - at >= ttl]
+    for k in expired:
+        _PATH_DECISIONS.pop(k, None)
+    while len(_PATH_DECISIONS) >= _PATH_DECISIONS_MAX:
+        oldest = min(_PATH_DECISIONS, key=lambda k: _PATH_DECISIONS[k][0])
+        _PATH_DECISIONS.pop(oldest, None)
+
+
 def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]:
     ttl = _managed_paths_ttl()
     if ttl <= 0:
         return _decide_from_related(candidate, raw_path)
-    key = (candidate, raw_path)
+    key = _decision_cache_key(candidate, raw_path)
     now = time.monotonic()
     with _PATH_DECISIONS_LOCK:
         entry = _PATH_DECISIONS.get(key)
         if entry is not None and now - entry[0] < ttl:
             return entry[1], True
-        decision, lookup_ok = _decide_from_related(candidate, raw_path)
-        if decision is not None and lookup_ok:
-            _PATH_DECISIONS[key] = (time.monotonic(), decision)
-        return decision, lookup_ok
+    # DB 查询必须在全局缓存锁外执行，避免所有路由匹配串行化。
+    decision, lookup_ok = _decide_from_related(candidate, raw_path)
+    if decision is not None and lookup_ok:
+        with _PATH_DECISIONS_LOCK:
+            now2 = time.monotonic()
+            entry = _PATH_DECISIONS.get(key)
+            if entry is not None and now2 - entry[0] < ttl:
+                return entry[1], True
+            _prune_decisions_locked(now2, ttl)
+            _PATH_DECISIONS[key] = (now2, decision)
+    return decision, lookup_ok
 
 
 def _decide_from_related(candidate: str, raw_path: str) -> tuple[bool | None, bool]:

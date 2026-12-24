@@ -323,6 +323,10 @@ def test_provider_token_authority_overrides_repo_key_hint(private_card):
     ) == "gitlab-imom"
 
 
+# 钉住子组写端点的路由变体总数：新增/删除写路由时需同步确认，防路由缺失被静默放过。
+EXPECTED_SUBGROUP_WRITE_VARIANTS = 60
+
+
 def test_all_subgroup_write_route_variants_match():
     import re
     from fastapi.routing import APIRoute
@@ -351,7 +355,7 @@ def test_all_subgroup_write_route_variants_match():
             if not methods or not any(m != "GET" for m in methods):
                 continue
             variants.append((route, path, methods))
-    assert len(variants) == 60
+    assert len(variants) == EXPECTED_SUBGROUP_WRITE_VARIANTS
     from src.api.main import app
     from fastapi.testclient import TestClient
     client = TestClient(app)
