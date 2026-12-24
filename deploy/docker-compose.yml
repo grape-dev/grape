@@ -278,6 +278,36 @@ services:
       retries: 3
       start_period: 30s
 
+  # Issue #6680：栈内应用日志采集（beta 30 天零条的结构性补口）。
+  # 四容器 json-file 日志没有任何采集路径——外层 alloy 只读宿主机文件。
+  # 这里经 docker socket 直读容器日志，打 env/service_name 标签后推 LGTM Loki；
+  # 采集配置见 alloy-config.compose.alloy（与宿主机四进程版 alloy-config.alloy 互不通用）。
+  alloy:
+    image: grafana/alloy:v1.5.1
+    container_name: grape-alloy
+    depends_on:
+      - grape-server
+      - grape-event-server
+      - grape-worker-server
+      - grape-insight-server
+      - nginx
+    # GRAPE_ENV/GRAPE_JOB/GRAPE_LOKI_URL 统一经栈级 ../.env 注入（与其余服务同一口径）；
+    # 不在 environment 插值——插值只读 deploy/.env 且 environment 优先级高于 env_file，
+    # 挂两处时栈级覆盖值会被插值默认覆盖（Issue #6680 复审修正）。beta 缺省由
+    # alloy-config.compose.alloy 内的 coalesce 回落。
+    env_file:
+      - path: ../.env
+        required: false
+    volumes:
+      - ./alloy-config.compose.alloy:/etc/alloy/config.alloy:ro
+      # 发现与直读都走 socket；容器目录只读挂载兜底（json-file 轮转排查/未来切文件直读）
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+
 volumes:
   grape-data:
   grape-audit:

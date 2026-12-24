@@ -424,6 +424,90 @@ LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --chec
 `GrapeDbLockBackgroundSlowHoldLogs`（`deploy/loki-rules.yml`，grape-lifecycle 组）是本现象
 **唯一真源**，阈值/窗口只改这一处；aliyun 侧 loki-rules 的同名规则与它保持一致。不要为本现象
 另加第二条规则：同现象同阈值的两条规则只会产生重复告警。
+## 日志采集链路与 Loki 自检（Issue #6680）
+
+背景：beta（compose 拓扑）四个应用容器日志曾在 Loki 静默 30 天——栈内无任何采集路径，
+而外围 alloy 只读宿主机文件，看板/告警呈「无数据」而非「不健康」。每种拓扑的
+应用日志链路必须有主，验收必须用 curl 打到 Loki 确认，不能只看采集器进程在跑。
+
+### 各拓扑链路
+
+| 拓扑 | 配置 | 应用日志来源 | Loki 标签口径 |
+|---|---|---|---|
+| compose（beta，master-005-x） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
+| 四进程（宿主机 systemd） | `alloy-config.alloy` | `/tmp/grape-{mgmt,event,worker,insight}.log` + `/var/log/nginx/*.log`（`local.file_match` + `loki.source.file`） | `job`/`host`；断流告警依赖部署侧注入的 `env`/`service_name` |
+| cluster | 同四进程（端口整体 +1） | 同上 | 同上 |
+
+- compose 拓扑的 alloy 服务在 `docker-compose.yml` 内（挂 docker socket 与
+  `/var/lib/docker/containers` 均 `:ro`）。`GRAPE_ENV`/`GRAPE_JOB`/`GRAPE_LOKI_URL`
+  经栈级 `../.env` 注入（与四个应用服务同一 `env_file` 口径；beta 网段默认
+  `http://172.16.12.78:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
+  prod 网段等覆盖值写在栈级 `../.env`，不要写 compose 文件旁的 `deploy/.env`：
+  后者只参与 compose 插值，alloy 的覆盖路径是前者。
+- 两份 alloy 配置互不通用：compose 版不要挂到宿主机、宿主机版不要挂进容器栈。
+- json-file 轮转（`max-size 50m × 3`）对 socket 直读无影响（Docker API 跟随容器生命周期），
+  采集延迟为秒级。
+
+### curl 自检（部署后必须逐条跑，非 0 流才算过）
+
+```bash
+LOKI=http://172.16.12.78:3100   # 按环境替换；beta 网段即此默认
+
+# 1) 应用日志最近 1h 每服务新增行数——四个 service_name 均应为正数
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum by (env, service_name)(count_over_time({env="beta", service_name=~"grape-(mgmt|event|worker|insight)"}[1h]))' \
+  | python3 -m json.tool
+
+# 2) 逐服务确认流存在（应看到 stream 非空）
+curl -sG "$LOKI/loki/api/v1/query_range" --data-urlencode \
+  'query={env="beta", service_name="grape-mgmt"}' \
+  --data-urlencode "since=1h" | python3 -m json.tool
+
+# 3) 网关流（对照组，beta 一直有流）
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum(count_over_time({env="beta", service_name="nginx-gateway"}[1h]))' \
+  | python3 -m json.tool
+```
+
+判读：第 1 条结果 `result` 为空数组或某 `service_name` 缺行 = 该组合断流，先查
+`docker logs grape-alloy` 与 compose 环境变量，再按下方告警口径处置。
+
+### 断流告警（触发/恢复验证）
+
+`deploy/grafana/alerts/alerts-grape-logstream.json`：Grafana 统一告警（Loki 数据源，
+经 `import-dashboards.sh` 幂等导入），表达式为 beta/prod × 四服务的
+`absent_over_time({env=…, service_name=…}[10m])` 并集：
+
+- 连续 10 分钟无新增行 → 触发 `P2`，告警实例自带 `(env, service_name)`；
+- 全部正常流动 → 查询无序列 → `noDataState=OK`（无数据 ≠ 断流，两者显式区分）；
+- 查询失败（Loki 不可达等）→ `execErrState=Alerting`，不允许静默成 OK；
+- `for: 2m` 抑抖动，实际检测时延约 12 分钟。
+
+前置条件与覆盖范围：
+
+- **prod 标签注入是前置条件**：beta/prod 组合中的 `env`/`service_name` 标签由采集侧
+  （compose：alloy 容器；四进程：部署侧）注入，本仓只钉死 beta。prod 上线前必须先确认
+  prod 标签已在流上——注入缺失时 `absent_over_time({env="prod", …})` 恒为 1，四条 prod
+  组合会**永久误报**（把「没有 prod 流」当成断流）。自检命令把 `env="beta"` 换成
+  `env="prod"` 逐条跑过再开告警。
+- **网关不纳入断流告警**（有意取舍）：`nginx-gateway` 已有独立的入口 5xx /
+  `nginx_upstream_502_total` 等指标告警覆盖健康面，日志断流只盯四个应用服务。
+
+验证步骤：
+
+```bash
+# 1) 导入/核对规则（--check 只查不写）
+bash deploy/grafana/import-dashboards.sh --check
+
+# 2) 触发：停采某服务（compose 拓扑：docker stop grape-alloy 或改错 GRAPE_LOKI_URL；
+#    四进程：mv /tmp/grape-mgmt.log && touch /tmp/grape-mgmt.log）
+#    预期 ~12 分钟后「应用日志断流」对 (env, service_name) 触发
+
+# 3) 恢复：恢复采集路径，规则自动转 OK（无需手工 ack）
+```
+
+新增环境/服务名时须同步扩展 absent_over_time 组合，否则断流检测不覆盖新组合。
+
 
 ## 网关发布窗口优雅摘流（Issue #3847）
 

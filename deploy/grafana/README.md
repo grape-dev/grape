@@ -41,7 +41,7 @@ GRAFANA_URL=http://<sibling-host>:3000 LOKI_URL=http://<loki-host>:3100 \
 
 ## 告警规则
 
-`alerts/alerts-grape-sre.json` 是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
+`alerts/alerts-grape-sre.json` 与 `alerts/alerts-grape-logstream.json`（Issue #6680 应用日志断流）是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
 `import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改。
 
 这里原则上**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值。
@@ -58,6 +58,7 @@ Issue #6686 起允许两类例外，都登记退出条件：
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
 | `GrapeWorkerTmpUsageHigh` | `max by (host)(grape_node_tmp_used_ratio) > 0.85` | 10m | warning | 兜底（Issue #6686）：15 台 worker /tmp >85% 曾完全无告警（`alerts.yml` 未进生产 `rule_files`）。0.85 是 0.8/0.9 两档之间的兜底档；退出条件：`alerts.yml` 进入生产加载路径后删除本条 |
 | `GrapeAlertRuleSetIncomplete` | `sum(prometheus_rule_group_rules{rule_group=~"grape-(business\|gateway)"}) or vector(0) < 1` | 10m | warning | 元告警（Issue #6686）：`alerts.yml` 的两个规则组未被 Prometheus 加载（或自监控抓取缺失、无法证明已加载）时 firing，见下「必载 alertname 自检」 |
+| 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 本行 `execErrState=Alerting` 为有意设计（Loki 查询失败不得读作健康），与同表其余规则的 execErrState=OK 相反；网关不纳入（有独立指标，取舍见 `deploy/README.md`）；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |
 
 任务卡死、任务队列积压、任务失败率、DB 连接池使用率、DB 中断连接这五条已经在 `deploy/alerts.yml` 里，
 **不要在这里复制一份**（同一指标两套阈值必然漂移）。`alerts.yml` 没被加载的环境，按它的头部注释启用：
