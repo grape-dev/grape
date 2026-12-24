@@ -1573,7 +1573,11 @@ function loadEngineMeta() {
       var platforms = (d && d.platforms) || [];
       window.platformSetCatalog(platforms);
       return platforms;
-    }).catch(function() { return []; });
+    }).catch(function(err) {
+      // 平台目录加载失败时显式降级为空目录，交由后端权威判定绑定态。
+      if (typeof console !== 'undefined' && console.warn) console.warn('[vcs-catalog] load failed', err);
+      return [];
+    });
   }
 
   // 口径统一：前端粗判只认「仓库平台绑定」（平台卡目录内 provider）——

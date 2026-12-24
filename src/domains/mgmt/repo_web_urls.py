@@ -47,9 +47,6 @@ def repo_url(repo_key: str) -> str:
     return f"{_scheme(provider)}://{host}/{owner}/{name}"
 
 
-web_root_url = repo_url
-
-
 def issue_path_segment(repo_key: str) -> str:
     """Issue 路径段：GitLab 方言带 `/-/`，其余平台为 `issues`。"""
     provider, _owner, _name = parse_repo_key(str(repo_key or ""))

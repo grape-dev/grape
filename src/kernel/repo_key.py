@@ -993,8 +993,8 @@ def _scheme_for_provider(provider: str) -> str:
             scheme = str(getattr(card, "scheme", "") or "").strip().lower()
             if scheme in ("http", "https"):
                 return scheme
-    except Exception:
-        pass
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("repo_key scheme lookup degraded provider=%r: %s", provider, exc)
     return "https"
 
 
@@ -1003,8 +1003,8 @@ def _dialect_of(provider: str) -> str:
         card = _vcs_cards.get_platform_card(provider)
         if card is not None:
             return card.dialect
-    except Exception:
-        pass
+    except (KeyError, LookupError, RuntimeError, ValueError, TypeError) as exc:
+        _log.warning("repo_key dialect lookup degraded provider=%r: %s", provider, exc)
     # D44/S65：方言回退=映射表（数据非分支）
     return _DIALECT_FALLBACK.get(provider or "", "github")
 
