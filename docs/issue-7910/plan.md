@@ -7,3 +7,7 @@
 - 前端：`platformRepoUrl` 仅覆盖内置平台；视图优先消费后端 `web_url`，未命中返回空/不渲染错误链接。
 - 子组路由：`src/kernel/subgroup_routing.py` 统一为含 `/{owner}/{repo}`（或 `{repo_name}`）的路由追加 `/{owner:path}/{repo}` 变体，后注册、按路径长度降序、`include_in_schema=False`。
 - Provider 解析：`provider_for_repo`（上下文/repo_key/登记）接入 `validate_owner_repo` 与 `git_repo_api._provider`；`validate_owner_repo` provider 默认空串。
+
+## 待决策清单
+- 子组路由仓库路径缓存 TTL：`GRAPE_SUBGROUP_ROUTING_CACHE_TTL`（缺省 5s 为保守初值，`<undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>`），需压测后定值。
+- 子组路由消歧在请求路径上的 `managed_repos` 查询开销：待 A3/A4 压测（吞吐 ≥50tps、p95 <200ms）验证。
