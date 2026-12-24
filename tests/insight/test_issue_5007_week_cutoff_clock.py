@@ -35,7 +35,6 @@ def _capture_week_cutoff(monkeypatch, backend: str):
     from src.api import deps
 
     monkeypatch.setattr(time_utils, "_db_backend", lambda: backend)
-    # 测试库无托管记录：跳过托管校验（本测试只关心 cutoff 时间口径）
     monkeypatch.setattr(deps, "check_repo_access", lambda *_a, **_k: None)
 
     captured = {}
@@ -81,7 +80,6 @@ def test_dashboard_route_has_no_gmtime_cutoff():
     """源码护栏：dashboard 路由内不得再出现 gmtime 周截止形态（防迁移再回潮）。"""
     with open(_DASH, encoding="utf-8") as f:
         src = f.read()
-    # 旧回归形态：gmtime 生成周 cutoff
     assert "gmtime(_time.time() - 7 * 86400)" not in src, \
         "dashboard 路由内 gmtime 周 cutoff 回潮（Issue #5007）"
     assert "_week_cutoff = db_now_str(-7 * 86400)" in src, \
