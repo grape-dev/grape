@@ -1,0 +1,185 @@
+"""Issue #7160：gap 事件接入通知/升级链与设备生命周期收敛。"""
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from src.domains.insight.observability import alerts as al          # noqa: E402
+from src.domains.insight.observability import gap as gmod           # noqa: E402
+from src.domains.runtime import public as rt_public                  # noqa: E402
+
+NAME_PENDING = "__test_7160_pending"
+NAME_RETIRED = "__test_7160_retired"
+NAME_REVOKED = "__test_7160_revoked"
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt):
+    return dt.isoformat()
+
+
+def _clean():
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        for sql in ("DELETE FROM obs_alert_events",):
+            try:
+                c.execute(sql)
+            except Exception:
+                pass
+        c.execute("DELETE FROM runtime_credentials WHERE name LIKE '__test_7160_%'")
+        db.commit()
+
+
+def _set_rule(name, **fields):
+    from src.kernel.session_manager import db, db_lock
+    sets = ", ".join(f"{k}=?" for k in fields)
+    with db_lock:
+        c = db.cursor()
+        c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
+        db.commit()
+    al._short_cache_clear("rules")
+
+
+def _rule(name):
+    al._short_cache_clear("rules")
+    return {r["name"]: r for r in al.list_rules()}[name]
+
+
+def _mk_runtime(name, last_seen, status="active"):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope,"
+                  " owner_name, status, last_seen_at, repo_key, org_id)"
+                  " VALUES (?,?,?,?,?,?,?,?,?)",
+                  ("hash-" + name, name, name, "global", "", status,
+                   _iso(last_seen) if last_seen else None, "", 0))
+        db.commit()
+        return int(c.lastrowid)
+
+
+def _events(rule_name=None, dim_key=None):
+    from src.kernel.session_manager import db, db_lock
+    sql = ("SELECT e.* FROM obs_alert_events e JOIN obs_alert_rules r ON r.id=e.rule_id WHERE 1=1")
+    params = []
+    if rule_name:
+        sql += " AND r.name=?"
+        params.append(rule_name)
+    if dim_key:
+        sql += " AND e.dim_key=?"
+        params.append(dim_key)
+    with db_lock:
+        c = db.cursor()
+        c.execute(sql, tuple(params))
+        cols = [d[0] for d in c.description]
+        return [dict(zip(cols, r)) for r in c.fetchall()]
+
+
+def _device_state(rid):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT device_state FROM runtime_credentials WHERE id=?", (rid,))
+        row = c.fetchone()
+        return row[0] if row else None
+
+
+@pytest.fixture(autouse=True)
+def _setup():
+    _clean()
+    al.seed_rules()
+    for n in ("runtime_silent", "repo_silent"):
+        _set_rule(n, enabled=0, notify_channels="", escalate_json="", repeat_sec=0,
+                  aggregate_mode="none", aggregate_window_sec=0, notify_window_json="")
+    al._pending.clear()
+    yield
+    _set_rule("runtime_silent", enabled=0, notify_channels="feishu",
+              escalate_json='{"after_sec": 86400, "severity": "critical", "channels": "feishu"}')
+    _clean()
+
+
+def test_seed_backfills_notify_and_escalation_without_overwriting_manual_config():
+    _set_rule("runtime_silent", notify_channels="", escalate_json="")
+    al.seed_rules()
+    r = _rule("runtime_silent")
+    assert "feishu" in (r["notify_channels"] or ""), r
+    cfg = al._policy.parse_escalation(r["escalate_json"])
+    assert cfg and cfg["after_sec"] == 86400 and cfg["severity"] == "critical", cfg
+
+    _set_rule("runtime_silent", notify_channels="webhook", escalate_json="")
+    al.seed_rules()
+    r2 = _rule("runtime_silent")
+    assert r2["notify_channels"] == "webhook"
+    assert al._policy.parse_escalation(r2["escalate_json"]) is not None
+
+
+def test_gap_fires_into_new_events_and_escalates_once():
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(minutes=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    r1 = al.evaluate_rules()
+    dim = f"runtime:{rid}"
+    fired = [e for e in r1["new_events"] if e.get("dim_key") == dim
+             and e.get("rule_name") == "runtime_silent"]
+    assert fired, r1["new_events"]
+    assert fired[0]["metric"] == "gap_runtime" and fired[0]["severity"] == "warning"
+
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+    assert esc[0]["severity"] == "critical"
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"]
+
+    r3 = al.evaluate_rules()
+    assert not [e for e in r3["new_events"]
+                if e.get("dim_key") == dim and e.get("escalated")]
+
+
+def test_silent_over_24h_goes_offline_pending_resolves_and_does_not_reopen():
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900)
+    stats = gmod.probe_all()
+    assert stats["gap_fired"] == 1, stats
+    assert _events(rule_name="runtime_silent", dim_key=f"runtime:{rid}")[0]["status"] == "firing"
+
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    assert _device_state(rid) == "offline_pending"
+    target = [x for x in gmod.silent_targets()["runtimes"] if x["id"] == rid][0]
+    assert target["device_state"] == "offline_pending"
+
+    stats2 = gmod.probe_all()
+    assert stats2["gap_resolved"] >= 1, stats2
+    assert _events(rule_name="runtime_silent", dim_key=f"runtime:{rid}")[0]["status"] == "resolved"
+
+    stats3 = gmod.probe_all()
+    assert stats3["gap_fired"] == 0, stats3
+    assert _events(rule_name="runtime_silent", dim_key=f"runtime:{rid}")[0]["status"] == "resolved"
+
+    rt_public.touch_device_credential_any(NAME_PENDING, _iso(_now()), "", 0, 0, 0, 0, 0, 0, "")
+    assert _device_state(rid) == "active"
+
+
+def test_silent_over_7d_retires_and_revoked_is_untouched():
+    rid = _mk_runtime(NAME_RETIRED, _now() - timedelta(days=8))
+    revoked = _mk_runtime(NAME_REVOKED, _now() - timedelta(days=8), status="revoked")
+    out = rt_public.mark_silent_devices()
+    assert out.get("retired", 0) >= 1, out
+    assert _device_state(rid) == "retired"
+    assert _device_state(revoked) != "retired", "revoked 设备不应被迁移"
+
+    _set_rule("runtime_silent", enabled=1, threshold=900)
+    stats = gmod.probe_all()
+    assert stats["gap_fired"] == 0, stats
+    assert not _events(rule_name="runtime_silent", dim_key=f"runtime:{rid}")
+
+    rt_public.touch_device_credential_any(NAME_RETIRED, _iso(_now()), "", 0, 0, 0, 0, 0, 0, "")
+    assert _device_state(rid) == "active"
