@@ -34,6 +34,8 @@ ISSUE = 5054
 
 _NOT_FOUND = {"error": "HTTP 404", "status_code": 404,
               "detail": "Not Found", "error_code": "not_found"}
+_FORBIDDEN = {"error": "HTTP 403", "status_code": 403,
+              "detail": "Forbidden", "error_code": "auth_failed"}
 
 
 @pytest.fixture(autouse=True)
@@ -120,3 +122,47 @@ def test_message_only_from_primary_platform():
          patch.object(issues_mod, "_try_close_issue_for_repo", return_value="failed"):
         res2 = issues_mod._close_vcs_issues(REPO_KEY, 12, {"id": 1})
     assert res2["message"], "主平台失败必须保留 user-facing 提示"
+
+
+def _run_with_tokens(calls, probe_by_token, tokens, number=ISSUE):
+    def _request(self, method, path, data=None, form=False, timeout=30):
+        calls.append((self.provider, self.token, method, path))
+        if self.provider == "github" and method == "GET":
+            return probe_by_token(self.token)
+        if method == "GET":
+            return {"state": "open", "number": number}
+        return {"state": "closed", "number": number}
+
+    with patch("src.api.issues_center._mirror_repo_keys", return_value=[MIRROR_KEY]), \
+         patch("src.domains.runtime.vcs.human_token.write_tokens", return_value=tokens), \
+         patch("src.domains.runtime.vcs.human_token.refresh_user_token",
+               return_value="") as refresh, \
+         patch.object(api.VcsApiClient, "_request", _request):
+        res = _close_vcs_issues(REPO_KEY, number, {"id": 1})
+    return res, refresh
+
+
+def test_twin_probe_403_user_falls_back_to_bot():
+    """用户凭据探针 403：不跳过整条链路、不刷新 token，交 bot 候选完成关闭。"""
+    calls = []
+    res, refresh = _run_with_tokens(
+        calls,
+        lambda tok: dict(_FORBIDDEN) if tok == "UTOK" else {"state": "open", "number": ISSUE},
+        [("UTOK", "user"), ("BTOK", "bot")])
+    assert res["github"] == "success", res
+    assert res["message"] == "", res
+    assert not refresh.called, "403 不应触发用户 token 刷新"
+    assert [c for c in calls if c[1] == "BTOK" and c[2] == "GET"], calls
+    assert [c for c in calls if c[0] == "github" and c[2] == "PATCH"], calls
+
+
+def test_twin_probe_403_all_candidates_failed_not_skipped():
+    """全部候选探针 403：failed（不当作不可判定 skipped）、不盲发 close。"""
+    calls = []
+    res, refresh = _run_with_tokens(
+        calls,
+        lambda tok: dict(_FORBIDDEN),
+        [("UTOK", "user"), ("BTOK", "bot")])
+    assert res["github"] == "failed", res
+    assert not refresh.called, "403 不应触发用户 token 刷新"
+    assert not [c for c in calls if c[0] == "github" and c[2] == "PATCH"], calls
