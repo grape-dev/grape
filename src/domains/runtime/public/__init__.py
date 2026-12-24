@@ -4160,6 +4160,15 @@ _A2A_FAILED_DISPATCH_LIKE_PRED = (
     "OR result LIKE '%unclaimed%'")
 
 _ANY_QUERIES: dict[str, str] = {
+    # ── 节点 prompt policy 门禁累计量（insight/observability/node_policy.py）──
+    # 独立指标表 grape_t_node_metrics 按 metric_key 存计数，join 凭据表取 host
+    # 与 last_seen_at（失联陈旧判定）；worker 无 /metrics，心跳落库是唯一通路。
+    "runtime_node_policy_metrics_rows": (
+        "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
+        " m.metric_value, rc.last_seen_at"
+        " FROM grape_t_node_metrics m"
+        " JOIN runtime_credentials rc ON rc.id = m.credential_id"
+        " WHERE rc.status != 'revoked' AND m.metric_key LIKE 'policy_%'"),
     # ── 免鉴权健康端点的运行时就绪快照（insight/routes/health.py）──
     # `_READ_QUERIES` 里同名键是 %s 方言的 lib 专用版（单库拓扑经 db_registry.cursor
     # 会 RuntimeError）；这里登记的是**可移植**同名语句（零参数、任意拓扑）。
