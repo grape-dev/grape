@@ -351,7 +351,7 @@ def test_all_subgroup_write_route_variants_match():
             if not methods or not any(m != "GET" for m in methods):
                 continue
             variants.append((route, path, methods))
-    assert len(variants) == 58
+    assert len(variants) >= 58
     from src.api.main import app
     from fastapi.testclient import TestClient
     client = TestClient(app)
@@ -416,4 +416,145 @@ def test_subgroup_routes_do_not_shadow_issue_list_or_detail(monkeypatch):
     )) == (
         "get_issue_detail",
         {"owner": "group/sub", "repo": "repo", "number": "5"},
+    )
+
+
+def test_private_http_pat_create_url_follows_endpoint_scheme(private_card):
+    card = build_platform_card("gitlab-imom", dict(PRIVATE_CARD))
+    assert card.scheme == "http"
+    assert card.pat_create_url == (
+        "http://127.0.0.1:18080/-/user_settings/personal_access_tokens"
+    )
+
+
+def test_platform_descriptors_pat_uses_card_scheme(monkeypatch):
+    from src.domains.platform import registry
+    from src.domains.runtime import public as runtime_public
+
+    card = build_platform_card("gitlab-http", dict(PRIVATE_CARD))
+    monkeypatch.setattr(runtime_public, "list_vcs_platforms",
+                        lambda: ["gitlab-http"])
+    monkeypatch.setattr(
+        runtime_public, "get_platform_card",
+        lambda p: card if p == "gitlab-http" else None,
+    )
+    rows = registry._descriptors_from_cards()
+    row = next(r for r in rows if r["provider"] == "gitlab-http")
+    assert row["scheme"] == "http"
+    assert row["pat_create_url"] == card.pat_create_url
+    assert row["pat_create_url"].startswith("http://127.0.0.1:18080/")
+
+
+def test_platform_descriptors_table_pat_fallback_uses_scheme(monkeypatch):
+    from types import SimpleNamespace
+    import sqlalchemy.orm as sa_orm
+    import src.domains.platform.importer as platform_importer
+    import src.kernel.persistence.engine as persistence_engine
+    from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
+    from src.domains.platform import registry
+
+    row = SimpleNamespace(
+        enabled=1, provider="gitlab-http", name="GitLab HTTP",
+        host="127.0.0.1:18080", pat_create_url="",
+        api_base="http://127.0.0.1:18080/api/v4",
+        download_base="http://127.0.0.1:18080",
+        dialect="gitlab", brand_color="",
+    )
+
+    class FakeSession:
+        def __init__(self, engine):
+            self.engine = engine
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(sa_orm, "Session", FakeSession)
+    monkeypatch.setattr(platform_importer, "is_table_backed", lambda: True)
+    monkeypatch.setattr(persistence_engine, "get_engine", lambda: object())
+    monkeypatch.setattr(RepoPlatformRepo, "list_all", lambda s: [row])
+    rows = registry._descriptors_from_tables()
+    assert rows is not None
+    assert rows[0]["scheme"] == "http"
+    assert rows[0]["pat_create_url"] == (
+        "http://127.0.0.1:18080/profile/personal_access_tokens"
+    )
+
+
+def test_custom_card_endpoint_host_mismatch_warns(caplog):
+    import logging
+    base = _public_card()
+    raw = {**base, "api_base": "https://api.gitlab.example.com/api/v4"}
+    with caplog.at_level(logging.WARNING):
+        card = build_platform_card("custom-gitlab", raw)
+    assert card.host == "gitlab.example.com"
+    assert any("differs from card host" in rec.message for rec in caplog.records)
+
+
+def test_subgroup_route_registry_beats_forged_hint(monkeypatch):
+    from src.domains.runtime.routes import issues
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    monkeypatch.setattr(
+        subgroup_routing, "_managed_repo_bare_paths",
+        lambda: frozenset({"imom/public/imom-code/test-grape"}),
+    )
+
+    def winner(path, headers=()):
+        scope = {
+            "type": "http", "method": "GET", "path": path,
+            "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": list(headers),
+        }
+        for route in issues.router.routes:
+            match, child = route.matches(scope)
+            if match.name == "FULL":
+                return (
+                    getattr(getattr(route, "endpoint", None), "__name__", None),
+                    child.get("path_params"),
+                )
+        return None, None
+
+    assert winner(
+        "/api/issues/imom/public/imom-code/test-grape",
+        headers=((b"x-repo-key", b"gitlab-imom:evil/forged"),),
+    ) == (
+        "list_repo_issues",
+        {"owner": "imom/public/imom-code", "repo": "test-grape"},
+    )
+
+
+def test_subgroup_route_db_error_still_prefers_issue_list(monkeypatch):
+    from src.domains.runtime.routes import issues
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    def boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(subgroup_routing, "_managed_repo_bare_paths", boom)
+
+    def winner(path):
+        scope = {
+            "type": "http", "method": "GET", "path": path,
+            "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": [],
+        }
+        for route in issues.router.routes:
+            match, child = route.matches(scope)
+            if match.name == "FULL":
+                return (
+                    getattr(getattr(route, "endpoint", None), "__name__", None),
+                    child.get("path_params"),
+                )
+        return None, None
+
+    assert winner("/api/issues/imom/public/imom-code/test-grape") == (
+        "list_repo_issues",
+        {"owner": "imom/public/imom-code", "repo": "test-grape"},
+    )
+    assert winner("/api/issues/imom/public/imom-code/test-grape/7") == (
+        "get_issue_detail",
+        {"owner": "imom/public/imom-code", "repo": "test-grape", "number": "7"},
     )

@@ -9,6 +9,7 @@ are registered, sorted by path length so longer routes win, with
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 
@@ -20,6 +21,7 @@ _MANAGED_PATHS_LOCK = threading.Lock()
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
 # <undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>
 _MANAGED_PATHS_TTL_FALLBACK = 5.0
+_ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
 
 
 def _managed_paths_ttl() -> float:
@@ -41,7 +43,9 @@ def _managed_repo_bare_paths() -> frozenset[str]:
     cached_at = float(_MANAGED_PATHS_CACHE.get("at") or 0.0)
     if now - cached_at < _managed_paths_ttl():
         return _MANAGED_PATHS_CACHE["paths"]  # type: ignore[return-value]
+    cached = _MANAGED_PATHS_CACHE["paths"]
     paths: set[str] = set()
+    failed = False
     try:
         from src.kernel.owner_db import owner_db, owner_lock
 
@@ -56,11 +60,12 @@ def _managed_repo_bare_paths() -> frozenset[str]:
             if key:
                 paths.add(key)
     except Exception:
-        paths = set()
+        failed = True
     with _MANAGED_PATHS_LOCK:
         _MANAGED_PATHS_CACHE["at"] = now
-        _MANAGED_PATHS_CACHE["paths"] = frozenset(paths)
-        return _MANAGED_PATHS_CACHE["paths"]  # type: ignore[return-value]
+        if not failed:
+            _MANAGED_PATHS_CACHE["paths"] = frozenset(paths)
+        return _MANAGED_PATHS_CACHE["paths"] if not failed else cached  # type: ignore[return-value]
 
 
 def _repo_hint_bare(scope: dict) -> str:
@@ -93,7 +98,20 @@ def _repo_hint_bare(scope: dict) -> str:
     return raw.strip("/").lower()
 
 
-def _repo_params_allowed(child: dict, scope: dict) -> bool:
+def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
+    """无 hint/登记时，避免把 ``{owner:path}/{repo}/{number}`` 里的仓库名当 issue 号。"""
+    if "{owner:path}" not in str(route_path or ""):
+        return True
+    for key in ("number", "issue_number", "pr_number"):
+        if key not in params or f"{{{key}" not in route_path:
+            continue
+        value = str(params.get(key) or "").strip()
+        if value and not _ISSUE_LIKE_IDENT_RE.match(value):
+            return False
+    return True
+
+
+def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool:
     """Disambiguate greedy ``{owner:path}`` matches by the real repository path.
 
     The same path can fit both a subgroup list route and a deeper detail route;
@@ -116,6 +134,23 @@ def _repo_params_allowed(child: dict, scope: dict) -> bool:
     candidate = f"{owner}/{repo}".strip("/").lower()
     if not candidate or ":" in candidate:
         return True
+    if str(scope.get("method") or "GET").upper() in ("GET", "HEAD") \
+            and not _route_tail_issue_ident_ok(route_path, params):
+        return False
+    try:
+        paths = _managed_repo_bare_paths()
+    except Exception:
+        paths = frozenset()
+    if paths:
+        if candidate in paths:
+            return True
+        raw_path = str(scope.get("path") or "").strip("/").lower()
+        for path in paths:
+            if candidate.startswith(path + "/"):
+                return False
+            if path.startswith(candidate + "/"):
+                if raw_path.endswith("/" + path) or ("/" + path + "/") in raw_path:
+                    return False
     hint = _repo_hint_bare(scope)
     if hint:
         if candidate == hint:
@@ -123,18 +158,6 @@ def _repo_params_allowed(child: dict, scope: dict) -> bool:
         if hint.startswith(candidate + "/") or candidate.startswith(hint + "/"):
             return False
         return True
-    paths = _managed_repo_bare_paths()
-    if not paths:
-        return True
-    if candidate in paths:
-        return True
-    raw_path = str(scope.get("path") or "").strip("/").lower()
-    for path in paths:
-        if candidate.startswith(path + "/"):
-            return False
-        if path.startswith(candidate + "/"):
-            if raw_path.endswith("/" + path) or ("/" + path + "/") in raw_path:
-                return False
     return True
 
 
@@ -152,7 +175,7 @@ def _make_repo_aware(route) -> None:
         match, child = original_matches(scope)
         if match != Match.FULL:
             return match, child
-        if _repo_params_allowed(child, scope):
+        if _repo_params_allowed(child, scope, route_path=path):
             return match, child
         return Match.NONE, {}
 

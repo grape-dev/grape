@@ -85,6 +85,25 @@ check('平台目录下发后自定义 GitLab 外链与方言路径正确', funct
   );
 });
 
+check('平台目录未给 scheme 时不凭空回落 https；Observability 不再硬编码 gitcode', function () {
+  const vm = require('vm');
+  const icons = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/shell/js/platform-icons.js'), 'utf8');
+  const sandbox = { window: {} };
+  sandbox.window = sandbox;
+  vm.runInNewContext(icons, sandbox);
+  const w = sandbox.window;
+  w.platformSetCatalog([{ provider: 'custom-noscheme', host: 'git.example.com', dialect: 'gitlab' }]);
+  assert.strictEqual(w.platformScheme('custom-noscheme'), '');
+  assert.strictEqual(w.platformRepoUrl('custom-noscheme', 'o/r'), '');
+  assert.strictEqual(w.platformScheme('gitlab'), 'https');
+  const obs = fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/app/src/views/ObservabilityView.vue'), 'utf8');
+  assert.ok(!obs.includes("https://gitcode.com/'"), 'Observability 不应硬编码 gitcode 域名');
+  assert.ok(/platformVcsUrl/.test(obs), 'Observability Issue 链接应走平台目录');
+  assert.ok(/platformDialect/.test(obs), 'Observability 应支持 GitLab 方言路径');
+});
+
 check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接按方言拼', function () {
   const appJs = fs.readFileSync(
     path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js'), 'utf8');
@@ -101,4 +120,4 @@ check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接按方
   assert.ok(/platformDialect/.test(dashBody), '应按下发方言决定 Issue 路径');
 });
 
-console.log('\nprovider 推导全部通过 (' + passed + '/6)');
+console.log('\nprovider 推导全部通过 (' + passed + '/7)');

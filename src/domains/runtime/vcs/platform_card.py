@@ -211,6 +211,24 @@ def _scheme_of(url: str) -> str:
         return ""
 
 
+def _hostname_only(value: str) -> str:
+    import urllib.parse as _up
+
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = _up.urlsplit(raw if "://" in raw else f"//{raw}")
+        return (parsed.hostname or "").lower()
+    except Exception:
+        return ""
+
+
+# 内置平台按上游形态使用独立 API/CDN 域名（api.github.com / raw.gitcode.com），
+# 不按卡片 host 强绑；自建平台仍应保持 Web/API/下载域名一致，偏配置时告警。
+_BUILTIN_SPLIT_HOST_PROVIDERS = frozenset({"gitcode", "github", "gitee"})
+
+
 def scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
     s = _scheme_of(api_base) or _scheme_of(download_base)
     return s if s in ("http", "https") else "https"
@@ -581,7 +599,10 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     if raw_scheme == "http" and not _is_private_host(host):
         raise PlatformCardError(
             f"{provider}: scheme 为 http 时 host 必须为私网/本机地址: {host!r}")
-    url_scheme = raw_scheme or "https"
+    explicit_api_base = str(raw.get("api_base") or "").strip()
+    explicit_download_base = str(raw.get("download_base") or "").strip()
+    url_scheme = (raw_scheme
+                  or scheme_from_endpoints(explicit_api_base, explicit_download_base))
     webhook_path = str(raw.get("webhook_path") or f"/webhook/{provider}")
     if not webhook_path.startswith("/webhook/") or len(webhook_path) <= len("/webhook/"):
         raise PlatformCardError(f"{provider}: webhook_path 必须形如 /webhook/<name>: {webhook_path!r}")
@@ -598,6 +619,19 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
             and not _is_private_host(host):
         raise PlatformCardError(
             f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
+    if provider not in _BUILTIN_SPLIT_HOST_PROVIDERS:
+        card_host = _hostname_only(host)
+        for field_name, field_url in (("api_base", api_base),
+                                      ("download_base", download_base)):
+            if not field_url:
+                continue
+            endpoint_host = _hostname_only(field_url)
+            if card_host and endpoint_host and endpoint_host != card_host:
+                log.warning(
+                    "platform card %s: %s host %r differs from card host %r",
+                    provider, field_name, endpoint_host, card_host)
+    # PAT/凭证创建页跟随最终端点实际协议（没有显式 scheme 时也要继承 api_base=http）。
+    url_scheme = scheme_from_endpoints(api_base, download_base)
     api_auth = (raw.get("api_auth") or _dialect_default(dialect, "api_auth", host)
                 or ("query_token" if dialect == "github" else "bearer_header"))
     if api_auth not in _VALID_API_AUTH:
