@@ -1,6 +1,6 @@
 """GitCode 仓库托管管理：获取管理员仓库、创建/删除 webhook"""
 
-import gzip, http.client, json, time, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
+import gzip, http.client, json, random, time, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
 
 import requests as _requests
 
@@ -2585,6 +2585,17 @@ def _read_github_body(resp) -> str:
     return raw
 
 
+def _github_retry_delay_seconds(attempt: int, attempts: int) -> float:
+    # 退避：配置 base 的指数增长（上限由 attempts 推导，不新增魔数）+ 全抖动；
+    # <undecided: 需上游错误恢复时延测量>，登记见 docs/10-design/grape-context/pending-values.md。
+    base = _github_retry_backoff_base_seconds()
+    if base <= 0 or attempt <= 0:
+        return 0.0
+    ceiling = base * (2 ** max(0, attempt - 1))
+    cap = base * (2 ** max(0, attempts - 1))
+    return random.uniform(0.0, min(ceiling, cap))
+
+
 def _is_transient_transport_error(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return False
@@ -2656,7 +2667,7 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                         raise
                     log.warning(f"vcs upstream github {method} {_p.path or '/'} transient "
                                 f"{type(_re).__name__}: {_re}; retry {_attempt}/{_attempts - 1}")
-                    time.sleep(_github_retry_backoff_base_seconds() * _attempt)
+                    time.sleep(_github_retry_delay_seconds(_attempt, _attempts))
                     _attempt += 1
             if _resolve_rename:
                 # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
