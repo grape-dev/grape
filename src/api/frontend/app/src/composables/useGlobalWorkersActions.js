@@ -1,7 +1,7 @@
 // Global Workers 页面动作层：Provider/Worker/模板写动作、扫描/探测轮询、确认层。
 // 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
 import { computed, nextTick, reactive, ref } from 'vue'
-import { isAdminAuthError } from './useAdminApi.js'
+import { noteAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersActions({
   api,
@@ -46,11 +46,6 @@ export function useGlobalWorkersActions({
   const createdWorker = ref(null)
   const installResult = computed(() => createdWorker.value)
   const notice = reactive({ type: '', text: '' })
-  function noteAuthError(e) {
-    if (!isAdminAuthError(e)) return false
-    if (authError) authError.value = (e && e.message) || tr('err_session_expired')
-    return true
-  }
   let noticeTimer = null
 
   const editForm = reactive({ provider_id: '', name: '', platform: '', endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app', extra_config: {} })
@@ -575,7 +570,7 @@ async function scan() {
     }
     await pollJob(epoch)
   } catch (e) {
-    if (noteAuthError(e)) { error.value = e.message; return }
+    if (noteAdminAuthError(e, authError, tr)) { error.value = e.message; return }
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (d.error_group === 'WORKER_OFFLINE' ||
@@ -612,7 +607,7 @@ async function pollJob(epoch = scanPollEpoch) {
       scanTimer = setTimeout(() => pollJob(epoch), 1500)
     }
   } catch (e) {
-    if (noteAuthError(e)) {
+    if (noteAdminAuthError(e, authError, tr)) {
       if (scanTimer) { clearTimeout(scanTimer); scanTimer = null }
       scanPollStarted = 0
       error.value = e.message
@@ -681,7 +676,7 @@ async function probe(t) {
     setNotice('success', r.executor_state === 'busy' ? tr('probe_queued_busy') : tr('probe_queued'))
     ensureProbePolling()
   } catch (e) {
-    if (noteAuthError(e)) { error.value = e.message; return }
+    if (noteAdminAuthError(e, authError, tr)) { error.value = e.message; return }
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (code === 'NO_PROBE_EXECUTOR' || code === 'NO_MATCHING_CAPABILITY')) {
@@ -765,7 +760,7 @@ async function pollProbeJobs(epoch) {
     if (active) ensureProbePolling()
     else clearProbePolling()
   } catch (e) {
-    if (noteAuthError(e)) {
+    if (noteAdminAuthError(e, authError, tr)) {
       clearProbePolling()
       error.value = e.message
       return

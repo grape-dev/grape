@@ -16,7 +16,46 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("mgmt")
 
 
-# 事件类型
+# 兼容改造：管理台写操作按真实动作落 event_type，不再统一塞 admin_config_saved；
+# detail 保留旧字段/动作名。此集合是唯一来源，EVENT_TYPES 注册与查询层
+# admin_config_saved 历史别名映射都从它派生（避免三处硬编码漂移）。
+ADMIN_ACTION_EVENT_TYPES = frozenset({
+    "admin_config_updated",
+    "admin_job_redriven",
+    "admin_job_redrive_failed",
+    "admin_template_published",
+    "admin_template_publish_failed",
+    "admin_template_disabled",
+    "admin_template_deleted",
+    "admin_template_cleanup_missing",
+    "admin_templates_scanned",
+    "admin_scan_job_enqueued",
+    "admin_scan_job_wait_failed",
+    "admin_probe_job_enqueued",
+    "admin_worker_renamed",
+    "admin_worker_disabled",
+    "admin_worker_enabled",
+    "admin_worker_device_reset",
+    "admin_worker_reissue_failed",
+    "admin_worker_disable_failed",
+    "admin_worker_enable_failed",
+    "admin_worker_revoke_credential_delete_failed",
+    "admin_worker_revoke_relay_reclaim_failed",
+    "admin_provider_created",
+    "admin_provider_updated",
+    "admin_provider_deleted",
+    "admin_provider_disabled_on_revoke",
+    "admin_provider_observe_enqueued",
+    "admin_sandbox_kill_enqueued",
+    "admin_sandbox_kill_failed",
+    "admin_system_llm_created",
+    "admin_system_llm_updated",
+    "admin_system_llm_enabled",
+    "admin_system_llm_disabled",
+    "admin_system_llm_deleted",
+})
+ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({"admin_config_saved"}) | ADMIN_ACTION_EVENT_TYPES
+
 EVENT_TYPES = frozenset({
     "authz_grant",
     "authz_revoke",
@@ -65,41 +104,6 @@ EVENT_TYPES = frozenset({
     "admin_password_changed",        # admin 修改自己的密码
     "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # 历史沿用：admin 保存平台凭据配置（保留旧查询兼容）
-    # 兼容改造：管理台写操作按真实动作落 event_type，不再统一塞 admin_config_saved；
-    # detail 保留旧字段/动作名，查询层对 admin_config_saved 提供历史别名。
-    "admin_config_updated",
-    "admin_job_redriven",
-    "admin_job_redrive_failed",
-    "admin_template_published",
-    "admin_template_publish_failed",
-    "admin_template_disabled",
-    "admin_template_deleted",
-    "admin_template_cleanup_missing",
-    "admin_templates_scanned",
-    "admin_scan_job_enqueued",
-    "admin_scan_job_wait_failed",
-    "admin_probe_job_enqueued",
-    "admin_worker_renamed",
-    "admin_worker_disabled",
-    "admin_worker_enabled",
-    "admin_worker_device_reset",
-    "admin_worker_reissue_failed",
-    "admin_worker_disable_failed",
-    "admin_worker_enable_failed",
-    "admin_worker_revoke_credential_delete_failed",
-    "admin_worker_revoke_relay_reclaim_failed",
-    "admin_provider_created",
-    "admin_provider_updated",
-    "admin_provider_deleted",
-    "admin_provider_disabled_on_revoke",
-    "admin_provider_observe_enqueued",
-    "admin_sandbox_kill_enqueued",
-    "admin_sandbox_kill_failed",
-    "admin_system_llm_created",
-    "admin_system_llm_updated",
-    "admin_system_llm_enabled",
-    "admin_system_llm_disabled",
-    "admin_system_llm_deleted",
     "admin_provider_visibility_read_failed",  # Provider 归属读失败但按 fail-open 放行（detail 含 provider_id/异常类型，不落凭据）
     "admin_provider_bound_worker_read_failed",  # Provider→Worker 绑定读失败但按 fail-open 放行清理（detail 只记 provider_id/异常类型）
     "background_task_failed",        # 统一后台任务包装捕获到未处理异常（detail 只记 task/job/provider 与脱敏异常摘要，不新建表）
@@ -281,7 +285,7 @@ EVENT_TYPES = frozenset({
     "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
     "repos_scene_recommend_config_set",  # 智能推荐配置写入（Issue #7659：PUT scene-recommend-config；detail 含 repo_key/fallback_scene/use_fallback_as_default）
     "chat_task_cancelled",             # 停止本人会话当前一轮生成（Issue #7346 C3 / MR !4448：POST /api/chat/tasks/{task_id}/cancel 写接口留痕；detail 只放 task_id/conv_id/terminated，不落消息内容）
-})
+}) | ADMIN_ACTION_EVENT_TYPES
 
 
 def _now_str() -> str:

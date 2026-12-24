@@ -70,16 +70,24 @@ def _capacity_compat_defaults(rid) -> tuple:
 
 
 def _read_capacity_compat_row(cursor, runtime_id: int):
-    """缺列时只取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。"""
+    """缺列时只取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。
+
+    仅「缺列」错误可降级；锁/连接等其它读取失败返回 read_error，调用方按
+    fail-closed 拒绝认领，不能伪装成老库安全默认值。
+    """
     try:
         _row = cursor.execute(
             "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
             "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
-    except Exception:
-        return _capacity_compat_defaults(runtime_id)
+    except Exception as _exc:
+        if _is_missing_column_error(_exc, ("runtime_type", "runtime_info")):
+            return _capacity_compat_defaults(runtime_id), False
+        log.warning(f"claim gate: capacity compat row read failed for "
+                    f"{runtime_id}: {_exc}")
+        return None, True
     if not _row:
-        return None
-    return (_row[0], _row[1] or "", _row[2] or "{}", "", 0, 1)
+        return None, False
+    return (_row[0], _row[1] or "", _row[2] or "{}", "", 0, 1), False
 
 
 def _empty_probe_state(read_error: bool = False) -> dict:
@@ -167,7 +175,9 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
         # 老库缺 session/容量列：安全默认值降级（不因缺列全量拒领）；
         # 其它 SQL/连接错误必须 fail-closed，不能当「无 session 状态」放行。
         if _is_missing_column_error(_sexc, _SESSION_CAPACITY_COLUMNS):
-            erow = _read_capacity_compat_row(cursor, runtime_id)
+            erow, _compat_read_error = _read_capacity_compat_row(cursor, runtime_id)
+            if _compat_read_error:
+                out["read_error"] = True
         else:
             log.warning(f"claim gate: session/capacity state read failed for "
                         f"{runtime_id}: {_sexc}")
@@ -248,8 +258,11 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             # 仍存在时尽量保留，供容量判定使用）。
             erows = []
             for rid in ids:
-                erows.append(_read_capacity_compat_row(cursor, rid))
-            erows = [r for r in erows if r]
+                _crow, _compat_read_error = _read_capacity_compat_row(cursor, rid)
+                if _compat_read_error and rid in out:
+                    out[rid]["read_error"] = True
+                if _crow:
+                    erows.append(_crow)
         else:
             log.warning(f"claim gate: session/capacity bulk read failed for "
                         f"{len(ids)} runtimes: {_sexc}")

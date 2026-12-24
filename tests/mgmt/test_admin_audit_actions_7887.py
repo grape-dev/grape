@@ -3,35 +3,73 @@ from __future__ import annotations
 
 import sqlite3
 
-from src.domains.mgmt.audit.query import ADMIN_CONFIG_LEGACY_EVENT_TYPES, query
-from src.domains.mgmt.auth.audit import EVENT_TYPES
+from src.domains.mgmt.audit.query import query
+from src.domains.mgmt.auth.audit import (
+    ADMIN_ACTION_EVENT_TYPES,
+    ADMIN_CONFIG_LEGACY_EVENT_TYPES,
+    EVENT_TYPES,
+)
 
 
-NEW_EVENT_TYPES = {
-    "admin_config_updated",
-    "admin_job_redriven", "admin_job_redrive_failed",
-    "admin_template_published", "admin_template_publish_failed",
-    "admin_template_disabled", "admin_template_deleted",
-    "admin_template_cleanup_missing", "admin_templates_scanned",
-    "admin_scan_job_enqueued", "admin_scan_job_wait_failed",
-    "admin_probe_job_enqueued",
-    "admin_worker_renamed", "admin_worker_disabled", "admin_worker_enabled",
-    "admin_worker_device_reset", "admin_worker_reissue_failed",
-    "admin_worker_disable_failed", "admin_worker_enable_failed",
-    "admin_worker_revoke_credential_delete_failed",
-    "admin_worker_revoke_relay_reclaim_failed",
-    "admin_provider_created", "admin_provider_updated", "admin_provider_deleted",
-    "admin_provider_disabled_on_revoke", "admin_provider_observe_enqueued",
-    "admin_sandbox_kill_enqueued", "admin_sandbox_kill_failed",
-    "admin_system_llm_created", "admin_system_llm_updated",
-    "admin_system_llm_enabled", "admin_system_llm_disabled",
-    "admin_system_llm_deleted",
-}
+def test_admin_action_event_types_single_source():
+    assert "admin_config_saved" not in ADMIN_ACTION_EVENT_TYPES
+    assert ADMIN_CONFIG_LEGACY_EVENT_TYPES == frozenset({"admin_config_saved"}) | ADMIN_ACTION_EVENT_TYPES
+    assert ADMIN_ACTION_EVENT_TYPES <= EVENT_TYPES
+    assert "admin_config_saved" in EVENT_TYPES
+
+
+def test_system_llm_upsert_logs_whitelisted_event_types(monkeypatch):
+    import threading
+
+    import src.domains.mgmt.admin.system_llm_routes as routes
+    import src.domains.mgmt.auth.audit as audit_mod
+    import src.kernel.crypto as crypto
+    import src.kernel.sandbox_uid as suid
+    import src.kernel.session_manager as sm
+
+    events = []
+
+    class _Cur:
+        def __init__(self, row):
+            self.row = row
+
+        def execute(self, *_a, **_k):
+            return self
+
+        def fetchone(self):
+            return self.row
+
+    class _Db:
+        def __init__(self, row):
+            self._cur = _Cur(row)
+
+        def cursor(self):
+            return self._cur
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(crypto, "encrypt", lambda s: "enc")
+    monkeypatch.setattr(suid, "new_row_uid", lambda: "rid-new")
+    monkeypatch.setattr(sm, "db_lock", threading.Lock())
+    monkeypatch.setattr(audit_mod, "log_audit",
+                        lambda ev, **_kw: events.append(ev))
+
+    monkeypatch.setattr(sm, "db", _Db(None))
+    routes.upsert_system_llm(
+        routes.SystemLLMBody(engine_type="common", provider="openai", api_key="k"),
+        admin={"id": 1, "username": "admin"})
+    monkeypatch.setattr(sm, "db", _Db(("rid-existing", "enc")))
+    routes.upsert_system_llm(
+        routes.SystemLLMBody(engine_type="common", provider="openai", api_key=""),
+        admin={"id": 1, "username": "admin"})
+
+    assert events == ["admin_system_llm_created", "admin_system_llm_updated"]
+    assert set(events) <= EVENT_TYPES
 
 
 def test_new_event_types_are_registered():
-    missing = NEW_EVENT_TYPES - EVENT_TYPES
-    assert not missing, f"未登记进 EVENT_TYPES，写审计会被 warning 丢弃: {missing}"
+    assert ADMIN_ACTION_EVENT_TYPES <= EVENT_TYPES
     assert "admin_config_saved" in EVENT_TYPES, "旧行类型仍需明确映射保留"
 
 

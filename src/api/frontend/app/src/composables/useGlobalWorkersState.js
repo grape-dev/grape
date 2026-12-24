@@ -4,7 +4,7 @@
 // probe / publish / worker 生命周期）仍留在 AdminGlobalWorkersTabs.vue，避免把
 // 门禁（providerActionReady / providerActionTip）的调用点搬离静态守卫的检查范围。
 import { computed, ref, watch } from 'vue'
-import { isAdminAuthError } from './useAdminApi.js'
+import { noteAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersState({
   api,
@@ -26,11 +26,6 @@ export function useGlobalWorkersState({
   // 401/403：刷新/轮询不能再静默保留旧数据；显式提示重新登录。
   const authError = ref('')
 
-  function noteAuthError(e) {
-    if (!isAdminAuthError(e)) return false
-    authError.value = (e && e.message) || tr('err_session_expired')
-    return true
-  }
 
   const pageSize = ref(10)
   const providerPage = ref(1)
@@ -222,7 +217,7 @@ export function useGlobalWorkersState({
     } catch (e) {
       error.value = e.message
       loadError.value = e.message
-      noteAuthError(e)
+      noteAdminAuthError(e, authError, tr)
       providers.value = []
       workers.value = []
     } finally {
@@ -250,7 +245,7 @@ export function useGlobalWorkersState({
         sandboxProvider.value = rows.find((p) => p.provider_id === sid) || sandboxProvider.value
       }
     } catch (e) {
-      if (noteAuthError(e)) {
+      if (noteAdminAuthError(e, authError, tr)) {
         // 会话失效：清掉陈旧列表并停止继续轮询，页面显示重新登录提示。
         providers.value = []
         workers.value = []

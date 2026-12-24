@@ -86,6 +86,8 @@ def upsert_system_llm(body: SystemLLMBody, admin: dict = Depends(require_admin))
             raise HTTPException(400, detail={"code": 400, "error_code": "API_KEY_REQUIRED",
                                              "message": "首次配置必须提供 API key"})
         action = "update" if row else "create"
+        _audit_event = ("admin_system_llm_updated" if row
+                        else "admin_system_llm_created")
         if row:
             c.execute("UPDATE grape_t_system_llm_credentials SET provider=?, api_key_enc=?, "
                       "base_url=?, model=?, enabled=?, updated_by=?, updated_at=? WHERE id=?",
@@ -105,7 +107,7 @@ def upsert_system_llm(body: SystemLLMBody, admin: dict = Depends(require_admin))
              f"by={admin.get('username') or ''}")
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit(f"admin_system_llm_{action}", operator_id=admin.get("id"),
+        log_audit(_audit_event, operator_id=admin.get("id") or 0,
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(rid), "engine": engine_type, "source": "system",
                           "action": action})

@@ -36,6 +36,13 @@ export function isAdminAuthError(err) {
   return !!err && (err.status === 401 || err.status === 403)
 }
 
+// 401/403 统一写入 authError：两个 composable 共用同一判定与文案赋值。
+export function noteAdminAuthError(err, authError, tr) {
+  if (!isAdminAuthError(err)) return false
+  if (authError) authError.value = (err && err.message) || tr('err_session_expired')
+  return true
+}
+
 export function reloginAdmin() {
   try { globalThis.localStorage.removeItem(ADMIN_TOKEN_KEY) } catch (e) { /* ignore */ }
   try { globalThis.location.reload() } catch (e) { /* ignore */ }

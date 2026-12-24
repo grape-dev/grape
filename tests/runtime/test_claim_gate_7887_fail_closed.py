@@ -147,3 +147,19 @@ def test_real_sql_error_not_masked_as_old_schema():
     assert st["read_error"] is True, st
     block = engine_claim_block(object(), 1, state=st, check_capacity=False)
     assert block.allowed is False and block.reason == "runtime_read_error", block
+
+
+class _CompatFallbackErrorCursor(_OldRuntimeCursor):
+    """缺列触发的兼容回查本身遇到锁/连接错误：不得回默认值放行。"""
+
+    def execute(self, sql, params=()):
+        if "COALESCE(runtime_type" in sql:
+            raise RuntimeError("database is locked")
+        return super().execute(sql, params)
+
+
+def test_old_schema_compat_fallback_real_error_fails_closed():
+    st = _runtime_probe_state(_CompatFallbackErrorCursor(), 1)
+    assert st["read_error"] is True, st
+    block = engine_claim_block(object(), 1, state=st, check_capacity=False)
+    assert block.allowed is False and block.reason == "runtime_read_error", block

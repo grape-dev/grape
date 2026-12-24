@@ -10,33 +10,11 @@ from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.audit.mask import mask_payload
+from src.domains.mgmt.auth.audit import ADMIN_CONFIG_LEGACY_EVENT_TYPES
 
 from .common import add_eq, add_eq_encrypted, as_int as _as_int, map_row, normalize_time
 
 _normalize_time = normalize_time
-
-#: 历史 event_type=admin_config_saved 的查询兼容映射（兼容改造）：新写入按真实动作
-#: 落 event_type，但管理台旧筛选/看板仍按 admin_config_saved 过滤，需一并命中。
-ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({
-    "admin_config_saved", "admin_config_updated",
-    "admin_job_redriven", "admin_job_redrive_failed",
-    "admin_template_published", "admin_template_publish_failed",
-    "admin_template_disabled", "admin_template_deleted",
-    "admin_template_cleanup_missing", "admin_templates_scanned",
-    "admin_scan_job_enqueued", "admin_scan_job_wait_failed",
-    "admin_probe_job_enqueued",
-    "admin_worker_renamed", "admin_worker_disabled", "admin_worker_enabled",
-    "admin_worker_device_reset", "admin_worker_reissue_failed",
-    "admin_worker_disable_failed", "admin_worker_enable_failed",
-    "admin_worker_revoke_credential_delete_failed",
-    "admin_worker_revoke_relay_reclaim_failed",
-    "admin_provider_created", "admin_provider_updated", "admin_provider_deleted",
-    "admin_provider_disabled_on_revoke", "admin_provider_observe_enqueued",
-    "admin_sandbox_kill_enqueued", "admin_sandbox_kill_failed",
-    "admin_system_llm_created", "admin_system_llm_updated",
-    "admin_system_llm_enabled", "admin_system_llm_disabled",
-    "admin_system_llm_deleted",
-})
 MAX_LIMIT = QUERY_MAX_LIMIT
 DEFAULT_LIMIT = QUERY_DEFAULT_LIMIT
 _EXPORT_COLUMNS = (

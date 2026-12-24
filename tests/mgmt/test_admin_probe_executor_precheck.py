@@ -388,6 +388,8 @@ def test_scan_templates_soft_queues_when_no_executor(provider):
     assert res["job_id"] == res["worker_job_id"]
     assert res["reason"] == "NO_SCAN_EXECUTOR"
     assert res["scanned"] == 0 and res["valid"] == 0
+    res2 = admin_scan_templates(pid, admin=_admin())
+    assert res2["reused"] is True and res2["job_id"] == res["job_id"]
     from src.kernel.session_manager import db, db_lock
 
     with db_lock:
