@@ -110,8 +110,8 @@ def test_repo_list_carries_scene_options_and_filters_by_scene(monkeypatch):
 
     monkeypatch.setattr(ic, "_query_tasks", _fake_query)
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": 0)
-    monkeypatch.setattr(ri, "_issue_attachments_batch", lambda repo_keys: {})
-    monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda repo_keys, cache=True: [
+    monkeypatch.setattr(ri, "_issue_attachments_batch", lambda repo_keys, *a, **k: {})
+    monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda repo_keys, *a, **k: [
         {"id": -901, "issue_number": 901, "title": "PR without scene", "status": "pending",
          "created_at": "2026-12-15T10:00:00+08:00", "scene_id": "", "is_pr_event": True},
         {"id": -902, "issue_number": 902, "title": "PR in scene", "status": "pending",
