@@ -266,6 +266,63 @@ def test_private_card_public_http_endpoints_rejected():
         build_platform_card("gitlab-imom", card)
 
 
+def test_public_host_with_private_http_endpoint_rejected():
+    base = _public_card()
+    with pytest.raises(PlatformCardError):
+        build_platform_card(
+            "public-gitlab",
+            {**base, "api_base": "http://127.0.0.1:18080/api/v4"},
+        )
+    with pytest.raises(PlatformCardError):
+        build_platform_card(
+            "public-gitlab",
+            {**base, "download_base": "http://127.0.0.1:18080"},
+        )
+
+
+def test_numeric_single_label_hosts_rejected():
+    base = _public_card()
+    for host in ("134744072", "0x7f000001", "7f000001"):
+        with pytest.raises(PlatformCardError):
+            build_platform_card(
+                "public-gitlab",
+                {
+                    **base,
+                    "host": host,
+                    "api_base": f"http://{host}/api/v4",
+                    "download_base": f"http://{host}",
+                },
+            )
+
+
+def test_provider_token_authority_overrides_repo_key_hint(private_card):
+    from starlette.requests import Request
+    from src.api import git_repo_api
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/git-repo/imom/public/imom-code/test-grape/branches",
+        "raw_path": b"/api/git-repo/imom/public/imom-code/test-grape/branches",
+        "query_string": (
+            b"repo_key=gitlab-imom%3Aimom%2Fpublic%2Fimom-code%2Ftest-grape"
+        ),
+        "headers": [],
+        "scheme": "https",
+        "server": ("testserver", 443),
+        "client": ("127.0.0.1", 1234),
+        "root_path": "",
+        "path_params": {"owner": "imom/public/imom-code", "repo": "test-grape"},
+    }
+    request = Request(scope)
+    assert git_repo_api._provider(
+        request, {"repo_key": "gitcode:imom/public/imom-code/test-grape"}
+    ) == "gitcode"
+    assert git_repo_api._provider(
+        request, {"repo_key": "gitlab-imom:imom/public/imom-code/test-grape"}
+    ) == "gitlab-imom"
+
+
 def test_all_subgroup_write_route_variants_match():
     import re
     from fastapi.routing import APIRoute

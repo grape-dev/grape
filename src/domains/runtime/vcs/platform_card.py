@@ -194,7 +194,11 @@ def _is_private_host(host: str) -> bool:
     except ValueError:
         pass
     low = raw.lower()
-    if low == "localhost" or "." not in low:
+    if low == "localhost":
+        return True
+    if "." not in low:
+        if re.fullmatch(r"(?:0x)?[0-9a-f]+", low):
+            return False
         return True
     return low.endswith((".local", ".internal", ".corp", ".lan", ".home", ".intranet"))
 
@@ -590,6 +594,10 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
                                            url_scheme)
                         or "").strip().rstrip("/")
     _validate_instance_url(provider, "download_base", download_base, required=False)
+    if "http" in (_scheme_of(api_base), _scheme_of(download_base)) \
+            and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
     api_auth = (raw.get("api_auth") or _dialect_default(dialect, "api_auth", host)
                 or ("query_token" if dialect == "github" else "bearer_header"))
     if api_auth not in _VALID_API_AUTH:

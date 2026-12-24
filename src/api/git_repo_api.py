@@ -1169,17 +1169,16 @@ def _provider(request: Request,
     """
     from src.kernel.repo_key import parse_repo_key, provider_for_repo
     p = ""
-    if request is not None:
+    raw_rk = str(user.get("repo_key") or "")
+    if ":" in raw_rk:
+        p = parse_repo_key(raw_rk)[0] or ""
+    if not p and request is not None:
         owner = str(request.path_params.get("owner") or "")
         repo = str(request.path_params.get("repo") or "")
         if owner and repo:
             repo_key_hint = (str(request.query_params.get("repo_key") or "")
                              or str(request.headers.get("X-Repo-Key") or ""))
             p = provider_for_repo(f"{owner}/{repo}", repo_key_hint)
-    if not p:
-        raw_rk = str(user.get("repo_key") or "")
-        if ":" in raw_rk:
-            p = parse_repo_key(raw_rk)[0] or ""
     if not p:
         p = "gitcode"
     if not _is_supported_provider(p):
