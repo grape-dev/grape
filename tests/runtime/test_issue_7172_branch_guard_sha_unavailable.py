@@ -1,4 +1,5 @@
 """Issue #7172：分支守卫祖先判定前校验对象可达性并收敛不可解析告警。"""
+import io
 import logging
 import os
 import subprocess
@@ -16,16 +17,20 @@ BRANCH = "feat/issue-7172"
 def _isolate(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     monkeypatch.delenv(bg.SHA_PRECHECK_ENV, raising=False)
-    bg._reset_sha_unavailable_deduper()
+    monkeypatch.delenv(bg.SNAPSHOT_ENV, raising=False)
+    monkeypatch.delenv(bg.SNAPSHOT_REF_ENV, raising=False)
+    bg._sha_unavailable_deduper().reset()
     from src.kernel.session_manager import db
     try:
+        db.execute("DELETE FROM distributed_locks WHERE lock_key LIKE 'branch_guard:%'")
         db.execute("DELETE FROM branch_guard_state")
         db.commit()
     except Exception:
         pass
     yield
-    bg._reset_sha_unavailable_deduper()
+    bg._sha_unavailable_deduper().reset()
     try:
+        db.execute("DELETE FROM distributed_locks WHERE lock_key LIKE 'branch_guard:%'")
         db.execute("DELETE FROM branch_guard_state")
         db.commit()
     except Exception:
@@ -156,6 +161,50 @@ def test_missing_repo_dir_fast_fails_without_git(tmp_path, monkeypatch, caplog):
     assert "cannot change to" not in msgs[0]
 
 
+def test_non_git_dir_fast_fails_without_git(tmp_path, monkeypatch, caplog):
+    plain_dir = tmp_path / "not-a-repo"
+    plain_dir.mkdir()
+    from src.domains.runtime.engine import repogit
+
+    def boom(*_a, **_k):
+        raise AssertionError("git must not be invoked for non-git repo_dir")
+
+    monkeypatch.setattr(repogit, "_run_git", boom)
+    out = bg._ancestor_relation("a" * 40, "b" * 40, str(plain_dir),
+                                repo_key=REPO_KEY, target=BRANCH)
+    assert out is None
+    msgs = _warnings(caplog, "guard_worktree_unavailable")
+    assert len(msgs) == 1
+    assert str(plain_dir) in msgs[0]
+
+
+def test_fetch_passes_token_repo_key_and_falls_back_to_sha(tmp_path, monkeypatch,
+                                                          caplog):
+    local, _origin, c0, c1 = _repo_with_missing_remote_commit(tmp_path)
+    calls = []
+    from src.domains.runtime.engine import repogit
+    real = repogit._run_git
+
+    def spy(args, **kwargs):
+        calls.append((list(args), kwargs))
+        if "fetch" in args and "refs/heads/no-such-branch" in args:
+            return subprocess.CompletedProcess(
+                args, 128, "", "fatal: couldn't find remote ref")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(repogit, "_run_git", spy)
+    assert bg._ancestor_relation(c0, c1, str(local), repo_key=REPO_KEY,
+                                 target="no-such-branch",
+                                 token="tk_test") is True
+    fetches = [c for c in calls if "fetch" in c[0]]
+    assert len(fetches) == 2
+    assert "refs/heads/no-such-branch" in fetches[0][0]
+    assert c1 in fetches[1][0]
+    assert all(kw.get("token") == "tk_test" and kw.get("repo_key") == REPO_KEY
+               for _args, kw in fetches)
+    assert not _warnings(caplog)
+
+
 def test_same_triple_warning_throttled_and_window_roll_summarizes(tmp_path, caplog):
     repo, shas = _linear_repo(tmp_path)
     now = [100.0]
@@ -235,3 +284,45 @@ def test_target_base_snapshot_surfaces_sha_unavailable(tmp_path, caplog):
     assert out["cannot_verify"] == "ancestor_undetermined"
     msgs = _warnings(caplog)
     assert msgs and f"sha={dead}" in msgs[0] and f"target={BRANCH}" in msgs[0]
+
+
+def test_hook_main_blocks_and_surfaces_sha_unavailable(tmp_path, monkeypatch,
+                                                       caplog):
+    repo, shas = _linear_repo(tmp_path)
+    dead = "9999aaaa" * 5
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
+                        lambda *a, **k: {"state": "open"})
+    bg.save_lease_state(REPO_KEY, BRANCH, expected_remote_sha=shas[0])
+    monkeypatch.setattr(
+        bg.sys, "stdin",
+        io.StringIO(
+            f"refs/heads/{BRANCH} {shas[2]} refs/heads/{BRANCH} {dead}\n"))
+    assert bg.hook_main([REPO_KEY]) == 1
+    msgs = _warnings(caplog)
+    assert msgs and f"sha={dead}" in msgs[0]
+    assert f"repo={REPO_KEY}" in msgs[0] and f"target={BRANCH}" in msgs[0]
+
+
+def test_hook_main_allows_when_shas_present_without_fetch(tmp_path, monkeypatch,
+                                                          caplog):
+    repo, shas = _linear_repo(tmp_path)
+    calls = []
+    from src.domains.runtime.engine import repogit
+    real = repogit._run_git
+
+    def spy(args, **kwargs):
+        calls.append(list(args))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(repogit, "_run_git", spy)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
+                        lambda *a, **k: {"state": "open"})
+    monkeypatch.setattr(
+        bg.sys, "stdin",
+        io.StringIO(
+            f"refs/heads/{BRANCH} {shas[2]} refs/heads/{BRANCH} {shas[1]}\n"))
+    assert bg.hook_main([REPO_KEY]) == 0
+    assert not [c for c in calls if "fetch" in c]
+    assert not _warnings(caplog)
