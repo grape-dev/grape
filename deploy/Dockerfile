@@ -1,12 +1,9 @@
-# Issue #7147：worker 运行时 Go 工具链与模块缓存。独立构建阶段装配官方 tarball，
-# 校验 sha256 后带入运行镜像；模块缓存预热为 best-effort，代理不可达只告警、不阻断构建。
-# 现网 /usr/local/go 为 go1.26.x；GO_VERSION 与各架构 sha256 均可 --build-arg 固定。
 FROM python:3.12-slim AS go-toolchain
 ARG GO_VERSION=1.26.11
 ARG GO_SHA256_AMD64=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
 ARG GO_SHA256_ARM64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
 ARG GOPROXY_URL=https://mirrors.aliyun.com/goproxy/,direct
-ARG GO_WARM_MODULES="golang.org/x/mod@latest"
+ARG GO_WARM_MODULES="golang.org/x/mod@v0.20.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl && \
@@ -27,7 +24,6 @@ RUN set -eux; \
     rm -f /tmp/go.tgz; \
     /usr/local/go/bin/go version
 
-# 预热阶段：GOTOOLCHAIN=local 禁止自动切换，模块下载失败只告警（对齐 codegraph / templates 风格）。
 ENV GOTOOLCHAIN=local \
     GOPROXY=${GOPROXY_URL} \
     GOMODCACHE=/root/go/pkg/mod
@@ -104,8 +100,6 @@ RUN cd src/api/frontend/app \
 RUN TEMPLATES_REF=${TEMPLATES_REF} bash scripts/sync_templates.sh \
     || echo "warning: template sync failed at build time; the runtime entrypoint will retry"
 
-# Issue #7147：带入装配好的 Go 工具链与预热模块缓存（构建细节见 go-toolchain 阶段）。
-# 系统旧版 go 保留不删，避免破坏其它依赖；PATH 优先级在文件末尾的 ENV 调整。
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=go-toolchain /root/go/pkg/mod /root/go/pkg/mod
 
@@ -120,9 +114,6 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 # Issue #452: 内网/Docker 环境关闭公网 IP 探测
 ENV GRAPE_AUTO_DETECT_URL=false
 
-# Issue #7147：Go 工具链 PATH 优先级——/usr/local/go/bin 在 /usr/bin 之前，避免系统旧版
-# go 遮蔽装配版本；/opt/grape/.venv/bin 与 $HOME/.local/bin 仍更靠前，grape 入口不被遮蔽。
-# GOTOOLCHAIN=auto 允许命中声明更新的仓库时按需取工具链；GOMODCACHE 与预热阶段一致。
 ENV PATH="/opt/grape/.venv/bin:/root/.local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     GOTOOLCHAIN=auto \
     GOPROXY=${GOPROXY_URL} \
