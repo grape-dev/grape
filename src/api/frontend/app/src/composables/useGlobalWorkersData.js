@@ -2,6 +2,7 @@
 // 列表（Provider/Worker）仍由 useGlobalWorkersState 独占；本 composable 只接管
 // 原先内联在页面里的第二层数据，状态在这里声明一次，页面与子组件只解构使用。
 import { computed, reactive, ref } from 'vue'
+import { isAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersData({
   api,
@@ -13,6 +14,7 @@ export function useGlobalWorkersData({
   pview,
   refreshProviders,
   display,
+  authError,
 }) {
   const {
     sandboxStateText, providerIdOf, isSelectedProviderCurrent, isSandboxProviderCurrent,
@@ -112,6 +114,10 @@ async function loadTemplates() {
     if (seq !== templatesSeq || !isSelectedProviderCurrent(pid)) return
     templatesError.value = e.message
     error.value = e.message
+    if (isAdminAuthError(e)) {
+      if (authError) authError.value = e.message
+      templates.value = []
+    }
   } finally {
     if (seq === templatesSeq) templatesLoading.value = false
   }
@@ -157,6 +163,7 @@ async function loadSandboxes() {
     sandboxRows.value = []
     sandboxTotal.value = 0
     sandboxCounts.value = {}
+    if (isAdminAuthError(e) && authError) authError.value = e.message
   } finally {
     // 过期请求不许关掉后来者的 loading。
     if (seq === sandboxesSeq) sandboxLoading.value = false

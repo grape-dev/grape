@@ -214,7 +214,54 @@ def ensure_worker_core_schema(conn=None) -> None:
         c.execute(_WORKER_EVENTS_DDL)
         for _name, _table, ddl in INDEXES:
             c.execute(ddl)
+        _backfill_provider_worker_bindings(c, conn)
         conn.commit()
+
+
+def _insert_ignore_prefix(conn) -> str:
+    """按实际连接/后端选 INSERT OR IGNORE（SQLite）或 INSERT IGNORE（MySQL）。
+
+    先按连接类型判定 SQLite，避免测试或脚本传入 SQLite 连接时被环境变量
+    ``DEVOPS_DB_BACKEND=mysql`` 误判成 MySQL 语法。
+    """
+    import sqlite3
+
+    if isinstance(conn, sqlite3.Connection):
+        return "INSERT OR IGNORE"
+    from src.kernel.mysql_compat import get_db_backend
+
+    return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+
+
+def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
+    """存量 Provider 回填 SQL（供迁移与单测共同断言双方言语句）。"""
+    return (
+        f"{prefix} INTO {PROVIDER_WORKERS} "
+        "(provider_id, credential_id, role, created_by, created_at) "
+        "SELECT id, runtime_credential_id, 'primary', 'legacy-backfill', ? "
+        "FROM grape_t_sandbox_provider_config "
+        "WHERE COALESCE(runtime_credential_id, 0) > 0"
+    )
+
+
+def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
+    """把旧列 provider_config.runtime_credential_id 幂等补成 primary 绑定行。
+
+    只增不改：已有绑定（含其他 role）不动；不改变旧列主凭据语义。
+    provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
+    回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
+    """
+    legacy_cfg = "grape_t_sandbox_provider_config"
+    if not _table_exists(c, legacy_cfg):
+        return 0
+    if "runtime_credential_id" not in _cols(c, legacy_cfg):
+        return 0
+    if not now:
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc).isoformat()
+    c.execute(provider_workers_backfill_sql(_insert_ignore_prefix(conn)), (now,))
+    return int(getattr(c, "rowcount", 0) or 0)
 
 
 def _index_names(cursor, table: str) -> set:

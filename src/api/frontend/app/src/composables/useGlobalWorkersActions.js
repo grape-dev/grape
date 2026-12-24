@@ -1,6 +1,7 @@
 // Global Workers 页面动作层：Provider/Worker/模板写动作、扫描/探测轮询、确认层。
 // 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
 import { computed, nextTick, reactive, ref } from 'vue'
+import { isAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersActions({
   api,
@@ -22,6 +23,7 @@ export function useGlobalWorkersActions({
   enterWorkersContext,
   data,
   display,
+  authError,
 }) {
   const {
     templates, engineDrafts, templatePage, templateSearch, appliedTemplateQ,
@@ -44,6 +46,11 @@ export function useGlobalWorkersActions({
   const createdWorker = ref(null)
   const installResult = computed(() => createdWorker.value)
   const notice = reactive({ type: '', text: '' })
+  function noteAuthError(e) {
+    if (!isAdminAuthError(e)) return false
+    if (authError) authError.value = (e && e.message) || tr('err_session_expired')
+    return true
+  }
   let noticeTimer = null
 
   const editForm = reactive({ provider_id: '', name: '', platform: '', endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app', extra_config: {} })
@@ -553,24 +560,27 @@ function scanStatusText(job) {
 
 async function scan() {
   if (busy.value || scanActive.value) return
-  // [能力门禁] 即使被程序调用也先解释原因，不只依赖按钮 disabled。
-  if (!providerActionReady(selected.value)) {
-    setNotice('error', providerActionTip(selected.value))
-    return
-  }
+  if (!selected.value || !selected.value.provider_id) return
   busy.value = true; error.value = ''
   try {
     const d = await api(`/global-workers/${selected.value.provider_id}/scan-jobs`, { method: 'POST', body: {} })
     jobId.value = d.job_id; job.value = d
     scanPollStarted = Date.now()
     const epoch = ++scanPollEpoch
+    const reason = String(d.reason || '')
+    if (reason === 'NO_SCAN_EXECUTOR' || reason === 'NO_MATCHING_CAPABILITY') {
+      // #7887：无在线 Worker/能力暂不匹配时服务端已软入队；明确告知等待 Worker，
+      // 不再把按钮置灰或误报为失败。
+      setNotice('success', tr('scan_queued_for_worker'))
+    }
     await pollJob(epoch)
   } catch (e) {
+    if (noteAuthError(e)) { error.value = e.message; return }
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (d.error_group === 'WORKER_OFFLINE' ||
         code === 'NO_SCAN_EXECUTOR' || code === 'NO_MATCHING_CAPABILITY')) {
-      // Worker-only：无在线 Worker / 平台能力不匹配 = 不可执行，不是可重试失败。
+      // 旧服务端兼容：Worker-only 409 仍按不可执行提示。
       setNotice('error', code === 'NO_MATCHING_CAPABILITY' ? tr('probe_no_capability') : tr('probe_no_executor'))
       error.value = e.message
       return
@@ -602,6 +612,12 @@ async function pollJob(epoch = scanPollEpoch) {
       scanTimer = setTimeout(() => pollJob(epoch), 1500)
     }
   } catch (e) {
+    if (noteAuthError(e)) {
+      if (scanTimer) { clearTimeout(scanTimer); scanTimer = null }
+      scanPollStarted = 0
+      error.value = e.message
+      return
+    }
     error.value = e.message
     scanPollFailures += 1
     if (scanPollFailures <= 5 && jobId.value) {
@@ -665,6 +681,7 @@ async function probe(t) {
     setNotice('success', r.executor_state === 'busy' ? tr('probe_queued_busy') : tr('probe_queued'))
     ensureProbePolling()
   } catch (e) {
+    if (noteAuthError(e)) { error.value = e.message; return }
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (code === 'NO_PROBE_EXECUTOR' || code === 'NO_MATCHING_CAPABILITY')) {
@@ -748,6 +765,11 @@ async function pollProbeJobs(epoch) {
     if (active) ensureProbePolling()
     else clearProbePolling()
   } catch (e) {
+    if (noteAuthError(e)) {
+      clearProbePolling()
+      error.value = e.message
+      return
+    }
     probePollFailures += 1
     if (probePollFailures <= 5) {
       setNotice('error', tr('probe_status_unknown'))

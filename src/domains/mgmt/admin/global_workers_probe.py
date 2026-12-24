@@ -67,7 +67,7 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
         }
         if error is not None:
             detail["error"] = str(error)[:300]
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit(action, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
     except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断管理操作
         log.warning(f"{action} audit failed: {_audit_e}")

@@ -4,6 +4,7 @@
 // probe / publish / worker 生命周期）仍留在 AdminGlobalWorkersTabs.vue，避免把
 // 门禁（providerActionReady / providerActionTip）的调用点搬离静态守卫的检查范围。
 import { computed, ref, watch } from 'vue'
+import { isAdminAuthError } from './useAdminApi.js'
 
 export function useGlobalWorkersState({
   api,
@@ -22,6 +23,14 @@ export function useGlobalWorkersState({
   // Action errors keep using `error` (toast), so a failed save never blanks the
   // list UI.
   const loadError = ref('')
+  // 401/403：刷新/轮询不能再静默保留旧数据；显式提示重新登录。
+  const authError = ref('')
+
+  function noteAuthError(e) {
+    if (!isAdminAuthError(e)) return false
+    authError.value = (e && e.message) || tr('err_session_expired')
+    return true
+  }
 
   const pageSize = ref(10)
   const providerPage = ref(1)
@@ -202,6 +211,7 @@ export function useGlobalWorkersState({
     loadError.value = ''
     try {
       const data = await endpoints.list()
+      authError.value = ''
       providers.value = data.providers || []
       workers.value = data.workers || []
       if (selected.value) {
@@ -212,6 +222,7 @@ export function useGlobalWorkersState({
     } catch (e) {
       error.value = e.message
       loadError.value = e.message
+      noteAuthError(e)
       providers.value = []
       workers.value = []
     } finally {
@@ -222,10 +233,11 @@ export function useGlobalWorkersState({
   // 周期刷新只更新 provider/executor 字段：不动搜索、分页、表单、路由与 selected 身份。
   let refreshInFlight = false
   async function refresh() {
-    if (refreshInFlight) return
+    if (refreshInFlight || authError.value) return
     refreshInFlight = true
     try {
       const data = await api('/global-workers')
+      authError.value = ''
       const rows = data.providers || []
       providers.value = rows
       workers.value = data.workers || []
@@ -238,7 +250,15 @@ export function useGlobalWorkersState({
         sandboxProvider.value = rows.find((p) => p.provider_id === sid) || sandboxProvider.value
       }
     } catch (e) {
-      // 周期刷新失败保留旧值，不打断页面（下一次 tick 再试）。
+      if (noteAuthError(e)) {
+        // 会话失效：清掉陈旧列表并停止继续轮询，页面显示重新登录提示。
+        providers.value = []
+        workers.value = []
+        selected.value = null
+        sandboxProvider.value = null
+        loadError.value = authError.value
+      }
+      // 其它瞬时网络错误保留旧值（下一次 tick 再试），不打断页面。
     } finally {
       refreshInFlight = false
     }
@@ -263,6 +283,7 @@ export function useGlobalWorkersState({
     loading,
     error,
     loadError,
+    authError,
     pageSize,
     providerPage,
     workerPage,

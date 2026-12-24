@@ -30,6 +30,17 @@ export async function refreshAdminToken() {
   return ''
 }
 
+// 401（会话过期）/ 403（权限不足）：Global Workers 刷新/轮询需显式提示重登，
+// 不能静默保留旧数据。
+export function isAdminAuthError(err) {
+  return !!err && (err.status === 401 || err.status === 403)
+}
+
+export function reloginAdmin() {
+  try { globalThis.localStorage.removeItem(ADMIN_TOKEN_KEY) } catch (e) { /* ignore */ }
+  try { globalThis.location.reload() } catch (e) { /* ignore */ }
+}
+
 // 统一错误映射：后端 detail 是结构化对象，前端只展示稳定可读文案。
 //
 // 401 / 403 必须分开：管理台会话过期（401）此前被 `includes('401')` 归到

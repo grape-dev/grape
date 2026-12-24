@@ -69,9 +69,10 @@ def _audit_sandbox_kill(admin: dict, provider_id: str, sandbox_id: str, *,
 
         _res = result or {}
         _failed = bool(error)
+        _event_type = ("admin_sandbox_kill_failed" if _failed
+                       else "admin_sandbox_kill_enqueued")
         detail = {
-            "action": ("admin_sandbox_kill_failed" if _failed
-                       else "admin_sandbox_kill_enqueued"),
+            "action": _event_type,
             "provider_id": str(provider_id),
             "sandbox_id": str(sandbox_id),
             "job_id": str(_res.get("worker_job_id") or ""),
@@ -87,7 +88,7 @@ def _audit_sandbox_kill(admin: dict, provider_id: str, sandbox_id: str, *,
                                 ("sandbox_id", "status", "worker_job_id",
                                  "sandbox_state", "task_state", "already")
                                 if k in _res}
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
     except Exception as exc:  # noqa: BLE001 - 审计失败不阻断杀箱
         log.warning("admin sandbox kill audit failed: %s", exc)
@@ -719,7 +720,7 @@ def admin_create_provider(body: ProviderCreateBody, admin: dict = Depends(requir
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_provider_created", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": pid, "action": "create_provider_only"})
     except Exception as exc:  # noqa: BLE001
@@ -808,7 +809,7 @@ def admin_update_provider(provider_id: str, body: ProviderUpdateBody,
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_provider_updated", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": provider_id, "platform": platform,
                           "max_sandboxes": max_sb, "template_governance": governance})
@@ -859,7 +860,7 @@ def admin_global_provider_observe(provider_id: str, admin: dict = Depends(requir
                                      created_by=(admin.get("username") or "admin"))
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_provider_observe_enqueued", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": provider_id, "action": "observe_enqueue",
                           "job_id": jid, "job_type": "observe"})
@@ -916,7 +917,7 @@ def admin_delete_provider(provider_id: str, body: ProviderDeleteBody = None,
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_provider_deleted", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(provider_id), "source": "provider", "action": "delete"})
     except Exception as exc:  # noqa: BLE001

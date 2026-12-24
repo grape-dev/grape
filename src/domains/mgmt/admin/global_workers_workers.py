@@ -32,7 +32,8 @@ def _audit_worker_write_failed(cid: int, action: str, admin: dict, *,
     """
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        _event_type = f"admin_worker_{action}"
+        log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cid), "source": "worker", "action": action,
                           "outcome": "failed",
@@ -187,7 +188,7 @@ def admin_update_global_worker(cid: int, body: WorkerUpdateBody,
                           "message": "worker name already exists"}) from exc
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_worker_renamed", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"cred_id": str(cid), "action": "rename_global_worker", "name": name[:191]})
     except Exception as exc:  # noqa: BLE001
@@ -283,7 +284,7 @@ def admin_disable_global_worker(cid: int, admin: dict = Depends(require_admin)):
             "message": "credential state changed before it could be disabled; refresh and retry"})
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_worker_disabled", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cid), "source": "worker", "action": "disable"})
     except Exception as exc:  # noqa: BLE001
@@ -334,7 +335,7 @@ def admin_enable_global_worker(cid: int, admin: dict = Depends(require_admin)):
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_worker_enabled", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cid), "source": "worker", "action": "enable"})
     except Exception as exc:  # noqa: BLE001
@@ -360,7 +361,7 @@ def admin_reset_device_binding(cid: int, admin: dict = Depends(require_admin)):
     admin_reset_runtime_credential_device(cid)
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_worker_device_reset", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"cred_id": str(cid), "action": "reset_device_binding"})
     except Exception as exc:  # noqa: BLE001
@@ -538,12 +539,12 @@ def _audit_revoke(cid: int, admin: dict, pids, disabled, detached,
         # 最后一个 Worker 吊销会置 Provider enabled=0；Provider 停用是独立的状态变更，
         # 需按 Provider 留痕，否则只能从吊销行反推。
         for _pid in disabled:
-            log_audit("admin_config_saved", operator_id=admin.get("id"),
+            log_audit("admin_provider_disabled_on_revoke", operator_id=admin.get("id"),
                       user_id=str(admin.get("id") or ""),
                       detail={"id": str(_pid), "source": "provider", "action": "disable"})
         # 回收失败必须可追溯（append-only 审计链 + 结构化日志），不能只靠响应字段。
         if relay_failures:
-            log_audit("admin_config_saved", operator_id=admin.get("id"),
+            log_audit("admin_worker_revoke_relay_reclaim_failed", operator_id=admin.get("id"),
                       user_id=str(admin.get("id") or ""),
                       detail={"id": str(cid), "source": "worker",
                               "action": "revoke_relay_key_reclaim_failed",

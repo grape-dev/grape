@@ -35,7 +35,7 @@
             <button class="btn btn-o btn-sm" :disabled="busy || !providerActionReady(selected)" :title="providerActionTip(selected)" @click="openSandboxes(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-box"/></svg>{{ tr('view_sandboxes') }}</button>
             <button class="btn btn-o btn-sm gw-primary" :disabled="busy" @click="openEditProvider(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-edit"/></svg>{{ tr('action_edit') }}</button>
             <button class="btn btn-o btn-sm" :disabled="busy" @click="attachTo(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-plug"/></svg>{{ tr('attach_worker') }}</button>
-            <button class="btn btn-o btn-sm" :disabled="busy || scanActive || !providerActionReady(selected)" :title="providerActionTip(selected)" :aria-busy="scanActive" @click="scan">
+            <button class="btn btn-o btn-sm" :disabled="busy || scanActive" :title="tr('scan_queue_tip')" :aria-busy="scanActive" @click="scan">
               <span v-if="scanActive" class="gw-spinner"></span><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-scan"/></svg>{{ scanActive ? tr('scan_status_running') : tr('scan_templates') }}
             </button>
             <button class="btn btn-o btn-sm" :disabled="busy || !providerActionReady(selected)" :title="providerActionTip(selected)" @click="cleanupMissing">

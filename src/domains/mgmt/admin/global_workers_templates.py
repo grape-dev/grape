@@ -84,9 +84,10 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
         from src.domains.mgmt.auth.audit import log_audit
         _failed = error is not None
         _result = result or {}
+        _event_type = (failed_action or action) if _failed else action
         detail = {
             # 失败行用独立 action（admin_template_publish_failed），成功/失败可分别检索。
-            "action": (failed_action or action) if _failed else action,
+            "action": _event_type,
             "provider_id": provider_id,
             "object_id": object_id,
             "template_id": str(_result.get("template_id") or object_id or ""),
@@ -104,7 +105,7 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
                 k: _result[k] for k in ("review_status", "engines", "status",
                                         "worker_job_id", "job_id")
                 if k in _result}
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
     except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断管理操作
         log.warning(f"{action} audit failed: {_audit_e}")
@@ -199,20 +200,38 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
     """同步模板扫描（Worker pull）：入队 scan job 并等待 Worker 回执。
 
     唯一执行面 = Worker（文档 §10.23）：控制面不再 import adapter / 调
-    ``list_templates``。无在线 Worker → 409 ``NO_SCAN_EXECUTOR``（不回落直连）。
-    Worker 回执后用 mgmt 侧 ``reconcile_sandbox_scan_result`` 落库（纯 DB 写），
-    并把真实 added/disabled/updated 回填到响应（旧实现 worker 分支恒 added=0）。
+    ``list_templates``。无在线 Worker 或平台能力暂不匹配时按 #7887 软入队：
+    正常返回 200 + status=queued + additive reason（job 等 Worker 上线/能力
+    补齐后 claim），不再直接 409。Worker 回执后用 mgmt 侧
+    ``reconcile_sandbox_scan_result`` 落库（纯 DB 写），并把真实
+    added/disabled/updated 回填到响应（旧实现 worker 分支恒 added=0）。
     """
     _support.facade()._require_global_provider(provider_id)
-    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
-    from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
-    _require_worker_executor(
-        provider_id, error_code="NO_SCAN_EXECUTOR",
-        message="no online Worker bound to this provider; scan is Worker-pull only")
     from src.domains.mgmt.public import (
+        enqueue_sandbox_worker_job,
         reconcile_sandbox_scan_result,
         run_sandbox_worker_job,
     )
+    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
+    from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
+    _soft_reason = ""
+    try:
+        _require_worker_executor(
+            provider_id, error_code="NO_SCAN_EXECUTOR",
+            message="no online Worker bound to this provider; scan is Worker-pull only")
+    except HTTPException as _exc:
+        # #7887：管理台扫描入口改为入队即返回（additive 200/queued），
+        # 无在线 Worker 或平台能力暂不匹配都不再直接 409；job 留队列等 Worker
+        # 上线/能力补齐后 claim。已发布 settings 端点的 409 语义不变。
+        if int(getattr(_exc, "status_code", 0) or 0) != 409:
+            raise
+        _detail = getattr(_exc, "detail", None) or {}
+        _soft_reason = str(_detail.get("error_code") or "NO_SCAN_EXECUTOR")
+        _jid = enqueue_sandbox_worker_job(
+            provider_id, "scan", created_by=(admin.get("username") or "admin"))
+        return {"scanned": 0, "valid": 0, "added": 0, "disabled": 0, "updated": 0,
+                "worker_job_id": _jid, "job_id": _jid, "status": "queued",
+                "reason": _soft_reason, "executor": "worker"}
     _r = run_sandbox_worker_job(provider_id, "scan",
                                 created_by=(admin.get("username") or "admin"),
                                 timeout_sec=WORKER_SCAN_TIMEOUT_SEC,
@@ -221,7 +240,8 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
     if _r.get("pending"):
         # A4：请求内等待上界到点（Worker 慢/卡住）→ 契约零破坏的 additive queued。
         return {"scanned": 0, "valid": 0, "added": 0, "disabled": 0, "updated": 0,
-                "worker_job_id": _r.get("job_id"), "status": "queued",
+                "worker_job_id": _r.get("job_id"), "job_id": _r.get("job_id"),
+                "status": "queued",
                 "reason": "WORKER_REPLY_PENDING", "executor": "worker"}
     if not _r.get("ok"):
         raise HTTPException(status_code=502, detail={"code": 502, "error_code": "SCAN_FAILED",
@@ -350,7 +370,7 @@ def admin_disable_template(provider_id: str, tpl_id: str, admin: dict = Depends(
         log.warning(f"disable template runtime offline failed provider={provider_id}: {_off_e}")
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_template_disabled", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": str(provider_id), "template_id": str(tpl_id),
                           "template_uid": str(_tplrow[1] or ""), "action": "disable_template"})
@@ -398,7 +418,7 @@ def admin_delete_template(provider_id: str, tpl_id: str,
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_template_deleted", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": str(provider_id), "template_id": str(tpl_id),
                           "template_uid": str(row[1] or ""), "action": "delete_template"})
@@ -467,7 +487,7 @@ def admin_cleanup_missing_templates(provider_id: str,
     if removed:
         try:
             from src.domains.mgmt.auth.audit import log_audit
-            log_audit("admin_config_saved", operator_id=admin.get("id"),
+            log_audit("admin_template_cleanup_missing", operator_id=admin.get("id"),
                       user_id=str(admin.get("id") or ""),
                       detail={"provider_id": str(provider_id),
                               "action": "cleanup_missing_templates",
@@ -613,17 +633,25 @@ def _scan_wait_error_sink(job_id: str, provider_id: str, admin: dict):
 def admin_create_scan_job(provider_id: str, admin: dict = Depends(require_admin)):
     """异步扫描：返回 job_id；同 Provider 已有 queued/running 任务时复用。
 
-    [能力门禁 2026-12-18] 扫描同样只能由 Worker 执行：入队前走与 Probe 同一套
-    executor 预检，无在线 Worker → 409 NO_PROBE_EXECUTOR；平台能力不匹配 →
-    409 NO_MATCHING_CAPABILITY（前端置灰只是体验，服务端才是闸）。
+    #7887：管理台内部入口改为软入队；无在线 Worker 或平台能力暂不匹配时不
+    直接 409，正常落 queued job（additive reason 字段），等 Worker 上线/能力
+    补齐后 claim。在线可用 Worker 时仍保留原有后台等待审计路径。
     """
-    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
-    from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
-    _require_worker_executor(
-        provider_id, error_code="NO_SCAN_EXECUTOR",
-        message="no online Worker bound to this provider; scan is Worker-pull only")
     from src.domains.mgmt.public import enqueue_sandbox_worker_job
     from src.kernel.session_manager import db, db_lock
+
+    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
+    from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
+    _soft_reason = ""
+    try:
+        _require_worker_executor(
+            provider_id, error_code="NO_SCAN_EXECUTOR",
+            message="no online Worker bound to this provider; scan is Worker-pull only")
+    except HTTPException as _exc:
+        if int(getattr(_exc, "status_code", 0) or 0) != 409:
+            raise
+        _detail = getattr(_exc, "detail", None) or {}
+        _soft_reason = str(_detail.get("error_code") or "NO_SCAN_EXECUTOR")
 
     with db_lock:
         c = db.cursor()
@@ -636,10 +664,17 @@ def admin_create_scan_job(provider_id: str, admin: dict = Depends(require_admin)
                   "ORDER BY created_at DESC LIMIT 1", (provider_id, SCAN_JOB_TYPE))
         _active = c.fetchone()
         if _active:
-            return {"job_id": _active[0], "status": _active[1], "reused": True}
+            _out = {"job_id": _active[0], "status": _active[1], "reused": True}
+            if _soft_reason:
+                _out["reason"] = _soft_reason
+            return _out
     job_id = enqueue_sandbox_worker_job(
         provider_id, SCAN_JOB_TYPE, created_by=(admin.get("username") or "admin"),
         dedupe_active=True)
+    if _soft_reason:
+        # 无可用执行器：只落队列，不启动等待线程（否则线程必超时并写失败审计）。
+        return {"job_id": job_id, "status": "queued", "reused": False,
+                "reason": _soft_reason}
     # 统一后台任务包装（保存句柄 / 捕获异常 / 失败写审计），不再裸起 daemon 线程：
     # 裸线程的异常会随线程结束静默消失，等待失败只能事后翻日志。
     spawn_background(_wait_scan_job, job_id, provider_id, admin,

@@ -6,6 +6,20 @@
             <p class="gw-sub">{{ tr('overview_sub') }}</p>
           </div>
         </div>
+        <div v-if="authError" class="gw-error-state" role="alert" data-testid="gw-landing-auth-error">
+          <b>{{ tr('auth_expired_title') }}</b>
+          <p>{{ tr('auth_expired_hint') }} ({{ authError }})</p>
+          <button class="btn btn-o btn-sm" @click="relogin">{{ tr('relogin') }}</button>
+        </div>
+        <div v-else-if="loading" class="gw-list-mask is-inline" role="status" aria-live="polite">
+          <span class="gw-loader"></span>{{ tr('overview_loading') }}
+        </div>
+        <div v-else-if="loadError" class="gw-error-state" role="alert" data-testid="gw-landing-error">
+          <b>{{ tr('overview_error_title') }}</b>
+          <p>{{ loadError }}</p>
+          <button v-if="retryList" class="btn btn-o btn-sm" @click="retryList">{{ tr('retry') }}</button>
+        </div>
+        <template v-else>
         <div class="gw-landing-stats">
           <button type="button" class="gw-landing-stat" @click="switchTab('providers')">
             <b>{{ providers.length }}</b>
@@ -28,13 +42,19 @@
             <svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-worker"/></svg>{{ tr('overview_open_workers') }}
           </button>
         </div>
+        </template>
       </section>
 </template>
 
 <script setup>
 defineProps([
+  'authError',
+  'loadError',
+  'loading',
   'onlineWorkers',
   'providers',
+  'relogin',
+  'retryList',
   'switchTab',
   'workers',
 ])
@@ -54,4 +74,5 @@ const tr = (key, params) => t(key, params)
 .gw-landing-stat b{font-size:22px;line-height:1.1;color:var(--gw-strong);font-variant-numeric:tabular-nums}
 .gw-landing-stat span{font-size:11.5px;color:var(--gw-muted-2)}
 .gw-landing-actions{display:flex;gap:8px;flex-wrap:wrap}
+.gw-list-mask.is-inline{position:static;padding:16px;border:1px solid var(--gw-line-3);border-radius:12px}
 </style>
