@@ -351,7 +351,7 @@ def test_all_subgroup_write_route_variants_match():
             if not methods or not any(m != "GET" for m in methods):
                 continue
             variants.append((route, path, methods))
-    assert variants
+    assert len(variants) == 60
     from src.api.main import app
     from fastapi.testclient import TestClient
     client = TestClient(app)
