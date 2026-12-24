@@ -383,8 +383,11 @@ jobs:
         # 值写错时 CI 仍绿。与前端缓存棘轮同批纳入本步骤，改了就跑。
         # PR #3173 QA F3：chunk 源指纹棘轮（源变而版本号未抬档必须红）同样只挂
         # check-all.sh，CI 无入口——chunk 输入改了、页面版本号没动时 CI 仍绿。
+        # Issue #6619：__FEATURES__.rum 与 __FARO_ENABLED__ 同源、faro.js 门控回归
+        # 未挂 CI 则回退不变红，与上述 faro 契约用例同批纳入本步骤。
         run: |
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
+                            tests/api/test_issue_6619_faro_rum_gate.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py \
                             tests/api/test_i18n_locale_cache_ratchet.py \

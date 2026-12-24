@@ -38,8 +38,10 @@ def plugins_enabled() -> bool:
 
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
+    # rum 与 shell HTML 里的 __FARO_ENABLED__ 同源（都取 faro_enabled()），两处取值
+    # 必须一致：前端要么按 __FEATURES__.rum 读，要么按兼容标记读，不能各判一套。
     flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
-             "ui": ui_config()}
+             "ui": ui_config(), "rum": faro_enabled()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
@@ -171,8 +173,8 @@ def apply_feature_flags(html: str) -> str:
 
 # ---- 前端 RUM（Faro）注入开关 ----
 # 上报反代 /faro/collect 的上游必须由 ``GRAPE_FARO_UPSTREAM`` 显式提供（Alloy
-# faro.receiver）；未配置时反代固定 503，此时前端仍注入 SDK 只会每会话打空包
-# → 这里在渲染 shell HTML 时整块移除（配了上游即自动恢复，无需改代码）。
+# faro.receiver）；未配置时反代回 204 + ``X-Grape-Faro: disabled``，此时前端仍注入
+# SDK 只会每会话打空包 → 这里在渲染 shell HTML 时整块移除（配了上游即自动恢复，无需改代码）。
 _FARO_SCRIPT_RE = re.compile(
     r"[ \t]*<script[^>]*src=\"/static/js/vendor/faro-web-sdk\.iife\.js[^\"]*\"[^>]*>\s*</script>[ \t]*(?:<!--.*?-->)?[ \t]*\r?\n"
     r"[ \t]*<script[^>]*src=\"/static/js/vendor/faro-web-tracing\.iife\.js[^\"]*\"[^>]*>\s*</script>[ \t]*(?:<!--.*?-->)?[ \t]*\r?\n"
