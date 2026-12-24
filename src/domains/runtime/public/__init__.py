@@ -8984,6 +8984,37 @@ def recent_events_by_agent_types_any(repo_keys, agent_types, per_type_limit: int
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
+                                overall_limit: int = 5) -> dict:
+    keys = [str(k) for k in (repo_keys or []) if k]
+    types = [str(t) for t in (agent_types or []) if t]
+    if not keys:
+        return {"overall": [], "by_type": []}
+    ph = ", ".join(["?"] * len(keys))
+    sel = "seq, event_type, agent_type, title, summary, status, created_at"
+    lim = max(1, int(per_type_limit))
+    ol = max(1, int(overall_limit))
+    parts: list[str] = [
+        "SELECT 'all' AS k, * FROM ("
+        f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
+        f" ORDER BY seq DESC LIMIT {ol})"]
+    args: list[Any] = list(keys)
+    for atype in types:
+        parts.append(
+            "SELECT 'type' AS k, * FROM ("
+            f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
+            f" ORDER BY seq DESC LIMIT {lim})")
+        args.extend(keys)
+        args.append(atype)
+    sql = " UNION ALL ".join(parts)
+    with _any_cursor() as c:
+        c.execute(sql, tuple(args))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    overall = [r[1:] for r in rows if r[0] == "all"]
+    by_type = [r[1:] for r in rows if r[0] == "type"]
+    return {"overall": overall, "by_type": by_type}
+
+
 def obs_overview_credential_status_rows_any(org_id: str = "", personal_org: bool = True,
                                             uname: str = "", repo_keys=None) -> list[tuple]:
     """可见凭据的 `(status, last_seen_at)`（未注销；两列列序同 insight 原 SQL）。
@@ -10426,6 +10457,15 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "",
     from src.domains.runtime.engine.engine_select import query_engines as _impl
 
     return _impl(repo_key, scope, agent_type, username, user_id)
+
+
+def query_engines_batch(repo_key: str, username: str = "",
+                        user_id: int | str = 0) -> dict:
+    out: dict = {}
+    for scope in ("global", "user", "repo", "local"):
+        out[scope] = query_engines(repo_key, scope, agent_type="",
+                                   username=username, user_id=user_id)
+    return out
 
 
 def query_engines_status(repo_key: str, scope: str, agent_type: str = "",

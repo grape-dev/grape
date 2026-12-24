@@ -8007,6 +8007,23 @@ def get_host_detail(repo_key: str) -> Any:
     return _impl(repo_key)
 
 
+def dashboard_host_health_any(repo_key: str) -> dict:
+    out: dict = {"webhook_state": None, "host_detail": None, "push_health": None}
+    try:
+        out["webhook_state"] = webhook_state(repo_key)
+    except Exception:
+        pass
+    try:
+        out["host_detail"] = get_host_detail(repo_key)
+    except Exception:
+        pass
+    try:
+        out["push_health"] = push_credential_health_any(repo_key)
+    except Exception:
+        pass
+    return out
+
+
 def get_host_failure(repo_key: str) -> Any:
     """未注册仓库的托管失败诊断（Issue #5472；None=无记录）。"""
     from src.domains.mgmt.user.db import get_host_failure as _impl

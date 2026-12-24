@@ -824,9 +824,17 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
     except Exception as e:
         log.warning(f"obs rollup series failed: {e}")
         return out
+    agg = _aggregate_series_rows(rows)
+    for metric in mets:
+        out[metric] = agg.get(metric, [])
+    return out
+
+
+def _aggregate_series_rows(rows: Iterable[tuple]) -> Dict[str, List[Dict[str, Any]]]:
     agg: Dict[Tuple[str, str], List[Tuple[float, int]]] = {}
     for metric, b_start, value, cnt in rows:
         agg.setdefault((metric, b_start), []).append((float(value or 0), int(cnt or 0)))
+    out: Dict[str, List[Dict[str, Any]]] = {}
     for (metric, b_start), items in sorted(agg.items(), key=lambda kv: kv[0][1]):
         if metric in P95_METRICS:
             v = max(x[0] for x in items)
@@ -838,8 +846,81 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
         else:
             v = round(sum(x[0] for x in items), 3)
             n = sum(x[1] for x in items)
-        out[metric].append({"bucket": b_start, "value": v, "cnt": n})
+        out.setdefault(metric, []).append({"bucket": b_start, "value": v, "cnt": n})
     return out
+
+
+def series_multi(specs: List[Dict[str, Any]]) -> List[Dict[str, List[Dict[str, Any]]]]:
+    results: List[Dict[str, List[Dict[str, Any]]]] = []
+    norm: List[Dict[str, Any]] = []
+    all_mets: List[str] = []
+    all_dims: List[str] = []
+    all_res: List[str] = []
+    lo: Optional[str] = None
+    hi: Optional[str] = None
+    for spec in specs or []:
+        dims = [d for d in (spec.get("dim_keys") or []) if d]
+        mets = [m for m in (spec.get("metrics") or []) if m]
+        res = spec.get("resolution") or RES_MINUTE
+        start = spec.get("start")
+        end = spec.get("end")
+        norm.append({"dims": set(dims), "mets": set(mets), "resolution": res,
+                     "start": _iso(start) if start else "", "end": _iso(end) if end else ""})
+        for m in mets:
+            if m not in all_mets:
+                all_mets.append(m)
+        for d in dims:
+            if d not in all_dims:
+                all_dims.append(d)
+        if res not in all_res:
+            all_res.append(res)
+        if start:
+            s_iso = _iso(start)
+            lo = s_iso if lo is None or s_iso < lo else lo
+        if end:
+            e_iso = _iso(end)
+            hi = e_iso if hi is None or e_iso > hi else hi
+    if not norm:
+        return []
+    empty_result = lambda s: {m: [] for m in (s.get("metrics") or []) if m}
+    if not all_mets or not all_dims:
+        return [empty_result(s) for s in specs]
+    from src.kernel.owner_db import OwnerDomainUnavailable, db_pair_strict
+    try:
+        db, db_lock = db_pair_strict("insight")
+    except OwnerDomainUnavailable as e:
+        log.error(f"obs rollup series_multi: insight owner DB unavailable, refusing silence: {e}")
+        return [empty_result(s) for s in specs]
+    ph_d = ",".join("?" * len(all_dims))
+    ph_m = ",".join("?" * len(all_mets))
+    ph_r = ",".join("?" * len(all_res))
+    sql = (f"SELECT metric, bucket_start, value, cnt, dim_key FROM obs_metric_rollup"
+           f" WHERE resolution IN ({ph_r}) AND metric IN ({ph_m}) AND dim_key IN ({ph_d})")
+    args: List[Any] = [*all_res, *all_mets, *all_dims]
+    if lo is not None:
+        sql += " AND bucket_start >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND bucket_start <= ?"
+        args.append(hi)
+    sql += " ORDER BY bucket_start"
+    rows: List[tuple] = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(args))
+            rows = list(c.fetchall())
+    except Exception as e:
+        log.warning(f"obs rollup series_multi failed: {e}")
+        return [empty_result(s) for s in specs]
+    for spec, info in zip(specs, norm):
+        sel = [r[:4] for r in rows
+               if r[0] in info["mets"] and r[4] in info["dims"]
+               and r[1] and info["start"] <= r[1] <= info["end"]]
+        agg = _aggregate_series_rows(sel)
+        out = {m: agg.get(m, []) for m in (spec.get("metrics") or []) if m}
+        results.append(out)
+    return results
 
 
 def has_data(resolution: str, start: datetime, end: datetime) -> bool:

@@ -614,7 +614,7 @@ SLO_RULE_ID = 0
 SLO_RULE_NAME = "slo_breached"
 
 def repo_dims(repo: str, user: Optional[Dict[str, Any]] = None,
-              check_visible: bool = True) -> List[str]:
+              check_visible: bool = True, visible: Optional[set] = None) -> List[str]:
     """把页面上的仓库选择器（短名/全名）折算成维度；**越权抛 `RepoNotVisible`**。
 
     与事件视图/rollup 序列同一套口径：`repo` 命中可见集合（含 github: 前缀变体）才算数；
@@ -624,27 +624,31 @@ def repo_dims(repo: str, user: Optional[Dict[str, Any]] = None,
     sk = str(repo or "").strip()
     if not sk:
         return []
-    want = set(repo_key_candidates(to_repo_key(sk)))  # S94/D69：候选集统一
-    if check_visible:
-        from src.domains.insight.observability.overview import RepoNotVisible, visible_repo_keys
-        hit = sorted(want & set(visible_repo_keys(user or {})))
+    want = set(repo_key_candidates(to_repo_key(sk)))
+    if check_visible or visible is not None:
+        from src.domains.insight.observability.overview import RepoNotVisible
+        if visible is None:
+            from src.domains.insight.observability.overview import visible_repo_keys
+            visible = set(visible_repo_keys(user or {}))
+        hit = sorted(want & set(visible))
         if not hit:
             raise RepoNotVisible(sk)
         return [f"repo:{hit[0]}"]
     key = sorted(want)[0]
     return [f"repo:{key}"]
 
-def _repo_dims_from_visible(repo: str, visible: set) -> List[str]:
-    from src.kernel.repo_key import to_repo_key
-    sk = str(repo or "").strip()
-    if not sk:
-        return []
-    want = set(repo_key_candidates(to_repo_key(sk)))
-    hit = sorted(want & set(visible))
-    if not hit:
-        from src.domains.insight.observability.overview import RepoNotVisible
-        raise RepoNotVisible(sk)
-    return [f"repo:{hit[0]}"]
+
+def _scope_context(user: Optional[Dict[str, Any]], global_scope: bool,
+                   repo: str) -> Tuple[set, List[str], Optional[List[str]]]:
+    if repo:
+        if global_scope:
+            return set(), [], repo_dims(repo, check_visible=False)
+        visible = _visible_set(user)
+        return visible, [], repo_dims(repo, check_visible=True, visible=visible)
+    if global_scope:
+        return set(), ["global"], None
+    visible = _visible_set(user)
+    return visible, [f"repo:{k}" for k in sorted(visible)], None
 
 
 def scope_dims(slo: Dict[str, Any], user: Optional[Dict[str, Any]] = None,
@@ -706,21 +710,9 @@ def list_summaries(user: Optional[Dict[str, Any]] = None, global_scope: bool = F
     rollup 查询次数与 SLO 条数解耦。
     """
     now_val = now or _now()
-    visible_set: set = set()
-    visible_dims: List[str] = ["global"] if global_scope else []
-    repo_dims_fixed: Optional[List[str]] = None
-    if repo:
-        if global_scope:
-            repo_dims_fixed = repo_dims(repo, user=user, check_visible=False)
-        else:
-            visible_set = _visible_set(user)
-            repo_dims_fixed = _repo_dims_from_visible(repo, visible_set)
-    elif not global_scope:
-        visible_set = _visible_set(user)
-        visible_dims = [f"repo:{k}" for k in sorted(visible_set)]
+    visible_set, visible_dims, repo_dims_fixed = _scope_context(user, global_scope, repo)
 
-    entries: List[Tuple[Dict[str, Any], List[str], datetime, datetime]] = []
-    layout: List[Optional[Tuple[Any, List[str]]]] = []
+    entries: List[Tuple[Dict[str, Any], List[str], Optional[Tuple[Any, List[str]]]]] = []
     groups: Dict[Any, set] = {}
     for slo in list_slos(enabled_only=True):
         if not global_scope:
@@ -734,30 +726,38 @@ def list_summaries(user: Optional[Dict[str, Any]] = None, global_scope: bool = F
             dims = _dims_from(slo, global_scope, visible_dims)
         start, end = window_of(slo, now_val)
         mets = _SLI_METRICS.get(slo.get("sli_type") or "")
+        key: Optional[Tuple[Any, List[str]]] = None
         if mets and dims:
-            key = (tuple(dims), _iso(start), _iso(end))
-            groups.setdefault(key, set()).update(mets)
-            layout.append((key, dims))
-        else:
-            layout.append(None)
-        entries.append((slo, dims, start, end))
+            gkey = (tuple(dims), _iso(start), _iso(end))
+            groups.setdefault(gkey, set()).update(mets)
+            key = (gkey, dims)
+        entries.append((slo, dims, key))
 
     data_by_group: Dict[Any, Dict[str, List[Dict[str, Any]]]] = {}
     if groups:
         from src.domains.insight.observability import metric_rollup
-        for key, mets in groups.items():
-            dims_t, s_iso, e_iso = key
+        gkeys = list(groups.keys())
+        specs: List[Dict[str, Any]] = []
+        for dims_t, s_iso, e_iso in gkeys:
             _dt_s = _dt(s_iso)
             _dt_e = _dt(e_iso)
-            if _dt_s is None or _dt_e is None:
-                continue
-            data_by_group[key] = metric_rollup.series(
-                list(mets), list(dims_t), _dt_s, _dt_e, _RES_HOUR)
+            specs.append({
+                "metrics": list(groups[(dims_t, s_iso, e_iso)]),
+                "dim_keys": list(dims_t),
+                "start": _dt_s,
+                "end": _dt_e,
+                "resolution": _RES_HOUR,
+            })
+        valid_keys = [k for k, s in zip(gkeys, specs) if s["start"] is not None and s["end"] is not None]
+        valid_specs = [s for s in specs if s["start"] is not None and s["end"] is not None]
+        if valid_specs:
+            results = metric_rollup.series_multi(valid_specs)
+            for k, data in zip(valid_keys, results):
+                data_by_group[k] = data
 
     out: List[Dict[str, Any]] = []
-    for idx, (slo, dims, _start, _end) in enumerate(entries):
-        lay = layout[idx]
-        data = data_by_group.get(lay[0]) if lay else None
+    for slo, dims, key in entries:
+        data = data_by_group.get(key[0]) if key else None
         out.append(compute(slo, dims, now=now_val, allow_engine=bool(global_scope),
                            with_burn=False, rollup_data=data))
     return out
@@ -773,14 +773,10 @@ def detail(slo_id: int, user: Optional[Dict[str, Any]] = None, global_scope: boo
     if not global_scope:
         if slo.get("sli_type") == SLI_AVAIL:
             return None
-        visible_set = _visible_set(user)
-        repo_dims_fixed = _repo_dims_from_visible(repo, visible_set) if repo else None
+        visible_set, visible_dims, repo_dims_fixed = _scope_context(user, False, repo)
         if not _visible_in(slo, visible_set):
             return None
-        if repo:
-            dims = list(repo_dims_fixed or [])
-        else:
-            dims = _dims_from(slo, False, [f"repo:{k}" for k in sorted(visible_set)])
+        dims = list(repo_dims_fixed or []) if repo else _dims_from(slo, False, visible_dims)
     else:
         dims = scope_dims(slo, user=user, global_scope=True, repo=repo)
     return compute(slo, dims, now=now, allow_engine=bool(global_scope), with_burn=True)

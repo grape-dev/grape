@@ -165,15 +165,16 @@ def test_slo_list_series_query_decoupled_from_slo_count(monkeypatch):
         db.commit()
     _clean_tasks()
     for i in range(6):
-        SLO.create_slo(f"__t7865_s{i}", SLO.SLI_SUCCESS, target=0.99, window_days=30)
+        SLO.create_slo(f"__t7865_s{i}", SLO.SLI_SUCCESS, target=0.99,
+                       window_days=30 if i % 2 == 0 else 7)
     calls = {"n": 0}
-    orig = MR.series
+    orig = MR.series_multi
 
     def _spy(*a, **k):
         calls["n"] += 1
         return orig(*a, **k)
 
-    monkeypatch.setattr(MR, "series", _spy)
+    monkeypatch.setattr(MR, "series_multi", _spy)
     visible_calls = {"n": 0}
     orig_visible = OV.visible_repo_keys
 
@@ -194,6 +195,155 @@ def test_slo_list_series_query_decoupled_from_slo_count(monkeypatch):
             db.cursor().execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
             db.commit()
         _clean_tasks()
+
+
+def test_slo_unauthorized_repo_raises_not_visible(monkeypatch):
+    from src.domains.insight.observability.overview import RepoNotVisible
+    monkeypatch.setattr(OV, "visible_repo_keys", lambda user: ["gitcode:org/allowed"])
+    try:
+        SLO.repo_dims("org/forbidden", user={"id": 1}, check_visible=True)
+        assert False
+    except RepoNotVisible:
+        pass
+    try:
+        SLO.list_summaries(user={"id": 1}, repo="org/forbidden")
+        assert False
+    except RepoNotVisible:
+        pass
+
+
+def test_alerts_empty_scope_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(OV, "visible_repo_keys", lambda user: [])
+    user = {"id": 1, "username": "u", "org_id": 0}
+    scope = AL.alert_scope(user)
+    assert scope.empty is True
+    summary = AL.firing_summary(user, scope=scope)
+    assert summary["firing"] == 0 and summary["latest"] is None
+    assert AL.list_events(user, scope=scope) == []
+    try:
+        AL.alert_scope(user, repo="org/forbidden")
+        assert False
+    except OV.RepoNotVisible:
+        pass
+
+
+def test_overview_rollup_fallback_marks_live_and_stale(monkeypatch):
+    from src.kernel.session_manager import db, db_lock
+    uid = 7865
+    repo = "gitcode:org/7865-fallback"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin,"
+                  " is_join) VALUES (?,?,?,?,1,1)", (uid, repo, "org", "7865-fallback"))
+        db.commit()
+    try:
+        monkeypatch.setattr(MR, "overview_trends", lambda *a, **k: None)
+        user = {"id": uid, "username": "u7865", "org_id": 0}
+        got = OV.build_overview(user, repo="org/7865-fallback", range_str="1h")
+        assert got["charts"]["source"] == "live"
+        assert got["charts"].get("stale_reason") in ("rollup_lag", "event_write_failure")
+        assert got["kpis"]["tokens"] == 0
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+            db.commit()
+
+
+def test_overview_fetches_run_once_in_parallel(monkeypatch):
+    import threading
+    from src.kernel.session_manager import db, db_lock
+    uid = 7866
+    repo = "gitcode:org/7865-par"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin,"
+                  " is_join) VALUES (?,?,?,?,1,1)", (uid, repo, "org", "7865-par"))
+        db.commit()
+    counts = {"tasks": 0, "usage": 0, "engines": 0}
+    tids = set()
+    orig_tasks, orig_usage, orig_engines = OV._fetch_tasks, OV._fetch_usage, OV._fetch_engines
+
+    def _tasks(repo_keys, since=""):
+        counts["tasks"] += 1
+        tids.add(threading.get_ident())
+        return []
+
+    def _usage(repo_keys, since=""):
+        counts["usage"] += 1
+        tids.add(threading.get_ident())
+        return []
+
+    def _engines(user, repo_keys):
+        counts["engines"] += 1
+        tids.add(threading.get_ident())
+        return 0, 0
+
+    monkeypatch.setattr(OV, "_fetch_tasks", _tasks)
+    monkeypatch.setattr(OV, "_fetch_usage", _usage)
+    monkeypatch.setattr(OV, "_fetch_engines", _engines)
+    try:
+        user = {"id": uid, "username": "u7866", "org_id": 0}
+        OV.build_overview(user, repo="org/7865-par", range_str="1h")
+        assert counts == {"tasks": 1, "usage": 1, "engines": 1}, counts
+        assert threading.get_ident() not in tids
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+            db.commit()
+
+
+def test_dashboard_meta_cache_bounded_and_thread_safe():
+    from src.domains.insight.routes import dashboard as DB
+    import threading
+    DB._META_CACHE.clear()
+    for i in range(DB._META_CACHE_MAX + 20):
+        DB._meta_cache_put(("k", i), i)
+    assert len(DB._META_CACHE) <= DB._META_CACHE_MAX
+    assert DB._meta_cache_get(("k", 0))[1] is False
+    errs = []
+
+    def _worker(n):
+        try:
+            for i in range(50):
+                DB._meta_cache_put(("t", n, i), i)
+                DB._meta_cache_get(("t", n, i))
+        except Exception as e:
+            errs.append(e)
+
+    threads = [threading.Thread(target=_worker, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs
+    DB._META_CACHE.clear()
+
+
+def test_dashboard_recent_events_single_query_returns_both(monkeypatch):
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime.public import dashboard_recent_events_any
+    repo = "gitcode:org/7865-dash"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM events WHERE repo_key=?", (repo,))
+        for i in range(4):
+            for at in ("coding", "qa"):
+                c.execute(
+                    "INSERT INTO events (repo_key, seq, event_type, agent_type, title, summary,"
+                    " status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (repo, 786600 + i + (100 if at == "qa" else 0), "a2a_event", at,
+                     f"t{i}", f"s{i}", "completed", _iso(datetime.now(timezone.utc))))
+        db.commit()
+    try:
+        got = dashboard_recent_events_any([repo], ["coding", "qa"], 2, 3)
+        assert len(got["overall"]) == 3
+        assert len(got["by_type"]) == 4
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM events WHERE repo_key=?", (repo,))
+            db.commit()
 
 
 def test_obs_alerts_parses_scope_once(monkeypatch):

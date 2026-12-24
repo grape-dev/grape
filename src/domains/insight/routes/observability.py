@@ -157,7 +157,7 @@ def obs_alerts(
     from src.domains.insight.observability import alerts as alerts_mod
     try:
         _limit = max(1, min(int(limit or 50), 200))
-        _scope = alerts_mod._scope_branches(user, repo)
+        _scope = alerts_mod.alert_scope(user, repo)
         return {
             "summary": alerts_mod.firing_summary(user, repo=repo, scope=_scope),
             "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo, scope=_scope),

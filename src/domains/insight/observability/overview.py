@@ -287,11 +287,14 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     repo_keys = _scope_keys(user, repo)
     from src.kernel.time_utils import db_now_str
     since = db_now_str(-(span + 86400))
-    tasks = _fetch_tasks(repo_keys, since=since)
-    # 粗筛窗口：比精确窗口多留 1 天，兼容不同后端的墙钟口径差异（精确分桶/累加仍在 Python 侧）。
-    # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
-    usage = _fetch_usage(repo_keys, since=since)
-    engines_online, engines_total = _fetch_engines(user, repo_keys)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_tasks = pool.submit(_fetch_tasks, repo_keys, since)
+        f_usage = pool.submit(_fetch_usage, repo_keys, since)
+        f_engines = pool.submit(_fetch_engines, user, repo_keys)
+        tasks = f_tasks.result()
+        usage = f_usage.result()
+        engines_online, engines_total = f_engines.result()
 
     # ---- 任务：窗口内 + 分桶 ----
     nbuckets = max(1, span // bucket)

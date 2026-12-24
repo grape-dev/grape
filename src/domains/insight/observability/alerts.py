@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
@@ -31,6 +32,32 @@ from src.domains.insight.observability import alert_policy as _policy
 # 超时失败签名走 owner 域 public（原 import runtime.engine.task_timeout 内部模块）
 from src.domains.runtime import public as _rt_timeout
 _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
+
+_SHORT_CACHE_LOCK = threading.RLock()
+_SHORT_CACHE_TTL = 10.0
+_SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
+
+
+def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
+    with _SHORT_CACHE_LOCK:
+        hit = _SHORT_CACHE[bucket].get(key)
+        if hit is None:
+            return None, False
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
+            _SHORT_CACHE[bucket].pop(key, None)
+            return None, False
+        return hit[1], True
+
+
+def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket][key] = (time.monotonic(), val)
+    return val
+
+
+def _short_cache_clear(bucket: str) -> None:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket].clear()
 
 # ===== 种子规则 =====
 # 与 deploy/alerts.yml 一一对应（seed_source 记原名）。Issue #3847 把原单条 10% 的
@@ -522,6 +549,9 @@ def seed_rules() -> int:
 
 def list_rules(level: str = "") -> List[Dict[str, Any]]:
     """规则列表。level='user' 过滤用户面可见规则；空=全部（平台面用）。"""
+    cached, hit = _short_cache_get("rules", level)
+    if hit:
+        return [dict(r) for r in cached]
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: List[Dict[str, Any]] = []
@@ -542,7 +572,9 @@ def list_rules(level: str = "") -> List[Dict[str, Any]]:
             out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_rules failed: {e}")
-    return out
+        return out
+    _short_cache_put("rules", level, out)
+    return [dict(r) for r in out]
 
 
 def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
@@ -554,6 +586,7 @@ def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
             c.execute("UPDATE obs_alert_rules SET enabled=?, updated_at=? WHERE id=?",
                       (1 if enabled else 0, _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_enabled failed: {e}")
@@ -569,6 +602,7 @@ def set_rule_threshold(rule_id: int, threshold: float) -> bool:
             c.execute("UPDATE obs_alert_rules SET threshold=?, updated_at=? WHERE id=?",
                       (float(threshold), _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_threshold failed: {e}")
@@ -584,6 +618,7 @@ def set_rule_notify(rule_id: int, channels: str) -> bool:
             c.execute("UPDATE obs_alert_rules SET notify_channels=?, updated_at=? WHERE id=?",
                       (channels or "", _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_notify failed: {e}")
@@ -623,6 +658,7 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             c.execute(f"UPDATE obs_alert_rules SET {sets}, updated_at=? WHERE id=?",
                       tuple(clean.values()) + (_iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         log.info(f"obs alert policy updated: rule={rule_id} {clean}")
         return {"ok": True, "errors": [], "applied": clean}
     except Exception as e:
@@ -2183,7 +2219,6 @@ class AlertScope(NamedTuple):
 
 def _scope_branches(user: Dict[str, Any], repo: str = "") -> AlertScope:
     """把可见范围拆成 repo 维与设备维两段可走索引的独立谓词（`level='user'` 已含在每段）。
-
     越权仓库抛 RepoNotVisible（404），不静默返回空。返回 `(branches, empty)`；
     `empty=True` 表示调用者一个可见范围都没有。
     """
@@ -2212,6 +2247,20 @@ def _scope_branches(user: Dict[str, Any], repo: str = "") -> AlertScope:
     return AlertScope(branches, False)
 
 
+def alert_scope(user: Dict[str, Any], repo: str = "") -> AlertScope:
+    return _scope_branches(user, repo)
+
+
+def _clone_firing_summary(res: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if res is None:
+        return None
+    out = dict(res)
+    out["by_severity"] = dict(res.get("by_severity") or {})
+    if res.get("latest") is not None:
+        out["latest"] = dict(res["latest"])
+    return out
+
+
 def firing_summary(user: Dict[str, Any], repo: str = "",
                    scope: Optional[AlertScope] = None) -> Dict[str, Any]:
     """横幅用：可见范围内 `status='firing'` 的**独立计数**（不受请求的 `status`/`limit` 影响）。
@@ -2227,6 +2276,10 @@ def firing_summary(user: Dict[str, Any], repo: str = "",
     branches, empty = scope if scope is not None else _scope_branches(user, repo)
     if empty:
         return empty_summary
+    cache_key = tuple((clause, tuple(params)) for clause, params in branches)
+    cached, cache_hit = _short_cache_get("firing", cache_key)
+    if cache_hit:
+        return _clone_firing_summary(cached) or empty_summary
     by_sev = {s: 0 for s in _policy.SEVERITIES}
     total = critical = esc = deferred = 0
     latest = None
@@ -2268,8 +2321,10 @@ def firing_summary(user: Dict[str, Any], repo: str = "",
     except Exception as e:
         log.warning(f"obs firing_summary failed: {e}")
         return empty_summary
-    return {"firing": total, "critical": critical, "latest": latest,
-            "escalated": esc, "deferred": deferred, "by_severity": by_sev}
+    result = {"firing": total, "critical": critical, "latest": latest,
+              "escalated": esc, "deferred": deferred, "by_severity": by_sev}
+    _short_cache_put("firing", cache_key, result)
+    return _clone_firing_summary(result) or empty_summary
 
 
 def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List[str]:
@@ -2329,7 +2384,7 @@ def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
             with db_lock:
                 c.execute(sql, tuple(p))
                 cols = [d[0] for d in c.description]
-                rows = c.fetchall()
+            rows = c.fetchall()
             for r in rows:
                 d = dict(zip(cols, r))
                 if d.get("id") not in merged:

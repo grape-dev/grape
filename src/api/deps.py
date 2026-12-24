@@ -916,7 +916,7 @@ def require_devops_token(user: dict = Depends(get_current_user)) -> dict:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "DevOps Bot Token not configured, please configure it in GitCode Repo page"})
     return user
 
-def check_repo_access(user: dict, repo_key: str) -> None:
+def check_repo_access(user: dict, repo_key: str) -> dict | None:
     """校验当前用户是否有权访问指定仓库（managed_repos 中存在该仓库）。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
@@ -943,7 +943,7 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     repos = user_db.get_managed_repos(uid)
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
-            return  # 用户有权访问
+            return r  # 用户有权访问
     # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
     # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
