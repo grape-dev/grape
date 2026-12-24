@@ -32,7 +32,7 @@ TOKEN_QUALIFIERS = frozenset({
     "admin", "jwt", "client",
 })
 CONTENT_TOKENS = frozenset({"content", "body", "text", "markdown", "prompt", "result",
-                            "comment", "message"})
+                            "comment", "message", "msg", "props"})
 CONTENT_SUFFIXES = ("content", "body", "markdown", "prompt", "resulttext", "result_text")
 EMAIL_TOKENS = frozenset({"email", "mail"})
 PHONE_TOKENS = frozenset({"phone", "mobile", "tel"})
@@ -71,7 +71,7 @@ def _kind(key: Any, value: Any = None) -> str:
         return "ip"
     if any(t in IDENT_TOKENS for t in toks):
         return "identifier"
-    if compact in {"userid", "actorid", "subjectid", "operatorid", "targetid"}:
+    if compact in {"userid", "actorid", "subjectid", "operatorid", "targetid", "deviceid"}:
         return "identifier"
     return ""
 

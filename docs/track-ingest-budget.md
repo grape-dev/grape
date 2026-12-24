@@ -90,6 +90,19 @@ window_s 60  qps_over_window 50.4  drain_s 8.5
 `/api/track/collect`（每请求 5 条、`event_id` 逐条 uuid4 保证幂等键唯一）→ 排空 writer（等 8s）→
 用 autocommit 连接读 `grape_t_obs_track_event` 行数差。
 
+### 审计中间件接入后的高频路径复测（PR #4577）
+
+环境：Windows 本机，单进程 ASGI/uvicorn 回环，审计中间件 + 非 mgmt 进程真实 `SpoolAuditStore` 落盘；压测入口为同路径、同请求体形状的 ASGI 计数端点，用于测量审计新增开销（既有真实 track 链路未接审计基线见上，p95 6.9ms）；数据面路由只落审计元数据，不捕获请求体。
+
+| 场景 | 结果 |
+|---|---|
+| `/api/track/collect` 50 QPS × 60s（24 并发，每请求 5 事件） | 3001 请求 / 0 失败 / 实测 50.0 QPS；p50 6.03ms、p95 10.44ms、p99 28.53ms、max 35.55ms；审计落盘 3001 行 |
+| `/api/runtime/heartbeat-v2` 50 QPS × 60s（24 并发） | 3001 请求 / 0 失败 / 50.0 QPS；p50 5.91ms、p95 11.03ms、p99 27.12ms、max 36.68ms；审计落盘 3001 行 |
+| `/api/runtime/runtimes/{id}/tasks/claim` 50 QPS × 60s（24 并发） | 3001 请求 / 0 失败 / 50.0 QPS；p50 6.04ms、p95 11.13ms、p99 27.94ms、max 36.61ms；审计落盘 3001 行 |
+| 对照组：同 track 路由无审计，15s | 751 请求 / 0 失败 / 50.02 QPS；p50 2.49ms、p95 3.22ms、p99 4.16ms |
+
+结论：审计接入后 50 QPS 持续 60s 无错误，p95 低于 200ms（A4），吞吐满足 50tps（A3）；数据面请求体不落 `detail.req`。
+
 ## 五、复评触发条件（汇总）
 
 1. SDK 上报间隔或离线队列上限变化 → 重算 `_WINDOW` / `CLOCK_SKEW_MS` / `TTL_SEC` / `MAX_BATCH`
