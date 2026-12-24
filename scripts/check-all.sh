@@ -28,7 +28,28 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_change_size.py --warn || exit 1
 "$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
-"$PY" scripts/check-destructive-ddl.py || exit 1
+# Issue #6575：diff 基线取被审 PR 的 base，不得用工位工作分支。来源优先级：
+# 显式 GRAPE_PR_DIFF > pulls get 的 base.sha（缺则 base.ref）> 脚本回退仓库默认分支。
+DDL_BASE="${GRAPE_PR_DIFF:-}"
+DDL_BASE_SOURCE=pr_metadata
+if [ -z "$DDL_BASE" ]; then
+  _pr="${PR_NUMBER:-${GRAPE_PR_NUMBER:-}}"
+  _owner="${REPO_OWNER:-${REPO_FULL_NAME%%/*}}"
+  _repo="${REPO_NAME:-${REPO_FULL_NAME#*/}}"
+  _grape="${GRAPE_CLI_BIN:-grape}"
+  if [ -n "$_pr" ] && [ -n "$_owner" ] && [ -n "$_repo" ] \
+     && command -v "$_grape" >/dev/null 2>&1; then
+    DDL_BASE="$("$_grape" git-repo pulls get --owner "$_owner" --repo "$_repo" \
+      --number "$_pr" --json-out 2>/dev/null \
+      | "$PY" -c 'import sys,json; b=json.load(sys.stdin).get("base") or {}; print((b.get("sha") or b.get("ref") or "").strip())' 2>/dev/null)"
+  fi
+  [ -n "$DDL_BASE" ] || DDL_BASE_SOURCE=default_branch
+fi
+if [ -n "$DDL_BASE" ]; then
+  "$PY" scripts/check-destructive-ddl.py --base "$DDL_BASE" --base-source "$DDL_BASE_SOURCE" || exit 1
+else
+  "$PY" scripts/check-destructive-ddl.py || exit 1
+fi
 # Issue #2227：grape CLI 能力漂移卡点——部署线必须支持 `git-repo commits --sha`
 # （按分支/SHA 核验目标分支是否已实现）。无 grape 环境显式 SKIP 不误报；存在但缺
 # `--sha` 时 FAIL 并输出实际版本与缺失项。可用 GRAPE_CLI_BIN 指定被测二进制。
