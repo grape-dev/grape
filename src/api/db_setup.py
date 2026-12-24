@@ -16051,7 +16051,7 @@ from src.domains.mgmt.migrations.grape_context_target_base_branch import (  # no
     verify_grape_context_target_base_branch as _post_gc_target_base_branch,
 )
 register_migration(
-    version="202612230003",
+    version="202612240001",
     name="issue7716-grape-context-target-base-branch",
     kind="safe",
     domains=("mgmt",),

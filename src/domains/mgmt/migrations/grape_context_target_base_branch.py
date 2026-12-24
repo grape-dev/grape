@@ -34,8 +34,8 @@ def verify_grape_context_target_base_branch() -> None:
     cols = {str(col).lower() for col in (table_columns(db.cursor(), TABLE) or [])}
     if not cols:
         raise RuntimeError(
-            f"202612230003 post_check: {TABLE} missing (not stamped, retried next startup)")
+            f"202612240001 post_check: {TABLE} missing (not stamped, retried next startup)")
     if COLUMN not in cols:
         raise RuntimeError(
-            f"202612230003 post_check: {TABLE}.{COLUMN} missing "
+            f"202612240001 post_check: {TABLE}.{COLUMN} missing "
             f"(not stamped, retried next startup)")
