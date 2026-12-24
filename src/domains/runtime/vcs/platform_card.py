@@ -212,6 +212,19 @@ def _scheme_of(url: str) -> str:
         return ""
 
 
+def _default_pr_web_path(provider: str, dialect: str) -> str:
+    """缺失 pr_web_path 时的兼容缺省：GitLab 用方言，其余沿用 provider 模块能力位。"""
+    if str(dialect or "").lower() == "gitlab":
+        return "-/merge_requests"
+    try:
+        from src.domains.runtime.vcs.providers import _MODULES
+        module = _MODULES.get(str(provider or ""))
+        path = str(getattr(module, "PR_WEB_PATH", "") or "").strip().strip("/")
+    except (ImportError, AttributeError, TypeError):
+        path = ""
+    return path or "pull"
+
+
 def _hostname_only(value: str) -> str:
     import urllib.parse as _up
 
@@ -655,7 +668,6 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(
             f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
     if provider not in _DEFAULT_CARDS_RAW:
-        card_host = _hostname_only(host)
         for field_name, field_url in (("api_base", api_base),
                                       ("download_base", download_base)):
             if not field_url or not _endpoint_host_mismatch(host, field_url):
@@ -735,8 +747,7 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(f"{provider}: git_tree_family 必须是 github_api/v5: {git_tree_family!r}")
     pr_web_path = str(raw.get("pr_web_path") or "").strip().strip("/")
     if not pr_web_path:
-        pr_web_path = ("-/merge_requests"
-                       if str(dialect or "").lower() == "gitlab" else "pull")
+        pr_web_path = _default_pr_web_path(provider, dialect)
     _res_built = _build_resources(provider, raw)
     return PlatformCard(
         provider=provider,
