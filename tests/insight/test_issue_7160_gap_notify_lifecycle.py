@@ -14,6 +14,7 @@ from src.domains.runtime import public as rt_public                  # noqa: E40
 NAME_PENDING = "__test_7160_pending"
 NAME_RETIRED = "__test_7160_retired"
 NAME_REVOKED = "__test_7160_revoked"
+NAME_LONG = "__test_7160_long"
 
 
 def _now():
@@ -231,3 +232,83 @@ def test_default_escalation_reachable_before_offline_pending_resolves():
     al.evaluate_rules()
     row3 = _events(rule_name="runtime_silent", dim_key=dim)[0]
     assert row3["status"] == "resolved", row3
+
+
+def test_retired_open_event_holds_until_escalated_then_resolves():
+    rid = _mk_runtime(NAME_RETIRED, _now() - timedelta(days=8))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    out = rt_public.mark_silent_devices()
+    assert _device_state(rid) == "retired", out
+    rule = _rule("runtime_silent")
+    dim = f"runtime:{rid}"
+    now = _now()
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+            " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+            " last_seen_at) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?)",
+            (rule["id"], rule["name"], rule["level"], rule["severity"], "gap_runtime",
+             8 * 86400, 900, dim, "", _iso(now), _iso(now)))
+        db.commit()
+
+    stats = gmod.probe_all()
+    assert stats["gap_resolved"] == 0, stats
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and not (row["escalated_at"] or "").strip(), row
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE obs_alert_events SET first_fired_at=? WHERE id=?",
+                  (_iso(now - timedelta(seconds=120)), row["id"]))
+        db.commit()
+    res = al.evaluate_rules()
+    esc = [e for e in res["new_events"] if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, res["new_events"]
+    row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
+
+    stats2 = gmod.probe_all()
+    assert stats2["gap_resolved"] >= 1, stats2
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
+def test_escalation_after_sec_beyond_stale_window_holds_then_escalates():
+    rid = _mk_runtime(NAME_LONG, _now() - timedelta(days=6))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 691200, "severity": "critical", "channels": "feishu"}')
+    stats = gmod.probe_all()
+    dim = f"runtime:{rid}"
+    assert stats["gap_fired"] == 1, stats
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing", row
+
+    from src.kernel.session_manager import db, db_lock
+    now = _now()
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE runtime_credentials SET last_seen_at=? WHERE id=?",
+                  (_iso(now - timedelta(days=9)), rid))
+        db.commit()
+    out = rt_public.mark_silent_devices()
+    assert _device_state(rid) == "retired", out
+    stats2 = gmod.probe_all()
+    assert stats2["gap_resolved"] == 0, stats2
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "firing"
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE obs_alert_events SET first_fired_at=? WHERE id=?",
+                  (_iso(now - timedelta(seconds=734400)), row["id"]))
+        db.commit()
+    res = al.evaluate_rules()
+    esc = [e for e in res["new_events"] if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, res["new_events"]
+    row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
+
+    stats3 = gmod.probe_all()
+    assert stats3["gap_resolved"] >= 1, stats3
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
