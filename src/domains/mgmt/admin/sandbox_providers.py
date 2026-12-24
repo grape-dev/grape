@@ -31,13 +31,11 @@ router = APIRouter()
 
 
 def _validated_provider_endpoint(endpoint: str) -> str:
-    """Fail-closed endpoint gate: https scheme + non-private host.
+    """Fail-closed 结构校验：只接受 http/https 合法 URL（无 userinfo/坏端口）。
 
-    The endpoint is persisted and later contacted by workers with the provider
-    API key, so it must be rejected at the write boundary rather than only when
-    the platform probe fails. Cluster-internal providers (documented
-    ``Worker -> Cube: internal ELB/NodePort``) are accepted only under the
-    explicit ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`` opt-in.
+    Provider 端点默认放宽内网：私网/回环主机与其上常见的 ``http://`` 直接放行
+    （存量内网部署无需额外开关）；公网 HTTP 仍需 ``GRAPE_ALLOW_INSECURE_HTTP=1``。
+    见 ``src/kernel/endpoint_guard.py::validate_provider_endpoint_url``。
     """
     try:
         return validate_provider_endpoint_url(endpoint)
