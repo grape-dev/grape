@@ -360,13 +360,16 @@ def list_backfill_candidates() -> list[dict]:
         log.warning(f"[VCS_ROLE_SYNC] backfill mgmt scan failed: {exc}")
         raise CandidateScanError(str(exc)) from exc
 
+    scope_by_repo: dict[str, str] = {}
     scope_to_repo: dict[str, str] = {}
     pair_scope: dict[tuple[str, str], str] = {}
     for uid, rk in list(cands):
-        try:
-            scope = repo_scope_for(rk)
-        except Exception:  # noqa: BLE001
-            scope = ""
+        if rk not in scope_by_repo:
+            try:
+                scope_by_repo[rk] = repo_scope_for(rk)
+            except Exception:  # noqa: BLE001
+                scope_by_repo[rk] = ""
+        scope = scope_by_repo[rk]
         if scope:
             scope_to_repo[scope] = rk
             pair_scope[(uid, rk)] = scope

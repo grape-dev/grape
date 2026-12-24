@@ -758,6 +758,34 @@ def test_status_snapshot_state_mgmt_failure_fails_closed(env, monkeypatch):
     assert sync.enforce_gate(status)["ok"] is False
 
 
+def test_list_backfill_candidates_resolves_scope_once_per_repo(env, monkeypatch):
+    _, sync, _ = env
+    from src.domains.mgmt import public as mgmt_public
+
+    def _read_all(name, params=()):
+        if name == "vcs_sync_backfill_pairs_user":
+            return [("gitcode:acme/R", "u1"), ("gitcode:acme/R", "u2"),
+                    ("github:octo/X", "u1")]
+        return []
+
+    monkeypatch.setattr(mgmt_public, "read_all_any", _read_all)
+    scopes = {"gitcode:acme/R": "org:acme/repo:R",
+              "github:octo/X": "org:octo/repo:X"}
+    calls: list[str] = []
+
+    def _scope(rk):
+        calls.append(rk)
+        return scopes[rk]
+
+    monkeypatch.setattr(sync, "repo_scope_for", _scope)
+    candidates = sync.list_backfill_candidates()
+    assert sorted(calls) == ["gitcode:acme/R", "github:octo/X"]
+    assert [(c["uid"], c["repo_key"], c["scope"]) for c in candidates] == [
+        ("u1", "gitcode:acme/R", "org:acme/repo:R"),
+        ("u1", "github:octo/X", "org:octo/repo:X"),
+        ("u2", "gitcode:acme/R", "org:acme/repo:R"),
+    ]
+
 def test_batch_repo_key_resolution_queries_once_per_scope_family(env, monkeypatch):
     import contextlib
 
