@@ -1164,6 +1164,26 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
     return members
 
 
+def resolve_engine_uids_to_ids(engine_uids: list, repo_key: str = "",
+                               healthy_only: bool = True) -> str:
+    """Issue #6903：将 engine_uid 列表解析为 runtime_id JSON 数组字符串。
+
+    归因读侧调用——与派发/认领不同，``healthy_only=False`` 时保留离线绑定
+    （归因只读不调度，离线引擎仍需标出陈旧 id）。
+
+    返回 ``"[id1,id2,...]"`` 或空串（无可解析 uid）。
+    """
+    if not engine_uids:
+        return ""
+    members = _engines_by_uids(engine_uids, repo_key)
+    if healthy_only:
+        members = [m for m in members if _health_ok(m)]
+    if not members:
+        return ""
+    import json as _json
+    return _json.dumps([m["runtime_id"] for m in members])
+
+
 def _filter_by_tags(members: list[dict], agent_type: str) -> list[dict]:
     """过滤绑定集合，只保留标签匹配 agent_type 的引擎。"""
     if not agent_type or not members:

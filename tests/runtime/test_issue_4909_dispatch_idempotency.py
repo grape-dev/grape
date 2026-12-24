@@ -76,17 +76,13 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
                 "UPDATE events SET status='completed', completed_at=? WHERE seq=?",
                 ("2026-11-28T00:00:00+00:00", first_seq))
             db.commit()
-        # 完成后窗口内同 payload 仍幂等返回原事件（fingerprint 命中进入 detail）。
+        # Issue #4553：前序事件 completed 终态后同 payload 重新派发放行新事件。
         dup = client.post("/api/a2a", json=self._body())
         assert dup.status_code == 200, dup.text
         data = dup.json()
-        # Issue #6531：已完成窗口重复 = 已派发幂等成功，不再输出失败码。
-        assert data["already_dispatched"] is True, data
-        assert data["handoff_result"] == "ok", data
-        assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
-        assert data["existing_seq"] == first_seq
-        assert (data.get("detail") or {}).get("fingerprint", "").startswith("a2afp:")
-        assert len(self._events_for("coding")) == 1, "同 payload 重复派发不应建第二个 task"
+        assert data["seq"] > 0 and data["seq"] != first_seq, data
+        assert not data.get("idempotent"), data
+        assert len(self._events_for("coding")) == 2, "completed 终态后应放行新派发事件"
 
     def test_different_payload_is_not_merged(self):
         client = self._setup()

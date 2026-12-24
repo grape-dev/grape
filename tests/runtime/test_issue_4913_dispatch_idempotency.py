@@ -39,46 +39,29 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
             },
         }
 
-    def test_same_payload_across_window_merges_with_dup_of(self):
+    def test_same_payload_after_completed_dispatches_new_event(self):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body())
         first_seq = first.json()["seq"]
         assert first_seq > 0
-        # 直接置 completed（派发无可用引擎时事件可能先落 failed，不参与指纹合并）
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE events SET status='completed', "
                       "completed_at=datetime('now','-600 seconds'), "
                       "created_at=datetime('now','-600 seconds') WHERE seq=?",
                       (first_seq,))
-            # 事件与指纹台账都回拨 600s（>120s 旧窗口、<1800s 新窗口）：
-            # 若仍按 120s 窗口判定则台账会过期放行新事件，本用例即失败；
-            # 只有跨 120s 窗口仍按 fingerprint 合并才算真正覆盖 AC1。
             c.execute("UPDATE grape_t_a2a_dispatch_fingerprint "
                       "SET first_seen_at=datetime('now','-600 seconds'), "
                       "last_seen_at=datetime('now','-600 seconds') WHERE repo_key=?",
                       (REPO_KEY,))
             db.commit()
 
-        dup = client.post("/api/a2a", json=self._body())
-        data = dup.json()
-        # Issue #6531：跨窗同 payload 命中也按幂等成功返回（不再以失败码表达）。
-        assert data["already_dispatched"] is True, data
-        assert data["handoff_result"] == "ok", data
-        assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
-        assert data["dup_of"] == first_seq, data
-        assert data["handoff_seq"] == first_seq, data
-        assert data["dedup_reason"] == "fingerprint", data
-        assert len(self._events_for("coding")) == 1, "同一 payload 跨窗也只允许一个事件"
-        # Issue #4913（SPEC-2）：审计 detail 必须可按 dup_of 检索并区分指纹合并。
-        skips = self._skips_for()
-        detail = [d for r, d in skips
-                  if r in (f"duplicate_key:{first_seq}",
-                           f"duplicate_fingerprint:{first_seq}")][-1]
-        assert f"dup_of={first_seq}" in detail, detail
-        assert "dedup_reason=fingerprint" in detail, detail
-        assert ("fingerprint=fp:" in detail
-                or "fingerprint=a2afp:" in detail), detail
+        replay = client.post("/api/a2a", json=self._body())
+        data = replay.json()
+        # Issue #4553：completed 终态释放指纹幂等，同 payload 也放行新派发。
+        assert data["seq"] > 0 and data["seq"] != first_seq, data
+        assert not data.get("idempotent"), data
+        assert len(self._events_for("coding")) == 2
 
     def test_same_payload_beyond_window_starts_new_event(self):
         # 平台 R2/R3 B2 验证项：1800s 窗口之外的同 payload 重放必须开新事件，

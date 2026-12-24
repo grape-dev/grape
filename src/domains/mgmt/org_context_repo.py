@@ -714,7 +714,7 @@ def _ensure_content_branch(work: str, *, run, token: str, scheme: str) -> bool:
     # 存量迁移：把旧 knowledge + analysis 的文件并集作为 grape-org 初始内容。
     migrated = 0
     for ref in legacy_refs:
-        tree = run(["-C", work, "ls-tree", "-r", "--name-only", ref],
+        tree = run(["-c", "core.quotePath=false", "-C", work, "ls-tree", "-r", "--name-only", ref],
                    token=token, timeout=120, scheme=scheme)
         if tree is None or tree.returncode != 0:
             continue

@@ -66,6 +66,9 @@ _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
 # 避免两者都只表现为 exit 0/1。checked=本次确有分支被判定。
 _guard_outcome_ctx: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_outcome", default=None)
+# Issue #7475：hook_main 的 refs 上下文——供下游闸位访问推送引用列表。
+_hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "branch_guard_hook_refs", default=None)
 
 
 def _mark_guard_fail_open() -> None:
@@ -190,6 +193,8 @@ ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
 # Issue #6189：交付侧基线补推失败（远端缺基线且补推/解析失败）→ 显式阻断本次 push。
 ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
+# Issue #7475：本地分支 != PR head.ref 时阻断（避免远端新建 {head.ref}-pr-{N} 游离分支）。
+ERR_CODE_HEAD_REF_MISMATCH = "branch-head-ref-mismatch"
 
 # Issue #6075：恢复指引必须指向真实可执行入口，不能指向部署后不存在的
 # ``/opt/grape/scripts/install-worker.sh``。`scripts/install-worker.sh` 是仓库内的
@@ -1147,6 +1152,124 @@ def _preflight_query_result(future, stage: str, repo_key: str,
             _state_error_code(e),
             f"branch guard {stage} query failed {repo_key}:{head_branch}: {e}",
             e.__class__.__name__) from e
+
+
+# ===================== Issue #7475：推送分支 vs PR head.ref 一致性闸位 =====================
+#
+# worktree 的本地开发分支必须等于所属 PR 的 head.ref，否则把本地分支名直接 push
+# 会在远端新建 `{head.ref}-pr-{N}` 形态的游离分支，破坏 PR 关联与守卫判重口径。
+# 目标 head.ref 由建树侧写入工作区标记（`.grape-workspace.json` 的 `pr_head_ref`），
+# 钩子以工作树顶层为 cwd、代理以任务 cwd 定位同一份标记，保证两侧取同一份分支名。
+WORKSPACE_MARKER_FILE = ".grape-workspace.json"
+REASON_HEAD_REF_MISMATCH = "head_ref_mismatch"
+
+
+def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
+    """读取工作区标记里的 PR head.ref。
+
+    Returns ``(status, head_ref)``：status ∈ {"absent", "ok", "error"}。
+    - absent：非受管 Issue/PR 工位（无标记）→ 调用方按非 PR 场景放行；
+    - error：标记存在但不可读/损坏 → 调用方 fail-closed 阻断（无法判定目标分支）；
+    - ok：head_ref 可能为空串（非 PR 工位），调用方据此跳过校验。
+    """
+    if not repo_dir:
+        return "absent", ""
+    path = os.path.join(repo_dir, WORKSPACE_MARKER_FILE)
+    if not os.path.isfile(path):
+        return "absent", ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            marker = json.load(f)
+    except Exception as e:  # noqa: BLE001 - 标记损坏按不可判定处理
+        log.warning(f"branch guard workspace marker read failed {path}: {e}")
+        return "error", ""
+    if not isinstance(marker, dict):
+        log.warning(f"branch guard workspace marker malformed {path}")
+        return "error", ""
+    return "ok", str(marker.get("pr_head_ref") or "").strip()
+
+
+def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
+    return (f"[{ERR_CODE_HEAD_REF_MISMATCH}] 本地分支 {local_branch} 与 PR 目标分支 "
+            f"{head_ref} 不一致，继续推送会在远端新建游离分支；请改用 "
+            f"`git push origin HEAD:refs/heads/{head_ref}` 重定向到目标分支"
+            f"（或先 checkout 到 {head_ref} 再推送）")
+
+
+def check_pushed_head_ref(pushed: str, repo_dir: str) -> dict:
+    """校验本次被推分支名（``refs/heads/`` 之后）是否等于工位 PR head.ref。
+
+    Returns ``{"checked", "ok", "reason", "head_ref", "message"}``：
+    - checked=False：非 PR 工位，不参与该校验（放行）；
+    - checked=True & ok=False：head.ref 不一致或标记不可读 → 阻断（fail-closed）。
+    """
+    status, head_ref = read_workspace_head_ref(repo_dir)
+    if status == "absent":
+        return {"checked": False, "ok": True, "reason": "no_marker", "head_ref": ""}
+    if status == "error":
+        return {"checked": True, "ok": False, "reason": "marker_unreadable",
+                "head_ref": "",
+                "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    if not head_ref:
+        return {"checked": False, "ok": True, "reason": "no_pr", "head_ref": ""}
+    if (pushed or "").strip() == head_ref:
+        return {"checked": True, "ok": True, "reason": "ok", "head_ref": head_ref}
+    return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+            "head_ref": head_ref,
+            "message": _head_ref_mismatch_message(pushed, head_ref)}
+
+
+def parse_receive_pack_refs(header: bytes) -> list[str]:
+    """从 receive-pack 的 pkt-line 命令段解析目标 ref 名（``refs/heads/*``）。
+
+    只消费首个 flush-pkt（``0000``）之前的部分；不足一条完整 pkt-line 时停止，
+    调用方传入已缓冲到该边界的字节。返回形如 ``["refs/heads/foo", ...]``。
+    """
+    refs: list[str] = []
+    i = 0
+    n = len(header or b"")
+    while i + 4 <= n:
+        try:
+            size = int((header[i:i + 4]).decode("ascii"), 16)
+        except (ValueError, UnicodeDecodeError):
+            break
+        if size == 0:
+            break
+        if size < 4 or i + size > n:
+            break
+        payload = header[i + 4:i + size]
+        i += size
+        text = payload.rstrip(b"\n").split(b"\x00", 1)[0]
+        parts = text.split()
+        if len(parts) >= 3:
+            refs.append(parts[2].decode("utf-8", "replace"))
+    return refs
+
+
+def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
+    """对 receive-pack 目标 ref 列表逐条做 head.ref 一致性校验（任一不符即阻断）。
+
+    同一次 push 里允许伴随基线/其它分支补推时，只对**属于本工位 PR**的分支名做判定：
+    这里以工位 head.ref 为唯一合法目标，其余 ``refs/heads/*`` 目标同样按不一致阻断，
+    避免借基线补推夹带游离分支。非 PR 工位（head.ref 为空）直接放行。
+    """
+    status, head_ref = read_workspace_head_ref(repo_dir)
+    if status == "absent":
+        return {"checked": False, "ok": True, "head_ref": ""}
+    if status == "error":
+        return {"checked": True, "ok": False, "reason": "marker_unreadable", "head_ref": "",
+                "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    if not head_ref:
+        return {"checked": False, "ok": True, "head_ref": ""}
+    for ref in ref_names or []:
+        if not ref.startswith("refs/heads/"):
+            continue
+        pushed = ref[len("refs/heads/"):]
+        if pushed != head_ref:
+            return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+                    "head_ref": head_ref, "pushed": pushed,
+                    "message": _head_ref_mismatch_message(pushed, head_ref)}
+    return {"checked": True, "ok": True, "head_ref": head_ref}
 
 
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
@@ -2864,6 +2987,17 @@ def _hook_main(argv: list | None = None) -> int:
     held: list[str] = []
     # Issue #2314：祖先关系判定需要本地对象库——git 以工作树顶层为 cwd 执行 pre-push。
     repo_dir = _hook_repo_dir()
+
+    _hook_refs_ctx.set(refs)
+    # Issue #7475：先做「本地分支 == PR head.ref」一致性闸位（在租约之前，不占用 lease）。
+    for pushed, local_sha, remote_sha in refs:
+        _mismatch = check_pushed_head_ref(pushed, repo_dir)
+        if _mismatch.get("checked") and not _mismatch.get("ok"):
+            _block(f"branch guard blocked push {repo_key}:{pushed}: "
+                   f"reason={_mismatch.get('reason')} head_ref={_mismatch.get('head_ref') or '-'}",
+                   _mismatch.get("message") or "branch head.ref mismatch",
+                   code=ERR_CODE_HEAD_REF_MISMATCH)
+            return 1
     try:
         for pushed, local_sha, remote_sha in refs:
             _set_current_guard_branch(pushed)

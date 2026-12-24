@@ -27,6 +27,8 @@ SETUP_RETRY_EXHAUSTED_TOTAL_METRIC = "grape_sandbox_setup_retry_exhausted_total"
 #: Issue #5400：容量预检排队超阈值（只告警不判死）与槽位释放唤醒计数
 SETUP_QUEUED_LONG_TOTAL_METRIC = "grape_sandbox_setup_queued_long_total"
 QUEUE_WAKEUP_TOTAL_METRIC = "grape_sandbox_queue_wakeup_total"
+#: Issue #6924：provider 声明 max_sandboxes 大于真实池容量（声明有余量却仍 no_more_resource）
+CAPACITY_INCONSISTENT_TOTAL_METRIC = "grape_sandbox_capacity_inconsistent_total"
 
 _LOCK = threading.Lock()
 #: 已注册的 registry 及其收集器：[{"registry", "failed", "setup_failed", "setup_exhausted"}]
@@ -75,6 +77,13 @@ def install(registry: Any) -> bool:
                 "queue_wakeup": Counter(
                     QUEUE_WAKEUP_TOTAL_METRIC,
                     "Earliest-queued task woken when a sandbox slot was released.",
+                    ["provider"],
+                    registry=registry,
+                ),
+                "capacity_inconsistent": Counter(
+                    CAPACITY_INCONSISTENT_TOTAL_METRIC,
+                    "Provider declared max_sandboxes exceeds real pool capacity "
+                    "(declared room but no_more_resource).",
                     ["provider"],
                     registry=registry,
                 ),
@@ -141,3 +150,14 @@ def record_queue_wakeup(provider: Any = "") -> None:
                 inst["queue_wakeup"].labels(provider=_provider).inc()
             except Exception as _e:  # pragma: no cover - 指标不得影响主流程
                 log.debug(f"sandbox_status_metrics.record_queue_wakeup skipped: {_e}")
+
+
+def record_capacity_inconsistent(provider: Any = "") -> None:
+    """记录一次「声明容量 > 真实池容量」不一致（Issue #6924；未安装指标时 no-op）。"""
+    _provider = str(provider or "")
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["capacity_inconsistent"].labels(provider=_provider).inc()
+            except Exception as _e:  # pragma: no cover - 指标不得影响主流程
+                log.debug(f"sandbox_status_metrics.record_capacity_inconsistent skipped: {_e}")

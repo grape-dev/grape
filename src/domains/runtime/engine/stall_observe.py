@@ -924,13 +924,13 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
 def _load_running_tasks(limit: int = 200) -> List[Dict[str, Any]]:
     from src.kernel.session_manager import db, db_lock
     cols = ("id", "event_seq", "repo_key", "issue_id", "agent_type", "skill", "status",
-            "started_at", "cwd", "runtime_id", "env_extra")
+            "started_at", "cwd", "runtime_id", "env_extra", "errors")
     with db_lock:
         c = db.cursor()
         try:
             c.execute(
                 "SELECT id, event_seq, repo_key, issue_id, agent_type, skill, status, "
-                "started_at, cwd, runtime_id, env_extra FROM agent_tasks "
+                "started_at, cwd, runtime_id, env_extra, errors FROM agent_tasks "
                 "WHERE status IN ('running','pending_self_report') LIMIT ?", (int(limit),))
             rows = c.fetchall() or []
         except Exception as e:
@@ -1060,6 +1060,17 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
     for task in _load_running_tasks():
         tid = str(task.get("id") or "")
         if not tid:
+            continue
+        # Issue #6924：等沙箱槽位不是静默停摆——退避重试占位/容量排队有效期内不判
+        # STALL_DETECTED；占位过期后照常暴露，避免把 Timer 未兑现的异常永久掩盖。
+        try:
+            from src.domains.runtime.engine.sandbox_setup_retry import capacity_wait_reason
+            _wait_reason = capacity_wait_reason(task)
+        except Exception:  # noqa: BLE001 - 判定失败回落既有停摆观测
+            _wait_reason = ""
+        if _wait_reason:
+            log.info(f"stall_observe: task {tid} waiting for sandbox capacity "
+                     f"(queue_reason={_wait_reason}), skip stall judgement")
             continue
         threshold, src = stall_threshold_sec(task, cfg)
         # 观测基值：没有显式观测超时配置时取任务类型分档阈值（sre/iac 2400s），

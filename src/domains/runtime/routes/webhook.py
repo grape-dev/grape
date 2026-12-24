@@ -808,6 +808,8 @@ def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: i
     existing_seq 恒指向被去重/排队的那个前序活跃事件 seq。
     Issue #1942：追加共用恢复提示句（force 位置 + 换 key 无效）。
     """
+    _orig = _duplicate_a2a_original_refs(repo_key, existing_seq)
+    _existing_status = str((_orig or {}).get("status") or "")
     return _a2a_skip_response(
         "duplicate_a2a", agent=agent_name, source_seq=source_seq,
         reason=reason,
@@ -816,10 +818,12 @@ def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: i
                  "this handoff was NOT dispatched. Retry with queue=true to queue it "
                  "behind the active event (returns skipped=queued). "
                  + _a2a_force_resend_hint()),
-        detail={"existing_seq": int(existing_seq or 0)},
+        detail={"existing_seq": int(existing_seq or 0),
+                "existing_status": _existing_status},
         extra={
             "queued": False, "existing_seq": existing_seq,
-            "original_event": _duplicate_a2a_original_refs(repo_key, existing_seq),
+            "existing_status": _existing_status,
+            "original_event": _orig,
         },
         suggested_actions=_a2a_dedup_suggested_actions(agent_name, existing_seq),
         dedup_reason_code="duplicate_active_event",
@@ -882,6 +886,8 @@ def _a2a_idempotent_dispatch_response(
         "ok": True,
         "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": 0,
+        # Issue #4553：本次请求未实际派发新事件；结构化字段与成功派发区分。
+        "dispatched": False,
         "idempotent": True,
         "duplicated": True,
         "already_dispatched": True,
@@ -931,15 +937,21 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         record_skip, detect_dispatch_storm, window_key as _guard_window_key)
     _seq = int((info or {}).get("seq") or 0)
     _wkey = _guard_window_key(issue_number, scene_id, agent_name)
-    _extra = {"queued": False, "scene": scene_id, "window_key": _wkey}
-    _resp_detail = {"existing_seq": _seq}
+    _existing_status = str((info or {}).get("status") or "")
+    _extra = {"queued": False, "scene": scene_id, "window_key": _wkey,
+              "existing_seq": _seq, "existing_status": _existing_status}
+    _resp_detail = {"existing_seq": _seq, "existing_status": _existing_status}
     _status = "ok"
     if kind == "downstream_running":
         _reason = f"downstream_running:{_seq}"
         _detail = (f"target={agent_name} downstream={info.get('agent', '')} "
                    f"seq={_seq} status={info.get('status', '')}")
         _resp_detail.update({"downstream_agent": info.get("agent", ""),
-                             "status": info.get("status", "")})
+                             "status": info.get("status", ""),
+                             "existing_status": info.get("status", "")})
+        # Issue #1973：该分支只在「真实下游 running 且未声明 queue」时到达，
+        # 必须显式返回「未入队」语义，不能以 status=ok + skipped + queued=false
+        # 让调用方误以为已排队。queueable=true 提示唯一恢复路径 queue=true。
         _status = "not_queued"
         _extra.update(
             downstream_event=info, queueable=True, retry_with_queue=True,
@@ -956,6 +968,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"existing_seq={_seq} dup_of={_seq} dedup_reason=fingerprint "
                    f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
+        _resp_detail["existing_status"] = info.get("status", "")
         _extra.update(
             existing_seq=_seq, fingerprint=info.get("fingerprint", ""),
             dup_of=int((info or {}).get("dup_of") or _seq or 0),
@@ -971,6 +984,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         _detail = (f"target={agent_name} scene={scene_id} active_seq={_seq} "
                    f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
+        _resp_detail["existing_status"] = info.get("status", "")
         _extra.update(
             existing_seq=_seq, active_event=info, dedup_reason="active",
             message=f"same issue+scene+agent already has an active a2a event "
@@ -985,6 +999,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"status={info.get('status', '')}")
         _resp_detail.update({
             "status": info.get("status", ""),
+            "existing_status": info.get("status", ""),
             "event_type": info.get("event_type", ""),
             "stage_key": info.get("stage_key", ""),
         })
@@ -1038,6 +1053,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"existing_status={info.get('status', '')} "
                    f"created_at={info.get('created_at', '')}")
         _resp_detail["status"] = info.get("status", "")
+        _resp_detail["existing_status"] = info.get("status", "")
         if info.get("fingerprint"):
             _resp_detail["fingerprint"] = info.get("fingerprint")
         _extra.update(
@@ -2011,7 +2027,8 @@ _A2A_DEGRADED_ACTIONS = {
 
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
-    "handoff_result", "source_seq",
+    "handoff_result", "source_seq", "dispatched",
+    # Issue #4091：结构化上下文不得被调用方的同名 extra 静默覆盖。
     "error_code", "repo_key", "resolution_source", "idempotency_key",
     "error_message", "missing_fields", "hint", "example",
     "task_status", "issue_state", "state_source",
@@ -2191,6 +2208,9 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     content = {
         "status": status, "seq": 0, "agent": agent,
         "ok": False, "skipped": skipped,
+        # Issue #4553：未实际派发时回执显式携带 dispatched=false + 原因 +
+        # existing_seq/existing_status，调用方无需解析 message 文案判定。
+        "dispatched": False,
         "reason": reason, "detail": _detail,
         "code": int(status_code),
         "reason_code": _reason_code,
@@ -2240,6 +2260,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     if extra:
         content.update(
             {k: v for k, v in extra.items() if k not in _A2A_SKIP_RESERVED_KEYS})
+    for _ek in ("existing_seq", "existing_status"):
+        if _ek not in content and _ek in _detail:
+            content[_ek] = _detail[_ek]
+    # Issue #7056：禁用类跳过附带可执行降级动作（替代通道 / 人工步骤）。
     _degraded_actions = _A2A_DEGRADED_ACTIONS.get(skipped)
     if _degraded_actions:
         content["degraded_actions"] = list(_degraded_actions)
@@ -2314,6 +2338,7 @@ def _a2a_http_error(status_code: int, *, reason_code: str, message: str,
     _detail.setdefault("details", dict(detail or {}))
     _detail.setdefault("handoff_result", handoff_result)
     _detail.setdefault("source_seq", int(source_seq or 0))
+    _detail.setdefault("dispatched", False)
     if agent:
         _detail.setdefault("agent", agent)
     if error_code:
@@ -2475,13 +2500,14 @@ def _a2a_resolve_replay_successor(repo_key: str, existing: dict) -> dict:
     return _cur
 
 
-def _a2a_supersede_old_event(repo_key: str, old_seq: int, new_seq: int, reason: str) -> None:
+def _a2a_supersede_old_event(repo_key: str, old_seq: int, new_seq: int, reason: str,
+                             *, force: bool = False) -> None:
     """Issue #2741：重派成功后把旧终态事件标记 superseded 留痕（失败不影响主流程）。"""
     if not old_seq or not new_seq:
         return
     try:
         from src.domains.runtime.event_store import mark_event_superseded
-        if mark_event_superseded(int(old_seq), superseded_by_seq=int(new_seq), reason=reason):
+        if mark_event_superseded(int(old_seq), superseded_by_seq=int(new_seq), reason=reason, force=force):
             log.info(f"A2A #2741: old event seq={old_seq} superseded by seq={new_seq}")
     except Exception as _se:
         log.warning(f"A2A #2741: mark superseded failed old={old_seq} new={new_seq}: {_se}")
@@ -2498,15 +2524,20 @@ def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
     """
     _seq = int(existing.get("seq") or 0)
     _status = str(existing.get("status") or "")
+    _msg = message or "duplicate idempotency_key, existing event returned"
     return JSONResponse(status_code=200, content={
         "status": "ok", "seq": _seq, "agent": existing.get("agent_type") or agent_name,
         "idempotent": True, "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": int(source_seq or 0),
+        # Issue #4553：本次请求未实际派发（命中已有事件）。
+        "dispatched": False,
+        "existing_seq": _seq,
         "existing_status": _status,
+        "reason": _msg,
         "replayable": _status in _A2A_TERMINAL_STATUSES,
         "replayable_by_default": _status in _A2A_REPLAYABLE_STATUSES,
         "suggested_idempotency_key": suggested_idempotency_key or "",
-        "message": message or "duplicate idempotency_key, existing event returned",
+        "message": _msg,
         "event": _a2a_event_payload(
             _seq, _status, existing.get("agent_type", ""),
             existing.get("issue_id", ""), existing.get("created_at", "")),
@@ -2515,6 +2546,7 @@ def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
 
 def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
                          scene_id: str | None = None, existing_seq: int = 0,
+                         existing_status: str = "",
                          blocking_seqs=None, queue_seq: int = 0,
                          message: str = "", downstream_event=None,
                          idempotent: bool = False,
@@ -2544,6 +2576,12 @@ def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
         _content["blocking_seqs"] = sorted({int(s) for s in blocking_seqs if s})
     if downstream_event is not None:
         _content["downstream_event"] = downstream_event
+        existing_status = str((downstream_event or {}).get("status") or "") or existing_status
+    if existing_status:
+        _content["existing_status"] = existing_status
+    # Issue #4553：排队不等于实际派发，补齐结构化未派发标记。
+    _content.setdefault("dispatched", False)
+    # Issue #6407：排队响应同样回显批量汇总与逐条 seq+原因，口径与派发响应一致。
     from src.api.a2a_dispatch_rate_limit import build_summary
     _item = {"seq": int(queue_seq or 0), "status": "queued", "reason": reason}
     _content.setdefault("items", [_item])
@@ -2637,6 +2675,16 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
     )
     if isinstance(result, dict):
         result.setdefault("source_seq", int(source_seq or 0))
+        _result_status = str(result.get("status") or "").strip().lower()
+        try:
+            _result_seq = int(result.get("seq") or 0)
+        except (TypeError, ValueError):
+            _result_seq = 0
+        # Issue #4553：只有真正创建并成功派发新事件才算 dispatched=true；
+        # 排队/跳过/失败均显式 dispatched=false。
+        result.setdefault("dispatched", bool(
+            _result_seq > 0 and not result.get("skipped")
+            and _result_status in ("ok", "dispatched")))
         if _a2a_close_skip_enum(result, path="run_a2a_dispatch"):
             return JSONResponse(status_code=500, content=result)
         result.setdefault("handoff_result", _handoff_result_of(
@@ -4409,6 +4457,7 @@ def _handoff_dispatch_and_respond(state):
         _rejected_resp = {
             "status": "ok", "seq": seq, "agent": state.target_node,
             "scene": state.target_scene_id, "cross_pipeline": True,
+                "dispatched": False,
             "skipped": _rej.get("skipped") or "needs_human_terminal",
             "reason": _rej.get("reason") or "",
         }
@@ -4428,6 +4477,7 @@ def _handoff_dispatch_and_respond(state):
         return {"ok": True, "response": {
             "status": "failed", "seq": seq, "agent": state.target_node,
             "scene": state.target_scene_id, "cross_pipeline": True,
+            "dispatched": False,
             "handoff_result": HANDOFF_RESULT_FAILED,
             "source_seq": int(state.source_seq or 0),
             "error": _dispatch_res.get("error") or "dispatch_failed",
@@ -4435,7 +4485,7 @@ def _handoff_dispatch_and_respond(state):
         }}
     return {"ok": True, "response": {
         "status": "ok", "seq": seq, "agent": state.target_node, "scene": state.target_scene_id,
-        "cross_pipeline": True, "handoff_result": HANDOFF_RESULT_OK,
+        "cross_pipeline": True, "dispatched": True, "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": int(state.source_seq or 0),
         "event": _a2a_event_payload(
             seq, "running", state.target_node,
@@ -4752,7 +4802,7 @@ def a2a_status_endpoint(request: Request,
             if _base_key:
                 _suggested_key = next_replay_idempotency_key(
                     repo_key, _base_key, int(_latest.get("seq") or 0))
-            _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 为终态失败/取消，"
+            _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 为终态，"
                               f"幂等键未占用：可直接用同键重派（默认派生新键），或带 "
                               f"force=true / queue=true 重派")
         elif _latest_status in ("running", "dispatched", "queued"):
@@ -4770,6 +4820,7 @@ def a2a_status_endpoint(request: Request,
             "event": int(_event_seq or 0),
             "idempotency_key": idempotency_key or "", "events": events,
             "replayable": _replayable,
+            "replayable_by_default": _replayable,
             "suggested_idempotency_key": _suggested_key,
             "reason": _replay_reason,
             "dispatch_state": _dispatch_state,

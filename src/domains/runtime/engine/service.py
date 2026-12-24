@@ -8126,6 +8126,14 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                             "UPDATE events SET status='pending', result=? "
                             "WHERE seq=? AND status IN ('running','pending')",
                             (event_result, _evt_seq[0]))
+                    elif _queue_wait:
+                        # Issue #6924：容量排队态在事件结果上暴露机器可读 queue_reason，
+                        # 使排队可观测、且上游不把等容量误判为静默卡死。
+                        c.execute(
+                            "UPDATE events SET status='pending', result=? "
+                            "WHERE seq=? AND status IN ('running','pending')",
+                            (f"容量不足排队中（任务在池中等待沙箱槽位）"
+                             f" [queue_reason={_queue_wait}]", _evt_seq[0]))
                     else:
                         c.execute(
                             "UPDATE events SET status='pending' WHERE seq=? AND status IN ('running','pending')",

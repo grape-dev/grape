@@ -37,11 +37,21 @@ def select_issue_status_by_tag(c, repo_key, issue_number):
     return c.fetchone()
 
 
-def select_latest_event_title(c, repo_key, issue_id):
-    c.execute(
-        "SELECT title FROM events WHERE repo_key=? AND issue_id=? AND title!='' "
-        "ORDER BY seq DESC LIMIT 1",
-        (repo_key, issue_id))
+def select_latest_event_title(c, repo_key, issue_id, event_types=()):
+    """最新一条承载 Issue 标题的事件标题。
+
+    ``event_types`` 限定可作标题来源的事件类型；调用方传 Issue 内容事件集，
+    使运行时/派发事件（``runtime_blocked``、``skill_resolve_failed`` 等）的
+    文案不会被冒用为 Issue 标题。不传则退化为「任意非空标题」。
+    """
+    types = tuple(str(t) for t in event_types if t)
+    sql = "SELECT title FROM events WHERE repo_key=? AND issue_id=? AND title!='' "
+    params = [repo_key, issue_id]
+    if types:
+        sql += "AND event_type IN (" + ",".join("?" * len(types)) + ") "
+        params.extend(types)
+    sql += "ORDER BY seq DESC LIMIT 1"
+    c.execute(sql, tuple(params))
     return c.fetchone()
 
 

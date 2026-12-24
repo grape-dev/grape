@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """Issue #6038：PR 触发的 coding 优化任务 worktree 必须锚定被审 PR head。
 
-背景：平台给 PR 维度 coding 工位新建 `feat/issue-<n>-pr-<p>` 并停在基线 tip，
+背景：平台给 PR 维度 coding 工位新建分支并停在基线 tip，
 PR head 实际另有提交，Agent 必须自行 checkout+reset 才能开工。修复后：
 
 1. 派发侧把 `pull_request.head.sha` / `head.ref` 注入任务 env
    （`GRAPE_REVIEW_HEAD_SHA` / `GRAPE_REVIEW_HEAD_REF`），coding 与 qa 同源；
 2. 物化层对 PR 维度 coding 工位按 head.sha fetch + reset --hard，就绪后
-   `HEAD == head.sha`（本地分支名对齐 PR head ref，Issue #6873）；
+   `HEAD == head.sha`（本地分支名取 PR head.ref，供继续提交/推送，Issue #7475）；
 3. 无 PR 的单仓 Issue 工位行为不变（仍基于基线创建）；
 4. 无法刷新 / HEAD 不一致在非只读场景显式失败（fail-closed，#3482/#2245）。
 
@@ -85,7 +85,7 @@ def test_coding_pr_worktree_lands_on_pr_head_sha(src_repo):
         delivery_sha=pr_head, delivery_ref="feat/pr")
     assert wt
     assert _head(wt) == pr_head
-    # Issue #6873：本地分支名对齐 PR head ref（去掉 -pr-N 派生后缀），直接 push 回写 PR head
+    # Issue #7475：本地分支名取 PR head.ref，与远端 PR 分支同名，可继续提交/推送
     assert _branch(wt) == "feat/pr"
     assert _git(["merge-base", "--is-ancestor", base_sha, pr_head],
                 str(src_repo)).returncode == 0
