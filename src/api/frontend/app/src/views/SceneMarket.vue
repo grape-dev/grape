@@ -228,14 +228,6 @@
                 }}</AGButton>
                 <AGButton
                   class="sm__apply-btn"
-                  variant="plain"
-                  size="sm"
-                  :disabled="aiFilling"
-                  @click="doAiFill()"
-                  >{{ aiFilling ? tt('loop_ai_running') : tt('loop_ai_edit') }}</AGButton
-                >
-                <AGButton
-                  class="sm__apply-btn"
                   variant="danger"
                   size="sm"
                   @click="delConfirm.open = true"
@@ -267,7 +259,30 @@
         </div>
 
         <template v-if="detailTab === 'ov'">
-          <!-- 执行流程 + 场景介绍 -->
+          <!-- Loop 介绍（含配置要求） -->
+          <div class="cd-h sm__sech">
+            <h2>{{ tt('loop_intro') }}</h2>
+          </div>
+          <div class="sm__flow-wrap sm__card-wrap">
+            <div class="sm__intro-block">
+              <div v-for="slot in introCardSections" :key="'ic-' + slot.key" class="sm__intro-sec">
+                <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
+                <div class="sm__intro-text">{{ slot.text }}</div>
+              </div>
+            </div>
+            <div v-if="!hasCustomRequirements && configRequirements.length" class="sm__reqblock">
+              <div class="sm__intro-h">{{ tt('config_requirements') }}</div>
+              <ul class="sm__reqlist">
+                <li v-for="(rq, i) in configRequirements" :key="'rq-' + i">
+                  <b>{{ rq.name }}</b>
+                  <span v-if="rq.description" class="sm__reqdesc"> — {{ rq.description }}</span>
+                  <em v-if="rq.secret" class="sm__reqsecret">{{ tt('req_secret_tag') }}</em>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- 执行流程 -->
           <div class="cd-h sm__sech">
             <h2>{{ tt('execution_flow') }}</h2>
           </div>
@@ -308,8 +323,8 @@
                 <span v-if="i < detailSkills.length - 1" class="sm__farrow">→</span>
               </template>
             </div>
-            <div class="sm__intro-block">
-              <div v-for="slot in introSections" :key="slot.key" class="sm__intro-sec">
+            <div v-if="flowCardSections.length" class="sm__intro-block">
+              <div v-for="slot in flowCardSections" :key="'fc-' + slot.key" class="sm__intro-sec">
                 <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
                 <div class="sm__intro-text">{{ slot.text }}</div>
               </div>
@@ -448,27 +463,14 @@
           ☁ {{ td('hw_hint') }}
           <a class="sm__hwlink" @click="G.app.nav('settings')">{{ td('hw_goto_settings') }}</a>
         </div>
-        <!-- 工作分支 -->
+        <!-- 工作分支：应用时自动生成，不再让用户选；可在 Loop 界面查看/修改 -->
         <div class="sm__fld">
-          <label class="sm__lbl">{{ td2('dashboard.work_branch') }}</label>
-          <div class="sm__row">
-            <AGSelect v-model="applyCtx.workBranch" :options="branchOpts" class="sm__f1" />
-            <AGButton
-              size="sm"
-              variant="plain"
-              @click="applyCtx.showNewBranch = !applyCtx.showNewBranch"
-              >{{ td2('dashboard.create_branch') }}</AGButton
-            >
-          </div>
-          <div v-if="applyCtx.showNewBranch" class="sm__newbranch">
-            <input
-              v-model="applyCtx.newBranchName"
-              class="sm__nbname"
-              :placeholder="td2('dashboard.branch_name')"
-            />
-            <AGSelect v-model="applyCtx.newBranchRef" :options="branchRefOpts" class="sm__nbref" />
-            <AGButton size="sm" @click="createBranch">{{ td2('common.create') }}</AGButton>
-          </div>
+          <label class="sm__lbl">{{ tt('apply_sync_skills_label') }}</label>
+          <label class="sm__check">
+            <input v-model="applyCtx.syncSkills" type="checkbox" />
+            <span>{{ tt('apply_sync_skills_hint') }}</span>
+          </label>
+          <div class="sm__hint">{{ tt('apply_branch_auto_hint') }}</div>
         </div>
         <!-- 自定义配置项 -->
         <div class="sm__fld">
@@ -676,7 +678,29 @@
         </div>
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('loop_tags_label') }}</label>
-          <input v-model="editCtx.tags" class="sm__scenename" :placeholder="tt('loop_tags_ph')" />
+          <div class="sk__chip-input">
+            <span v-for="(t, i) in editCtx.tagsArr" :key="'et' + i" class="sk__chip sk__chip--edit">
+              {{ t }}<a class="sk__chip-x" @click="removeEditTag(i)">×</a>
+            </span>
+            <input
+              v-if="editCtx.tagsArr.length < 6"
+              v-model="editCtx.tagDraft"
+              class="sk__chip-entry"
+              :placeholder="tt('loop_tags_ph')"
+              @keydown.enter.prevent="commitEditTag()"
+              @blur="commitEditTag()"
+            />
+          </div>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('loop_intro_label') }}</label>
+          <input
+            v-for="slot in editIntroSlots"
+            :key="'is-' + slot.key"
+            v-model="editCtx.intro[slot.key]"
+            class="sm__scenename sm__intro-input"
+            :placeholder="slot.title"
+          />
         </div>
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('loop_ai_label') }}</label>
@@ -762,6 +786,13 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  "loop_intro": "Loop 介绍",
+  "config_requirements": "配置要求",
+  "req_secret_tag": "敏感",
+  "apply_sync_skills_label": "技能同步",
+  "apply_sync_skills_hint": "把本 Loop 引用的个人技能同步为仓库技能（勾选后应用完即可用，不再出现待绑定技能）",
+  "apply_branch_auto_hint": "工作分支由系统自动生成，应用后可到 Loop 界面查看或修改",
+  "loop_intro_label": "Loop 介绍（自定义，可留空）",
   loop_tab_market: "Loop 市场",
   loop_tab_personal: "个人 Loop 仓库",
   personal_loops: "我的 Loop",
@@ -1145,11 +1176,34 @@ const editCtx = reactive({
   open: false,
   displayName: '',
   description: '',
-  tags: '',
+  tagsArr: [],
+  tagDraft: '',
+  intro: { scope: '', requirements: '', steps: '', products: '', review: '' },
   instruction: '',
   saving: false,
   aiNote: '',
 })
+const EDIT_MAX_TAGS = 6
+// 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径）
+const editIntroSlots = computed(function () {
+  return [
+    { key: 'scope', title: tt('slot_scope') },
+    { key: 'requirements', title: tt('config_requirements') },
+    { key: 'steps', title: tt('slot_steps') },
+    { key: 'products', title: tt('slot_products') },
+    { key: 'review', title: tt('slot_review') },
+  ]
+})
+function commitEditTag() {
+  var v = String(editCtx.tagDraft || '').trim()
+  editCtx.tagDraft = ''
+  if (!v || editCtx.tagsArr.length >= EDIT_MAX_TAGS) return
+  if (editCtx.tagsArr.indexOf(v) >= 0) return
+  editCtx.tagsArr.push(v)
+}
+function removeEditTag(i) {
+  editCtx.tagsArr.splice(i, 1)
+}
 const delConfirm = reactive({ open: false, saving: false })
 
 function _detailNodesForAi() {
@@ -1166,14 +1220,23 @@ function openEdit() {
   editCtx.displayName = d.display_name || d.name || ''
   editCtx.description = d.description || ''
   const tags = d.tags
-  editCtx.tags = Array.isArray(tags)
+  editCtx.tagsArr = Array.isArray(tags)
     ? tags
         .map(function (t) {
           return typeof t === 'string' ? t : (t && t.name) || ''
         })
         .filter(Boolean)
-        .join('、')
-    : String(tags || '')
+        .slice(0, EDIT_MAX_TAGS)
+    : []
+  editCtx.tagDraft = ''
+  const intro = d.intro || {}
+  editCtx.intro = {
+    scope: intro.scope || '',
+    requirements: intro.requirements || '',
+    steps: intro.steps || '',
+    products: intro.products || '',
+    review: intro.review || '',
+  }
   editCtx.instruction = ''
   editCtx.aiNote = ''
   editCtx.open = true
@@ -1193,7 +1256,12 @@ function doAiFill() {
     .then(function (r) {
       if (r.display_name) editCtx.displayName = r.display_name
       if (r.description) editCtx.description = r.description
-      if (r.tags && r.tags.length) editCtx.tags = r.tags.join('、')
+      if (r.tags && r.tags.length) editCtx.tagsArr = r.tags.slice(0, EDIT_MAX_TAGS)
+      if (r.intro && typeof r.intro === 'object') {
+        Object.keys(editCtx.intro).forEach(function (k) {
+          if (r.intro[k]) editCtx.intro[k] = r.intro[k]
+        })
+      }
       editCtx.aiNote = tt('loop_ai_done')
     })
     .catch(function (e) {
@@ -1212,18 +1280,20 @@ function doSaveEdit() {
     return
   }
   editCtx.saving = true
+  commitEditTag()
   const body = {
     name: d.name || '',
     display_name: name,
     description: editCtx.description || '',
   }
-  const tagList = String(editCtx.tags || '')
-    .split(/[、,，\s]+/)
-    .map(function (t) {
-      return t.trim()
-    })
-    .filter(Boolean)
-  if (tagList.length) body.tags = tagList
+  if (editCtx.tagsArr.length) body.tags = editCtx.tagsArr.slice(0, EDIT_MAX_TAGS)
+  // 自定义 Loop 介绍：只提交非空槽位；全空则显式清空（回市场默认介绍）
+  const introOut = {}
+  Object.keys(editCtx.intro || {}).forEach(function (k) {
+    const v = String(editCtx.intro[k] || '').trim()
+    if (v) introOut[k] = v
+  })
+  body.intro = introOut
   G.API.put('/scenes/market/' + d.id, body)
     .then(function () {
       editCtx.open = false
@@ -1321,28 +1391,36 @@ const nodeDutyText = computed(function () {
     })
     .join('\n')
 })
-const introSections = computed(function () {
-  var intro = (detail.value && detail.value.intro) || {}
-  var introText =
-    fullSummary.value +
-    '\n' +
-    tt('slot_scope') +
-    '：' +
-    (intro.scope || tt('intro_empty'))
-  var usageText = [intro.steps, variableText.value].filter(Boolean).join('\n')
-  var sections = [
-    { key: 'intro', title: tt('scene_intro'), text: introText },
-    { key: 'steps', title: tt('slot_steps'), text: usageText },
-    { key: 'review', title: tt('slot_review'), text: intro.review },
-    { key: 'nodes', title: tt('slot_nodes'), text: nodeDutyText.value },
-    { key: 'products', title: tt('slot_products'), text: intro.products },
-  ]
-  if (intro.depends) {
-    sections.push({ key: 'depends', title: tt('slot_depends'), text: intro.depends })
-  }
-  return sections.map(function (s) {
-    return { key: s.key, title: s.title, text: s.text || tt('intro_empty') }
+// 配置要求（预设自定义字段）：华为云 AK/SK 这类需要用户预先准备的凭据/环境
+const configRequirements = computed(function () {
+  return (sceneVariables.value || []).map(function (v) {
+    return { name: v.name, description: v.description || '', secret: !!v.secret }
   })
+})
+const hasCustomRequirements = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  return !!String(intro.requirements || '').trim()
+})
+// Loop 介绍卡（在上）：概述 / 适用范围 / 配置要求 / 关键步骤 / 交付物 / 评审点 / 依赖
+const introCardSections = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  var sections = [{ key: 'ov', title: tt('scene_intro'), text: fullSummary.value }]
+  if (intro.scope) sections.push({ key: 'scope', title: tt('slot_scope'), text: intro.scope })
+  if (String(intro.requirements || '').trim()) {
+    sections.push({ key: 'req', title: tt('config_requirements'), text: intro.requirements })
+  }
+  if (intro.steps) sections.push({ key: 'steps', title: tt('slot_steps'), text: intro.steps })
+  if (intro.products) sections.push({ key: 'products', title: tt('slot_products'), text: intro.products })
+  if (intro.review) sections.push({ key: 'review', title: tt('slot_review'), text: intro.review })
+  if (intro.depends) sections.push({ key: 'depends', title: tt('slot_depends'), text: intro.depends })
+  return sections.filter(function (x) {
+    return String(x.text || '').trim()
+  })
+})
+// 执行流程卡（在下）：节点职责
+const flowCardSections = computed(function () {
+  var t = String(nodeDutyText.value || '').trim()
+  return t ? [{ key: 'nodes', title: tt('slot_nodes'), text: t }] : []
 })
 
 const commentDraft = ref('')
@@ -1620,6 +1698,8 @@ const applyCtx = reactive({
   newBranchName: '',
   newBranchRef: '',
   fields: [],
+  // 应用时把 Loop 引用的个人技能同步成仓库技能（默认勾选）
+  syncSkills: true,
   busy: false,
 })
 const branchOpts = computed(() =>
@@ -1822,11 +1902,24 @@ function createBranch() {
       G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || '创建失败')
     })
 }
-function confirmApply() {
-  if (!applyCtx.workBranch) {
-    G.app.showToast(td2('dashboard.branch_required') || '工作分支不能为空')
-    return
+function autoWorkBranch() {
+  // 工作分支由系统自动生成（应用后可在 Loop 界面查看/修改）
+  var base = String(applyCtx.sceneName || applyCtx.sceneId || 'loop')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'loop'
+  var stamp = new Date()
+  var pad = function (n) {
+    return (n < 10 ? '0' : '') + n
   }
+  return (
+    'loop/' + base + '-' + String(stamp.getFullYear()).slice(2) + pad(stamp.getMonth() + 1) +
+    pad(stamp.getDate()) + pad(stamp.getHours()) + pad(stamp.getMinutes())
+  )
+}
+function confirmApply() {
   // 收集校验 custom fields（复用老壳共享校验器）
   for (var i = 0; i < applyCtx.fields.length; i++) {
     var f = applyCtx.fields[i]
@@ -1864,9 +1957,10 @@ function confirmApply() {
     applyCtx.sceneId,
     applyCtx.owner,
     applyCtx.repoName,
-    applyCtx.workBranch,
+    applyCtx.workBranch || autoWorkBranch(),
     fields,
-    sceneDisplayName
+    sceneDisplayName,
+    applyCtx.syncSkills !== false
   )
 }
 // ── 应用后凭据/缺件引导（Issue #5515）──
@@ -1906,14 +2000,17 @@ function goPluginDetail(name) {
   applyGuideProceed = null
   if (name && G.app && typeof G.app.nav === 'function') G.app.nav('plugins', name)
 }
-function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName) {
+function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName,
+                      syncSkills) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
-  var reqBody = sceneDisplayName ? { display_name: sceneDisplayName } : {}
+  var reqBody = { display_name: sceneDisplayName || '', sync_skills: syncSkills !== false }
   G.API.post('/scenes/market/' + sceneId + '/apply?owner=' + owner + '&repo=' + repoName, reqBody)
     .then(function (r) {
       var sceneIdLocal = r.scene_id
+      var _synced = (r && r.synced_skills) || []
+      var syncedMsg = _synced.length ? '（已同步 ' + _synced.length + ' 个技能到仓库技能）' : ''
       var navAfter = function (extraMsg) {
-        G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + (extraMsg || ''))
+        G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + syncedMsg + (extraMsg || ''))
         var curFull = currentRepoFullName()
         if (curFull !== repoFull) {
           selectRepoAndNav(repoFull).then(function () {
@@ -3659,5 +3756,49 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
   margin-left: 10px;
   font-size: 12px;
   color: var(--t3);
+}
+</style>
+
+<style scoped>
+/* 概览两卡 + 配置要求 + 同步开关 */
+.sm__card-wrap {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  padding: 14px 16px;
+}
+.sm__reqblock {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hairline);
+}
+.sm__reqlist {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--t2);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.sm__reqdesc {
+  color: var(--t3);
+}
+.sm__reqsecret {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-style: normal;
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+}
+.sm__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--t2);
+}
+.sm__intro-input {
+  margin-top: 6px;
 }
 </style>

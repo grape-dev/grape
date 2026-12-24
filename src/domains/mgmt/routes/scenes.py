@@ -2061,6 +2061,8 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_
 
 class MarketApplyBody(BaseModel):
     display_name: str = ""
+    # 应用时把 Loop 引用的个人技能同步成仓库技能（默认同步），避免应用后出现 skill_pending
+    sync_skills: bool = True
 
 @router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).")
 @audited
@@ -2105,6 +2107,34 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # Issue #3789：模板里的显式 skill_id 可能属模板属仓（跨仓不可移植）或已失效，
     # 先清掉再校验，否则跨仓应用会按 id 判 owner 不一致直接 400。
     _rebase_scene_skill_ids(nodes, repo_key, f"market:{market_id}")
+
+    # 应用时把引用的个人技能同步为仓库技能（默认开）：先复制/复用同名仓库技能并回绑节点，
+    # 之后仍解析不到的个人技能才按原口径剥离为 skill_pending。
+    _synced_skills: list[dict] = []
+    if (body.sync_skills if body else True):
+        from src.domains.mgmt import skill_personal
+        from src.domains.mgmt.user.db import get_skill_by_id, resolve_skill_id
+        _uid = str(user.get("id") or "")
+        for _node in nodes:
+            if not isinstance(_node, dict):
+                continue
+            _name = str(_node.get("skill") or "").strip()
+            if not _name:
+                continue
+            _sid = int(_node.get("skill_id") or 0)
+            _row = get_skill_by_id(_sid) if _sid else None
+            if not _row:
+                _resolved = resolve_skill_id(_name, repo_key=repo_key, user_id=_uid,
+                                             allow_user=True)
+                _row = get_skill_by_id(_resolved) if _resolved else None
+            if not _row or str(_row.get("scope") or "") != "user":
+                continue
+            _out = skill_personal.ensure_repo_skill(int(_row.get("id") or 0), repo_key, user)
+            if _out.get("skill_id"):
+                _node["skill_id"] = int(_out["skill_id"])
+                _synced_skills.append({"skill": _name,
+                                       "skill_id": int(_out["skill_id"]),
+                                       "copied": bool(_out.get("copied"))})
 
     # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
     _stripped_personal = _strip_personal_skills(
@@ -2233,7 +2263,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             "credential_required": credential_required,
             "missing_plugins": missing_plugins,
             "cleared_skills": _stripped_personal,
-            "cleared_plugins": _stripped_plugins}
+            "cleared_plugins": _stripped_plugins,
+            "synced_skills": _synced_skills}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
 def check_market_scene_experience(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
@@ -2990,6 +3021,8 @@ class UpdateMarketSceneRequest(BaseModel):
     name: str = ""
     display_name: str = ""
     description: str = ""
+    # 自定义 Loop 介绍（slots: scope/steps/products/constraints/review/depends），空 dict=不修改
+    intro: Optional[dict] = None
     nodes: list = []
     icon: str = ""
     obs_icon_key: str = ""
@@ -3039,6 +3072,15 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     nodes_json = (json.dumps(
         _fill_scene_skill_ids_u(body.nodes, scene.get("repo_key", "") or ""),
         ensure_ascii=False) if body.nodes else "")
+    # 自定义 Loop 介绍：只写非空槽位；显式传空 dict 视为清空（改回市场默认介绍）
+    intro_json: str | None = None
+    if body.intro is not None:
+        _slots = {k: str(body.intro.get(k) or "").strip()
+                  for k in ("scope", "requirements", "steps", "products",
+                            "constraints", "review", "depends")
+                  if isinstance(body.intro, dict)}
+        intro_json = json.dumps({k: v for k, v in _slots.items() if v}, ensure_ascii=False) \
+            if any(_slots.values()) else ""
 
     # 图标文件落定
     if body.file_id:
@@ -3089,6 +3131,7 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         category_id=body.category_id, recommended_template=body.recommended_template,
         updated_by=user.get("username", ""), cat_l1_id=cat_l1_id,
         cat_l2_id=cat_l2_id, tags=tags_json, clear_category=body.clear_category,
+        intro_override=intro_json,
     )
     if not success:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在或无更新"})
@@ -5021,6 +5064,11 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         f"- display_name: 不超过 40 字的中文名称，体现业务结果而非节点名\n"
         f"- description: {_SCENE_AI_DESC_MAX} 字以内的简介，2-4 句\n"
         f"- tags: 最多 {_SCENE_AI_TAG_MAX} 个中文标签\n"
+        "- intro: 对象，键为 scope/requirements/steps/products/review，每项不超过 200 字；"
+        "scope=适用范围（覆盖哪些触发与对象、明确排除项）；requirements=配置要求（"
+        "需要用户预先准备的凭据/环境，如 华为云 AK/SK、仓库权限；没有就写空字符串）；"
+        "steps=关键步骤链（动词开头，能看出前后依赖）；products=交付物；"
+        "review=人工评审点（写清哪类决策、什么风险、什么条件下需要人介入）\n"
         "- cat_l1_id / cat_l2_id: 从分类清单里选最贴近的一项，无法判断则填 0\n"
         f"分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
         f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
@@ -5056,7 +5104,13 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
             tags.append(t[:20])
         if len(tags) >= _SCENE_AI_TAG_MAX:
             break
-    if not display and not desc:
+    intro_in = data.get("intro") if isinstance(data.get("intro"), dict) else {}
+    intro_out = {}
+    for _k in ("scope", "requirements", "steps", "products", "review"):
+        _v = str(intro_in.get(_k) or "").strip()
+        if _v:
+            intro_out[_k] = _v[:200]
+    if not display and not desc and not intro_out:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 未返回可用内容，请补充配置或稍后重试"})
     # 分类建议必须落在现有分类树上，否则一律回 0（前端下拉不接受无效 id）
@@ -5075,6 +5129,7 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
         if not l1 or (l2 and l2 not in valid_l2.get(l1, set())):
             l2 = 0 if not l1 or l2 not in valid_l2.get(l1, set()) else l2
     return {"display_name": display, "description": desc, "tags": tags,
+            "intro": intro_out,
             "cat_l1_id": l1, "cat_l2_id": l2,
             "model": getattr(result, "model", "") or ""}
 

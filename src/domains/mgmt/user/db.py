@@ -6852,7 +6852,8 @@ def update_scene_market(market_id: int, name: str = "", display_name: str = "",
                         category_id: int = 0, recommended_template: str = "",
                         updated_by: str = "", cat_l1_id: int = 0,
                         cat_l2_id: int = 0, tags: str | None = None,
-                        clear_category: bool = False) -> bool:
+                        clear_category: bool = False,
+                        intro_override: str | None = None) -> bool:
     """更新用户自定义场景（source != 'official'）。返回是否更新成功。
 
     版本号自动管理：只有内容真正变更才 patch+1，无变更不涨。
@@ -6891,6 +6892,12 @@ def update_scene_market(market_id: int, name: str = "", display_name: str = "",
             sets.append("nodes_json=?"); params.append(nodes_json); changed = True
         if icon and icon != old_icon:
             sets.append("icon=?"); params.append(icon); changed = True
+        if intro_override is not None:
+            c.execute("SELECT coalesce(intro_override,'') FROM scene_market WHERE id=?", [market_id])
+            _row_intro = c.fetchone()
+            _old_intro = (_row_intro[0] if _row_intro else "") or ""
+            if intro_override != _old_intro:
+                sets.append("intro_override=?"); params.append(intro_override); changed = True
         if obs_icon_key and obs_icon_key != old_obs_key:
             sets.append("obs_icon_key=?"); params.append(obs_icon_key); changed = True
         if category_id and category_id != old_cat:

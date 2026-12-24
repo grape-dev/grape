@@ -10,8 +10,8 @@
   },
   "action": {
     "add_skill": "＋ Add Skill",
-    "convert_to_repo": "Convert to Repo Skill",
-    "convert_to_user": "Convert to Personal Skill",
+    "convert_to_repo": "Copy to repo skill",
+    "convert_to_user": "Copy to personal skill",
     "edit_skill_md": "Edit SKILL.md",
     "ai_fill": "AI Fill",
     "ai_filling": "AI filling...",
@@ -28,8 +28,8 @@
     "download_skill_title": "Download skill package zip",
     "update_skill": "Upload Update",
     "confirm_update": "Confirm Overwrite Update",
-    "convert_to_user_desc": "Convert in place to personal skill: skill ID, version history and Loop references stay unchanged",
-    "convert_to_repo_desc": "Convert in place to repo skill: skill ID, version history and Loop references stay unchanged"
+    "convert_to_user_desc": "Copy as a personal skill: the source stays, the copy is editable",
+    "convert_to_repo_desc": "Copy as a repo skill: the source stays, the copy is editable"
   },
   "update": {
     "title": "Upload Skill Update",
@@ -188,7 +188,7 @@
   "action.add_skill": "Upload Skill",
   "action.back_to_library": "Back to Skills",
   "action.cancel": "Cancel",
-  "action.convert_to_repo": "Convert",
+  "action.convert_to_repo": "Copy to repo skill",
   "action.delete": "Delete",
   "action.download_template": "Download Template",
   "action.upload": "Upload",
@@ -203,8 +203,8 @@
   "huawei.no_sub_skill": "No sub-skills",
   "template_desc": "Click Experience to create a project from this template",
   "toast.apply_failed": "Apply failed",
-  "toast.convert_failed": "Convert failed: {msg}",
-  "toast.convert_success": "Converted successfully",
+  "toast.convert_failed": "Copy failed: {msg}",
+  "toast.convert_success": "Copied",
   "toast.delete_failed": "Delete failed: {msg}",
   "toast.deleted": "Deleted",
   "toast.download_failed": "Download failed",
@@ -540,5 +540,12 @@
   "loop_delete": "Delete",
   "loop_delete_confirm": "This cannot be undone and dispatch records pointing at it will break. Delete this personal Loop?",
   "loop_deleted": "Deleted",
-  "loop_delete_failed": "Delete failed"
+  "loop_delete_failed": "Delete failed",
+  "loop_intro": "Loop overview",
+  "config_requirements": "Requirements",
+  "req_secret_tag": "secret",
+  "apply_sync_skills_label": "Skill sync",
+  "apply_sync_skills_hint": "Copy the personal skills this Loop references into repo skills so the applied Loop runs immediately",
+  "apply_branch_auto_hint": "The work branch is generated automatically; view or edit it in the Loop page",
+  "loop_intro_label": "Loop overview (custom, optional)"
 }

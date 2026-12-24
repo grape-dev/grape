@@ -2903,6 +2903,47 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
             "scope": target, "repo": repo}
 
 
+@router.post("/by-id/{skill_id}/copy-to-user", operation_id="skills_copy_to_user",
+             summary="Copy a repo skill to the personal skill repo",
+             description="Copies a repo-scope skill into the caller's personal skill repo "
+                         "(scope=user). The source repo skill is kept; idempotent: returns the "
+                         "existing personal skill when one with the same name already exists.")
+@audited
+def copy_skill_to_user(skill_id: int, user: dict = Depends(require_no_session_token)):
+    """仓库技能 → 个人技能（复制而非转移，源技能保留）。
+
+    与 copy-to-repo 同一幂等口径：同名个人技能已存在时直接复用（copied=False）。
+    """
+    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    skill_name, scope, _owner_id, user_id = _require_skill_write_access(row, user)
+    if scope == "official":
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "官方技能已随平台下发，无需复制到个人技能"})
+    if scope != "repo":
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "仅仓库技能可复制为个人技能"})
+
+    from src.domains.mgmt import skill_personal
+    res = skill_personal.ensure_personal_skill(int(skill_id), user)
+    if not res.get("skill_id"):
+        reason = res.get("reason") or "copy_failed"
+        raise HTTPException(status_code=502 if reason != "conflict" else 409, detail={
+            "code": 502 if reason != "conflict" else 409,
+            "message": f"复制到个人技能失败（{reason}）"})
+    from src.domains.mgmt.auth import audit as _skill_audit
+    _skill_audit.log_audit("skill_copied_to_user", user_id=user_id, operator_id=user_id,
+                           detail={"source_skill_id": int(skill_id),
+                                   "target_skill_id": int(res["skill_id"]),
+                                   "skill_name": skill_name})
+    msg = (f"技能 {skill_name} 已复制到个人技能，仓库技能保留" if res.get("copied")
+           else f"个人技能里已有同名技能 {skill_name}，无需复制")
+    return {"message": msg, "skill_id": int(skill_id),
+            "target_skill_id": int(res["skill_id"]), "copied": bool(res.get("copied")),
+            "scope": "user"}
+
+
 @router.post("/by-id/{skill_id}/copy-to-repo", operation_id="skills_copy_to_repo",
              summary="Copy a personal skill to a repo skill",
              description="Issue #6499: one-click repair for a repo scene referencing a user-scope skill. Copies a personal skill into the target repo as a repo-scope skill (the source personal skill is kept). Idempotent: returns the existing repo skill when one with the same name already exists.")

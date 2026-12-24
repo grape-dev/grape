@@ -1217,10 +1217,10 @@ const KEY2_DEFAULTS = {
   'toast.update_success': '更新成功',
   'toast.update_failed': '更新失败',
   // Issue #3976：scope 互转 / SKILL.md 在线编辑 / AI 填写
-  'action.convert_to_user': '转为个人技能',
-  'action.convert_to_repo': '转为仓库技能',
-  'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与 Loop 引用保持不变',
-  'action.convert_to_repo_desc': '原地转为仓库技能：技能 ID、历史版本与 Loop 引用保持不变',
+  'action.convert_to_user': '复制到个人技能',
+  'action.convert_to_repo': '复制到仓库技能',
+  'action.convert_to_user_desc': '复制为个人技能：源技能保留，个人技能单独一份，可继续编辑',
+  'action.convert_to_repo_desc': '复制为仓库技能：源技能保留，仓库技能单独一份，可继续编辑',
   'action.edit_skill_md': '编辑 SKILL.md',
   'action.ai_fill': 'AI 填写',
   'action.ai_filling': 'AI 填写中...',
@@ -3282,10 +3282,12 @@ function confirmConvert() {
     return
   }
   convertCtx.busy = true
-  G.API.post('/skills/by-id/' + encodeURIComponent(convertCtx.skill.id) + '/convert', {
-    target_scope: target,
-    repo: target === 'repo' ? currentRepo.value : '',
-  })
+  const _id = encodeURIComponent(convertCtx.skill.id)
+  // 复制而非转移：两条方向都保留源技能（同名目标已存在时后端幂等返回既有技能）
+  const _url = target === 'repo' ? '/skills/by-id/' + _id + '/copy-to-repo'
+                                : '/skills/by-id/' + _id + '/copy-to-user'
+  const _body = target === 'repo' ? { repo: currentRepo.value } : {}
+  G.API.post(_url, _body)
     .then(function (r) {
       convertCtx.open = false
       G.app.showToast((r && r.message) || tt2('toast.convert_success'))

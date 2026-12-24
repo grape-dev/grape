@@ -10,8 +10,8 @@
   },
   "action": {
     "add_skill": "＋ 新增技能",
-    "convert_to_repo": "转为仓库技能",
-    "convert_to_user": "转为个人技能",
+    "convert_to_repo": "复制到仓库技能",
+    "convert_to_user": "复制到个人技能",
     "edit_skill_md": "编辑 SKILL.md",
     "ai_fill": "AI 填写",
     "ai_filling": "AI 填写中...",
@@ -28,8 +28,8 @@
     "download_skill_title": "下载技能包 zip",
     "update_skill": "上传更新",
     "confirm_update": "确认覆盖更新",
-    "convert_to_user_desc": "原地转为个人技能：技能 ID、历史版本与Loop 引用保持不变",
-    "convert_to_repo_desc": "原地转为仓库技能：技能 ID、历史版本与Loop 引用保持不变"
+    "convert_to_user_desc": "复制为个人技能：源技能保留，个人技能单独一份，可继续编辑",
+    "convert_to_repo_desc": "复制为仓库技能：源技能保留，仓库技能单独一份，可继续编辑"
   },
   "update": {
     "title": "上传更新技能",
@@ -188,7 +188,7 @@
   "action.add_skill": "上传技能",
   "action.back_to_library": "返回技能市场",
   "action.cancel": "取消",
-  "action.convert_to_repo": "转换",
+  "action.convert_to_repo": "复制到仓库技能",
   "action.delete": "删除",
   "action.download_template": "下载模板",
   "action.upload": "上传",
@@ -203,8 +203,8 @@
   "huawei.no_sub_skill": "暂无子技能",
   "template_desc": "点击体验可基于此模板创建项目",
   "toast.apply_failed": "应用失败",
-  "toast.convert_failed": "转换失败：{msg}",
-  "toast.convert_success": "转换成功",
+  "toast.convert_failed": "复制失败：{msg}",
+  "toast.convert_success": "复制成功",
   "toast.delete_failed": "删除失败：{msg}",
   "toast.deleted": "已删除",
   "toast.download_failed": "下载失败",
@@ -540,5 +540,12 @@
   "loop_delete": "删除",
   "loop_delete_confirm": "删除后不可恢复，引用它的派发记录会失效。确定删除这个个人 Loop 吗？",
   "loop_deleted": "已删除",
-  "loop_delete_failed": "删除失败"
+  "loop_delete_failed": "删除失败",
+  "loop_intro": "Loop 介绍",
+  "config_requirements": "配置要求",
+  "req_secret_tag": "敏感",
+  "apply_sync_skills_label": "技能同步",
+  "apply_sync_skills_hint": "把本 Loop 引用的个人技能同步为仓库技能（勾选后应用完即可用，不再出现待绑定技能）",
+  "apply_branch_auto_hint": "工作分支由系统自动生成，应用后可到 Loop 界面查看或修改",
+  "loop_intro_label": "Loop 介绍（自定义，可留空）"
 }
