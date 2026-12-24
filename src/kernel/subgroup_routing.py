@@ -13,13 +13,14 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 
 from fastapi.routing import APIRoute
 from starlette.routing import Match
 
 _log = logging.getLogger("devops-bot")
 
-_PATH_DECISIONS: dict[tuple[object, ...], tuple[float, bool]] = {}
+_PATH_DECISIONS: OrderedDict[tuple[object, ...], tuple[float, bool]] = OrderedDict()
 _PATH_DECISIONS_LOCK = threading.Lock()
 _PATH_DECISIONS_MAX = 1024
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
@@ -129,10 +130,7 @@ def _repo_hint_bare(scope: dict) -> str:
     return raw.strip("/").lower()
 
 
-def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
-    """无 hint/登记时，避免把 ``{owner:path}/{repo}/{number}`` 里的仓库名当 issue 号。"""
-    if "{owner:path}" not in str(route_path or ""):
-        return True
+def _tail_issue_params_ok(route_path: str, params: dict) -> bool:
     for key in ("number", "issue_number", "pr_number"):
         if key not in params or f"{{{key}" not in route_path:
             continue
@@ -140,6 +138,13 @@ def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
         if value and not _ISSUE_LIKE_IDENT_RE.match(value):
             return False
     return True
+
+
+def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
+    """无 hint/登记时，避免把 ``{owner:path}/{repo}/{number}`` 里的仓库名当 issue 号。"""
+    if "{owner:path}" not in str(route_path or ""):
+        return True
+    return _tail_issue_params_ok(route_path, params)
 
 
 def _route_has_param_after_repo(route_path: str) -> bool:
@@ -202,6 +207,11 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     hint = _repo_hint_bare(scope)
     if not hint and len(parts) <= 2 and raw_parts[-len(parts):] == parts:
         return True
+    if "{owner:path}" not in str(route_path) and len(parts) == 2 \
+            and not (hint and hint.startswith(candidate + "/")):
+        if is_read and not _tail_issue_params_ok(route_path, params):
+            return False
+        return True
     decision, lookup_ok = _managed_decision(candidate, raw_path)
     if decision is not None:
         return decision
@@ -231,15 +241,6 @@ def _decision_cache_key(candidate: str, raw_path: str) -> tuple[object, ...]:
     return (candidate, suffix)
 
 
-def _prune_decisions_locked(now: float, ttl: float) -> None:
-    expired = [k for k, (at, _d) in _PATH_DECISIONS.items() if now - at >= ttl]
-    for k in expired:
-        _PATH_DECISIONS.pop(k, None)
-    while len(_PATH_DECISIONS) >= _PATH_DECISIONS_MAX:
-        oldest = min(_PATH_DECISIONS, key=lambda k: _PATH_DECISIONS[k][0])
-        _PATH_DECISIONS.pop(oldest, None)
-
-
 def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]:
     ttl = _managed_paths_ttl()
     if ttl <= 0:
@@ -248,9 +249,11 @@ def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]
     now = time.monotonic()
     with _PATH_DECISIONS_LOCK:
         entry = _PATH_DECISIONS.get(key)
-        if entry is not None and now - entry[0] < ttl:
-            return entry[1], True
-    # DB 查询必须在全局缓存锁外执行，避免所有路由匹配串行化。
+        if entry is not None:
+            if now - entry[0] < ttl:
+                _PATH_DECISIONS.move_to_end(key)
+                return entry[1], True
+            _PATH_DECISIONS.pop(key, None)
     decision, lookup_ok = _decide_from_related(candidate, raw_path)
     if decision is not None and lookup_ok:
         with _PATH_DECISIONS_LOCK:
@@ -258,8 +261,10 @@ def _managed_decision(candidate: str, raw_path: str) -> tuple[bool | None, bool]
             entry = _PATH_DECISIONS.get(key)
             if entry is not None and now2 - entry[0] < ttl:
                 return entry[1], True
-            _prune_decisions_locked(now2, ttl)
             _PATH_DECISIONS[key] = (now2, decision)
+            _PATH_DECISIONS.move_to_end(key)
+            while len(_PATH_DECISIONS) > _PATH_DECISIONS_MAX:
+                _PATH_DECISIONS.popitem(last=False)
     return decision, lookup_ok
 
 
