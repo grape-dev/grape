@@ -21,13 +21,31 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-#: 作业保留时长（秒）：一次 UI 交互的结果，够前端轮询取走即可。
+# B2 数值五源（架构守护 PR #4659）：作业登记是进程内、只承载一次 UI 交互的结果。
+# 1. Spec：前端最多轮询 90s（SceneMarket.AI_FILL_POLL_MAX_MS），结果取走后即可丢弃。
+# 2. 实测：单次 LLM 生成 2–4s（scenes._ai_fill_generate 同一来源）。
+# 3. 推导：TTL 取前端窗口的 ~6 倍（600s = 90s × 6.7），覆盖排队 + 用户切页回来再取；
+#    比这更长的保留只会占内存，短于 90s 会让轮询中的作业提前消失。
+# 4. 默认：600.0 秒（policy bound）。
+# 5. 覆盖：无（模块常量；如需调整须同时核对前端 90s 上限）。
 JOB_TTL_SECONDS = 600.0
-#: 进程内最多保留的作业条数（防泄漏；超出只淘汰终态里最旧的）。
+# 1. Spec：单进程只服务一次会话期的 UI 交互，登记表是内存兜底不是缓存层。
+# 2. 实测：<undecided: 需要同一实例同时打开编辑弹窗的峰值用户数实测，以定条目上限>
+# 3. 推导：200 条 ≈ 并发上限 36 的 5.5 倍余量，足够覆盖连续重试而不持续增长。
+# 4. 默认：200（条，policy bound；超出只淘汰终态里最旧的）。
+# 5. 覆盖：无。
 JOB_MAX_ENTRIES = 200
-#: 同时执行的作业上限（LLM 是外部依赖，并发必须收敛）。
+# 1. Spec：LLM 是外部依赖，必须给并发设硬上限，避免拖垮进程与网关配额。
+# 2. 实测：<undecided: 需要网关在 4 并发下的 P95 延迟与限流阈值实测>
+# 3. 推导：4 并发 ≈ 单实例的编辑人数上限（内部工具，弹窗编辑并非常驻操作）。
+# 4. 默认：4（并发，policy bound）。
+# 5. 覆盖：无。
 JOB_MAX_RUNNING = 4
-#: 允许排队的作业数；超过即视为繁忙，直接拒绝而不是无界堆积。
+# 1. Spec：排队必须有界，超限要明确拒绝（429）而不是无界堆线程。
+# 2. 实测：<undecided: 需要真实提交速率与平均排队时长的实测>
+# 3. 推导：32 ≈ 8 × 并发上限，足够吸收一次集中点击而不让内存随流量线性增长。
+# 4. 默认：32（条，policy bound）。
+# 5. 覆盖：无。
 JOB_MAX_PENDING = 32
 
 _TERMINAL = ("done", "failed")
@@ -94,6 +112,9 @@ def submit(fn, *, kind: str = "") -> str:
                 msg = str(detail.get("message") or detail.get("error_code") or detail)
             else:
                 msg = str(detail or exc)
+            # 错误文本截断（B2 五源）：1) Spec：失败原因要给用户看；2) 实测：LLM/网关
+            # 异常串典型 <300 字符；3) 推导：500 覆盖完整 cause 链且不撑爆轮询响应；
+            # 4) 默认：500；5) 覆盖：无。
             payload = {"status": "failed", "result": None, "error": msg[:500]}
         with _LOCK:
             job = _JOBS.get(job_id)

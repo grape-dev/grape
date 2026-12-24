@@ -130,8 +130,37 @@ def _target_skill_id(skill_name: str, target_scope: str, target_owner: str, user
     return int(_row[0]) if _row and _row[0] else 0
 
 
-def _read_source_payload(skill_id: int, row: dict, storage) -> bytes:
-    """取源技能包字节；对象键缺失时回落到本地快照打包（官方技能就是这样落盘的）。"""
+def _source_meta(skill_id: int, row: dict) -> dict:
+    """源技能的分类/展示名等元信息。
+
+    ``get_skill_by_id`` 返回的字典没有 ``category_id``（只有 skill_meta_row 有），
+    直接取会恒为 0、复制后丢分类（QA 回归项 1），因此这里按需补取。
+    """
+    from src.domains.runtime.public import read_one_any
+
+    meta = {"category_id": 0, "display_name": None}
+    row = row or {}
+    if row.get("category_id"):
+        meta["category_id"] = int(row["category_id"])
+    if row.get("display_name"):
+        meta["display_name"] = row["display_name"]
+    if not meta["category_id"] or not meta["display_name"]:
+        r = read_one_any("skill_meta_row", (int(skill_id),))  # (name, scope, owner, agent, cat, l1, l2, tags)
+        if r:
+            meta["category_id"] = meta["category_id"] or int(r[4] or 0)
+        d = read_one_any("skill_display_name_by_id", (int(skill_id),))
+        meta["display_name"] = meta["display_name"] or ((d or [None])[0])
+    return meta
+
+
+def _read_source_payload(skill_id: int, row: dict, storage, *, allow_snapshot: bool) -> bytes:
+    """取源技能包字节。
+
+    ``allow_snapshot`` 只对**官方**技能为真：官方技能由场景同步直接落到
+    ``.grape/skills``、没有对象键，必须能从本地快照打包。仓库/个人档技能没有对象键
+    就是「源包缺失」，不能用同名本地快照顶替——否则会静默换成另一份内容
+    （上一版 copy-to-repo 直接 409）。
+    """
     from src.domains.mgmt.user.db import get_skill_object_key
 
     src_key = get_skill_object_key(int(skill_id))
@@ -142,17 +171,25 @@ def _read_source_payload(skill_id: int, row: dict, storage) -> bytes:
         except Exception as exc:  # noqa: BLE001 - 读取失败按不可用处理
             log.warning(f"skill_personal: read source package failed id={skill_id}: {exc}")
             payload = b""
-    if not payload:
+    if not payload and allow_snapshot:
         payload = _zip_from_local_skill_dir(row)
     return payload
 
 
 def _dst_key_for(target_scope: str, target_owner: str, skill_name: str) -> str:
-    """目标对象键：个人技能 scope 段是 custom（owner 段放用户 id），仓库档是 repo。"""
+    """目标对象键：个人技能 scope 段是 custom（owner 段放用户 id），仓库档是 repo。
+
+    键带 8 位随机段（``rand8``）：同名复制的归属行由唯一约束判重，对象本身用独立键，
+    这样任何一次失败回滚删的都是**本请求自己写的对象**，不会误删别的进程刚落的包
+    （QA CS7-10 跨进程部分）。读取方一律按 DB 行里的对象键取包，键不需可预测。
+    """
+    import secrets
+
     from src.domains.runtime.public import skill_key
 
-    return (skill_key("custom", target_owner, skill_name) if target_scope == "user"
-            else skill_key("repo", target_owner, skill_name))
+    rand8 = secrets.token_hex(4)
+    return (skill_key("custom", target_owner, skill_name, rand8=rand8) if target_scope == "user"
+            else skill_key("repo", target_owner, skill_name, rand8=rand8))
 
 
 def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, dst_key: str,
@@ -160,20 +197,18 @@ def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, ds
                    storage) -> "tuple[int, str]":
     """写目标对象并落归属行，返回 ``(new_id, reason)``；失败时 new_id=0。
 
-    调用方必须已持有 ``_copy_lock(dst_key)``（否则失败回滚可能删掉别人的包）。
+    调用方必须已持有同名目标的 ``_copy_lock``：对象键含随机段，回滚只会删本请求写的那一份。
     """
     from src.domains.mgmt.user.db import upsert_skill_obs
-    from src.domains.runtime.public import read_one_any
 
     content_hash = hashlib.sha256(payload).hexdigest()
     storage.save_bytes(dst_key, payload)
-    display_row = read_one_any("skill_display_name_by_id", (int(skill_id),))
-    display_name = (display_row or [None])[0]
+    meta = _source_meta(int(skill_id), row)
     try:
         new_id = upsert_skill_obs(
             target_scope, target_owner, skill_name, row.get("agent_type") or "",
             row.get("description") or "", dst_key, str(user.get("id") or ""),
-            int(row.get("category_id") or 0), content_hash, display_name=display_name)
+            int(meta["category_id"] or 0), content_hash, display_name=meta["display_name"])
     except Exception as exc:  # noqa: BLE001 - 写入失败回滚新对象
         _rollback_object(storage, dst_key)
         log.warning(f"skill_personal: upsert failed id={skill_id}: {exc}")
@@ -258,7 +293,9 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
         storage = get_skill_storage()
         if storage is None:
             return _fail(skill_name, "storage_disabled")
-        payload = _read_source_payload(int(skill_id), row, storage)
+        # 只有官方技能允许回落本地快照（官方包由场景同步写到 .grape/skills，没有对象键）
+        allow_snapshot = str(row.get("scope") or "") == "official"
+        payload = _read_source_payload(int(skill_id), row, storage, allow_snapshot=allow_snapshot)
         if not payload:
             return _fail(skill_name, "source_object_missing")
         new_id, reason = _write_package(

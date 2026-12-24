@@ -6721,7 +6721,9 @@ def list_scene_market(q: str = "", category_id: int = 0, sort: str = "latest",
     else:
         # Organization templates are provisioned server-side and are not
         # ordinary market items. They remain queryable with scope='org'.
-        where.append("scope!='org'")
+        # 个人 Loop（scope='user'）同样不属于公共市场：默认列表一律排除，
+        # 否则任何登录用户都能翻到别人个人仓库的名称/简介/技能清单（QA A9）。
+        where.append("scope NOT IN ('org','user')")
     where_sql = " AND ".join(where)
     order_by = "updated_at DESC" if sort != "hot" else "like_count DESC"
 

@@ -2890,7 +2890,9 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
 
 @router.post("/by-id/{skill_id}/copy-to-user", operation_id="skills_copy_to_user",
              summary="Copy a repo skill to the personal skill repo",
-             description="Copies a repo-scope skill into the caller's personal skill repo "
+             description=("Internal UI channel: called by the web app only; no grape CLI command "
+                          "is exposed in this change. ") +
+                         "Copies a repo-scope skill into the caller's personal skill repo "
                          "(scope=user). The source repo skill is kept; idempotent: returns the "
                          "existing personal skill when one with the same name already exists.")
 @audited

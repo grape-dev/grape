@@ -153,7 +153,8 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_5464_rehost_after_unbind.py \
                             tests/mgmt/test_host_owner_token_identity.py \
-                            tests/mgmt/test_scene_personal_loop.py
+                            tests/mgmt/test_scene_personal_loop.py \
+                            tests/mgmt/test_personal_loop_market_visibility.py
       - name: Task detail / takeover-context ownership and env redaction (issue #6083)
         # PR #3050 复审 Required-2：新增回归文件此前只在本地跑过，未接入任何 CI/门禁
         # 白名单，越权 404（与不存在同形）与 env_extra 脱敏两类不变量静默回归不可见。

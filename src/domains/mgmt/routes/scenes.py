@@ -32,6 +32,11 @@ from src.domains.mgmt.routes import _vcs_error_map
 from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
+#: 新增的 Loop 个人仓库相关端点定位为前端 UI 内部通道（QA A2/PR #4659）：
+#: 本 PR 不在 grape CLI 里开放对应命令，接口描述显式写明，避免「开放 API 必须有 CLI」
+#: 的口径被误判为遗漏；CLI 命令另行排期（需要在 grape-cli 仓登记）。
+_UI_ONLY_NOTE = ("Internal UI channel: the web app calls this endpoint directly; "
+                 "no grape CLI command is exposed in this change. ")
 
 # Issue #862：体验模板创建总闸（#357 P1-C 引入，原 30s）。实测 domain-swarm
 # 全流程 ≈30s 压线撞闸（shallow clone ~3s + git add ~3s + force push ~16s +
@@ -4896,6 +4901,24 @@ class CopySceneToPersonalRequest(BaseModel):
     copy_skills: bool = True  # 非官方技能是否复制到个人技能仓库
 
 
+# B2 数值五源（QA B2 / PR #4659）：
+# 1. Spec：scene_market.name 是 Loop 标识（URL/引用键），展示名是 display_name；
+#    复制时必须保证标识在「该用户个人仓库」内唯一，否则唯一索引直接 409。
+# 2. 实测：<undecided: 需要线上个人 Loop 标识长度分布实测，以确认 40 的截断不丢语义>
+# 3. 推导：沿用仓库内既有 scene_market 标识约定（沿用源 name 时 ≤40 字符即可容纳
+#    「-copyN」后缀且不与源标识混淆）；后缀只用 ASCII，避免语言相关的展示差异。
+# 4. 默认：40（字符），超出按字符截断后再拼后缀。
+# 5. 覆盖：无（结构性上限，随列宽约束调整需同步改列定义与迁移）。
+PERSONAL_LOOP_NAME_MAX = 40
+# B2 数值五源（同上批次）：
+# 1. Spec：重名时要给出可读且唯一的候选，候选序列必须有限以免死循环。
+# 2. 实测：<undecided: 需要同一用户同名复制的实际次数分布实测，以确定上界是否够>
+# 3. 推导：copy2…copy199 覆盖人工重试量级；耗尽后退化为 4 位随机 hex（仍保证唯一）。
+# 4. 默认：200（候选上界，不含随机兜底）。
+# 5. 覆盖：无。
+PERSONAL_LOOP_NAME_TRY_MAX = 200
+
+
 def _personal_scene_names(user_id: str) -> set[str]:
     """当前用户个人 Loop 仓库里已占用的标识（重名自动加后缀用）。"""
     try:
@@ -4917,14 +4940,14 @@ def _personal_tags(value) -> str:
 
 
 def _free_personal_name(base: str, taken: set[str]) -> str:
-    base = (base or "").strip()[:40] or "loop"
+    base = (base or "").strip()[:PERSONAL_LOOP_NAME_MAX] or "loop"
     if base not in taken:
         return base
-    for i in range(2, 200):
-        cand = f"{base}-copy{i if i > 2 else ''}"[:40]
+    for i in range(2, PERSONAL_LOOP_NAME_TRY_MAX):
+        cand = f"{base}-copy{i if i > 2 else ''}"[:PERSONAL_LOOP_NAME_MAX]
         if cand not in taken:
             return cand
-    return f"{base[:32]}-{os.urandom(2).hex()}"
+    return f"{base[:PERSONAL_LOOP_NAME_MAX - 8]}-{os.urandom(2).hex()}"
 
 
 def _require_personal_scene_owner(scene: dict, user: dict, action: str) -> None:
@@ -5059,7 +5082,8 @@ def _audit_loop_copy(uid: str, repo_key: str, scene_id: str, market_id: int, res
 
 @router.post("/{scene_id}/copy-to-personal", operation_id="scenes_copy_to_personal",
              summary="Copy a loop into the personal loop repo",
-             description="Copies the current repo loop into the caller's personal loop repo "
+             description=_UI_ONLY_NOTE +
+                         "Copies the current repo loop into the caller's personal loop repo "
                          "(scene_market scope=user, source_user_id=caller). Skills coming from the "
                          "official grape skill market stay referenced; repo/user-scope skills are copied "
                          "into the personal skill repo unless a personal skill with the same name already "
@@ -5092,9 +5116,10 @@ def copy_scene_to_personal(scene_id: str, body: CopySceneToPersonalRequest | Non
 
     base_name = body.name or src.get("name") or ""
     name = _free_personal_name(base_name, _personal_scene_names(uid))
-    display = (body.display_name or src.get("display_name") or name).strip()[:40] or name
-    if name != base_name:
-        display = f"{display}（副本）"[:40]
+    # 展示名只存用户可见原文：重名后缀属于「界面语言相关」的修饰，由前端按当前语言
+    # 拼装（locale `apply_scene_copy_suffix`），后端不落中文（QA D1）。
+    display = (body.display_name or src.get("display_name") or name).strip()[:PERSONAL_LOOP_NAME_MAX] or name
+    renamed = name != base_name
 
     tpl = _loop_market_template(src_market_id)
     market_id = _insert_personal_loop(
@@ -5102,6 +5127,7 @@ def copy_scene_to_personal(scene_id: str, body: CopySceneToPersonalRequest | Non
         icon=src_icon or tpl["icon"], tpl=tpl)
     _audit_loop_copy(uid, repo_key, scene_id, market_id, res)
     return {"market_id": market_id, "name": name, "display_name": display,
+            "renamed": renamed, "suffix_key": "apply_scene_copy_suffix" if renamed else "",
             "skills": {"copied": res["copied"], "skipped": res["skipped"],
                        "official": res["official"], "failed": res["failed"]}}
 
@@ -5297,7 +5323,7 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
 
 @router.post("/market/ai-fill", operation_id="scenes_market_ai_fill",
              summary="Submit loop AI fill job",
-             description="Submits an async job that generates personal-loop metadata "
+             description=_UI_ONLY_NOTE + "Submits an async job that generates personal-loop metadata "
                          "(display_name/description/tags/intro) from the current node skills and an "
                          "optional instruction. Returns 202 with a job id; poll "
                          "`GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new "
@@ -5317,7 +5343,7 @@ def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_ses
 
 @router.get("/market/ai-fill/{job_id}", operation_id="scenes_market_ai_fill_result",
             summary="Poll loop AI fill job",
-            description="Returns the async AI-fill job status: running / done (with result) / failed "
+            description=_UI_ONLY_NOTE + "Returns the async AI-fill job status: running / done (with result) / failed "
                         "(with error). Unknown or expired job ids return 404 and the caller should "
                         "resubmit.")
 def market_ai_fill_result(job_id: str, user: dict = Depends(require_no_session_token)):

@@ -5687,9 +5687,15 @@ function copyToPersonal() {
   G.API.post('/scenes/' + encodeURIComponent(d.id) + '/copy-to-personal', { repo: repo })
     .then(function (r) {
       const sk = (r && r.skills) || {}
+      // 重名时后端返回 renamed + suffix_key，后缀由当前语言拼装（不落中文进展示名）
+      let copiedName = (r && r.display_name) || ''
+      if (r && r.renamed) {
+        const sfx = G.I18N.t('skills.apply_scene_copy_suffix')
+        if (sfx && sfx.indexOf('skills.') !== 0) copiedName += sfx
+      }
       G.app.showToast(
         t('copy_to_personal_ok', {
-          name: (r && r.display_name) || '',
+          name: copiedName,
           copied: (sk.copied || []).length,
           skipped: (sk.skipped || []).length,
           official: (sk.official || []).length,
