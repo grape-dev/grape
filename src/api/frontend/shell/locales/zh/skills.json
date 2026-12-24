@@ -544,7 +544,7 @@
   "config_requirements": "配置要求",
   "req_secret_tag": "敏感",
   "apply_sync_skills_label": "技能同步",
-  "apply_sync_skills_hint": "把本 Loop 引用的个人技能同步为仓库技能（勾选后应用完即可用，不再出现待绑定技能）",
-  "apply_branch_auto_hint": "工作分支由系统自动生成，应用后可到 Loop 界面查看或修改",
+  "apply_sync_skills_hint": "将本 loop 的技能作为仓库技能（勾选后 loop 相关技能自动同步到仓库技能，市场技能将不随官方同步更新）",
+  "apply_branch_auto_hint": "点击应用后可到 Loop 界面查看或修改",
   "loop_intro_label": "Loop 介绍（自定义，可留空）"
 }

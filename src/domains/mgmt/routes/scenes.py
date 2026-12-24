@@ -2108,8 +2108,9 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # 先清掉再校验，否则跨仓应用会按 id 判 owner 不一致直接 400。
     _rebase_scene_skill_ids(nodes, repo_key, f"market:{market_id}")
 
-    # 应用时把引用的个人技能同步为仓库技能（默认开）：先复制/复用同名仓库技能并回绑节点，
-    # 之后仍解析不到的个人技能才按原口径剥离为 skill_pending。
+    # 应用时把 Loop 的技能同步为仓库技能（默认开）：官方/个人档技能先复制（或复用）成同名
+    # 仓库技能并回绑节点——应用后的 Loop 用仓库技能，不再跟随官方市场更新；仍解析不到的
+    # 才按原口径剥离为 skill_pending。
     _synced_skills: list[dict] = []
     if (body.sync_skills if body else True):
         from src.domains.mgmt import skill_personal
@@ -2127,12 +2128,13 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
                 _resolved = resolve_skill_id(_name, repo_key=repo_key, user_id=_uid,
                                              allow_user=True)
                 _row = get_skill_by_id(_resolved) if _resolved else None
-            if not _row or str(_row.get("scope") or "") != "user":
+            # 只处理非仓库档：官方（市场）与个人档都要落成仓库技能；仓库档本身不动
+            if not _row or str(_row.get("scope") or "") not in ("user", "official"):
                 continue
             _out = skill_personal.ensure_repo_skill(int(_row.get("id") or 0), repo_key, user)
             if _out.get("skill_id"):
                 _node["skill_id"] = int(_out["skill_id"])
-                _synced_skills.append({"skill": _name,
+                _synced_skills.append({"skill": _name, "from_scope": _row.get("scope"),
                                        "skill_id": int(_out["skill_id"]),
                                        "copied": bool(_out.get("copied"))})
 

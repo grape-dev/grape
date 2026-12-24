@@ -464,58 +464,10 @@
             <input v-model="applyCtx.syncSkills" type="checkbox" />
             <span>{{ tt('apply_sync_skills_hint') }}</span>
           </label>
-          <div class="sm__hint">{{ tt('apply_branch_auto_hint') }}</div>
-        </div>
-        <!-- 自定义配置项 -->
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ td2('dashboard.custom_config') }}</label>
-          <div class="sm__cf-list">
-            <div v-for="(f, i) in applyCtx.fields" :key="i" class="sm__cf">
-              <span v-if="f.preset" class="sm__cf-key-static">
-                <b>{{ f.name }}</b>
-                <small v-if="f.description">{{ f.description }}</small>
-              </span>
-              <AGInput v-else v-model="f.name" class="sm__f1" :invalid="cfNameError(f)" />
-              <div class="sm__cf-val">
-                <input
-                  v-model="f.value"
-                  :type="f.reveal ? 'text' : fInputType(f)"
-                  :placeholder="td('value_ph')"
-                />
-                <button
-                  v-if="fInputType(f) === 'password'"
-                  class="sm__cf-eye"
-                  type="button"
-                  @click="f.reveal = !f.reveal"
-                >
-                  {{ f.reveal ? '🙈' : '👁' }}
-                </button>
-              </div>
-              <div v-if="!f.preset && !f.readOnlyKey" class="sm__cf-scope">
-                <label v-for="a in scopeAgents" :key="a" class="sm__cf-scope-lbl">
-                  <input
-                    v-model="f.scope"
-                    type="checkbox"
-                    :value="a"
-                    @change="scopeToggle(f, a)"
-                  />{{ a }}
-                </label>
-              </div>
-              <AGButton
-                v-if="!f.preset"
-                variant="danger"
-                size="sm"
-                @click="applyCtx.fields.splice(i, 1)"
-                >×</AGButton
-              >
-            </div>
-          </div>
-          <AGButton size="sm" variant="plain" @click="addField()"
-            >+ {{ td2('dashboard.add_config') }}</AGButton
-          >
         </div>
       </div>
       <template #footer>
+        <span class="sm__foot-hint">{{ tt('apply_branch_auto_hint') }}</span>
         <AGButton size="sm" variant="plain" @click="applyCtx.open = false">{{
           td2('common.cancel')
         }}</AGButton>
@@ -784,8 +736,8 @@ const keyDefaults = {
   "config_requirements": "配置要求",
   "req_secret_tag": "敏感",
   "apply_sync_skills_label": "技能同步",
-  "apply_sync_skills_hint": "把本 Loop 引用的个人技能同步为仓库技能（勾选后应用完即可用，不再出现待绑定技能）",
-  "apply_branch_auto_hint": "工作分支由系统自动生成，应用后可到 Loop 界面查看或修改",
+  "apply_sync_skills_hint": "将本 loop 的技能作为仓库技能（勾选后 loop 相关技能自动同步到仓库技能，市场技能将不随官方同步更新）",
+  "apply_branch_auto_hint": "点击应用后可到 Loop 界面查看或修改",
   "loop_intro_label": "Loop 介绍（自定义，可留空）",
   loop_tab_market: "Loop 市场",
   loop_tab_personal: "个人 Loop 仓库",
@@ -1899,31 +1851,8 @@ function autoWorkBranch() {
   )
 }
 function confirmApply() {
-  // 收集校验 custom fields（复用老壳共享校验器）
-  for (var i = 0; i < applyCtx.fields.length; i++) {
-    var f = applyCtx.fields[i]
-    if (!f.name) continue
-    if (!f.preset && G._cfNameError) {
-      var err = G._cfNameError(f.name)
-      if (err) {
-        G.app.showToast(err + '（第 ' + (i + 1) + ' 行）')
-        return
-      }
-    }
-  }
-  var fields = applyCtx.fields
-    .filter(function (f) {
-      return (f.name || '').trim()
-    })
-    .map(function (f) {
-      return {
-        name: f.name.trim(),
-        value: (f.value || '').trim(),
-        is_secret: f.readOnlyKey || f.isSecret ? true : fInputType(f) === 'password',
-        scope: f.scope.length ? f.scope : ['all'],
-        preset: !!f.preset,
-      }
-    })
+  // 应用弹窗不再展示自定义配置：提交空集合，服务端按「预设声明保护」保留模板预设项
+  var fields = []
   // weekly-09：场景名称必填（空名/撞名时弹窗保留，改名重试）
   var sceneDisplayName = (applyCtx.sceneName || '').trim()
   if (!sceneDisplayName) {
@@ -3779,5 +3708,16 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
 }
 .sm__intro-input {
   margin-top: 6px;
+}
+</style>
+
+<style scoped>
+/* 应用弹窗底部说明：左对齐，紧排在「取消」左侧 */
+.sm__foot-hint {
+  margin-right: auto;
+  align-self: center;
+  text-align: left;
+  font-size: 12px;
+  color: var(--t3);
 }
 </style>
