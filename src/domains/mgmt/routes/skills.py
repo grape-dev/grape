@@ -2395,7 +2395,7 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
         src_key = get_skill_object_key(skill_rec["id"])
         if not src_key:
             src_label = "个人" if source_scope == "user" else "仓库"
-            raise HTTPException(status_code=404, detail={"code": 404, "message": f"源{src_label}技能未在 OBS（历史数据请先执行迁移），无法转换"})
+            raise HTTPException(status_code=404, detail={"code": 404, "message": f"源{src_label}技能未在 OBS（历史数据请先执行迁移），无法复制"})
         dst_key = skill_key(dst_skill_key_scope, dst_owner, skill_name)
         if not storage.copy_object(src_key, dst_key):
             raise HTTPException(status_code=502, detail={"code": 502, "message": f"OBS 复制技能失败: {src_key} -> {dst_key}"})
@@ -2429,7 +2429,7 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
         return {"message": f"技能 {skill_name} 已复制到{dst_label}", "skill_name": skill_name, "scope": dst_scope, "repo": repo if dst_scope == "repo" else ""}
 
     # local 分支已移除：均衡负载环境下 local 存储会导致文件只存在单机
-    raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用，技能转换失败。请检查服务端 OBS 配置后重试。"})
+    raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。"})
 
 
 # ===== Issue #3976：详情页原地改 scope / 在线保存 SKILL.md / AI 填写 =====
@@ -2798,7 +2798,7 @@ def _resolve_convert_target(target: str, body_repo: str, user: dict) -> tuple[st
         return user_id, ""
     repo = (body_repo or "").strip()
     if not repo:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "转为仓库技能必须指定目标仓库"})
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "复制到仓库技能必须指定目标仓库"})
     target_owner = _resolve_repo_key(repo, strict=True)
     if target_owner not in _user_repo_keys(user):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作该仓库的技能"})
@@ -2830,14 +2830,14 @@ def _copy_skill_object_for_move(skill_id: int, skill_name: str, target: str,
     storage = get_skill_storage()
     if storage is None:
         raise HTTPException(status_code=503, detail={
-            "code": 503, "message": "OBS 存储未启用，技能转换失败。请检查服务端 OBS 配置后重试。"})
+            "code": 503, "message": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。"})
     src_key = get_skill_object_key(int(skill_id))
     if not src_key:
         raise HTTPException(status_code=409, detail={
-            "code": 409, "message": "技能包对象缺失（历史数据未迁移），无法原地转换"})
+            "code": 409, "message": "技能包对象缺失（历史数据未迁移），无法原地复制"})
     dst_key = skill_key("custom" if target == "user" else "repo", target_owner, skill_name)
     if dst_key == src_key:
-        raise HTTPException(status_code=409, detail={"code": 409, "message": "目标存储键与源相同，无法转换"})
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "目标存储键与源相同，无法复制"})
     if not storage.copy_object(src_key, dst_key):
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能包复制失败: {src_key} -> {dst_key}"})
     return storage, src_key, dst_key
