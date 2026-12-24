@@ -639,31 +639,35 @@ def is_pr_subscription_issue_id(issue_id) -> bool:
     return _issue_text(issue_id).lower().startswith("pr")
 
 
-def _issue_number_of(issue_id) -> int:
-    """从 issue_id 解析原需求编号；PR 订阅伪 issue_id（#pr_123 等）返回 0。"""
-    text = _issue_text(issue_id)
-    if not text or is_pr_subscription_issue_id(issue_id):
+def _issue_number_of(issue_id):
+    """从 issue_id 解析原需求编号：数字 → int（``#1842``），平台 ident → str（``#IL2G9R``）。
+
+    PR 订阅伪 issue_id（``#pr_123`` 等）与不可识别形态返回 0。形态判据统一走内核
+    ``issue_ident``，不在此剥离字符——剥离会把 ``#IL2G9R`` 拼成 ``29``（Issue #6748）。
+    """
+    if is_pr_subscription_issue_id(issue_id):
         return 0
-    digits = "".join(ch for ch in text if ch.isdigit())
-    try:
-        num = int(digits) if digits else 0
-    except ValueError:
-        num = 0
-    return num if num > 0 else 0
+    from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+    num = native_issue_number(_issue_text(issue_id))
+    if not is_actionable_issue_number(num):
+        return 0
+    return num
 
 
-def _find_delivery_prs_now(repo_key: str, issue_number: int):
+def _find_delivery_prs_now(repo_key: str, issue_number):
     """实际执行 PR 查询（在带超时的子线程内调用）。返回 ``(prs, error)``。"""
-    from src.domains.runtime.issues_center import _pr_related_issue_nums, _pr_vcs_client
+    from src.domains.runtime.issues_center import _pr_related_issue_refs, _pr_vcs_client
 
     client = _pr_vcs_client(repo_key)
     if client is None:
         return [], "仓库未配置 bot token，无法查询托管平台 PR"
     # 定向反查优先（Issue #6813）：按 Issue/head 命中即停，避免全量翻页超时；
     # 客户端无该能力（老桩/降级实现）时回退全量路径，保持行为兼容。
+    # 定向反查只接受数字编号（list_prs_for_issue 强转 int），平台字符串 ident
+    # （gitee ``#IL2G9R``）直接走全量路径，关联匹配按原生形态进行。
     _lookup = getattr(client, "list_prs_for_issue", None)
     try:
-        if callable(_lookup):
+        if callable(_lookup) and isinstance(issue_number, int):
             resp = _lookup(issue_number, head=f"feat/issue-{issue_number}",
                            max_pages=DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES)
         else:
@@ -681,12 +685,12 @@ def _find_delivery_prs_now(repo_key: str, issue_number: int):
         return [], f"PR 查询失败：{_detail}"
     matched = []
     for pr in (resp or []):
-        if isinstance(pr, dict) and issue_number in _pr_related_issue_nums(pr):
+        if isinstance(pr, dict) and issue_number in _pr_related_issue_refs(pr):
             matched.append(pr)
     return matched, ""
 
 
-def find_delivery_prs(repo_key: str, issue_number: int):
+def find_delivery_prs(repo_key: str, issue_number):
     """按原需求编号查关联 PR（墙钟超时 + 有界指数退避重试 + 慢查询标记）。
 
     Returns:
@@ -1038,7 +1042,8 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
 
     Args:
         repo_key: 仓库键（如 ``gitcode:owner/repo``）。
-        issue_id: 原需求编号（``#1842`` / ``1842``；PR 订阅伪 id 无法核实）。
+        issue_id: 原需求编号（``#1842`` / ``1842``；平台 ident ``#IL2G9R`` 按原生
+            str 处理；PR 订阅伪 id 无法核实）。
         agent_type: 任务 agent 类型（仅 ``coding`` 生效）。
         skill: 任务绑定的 skill/工作流名（命中核实清单才生效）。
         entered_via_a2a: 任务是否由 A2A 派发进入；是则不受 skill 清单限制。

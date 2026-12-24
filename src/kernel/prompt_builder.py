@@ -529,7 +529,14 @@ def _build_project_info_section(repo_key: str, agent_type: str = "",
         return "\n".join(lines)
     _meta = meta or {}
     if _meta.get("degraded"):
-        lines.append("> ⚠️ 该基线为降级生成（codegraph 不可用），仅供基础参考。")
+        _code = str(_meta.get("degraded_reason") or "").strip()
+        _text = str(_meta.get("degraded_reason_text") or "").strip()
+        _detail = "：".join(x for x in (_code, _text) if x)
+        if not _detail:
+            _detail = "；".join(
+                str(r.get("code")) for r in (_meta.get("degraded_reasons") or [])
+                if isinstance(r, dict) and r.get("code"))
+        lines.append(f"> ⚠️ 该基线为降级生成{('（' + _detail + '）') if _detail else ''}，仅供基础参考。")
     _sha = _meta.get("last_commit_sha") or ""
     _upd = _meta.get("last_updated") or ""
     if _sha or _upd:
@@ -1890,6 +1897,19 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      " Do NOT claim verified and do NOT produce findings on that tree;"
                      " re-fetch head.sha via `grape git-repo pulls get` first, and report"
                      " an explicit failure when HEAD mismatches it;\n")
+        # Issue #6807：派发期已物化被审 head 整树时，QA 直接在该树复算，树的可信度
+        # 由内容度量给出，无需 `git archive` 手工导出。`GRAPE_DELIVERY_ALIGN`
+        # 说明树的形态（readonly / dirty_skip / no_worktree / unverified）。
+        parts.append("- If env `GRAPE_DELIVERY_TREE` is non-empty (a content-verified"
+                     " materialization of the reviewed head; `GRAPE_DELIVERY_ALIGN`"
+                     " tells the shape: `readonly` / `dirty_skip` / `no_worktree` /"
+                     " `unverified`): run `pytest` inside that directory and report the"
+                     " measured `git -C <tree> rev-parse HEAD` (it equals the reviewed"
+                     " head.sha). Treat it as the reviewed tree; do not run any manual"
+                     " `git archive`/extraction step;\n")
+        parts.append("- If `GRAPE_DELIVERY_TREE` is empty, no verified tree was produced"
+                     " this round — follow the degradation branches below and record why;"
+                     " do not claim verified on an unverified tree;\n")
         # Issue #4842 R2：只读降级时替代读取方式必须按形态分支——对象缺失时
         # `git show` 必然取不到，必须走 VCS contents API ref=<sha>。
         parts.append("- When a read-only gitdir cannot refresh its checkout, read env"

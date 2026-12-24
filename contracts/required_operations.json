@@ -280,6 +280,15 @@
       ]
     },
     {
+      "operationId": "gitrepo_pulls_materialize",
+      "method": "post",
+      "path": "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
+      "command": "grape git-repo pulls materialize",
+      "sources": [
+        "issue-6807"
+      ]
+    },
+    {
       "operationId": "gitrepo_pulls_list",
       "method": "get",
       "path": "/api/git-repo/{owner}/{repo}/pulls",
@@ -836,6 +845,14 @@
       "command": "grape scenes node skill set",
       "sources": [
         "PR #2372（#2364 节点级换技能端点）"
+      ]
+    },
+    {
+      "operationId": "settings_system_llm_status",
+      "method": "get",
+      "path": "/api/settings/llm-credentials/system-status",
+      "sources": [
+        "devbase2 feat(admin): 系统 LLM 凭据运行状态端点（AdminSystemLlm 控制台 readiness）"
       ]
     }
   ],

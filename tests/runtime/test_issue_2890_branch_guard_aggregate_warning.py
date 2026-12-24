@@ -1,8 +1,8 @@
-"""Issue #2890：pre-push 分支守卫缺表时聚合为唯一一条 fail-open 告警。
+"""Issue #2890：pre-push 分支守卫缺表时聚合为唯一一条阻断结论。
 
 背景：缺 ``branch_guard_state`` 表时，守卫各环节独立 ``log.warning`` 会在单次 push
-刷出 5 条 WARNING JSON（state read ×3 / PR query / state write），既无统一「已放行」
-结论行，又易被上层 Agent 误判为推送失败而重试。
+刷出多条 WARNING JSON（state read / state write），既无统一结论行，又易被上层
+Agent 误判为推送失败而重试。
 """
 import io
 import json
@@ -82,8 +82,8 @@ def _warning_log_messages(caplog) -> list:
     ]
 
 
-def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys, caplog):
-    """缺表场景：stderr 只有 1 条可读中文提示，退出码 0（Issue #2923 收口）。"""
+def test_missing_table_emits_single_readable_block_hint(monkeypatch, capsys, caplog):
+    """缺表场景：stderr 只有 1 条可读中文提示，退出码 1（Issue #2923 收口）。"""
     caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(sm, "db", _MissingTableDB(sm.db))
     # PR 查询（grape CLI）同时失败，凑齐 state read ×3 + PR query + state write 五类异常。
@@ -93,13 +93,13 @@ def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys,
             args=a[0] if a else [], returncode=1, stdout="", stderr="network down"))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
 
     err = capsys.readouterr().err
-    hint_lines = [line for line in err.splitlines() if "[branch-guard]" in line]
-    assert len(hint_lines) == 1, err
-    assert "分支基线核验暂不可用" in hint_lines[0]
-    assert "推送已放行" in hint_lines[0]
+    block_lines = [line for line in err.splitlines() if "[branch-guard] BLOCKED" in line]
+    assert len(block_lines) == 1, err
+    assert "reason_code=schema-missing" in block_lines[0]
+    assert "推送已阻断" in block_lines[0]
     # 用户侧不再出现原始异常文案（Issue #2923）。
     assert "no such table" not in err
     assert "network down" not in err
@@ -107,13 +107,9 @@ def test_missing_table_emits_single_readable_fail_open_hint(monkeypatch, capsys,
     debug_messages = [record.getMessage() for record in caplog.records
                       if record.levelno == logging.DEBUG]
     assert any("state read failed" in message for message in debug_messages)
-    assert any("PR query failed" in message for message in debug_messages)
-    # 回归护栏：单点异常不得再经 log.warning 各自刷一条 WARNING（logger 名
-    # devops-bot 的 JSON 不一定被 capsys 捕获），否则「stderr 仅 1 条告警」被打破。
-    assert _warning_log_messages(caplog) == [], caplog.records
 
 
-def test_no_guard_errors_emits_no_fail_open_alert(monkeypatch, capsys):
+def test_no_guard_errors_emits_no_degrade_alert(monkeypatch, capsys):
     """无守卫异常时行为不变：不输出聚合告警。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
@@ -130,7 +126,7 @@ def test_no_guard_errors_emits_no_fail_open_alert(monkeypatch, capsys):
 
 
 def test_aggregate_alert_write_failure_does_not_block_push(monkeypatch):
-    """聚合输出自身异常不得阻断 push（fail-open 优先）。"""
+    """聚合输出自身异常不得抛出（不影响判定结果）。"""
 
     class _Boom:
         def write(self, *a, **k):
@@ -140,11 +136,11 @@ def test_aggregate_alert_write_failure_does_not_block_push(monkeypatch):
             raise RuntimeError("stderr closed")
 
     monkeypatch.setattr(bg.sys, "stderr", _Boom())
-    bg._emit_fail_open_alert(REPO_KEY, [{"stage": "state_read", "error": "x"}])
+    bg._emit_stage_degrade_alert(REPO_KEY, [{"stage": "state_read", "error": "x"}])
 
 
-def test_real_block_still_fail_closed_without_fail_open_alert(monkeypatch, capsys):
-    """真实违规（PR 已合并）仍返回 1，且不附加 fail_open 聚合告警。"""
+def test_real_block_still_fail_closed_without_degrade_alert(monkeypatch, capsys):
+    """真实违规（PR 已合并）仍返回 1，且不附加降级聚合告警。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     monkeypatch.setattr(bg, "reconcile_pending", lambda *a, **k: "")

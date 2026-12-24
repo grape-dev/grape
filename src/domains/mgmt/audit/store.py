@@ -45,6 +45,7 @@ _V2_COLUMNS = {
     "domain": "VARCHAR(16) DEFAULT ''",
     "op_type": "VARCHAR(16) DEFAULT ''",
     "hash_version": "SMALLINT DEFAULT 1",
+    "ip_hash": "VARCHAR(64) DEFAULT ''",
 }
 
 
@@ -119,7 +120,7 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                   "target": ("target_type", "target_id"),
                   "domain": ("domain", created_at_col),
                   "event_type": ("event_type",), "operation_id": ("operation_id",),
-                  "route": ("route",)}
+                  "route": ("route",), "ip_hash": ("ip_hash",)}
         for suffix, cols in wanted.items():
             name = f"idx_{TABLE}_{suffix}"
             if name in indexes:

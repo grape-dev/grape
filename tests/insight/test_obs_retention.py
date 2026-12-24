@@ -30,6 +30,8 @@ def _clean():
         for sql in ("DELETE FROM obs_alert_events",
                     "DELETE FROM obs_llm_usage",
                     "DELETE FROM obs_llm_usage_archive",
+                    "DELETE FROM grape_t_obs_incident_windows",
+                    "DELETE FROM grape_t_obs_incident_issues",
                     "DELETE FROM agent_tasks WHERE id LIKE 't_ret_%'"):
             try:
                 c.execute(sql)
@@ -99,6 +101,40 @@ def test_event_retention_keeps_firing_and_recent():
     assert len(rows) == 2, [r["status"] for r in rows]
     assert {r["status"] for r in rows} == {"resolved", "firing"}
     # 幂等：再清一次不动
+    assert al.cleanup_events() == 0
+
+
+def test_incident_ledger_retention_cleanup():
+    """事故窗口桶/台账沿用 90 天留存：过期删除、近期保留、幂等（Issue #6809 A7）。"""
+    _clean()
+    from src.kernel.session_manager import db, db_lock
+    now = datetime.now(timezone.utc)
+    old_iso = _iso(now - timedelta(days=91))
+    new_iso = _iso(now - timedelta(days=1))
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO grape_t_obs_incident_windows (id, bucket_start, kind, owner,"
+                  " service, cnt, updated_at) VALUES (?,?,?,?,?,?,?)",
+                  ("w_old", old_iso, "lock_hold", "bg", "insight", 1, old_iso))
+        c.execute("INSERT INTO grape_t_obs_incident_windows (id, bucket_start, kind, owner,"
+                  " service, cnt, updated_at) VALUES (?,?,?,?,?,?,?)",
+                  ("w_new", new_iso, "lock_hold", "bg", "insight", 1, new_iso))
+        c.execute("INSERT INTO grape_t_obs_incident_issues (id, dedup_key, bucket_start,"
+                  " first_upstream, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                  ("i_old", "old|u", old_iso, "u", old_iso, old_iso))
+        c.execute("INSERT INTO grape_t_obs_incident_issues (id, dedup_key, bucket_start,"
+                  " first_upstream, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                  ("i_new", "new|u", new_iso, "u", new_iso, new_iso))
+        db.commit()
+    assert al.cleanup_events() == 2
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT id FROM grape_t_obs_incident_windows ORDER BY id")
+        wins = [r[0] for r in c.fetchall()]
+        c.execute("SELECT id FROM grape_t_obs_incident_issues ORDER BY id")
+        issues = [r[0] for r in c.fetchall()]
+    assert wins == ["w_new"], wins
+    assert issues == ["i_new"], issues
     assert al.cleanup_events() == 0
 
 

@@ -191,7 +191,11 @@ class SandboxLedger:
 
     def _update(self, rec: dict, **fields) -> dict:
         merged = dict(rec)
+        _old_state = str(rec.get("state") or "")
+        _new_state = str(fields.get("state") or "")
         merged.update({k: v for k, v in fields.items() if v is not None})
+        if _new_state and _new_state != _old_state and "generation" not in fields:
+            merged["generation"] = int(rec.get("generation") or 0) + 1
         merged["updated_at"] = _now()
         return self._write_locked(merged)
 
@@ -218,6 +222,7 @@ class SandboxLedger:
             "provider_id": str(provider_id or ""),
             "platform": platform or "",
             "state": "creating",
+            "generation": 1,
             "created_at": now,
             "updated_at": now,
             "lease_expires_at": now + _ttl,

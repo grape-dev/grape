@@ -112,7 +112,7 @@ def test_append_task_message_inserts_when_missing(monkeypatch):
 
 
 def test_available_false_without_dsn(monkeypatch):
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
     db_registry.reset(close=False)
     assert rt.available() is False

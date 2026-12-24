@@ -229,19 +229,25 @@ def repo_credential_values_map(repo_keys, cred_type: str) -> dict[str, str]:
     """批量读多仓同一凭据类型的值：``{repo_key: value}``（缺行不在字典里）。
 
     列表页此前逐仓 ``repo_credential_value`` 读到期日，N 个仓 = N 次查库（CS4-13）。
-    这里一次 ``IN`` 查询取回全部，占位符按实际键数生成、值全部走参数绑定。
+    仓库键按 ``_BULK_IN_LIMIT`` 分块执行 ``IN`` 查询取回全部，占位符按实际键数
+    生成、值全部走参数绑定。
     """
-    keys = [str(k) for k in dict.fromkeys(repo_keys or []) if k][:_BULK_IN_LIMIT]
+    keys = [str(k) for k in dict.fromkeys(repo_keys or []) if k]
     if not keys:
         return {}
-    marks = ",".join("?" for _ in keys)
-    with _any_cursor() as c:
-        rows = c.execute(
-            "SELECT repo_key, value FROM grape_t_repo_credentials "
-            f"WHERE cred_type=? AND repo_key IN ({marks})",
-            (cred_type, *keys),
-        ).fetchall() or []
-    return {str(r[0]): str(r[1] or "") for r in rows}
+    out: dict[str, str] = {}
+    for start in range(0, len(keys), _BULK_IN_LIMIT):
+        chunk = keys[start:start + _BULK_IN_LIMIT]
+        marks = ",".join("?" for _ in chunk)
+        with _any_cursor() as c:
+            rows = c.execute(
+                "SELECT repo_key, value FROM grape_t_repo_credentials "
+                f"WHERE cred_type=? AND repo_key IN ({marks})",
+                (cred_type, *chunk),
+            ).fetchall() or []
+        for r in rows:
+            out[str(r[0])] = str(r[1] or "")
+    return out
 
 
 def set_repo_credential_derived_from(cred_id: str, derived_from: str) -> int:

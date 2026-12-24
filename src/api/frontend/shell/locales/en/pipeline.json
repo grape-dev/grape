@@ -61,5 +61,6 @@
   "scene_agent_dev": "Agent Dev",
   "scene_skill_dev": "Skill Dev",
   "scene_api_skill_dev": "API Skill Dev",
-  "scene_blog_publish": "Blog Publish"
+  "scene_blog_publish": "Blog Publish",
+  "status_failed_passed": "Failed then passed"
 }

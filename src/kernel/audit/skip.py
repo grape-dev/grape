@@ -21,69 +21,7 @@ class SkipRule:
             raise ValueError("skip rule requires reason and carrier")
 
 
-_WORKER_CARRIER = "agent_tasks + events（任务生命周期流水）"
-_OBS_CARRIER = "obs_log / obs_llm_usage / api_latency_log（观测数据面）"
-_TRACK_CARRIER = "grape_t_obs_track_audit（埋点自有审计表）"
-
 SKIP_OPERATIONS: dict[str, SkipRule] = {
-    "src.domains.runtime.routes.runtime:runtime_heartbeat":
-        SkipRule("worker 心跳，秒级高频", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_heartbeat_v2":
-        SkipRule("worker 心跳（合批版），秒级高频", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim":
-        SkipRule("任务领取，高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_by_tag":
-        SkipRule("任务领取（按标签），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_bound":
-        SkipRule("任务领取（绑定），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_by_tag_bound":
-        SkipRule("任务领取（标签+绑定），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_v2_http":
-        SkipRule("任务领取 v2，高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_by_tag_v2":
-        SkipRule("任务领取 v2（按标签），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_bound_v2":
-        SkipRule("任务领取 v2（绑定），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_claim_by_tag_bound_v2":
-        SkipRule("任务领取 v2（标签+绑定），高频轮询", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_start":
-        SkipRule("任务开始上报，任务行即为载体", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_progress":
-        SkipRule("任务进度上报，秒级", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_progress_v2":
-        SkipRule("任务进度上报（合批），秒级", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_messages":
-        SkipRule("任务消息增量上报，高频", "task_messages"),
-    "src.domains.runtime.routes.runtime:runtime_task_usage":
-        SkipRule("任务 token 用量上报", "grape_t_credential_usage_log / obs_llm_usage"),
-    "src.domains.runtime.routes.runtime:runtime_task_complete":
-        SkipRule("任务完成自报，状态与结果在任务/事件行", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_complete_v2":
-        SkipRule("任务完成自报（合批），同上", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_fail":
-        SkipRule("任务失败自报，失败原因在任务/事件行", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_fail_v2":
-        SkipRule("任务失败自报（合批），同上", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_requeue":
-        SkipRule("任务重排（worker 侧），任务行即为载体", _WORKER_CARRIER),
-    "src.domains.runtime.routes.runtime:runtime_task_skill_zip":
-        SkipRule("任务技能包下载", "文件传输，无状态变更"),
-    "src.domains.runtime.routes.runtime:runtime_sandbox_status":
-        SkipRule("沙箱状态上报", "sandbox_lifecycle_events"),
-    "src.domains.runtime.routes.runtime:runtime_skills_report":
-        SkipRule("引擎技能清单上报", "agent_runtimes.skills / skills_report 行"),
-    "src.domains.runtime.routes.runtime:runtime_traces_relay":
-        SkipRule("trace 中继转发", "obs trace 存储（Tempo）"),
-    "insight_logs_ingest": SkipRule("日志 ingest", _OBS_CARRIER),
-    "insight_llm_usage_ingest": SkipRule("LLM 用量 ingest", _OBS_CARRIER),
-    "insight_latency_ingest": SkipRule("延迟 ingest", _OBS_CARRIER),
-    "insight_llm_usage_aggregate": SkipRule("用量聚合任务", _OBS_CARRIER),
-    "src.domains.insight.routes.latency:report_latency":
-        SkipRule("前端延迟上报", _OBS_CARRIER),
-    "obs_logs_ingest": SkipRule("观测日志 ingest", _OBS_CARRIER),
-    "obs_trace_stamp": SkipRule("trace 打点", _OBS_CARRIER),
-    "track_collect": SkipRule("埋点批量上报", _TRACK_CARRIER),
-    "track_collect_anon": SkipRule("匿名埋点上报", _TRACK_CARRIER),
     "grape_context_governance_inspect":
         SkipRule("治理巡检只读预览", "无状态变更（结果由调用方处理）"),
     "plugin_market_validate":
@@ -106,18 +44,19 @@ SKIP_OPERATIONS: dict[str, SkipRule] = {
         SkipRule("在途任务计数（只读）", "任务流水"),
     "runtime_stats_tasks":
         SkipRule("任务统计（只读）", "任务流水"),
-    "src.api.grape_worker_server:internal_drain": SkipRule(
-        "worker 排空控制面", "service 日志 + drain_state"),
 }
 
 
-_REASON_PATTERN = SkipRule("数据面高频/观测 ingest 路由族", _WORKER_CARRIER)
+_REASON_PATTERN = SkipRule("只读查询路由族", "无状态变更")
 
 SKIP_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/runtime/runtimes/*/tags"),
+)
+
+_BODY_CAPTURE_SKIP_PATTERNS: tuple[tuple[str, str], ...] = (
     ("POST", "/api/runtime/heartbeat"),
     ("POST", "/api/runtime/heartbeat-v2"),
     ("POST", "/api/runtime/register"),
-    ("GET", "/api/runtime/runtimes/*/tags"),
     ("POST", "/api/runtime/runtimes/*/recover-orphans"),
     ("POST", "/api/runtime/runtimes/*/tasks/claim*"),
     ("POST", "/api/runtime/runtimes/uid/*/tasks/claim*"),
@@ -127,15 +66,16 @@ SKIP_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("POST", "/api/runtime/tasks/*/usage"),
     ("POST", "/api/runtime/tasks/*/complete*"),
     ("POST", "/api/runtime/tasks/*/fail*"),
+    ("POST", "/api/runtime/tasks/*/requeue"),
     ("POST", "/api/runtime/tasks/*/skill-zip"),
     ("POST", "/api/runtime/tasks/*/sandbox-status"),
     ("POST", "/api/runtime/runtimes/*/skills-report"),
     ("POST", "/api/runtime/traces"),
+    ("POST", "/internal/drain"),
     ("POST", "/internal/logs"),
     ("POST", "/internal/llm-usage"),
     ("POST", "/internal/llm-usage/aggregate"),
     ("POST", "/internal/latency"),
-    ("POST", "/internal/xwrite/apply"),
     ("POST", "/api/obs/logs/ingest"),
     ("POST", "/api/obs/trace/stamp"),
     ("POST", "/api/latency/report"),
@@ -144,6 +84,16 @@ SKIP_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("*", "/api/llm-proxy/*"),
     ("*", "/api/runtime/llm-broker/*"),
 )
+
+
+def skip_body_capture(method: str, path: str) -> bool:
+    verb = (method or "").upper()
+    for pattern_verb, pattern in _BODY_CAPTURE_SKIP_PATTERNS:
+        if pattern_verb != "*" and pattern_verb != verb:
+            continue
+        if fnmatch(path or "", pattern):
+            return True
+    return False
 
 
 def _normalize_route(route: str) -> str:

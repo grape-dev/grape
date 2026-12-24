@@ -21,7 +21,7 @@ RECLAIMABLE_SANDBOX_STATES = frozenset(LIVE_SANDBOX_STATES | KILL_RETRY_SANDBOX_
 # 已终结：槽位已归还，不再产生动作。
 # ``stale`` 是被同 task 新箱取代的历史行；``orphaned`` 是凭据吊销后保留的历史行
 # （settings.py 明确 records preserved as orphaned，无删除路径）。
-TERMINAL_SANDBOX_STATES = frozenset({"killed", "lost", "stale", "orphaned"})
+TERMINAL_SANDBOX_STATES = frozenset({"killed", "lost", "stale", "orphaned", "setup_failed"})
 
 # 沙箱确定死亡（desync 判据信号）。不含 ``stale``（正常取代态）与 ``kill_failed``
 # （仅杀箱待重试）——按它们触发 desync 会把重试后真实在跑的任务误杀（#4371）。

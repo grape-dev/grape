@@ -4879,14 +4879,15 @@ onMounted(function () {
   G.window._currentView = 'observability'
   // Issue #2132 A3：可见性启停（后台停表、回前台立即刷一次）
   G.document.addEventListener('visibilitychange', _obsVisibilityHandler)
-  // [B3 深链] #observability/sandboxes?provider=N —— SandboxView「查看沙箱实例」入口
-  let deepSbxProvider = 0
+  // [B3 深链] #observability/sandboxes?provider_id=<id> —— SandboxView「查看沙箱实例」入口
+  // Provider id 已从数字迁移到 UUID，不能再 parseInt，否则筛选被清成 0。
+  let deepSbxProvider = ''
   let deepSbx = false
   if (props.initialSection && String(props.initialSection).split('?')[0] === 'sandboxes') {
     deepSbx = true
     const q = String(props.initialSection).split('?')[1] || ''
-    const m = q.match(/provider=(\d+)/)
-    deepSbxProvider = m ? parseInt(m[1], 10) || 0 : 0
+    const m = q.match(/(?:^|&)provider_id=([^&]*)/) || q.match(/(?:^|&)provider=([^&]*)/)
+    deepSbxProvider = m ? decodeURIComponent(m[1]) : ''
   }
   const sec = deepSbx
     ? 'devices'

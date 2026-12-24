@@ -18,6 +18,9 @@ from src.domains.authz.dsn import mysql_connect_kwargs
 from src.domains.authz.schema import (
     DDL_STATEMENTS,
     INDEX_STATEMENTS,
+    MYSQL_DROP_DENIED_ERRNO,
+    MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
+    MYSQL_DUPLICATE_COLUMN_ERRNO,
     MYSQL_INDEX_DUPLICATE_ERRNO,
 )
 
@@ -26,6 +29,7 @@ _conn: Any = None
 _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
+LEGACY_DENY_RULE_TABLE = "grape_t_auth_deny_rule"
 # <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；未配置时沿用驱动默认。
 def _connect_timeout_seconds() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
@@ -157,6 +161,12 @@ class _Conn:
         return [r["name"] for r in rows]
 
 
+def _mysql_errno(exc: Exception) -> Any:
+    """Extract the MySQL error code from a driver exception."""
+    args = getattr(exc, "args", ())
+    return args[0] if args else None
+
+
 def _mysql_ddl(stmt: str) -> str:
     return f"{stmt.strip()}\nENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 
@@ -174,7 +184,7 @@ def _init_schema(conn: _Conn) -> None:
         try:
             conn.execute(sql, ())
         except Exception as exc:  # noqa: BLE001
-            code = (getattr(exc, "args", ()) or [None])[0]
+            code = _mysql_errno(exc)
             if conn.dialect == "mysql" and code == MYSQL_INDEX_DUPLICATE_ERRNO:
                 continue
             if conn.dialect == "sqlite" and "already exists" in str(exc).lower():
@@ -184,9 +194,26 @@ def _init_schema(conn: _Conn) -> None:
 
 
 def _drop_deny_rule(conn: _Conn) -> None:
-    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。"""
-    conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
-    conn.commit()
+    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。
+
+    生产 mgmt 账号没有 DROP 权限：只有旧表确实存在时才尝试删除；表不存在直接跳过，
+    存在但无权限（1142）时记告警继续启动。deny 模型已下线，旧表不再使用。
+    """
+    if LEGACY_DENY_RULE_TABLE not in conn.table_names():
+        return
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {LEGACY_DENY_RULE_TABLE}")
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        code = _mysql_errno(exc)
+        if conn.dialect == "mysql" and code in (
+            MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
+            MYSQL_DROP_DENIED_ERRNO,
+        ):
+            from src.kernel.config import log
+            log.warning("authz: skip dropping legacy %s: %s", LEGACY_DENY_RULE_TABLE, exc)
+            return
+        raise
 
 
 def _add_binding_layer(conn: _Conn) -> None:
@@ -195,7 +222,7 @@ def _add_binding_layer(conn: _Conn) -> None:
         try:
             conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer VARCHAR(16) NULL")
         except Exception as exc:  # noqa: BLE001
-            if (getattr(exc, "args", ()) or [None])[0] != 1060:
+            if _mysql_errno(exc) != MYSQL_DUPLICATE_COLUMN_ERRNO:
                 raise
     else:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(grape_t_auth_binding)").fetchall()]

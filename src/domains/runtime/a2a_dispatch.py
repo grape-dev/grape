@@ -1050,6 +1050,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         ext = evt.get("_env_extra")
         if not isinstance(ext, dict):
             ext = {}
+        if fields.get("delivery_sha") or str(pr_number or "").strip():
+            ext.pop("GRAPE_DELIVERY_TREE", None)
+            ext.pop("GRAPE_DELIVERY_ALIGN", None)
+            evt["_env_extra"] = ext
         if fields.get("delivery_sha"):
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
@@ -1064,6 +1068,7 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
                 ext["GRAPE_PR_HEAD_REF"] = fields["delivery_ref"]
+                ext["GRAPE_DELIVERY_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
         if fields.get("target_base_sha"):
             ext["GRAPE_TARGET_BASE_SHA"] = fields["target_base_sha"]
@@ -1475,9 +1480,9 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         force=bool(force), reissue=bool(_manual_replay))
     if _hold is not None:
         return _hold
-    # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
+    # 派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
     _sha_fields = apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
-    # Issue #7290：派发前双闸——目标基线不可解析即 fail-closed 阻断；同 Issue 已有
+    # 派发前双闸——目标基线不可解析即 fail-closed 阻断；同 Issue 已有
     # coding 派发在跑则让位。两者都在建会话前收口并落显式失败/跳过事件。
     _gate_block = _enforce_dispatch_pre_gates(
         repo_key, seq, agent_name, _evt_payload, issue_number,
@@ -1586,7 +1591,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     _refresh_state = {"done": False}
 
     def _refresh_dispatch_context() -> None:
-        # Issue #3964：交付确定后按实时 PR head 与最新结论刷新重复派发 context，
+        # 交付确定后按实时 PR head 与最新结论刷新重复派发 context，
         # 并打 redispatch 标记；live_head 复用 apply_a2a_sha_authority 返回的 delivery_sha。
         if _refresh_state["done"]:
             return

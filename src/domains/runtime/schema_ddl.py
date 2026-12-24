@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS events (
     cascade_prev_event_status TEXT DEFAULT '',
     failure_info TEXT DEFAULT '',
     -- Issue #7715：PR 账本结构化影子列（应用写入时由 payload 提取；存量回填见
-    -- migration 202612220001），配套 (repo_key, pr_number, seq) 索引。
+    -- migration 202612220006），配套 (repo_key, pr_number, seq) 索引。
     pr_number VARCHAR(32) DEFAULT ''
 )
 """
@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     session_last_error_code VARCHAR(48) DEFAULT '', -- 最近一次 session 失败分类
     session_last_failure_at VARCHAR(64) DEFAULT '', -- 最近一次失败时间（UTC ISO）
     session_last_success_at VARCHAR(64) DEFAULT '', -- 最近一次建会话成功时间
+    credential_circuit_open INTEGER DEFAULT 0,
+    credential_circuit_opened_at VARCHAR(64) DEFAULT '',
+    credential_circuit_closed_at VARCHAR(64) DEFAULT '',
     llm_provider_ok INTEGER DEFAULT 1,              -- 注册/启用期 provider 校验（0=不进池）
     llm_provider_reason VARCHAR(255) DEFAULT '',    -- provider 缺失原因
     -- Issue #5326：引擎级「是否参与广播」开关（1=参与广播池认领，默认开）。
@@ -596,12 +599,15 @@ CREATE TABLE IF NOT EXISTS branch_guard_state (
     expected_remote_sha VARCHAR(64)  NOT NULL DEFAULT '',
     pr_number           INTEGER      NOT NULL DEFAULT 0,
     base_branch         VARCHAR(255) NOT NULL DEFAULT '',
-    updated_at          TEXT         NOT NULL DEFAULT '',
+    updated_at          VARCHAR(40)  NOT NULL DEFAULT '',
     pending_expected_sha VARCHAR(64) NOT NULL DEFAULT '',
     pending_prev_sha    VARCHAR(64)  NOT NULL DEFAULT '',
     PRIMARY KEY (repo_key, head_branch)
 )
 """
+
+DISTRIBUTED_LOCKS_DDL = _DISTRIBUTED_LOCKS_DDL
+BRANCH_GUARD_STATE_DDL = _BRANCH_GUARD_STATE_DDL
 
 _AUTOPILOT_EXECUTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS autopilot_executions (
@@ -960,6 +966,25 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_intervention_ticket (
     actor        VARCHAR(128) NOT NULL DEFAULT '',
     created_at   VARCHAR(64)  NOT NULL DEFAULT (datetime('now')),
     UNIQUE (repo_key, pr_number, event_seq)
+)
+"""
+
+_PR_READ_LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
+    id                 VARCHAR(64)  NOT NULL PRIMARY KEY,
+    repo_key           VARCHAR(255) NOT NULL,
+    pr_number          VARCHAR(64)  NOT NULL,
+    caller_subject     VARCHAR(128) NOT NULL DEFAULT '',
+    operation          VARCHAR(64)  NOT NULL,
+    status             VARCHAR(32)  NOT NULL DEFAULT 'ok',
+    fail_count         INTEGER      NOT NULL DEFAULT 0,
+    last_status_code   VARCHAR(16)  NOT NULL DEFAULT '',
+    last_failure_at    DOUBLE       NOT NULL DEFAULT 0,
+    next_probe_at      DOUBLE       NOT NULL DEFAULT 0,
+    pr_missing_since   DOUBLE       NOT NULL DEFAULT 0,
+    created_at         DOUBLE       NOT NULL DEFAULT 0,
+    updated_at         DOUBLE       NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, pr_number, caller_subject, operation)
 )
 """
 

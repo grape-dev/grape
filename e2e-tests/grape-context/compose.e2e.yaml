@@ -87,7 +87,11 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=1777
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     restart: unless-stopped
 
   mock:
@@ -103,7 +107,11 @@ services:
     tmpfs:
       - /data:size=256m,mode=1777
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

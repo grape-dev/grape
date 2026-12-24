@@ -263,3 +263,6 @@ genapi.db*.json
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
 e2e-tests/**/.work/
+
+# e2e screenshots are runtime artifacts, not source
+tests/e2e/artifacts/

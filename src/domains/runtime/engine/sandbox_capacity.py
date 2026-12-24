@@ -60,6 +60,25 @@ def provider_active_count(provider_id: str) -> int:
     return _as_bool_max(_rt_public.cloud_sandboxes_capacity_count([provider_id]))
 
 
+def provider_validation_state(provider_id: str) -> dict:
+    """Provider 凭据校验状态（mgmt public 原语；读失败 fail-open 返回 {}）。
+
+    Worker-pull 延迟校验（文档 §10.22.0）：pending/invalid Provider 的任务不得被
+    认领——与沙箱容量无关，但同属「本轮不可派发」的背压信号。
+    """
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {}
+    try:
+        from src.domains.contracts.sandbox_registry_contract import (
+            sandbox_provider_validation_states,
+        )
+        return (sandbox_provider_validation_states([pid]) or {}).get(pid) or {}
+    except Exception as _e:  # noqa: BLE001 - 读失败不误锁（claim 侧仍有 job 闸兜底）
+        log.warning(f"claim capacity: validation state read failed provider={pid}: {_e}")
+        return {}
+
+
 def claim_capacity_detail(runtime_id: int, runtime_type: Any, runtime_info: Any,
                           max_reader: Callable[[str], Any] | None = None,
                           active_reader: Callable[[str], Any] | None = None) -> tuple[bool, dict]:
@@ -75,6 +94,14 @@ def claim_capacity_detail(runtime_id: int, runtime_type: Any, runtime_info: Any,
     if not provider_id:
         # 老引擎行/未上报 provider 锚 → 无容量口径可比，fail-open
         return False, {}
+    _val = provider_validation_state(provider_id)
+    _vst = str((_val or {}).get("validation_status") or "")
+    if _vst in ("pending", "validating", "invalid"):
+        # 凭据未就绪：优先于容量判定（容量满不是真因）。detail 带 validation_status
+        # 供日志/指标区分，active/max 仍给 0 以便旧消费方按结构读取。
+        return True, {"provider_id": provider_id, "validation_status": _vst,
+                      "reason": str((_val or {}).get("reason") or ""),
+                      "active": 0, "max_sandboxes": 0}
     try:
         raw_max = (max_reader or provider_max_sandboxes)(provider_id)
     except Exception as _e:  # noqa: BLE001 - 容量不可读必须 fail-open
@@ -104,6 +131,10 @@ def claim_capacity_block(runtime_id: int, runtime_type: Any, runtime_info: Any,
         max_reader=max_reader, active_reader=active_reader)
     if not blocked:
         return False, ""
+    if detail.get("validation_status"):
+        return True, (f"provider_id={detail['provider_id']} "
+                      f"credential_validation={detail['validation_status']} "
+                      f"reason={detail.get('reason') or ''}")
     return True, (f"provider_id={detail['provider_id']} "
                   f"active={detail['active']}/{detail['max_sandboxes']}")
 

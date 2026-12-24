@@ -519,6 +519,8 @@ const DEFAULTS = {
   'plugin.set_default': '设为默认',
   'plugin.clear': '清除',
   current_engine: '当前',
+  // D1: i18n 兜底——与 locales/{zh,en}/chat.json 平齐
+  'chat_unavailable_guide_issue_label': 'Issue #{{number}}',
   // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
   'engine.status_offline': '已离线',
@@ -1593,8 +1595,15 @@ function doSend() {
       // 未安装插件软引用引导（缺失仅告警，不阻塞）
       const missing = (r && r.plugin_warnings) || []
       if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
+      // Issue #6840：task 会话回复在 Issue 待澄清时等价 clarify，直接回执不再起流。
+      if (r.status === 'clarified') {
+        finishStream(renderMarkdown(r.reply || t('clarified_sent')))
+        clearStoredTask(cid)
+        loadConversations()
+        return
+      }
       if (r.status === 'error') {
-        finishStream(renderMarkdown(r.error || t('no_reply')))
+        finishStream(renderMarkdown((r.error || t('no_reply')) + engineErrorGuide(r)))
         clearStoredTask(cid)
         loadConversations()
         return
@@ -1613,6 +1622,18 @@ function doSend() {
       }
     })
 }
+function engineErrorGuide(r) {
+  if (!r || !r.engine_guide) return ''
+  const conv = convMeta2.value || {}
+  const guide = t('chat_unavailable_guide')
+  if (conv.conv_type === 'task' && conv.issue_number && conv.repo_key) {
+    const url = vcsUrl(conv.repo_key, '/issues/' + conv.issue_number)
+    const issueLabel = t('chat_unavailable_guide_issue_label', { number: conv.issue_number })
+    return '\n\n' + guide + ' [' + issueLabel + '](' + url + ')'
+  }
+  return '\n\n' + guide
+}
+
 // Issue #6009：按服务端透传的稳定错误类别渲染专属提示（额度/上游超时/流式网络中断）。
 function modelErrorText(d) {
   const code = (d && (d.error_code || d.category)) || ''

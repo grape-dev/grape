@@ -130,6 +130,8 @@ jobs:
           node tests/js/test_issue_6300_modal_verify_relay.js
           # Issue #6916: 技能页失焦恢复不重挂载；草稿回填/可见性与 watcher 落盘断言。
           node tests/js/test_issue_6916_skills_tab_restore.js
+          # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
+          node tests/js/test_runtimes_row_click_detail.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -890,6 +892,16 @@ jobs:
         # 本套件是唯一钉住该协议与「零误报」的面。
         run: |
           python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
+      - name: "Isolated PID namespace / procfs alignment regression (issue #7695)"
+        # 覆盖：PID namespace 与 /proc 挂载对齐 / 真实隔离探针 / strict fail-fast 与
+        # degrade 显式标记——被改坏时本套件在 CI 变红。
+        # 覆盖边界：ubuntu-latest 默认无 bwrap，本步先尝试安装 bubblewrap（失败不阻断）；
+        # 无 bwrap 或宿主禁止非特权 userns 时，TestIsolatedProbe 的真实隔离用例按
+        # 套件既有 skip 判据显式跳过（pytest 输出可见），装配 argv 与启动自检用例仍全量执行。
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap) \
+            || echo "bubblewrap unavailable; real isolated probe test will skip"
+          python -m pytest -q tests/runtime/test_issue_7695_isolated_pidns.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
@@ -1351,6 +1363,12 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_7052_skill_package_robustness.py \
                             tests/mgmt/test_skill_materialize.py
+      - name: "Windows task tmpdir native path normalization regression (issue #7691)"
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中：POSIX/MSYS 声明值
+        # 未归一为原生路径（Windows 落盘到 /tmp 不可写）、标准临时变量漏注入、装配期
+        # 可写探针失败仍静默放行，都会被改回且不变红。Windows 侧另有 windows-smoke 入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1943,3 +1961,19 @@ jobs:
         # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+
+  runtime-quarantine-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: "tests/runtime known-failure baseline (issue #5177)"
+        run: |
+          python scripts/run_runtime_tests.py tests/runtime

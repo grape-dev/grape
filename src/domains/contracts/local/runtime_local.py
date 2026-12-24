@@ -16,6 +16,22 @@ from src.kernel.db import t_runtime
 from src.domains.contracts.runtime_service import RuntimeService
 
 
+def derive_install_reason_code(reason: Any) -> str:
+    """把后端 backend_reason 自由文本收敛成稳定枚举码，供前端 i18n 文案映射（Issue #7586）。"""
+    text = str(reason or "").strip().lower()
+    if not text:
+        return ""
+    if any(k in text for k in ("cli not found", "not found in path", "engine not installed", "not installed", "missing")):
+        return "cli_missing"
+    if any(k in text for k in ("permission", "denied", "forbidden")):
+        return "permission_denied"
+    if any(k in text for k in ("timeout", "timed out")):
+        return "probe_timeout"
+    if any(k in text for k in ("probe", "failed", "error", "unavailable")):
+        return "probe_failed"
+    return "unavailable"
+
+
 class RuntimeServiceLocal(RuntimeService):
     """同实例模式：直接查 grape_runtime schema（SQLite 用 rt_ 前缀）。"""
 
@@ -104,20 +120,31 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_runtimes(self) -> list:
-        """A 引擎列表——返回 agent_runtimes 行列表。"""
+        """A 引擎列表——返回 agent_runtimes 行列表。
+
+        Issue #7586：每行派生 ``install_state``（installed/missing）与 ``reason``
+        （backend_reason，未安装时即缺失原因），列表侧据后者标注「未安装」；
+        派生只读行内事实列，不再各自查库复制判定。
+        """
         with self._lock:
             c = self._db.cursor()
             c.execute(
                 f"SELECT id, credential_id, name, display_name, provider, "
                 f"installed, cli_path, version, healthy, status, "
-                f"last_seen_at, scope, owner_id "
+                f"last_seen_at, scope, owner_id, backend_reason "
                 f"FROM {self._t('agent_runtimes')} ORDER BY id"
             )
             rows = c.fetchall()
             if not rows:
                 return []
             cols = [d[0] for d in c.description] if c.description else []
-            return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            out = [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            from src.domains.runtime.public import derive_install_state
+            for row in out:
+                row["install_state"] = derive_install_state(row.get("installed"))
+                row["reason"] = row.get("backend_reason") or ""
+                row["reason_code"] = derive_install_reason_code(row["reason"])
+            return out
 
     def get_issue_state(self, repo_key: str, issue_number: int) -> dict:
         """A Issue 阶段状态——返回 issue_state 当前行。"""

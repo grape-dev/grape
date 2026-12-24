@@ -921,13 +921,55 @@ def require_devops_token(user: dict = Depends(get_current_user)) -> dict:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "DevOps Bot Token not configured, please configure it in GitCode Repo page"})
     return user
 
+#: API Key 读仓库归属未命中时的稳定错误码（客户端可据此区分能力缺失/未托管）。
+_API_KEY_REPO_DENIED_CODE = "API_KEY_REPO_NOT_MANAGED"
+
+
+def _api_key_repo_denied() -> HTTPException:
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": _API_KEY_REPO_DENIED_CODE,
+        "message": "API Key 无权访问该仓库：仓库不在 Key 所有者的托管仓库清单内",
+    })
+
+
+def _api_key_must_own_repo(user: dict, repo_key: str) -> None:
+    """API Key 读闸门：仓库必须命中 Key 所有者的 `managed_repos`。
+
+    用户级 API Key（`grape_` / `ak_`）没有 repo 作用域，签发主体只是「谁」而不是
+    「能读哪个仓」；归属必须回到 `managed_repos`（与 JWT 通道同一张表、同一候选集
+    口径：大小写不敏感 + 平台前缀派生）。查不到归属/查询异常一律 fail-closed，返回
+    稳定 `API_KEY_REPO_NOT_MANAGED`，不按 `GRAPE_AUTHZ_MODE` 档位放行。
+    """
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise _api_key_repo_denied()
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
+    rk = to_repo_key(repo_key)
+    candidates = {repo_key_casefold(c) for c in repo_key_candidates(rk)}
+    try:
+        repos = user_db.get_managed_repos(uid) or []
+    except Exception as exc:  # noqa: BLE001 —— 归属查询失败必须 fail-closed（不得放行）
+        log.warning(f"[AUTHZ] api key managed_repos lookup failed user={uid}: {exc}")
+        raise _api_key_repo_denied() from exc
+    for r in repos:
+        if repo_key_casefold(str((r or {}).get("repo_key") or "")) in candidates:
+            return
+    raise _api_key_repo_denied()
+
+
 def check_repo_access(user: dict, repo_key: str) -> None:
     """校验当前用户是否有权**读**指定仓库。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
-    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）——**该通道不产生
-    `code=unhosted`**：tk_ 的 403 语义由作用域校验（`scope_mismatch` 等）独占，托管判定
-    只作用于 JWT / API-key 用户通道，避免同一次请求出现两个来源的 403 错误码。
+    通道口径（P1-4 2026-12-19，2026-12-23 修正 off/shadow fail-open）：
+    - worker 会话（tk_，AGENT_SELF）按 token 作用域豁免；`session_token` 同理；
+    - 用户级 API Key（`grape_` / `ak_`）**没有 repo 作用域**：读权限先由 Key 所有者的
+      `managed_repos` 归属决定，off/shadow 模式同样不豁免（归属未命中 → 403 稳定
+      `error_code=API_KEY_REPO_NOT_MANAGED`）；能力绑定只在归属命中后再做一次 PDP 判定；
+    - 登录用户（JWT）/接管 token（tko_）：`managed_repos` 命中 ∪ 所属组织成员读可见。
+    只有 JWT 通道产生 `code=unhosted`：tk_ 的 403 语义由作用域校验（`scope_mismatch`
+    等）独占，避免同一次请求出现两个来源的 403 错误码。
     同时检查 gitcode: 和 github: 前缀——前端 URL 不含平台前缀，to_repo_key 默认加 gitcode:，
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
 
@@ -935,6 +977,11 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     无 VCS 协作关系也能读本组织仓库；写权限不由此推导，写端点走 `check_repo_write_access`。
     """
     auth_type = user.get("auth_type", "jwt")
+    # [P1-4 2026-12-19] 只有真正的 worker 会话（tk_，AGENT_SELF 能力）才按作用域
+    # 豁免；`grape_` 用户级 API Key 没有 repo 作用域，必须走 managed_repos 归属校验，
+    # 否则任意 API Key 可读写他人仓库数据。
+    if is_worker_session(user):
+        return  # tk_ 作用域已限定
     if auth_type == "session_token":
         return  # 作用域已限定
     if auth_type == "api_key":
@@ -942,7 +989,11 @@ def check_repo_access(user: dict, repo_key: str) -> None:
         from src.api.authz_context import current_capability
         from src.api.authz_pep_guard import guard_repo
         from src.kernel.repo_key import split_owner_repo, to_repo_key
-        capability = current_capability.get()
+        # [P1-4 fix 2026-12-23] 缺能力绑定不得 fail-open：API Key 的读权威来自
+        # 「Key 所有者托管了该仓」，不是「Key 没被绑定所以放行」。off/shadow 同样
+        # 走归属校验，未命中 → 403（稳定 error_code），与能力档位无关。
+        _api_key_must_own_repo(user, repo_key)
+        capability = str(current_capability.get() or "").strip()
         if not capability:
             if authz_pep.mode() == "enforce":
                 raise HTTPException(status_code=403, detail={

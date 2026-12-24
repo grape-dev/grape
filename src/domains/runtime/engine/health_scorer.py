@@ -33,6 +33,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 
 from src.kernel.config import log
 from src.kernel.lock_instrument import lock_owner
@@ -311,6 +312,38 @@ def _snapshot_read_lock():
     return _lock()
 
 
+class _TaskStatsRow(NamedTuple):
+    status: object
+    completed_at: object
+    exit_code: object = None
+    failure_category: str = ""
+    task_id: object = ""
+    result_text: object = ""
+    errors: object = None
+
+
+def _normalize_task_row(raw) -> _TaskStatsRow:
+    if isinstance(raw, _TaskStatsRow):
+        return raw
+    it = iter(raw)
+    status = next(it, "")
+    completed_at = next(it, "")
+    exit_code = next(it, None)
+    category = next(it, "")
+    task_id = next(it, "")
+    result_text = next(it, "")
+    errors = next(it, None)
+    return _TaskStatsRow(
+        status=status,
+        completed_at=completed_at,
+        exit_code=exit_code,
+        failure_category=str(category or ""),
+        task_id=task_id if task_id is not None else "",
+        result_text=result_text if result_text is not None else "",
+        errors=errors,
+    )
+
+
 def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     """Issue #3927：短锁快照读——只取行，不做聚合。
 
@@ -335,22 +368,32 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                 # Issue #6831：回带 t.id（第 5 列，尾部追加以兼容旧形状），让
                 # last_failure_at 可定位到可枚举任务行。
                 _seg_ph = ",".join("?" for _ in _COUNTED_STATUSES)
-                try:
-                    c.execute(
-                        "SELECT status, completed_at, exit_code, failure_category, id "
-                        "FROM agent_tasks "
-                        "WHERE runtime_id=? AND created_at >= ? "
-                        f"AND status IN ({_seg_ph}) "
-                        "ORDER BY completed_at DESC",
-                        (runtime_id, window, *_COUNTED_STATUSES))
-                except Exception:
-                    c.execute(
-                        "SELECT status, completed_at, exit_code FROM agent_tasks "
-                        "WHERE runtime_id=? AND created_at >= ? "
-                        f"AND status IN ({_seg_ph}) "
-                        "ORDER BY completed_at DESC",
-                        (runtime_id, window, *_COUNTED_STATUSES))
-                rows = list(c.fetchall() or [])
+                _base_cols = ("status", "completed_at", "exit_code")
+                _optional = ("failure_category", "id", "result_text", "errors")
+                from src.domains.runtime.schema_probe import available_columns
+                _cols = list(_base_cols) + available_columns(
+                    c, "agent_tasks", _optional)
+                c.execute(
+                    "SELECT " + ", ".join(_cols) +
+                    " FROM agent_tasks "
+                    "WHERE runtime_id=? AND created_at >= ? "
+                    f"AND status IN ({_seg_ph}) "
+                    "ORDER BY completed_at DESC",
+                    (runtime_id, window, *_COUNTED_STATUSES))
+                rows = []
+                for _row in list(c.fetchall() or []):
+                    _data = dict(zip(_cols, _row))
+                    rows.append(_TaskStatsRow(
+                        status=_data.get("status"),
+                        completed_at=_data.get("completed_at"),
+                        exit_code=_data.get("exit_code"),
+                        failure_category=_data.get("failure_category") or "",
+                        task_id=(_data.get("id")
+                                 if _data.get("id") is not None else ""),
+                        result_text=(_data.get("result_text")
+                                     if _data.get("result_text") is not None else ""),
+                        errors=_data.get("errors"),
+                    ))
                 c.execute(
                     "SELECT status FROM agent_tasks "
                     "WHERE runtime_id=? ORDER BY completed_at DESC LIMIT 1",
@@ -401,58 +444,48 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     last_failure_task_id = ""
     last_self_failure_at = ""
 
-    def _is_failed(st_row, exit_row):
-        if st_row in ("failed", "timeout_failed"):
+    def _is_failed(row):
+        if row.status in ("failed", "timeout_failed"):
             return True
-        # Issue #4902：completed 的成败统一复用终态模块的成功判据
-        # （completed + 非零退出不是成功交付），避免健康分与 finish_reason 分叉。
-        if st_row == "completed":
-            return not counts_as_success(status=st_row, exit_code=exit_row)
+        if row.status == "completed":
+            failure_info = ({"finish_reason": row.failure_category}
+                            if row.failure_category else None)
+            return not counts_as_success(
+                status=row.status, exit_code=row.exit_code, errors=row.errors,
+                result=row.result_text or "", failure_info=failure_info)
         return False
 
     from src.domains.runtime.engine.health import parse_dt
     _rows = []
     for raw in rows:
-        st, comp_at = raw[0], raw[1]
-        exit_row = raw[2] if len(raw) > 2 else None
-        # Issue #4888：failure_category 参与聚合；旧库缺列时 len(raw) <= 3，category 视为空。
-        category = str(raw[3] or "") if len(raw) > 3 else ""
-        # Issue #6831：task id 为尾部追加的第 5 列；旧形状（3/4 元组）缺失时为空，
-        # last_failure_at 仍透出，只是无法回溯到任务行。
-        task_id = raw[4] if len(raw) > 4 and raw[4] is not None else ""
-        _rows.append((st, comp_at, exit_row, category, task_id))
-        if category in _EXCLUDED_FAILURE_CATEGORIES:
-            # 沙箱平台限流/资源耗尽不是引擎失败——不参与 total/failed/连败统计
-            # （平台恢复后健康分立即回升，不占用失败预算）。
-            # Issue #4848：单独计数透出，平台侧拒绝不静默丢弃。
+        row = _normalize_task_row(raw)
+        _rows.append(row)
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
             failed_platform += 1
-            if comp_at and comp_at >= decay:
+            if row.completed_at and row.completed_at >= decay:
                 failed_platform_effective += 1
             continue
         total += 1
-        if _is_failed(st, exit_row):
+        if _is_failed(row):
             failed += 1
-            if comp_at and comp_at >= decay:
+            if row.completed_at and row.completed_at >= decay:
                 failed_effective += 1
-            if comp_at:
-                _ca_ts = parse_dt(comp_at)
+            if row.completed_at:
+                _ca_ts = parse_dt(row.completed_at)
                 _ls_ts = parse_dt(last_self_failure_at) if last_self_failure_at else None
                 if _ca_ts is not None and (_ls_ts is None or _ca_ts > _ls_ts):
-                    last_self_failure_at = comp_at
-        elif st == "completed":
+                    last_self_failure_at = row.completed_at
+        elif row.status == "completed":
             completed += 1
-    # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
-    # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）。
-    # sandbox_resource 行透明跳过（不打断连败链，也不增加连败计数）。
-    for idx, (st, comp_at, exit_row, category, task_id) in enumerate(_rows):
+    for idx, row in enumerate(_rows):
         if idx >= 50:
             break
-        if category in _EXCLUDED_FAILURE_CATEGORIES:
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
             continue
-        if _is_failed(st, exit_row):
-            if not last_failure_at and comp_at:
-                last_failure_at = comp_at
-                last_failure_task_id = task_id
+        if _is_failed(row):
+            if not last_failure_at and row.completed_at:
+                last_failure_at = row.completed_at
+                last_failure_task_id = row.task_id
             consec += 1
         else:
             break

@@ -40,7 +40,7 @@ POLICY_ERROR_METRIC = "grape_policy_error_total"
 CHECKS = ("prompt_injection", "command_guard")
 
 #: 单一指标清单：metric_key -> 进程内累计计数键。
-#: node_metrics_table / runtime 心跳 / insight 导出都必须从这里派生，禁止再写字面量。
+#: worker 心跳 payload 与进程内累计量都必须从这里派生，禁止再写字面量。
 POLICY_METRIC_COUNT_KEYS = {
     METRIC_UNTRUSTED_BLOCKED: "untrusted_blocked",
     METRIC_DENY_PROMPT_INJECTION: "deny:prompt_injection",

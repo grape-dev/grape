@@ -87,6 +87,8 @@ class DueScanScheduler:
                     stats["evaluated"] += 1
             if stats["time_limited"]:
                 break
+            if self.queue.publish_blocked(target.target_key):
+                continue
             if self.queue.publish_next_retry_at(target.target_key) > now:
                 continue
             if self.queue.list_ready(target.target_key):

@@ -55,6 +55,9 @@ class TestWorkerPackage:
         # （钩子进程懒加载），MANIFEST 漏列时 worker 端所有 grape git push 即
         # ImportError 被阻断/被迫 --no-verify——包内容断言固化，漏列即红。
         assert "grape-worker/src/kernel/lock.py" in names
+        # pre-push 守卫自检同源依赖（HOOK_DEP_MODULES 单源）：漏列时守卫租约/状态
+        # 路径不可用，worker 端 push 被依赖缺失 fail-closed 阻断。
+        assert "grape-worker/src/kernel/session_manager.py" in names
         # 守卫本体与别名入口（src.lock 由 src/__init__.py 一跳解析，老导入方仍可用）
         assert "grape-worker/src/domains/runtime/engine/branch_guard.py" in names
         assert "grape-worker/src/__init__.py" in names

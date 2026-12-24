@@ -926,6 +926,8 @@ def _repo_sources(org: dict, row: dict) -> dict:
         "description": str(row.get("description") or ""), "source_commit": "",
         "branch": branch,
         "provider": provider, "owner": owner, "name": name,
+        # None = 未读到 .metadata.json，降级状态未知；False/True = 生成器实测结果。
+        "degraded": None,
     }
     repo_root = workspace_repo_dir(repo_key)
     pi_dir = os.path.join(repo_root, "project-info")
@@ -950,6 +952,7 @@ def _repo_sources(org: dict, row: dict) -> dict:
                 meta = json.loads(meta_raw)
                 sources["source_commit"] = str(meta.get("last_commit_sha") or "")
                 sources["description"] = sources["description"] or str(meta.get("note") or "")
+                sources["degraded"] = bool(meta.get("degraded"))
             except Exception:
                 pass
 
@@ -1193,7 +1196,9 @@ def _build_summary(org: dict, row: dict, sources: dict) -> dict:
         confidence += 0.25
     if doc:
         confidence += 0.15
-    if caps and "N/A" not in caps[:400]:
+    # 能力基线的可信度由生成器实测的降级状态决定：占位文案（N/A / 「本节未生成」）
+    # 会随渲染措辞变化，不能作为降级代理；只有 meta 明确非降级才计入。
+    if caps and sources.get("degraded") is False:
         confidence += 0.2
     if features:
         confidence += 0.15

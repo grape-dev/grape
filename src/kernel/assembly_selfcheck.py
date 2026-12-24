@@ -149,6 +149,22 @@ def attribution_for_exception(exc: BaseException) -> dict:
     return info
 
 
+def _ca_bundle_diagnostic() -> dict:
+    """relay TLS CA 解析结果（Issue #7523）：只记录，不参与 ``ok``/``enforce``。"""
+    try:
+        from src.kernel.otel import resolve_ca_bundle
+
+        info = resolve_ca_bundle()
+        return {
+            "path": info.get("path", ""),
+            "source_var": info.get("source_var", ""),
+            "exists": bool(info.get("exists")),
+            "fallback": bool(info.get("fallback")),
+        }
+    except Exception:
+        return {"path": "", "source_var": "", "exists": False, "fallback": False}
+
+
 def check_assembly(*, role: str = "", required_ports=None,
                    required_modules=None) -> dict:
     """按角色校验端口绑定与关键模块导入，返回结构化报告。"""
@@ -177,6 +193,7 @@ def check_assembly(*, role: str = "", required_ports=None,
         "missing_ports": missing,
         "required_modules": _mods,
         "missing_modules": module_failures,
+        "ca_bundle": _ca_bundle_diagnostic(),
         "hint": "；".join(hint_parts),
     }
 

@@ -109,14 +109,12 @@ def _target(repo_key: str):
     return str(row[0] or ""), str(row[1] or "")
 
 
-def _host_credential_in_use(host_uid: str, repo_key: str) -> bool:
+def _host_credential_in_use(host_uid: str) -> bool:
     if str(host_uid or "") in ("", "0"):
         return False
-    try:
-        # 路径 B 以托管人凭据为推送凭据（路径 A 的仓库级 bot 凭据优先于托管人）。
-        return not _userdb().repo_has_bot_credential(repo_key)
-    except DB_ERRORS + _FALLBACK_ERRORS:  # 判定失败按路径 B 处理（host 非空即可）
-        return True
+    # 路径 B 以托管人凭据为推送凭据。无需再查 repo_has_bot_credential：该判定内部对
+    # host_user_id 非空仓库恒返回 False（路径 B 守卫），等价于 host_uid 非空；省掉每仓一次查库。
+    return True
 
 
 def record_repo_use_failure(repo_key: str, http_status, reason: str = "") -> "dict | None":
@@ -136,7 +134,7 @@ def record_repo_use_failure(repo_key: str, http_status, reason: str = "") -> "di
     checked_at = _now()
     reason_text = (reason or _REASON.get(health, ""))[:255]
 
-    host_path = _host_credential_in_use(host_uid, repo_key)
+    host_path = _host_credential_in_use(host_uid)
     if host_path:
         _public().set_credential_health_any(host_uid, provider, "pat", health, reason_text, checked_at)
     elif bot_status or _repo_has_bot_credential(repo_key):
@@ -208,7 +206,7 @@ def record_repo_use_success(repo_key: str) -> "dict | None":
     changed = False
     pub = _public()
 
-    host_path = _host_credential_in_use(host_uid, repo_key)
+    host_path = _host_credential_in_use(host_uid)
     if host_path:
         row = pub.get_credential_health_any(host_uid, provider, "pat")
         current = str((row or [""])[0] or "").strip().lower()
@@ -267,6 +265,19 @@ def _host_pat_snapshot(host_uid: str, provider: str, cache: "dict | None" = None
 
 #: 批量投影时把「多仓到期日」一次性读回字典的 cache 键（与 (host_uid, provider) 不冲突）。
 _EXPIRY_MAP_KEY = "__expiry_map__"
+#: 批量投影时把「多仓推送凭据归属」一次性读回字典的 cache 键。
+_TARGETS_MAP_KEY = "__targets_map__"
+
+
+def _prefetch_targets_map(repo_keys, cache: dict) -> None:
+    """批量预取仓库推送凭据归属（分块 IN，替代逐仓 _target；列表页 N+1）。"""
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if not keys:
+        return
+    try:
+        cache[_TARGETS_MAP_KEY] = _public().repo_credential_targets_map(keys)
+    except DB_ERRORS + _FALLBACK_ERRORS as e:  # pragma: no cover - 预取失败回退逐仓
+        log.debug(f"credential_health: targets prefetch skipped: {e}")
 
 
 def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) -> dict:
@@ -275,19 +286,24 @@ def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) 
     返回 ``{push_credential_health, expires_at, checked_at, push_credential_source}``。
     无托管/无推送凭据时全部为空，调用方保持既有 ``has_push``/``is_hosted`` 语义不变。
     ``cache`` 由批量投影传入，同凭据多仓共用一次凭据读取；批量调用还会在其中放
-    一份到期日映射，避免逐仓查库。
+    推送凭据归属与到期日映射，避免逐仓查库。
     """
     out = {"push_credential_health": "", "expires_at": "",
            "checked_at": "", "push_credential_source": ""}
     if not repo_key:
         return out
-    target = _target(repo_key)
+    tmap = (cache or {}).get(_TARGETS_MAP_KEY)
+    if tmap is not None:
+        # 批量投影已把归属一次性取回：不在字典里即未托管（与 _target 返回 None 同语义）。
+        target = tmap.get(repo_key) if isinstance(tmap, dict) else None
+    else:
+        target = _target(repo_key)
     if not target:
         return out
     host_uid, bot_status = target
     provider = parse_repo_key(repo_key)[0] or ""
 
-    if _host_credential_in_use(host_uid, repo_key):
+    if _host_credential_in_use(host_uid):
         out["push_credential_source"] = "host_pat"
         snap = _host_pat_snapshot(host_uid, provider, cache)
         health = snap["health"]
@@ -307,9 +323,10 @@ def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) 
     if status in (HEALTH_EXPIRED, HEALTH_DENIED, HEALTH_VALID):
         out["push_credential_health"] = status
     else:
-        expiry_map = (cache or {}).get(_EXPIRY_MAP_KEY) or {}
-        if repo_key in expiry_map:
-            expires_at = expiry_map[repo_key]
+        expiry_map = (cache or {}).get(_EXPIRY_MAP_KEY)
+        if expiry_map is not None:
+            # 已批量预取：字典里没有该键就是「没有到期登记行」，不能再去逐仓查库。
+            expires_at = expiry_map.get(repo_key, "")
         else:
             try:
                 from src.domains.insight.public import repo_credential_value
@@ -323,7 +340,7 @@ def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) 
 
 
 def _prefetch_expiry_map(repo_keys, cache: dict) -> None:
-    """批量预取仓库级凭据的到期日（一次 IN 查询，替代逐仓读；CS4-13）。"""
+    """批量预取仓库级凭据的到期日（分块 IN 查询，替代逐仓读；CS4-13）。"""
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return
@@ -337,11 +354,13 @@ def _prefetch_expiry_map(repo_keys, cache: dict) -> None:
 def push_credential_health_bulk(repo_keys) -> dict:
     """批量投影 ``{repo_key: push_credential_health_for_repo}``（列表接口用）。
 
-    逐仓读归属（每仓一行，无法跨仓共用）；托管人凭据本身按 ``(托管人, 平台)``
-    共读一次，仓库级到期日一次批量读回，同凭据名下多仓不重复读凭据行。
+    推送凭据归属与仓库级到期日先分块批量预取；托管人凭据本身按 ``(托管人, 平台)``
+    共读一次，同凭据名下多仓不重复读凭据行。预取失败时回退逐仓读取，单仓失败
+    只跳过该仓，不阻断整页列表。
     """
     out: dict = {}
     cache: dict = {}
+    _prefetch_targets_map(repo_keys, cache)
     _prefetch_expiry_map(repo_keys, cache)
     for rk in (repo_keys or []):
         if not rk:

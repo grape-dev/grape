@@ -393,7 +393,8 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
             row.get("probe_status") or "", row.get("worker_version") or "",
             credential_id=row.get("credential_id") or 0,
             installed=row.get("installed"), healthy=row.get("healthy"),
-            backend_status=row.get("backend_status") or ""):
+            backend_status=row.get("backend_status") or "",
+            status=row.get("status") or "", last_seen_at=row.get("last_seen_at")):
         dispatch_reason = REASON_DISPATCH_EXECUTOR_UNVERIFIED
         block_detail = {
             "runtime_id": rid,

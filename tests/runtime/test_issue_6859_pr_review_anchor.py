@@ -235,8 +235,8 @@ def test_dispatch_gate_anchor_fallback_without_events_round_aware(monkeypatch):
 def test_route_put_restricted_to_qa_sre_session_and_derives_source():
     rk = _rk()
     _clean(rk)
-    coding = {"Authorization": f"Bearer {auth_token.issue_session_token(
-        session_key='sess-coding', repo_key=rk, agent_type='coding', user_id=0)}"}
+    coding = {"Authorization": "Bearer " + auth_token.issue_session_token(
+        session_key='sess-coding', repo_key=rk, agent_type='coding', user_id=0)}
     denied = client.put("/api/runtime/pr-review-anchor", headers=coding,
                         json={"pr_number": 21, "reviewed_head_sha": HEAD,
                               "anchor_source": "platform_anchor"})

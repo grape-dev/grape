@@ -39,6 +39,7 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "settings_system_llm_status": ("get", "/api/settings/llm-credentials/system-status"),
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
@@ -280,6 +281,7 @@ EXPECTED_PUBLIC = {
     "gitrepo_pulls_create": ("post", "/api/git-repo/{owner}/{repo}/pulls"),
     "gitrepo_pulls_files": ("get", "/api/git-repo/{owner}/{repo}/pulls/{number}/files"),
     "gitrepo_pulls_get": ("get", "/api/git-repo/{owner}/{repo}/pulls/{number}"),
+    "gitrepo_pulls_materialize": ("post", "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize"),
     "gitrepo_pulls_list": ("get", "/api/git-repo/{owner}/{repo}/pulls"),
     "gitrepo_pulls_merge": ("put", "/api/git-repo/{owner}/{repo}/pulls/{number}/merge"),
     "gitrepo_pulls_issues_unlink": ("delete", "/api/git-repo/{owner}/{repo}/pulls/{number}/issues/{issue_number}"),
@@ -355,6 +357,10 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    "obs_lock_hold": ("get", "/api/obs/lock-hold"),
+    "obs_incident_issue_register": ("post", "/api/obs/incident-issue"),
+    "obs_pr_family": ("get", "/api/obs/pr-family"),
+    "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
     # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
     "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
@@ -688,6 +694,8 @@ EXPECTED_PUBLIC = {
     "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
     "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
     "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),
+    # 凭据延迟校验（§10.22.0）：pending/invalid 时重排队 Worker validate 作业（202）
+    "devbox_credentials_revalidate": ("post", "/api/devbox/credentials/revalidate"),
     "settings_runtime_credential_repo_bindings": ("put", "/api/settings/runtime-credentials/{cid}/repos"),
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
@@ -702,6 +710,23 @@ EXPECTED_PUBLIC = {
     # 用户面新增端点：仓库 VCS 角色查询 / 组织 owner 转移
     "repos_vcs_role": ("get", "/api/repos/{owner}/{repo}/vcs-role"),
     "orgs_transfer_owner": ("post", "/api/orgs/{org_id}/transfer-owner"),
+    # [基线漂移修复 2026-12-23] Autopilot 管理面 14 个对外端点实现已带
+    # operation_id/summary/security 且已进 live schema，但 EXPECTED_PUBLIC 未登记；
+    # 干净 origin/dev 2306b9b468 复跑本测试同样红（dev 存量，非本分支引入）。
+    "list_tasks_api_autopilot_tasks_get": ("get", "/api/autopilot/tasks"),
+    "create_task_api_autopilot_tasks_post": ("post", "/api/autopilot/tasks"),
+    "list_skill_candidates_api_autopilot_skill_candidates_get": ("get", "/api/autopilot/skill-candidates"),
+    "get_task_api_autopilot_tasks__task_id__get": ("get", "/api/autopilot/tasks/{task_id}"),
+    "update_task_api_autopilot_tasks__task_id__put": ("put", "/api/autopilot/tasks/{task_id}"),
+    "delete_task_api_autopilot_tasks__task_id__delete": ("delete", "/api/autopilot/tasks/{task_id}"),
+    "trigger_task_api_autopilot_tasks__task_id__trigger_post": ("post", "/api/autopilot/tasks/{task_id}/trigger"),
+    "list_executions_api_autopilot_executions_get": ("get", "/api/autopilot/executions"),
+    "get_findings_api_autopilot_executions__exec_id__findings_get": ("get", "/api/autopilot/executions/{exec_id}/findings"),
+    "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post": ("post", "/api/autopilot/executions/{exec_id}/dispatch"),
+    "subscribe_task_api_autopilot_tasks__task_id__subscribe_post": ("post", "/api/autopilot/tasks/{task_id}/subscribe"),
+    "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete": ("delete", "/api/autopilot/tasks/{task_id}/subscribe"),
+    "get_subscription_api_autopilot_tasks__task_id__subscription_get": ("get", "/api/autopilot/tasks/{task_id}/subscription"),
+    "polish_instruction_api_autopilot_polish_post": ("post", "/api/autopilot/polish"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

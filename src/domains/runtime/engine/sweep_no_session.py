@@ -14,10 +14,12 @@ from src.domains.runtime.engine.transient_retry import (
 
 log = logging.getLogger(__name__)
 
-RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
 # Issue #6507：认领后从未建会话是「引擎没起来」，不是任务失败——回队只会被同一引擎
 # 再次认领再次卡住，直到 AttemptsExhausted。超阈值即一次性收敛为引擎启动失败终态，
 # 与 recover-orphans 的无会话分支同阈值、同文案、同归因。
+# 2026-12-24（devbox 全链）：判据由「最近 180s 无消息」改为「从未有过消息」——
+# 静默窗口不等于没启动，长 pytest/长推理会把正在跑的任务误杀（见 failure_info
+# .engine_never_started 的实锤说明）。
 
 
 def _waited_seconds(started_snap) -> float | None:
@@ -37,7 +39,6 @@ def sweep_claim_without_session_once() -> int:
     no_session_fail_seconds = claim_no_session_fail_seconds()
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(seconds=no_session_fail_seconds)).isoformat()
-    msg_cutoff = (now - timedelta(seconds=RECENT_MESSAGE_ACTIVE_SECONDS)).isoformat()
     fixed = 0
     try:
         # 用 sweeper 专用游标（三库拓扑走独立连接），避免与请求路径抢进程级 db_lock
@@ -50,8 +51,8 @@ def sweep_claim_without_session_once() -> int:
                 "AND TRIM(COALESCE(t.runtime_session_id,''))='' "
                 "AND COALESCE(t.started_at, t.created_at) < ? "
                 "AND NOT EXISTS (SELECT 1 FROM task_messages m "
-                "                WHERE m.task_id=t.id AND m.created_at > ?)",
-                (cutoff, msg_cutoff))
+                "                WHERE m.task_id=t.id)",
+                (cutoff,))
             rows = c.fetchall()
             for tid, rid, ev_seq, _attempts, started_snap, waited_base, raw_errors in rows:
                 # 慢启动 worker 在判死后仍可能拉起引擎跑已失败任务：吊销其 tko_/tk_

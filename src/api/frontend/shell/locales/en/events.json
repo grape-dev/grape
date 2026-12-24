@@ -120,6 +120,8 @@
   "scope_agent_solo": "Agent Only",
   "nav_forbidden": "No permission to access event #{{seq}}, it may belong to another repo",
   "engine_undispatched": "Undispatched / No execution engine",
+  "engine_unknown": "Engine unknown",
+  "engine_pending": "Pending dispatch",
   "model": "Model",
   "model_unknown": "Model unknown",
   "model_pending": "pending (collected when the task ends)",

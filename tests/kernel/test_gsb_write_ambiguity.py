@@ -13,8 +13,16 @@ import time
 import httpx
 import pytest
 
-from src.kernel.gsb.client import GsbClient
+from src.kernel.gsb.client import GsbClient, reset_candidate_state
 from src.kernel.gsb import metrics as gm
+
+
+@pytest.fixture(autouse=True)
+def _isolated_client_state():
+    """候选摘除/熔断是进程级状态，避免用例间互相影响。"""
+    reset_candidate_state()
+    yield
+    reset_candidate_state()
 
 
 def _ok_response():
@@ -49,7 +57,9 @@ class _RaisingHTTP:
 def _client(monkeypatch, http):
     client = GsbClient("runtime", caller_name="master")
     client._http = http
-    monkeypatch.setattr(client, "_candidates", lambda: ["http://a:38083", "http://b:38083"])
+    monkeypatch.setattr(
+        client, "_partition_candidates",
+        lambda: (["http://a:38083", "http://b:38083"], []))
     return client
 
 

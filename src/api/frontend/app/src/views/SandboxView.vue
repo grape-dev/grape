@@ -8,8 +8,13 @@
           <h2 style="font-size: 16px; font-weight: 600">
             {{ selectedProvider.name }}
             <span
-              v-if="selectedProvider.credential_name"
-              style="font-size: 10px; font-weight: 400; color: #6d28d9; background: #ede9fe; border-radius: 999px; padding: 1px 8px; margin-left: 8px"
+              v-if="selectedProvider.scope === 'global'"
+              style="font-size: 10px; font-weight: 400; color: var(--sbx-blue-fg); background: var(--sbx-blue-bg); border-radius: 999px; padding: 1px 8px; margin-left: 8px"
+              :title="t('sbx.cred_global_title')"
+            >{{ t('sbx.cred_global') }}</span>
+            <span
+              v-else-if="selectedProvider.credential_name"
+              style="font-size: 10px; font-weight: 400; color: var(--sbx-violet-fg); background: var(--sbx-violet-bg); border-radius: 999px; padding: 1px 8px; margin-left: 8px"
               :title="t('sbx.cred_from_title', { name: selectedProvider.credential_name })"
             >{{ t('sbx.cred_prefix') }}{{ selectedProvider.credential_name }}</span>
             <span
@@ -18,19 +23,22 @@
               :title="t('sbx.cred_manual_title')"
             >{{ t('sbx.cred_manual') }}</span>
           </h2>
-          <span v-if="!selectedProvider.enabled" style="font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #fee2e2; color: #dc2626">{{ t('sbx.badge_disabled') }}</span>
+          <span v-if="!selectedProvider.enabled" style="font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--sbx-bad-bg); color: var(--sbx-bad-fg)">{{ t('sbx.badge_disabled') }}</span>
           <span style="margin-left: auto; display: inline-flex; gap: 6px">
             <button
+              v-if="selectedProvider.scope !== 'global'"
               class="bt bt-o bt-s"
               :title="t('sbx.provider_edit_tip')"
               @click="openEditProvider(selectedProvider)"
             >✏ {{ t('sbx.edit') }}</button>
             <button
+              v-if="selectedProvider.scope !== 'global'"
               class="bt bt-o bt-s"
               :title="t('sbx.provider_check_tip')"
               @click="healthCheck(selectedProvider)"
             >🩺 {{ t('sbx.check') }}</button>
             <button
+              v-if="selectedProvider.scope !== 'global'"
               class="bt bt-o bt-s"
               :title="selectedProvider.enabled ? (t('sbx.provider_disable_tip')) : (t('sbx.provider_enable_tip'))"
               @click="toggleProvider(selectedProvider)"
@@ -41,19 +49,19 @@
         <div
           v-if="healthResults[selectedProvider.id]"
           style="font-size: 11px; margin-bottom: 10px; padding: 5px 10px; border-radius: 6px"
-          :style="healthResults[selectedProvider.id].loading ? 'background:var(--bg);color:var(--t3)' : (healthResults[selectedProvider.id].healthy ? 'background:#dcfce7;color:#166534' : 'background:#fee2e2;color:#dc2626')"
+          :style="healthResults[selectedProvider.id].loading ? 'background:var(--bg);color:var(--t3)' : (healthResults[selectedProvider.id].healthy ? 'background:var(--sbx-ok-bg);color:var(--sbx-ok-fg)' : 'background:var(--sbx-bad-bg);color:var(--sbx-bad-fg)')"
         >
           {{ healthResults[selectedProvider.id].loading ? (t('sbx.checking')) : (healthResults[selectedProvider.id].healthy ? (t('sbx.reachable')) : '✗ ' + (healthResults[selectedProvider.id].reason || (t('sbx.unreachable')))) }}
         </div>
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; font-size: 12px">
-          <div :title="selectedProvider.platform"><span style="color: var(--t3)">Platform:</span> {{ selectedProvider.platform }}</div>
-          <div v-if="!isAutoDevbox(selectedProvider)" :title="selectedProvider.endpoint"><span style="color: var(--t3)">API URL:</span> <span class="mono">{{ truncate(selectedProvider.endpoint, 30) }}</span></div>
-          <div :title="selectedProvider.scope"><span style="color: var(--t3)">Scope:</span> {{ selectedProvider.scope === 'global' ? (t('sbx.scope_global')) : (selectedProvider.scope === 'repo' ? (t('sbx.scope_repo')) : (t('sbx.scope_user'))) }}</div>
+          <div :title="selectedProvider.platform"><span style="color: var(--t3)">{{ t('sbx.platform') }}:</span> {{ selectedProvider.platform }}</div>
+          <div v-if="!isAutoDevbox(selectedProvider) && selectedProvider.scope !== 'global'" :title="selectedProvider.endpoint"><span style="color: var(--t3)">API URL:</span> <span class="mono">{{ truncate(selectedProvider.endpoint, 30) }}</span></div>
+          <div :title="selectedProvider.scope"><span style="color: var(--t3)">{{ t('sbx.scope') }}:</span> {{ selectedProvider.scope === 'global' ? (t('sbx.scope_global')) : (selectedProvider.scope === 'repo' ? (t('sbx.scope_repo')) : (t('sbx.scope_user'))) }}</div>
           <div v-if="selectedProvider.scope === 'repo' && selectedProvider.repo_key" :title="selectedProvider.repo_key"><span style="color: var(--t3)">{{ t('sbx.repo_col') }}:</span> {{ truncate(selectedProvider.repo_key, 30) }}</div>
-          <div :title="String(selectedProvider.max_sandboxes || 10)"><span style="color: var(--t3)">Max Sandboxes:</span> {{ selectedProvider.max_sandboxes || 10 }}</div>
+          <div :title="String(selectedProvider.max_sandboxes || 10)"><span style="color: var(--t3)">{{ t('sbx.max_sandboxes') }}:</span> {{ selectedProvider.max_sandboxes || 10 }}</div>
           <!-- 动态展示平台特有字段 -->
           <!-- 动态展示平台特有字段（自动接入的 DevBox 不展示：gateway/TLS 由 AK/SK 换发链托管） -->
-          <template v-if="!isAutoDevbox(selectedProvider)">
+          <template v-if="!isAutoDevbox(selectedProvider) && selectedProvider.scope !== 'global'">
             <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title">
               <div v-for="field in group.fields" :key="field.name">
                 <span style="color: var(--t3)">{{ field.label }}:</span>
@@ -75,20 +83,20 @@
           <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
             <div
               style="padding: 4px 10px; border-radius: 6px; font-size: 11px"
-              :style="llmCredReady === false ? 'background:#fef3c7;color:#92400e' : 'background:var(--bg);color:var(--t3)'"
+              :style="llmCredReady === false ? 'background:var(--sbx-warn-bg);color:var(--sbx-warn-fg)' : 'background:var(--bg);color:var(--t3)'"
               :title="t('sbx.llm_route_hint')"
             >
-              <span>🤖 {{ t('sbx.llm_from') }}{{ llmCredSourceLabel }}{{ llmCredReady === false ? t('sbx.llm_not_ready') : '' }}<a v-if="llmCredReady === false" :href="(selectedProvider.scope === 'user') ? '#account/llm' : '#settings/llm'" style="color: var(--a); margin-left: 6px" :title="t('sbx.go_config')">{{ t('sbx.go_config') }} ↗</a></span>
+              <span>🤖 {{ t('sbx.llm_from') }}{{ llmCredSourceLabel }}{{ llmCredReady === false ? t('sbx.llm_not_ready') : '' }}<a v-if="llmCredReady === false && selectedProvider.scope !== 'global'" :href="(selectedProvider.scope === 'user') ? '#account/llm' : '#settings/llm'" style="color: var(--a); margin-left: 6px" :title="t('sbx.go_config')">{{ t('sbx.go_config') }} ↗</a><span v-else-if="llmCredReady === false" style="color: var(--sbx-warn-fg); margin-left: 6px">{{ t('sbx.llm_contact_admin') }}</span></span>
             </div>
             <button
-              v-if="scanCapable !== false"
+              v-if="selectedProvider.scope !== 'global' && scanCapable !== false"
               class="bt bt-o bt-xs"
               :disabled="scanningTemplates"
               :title="t('sbx.scan_tip')"
               @click="scanTemplates"
             >{{ scanningTemplates ? (t('sbx.scanning')) : '🔍 ' + (t('sbx.scan_btn')) }}</button>
             <button
-              v-else
+              v-else-if="selectedProvider.scope !== 'global'"
               class="bt bt-o bt-xs"
               disabled
               :title="t('sbx.scan_unsupported')"
@@ -96,29 +104,29 @@
           </div>
         </div>
         <div v-if="templateLoading" class="tx t2" style="padding: 16px; text-align: center">{{ t('sbx.loading') }}</div>
-        <div v-else-if="templates.length === 0" class="tx t2" style="padding: 16px; text-align: center">{{ t('empty.no_templates') }}</div>
+        <div v-else-if="visibleTemplates.length === 0" class="tx t2" style="padding: 16px; text-align: center">{{ selectedProvider.scope === 'global' ? t('empty.no_published_templates') : t('empty.no_templates') }}</div>
         <div v-else style="overflow-x: auto">
           <table style="width: 100%; font-size: 11px; border-collapse: collapse">
             <thead>
               <tr style="border-bottom: 2px solid var(--b); text-align: left">
                 <th class="sbx-td">{{ t('sbx.name') }}</th>
-                <th class="sbx-td">Template ID</th>
-                <th class="sbx-td">Alias</th>
-                <th class="sbx-td">{{ t('sbx.description') }}</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Template ID</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Alias</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.description') }}</th>
                 <th class="sbx-td">{{ t('sbx.engines') }}</th>
-                <th class="sbx-td">Preinstalled</th>
-                <th class="sbx-td">Disk MB</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Preinstalled</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Disk MB</th>
                 <th class="sbx-td">{{ t('sbx.status_enabled') }}</th>
-                <th class="sbx-td">Last Check</th>
-                <th class="sbx-td">{{ t('sbx.actions') }}</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Last Check</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.actions') }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="tpl in templates" :key="tpl.id" style="border-bottom: 1px solid var(--b)">
-                <td style="padding: 8px; font-weight: 600" :title="tpl.name">{{ tpl.name }} <span style="font-size: 9px; color: var(--t3); font-weight: 400" :title="t('sbx.tpl_dbid_tip')">#{{ tpl.id }}</span></td>
-                <td style="padding: 8px; font-family: monospace; font-size: 10px" :title="tpl.template_id">{{ truncate(tpl.template_id, 18) }}</td>
-                <td class="sbx-td" :title="tpl.alias || '—'">{{ tpl.alias || '—' }}</td>
-                <td style="padding: 8px; font-size: 10px; max-width: 120px; overflow: hidden; text-overflow: ellipsis" :title="tpl.description">{{ truncate(tpl.description, 20) }}</td>
+              <tr v-for="tpl in visibleTemplates" :key="tpl.id" style="border-bottom: 1px solid var(--b)">
+                <td style="padding: 8px; font-weight: 600" :title="tpl.name">{{ tpl.name }} <span v-if="selectedProvider.scope !== 'global'" style="font-size: 9px; color: var(--t3); font-weight: 400" :title="t('sbx.tpl_dbid_tip')">#{{ tpl.id }}</span></td>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-family: monospace; font-size: 10px" :title="tpl.template_id">{{ truncate(tpl.template_id, 18) }}</td>
+                <td v-if="selectedProvider.scope !== 'global'" class="sbx-td" :title="tpl.alias || '—'">{{ tpl.alias || '—' }}</td>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; max-width: 120px; overflow: hidden; text-overflow: ellipsis" :title="tpl.description">{{ truncate(tpl.description, 20) }}</td>
                 <td class="sbx-td">
                   <span
                   v-if="parseEngines(tpl) !== '—'"
@@ -134,15 +142,17 @@
                 >
                   <span v-else style="color: var(--t3); font-size: 10px">—</span>
                 </td>
-                <td style="padding: 8px; font-size: 10px; max-width: 100px; overflow: hidden; text-overflow: ellipsis" :title="tpl.preinstalled">{{ truncate(tpl.preinstalled, 15) }}</td>
-                <td class="sbx-td">{{ tpl.disk_size_mb || 0 }}</td>
-                <td class="sbx-td"><span :style="{ color: tpl.enabled ? '#16a34a' : '#dc2626' }">{{ tpl.enabled ? '✅' : '❌' }}</span></td>
-                <td style="padding: 8px; font-size: 10px; color: var(--t3)">{{ tpl.last_check_status || '—' }}</td>
-                <td style="padding: 8px; display: flex; gap: 3px; flex-wrap: wrap">
-                  <button class="bt bt-o bt-xs" :title="t('sbx.tpl_edit_tip')" @click="openEditTemplate(tpl)">✏ {{ t('sbx.edit') }}</button>
-                  <button class="bt bt-o bt-xs" :title="tpl.enabled ? (t('sbx.tpl_disable_tip')) : (t('sbx.tpl_enable_tip'))" @click="toggleTemplate(tpl)">{{ tpl.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; max-width: 100px; overflow: hidden; text-overflow: ellipsis" :title="tpl.preinstalled">{{ truncate(tpl.preinstalled, 15) }}</td>
+                <td v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ tpl.disk_size_mb || 0 }}</td>
+                <td class="sbx-td"><span :style="{ color: tpl.enabled ? 'var(--sbx-ok-strong)' : 'var(--sbx-bad-fg)' }">{{ tpl.enabled ? '✅' : '❌' }}</span></td>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; color: var(--t3)">{{ tpl.last_check_status || '—' }}</td>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; display: flex; gap: 3px; flex-wrap: wrap">
+                  <template v-if="selectedProvider.scope !== 'global'">
+                    <button class="bt bt-o bt-xs" :title="t('sbx.tpl_edit_tip')" @click="openEditTemplate(tpl)">✏ {{ t('sbx.edit') }}</button>
+                    <button class="bt bt-o bt-xs" :title="tpl.enabled ? (t('sbx.tpl_disable_tip')) : (t('sbx.tpl_enable_tip'))" @click="toggleTemplate(tpl)">{{ tpl.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
+                  </template>
                   <button class="bt bt-o bt-xs" :title="t('sbx.tpl_check_tip')" :disabled="checkingTemplateId === tpl.id" @click="checkTemplate(tpl)">{{ checkingTemplateId === tpl.id ? (t('sbx.checking')) : '🏥 ' + (t('sbx.check')) }}</button>
-                  <button class="bt bt-o bt-xs" style="color: var(--r) !important" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
+                  <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" style="color: var(--r) !important" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
                 </td>
               </tr>
             </tbody>
@@ -198,7 +208,7 @@
           <label v-if="group.title" class="sbx-label">{{ group.title }}</label>
           <div v-for="field in group.fields" :key="field.name" style="margin-bottom: 8px">
             <label class="sbx-label">
-              {{ field.label }}<span v-if="field.required" style="color: #dc2626">*</span>
+              {{ field.label }}<span v-if="field.required" style="color: var(--r) !important">*</span>
             </label>
             <input
               v-if="field.type === 'text'"
@@ -228,11 +238,18 @@
             >
               <option v-for="opt in field.options" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
+            <div v-if="field.help" style="font-size: 10px; color: var(--t3); line-height: 1.5; margin-top: 3px">{{ field.help }}</div>
           </div>
+        </div>
+        <div v-if="providerForm.platform === 'cubesandbox'" style="margin-top: 12px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 8px; background: var(--bg); font-size: 11px; color: var(--t3); line-height: 1.6">
+          <b style="display: block; color: var(--t2); font-size: 11.5px; margin-bottom: 3px">{{ t('sbx.cube_proxy_title') }}</b>
+          <p style="margin: 0">{{ t('sbx.cube_proxy_wildcard') }}</p>
+          <p style="margin: 0">{{ t('sbx.cube_proxy_no_wildcard') }}</p>
+          <p style="margin: 0">{{ t('sbx.cube_proxy_http') }}</p>
         </div>
         <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px">
           <button class="bt bt-o bt-s" @click="showProviderDialog = false">{{ t('sbx.cancel') }}</button>
-          <button class="bt bt-p bt-s" @click="saveProvider">{{ t('sbx.save') }}</button>
+          <button class="bt bt-o bt-s" style="background: var(--a); color: var(--on-accent); border-color: var(--a)" @click="saveProvider">{{ t('sbx.save') }}</button>
         </div>
       </div>
     </div>
@@ -242,7 +259,7 @@
       <div style="background: var(--c); border-radius: 14px; padding: 20px; max-width: 560px; width: 90%; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15)">
         <h3 style="font-size: 14px; font-weight: 600; margin-bottom: 4px">{{ t('sbx.setup_error_title') }}</h3>
         <div style="font-size: 10px; color: var(--t3); font-family: monospace; margin-bottom: 10px; word-break: break-all" :title="sandboxErrorModal.sandboxId">{{ sandboxErrorModal.sandboxId }}</div>
-        <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 10px 12px; font-size: 12px; color: #b91c1c; line-height: 1.6; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; user-select: text">{{ sandboxErrorModal.error }}</div>
+        <div style="background: var(--sbx-bad-bg); border: 1px solid var(--sbx-bad-line); border-radius: 8px; padding: 10px 12px; font-size: 12px; color: var(--sbx-bad-fg-2); line-height: 1.6; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; user-select: text">{{ sandboxErrorModal.error }}</div>
         <div class="sbx-foot">
           <button class="bt bt-o bt-s" @click="copySandboxError()">📋 {{ t('sbx.copy') }}</button>
           <button class="bt bt-p bt-s" @click="sandboxErrorModal.visible = false">{{ t('sbx.close') }}</button>
@@ -254,7 +271,7 @@
     <div v-if="showTemplateDialog" class="sbx-modal sbx-modal--pad" @click.self="showTemplateDialog = false">
       <div class="apple-card" style="padding: 24px; width: 400px; max-width: 90vw; max-height: calc(100vh - 40px); overflow-y: auto">
         <h2 style="font-size: 14px; margin-bottom: 12px">{{ editingTemplate ? (t('sbx.tpl_edit')) : (t('sbx.tpl_add')) }}</h2>
-        <div v-if="editingTemplate" style="font-size: 10px; color: #92400e; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; padding: 6px 10px; margin-bottom: 12px; line-height: 1.6" :title="t('sbx.tpl_rename_hint')">
+        <div v-if="editingTemplate" style="font-size: 10px; color: var(--sbx-warn-fg); background: var(--sbx-warn-bg); border: 1px solid var(--sbx-warn-line); border-radius: 6px; padding: 6px 10px; margin-bottom: 12px; line-height: 1.6" :title="t('sbx.tpl_rename_hint')">
           ⚠ {{ t('sbx.tpl_rename_full') }}
         </div>
         <div style="margin-bottom: 8px">
@@ -311,7 +328,7 @@
         </div>
         <div class="sbx-foot">
           <button class="bt bt-o bt-s" @click="showTemplateDialog = false">{{ t('sbx.cancel') }}</button>
-          <button class="bt bt-p bt-s" @click="saveTemplate">{{ t('sbx.save') }}</button>
+          <button class="bt bt-o bt-s" style="background: var(--a); color: var(--on-accent); border-color: var(--a)" @click="saveTemplate">{{ t('sbx.save') }}</button>
         </div>
       </div>
     </div>
@@ -373,7 +390,14 @@ export default {
     // [repo-llm-credential] 凭据来源标签（按 Provider 关联凭据 scope——列表输出已 JOIN）
     llmCredSourceLabel() {
       const sc = (this.selectedProvider && this.selectedProvider.scope) || ''
-      return this.t(sc === 'global' ? 'sbx.src_global' : sc === 'repo' ? 'sbx.src_repo' : 'sbx.src_user')
+      return this.t(sc === 'global' ? 'sbx.src_system' : sc === 'repo' ? 'sbx.src_repo' : 'sbx.src_user')
+    },
+    visibleTemplates() {
+      const rows = this.templates || []
+      if (this.selectedProvider && this.selectedProvider.scope === 'global') {
+        return rows.filter((t) => String(t.review_status || '') === 'published')
+      }
+      return rows
     },
     currentPlatformSchema() {
       const p = (this.platforms || []).find((x) => x.platform === this.providerForm.platform)
@@ -477,13 +501,30 @@ export default {
       await this.loadTemplates(p.id)
       this._checkLlmCredReady(p)
     },
+    _providerEngineTypes(p) {
+      const out = new Set()
+      for (const t of (this.templates || [])) {
+        if (p && p.scope === 'global' && String(t.review_status || '') !== 'published') continue
+        let engines = t.engines
+        if (typeof engines === 'string') {
+          try { engines = JSON.parse(engines || '[]') } catch (_) { engines = [] }
+        }
+        if (Array.isArray(engines)) engines.forEach((e) => { if (e) out.add(String(e)) })
+      }
+      return [...out].sort()
+    },
     async _checkLlmCredReady(p) {
       // 来源位置未配置 → 黄色警示（个人级查用户凭据；全局/仓库级查当前工作仓库）
       this.llmCredReady = null
       try {
         const sc = (p && p.scope) || ''
-        if (sc === 'global' || sc === 'repo') {
-          const rk = this._currentWorkRepoKey()
+        if (sc === 'global') {
+          const engines = this._providerEngineTypes(p)
+          const qs = engines.length ? '?engine_types=' + encodeURIComponent(engines.join(',')) : ''
+          const d = await G.API.get('/settings/llm-credentials/system-status' + qs)
+          this.llmCredReady = !!d.configured
+        } else if (sc === 'repo') {
+          const rk = (p && p.repo_key) || this._currentWorkRepoKey()
           if (!rk) {
             this.llmCredReady = null
             return
@@ -535,7 +576,7 @@ export default {
     },
     viewSandboxes(pid) {
       // 沙箱列表已迁运行驾驶舱——app.nav 触发视图切换与 history
-      G.app.nav('observability', pid ? 'sandboxes?provider=' + pid : 'sandboxes')
+      G.app.nav('observability', pid ? 'sandboxes?provider_id=' + encodeURIComponent(pid) : 'sandboxes')
     },
     // ===== Provider CRUD =====
     _currentWorkRepoKey() {
@@ -690,7 +731,9 @@ export default {
     async loadTemplates(providerId) {
       this.templateLoading = true
       try {
-        const d = await G.API.get('/settings/sandbox-templates?provider_id=' + providerId + '&page=1&page_size=100')
+        let url = '/settings/sandbox-templates?provider_id=' + providerId + '&page=1&page_size=100'
+        if (this.selectedProvider && this.selectedProvider.scope === 'global') url += '&published_only=1'
+        const d = await G.API.get(url)
         this.templates = d.templates || []
       } catch (e) {
         this.templates = []
@@ -908,6 +951,60 @@ export default {
 </script>
 
 <style scoped>
+/* D2（架构守护）：本页徽标/横幅原先写行内裸色值，现统一走页面私有令牌（--sbx- 前缀）。
+   浅色值 = 原字面色（本仓既有 Tailwind 600/700 档调色板），暗色档只提亮文字、
+   底色换成同色低透明叠层；两档文字对比度均 ≥4.5:1，未新造颜色体系。 */
+:global(:root) {
+  --sbx-blue-fg: #0b5cad;
+  --sbx-blue-bg: #e0efff;
+  --sbx-violet-fg: #6d28d9;
+  --sbx-violet-bg: #ede9fe;
+  --sbx-ok-bg: #dcfce7;
+  --sbx-ok-fg: #166534;
+  --sbx-ok-strong: #16a34a;
+  --sbx-warn-bg: #fef3c7;
+  --sbx-warn-line: #fde68a;
+  --sbx-warn-fg: #92400e;
+  --sbx-bad-bg: #fee2e2;
+  --sbx-bad-line: #fecaca;
+  --sbx-bad-fg: #dc2626;
+  --sbx-bad-fg-2: #b91c1c;
+}
+:global(:root[data-theme-mode='dark']) {
+  --sbx-blue-fg: #4da3ff;
+  --sbx-blue-bg: color-mix(in srgb, var(--a) 18%, var(--c));
+  --sbx-violet-fg: #c4a5ff;
+  --sbx-violet-bg: color-mix(in srgb, var(--pu) 18%, var(--c));
+  --sbx-ok-bg: rgba(48,209,88,.18);
+  --sbx-ok-fg: #5ee08a;
+  --sbx-ok-strong: #5ee08a;
+  --sbx-warn-bg: rgba(255,159,10,.16);
+  --sbx-warn-line: rgba(255,159,10,.38);
+  --sbx-warn-fg: #ffcc66;
+  --sbx-bad-bg: rgba(255,69,58,.16);
+  --sbx-bad-line: rgba(255,69,58,.36);
+  --sbx-bad-fg: #ff8a80;
+  --sbx-bad-fg-2: #ff8a80;
+}
+/* 'auto' 只在系统偏好深色时跟随，键位与 tokens.css 同源。 */
+@media (prefers-color-scheme: dark) {
+  :global(:root[data-theme-mode='auto']) {
+    --sbx-blue-fg: #4da3ff;
+    --sbx-blue-bg: color-mix(in srgb, var(--a) 18%, var(--c));
+    --sbx-violet-fg: #c4a5ff;
+    --sbx-violet-bg: color-mix(in srgb, var(--pu) 18%, var(--c));
+    --sbx-ok-bg: rgba(48,209,88,.18);
+    --sbx-ok-fg: #5ee08a;
+    --sbx-ok-strong: #5ee08a;
+    --sbx-warn-bg: rgba(255,159,10,.16);
+    --sbx-warn-line: rgba(255,159,10,.38);
+    --sbx-warn-fg: #ffcc66;
+    --sbx-bad-bg: rgba(255,69,58,.16);
+    --sbx-bad-line: rgba(255,69,58,.36);
+    --sbx-bad-fg: #ff8a80;
+    --sbx-bad-fg-2: #ff8a80;
+  }
+}
 /* 本页原先「零 style 块、样式全内联」（2026-11-18 收敛）：把四处重复内联抽成类，
    暗色/主题适配只改一处；独有几何仍留在行内，避免大改模板结构。 */
 .sbx-label {

@@ -270,9 +270,34 @@ class CloudSandboxBase:
         return self
 
     def __exit__(self, *exc) -> None:
+        """退出即销毁平台箱（P0 2026-12-18；P2-3 复查确认**平台无关的统一语义**）。
+
+        该语义对全部 ``CloudSandboxBase`` 子类生效（DevBox / CubeSandbox / 未来云
+        后端），不按平台分叉：``cleanup()`` 只释放客户端句柄、不销毁平台箱，退出路径
+        若不 kill，任务 completed/exit0 后台账行永久 running（desired 停在 creating），
+        平台侧箱却已 404。Cube 的 ``cleanup()`` 同样只 ``close()``，因此
+        ``CubeSandboxInstance.__exit__`` 必须继续委托本实现，不得改成只 cleanup；
+        ``tests/runtime/test_cubesandbox.py::TestExitKillConvergence`` 覆盖 Cube 的
+        正常结束 / kill 失败 / 幂等重入三条路径。
+
+        退出路径统一用 ``kill(on_exit=True)``：成功报 killed 并结案本地账本；失败报
+        kill_failed（不再补 running，避免 running→kill_failed 打架写）。
+        """
         if self._sandbox_id and not self._killed:
-            self._report_state(state="running", last_refresh_at=_now_iso())
-        self.cleanup()
+            _killed = False
+            try:
+                _killed = bool(self.kill(on_exit=True))
+            except Exception as _ke:  # noqa: BLE001 - 收尾必须继续走到 cleanup
+                log.warning(f"[{self.provider_name}] kill on exit failed for "
+                            f"{self._sandbox_id}: {_ke}")
+            if not _killed:
+                # 不得伪装 running：平台箱可能仍活，落 kill_failed 交孤儿清扫下轮重试
+                # （kill_failed 在 RECLAIMABLE_SANDBOX_STATES 内，不再是永久 running 行）。
+                self._report_state(state="kill_failed")
+        try:
+            self.cleanup()
+        except Exception as _ce:  # noqa: BLE001 - cleanup 异常不得掩盖任务结果
+            log.warning(f"[{self.provider_name}] cleanup on exit failed: {_ce}")
 
 
     def bind_credential(self, name: str, *, value: str | None = None, vault_ref: str | None = None):
@@ -442,7 +467,17 @@ class CloudSandboxBase:
             log.warning(f"[{self.provider_name}] renewal report abandoned for "
                         f"{self._sandbox_id or '-'}: ledger state={_res.get('state') or '-'}")
 
-    def kill(self) -> bool:
+    def kill(self, *, on_exit: bool = False) -> bool:
+        """销毁平台箱并收敛台账；``on_exit`` 标记调用方是 ``__exit__``。
+
+        - 成功：置 ``_killed``、报 ``killed``、结案本地账本（语义不变）。
+        - 失败：``__exit__`` 调用时这里不再写任何状态，由调用方落 ``kill_failed``；
+          显式 kill（携带 ``on_exit=False``）沿用 P2-6：报 ``running`` 让 idle reaper 扫到。
+        - 已 killed：幂等返回 True，不再打平台——重杀已销毁的箱只会拿到 404，
+          被误判成失败后又把台账写回 running，正是「退出已收敛的行被复活」的来源。
+        """
+        if self._killed:
+            return True
         result = self._do_kill()
         if result:
             self._killed = True
@@ -459,8 +494,11 @@ class CloudSandboxBase:
                 except Exception as _le:  # noqa: BLE001 - 记账失败不影响 kill 结果
                     log.debug(f"[{self.provider_name}] ledger kill write failed: {_le}")
         else:
-            # P2-6 修复：kill 失败时显式报告 state=running，确保 idle reaper 能扫到
-            self._report_state(state="running")
+            # P2-6 修复：kill 失败时显式报告 state=running，确保 idle reaper 能扫到。
+            # 退出路径例外：__exit__ 紧接着会落 kill_failed，这里再补 running 只会
+            # 让台账出现「running → kill_failed」的打架写。
+            if not on_exit:
+                self._report_state(state="running")
         return result
 
     def send_stdin(self, data: str | bytes) -> None:

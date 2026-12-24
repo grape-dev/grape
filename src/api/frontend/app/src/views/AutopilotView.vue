@@ -2936,7 +2936,7 @@ function loadEngines(force) {
   return API()
     .get('/settings/agent-runtimes' + qs)
     .then(function (d) {
-      engines.value = (d.runtimes || d || []).filter((e) => e.status === 'online')
+      engines.value = (d.runtimes || d || []).filter((e) => e.status === 'online' && e.healthy !== false)
       enginesRepoKey = key
       enginesLoaded.value = true
     })

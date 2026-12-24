@@ -54,7 +54,7 @@ class TestQAverdictHeadAnchor(A2AGuardTestBase):
             issue_id="#5", source="a2a", agent_type="qa", summary="A2A: → qa",
             payload={"issue_number": "5", "pr_number": PR,
                      "context": result, "_review_head_sha": HEAD},
-            status="failed", result=result)
+            status="completed", result=result)
 
     def _seed_coding_for_verdict(self, verdict_seq):
         return append_event(

@@ -156,6 +156,11 @@ def _redispatch_self_loop_and_dedup_guards(state):
     # 命中且 event_seq 不同（跨 seq 重放）→ 拒绝重派并回显命中事件 seq（该评论
     # 已有首派事件，重复重派会再次送达同一 Agent 产生重复回执）；同 seq（本事件
     # 自身恢复）放行。无 cid / 非评论事件不拦截。
+    _redispatch_comment_dispatch_guards(state)
+    return False, None
+
+
+def _redispatch_comment_dispatch_guards(state):
     try:
         _evt_type_4088 = state.evt.get("event_type", "") or ""
         from src.domains.runtime.pipeline.event_pipeline import (
@@ -172,10 +177,10 @@ def _redispatch_self_loop_and_dedup_guards(state):
             if isinstance(_pl_4088, dict):
                 from src.kernel.repo_key import parse_repo_key as _prk4088
                 from src.kernel.outbound_ledger import extract_event_content_id as _xid4088
-                from src.domains.runtime.event_store import comment_dispatch_guard_allows_redispatch
                 _prov4088 = _prk4088(state.evt.get("repo_key", "") or "")[0]
                 _cid4088 = _xid4088(_prov4088, _pl_4088)
                 if _cid4088:
+                    from src.domains.runtime.event_store import comment_dispatch_guard_allows_redispatch
                     _gate4088 = comment_dispatch_guard_allows_redispatch(
                         state.evt.get("repo_key", "") or "",
                         state.evt.get("agent_type", "") or "", _cid4088, state.seq)
@@ -187,11 +192,56 @@ def _redispatch_self_loop_and_dedup_guards(state):
                             "message": f"重复评论派发：comment_id={_cid4088} 已有派发事件 "
                                        f"seq={_hit4088}，请改为重派该事件",
                             "idempotent": True, "idempotent_hit_seq": _hit4088})
+                    if _evt_type_4088 == "issue_comment":
+                        from src.domains.runtime.comment_dispatch_ledger import (
+                            canonical_issue_id as _canonical_issue_id,
+                            comment_dispatch_allows_redispatch,
+                            extract_source_comment_id)
+                        _gate_ledger = comment_dispatch_allows_redispatch(
+                            state.evt.get("repo_key", "") or "",
+                            _canonical_issue_id(state.evt.get("issue_id", "") or ""),
+                            state.evt.get("agent_type", "") or "", _cid4088, state.seq,
+                            source_comment_id=extract_source_comment_id(_pl_4088))
+                        if not _gate_ledger.get("allowed"):
+                            _hit_seq = int(_gate_ledger.get("hit_seq") or 0)
+                            _decision = str(_gate_ledger.get("decision") or "dispatched")
+                            _hit_txt = str(_hit_seq) if _hit_seq > 0 else "unknown"
+                            ev.log.info(f"[redispatch] seq={state.seq} blocked: "
+                                        f"comment_id={_cid4088} decision={_decision} "
+                                        f"hit_seq={_hit_txt} (comment dispatch ledger)")
+                            if _decision == "stale":
+                                _newer_cid = str(
+                                    _gate_ledger.get("newer_comment_id")
+                                    or _gate_ledger.get("stale_by_comment_id") or "")
+                                _message = (
+                                    f"旧件重派被拒绝：comment_id={_cid4088} 为同链旧件，"
+                                    f"已有更晚评论 comment_id={_newer_cid or 'unknown'}"
+                                    f"（已派发事件 seq={_hit_txt}）")
+                                _detail = {
+                                    "code": 409, "message": _message,
+                                    "idempotent": True,
+                                    "idempotent_hit_seq": _hit_seq,
+                                    "decision": "stale",
+                                    "newer_comment_id": _newer_cid,
+                                    "stale_by_comment_id": str(
+                                        _gate_ledger.get("stale_by_comment_id")
+                                        or _newer_cid),
+                                }
+                            else:
+                                _message = (
+                                    f"重复评论派发：comment_id={_cid4088} 已有派发事件 "
+                                    f"seq={_hit_txt}，请改为重派该事件")
+                                _detail = {
+                                    "code": 409, "message": _message,
+                                    "idempotent": True,
+                                    "idempotent_hit_seq": _hit_seq,
+                                    "decision": _decision,
+                                }
+                            raise ev.HTTPException(status_code=409, detail=_detail)
     except ev.HTTPException:
         raise
     except Exception as _e4088:
         ev.log.warning(f"[redispatch] comment dispatch guard check failed (allow-through): {_e4088}")
-    return False, None
 
 
 def _redispatch_prepare_replay_task(state):
@@ -256,6 +306,32 @@ def _redispatch_local_only_branch(state):
     if _stopped:
         return True, _value
     return _redispatch_local_only_finish(state)
+
+
+def _redispatch_converge_completed_task(state):
+    """Issue #587：事件仍活跃但关联任务已 completed → 按任务终态收敛，不重建任务。
+
+    重派语义是「重跑」，但已完成任务没有失败工作可重跑；若事件因回报丢失仍卡在
+    pending/running/dispatched，重建新任务会复制已完成的工作并丢失既有 A2A 交棒。
+    此处复用补偿收敛入口（事件置 completed + 释放 event_active_guard），回执标注未重建。
+    """
+    if not state.task_id or str(state.task_status or "") != "completed":
+        return False, None
+    _evt_status = str((state.evt or {}).get("status") or "")
+    if _evt_status not in ("pending", "running", "dispatched"):
+        return False, None
+    from src.domains.runtime.engine.service import converge_event_to_task
+    _conv = converge_event_to_task(state.task_id)
+    if str(_conv.get("status") or "") == "failed":
+        raise ev.HTTPException(status_code=500, detail={"code": 500,
+            "message": f"重派收敛失败：事件 {state.seq} 仍未终态（关联任务已完成）"})
+    _after = str(_conv.get("event_status_after") or "completed")
+    ev.log.info(f"[redispatch] seq={state.seq} task={state.task_id} already completed; "
+                f"converged event -> {_after} (no task rebuild)")
+    return True, ev._redispatch_success(
+        state.task_id, state.seq,
+        note=f"事件关联任务已完成（{state.task_id}），按任务终态收敛为 {_after}，未重建任务",
+        event_status=_after)
 
 
 def _redispatch_task_dispatch(state):
@@ -358,7 +434,7 @@ def _redispatch_local_only_prepare(state):
             clq.execute(
                 "UPDATE agent_tasks SET runtime_id=?, started_at=NULL, completed_at=NULL, exit_code=NULL "
                 "WHERE id=? AND status='queued'",
-                (state._orig_rid, state.task_id))
+                (int(state._orig_rid or 0), state.task_id))
             _lq_reused = clq.rowcount > 0
             if _lq_reused:
                 ev._apply_refreshed_binding_to_row(clq, state.task_id, state.old, state._binding_info)
@@ -529,6 +605,50 @@ def _redispatch_running_plugin_mode(state):
     return False, None
 
 
+
+def _first_claimable_engine(cursor, rows):
+    """重派选引擎与认领闸门同尺：跳过 backend/session/执行器/容量被拒的候选。
+
+    原来的 ``WHERE status='online' AND healthy=1`` 只看两列，会把 backend_status
+    =unavailable（熔断未到期）、session 通道熔断或 provider 容量满的引擎钉给任务，
+    而 claim 侧必然拒领 → 任务卡死到 stale。这里按 claim 的同一 helper 过滤。
+    """
+    from src.domains.runtime.engine.claim_gate import engine_claim_block, runtime_probe_states
+    from src.kernel.config import log
+    _rows = list(rows or [])
+    _ids = []
+    for row in _rows:
+        try:
+            _ids.append(int(row[0]))
+        except (TypeError, ValueError):
+            log.debug(f"[redispatch] skip non-numeric engine candidate id {row[0]!r}")
+            continue
+    try:
+        _states = runtime_probe_states(cursor, _ids)
+    except Exception as e:  # noqa: BLE001 - 批量预取失败回落候选内单读
+        log.debug(f"[redispatch] batch engine state prefetch failed: {e}")
+        _states = {}
+    _cap_cache: dict = {}
+    for row in _rows:
+        try:
+            _rid = int(row[0])
+        except (TypeError, ValueError):
+            log.debug(f"[redispatch] skip non-numeric engine candidate id {row[0]!r}")
+            continue
+        try:
+            block = engine_claim_block(
+                cursor, _rid, include_worker=False, state=_states.get(_rid),
+                capacity_cache=_cap_cache)
+        except Exception as e:  # noqa: BLE001 - 单候选判定异常跳过，不影响其它候选
+            log.debug(f"[redispatch] engine gate check failed for {row[0]}: {e}")
+            continue
+        if block.allowed:
+            return row
+        log.info(f"[redispatch] engine {row[0]} not claimable ({block.reason}); "
+                 f"try next candidate")
+    return None
+
+
 def _redispatch_running_plugin_switch(state):
 
     _frk2 = _hide_local_engine = _json_pe = _new_rid = _new_rid_row = _old_rid_row = _ph = _pool_eids = None
@@ -605,10 +725,10 @@ def _redispatch_running_plugin_switch(state):
                         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                         "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
                         + _scope_extra +
-                        " ORDER BY ar.busy_slots ASC LIMIT 1",
+                        " ORDER BY ar.busy_slots ASC LIMIT 12",
                         (_ptag, *_scope_params)
                     )
-                    _new_rid_row = c2.fetchone()
+                    _new_rid_row = _first_claimable_engine(c2, c2.fetchall() or [])
                     if not _new_rid_row and not _hide_local_engine:
                         # No remote engine with this tag, try local direct
                         # （Issue #5294：开关开启时不回退本机直连——见下方 else）
@@ -619,13 +739,13 @@ def _redispatch_running_plugin_switch(state):
                             "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                             "WHERE ar.status='online' AND ar.healthy=1"
                             + _scope_extra +
-                            " ORDER BY ar.busy_slots ASC LIMIT 1",
+                            " ORDER BY ar.busy_slots ASC LIMIT 12",
                             (_ptag, *_scope_params)
                         )
-                        _new_rid_row = c2.fetchone()
+                        _new_rid_row = _first_claimable_engine(c2, c2.fetchall() or [])
                     if _new_rid_row:
                         _new_rid = _new_rid_row[0]
-                        c2.execute("UPDATE agent_tasks SET runtime_id=? WHERE id=?", (_new_rid, state.task_id))
+                        c2.execute("UPDATE agent_tasks SET runtime_id=? WHERE id=?", (int(_new_rid or 0), state.task_id))
                         ev.log.info(f"[redispatch] seq={state.seq} plugin: reassigned task {state.task_id} to rid={_new_rid} (tag={_ptag})")
                     else:
                         c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (state.task_id,))
@@ -777,10 +897,10 @@ def _redispatch_queued_task_reuse_rebind(state):
                     "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                     "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
                     + _q_scope_extra +
-                    " ORDER BY ar.busy_slots ASC LIMIT 1",
+                    " ORDER BY ar.busy_slots ASC LIMIT 12",
                     (state.old.get("pool_tag"), *_q_scope_params)
                 )
-                _q_row = cq.fetchone()
+                _q_row = _first_claimable_engine(cq, cq.fetchall() or [])
                 if not _q_row and not state._q_hide_local:
                     # Issue #5294：开关开启时不回退本机直连（远端无候选即 engine_unavailable）
                     cq.execute(
@@ -790,10 +910,10 @@ def _redispatch_queued_task_reuse_rebind(state):
                         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                         "WHERE ar.status='online' AND ar.healthy=1"
                         + _q_scope_extra +
-                        " ORDER BY ar.busy_slots ASC LIMIT 1",
+                        " ORDER BY ar.busy_slots ASC LIMIT 12",
                         (state.old.get("pool_tag"), *_q_scope_params)
                     )
-                    _q_row = cq.fetchone()
+                    _q_row = _first_claimable_engine(cq, cq.fetchall() or [])
             if _q_row:
                 state._q_rid = _q_row[0]
             else:
@@ -834,7 +954,7 @@ def _redispatch_queued_task_reuse_rebind(state):
         cq.execute(
             "UPDATE agent_tasks SET runtime_id=?, started_at=NULL, completed_at=NULL, exit_code=NULL "
             "WHERE id=? AND status='queued'",
-            (state._q_rid, state.task_id))
+            (int(state._q_rid or 0), state.task_id))
         _q_reused = cq.rowcount > 0
         if _q_reused:
             ev._apply_refreshed_binding_to_row(cq, state.task_id, state.old, state._binding_info)
@@ -1309,6 +1429,7 @@ REDISPATCH_EVENT_STAGE_FUNCS = (
     _redispatch_self_loop_and_dedup_guards,
     _redispatch_prepare_replay_task,
     _redispatch_local_only_branch,
+    _redispatch_converge_completed_task,
     _redispatch_task_dispatch,
     _redispatch_finalize,
 )

@@ -16,6 +16,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.issue_ident import native_issue_number
 from src.kernel.lock import acquire_lock, release_lock
 from src.kernel.owner_db import db_pair
+from src.domains.runtime.db_read import runtime_read_cursor as _takeover_read_cursor
 db, db_lock = db_pair("runtime")
 ST_ACTIVE = "active"
 ST_FINISHED = "finished"
@@ -382,44 +383,82 @@ def active_takeover_in_repo(repo_key: str) -> dict | None:
         return None
 
 
+def _normalize_takeover_targets(sessions):
+    resolved = []
+    pairs = []
+    for sess in sessions:
+        if not sess:
+            resolved.append(None)
+            continue
+        repo_key = str(sess.get("repo_key") or "")
+        issue_id = str(sess.get("issue_id") or "")
+        try:
+            event_seq = int(sess.get("event_seq") or 0)
+        except (TypeError, ValueError):
+            event_seq = 0
+        if not repo_key or not issue_id:
+            resolved.append(None)
+            continue
+        if not issue_id.startswith("#"):
+            issue_id = f"#{issue_id}"
+        resolved.append((repo_key, issue_id, event_seq))
+        if (repo_key, issue_id) not in pairs:
+            pairs.append((repo_key, issue_id))
+    return resolved, pairs
+
+
+def _load_takeover_skip_sources(pairs):
+    pair_sql = " OR ".join("(repo_key=? AND issue_id=?)" for _ in pairs)
+    pair_params = [value for pair in pairs for value in pair]
+    boundaries: dict[tuple[str, str], list[int]] = {}
+    skipped: dict[tuple[str, str], list[int]] = {}
+    with _takeover_read_cursor() as c:
+        c.execute(
+            f"SELECT repo_key, issue_id, event_seq FROM takeover_sessions WHERE {pair_sql}",
+            tuple(pair_params))
+        for repo_key, issue_id, seq in c.fetchall():
+            boundaries.setdefault((repo_key, issue_id), []).append(int(seq or 0))
+        c.execute(
+            f"SELECT repo_key, issue_id, seq FROM events WHERE status='skipped_takeover' "
+            f"AND ({pair_sql}) ORDER BY seq",
+            tuple(pair_params))
+        for repo_key, issue_id, seq in c.fetchall():
+            skipped.setdefault((repo_key, issue_id), []).append(int(seq))
+    return boundaries, skipped
+
+
+def _count_target_skips(resolved, boundaries, skipped):
+    counts = [0] * len(resolved)
+    for idx, item in enumerate(resolved):
+        if not item:
+            continue
+        repo_key, issue_id, event_seq = item
+        next_values = [seq for seq in boundaries.get((repo_key, issue_id), []) if seq > event_seq]
+        next_seq = min(next_values) if next_values else 0
+        total = 0
+        for seq in skipped.get((repo_key, issue_id), []):
+            if seq > event_seq and (next_seq == 0 or seq < next_seq):
+                total += 1
+        counts[idx] = total
+    return counts
+
+
+def skipped_dispatch_counts(sessions: list[dict | None]) -> list[int]:
+    resolved, pairs = _normalize_takeover_targets(sessions)
+    if not pairs:
+        return [0] * len(sessions)
+    try:
+        boundaries, skipped = _load_takeover_skip_sources(pairs)
+    except Exception as e:
+        log.warning(f"takeover: count skipped dispatches failed: {e}")
+        return [0] * len(sessions)
+    return _count_target_skips(resolved, boundaries, skipped)
+
+
 def skipped_dispatch_count(sess: dict | None) -> int:
     if not sess:
         return 0
-    repo_key = str(sess.get("repo_key") or "")
-    issue_id = str(sess.get("issue_id") or "")
-    event_seq = int(sess.get("event_seq") or 0)
-    if not repo_key or not issue_id:
-        return 0
-    if not issue_id.startswith("#"):
-        issue_id = f"#{issue_id}"
-    next_seq = 0
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT MIN(event_seq) FROM takeover_sessions "
-                "WHERE repo_key=? AND issue_id=? AND event_seq>?",
-                (repo_key, issue_id, event_seq),
-            )
-            row = c.fetchone()
-            next_seq = int(row[0] or 0) if row else 0
-    except Exception as e:
-        log.warning(f"takeover: query next takeover boundary failed: {e}")
-    sql = ("SELECT COUNT(*) FROM events WHERE repo_key=? AND issue_id=? "
-           "AND status='skipped_takeover' AND seq>?")
-    params: list[Any] = [repo_key, issue_id, event_seq]
-    if next_seq > 0:
-        sql += " AND seq<?"
-        params.append(next_seq)
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(sql, params)
-            row = c.fetchone()
-            return int(row[0] or 0) if row else 0
-    except Exception as e:
-        log.warning(f"takeover: count skipped dispatches failed: {e}")
-        return 0
+    return skipped_dispatch_counts([sess])[0]
 
 
 def skipped_dispatch_message(count: int) -> str:
@@ -453,8 +492,7 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active",
             db.commit()
     except Exception as e:
         log.warning(f"takeover: expire stale sessions failed: {e}")
-    with db_lock:
-        c = db.cursor()
+    with _takeover_read_cursor() as c:
         c.execute(sql, args)
         return [_row_dict(c, r) for r in c.fetchall()]
 

@@ -12,7 +12,8 @@ except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存�
     _pb = None
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.pipeline import scene_cache as _scene_cache
-from src.domains.runtime.developer_commands import command_action, parse_developer_command
+from src.domains.runtime.developer_commands import (
+    command_action, is_report_comment, parse_developer_command)
 from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
     GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
@@ -106,6 +107,7 @@ _rt_db = _DomainDbProxy()
 from src.domains.runtime.vcs.adapter import normalize_event, get_event_header
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription as _pr_update_triggers_subscription
 from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES, ISSUE_CLOSED
+from src.api.event_rule import detect_agent_self_comment, extract_comment_author
 from src.domains.runtime.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
@@ -292,7 +294,6 @@ def _note_self_dispatch_reason(repo_key: str, event_type: str, payload: dict,
     if "<!-- grape-auto-comment -->" in _comment_note_text(payload):
         return "system_auto_comment"
     try:
-        from src.api.event_rule import detect_agent_self_comment, extract_comment_author
         _author = extract_comment_author(payload)
         if _author:
             _bots = {str(u) for u in (bot_usernames or []) if u}
@@ -677,6 +678,107 @@ def _check_session_active(repo_key: str) -> bool:
 def check_developer_command(note_content: str) -> bool:
     """评论正文是否是一条开发者指令（判定口径见 developer_commands）。"""
     return bool(parse_developer_command(note_content))
+
+
+_DEVELOPER_COMMAND_TRACES = {
+    "confirm_done": "已识别为 /done 指令并执行：本 Issue 进入完成态。"
+                    "如为误判，请在本 Issue 评论说明，我们会重新打开。",
+    "cancel_task": "已识别为 /cancel 指令并执行：本 Issue 的任务已取消。",
+    "cancel_task_noop": "已识别为 /cancel 指令：本 Issue 当前无需取消。",
+    "resume_task": "已识别为 /resume 指令并执行：本 Issue 的任务已恢复。",
+    "resume_task_noop": "已识别为 /resume 指令：本 Issue 当前不处于可恢复状态。",
+    "resume_task_dispatch_failed": "已识别为 /resume 指令：本 Issue 已恢复，但续派失败，请检查流水线。",
+}
+
+
+def _trace_developer_command(repo_key: str, issue_number, trace_key: str) -> bool:
+    body = _DEVELOPER_COMMAND_TRACES.get(trace_key)
+    if not body:
+        return False
+    try:
+        from src.kernel.repo_key import from_repo_key
+        _post_issue_comment_ledgered(
+            from_repo_key(repo_key), issue_number, body, "", repo_key=repo_key)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Pipeline: developer command trace comment failed: {e}")
+        return False
+
+
+def _handle_issue_comment_developer_command(state) -> bool:
+    if not is_native_issue_ident(state._issue_num):
+        return False
+    bot_usernames = set(state._bot_usernames_early or ())
+    if not bot_usernames:
+        _resolved_bot = _resolve_bot_username(state.repo_key)
+        if _resolved_bot:
+            bot_usernames.add(_resolved_bot)
+    command = parse_developer_command(state._note, bot_usernames=bot_usernames)
+    if not command:
+        return False
+    try:
+        from src.domains.runtime.issues_center import _get_issue_title
+        issue_title = _get_issue_title(
+            state.repo_key, native_issue_number(state._issue_num)) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Pipeline: issue title resolve failed for command check: {e}")
+        issue_title = ""
+    if is_report_comment(state._note, issue_title):
+        command = parse_developer_command(
+            state._note, bot_usernames=bot_usernames, require_mention=True)
+        if not command:
+            log.info(f"Pipeline: issue #{state._issue_num} report comment exempt from "
+                     f"developer command parsing")
+            return False
+    action = command_action(command)
+    state._dev_cmd = command
+    state._dev_action = action
+    if not action:
+        return False
+    issue_number = native_issue_number(state._issue_num)
+    state._issue_num_int = issue_number
+    from src.domains.runtime.event_store import append_skipped_event
+    if action == "confirm_done":
+        from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+        _trace_developer_command(state.repo_key, issue_number, "confirm_done")
+        confirm_issue_done(state.repo_key, issue_number, confirmed_by="issue_comment",
+                           extra_statuses=CONFIRMABLE_ISSUE_STATUSES,
+                           skip_stage_if_no_change=True)
+        log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
+        append_skipped_event(state.repo_key, state.event_type, "user_confirm_done",
+                             issue_id=f"#{issue_number}")
+        return True
+    if action == "cancel_task":
+        from src.domains.runtime.issues_center import cancel_issue_task
+        affected = cancel_issue_task(state.repo_key, issue_number)
+        _trace_developer_command(state.repo_key, issue_number,
+                                 "cancel_task" if affected else "cancel_task_noop")
+        log.info(f"Issue #{state._issue_num} cancelled via issue comment: affected={affected}")
+        append_skipped_event(state.repo_key, state.event_type, "user_cancel",
+                             issue_id=f"#{issue_number}")
+        return True
+    if action == "resume_task":
+        from src.domains.runtime.issue_resume import issue_resume_core
+        resumed = issue_resume_core(state.repo_key, issue_number)
+        log.info(f"Issue #{state._issue_num} resume via issue comment: "
+                 f"affected={resumed.get('affected')} "
+                 f"stage={resumed.get('resume_stage') or '-'} "
+                 f"dispatch={resumed.get('dispatch')} replayed={resumed.get('replayed')}")
+        if resumed.get("affected"):
+            if resumed.get("dispatch") == "failed":
+                trace_key = "resume_task_dispatch_failed"
+                reason = "user_resume_dispatch_failed"
+            else:
+                trace_key = "resume_task"
+                reason = "user_resume"
+        else:
+            trace_key = "resume_task_noop"
+            reason = "user_resume_noop"
+        _trace_developer_command(state.repo_key, issue_number, trace_key)
+        append_skipped_event(state.repo_key, state.event_type, reason,
+                             issue_id=f"#{issue_number}")
+        return True
+    return False
 
 
 def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: str) -> bool:
@@ -1974,6 +2076,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _inject_qa_action_env(_snapshot_env, agent_type, _direct_event_type, evt)
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
             _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
@@ -2297,7 +2400,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                   exc_info=True)
 
 
-def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
+def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None,
+                        failure_category=None):
     """direct 执行完成后更新 agent_tasks 状态（通过 event_seq 反查）。
 
     Issue #494：失败时 errors（JSON 字符串）合并写入——旧路径不写 errors，
@@ -2307,6 +2411,8 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
         from datetime import datetime, timezone
         with db_lock:
             c = _rt_db.cursor()
+            _cat_sql = ", failure_category=?" if failure_category is not None else ""
+            _cat_vals = (failure_category,) if failure_category is not None else ()
             if errors is not None:
                 c.execute(
                     "SELECT errors FROM agent_tasks WHERE event_seq=? "
@@ -2337,17 +2443,19 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
                         _merged.append(_e)
                 c.execute(
                     "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, "
-                    "completed_at=?, errors=? "
-                    "WHERE event_seq=? AND status IN ('queued','running','dispatched')",
+                    "completed_at=?, errors=?" + _cat_sql +
+                    " WHERE event_seq=? AND status IN ('queued','running','dispatched')",
                     (status, exit_code, result_text or "",
                      datetime.now(timezone.utc).isoformat(),
-                     json.dumps(_merged) if _merged else errors, seq)
+                     json.dumps(_merged) if _merged else errors, *_cat_vals, seq)
                 )
             else:
                 c.execute(
-                    "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, completed_at=? "
-                    "WHERE event_seq=? AND status IN ('queued','running','dispatched')",
-                    (status, exit_code, result_text or "", datetime.now(timezone.utc).isoformat(), seq)
+                    "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, completed_at=?"
+                    + _cat_sql +
+                    " WHERE event_seq=? AND status IN ('queued','running','dispatched')",
+                    (status, exit_code, result_text or "",
+                     datetime.now(timezone.utc).isoformat(), *_cat_vals, seq)
                 )
             _rt_db.commit()
     except Exception as e:
@@ -4699,7 +4807,8 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
                                _qa_sid, _qa_skill_path, _engine_id, _pseudo_id,
                                pool_engine_ids=_pool_ids or "", user_id=_sub_uid,
                                pool_selector=_pool_sel, pool_engine_source=_pool_src,
-                               pool_explicit=_gp.get("pool_explicit", 0))
+                               pool_explicit=_gp.get("pool_explicit", 0),
+                               card_retry_bypass=True)
 
         from src.domains.runtime.event_store import update_event_status
         update_event_status(seq, "running")
@@ -5540,6 +5649,15 @@ def _stage_normalize(state):
             state.evt["repository"] = from_repo_key(state.repo_key)
     except Exception as e:
         log.warning(f"run_pipeline canonicalize repo_key failed (repo_key={state.repo_key!r}): {e}")
+    if state.replay and state.repo_key_override and not state.evt.get("repository"):
+        # 重派回放：事件行已带权威 repo_key，但历史 raw payload 可能缺 repository。
+        # 不补会让 run_pipeline 在路由前直接 skip（repository=''），重派空转无派发。
+        try:
+            _bare = from_repo_key(state.repo_key)
+            if _bare and "/" in _bare:
+                state.evt["repository"] = _bare
+        except Exception as _rbe:
+            log.warning(f"run_pipeline replay repository fill failed: {_rbe}")
     if not _normalize_account(state.account):
         state.evt["account"] = resolve_actor_account(state.evt, state.repo_key)
     state.event_type = state.evt.get("type", "unknown")
@@ -5694,6 +5812,31 @@ def _stage_admit(state):
         state._bot_usernames_early = get_all_bot_usernames()
     state._is_bot_actor = state.actor in state._bot_usernames_early if state.actor else False
 
+    if state.event_type == "issue_comment":
+        try:
+            from src.domains.runtime.comment_dispatch_ledger import (
+                canonical_issue_id, comment_created_ts, extract_source_comment_id,
+                is_chain_terminal_comment, observe_comment)
+            _ob_payload = state.evt.get("payload", {}) or {}
+            _ob_cid = ""
+            try:
+                from src.kernel.repo_key import parse_repo_key as _ob_parse_repo
+                from src.kernel.outbound_ledger import (
+                    extract_event_content_id as _ob_extract_cid)
+                _ob_cid = _ob_extract_cid(_ob_parse_repo(state.repo_key)[0], _ob_payload)
+            except Exception as _ob_ce:
+                log.warning(f"Pipeline: comment ledger id resolve failed: {_ob_ce}")
+            if _ob_cid:
+                observe_comment(
+                    state.repo_key, canonical_issue_id(state._pre_issue_id), _ob_cid,
+                    source_comment_id=extract_source_comment_id(_ob_payload),
+                    comment_ts=comment_created_ts(_ob_payload),
+                    author=extract_comment_author(_ob_payload),
+                    chain_terminal=is_chain_terminal_comment(
+                        _comment_note_text(_ob_payload)))
+        except Exception as _ob_e:  # noqa: BLE001
+            log.warning(f"Pipeline: comment ledger observe failed (allow): {_ob_e}")
+
     if state.event_type == "pull_request_merged" and state._pre_issue_id \
             and is_actionable_issue_number(str(state._pre_issue_id).lstrip("#")):
         try:
@@ -5818,46 +5961,16 @@ def _stage_admit(state):
             state._oa = state._payload.get("object_attributes", {}) or {}
             state._note = str(state._oa.get("note") or (state._payload.get("comment") or {}).get("body") or state._payload.get("body") or "")
 
-            state._dev_cmd = parse_developer_command(state._note)
-            state._dev_action = command_action(state._dev_cmd)
             state._issue_num = ""
             try:
                 state._issue_num = _comment_issue_ident(state._payload)
             except Exception as _swallow_e:
                 log.warning(f"_stage_admit: swallowed exception: {_swallow_e}")
                 _record_swallowed("event_pipeline._stage_admit")
-            if is_native_issue_ident(state._issue_num):
-                state._issue_num_int = native_issue_number(state._issue_num)
-                if state._dev_action == "confirm_done":
-                    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
-                    confirm_issue_done(state.repo_key, state._issue_num_int, confirmed_by="issue_comment",
-                                       extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
-                    log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(state.repo_key, state.event_type, "user_confirm_done")
-                    return _PIPELINE_STOP, state
-                elif state._dev_action == "cancel_task":
-                    from src.domains.runtime.issues_center import cancel_issue_task
-                    cancel_issue_task(state.repo_key, state._issue_num_int)
-                    log.info(f"Issue #{state._issue_num} cancelled via issue comment")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(state.repo_key, state.event_type, "user_cancel")
-                    return _PIPELINE_STOP, state
-                elif state._dev_action == "resume_task":
-                    from src.domains.runtime.issue_resume import issue_resume_core
-                    state._res = issue_resume_core(state.repo_key, state._issue_num_int)
-                    log.info(f"Issue #{state._issue_num} resume via issue comment: "
-                             f"affected={state._res.get('affected')} "
-                             f"stage={state._res.get('resume_stage') or '-'} "
-                             f"dispatch={state._res.get('dispatch')} replayed={state._res.get('replayed')}")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    if state._res.get("affected"):
-                        state._reason = ("user_resume_dispatch_failed"
-                                   if state._res.get("dispatch") == "failed" else "user_resume")
-                    else:
-                        state._reason = "user_resume_noop"
-                    append_skipped_event(state.repo_key, state.event_type, state._reason)
-                    return _PIPELINE_STOP, state
+            state._dev_cmd = ""
+            state._dev_action = ""
+            if _handle_issue_comment_developer_command(state):
+                return _PIPELINE_STOP, state
             if state.event_type == "issue_comment" and is_actionable_issue_number(state._issue_num):
                 state._resumed, state._selection = _resume_issue_from_waiting_reply(
                     state.repo_key, state._issue_num, state._note)
@@ -5906,6 +6019,23 @@ def _stage_admit_2(state):
                     state.result["skipped"] = "issue_terminal_pending"
                     log.info(f"Pipeline: issue_comment pending replay recorded repo={state.repo_key} "
                              f"issue={state._pre_issue_id} status={state._tc_status} seq={state.result['seq']}")
+                    # failed 是平台/环境侧失败，用户追评即最合理的重试信号；
+                    # 按 failure_info 分型后自动恢复一次，业务侧失败落人工可见提示。
+                    # cancelled 维持原状（用户主动叫停，不自动恢复）。
+                    if state._tc_status == "failed":
+                        try:
+                            from src.domains.runtime.engine.terminal_failed_recovery import (
+                                recover_failed_issue_from_comment,
+                            )
+                            _tfr = recover_failed_issue_from_comment(
+                                state.repo_key, state._pre_issue_id)
+                            log.info(f"Pipeline: failed terminal comment triage repo={state.repo_key} "
+                                     f"issue={state._pre_issue_id} action={_tfr.get('action')} "
+                                     f"retryable={(_tfr.get('triage') or {}).get('retryable')}")
+                        except Exception as _tfr_e:
+                            log.warning(f"Pipeline: failed terminal comment recovery failed "
+                                        f"repo={state.repo_key} issue={state._pre_issue_id} "
+                                        f"(pending only): {_tfr_e}")
                     return _PIPELINE_STOP, state
         except Exception as _tc_e:
             log.warning(f"Pipeline: issue terminal pending guard failed (allow-through): {_tc_e}")
@@ -7115,6 +7245,62 @@ def _stage_dispatch_2(state):
     if _skip_dispatch_for_takeover(state.repo_key, state.seq, state.issue_id, state.agent_type):
         state.result["skipped"] = "already_taken_over"
         return _PIPELINE_STOP, state
+    if state.event_type == "issue_comment" and state._comment_cid and state.seq > 0 and state.agent_type:
+        try:
+            from src.domains.runtime.comment_dispatch_ledger import (
+                DUPLICATE_REASON as _LD_DUPLICATE_REASON,
+                STALE_REASON,
+                canonical_issue_id as _ld_canonical_issue,
+                claim_comment_dispatch as _ld_claim,
+                comment_created_ts as _ld_created_ts,
+                extract_source_comment_id as _ld_source_cid,
+                is_chain_terminal_comment as _ld_terminal)
+            _ld_payload = state.evt.get("payload", {}) or {}
+            _ld_issue = _ld_canonical_issue(state.issue_id)
+            _ld_kind, _ld_info = _ld_claim(
+                state.repo_key, _ld_issue, state.agent_type, state._comment_cid, state.seq,
+                source_comment_id=_ld_source_cid(_ld_payload),
+                comment_ts=_ld_created_ts(_ld_payload),
+                author=extract_comment_author(_ld_payload),
+                chain_terminal=_ld_terminal(_comment_note_text(_ld_payload)))
+            if _ld_kind in ("duplicate", "stale"):
+                from src.domains.runtime.event_store import (
+                    append_skipped_event as _ld_append_skip,
+                    mark_comment_dispatch_skipped as _ld_mark_skip)
+                _ld_reason = (STALE_REASON if _ld_kind == "stale"
+                              else _LD_DUPLICATE_REASON)
+                _ld_hit_seq = int((_ld_info or {}).get("event_seq") or 0)
+                _ld_hit_txt = str(_ld_hit_seq) if _ld_hit_seq > 0 else "unknown"
+                if _ld_kind == "stale":
+                    _ld_note = (f"{STALE_REASON}（comment_id={state._comment_cid} 为旧件，"
+                                f"同链已有更晚评论 comment_id="
+                                f"{(_ld_info or {}).get('comment_id') or '?'}，"
+                                f"本事件 seq={state.seq} 不再派发）")
+                    _ld_detail = (f"comment_id={state._comment_cid} decision=stale "
+                                  f"newer_comment_id="
+                                  f"{(_ld_info or {}).get('comment_id') or '?'} "
+                                  f"idempotent_hit_seq={_ld_hit_txt} "
+                                  f"event_seq={state.seq}")
+                else:
+                    _ld_note = (f"{_LD_DUPLICATE_REASON}（comment_id="
+                                f"{state._comment_cid} 已派发，命中事件 seq={_ld_hit_txt}，"
+                                f"本事件 seq={state.seq} 不再新建任务段）")
+                    _ld_detail = (f"comment_id={state._comment_cid} decision=duplicate "
+                                  f"idempotent_hit_seq={_ld_hit_txt} event_seq={state.seq}")
+                _ld_mark_skip(state.seq, _ld_note)
+                _ld_append_skip(state.repo_key, state.event_type, _ld_reason, detail=_ld_detail,
+                                issue_id=_ld_issue)
+                state.result["skipped"] = _ld_reason
+                state.result["idempotent"] = True
+                if _ld_hit_seq > 0:
+                    state.result["idempotent_hit_seq"] = _ld_hit_seq
+                log.info(f"Pipeline: comment dispatch ledger skip — issue={state.issue_id} "
+                         f"comment={state._comment_cid} decision={_ld_kind} "
+                         f"hit_seq={_ld_hit_txt} event_seq={state.seq}")
+                return _PIPELINE_STOP, state
+        except Exception as _ld_e:  # noqa: BLE001
+            log.warning(f"Pipeline: comment dispatch ledger check failed (allow): {_ld_e}")
+
     if state.event_type in _COMMENT_EVENT_TYPES and state.seq > 0 and state.agent_type:
         try:
             import hashlib as _hashlib5480
@@ -9144,6 +9330,237 @@ def _prompt_build_failure_fields(repo_key, seq, issue_id, agent_type, evt, e):
     }
 
 
+def _is_pr_sub_card_node(issue_id, evt) -> bool:
+    """本次派发是否落在 PR 订阅卡片节点（伪卡片或带订阅场景上下文的卡片）。"""
+    _iid = str(issue_id or (evt or {}).get("issue_id") or "").strip()
+    if _iid.startswith("#pr_"):
+        return True
+    return bool(str((evt or {}).get("_pr_sub_scene_id") or "").strip())
+
+
+_CARD_NODE_TERMINAL_STATUSES = ("failed", "timeout", "completed", "cancelled", "superseded")
+
+
+def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq, window=None):
+    """取同卡片同节点在当前事件之前（``seq <``）的节点终态行，供连败现算。
+
+    扫描窗口内只允许真实节点行（:func:`card_node_retry.node_rows_filter`）：拦截行与
+    回执行不占窗口，否则持续拦截会把真实失败行挤出去、连败归零后熔断失效。
+    """
+    if not repo_key or not card_id or not agent_type:
+        return []
+    from src.domains.runtime.pipeline import card_node_retry as _cnr
+    _window = int(window or _cnr.scan_window(_cnr.retry_limit()))
+    _node_filter, _node_params = _cnr.node_rows_filter()
+    try:
+        _ph = ",".join("?" for _ in _CARD_NODE_TERMINAL_STATUSES)
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT seq, status, failure_info, completed_at, event_type FROM events "
+                "WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq<? "
+                f"AND status IN ({_ph}) AND {_node_filter} "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, card_id, agent_type, int(before_seq or 0))
+                + tuple(_CARD_NODE_TERMINAL_STATUSES)
+                + _node_params
+                + (_window,))
+            return [{"seq": r[0], "status": r[1] or "", "failure_info": r[2] or "",
+                     "completed_at": r[3] or "", "event_type": r[4] or ""}
+                    for r in c.fetchall()]
+    except Exception as e:
+        log.warning(f"Pipeline: card node retry account read failed seq={before_seq} "
+                    f"card={card_id} node={agent_type}: {e}")
+        return []
+
+
+def _declare_circuit_awaiting_input(repo_key, card_id, text) -> None:
+    """熔断的真实卡片落 ``awaiting_input``（伪卡片没有 issue 行，状态由事件流承载）。
+
+    上一次节点失败已把需求置 failed，而 ``awaiting_input`` 只接受 active/processing；
+    因此先把 failed 恢复为 processing，再交给 ``awaiting_input``。
+    """
+    _cid = str(card_id or "")
+    if not _cid or _cid.startswith("#pr_"):
+        return
+    try:
+        _num = int(_cid.lstrip("#") or 0)
+    except ValueError:
+        _num = 0
+    if _num <= 0:
+        return
+    try:
+        from src.domains.runtime.issues_center import (
+            declare_issue_awaiting_input, resume_issue_from_failed)
+        resume_issue_from_failed(repo_key, _num)
+        _res = declare_issue_awaiting_input(repo_key, _num, questions=text)
+        if not _res.get("changed") and _res.get("reason") not in ("", "already_awaiting_input"):
+            log.warning(f"Pipeline: card node circuit awaiting_input skipped card={card_id} "
+                        f"reason={_res.get('reason')}")
+    except Exception as e:
+        log.warning(f"Pipeline: card node circuit awaiting_input failed card={card_id}: {e}")
+
+
+def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision):
+    """被有界重试拦下的那次派发：等待人工恢复 + 事件收口 + 可见回执。
+
+    拦下的事件本身带 ``CARD_RETRY_*`` 失败类别，计数侧按 error_code 排除它——否则
+    「没派发」会被当成又一次失败，把连败链越推越长。
+
+    人工恢复入口必须先于事件收口：收口会把需求置 failed，之后再落 ``awaiting_input``
+    就不可迁移（failed 不在 active/processing 之内）。
+    """
+    from src.domains.runtime.pipeline import card_node_retry as _cnr
+    _circuit = bool(decision.get("circuit"))
+    _code = (_cnr.GATE_ERROR_CODE_CIRCUIT if _circuit
+             else _cnr.GATE_ERROR_CODE_BACKOFF)
+    _text = _cnr.rejection_text(card_id, agent_type, decision)
+    _info = {
+        "error_code": _code,
+        "phase": "dispatch_gate",
+        "recovery": (f"consecutive_failures={int(decision.get('consecutive') or 0)} "
+                     f"limit={int(decision.get('limit') or 0)} "
+                     f"retry_after_seconds={int(decision.get('retry_after_seconds') or 0)} "
+                     f"backoff_until={str(decision.get('backoff_until') or '') or '-'} "
+                     f"last_error_code={str(decision.get('last_error_code') or '') or '-'}"),
+    }
+    if _circuit:
+        _declare_circuit_awaiting_input(repo_key, card_id, _text)
+    try:
+        from src.domains.runtime.event_store import update_event_status
+        update_event_status(seq, "failed", result=_text, failure_info=_info,
+                            repo_key=repo_key, issue_id=card_id)
+    except Exception as e:
+        log.warning(f"Pipeline: card node retry gate close event failed seq={seq}: {e}")
+    try:
+        from src.domains.runtime.pipeline_failure_notify import record_terminal_receipt
+        record_terminal_receipt(repo_key, card_id, agent_type, seq, kind="failed", reason=_text)
+    except Exception as e:
+        log.warning(f"Pipeline: card node retry gate receipt failed seq={seq}: {e}")
+    log.error(
+        f"Pipeline: card node retry gate blocked seq={seq} card={card_id} "
+        f"node={agent_type} reason={decision.get('reason')} "
+        f"consecutive_failures={decision.get('consecutive')} "
+        f"limit={decision.get('limit')} "
+        f"retry_after_seconds={decision.get('retry_after_seconds')} "
+        f"last_error_code={decision.get('last_error_code') or '-'}")
+
+
+def _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt):
+    """派发前的有界重试判定：``None`` = 放行，否则是这次拦截的结论。
+
+    只作用于 PR 订阅卡片节点：其它域的失败记账（autopilot 执行重试）有自己的状态机，
+    不在此叠加。判定异常按放行处理——门禁自身故障不得阻断正常派发。
+    """
+    try:
+        from src.domains.runtime.pipeline import card_node_retry as _cnr
+        card_id = str(issue_id or (evt or {}).get("issue_id") or "").strip()
+        if not card_id or not _is_pr_sub_card_node(card_id, evt):
+            return None
+        _limit = _cnr.retry_limit()
+        if _limit <= 0:
+            return None
+        account = _cnr.account_from_rows(_card_node_failure_rows(
+            repo_key, card_id, agent_type, seq, window=_cnr.scan_window(_limit)))
+        decision = _cnr.evaluate(account, limit=_limit)
+        if decision.get("allow"):
+            if int(account.get("consecutive") or 0) > 0:
+                log.info(f"Pipeline: card node retry gate allow seq={seq} card={card_id} "
+                         f"node={agent_type} consecutive_failures={account['consecutive']} "
+                         f"limit={_limit}")
+            return None
+        return decision
+    except Exception as e:
+        log.warning(f"Pipeline: card node retry gate skipped (degraded) seq={seq}: {e}")
+        return None
+
+
+_card_node_retry_pending: set = set()
+_card_node_retry_pending_lock = threading.Lock()
+
+
+def _card_node_retry_key(params: dict) -> tuple:
+    return (str((params or {}).get("repo_key") or ""),
+            str((params or {}).get("issue_id") or ""),
+            str((params or {}).get("agent_type") or ""))
+
+
+def _card_node_event_superseded(repo_key, card_id, agent_type, seq) -> bool:
+    """是否已有更晚的同卡片同节点事件：有则本次到点重派已被取代。
+
+    读不到就按「已取代」处理——盲目重派一个已收敛的卡片，会比少派一次更难收场。
+    """
+    from src.domains.runtime.pipeline import card_node_retry as _cnr
+    _node_filter, _node_params = _cnr.node_rows_filter()
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT 1 FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                f"AND seq>? AND {_node_filter} LIMIT 1",
+                (repo_key, card_id, agent_type, int(seq or 0)) + _node_params)
+            return bool(c.fetchone())
+    except Exception as e:
+        log.warning(f"Pipeline: card node retry supersede check failed seq={seq}: {e}")
+        return True
+
+
+def _schedule_card_node_backoff_retry(params: dict, delay_seconds) -> bool:
+    """退避未过被拦下的派发：到点按原始参数重派一次。
+
+    timer 在进程内：进程重启后本次到点重派丢失，下一次派发仍会按 events 里的连败账
+    重新判定。重派再次被拦时由门禁自己排下一轮，因此这里只挂一次。
+    """
+    _delay = int(delay_seconds or 0)
+    if _delay <= 0 or not (params or {}).get("seq"):
+        return False
+    _key = _card_node_retry_key(params)
+    with _card_node_retry_pending_lock:
+        if _key in _card_node_retry_pending:
+            return False
+        _card_node_retry_pending.add(_key)
+    _t = threading.Timer(_delay + 1, _run_card_node_backoff_retry, args=(dict(params),))
+    _t.daemon = True
+    _t.start()
+    log.info(f"Pipeline: card node backoff retry scheduled seq={params.get('seq')} "
+             f"card={params.get('issue_id')} node={params.get('agent_type')} "
+             f"delay={_delay + 1}s")
+    return True
+
+
+def _run_card_node_backoff_retry(params: dict) -> bool:
+    """到点的退避重派：抢占事件后按原始派发参数重放，门禁按当时的连败账重新判定。"""
+    with _card_node_retry_pending_lock:
+        _card_node_retry_pending.discard(_card_node_retry_key(params))
+    repo_key = str(params.get("repo_key") or "")
+    issue_id = str(params.get("issue_id") or "")
+    agent_type = str(params.get("agent_type") or "")
+    try:
+        seq = int(params.get("seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    if not seq:
+        return False
+    if _card_node_event_superseded(repo_key, issue_id, agent_type, seq):
+        log.info(f"Pipeline: card node backoff retry skip seq={seq} card={issue_id} "
+                 f"node={agent_type} (superseded)")
+        return False
+    try:
+        from src.domains.runtime.pr_merged_sre_retry import claim_for_redispatch
+        _claimed = claim_for_redispatch(seq)
+    except Exception as e:
+        log.warning(f"Pipeline: card node backoff retry claim failed seq={seq}: {e}")
+        return False
+    if not _claimed:
+        log.info(f"Pipeline: card node backoff retry skip seq={seq} (not failed-idle)")
+        return False
+    try:
+        _enqueue_pipeline_task(**params)
+    except Exception as e:
+        log.warning(f"Pipeline: card node backoff retry dispatch failed seq={seq}: {e}")
+        return False
+    return True
+
 def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
                                          engine_id, pool_engine_ids, user_id=0):
     """把场景节点声明的插件合并进本次派发目标 runtime 的期望插件列（Issue #6913）。
@@ -9184,7 +9601,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
                            scene_id="", pool_explicit=None,
-                           takeover_placeholder=False, placeholder_engine_ids=""):
+                           takeover_placeholder=False, placeholder_engine_ids="",
+                           card_retry_bypass=False):
     """init_event_json -> enqueue_task (deterministic routing runtime_id).
     Local worker / remote RuntimeAgent consume.
 
@@ -9207,7 +9625,36 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     enqueue_task 落到 agent_tasks.pool_engine_source；scene_missing 同时回填事件
     payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
     可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
+    ``card_retry_bypass=True``：本次派发是运维/重派入口发起的人工恢复，跳过
+    Issue #6706 的有界重试判定——熔断后必须留一条人为重开的路，否则卡片积压无解。
     """
+    # Issue #6706：卡片节点重派的有界重试——本函数是所有派发路径的唯一漏斗，
+    # 连败达上限/退避未过即在此拦下（事件收口 + 回执），不再落到 enqueue_task；
+    # 退避未到的那一次按原始参数排到点重派，不靠外部再产生一条派发事件。
+    if seq and not card_retry_bypass:
+        _retry_decision = _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt)
+        if _retry_decision:
+            _land_card_node_retry_rejection(
+                repo_key, seq, str(issue_id or (evt or {}).get("issue_id") or "").strip(),
+                agent_type, _retry_decision)
+            if _retry_decision.get("reason") == "backoff":
+                _schedule_card_node_backoff_retry({
+                    "repo_key": repo_key, "seq": seq, "agent_type": agent_type,
+                    "backend": backend, "skill_name": skill_name, "evt": evt,
+                    "skill_id": skill_id, "skill_path": skill_path,
+                    "runtime_id": runtime_id, "issue_id": issue_id,
+                    "pool_engine_ids": pool_engine_ids, "user_id": user_id,
+                    "is_scene_recommend": is_scene_recommend,
+                    "pool_engine_source": pool_engine_source,
+                    "pool_selector": pool_selector, "scene_id": scene_id,
+                    "pool_explicit": pool_explicit,
+                    "takeover_placeholder": takeover_placeholder,
+                    "placeholder_engine_ids": placeholder_engine_ids,
+                }, _retry_decision.get("retry_after_seconds"))
+            return ""
+    # Issue #5999：Soul 解析与归一（集中入口，PR 订阅 soul-only 的伪键也在此还原为正文）。
+    # - PR 订阅匹配用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除；
+    # - 到入队侧必须还原成正文并清空 skill_name（skill 为空即 soul-only，不把 agent_type 当技能）。
     _soul_text = str(evt.get("_soul") or "").strip()
     _soul_name = str(evt.get("_soul_name") or "").strip()
     if skill_name and str(skill_name).startswith("soul:"):
@@ -9571,6 +10018,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             log.warning(f"Pipeline: direct-engine broadcast rewrite failed seq={seq}: {_re}")
         if _task_event_type and not takeover_placeholder:
             env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
+        _inject_qa_action_env(env_extra, agent_type, _task_event_type, evt)
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
@@ -9682,6 +10130,19 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
                 allow, ensure_ascii=False)
         except Exception as _ae:  # noqa: BLE001 - allow list failure must not block dispatch
             log.warning(f"dispatch env AI_MODELS allow-list failed scene={scene_id}: {_ae}")
+
+
+def _inject_qa_action_env(env_extra: dict, agent_type: str = "",
+                          event_type: str = "", evt: dict | None = None) -> None:
+    if str(agent_type or "").strip().lower() != "qa":
+        return
+    if str(env_extra.get("RUNTIME_QA_NODE_ACTION") or "").strip():
+        return
+    from src.domains.runtime.engine.timeout_policy import classify_qa_action
+    payload = evt.get("payload") if evt is not None else None
+    act = classify_qa_action(event_type, payload if isinstance(payload, dict) else evt)
+    if act:
+        env_extra["RUNTIME_QA_NODE_ACTION"] = act
 
 
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
@@ -10050,6 +10511,8 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     except Exception as _ws_e:
         log.debug(f"build_task_env: workspace_strict normalize failed: {_ws_e}")
     _inject_bot_agent_env(env, repo_key, agent_type)
+    if str(event_type or "").strip().lower() not in ("a2a_event", "cross_scene_handoff"):
+        _inject_qa_action_env(env, agent_type, event_type)
     _in = str(issue_number or "").lstrip("#")
     if is_native_issue_ident(_in):
         env["ISSUE_NUMBER"] = _in

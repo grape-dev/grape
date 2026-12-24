@@ -1,54 +1,18 @@
-"""Issue #4809：云沙箱双向对账 sweeper（台账 ↔ 任务状态）。
+"""云沙箱双向对账 sweeper（平台台账 ↔ 任务状态），由 ``cleanup.sweep_tasks_loop`` 周期调用。
 
-由 ``cleanup.sweep_tasks_loop`` 每轮调用（15min 周期，兜底层）。修复两类孤儿：
+两类对账（判据单源在 ``kernel.sandbox_orphan``）：
+- ``task_state_desync``：台账异常终态（killed/lost）而任务仍 dispatched/running →
+  收敛为 failed；queued 不在判据内，决策与写入同取 ``DESYNC_TASK_STATES``；
+  同 task 有更新 live 沙箱一律豁免。
+- ``orphan_sandbox_running``：台账 live 而任务已终态/不存在且 ``last_refresh_at``
+  超窗 → 杀平台箱（幂等，失败下轮重试）+ 台账置非 live；非终态任务豁免。
 
-A. **任务状态错位（task_state_desync）**
-   沙箱台账已进入**异常**终态（killed / lost——沙箱确实死了但任务还在跑的真实信号），
-   对应 ``agent_tasks`` 仍停在 dispatched/running —— 典型是 worker 已 ``kill``
-   并上报 ``killed`` 但最终 ``fail/complete`` 回报丢失（silent timeout 现场）。sweeper
-   收敛任务为 failed。``queued``（#4888 回队、runtime_id=0 待重新认领）不在判据内，
-   决策层与写入层的状态集合都取 ``DESYNC_TASK_STATES``，避免把等重新调度的任务误收敛。
-
-   仅 ``killed`` / ``lost`` 触发（``ABNORMAL_TERMINAL_SANDBOX_STATES``）：``stale`` 是
-   「被同 task 新沙箱取代」的正常态，``kill_failed`` 只是杀箱待重试——按它们触发 desync
-   会把重试后真实在跑的任务误杀（#4371 反向误判）。且同 task 存在更新 live 沙箱行时
-   一律豁免（新箱在跑 = 任务活着）。
-
-B. **孤儿沙箱（orphan_sandbox_running）**
-   台账仍 live（creating/running），但任务**已终态或不存在**，且 ``last_refresh_at``
-   超过窗口（双条件，见 ``kernel.sandbox_orphan.sandbox_orphan_reason``）→ 杀平台箱
-   （幂等，失败下轮重试）+ 台账置非 live（归还 provider 槽位）。
-
-``kill_failed`` 行每轮重试杀箱；仍失败计入 ``sandbox_slot_leaked``（不静默放手）。
-
-真实在跑任务（task 非终态）在 B 中**直接豁免**（对齐 Issue #4371 反向误判风险）——等 task
-侧 sweeper 先收敛状态，下一轮再按状态错位回收。
-
-执行分段，远程调用只在锁外：
-
-1. **读 + 决策**（只读游标）；
-2. **杀箱**（``kill_fn``，无游标、无 db_lock —— 平台 HTTP 时长不进入持锁窗口）：每个待杀
-   箱在 kill 前单独回读 ``state`` / ``last_refresh_at``，与决策快照不一致即放弃该箱——
-   决策与本次 kill 之间 worker 可能已续租，刚续租的活箱被 kill 会销毁正在执行的任务环境
-   （CS7-10）。逐箱复核而非批量预筛：批量结论会被前面箱的远程 kill 耗时拖旧；
-3. **写入**（任务收敛 / 事件收敛 / 台账状态，单游标短事务，无远程调用）。续租放弃是
-   **整项**跳过：同一决策项的任务/事件收敛与台账写共用复核结论，不能只门控台账写，
-   否则已续租（worker 存活）的任务仍按过期快照被判 ``failed``（F1）。
-
-持锁上限：任一次持锁的时长只随该段执行的 SQL 次数增长，不随远程杀箱耗时增长。非独立
-DSN 部署（``SWEEPER_LOCK_MODE`` 默认 ``legacy``）下读段按查询逐次取 ``db_lock``、写段
-单游标短事务、杀箱段不持 ``db_lock``（逐箱走 mgmt 连接），读段与杀箱段之间完全让出。
-
-审计：任务收敛 / 台账回收 / 槽位泄漏都是系统自动写操作，与人工终态操作同口径在提交后
-best-effort 落 ``mgmt.public.log_audit``（C3）；审计不可用只告警，不回滚已落库的对账。
-
-段级失败（读、任务读、复核、写）计入返回值 ``failed`` 并单独计指标——对账自身失效必须
-与「本轮无孤儿」可区分，否则兜底静默失效无人可见（CS3-02）。
-
-设计约束：
-- 同步函数（含 pymysql / 平台 SDK 调用），由调用方 ``to_thread`` 执行；
-- 注入 ``cursor_factory`` / ``commit`` / ``kill_fn``，便于行为级单测与跨进程复用；
-- 不跨库 JOIN（runtime 域单表查询）。
+结算宽限：终态行与任务最近消息两个时间锚静默超过
+``kernel.sandbox_orphan.desync_grace_s()``（默认 120s）才算回报丢失。
+分段执行且远程调用只在锁外：只读快照 → 逐箱 kill 前回读 state/last_refresh_at
+（不一致整项跳过）→ 单游标短事务写回；持锁时长不随远程杀箱增长。
+段级失败计入 ``failed`` 与指标；审计 best-effort，失败只告警、不回滚已落库结论。
+设计约束：同步函数（调用方 to_thread）；注入 cursor_factory/commit/kill_fn；不跨库 JOIN。
 """
 from __future__ import annotations
 
@@ -58,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import log
 from src.kernel.sandbox_orphan import (
     DESYNC_TASK_STATES,
+    desync_grace_ok,
+    desync_grace_s,
     orphan_window_s,
     sandbox_orphan_reason,
     stale_running_orphan_reason,
@@ -85,6 +51,8 @@ _IDLE_ORPHAN_TXT = ("中断：沙箱停止续租且任务长时间无执行消�
 # <undecided: 需要台账行增速与单轮扫描耗时实测来定标>（INSUFFICIENT DATA TO VERIFY，
 # 登记于 docs/issue-4809/plan.md 待决策清单）。
 _DEFAULT_MAX_ROWS = 5000
+# 同一 sandbox kill 重试上限；超过后置 lost 终态，避免永久占槽位/刷错误。
+_DEFAULT_KILL_MAX_ATTEMPTS = 10
 
 _LIVE_STATES = tuple(sorted(LIVE_SANDBOX_STATES))
 _ACTIONABLE_TERMINAL_STATES = tuple(sorted(ACTIONABLE_TERMINAL_SANDBOX_STATES))
@@ -315,13 +283,15 @@ def _resolve_empty_provider_ids(rows: list[dict], tasks: dict,
     return resolved
 
 
-def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int) -> list[dict]:
+def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int,
+            grace_s: int | None = None) -> list[dict]:
     """只读决策：返回 ``[{"kind","row","task_status","reason"}]``（不改任何状态）。"""
     # 同 task 存在 live（creating/running）沙箱行 = 新箱在跑、任务活着 → desync 一律
     # 豁免（旧异常终态行只是被取代的历史残留；新箱行由下方 B 判据独立评估）。
     live_box_tasks = {str(r.get("task_id") or "") for r in rows
                       if str(r.get("state") or "").strip().lower() in LIVE_SANDBOX_STATES
                       and r.get("task_id")}
+    _grace = desync_grace_s(window_s) if grace_s is None else max(1, int(grace_s))
 
     plan: list[dict] = []
     for r in rows:
@@ -330,12 +300,18 @@ def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int) -> list[
         tstatus = tasks.get(tid, {}).get("status", "")
         if state in ABNORMAL_TERMINAL_SANDBOX_STATES:
             # A. 沙箱「异常」终态（killed/lost——沙箱确实死了）但任务仍 dispatched/running
-            #    → 状态错位。queued 是回队等待重新认领（runtime_id=0），旧沙箱行与它并存
-            #    正常，不触发 desync（否则等重新调度的任务被误杀）。
-            #    stale 是被新箱取代的正常态、kill_failed 只是杀箱待重试，均不触发 desync
-            #    （误杀重试后真实在跑的任务，#4371 反向误判）；同 task 有新 live 箱也豁免。
+            # → 状态错位。queued 是回队等待重新认领（runtime_id=0），旧沙箱行与它并存
+            # 正常，不触发 desync（否则等重新调度的任务被误杀）。
+            # stale 是被新箱取代的正常态、kill_failed 只是杀箱待重试，均不触发 desync
+            # （误杀重试后真实在跑的任务， 反向误判）；同 task 有新 live 箱也豁免。
+            # 结算宽限：worker 收尾是「杀箱→报 killed→报 complete」三步，终态行与
+            # 任务最近执行消息必须双双静默超过宽限，否则只是收尾瞬时态，不是回报丢失。
             if (tid and tstatus in DESYNC_TASK_STATES
-                    and tid not in live_box_tasks):
+                    and tid not in live_box_tasks
+                    and desync_grace_ok(
+                        last_refresh_at=r.get("last_refresh_at"),
+                        last_activity_at=tasks.get(tid, {}).get("last_activity_at", ""),
+                        now_iso=now_iso, grace_s=_grace)):
                 plan.append({"kind": "desync", "row": r, "task_status": tstatus,
                              "reason": "sandbox_terminal_task_nonterminal"})
             continue
@@ -354,8 +330,8 @@ def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int) -> list[
                 plan.append({"kind": "orphan", "row": r, "task_status": tstatus,
                              "reason": reason})
                 continue
-            # 任务仍 running 但 worker 已死（silent timeout 卡死现场）：沙箱与任务消息
-            # 双双超窗才判死（#4371：真实在跑任务会持续续租 + 写消息，不会命中）。
+            # 任务仍 running 但 worker 已死（silent timeout 卡死）：沙箱与任务消息
+            # 双双超窗才判死（真实在跑任务会持续续租 + 写消息，不会命中）。
             idle_reason = stale_running_orphan_reason(
                 task_status=tstatus,
                 last_refresh_at=r.get("last_refresh_at"),
@@ -595,21 +571,20 @@ def _write_ledger(c, item: dict, outcome: _KillOutcome, now_iso: str,
             _metrics.record_orphan_sandbox_running(reason)
         audits.append((AUDIT_SANDBOX_ORPHAN_RECLAIMED, {**_detail_base, "to": "killed"}))
         return
-    # 杀失败：置 kill_failed（非 live → 归还槽位）+ 递增 attempts 下轮重试；
-    # 计入 sandbox_slot_leaked 暴露真实泄漏（不静默放手）。
-    # last_error 追加走应用层读-改-写：SQL 里 `||` 在 MySQL 是逻辑 OR，
-    # mysql_compat 不翻译「函数结果 || 占位符」，会静默把原因写成 0/1（B1）。
+    # 杀失败：递增 attempts，最多 N 次；last_error 只保留最新一次并截断。
+    # last_refresh_at 是「活性续租」锚点，杀失败不是续租，不得刷新它。
     _kill_reason = outcome.reason or "kill_failed"
-    c.execute("SELECT last_error FROM grape_t_cloud_sandboxes WHERE id=?", (row.get("id"),))
-    _prev = c.fetchone()
-    _prev_err = str((_prev[0] if _prev else "") or "")
-    _new_err = (_prev_err + f" kill failed: {reason} ({_kill_reason})").strip()
+    try:
+        _kill_max = max(1, int(os.environ.get("SANDBOX_KILL_MAX_ATTEMPTS", "10")))
+    except Exception:
+        _kill_max = _DEFAULT_KILL_MAX_ATTEMPTS
+    _new_err = f"kill failed: {reason} ({_kill_reason})"[:500]
     c.execute(
-        "UPDATE grape_t_cloud_sandboxes SET state='kill_failed', "
-        "last_refresh_at=?, last_error=?, "
-        "kill_attempts=COALESCE(kill_attempts,0)+1 WHERE id=? "
+        "UPDATE grape_t_cloud_sandboxes SET state=CASE WHEN "
+        "COALESCE(kill_attempts,0)+1 >= ? THEN 'lost' ELSE 'kill_failed' END, "
+        "last_error=?, kill_attempts=COALESCE(kill_attempts,0)+1 WHERE id=? "
         f"AND state IN ({_ph_state})",
-        (now_iso, _new_err, row.get("id")) + _reclaim_states)
+        (_kill_max, _new_err, row.get("id")) + _reclaim_states)
     if int(getattr(c, "rowcount", 0) or 0) <= 0:
         return
     # 计数门控只看台账写是否命中（回收动作已落到该行）：
@@ -658,12 +633,16 @@ def _write_plan(plan: list[dict], tasks: dict, kills: dict[int, _KillOutcome],
 def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                                window_s: int | None = None, now: str = "",
                                max_rows: int | None = None,
-                               lookback_s: int | None = None) -> dict:
+                               lookback_s: int | None = None,
+                               grace_s: int | None = None) -> dict:
     """执行一轮双向对账：读 → 决策 → 杀箱 → 写，主函数只做编排与计数归并。
 
     返回 ``task_desync`` / ``orphan_sandbox`` / ``slot_leaked``（落库成功的动作计数）、
     ``renewed_skipped``（杀箱前复核发现已续租/已推进而放弃的行）、``failed``（段级失败次数，
     键为 ``sandbox_read`` / ``task_read`` / ``recheck`` / ``write``：非空即本轮对账未完整执行）。
+
+    ``grace_s`` 是 desync 结算宽限（缺省读 ``kernel.sandbox_orphan.desync_grace_s``）；
+    显式传参供测试钉住时序，不改生产语义。
     """
     stats = _new_stats()
     now_iso = _iso_now(now)
@@ -691,7 +670,7 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
     # 补解析，让孤儿行能真正定位平台箱；解析失败的仍在杀箱段计数留痕。
     _resolve_empty_provider_ids(rows, tasks, cursor_factory)
 
-    plan = _decide(rows, tasks, now_iso, _window)
+    plan = _decide(rows, tasks, now_iso, _window, grace_s=grace_s)
     if not plan:
         return _finish(stats, len(rows), 0)
 

@@ -3,6 +3,7 @@ import sys
 import shutil
 import platform
 import logging
+import ntpath as _ntpath
 import re as _re
 
 
@@ -14,6 +15,19 @@ _IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
 
 def is_windows() -> bool:
     return _IS_WINDOWS
+
+
+def platform_type() -> str:
+    if _IS_WINDOWS:
+        return "windows"
+    raw = (sys.platform or "").lower()
+    if raw.startswith("win"):
+        return "windows"
+    if raw.startswith("darwin"):
+        return "darwin"
+    if raw.startswith("linux"):
+        return "linux"
+    return raw or "unknown"
 
 
 def home_dir() -> str:
@@ -276,6 +290,43 @@ def _windows_registry_install_dirs(display_name_prefix: str) -> list[str]:
     return dirs
 
 
+def _dedupe_paths(paths) -> list[str]:
+    """保序去重（跳过空串），候选位按声明顺序优先命中。"""
+    out: list[str] = []
+    seen: set = set()
+    for p in paths:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+_NPM_PREFIX_CACHE: dict = {}
+
+
+def _npm_global_bin_dirs() -> list[str]:
+    """npm 全局 prefix 的 bin 目录（`npm prefix -g`）。
+
+    prefix 由 npm 自身配置决定（可能是 /usr/local、/opt/homebrew 等非默认位），
+    与 worker 进程的 PATH 无关；一次进程内只问 npm 一次，避免每次探活都起子进程。
+    """
+    prefix = (os.environ.get("npm_config_prefix")
+              or os.environ.get("NPM_CONFIG_PREFIX") or "").strip()
+    if not prefix:
+        if "prefix" in _NPM_PREFIX_CACHE:
+            prefix = _NPM_PREFIX_CACHE["prefix"]
+        else:
+            import subprocess as _sp
+            try:
+                r = _sp.run(["npm", "prefix", "-g"], capture_output=True, text=True, timeout=5)
+                prefix = (r.stdout or "").strip() if r.returncode == 0 else ""
+            except Exception:
+                prefix = ""
+            _NPM_PREFIX_CACHE["prefix"] = prefix
+    return [os.path.join(prefix, "bin")] if prefix else []
+
+
 def engine_search_paths(engine_name: str) -> list[str]:
     name = (engine_name or "").strip().lower()
     if _IS_WINDOWS:
@@ -283,12 +334,26 @@ def engine_search_paths(engine_name: str) -> list[str]:
         if name == "aishell":
             for loc in _windows_registry_install_dirs("AI Shell"):
                 paths.append(os.path.join(loc, "resources", "runtime", "cli", "bin", "aishell.cmd"))
-        seen: set = set()
-        return [p for p in paths if not (p in seen or seen.add(p))]
+        return _dedupe_paths(paths)
     cli = name
     if not cli:
         return []
-    candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    # Issue #7586：systemd 窄 PATH 下 CLI 常落在 PATH 外的安装位——
+    # /usr/local/bin（make install / 手工放置）、npm global（~/.npm-global/bin 与
+    # `npm prefix -g` 指出的 prefix/bin）、bun（~/.bun/bin；root 形态按其 HOME 解析）。
+    # 可执行性由 find_cli_candidates 的 isfile+X_OK 与 is_gui_desktop_host 排除负责，
+    # 这里只列候选位。
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".local", "bin", cli),
+        os.path.join("/usr/local/bin", cli),
+        os.path.join(home, ".npm-global", "bin", cli),
+        os.path.join(home, ".bun", "bin", cli),
+    ]
+    candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
+    # root 形态按其 HOME 解析（非 root 用户无权读取该目录，不追加无谓检查）。
+    if os.geteuid() == 0:
+        candidates.append(os.path.join(os.path.expanduser("~root"), ".bun", "bin", cli))
     # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
     # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
     # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
@@ -301,7 +366,7 @@ def engine_search_paths(engine_name: str) -> list[str]:
                                       "installers", "bin", "codearts"))
         candidates.append(os.path.join(home, ".codeartsdoer", "installers",
                                        "codearts"))
-    return candidates
+    return _dedupe_paths(candidates)
 
 
 def _codearts_desktop_install_dirs() -> list[str]:
@@ -448,9 +513,133 @@ def hostname() -> str:
     return platform.node() or "host"
 
 
+_WIN_DRIVE_RE = _re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+# Windows documented maximum path length is 32767 characters (vendor docs);
+# +1 for the trailing NUL required by create_unicode_buffer.
+_WIN32_MAX_PATH_CHARS = 32768
+# MSYS/POSIX temp prefix rewritten to the native Windows temp root.
+_MSYS_TMP_PREFIX = "/tmp"
+
+
+def _looks_like_windows_path(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_WIN_DRIVE_RE.match(text)) or text.startswith("\\\\") or text.startswith("//")
+
+
+def _convert_msys_drive_path(text: str) -> str:
+    if not text:
+        return ""
+    for pattern in (r"^/cygdrive/([A-Za-z])(?:/(.*))?$",
+                    r"^/mnt/([A-Za-z])(?:/(.*))?$",
+                    r"^/([A-Za-z])(?:/(.*))?$"):
+        m = _re.match(pattern, text)
+        if not m:
+            continue
+        drive = m.group(1).upper() + ":\\"
+        rest = (m.group(2) or "").replace("/", "\\")
+        if not rest:
+            return drive
+        return _ntpath.normpath(_ntpath.join(drive, *[p for p in rest.split("\\") if p]))
+    return ""
+
+
+def _win32_temp_path() -> str:
+    """GetTempPathW 的原生临时根；不可用时返回空串，由调用方回落到环境变量。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+    except ImportError as exc:
+        _log.warning("os_adapter: ctypes unavailable, GetTempPathW skipped: %s", exc)
+        return ""
+    try:
+        # Max path length for the unicode buffer: Windows documented limit is
+        # 32767 characters, +1 for the trailing NUL (verified: vendor docs).
+        buf = ctypes.create_unicode_buffer(_WIN32_MAX_PATH_CHARS)
+        n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
+    except (AttributeError, OSError) as exc:
+        _log.warning("os_adapter: GetTempPathW failed (%s); falling back to env temp roots", exc)
+        return ""
+    cand = (buf.value or "").strip()
+    if not n or not cand:
+        _log.debug("os_adapter: GetTempPathW returned no path (rc=%s, value=%r)", n, cand)
+        return ""
+    if _looks_like_windows_path(cand):
+        return _ntpath.normpath(cand.replace("/", "\\"))
+    return _convert_msys_drive_path(cand)
+
+
+def _env_temp_root(key: str, suffix: tuple[str, ...] = ()) -> str:
+    """把环境变量声明的目录归一为原生临时根；``suffix`` 为在该目录下的相对补全。"""
+    val = (os.environ.get(key) or "").strip()
+    if not val:
+        return ""
+    native = val.replace("/", "\\") if _looks_like_windows_path(val) else _convert_msys_drive_path(val)
+    if not native:
+        return ""
+    return _ntpath.normpath(_ntpath.join(native, *suffix))
+
+
+def _windows_temp_root() -> str:
+    native = _win32_temp_path()
+    if native:
+        return native
+    for key, suffix in (("TEMP", ()), ("TMP", ()),
+                        ("LOCALAPPDATA", ("Temp",)),
+                        ("USERPROFILE", ("AppData", "Local", "Temp"))):
+        root = _env_temp_root(key, suffix)
+        if root:
+            return root
+    return "C:\\Temp"
+
+
+def normalize_windows_path(path: str) -> str:
+    """Windows 下把 POSIX/MSYS 风格路径归一为原生可写路径；其他平台原样返回。"""
+    if not path or not _IS_WINDOWS:
+        return path
+    text = str(path).strip()
+    if not text:
+        return text
+    if text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
+        return _ntpath.normpath(text)
+    if _looks_like_windows_path(text):
+        return _ntpath.normpath(text.replace("/", "\\"))
+    conv = _convert_msys_drive_path(text)
+    if conv:
+        return conv
+    low = text.lower()
+    if low == "/tmp" or low.startswith("/tmp/") or low.startswith("/tmp\\"):
+        root = _windows_temp_root()
+        suffix = text[len(_MSYS_TMP_PREFIX):].lstrip("/\\")
+        if not suffix:
+            return _ntpath.normpath(root)
+        parts = [p for p in suffix.replace("\\", "/").split("/") if p]
+        return _ntpath.normpath(_ntpath.join(root, *parts))
+    return text
+
+
+def normalize_temp_path(path: str) -> str:
+    return normalize_windows_path(path)
+
+
+def to_msys_path(path: str) -> str:
+    """原生 Windows 路径转 MSYS 习惯路径（/c/...），供可选兼容变量使用。"""
+    if not path or not _IS_WINDOWS:
+        return path
+    norm = normalize_windows_path(path)
+    m = _re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", norm)
+    if m:
+        rest = (m.group(2) or "").replace("\\", "/").strip("/")
+        return "/%s%s" % (m.group(1).lower(), "/" + rest if rest else "")
+    if norm.startswith("\\\\"):
+        return "//" + norm.lstrip("\\").replace("\\", "/")
+    return norm.replace("\\", "/")
+
+
 def temp_dir() -> str:
     if _IS_WINDOWS:
-        return os.environ.get("TEMP", os.environ.get("TMP", "."))
+        return _windows_temp_root()
     return os.environ.get("TMPDIR", "/tmp")
 
 

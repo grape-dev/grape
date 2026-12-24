@@ -11,6 +11,8 @@ IO 关键词的调用，抓不到 ``_refresh_baseline_ref`` / ``_branch_vs_basel
 存量用 ``configs/lock_heavy_ops_baseline.json`` 棘轮登记（键为 ``path::func::label``），
 新出现即失败；清理后用 ``--update-baseline`` 收紧。每条存量必须在
 ``configs/lock_heavy_ops_waivers.md`` 登记豁免依据，否则视为待清理。
+``with _repo_lock_released(base):`` 显式放下仓库锁执行慢操作，不计违规；
+``with _repo_lock_released(base):`` 块体内的慢操作不持有 ``_repo_lock``。
 
 用法：
   python3 scripts/check_lock_heavy_ops.py
@@ -30,7 +32,8 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 BASELINE = REPO / "configs" / "lock_heavy_ops_baseline.json"
 
-LOCK_NAMES = {"db_lock", "_db_lock", "_repo_lock"}
+LOCK_NAMES = {"db_lock", "_db_lock", "_repo_lock", "_repo_lock_with_flush"}
+RELEASE_NAMES = {"_repo_lock_released"}
 # 名字本身就代表锁内重活：kill 子进程、远程 fetch / rebase、慢 helper。
 HEAVY_CALLS = {
     "_kill_stale_engine",
@@ -39,6 +42,13 @@ HEAVY_CALLS = {
     "_validate_issue_baseline",
     "align_diverged_worktree",
     "_self_heal_diverged_branch",
+    "precheck_baseline_alignment",
+    "_align_inspector_delivery",
+    "_align_author_pr_delivery",
+    "restore_worktree_from_bundle",
+    "ensure_delivery_commit",
+    "bundle_create",
+    "fetch_from_bundle",
     "subprocess.run",
     "subprocess.Popen",
     "subprocess.call",
@@ -135,10 +145,32 @@ def _is_lock_expr(node: ast.AST) -> bool:
     return False
 
 
+def _is_release_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in RELEASE_NAMES
+    if isinstance(node, ast.Call):
+        name = _call_name(node)
+        return name in RELEASE_NAMES or name.rsplit(".", 1)[-1] in RELEASE_NAMES
+    if isinstance(node, ast.Attribute):
+        return node.attr in RELEASE_NAMES
+    return False
+
+
+def _walk_released(stmt: ast.AST):
+    stack: list[ast.AST] = [stmt]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.With, ast.AsyncWith)) and any(
+                _is_release_expr(item.context_expr) for item in cur.items):
+            continue
+        yield cur
+        stack.extend(ast.iter_child_nodes(cur))
+
+
 def _heavy_labels(body: list[ast.stmt]) -> list[str]:
     labels: list[str] = []
     for stmt in body:
-        for node in ast.walk(stmt):
+        for node in _walk_released(stmt):
             if not isinstance(node, ast.Call):
                 continue
             name = _call_name(node)
@@ -196,6 +228,9 @@ def _per_candidate_sql_labels(body: list[ast.stmt]) -> list[str]:
     labels: list[str] = []
 
     def _walk(node: ast.AST, in_for: bool):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(
+                _is_release_expr(item.context_expr) for item in node.items):
+            return
         if isinstance(node, ast.For):
             for child in node.body:
                 _walk(child, True)

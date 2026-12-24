@@ -280,7 +280,8 @@ class _SweepDb:
         return self._rows[0] if self._rows else None
 
 
-def _run_sweep(db, kill_fn=None, window_s=1800, max_rows=None, lookback_s=86400):
+def _run_sweep(db, kill_fn=None, window_s=1800, max_rows=None, lookback_s=86400,
+               grace_s=None, now="2026-11-27T10:00:00+00:00"):
     from src.domains.runtime.engine import sandbox_orphan_sweep as sw
 
     @contextlib.contextmanager
@@ -293,8 +294,8 @@ def _run_sweep(db, kill_fn=None, window_s=1800, max_rows=None, lookback_s=86400)
 
     out = sw.sweep_sandbox_orphans_once(
         cursor_factory=_cf, commit=lambda: None, kill_fn=kill_fn,
-        window_s=window_s, now="2026-11-27T10:00:00+00:00",
-        max_rows=max_rows, lookback_s=lookback_s)
+        window_s=window_s, now=now,
+        max_rows=max_rows, lookback_s=lookback_s, grace_s=grace_s)
     return out, db.log
 
 
@@ -322,6 +323,42 @@ def test_sweep_converges_task_desync_when_sandbox_terminal():
     updates = _task_updates(log)
     assert updates, "必须收敛 agent_tasks 终态"
     assert db.tasks["t1"]["status"] == "failed"
+
+
+def test_sweep_desync_waits_for_settle_grace_after_sandbox_killed():
+    """收尾瞬时态不得误收敛：killed 刚落账 + 任务还在写消息 → 不是回报丢失。
+
+    2026-12-22 实证（t_4fb3b1a6f4ad，runtime 3350）：worker 收尾顺序是
+    「杀箱 → 报 killed（10:45:41）→ 报 complete-v2（10:45:48）」，sweeper 恰好
+    在 10:45:47 跑了一轮，把马上要完成的任务收敛成 failed——complete 到达时任务
+    已是终态，真实产物只剩在 task_messages 里。结算宽限要求终态行与任务最近
+    执行消息双双静默超过 grace 才认定回报丢失。
+    """
+    sandbox_rows = [("row_g1", "sbx_g", "t_grace", "killed",
+                     "2026-11-27T10:00:00+00:00", "p1", "")]
+    activity_rows = [("t_grace", "2026-11-27T09:59:55+00:00")]  # 5s 前还在产出
+    db = _mk(sandbox_rows, [("t_grace", "running", 0)], activity_rows)
+    out, log = _run_sweep(db, grace_s=120)
+    assert _counts(out) == {"task_desync": 0, "orphan_sandbox": 0, "slot_leaked": 0}
+    assert not _task_updates(log), "收尾瞬时态不得改写任务"
+    assert db.tasks["t_grace"]["status"] == "running"
+
+    # 结算静默超过宽限后（此处直接推后 now 2 分钟）仍照常兜底收敛
+    out2, log2 = _run_sweep(db, grace_s=120, now="2026-11-27T10:02:30+00:00")
+    assert out2["task_desync"] == 1
+    assert _task_updates(log2)
+    assert db.tasks["t_grace"]["status"] == "failed"
+
+
+def test_sweep_desync_grace_also_requires_quiet_task_activity():
+    """终态行新鲜、执行消息陈旧也不收敛——两枚时间锚都要静默（与 silent timeout 同构）。"""
+    sandbox_rows = [("row_g2", "sbx_g2", "t_grace2", "killed",
+                     "2026-11-27T09:59:30+00:00", "p1", "")]
+    activity_rows = [("t_grace2", "2026-11-27T06:00:00+00:00")]
+    db = _mk(sandbox_rows, [("t_grace2", "running", 0)], activity_rows)
+    out, log = _run_sweep(db, grace_s=120)
+    assert out["task_desync"] == 0, "终态行未过宽限不得收敛"
+    assert not _task_updates(log)
 
 
 def test_sweep_ignores_stale_row_when_task_requeued_with_new_box():
@@ -775,11 +812,8 @@ def test_sweep_desync_releases_busy_slot():
     assert release, "收敛写必须调用 release_busy_slot 归还引擎槽"
 
 
-def test_sweep_kill_failure_appends_reason_without_dialect_concat():
-    """QA Required（B1）：last_error 追加走应用层读-改-写，SQL 里不得出现 `||`。
-
-    MySQL 下 `COALESCE(...) || ?` 是逻辑 OR，会把失败原因静默写成 0/1。
-    """
+def test_sweep_kill_failure_keeps_single_bounded_reason():
+    """杀失败只保留最新原因并截断；不得刷新 last_refresh_at（不是续租）。"""
     sandbox_rows = [("row_b1", "sbx_b1", "t_b1", "running", "2026-11-27T06:00:00+00:00", "p1", "")]
     db = _mk(sandbox_rows, [("t_b1", "failed", 0)], last_error="previous")
     out, log = _run_sweep(db, kill_fn=lambda r: False)
@@ -787,9 +821,11 @@ def test_sweep_kill_failure_appends_reason_without_dialect_concat():
     assert not [s for s, _ in log if "||" in s], "SQL 不得使用 `||` 拼接"
     appends = [(s, a) for s, a in log
                if s.upper().startswith("UPDATE GRAPE_T_CLOUD_SANDBOXES") and "KILL_FAILED" in s.upper()]
-    assert appends, "杀失败必须写 kill_failed"
+    assert appends, "杀失败必须写 kill_failed/lost"
     _sql, args = appends[0]
-    assert "previous" in str(args) and "kill failed" in str(args)
+    assert "last_refresh_at" not in _sql, "杀失败不是续租，不能刷新 last_refresh_at"
+    assert "kill failed" in str(args)
+    assert "previous" not in str(args), "错误只保留最新一次，不能无限追加"
 
 
 # ── _default_kill_fn：真实配置链路（DB 形状 → normalize → build_provider → kill） ──

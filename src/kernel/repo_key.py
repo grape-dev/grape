@@ -380,6 +380,12 @@ def strip_provider_prefix(owner: str) -> str:
 # Issue #4087：仓库身份畸形输入的结构化错误码（出站前硬校验统一口径）。
 REPO_IDENTITY_ERR_INVALID = "INVALID_REPO_FULL_NAME"
 REPO_IDENTITY_ERR_OWNER_IS_BOT = "REPO_OWNER_IS_BOT"
+REPO_IDENTITY_ERR_OWNER_RESERVED = "REPO_IDENTITY_RESERVED_WORD"
+
+_RESERVED_OWNER_SEGMENTS = frozenset({
+    "repos", "issues", "pulls", "api", "v5", "user", "orgs",
+    "search", "commits", "branches", "milestones", "projects",
+})
 
 # 仓库身份来源（任务终态可审计：是谁给出的 owner/repo）。
 REPO_IDENTITY_SOURCE_INVOKED = "invoked"
@@ -680,6 +686,9 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     ``mgmt.public.get_owner_account_identity`` 解析）。拒绝需要**正向证据**：所有权
     ``owner_owns_repo`` 显式为 ``False`` 且两侧账号 id 相同；事实缺失一律放行。名字等值
     不构成证据：平台登记名由凭据 ``login`` 派生，该等值恒真，据此判 bot 会误杀同名属主。
+    - ``REPO_IDENTITY_RESERVED_WORD``：owner 命中顶层 API 资源词（Issue #7596）——
+      路由错位产生的 ``/repos/pulls/get`` 把 API 词当成 owner/repo；只校验 owner，
+      repo 段维持原规则，避免误伤合法仓名 ``get``。
 
     GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
     其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
@@ -702,6 +711,8 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     if "/" in o and not _namespace_provider(provider or "gitcode"):
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
+    if low in _RESERVED_OWNER_SEGMENTS:
+        return REPO_IDENTITY_ERR_OWNER_RESERVED
     for b in bot_accounts or ():
         if _bot_entry_blocks_owner(b, low, owner_id, owner_owns_repo):
             return REPO_IDENTITY_ERR_OWNER_IS_BOT

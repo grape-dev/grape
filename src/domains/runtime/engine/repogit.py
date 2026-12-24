@@ -9,7 +9,8 @@
   辅助脚本读已注入的 `$BOT_GITCODE_TOKEN`（不落盘、随目录清理）。
 """
 
-import base64, contextlib, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from functools import partial
 from datetime import datetime, timezone
 
 from src.kernel import config
@@ -885,7 +886,8 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             pr_head_available=None, pr_head_head_check: str = "",
                             pr_head_hint: str = "",
                             workspace_identity: dict | None = None,
-                            baseline_source: str = "") -> None:
+                            baseline_source: str = "",
+                            pr_number: str = "") -> None:
     """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
 
     Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
@@ -917,6 +919,11 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
+        # 归属标记带 PR 维度（与目录键 pr-<n> 同口径）：巡检归属核对按
+        # issue+agent+pr 三元判归属；老标记缺该字段时巡检侧保守保留不误删。
+        if pr_number or "pr_number" not in marker:
+            from src.kernel.pr_scope import normalize_pr_number
+            marker["pr_number"] = normalize_pr_number(pr_number)
         _device = _current_device_id()
         if _device:
             marker["device"] = _device
@@ -1392,16 +1399,25 @@ def clear_workspace_children(issue_dir: str) -> bool:
 _ACTIVE_UNSET = object()
 
 
+class _ActiveWorkspaceSessions(set):
+    """活跃工位集合：3 元组保持既有接口，``pr_keys`` 承载精确到 PR 的键。"""
+
+    def __init__(self, rows=()):
+        rows = list(rows)
+        super().__init__((rk, ag, issue) for rk, ag, issue, _pr in rows)
+        self.pr_keys = set(rows)
+
+
 def _active_workspace_sessions():
-    """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合。
+    """有 dispatched/running 任务的活跃工位集合。
 
     Issue #5044：巡检回收闸门的第二道判据（第一道=执行态租约）。repogit 侧惰性
-    复用 cleanup._active_issue_sessions，避免模块级循环依赖。DB 不可用 → None
+    复用 cleanup 的活跃会话查询，避免模块级循环依赖。DB 不可用 → None
     （未知，调用方 fail-closed 保留工作区），不再以空集放行删除。
     """
     try:
-        from src.domains.runtime.engine.cleanup import _active_issue_sessions
-        return _active_issue_sessions()
+        from src.domains.runtime.engine.cleanup import _active_issue_sessions_full
+        return _ActiveWorkspaceSessions(_active_issue_sessions_full())
     except Exception as e:
         log.debug(f"workspace patrol active-session probe skipped: {e}")
         return None
@@ -1512,9 +1528,17 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
         if active is None:
             state["db_unknown"] = True
             state["reasons"].append("db_unknown")
-        elif (str(repo_key or ""), str(agent_type or ""),
-              str(issue_num or "").lstrip("#")) in active:
-            state["reasons"].append("active_session")
+        else:
+            key = (str(repo_key or ""), str(agent_type or ""),
+                   str(issue_num or "").lstrip("#"))
+            pr_keys = getattr(active, "pr_keys", None)
+            if pr_keys is not None:
+                from src.kernel.pr_scope import normalize_pr_number
+                hit = key + (normalize_pr_number(pr_number),) in pr_keys
+            else:
+                hit = key in active
+            if hit:
+                state["reasons"].append("active_session")
     state["in_flight"] = bool(state["reasons"])
     return state
 
@@ -1553,14 +1577,19 @@ def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False)
             if flag == "?" and not _is_ignored_dirt(path)]
 
 
-def _archive_workspace_label(issue_num, agent_type, task_id: str = "") -> str:
-    """证据存档文件名标签：优先 task_id，缺省用 issue+agent 保证跨目录唯一。
+def _archive_workspace_label(issue_num, agent_type, task_id: str = "",
+                             pr_number: str = "") -> str:
+    """证据存档文件名标签：优先 task_id，缺省用 issue+PR+agent 保证跨目录唯一。
 
     同一仓库多份超期脏工作区在同一轮巡检/清理时若都落到 `workspace-unknown*.patch`，
-    会互相覆盖、仅最后一份留存；这里以 issue/agent 兜底，杜绝同名覆盖。
+    会互相覆盖、仅最后一份留存；这里以 issue/PR/agent 兜底，杜绝同名覆盖。
     """
     tid = str(task_id or "").strip()
-    return tid or f"issue{issue_num}-{agent_type}"
+    if tid:
+        return tid
+    pr = str(pr_number or "").strip()
+    suffix = f"-pr{pr}" if pr else ""
+    return f"issue{issue_num}{suffix}-{agent_type}"
 
 
 def _record_workspace_archive_notice(repo_key: str, issue_num, agent_type: str,
@@ -2058,7 +2087,7 @@ def _record_workspace_disposal(repo_key: str, issue_num, agent_type: str, *,
                                baseline_after: str = "", head_before: str = "",
                                head_after: str = "", reason: str = "",
                                source: str = "", task_id: str = "",
-                               event_seq=None) -> None:
+                               pr_number: str = "", event_seq=None) -> None:
     """写处置动作轨迹（best-effort：异常只告警，绝不阻断处置/派发主链路）。
 
     采集处置前后 baseline 与 HEAD，并与失败 attempt（最近 failed 事件）和本次
@@ -2070,6 +2099,9 @@ def _record_workspace_disposal(repo_key: str, issue_num, agent_type: str, *,
         from src.domains.runtime.engine.stall_observe import record_disposal_timeline
         _iid = f"#{issue_num}" if issue_num else ""
         _failed = _latest_failed_event_seq(repo_key, _iid)
+        # PR 维度：payload 记 pr_number，幂等键插 pr-<n> 段（与归档标签口径一致），
+        # 空 PR（issue 级工位）键形态保持不变。
+        _pr = str(pr_number or "").strip()
         record_disposal_timeline(
             repo_key=repo_key, issue_id=_iid, agent_type=agent_type,
             action_type=action_type, trigger=trigger, actor=actor,
@@ -2077,7 +2109,9 @@ def _record_workspace_disposal(repo_key: str, issue_num, agent_type: str, *,
             head_before=head_before, head_after=head_after, reason=reason,
             source=source, task_id=task_id, event_seq=event_seq,
             failed_event_seq=_failed,
+            extra={"pr_number": _pr} if _pr else None,
             idempotency_key=(f"disposal:{action_type}:{repo_key}:{_iid}:"
+                             f"{'pr-' + _pr + ':' if _pr else ''}"
                              f"{task_id or event_seq or 0}:{head_after or ''}"))
     except Exception as e:  # noqa: BLE001 - 留痕增强不得改写处置结果
         log.warning(f"disposal: record workspace disposal failed repo={repo_key} "
@@ -2435,6 +2469,255 @@ def _repo_lock(base: str) -> threading.Lock:
     patrol）取同一把锁。
     """
     return _lock_for(os.path.realpath(base))
+
+class _RepoLockStateChanged(RuntimeError):
+    """Raised when state changes while the repo lock was released."""
+
+
+@contextlib.contextmanager
+def _repo_lock_released(base: str):
+    """Release the repo lock held by the caller around a slow operation."""
+    lock = _repo_lock(base)
+    lock.release()
+    try:
+        yield
+    finally:
+        lock.acquire()
+
+
+def _repo_lock_released_retry(base: str, operation, revalidate):
+    """Run a slow operation outside the repo lock and revalidate its result."""
+    for _attempt in range(1, _REPO_LOCK_RELEASE_MAX_ATTEMPTS + 1):
+        with _repo_lock_released(base):
+            result = operation()
+        if revalidate(result):
+            return result
+    raise _RepoLockStateChanged("repo lock state changed while released")
+
+
+def _reset_pr_head_lock_released(base: str, issue_dir: str, branch: str,
+                                 expected_head: str, token: str = "") -> bool:
+    for _attempt in range(1, _REPO_LOCK_RELEASE_MAX_ATTEMPTS + 1):
+        with _repo_lock_released(base):
+            _run_git(["-C", issue_dir, "reset", "--hard", expected_head], token=token)
+        if not _worktree_present(issue_dir, token=token):
+            continue
+        if worktree_head_sha(issue_dir, token=token) == expected_head:
+            return True
+    if not _worktree_present(issue_dir, token=token):
+        raise _RepoLockStateChanged("repo lock state changed during PR head reset")
+    return False
+
+
+def _repo_ref_sha(base: str, ref: str, token: str = "") -> str:
+    r = _run_git(["-C", base, "rev-parse", "--verify", "--quiet", ref], token=token)
+    if r is None or r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def _worktree_present(work_dir: str, token: str = "") -> bool:
+    if not work_dir or not os.path.isdir(work_dir):
+        return False
+    marker = os.path.join(work_dir, ".git")
+    if not (os.path.isfile(marker) or os.path.isdir(marker)):
+        return False
+    return bool(worktree_head_sha(work_dir, token=token))
+
+
+def _precheck_result_valid(result, base: str, branch: str, base_branch: str,
+                           work_dir: str = "", token: str = "") -> bool:
+    if work_dir and not _worktree_present(work_dir, token=token):
+        return False
+    st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+    action = result.get("action")
+    if action == "aligned":
+        return bool(st.get("exists")) and st.get("behind") == 0
+    if action in ("not_needed", "skipped"):
+        return (st.get("ahead") == result.get("ahead")
+                and st.get("behind") == result.get("behind"))
+    if action == "failed" and work_dir:
+        current = worktree_head_ref(work_dir, token=token)
+        return not current or current == branch
+    return True
+
+
+def _align_result_valid(result, issue_dir: str, base: str, branch: str,
+                        base_branch: str, expected_branch: str = "",
+                        token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if expected_branch and worktree_head_ref(issue_dir, token=token) != expected_branch:
+        return False
+    if result.get("ok"):
+        if result.get("head_sha") and worktree_head_sha(issue_dir, token=token) != result["head_sha"]:
+            return False
+        st = _branch_vs_baseline(base, expected_branch or branch, base_branch,
+                                 token=token, fetch=False)
+        return bool(st.get("exists")) and st.get("behind") == 0
+    return True
+
+
+def _self_heal_result_valid(result: bool, issue_dir: str, base: str, branch: str,
+                            base_branch: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    current = worktree_head_ref(issue_dir, token=token)
+    if current and current != branch:
+        return False
+    if result:
+        st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+        return bool(st.get("exists")) and st.get("behind") == 0
+    return True
+
+
+def _restore_result_valid(result: dict, issue_dir: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if result.get("ok") and result.get("head"):
+        return worktree_head_sha(issue_dir, token=token) == result["head"]
+    return True
+
+
+def _delivery_result_valid(result, issue_dir: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if not isinstance(result, dict):
+        return True
+    head = (result.get("new_sha") or "").strip()
+    if result.get("aligned") and head:
+        return worktree_head_sha(issue_dir, token=token) == head
+    if result.get("head_check") == DELIVERY_HEAD_CHECK_VERIFIED and result.get("sha"):
+        return worktree_head_sha(issue_dir, token=token) == result["sha"]
+    return True
+
+
+def _baseline_refresh_result_valid(result: tuple, issue_dir: str,
+                                   base_branch: str, token: str = "") -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    origin_sha, local_updated = result
+    if not origin_sha:
+        return True
+    if _repo_ref_sha(issue_dir, f"origin/{base_branch}", token) != origin_sha:
+        return False
+    if local_updated and _repo_ref_sha(
+            issue_dir, f"refs/heads/{base_branch}", token) != origin_sha:
+        return False
+    return True
+
+
+def _baseline_validation_valid(result, issue_dir: str, base: str, branch: str,
+                               base_branch: str, token: str = "",
+                               check_baseline: bool = True) -> bool:
+    if not _worktree_present(issue_dir, token=token):
+        return False
+    if check_baseline and base and branch and base_branch:
+        st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
+        if (st.get("exists") and st.get("ahead", -1) <= 0
+                and st.get("behind", 0) > 0):
+            return False
+    return True
+
+
+def _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, *,
+                                        work_branch, token, work_dir, pr_number, task_id, event_seq):
+    return _repo_lock_released_retry(
+        base,
+        partial(precheck_baseline_alignment, repo_key, agent_type, issue_num, base_branch,
+                base=base, work_branch=work_branch, token=token, work_dir=work_dir,
+                pr_number=pr_number, task_id=task_id, event_seq=event_seq),
+        partial(_precheck_result_valid, base=base, branch=_issue_branch(issue_num, pr_number),
+                base_branch=base_branch, work_dir=work_dir, token=token))
+
+
+def _restore_worktree_from_bundle_locked(base, issue_dir, repo_key, issue_num, agent_type,
+                                         token, base_branch):
+    return _repo_lock_released_retry(
+        base,
+        partial(restore_worktree_from_bundle, issue_dir, repo_key, issue_num, agent_type,
+                token=token, base_branch=base_branch),
+        partial(_restore_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _align_diverged_worktree_locked(base, issue_dir, issue_num, agent_type, base_branch, *,
+                                    token, repo_key, source, expected_branch, task_id, event_seq):
+    return _repo_lock_released_retry(
+        base,
+        partial(align_diverged_worktree, issue_dir, issue_num, agent_type, base_branch,
+                token=token, repo_key=repo_key, source=source,
+                expected_branch=expected_branch, task_id=task_id, event_seq=event_seq),
+        partial(_align_result_valid, issue_dir=issue_dir, base=base,
+                branch=expected_branch, base_branch=base_branch,
+                expected_branch=expected_branch, token=token))
+
+
+def _self_heal_diverged_branch_locked(base, issue_dir, issue_num, agent_type, base_branch,
+                                      branch, ahead, behind, *, token, task_id, event_seq,
+                                      repo_key):
+    return _repo_lock_released_retry(
+        base,
+        partial(_self_heal_diverged_branch, issue_dir, issue_num, agent_type, base_branch,
+                branch, "", ahead, behind, token=token, task_id=task_id,
+                event_seq=event_seq, repo_key=repo_key),
+        partial(_self_heal_result_valid, issue_dir=issue_dir, base=base,
+                branch=branch, base_branch=base_branch, token=token))
+
+
+def _align_author_pr_delivery_locked(base, issue_dir, base_repo, issue_num, *,
+                                     delivery_info, token, delivery_sha, delivery_ref,
+                                     pr_number, repo_key, agent_type, base_branch, task_id):
+    return _repo_lock_released_retry(
+        base,
+        partial(_align_author_pr_delivery, issue_dir, base_repo, issue_num,
+                delivery_info=delivery_info, token=token, delivery_sha=delivery_sha,
+                delivery_ref=delivery_ref, pr_number=pr_number, repo_key=repo_key,
+                agent_type=agent_type, base_branch=base_branch, task_id=task_id),
+        partial(_delivery_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _align_inspector_delivery_locked(base, issue_dir, base_repo, issue_num, delivery_branch,
+                                     agent_type, delivery_info, token, delivery_sha,
+                                     delivery_ref, pr_number, repo_key, strict_delivery,
+                                     branch_missing, event_seq, anchor_attempt):
+    inspector = is_inspector_agent(agent_type)
+    return _repo_lock_released_retry(
+        base,
+        partial(_align_inspector_delivery, issue_dir, base_repo, issue_num, delivery_branch,
+                delivery_info=delivery_info, token=token,
+                delivery_sha=(delivery_sha if inspector else ""),
+                delivery_ref=(delivery_ref if inspector else ""),
+                pr_number=(pr_number if inspector else ""),
+                repo_key=repo_key, strict_delivery=strict_delivery,
+                branch_missing=branch_missing, event_seq=event_seq,
+                anchor_attempt=anchor_attempt),
+        partial(_delivery_result_valid, issue_dir=issue_dir, token=token))
+
+
+def _refresh_baseline_ref_locked(base, issue_dir, base_branch, *, token, repo_key, fetch):
+    return _repo_lock_released_retry(
+        base,
+        partial(_refresh_baseline_ref, issue_dir, base_branch, token=token,
+                repo_key=repo_key, fetch=fetch),
+        partial(_baseline_refresh_result_valid, issue_dir=issue_dir,
+                base_branch=base_branch, token=token))
+
+
+def _validate_issue_baseline_locked(base, issue_dir, issue_num, agent_type, base_branch, *,
+                                    token, requested, strict_override, expected_branch,
+                                    pre_align_failed, skip_for_author_pr, baseline_refreshed,
+                                    baseline_source, task_id, event_seq, check_baseline):
+    return _repo_lock_released_retry(
+        base,
+        partial(_validate_issue_baseline, issue_dir, issue_num, agent_type, base_branch,
+                token=token, requested=requested, strict_override=strict_override,
+                expected_branch=expected_branch, pre_align_failed=pre_align_failed,
+                skip_for_author_pr=skip_for_author_pr,
+                baseline_refreshed=baseline_refreshed, baseline_source=baseline_source,
+                task_id=task_id, event_seq=event_seq),
+        partial(_baseline_validation_valid, issue_dir=issue_dir, base=base,
+                branch=expected_branch, base_branch=base_branch, token=token,
+                check_baseline=check_baseline))
 
 def issue_num_from(issue_id: str) -> str:
     """"#5" / "5" → "5"；#0/空 → ''。"""
@@ -2981,6 +3264,7 @@ GIT_FETCH_TIMEOUT_NETWORK = "network"
 GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 
 _BASE_PREPARE_MAX_ATTEMPTS = 3
+_REPO_LOCK_RELEASE_MAX_ATTEMPTS = _BASE_PREPARE_MAX_ATTEMPTS
 
 
 DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = int(
@@ -8281,6 +8565,324 @@ DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
 DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
 DELIVERY_DEGRADED_REASON_ENV = "GRAPE_DELIVERY_DEGRADED_REASON"
 
+# Issue #6807：对齐不可行时的整树物化兜底。物化目录与实测 sha 进任务 context，
+# 消费侧在该树上直接复算，不把「按文件 API 读」当作终点。
+DELIVERY_TREE_ENV = "GRAPE_DELIVERY_TREE"
+DELIVERY_ALIGN_ENV = "GRAPE_DELIVERY_ALIGN"
+DELIVERY_ALIGN_ALIGNED = "aligned"
+DELIVERY_ALIGN_READONLY = "readonly"
+DELIVERY_ALIGN_DIRTY_SKIP = "dirty_skip"
+DELIVERY_ALIGN_NO_WORKTREE = "no_worktree"
+DELIVERY_ALIGN_UNVERIFIED = "unverified"
+# dirty 工作区无法 checkout，但物化树已按被审 head sha 产出——结论比只读/未核验强，
+# 用独立 head_check 值区分「树可信但工位有本地改动」。
+DELIVERY_HEAD_CHECK_DEGRADED_DIRTY = "degraded_dirty"
+DELIVERY_TREE_MANIFEST = ".grape-delivery-tree.json"
+
+
+def _delivery_tree_dir(wt_dir: str, sha: str) -> str:
+    """物化目录：与工位同级的 `delivery-tree/<sha12>`（工位只读时其父目录仍可写）。"""
+    parent = os.path.dirname((wt_dir or "").rstrip("/"))
+    if not parent:
+        parent = tempfile.gettempdir()
+    return os.path.join(parent, "delivery-tree", (sha or "")[:12])
+
+
+def _tree_rel_path(base: str, raw) -> str:
+    """tree 条目 → 相对仓库根路径（兼容单层返回 name 与全路径两种形态）。"""
+    path = str(raw or "").replace("\\", "/").strip("/")
+    if not path:
+        return ""
+    if base and (path == base or path.startswith(base + "/")):
+        return path
+    return (f"{base}/{path}" if base else path).strip("/")
+
+
+def _safe_tree_target(root: str, rel: str) -> str | None:
+    """把相对路径拼到物化根内；绝对路径/`..` 逃逸一律拒绝（树内容不可信）。"""
+    norm = os.path.normpath(rel or "")
+    if not norm or norm == "." or os.path.isabs(norm) or norm.split(os.sep)[0] == "..":
+        return None
+    target = os.path.normpath(os.path.join(root, norm))
+    if not (target == root or target.startswith(root + os.sep)):
+        return None
+    return target
+
+
+def _git_blob_sha(data: bytes) -> str:
+    """git blob 对象 id：sha1("blob <len>\\0" + bytes)，用于校验落盘内容与树条目一致。"""
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+def _write_delivery_git_head(root: str, sha: str) -> str:
+    """写 detached HEAD 元数据，使消费侧 `git rev-parse HEAD` 读出被审提交 sha。
+
+    HEAD 由本函数写入，rev-parse 必然回显该值——它是消费侧读 ref 的便利元数据，
+    不是完整性证据；完整性由 :func:`_walk_materialize_tree` 的内容度量给出。
+    """
+    git_dir = os.path.join(root, ".git")
+    os.makedirs(git_dir, exist_ok=True)
+    # git 以 objects/refs 判定「这是仓库」；缺任一目录时 rev-parse 报
+    # `not a git repository`。
+    os.makedirs(os.path.join(git_dir, "objects"), exist_ok=True)
+    os.makedirs(os.path.join(git_dir, "refs"), exist_ok=True)
+    with open(os.path.join(git_dir, "HEAD"), "w", encoding="utf-8") as f:
+        f.write(f"{sha}\n")
+    with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as f:
+        f.write("[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+    return git_dir
+
+
+def _materialized_head(root: str) -> str:
+    r = _run_git(["-C", root, "rev-parse", "HEAD"], timeout=30)
+    if r is None or r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def materialize_delivery_tree(repo_key: str, sha: str, target_dir: str,
+                              token: str = "", pr_number="") -> dict:
+    """把 PR head 整树物化到可写目录（Issue #6807 单命令物化核心）。
+
+    取树路径 = VCS tree/blob API 递归（GitCode/GitHub 方言）；不要求目标目录、
+    也不要求任何既有工位 gitdir 可写。每个落盘文件的内容按 git blob 对象 id
+    校验（必须等于树条目 sha），可信度来自内容度量而非自写的 HEAD。
+
+    Returns:
+        {"ok", "sha", "dir", "files", "bytes", "content_digest", "skipped",
+         "content_verified", "measured_sha", "reason", "live_head_sha",
+         "head_drift"}
+    """
+    sha = (sha or "").strip()
+    target = os.path.abspath(str(target_dir or ""))
+    out = {"ok": False, "sha": sha, "dir": target, "files": 0, "bytes": 0,
+           "content_digest": "", "skipped": 0, "content_verified": False,
+           "measured_sha": "", "reason": "", "live_head_sha": "",
+           "head_drift": False}
+    if not repo_key or not sha:
+        out["reason"] = "no_delivery_sha"
+        return out
+    if not target:
+        out["reason"] = "no_target_dir"
+        return out
+    if not token:
+        # 无凭据无法走 VCS API：显式诊断，不在调用侧伪装成物化成功。
+        out["reason"] = "no_token"
+        return out
+    # 当前 PR head 复核（不改变本次物化目标，只把漂移显式带出）。幂等早退也要带出。
+    if str(pr_number or "").strip():
+        try:
+            live = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+        except Exception:  # noqa: BLE001 - 复核失败不阻断物化
+            live = {}
+        live_sha = str((live or {}).get("sha") or "").strip()
+        if live_sha:
+            out["live_head_sha"] = live_sha
+            out["head_drift"] = bool(live_sha != sha)
+    manifest_path = os.path.join(target, DELIVERY_TREE_MANIFEST)
+    if os.path.isdir(target) and os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                old = json.load(f)
+        except Exception:
+            old = {}
+        if str(old.get("sha") or "") == sha:
+            out.update(ok=True, files=int(old.get("files") or 0),
+                       bytes=int(old.get("bytes") or 0),
+                       content_digest=str(old.get("content_digest") or ""),
+                       skipped=int(old.get("skipped") or 0),
+                       content_verified=bool(old.get("content_verified")),
+                       measured_sha=str(old.get("measured_sha") or sha),
+                       reason="already_materialized")
+            return out
+    if os.path.isdir(target) and os.listdir(target):
+        out["reason"] = "dir_not_empty"
+        return out
+    from src.domains.runtime.vcs.api_client import create_client
+    try:
+        client = create_client(repo_key, token)
+    except Exception as e:  # noqa: BLE001 - 客户端装配失败按物化不可用
+        out["reason"] = f"client_failed:{e}"
+        return out
+    tmp = f"{target}.tmp-{os.getpid()}-{int(time.time() * 1000)}"
+    stats = {"n": 0, "bytes": 0, "skipped": 0, "lines": []}
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        _walk_materialize_tree(client, sha, tmp, stats)
+        if stats["n"] == 0:
+            raise RuntimeError("materialized tree has no files")
+        digest = hashlib.sha256(
+            "\n".join(sorted(stats["lines"])).encode("utf-8")).hexdigest()
+        _write_delivery_git_head(tmp, sha)
+        manifest = {"sha": sha, "files": stats["n"], "bytes": stats["bytes"],
+                    "content_digest": digest, "content_verified": stats["skipped"] == 0,
+                    "skipped": stats["skipped"], "repo_key": repo_key,
+                    "pr_number": str(pr_number or ""),
+                    "measured_sha": _materialized_head(tmp) or sha}
+        with open(os.path.join(tmp, DELIVERY_TREE_MANIFEST), "w",
+                  encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        if os.path.isdir(target):
+            os.rmdir(target)
+        os.replace(tmp, target)
+    except Exception as e:  # noqa: BLE001 - 任何物化失败都清理临时目录
+        shutil.rmtree(tmp, ignore_errors=True)
+        out["reason"] = f"materialize_failed:{e}"[:300]
+        log.warning(f"repogit delivery tree materialize failed repo={repo_key} "
+                    f"sha={sha[:12]} dir={target}: {e}")
+        return out
+    measured = _materialized_head(target)
+    out.update(ok=True, files=stats["n"], bytes=stats["bytes"],
+               content_digest=digest,
+               content_verified=stats["skipped"] == 0,
+               skipped=stats["skipped"], measured_sha=measured or "")
+    log.info(f"repogit delivery tree materialized repo={repo_key} sha={sha[:12]} "
+             f"dir={target} files={stats['n']} verified={out['content_verified']} "
+             f"measured={measured[:12] or '-'} drift={out['head_drift']}")
+    return out
+
+
+def _delivery_tree_fallback(issue_dir: str, repo_key: str, sha: str, token: str,
+                            pr_number="", align: str = "") -> dict:
+    """对齐不可行时产出整树物化并把路径/诊断交给 delivery_info（Issue #6807）。
+
+    只有内容度量通过（``content_verified``）才导出树；未通过时 ``tree`` 为空且
+    ``align=unverified``，消费侧据此显式取证，不会在未校验的树上出结论。
+    """
+    want = align or DELIVERY_ALIGN_UNVERIFIED
+    if not (repo_key and sha):
+        return {"align": DELIVERY_ALIGN_UNVERIFIED,
+                "tree": "", "tree_error": "no_repo_or_sha"}
+    target = _delivery_tree_dir(issue_dir, sha)
+    res = materialize_delivery_tree(repo_key, sha, target, token=token,
+                                    pr_number=pr_number)
+    if res.get("ok") and res.get("content_verified"):
+        return {"align": want, "tree": res.get("dir") or target,
+                "tree_files": int(res.get("files") or 0),
+                "tree_measured_sha": res.get("measured_sha") or "",
+                "tree_content_digest": res.get("content_digest") or "",
+                "tree_verified": True}
+    if res.get("ok"):
+        return {"align": DELIVERY_ALIGN_UNVERIFIED, "tree": "",
+                "tree_files": int(res.get("files") or 0),
+                "tree_skipped": int(res.get("skipped") or 0),
+                "tree_error": "tree_not_content_verified"}
+    return {"align": DELIVERY_ALIGN_UNVERIFIED, "tree": "",
+            "tree_error": str(res.get("reason") or "materialize_failed")[:200]}
+
+
+def _walk_materialize_tree(client, sha: str, root: str, stats: dict) -> None:
+    """递归 VCS tree（单层 + 子树 sha），blob 经 blob API 按字节落盘并校验内容。
+
+    失败一律抛错：上游 ``error`` / ``truncated`` / 非 list、路径逃逸、blob 内容
+    与条目 sha 不符都不得静默跳过——跳过会把残缺树交给消费侧。
+    """
+    stack = [(sha, "")]
+    seen: set = set()
+    while stack:
+        tree_sha, base = stack.pop()
+        if not tree_sha or (tree_sha, base) in seen:
+            continue
+        seen.add((tree_sha, base))
+        page = 1
+        prev_keys: set = set()
+        while True:
+            try:
+                data = client.get_tree(tree_sha, page=page, per_page=100)
+            except TypeError:
+                # 测试替身/旧客户端只接受 sha：退化为单次全量读取。
+                data = client.get_tree(tree_sha)
+            if isinstance(data, dict):
+                if data.get("unsupported"):
+                    raise RuntimeError("tree api unsupported for this provider")
+                if data.get("error"):
+                    raise RuntimeError(f"tree api error: {data.get('error')}")
+                if data.get("truncated"):
+                    raise RuntimeError("tree api truncated; tree incomplete")
+                entries = data.get("tree")
+                if entries is None:
+                    entries = data.get("entries")
+                if entries is None:
+                    raise RuntimeError("tree api response missing entries")
+            elif isinstance(data, list):
+                entries = data
+            else:
+                raise RuntimeError(
+                    f"tree api unexpected response type {type(data).__name__}")
+            if not isinstance(entries, list):
+                raise RuntimeError("tree api entries is not a list")
+            if not entries:
+                break
+            new_keys = set()
+            blob_items = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                name = e.get("path") or e.get("name") or ""
+                kind = str(e.get("type") or "").lower()
+                rel = _tree_rel_path(base, name)
+                entry_sha = str(e.get("sha") or e.get("id") or "").strip()
+                key = (rel, kind, entry_sha)
+                if key in prev_keys:
+                    continue
+                new_keys.add(key)
+                if kind == "tree":
+                    if rel:
+                        stack.append((entry_sha, rel))
+                    continue
+                if kind and kind not in ("blob", "file"):
+                    stats["skipped"] += 1  # submodule/commit 条目不是树文件内容
+                    continue
+                if not rel or not entry_sha:
+                    raise RuntimeError(f"tree entry missing path/sha: {e!r}"[:300])
+                target = _safe_tree_target(root, rel)
+                if target is None:
+                    raise RuntimeError(f"unsafe tree path rejected: {rel!r}")
+                blob_items.append((rel, entry_sha, e.get("size"),
+                                   str(e.get("mode") or ""), target))
+            if blob_items:
+                # B2: 并发命名常量——max_workers=8 与项目内众数对齐（仓内同类先例 5 处，五源：
+                #   local_probe.py:170, repos.py:461, repogit.py:8846（本处），
+                #   test_1770:215, test_1667:305）；
+                #   Python concurrent.futures 官方默认 min(32, os.cpu_count()+4)
+                #   (https://docs.python.org/3/library/concurrent.futures.html#ThreadPoolExecutor)，
+                #   env GRAPE_LEDGER_MAX_WORKERS 可覆盖。
+                import os as _b2_os
+                _max_w = int(_b2_os.environ.get("GRAPE_LEDGER_MAX_WORKERS", "8") or "8")
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(
+                        max_workers=min(_max_w, len(blob_items))) as pool:
+                    blobs = list(pool.map(
+                        lambda item: client.get_blob_bytes(item[1]), blob_items))
+                for (rel, entry_sha, size, mode, target), blob in zip(blob_items, blobs):
+                    blob = blob or b""
+                    try:
+                        size_n = int(size) if size is not None else None
+                    except (TypeError, ValueError):
+                        size_n = None
+                    if not blob and size_n:
+                        raise RuntimeError(
+                            f"blob content missing: {rel} ({entry_sha[:12]})")
+                    actual = _git_blob_sha(blob)
+                    if actual != entry_sha:
+                        raise RuntimeError(
+                            f"blob content mismatch: {rel} expected "
+                            f"{entry_sha[:12]} got {actual[:12]}")
+                    os.makedirs(os.path.dirname(target) or root, exist_ok=True)
+                    with open(target, "wb") as f:
+                        f.write(blob)
+                    if mode in ("100755", "755"):
+                        try:
+                            os.chmod(target, 0o755)
+                        except OSError:
+                            pass
+                    stats["n"] += 1
+                    stats["bytes"] += len(blob)
+                    stats["lines"].append(f"{rel}\0{mode}\0{entry_sha}")
+            if not new_keys or len(entries) < 100:
+                break
+            prev_keys |= new_keys
+            page += 1
 
 def _readonly_degrade(base: str, sha: str, *, ref: str = "", old_sha: str = "",
                       new_sha: str = "", token: str = "") -> dict:
@@ -8412,6 +9014,49 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             issue_num, issue_dir, expected, _wt_head,
             None, None, reason=reason, anchor=_a)
 
+    # Issue #6807：无工作树（云沙箱/未物化仓）不静默停在基线——按被审 head sha
+    # 整树物化并把路径/诊断交给交付 env。`worktree_head_sha` 同时作为判定口，
+    # 避免把「测试替身给了 HEAD、但目录无 .git」的既有对齐用例误判成无工作树。
+    if (not issue_dir
+            or (not os.path.exists(os.path.join(issue_dir, ".git"))
+                and not worktree_head_sha(issue_dir, token=token))):
+        _sha = expected
+        if not _sha and not (strict and not pr_query_failed):
+            _sha, _src = resolve_delivery_sha(
+                base, delivery_branch, token=token,
+                allow_origin_branch=not branch_missing)
+            sha_source = _src
+        if not _sha:
+            _deg = _delivery_info(reason=DELIVERY_REASON_NO_WORKTREE,
+                                  ref=(_ref or delivery_branch or ""))
+            _deg["align"] = DELIVERY_ALIGN_NO_WORKTREE
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit delivery no worktree issue={issue_num} "
+                        f"agent_workdir={issue_dir} (no delivery sha to materialize)")
+            return dict(delivery_info or _deg)
+        _want = DELIVERY_ALIGN_NO_WORKTREE
+        _reason = DELIVERY_REASON_NO_WORKTREE
+        _head_check = DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE
+        if pr_query_failed:
+            _want = DELIVERY_ALIGN_UNVERIFIED
+            _reason = api_reason or DELIVERY_REASON_PR_QUERY_FAILED
+            _head_check = DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED
+        _deg = _delivery_info(sha=_sha, aligned=False, reason=_reason,
+                              ref=(_ref or delivery_branch or ""))
+        _deg.update(_delivery_tree_fallback(
+            issue_dir, repo_key, _sha, token, pr_number=pr_number, align=_want))
+        _deg["head_check"] = _head_check
+        _deg["live_verified"] = live_verified
+        if sha_source:
+            _deg["sha_source"] = sha_source
+        _record_delivery_info(delivery_info, _deg)
+        log.warning(
+            f"repogit delivery no worktree fallback issue={issue_num} "
+            f"pr=#{pr_number or '-'} head={_sha[:12]} align={_deg.get('align')} "
+            f"tree={_deg.get('tree') or '-'}")
+        return dict(delivery_info or _deg)
+
     if expected:
         avail = ensure_delivery_commit(base, expected, ref=_ref, pr_number=pr_number,
                                        token=token, target_dir=issue_dir,
@@ -8419,12 +9064,18 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         if not avail.get("ok"):
             if avail.get("readonly"):
                 _deg = _readonly_degrade(base, expected, ref=_ref, token=token)
+                # Issue #6807：只读工位按被审 sha 整树物化兜底。
+                _deg.update(_delivery_tree_fallback(
+                    issue_dir, repo_key, expected, token, pr_number=pr_number,
+                    align=DELIVERY_ALIGN_READONLY))
+                _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
                 _record_delivery_info(delivery_info, _deg)
                 log.warning(
                     f"repogit delivery readonly degrade issue={issue_num} "
                     f"pr=#{pr_number or '-'} expected_head={expected[:12]} "
                     f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
-                    f"reason={avail.get('reason')} alternative={_deg['alternative']}")
+                    f"reason={avail.get('reason')} tree={_deg.get('tree') or '-'} "
+                    f"alternative={_deg['alternative']}")
                 return dict(delivery_info or _deg)
             raise _anchor_failure(DELIVERY_REASON_UNREFRESHABLE)
         sha = expected
@@ -8446,6 +9097,12 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             _deg["alternative"] = (
                 "先重取 `grape git-repo pulls get` 的 head.sha 再对齐/判定；"
                 "不得把分支 tip 当作已核验 head")
+            # Issue #6807：未核验也不把「按文件 API 读」当终点——按已知 sha 物化
+            # 整树并显式标注 unverified（树内容可用，head 核验状态不冒充 verified）。
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_UNVERIFIED))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED
             _record_delivery_info(delivery_info, _deg)
             log.warning(
                 f"repogit delivery head unverified issue={issue_num} "
@@ -8468,17 +9125,45 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     except Exception as e:  # noqa: BLE001 - 校验自身异常按不一致处理
         head_check = {"ok": False, "reason": "head_check_error", "message": str(e),
                       "head_sha": new_sha}
+    # Issue #6807：脏工作区无法 checkout，物化树由 VCS API 产出，dirty_skip 带出
+    # 显式 tree/align 诊断而不是抛基线错误。
+    if (align.get("reason") or "") == "dirty_skip":
+        _deg = _delivery_info(
+            sha=sha, aligned=False, old_sha=align.get("old_sha") or "",
+            new_sha=new_sha, reason="dirty_skip", ref=_ref)
+        _deg.update(_delivery_tree_fallback(
+            issue_dir, repo_key, sha, token, pr_number=pr_number,
+            align=DELIVERY_ALIGN_DIRTY_SKIP))
+        _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_DIRTY
+        _deg["anchor_expected_sha"] = injected
+        _deg["anchor_actual_sha"] = sha
+        _deg["anchor_drift"] = bool(anchor.get("anchor_drift"))
+        _deg["live_verified"] = live_verified
+        if sha_source:
+            _deg["sha_source"] = sha_source
+        _record_delivery_info(delivery_info, _deg)
+        log.warning(
+            f"repogit delivery dirty fallback issue={issue_num} pr=#{pr_number or '-'} "
+            f"expected_head={sha[:12]} worktree_head={new_sha[:12] or '-'} "
+            f"tree={_deg.get('tree') or '-'} align={_deg.get('align')}")
+        return dict(delivery_info or _deg)
     if not head_check.get("ok"):
         _ro = readonly_errno_reason(issue_dir, base)
         if _ro:
             _deg = _readonly_degrade(
                 base, sha, ref=_ref, old_sha=align.get("old_sha") or "",
                 new_sha=new_sha, token=token)
+            # Issue #6807：只读状态下仍按被审 sha 物化整树，与其他只读分支同口径。
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_READONLY))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
             _record_delivery_info(delivery_info, _deg)
             log.warning(
                 f"repogit delivery readonly degrade issue={issue_num} "
                 f"expected_head={sha[:12]} worktree_head={new_sha[:12] or '-'} "
-                f"reason={head_check.get('reason')} alternative={_deg['alternative']}")
+                f"reason={head_check.get('reason')} tree={_deg.get('tree') or '-'} "
+                f"alternative={_deg['alternative']}")
             return dict(delivery_info or _deg)
         if strict:
             _align_reason = (align.get("reason") or "").strip()
@@ -8498,15 +9183,27 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             _deg = _readonly_degrade(
                 base, sha, ref=_ref, old_sha=align.get("old_sha") or "",
                 new_sha=new_sha, token=token)
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_READONLY))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
             _record_delivery_info(delivery_info, _deg)
             log.warning(f"repogit delivery readonly degrade issue={issue_num} "
-                        f"reason={_reason} alternative={_deg['alternative']}")
+                        f"reason={_reason} tree={_deg.get('tree') or '-'} "
+                        f"alternative={_deg['alternative']}")
             return dict(delivery_info or _deg)
         raise _anchor_failure(f"delivery_align_{_reason}", new_sha or "")
     _info = _delivery_info(
         sha=sha, aligned=aligned,
         old_sha=align.get("old_sha") or "", new_sha=new_sha,
         reason=(align.get("reason") or head_check.get("reason") or ""), ref=_ref)
+    _info["align"] = (DELIVERY_ALIGN_ALIGNED if aligned
+                      else DELIVERY_ALIGN_UNVERIFIED)
+    if not aligned:
+        _info.update(_delivery_tree_fallback(
+            issue_dir, repo_key, sha, token, pr_number=pr_number,
+            align=DELIVERY_ALIGN_UNVERIFIED))
+    # Issue #5981：把执行时锚点/漂移结论写回 delivery_info（下游 env 装配与事件留痕消费）。
     _info["anchor_expected_sha"] = injected
     _info["anchor_actual_sha"] = sha
     _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
@@ -10166,7 +10863,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 f"agent={agent_type} path={issue_dir} (git status failed)")
                 if not reason:
                     if not _pr_head_mode:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if (_st["ahead"] > 0 and _st["behind"] > 0
                                 and not is_inspector_agent(agent_type)
                                 and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
@@ -10183,10 +10880,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     if (not is_inspector_agent(agent_type) and not _author_pr
                             and not _pr_head_mode):
                         try:
-                            _pre = precheck_baseline_alignment(
-                                repo_key, agent_type, issue_num, base_branch, base=base,
-                                work_branch=work_branch, token=token, work_dir=issue_dir,
-                                pr_number=pr_number, task_id=task_id, event_seq=event_seq)
+                            _pre = _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, work_branch=work_branch, token=token, work_dir=issue_dir, pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                             if _pre.get("action") == "aligned":
                                 _diverged_st = None
                             elif _pre.get("action") == "failed":
@@ -10198,6 +10892,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                          f"baseline={base_branch} behind={_pre.get('behind')} "
                                          f"threshold={_pre.get('threshold')} "
                                          f"reason={_pre.get('reason') or '-'}")
+                        except _RepoLockStateChanged:
+                            raise
                         except Exception as _pre_e:  # noqa: BLE001 - 预检失败不阻断建树
                             log.warning(f"workspace.precheck_failed issue={issue_num} "
                                         f"agent={agent_type}: {_pre_e}")
@@ -10207,16 +10903,15 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             elif (not is_inspector_agent(agent_type) and not _author_pr
                     and not _pr_head_mode):
                 try:
-                    _pre = precheck_baseline_alignment(
-                        repo_key, agent_type, issue_num, base_branch, base=base,
-                        work_branch=work_branch, token=token, work_dir="",
-                        pr_number=pr_number, task_id=task_id, event_seq=event_seq)
+                    _pre = _precheck_baseline_alignment_locked(base, repo_key, agent_type, issue_num, base_branch, work_branch=work_branch, token=token, work_dir="", pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                     if _pre.get("action") not in ("not_needed",):
                         log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
                                  f"action={_pre.get('action')} baseline={base_branch} "
                                  f"behind={_pre.get('behind')} "
                                  f"threshold={_pre.get('threshold')} "
                                  f"reason={_pre.get('reason') or '-'}")
+                except _RepoLockStateChanged:
+                    raise
                 except Exception as _pre_e:  # noqa: BLE001
                     log.warning(f"workspace.precheck_failed issue={issue_num} "
                                 f"agent={agent_type}: {_pre_e}")
@@ -10253,7 +10948,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                    f"refs/heads/{branch}"], token=token)
                     _branch_reused = br is not None and br.returncode == 0
                     if _branch_reused:
-                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                         if _st["ahead"] > 0 and _st["behind"] > 0:
                             if not is_inspector_agent(agent_type) and (
                                     agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
@@ -10262,7 +10957,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 if _pres_ref and _reset_branch_to_baseline(
                                         base, branch, base_branch, issue_num,
                                         token=token, agent_type=agent_type):
-                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=not _base_prefetched)
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key, fetch=False)
                                 if _st["behind"] == 0:
                                     _metric_bump("reuse_branch_aligned")
                                 log.warning(
@@ -10392,8 +11087,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     _pdirty, _pbranch, _ = _worktree_state(issue_dir, token=token)
                     if _pdirty == 0 and _pbranch == branch:
                         _preserve_diverged_branch(base, branch, issue_num, token=token)
-                        _run_git(["-C", issue_dir, "reset", "--hard", _pr_head_sha],
-                                 token=token)
+                        _reset_pr_head_lock_released(base, issue_dir, branch, _pr_head_sha, token=token)
                         _cur_pr_head = worktree_head_sha(issue_dir, token=token)
                         log.warning(f"issue5241: worktree reset to pr head issue={issue_num} "
                                     f"pr=#{pr_number} path={issue_dir} "
@@ -10459,9 +11153,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                           if _br_head is not None and _br_head.returncode == 0 else ""),
                     source="branch")
             elif not reuse and not _baseline_checkout and not _pr_head_mode:
-                _restore = restore_worktree_from_bundle(
-                    issue_dir, repo_key, issue_num, agent_type, token=token,
-                    base_branch=base_branch)
+                _restore = _restore_worktree_from_bundle_locked(base, issue_dir, repo_key, issue_num, agent_type, token, base_branch)
                 _archive_stale = bool(_restore.get("stale"))
                 if _restore.get("ok"):
                     _mark_auto_restored(repo_key, issue_num, agent_type,
@@ -10521,25 +11213,23 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _align_ok = False
                 _fail_reason = "rebase_conflict"
                 try:
-                    _align_res = align_diverged_worktree(
-                        issue_dir, issue_num, agent_type, base_branch, token=token,
-                        repo_key=repo_key, source="reuse", expected_branch=branch,
-                        task_id=task_id, event_seq=event_seq)
+                    _align_res = _align_diverged_worktree_locked(base, issue_dir, issue_num, agent_type, base_branch, token=token, repo_key=repo_key, source="reuse", expected_branch=branch, task_id=task_id, event_seq=event_seq)
                     _align_ok = bool(_align_res.get("ok"))
                     _fail_reason = _align_res.get("reason") or "rebase_conflict"
+                except _RepoLockStateChanged:
+                    raise
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
                     log.warning(f"workspace.diverged_align_failed issue={issue_num} "
                                 f"agent={agent_type} reason=exception: {_al_e}")
                 if not _align_ok:
                     try:
-                        if _self_heal_diverged_branch(
-                                issue_dir, issue_num, agent_type, base_branch, branch,
-                                "", _diverged_st.get("ahead"), _diverged_st.get("behind"),
-                                token=token, task_id=task_id, event_seq=event_seq,
-                                repo_key=repo_key):
+                        _self_heal_ok = _self_heal_diverged_branch_locked(base, issue_dir, issue_num, agent_type, base_branch, branch, _diverged_st.get("ahead"), _diverged_st.get("behind"), token=token, task_id=task_id, event_seq=event_seq, repo_key=repo_key)
+                        if _self_heal_ok:
                             _align_ok = True
                         else:
                             _align_failed = _fail_reason
+                    except _RepoLockStateChanged:
+                        raise
                     except Exception as _sh_e:  # noqa: BLE001 - 兜底失败按原语义阻断
                         _align_failed = _fail_reason
                         log.warning(f"workspace.diverged_self_heal_failed issue={issue_num} "
@@ -10572,13 +11262,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                      and _shares_ref_store(base, issue_dir))
             _bs_refreshed = False
             if _author_pr:
-                _align_res = _align_author_pr_delivery(
-                    issue_dir, base, issue_num,
-                    delivery_info=delivery_info, token=token,
-                    delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-                    pr_number=pr_number, repo_key=repo_key,
-                    agent_type=agent_type, base_branch=base_branch,
-                    task_id=task_id)
+                _align_res = _align_author_pr_delivery_locked(base, issue_dir, base, issue_num, delivery_info=delivery_info, token=token, delivery_sha=delivery_sha, delivery_ref=delivery_ref, pr_number=pr_number, repo_key=repo_key, agent_type=agent_type, base_branch=base_branch, task_id=task_id)
                 if not foreign_kept and isinstance(_align_res, dict) and (
                         _align_res.get("aligned")):
                     try:
@@ -10591,20 +11275,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _anchor_attempt = 0
                 while True:
                     try:
-                        _align_res = _align_inspector_delivery(
-                            issue_dir, base, issue_num, delivery_branch,
-                            delivery_info=delivery_info, token=token,
-                            delivery_sha=(delivery_sha
-                                          if is_inspector_agent(agent_type) else ""),
-                            delivery_ref=(delivery_ref
-                                          if is_inspector_agent(agent_type) else ""),
-                            pr_number=(pr_number
-                                       if is_inspector_agent(agent_type) else ""),
-                            repo_key=repo_key,
-                            strict_delivery=strict_delivery,
-                            branch_missing=_baseline_checkout,
-                            event_seq=event_seq,
-                            anchor_attempt=_anchor_attempt)
+                        _align_res = _align_inspector_delivery_locked(base, issue_dir, base, issue_num, delivery_branch, agent_type, delivery_info, token, delivery_sha, delivery_ref, pr_number, repo_key, strict_delivery, _baseline_checkout, event_seq, _anchor_attempt)
                         break
                     except WorkspaceBaselineError as _abe:
                         if (getattr(_abe, "anchor_fallback", False)
@@ -10631,9 +11302,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                             continue
                         raise
                 if is_inspector_agent(agent_type):
-                    _bs_origin, _bs_local = _refresh_baseline_ref(
-                        issue_dir, base_branch, token=token, repo_key=repo_key,
-                        fetch=not _base_ref_visible)
+                    _bs_origin, _bs_local = _refresh_baseline_ref_locked(base, issue_dir, base_branch, token=token, repo_key=repo_key, fetch=not _base_ref_visible)
                     _bs_refreshed = bool(_bs_origin)
                     log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
                              f"agent={agent_type} baseline={base_branch} "
@@ -10719,18 +11388,12 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         pr_head_available=_pr_head_available,
                                         pr_head_head_check=_pr_head_head_check,
                                         pr_head_hint=_pr_head_hint,
-                                        workspace_identity=_ws_identity)
+                                        workspace_identity=_ws_identity,
+                                        pr_number=pr_number)
                 _exclude_marker_in_git(issue_dir, token=token)
             if not _pr_head_mode:
-                _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
-                                         token=token, requested=requested_branch,
-                                         strict_override=strict_override,
-                                         expected_branch=branch,
-                                         pre_align_failed=_align_failed,
-                                         skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=(_bs_refreshed or _base_ref_visible),
-                                         baseline_source=_baseline_source,
-                                         task_id=task_id, event_seq=event_seq)
+                _check_baseline = not (is_inspector_agent(agent_type) or _author_pr or is_local_baseline_sentinel(base_branch))
+                _validate_issue_baseline_locked(base, issue_dir, issue_num, agent_type, base_branch, token=token, requested=requested_branch, strict_override=strict_override, expected_branch=branch, pre_align_failed=_align_failed, skip_for_author_pr=_author_pr, baseline_refreshed=(_bs_refreshed or _base_ref_visible), baseline_source=_baseline_source, task_id=task_id, event_seq=event_seq, check_baseline=_check_baseline)
             try:
                 _srb = scene_repo_binding_status(repo_key, issue_dir, issue_num)
                 if not _srb.get("ok"):
@@ -10938,12 +11601,21 @@ def _repush_check_remote_tip(base, url, target_branch, head_sha, token, repo_key
     return remote_tip, None, None
 
 
+def _apply_repush_error(out: dict, err: tuple) -> dict:
+    """把 ``(code, reason[, reason_code])`` 落到 repush 结果体，原因码不得丢失。"""
+    out.update(code=err[0], reason=err[1])
+    if len(err) > 2 and err[2]:
+        out["reason_code"] = err[2]
+    return out
+
+
 def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                          repo_key, dry_run):
     """Run push guard, optional dry-run, or actual push with post-push lease refresh.
 
     Returns ``(out_update, error)`` where ``out_update`` is a dict to merge into
-    ``out`` on success, and ``error`` is a ``(code, reason)`` tuple on failure.
+    ``out`` on success, and ``error`` is a ``(code, reason[, reason_code])`` tuple
+    on failure. 守卫的稳定原因码随失败一并返回，调用方不需要再猜根因。
     """
     _gkw = {"repo_key": repo_key} if token else {}
     from src.domains.runtime.engine import branch_guard
@@ -10959,11 +11631,13 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                 repo_key, target_branch).get("expected_remote_sha", ""),
             pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
     except Exception as e:  # noqa: BLE001 - 判定通道异常不得静默放行
-        return None, ("guard_blocked", f"push guard check failed: {e}"[:300])
+        return None, ("guard_blocked", f"push guard check failed: {e}"[:300],
+                      getattr(e, "reason_code", "") or "")
     if not _verdict.get("allowed"):
         return None, ("guard_blocked",
                       (_verdict.get("message")
-                       or f"push guard blocked: {_verdict.get('reason') or ''}")[:300])
+                       or f"push guard blocked: {_verdict.get('reason') or ''}")[:300],
+                      _verdict.get("reason_code") or "")
     _refresh = _verdict.get("refresh_expected")
     if _refresh:
         try:
@@ -11038,7 +11712,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
     head_sha, temp_ref, _err = _repush_resolve_bundle_head(
         repo_key, issue_num, agent_type, token, base, bundle_path)
     if _err:
-        out.update(code=_err[0], reason=_err[1])
+        _apply_repush_error(out, _err)
         return out
     out["head"] = head_sha
     temp_remote_ref = f"refs/grape-repush/{issue_num}/remote-{uuid.uuid4().hex}"
@@ -11073,19 +11747,25 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             _cm = branch_guard.branch_lease(repo_key, target_branch)
             _lease = _cm.__enter__()
             _lease_cm = _cm
-        except Exception as e:  # noqa: BLE001 - 守卫依赖不可用不阻断交付通道
-            log.warning(f"repush: branch lease unavailable {repo_key}:{target_branch}: {e}")
-            _lease = {"ok": True, "degraded": True}
+        except Exception as e:  # noqa: BLE001
+            # Issue #7595：守卫依赖/状态不可用不得 fail-open，显式非成功。
+            _code = getattr(e, "reason_code", "") or "guard_unavailable"
+            out.update(code="guard_blocked", reason=f"分支租约不可用（{_code}）: {e}"[:300],
+                       reason_code=_code)
+            return out
         if not _lease.get("ok"):
-            out.update(code="branch_locked",
-                       reason=(_lease.get("message") or _lease.get("reason")
-                               or f"分支 {target_branch} 正被其它任务占用"))
+            _why = (_lease.get("message") or _lease.get("reason")
+                    or f"分支 {target_branch} 正被其它任务占用")
+            _rc = _lease.get("reason_code") or ""
+            out.update(code=("guard_blocked" if _rc not in ("", "guard_lease_rejected")
+                             else "branch_locked"),
+                       reason=_why, reason_code=_rc)
             return out
 
         remote_tip, _idempotent_reason, _err = _repush_check_remote_tip(
             base, url, target_branch, head_sha, token, repo_key, temp_remote_ref)
         if _err:
-            out.update(code=_err[0], reason=_err[1])
+            _apply_repush_error(out, _err)
             return out
         if _idempotent_reason:
             out.update(ok=True, code="ok", already=True, reason=_idempotent_reason)
@@ -11099,7 +11779,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             base, url, head_sha, target_branch, remote_tip, token,
             repo_key, dry_run)
         if _err:
-            out.update(code=_err[0], reason=_err[1])
+            _apply_repush_error(out, _err)
             return out
         out.update(_push_update)
         if open_mr and out.get("ok"):
@@ -12040,87 +12720,177 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 _run_git(["-C", base, "worktree", "prune"])
         if not os.path.isdir(issues_root):
             return
+        def _has_commits_since_marker(agent_dir: str, marker: dict) -> bool:
+            identity = marker.get("workspace_identity")
+            expected = ""
+            if isinstance(identity, dict):
+                expected = str(identity.get("head_sha") or "").strip()
+            if not expected:
+                expected = str(marker.get("head_sha") or "").strip()
+            if expected:
+                r = _run_git(["-C", agent_dir, "rev-parse", "HEAD"])
+                if r is None or r.returncode != 0 or not (r.stdout or "").strip():
+                    return True
+                return (r.stdout or "").strip() != expected
+            from src.domains.runtime.engine.worktree_guard import collect_reset_risk
+            _risk = collect_reset_risk(
+                agent_dir, base_branch=str(marker.get("baseline") or ""),
+                repo_key=repo_key)
+            return bool(_risk.get("scan_failed") or _risk.get("head_missing")
+                        or _risk.get("unpushed_count") != 0)
+
+        def _decide_workspace(agent_dir: str, num: str, agent: str,
+                            pr_number: str = "") -> dict:
+            """判定段（归属/活跃/TTL/风险）：只判不删，返回 action 及上下文。
+
+            action：``keep``（保留）、``orphan_remove``（无标记空目录回收）、
+            ``orphan_keep``（无标记非空目录保留）、``reclaim``（进入归档保全段）；
+            reclaim 额外带 marker/has_git/token 供后续段复用。
+            """
+            if os.path.realpath(agent_dir) in _active_real:
+                return {"action": "keep"}
+            # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
+            # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
+            if workspace_in_flight(agent_dir, repo_key, num, agent,
+                                   active=_inflight(), now=now,
+                                   pr_number=pr_number,
+                                   active_workdirs=_inflight_dirs()):
+                return {"action": "keep"}
+            try:
+                age = now - os.path.getmtime(agent_dir)
+            except Exception:
+                age = 0
+            if age <= ttl:
+                return {"action": "keep"}
+            marker = _read_workspace_marker(agent_dir)
+            has_git = os.path.exists(os.path.join(agent_dir, ".git"))
+            if not marker:
+                if not has_git and not os.listdir(agent_dir):
+                    # 跨 Issue 空目录残留（无 .git、无内容、超 TTL）→ orphan 回收
+                    return {"action": "orphan_remove"}
+                return {"action": "orphan_keep"}
+            _owner_issue = str(marker.get("issue_number") or "").lstrip("#")
+            if (_owner_issue != str(num)
+                    or str(marker.get("agent") or "") != agent):
+                return {"action": "keep"}  # 归属不明：不确认属于当前工位，保留
+            # PR 维度归属核对：标记里的 pr_number 必须与目录键一致；老标记缺失
+            # 该字段时无法确认 PR 归属 → 保守保留，不误删。
+            _owner_pr = str(marker.get("pr_number") or "").strip()
+            if _owner_pr != str(pr_number or "").strip():
+                return {"action": "keep"}
+            # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
+            # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
+            from src.domains.runtime.engine.worktree_guard import (
+                reclaim_issue_workdir, workspace_reclaim_guard)
+            _token = _repo_token(repo_key)
+            _decision = workspace_reclaim_guard(
+                agent_dir, token=_token, now=now)
+            if not _decision["allow"]:
+                return {"action": "keep"}
+            # 有独有提交（工位创建基线之外的新提交）→ 保留现场，避免回收丢码。
+            # 仅对 PR 工位生效：issue 级工位沿用 #6875 的「归档 bundle 后回收」
+            # 语义（两层语义各自保留，互不覆盖）。
+            if pr_number and _has_commits_since_marker(agent_dir, marker):
+                return {"action": "keep"}
+            return {"action": "reclaim", "marker": marker,
+                    "has_git": has_git, "token": _token}
+
+        def _preserve_before_reclaim(agent_dir: str, num: str, agent: str,
+                                     pr_number: str, marker: dict,
+                                     token: str) -> dict | None:
+            """归档保全段：快照 + 归档 bundle；不可靠则返回 None（保留现场）。"""
+            from src.domains.runtime.engine.worktree_guard import reclaim_issue_workdir
+            # 带归属标记、超期、无活跃任务且工作区干净 → 回收。
+            # 存档标签优先 marker.task_id，缺省用 issue+PR+agent：同一轮巡检多份
+            # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖。
+            label = _archive_workspace_label(
+                num, agent, marker.get("task_id"), pr_number=pr_number)
+            # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
+            # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
+            _snap = archive_workspace_platform_assets(
+                agent_dir, repo_key, task_id=label, suffix="-patrol")
+            if _snap is None:
+                return None
+            # 超期且无在飞任务时过统一保全闸：未提交与未推送改动先归档
+            # （bundle + dirty.patch + manifest），归档不完整即拒绝删除；
+            # reclaim 内部会再跑一次纯判定，状态变化时按更保守的一次保留现场。
+            _reclaim = reclaim_issue_workdir(
+                agent_dir, reason="patrol_ttl",
+                token=token, skip_if_dirty=True, now=now)
+            if not _reclaim["allow"]:
+                return None
+            if _reclaim["bundle_path"]:
+                log.warning(f"workspace patrol archived before reclaim "
+                            f"issue={num} agent={agent} "
+                            f"bundle={_reclaim['bundle_path']} "
+                            f"archived_at={_reclaim['archived_at'] or '-'}")
+            return _reclaim
+
+        def _remove_reclaimed_workspace(agent_dir: str, num: str, agent: str,
+                                        pr_number: str, marker: dict,
+                                        has_git: bool) -> None:
+            """删除清理段：worktree remove → rmtree → 处置留痕（含 PR 维度）。"""
+            if base and has_git:
+                with _repo_lock(_lock_base):
+                    _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
+            shutil.rmtree(agent_dir, ignore_errors=True)
+            _drop_fidelity_baseline(agent_dir)
+            if os.path.isdir(agent_dir):
+                stats["kept"] += 1  # 移除失败（#1891 只读卷）→ 保留计数
+                return
+            stats["removed"] += 1
+            _clear_deferred_reset_for_removed_workdir(agent_dir)
+            _record_workspace_disposal(
+                repo_key, num, agent, action_type="workspace_reclaim",
+                trigger="auto", actor="system", reason="patrol_ttl",
+                task_id=str(marker.get("task_id") or ""),
+                pr_number=pr_number)
+
+        def _scan_workspace(agent_dir: str, num: str, agent: str,
+                            pr_number: str = "") -> None:
+            """编排：判定 → 归档保全 → 删除清理；任一段拦下即保留。"""
+            if not os.path.isdir(agent_dir):
+                return
+            _d = _decide_workspace(agent_dir, num, agent, pr_number)
+            if _d["action"] == "keep":
+                stats["kept"] += 1
+                return
+            if _d["action"] == "orphan_remove":
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                stats["orphan"] += 1
+                if not os.path.isdir(agent_dir):
+                    _clear_deferred_reset_for_removed_workdir(agent_dir)
+                return
+            if _d["action"] == "orphan_keep":
+                stats["orphan"] += 1  # 无标记非空目录：计 orphan、保留（人工 worktree 防误删）
+                return
+            _reclaim = _preserve_before_reclaim(
+                agent_dir, num, agent, pr_number, _d["marker"], _d["token"])
+            if _reclaim is None:
+                stats["kept"] += 1
+                return
+            _remove_reclaimed_workspace(
+                agent_dir, num, agent, pr_number, _d["marker"], _d["has_git"])
+
         for num in os.listdir(issues_root):
             issue_dir = os.path.join(issues_root, num)
             if not os.path.isdir(issue_dir):
                 continue
-            for agent in os.listdir(issue_dir):
-                if agent not in _GIT_AGENTS:
+            for agent in _GIT_AGENTS:
+                _scan_workspace(os.path.join(issue_dir, agent), num, agent)
+            for sub in os.listdir(issue_dir):
+                if not sub.startswith("pr-") or _pr_dir_key(sub[3:]) != sub:
                     continue
-                agent_dir = os.path.join(issue_dir, agent)
-                if not os.path.isdir(agent_dir):
+                pr_dir = os.path.join(issue_dir, sub)
+                if not os.path.isdir(pr_dir):
                     continue
-                if os.path.realpath(agent_dir) in _active_real:
-                    stats["kept"] += 1
-                    continue
-                # 执行态保护：租约有效、有未终态任务、或派生进程仍存活时跳过。
-                if workspace_in_flight(agent_dir, repo_key, num, agent,
-                                       active=_inflight(), now=now,
-                                       active_workdirs=_inflight_dirs()):
-                    stats["kept"] += 1
-                    continue
-                try:
-                    age = now - os.path.getmtime(agent_dir)
-                except Exception:
-                    age = 0
-                if age <= ttl:
-                    stats["kept"] += 1
-                    continue
-                marker = _read_workspace_marker(agent_dir)
-                has_git = os.path.exists(os.path.join(agent_dir, ".git"))
-                if marker:
-                    from src.domains.runtime.engine.worktree_guard import (
-                        reclaim_issue_workdir, workspace_reclaim_guard)
-                    # 先在无归档副作用的纯判定里确定是否允许回收：dirty/租约有效/
-                    # 状态不可读的目录直接保留，避免每轮先做一次全量 copytree 快照。
-                    _token = _repo_token(repo_key)
-                    _decision = workspace_reclaim_guard(
-                        agent_dir, token=_token, now=now)
-                    if not _decision["allow"]:
-                        stats["kept"] += 1
-                        continue
-                    # .skills 等物化目录被 gitignore 忽略，删除前做文件系统级快照，归档不完整则保留。
-                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
-                    _snap = archive_workspace_platform_assets(
-                        agent_dir, repo_key, task_id=label, suffix="-patrol")
-                    if _snap is None:
-                        stats["kept"] += 1
-                        continue
-                    # 超期且无在飞任务时过统一保全闸：未提交与未推送改动先归档
-                    # （bundle + dirty.patch + manifest），归档不完整即拒绝删除；
-                    # reclaim 内部会再跑一次纯判定，状态变化时按更保守的一次保留现场。
-                    _reclaim = reclaim_issue_workdir(
-                        agent_dir, reason="patrol_ttl",
-                        token=_token, skip_if_dirty=True, now=now)
-                    if not _reclaim["allow"]:
-                        stats["kept"] += 1
-                        continue
-                    if _reclaim["bundle_path"]:
-                        log.warning(f"workspace patrol archived before reclaim "
-                                    f"issue={num} agent={agent} "
-                                    f"bundle={_reclaim['bundle_path']} "
-                                    f"archived_at={_reclaim['archived_at'] or '-'}")
-                    if base and has_git:
-                        with _repo_lock(_lock_base):
-                            _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
-                    shutil.rmtree(agent_dir, ignore_errors=True)
-                    _drop_fidelity_baseline(agent_dir)
-                    if os.path.isdir(agent_dir):
-                        stats["kept"] += 1
-                    else:
-                        stats["removed"] += 1
-                        _clear_deferred_reset_for_removed_workdir(agent_dir)
-                        _record_workspace_disposal(
-                            repo_key, num, agent, action_type="workspace_reclaim",
-                            trigger="auto", actor="system", reason="patrol_ttl",
-                            task_id=str(marker.get("task_id") or ""))
-                elif not has_git and not os.listdir(agent_dir):
-                    shutil.rmtree(agent_dir, ignore_errors=True)
-                    stats["orphan"] += 1
-                    if not os.path.isdir(agent_dir):
-                        _clear_deferred_reset_for_removed_workdir(agent_dir)
-                else:
-                    stats["orphan"] += 1
+                pr_number = sub[3:]
+                for agent in _GIT_AGENTS:
+                    _scan_workspace(os.path.join(pr_dir, agent), num, agent,
+                                     pr_number=pr_number)
+                if os.path.isdir(pr_dir) and not os.listdir(pr_dir):
+                    shutil.rmtree(pr_dir, ignore_errors=True)
+        # 清理空的 issue 目录壳（worktree 回收后的空壳，避免目录树无限增长）
         try:
             for num in os.listdir(issues_root):
                 issue_dir = os.path.join(issues_root, num)
@@ -12589,7 +13359,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     `checkout_failed` / `status_failed` 原样回传，供基线错误对象 reason/errors 诊断。
     """
     out = {"aligned": False, "old_sha": "", "new_sha": "", "reason": "",
-           "stderr": ""}
+           "stderr": "", "align": ""}
     if not wt_dir or not delivery_sha:
         out["reason"] = "no_delivery_sha"
         return out
@@ -12599,10 +13369,12 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
         out["aligned"] = True
         out["new_sha"] = old_sha
         out["reason"] = "already_aligned"
+        out["align"] = DELIVERY_ALIGN_ALIGNED
         return out
     entries = _porcelain_entries(wt_dir, token=token)
     if entries is None:
         out["reason"] = "status_failed"
+        out["align"] = DELIVERY_ALIGN_UNVERIFIED
         log.warning(
             f"repogit: worktree {wt_dir} git status unreadable, skip delivery alignment "
             f"old={(old_sha or '?')[:12]} target={delivery_sha[:12]}")
@@ -12610,6 +13382,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     dirty_paths = [path for _flag, path in entries if not _is_ignored_dirt(path)]
     if dirty_paths:
         out["reason"] = "dirty_skip"
+        out["align"] = DELIVERY_ALIGN_DIRTY_SKIP
         log.warning(
             f"repogit: worktree {wt_dir} dirty (tracked/untracked), skip delivery alignment "
             f"old={old_sha[:12] if old_sha else '?'} target={delivery_sha[:12]} "
@@ -12630,6 +13403,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
                  token=token, timeout=_git_delivery_align_timeout())
     if r is None or r.returncode != 0:
         out["reason"] = "checkout_failed"
+        out["align"] = DELIVERY_ALIGN_UNVERIFIED
         out["stderr"] = out["stderr"] or (
             ((r.stderr if r is not None else "git exec failed") or "")[:300])
         log.warning(
@@ -12640,6 +13414,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     out["aligned"] = True
     out["new_sha"] = worktree_head_sha(wt_dir, token=token)
     out["reason"] = "aligned"
+    out["align"] = DELIVERY_ALIGN_ALIGNED
     log.info(
         f"repogit: worktree {wt_dir} aligned to delivery "
         f"old={(old_sha or '?')[:12]} new={(out['new_sha'] or '?')[:12]}")
@@ -12818,12 +13593,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
       复用 ``wt_dir``；消费侧改造另单）；
     - ``GRAPE_DELIVERY_REF``：被检交付 ref（``delivery_info["ref"]`` > env 显式值 > 默认
       ``feat/issue-{N}``）；
-    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha，**仅当 ``delivery_info["aligned"]`` 为真
-      才写入**（``sha`` / ``new_sha``）；对齐没成功（``dirty_skip`` / ``status_failed`` /
-      ``checkout_failed``）或 sha 没解析出来 → 空串，并调用
-      :func:`record_qa_delivery_degraded` 写任务级记录。env 里的显式 SHA 不再作为兜底：
-      未校验的 sha 会让消费侧拿到「env 声称 X、工作区实际 Y」，而 worker 路径没有
-      ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
+    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha，当 ``delivery_info["aligned"]`` 为真或
+      物化树内容度量通过（``tree_verified``）时写入（``sha`` / ``new_sha``）；两者都不
+      成立（``dirty_skip`` / ``status_failed`` / ``checkout_failed``）或 sha 没解析出来
+      → 空串，并调用 :func:`record_qa_delivery_degraded` 写任务级记录。env 里的显式
+      SHA 不作为兜底：未校验的 sha 会让消费侧拿到「env 声称 X、工作区实际 Y」，而
+      worker 路径没有 ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
     - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
 
     Issue #4842 R2/J5/J7：降级时**额外**带出
@@ -12833,6 +13608,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
     ``GRAPE_DELIVERY_DEGRADED_REASON``（如 ``readonly_unrefreshable`` /
     ``pr_query_failed: ...``），让任务上下文/消费侧能按形态选择替代读取方式或先重取
     `pulls get`。这些键只在降级信息里出现，正常对齐仍严格是四键，不改变既有四键契约。
+
+    Issue #6807：对齐不可行时 delivery_info 带 ``tree``（物化目录）与 ``align``
+    （aligned/readonly/dirty_skip/no_worktree/unverified）；这里有树就下发
+    ``GRAPE_DELIVERY_TREE``（``tree_verified`` 时连同 ``GRAPE_DELIVERY_SHA``），
+    降级形态再下发 ``GRAPE_DELIVERY_ALIGN``；本轮回到 aligned 时显式清空上一轮
+    残留树路径（覆盖语义）。
 
     幂等：以自身产出（同源 ``delivery_info``）再装配一次，键值不变。
     降级留痕按 ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未对齐）
@@ -12863,7 +13644,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
     _resolved_sha = ((info.get("sha") or "").strip()
                      or (info.get("new_sha") or "").strip())
     _aligned = bool(info.get("aligned"))
-    _sha = _resolved_sha if (_aligned and _resolved_sha) else ""
+    # Issue #6807：物化树已按被审 sha 自校验通过时同样可作为交付锚点（工位未对齐
+    # 不等于交付内容不可用）；未物化/未校验的 sha 仍不得进 env。
+    _tree = (info.get("tree") or "").strip()
+    _tree_ok = bool(info.get("tree_verified"))
+    _align = (info.get("align") or "").strip()
+    _sha = _resolved_sha if ((_aligned or _tree_ok) and _resolved_sha) else ""
     out = {
         "GRAPE_CASE_DIR": ((base.get("GRAPE_CASE_DIR") or "").strip() or (wt_dir or "")),
         "GRAPE_DELIVERY_REF": ((info.get("ref") or "").strip()
@@ -12887,7 +13673,26 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         _deg_reason = (info.get("reason") or "").strip()
         if _deg_reason:
             out[DELIVERY_DEGRADED_REASON_ENV] = _deg_reason
-    if not _sha:
+        elif (base.get(DELIVERY_DEGRADED_REASON_ENV) or "").strip():
+            out[DELIVERY_DEGRADED_REASON_ENV] = ""
+    elif (base.get(DELIVERY_HEAD_CHECK_ENV) or "").strip():
+        out[DELIVERY_HEAD_CHECK_ENV] = ""
+        out[DELIVERY_DEGRADED_REASON_ENV] = ""
+    # Issue #6807：只有内容度量通过的物化树才导出；本轮没有可信树时清掉上一轮
+    # 残留路径/对齐形态，否则消费侧会读旧 head 的树。
+    _tree_out = _tree if (_tree and _tree_ok) else ""
+    if _tree_out:
+        out[DELIVERY_TREE_ENV] = _tree_out
+        if _align and _align != DELIVERY_ALIGN_ALIGNED:
+            out[DELIVERY_ALIGN_ENV] = _align
+    else:
+        if (base.get(DELIVERY_TREE_ENV) or "").strip():
+            out[DELIVERY_TREE_ENV] = ""
+        if (base.get(DELIVERY_ALIGN_ENV) or "").strip():
+            out[DELIVERY_ALIGN_ENV] = ""
+    # Issue #5981：漂移/重试观测走事件 payload（_anchor_drift/_anchor_redispatch）与结构化
+    # 日志，不新增无消费方的 env（QA Standards：推测性通用字段应去除）。
+    if not _aligned:
         _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
         record_qa_delivery_degraded(
             task_id, repo_key=repo_key, issue_num=issue_num,

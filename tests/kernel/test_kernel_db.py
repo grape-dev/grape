@@ -95,7 +95,7 @@ def test_schema_mode_default_follows_topology(monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     assert kdb.schema_mode_enabled() is True
 
     # MySQL + 主连接库名 ∈ SCHEMAS → 默认开（未声明拓扑）
@@ -108,7 +108,7 @@ def test_schema_mode_default_follows_topology(monkeypatch):
     assert kdb.schema_mode_enabled() is True
 
     # MySQL + 领域分库命名 → 默认关
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     assert kdb.schema_mode_enabled() is False
     monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt_db")
     assert kdb.schema_mode_enabled() is False
@@ -133,7 +133,7 @@ def test_schema_mode_mysql_database_source(monkeypatch, tmp_path):
     monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:pw@127.0.0.1:3306/grape_mgmt")
     assert kdb.schema_mode_enabled() is True
     # 同一来源的领域分库库名 → 关
-    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:pw@127.0.0.1:3306/grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_URL", "mysql://u:pw@127.0.0.1:3306/example_mgmt")
     assert kdb.schema_mode_enabled() is False
 
     # 配置文件接线（configs/db-backend.json）：无 env 库名/URL 时同样生效
@@ -161,7 +161,7 @@ def test_schema_mode_topology_explicit_overrides(monkeypatch):
 
     # 显式 GRAPE_SCHEMA_MODE 最优先
     monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "unified")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     monkeypatch.setenv("GRAPE_SCHEMA_MODE", "0")
     assert kdb.schema_mode_enabled() is False
     monkeypatch.setenv("GRAPE_DB_TOPOLOGY", "split")
@@ -212,7 +212,7 @@ def test_qualify_sql_bypassed_on_split_topology(monkeypatch):
             pass
 
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     monkeypatch.delenv("DEVOPS_DB_URL", raising=False)
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     monkeypatch.delenv("GRAPE_DB_TOPOLOGY", raising=False)

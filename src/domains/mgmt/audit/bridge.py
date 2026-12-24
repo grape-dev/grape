@@ -111,6 +111,8 @@ def _actor_from_scope(scope: dict) -> Actor:
     if not auth.lower().startswith("bearer "):
         return Actor(id="", type="")
     token = auth[7:].strip()
+    if token.startswith("rta_"):
+        return Actor(id="", type="worker")
     try:
         from src.kernel.auth_sdk.jwt_utils import verify_access_token
         payload = verify_access_token(token) or {}

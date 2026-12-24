@@ -476,15 +476,18 @@ def get_credential(user_id: "int | str", provider: str, kind: str = "",
     pick = None  # (updated_at, -priority, config_json)
     with db_lock:
         c = _mg_db.cursor()
-        for prov, k, prio in cands:
-            c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
-                      "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
-                      (user_id, prov, k))
-            row = c.fetchone()
-            if row and row[0]:
-                cand = (str(row[1] or ""), -prio, row[0])
-                if pick is None or cand[:2] > pick[:2]:
-                    pick = cand
+        try:
+            for prov, k, prio in cands:
+                c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
+                          "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
+                          (user_id, prov, k))
+                row = c.fetchone()
+                if row and row[0]:
+                    cand = (str(row[1] or ""), -prio, row[0])
+                    if pick is None or cand[:2] > pick[:2]:
+                        pick = cand
+        finally:
+            c.close()
     if pick is None:
         return None
     _err: dict = {}
@@ -865,6 +868,16 @@ def _cleanup_usage_log_retention() -> None:
         pass
 
 
+def _ensure_managed_repo_diagnostic_columns(conn) -> None:
+    from src.kernel.ddl_safety import ensure_column
+    c = conn.cursor()
+    for _col in ("host_step", "host_error", "host_updated_at"):
+        try:
+            ensure_column(c, "managed_repos", _col, "TEXT DEFAULT ''")
+        except Exception as _e:
+            log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
+
+
 def init_db():
     """初始化用户相关表（幂等）。
 
@@ -903,19 +916,7 @@ def init_db():
             except Exception:
                 pass
         if not _mr_is_view and not _own_tbl.should_skip("managed_repos"):
-            try:
-                existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
-            except Exception as exc:
-                log.warning("managed_repos 列探测失败，逐列尝试补充诊断列: %s", exc)
-                existing = set()
-            for _col in ("host_step", "host_error", "host_updated_at"):
-                if _col in existing:
-                    continue
-                try:
-                    db.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
-                except Exception as _e:
-                    # 幂等：列已存在属预期；其它失败需留痕（#2126 透明化方向，不外抛中断启动）
-                    log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
+            _ensure_managed_repo_diagnostic_columns(db)
         # oauth_states 的建表已在上面的守卫循环里（owner=mgmt）；这里不再重复执行，
         # 否则非 owner 进程会绕过守卫，在自己的库里建出空壳（2026-11-15 实测：
         # worker/event 的 init_db() 只重建 oauth_states 一张，正是这一行）。
@@ -2684,13 +2685,25 @@ def _repo_bot_token_value(repo_key: str) -> str:
     _col = _safe_token_column(provider)
     with db_lock:
         c = _mg_db.cursor()
-        # ① 卡声明列（gitcode/github 终态）
-        if _col:
+        try:
+            # ① 卡声明列（gitcode/github 终态）
+            if _col:
+                try:
+                    c.execute(
+                        f"SELECT {_col} FROM managed_repos "
+                        f"WHERE repo_key=? AND {_col}!='' LIMIT 1", (repo_key,))
+                    row = c.fetchone()
+                    if row:
+                        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                        _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
+                        if _tok:
+                            return _tok
+                except Exception:
+                    pass
+            # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
             try:
-                c.execute(
-                    f"SELECT {_col} FROM managed_repos "
-                    f"WHERE repo_key=? AND {_col}!='' LIMIT 1", (repo_key,))
-                row = c.fetchone()
+                # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
+                row = _insight_public.repo_credential_meta(repo_key, "bot")
                 if row:
                     from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
                     _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
@@ -2698,18 +2711,9 @@ def _repo_bot_token_value(repo_key: str) -> str:
                         return _tok
             except Exception:
                 pass
-        # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
-        try:
-            # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
-            row = _insight_public.repo_credential_meta(repo_key, "bot")
-            if row:
-                from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-                _tok = decrypt_field_or_empty(row[0] or "", field="bot_token", repo_key=repo_key)
-                if _tok:
-                    return _tok
-        except Exception:
-            pass
-        return ""
+            return ""
+        finally:
+            c.close()
 
 
 def get_bot_token_by_repo(repo_owner: str, repo_name: str) -> str:
@@ -3178,13 +3182,16 @@ def get_host_user_id(repo_key: str) -> "str | int":
     try:
         with db_lock:
             c = _mg_db.cursor()
-            c.execute(
-                "SELECT host_user_id FROM managed_repos WHERE repo_key=? LIMIT 1",
-                (repo_key,),
-            )
-            row = c.fetchone()
-            if row and str(row[0] or "") not in ("", "0"):
-                return str(row[0])
+            try:
+                c.execute(
+                    "SELECT host_user_id FROM managed_repos WHERE repo_key=? LIMIT 1",
+                    (repo_key,),
+                )
+                row = c.fetchone()
+                if row and str(row[0] or "") not in ("", "0"):
+                    return str(row[0])
+            finally:
+                c.close()
     except Exception as e:
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
@@ -6221,10 +6228,16 @@ def _rows_to_runtimes(rows) -> list[dict]:
         raw = _col(r, name)
         return json.loads(raw) if raw else default
 
+    from src.domains.runtime.public import derive_install_state as _install_state
+    from src.domains.runtime.public import derive_install_reason_code as _install_reason_code
+
     return [
         {"id": r[0], "name": _td(_col(r, "name")),
          "display_name": _td(_col(r, "display_name") or _col(r, "name")),
-         "installed": bool(_col(r, "installed", 0)),
+         "installed": _install_state(_col(r, "installed", None)) != "missing",
+         "install_state": _install_state(_col(r, "installed", None)),
+         "reason": _col(r, "backend_reason"),
+         "reason_code": _install_reason_code(_col(r, "backend_reason")),
          "cli_path": _col(r, "cli_path"), "version": _col(r, "version"),
          "healthy": bool(_col(r, "healthy", 0)),
          "pip_package": _col(r, "pip_package"), "updated_at": _col(r, "updated_at"),

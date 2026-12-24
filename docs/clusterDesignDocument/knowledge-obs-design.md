@@ -1052,7 +1052,15 @@ _read_file 查 DB 不限 scope——当前 file_path 格式不同不会冲突，
 
 sync_loop 处理 obs_key 为空的记录时，文件不存在的记录（老 repo 已删除）每次循环都会重新查到 → 反复尝试 → 浪费 DB 查询 + 日志。
 
-### 修复
+### 修复（Issue #6702 起：死链持久终态，替代下列内存集合方案）
+
+- 文件不存在且仓库根在本机（本实例已物化）时，同一事务内 `UPDATE agent_shared_knowledge SET obs_key='__not_found__', updated_at=now()`：哨兵行不满足「obs_key 为空」扫描谓词，移出扫描集与 remaining 计数；仓库根不在本机只跳过，因为各实例 workspace 跟随运行用户家目录、互不共享，看不出是「远端已物化」还是「已删除」，置哨兵后无撤销路径
+- 哨兵常量 `OBS_KEY_NOT_FOUND`（src/domains/mgmt/knowledge.py）为单一真源；读取 obs_key 的各处（_query_knowledge_obs / read_entry_content / baseline 文件清单 / OBS 对象删除清单 / 知识看板展示）把哨兵视同「无 OBS 对象」
+- 持久性由 DB 哨兵承担：进程重启、多实例都不再重放；首个发现该行的一次性 WARNING 替代原 ERROR，写库失败才记 ERROR
+- 扫描游标在处理每行前推进，避免 `continue` 跳过推进后同一批行在 pass 内被反复取回（整批写库失败时成无退避紧循环）
+- 存量死链行由 scripts/fix_6702_dead_knowledge_links.py 逐行 stat 校验后回填（与 sync pass 共用路径解析与物化判定，默认 dry-run，可重入）
+
+以下为 2026-08-27 的原始内存集合方案（已被上方哨兵终态取代，仅存档）：
 
 - 加 `_sync_not_found` 集合记录文件不存在的 rid
 - 进入循环时先检查 rid 是否在集合中 → 跳过
@@ -1089,7 +1097,7 @@ read_with_cache 缓存存的是 actual_hash（OBS 内容的 hash），但命中�
 ### 第十四轮其他检查项
 
 - sync_loop except 块 ✅（文件不存在 + 读取失败都不影响其他数据）
-- _sync_not_found 模块级 set ✅（单实例有效，重启清空）
+- _sync_not_found 模块级 set ✅（单实例有效，重启清空）——Issue #6702 起被 obs_key 哨兵终态取代，集合已移除
 - member_files OBS rel_path ✅（和本地模式格式一致）
 - baseline key 一致性 ✅（VOD / generate_file_urls / load_project_info 三者一致）
 

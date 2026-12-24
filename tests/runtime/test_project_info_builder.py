@@ -284,9 +284,10 @@ class TestBuildProjectInfoTokenPassing:
 class TestCapHelper:
     def test_empty_returns_na(self):
         from src.domains.runtime.project_info.builder import _cap
-        assert _cap("", 100) == "N/A"
-        assert _cap(None, 100) == "N/A"
-        assert _cap("   ", 100) == "N/A"
+        # Issue #3439：非降级真空占位从裸 N/A 改为「N/A（无对应内容）」
+        assert _cap("", 100) == "N/A（无对应内容）"
+        assert _cap(None, 100) == "N/A（无对应内容）"
+        assert _cap("   ", 100) == "N/A（无对应内容）"
 
     def test_within_limit_returns_original(self):
         from src.domains.runtime.project_info.builder import _cap
@@ -352,11 +353,13 @@ class TestContentEnrich:
         assert "sections_char_counts" in meta
 
     def test_branches_fallback_when_api_empty(self, _tmp_workspace, monkeypatch):
-        """分支 API 失败 → 回落 main/master（build 不降级）。"""
+        """分支 API 失败（探测不可判定，非确认空仓）→ 回落 main/master（build 不降级）。"""
         self._mock_all(monkeypatch)
         monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_files_section", lambda work, directory, max_depth=3: "")
         monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_branches",
-                            lambda repo_key, owner, rname, token="": ([], ""))
+                            lambda repo_key, owner, rname, token="": (None, ""))
+        monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_latest_commit",
+                            lambda repo_key, owner, rname, token="": None)
         from src.domains.runtime.project_info.builder import build_project_info
         from src.kernel.repo_key import workspace_repo_dir
         r = build_project_info("gitcode:org/test")

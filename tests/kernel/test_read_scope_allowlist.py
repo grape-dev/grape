@@ -30,6 +30,9 @@ FROZEN: dict[str, str] = {
     "settings_execution_mode_get": "/api/settings/execution-mode",
     "settings_gitcode_repo_get": "/api/settings/gitcode-repo/{owner}/{repo}",
     "settings_llm_credentials": "/api/settings/llm-credentials",
+    # 仅给登录用户在「设置 → LLM」看自己的凭据状态：含 api_key_present 等账户私有信息，
+    # 按设计不向 tk_ 会话/API Key 开放（凭据面统一 user_only）。
+    "settings_system_llm_status": "/api/settings/llm-credentials/system-status",
     "settings_repo_llm_credentials_list": "/api/settings/llm-credentials/repo",
     "settings_llm_engine_types": "/api/settings/llm-engine-types",
     "settings_notifications_get": "/api/settings/notifications",

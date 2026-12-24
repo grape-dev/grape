@@ -152,8 +152,6 @@
     "username_placeholder": "Search by username (e.g. songspace)",
     "role_label": "Role",
     "role_owner": "Organization owner",
-    "role_admin": "Organization admin",
-    "role_member": "Organization member",
     "permission_settings": "Permission settings",
     "member_permissions": "Permissions",
     "transfer_owner": "Transfer ownership",

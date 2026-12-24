@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 511,
-  "min_endpoint_count": 459,
+  "endpoint_count": 513,
+  "min_endpoint_count": 461,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sandbox admin GET endpoints accept admin console JWT via require_no_session_token_or_admin (x-token-scope user_only -> user_or_admin)",
-  "source_commit": "0ff4453032"
+  "change_reason": "sync PR#4478 onto dev e260c6bee3: worker-pull queue, provider/credential governance, A13 traces/profiles, A14 contract, B2 env config, C3 audit, devbox chain",
+  "source_commit": "unknown"
 }

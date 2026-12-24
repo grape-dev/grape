@@ -65,6 +65,14 @@ EVENT_TYPES = frozenset({
     "admin_password_changed",        # admin 修改自己的密码
     "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
     "admin_config_saved",            # admin 保存平台凭据配置
+    "admin_provider_visibility_read_failed",  # Provider 归属读失败但按 fail-open 放行（detail 含 provider_id/异常类型，不落凭据）
+    "admin_provider_bound_worker_read_failed",  # Provider→Worker 绑定读失败但按 fail-open 放行清理（detail 只记 provider_id/异常类型）
+    "background_task_failed",        # 统一后台任务包装捕获到未处理异常（detail 只记 task/job/provider 与脱敏异常摘要，不新建表）
+    "task_llm_blocked",              # 认领资格闸：任务因缺 LLM 凭据留队列（不消费，配置后自动恢复）
+    # DevBox 凭据延迟校验（worker-pull，文档 §10.22.0）：结论只来自 Worker 回报。
+    "sandbox_credential_validated",  # 校验通过：provider valid/enabled（detail 只记 id/状态/来源）
+    "sandbox_credential_validation_failed",  # 校验失败：provider invalid/disabled + relay 回收结果
+    "pull_worker_upgrade_rejected",  # pull worker 自升级下载被信任链拒绝（非 https/缺 sha256/不匹配；detail 只记 reason/url/sha，不落 token）
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
     "managed_repo_metadata_update",  # 托管仓库展示元数据回写（C3：列表页改名刷新 UPDATE managed_repos；detail 只记 repo_key/变更字段，不落凭据）
@@ -95,6 +103,7 @@ EVENT_TYPES = frozenset({
     "session_token_rotate",
     "session_token_unknown",
     "issue_admin_confirmed",        # 仓库 admin 确认需求完成（Issue #393：人工终审留痕）
+    "issue_created",
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
     "task_result_overwritten",        # 自报冲正 CAS 覆盖终态 result_text（Issue #3604 / PR !2663 QA C3：系统态写须留痕，detail 只放 task_id/旧值摘要）
     "task_token_renewed",             # 任务会话 token 轮换（MR !3138 R7 C3：tk_ 续签是凭据生命周期写操作，必须可审计；detail 只放 task_id/agent_type/expires_at，不落 token 值）
@@ -107,7 +116,11 @@ EVENT_TYPES = frozenset({
     "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
+    "devbox_credential_reissued",    # DevBox 旧 appkey invalid → 回收旧 Key 后重新换发（§10.22.0；detail 只记新旧 credential/key id，不落 Key 明文）
+    "devbox_credential_reissue_failed",  # DevBox 换发失败但旧凭据保留（revoke 成功/mint 失败；detail 只记 credential/provider/owner/reason）
+    "devbox_reissue_rate_limited",   # 自动换发触达冷却/每小时上限转人工（detail 只记 owner/scope/attempts）
     "runtime_credential_max_concurrent_set",  # 凭据并发上限修改留痕（MR !4348 C3）
+    "runtime_credential_renamed",  # 凭据改名留痕（P1-1 横向越权整改：改他人 worker 名可劫持/混淆设备归属；detail 只记 cid/old/new/operator，不落 token）
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
@@ -143,7 +156,8 @@ EVENT_TYPES = frozenset({
     "org_content_sync_failed",      # ready 后异步组织内容/地图同步最终失败（QA #3101 C3）
     "issue_pipeline_advanced",      # 流水线确定性推进（manual/patrol；detail 含任务/from/to/seq，不落正文）
     "issue_pipeline_triggered_from_created",  # 挂单首次触发入链（Issue #3621 / #3913 C3：created→vod 留痕；detail 含 repo_key/issue_id/issue_number/from_stage/to_stage/actor/seq）
-    "branch_guard_degraded_push",   # pre-push 分支守卫依赖故障受控降级放行（Issue #4963；detail 含 repo_key/head_branch/port/reason_code/fault_class/safety_precondition，不含凭据）
+    "obs_incident_issue_register",  # 事故台账 issue 覆盖登记（Issue #6809 C3：detail 只记 dedup_key/issue_url/updated_rows）
+    "branch_guard_fail_open",       # pre-push 分支守卫异常/锁库只读阻断留痕（Issue #7422 / #7196 共用通道；detail 含 reason_code/exception_type/脱敏 error_message/fail_open=false/allow_result=blocked，不含凭据）
     # Issue #2112：组织需求跨仓下派（6 类事件，未登记会走 Unknown 分支丢弃）
     "dispatch_created",             # 下派批次创建
     "target_created",               # 单目标子 Issue 创建成功

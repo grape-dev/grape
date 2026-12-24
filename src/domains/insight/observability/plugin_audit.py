@@ -181,11 +181,15 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
     越权 `repo` → 抛 RepoNotVisible（路由转 404）。
     duration_min/duration_max：耗时（毫秒）闭区间筛选，两端均可选（Spec-a 验收「可筛 耗时」）。
     facets 携带筛选条下拉取值（plugins / adapters / outcomes 计数）。
+    since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
+    （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
+    from src.domains.insight.observability.time_window import resolve_window
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
 
+    since, until = resolve_window(since, until)
     visible = set(_visible_repo_keys(user))
     if repo:
         want = {to_repo_key(repo), to_repo_key(repo, "github")}
@@ -195,7 +199,8 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
         visible = set(hit)
     if not visible:
         return {"total": 0, "items": [], "facets": {"plugins": [], "adapters": [], "outcomes": {}},
-                "limit": max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT)), "offset": 0}
+                "limit": max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT)), "offset": 0,
+                "since": since, "until": until, "scoped_repos": 0}
 
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
@@ -275,7 +280,8 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
     except Exception:
         pass
     return {"total": total, "items": items, "facets": facets,
-            "limit": limit, "offset": offset, "scoped_repos": len(visible)}
+            "limit": limit, "offset": offset, "scoped_repos": len(visible),
+            "since": since, "until": until}
 
 
 # ---------------------------------------------------------------- 统计（用量/失败率）

@@ -52,9 +52,20 @@ class GitStoreAdapter:
         return VcsApiClient(provider=provider, token=self._token(target_key),
                             owner=owner, repo=repo)
 
-    def _default_branch(self, client) -> str:
+    def _base_branch(self, target_key: str, client) -> str:
+        configured = ""
+        if self.config is not None:
+            target = self.config.load(target_key)
+            if target is not None:
+                configured = str(target.base_branch or "").strip()
+        if configured:
+            return configured
         branch = client.get_default_branch()
         return str(branch or "main")
+
+    @staticmethod
+    def _rolling_branch(base_branch: str) -> str:
+        return f"{ROLLING_BRANCH}/{base_branch}"
 
     def _get_file(self, client, path: str, ref: str) -> str | None:
         response = client.get_file(path, ref)
@@ -90,13 +101,14 @@ class GitStoreAdapter:
 
     def load_manifest(self, target_key: str) -> Manifest | None:
         client = self._client(target_key)
-        content = self._get_file(client, f"{CONTEXT_ROOT}/{MANIFEST_REL}", "")
+        base = self._base_branch(target_key, client)
+        content = self._get_file(client, f"{CONTEXT_ROOT}/{MANIFEST_REL}", base)
         return self._parse_manifest(content)
 
     def load_published(self, target_key: str) -> PublishedState | None:
         client = self._client(target_key)
-        default = self._default_branch(client)
-        content = self._get_file(client, f"{CONTEXT_ROOT}/{MANIFEST_REL}", default)
+        base = self._base_branch(target_key, client)
+        content = self._get_file(client, f"{CONTEXT_ROOT}/{MANIFEST_REL}", base)
         manifest = self._parse_manifest(content)
         if manifest is None:
             return None
@@ -108,7 +120,7 @@ class GitStoreAdapter:
         files = FileSet()
         ordered = sorted(paths)
         def fetch(path: str):
-            return path, self._get_file(client, f"{CONTEXT_ROOT}/{path}", default)
+            return path, self._get_file(client, f"{CONTEXT_ROOT}/{path}", base)
 
         if len(ordered) <= 1:
             fetched = [fetch(path) for path in ordered]
@@ -154,7 +166,13 @@ class GitStoreAdapter:
                 return parts[0]
         return ""
 
-    def _find_open_pr(self, client, branch: str):
+    @staticmethod
+    def _pr_base_ref(pr: dict) -> str:
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, dict) else ""
+        return str(base_ref or pr.get("target_branch") or pr.get("base_branch") or "")
+
+    def _find_open_pr(self, client, branch: str, base: str):
         # <undecided: open PR page distribution; bound avoids unbounded upstream reads>
         prs = client.list_prs(state="open", head=branch, max_pages=2)
         if isinstance(prs, dict):
@@ -166,18 +184,48 @@ class GitStoreAdapter:
                 continue
             head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
             head_ref = head.get("ref") or pr.get("source_branch") or pr.get("head_branch") or ""
-            if not head_ref or head_ref == branch:
+            if head_ref and head_ref != branch:
+                continue
+            base_ref = self._pr_base_ref(pr)
+            if not base_ref:
+                number = pr.get("number") or pr.get("iid")
+                if number is None:
+                    continue
+                detail = client.get_pr(int(number))
+                if not isinstance(detail, dict):
+                    raise TransientError("get_pr returned invalid response")
+                if detail.get("error"):
+                    raise TransientError(f"get_pr failed: {detail.get('error')}")
+                base_ref = self._pr_base_ref(detail)
+            if base_ref == base:
                 return pr
         return None
 
-    def _confirm_default_manifest(self, client, default_branch: str,
+    def _require_base_branch(self, workdir: str, base_branch: str,
+                             repo_key: str, token: str) -> None:
+        expected_ref = f"refs/heads/{base_branch}"
+        result = self._try_git(
+            ["-C", workdir, "ls-remote", "--heads", "origin", expected_ref],
+            repo_key, token)
+        if result is None:
+            raise TransientError("base branch check failed")
+        if result.returncode != 0:
+            err = str(result.stderr or result.stdout or "").strip()
+            raise TransientError(f"base branch check failed: {sanitize_error(err[:500])}")
+        for line in str(result.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == expected_ref:
+                return
+        raise ValidationError(f"base branch does not exist: {base_branch}")
+
+    def _confirm_default_manifest(self, client, base_branch: str,
                                   manifest: Manifest) -> None:
         expected = manifest_hash(manifest)
         last_error: Exception | None = None
         for attempt in range(_CONFIRM_ATTEMPTS):
             try:
                 content = self._get_file(client, f"{CONTEXT_ROOT}/{MANIFEST_REL}",
-                                         default_branch)
+                                         base_branch)
                 last_error = None
             except Exception as exc:
                 content = None
@@ -194,8 +242,8 @@ class GitStoreAdapter:
                 time.sleep(_CONFIRM_INTERVAL_SECONDS)
         if last_error is not None:
             raise TransientError(
-                f"default branch manifest confirmation failed: {sanitize_error(last_error)}")
-        raise ConflictError("default branch manifest was not confirmed")
+                f"base branch manifest confirmation failed: {sanitize_error(last_error)}")
+        raise ConflictError("base branch manifest was not confirmed")
 
     @staticmethod
     def _assert_safe_context_tree(workdir: str) -> str:
@@ -263,7 +311,8 @@ class GitStoreAdapter:
 
         token = self._token(target_key)
         client = self._client(target_key)
-        default = self._default_branch(client)
+        base = self._base_branch(target_key, client)
+        rolling_branch = self._rolling_branch(base)
         try:
             clone_url = clone_url_for(target_key)
         except Exception as exc:
@@ -272,22 +321,23 @@ class GitStoreAdapter:
         try:
             self._git(["init", workdir], target_key, token)
             self._git(["-C", workdir, "remote", "add", "origin", clone_url], target_key, token)
-            self._git(["-C", workdir, "fetch", "--no-tags", "origin", default],
+            self._require_base_branch(workdir, base, target_key, token)
+            self._git(["-C", workdir, "fetch", "--no-tags", "origin", base],
                       target_key, token)
             self._git(["-C", workdir, "checkout", "-B", "__grape_context_work", "FETCH_HEAD"],
                       target_key, token)
             self._assert_safe_context_tree(workdir)
             self._check_base_change(workdir, change)
-            rolling_sha = self._remote_branch_sha(workdir, ROLLING_BRANCH, target_key, token)
-            open_pr = self._find_open_pr(client, ROLLING_BRANCH)
+            rolling_sha = self._remote_branch_sha(workdir, rolling_branch, target_key, token)
+            open_pr = self._find_open_pr(client, rolling_branch, base)
             if rolling_sha and open_pr is not None:
                 self._git(
                     ["-C", workdir, "fetch", "--no-tags", "origin",
-                     f"{ROLLING_BRANCH}:refs/remotes/origin/{ROLLING_BRANCH}"],
+                     f"{rolling_branch}:refs/remotes/origin/{rolling_branch}"],
                     target_key, token)
                 shutil.rmtree(os.path.join(workdir, CONTEXT_ROOT), ignore_errors=True)
                 self._try_git(
-                    ["-C", workdir, "checkout", f"refs/remotes/origin/{ROLLING_BRANCH}",
+                    ["-C", workdir, "checkout", f"refs/remotes/origin/{rolling_branch}",
                      "--", CONTEXT_ROOT], target_key, token)
             self._assert_safe_context_tree(workdir)
             root = os.path.join(workdir, CONTEXT_ROOT)
@@ -310,15 +360,15 @@ class GitStoreAdapter:
             if rolling_sha:
                 self._git(
                     ["-C", workdir, "push",
-                     f"--force-with-lease=refs/heads/{ROLLING_BRANCH}:{rolling_sha}",
-                     "origin", f"HEAD:refs/heads/{ROLLING_BRANCH}"], target_key, token)
+                     f"--force-with-lease=refs/heads/{rolling_branch}:{rolling_sha}",
+                     "origin", f"HEAD:refs/heads/{rolling_branch}"], target_key, token)
             else:
                 self._git(["-C", workdir, "push", "origin",
-                           f"HEAD:refs/heads/{ROLLING_BRANCH}"], target_key, token)
+                           f"HEAD:refs/heads/{rolling_branch}"], target_key, token)
             if open_pr is None:
                 resp = client.create_pr(
                     title="grape-context: publish context",
-                    head=ROLLING_BRANCH, base=default,
+                    head=rolling_branch, base=base,
                     body="Update generated context files.")
                 if isinstance(resp, dict) and resp.get("error"):
                     raise ConflictError(f"create_pr failed: {resp.get('error')}")
@@ -330,7 +380,7 @@ class GitStoreAdapter:
             merge_resp = client.merge_pr(int(pr_number))
             if isinstance(merge_resp, dict) and merge_resp.get("error"):
                 raise ConflictError(f"merge_pr failed: {merge_resp.get('error')}")
-            self._confirm_default_manifest(client, default, change.manifest)
+            self._confirm_default_manifest(client, base, change.manifest)
             files = self._read_context_files(workdir)
             return PublishedState(manifest=change.manifest, files=files)
         finally:

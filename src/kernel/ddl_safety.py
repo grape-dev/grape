@@ -56,6 +56,26 @@ def strip_text_default(ddl: str) -> str:
     return re.sub(r"\s+DEFAULT\s+.*$", "", d, flags=re.IGNORECASE)
 
 
+def is_duplicate_column_error(err: Exception) -> bool:
+    """列已存在：探列与 ALTER 之间另一进程已补上（MySQL 1060 / SQLite duplicate column name）。
+
+    这是「目标状态已达成」，不是失败 —— 调用方不得据此告警或重试。
+    """
+    s = str(err).lower()
+    return "1060" in s or "duplicate column" in s
+
+
+def is_existing_index_error(err: Exception) -> bool:
+    """索引已存在（MySQL 1050/1061 / SQLite `index ... already exists`）。
+
+    同样属于达成；判据只认重复对象语义，不吃其它建索引失败。
+    """
+    s = str(err).lower()
+    if "1050" in s or "1061" in s or "duplicate key name" in s:
+        return True
+    return "already exists" in s and "index" in s
+
+
 def is_mdl_timeout(err: Exception) -> bool:
     s = str(err).lower()
     if ("lock wait timeout" in s or "1205" in s
@@ -163,6 +183,9 @@ def ensure_column(
 ):
     """幂等补列：列不存在则 ALTER（INSTANT → INPLACE → 人工清单/COPY）。
 
+    探列与 ALTER 之间另一进程先补上时（1060 / duplicate column）按达成返回，
+    不上抛、不告警 —— 列在位即目标状态。
+
     参数语义与 `src.api.db_setup._ensure_column` 完全一致；可注入参数让 db_setup
     保留自己的守卫/清单/异常类，同时域模块可直接用默认实现（无 domains→api 依赖）。
     """
@@ -195,13 +218,20 @@ def ensure_column(
             f"{tbl}.{col}: 当前库中是视图（非 owner），需 owner 库补列并重建视图后重试")
     base_sql = f"ALTER TABLE {tbl} ADD COLUMN `{col}` {ddl}"
     if not mysql_backend():
-        c.execute(base_sql)
+        try:
+            c.execute(base_sql)
+        except Exception as non_mysql_err:  # noqa: BLE001
+            if is_duplicate_column_error(non_mysql_err):
+                return
+            raise
         return
     # MySQL：INSTANT → INPLACE,LOCK=NONE → 人工清单（绝不静默 COPY）
     try:
         c.execute(f"{base_sql}, ALGORITHM=INSTANT")
         return
     except Exception as instant_err:  # noqa: BLE001
+        if is_duplicate_column_error(instant_err):
+            return
         if is_mdl_timeout_fn(instant_err):
             # MDL 超时是「被阻塞」而非「不支持」，不降级重试——直接跳过不盖章。
             blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
@@ -212,6 +242,8 @@ def ensure_column(
         c.execute(f"{base_sql}, ALGORITHM=INPLACE, LOCK=NONE")
         return
     except Exception as inplace_err:  # noqa: BLE001
+        if is_duplicate_column_error(inplace_err):
+            return
         if is_mdl_timeout_fn(inplace_err):
             blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
             raise mdl_exc(str(inplace_err))
@@ -225,6 +257,8 @@ def ensure_column(
                     log.info(f"_ensure_column({tbl}.{col}) 剥离 DEFAULT NULL 后补列成功（{algo_nd}）")
                     return
                 except Exception as nd_err:  # noqa: BLE001
+                    if is_duplicate_column_error(nd_err):
+                        return
                     if is_mdl_timeout_fn(nd_err):
                         blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
                         raise mdl_exc(str(nd_err))
@@ -240,6 +274,8 @@ def ensure_column(
                     log.info(f"_ensure_column({tbl}.{col}) 剥离 TEXT 默认值后补列成功（{algo_td}）")
                     return
                 except Exception as td_err:  # noqa: BLE001
+                    if is_duplicate_column_error(td_err):
+                        return
                     if is_mdl_timeout_fn(td_err):
                         blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
                         raise mdl_exc(str(td_err))
@@ -251,6 +287,8 @@ def ensure_column(
                 log.info(f"_ensure_column({tbl}.{col}) INPLACE 不支持 → 已按默认算法(COPY)补列")
                 return
             except Exception as copy_err:  # noqa: BLE001
+                if is_duplicate_column_error(copy_err):
+                    return
                 entry = (f"{tbl}.{col}: INSTANT/INPLACE/默认算法(COPY) 均失败 "
                          f"({copy_err})——需人工处理")
                 manual_review.append(entry)

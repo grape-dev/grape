@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from src.kernel.config import log
 from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
 from src.domains.runtime.engine.finish_reason import counts_as_success
+from src.domains.runtime.schema_probe import available_columns
 
 _DEFAULT_LOOKBACK_HOURS = 6
 try:
@@ -32,16 +34,6 @@ def _lookback_seconds() -> float:
     return max(0.25, hours) * 3600
 
 
-def _is_missing_column_error(exc) -> bool:
-    msg = str(exc).lower()
-    if "no such column" in msg or "unknown column" in msg:
-        return True
-    if "column" in msg and ("does not exist" in msg or "not found" in msg):
-        return True
-    code = getattr(exc, "args", [None])[0] if getattr(exc, "args", None) else None
-    return code == 1054
-
-
 def _age_seconds(ts) -> float | None:
     text = str(ts or "").strip()
     if not text:
@@ -59,25 +51,22 @@ def _age_seconds(ts) -> float | None:
         return None
 
 
+_OPTIONAL_TASK_COLUMNS = ("exit_code", "failure_category", "errors", "result_text")
+
+
 def _candidate_tasks(limit: int) -> list[dict]:
     from src.kernel.bulk_read import reader
 
     with reader("runtime") as c:
-        _base_sql = (
+        extra = "".join(f", {col}" for col in available_columns(
+            c, "agent_tasks", _OPTIONAL_TASK_COLUMNS))
+        c.execute(
             "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at"
-            "{_exit}"
-            " FROM agent_tasks "
+            f"{extra} FROM agent_tasks "
             "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
             "AND issue_id LIKE '#%' "
-            "ORDER BY completed_at DESC LIMIT ?")
-        try:
-            c.execute(_base_sql.format(_exit=", exit_code"), (int(limit),))
-        except Exception as _exc:
-            # 仅「列不存在」才降级：其它故障（连接断开/语法错）必须上抛，避免静默
-            # 关闭 exit_code 守卫（Issue #4902 复审）。
-            if not _is_missing_column_error(_exc):
-                raise
-            c.execute(_base_sql.format(_exit=""), (int(limit),))
+            "ORDER BY completed_at DESC LIMIT ?",
+            (int(limit),))
         cols = [d[0] for d in c.description]
         rows = [dict(zip(cols, r)) for r in c.fetchall()]
     return rows
@@ -180,9 +169,20 @@ def _advance_task(task: dict, now: float, cutoff: float, stats: dict) -> None:
     if age is None or age < 0 or age > cutoff:
         stats["skipped"] += 1
         return
-    # Issue #4902：completed 但非零退出 → 不是成功收口，禁止自动推进下游。
-    # 成功判据复用终态单一来源，避免与 health_scorer/finish_reason 规则分叉。
-    if not counts_as_success(status="completed", exit_code=task.get("exit_code")):
+    _errors = task.get("errors")
+    if isinstance(_errors, str) and _errors.strip():
+        try:
+            _errors = json.loads(_errors)
+        except (TypeError, ValueError):
+            pass
+    _failure_info = None
+    _category = str(task.get("failure_category") or "").strip()
+    if _category:
+        _failure_info = {"finish_reason": _category}
+    if not counts_as_success(
+            status="completed", exit_code=task.get("exit_code"),
+            errors=_errors, result=task.get("result_text") or "",
+            failure_info=_failure_info):
         stats["skipped"] += 1
         return
     # Issue #4328：native_issue_number() 已产出平台原生 str|int，直接透传即可；

@@ -595,6 +595,7 @@ class EventEngineAttribution:
         self._c = cursor
         self._events = {int(e["seq"]): e for e in events}
         self._task_runtime: dict[int, int] = {}
+        self._task_status: dict[int, str] = {}
         self._session_runtime: dict[tuple, int] = {}
         self._runtime_rows: dict[int, tuple | None] = {}
         self._scene_engine: dict[tuple, int] = {}
@@ -629,6 +630,11 @@ class EventEngineAttribution:
             if (ev.get("agent_type") or "") and _at != ev.get("agent_type"):
                 continue
             self._task_runtime[seq] = int(rid or 0)
+        for tseq, tstatus in self._fetchall(
+                "SELECT event_seq, status FROM agent_tasks "
+                f"WHERE event_seq IN ({ph}) ORDER BY created_at ASC, id ASC", seqs):
+            # #3960：未派发守卫需要「最近一条 task 状态」——ASC 扫描，后写覆盖即最新
+            self._task_status[int(tseq or 0)] = tstatus or ""
         pairs = sorted({(e.get("repo_key") or "", e.get("agent_type") or "")
                         for e in self._events.values()})
         conds = " OR ".join("(repo_key=? AND agent_type=? AND runtime_id>0)" for _ in pairs)
@@ -717,8 +723,9 @@ class EventEngineAttribution:
             return self._results[seq]
         ev = self._events.get(seq) or {}
         state = {"runtime_id": 0, "engine_name": "", "engine_instance": "",
-                 "engine_device": "", "engine_ip": ""}
+                 "engine_device": "", "engine_ip": "", "engine_pending": False}
         runtime_id = self._task_runtime.get(seq, 0)
+        _from_task = bool(runtime_id)
         if not runtime_id:
             runtime_id = self._scene_engine_id(ev)
             if not runtime_id:
@@ -730,15 +737,32 @@ class EventEngineAttribution:
             self._fill_engine(self._runtime_rows.get(runtime_id), state)
         name = (ev.get("runtime") or "").strip()
         if not state["engine_instance"] and name:
-            resolved = self._instance_id(name)
-            if resolved:
-                state["runtime_id"] = resolved
-                self._fill_engine(self._runtime_rows.get(resolved), state)
-            else:
-                row = self._runtime_by_name(name)
-                if row:
-                    state["runtime_id"] = int(row[0])
-                    self._fill_engine(row, state)
+            # #3960 未派发守卫（承接 #285 防"错误归因"口径）：最近一条 task 是
+            # queued/pending/failed/cancelled 且无任何真实绑定（task runtime_id>0 /
+            # 场景 / session）时，events.runtime 里的 bare 类型名（如派发未 claim、
+            # 池模式 pool:<type>）不是执行后回写值——不做实例名/类型名兜底，
+            # 前端显示"未派发"。task 行已被清理（!415 历史事件）或
+            # completed/running（broadcast 自跑回写）仍走兜底。
+            _ts = self._task_status.get(seq)
+            _guard = bool(_ts) and _ts not in ("completed", "running")
+            if not _guard:
+                resolved = self._instance_id(name)
+                if resolved:
+                    state["runtime_id"] = resolved
+                    self._fill_engine(self._runtime_rows.get(resolved), state)
+                else:
+                    row = self._runtime_by_name(name)
+                    if row:
+                        state["runtime_id"] = int(row[0])
+                        self._fill_engine(row, state)
+        # #3960：引擎来自场景/session 绑定或类型名兜底（非 task 真实派发），且任务
+        # 尚未跑完（最近 task 行存在且非 completed/running）→ 前端引擎名旁标「待派发」。
+        # 广播自跑/历史回写（completed/running）与 task 行已清理（!415，引擎确已执行）
+        # 不标。
+        if state["engine_instance"] and not _from_task:
+            _ts2 = self._task_status.get(seq)
+            if _ts2 and _ts2 not in ("completed", "running"):
+                state["engine_pending"] = True
         from src.domains.runtime.event_store import canonical_engine_type
         state["engine_type"] = canonical_engine_type(state["engine_name"])
         state["runtime_id"] = state["runtime_id"] or None
@@ -837,7 +861,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         payload["attachments"] = canonical_attachments(payload["attachments"])
 
     from src.domains.runtime.event_store import get_agent_logs
-    agent_logs, _agent_logs_truncated = get_agent_logs(seq)
+    agent_logs, _agent_logs_truncated = get_agent_logs(
+        seq, reader=lambda: runtime_read(_rt_db))
 
     _a2a_source_agent, _a2a_target_agent = "", ""
     if row[3] in ("a2a_event", "cross_scene_handoff"):
@@ -927,8 +952,10 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     _failure_idx = _col_names.index("failure_info") if "failure_info" in _col_names else -1
     if _has_failure_info and _failure_idx >= 0 and _failure_idx < len(row) and row[_failure_idx]:
         try:
-            from src.domains.runtime.agents.failure_info import parse_failure_info
-            _failure_info = parse_failure_info(row[_failure_idx]) or None
+            from src.domains.runtime.agents.failure_info import (
+                failure_info_for_status)
+            _failure_info = failure_info_for_status(
+                row[10], row[_failure_idx]) or None
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
@@ -1059,6 +1086,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_ip"] = engine_ip
     result["runtime_id"] = _attribution.get("runtime_id")
     result["engine_type"] = _attribution.get("engine_type", "")
+    # #3960：详情透传「待派发」标记（场景/session 绑定且任务未跑完），前端引擎名旁标注
+    result["engine_pending"] = bool(_attribution.get("engine_pending"))
 
     engine_health = {"score": None, "total_tasks": 0, "failed_tasks": 0,
                      "consecutive_failures": 0, "heartbeat_alive": None}
@@ -1341,18 +1370,36 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
         _record_swallowed("events.terminate_event")
 
     cancelled = False
+    _event_status = "failed"
+    _converged = False
     if task_id:
         try:
             from src.domains.runtime.engine.service import (
-                get_task, cancel_task, fail_task,
-                runtime_execution_kind, EXEC_MODE_REMOTE,
+                get_task, cancel_task, fail_task, converge_event_to_task,
+                runtime_execution_kind, EXEC_MODE_REMOTE, TASK_TERMINAL_STATUSES,
             )
             _task = get_task(task_id)
+            _task_status = str((_task or {}).get("status") or "")
             _is_worker = (
                 _task
                 and runtime_execution_kind(_task.get("runtime_id") or 0) == EXEC_MODE_REMOTE
             )
-            if _is_worker:
+            if _task_status in TASK_TERMINAL_STATUSES:
+                # 任务已终态、事件仍活跃时终止必须走收敛：按任务终态
+                # 收敛事件并释放 event_active_guard，不得把已完成倒写成 failed。
+                _converged = True
+                try:
+                    _conv = converge_event_to_task(task_id)
+                    _event_status = str(_conv.get("event_status_after")
+                                        or _task_status or "failed")
+                    log.info(f"Event terminate: seq={seq} task={task_id} terminal "
+                             f"({_task_status}); converged event -> {_event_status}")
+                except Exception as _ce:
+                    # 收敛失败也不回写 failed（会毁掉已完成任务的事件终态）。
+                    _event_status = _task_status
+                    log.warning(f"Event terminate: converge terminal task {task_id} "
+                                f"failed: {_ce}")
+            elif _is_worker:
                 if _task.get("event_seq"):
                     try:
                         from datetime import datetime, timezone
@@ -1382,29 +1429,32 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
         except Exception as e:
             log.warning(f"Event terminate: task cancel/fail failed: {e}")
 
-    try:
-        from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
-        dc = cancel_direct_task(seq)
-        if dc:
-            cancelled = True
-            log.info(f"Event terminate: seq={seq} direct cancel={dc}")
-    except Exception as e:
-        log.warning(f"Event terminate: cancel_direct_task failed: {e}")
+    if not _converged:
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
+            dc = cancel_direct_task(seq)
+            if dc:
+                cancelled = True
+                log.info(f"Event terminate: seq={seq} direct cancel={dc}")
+        except Exception as e:
+            log.warning(f"Event terminate: cancel_direct_task failed: {e}")
 
-    try:
-        from src.domains.runtime.agents.failure_info import build_failure_info
-        _terminate_reason = "用户手动终止事件（terminate）"
-        update_event_status(
-            seq, "failed", result=_terminate_reason,
-            failure_info=build_failure_info(
-                error_type="CancelledByUser", phase="cancelled",
-                message=_terminate_reason))
-    except Exception as e:
-        log.warning(f"Event terminate: update_event_status failed: {e}")
+    if not _converged:
+        try:
+            from src.domains.runtime.agents.failure_info import build_failure_info
+            _terminate_reason = "用户手动终止事件（terminate）"
+            update_event_status(
+                seq, "failed", result=_terminate_reason,
+                failure_info=build_failure_info(
+                    error_type="CancelledByUser", phase="cancelled",
+                    message=_terminate_reason))
+        except Exception as e:
+            log.warning(f"Event terminate: update_event_status failed: {e}")
 
     _audit_admin_action(row[1] or "", seq, "terminate", user, task_id=task_id)
 
-    return {"message": f"事件 {seq} 终止请求已发送", "cancelled": cancelled}
+    return {"message": f"事件 {seq} 终止请求已发送", "cancelled": cancelled,
+            "event_status": _event_status}
 
 
 def _mark_event_redispatched(seq: int, new_seq, channel: str):
@@ -3657,6 +3707,7 @@ def list_events(owner: str, repo: str,
             offset = 0 if seq is not None else (page - 1) * page_size
             c.execute(
                 f"SELECT e.seq, e.event_type, e.agent_type, e.title, e.summary, e.status, e.created_at, "
+                f"e.completed_at, "
                 f"e.result, e.issue_id, "
                 f"(SELECT t.id FROM agent_tasks t WHERE t.event_seq=e.seq ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS task_id, "
                 f"CASE WHEN e.event_type IN ('a2a_event','cross_scene_handoff') "
@@ -3666,27 +3717,33 @@ def list_events(owner: str, repo: str,
                 params + [page_size, offset]
             )
             from src.domains.runtime.a2a_event_identity import read_a2a_identity
-            _rows = c.fetchall()
+            # 行按游标列名取值：列序随 SELECT 增删而变，位置下标会在加列时静默错位。
+            _cols = {d[0]: i for i, d in enumerate(c.description or [])}
+            _rows = [{name: row[i] for name, i in _cols.items()} for row in c.fetchall()]
             _attrib = EventEngineAttribution(
-                c, [{"seq": r[0], "repo_key": r[11] or "", "agent_type": r[2] or "",
-                     "runtime": r[12] or "", "scene_id": r[13] or ""} for r in _rows])
+                c, [{"seq": r["seq"], "repo_key": r["repo_key"] or "",
+                     "agent_type": r["agent_type"] or "", "runtime": r["runtime"] or "",
+                     "scene_id": r["scene_id"] or ""} for r in _rows])
             events = []
             for r in _rows:
                 _p = {}
                 _source_agent, _target_agent = "", ""
-                if r[1] in ("a2a_event", "cross_scene_handoff"):
+                if r["event_type"] in ("a2a_event", "cross_scene_handoff"):
                     try:
-                        _p = json.loads(r[10] or "{}")
+                        _p = json.loads(r["a2a_payload"] or "{}")
                     except Exception:
                         _p = {}
-                    _source_agent, _target_agent = read_a2a_identity(_p, r[2])
-                _att = _attrib.resolve(r[0])
+                    _source_agent, _target_agent = read_a2a_identity(_p, r["agent_type"])
+                _att = _attrib.resolve(r["seq"])
                 events.append(
-                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "",
-                     "title": resolve_event_title(r[1], r[3]),
-                     "summary": r[4] or resolve_event_title(r[1], r[3]),
-                     "status": r[5], "created_at": normalize_event_time(r[6]),
-                     "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
+                    {"seq": r["seq"], "event_type": r["event_type"],
+                     "agent_type": r["agent_type"] or "",
+                     "title": resolve_event_title(r["event_type"], r["title"]),
+                     "summary": r["summary"] or resolve_event_title(r["event_type"], r["title"]),
+                     "status": r["status"], "created_at": normalize_event_time(r["created_at"]),
+                     "completed_at": normalize_event_time(r["completed_at"] or ""),
+                     "result": r["result"] or "", "issue_id": r["issue_id"] or "",
+                     "task_id": r["task_id"] or "",
                      "runtime_id": _att.get("runtime_id"), "engine_type": _att.get("engine_type", ""),
                      "source_agent": _source_agent, "target_agent": _target_agent})
         except Exception:

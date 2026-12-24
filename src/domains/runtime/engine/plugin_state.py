@@ -291,8 +291,8 @@ def _installed_plugin_names(repo_key: str = "", runtime_id: int = 0,
     if names:
         return names
     try:
-        from src.kernel.session_manager import db
-        db.cursor().execute("SELECT 1 FROM grape_t_plugin_registry LIMIT 1").fetchone()
+        from src.domains.contracts.sandbox_registry_contract import plugin_registry_readable
+        plugin_registry_readable()
     except Exception as _e:  # noqa: BLE001 - 注册表不可读 = 事实未知
         log.warning(f"plugin_state: install registry unavailable -> installed unknown "
                     f"(runtime={runtime_id}, repo={repo_key or '-'}): {_e}")

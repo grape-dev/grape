@@ -232,6 +232,9 @@
     "wechat_qr_close": "关闭",
     "badge_paused": "会话失效",
     "badge_stale": "暂停状态过期",
+    "badge_unbound": "未完成绑定",
+    "unbound_title": "渠道未完成绑定",
+    "unbound_hint": "请重新扫码并完成绑定。",
     "paused_title": "渠道会话已失效（微信 ret=-14）",
     "paused_last": "暂停时间",
     "paused_next": "预计重试",
@@ -286,5 +289,8 @@
   "file_type_unsupported": "不支持的文件类型",
   "file_unnamed": "文件",
   "analyze_files_prompt": "请帮我分析这些文件",
-  "analyze_images_prompt": "请帮我分析这些图片"
+  "analyze_images_prompt": "请帮我分析这些图片",
+  "chat_unavailable_guide": "Chat 当前不可用。若这是待澄清的 Issue 任务，可直接在任务会话中回复，或前往[任务中心](#tasks)继续。",
+  "chat_unavailable_guide_issue_label": "Issue #{{number}}",
+  "clarified_sent": "已作为澄清答复发送，Issue 已恢复处理。"
 }

@@ -68,17 +68,34 @@ def _patches(conn: sqlite3.Connection):
     from src.domains.mgmt.routes import settings
     return (
         patch("src.kernel.bulk_read.reader", lambda domain="": _reader_ctx(conn)),
+        # Provider→凭据解析已收口到 provider_credential_ref，它自己取 mgmt 连接
+        # （不经 bulk_read），内存 sqlite 替身插不进去。本用例只验展示契约，按
+        # 「无 primary 映射 → 回退 provider_config.runtime_credential_id」的既定
+        # 解析结果固定（与真实库上该行没有 provider_workers 映射时一致）。
+        patch.object(settings, "_sb_provider_credential_ids",
+                     lambda pids, cursor=None: {str(p): _CRED_ID
+                                                for p in (pids or [])}),
         patch.object(settings, "_sb_cred_brief_map",
                      lambda: {_CRED_ID: ("88-sandbox", "global", "", "", "")}),
     )
 
 
+@contextlib.contextmanager
+def _patched(conn: sqlite3.Connection):
+    with contextlib.ExitStack() as st:
+        for p in _patches(conn):
+            st.enter_context(p)
+        yield
+
+
 def _call_endpoint(conn: sqlite3.Connection) -> dict:
     from src.domains.mgmt.routes import settings
-    r_patch, b_patch = _patches(conn)
-    with r_patch, b_patch:
+    with _patched(conn):
+        # 平台管理员判据已收窄为认证依赖回填的 token_type=admin /
+        # is_platform_admin（不再接受 role 自报，见 settings._is_platform_admin）；
+        # 用当前契约形状的身份，才测得到「管理员全量可见」这一条。
         return settings.list_provider_configs(
-            user={"id": 1, "username": "tester", "role": "admin"})
+            user={"id": 1, "username": "tester", "token_type": "admin"})
 
 
 def test_provider_configs_with_uid_column():
@@ -120,11 +137,11 @@ def test_provider_configs_http_200_with_uid():
     from src.domains.mgmt.routes import settings
 
     conn = _build_conn(with_uid=True)
+    # 同 _call_endpoint：平台管理员判据只认认证回填的 token_type=admin。
     app.dependency_overrides[require_no_session_token] = (
-        lambda: {"id": 1, "username": "tester", "role": "admin"})
-    r_patch, b_patch = _patches(conn)
+        lambda: {"id": 1, "username": "tester", "token_type": "admin"})
     try:
-        with r_patch, b_patch:
+        with _patched(conn):
             resp = TestClient(app).get("/api/settings/sandbox-provider-configs")
     finally:
         app.dependency_overrides.pop(require_no_session_token, None)
