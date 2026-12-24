@@ -3105,7 +3105,8 @@ class UpdateMarketSceneRequest(BaseModel):
     name: str = ""
     display_name: str = ""
     description: str = ""
-    # 自定义 Loop 介绍（slots: scope/steps/products/constraints/review/depends），空 dict=不修改
+    # 自定义 Loop 介绍；可写槽位见 INTRO_SLOTS（适用范围/配置要求/产出说明/人工评审点），
+    # 空 dict=不修改；其它键在落库前被白名单丢弃
     intro: Optional[dict] = None
     nodes: list = []
     icon: str = ""
@@ -5116,18 +5117,33 @@ class SceneAiFillRequest(BaseModel):
 
 
 # AI 聚焦目标 → 中文标签（单节/单段改写时明确告诉模型改写对象）
+#: 介绍槽位注册表（单一事实源）：顺序、中文标签、写作口径与 AI 聚焦标签全部由它派生。
+#: 生成提示词（`_ai_fill_prompt`）、落库白名单（`update_market_scene`）、结果归一
+#: （`_ai_fill_normalize`）、AI 聚焦（`_TARGET_LABEL`）四处共用；前端 `INTRO_SLOTS`
+#: 只同步键序，文案走语言包。增删一段只改这里。
+INTRO_SLOT_META = {
+    "scope": {"label": "适用范围",
+              "guide": "2 句内，写清覆盖哪类项目与触发，再用一句说明不做什么"},
+    "requirements": {"label": "配置要求",
+                     "guide": "**只列用户必须自己准备的外部凭据**，一行一项，例如「华为云 AK/SK」"
+                              "「飞书机器人 Webhook」；**不要写平台内置凭据**（GitCode PAT、"
+                              "GitHub Token、Gitee Token、仓库读写权限等都由平台托管，一律不写）；"
+                              "不写工具安装、环境变量、命令；一项都不需要就写空字符串"},
+    "products": {"label": "产出说明",
+                 "guide": "**只写最终产物**，一行一项，例如「PR」「部署后的服务地址」「评审报告」；"
+                          "不写中间产物、不写过程"},
+    "review": {"label": "人工评审点",
+               "guide": "最多 2 条，一行一项，写清哪类决策或风险必须由人拍板"},
+}
+INTRO_SLOTS = tuple(INTRO_SLOT_META)
+
+#: AI 聚焦：除三张卡片外，每段介绍也能单独让 AI 重写
 _TARGET_LABEL = {
     "base": "基本信息（display_name 与 description）",
     "tags": "标签（tags）与分类建议",
     "intro": "介绍（intro 全部字段）",
-    "scope": "介绍的「适用范围」（intro.scope）",
-    "requirements": "介绍的「配置要求」（intro.requirements）",
-    "products": "介绍的「交付物」（intro.products）",
-    "review": "介绍的「人工评审点」（intro.review）",
 }
-#: 介绍槽位注册表（单一事实源）：生成提示词、落库校验、前端渲染同序同键。
-#: 说明口径变更时只改这里 + 前端 `INTRO_SLOTS`，不要再散落硬编码。
-INTRO_SLOTS = ("scope", "requirements", "products", "review")
+_TARGET_LABEL.update({k: f"介绍的「{v['label']}」（intro.{k}）" for k, v in INTRO_SLOT_META.items()})
 
 # AI 填写字段上限（五源登记：① 与既有 skills ai-fill 同口径 ② 前端 .me-cnt 计数一致
 # ③ 场景详情卡片的展示宽度 ④ intro 四段在卡片内单行渲染的行数上限 ⑤ 模型输出预算）
@@ -5200,27 +5216,20 @@ def _ai_fill_prompt(body: SceneAiFillRequest, skills: list[str], cat_lines: list
         f"- display_name: 不超过 {_SCENE_AI_NAME_MAX} 字的中文名称，体现业务结果而非节点名\n"
         f"- description: {_SCENE_AI_DESC_MAX} 字以内的简介，2-4 句\n"
         f"- tags: 最多 {_SCENE_AI_TAG_MAX} 个中文标签\n"
-        "- intro: 对象，只输出 scope/requirements/products/review 四个键（不再输出 steps），"
+        "- intro: 对象，只输出 " + "/".join(INTRO_SLOTS) + " 这些键，"
         f"各不超过 {_SCENE_AI_INTRO_MAX} 字：\n"
-        "  · scope=适用范围：2 句内，写清覆盖哪类项目与触发，再用一句说明不做什么\n"
-        "  · requirements=配置要求：**只列用户必须自己准备的外部凭据**，一行一项，"
-        "例如「华为云 AK/SK」「飞书机器人 Webhook」；**不要写平台内置凭据**"
-        "（GitCode PAT、GitHub Token、Gitee Token、仓库读写权限等都由平台托管，一律不写）；"
-        "不写工具安装、环境变量、命令；一项都不需要就写空字符串\n"
-        "  · products=产出说明：**只写最终产物**，一行一项，例如「PR」「部署后的服务地址」"
-        "「评审报告」；不写中间产物、不写过程\n"
-        "  · review=人工评审点：最多 2 条，一行一项，写清哪类决策或风险必须由人拍板\n"
-        "- 以上各行都用换行分隔，**禁止使用冒号或顿号的解释式写法**（不要写「名称：说明」），"
-        "需要补充用途时用括号写在名称后面\n"
-        "- cat_l1_id / cat_l2_id: 从分类清单里选最贴近的一项，无法判断则填 0\n"
-        "分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
-        f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
-        f"description={body.description or '-'}\n"
-        "节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
+        + "".join(f"  · {k}={v['label']}：{v['guide']}\n" for k, v in INTRO_SLOT_META.items())
+        + "- 以上各行都用换行分隔，**禁止使用冒号或顿号的解释式写法**（不要写「名称：说明」），"
+          "需要补充用途时用括号写在名称后面\n"
+        + "- cat_l1_id / cat_l2_id: 从分类清单里选最贴近的一项，无法判断则填 0\n"
+        + "分类清单：\n" + ("\n".join(cat_lines) or "- 无") + "\n"
+        + f"当前字段：name={body.name or '-'}；display_name={body.display_name or '-'}；"
+          f"description={body.description or '-'}\n"
+        + "节点技能：\n" + ("\n".join(f"- {s}" for s in skills) or "- 无") + "\n"
         + instruction_line + target_line
         + "只输出 JSON：{\"display_name\": \"\", \"description\": \"\", \"tags\": [], "
-          "\"intro\": {\"scope\": \"\", \"requirements\": \"\", "
-          "\"products\": \"\", \"review\": \"\"}, \"cat_l1_id\": 0, \"cat_l2_id\": 0}"
+          "\"intro\": {" + ", ".join(f'\"{k}\": \"\"' for k in INTRO_SLOTS) + "}, "
+          "\"cat_l1_id\": 0, \"cat_l2_id\": 0}"
     )
 
 
@@ -5298,7 +5307,11 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
 def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_session_token)):
     """提交 AI 填写作业（异步）：立即返回 job_id，前端轮询取结果。"""
     from src.domains.mgmt import scene_ai_jobs
-    job_id = scene_ai_jobs.submit(lambda: _ai_fill_generate(body), kind="scene.ai_fill")
+    try:
+        job_id = scene_ai_jobs.submit(lambda: _ai_fill_generate(body), kind="scene.ai_fill")
+    except scene_ai_jobs.Busy as e:  # 并发/排队超限：明确的 429，不让前端无限期等
+        raise HTTPException(status_code=429, detail={
+            "code": 429, "error_code": "AI_FILL_BUSY", "message": str(e)})
     return {"job_id": job_id, "status": "running"}
 
 

@@ -8,10 +8,13 @@
 
 本文件只覆盖纯函数（不触库/不触网络），端到端行为由 3014 环境实测验证。
 """
+import io
 import json
 import os
 import sys
+import threading
 import unittest
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -197,6 +200,145 @@ class AiFillJobTest(unittest.TestCase):
     def test_unknown_job_returns_none(self):
         from src.domains.mgmt import scene_ai_jobs
         self.assertIsNone(scene_ai_jobs.result("nope"))
+
+    def test_prune_never_evicts_running_jobs(self):
+        """CS7-07：超限淘汰只挑终态，进行中的作业必须保留（否则线程回来找不到登记项）。"""
+        from src.domains.mgmt import scene_ai_jobs
+
+        gate = threading.Event()
+
+        def _slow():
+            gate.wait(timeout=5)
+            return {"ok": True}
+
+        running_ids = [scene_ai_jobs.submit(_slow) for _ in range(3)]
+        try:
+            original = scene_ai_jobs.JOB_MAX_ENTRIES
+            scene_ai_jobs.JOB_MAX_ENTRIES = 1  # 强制触发淘汰
+            for _ in range(3):
+                scene_ai_jobs.submit(lambda: {"ok": True})
+            for jid in running_ids:
+                self.assertIsNotNone(scene_ai_jobs.result(jid))
+        finally:
+            scene_ai_jobs.JOB_MAX_ENTRIES = original
+            gate.set()
+        for _i in range(80):
+            if all((scene_ai_jobs.result(j) or {}).get("status") == "done" for j in running_ids):
+                break
+            import time as _t
+            _t.sleep(0.02)
+        self.assertEqual(scene_ai_jobs.result(running_ids[0])["status"], "done")
+
+    def test_submit_rejects_when_queue_is_full(self):
+        """CS7-07：并发+排队超限必须明确拒绝（Busy → 429），而不是无界堆线程。"""
+        from src.domains.mgmt import scene_ai_jobs
+
+        limit = scene_ai_jobs.JOB_MAX_RUNNING + scene_ai_jobs.JOB_MAX_PENDING
+        gate = threading.Event()
+        accepted = []
+        with mock.patch.object(scene_ai_jobs, "_live_locked", return_value=limit):
+            with self.assertRaises(scene_ai_jobs.Busy):
+                scene_ai_jobs.submit(lambda: None)
+        gate.set()
+        self.assertEqual(accepted, [])
+
+
+class SkillPackageTest(unittest.TestCase):
+    """CS1-14：zip 清单解析只有一份实现，两处调用口径一致（去公共顶层目录）。"""
+
+    def test_shared_helper_strips_common_top_dir(self):
+        from src.domains.mgmt.skill_pkg import list_zip_entries
+        from src.domains.mgmt.routes.skills import _list_zip_entries
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("my-skill/SKILL.md", "x")
+            zf.writestr("my-skill/refs/a.md", "yy")
+        payload = buf.getvalue()
+        expected = [("SKILL.md", 1), ("refs/a.md", 2)]
+        self.assertEqual(list_zip_entries(payload), expected)
+        self.assertEqual(_list_zip_entries(payload), expected)
+
+    def test_personal_copy_uses_same_listing(self):
+        """个人复制写出的 skill_files 路径与上传侧同口径（不能带 my-skill/ 前缀）。"""
+        from src.domains.mgmt.skill_personal import _zip_entries
+        from src.domains.mgmt.skill_pkg import list_zip_entries
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("my-skill/SKILL.md", "x")
+        self.assertEqual(_zip_entries(buf.getvalue()), list_zip_entries(buf.getvalue()))
+
+
+class CopyConcurrencyTest(unittest.TestCase):
+    """CS7-10：同名技能并发复制必须串行——只有一个请求真复制，对象与元数据不重复。"""
+
+    def test_concurrent_copy_creates_one_skill(self):
+        import src.domains.mgmt.skill_personal as sp
+
+        storage = self._fake_storage()
+        row = {"skill_name": "regression-gate", "agent_type": "agent",
+               "description": "d", "category_id": 3}
+        created = []
+        lock = threading.Lock()
+
+        def _upsert(scope, owner, name, *_a, **_kw):
+            with lock:
+                if created:
+                    return 0  # 唯一冲突，与真实 DB 的 upsert 语义一致
+                created.append(name)
+                return 108
+
+        calls = {"read": 0}
+
+        def _find(_name, _user):
+            # 第一个请求看不到同名技能；第二个请求（拿到锁后）看到
+            with lock:
+                calls["read"] += 1
+                return 108 if created else 0
+
+        with mock.patch.object(sp, "find_personal_skill", side_effect=_find), \
+                mock.patch("src.domains.mgmt.user.db.get_skill_by_id", return_value=dict(row)), \
+                mock.patch("src.domains.runtime.public.get_skill_storage", return_value=storage), \
+                mock.patch.object(sp, "_read_source_payload", return_value=b"zipbytes"), \
+                mock.patch("src.domains.mgmt.user.db.upsert_skill_obs", side_effect=_upsert), \
+                mock.patch.object(sp, "_write_skill_detail"), \
+                mock.patch.object(sp, "_announce_copy"), \
+                mock.patch("src.domains.runtime.public.read_one_any", return_value=(None,)):
+            results = []
+
+            uid = "d19c6643-d7db-41cd-84b1-07d59ccae889"  # skill_key 校验要求合法 user id
+
+            def _run():
+                results.append(sp._ensure_skill_in_scope(7, "user", uid, {"id": uid}))
+
+            threads = [threading.Thread(target=_run) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(created), 1, "同名复制只能写一次归属行")
+        self.assertEqual(sorted(r["copied"] for r in results), [False, True])
+        self.assertEqual(len(storage.saved), 1, "对象只能被覆盖写成一份")
+
+    @staticmethod
+    def _fake_storage():
+        class _S:
+            def __init__(self):
+                self.saved = []
+
+            def save_bytes(self, key, payload):
+                self.saved.append(key)
+
+            def read_bytes(self, key):
+                return b""
+
+            def delete_object(self, key):
+                self.saved = [k for k in self.saved if k != key]
+
+        return _S()
 
 
 class AuditEventTypesTest(unittest.TestCase):

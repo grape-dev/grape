@@ -14,11 +14,27 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 import zipfile
+from contextlib import contextmanager
 
 from src.kernel.config import log
 
 VERSION_INITIAL = "1.0.0"
+
+#: 目标对象键 → 锁（QA CS7-10）：同名复制必须串行，否则并发写同一对象键、失败回滚
+#: 会删掉另一请求刚落的包，upsert 命中既有行还会写出重复版本行/文件清单。
+_LOCKS: "dict[str, threading.Lock]" = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _copy_lock(dst_key: str):
+    """按目标对象键加串行锁（进程内；跨进程由同名唯一约束兜底）。"""
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(dst_key, threading.Lock())
+    with lock:
+        yield
 
 
 def personal_owner(user: dict) -> str:
@@ -38,19 +54,12 @@ def find_personal_skill(skill_name: str, user: dict) -> int:
 
 
 def _zip_entries(zip_bytes: bytes) -> list[tuple[str, int]]:
-    """zip 内的 (相对路径, 字节数) 清单；坏包返回空清单（不阻断复制）。"""
-    out: list[tuple[str, int]] = []
-    try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                name = info.filename.replace("\\", "/").lstrip("./")
-                if name:
-                    out.append((name, int(info.file_size or 0)))
-    except Exception as exc:  # noqa: BLE001 - 清单失败不影响包本体复制
-        log.warning(f"skill_personal: zip entry listing failed: {exc}")
-    return out
+    """zip 内的 (相对技能根路径, 字节数) 清单；坏包返回空清单（不阻断复制）。
+
+    QA CS1-14：与技能上传/更新共用 `skill_pkg.list_zip_entries`，避免两处去前缀口径漂移。
+    """
+    from src.domains.mgmt.skill_pkg import list_zip_entries
+    return list_zip_entries(zip_bytes)
 
 
 def ensure_personal_skill(skill_id: int, user: dict) -> dict:
@@ -138,17 +147,25 @@ def _read_source_payload(skill_id: int, row: dict, storage) -> bytes:
     return payload
 
 
-def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes,
+def _dst_key_for(target_scope: str, target_owner: str, skill_name: str) -> str:
+    """目标对象键：个人技能 scope 段是 custom（owner 段放用户 id），仓库档是 repo。"""
+    from src.domains.runtime.public import skill_key
+
+    return (skill_key("custom", target_owner, skill_name) if target_scope == "user"
+            else skill_key("repo", target_owner, skill_name))
+
+
+def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, dst_key: str,
                    target_scope: str, target_owner: str, user: dict,
-                   storage) -> "tuple[int, str, str]":
-    """写目标对象并落归属行，返回 ``(new_id, dst_key, reason)``；失败时 new_id=0。"""
+                   storage) -> "tuple[int, str]":
+    """写目标对象并落归属行，返回 ``(new_id, reason)``；失败时 new_id=0。
+
+    调用方必须已持有 ``_copy_lock(dst_key)``（否则失败回滚可能删掉别人的包）。
+    """
     from src.domains.mgmt.user.db import upsert_skill_obs
-    from src.domains.runtime.public import read_one_any, skill_key
+    from src.domains.runtime.public import read_one_any
 
     content_hash = hashlib.sha256(payload).hexdigest()
-    # 个人技能的对象键 scope 段是 custom（owner 段放用户 id）；仓库档是 repo
-    dst_key = (skill_key("custom", target_owner, skill_name) if target_scope == "user"
-               else skill_key("repo", target_owner, skill_name))
     storage.save_bytes(dst_key, payload)
     display_row = read_one_any("skill_display_name_by_id", (int(skill_id),))
     display_name = (display_row or [None])[0]
@@ -160,11 +177,11 @@ def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes,
     except Exception as exc:  # noqa: BLE001 - 写入失败回滚新对象
         _rollback_object(storage, dst_key)
         log.warning(f"skill_personal: upsert failed id={skill_id}: {exc}")
-        return 0, dst_key, "upsert_failed"
+        return 0, "upsert_failed"
     if not new_id:
         _rollback_object(storage, dst_key)
-        return 0, dst_key, "conflict"
-    return int(new_id), dst_key, ""
+        return 0, "conflict"
+    return int(new_id), ""
 
 
 def _rollback_object(storage, dst_key: str) -> None:
@@ -208,8 +225,8 @@ def _announce_copy(skill_id: int, new_id: int, skill_name: str, payload: bytes,
                          detail={"source_skill_id": int(skill_id),
                                  "target_skill_id": int(new_id),
                                  "skill_name": skill_name})
-    except Exception:  # noqa: BLE001 - 审计失败不回滚
-        pass
+    except Exception as exc:  # noqa: BLE001 - 审计失败不回滚，但不能静默（复制审计缺失不可观测）
+        log.warning(f"skill_personal: audit failed for copy {skill_id} -> {new_id}: {exc}")
     log.info(f"skill_personal: copied skill {skill_name} ({skill_id} -> {new_id}) owner={target_owner}")
 
 
@@ -229,22 +246,28 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
         return _fail("", "missing_skill")
     if not target_owner:
         return _fail(skill_name, "no_owner")
-    existing = _target_skill_id(skill_name, target_scope, target_owner, user)
-    if existing:
-        return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "exists"}
-    storage = get_skill_storage()
-    if storage is None:
-        return _fail(skill_name, "storage_disabled")
-    payload = _read_source_payload(int(skill_id), row, storage)
-    if not payload:
-        return _fail(skill_name, "source_object_missing")
-    new_id, dst_key, reason = _write_package(
-        int(skill_id), row, skill_name, payload, target_scope, target_owner, user, storage)
-    if not new_id:
-        return _fail(skill_name, reason)
-    _write_skill_detail(new_id, payload, target_scope, user)
-    _announce_copy(int(skill_id), new_id, skill_name, payload, dst_key,
-                   target_scope, target_owner, user)
+    # 锁键用 (scope, owner, name)：不依赖对象键格式校验，语义就是「同名目标」
+    lock_key = f"{target_scope}|{target_owner}|{skill_name}"
+    # 查重与写入在同一把锁内完成：并发同名复制按顺序执行，第二个请求直接命中 exists
+    with _copy_lock(lock_key):
+        existing = _target_skill_id(skill_name, target_scope, target_owner, user)
+        if existing:
+            return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
+                    "copied": False, "reason": "exists"}
+        dst_key = _dst_key_for(target_scope, target_owner, skill_name)
+        storage = get_skill_storage()
+        if storage is None:
+            return _fail(skill_name, "storage_disabled")
+        payload = _read_source_payload(int(skill_id), row, storage)
+        if not payload:
+            return _fail(skill_name, "source_object_missing")
+        new_id, reason = _write_package(
+            int(skill_id), row, skill_name, payload, dst_key,
+            target_scope, target_owner, user, storage)
+        if not new_id:
+            return _fail(skill_name, reason)
+        _write_skill_detail(new_id, payload, target_scope, user)
+        _announce_copy(int(skill_id), new_id, skill_name, payload, dst_key,
+                       target_scope, target_owner, user)
     return {"skill_id": new_id, "skill_name": skill_name, "scope": target_scope,
             "copied": True, "reason": ""}

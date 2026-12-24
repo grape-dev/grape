@@ -1289,13 +1289,8 @@ function openEdit() {
     : []
   editCtx.tagDraft = ''
   const intro = d.intro || {}
-  editCtx.intro = {
-    scope: intro.scope || '',
-    requirements: intro.requirements || '',
-    steps: intro.steps || '',
-    products: intro.products || '',
-    review: intro.review || '',
-  }
+  editCtx.intro = freshIntro()
+  INTRO_SLOTS.forEach(function (sl) { editCtx.intro[sl.key] = intro[sl.key] || '' })
   editCtx.catL1 = String(d.cat_l1_id || 0)
   editCtx.catL2 = String(d.cat_l2_id || 0)
   editCtx.aiPrompt = ''
@@ -1341,7 +1336,7 @@ function aiFillMeta(target) {
   // 异步作业：提交拿 job_id，再轮询结果（接口 <200ms，LLM 生成在后台跑）
   G.API.post('/scenes/market/ai-fill', payload)
     .then(function (job) {
-      if (!job || !job.job_id) throw new Error('AI 作业创建失败')
+      if (!job || !job.job_id) throw new Error(tt('loop_ai_job_failed'))
       return pollAiFillJob(job.job_id, 0)
     })
     .then(function (r) {
@@ -1963,27 +1958,11 @@ function doApplyScene(sceneId, owner, repoName, sceneDisplayName) {
         G.app.nav('dash')
         return null
       }
-      return G.API.put(
-        '/scenes/' +
-          encodeURIComponent(sceneIdLocal) +
-          '/advanced-options?repo=' +
-          encodeURIComponent(repoFull),
-        {
-          work_branch: workBranch,
-          custom_fields: customFields,
-        }
-      )
-        .then(function () {
-          consumeApplyGuide(r, function () {
-            navAfter('')
-          })
-        })
-        .catch(function (e) {
-          console.warn('Advanced options save failed:', e)
-          consumeApplyGuide(r, function () {
-            navAfter('（高级选项保存失败）')
-          })
-        })
+      // 应用弹窗不再收集工作分支/自定义配置，应用后无需补写高级选项
+      consumeApplyGuide(r, function () {
+        navAfter('')
+      })
+      return null
     })
     .catch(function (e) {
       // weekly-09：失败时弹窗保留，用户改名重试（409 撞名直接落在名称输入框下方）

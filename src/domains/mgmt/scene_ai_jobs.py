@@ -10,29 +10,62 @@
 - 多进程部署下轮询可能落到别的进程（job 查不到 → 前端重新提交一次，语义安全）；
 - 进程重启丢失进行中的作业，同样由前端重提交兜底。
 
+容量控制（QA CS7-07）：执行走**有界线程池**（默认 4 并发、最多 32 个排队），排队超限
+直接拒绝（`Busy` → HTTP 429），避免高并发把线程与外部 LLM 打满；淘汰只挑**终态**
+作业，进行中的作业不会被清理，线程结束时也一定找得到自己的登记项。
+
 模块只依赖标准库，避免给场景路由带额外的 DB/异步框架依赖。
 """
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 #: 作业保留时长（秒）：一次 UI 交互的结果，够前端轮询取走即可。
 JOB_TTL_SECONDS = 600.0
-#: 进程内最多保留的作业条数（防泄漏；超出按写入时间淘汰最旧的）。
+#: 进程内最多保留的作业条数（防泄漏；超出只淘汰终态里最旧的）。
 JOB_MAX_ENTRIES = 200
+#: 同时执行的作业上限（LLM 是外部依赖，并发必须收敛）。
+JOB_MAX_RUNNING = 4
+#: 允许排队的作业数；超过即视为繁忙，直接拒绝而不是无界堆积。
+JOB_MAX_PENDING = 32
+
+_TERMINAL = ("done", "failed")
 
 _JOBS: "dict[str, dict]" = {}
 _LOCK = threading.Lock()
+_EXECUTOR: "ThreadPoolExecutor | None" = None
+
+
+class Busy(RuntimeError):
+    """提交量超过并发/排队上限：调用方应返回 429 让用户稍后重试。"""
+
+
+def _executor() -> ThreadPoolExecutor:
+    """进程内单例线程池（首次使用时创建，避免 import 期起线程）。"""
+    global _EXECUTOR
+    if _EXECUTOR is None:
+        with _LOCK:
+            if _EXECUTOR is None:
+                _EXECUTOR = ThreadPoolExecutor(max_workers=JOB_MAX_RUNNING,
+                                               thread_name_prefix="scene-ai-fill")
+    return _EXECUTOR
 
 
 def _prune_locked(now: float) -> None:
-    stale = [k for k, v in _JOBS.items() if now - float(v.get("updated_at") or 0) > JOB_TTL_SECONDS]
-    for k in stale:
-        _JOBS.pop(k, None)
-    if len(_JOBS) > JOB_MAX_ENTRIES:
-        for k, _v in sorted(_JOBS.items(), key=lambda kv: kv[1].get("created_at") or 0)[
-                : len(_JOBS) - JOB_MAX_ENTRIES]:
+    """清理过期与超限的**终态**作业；running 一律保留（否则线程回来找不到登记项）。"""
+    for k, v in list(_JOBS.items()):
+        if v.get("status") in _TERMINAL and now - float(v.get("updated_at") or 0) > JOB_TTL_SECONDS:
             _JOBS.pop(k, None)
+    overflow = len(_JOBS) - JOB_MAX_ENTRIES
+    if overflow > 0:
+        finished = [(k, v) for k, v in _JOBS.items() if v.get("status") in _TERMINAL]
+        for k, _v in sorted(finished, key=lambda kv: kv[1].get("created_at") or 0)[:overflow]:
+            _JOBS.pop(k, None)
+
+
+def _live_locked() -> int:
+    return sum(1 for v in _JOBS.values() if v.get("status") == "running")
 
 
 def submit(fn, *, kind: str = "") -> str:
@@ -45,6 +78,8 @@ def submit(fn, *, kind: str = "") -> str:
     now = time.time()
     with _LOCK:
         _prune_locked(now)
+        if _live_locked() >= JOB_MAX_RUNNING + JOB_MAX_PENDING:
+            raise Busy("AI 生成任务繁忙，请稍后重试")
         _JOBS[job_id] = {"job_id": job_id, "kind": kind, "status": "running",
                          "created_at": now, "updated_at": now,
                          "result": None, "error": ""}
@@ -67,7 +102,7 @@ def submit(fn, *, kind: str = "") -> str:
             job.update(payload)
             job["updated_at"] = time.time()
 
-    threading.Thread(target=_run, name=f"scene-ai-fill-{job_id[:8]}", daemon=True).start()
+    _executor().submit(_run)
     return job_id
 
 

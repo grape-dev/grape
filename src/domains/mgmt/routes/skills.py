@@ -470,28 +470,12 @@ def _validate_skill_tags(raw) -> list[dict[str, str]]:
 
 
 def _list_zip_entries(zip_bytes: bytes) -> list[tuple[str, int]]:
-    """解析 zip 文件清单（去公共顶层目录，路径相对技能根）。"""
-    if not zip_bytes:
-        return []
-    try:
-        with zipfile.ZipFile(_io.BytesIO(zip_bytes), "r") as zf:
-            infos = [i for i in zf.infolist() if not i.is_dir()]
-    except Exception:
-        return []
-    names = [i.filename.replace("\\", "/") for i in infos]
-    prefix = ""
-    if names and all("/" in n for n in names):
-        head = names[0].split("/", 1)[0]
-        if head and all(n.split("/", 1)[0] == head for n in names):
-            prefix = head + "/"
-    out = []
-    for info, name in zip(infos, names):
-        rel = name[len(prefix):] if prefix and name.startswith(prefix) else name
-        rel = rel.lstrip("/")
-        if not rel:
-            continue
-        out.append((rel, int(info.file_size or 0)))
-    return out
+    """解析 zip 文件清单（去公共顶层目录，路径相对技能根）。
+
+    QA CS1-14：清单解析只有一份实现（`skill_pkg.list_zip_entries`），本函数仅做兼容转发。
+    """
+    from src.domains.mgmt.skill_pkg import list_zip_entries
+    return list_zip_entries(zip_bytes)
 
 
 def _replace_skill_files(skill_id: int, entries: list[tuple[str, int]]) -> None:
@@ -2918,10 +2902,9 @@ def copy_skill_to_user(skill_id: int, user: dict = Depends(require_no_session_to
     row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    # `_require_skill_write_access` 已对 official 抛 403（官方技能随平台下发，无需复制），
+    # 这里只保留「非仓库档不可复制」的语义分支
     skill_name, scope, _owner_id, user_id = _require_skill_write_access(row, user)
-    if scope == "official":
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": "官方技能已随平台下发，无需复制到个人技能"})
     if scope != "repo":
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "仅仓库技能可复制为个人技能"})
