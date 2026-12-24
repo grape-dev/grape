@@ -50,8 +50,12 @@ def clean_registry(monkeypatch):
         "GRAPE_EVENT_URL",
     ):
         monkeypatch.delenv(_k, raising=False)
+    from src.kernel.gsb import client as _client_mod
+
+    _client_mod.reset_candidate_state()
     _reset_registry()
     yield
+    _client_mod.reset_candidate_state()
     _reset_registry()
 
 
@@ -183,11 +187,22 @@ def test_register_failure_does_not_raise(monkeypatch):
 
 
 def test_client_candidate_order_env_then_registry_then_fallback(monkeypatch):
+    from src.kernel.gsb import client as _client_mod
+
     monkeypatch.setenv("GRAPE_RUNTIME_URL", "http://static:38083")
     registry.register_service("runtime", "http://registry:38083")
 
-    client = GsbClient("runtime", caller_name="mgmt")
-    assert client._candidates() == [
+    # 本机端口没人监听：回退地址不进轮转（四进程部署下它恒 ConnectError）
+    monkeypatch.setattr(_client_mod, "_probe_reachable", lambda *a, **k: False)
+    assert GsbClient("runtime", caller_name="mgmt")._candidates() == [
+        "http://static:38083",
+        "http://registry:38083",
+    ]
+
+    # 本机端口确实在监听（单进程 legacy 模式）：仍排在最后
+    _client_mod.reset_candidate_state()
+    monkeypatch.setattr(_client_mod, "_probe_reachable", lambda *a, **k: True)
+    assert GsbClient("runtime", caller_name="mgmt")._candidates() == [
         "http://static:38083",
         "http://registry:38083",
         "http://127.0.0.1:38083",

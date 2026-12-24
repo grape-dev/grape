@@ -1,9 +1,8 @@
-"""Issue #6075：分支守卫 cannot-verify 依赖未装配不再无条件 fail-closed。
+"""Issue #6075：分支守卫 cannot-verify（依赖未装配）的错误码与恢复指引。
 
 覆盖：
 - 依赖未装配（kernel port 未绑定）归入 dependency-not-assembled 错误码；
-- 只读降级校验（任务租约有效 + 本地 tip 为远端 tip 快进后代）通过则放行；
-- 降级校验不通过（无租约 / 非快进）仍 fail-closed，并给会话内自检清单；
+- Issue #7595 起该路径不放行：无租约降级校验一律非成功态，并给会话内自检清单；
 - 真实校验不通过（PR merged）使用 verification-failed 错误码，与依赖故障可区分；
 - 恢复指引不再指向不存在的 /opt/grape/scripts/install-worker.sh，路径真实存在。
 """
@@ -109,7 +108,6 @@ def _ref_line(local, remote, branch=BRANCH):
 # ===================== 错误码拆分 =====================
 
 def test_dependency_not_assembled_code_in_blocked_lease(monkeypatch):
-    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _UnboundPortLock())
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
 
@@ -146,50 +144,9 @@ def test_repair_hints_point_to_existing_installer():
     assert os.path.isfile(os.path.join(root, bg.WORKER_INSTALL_SCRIPT_SOURCE_REL))
 
 
-# ===================== 只读降级校验 =====================
+# ===================== 依赖未装配：钩子一律阻断 =====================
 
-def test_degraded_verify_allows_fast_forward_with_task_lease(tmp_path):
-    repo, shas = _linear_history(tmp_path)
-    _write_workspace_lease(repo)
-
-    ok, why = bg._degraded_verify_allowed(
-        str(repo), [(BRANCH, shas[1], shas[0])])
-    assert ok is True, why
-
-    # 新建分支：远端无内容可覆盖，判据成立
-    ok, why = bg._degraded_verify_allowed(str(repo), [(BRANCH, shas[1], "")])
-    assert ok is True, why
-
-
-def test_degraded_verify_blocks_without_task_lease(tmp_path):
-    repo, shas = _linear_history(tmp_path)
-
-    ok, why = bg._degraded_verify_allowed(
-        str(repo), [(BRANCH, shas[1], shas[0])])
-    assert ok is False
-    assert why == "workspace_lease_invalid"
-
-
-def test_degraded_verify_blocks_when_not_fast_forward(tmp_path):
-    repo, shas = _linear_history(tmp_path, count=1)
-    _git("checkout", "-b", "side", cwd=repo)
-    (repo / "side.txt").write_text("side")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "side", cwd=repo)
-    side = _rev(repo)
-    _git("checkout", "main", cwd=repo)
-    (repo / "main.txt").write_text("main")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "main", cwd=repo)
-    main = _rev(repo)
-    _write_workspace_lease(repo)
-
-    ok, why = bg._degraded_verify_allowed(str(repo), [(BRANCH, main, side)])
-    assert ok is False
-    assert why == "not_fast_forward"
-
-
-def test_hook_allows_fast_forward_when_port_unbound_and_lease_valid(
+def test_hook_blocks_fast_forward_when_port_unbound_even_with_lease(
         tmp_path, monkeypatch, capsys):
     repo, shas = _linear_history(tmp_path)
     _write_workspace_lease(repo)
@@ -197,10 +154,10 @@ def test_hook_allows_fast_forward_when_port_unbound_and_lease_valid(
     monkeypatch.setattr(bg.sys, "stdin",
                         __import__("io").StringIO(_ref_line(shas[1], shas[0])))
 
-    assert bg.hook_main([REPO_KEY]) == 0
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "dependency-not-assembled" in err
-    assert "只读降级校验放行" in err
+    assert "reason_code=dependency-unavailable" in err
 
 
 def test_hook_blocks_fast_forward_when_task_lease_missing(
@@ -213,6 +170,6 @@ def test_hook_blocks_fast_forward_when_task_lease_missing(
     assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "dependency-not-assembled" in err
-    assert "workspace_lease_invalid" in err
     assert "会话内自检清单" in err
+    assert "reason_code=dependency-unavailable" in err
     assert "fail-open" not in err

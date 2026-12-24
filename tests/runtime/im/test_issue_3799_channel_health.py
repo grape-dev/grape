@@ -644,7 +644,8 @@ def test_im_installations_include_health_fields(outbox_db, monkeypatch):
         "INSERT OR REPLACE INTO grape_t_channel_installation "
         "(id, channel_type, scope, owner_user_id, repo_key, config, status) "
         "VALUES (?,?,?,?,?,?,?)",
-        ("inst-wx", "wechat", "user", "1234", "", json.dumps({"app_id": "ib-1"}), "active"))
+        ("inst-wx", "wechat", "user", "1234", "",
+         json.dumps({"app_id": "ib-1", "bot_token": "bt-real"}), "active"))
     conn.commit()
     conn.close()
     monkeypatch.setattr(im_routes, "_db_conn", lambda: sqlite3.connect(outbox_db))
@@ -673,7 +674,8 @@ def test_im_channel_health_endpoint(outbox_db, monkeypatch):
         "INSERT OR REPLACE INTO grape_t_channel_installation "
         "(id, channel_type, scope, owner_user_id, repo_key, config, status) "
         "VALUES (?,?,?,?,?,?,?)",
-        ("inst-wx", "wechat", "user", "1234", "", json.dumps({"app_id": "ib-1"}), "active"))
+        ("inst-wx", "wechat", "user", "1234", "",
+         json.dumps({"app_id": "ib-1", "bot_token": "bt-real"}), "active"))
     conn.commit()
     conn.close()
     monkeypatch.setattr(im_routes, "_db_conn", lambda: sqlite3.connect(outbox_db))
@@ -692,7 +694,8 @@ def test_im_installation_recover_endpoint(outbox_db, monkeypatch):
         "INSERT OR REPLACE INTO grape_t_channel_installation "
         "(id, channel_type, scope, owner_user_id, repo_key, config, status) "
         "VALUES (?,?,?,?,?,?,?)",
-        ("inst-wx", "wechat", "user", "1234", "", json.dumps({"app_id": "ib-1"}), "active"))
+        ("inst-wx", "wechat", "user", "1234", "",
+         json.dumps({"app_id": "ib-1", "bot_token": "bt-real"}), "active"))
     conn.commit()
     conn.close()
     tracker = channel_health.ChannelHealthTracker(store=channel_health.default_store(),
@@ -739,7 +742,8 @@ def _insert_installation(db_path, inst_id, *, scope="user", owner="", repo_key="
         "INSERT OR REPLACE INTO grape_t_channel_installation "
         "(id, channel_type, scope, owner_user_id, repo_key, config, status) "
         "VALUES (?,?,?,?,?,?,?)",
-        (inst_id, "wechat", scope, owner, repo_key, json.dumps({"app_id": "ib-1"}), "active"))
+        (inst_id, "wechat", scope, owner, repo_key,
+         json.dumps({"app_id": "ib-1", "bot_token": "bt-real"}), "active"))
     conn.commit()
     conn.close()
 
@@ -1349,3 +1353,41 @@ def test_sync_paused_types_treats_stale_pause_as_unavailable(health_db):
         [{"installation_id": "inst-1", "channel_type": "wechat"}])
     assert "inst-1" in paused_insts, "同步入队把过期暂停行当成可用（漏降级）"
     assert "wechat" in paused_types
+
+
+def test_placeholder_rows_excluded_from_channel_pause_counts(outbox_db, monkeypatch):
+    """Issue #5100：未完成扫码的占位符行即使留有历史 pause/firing，也不进风控面板
+    与 /status 总览；它们单独计入 unbound，真正的凭证行照常计暂停/告警。"""
+    from src.domains.mgmt.routes import im as im_routes
+    from src.domains.runtime.im import channel_health
+
+    tracker = channel_health.ChannelHealthTracker(store=channel_health.default_store(),
+                                                  instance_id="host-1", clock=FakeClock())
+    for inst in ("inst-ph", "inst-real"):
+        tracker.record_pause(inst, "wechat", reason="ret=-14")
+        tracker.record_pause(inst, "wechat", reason="ret=-14")   # 升级 firing
+    conn = sqlite3.connect(outbox_db)
+    for inst, cfg in (
+        ("inst-ph", {"app_id": "ph", "bot_token": "ph"}),
+        ("inst-real", {"app_id": "ib-1", "bot_token": "bt-real"}),
+    ):
+        conn.execute(
+            "INSERT OR REPLACE INTO grape_t_channel_installation "
+            "(id, channel_type, scope, owner_user_id, repo_key, config, status, legacy_app_id) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (inst, "wechat", "user", "1234", "", json.dumps(cfg), "active", inst))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(im_routes, "_db_conn", lambda: sqlite3.connect(outbox_db))
+    monkeypatch.setattr(im_routes, "_engine", lambda: None)
+
+    panel = im_routes.im_channel_health(user={"id": "1234"})
+    assert {c["installation_id"] for c in panel["channels"]} == {"inst-real"}
+    assert panel["paused"] == 1 and panel["firing"] == 1
+    assert panel["unbound"] == 1
+
+    status = im_routes.im_engine_status(user={"id": "1234"})
+    assert status["channel_health"]["paused"] == 1
+    assert status["channel_health"]["firing"] == 1
+    assert status["channel_health"]["unbound"] == 1
+    assert status["channel_health"]["tracked"] == 2

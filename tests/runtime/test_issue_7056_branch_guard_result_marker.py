@@ -11,15 +11,16 @@ BRANCH = "topic/issue-7056"
 _PUSH_INPUT = f"refs/heads/{BRANCH} {'a' * 40} refs/heads/{BRANCH} {'b' * 40}\n"
 
 
-def test_fail_open_path_prints_skipped_not_passed(monkeypatch, capsys):
+def test_fail_closed_path_blocks_without_passed_marker(monkeypatch, capsys):
     def _boom(argv):
         raise RuntimeError("guard exploded")
 
     monkeypatch.setattr(bg, "_hook_main", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(""))
-    assert bg.hook_main([REPO_KEY]) == 0
+    # Issue #7595 起守卫异常一律 fail-closed（rc=1），不再 fail-open 放行。
+    assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    assert "guard=fail-open (skipped)" in err
+    assert "BLOCKED" in err
     assert "guard=passed" not in err
 
 
@@ -32,15 +33,13 @@ def test_no_passed_marker_when_no_branch_checked(monkeypatch, capsys):
     assert "guard=fail-open (skipped)" not in err
 
 
-def _run_real_hook(monkeypatch, capsys, *, workflow, lease=None, degraded=None):
+def _run_real_hook(monkeypatch, capsys, *, workflow, lease=None):
     monkeypatch.setattr(bg, "_missing_hook_deps", lambda: [])
     monkeypatch.setattr(bg, "_initial_expected", lambda *a, **k: None)
     monkeypatch.setattr(bg, "acquire_branch_lease",
                         lambda *a, **k: lease or {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     monkeypatch.setattr(bg, "_hook_repo_dir", lambda: "")
-    if degraded is not None:
-        monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: degraded)
     monkeypatch.setattr(bg, "check_workflow_scope_push", lambda *a, **k: workflow)
     monkeypatch.setattr(bg, "reconcile_pending", lambda *a, **k: "")
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape", lambda *a, **k: {"state": ""})
@@ -56,13 +55,3 @@ def test_workflow_scope_unknown_still_emits_passed(monkeypatch, capsys):
         "allowed": True, "reason": "workflow_scope_unknown", "message": "scope unknown"})
     assert "guard=passed" in err
     assert "guard=fail-open (skipped)" not in err
-
-
-def test_degraded_verify_still_emits_fail_open(monkeypatch, capsys):
-    err = _run_real_hook(
-        monkeypatch, capsys,
-        workflow={"allowed": True, "reason": "workflow_scope_unknown", "message": "scope unknown"},
-        lease={"ok": False, "reason": "guard_unverified"},
-        degraded=(True, ""))
-    assert "guard=fail-open (skipped)" in err
-    assert "guard=passed" not in err

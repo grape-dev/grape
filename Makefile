@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -66,6 +66,9 @@ test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（�
 test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
 
+test-runtime-baseline: ## tests/runtime 基线已知失败（quarantine）判定：只对新增/滞留条目判红（Issue #5177）
+	$(TEST_PYTHON) scripts/run_runtime_tests.py tests/runtime
+
 run: ## Start the API server (dev mode)
 	$(PYTHON) quickstart.py --native --foreground
 
@@ -73,25 +76,26 @@ sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
-	$(PYTHON) -c "import src.api.main; print('import OK')"
-	$(PYTHON) scripts/check_import_boundaries.py
-	$(PYTHON) scripts/check_undefined_names.py
-	$(PYTHON) scripts/check_duplicate_defs.py
-	$(PYTHON) scripts/check_f811.py
-	$(PYTHON) scripts/check_async_blocking.py
-	$(PYTHON) scripts/check_db_lock_external_io.py
-	$(PYTHON) scripts/check_lock_heavy_ops.py
-	$(PYTHON) scripts/check_read_path_lock.py
-	$(PYTHON) scripts/check_pipeline_contract.py
-	$(PYTHON) scripts/check_im_seen_dedup.py
-	$(PYTHON) scripts/engine_descriptor_drift.py
-	$(PYTHON) scripts/sandbox_manifest_drift.py
-	$(PYTHON) scripts/check_frontend_syntax_target.py
-	$(PYTHON) scripts/check_change_size.py --warn
-	$(PYTHON) scripts/check_metric_collectable.py --warn
-	$(PYTHON) scripts/check-secrets.py
-	$(PYTHON) scripts/check_comment_hygiene.py
-	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
+	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
+	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
+	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
+	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
+	"$$LINT_PYTHON" scripts/check_f811.py; \
+	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
+	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
+	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
+	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
+	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
+	"$$LINT_PYTHON" scripts/check_im_seen_dedup.py; \
+	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
+	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
+	"$$LINT_PYTHON" scripts/check_frontend_syntax_target.py; \
+	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
+	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
+	"$$LINT_PYTHON" scripts/check-secrets.py; \
+	"$$LINT_PYTHON" scripts/check_comment_hygiene.py; \
+	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \

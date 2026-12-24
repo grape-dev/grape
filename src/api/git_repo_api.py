@@ -57,6 +57,7 @@ from src.kernel.credential_errors import (
     attribute_message,
     auth_failure_fields,
 )
+from src.kernel import config as _kconfig
 from src.kernel.config import log
 from src.kernel.pat_fallback_notice import (
     reset_notice as _reset_credential_notice,
@@ -139,6 +140,7 @@ from src.domains.runtime.vcs.git_repo_support import (
 from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            MSG_IDEMPOTENCY_KEY_CONFLICT,
                                            IdempotentAPIRoute)
+from src.kernel.subgroup_routing import add_subgroup_routes as _add_subgroup_routes  # noqa: E402
 
 _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
@@ -1160,15 +1162,29 @@ def _pr_labels_via_issues(provider: str) -> bool:
     card = get_platform_card(provider)
     return bool(getattr(card, "pr_labels_via_issues", False))
 
-def _provider(user: dict = Depends(get_current_user_or_api_key)) -> str:
-    """Git provider（gitcode/github）：由认证 token 的 repo_key 前缀派生，不接受调用方参数。
+def _provider(request: Request,
+              user: dict = Depends(get_current_user_or_api_key)) -> str:
+    """Git provider（gitcode/github/...）：由仓库上下文解析，不接受调用方参数。
 
-    单一信息源：token 签发时 repo_key 即带前缀（gitcode:/github:），
-    不需要也不再接受 X-Git-Provider / provider query——消除双信息源错配
-    （见 docs/weekly-02/git-repo-provider-from-token-design.md）。
+    解析顺序：会话 token 携带的 repo_key 前缀（权威来源，优先）
+    → 请求路径仓库 + 上下文/repo_key hint/仓库登记（多级命名空间真实 provider）
+    → gitcode（存量兜底）。请求参数/头中的 repo_key 仅作无 token 时的消歧提示，
+    不能覆盖会话 token 已绑定的跨平台仓库身份。
     """
-    from src.kernel.repo_key import parse_repo_key
-    p = parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
+    from src.kernel.repo_key import parse_repo_key, provider_for_repo
+    p = ""
+    raw_rk = str(user.get("repo_key") or "")
+    if ":" in raw_rk:
+        p = parse_repo_key(raw_rk)[0] or ""
+    if not p and request is not None:
+        owner = str(request.path_params.get("owner") or "")
+        repo = str(request.path_params.get("repo") or "")
+        if owner and repo:
+            repo_key_hint = (str(request.query_params.get("repo_key") or "")
+                             or str(request.headers.get("X-Repo-Key") or ""))
+            p = provider_for_repo(f"{owner}/{repo}", repo_key_hint)
+    if not p:
+        p = "gitcode"
     if not _is_supported_provider(p):
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
@@ -1424,6 +1440,12 @@ def _repo_identity_error_detail(error_code: str, owner: str, repo: str,
                            f"repo_key, e.g. `--owner {_prov}:<owner> --repo <repo>`); if "
                            f"{owner!r} really owns {repo!r}, point the platform bot at a "
                            f"dedicated bot account: PUT /api/admin/repo-platforms/{_prov}/bot")}
+
+    if error_code == "REPO_IDENTITY_RESERVED_WORD":
+        return {"code": 400, "error_code": error_code, "reason": error_code,
+                "message": ("REPO_OWNER must be a repository owner, got a reserved API "
+                            f"path segment ({owner!r}); derive owner/repo from "
+                            "repo_key/repository, not from a Git API path")}
     return {"code": 400, "error_code": error_code, "reason": error_code,
             "message": ("invalid repository full name: owner and repo segments must be "
                         "non-empty and must not contain '/' "
@@ -5510,11 +5532,100 @@ def _pull_files_via_compare(owner: str, repo: str, ctx: dict, token: str, p: str
     return None
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot.")
+def _pr_read_precheck(owner: str, repo: str, number, user: dict, p: str,
+                      operation: str):
+    """PR 读路径前置守卫：资源级退避/停用与 caller 凭据域退避。
+
+    返回 ``(repo_key, caller_subject)``；命中短路直接抛原状态码，不打上游。
+    """
+    from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+    from src.domains.runtime.vcs import pr_read_ledger as _prl
+
+    _rk = _repo_key_for(p, owner, repo)
+    _caller = _prl.caller_subject(user, provider=p, owner=owner, repo=repo)
+    try:
+        _status, _st = _prl.blocked_pr_read(_rk, number, _caller, operation)
+    except Exception:  # noqa: BLE001 - 台账层读失败一律放行
+        _status, _st = None, {}
+    if _status:
+        _missing = str(_st.get("status") or "") == _prl.PR_STATUS_MISSING
+        _detail = {
+            "code": _status,
+            "error_code": "PR_MISSING" if _missing else "PR_READ_BACKOFF",
+            "reason": "pr_missing" if _missing else "pr_read_backoff",
+            "resource": "pull_request",
+            "pr_number": str(number),
+            "message": ("PR resource marked missing; polling stops until reset/rebind"
+                        if _missing else
+                        "PR resource permanently missing; request short-circuited "
+                        "during resource backoff"),
+        }
+        _headers = {"X-Grape-PR-Missing": "1"} if _missing else None
+        raise HTTPException(status_code=_status, detail=_detail, headers=_headers)
+    try:
+        _backoff_status = _breaker.caller_backoff_status(
+            _rk, operation="issue_read")
+    except Exception:  # noqa: BLE001 - 退避层读失败一律放行
+        _backoff_status = None
+    if _backoff_status:
+        raise HTTPException(
+            status_code=_backoff_status,
+            detail={"code": _backoff_status,
+                    "message": ("upstream permanently failed for this credential; "
+                                "request short-circuited during caller backoff")})
+    return _rk, _caller
+
+
+def _pr_read_note_failure(rk: str, number, caller: str, operation: str,
+                          status_code):
+    """记录 PR 读失败：404/410 入资源台账；401/403/422 走既有 caller 口径。"""
+    try:
+        from src.domains.runtime.vcs import pr_read_ledger as _prl
+        if _prl.is_resource_absence_status(status_code):
+            _prl.note_pr_failure(rk, number, caller, operation, status_code)
+            return
+    except Exception:  # noqa: BLE001 - 台账写失败不得改变上游状态码契约
+        return
+    try:
+        _code = int(status_code)
+    except (TypeError, ValueError):
+        return
+    if _code in (401, 403, 422):
+        try:
+            from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+            _breaker.note_caller_error(rk, _code, operation="issue_read")
+        except Exception:  # noqa: BLE001 - 台账写失败不得改变上游状态码契约
+            log.debug(f"pulls read failure note skipped (caller metric) {rk}#{number}")
+
+
+def _pr_read_note_recovery(rk: str, number, caller: str, operation: str) -> None:
+    """读到 200 清除资源级退避/台账与 caller 凭据域退避。"""
+    try:
+        from src.domains.runtime.vcs import pr_read_ledger as _prl
+        _prl.note_pr_recovery(rk, number, caller, operation)
+    except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        log.debug(f"pulls read recovery note skipped {rk}#{number}: {_rec_e}")
+    # 401/403/422 记的是 ``issue_read`` 凭据域键（与 get_issue 共用）：PR 读路径读到
+    # 200 同样证明凭据可用，遗留的退避/首次告警标记必须一并清退，否则退避到期后的
+    # 首次失败不再提示。
+    try:
+        from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+        _breaker.note_caller_recovery(rk, operation="issue_read")
+    except Exception as _rec_e:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        log.debug(f"pulls read caller recovery skipped {rk}#{number}: {_rec_e}")
+
+
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
-    _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+    _rk, _caller = _pr_read_precheck(owner, repo, number, user, p, "get_pull")
+    try:
+        _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+    except HTTPException as _exc:
+        _pr_read_note_failure(_rk, number, _caller, "get_pull", _exc.status_code)
+        raise
+    _pr_read_note_recovery(_rk, number, _caller, "get_pull")
     if isinstance(_detail, dict):
         # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
         _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
@@ -5642,6 +5753,108 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
     log.info(f"pulls refresh {owner}/{repo}#{number}: refreshed={_refreshed} "
              f"stale={bool(_before)} head={(_detail.get('head') or {}).get('sha', '')[:12]}")
     return _detail
+
+
+def _materialize_allowed_roots() -> list:
+    """物化目标目录白名单（Issue #6807）：工作区 + 临时目录，可用 env 追加。
+
+    服务端按请求里的 `dir` 落盘，不能成为任意路径写原语；只允许平台工作区与本机
+    临时目录，运维需要额外根目录时用 ``GRAPE_MATERIALIZE_ROOTS``（os.pathsep 分隔）。
+    """
+    roots: list = []
+    raw = (os.environ.get("GRAPE_MATERIALIZE_ROOTS") or "").strip()
+    if raw:
+        roots.extend(p for p in raw.split(os.pathsep) if p.strip())
+    roots.append(getattr(_kconfig, "WORKSPACE_DIR", "") or "")
+    import tempfile
+    roots.append(tempfile.gettempdir())
+    out = []
+    for r in roots:
+        if not r:
+            continue
+        try:
+            out.append(os.path.realpath(os.path.expanduser(r)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning(f"materialize: ignoring invalid allowed root {r!r}: {exc}")
+    return out
+
+
+def _materialize_dir_guard(raw_dir: str) -> str:
+    raw = str(raw_dir or "").strip()
+    if not raw:
+        # realpath("") 会落到服务端 CWD 并通过白名单；空 dir 必须显式拒绝。
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir is required and must be an absolute path"})
+    if not os.path.isabs(raw):
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir must be an absolute path supplied by the caller"})
+    target = os.path.realpath(os.path.expanduser(raw))
+    if not target:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "materialize_dir_invalid",
+            "message": "dir must be an absolute path supplied by the caller"})
+    for root in _materialize_allowed_roots():
+        if target == root or target.startswith(root + os.sep):
+            if target == root:
+                raise HTTPException(status_code=422, detail={
+                    "code": 422, "error_code": "materialize_dir_invalid",
+                    "message": "dir must be a subdirectory, not a materialize root"})
+            return target
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "materialize_dir_outside_roots",
+        "message": ("dir is outside the allowed materialize roots; set "
+                    "GRAPE_MATERIALIZE_ROOTS on the server to extend them"),
+        "dir": target})
+
+
+@router.post("/{owner}/{repo}/pulls/{number}/materialize", operation_id="gitrepo_pulls_materialize",
+             summary="Materialize PR head tree",
+             description=("Issue #6807: materializes the PR head tree to a writable directory without "
+                          "depending on any workspace gitdir being writable. `sha` defaults to the current "
+                          "pulls get head.sha; `dir` is required and must be under a server materialize "
+                          "root. Each written file is verified against its git blob id; `content_verified` "
+                          "is false when any entry could not be materialized or was skipped, and no tree "
+                          "is exported in that case. Writes the tree, a detached `.git/HEAD` pointing at "
+                          "the reviewed commit, and a manifest; returns the file count, content digest and "
+                          "the `git rev-parse HEAD` metadata sha. The live PR head is re-read and any drift "
+                          "is reported (head_drift/live_head_sha)."))
+@audited
+def materialize_pull(owner: str, repo: str, number: int,
+                     sha: str = Query("", description="PR head sha; empty resolves via pulls get"),
+                     dir: str = Query(..., description="target writable directory (absolute)"),
+                     user: dict = Depends(get_current_user_or_api_key),
+                     p: str = Depends(_provider)):
+    # A9: 写服务端文件系统（落盘 tree + manifest），必须 pulls:write 鉴权——
+    # 只读 token 不得通过 materialize 写盘。上游内容读取本身只读，但落盘动作
+    # 是写通道，按最严能力位收敛。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    _token = _repo_token(owner, repo, user, p)
+    _sha = (sha or "").strip()
+    if not _sha:
+        _detail = _vcs_req(p, "GET",
+                           _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+        _sha = str(((_detail or {}).get("head") or {}).get("sha") or "").strip()
+    if not _sha:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "pr_head_unresolved",
+            "message": "pulls get returned an empty head.sha; pass sha explicitly"})
+    target = _materialize_dir_guard(dir)
+    from src.domains.runtime.engine.repogit import materialize_delivery_tree
+    res = materialize_delivery_tree(_repo_key_for(p, owner, repo), _sha, target,
+                                    token=_token, pr_number=str(number))
+    if not res.get("ok") or not res.get("content_verified"):
+        _why = (res.get("reason") or ("tree_not_content_verified"
+                                      if res.get("ok") else "unknown"))
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "error_code": "materialize_failed",
+            "message": "materialize failed: " + str(_why),
+            **res})
+    log.info(f"pulls materialize {owner}/{repo}#{number}: sha={_sha[:12]} "
+             f"dir={target} files={res.get('files')} "
+             f"measured={str(res.get('measured_sha') or '')[:12]}")
+    return res
 
 
 @router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request",
@@ -6490,6 +6703,7 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
     if order == "desc" and os.environ.get("GRAPE_PR_COMMENTS_ORDER_DEFAULT", "desc").strip().lower() == "asc":
         order = "asc"
     _token = _repo_token(owner, repo, user, p)
+    _rk, _caller = _pr_read_precheck(owner, repo, number, user, p, "list_pull_comments")
     if order == "asc":
         # Issue #3608：order=asc 保留旧行为——只透传调用方显式给的分页参数。
         # 裸 order=asc（旧调用方未用分页）→ 零 query 参数，上游缺省窗口不变
@@ -6499,12 +6713,25 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
             _params["page"] = page
         if "per_page" in request.query_params:
             _params["per_page"] = _per_page
-        return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
-                                           _params or None, p), _token)
+        try:
+            _resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
+                                                _params or None, p), _token)
+        except HTTPException as _exc:
+            _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
+                                  _exc.status_code)
+            raise
+        _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
+        return _resp
     # Issue #3608：默认倒序——本地按时间排序后再切片。上游（gitcode/gitee/github）PR 评论
     # 列表不提供通用的排序参数，逐页拉全量（每页 100，安全上限 20 页）后倒序是最小闭环；
     # 逐页短页终止，避免依赖上游 total/静默钳制（同 #1076 判末页口径）。
-    collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    try:
+        collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    except HTTPException as _exc:
+        _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
+                              _exc.status_code)
+        raise
+    _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
     if not isinstance(collected, list):
         return collected
     ordered = sorted(collected, key=_pull_comment_sort_key, reverse=True)
@@ -7963,34 +8190,8 @@ def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMateria
 
 # ===================== 多级命名空间（Issue #3580 复审，对齐 PR #1854） =====================
 # GitLab 子组仓库的全路径是 `<组>/<子组>/<仓>`：两段式 `/{owner}/{repo}` 路由无法
-# 寻址（owner 段自身含 `/`）。这里在既有两段式路由**全部注册之后**追加同名端点的
-# `{owner:path}` 变体——星网址点贪婪匹配，必须后注册，且按路径长度降序，否则
-# `/{owner:path}/{repo}` 会抢走 `/{owner}/{repo}/tree` 这类更具体的路由。
-# 两种形态：
-#   /api/git-repo/{owner:path}/{repo}/...       斜杠直连（与 GitLab 全路径同形）
-#   /api/git-repo/{owner:path}/{repo}/-/...     GitLab 风格 `/-/` 分隔
-# operation_id 加后缀且 include_in_schema=False：OpenAPI 文档与 CLI 命令面零变化，
-# 只有 HTTP 层多出可达路径（判据与现状一致：两段式路径仍走原路由）。
-_NAMESPACE_ROUTE_PREFIX = "/api/git-repo/{owner}/{repo}"
+# 寻址（owner 段自身含 `/`）。统一 helper 在既有两段式路由全部注册之后追加同名端点
+# 的 `{owner:path}` 变体：后注册、按路径长度降序，include_in_schema=False；
+# 两种形态：斜杠直连 与 GitLab 风格 `/-/` 分隔。
 
-_namespace_route_seed = sorted(list(router.routes), key=lambda r: len(r.path), reverse=True)
-for _suffix, _opsuffix in (("/-", "_separated_namespace"), ("", "_namespace")):
-    # 两遍：`/-/` 变体必须先注册——星网址点贪婪，否则 "/<组>/<子组>/<仓>/-/tree"
-    # 会被斜杠直连形态的 /{owner:path}/{repo}/tree 抢走（repo 段被判成 "-"）。
-    for _route in _namespace_route_seed:
-        _rpath = str(getattr(_route, "path", "") or "")
-        if not _rpath.startswith(_NAMESPACE_ROUTE_PREFIX):
-            continue
-        _relative = _rpath[len("/api/git-repo"):]
-        _ns_path = _relative.replace("/{owner}/{repo}", "/{owner:path}/{repo}" + _suffix, 1)
-        if _ns_path == _relative:
-            continue                      # 非两段式形态（防御：前缀命中但结构不符）
-        router.add_api_route(
-            _ns_path,
-            _route.endpoint,
-            methods=list(_route.methods or ["GET"]),
-            operation_id=(_route.operation_id or _route.name) + _opsuffix,
-            summary=_route.summary,
-            description=_route.description,
-            include_in_schema=False,
-        )
+_add_subgroup_routes(router, variants=(("/-", "_separated_namespace"), ("", "_namespace")))

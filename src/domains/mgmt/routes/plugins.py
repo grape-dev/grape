@@ -548,19 +548,20 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
     # 的口径，后续有执行打点后可叠加真实调用量。
     usage_map = {}
     try:
-        import json as _uj
         with db_lock:
             _uc = db.cursor()
-            for _r in _uc.execute("SELECT nodes_json FROM devops_pipeline_scene").fetchall():
-                try:
-                    _nodes = _uj.loads(_r[0]) if _r[0] else []
-                except Exception:
-                    continue
-                for _n in (_nodes or []):
-                    for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
-                        _pn = str(_pn).strip()
-                        if _pn:
-                            usage_map[_pn] = usage_map.get(_pn, 0) + 1
+            _usage_rows = _uc.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
+        for _r in _usage_rows:
+            try:
+                _nodes = json.loads(_r[0]) if _r[0] else []
+            except Exception:
+                continue
+            for _n in (_nodes or []):
+                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
+                    _pn = str(_pn).strip()
+                    if _pn:
+                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
     except Exception as _ue:
         from src.kernel.config import log as _ulog
         _ulog.warning(f"plugins usage_map build failed: {_ue}")

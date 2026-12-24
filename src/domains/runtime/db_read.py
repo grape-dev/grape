@@ -114,3 +114,11 @@ def runtime_read(proxy):
         yield c
     finally:
         _close_quietly(c)
+
+
+def runtime_read_cursor():
+    """runtime 域只读游标：持锁时回落 cursor_for 以保证看到未提交写。"""
+    from src.kernel import db_registry
+    if db_registry.db_lock_held():
+        return db_registry.cursor_for("runtime")
+    return db_registry.read_cursor_for("runtime")

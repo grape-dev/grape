@@ -215,8 +215,8 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active", li
     try:
         check_repo_access(user, repo_key)
         rows = svc.list_takeovers(repo_key, issue_id=issue_id, status=status, limit=limit)
-        for row in rows:
-            _skipped = svc.skipped_dispatch_count(row)
+        counts = svc.skipped_dispatch_counts(rows)
+        for row, _skipped in zip(rows, counts):
             row["skipped_dispatches"] = _skipped
             row["skipped_message"] = svc.skipped_dispatch_message(_skipped)
         return {"ok": True, "sessions": rows}

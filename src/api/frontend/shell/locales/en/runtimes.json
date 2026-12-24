@@ -98,6 +98,14 @@
     "scope_short": "Level",
     "owner": "Owner",
     "installed": "Installed",
+    "not_installed": "Not installed",
+    "install_reason": {
+      "cli_missing": "CLI binary not found",
+      "permission_denied": "CLI permission denied",
+      "probe_timeout": "Capability probe timed out",
+      "probe_failed": "Capability probe failed",
+      "unavailable": "Not available in this environment"
+    },
     "yes": "Yes",
     "no": "No",
     "role_tags": "Role Tags",

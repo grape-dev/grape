@@ -892,6 +892,16 @@ jobs:
         # 本套件是唯一钉住该协议与「零误报」的面。
         run: |
           python -m pytest -q tests/runtime/test_issue_7158_wrapper_identity.py
+      - name: "Isolated PID namespace / procfs alignment regression (issue #7695)"
+        # 覆盖：PID namespace 与 /proc 挂载对齐 / 真实隔离探针 / strict fail-fast 与
+        # degrade 显式标记——被改坏时本套件在 CI 变红。
+        # 覆盖边界：ubuntu-latest 默认无 bwrap，本步先尝试安装 bubblewrap（失败不阻断）；
+        # 无 bwrap 或宿主禁止非特权 userns 时，TestIsolatedProbe 的真实隔离用例按
+        # 套件既有 skip 判据显式跳过（pytest 输出可见），装配 argv 与启动自检用例仍全量执行。
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap) \
+            || echo "bubblewrap unavailable; real isolated probe test will skip"
+          python -m pytest -q tests/runtime/test_issue_7695_isolated_pidns.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
@@ -1332,16 +1342,19 @@ jobs:
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
-      - name: "Issue #7181 file service byte semantics / fs capability regression"
+      - name: "Issue #7181/#7642 file service byte semantics / fs capability regression"
         # PR #4054 复审 REQ-D15：本单新增套件与被改写的 test_hwcloud_acp 此前只在本地跑过
         # ——本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：字节三态、仅
         # 追加换行生效、新建文件权限（0666 & ~umask）、经符号链接写入落在目标上、硬链接
         # 不断链、以及「声明了 fs 能力必须有 handler」被改坏都不会变红。与 PR 描述「测试」
         # 段同一命令，PR 上可直接复算用例数。
+        # Issue #7642 同属主 0444 目标在可写目录下回退就地写、inode 与内容不变、root 仍可写，
+        # 否则原子替换会再次绕过只读位；同一逐文件列举 step，未登记即 CI 零命中。
         # deselect：test_resolve_accepts_old_and_new_names 在目标基线 tip 4888d78260 即失败
         # （aishell-worker 双名解析，instances 侧基线缺陷），与本单改动无交集；基线修复后删掉。
         run: |
           python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_issue_7642_file_bytes_readonly_atomic.py \
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
 
@@ -1353,6 +1366,12 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_7052_skill_package_robustness.py \
                             tests/mgmt/test_skill_materialize.py
+      - name: "Windows task tmpdir native path normalization regression (issue #7691)"
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中：POSIX/MSYS 声明值
+        # 未归一为原生路径（Windows 落盘到 /tmp 不可写）、标准临时变量漏注入、装配期
+        # 可写探针失败仍静默放行，都会被改回且不变红。Windows 侧另有 windows-smoke 入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1945,3 +1964,19 @@ jobs:
         # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+
+  runtime-quarantine-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: "tests/runtime known-failure baseline (issue #5177)"
+        run: |
+          python scripts/run_runtime_tests.py tests/runtime

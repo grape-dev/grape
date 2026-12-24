@@ -159,3 +159,33 @@ def test_placeholder_row_is_superseded():
     supersede_prior_wechat_installs(str(UID), keep_app, "wxuser_k2")
     assert _row(ph_app)[1] == "revoked"
     assert _row(keep_app)[1] == "active"
+
+def test_placeholder_installation_listed_as_unbound():
+    """占位符安装行（bot_token == app_id）→ 通道页标为未完成绑定，而非风控暂停。"""
+    ph_app = _PREFIX + "unbound_" + uuid.uuid4().hex[:8]
+    bound_app = _PREFIX + "bound_" + uuid.uuid4().hex[:8]
+    from src.domains.runtime.im.engine_wiring import sync_installation
+    assert sync_installation("user", owner_user_id=str(UID), app_id=ph_app,
+                             app_secret=ph_app, channel_type="wechat",
+                             extra_config={"bot_token": ph_app})
+    _seed_scanned(bound_app, "wxuser_bound")
+
+    resp = _CLIENT.get("/api/im/installations")
+    assert resp.status_code == 200, resp.text
+    by_app = {r["config"]["app_id"]: r
+              for r in resp.json()["installations"] if r.get("config")}
+    assert by_app[ph_app]["unbound"] is True
+    assert by_app[bound_app]["unbound"] is False
+
+
+def test_malformed_config_is_unbound_like_the_channel_side():
+    """非 dict/坏 JSON 与连接侧同一判定（Issue #5100 审查）：坏配置是没有扫到 token，
+    按未完成绑定处理，不能出现「连接侧拒连、列表侧认为已绑定」。"""
+    from src.domains.runtime.im.adapters.wechat.credentials import (
+        credentials_incomplete,
+        installation_binding_incomplete,
+    )
+    assert installation_binding_incomplete("wechat", "{bad json") is True
+    assert installation_binding_incomplete("wechat", "[1, 2]") is True
+    assert credentials_incomplete([1, 2]) is True
+    assert installation_binding_incomplete("feishu", "{bad json") is False

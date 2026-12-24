@@ -14,10 +14,11 @@ import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
 
-# `--self-check` 任务路径 import 失败时的退出码：与 78（sysexits.h EX_CONFIG，
-# root 拒绝）区分；安装脚本按非零码中止升级并保留旧 worker。79 无标准定名，
-# 在此显式登记来源（Issue #3490 预检约定），仅供 scripts/install-worker.* 判定。
-_EXIT_PREFLIGHT_FAILED = 79
+# `--self-check` 预检失败退出码：复用 isolated_pidns.EXIT_PREFLIGHT_FAILED
+# （单一来源；来源登记见其定义处）。
+from src.domains.runtime.engine.isolated_pidns import (
+    EXIT_PREFLIGHT_FAILED as _EXIT_PREFLIGHT_FAILED,
+)
 
 _CODEARTS_ALLOW_PERMS = [
     {"permission": "browser", "pattern": "*", "action": "ask"},
@@ -2194,6 +2195,30 @@ def _mark_probe_fingerprint_sent(sent: dict) -> None:
                 _last_sent_probe_fingerprint[eng] = lp
 
 
+def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
+    """心跳附带的维护快照：状态库水位与探活失败归因计数。
+
+    两类快照均只做增量合并、失败静默跳过（心跳主体字段不受影响）；失败面由各自的
+    维护循环显式告警。本地 claimer 在 worker 进程内探活，故探活归因也随心跳上报
+    （Issue #6708）。
+    """
+    try:
+        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
+        metrics.update(worker_metrics_snapshot())
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
+        metrics.update(probe_failure_metrics_snapshot())
+    except Exception:
+        pass
+    try:
+        from src.kernel import policy_metrics as _policy_metrics
+        metrics.update(_policy_metrics.heartbeat_snapshot())
+    except Exception as _pm_e:
+        log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": ""}
@@ -2269,11 +2294,7 @@ def _collect_worker_metrics() -> dict:
         # 这里按 psutil → PowerShell CIM 兜底，只填仍然为 0 的字段。
         _windows_metrics_fallback(metrics)
 
-        try:
-            from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-            metrics.update(worker_metrics_snapshot())
-        except Exception:
-            pass
+        _merge_state_db_and_probe_metrics(metrics)
         try:
             from src.kernel import policy_metrics as _policy_metrics
             metrics.update(_policy_metrics.heartbeat_snapshot())
@@ -2395,16 +2416,7 @@ def _collect_worker_metrics() -> dict:
     except Exception:
         pass
 
-    try:
-        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-        metrics.update(worker_metrics_snapshot())
-    except Exception:
-        pass
-    try:
-        from src.kernel import policy_metrics as _policy_metrics
-        metrics.update(_policy_metrics.heartbeat_snapshot())
-    except Exception as _pm_e:
-        log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
+    _merge_state_db_and_probe_metrics(metrics)
     # /proc 读取失败兜底：心跳正常但 memory/disk 恒为 0.0 的 Linux worker（内存占用不可能
     # 真的是 0），用 psutil 补同一口径的数字；已有值的字段不动。
     if not metrics.get("memory_percent") or not metrics.get("disk_percent"):
@@ -2509,9 +2521,26 @@ def _progress_age_for_task(task_id: str):
         return None
 
 
+def _effective_progress_age_for_task(task_id: str):
+    try:
+        from src.domains.runtime.engine.checkpoint import (
+            last_effective_progress_age,
+        )
+        return last_effective_progress_age(task_id)
+    except Exception:
+        return None
+
+
+class _TaskTimeoutError(asyncio.TimeoutError):
+    def __init__(self, reason: str, timeout_snapshot: dict | None = None):
+        super().__init__(reason)
+        self.timeout_snapshot = dict(timeout_snapshot or {})
+
+
 async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                                     policy: dict,
-                                    progress_age_provider=None):
+                                    progress_age_provider=None,
+                                    effective_progress_age_provider=None):
     loop = asyncio.get_running_loop()
     # Issue #5471（QA 复审 Required）：显式区分「键缺失/None」与「值为 0」。
     # 旧实现 ``policy.get("total_budget") or task_timeout`` 会把调用方跨 attempt
@@ -2534,15 +2563,25 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
     if progress_age_provider is None:
         def progress_age_provider():
             return _progress_age_for_task(task_id)
+    if effective_progress_age_provider is None:
+        def effective_progress_age_provider():
+            return _effective_progress_age_for_task(task_id)
 
-    from src.domains.runtime.engine.timeout_policy import decide_timeout_action
+    from src.domains.runtime.engine.timeout_policy import (
+        decide_timeout_action, resolve_renewal,
+    )
 
     start = loop.time()
     last_progress = start
     exec_task = asyncio.ensure_future(coro)
     try:
         if total_budget <= 0:
-            raise asyncio.TimeoutError("timeout_budget_exhausted")
+            raise _TaskTimeoutError(
+                "timeout_budget_exhausted",
+                {"renewal_count": 0,
+                 "renewal_cap": round(float(policy.get("renewal_cap")
+                                           or task_timeout)),
+                 "renewed_task_timeout": round(float(task_timeout))})
         while True:
             now = loop.time()
             wait_until = min(now + poll, start + max(total_budget, 0.0))
@@ -2558,12 +2597,32 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 age = None
             if age is not None:
                 last_progress = now - float(age)
+            try:
+                eff_age = effective_progress_age_provider()
+            except Exception:
+                eff_age = None
+            last_effective_at = ""
+            last_effective_elapsed = None
+            if eff_age is not None:
+                last_effective_elapsed = max(0.0, elapsed - float(eff_age))
+                last_effective_at = (
+                    _datetime.datetime.now(_datetime.timezone.utc)
+                    - _datetime.timedelta(seconds=float(eff_age))
+                ).isoformat()
+            renewal = resolve_renewal(
+                policy, last_progress_elapsed=last_effective_elapsed)
+            snapshot = {
+                "renewal_count": renewal["renewal_count"],
+                "renewal_cap": round(renewal["renewal_cap"]),
+                "renewed_task_timeout": round(renewal["renewed_task_timeout"]),
+                "last_effective_progress_at": last_effective_at,
+            }
             silent_elapsed = now - last_progress
             progress_active = (age is not None
                                and float(age) <= silent_window)
             decision = decide_timeout_action(
                 elapsed=elapsed,
-                task_timeout=float(task_timeout),
+                task_timeout=float(renewal["renewed_task_timeout"]),
                 total_budget=total_budget,
                 silent_elapsed=silent_elapsed,
                 silent_window=silent_window,
@@ -2571,7 +2630,7 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
             )
             if decision.get("action") == "continue":
                 continue
-            raise asyncio.TimeoutError(decision.get("reason") or "timeout")
+            raise _TaskTimeoutError(decision.get("reason") or "timeout", snapshot)
     finally:
         if not exec_task.done():
             exec_task.cancel()
@@ -6395,6 +6454,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _result = _TIMED_OUT
                 _timeout_attempts = 0
                 _timeout_reason = ""
+                _timeout_snapshot = {}
                 try:
                     if _test_execute is not None:
                         await _test_execute(client, t, e)
@@ -6420,6 +6480,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         except asyncio.TimeoutError as _te:
                             _timeout_attempts = 1
                             _timeout_reason = str(_te.args[0]) if _te.args else ""
+                            _timeout_snapshot = dict(
+                                getattr(_te, "timeout_snapshot", None) or {})
                             log.warning(
                                 f"cloud task {_tid} timed out after {task_timeout}s "
                                 f"(source={_timeout_src}, "
@@ -6481,6 +6543,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             except asyncio.TimeoutError as _te:
                                 _timeout_attempts = _attempt
                                 _timeout_reason = str(_te.args[0]) if _te.args else ""
+                                _timeout_snapshot = dict(
+                                    getattr(_te, "timeout_snapshot", None) or {})
                                 _remaining = _budget_deadline - _loop_time()
                                 _will_retry = (_attempt <= _retry_max
                                                and _remaining > 0
@@ -6649,7 +6713,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     retries=_retry_max,
                                     snapshot_text=_ps_txt,
                                     phase=_exec_phase,
-                                    timeout_reason=_timeout_reason)
+                                    timeout_reason=_timeout_reason,
+                                    timeout_snapshot=_timeout_snapshot)
                             except Exception:
                                 _to_msg = f"task timed out after {task_timeout}s"
                                 if _timeout_attempts > 1:
@@ -6663,7 +6728,21 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)
-                            await _do_report("failed", _to_msg, -1)
+                            _timeout_diag = {
+                                "error_code": "TASK_TIMEOUT",
+                                "phase": _exec_phase,
+                                "message": _to_msg,
+                            }
+                            from src.domains.runtime.engine.timeout_policy import (
+                                TIMEOUT_SNAPSHOT_KEYS as _timeout_snapshot_keys,
+                            )
+                            for _k in _timeout_snapshot_keys:
+                                if _timeout_snapshot.get(_k) is not None:
+                                    _timeout_diag[_k] = _timeout_snapshot[_k]
+                            await _do_report(
+                                "failed", _to_msg, -1,
+                                error_code="TASK_TIMEOUT",
+                                task_errors=[_timeout_diag])
                         elif _result is None:
                             # 执行函数正常返回 None：引擎没有产出任何结果（未启动、提前
                             # 退出、沙箱执行函数没回包）。这不是超时，以前会被报成
@@ -7507,6 +7586,12 @@ def main():
                 log.info(f"contract guard: {_guard.get('detail')}")
     except Exception as _ge:
         log.warning(f"contract guard startup check failed: {_ge}")
+
+    # Issue #7695: isolated runtime PID namespace / procfs consistency
+    # self-check; shared gate (strict fail-fast / explicit degrade marker
+    # handling lives in isolated_pidns.run_startup_gate).
+    from src.domains.runtime.engine.isolated_pidns import run_startup_gate
+    run_startup_gate(log)
 
     import shutil as _sh
     from src.domains.runtime.engine.os_adapter import is_windows, codearts_tasks_dir as _os_codearts_dir

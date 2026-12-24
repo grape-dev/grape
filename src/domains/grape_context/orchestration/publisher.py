@@ -13,7 +13,7 @@ from src.domains.grape_context.core.manifest import (
 )
 from src.domains.grape_context.core.sanitize import sanitize_error
 from src.domains.grape_context.core.state import backoff
-from src.domains.grape_context.domain.errors import ConflictError
+from src.domains.grape_context.domain.errors import ConflictError, ValidationError
 from src.domains.grape_context.domain.models import (
     AggregateEntry,
     AggregateView,
@@ -115,6 +115,12 @@ class Publisher:
             f"grape-context publish failed target={target_key} attempt={attempt} "
             f"retry_seconds={delay:.1f} error={sanitize_error(exc)}")
 
+    def _record_permanent_failure(self, target_key: str, exc: Exception) -> None:
+        self.queue.record_publish_permanent_failure(target_key, sanitize_error(exc))
+        log.warning(
+            f"grape-context publish failed permanently target={target_key} "
+            f"error={sanitize_error(exc)}")
+
     def _sources_fingerprint(self, target_key: str) -> str:
         target = self.config.load(target_key)
         return compute_sources_fingerprint(target.sources) if target else ""
@@ -180,6 +186,8 @@ class Publisher:
         now = self.clock.now()
         if self.queue.publish_next_retry_at(target_key) > now:
             return None
+        if self.queue.publish_blocked(target_key):
+            return None
         if items is None:
             items = self.queue.list_ready(target_key)
         items = [i for i in (items or [])
@@ -197,6 +205,10 @@ class Publisher:
                 try:
                     published = self.store.publish(target_key, change)
                     verify_published(published)
+                except ValidationError as exc:
+                    outcome = "failure"
+                    self._record_permanent_failure(target_key, exc)
+                    return None
                 except Exception as exc:
                     outcome = "conflict" if isinstance(exc, ConflictError) else "failure"
                     self._record_failure(target_key, exc)
@@ -215,6 +227,10 @@ class Publisher:
         except ConflictError as exc:
             outcome = "conflict"
             self._record_failure(target_key, exc)
+            return None
+        except ValidationError as exc:
+            outcome = "failure"
+            self._record_permanent_failure(target_key, exc)
             return None
         except Exception as exc:
             outcome = "failure"
@@ -238,6 +254,9 @@ class Publisher:
         if self.queue.publish_next_retry_at(target_key) > now:
             metrics.observe_publish("conflict", time.monotonic() - started)
             raise ConflictError("publish backoff active")
+        if self.queue.publish_blocked(target_key):
+            metrics.observe_publish("failure", time.monotonic() - started)
+            raise ConflictError("publish blocked by permanent failure")
         try:
             with self._lock_session(target_key) as session:
                 base_hash, manifest = self._load_manifest_for_change(target_key)
@@ -280,6 +299,10 @@ class Publisher:
         except ConflictError:
             outcome = "conflict"
             raise
+        except ValidationError as exc:
+            outcome = "failure"
+            self._record_permanent_failure(target_key, exc)
+            return None
         except Exception as exc:
             outcome = "failure"
             self._record_failure(target_key, exc)

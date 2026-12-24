@@ -143,7 +143,9 @@ class Supervisor:
         self._fingerprints: dict[str, str] = {}
         self._channel_types: dict[str, str] = {}
         self._lease_tokens: dict[str, str] = {}
-        self._revoked: set[str] = set()
+        # installation_id → 触发永久拒绝时的配置签名（channel_type:指纹）。配置变了
+        # （如重扫写入真 token）即解除：重绑若写回同一安装行，不能被旧的拒绝永久卡死。
+        self._revoked: dict[str, str] = {}
         self._task: Optional[asyncio.Task] = None
         self._run_tasks: dict[str, asyncio.Task] = {}
         self._running = False
@@ -241,7 +243,7 @@ class Supervisor:
         seen: set[str] = set()
         for inst in installations:
             inst_id = str(inst.get("installation_id") or inst.get("id"))
-            if not inst_id or inst_id in self._revoked:
+            if not inst_id:
                 continue
             seen.add(inst_id)
             if ring and owner(ring, inst_id) != self.instance_id:
@@ -307,6 +309,11 @@ class Supervisor:
         raw = inst.get("config") or {}
         fp = fingerprint(raw)
         channel_type = str(inst.get("channel_type", "feishu"))
+        signature = f"{channel_type}:{fp}"
+        if self._revoked.get(inst_id) == signature:
+            # 同一份配置仍被永久拒绝（如占位符 token）：不重建连接。
+            return
+        self._revoked.pop(inst_id, None)
         app_key = app_identity(raw)
         if app_key:
             holder = self._app_refs.get(app_key)
@@ -378,7 +385,7 @@ class Supervisor:
                         conflict_backoff = REGISTER_CONFLICT_BACKOFF_MIN
                         consecutive_conflicts = 0
                     except PermanentChannelError:
-                        self._revoked.add(inst_id)
+                        self._revoked[inst_id] = f"{channel_type}:{fp}"
                         self._channels.pop(inst_id, None)
                         self._release_lease(inst_id)
                         return

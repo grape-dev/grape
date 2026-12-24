@@ -59,6 +59,10 @@ class TestPRReviewStageRouting:
         assert _resolve_issue_stage_agent(RK, "pull_request_review", PR_REVIEW_PAYLOAD, "coding") == "issue"
 
     def test_pr_review_stage_done_no_dispatch(self):
+        ss.set_issue_stage(RK, "#5", "qa", "qa")
+        with db_lock:
+            db.cursor().execute("UPDATE issue SET status='completed' WHERE repo_key=? AND issue_number=5", (RK,))
+            db.commit()
         ss.set_issue_stage(RK, "#5", "done", "done")
         assert _resolve_issue_stage_agent(RK, "pull_request_review", PR_REVIEW_PAYLOAD, "qa") == ""
 

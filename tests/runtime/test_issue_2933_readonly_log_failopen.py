@@ -54,13 +54,13 @@ def test_import_survives_readonly_log_dir():
 
 
 def test_import_survives_file_handler_construction_failure():
-    """TimedRotatingFileHandler 构造抛 OSError：同样降级，不阻断导入。"""
+    """文件 handler 构造抛 OSError：同样降级，不阻断导入。"""
     r = _run_py(
         "import logging, logging.handlers\n"
         "class _Boom(logging.Handler):\n"
         "    def __init__(self, *a, **k):\n"
         "        raise OSError(30, 'Read-only file system')\n"
-        "logging.handlers.TimedRotatingFileHandler = _Boom\n"
+        "logging.handlers.BaseRotatingHandler = _Boom\n"
         "import src.kernel.config as config\n"
         "print('DEGRADED=%s' % config.LOG_FILE_DEGRADED)\n"
         "config.log.warning('probe-warning')\n"
@@ -122,20 +122,21 @@ def test_hook_shell_blocks_when_all_tmpdirs_unavailable(tmp_path):
     assert "fail-open" not in r.stderr
 
 
-def test_hook_template_fail_open_warning_mentions_no_verify():
-    """_fail_open / 钩子内联异常告警都必须给 --no-verify 指引。"""
+def test_hook_template_fail_closed_warning_mentions_no_verify():
+    """_fail_closed / 钩子内联异常告警都必须给 --no-verify 指引。"""
     import io
     from unittest import mock
 
     with mock.patch.object(bg.sys, "stderr", io.StringIO()) as buf:
-        bg._fail_open("boom")
+        bg._fail_closed("boom", "分支守卫降级不可用，推送已阻断")
     assert "--no-verify" in buf.getvalue()
+    assert "BLOCKED" in buf.getvalue()
 
     code = bg._hook_entry_code(str(ROOT), os.path.join(ROOT, "no_such_module.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0
-    assert "fail-open" in r.stderr and "--no-verify" in r.stderr
+    assert r.returncode == 1
+    assert "BLOCKED" in r.stderr and "--no-verify" in r.stderr
 
 
 def test_hook_template_version_bumped():

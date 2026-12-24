@@ -460,9 +460,19 @@ def test_resolve_remote_head_parses_ls_remote(monkeypatch):
     assert bg.resolve_remote_head(REPO_KEY, BRANCH) == "abc123"
 
 
-def test_resolve_remote_head_fail_open(monkeypatch):
+def test_resolve_remote_head_raises_on_query_failure(monkeypatch):
+    """查询失败不得回落空串：否则漂移校验被静默跳过（Issue #7595）。"""
     from src.domains.runtime.engine import repogit
     monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: _R(1, "", "boom"))
+    with pytest.raises(bg.BranchGuardStateError) as ei:
+        bg.resolve_remote_head(REPO_KEY, BRANCH)
+    assert ei.value.reason_code == bg.REASON_CODE_RUNTIME_ERROR
+
+
+def test_resolve_remote_head_empty_when_branch_absent(monkeypatch):
+    """分支不存在（rc=0、无输出）仍返回空串：这是合法状态，不是查询失败。"""
+    from src.domains.runtime.engine import repogit
+    monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: _R(0, "", ""))
     assert bg.resolve_remote_head(REPO_KEY, BRANCH) == ""
 
 

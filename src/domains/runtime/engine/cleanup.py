@@ -885,7 +885,7 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _e is None:
                     continue
                 _d = stamps.setdefault(tid, {})
-                if len(_d) >= 4:
+                if len(_d) >= 5:
                     continue
                 _kind = _lv.classify_event(mtype)
                 if _kind == "unknown":
@@ -894,6 +894,10 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _kind == "tool_call":
                     _d.setdefault("last_tool_call_at", float(_e))
                     _d.setdefault("last_effective_progress_at", float(_e))
+                    if "tool_open_since" not in _d:
+                        _d["tool_open_since"] = (
+                            float(_e) if str(mtype or "").strip().lower()
+                            in _lv.TOOL_USE_EVENT_TYPES else None)
                 elif _kind == "progress":
                     _d.setdefault("last_effective_progress_at", float(_e))
                 elif _kind == "reasoning":
@@ -905,14 +909,20 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
         _d = stamps.get(tid) or {}
         if not _d:
             continue
-        _verdict = _lv.classify_progress(
+        # Issue #7159：执法到期判据与任务侧同源（liveness.enforcement_due）——未判
+        # stalled（含工具在飞、reasoning 豁免窗内的真长推理）一律算活跃；判 stalled 后
+        # 心跳存活只在**判据未到期**时豁免，不再是无条件豁免。
+        # 确认轮次不跨侧继承：本侧面对的是 pending_self_report（执行权在 worker，可能
+        # 正在重启），拿运行期旧计数直接判死会重演 #1071「活着却被判死」，故只认时间下限。
+        _judge = _lv.enforcement_due(
             now_epoch=now_ts, since_epoch=since,
             threshold=_lv.progress_stall_window_seconds(),
             last_activity_at=_d.get("last_activity_at"),
             last_tool_call_at=_d.get("last_tool_call_at"),
             last_reasoning_at=_d.get("last_reasoning_at"),
-            last_effective_progress_at=_d.get("last_effective_progress_at"))
-        if _verdict["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
+            last_effective_progress_at=_d.get("last_effective_progress_at"),
+            tool_open_since=_d.get("tool_open_since"))
+        if _judge["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
             out.add(seq)
             continue
         # 双轨判活（与任务侧 scheduler / 同口径）：无有效进展但心跳仍在
@@ -920,12 +930,32 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
         # 心跳也停了（或从未有过）→ 判死照旧回收。
         _hb = hb_latest.get(tid)
         _hb_alive = _hb is not None and (now_ts - _hb) <= _hb_stale_window()
-        if _hb_alive:
+        if _hb_alive and not _judge["due"]:
             out.add(seq)
     return out
 
 
 _ACTIVE_EVENT_STATUSES = ("pending", "running", "dispatched")
+
+
+def event_seqs_with_active_tasks(cursor, seqs) -> set:
+    """seqs 中仍有在途任务的集合。
+
+    「在途」= 任务仍占执行权（queued/dispatched/running），或处于 pending_self_report
+    且执行流仍活跃（``_pending_self_report_live_seqs`` 的四类时间戳 + 心跳双轨判活）。
+    事件回收（``sweep_stuck_events_once``）与单条在途超时巡检（Issue #7435）共用本
+    定义，避免「扫到的」与「判死的」两处口径分叉。
+    """
+    if not seqs:
+        return set()
+    seqs = list(seqs)
+    ph = ",".join("?" * len(seqs))
+    cursor.execute(
+        f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
+        "AND status IN ('queued','dispatched','running')", seqs)
+    live = {r[0] for r in cursor.fetchall()}
+    live |= _pending_self_report_live_seqs(cursor, seqs)
+    return live
 
 
 def _event_active(cursor, seq) -> bool:
@@ -1050,7 +1080,9 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
 
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
     from src.domains.runtime.engine import cascade as _cascade
-    from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
+    from src.domains.runtime.engine.service import (
+        CASCADE_SKIPPED, _cascade_event_terminal, _cascade_retry_decision,
+        _cascade_retry_sleep)
     fixed = 0
     failed_seqs: list = []
     with _sweep_cursor() as _c:
@@ -1100,38 +1132,57 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
     # 确实无法级联才写 _NO_TASK_TXT/_TIMEOUT_TXT。
     _bulk_seqs: list = []
     for s in failed_seqs:
-        try:
-            with _sweep_cursor() as _fc:
-                _fc.execute(
-                    "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
-                    "AND status IN ('completed','failed','cancelled') "
-                    "ORDER BY created_at ASC", (s,))
-                _rows = _fc.fetchall()
-                if _rows:
+        # Issue #6869：与 update_task_status / converge_event_to_task 同一口径——行锁类
+        # 失败按墙钟预算同轮再试；退避在游标（及其 db_lock）关闭之后 sleep，不延长持锁。
+        _attempt = 0
+        _lock_deadline = 0.0
+        while True:
+            _attempt += 1
+            # 级联结果：None = 写路径异常（已降级到 bulk），CASCADE_SKIPPED = 让位退避，
+            # True/False = 级联是否收敛（布尔语义不与哨兵混用）。
+            _outcome = None
+            try:
+                with _sweep_cursor() as _fc:
+                    _fc.execute(
+                        "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
+                        "AND status IN ('completed','failed','cancelled') "
+                        "ORDER BY created_at ASC", (s,))
+                    _rows = _fc.fetchall()
+                    if not _rows:
+                        _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
+                        fixed += _recover_one_stuck_event(
+                            _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
+                        break
                     # 任务已终态：只级联；级联再失败保留 running 下一轮重试，
                     # 绝不写兜底文案（completed/cancelled 被标 failed 即
                     # 一刀切事故的复现）。
                     # 复审 R2： 的「换新游标同轮重试」必须穿透
                     # 主路径刚才写入的退避窗口，否则同一秒内必被 ≥60s 短路，
                     # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
-                    _retry = _cascade_event_terminal(
+                    _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
                         triggered_by=_cascade.TRIGGER_SWEEPER)
-                    if _retry:
-                        fixed += 1
-                    else:
-                        # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
-                        # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
-                        log.debug(f"sweeper: cascade retry failed for terminal "
-                                  f"task of seq={s}, leave running for next round")
-                    continue
-                _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
-                fixed += _recover_one_stuck_event(
-                    _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
-        except Exception as _de:
-            log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
-            _bulk_seqs.append(s)
+                if _outcome is CASCADE_SKIPPED:
+                    # 退避让位：同事件仍有活跃主控，让位语义下重试无意义。
+                    log.debug(f"sweeper: seq={s} cascade skipped, retry next round")
+                    break
+                if _outcome:
+                    fixed += 1
+                    break
+            except Exception as _de:
+                log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
+                _bulk_seqs.append(s)
+                break
+            _can_retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
+                s, _attempt, _lock_deadline, 1)
+            if not _can_retry:
+                # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
+                # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
+                log.debug(f"sweeper: cascade retry failed for terminal "
+                          f"task of seq={s}, leave running for next round")
+                break
+            _cascade_retry_sleep(s, _attempt, _retry_delay, what="sweeper")
     # ③ 最后手段 bulk：降级也失败的 seq 才整批 UPDATE（占位符绑定文案，
     # 不再 f-string 直拼 `result='{...}'`——文案含 ' 即崩），并显式告警；
     # bulk 也失败则保留事件原状（下一轮巡检重试），不吞异常误标。
@@ -1151,6 +1202,42 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
         except Exception as _be:
             log.error(f"sweeper: last-resort bulk recovery failed for seq(s) "
                       f"{_bulk_seqs}: {_be}")
+    return fixed
+
+
+def _recover_dead_events(dead: list) -> int:
+    """把已判定无在途任务的 running 事件回收为终态，返回回收行数。
+
+    任务已终态（completed/failed/cancelled）→ 级联到该终态（Issue #587 探活收敛，
+    保留业务结论语义）；无终态任务 → 按有无 agent_tasks 行区分「创建任务失败」与
+    「running 超时」文案。逐条精收 + 逐条降级，末段 bulk 只兜降级也失败的 seq
+    （占位符不经适配直送驱动会抛 TypeError，见 #4303/#4350）。
+    """
+    from datetime import datetime, timezone
+    if not dead:
+        return 0
+    ph = ",".join("?" * len(dead))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    _terminal_by_seq = {}
+    try:
+        with _sweep_cursor() as _tc:
+            _tc.execute(
+                f"SELECT event_seq, status, exit_code, id FROM agent_tasks "
+                f"WHERE event_seq IN ({ph}) AND status IN ('completed','failed','cancelled') "
+                f"ORDER BY created_at ASC", dead)
+            for _s, _st, _ec, _tid in _tc.fetchall():
+                _terminal_by_seq[_s] = (_st, _ec, _tid)
+    except Exception as _te:
+        log.warning(f"sweeper: terminal task lookup failed: {_te}")
+    fixed = _recover_stuck_events(dead, _terminal_by_seq, now_iso)
+    if fixed:
+        log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
+        for _seq in dead:
+            cancel_direct_task(_seq)
+    except Exception as e:
+        log.warning(f"sweeper: cancel_direct_task failed: {e}")
     return fixed
 
 
@@ -1249,14 +1336,8 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         if not seqs:
             # 本轮没有别的待回收事件：已收敛的留痕事件数不能丢（只影响 cleaned 计数/日志）
             return fixed
-        ph = ",".join("?" * len(seqs))
         with _sweep_cursor() as c:
-            c.execute(
-                f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
-                "AND status IN ('queued','dispatched','running')",
-                seqs)
-            live = {r[0] for r in c.fetchall()}
-            live |= _pending_self_report_live_seqs(c, seqs)
+            live = event_seqs_with_active_tasks(c, seqs)
         dead = [s for s in seqs if s not in live]
         if dead:
             ph2 = ",".join("?" * len(dead))
@@ -1295,6 +1376,16 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         log.warning(f"sweeper event recovery failed: {e}")
     return fixed
 
+
+def recover_stale_running_events(seqs) -> int:
+    """把指定 running 事件按既有清扫器路径回收为终态（Issue #7435）。
+
+    调用方（``event_store.detect_stale_running_events``）已完成「无在途任务」判定，
+    这里不再重复探测，回收一律走 ``_recover_dead_events``——与
+    ``sweep_stuck_events_once`` 同一份实现，``failure_info``/结果文案/条件 UPDATE
+    幂等口径不出现第二套。返回实际回收行数。
+    """
+    return _recover_dead_events(list(dict.fromkeys(seqs)))
 # _dt_age_minutes 统一定义在 delivery_verify.py（CS1-14 去重），本模块导入复用。
 from src.domains.runtime.engine.delivery_verify import _dt_age_minutes
 
@@ -1787,6 +1878,50 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     return cleaned
 
 
+def _sweep_opencode_state_db() -> dict:
+    """Issue #6708：opencode 共享状态库保留/回收（失败显式上报、不摘流）。"""
+    from src.domains.runtime.engine import opencode_state_maintenance as _oc
+    result = _oc.check_state_db_size()
+    cleaned = 1 if result.result == "ok" and result.freed_bytes > 0 else 0
+    return {"cleaned": cleaned, "result": result.result, "reason": result.reason,
+            "freed_bytes": result.freed_bytes}
+
+
+def _worker_log_files() -> list[str]:
+    """待 copytruncate 的重定向日志（无进程内 handler 持有）。
+
+    两类重定向目标：安装脚本写入的 ``<repo>/data/worker.log`` 与 nohup 托管写入的
+    ``~/grape-logs/*.log``。``LOG_DIR`` 内的文件由进程内 handler 持有滚动（滚动
+    offset 在进程手里），copytruncate 会与 handler 冲突 → 一律排除。
+    """
+    files: list[str] = [os.path.join(os.path.dirname(config.LOG_DIR), "worker.log")]
+    gl = os.path.expanduser("~/grape-logs")
+    try:
+        if os.path.isdir(gl):
+            files.extend(os.path.join(gl, n) for n in os.listdir(gl) if n.endswith(".log"))
+    except OSError:
+        pass
+    seen = set()
+    out = []
+    for f in files:
+        key = os.path.abspath(f)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.dirname(os.path.abspath(f)) == os.path.abspath(config.LOG_DIR):
+            continue
+        out.append(f)
+    return out
+
+
+def _sweep_worker_logs() -> None:
+    """Issue #6708：重定向写入的 worker 日志按 maxBytes/backupCount copytruncate 轮转。"""
+    from src.kernel.worker_log_rotation import rotate_copytruncate
+    for path in _worker_log_files():
+        if rotate_copytruncate(path):
+            log.info(f"sweeper rotated oversized worker log: {path}")
+
+
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
@@ -1804,6 +1939,12 @@ def sweep_disk_retention_once() -> dict:
         cleaned += _sweep_codearts_task_dirs()
     except Exception as e:  # noqa: BLE001
         log.warning(f"sweeper codearts tasks sweep failed: {e}")
+    try:
+        _oc = _sweep_opencode_state_db()
+        cleaned += int(_oc.get("cleaned") or 0)
+    except Exception as e:
+        log.warning(f"sweeper opencode state.db retention failed: {e}")
+    _sweep_worker_logs()
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)

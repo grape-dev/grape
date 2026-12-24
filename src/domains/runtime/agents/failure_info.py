@@ -39,6 +39,11 @@ from src.kernel.repo_archive import (
 )
 from src.domains.runtime.engine.timeout_policy import (
     ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE as _ROOT_CAUSE_NO_PROGRESS,
+    TIMEOUT_SNAPSHOT_KEYS as _TIMEOUT_SNAPSHOT_KEYS,
+    TIMEOUT_SNAPSHOT_NUMERIC_KEYS as _TIMEOUT_SNAPSHOT_NUMERIC_KEYS,
+    ROOT_CAUSE_TIMEOUT as _ROOT_CAUSE_TIMEOUT,
+    ROOT_CAUSE_ENGINE_DEATH as _ROOT_CAUSE_ENGINE_DEATH,
+    ROOT_CAUSE_WORKER_DEATH as _ROOT_CAUSE_WORKER_DEATH,
     normalize_root_cause as _normalize_root_cause,
 )
 
@@ -165,7 +170,7 @@ _STALL_EVIDENCE_KEYS = (
     "threshold", "threshold_sec", "last_effective_at", "heartbeat_at",
     "phase_chain", "reason", "stall_reason", "heartbeat_age", "progress_age",
     "requeues", "limit", "repeats", "tool", "step_fingerprint", "root_cause",
-)
+) + _TIMEOUT_SNAPSHOT_KEYS
 # 事件仍处于这些状态时，原始任务却已终态且无任何错误/结论 → 视为回报丢失的挂起。
 ACTIVE_EVENT_STATUSES = (
     "pending", "queued", "dispatched", "running", "pending_self_report",
@@ -293,6 +298,19 @@ _WORKSPACE_ERROR_CODES = frozenset((
     CREDENTIAL_UNAVAILABLE_CODE,
     _WorkspaceErrorCode.GIT_DISK_FULL.value,
     _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
+
+PLATFORM_ROOT_CAUSES = frozenset({
+    _ROOT_CAUSE_TIMEOUT, "dispatch", WORKSPACE_PHASE, "repo_state", DELIVERY_PHASE,
+    _ROOT_CAUSE_ENGINE_DEATH, _ROOT_CAUSE_WORKER_DEATH, _ROOT_CAUSE_NO_PROGRESS,
+})
+
+PLATFORM_ERROR_TYPES = frozenset({
+    "ProcessExitError", "ProcessKilled", "UnknownTermination",
+    ENGINE_START_FAILURE_ERROR_TYPE, "MissingTasksComplete",
+    "TimeoutError", "TimeoutKilled", NO_PROGRESS_HANG, "FakeCompletion",
+    "DispatchError", WORKSPACE_SETUP_ERROR, "CREATE_TASK_FAILED",
+    "SkillResolveError",
+})
 
 # 推送失败的强标记：只收 git/远端推送自身的措辞。凭据/权限标记（could not read
 # username / authentication failed / permission denied）在别处归凭据/权限，收进来
@@ -939,7 +957,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        worker_context=None, recoverable=None,
                        gateway_name: str = "", disconnect_reason: str = "",
                        session_id: str = "", resume_outcome: str = "",
-                       root_cause: str = "", worktree_archive=None) -> dict:
+                       root_cause: str = "", worktree_archive=None,
+                       timeout_snapshot=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -960,6 +979,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
     Issue #6564：``engines`` 为逐引擎失败诊断（id/名/归类桶/device/instance），
     仅非空时写入，供失败事件定位具体引擎。
+
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -1117,6 +1137,44 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _wa = _sanitize_worktree_archive(worktree_archive)
     if _wa:
         info["worktree_archive"] = _wa
+    info.update(_normalize_timeout_snapshot(timeout_snapshot))
+    return info
+
+
+def _normalize_timeout_snapshot(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    _lep = _clip(raw.get("last_effective_progress_at"), MAX_ACTOR)
+    if _lep:
+        out["last_effective_progress_at"] = _lep
+    _nodes_raw = raw.get("completed_nodes")
+    if isinstance(_nodes_raw, list):
+        _nodes = []
+        for _node in _nodes_raw[:MAX_ENGINES]:
+            _n = _clip(_node, MAX_ACTOR)
+            if _n and _n not in _nodes:
+                _nodes.append(_n)
+        out["completed_nodes"] = _nodes
+    for _key in _TIMEOUT_SNAPSHOT_NUMERIC_KEYS:
+        _val = raw.get(_key)
+        if _val is None:
+            continue
+        try:
+            _num = int(float(_val))
+        except (TypeError, ValueError):
+            continue
+        if _num >= 0:
+            out[_key] = _num
+    return out
+
+
+def merge_timeout_snapshot(info: dict, raw) -> dict:
+    if not isinstance(info, dict):
+        return info
+    _snapshot = _normalize_timeout_snapshot(raw)
+    if _snapshot:
+        info.update(_snapshot)
     return info
 
 
@@ -1161,8 +1219,6 @@ def parse_failure_info(raw) -> dict:
                 "termination_signal", "termination_source",
                 # Issue #6741：网关断连归因与 resume 查询结果随失败原因一并保留。
                 "gateway_name", "session_id", "resume_outcome",
-                # Issue #6705：调度侧收口根因（timeout/engine_death/worker_death/
-                # no_progress_heartbeat_alive）随 failure_info 一并保留。
                 "root_cause"):
         val = data.get(key)
         if val is not None and str(val).strip():
@@ -1183,6 +1239,7 @@ def parse_failure_info(raw) -> dict:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
+    out.update(_normalize_timeout_snapshot(data))
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -1384,6 +1441,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         disconnect_reason=info.get("disconnect_reason", ""),
         session_id=info.get("session_id", ""),
         resume_outcome=info.get("resume_outcome", ""),
+        timeout_snapshot=info,
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1719,6 +1777,15 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 message = f"{message} | {_summ}" if message else _summ
     except Exception:  # noqa: BLE001 - 归因提取失败不得阻断失败落库
         _term_attr = None
+    _timeout_extra = {}
+    for _ev in list(error_frames or []) + list(errors or []):
+        if not isinstance(_ev, dict):
+            continue
+        if str(_ev.get("error_code") or "").upper() != "TASK_TIMEOUT":
+            continue
+        for _key in _TIMEOUT_SNAPSHOT_KEYS:
+            if _ev.get(_key) is not None:
+                _timeout_extra[_key] = _ev.get(_key)
     return build_failure_info(
         error_type=error_type,
         phase=phase,
@@ -1748,7 +1815,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         gateway_name=_gateway.get("gateway_name", ""),
         disconnect_reason=_gateway.get("disconnect_reason", ""),
         session_id=_gateway.get("session_id", ""),
-        resume_outcome=_gateway.get("resume_outcome", ""))
+        resume_outcome=_gateway.get("resume_outcome", ""),
+        timeout_snapshot=_timeout_extra)
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
@@ -2037,6 +2105,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     _gateway = _gateway_fields(_errs_attrib)
     _err_texts: list = []
     _extra: dict = {}
+    _timeout_snapshot: dict = {}
     for entry in _errs_attrib:
         if isinstance(entry, dict):
             _text = str(entry.get("message") or entry.get("error") or "").strip()
@@ -2061,6 +2130,9 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
             _stack = entry.get("traceback") or entry.get("stack") or entry.get("stack_trace")
             if _stack and "stack_summary" not in _extra:
                 _extra["stack_summary"] = _clip(_stack, MAX_MESSAGE)
+            for _key in _TIMEOUT_SNAPSHOT_KEYS:
+                if entry.get(_key) is not None and _key not in _timeout_snapshot:
+                    _timeout_snapshot[_key] = entry.get(_key)
     _stall = stall_evidence(_errs)
     _stalled = bool(original_stalled) if original_stalled is not None else bool(_stall.get("stalled"))
     _lke_status = ""
@@ -2149,6 +2221,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
                        if k != "stalled" and v is not None}
             if _detail:
                 info["stall_evidence"] = _detail
+    merge_timeout_snapshot(info, _timeout_snapshot)
     return attach_failure_context(
         info, last_known_event=last_known_event,
         original_task_id=original_task_id, original_event_seq=original_event_seq,

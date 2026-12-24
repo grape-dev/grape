@@ -335,11 +335,15 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     """用户面日志检索：**只返回可见仓库的日志**（无 repo 维度的主控日志不返回）。
 
     越权 `repo` → 抛 RepoNotVisible（路由转 404）。
+    since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
+    （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
+    from src.domains.insight.observability.time_window import resolve_window
     from src.kernel.repo_key import to_repo_key
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
+    since, until = resolve_window(since, until)
     visible = set(_visible_repo_keys(user))
     if repo:
         want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
@@ -348,7 +352,8 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             raise RepoNotVisible(repo)
         visible = set(hit)
     if not visible:
-        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []}}
+        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []},
+                "since": since, "until": until, "scoped_repos": 0}
 
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
@@ -410,7 +415,8 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     except Exception:
         pass
     return {"total": total, "items": items, "facets": facets,
-            "limit": limit, "offset": offset, "scoped_repos": len(visible)}
+            "limit": limit, "offset": offset, "scoped_repos": len(visible),
+            "since": since, "until": until}
 
 _last_cleanup = 0.0
 

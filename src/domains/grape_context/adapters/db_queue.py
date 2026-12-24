@@ -195,12 +195,25 @@ class DbQueueAdapter:
 
         return grape_context_target_publish_next_retry_at(target_key)
 
+    def publish_blocked(self, target_key: str) -> bool:
+        from src.domains.mgmt.public import grape_context_target_publish_blocked
+
+        return bool(grape_context_target_publish_blocked(target_key))
+
     def record_publish_failure(self, target_key: str, delay_seconds: float,
                                error: str = "") -> None:
         from src.domains.mgmt.public import grape_context_target_record_publish_failure
 
         grape_context_target_record_publish_failure(
             target_key, delay_seconds, sanitize_error(error), self.clock.now())
+
+    def record_publish_permanent_failure(self, target_key: str, error: str = "") -> None:
+        from src.domains.mgmt.public import (
+            grape_context_target_record_publish_permanent_failure,
+        )
+
+        grape_context_target_record_publish_permanent_failure(
+            target_key, sanitize_error(error))
 
     def clear_publish_failure(self, target_key: str) -> None:
         from src.domains.mgmt.public import grape_context_target_clear_publish_failure

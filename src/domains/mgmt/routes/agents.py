@@ -5,6 +5,7 @@ import json
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Depends, Query
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel
 
@@ -19,6 +20,7 @@ from src.kernel.db_registry import DomainUnavailable
 from src.domains.runtime import public as _rt_agents  # noqa: E402
 
 from src.kernel.time_utils import normalize_event_time
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -959,7 +961,7 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
             )
             db.commit()
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"保存配置失败: {e}"})
+            raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     # VOD IM：旧 BotManager 已下线（A2 M2）——保存后由新引擎 30s 扫描接管，无需热加载
     # Issue #871 写方向反转：保存/换 app 直写 grape_t_channel_installation（secret 快照入
@@ -1001,3 +1003,7 @@ def _active_repo_installation(repo_key: str) -> dict:
     except Exception as e:
         log.warning(f"VOD IM: read installation failed: {e}")
         return {}
+
+
+
+add_subgroup_routes(router)

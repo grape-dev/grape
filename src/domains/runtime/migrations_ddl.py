@@ -390,13 +390,6 @@ def events_pending_terminal_select(ph: str, batch: int) -> str:
             f"ORDER BY seq LIMIT {int(batch)}")
 
 
-def events_backfill_completed_at(seq_ph: str, status_ph: str, now_fn: str) -> str:
-    """按 created_at（缺失则当前时间）回填终态事件的 completed_at（Issue #1497）。"""
-    return (f"UPDATE events SET completed_at=COALESCE(NULLIF(created_at,''), {now_fn}) "
-            f"WHERE seq IN ({seq_ph}) AND status IN ({status_ph}) "
-            "AND (completed_at IS NULL OR completed_at='')")
-
-
 def events_backfill_completed_at_valued(seq_ph: str, status_ph: str, val_expr: str) -> str:
     """同上，但 completed_at 取调用方给定的值表达式（含 updated_at 回退链）。"""
     return (f"UPDATE events SET completed_at={val_expr} "

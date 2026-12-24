@@ -17,6 +17,7 @@ from ...channel.channel import (
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
 from ...channel_health import HourlyLogAggregator, log_summary
+from .credentials import credentials_incomplete
 from .inbound import message_to_inbound
 from .protocol import (
     LONGPOLL_TIMEOUT,
@@ -178,9 +179,14 @@ class WechatChannel(Channel):
 
 
     async def connect(self, ctx: CancelContext) -> None:
-        if not self.bot_token and self._client is None:
+        if credentials_incomplete(self._cfg.raw or {}):
+            # 占位符凭据（bot_token 缺失或等于 app_id）连一次也只会拿回会话超时，
+            # 不能按 ret=-14 暂停并告警：绑定从未完成，状态应显示「未完成绑定」，
+            # 由归属人重新扫码写入真 token。PermanentChannelError 阻止本轮重连。
+            log.warning("[wechat:%s] binding incomplete: no scanned bot_token, "
+                        "wait for a QR re-bind", self._install_tag())
             raise PermanentChannelError(
-                "wechat config missing bot_token（扫码绑定产出）")
+                "wechat binding incomplete: rescan to write the bot token")
 
         if not ctx.cancelled and self._lease_checker is not None:
             try:

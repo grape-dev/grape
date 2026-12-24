@@ -221,6 +221,7 @@ class ConfigClockAdapter:
             target_key=str(row.get("target_key") or ""),
             enabled=bool(row.get("enabled")),
             sources=sources,
+            base_branch=str(row.get("base_branch") or ""),
             publish_state=str(row.get("publish_state") or ""),
             publish_attempts=int(row.get("publish_attempts") or 0),
             publish_next_retry_at=float(row.get("publish_next_retry_at") or 0),
@@ -239,13 +240,15 @@ class ConfigClockAdapter:
         return [self._to_target(r) for r in grape_context_target_list()]
 
     def save_target(self, target_key: str, enabled: bool,
-                    sources: list[SourceBinding]) -> TargetConfig:
+                    sources: list[SourceBinding],
+                    base_branch: str = "") -> TargetConfig:
         from src.domains.mgmt.public import grape_context_target_upsert
 
         payload = [s.to_dict() for s in sources]
         row = grape_context_target_upsert(
             target_key, bool(enabled),
-            json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            base_branch)
         return self._to_target(row)
 
     def now(self) -> float:

@@ -203,7 +203,14 @@ class TestIssueEvents:
         _mk_issue_state(12, stage="done")
         resp = client.get(f"/api/issues/{OWNER}/{REPO}/12/events", headers=_headers)
         assert resp.status_code == 200
-        assert resp.json() == {"events": [], "total": 0}
+        # Issue #6168/#7460：空事件流显式携带 events_count=0 + source（卡片存在时为 ledger），
+        # 用键子集断言，避免后续新增字段（segments 等）时脆断。
+        d = resp.json()
+        assert d["events"] == [] and d["segments"] == []
+        assert d["total"] == 0
+        assert d["events_count"] == 0
+        assert d["source"] == "ledger"
+        assert "code" not in d
 
     def test_events_not_found(self):
         resp = client.get(f"/api/issues/{OWNER}/{REPO}/99998/events", headers=_headers)

@@ -54,6 +54,7 @@ from src.kernel.credential_errors import (
     workflow_scope_required_detail as _workflow_scope_required_detail,
 )
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -121,6 +122,12 @@ _last_probe_ts: dict[int, float] = {}
 # 过期请求先返回旧缓存，后台只允许一个刷新在飞；刷新失败保留旧值，等下次触发重试。
 _REFRESH_GUARD = threading.Lock()
 _REFRESH_INFLIGHT: dict[tuple, threading.Event] = {}
+
+
+def _repo_web_url(repo_key: str) -> str:
+    from src.domains.mgmt.repo_web_urls import repo_url
+
+    return repo_url(repo_key)
 
 
 class RepoAction(BaseModel):
@@ -686,6 +693,7 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             repos.append({
                 "repo_key": _rk,
                 "full_name": _row["full_name"],
+                "web_url": _repo_web_url(_rk),
                 "owner": _row["repo_owner"],
                 "name": _row["repo_name"],
                 "description": "",
@@ -771,6 +779,7 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         result.append({
             "repo_key": repo_key,
             "full_name": full_name,
+            "web_url": _repo_web_url(repo_key),
             "owner": r.get("owner", ""),
             "name": r.get("name", ""),
             "description": r.get("description", ""),
@@ -1796,19 +1805,15 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
     # 建仓前用**服务端自己拉的清单**校验；不匹配就拒，别把「是否越权」押给上游语义。
     _assert_owner_visible(provider, api_token, owner, user)
 
+    _precheck_repo_create_duplicate(provider, api_token, owner=owner, name=name, path=repo_path)
+
     # B 批（2026-11-13）：建仓走 provider 端口（GitHub/GitCode/GitLab 各自实现），
     # 路由层不再按平台名分派 create_github_repo / create_repo。
-    from src.domains.mgmt.vcs import create_provider, create_repo_kwargs
-    try:
-        repo_info = create_provider(provider).create_repo(
-            api_token=api_token, name=name, description=body.description, private=private,
-            owner=owner, path=repo_path,
-            **create_repo_kwargs(provider, body.auto_init, body.default_branch))
-    except Exception as e:
-        raise HTTPException(status_code=502, detail={"code": 502, "message": f"创建仓库失败: {e}"})
-    if isinstance(repo_info, dict) and repo_info.get("error"):
-        raise HTTPException(status_code=502, detail={
-            "code": 502, "message": f"创建仓库失败: {repo_info.get('error')}"})
+    # Issue #7402：失败出口收敛（归因日志 + 有界重试 + 单点映射）见 _create_repo_via_provider。
+    repo_info = _create_repo_via_provider(
+        provider, api_token, name=name, description=body.description, private=private,
+        owner=owner, path=repo_path,
+        auto_init=body.auto_init, default_branch=body.default_branch)
 
     full_name = repo_info.get("full_name") or ""
     owner = repo_info.get("owner") or ""
@@ -2009,9 +2014,11 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
                 "hosted": True, "webhook_id": _hook_id,
                 "webhook_verified": _webhook_verified,
+                "web_url": _repo_web_url(to_repo_key(full_name, provider=provider)),
                 "message": "仓库创建并托管成功"}
 
-    return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功"}
+    return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功",
+                "web_url": _repo_web_url(to_repo_key(full_name, provider=provider))}
 
 
 def _bound_repo_bot_username(repo_key: str, bot_token: str,
@@ -2556,8 +2563,279 @@ _HOST_AFTER_CREATE_RETRYABLE = ("repo_not_found",)
 
 
 def _host_after_create_sleep(seconds: int) -> None:
-    """建仓托管重试间隔（独立函数便于测试注入，避免真实等待）。"""
+    """建仓后重试间隔（托管退避与建仓失败退避共用；独立函数便于测试注入）。"""
     time.sleep(seconds)
+
+
+_REPO_CREATE_STAGE = "repo_create"
+_REPO_CREATE_RETRY_DELAYS = (1, 3)
+_REPO_CREATE_KIND_RATE_LIMITED = "rate_limited"
+_REPO_CREATE_KIND_TIMEOUT = "timeout"
+_REPO_CREATE_KIND_CONNECT = "connect"
+_REPO_CREATE_KIND_OTHER = "other"
+_REPO_CREATE_RETRY_KINDS = (_REPO_CREATE_KIND_RATE_LIMITED, _REPO_CREATE_KIND_CONNECT)
+_REPO_CREATE_RATE_LIMIT_MAX_WAIT = 30
+_REPO_CREATE_CONFLICT_ON = (409,)
+_REPO_CREATE_CONFLICT_MARKERS = ("already exists", "already been taken", "已存在", "已经存在")
+_REPO_CREATE_CONFLICT_MESSAGE = "同名仓库已存在"
+_REPO_CREATE_UNCERTAIN_HINT = ("本次可能已建仓：请先确认同名仓库是否存在，再决定是否重建"
+                               "（建仓不幂等，直接重试可能产生第二个仓库）")
+_REPO_CREATE_TIMEOUT_MARKERS = ("timed out", "timeout")
+_REPO_CREATE_CONNECT_MARKERS = ("failed to establish a new connection", "newconnectionerror",
+                                "connection refused", "name or service not known",
+                                "nodename nor servname", "temporary failure in name resolution",
+                                "getaddrinfo")
+_REPO_CREATE_INDETERMINATE_MARKERS = ("connection aborted", "connection reset",
+                                      "remote end closed", "remotedisconnected",
+                                      "server disconnected", "protocolerror", "badstatusline")
+
+
+def _repo_create_failure_text(err_or_dict) -> str:
+    """失败对象 → 用于文本判据的报文（dict 拼 error/detail/message，异常取 str）。"""
+    if isinstance(err_or_dict, dict):
+        return " ".join(str(err_or_dict.get(k) or "")
+                        for k in ("error", "detail", "message"))
+    return str(err_or_dict or "")
+
+
+def _repo_create_is_timeout(err_or_dict) -> bool:
+    """超时判据（含「可能已受理」语义：写路径不重试）。"""
+    from src.domains.mgmt.user.repo_manager import UpstreamTimeoutError
+
+    if isinstance(err_or_dict, (UpstreamTimeoutError, TimeoutError)):
+        return True
+    try:
+        import requests as _requests
+        if isinstance(err_or_dict, _requests.exceptions.Timeout):
+            return True
+    except Exception:
+        pass
+    if _upstream_status_code(err_or_dict):
+        return False
+    _text = _repo_create_failure_text(err_or_dict).lower()
+    return any(marker in _text for marker in _REPO_CREATE_TIMEOUT_MARKERS)
+
+
+def _repo_create_is_connect_failure(err_or_dict) -> bool:
+    """连接未建立判据：请求没到达上游，重试不会重复建仓。
+
+    只在确认不是超时之后调用——`requests` 的 ConnectTimeout 同时继承
+    ConnectionError 与 Timeout，先判连接会把「可能已受理」当成「未发出」。
+    类型同样不能作判据：响应期断连也是 ConnectionError，只看报文特征。
+    """
+    if _upstream_status_code(err_or_dict):
+        return False
+    _text = _repo_create_failure_text(err_or_dict).lower()
+    if any(marker in _text for marker in _REPO_CREATE_INDETERMINATE_MARKERS):
+        return False
+    return any(marker in _text for marker in _REPO_CREATE_CONNECT_MARKERS)
+
+
+def _repo_create_failure_kind(err_or_dict) -> str:
+    """建仓失败归类：限流 / 超时 / 连接未建立 / 其它（决定是否重试）。"""
+    if _upstream_status_code(err_or_dict) == 429:
+        return _REPO_CREATE_KIND_RATE_LIMITED
+    if _repo_create_is_timeout(err_or_dict):
+        return _REPO_CREATE_KIND_TIMEOUT
+    if _repo_create_is_connect_failure(err_or_dict):
+        return _REPO_CREATE_KIND_CONNECT
+    return _REPO_CREATE_KIND_OTHER
+
+
+def _repo_create_retry_delay(err_or_dict, kind: str, fallback: int) -> int:
+    """一次重试的等待秒数：429 按上游 Retry-After（钳到 1..30），连接未建立按固定退避。"""
+    if kind != _REPO_CREATE_KIND_RATE_LIMITED:
+        return fallback
+    return min(_REPO_CREATE_RATE_LIMIT_MAX_WAIT,
+               max(1, _upstream_retry_after(err_or_dict, default=1)))
+
+
+def _repo_create_conflict_detail(message: str = "", upstream_status: int = 0) -> dict:
+    """同名仓库的 409 detail（预检命中与上游冲突共用同一出口）。
+
+    不静默复用同名仓：历史/他人同名仓不能当成本次成果再挂托管（会错绑 webhook）。
+    """
+    return {
+        "code": 409,
+        "error_code": "REPO_ALREADY_EXISTS",
+        "message": message or _REPO_CREATE_CONFLICT_MESSAGE,
+        "upstream": {"stage": _REPO_CREATE_STAGE, "status": upstream_status or None,
+                     "retryable": False},
+        "retryable": False,
+        "retry_hint": ("同名仓库已存在：若这是上次建仓超时/5xx 之后的再次提交，"
+                       "说明首次实际已创建，请直接使用该仓库；如需新建请换一个名称"),
+    }
+
+
+def _repo_create_timeout_detail() -> dict:
+    """建仓超时的 504 detail：结果不确定，不自动重试。"""
+    return {
+        "code": 504,
+        "error_code": "UPSTREAM_REPO_CREATE_TIMEOUT_UNCERTAIN",
+        "message": "建仓请求超时，仓库可能已创建",
+        "upstream": {"stage": _REPO_CREATE_STAGE, "status": 0, "retryable": True},
+        "retryable": True,
+        "retry_hint": _REPO_CREATE_UNCERTAIN_HINT,
+    }
+
+
+def _repo_create_invalid_response_detail() -> dict:
+    """构建仓调用返回非仓信息的 502 detail：不当作建仓成功继续走托管。
+
+    契约破坏说明不了建仓是否已落库，因此按不确定态回给调用方（同超时口径）。
+    """
+    return {
+        "code": 502,
+        "error_code": "UPSTREAM_REPO_CREATE_INVALID_RESPONSE",
+        "message": "建仓接口返回了无法识别的响应",
+        "upstream": {"stage": _REPO_CREATE_STAGE, "status": None, "retryable": False},
+        "retryable": False,
+        "retry_hint": _REPO_CREATE_UNCERTAIN_HINT,
+    }
+
+
+def _repo_create_exc_label(err_or_dict) -> str:
+    """日志里的失败类型：异常取类名，上游 err-dict 标明来源形态。"""
+    return type(err_or_dict).__name__ if isinstance(err_or_dict, Exception) \
+        else "upstream_error_dict"
+
+
+def _log_repo_create_failure(provider: str, owner: str, name: str, path: str,
+                             err_or_dict, attempt: int, duration_ms: float) -> None:
+    """建仓失败的结构化 ERROR（trace_id 由 log formatter 自动附加，路由不解析 traceparent）。
+
+    原文一律经 `upstream_error_message()` 脱敏后入日志：query_token 平台的上游 URL
+    带 access_token，`str(exc)` 原样落库等于把凭据写进 Loki。
+    """
+    log.error(
+        "repo_create_failed provider=%s owner=%s name=%s path=%s exc=%s upstream_status=%s "
+        "attempt=%s duration_ms=%.0f",
+        provider, owner or "-", name, path or name,
+        f"{_repo_create_exc_label(err_or_dict)}: "
+        f"{_vcs_error_map.upstream_error_message(err_or_dict)}",
+        _upstream_status_code(err_or_dict),
+        attempt, duration_ms)
+
+
+def _map_repo_create_failure(err_or_dict, provider: str, owner: str, name: str) -> HTTPException:
+    """建仓失败 → 语义化 HTTPException（复用 #3922 写路径单点映射，不另立分类）。
+
+    409 与「已存在」文本 → 409、401/403 → 403、其余 4xx 同码透传、5xx 与无码 → 502；
+    同名冲突再补 `error_code=REPO_ALREADY_EXISTS`（共享映射的 409 分支只带 code/message）。
+
+    报文先经 `upstream_error_message()` 脱敏再交给共享映射：那边的 WARNING 把 detail
+    原样打印，而 query_token 平台的上游 URL 带 access_token，`str(exc)` 落日志等于把
+    凭据写进 Loki。状态码单独入参，脱敏不回退冲突/透传的判定。
+    """
+    _detail = _vcs_error_map.upstream_error_message(err_or_dict)
+    _mapped = _vcs_error_map.map_upstream_error(
+        _upstream_status_code(err_or_dict), _detail,
+        stage=_REPO_CREATE_STAGE,
+        conflict_on=_REPO_CREATE_CONFLICT_ON,
+        conflict_markers=_REPO_CREATE_CONFLICT_MARKERS,
+        conflict_message=_REPO_CREATE_CONFLICT_MESSAGE,
+        message="创建仓库被上游拒绝，请检查仓库名与所属空间后重试",
+        permission_message=("Token 权限不足或已过期：创建仓库需要在所属空间建仓的权限，"
+                            "请更新后重试或改用 OAuth"),
+        retry_hint=("可稍后重试；若持续失败，请确认仓库名是否已被占用、"
+                    "Token 是否有该空间的建仓权限"),
+        log_prefix=f"repo_create {provider} {owner or '-'}/{name}")
+    if _mapped.status_code == 409:
+        _message = (_mapped.detail or {}).get("message") \
+            if isinstance(_mapped.detail, dict) else ""
+        return HTTPException(status_code=409, detail=_repo_create_conflict_detail(
+            _message or _REPO_CREATE_CONFLICT_MESSAGE,
+            upstream_status=_upstream_status_code(err_or_dict) or 409))
+    return _mapped
+
+
+def _create_repo_via_provider(provider: str, api_token: str, *, name: str, description: str,
+                              private: bool, owner: str, path: str,
+                              auto_init: bool, default_branch: str) -> dict:
+    """建仓端口调用：异常与上游 err-dict 收敛到同一失败出口。
+
+    429 与连接未建立各至多重试 2 次（共 3 次调用）；5xx 与超时不重试——建仓不幂等，
+    上游可能已落库，重试只会多建一个仓库，因此按不确定态回给调用方。
+    """
+    from src.domains.mgmt.vcs import create_provider, create_repo_kwargs
+
+    _delays = _REPO_CREATE_RETRY_DELAYS
+    _attempt = 0
+    while True:
+        _attempt += 1
+        _t0 = time.monotonic()
+        _repo_info = None
+        _error = None
+        try:
+            _repo_info = create_provider(provider).create_repo(
+                api_token=api_token, name=name, description=description, private=private,
+                owner=owner, path=path,
+                **create_repo_kwargs(provider, auto_init, default_branch))
+        except HTTPException:
+            raise
+        except Exception as e:
+            _error = e
+        if _error is None and isinstance(_repo_info, dict) and _repo_info.get("error"):
+            _error = _repo_info
+        _duration_ms = (time.monotonic() - _t0) * 1000
+        if _error is None:
+            if not isinstance(_repo_info, dict):
+                log.error("repo_create_invalid_response provider=%s owner=%s name=%s path=%s "
+                          "attempt=%s duration_ms=%.0f resp_type=%s",
+                          provider, owner or "-", name, path or name, _attempt, _duration_ms,
+                          type(_repo_info).__name__)
+                raise HTTPException(status_code=502, detail=_repo_create_invalid_response_detail())
+            log.info(
+                "repo_create_ok provider=%s owner=%s name=%s path=%s attempt=%s duration_ms=%.0f",
+                provider, owner or "-", name, path or name, _attempt, _duration_ms)
+            return _repo_info
+        _kind = _repo_create_failure_kind(_error)
+        _log_repo_create_failure(provider, owner, name, path, _error, _attempt, _duration_ms)
+        if _kind in _REPO_CREATE_RETRY_KINDS and _attempt <= len(_delays):
+            _host_after_create_sleep(
+                _repo_create_retry_delay(_error, _kind, _delays[_attempt - 1]))
+            continue
+        if _kind == _REPO_CREATE_KIND_TIMEOUT:
+            raise HTTPException(status_code=504, detail=_repo_create_timeout_detail())
+        raise _map_repo_create_failure(_error, provider, owner, name)
+
+
+def _repo_create_login(provider: str, api_token: str) -> str:
+    """token 身份登录名（个人空间预检用；GitLab 的 /user 登录名是 username）。"""
+    from src.domains.mgmt.vcs import create_provider
+
+    _info = create_provider(provider).verify_token(api_token)
+    if not isinstance(_info, dict):
+        return ""
+    return str(_info.get("login") or _info.get("username") or "")
+
+
+def _precheck_repo_create_duplicate(provider: str, api_token: str, *, owner: str, name: str,
+                                    path: str) -> None:
+    """建仓前同名预检：命中即 409，建仓调用 0 次。
+
+    预检只读上游，自身失败必须降级继续——查不了存在性不等于不能建仓
+    （只读端点抖动、token 对该空间无读权限都会走到这里）。
+    """
+    try:
+        _space = owner or _repo_create_login(provider, api_token)
+        if not _space:
+            log.warning(f"repo_create precheck skipped (provider={provider}, "
+                        f"owner 为空且身份不可解析)")
+            return
+        from src.domains.runtime.public import VcsApiClient
+        _info = VcsApiClient(provider, api_token, _space, path or name).get_repo_info()
+        if not isinstance(_info, dict) or not (_info.get("full_name")
+                                               or _info.get("path_with_namespace")
+                                               or _info.get("id")):
+            return
+        raise HTTPException(status_code=409, detail=_repo_create_conflict_detail())
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning(f"repo_create precheck failed (provider={provider}, "
+                    f"owner={owner or '-'}, name={name}): "
+                    f"{_vcs_error_map.upstream_error_message(e) or type(e).__name__}")
 
 
 def _classify_host_error(err: Exception) -> str:
@@ -3679,7 +3957,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                  # Issue #4241：落盘本次实际注册地址
                                  webhook_url=webhook_url)
         return _apply_credential_gate(
-            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id},
+            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id,
+                       "web_url": _repo_web_url(repo_key)},
             _mark_fn=_mark, _finalize=_finalize_host_write)
     except HTTPException:
         raise
@@ -4347,6 +4626,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
+        "web_url": _repo_web_url(r["repo_key"]),
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
@@ -4474,6 +4754,7 @@ def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<own
              summary="Reset repo VCS breaker", description="Issue #3759: clears the repo-level VCS missing breaker (`vcs_status`/`vcs_fail_count`/probe ledger). Use after rebinding the provider or confirming the upstream repository exists again; the next issue read re-probes upstream. Idempotent.")
 @audited
 def reset_repo_vcs_health(owner: str, repo: str,
+                          pr_number: int = Query(0, ge=0, description="Optional PR number; 0 resets all PR read ledger rows for the repo"),
                           user: dict = Depends(require_no_session_token)):
     """运维入口：一键清除仓库级 VCS 熔断（禁用/重绑 provider 后调用）。
 
@@ -4507,6 +4788,26 @@ def reset_repo_vcs_health(owner: str, repo: str,
         drop_cache(repo_key)
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败只是延迟 30s 生效，不影响写结果
         log.debug(f"vcs-health reset: runtime cache not dropped ({repo_key}): {exc}")
+    pr_ledger_reset = {"removed": 0}
+    ledger_keys = [repo_key]
+    try:
+        from src.kernel.repo_key import repo_key_candidates
+        ledger_keys += [k for k in repo_key_candidates(f"{owner}/{repo}")
+                        if k not in ledger_keys]
+    except Exception as exc:
+        log.debug(f"vcs-health reset: ledger key candidates unavailable ({repo_key}): {exc}")
+    try:
+        from src.domains.runtime.vcs.pr_read_ledger import reset_pr_read_ledger
+        removed = 0
+        for _ledger_key in ledger_keys:
+            removed += int(reset_pr_read_ledger(
+                _ledger_key, pr_number=pr_number or None,
+                reason=f"repos_vcs_health_reset:{user['id']}").get("removed") or 0)
+        pr_ledger_reset = {"removed": removed, "keys": ledger_keys}
+    except Exception as exc:
+        log.warning(f"vcs-health reset: PR read ledger not cleared ({repo_key}): {exc}")
+        pr_ledger_reset = {"removed": 0, "keys": ledger_keys,
+                           "error": str(exc)[:200]}
     after = {**cleared, **dict(get_repo_vcs_health(repo_key) or {})}
     # C3（PR #2157 架构守护）：运维写操作必须可追溯操作者与 before/after；
     # detail 只放状态字段，不含任何 token/凭据。
@@ -4526,6 +4827,7 @@ def reset_repo_vcs_health(owner: str, repo: str,
                    "vcs_last_error_code": before.get("vcs_last_error_code") or ""},
         "after": {"vcs_status": after.get("vcs_status") or "",
                   "vcs_fail_count": int(after.get("vcs_fail_count") or 0)},
+        "pr_ledger_reset": pr_ledger_reset,
         "message": "VCS 熔断台账已清除；下一次 issue 读取会重新探测上游仓库。",
     }
 
@@ -6473,13 +6775,6 @@ def _transport_providers() -> frozenset:
     return frozenset(_repo_listable_providers())
 
 
-def _clone_host(provider: str) -> str:
-    """按平台卡取 clone/web 域名（无卡时回退 provider key 自身）。"""
-    from src.domains.runtime.public import get_platform_card
-    card = get_platform_card(provider)
-    return ((card.host if card and card.host else "") or provider or "").strip()
-
-
 def _provider_display(provider: str) -> str:
     """平台展示名（卡 name；无卡回退 provider key）。"""
     from src.domains.runtime.public import get_platform_card
@@ -7523,8 +7818,9 @@ def get_repo_workspace(owner: str, repo: str,
     from src.kernel.repo_key import to_repo_key as _to_repo_key
     _check_repo_read(user, _to_repo_key(f"{_o}/{repo}", p))
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
-    _gh = _clone_host(p)
-    resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    _clone_base = _repo_web_url(_to_repo_key(f"{_o}/{repo}", p))
+    _clone_url = f"{_clone_base}.git" if _clone_base else ""
+    resp = {"workspace": ws, "clone_url": _clone_url}
     if task_id:
         from src.domains.runtime import public as _rt_public
         from src.kernel.repo_key import to_repo_key
@@ -7549,3 +7845,7 @@ def get_repo_workspace(owner: str, repo: str,
             "runtime_binding_recovery": task_view.get("runtime_binding_recovery") or "",
         })
     return resp
+
+
+
+add_subgroup_routes(router)

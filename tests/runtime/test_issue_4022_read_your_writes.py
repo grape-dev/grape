@@ -12,6 +12,7 @@
 
 每个用例使用独立仓库，避免列表结果缓存（按 user+仓库+参数键入）在用例间互相污染。
 """
+import contextlib
 import os
 import sys
 
@@ -46,6 +47,17 @@ def _session_headers(uid, repo_key, agent_type="qa"):
         session_key=f"rw-{uuid.uuid4().hex}", repo_key=repo_key,
         agent_type=agent_type, user_id=uid["id"])
     return {"Authorization": f"Bearer {tok}"}
+
+
+def _install_counted_read(monkeypatch, _routes, proxy):
+    @contextlib.contextmanager
+    def _counted_read(_p):
+        _c = proxy.cursor()
+        try:
+            yield _c
+        finally:
+            _c.close()
+    monkeypatch.setattr(_routes, "runtime_read", _counted_read)
 
 
 def _clean_all():
@@ -349,26 +361,9 @@ def test_status_snapshot_collapses_repeated_checks(monkeypatch):
     with _routes._issue_status_snapshot_lock:
         _routes._issue_status_snapshot.update({"ts": 0.0, "changes": -1, "data": {}})
 
-    class _CountingRtDb:
-        def __init__(self, real):
-            self._real = real
-            self.queries = 0
-        def cursor(self, *a, **k):
-            outer = self
-            class _CountingCursor:
-                def __init__(s, cur):
-                    s._cur = cur
-                def execute(s, sql, params=()):
-                    outer.queries += 1
-                    return s._cur.execute(sql, params)
-                def __getattr__(s, n):
-                    return getattr(s._cur, n)
-            return _CountingCursor(self._real.cursor(*a, **k))
-        def __getattr__(self, n):
-            return getattr(self._real, n)
-
     _proxy = _CountingRtDb(_routes._rt_db)
     monkeypatch.setattr(_routes, "_rt_db", _proxy)
+    _install_counted_read(monkeypatch, _routes, _proxy)
     try:
         # 6 次并发看板刷新同页核对 → 1 次回读（快照复用，原目标「6 并发削成 1 次」）
         for _ in range(6):
@@ -496,6 +491,7 @@ def test_own_dsn_topology_never_reuses_stale_status_snapshot(monkeypatch):
 
     _proxy = _CountingRtDb(_routes._rt_db)
     monkeypatch.setattr(_routes, "_rt_db", _proxy)
+    _install_counted_read(monkeypatch, _routes, _proxy)
     try:
         assert _routes._runtime_status_write_gen() is None
 

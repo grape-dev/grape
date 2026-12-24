@@ -51,6 +51,7 @@ from src.kernel.repo_archive import (
 )
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.vcs_token_metrics import record_auth_failure_safe as _record_vcs_auth_failure
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/git-proxy", tags=["git-proxy"])
 
@@ -395,3 +396,7 @@ async def upload_pack(owner: str, repo: str, request: Request):
 @audited
 async def receive_pack(owner: str, repo: str, request: Request):
     return await _proxy(request, owner, repo, "git-receive-pack")
+
+
+
+add_subgroup_routes(router)

@@ -170,6 +170,7 @@ _RUNTIME_COLS = (
     "credential_uid",
     # 引擎级「是否参与广播」开关（1=参与，默认开）。补在队尾，既有下标不位移。
     "broadcast_enabled",
+    "backend_reason",
 )
 
 RUNTIME_COL_INDEX = {name: idx for idx, name in enumerate(_RUNTIME_COLS)}
@@ -4490,6 +4491,9 @@ _ANY_QUERIES: dict[str, str] = {
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
+    'issue_other_repo_by_number': (
+        'SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? '
+        'AND substr(repo_key, 1, ?) = ? LIMIT 1'),
     'autopilot_execution_brief': 'SELECT id, task_id FROM autopilot_executions WHERE id=?',
     'autopilot_execution_findings': (
         'SELECT task_id, findings_json FROM autopilot_executions WHERE id=?'),
@@ -5101,8 +5105,8 @@ _ANY_QUERIES: dict[str, str] = {
     "rollup_task_timeout_counts": (
         "SELECT repo_key, COUNT(*) FROM agent_tasks"
         " WHERE completed_at >= ? AND completed_at < ?"
-        "   AND status='failed'"
-        "   AND (result_text LIKE ? OR errors LIKE ?)"
+        "   AND (status='timeout_failed'"
+        "        OR (status='failed' AND (result_text LIKE ? OR errors LIKE ?)))"
         "   AND repo_key IS NOT NULL AND repo_key != ''"
         " GROUP BY repo_key"),
     "rollup_task_timing_rows": (
@@ -9975,13 +9979,42 @@ def devops_session_runtime_id(repo_key: str, agent_type: str) -> str:
 # - 清理只删「过期且非本实例 holder」的行。
 
 
-def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
-    """抢 per-key 分布式锁（任意拓扑）。`now` 由调用方取一次（秒），保证同一次调用内时间一致。"""
+def _lock_store_state():
+    from src.domains.runtime import lock_store
+    return lock_store
+
+
+def _run_with_lock_store(op):
+    """锁原语执行 + 主库只读时切 worker 本地可写降级库（Issue #7422）。"""
+    lock_store = _lock_store_state()
+    try:
+        return op(_any_tx)
+    except Exception as exc:  # noqa: BLE001 - 仅只读库异常走降级，其余原样上抛
+        if not lock_store.is_readonly_error(exc):
+            raise
+        lock_store.mark_degraded(str(exc), exc.__class__.__name__)
+        return op(lock_store.fallback_tx)
+
+
+def _is_lock_insert_conflict(exc: BaseException) -> bool:
+    """主键冲突（锁行已存在）：SQLite UNIQUE / MySQL 1062；只读等其余异常照常上抛。"""
+    import sqlite3
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    if type(exc).__name__ != "IntegrityError":
+        return False
+    text = str(exc).lower()
+    return "unique" in text or "duplicate entry" in text or "1062" in text
+
+
+def _acquire_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int) -> bool:
     params = (lock_key, holder, now, now + ttl, now, now)
-    with _any_tx() as c:
+    with tx_factory() as c:
         try:
             c.execute(_any_sql("lock_insert"), params)
-        except Exception as exc:  # noqa: BLE001 - 主键冲突=已有锁，属协议分支
+        except Exception as exc:  # noqa: BLE001 - 仅主键冲突=已有锁，属协议分支
+            if not _is_lock_insert_conflict(exc):
+                raise
             log.debug(f"distributed lock insert conflict for {lock_key}: {exc}")
         else:
             return True
@@ -9992,6 +10025,8 @@ def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> 
             try:
                 c.execute(_any_sql("lock_insert"), params)
             except Exception as exc:  # noqa: BLE001 - 同上，重试仍冲突即抢锁失败
+                if not _is_lock_insert_conflict(exc):
+                    raise
                 log.debug(f"distributed lock insert retry conflict for {lock_key}: {exc}")
                 return False
             return True
@@ -10003,22 +10038,55 @@ def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> 
         return False
 
 
+def acquire_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    """抢 per-key 分布式锁（任意拓扑）。`now` 由调用方取一次（秒），保证同一次调用内时间一致。
+
+    Issue #7422：主锁库只读时降级到 worker 本地可写库（仍走本原语、同一套 SQL 协议），
+    降级事实由 ``distributed_lock_store_state()`` 暴露，调用方必须显式标记原因码。
+    """
+    return _run_with_lock_store(
+        lambda tx: _acquire_lock_via(tx, lock_key, holder, ttl, now))
+
+
+def _release_lock_via(tx_factory, lock_key: str, holder: str) -> int:
+    with tx_factory() as c:
+        cur = c.execute(_any_sql("lock_release"), (lock_key, holder))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
 def release_distributed_lock(lock_key: str, holder: str) -> int:
     """释放锁（只删自己 holder 的行），返回删除行数。"""
-    return exec_any("lock_release", (lock_key, holder))
+    return _run_with_lock_store(lambda tx: _release_lock_via(tx, lock_key, holder))
 
 
-def renew_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
-    """续期锁（只续自己的）：UPDATE 后 SELECT 验 holder，返回是否仍持有。"""
-    with _any_tx() as c:
+def _renew_lock_via(tx_factory, lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    with tx_factory() as c:
         c.execute(_any_sql("lock_renew"), (now + ttl, now, lock_key, holder))
         row = c.execute(_any_sql("lock_holder"), (lock_key,)).fetchone()
         return bool(row and row[0] == holder)
 
 
+def renew_distributed_lock(lock_key: str, holder: str, ttl: int, now: int) -> bool:
+    """续期锁（只续自己的）：UPDATE 后 SELECT 验 holder，返回是否仍持有。"""
+    return _run_with_lock_store(
+        lambda tx: _renew_lock_via(tx, lock_key, holder, ttl, now))
+
+
+def _cleanup_locks_via(tx_factory, now: int, holder: str) -> int:
+    with tx_factory() as c:
+        cur = c.execute(_any_sql("lock_cleanup"), (now, holder))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
 def cleanup_expired_distributed_locks(now: int, holder: str) -> int:
     """清理过期且非本实例持有的锁，返回删除行数（防表膨胀兜底）。"""
-    return exec_any("lock_cleanup", (now, holder))
+    return _run_with_lock_store(
+        lambda tx: _cleanup_locks_via(tx, now, holder))
+
+
+def distributed_lock_store_state() -> dict:
+    """分布式锁库降级状态：``{degraded, path, reason}``（Issue #7422）。"""
+    return _lock_store_state().degraded_state()
 
 
 def lock_lease_status_any(lock_key: str) -> tuple | None:
@@ -10058,6 +10126,8 @@ def task_timeout_counts_by_repo_any(start_iso: str, end_iso: str, signature: str
     `signature` 是超时失败的特征串（如 `timed out after`），LIKE 通配符由本域拼装
     （`%sig%`，两侧都要求包含），调用方不构造 SQL 片段。空签名 → 空结果（`LIKE '%%'`
     会匹配全表，等于是把「超时失败」错算成「全部失败」，宁可不出数）。
+    终态 `status='timeout_failed'` 本身即超时口径，不受签名文案影响；`failed` 仍按
+    `signature` 匹配。
     """
     sig = (signature or "").strip()
     if not sig:
@@ -10359,6 +10429,42 @@ def failed_event_gap_samples_any(repo_keys, legacy_prefix: str = "[legacy]",
         rows.sort(key=lambda r: int(r[0] or 0), reverse=True)
         rows = rows[:lim]
     return rows
+
+
+_PR_LIFECYCLE_KEY_CHUNK = 400
+
+
+def pr_lifecycle_rows_any(repo_keys, limit: int = 20000) -> list[tuple]:
+    """PR 生命周期事件行（任意拓扑）：``(repo_key, event_type, created_at, payload, issue_id)``。
+
+    按 seq 倒序取全局最新 ``limit`` 条；多块时每块先各取 limit 条，合并后统一按 seq 倒序
+    截断（与 ``failed_event_gap_samples_any`` 同形，等价一次 IN）。**不设时间下界**：
+    长期滞留 PR 的最后一条事件可能远早于近期事件，加存在期窗口会把它们整体扫出结果，
+    调用方据此算出的年龄与在途状态一并失真。调用方按 ``(repo_key, pr_number)`` 归并出
+    每 PR 的最新末态与首见时间。repo_key 候选集为空返回空。
+    """
+    keys = [str(k or "").strip() for k in (repo_keys or []) if str(k or "").strip()]
+    if not keys:
+        return []
+    lim = max(1, int(limit))
+    rows: list[tuple] = []
+    parts = 0
+    for start in range(0, len(keys), _PR_LIFECYCLE_KEY_CHUNK):
+        part = keys[start:start + _PR_LIFECYCLE_KEY_CHUNK]
+        parts += 1
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT seq, repo_key, event_type, created_at, payload, issue_id FROM events "
+                "WHERE event_type IN ('pull_request_opened','pull_request_updated',"
+                "'pull_request_merged','pull_request_closed') "
+                "AND repo_key IN (" + ",".join("?" * len(part)) + ") "
+                "ORDER BY seq DESC LIMIT ?",
+                tuple(part) + (lim,))
+            rows.extend(tuple(r) for r in (c.fetchall() or []))
+    if parts > 1:
+        rows.sort(key=lambda r: int(r[0] or 0), reverse=True)
+        rows = rows[:lim]
+    return [(r[1], r[2], r[3], r[4], r[5]) for r in rows]
 
 
 # ── 账号注销前置检查：某批仓库的在制任务数（src/domains/mgmt/routes/grape_auth.py）──
@@ -10712,6 +10818,7 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
+skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 # 租约续期（progress/status/attach/renew 心跳）与运行代际围栏（409 stale_run）。
 renew_takeover_lease = _takeover_impl.renew_takeover_lease
@@ -10761,6 +10868,26 @@ def instance_name(engine_type: str, device_name: str, credential_id) -> str:
     from src.domains.runtime.engine.instances import instance_name as _impl
 
     return _impl(engine_type, device_name, credential_id)
+
+
+def derive_install_reason_code(reason) -> str:
+    """把 backend_reason 自由文本收敛为前端 i18n 原因码（Issue #7586）。"""
+    from src.domains.contracts.local.runtime_local import derive_install_reason_code as _derive
+    return _derive(reason)
+
+
+def derive_install_state(installed) -> str:
+    """列表侧的安装态派生（``installed`` / ``missing``），与 ``engine_health_ok`` 同尺。
+
+    只有显式 0 才是未安装：NULL（旧库/缺列）视同已安装，免得列表把「未知」报成
+    「未安装」而调度侧仍可认领。
+    """
+    if installed is None:
+        return "installed"
+    try:
+        return "missing" if not int(installed) else "installed"
+    except (TypeError, ValueError):
+        return "installed"
 
 
 def resolve_instance_id(engine_name: str, scope: str | None = None) -> int | None:
@@ -11006,6 +11133,20 @@ def list_vcs_platforms() -> list[str]:
     return _impl()
 
 
+def platform_scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
+    """按 api_base/download_base 的实际地址派生 http/https（PlatformCard.scheme 同一真源）。"""
+    from src.domains.runtime.vcs.platform_card import scheme_from_endpoints as _impl
+
+    return _impl(api_base, download_base)
+
+
+def default_pat_create_url(dialect: str, host: str, scheme: str = "https") -> str:
+    """平台 PAT 创建页默认链接（按方言/协议派生，供平台目录兜底）。"""
+    from src.domains.runtime.vcs.platform_card import default_pat_create_url as _impl
+
+    return _impl(dialect, host, scheme)
+
+
 def platform_gates_workflow_write(provider: str) -> bool:
     """Issue #6174：该平台是否按凭据 scope 门禁 workflow 文件写（读平台卡 workflows_write）。"""
     from src.domains.runtime.vcs.platform_card import (
@@ -11079,10 +11220,9 @@ def module_for(provider: str):
 
 
 def pr_web_path(provider: str) -> str:
-    """provider 模块声明的 PR 网页路径（能力位缺失时回落 "pull"）。"""
-    from src.domains.runtime.vcs.providers import _MODULES as _mods
-
-    return getattr(_mods.get(provider), "PR_WEB_PATH", "pull") or "pull"
+    """PR 网页路径段：复用 kernel 单一真源（卡能力位 + 方言缺省）。"""
+    from src.kernel.repo_key import pr_path_segment
+    return pr_path_segment(provider)
 
 
 def hosting_full_flow_providers() -> list[str]:
@@ -12196,6 +12336,18 @@ def local_engine_recognition_disabled() -> bool:
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     return bool(disable_recognize_local_engine())
 
+
+def wechat_installation_unbound(channel_type, config) -> bool:
+    """微信安装行是否仍是未完成扫码的占位符（bot_token 缺失或等于 app_id）。
+
+    连接循环与管理 API 共用同一判定（实现见 wechat.credentials）：
+    ``config`` 接受安装表里的原始 JSON 串或已解析的 dict。非微信行恒为 False。
+    """
+    from src.domains.runtime.im.adapters.wechat.credentials import (
+        installation_binding_incomplete as _impl,
+    )
+
+    return _impl(channel_type, config)
 def admin_bind_probe_sandbox(job_id: str, provider_id: str, template_id: str,
                              engines: list, now_iso: str) -> int:
     """Probe report only enriches template/engine; identity comes from sandbox-status."""

@@ -122,6 +122,8 @@
   "scope_agent_solo": "Agent 独享",
   "nav_forbidden": "无权限访问事件 #{{seq}}，可能属于其他仓库",
   "engine_undispatched": "未派发/无执行引擎",
+  "engine_unknown": "未知引擎",
+  "engine_pending": "待派发",
   "model": "模型",
   "model_unknown": "模型未知",
   "model_pending": "待采集（任务结束后）",

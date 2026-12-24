@@ -416,6 +416,7 @@ class TargetConfig:
     target_key: str
     enabled: bool = False
     sources: list[SourceBinding] = field(default_factory=list)
+    base_branch: str = ""
     publish_state: str = ""
     publish_attempts: int = 0
     publish_next_retry_at: float = 0.0

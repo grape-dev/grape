@@ -94,6 +94,12 @@ def _masked_config(raw: str) -> dict:
     return out
 
 
+def _wechat_binding_incomplete(channel_type: str, raw: str) -> bool:
+    """占位符判定复用 runtime public，避免与连接循环的判定分叉（Issue #5100）。"""
+    from src.domains.runtime.public import wechat_installation_unbound as _impl
+    return _impl(channel_type, raw)
+
+
 def _connected_ids() -> set:
     """Supervisor._channels 的 key 就是 installation_id（**本进程**真连上的渠道）。"""
     eng = _engine()
@@ -209,6 +215,7 @@ def im_installations(
             "connected_on": str(_local_instance_id() if inst_id in local_connected
                                 else lease_owners.get(inst_id, "")),
             "updated_at": str(updated or ""),
+            "unbound": _wechat_binding_incomplete(ctype, config),
         })
     return {"installations": out, "total": len(out)}
 

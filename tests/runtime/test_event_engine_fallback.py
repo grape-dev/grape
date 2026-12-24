@@ -35,7 +35,8 @@ def test_db(tmp_path, monkeypatch):
         runtime TEXT, skill TEXT, exit_code INTEGER,
         duration REAL, agent_logs TEXT,
         started_at TEXT, completed_at TEXT, created_at TEXT,
-        structured_output TEXT
+        structured_output TEXT,
+        scene_id TEXT DEFAULT ''
     );
     CREATE TABLE agent_tasks (
         id TEXT PRIMARY KEY,
@@ -71,6 +72,7 @@ def test_db(tmp_path, monkeypatch):
         id INTEGER PRIMARY KEY,
         device_name TEXT DEFAULT '',
         last_ip TEXT DEFAULT '',
+        name TEXT DEFAULT '',
         status TEXT DEFAULT 'active',
         scope TEXT DEFAULT 'global',
         owner_id TEXT DEFAULT '',
@@ -91,6 +93,20 @@ def test_db(tmp_path, monkeypatch):
     import src.domains.runtime.routes.events as _ev
     monkeypatch.setattr(_ev, "db", _conn, raising=False)
     monkeypatch.setattr(_ev, "db_lock", threading.Lock(), raising=False)
+    # #6831 重构后详情读库走 runtime_read（线程级连接，绕开模块 _rt_db），
+    # 直连 _conn 才能命中 fixture 临时库；否则读到全局 test_sessions.db → 404
+    import contextlib
+
+    @contextlib.contextmanager
+    def _fake_runtime_read(_proxy):
+        yield _conn.cursor()
+
+    monkeypatch.setattr(_ev, "runtime_read", _fake_runtime_read, raising=False)
+    # resolve_instance_id 内部走全局 session_manager.db_lock（read_all_any），
+    # 同线程持锁下会死锁（pytest-timeout 120s）；实例名精确解析非本文件被测面，
+    # 替身为 None → 走类型名回退即可
+    import src.domains.runtime.engine.instances as _inst
+    monkeypatch.setattr(_inst, "resolve_instance_id", lambda *_a, **_k: None)
 
     yield _conn
     _conn.close()
@@ -112,9 +128,10 @@ def _seed_runtime(conn, rid, name="opencode", device_name="master-002", ip="10.0
     conn.execute(
         "INSERT INTO agent_runtimes (id, credential_id, name, status, healthy) VALUES (?,?,?,?,1)",
         (rid, cred_id, name, "online"))
+    # #701 口径：engine_device 取 rc.name（凭据自定义名），fixture 同步 seed
     conn.execute(
-        "INSERT INTO runtime_credentials (id, device_name, last_ip, status) VALUES (?,?,?,?)",
-        (cred_id, device_name, ip, "active"))
+        "INSERT INTO runtime_credentials (id, device_name, name, last_ip, status) VALUES (?,?,?,?,?)",
+        (cred_id, device_name, device_name, ip, "active"))
     conn.commit()
 
 
@@ -138,7 +155,10 @@ def _detail(conn, monkeypatch, seq):
     from unittest.mock import patch
     from src.domains.runtime.routes.events import get_event_detail
     user = {"username": "test", "managed_repos": [RK]}
-    with patch("src.api.deps.check_repo_access", return_value=None):
+    with patch("src.api.deps.check_repo_access", return_value=None), \
+            patch("src.api.deps.guard_repo_read", return_value=None), \
+            patch("src.domains.runtime.routes.events._enforce_repo_session_read_scope",
+                  return_value=None):
         return get_event_detail(seq, user)
 
 

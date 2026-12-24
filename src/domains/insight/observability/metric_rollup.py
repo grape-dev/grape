@@ -58,6 +58,224 @@ ALL_METRICS = SUM_METRICS + RATE_METRICS + AVG_METRICS + P95_METRICS + GAUGE_MET
 
 DIM_GLOBAL = "global"
 
+WINDOW_TEN_MIN_SEC = 600
+HTTP_5XX_WINDOW_THRESHOLD = 1000
+LOCK_HOLD_OVER_THRESHOLD_S = 120.0
+LOCK_OVER_MIN_HITS = 3
+FALLBACK_LOOKBACK_SEC = 6 * 3600
+
+_LOCK_SAMPLES_PER_BUCKET = 5000
+
+_INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
+_LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}
+_HTTP5XX_BUCKETS: Dict[Tuple[str, str], List[float]] = {}
+
+
+def floor_ten_min(ts: datetime) -> datetime:
+    ts = ts.astimezone(timezone.utc)
+    return ts.replace(minute=(ts.minute // 10) * 10, second=0, microsecond=0)
+
+
+def _pct(values: List[float], q: float) -> float:
+    """分位数（与 overview._p95 同一「就近取序」口径，返回 0 而非 None）。"""
+    if not values:
+        return 0.0
+    vs = sorted(values)
+    idx = max(0, min(len(vs) - 1, int(round(q * (len(vs) - 1)))))
+    return round(vs[idx], 3)
+
+
+def record_lock_hold_sample(sample: Dict[str, Any]) -> None:
+    """看门狗采样默认 sink：按 10min 桶累加（不落库，flush 由告警轮驱动）。"""
+    ts = _dt(sample.get("ts"))
+    held = float(sample.get("held_s") or 0.0)
+    if ts is None or held <= 0:
+        return
+    key = (_iso(floor_ten_min(ts)), str(sample.get("owner") or "-"),
+           str(sample.get("service") or ""))
+    vals = _LOCK_BUCKETS.get(key)
+    if vals is None:
+        vals = []
+        _LOCK_BUCKETS[key] = vals
+    if len(vals) < _LOCK_SAMPLES_PER_BUCKET:
+        vals.append(held)
+
+
+def observe_http_5xx_total(total: float, now: Optional[datetime] = None,
+                           upstream: Optional[str] = None) -> None:
+    """记录某个上游进程的 5xx 计数器总量到所在桶（min/max 差分）。
+
+    每个进程只观测**自身** HTTP_REQUESTS_TOTAL，upstream 缺省取本进程服务标签；
+    各进程在同一 10min 桶内各写一行，窗口桶因此带上游维度（不再恒为单一进程）。
+    """
+    now = now or _now()
+    key = (_iso(floor_ten_min(now)), upstream or http_5xx_service())
+    slot = _HTTP5XX_BUCKETS.get(key)
+    v = float(total)
+    if slot is None:
+        _HTTP5XX_BUCKETS[key] = [v, v]
+        return
+    slot[0] = min(slot[0], v)
+    slot[1] = max(slot[1], v)
+
+
+def http_5xx_totals_now() -> Optional[float]:
+    """进程 HTTP 5xx 计数器当前总量（读 prometheus 私有结构，失败返回 None）。"""
+    try:
+        from src.domains.insight.observability import HTTP_REQUESTS_TOTAL
+        c5x = 0
+        for labels, counter in list(HTTP_REQUESTS_TOTAL._metrics.items()):
+            st = str(labels[2]) if len(labels) > 2 else ""
+            if st.startswith("5"):
+                c5x += counter._value.get()
+        return float(c5x)
+    except Exception as e:
+        log.debug(f"incident windows: http 5xx totals skipped: {e}")
+        return None
+
+
+def flush_closed_windows(now: Optional[datetime] = None) -> int:
+    """把已闭合（早于当前桶）的窗口桶聚合值落库；写失败丢弃该桶样本不抛出。
+
+    返回写入行数。只在告警求值轮里被调（IO 不在看门狗/持锁线程）。
+    """
+    now = now or _now()
+    cur = _iso(floor_ten_min(now))
+    rows: List[Tuple[str, str, str, str, int, float, float, int]] = []
+    closed_lock = [k for k in _LOCK_BUCKETS if k[0] < cur]
+    for key in closed_lock:
+        bucket, owner, service = key
+        vals = _LOCK_BUCKETS.pop(key)
+        rows.append((bucket, "lock_hold", owner, service, len(vals),
+                     _pct(vals, 0.95), _pct(vals, 0.99),
+                     sum(1 for v in vals if v >= LOCK_HOLD_OVER_THRESHOLD_S)))
+    closed_http = [k for k in _HTTP5XX_BUCKETS if k[0] < cur]
+    for key in closed_http:
+        bucket, upstream = key
+        slot = _HTTP5XX_BUCKETS.pop(key)
+        cnt = int(max(0.0, slot[1] - slot[0]))
+        rows.append((bucket, "http_5xx", "", upstream, cnt, 0.0, 0.0, 0))
+    if not rows:
+        return 0
+    from src.kernel.owner_db import db_pair
+    now_iso = _iso(now)
+    import uuid as _uuid
+    written = 0
+    try:
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            c = db.cursor()
+            for bucket, kind, owner, service, cnt, p95, p99, over in rows:
+                c.execute(
+                    "INSERT INTO grape_t_obs_incident_windows (id, bucket_start, kind, owner,"
+                    " service, cnt, p95, p99, over_cnt, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(bucket_start, kind, owner, service) DO UPDATE SET"
+                    " cnt=excluded.cnt, p95=excluded.p95, p99=excluded.p99,"
+                    " over_cnt=excluded.over_cnt, updated_at=excluded.updated_at",
+                    (_uuid.uuid4().hex, bucket, kind, owner, service, int(cnt),
+                     float(p95), float(p99), int(over), now_iso))
+                written += 1
+            db.commit()
+    except Exception as e:
+        log.warning(f"incident windows flush failed (dropped {len(rows)} rows): {e}")
+        return 0
+    return written
+
+
+def http_5xx_service() -> str:
+    """5xx 计数所在上游进程标签。
+
+    优先 ``GRAPE_SERVICE_NAME``（三库部署按角色注入 mgmt/event/worker/insight，
+    是网关上游的真实粒度）；未注入时回落 ``GRAPE_PROCESS_ROLE``（event 与 worker
+    同属 runtime，粒度较粗但仍有别于 insight），再缺省 mgmt。
+    """
+    try:
+        import os
+        return ((os.environ.get("GRAPE_SERVICE_NAME")
+                 or os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt")
+    except Exception:
+        return "mgmt"
+
+
+def sample_and_flush_http_5xx(now: Optional[datetime] = None) -> int:
+    """采样本进程 5xx 计数器并落库已闭合窗口桶（每个服务进程的周期上报入口）。
+
+    返回写入行数。worker/event 等不自带告警轮的进程靠它把自身 5xx 上报到
+    insight 的事故窗口表，使窗口桶覆盖网关后端的多进程上游。
+    """
+    total = http_5xx_totals_now()
+    if total is not None:
+        observe_http_5xx_total(total, now=now)
+    return flush_closed_windows(now=now)
+
+
+def lock_hold_windows(start: datetime, end: datetime, owner: str = "",
+                     service: str = "") -> List[Dict[str, Any]]:
+    """锁持有窗口桶查询：`[{bucket, owner, service, cnt, p95, p99, over_cnt}]`。
+
+    p95/p99 与看门狗日志同序列（同一批样本、同一分位数口径）。
+    """
+    from src.kernel.owner_db import db_pair
+    out: List[Dict[str, Any]] = []
+    try:
+        db, db_lock = db_pair("insight")
+        sql = ("SELECT bucket_start, owner, service, cnt, p95, p99, over_cnt"
+               f" FROM {_INCIDENT_WINDOWS_TABLE} WHERE kind='lock_hold'"
+               " AND bucket_start >= ? AND bucket_start <= ?")
+        params: List[Any] = [_iso(start), _iso(end)]
+        if owner:
+            sql += " AND owner=?"
+            params.append(str(owner))
+        if service:
+            sql += " AND service=?"
+            params.append(str(service))
+        sql += " ORDER BY bucket_start, owner, service"
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(params))
+            for b, o, s, cnt, p95, p99, over in c.fetchall():
+                out.append({"bucket": b, "owner": o, "service": s, "cnt": int(cnt or 0),
+                            "lock_hold_p95": round(float(p95 or 0), 3),
+                            "lock_hold_p99": round(float(p99 or 0), 3),
+                            "holds_over_threshold": int(over or 0)})
+    except Exception as e:
+        log.warning(f"incident windows lock query failed: {e}")
+    return out
+
+
+def http_5xx_windows(start: datetime, end: datetime,
+                     service: str = "") -> List[Dict[str, Any]]:
+    """网关 5xx 窗口桶查询：`[{bucket, service, cnt}]`（cnt = 该桶 5xx 计数）。"""
+    from src.kernel.owner_db import db_pair
+    out: List[Dict[str, Any]] = []
+    try:
+        db, db_lock = db_pair("insight")
+        sql = ("SELECT bucket_start, service, cnt"
+               f" FROM {_INCIDENT_WINDOWS_TABLE} WHERE kind='http_5xx'"
+               " AND bucket_start >= ? AND bucket_start <= ?")
+        params: List[Any] = [_iso(start), _iso(end)]
+        if service:
+            sql += " AND service=?"
+            params.append(str(service))
+        sql += " ORDER BY bucket_start"
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(params))
+            for b, s, cnt in c.fetchall():
+                out.append({"bucket": b, "service": s, "cnt": int(cnt or 0)})
+    except Exception as e:
+        log.warning(f"incident windows http query failed: {e}")
+    return out
+
+
+def reset_incident_accumulators() -> None:
+    """清空进程内累加器（测试用；生产不调用）。"""
+    _LOCK_BUCKETS.clear()
+    _HTTP5XX_BUCKETS.clear()
+
+
+
 #: 最近 N 个「任务/token 全 0」的分钟桶允许重算（Issue #4336：源抖动期间写死的 0
 #: 若永不重算，会长期冻结趋势）。只重算零值桶，正常有数据的桶不受影响。
 RECENT_RECOMPUTE_MINUTES = 5

@@ -1,19 +1,11 @@
-"""开发者指令解析：评论/消息里由用户显式下达的 done / cancel / resume。
+"""开发者指令解析：评论/消息里由用户显式下达的 done / cancel / resume。"""
 
-指令是用户对这单做出的决定，只能由用户显式表达。判定只认「整条文本就是指令」这一种
-形状——一条消息里只要还带着别的内容，它就是在跟人说话，从中推断意图会替用户把单结掉、
-把在跑的任务掐掉。解析与判定共用同一张表，避免两处口径漂移。
-"""
+import re
 
 _DEVELOPER_COMMANDS = {
     "/done": "done",
-    "确认完成": "done",
-    "任务完成": "done",
-    "完成任务": "done",
     "/cancel": "cancel",
-    "取消任务": "cancel",
     "/resume": "resume",
-    "恢复任务": "resume",
 }
 
 _DEVELOPER_COMMAND_ACTIONS = {
@@ -22,14 +14,43 @@ _DEVELOPER_COMMAND_ACTIONS = {
     "resume": "resume_task",
 }
 
+_REPORT_TITLE_MARKERS = ("[晨会]", "[纪要]")
+_REPORT_FIRST_LINE_RE = re.compile(r"^纪要\s*[:：]")
 
-def parse_developer_command(text: "str | None") -> str:
-    """把整条消息解析成指令（done/cancel/resume），不是指令时返回空串。
 
-    忽略大小写、首尾空白与句末标点；其余任何写法都不算命中。
+def _normalize_command_line(line: "str") -> str:
+    return str(line or "").strip().lower().rstrip("。.！!~～ \t")
+
+
+def parse_developer_command(text: "str | None", *,
+                            bot_usernames: "list[str] | tuple[str, ...] | set[str] | None" = None,
+                            require_mention: bool = False) -> str:
+    mentions = {f"@{str(u).strip().lower()}" for u in (bot_usernames or ()) if str(u).strip()}
+    for line in str(text or "").splitlines():
+        normalized = _normalize_command_line(line)
+        if not require_mention:
+            command = _DEVELOPER_COMMANDS.get(normalized, "")
+            if command:
+                return command
+        tokens = normalized.split()
+        if len(tokens) == 2 and tokens[0] in mentions:
+            command = _DEVELOPER_COMMANDS.get(tokens[1], "")
+            if command:
+                return command
+    return ""
+
+
+def is_report_comment(text: "str | None", issue_title: "str | None" = "") -> bool:
+    """汇报/纪要类评论不参与指令解析。
+
+    标题标记来自 Issue 台账（调用方先取标题），正文首行「纪要：」由作者显式声明。
+    两类正文都是状态罗列，不携带操作者意图，应交由普通事件派发。
     """
-    normalized = str(text or "").strip().lower().rstrip("。.！!~～\n\t ")
-    return _DEVELOPER_COMMANDS.get(normalized, "")
+    if any(marker in str(issue_title or "") for marker in _REPORT_TITLE_MARKERS):
+        return True
+    lines = str(text or "").splitlines()
+    first_line = lines[0] if lines else ""
+    return bool(_REPORT_FIRST_LINE_RE.match(first_line.strip()))
 
 
 def command_action(command: str) -> str:

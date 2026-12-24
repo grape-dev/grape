@@ -67,8 +67,9 @@ class FakeConfig:
     def settings(self):
         return dict(self._settings)
 
-    def save_target(self, target_key, enabled, sources):
-        target = TargetConfig(target_key=target_key, enabled=enabled, sources=list(sources))
+    def save_target(self, target_key, enabled, sources, base_branch=""):
+        target = TargetConfig(target_key=target_key, enabled=enabled, sources=list(sources),
+                              base_branch=base_branch)
         self.targets[target_key] = target
         return copy.deepcopy(target)
 
@@ -79,6 +80,7 @@ class FakeQueue:
         self.rows = {}
         self.schedules = {}
         self.publish_backoff = {}
+        self.publish_permanently_blocked = {}
 
     def upsert_pending(self, work, min_regeneration_interval=0.0):
         existing = next((r for r in self.rows.values()
@@ -163,11 +165,18 @@ class FakeQueue:
     def publish_next_retry_at(self, target_key):
         return float(self.publish_backoff.get(target_key, 0))
 
+    def publish_blocked(self, target_key):
+        return bool(self.publish_permanently_blocked.get(target_key, False))
+
     def record_publish_failure(self, target_key, delay_seconds, error=""):
         self.publish_backoff[target_key] = self.clock.now() + delay_seconds
 
+    def record_publish_permanent_failure(self, target_key, error=""):
+        self.publish_permanently_blocked[target_key] = True
+
     def clear_publish_failure(self, target_key):
         self.publish_backoff.pop(target_key, None)
+        self.publish_permanently_blocked.pop(target_key, None)
 
 
 class FakeSource:
@@ -312,6 +321,29 @@ def test_issue_flow_closes_loop():
     assert service.governance.inspect(TARGET) == 1
     assert len(service.queue.rows) == 1
 
+
+
+def test_publish_validation_error_blocks_retries():
+    from src.domains.grape_context.domain.errors import ValidationError
+
+    service, _ref, _snap = _service()
+    works = service.handle_webhook(
+        {"issue": {"number": 123}, "repository": {"full_name": "acme/demo"}}, "github")
+    assert service.evaluator.evaluate(works[0]) == "ready"
+    calls = []
+
+    def reject(target_key, change):
+        calls.append(target_key)
+        raise ValidationError("base branch does not exist: dev")
+
+    service.store.publish = reject
+    assert service.publisher.publish_batch(TARGET) is None
+    assert len(calls) == 1
+    assert service.queue.publish_blocked(TARGET)
+    assert service.publisher.publish_batch(TARGET) is None
+    assert len(calls) == 1
+    service.scheduler.run_once(now=service.clock.now(), target_key=TARGET)
+    assert len(calls) == 1
 
 
 def test_scheduler_scoped_scan_does_not_touch_other_target():

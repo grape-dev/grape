@@ -18,6 +18,7 @@
   },
   "name": "GitHub",
   "dialect": "github",
+  "pr_web_path": "pull",
   "host": "github.com",
   "issue_search": true,
   "branch_create_form": "refs_sha",

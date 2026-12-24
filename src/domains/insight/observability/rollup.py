@@ -67,10 +67,31 @@ def snapshot_runtimes() -> Dict[str, int]:
     except Exception as e:
         log.warning(f"obs snapshot_runtimes failed: {e}")
         return {"inserted": inserted}
+    from src.api.time_utils import normalize_event_time
+    prepared: List[tuple] = []
+    for rid, device, cpu, mem, disk, bw, health, status, last_seen in rows:
+        online = 0
+        try:
+            _ls = normalize_event_time(last_seen)
+            _d = datetime.fromisoformat(str(_ls).replace("Z", "+00:00")) if _ls else None
+            if _d is not None:
+                if _d.tzinfo is None:
+                    _d = _d.replace(tzinfo=timezone.utc)
+                online = 1 if (now - _d).total_seconds() <= ONLINE_WINDOW_SEC else 0
+        except Exception:
+            online = 0
+        try:
+            prepared.append(
+                (int(rid), device or "", now_iso,
+                 float(cpu or 0), float(mem or 0), float(disk or 0),
+                 float(bw or 0), int(health or 0), status or "", int(online))
+            )
+        except Exception:
+            continue
     try:
         with db_lock:
             c = db.cursor()
-            for rid, device, cpu, mem, disk, bw, health, status, last_seen in rows:
+            for params in prepared:
                 try:
                     # 在线信号（SLO 可用率）：采样时刻心跳是否新鲜。时间口径按 UTC 解析，
                     # 解析不出/过期 → 0（"没证据在线"就不算在线，不自造 1）。
@@ -89,9 +110,7 @@ def snapshot_runtimes() -> Dict[str, int]:
                         "INSERT INTO obs_runtime_samples (runtime_id, device_name, sampled_at,"
                         " cpu_percent, memory_percent, disk_percent, bandwidth_percent,"
                         " health_score, status, online) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        (int(rid), device or "", now_iso,
-                         float(cpu or 0), float(mem or 0), float(disk or 0),
-                         float(bw or 0), int(health or 0), status or "", int(online)))
+                        params)
                     inserted += 1
                 except Exception:
                     pass

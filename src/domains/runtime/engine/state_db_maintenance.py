@@ -574,6 +574,11 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(codearts_tasks_metrics_snapshot())
     except Exception:
         pass
+    try:
+        from src.domains.runtime.engine.opencode_state_maintenance import metrics_snapshot
+        snapshot.update(metrics_snapshot())
+    except Exception as e:
+        log.warning(f"opencode state.db metrics snapshot failed: {e}")
     # Issue #6887：进程 orphan 巡检最近一轮计数（removed/kept/escalated/failed）。
     # 回收是 per-host 行为，只能靠 per-host 序列定位；同 #5370 走心跳落库。
     try:

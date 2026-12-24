@@ -584,6 +584,49 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "", created_by: str = "")
             return 0
 
 
+def count_scene_scopes(repo_key: str = "", q: str = "", created_by: str = "",
+                       mine: str = "") -> dict:
+    if not repo_key:
+        return {"total": 0}
+    db, lock = _db()
+    cols = _get_scene_columns()
+    q_where, q_params = _scene_search_where(q, cols, "")
+    has_cb = "created_by" in cols
+    scope_user = created_by or mine
+    with lock:
+        c = db.cursor()
+        try:
+            if has_cb and scope_user:
+                c.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN created_by=? THEN 1 ELSE 0 END), 0) "
+                    "FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([scope_user, repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = int(row[1] or 0) if row else 0
+            else:
+                c.execute(
+                    "SELECT COUNT(*) FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = base
+        except Exception as e:
+            log.warning(f"count_scene_scopes failed: {e}")
+            if created_by:
+                return {"total": 0, "all_total": 0}
+            if mine:
+                return {"total": 0, "mine_total": 0}
+            return {"total": 0}
+    if created_by:
+        return {"total": scoped, "all_total": base}
+    if mine:
+        return {"total": base, "mine_total": scoped}
+    return {"total": base}
+
+
 def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
                q: str = "", sort: str = "id", minimal: bool = False,
                created_by: str = "") -> list[dict]:
@@ -1453,6 +1496,40 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
     return out
 
 
+def _warn_scene_work_branch_missing(scene_id: str, repo_key: str, nodes: list) -> None:
+    """Issue #7005：场景注册期 work_branch 缺失告警。
+
+    含 coding/qa 节点的场景派发 Issue 域任务时依赖场景声明基线（#6419 不变量：
+    绝不静默回退仓库默认分支）；注册期 advanced_options 无 work_branch 会在运行时
+    落到「双缺失 → repo_default」留痕支。注册期只告警不拒绝——存量无基线场景
+    依赖该回落路径，阻断注册会造成不可回滚的破坏；补配置由人工决策。
+    """
+    try:
+        roles = {node_role(n) for n in nodes if isinstance(n, dict)}
+        if not roles & {"coding", "qa"}:
+            return
+        db, lock = _db()
+        with lock:
+            row = db.execute(
+                "SELECT advanced_options FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND repo_key=? LIMIT 1",
+                (scene_id, repo_key),
+            ).fetchone()
+        opts = {}
+        try:
+            opts = json.loads((row[0] if row else "") or "{}")
+        except Exception:
+            opts = {}
+        if not str((opts or {}).get("work_branch") or "").strip():
+            log.warning(
+                f"scene registration: scene '{scene_id}' has coding/qa nodes but no "
+                f"work_branch in advanced_options (repo={repo_key}); Issue-domain "
+                f"tasks will record work_branch_source=repo_default — configure a "
+                f"baseline to keep #6419 invariant")
+    except Exception as exc:
+        log.debug(f"scene registration work_branch check skipped: {exc}")
+
+
 def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
@@ -1487,6 +1564,7 @@ def create_custom_scene(scene_id: str, name: str, description: str,
             _try_set_linked_repos(c, existing[0], linked_repos_json)
             db.commit()
             invalidate_scene_cache(scene_id, repo_key)
+            _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
             return existing[0]
         # Insert new record
         c.execute(
@@ -1502,6 +1580,7 @@ def create_custom_scene(scene_id: str, name: str, description: str,
         _try_set_linked_repos(c, new_id, linked_repos_json)
         db.commit()
         invalidate_scene_cache(scene_id, repo_key)
+        _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
         return new_id
 
 

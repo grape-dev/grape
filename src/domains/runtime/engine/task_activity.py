@@ -320,6 +320,37 @@ def collect_task_timestamps(cursor, task_ids, *, tool_types=None, progress_types
     return out
 
 
+def last_effective_progress_epoch(cursor, task_id, types=None) -> float | None:
+    from src.domains.runtime.engine import liveness
+    return _latest_epoch_of(cursor, task_id,
+                            types or liveness.EFFECTIVE_PROGRESS_EVENT_TYPES)
+
+
+def completed_pipeline_nodes(cursor, repo_key, issue_id, event_seq) -> list:
+    _issue = str(issue_id or "").strip()
+    if not _issue:
+        return []
+    try:
+        rows = cursor.execute(
+            "SELECT agent_type, status FROM events "
+            "WHERE repo_key=? AND issue_id=? AND (? IS NULL OR seq < ?) "
+            "ORDER BY seq",
+            (str(repo_key or ""), _issue,
+             event_seq if event_seq is not None else None,
+             event_seq if event_seq is not None else None)).fetchall()
+    except Exception:
+        return []
+    nodes = []
+    for _agent, _status in rows or []:
+        _agent = str(_agent or "").strip()
+        if not _agent or _agent in nodes:
+            continue
+        if str(_status or "").lower() not in ("completed", "success", "done"):
+            continue
+        nodes.append(_agent)
+    return nodes
+
+
 def _tool_input_fingerprint(tool, input_json) -> str:
     import hashlib
     import json as _json

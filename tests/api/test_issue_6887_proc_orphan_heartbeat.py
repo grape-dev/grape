@@ -49,7 +49,15 @@ def rt_db(monkeypatch):
         proc_orphan_removed_total INT DEFAULT 0,
         proc_orphan_kept_total INT DEFAULT 0,
         proc_orphan_escalated_total INT DEFAULT 0,
-        proc_orphan_failed_total INT DEFAULT 0
+        proc_orphan_failed_total INT DEFAULT 0,
+        opencode_state_db_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_wal_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_total_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_growth_bytes DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_counts TEXT DEFAULT '',
+        opencode_state_db_bytes_freed_total DOUBLE DEFAULT 0,
+        opencode_state_db_cleanup_failed_total INT DEFAULT 0,
+        probe_failure_reason_counts TEXT DEFAULT ''
     );
     """)
     c.execute(

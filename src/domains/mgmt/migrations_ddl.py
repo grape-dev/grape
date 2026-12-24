@@ -90,9 +90,6 @@ INSERT_IGNORE_SCENE_SKILL_REF = "INSERT OR IGNORE INTO scene_skill_ref (scene_id
 SELECT_ADMIN_ACCOUNTS = "SELECT COUNT(*) FROM admin_accounts"
 INSERT_ADMIN_ACCOUNTS = "INSERT INTO admin_accounts (username, password_hash, is_super, token_version) VALUES (?,?,1,0)"
 
-# ── 自 db_setup._rebuild_organization_text_pk() 下沉 ─────────────────
-ALTER_ORGANIZATION = "ALTER TABLE organization RENAME TO "
-
 # ── 自 db_setup._fn_rebuild_grape_t_patrol_findings_unique() 下沉 ────
 ALTER_GRAPE_T_PATROL_FINDINGS = "ALTER TABLE grape_t_patrol_findings RENAME TO grape_t_patrol_findings_old"
 INSERT_GRAPE_T_PATROL_FINDINGS = "INSERT INTO grape_t_patrol_findings SELECT * FROM grape_t_patrol_findings_old"
@@ -364,9 +361,8 @@ SQL_USER_CREDENTIALS = (
 # 静态扫描按路径把它们算成 api 消费 mgmt 表。搬到归属域后 SQL 与表同处一个模块；
 # 执行顺序仍由 db_setup 的迁移编排保证（本模块不含执行逻辑）。
 
-def organization_insert_from(old_table: str, names: str, sel: str) -> str:
-    """organization 文本重建后从旧表搬数据（列名/选择表达式由调用方按列清单生成）。"""
-    return f"INSERT INTO organization ({names}) SELECT {sel} FROM {old_table}"
+# （organization 文本重建的 SQL 由 UuidPkMigration 按列声明生成，
+#  本模块只放静态 DDL/DML 常量与拼装函数。）
 
 
 def login_whitelist_clear_null_literal(col: str) -> str:

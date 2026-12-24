@@ -2223,6 +2223,14 @@ async def patrol_loop():
                     await asyncio.to_thread(reclaim_stale_claimings)
                 except Exception as e:
                     log.warning(f"[patrol] claiming recycle failed: {e}")
+                try:
+                    from src.domains.runtime.issues_center import (
+                        reconcile_done_stage_inconsistency)
+                    _healed = await asyncio.to_thread(reconcile_done_stage_inconsistency)
+                    if _healed:
+                        log.info(f"[patrol] done-stage reconcile: healed {_healed}")
+                except Exception as e:
+                    log.warning(f"[patrol] done-stage reconcile failed: {e}")
                 if rc["compensate_enabled"]:
                     # Phase 2（D20 责任链）：补偿执行者独立模块，懒加载（开关关=零 import 开销）
                     try:

@@ -280,6 +280,15 @@
       ]
     },
     {
+      "operationId": "gitrepo_pulls_materialize",
+      "method": "post",
+      "path": "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
+      "command": "grape git-repo pulls materialize",
+      "sources": [
+        "issue-6807"
+      ]
+    },
+    {
       "operationId": "gitrepo_pulls_list",
       "method": "get",
       "path": "/api/git-repo/{owner}/{repo}/pulls",

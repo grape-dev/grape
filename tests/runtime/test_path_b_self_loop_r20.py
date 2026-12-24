@@ -34,10 +34,17 @@ class TestCheckDeveloperCommand:
         from src.domains.runtime.developer_commands import parse_developer_command
         assert parse_developer_command("/resume") == "resume"
 
-    def test_chinese_done(self):
+    def test_chinese_natural_language_is_not_a_command(self):
+        """中文状态描述不是指令：纪要正文会把它当状态罗列写出来。"""
         from src.domains.runtime.developer_commands import parse_developer_command
-        assert parse_developer_command("完成任务") == "done"
-        assert parse_developer_command("确认完成") == "done"
+        for _text in ("完成任务", "确认完成", "任务完成",
+                      "纪要：\n- T-11 任务完成\n- T-10 完成任务"):
+            assert parse_developer_command(_text) == "", _text
+
+    def test_command_token_on_its_own_line(self):
+        from src.domains.runtime.developer_commands import parse_developer_command
+        assert parse_developer_command("补充说明\n/done") == "done"
+        assert parse_developer_command("please\n/cancel\nthanks") == "cancel"
 
     def test_no_command(self):
         from src.domains.runtime.developer_commands import parse_developer_command
@@ -52,7 +59,7 @@ class TestCheckDeveloperCommand:
         """指令→动作名只此一份：每条指令都有动作，未知指令没有。"""
         from src.domains.runtime.developer_commands import (
             command_action, parse_developer_command)
-        for _text in ("/done", "确认完成", "/cancel", "取消任务", "/resume", "恢复任务"):
+        for _text in ("/done", "/cancel", "/resume"):
             assert command_action(parse_developer_command(_text)), _text
         assert command_action("") == ""
         assert command_action("nonsense") == ""

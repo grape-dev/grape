@@ -558,6 +558,20 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
   `_pagination.changed_files` 为 `null` 只表示「该单页不足以判定总数」（如 GitHub 形态 120 文件 PR：
   第 1 页满页、第 2 页仅 20 条），此时总数以 `pulls get.changed_files`（翻页拉全后的计数）为准。
 
+### POST /api/git-repo/{owner}/{repo}/pulls/{number}/materialize
+> CLI：`grape git-repo pulls materialize --owner {owner} --repo {repo} --number {number} --sha {head.sha} --dir {path}`（operation_id=`gitrepo_pulls_materialize`）。
+
+**Query 参数**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `sha` | string | 否 | PR head sha；空 = 按 `pulls get` 当前 head 解析 |
+| `dir` | string | ✅ | 目标目录（服务端绝对路径，须在工作区/临时目录或 `GRAPE_MATERIALIZE_ROOTS` 内） |
+
+**返回（200）**：`{ok, sha, dir, files, bytes, content_digest, skipped, content_verified, measured_sha, live_head_sha, head_drift, reason}`。
+
+每个落盘文件的内容按 git blob 对象 id 校验，必须等于树条目 sha；`content_verified` 表示全部条目都已落盘且无跳过（submodule/commit 条目计入 `skipped`）。未通过内容度量的树返回 **409**（`materialize_failed`）。`sha` 参数与实时 `pulls get` head 不一致时 `head_drift=true` 并回带 `live_head_sha`。`dir` 为空/相对路径返回 **422**（`materialize_dir_invalid`），不在允许根内返回 **403**（`materialize_dir_outside_roots`）。
+
 ---
 
 ## 10. 复盘素材聚合（Issue #5416）

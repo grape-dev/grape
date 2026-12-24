@@ -76,3 +76,4 @@ cp configs/global-bot-token.example.json configs/global-bot-token.json
 ## 运行时开关（环境变量）
 
 - `GRAPE_DISPATCH_SCENE_STRICT`（默认 `0`，即关闭）：设为 `1` 后，当 issue 解析出的场景未在所属仓库应用时，派发直接失败并给出可读原因，不再广播。仅覆盖 legacy 派发路径，plugin/事件驱动派发不受影响。建议在存量脏场景绑定清理完成后再打开。
+- `GRAPE_SCENE_SCOPE_ON_ERROR`（默认空，即 `deny`）：技能 scope 查询异常（`source=db_error`）的兜底策略。设为 `allow` 时，未显式传 `on_error` 的入口（保存预检/audit 等）在 DB 故障期也按放行处理并记日志 + 计数。**仅作 DB 故障期兜底**：派发入口（`scene_targets._node_scope_check`）已对 db_lock 锁超时类瞬时异常自动降级放行（`on_transient="allow"`，Issue #6795），真实 scope 冲突与非瞬时故障仍 deny；此开关影响进程内全部入口，故障恢复后应关闭。计数器 `grape_scene_skill_scope_db_error_total{policy}` 可在 `/metrics` 观察（告警规则 `GrapeSceneSkillScopeDbErrorHigh`，见 `deploy/alerts.yml`）。
