@@ -822,3 +822,120 @@ def test_subgroup_routing_cache_max_entries_env(monkeypatch):
                  "query_string": b"", "headers": []}
         assert subgroup_routing._repo_params_allowed(child, scope) is True
     assert len(subgroup_routing._PATH_DECISIONS) <= 2
+def test_subgroup_routing_ordinary_repo_paths_skip_managed_lookup(monkeypatch):
+    from src.api import git_repo_api
+    from src.domains.runtime.routes import issues
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    calls = []
+
+    def failing(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        raise AssertionError("managed_repos lookup on ordinary repo path")
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
+
+    def winner(routes, path):
+        scope = {
+            "type": "http", "method": "GET", "path": path,
+            "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": [],
+        }
+        for route in routes:
+            match, child = route.matches(scope)
+            if match.name == "FULL":
+                return (
+                    getattr(getattr(route, "endpoint", None), "__name__", None),
+                    child.get("path_params"),
+                )
+        return None, None
+
+    assert winner(issues.router.routes, "/api/issues/owner/repo") == (
+        "list_repo_issues", {"owner": "owner", "repo": "repo"},
+    )
+    assert winner(issues.router.routes, "/api/issues/owner/repo/7") == (
+        "get_issue_detail", {"owner": "owner", "repo": "repo", "number": "7"},
+    )
+    winner(git_repo_api.router.routes, "/api/git-repo/owner/repo/issues/7")
+    assert calls == []
+
+
+def test_subgroup_routing_cache_bounded_and_lookup_outside_lock(monkeypatch):
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    lock_free = []
+
+    def related(candidate, raw_path):
+        acquired = subgroup_routing._PATH_DECISIONS_LOCK.acquire(blocking=False)
+        lock_free.append(acquired)
+        if acquired:
+            subgroup_routing._PATH_DECISIONS_LOCK.release()
+        return frozenset({candidate})
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", related)
+    subgroup_routing._PATH_DECISIONS.clear()
+    child = {"path_params": {"owner": "group/sub", "repo": "repo"}}
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_MAX_ENTRIES", "32")
+    limit = 32
+
+    def label(index):
+        chars = []
+        while index:
+            index, rem = divmod(index - 1, 26)
+            chars.append(chr(97 + rem))
+        return "".join(reversed(chars)) or "a"
+
+    try:
+        for index in range(1, limit * 2 + 1):
+            scope = {
+                "path": f"/api/issues/group/sub/repo/issues/{label(index)}",
+                "query_string": b"", "headers": [],
+            }
+            assert subgroup_routing._repo_params_allowed(child, scope) is True
+        assert len(subgroup_routing._PATH_DECISIONS) <= limit
+        assert lock_free and all(lock_free)
+    finally:
+        subgroup_routing._PATH_DECISIONS.clear()
+
+
+def test_subgroup_routing_ordinary_request_throughput(monkeypatch):
+    from src.domains.runtime.routes import issues
+    import src.kernel.subgroup_routing as subgroup_routing
+    import time
+
+    def failing(candidate, raw_path):
+        raise AssertionError("managed_repos lookup on ordinary repo path")
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
+    routes = issues.router.routes
+    paths = (
+        "/api/issues/owner/repo",
+        "/api/issues/owner/repo/7",
+    )
+    iterations = 200
+    latencies = []
+    start = time.perf_counter()
+    for index in range(iterations):
+        path = paths[index % len(paths)]
+        scope = {
+            "type": "http", "method": "GET", "path": path,
+            "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": [],
+        }
+        t0 = time.perf_counter()
+        matched = None
+        for route in routes:
+            match, _child = route.matches(scope)
+            if match.name == "FULL":
+                matched = route
+                break
+        latencies.append((time.perf_counter() - t0) * 1000)
+        assert matched is not None
+    elapsed = time.perf_counter() - start
+    latencies.sort()
+    p95 = latencies[int(len(latencies) * 0.95) - 1]
+    assert iterations / elapsed >= 50
+    assert p95 < 200
+
+
