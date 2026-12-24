@@ -1,16 +1,12 @@
 """Issue #7865：一期慢接口治理（dashboard / obs overview / alerts / slo）回归。"""
-import os
-import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-
-from src.domains.insight.observability import alerts as AL  # noqa: E402
-from src.domains.insight.observability import metric_rollup as MR  # noqa: E402
-from src.domains.insight.observability import overview as OV  # noqa: E402
-from src.domains.insight.observability import slo as SLO  # noqa: E402
+from src.domains.insight.observability import alerts as AL
+from src.domains.insight.observability import metric_rollup as MR
+from src.domains.insight.observability import overview as OV
+from src.domains.insight.observability import slo as SLO
 
 
 def _iso(dt):
@@ -116,6 +112,47 @@ def test_overview_usage_aggregates_by_model_and_bucket():
             db.commit()
 
 
+def test_overview_usage_preserves_second_precision():
+    from src.kernel.session_manager import db, db_lock
+    repo = "gitcode:org/7865-sec"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM obs_llm_usage WHERE repo_key=?", (repo,))
+        rows = [
+            ("t_7865s_a:1", "t_7865s_a", "2026-12-24T10:00:45.123456+00:00", 100),
+            ("t_7865s_b:1", "t_7865s_b", "2026-12-24 10:00:47", 200),
+        ]
+        for dedup, tid, ts, tokens in rows:
+            c.execute(
+                "INSERT INTO obs_llm_usage (dedup_key, task_id, seq, turn, source, repo_key,"
+                " model_key, input_tokens, output_tokens, created_at, updated_at)"
+                " VALUES (?,?,1,0,'hermes',?,?,?,0,?,?)",
+                (dedup, tid, repo, "glm-5.3", tokens, ts, ts))
+        db.commit()
+    try:
+        got = OV._fetch_usage([repo])
+        by_ts = {r["created_at"]: r["input_tokens"] for r in got}
+        assert by_ts == {
+            "2026-12-24T10:00:45.123456+00:00": 100,
+            "2026-12-24 10:00:47": 200,
+        }, got
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM obs_llm_usage WHERE repo_key=?", (repo,))
+            db.commit()
+
+
+def test_slo_list_summaries_global_scope_with_repo_keeps_repo_dim():
+    SLO.create_slo("__t7865_gs", SLO.SLI_SUCCESS, scope_type="repo",
+                   scope_key="org/7865-gs-repo", target=0.99, window_days=30)
+    try:
+        out = SLO.list_summaries(global_scope=True, repo="org/7865-gs-repo")
+        hit = [s for s in out if s["name"] == "__t7865_gs"]
+        assert hit and hit[0]["dim_keys"] == ["repo:gitcode:org/7865-gs-repo"], hit
+    finally:
+        _clean_tasks()
+
+
 def test_slo_list_series_query_decoupled_from_slo_count(monkeypatch):
     from src.kernel.session_manager import db, db_lock
     uid = 7865
@@ -137,11 +174,20 @@ def test_slo_list_series_query_decoupled_from_slo_count(monkeypatch):
         return orig(*a, **k)
 
     monkeypatch.setattr(MR, "series", _spy)
+    visible_calls = {"n": 0}
+    orig_visible = OV.visible_repo_keys
+
+    def _visible_spy(user):
+        visible_calls["n"] += 1
+        return orig_visible(user)
+
+    monkeypatch.setattr(OV, "visible_repo_keys", _visible_spy)
     user = {"id": uid, "username": "u7865", "org_id": 0}
     try:
         out = SLO.list_summaries(user=user, repo="org/7865-slo")
         assert len(out) >= 6
         assert calls["n"] == 1, calls
+        assert visible_calls["n"] == 1, visible_calls
         assert all(s["dim_keys"] == [f"repo:{repo}"] for s in out)
     finally:
         with db_lock:
