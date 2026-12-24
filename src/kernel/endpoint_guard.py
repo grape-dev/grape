@@ -16,7 +16,6 @@ Contract:
 from __future__ import annotations
 
 import ipaddress
-import os
 import socket
 import urllib.error
 import urllib.request
@@ -81,24 +80,7 @@ class EndpointGuardError(ValueError):
         super().__init__(f"{self.code}: {self.message}")
 
 
-def _http_opt_in() -> bool:
-    raw = os.environ.get("GRAPE_ALLOW_INSECURE_HTTP", "")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 PRIVATE_PROVIDER_ENDPOINT_ENV = "GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT"
-
-
-def _private_provider_opt_in() -> bool:
-    """Explicit opt-in for cluster-internal sandbox-provider endpoints.
-
-    Provider endpoints are admin-configured and consumed only by workers; the
-    deployment design documents ``Worker -> Cube: internal ELB/NodePort``. A
-    deployment that owns the worker network may therefore allow literal
-    private addresses. Default off: the strict public-HTTPS policy stands.
-    """
-    raw = os.environ.get(PRIVATE_PROVIDER_ENDPOINT_ENV, "")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ip_is_public(addr) -> bool:
@@ -160,7 +142,7 @@ def validate_endpoint_url(url: str, *, allow_http: bool = True,
         raise EndpointGuardError(
             CODE_SCHEME,
             f"endpoint scheme {shown!r} is not allowed; use https")
-    if scheme == "http" and not (allow_http or _http_opt_in()):
+    if scheme == "http" and not allow_http:
         raise EndpointGuardError(
             CODE_SCHEME,
             "http endpoints are disabled; use https or opt in explicitly")
@@ -181,16 +163,6 @@ def validate_endpoint_url(url: str, *, allow_http: bool = True,
     return raw
 
 
-def _literal_private_host(url: str) -> bool:
-    """请求地址是否为字面私网/回环 IP（存量内网 Provider 的常见形态）。"""
-    try:
-        _host = urlsplit(str(url or "")).hostname or ""
-    except ValueError:
-        return False
-    _addr = _parse_ip(_host)
-    return bool(_addr is not None and not _ip_is_public(_addr))
-
-
 def validate_provider_endpoint_url(url: str, *, allow_http: bool = True) -> str:
     """Validate a sandbox-provider endpoint (admin-configured, worker-consumed).
 
@@ -198,9 +170,8 @@ def validate_provider_endpoint_url(url: str, *, allow_http: bool = True) -> str:
     public hosts, ``http`` and ``https`` all accepted without env flags, so
     existing internal HTTP Provider deployments keep working after upgrade.
     Structural checks stay (scheme http/https, host required, no userinfo,
-    valid port). ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` /
-    ``GRAPE_ALLOW_INSECURE_HTTP`` are retained as legacy no-ops for provider
-    endpoints.
+    valid port). Legacy ``GRAPE_ALLOW_INSECURE_HTTP`` /
+    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` are accepted as harmless no-ops.
     """
     return validate_endpoint_url(url, allow_http=allow_http, require_public=False)
 
