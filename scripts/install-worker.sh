@@ -293,9 +293,10 @@ regex_escape_path() {
 # 由 own_agent_patterns 的共享段单独给出，命中后必须再按进程工作目录收窄（见 own_agent_pids）。
 # 解释器自报的候选，每行 `<inside|shared><TAB><路径>`：
 #   inside = 落在实例目录内；shared = 落在实例目录外的 macOS app bundle（re-exec 后的
-#   argv[0]，机器级共享）。自报是判活唯一的信息源，失败必须留痕（含退出码）再降级——
-#   静默退回 venv 单候选正是 #6503「空匹配判未启动」的复现路径。告警走 stderr：本函数
-#   stdout 就是候选表本身。
+#   argv[0]，机器级共享）。自报路径本身即 app bundle（不仅是 framework bin 推导目标）时
+#   它也是 re-exec 后的 argv[0]，必须直接归入共享段，否则自报退化成空集。
+#   自报是判活唯一的信息源，失败必须留痕（含退出码）再降级——静默退回 venv 单候选正是
+#   #6503「空匹配判未启动」的复现路径。告警走 stderr：本函数 stdout 就是候选表本身。
 _interpreter_argv0_paths() {
   local _err _out _rc=0
   [ -x "$VENV/bin/python" ] || return 0
@@ -303,15 +304,26 @@ _interpreter_argv0_paths() {
   _out="$("$VENV/bin/python" - "$INSTALL_DIR" 2>"$_err" <<'PY'
 import os, sys
 root = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip(os.sep)
+
+
+def _bundle_of(path):
+    # macOS app bundle 内的 re-exec 二进制本身就是 argv[0]；只有 framework bin
+    # （<root>/Versions/<v>/bin/python）才向同版本 Resources/Python.app 推导。
+    if path.endswith(os.sep + os.path.join("Python.app", "Contents", "MacOS", "Python")):
+        return [path]
+    return [os.path.join(os.path.dirname(os.path.dirname(path)),
+                         "Resources", "Python.app", "Contents", "MacOS", "Python")]
+
+
 cands = []
 for base in (sys.executable, getattr(sys, "_base_executable", None) or ""):
     if not base:
         continue
     real = os.path.realpath(base)
-    # macOS framework 布局：<root>/Versions/<v>/{bin,Resources/Python.app/Contents/MacOS}
-    bundle = os.path.join(os.path.dirname(os.path.dirname(real)),
-                          "Resources", "Python.app", "Contents", "MacOS", "Python")
-    cands += [("inside", base), ("inside", real), ("shared", bundle)]
+    cands += [("inside", base), ("inside", real)]
+    for path in (base, real):
+        for bundle in _bundle_of(path):
+            cands.append(("shared", bundle))
 keep = []
 for kind, cand in cands:
     if not os.path.exists(cand):
@@ -347,7 +359,7 @@ _pat_add() {
 #   实例段 = venv 解释器路径 + 自报的、落在实例目录内的真实路径，可直接交给 pgrep/pkill；
 #   共享段 = 机器级共享的 macOS app bundle（re-exec 后的 argv[0]，无候选时为空行）。
 # 一次自报同时拼出两段，两条判据不会来自不同次解释器自报。
-own_agent_patterns() {
+_own_agent_patterns_init() {
   local _inside _shared="" _kind _cand
   _inside="$(regex_escape_path "$VENV/bin/python")"
   while read -r _kind _cand; do
@@ -359,9 +371,18 @@ own_agent_patterns() {
   done <<EOF
 $(_interpreter_argv0_paths)
 EOF
-  printf '%s\n' "$_inside"
-  printf '%s\n' "$_shared"
+  OWN_AGENT_INSIDE="$_inside"
+  OWN_AGENT_SHARED="$_shared"
+  _OWN_AGENT_PAT_LOADED=1
 }
+own_agent_patterns() {
+  [ -n "${_OWN_AGENT_PAT_LOADED:-}" ] || _own_agent_patterns_init
+  printf '%s\n' "$OWN_AGENT_INSIDE"
+  printf '%s\n' "$OWN_AGENT_SHARED"
+}
+# 候选只取决于 VENV/INSTALL_DIR，进程生命周期内不变：顶层算一次后子 shell 继承，避免
+# 每次判活/停进程都重新 fork 解释器（stop 与轮询原先最坏十余次冷启动）。
+_own_agent_patterns_init
 if [ -z "${WORKER_INSTANCE_KEY:-}" ]; then
   # cksum 十进制短哈希：POSIX 可用、跨主机稳定；沙箱已按凭据目录隔离，键叠加 CRED_KEY
   if [ "$CRED_TYPE" = "sandbox" ]; then
@@ -546,10 +567,12 @@ _kill_pids_matching() {
     kill "-$_ksig" "$_kp" 2>/dev/null || true
   done
 }
-# 按 PID 表杀本实例 agent：共享解释器的命中已按实例工作目录收窄，不能再交给模式匹配
+# 按 PID 表杀本实例 agent：共享解释器的命中已按实例工作目录收窄，不能再交给模式匹配。
+# 接收调用方快照，避免同一次 stop 里重复扫描与重算候选。
 _kill_own_agent_pids() {
   local _ksig="${1:-TERM}" _kp
-  for _kp in $(own_agent_pids); do
+  shift || true
+  for _kp in "$@"; do
     [ "$_kp" = "$$" ] && continue
     [ "$_kp" = "$PPID" ] && continue
     kill "-$_ksig" "$_kp" 2>/dev/null || true
@@ -568,35 +591,52 @@ stop_own_worker() {
   _stop_pidfile "$AGENT_PIDFILE"
   _stop_pidfile "$DAEMON_PIDFILE"
   # ③ 兜底：本实例解释器命令行（venv 路径 + 真实 argv[0]）+ 模块右边界；
-  #    共享解释器的命中已在 own_agent_pids 内按实例工作目录收窄
-  _kill_own_agent_pids TERM
+  #    共享解释器的命中已在 own_agent_pids 内按实例工作目录收窄。
+  #    一次 PID 快照复用于 TERM/KILL 两轮，不在一次停止内重复 fork 解释器与全进程扫描。
+  local _own_pids _still _kp
+  _own_pids="$(own_agent_pids | tr '\n' ' ')"
+  if [ -n "$_own_pids" ]; then
+    _kill_own_agent_pids TERM $_own_pids
+  fi
   _start_pat="$(regex_escape_path "$START_SCRIPT")"
   _kill_pids_matching "$_start_pat"
-  if [ -n "$(own_agent_pids)" ]; then
-    sleep 2
-    _kill_own_agent_pids KILL
+  if [ -n "$_own_pids" ]; then
+    _still=""
+    for _kp in $_own_pids; do
+      if kill -0 "$_kp" 2>/dev/null; then _still="$_still $_kp"; fi
+    done
+    if [ -n "$_still" ]; then
+      sleep 2
+      _kill_own_agent_pids KILL $_still
+    fi
   fi
   sleep 1
 }
 # 进程工作目录：共享解释器命中的限域判据。Linux 走 /proc；BSD/macOS 无 /proc，用 lsof
-# 的 cwd 记录。取不到（他用户进程 / 无 lsof）返回空串，调用方按「不是本实例」处理。
+# 的 cwd 记录。三态：返回 0 并打印目录 = 已知；返回非 0 = 取不到（他用户进程 / 无 lsof /
+# 目录已删除），调用方不得当作「非本实例」静默丢弃，须按「未知」留痕。
 proc_cwd() {
-  local _pid="${1:-}"
-  [ -n "$_pid" ] || return 0
+  local _pid="${1:-}" _cwd=""
+  [ -n "$_pid" ] || return 1
   if [ -L "/proc/$_pid/cwd" ]; then
-    readlink "/proc/$_pid/cwd" 2>/dev/null || true
+    _cwd="$(readlink "/proc/$_pid/cwd" 2>/dev/null)" || return 1
+    [ -n "$_cwd" ] || return 1
+    printf '%s\n' "$_cwd"
     return 0
   fi
-  lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true
+  _cwd="$(lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)"
+  [ -n "$_cwd" ] || return 1
+  printf '%s\n' "$_cwd"
 }
 # 本实例存活的 agent 主进程 PID（限域判活）
 # 实例目录内的解释器路径直接作判据；机器级共享解释器（macOS framework app bundle）同机
 # 多实例共用同一个二进制，命中后必须再按进程工作目录收窄到 INSTALL_DIR——否则用同一
 # framework Python 的另一实例 agent 会被认成本实例（判活假阳性，停进程时误杀他实例）。
 # agent 全程在 INSTALL_DIR 下运行（start-worker.sh 的 cd、systemd 的 WorkingDirectory），
-# 该目录因此可作实例判据。
+# 该目录因此可作实例判据。工作目录取不到时按「未知」跳过并留一次痕迹（不误杀他实例，
+# 也不静默掩盖可能的漏判，见 #6503）。
 own_agent_pids() {
-  local _inside _shared _root _pid _cwd
+  local _inside _shared _root _pid _cwd _unknown="" _mark
   { read -r _inside; read -r _shared; } <<EOF || true
 $(own_agent_patterns)
 EOF
@@ -604,10 +644,21 @@ EOF
   [ -n "$_shared" ] || return 0
   _root="$(cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" || _root="$INSTALL_DIR"
   for _pid in $(pgrep -f "${_shared}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null || true); do
-    _cwd="$(proc_cwd "$_pid")"
-    [ "$_cwd" = "$_root" ] || continue
-    printf '%s\n' "$_pid"
+    if _cwd="$(proc_cwd "$_pid")"; then
+      [ "$_cwd" = "$_root" ] || continue
+      printf '%s\n' "$_pid"
+    else
+      _unknown="$_unknown $_pid"
+    fi
   done
+  if [ -n "$_unknown" ]; then
+    _mark="$INSTALL_DIR/data/.own-cwd-unknown.$$"
+    if [ ! -e "$_mark" ]; then
+      mkdir -p "$INSTALL_DIR/data" 2>/dev/null || true
+      : > "$_mark" 2>/dev/null || true
+      log "Warning: cannot read working directory for shared-interpreter PID(s):$_unknown -- left unmatched as unknown; liveness may miss this instance's agent" >&2
+    fi
+  fi
 }
 
 # 目标机架构（Issue #515：worker 安装包按架构捆绑 python-x86_64/ python-aarch64/，

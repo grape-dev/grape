@@ -172,6 +172,17 @@ def test_interpreter_self_report_confines_and_classifies_candidates(tmp_path):
     assert ("shared", str(bundle)) in shared, f"framework app bundle 应归入共享段: {shared}"
     assert not [c for k, c in shared if k == "inside"], f"目录外的 bundle 不得进实例段: {shared}"
 
+    # 负例（F1）：自报路径本身即 app bundle（不是 framework bin 推导目标）时，
+    # 它是我方 re-exec 后的 argv[0]，必须仍进共享段；旧推导会多退一层 Contents 而出空集。
+    self_bundle = _self_report(src, str(inst), str(bundle), "")
+    assert ("shared", str(bundle)) in self_bundle, \
+        f"自报路径本身即 app bundle 时必须归入共享段: {self_bundle}"
+    assert not [c for k, c in self_bundle if k == "inside"], \
+        f"目录外的自报 bundle 不得进实例段: {self_bundle}"
+    base_bundle = _self_report(src, str(inst), str(venv_py), str(bundle))
+    assert ("shared", str(bundle)) in base_bundle, \
+        f"仅 _base_executable 自报 app bundle 时也必须归入共享段: {base_bundle}"
+
 
 def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
     """解释器自报失败必须留痕（含退出码）再降级为 venv 单候选，不再静默空匹配。"""
@@ -203,6 +214,61 @@ def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
     assert msgs, f"自报失败必须留痕，不得静默降级: {log!r} / {r.stderr!r}"
     assert "exit 3" in msgs[0], f"告警须带退出码: {msgs[0]}"
     assert "broken interpreter" in msgs[0], f"告警须带解释器 stderr 首行: {msgs[0]}"
+
+
+def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
+    """候选表按进程缓存：多次判活/停进程不重复 fork 解释器（F1/Required 性能面）。"""
+    dir_a, _, registry, lock = _sandbox(tmp_path)
+    venv_py = os.path.join(dir_a, ".venv", "bin", "python")
+    os.makedirs(os.path.dirname(venv_py), exist_ok=True)
+    counter = os.path.join(dir_a, "self_report_count")
+    with open(venv_py, "w") as f:
+        f.write("#!/usr/bin/env bash\ncat >/dev/null\n"
+                f"echo x >> {shlex.quote(counter)}\n"
+                f"printf 'inside\\t%s\\n' {shlex.quote(venv_py)}\n")
+    os.chmod(venv_py, 0o755)
+    h = harness.build_harness(
+        'own_agent_patterns >/dev/null\n'
+        'own_agent_pids >/dev/null\n'
+        'own_agent_patterns >/dev/null\n'
+        'echo "REPORTS=$(wc -l < ' + shlex.quote(counter) + ' | tr -d \" \")" >> "$CALLS"\n'
+        'echo done\n',
+        install_dir=dir_a, module=AGENT_MODULE,
+        registry_dir=registry, registry_lock=lock)
+    r = harness.run(h)
+    assert r.returncode == 0, f"harness 失败: {r.stderr}"
+    assert "REPORTS=1" in _calls(dir_a), \
+        f"解释器自报每个进程只应执行一次: {_calls(dir_a)}"
+
+
+def test_own_agent_pids_traces_unknown_cwd_instead_of_silent_foreign(tmp_path):
+    """共享解释器命中但工作目录取不到：按未知跳过并留痕，不静默当非本实例（F2）。"""
+    dir_a, dir_b, registry, lock = _sandbox(tmp_path)
+    bundle = os.path.join(str(tmp_path), "Python.framework", "Versions", "3.11",
+                          "Resources", "Python.app", "Contents", "MacOS", "Python")
+    os.makedirs(os.path.dirname(bundle), exist_ok=True)
+    open(bundle, "w").close()
+    _fake_venv_python(os.path.join(dir_a, ".venv", "bin", "python"), bundle)
+    proc = _spawn_with_argv0(f"{bundle} -m {AGENT_MODULE}", cwd=dir_a)
+    try:
+        h = harness.build_harness(
+            'if proc_cwd 999999 >/dev/null 2>&1; then echo "PROC_CWD_RC=0" >> "$CALLS"; '
+            'else echo "PROC_CWD_RC=1" >> "$CALLS"; fi\n'
+            'proc_cwd() { return 1; }\n'
+            'echo "OWN=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
+            'echo done\n',
+            install_dir=dir_a, module=AGENT_MODULE,
+            registry_dir=registry, registry_lock=lock)
+        r = harness.run(h)
+        assert r.returncode == 0, f"harness 失败: {r.stderr}"
+        log = _calls(dir_a)
+        assert "PROC_CWD_RC=1" in log, f"proc_cwd 取不到工作目录必须返回非 0（三态）: {log}"
+        own = [ln for ln in log.splitlines() if ln.startswith("OWN=")][0]
+        assert f"{proc.pid}," not in own, f"工作目录未知时不得当作本实例命中: {own}"
+        assert "cannot read working directory" in log, f"工作目录未知必须留痕: {log}"
+        assert str(proc.pid) in log, f"留痕须带未知 PID: {log}"
+    finally:
+        _kill_quietly(proc)
 
 
 def test_sandbox_and_worker_instances_use_distinct_units(tmp_path):
