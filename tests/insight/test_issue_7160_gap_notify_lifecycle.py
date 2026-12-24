@@ -637,6 +637,31 @@ def test_expired_silence_retired_event_holds_and_escalates(monkeypatch):
     assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
 
 
+def test_silenced_open_event_not_nominated_for_escalation():
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(minutes=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    dim = f"runtime:{rid}"
+    r1 = al.evaluate_rules()
+    fired = [e for e in r1["new_events"]
+             if e.get("dim_key") == dim and e.get("rule_name") == "runtime_silent"]
+    assert fired, r1["new_events"]
+
+    now = _now()
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE obs_alert_events SET first_fired_at=?, silenced_until=? WHERE dim_key=?",
+                  (_iso(now - timedelta(seconds=120)), _iso(now + timedelta(hours=1)), dim))
+        db.commit()
+
+    r2 = al.evaluate_rules()
+    assert not [e for e in r2["new_events"]
+                if e.get("dim_key") == dim and e.get("escalated")], r2["new_events"]
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert not (row["escalated_at"] or "").strip()
+
+
 def test_aggregate_escalation_keeps_channel_severity_and_marks_escalated(monkeypatch):
     import asyncio
 

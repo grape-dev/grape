@@ -359,11 +359,13 @@ def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any],
 
 
 def escalation_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
-    """该开放事件是否到了升级时机。返回升级配置或 None（未配置/未到点/已升级过）。"""
+    """该开放事件是否到了升级时机。返回升级配置或 None（未配置/未到点/已升级过/静默中）。"""
     cfg = parse_escalation(rule.get("escalate_json"))
     if not cfg:
         return None
     if (ev.get("escalated_at") or "").strip():
+        return None
+    if silenced_active(ev, now):
         return None
     first = _parse_dt(ev.get("first_fired_at"))
     if not first:
