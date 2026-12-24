@@ -23,7 +23,12 @@ def list_zip_entries(zip_bytes: bytes) -> list[tuple[str, int]]:
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
             infos = [i for i in zf.infolist() if not i.is_dir()]
-    except Exception:  # noqa: BLE001 - 坏包按空清单处理，由调用方决定是否告警
+    except Exception as exc:  # noqa: BLE001 - 坏包按空清单处理，但不能静默（CS3-02）
+        try:
+            from src.kernel.config import log
+            log.warning(f"skill_pkg: zip listing failed ({len(zip_bytes)} bytes): {exc}")
+        except Exception:  # noqa: BLE001 - 日志不可用时不掩盖原始结果
+            pass
         return []
     names = [i.filename.replace("\\", "/") for i in infos]
     prefix = ""

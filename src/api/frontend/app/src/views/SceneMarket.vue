@@ -1793,7 +1793,6 @@ const applyCtx = reactive({
   isHwCloudScene: false,
   owner: '',
   repoName: '',
-  workBranch: '',
   busy: false,
 })
 

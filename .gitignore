@@ -260,6 +260,8 @@ scripts/grape-arch-run.sh
 # openapi 生成本地产物（sqlite 迁移报告），不入库
 genapi.db*.json
 
+# authz 运行时库（本机属主/授权绑定，运行即变），不入库
+grape_authz.sqlite
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
 e2e-tests/**/.work/
