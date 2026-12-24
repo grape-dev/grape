@@ -14,6 +14,7 @@ Primary source rationale:
 - query value items 100 from src/api/git_repo_api.py
 - audit ip hash 16 bytes / 120000 iterations / 2048-entry LRU from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
 - audit ip mask prefixes IPv4 /24 or /32 and IPv6 /48-/128 at 16-bit steps reuse the existing ip_bucket convention in docs/issue-3878/plan.md; display truncation and keyword search derive from the same configured prefixes
+- audit ip keyword candidate cap 256 derived from IPv4 /24 mask prefix (2^(32-24)) and the same ip_bucket convention
 """
 from __future__ import annotations
 
