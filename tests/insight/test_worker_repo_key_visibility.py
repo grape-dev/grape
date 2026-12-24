@@ -32,7 +32,8 @@ def _user():
 def _clean():
     with db_lock:
         try:
-            db.cursor().execute("DELETE FROM runtime_credentials WHERE id=?", (CRED_ID,))
+            db.cursor().execute("DELETE FROM agent_runtimes WHERE id BETWEEN 9761 AND 9764")
+            db.cursor().execute("DELETE FROM runtime_credentials WHERE id BETWEEN 9761 AND 9764")
             db.commit()
         except Exception:
             pass
@@ -53,7 +54,7 @@ def _seed_repo_worker():
             "last_seen_at, last_ip, owner_name, repo_key, org_id) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (CRED_ID, "hash-visibility-test", "repo-visibility-worker", "repo-visibility-host",
-             "repo", "active", datetime.now(timezone.utc).isoformat(), "10.0.0.7",
+             "repo", "active", datetime.now(timezone.utc).isoformat(), "192.0.2.1",
              "someone-else", REPO_KEY, ""))
         db.commit()
 
@@ -62,6 +63,36 @@ def _worker_ids(repo):
     from src.domains.insight.routes.dashboard import get_ops_overview
     resp = get_ops_overview(repo=repo, user=_user())
     return [w.get("id") for w in resp["workers"]["list"]]
+
+
+def _runtime_ids(repo):
+    from src.domains.insight.routes.dashboard import get_ops_overview
+    resp = get_ops_overview(repo=repo, user=_user())
+    return [rt.get("id") for rt in resp["runtimes"]["list"]]
+
+
+def _seed_visibility_runtimes():
+    now = datetime.now(timezone.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        creds = [
+            (9761, "repo-visibility-worker", "repo-visibility-host", "repo", "someone-else", REPO_KEY),
+            (9762, "other-user-worker", "other-user-host", "user", "someone-else", ""),
+            (9763, "own-user-worker", "own-user-host", "user", "admin", ""),
+            (9764, "global-worker", "global-host", "global", "", ""),
+        ]
+        for cid, name, device, scope, owner, repo_key in creds:
+            c.execute(
+                "INSERT INTO runtime_credentials (id, token_hash, name, device_name, scope, status, "
+                "last_seen_at, last_ip, owner_name, repo_key, org_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, f"hash-visibility-test-{cid}", name, device, scope, "active", now,
+                 "192.0.2.1", owner, repo_key, ""))
+            c.execute(
+                "INSERT INTO agent_runtimes (id, credential_id, name, status, healthy, installed, "
+                "scope, last_seen_at) VALUES (?,?,?,?,1,1,'repo',?)",
+                (cid, cid, f"visibility-runtime-{cid}", "online", now))
+        db.commit()
 
 
 def test_repo_scoped_worker_visible_when_repo_selected():
@@ -78,3 +109,30 @@ def test_repo_scoped_worker_not_visible_for_other_repo():
 def test_repo_scoped_worker_not_visible_without_repo_context():
     _seed_repo_worker()
     assert CRED_ID not in _worker_ids("")
+
+
+def test_runtime_engines_follow_repo_and_user_visibility():
+    _seed_visibility_runtimes()
+    selected = _runtime_ids(REPO_BARE)
+    assert 9761 in selected
+    assert 9763 in selected
+    assert 9764 in selected
+    assert 9762 not in selected
+
+
+def test_repo_scoped_runtime_not_visible_for_other_repo():
+    _seed_visibility_runtimes()
+    ids = _runtime_ids("selftest/some-other-repo")
+    assert 9761 not in ids
+    assert 9762 not in ids
+    assert 9763 in ids
+    assert 9764 in ids
+
+
+def test_repo_scoped_runtime_not_visible_without_repo_context():
+    _seed_visibility_runtimes()
+    ids = _runtime_ids("")
+    assert 9761 not in ids
+    assert 9762 not in ids
+    assert 9763 in ids
+    assert 9764 in ids
