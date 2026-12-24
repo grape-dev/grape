@@ -268,11 +268,8 @@ def bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = LIS
 def bindings_op(req: BindingOp):
     def run():
         if req.op == "revoke":
-            operator_id = str(req.granted_by or "system")
             return {**service.revoke(req.subject, req.bundle, req.scope, org_id=req.org_id,
-                                     operator_id=operator_id,
-                                     operator_type="system" if operator_id == "system" else "user",
-                                     operator_source="authz-service"),
+                                     **service.operator_identity(req.granted_by, "authz-service")),
                     "contract_version": CONTRACT_VERSION}
         return {**service.grant(
             req.subject, req.bundle, req.scope,

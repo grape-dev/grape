@@ -536,6 +536,15 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
 
 
+def operator_identity(operator_id: str = "", operator_source: str = "api") -> dict:
+    value = str(operator_id or "").strip() or "system"
+    return {
+        "operator_id": value,
+        "operator_type": "system" if value == "system" else "user",
+        "operator_source": str(operator_source or "").strip() or "api",
+    }
+
+
 def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "",
            operator_id: str = "", operator_type: str = "user",
            operator_source: str = "api") -> dict:

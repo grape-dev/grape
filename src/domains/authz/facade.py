@@ -82,6 +82,10 @@ def grant(*, subject: str, bundle: str, scope: str,
                          granted_by=granted_by, valid_until=valid_until)
 
 
+def operator_identity(operator_id: str = "", operator_source: str = "api") -> dict:
+    return service.operator_identity(operator_id, operator_source)
+
+
 def revoke(*, subject: str, bundle: str, scope: str, org_id: str = "",
            operator_id: str = "", operator_type: str = "user",
            operator_source: str = "api") -> dict:
