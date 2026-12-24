@@ -406,8 +406,7 @@
 
 - `templates_detected`：字段保留、OpenAPI 类型保持 `integer`、恒返回 `0`，标
   `deprecated: true`，计划 2.4.0 移除；新调用方读 `job_id` / `validation_status`。
-- `POST /api/runtime/tasks/{task_id}/cancel` 与 `.../converge-event`：跨账号与不存在
-  一律 404 + `detail="not found"`（不泄露存在性），见 `14-runtime.md`。
+
 - 管理台内部异步入口（`/api/admin/global-workers/...` 的 scan/probe job）不属于上述
   已发布契约，保留 409/202 语义，见
   `docs/design/global-workers.md` §10.22.6。

@@ -5,9 +5,8 @@
 - C：scan/check 的 Worker-only 闸——无在线 Worker → 409 且 `error_group=WORKER_OFFLINE`
   （入口细分 `error_code` 不变），有在线 Worker → 闸放行、可入队（202 + job_id 的
   响应形状由路由装饰器与既有 `test_admin_async_scan_job` 看护）。
-- D：用户 B 对 A 的 sandbox 任务 cancel/converge 一律 404（不泄露存在性），且
-  victim 任务零触碰。走真实 `ensure_task_user_access`/`task_visible`，只替换
-  “任务行/用户可见性”两个数据锚，不替换被测判定。
+- D：cancel/converge 在兼容期保持已发布 200 语义（跨账号仍执行），不新增 404 破坏
+  已发布契约；安全归属校验另行跟踪。
 """
 from __future__ import annotations
 
@@ -120,29 +119,23 @@ def _visibility_of_user_b() -> dict:
     }
 
 
-def test_user_b_cannot_cancel_or_converge_sandbox_task_of_user_a(monkeypatch):
-    from src.domains.runtime import task_access as ta
+def test_cross_account_cancel_and_converge_keep_legacy_200_semantics(monkeypatch):
+    """兼容期：任务行存在时跨账号 cancel/converge 保持旧 200 执行语义。"""
     from src.domains.runtime.routes import runtime as rr
 
-    monkeypatch.setattr(ta, "_load_task_read_anchors",
-                        lambda task_id: _task_of_user_a())
-    monkeypatch.setattr(ta, "load_user_visibility",
-                        lambda user: _visibility_of_user_b())
-    touched: list = []
+    task = {"id": "task-of-a", "event_type": "", "event_seq": ""}
+    monkeypatch.setattr(rr.service, "get_task", lambda tid: task)
+    called: list = []
     monkeypatch.setattr(rr.service, "cancel_task",
-                        lambda tid: touched.append(("cancel", tid)))
+                        lambda tid: called.append(("cancel", tid)))
     monkeypatch.setattr(rr.service, "converge_event_to_task",
-                        lambda tid: touched.append(("converge", tid)))
+                        lambda tid: (called.append(("converge", tid)), {"status": "ok"})[1])
 
-    with pytest.raises(HTTPException) as cancel_exc:
-        rr.cancel_task("task-of-a", {"id": "2002", "username": "user-b"})
-    with pytest.raises(HTTPException) as converge_exc:
-        rr.converge_event("task-of-a", {"id": "2002", "username": "user-b"})
-
-    for exc in (cancel_exc.value, converge_exc.value):
-        assert exc.status_code == 404
-        assert exc.detail == "not found", "404 不得泄露存在性/归属原因"
-    assert touched == [], "归属拒绝前不得触碰 victim 任务"
+    cancel_out = rr.cancel_task("task-of-a", {"id": "2002", "username": "user-b"})
+    converge_out = rr.converge_event("task-of-a", {"id": "2002", "username": "user-b"})
+    assert cancel_out["status"] == "cancelled"
+    assert converge_out["status"] == "ok"
+    assert called == [("cancel", "task-of-a"), ("converge", "task-of-a")]
 
 
 def test_user_a_can_still_cancel_and_converge_own_task(monkeypatch):

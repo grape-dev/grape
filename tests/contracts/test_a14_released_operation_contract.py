@@ -9,8 +9,8 @@ OpenAPI / 共享提交流程，不触库）：
    （``NO_MATCHING_CAPABILITY``，稳定 error_code，不可执行，不重试）。
 2. ``devbox_credentials_auto_create`` —— 已发布 200（不 202）；
    ``templates_detected`` 保留且 OpenAPI 类型仍是 integer（值 0），标 deprecated。
-3. ``runtime_task_cancel`` / ``runtime_task_converge_event`` —— 跨账号与不存在同形
-   404 + ``detail="not found"``，不泄露存在性、归属拒绝前零触碰。
+3. ``runtime_task_cancel`` / ``runtime_task_converge_event`` —— 兼容期保持 2.3.0
+   已发布 200 语义（跨账号不新增 404 分支），任务行不存在仍为 404。
 
 管理台内部入口（``/api/admin/...``）保留 409/202，属于另一层契约，不在此文件断言。
 """
@@ -195,61 +195,34 @@ def test_capability_mismatch_keeps_409_and_enqueues_nothing(monkeypatch):
     assert calls == [], "能力不匹配是终态不可执行，不得入队"
 
 
-# ── 404：跨账号与不存在同形，不泄露存在性、零触碰 victim ────────────────────
-def _task_of_user_a() -> dict:
-    return {"user_id": "1001", "account": "user-a", "repo_key": "",
-            "has_runtime": False, "runtime_credential_id": 0, "host_name": ""}
-
-
-def _visibility_of_user_b() -> dict:
-    return {"admin": False, "user_id": "2002", "username": "user-b",
-            "credential_ids": set(), "device_names": set(), "repo_keys": set()}
-
-
-def _call_cancel_and_converge(monkeypatch, task_id: str) -> list[tuple[int, object]]:
-    from src.domains.runtime import task_access as ta
+# ── cancel/converge：兼容期保持已发布 200 语义 ─────────────────────────────
+def test_runtime_task_cancel_and_converge_keep_released_200_semantics(monkeypatch):
     from src.domains.runtime.routes import runtime as rr
 
-    monkeypatch.setattr(ta, "load_user_visibility",
-                        lambda user: _visibility_of_user_b())
+    task = {"id": "task-of-a", "event_type": "", "event_seq": ""}
+    monkeypatch.setattr(rr.service, "get_task", lambda tid: task)
     touched: list = []
     monkeypatch.setattr(rr.service, "cancel_task",
                         lambda tid: touched.append(("cancel", tid)))
     monkeypatch.setattr(rr.service, "converge_event_to_task",
-                        lambda tid: touched.append(("converge", tid)))
-    out: list[tuple[int, object]] = []
+                        lambda tid: (touched.append(("converge", tid)), {"status": "ok"})[1])
+    user_b = {"id": "2002", "username": "user-b"}
+
+    assert rr.cancel_task("task-of-a", user_b)["status"] == "cancelled"
+    assert rr.converge_event("task-of-a", user_b)["status"] == "ok"
+    assert touched == [("cancel", "task-of-a"), ("converge", "task-of-a")]
+
+
+def test_runtime_task_missing_row_keeps_legacy_404_shape(monkeypatch):
+    from fastapi import HTTPException
+    from src.domains.runtime.routes import runtime as rr
+
+    monkeypatch.setattr(rr.service, "get_task", lambda tid: None)
     for fn in (rr.cancel_task, rr.converge_event):
-        with pytest.raises(Exception) as ei:
-            fn(task_id, {"id": "2002", "username": "user-b"})
-        exc = ei.value
-        out.append((int(getattr(exc, "status_code", 0) or 0),
-                    getattr(exc, "detail", None)))
-    assert touched == [], "归属拒绝前不得触碰 victim 任务"
-    return out
-
-
-def test_cross_account_404_does_not_leak_existence(monkeypatch):
-    from src.domains.runtime import task_access as ta
-
-    monkeypatch.setattr(ta, "_load_task_read_anchors",
-                        lambda task_id: _task_of_user_a())
-    out = _call_cancel_and_converge(monkeypatch, "task-of-a")
-    for status, detail in out:
-        assert status == 404
-        assert detail == "not found", "404 不得泄露归属/存在性原因"
-
-
-def test_unknown_and_cross_account_tasks_are_indistinguishable(monkeypatch):
-    """不存在（task_not_found）与跨账号（cross_account）响应必须同形。"""
-    from src.domains.runtime import task_access as ta
-
-    monkeypatch.setattr(ta, "_load_task_read_anchors",
-                        lambda task_id: _task_of_user_a())
-    cross = _call_cancel_and_converge(monkeypatch, "task-of-a")
-
-    monkeypatch.setattr(ta, "_load_task_read_anchors", lambda task_id: None)
-    unknown = _call_cancel_and_converge(monkeypatch, "task-of-a")
-    assert cross == unknown, "调用方不得据响应区分「不存在」与「不是你的」"
+        with pytest.raises(HTTPException) as ei:
+            fn("task-missing", {"id": "2002", "username": "user-b"})
+        assert ei.value.status_code == 404
+        assert ei.value.detail == {"code": 404, "message": "任务不存在"}
 
 
 def test_contract_artifacts_are_consistent_for_templates_detected():

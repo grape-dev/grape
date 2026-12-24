@@ -57,7 +57,7 @@
 
 | Path | `{task_id}` string |
 | 出参 | `{"status": "cancelled", ...}`（置 cancelled；worker 感知退出） |
-| 返回 | 200；跨账号/不存在 404（`detail="not found"`，不泄露存在性，无归属原因回显） |
+| 返回 | 200（任务不存在 404） |
 
 ### POST /api/runtime/tasks/{task_id}/converge-event — 收敛事件终态（补偿，幂等）
 
@@ -65,7 +65,7 @@
 
 | Path | `{task_id}` string |
 | 出参 | 任务终态收敛结果（completed/failed/cancelled 幂等） |
-| 返回 | 200；跨账号/不存在 404（`detail="not found"`，不泄露存在性） |
+| 返回 | 200（任务不存在 404） |
 
 ---
 

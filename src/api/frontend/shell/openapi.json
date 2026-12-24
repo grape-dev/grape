@@ -48531,26 +48531,6 @@
         "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
         "since": "2.3.1rc1",
         "pr": "#4365"
-      },
-      {
-        "operationId": "runtime_task_cancel",
-        "field": "失败响应（跨账号 / 跨归属）",
-        "was": "只校验任务是否存在：任务行存在即执行取消，跨账号调用返回 200 并把他人任务置 cancelled（不校验任务归属）",
-        "now": "先经 ensure_task_user_access 校验归属：任务不存在（task_not_found）/ 跨账号（cross_account）/ 跨运行时（cross_runtime）统一 404 + detail=\"not found\"；有归属调用仍 200，取消语义不变",
-        "reason": "D1 既有端点 404 语义变更公告：用户侧 cancel 未验归属是越权写（见 docs/weekly-09/multi-platform-decouple/d105h-authz-audit-sweep9.md L2）——宁可显式 404，也不静默改他人任务",
-        "migration": "调用方按状态码分支：404 = 任务不可操作（不存在或无权），不要重试 / 不要换 task_id 重放 / 不要当 5xx 重试；需要跨账号运维时改用平台管理员 token",
-        "since": "2.3.1rc1",
-        "pr": "feat/admin-global-worker@67c07f1a4b (D1)"
-      },
-      {
-        "operationId": "runtime_task_converge_event",
-        "field": "失败响应（跨账号 / 跨归属）",
-        "was": "只校验任务是否存在：任务行存在即收敛关联事件并写审计，跨账号调用返回 200（可触发他人事件收敛）",
-        "now": "先经 ensure_task_user_access 校验归属：任务不存在（task_not_found）/ 跨账号（cross_account）/ 跨运行时（cross_runtime）统一 404 + detail=\"not found\"；有归属调用仍 200（幂等），行为不变",
-        "reason": "D1 既有端点 404 语义变更公告：converge-event 是管理端补偿入口，跨账号收敛会伪造他人事件终态与审计留痕——fail-closed 到 404",
-        "migration": "调用方按状态码分支：404 = 任务不可操作（不存在或无权），不要重试；管理端跨账号补偿须使用平台管理员 token",
-        "since": "2.3.1rc1",
-        "pr": "feat/admin-global-worker@67c07f1a4b (D1)"
       }
     ],
     "breaking_version": "2.3.1rc1"

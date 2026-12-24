@@ -4641,10 +4641,10 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
 def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
     """取消任务（M2-5）：置 cancelled；执行侧由 worker 感知退出。
 
-    [P1-5 2026-12-19] 入口先按任务可见性校验归属（跨账号 404，不泄露任务存在性）。
+    兼容期口径：保持已发布 2.3.0 语义（仅校验任务行存在），跨账号取消仍按
+    既有行为返回 200；任务行不存在才返回 404。安全归属校验另行跟踪，不在
+    本次兼容修复中静默改变已有调用方语义。
     """
-    from src.domains.runtime.task_access import ensure_task_user_access
-    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
@@ -4667,10 +4667,9 @@ def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
 def converge_event(task_id: str, user: dict = Depends(require_no_session_token)):
     """Issue #587：回报丢失补偿重试入口——按任务终态强制收敛关联事件（幂等）。
 
-    [P1-5 2026-12-19] 与 cancel 同口径：先校验任务归属，再收敛/审计。
+    兼容期口径：保持已发布 2.3.0 语义（仅校验任务行存在），跨账号收敛仍按
+    既有行为返回 200；任务行不存在才返回 404。安全归属校验另行跟踪。
     """
-    from src.domains.runtime.task_access import ensure_task_user_access
-    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})

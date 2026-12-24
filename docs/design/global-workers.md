@@ -225,7 +225,7 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 | 层 | 入口 | 无在线 Worker 时 | 依据 |
 |---|---|---|---|
 | **已发布对外契约** | `/api/settings/...scan-templates`、`/api/settings/...check`、`/api/devbox/credentials` | **200** + `status=queued` + `reason`（job 留队列等 Worker claim） | 已发布状态码/字段不可 break |
-| 已发布对外契约 | `/api/runtime/tasks/{id}/cancel`、`.../converge-event` | 跨账号/不存在 **404**（不泄露存在性） | 见下节「404 语义」 |
+| 已发布对外契约 | `/api/runtime/tasks/{id}/cancel`、`.../converge-event` | 保持既有语义（跨账号/不存在不新增归属校验，兼容 2.3.0） | 兼容期保留旧 200，安全整改另单跟踪 |
 | 管理台内部异步入口 | `/api/admin/global-workers/...` 的 scan/probe job | **409** + `error_group=WORKER_OFFLINE`；已入队 **202** | 内部入口，未进入已发布快照 |
 
 已发布 settings 端点只在**能力不匹配**（在线 Worker 无该平台能力，属不可执行错误）时
@@ -253,19 +253,13 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
  "message": "no online Worker bound to this provider; scan is Worker-pull only"}
 ```
 
-#### 404 语义（不泄露存在性）
+#### cancel / converge 兼容期语义
 
-- `runtime_task_cancel` / `runtime_task_converge_event` 前置任务归属校验。跨账号、跨
-  runtime 调用不再静默成功，而是与"任务不存在"同形返回 **HTTP 404**，`detail` 为
-  字符串 `"not found"`；任务真实存在但无归属时不产生任何副作用（不取消、不收敛、
-  不写审计）。
-- 四种成因在服务端用同一计数器按 `reason` 区分（`task_not_found` / `cross_account` /
-  `cross_runtime` / `credential_not_found`），**指标只落服务端，不回响应体**——
-  调用方无法据响应区分"不存在"与"不是你的"。
-- 归属拒绝前不触碰被调对象：取消/收敛函数零调用，由回归用例看护。
-- 明确保留的例外：worker 侧 `GET /tasks/{id}/state` 对"行不存在"仍返回 200 +
-  `{"status":"not_found"}`（看门狗依赖该值做幽灵任务清理）；只有"行存在但凭据跨归属"
-  才 404。
+- `runtime_task_cancel` / `runtime_task_converge_event` 在 2.3.1 兼容期**保持已发布
+  2.3.0 的响应语义**：只校验任务行存在，存在即执行并返回 200；跨账号调用不新增
+  404 分支，避免把已发布开放接口变成破坏性契约变更。
+- 任务行不存在时仍返回 404（取消/收敛均保持既有错误语义）。
+- 跨账号归属校验属于安全整改项，另行跟踪；在安全整改落地前不静默改变对外契约。
 
 响应体结构可能不同（归属拒绝是字符串 `detail`；路由内瞬态删除是
 `{"code":404,"message":"任务不存在"}`；takeover-context 是结构化 404 文案），但状态码
@@ -421,8 +415,8 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 | C | `POST /settings/sandbox-providers/{id}/scan-templates` | 控制面直连平台列举模板（同步） | Worker pull `scan` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_SCAN_EXECUTOR` | 只增 additive `job_id`/`worker_job_id`/`status`/`reason`；409 仅用于能力不匹配（`NO_MATCHING_CAPABILITY`） |
 | C | `POST /settings/sandbox-templates/{id}/check` | 控制面建箱 + kill（同步） | Worker `check_template` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_TEMPLATE_CHECK_EXECUTOR` | 同上；不在控制面回落直连 |
 | C | `/api/admin/global-workers/{id}/.../scan-jobs` / `probe-jobs` | 控制面直连探活 | **管理台内部入口（未进已发布快照）**：Worker `probe`/`scan` job；无执行器 → 409，已入队 → 202 | 内部契约保留 409/202（前端按状态码分支）；与已发布 settings 端点分开表述 |
-| D | `POST /api/runtime/tasks/{task_id}/cancel` | 只校验任务行存在：跨账号 200 并把他人任务置 cancelled | **非本人资源一律 404**（`detail="not found"`，不泄露存在性） | 404 = 终态不可操作，不重试/不换 id 重放 |
-| D | `POST /api/runtime/tasks/{task_id}/converge-event` | 只校验任务行存在：跨账号 200 可收敛他人事件 | **非本人资源一律 404**；本人幂等仍 200 | 同上 |
+| D | `POST /api/runtime/tasks/{task_id}/cancel` | 只校验任务行存在：跨账号 200 并把他人任务置 cancelled | 兼容期**保持旧语义不变**（存在即 200 取消）；安全归属校验另单跟踪 | 不新增 404，不在 2.3.1rc1 内破坏已发布契约 |
+| D | `POST /api/runtime/tasks/{task_id}/converge-event` | 只校验任务行存在：跨账号 200 可收敛他人事件 | 兼容期**保持旧语义不变**（存在即 200 收敛）；安全归属校验另单跟踪 | 同上 |
 
 #### 版本时间线
 
@@ -431,7 +425,7 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
               不改 202）；templates_detected 保留但 deprecated、类型 int 恒 0；
               管理台内部 scan/probe 409 带 error_group=WORKER_OFFLINE
               （已发布 settings 端点不再 409，仅能力不匹配例外）；
-              cancel/converge 跨账号 404
+              cancel/converge 保持既有 200 语义（安全归属校验另单跟踪）
 下一个不兼容版本  移除 templates_detected（届时按 breaking_changes 登记 + 契约版本递增）
 ```
 
