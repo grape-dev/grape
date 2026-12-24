@@ -837,7 +837,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         payload["attachments"] = canonical_attachments(payload["attachments"])
 
     from src.domains.runtime.event_store import get_agent_logs
-    agent_logs, _agent_logs_truncated = get_agent_logs(seq)
+    agent_logs, _agent_logs_truncated = get_agent_logs(
+        seq, reader=lambda: runtime_read(_rt_db))
 
     _a2a_source_agent, _a2a_target_agent = "", ""
     if row[3] in ("a2a_event", "cross_scene_handoff"):

@@ -484,8 +484,7 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active",
             db.commit()
     except Exception as e:
         log.warning(f"takeover: expire stale sessions failed: {e}")
-    with db_lock:
-        c = db.cursor()
+    with _takeover_read_cursor() as c:
         c.execute(sql, args)
         return [_row_dict(c, r) for r in c.fetchall()]
 

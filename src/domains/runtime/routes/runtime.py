@@ -4478,19 +4478,10 @@ def get_task_status(task_id: str, user: dict = Depends(require_no_session_token)
     result_text，越权与任务不存在同形 404，不再向非归属调用方回他人执行结果。
     """
     ensure_task_user_access(task_id, user)
-    task = service.get_task(task_id)
+    task = service.get_task_status_view(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
-    return {
-        "id": task["id"],
-        "status": task["status"],
-        "result_text": task.get("result_text") or "",
-        "exit_code": task.get("exit_code"),
-        "errors": task.get("errors") or "",
-        "created_at": task.get("created_at"),
-        "started_at": task.get("started_at"),
-        "completed_at": task.get("completed_at"),
-    }
+    return task
 
 def _cwd_or_derived(cwd: str, repo_key: str, agent_type: str, issue_id: str, task_id: str,
                     pr_number: str = "") -> str:

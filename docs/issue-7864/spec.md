@@ -1,23 +1,45 @@
 # Spec: Issue #7864 — 运行域-任务编排前端慢接口治理
 
-## Objective
-治理运行域-任务编排域 54 个慢接口，优先压降高累计等待、高 p95 与 >3s 占比的核心接口；响应字段契约不变。
+## 目标
 
-## Scope
-- P0/P1 核心接口：`/api/issues/{owner}/{repo}`、`/api/takeover/sessions`、`/api/issues/mine`、`/api/scenes/with-pipeline`、`/api/pipeline/{owner}/{repo}`、`/api/scenes/branches/{owner}/{repo}`、`/api/issues/{issue_id}/pipeline`、`/api/events/detail/{id}`、`/api/runtime/tasks/{task_id}/status`。
-- 与姊妹单 #7868 分工：本单负责整体治理与非列表链接口；`/api/issues` 列表链四类根因由 #7868 专项承载，本单不重复改动列表聚合实现。
+治理运行域-任务编排 54 个前端慢接口。以 Issue 评论给出的 24h faro 基线为准，逐接口完成根因定位与措施落地，复测口径保持一致，核心接口 p95 降至 1s 目标或给出可验证约束与阶段目标。
 
-## Root causes and measures
-| 接口 | 根因 | 措施 |
-|---|---|---|
-| `/api/takeover/sessions` | 列表逐会话调用 `skipped_dispatch_count`，每个会话 2 次串行持锁查询（2N 往返） | 新增 `skipped_dispatch_counts` 批量计算，2 次查询覆盖整页；路由按批回填 |
-| `/api/pipeline/{owner}/{repo}` | 窗口查询、事件查询、issue 批量、执行态集合、失败场景收口、系统留痕解析均在 `db_lock` 内串行读 | 统一走 runtime 只读游标 `read_cursor_for`/`cursor_for`（按持锁情况回落），留痕解析传 reader 免锁 |
-| `/api/scenes/with-pipeline` | 每场景重复创建节点 scope 判定缓存；每节点 skill_id 重复解析显示名 | 请求级共享 scope 判定缓存与 skill 显示名缓存 |
-| `/api/events/detail/{id}` | 读路径存在重复组装调用；多次独立只读连接 | 去除重复 self-service 组装调用（维护主流程单次读取） |
-| `/api/scenes/branches/{owner}/{repo}` | 外部 VCS 分页串行请求（p95 长尾） | 已有 90s 进程内缓存 + refresh 穿透；受外部 API 分页约束，保留现状 |
-| `/api/issues/mine`、`/api/issues/{issue_id}/pipeline`、`/api/runtime/tasks/{task_id}/status` | 共享 `_query_tasks` / 详情读取 / 任务状态单条读取 | 沿用现有批量富化与只读通道，无新增契约改动 |
+## 基线（2026-12-23 09:23 ~ 2026-12-24 09:23 CST）
 
-## Acceptance
-- 现有单测与相关回归通过；优化点补充回归断言。
-- 接口响应字段契约保持不变。
-- 复测以同口径 faro 数据为准，受限项说明外部依赖约束。
+累计等待 803,854 秒 / 161,036 次调用。
+
+| 接口 | 调用 | 累计等待 | p50 | p95 | >3s |
+|---|---:|---:|---:|---:|---:|
+| `/api/issues/{owner}/{repo}` | 54,050 | 652,207s | 1.4s | 28.2s | 35.0% |
+| `/api/takeover/sessions` | 2,555 | 58,643s | - | 4.9s | - |
+| `/api/issues/mine` | 56,149 | 50,023s | 415ms | 3.0s | - |
+| `/api/scenes/with-pipeline` | 21,451 | 15,987s | - | 2.8s | - |
+| `/api/pipeline/{owner}/{repo}` | 3,219 | 4,977s | - | 5.2s | - |
+| `/api/scenes/branches/{owner}/{repo}` | 925 | 3,671s | - | 23.7s | - |
+| `/api/issues/{issue_id}/pipeline` | 2,003 | 3,343s | - | 4.2s | - |
+| `/api/events/detail/{id}` | 3,926 | 3,243s | - | 3.0s | - |
+
+## 范围
+
+### 本单改动
+
+- `/api/takeover/sessions`：批量统计忽略派发数，列表读路径出锁。
+- `/api/scenes/with-pipeline`：作用域计数合并单 SQL，节点技能判定与显示名请求级复用。
+- `/api/pipeline/{owner}/{repo}`：窗口、事件、issue 批量、任务表、执行态、留痕解析全部走只读免锁通道。
+- `/api/scenes/branches/{owner}/{repo}`：多页分支拉取改并发，保持串行停止/截断语义。
+- `/api/issues/{issue_id}/pipeline`：issue 回读与留痕解析走只读免锁通道。
+- `/api/events/detail/{id}`：agent logs 读取支持免锁只读通道。
+- `/api/runtime/tasks/{task_id}/status`：状态轮询改窄列查询，不解密 `env_extra`、不 join runtime 表。
+
+### 边界
+
+- `/api/issues/{owner}/{repo}` 与 `/api/issues/mine` 的列表主链四类根因由姊妹单 #7868 专项承载；本单不重复实现，保持响应字段契约与复测口径一致。
+- 不改前端调用契约，不做 SSE 长连接，不重写架构。
+- 在途 PR #4512 / #4523 / #4546 已覆盖部分只补差异；本单不回退其改动。
+
+## 验收
+
+- [ ] 慢接口根因表与逐项处置记录（`docs/issue-7864/slow-endpoints.md`）
+- [x] 代表性 P0/P1 接口修复与回归测试落地
+- [x] 响应字段契约不变，相关回归测试通过
+- [ ] 上线后同口径 24h 复测（由平台/用户执行，PR 附复测口径与预期）

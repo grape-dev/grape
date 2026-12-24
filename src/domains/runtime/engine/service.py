@@ -4942,6 +4942,28 @@ def lookup_task_by_event_seq(runtime_id, expected_event_seq) -> dict | None:
             "agent_type": row[3], "created_at": row[4]}
 
 
+def get_task_status_view(task_id) -> dict | None:
+    with _rt_read_ctx() as c:
+        c.execute(
+            "SELECT id, status, result_text, exit_code, errors, "
+            "created_at, started_at, completed_at "
+            "FROM agent_tasks WHERE id=?",
+            (task_id,))
+        row = c.fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0],
+        "status": row[1],
+        "result_text": row[2] or "",
+        "exit_code": row[3],
+        "errors": row[4] or "",
+        "created_at": row[5],
+        "started_at": row[6],
+        "completed_at": row[7],
+    }
+
+
 def _has_verified_executor(probe_status: str, worker_version: str,
                            credential_id: int = 0, installed=None, healthy=None,
                            backend_status: str = "", cooldown_gate_passed: bool = False,

@@ -77,6 +77,7 @@ class _DomainDbProxy:
 
 _rt_db = _DomainDbProxy()
 
+
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
@@ -726,7 +727,8 @@ def _attach_trace_origins(db, db_lock, events) -> None:
         return
     from src.domains.runtime.pipeline_status import attach_trace_origins_for
 
-    attach_trace_origins_for(db, db_lock, events, reader=_read_cursor)
+    _reader = _read_cursor if db is _rt_db else None
+    attach_trace_origins_for(db, db_lock, events, reader=_reader)
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")

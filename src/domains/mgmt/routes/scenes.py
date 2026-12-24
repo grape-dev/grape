@@ -62,6 +62,7 @@ _DEFAULT_WORK_BRANCH = "main"
 # 与 VcsApiClient.paginate_pages 的默认 max_pages=20 对齐；校验侧
 # org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
 _BRANCHES_MAX_PAGES = 20
+_BRANCHES_FETCH_WORKERS = 5
 
 # Issue #6780：场景评论分页/长度口径与技能评论对齐（默认 20，上限 50，纯文本 ≤1000 字）。
 _SCENE_COMMENT_PAGE_DEFAULT = 20
@@ -597,11 +598,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     - created_by（「个人」作用域）：按创建人精确过滤，列表与 total 同条件，
       前端只在切换作用域时传参，不传即全仓
     """
-    from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config, _count_scenes_from_db
+    from src.domains.mgmt.pipeline_config import (get_scenes, get_pipeline_config,
+                                                   count_scene_scopes)
     from src.kernel.repo_key import to_repo_key
     repo_key = _resolve_scene_repo_key(repo, user)
     _require_scene_repo_read(user, repo_key)
-    # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 int/None——规范化
     if not isinstance(page, int) or page < 1:
         page = None
     if not isinstance(page_size, int) or page_size < 1:
@@ -613,8 +614,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     created_by = created_by.strip()
     if sort not in ("id", "latest"):
         sort = "id"
-    # total 恒返回（COUNT 不拉 nodes_json）；不带 page 时与数组长度一致
-    _total = _count_scenes_from_db(repo_key, q=q, created_by=created_by)
+    _me = str(user.get("username") or "").strip()
+    _totals = count_scene_scopes(repo_key, q=q, created_by=created_by, mine=_me)
+    _total = int(_totals.get("total") or 0)
+    _mine_total = _totals.get("mine_total")
+    _all_total = _totals.get("all_total")
     if page is not None:
         _start = (page - 1) * page_size
         scene_list = get_scenes(repo_key=repo_key, limit=page_size, offset=_start,
@@ -622,13 +626,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     else:
         scene_list = get_scenes(repo_key=repo_key, q=q, sort=sort, created_by=created_by)
 
-    # Issue #980：显示名解析统一走共用 skill_display 层（skill_id 优先 →
-    # (scope, skill_name) → user/repo 上下文 → official 兜底），三档同名技能
-    # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    # 与派发侧 resolve_skill_id 同口径：场景节点展示不含个人档（allow_user=False），
-    # 避免「执行绑 repo 档、列表显示某人个人档名字」。
     skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
                                                 allow_user=False)
 
@@ -637,18 +636,14 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     _scope_cache: dict = {}
     _skill_display_cache: dict = {}
     for s in scene_list:
-        # get_scenes 已返回 nodes，直接用；DB 查不到的（official 模板）回退 get_pipeline_config
         nodes = s.get("nodes")
         if nodes is not None:
             cfg = {"name": s["name"], "nodes": nodes, "onboarding": s.get("onboarding") or "repo-onboarding"}
         else:
             cfg = get_pipeline_config(s["id"], repo_key=repo_key) or {}
-        # 给每个 node 补 skill_display_name（Issue #980：node 带 skill_id 时
-        # 精确解析；否则按共用映射（含 user/repo/official 档位优先级））
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
-                # Issue #5999：soul-only 节点展示 soul_name；未配置时回落节点 tag/id。
                 if _node_soul(n):
                     n["skill_display_name"] = _node_soul_name(n)
                 else:
@@ -689,21 +684,11 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                        "is_pinned": int(s.get("is_pinned") or 0),
                        "pinned_at": s.get("pinned_at") or "",
                        "pipeline": cfg})
-    # total 用 COUNT 的结果（不带 page 时与数组长度一致；带 page 时是全量总数，
-    # 不能再取 len(result) —— 那是当前页条数，会让前端分页条永远只显示 1 页）
     if not _total:
         _total = len(result)
-    # 分段控件同时显示「全部」与「个人」条数，而一次请求只服务一个作用域：
-    # 未按人过滤时补算个人 COUNT，按人过滤时补算全部 COUNT（沿用同一检索词 q），
-    # 前端切换作用域会重挂视图，另一个计数只能靠同一响应带回。
-    _me = str(user.get("username") or "").strip()
-    _mine_total = None
-    _all_total = None
-    if _me:
-        if created_by:
-            _all_total = _count_scenes_from_db(repo_key, q=q)
-        else:
-            _mine_total = _count_scenes_from_db(repo_key, q=q, created_by=_me)
+    if not _me:
+        _mine_total = None
+        _all_total = None
     return {"scenes": result, "total": _total, "mine_total": _mine_total,
             "all_total": _all_total}
 
@@ -2736,26 +2721,61 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     _err = None
     _log_prefix = f"List branches failed for {_pname} {owner}/{repo}"
     truncated = False
+    def _append_page(data):
+        for b in data:
+            branches.append({
+                "name": b.get("name", ""),
+                "protected": bool(b.get("protected", False)),
+            })
+
+    next_page = 1
     try:
-        page = 1
-        while page <= _BRANCHES_MAX_PAGES:
-            data = _client._card_or_legacy_get(f"{_path}?per_page=100&page={page}")
-            if isinstance(data, dict) and data.get("error"):
-                # Issue #4169：上游错误 dict（{"error":"HTTP 404","status_code":404,...}）
-                # 直接入统一分流，不再拼 RuntimeError 中转（原文不进响应体）
-                _err = data
-                break
-            if not isinstance(data, list) or not data:
-                break
-            for b in data:
-                branches.append({
-                    "name": b.get("name", ""),
-                    "protected": bool(b.get("protected", False)),
-                })
-            if len(data) < 100:
-                break
-            page += 1
-        truncated = page > _BRANCHES_MAX_PAGES
+        data = _client._card_or_legacy_get(f"{_path}?per_page=100&page=1")
+        if isinstance(data, dict) and data.get("error"):
+            _err = data
+        elif isinstance(data, list) and data:
+            _append_page(data)
+            if len(data) >= 100:
+                next_page = 2
+                if _BRANCHES_MAX_PAGES > 1:
+                    data2 = _client._card_or_legacy_get(f"{_path}?per_page=100&page=2")
+                    if isinstance(data2, dict) and data2.get("error"):
+                        _err = data2
+                    elif isinstance(data2, list) and data2:
+                        _append_page(data2)
+                        if len(data2) >= 100:
+                            next_page = 3
+                            if _BRANCHES_MAX_PAGES > 2:
+                                from concurrent.futures import ThreadPoolExecutor
+                                _pages = list(range(3, _BRANCHES_MAX_PAGES + 1))
+
+                                def _fetch(_p):
+                                    try:
+                                        return True, _client._card_or_legacy_get(
+                                            f"{_path}?per_page=100&page={_p}")
+                                    except Exception as _e:
+                                        return False, _e
+
+                                with ThreadPoolExecutor(
+                                        max_workers=min(_BRANCHES_FETCH_WORKERS, len(_pages))) as _pool:
+                                    _results = dict(zip(_pages, _pool.map(_fetch, _pages)))
+                                for _p in _pages:
+                                    _ok, _data = _results.get(_p, (False, None))
+                                    if not _ok:
+                                        _err = _data
+                                        break
+                                    if isinstance(_data, dict) and _data.get("error"):
+                                        _err = _data
+                                        break
+                                    if not isinstance(_data, list) or not _data:
+                                        next_page = _p
+                                        break
+                                    _append_page(_data)
+                                    if len(_data) < 100:
+                                        next_page = _p
+                                        break
+                                    next_page = _p + 1
+        truncated = next_page > _BRANCHES_MAX_PAGES
     except HTTPException:
         raise
     except Exception as e:
