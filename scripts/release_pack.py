@@ -26,11 +26,6 @@ from src.domains.contracts.registry_files import (  # noqa: E402
     CONTRACTS_REQUIRED_FILES,
     REQUIRED_RELEASED_GLOB,
 )
-# Issue #5404：壳页内联 handler 符号存在性断言——与 scripts/check_shell_inline_handlers.py
-# 同一解析源（产物哨兵在场对照 shell-dist/js，否则回退源码 shell/js，与
-# frontend_assets.resolve_frontend_static_dirs 运行期挂载同口径）。html 引用的
-# app.X 不在实际下发的 app.js 导出表里 = 发布产物错配（#5404 线上 P0 形态），
-# 必须在出包前 fail-loud，复用函数避免两套解析分叉。
 from scripts.check_shell_inline_handlers import collect_missing as _collect_inline_missing  # noqa: E402
 
 
@@ -265,18 +260,11 @@ def pack_backend(ts):
         print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/api.js")
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
-    # Issue #5404 QA 复审 Required：只断言 api.js 不够——哨兵在场而 app.js 缺件
-    # 正是「半套产物」（旧 api.js + 未同批 app.js），会让符号守卫静默跳过。与
-    # api.js 缺件同口径 fail-loud，杜绝半套产物出包。
     shell_dist_app = os.path.join(ROOT, "src", "api", "frontend", "shell-dist", "js", "app.js")
     if not os.path.isfile(shell_dist_app):
         print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/app.js")
         print("        （api.js 哨兵在场但 app.js 缺件 = 半套产物，禁止出包；请同源重建）")
         sys.exit(1)
-    # Issue #5404：壳页内联 handler 引用的 app.* 必须在实际下发的 app.js 导出表里。
-    # 事故形态：只更新壳页 html、未重建 app.js（toggleRepoPicker 四台主控全红）——
-    # 源码成对、产物错配，故对照 _js_root()（产物优先、源码回退）而不是只看源码。
-    # 缺失即阻断出包：html 与 app.js 必须同批构建/发布（cacheVer 与 app.js?v= 同批）。
     _inline_missing = collect_inline_handler_missing(ROOT)
     if _inline_missing:
         print(f"[FATAL] 壳页内联 handler 引用的 app.* 不在 app.js 导出表（{len(_inline_missing)} 项，发布产物错配）：")

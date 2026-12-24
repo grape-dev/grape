@@ -9,6 +9,7 @@
 
 ### 切片 2（红→绿）：产物级守卫脚本 + release_pack 接线
 - **seam**：`scripts/check_shell_inline_handlers.py` 的 `collect_missing(root) -> list[str]`（纯函数，产物/源码同口径解析）；`release_pack.pack_backend` 在 static-dist 断言后调用同一函数。
+- **同批次绑定**：`build-shell-legacy.mjs` 构建时把壳页 `app.js?v=` 与 `__I18N_CACHE_VER__` 写入 `shell-dist/js/build-stamp.json`；产物在场时 `collect_missing` 比对壳页与标记，不一致（单独覆盖 html）即判缺失，`pack_backend` 同步 `[FATAL]` 阻断出包。
 - 红：pytest 用例（`tests/scripts/test_check_shell_inline_handlers.py`）用 tmp_path 构造「html 有 onclick app.foo、app.js 无 foo」的最小树 → 断言 collect_missing 报 foo；构造成对树 → 断言空。先跑红（脚本不存在 ImportError）。
 - 绿：实现脚本 + `release_pack` 接线；接线守卫用既有源级守卫测试风格（ast/py_compile + 直接调用断言），不 mock 打包全流程。
 

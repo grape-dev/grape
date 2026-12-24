@@ -20,9 +20,12 @@
    未开）回退源码 shell/js 照常对照，结果同为 [PASS]/[FAIL]（无 SKIP 态）；
    `--require-artifacts` 下产物哨兵缺失才 FAIL。无论产物还是源码回退，对照目标
    app.js 缺件一律 fail-closed（不再静默跳过符号对照）。
+4. 构建产物在场时校验壳页 index.html 的 `app.js?v=` 与 `__I18N_CACHE_VER__`
+   必须与构建时写入 `shell-dist/js/build-stamp.json` 的同批次值一致；不一致即
+   FAIL，单独覆盖 html（未同批重建 app.js）的发布被拒绝。
 
 用法：
-    python3 scripts/check_shell_inline_handlers.py                # 源级对照 + 产物对照（在场时）
+    python3 scripts/check_shell_inline_handlers.py
     python3 scripts/check_shell_inline_handlers.py --require-artifacts
     （--require-artifacts 时产物哨兵缺失 = FAIL，供 CI/部署线在构建后使用）
 
@@ -32,6 +35,7 @@ release_pack.pack_backend 复用 collect_missing() 做出包断言（同一解�
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -39,11 +43,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = REPO_ROOT / "src" / "api" / "frontend"
 
-# 与 frontend_assets.resolve_frontend_static_dirs 同口径的产物哨兵
 ARTIFACT_SENTINEL = FRONTEND / "shell-dist" / "js" / "api.js"
+BUILD_STAMP_NAME = "build-stamp.json"
 
-INLINE_REF = re.compile(r"""\son[a-z]+\s*=\s*"\s*app\.([A-Za-z_$][\w$]*)\s*\(""")
+INLINE_ATTR = re.compile(r"""\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+APP_REF = re.compile(r"""\bapp\.([A-Za-z_$][\w$]*)""")
+APP_JS_VERSION = re.compile(r"""/static/js/app\.js\?v=(\d+)""")
+I18N_CACHE_VER = re.compile(r"""__I18N_CACHE_VER__\s*=\s*['"]([^'"]+)['"]""")
 EXPORT_ITEM = re.compile(r"""(?:^|,)\s*([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*))?""")
+
+
+def _inline_refs(html: str) -> set[str]:
+    refs: set[str] = set()
+    for m in INLINE_ATTR.finditer(html):
+        value = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+        refs.update(APP_REF.findall(value))
+    return refs
 
 
 def _exported_names(app_src: str) -> set[str] | None:
@@ -83,24 +98,57 @@ def _js_root(root: Path) -> tuple[Path, bool]:
     return root / "src" / "api" / "frontend" / "shell" / "js", False
 
 
+def _artifact_binding_missing(shell_dir: Path, js_dir: Path) -> list[str]:
+    """校验壳页 html 与构建产物同批次（cacheVer 与 app.js?v= 绑定）。"""
+    stamp_path = js_dir / BUILD_STAMP_NAME
+    if not stamp_path.is_file():
+        return [f"<{stamp_path.name} 缺件：壳页 cacheVer 与 app.js?v= 同批次校验无法执行>"]
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [f"<{stamp_path.name} 解析失败：壳页 cacheVer 与 app.js?v= 同批次校验无法执行>"]
+    stamp_ver = stamp.get("app_js_version")
+    stamp_cv = stamp.get("i18n_cache_ver")
+    if not stamp_ver or not stamp_cv:
+        return [f"<{stamp_path.name} 缺少 app_js_version/i18n_cache_ver>"]
+    index = shell_dir / "index.html"
+    if not index.is_file():
+        return ["<壳页 index.html 缺件：cacheVer 与 app.js?v= 同批次校验无法执行>"]
+    html = index.read_text(encoding="utf-8", errors="replace")
+    ver_m = APP_JS_VERSION.search(html)
+    cv_m = I18N_CACHE_VER.search(html)
+    missing: list[str] = []
+    if not ver_m:
+        missing.append("index.html:<缺少 /static/js/app.js?v= 引用，无法校验同批次>")
+    elif ver_m.group(1) != str(stamp_ver):
+        missing.append(
+            f"index.html:app.js?v={ver_m.group(1)} 与构建产物同批次值 v={stamp_ver} 不一致"
+            "（单独覆盖 html 的发布被拒绝）"
+        )
+    if not cv_m:
+        missing.append("index.html:<缺少 __I18N_CACHE_VER__ 标记，无法校验同批次>")
+    elif cv_m.group(1) != str(stamp_cv):
+        missing.append(
+            f"index.html:cacheVer={cv_m.group(1)} 与构建产物同批次值 {stamp_cv} 不一致"
+            "（单独覆盖 html 的发布被拒绝）"
+        )
+    return missing
+
+
 def collect_missing(root: Path | str = REPO_ROOT) -> list[str]:
-    """全量对照：返回缺失符号列表（空 = 健康）。
+    """全量对照：返回缺失符号与同批次不一致列表（空 = 健康）。
 
     条目形如 'index.html:foo'（页面:符号）。html 取 shell 目录全部页面，
     app.js 取 _js_root() 解析出的实际下发版本（产物优先、源码回退）。
     """
     root = Path(root)
     shell_dir = root / "src" / "api" / "frontend" / "shell"
-    pages = sorted(shell_dir.glob("*.html"))
+    pages = sorted(shell_dir.glob("*.html")) if shell_dir.is_dir() else []
     if not pages:
-        return []
+        return ["<壳页 html 缺件：壳页内联 handler 符号对照无法执行>"]
     js_dir, is_artifact = _js_root(root)
     app_js = js_dir / "app.js"
     if not app_js.is_file():
-        # 对照目标 app.js 缺件 = 守卫无法判定，必须 fail-closed（与
-        # check_frontend_syntax_target / release_pack 的缺件 fail-loud 同口径）。
-        # 事故面正是「哨兵 api.js 在场、app.js 未同批下发」的半套产物，若在此
-        # 静默跳过符号对照，半套产物会通过 CI/出包（Issue #5404 QA 复审 Required）。
         origin = "shell-dist/js（构建产物）" if is_artifact else "shell/js（源码回退）"
         return [f"<{origin} app.js 缺件：壳页内联 handler 符号对照无法执行>"]
     exports = _exported_names(app_js.read_text(encoding="utf-8", errors="replace"))
@@ -109,9 +157,11 @@ def collect_missing(root: Path | str = REPO_ROOT) -> list[str]:
     missing: list[str] = []
     for page in pages:
         html = page.read_text(encoding="utf-8", errors="replace")
-        for sym in sorted(set(INLINE_REF.findall(html))):
+        for sym in sorted(_inline_refs(html)):
             if sym not in exports:
                 missing.append(f"{page.name}:{sym}")
+    if is_artifact:
+        missing.extend(_artifact_binding_missing(shell_dir, js_dir))
     return missing
 
 

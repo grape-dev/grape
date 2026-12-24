@@ -1,22 +1,3 @@
-/*
- * Issue #5404：壳页内联 handler 引用的 app.* 必须存在于 app.js 导出表。
- *
- * 事故形态（2026-12-03 线上 P0）：发布产物错配——shell/index.html 写死
- *   <button onclick="app.toggleRepoPicker(event)">
- * 但同批发布的 /static/js/app.js 是未重建的旧 bundle，无该函数，点击报
- * `TypeError: app.toggleRepoPicker is not a function`（8 用户 / 9 session / 18 次，
- * 覆盖 #dash、#event、场景市场、autopilot 详情、#tasks 等全部 app 路径）。
- * 源码两文件均含符号（#5269 成对引入），错的是产物——所以本守卫同时给
- * scripts/check_shell_inline_handlers.py（产物级）当解析口径的源级参照。
- *
- * 与 tests/js/test_beta_apply_inline_handlers.js（#4481）同族但断言面更宽：
- *   #4481 钉 beta-apply 链路三要素 + 全量导出对照；
- *   本守卫专钉 #5404 事故符号 toggleRepoPicker 的「定义/导出/按钮引用」三要素
- *   全部在场，并对 index.html 全量 onclick 符号做机械对照（缺失集合必须为空），
- *   另含内置负例（内存构造缺失符号场景）自证判红能力——不依赖手工破坏源文件。
- *
- * 运行：node tests/js/test_issue_5404_shell_inline_symbols.js
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -34,8 +15,6 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// —— 解析器：app.js 末尾 window.app = app 之前最后一个 return {...} 即对外导出表 ——
-// （与 #4481 守卫同口径：导出表是 onclick="app.X" 真正调用的面）
 function exportedNames(src) {
   const at = src.indexOf('window.app = app');
   assert.ok(at > 0, 'app.js 里应存在 window.app = app 赋值（导出契约锚点）');
@@ -55,12 +34,16 @@ function exportedNames(src) {
   return names;
 }
 
-// 内联 handler 引用：onclick="app.foo(...)" / onchange="app.bar(event)"
 function inlineHandlerRefs(src) {
   const refs = new Set();
-  const re = /\son[a-z]+\s*=\s*"\s*app\.([A-Za-z_$][\w$]*)\s*\(/g;
+  const attr = /\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m;
-  while ((m = re.exec(src))) refs.add(m[1]);
+  while ((m = attr.exec(src))) {
+    const value = m[1] !== undefined ? m[1] : (m[2] || '');
+    const appRef = /\bapp\.([A-Za-z_$][\w$]*)/g;
+    let r;
+    while ((r = appRef.exec(value))) refs.add(r[1]);
+  }
   return refs;
 }
 
@@ -94,8 +77,6 @@ check('shell/index.html 全量内联 handler 均已导出', function () {
 });
 
 check('守卫自证：内存构造缺失符号场景必须判红', function () {
-  // 模拟 #5404 事故形态：html 引用 app.toggleRepoPicker，app.js 导出表被裁掉该项。
-  // 只在内存里跑解析器（不写文件），证明「符号缺失 → 非空缺失集合」判红路径可用。
   const brokenApp = APP.replace(/toggleRepoPicker, /, '');
   assert.ok(!exportedNames(brokenApp).has('toggleRepoPicker'),
     '负例前置：裁掉导出项后应解析不到 toggleRepoPicker');
@@ -104,6 +85,14 @@ check('守卫自证：内存构造缺失符号场景必须判红', function () {
   });
   assert.ok(missing.indexOf('toggleRepoPicker') >= 0,
     '负例应报出 toggleRepoPicker（实际缺失集合: ' + missing.join(', ') + '）');
+});
+
+check('守卫自证：单引号与无括号引用同样纳入对照', function () {
+  const refs = inlineHandlerRefs(
+    "<button onclick='app.foo()'></button><div onchange=\"app.bar\"></div>",
+  );
+  assert.ok(refs.has('foo'), '单引号 attribute 中的 app.foo 应被识别');
+  assert.ok(refs.has('bar'), '无括号的 app.bar 引用应被识别');
 });
 
 console.log('\n[test_issue_5404_shell_inline_symbols] ' + passed + ' checks passed');

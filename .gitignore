@@ -109,7 +109,6 @@ scripts/check_*.py
 !scripts/check_db_lock_external_io.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
-# Issue #5404：壳页内联 handler 符号存在性门禁（CI / release_pack 出包断言引用，须入库）
 !scripts/check_shell_inline_handlers.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py

@@ -35,12 +35,14 @@
 | `tests/js/test_issue_5404_shell_inline_symbols.js` | CI / 本地 | 源码 `shell/index.html` + `shell/js/app.js` | 断言失败（红测试） |
 | `scripts/check_shell_inline_handlers.py` | CI 构建后 / 部署线 | 产物 `shell-dist/js/**`（哨兵缺失→源码回退，与运行期 resolver 同口径） | `[FAIL]` + exit 1 |
 | `scripts/release_pack.py` `pack_backend` | 打包（出包前） | 同上（复用同一解析函数，单一事实源） | `[FATAL]` + `sys.exit(1)` |
+| `src/api/frontend/app/scripts/build-shell-legacy.mjs` → `shell-dist/js/build-stamp.json` | 构建 | 壳页 `index.html` 的 `app.js?v=` 与 `__I18N_CACHE_VER__` | 标记缺失 `FATAL` exit 1；产物在场时守卫/出包断言比对壳页与标记，不同批（单独覆盖 html）即 `[FAIL]`/`[FATAL]` |
 
 ## 验收标准
 
 - [x] 前端符号对照测试合入，`node tests/js/test_issue_5404_shell_inline_symbols.js` 通过并接入 CI；
 - [x] 发布流水线（release_pack）断言 onclick `app.X` 必须在 app.js 中存在，构造缺失符号可阻断出包；
 - [x] 产物级守卫 `check_shell_inline_handlers.py` 支持干净 checkout（哨兵缺失→回退源码对照，结果为 `[PASS]`/`[FAIL]`，无 SKIP 态）与 `--require-artifacts`（构建后产物缺件/哨兵缺失即 `[FAIL]`）两态；
+- [x] `cacheVer` 与 `app.js?v=` 同批次校验生效：构建脚本 `build-shell-legacy.mjs` 把壳页 `index.html` 的 `app.js?v=` 与 `__I18N_CACHE_VER__` 写入 `shell-dist/js/build-stamp.json`，产物在场时 `check_shell_inline_handlers.py` 与 `release_pack` 出包断言比对二者，单独覆盖 html 的发布被拒绝；
 - [ ] 四台主控同源重发（sre 协同，非本 PR 范围）。
 
 ## 风险
