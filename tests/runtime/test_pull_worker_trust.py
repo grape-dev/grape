@@ -79,6 +79,29 @@ def test_check_install_url_refuses_http_mismatch(monkeypatch):
     assert "got http scheme" in reason
 
 
+def test_check_install_url_refuses_http_without_http_base(monkeypatch):
+    from src.kernel.upgrade_trust import check_install_url
+
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    allowed, _reason = check_install_url("http://ctrl.test/install", configured_base="")
+    assert not allowed
+
+
+def test_check_install_url_refuses_http_other_origin(monkeypatch):
+    from src.kernel.upgrade_trust import check_install_url
+
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    allowed, _reason = check_install_url("http://evil.test/install",
+                                         configured_base="http://ctrl.test")
+    assert not allowed
+    allowed, _reason = check_install_url("http://ctrl.test:9000/install",
+                                         configured_base="http://ctrl.test")
+    assert not allowed
+    allowed, _reason = check_install_url("http://ctrl.test:8080/install",
+                                         configured_base="http://ctrl.test:8080")
+    assert allowed
+
+
 def test_check_install_url_http_opt_in_runs(monkeypatch):
     from src.kernel.upgrade_trust import check_install_url
 

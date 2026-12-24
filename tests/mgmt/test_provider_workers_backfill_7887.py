@@ -68,14 +68,13 @@ def test_backfill_adds_primary_for_legacy_provider_and_is_idempotent():
         conn.close()
 
 
-def test_backfill_does_not_override_existing_binding():
+def test_backfill_promotes_existing_member_for_primary_credential():
     from src.domains.mgmt.migrations.worker_core import ensure_worker_core_schema
 
     conn = _make_db([
         ("p-existing", "cube", "https://cube.example", 202, "2026-12-01 10:00:00"),
     ])
     try:
-        # 原表已存在且已有 member/primary 语义的绑定（旧迁移只建表）。
         ensure_worker_core_schema(conn)
         conn.execute(
             "UPDATE grape_t_sandbox_provider_workers SET role='member', created_by='ops' "
@@ -87,7 +86,57 @@ def test_backfill_does_not_override_existing_binding():
             "SELECT role, created_by FROM grape_t_sandbox_provider_workers "
             "WHERE provider_id='p-existing'"
         ).fetchone()
-        assert row == ("member", "ops")
+        assert row == ("primary", "ops")
+    finally:
+        conn.close()
+
+
+def test_backfill_keeps_existing_primary_and_unrelated_member_binding():
+    from src.domains.mgmt.migrations.worker_core import (
+        _PROVIDER_WORKERS_DDL, ensure_worker_core_schema,
+    )
+
+    conn = _make_db([
+        ("p-existing", "cube", "https://cube.example", 202, "2026-12-01 10:00:00"),
+    ])
+    try:
+        conn.execute(_PROVIDER_WORKERS_DDL)
+        conn.execute(
+            "INSERT INTO grape_t_sandbox_provider_workers "
+            "(provider_id, credential_id, role, created_by, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("p-existing", 999, "primary", "ops", "2026-12-01 10:00:00"),
+        )
+        conn.execute(
+            "INSERT INTO grape_t_sandbox_provider_workers "
+            "(provider_id, credential_id, role, created_by, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("p-existing", 202, "member", "ops", "2026-12-01 10:00:00"),
+        )
+        conn.commit()
+        ensure_worker_core_schema(conn)
+        rows = dict(conn.execute(
+            "SELECT credential_id, role FROM grape_t_sandbox_provider_workers "
+            "WHERE provider_id='p-existing'"
+        ).fetchall())
+        assert rows == {999: "primary", 202: "member"}
+    finally:
+        conn.close()
+
+
+def test_backfill_raises_when_credential_shared_by_two_providers():
+    from src.domains.mgmt.migrations.worker_core import ensure_worker_core_schema
+
+    conn = _make_db([
+        ("p-first", "cube", "https://cube.example", 404, "2026-12-01 10:00:00"),
+        ("p-second", "cube", "https://cube.example", 404, "2026-12-01 10:00:00"),
+    ])
+    try:
+        with pytest.raises(RuntimeError, match="缺少绑定行的 Provider"):
+            ensure_worker_core_schema(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM grape_t_sandbox_provider_workers"
+        ).fetchone()[0] == 1
     finally:
         conn.close()
 
@@ -177,7 +226,7 @@ def test_new_migration_202612240004_backfills_after_004_already_stamped():
         conn.close()
 
 
-def test_existing_non_primary_binding_satisfies_post_check():
+def test_migration_promotes_existing_member_binding_for_primary_credential():
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
 
@@ -199,6 +248,26 @@ def test_existing_non_primary_binding_satisfies_post_check():
             "SELECT role, created_by FROM grape_t_sandbox_provider_workers "
             "WHERE provider_id='p-member'"
         ).fetchone()
-        assert row == ("member", "ops")
+        assert row == ("primary", "ops")
+    finally:
+        conn.close()
+
+
+def test_migration_fails_loudly_on_shared_credential_conflict():
+    from src.api import db_setup
+    from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
+
+    mig = [m for m in db_setup._MIGRATIONS if m.version == "202612240004"][0]
+    conn = _make_db([
+        ("p-a", "cube", "https://cube.example", 606, "2026-12-01 10:00:00"),
+        ("p-b", "cube", "https://cube.example", 606, "2026-12-01 10:00:00"),
+    ])
+    try:
+        conn.execute(_PROVIDER_WORKERS_DDL)
+        conn.commit()
+        with pytest.raises(RuntimeError, match="缺少绑定行的 Provider"):
+            mig.fn(conn)
+        with pytest.raises(RuntimeError, match="202612240004 post_check"):
+            mig.post_check(conn)
     finally:
         conn.close()

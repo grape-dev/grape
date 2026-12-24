@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from src.kernel.config import log
@@ -47,21 +48,25 @@ def _block(reason: str, detail: str = "") -> ClaimBlock:
 
 _SESSION_CAPACITY_COLUMNS = ("session_circuit_until", "session_circuit_half_open",
                               "llm_provider_ok")
+_CAPACITY_SELECT_COLUMNS = _SESSION_CAPACITY_COLUMNS + ("runtime_type", "runtime_info")
 
 
 def _is_missing_column_error(exc: Exception, columns) -> bool:
     """只匹配「缺列」SQL 错误；其它 SQL/连接错误不得借老库降级掩盖。
 
-    兼容 SQLite（no such column: xxx）、MySQL（1054 Unknown column 'xxx'）、
-    以及部分包装层的 doesn't exist 报错。缺的列必须是本次查询涉及的列名。
+    按方言精确匹配报错里的列名：SQLite ``no such column: x``、
+    MySQL ``Unknown column 'x'``、PostgreSQL ``column "x" does not exist``。
     """
     text = str(exc or "").lower()
-    if not any(str(col).lower() in text for col in columns):
-        return False
-    return any(marker in text for marker in (
-        "no such column", "unknown column", "doesn't exist", "does not exist",
-        "1054", "42883",
-    ))
+    for col in columns:
+        name = re.escape(str(col).lower())
+        if re.search(
+                rf"no such column:?\s*['\"]?{name}(?:['\"]|\b)"
+                rf"|unknown column\s+['\"]?{name}(?:['\"]|\b)"
+                rf"|(?:column\s+)?['\"]?{name}['\"]?\s+(?:does not exist|doesn't exist)",
+                text):
+            return True
+    return False
 
 
 def _capacity_compat_defaults(rid) -> tuple:
@@ -174,7 +179,7 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
     except Exception as _sexc:
         # 老库缺 session/容量列：安全默认值降级（不因缺列全量拒领）；
         # 其它 SQL/连接错误必须 fail-closed，不能当「无 session 状态」放行。
-        if _is_missing_column_error(_sexc, _SESSION_CAPACITY_COLUMNS):
+        if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
             erow, _compat_read_error = _read_capacity_compat_row(cursor, runtime_id)
             if _compat_read_error:
                 out["read_error"] = True
@@ -253,7 +258,7 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             _SESSION_CAPACITY_SELECT +
             f" FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
     except Exception as _sexc:
-        if _is_missing_column_error(_sexc, _SESSION_CAPACITY_COLUMNS):
+        if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
             # 老库缺 session/容量列：逐个回安全默认行（runtime_type/runtime_info
             # 仍存在时尽量保留，供容量判定使用）。
             erows = []
@@ -355,7 +360,7 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
             return _block("session_circuit", detail="session channel circuit open")
     except Exception as _se:  # noqa: BLE001 - session 闸故障必须 fail-closed
         log.warning(f"claim gate: session gate failed for {runtime_id}: {_se}")
-        return _block("session_gate_error",
+        return _block("session_read_error",
                       detail="session gate check failed; claim denied (fail-closed)")
     from src.domains.runtime.engine.service import (
         _claim_reject_reason, _has_verified_executor,
@@ -407,7 +412,7 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
         except Exception as _we:  # noqa: BLE001 - 并发闸故障必须 fail-closed
             log.warning(f"claim gate: worker saturation check failed for "
                         f"{runtime_id}: {_we}")
-            return _block("worker_saturated_error",
+            return _block("worker_saturated_read_error",
                           detail="worker saturation check failed; claim denied (fail-closed)")
     return _allow()
 
@@ -532,7 +537,7 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
     except Exception as exc:  # noqa: BLE001 - 磁盘守卫异常必须 fail-closed
         log.warning(f"claim gate: disk decision failed {task_id}: {exc}")
         disk_blocked = True
-        disk_block_reason = "disk_check_error"
+        disk_block_reason = "disk_read_error"
     if str(task.get("pool_selector") or "").strip():
         try:
             selector_blocked = bool(
@@ -540,7 +545,7 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
         except Exception as exc:  # noqa: BLE001 - selector 守卫异常必须 fail-closed
             log.warning(f"claim gate: selector decision failed {task_id}: {exc}")
             selector_blocked = True
-            selector_block_reason = "selector_error"
+            selector_block_reason = "selector_read_error"
     if tags is None:
         try:
             from src.domains.runtime.engine.agent_tags import load_engine_tags

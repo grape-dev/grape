@@ -84,18 +84,27 @@ def allow_insecure_install_url() -> bool:
     return _env_flag("GRAPE_ALLOW_INSECURE_HTTP")
 
 
+def _http_origin(parts) -> "tuple[str, int]":
+    port = parts.port
+    if port is None:
+        port = 80 if parts.scheme.lower() == "http" else 443
+    return (str(parts.hostname or "").lower(), int(port))
+
+
 def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]":
     """(allowed, reason). HTTPS always; HTTP only under explicit opt-in or when
-    the worker is already configured with an HTTP controller base (backward
-    compatible with deployments that have always used plain HTTP)."""
-    scheme = str(urlsplit(str(url or "")).scheme or "").strip().lower()
+    the URL targets the same origin as an HTTP controller base the worker is
+    already configured with (backward compatible with plain-HTTP deployments)."""
+    parts = urlsplit(str(url or ""))
+    scheme = str(parts.scheme or "").strip().lower()
     if scheme == "https":
         return True, ""
     if scheme == "http":
         if allow_insecure_install_url():
             return True, "insecure_http_allowed"
-        base_scheme = str(urlsplit(str(configured_base or "")).scheme or "").strip().lower()
-        if base_scheme == "http":
+        base = urlsplit(str(configured_base or ""))
+        if str(base.scheme or "").strip().lower() == "http" \
+                and _http_origin(parts) == _http_origin(base):
             return True, "insecure_http_matches_controller"
     return False, ("install script URL must be https (or match an explicitly "
                    "configured http controller; set "

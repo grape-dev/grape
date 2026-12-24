@@ -30,7 +30,7 @@ def test_session_gate_error_fails_closed(monkeypatch):
     monkeypatch.setattr(session_guard, "session_claim_allowed",
                         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
     block = engine_claim_block(object(), 1, state=_state(), check_capacity=False)
-    assert block.allowed is False and block.reason == "session_gate_error", block
+    assert block.allowed is False and block.reason == "session_read_error", block
 
 
 def test_capacity_error_fails_closed(monkeypatch):
@@ -51,7 +51,7 @@ def test_worker_saturation_error_fails_closed(monkeypatch):
     block = engine_claim_block(object(), 1,
                                state=_state(credential_id=9, session_loaded=True),
                                check_capacity=False)
-    assert block.allowed is False and block.reason == "worker_saturated_error", block
+    assert block.allowed is False and block.reason == "worker_saturated_read_error", block
 
 
 class _TaskCursor:
@@ -79,7 +79,7 @@ def test_disk_guard_error_fails_closed(monkeypatch):
                         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
     cursor = _TaskCursor(("t-disk", "queued", 7, "qa", "", "", ""))
     block = task_claim_block(cursor, 7, "t-disk")
-    assert block.allowed is False and block.reason == "disk_check_error", block
+    assert block.allowed is False and block.reason == "disk_read_error", block
 
 
 def test_selector_guard_error_fails_closed(monkeypatch):
@@ -90,7 +90,7 @@ def test_selector_guard_error_fails_closed(monkeypatch):
                         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
     cursor = _TaskCursor(("t-sel", "queued", 7, "qa", "", "", "pool:bad"))
     block = task_claim_block(cursor, 7, "t-sel")
-    assert block.allowed is False and block.reason == "selector_error", block
+    assert block.allowed is False and block.reason == "selector_read_error", block
 
 
 class _OldRuntimeCursor:
@@ -163,3 +163,62 @@ def test_old_schema_compat_fallback_real_error_fails_closed():
     assert st["read_error"] is True, st
     block = engine_claim_block(object(), 1, state=st, check_capacity=False)
     assert block.allowed is False and block.reason == "runtime_read_error", block
+
+def _sqlite_runtimes(table_sql: str, row_sql: str = ""):
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(table_sql)
+    if row_sql:
+        conn.execute(row_sql)
+    conn.commit()
+    return conn.cursor()
+
+
+def test_sqlite_missing_session_columns_degrades_with_existing_capacity_columns():
+    cursor = _sqlite_runtimes(
+        "CREATE TABLE agent_runtimes (id INTEGER PRIMARY KEY, probe_status TEXT, "
+        "credential_id INTEGER, installed INTEGER, healthy INTEGER, "
+        "runtime_type TEXT, runtime_info TEXT)",
+        "INSERT INTO agent_runtimes VALUES (1, 'ok', 9, 1, 1, 'cube', '{}')",
+    )
+    st = _runtime_probe_state(cursor, 1)
+    assert st["read_error"] is False, st
+    assert st["session_loaded"] is True and st["capacity_loaded"] is True
+    assert st["runtime_type"] == "cube"
+    assert st["session_until"] == "" and st["llm_ok"] == 1
+
+
+def test_sqlite_missing_runtime_type_and_info_columns_degrades_to_defaults():
+    cursor = _sqlite_runtimes(
+        "CREATE TABLE agent_runtimes (id INTEGER PRIMARY KEY, probe_status TEXT, "
+        "credential_id INTEGER, installed INTEGER, healthy INTEGER)",
+        "INSERT INTO agent_runtimes VALUES (1, 'ok', 9, 1, 1)",
+    )
+    st = _runtime_probe_state(cursor, 1)
+    assert st["read_error"] is False, st
+    assert st["session_loaded"] is True and st["capacity_loaded"] is True
+    assert st["runtime_type"] == "" and st["runtime_info"] == "{}"
+
+
+def test_sqlite_missing_column_detection_is_name_precise():
+    from src.domains.runtime.engine.claim_gate import _is_missing_column_error
+
+    assert _is_missing_column_error(
+        RuntimeError("no such column: session_circuit_until"),
+        ("session_circuit_until", "llm_provider_ok"))
+    assert _is_missing_column_error(
+        RuntimeError("1054, \"Unknown column 'runtime_type' in 'field list'\""),
+        ("runtime_type", "runtime_info"))
+    assert _is_missing_column_error(
+        RuntimeError('column "runtime_info" does not exist'),
+        ("runtime_type", "runtime_info"))
+    assert not _is_missing_column_error(
+        RuntimeError("no such column: unrelated_column"),
+        ("session_circuit_until", "llm_provider_ok"))
+    assert not _is_missing_column_error(
+        RuntimeError("no such table: agent_runtimes"),
+        ("session_circuit_until", "llm_provider_ok"))
+    assert not _is_missing_column_error(
+        RuntimeError("database is locked (1054)"),
+        ("session_circuit_until", "llm_provider_ok"))

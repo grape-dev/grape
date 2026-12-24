@@ -247,7 +247,9 @@ def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
 def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
     """把旧列 provider_config.runtime_credential_id 幂等补成 primary 绑定行。
 
-    只增不改：已有绑定（含其他 role）不动；不改变旧列主凭据语义。
+    缺失绑定行用 INSERT ... IGNORE 补 primary；已有同凭据的非 primary 绑定行在
+    provider 尚无其他 primary 时提升为 primary（旧列仍标记主凭据，不改其值）。
+    回填后校验：任何 runtime_credential_id > 0 的 Provider 缺绑定行即抛错，不静默丢绑定。
     provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
     回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
     """
@@ -256,12 +258,39 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
         return 0
     if "runtime_credential_id" not in _cols(c, legacy_cfg):
         return 0
+    if not _table_exists(c, PROVIDER_WORKERS):
+        return 0
     if not now:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
     c.execute(provider_workers_backfill_sql(_insert_ignore_prefix(conn)), (now,))
-    return int(getattr(c, "rowcount", 0) or 0)
+    changed = int(getattr(c, "rowcount", 0) or 0)
+    c.execute(
+        f"SELECT w.provider_id, w.credential_id FROM {PROVIDER_WORKERS} w "
+        f"JOIN {legacy_cfg} p ON p.id = w.provider_id "
+        "WHERE COALESCE(p.runtime_credential_id, 0) = w.credential_id "
+        "AND w.role <> 'primary' AND NOT EXISTS ("
+        f"SELECT 1 FROM {PROVIDER_WORKERS} w2 WHERE w2.provider_id = w.provider_id "
+        "AND w2.role = 'primary')")
+    to_promote = [(str(r[0]), r[1]) for r in (c.fetchall() or [])]
+    for pid, cid in to_promote:
+        c.execute(
+            f"UPDATE {PROVIDER_WORKERS} SET role='primary' "
+            "WHERE provider_id=? AND credential_id=? AND role <> 'primary'",
+            (pid, cid))
+        changed += int(getattr(c, "rowcount", 0) or 0)
+    c.execute(
+        f"SELECT p.id FROM {legacy_cfg} p "
+        "WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
+        f"SELECT 1 FROM {PROVIDER_WORKERS} w WHERE w.provider_id = p.id "
+        "AND w.credential_id = p.runtime_credential_id)")
+    missing = [str(r[0]) for r in (c.fetchall() or [])]
+    if missing:
+        raise RuntimeError(
+            "provider_workers 回填未收敛：缺少绑定行的 Provider "
+            + ", ".join(missing[:20]))
+    return changed
 
 
 def _index_names(cursor, table: str) -> set:
