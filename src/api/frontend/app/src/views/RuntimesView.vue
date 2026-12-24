@@ -2028,6 +2028,16 @@ const {
   revoke: revokeCredential,
   devboxAutoEnabled,
 })
+const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
+const credResult = ref(null)
+// AI Devspace
+const devspaces = ref([])
+const devspaceLoading = ref(false)
+const devspaceError = ref(null)
+const devspaceAuto = ref(false)
+let devspaceTimer = null
+let grapeUsername = ''
+
 const API = () => G.API
 const app = () => G.app
 function t(key, vars) {

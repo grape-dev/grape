@@ -33,7 +33,7 @@ export function useGlobalWorkersActions({
     providerActionReady, providerActionTip, validationState, executorState,
     executorCount, probeExecutorReady, probeBlockedTip, templateUnavailable,
     findProvider, providerIdOf, isSelectedProviderCurrent, rowProviderId,
-    engineName,
+    engineName, probeLabel,
   } = { ...display, engineName: data.engineName }
 
   const busy = ref(false)
