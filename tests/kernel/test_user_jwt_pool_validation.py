@@ -46,6 +46,7 @@ def _write_config(path, data=None, *, text=None):
 def user_pool_config(monkeypatch, tmp_path):
     """临时 security.json + 隔离/恢复 security_config 与 jwt_utils 全局状态。"""
     for name in ("JWT_SECRET", "ADMIN_JWT_SECRET", "GRAPE_LLM_TOKEN_SECRET",
+                 "JWT_ALLOW_LEGACY_NOKID",
                  "DEVOPS_DB_NAME", "DEVOPS_DB_URL", "GRAPE_DSN_RUNTIME",
                  "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT", "GRAPE_RUNTIME_DB_NAME",
                  "GRAPE_HOST_ENV", "RUNTIME_TASK_TIMEOUT"):
@@ -69,6 +70,7 @@ def user_pool_config(monkeypatch, tmp_path):
                         ("_SIGNING_SECRET", ""),
                         ("_USER_POOL_ERROR", ""),
                         ("_DEV_EPHEMERAL_SECRET", ""),
+                        ("_LEGACY_NOKID_FALLBACK_COUNT", 0),
                         ("JWT_SECRET", "")):
         monkeypatch.setattr(ju, name, value)
 
@@ -81,6 +83,14 @@ def _strong_env(monkeypatch):
     """模拟强 JWT_SECRET env（模块变量 + env 同时设置，验证不会被池错误绕过）。"""
     monkeypatch.setenv("JWT_SECRET", _ENV_JWT)
     monkeypatch.setattr(ju, "JWT_SECRET", _ENV_JWT)
+
+
+def _legacy_nokid_token(secret: str = _ENV_JWT, sub: str = "1") -> str:
+    now = int(time.time())
+    return jose_jwt.encode({
+        "sub": sub, "username": "alice", "type": "access", "ver": 0,
+        "iat": now, "exp": now + 600,
+    }, secret, algorithm=ju.JWT_ALGORITHM)
 
 
 # ── 池配置非法：fail-closed ────────────────────────────────────────────────
@@ -230,6 +240,66 @@ def test_production_criteria_no_pool_no_env_no_ephemeral_verify(
     assert ju.user_pool_config_error() == ""
     assert ju._get_verify_secret("") is None
     assert ju._DEV_EPHEMERAL_SECRET == ""
+
+
+@pytest.mark.parametrize("cfg,env", [
+    ({"env": "production"}, {}),
+    ({"env": "development"}, {"DEVOPS_DB_NAME": "sample_prod_db"}),
+    ({"env": "development"}, {"GRAPE_HOST_ENV": "production"}),
+])
+def test_production_pool_rejects_legacy_nokid_by_default(
+        user_pool_config, monkeypatch, cfg, env):
+    """生产判据 + 有效 jwt 池 + 开关关闭：无 kid 伪造 token 拒绝，带 kid 正常 token 放行。"""
+    _strong_env(monkeypatch)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg_data = dict(cfg)
+    cfg_data["jwt"] = {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}
+    _write_config(user_pool_config, cfg_data)
+
+    forged = _legacy_nokid_token()
+    assert ju._get_verify_secret("") is None
+    assert ju.verify_access_token(forged) is None
+    assert ju.verify_refresh_token(jose_jwt.encode({
+        "sub": "1", "username": "alice", "type": "refresh", "ver": 0,
+        "max_exp": int(time.time()) + 3600,
+        "iat": int(time.time()), "exp": int(time.time()) + 600,
+    }, _ENV_JWT, algorithm=ju.JWT_ALGORITHM)) is None
+
+    normal = ju.create_access_token("1", "alice", 1)
+    payload = ju.verify_access_token(normal)
+    assert payload and payload["kid"] == "k1" and payload["sub"] == "1"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
+
+
+def test_legacy_nokid_switch_warns_and_counts(user_pool_config, monkeypatch, caplog):
+    """兼容开关开启：生产判据+池下允许无 kid 回退 JWT_SECRET，WARNING 并计数。"""
+    _strong_env(monkeypatch)
+    monkeypatch.setenv("JWT_ALLOW_LEGACY_NOKID", "1")
+    _write_config(user_pool_config, {"env": "production", "jwt": {
+        "secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
+
+    forged = _legacy_nokid_token(sub="42")
+    with caplog.at_level("WARNING", logger="devops-bot"):
+        assert ju.verify_access_token(forged)["sub"] == "42"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 1
+    assert any("JWT_ALLOW_LEGACY_NOKID" in r.message for r in caplog.records)
+
+    with caplog.at_level("WARNING", logger="devops-bot"):
+        assert ju.verify_access_token(forged)["sub"] == "42"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 2
+
+
+def test_non_production_pool_keeps_legacy_nokid_fallback(user_pool_config, monkeypatch):
+    """非生产 + 池：保持原逻辑，无 kid 旧 token 仍按 JWT_SECRET 验签且不告警计数。"""
+    _strong_env(monkeypatch)
+    _write_config(user_pool_config, {
+        "env": "development",
+        "jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"},
+    })
+    legacy = _legacy_nokid_token()
+    assert ju.verify_access_token(legacy)["sub"] == "1"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
 
 
 def test_module_hook_compat_without_pool(user_pool_config, monkeypatch):

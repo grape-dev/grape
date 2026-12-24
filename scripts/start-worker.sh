@@ -68,6 +68,7 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
+unset JWT_SECRET
 # 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
 # 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：

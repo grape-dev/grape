@@ -21,6 +21,7 @@ Environment=GRAPE_WORKER_PORT=38083
 # worker trace 中继上游（Issue #3749）：OTLP_RELAY_TARGET=http://<lgtm-host>:4318（不含 /v1/traces），
 # 经 /etc/grape/grape.env 注入；未配置 = 中继禁用（POST /api/runtime/traces 恒 503，worker span 丢失）。
 EnvironmentFile=/etc/grape/grape.env
+UnsetEnvironment=JWT_SECRET
 # Issue #4203：内存边界显式化——OOM 变成可预测的 cgroup 失败而非整机风险。
 # MemoryHigh=6G 软限（回收压力起峰），MemoryMax=8G 硬限（16G 主机保守默认）。
 # ⚠️ 若本机 worker 实际由模板单元 grape@worker.service 托管（ExecStart →

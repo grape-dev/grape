@@ -6,7 +6,8 @@
   - 生产环境通过 JWT_SECRET_KEYS 配置多密钥池，格式 "kid1:secret1,kid2:secret2"
   - JWT_KID_CURRENT 指定当前签发密钥的 kid
   - 签发时 payload 加 kid 字段，用对应 secret 签名
-  - 验签时先尝试从 payload 取 kid，从密钥池查 secret；无 kid 则 fallback 到 JWT_SECRET（兼容旧 token）
+  - 验签时先尝试从 payload 取 kid，从密钥池查 secret；生产判据下已配置有效池时
+    无 kid 拒绝（显式开启 JWT_ALLOW_LEGACY_NOKID 时兼容回退 JWT_SECRET）
   - 轮换流程：添加新密钥到 JWT_SECRET_KEYS → 修改 JWT_KID_CURRENT → 旧密钥保留 30 天 → 移除
 
 Access Token：
@@ -128,6 +129,13 @@ _INSECURE_SECRETS = {"", "grape-dev-secret-change-in-production", "change-me-in-
 
 # 开发/测试模式进程内随机兜底密钥（无 JWT_SECRET/密钥池 时生成，不可预测）
 _DEV_EPHEMERAL_SECRET = ""
+
+ALLOW_LEGACY_NOKID_ENV = "JWT_ALLOW_LEGACY_NOKID"
+_LEGACY_NOKID_FALLBACK_COUNT = 0
+
+
+def _allow_legacy_nokid() -> bool:
+    return os.environ.get(ALLOW_LEGACY_NOKID_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 # 用户 JWT 池刷新锁：与 _POOL_SNAPSHOT 配套，保证重算与读取看到完整的一组池变量。
 _POOL_LOCK = threading.RLock()
@@ -260,6 +268,7 @@ def _get_verify_secret(kid: str) -> str | None:
     调用前刷新配置池快照：轮换保留旧 kid 时旧 token 仍可验，移除后拒绝；配置校验
     失败时 `_SECRET_KEYS` 仍保留已解析条目（≥32 的旧 kid 仍可验）。
     """
+    global _LEGACY_NOKID_FALLBACK_COUNT
     _refresh_user_pool()
     with _POOL_LOCK:
         if kid:
@@ -272,6 +281,17 @@ def _get_verify_secret(kid: str) -> str | None:
                 return None
             return secret
         # 无 kid → fallback 到 JWT_SECRET（兼容旧 token）；生产判据下不用开发随机密钥
+        pool_active = bool(_SECRET_KEYS) and not _USER_POOL_ERROR
+        if pool_active and _user_prod_reasons():
+            if not _allow_legacy_nokid():
+                return None
+            if not _is_strong_secret(JWT_SECRET):
+                return None
+            _LEGACY_NOKID_FALLBACK_COUNT += 1
+            _log.warning(
+                "JWT_ALLOW_LEGACY_NOKID 已开启：无 kid 用户 token 回退 JWT_SECRET 验签"
+                "（%s 次）", _LEGACY_NOKID_FALLBACK_COUNT)
+            return JWT_SECRET
         if _is_strong_secret(JWT_SECRET):
             return JWT_SECRET
         if _user_prod_reasons():
