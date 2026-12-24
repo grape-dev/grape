@@ -221,7 +221,7 @@ def _hostname_only(value: str) -> str:
     try:
         parsed = _up.urlsplit(raw if "://" in raw else f"//{raw}")
         return (parsed.hostname or "").lower()
-    except Exception:
+    except (ValueError, TypeError):
         return ""
 
 
@@ -261,9 +261,7 @@ def _endpoint_host_mismatch(host: str, endpoint_url: str) -> bool:
     return effective_ep != card_port
 
 
-# 内置平台按上游形态使用独立 API/CDN 域名（api.github.com / raw.gitcode.com），
-# 不按卡片 host 强绑；自建平台仍应保持 Web/API/下载域名一致，偏配置时告警。
-_BUILTIN_SPLIT_HOST_PROVIDERS = frozenset({"gitcode", "github", "gitee"})
+
 
 
 def scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
@@ -656,7 +654,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
             and not _is_private_host(host):
         raise PlatformCardError(
             f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
-    if provider not in _BUILTIN_SPLIT_HOST_PROVIDERS:
+    if provider not in _DEFAULT_CARDS_RAW:
+        card_host = _hostname_only(host)
         for field_name, field_url in (("api_base", api_base),
                                       ("download_base", download_base)):
             if not field_url or not _endpoint_host_mismatch(host, field_url):

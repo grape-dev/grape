@@ -11128,41 +11128,38 @@ def grape_context_configured_repo_keys():
     return _impl()
 
 
-def managed_repo_bare_paths() -> tuple[frozenset[str], bool]:
-    """mgmt 归属的仓库路径投影（provider 前缀剥离）；返回 (paths, lookup_ok)。
 
-    仅供 kernel 子组路由消歧通过安装的 loader 读取（A11：查询留在 mgmt 域）。
+def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
+    """mgmt 归属 managed_repos 的定向 repo_key 查询（A11：查询只留 mgmt 域）。
+
+    返回命中的规范化 repo_key 集合；数据库异常返回 None（调用方按不可用处理）。
     """
     import logging as _logging
+    normalized = tuple(sorted({
+        str(k or "").strip().lower() for k in (keys or ()) if str(k or "").strip()
+    }))
+    if not normalized:
+        return frozenset()
     try:
         from src.kernel.owner_db import owner_db as _owner_db, owner_lock as _owner_lock
         with _owner_lock("mgmt"):
             cursor = _owner_db("mgmt").cursor()
-            rows = cursor.execute("SELECT repo_key FROM managed_repos").fetchall()
-        paths = set()
-        for row in rows:
-            key = str(row[0] or "").strip()
-            if ":" in key:
-                key = key.split(":", 1)[1]
-            key = key.strip("/").lower()
-            if key:
-                paths.add(key)
-        return frozenset(paths), True
+            placeholders = ",".join("?" * len(normalized))
+            rows = cursor.execute(
+                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
+                normalized,
+            ).fetchall()
+        return frozenset(
+            str(row[0] or "").strip().lower() for row in rows if str(row[0] or "").strip()
+        )
     except Exception:
         _logging.getLogger(__name__).warning(
-            "managed_repo_bare_paths projection query failed", exc_info=True)
-        return frozenset(), False
-
-
-def _load_managed_repo_bare_paths():
-    paths, ok = managed_repo_bare_paths()
-    if not ok:
-        raise RuntimeError("mgmt managed_repos projection lookup failed")
-    return paths
+            "managed_repo_keys_lookup projection query failed", exc_info=True)
+        return None
 
 
 try:
-    from src.kernel.subgroup_routing import install_managed_repo_paths_loader as _install_loader
-    _install_loader(_load_managed_repo_bare_paths)
+    from src.kernel.subgroup_routing import install_managed_repo_keys_loader as _install_loader
+    _install_loader(managed_repo_keys_lookup)
 except Exception:
     pass

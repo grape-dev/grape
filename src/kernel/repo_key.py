@@ -513,12 +513,15 @@ def _identity_provider(repository: str = "", repo_key: str = "") -> str:
     if not probe or probe.startswith("chat:"):
         probe = from_repo_key(str(repo_key or "").strip())
     if probe and not probe.startswith("chat:") and "/" in probe:
+        from src.kernel.db_errors import DB_ERRORS
+
         try:
             resolved = provider_for_repo(probe)
             if resolved:
                 return resolved
-        except Exception:
-            pass
+        except DB_ERRORS as exc:
+            _identity_warn(f"derive_repo_identity: provider_for_repo degraded "
+                           f"(repository={repository!r}, probe={probe!r}): {exc}")
     return "gitcode"
 
 
