@@ -1,10 +1,3 @@
-"""Issue #6219：非任务驱动场景链末端入库兜底扫描 + 幂等判重回归。
-
-生产缺陷（run 900300）：引擎 step/start 直建的场景链无台账行，看门狗只扫台账表
-RUNNING 行，五段全成后结果滞留在 run 目录无人入库。共享组件实现见
-``src/domains/runtime/engine/run_result_ingest.py``；vod 侧接入清单见
-``docs/issue-6219/integration.md``。
-"""
 from __future__ import annotations
 
 import json
@@ -32,7 +25,6 @@ def _make_run(runs_root: str, run_id: str, statuses) -> str:
     return run_dir
 
 
-# ── 五段全成判定 ─────────────────────────────────────────────────────────
 
 def test_chain_all_success_true_only_when_every_stage_success(tmp_path):
     run_dir = _make_run(str(tmp_path), "900300", ["success"] * 5)
@@ -53,13 +45,12 @@ def test_chain_all_success_rejects_empty_stage_list(tmp_path):
     assert rri.chain_all_success(run_dir, ()) is False
 
 
-# ── 扫描：五段全成且结果表无该 run 行 ───────────────────────────────────
 
 def test_scan_returns_complete_runs_missing_from_result_table(tmp_path):
     root = str(tmp_path)
-    _make_run(root, "900300", ["success"] * 5)          # 应命中
-    _make_run(root, "900301", ["success"] * 4 + ["running"])  # 未全成
-    _make_run(root, "900302", ["success"] * 5)          # 已入库
+    _make_run(root, "900300", ["success"] * 5)
+    _make_run(root, "900301", ["success"] * 4 + ["running"])
+    _make_run(root, "900302", ["success"] * 5)
     exists = {"900302"}
 
     got = rri.scan_ingest_candidates(root, STAGES, lambda rid: rid in exists)
@@ -88,7 +79,6 @@ def test_scan_result_exists_error_skips_that_run(tmp_path):
     assert rri.scan_ingest_candidates(root, STAGES, exists) == ["r2"]
 
 
-# ── 幂等判重 ─────────────────────────────────────────────────────────────
 
 def test_ingest_once_skips_when_already_ingested():
     calls = []
@@ -117,7 +107,6 @@ def test_ingest_once_ingests_then_skips_on_replay():
 def test_ingest_lock_registry_evicted_after_run():
     table: set[str] = set()
     rri.ingest_run_once("900300", lambda rid: rid in table, lambda rid: table.add(rid))
-    # 引用计数归零后淘汰，长时间巡检不会无界增长。
     assert "900300" not in rri._LOCK_REGISTRY
 
 
@@ -131,7 +120,7 @@ def test_ingest_once_concurrent_only_one_wins():
             return rid in table
 
     def ingest(rid):
-        time.sleep(0.02)  # 放大并发窗口，验证锁内二次判重
+        time.sleep(0.02)
         with guard:
             calls.append(rid)
             table.add(rid)
@@ -166,7 +155,6 @@ def test_ingest_once_rejects_unsafe_run_id():
     assert result["error"] == "unsafe_run_id"
 
 
-# ── 看门狗兜底入口统计 ───────────────────────────────────────────────────
 
 def test_sweep_ingest_counts_and_is_idempotent(tmp_path):
     root = str(tmp_path)
@@ -187,7 +175,6 @@ def test_sweep_ingest_counts_and_is_idempotent(tmp_path):
     assert first["run_ids"] == ["900300"]
     assert calls == ["900300"]
 
-    # 再跑一轮：已入库的不重复入库。
     second = rri.sweep_ingest(root, STAGES, lambda rid: rid in table, ingest)
     assert second["candidates"] == 0
     assert second["ingested"] == 0

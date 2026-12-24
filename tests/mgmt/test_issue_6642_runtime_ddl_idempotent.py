@@ -1,4 +1,3 @@
-"""Issue #6642：managed_repos 诊断列补列幂等（1060 不再每轮 WARNING）。"""
 import logging
 
 from src.domains.mgmt.user.db import _ensure_managed_repo_diagnostic_columns
@@ -50,7 +49,6 @@ def test_existing_columns_are_not_retried(caplog):
 
 
 def test_concurrent_duplicate_column_is_success(caplog):
-    """探测后另一进程先补上（1060）→ 已达成，不告警。"""
     conn = _FakeConn(())
     with caplog.at_level(logging.WARNING):
         _ensure_managed_repo_diagnostic_columns(conn)

@@ -1,4 +1,3 @@
-"""Issue #7715：read_path_lock gate tests."""
 from __future__ import annotations
 
 import importlib.util

@@ -1,24 +1,3 @@
-"""Issue #4411：仓库凭据失效后的可诊断错误、保存并验证、免重启与仓库维度健康状态。
-
-覆盖（对应 Spec v2 四条验收）：
-
-1. 401 分类——仓库凭据 vs 会话 token：
-   - 错误码表的两条 401 文案指向「仓库凭据」并含仓库名与端点；
-   - `as_repo_credential_error()` 只收 401，端点剥掉 query（不外泄 access_token）；
-   - 适配器 HTTP 层 401 → 带 provider/endpoint 的仓库凭据错误；
-   - GitHub 仓库域委托 401 → 带 repo_key 的仓库凭据错误；
-   - `git_repo_api._vcs_req` 按凭据**来源**分流：`_IdentToken(source="bot")`（仓库
-     bot 凭据）⇒ `CREDENTIAL_TOKEN_REJECTED_UPSTREAM`；`source="user"`（用户本人
-     凭据，同样带仓库归属）⇒ `TOKEN_PERMISSION_INSUFFICIENT` + 重新登录口径，
-     不得把人指向「仓库设置」；普通 str token（会话/平台库路径）⇒ 既有契约；
-   - 仓库档文案只在 `credential_errors.CREDENTIAL_ERROR_MESSAGES` 定义一次
-     （`token_error` 不留无调用点的副本）。
-2. 保存并验证：`PUT /api/settings/gitcode-repo/{owner}/{repo}` 探活成功 → verified；
-   401 → 401 CREDENTIAL_TOKEN_REJECTED_UPSTREAM 且**不落库**；
-   通道异常 → 502 TOKEN_VERIFY_UNAVAILABLE 且不落库。
-3. 免重启：同一进程内改仓库凭据后，下一次解析立即命中新值（无缓存失效广播）。
-4. 仓库维度健康状态：ok / soon / expired / unknown / none + marked_expired 覆盖。
-"""
 from __future__ import annotations
 
 import os
@@ -32,8 +11,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.mgmt.user.repo_manager import UpstreamAPIError  # noqa: E402
-from src.kernel.credential_errors import (  # noqa: E402
+from src.domains.mgmt.user.repo_manager import UpstreamAPIError
+from src.kernel.credential_errors import (
     CREDENTIAL_ERROR_MESSAGES,
     CredentialErrorCode,
     RepoCredentialRejectedError,
@@ -45,10 +24,8 @@ RK = "github:i4411/sample"
 RK_PATH_B = "github:i4411/pathb"
 
 
-# ─────────────────────────── 1. 401 分类与文案 ───────────────────────────
 
 class TestRejectedUpstreamMessages:
-    """两条 401 文案必须指向仓库凭据，并带仓库名 + 端点。"""
 
     @pytest.mark.parametrize("code", [
         CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
@@ -67,13 +44,11 @@ class TestRejectedUpstreamMessages:
         CredentialErrorCode.TOKEN_REJECTED_UPSTREAM.value,
     ])
     def test_message_does_not_advise_session_token_reinjection(self, code):
-        """仓库凭据失效不得提示「重新注入会话 token / 重新登录」。"""
         msg = CREDENTIAL_ERROR_MESSAGES[code]
         for forbidden in ("会话 token", "重新登录", "重注入", "session token"):
             assert forbidden not in msg, f"{code} 文案误指会话 token: {forbidden}"
 
     def test_message_without_context_still_actionable(self):
-        """缺省上下文（旧调用点）仍给出可行动文案，不得 KeyError/空串。"""
         detail = credential_error_detail(
             CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value)
         assert detail["code"] == 401
@@ -82,7 +57,6 @@ class TestRejectedUpstreamMessages:
 
 
 class TestAsRepoCredentialError:
-    """上游 401 → 仓库凭据失效错误（携带 repo_key/provider/endpoint）。"""
 
     def test_401_becomes_typed_error_with_context(self):
         upstream = UpstreamAPIError(
@@ -93,12 +67,10 @@ class TestAsRepoCredentialError:
         assert isinstance(converted, RepoCredentialRejectedError)
         assert converted.repo_key == RK
         assert converted.provider == "github"
-        # 端点剥掉 query —— access_token 绝不进文案
         assert "SECRET" not in converted.endpoint
         assert converted.endpoint == "https://api.github.com/repos/i4411/sample"
         assert converted.status_code == 401
         assert converted.error_code == "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"
-        # 兼容既有 `extract_http_status_from_exc` 的 "(401)" 形态
         assert "(401)" in str(converted)
         detail = converted.detail()
         assert detail["code"] == 401
@@ -107,7 +79,6 @@ class TestAsRepoCredentialError:
         assert "i4411/sample" in detail["message"]
 
     def test_non_401_returns_none(self):
-        """只有 401 才归仓库凭据失效；403/404 语义原样交给既有分类。"""
         denied = UpstreamAPIError(
             "GET", "https://api.github.com/repos/i4411/sample", 403,
             "insufficient scope", provider="GitHub")
@@ -116,7 +87,6 @@ class TestAsRepoCredentialError:
             RuntimeError("Cannot reach GitHub API: timeout"), provider="github") is None
 
     def test_plain_401_runtime_error_is_classified(self):
-        """适配器 HTTP 层抛的 "(401)" RuntimeError 同样可归类。"""
         converted = as_repo_credential_error(
             RuntimeError("GitHub API GET /user failed (401): Bad credentials"),
             provider="github", repo_key=RK,
@@ -126,7 +96,6 @@ class TestAsRepoCredentialError:
 
 
 class TestAdapterLayer401:
-    """适配器 HTTP 层（base.py）与 GitHub 仓库域委托（github.py）的 401 归类。"""
 
     def test_http_401_raises_typed_error_with_endpoint(self, monkeypatch):
         import src.kernel.upstream_http as _uh
@@ -163,7 +132,6 @@ class TestAdapterLayer401:
         assert "/collaborators/bot" in err.endpoint
 
     def test_github_repo_scoped_non_401_unchanged(self, monkeypatch):
-        """非 401 不得被改写：既有调用方按原始异常判定。"""
         from src.kernel.ports import repos as _repos
         from src.domains.mgmt.vcs.github import GitHubProvider
 
@@ -176,11 +144,6 @@ class TestAdapterLayer401:
         assert not isinstance(ei.value, RepoCredentialRejectedError)
 
     def test_repo_scoped_does_not_swallow_delegate_kwargs(self, monkeypatch):
-        """包装层不得吞掉委托实参（`owner=`/`private=` 必须原样到达上游实现）。
-
-        回归：包装函数若也用 `owner=` 关键字承接入参，委托实现会收到缺省值——
-        「建仓建到个人空间而不是指定组织」这类错仓事故不会报错，只会静默发生。
-        """
         from src.kernel.ports import repos as _repos
         from src.domains.mgmt.vcs.github import GitHubProvider
         seen = {}
@@ -197,7 +160,6 @@ class TestAdapterLayer401:
 
 
 class TestGitRepoPassThrough401:
-    """git-repo 透传层：按**凭据来源**分流（仓库 bot 凭据 vs 用户本人凭据）。"""
 
     def test_repo_ident_token_401_uses_repo_credential_code(self, monkeypatch):
         import src.api.git_repo_api as gra
@@ -224,11 +186,6 @@ class TestGitRepoPassThrough401:
         assert "SECRET" not in str(exc.detail), "端点/文案不得回显 access_token"
 
     def test_user_ident_token_401_points_to_login_not_repo_settings(self, monkeypatch):
-        """用户本人凭据同样带仓库归属，但 401 是「登录过期」，不是「仓库凭据失效」。
-
-        USER_SCOPE／接管分支返回的 `_IdentToken` 来自 `mod.user_token`（用户自己的
-        凭据）。若只按仓库归属判档，人会被告知去仓库设置里更新一个不存在的配置项。
-        """
         import src.api.git_repo_api as gra
         mod = gra._provider_module("github")
 
@@ -250,7 +207,6 @@ class TestGitRepoPassThrough401:
         assert "仓库设置" not in exc.detail["message"]
 
     def test_user_scope_resolution_tags_source_user(self, monkeypatch):
-        """USER_SCOPE 分支解析出的 token 必须标 source=user（401 分流的事实源）。"""
         import src.api.git_repo_api as gra
         mod = gra._provider_module("gitee")
         monkeypatch.setattr(mod, "user_token", lambda username, uid: "user-pat")
@@ -261,7 +217,6 @@ class TestGitRepoPassThrough401:
             "USER_SCOPE 的 token 是用户本人凭据，必须标 user"
 
     def test_plain_token_401_keeps_legacy_code(self, monkeypatch):
-        """会话/平台库 token（无仓库归属）路径语义不变（#4351 契约）。"""
         import src.api.git_repo_api as gra
         mod = gra._provider_module("gitee")
 
@@ -276,11 +231,6 @@ class TestGitRepoPassThrough401:
 
 
 class TestCredentialMessageSingleSource:
-    """401 文案单一来源：仓库档只在 `CREDENTIAL_ERROR_MESSAGES` 定义一次。
-
-    分流判据是凭据来源（bot → 仓库档 / user → 本人登录档），文案本身不得在
-    `token_error` 再抄一份（双文案会让两处漂移且无人调用）。
-    """
 
     def test_repo_credential_error_points_to_repo_console(self):
         err = as_repo_credential_error(
@@ -308,7 +258,6 @@ class TestCredentialMessageSingleSource:
         assert "登录" in msg and "仓库凭据" not in msg
 
 
-# ───────────────────── 2. 保存并验证（settings 端点） ─────────────────────
 
 class _StubVcsProvider:
     provider_name = "github"
@@ -333,7 +282,6 @@ class _StubVcsProvider:
 
 @pytest.fixture
 def settings_env(monkeypatch):
-    """把 settings 保存端点依赖收窄到纯逻辑（DB 写入用记录器替代）。"""
     import src.domains.mgmt.routes.settings as stg
 
     written = {"tokens": [], "usernames": []}
@@ -354,7 +302,6 @@ def settings_env(monkeypatch):
 
 
 class TestSaveAndVerify:
-    """保存即验证：成功回执 / 401 / 通道异常三种结果都可判定。"""
 
     _USER = {"id": 4411, "username": "host", "role": "admin"}
 
@@ -399,10 +346,6 @@ class TestSaveAndVerify:
         assert written["tokens"] == []
 
     def test_upstream_non_401_returns_400_token_invalid_and_does_not_store(self, settings_env):
-        """其余上游 4xx（带状态码但非 401）→ 保留 400 TOKEN_INVALID，不是 401/502。
-
-        三档必须互斥：401=仓库凭据失效、无状态码=校验通道不可用、其余 4xx=令牌无效。
-        """
         stg, state, written = settings_env
         state["provider"] = _StubVcsProvider(verify_exc=UpstreamAPIError(
             "GET", "https://api.github.com/user", 403, "Resource not accessible",
@@ -415,10 +358,8 @@ class TestSaveAndVerify:
         assert written["tokens"] == [], "验证失败不得落库"
 
 
-# ─────────────────────────── 3. 免重启（热更新） ───────────────────────────
 
 class TestHotUpdateWithoutRestart:
-    """同一进程内更新仓库凭据，下一次解析立即生效（请求级现算）。"""
 
     def test_resolver_reads_new_token_without_restart(self):
         from datetime import datetime
@@ -443,16 +384,14 @@ class TestHotUpdateWithoutRestart:
         first = resolve_credential_detailed(RK, provider=_StubVcsProvider())
         assert first.ok and first.token == "token-old"
 
-        _bind("token-new")  # 无重启、无缓存失效广播
+        _bind("token-new")
         second = resolve_credential_detailed(RK, provider=_StubVcsProvider())
         assert second.ok and second.token == "token-new", (
             "同一进程内更新后必须立即生效（请求级现算，不依赖重启）")
 
 
-# ─────────────────── 4. 仓库维度凭据健康状态（复用到期语义） ───────────────────
 
 class TestRepoCredentialHealth:
-    """ok / soon / expired / unknown / none + marked_expired 覆盖。"""
 
     def _h(self, expires_at="", marked_expired=False, has_credential=True):
         from src.domains.mgmt.user.credential_expiry import repo_credential_health
@@ -479,7 +418,6 @@ class TestRepoCredentialHealth:
         assert self._h("not-a-date")["state"] == "unknown"
 
     def test_none_when_platform_gives_no_expiry(self):
-        """GitHub PAT 无到期信息：不猜测 ok（空值 → none）。"""
         out = self._h("")
         assert out["state"] == "none" and out["has_credential"] is True
 

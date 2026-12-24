@@ -1,43 +1,20 @@
-"""前端功能开关（Issue #3395）——服务端单一下发源。
-
-背景：插件市场已默认上线，对外演示时需要可按需关闭前端入口，但**后端
-``/api/plugins*`` API 与插件/凭据数据必须保留**。为避免前端各视图自行解析
-env/cookie 造成前后端判断不一致，这里在渲染 shell HTML 时注入唯一全局标记
-``window.__FEATURES__``；flag=0 时同时把侧边栏插件入口整块移出 HTML（不是
-``display:none`` 遮盖）。
-
-env：
-- ``GRAPE_FEATURE_PLUGINS``：默认 ``1``（开启）。仅 ``0/false/no/off`` 视为关闭。
-- ``GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS`` / ``_INTERVAL_MS`` / ``_MAX_TRIES``：
-  侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
-"""
 from __future__ import annotations
 
 import json
 import os
 import re
 
-# 显式关闭语义；其余任何值（含缺省/空串）都按默认开启处理，保证默认零变化。
 _OFF_VALUES = {"0", "false", "no", "off", "disable", "disabled"}
 
-# 注（PR #3058 导航改造）：原先 flag=0 时服务端在此摘除侧边栏 nav-plugins 整块。
-# 导航收敛为「市场」聚合入口（nav-scene-market，场景/技能/插件共用）后，插件
-# 入口门控已由前端 PluginMarketView/市场页的 v-if="showPlugins"（读
-# window.__FEATURES__.plugins）接管——服务端不再摘任何导航块，正则退役删除。
 
 
 def plugins_enabled() -> bool:
-    """插件市场前端入口是否开启（默认开启）。"""
     raw = os.environ.get("GRAPE_FEATURE_PLUGINS", "1")
     return str(raw).strip().lower() not in _OFF_VALUES
 
 
 def feature_flags() -> dict:
-    """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
     flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
-    # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
-    # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
-    # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
     try:
         from src.domains.mgmt.user.db import get_meta_value
         flags["devbox_auto"] = bool((get_meta_value("devbox_relay_url") or "").strip())
@@ -46,14 +23,6 @@ def feature_flags() -> dict:
     return flags
 
 
-# ---- Issue #4962：侧边栏仓库下拉首屏兜底填充节奏 ----
-# 架构守护 B2（魔鬼数字）：这段节奏原先写死在 shell JS 里，来源标注为「未定」。
-# 现在改为**配置项**——服务端在这里下发默认值，部署侧可用 env 覆盖，不用重打前端产物：
-#   GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS / _INTERVAL_MS / _MAX_TRIES
-# 默认值 900ms / 1200ms / 4 次是「首屏一次身份刷新往返 + 数轮重试」的量级起点；
-# 0 托管仓库账号由前端 ``_sidebarEmptyConfirmed`` 首轮即收敛，不会按间隔空打
-# ``/orgs`` + ``/repos/managed``，所以默认值偏保守只会多等几秒，不会持续打接口。
-# 每项做区间钳制，避免 env 写错（负值/超大值）让看门狗空转或永不重试。
 _SIDEBAR_FILL_ENV = (
     ("first_delay_ms", "GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS", 900, 0, 60000),
     ("interval_ms", "GRAPE_FE_SIDEBAR_FILL_INTERVAL_MS", 1200, 50, 60000),
@@ -62,7 +31,6 @@ _SIDEBAR_FILL_ENV = (
 
 
 def sidebar_fill_config() -> dict:
-    """侧边栏兜底填充节奏（env 覆盖 + 区间钳制；非法值回落默认）。"""
     out: dict = {}
     for key, env_name, default, low, high in _SIDEBAR_FILL_ENV:
         raw = str(os.environ.get(env_name, "")).strip()
@@ -80,13 +48,6 @@ def _flags_script() -> str:
 
 
 def apply_feature_flags(html: str) -> str:
-    """在 shell HTML 上应用特性开关（幂等）。
-
-    - 注入 ``window.__FEATURES__``（单一下发源，位置在 ``</head>`` 前，早于各视图 chunk）；
-    - flag=0：根 ``<html>`` 打 ``data-plugins-off="1"``；插件入口门控由前端
-      ``v-if="showPlugins"`` 按 ``__FEATURES__.plugins`` 收敛（导航聚合入口
-      nav-scene-market 场景/技能/插件共用，服务端不摘导航块）。
-    """
     if "window.__FEATURES__" not in html:
         html = html.replace("</head>", _flags_script() + "</head>", 1)
 
@@ -97,10 +58,6 @@ def apply_feature_flags(html: str) -> str:
     return html
 
 
-# ---- 前端 RUM（Faro）注入开关 ----
-# 上报反代 /faro/collect 的上游必须由 ``GRAPE_FARO_UPSTREAM`` 显式提供（Alloy
-# faro.receiver）；未配置时反代固定 503，此时前端仍注入 SDK 只会每会话打空包
-# → 这里在渲染 shell HTML 时整块移除（配了上游即自动恢复，无需改代码）。
 _FARO_SCRIPT_RE = re.compile(
     r"[ \t]*<script[^>]*src=\"/static/js/vendor/faro-web-sdk\.iife\.js[^\"]*\"[^>]*>\s*</script>[ \t]*(?:<!--.*?-->)?[ \t]*\r?\n"
     r"[ \t]*<script[^>]*src=\"/static/js/vendor/faro-web-tracing\.iife\.js[^\"]*\"[^>]*>\s*</script>[ \t]*(?:<!--.*?-->)?[ \t]*\r?\n"
@@ -110,12 +67,10 @@ _FARO_SCRIPT_RE = re.compile(
 
 
 def faro_enabled() -> bool:
-    """前端 RUM 是否开启（= 反代上游是否配置）。"""
     return bool(os.environ.get("GRAPE_FARO_UPSTREAM", "").strip())
 
 
 def apply_faro_toggle(html: str) -> str:
-    """未配上游时移除 shell HTML 中的 Faro 脚本块（幂等）。"""
     if faro_enabled():
         return html
     return _FARO_SCRIPT_RE.sub("", html, count=1)

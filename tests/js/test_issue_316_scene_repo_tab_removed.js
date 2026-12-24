@@ -1,12 +1,3 @@
-/*
- * Issue #316 — 场景市场详情移除「仓库」Tab（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy scene-market.js；Vue 迁移后 SceneMarket.vue 已无该 Tab。
- * 本用例锁「不再出现」这一验收结论，防止回归时偷偷加回：
- *   1. 详情区不渲染 repo/仓库 Tab
- *   2. 也不存在按 repo 切换的 tab 状态
- *   3. 场景信息仍以其它区块展示（不是整个人删掉）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

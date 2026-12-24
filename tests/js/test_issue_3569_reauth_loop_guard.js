@@ -1,26 +1,3 @@
-/*
- * Issue #3569 —— 跨平台 OAuth reauth 跳转 + 防整页重载闭环
- *
- * 运行：node tests/js/test_issue_3569_reauth_loop_guard.js
- *
- * 做法：在桩环境（window/document/fetch/localStorage/sessionStorage/location/app/I18N）里
- * 用 new Function 加载真实的 src/api/frontend/shell/js/api.js，跑真实 401 分支——
- * 不做「源码看起来像」的字符串断言（除结构断言外）。
- *
- * 验证点（对应 Issue 验收标准）：
- *   T1 detail.provider=github → 请求 /api/auth/login/github（不再无条件 GitCode）
- *   T2 跳转前写 sessionStorage 标记（provider + 时间戳）
- *   T3 标记跨「整页重载」生效：60 秒内同 provider 再 401 → 不再跳转，渲染提示 + #account/profile 入口
- *   T4 标记超过 60 秒 → 允许重新跳转
- *   T5 bind_success=github 重新绑定成功 → 清除标记（正向回归）
- *   T6 provider=gitcode / 无 provider（旧后端）→ 均跳 /api/auth/login/gitcode
- *   T6b 已知但无授权入口的平台（gitee）→ 不猜平台、只提示（猜错平台会复制本缺陷）
- *   T7 目标平台 OAuth 未配置（400）→ 只提示，不整页导航
- *   T8 429 → 只提示 + 退避，不整页导航
- *   T9 同页并发 401 → 只发一次登录请求（页面级去重）
- *   T10 删除无条件跳 GitCode 的旧实现（结构断言）
- *   T11 locales zh/en error.reauth_* 齐备且集合一致
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -36,7 +13,6 @@ function ok(cond, msg) {
   pass++;
 }
 
-// ---------------------------------------------------------------- 桩环境
 function makeElement(tag, byId) {
   const el = {
     tagName: tag, id: '', style: {}, attrs: {}, children: [], parentNode: null,
@@ -146,7 +122,6 @@ const REAUTH_401 = {
   body: { detail: { code: 401, message: 'GitHub 授权已过期，请重新登录授权', action: 'reauth_required', provider: 'github' } },
 };
 
-// ---------------------------------------------------------------- T1/T2
 (async () => {
   const env = sandbox({
     routes: [
@@ -164,7 +139,6 @@ const REAUTH_401 = {
   const mark = JSON.parse(env.storage[MARK_KEY] || '{}');
   ok(typeof mark.github === 'number' && Date.now() - mark.github < 5000, 'T2 跳转前写入 sessionStorage 标记（provider+时间戳）');
 
-  // ---------------------------------------------------------------- T3（整页重载后仍生效）
   const reload = sandbox({
     sessionStorage: env.storage,
     routes: [
@@ -188,7 +162,6 @@ const REAUTH_401 = {
   ok(reload.navCalls.length === 1 && reload.navCalls[0][0] === 'account' && reload.navCalls[0][1] === 'profile',
     'T3 「去账号设置」路由到 #account/profile');
 
-  // ---------------------------------------------------------------- T4（超时窗口）
   const stale = {};
   stale[MARK_KEY] = JSON.stringify({ github: Date.now() - 61 * 1000 });
   const env4 = sandbox({
@@ -203,7 +176,6 @@ const REAUTH_401 = {
   await tick();
   ok(loginFetches(env4).length === 1, 'T4 超时后允许重新跳转（避免永久拦住正常重新授权）');
 
-  // ---------------------------------------------------------------- T5（重新绑定成功清标记）
   const env5 = sandbox({
     sessionStorage: JSON.parse(JSON.stringify(env.storage)),
     search: '?bind_success=github',
@@ -218,7 +190,6 @@ const REAUTH_401 = {
   await tick();
   ok(loginFetches(env5).length === 1, 'T5 重新绑定成功后下一次 401 仍能正常跳转（正向回归）');
 
-  // ---------------------------------------------------------------- T5b（popup 重新绑定：storage 事件清标记）
   const env5b = sandbox({
     sessionStorage: { [MARK_KEY]: JSON.stringify({ github: Date.now() }) },
   });
@@ -227,7 +198,6 @@ const REAUTH_401 = {
   ok(env5b.api._recentlyRedirected('github') === false,
     'T5b bindings 变化（popup 重新绑定）清除对应平台标记');
 
-  // ---------------------------------------------------------------- T6（gitcode / 旧后端无 provider）
   for (const [name, detail] of [
     ['gitcode', { code: 401, message: 'GitCode 授权已过期', action: 'reauth_required', provider: 'gitcode' }],
     ['旧后端无 provider', { code: 401, message: '授权已过期', action: 'reauth_required' }],
@@ -245,7 +215,6 @@ const REAUTH_401 = {
     ok(e.location.href.indexOf('gitcode.com') >= 0, 'T6 ' + name + ' 跳转 GitCode 授权地址');
   }
 
-  // ---------------------------------------------------------------- T6b（未知平台不猜入口）
   const env6b = sandbox({
     routes: [
       { match: '/api/repos/member', status: 401, body: { detail: { code: 401, message: 'gitee 授权已过期', action: 'reauth_required', provider: 'gitee' } } },
@@ -259,7 +228,6 @@ const REAUTH_401 = {
   ok(/gitee/.test(noticeText(env6b)) && /授权已过期/.test(noticeText(env6b)),
     'T6b 未知平台仍渲染明确的重新授权提示: ' + noticeText(env6b));
 
-  // ---------------------------------------------------------------- T7（400 未配置）
   const env7 = sandbox({
     routes: [
       REAUTH_401,
@@ -271,7 +239,6 @@ const REAUTH_401 = {
   ok(env7.location.href === 'https://grape.test/app/', 'T7 目标平台未配置（400）不得整页导航');
   ok(/OAuth 未配置/.test(noticeText(env7)), 'T7 400 渲染「OAuth 未配置」提示: ' + noticeText(env7));
 
-  // ---------------------------------------------------------------- T8（429 限流）
   const env8 = sandbox({
     routes: [
       REAUTH_401,
@@ -284,7 +251,6 @@ const REAUTH_401 = {
   ok(/请求过于频繁/.test(noticeText(env8)), 'T8 429 渲染退避提示: ' + noticeText(env8));
   ok(env8.fetches.filter(f => f.url === '/login' || f.url === '/en/login').length === 0, 'T8 429 不跳 /login');
 
-  // ---------------------------------------------------------------- T9（同页并发去重）
   const env9 = sandbox({
     routes: [
       REAUTH_401,
@@ -296,10 +262,6 @@ const REAUTH_401 = {
   await tick();
   ok(loginFetches(env9).length === 1, 'T9 同页并发只发一次登录请求');
 
-  // ---------------------------------------------------------------- T12（失败后同页锁必须释放）
-  // 背景：页面级 _reauthRedirecting 置 true 后若跳转请求失败（400/429/网络错误/无 redirect_url），
-  // 只有提示不导航——若不释放锁，本页生命周期内后续任何平台的 reauth_required 401 都会在
-  // :238 被静默 return（无提示、无跳转），与 sessionStorage 60 秒窗口「超时后允许重跳」语义冲突。
   const t12routes = [
     REAUTH_401,
     { match: '/auth/login/github', status: 429, body: { detail: { code: 429, message: '请求过于频繁' } } },
@@ -310,12 +272,10 @@ const REAUTH_401 = {
   ok(/请求过于频繁/.test(noticeText(env12)), 'T12 前置：首次跳转 429 只提示不导航: ' + noticeText(env12));
   const firstTry = loginFetches(env12).length;
   ok(firstTry === 1, 'T12 前置：首次失败确实发过一次授权入口请求（实际 ' + firstTry + '）');
-  // 同页第二次同平台 401：必须重新提示/重试，而不是被页面级锁静默吞掉
   await env12.api.get('/repos/member').catch(() => {});
   await tick();
   ok(loginFetches(env12).length === firstTry + 1,
     'T12 跳转失败后同页再次 401 仍重新请求授权入口（被锁吞掉时为 ' + firstTry + '，实际 ' + loginFetches(env12).length + '）');
-  // 退避窗口过后重试成功 → 正常跳转（失败不写 sessionStorage 标记，不应被 60 秒窗口拦住）
   t12routes[1].status = 200;
   t12routes[1].body = { redirect_url: 'https://github.com/login/oauth/authorize?x=12' };
   await env12.api.get('/repos/member').catch(() => {});
@@ -323,7 +283,6 @@ const REAUTH_401 = {
   ok(env12.location.href === 'https://github.com/login/oauth/authorize?x=12', 'T12 失败后重试成功可正常跳转');
   ok(typeof JSON.parse(env12.storage[MARK_KEY] || '{}').github === 'number', 'T12 成功跳转前才落标记（失败分支不写标记）');
 
-  // ---------------------------------------------------------------- T12b（失败后换平台仍可跳转）
   const env12b = sandbox({
     routes: [
       REAUTH_401,
@@ -343,15 +302,11 @@ const REAUTH_401 = {
     'T12b GitHub 跳转失败后，GitCode 的 reauth_required 401 仍能跳转（锁不得跨平台卡死）: ' + JSON.stringify(l12b));
   ok(env12b.location.href === 'https://gitcode.com/oauth/authorize?x=13', 'T12b 换平台跳转到对应授权入口');
 
-  // ---------------------------------------------------------------- T10（结构断言）
   ok(API_JS.indexOf('_redirectToGitcodeAuth') < 0, 'T10 无条件跳 GitCode 的旧函数已删除');
   ok(/location\.href\s*=\s*d\.redirect_url/.test(API_JS), 'T10 仍在拿到 redirect_url 后跳转');
   ok(/_REAUTH_MARK_TTL_MS\s*=\s*60\s*\*\s*1000/.test(API_JS), 'T10 防循环窗口为 60 秒');
   ok(API_JS.indexOf("location.href = _langLoginUrl()") < 0, 'T10 失败分支不再整页跳登录页');
 
-  // ---------------------------------------------------------------- T11（后端 + i18n）
-  // base 分支已用 raise_reauth_required(provider) 统一三处 401 出口（Issue #3563），
-  // provider 字段落在 reauth_required_detail() 里；这里校验统一出口与字段口径，而非散落三份 detail。
   ok(/def reauth_required_detail[\s\S]{0,900}?"provider":\s*_provider/.test(OAUTH_PY),
     'T11 reauth_required_detail 统一 401 detail 含 provider');
   const reauthExits = (OAUTH_PY.match(/raise_reauth_required\(provider\)/g) || []).length;

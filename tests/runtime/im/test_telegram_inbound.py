@@ -1,10 +1,3 @@
-"""Telegram 入站翻译测试（Issue #1613 批 1/2/3）。
-
-覆盖：
-  - 单聊/群聊文本映射、群内剥 @botname、privacy mode 的 addressed 裁决；
-  - `edited_message` / 空消息忽略；媒体取最大 photo、document 类型、20MB 超限标记；
-  - `callback_query` 短码 `b:2` → `/bind 2`；超长参数走 cid 台账回查。
-"""
 from src.domains.runtime.im.adapters.telegram.cards import TelegramCardLedger
 from src.domains.runtime.im.adapters.telegram.inbound import (
     callback_query_to_inbound,

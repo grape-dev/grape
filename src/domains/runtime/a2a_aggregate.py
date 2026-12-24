@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -33,8 +32,6 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     transition = get_pipeline_transition(scene_id, "org_aggregate", repo_key=repo_key) or {}
     node = transition.get("node") or {}
     if not node:
-        # 自定义组织场景可能给聚合节点换了 id/tag，但技能语义仍是 org-aggregate-cli。
-        # 按技能兜底解析，避免聚合事件没有目标技能而永远派发不出去。
         cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         node = next(
             (n for n in (cfg.get("nodes") or [])
@@ -88,16 +85,15 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
             idempotency_key=idem,
             skill=str(node.get("skill") or ""),
         )
-    except Exception as exc:  # noqa: BLE001 - 持久化失败不阻断批次 sweeper
+    except Exception as exc:
         log.warning(f"org-aggregate: persist recheck event failed dispatch={dispatch_id}: {exc}")
         return {"status": "skipped", "seq": 0}
     try:
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", role, "org_aggregate")
-    except Exception as exc:  # noqa: BLE001 - stage 写失败由对账器兜底
+    except Exception as exc:
         log.warning(f"org-aggregate: set issue stage failed issue=#{issue_number}: {exc}")
     if seq <= 0:
-        # 撞幂等键：已有事件（负 seq），不再触发
         return {"status": "dedup", "seq": abs(int(seq))}
     log.info(f"org-aggregate: queued recheck event seq={seq} dispatch={dispatch_id} "
              f"status={terminal_status} role={role} scene={scene_id}")

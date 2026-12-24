@@ -337,7 +337,7 @@ function orgSubFromUrl() {
     if (pm) return pm[1]
     const hm = String(location.hash || '').match(/^#permissions\/org\/(roles|members)(?:\/.*)?$/)
     if (hm) return hm[1]
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
   return ''
 }
 const orgSub = ref(orgSubFromUrl() || 'members')
@@ -352,7 +352,6 @@ const repos = ref([])
 const repoScopeMap = ref({})
 const error = ref('')
 const accessChecked = ref(false)
-// 首帧一律不可见：effective 返回 allow=true 前，页面不渲染可操作态（fail-closed）。
 const { accessStates, canRole, canMember, canRead, loadAccess } = useAccessGate(API, orgId)
 const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
 const canChangeRole = computed(() => currentOrg.value.role === 'owner')
@@ -414,7 +413,6 @@ function setOrgSub(sub) {
   _writePermUrl()
 }
 function goBack() {
-  // 与账号页同一返回语义：当前仓库 → 仓库首页；没有当前仓库才回大厅。
   if (G.app && typeof G.app._accountGoBack === 'function') {
     G.app._accountGoBack()
     return
@@ -465,7 +463,7 @@ async function initPersonalKeys(prefetched) {
   try {
     localStorage.removeItem('permission_preselect_key')
     localStorage.removeItem('permission_preselect_member')
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
 }
 async function loadOrg() {
   error.value = ''
@@ -546,9 +544,8 @@ onMounted(async () => {
       : ((orgs.value[0] || {}).id || '')
     if (next !== orgId.value) orgId.value = next
     else await refreshAccess()
-  } catch (e) { /* error already set */ }
+  } catch (e) {  }
 })
-// 组织切换 = scope 改变：必须重取 effective，不能沿用上一组织的结果。
 watch(orgId, () => { refreshAccess().catch(() => {}) })
 </script>
 

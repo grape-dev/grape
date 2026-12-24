@@ -1,12 +1,3 @@
-"""Issue #5325：同因连续失败熔断必须持久化（跨进程重启 / 换设备累计）。
-
-既有 `_baseline_failure_state` 是进程内字典，换引擎/换设备后各自从 0 计数，
-#4373 在 3 台不同引擎反复 `WORKSPACE_BASELINE_MISMATCH` 仍不熔断。本用例锁定：
-1. 清空进程内状态（模拟重启/换设备）后，同因失败仍从持久化记录累计并触发熔断；
-2. 已达阈值链的持久化标记阻止重复升级（重启后不刷告警/不重复停派）；
-3. 成功完成任务作为持久化链截断点，之后失败重新计数，不误伤正常重试；
-4. 阈值/窗口可配置，未达阈值不升级。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -59,7 +50,6 @@ def breaker_env(monkeypatch):
 
 
 def _clear_memory():
-    """模拟进程重启 / 换设备：清空所有进程内计数状态。"""
     with service._baseline_failure_lock:
         service._baseline_failure_state.clear()
 
@@ -126,7 +116,6 @@ class TestPersistentBreaker:
         _fail_once(1)
         assert breaker_env["label"] == [], "首次失败未达阈值（2），不得升级"
 
-        # 模拟进程重启 / 换设备：内存归零，但 DB 失败记录仍在
         _clear_memory()
         _fail_once(2)
 
@@ -142,7 +131,6 @@ class TestPersistentBreaker:
     def test_counts_across_device_task_replacement(self, breaker_env):
         _fail_once(1)
         _clear_memory()
-        # 换设备：不同 runtime_id + 新 task id
         seq = 53300
         _insert_event(seq)
         _insert_task("t_5325_device2", seq, runtime_id=99)
@@ -189,7 +177,6 @@ class TestPersistentBreaker:
 
     def test_success_completion_resets_persisted_chain(self, breaker_env):
         _fail_once(1)
-        # 成功后持久化链截断：完成时间晚于首次失败
         done = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
         _insert_task("t_5325_success", 53350, status="completed", completed_at=done)
         _clear_memory()

@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""阶段环境 API 冒烟：在"视图已清零"的三独立库上跑真实读路径，暴露剩余跨域 SQL。
-
-背景：三库独立化后非归属库不再有跨域视图，任何仍直读外域表的代码都会 1146/1054。
-本工具用 in-process TestClient（覆盖鉴权依赖）遍历一组只读端点，把
-`Table ... doesn't exist` / `Unknown column` 等失败逐条打出来——这是
-P1/P3.5 剩余工作**按真实执行路径**排序的依据（比静态引用数更准）。
-
-前置：先跑 `scripts/rds_stage_rehearsal.py` 生成 stage 库与 `~/.grape-rds-stage.env`。
-
-用法：
-  GRAPE_DOMAIN_LIB=1 python3 scripts/stage_api_smoke.py            # 内置只读端点
-  python3 scripts/stage_api_smoke.py --all                          # 自动发现所有无参 GET
-  python3 scripts/stage_api_smoke.py --json                         # 机器可读输出
-
-退出码：0 = 无 5xx；1 = 存在 5xx（逐条列出端点与错误摘要）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,7 +13,6 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 ENV_FILE = Path.home() / ".grape-rds-stage.env"
 
-# 内置只读端点：覆盖列表页/详情页的主要数据来源（skills/repos/agents/scenes/tasks/events/chat/看板）
 READONLY_ENDPOINTS = [
     "/api/ping",
     "/api/version",
@@ -51,7 +34,6 @@ READONLY_ENDPOINTS = [
 
 
 def load_stage_env(db_user: str = "", db_password: str = "") -> dict[str, str]:
-    """读 stage DSN 文件；把 mgmt DSN 同时映射为进程主库（DEVOPS_DB_*）。"""
     env: dict[str, str] = {}
     if ENV_FILE.is_file():
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
@@ -67,8 +49,6 @@ def load_stage_env(db_user: str = "", db_password: str = "") -> dict[str, str]:
             "DEVOPS_DB_BACKEND": "mysql",
             "DEVOPS_DB_HOST": u.hostname or "127.0.0.1",
             "DEVOPS_DB_PORT": str(u.port or 3306),
-            # 启动期迁移需要 DDL：主库连接用 --db-user/--db-password（默认 root），
-            # GRAPE_DSN_* 仍用只授本库的应用账号（这正是要验证的权限面）。
             "DEVOPS_DB_USER": db_user or u.username or "root",
             "DEVOPS_DB_PASSWORD": db_password if db_password else (u.password or ""),
             "DEVOPS_DB_NAME": (u.path or "/").lstrip("/"),
@@ -76,7 +56,6 @@ def load_stage_env(db_user: str = "", db_password: str = "") -> dict[str, str]:
     return env
 
 
-# 路径参数取值来源（只读）：param -> (domain, SQL 取单值)
 PARAM_SOURCES: dict[str, tuple[str, str]] = {
     "agent_type": ("runtime", "SELECT agent_type FROM agent_type ORDER BY order_num LIMIT 1"),
     "cid": ("runtime", "SELECT id FROM runtime_credentials ORDER BY id LIMIT 1"),
@@ -104,7 +83,6 @@ FIXED_PARAMS = {"provider": "gitcode"}
 
 
 def resolve_params(app, with_ids: bool) -> tuple[list[str], list[str]]:
-    """把带参数路径替换为真实值；无法解析的参数返回 skip 列表。"""
     from src.api.openapi import _iter_routes
 
     if not with_ids:
@@ -124,7 +102,7 @@ def resolve_params(app, with_ids: bool) -> tuple[list[str], list[str]]:
                 row = c.fetchone()
             if row and row[0] not in (None, ""):
                 values[name] = str(row[0])
-        except Exception:  # noqa: BLE001 - 取不到就跳过该参数
+        except Exception:
             continue
 
     ok, skipped = [], []
@@ -147,17 +125,11 @@ def resolve_params(app, with_ids: bool) -> tuple[list[str], list[str]]:
     return sorted(set(ok)), sorted(set(skipped))
 
 
-# 自动写扫描的安全前缀：只碰纯配置/内部域，避开会外呼平台或控制 agent 的路径
 WRITE_SCAN_PREFIXES = ("/api/settings", "/api/skills", "/api/scenes", "/api/feedback",
                        "/api/chat", "/api/orgs", "/api/admin", "/api/autopilot")
 
 
 def scan_write_endpoints(app, client, results: list[dict]) -> int:
-    """空体探测写端点：只把 5xx / 表-列缺失当失败；4xx 视为"需要业务参数"，不算失败。
-
-    目的不是跑通业务，而是在**视图已删**的拓扑上找出还没换连接的写 SQL（1146/1142）。
-    仅扫描写白名单前缀内的无路径参数 POST/PUT，避免误触外呼或 agent 控制。
-    """
     from src.api.openapi import _iter_routes
 
     pat = re.compile(r"(Table '[^']+' doesn't exist|Unknown column '[^']+'|command denied)")
@@ -172,7 +144,7 @@ def scan_write_endpoints(app, client, results: list[dict]) -> int:
                 scanned += 1
                 try:
                     resp = client.request(method, path, json={})
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     results.append({"path": f"WRITE-SCAN {method} {path}", "status": 0,
                                     "error": str(exc)[:160]})
                     continue
@@ -184,7 +156,6 @@ def scan_write_endpoints(app, client, results: list[dict]) -> int:
     return scanned
 
 
-# 写场景（每个场景自带清理；只用 p2test 前缀数据，清理带 WHERE）
 WRITE_SCENARIOS = [
     {
         "name": "feedback",
@@ -201,7 +172,6 @@ WRITE_SCENARIOS = [
         "name": "event_action_filter",
         "create": ("post", "/api/settings/event-action-filters",
                    {"event_type": "p2test_event", "action": "p2test_action", "allow": 1}),
-        # create 响应不带 id：按 event_type/action 回查列表定位规则 id 再删
         "lookup": ("get", "/api/settings/event-action-filters", "rules", "event_type", "p2test_event"),
         "cleanup": ("delete", "/api/settings/event-action-filters/{id}"),
     },
@@ -222,12 +192,11 @@ def _first_id(payload, keys: tuple[str, ...]) -> str:
 
 
 def run_write_scenarios(client, results: list[dict]) -> None:
-    """跑写场景：create → 记录响应 → 尽力 cleanup（失败也记录，不掩盖）。"""
     for sc in WRITE_SCENARIOS:
         method, path, body = sc["create"]
         try:
             r = client.request(method.upper(), path, json=body)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             results.append({"path": f"WRITE {sc['name']} {path}", "status": 0, "error": str(exc)[:160]})
             continue
         err = ""
@@ -235,7 +204,7 @@ def run_write_scenarios(client, results: list[dict]) -> None:
             m = re.search(r"(Table '[^']+' doesn't exist|Unknown column '[^']+')", r.text or "")
             err = m.group(1) if m else (r.text or "")[:160]
         elif r.status_code == 409:
-            err = ""  # 幂等冲突：规则已存在，交给 lookup+cleanup 收尾
+            err = ""
         elif r.status_code >= 400:
             err = f"http {r.status_code}: {(r.text or '')[:120]}"
         results.append({"path": f"WRITE {sc['name']} {path}", "status": r.status_code, "error": err})
@@ -243,7 +212,7 @@ def run_write_scenarios(client, results: list[dict]) -> None:
         ident = ""
         try:
             ident = _first_id(r.json(), ("id", "fid", "conversation_id", "conversationId", "rule_id"))
-        except Exception:  # noqa: BLE001
+        except Exception:
             ident = ""
         if not ident and sc.get("lookup"):
             lm, lpath, lkey, lsub, lval = sc["lookup"]
@@ -254,7 +223,7 @@ def run_write_scenarios(client, results: list[dict]) -> None:
                     if str(it.get(lsub)) == lval:
                         ident = str(it.get("id"))
                         break
-            except Exception:  # noqa: BLE001 - 查不到就留着，由人工清理
+            except Exception:
                 ident = ""
         cm, cpath = sc["cleanup"]
         if ident and "{" in cpath:
@@ -264,7 +233,7 @@ def run_write_scenarios(client, results: list[dict]) -> None:
             if rc.status_code >= 400:
                 results.append({"path": f"CLEANUP {sc['name']} {cpath}", "status": rc.status_code,
                                 "error": (rc.text or "")[:120]})
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             results.append({"path": f"CLEANUP {sc['name']} {cpath}", "status": 0, "error": str(exc)[:120]})
 
 
@@ -313,13 +282,12 @@ def main(argv: list[str] | None = None) -> int:
         paths = READONLY_ENDPOINTS
 
     results = []
-    # 不进入 lifespan：冒烟只打请求，避免后台线程（日志/补偿循环）在 stage 上起停
     client = TestClient(app)
     if True:
         for path in paths:
             try:
                 r = client.get(path)
-            except Exception as exc:  # noqa: BLE001 - 记录后端异常而非中断遍历
+            except Exception as exc:
                 results.append({"path": path, "status": 0, "error": str(exc)[:200]})
                 continue
             body = r.text or ""
@@ -329,11 +297,9 @@ def main(argv: list[str] | None = None) -> int:
                 m = re.search(pat, body)
                 err = m.group(1) if m else body[:200]
             else:
-                # 只认结构化错误字段（detail/message/error），避免把"日志列表里的一条历史
-                # 错误文本"误判成该端点失败（/api/dashboard/ops/error-logs 就是日志本身）。
                 try:
                     payload = r.json()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     payload = None
                 if isinstance(payload, dict):
                     for key in ("detail", "message", "error", "detail_message"):

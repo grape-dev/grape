@@ -1,15 +1,3 @@
-"""Issue #6017：TASK_TMPDIR 不可写时回退到工作区 `<workspace>/.tmp`。
-
-反馈环境里平台注入的 `$TASK_TMPDIR`（`/tmp/opencode/<task>`）所在卷只读、
-`HOME/.cache` 只读、`/tmp` 跨 bash 调用不持久，原实现三档回退全落系统临时目录，
-最终 env 仍指向不可写路径，临时产物被迫写进仓库工作区。本用例覆盖：
-
-- 平台声明路径不可写 → 回退工作区 `.tmp/<task-key>`，env 指向它；
-- 回退目录随任务生命周期持久、跨命令可读（同一路径多次校验）；
-- 回退目录仅本人可访问（0o700），清理只删本会话子目录；
-- `.tmp` 不并入平台保全资产，避免短路 #5044 的 `.skills` 恢复；
-- worker 侧 ensure 在建树与 cwd rebind 之后执行（否则回退目录会被建树隔离）。
-"""
 import inspect
 import os
 import stat
@@ -19,7 +7,6 @@ from src.domains.runtime.engine.delivery_verify import _filter_platform_artifact
 
 
 def _declared_readonly(monkeypatch, readonly_root):
-    """模拟只读卷：readonly_root 下的 _try_prepare 一律失败，其余正常。"""
     real = st._try_prepare
 
     def _fake(path, **kwargs):
@@ -69,7 +56,6 @@ def test_workspace_fallback_persists_across_calls(tmp_path, monkeypatch):
     with open(anchor, "w", encoding="utf-8") as fh:
         fh.write("persisted")
 
-    # 第二次 bash 调用：再次 ensure 不得换路径，且能读到上次写入的文件。
     env2 = st.inject_session_tmpdir_env({}, "t_6017", root=str(readonly))
     out2 = st.ensure_session_tmpdir(env2, "t_6017", workspace=str(workspace))
     assert out2[st.ENV_TASK_TMPDIR] == path1
@@ -85,11 +71,8 @@ def test_writable_declared_path_keeps_priority(tmp_path):
     out = st.ensure_session_tmpdir(env, "t_ok", workspace=str(workspace))
     assert out[st.ENV_TASK_TMPDIR] == env[st.ENV_TASK_TMPDIR]
     assert out[st.ENV_FALLBACK] == "0"
-    # Issue #6285：声明路径可持久时仍以它为准；工作区 `.tmp` 仅落跨进程期望令牌，
-    # 不是回退目录（无 nonpersist 标记）。
     expect_dir = os.path.join(str(workspace), ".tmp", st._safe_name("t_ok"))
     assert not os.path.exists(os.path.join(expect_dir, st._NONPERSIST_FLAG_NAME))
-    # Standards：期望目录可持久时必须由会话结束清理回收，不得留下未跟踪目录。
     assert st.cleanup_session_tmpdir(out, root=str(tmp_path)) is True
     assert not os.path.exists(expect_dir)
 
@@ -115,7 +98,6 @@ def test_workspace_tmp_excluded_from_delivery_evidence():
 
 
 def test_tmp_is_not_platform_materialized_asset(tmp_path):
-    """`.tmp` 只能是交付/脏检测忽略项，#5044 的平台物权真源不得包含它。"""
     from src.domains.runtime.engine import repogit, worktree_guard as wg
 
     assert ".tmp" not in wg.PLATFORM_MATERIALIZED_DIRS, \
@@ -135,7 +117,6 @@ def test_tmp_is_not_platform_materialized_asset(tmp_path):
 
 
 def test_worker_tmpdir_ensure_runs_after_worktree_rebind():
-    """worker 建树/rebind 先于会话目录创建：修复回退 `.tmp` 被建树隔离的根因。"""
     from src.domains.runtime.engine import agent
 
     src = inspect.getsource(agent._execute_task_impl)
@@ -162,7 +143,6 @@ def test_workspace_fallback_cleanable(tmp_path, monkeypatch):
 
 
 def test_cleanup_does_not_remove_shared_tmp_root(tmp_path, monkeypatch):
-    """清理只删本会话子目录，共享工作区 `.tmp` 下其他任务 scratch 不受影响。"""
     readonly = tmp_path / "ro"
     readonly.mkdir()
     workspace = tmp_path / "worktree"
@@ -179,7 +159,6 @@ def test_cleanup_does_not_remove_shared_tmp_root(tmp_path, monkeypatch):
 
 
 def test_workspace_fallback_recognized_after_process_restart(tmp_path, monkeypatch):
-    """`_WORKSPACE_CREATED` 进程内登记丢失后，带 marker 的会话子目录仍可识别清理。"""
     readonly = tmp_path / "ro"
     readonly.mkdir()
     workspace = tmp_path / "worktree"

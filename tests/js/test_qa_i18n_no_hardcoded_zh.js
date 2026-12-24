@@ -1,10 +1,3 @@
-/**
- * QA BLOCKED-3（D1 国际化）：生产页面不得硬编码中文。
- *
- * 1) 内测申请页（/static-vue/beta-apply）：文案全部走 beta_apply 语言包，
- *    提交值仍是 zh 规范文本（后端契约不变）。
- * 2) 模板市场：流水线阶段 / 标签亮点 / 弹窗小节标题全部走 templates 语言包。
- */
 'use strict';
 
 const test = require('node:test');
@@ -26,7 +19,6 @@ test('T1 BetaApply 模板零中文，文案全走 t()', () => {
                    'success_title', 'countdown_suffix']) {
     assert.ok(tpl.includes(`t('${k}'`), `模板未使用 t('${k}')`);
   }
-  // 选项以 key 驱动，提交值取 zh 规范文本
   assert.match(BetaApplied, /const educationOpts = \['edu_bachelor'/, '学历选项未 key 化');
   assert.match(BetaApplied, /function v\(key\) \{[\s\S]{0,80}zhPack\.value\[key\]/, '缺 wire value 解析');
   assert.match(BetaApplied, /fetch\('\/static\/locales\/' \+ l \+ '\/beta_apply\.json'\)/, '未加载语言包');
@@ -58,7 +50,6 @@ test('T4 templates 语言包 stage/tag/文案键 zh/en 齐备', () => {
   assert.deepEqual(Object.keys(zh.tag).sort(), Object.keys(en.tag).sort(), 'tag 键集不一致');
   assert.equal(Object.keys(zh.stage).length, 20);
   assert.ok(Object.keys(zh.tag).length >= 34);
-  // 模板阶段实际用到的短 key 必须都在包内（渲染时统一加 templates.stage. 前缀）
   const block = Templates.slice(Templates.indexOf('const PIPELINE_STAGES = {'),
                                Templates.indexOf('function pipelineStages(x)'));
   const used = new Set((block.match(/'([a-z_]{3,})'/g) || []).map((s) => s.slice(1, -1)));

@@ -1,12 +1,3 @@
-"""Repo 领域对象测试（Issue #200）。
-
-覆盖：
-- provider 解析（gitcode/github/无前缀）
-- api_base 按 provider 分发
-- clone_url 按 provider 分发
-- bot_token 按 provider 分发（github→get_github_token, 其他→get_gitcode_token）
-- bot_token 空 repo_key 处理
-"""
 import pytest
 
 

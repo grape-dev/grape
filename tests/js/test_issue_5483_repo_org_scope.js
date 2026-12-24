@@ -1,19 +1,3 @@
-/*
- * Issue #5483 回归测试：组织切换 / 大厅选仓后仓库上下文未同步
- *
- * 运行：node tests/js/test_issue_5483_repo_org_scope.js
- *
- * 验证点（对应验收标准）：
- *   1. _scopedRepoList / _repoInScope 是唯一组织作用域入口：
- *      团队组织只保留本组织仓库；个人空间只保留个人仓库（归属团队组织的仓库，
- *      无论是否为组织自动仓库，都不出现在个人空间）。
- *   2. _syncRepoPickerTrigger：作用域外的当前仓库不得留在标签上（回落「选择仓库...」），
- *      作用域内才显示仓库名（禁止 selectedIndex 兜底）。
- *   3. ensureCurrentRepo：作用域外仓库被丢弃，只有作用域外仓库时返回 null 且不写 currentRepo。
- *   4. nav(..., {orgEmpty:true})：进入组织空态，不发起 dashboard/仓库请求。
- *   5. switchOrg 到 0 仓库组织：清空旧仓库、进入空态、不发起跨组织 dashboard 请求。
- *   6. _syncOrgFromRepo：显式选仓按仓库归属反向对齐组织（含个人空间选中团队仓库）；未知归属不切。
- */
 
 const assert = require('assert');
 const path = require('path');
@@ -169,7 +153,6 @@ function wait(ms) { return new Promise((r) => setTimeout(r, ms || 30)); }
 async function runTests() {
   console.log('Running Issue #5483 tests...\n');
 
-  // Test 1: 组织作用域过滤
   {
     const { dom } = makeDom();
     const storage = makeStorage();
@@ -179,7 +162,6 @@ async function runTests() {
     const repos = [
       { full_name: 'a-org/a-repo', org_id: 'A', is_org_repo: true },
       { full_name: 'b-org/b-repo', org_id: 'B', is_org_repo: true },
-      // 用户个人名下、被团队组织关联的普通仓库：归属仍是团队组织 A。
       { full_name: 'a-org/a-linked', org_id: 'A' },
       { full_name: 'p-org/p-repo', org_id: 'P' },
     ];
@@ -199,7 +181,6 @@ async function runTests() {
     console.log('  ✅ Test 1: _scopedRepoList/_repoInScope scope filtering');
   }
 
-  // Test 1b: 仓库下拉按当前空间隔离（个人空间不得出现其它组织的仓库）
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -223,7 +204,6 @@ async function runTests() {
     console.log('  ✅ Test 1b: sidebar repo dropdown isolated by current space');
   }
 
-  // Test 2: 标签作用域校验
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -232,19 +212,16 @@ async function runTests() {
     const app = loadApp(dom, storage, api);
     seedOrgs(storage, [ORG_P, ORG_A, ORG_B]);
 
-    // 作用域内
     global.sessionStorage.setItem('currentRepo', JSON.stringify({ fullName: 'a-org/a-repo', repoKey: '', orgId: 'A' }));
     app._syncRepoPickerTrigger();
     assert.strictEqual(elements.repoPickerLabel.textContent, 'a-org/a-repo', '作用域内应显示仓库名');
 
-    // 作用域外（组织A上下文 + 组织B仓库）
     global.sessionStorage.setItem('currentRepo', JSON.stringify({ fullName: 'b-org/b-repo', repoKey: '', orgId: 'B' }));
     app._syncRepoPickerTrigger();
     assert.strictEqual(elements.repoPickerLabel.textContent, '选择仓库...', '作用域外标签须回落占位文案');
     console.log('  ✅ Test 2: _syncRepoPickerTrigger respects org scope');
   }
 
-  // Test 3: ensureCurrentRepo 丢弃作用域外仓库
   {
     const { dom } = makeDom();
     const storage = makeStorage();
@@ -269,7 +246,6 @@ async function runTests() {
     console.log('  ✅ Test 3: ensureCurrentRepo filters out-of-scope repos');
   }
 
-  // Test 4: nav orgEmpty 进入空态且不发仓库请求
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -288,7 +264,6 @@ async function runTests() {
     console.log('  ✅ Test 4: nav(orgEmpty) renders empty state without repo requests');
   }
 
-  // Test 5: switchOrg 到 0 仓库组织清空旧仓库
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -314,7 +289,6 @@ async function runTests() {
     console.log('  ✅ Test 5: switchOrg to empty org clears stale repo');
   }
 
-  // Test 5b: 切到 0 仓库「团队」组织（_enterTeamOrgWorkbench 路径）同样清旧仓、顶栏同步
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -338,7 +312,6 @@ async function runTests() {
     console.log('  ✅ Test 5b: switchOrg to empty team org clears stale repo + updates top bar');
   }
 
-  // Test 6: 显式选仓按仓库归属反向对齐（含个人空间选中团队仓库）；未知归属不切
   {
     const { dom } = makeDom();
     const storage = makeStorage();
@@ -354,14 +327,10 @@ async function runTests() {
     storage.setItem('current_org_id', 'A');
     assert.strictEqual(app._syncOrgFromRepo('A'), false, '同组织不切换');
 
-    // 个人空间选中团队仓库：必须切到该团队，否则仓库与组织不一致，
-    // 按组织取数的列表/派发会沿用个人空间缓存（Issue #6879）。
     storage.setItem('current_org_id', 'P');
     assert.strictEqual(app._syncOrgFromRepo('A'), true, '个人空间选中团队仓库应切到该团队');
     assert.strictEqual(storage.getItem('current_org_id'), 'A');
 
-    // 团队组织显式选「个人归属仓库」：切到个人空间（个人空间只呈现个人仓库），
-    // 否则该仓库会被作用域判定清掉并静默替换成团队默认仓（QA 第二轮 AC3）。
     storage.setItem('current_org_id', 'A');
     assert.strictEqual(app._syncOrgFromRepo('P'), true, '团队组织选个人归属仓库应切到个人空间');
     assert.strictEqual(storage.getItem('current_org_id'), 'P');
@@ -372,8 +341,6 @@ async function runTests() {
     console.log('  ✅ Test 6: _syncOrgFromRepo aligns org to selected repo from any space');
   }
 
-  // Test 7: 刷新/深链进入 0 仓库组织后，#tasks/#autopilot（NO_REPO_VIEWS）
-  // 不得再读上一个组织的 currentRepo。
   {
     const { dom } = makeDom();
     const storage = makeStorage();
@@ -412,8 +379,6 @@ async function runTests() {
     console.log('  ✅ Test 7: #tasks/#autopilot ignore out-of-scope repo on empty-org refresh');
   }
 
-  // Test 8: 刷新进入 0 仓库组织的仓库维度视图（#dash）落组织空态，
-  // 并统一清空 currentRepo 与 _currentParam。
   {
     const { dom, elements } = makeDom();
     const storage = makeStorage();
@@ -440,10 +405,8 @@ async function runTests() {
     console.log('  ✅ Test 8: empty org refresh clears repo + param, renders empty state');
   }
 
-  // Test 9: 大厅选仓先对齐组织再 nav；选仓后刷新不被旧组织默认仓覆盖。
   {
     const { dom, elements } = makeDom();
-    // 让下拉自愈逻辑看到真实仓库项（否则空列表会主动清 currentRepo）。
     elements.repoSelect.querySelectorAll = () => { const a = [{}]; a.forEach = Array.prototype.forEach; return a; };
     const storage = makeStorage();
     storage.setItem('current_org_id', 'A');
@@ -459,8 +422,6 @@ async function runTests() {
     global.renderDashboard = () => {};
     global.window.renderDashboard = global.renderDashboard;
 
-    // 复刻大厅 selectRepo 修复后的时序：写入（可能无 orgId）→ 等 initSidebarRepos
-    // 回填/对齐 → nav('dash')。
     global.sessionStorage.setItem('currentRepo', JSON.stringify({
       fullName: 'b-org/b-repo', owner: 'b-org', name: 'b-repo', repoKey: '',
     }));
@@ -472,7 +433,6 @@ async function runTests() {
     assert.ok(picked && picked.fullName === 'b-org/b-repo', '选仓后 currentRepo 应为B仓');
     assert.strictEqual(picked.orgId, 'B', 'currentRepo 应补齐 orgId');
 
-    // 模拟选仓后刷新：再走一次组织/仓库加载 + nav，不得被A组织默认仓覆盖。
     await app.initSidebarRepos();
     app.nav('dash');
     await wait(30);
@@ -482,7 +442,6 @@ async function runTests() {
     console.log('  ✅ Test 9: lobby select aligns org before nav and survives refresh');
   }
 
-  // Test 10: 唯一入口收口（源码级）——不再保留 _scopeRepos 副本；大厅选仓等待对齐。
   {
     const appPath = path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js');
     const APP = fs.readFileSync(appPath, 'utf-8');

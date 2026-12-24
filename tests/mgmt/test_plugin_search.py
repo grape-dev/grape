@@ -1,8 +1,3 @@
-"""Issue #1084 插件市场 B1：搜索切片测试（seam：GET /api/plugins/search）。
-
-覆盖：名称精确匹配优先、关键词匹配（description/display_name/author）、
-空 q 返回空、命中数排序。
-"""
 import os
 from src.kernel.id_gen import uuid7_str
 import sys
@@ -13,11 +8,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 

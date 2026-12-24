@@ -114,7 +114,6 @@ defineEmits(['open-detail', 'select', 'toggle-menu'])
 </script>
 
 <style scoped>
-/* Apple 风格 Provider 栅格：与 Worker 表同一套表头 / 行高 / 留白 / 1px 低对比分隔线 */
 .gw-provider-table {
   table-layout: fixed;
   width: 100%;

@@ -1,13 +1,3 @@
-"""fix 4：member 凭据不得误删 primary 的 relay Key（devbox）。
-
-审查结论（P0）：``_credential_provider_extra`` / ``revoke`` / ``reissue`` /
-``invalid_cleanup`` 只看「凭据有没有 Provider」，不看绑定角色。member（同
-Provider 的其他 Worker）读到的 ``extra_config.relay_key_id`` 是 primary 签发
-的 Key——member 的吊销/换发/invalid-cleanup 会把别人的 Key 删掉。
-
-本文件看护：只认 ``role in ('primary','legacy')``；member 一律返回 {} / None，
-且凭据换发直接 409（不触达 relay）。
-"""
 from __future__ import annotations
 
 import base64
@@ -78,8 +68,6 @@ def env(monkeypatch):
     primary = _mk_cred(f"mk-primary-{uuid.uuid4().hex[:6]}")
     member = _mk_cred(f"mk-member-{uuid.uuid4().hex[:6]}")
     pid = _mk_provider(primary, member)
-    # relay 端点/账号读取本地桩（未配置 relay 时 revoke 会在 cleanup_url 处 404，
-    # 那是门控语义，与本用例的「member 不触达 relay」判据无关）。
     monkeypatch.setattr(dv, "_relay_base", lambda: "https://relay.test")
     calls: list = []
     monkeypatch.setattr(dv, "_relay_delete_key",
@@ -107,7 +95,6 @@ def test_member_revoke_does_not_delete_primary_key(env):
     assert out is None, out
     assert env["deleted"] == [], "member 吊销不得触达 relay"
 
-    # 反证：primary 的吊销照旧回收（没有把能力一把关死）。
     out2 = dv.revoke_relay_key_for_credential(env["primary"])
     assert out2 and out2["status"] == "ok", out2
     assert env["deleted"] == ["rk-primary"]

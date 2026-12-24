@@ -15,7 +15,7 @@ from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase, ExecSession, _now_iso,
     HEALTH_FAILURE_CHECKER, health_failure_reason, health_from_probe_result,
 )
-from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id  # noqa: F401
+from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id
 from ..types import Capability, ExecutionMode
 
 log = logging.getLogger("devops-bot")
@@ -77,8 +77,6 @@ class CubeSandboxInstance(CloudSandboxBase):
         self._sandbox: Any = None
         self._sandbox_id: str = ""
         self._template_id = template_id
-        # [Issue #4453 W2] 建箱归属：落在平台 metadata 上的 grape_purpose/grape_task
-        # 与账本行——探针箱与任务箱的生命周期阈值不同（TTL 300 vs 900）。
         self._purpose = (purpose or "task").lower()
         self._task_id = task_id or ""
         self._init_envs: dict = {}
@@ -94,22 +92,15 @@ class CubeSandboxInstance(CloudSandboxBase):
 
     def _post_create_hook(self) -> None:
         self._install_cert()
-        # 探针箱只用模板验活、不消费 repo：对它跑「失败即 kill」的 ensure，一次偶发
-        # 失败就会被模板探测批记成「模板无引擎」。
         if not self._sandbox or self._purpose != "task":
             return
-        # Issue #5452 F1：cloud_worker 的 Materializer 早于 executor 的 configure_repo
-        # 运行；资产目录与遗留迁移必须在此就绪，否则物化会回落到 repo 根、随后被
-        # ensure 迁走，占位符指向不存在的目录。ensure_repo 幂等，configure_repo 复调。
         _ready = False
         try:
             _ready = self.ensure_repo()
-        except Exception as _e:  # noqa: BLE001 - SDK 超时/断连同属 ensure 失败
+        except Exception as _e:
             log.error(f"[cubesandbox] repo ensure raised for {self._sandbox_id}: {_e}")
         if _ready:
             return
-        # 收尾走 kill()：_killed、killed 上报与账本结案一次到位。只调 _do_kill 会让
-        # 服务端留下一条永不收敛的 creating 行（__enter__ 已按真实 id 报过 creating）。
         if not self.kill():
             log.warning(f"[cubesandbox] repo ensure failed and kill failed "
                         f"for {self._sandbox_id} (idle reaper reaps it)")
@@ -119,18 +110,12 @@ class CubeSandboxInstance(CloudSandboxBase):
         )
 
     def _post_connect_hook(self) -> None:
-        """接管/重连路径：只补 SSL 与资产目录，不做「失败即 kill」的 ensure。
-
-        被接管的箱不属于本实例（``connect_sandbox`` 拿不到 work_branch/repo），
-        在这里跑完整 ensure 会把迁移的一次偶发失败变成误杀；repo 就绪由消费方
-        ``configure_repo``（幂等 ensure，显式失败）负责。
-        """
         self._install_cert()
         if not self._sandbox:
             return
         try:
             _dirs_ok = self._ensure_workspace_dirs()
-        except Exception as _e:  # noqa: BLE001 - 目录就绪失败留给 ensure 显式报错
+        except Exception as _e:
             _dirs_ok = False
             log.warning(f"[cubesandbox] connect dir readiness raised "
                         f"for {self._sandbox_id}: {_e}")
@@ -170,12 +155,6 @@ class CubeSandboxInstance(CloudSandboxBase):
         try:
             import os as _os
             from urllib.parse import urlparse as _up
-            # 来源优先级：任务下发的 GRAPE_SERVER_URL（_init_envs，最权威——服务端
-            # 已解析好的 server_base_url）> cloud_worker 进程 env（CLOUD_WORKER_SERVER_URL）
-            # > 本机兜底 get_server_base_url（本机引擎路径）。
-            # 事故教训（event30）：worker 机器上跑 get_server_base_url 读不到主库配置，
-            # 兜底 'http://localhost:3000' → allow_out=['localhost/32'] → 平台
-            # EnsureNetwork 拒绝（invalid CIDR target），建箱直接失败。
             _base = (self._init_envs or {}).get("GRAPE_SERVER_URL", "") or ""
             if not _base:
                 _base = _os.environ.get("CLOUD_WORKER_SERVER_URL", "") or ""
@@ -185,8 +164,6 @@ class CubeSandboxInstance(CloudSandboxBase):
                 from src.domains.mgmt.public import get_server_base_url
                 _base = get_server_base_url()
             _host = (_up(_base).hostname or "") if _base else ""
-            # 域名形式（非 IP）不放进 allow_out——平台域名流量走 SNI 代理本就放行；
-            # 'localhost' 等非 IP 主机名会导致平台 CIDR 解析失败
             import ipaddress as _ipa
             if _host:
                 try:
@@ -213,7 +190,7 @@ class CubeSandboxInstance(CloudSandboxBase):
                                   repo_key=self.repo_key or "",
                                   provider_id=getattr(self, "provider_id", "") or "",
                                   platform=self.platform or "cubesandbox").get("row", "")
-            except Exception as _le:  # noqa: BLE001 - 记账失败不阻断建箱
+            except Exception as _le:
                 log.warning(f"[cubesandbox] ledger create failed: {_le}")
         _metadata = {
             "grape_owner": _owner,
@@ -231,15 +208,9 @@ class CubeSandboxInstance(CloudSandboxBase):
             timeout=int(self._config.get("timeout") or (_ttl + 60)),
             request_timeout=self._config.get("request_timeout", 30),
         )
-        # [Issue #4453 QA-Info] provider extra_config 显式 timeout 会覆盖 TTL+60——
-        # 日志必须打实际生效值，不能恒打 TTL+60 造成口径误读。
         _effective_timeout = int(cfg.timeout) if hasattr(cfg, "timeout") else int(
             self._config.get("timeout") or (_ttl + 60))
         envs = self._init_envs or None
-        # [沙箱迁移] egress 白名单：CubeSandbox 平台默认只放行域名流量（SNI 代理），
-        # 裸 IP 直连全断——agent 在沙箱内访问 grape 平台 API（GRAPE_SERVER_URL 是内网
-        # IP:3000）需要 allow_out 显式放行。server_host 从 Provider extra_config
-        # （egress_allow_out）取，缺省 grape 服务端地址推断。
         _network = self._build_egress_network()
         try:
             sb = Sandbox.create(
@@ -250,11 +221,10 @@ class CubeSandboxInstance(CloudSandboxBase):
                 metadata=_metadata,
             )
         except Exception as _ce:
-            # 建箱失败：账本行立即结案（不留给收割线程反复回查一个从未存在的箱）
             if _lg is not None and _row:
                 try:
                     _lg.drop_row(_row, "lost", last_error=f"create failed: {_ce}")
-                except Exception:  # noqa: BLE001 - 收尾失败不影响原始异常
+                except Exception:
                     pass
             raise
         self._sandbox = sb
@@ -262,7 +232,7 @@ class CubeSandboxInstance(CloudSandboxBase):
         if _lg is not None and _row:
             try:
                 _lg.bind(_row, self._sandbox_id)
-            except Exception as _be:  # noqa: BLE001 - 回填失败不阻断建箱
+            except Exception as _be:
                 log.warning(f"[cubesandbox] ledger bind failed for {self._sandbox_id}: {_be}")
         log.info(f"[cubesandbox] sandbox created: {self._sandbox_id} "
                  f"purpose={self._purpose} owner={_owner} timeout={_effective_timeout}s")
@@ -283,7 +253,6 @@ class CubeSandboxInstance(CloudSandboxBase):
             )
             self._sandbox = Sandbox.connect(sandbox_id, config=cfg)
             self._sandbox_id = sandbox_id
-            # 接管路径不做「失败即 kill」的 repo ensure：这个箱不是本实例建的。
             self._post_connect_hook()
             log.info(f"[cubesandbox] connect ok: sandbox={sandbox_id} "
                      f"duration_ms={int((_t.monotonic() - _start) * 1000)}")
@@ -336,7 +305,6 @@ class CubeSandboxInstance(CloudSandboxBase):
             raise RuntimeError("sandbox not connected")
         import time as _t
         _start = _t.monotonic()
-        # arch-guard F6/C2：接口日志记命令摘要（截断）+ 耗时，不落 envs 明文
         _cmd_summary = (cmd[:200] + "...") if cmd and len(cmd) > 200 else (cmd or "")
         try:
             _result = self._sandbox.commands.run(cmd, envs=envs, timeout=timeout)
@@ -395,7 +363,6 @@ touch {marker_done}
                 lr = sb.commands.run(f"tail -1 {log_file} 2>/dev/null", timeout=10)
                 log.info(f"[cubesandbox] long command progress [{(i+1)*poll_interval}s]: {lr.stdout.strip() if lr.stdout else '...'}")
 
-        # 遗漏-5 修复：超时也清理临时文件
         for _f in (script_path, marker_done, marker_exit, log_file):
             try:
                 sb.commands.run(f"rm -f {_f}", timeout=3)
@@ -448,8 +415,6 @@ touch {marker_done}
         result = self._do_run_command(cmd, envs=_merged_envs, timeout=timeout)
         return CubeSandboxExecHandle(result)
 
-    # bind_credential 统一用基类（存到 _credentials），不再 override
-    # _init_envs 仅保留构造时初始 envs 用途（_do_create 传入）
 
     def is_active(self) -> bool:
         return self._sandbox is not None and self._do_is_running()
@@ -468,11 +433,6 @@ touch {marker_done}
             repo_url=repo_url, bot_token=bot_token,
             work_branch=work_branch, username=username,
         )
-        # Issue #5452：建箱即保证 repo 外资产目录就绪，并通过幂等 ensure 把遗留
-        # repo 根平台资产迁出——repo 保持空目录，agent 可直接 `git clone .`。
-        # configure_repo 不主动克隆（clone=False），取码由 agent 完成。
-        # Issue #5452 复审 F1：ensure 失败（工作分支切换失败/资产迁移失败/建目录失败）
-        # 必须显式失败，禁止返回 True 后让沙箱在旧分支上继续执行（状态静默）。
         if self._sandbox and not self.ensure_repo():
             raise RuntimeError(
                 f"cubesandbox repo ensure failed: work_branch={self._work_branch or '-'} "
@@ -489,7 +449,6 @@ touch {marker_done}
 
     @property
     def asset_dir(self):
-        """平台资产根目录（repo 外，Issue #5452）。"""
         return getattr(self, "_ASSET_DIR", "")
 
     @property
@@ -501,13 +460,6 @@ touch {marker_done}
         return getattr(self, "_KNOWLEDGE_DIR", "")
 
     def upload_skill(self, obs_url: str) -> None:
-        """下载并解压 skill zip 到沙箱内 repo 外资产目录。
-
-        通过 OBS 预签名 URL 下载（和 DevBox 侧 skill_obs_url 机制一致）。
-        skill 目录 = asset_dir/skills（Issue #5452：不再落在 repo 根）。
-
-        BUG-7 修复：检查 exit_code，失败抛异常（与 DevBox 对齐）。
-        """
         if not self._sandbox or not obs_url:
             return
         import shlex as _shlex
@@ -555,13 +507,6 @@ touch {marker_done}
         return _out.strip() or "/root"
 
     def _ensure_workspace_dirs(self) -> bool:
-        """建 repo 目录 + repo 外资产目录并设置路径属性（幂等）。
-
-        Issue #5452：平台不再建箱期克隆仓库，且平台资产（skill/project-info/
-        knowledge）迁出 repo 根到 ``/home/user/.grape-assets``——repo 目录只做
-        代码检出目标（空目录，可由 agent 直接 ``git clone .``）。路径常量来自
-        materializer.asset_paths（单一事实源）。
-        """
         if getattr(self, "_REPO_DIR", "") and getattr(self, "_SKILL_DIR", ""):
             return True
         from src.domains.runtime.agents.materializer.asset_paths import (
@@ -589,7 +534,6 @@ touch {marker_done}
         return True
 
     def _is_repo_cloned(self) -> bool:
-        """仓库是否已克隆（repo 目录下存在 .git）。"""
         if not self._sandbox:
             return False
         from src.domains.runtime.agents.materializer.asset_paths import REPO_DIR
@@ -597,34 +541,15 @@ touch {marker_done}
         return "yes" in (_out or "")
 
     def repo_state(self) -> str:
-        """公共 repo 状态探针：``cloned`` / ``empty`` / ``unknown``。
-
-        执行层经此公共方法观测，不再读取私有 ``_is_repo_cloned``（改名即静默
-        降级为 unknown 的脆弱耦合）。
-        """
         if not self._sandbox:
             return "unknown"
         try:
             return "cloned" if self._is_repo_cloned() else "empty"
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:
             log.warning(f"[cubesandbox] repo state probe failed: {_e}")
             return "unknown"
 
     def _prepare_empty_repo_dir(self) -> bool:
-        """保证 repo 是可直接 clone 的空目录（幂等）。
-
-        迁移历史遗留的平台资产目录（``.skills``/``.project-info``/``.knowledge``）
-        到新资产根：目标资产目录为空则搬过去，已有内容则丢弃 repo 内的旧副本
-        （新资产目录才是权威）。只处理平台目录，不用 ``rm -rf repo``，避免误删
-        用户代码。
-
-        Issue #5452 复审 F1：目标目录由 ``_ensure_workspace_dirs``/脚本开头预建，
-        ``mv "$_tmp" "$_dst"`` 在 dst 已存在时会把 tmp 整体嵌入 dst。修复为：
-        - 临时目录落 ``$_dst`` 同级（``<dst>.migrating.<pid>``），先 rmdir 空 dst
-          再就位；dst 非空才走丢弃旧副本分支；
-        - 迁移后断言 ``<SKILLS_DIR>/<skill>/SKILL.md`` 落点，校验失败回滚到 repo
-          原位并返回 False（不回滚会把资产挪进嵌套临时目录后静默成功）。
-        """
         from src.domains.runtime.agents.materializer.asset_paths import (
             REPO_DIR, ASSET_ROOT_DIR, LEGACY_REPO_ASSET_DIRS,
         )
@@ -638,8 +563,6 @@ touch {marker_done}
         )
         _ec, _out = self.run_cmd(_script, timeout=_REPO_MIGRATE_TIMEOUT_S)
         if _ec != 0:
-            # 超时与失败同一个出口：两者都表示「遗留资产状态未知」，区分只在日志
-            # 里的上限值——调 GRAPE_SANDBOX_REPO_MIGRATE_TIMEOUT_S 重派即自愈。
             log.error(
                 f"[cubesandbox] legacy asset migration failed exit={_ec} "
                 f"timeout={_REPO_MIGRATE_TIMEOUT_S}s "
@@ -650,7 +573,6 @@ touch {marker_done}
 
 
     def _ensure_work_branch(self) -> bool:
-        """已克隆仓复用：校验并切到工作分支（幂等）。"""
         from src.domains.runtime.agents.materializer.asset_paths import REPO_DIR
         if not self._work_branch:
             return True
@@ -660,8 +582,6 @@ touch {marker_done}
             f"git -C {REPO_DIR} rev-parse --abbrev-ref HEAD 2>&1", timeout=10)
         if _ec == 0 and (_out or "").strip() == self._work_branch:
             return True
-        # 非破坏性切换：失败不再用 checkout -B 把本地分支指针重置到远端
-        # （未推送提交会静默不可达），切换失败按现有 False 路径显式上报。
         _ec, _out = self.run_cmd(
             f"git -C {REPO_DIR} checkout {_branch} 2>&1",
             timeout=_REPO_CHECKOUT_TIMEOUT_S)
@@ -679,7 +599,6 @@ touch {marker_done}
 
 
     def _clone_repo(self) -> bool:
-        """agent 未取码时由 ensure 主动克隆（可选能力，幂等）。"""
         from src.domains.runtime.agents.materializer.asset_paths import REPO_DIR
         if not self._sandbox or not self._repo_url or not self._bot_token:
             return False
@@ -707,16 +626,6 @@ touch {marker_done}
 
 
     def ensure_repo(self, *, clone: bool = False) -> bool:
-        """幂等 repo ensure 入口（Issue #5452）。
-
-        - 已克隆：复用并按需切到工作分支，返回 True；分支切换失败返回 False；
-        - 未克隆：迁移遗留平台资产、保证 repo 为空目录（可直接 ``git clone .``），
-          ``clone=False``（默认）返回 True；迁移/建目录失败返回 False；
-        - ``clone=True`` 且具备 repo 信息：主动克隆并校验分支，失败返回 False。
-
-        幂等：重复调用不重复建目录/不重复克隆（``_is_repo_cloned`` 探针）。
-        失败语义（复审 F1）：任一子步骤 False 都传染到返回值，调用面必须显式失败。
-        """
         if not self._sandbox:
             return False
         if not self._ensure_workspace_dirs():
@@ -754,8 +663,6 @@ class CubeSandboxProvider(CloudProviderBase):
                  config: dict | None = None):
         super().__init__(audit=audit, credential=credential, alert_engine=alert_engine)
         self._config = config or self._load_config()
-        # SSL 证书：per-provider 路径（不再设 os.environ["REQUESTS_CA_BUNDLE"]）
-        # 优先 ssl_cert_content 对应的 per-provider 路径，其次 ssl_cert_file（本地路径 fallback）
         from src.domains.runtime.agents.sandbox.backends.api import cert_artifact_key
         _artifact_key = cert_artifact_key(self._config.get("provider_id", 0), self._config)
         _ca_bundle = ""
@@ -831,7 +738,6 @@ class CubeSandboxProvider(CloudProviderBase):
             template_id=template_id or self._config.get("template_id", ""),
             state_reporter=kwargs.get("state_reporter"),
             engine_type=kwargs.get("engine_type", ""),
-            # [Issue #4453 W2] 探针箱与任务箱的 TTL/归属标签不同，由调用方声明
             purpose=kwargs.get("purpose", "task"),
             task_id=kwargs.get("task_id", "") or task_id,
         )
@@ -894,23 +800,15 @@ class CubeSandboxProvider(CloudProviderBase):
 
 
 def _repo_timeout_s(name: str, default: int) -> int:
-    """ensure 链超时（秒）：沿用现值作缺省，``GRAPE_SANDBOX_REPO_*`` 可覆盖。
-
-    超时命中即显式失败（钩子 kill 箱 + ``RuntimeError`` 传染到执行层），不静默
-    降级继续——超时的箱其 repo 状态未知，继续跑只会让任务在错误检出上工作。上限
-    用 env 调整，任务重派会建新箱。
-    """
     try:
         return max(1, int(os.environ.get(name, str(default))))
-    except Exception:  # noqa: BLE001 - 脏值按缺省
+    except Exception:
         return default
 
 
-# Issue #5452 ensure 链超时。迁移/切分支尚无箱内耗时分布实测（B2 五源无定值来源），
-# 按待决策项登记（docs/issue-5452/plan.md），现值只作缺省。
-_REPO_MIGRATE_TIMEOUT_S = _repo_timeout_s(   # <undecided: 需要箱内遗留资产迁移耗时分布实测>
+_REPO_MIGRATE_TIMEOUT_S = _repo_timeout_s(
     "GRAPE_SANDBOX_REPO_MIGRATE_TIMEOUT_S", 15)
-_REPO_CHECKOUT_TIMEOUT_S = _repo_timeout_s(  # <undecided: 需要箱内分支切换耗时分布实测>
+_REPO_CHECKOUT_TIMEOUT_S = _repo_timeout_s(
     "GRAPE_SANDBOX_REPO_CHECKOUT_TIMEOUT_S", 30)
 
 class CubeSandboxAdapter(E2BAdapterBase):
@@ -918,8 +816,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
     display_name = "CubeSandbox"
     priority = 50
     is_cloud = True
-    # Issue #5398：平台不建箱期克隆仓库（见 configure_repo），工作目录无 `.git`，
-    # PR 订阅 QA 无法检出 head / 只读取证——按「无 worktree」显式降级。
     materializes_repo = False
 
     MANIFEST = {
@@ -948,7 +844,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
         "timeout", "request_timeout",
         "grape_server_url", "grape_cli_token",
         "egress_allow_out",
-        # 同 devbox：provider 级沙箱回连地址，历史白名单漏配会被静默丢弃。
         "sandbox_server_url",
     }
 
@@ -996,9 +891,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 _extra = {}
         if not isinstance(_extra, dict):
             _extra = {}
-        # [provider_id 断链修复 2026-10-30] provider-configs API 下发的字段是 "id"——
-        # 映射为 provider_id 并入白名单(否则 state_reporter 上报 provider_id=0,
-        # 可观测性按平台筛选失效的根因)
         cfg = {
             "platform": db_row.get("platform", "cubesandbox"),
             "name": db_row.get("name", "cubesandbox"),
@@ -1061,12 +953,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
 
     @staticmethod
     def _validate_proxy_fields(result: dict) -> None:
-        """Validate CubeProxy address/domain/port before persisting extra_config.
-
-        proxy_node_ip is a legacy key name; its value may be an IP or a hostname,
-        but never a URL. Rejecting schemes/paths here avoids a form value like
-        ``https://proxy.example`` being used as an httpx host later.
-        """
         proxy = str(result.get("proxy_node_ip") or "").strip()
         if proxy:
             if "://" in proxy or any(ch in proxy for ch in ("/", "?", "#")):
@@ -1156,10 +1042,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 sandbox_domain=config.get("sandbox_domain", "cube.app"),
                 proxy_node_ip=config.get("proxy_node_ip") or None,
                 proxy_port=int(config.get("proxy_port") or 80),
-                # [B2 数值五源] 默认 20s：对齐同文件元数据清点类调用的超时量级
-                # （既有 :240/:293 取 30、:1080/:1143 取 10，清点介于两者）。
-                # <undecided: 需平台 Sandbox.list P95 耗时分布测量后回填最终值>。
-                # env 可覆盖：CUBESANDBOX_LIST_TIMEOUT_S（部署侧可按平台实测调）。
                 request_timeout=int(
                     os.environ.get("CUBESANDBOX_LIST_TIMEOUT_S")
                     or config.get("request_timeout") or 20),
@@ -1179,8 +1061,6 @@ class CubeSandboxAdapter(E2BAdapterBase):
                     "sandbox_id": str(_sid),
                     "state": str(it.get("state") or "").lower(),
                     "metadata": _md,
-                    # [P1 2026-12-19] Cube v1 list 明示含 sandboxID/templateID/state；别名/引擎
-                    # 平台未给就留空，由服务端“有值才写、不伪造”兜底。
                     "template_id": str(it.get("templateID") or it.get("template_id")
                                        or _md.get("grape_template_id") or _md.get("template_id") or ""),
                     "template_name": str(it.get("templateName") or it.get("template_name")
@@ -1267,10 +1147,6 @@ PROVIDER = CubeSandboxProvider
 ADAPTER = CubeSandboxAdapter()
 
 
-# ===== USP ExecSession 平台实现 =====
-# PtyHandle 异常语义（SDK 实测）：wrapper 退出码非 0 时 wait() 抛
-# "PTY exited with error: exit status N"——退出码提取在本类内消化，
-# 契约只承诺 wait() 返回 int（永不抛 SDK 异常）。
 
 import re as _re
 
@@ -1284,7 +1160,6 @@ class _CubePtySession(ExecSession):
         self._h.send_stdin(data)
 
     def close_stdin(self):
-        # cube SDK PtyHandle 无 close_stdin（实测 SDK 源码 _pty.py）——no-op
         closer = getattr(self._h, "close_stdin", None)
         if closer is None:
             return
@@ -1300,8 +1175,6 @@ class _CubePtySession(ExecSession):
         try:
             return int(self._h.wait() or 0)
         except Exception as e:
-            # SDK 在 wrapper exit_code != 0 时抛 "PTY exited with error: exit status N"
-            # 提取退出码，不中断流程——上层根据 exit_code 判断成功/失败
             m = _re.search(r'exit (?:status|code) (\d+)', str(e))
             return int(m.group(1)) if m else -1
 
@@ -1339,9 +1212,6 @@ class CubeSandboxTransport:
         if self._started:
             raise RuntimeError("already started; call close() first")
 
-        # 注入 bridge.py 到沙箱
-        # [USP搬迁修正] bridge.py 在 src/agent/sandbox/wrappers/——本文件已迁至
-        # backends/，__file__ 相对层级变了（原 hermes_acp.py 的 parent=src/agent）
         from pathlib import Path as _Path
         _bridge_src = (_Path(__file__).resolve().parent.parent / "wrappers" / "bridge.py")
         try:
@@ -1376,11 +1246,6 @@ class CubeSandboxTransport:
         self.sandbox.write_file("/tmp/start_hermes.sh", _start_script)
 
         try:
-            # [沙箱迁移] envs 传给 PTY 进程（启动脚本内 export 是兜底；PTY 本体 env
-            # 确保所有子进程可见 GRAPE_SCENE_ID 等变量——agent 用 $GRAPE_SCENE_ID 查
-            # 场景节点判定 QA A2A，env 缺失会误判"场景未配置"）
-            # [USP] PTY 收编：SDK 私有穿透 → ExecSession 契约（PTYSize 封装在
-            # backends/cubesandbox.pty_create 内）
             _pty_envs = {k: str(v) for k, v in (self._envs or {}).items()}
             self.pty_handle = self.sandbox.pty_create(
                 rows=50, cols=200,

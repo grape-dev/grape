@@ -1,29 +1,4 @@
 #!/usr/bin/env bash
-# 把仓库里的 Grafana 看板导入到运行中的 Grafana —— 幂等，可反复跑。
-#
-# 为什么需要这个脚本：LGTM 容器没有挂卷（`docker run` 没带 -v），
-# 容器一重建，Grafana 里的数据源和看板全部消失。看板只存在 Grafana 里、
-# 不进仓库 = 随时会丢。所以 JSON 放在 deploy/grafana/dashboards/，
-# 重建后跑一遍这个脚本就恢复。
-#
-# 用法：
-#   bash deploy/grafana/import-dashboards.sh                      # 默认 127.0.0.1:3000, admin:admin
-#   GRAFANA_URL=http://<sibling-host>:3000 GRAFANA_AUTH=admin:pw \
-#     bash deploy/grafana/import-dashboards.sh
-#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --check   # 只查差异不写；
-#     并做必载 alertname 自检：两份清单分开求差，任一不可达都非 0 退出（fail-closed）——
-#       ① Prometheus /api/v1/rules ∪ Grafana provisioning 的 alertname 并集
-#          与 alerts/expected-alertnames.txt 求差，Prometheus 地址用 PROM_URL 覆盖
-#          （默认 127.0.0.1:9090）；
-#       ② Loki ruler /prometheus/api/v1/rules 的规则 name 与
-#          alerts/expected-loki-alertnames.txt 求差，Loki 地址用 LOKI_URL 覆盖
-#          （默认 127.0.0.1:3100），多租户用 LOKI_ORG_ID 注入 X-Scope-OrgID。
-#
-# 设计取舍：
-#   · 数据源按 uid 固定（prometheus / loki / tempo / pyroscope / grape-mysql），
-#     看板里的 expr 直接引用这些 uid；缺哪个补哪个，已存在的跳过（不覆盖你手改的配置）。
-#   · 看板用 overwrite=true 导入 —— 以仓库为准，本地临时改动会被覆盖，这正是想要的。
-#   · 全部走 Grafana HTTP API，不依赖 grafana-cli、不依赖容器内文件系统。
 set -u
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -37,13 +12,11 @@ CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 _failed=0
 
-# 数据源 uid 映射：看板 JSON 里写的是某个环境的具体 uid，导入时按类型改写成目标环境的。
-# 不设就用默认值（首次用 API 建出来的 uid 就是这几个）。
 DS_UID_PROM="${GRAFANA_DS_PROM_UID:-prometheus}"
 DS_UID_LOKI="${GRAFANA_DS_LOKI_UID:-loki}"
 DS_UID_TEMPO="${GRAFANA_DS_TEMPO_UID:-tempo}"
 
-_api() {  # _api METHOD PATH [BODY_FILE]
+_api() {
   local m="$1" p="$2" body="${3:-}"
   if [ -n "$body" ]; then
     curl -s -m 20 -u "$GRAFANA_AUTH" -X "$m" "$GRAFANA_URL$p" \
@@ -55,17 +28,14 @@ _api() {  # _api METHOD PATH [BODY_FILE]
 
 echo "[grafana] $GRAFANA_URL"
 
-# 1) 可达性
 if ! curl -s -m 8 -o /dev/null -w '' "$GRAFANA_URL/api/health"; then
   echo "[grafana] FAIL: 连不上 $GRAFANA_URL —— 先确认 LGTM 容器起来了" >&2
   exit 1
 fi
 
-# 2) 数据源（缺则补，已有则跳过）
-_ensure_ds() {  # name uid type url [database] [user]
+_ensure_ds() {
   local name="$1" uid="$2" typ="$3" url="$4" db="${5:-}" usr="${6:-}"
   local body
-  # 按 uid 或 name 判重：Grafana 会拒同名数据源，只按 uid 判会每次都报一次假失败
   if _api GET /api/datasources | grep -q "\"uid\":\"$uid\""; then
     echo "  ds $uid: 已存在，跳过"
     return 0
@@ -99,14 +69,12 @@ _ensure_ds "Prometheus" "prometheus" "prometheus" "http://127.0.0.1:9090"
 _ensure_ds "Loki"       "loki"       "loki"       "http://127.0.0.1:3100"
 _ensure_ds "Tempo"      "tempo"      "tempo"      "http://127.0.0.1:3200"
 
-# 3) 看板
 _shipped=0
 for f in "$DASH_DIR"/*.json; do
   [ -f "$f" ] || continue
   _title="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["title"])' "$f")"
   _uid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("uid",""))' "$f")"
   if [ "$CHECK_ONLY" = "1" ]; then
-    # 不能截断判断：Grafana 的响应开头是 meta，uid 在后面 → 截 60 字符会恒定判"缺失"
     if _api GET "/api/dashboards/uid/$_uid" | grep -q '"dashboard"'; then
       echo "  看板 $_uid: 已存在（未比对内容）"
     else
@@ -146,9 +114,7 @@ PY
   esac
 done
 
-# 4) 告警规则（alerts/*.json）：按 (folder, title) 幂等 upsert
-#    不入库 repo 文件做任何改写 —— 文件夹归属与数据源 uid 都在内存里换成目标环境的值。
-_ensure_folder() {  # name -> uid
+_ensure_folder() {
   local name="$1"
   _api GET /api/folders | python3 -c 'import json,sys
 try: fs=json.load(sys.stdin)
@@ -156,7 +122,7 @@ except Exception: fs=[]
 print(next((f["uid"] for f in fs if f["title"]==sys.argv[1]), ""))' "$name"
 }
 
-_sync_alerts() {  # file folder_uid
+_sync_alerts() {
   local f="$1" fuid="$2"
   local body
   body="$(mktemp)"

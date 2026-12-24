@@ -3,7 +3,7 @@
     <div v-if="loading" class="imc__hint">{{ ct('common.loading') }}</div>
     <div v-else-if="error" class="imc__hint imc__hint--err">{{ ct('common.load_failed') }}</div>
     <template v-else-if="config">
-      <!-- 顶部 Banner -->
+      
       <div
         class="imc__banner"
         :style="{
@@ -43,7 +43,7 @@
       </div>
 
       <div class="imc__main">
-        <!-- 左栏：平台选择 -->
+        
         <div class="imc__left">
           <div class="imc__group-label">{{ imt('provider') }}</div>
           <div
@@ -93,7 +93,7 @@
           </div>
         </div>
 
-        <!-- 右栏：配置表单 -->
+        
         <div class="imc__right">
           <AGCard class="imc__cfg">
             <div class="imc__cfg-head">
@@ -121,7 +121,7 @@
               </div>
             </div>
 
-            <!-- Issue #3799：渠道风控暂停卡片 + 三个恢复入口（PR #1983 审查 Required） -->
+            
             <div v-if="pausedLive" class="imc__paused">
               <div class="imc__paused-title">{{ pausedLive.unbound ? imt('unbound_title') : imt('paused_title') }}</div>
               <div v-if="!pausedLive.unbound" class="imc__paused-meta">
@@ -134,8 +134,7 @@
                 {{ imt('paused_alerting') }}
               </div>
               <div class="imc__paused-actions">
-                <!-- 微信 ret=-14 是会话失效：retry_now/relogin 都只是唤醒重试，救不回来；
-                     唯一有效动作是归属人重新扫码，所以这两个按钮只在其它渠道出现。 -->
+                
                 <AGButton
                   v-if="current === 'wechat'"
                   size="sm"
@@ -194,8 +193,7 @@
                 {{ ct('chat.scan_config') }}
               </AGButton>
               <span v-if="current === 'wechat'" class="imc__cfg-hint">{{ imt('cfg_scan_only_hint') }}</span>
-              <!-- 微信凭证只由扫码写入（App ID 只读展示），没有可提交的字段；
-                   「保存」对微信只剩副作用，故只在其它渠道出现。 -->
+              
               <AGButton v-if="current !== 'wechat'" @click="save">{{ ct('common.save') }}</AGButton>
               <AGButton v-if="isConfigured" variant="danger" @click="unbind">{{ imt('unbind') }}</AGButton>
             </div>
@@ -258,7 +256,7 @@
       </div>
     </template>
 
-    <!-- 微信扫码绑定弹窗（Issue #1728）：ilink 返回的是扫码页链接，用 QRCode 库画成二维码 -->
+    
     <div v-if="qr.open" class="imc__ob-mask" @click.self="closeQr">
       <div class="imc__ob">
         <div class="imc__ob-hdr">
@@ -286,7 +284,7 @@
       </div>
     </div>
 
-    <!-- 飞书扫码配置弹窗（Issues #294/#428 语义：409 询问重开、重绑确认、状态轮询） -->
+    
     <div v-if="ob.open" class="imc__ob-mask" @click.self="cancelOnboard">
       <div class="imc__ob">
         <div class="imc__ob-hdr">
@@ -343,16 +341,11 @@ const loading = ref(true)
 const error = ref(false)
 const config = ref(null)
 const current = ref('feishu')
-const live = ref({}) // channel_type -> {connected, status}（来自 /im/installations）
+const live = ref({})
 const form = reactive({ app_id: '', app_secret: '' })
 
-// 2026-11-13：与后端 Type 枚举对齐的 6 个渠道（feishu/wecom/dingtalk/slack/telegram/wechat）。
-// 品牌色只用于卡片强调色与图标底，不写死凭据字段——字段由 FIELDS 表驱动。
-// 品牌色走 CSS 变量（.imc 里亮/暗两档）：Slack 的官方 #611F69 在暗底上几乎融进背景，
-// 暗色档统一提亮一档，其余渠道同理——内联拼接透明度的写法改用 color-mix。
 const platforms = {
   feishu: { name: 'Feishu', color: 'var(--imc-c-feishu)' },
-  // 2026-11-16：微信提到飞书后面（更常用），顺序即左栏卡片顺序。
   wechat: { name: 'WeChat', color: 'var(--imc-c-wechat)' },
   wecom: { name: 'WeCom', color: 'var(--imc-c-wecom)' },
   dingtalk: { name: 'DingTalk', color: 'var(--imc-c-dingtalk)' },
@@ -366,7 +359,6 @@ for (const k of Object.keys(platforms)) {
   platforms[k].gradient = 'linear-gradient(135deg,' + c + ',color-mix(in srgb, ' + c + ' 72%, transparent))'
 }
 
-// 每个渠道的凭据字段：label 为完整 i18n key；placeholder 可选；readonly 用于扫码写入的渠道。
 const FIELDS = {
   feishu: [
     { key: 'app_id', type: 'text', label: 'chat.app_id' },
@@ -392,7 +384,6 @@ const FIELDS = {
   ],
 }
 
-// 各平台接入后台地址（按钮文案走 guide_url_<p>，地址集中在 JS，避免 i18n 里出现 URL）
 const GUIDE_URLS = {
   feishu: 'https://open.feishu.cn/app',
   wecom: 'https://work.weixin.qq.com/wework_admin/frame#apps',
@@ -401,7 +392,6 @@ const GUIDE_URLS = {
   telegram: 'https://t.me/BotFather',
 }
 
-// Slack App Manifest（Issue #1309）：Socket Mode + 最小 scope，直接粘贴到 api.slack.com/apps 建应用
 const SLACK_MANIFEST = {
   display_information: { name: 'grape-devops', description: 'Grape DevOps assistant', background_color: '#611f69' },
   features: { bot_user: { display_name: 'grape', always_online: true } },
@@ -456,9 +446,6 @@ function platformConfig(key) {
 function badgeOf(key) {
   const inst = live.value[key]
   const cfg = platformConfig(key)
-  // 过期暂停（进程崩溃遗留行）：stale 只表示无新写入，渠道不一定可用，
-  // 故排在 paused 之前独立标出，避免被显示成健康。
-  // 未完成绑定（占位符 bot_token）优先于暂停态：这不是风控/会话失效，须提示重新扫码
   if (inst && inst.unbound) return { tone: 'no', text: imt('badge_unbound') }
   if (inst && inst.stale) return { tone: 'no', text: imt('badge_stale') }
   if (inst && inst.paused) return { tone: 'no', text: imt('badge_paused') }
@@ -502,7 +489,6 @@ function load() {
 }
 
 function loadLive() {
-  // 连接状态 + 渠道健康（Issue #3799：paused / last_pause_at / next_retry_at）
   G.API.get('/im/installations' + qs())
     .then(function (list) {
       const map = {}
@@ -522,8 +508,6 @@ function loadLive() {
           next_retry_at: h.next_retry_at || it.next_retry_at || '',
           alert_state: h.alert_state || '',
         }
-        // 同类型多安装：按「最坏状态」保留。未完成绑定（unbound）优先于风控暂停，
-        // 与 badgeOf 的判定一致，避免后到的 connected/paused 行覆盖未绑定行。
         const prev = map[it.channel_type]
         if (prev && prev.unbound) return
         if (prev && prev.paused && !entry.paused && !entry.unbound) return
@@ -543,7 +527,6 @@ const pausedLive = computed(function () {
 const recoverBusy = ref(false)
 const recoverHint = ref('')
 
-// Issue #3799：人工恢复入口——retry_now（立即重试）/ relogin（重登）/ clear_pause（清除暂停）
 function recover(action) {
   const st = live.value[current.value]
   if (!st || !st.installation_id) {
@@ -560,7 +543,6 @@ function recover(action) {
       loadLive()
     })
     .catch(function (e) {
-      // 409 channel_not_running：租约在其它主控/无引擎进程——后端 message 直接透出
       recoverHint.value = e && e.message ? e.message : imt('recover_failed')
       G.app.showToast(imt('recover_failed'))
     })
@@ -609,7 +591,6 @@ function unbind() {
   )
 }
 
-// ── 二维码渲染（qrcode.min.js 由 shell index.html defer 加载，全局 QRCode）──
 const uid = Math.random().toString(36).slice(2, 8)
 const qrEl = 'imcQr' + uid
 const obEl = 'imcObQr' + uid
@@ -632,7 +613,6 @@ function scanOnboard() {
   startFeishuOnboard(false)
 }
 
-// ── 飞书扫码配置（与 Chat 页同一后端契约：start/status/cancel，409 询问重开、重绑确认）──
 const ob = reactive({ open: false, status: 'pending', qrUrl: '', qrFailed: false, appId: '', error: '' })
 let obTimer = null
 let obCountdownTimer = null
@@ -790,13 +770,10 @@ function copyManifest() {
       navigator.clipboard.writeText(text).then(ok).catch(fail)
       return
     }
-  } catch (e) { /* fallthrough */ }
+  } catch (e) {  }
   fail()
 }
 
-// ── 微信 ilink 扫码绑定（Issue #1728）──
-// 后端 start 返回 {login_id, qrcode_img_content, expires_in}；qrcode_img_content 是扫码页
-// 链接（不是图片），必须用 QRCode 库画成二维码——直接塞 <img src> 只会 broken。
 const qr = reactive({ open: false, id: '', link: '', failed: false, expired: false, text: '', needPin: false, pin: '' })
 let qrTimer = null
 let qrSeq = 0
@@ -893,7 +870,6 @@ load()
 .imc {
   color: var(--c-text);
   font-family: var(--f-family);
-  /* 平台品牌色：亮色用官方色，暗色档提亮一档（深色品牌紫/绿在暗底上发闷、看不出是哪个渠道） */
   --imc-c-feishu: #3370ff;
   --imc-c-wechat: #1aad19;
   --imc-c-wecom: #07c160;
@@ -924,7 +900,6 @@ load()
   color: var(--c-text-3);
   padding: 80px 0;
 }
-/* Issue #3799：渠道风控暂停卡片（paused / last_pause_at / next_retry_at + 恢复入口） */
 .imc__paused {
   margin-top: 14px;
   padding: 14px 16px;
@@ -1225,7 +1200,6 @@ load()
   margin-bottom: 3px;
   color: var(--c-text-2);
 }
-/* 2026-11-13：六渠道版新增样式（字段/引导/二维码） */
 .imc__field--wide {
   grid-column: 1 / -1;
 }
@@ -1265,7 +1239,6 @@ load()
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
-  /* <button> 不会继承链接的内联色，不写死就落回 UA 默认黑（暗色下等于看不见） */
   color: var(--c-text-2);
   font-family: inherit;
   font-size: 12px;
@@ -1281,7 +1254,6 @@ load()
   padding: 8px;
   max-width: 210px;
 }
-/* 微信弹窗内的 PIN 输入（复用飞书弹窗的 imc__ob-* 骨架） */
 .imc__ob-pin {
   display: flex;
   flex-direction: column;
@@ -1305,7 +1277,6 @@ load()
 .imc__ob-pin input:focus {
   border-color: var(--c-text-2);
 }
-/* 飞书扫码弹窗 */
 .imc__ob-mask {
   position: fixed;
   inset: 0;

@@ -1,13 +1,3 @@
-"""编辑组织回归（描述清空 / 无变更保存 / 上限字段 / 不存在组织）。
-
-覆盖的缺陷：
-- ``description=""`` 被当成“不修改”，导致无法清空描述；
-- 组织存在但本次无字段变化时，MySQL ``rowcount=0`` 被误判为 404 Organization not found；
-- 编辑弹窗需要同时更新成员上限与仓库上限，Worker 上限暂不开放。
-
-约束：``update_org`` 的 ``None`` = 不修改，``description=""`` = 清空；
-上限字段 ``None``/``0`` 均保持历史语义“不修改”，避免旧客户端把额度误改成 0。
-"""
 from __future__ import annotations
 
 import os
@@ -83,7 +73,6 @@ def _seed_org(*, is_personal: int = 0, description: str = "原始描述") -> str
 
 
 def test_clear_description_requires_explicit_flag(client):
-    """A14：空串保持旧语义“不修改”，清空必须显式 clear_description。"""
     org_id = _seed_org(description="需要被清空的描述")
 
     r = client.put(f"/api/orgs/{org_id}", json={"description": ""})
@@ -99,7 +88,6 @@ def test_clear_description_requires_explicit_flag(client):
 
 
 def test_noop_update_is_not_404(client):
-    """原样保存（无任何字段变化）必须成功，不能把 rowcount=0 当成组织不存在。"""
     org_id = _seed_org(description="")
 
     r = client.put(f"/api/orgs/{org_id}", json={})
@@ -160,7 +148,6 @@ def test_update_org_none_means_unchanged():
 
 
 def test_update_org_zero_limit_keeps_value():
-    """0 保持历史语义“不修改”，防止旧客户端把额度误改成 0。"""
     org_id = _seed_org()
     before = get_org(org_id)
 

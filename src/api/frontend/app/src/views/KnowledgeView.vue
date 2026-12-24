@@ -1,10 +1,10 @@
 <template>
   <div class="kv-root">
     <div class="knowledge-page">
-      <!-- ===== 列表视图 ===== -->
+      
       <template v-if="view === 'list'">
         <template v-if="!firstLoad">
-          <!-- 统计卡片（点击切换 tab，在 apple-card 外面） -->
+          
           <div class="stats-bar">
             <div class="stat-card" @click="switchTab('system')">
               <div class="stat-info">
@@ -35,7 +35,7 @@
             </div>
           </div>
 
-          <!-- Tab 栏 -->
+          
           <div class="kb-tab-bar">
             <button
               class="kb-tab"
@@ -60,7 +60,7 @@
             </button>
           </div>
 
-          <!-- 筛选器（独立工具栏，表格上方） -->
+          
           <div class="filter-bar">
             <select v-if="activeTab === 'user'" v-model="filter.refStatus" class="kb-select">
               <option value="">{{ t('filter_ref_all') }}</option>
@@ -129,7 +129,7 @@
               </table>
             </div>
           </div>
-          <!-- 分页器（表格下方） -->
+          
           <div
             v-if="!loading && filteredList.length"
             class="tiny-pager tiny-pager__number"
@@ -213,11 +213,11 @@
         />
       </template>
 
-      <!-- ===== 详情视图 ===== -->
+      
       <template v-if="view === 'detail' && detail && !editMode">
         <AGBreadcrumb :items="detailCrumbs" />
 
-        <!-- 头部卡片：标签 + 元数据 + 操作按钮 -->
+        
         <div class="cd kv-head-card">
           <div class="kv-head-main">
             <div class="kv-head-tags">
@@ -250,7 +250,7 @@
           </div>
         </div>
 
-        <!-- 内容卡片（固定高度，超出滚动） -->
+        
         <div class="cd kb-detail-card kv-content-card">
           <div class="cd-h" style="margin-bottom: 12px">
             <h2 class="kv-card-title">{{ t('detail_content_title') }}</h2>
@@ -260,7 +260,7 @@
           </div>
         </div>
 
-        <!-- 项目知识：自动加载，不显示关联管理 -->
+        
         <div
           v-if="detail.source === 'system'"
           class="cd kb-detail-card"
@@ -269,9 +269,9 @@
           <div class="ts t2" style="text-align: center">{{ t('ref_system_auto') }}</div>
         </div>
 
-        <!-- 个人知识：可配置 Agent/场景 -->
+        
         <template v-if="detail.source === 'manual'">
-          <!-- Agent 关联卡片（标签式，点击切换） -->
+          
           <div
             class="cd kb-detail-card"
             style="padding: 24px; margin-bottom: 20px; border-radius: 18px"
@@ -297,7 +297,7 @@
             </div>
           </div>
 
-          <!-- 场景关联卡片 -->
+          
           <div
             class="cd kb-detail-card"
             style="padding: 24px; margin-bottom: 20px; border-radius: 18px"
@@ -368,7 +368,7 @@
         </template>
       </template>
 
-      <!-- ===== 编辑视图 ===== -->
+      
       <template v-if="view === 'detail' && detail && editMode">
         <AGBreadcrumb :items="editCrumbs" />
         <div class="cd kv-head-card">
@@ -436,7 +436,7 @@
         </div>
       </template>
 
-      <!-- ===== 新增视图 ===== -->
+      
       <template v-if="view === 'create' && createForm">
         <AGBreadcrumb :items="createCrumbs" />
         <div class="cd kv-head-card">
@@ -484,7 +484,7 @@
           </div>
         </div>
 
-        <!-- Agent 关联卡片（标签式，同详情页面） -->
+        
         <div
           class="cd kb-detail-card"
           style="padding: 24px; margin-bottom: 20px; border-radius: 18px"
@@ -507,7 +507,7 @@
           </div>
         </div>
 
-        <!-- 场景关联卡片（scn-card + 弹出层选择，同详情页面） -->
+        
         <div
           class="cd kb-detail-card"
           style="padding: 24px; margin-bottom: 20px; border-radius: 18px"
@@ -584,7 +584,7 @@
         </div>
       </template>
     </div>
-    <!-- 详情页场景选择弹出层 -->
+    
     <teleport to="body">
       <div v-if="addScenePopover" class="modal-overlay" @click.self="addScenePopover = false">
         <div class="modal kb-scene-modal">
@@ -640,7 +640,7 @@
         </div>
       </div>
     </teleport>
-    <!-- 新增页场景选择弹出层 -->
+    
     <teleport to="body">
       <div v-if="createScenePopover" class="modal-overlay" @click.self="createScenePopover = false">
         <div class="modal kb-scene-modal">
@@ -693,9 +693,6 @@
 </template>
 
 <script setup>
-// Batch 15 (knowledge): 收编 legacy knowledge.js (Issue #67 散装 Vue app) into the
-// unified Vite chunk pipeline. Equivalent migration of the Options-API original:
-// list/detail/edit/create four views + agent/scene ref management + file import.
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
@@ -729,7 +726,7 @@ const loading = ref(false)
 const firstLoad = ref(true)
 const filter = reactive({ refStatus: '', query: '', sortLatest: false })
 const stats = reactive({ system: 0, agent: 0, manual: 0, unlinked: 0 })
-const contentLimitBytes = ref(5242880) // Issue #372: backend stats provides real limit, 5MB fallback
+const contentLimitBytes = ref(5242880)
 const contentLimitDisplay = ref('5MB')
 const activeTab = ref('system')
 const page = ref(1)
@@ -781,7 +778,6 @@ function currentRepo() {
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
-// 页码窗口与 Loop 列表一致：多页保留首尾页，中间页码超出时折成省略号；单页也显示第 1 页。
 const pageButtons = computed(() => {
   const pages = totalPages.value
   if (pages <= 1) return [1]
@@ -885,7 +881,6 @@ async function loadStats() {
     const d = await G.API.get('/knowledge/stats?repo=' + encodeURIComponent(repo))
     if (G.window._currentView !== 'knowledge') return
     Object.assign(stats, d || { system: 0, agent: 0, manual: 0, unlinked: 0 })
-    // Issue #358: read backend real limit from stats
     if (d && d.content_limit_bytes) {
       contentLimitBytes.value = d.content_limit_bytes
       contentLimitDisplay.value =
@@ -972,7 +967,6 @@ function sourceClass(s) {
   return 'source-' + (s || 'agent')
 }
 
-// ── detail ──
 async function viewContent(k) {
   if (!k.id) {
     G.app.showToast(t('error_no_id'))
@@ -1008,7 +1002,6 @@ async function refreshDetailFull() {
   }
 }
 
-// ── agent ref ops ──
 function isAgentSelected(agentType) {
   if (!detail.value || !detail.value.refs) return false
   return detail.value.refs.some((r) => r.agent_type === agentType && r.scene_id === '' && r.enabled)
@@ -1042,7 +1035,6 @@ async function toggleAgentRef(agentType) {
       G.app.showToast(t('ref_timeout_refresh'))
       await refreshDetailFull()
     } else if (e.name === 'AbortError' && e.silent) {
-      // nav/tab-switch cancellation — silent
     } else {
       G.app.showToast(e.message || t('ref_failed_refresh'))
       await refreshDetailFull()
@@ -1053,7 +1045,6 @@ async function toggleAgentRef(agentType) {
   }
 }
 
-// ── scene ref ops ──
 async function removeSceneRef(tag) {
   if (submitting.value) return
   submitting.value = true
@@ -1067,7 +1058,6 @@ async function removeSceneRef(tag) {
       G.app.showToast(t('ref_timeout_refresh'))
       await refreshDetailFull()
     } else if (e.name === 'AbortError' && e.silent) {
-      // silent
     } else {
       G.app.showToast(e.message || t('ref_failed_refresh'))
       await refreshDetailFull()
@@ -1126,7 +1116,6 @@ async function confirmAddScenes() {
       G.app.showToast(t('ref_timeout_refresh'))
       await refreshDetailFull()
     } else if (e.name === 'AbortError' && e.silent) {
-      // silent
     } else {
       G.app.showToast(e.message || t('ref_failed_refresh'))
       await refreshDetailFull()
@@ -1136,7 +1125,6 @@ async function confirmAddScenes() {
   }
 }
 
-// ── edit ──
 function editKnowledge() {
   const snapshot = {
     name: detail.value.name || '',
@@ -1224,7 +1212,6 @@ async function saveEdit() {
       15000
     )
     G.app.showToast(t('knowledge_updated'))
-    // Issue #199: refresh detail after save, exit edit mode
     await refreshDetailFull()
     editMode.value = false
   } catch (e) {
@@ -1233,7 +1220,6 @@ async function saveEdit() {
       await refreshDetailFull()
       editMode.value = false
     } else if (e.name === 'AbortError' && e.silent) {
-      // silent
     } else {
       G.app.showToast(e.message || G.I18N.t('common.load_failed'))
     }
@@ -1242,7 +1228,6 @@ async function saveEdit() {
   }
 }
 
-// ── delete ──
 function deleteKnowledge() {
   const kid = detail.value.id
   G.window._showAppleConfirm(t('delete_confirm'), async function () {
@@ -1257,7 +1242,6 @@ function deleteKnowledge() {
         G.app.showToast(t('ref_timeout_refresh'))
         backToList()
       } else if (e.name === 'AbortError' && e.silent) {
-        // silent
       } else {
         G.app.showToast(e.message || G.I18N.t('common.load_failed'))
         await refreshDetailFull()
@@ -1281,7 +1265,6 @@ async function quickDelete(k) {
         G.app.showToast(t('ref_timeout_refresh'))
         await loadList()
       } else if (e.name === 'AbortError' && e.silent) {
-        // silent
       } else {
         G.app.showToast(e.message || G.I18N.t('common.load_failed'))
         await loadList()
@@ -1299,7 +1282,6 @@ function quickEdit(k) {
   })
 }
 
-// ── create ──
 function openEntryModal() {
   createForm.value = {
     name: '',
@@ -1348,13 +1330,11 @@ function toggleCreateAgent(agentType) {
   else createForm.value.agentSelected.push(agentType)
 }
 function toggleCreateScene(sceneId) {
-  // X button on scene card list — direct remove
   const idx = createForm.value.sceneSelected.indexOf(sceneId)
   if (idx >= 0) createForm.value.sceneSelected.splice(idx, 1)
   nextTick(() => updateSceneScrollBtns())
 }
 function toggleCreateSceneTemp(sceneId) {
-  // popover temp toggle
   const idx = createSceneTempSelected.value.indexOf(sceneId)
   if (idx >= 0) createSceneTempSelected.value.splice(idx, 1)
   else createSceneTempSelected.value.push(sceneId)
@@ -1402,15 +1382,12 @@ async function saveCreate() {
     await Promise.all([loadStats(), loadList()])
   } catch (e) {
     if (e.name === 'AbortError' && !e.silent) {
-      // timeout — outcome uncertain, back to list for user confirmation
       G.app.showToast(t('create_timeout'))
       createForm.value = null
       view.value = 'list'
       await loadList()
     } else if (e.name === 'AbortError' && e.silent) {
-      // silent
     } else {
-      // non-timeout — transaction rolled back, stay on create page for safe retry
       G.app.showToast(e.message || G.I18N.t('common.load_failed'))
     }
   } finally {
@@ -1420,7 +1397,6 @@ async function saveCreate() {
 
 function renderMarkdown(content) {
   if (typeof G.marked !== 'undefined' && G.marked.parse) {
-    // safe mode: escape HTML before markdown parse (XSS guard, same as legacy)
     const escaped = (content || '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -1523,7 +1499,6 @@ defineExpose({ viewContent, quickEdit })
   font-size: 10px;
   min-height: 17px;
 }
-/* 全局按钮皮肤把 .bt-o 固定为白底墨字，危险按钮要更高特异度才留得住红色 */
 .bt.bt-o.kv-del-btn {
   background: var(--c) !important;
   color: var(--r) !important;
@@ -1577,7 +1552,6 @@ defineExpose({ viewContent, quickEdit })
   display: flex;
   gap: 8px;
 }
-/* 正文是 markdown 渲染后的 HTML：换行由块级标签承担，容器保留源码换行只会撑出空行；列表编号依赖左内边距，重置后必须补回。 */
 .kb-detail-content {
   font-size: 13px;
   line-height: 1.7;
@@ -1695,7 +1669,6 @@ defineExpose({ viewContent, quickEdit })
   max-width: 100%;
   border-radius: 8px;
 }
-/* 分页器对齐 tiny-pager（参考自动化/需求列表） */
 .tiny-pager {
   display: flex;
   align-items: center;

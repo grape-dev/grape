@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6525：终态重建/重派取 Soul 必须透传个人场景归属 user_id。
-
-scene_market scope='user' 的个人场景必须带 user_id 才能被 get_node_by_tag 命中；
-缺省时落到 repo/default 节点取不到 Soul，soul-only 任务会退化成把 agent_type
-当技能名重建 prompt（违反 #5999 AC4）。
-"""
 import os
 import sys
 

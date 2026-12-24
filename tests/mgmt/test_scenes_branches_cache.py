@@ -1,12 +1,3 @@
-"""Issue #542 回归测试：/api/scenes/branches TTL 缓存。
-
-覆盖：
-1. 命中：TTL 内第二次请求不穿透外部 API（mock 仅被调用一次），响应带 cached=True；
-2. refresh=1：绕过缓存强制穿透；
-3. 建分支成功后缓存失效（新分支立即可见）；
-4. TTL 过期后重新穿透；
-5. 失败（502）不入缓存。
-"""
 
 import os
 
@@ -139,7 +130,6 @@ class TestBranchesTTLCache:
              patch("src.domains.runtime.vcs.api_client.VcsApiClient._card_or_legacy_get", side_effect=_fake_get):
             r1 = self._get()
             assert r1.status_code == 200 and r1.json()["cached"] is False
-            # 建分支后缓存已失效 → 再取应重新穿透（而非命中建分支前的旧缓存）
             r2 = self._get()
             assert r2.status_code == 200 and r2.json()["cached"] is True
         assert get_calls["n"] == 1, "建分支失效后只应穿透一次"
@@ -154,7 +144,6 @@ class TestBranchesTTLCache:
         with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="tok"), \
              patch("src.domains.runtime.vcs.api_client.VcsApiClient._card_or_legacy_get", side_effect=_fake_list):
             self._get()
-            # 把缓存时间戳拨回过去（超过 TTL 90s）
             key = scenes_mod._branches_cache_key("gitcode", OWNER, REPO)
             with scenes_mod._branches_cache_lock:
                 _ts, _payload = scenes_mod._branches_cache[key]
@@ -173,7 +162,6 @@ class TestBranchesTTLCache:
              patch("src.domains.runtime.vcs.api_client.VcsApiClient._card_or_legacy_get", side_effect=_raise):
             r1 = self._get()
             assert r1.status_code == 502
-            # 失败不入缓存：下一次仍应尝试穿透（而非命中错误）
             r2 = self._get()
             assert r2.status_code == 502
 

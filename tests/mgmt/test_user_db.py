@@ -1,8 +1,3 @@
-"""用户/凭据/托管/技能/引擎 DB 层单元测试（src/domains/mgmt/user/db.py）。
-
-覆盖：账户 CRUD、token、OAuth state、凭据与云主机、托管仓库与 bot token、
-技能、用户仓库缓存、meta、agent_runtimes 缓存与默认引擎。全部走真实测试库（conftest 会话重置）。
-"""
 
 import json
 
@@ -27,8 +22,6 @@ def _uid():
     return "udb_" + uuid.uuid4().hex[:8]
 
 def _mk_user(uname=None):
-    """测试用户构造——走 grape_accounts 现行权威路径（写入冻结后不再有
-    user_accounts 写函数）。返回 dict 兼容旧用例的 u["id"]/u["username"] 访问。"""
     from src.domains.mgmt.auth.grape_account_db import create_grape_account
     uname = uname or _uid()
     u = create_grape_account(username=uname, email=f"{uname}@test.local",
@@ -50,12 +43,6 @@ def _cleanup_user(uname):
         db.commit()
 
 class TestAccountsRetired:
-    """user_accounts 死表收敛（D32/D105，UC26）后的等价断言。
-
-    原 TestAccounts（create_user/verify_user/delete_user/update_password 死链路）
-    按「基线可改造」口径改编：写入面函数已删除（GC4 守卫锁不许复活），
-    权威账号能力由 grape_accounts 域承载（grape_account_db 自有测试域）。
-    """
 
     _RETIRED = (
         "create_user", "verify_user", "delete_user", "update_password",
@@ -68,24 +55,19 @@ class TestAccountsRetired:
             assert not hasattr(udb, fn), f"{fn} 复活（user_accounts 写入面冻结铁律）"
 
     def test_authoritative_account_only_in_grape_accounts(self):
-        """账号权威表是 grape_accounts；user_accounts 只留历史读，不再承载新账号。"""
         u, uname = _mk_user()
         try:
             assert u and u["username"] == uname
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username
             assert get_grape_account_by_username(uname)["id"] == u["id"]
-            # 旧表读函数已随 user_accounts 清退删除（2026-11-22）：不再"查了返回空"，
-            # 而是根本不存在 —— 防止有人误以为它仍是可用读入口。
             assert not hasattr(udb, "get_user")
         finally:
             _cleanup_user(uname)
 
-# ====== 凭据 / 云主机 ======
 
 
 
     def test_external_identity_binding(self):
-        """gitcode 绑定等价用例：Issue #1588 后绑定关系存 external_identities"""
         u, uname = _mk_user()
         try:
             from src.domains.mgmt.auth.grape_account_db import (
@@ -99,7 +81,6 @@ class TestAccountsRetired:
         finally:
             _cleanup_user(uname)
 
-# ====== 凭据 / 云主机 ======
 class TestCredentials:
     def _user(self):
         u, uname = _mk_user()
@@ -120,7 +101,6 @@ class TestCredentials:
     def test_get_credentials_from_account_fields(self):
         u, uname = self._user()
         try:
-            # D32-补丁：get_credentials 现在从 user_credentials 表 + external_identities 读
             udb.set_credential(u["id"], "gitcode", {"token": "tok_1"})
             udb.set_credential(u["id"], "feishu", {"app_id": "cli_f"})
             udb.set_credential(u["id"], "huawei_cloud", {"ak": "ak"})
@@ -142,7 +122,6 @@ class TestManagedRepos:
         return "gitcode:org/udb-%s" % uuid.uuid4().hex[:6]
 
     def _rk_full(self):
-        # repo_key 与 owner/name 一致，保证 get_bot_token_by_repo 可命中
         return "gitcode:org/udb_repo_%s" % uuid.uuid4().hex[:4]
 
     def test_add_and_scene(self):
@@ -154,7 +133,6 @@ class TestManagedRepos:
         udb.set_repo_scene(rk, "skill-dev")
         assert udb.get_repo_scene(rk) == "skill-dev"
         assert udb.get_repo_scene("gitcode:nope/nope") == ""
-        # token helpers
         assert udb.get_bot_token_by_repo("org", repo_name) == "btok"
         assert udb.get_repo_bot_token_no_global(rk) == "btok"
         assert udb.get_webhook_token_by_repo("org/" + repo_name) == "wtok"
@@ -175,7 +153,6 @@ class TestManagedRepos:
                           (u["id"], rk, "org", repo_name))
                 db.commit()
             assert udb.update_managed_repo_admin(u["id"], rk, False) is True
-            # D38 后 webhook 重建走适配器端口（真实 HTTP）——mock 返回 id=1
             from unittest.mock import patch as _patch
             with _patch("src.domains.mgmt.user.db._rebuild_webhook_with_bot_token", return_value="1"):
                 _bt_result = udb.update_managed_repo_bot_token(rk, "new_bt")
@@ -184,7 +161,7 @@ class TestManagedRepos:
             assert udb.get_bot_token_by_repo("org", repo_name) == "new_bt"
             removed = udb.remove_managed_repo(rk)
             assert removed and removed["webhook_id"] == 1
-            assert udb.remove_managed_repo(rk) is None  # 已删除
+            assert udb.remove_managed_repo(rk) is None
         finally:
             _cleanup_user(uname)
             with db_lock:
@@ -196,16 +173,12 @@ class TestManagedRepos:
         rk = self._rk()
         udb.add_managed_repo(rk, "org", "repo-z", bot_gitcode_token="repo_bt")
         try:
-            # 仓库级 token
             assert udb.get_gitcode_token(repo_key=rk) == "repo_bt"
-            # 全局兜底（D22 后 TokenResolver 全局策略走 meta key 来源链：
-            # global_bot_<provider>_token ——写 meta 实测，mock 旧接缝失效）
             udb.set_meta_value("global_bot_gitcode_token", "global_bt")
             try:
                 assert udb.get_gitcode_token(repo_key="gitcode:org/no-repo") == "global_bt"
             finally:
                 udb.set_meta_value("global_bot_gitcode_token", "")
-            # 空 repo + 无 user → ""
             assert udb.get_gitcode_token() == ""
         finally:
             with db_lock:
@@ -222,7 +195,6 @@ class TestSkills:
             skill = udb.list_skills(u["id"])[0]
             got = udb.get_skill_by_id(skill["id"])
             assert got and got["skill_name"] == skill["skill_name"]
-            # 路径解析（official/user/repo）
             assert udb.get_skill_path(skill["id"]).endswith("SKILL.md")
             assert udb.get_skill_path(999999) == ""
         finally:
@@ -235,12 +207,9 @@ class TestSkills:
         try:
             sname = "res_%s" % uuid.uuid4().hex[:4]
             udb.create_skill(u["id"], sname, "vod")
-            # user scope：个人档默认不参与名字解析（allow_user 默认 False）
             assert udb.resolve_skill_id(sname, user_id=str(u["id"])) == 0
-            # 个人上下文显式 allow_user=True 才命中
             sid = udb.resolve_skill_id(sname, user_id=str(u["id"]), allow_user=True)
             assert sid and sid > 0
-            # 旧 owner_id 兼容（非空时作为 repo_key 回退，user scope 查不到）
             assert udb.resolve_skill_id(sname, owner_id=str(u["id"])) == 0
         finally:
             _cleanup_user(uname)
@@ -271,7 +240,6 @@ class TestUserRepos:
             assert repos[0]["full_name"] == "org/a"
             assert udb.has_user_repos(u["id"]) is True
             udb.mark_user_repo_join(u["id"], "gitcode:org/b", is_join=True, is_admin=True)
-            # 插入不存在行
             udb.mark_user_repo_join(u["id"], "gitcode:org/c", is_join=True)
             assert len(udb.get_user_repos(u["id"])) == 3
             udb.clear_user_repos(u["id"])
@@ -296,21 +264,16 @@ class TestMetaAccounts:
             db.cursor().execute("DELETE FROM meta WHERE key=?", (key,))
             db.commit()
 
-    # test_account_extension 已删除（2026-11-07 写入冻结）——
-    # save_user_account/delete_user_account/get_user_account/get_all_user_accounts
-    # 是 user_accounts 死表读写函数，账户扩展字段的现行覆盖在
-    # grape_accounts 体系（metadata_json 列）。
 
     def test_get_all_bot_usernames(self):
         rk = "gitcode:org/udb_bot_%s" % uuid.uuid4().hex[:4]
         udb.add_managed_repo(rk, "org", "b", bot_username="repo_bot")
         try:
-            # 全局 bot 用户名走统一入口（DB→文件来源链，Issue #345）——mock 消除文件环境依赖
             from unittest.mock import patch as _patch
             with _patch("src.domains.mgmt.user.db.get_global_bot_usernames", return_value=["grape_dev_bot"]):
                 names = udb.get_all_bot_usernames()
             assert "repo_bot" in names
-            assert "grape_dev_bot" in names  # 全局 bot（来源链统一入口）
+            assert "grape_dev_bot" in names
         finally:
             with db_lock:
                 db.cursor().execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
@@ -319,7 +282,6 @@ class TestMetaAccounts:
 
 
     def test_account_profile_extension(self):
-        """账户资料扩展等价用例：Issue #1588 后走 grape_accounts.update_profile"""
         u, uname = _mk_user()
         try:
             from src.domains.mgmt.auth.grape_account_db import (
@@ -371,17 +333,15 @@ class TestServerUrls:
     def test_server_base_url_default(self):
         self._reset_meta("webhook_url", "server_base_url")
         with patch("src.kernel.config.read_server_config", return_value={}):
-            # 默认基址 = http://localhost:{GRAPE_PORT}，GRAPE_PORT 默认 3000
             assert udb.get_server_base_url() == "http://localhost:3000"
 
 
 class TestAliases:
     def test_aliases_delegate(self):
-        assert udb.save_backend_agents([]) is None  # 空列表不抛错
+        assert udb.save_backend_agents([]) is None
         assert udb.get_backend_agents("global") == udb.get_agent_runtimes("global")
         assert udb.get_backend_id_by_name("nonexistent_engine") == udb.get_runtime_id_by_name("nonexistent_engine")
         assert udb.ensure_default_backend("opencode") == udb.ensure_default_runtime("opencode")
-        # age 是时间差，两次计算略有差异，用 approx
         a1, a2 = udb.get_backend_agents_age(), udb.get_agent_runtimes_age()
         assert a1 is None and a2 is None or abs(a1 - a2) < 1
         assert udb.get_agent_bot_token("") == udb.get_gitcode_token(repo_key="")
@@ -403,9 +363,7 @@ class TestAgentRuntimes:
             ])
             rows = udb.get_agent_runtimes("global")
             assert any(r["name"] == "udb_rt_opencode" and r["installed"] for r in rows)
-            # scope=None 全量
             assert udb.get_agent_runtimes(None)
-            # 未安装则跳过（该次调用会清理非名单的本机行，故放在最后断言）
             udb.save_agent_runtimes([{"name": "udb_rt_ghost", "installed": False}])
             assert not any(r["name"] == "udb_rt_ghost" for r in udb.get_agent_runtimes("global"))
         finally:
@@ -418,7 +376,7 @@ class TestAgentRuntimes:
             id1 = udb.get_runtime_id_by_name("udb_rt_x")
             udb.save_agent_runtimes([{"name": "udb_rt_x", "installed": True, "version": "v2", "healthy": True}])
             id2 = udb.get_runtime_id_by_name("udb_rt_x")
-            assert id1 == id2  # id 稳定
+            assert id1 == id2
             assert udb.get_runtime_id_by_name("missing_rt") is None
             assert udb.get_local_direct_runtime_id("") is None
         finally:
@@ -436,12 +394,9 @@ class TestAgentRuntimes:
                     {"name": "opencode", "installed": True, "cli_path": "/x"}]):
                 installed, cli = udb._local_engine_info("opencode")
                 assert installed is True and cli == "/x"
-                # 已知引擎 → 创建默认 runtime
                 rid = udb.ensure_default_runtime("opencode")
                 assert rid and rid > 0
-                # 已存在 → 复用
                 assert udb.ensure_default_runtime("opencode") == rid
-            # 未知引擎 → 拒绝创建
             with patch("src.domains.runtime.agents.executor.discover_backends", return_value=[]):
                 assert udb.ensure_default_runtime("ghost_engine") is None
         finally:

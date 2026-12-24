@@ -1,15 +1,3 @@
-"""Issue #6677：运行时 401/403 回流接线（真实使用现场 → 凭据健康）。
-
-领域侧映射（状态词表、429/5xx 不降级、同凭据多仓恢复）由
-`tests/mgmt/test_issue_6677_credential_health.py` 覆盖；本文件守的是接线本身：
-git push 与基线 fetch 的真实鉴权结论必须经 `_reflow_credential_use/success`
-落到 `user_credentials.health` 与 `managed_repos` 的托管状态。去掉任一处的回流
-调用，这里的断言即失败——领域用例仍会全绿，线上「401 后列表不出现
-credential_expired」则静默复发。
-
-`_cloud_execute_task` 依赖面过重无法整函数驱动（仓内先例 test_issue_6100 /
-test_pr2367 均为源码锚点守卫），其回流接线以源码契约覆盖。
-"""
 import inspect
 import os
 import subprocess
@@ -21,7 +9,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK_PUSH = "gitcode:r6677/pushflow"
 RK_BASE = "gitcode:r6677/baselineflow"
@@ -92,7 +80,6 @@ def _result(rc, stderr="", stdout=""):
 
 
 class TestPushRefspecsReflow:
-    """git push 的真实鉴权结论回流（`_push_refspecs` → `_reflow_credential_use`）。"""
 
     def _push(self, fake):
         from src.domains.runtime.engine.repogit import _push_refspecs
@@ -119,7 +106,6 @@ class TestPushRefspecsReflow:
         assert _host_status(RK_PUSH) == "credential_denied"
 
     def test_success_clears_failure(self):
-        """推送成功即自愈：失效状态清除，仓库托管状态回到无结论。"""
         _insert(RK_PUSH, host_user_id=_UID)
         _seed_host_pat()
         self._push(lambda *a, **k: _result(128, "fatal: Authentication failed"))
@@ -132,7 +118,6 @@ class TestPushRefspecsReflow:
         assert _host_status(RK_PUSH) == ""
 
     def test_non_auth_failure_keeps_previous_state(self):
-        """429/网络类失败不是凭据结论：不得把正常凭据翻成失效。"""
         _insert(RK_PUSH, host_user_id=_UID)
         _seed_host_pat()
         self._push(lambda *a, **k: _result(
@@ -160,7 +145,6 @@ def git_src(tmp_path):
 
 
 class TestRepoBaseFetchReflow:
-    """基线 fetch 的真实鉴权结论回流（`ensure_repo_base._fail` / fetch 成功自愈）。"""
 
     @pytest.fixture(autouse=True)
     def _patch(self, git_src, tmp_path, monkeypatch):
@@ -207,7 +191,6 @@ class TestRepoBaseFetchReflow:
         assert _host_status(RK_BASE) == "credential_denied"
 
     def test_fetch_success_clears_failure(self):
-        """fetch 成功 = 凭据已被上游接受 → 清除失效状态与仓库失效投影。"""
         from src.domains.mgmt.user.credential_health import record_repo_use_failure
         from src.domains.runtime.engine import repogit
         _insert(RK_BASE, host_user_id=_UID)
@@ -221,7 +204,6 @@ class TestRepoBaseFetchReflow:
 
 
 class TestCloudWorkerReflowWiring:
-    """`_cloud_execute_task` 的派生失败回流契约（源码锚点，行为级需整套沙箱替身）。"""
 
     def test_clone_identity_failure_reflows_401_403(self):
         from src.domains.runtime.engine import cloud_worker as cw

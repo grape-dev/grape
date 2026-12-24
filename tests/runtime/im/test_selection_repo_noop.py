@@ -1,13 +1,3 @@
-"""编号选择副作用回归测试（2026-11-05 钉钉 /repo 后回 1 "没生效" 事故）。
-
-事故结论：链路正常，选中的 `1` 恰好是当前已绑定仓库，upsert 前后值相同；
-旧实现照样 upsert + 清 im_channel_id + 发"✅已绑定"卡，看起来像没生效却丢会话位置。
-
-契约：
-  1. 选中项 == 当前绑定仓库 → 只发"已是当前仓库"提示卡，**不写库、不重置会话指针**；
-  2. 选中项 != 当前绑定仓库 → 正常 upsert + 成功卡；
-  3. 两种情况都清 pending（避免 120s 内重复触发）。
-"""
 import asyncio
 import os
 import sys
@@ -27,7 +17,6 @@ class _Ctx:
 
 
 class _Egress:
-    """接住 send_raw_card（egress 的 replier 路径），记录卡片 IR。"""
 
     def __init__(self):
         self.cards = []
@@ -85,7 +74,6 @@ def _run(num, pending, monkeypatch, bound, upserts):
 
 
 def test_same_repo_is_noop_with_explicit_hint(monkeypatch):
-    """选中当前已绑定仓库：不写库、不清会话指针、给出"已是当前仓库"提示。"""
     upserts = []
     eg = _run("1", _pending(["github:AKAKAKAKAtes/111", "gitcode:example-org/deepseek-harness"],
                             current="github:AKAKAKAKAtes/111"),
@@ -99,7 +87,6 @@ def test_same_repo_is_noop_with_explicit_hint(monkeypatch):
 
 
 def test_different_repo_binds_and_reports(monkeypatch):
-    """选中另一仓库：upsert 真实落值 + 成功卡。"""
     upserts = []
     eg = _run("2", _pending(["github:AKAKAKAKAtes/111", "gitcode:example-org/deepseek-harness"],
                             current="github:AKAKAKAKAtes/111"),

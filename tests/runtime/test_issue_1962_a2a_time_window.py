@@ -1,11 +1,3 @@
-"""Issue #1962：a2a_dispatch_guard 时间口径修正与补发自排除通道测试。
-
-覆盖验收标准：
-- mysql / sqlite 双后端时区：MySQL CST 墙钟按 +08 解释转 UTC，SQLite 视为 UTC；
-- completed a2a_event 三档窗口：120s 内拦截，2h / 9h 放行；
-- 手动 a2a-redo 自排除源事件（exclude_event_seq），异源仍拦；下游 running 保护仍在；
-- storm event_skipped 120s / 600s 两档计数与真实时间一致。
-"""
 import asyncio
 from datetime import datetime, timezone
 
@@ -176,7 +168,6 @@ class TestRedoSelfExclude:
 
 
 class TestAppendGuardedExclude:
-    """QA 阻断项回归：原子复查（append_guarded_a2a_event）必须透传 exclude_seq。"""
 
     def setup_method(self):
         _clean()
@@ -207,7 +198,6 @@ class TestAppendGuardedExclude:
 
 
 class TestRedoEndToEnd:
-    """同 Issue 同 agent 手动补发端到端放行（排除源事件），且下游 running 保护仍在。"""
 
     def setup_method(self):
         _clean()
@@ -264,10 +254,8 @@ class TestRedoEndToEnd:
         try:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=0)
-            # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
             assert r.status_code == 200, r.text
             body = r.json()
-            # Issue #6531：已登记/进行中按幂等成功返回，不再以失败码表达。
             assert body.get("dedup_kind") == "duplicate_key", r.text
             assert body.get("already_dispatched") is True, r.text
             assert body.get("handoff_result") == "ok", r.text

@@ -1,13 +1,3 @@
-"""Issue #7632：托管守卫——未注册平台拒绝、纯 PAT 链路、修复正向与失败语义。
-
-锁定三条口径：
-
-1. 调用方点名的平台未在平台卡目录注册 → 422 ``PLATFORM_NOT_REGISTERED``，不得被
-   token 兜底改投另一个平台（repo_key 前缀与 webhook 地址会跟着错）。
-2. 纯 PAT 链路（``auth_type`` 非 OAuth）走修复全程不得触碰 OAuth 换取：token 只能
-   来自已绑定的 PAT。
-3. 修复的正向路径复用上游既有 hook；失败路径一律非 2xx，并跑一次失败对账。
-"""
 from __future__ import annotations
 
 import pytest
@@ -24,7 +14,6 @@ def _err(status: int, headers: dict | None = None):
 
 
 def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=None):
-    """修复入口的最小依赖面：token / 平台卡 / 权限守卫 / 平台卡 webhook 函数。"""
     from src.domains.mgmt.routes import repos as R
 
     seen = {"find": [], "setup": [], "reconcile": []}
@@ -47,8 +36,6 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
                         lambda *a, **k: True)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "http://localhost:8080/webhook/gitcode")
-    # Issue #7632 认领闸门：本文件的仓都是「无托管人」，认领资格另有
-    # tests/mgmt/test_issue_7632_claim_gate.py 专项覆盖；这里只保留失败出口/对账语义。
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
                         lambda rk: [])
     monkeypatch.setattr(R, "_claim_allowed", lambda user, rk: True)
@@ -87,7 +74,6 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
 
 
 def test_repair_host_rejecting_unregistered_platform_is_422():
-    """点名未注册平台：显式 422，不按 token 兜底改投默认平台。"""
     from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
 
@@ -103,7 +89,6 @@ def test_repair_host_rejecting_unregistered_platform_is_422():
 
 
 def test_repair_host_reuse_failure_is_409_not_success(monkeypatch):
-    """复用判定失败（旧 hook 删不掉）：409 + webhook_mismatch，不是 200 带 error。"""
     from fastapi import HTTPException
     from src.domains.mgmt.user.repo_manager import WEBHOOK_REUSE_ERROR
 
@@ -123,7 +108,6 @@ def test_repair_host_reuse_failure_is_409_not_success(monkeypatch):
 
 
 def test_repair_host_create_failure_is_non_2xx_and_reconciles(monkeypatch):
-    """建 hook 被上游拒绝：非 2xx + 权限文案，并跑一次失败对账（不改变失败结论）。"""
     from fastapi import HTTPException
 
     R, seen = _patch_repair(monkeypatch, find=_err(404), setup=_err(403))
@@ -138,7 +122,6 @@ def test_repair_host_create_failure_is_non_2xx_and_reconciles(monkeypatch):
 
 
 def test_pat_only_repair_reuses_upstream_hook_without_oauth(monkeypatch):
-    """纯 PAT 正向路径：复用上游既有 hook，全程不换 OAuth，不触发重建。"""
     from src.domains.mgmt.routes import repos as R
     from src.domains.mgmt.user.repo_manager import WEBHOOK_REUSE_REUSE
 
@@ -158,7 +141,6 @@ def test_pat_only_repair_reuses_upstream_hook_without_oauth(monkeypatch):
     assert seen["find"], "复用判定前必须先查上游 hook"
 
 def test_create_new_repo_failure_exit_reconciles(monkeypatch):
-    """创建并托管终态失败：兜底注册后对账一次（吞错，不改失败返回）。"""
     from src.domains.mgmt.routes import repos as R
     from src.kernel.session_manager import db, db_lock
 
@@ -232,7 +214,6 @@ def test_create_new_repo_failure_exit_reconciles(monkeypatch):
 
 
 def test_host_repo_github_failure_exit_reconciles(monkeypatch):
-    """host_repo GitHub 分支异常出口同样对账一次。"""
     import types
 
     from fastapi import HTTPException
@@ -321,7 +302,6 @@ def _drop_repo_row(repo_key: str) -> None:
 
 
 def test_repair_host_creates_hook_when_upstream_hooks_list_is_empty(monkeypatch):
-    """上游 hooks 返回 [] 是首次托管的常态：修复入口应继续建 hook 并成功。"""
     from functools import partial
 
     from src.domains.mgmt.user import repo_manager as rm
@@ -343,7 +323,6 @@ def test_repair_host_creates_hook_when_upstream_hooks_list_is_empty(monkeypatch)
 
 
 def test_create_new_repo_hosts_when_upstream_hooks_list_is_empty(monkeypatch):
-    """建仓托管：上游 hooks 返回 [] 时正常建 hook 并返回 hosted=true。"""
     from functools import partial
 
     from src.domains.mgmt.routes import repos as R
@@ -397,7 +376,6 @@ def test_create_new_repo_hosts_when_upstream_hooks_list_is_empty(monkeypatch):
 
 
 def test_host_repo_generic_creates_hook_when_upstream_hooks_list_is_empty(monkeypatch):
-    """通用托管入口：上游 hooks 返回 [] 时继续建 hook，不因空列表中止。"""
     import types
     from functools import partial
 

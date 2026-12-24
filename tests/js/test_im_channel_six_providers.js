@@ -1,14 +1,3 @@
-/**
- * IM 渠道页六平台对齐（2026-11-13，合入 arch-weekly-11 后补齐）
- *
- * 背景：Vue 迁移时页面停在「飞书可用 / 企微钉钉即将支持」的 3 卡旧版，
- * 后端早已支持 6 个渠道（Type 枚举 + adapters/）。本测试锁住：
- *   T1. 页面 6 张卡（feishu/wecom/dingtalk/slack/telegram/wechat），且不再有硬编码 disabled
- *   T2. 字段表按平台区分（telegram 单 Token；slack 双 Token；wechat 只读+扫码）
- *   T3. 保存载荷走新形态 {im:{provider, app_id, app_secret}}
- *   T4. 徽标由 /im/installations 活状态驱动（connected / configured / none）
- *   T5. 每平台有接入指引（4 步 + tip + 后台链接），Slack 另有 App 清单复制
- */
 'use strict';
 
 const test = require('node:test');

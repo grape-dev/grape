@@ -1,15 +1,3 @@
-"""入口判据守卫：工作区 / 我的项目 / 项目模板 必须先看「用户↔平台关系表」。
-
-用户口径（2026-11-16）：进入这三个页面之前要先判断是否存在用户平台仓库关联关系，
-没有关系就直接进新手引导页。判据的唯一真源 = `grape_t_user_repo_platform_link`
-（未撤销行），前端拿 `/auth/platform-links` 的快照做门。
-
-本锁四件事：
-  1. 后端关系读口确实查关系表（不是靠 identities 猜）；
-  2. 三处前端入口都用 `_hasVcsBinding()` 做门：启动恢复、登录后恢复、侧栏导航；
-  3. 进页前先刷新快照（refreshRepoLinks 不能是死代码），避免「清 PAT 后旧快照仍说已接入」；
-  4. 关系行残留（来源全无）时读口自愈撤销（反向自愈）。
-"""
 from __future__ import annotations
 
 import re
@@ -44,7 +32,6 @@ def test_frontend_gate_uses_relation_snapshot():
 
 def test_three_entries_are_gated():
     src = _app_js()
-    # ① 启动恢复 ② 登录后恢复 ③ 侧栏 nav 的仓库依赖视图
     assert src.count("_hasVcsBinding()") >= 5, "关系门覆盖不足（应为 启动/恢复/nav/引导页等多处）"
     for marker in ("function _bootRestore", "function _restoreNavAfterLogin", "function nav("):
         i = src.index(marker)
@@ -54,7 +41,6 @@ def test_three_entries_are_gated():
 
 def test_snapshot_refreshed_before_entering_pages():
     src = _app_js()
-    # refreshRepoLinks 必须有调用点（此前是死代码），且入口在进页前刷新
     assert len(re.findall(r"refreshRepoLinks\(", src)) >= 3, (
         "refreshRepoLinks 只定义未调用（快照永远停在登录那一刻）")
     i = src.index("function loadRepos(")

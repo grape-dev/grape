@@ -1,18 +1,3 @@
-"""Issue #5359 回归：已登记但目录缺失的 worktree 自愈（仓库锁内 unlock → prune → 重放一次）。
-
-生产形态：工作树目录已被清理，但 base 仓的 `git worktree` 登记仍在（未 locked）。
-`git worktree add` 报 ``fatal: '<path>' is a missing but already registered worktree;
-use 'add -f' to override, or 'prune'``，部署版本未在失败分支兜底 prune → 建树任务直接
-failed，阻塞 qa/coding 链路。
-
-本用例覆盖 Spec 验收项：
-1. 手工删除目录但保留登记 → prune 后重放成功；
-2. locked 登记 → unlock + prune 后重放成功；
-3. 真实冲突只重放一次、不循环，并保留原始错误 / 拒绝降级；
-4. 并发建树在仓库锁内串行。
-
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import logging
 import os
 import shutil
@@ -93,7 +78,6 @@ def _count_registration(wt):
                 if os.path.realpath(p) == os.path.realpath(wt)])
 
 
-# ===================== 匹配层 =====================
 
 class TestMatcher:
     def test_matches_missing_registered_only(self):
@@ -107,15 +91,12 @@ class TestMatcher:
         assert not repogit._is_missing_registered_worktree("")
 
 
-# ===================== ① 手工删目录保留登记 → 自愈成功 =====================
 
 class TestMissingRegisteredSelfHeal:
     def test_manual_delete_self_heals_via_add_failure_branch(self, monkeypatch, caplog):
-        """模拟部署版本 preflight 未 prune：add 命中原文后由失败分支自愈。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = _wt("5359")
         shutil.rmtree(wt)
-        # 生产形态：分支 ref 不在，add 走 `-b`（无 --force）才会命中 missing-registered
         _git(["update-ref", "-d", "refs/heads/feat/issue-5359"],
              repogit.repo_base_dir(REPO))
         assert not os.path.exists(wt)
@@ -126,7 +107,6 @@ class TestMissingRegisteredSelfHeal:
 
         def _skip_preflight(base, token=""):
             calls["n"] += 1
-            # 跳过 add 前那次 prune，复现生产「失败分支未兜底」的形态
             if calls["n"] == 1:
                 return 0
             return real_prune(base, token=token)
@@ -165,7 +145,6 @@ class TestMissingRegisteredSelfHeal:
         assert _git(["commit", "-m", "verify writable"], wt).returncode == 0
 
 
-# ===================== ② locked 登记 → unlock + prune → 重放成功 =====================
 
 class TestLockedRegistration:
     def test_locked_missing_unlocks_prunes_and_replays(self, caplog):
@@ -186,7 +165,6 @@ class TestLockedRegistration:
         assert "workspace.worktree_missing_registered_recovered" in caplog.text
 
 
-# ===================== ③ 真实冲突只重放一次、不循环、不降级 =====================
 
 class TestTrueConflictRetriesOnce:
     def test_conflict_retries_exactly_once(self, monkeypatch, caplog):
@@ -230,11 +208,10 @@ class TestTrueConflictRetriesOnce:
         assert "missing but already registered worktree" in str(fail), fail
 
 
-# ===================== ④ 并发建树在仓库锁内串行 =====================
 
 class TestConcurrentBuildsSerialized:
     def test_parallel_adds_are_serialized_by_repo_lock(self, monkeypatch):
-        _wt("5359e0")  # 预热 base，避免并发 clone
+        _wt("5359e0")
         real_run = repogit._run_git
         state = {"active": 0, "max": 0}
         guard = threading.Lock()

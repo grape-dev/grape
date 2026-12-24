@@ -1,5 +1,3 @@
-# Loki 配置：单机本地存储，只为容器拓扑提供日志查询。
-# 指标与调用链不经过 Loki；日志只按服务名打标签，便于按进程过滤。
 
 auth_enabled: false
 
@@ -30,7 +28,6 @@ schema_config:
         period: 24h
 
 limits_config:
-  # 容器日志量小，保留窗口按两周设置，避免单机磁盘被历史日志占满。
   retention_period: 336h
   reject_old_samples: true
   reject_old_samples_max_age: 168h

@@ -1,8 +1,3 @@
-"""Admin 全局 Worker：模板列表/发布/禁用/删除/清理 + scan / scan-jobs。
-
-拆分自 global_workers_routes.py（A8）。模板生命周期与扫描任务（同步 scan 与
-异步 scan job）同域；probe job 生命周期在 ``global_workers_probe``。
-"""
 from __future__ import annotations
 
 import inspect
@@ -31,28 +26,17 @@ from src.kernel.env_values import env_float, env_int
 
 router = APIRouter()
 
-# 模板页签 15s 轮询只为取「每个模板最近一次 job」。worker_jobs 按 Provider 累积
-# 全部 probe/scan 历史，不设上限时这条列表读会随历史线性放大（评审 F5：加 LIMIT）。
-# 500 条覆盖「模板数 × 最近若干轮」的常见规模；更老的 job 只影响历史回看，不影响
-# 每个模板的最近一次状态（ORDER BY created_at DESC 保证最近行优先进入窗口）。
-# 值 = 500；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；实测状态：未测（模板数分布
-#   与页签轮询窗口实测后定档，见 §10.22.13）。
-# env TEMPLATE_JOB_LOOKUP_LIMIT：空白/非法回落 500，<1 夹紧。
 _TEMPLATE_JOB_LOOKUP_LIMIT = 500
 
 
 def template_job_lookup_limit() -> int:
-    """模板页签「最近一次 job」查询窗口（调用时解析 env）。"""
     return env_int("TEMPLATE_JOB_LOOKUP_LIMIT", _TEMPLATE_JOB_LOOKUP_LIMIT, minimum=1)
 
 
-# C3：失败留痕的错误文本统一脱敏（实现见 global_workers_support._redact_audit_error）。
 def _audit_job_action(action: str, failed_action: str = ""):
-    """C3：管理面作业写操作审计（成功与失败都留痕，失败用独立 action）。"""
     def _decorator(fn):
         @wraps(fn)
         def _wrapped(*args, **kwargs):
-            # 审计上下文提取本身失败也不得阻断业务：退化为空 actor/对象。
             try:
                 bound = inspect.signature(fn).bind_partial(*args, **kwargs)
                 admin = bound.arguments.get("admin") or {}
@@ -60,12 +44,12 @@ def _audit_job_action(action: str, failed_action: str = ""):
                 object_id = str(bound.arguments.get("tpl_id")
                                 or bound.arguments.get("job_id")
                                 or bound.arguments.get("template_id") or "")
-            except Exception as _bind_e:  # noqa: BLE001 - 只影响审计粒度
+            except Exception as _bind_e:
                 log.warning(f"{action} audit context unavailable: {_bind_e}")
                 admin, provider_id, object_id = {}, "", ""
             try:
                 result = fn(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - 审计后原样抛出
+            except Exception as exc:
                 _write_job_audit(action, admin, provider_id, {}, exc, object_id,
                                  failed_action)
                 raise
@@ -85,7 +69,6 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
         _failed = error is not None
         _result = result or {}
         detail = {
-            # 失败行用独立 action（admin_template_publish_failed），成功/失败可分别检索。
             "action": (failed_action or action) if _failed else action,
             "provider_id": provider_id,
             "object_id": object_id,
@@ -106,7 +89,7 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
                 if k in _result}
         log_audit("admin_config_saved", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
-    except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断管理操作
+    except Exception as _audit_e:
         log.warning(f"{action} audit failed: {_audit_e}")
 
 
@@ -139,24 +122,19 @@ def admin_list_templates(provider_id: str, admin: dict = Depends(require_admin))
          "last_seen_at": (r[15] if len(r) > 15 else ""),
          "source_checked_at": (r[16] if len(r) > 16 else "")}
         for r in rows]
-    # 页面刷新后恢复异步 Probe：每个模板带最近一次 job 的 id/status
     try:
         from src.kernel.session_manager import db as _db
         from src.kernel.session_manager import db_lock as _db_lock
         with _db_lock:
             _c = _db.cursor()
-            # [G3] 除 id/status 外，把「谁认领/第几次/何时开始」一起带出：历史缓存分支
-            # 曾 INSERT 过一条无 claimed_by、attempt=0 的 synthesized succeeded job，
-            # 页面必须能把它标注成“无 Worker 台账”，不能显示成正常探测成功。
             try:
                 _c.execute("SELECT template_db_id, id, status, claimed_by, attempt, started_at "
                            "FROM grape_t_sandbox_worker_jobs "
                            "WHERE provider_id=? ORDER BY created_at DESC LIMIT ?",
                            (provider_id, template_job_lookup_limit()))
                 _rows_probe = _c.fetchall() or []
-            except Exception as _col_e:  # noqa: BLE001 - 旧库缺列（运维差异）时退回基础列
+            except Exception as _col_e:
                 log.debug(f"probe job extended columns unavailable provider={provider_id}: {_col_e}")
-                # 旧库缺列时退回基础列：归属字段留空，标记自然不成立（不伪造）。
                 _c.execute("SELECT template_db_id, id, status FROM grape_t_sandbox_worker_jobs "
                            "WHERE provider_id=? ORDER BY created_at DESC LIMIT ?",
                            (provider_id, template_job_lookup_limit()))
@@ -175,17 +153,15 @@ def admin_list_templates(provider_id: str, admin: dict = Depends(require_admin))
                 _t["probe_claimed_by"] = _pj[2]
                 _t["probe_attempt"] = _pj[3]
                 _t["probe_started_at"] = _pj[4]
-                # 历史合成记录判据：succeeded + 无 claimed_by + attempt=0。
                 _t["probe_legacy_synthetic"] = bool(
                     str(_pj[1] or "") == "succeeded" and not _pj[2] and _pj[3] == 0)
-    except Exception as _pj_e:  # noqa: BLE001 - 列表页附加信息降级，不阻断模板列表
+    except Exception as _pj_e:
         log.debug(f"probe job info skipped provider={provider_id}: {_pj_e}")
     for _t in templates:
         _t.setdefault("probe_claimed_by", "")
         _t.setdefault("probe_attempt", 0)
         _t.setdefault("probe_started_at", "")
         _t.setdefault("probe_legacy_synthetic", False)
-    # 与用户 API 共用同一套模板可用性判定（两个 API，一套模型）。
     from src.domains.mgmt.sandbox_template_model import apply_template_model
     templates = [apply_template_model(t) for t in templates]
     return {"templates": templates}
@@ -196,15 +172,7 @@ def admin_list_templates(provider_id: str, admin: dict = Depends(require_admin))
              summary="Scan a provider and import new templates as draft")
 @_audit_job_action("admin_templates_scanned")
 def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin)):
-    """同步模板扫描（Worker pull）：入队 scan job 并等待 Worker 回执。
-
-    唯一执行面 = Worker（文档 §10.23）：控制面不再 import adapter / 调
-    ``list_templates``。无在线 Worker → 409 ``NO_SCAN_EXECUTOR``（不回落直连）。
-    Worker 回执后用 mgmt 侧 ``reconcile_sandbox_scan_result`` 落库（纯 DB 写），
-    并把真实 added/disabled/updated 回填到响应（旧实现 worker 分支恒 added=0）。
-    """
     _support.facade()._require_global_provider(provider_id)
-    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
     from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
     _require_worker_executor(
         provider_id, error_code="NO_SCAN_EXECUTOR",
@@ -219,7 +187,6 @@ def admin_scan_templates(provider_id: str, admin: dict = Depends(require_admin))
                                 pending_on_timeout=True,
                                 reply_wait_sec=0)
     if _r.get("pending"):
-        # A4：请求内等待上界到点（Worker 慢/卡住）→ 契约零破坏的 additive queued。
         return {"scanned": 0, "valid": 0, "added": 0, "disabled": 0, "updated": 0,
                 "worker_job_id": _r.get("job_id"), "status": "queued",
                 "reason": "WORKER_REPLY_PENDING", "executor": "worker"}
@@ -254,8 +221,6 @@ def admin_publish_template(provider_id: str, tpl_id: str, body: TemplatePublishB
     from src.kernel.sandbox_uid import new_row_uid
     from src.kernel.session_manager import db, db_lock
 
-    # A：不直连 runtime.engine_strategies 的内部注册表；engine_types() 返回
-    # 注册表键的只读快照，set(...) 成员判定与原 ENGINE_REGISTRY 键判定等价。
     _engine_types = set(engine_types())
     engines = []
     for e in (body.engine_types or []):
@@ -280,7 +245,6 @@ def admin_publish_template(provider_id: str, tpl_id: str, body: TemplatePublishB
         if not body.force and str(_tpl[1] or '') != 'ok':
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "PROBE_REQUIRED",
                               "message": "template probe is not ok; run probe first or force=true"})
-        # 未显式指定引擎时沿用 Probe 结果；两者都为空说明模板没有可用 Agent，拒绝发布。
         _stored = []
         try:
             for e in (json.loads(_tpl[2]) if _tpl[2] else []):
@@ -301,8 +265,6 @@ def admin_publish_template(provider_id: str, tpl_id: str, body: TemplatePublishB
         c.execute("UPDATE grape_t_sandbox_templates SET review_status='published', enabled=1, "
                   "engines=?, updated_at=?, updated_by=? WHERE id=?",
                   (json.dumps(engines, ensure_ascii=False), now, admin.get("username") or "", tpl_id))
-        # 引擎绑定一次 executemany 落库（CS4-13：持锁循环里不再逐引擎两次往返）。
-        # ``engines`` 上面已去重，逐行 INSERT + UPDATE 与本处批量等价，行顺序不影响结果。
         if engines:
             c.executemany(
                 f"{_verb} INTO grape_t_engine_template_binding "
@@ -310,7 +272,6 @@ def admin_publish_template(provider_id: str, tpl_id: str, body: TemplatePublishB
                 "VALUES (?,?,?,?,?,?,?)",
                 [(new_row_uid(), provider_id, e, tpl_id, "active", now, now)
                  for e in engines])
-            # disable→publish 必须恢复运行面：幂等插入不会更新已存在行。
             c.executemany(
                 "UPDATE grape_t_engine_template_binding SET status='active', updated_at=? "
                 "WHERE provider_id=? AND engine_type=? AND template_id=?",
@@ -342,11 +303,10 @@ def admin_disable_template(provider_id: str, tpl_id: str, admin: dict = Depends(
         c.execute("UPDATE grape_t_engine_template_binding SET status='disabled', updated_at=? "
                   "WHERE provider_id=? AND template_id=?", (now, provider_id, tpl_id))
         db.commit()
-    # runtime 域归属，不得由 mgmt 直写 agent_runtimes
     try:
         from src.domains.contracts.sandbox_jobs_contract import admin_offline_provider_runtimes
         admin_offline_provider_runtimes(str(provider_id), str(_tplrow[1] or ""), now)
-    except Exception as _off_e:  # noqa: BLE001
+    except Exception as _off_e:
         log.warning(f"disable template runtime offline failed provider={provider_id}: {_off_e}")
     try:
         from src.domains.mgmt.auth.audit import log_audit
@@ -354,7 +314,7 @@ def admin_disable_template(provider_id: str, tpl_id: str, admin: dict = Depends(
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": str(provider_id), "template_id": str(tpl_id),
                           "template_uid": str(_tplrow[1] or ""), "action": "disable_template"})
-    except Exception as _audit_e:  # noqa: BLE001
+    except Exception as _audit_e:
         log.warning(f"disable template audit failed: {_audit_e}")
     return {"template_id": tpl_id, "review_status": "disabled", "enabled": False}
 
@@ -364,12 +324,6 @@ def admin_disable_template(provider_id: str, tpl_id: str, admin: dict = Depends(
                summary="Delete a template that no longer exists on the platform")
 def admin_delete_template(provider_id: str, tpl_id: str,
                           admin: dict = Depends(require_admin)):
-    """Remove a stale template row (platform source missing/failed).
-
-    Guard: a published template whose source is still ready is in use and must be
-    disabled first; otherwise deletes row + engine bindings. Never touches the
-    platform.
-    """
     _support.facade()._require_global_provider(provider_id)
     from datetime import datetime, timezone
 
@@ -402,32 +356,21 @@ def admin_delete_template(provider_id: str, tpl_id: str,
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": str(provider_id), "template_id": str(tpl_id),
                           "template_uid": str(row[1] or ""), "action": "delete_template"})
-    except Exception as _audit_e:  # noqa: BLE001
+    except Exception as _audit_e:
         log.warning(f"delete template audit failed: {_audit_e}")
     return {"deleted": True, "template_id": tpl_id,
             "template_ref": str(row[1] or ""), "name": str(row[2] or ""),
             "deleted_at": now}
 
 
-# 单条 IN 的参数上限（SQLite 默认 999）：超过则分块，仍是常数级往返。
-# 值 = 500；来源：b) 引擎约束派生——SQLite 默认参数上限 999 留余量；
-#   实测状态：未测（分块大小对删除耗时的影响待实测，见 §10.22.13）。
-# env TEMPLATE_DELETE_CHUNK：空白/非法回落 500，<1 夹紧。
 _TEMPLATE_DELETE_CHUNK = 500
 
 
 def template_delete_chunk() -> int:
-    """批量删除的 IN 分块大小（调用时解析 env；不得为 0）。"""
     return env_int("TEMPLATE_DELETE_CHUNK", _TEMPLATE_DELETE_CHUNK, minimum=1)
 
 
 def _delete_templates_bulk(c, provider_id: str, tpl_ids: list) -> None:
-    """按 id 批量删除模板行与其引擎绑定（IN 分块，替换持锁逐行 DELETE）。
-
-    与逐行 ``DELETE ... WHERE provider_id=? AND template_id=?`` 等价：删除条件相同
-    （provider_id + 模板 id）、幂等、无返回值被使用；分块只避免单条 IN 超过参数上限，
-    块内/块间顺序不影响最终库状态。
-    """
     _ids = [x for x in (tpl_ids or []) if x]
     _chunk_size = template_delete_chunk()
     for _start in range(0, len(_ids), _chunk_size):
@@ -446,7 +389,6 @@ def _delete_templates_bulk(c, provider_id: str, tpl_ids: list) -> None:
              summary="Delete all templates whose platform source is missing")
 def admin_cleanup_missing_templates(provider_id: str,
                                     admin: dict = Depends(require_admin)):
-    """Bulk cleanup for source_status='missing' rows that are not in use."""
     _support.facade()._require_global_provider(provider_id)
     from src.kernel.session_manager import db, db_lock
     removed = []
@@ -457,8 +399,6 @@ def admin_cleanup_missing_templates(provider_id: str,
                   "AND NOT (review_status='published' AND source_status='ready')",
                   (provider_id,))
         rows = c.fetchall()
-        # 批量删除（CS4-13）：逐行 DELETE×2 收敛成每块两条 IN 语句；
-        # removed 仍按 SELECT 的原始顺序拼装，响应顺序不变。
         _delete_templates_bulk(c, provider_id, [r[0] for r in rows])
         for _rid, _ref, _name in rows:
             removed.append({"template_id": str(_rid), "template_ref": str(_ref or ""),
@@ -472,7 +412,7 @@ def admin_cleanup_missing_templates(provider_id: str,
                       detail={"provider_id": str(provider_id),
                               "action": "cleanup_missing_templates",
                               "count": len(removed)})
-        except Exception as _audit_e:  # noqa: BLE001
+        except Exception as _audit_e:
             log.warning(f"cleanup missing templates audit failed: {_audit_e}")
     return {"deleted": len(removed), "templates": removed}
 
@@ -533,24 +473,16 @@ def _reconcile_scan_job(job_id: str, provider_id: str, admin: dict, result: dict
     return counts
 
 
-# 轮询退避：0.2 -> 0.4 -> 0.8 -> 1.6s 封顶。退避只决定「多久看一次状态」，
-# 不改变总超时口径（仍由 WORKER_SCAN_TIMEOUT_SEC 决定）。
-# 值 = 0.2 / 1.6；来源：c) 沿用既有同口径（合并前用例断言 0.2→1.6 指数退避）；
-#   实测状态：未测（按 Worker 回执 p95 与 DB 轮询成本实测后定档，见 §10.22.13）。
-# env SCAN_WAIT_BACKOFF_FIRST_SEC / SCAN_WAIT_BACKOFF_MAX_SEC：env_float，下限 0.01；
-#   封顶值不得小于首档（否则退避一开始就取封顶）。
 _SCAN_WAIT_BACKOFF_FIRST_SEC = 0.2
 _SCAN_WAIT_BACKOFF_MAX_SEC = 1.6
 
 
 def scan_wait_backoff_first_sec() -> float:
-    """轮询退避首档（秒）：env ``SCAN_WAIT_BACKOFF_FIRST_SEC``（下限 0.01）。"""
     return env_float("SCAN_WAIT_BACKOFF_FIRST_SEC", _SCAN_WAIT_BACKOFF_FIRST_SEC,
                      minimum=0.01)
 
 
 def scan_wait_backoff_max_sec() -> float:
-    """轮询退避封顶（秒）：env ``SCAN_WAIT_BACKOFF_MAX_SEC``，且不小于首档。"""
     _first = scan_wait_backoff_first_sec()
     return max(_first, env_float("SCAN_WAIT_BACKOFF_MAX_SEC",
                                  _SCAN_WAIT_BACKOFF_MAX_SEC, minimum=0.01))
@@ -558,12 +490,6 @@ def scan_wait_backoff_max_sec() -> float:
 
 def _wait_scan_job(job_id: str, provider_id: str, admin: dict,
                    stop_event=None) -> None:
-    """Wait for the Worker report, then reconcile templates and record scan counts.
-
-    轮询改为指数退避（0.2s 起、1.6s 封顶）+ 可取消：``stop_event`` 被置位
-    （进程关停 / 调用方主动取消）时立即退出，不再空转到总超时；总超时不变
-    （``WORKER_SCAN_TIMEOUT_SEC``，下限 5s），日志保留「第 N 次等待」。
-    """
     import time
     from datetime import datetime, timezone
 
@@ -583,10 +509,6 @@ def _wait_scan_job(job_id: str, provider_id: str, admin: dict,
         job = get_sandbox_worker_job(job_id) or {}
         _st = str(job.get("status") or "")
         if _st == "succeeded":
-            # report 侧（P1-5 业务推进）已在终态前完成 reconcile + 计数回写，结果里
-            # 带 ``scan`` 计数快照；这里再跑一次会拿「模板已落库」的快照把 added
-            # 重算成 0 并覆盖第一次的正确计数。只对没有 writeback 标记的 succeeded
-            # 行（旁路写终态/历史行）兜底 reconcile。
             _res = job.get("result") or {}
             if not (isinstance(_res, dict) and isinstance(_res.get("scan"), dict)):
                 _reconcile_scan_job(job_id, provider_id, admin, _res)
@@ -600,7 +522,6 @@ def _wait_scan_job(job_id: str, provider_id: str, admin: dict,
 
 
 def _scan_wait_error_sink(job_id: str, provider_id: str, admin: dict):
-    """扫描等待后台任务的失败留痕函数（沿用 admin 作业审计通道，不新建表）。"""
     def _sink(exc: BaseException, name: str) -> None:
         _write_job_audit("admin_scan_job_wait_failed", admin, provider_id,
                          {"job_id": job_id}, exc, job_id)
@@ -611,13 +532,6 @@ def _scan_wait_error_sink(job_id: str, provider_id: str, admin: dict):
              summary="Enqueue an async template scan job", status_code=202)
 @_audit_job_action("admin_scan_job_enqueued")
 def admin_create_scan_job(provider_id: str, admin: dict = Depends(require_admin)):
-    """异步扫描：返回 job_id；同 Provider 已有 queued/running 任务时复用。
-
-    [能力门禁 2026-12-18] 扫描同样只能由 Worker 执行：入队前走与 Probe 同一套
-    executor 预检，无在线 Worker → 409 NO_PROBE_EXECUTOR；平台能力不匹配 →
-    409 NO_MATCHING_CAPABILITY（前端置灰只是体验，服务端才是闸）。
-    """
-    # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
     from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
     _require_worker_executor(
         provider_id, error_code="NO_SCAN_EXECUTOR",
@@ -640,32 +554,20 @@ def admin_create_scan_job(provider_id: str, admin: dict = Depends(require_admin)
     job_id = enqueue_sandbox_worker_job(
         provider_id, SCAN_JOB_TYPE, created_by=(admin.get("username") or "admin"),
         dedupe_active=True)
-    # 统一后台任务包装（保存句柄 / 捕获异常 / 失败写审计），不再裸起 daemon 线程：
-    # 裸线程的异常会随线程结束静默消失，等待失败只能事后翻日志。
     spawn_background(_wait_scan_job, job_id, provider_id, admin,
                      name=f"scan-wait:{job_id}"[:60],
                      on_error=_scan_wait_error_sink(job_id, provider_id, admin))
     return {"job_id": job_id, "status": "queued", "reused": False}
 
 
-# A7：scan job 台账的保留期清理节流。与 probe 事件清理挂在同一个维护循环上
-# （global_workers_probe._maybe_purge_probe_events），并共用本模块的
-# _SCAN_JOB_PURGE_LAST——入口再多（维护循环 / scan 状态轮询）清理频率仍是 1h 一次。
 _SCAN_JOB_PURGE_LAST = 0.0
 
 
 def _scan_job_retention_days() -> int:
-    """scan job 保留天数：SCAN_JOB_RETENTION_DAYS 优先，否则复用 PROBE_EVENT_RETENTION_DAYS。
-
-    解析收口到 ``global_workers_support.scan_job_retention_days``（空白/非法回落 30 天，
-    <1 按 1 天收敛；与 purge_sandbox_worker_job_events 的 max(1, ...) 一致）。清理只删
-    终态行，不存在「关掉清理」的运维诉求，静默关闭会让表重新无界增长。
-    """
     return scan_job_retention_days()
 
 
 def _maybe_purge_scan_jobs() -> None:
-    """节流执行 scan job 台账保留期清理（A7）：只删终态行，活跃行永不按时间删。"""
     global _SCAN_JOB_PURGE_LAST
     import time
     now = time.time()
@@ -678,12 +580,11 @@ def _maybe_purge_scan_jobs() -> None:
         n = purge_sandbox_scan_jobs(_days)
         if n:
             log.info(f"scan jobs purged: {n} (retention={_days}d)")
-    except Exception as e:  # noqa: BLE001 - 保留期清理失败不得影响请求/维护主流程
+    except Exception as e:
         log.warning(f"scan job purge failed: {e}")
 
 
 def _expire_stale_scan_jobs(provider_id: str = "") -> int:
-    """Lease-based recovery: requeue expired scan leases, dead-letter exhausted jobs."""
     import os
     from datetime import datetime, timedelta, timezone
 

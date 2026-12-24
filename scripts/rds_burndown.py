@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""三库独立化 · 剩余工作清单（可重复跑的"燃烧"循环）。
-
-把三份证据合成一张按优先级排序的待办：
-  1. 静态面：每张表还剩多少跨域 SQL（表×消费域），以及集中在哪些文件；
-  2. 运行面：stage 冒烟（读 + 写场景）失败项；
-  3. 归属面：跨域表清单与 owner 分布（P1 逐表收口的输入）。
-
-`--loop N`：连续跑 N 轮（默认 1），每轮重新扫描并打印剩余量；用于改一批→看一次余量。
-退出码：0 = 三项全清零；1 = 仍有剩余（清单已打印）。
-
-用法：
-  python3 scripts/rds_burndown.py                    # 只跑静态面（无需 stage）
-  python3 scripts/rds_burndown.py --smoke            # 叠加 stage 冒烟（需 stage DSN）
-  python3 scripts/rds_burndown.py --loop 3 --smoke   # 连跑 3 轮看余量变化
-"""
 from __future__ import annotations
 
 import argparse
@@ -39,7 +24,6 @@ def _load_scanner():
 
 
 def static_backlog() -> tuple[list[dict], int]:
-    """按表统计剩余跨域引用（消费域不在 owner 域内即计入）。"""
     scanner = _load_scanner()
     owner = scanner.load_owner_json(OWNER)
     rows = scanner.scan(REPO / "src", owner)
@@ -66,7 +50,6 @@ def baseline_pairs() -> int:
 
 
 def rank_files(top: int = 12) -> None:
-    """按「文件 → 跨域引用数」排序：归位/接口化的下一批候选（收益最大优先）。"""
     import collections
     import importlib.util
 
@@ -93,21 +76,18 @@ def rank_files(top: int = 12) -> None:
 
 
 def smoke_backlog() -> tuple[list[dict], int]:
-    """跑 stage 冒烟（读+写），返回失败项。"""
     cmd = [sys.executable, str(REPO / "scripts/stage_api_smoke.py"), "--with-ids", "--write", "--json"]
-    # 主库连接需要 DDL 权限：凭据由调用方通过环境变量透传（不落仓库）
     if os.environ.get("STAGE_DB_USER"):
         cmd += ["--db-user", os.environ["STAGE_DB_USER"]]
     if os.environ.get("STAGE_DB_PWD"):
         cmd += ["--db-password", os.environ["STAGE_DB_PWD"]]
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=900)
-    # smoke 的 JSON 是缩进多行输出（日志走 stderr），按整段解析；兜底从头找 '{'
     payload = None
     out = (proc.stdout or "").strip()
     for candidate in (out, out[out.find("{"):] if "{" in out else ""):
         try:
             cand = json.loads(candidate)
-        except Exception:  # noqa: BLE001
+        except Exception:
             continue
         if isinstance(cand, dict) and "total" in cand:
             payload = cand

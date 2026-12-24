@@ -1,8 +1,3 @@
-"""收数校验 + 二次脱敏（服务端这一侧的第二道闸）。
-
-不信任客户端已脱敏：SDK 做过一遍，这里再做一遍。
-校验顺序：形状 → 目录 → props（键/类型/枚举/长度）→ 单事件体积。
-"""
 import json
 import re
 
@@ -17,18 +12,16 @@ MAX_BODY = 64 * 1024
 
 REDACTED = "[redacted]"
 
-#: 拒收原因的**固定枚举**（双轨 CS1：表注释、观测面板、台账聚合三处必须同一套取值；
-#: 之前注释只写 3 个、代码却产出 `bad_enum:node` 这类带键名拼接值，面板按枚举过滤永远为空）。
 REJECT_REASONS = frozenset({
-    "unknown_event",          # 事件未在目录登记 / 已 retired
-    "enum_mismatch",          # props 枚举越界（含 catalog 声明的 min/max 越界）
-    "bad_type",               # props 类型不符
-    "bad_shape",              # 报文/事件形状不合法（非对象、缺 page、批次超限、名字不合法）
-    "too_large",              # 单事件 props 超体积
-    "missing_event_id",       # 缺幂等键
-    "not_allowed_on_anon",    # 匿名通道不允许的 action 事件
-    "app_mismatch",           # 头部 app 与报文 app 不一致
-    "clock_skew",             # 客户端时间戳偏差超窗口
+    "unknown_event",
+    "enum_mismatch",
+    "bad_type",
+    "bad_shape",
+    "too_large",
+    "missing_event_id",
+    "not_allowed_on_anon",
+    "app_mismatch",
+    "clock_skew",
 })
 
 _REASON_ALIAS = {
@@ -45,7 +38,6 @@ _REASON_ALIAS = {
 
 
 def normalize_reason(why: str) -> str:
-    """把内部细粒度原因收口成 `REJECT_REASONS` 里的固定枚举。"""
     if not why:
         return "bad_shape"
     base = why.split(":", 1)[0]
@@ -53,7 +45,6 @@ def normalize_reason(why: str) -> str:
         return base
     return _REASON_ALIAS.get(base, "bad_shape")
 
-# 与 SDK 保持同一份黑名单（纵深防御，不是重复劳动）
 KEY_HINTS = (
     "title", "body", "description", "prompt", "content", "message",
     "token", "secret", "password", "passwd", "key", "path", "file",
@@ -84,10 +75,6 @@ def _secret_value(v) -> bool:
 
 
 def redact_props(props, schema=None):
-    """扁平化 + 脱敏 + 按 schema 校验。返回 (clean, rejected_count, redacted_count, reason)。
-
-    props 只允许扁平标量；嵌套对象/数组整键丢弃。
-    """
     clean, rejected, redacted = {}, 0, 0
     if props is None:
         return clean, 0, 0, None
@@ -114,14 +101,13 @@ def redact_props(props, schema=None):
         clean[k] = v
         kept += 1
 
-    # schema 校验：只校验显式声明过的键（未声明的键保留，便于将来加字段不改协议）
     if schema:
         for k, rule in schema.items():
             if k not in clean:
                 continue
             v = clean[k]
             if "enum" in rule and v not in rule["enum"]:
-                if v == REDACTED:      # 已脱敏的值不参与枚举校验
+                if v == REDACTED:
                     continue
                 return clean, rejected, redacted, f"bad_enum:{k}"
             t = rule.get("type")
@@ -131,29 +117,22 @@ def redact_props(props, schema=None):
                 return clean, rejected, redacted, f"bad_type:{k}"
             if t == "string" and not isinstance(v, str):
                 return clean, rejected, redacted, f"bad_type:{k}"
-            # CS8：catalog 里声明的 min/max 必须真的执行——只写不校验等于给下游一个假契约
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 lo, hi = rule.get("min"), rule.get("max")
                 if (lo is not None and v < lo) or (hi is not None and v > hi):
                     return clean, rejected, redacted, f"bad_enum:{k}"
-            # 字符串的 max 是长度上限（catalog 里 node 声明的 max:64 就是这个语义）
             if isinstance(v, str) and isinstance(rule.get("max"), int) and len(v) > rule["max"]:
                 clean[k] = v[:rule["max"]]
     return clean, rejected, redacted, None
 
 
 def _clamp_sample(v) -> float:
-    """采样率钳制到 (0, 1]：客户端传 0/负数/超大值都不该把落库比例带偏（附加观察项）。"""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return 1.0
     return max(0.0001, min(1.0, float(v)))
 
 
 def check_event(evt, anon: bool = False):
-    """校验单条事件。返回 (normalized|None, reason|None)。
-
-    未注册事件返回 reason='unknown_event'——只计数不入库，由观测端看到。
-    """
     if not isinstance(evt, dict):
         return None, "not_object"
 
@@ -177,7 +156,6 @@ def check_event(evt, anon: bool = False):
     if why:
         return None, why
 
-    # repo_ref 落 dim_repo.repo_key（VARCHAR(256)）：超长会导致每次换码都失败并逐条告警打库
     repo_ref = evt.get("repo_ref") if isinstance(evt.get("repo_ref"), str) else ""
     if len(repo_ref) > 256:
         return None, "bad_shape"
@@ -196,7 +174,7 @@ def check_event(evt, anon: bool = False):
     }
     try:
         size = len(json.dumps(out["props"], ensure_ascii=False).encode("utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:
         size = MAX_EVENT_BYTES + 1
     if size > MAX_EVENT_BYTES:
         return None, "event_too_large"
@@ -206,7 +184,6 @@ def check_event(evt, anon: bool = False):
 
 
 def check_payload(payload, anon: bool = False):
-    """校验整个批次。返回 (meta, events, rejected_pairs)。"""
     if not isinstance(payload, dict):
         raise ValueError("bad_payload")
     batch = payload.get("batch")

@@ -1,6 +1,6 @@
 <template>
   <div class="pl">
-    <!-- 流程图卡片 -->
+    
     <div v-if="displayPipe" class="pl__flow-card">
       <div class="pl__flow-hdr">
         <div>
@@ -56,9 +56,7 @@
            :style="focusNodeStyle(node, i)"
            @click="nodeClick(node, i)"
         >
-          <!-- 执行中雷达扫描：与需求中心卡片（tsk-radar-sweep）同一视觉语言。
-               此前这里只有 .pl__nd-dot 的 plPulse 缩放脉冲，节点卡片本身没有任何扫描效果，
-               用户侧表现为「流水线显示执行中，但卡片没有雷达」。 -->
+          
           <div
             v-if="nodeStatus(i) === 1"
             class="pl__nd-radar"
@@ -84,7 +82,7 @@
       </div>
     </div>
 
-    <!-- Issue #89: 部分任务尚未生成流水线事件提示 -->
+    
     <div v-if="data.has_tasks_without_events" class="pl__twe">
       <span class="warn-ic">⚠️</span>
       <span class="twe-text">{{ t('pipeline.tasks_without_events_hint') }}</span>
@@ -96,7 +94,7 @@
       </div>
     </div>
 
-    <!-- 搜索框 -->
+    
     <div class="pl__search-bar">
       <div class="pl__search-wrap">
         <span class="pl__search-ic">🔍</span>
@@ -109,7 +107,7 @@
       </div>
     </div>
 
-    <!-- 表格 -->
+    
     <div class="pl__table-card">
       <div class="pl__table-wrap">
         <table class="pl__table">
@@ -189,7 +187,7 @@
       </div>
     </div>
 
-    <!-- 分页 -->
+    
     <div v-if="totalPages > 1" class="pl__pager">
       <button class="pl__pbtn" :disabled="page <= 1" @click="prevPage()">‹</button>
       <template v-for="n in pageButtons" :key="n">
@@ -230,7 +228,6 @@ const G = globalThis
 const props = defineProps({ data: { type: Object, required: true } })
 
 const PER_PAGE = 10
-// Issue #542：history 增量分页——后端默认截断最近 50 条，翻页时按 offset 续拉
 const HISTORY_PAGE = 100
 const pipeData = ref(props.data)
 const loadingMore = ref(false)
@@ -244,7 +241,6 @@ const query = ref('')
 const appliedQuery = ref('')
 const page = ref(1)
 const activeIdx = ref(0)
-// Issue #5415: stage passed by EventView's "→ pipeline" entry; highlighted once.
 const focusStage = ref('')
 
 function t(key, params) {
@@ -295,14 +291,12 @@ const filteredPipes = computed(function () {
 const totalPipes = computed(function () {
   return filteredPipes.value.length
 })
-// Issue #542：分页信息的总数以服务端全量为准（未加载的历史也算）
 const pagerTotal = computed(function () {
   const d = pipeData.value || {}
   const cap = (d.active ? 1 : 0) + (typeof d.history_total === 'number' ? d.history_total : 0)
   return Math.max(totalPipes.value, cap)
 })
 const totalPages = computed(function () {
-  // Issue #542：未加载的历史也算进页数（history_total = 后端全量条数）
   const d = pipeData.value || {}
   const loaded = totalPipes.value
   const hasTotal = typeof d.history_total === 'number' && d.history_total > 0
@@ -379,7 +373,6 @@ const tweMore = computed(function () {
   const n = (props.data.tasks_without_events || []).length
   return n > 5 ? n - 5 : 0
 })
-// Issue #4236：表格空态与顶部提示条同源——数量 N 直接取 tasks_without_events
 const tweTotal = computed(function () {
   return (props.data.tasks_without_events || []).length
 })
@@ -421,8 +414,6 @@ function nodeColor(node, i) {
   const tag = node.tag || node.id
   return TAG_COLORS[tag] || agentColors[i % agentColors.length]
 }
-// Issue #5415: EventView passes the event's stage so the matching node is
-// highlighted after landing; absent stage keeps the legacy focus(num) behavior.
 function isFocusNode(node) {
   return !!focusStage.value && nodeTag(node) === focusStage.value
 }
@@ -430,7 +421,6 @@ function focusNodeStyle(node, i) {
   if (!isFocusNode(node)) return null
   return { boxShadow: '0 0 0 2px ' + nodeColor(node, i) }
 }
-// 执行中雷达底色：取节点主题色 + 约 13% alpha 的扇形，旋转后形成扫描带
 function nodeRadarStyle(node, i) {
   const c = nodeColor(node, i)
   return { background: 'conic-gradient(from 0deg, transparent 0deg, ' + c + '22 40deg, transparent 90deg)' }
@@ -457,7 +447,6 @@ function dotColor(i) {
             : '#9a9aa0'
 }
 function failedNodeName(i) {
-  // Issue #2432: name the node that failed (no failure reason shown).
   const st = (displayPipe.value.stages || [])[i] || {}
   const ev = st.latest_event || {}
   return (
@@ -483,7 +472,6 @@ function statusText(i) {
   return t('pipeline.status_pending')
 }
 function nodeClick(node, i) {
-  // Issue #5394：灰节点（未执行）不做行为跳转，避免落到与需求无关的全量历史页。
   if (nodeStatus(i) === 0) return
   const num = String(displayPipe.value.issue_id || '').replace(/^#/, '')
   const stage = (displayPipe.value.stages || [])[i] || {}
@@ -493,7 +481,6 @@ function nodeClick(node, i) {
 
 function selPipe(idx) {
   activeIdx.value = idx
-  // Manual selection is a new context: drop the incoming stage highlight.
   focusStage.value = ''
 }
 function applySearch() {
@@ -501,7 +488,6 @@ function applySearch() {
   page.value = 1
   clampPage()
 }
-// ── Issue #542：history 增量分页 ──
 function ownerRepo() {
   let rk = (pipeData.value && pipeData.value.repo_key) || (props.data && props.data.repo_key) || ''
   rk = stripRepoPrefix(rk)
@@ -513,12 +499,10 @@ function loadedCount() {
   const d = pipeData.value || {}
   return (d.active ? 1 : 0) + (d.history || []).length
 }
-// 同名仓跨平台隔离：请求带上当前仓库的平台前缀，后端据此只查该平台事件
 function rkParam() {
   const rk = (pipeData.value && pipeData.value.repo_key) || (props.data && props.data.repo_key) || ''
   return String(rk).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(rk) : ''
 }
-// 翻到未加载的页 → 按 offset 续拉一段 history 并追加（按 issue_id 去重）
 function ensurePage(target) {
   const d = pipeData.value
   if (!d) return
@@ -562,11 +546,10 @@ function ensurePage(target) {
       G.app.showToast(t('pipeline.load_failed') || '加载失败')
     })
 }
-// ── Issue #600：静默轮询——重派/新终态到达后卡片状态自动刷新 ──
 function anyRunning() {
   return allPipes.value.some(function (p) {
     return (p.statuses || []).some(function (s) {
-      return s === 1 // 1 = 进行中（后端数字状态码）
+      return s === 1
     })
   })
 }
@@ -580,7 +563,6 @@ function refreshFirstScreen() {
   )
     .then(function (r) {
       if (G.window._currentView !== 'pipe' || !r) return
-      // active 直接替换；history 按 issue_id 原地更新，已深翻的部分保留
       const merged = (d.history || []).slice()
       const idx = {}
       merged.forEach(function (p, i) {
@@ -600,7 +582,6 @@ function refreshFirstScreen() {
       })
     })
     .catch(function () {
-      /* 静默：下一轮再试 */
     })
 }
 function goPage(p) {
@@ -670,9 +651,6 @@ function sceneLabel(p) {
     'api-skill-dev': t('pipeline.scene_api_skill_dev'),
     'blog-publish': t('pipeline.scene_blog_publish'),
   }
-  // Prefer the display name resolved by the backend; the built-in id map is a fallback only.
-  // A repo scene may reuse a built-in id (e.g. the default one) while carrying a custom name,
-  // and the map would otherwise override it on this page.
   return p.scene_id ? p.scene_name || labels[p.scene_id] || p.scene_id : '—'
 }
 
@@ -705,18 +683,11 @@ function rowDblClick(idx) {
   }
 }
 
-// focusIssueNum parity: preselect the issue's pipeline
-// Issue #5415: optional stage highlights the matching node; legacy focus(num)
-// (stage omitted) keeps the exact previous behavior.
 function focus(num, stage) {
   const target = String(num).replace(/^#/, '')
   const idx = allPipes.value.findIndex(function (p) {
     return String(p.issue_id || '').replace(/^#/, '') === target
   })
-  // Issue #5415: only highlight the stage when the target row is actually
-  // selected; otherwise a not-yet-loaded issue would light a node with no row.
-  // Legacy focus(num) (stage omitted) keeps its exact previous behavior: select
-  // the row, clear any highlight, and do not scroll.
   if (idx >= 0) {
     const focusId = normalizeStage(stage)
     focusStage.value = focusId
@@ -735,7 +706,6 @@ function scrollSelectedRow() {
   })
 }
 defineExpose({ focus })
-// 换数据源（重新 renderPipeline）时重置分页与选中
 watch(
   () => props.data,
   function (d) {
@@ -745,7 +715,6 @@ watch(
   }
 )
 onMounted(function () {
-  // Issue #600：有进行中的流水线时每 30s 静默刷新，重派/终态到达无需手动刷新
   pollTimer = setInterval(function () {
     if (G.window._currentView !== 'pipe') return
     if (anyRunning()) refreshFirstScreen()
@@ -873,7 +842,6 @@ onBeforeUnmount(function () {
   box-shadow: var(--shadow-2);
   transform: translateY(-1px);
 }
-/* Issue #5415: node highlighted from EventView's stage entry. */
 .pl__nd.focus {
   background: var(--c-bg-elevated);
 }
@@ -939,9 +907,6 @@ onBeforeUnmount(function () {
 .pl__nd.run .pl__nd-dot {
   animation: plPulse 1.5s ease-in-out infinite;
 }
-/* 执行中雷达扫描层：绝对定位铺满卡片，conic-gradient 旋转形成扫描带。
-   放在内容之下（z-index:0），卡片内其余元素统一抬到 z-index:1 以保证文字清晰；
-   overflow:hidden 已在 .pl__nd 上，旋转不会溢出卡片。 */
 .pl__nd-radar {
   position: absolute;
   inset: 0;
@@ -950,10 +915,6 @@ onBeforeUnmount(function () {
   z-index: 0;
   animation: plRadar 3s linear infinite;
 }
-/* 雷达层之下的内容统一抬到 z-index:1（保证文字压在扫描带之上）。
-   注意必须**同时排除 .pl__nd-bar**：它是 position:absolute 的顶部色条，这条规则
-   一旦把它改成 relative，它就从「贴卡片顶边」掉进 flex 流、被 14px 内边距顶下来，
-   表现为每个职责卡片里的横线向下漂移（2026-11-16 修，引入于 8a928677f）。 */
 .pl__nd > *:not(.pl__nd-radar):not(.pl__nd-bar) {
   position: relative;
   z-index: 1;
@@ -1092,7 +1053,6 @@ onBeforeUnmount(function () {
 .pl__table tbody tr:hover td {
   background: var(--c-bg);
 }
-/* Issue #4236：表格空态行不参与选中/hover 交互 */
 .pl__table tbody tr.pl__empty-row {
   cursor: default;
 }
@@ -1184,11 +1144,6 @@ onBeforeUnmount(function () {
   font-size: 10px;
 }
 
-/* 暗色档徽章（2026-11-20 主人反馈：issue 号 / 场景 / agent 一栏在暗色下不像一套语言）
- * 旧档来自 legacy app.css：20% 低透底（片底/卡片对比只有 1.08–1.20 = 无形）+ 400 档亮粉字，
- * 深色卡片上只剩「发光小字」，既没有形状也不是这套深色语言。
- * 改成与运行时页同一套口径：同色相 18% 底 + 34% 同色 inset 环 + 55%↔白提亮字；
- * 浅色档一个字节不动（仍由 app.css 的 pastel 档负责）。 */
 :root[data-theme-mode='dark'] .pl .tg-v { --pl-tag: #e86aa8; }
 :root[data-theme-mode='dark'] .pl .tg-i { --pl-tag: #ff7a70; }
 :root[data-theme-mode='dark'] .pl .tg-c { --pl-tag: #6fb4ff; }
@@ -1200,12 +1155,10 @@ onBeforeUnmount(function () {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pl-tag) 34%, transparent);
   color: color-mix(in srgb, var(--pl-tag) 55%, #fff) !important;
 }
-/* 「尚未生成流水线事件」提示条：框线用的是满饱和 --c-warning，深底上太跳，压到 35% */
 :root[data-theme-mode='dark'] .pl .pl__twe {
   background: color-mix(in srgb, var(--c-warning) 10%, transparent);
   border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
 }
-/* 执行中标签原来是实心 --c-success + 白字（深底上整块发光），压成同族淡底 */
 :root[data-theme-mode='dark'] .pl .pl__table .exec {
   background: color-mix(in srgb, var(--c-success) 20%, transparent) !important;
   color: color-mix(in srgb, var(--c-success) 60%, #fff) !important;

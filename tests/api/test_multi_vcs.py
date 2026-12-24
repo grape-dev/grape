@@ -1,8 +1,3 @@
-"""Issue #49 多 VCS 扩展测试：事件归一化 + event_rule 平台维度 + routing。
-
-测试 GitCode/GitHub/GitLab 三个 backend 的 webhook payload 归一化，
-以及 event_rule.evaluate_event_action 的 vcs_source 维度规则匹配。
-"""
 import json
 import pytest
 from src.domains.runtime.vcs.gitcode import GitCodeBackend
@@ -17,12 +12,10 @@ from src.domains.runtime.vcs.event_types import (
 
 
 def _make_payload(**kw):
-    """构造 GitCode webhook payload。"""
     return json.dumps(kw).encode("utf-8")
 
 
 class TestGitCodeNormalize:
-    """GitCode backend 事件归一化测试。"""
 
     def setup_method(self):
         self.backend = GitCodeBackend()
@@ -124,7 +117,6 @@ class TestGitCodeNormalize:
 
 
 class TestGitHubNormalize:
-    """GitHub backend 事件归一化测试。"""
 
     def setup_method(self):
         self.backend = GitHubBackend()
@@ -175,7 +167,6 @@ class TestGitHubNormalize:
             sender={"login": "bob"})
         evt = self.backend.normalize(raw, "issues")
         assert evt["type"] == ISSUE_UPDATED
-        # body → description 统一映射
         assert "description" in evt["payload"]["_changes"]
 
     def test_pr_merged(self):
@@ -216,7 +207,6 @@ class TestGitHubNormalize:
 
 
 class TestGitLabNormalize:
-    """GitLab backend 事件归一化测试。"""
 
     def setup_method(self):
         self.backend = GitLabBackend()
@@ -227,7 +217,7 @@ class TestGitLabNormalize:
             project={"path_with_namespace": "owner/repo"},
             object_attributes={"action": "open", "title": "Test"},
             user={"username": "alice"})
-        evt = self.backend.normalize(raw, "Push Hook")  # header doesn't matter for GitLab
+        evt = self.backend.normalize(raw, "Push Hook")
         assert evt["type"] == ISSUE_OPENED
         assert evt["source"] == "gitlab"
 
@@ -274,7 +264,6 @@ class TestGitLabNormalize:
 
 
 class TestEventTypes:
-    """event_types.py 常量和工具函数测试。"""
 
     def test_skip_events_contains_closed_reopened_assigned(self):
         assert ISSUE_CLOSED in SKIP_EVENTS
@@ -296,7 +285,6 @@ class TestEventTypes:
 
 
 class TestRouting:
-    """routing.py 事件路由测试。"""
 
     def test_issue_opened_routes_to_vod(self):
         from src.api.routing import get_domain_agent

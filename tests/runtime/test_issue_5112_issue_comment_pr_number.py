@@ -1,13 +1,3 @@
-"""Issue #5112: issue_comment 事件按 review_point.references 注入 PR_NUMBER。
-
-覆盖：
-1. references="PR #39" → PR_NUMBER=39；
-2. references 含多个 PR 引用 → 取首个；兼容 `PR#39` 书写；
-3. references 存在但无 PR 编号 → PR_NUMBER 空 + 可读提示，不报错、不写 PARSE_FAILED；
-4. references 为空 / 非在位审核点 → 行为与现状一致（空值），不影响 ISSUE_NUMBER；
-5. 其他事件类型（issue_opened / issue_updated）不回归；
-6. payload 显式 PR 号优先于 references。
-"""
 import logging
 import sqlite3
 import threading
@@ -127,7 +117,6 @@ class TestIssueCommentInjection:
         assert "no in-place review_point.references" in caplog.text
 
     def test_non_in_place_refs_not_injected(self, db):
-        """非 pending_review 的历史参考不得当作当前 PR 上下文注入（#4063 同口径）。"""
         _seed(db, status="processing", refs="PR #39")
         env = {}
         _inject_issue_pr_env(env, _evt(), RK)

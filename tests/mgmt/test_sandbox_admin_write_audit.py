@@ -1,10 +1,3 @@
-"""PR #1507 arch-guard F7/C3 regression: sandbox admin write routes must write
-audit logs (operator + ip + identifiers) to the auth audit chain.
-
-Regression: before the fix, all 7 write routes in sandbox_admin.py only did
-log.info and never called auth_audit.log_audit — mutations of egress
-whitelist / filesystem paths / sandbox config were untraceable.
-"""
 from __future__ import annotations
 
 import pytest
@@ -46,7 +39,6 @@ def _cleanup(backend_name: str):
 
 
 class TestSandboxAdminWriteAudit:
-    """7 个写路由：白名单 create/update/delete、路径 create/update/delete、配置 update。"""
 
     def test_whitelist_create_writes_audit(self, client):
         _cleanup("qa-audit-test")
@@ -57,13 +49,12 @@ class TestSandboxAdminWriteAudit:
         row = _latest_audit_row("sandbox_whitelist_created")
         assert row is not None, "whitelist create must write audit log"
         assert row[0] == "sandbox_whitelist_created"
-        assert str(row[1]) == "1"  # operator_id = mock admin id（uuid 主键列落库为 TEXT）
+        assert str(row[1]) == "1"
         assert "qa-audit-test" in (row[3] or "")
         _cleanup("qa-audit-test")
 
     def test_whitelist_delete_writes_audit(self, client):
         _cleanup("qa-audit-test")
-        # 直接落一行再调 delete 路由——审计断言只关心路由层写审计
         from src.kernel.session_manager import db, db_lock
         from src.kernel.sandbox_uid import new_row_uid
         with db_lock:

@@ -1,10 +1,3 @@
-"""Issue #5984 集成回归：_enqueue_pipeline_task 的 TARGET_SCENE 注入。
-
-覆盖 QA 复审 Required：
-1. 回归门禁订阅唯一反查成功 → agent_tasks.env_extra 实际注入 TARGET_SCENE_ID/TARGET_SCENE。
-2. 普通 QA 订阅零影响 → 不注入、不写 event_skipped、不做 PR 文件反查。
-3. 本机 direct 认领路径 → _rebuild_evt_from_task 恢复目标场景字段并对齐注入口径。
-"""
 import json
 import uuid
 from contextlib import ExitStack
@@ -96,7 +89,6 @@ def _make_pr_opened_raw(actor="human_user", pr_num=5984, target_branch="mys-loca
 
 
 def _run_hook(fetch_paths=None):
-    """走 run_pipeline 主路由 → _enqueue_pipeline_task，捕获 enqueue_task 的 env_extra。"""
     import src.domains.runtime.pipeline.event_pipeline as ep
     captured = []
 

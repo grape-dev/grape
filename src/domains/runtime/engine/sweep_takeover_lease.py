@@ -8,27 +8,21 @@ import time
 from src.kernel.config import log
 from src.domains.runtime.engine.cleanup import _ReplicaLock, _commit, _sweep_cursor
 
-# 租约过期后的宽限：避免边界处「心跳已在途」被误判失联（15min 租约 + 60s ≪ 20min 验收）。
 LEASE_GRACE_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_LEASE_GRACE", "60"))
-# 独立扫描间隔（默认 60s，与 15min cleanup sweeper 解耦，保证回收时延）。
 LEASE_SWEEP_INTERVAL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_INTERVAL", "60"))
-# 单轮处理上限：积压时避免一次性扫全表占住 Event 进程。
 LEASE_SWEEP_BATCH = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_BATCH", "50"))
-# request-finish 等待用户确认的提醒窗口；与 takeover.TAKEOVER_FINISH_WAIT 同源环境变量。
 FINISH_WAIT_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))
 
 
-# A13 观测接入（Issue #4361 架构守护）：sweeper 回收结果计数。注册失败降级 None，
-# 不阻断扫描路径；模式对齐 stale_uid.py（同层唯一注册点，tests 直接 import 本模块）。
 _takeover_lease_sweep_total = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+try:
     from prometheus_client import Counter as _PC
     from src.domains.insight import public as _obs_public
     _takeover_lease_sweep_total = _PC(
         "grape_runtime_takeover_lease_sweep_total",
         "takeover lease sweeper outcomes (claimed / empty / failed)",
         ["outcome"], registry=_obs_public.prometheus_registry())
-except Exception as _e:  # noqa: BLE001
+except Exception as _e:
     _takeover_lease_sweep_total = None
     log.warning(f"takeover lease sweep counter unavailable: {type(_e).__name__}: {_e}")
 
@@ -37,13 +31,11 @@ def _metrics_inc(outcome: str) -> None:
     try:
         if _takeover_lease_sweep_total is not None:
             _takeover_lease_sweep_total.labels(outcome=outcome).inc()
-    except Exception:  # noqa: BLE001 - 观测失败不影响回收主路径
+    except Exception:
         pass
 
 _REASON = "takeover lease expired (no heartbeat within lease window)"
 
-# 系统身份：内部通道用它绕过「用户级」归属校验（api_key 作用域已限定；审计 actor 可读）。
-# 不能传真实用户 —— sweeper 没有请求上下文，也不应以某人为归因。
 _SYSTEM_USER = {"id": 0, "username": "system:sweeper", "auth_type": "api_key",
                 "token": "-", "token_type": "api_key"}
 
@@ -76,10 +68,6 @@ def _claim_expired(now: int) -> list[dict]:
             for row in rows:
                 (sid, task_id, event_seq, repo_key, issue_id, agent_type,
                  generation, lease_exp, heartbeat) = row
-                # 条件 UPDATE：只有仍 active 的行会被抢占（并发安全 / 幂等）。
-                # generation+1：被回收会话的旧代写入立即 stale_run。
-                # 条件 UPDATE（CAS）：status 仍 active 且 lease 仍是扫描时读到的那一值才抢占。
-                # 期间有心跳续租（lease 变了）→ rowcount=0，本轮跳过（防误杀正常续租）。
                 cur = c.execute(
                     "UPDATE takeover_sessions SET status='expired', active_key=NULL, "
                     "generation=COALESCE(generation,0)+1, updated_at=? "
@@ -100,7 +88,7 @@ def _claim_expired(now: int) -> list[dict]:
                     "last_heartbeat_at": int(heartbeat or 0),
                 })
             _commit()
-    except Exception as e:  # noqa: BLE001 - 扫描失败下轮重试
+    except Exception as e:
         log.warning(f"takeover-lease sweeper: scan failed: {e}")
         _metrics_inc("scan_failed")
         return []
@@ -115,7 +103,7 @@ def _revoke(token_task_id: str) -> None:
         from src.kernel.auth_sdk.auth_token import revoke_takeover_token
 
         revoke_takeover_token(token_task_id)
-    except Exception as e:  # noqa: BLE001 - 吊销失败不阻断回收
+    except Exception as e:
         log.warning(f"takeover-lease sweeper: revoke token task={token_task_id} failed: {e}")
 
 
@@ -145,7 +133,7 @@ def _prepare_event_queued(seq: int) -> bool:
         log.info(f"takeover-lease sweeper: event {seq} is {_status or 'missing'}, "
                  f"skip redispatch (terminal preserved)")
         return False
-    except Exception as e:  # noqa: BLE001 - 回落失败不阻断后续审计；不重派免覆盖
+    except Exception as e:
         log.warning(f"takeover-lease sweeper: reset event {seq} to queued failed: {e}")
         return False
 
@@ -181,7 +169,7 @@ def _audit_reclaim(info: dict) -> None:
             },
             status="completed",
         )
-    except Exception as e:  # noqa: BLE001 - 审计失败不阻断回收
+    except Exception as e:
         log.warning(f"takeover-lease sweeper: audit reclaim failed session={info.get('id')}: {e}")
 
 
@@ -193,7 +181,7 @@ def _session_still_expired(session_id: str) -> bool:
             c.execute("SELECT status FROM takeover_sessions WHERE id=?", (session_id,))
             row = c.fetchone()
         return bool(row) and str(row[0] or "") == "expired"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"takeover-lease sweeper: recheck session {session_id} failed: {e}")
         return False
 
@@ -206,12 +194,11 @@ def _redispatch_takeover_node(info: dict) -> bool:
     try:
         from src.domains.runtime.routes.events import redispatch_event_internal
 
-        # Issue #6820：重派默认按场景当前绑定自愈；这里显式固定意图，不依赖缺省值。
         redispatch_event_internal(seq, _SYSTEM_USER, refresh_binding=True)
         log.info(f"takeover-lease sweeper: redispatched event {seq} "
                  f"(session={info.get('id')} agent={info.get('agent_type') or '-'})")
         return True
-    except Exception as e:  # noqa: BLE001 - HTTPException 也在此收敛
+    except Exception as e:
         _err = str(getattr(e, "detail", e))[:400]
         log.warning(f"takeover-lease sweeper: redispatch event {seq} failed: {_err}")
         try:
@@ -221,7 +208,7 @@ def _redispatch_takeover_node(info: dict) -> bool:
                 seq, "failed",
                 result=f"{_REASON}; redispatch failed: {_err}",
             )
-        except Exception as _ue:  # noqa: BLE001
+        except Exception as _ue:
             log.warning(f"takeover-lease sweeper: mark event {seq} failed failed: {_ue}")
         return False
 
@@ -258,7 +245,7 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
                 if getattr(cur, "rowcount", 0):
                     touched.append((str(sid or ""), str(task_id or "")))
             _commit()
-    except Exception as e:  # noqa: BLE001 - 提醒失败下轮重试，不影响 token/会话
+    except Exception as e:
         log.warning(f"takeover finish-wait sweeper: scan failed: {e}")
         _metrics_inc("finish_wait_scan_failed")
         return 0
@@ -272,12 +259,10 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
                                      f"等待用户确认；确认前禁止继续写进展（session={sid}）。"}],
                 actor="system:takeover",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"takeover finish-wait sweeper: notify task={task_id} failed: {e}")
     if touched:
         log.info(f"takeover finish-wait sweeper: marked {len(touched)} overdue session(s)")
-    # QA round-9 F2（A13）：finish-wait 子路径与租约回收子路径（claimed/empty/scan_failed）
-    # 同口径计数——每个 sweeper 结果都必须可观测，缺一个 label 就是盲区。
     _metrics_inc("finish_wait_overdue" if touched else "finish_wait_clear")
     return len(touched)
 
@@ -288,8 +273,6 @@ def sweep_expired_takeover_leases_once(now: int | None = None) -> int:
     reclaimed = 0
     for info in claimed:
         reclaimed += 1
-        # 抢占后复核：旧 run 可能在抢占后立刻 finish（finish 入口围栏已过），
-        # 此时会话已不是 expired → 放弃副作用，避免把终态事件降级重派。
         if not _session_still_expired(info.get("id") or ""):
             log.info(f"takeover-lease sweeper: session {info.get('id')} changed after claim, "
                      f"skip side effects")
@@ -318,7 +301,7 @@ async def takeover_lease_sweep_loop() -> None:
             if _n or _overdue:
                 log.info(f"takeover-lease sweeper round: reclaimed={_n} "
                          f"finish_wait_overdue={_overdue}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"takeover-lease sweeper loop error: {e}")
         finally:
             await asyncio.to_thread(_lock.release)

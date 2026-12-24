@@ -1,10 +1,4 @@
-"""Issue #2508 session-token auth failure classes (kernel side).
-
-Split out of tests/runtime because the code under test is
-src/kernel/auth_sdk/auth_token.py + src/api/deps.py classification, and
-tests/README maps src/kernel/** to tests/kernel/**.
-"""
-import uuid  # noqa: F401
+import uuid
 
 from fastapi import FastAPI, Depends
 from fastapi.testclient import TestClient

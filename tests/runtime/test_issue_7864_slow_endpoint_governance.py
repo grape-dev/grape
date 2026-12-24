@@ -1,4 +1,3 @@
-"""Issue #7864: regression coverage for slow-endpoint governance fixes."""
 
 import contextlib
 import sys

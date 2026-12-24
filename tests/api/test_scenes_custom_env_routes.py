@@ -1,4 +1,3 @@
-"""scenes custom-env 路由：仓库越权与 lang 传递（handler 级）。"""
 from __future__ import annotations
 
 import pytest

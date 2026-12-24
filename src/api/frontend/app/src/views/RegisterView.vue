@@ -4,7 +4,7 @@
     <h1 id="pageTitle">{{ pageTitle }}</h1>
     <p class="subtitle" id="pageSub">{{ pageSub }}</p>
 
-    <!-- 步骤指示器（有邮箱配置时显示） -->
+    
     <div class="step-items" id="stepIndicator" v-show="showSteps">
       <div :class="stepClass(1)" id="dot1">
         <div class="step-item-circle">1</div>
@@ -17,7 +17,7 @@
       </div>
     </div>
 
-    <!-- OAuth 关联模式 -->
+    
     <div id="oauthTabs" v-show="oauthMode">
       <div class="oauth-tabs">
         <div :class="tab === 'register' ? 'oauth-tab active' : 'oauth-tab'" id="tabRegister" @click="switchTab('register')" data-i18n="app.login.register_new">注册新账号</div>
@@ -26,7 +26,7 @@
       <div class="oauth-info" id="oauthInfo" v-html="oauthInfoHtml"></div>
     </div>
 
-    <!-- ============ 注册表单 ============ -->
+    
     <form id="registerPanel" class="auth-panel" v-show="tab === 'register'" @submit.prevent="onRegisterSubmit">
       <div class="field-group">
         <label class="field-label" for="regUsername" data-i18n="app.login.username">用户名</label>
@@ -119,7 +119,7 @@
         <p class="field-error" id="regPasswordConfirmErr" role="alert" aria-live="polite"></p>
       </div>
 
-      <!-- 验证码区域（第二步） -->
+      
       <div id="regCodeArea" v-show="codeStep">
         <div class="field-group">
           <label class="field-label" for="regCode" data-i18n="app.login.verify_code">验证码</label>
@@ -159,7 +159,7 @@
       </div>
     </form>
 
-    <!-- ============ 关联已有账号表单 ============ -->
+    
     <form id="associatePanel" class="auth-panel" v-show="oauthMode && tab === 'associate'" @submit.prevent="associateAccount">
       <div class="field-group">
         <label class="field-label" for="assocIdentifier" data-i18n="app.login.account_or_email">用户名或邮箱</label>
@@ -200,7 +200,7 @@
       <button class="auth-btn" id="assocBtn" type="submit" data-i18n="app.login.associate_btn">关联并登录</button>
     </form>
 
-    <!-- ============ 成功状态 ============ -->
+    
     <div id="successPanel" v-show="success">
       <div class="auth-success">
         <div class="success-icon">
@@ -269,7 +269,6 @@ const submitLabelKey = computed(() => (emailConfigured.value && !oauthMode.value
 const submitLabelText = computed(() => t(submitLabelKey.value, emailConfigured.value ? '发送验证码' : '注册'))
 
 function stepClass(n) {
-  // 步骤指示器状态与旧页一致：1=填写信息 2=验证码
   void codeStep.value
   if (n === 1) return codeStep.value ? 'step-item done' : 'step-item active'
   return codeStep.value ? 'step-item active' : 'step-item'
@@ -283,12 +282,10 @@ function switchTab(next) {
   tab.value = next
 }
 function onRegisterSubmit() {
-  // 无邮箱模式：注册即提交（旧页把 onsubmit 换成 registerVerify）
   if (!emailConfigured.value || oauthMode.value) return registerVerify()
   return goToStep2()
 }
 
-// ============ 验证规则 ============
 const RULES = {
   regUsername: (v) => {
     if (!v) return t('app.login.err_username_required', '请输入用户名')
@@ -321,7 +318,6 @@ function onBlurValidate(fieldId) {
   Auth.blurValidate(fieldId, rule)
 }
 
-// ============ 密码强度 ============
 function onPwdInput() {
   Auth.clearErrorOnInput('regPassword')
   Auth.updatePwdStrength('regPassword', {
@@ -345,7 +341,6 @@ function onPwdInput() {
   })
 }
 
-// ============ 步骤管理 ============
 function goToStep2() {
   let valid = true
   if (!Auth.submitValidate('regUsername', RULES.regUsername)) valid = false
@@ -407,7 +402,6 @@ function resendCode() {
 }
 
 function registerVerify() {
-  // 无邮箱模式（含 OAuth 关联）跳过验证码校验；有邮箱时第二步校验
   let valid = true
   if (!Auth.submitValidate('regUsername', RULES.regUsername)) valid = false
   if (!Auth.submitValidate('regPassword', RULES.regPassword)) valid = false
@@ -464,7 +458,6 @@ function showSuccess(titleKey) {
   successTitle.value = t(titleKey, '注册成功')
   successMsg.value = t('app.login.toast_logging_in', '正在登录...')
   tab.value = 'register'
-  // 成功态覆盖表单：与旧页一致，隐藏表单/步骤/OAuth 标签
   if ($('registerPanel')) $('registerPanel').style.display = 'none'
   if ($('associatePanel')) $('associatePanel').style.display = 'none'
   if ($('stepIndicator')) $('stepIndicator').style.display = 'none'
@@ -525,9 +518,7 @@ function associateAccount() {
 }
 
 onMounted(() => {
-  // 语言包晚到/已就绪两种场景都刷一次 data-i18n（组件文案已渲染）
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
-  // 语言切换后动态文案（密码强度标签等）需要重算
   G.addEventListener && G.addEventListener('grape:langchange', () => {
     lang.value = (G.I18N && G.I18N.getLang && G.I18N.getLang()) || lang.value
     const pwdEl = $('regPassword')

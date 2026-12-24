@@ -1,4 +1,3 @@
-"""Issue #990：MySQL 命名锁复用/串行化/失败语义（假连接，不依赖真实 MySQL）。"""
 import os
 import sys
 
@@ -58,7 +57,6 @@ def _reset_lock_state():
 
 
 class _DbProxy:
-    """真实 db 的代理，只补 dedicated_connection（sqlite 连接对象不允许挂属性）。"""
 
     def __init__(self, real, factory):
         object.__setattr__(self, "_real", real)
@@ -87,12 +85,10 @@ def test_acquire_release_pairs_and_guard_released(monkeypatch):
     _install(monkeypatch, conn)
     handle, name = svc._acquire_task_token_lock("t1")
     assert handle is conn and name.startswith("grape_sess_tk_t1")
-    # 持锁期间进程内 guard 必须被占用（同一连接重入会漏释放）
     assert svc._lock_conn_state["guard"].locked()
     svc._release_task_token_lock(handle, name)
     assert any("RELEASE_LOCK" in sql for sql, _ in conn.calls)
     assert not svc._lock_conn_state["guard"].locked()
-    # 释放后可再次获取
     handle2, _ = svc._acquire_task_token_lock("t1")
     assert handle2 is conn
     svc._release_task_token_lock(handle2, name)
@@ -114,7 +110,6 @@ def test_lock_not_acquired_fails_closed_without_leaking_guard(monkeypatch):
     handle, name = svc._acquire_task_token_lock("t3")
     assert handle is None and name == ""
     assert not svc._lock_conn_state["guard"].locked()
-    # 下一轮仍可获取（guard 未被上一轮卡住）
     conn.lock_result = 1
     handle2, name2 = svc._acquire_task_token_lock("t3")
     assert handle2 is conn
@@ -139,7 +134,7 @@ def test_lock_query_error_drops_connection_and_releases_guard(monkeypatch):
 def test_broken_connection_reconnects(monkeypatch):
     first = _Conn(broken=True)
     created = _install(monkeypatch, first)
-    svc._lock_conn_state["conn"] = first          # 预置一条已断的连接
+    svc._lock_conn_state["conn"] = first
     second = _Conn()
     monkeypatch.setattr(svc, "db", _DbProxy(svc.db, lambda: (created.append(1), second)[1]))
     handle, name = svc._acquire_task_token_lock("t5")
@@ -153,7 +148,6 @@ def test_in_process_serialization_when_guard_busy(monkeypatch):
     monkeypatch.setattr(svc, "_SESSION_TOKEN_LOCK_TIMEOUT", 0.2)
     handle, name = svc._acquire_task_token_lock("t6")
     assert handle is conn
-    # 另一线程在临界区内拿不到（guard 阻塞到超时 → fail-closed，不会重复 GET_LOCK）
     blocked, blocked_name = svc._acquire_task_token_lock("t6")
     assert blocked is None and blocked_name == ""
     svc._release_task_token_lock(handle, name)

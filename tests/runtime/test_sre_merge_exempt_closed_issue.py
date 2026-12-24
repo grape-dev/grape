@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""sre 关闭态豁免（sre_merge_exempt）的行为用例。
-
-抓的是判据会错的地方：人工关单被自动化复活、已发布仍重复派发、重投双跑、
-短链场景空跑、A2A 无合入证据时被甩给发布。
-"""
 import os
 import sys
 
@@ -11,7 +5,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime import sre_merge_exempt as se  # noqa: E402
+from src.domains.runtime import sre_merge_exempt as se
 
 
 def _stub(monkeypatch, *, lifecycle=("pending_review", "", "pending_review", "qa"),
@@ -41,7 +35,6 @@ def test_human_terminal_states_are_never_revived(monkeypatch):
 
 
 def test_human_close_without_merge_autoclose_is_not_revived(monkeypatch):
-    """关单形态 + 非合入驱动（人工关单）→ 不放行。"""
     _stub(monkeypatch, merge_driven=False,
           lifecycle=("pending_review", "", "pending_review", "issue_closed"))
     assert se.allow_sre_after_close("gitcode:o/r", 7) == (False, "closed_by_human")
@@ -122,7 +115,6 @@ def test_resume_moves_the_card_through_the_single_state_transition(monkeypatch):
 
 
 def test_resume_keeps_status_when_it_is_not_resumable(monkeypatch):
-    """awaiting_input 之类有业务含义的状态：只推进阶段，状态保持原值。"""
     import src.domains.runtime.issues_center as ic
     import src.api.session_store as ss
     monkeypatch.setattr(ic, "_resume_issue_rows", lambda *a, **kw: (False, "qa", "qa"))

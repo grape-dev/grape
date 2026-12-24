@@ -1,13 +1,3 @@
-/**
- * Issue #5124 桶1：沙箱平台按钮按 MANIFEST capabilities 渲染（静态守卫）。
- *
- * 设计口径：/sandbox-platforms 返回 manifest 全量；前端按 capabilities 渲染按钮
- * （无 list_templates 不显示/禁用「扫描」），替代点击后 400。
- * 禁止以写死平台名的显示/隐藏分支替代能力判定。
- *
- * 打法学 tests/js/test_qa_i18n_no_hardcoded_zh.js：纯静态读取 Vue 源码断言，
- * 零环境依赖。附「人为造漂移必红」自检。
- */
 'use strict';
 
 const test = require('node:test');
@@ -19,7 +9,6 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const Sandbox = read('src/api/frontend/app/src/views/SandboxView.vue');
 
-// 写死平台名的判定/分派形态（不是裸平台名：模板展示 provider.platform 合法）。
 const HARDCODED_PLATFORM_BRANCH = [
   /(?:===|!==|==|!=)\s*['"](?:cubesandbox|devbox)['"]/g,
   /includes\(\s*['"](?:cubesandbox|devbox)['"]/g,

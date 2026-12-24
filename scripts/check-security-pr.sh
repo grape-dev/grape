@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# 固定安全检查命令：分支安全/密钥/轮换/迁移相关最小回归集。
-# 用法: scripts/check-security-pr.sh [base-ref]   (默认 origin/dev)
-# 说明：check_async_blocking 等存量基线门禁若失败，单独报告当前扫描值与 baseline 文件值，
-# 不把它写成「dev 既有失败 287/282」的固定口径，也不为通过放宽 baseline。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,7 +62,6 @@ run_required "security core pytest" "$PY" -m pytest -q \
   tests/api/test_security_review_fixes.py \
   tests/mgmt/test_admin_whitelist_user_crud.py
 
-# dev 基线既有门禁：单独报告，避免把基线债与分支回归混在一起。
 echo "=== baseline-aware: check_async_blocking"
 if "$PY" scripts/check_async_blocking.py >/tmp/check_async_blocking.security_pr.log 2>&1; then
   echo "[OK] check_async_blocking"

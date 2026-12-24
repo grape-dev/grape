@@ -1,19 +1,8 @@
 #!/usr/bin/env bash
-# =============================================================================
-# new-version2 一键部署脚本（服务端执行：备份 → 拉代码 → 重启 → 状态检查）
-#
-# 用法：
-#   bash deploy.sh [--mode auto|direct|queue_remote] [--no-restart]
-#
-# 注意：
-#   - 在 /opt/grape 目录下执行
-#   - 先合并发布分支到 main 再执行（或直接切到发布分支）
-#   - 本脚本不含任何密码；SSH 交互由你手动完成
-# =============================================================================
 set -euo pipefail
 
 APP_DIR="/opt/grape"
-MODE="auto"          # 默认 auto（按绑定宿主推导 direct/queue_remote）；发布后可按需强制 direct/queue_remote
+MODE="auto"
 RESTART="yes"
 
 for arg in "$@"; do
@@ -53,7 +42,6 @@ echo "=== [3/6] 拉取代码 ==="
 git pull origin "$(git branch --show-current)"
 
 echo "=== [4/6] 设置执行模式（写入 systemd 环境） ==="
-# 用 drop-in 覆盖默认 direct；如已有则更新
 DROP="/etc/systemd/system/grape.service.d"
 mkdir -p "$DROP"
 cat > "$DROP/execmode.conf" <<EOF

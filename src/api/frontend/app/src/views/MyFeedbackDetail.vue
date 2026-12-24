@@ -28,7 +28,7 @@
               statusLabel(item.status)
             }}</span>
           </div>
-          <!-- Issue #673：反馈转换成的 Issue 链接 + 处理进度 -->
+          
           <div>
             <span class="mfd__label">{{ t('field_issue') }}</span>
             <template v-if="item.issue_url || item.issue_id">
@@ -57,7 +57,7 @@
             <span class="mfd__label">{{ t('field_updated_at') }}</span>
             {{ fmtTime(item.updated_at, 19) }}
           </div>
-          <!-- Issue #4588：客户端上下文（渠道 / 系统 / 插件版本）；旧反馈三者为空不渲染 -->
+          
           <template v-if="item.client_channel || item.client_os || item.plugin_version">
             <div>
               <span class="mfd__label">{{ t('field_channel') }}</span>
@@ -141,7 +141,6 @@ function statusLabel(st) {
   }
   return map[st] || st
 }
-// Issue #5216：关联 Issue 实时状态，形如 "coding / processing"，缺省一段则只显示另一段
 function issueStateLabel(it) {
   return [it.issue_stage, it.issue_status].filter(Boolean).join(' / ')
 }
@@ -262,7 +261,6 @@ onMounted(function () {
 .mfd__status.st-closed {
   color: var(--c-text-3);
 }
-/* Issue #5216：resolved 但关联 Issue 未终态 → 待验证 */
 .mfd__verify {
   font-size: 11px;
   font-weight: 600;
@@ -290,7 +288,6 @@ onMounted(function () {
   display: inline-block;
   min-width: 60px;
 }
-/* Issue #673：关联 Issue 链接与处理进度 */
 .mfd__issue {
   color: var(--c-accent, #0071e3);
   font-weight: 600;

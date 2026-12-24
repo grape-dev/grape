@@ -1,11 +1,3 @@
-/*
- * Issue #978 — 技能选择唯一键（同名三档不再互相覆盖，源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy dashboard.js；Vue 迁移后为 skillKeyOf。
- *   1. 唯一键：skill_id 优先，回退 scope:skill_name
- *   2. 选中态比对用唯一键（不是 name）
- *   3. 选择回填按唯一键命中缓存（同名不同 scope 不串）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

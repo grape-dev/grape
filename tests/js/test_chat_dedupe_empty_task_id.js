@@ -1,19 +1,3 @@
-/*
- * Chat message dedupe must not fold agent messages that carry no task_id.
- *
- * The backend normalizes a NULL task_id to an empty string, so session-synced
- * Issue comments, task assignment cards and approval notices all arrive with
- * task_id === "". The dedupe helper keeps only the latest agent message per
- * task_id, therefore comparing against null was not enough: every message with
- * an empty task_id collapsed into one, leaving a single agent bubble per
- * conversation.
- *
- * Guarded here:
- *   1. the source no longer tests `m.task_id != null`
- *   2. messages with task_id === "" are all kept, in order
- *   3. messages of one real round (same non-empty task_id) still collapse to
- *      the latest one, so the duplicate-bubble protection keeps working
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

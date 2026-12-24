@@ -1,14 +1,3 @@
-"""Issue #5370 direct 收尾路径「拒绝写 + 零产出」门禁回归（PR #2879 QA 整改）。
-
-覆盖（QA 双轨报告 CS5-16 / CS3-08 整改项）：
-- direct 路径（direct_executor._execute_agent_inner）与 worker 侧同口径：codearts
-  引擎输出含拒绝写标记 + 工作区无 git 改动/commit → 改判 failed +
-  CODEARTS_WRITE_DENIED 结构化错误码；
-- PR 订阅任务（``_pr_sub_pr_number`` 置位）豁免——与 #4440 门禁同口径：
-  该类任务只回帖交付、工作区天然不产生 commit，不得按「零产出」误判 failed；
-- git 探测失败（git 缺失/超时）不降级、不误归因（第三态回归，见
-  test_issue_5370_write_denied.py 的 detect 级用例）。
-"""
 import os
 import subprocess
 import sys
@@ -23,15 +12,14 @@ SRC = os.path.join(ROOT, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.db_setup import init_database  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 init_database()
 
 REPO = "gitcode:i5370/dev-repo"
 TASK = "t_i5370_direct"
 SEQ = 95370
-# 非核实清单 skill：让 #4440 门禁 applies=False 放行，单独验证 #5370 门禁
 PLAIN_SKILL = "plain-coding"
 
 
@@ -49,12 +37,6 @@ def _seed_direct_task():
 
 
 def _clean_git_ws(tmp_path):
-    """干净 git 工作区（零产出形态）：HEAD 被 origin 覆盖、status 干净。
-
-    - 提交一个忽略 lease 产物的 .gitignore（执行链会在 ws 写
-      .grape-workspace-lease.json，真实 worktree 由仓内 .gitignore 兜住）；
-    - update-ref origin/main → HEAD 非「未推送 commit」（同 _init_repo 口径）。
-    """
     ws = tmp_path / "ws"
     ws.mkdir()
     for args in (["git", "init", "-q", "-b", "main", str(ws)],
@@ -64,7 +46,6 @@ def _clean_git_ws(tmp_path):
     (ws / ".gitignore").write_text(
         ".grape-workspace-lease.json\n.skills/\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(ws), "add", ".gitignore"], check=True, timeout=30)
-    # init commit 时间戳拨回过去：HEAD commit 不得落进「本次执行窗口 ±60s 钟差容差」
     subprocess.run(["git", "-C", str(ws), "commit", "-q", "-m", "init"],
                    check=True, timeout=30,
                    env={**os.environ, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
@@ -76,7 +57,6 @@ def _clean_git_ws(tmp_path):
 
 @pytest.fixture()
 def _direct_env(monkeypatch, tmp_path):
-    """裁剪版 direct harness（同 test_issue_4440_delivery_verify 的 _direct_env 形态）。"""
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.engine.executor as executor_mod
@@ -96,7 +76,6 @@ def _direct_env(monkeypatch, tmp_path):
     recorded_errors = []
 
     monkeypatch.setattr(repogit, "ensure_issue_worktree", lambda *a, **k: str(ws))
-    # AGENTS.md 修复链会往 ws 写未跟踪文件 → 污染「零产出」判据，须屏蔽
     monkeypatch.setattr(repogit, "ensure_agents_md_present",
                         lambda ws, source_dirs=(), token="": {})
     monkeypatch.setattr(ep, "get_agent_workdir", lambda *a, **k: str(ws))
@@ -174,7 +153,6 @@ def _run_direct(pr_sub=None):
 
 class TestDirectWriteDeniedGate:
     def test_marker_and_clean_ws_demote_to_failed(self, _direct_env):
-        """拒绝写标记 + 零产出工作区 → direct 同 worker 口径改判 failed。"""
         _run_direct()
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "failed", "拒绝写 + 零产出不得记为纯成功"
@@ -184,10 +162,6 @@ class TestDirectWriteDeniedGate:
         assert not _direct_env["advances"], "改判 failed 后不得触发自动推进"
 
     def test_pr_subscription_exempt_same_as_4440(self, _direct_env):
-        """PR 订阅任务豁免（PR #2879 QA CS5-16）：与 #4440 门禁同口径。
-
-        该类任务只回帖交付、工作区天然不产生 commit——按「零产出」判会误杀。
-        """
         _run_direct(pr_sub=2025)
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "completed", "PR 订阅任务不得被零产出门禁误判 failed"

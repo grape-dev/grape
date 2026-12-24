@@ -1,4 +1,3 @@
-"""Issue #3928：认领闸门按后端健康态收紧（正常/unknown 零回归）。"""
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -110,7 +109,6 @@ def test_claim_by_tag_skips_unavailable_runtime_and_other_instance_can_claim():
     finally:
         _cleanup(cid)
 
-# ── QA 复审 R1：degraded 短冷却 + 半开（不再等 600s 探活） ─────
 
 def _runtime_row(rid):
     with db_lock:
@@ -206,7 +204,6 @@ def test_degraded_repeat_observation_backs_off_with_cap():
         _cleanup(cid)
 
 
-# ── QA 复审 R2：派发候选 / 池可达性与认领闸门同尺 ─────────────
 
 def test_dispatch_candidates_skip_backend_blocked_engine():
     cid = _insert_credential()
@@ -243,7 +240,6 @@ def test_pool_reachability_uses_backend_gate():
 
 
 def test_degraded_after_cooldown_reaches_half_open_claim():
-    """R1 端到端：degraded 短冷却结束后必须能真正认领一次（否则半开通道形同虚设）。"""
     cid = _insert_credential()
     rid = _insert_runtime_full(cid, "codearts-cred0", backend_status="degraded",
                                until=(datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),

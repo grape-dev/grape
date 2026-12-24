@@ -1,13 +1,3 @@
-"""chat_conversations 软删除列（迁移 202612230001，Issue #7374）。
-
-- ``deleted_at``：删除时刻（NULL = 存活；列表查询据此过滤已删行）。
-- ``deleted_by``：操作人 user_id（审计留痕）。
-
-新装库由 ``src/domains/runtime/schema_ddl._CHAT_CONVERSATIONS_DDL`` 直接带列；
-存量库靠本登记式迁移补列。补列失败向上抛（不盖章、下次启动重试），``post_check``
-断言 ``TABLE_COLUMNS`` 中的列均在位才盖章。chat_conversations 归 runtime owner 域，
-非 owner 库跳过不盖章。幂等：``_ensure_column`` 先探列，可重复执行。
-"""
 from __future__ import annotations
 
 TABLE_COLUMNS = (
@@ -26,7 +16,6 @@ def _db_setup():
 
 
 def add_chat_conversation_soft_delete_columns(conn=None) -> None:
-    """幂等补 chat_conversations 的 deleted_at / deleted_by 列。"""
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
@@ -43,7 +32,6 @@ def add_chat_conversation_soft_delete_columns(conn=None) -> None:
 
 
 def verify_chat_conversation_soft_delete_columns(conn=None) -> None:
-    """后置校验：owner 基表的登记列均在位才盖章。"""
     from src.kernel.config import log
     from src.kernel.ddl_safety import table_columns
     from src.kernel.session_manager import db

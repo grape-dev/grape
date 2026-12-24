@@ -1,7 +1,3 @@
-"""唯一 job 队列/事件表迁移：旧表数据 → worker_jobs / worker_job_events → DROP。
-
-并入 worker_job_perf_ops（索引迁移 / 保留期 purge 挂点 / 模板 job LIMIT）与
-admin_global_workers_sql_budget（列表批量查询一致 + SQL 条数预算）。"""
 from __future__ import annotations
 
 import json
@@ -10,7 +6,6 @@ import sqlite3
 
 import pytest
 
-# 合并导入（来自并入的同族测试文件）
 import inspect
 
 import uuid
@@ -78,7 +73,6 @@ CREATE TABLE grape_t_sandbox_probe_claim_rate (
 )
 """
 
-# 旧 provider_workers 没有能力三列，worker_core 必须补列。
 PROVIDER_WORKERS_DDL = """
 CREATE TABLE grape_t_sandbox_provider_workers (
     provider_id TEXT NOT NULL,
@@ -187,7 +181,6 @@ def test_backfill_preserves_ids_status_counts_and_results(legacy_db):
     jobs = _rows(legacy_db, "SELECT id FROM grape_t_sandbox_worker_job_events ORDER BY id")
     assert jobs == [("ev-1",), ("ev-2",), ("ev-3",)]
 
-    # 旧限速表数据不迁移（窗口极短），且不产生 provider_workers 限速列。
     assert _rows(legacy_db, "SELECT COUNT(*) FROM grape_t_sandbox_probe_claim_rate") == [(1,)]
 
 
@@ -252,9 +245,6 @@ def test_parity_mismatch_refuses_drop(legacy_db, tmp_path):
     assert set(ret.LEGACY_TABLES).issubset(names)
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_worker_job_perf_ops.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 ADMIN = {"id": 9, "username": "perf-admin", "token_type": "admin"}
 
@@ -342,9 +332,6 @@ def test_migration_registered_and_indexes_present():
     counts = Counter(versions)
     assert counts["202612230004"] == 1, "本分支迁移号必须唯一"
 
-    # 「相对 dev 不新增撞号」口径：只豁免两组已知存量撞号，且每组不得超过 2 条。
-    # 存量组再增一条 = 本分支又往老号段塞了迁移（新增撞号），必须红；后续把撞号
-    # renumber 掉（降到 0/1 条）是合法收敛，不在这里拦。
     for version, reason in KNOWN_BASELINE_COLLISIONS.items():
         assert counts[version] <= 2, (
             f"{version} 撞号条数超过 dev 基线（{counts[version]} 条）：{reason}\n"
@@ -353,7 +340,6 @@ def test_migration_registered_and_indexes_present():
                   if c > 1 and v not in KNOWN_BASELINE_COLLISIONS}
     assert not unexpected, f"新增迁移号撞号（不在 baseline 豁免内）：{unexpected}"
 
-    # 本分支新增 5 条迁移号唯一，且不与 runtime 迁移 202612230003 冲突。
     for version in BRANCH_MIGRATION_VERSIONS:
         assert counts[version] == 1, f"本分支迁移号 {version} 必须唯一"
     assert counts["202612230003"] == 1, "runtime 迁移号 202612230003 不得被本分支占用"
@@ -363,7 +349,7 @@ def test_migration_registered_and_indexes_present():
     )
     assert MIGRATION["version"] == "202612230004"
     ensure_worker_core_schema()
-    ensure_worker_core_schema()  # 幂等重跑
+    ensure_worker_core_schema()
     verify_worker_core_schema()
     for name, table, _ddl in INDEXES:
         rows = db.cursor().execute(f"PRAGMA index_list({table})").fetchall() or []
@@ -432,8 +418,6 @@ def test_template_list_jobs_query_has_limit(monkeypatch):
 
     monkeypatch.setattr(db_registry, "cursor_for", counting)
 
-    # admin_list_templates 的 worker_jobs 附加信息走 session_manager.db（历史直连），
-    # 不在 db_registry 上；同样包一层计数游标，否则断言看不到这条 SQL。
     from src.kernel import session_manager as sm
 
     class _Db:
@@ -483,9 +467,6 @@ def test_template_list_jobs_query_has_limit(monkeypatch):
             c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
             db.commit()
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_admin_global_workers_sql_budget.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _now_budget():
     return datetime.now(timezone.utc).isoformat()
@@ -570,11 +551,6 @@ def _mk_sandbox(pid, live=True, task_id=""):
 
 
 def _ensure_system_llm_table():
-    """测试库可能没建系统 LLM 表：补齐并放一条 common 凭据。
-
-    ``system_llm_configured_engine_types`` 是批量读；表不存在时列表会降级为
-    逐 Provider 查询（那个失败路径不该混进 SQL 预算口径）。
-    """
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -610,7 +586,6 @@ class _CountingCursor:
         self._sink = sink
 
     def execute(self, sql, params=None):
-        # 参数一并记录：可见性断言要能证明「不可见 Provider 没进任何 SQL 参数」。
         self._sink.append(" ".join(str(sql).split()) + " || " + repr(params))
         if params is None:
             return self._inner.execute(sql)
@@ -626,7 +601,6 @@ class _CountingCursor:
 
 @contextlib.contextmanager
 def _sql_counter(monkeypatch):
-    """统计经过 db_registry 的 SQL 条数（单库/测试拓扑下所有域读都走它）。"""
     from src.kernel import db_registry
 
     sink: list[str] = []
@@ -641,8 +615,6 @@ def _sql_counter(monkeypatch):
 
     @contextlib.contextmanager
     def counting_read_cursor_for(domain):
-        # 单库拓扑下 read_cursor_for 内部回落 cursor_for；不临时还原会重复计数
-        # （同一条查询被内外两层包装各记一次）。
         patched = db_registry.cursor_for
         db_registry.cursor_for = real_cursor_for
         try:
@@ -674,7 +646,6 @@ def test_sql_budget_and_bulk_parity(monkeypatch):
         p_global2 = _mk_provider_budget(primary=g2)
         p_user = _mk_provider_budget(primary=u1)
         pids = [p_global, p_global2, p_user]
-        # credential_id 在 provider_workers 上唯一（一个凭据只绑一个 Provider）。
         g3, _ = _mk_cred_budget(scope="global")
         global_cids.append(g3)
         _bind(p_global, g1, "primary")
@@ -687,7 +658,6 @@ def test_sql_budget_and_bulk_parity(monkeypatch):
         _mk_sandbox(p_global2, live=True)
         _mk_sandbox(p_global2, live=False)
 
-        # ── 批量原语 vs 旧逐项实现 ──────────────────────────────────────
         from src.kernel.db_registry import cursor_for
         from src.domains.mgmt import provider_credential_ref as repo
         from src.domains.contracts.runtime_credentials_contract import (
@@ -708,9 +678,8 @@ def test_sql_budget_and_bulk_parity(monkeypatch):
         caps = cloud_sandboxes_capacity_counts(pids)
         for pid in pids:
             assert caps[pid] == cloud_sandboxes_capacity_count([pid]), pid
-        assert caps[p_global2] == 1  # killed 行不计活
+        assert caps[p_global2] == 1
 
-        # ── SQL 条数 ≤ 15 ───────────────────────────────────────────────
         from src.domains.mgmt.admin.global_workers_routes import admin_list_sandbox_inventory
         with _sql_counter(monkeypatch) as sink:
             data = admin_list_sandbox_inventory(admin=ADMIN)
@@ -718,25 +687,16 @@ def test_sql_budget_and_bulk_parity(monkeypatch):
         assert len(sink) <= 15, f"SQL count={len(sink)}: {sink}"
         ids = {p["provider_id"] for p in data["providers"]}
         assert p_global in ids and p_global2 in ids
-        # 可见性前置：user-scope Provider 不在管理面，也不该进入容量批量参数
         assert p_user not in ids
-        # 可见性判定本身必须一次读全（scope/绑定），所以不可见 Provider 的 id 会
-        # 出现在前置批量查询里；要保证的是它不触发任何**运行时**读（容量/模板/
-        # 执行器/能力证据/系统 LLM）。
         _runtime_sql = [s for s in sink
                         if any(t in s for t in (
                             "grape_t_cloud_sandboxes", "agent_runtimes",
                             "grape_t_sandbox_templates", "grape_t_sandbox_worker_jobs",
                             "grape_t_system_llm_credentials"))]
-        # 口径按本文档字符串：不可见 Provider 自己的 id / 凭据 id 不得出现在任何
-        # 运行时读里（可见 Provider 的容量/模板/作业批量读本来就会命中这些表，故
-        # 不能断言「一条运行时 SQL 都没有」——「零运行时读」的极端形态由
-        # test_visibility_filter_runs_before_capacity 覆盖）。
         _leaks = [s for s in _runtime_sql
                   if p_user in s or (f"({u1}" in s) or (f", {u1}" in s)
                   or (f", {u1})" in s) or (f" {u1}," in s)]
         assert not _leaks, _leaks
-        # 容量/凭据仍按 visible Provider 生效
         row = next(p for p in data["providers"] if p["provider_id"] == p_global2)
         assert row["active_sandboxes"] == 1
         assert {w["credential_id"] for w in row["workers"]} == {g2}
@@ -747,7 +707,6 @@ def test_sql_budget_and_bulk_parity(monkeypatch):
 
 
 def test_visibility_filter_runs_before_capacity(monkeypatch):
-    """不可见 Provider 不产生容量/执行器读：只给它建 user-scope 凭据。"""
     pids, cids = [], []
     try:
         u1, _ = _mk_cred_budget(scope="user", owner="user-b")
@@ -759,7 +718,6 @@ def test_visibility_filter_runs_before_capacity(monkeypatch):
         with _sql_counter(monkeypatch) as sink:
             data = admin_list_sandbox_inventory(admin=ADMIN)
         assert p_user not in {p["provider_id"] for p in data["providers"]}
-        # 过滤前置后：容量批量不再以该 Provider 为参数（没有可见 Provider 时更不该扫）
         assert not any("grape_t_cloud_sandboxes" in s for s in sink)
         assert not any("agent_runtimes" in s for s in sink)
     finally:

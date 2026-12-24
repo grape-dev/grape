@@ -1,17 +1,3 @@
-"""P2-4 沙箱审计查询 + P2-5 白名单管理 API（router prefix `/admin/sandbox`）。
-
-P2-4：审计查询
-- GET /admin/sandbox/audit/{task_id} — 查询沙箱审计记录
-- GET /admin/sandbox/audit/{task_id}/alerts — 查询告警
-- GET /admin/sandbox/external-api-audit/{task_id} — 查询外部 API 审计
-
-P2-5：白名单管理
-- GET/POST /admin/sandbox/whitelist，PUT/DELETE /admin/sandbox/whitelist/{rule_id}
-- GET/POST /admin/sandbox/paths，PUT/DELETE /admin/sandbox/paths/{path_id}
-- GET /admin/sandbox/config，PUT /admin/sandbox/config/{config_id}
-
-鉴权：require_no_session_token_or_admin（禁止 session token；允许 API Key / JWT，管理台 token_type=admin 或平台管理员放行）。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -27,7 +13,6 @@ router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 
 def _require_admin(user: dict):
-    """校验 admin 权限：管理台 JWT（token_type=admin）、平台管理员标记或 admin_accounts.is_super。"""
     if (user.get("is_admin") or user.get("is_platform_admin")
             or str(user.get("token_type") or "") == "admin"):
         return
@@ -49,25 +34,16 @@ def _require_admin(user: dict):
         pass
     raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
 
-# task_id 正则——防路径穿越
 _TASK_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 
 
 def _validate_task_id(task_id: str) -> None:
-    """校验 task_id 格式——防路径穿越。"""
     if not _TASK_ID_PATTERN.match(task_id):
         raise HTTPException(status_code=400, detail="Invalid task_id format")
 
 
 def _audit_events(request: Request, state_attr: str, readonly_query, label: str,
                   task_id: str) -> list:
-    """审计记录取用——app.state 优先（同进程已注入），缺失回退跨域只读查询。
-
-    mgmt 进程不初始化沙箱组件（init_sandbox_components 会建 runtime 属主表），只按
-    写侧发布的路径事实读 JSONL。取不到或读不了都不折成 200/total=0：路径未发布
-    （path_unpublished）与日志不可读（log_unreadable）各带独立 reason 返回 JSON 503，
-    否则「读不到」会被读成「该任务无审计事件」。
-    """
     audit = getattr(request.app.state, state_attr, None)
     if audit is not None:
         return audit.get_events_by_task(task_id)
@@ -85,21 +61,18 @@ def _audit_events(request: Request, state_attr: str, readonly_query, label: str,
 
 
 def _sandbox_audit_events(request: Request, task_id: str) -> list:
-    """沙箱审计记录：app.state 优先，回退 runtime 只读查询。"""
     from src.domains.runtime.public import readonly_sandbox_audit_events
     return _audit_events(
         request, "sandbox_audit", readonly_sandbox_audit_events, "Sandbox audit", task_id)
 
 
 def _external_api_audit_events(request: Request, task_id: str) -> list:
-    """外部 API 审计记录：app.state 优先，回退 runtime 只读查询。"""
     from src.domains.runtime.public import readonly_external_api_audit_events
     return _audit_events(
         request, "external_api_audit", readonly_external_api_audit_events,
         "External API audit", task_id)
 
 
-# ===== P2-4: 审计查询 =====
 
 @router.get("/audit/{task_id}", operation_id="sandbox_audit_query")
 def query_sandbox_audit(
@@ -112,7 +85,6 @@ def query_sandbox_audit(
     """查询某任务的沙箱审计记录。"""
     _validate_task_id(task_id)
     events = _sandbox_audit_events(request, task_id)
-    # 分页
     total = len(events)
     page = events[:limit]
     return {"total": total, "events": page, "has_more": total > limit}
@@ -151,10 +123,8 @@ def query_external_api_audit(
     return {"total": total, "events": page, "has_more": total > limit}
 
 
-# ===== P2-5: 白名单管理 =====
 
 class WhitelistBody(BaseModel):
-    """五维白名单规则 body。"""
     backend_name: str
     domain: str
     method: str
@@ -164,14 +134,12 @@ class WhitelistBody(BaseModel):
 
 
 class PathsBody(BaseModel):
-    """文件系统路径 body。"""
     backend_name: str
     path: str
     access: str = "ro"
 
 
 class ConfigBody(BaseModel):
-    """沙箱配置 body。"""
     sandbox_mode: str = "required"
     degrade_policy: str = "compatible"
 
@@ -189,16 +157,11 @@ def _get_db():
 
 
 def _admin_write_audit(request: Request, user: dict, event_type: str, detail: dict) -> None:
-    """管理面写路由审计（arch-guard F7/C3）：谁/何时/改了什么标识。
-
-    detail 只记标识与前后语义（backend/rule_id 等），不落敏感值。
-    """
     from src.domains.mgmt.auth import audit as auth_audit
     ip = request.client.host if request and request.client else ""
     auth_audit.log_audit(event_type, operator_id=user.get("id") or 0, ip=ip, detail=detail)
 
 
-# --- 五维白名单 CRUD ---
 
 @router.get("/whitelist", operation_id="sandbox_whitelist_list")
 def list_whitelist(
@@ -243,7 +206,6 @@ def create_whitelist(
         raise HTTPException(status_code=400, detail=f"Invalid method: {body.method}")
     if scheme not in _VALID_SCHEMES:
         raise HTTPException(status_code=400, detail=f"Invalid scheme: {body.scheme}")
-    # scheme-port 一致性校验：https 应配 443，http 应配 80（其他端口允许但告警）
     default_port = 443 if scheme == "https" else 80
     port = body.port or default_port
 
@@ -261,7 +223,6 @@ def create_whitelist(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
 
-    # 失效缓存
     from src.domains.runtime.public import invalidate_cache
     invalidate_cache(body.backend_name)
     from src.domains.runtime.public import refresh_whitelist_cache
@@ -351,7 +312,6 @@ def delete_whitelist(
     return {"status": "ok"}
 
 
-# --- 文件系统路径 CRUD ---
 
 @router.get("/paths", operation_id="sandbox_paths_list")
 def list_paths(
@@ -464,7 +424,6 @@ def delete_paths(
     return {"status": "ok"}
 
 
-# --- 沙箱配置 ---
 
 @router.get("/config", operation_id="sandbox_config_list")
 def list_config(

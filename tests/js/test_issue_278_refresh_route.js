@@ -1,21 +1,8 @@
-/*
- * Issue #278 回归测试：刷新后保持当前页面路由
- *
- * 运行：node tests/js/test_issue_278_refresh_route.js
- *
- * 验证点：
- *   1. renderReposFromData 在 hash 指向有效子页面时导航到该页（而非无条件跳 dash）
- *   2. renderReposFromData 在无 hash 时回退默认 dash
- *   3. renderReposFromData 在 hash 指向无效视图时回退 dash
- *   4. renderReposFromData 带 param 的 hash 路由正确恢复（如 #event/123）
- *   5. init() 在 _currentView 已设时跳过重复 hash 导航（避免二次渲染）
- */
 
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 
-// ── 极简 DOM mock（仅覆盖 app.js 用到的 API）──
 function makeDom() {
   const store = {};
   const elements = {};
@@ -28,7 +15,6 @@ function makeDom() {
       innerHTML: '',
       textContent: '',
       value: '',
-      // F5 刷新守卫读 repoSelect.options.length（app.js nav:1617）——mock 需带 options
       options: [],
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -56,7 +42,6 @@ function makeDom() {
   return { dom, elements, localStorage };
 }
 
-// ── 加载 app.js 源码 ──
 const appJsPath = path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js');
 const src = fs.readFileSync(appJsPath, 'utf8');
 
@@ -91,10 +76,6 @@ function loadApp(dom, localStorage, opts, sessionStore) {
   var API = { get: () => Promise.resolve({repos:[]}), post: () => Promise.resolve({}), scheduleProactiveRefresh: () => {} };
   var I18N = { t: (k) => k, getLang: () => 'zh' };
   var console_ = { log:()=>{}, error:()=>{}, warn:()=>{} };
-  // 本地版 app.js（Issue #231）将 currentRepo 存于 sessionStorage——远程测试未 mock，
-  // 此处补独立 store，使该测试兼容本地代码
-  //（2026-10-28 修正：mock 一直在场但用例把 currentRepo 写进 localStorage，
-  //  与实现漂移导致 7 用例全红——统一改写/读 sessionStorage）
   var sessionStorageMock = sessionStore || makeSessionStore();
 
   var sandbox = {
@@ -112,7 +93,6 @@ function loadApp(dom, localStorage, opts, sessionStore) {
     URLSearchParams,
     CustomEvent: function(){},
     AbortController: function(){ this.abort=()=>{}; this.signal={}; },
-    // 外部渲染函数 mock（定义在其他 JS 文件，app.js nav() 会调用）
     renderSceneDetailLocal: function(){},
     renderSceneDetail: function(){},
     renderSceneMarket: function(){},
@@ -125,7 +105,6 @@ function loadApp(dom, localStorage, opts, sessionStore) {
   var fn = new Function(...keys, src + '\n; return (typeof app !== "undefined") ? app : null;');
   var app = fn(...vals);
 
-  // 包装 app.nav 以记录调用
   if (app && app.nav) {
     var origNav = app.nav;
     app.nav = function(view, param) {
@@ -145,7 +124,6 @@ function test(name, fn) {
 
 console.log('Issue #278: 刷新后保持当前页面路由 — 回归测试\n');
 
-// ─── 测试 1：hash 指向有效子页面 → 导航到该页，不跳 dash ───
 test('renderReposFromData: hash=#coding → 导航到 coding（非 dash）', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -155,7 +133,6 @@ test('renderReposFromData: hash=#coding → 导航到 coding（非 dash）', () 
     ts: Date.now()
   }));
   var { app, window: win, navLog } = loadApp(dom, ls, { hash: '#coding' }, ss);
-  // _currentView 为空 → loadRepos cachedRepos 路径走 renderReposFromData
   app.loadRepos(false);
 
   assert.strictEqual(win._currentView, 'coding',
@@ -164,7 +141,6 @@ test('renderReposFromData: hash=#coding → 导航到 coding（非 dash）', () 
     'hash 应保持 #coding 不被覆写为 #dash，实际为 ' + win.location.hash);
 });
 
-// ─── 测试 2：无 hash → 回退默认 dash ───
 test('renderReposFromData: 无 hash → 回退默认 dash', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -180,7 +156,6 @@ test('renderReposFromData: 无 hash → 回退默认 dash', () => {
     '无 hash 时应回退 dash，实际为 ' + win._currentView);
 });
 
-// ─── 测试 3：hash 指向无效视图 → 回退 dash ───
 test('renderReposFromData: hash=#invalidview → 回退 dash', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -196,7 +171,6 @@ test('renderReposFromData: hash=#invalidview → 回退 dash', () => {
     'hash=#invalidview 时应回退 dash，实际为 ' + win._currentView);
 });
 
-// ─── 测试 4：带 param 的 hash 路由正确恢复 ───
 test('renderReposFromData: hash=#event/123 → 导航到 event，param=123', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -214,7 +188,6 @@ test('renderReposFromData: hash=#event/123 → 导航到 event，param=123', () 
     '_currentParam 应为 123，实际为 ' + win._currentParam);
 });
 
-// ─── 测试 5：_currentView 已设时 init 不重复导航 ───
 test('init: _currentView 已设 → 跳过重复 hash 导航', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -227,13 +200,10 @@ test('init: _currentView 已设 → 跳过重复 hash 导航', () => {
   ls.setItem('app_cache_ver', '32');
   var { app, window: win, navLog } = loadApp(dom, ls, { hash: '#coding' }, ss);
 
-  // 模拟 renderReposFromData 已通过 loadRepos 恢复了路由
-  // （cachedRepos 同步路径 → renderReposFromData → nav('coding') → _currentView='coding'）
   app.loadRepos(false);
   var navCountAfterLoad = navLog.length;
   assert.strictEqual(win._currentView, 'coding', 'loadRepos 后 _currentView 应为 coding');
 
-  // 调用 init()：此时 _currentView 已设，应跳过重复 hash 导航
   app.init();
   assert.strictEqual(navLog.length, navCountAfterLoad,
     'init() 在 _currentView 已设时不应再调用 nav，实际多调了 ' + (navLog.length - navCountAfterLoad) + ' 次');
@@ -241,7 +211,6 @@ test('init: _currentView 已设 → 跳过重复 hash 导航', () => {
     'init() 后 _currentView 应仍为 coding，实际为 ' + win._currentView);
 });
 
-// ─── 测试 6：刷新场景端到端——hash 不被覆写 ───
 test('场景: 用户在 coding 页刷新 → URL hash 保持 #coding 不变为 #dash', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -252,17 +221,14 @@ test('场景: 用户在 coding 页刷新 → URL hash 保持 #coding 不变为 #
   }));
   var { app, window: win, navLog } = loadApp(dom, ls, { hash: '#coding' }, ss);
 
-  // 刷新触发 loadRepos（cachedRepos 同步路径）
   app.loadRepos(false);
 
-  // hash 应仍为 #coding（不被 replaceState 改为 #dash）
   assert.strictEqual(win.location.hash, '#coding',
     '刷新后 hash 应保持 #coding，实际为 ' + win.location.hash);
   assert.strictEqual(win._currentView, 'coding',
     '刷新后 _currentView 应为 coding，实际为 ' + win._currentView);
 });
 
-// ─── 测试 7：不在 VIEWS 数组但在 nav() 中有渲染分支的视图也能恢复 ───
 test('renderReposFromData: hash=#scene-detail-local/abc → 导航到 scene-detail-local', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();
@@ -277,7 +243,6 @@ test('renderReposFromData: hash=#scene-detail-local/abc → 导航到 scene-deta
     'hash=#scene-detail-local/abc 时 _currentView 应为 scene-detail-local，实际为 ' + win._currentView);
 });
 
-// ─── 回归：Issue #82 原有行为不受影响 ───
 test('回归 #82: currentRepo 存在但不在列表中 → 保留用户选择不覆写', () => {
   var { dom, localStorage: ls } = makeDom();
   var ss = makeSessionStore();

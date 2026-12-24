@@ -1,6 +1,3 @@
-/*
- * 权限页 helpers/useKeyAdmin：分组纯函数与批量接口接线断言。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

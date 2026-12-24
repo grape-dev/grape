@@ -1,15 +1,3 @@
-/*
- * Issue #4240 Agent 事件统计卡与总量口径（前端回归）
- *
- * 运行：node tests/js/test_issue_4240_event_stats.js
- *
- * 验证点：
- *   T1 状态集合单一来源：模板 v-for 渲染五张状态卡，不再重复写五段硬编码
- *   T2 totalEvents = 五状态之和；未知状态不计入状态卡
- *   T3 rawTotal：raw=0 保留 0；raw 缺省/null 回退 totalEvents
- *   T4 窄屏：.ag__stats 允许换行
- *   T5 zh/en 词条齐平（pending/completed/running/failed/cancelled/raw_total）
- */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
@@ -29,7 +17,6 @@ const en = JSON.parse(
 
 const STATUSES = ['pending', 'completed', 'running', 'failed', 'cancelled'];
 
-// 截取统计口径 computed 片段，用 computed 桩件真实执行取值逻辑
 const statsStart = script.indexOf('const es = computed(function () {');
 const statsEnd = script.indexOf('const highlightId = computed');
 const statsSrc = statsStart >= 0 && statsEnd > statsStart ? script.slice(statsStart, statsEnd) : '';
@@ -68,7 +55,6 @@ test('T1 模板 v-for 状态卡 + 仅一张总量卡', () => {
   assert.ok(/v-for="card in statusCards"/.test(tpl), '状态卡未走 v-for');
   assert.ok(/:key="card.key"/.test(tpl), '状态卡缺 :key');
   assert.ok(/t\('agents\.event\.' \+ card\.key\)/.test(tpl), '状态卡未用动态词条');
-  // 模板只应有「总量卡 + v-for 状态卡」两个 .ag__st，不得再逐个硬编码状态卡
   const cardCount = (tpl.match(/class="ag__st"/g) || []).length;
   assert.strictEqual(cardCount, 2, '状态卡数量异常（应为总量卡 + v-for 一份）: ' + cardCount);
   STATUSES.forEach((s) => {

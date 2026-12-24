@@ -1,11 +1,3 @@
-"""Issue #6708：opencode 共享状态库保留/回收与失败显式上报。
-
-覆盖 Spec 验收：
-- 按保留窗口回收过期会话及其子表（message/session_message/part/...），保留最近会话；
-- 回收前备份，回收后 VACUUM/checkpoint，integrity 校验通过；
-- 库体超阈值触发回收，阈值内不动；
-- 回收失败返回结构化 reason（不抛、不静默），并有失败计数指标。
-"""
 import os
 import sqlite3
 

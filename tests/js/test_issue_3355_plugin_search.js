@@ -1,12 +1,3 @@
-/*
- * Issue #3355 — 切片4：搜索接 /api/plugins/search（P3-2）+ 坏 zip 错误容错降级
- *
- * Seam（用户可见行为）：
- *   搜索输入防抖 300ms 走 GET /api/plugins/search?q=（Network 可验）；
- *   空 q 回落列表接口；搜索命中/异常回落列表 ?q=；结果行展示 match_reason；
- *   点击搜索结果可打开详情抽屉。坏 zip 仅返回 {code,message}（缺五项结构化
- *   字段）时前端不白屏，逐条降级展示 message。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -23,9 +14,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// 精确切片：从函数起点到下一个顶层 `function ` 之前，避免定长窗口跨进下一函数
 function fnSeg(name, len) {
-  // 兼容 `function foo(` 与生命周期钩子 `foo(function (` 两种写法
   let i = MARKET.indexOf('function ' + name + '(');
   if (i < 0) i = MARKET.indexOf(name + '(function');
   assert.ok(i >= 0, '应存在 ' + name);
@@ -77,7 +66,6 @@ check('坏 zip 容错：错误项缺结构化字段时降级展示 message（不
   );
 });
 
-// ── 复审返工（QA 202045541 P2-4/P3-7/P3-8） ──
 check('坏 zip 降级路径可达：{code,message} 收敛为单条 errors 进面板（不只 toast）', function () {
   assert.ok(/function pushUploadError\(/.test(MARKET), '应集中收敛上传错误（含无 errors 的 {code,message}）');
   const seg = fnSeg('pushUploadError');

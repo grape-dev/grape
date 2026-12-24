@@ -1,11 +1,3 @@
-"""Issue #5300：后台化长命令输出落盘时序。
-
-覆盖：
-- exit.code 落盘前读取到空输出（复现原缺陷）；
-- read_process_output(wait=True) 等到 exit.code 落盘后再回读，拿到非空结果；
-- hwcloud 装饰层对 running 快照等待完成哨兵，避免空 exit_code/stdout/stderr；
-- 幂等敏感命令（git push）等待超时后显式提示「勿盲目重试」并标记 retry_unsafe。
-"""
 import inspect
 import json
 import os
@@ -17,15 +9,15 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401
-from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.hwcloud_acp import (
     DEFAULT_PROCESS_WAIT_SECONDS,
     _HwcloudACPSimpleClient,
     _call_process_reader,
     _is_retry_unsafe_command,
     _process_wait_seconds,
 )
-from src.domains.runtime.engine.resource_stack import (  # noqa: E402
+from src.domains.runtime.engine.resource_stack import (
     TaskResourceStack,
     exit_code_ready,
     read_process_output,
@@ -85,7 +77,6 @@ def _update(output, command="", tool="shell", tool_call_id="t1"):
 
 def _schedule_writer(paths, delay=0.3, exit_code="0",
                      stdout="push ok\n", stderr=""):
-    """模拟后台进程结束落盘：先写 stdout/stderr，最后写 exit.code。"""
     so, se, ec = paths
 
     def _write():
@@ -104,7 +95,6 @@ def _schedule_writer(paths, delay=0.3, exit_code="0",
 
 class TestReproduceEmptyOutput:
     def test_trailing_read_before_exit_code_is_empty(self, tmp_path):
-        """复现：进程结束前 stdout/stderr/exit.code 都是空文件，读取无法判读。"""
         so = tmp_path / "stdout.log"
         se = tmp_path / "stderr.log"
         ec = tmp_path / "exit.code"
@@ -216,7 +206,6 @@ class TestDecoratorWaitsForOutput:
 
     def test_retry_unsafe_git_push_times_out_with_explicit_warning(self, tmp_path):
         paths = self._paths(tmp_path)
-        # 进程落盘晚于等待上限 → 结果未知
         t = _schedule_writer(paths, delay=0.5)
         messages = []
         client = _make_client(
@@ -282,7 +271,6 @@ class TestDecoratorWaitsForOutput:
         assert meta["completed"] is False
 
 class TestSentinelOrderingAndConsistency:
-    """QA 复审 J4：验证「exit.code 先落盘、输出后 flush」顺序仍可读到非空输出。"""
 
     def test_exit_code_written_before_output_still_read_after_settle(self, tmp_path):
         so = tmp_path / "stdout.log"
@@ -293,9 +281,9 @@ class TestSentinelOrderingAndConsistency:
 
         def _writer():
             time.sleep(0.05)
-            ec.write_text("0", encoding="utf-8")   # 先写 exit.code
+            ec.write_text("0", encoding="utf-8")
             time.sleep(0.15)
-            so.write_text("push ok\n", encoding="utf-8")  # 后 flush stdout
+            so.write_text("push ok\n", encoding="utf-8")
             se.write_text("", encoding="utf-8")
 
         t = threading.Thread(target=_writer, daemon=True)
@@ -308,7 +296,6 @@ class TestSentinelOrderingAndConsistency:
         assert r["stdout_tail"] == "push ok"
 
     def test_exit_code_written_before_output_beyond_settle_window(self, tmp_path):
-        """J4：输出 flush lag（0.6s）> settle 窗口（0.3s）时仍须读到迟到输出。"""
         so = tmp_path / "stdout.log"
         se = tmp_path / "stderr.log"
         ec = tmp_path / "exit.code"
@@ -317,8 +304,8 @@ class TestSentinelOrderingAndConsistency:
 
         def _writer():
             time.sleep(0.05)
-            ec.write_text("0", encoding="utf-8")   # exit.code 先落盘
-            time.sleep(0.6)                        # 输出 flush 晚于 0.3s settle 窗口
+            ec.write_text("0", encoding="utf-8")
+            time.sleep(0.6)
             so.write_text("push ok late\n", encoding="utf-8")
 
         t = threading.Thread(target=_writer, daemon=True)
@@ -331,12 +318,11 @@ class TestSentinelOrderingAndConsistency:
         assert r["stdout_tail"] == "push ok late"
 
     def test_wait_for_output_settle_does_not_accept_empty_stability(self, tmp_path):
-        """J4：exit.code 已就绪但输出为空时，0.3s 空稳定不能提前判定完成。"""
         so = tmp_path / "stdout.log"
         ec = tmp_path / "exit.code"
         so.write_text("", encoding="utf-8")
         ec.write_text("0", encoding="utf-8")
-        lag = 0.5  # > settle 0.3s
+        lag = 0.5
 
         def _writer():
             time.sleep(lag)
@@ -368,7 +354,6 @@ class TestSentinelOrderingAndConsistency:
 
 
 class TestCompletedSemantics:
-    """QA 复审 J1：completed 统一以回读器返回值为准，不再用 exit_code 重算。"""
 
     def _paths(self, tmp_path):
         so = tmp_path / "stdout.log"
@@ -417,7 +402,6 @@ class TestCompletedSemantics:
 
 
 class TestReaderSignatureDetection:
-    """QA 复审 J2：用 inspect.signature 判定 wait 支持，不吞真实 TypeError。"""
 
     def test_reader_internal_type_error_propagates(self):
         def reader(**kwargs):
@@ -437,7 +421,6 @@ class TestReaderSignatureDetection:
         assert seen["called"] is True
 
     def test_wait_only_reader_not_passed_extra_wait_kwargs(self):
-        """J2 回归：只接受 wait 的旧回读器不能被附加 wait_timeout/poll_interval。"""
         seen = {}
 
         def reader(stdout_path="", stderr_path="", exit_code_path="", lines=20,
@@ -473,7 +456,6 @@ class TestReaderSignatureDetection:
 
 
 class TestReaderThreadNotTruncated:
-    """QA 复审 H1：等待期登记活跃，主循环据此豁免 text 静默超时。"""
 
     def test_wait_active_while_blocked_and_cleared_after(self, tmp_path):
         so = tmp_path / "stdout.log"

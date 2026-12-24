@@ -1,17 +1,3 @@
-"""Issue #7136：owner 守卫按账号归属判定 bot（同名属主回归）。
-
-回归场景（生产实测）：平台 bot 的用户名在保存 bot token 时由 `/user` 的 login 派生，
-所以「登记 bot 名 == bot 凭据 login」恒真。据此判 bot 等于「owner 名 == 平台 bot 账号名
-就拒绝」——个人 PAT 被配成平台 bot token 时，被拦的正是仓库属主本人。
-
-覆盖：
-- 同名属主（登记名 == bot 凭据 login，且仓库确实在该账号名下）放行；
-- 真 bot（owner 段就是 bot 账号，且该账号名下没有这个仓）仍 400，文案给出可执行写法；
-- 同名但账号 id 不同 → 放行；账号事实不可得 → fail-open 并留 log.debug；
-- `gitcode:<owner>` 与裸 owner 同判据、同 ident/repo_key；
-- owner 账号事实解析：仓库元数据可读 / 干净 404 回落账号接口 / 上游异常不可判定；
-- 缓存键含 owner+repo 维度；owner 未命中登记名时不探测上游。
-"""
 import os
 import sys
 
@@ -19,7 +5,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, SRC)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(SRC, "data", "test_sessions.db"))
 
-from src.kernel import repo_key as rk  # noqa: E402
+from src.kernel import repo_key as rk
 
 OWNER = "and-zj2"
 ACCOUNT_ID = "686f9c9f63185a7efec212fc"
@@ -29,7 +15,6 @@ BOT_RECORD = {"username": OWNER, "id": ACCOUNT_ID, "type": "", "verified": True,
 
 class TestOwnerGuardAccountOwnership:
     def test_same_name_owner_owning_the_repo_passes(self):
-        # 生产回归点：该账号名下确有此仓 → 放行（不再因同名/同账号被判 bot）。
         assert rk.validate_owner_repo(OWNER, "hello-blog80", [BOT_RECORD],
                                       owner_id=ACCOUNT_ID, owner_owns_repo=True) == ""
 
@@ -43,8 +28,6 @@ class TestOwnerGuardAccountOwnership:
                                       owner_id="42", owner_owns_repo=False) == ""
 
     def test_platform_reported_user_type_still_rejected(self):
-        # 生产形态：`/user` 对 bot 凭据账号上报 type=user（`type` 只取平台值，不再合成
-        # bot）。归属证据齐全（同 id + 该账号名下无此仓）时 type 不得成为放行口。
         for _type in ("user", "User", "human", "normal"):
             rec = dict(BOT_RECORD, type=_type)
             assert (rk.validate_owner_repo(OWNER, "hello-blog80", [rec],
@@ -52,7 +35,6 @@ class TestOwnerGuardAccountOwnership:
                     == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT), _type
 
     def test_missing_account_facts_fail_open(self):
-        # 账号事实不可得：不得回落到名字等值拦截。
         assert rk.validate_owner_repo(OWNER, "hello-blog80", [BOT_RECORD],
                                       owner_id="", owner_owns_repo=None) == ""
         assert rk.validate_owner_repo(OWNER, "hello-blog80",
@@ -60,7 +42,6 @@ class TestOwnerGuardAccountOwnership:
                                       owner_id=ACCOUNT_ID, owner_owns_repo=False) == ""
 
     def test_account_fact_unavailable_is_not_a_rejection(self):
-        # 仓库归属不可判定（上游异常）→ 放行，避免把 5xx/鉴权失败渲染成「owner 是 bot」。
         assert rk.validate_owner_repo(OWNER, "hello-blog80", [BOT_RECORD],
                                       owner_id=ACCOUNT_ID, owner_owns_repo=None) == ""
 
@@ -75,7 +56,6 @@ class TestOwnerGuardAccountOwnership:
 
 
 class TestOwnerFactResolution:
-    """`resolve_owner_account`：仓库元数据 → 账号接口回落 → 不可判定。"""
 
     @staticmethod
     def _resolve(provider="gitcode", owner=OWNER, repo="hello-blog80",
@@ -116,7 +96,6 @@ class TestOwnerFactResolution:
         assert fact["owns_repo"] is True and fact["id"] == "77"
 
     def test_gitlab_group_prefers_namespace_over_the_creator(self):
-        # GitLab 组项目同时带 owner（创建者个人）与 namespace（组）：归属取 namespace。
         fact, _log = self._resolve(provider="gitlab", info={
             "id": 1,
             "owner": {"id": 123, "type": "User"},
@@ -165,7 +144,6 @@ class TestOwnerFactResolution:
 
 
 class TestOwnerGuardInTheRequestPath:
-    """`_repo_token` 真实链路（只桩端口）：登记名/凭据 login/owner 账号事实。"""
 
     @staticmethod
     def _token_result(owner, owner_fact, repo="hello-blog80", credential_login=OWNER,
@@ -198,7 +176,6 @@ class TestOwnerGuardInTheRequestPath:
                 return e
 
     def test_reported_regression_passes_validation(self):
-        # #7136 生产场景：登记名 == bot 凭据 login == 属主名；仓库确在该账号名下。
         e = self._token_result(OWNER, {"id": ACCOUNT_ID, "owns_repo": True})
         assert e is not None and e.status_code == 424, "越过 400 后应停在 424 凭据层"
 
@@ -212,7 +189,6 @@ class TestOwnerGuardInTheRequestPath:
         _detail = e.detail
         assert _detail["error_code"] == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT
         assert _detail["provider"] == "gitcode"
-        # 可执行写法：合规 owner 形态 + bot 账号配置入口。
         assert "gitcode:" in _detail["action"]
         assert "/api/admin/repo-platforms/gitcode/bot" in _detail["action"]
         assert _detail["hint"]
@@ -222,8 +198,6 @@ class TestOwnerGuardInTheRequestPath:
         assert e is not None and e.status_code == 424, "不可判定时应放行"
 
     def test_real_bot_reporting_user_type_is_rejected_400(self):
-        # QA 复现路径：生产解析器把 `/user` 的 type=User 原样写进登记记录，
-        # 归属证据齐全时 `_repo_token` 必须仍停在 400（不得落到 424）。
         e = self._token_result(OWNER, {"id": ACCOUNT_ID, "owns_repo": False},
                                credential_type="User")
         assert e is not None and e.status_code == 400
@@ -268,8 +242,6 @@ class TestOwnerGuardInTheRequestPath:
         assert bare["rk"] == prefixed["rk"] == f"gitcode:{OWNER}/hello-blog80"
 
     def test_non_matching_owner_does_not_probe_the_owner_account(self):
-        # 桩打在探测函数本体上：owner_account_fact 对门面异常是 fail-open（except Exception），
-        # 用门面侧 side_effect 断言会永真；这里改为对调用计数断言，真探测即失败。
         from unittest.mock import patch
         from fastapi import HTTPException
         from src.api import git_repo_api as g
@@ -286,8 +258,6 @@ class TestOwnerGuardInTheRequestPath:
         probe.assert_not_called()
 
     def test_gitlab_subgroup_owner_passes_the_structure_precheck(self):
-        # 结构前置校验必须带 provider：GitLab 多级 namespace 的 owner 段本身含 '/'，
-        # 漏传 provider 会按 gitcode 口径前置 400，把存量子组仓库直接判成畸形身份。
         from unittest.mock import patch
         from fastapi import HTTPException
         from src.api import git_repo_api as g
@@ -306,7 +276,6 @@ class TestOwnerGuardInTheRequestPath:
                             and e.detail.get("error_code") == "INVALID_REPO_FULL_NAME"), e.detail
 
     def test_malformed_repo_is_rejected_before_any_owner_probe(self):
-        # Issue #7136 复审：结构校验（#4087）必须先于归属探测，畸形段不得带 bot 凭据打上游。
         import pytest
         from unittest.mock import patch
         from fastapi import HTTPException
@@ -345,7 +314,6 @@ class TestOwnerFactCache:
         g._bot_identity_cache.clear()
 
     def test_unprovable_facts_use_a_short_ttl(self):
-        # 不可判定与「该账号名下无此仓」都能被一次上游抖动翻转，缓存必须短于正证据。
         import time
         from unittest.mock import patch
         from src.api import git_repo_api as g
@@ -357,7 +325,6 @@ class TestOwnerFactCache:
                 now = time.monotonic()
                 g._owner_account_fact("gitcode", OWNER, "hello-blog80")
             _ttl = g._bot_identity_cache[key][1] - now
-            # 允许调用本身的耗时（now 取自调用前）。
             assert 0 < _ttl <= g._OWNER_FACT_NEGATIVE_TTL_S + 1.0, (fact, _ttl)
         g._bot_identity_cache.clear()
         with patch.object(g, "_probe_owner_account",
@@ -382,7 +349,6 @@ class TestBotIdentityIsNotSynthesisedFromTheName:
              patch("src.domains.mgmt.vcs.factory.create_provider",
                    return_value=_Prov()):
             rec = p.get_global_bot_account_identity("gitcode", OWNER)
-        # 平台没报类型 → type 为空（旧实现此处合成 "bot" 并 verified=True）。
         assert rec["id"] == ACCOUNT_ID and rec["id_source"] == "credential"
         assert rec["type"] == "", "不得由名字等值合成 bot 类型"
 

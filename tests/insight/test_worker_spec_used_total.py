@@ -1,12 +1,3 @@
-"""看板 worker 卡片：把百分比还原成「已用 / 总量」（内存），CPU 仍显示百分比。
-
-worker 心跳只上报百分比（cpu_percent / memory_percent），库里没有绝对值；机型 spec
-（如 "8C14G"）是心跳一起上报的，解析后即可给出分母。本文件锁住三层契约：
-
-1. `_spec_cpu_mem` 的解析口径（含解析不出时返回 None，不编造分母）；
-2. `/ops/overview` 的 worker 行新增 `memory_total_mb` / `memory_used_mb` / `cpu_cores`；
-3. 14 列旧 provider 行仍然可用（灰度期远端实现可能还没带上 spec）。
-"""
 import os
 import sys
 
@@ -96,7 +87,6 @@ class TestWorkerRowsCarryTotals:
         assert w["memory_percent"] == 30.0, "没有分母时仍要保留百分比，前端据此回落"
 
     def test_legacy_14_column_rows_still_work(self, monkeypatch):
-        """灰度期远端 provider 仍可能只回 14 列（无 spec）——不得整段降级。"""
         from src.domains.insight.routes import dashboard
         from src.domains.runtime import public as rt_public
 
@@ -114,7 +104,6 @@ class TestWorkerRowsCarryTotals:
         assert w["spec"] == ""
 
 class TestMetricsStaleness:
-    """心跳断了以后卡片上的 cpu/mem 是最后一次采样值（多数是 0）——必须标成「无采样」。"""
 
     def test_stale_worker_is_flagged(self):
         from src.domains.insight.routes.dashboard import get_ops_overview
@@ -128,7 +117,6 @@ class TestMetricsStaleness:
         w = [x for x in get_ops_overview(repo="", user=_user())["workers"]["list"]
              if x.get("id") == CRED_ID][0]
         assert w["metrics_stale"] is True
-        # 阈值与健康态派生同源（RUNTIME_STALE_SECONDS 默认 100s）
         assert w["metrics_age_seconds"] and w["metrics_age_seconds"] > 100
 
     def test_fresh_worker_is_not_flagged(self):
@@ -141,7 +129,6 @@ class TestMetricsStaleness:
 
 
 class TestAllZeroMetrics:
-    """四项全 0 但心跳新鲜 → 按真实采样展示（不再改判成「无采样」）。"""
 
     def test_all_zero_metrics_kept_as_sample(self):
         from src.domains.insight.routes.dashboard import get_ops_overview

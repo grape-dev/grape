@@ -1,10 +1,3 @@
-"""Issue #6477: 星标写入按精确 repo_key 命中，同名仓跨平台互不影响。
-
-前端点击某一行后，只有该行的 repo_key 进入 /repos/favorite；任何按候选集顺序
-或按裸 full_name 匹配的实现都会把同名仓串在一起（本次错位的后端防线）。
-
-运行：python3 -m pytest tests/mgmt/test_issue_6477_favorite_exact_key.py -q
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")

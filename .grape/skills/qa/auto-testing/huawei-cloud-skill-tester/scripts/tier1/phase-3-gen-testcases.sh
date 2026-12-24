@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# phase-3-gen-testcases.sh — 用例生成
-# 基于 Phase 1+2 生成功能用例 TC-F 和 API 用例 TC-A
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,19 +19,16 @@ run_phase3() {
   local ts; ts=$(timestamp)
   local start_ts; start_ts=$(date +%s)
 
-  # Read Phase 1 (capabilities) and Phase 2 (research)
   local p1_file; p1_file=$(phase_file "$skill_dir" 1)
   local p2_file; p2_file=$(phase_file "$skill_dir" 2)
 
   local testcases
   local tc_gen_py_tmp; tc_gen_py_tmp=$(mktemp)
-  # 共享占位符替换模块(phase-3/4 单一维护点)
   export PLACEHOLDER_UTILS="$SCRIPT_DIR/lib/placeholder-utils.py"
   cat > "$tc_gen_py_tmp" << 'PYEOF'
 import json, os, sys, re
 from datetime import datetime, timedelta
 
-# 加载共享占位符替换逻辑(见 lib/placeholder-utils.py)
 exec(open(os.environ.get('PLACEHOLDER_UTILS', '')).read())
 
 with open(sys.argv[1]) as f:
@@ -43,17 +38,12 @@ with open(sys.argv[2]) as f:
 
 skill_dir = sys.argv[3] if len(sys.argv) > 3 else os.getcwd()
 
-# Dynamic date replacement: replace example dates in commands with current-time
-# values so queries fall within data retention periods. (ISSUE-007: SKILL.md
-# example dates may be months old, causing empty results.)
 _NOW = datetime.utcnow()
 _DATE_REPLACEMENTS = {
-    # --from/--to with YYYY-MM-DD or YYYYMMDD format
     r'--from[=\s]+\d{4}-\d{2}-\d{2}': '--from=' + (_NOW - timedelta(days=7)).strftime('%Y-%m-%d'),
     r'--to[=\s]+\d{4}-\d{2}-\d{2}': '--to=' + _NOW.strftime('%Y-%m-%d'),
     r'--from[=\s]+\d{8}': '--from=' + (_NOW - timedelta(days=7)).strftime('%Y%m%d'),
     r'--to[=\s]+\d{8}': '--to=' + _NOW.strftime('%Y%m%d'),
-    # --start-date/--end-date
     r'--start-date[=\s]+\d{4}-\d{2}-\d{2}': '--start-date=' + (_NOW - timedelta(days=7)).strftime('%Y-%m-%d'),
     r'--end-date[=\s]+\d{4}-\d{2}-\d{2}': '--end-date=' + _NOW.strftime('%Y-%m-%d'),
 }
@@ -73,7 +63,6 @@ api_cases = []
 tc_f_id = 0
 tc_a_id = 0
 
-# Generate functional test cases from commands (preferred) or capabilities
 executor_map = {}
 for r in research:
     desc = r.get('description', '').lower()
@@ -89,7 +78,6 @@ def make_boundary_cmd(cmd_text, executor):
     """
     t = cmd_text.strip()
     low = t.lower()
-    # 无参/帮助/配置类命令不支持 --limit, 边界保持原样(预期正常执行)
     if re.match(r'^hcloud\s+(--help|-h|--version|help|version|configure)\b', low):
         return t
     if executor == 'cli' and t.startswith('hcloud'):
@@ -97,8 +85,6 @@ def make_boundary_cmd(cmd_text, executor):
             return re.sub(r'--limit=\d+', '--limit=1', t)
         return t
     elif executor == 'script':
-        # Boundary for script commands: reverse --from/--to dates (to > from → error)
-        # or use a 1-day window if dates exist
         if '--from=' in t and '--to=' in t:
             _from_val = re.search(r'--from=(\S+)', t)
             _to_val = re.search(r'--to=(\S+)', t)
@@ -122,8 +108,6 @@ def make_boundary_sdk_snippet(snippet, method_name):
     modified = re2.sub(r'request\.limit\s*=\s*\d+', 'request.limit = 1', snippet)
     return modified
 
-# If clean commands exist, generate test cases from them
-# (replace_placeholders 定义在共享模块 lib/placeholder-utils.py, 上方 exec 加载)
 
 def is_template_or_interactive(cmd_text):
     """识别不可自动执行的模板命令/交互命令: 返回 True 则跳过生成。"""
@@ -131,23 +115,16 @@ def is_template_or_interactive(cmd_text):
     t = (cmd_text or '').strip().lower()
     if not t:
         return True
-    # 裸 hcloud(模板清理后无操作子命令)
     if t == 'hcloud':
         return True
-    # hcloud 帮助/配置类交互命令(无实际操作子命令)。
-    # 注意: 过滤 --version 选项(实际不支持), 但保留 version 子命令(真实可执行)。
     if re.match(r'^hcloud\s+(--help|-h|--version|help|configure)\b', t):
         return True
-    # 含 [--key=value ...] 等模板语法
     if re.search(r'\[\s*--[a-z-]+=\.\.\.', t) or re.search(r'\[\s*--key=value', t):
         return True
-    # 未解析的 URL/API 模板占位符({endpoint}/https://{...})或残留 {xxx}
     if re.search(r'\{endpoint\}|\{url\}|\{host\}|https?://\{', t) or re.search(r'\{[a-z_]+\}', t):
         return True
-    # 残留 <xxx> 占位符(非 shell 重定向, 是未替换模板)
     if re.search(r'\b(curl|wget)\b.*<[a-z_]+>', t):
         return True
-    # 残留空 --cli-region=(占位符清理后仍无值)
     if re.search(r'--cli-region=\s*(?:\s|$)', t):
         return True
     return False
@@ -158,20 +135,16 @@ if commands and any(c.get('command') for c in commands):
         cmd_text = cmd.get('command', cmd.get('description', ''))
         cmd_text = replace_placeholders(cmd_text, skill_dir)
         cmd_text = dynamic_replace_dates(cmd_text)
-        # Skip commands that are descriptions without executable code
         if not cmd.get('command') and not cmd.get('command_raw'):
             continue
-        # Skip placeholder commands with <...> or [...] that aren't real commands
         if cmd_text and cmd_text.startswith('python3 ') and '<' in cmd_text and '>' in cmd_text:
             continue
-        # Skip interactive/template commands (hcloud configure, [--key=value ...])
         if is_template_or_interactive(cmd_text):
             continue
         is_write = cmd.get('is_write', False)
         risk = 'high' if is_write else 'low'
         desc_lower = cmd.get('description', '').lower()
         executor = cmd.get('executor', 'sdk')
-        # Use Phase 2 research to refine executor, but preserve script executor
         if executor != 'script':
             for r_desc, r_exec in executor_map.items():
                 if r_desc in desc_lower or desc_lower[:20] in r_desc:
@@ -196,7 +169,6 @@ if commands and any(c.get('command') for c in commands):
             'request_class': cmd.get('request_class', '')
         })
         
-        # Edge case for read operations: add limit/boundary variant
         if not is_write and cmd_text and not is_template_or_interactive(cmd_text):
             tc_f_id += 1
             if executor == 'sdk' and method_name:
@@ -219,9 +191,6 @@ if commands and any(c.get('command') for c in commands):
                 'service': cmd.get('service', ''),
                 'request_class': cmd.get('request_class', '')
             })
-    # 负向用例生成(#005): 对 CLI 命令生成"未知参数"变体, 验证报错质量。
-    # 负向用例预期 CLI 拒绝未知参数(非零退出码 + 错误提示); 若命令静默接受, 则判 fail。
-    # type 用英文 'negative' 作为稳定标识(避免中文硬编码耦合, 展示名仍含"负向")。
     for cmd in commands:
         c_text = cmd.get('command', '')
         if not c_text or not c_text.strip().startswith('hcloud '):
@@ -249,14 +218,12 @@ if commands and any(c.get('command') for c in commands):
             'request_class': ''
         })
 else:
-    # Fallback: generate from capabilities (old behavior)
     for action_type, items in caps.items():
         for item in items:
             tc_f_id += 1
             is_write = action_type in ('create', 'update', 'delete')
             risk = 'high' if action_type in ('create', 'delete') else ('medium' if action_type == 'update' else 'low')
             
-            # Find matching research entry
             executor = 'sdk'
             for r in research:
                 if r.get('description', '').lower() in item.lower() or item.lower() in r.get('description', '').lower():
@@ -277,7 +244,6 @@ else:
                 'dependencies': []
             })
             
-            # Add edge case for read operations
             if not is_write:
                 tc_f_id += 1
                 functional_cases.append({
@@ -294,7 +260,6 @@ else:
                     'dependencies': []
                 })
 
-# Generate API test cases from research API paths
 for r in research:
     api_info = r.get('api', {})
     if api_info.get('available') and api_info.get('endpoint'):
@@ -309,7 +274,6 @@ for r in research:
             'risk_level': 'medium'
         })
 
-# If no capabilities extracted, generate from commands
 if not functional_cases:
     for cmd in commands:
         tc_f_id += 1
@@ -406,7 +370,6 @@ for c in d.get('api_cases', []):
 "
 }
 
-# Parse args: getopts for -s, pre-filter --skill (getopts can't handle --long)
 SKILL_DIRS=()
 _rest=()
 while [ $# -gt 0 ]; do

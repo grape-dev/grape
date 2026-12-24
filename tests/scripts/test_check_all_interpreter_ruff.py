@@ -1,15 +1,3 @@
-"""Issue #6495 / #6518：门禁解释器选择（scripts/grape-python.sh）+ F811 退出码分类。
-
-解释器选择统一由 scripts/grape-python.sh 实现，行为在真实子进程里验证：
-候选链固定为 GRAPE_PYTHON → /opt/grape/.venv → 仓库 .venv → ~/grape/.venv → python3。
-用例把候选项换成受控假解释器并把真实解释器探测挡掉，覆盖：
-
-1. 运行期依赖（fastapi 等）齐备的候选里优先带 ruff 者；无 ruff 时退回仅依赖齐备者；
-2. 缺运行期依赖的候选即使带 ruff 也跳过；全部不可用时打印装包指引并 exit 1；
-3. GRAPE_PYTHON 显式指定优先于候选链；
-4. F811 退出码分类：0=PASS、2=醒目 SKIP 并继续（rc=0）、1=失败（rc=1）；
-5. check-all.sh 消费 helper 选出的解释器并接上 F811 分类。
-"""
 from __future__ import annotations
 
 import os
@@ -24,7 +12,6 @@ _CHECK_ALL = _REPO / "scripts" / "check-all.sh"
 
 
 def _make_fake_python(directory: Path, name: str, *, adequate: bool, ruff: bool) -> str:
-    """假解释器：按参数回放运行期依赖探测与 `-m ruff --version` 的结果。"""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
     body = f"""#!/bin/sh
@@ -38,7 +25,6 @@ exit 1
 
 
 def _sandbox(tmp_path: Path) -> Path:
-    """复制 helper 到临时仓库树：候选链里的仓库/家目录 venv 由用例控制。"""
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy2(_HELPER, repo / "scripts" / "grape-python.sh")
@@ -46,8 +32,6 @@ def _sandbox(tmp_path: Path) -> Path:
 
 
 def _run_helper(tmp_path: Path, repo: Path, *, home: Path, **env_extra):
-    # PYTHONPATH 注入 import fastapi 即失败的毒模块：真实解释器（/opt/grape、python3）
-    # 的探测随之失败，链上只剩用例放置的假解释器（shell 脚本不解析 import）。
     poison = tmp_path / "poison"
     poison.mkdir(exist_ok=True)
     (poison / "fastapi.py").write_text("raise ImportError('blocked')\n", encoding="utf-8")
@@ -113,20 +97,29 @@ class TestHelperInterpreterSelection:
         assert proc.stdout.strip() == explicit
 
 
-def _extract_segment(begin: str, end: str) -> str:
-    """从 check-all.sh 提取标记段（含标记行），交 bash eval 执行。"""
+def _extract_f811_function() -> str:
     text = _CHECK_ALL.read_text(encoding="utf-8")
-    i = text.index(begin)
-    j = text.index(end) + len(end)
-    return text[i:j]
+    start = text.index("_gr_f811_classify() {")
+    depth = 0
+    started = False
+    for j in range(start, len(text)):
+        ch = text[j]
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                return text[start:j + 1]
+    raise ValueError("_gr_f811_classify function not closed")
+
+
+_F811_SNIPPET = _extract_f811_function()
 
 
 def _run_bash(script: str) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                           env={**os.environ, "SEG": _F811_SNIPPET}, timeout=60)
-
-
-_F811_SNIPPET = _extract_segment("# >>> f811-classify:begin", "# <<< f811-classify:end")
 
 
 class TestF811ExitCodeClassification:
@@ -152,11 +145,9 @@ class TestF811ExitCodeClassification:
 
 class TestCheckAllWiresHelperAndF811:
     def test_check_all_consumes_helper_and_classifies_f811_step(self):
-        """主体装配：解释器取自 grape-python.sh，F811 步骤按退出码分类。"""
         text = _CHECK_ALL.read_text(encoding="utf-8")
         assert "grape-python.sh" in text
         assert '"$PY" scripts/check_f811.py' in text
         assert "_gr_f811_classify" in text
-        # 内联探测（只按 fastapi 选、直接读 GRAPE_PYTHON）已移入 helper
         assert "_gr_pick" not in text
         assert '"${GRAPE_PYTHON:-}"' not in text

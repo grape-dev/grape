@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# phase-4-execute-tests.sh — 用例执行
-# 只读自动执行；写操作仅在 ALLOW_WRITES=1 时执行（详见 SKILL.md 边界表）
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,9 +16,6 @@ run_phase4() {
 
   check_phase_deps "$skill_dir" 4 || return 1
 
-  # DRYRUN mode (user-selected option 3 — no credentials): skip the credential
-  # check and generate a dryrun result. Every live case is marked 'dryrun',
-  # NEVER 'pass', so a credential-less run can never masquerade as a real pass.
   if is_dryrun; then
     info "DRYRUN 模式（用户三选项之 3）：跳过凭证检查与真实 API 调用，用例标记为 dryrun"
     local p3_file; p3_file=$(phase_file "$skill_dir" 3)
@@ -90,7 +85,6 @@ PYEOF
     return 0
   fi
 
-  # Force AK/SK check before any SDK/CLI execution
   step "检查 AK/SK 凭证..."
   set +e
   ensure_ak_sk
@@ -98,12 +92,6 @@ PYEOF
   set -e
   if [ $cred_rc -ne 0 ]; then
       if [ $cred_rc -eq 77 ]; then
-        # Credentials required but not provided — the three-option guide has
-        # been emitted to stderr by ensure_ak_sk(). The calling agent (or
-        # human) MUST post those options to the user in the issue comment and
-        # wait for their choice: ① export env vars (machine owner) ② grape
-        # 通用设置 ③ DRYRUN_MODE=1 dryrun/mock continue. Do NOT ask the user
-        # to type or paste AK/SK in chat. See SKILL.md "Agent Protocol".
         fail "AK/SK 凭证缺失（exit 77 — 详见 stderr 中的三选项引导）"
         fail "  sentinel: $CRED_REQUEST_SENTINEL"
         fail "  调用方应在 issue 评论中向用户提供三选项：①机器 export 环境变量 ②grape 通用设置"
@@ -120,7 +108,6 @@ PYEOF
 
   local p3_file; p3_file=$(phase_file "$skill_dir" 3)
 
-  # Read test cases from Phase 3
   local tc_f
   local tc_read_py_tmp; tc_read_py_tmp=$(mktemp)
   cat > "$tc_read_py_tmp" << 'PYEOF'
@@ -133,18 +120,14 @@ PYEOF
   tc_f=$(python3 "$tc_read_py_tmp" "$p3_file")
   rm -f "$tc_read_py_tmp"
 
-  # Write test cases to temp file to avoid heredoc quoting issues
   local tc_tmp; tc_tmp=$(mktemp)
   echo "$tc_f" > "$tc_tmp"
 
-  # Write Python execution script to temp file
   local py_tmp; py_tmp=$(mktemp)
-  # 共享占位符替换模块(phase-3/4 单一维护点)
   export PLACEHOLDER_UTILS="$SCRIPT_DIR/lib/placeholder-utils.py"
   cat > "$py_tmp" << 'PYEXEC'
 import json, subprocess, sys, time, os, re
 
-# 加载共享占位符替换逻辑(见 lib/placeholder-utils.py)
 exec(open(os.environ.get('PLACEHOLDER_UTILS', '')).read())
 
 cases_f = sys.argv[1]
@@ -179,12 +162,10 @@ for tc in cases:
         'user_confirmed': False
     }
 
-    # 兜底: 复用共享 replace_placeholders(与 phase-3 同源, 单一维护点)
     if tc.get('command'):
         tc['command'] = replace_placeholders(tc['command'], skill_root)
         entry['command'] = tc['command']
 
-    # 交互式/模板命令不实际执行 → skip (而非 fail)
     cmd_chk = tc.get('command', '').strip().lower()
     _hc = re.match(r'^hcloud\s+(\S+)', cmd_chk)
     if cmd_chk == 'hcloud' or (_hc and _hc.group(1) in ('configure', 'help', '--help', '-h', '--version')):
@@ -210,9 +191,6 @@ for tc in cases:
         print(f"    ⚠️  写操作 [{risk}] — 命令: {tc.get('command', 'N/A')[:80]}")
         print(f"    预期: {tc.get('expected', 'N/A')[:80]}")
 
-        # ALLOW_WRITES gate: write cases only execute when explicitly enabled
-        # (ALLOW_WRITES=1), mirroring phase-6 and the SKILL.md boundary table.
-        # Skipped write cases keep status=skip and record no resource_changes.
         allow_writes = os.environ.get('ALLOW_WRITES', '0') == '1'
         if not allow_writes:
             entry['status'] = 'skip'
@@ -231,11 +209,6 @@ for tc in cases:
     try:
         if executor_type == 'cli':
             cmd_text = tc.get('command', tc.get('description', ''))
-            # replace_placeholders already ran at the top of the loop (line 108),
-            # handling {region}, <region>, /path/to/xxx, {id}, [--key=value ...], etc.
-            # The redundant regex cleanup below was removed to avoid double-processing
-            # conflicts that corrupt multi-line commands and strip valid params.
-            # Remove leading/trailing pipes and whitespace that might leak from table extraction
             cmd_text = cmd_text.strip().lstrip('|').strip()
             if cmd_text and len(cmd_text) > 5:
                 r = subprocess.run(
@@ -247,10 +220,6 @@ for tc in cases:
                 _trunc_err = int(os.environ.get('OUTPUT_TRUNC_ERR', '300'))
                 output = (r.stdout[:_trunc] + r.stderr[:_trunc_err]).strip()
                 if tc.get('type') in ('negative', '负向'):
-                    # 负向用例: CLI 正确拒绝未知参数 = pass; 静默接受 = fail。
-                    # hcloud KooCLI 对 USE_ERROR 等错误返回码为 0 (rc==0 但输出含错误提示),
-                    # 因此增加文本兜底: rc==0 但输出含 [USE_ERROR]/is not supported/format
-                    # 等错误特征时, 同样视为 CLI 已拒绝未知参数 → pass。
                     if r.returncode != 0:
                         status = 'pass'
                         error_detail = None
@@ -267,21 +236,18 @@ for tc in cases:
                         else:
                             status = 'fail'
                             error_detail = '负向用例: 命令未拒绝未知参数(--invalid-flag-xyz), 报错质量差'
-                    # 负向用例不做 CLI error pattern 复查
                 else:
                     status = 'pass' if r.returncode == 0 else 'fail'
                     if r.returncode != 0:
                         error_detail = (r.stderr[:200] or r.stdout[:200]).strip()
                     else:
                         error_detail = None
-                        # Even with return code 0, check output for CLI error patterns (e.g. hcloud USE_ERROR)
                         out_lower = output.lower()
                         _cli_err_patterns = json.loads(os.environ.get('CLI_ERROR_PATTERNS', '[]'))
                         if any(kw in out_lower for kw in _cli_err_patterns):
                             status = 'warn'
                             error_detail = f'CLI returned error in output (rc=0): {output[:200]}'
                         elif not output.strip():
-                            # 输出质量判定(#62-010): 返回码 0 但无任何输出 → 无法确认用户需求被满足
                             status = 'warn'
                             error_detail = '返回码 0 但输出为空, 无法确认需求被满足, 建议人工核实'
             else:
@@ -291,7 +257,6 @@ for tc in cases:
         elif executor_type == 'sdk':
             cmd_text = tc.get('command', '')
             method_name = tc.get('method_name', '')
-            # If command starts with python3 -c, run as bash (it's a one-liner, not a snippet)
             if cmd_text.startswith('python3 -c ') or cmd_text.startswith('python3  -c '):
                 r = subprocess.run(
                     ['bash', '-c', cmd_text],
@@ -303,9 +268,7 @@ for tc in cases:
                 output = (r.stdout[:_trunc] + '\n' + r.stderr[:_trunc_err]).strip()
                 status = 'pass' if r.returncode == 0 else 'fail'
                 error_detail = (r.stderr[:300] or r.stdout[:300]).strip() if r.returncode != 0 else None
-            # Real SDK execution: write the full Python snippet to a temp file and run it
             elif cmd_text and ('import' in cmd_text or 'client.' in cmd_text or 'from ' in cmd_text):
-                # The command field contains a complete executable Python snippet
                 sdk_tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False)
                 try:
                     sdk_tmp.write(cmd_text)
@@ -331,17 +294,12 @@ for tc in cases:
                     except OSError:
                         pass
             else:
-                # Fallback: try dynamic SDK call for known methods
                 try:
                     import importlib
-                    # Parse method_name from tc metadata or command text
                     if not method_name:
                         m = re.match(r'(\w+)\s*(?:\((.*?)\))?', cmd_text.strip())
                         method_name = m.group(1) if m else ''
 
-                    # Canonical SDK method map is in scripts/lib/config.sh (SERVICES_SDK).
-                    # This inline dict is a fallback for dynamic SDK execution.
-                    # Keep in sync with config.sh when adding new services.
                     svc_map = {
                         'list_sub_customer_coupons': ('bss', 'v2', 'ListSubCustomerCouponsRequest'),
                         'list_customer_coupon_change_records': ('bss', 'v2', 'ListCustomerCouponChangeRecordsRequest'),
@@ -396,8 +354,6 @@ for tc in cases:
                         status = 'fail'
                 except ImportError as e:
                     output = f"SDK导入失败: {str(e)[:200]}"
-                    # ModuleNotFoundError → 环境依赖缺失(非 skill 逻辑错误),
-                    # 明确标注, 提示在 SKILL.md 声明依赖(#53-002)
                     if 'No module named' in str(e):
                         _m = re.search(r"No module named '([\w\.]+)'", str(e))
                         _dep = _m.group(1) if _m else '未知'
@@ -408,15 +364,11 @@ for tc in cases:
                     status = 'fail'
         elif executor_type == 'script':
             cmd_text = tc.get('command', '')
-            # Handle both "python3 scripts/coupon.py list ..." and "bash scripts/test-cli-commands.sh"
             if cmd_text.startswith('python3 ') and 'scripts/' in cmd_text:
                 script_part = cmd_text.replace('python3 ', '', 1).strip()
                 script_path = os.path.join(skill_root, script_part.split()[0])
                 script_args = ' '.join(script_part.split()[1:]) if len(script_part.split()) > 1 else ''
                 if os.path.isfile(script_path):
-                    # _posix: bash -c consumes backslashes in unquoted Windows paths
-                    # (C:\Users\x -> C:Usersx); use POSIX form, the python shim
-                    # converts it back to native before the interpreter runs.
                     full_cmd = f'python3 {_posix(script_path)} {script_args}'.strip()
                     r = subprocess.run(['bash', '-c', full_cmd], capture_output=True, text=True, timeout=int(os.environ.get('TIMEOUT_SDK', '60')), env=os.environ)
                     output = (r.stdout[:1000] + '\n' + r.stderr[:500]).strip()
@@ -437,7 +389,6 @@ for tc in cases:
                     output = f"脚本未找到: {script_path}"
                     status = 'fail'
         else:
-            # Unknown executor: try running command text as shell command
             cmd_text = tc.get('command', '')
             if cmd_text.strip() and len(cmd_text) > 10:
                 r = subprocess.run(
@@ -450,7 +401,6 @@ for tc in cases:
             else:
                 output = f"未知执行器 {executor_type}，命令为空"
                 status = 'fail'
-            # Also fix empty CLI command
             if executor_type == 'cli' and '命令为空' in output:
                 status = 'fail'
 
@@ -463,7 +413,6 @@ for tc in cases:
             pass_count += 1
             print(f"    ✅ PASS ({elapsed}s)")
         else:
-            # Classify SDK/CLI errors: param validation → warn, auth → fail, other → fail
             err_text = output[:500].lower()
             _param_err_kw = json.loads(os.environ.get('PARAM_ERROR_KEYWORDS', '[]'))
             _auth_err_kw = json.loads(os.environ.get('AUTH_ERROR_KEYWORDS', '[]'))
@@ -471,11 +420,9 @@ for tc in cases:
             is_auth_error = any(kw in err_text for kw in _auth_err_kw)
             if is_param_error and not is_auth_error:
                 entry['status'] = 'warn'
-                # Extract missing param hints from error
                 missing_params = []
                 for m in re.finditer(r'(\w+)\s+cannot be none|(\w+)\s+cannot be empty|missing\s+(\w+)|field required.*?(\w+)', err_text):
                     missing_params.append(m.group(1) or m.group(2) or m.group(3) or m.group(4))
-                # Also extract from request.PARAM = '' pattern in command
                 cmd_text = tc.get('command', '')
                 for m in re.finditer(r'request\.(\w+)\s*=\s*[\'\"]{2}', cmd_text):
                     missing_params.append(m.group(1))
@@ -524,7 +471,6 @@ for tc in cases:
 total = len(cases)
 pass_rate = round(pass_count / total * 100, 1) if total > 0 else 0
 
-# Collect manual test hints
 manual_test_items = []
 for r in exec_results:
     if r.get('status') == 'warn' and r.get('manual_test_hint'):
@@ -548,7 +494,6 @@ if manual_test_items:
     print(f"{'='*60}")
     print(f"💡 提示: 请提供真实业务数据后手工执行上述命令，或在 templates/test-defaults.json 中配置 request_defaults")
 
-# 文档缺口分析(#007): warn/skip 用例中, SKILL.md 声明了但命令实际不支持的参数
 doc_gap_issues = []
 try:
     with open(os.path.join(skill_root, 'SKILL.md'), encoding='utf-8') as _md_f:
@@ -596,14 +541,12 @@ PYEXEC
   rm -f "$py_tmp"
   rm -f "$tc_tmp"
 
-  # Extract the JSON from stdout between markers
   local json_output
   json_output=$(echo "$results" | sed -n '/---JSON_START---/,/---JSON_END---/p' | grep -v 'JSON_START\|JSON_END')
 
   local end_ts; end_ts=$(date +%s)
   local duration=$((end_ts - start_ts))
 
-  # Parse statistics
   local pass_count; pass_count=$(echo "$json_output" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['statistics']['pass'])")
   local fail_count; fail_count=$(echo "$json_output" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['statistics']['fail'])")
   local skip_count; skip_count=$(echo "$json_output" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['statistics']['skip'])")
@@ -640,7 +583,6 @@ PYEOF
   echo ""
   info "执行统计: ${pass_count}P / ${fail_count}F / ${skip_count}S / 共${total_count}条"
 
-  # Print manual test hints from warn cases
   local manual_count; manual_count=$(echo "$json_output" | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d.get('manual_test_items',[])))" 2>/dev/null || echo 0)
   if [ "$manual_count" -gt 0 ]; then
     echo ""
@@ -673,7 +615,6 @@ PYEOF
   fi
 }
 
-# Parse args: getopts for -s, pre-filter --skill (getopts can't handle --long)
 SKILL_DIRS=()
 _rest=()
 while [ $# -gt 0 ]; do
@@ -702,7 +643,7 @@ for skill_dir in "${SKILL_DIRS[@]}"; do
   rc=$?
   set -e
   if [ $rc -ne 0 ]; then
-    exit $rc  # propagate exit code (77 for cred request, 1 for other errors)
+    exit $rc
   fi
   echo ""
 done

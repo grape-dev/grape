@@ -1,12 +1,3 @@
-/*
- * 事件视图 S2 — 时间轴流 + 服务端关键字检索 + 游标「加载更多」+ 新事件提示
- *
- * 迁移说明：原测试沙箱执行 legacy observability.js；Vue 迁移后为 evCursor/evNew/事件流函数。
- *   1. 游标分页：请求带 before=<next_cursor>，响应写回 evCursor；重载清空游标
- *   2. 「加载更多」按游标追加（不重排已有事件）
- *   3. 30s 软刷新命中新事件时进 evNew，页头出现「N 条新事件」入口，点击 applyNewEvents 落地
- *   4. 关键字检索与服务端过滤参数一并下发（q/source/state）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

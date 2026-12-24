@@ -1,15 +1,3 @@
-"""Issue #6909：QA pass→需修改 的覆盖放行与 409 可判读字段。
-
-覆盖：
-- 同 head 前次 pass、其后新结论含未解决 Required → 放行 coding 整改派发，
-  coding context 携带新结论与 Required 清单；
-- 无新结论（仅旧 pass）→ 行为不变，仍以 qa_verdict_head_aligned 拒绝；
-- 同 head 的新一轮 pass 复述不覆盖旧 pass（不能只看时间判新）；
-- 新结论 head 与 live head 不一致 → 不据此放行（不允许过期结论派发）；
-- 同轮重新结论重试仍命中 qa_verdict_duplicate，不重复派发；
-- 拒绝响应统一携带 conflict_reason + suggestion（action/params/description/
-  expected_result）。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -80,11 +68,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         return json.loads(row[0]) if row else {}
 
     def test_new_conclusion_overrides_pass_and_dispatches(self, monkeypatch):
-        """复现：同 head 前次 pass，本轮新结论含 Required → 放行并携带新 Required。
-
-        新轮次结论挂在其它 issue 维度（PR webhook 订阅常见），最新事件读路径会按
-        issue 过滤而只看到旧 pass，本用例保证覆盖判定按 PR 维度取增量。
-        """
         client = self._setup()
         self._patch_live_head(monkeypatch)
         old_pass = self._seed_qa_pass()
@@ -109,11 +92,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert payload["_qa_verdict_head_sha"] == HEAD, payload
 
     def test_new_pass_with_mustfix_overrides_old_pass(self, monkeypatch):
-        """新结论为 pass + 未闭环必修（pass_with_mustfix）同样覆盖旧 pass（#6939）。
-
-        覆盖判定原先只接受 pass/fail；#6939 把「pass + 未闭环 Required」归一为
-        pass_with_mustfix，若不放行，旧 pass 仍按 head 对齐阻断整改派发。
-        """
         client = self._setup()
         self._patch_live_head(monkeypatch)
         old_pass = self._seed_qa_pass()
@@ -138,7 +116,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert payload["_qa_verdict_head_sha"] == HEAD, payload
 
     def test_without_new_conclusion_still_blocks(self, monkeypatch):
-        """无新结论时行为不变：仍以 qa_verdict_head_aligned 拒绝。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         pass_seq = self._seed_qa_pass()
@@ -151,7 +128,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert data["seq"] == 0, data
 
     def test_newer_pass_restatement_does_not_supersede(self, monkeypatch):
-        """同 head 的新一轮 pass 复述不覆盖旧 pass（不能只看时间判新）。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         pass_seq = self._seed_qa_pass()
@@ -164,7 +140,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert data["reason"] == f"qa_verdict_head_aligned:{pass_seq}", data
 
     def test_new_conclusion_on_other_head_not_used(self, monkeypatch):
-        """新结论 head 与 live head 不一致时不得据此放行（过期结论不派发）。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         pass_seq = self._seed_qa_pass()
@@ -179,7 +154,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert data["reason"] == f"qa_verdict_head_aligned:{pass_seq}", data
 
     def test_superseded_retry_hits_duplicate(self, monkeypatch):
-        """同一新结论已派发过 → 重试仍命中 qa_verdict_duplicate。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa_pass()
@@ -198,7 +172,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert coding == [existing], coding
 
     def test_rejection_response_carries_conflict_reason_and_suggestion(self, monkeypatch):
-        """拒绝响应含 conflict_reason + ≥1 条可照做的 suggestion。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa_pass()
@@ -218,12 +191,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert data["details"]["suggestion"], data
 
     def test_scan_window_narrows_by_pr_before_limit(self):
-        """其它 PR 的 QA 事件不得挤占目标 PR 的扫描窗口。
-
-        SQL 必须先按 payload LIKE 收窄再 LIMIT；否则高活跃仓库里旧 pass 之后
-        堆积的其它 PR 事件会把目标 PR 的新结论挤出窗口，覆盖判定静默落空并
-        退回 qa_verdict_head_aligned 阻断。
-        """
         self._clean()
         old_pass = self._seed_qa_pass()
         new_fail = self._seed_qa(
@@ -242,7 +209,6 @@ class TestQAverdictSupersededDispatch(A2AGuardTestBase):
         assert [e["seq"] for e in events] == [new_fail]
 
     def test_duplicate_response_carries_structured_suggestion(self, monkeypatch):
-        """同类结构化字段在 duplicate 分支同样成立。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         fail_seq = self._seed_qa("同 head 复审取证发现 Required 1 项未修复：修复 A")

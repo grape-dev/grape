@@ -1,12 +1,3 @@
-"""issue.review_pass_record：review-pass 可回读快照（迁移 202612210003，Issue #7074）。
-
-review-pass 在 processing / 末节点归一分支只改 status，不落任何可回读字段，导致
-`issues detail.review_point` 恒为空。本列存结构化 pass 快照（result/status/round/
-head/evidence/waiver/at），与 review_points 正文同事务写入。
-
-- 新装库由 ``runtime/schema_ddl._ISSUE_DDL`` 直接带列，本迁移只服务存量库。
-- 非 owner 库的 issue 是跨库视图，跳过等 runtime owner 库收敛。
-"""
 from __future__ import annotations
 
 from src.kernel.config import log

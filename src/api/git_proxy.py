@@ -1,20 +1,3 @@
-"""Git smart-HTTP 代理（P0-1）。
-
-客户端只持有 tko_/tk_，通过 Basic Auth 访问本代理；代理在服务端换仓库 bot PAT，
-再流式转发到 GitCode。客户端永远不接触 bot PAT。
-
-端点：
-  GET  /api/git-proxy/{owner}/{repo}.git/info/refs?service=git-upload-pack|git-receive-pack
-  POST /api/git-proxy/{owner}/{repo}.git/git-upload-pack
-  POST /api/git-proxy/{owner}/{repo}.git/git-receive-pack
-
-边界：
-  - 只支持标准 Git smart HTTP（HTTPS）；不支持 SSH / LFS（后续单独加）。
-  - 复用 `_repo_token` 的同仓 + active 校验；不重新实现一套凭据判定。
-  - Issue #4430：额外接受 `gcred_` 一次性券（`get_repo_git_credential?one_shot=true`
-    签发），在调用上游前硬校验 TTL 与仓库绑定；通过后以 grant 身份现解析上游 token。
-  - 代理进程无状态；会话状态每次查 DB，便于多副本。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -51,11 +34,10 @@ from src.kernel.repo_archive import (
 )
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.vcs_token_metrics import record_auth_failure_safe as _record_vcs_auth_failure
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+from src.kernel.subgroup_routing import add_subgroup_routes
 
 router = APIRouter(prefix="/api/git-proxy", tags=["git-proxy"])
 
-#: 测试可替换为 httpx.MockTransport；生产为 None（默认网络栈）。
 _UPSTREAM_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 _SERVICE_RE = re.compile(r"^git-(upload|receive)-pack$")
@@ -63,7 +45,6 @@ _MAX_TIMEOUT = 600.0
 
 
 def _basic_password(request: Request) -> str:
-    """从 Git Basic Auth 取 password（token）；用户名不参与鉴权。"""
     auth = request.headers.get("authorization", "")
     if not auth.lower().startswith("basic "):
         return ""
@@ -76,7 +57,6 @@ def _basic_password(request: Request) -> str:
 
 
 def _user_from_token(token: str) -> dict:
-    """tko_/tk_ → user dict（字段与 deps.get_current_user_or_api_key 对齐）。"""
     if token.startswith(TAKEOVER_TOKEN_PREFIX):
         info = verify_takeover_token(token)
         if not info:
@@ -112,7 +92,6 @@ def _user_from_token(token: str) -> dict:
 
 
 def _grant_error(state: dict) -> HTTPException:
-    """一次性券的鉴权层拒绝（Issue #4430）：TTL / 仓库绑定在代理处硬校验。"""
     status = str(state.get("status") or "")
     if status == "expired":
         _record_vcs_auth_failure("askpass_short", 401)
@@ -131,15 +110,6 @@ def _grant_error(state: dict) -> HTTPException:
 
 
 def _grant_user(info: dict) -> dict:
-    """grant 行 → user dict（身份来自签发时落库的记录，不接受客户端自述）。
-
-    代理随后用该身份现解析上游平台 token（`_repo_token`），所以平台 token 永不
-    出现在客户端侧，也不需要在库里保存第二份明文。
-    """
-    # 原会话键由 ``inspect_git_credential`` 的 ``task_session_key`` 提供：它按最后一个
-    # 冒号从右截还原，含冒号的 ``conv:<id>`` 不会被截断。
-    # A9：券只记录签发目标仓（可能是场景关联仓），关联仓判定必须以原会话仓为准。
-    # 原会话行不在时退回券绑定仓（历史 standalone 券；签发路径总已先校验会话身份）。
     orig_key = str(info.get("task_session_key") or "")
     session_repo = session_repo_for_grant(orig_key)
     return {
@@ -152,7 +122,6 @@ def _grant_user(info: dict) -> dict:
 
 
 def _repo_from_path(owner: str, repo: str, user: dict) -> tuple[str, str, str]:
-    """路径 → (provider, owner, repo)；repo 允许带 .git 后缀。"""
     _repo = str(repo or "")
     if _repo.endswith(".git"):
         _repo = _repo[:-4]
@@ -170,18 +139,15 @@ def _repo_from_path(owner: str, repo: str, user: dict) -> tuple[str, str, str]:
 
 
 def _upstream_headers(request: Request, repo_key: str, token: str) -> dict[str, str]:
-    """保留 Git 协议头，剔除客户端凭据，注入服务端 bot PAT。"""
     headers: dict[str, str] = {}
     for k, v in request.headers.items():
         _k = k.lower()
         if _k in ("host", "authorization", "connection"):
             continue
         headers[k] = v
-    # 不让上游按协商压缩，避免 aiter_raw 与 Content-Encoding 语义打架。
     headers["accept-encoding"] = "identity"
     if token:
         headers["authorization"] = clone_auth_header(repo_key, token)
-    # 空 token 表示匿名读公开仓：不要发 Basic x-access-token:（GitCode 会 401）。
     return headers
 
 
@@ -196,7 +162,6 @@ def _response_headers(resp: httpx.Response) -> dict[str, str]:
 
 
 def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> None:
-    """Git 代理访问审计：只落身份/目标/结果，不落 token/PAT。"""
     try:
         from src.domains.mgmt.auth.audit import log_audit
         task_id = str(user.get("session_key") or "")
@@ -220,7 +185,7 @@ def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> N
                 "request_id": request.headers.get("x-request-id", ""),
             },
         )
-    except Exception as e:  # noqa: BLE001 - 审计失败不得阻断 Git 传输
+    except Exception as e:
         log.warning(f"git_proxy audit failed repo={repo_key}: {e}")
 
 
@@ -235,13 +200,7 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     _auth_channel = ("askpass_short" if token.startswith(GIT_CREDENTIAL_PREFIX)
                      else "cli_session")
 
-    # Issue #4430：一次性代理券（gcred_）走同一代理，但身份与 TTL 以签发时落库的
-    # grant 行为准：先用 grant 的仓库键解析 provider/owner/repo，再校验仓库绑定；
-    # 过期券在到达上游前就被拒绝，不会产生远端写入。
     if token.startswith(GIT_CREDENTIAL_PREFIX):
-        # 先只读取出 grant 的仓库键，用于把请求路径解析成 (provider, owner, repo)；
-        # 仓库绑定判据只走 verify_git_credential_for_repo 单点实现（与单测同源），
-        # 代理这里不再内联第二套 same_repo_key 判据，避免安全关键判据漂移。
         state = inspect_git_credential(token)
         if state.get("status") != "valid":
             raise _grant_error(state)
@@ -257,9 +216,6 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
         provider, _owner, _repo = _repo_from_path(owner, repo, user)
         repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
 
-    # A9：git 传输层与 git-repo 端点同口径。关联仓只授权「建单 + 评论 + 读」，
-    # 所以 receive-pack（代码写通道）在关联仓必须拒绝——否则 tk_ 能绕过能力闸直接 push。
-    # 会话仓不受影响（check_session_capability 只对关联仓判能力）；off 档整段跳过。
     if suffix == "git-receive-pack":
         from src.api.session_repo_scope import CAP_REPO_PUSH, check_session_capability
         try:
@@ -269,8 +225,6 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
                 _record_vcs_auth_failure(_auth_channel, 403)
             raise
 
-    # S-4：finish 申请后只能读；push 必须等用户确认完成。
-    # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
     if user.get("session_kind") == "takeover" and suffix == "git-receive-pack":
         try:
             from src.domains.runtime import public as _rt_public
@@ -282,10 +236,9 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
                     "message": "接管已申请 finish，等待用户确认；确认前不能 push"})
         except HTTPException:
             raise
-        except Exception as e:  # noqa: BLE001 - 判定失败不阻断读路径
+        except Exception as e:
             log.warning("git_proxy finish check failed: %s", e)
 
-    # 复用现有同仓 + active 校验；返回的 token 只用于服务端出站。
     try:
         upstream_token = str(_repo_token(_owner, _repo, user, provider))
     except HTTPException as _rt_exc:
@@ -304,7 +257,7 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
         upstream_req = client.build_request(
             request.method, url, headers=headers, content=request.stream())
         resp = await client.send(upstream_req, stream=True)
-    except Exception as e:  # noqa: BLE001 - 上游/网络错误必须可归因
+    except Exception as e:
         await client.aclose()
         log.warning(f"git_proxy upstream failed repo={repo_key} method={request.method} url={url}: {e}")
         _audit_access(user, repo_key, request, 502)
@@ -316,15 +269,12 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
              request.method, repo_key, resp.status_code, request.query_params.get("service", ""))
     _audit_access(user, repo_key, request, resp.status_code)
 
-    # Issue #6045：archived 特征响应（push 403 CH.00905403 / 404 Project not found）
-    # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层。
-    # 仅对 >=400 的失败响应做判别（正常 push/pull 流式转发零额外开销）。
     if resp.status_code >= 400:
         if resp.status_code in (401, 403):
             _record_vcs_auth_failure(_auth_channel, resp.status_code)
         try:
             _err_body = await resp.aread()
-        except Exception as e:  # noqa: BLE001 - 读取失败回退原流式语义
+        except Exception as e:
             await resp.aclose()
             await client.aclose()
             log.warning(f"git_proxy error body read failed repo={repo_key}: {e}")
@@ -343,20 +293,16 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
                 layer=FAILURE_LAYER_GIT_PROXY, reason=_reason)
             try:
                 from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
-                # 观测含 DB/审计 I/O：卸载到线程池，避免阻塞 async 事件循环。
                 await asyncio.to_thread(
                     observe_repo_archived, repo_key, source="git_proxy",
                     payload=payload, evidence=f"{request.method} {suffix}")
-            except Exception as e:  # noqa: BLE001 - 观测失败不改变代理错误语义
+            except Exception as e:
                 log.warning(f"repo_archive observe failed source=git_proxy repo={repo_key}: {e}")
             _headers = {"x-grape-error-code": "repo_archived"}
             if payload.get("request_id"):
                 _headers["x-request-id"] = str(payload["request_id"])
             return JSONResponse(status_code=resp.status_code, content=payload,
                                 headers=_headers)
-        # 非归档失败：保留上游状态码/响应头，body 已读入内存（错误体量小）。
-        # Issue #6006：401/403 不改 body（git smart-HTTP 客户端依赖上游原文），
-        # 仅追加失败层响应头，让「本会话全端点 403」下一次可直接归因。
         if resp.status_code in (401, 403):
             _resp_headers = dict(_resp_headers)
             _resp_headers["x-grape-failure-layer"] = classify_failure_layer(

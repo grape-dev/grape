@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""P3 写通道覆盖度盘点（W1/W2/W3 × public 写函数）。
-
-输入：docs/weekly-11/cross-domain-write-channel.csv（30+1 张跨域写表）
-扫描：src/domains/<owner>/public/__init__.py 中的写函数（INSERT/UPDATE/DELETE/REPLACE
-      字面量命中 owner 表），以及 `_xwrite_apply` 的 action 白名单。
-
-输出：docs/weekly-11/write-channel-coverage.md
-判据（方案 §9 P3）：
-  · W2 每张表至少 1 个幂等 public 写函数；W3 每张表至少 1 个 outbox action；
-  · W1 表在非归属域代码中的写引用 = 0（由 foreign-refs 棘轮另行守）。
-
-用法：
-  python3 scripts/check_write_channel_coverage.py            # 刷新报告
-  python3 scripts/check_write_channel_coverage.py --check    # W2/W3 缺函数即失败
-"""
 from __future__ import annotations
 
 import argparse
@@ -34,7 +19,6 @@ _WRITE_RE = re.compile(
 
 
 def scan_public(domain: str) -> dict[str, list[str]]:
-    """返回 {表: [函数名...]}：函数体内出现对该表的写语句即计入。"""
     path = PUBLIC[domain]
     out: dict[str, list[str]] = {}
     if not path.is_file():
@@ -52,7 +36,6 @@ def scan_public(domain: str) -> dict[str, list[str]]:
 
 
 def scan_actions() -> dict[str, list[str]]:
-    """扫描 mgmt/runtime 路由的 xwrite action 白名单 → {动作: [域...]}。"""
     actions: dict[str, list[str]] = {}
     for domain in ("mgmt", "runtime", "insight"):
         path = REPO / "src" / "domains" / domain / "routes" / "internal.py"
@@ -117,8 +100,6 @@ def main(argv: list[str] | None = None) -> int:
     lines += ["", "已登记 xwrite action："
               + ("、".join(f"`{a}`（{'+'.join(d)}）" for a, d in sorted(actions.items())) or "无"),
               ""]
-    # QA G3：action 必须参与判定，否则「已登记 action」只是打印。action 是**域级**登记
-    # （{动作: [域...]}），无法精确到表，因此只用于说明「该表的写方域是否已有 outbox 承接通道」。
     _action_domains = {d for ds in actions.values() for d in ds}
     if missing_w3:
         _write_by = {r["table"]: {w.split(":")[0] for w in (r["write_by"] or "").split(";") if w}
@@ -131,8 +112,6 @@ def main(argv: list[str] | None = None) -> int:
                      + "。outbox 未落地前这些表保持同库写，故 W3 不计入门禁硬失败。")
 
     content = "\n".join(lines)
-    # QA G3：--check 只校验，不得写工作树。此前先 write_text 再判 W2/W3，即使门禁失败
-    # 也已经把产物改脏（复审基线与本地不一致的常见来源）。
     if args.check:
         stale = False
         current = OUT_MD.read_text(encoding="utf-8") if OUT_MD.is_file() else ""

@@ -1,4 +1,3 @@
-"""runtime.public 引擎行写原语单测（P3-5f-2）：批量 upsert / 默认引擎行 / 标签回写。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -6,7 +5,6 @@ from src.kernel import db_registry
 
 
 class ScriptedCursor:
-    """按脚本回放结果：one=依次给 fetchone 的值，all=依次给 fetchall，"rc"=依次给 rowcount。"""
 
     def __init__(self, ones=None, alls=None, rcs=None, lastrowid=99):
         self.ones = list(ones or [])
@@ -53,7 +51,6 @@ def install_cur(monkeypatch, cur):
 
 
 def test_upsert_local_runtimes_updates_existing(monkeypatch):
-    # SET SESSION(0) → SELECT(1) → UPDATE status(1) → UPDATE display(1) → prune(0) → dedupe(0)
     cur = install_tx(monkeypatch, ScriptedCursor(ones=[(11,)], rcs=[0, 1, 1, 1, 0, 0]))
     out = rt.upsert_local_runtimes(
         [{"name": "OpenCode", "installed": True, "healthy": True, "display_name": "OpenCode"}],
@@ -61,15 +58,13 @@ def test_upsert_local_runtimes_updates_existing(monkeypatch):
     assert out["upserted"] == 1 and out["inserted"] == 0
     assert out["ids"] == {"opencode": 11}
     sqls = [e[0] for e in cur.executed]
-    assert sqls[1].startswith("SELECT id FROM agent_runtimes WHERE name=%s")   # sqls[0] 是 SET SESSION
+    assert sqls[1].startswith("SELECT id FROM agent_runtimes WHERE name=%s")
     assert any(s.startswith("UPDATE agent_runtimes SET status='online'") for s in sqls)
     assert any(s.startswith("UPDATE agent_runtimes SET display_name=%s") for s in sqls)
     assert sqls[-1].startswith("DELETE FROM agent_runtimes WHERE credential_id=0 AND id NOT IN")
 
 
 def test_upsert_local_runtimes_inserts_and_syncs_tags(monkeypatch):
-    # SELECT 未命中 → INSERT → 能力行不存在 → 插 'all' → 读回 tags → 回写 agent_tags
-    # SET(0) → SELECT(None) → INSERT → SELECT cap(None) → INSERT cap → SELECT tag → UPDATE tags → prune(0) → dedupe(0)
     cur = install_tx(monkeypatch, ScriptedCursor(
         ones=[None, None], alls=[[("all",)]], rcs=[0, 0, 1, 0, 1, 1, 1, 0, 0]))
     out = rt.upsert_local_runtimes(
@@ -91,7 +86,6 @@ def test_upsert_local_runtimes_skips_uninstalled_new_agent(monkeypatch):
 
 
 def test_upsert_local_runtimes_prune_counts(monkeypatch):
-    # SELECT(None, rc=0) → prune(rc=2) → dedupe(rc=1)
     cur = install_tx(monkeypatch, ScriptedCursor(ones=[None], rcs=[0, 0, 2, 1]))
     out = rt.upsert_local_runtimes([{"name": "gone", "installed": False}], "global", "", "host-a", "T")
     assert out["pruned"] == 2 and out["deduped"] == 1

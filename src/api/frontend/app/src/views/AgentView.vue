@@ -1,7 +1,7 @@
 <template>
   <div class="ag" :style="{ '--agent-hue': hueOf(name) }">
     <AGBreadcrumb :items="eventHistoryCrumbs" />
-    <!-- Agent 头卡（Liquid Glass + agent-hue 染色） -->
+    
     <div class="ag__head">
       <div class="ag__icon">{{ meta.icon || '?' }}</div>
       <div class="ag__info">
@@ -11,12 +11,10 @@
         </div>
         <div class="ag__desc">{{ typeDesc }}</div>
       </div>
-      <!-- 2026-11-19：头卡不再挂引擎 chip。它展示的是「该 agent 会话最近绑定的引擎」
-           （devops_agent_session → agent_runtimes），多仓库共用同一 agent 时会显示
-           别处会话留下的引擎，容易误读；引擎绑定/健康在「引擎」页与「事件」页各有完整入口。 -->
+      
     </div>
 
-    <!-- VOD IM 已绑定卡片（Issue #294） -->
+    
     <div v-if="name === 'vod' && im.im_app_id" class="ag__imcard">
       <div class="ag__imhead">
         <h3>{{ t('agents.config.im_title') }}</h3>
@@ -34,7 +32,7 @@
       </div>
     </div>
 
-    <!-- 统计 -->
+    
     <div class="ag__stats">
       <div class="ag__st">
         <div class="v">{{ totalEvents }}</div>
@@ -47,7 +45,7 @@
       </div>
     </div>
 
-    <!-- 事件历史（Issue #127 搜索+分页） -->
+    
     <AGCard>
       <div class="ag__evt-head">
         <h2>{{ t('agents.event.history_title') }}</h2>
@@ -142,9 +140,7 @@ import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
-// Issue #5415：阶段顺序与流水线/事件页共用同一常量（仅引用，不改既有高亮逻辑）
 import { STAGE_ORDER } from '@/lib/stage-meta.js'
-// Issue #7421：事件列表与详情/看板共用回执展示映射，失败回执不得显示成功
 import { eventDisplay } from '@/lib/event-receipt-status.js'
 
 const G = globalThis
@@ -161,8 +157,6 @@ const pageSize = ref(props.data.events_page_size || 10)
 const keyword = ref('')
 let searchTimer = null
 
-// Issue #4919: 事件历史搜索状态按「Agent 名称 + 仓库」写入 sessionStorage，
-// 从详情返回（组件重新挂载）时恢复关键词/页码/每页条数并重新拉取同条件结果。
 const EVENT_SEARCH_PREFIX = 'agentEventSearch:'
 const EVENT_PAGE_SIZES = [10, 20, 50]
 function eventSearchKey() {
@@ -183,7 +177,6 @@ function saveEventSearch() {
       JSON.stringify({ keyword: keyword.value, page: page.value, pageSize: pageSize.value })
     )
   } catch (e) {
-    /* sessionStorage 不可用（隐私模式）时降级为不持久化 */
   }
 }
 function restoreEventSearch() {
@@ -261,20 +254,17 @@ const m = computed(function () {
 const es = computed(function () {
   return m.value.event_stats || {}
 })
-// Issue #4240：状态集合单一来源（与后端 EVENT_STATUSES 对齐），驱动统计卡与总量
 const EVENT_STATUSES = ['pending', 'completed', 'running', 'failed', 'cancelled']
 const statusCards = computed(function () {
   return EVENT_STATUSES.map(function (s) {
     return { key: s, count: es.value[s] || 0 }
   })
 })
-// Issue #4240：总量取五状态之和，保证状态卡数字加总等于总量
 const totalEvents = computed(function () {
   return statusCards.value.reduce(function (sum, c) {
     return sum + c.count
   }, 0)
 })
-// Issue #4240：原始总数（不受 keyword 影响）；缺省/不可用时回退状态之和
 const rawTotal = computed(function () {
   const raw = m.value.total_events_raw
   if (raw === undefined || raw === null) return totalEvents.value
@@ -336,7 +326,6 @@ function statusText(ev) {
   return val !== key ? val : ev.status
 }
 
-// Issue #5394：返回流水线并保留原选中流水线（用 issue 号 focus）；无来源时退回浏览器历史。
 function backToPipeline() {
   if (sourceIssue.value && G.app && typeof G.app.nav === 'function') {
     G.app.nav('pipe', sourceIssue.value)
@@ -368,10 +357,8 @@ function nextPage() {
   reload()
 }
 
-// Issue #127: debounced search
 function searchDebounced() {
   if (searchTimer) clearTimeout(searchTimer)
-  // Issue #4919: 关键词被清空时立即清理已保存状态，避免防抖窗口内返回残留旧条件
   if (!keyword.value.trim()) saveEventSearch()
   searchTimer = setTimeout(searchNow, 350)
 }
@@ -381,7 +368,6 @@ function searchNow() {
   reload()
 }
 
-// 事件重载（保留 URL state 的 issue_number 高亮参数）
 function reload() {
   const repo = G.app.currentRepo()
   if (!repo || !props.name) return
@@ -392,7 +378,6 @@ function reload() {
     const st = window.history.state
     if (st && st.param) qs += '&issue_number=' + encodeURIComponent(st.param)
   } catch (e) {
-    /* ignore */
   }
   G.API.get('/agents/' + props.name + '/' + repo.owner + '/' + repo.name + qs)
     .then(function (d) {
@@ -403,7 +388,6 @@ function reload() {
     .catch(function () {})
 }
 
-// Issue #108: 点击事件行清除 history state 中的 issue_number，返回时不再高亮
 function rowClick(ev) {
   const cur = window.history.state
   if (cur && cur.param) {
@@ -412,7 +396,6 @@ function rowClick(ev) {
   G.app.nav('event', ev.seq)
 }
 
-// Issue #294: VOD IM 解绑（只带 im_unbind 标记，保留引擎/技能/订阅配置）
 function unbindVodIm() {
   const repo = G.app.currentRepo()
   if (!repo) return G.app.showToast(t('agents.toast.select_repo_first'))
@@ -436,12 +419,9 @@ function unbindVodIm() {
   )
 }
 
-// Issue #108: 滚动定位到第一个高亮事件行
 import { onMounted } from 'vue'
 onMounted(function () {
-  loadEngineMeta() // [P0b B6] 引擎徽标元数据（/api/engines/meta，descriptor 派生）
-  // Issue #4919: 挂载时恢复上次搜索条件，并以同一条件重新拉取结果列表
-  // Issue #5394：带 seq 深链时目标定位优先，避免恢复的搜索页码覆盖后端算出的目标页
+  loadEngineMeta()
   if (!highlightSeq.value && restoreEventSearch()) reload()
   if (highlightSeq.value || highlightId.value) {
     setTimeout(function () {
@@ -456,9 +436,6 @@ onMounted(function () {
 .ag {
   font-family: var(--f-family);
 }
-/* Liquid Glass head card: glass surface tinted with the agent hue
- * (color-mix resolves var() colors — the old meta.color+'33' concat produced
- * invalid CSS that got dropped, leaving a flat text dump) */
 .ag__head {
   background: color-mix(in srgb, var(--glass-bg) 88%, var(--agent-hue) 12%);
   -webkit-backdrop-filter: blur(var(--glass-blur));
@@ -668,8 +645,6 @@ onMounted(function () {
 .ag__evt-table tbody tr:hover td {
   background: var(--c-bg);
 }
-/* Issue #5394：从流水线点进来的目标事件持久高亮（seq 精确匹配）。
-   左侧 3px 主题色竖条 + 淡背景 + 一次性呼吸动画，动画结束保留标记。 */
 .ag__evt-table tbody tr.hl-flash td,
 .ag__evt-table tbody tr.is-current td {
   background: color-mix(in srgb, var(--agent-hue) 12%, transparent);

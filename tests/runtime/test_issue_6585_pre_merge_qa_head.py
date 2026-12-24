@@ -1,14 +1,3 @@
-"""Issue #6585：pre-merge QA gate 关联解析收敛 + 被审 head 校验。
-
-验收四类：
-- 仅含引用性 #N（参照/参见）的 PR 不再被这些单旧 fail 结论拦截；
-- rebase 后 head 变化时旧 head 的 qa fail 不拦截当前 head（stale 放行）；
-- 显式关联单且被审 head == 当前 head 的真实 fail 仍 409，detail 带两段 sha；
-- qa 事件 head 缺失时按 stale-unknown 放行。
-
-跑法（仓库根目录）：
-PYTHONPATH=. python -m pytest -q tests/runtime/test_issue_6585_pre_merge_qa_head.py
-"""
 import json
 import os
 from unittest.mock import patch
@@ -16,8 +5,8 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:org/issue6585"
 NUM = 6585
@@ -101,7 +90,6 @@ def _run_gate(detail):
 
 
 def test_reference_only_numbers_do_not_gate():
-    """正文「参照 #833」不把 #833 的旧 fail 带进当前 PR 门禁。"""
     _seed_issue(num=833)
     _seed_qa_fail(833, HEAD)
     _seed_issue(num=NUM)
@@ -113,7 +101,6 @@ def test_reference_only_numbers_do_not_gate():
 
 
 def test_explicit_association_same_head_still_blocks_with_shas():
-    """显式关联 + 被审 head == 当前 head + fail → 409，detail 结构化含两段 sha。"""
     _seed_issue(num=NUM)
     _seed_qa_fail(NUM, HEAD)
     _exc, _log = _run_gate(_detail(
@@ -132,7 +119,6 @@ def test_explicit_association_same_head_still_blocks_with_shas():
 
 
 def test_stale_head_after_rebase_does_not_block():
-    """rebase 后当前 head 与 qa 被审 head 不同 → stale 放行并记录两段 sha。"""
     _seed_issue(num=NUM)
     _seed_qa_fail(NUM, OLD_HEAD)
     _exc, _log = _run_gate(_detail(
@@ -148,7 +134,6 @@ def test_stale_head_after_rebase_does_not_block():
 
 
 def test_missing_reviewed_head_does_not_block():
-    """qa 事件无被审 head 字段 → stale-unknown 放行，不误拦。"""
     _seed_issue(num=NUM)
     _seed_qa_fail(NUM, "")
     _exc, _log = _run_gate(_detail(

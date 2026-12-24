@@ -58,7 +58,6 @@ defineProps({
 })
 defineEmits(['close', 'go'])
 
-// D1（#5515 复审）：不做组件内 zh 兜底，走 skills.scene_apply_guide.* 语言包纯 key 取值（zh/en 双包已有词条）
 function t(key) {
   const full = 'skills.scene_apply_guide.' + key
   return G.I18N.t(full)

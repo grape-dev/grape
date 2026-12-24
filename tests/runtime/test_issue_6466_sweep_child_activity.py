@@ -1,8 +1,3 @@
-"""Issue #6466 S4：停摆扫描在子进程活跃时跳过回炉（路径级）。
-
-子进程有 CPU 推进（npm install 等长命令）时，任务无有效进展不应被判停摆回炉；
-子进程无活动时语义不变，仍按原判据回炉。任务总超时由 timeout sweep 收口。
-"""
 import json
 import os
 import time

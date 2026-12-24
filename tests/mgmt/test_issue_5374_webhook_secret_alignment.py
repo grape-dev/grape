@@ -1,13 +1,3 @@
-"""Issue #5374 回归用例：webhook 验签密钥单一事实源 + 托管复用幂等。
-
-锁定四档改动：
-  S1/B：`resolve_webhook_reuse` 决策表（复用时禁止轮换 / 无密钥重建 / 删旧失败 loud fail）
-        与四入口接线（源码级：入口不再各自写删旧判定）。
-  S2/C：`setup_github_webhook` 缺密钥必须抛错（不得回落调用方 token）。
-  S3/A+D：`get_repo_webhook_config` 读优先级 secret > rc > 平台列（平台列仅末位兼容），并输出来源。
-  S4：存量对齐（单仓失败记 webhook_pending 不阻塞）、对账（仅密钥类 reason + 1h 冷却）、
-      GitHub ping 校验。
-"""
 from __future__ import annotations
 
 import inspect
@@ -19,9 +9,6 @@ from src.domains.mgmt.user import repo_manager as rm
 from src.domains.mgmt.user import webhook_alignment as align
 
 
-# ===========================================================================
-# S1：决策表
-# ===========================================================================
 
 _CFG_REMOVE_OK = {"remove_webhook": lambda *a, **kw: True}
 _REMOVE_ARGS = ("tok", "owner", "repo")
@@ -68,10 +55,6 @@ class TestResolveWebhookReuse:
         assert (out["action"], out["secret"]) == (rm.WEBHOOK_REUSE_CREATE, "S-KEPT")
 
     def test_path_a_without_stored_secret_rebuilds_with_random(self):
-        """2026-12-19（无灰度）：路径 A 无库内密钥 → 删旧重建 + 新随机密钥。
-
-        旧语义（复用 + secret="" = 方言 token 当密码）随缺陷退役。
-        """
         removed = []
         cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
         out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 9, False,
@@ -81,7 +64,6 @@ class TestResolveWebhookReuse:
         assert len(str(out["secret"] or "")) > 20
 
     def test_path_a_with_stored_secret_reuses(self):
-        """路径 A 的库内密钥也是随机密钥；命中后原样复用，不再每轮删建 hook。"""
         removed = []
         cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
         out = rm.resolve_webhook_reuse(cfg, "gitcode:o/r", 10, False,
@@ -109,7 +91,6 @@ class TestResolveWebhookReuse:
         assert out["reason"] == "remove_unavailable"
 
     def test_three_consecutive_hostings_keep_one_secret(self):
-        """验收 1：连续 3 次托管 = 1 个密钥 + 1 条 hook。"""
         removed, created = [], []
         cfg = {"remove_webhook": lambda *a: removed.append(a[-1])}
         hook_id, stored = 0, ""
@@ -129,7 +110,6 @@ class TestResolveWebhookReuse:
 
 
 class TestOwnerWebhookModeCanonical:
-    """判定的唯一实现下沉到 repo_manager，路由层只做薄封装。"""
 
     def test_github_dialect_is_owner_mode(self):
         assert rm.owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
@@ -146,9 +126,6 @@ class TestOwnerWebhookModeCanonical:
         assert "owner_webhook_mode(hcfg, use_path_b)" in src
 
 
-# ===========================================================================
-# S1：setup_webhook_kwargs 第三参 = owner_webhook 语义
-# ===========================================================================
 
 class TestSetupWebhookKwargsSemantics:
     def test_github_style_sends_secret_in_owner_mode(self):
@@ -157,36 +134,24 @@ class TestSetupWebhookKwargsSemantics:
 
     def test_github_style_never_sends_token_as_secret(self):
         fn = rm._setup_kwargs_fn("github_web")
-        # owner 模式但密钥空 → 不下发（由 setup_github_webhook 抛错），绝不回落 token
         assert fn("", "tok", True) == {}
         assert fn("S", "tok", False) == {}
 
     def test_gitee_style_rejects_dialect_token_for_path_a(self):
-        """2026-12-19（无灰度）：路径 A 不允许再用方言 token 当 password（空 secret 抛错）。"""
         kw = rm._setup_kwargs_fn("gitee_v5")
         with pytest.raises(RuntimeError, match="secret 为空"):
             kw("", "dialect-token", False)
         assert kw("rand-secret", "dialect-token", False) == {"webhook_password": "rand-secret"}
 
 
-# ===========================================================================
-# S1：四入口接线（源码级，防再次各自手写判定）
-# ===========================================================================
 
 def test_all_four_entries_call_the_unique_helper():
-    """AGENTS.md §5 源级守卫：入口不得自己手写复用判定。
-
-    路由层的收口点是 `_apply_webhook_reuse`（调唯一实现 + 失败结构化 502，CS1-14）；
-    既承认直调 `resolve_webhook_reuse(`，也承认经由该 seam——但 seam 自身必须调用
-    唯一实现（下一段断言），这样「换一层壳」不会悄悄绕开决策表。
-    """
     for func in (repos_mod.host_repo, repos_mod.create_new_repo, repos_mod.repair_host):
         src = inspect.getsource(func)
         assert ("resolve_webhook_reuse(" in src or "_apply_webhook_reuse(" in src), \
             f"{func.__name__} 必须调用唯一判定实现（或其收口 seam）"
     seam = inspect.getsource(repos_mod._apply_webhook_reuse)
     assert "resolve_webhook_reuse(" in seam, "_apply_webhook_reuse 必须委托唯一实现"
-    # 旧写法（各自 try/remove + 静默复用）不得残留
     joined = "".join(inspect.getsource(f) for f in
                      (repos_mod.host_repo, repos_mod.create_new_repo, repos_mod.repair_host))
     assert "remove old webhook failed (will reuse)" not in joined
@@ -198,13 +163,9 @@ def test_removal_is_centralised_in_helper():
     assert "loud fail" in src, "删旧失败必须标注 loud fail 语义"
 
 
-# ===========================================================================
-# S2：建 hook 不得把调用方 token 当密钥
-# ===========================================================================
 
 class TestSetupGithubWebhookSecret:
     def test_missing_secret_generates_and_persists_random(self, monkeypatch):
-        """C 档：缺省密钥时生成随机密钥并回写库内，绝不复用调用方 token。"""
         import src.domains.mgmt.user.db as mgmt_db
 
         seen, persisted = {}, []
@@ -224,7 +185,6 @@ class TestSetupGithubWebhookSecret:
         assert persisted == [("github:o/r", secret)], "生成的密钥必须落到库内（回读确认）"
 
     def test_persist_failure_removes_hook_and_raises(self, monkeypatch):
-        """回写失败必须删掉刚建的 hook 并 loud fail，不留半套状态。"""
         import src.domains.mgmt.user.db as mgmt_db
 
         removed = []
@@ -253,9 +213,6 @@ class TestSetupGithubWebhookSecret:
         assert seen["body"]["config"]["secret"] != "tok-oauth"
 
 
-# ===========================================================================
-# S3：读路径优先级 + 来源可观测（四 provider 参数化）
-# ===========================================================================
 
 class _FakeCursor:
     def execute(self, *a, **kw):
@@ -304,19 +261,12 @@ class TestWebhookReadPriority:
         assert cfg["webhook_secret_source"] == "webhook_secret"
 
     def test_rc_before_platform_column(self, monkeypatch, provider, col):
-        """F0（Critical）：rc 必须先于平台列。
-
-        S82 之后凭据单写 rc、平台 token 列冻结；全局换发只「重建 hook + 写 rc」，
-        不写平台列。若平台列优先，换发后的路径 A 仓会拿旧 token 验签 → 该 provider
-        下投递全量 403，且库里看不出异常。
-        """
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "OLD-COLUMN"}
         cfg = _webhook_cfg(monkeypatch, row, rc_value="NEW-RC-TOKEN")
         assert cfg["webhook_token"] == "NEW-RC-TOKEN"
         assert cfg["webhook_secret_source"] == "repo_credential"
 
     def test_platform_column_used_when_rc_empty(self, monkeypatch, provider, col):
-        """rc 没值时平台列仍作存量兼容位（顺序末位，但不可丢）。"""
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "TOKEN-COL"}
         cfg = _webhook_cfg(monkeypatch, row, rc_value="")
         assert cfg["webhook_token"] == "TOKEN-COL"
@@ -339,7 +289,6 @@ class TestWebhookReadPriority:
         assert cfg == {}
 
     def test_platform_column_ciphertext_is_decrypted(self, monkeypatch, provider, col):
-        """复审 R2：平台列写侧是 N3 密文，验签读回必须解密（否则拿密文当 HMAC 密钥 → 403）。"""
         from src.domains.mgmt.auth.credential_crypto import encrypt
 
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "",
@@ -350,15 +299,11 @@ class TestWebhookReadPriority:
         assert cfg["webhook_secret_source"] == "platform_column"
 
     def test_platform_column_legacy_plaintext_passes_through(self, monkeypatch, provider, col):
-        """存量明文行（无信封分隔符）必须原样可用——向前兼容零迁移。"""
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "LEGACY-PLAIN"}
         cfg = _webhook_cfg(monkeypatch, row, rc_value="")
         assert cfg["webhook_token"] == "LEGACY-PLAIN"
 
 
-# ===========================================================================
-# S4：存量对齐（单仓失败不阻塞）
-# ===========================================================================
 
 def _patch_alignment_io(monkeypatch, *, token="tok", setup_fail=()):
     import src.domains.mgmt.user.db as mgmt_db
@@ -406,20 +351,15 @@ def test_align_backfills_secret_and_isolates_failures(monkeypatch):
     assert summary["total"] == 2
     assert summary["aligned"] == 1
     assert summary["pending"] == 1, "单仓失败必须隔离，不阻塞其余仓"
-    # 成功仓：删旧 → 建新 → 写库 → 清平台令牌列
     assert ("o", "good", 55) in calls["remove"]
     assert added and added[0][1]["webhook_secret"]
     assert "github:o/good" in cleared
-    # 失败仓记 webhook_pending（不写密钥）
     assert ("github:o/bad", align.PENDING_STATUS, align.PENDING_STEP) in status
     assert all(a[0][0] != "gitcode:x" for a in added)
-    # Issue #7632：凭据去留只由上游对账决定——本例平台卡没有 find_webhook，
-    # 对账无法判定，库内 hook 记录与密钥保留，不得按本地推断清空。
     assert _state == [], "无法确认上游状态时不得清空库内 hook 记录"
 
 
 def test_align_keeps_state_when_remove_itself_fails(monkeypatch):
-    """删旧就失败时上游 hook 可能还在，不能清库内 id（否则下轮会重建出第二条）。"""
     cfg, added, status, cleared, calls, token, _state = _patch_alignment_io(monkeypatch)
 
     def _remove_fail(tok, owner, repo, hook_id):
@@ -454,9 +394,6 @@ def test_align_skips_without_webhook_url(monkeypatch):
     assert summary["skipped"] == 1 and summary["aligned"] == 0
 
 
-# ===========================================================================
-# S4：对账（仅密钥类 reason、同仓 1h 冷却、只处理已托管仓）
-# ===========================================================================
 
 def test_signature_reasons_exclude_absent():
     assert "absent" not in align.SIGNATURE_REASONS, "没带凭据属平台侧配置缺失，重建无用"
@@ -502,17 +439,8 @@ def test_reconcile_managed_guard(monkeypatch):
     assert out["skipped"] == 1 and called == []
 
 
-# ===========================================================================
-# S4：GitHub ping 校验
-# ===========================================================================
 
 def _ping_delivery(code: int, *, fresh: bool = True, ago: int = 3600):
-    """惰性 ping 投递工厂：**调用时刻**即投递生成时刻。
-
-    probe 以「POST ping 之前」为界判断本次投递，所以用例里的投递必须在请求发生时
-    才生成（fresh=False 则回拨到上一轮探测）。直接返回 dict 会让时间戳早于 probe
-    起始，被正确判成历史投递。
-    """
     def _make() -> dict:
         from datetime import datetime, timedelta, timezone
 
@@ -528,7 +456,6 @@ def _materialize(deliveries):
 
 
 class TestGithubPingVerify:
-    """复审 R1：三态判定只认**本次探测产生**的最新一条 ping。"""
 
     def _patch(self, monkeypatch, deliveries, raise_at=None):
         calls = []
@@ -567,21 +494,16 @@ class TestGithubPingVerify:
         assert calls == []
 
     def test_stale_2xx_ping_cannot_mask_current_failure(self, monkeypatch):
-        """复审 R1 红相：旧 ping 2xx 仍在窗口内 + 本次 ping 4xx → 必须判 mismatch。"""
         self._patch(monkeypatch, [_ping_delivery(403), _ping_delivery(200, fresh=False)])
         out = align.probe_github_webhook_ping("tok", "o", "r", 7, sleep=lambda s: None)
         assert out == align.PING_MISMATCH, "历史 ping 的 2xx 不得把当前不一致的 hook 判成健康"
 
     def test_only_stale_ping_is_unavailable(self, monkeypatch):
-        """只有上一次探测的 ping（无本次投递）→ 不可归属，判 unavailable 而不是 ok。"""
         self._patch(monkeypatch, [_ping_delivery(200, fresh=False)])
         out = align.probe_github_webhook_ping("tok", "o", "r", 7, sleep=lambda s: None)
         assert out == align.PING_UNAVAILABLE
 
 
-# ===========================================================================
-# 复审 Required：repair_host 行为级用例 + 路径 A stale secret 清理 + 调度接线
-# ===========================================================================
 
 def _repair_cfg(*, dialect="gitee_v5", bot_token="bot-token", find_id=61,
                 created_id=701, removed=None):
@@ -632,15 +554,11 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
     monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)
     monkeypatch.setattr(rm2, "get_hosting_provider_config", lambda p: cfg)
     monkeypatch.setattr(rm2, "bot_is_maintainer", lambda *a: True)
-    # Issue #7632：repair 现在对「无托管人 / 未注册」的行要过认领闸门（上游 admin/owner 探测）。
-    # 这些用例验的是 ping/重建/审计链路，与真实上游权限无关——同 test_repos_host_provider.py
-    # 口径直接放行，避免探测把要测的分支挡掉。
     monkeypatch.setattr(repos_mod, "_claim_allowed", lambda user, repo_key: True)
     return added, cleared
 
 
 def test_repair_host_ping_rebuild_failure_persists_new_state(monkeypatch):
-    """复用 ping 不一致时统一走方言级自愈重建，新 hook_id/secret 落库自洽。"""
     cfg = _repair_cfg(dialect="github_web", find_id=88, created_id=777)
     added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-OLD")
     monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "owner-token")
@@ -657,9 +575,6 @@ def test_repair_host_ping_rebuild_failure_persists_new_state(monkeypatch):
     assert kwargs["webhook_secret"] and kwargs["webhook_secret"] != "S-OLD"
 
 
-# （`test_alignment_scheduler_registered_in_three_entrypoints` 已由行为级
-#  `test_mgmt_task_group_starts_and_stops_alignment_once` 取代：A8/CS7-08 收敛为
-#  mgmt 任务组唯一登记，入口文件里不该再出现直接 start。）
 
 
 def test_start_alignment_scheduler_creates_task():
@@ -674,7 +589,6 @@ def test_start_alignment_scheduler_creates_task():
 
 
 def test_token_resolver_prefers_host_user_token(monkeypatch):
-    """Required：host_user_id → 用户该平台令牌，避免 owner 模式仓整批 pending。"""
     import src.api.deps as deps
     import src.domains.mgmt.public as mgmt_public
     import src.domains.mgmt.user.db as mgmt_db
@@ -688,7 +602,6 @@ def test_token_resolver_prefers_host_user_token(monkeypatch):
 
 
 def test_repair_host_owner_reuse_keeps_secret_and_skips_rebuild(monkeypatch):
-    """行为级：hook 已存在且库有密钥时，repair 复用原密钥、不删不建（幂等）。"""
     removed = []
     cfg = _repair_cfg(dialect="github_web", find_id=91, created_id=999, removed=removed)
     added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-KEEP")
@@ -703,9 +616,6 @@ def test_repair_host_owner_reuse_keeps_secret_and_skips_rebuild(monkeypatch):
     assert added and added[-1][1]["webhook_secret"] == "S-KEEP"
     assert added[-1][1]["webhook_id"] == 91
 
-# ===========================================================================
-# 复审收口：owner 模式写 bot token 不得动 webhook 三件套（Issue #5374）
-# ===========================================================================
 
 class _FakeProvider:
     def __init__(self, tok_col, wt_col):
@@ -765,7 +675,6 @@ def _patch_bot_token_io(monkeypatch, provider, tok_col, wt_col):
 
 
 def test_owner_mode_bot_token_write_keeps_webhook_credentials(monkeypatch):
-    """GitHub（owner 模式）：写 bot token 只写 bot 列，不碰 webhook token/secret/id。"""
     sql, creds = _patch_bot_token_io(monkeypatch, "github", "bot_github_token",
                                      "github_webhook_token")
     import src.domains.mgmt.user.db as mgmt_db
@@ -780,7 +689,6 @@ def test_owner_mode_bot_token_write_keeps_webhook_credentials(monkeypatch):
 
 
 def test_path_a_bot_token_write_still_rebuilds_webhook_semantics(monkeypatch):
-    """路径 A（gitcode）：保持存量语义——写 webhook token 列 + 清 secret + 写 hook id。"""
     sql, creds = _patch_bot_token_io(monkeypatch, "gitcode", "bot_gitcode_token",
                                      "gitcode_webhook_token")
     import src.domains.mgmt.user.db as mgmt_db
@@ -793,12 +701,6 @@ def test_path_a_bot_token_write_still_rebuilds_webhook_semantics(monkeypatch):
 
 
 def test_gitcode_write_still_clears_secret_even_without_global_bot(monkeypatch):
-    """对照组：gitcode 即使当前是路径 B（无全局 bot token），写 bot token 仍要清 secret。
-
-    owner 判定只认 `github_web` 方言；若把它写成 `owner_webhook_mode(...)`，路径 B 的
-    gitcode 也会被判 owner → secret 不清 → 重建后的 hook 用 bot token 验签、库里仍按
-    旧 secret 读 → 403。
-    """
     import src.domains.mgmt.user.db as mgmt_db
     import src.domains.mgmt.user.repo_manager as rm_mod
 
@@ -821,7 +723,6 @@ class _SelectCursor(_RecCursor):
 
 
 def test_set_managed_repo_webhook_secret_verifies_by_readback(monkeypatch):
-    """回写后必须回读确认；写进去的不是目标值要返回 False（否则上游/库仍不一致）。"""
     import src.domains.mgmt.user.db as mgmt_db
 
     sql = []
@@ -866,7 +767,6 @@ def test_rebuild_managed_webhook_clears_state_when_create_fails(monkeypatch):
 
 
 class TestPingRetry:
-    """复审 R1：轮询要等「本次探测」的 ping 投递，不能拿窗口内历史投递交差。"""
 
     def _scripted(self, monkeypatch, responses):
         seq = list(responses)
@@ -905,7 +805,6 @@ class TestPingRetry:
 
 
 def test_repair_host_ping_unavailable_keeps_hook(monkeypatch):
-    """repair 判据不可用：保留 hook、不重建，不返回「修复失败」。"""
     removed = []
     cfg = _repair_cfg(dialect="github_web", find_id=92, created_id=998, removed=removed)
     added, status = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-KEEP")
@@ -920,12 +819,10 @@ def test_repair_host_ping_unavailable_keeps_hook(monkeypatch):
 
 
 def test_owner_rows_include_pending_without_hook_id(monkeypatch):
-    """CS3-08：删旧成功/建新失败的仓（hook_id=0 + pending）下一轮仍须被对齐选中。"""
     seen_sql = []
 
     def _fake_scan(sql, params=(), page_size=200):
         seen_sql.append(sql)
-        # (repo_key, webhook_id, host_status) —— host_status=pending 仍须被纳入（队尾重试）
         return [("github:o/r", 0, "webhook_pending")]
 
     import src.domains.mgmt.user.repo_manager as rm_mod
@@ -938,7 +835,6 @@ def test_owner_rows_include_pending_without_hook_id(monkeypatch):
 
 
 def test_rc_webhook_candidate_is_decrypted(monkeypatch):
-    """N3/F2：rc webhook 行是 N3 密文，候选必须先解密再当令牌。"""
     from src.domains.insight import public as insight_public
     import src.domains.mgmt.user.db as mgmt_db
 
@@ -955,7 +851,6 @@ def test_rc_webhook_candidate_is_decrypted(monkeypatch):
 
 
 def test_alignment_scans_do_not_fetchall_under_lock():
-    """A7 门禁：两个扫描函数不得在 db_lock 内 fetchall（分页 fetchone）。"""
     import inspect
 
     for fn in (align._owner_mode_rows, align.clear_path_a_stale_secrets):
@@ -963,12 +858,8 @@ def test_alignment_scans_do_not_fetchall_under_lock():
         assert "fetchall" not in src, f"{fn.__name__} 仍持锁 fetchall"
 
 
-# ===========================================================================
-# S5：C3 审计留痕（删旧重建 / 重建失败 / 密钥写入与清空）
-# ===========================================================================
 
 def _capture_audit(monkeypatch):
-    """替身捕获 `log_audit`（被测代码在调用期 import，patch 源模块即可）。"""
     import src.domains.mgmt.auth.audit as audit_mod
 
     rows = []
@@ -982,7 +873,6 @@ def _capture_audit(monkeypatch):
 
 
 def test_rebuild_branch_writes_one_audit_row_without_secret(monkeypatch):
-    """删旧重建必须在 mgmt 审计链留一行，且 detail 不含新密钥值。"""
     rows = _capture_audit(monkeypatch)
     cfg = {"remove_webhook": lambda *a: True}
     out = rm.resolve_webhook_reuse(cfg, "github:owner/repo", 88, True,
@@ -1000,17 +890,14 @@ def test_rebuild_branch_writes_one_audit_row_without_secret(monkeypatch):
 
 
 def test_rebuild_audit_carries_actor(monkeypatch):
-    """托管入口把自己的操作者传下去（后台任务可留空），审计要能回答「谁换的」。"""
     rows = _capture_audit(monkeypatch)
     cfg = {"remove_webhook": lambda *a: True}
     rm.resolve_webhook_reuse(cfg, "github:o/r", 9, True, stored_secret="",
                              remove_args=_REMOVE_ARGS, actor_user_id="u-1")
-    # CS2-04：user_id 是「被操作的用户」——webhook 操作对象是仓库，故恒 0，只写 operator_id
     assert rows and rows[0]["user_id"] == 0 and rows[0]["operator_id"] == "u-1"
 
 
 def test_rebuild_failure_branch_writes_error_audit_row(monkeypatch):
-    """删旧失败是 loud fail —— 必须留 error 行（否则生产侧只有滚动日志）。"""
     rows = _capture_audit(monkeypatch)
 
     def _boom(*a):
@@ -1028,7 +915,6 @@ def test_rebuild_failure_branch_writes_error_audit_row(monkeypatch):
 
 
 def test_reuse_branch_writes_no_audit_row(monkeypatch):
-    """纯复用不动上游对象，不刷审计（否则日常重托管会把审计链淹掉）。"""
     rows = _capture_audit(monkeypatch)
     cfg = {"remove_webhook": lambda *a: True}
     rm.resolve_webhook_reuse(cfg, "github:o/r", 3, True,
@@ -1037,7 +923,6 @@ def test_reuse_branch_writes_no_audit_row(monkeypatch):
 
 
 def test_create_branch_writes_create_audit_row(monkeypatch):
-    """create 会真的在上游建 hook（写操作）——必须留痕，否则「哪次托管建的」无行可查。"""
     rows = _capture_audit(monkeypatch)
     cfg = {"remove_webhook": lambda *a: True}
     out = rm.resolve_webhook_reuse(cfg, "github:o/r", None, True,
@@ -1053,7 +938,6 @@ def test_create_branch_writes_create_audit_row(monkeypatch):
 
 
 def test_clear_webhook_secret_writes_stale_clear_audit(monkeypatch):
-    """路径 A 清理 stale secret 是写操作，必须留痕（detail 不含值）。"""
     import src.domains.mgmt.user.db as mgmt_db
 
     rows = _capture_audit(monkeypatch)
@@ -1070,7 +954,6 @@ def test_clear_webhook_secret_writes_stale_clear_audit(monkeypatch):
 
 
 def test_set_webhook_secret_write_result_is_audited(monkeypatch):
-    """回读不一致（False）与成功（True）都要各留一行，result 可区分。"""
     import src.domains.mgmt.user.db as mgmt_db
 
     rows = _capture_audit(monkeypatch)
@@ -1090,7 +973,6 @@ def test_set_webhook_secret_write_result_is_audited(monkeypatch):
 
 
 def test_webhook_audit_event_types_are_registered():
-    """event_type 未登记时 log_audit 只打 warning 就丢弃——名字必须进白名单。"""
     from src.domains.mgmt.auth.audit import EVENT_TYPES
 
     assert "webhook.rebuild" in EVENT_TYPES
@@ -1098,10 +980,9 @@ def test_webhook_audit_event_types_are_registered():
 
 
 def test_add_managed_repo_audits_secret_change_only(monkeypatch):
-    """常规托管写入走 `add_managed_repo`（CS8-05）：值变了必须留痕，同值复用不刷链。"""
     import src.domains.mgmt.user.db as mgmt_db
 
-    _row = ("", "S-OLD", "", "", "", 0, "", "")   # + webhook_id / dev_scene / bot_username
+    _row = ("", "S-OLD", "", "", "", 0, "", "")
     rows = _capture_audit(monkeypatch)
     db = _RecDb([])
     db.cursor = lambda: _SelectCursor([], _row)
@@ -1125,7 +1006,6 @@ def test_add_managed_repo_audits_secret_change_only(monkeypatch):
 
 
 def test_add_managed_repo_audits_secret_clear(monkeypatch):
-    """路径 A 清密钥（值从有到无）也是写操作，要留 action=secret_cleared。"""
     import src.domains.mgmt.user.db as mgmt_db
 
     rows = _capture_audit(monkeypatch)
@@ -1151,7 +1031,6 @@ def _consistent_cfg(*, fail_create=False):
 
 
 def test_self_heal_rebuild_writes_audit_row(monkeypatch):
-    """架构守护 F1（Critical）：复用自愈的删旧重建与 resolve 分支同口径留痕。"""
     rows = _capture_audit(monkeypatch)
     ok = rm.ensure_github_hook_consistent(
         _consistent_cfg(), "o", "r", "https://x", 7, "S", "tok",
@@ -1180,7 +1059,6 @@ def test_self_heal_rebuild_failure_writes_error_audit_row(monkeypatch):
 
 
 def test_self_heal_healthy_and_unknown_write_no_audit_row(monkeypatch):
-    """探测通过 / 不可用都不动上游对象，不得落行。"""
     rows = _capture_audit(monkeypatch)
     rm.ensure_github_hook_consistent(_consistent_cfg(), "o", "r", "https://x", 7, "S", "tok",
                                      ping_probe=lambda *a: "ok", repo_key="github:o/r")
@@ -1190,7 +1068,6 @@ def test_self_heal_healthy_and_unknown_write_no_audit_row(monkeypatch):
 
 
 def test_repair_host_ping_rebuild_writes_audit_row(monkeypatch):
-    """repair_host 的 ping 强制重建同样要留痕（架构守护 F1 的另一条路径）。"""
     cfg = _repair_cfg(dialect="github_web", find_id=88, created_id=777)
     added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-OLD")
     rows = _capture_audit(monkeypatch)
@@ -1206,17 +1083,11 @@ def test_repair_host_ping_rebuild_writes_audit_row(monkeypatch):
     assert rebuild_rows[0]["detail"]["reason"] == "self_heal_ping_mismatch"
     assert rebuild_rows[0]["detail"]["hook_id"] == 88
     assert rebuild_rows[0]["operator_id"] == "u1"
-    # 统一自愈重建由 ensure_github_hook_consistent 在新 hook 建成功后直接返回，
-    # rebuild 行带 new_hook_id；入口不再二次建 hook。
     assert rebuild_rows[0]["detail"].get("new_hook_id") == 777
     assert added, "重建后仍要落库新 hook 状态"
 
 
 def test_token_candidate_skips_undecryptable_rc(monkeypatch, caplog):
-    """F1（架构守护 Critical）：rc 解不开时不得把密文当令牌上送（fail-open → 401）。
-
-    口径与 `get_platform_webhook_token` 一致：解不开 = 该候选不可用，跳过 + 告警。
-    """
     import src.domains.insight.public as insight_public
     import src.domains.mgmt.user.db as mgmt_db
 
@@ -1240,12 +1111,6 @@ def test_token_candidate_skips_undecryptable_rc(monkeypatch, caplog):
 
 
 def test_repair_host_resolve_rebuild_audits_after_rebuild(monkeypatch):
-    """CS2-04：path A 库内无密钥（旧 hook 仍是 token 当密码）→ resolve 判 rebuild，
-    入口随后建新 hook。
-
-    留痕必须写 `repair_host:after_rebuild`；这条路径此前只在 ping 重建分支置位，
-    走 resolve 重建时会误写 `no_existing_hook`。
-    """
     cfg = _repair_cfg(dialect="gitee_v5", find_id=61, created_id=702)
     added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="")
     rows = _capture_audit(monkeypatch)
@@ -1259,7 +1124,6 @@ def test_repair_host_resolve_rebuild_audits_after_rebuild(monkeypatch):
 
 
 def test_reconcile_failure_writes_cooldown():
-    """架构守护 F3：重建失败也写冷却，否则持续失败的仓每小时放大 4 轮候选链。"""
     align._save_cooldowns({})
     calls = []
 
@@ -1277,13 +1141,8 @@ def test_reconcile_failure_writes_cooldown():
     assert third["failed"] == 1 and len(calls) == 2, "冷却结束后允许再试一次"
 
 
-# ===========================================================================
-# S6：A13 Traces —— 新增后台周期与上游调用必须产生 span
-# ===========================================================================
 
 def _capture_spans(monkeypatch):
-    """捕获 span 名（OTel 未启用时 `feature_span`/`external_call_span` 是空上下文，
-    这里换成记录器，只验「接不接线」，不验后端导出）。"""
     import src.kernel.otel as otel
 
     rec = []
@@ -1338,7 +1197,6 @@ def test_reconcile_repo_span_wired(monkeypatch):
 
 
 def test_github_http_call_emits_client_span(monkeypatch):
-    """ping / deliveries / hooks 全走 `_github_req`：唯一入口插一次 span 即全覆盖。"""
     import urllib.request as _ur
 
     rec = _capture_spans(monkeypatch)
@@ -1366,15 +1224,10 @@ def test_github_http_call_emits_client_span(monkeypatch):
 
 
 def test_clear_primitive_skips_audit_when_nothing_changed(monkeypatch):
-    """CS8-05：写前就没密钥（无该行 / 本来就是空串）不得写 `secret_cleared` 假事件。
-
-    判据用「写前读到的值」而不是 rowcount —— SQLite=匹配行数 / MySQL=实际改变行数，
-    同值重写两边结论相反，跨方言同义只能靠先读。
-    """
     import src.domains.mgmt.user.db as mgmt_db
 
     rows = _capture_audit(monkeypatch)
-    for before in (("",), None):     # 空串 / 无该行
+    for before in (("",), None):
         db = _RecDb([])
         db.cursor = lambda before=before: _SelectCursor([], before)
         monkeypatch.setattr(mgmt_db, "_mg_db", db)
@@ -1383,11 +1236,6 @@ def test_clear_primitive_skips_audit_when_nothing_changed(monkeypatch):
 
 
 def test_add_managed_repo_audits_outside_db_lock(monkeypatch):
-    """CS7-02：审计写库（自己还要拿锁 + 算哈希链 + 重试）必须在 `db_lock` 之外。
-
-    判据不是「commit 之后」——旧实现也是先 commit 再审计，只是整段都在临界区内。
-    这里包一层计数锁：审计被调用时 `db.py` 的临界区深度必须为 0。
-    """
     import src.domains.mgmt.user.db as mgmt_db
     import src.domains.mgmt.auth.audit as audit_mod
 
@@ -1428,7 +1276,6 @@ def test_add_managed_repo_audits_outside_db_lock(monkeypatch):
 
 
 def test_delivery_time_normalises_naive_timestamp():
-    """CS3-08：无偏移的 `delivered_at` 不能与 aware 的探测时刻比较（否则 TypeError）。"""
     from datetime import timezone
 
     dt = align._delivery_time({"delivered_at": "2026-12-04T05:00:00"})
@@ -1438,7 +1285,6 @@ def test_delivery_time_normalises_naive_timestamp():
 
 
 def test_hook_created_helper_writes_create_row(monkeypatch):
-    """CS8-05：首建 hook 的入口留痕（action=create，reason 带入口名，不含密钥）。"""
     rows = _capture_audit(monkeypatch)
     repos_mod._audit_hook_created("github:o/r", "github", 41, "u-5",
                                   entry="host_repo")
@@ -1450,10 +1296,6 @@ def test_hook_created_helper_writes_create_row(monkeypatch):
 
 
 def test_reuse_error_raises_the_shared_502_contract(monkeypatch):
-    """CS1-14（行为级）：复用判定失败与清理失败都抛同一份错误契约。
-
-    此前 5 处各写一遍 502 体；改成对 seam 与构造器直接求值，改名/抽函数不会假红。
-    """
     from fastapi import HTTPException
 
     marked = []
@@ -1480,12 +1322,6 @@ def test_reuse_error_raises_the_shared_502_contract(monkeypatch):
 
 
 def test_mgmt_task_group_starts_and_stops_alignment_once(monkeypatch):
-    """A8/CS7-08（行为级）：调度器只由 mgmt 任务组启停一次。
-
-    `start_webhook_alignment_scheduler` 非幂等（每次 create_task），此前 main /
-    grape_server 的 lifespan 又各自 start 一次 → 每进程两条 15min 循环。这里驱动
-    `start_mgmt_tasks` / `stop_mgmt_tasks`，断言回调恰好各一次。
-    """
     import asyncio
     import types
 
@@ -1519,7 +1355,6 @@ def test_mgmt_task_group_starts_and_stops_alignment_once(monkeypatch):
 
 
 def test_global_swap_audits_hook_replacement(monkeypatch):
-    """C3（架构守护 F1）：全局换发路径的删 hook / 建 hook / 写密钥必须留痕。"""
     import src.domains.mgmt.admin.config_store as cfg_store
     import src.domains.mgmt.auth.audit as audit_mod
     import src.domains.mgmt.user.db as mgmt_db
@@ -1586,7 +1421,6 @@ def test_global_swap_audits_hook_replacement(monkeypatch):
     assert swaps[0]["detail"]["provider"] == "gitcode"
     assert "new-token" not in repr(rows), "审计 detail 不得包含令牌"
 
-    # 删旧失败 → 必须留 error 行（此前只有一行 warning）
     rows.clear()
 
     class _VcsFail(_Vcs):
@@ -1600,7 +1434,6 @@ def test_global_swap_audits_hook_replacement(monkeypatch):
 
 
 def test_repair_host_first_create_writes_create_audit(monkeypatch):
-    """CS8-05：入口首建 hook（无同 URL hook）必须落 action=create，不得只有「假 clear」。"""
     cfg = _repair_cfg(dialect="github_web", find_id=0, created_id=555)
     added, _cleared = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="")
     rows = _capture_audit(monkeypatch)
@@ -1614,12 +1447,8 @@ def test_repair_host_first_create_writes_create_audit(monkeypatch):
     assert creates[0]["operator_id"] == "u1"
 
 
-# ===========================================================================
-# CS3-08：全局换发的方言解析必须 fail-closed（不得回落 token 当 secret）
-# ===========================================================================
 
 def test_swap_webhook_secret_raises_instead_of_returning_token(monkeypatch):
-    """判不出方言时抛 WebhookDialectUnresolved，绝不把 new_token 当 secret 返回。"""
     import src.domains.mgmt.admin.config_store as cfg_store
     import src.domains.mgmt.user.repo_manager as rm_mod
 
@@ -1633,11 +1462,6 @@ def test_swap_webhook_secret_raises_instead_of_returning_token(monkeypatch):
 
 
 def test_global_swap_aborts_before_touching_hooks_when_dialect_unresolvable(monkeypatch):
-    """CS3-08：方言解析失败 → 整条换发停手（零 hook 变更、零审计行）。
-
-    旧行为会回落 `new_token` 当验签密钥：对 `github_web` 等于重建出「token 即密钥」
-    的 hook 并写进库，正是本单要消除的形态。
-    """
     import src.domains.mgmt.admin.config_store as cfg_store
     import src.domains.mgmt.user.db as mgmt_db
     import src.domains.mgmt.user.repo_manager as rm_mod
@@ -1710,12 +1534,8 @@ def test_global_swap_aborts_before_touching_hooks_when_dialect_unresolvable(monk
     assert not rows, f"停手分支不得写审计行：{rows}"
 
 
-# ===========================================================================
-# CS4-22：双读分歧日志限频表按时间淘汰，不得整表 clear()
-# ===========================================================================
 
 def test_dual_read_throttle_evicts_oldest_and_keeps_others(monkeypatch):
-    """超限时只淘汰最旧项：其它仓的 1h 抑制状态必须保留。"""
     import time as _time
 
     from src.domains.contracts.local import mgmt_local as ml

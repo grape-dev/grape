@@ -1,12 +1,3 @@
-"""Issue #7651：claim / 仓库工作区锁内重活收敛的回归门禁。
-
-钉住：
-- ``claim()`` 的 ``db_lock`` 临界区不出现 kill/子进程/fetch/rebase，且锁内复核
-  候选状态/路由身份/同会话串行槽，原子 UPDATE 带停放守卫；
-- stale 回收活跃度查询失败时 fail-closed，且先原子确认仍 dispatched 再杀进程；
-- 活跃度查询为批量 SQL，杀进程在 ``db_lock`` 之外；
-- 静态门禁识别列表字面量里的 git fetch 与 ``_validate_issue_baseline``。
-"""
 from __future__ import annotations
 
 import ast
@@ -20,10 +11,10 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from src.domains.runtime.engine import agent as agent_mod  # noqa: E402
-from src.domains.runtime.engine import os_adapter  # noqa: E402
-from src.domains.runtime.engine import repogit  # noqa: E402
-from src.domains.runtime.engine import service as svc  # noqa: E402
+from src.domains.runtime.engine import agent as agent_mod
+from src.domains.runtime.engine import os_adapter
+from src.domains.runtime.engine import repogit
+from src.domains.runtime.engine import service as svc
 
 
 def _claim_lock_body() -> ast.With:
@@ -198,7 +189,6 @@ def test_recover_batches_activity_and_kills_outside_lock(monkeypatch):
     monkeypatch.setattr(svc, "_rt_db", db)
     monkeypatch.setattr(svc, "release_busy_slot", lambda *a, **k: None)
     monkeypatch.setattr(svc, "_sync_event_failed", lambda *a, **k: None)
-    # 旧进程快照在回收 UPDATE 之前采集；回收后新启动的同 cwd 引擎不在快照内。
     monkeypatch.setattr(agent_mod, "_stale_engine_pids",
                         lambda task, backend: [(111, 7)] if task["id"] == "t_2" else [])
     monkeypatch.setattr(agent_mod, "_kill_stale_engine",
@@ -256,7 +246,6 @@ def test_recover_skips_tasks_without_detail(monkeypatch):
 
 
 def test_recover_skips_tasks_when_pid_probe_fails(monkeypatch):
-    """探测失败（None）与「无匹配进程」（[]）必须分开：None 本轮不回收。"""
     stale = [("t_1", 1, 0, 0)]
     c = _ReadCursor(stale)
     db = _Db()
@@ -277,7 +266,6 @@ def test_recover_skips_tasks_when_pid_probe_fails(monkeypatch):
 
 
 def test_recover_recovers_when_probe_finds_no_process(monkeypatch):
-    """空快照（[]）表示确认无旧进程：可以回收且不杀进程。"""
     stale = [("t_1", 1, 0, 0)]
     c = _ReadCursor(stale)
     db = _Db()
@@ -297,7 +285,6 @@ def test_recover_recovers_when_probe_finds_no_process(monkeypatch):
 
 
 def test_recover_skips_tasks_without_cwd(monkeypatch):
-    """cwd 为空时没有归属判据，不得回落到进程自身目录探测后回收。"""
     stale = [("t_1", 1, 0, 0)]
     c = _ReadCursor(stale, detail_cwd="")
     db = _Db()
@@ -318,7 +305,6 @@ def test_recover_skips_tasks_without_cwd(monkeypatch):
 
 
 def test_recover_skips_tasks_without_backend(monkeypatch):
-    """runtime_id 缺失导致 backend 映射不可用：跳过，不按 opencode 默认探测回收。"""
     stale = [("t_1", 0, 0, 0)]
     c = _ReadCursor(stale)
     db = _Db()
@@ -347,7 +333,6 @@ def test_stale_engine_pids_requires_cwd(monkeypatch):
 
 
 def test_stale_engine_pids_attaches_start_ticks(monkeypatch):
-    """快照随 pid 保存探测时 start-ticks，供终止侧识别 pid 复用。"""
     monkeypatch.setattr(os_adapter, "probe_process_by_cwd", lambda *a, **k: [100, 200])
     monkeypatch.setattr(os_adapter, "_proc_start_ticks",
                         lambda pid: {100: 11, 200: 22}[pid])
@@ -356,7 +341,6 @@ def test_stale_engine_pids_attaches_start_ticks(monkeypatch):
 
 
 def test_kill_engine_pid_skips_reused_pid_by_start_ticks(monkeypatch):
-    """快照 start-ticks 与当前不一致（pid 已被复用）时跳过初始终止，不误杀新进程。"""
     terminated = []
 
     def _fake_terminate(*a, **k):
@@ -369,20 +353,16 @@ def test_kill_engine_pid_skips_reused_pid_by_start_ticks(monkeypatch):
     monkeypatch.setattr(os_adapter, "_proc_start_ticks", lambda pid: 99)
     monkeypatch.setattr(os_adapter, "terminate_process_tree", _fake_terminate)
 
-    # 快照记录的 start=10，当前 pid 4242 已是 start=99 的复用进程 → 跳过，不发信号。
     assert agent_mod._kill_engine_pid(
         4242, "/tmp/wt", "opencode", expected_start=10, rescan_workspace=False) is False
     assert terminated == [], "pid 复用（start-ticks 变化）时不得发初始终止信号"
 
-    # start-ticks 一致（仍是快照里的旧进程）→ 正常走终止底层。
     assert agent_mod._kill_engine_pid(
         4242, "/tmp/wt", "opencode", expected_start=99, rescan_workspace=False) is True
     assert len(terminated) == 1
 
 
 def test_pinned_kill_does_not_rescan_workspace(monkeypatch):
-    """快照 kill 关闭 cwd 反查：回收后同 cwd 新引擎不会被并进终止名单。"""
-    # 快照：目标 100 与同 cwd、父链已断、带执行器标记的进程 200。
     snap = {
         100: {"pid": 100, "state": "S", "ppid": 1, "pgid": 100,
               "cwd": "/tmp/wt", "cmdline": "opencode run", "age": 1, "start": 10},
@@ -392,15 +372,12 @@ def test_pinned_kill_does_not_rescan_workspace(monkeypatch):
     monkeypatch.setattr(os_adapter, "_IS_WINDOWS", False)
     monkeypatch.setattr(os_adapter, "dir_within", lambda p, r: True)
 
-    # pinned 路径：只保留快照子孙，不按 cwd 反查 → 同 cwd 新进程 200 不得并入。
     assert os_adapter.escaped_process_pids(
         100, snapshot=snap, rescan_workspace=False) == []
-    # sweep 路径：缺省反查补齐组外逃逸进程。
     assert os_adapter.escaped_process_pids(100, snapshot=snap) == [200]
 
 
 def test_probe_fails_closed_when_live_cwd_unreadable(monkeypatch):
-    """pgrep 命中但存活进程 cwd 读不到：探测失败，不得返回空列表当作无匹配。"""
     class _R:
         returncode = 0
         stdout = "4242\n"
@@ -414,7 +391,6 @@ def test_probe_fails_closed_when_live_cwd_unreadable(monkeypatch):
 
 
 def test_probe_skips_exited_pid(monkeypatch):
-    """pgrep 命中但进程已退出：不是候选，返回空列表而非探测失败。"""
     class _R:
         returncode = 0
         stdout = "4242\n"
@@ -426,7 +402,6 @@ def test_probe_skips_exited_pid(monkeypatch):
 
 
 def test_windows_terminate_escalates_to_force(monkeypatch):
-    """Windows 上不响应 /T 的引擎必须在宽限后升级 /F，否则回收后仍新旧并跑。"""
     tasks = []
 
     class _R:
@@ -600,7 +575,6 @@ def test_gate_detects_validate_issue_baseline():
 
 
 def test_gate_labels_prefetch_retry_as_explicit_exception():
-    """``fetch=not _base_prefetched`` 运行时可能锁内 fetch，必须打独立标签纳入棘轮。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -611,7 +585,6 @@ def test_gate_labels_prefetch_retry_as_explicit_exception():
 
 
 def test_gate_detects_terminate_process_tree():
-    """进程终止底层也是锁内重活：`_kill_engine_pid` 挪进锁内必须被棘轮拦截。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -622,7 +595,6 @@ def test_gate_detects_terminate_process_tree():
 
 
 def test_gate_labels_base_ref_visible_fetch():
-    """``fetch=not _base_ref_visible`` 是共享 refs 不可见时的锁内 fetch 显式例外。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -650,7 +622,6 @@ def test_lock_heavy_gate_script_passes():
 
 
 def test_gate_detects_reset_as_rebase_class_verb():
-    """`reset --hard` 与 rebase 同属锁内工作区重写，必须被重活动词拦截（#7677）。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -661,7 +632,6 @@ def test_gate_detects_reset_as_rebase_class_verb():
 
 
 def test_gate_detects_per_candidate_select_in_lock_loop():
-    """锁内 for 循环里逐候选 `WHERE id=?` 重读应判 per_candidate_sql（#7677）。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -673,7 +643,6 @@ def test_gate_detects_per_candidate_select_in_lock_loop():
 
 
 def test_gate_allows_event_seq_tail_and_update():
-    """认领成功后的固定 `SELECT event_seq` 回读与原子 UPDATE 不算逐候选放大。"""
     gate = _load_gate_module()
     tree = ast.parse(
         'def f():\n'
@@ -686,6 +655,5 @@ def test_gate_allows_event_seq_tail_and_update():
 
 
 def test_claim_lock_block_has_no_per_candidate_select():
-    """#7677：claim 锁块内不得再出现逐候选 SELECT；复核只按候选集合批量取。"""
     gate = _load_gate_module()
     assert gate._per_candidate_sql_labels(_claim_lock_body().body) == []

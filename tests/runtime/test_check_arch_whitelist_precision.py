@@ -1,12 +1,3 @@
-"""check-arch 白名单精度守卫（QA 复审 C-1 的负向用例）。
-
-回归背景：13 条豁免曾按「文件 × 规则」登记（文件级），同文件今后新增的
-kernel→domains / shim import 会被静默放行；已改为 (文件 × 导入目标) dict
-targets 精确形态。本守卫双向锁死：
-1. 每条 dict 形态登记的 targets == 该文件实际存在的对应违规 import 集合
-   （多登记=陈旧豁免要删；少登记=新增依赖立刻红，不被吞掉）；
-2. 字符串形态（整规则豁免）只允许存量条目，新增必须用 dict 形态。
-"""
 import importlib.util
 import sys
 from pathlib import Path
@@ -54,10 +45,9 @@ def test_r6_targets_exact_match_actual_shim_imports():
 
 
 def test_new_whitelist_entries_must_use_precise_dict_form():
-    """字符串形态=整规则豁免，只允许 Phase 5 前的历史存量；新条目必须 dict。"""
     legacy_string_form = {
         rel for rel, rules in ca.WHITELIST.items()
-        if not rel.startswith("CYCLE:")   # R5 环键本就以成员集合精确匹配，不是文件路径
+        if not rel.startswith("CYCLE:")
         for r, v in rules.items() if isinstance(v, str)
     }
     for rel in legacy_string_form:

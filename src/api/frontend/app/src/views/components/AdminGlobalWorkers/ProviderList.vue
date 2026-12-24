@@ -20,7 +20,7 @@
             <button class="btn btn-o btn-sm" :disabled="providerQuerying" :title="providerQuerying ? tr('querying') : ''" @click="applySearch"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-search"/></svg>{{ tr('query') }}</button>
             <button class="btn btn-o btn-sm" @click="openCreateProvider"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-plus"/></svg>{{ tr('create_provider') }}</button>
           </div>
-          <!-- 已选条件：文本搜索也算一条（否则只有搜索时既没有 chip 也没有「全部清除」入口）。 -->
+          
           <div v-if="providerFilters.length || appliedQ" class="gw-active-filters" data-testid="provider-active-filters">
             <span>{{ tr('filter_selected') }}</span>
             <span v-for="f in providerFilters" :key="f.key" class="gw-filter-chip">{{ f.label }}</span>
@@ -84,8 +84,6 @@ defineProps([
 const searchInput = defineModel('searchInput')
 const providerPlatformFilter = defineModel('providerPlatformFilter')
 const providerStatusFilter = defineModel('providerStatusFilter')
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)

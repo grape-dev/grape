@@ -1,12 +1,3 @@
-/*
- * Chat 新建对话回归（源码级断言）。
- *
- * 「新对话」只重置界面，会话在首条消息发出时按需创建：
- *   1. 点「新对话」不调用创建接口、不刷新侧栏，避免列表堆满空会话；
- *   2. 首条消息发送时才创建会话，并用后端返回的 conversation_id 继续发送；
- *   3. 切换会话只按该 conv_id 拉取历史；
- *   4. 刷新时 lastConv 已不存在则回退列表首项，不串档。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

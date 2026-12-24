@@ -1,15 +1,3 @@
-"""Issue #5484：obs「completed-no-handoff」规则（指标 + 种子规则 + 事件生命周期）。
-
-钉死三件事：
-
-1. 指标口径 = 「完成时点缺交接」的任务数（按仓库，窗口 1 小时）：
-   只数 ``status='completed'`` 且 errors 里有 ``HANDOFF_MISSING`` 标记的任务
-   （标记由 handoff 自动补派链路在完成时点写入，开关关闭也写——缺交接是事实）；
-   失败任务、无标记任务、窗口外的完成都不计；
-2. 种子规则 ``completed_no_handoff`` 字段与需求一致（user 级 / gt 0 / 1h 窗口）；
-3. **驾驶舱可见且能回落**：命中出 firing 的 obs_alert_events（repo 维度），
-   完成滑出窗口后转 resolved。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -94,7 +82,6 @@ def _cutoff():
 
 
 def _count(cutoff):
-    """生产口径计数：存在期与统计窗口取同一截点（只统计窗口内命中）。"""
     return runtime_public.alerts_completed_no_handoff_split(cutoff, cutoff)
 
 
@@ -116,7 +103,6 @@ class TestMetric:
         assert al._repo_metrics().get(REPO, {}).get("completed_no_handoff") == 0.0
 
     def test_failed_task_with_marker_is_not_counted(self):
-        """只有「完成」才计入；失败任务缺交接不是本规则口径（另有失败率规则）。"""
         _insert(3, status="failed")
         assert _count(_cutoff()) == []
 
@@ -125,7 +111,6 @@ class TestMetric:
         assert _count(_cutoff()) == []
 
     def test_counts_all_marker_statuses(self):
-        """开关关闭（status=disabled）也算「完成时点缺交接」的事实。"""
         _insert(5, errors='{"error_code": "HANDOFF_MISSING", "status": "disabled"}')
         _insert(6, errors='{"error_code": "HANDOFF_MISSING", "status": "failed"}')
         assert _count(_cutoff()) == [(REPO, 2)]
@@ -181,7 +166,7 @@ class TestLifecycle:
 
     def test_resolves_when_completion_leaves_window(self):
         tid = _insert(14)
-        _insert(15, status="running", errors="")   # 仓库仍有活动 → 维度继续参与求值
+        _insert(15, status="running", errors="")
         al.evaluate_rules()
         assert len(_events(status="firing")) == 1
         old = (datetime.now(timezone.utc) - timedelta(minutes=120)).isoformat()
@@ -193,12 +178,6 @@ class TestLifecycle:
         assert len(_events(status="resolved")) == 1
 
     def test_resolves_after_completion_leaves_window_without_repo_activity(self):
-        """P1 回归：仓库无后续活动时，存在期维度按 0 值求值 → 必须 resolved。
-
-        真实场景是告警仓库完成任务后不再产生任何指标；旧实现只遍历本轮有指标的
-        仓库，维度消失后事件永久 firing。存在期（2h）比统计窗口（1h）长，完成滑出
-        窗口后仍参与求值，值 0 → resolved。
-        """
         tid = _insert(16)
         al.evaluate_rules()
         assert len(_events(status="firing")) == 1

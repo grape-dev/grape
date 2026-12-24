@@ -1,7 +1,3 @@
-"""Admin 全局 Worker：job 异步查询 / dead-letter 列表 / redrive（§10.23）。
-
-Worker-pull 的运维面：控制面只读 job 台账 + 重投，不执行沙箱操作。
-"""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,11 +12,6 @@ router = APIRouter()
 def _audit_redrive(admin: dict, job_id: str, *, provider_id: str = "",
                    job_type: str = "", status: str = "",
                    outcome: str = "ok", error: str = "") -> None:
-    """重投审计：actor / 对象（job_id+provider/job_type）/ 结果（状态 + outcome）。
-
-    成功 action=``admin_job_redriven``，失败 action=``admin_job_redrive_failed``；
-    审计失败只告警，不影响已发生的重投（job 已回到 queued）。
-    """
     try:
         from src.domains.mgmt.auth.audit import log_audit
 
@@ -39,7 +30,7 @@ def _audit_redrive(admin: dict, job_id: str, *, provider_id: str = "",
             detail["error"] = _redact_audit_error(error)
         log_audit("admin_config_saved", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
-    except Exception as exc:  # noqa: BLE001 - 审计失败不阻断重投
+    except Exception as exc:
         log.warning("admin worker job redrive audit failed: %s", exc)
 
 
@@ -48,7 +39,6 @@ def _audit_redrive(admin: dict, job_id: str, *, provider_id: str = "",
             summary="List dead-letter worker jobs")
 def admin_list_dead_letter_jobs(provider_id: str = "", limit: int = 100,
                                 admin: dict = Depends(require_admin)):
-    """列出 dead_letter job（退避重试超限/不可重试失败后的终态）。"""
     from src.domains.mgmt.admin.global_workers_support import _require_global_provider
     from src.domains.mgmt.public import list_dead_letter_sandbox_worker_jobs
     jobs = list_dead_letter_sandbox_worker_jobs(provider_id, limit=limit)
@@ -75,20 +65,12 @@ def admin_list_dead_letter_jobs(provider_id: str = "", limit: int = 100,
              operation_id="admin_global_worker_job_redrive",
              summary="Redrive a dead-letter worker job")
 def admin_redrive_job(job_id: str, admin: dict = Depends(require_admin)):
-    """手动重投：清空 attempt/退避，回到 queued 等 Worker claim（幂等）。
-
-    归属闸前置：先按 job 台账解析 Provider，再走 ``_require_global_provider`` 的
-    三态可见性判定（读失败 fail-open + 审计、确属他人 404、Provider 不存在 404），
-    不一刀切按 job_id 直接重投——否则 user/repo scope Provider 的 job 会被管理员
-    跨账号重投成功，既不安全也会泄露「该 job 存在」。
-    """
     from src.domains.mgmt.public import get_sandbox_worker_job, redrive_sandbox_worker_job
 
     _job = get_sandbox_worker_job(job_id) or {}
     _pid = str(_job.get("provider_id") or "")
     if _pid:
         from src.domains.mgmt.admin.global_workers_support import _require_global_provider
-        # 不可见即按「不存在」处理（404 不泄露跨账号 job 的存在性）。
         try:
             _require_global_provider(_pid, admin=admin)
         except HTTPException as _he:
@@ -130,10 +112,6 @@ def admin_redrive_job(job_id: str, admin: dict = Depends(require_admin)):
             summary="Get a worker job's async status (attempts/backoff/dead-letter)")
 def admin_get_worker_job(provider_id: str, job_id: str,
                          admin: dict = Depends(require_admin)):
-    """异步状态查询：status/attempts/next_attempt_at/dead_letter/error/result。
-
-    与同步等待入口（scan/check/kill）共用同一 job 台账；这里只是读，不执行。
-    """
     from src.domains.mgmt.admin.global_workers_support import _require_global_provider
     from src.domains.mgmt.public import get_sandbox_worker_job
     job = get_sandbox_worker_job(job_id)

@@ -1,14 +1,3 @@
-/*
- * Issue #393 — 「管理员确认完成」内联入口（源码级断言）
- *
- * 迁移说明（2026-11-11）：原测试沙箱执行 legacy issues.js 的 _renderTaskActionsInline
- * 与 _isRepoAdmin393；Vue 迁移后改为 isRepoAdmin computed + 模板按钮。断言保留原语义：
- *   1. isRepoAdmin 读 repo_member_cache，repo_key 任意平台前缀（github:/gitcode:/gitee:…）
- *      经统一 stripRepoPrefix 归一后，repo_key / bare / full_name 均可匹配
- *   2. 非终态（completed/cancelled/failed 之外）才渲染管理员确认按钮（两处入口：看板详情 + 详情页）
- *   3. 非 admin → disabled + admin_only_hint 提示；admin → 主色按钮
- *   4. 点击走 POST /issues/{id}/admin-confirm-done
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -22,7 +11,6 @@ const ROUTES = fs.readFileSync(
   'utf8',
 );
 
-// 入口是否被 !isTerminal(...) 覆盖：向上找最近一次终态判据，且中间没有闭合 template。
 function gatedByTerminal(idx, span) {
   const before = VIEW.slice(Math.max(0, idx - (span || 900)), idx);
   const term = before.lastIndexOf('!isTerminal(');

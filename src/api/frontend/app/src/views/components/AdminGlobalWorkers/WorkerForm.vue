@@ -11,7 +11,7 @@
                 <span>{{ tr('worker_name') }} <em>*</em></span>
                 <input v-model.trim="wform.name" class="ipt" :placeholder="'cube-global-02'" maxlength="191" />
               </label>
-              <!-- 这个下拉只过滤「可选 Provider」，不是 Worker 的平台字段（平台取自 Provider）；绑定表单私有状态，避免和 Worker 列表的平台筛选互相串味。 -->
+              
               <label class="gw-field">
                 <span>{{ tr('platform_filter') }}</span>
                 <select v-model="wform.platform" class="ipt" @change="onWorkerPlatformChange">
@@ -42,13 +42,13 @@
           <div class="gw-we-heading">
             <div class="gw-we-title">
               <h3>{{ tr('worker_edit') }}</h3>
-              <!-- 版本只留一个小 pill，不放「控制面基线」等无关信息 -->
+              
               <span v-if="workerEditTarget" class="gw-we-ver" :title="workerVersionTitle(workerEditTarget)">
                 <code>{{ workerVersionLabel(workerEditTarget) }}</code>
               </span>
             </div>
             <div class="gw-we-sub">
-              <!-- 状态只留一行摘要（点 + 主状态）；维度解释在 tooltip 里 -->
+              
               <span v-if="workerEditTarget" class="gw-we-status" :title="workerStatusTip(workerEditTarget)">
                 <i :class="['gw-dot', 'is-' + workerStatusView(workerEditTarget).tone]" aria-hidden="true"></i>
                 <span>{{ workerStatusView(workerEditTarget).text }}</span>
@@ -56,7 +56,7 @@
             </div>
           </div>
         </header>
-        <!-- 本页只做改名：能力 / 版本升级 / 校验明细都在列表与详情页，不在这里重复。 -->
+        
         <div class="gw-form-body gw-we-body">
           <label class="gw-field gw-we-field">
             <span>{{ tr('worker_name') }} <em>*</em></span>
@@ -102,8 +102,6 @@ defineProps([
   'workerVersionTitle',
   'wview',
 ])
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
@@ -111,12 +109,10 @@ const tr = (key, params) => t(key, params)
 
 <style scoped>
 .gw-worker-edit{border-color:var(--gw-line-5)}
-/* 编辑页 = 改名表单：一个卡片、字段间距 16px、标签在上输入在下 */
 .gw-we-head{display:flex;align-items:flex-start;gap:14px;padding:20px 24px 16px;border-bottom:1px solid var(--gw-line-5);background:var(--gw-surface)}
 .gw-we-heading{display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-width:0}
 .gw-we-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
 .gw-we-title h3{margin:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:18px;font-weight:600;letter-spacing:-.015em;color:var(--gw-strong)}
-/* 版本 pill：只有「构建 8e17738」，不放基线/状态 */
 .gw-we-ver{display:inline-flex;align-items:center;height:20px;padding:0 8px;border:1px solid var(--gw-line-3);border-radius:999px;background:var(--gw-soft-2);white-space:nowrap}
 .gw-we-ver code{max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;background:transparent;padding:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:10.5px;color:var(--gw-ink-3)}
 .gw-we-sub{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;color:var(--gw-muted-2);font-size:11.5px}

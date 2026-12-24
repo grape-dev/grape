@@ -1,15 +1,3 @@
-"""claim 资格规格：单 spec 真值表 / 组合语义 / 新旧 SQL 同数据集零差异。
-
-覆盖（对应行为不变重构的验收）：
-1. ProviderEnabledSpec / PlatformValidationSpec（业务与 validate_cred 两侧）/
-   WorkerCapabilitySpec / TemplateReadySpec 各自真值表；
-2. ``claim_eligibility_spec`` 组合语义 = 旧内联公式（逐行对照）；
-3. 冻结的旧 claim SQL 与新组合 SQL 在同一数据集上结果零差异（含 platform 过滤）；
-4. ``claim_sandbox_probe_job`` 与旧逻辑同数据集一致：DevBox legacy ``''`` 不可
-   派发、validate_cred 可领 pending/validating/``''``、Cube legacy ``''`` 可派发、
-   provider enabled、能力白名单、limit、platform 过滤、同 Provider 互斥、过期
-   租约回收、attempt 超限进 dead_letter。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -47,9 +35,6 @@ def _ts(offset_seconds: int) -> str:
     return (BASE_TS + timedelta(seconds=offset_seconds)).isoformat()
 
 
-# ---------------------------------------------------------------------------
-# 1. 单 spec 真值表（直接在 SQLite 上执行生成的谓词，不做 Python 侧模拟）
-# ---------------------------------------------------------------------------
 _TRUTH_SCHEMA = """
 CREATE TABLE p (id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1,
                 platform TEXT DEFAULT '', validation_status TEXT DEFAULT '');
@@ -104,7 +89,6 @@ def test_provider_enabled_spec_truth_table(enabled, expected):
 
 
 _BUSINESS_CASES = [
-    # platform, validation_status, expected
     ("devbox", "valid", True),
     ("devbox", "", False),
     ("devbox", "pending", False),
@@ -184,13 +168,11 @@ def test_worker_capability_spec_empty_is_fail_closed():
 
 
 def test_template_ready_spec_is_noop_in_claim_with_reason():
-    """模板 READY 属入队期约束：spec 参与组合，但 claim 阶段不筛任何模板行。"""
     built = TemplateReadySpec().sql(EligibilityContext())
     assert built.fragment == NOOP_FRAGMENT
     assert built.params == ()
     assert built.applied is False
     assert built.reason == TEMPLATE_READY_REASON
-    # 即使 job 绑定的模板已终态退役，claim 谓词仍为真（行为不变）。
     retired = {"id": "tpl-retired", "source_status": "failed"}
     assert _truth(built.fragment, built.params,
                   provider={"id": "p1", "platform": "cube",
@@ -206,10 +188,9 @@ def test_template_ready_spec_is_noop_in_claim_with_reason():
     ({"id": "t-disabled", "review_status": "disabled"}, True),
     ({"id": "t-offline", "review_status": "offline"}, True),
     ({"id": "t-missing-since", "missing_since": "2026-12-01T00:00:00+00:00"}, True),
-    (None, False),  # 未登记模板 fail-open，不算 retired
+    (None, False),
 ])
 def test_template_ready_spec_defines_retired_predicate_for_p2(template, expected):
-    """模板终态退役谓词是真实语义（供入队/巡检 P2 复用），claim 只是不用它。"""
     spec = TemplateReadySpec()
     fragment, params = spec.job_template_retired_predicate()
     assert "grape_t_sandbox_templates" in fragment
@@ -222,9 +203,6 @@ def test_template_ready_spec_defines_retired_predicate_for_p2(template, expected
     assert got is expected
 
 
-# ---------------------------------------------------------------------------
-# 2. 组合语义 = 旧内联公式
-# ---------------------------------------------------------------------------
 _MATRIX_PROVIDERS = [
     {"id": "pa", "platform": "devbox", "enabled": 1, "validation_status": "valid"},
     {"id": "pb", "platform": "devbox", "enabled": 1, "validation_status": ""},
@@ -239,7 +217,6 @@ _MATRIX_JOB_TYPES = ("probe", "scan", "validate_cred", "kill_sandbox")
 
 
 def _legacy_formula(provider: dict, job_type: str, allowed) -> bool:
-    """重构前内联 WHERE 的逐行等价实现（README/文档 §10.22.0 口径）。"""
     if job_type not in allowed:
         return False
     status = provider.get("validation_status", "")
@@ -280,13 +257,9 @@ def test_claim_eligibility_sql_exposes_all_specs_and_template_noop():
     template_entry = next(e for e in built["specs"] if e["spec"] == "template_ready")
     assert template_entry["applied"] is False
     assert template_entry["reason"] == TEMPLATE_READY_REASON
-    # 组合片段是真实谓词（不是空串/恒真外壳）：把它们拼进 SQL 能逐行求值。
     assert claim_eligibility_sql([])["fragment"].count(FALSE_FRAGMENT) == 1
 
 
-# ---------------------------------------------------------------------------
-# 3. 冻结的旧 claim SQL vs 新组合 SQL：同一数据集候选结果零差异
-# ---------------------------------------------------------------------------
 _DIFF_SCHEMA = """
 CREATE TABLE grape_t_sandbox_provider_config (
     id TEXT PRIMARY KEY, platform TEXT DEFAULT '', enabled INTEGER DEFAULT 1,
@@ -302,7 +275,6 @@ CREATE TABLE grape_t_sandbox_templates (
     review_status TEXT DEFAULT '', missing_since TEXT DEFAULT '');
 """
 
-# 冻结：重构前 claim 候选 SELECT 的 WHERE（顺序/参数位置原样保留）。
 _LEGACY_CANDIDATE_SQL = (
     "SELECT j.id, j.provider_id FROM grape_t_sandbox_worker_jobs j "
     "JOIN grape_t_sandbox_provider_config p ON p.id=j.provider_id "
@@ -337,7 +309,6 @@ def _diff_db() -> sqlite3.Connection:
                     "(id, platform, enabled, validation_status) VALUES (?,?,?,?)",
                     (provider["id"], provider["platform"], provider["enabled"],
                      provider["validation_status"]))
-    # 每个 provider 配一组 job：正常、退避未到、attempt 超限、running 未过期。
     ts = 0
     for provider in _MATRIX_PROVIDERS:
         for job_type in _MATRIX_JOB_TYPES:
@@ -369,7 +340,6 @@ def _diff_db() -> sqlite3.Connection:
                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (f"{provider['id']}-running", provider["id"], "probe", "tpl-retired",
                      "running", _ts(ts), 1, 0, "", _ts(999999)))
-    # 已登记但终态退役的模板：旧 SQL 没有模板闸，新 SQL 也不得筛掉绑定它的 job。
     con.execute("INSERT INTO grape_t_sandbox_templates "
                 "(id, source_status, review_status, missing_since) "
                 "VALUES ('tpl-retired','failed','disabled','')")
@@ -428,7 +398,6 @@ def test_claim_candidate_sql_matches_legacy_sql_on_same_dataset(allowed, platfor
     con = _diff_db()
     try:
         ids = [p["id"] for p in _MATRIX_PROVIDERS]
-        # 先复刻 claim 的前置两段 UPDATE（租约回收 / 超限 DLQ），再比候选 SELECT。
         now = datetime.now(timezone.utc).isoformat()
         ph = ",".join("?" * len(ids))
         con.execute("UPDATE grape_t_sandbox_worker_jobs SET status='queued', "
@@ -447,9 +416,6 @@ def test_claim_candidate_sql_matches_legacy_sql_on_same_dataset(allowed, platfor
         con.close()
 
 
-# ---------------------------------------------------------------------------
-# 4. claim_sandbox_probe_job 行为与旧逻辑同数据集一致
-# ---------------------------------------------------------------------------
 def _seed(providers, jobs, templates=()):
     from src.kernel.session_manager import db, db_lock
 
@@ -492,7 +458,6 @@ def _seed(providers, jobs, templates=()):
 
 @pytest.fixture()
 def seeded():
-    """登记本次用例写入的 provider id，结束后清理 job/template/provider 行。"""
     ids: list[str] = []
     yield ids
     from src.kernel.session_manager import db, db_lock
@@ -520,7 +485,6 @@ CREATE TABLE grape_t_sandbox_worker_jobs (
 
 
 def _reference_db(ids):
-    """把真实测试库里的同一数据集复制进内存库，旧逻辑在副本上跑（不改真实状态）。"""
     from src.kernel.session_manager import db, db_lock
 
     con = sqlite3.connect(":memory:")
@@ -549,7 +513,6 @@ def _reference_db(ids):
 
 
 def _legacy_claim(ids, allowed, *, platforms=None, limit=1):
-    """用冻结的旧 SQL 复刻 claim 候选序列（同前置 UPDATE + 同互斥/limit 语义）。"""
     con = _reference_db(ids)
     try:
         now = datetime.now(timezone.utc).isoformat()
@@ -594,7 +557,6 @@ def _claim(ids, allowed, *, platforms=None, limit=1):
 
 @pytest.fixture(autouse=True)
 def _no_legacy_backfill(monkeypatch):
-    """隔离 P1-3 入队期自愈（由 tests/mgmt/test_devbox_deferred_validation.py 覆盖），只比 claim 资格。"""
     monkeypatch.setattr(mg, "_backfill_legacy_devbox_validation", lambda provider_ids: None)
 
 
@@ -692,7 +654,6 @@ def test_same_provider_mutex_and_expired_lease_reclaim_match_legacy(seeded):
     got = _claim([provider["id"]], ["probe", "scan"])
     assert [j["job_id"] for j in got] == expected == [running["id"]]
     assert int(got[0]["attempt"]) == 3, "领取时 attempt+1（旧语义不变）"
-    # 同 Provider 已有未过期 running：第二次 claim 必须为空（串行不变量）。
     assert _claim([provider["id"]], ["probe", "scan"]) == []
 
 
@@ -709,7 +670,6 @@ def test_exhausted_attempt_goes_dead_letter_and_not_claimed(seeded):
 
 
 def test_retired_template_binding_does_not_change_claim_result(seeded):
-    """模板 READY 不在 claim 筛：终态退役模板绑定的 job 照旧可领（零行为差异）。"""
     provider = _provider("cube", "valid")
     seeded.append(provider["id"])
     template = {"id": _new_id("tpl"), "provider_id": provider["id"],
@@ -722,7 +682,6 @@ def test_retired_template_binding_does_not_change_claim_result(seeded):
 
 
 def test_claim_query_uses_composed_spec_fragment(seeded, monkeypatch):
-    """守护接线：claim 真的用组合片段（不是抽出来却没人调用的空壳）。"""
     import src.domains.mgmt.claim_eligibility as ce
 
     provider = _provider("cube", "valid")

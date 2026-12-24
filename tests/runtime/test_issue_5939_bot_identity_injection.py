@@ -1,17 +1,3 @@
-"""Issue #5939: coding 任务 git 身份注入（BOT_USERNAME/BOT_EMAIL/GIT_COMMIT_*）与启动自检。
-
-根因：平台派发 coding 任务时 `$BOT_USERNAME` 为空，coding-cli runbook Step 0
-`grape git config user.name "$BOT_USERNAME"` 配成空串，commit 报 `empty ident name`。
-
-Contract（Spec 风险缓解）：
-1. BOT_USERNAME 只承载真实 bot；兜底身份（coding-agent）仅写 git 提交身份变量，
-   **不回写 BOT_USERNAME**——后者还被 issue assignee / PR reviewer 消费。
-2. GIT_COMMIT_USERNAME/EMAIL 恒非空，并写标准 GIT_AUTHOR_*/GIT_COMMITTER_*
-   （git env 优先级高于空 user.name config，旧 runbook 也能正常 commit）。
-3. 启动自检对 git agent 无条件执行，缺键/空值一律 blocked（fail-closed），
-   不以 "BOT_USERNAME in env" 作前置。
-4. 兜底常量单点定义在 cli_env_guard，pipeline 引用同一对象。
-"""
 import inspect
 
 import pytest
@@ -31,14 +17,12 @@ class TestSingleSourceFallback:
         assert ep._BOT_FALLBACK_EMAIL is guard.GIT_IDENTITY_FALLBACK_EMAIL
 
     def test_no_local_fallback_literal_in_pipeline(self):
-        """pipeline 不再维护第二份兜底字面量，避免双源漂移。"""
         src = inspect.getsource(ep)
         assert "_BOT_FALLBACK_USERNAME = " not in src
         assert "_BOT_FALLBACK_EMAIL = " not in src
 
 
 class TestBotUsernameNoFallback:
-    """BOT_USERNAME 仍只承载真实 bot；空值降级，不注入占位账号（#3348 回归防线）。"""
 
     def test_resolved_empty_keeps_empty_with_none_source(self, monkeypatch):
         monkeypatch.setattr(ep, "_resolve_bot_username_info", lambda _rk: ("", "none"))
@@ -65,7 +49,6 @@ class TestBotUsernameNoFallback:
         assert env["BOT_USERNAME_SOURCE"] == "explicit"
 
     def test_explicit_empty_stays_empty_none_source(self, monkeypatch):
-        """残留空串不重新解析、不兜底，source=none（沿用 #3348 复审语义）。"""
         def _boom(_rk):
             raise AssertionError("explicit empty must not re-resolve")
         monkeypatch.setattr(ep, "_resolve_bot_username_info", _boom)
@@ -110,7 +93,6 @@ class TestBotEmail:
 
 class TestGitCommitIdentity:
     def test_git_agent_without_real_bot_uses_fallback_identity(self, monkeypatch):
-        """git 任务无真实 bot：兜底只写 git 身份，BOT_USERNAME 保持空。"""
         monkeypatch.setattr(ep, "_resolve_bot_username_info", lambda _rk: ("", "none"))
         env = {}
         _inject_bot_agent_env(env, REPO_KEY, "coding")
@@ -162,7 +144,7 @@ class TestObservability:
 class TestSingleInjectionEntry:
     def test_three_dispatch_paths_use_same_helper(self):
         ep_src = inspect.getsource(ep)
-        assert ep_src.count("_inject_bot_agent_env(env") >= 2  # enqueue + build_task_env
+        assert ep_src.count("_inject_bot_agent_env(env") >= 2
         import src.domains.runtime.engine.direct_executor as de
         import src.domains.runtime.engine.scheduler as sch
         assert "_inject_bot_agent_env" in inspect.getsource(de)
@@ -171,7 +153,6 @@ class TestSingleInjectionEntry:
 
 class TestGitIdentitySelfCheck:
     def test_missing_keys_blocked_fail_closed(self):
-        """缺键也必须阻断：旧实现以 'BOT_USERNAME' in env 为前提会 fail-open 跳检。"""
         result = guard.check_git_identity(env={})
         assert result["status"] == "blocked"
         assert len(result["reasons"]) == 2
@@ -187,7 +168,6 @@ class TestGitIdentitySelfCheck:
         assert result["status"] == "ok"
 
     def test_legacy_bot_env_still_recognized(self):
-        """升级前旧 env 快照只有 BOT_USERNAME/BOT_EMAIL 时也能通过。"""
         result = guard.check_git_identity(
             env={"BOT_USERNAME": "bot", "BOT_EMAIL": "bot@example.com"})
         assert result["status"] == "ok"
@@ -204,6 +184,5 @@ class TestGitIdentitySelfCheck:
         de_src = inspect.getsource(de)
         assert "check_git_identity" in agent_src
         assert "check_git_identity" in de_src
-        # 不得再以 BOT_USERNAME in env 作为执行前置（fail-open 回归）
         assert 'is_git_agent(task.get("agent_type") or "") and "BOT_USERNAME" in env' not in agent_src
         assert 'is_git_agent_d(agent_type) and "BOT_USERNAME" in env_extra' not in de_src

@@ -1,4 +1,3 @@
-"""Install project templates for both application startup and deployment."""
 
 import json
 import os
@@ -38,7 +37,6 @@ def sync_templates(root: Path) -> None:
 
         examples = root / "examples"
         examples.mkdir(exist_ok=True)
-        # 检出目录与目标卷可能跨文件系统，先在目标卷备齐内容再替换。
         with tempfile.TemporaryDirectory(dir=examples, prefix=".sync-") as staging:
             for source in templates:
                 staged = shutil.copytree(source, Path(staging) / source.name, symlinks=True)

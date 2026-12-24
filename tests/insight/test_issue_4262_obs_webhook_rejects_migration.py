@@ -1,17 +1,3 @@
-"""Issue #4262 / PR #2157 复审 C2 + R1：`grape_t_obs_webhook_rejects` 存量库注册式建表。
-
-事故（C2）：本表此前**只**登记在 `db_setup._NEW_TABLES`，而 `_create_tables()` 只在新装库
-首跑——存量库启动不跑它，于是 202611250006 的 `CREATE INDEX` 每次 1146（no such table）、
-失败不盖章、每次启动重试，写侧只剩 `obs webhook rejects ingest failed` WARNING 丢诊断行。
-
-本文件钉住：
-1. 建表迁移（202611240016，insight 域，带 post_check）在册，且版本先于索引迁移
-   （202611250006）——否则首次启动建索引仍撞缺表；
-2. 索引迁移自己判表在位：表缺失时先建表再建索引（台账已盖章/建表被跳过的库也补齐）；
-3. **台账已盖章 + 目标缺失**（R1）：同号同名已在版本表盖章、表与索引都不在的存量库，
-   `verify_time_index` 必须判红（启动后置校验据此暴露漂移），补跑幂等 fn 后转绿；
-4. `verify_migration_targets` 的 insight 检查项确实接线（漂移进启动失败清单）。
-"""
 import sqlite3
 
 import pytest
@@ -46,7 +32,6 @@ def _index_exists(conn):
     return D._index_present(conn.cursor(), wr.TABLE, wr.TIME_INDEX)
 
 
-# ===== 1. 注册口径 =====
 
 def test_registry_declares_table_migration_before_index_migration():
     reg = {m.version: m for m in D._MIGRATIONS}
@@ -64,12 +49,10 @@ def test_registry_declares_table_migration_before_index_migration():
 
 
 def test_table_still_registered_in_new_tables_for_fresh_install():
-    """新装库路径保持原样：`_NEW_TABLES` 仍然建表（双保险，不做减法）。"""
     from src.api import db_setup as _D
     assert wr.TABLE in {name for name, _ddl in _D._NEW_TABLES}
 
 
-# ===== 2. 索引迁移自己判表在位（不再 1146）=====
 
 def test_index_migration_creates_missing_table_then_index(tmp_path):
     conn = _conn(tmp_path)
@@ -79,7 +62,7 @@ def test_index_migration_creates_missing_table_then_index(tmp_path):
 
     assert _table_exists(conn), "表缺失时索引迁移须先建表（否则 1146 永不盖章）"
     assert _index_exists(conn)
-    wr.verify_time_index(conn)          # 不抛 = 表 + 索引都在位
+    wr.verify_time_index(conn)
 
 
 def test_index_migration_is_idempotent(tmp_path):
@@ -89,14 +72,8 @@ def test_index_migration_is_idempotent(tmp_path):
     assert wr.ensure_table(conn) is False
 
 
-# ===== 3. R1：台账已盖章 + 目标缺失（存量库路径）=====
 
 def test_stamped_ledger_with_missing_targets_is_red_then_recovers(tmp_path):
-    """同号同名已盖章、表与索引却都不在 → 后置校验判红；补跑幂等 fn 后转绿。
-
-    这条覆盖的是「按 version 判 pending」永远修不到的路径：执行器看到版本已盖章就不跑，
-    只有 post_check / 启动后置校验能让漂移可见。
-    """
     conn = _conn(tmp_path)
     _stamp(conn, TABLE_MIG, "create-obs-webhook-rejects-table")
     _stamp(conn, INDEX_MIG, "obs-webhook-rejects-time-repo-index")
@@ -106,12 +83,12 @@ def test_stamped_ledger_with_missing_targets_is_red_then_recovers(tmp_path):
         wr.verify_time_index(conn)
 
     wr.ensure_table(conn)
-    wr.verify_table(conn)               # 表到位 → 建表迁移的后置校验转绿
+    wr.verify_table(conn)
     with pytest.raises(RuntimeError, match=wr.TIME_INDEX):
-        wr.verify_time_index(conn)      # 索引仍未建 → 索引迁移后置校验继续判红
+        wr.verify_time_index(conn)
 
     wr.ensure_time_index(conn)
-    wr.verify_time_index(conn)          # 两者都补齐才盖章
+    wr.verify_time_index(conn)
 
 
 def test_verify_table_rejects_absent_table(tmp_path):
@@ -120,10 +97,8 @@ def test_verify_table_rejects_absent_table(tmp_path):
         wr.verify_table(conn)
 
 
-# ===== 4. 启动后置校验接线 =====
 
 def test_verify_migration_targets_reports_insight_drift(monkeypatch):
-    """insight 检查项接进启动失败清单（否则「台账盖章但目标缺失」只剩日志静默）。"""
     def _boom(conn=None):
         raise RuntimeError("grape_t_obs_webhook_rejects 缺失")
 

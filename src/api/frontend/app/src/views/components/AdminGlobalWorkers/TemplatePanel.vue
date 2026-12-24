@@ -199,8 +199,6 @@ defineProps([
   'toggleRiskPop',
 ])
 const templateSearch = defineModel('templateSearch')
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
@@ -270,14 +268,12 @@ const tr = (key, params) => t(key, params)
 .gw-engine-pill{background:var(--gw-blue-bg);color:var(--gw-blue-2);border-color:var(--gw-blue-line);border-radius:5px;font-size:10.5px;padding:2px 7px}
 .gw-run.on{background:var(--gw-ok-bg-2);color:var(--gw-ok-fg-3)}
 .gw-muted{color:var(--gw-ink-4)}
-/* executor chip */
 .gw-exec-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--gw-ok-line-2);background:var(--gw-ok-bg-4);color:var(--gw-green);border-radius:var(--gw-pill);padding:2px 9px;font-size:11px;white-space:nowrap}
 .gw-exec-chip.is-busy{background:var(--gw-warn-bg-3);border-color:var(--gw-warn-line);color:var(--gw-amber)}
 .gw-exec-chip.is-capability_mismatch{background:var(--gw-bad-bg-2);border-color:var(--gw-bad-line);color:var(--gw-bad-fg-2)}
 .gw-exec-chip.is-none,.gw-exec-chip.is-unknown{background:var(--gw-soft-2);border-color:var(--gw-line-3);color:var(--gw-muted-2)}
 .gw-exec-chip.is-blocked{background:var(--gw-bad-bg-2);border-color:var(--gw-bad-line);color:var(--gw-bad-fg-2);font-weight:600}
 .gw-exec-chip.is-blocked.is-unknown{background:var(--gw-soft-2);border-color:var(--gw-line-3);color:var(--gw-ink-4);font-weight:500}
-/* detail templates: let the toolbar wrap instead of horizontal-scrolling the page */
 .gw-template-toolbar{flex-wrap:wrap;overflow:visible}
 .gw-template-toolbar .gw-template-actions{margin-left:auto}
 .gw-template-toolbar .gw-exec-chip{max-width:100%;overflow:hidden;text-overflow:ellipsis}

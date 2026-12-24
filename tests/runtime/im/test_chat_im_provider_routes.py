@@ -1,15 +1,3 @@
-"""Issue #956 → A2 收尾：/chat/config 的 provider 化契约测试（凭证真相源 = grape_t_channel_installation）。
-
-覆盖验收：
-- GET 回显按安装行：provider / connected / app_id / app_secret_exists（不回传 secret）
-- GET 对 Slack / Telegram 只回显 ********（令牌不泄漏）
-- PUT 新载荷与旧载荷都落 grape_t_channel_installation，channel_type 正确
-- 未接入渠道 → 400 且不落脏行
-- app_id 独占：被 VOD（repo 轨）或他人（user 轨）占用 → 400
-- 解绑按「存量渠道」清理（钉钉不碰飞书专属表），安装行置 revoked
-- 双渠道并存：不同用户不同渠道各一条 active
-- 写路径单写：sync 不再回写 legacy 双轨表
-"""
 import json
 import uuid
 
@@ -28,12 +16,11 @@ _PREFIX = "956_"
 
 def _ew_conn():
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path, run_startup_migration
-    run_startup_migration(default_db_path())   # 幂等建表
+    run_startup_migration(default_db_path())
     return _connect(default_db_path())
 
 
 def _inst(app_id):
-    """(channel_type, status, config_dict) or None。"""
     conn = _ew_conn()
     try:
         row = conn.execute(
@@ -96,7 +83,6 @@ def _q(sql, *args):
 
 
 def _no_legacy_im_cols() -> bool:
-    """A2 Phase B：legacy im_* 列已 DROP，结构层面不可能再被写。"""
     with db_lock:
         cols = [r[1] for r in db.cursor().execute("PRAGMA table_info(chat_agent_session)").fetchall()]
         dcols = [r[1] for r in db.cursor().execute("PRAGMA table_info(devops_agent_session)").fetchall()]
@@ -123,7 +109,6 @@ class TestGetConfigProviderEcho:
         assert im["dingtalk"]["connected"] is False
 
     def test_no_installation_normalized_to_feishu(self, _client):
-        """没有任何 active 安装 → provider 归一 feishu，各渠道 connected=False。"""
         im = _client.get("/api/chat/config").json()["im"]
         assert im["provider"] == "feishu"
         for p in ("feishu", "dingtalk", "wecom", "slack", "telegram", "wechat"):
@@ -152,7 +137,6 @@ class TestPutConfigSave:
         ct, status, cfg = _inst(app_id)
         assert (ct, status) == ("dingtalk", "active")
         assert cfg["app_id"] == app_id and cfg["app_secret"] == "dingsec956"
-        # legacy 不再被写（列已 DROP，结构层面保证）
         assert _no_legacy_im_cols()
 
     def test_save_legacy_dingtalk_subdict(self, _client):
@@ -171,7 +155,6 @@ class TestPutConfigSave:
         assert (ct, status) == ("feishu", "active") and cfg["app_secret"] == "feisec956"
 
     def test_save_without_im_key_keeps_binding(self, _client):
-        """#431 回归：普通保存不动安装行。"""
         app_id = _PREFIX + uuid.uuid4().hex[:8]
         _seed_inst(app_id, "sec956", "dingtalk")
         r = _client.put("/api/chat/config", json={"backend": "opencode"})
@@ -264,7 +247,6 @@ class TestPutConfigSave:
         assert _inst(token)[1] == "revoked"
 
     def test_occupied_by_vod_rejected_no_dirty_installation(self, _client):
-        """该 app_id 已被 repo 轨（VOD）active 安装占用 → 400，且不建脏安装行。"""
         app_id = _PREFIX + uuid.uuid4().hex[:8]
         from src.domains.runtime.im.engine_wiring import sync_installation
         assert sync_installation("repo", repo_key="gitcode:org/repo956",
@@ -274,7 +256,6 @@ class TestPutConfigSave:
         assert r.status_code == 400
         assert "VOD" in r.text
         assert _inst_count("legacy_app_id=? AND scope='user'", (app_id,)) == 0
-        # 原有 repo 安装未被连带改动
         assert _inst_count("legacy_app_id=? AND status='active'", (app_id,)) == 1
 
     def test_other_user_occupied_rejected(self, _client):
@@ -303,12 +284,10 @@ class TestUnbindProviderDimension:
         r = _client.put("/api/chat/config", json={
             "im": {"provider": "dingtalk", "app_id": "", "app_secret": ""}})
         assert r.status_code == 200, r.text
-        # 渠道无关表清理
         assert _q("SELECT COUNT(*) FROM chat_conversations WHERE im_channel_id=?", app_id)[0][0] == 0
         assert _q("SELECT COUNT(*) FROM repo_im_group_binding WHERE im_app_id=?", app_id)[0][0] == 0
         assert _q("SELECT COUNT(*) FROM bot_seen_messages WHERE app_id=?", app_id)[0][0] == 0
         assert _inst(app_id)[1] == "revoked"
-        # 飞书专属表不动
         assert _q("SELECT COUNT(*) FROM feishu_onboard_task WHERE app_id=?", app_id)[0][0] == 1
         assert _q("SELECT COUNT(*) FROM unified_user_mapping WHERE app_id=?", app_id)[0][0] == 1
 
@@ -325,7 +304,6 @@ class TestUnbindProviderDimension:
         assert _q("SELECT feishu_open_id FROM unified_user_mapping WHERE user_id=?", UID)[0][0] == ""
 
     def test_unbind_uses_stored_provider_not_payload(self, _client):
-        """存量飞书安装 + 载荷声明 dingtalk 解绑 → 仍按存量 channel_type=feishu 清理飞书映射。"""
         app_id = _PREFIX + uuid.uuid4().hex[:8]
         _seed_inst(app_id, "sec956", "feishu")
         _q("INSERT INTO unified_user_mapping (user_id, feishu_open_id, app_id) VALUES (?, 'ou_x', ?)",
@@ -350,14 +328,12 @@ class TestDualChannelIsolation:
 
 class TestEngineWiringSingleWrite:
     def test_sync_writes_new_table_not_legacy(self, _client):
-        """A2 收尾：sync 只写 grape_t_channel_installation，legacy 列保持不动。"""
         from src.domains.runtime.im import engine_wiring
         app_id = "ding_bw_" + uuid.uuid4().hex[:8]
         assert engine_wiring.sync_installation(
             "user", owner_user_id=str(UID), app_id=app_id, app_secret="s",
             channel_type="dingtalk")
         assert _inst(app_id)[:2] == ("dingtalk", "active")
-        # legacy 列已 DROP（A2 Phase B）：只能写进安装表
         assert _no_legacy_im_cols()
         conn = _ew_conn()
         try:

@@ -1,15 +1,3 @@
-/*
- * Issue #3169 — 插件市场 · Slice 5：Runtime 引擎详情插件面板（源码级断言）
- *
- * Seam（用户可见行为 → !1666 契约实查口径）：
- *   1. 引擎详情弹窗新增「插件」段：installed_plugins（版本/指纹/自检状态）
- *   2. 数据源：GET /api/plugins/agent/installed?runtime_id={id}
- *      （B5 物化/引擎自报/C1 注册表降级链，条目含 name/version/fingerprint/health）
- *   3. desired_plugins 协商状态：由 runtime 详情接口下发（角色标签种子 ∪ 控制台远装期望，
- *      与后端 derive_plugin_health 同源），前端对比 installed 名单：
- *      missing = desired - installed；healthy = missing 为空（多装 extra 不扣健康，对齐后端口径）
- *   4. 打开详情时加载（renderEngineDetail 链路）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -68,7 +56,6 @@ check('协商状态派生：missing = desired - installed；healthy = missing �
   const mod = fs.readFileSync(
     path.join(FE, 'app/src/views/runtime-plugin-scope.js'), 'utf8');
   assert.ok(/filter/.test(mod), '模块应做集合差运算');
-  // missing 判定 + healthy 判定
   assert.ok(/missing/.test(mod), '模块应产出 missing 集合');
   assert.ok(/healthy: missing.length === 0/.test(mod), 'healthy 应以 missing 为空判定');
 });

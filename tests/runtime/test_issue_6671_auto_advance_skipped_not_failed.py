@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6671：自动推进派发被去重跳过后不得再记 failed。
-
-覆盖验收：
-- dispatch 返回 ``skipped``（duplicate_same_source）→ 不写 failed 事件、不推进 stage；
-- 真实派发异常（status 非 ok / 抛异常）→ 仍走 ``_fail_event``，失败留痕不丢；
-- 同源重复派发两次 → 只落一条 skipped 事件，且保留 event_skipped 去重痕迹。
-"""
 from __future__ import annotations
 
 import uuid
@@ -42,7 +34,6 @@ def _transition(next_role="qa"):
 
 
 def _patch_advance(monkeypatch, *, dispatch_result):
-    """把场景解析/事件落库/派发外呼替换为可控假实现，只留记账分支待验证。"""
     import src.domains.runtime.a2a_dispatch as ad
     import src.domains.runtime.event_store as es
     import src.domains.runtime.issues_center as ic
@@ -110,7 +101,6 @@ def test_real_dispatch_failure_still_records_failed(monkeypatch):
 
 
 def test_same_source_dispatched_twice_leaves_single_skipped(monkeypatch, patch_dispatch):
-    """同源派发两次：首条获派发权，第二条 skipped，全程零 failed 事件。"""
     patch_dispatch()
     import src.api.session_store as session_store
     import src.domains.runtime.issues_center as ic

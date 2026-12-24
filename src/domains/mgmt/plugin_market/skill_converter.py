@@ -1,21 +1,3 @@
-"""Skill 转换器（Issue #5518 无代码插件生成向导）：现有技能 → 插件包。
-
-链路：用户在插件市场选一个已有 Skill → 读技能包 SKILL.md → 出可上架插件封装包
-（B1 + A1）：
-
-- `bundled_skills`：`[{name, path}]`（A1 形态，path 为包内相对路径
-  `skills/<name>/SKILL.md`，与 D1 路径安全核验 `validator._check_bundled_skill_paths`
-  同口径）；SKILL.md 原文随包落盘，安装期由注册表 hook 建/标注技能；
-- 命令面：A1 `commands.minItems=1` 是硬约束，技能本身没有远端端点，故随包生成
-  一个**标准库实现的 stdio MCP server**（`wrapper/skill_server.py`）把技能暴露成
-  一个只读工具（tools/call 返回 SKILL.md 正文）——这样插件装完即可被引擎调用，
-  且 L0 免凭据探测（`probe_mcp_stdio`）真能跑通，不是空壳 adapter；
-- A1 `plugin.json` 由 `compat.project_a1_manifest` 从能力面机械投影，
-  B1 `manifest.json` 的 entry 由 A1 派生（`mcp_stdio` + command `python3`）。
-
-公开 seam：
-- convert_skill_to_plugin(skill, content, ...) -> PluginPackage
-"""
 from __future__ import annotations
 
 import json
@@ -32,9 +14,6 @@ from src.domains.mgmt.plugin_market.compat import (
 from src.domains.mgmt.plugin_market.manifest import DEFAULT_CATEGORY, build_manifest
 from src.domains.mgmt.plugin_market.openapi_converter import PluginPackage
 
-# 随包 stdio MCP server：只依赖标准库，newline-delimited JSON-RPC 2.0
-# （initialize / notifications 忽略 / tools/list / tools/call）。
-# 占位符用 @XXX@ 形式，避免与 Python 花括号/格式串冲突。
 SKILL_SERVER_TEMPLATE = '''\
 """Generated MCP stdio server for skill plugin @PLUGIN_NAME@ (grape Issue #5518).
 
@@ -112,7 +91,6 @@ SKILL_DIR_PREFIX = "skills"
 
 
 def _skill_dir_name(raw, fallback: str = "skill") -> str:
-    """技能名 → 包内目录名（A1 bundled_skills.name 口径：小写连字符，禁路径分隔）。"""
     return normalize_plugin_name(raw, fallback=fallback)
 
 
@@ -162,12 +140,6 @@ def convert_skill_to_plugin(
     display_name: str | None = None,
     description: str = "",
 ) -> PluginPackage:
-    """现有技能（SKILL.md 原文 + 技能元数据）→ 可上架插件封装包（B1 + A1）。
-
-    - `bundled_skills` 用 A1 `{name, path}` 形态，path 恒为包内相对路径；
-    - 命令面 = 随包 stdio MCP server 的单命令（工具名 = 插件名）；
-    - 元数据缺失时回落技能名 / display_name / description，不静默编造版本。
-    """
     if not isinstance(skill, dict):
         raise PluginGenerationError([source_error(
             "skill.invalid", "技能元数据必须是对象", "重新选择技能后重试")])

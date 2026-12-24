@@ -1,14 +1,3 @@
-/*
- * Issue #4338：入口能力检测（browser-check.js）行为回归。
- *
- * 现场：Chrome 57 解析 /static/js/api.js 的 `?.` 失败 → fmtLocalTime 未定义 → 30s
- * boot-watchdog 只给「重试」，整页不可用。修复要求入口先自检，低于基线时给升级提示页
- * 并中止后续解析（不产生 SyntaxError、不进入重试循环）。
- *
- * 本用例用 vm 沙箱真实执行 browser-check.js 两次：
- *   1. 支持基线 → 什么都不做（不能误伤主流浏览器，遮住整页）；
- *   2. 不支持   → 揭示 #browserUpgrade、打 data-browser-unsupported、window.stop()。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -44,7 +33,6 @@ function runSandbox(opts) {
     },
   };
   if (opts.noNewSyntax) {
-    // 模拟 Chrome<80：`new Function('var o={}; o.a?.b')` 在编译期抛 SyntaxError
     sandbox.Function = function () { throw new SyntaxError('Unexpected token .'); };
   }
   vm.runInNewContext(CODE, sandbox);
@@ -75,7 +63,6 @@ check('缺少 URLSearchParams 的基础 API 探测同样降级', function () {
 });
 
 check('检测脚本本身只能是 ES5（否则旧引擎连检测都跑不起来）', function () {
-  // 探测语句本身就在字符串里（`new Function('...?.b...')`），先剥离注释与字符串再断言
   const code = CODE
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '')

@@ -1,11 +1,3 @@
-"""Issue #4231：仓库名称校验抽公共工具，check-name 与 create 同口径。
-
-验收覆盖：
-- 含空格/中文/超长名称在 check-name 入口直接 400，且不触达 token/上游（0 次调用）；
-- create 复用同一工具（旧内联 `^[\\w\\-\\.]+$` 因 Python 的 Unicode 语义会放行中文，
-  本用例锁死该回归）；
-- 后端只回裸原因，不再拼「检查失败:」，避免与前端模板叠加成双前缀。
-"""
 
 import pytest
 from fastapi import HTTPException

@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5260：已关闭 Issue 的 A2A 交办门控放宽与结构化替代指引。
-
-覆盖 Spec 两条口径：
-- 口径 A：closed Issue + 显式后续语义（payload.context 后续标记 / force=true）
-  放行派发并产生 A2A 事件；无显式语义时行为不变（拒绝）。
-- 口径 B：structured rejection 不再是裸 ``issue_closed`` 字符串，而是带
-  hint / example / detail.alternatives（reopen / 后续语义 / force / PR 级交办）。
-- 联动：a2a_terminal_guard 对 ``_closed_followup`` 标记豁免；issues_center
-  ``resume_issue_for_closed_followup`` 绕过交付终态短路把 Issue 拉回 processing。
-"""
 import uuid
 
 from src.kernel.session_manager import db, db_lock
@@ -24,7 +13,6 @@ def _clean_followup(repo_key=REPO_KEY):
 
 
 class TestFollowupSemanticsDetection:
-    """纯函数：显式后续语义判定（口径 A 的可判定依据）。"""
 
     def test_force_is_followup(self):
         from src.api.a2a_dispatch_idempotency import (
@@ -71,7 +59,6 @@ class TestFollowupSemanticsDetection:
 
 
 class TestClosedIssueFollowupDispatch(A2AGuardTestBase):
-    """端点级：closed Issue 的两条口径。"""
 
     def _body(self, agent="coding", context="closed followup", **extra):
         payload = {
@@ -134,7 +121,6 @@ class TestClosedIssueFollowupDispatch(A2AGuardTestBase):
 
 
 class TestTerminalGuardFollowupExemption:
-    """a2a_terminal_guard：显式后续语义标记豁免终态二次短路。"""
 
     def test_followup_marker_exempts_terminal_guard(self, monkeypatch):
         import src.api.a2a_terminal_guard as tg
@@ -143,14 +129,12 @@ class TestTerminalGuardFollowupExemption:
         marker = {"_closed_followup": "context:复审"}
         assert tg.guard_terminal_dispatch(
             "gitcode:owner/repo", "5", "coding", marker) == {}
-        # 无标记时仍按原语义短路
         blocked = tg.guard_terminal_dispatch(
             "gitcode:owner/repo", "5", "coding", {})
         assert blocked.get("terminal") is True
 
 
 class TestClosedFollowupReflowExemption:
-    """issues_center：显式后续交办绕过交付终态，把 Issue 拉回 processing。"""
 
     def test_resume_completed_issue_closed(self):
         from src.domains.runtime.issues_center import resume_issue_for_closed_followup
@@ -173,7 +157,6 @@ class TestClosedFollowupReflowExemption:
                     "WHERE repo_key=? AND issue_number=?", (repo, num)).fetchone()
             assert row[0] == "processing", row
             assert not row[1], row
-            # 幂等：已恢复后再调用不重复翻转
             assert resume_issue_for_closed_followup(repo, num, "context:复审") is False
         finally:
             with db_lock:

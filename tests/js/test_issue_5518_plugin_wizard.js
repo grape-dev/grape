@@ -1,17 +1,3 @@
-/*
- * Issue #5518 — 插件市场·「创建」无代码生成向导（源码级断言）
- *
- * Seam（用户可见行为 → 契约实查口径）：
- *   1. 「上传」旁新增「创建」入口（非 official scope）→ 三步向导弹窗
- *   2. 第一步三源：OpenAPI 文档地址 / MCP 地址 / 现有 Skill → POST /api/plugin-market/convert
- *      （{source_type, source, overrides}；后端纯预览，不回落库）
- *   3. 第二步预览可编辑：name / display_name / category / description + 命令勾选，
- *      改完「重新生成」再 POST 同一端点（overrides 生效）
- *   4. 第三步上架复用既有链：validate-package 门禁先行 → POST /api/plugins/upload
- *      （文件由 preview.package.base64 还原成 zip File）
- *   5. 生成期结构化错误（check/code/path/reason/hint）复用 pm__l0err 面板，不合并成一句
- *   6. i18n：plugins.wizard.* 在 shell/locales/{zh,en}/plugins.json 双语对齐
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -34,8 +20,6 @@ function check(name, fn) {
 const tpl = VUE.slice(0, VUE.indexOf('<script'));
 const script = VUE.slice(VUE.indexOf('<script'));
 
-// 弹窗模板片段：从向导弹窗标记切到</AGModal>
-// 脚本「创建向导」区段（到 onMounted 为止）
 function wizardZone() {
   const i = script.indexOf('// ── 创建向导');
   assert.ok(i >= 0, '脚本应有创建向导区段');
@@ -161,13 +145,11 @@ check('i18n：plugins.wizard.* 在 zh/en 双语对齐且非空', function () {
    'generate', 'regenerate', 'submit'].forEach((k) => {
     assert.ok(zh.wizard[k], '缺关键键 wizard.' + k);
   });
-  // 视图内所有 tp('wizard.*') 引用的键都必须在语言包里（防漏键回退成 key 字面）
   const used = new Set();
   const re = /tp\('wizard\.([a-z_]+)'/g;
   let m;
   while ((m = re.exec(VUE)) !== null) used.add(m[1]);
   while ((m = re.exec(VUE)) !== null) used.add(m[1]);
-  // 动态拼键（wizard.source_hint_<type> / wizard.placeholder_<type>）按三源展开核键
   ['openapi', 'mcp', 'skill'].forEach((t) => {
     used.delete('source_hint_');
     used.delete('placeholder_');
@@ -176,7 +158,6 @@ check('i18n：plugins.wizard.* 在 zh/en 双语对齐且非空', function () {
   });
   const missing = [...used].filter((k) => !zh.wizard[k]);
   assert.deepStrictEqual(missing, [], '缺少 i18n 键: ' + missing.join(','));
-  // 中文包与视图兜底文案（KEY_DEFAULTS）保持一致，避免双语漂移
   used.forEach((k) => {
     const fallback = new RegExp("'wizard\\." + k + "':").test(script);
     assert.ok(fallback, 'KEY_DEFAULTS 缺 wizard.' + k);

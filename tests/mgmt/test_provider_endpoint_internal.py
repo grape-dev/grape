@@ -1,12 +1,3 @@
-"""Provider endpoint guard: explicit opt-in for cluster-internal providers.
-
-Head 5e0df0de25 hardened provider endpoints to public-HTTPS only. The documented
-deployment model still allows ``Worker -> Cube: internal ELB/NodePort`` (see
-docs/design/global-workers.md §10.22.3), so cluster-internal
-providers must be usable under an explicit operator opt-in while the default
-stays strict.
-"""
-# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -51,7 +42,6 @@ def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
 
 
 def test_opt_in_does_not_relax_generic_endpoint_guard(monkeypatch):
-    """Opt-in is scoped to provider configs; LLM/public endpoints stay strict."""
     _opt_in(monkeypatch)
     with pytest.raises(EndpointGuardError):
         validate_endpoint_url(INTERNAL)

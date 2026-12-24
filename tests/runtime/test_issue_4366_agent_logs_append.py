@@ -1,13 +1,3 @@
-"""Issue #4366：report_messages 的 agent_logs 追加化 + task_messages 移出全局锁。
-
-覆盖上游 Spec 的验收切片：
-- report_messages 不再整列读-改-写 events.agent_logs（旧列保持原值）；
-- 子表单条 >8KB 截断（truncated=1）、行数 <=500、字节 <=256KB；
-- 读侧 get_agent_logs 上限投影 + 子表与旧列合并去重；
-- task_messages 并发回报 seq 连续、无重复、无丢；
-- messages 写路径不持进程级全局 db_lock（源码 + 行为）；
-- 存量清理迁移可回滚。
-"""
 import inspect
 import json
 import sqlite3
@@ -65,10 +55,8 @@ def _make_task(task_id="t4366-task", event_seq=None):
             "issue_id": "", "event_seq": event_seq}
 
 
-# ---------------------------------------------------------------- 写侧追加
 
 def test_append_does_not_rewrite_legacy_column():
-    """旧实现 SELECT 全量 → UPDATE 整列；现在旧列必须保持原值。"""
     from src.domains.runtime.event_store import append_event_agent_logs
 
     huge = json.dumps([{"type": "text", "data": "x" * 5000}] * 40)
@@ -91,7 +79,6 @@ def test_append_does_not_rewrite_legacy_column():
 
 
 def test_append_source_never_reads_legacy_column():
-    """833KB 旧行存在时写入成本与行长度解耦：append 源码不得 SELECT events.agent_logs。"""
     from src.domains.runtime import event_store
 
     src = inspect.getsource(event_store.append_event_agent_logs)
@@ -154,7 +141,6 @@ def test_byte_cap_256kb():
     assert int(row[0]) <= 60
 
 
-# ---------------------------------------------------------------- 读侧
 
 def test_read_returns_capped_window_in_order():
     from src.domains.runtime.event_store import append_event_agent_logs, get_agent_logs
@@ -182,7 +168,6 @@ def test_read_falls_back_to_legacy_column():
     assert truncated is False
 
 
-# ---------------------------------------------------------------- messages 锁 + seq
 
 def test_report_messages_source_has_no_global_db_lock():
     from src.domains.runtime.engine import service
@@ -196,14 +181,6 @@ def test_report_messages_source_has_no_global_db_lock():
 
 
 def test_messages_write_conn_follows_topology_not_process_domain():
-    """单库 SQLite 拓扑下每个线程必须各持一条连接：判据只看拓扑，不看进程域。
-
-    回归（基线前进后 4×10 并发用例稳定复现）：原判据 `current_domain() == "runtime"`
-    在非 runtime 进程/测试环境回落**共享主连接**，四个线程在同一条连接上交织隐式事务 →
-    `cannot start a transaction within a transaction` / `bad parameter or other API usage`，
-    重试把已插入的消息再插一遍（40 条落成 41~45 行、同内容重复）。连接选择改按
-    `uses_own_dsn("runtime")` 拓扑判定后，每线程 new_sqlite_connection() 独立事务，用例稳定绿。
-    """
     from src.domains.runtime.engine import service
 
     src = inspect.getsource(service._messages_write_db)
@@ -213,7 +190,6 @@ def test_messages_write_conn_follows_topology_not_process_domain():
 
 
 def test_report_messages_skips_legacy_column_write():
-    """report_messages 后旧 agent_logs 不变、子表有新行。"""
     from src.domains.runtime.engine import service
 
     seq = BASE_SEQ + 6
@@ -244,7 +220,7 @@ def test_parallel_report_messages_seq_contiguous_no_duplicates():
                 "t4366-par",
                 [{"type": "text", "data": f"m-{threading.get_ident()}-{i}"}
                  for i in range(per_batch)])
-        except Exception as e:  # pragma: no cover - 失败在断言处暴露
+        except Exception as e:
             errors.append(e)
 
     threads = [threading.Thread(target=_worker) for _ in range(n_threads)]
@@ -261,10 +237,8 @@ def test_parallel_report_messages_seq_contiguous_no_duplicates():
     assert seqs == list(range(1, n_threads * per_batch + 1)), f"seq 不连续: {seqs}"
 
 
-# ---------------------------------------------------------------- 迁移清理/回滚
 
 def test_migration_cleanup_and_rollback(tmp_path):
-    """用独立 sqlite 库验证存量清理/回滚，避免污染共享测试库的其它事件。"""
     import sqlite3
     from src.domains.runtime.migrations.event_agent_logs import (
         migrate_event_agent_logs,
@@ -304,7 +278,6 @@ def test_migration_cleanup_and_rollback(tmp_path):
 
 
 def test_migration_post_check_ignores_writes_after_cutoff(tmp_path):
-    """Critical-1：迁移起始 max(seq) 之后的新旧列写入不得再判「未收敛」。"""
     import sqlite3
     from src.domains.runtime.migrations.event_agent_logs import (
         migrate_event_agent_logs,
@@ -323,13 +296,11 @@ def test_migration_post_check_ignores_writes_after_cutoff(tmp_path):
         assert stats["cutoff"] == 11
         verify_event_agent_logs(conn=conn)
 
-        # 迁移后其它实例完成 direct 任务 → 新 seq 写旧列（非 NULL）
         conn.execute("INSERT INTO events (seq, agent_logs) VALUES (?,?)",
                      (12, json.dumps([{"type": "materialize", "data": "degraded"}])))
         conn.commit()
         verify_event_agent_logs(conn=conn)
 
-        # 存量行仍未清理（水位内）→ 必须拒绝盖章
         conn.execute("UPDATE events SET agent_logs=? WHERE seq=?", ("[]", 10))
         conn.commit()
         with pytest.raises(RuntimeError):
@@ -339,7 +310,6 @@ def test_migration_post_check_ignores_writes_after_cutoff(tmp_path):
 
 
 def test_read_merges_subtable_and_legacy_column():
-    """Required-1：子表非空时旧列条目仍要可见（合并而非二选一）。"""
     from src.domains.runtime.event_store import append_event_agent_logs, get_agent_logs
 
     seq = BASE_SEQ + 7
@@ -365,7 +335,6 @@ def test_read_merges_subtable_and_legacy_column():
 
 
 def test_rollback_batches_keyset(monkeypatch, tmp_path):
-    """Required-2：回滚按 keyset 分批，不在单次锁内全表循环。"""
     import sqlite3
     from src.domains.runtime.migrations.event_agent_logs import (
         _batch_size,
@@ -441,7 +410,6 @@ class _FakeRetryDb:
 
 @pytest.mark.parametrize("code", ["1213", "1205"])
 def test_append_retries_deadlock_and_lock_timeout(monkeypatch, code):
-    """Required-3：1213/1205 与 UNIQUE 同属可重试，退避重试后不应丢整批。"""
     from src.domains.runtime import event_store
 
     fake = _FakeRetryDb(fail_times=2, message=f"OperationalError ({code}, 'conflict')")
@@ -457,7 +425,6 @@ def test_append_retries_deadlock_and_lock_timeout(monkeypatch, code):
 
 
 def test_append_counts_dropped_batch_after_retry_exhausted(monkeypatch):
-    """Required-3：重试耗尽才丢弃，丢弃次数进计数供观测。"""
     from src.domains.runtime import event_store
 
     fake = _FakeRetryDb(fail_times=99, message="OperationalError (1213, 'deadlock')")
@@ -473,7 +440,6 @@ def test_append_counts_dropped_batch_after_retry_exhausted(monkeypatch):
 
 
 def test_backup_window_is_trimmed(monkeypatch):
-    """A7（PR #2332 复审）：备份表按 event_seq 保留窗口裁剪，不会随 events 单调增长。"""
     from src.domains.runtime.migrations import event_agent_logs as mig
 
     monkeypatch.setattr(mig, "BACKUP_KEEP_EVENTS", 5)
@@ -514,6 +480,5 @@ def test_backup_trim_is_noop_when_under_window(monkeypatch):
                 (BASE_SEQ + off, "[]", "2026-11-26T00:00:00+00:00"))
         db.commit()
         assert mig._trim_backup(c, BASE_SEQ + 2) == 0, "窗口内不应删除任何行"
-        # 幂等：再裁一次仍是 0
         assert mig._trim_backup(c, BASE_SEQ + 2) == 0
         db.commit()

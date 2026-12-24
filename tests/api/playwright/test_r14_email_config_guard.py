@@ -1,8 +1,3 @@
-"""
-R14: 账号安全流程邮箱验证码可用性判断修复
-用法: python3.9 tests/playwright/test_r14_email_config_guard.py
-前置: 服务运行在 localhost:3000，未配置邮件服务，已登录（admin/admin）
-"""
 from playwright.sync_api import sync_playwright
 import sys
 
@@ -20,7 +15,6 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={'width': 1280, 'height': 800})
 
-    # 登录
     page.goto(BASE + '/')
     page.wait_for_timeout(3000)
     try:
@@ -35,11 +29,9 @@ with sync_playwright() as p:
         print('Login failed — aborting')
         sys.exit(1)
 
-    # 确认邮件服务未配置
     email_cfg = page.evaluate("() => window._emailConfigured")
     print(f'\nemail_configured: {email_cfg}')
 
-    # 导航到账号页
     page.evaluate("window.location.hash = '#account'")
     page.wait_for_timeout(2000)
     try:
@@ -48,7 +40,6 @@ with sync_playwright() as p:
     except:
         pass
 
-    # === 测试 1: 修改密码弹层不显示"忘记密码"链接 ===
     print('\n=== 测试 1: 修改密码弹层不显示"忘记密码"链接 ===')
     try:
         btns = page.query_selector_all('button')
@@ -73,28 +64,24 @@ with sync_playwright() as p:
     page.keyboard.press('Escape')
     page.wait_for_timeout(500)
 
-    # === 测试 2: _accountShowResetPassword 守卫 ===
     print('\n=== 测试 2: _accountShowResetPassword 守卫 ===')
     page.evaluate('_accountShowResetPassword()')
     page.wait_for_timeout(500)
     has_modal = page.evaluate("document.getElementById('accountModal') !== null")
     test('_accountShowResetPassword 不渲染流程', not has_modal, f'modal shown: {has_modal}')
 
-    # === 测试 3: _accountShowSetPassword 守卫 ===
     print('\n=== 测试 3: _accountShowSetPassword 守卫 ===')
     page.evaluate('_accountShowSetPassword()')
     page.wait_for_timeout(500)
     has_modal = page.evaluate("document.getElementById('accountModal') !== null")
     test('_accountShowSetPassword 不渲染流程', not has_modal, f'modal shown: {has_modal}')
 
-    # === 测试 4: _accountShowChangeEmail 守卫 ===
     print('\n=== 测试 4: _accountShowChangeEmail 守卫 ===')
     page.evaluate('_accountShowChangeEmail()')
     page.wait_for_timeout(500)
     has_modal = page.evaluate("document.getElementById('accountModal') !== null")
     test('_accountShowChangeEmail 不渲染弹层', not has_modal, f'modal shown: {has_modal}')
 
-    # === 测试 5: 删除账号无验证码选项 ===
     print('\n=== 测试 5: 删除账号无验证码选项 ===')
     page.evaluate('_accountShowDeleteAccount()')
     page.wait_for_timeout(500)
@@ -111,7 +98,6 @@ with sync_playwright() as p:
     page.keyboard.press('Escape')
     page.wait_for_timeout(500)
 
-    # === 测试 6: cache busting ===
     print('\n=== 测试 6: cache busting ===')
     src = page.evaluate("""() => {
         const scripts = document.querySelectorAll('script[src*="account.js"]');
@@ -122,7 +108,6 @@ with sync_playwright() as p:
 
     browser.close()
 
-# 汇总
 print('\n' + '=' * 50)
 passed = sum(1 for _, c, _ in results if c)
 failed = sum(1 for _, c, _ in results if not c)

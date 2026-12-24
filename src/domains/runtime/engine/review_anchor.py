@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
-# 事件 payload 观测键（幂等覆盖，供事件详情/排查读取）。
 OBS_KEY_ANCHOR_ENQUEUE = "_anchor_enqueue"
 OBS_KEY_ANCHOR_DRIFT = "_anchor_drift"
 OBS_KEY_ANCHOR_REDISPATCH = "_anchor_redispatch"
@@ -110,17 +109,13 @@ def sync_env_anchor(env_extra: dict, delivery_info: dict) -> dict:
     if not live:
         return {}
     prev = (env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-    # Issue #6513：只有执行时 pulls.get 真正解析成功（``live_verified``）才把该 head
-    # 标为权威来源并刷新取值时点。pulls get 失败但沿用注入锚点时该标记为 False，
-    # 此时必须保留旧值/旧来源/旧时点，不得把未核验锚点伪标成执行时权威；非 PR
-    # inspector 的 sha 来自 origin/<branch>，按 ``sha_source`` 如实标注。
     verified = delivery_info.get("live_verified", True)
     sha_source = (delivery_info.get("sha_source") or "").strip()
     if not verified and not sha_source:
         return {}
     try:
         from src.domains.runtime.engine.a2a_sha_authority import DELIVERY_SHA_SOURCE_API
-    except Exception:  # noqa: BLE001 - 常量不可用时保持同值，不阻断 env 同步
+    except Exception:
         DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
     unchanged = bool(prev and same_commit(prev, live))
     env_extra["GRAPE_REVIEW_HEAD_SHA"] = live
@@ -149,7 +144,7 @@ def sync_env_anchor_logged(env_extra: dict, delivery_info: dict, *,
                      f"prev={(changed.get('previous') or '-')[:12]} "
                      f"live={(changed.get('live') or '-')[:12]}")
         return changed
-    except Exception as e:  # noqa: BLE001 - env 同步失败不阻断执行
+    except Exception as e:
         log.warning(f"{log_prefix}review anchor env sync failed: {e}")
         return {}
 
@@ -160,11 +155,11 @@ def record_anchor_observation(seq, key: str, obs: dict) -> None:
     try:
         from src.domains.runtime.event_store import merge_event_payload
         merge_event_payload(int(seq), {key: obs})
-    except Exception as e:  # noqa: BLE001 - 观测落库失败不阻断派发
+    except Exception as e:
         log.warning(f"review anchor: merge event payload failed seq={seq} key={key}: {e}")
     try:
         log.info(f"review anchor: {key} {json.dumps(obs, ensure_ascii=False)}")
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.info(f"review anchor: {key} seq={seq}")
 
 
@@ -190,7 +185,7 @@ def _resolve_bot_token(repo_key: str, token: str) -> str:
     try:
         from src.kernel.token_service import get_bot_identity_token
         return (get_bot_identity_token(repo_key) or "").strip()
-    except Exception as e:  # noqa: BLE001 - 解析失败按无 token 处理
+    except Exception as e:
         log.warning(f"review anchor: resolve bot identity token failed repo={repo_key}: {e}")
         return ""
 
@@ -216,7 +211,7 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
                  f"pr=#{pr_number} expected={(expected_sha or '-')[:12]} "
                  f"actual={(actual_sha or '-')[:12]} reason={reason or '-'}")
         return True
-    except Exception as e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+    except Exception as e:
         log.warning(f"review anchor: fallback comment failed repo={repo_key} "
                     f"pr=#{pr_number}: {e}")
         return False
@@ -237,6 +232,6 @@ def post_fallback_for_exception(err, repo_key: str, *, repository: str = "",
             anchor.get("anchor_actual_sha", ""),
             reason=getattr(err, "reason", ""), token=token,
             agent_type=agent_type or "qa")
-    except Exception as e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+    except Exception as e:
         log.warning(f"{log_prefix}review anchor fallback comment failed: {e}")
         return False

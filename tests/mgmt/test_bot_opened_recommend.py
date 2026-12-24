@@ -1,25 +1,3 @@
-"""Issue #565: bot 创建的 Issue 触发智能推荐流水线 — 回归测试。
-
-背景：bot 建单（Agent feedback 等批量入口）的 issue_opened 此前被 2.0 自循环检测
-拦截 → scene_id 永远为空，后续评论路由 get_issue_scene 落到 dev_scene/default 兜底链。
-
-修复：
-1. 自循环检测两处路径（主路径 handler / fallback）对 bot actor 的 issue_opened 一律放行，
-   放行时打 evt["_bot_opened"]=True；评论族（issue_comment/note_hook_pr）拦截不动。
-2. 放行后、路由判定前加仓级滑动窗口限流：同 repo_key 60s 内最多
-   _BOT_OPEN_RECOMMEND_LIMIT 条 bot 建单推荐（当前 30），超限记
-   event_skipped(bot_open_recommend_rate_limited)（进程内 dict，不进 DB）。
-3. 推荐完成回调确认会派发执行棒（_redispatch_vod_after_recommend 重派 VOD 执行流，
-   direct 路径 event_pipeline + worker 路径 service._handle_vod_recommend_complete 双入口），
-   bot 建单以 evt["_bot_opened"] 短路——只做场景判定，不进执行棒。
-
-用例（对齐验收标准 5 条）：
-T1 bot issue_opened → 放行 + 派发 vod 推荐任务 + worker 侧回调写 scene_id + 不重派执行棒
-T2 issue 已有场景的 bot 建单 → 跳过推荐（is_scene_recommend=False）
-T3 60s 内第 6 条 bot 建单 → event_skipped 记 bot_open_recommend_rate_limited
-T4 bot issue_comment → 仍被 self_loop 拦截（回归保护）
-T5 人建 issue_opened → 行为与现状一致（放行 + 推荐，不限流）
-"""
 
 import json
 
@@ -31,8 +9,6 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-# 测试隔离（同 test_issue_453_self_loop.py 的 mock 方案）：每测试独立内存库，
-# 防止混跑时其他模块 reload(session_manager) 导致写读两侧库分裂。
 class _DbProxy:
     def __getattr__(self, attr):
         import src.kernel.session_manager as _sm
@@ -73,7 +49,6 @@ def _mock_db(monkeypatch):
         monkeypatch.setattr(_mod, "db", _conn, raising=False)
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
     _dbs.init_database()
-    # 每测试重置 Issue #565 限流窗口（进程内模块级状态）
     from src.domains.runtime.pipeline import event_pipeline as _ep
     _ep._BOT_OPEN_RECOMMEND_WINDOWS.clear()
     yield
@@ -85,9 +60,6 @@ def _mock_db(monkeypatch):
                 _m.db_lock = _real_lock
         except Exception:
             pass
-    # D45/S67：关闭连接前排空后台 pi-refresh 线程（同 test_issue_453：
-    # 在飞 DB 语句 × close 并发 = sqlite UAF 段错误实测现场）
-    # （weekly-08 graft：weekly-10 版测试文件为底，保留我们的排空钩）
     try:
         from src.domains.runtime.pipeline.event_pipeline import wait_pi_refresh_drain
         wait_pi_refresh_drain(timeout=35.0)
@@ -157,7 +129,6 @@ def _events_count():
         return c.fetchone()[0]
 
 def _dispatch_patches(handler_self_loop=True):
-    """公共 patch 集：session 级 token + 引擎广播派发 mock（捕获 _enqueue_pipeline_task）。"""
     captured = []
 
     def _fake_enqueue(*args, **kwargs):
@@ -192,8 +163,6 @@ def _run(payload: dict, header="Issue Hook"):
 
 class TestT1BotIssueOpenedRecommends:
     def test_t1_bot_issue_opened_allowed_recommend_scene_only(self):
-        """T1: bot issue_opened → 不进 self_loop、派发 vod 推荐任务、
-        worker 侧回调写 scene_id 且 _bot_opened 短路执行棒（不重派 VOD）。"""
         _clean()
         captured, patches = _dispatch_patches(handler_self_loop=True)
         from contextlib import ExitStack
@@ -201,15 +170,12 @@ class TestT1BotIssueOpenedRecommends:
             for p in patches:
                 stack.enter_context(p)
             _run(_issue_opened_payload("grape_bot", 201))
-        # 1) 不被自循环拦截，无任何 skip 记录
         assert _skipped_count() == 0, "bot 建单 issue_opened 必须放行（不得 self_loop）"
-        # 2) 派发 vod 智能推荐任务
         assert captured, "必须派发 vod 推荐任务"
         assert captured[0]["agent_type"] == "vod"
         assert captured[0]["is_scene_recommend"] is True, "bot 建单走智能推荐（场景判定）"
         _events_before = _events_count()
         assert _events_before == 1, "应产生 1 条 issue_opened 事件"
-        # 3) 2026-11-04 反转：默认放开 → bot 建单推荐完成后重派 VOD，继续跑完整流水线
         with patch("src.domains.runtime.event_store.append_event", return_value=1) as _ae, \
              patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=None), \
              patch.object(ep, "_fail_event"):
@@ -217,14 +183,11 @@ class TestT1BotIssueOpenedRecommends:
                                                {"_bot_opened": True, "payload": {}}, 0)
         assert _ae.called, ("bot 建单必须重派 VOD 执行棒"
                             "（GRAPE_BOT_OPENED_FULL_PIPELINE 默认 1）")
-        # 3b) 开关显式置 0 → 回退旧行为：scene-only，不新增事件
         with patch("src.kernel.config.GRAPE_BOT_OPENED_FULL_PIPELINE", False), \
              patch("src.domains.runtime.event_store.append_event", return_value=1) as _ae2:
             ep._redispatch_vod_after_recommend(RK, "#201", "vod",
                                                {"_bot_opened": True, "payload": {}}, 0)
         assert not _ae2.called, "开关置 0 时必须回退 scene-only（Issue #565 旧行为）"
-        # 4) worker 路径：推荐完成回调解析 scene_id 写库 + 按 issue 首事件 actor 还原
-        #    _bot_opened 短路标记（核实结论：回调确会派执行棒，已按标记短路）
         with db_lock:
             db.cursor().execute(
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, "
@@ -252,7 +215,6 @@ class TestT1BotIssueOpenedRecommends:
 
 class TestT2ExistingSceneSkipsRecommend:
     def test_t2_bot_open_with_existing_scene_skips_recommend(self):
-        """T2: issue 卡已有场景的 bot 建单 → 跳过推荐（is_scene_recommend=False，不重复判定）。"""
         _clean()
         from src.api.session_store import set_issue_scene
         set_issue_scene(RK, "#202", "scene-i565")
@@ -269,7 +231,6 @@ class TestT2ExistingSceneSkipsRecommend:
 
 class TestT3RateLimit:
     def test_t3_over_limit_bot_open_within_60s_rate_limited(self):
-        """T3: 同 repo 60s 内第 (limit+1) 条 bot 建单 → event_skipped 记 bot_open_recommend_rate_limited。"""
         _clean()
         _lim = ep._BOT_OPEN_RECOMMEND_LIMIT
         captured, patches = _dispatch_patches(handler_self_loop=True)
@@ -277,7 +238,7 @@ class TestT3RateLimit:
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            for num in range(301, 301 + _lim + 1):  # limit 条放行 + 第 limit+1 条超限
+            for num in range(301, 301 + _lim + 1):
                 _run(_issue_opened_payload("grape_bot", num))
         assert _skipped_count("bot_open_recommend_rate_limited") == 1, \
             f"第 {_lim + 1} 条 bot 建单必须被限流并留痕"
@@ -286,7 +247,6 @@ class TestT3RateLimit:
 
 class TestT4BotCommentStillIntercepted:
     def test_t4_bot_issue_comment_still_self_loop(self):
-        """T4: bot 的 issue_comment → 仍被 self_loop 拦截（评论族闸门不动，回归保护）。"""
         _clean()
         with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
              patch("src.kernel.token_resolver.TokenResolver.resolve_config_level",
@@ -299,9 +259,7 @@ class TestT4BotCommentStillIntercepted:
 
 class TestT5HumanIssueOpenedUnchanged:
     def test_t5_human_issue_opened_behavior_unchanged(self):
-        """T5: 人建 issue_opened → 行为与现状一致（放行 + vod 推荐，不受限流影响）。"""
         _clean()
-        # 预先打满 bot 限流窗口（人建单不应受影响）
         for _ in range(ep._BOT_OPEN_RECOMMEND_LIMIT):
             ep._bot_open_recommend_rate_limited(RK)
         assert ep._bot_open_recommend_rate_limited(RK) is True, \

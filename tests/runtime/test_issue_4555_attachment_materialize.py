@@ -1,11 +1,3 @@
-"""Issue #4555：任务附件物化 + prompt 引用路径自检回归。
-
-覆盖 #2123 Spec 验收标准：
-- 带非图片附件：{issue_workdir}/attachments/{filename} 存在，可直接 read；
-- 物化失败（下载失败/超限）：不写死文件，prompt 缺失路径改写为带 expires_at 的签名 URL；
-- 路径自检输出缺失清单；无附件不产生空「## User Attachments」段；
-- OBS（storage_key 直连）与本地（local_path 复制）双存储均覆盖，不连真实 OBS。
-"""
 import os
 import sys
 
@@ -177,7 +169,6 @@ def test_apply_prompt_placeholder_missing_rewritten_to_url(tmp_path):
     assert "https://signed.example/spec.md" in out
 
 
-# ---------- _attach_list 元数据口径（#1996 同源 expires_at） ----------
 
 def test_attach_list_obs_metadata_has_expires_at_and_storage_key(monkeypatch):
     import src.domains.runtime.issues_center as ic
@@ -214,7 +205,6 @@ def test_attach_list_local_metadata_permanent_url(monkeypatch, tmp_path):
     assert os.path.isfile(atts[0]["local_path"])
 
 
-# ---------- prompt 分级：本地路径优先；无附件不渲染空段 ----------
 
 def _inject(monkeypatch, agent_type, attachments):
     import src.kernel.prompt_builder as pb
@@ -268,7 +258,6 @@ def test_no_attachments_no_empty_section(monkeypatch):
         out = _inject(monkeypatch, role, [])
         assert "## User Attachments" not in out
 
-# ---------- 派发 payload / direct evt 透传 ----------
 
 def test_task_columns_include_attachments():
     from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST
@@ -313,7 +302,6 @@ def test_attach_list_default_hides_server_paths(monkeypatch, tmp_path):
     assert "local_path" not in atts[0]
 
 
-# ---------- 角色门控 / 清单外占位符降级（复审 edge） ----------
 
 def test_collect_task_attachments_role_gate_and_repo_issue(monkeypatch):
     import src.domains.runtime.issues_center as ic
@@ -321,15 +309,12 @@ def test_collect_task_attachments_role_gate_and_repo_issue(monkeypatch):
     monkeypatch.setattr(ic, "_attach_list",
                         lambda owner, repo, num, **k: called.append((owner, repo, num)) or [_att()],
                         raising=False)
-    # 非附件角色 → 不回查、不触发 _attach_list
     assert ic.collect_task_attachments("gitcode:o/r", "#4555", "qa") == []
     assert ic.collect_task_attachments("gitcode:o/r", "#4555", "sre") == []
     assert called == []
-    # 附件角色 + 合法 repo/issue → 采集
     out = ic.collect_task_attachments("gitcode:o/r", "#4555", "coding")
     assert out and out[0]["filename"] == "spec.md"
     assert called == [("o", "r", "4555")]
-    # repo/issue 缺失 → 空清单
     assert ic.collect_task_attachments("", "#4555", "coding") == []
     assert ic.collect_task_attachments("gitcode:o/r", "", "coding") == []
 
@@ -337,12 +322,10 @@ def test_collect_task_attachments_role_gate_and_repo_issue(monkeypatch):
 def test_unknown_placeholder_not_replaced_to_absolute_dead_path(tmp_path):
     dest = str(tmp_path / "attachments")
     os.makedirs(dest)
-    # 清单仅含 spec.md，但 prompt 引用了清单外的 gone.md（构建与执行间清单过期）
     prompt = "read {{ATTACHMENTS_DIR}}/gone.md and {{ATTACHMENTS_DIR}}/spec.md"
     out = am.rewrite_unresolved_attachments_placeholder(prompt, dest, [_att()])
     assert os.path.join(dest, "gone.md") not in out
     assert "{{ATTACHMENTS_DIR}}/gone.md" in out
-    # 已知附件缺失 → 签名 URL（不虚构，走真实 url）
     assert "https://signed.example/spec.md" in out
 
 

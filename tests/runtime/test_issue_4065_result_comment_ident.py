@@ -1,16 +1,3 @@
-"""Issue #4065：结果回帖链路的 ident 归一、短路与可观测。
-
-生产症状（Loki 1h 实测）：autopilot 任务（`agent_tasks.issue_id = autopilot-<字母>`）跑完后
-结果评论全失败——`/repos/{o}/{r}/issues/autopilot-as/comments` 恒 HTTP 400「参数类型错误」，
-预检（`_list_issue_comments_card`）先 400，`_post_result_to_issue` 的 try/except 把它吞成
-一条 WARNING，结论彻底不可见。
-
-本文件锁定四件事：
-1. 三类非数字 ident（`autopilot-*` / `IK*` / `pr_*`）在投递与预检入口**不发起任何远程请求**；
-2. 跳过时落结构化记录 `RESULT_COMMENT_SKIPPED`（reason/ident/repo/task_id）；
-3. 有真实 `issue_number` 时凭真实号回帖，没有时结果落卡片/事件流（`RESULT_CARD_FALLBACK`）；
-4. 失败指标 `comment_post_failed_total{reason}` 可按 reason 聚合，连续失败达阈值告警。
-"""
 
 import json
 import os
@@ -26,12 +13,8 @@ GITCODE_RK = "gitcode:grape-dev/grape"
 GITEE_RK = "gitee:GTDTeam/CodeArts"
 
 
-# =====================================================================
-# 公共桩：VCS 客户端与任务/事件行
-# =====================================================================
 
 class _RecordingClient:
-    """最小 VcsApiClient 替身：记录每次远程调用。"""
 
     owner = "grape-dev"
     repo = "grape"
@@ -50,7 +33,6 @@ class _RecordingClient:
 
 @pytest.fixture
 def vcs_spy(monkeypatch):
-    """把 create_client 换成记录器；返回记录列表（空 = 零远程请求）。"""
     calls = []
     import src.domains.runtime.vcs.api_client as api
 
@@ -61,7 +43,6 @@ def vcs_spy(monkeypatch):
 
 @pytest.fixture
 def vcs_forbidden(monkeypatch):
-    """任何远程客户端构造都视为违规（非数字 ident 的硬断言）。"""
     def _boom(*args, **kwargs):
         raise AssertionError("非数字 ident 不得构造 VCS 客户端发起远程请求")
 
@@ -72,7 +53,6 @@ def vcs_forbidden(monkeypatch):
 
 @pytest.fixture
 def log_spy(monkeypatch):
-    """捕获 event_pipeline.log 的结构化行。"""
     lines = []
 
     class _Log:
@@ -130,9 +110,6 @@ def _records(tid, code):
     return [e for e in _task_errors(tid) if isinstance(e, dict) and e.get("error_code") == code]
 
 
-# =====================================================================
-# 1. 归一口径（kernel 单点）
-# =====================================================================
 
 class TestCommentIdentNormalization:
     @pytest.mark.parametrize("raw", ["autopilot-as", "autopilot-ay", "#autopilot-ad",
@@ -149,7 +126,6 @@ class TestCommentIdentNormalization:
         assert deliverable_comment_ident(raw, "gitcode") == expected
 
     def test_gitee_native_ident_deliverable(self):
-        """gitee 的 notes 路由接受平台原生字符串 ident，不得误杀。"""
         from src.kernel.issue_ident import deliverable_comment_ident
         assert deliverable_comment_ident("IKX1DL", "gitee") == "IKX1DL"
         assert deliverable_comment_ident("#IKX1DL", "gitee") == "IKX1DL"
@@ -163,7 +139,7 @@ class TestCardIdentNormalization:
     @pytest.mark.parametrize("raw,expected", [
         (4065, "4065"), ("#4065", "4065"),
         ("IKX1DL", "IKX1DL"),
-        ("autopilot-as", "autopilot-as"),          # issue 表 TEXT 主键，真实卡片键
+        ("autopilot-as", "autopilot-as"),
     ])
     def test_normalizable(self, raw, expected):
         from src.kernel.issue_ident import normalize_card_ident
@@ -176,7 +152,7 @@ class TestCardIdentNormalization:
         assert normalize_card_ident(raw) == ""
 
     @pytest.mark.parametrize("raw,expected", [
-        (4065, 4065), ("4065", 4065),        # #995：数字平台契约恒 int
+        (4065, 4065), ("4065", 4065),
         ("IKX1DL", "IKX1DL"),
         ("autopilot-as", "autopilot-as"),
         ("pr_123", None),
@@ -187,9 +163,6 @@ class TestCardIdentNormalization:
         assert card_ident_number(raw) == expected
 
 
-# =====================================================================
-# 2. 投递 / 预检入口：非数字 ident 零远程 400
-# =====================================================================
 
 class TestDeliveryEntryShortCircuit:
     def test_post_comment_skips_autopilot_without_remote(self, vcs_forbidden, log_spy):
@@ -228,15 +201,11 @@ class TestDeliveryEntryShortCircuit:
         assert vcs_spy[-1][1].endswith("/issues/4065/comments")
 
 
-# =====================================================================
-# 3. 结果路由：真实号回帖 / 无号落卡片事件流
-# =====================================================================
 
 class TestResultRouting:
     STRUCTURED = json.dumps({"actions": ["x"], "conclusion": "巡检结论：一切正常"})
 
     def test_autopilot_result_falls_back_to_card_stream(self, monkeypatch, log_spy):
-        """非数字 ident + 无真实号 → 不发评论，落 RESULT_COMMENT_SKIPPED + RESULT_CARD_FALLBACK。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         tid, seq = "t_4065_auto", 4065001
         _seed_task(tid, "autopilot-as", seq=seq)
@@ -262,7 +231,6 @@ class TestResultRouting:
         assert "RESULT_COMMENT_SKIPPED" in "\n".join(m for _l, m in log_spy)
 
     def test_synthetic_key_uses_real_issue_number_from_task(self, monkeypatch):
-        """任务记录带真实号（事件 payload）→ 凭真实号回帖（双保险）。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         tid, seq = "t_4065_real", 4065002
         _seed_task(tid, "autopilot-ay", seq=seq)
@@ -292,9 +260,6 @@ class TestResultRouting:
         assert not _records(tid, "RESULT_COMMENT_SKIPPED")
 
 
-# =====================================================================
-# 4. 指标：reason 维度聚合 + 连续失败告警
-# =====================================================================
 
 class TestCommentMetrics:
     def test_reason_enum_and_classification(self):
@@ -341,7 +306,6 @@ class TestCommentMetrics:
         assert [r["consecutive"] for r in results] == [1, 2, 3]
         assert results[-1]["alert"] is True
         assert results[0]["alert"] is False
-        # 成功投递清零
         cm.observe_delivered("gitcode:grape-dev/grape")
         assert cm.observe_failure("http_4xx", repo_key="gitcode:grape-dev/grape")["consecutive"] == 1
 
@@ -377,21 +341,12 @@ class TestCommentMetrics:
         assert cm.consecutive_failures("gitcode:grape-dev/grape") == 8
 
 
-# =====================================================================
-# 5. 执行完成回帖调用路径接线（QA R1：生产调用点必须传 task_id/seq）
-# =====================================================================
 
 class TestExecDoneCallPathWiring:
-    """经 _execute_agent_inner 抽出的执行完成回帖入口（生产同一路径）验证双保险接线。
-
-    旧实现调用 _post_result_to_issue 不传 task_id/seq，_task_real_issue_number
-    两者皆空直接返回 ""，合成键任务即使事件 payload 带真实号也解析不到。
-    """
 
     STRUCTURED = json.dumps({"actions": ["x"], "conclusion": "巡检结论：一切正常"})
 
     def test_exec_done_call_path_uses_real_issue_number(self, monkeypatch):
-        """生产调用路径：合成键 issue_id + 事件 payload 带真实号 → 回帖到真实号。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         tid, seq = "t_4065_wire", 4065003
         _seed_task(tid, "autopilot-ax", seq=seq)
@@ -409,7 +364,6 @@ class TestExecDoneCallPathWiring:
         assert not _records(tid, "RESULT_COMMENT_SKIPPED")
 
     def test_exec_done_call_path_without_real_number_falls_back(self, monkeypatch):
-        """生产调用路径：合成键 issue_id 且 payload 无真实号 → 落 RESULT_CARD_FALLBACK。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         tid, seq = "t_4065_wire2", 4065004
         _seed_task(tid, "autopilot-az", seq=seq)
@@ -428,7 +382,6 @@ class TestExecDoneCallPathWiring:
         assert _records(tid, "RESULT_CARD_FALLBACK"), "结果应落卡片/事件流兜底"
 
     def test_exec_done_call_path_pr_sub_skipped(self, monkeypatch):
-        """PR 订阅伪 issue_id（evt._pr_sub_pr_number）不进 Issue 回帖。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         monkeypatch.setattr(ep, "_post_result_to_issue",
                             lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应回帖 Issue")))

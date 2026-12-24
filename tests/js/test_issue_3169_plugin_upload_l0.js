@@ -1,15 +1,3 @@
-/*
- * Issue #3169 — 插件市场 · Slice 3：上传入口 + L0 门禁结构化错误展示（源码级断言）
- *
- * Seam（用户可见行为 → !1666 契约实查口径）：
- *   1. 市场页「上传插件」入口（非 official scope）→ 弹窗表单：ZIP 文件 + scope（user/repo）
- *      + repo（scope=repo 时当前仓库）+ 分类 + 可选来源三件套（source_repo/source_ref/source_branch）
- *   2. 上传前 L0 门禁先行：POST /api/plugin-market/validate-package（multipart file）
- *      → valid=false 时不上传，错误清单逐条结构化展示（check/code/path/reason/hint 五项齐）
- *   3. 门禁通过 → POST /api/plugins/upload（file + scope + repo + category_id + 来源字段）
- *   4. upload 自身 400（PLUGIN_L0_INVALID，detail.errors 同结构）也要结构化渲染，不合并成一句报错
- *   5. 上传成功后刷新列表
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -57,7 +45,6 @@ check('门禁拒绝短路：valid=false 不触发 /api/plugins/upload', function
   const vi = b.indexOf('plugin-market/validate-package');
   const ui = b.indexOf("API.upload('/plugins/upload'");
   assert.ok(/\.valid\b/.test(b), '应校验 valid 位');
-  // 拒绝分支展示结构化清单后 return，不落到 upload
   const rejectSeg = b.slice(vi, ui);
   assert.ok(/return/.test(rejectSeg), '拒绝分支应短路 return');
 });
@@ -74,7 +61,6 @@ check('上传契约：POST /api/plugins/upload 携带 file+scope+repo+category_i
 });
 
 check('结构化错误渲染：check/code/path/reason/hint 五项逐条展示（不合并成一句）', function () {
-  // 模板里有逐字段消费（上传门禁错误表）
   for (const k of ['err.check', 'err.code', 'err.path', 'err.reason', 'err.hint']) {
     assert.ok(tpl.includes(k), '模板应逐条展示 ' + k);
   }

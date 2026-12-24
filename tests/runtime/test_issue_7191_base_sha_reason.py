@@ -1,13 +1,3 @@
-"""Issue #7191：派发卡片目标基线 sha 的来源 PR 号与失败原因码。
-
-覆盖：
-1. 关联 PR 的 base.sha 命中：卡片带 target_base_sha / ref / 来源 PR 号；
-2. 分支 tip / 既有快照命中：不写来源 PR 号（其 sha 可能不同于 PR base.sha）；
-3. 失败三态：无关联 PR → no_associated_pr；PR 缺 base → pr_base_missing；
-   VCS 异常 → vcs_error（含分支 tip 不可得时同 Issue open PR 预检失败）；
-4. 快照复用与失配重派仍走既有语义（不因原因码改造回落实时 tip）；
-5. 只读解析出口与事件回显同步来源 PR 号。
-"""
 from __future__ import annotations
 
 RK = "gitcode:owner/repo"
@@ -29,7 +19,6 @@ def _tip(sha=SHA_TIP, ref=BRANCH, error=""):
         "sha": sha, "ref": ref, "source": "api:branch_tip", "error": error}
 
 
-# ---------------------------------------------------------------- success / source PR
 
 
 def test_pr_base_sha_carries_source_pr_number():
@@ -90,11 +79,9 @@ def test_build_payload_branch_tip_fallback_omits_source_pr_number():
             "base_sha": "", "base_ref": BRANCH},
         branch_resolver=_tip())
     assert out["target_base_sha"] == SHA_TIP
-    # 分支 tip 命中不写来源 PR；卡片层显式空串覆盖上一派残留的 PR 号。
     assert out.get("target_base_sha_pr", "") == ""
 
 
-# ---------------------------------------------------------------- failure reasons
 
 
 def test_no_associated_pr_reason():
@@ -167,7 +154,6 @@ def test_vcs_error_reason_when_pr_query_failed():
 def test_classification_uses_code_prefix_not_free_text():
     from src.kernel.sha_snapshot import classify_base_sha_error
 
-    # 细节里出现 timeout/unreachable 不改变归类，只认错误码前段。
     assert classify_base_sha_error(
         "no_head_sha: upstream timeout unreachable",
         has_associated_pr=True) == "pr_base_missing"
@@ -215,11 +201,9 @@ def test_explicit_pr_missing_base_labels_borrowing_open_pr():
         open_pr_resolver=_open_pr(pr_number=12))
     assert out["target_base_sha"] == SHA_PR
     assert out["target_base_sha_source"] == "open_pr:base.sha"
-    # 借用 open PR 的 base.sha，来源 PR 必须是 open PR 本身，不是缺 base 的显式 PR。
     assert out["target_base_sha_pr"] == "12"
 
 
-# ---------------------------------------------------------------- snapshot reuse
 
 
 def test_snapshot_mismatch_keeps_reason_code_out_of_aligned_path(monkeypatch):
@@ -270,12 +254,10 @@ def test_branch_tip_redispatch_clears_stale_source_pr(monkeypatch):
 
     assert fields["target_base_sha"] == SHA_TIP
     assert fields["target_base_sha_source"] == "api:branch_tip"
-    # 上一派残留的 PR 号必须被覆盖为空，不得随分支 tip 继续向下游透传。
     assert fields["target_base_sha_pr"] == ""
     assert payload["target_base_sha_pr"] == ""
 
 
-# ---------------------------------------------------------------- endpoint
 
 
 class _Scope:
@@ -331,7 +313,6 @@ def test_endpoint_surfaces_vcs_error_from_open_pr_precheck(monkeypatch):
     assert out["ok"] is False
     assert out["target_base_sha"] == ""
     assert out["target_base_sha_error"] == "vcs_error"
-    # 解析失败不回写，旧事件快照保持不变。
     assert merged == {}
 
 
@@ -373,11 +354,9 @@ def test_endpoint_clears_stale_source_pr_on_branch_tip(monkeypatch):
     assert out["ok"] is True
     assert out["target_base_sha"] == SHA_TIP
     assert out["target_base_sha_pr"] == ""
-    # 回写事件快照时也覆盖旧 PR 号，而不是保留上一派的值。
     assert merged["target_base_sha_pr"] == ""
 
 
-# ---------------------------------------------------------------- echo
 
 
 def test_event_echo_surfaces_source_pr_number():

@@ -1,14 +1,3 @@
-"""bot 建单推荐限流命中：延后重投而不是丢弃（#13700 的丢单形态）。
-
-被测契约：
-1. 收件箱消费侧收到 ``BotOpenRateLimited`` 时把投递放回 pending（defer_claim），
-   不走失败通道（finish_claim(ok=False) 几次即 dead，等于把洪水期的单丢掉）；
-2. 延后不消耗 attempts——attempts 只数真实尝试，几次延后之后遇到真实失败仍应重试，
-   不能被判 dead（本次复审 CS1-03 的交叉路径）；
-3. 延后预算按墙钟算（RATE_LIMIT_DEFER_WINDOW_SECONDS），用尽后落可区分的终态
-   ``dropped`` 而不是 consumed（复审 CS2-04），并留一条 event_skipped 台账；
-4. 同一仓洪峰里被一起延后的投递有 0~10% 的确定性抖动，不整批同刻唤醒（CS4-08）。
-"""
 import json
 
 from src.domains.runtime import webhook_inbox as wi
@@ -93,7 +82,6 @@ def test_defer_flag_only_passed_to_pipelines_that_accept_it(monkeypatch):
 
 
 def test_domain_facade_forwards_defer_flag():
-    """域门面必须透传该参数，否则收件箱探测失败会静默退回「限流即丢弃」。"""
     import inspect
 
     from src.domains.runtime import public as runtime_public
@@ -116,7 +104,6 @@ def test_retry_after_waits_for_oldest_slot_to_expire():
 
 
 def test_jitter_is_bounded_and_deterministic():
-    """抖动 0~10%、同投递可复算：同刻唤醒被错开，但不必引入随机源。"""
     same = wi._defer_jitter(60.0, "dlv-abc")
     assert same == wi._defer_jitter(60.0, "dlv-abc")
     assert 0.0 <= same <= 6.0
@@ -146,7 +133,6 @@ def _sqlite_inbox(tmp_path, item_id="dlv-9", status="processing", attempts=0,
 
 
 def test_defer_claim_returns_row_to_pending_on_real_sql(monkeypatch, tmp_path):
-    """defer_claim 必须真的把行放回 pending（否则延后重投等于丢单）。"""
     import threading
 
     conn = _sqlite_inbox(tmp_path)
@@ -166,7 +152,6 @@ def test_defer_claim_returns_row_to_pending_on_real_sql(monkeypatch, tmp_path):
     assert next_at > wi._now(), f"next_attempt_at 未推迟: {next_at}"
     assert note.startswith("deferred: limited")
 
-    # 延后期间不可认领；到点后重新被认领，并由下一次消费收口（延后重投闭环）
     assert wi.claim_next("owner-2") is None
     conn.execute("UPDATE grape_t_webhook_inbox SET next_attempt_at=? WHERE id='dlv-9'",
                  (wi._now(),))
@@ -181,7 +166,6 @@ def test_defer_claim_returns_row_to_pending_on_real_sql(monkeypatch, tmp_path):
 
 
 def test_deferrals_do_not_eat_failure_budget_on_real_sql(monkeypatch, tmp_path):
-    """延后 4 轮后再遇真实失败，必须还能重试（attempts 未被延后占用）。"""
     import threading
 
     conn = _sqlite_inbox(tmp_path)
@@ -218,7 +202,6 @@ def test_drop_claim_sets_distinct_terminal_state_on_real_sql(monkeypatch, tmp_pa
 
 
 def test_purge_covers_dropped_status(monkeypatch):
-    """新终态必须有清理路径，否则无界增长只是换了个行数（A7）。"""
     seen = []
     monkeypatch.setattr(wi, "_purge_segment",
                         lambda table, where, params, archive=False: seen.append(
@@ -227,7 +210,6 @@ def test_purge_covers_dropped_status(monkeypatch):
     try:
         wi.purge_finished()
     except Exception:
-        # 归档表保留段走真库，测试环境可能不可用；只要主表段被枚举到即可
         pass
     assert any(wi.DROP_STATUS in str(p) for w, p, _a in seen), f"purge 未覆盖 dropped: {seen}"
     assert any(a for _w, _p, a in seen if wi.DROP_STATUS in str(_p)), "dropped 应归档而非直接删"

@@ -1,13 +1,3 @@
-"""Issue #3349 — 建单查重去同步化 + 上游超时/幂等策略测试。
-
-覆盖：
-1. 平台库（本地 `issue` 台账）查重：命中直接复用单号、仓库有台账时不再打 VCS；
-2. 台账不可判定时降级到**有界** VCS 探针（页数上限 + 显式单页超时，成本与 open issue 数解耦）；
-3. `create_task_via_issue`（async）内查重/建单/PATCH 全部卸载到工作线程（不阻塞事件循环）；
-4. 上游超时的放弃策略：对账命中 → 按建成处理；对账不到 → 504 + `retryable` + 幂等键；
-5. 重试幂等：超时后重试走查重 → 409 复用已建单号，不再二次建单；
-6. 静态守卫：async 建单链路内不存在裸同步 VCS 调用。
-"""
 import asyncio
 import inspect
 import os
@@ -34,7 +24,6 @@ REPO = "dedup"
 REPO_KEY = f"gitcode:{OWNER}/{REPO}"
 
 USER = {"id": 1, "username": "u3349", "auth_type": "internal", "token": "tok3349"}
-# OAuth/JWT 用户（无 preauth bot token）：命中「401 → 刷新用户 GitCode token → 重试」分支
 USER_OAUTH = {"id": 1, "username": "u3349", "auth_type": "jwt"}
 
 
@@ -73,7 +62,6 @@ def _no_vcs(*a, **k):
     raise AssertionError("VCS 探针不应被调用（台账已可判定）")
 
 
-# ===== 1. 平台库查重 =====
 
 def test_ledger_hit_returns_number_without_vcs(monkeypatch):
     _seed(41, "同名需求")
@@ -82,14 +70,12 @@ def test_ledger_hit_returns_number_without_vcs(monkeypatch):
 
 
 def test_ledger_authoritative_miss_skips_vcs(monkeypatch):
-    """仓库已有台账 → 未命中即「确无同名 open Issue」，不再翻页打 VCS。"""
     _seed(42, "另一个需求")
     monkeypatch.setattr(ics, "_find_open_issue_by_title_vcs", _no_vcs)
     assert ics._find_open_issue_by_title("tok", OWNER, REPO, "全新标题") is None
 
 
 def test_ledger_ignores_closed_issue(monkeypatch):
-    """issue_closed 回流的台账行不算 open：同名重开应放行。"""
     _seed(43, "已关闭需求", status="completed", completed_reason="issue_closed")
     monkeypatch.setattr(ics, "_find_open_issue_by_title_vcs", _no_vcs)
     assert ics._find_open_issue_by_title("tok", OWNER, REPO, "已关闭需求") is None
@@ -101,11 +87,8 @@ def test_ledger_ignores_vcs_deleted_row(monkeypatch):
     assert ics._find_open_issue_by_title("tok", OWNER, REPO, "已删除需求") is None
 
 
-# ===== 2. 降级 VCS 探针（有界 + 显式超时）=====
 
 def _patch_vcs_adapter(monkeypatch, pages):
-    """降级探针走 D36/S55 端口-适配器（VcsApiClient），按 gitlab 用例同款手法桩
-    `_request`（记录 path/timeout），并屏蔽短 TTL 标题索引缓存保证逐页真实翻页。"""
     calls = []
 
     def _fake_request(self, method, path, data=None, form=False, timeout=30):
@@ -119,7 +102,6 @@ def _patch_vcs_adapter(monkeypatch, pages):
 
 
 def test_empty_ledger_falls_back_to_bounded_vcs_probe(monkeypatch):
-    """仓库无台账 → 降级 VCS 探针，但页数有上限、每页带显式超时。"""
     _full_page = [{"number": 900 + i, "title": f"其他-{i}", "state": "open"}
                   for i in range(ics.DEDUP_FALLBACK_PAGE_SIZE)]
     calls = _patch_vcs_adapter(monkeypatch, [_full_page] * (ics.DEDUP_FALLBACK_MAX_PAGES + 3))
@@ -146,12 +128,10 @@ def test_ledger_failure_degrades_to_vcs(monkeypatch):
     assert ics._find_open_issue_by_title("tok", OWNER, REPO, "台账异常标题") == 46
 
 
-# ===== 3/4/5. create_task_via_issue：线程卸载 + 超时放弃 + 重试幂等 =====
 
 def _patch_create_path(monkeypatch, post):
     monkeypatch.setattr(ics, "_attach_list", lambda *a, **k: [])
     monkeypatch.setattr(ics, "ensure_issue_task", lambda *a, **k: 1)
-    # D35/S55 后建单统一入口是 _create_issue_unified（卡驱动），桩它即覆盖建单 POST。
     monkeypatch.setattr(ics, "_create_issue_unified", post)
     monkeypatch.setattr("src.domains.mgmt.public.get_repo_scene", lambda *a, **k: "")
     monkeypatch.setattr("src.kernel.outbound_ledger.record_outbound", lambda *a, **k: None)
@@ -160,7 +140,6 @@ def _patch_create_path(monkeypatch, post):
 
 
 async def test_dedup_runs_off_event_loop(monkeypatch):
-    """async 建单路由内查重必须跑在工作线程，事件循环线程不得被同步 IO 占据。"""
     seen = {}
 
     def _dedup(*a, **k):
@@ -235,7 +214,6 @@ async def test_retry_after_timeout_is_idempotent(monkeypatch):
         return None
 
     with monkeypatch.context() as mp:
-        # 第一次：查重未命中（新单）、建单超时、对账也探不到 → 504
         mp.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: None)
         mp.setattr(ics, "_reconcile_created_issue", _no_reconcile)
         with pytest.raises(HTTPException) as ei:
@@ -243,7 +221,6 @@ async def test_retry_after_timeout_is_idempotent(monkeypatch):
         assert ei.value.status_code == 504
         assert len(posts) == 1
 
-    # 上游其实已经建成、台账已回流 → 重试命中查重（真实台账查询，不 mock）
     _seed(88, "重试幂等")
 
     with pytest.raises(HTTPException) as ei2:
@@ -264,7 +241,7 @@ async def test_refresh_retry_timeout_keeps_504_semantics(monkeypatch):
         tokens.append(a[0] if a else "")
         if len(tokens) == 1:
             raise RuntimeError("failed (401): token expired")
-        time.sleep(1.0)  # 刷新后的重试挂起 → 请求级放弃
+        time.sleep(1.0)
         return {"number": 999}
 
     _patch_create_path(monkeypatch, _post)
@@ -291,7 +268,6 @@ async def test_refresh_retry_timeout_keeps_504_semantics(monkeypatch):
 
 
 async def test_refresh_retry_timeout_reconciled_counts_as_created(monkeypatch):
-    """QA 审查（#3349）：刷新后的建单重试超时、但对账探到上游已建成 → 按建成返回。"""
     tokens = []
 
     def _post(*a, **k):
@@ -315,7 +291,6 @@ async def test_refresh_retry_timeout_reconciled_counts_as_created(monkeypatch):
     assert result["issue_number"] == 99
 
 
-# ===== 6. 静态守卫 =====
 
 def test_no_bare_sync_vcs_calls_in_create_task_via_issue():
     src = inspect.getsource(ics.create_task_via_issue)
@@ -331,17 +306,10 @@ def test_no_bare_sync_vcs_calls_in_create_task_via_issue():
 def test_create_route_delegates_to_async_flow():
     from src.domains.runtime.routes import issues as issues_route
     src = inspect.getsource(issues_route.create_issue)
-    # 对外唯一创建入口是薄委托层：不内联任何同步 VCS 调用，
-    # 全部经 create_task_via_issue 的 to_thread/_run_upstream 路径。
     assert "await create_task_via_issue(" in src
     assert "urlopen" not in src
     assert "_req(" not in src, "async 路由不得内联同步 VCS 调用"
 def test_create_http_timeout_is_wired_into_vcs_client(monkeypatch):
-    """架构守护 PR #2131 条件 3：CREATE_HTTP_TIMEOUT 必须被生产路径消费。
-
-    _create_issue_unified 的默认 timeout 即 CREATE_HTTP_TIMEOUT，且透传到
-    VcsApiClient.create_issue（真实建单链的 socket 超时），而非仅测试引用。
-    """
     captured = {}
 
     class _FakeClient:
@@ -357,6 +325,5 @@ def test_create_http_timeout_is_wired_into_vcs_client(monkeypatch):
     assert resp == {"number": 999}
     assert captured["timeout"] == ics.CREATE_HTTP_TIMEOUT, (
         "建单 POST 的 socket 超时必须取 CREATE_HTTP_TIMEOUT，而非 urllib 默认 30s")
-    # 显式覆盖也须透传（异常路径/特殊调用方仍可控）
     ics._create_issue_unified("tok", "gitcode", "owner", "repo", "t", "b", timeout=3)
     assert captured["timeout"] == 3

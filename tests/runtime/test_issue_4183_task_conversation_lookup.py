@@ -1,12 +1,3 @@
-"""Issue #4183: 任务会话 get-or-create 存在性判断脱离 LIMIT 50 窗口。
-
-覆盖：
-1. 老 Issue 的 task 会话滑出「最近 50 条」窗口后仍能按业务键命中（不撞 1062）。
-2. `create_conversation` 的 1062 兜底使用业务键查询而非窗口重查。
-3. 1062 后仍查不到 → 自定义异常 + 可观测指标（不再只是 WARNING）。
-4. 并发 ensure 同一 Issue → 同一 conv_id、单行、无 ensure failed 告警。
-5. general 会话不受唯一索引/get-or-create 影响。
-"""
 import logging
 import os
 import sys
@@ -55,7 +46,6 @@ def _task_rows(issue_number):
 
 
 def _bump_window(old_id="", count=60):
-    """造 >=50 条更新的 general 会话，把更早的 task 会话挤出 LIMIT 50 窗口。"""
     if old_id:
         with sm.db_lock:
             c = sm.db.cursor()
@@ -70,7 +60,6 @@ def test_old_issue_beyond_window_reuses_task_conversation():
     old_id = sm.create_conversation(USER_ID, REPO, title="Issue #100 · 老需求",
                                     conv_type="task", issue_number=100)
     _bump_window(old_id)
-    # 窗口内确实看不到该 task 会话（复现根因前提）
     window = sm.get_user_conversations(USER_ID, REPO, limit=50)
     assert old_id not in [c["id"] for c in window]
 

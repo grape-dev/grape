@@ -1,13 +1,3 @@
-/*
- * Issue #5999 / #6525 — 场景编辑器 Soul：入口收敛进技能选择弹窗。
- *
- * Seam（用户可见行为）：
- *   技能选择弹窗列表新增「自定义 Soul」选项，点选后内容区原地变为可纵向拖高的
- *   textarea（i18n placeholder、实时 x/20000 计数、超长置红、阻止保存）；确定写
- *   node.soul 并清空 skill/skill_id，空文本等同解绑，取消不落改动；节点卡不再有
- *   独立 Soul 面板（无三态切换），保留「Soul」徽标且点徽标直达 Soul 编辑态；
- *   选技能清 Soul（UI 单选）；保存/草稿链路继续携带 soul 与 soul_name。
- */
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');

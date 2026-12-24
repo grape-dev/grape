@@ -1,13 +1,3 @@
-/*
- * Issue #6099 — 会话气泡 #N 链接化：PR#/Issue# 分流 + 已渲染链接防二次改写
- *
- * 断言项：
- *   1. PR #N / PR#N → /pull/N
- *   2. Issue #N / 裸 #N → /issues/N（裸号按 Spec 默认 Issue）
- *   3. 已渲染的 <a>#N</a> 不被二次改写，不产生嵌套 <a>
- *   4. 无 repoKey 时不生成链接
- *   5. 正文 renderMsg 与会话头标题共用 linkifyIssueNumbers
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

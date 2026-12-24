@@ -1,15 +1,3 @@
-"""Issue #4444：token 轮换不得把 env_extra 信封降级为明文 / 周期增量修复与观测。
-
-覆盖：
-- 写入回归：#3770 收口在本基线已生效——轮换后列仍为 enc:v1 信封；加密失败不回写明文。
-- 周期增量：`sweep_env_extra_plaintext_rows` 有界多批修复存量明文行，失败行保留原值；
-  Gauge `grape_env_extra_plaintext_rows_remaining` 反映当前存量（收敛后为 0）。
-- 并发安全（QA #4444 Required-1）：批处理回写带原值 CAS，token 轮换期间不覆盖新信封；
-- 可定位（QA #4444 Required-2）：失败行 id 汇总（≤20）进 `[4444-sweep]` 日志；
-- 调度：`_env_extra_reenencrypt_due` 按小时间隔判定（间隔常量单点定义在 scheduler）。
-- 读侧告警：按行（task）去重、附 agent 归属、文案不含值、节流表有界且带聚合上限。
-- 断言口径：sweep/Gauge 是全局计数，一律用调用前后快照 delta 对账，不写死绝对数。
-"""
 import json
 import os
 import sys
@@ -88,7 +76,6 @@ def _raw_env_extra(task_id: str):
 
 @pytest.fixture
 def outcomes(monkeypatch):
-    """替换计数转发，断言 outcome 序列（指标本体另有用例）。"""
     seen = []
     monkeypatch.setattr(sec, "_record_plaintext", lambda outcome: seen.append(outcome))
     return seen
@@ -109,11 +96,6 @@ def _acceptance_sql_count() -> int:
 
 
 def _global_plaintext_count() -> int:
-    """与 sweep 内部计数同口径的**全局**快照（不分 repo）。
-
-    Minor #4444：sweep / ``_count_env_extra_plaintext_rows()`` 是全局口径，共享库里
-    可能已有其它明文行；断言一律用「调用前后快照 delta」，不写死绝对数。
-    """
     with db_lock:
         row = db.cursor().execute(
             "SELECT COUNT(*) FROM agent_tasks WHERE env_extra IS NOT NULL "
@@ -121,7 +103,6 @@ def _global_plaintext_count() -> int:
     return int(row[0] or 0)
 
 
-# ---------- 周期增量修复 ----------
 
 def test_sweep_heals_plaintext_rows_and_zeroes_gauge(outcomes):
     ids = [_insert_plaintext_row(json.dumps({"SECRET_AK": f"legacy-{i}"})) for i in range(3)]
@@ -178,7 +159,6 @@ def test_sweep_keeps_failed_rows_and_reports_remaining(monkeypatch, outcomes):
 
 
 def test_sweep_logs_failed_row_ids_for_oncall(monkeypatch):
-    """QA #4444 Required-2：告警指引值班查 `[4444-sweep]` 日志——日志必须带失败行 id。"""
     logs = _Capture()
     logs.info = lambda *a, **k: logs.warnings.append(a[0] % a[1:] if len(a) > 1 else a[0])
     monkeypatch.setattr(service, "log", logs)
@@ -223,17 +203,11 @@ def test_sweep_no_plaintext_rows_keeps_gauge_zero():
 
 
 def test_sweep_cas_does_not_overwrite_concurrent_rotation(monkeypatch, outcomes):
-    """QA #4444 Required-1：sweep 读到旧明文后、回写前若 token 轮换写入新信封，
-
-    回写必须因原值 CAS 未命中而放弃——否则 env 快照回退成已作废 token（#990 症状）。
-    """
     tid = _insert_plaintext_row(json.dumps({"GRAPE_SESSION_TOKEN": "tk_old4444"}))
     rotated = encrypt_env_extra({"GRAPE_SESSION_TOKEN": "tk_new4444"})
     orig = sec.encrypt_env_extra
 
     def _rotate_then_seal(env):
-        # 模拟并发轮换：sweep 已读到旧明文，此刻另一路径（sync_task_session_token）
-        # 用新信封整行回写并提交。
         with db_lock:
             db.cursor().execute(
                 "UPDATE agent_tasks SET env_extra=? WHERE id=?", (rotated, tid))
@@ -251,7 +225,6 @@ def test_sweep_cas_does_not_overwrite_concurrent_rotation(monkeypatch, outcomes)
     assert decrypt_env_extra(_raw_env_extra(tid))["GRAPE_SESSION_TOKEN"] == "tk_new4444"
 
 
-# ---------- 指标注册 ----------
 
 def test_plaintext_rows_gauge_registered_and_settable():
     from src.domains.insight import observability as obs
@@ -262,11 +235,9 @@ def test_plaintext_rows_gauge_registered_and_settable():
     assert _gauge_value() == 0, "负值归 0"
 
 
-# ---------- 调度到期判定 ----------
 
 def test_reenencrypt_due_respects_hourly_interval():
     from src.domains.runtime.engine import scheduler
-    # Minor #4444：间隔常量单点定义在 scheduler，service 不得再声明一份（死常量）
     assert not hasattr(service, "ENV_EXTRA_REENCRYPT_INTERVAL_SEC")
     interval = scheduler._ENV_EXTRA_REENCRYPT_INTERVAL_SEC
     assert interval == 3600
@@ -276,7 +247,6 @@ def test_reenencrypt_due_respects_hourly_interval():
     assert scheduler._env_extra_reenencrypt_due(1000.0 + interval) is True
 
 
-# ---------- 读侧告警按行去重 + agent 归属 ----------
 
 def test_alert_deduped_per_row_and_carries_agent(monkeypatch):
     logs = _Capture()
@@ -298,10 +268,6 @@ def test_alert_deduped_per_row_and_carries_agent(monkeypatch):
 
 
 def test_alert_throttle_table_bounded_and_prunes_expired():
-    """Minor #4444：节流粒度细到行后，节流表必须有上界且淘汰窗口外 key。
-
-    否则长跑进程的内存随（历史上出现过的）明文行 id 无界增长。
-    """
     sec.reset_plaintext_alert_throttle()
     now = 10_000.0
     for i in range(sec.PLAINTEXT_ALERT_MAX_KEYS + 25):
@@ -315,30 +281,18 @@ def test_alert_throttle_table_bounded_and_prunes_expired():
 
 
 def test_alert_budget_caps_rows_per_host_per_window():
-    """Minor #4444：行级节流把告警量放大到 N 条/小时，必须保留 (host, 行类型) 聚合上限。"""
     sec.reset_plaintext_alert_throttle()
     now = 20_000.0
     allowed = [i for i in range(30)
                if sec._plaintext_alert_allowed("hx", "agent_tasks", f"r{i}", now=now)]
     assert len(allowed) == sec.PLAINTEXT_ALERT_MAX_PER_HOST_KIND, "同一主机同类行告警封顶"
-    # 下一窗口预算恢复
     assert sec._plaintext_alert_allowed(
         "hx", "agent_tasks", "r99",
         now=now + sec.PLAINTEXT_ALERT_INTERVAL_SEC) is True
 
 
-# ---------- 写入/回写不变量（源码级守卫；行为级覆盖分别在 #3770 套件与本文件） ----------
 
 def test_write_side_and_batch_reencrypt_use_safe_write_paths():
-    """源码级回归：两条 env_extra 回写路径都必须 fail-safe。
-
-    - `sync_task_session_token`：走加密入口，不得 `json.dumps(env)` 明文回写，
-      加密失败 fail-closed（计数 write_refused，判定任务失败）；
-    - `_reencrypt_env_extra_batch`（#4444 Required-1）：回写必须带原值 CAS
-      `AND env_extra=?` 并按 rowcount 区分 healed / heal_skipped。
-    行为级对账见 `tests/runtime/test_issue_3770_env_extra_plaintext.py` 与本文件
-    `test_sweep_cas_does_not_overwrite_concurrent_rotation`。
-    """
     import inspect
     src = inspect.getsource(service.sync_task_session_token)
     assert "_encrypt_env_extra_for_write(env)" in src

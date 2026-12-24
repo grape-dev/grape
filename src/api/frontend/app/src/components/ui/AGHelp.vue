@@ -1,13 +1,4 @@
-<!--
-  字段说明气泡：每个配置项右侧的 "?"。
-  文案三段式（what / values / note），note 以 ⚠ 开头。
-  点击可开（触屏），点外部/Esc 关闭；只读字段用空心样式。
 
-  2026-11-15：气泡改成 Teleport 到 body + 计算定位（position:fixed）。
-  原因（真浏览器实锤）：原来 absolute + z-index:50 挂在 .ap-group 里，而 .ap-group
-  是 overflow:hidden（圆角裁切）→ 气泡被裁掉、elementFromPoint 命中的是页面容器，
-  看着就是"被遮罩住看不到"。组件级修复后，任何页面的滚动/裁切容器都不再影响它。
--->
 <template>
   <span class="ag-help" :class="{ ro: readonly }">
     <button
@@ -43,16 +34,15 @@ defineProps({
   readonly: { type: Boolean, default: false },
 })
 
-// "取值：" 前缀随语言切换（admin.page.values_label）
 const langVer = ref(0)
-try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) { /* 忽略 */ }
+try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) {  }
 
 const labelValues = computed(() => {
   void langVer.value
   try {
     const v = window.I18N && window.I18N.t('admin.page.values_label')
     if (v && v !== 'admin.page.values_label') return v
-  } catch (e) { /* 忽略 */ }
+  } catch (e) {  }
   return '取值：'
 })
 
@@ -63,7 +53,6 @@ const pid = `aghelp-${Math.random().toString(36).slice(2, 9)}`
 const POP_W = 300
 const POP_H_GUESS = 160
 
-// 以按钮矩形为锚点算 fixed 位置：下方放不下就翻到上方，左右夹在视口内
 function place() {
   const el = btn.value
   if (!el) return
@@ -105,7 +94,6 @@ onBeforeUnmount(close)
 .ag-help-btn:hover, .ag-help-btn[aria-expanded='true'] { border-color: #0071e3; color: #0071e3; }
 .ag-help.ro .ag-help-btn { border-style: dashed; color: #9aa1ab; }
 .ag-help-pop {
-  /* fixed + 高 z-index：脱离 overflow:hidden 祖先的裁切，也不再被页面滚动层盖住 */
   position: fixed; z-index: 3000;
   background: #fff; border: 1px solid #e5e7eb; border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 10px 12px; font-size: 12px;

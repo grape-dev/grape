@@ -60,7 +60,6 @@
 </template>
 
 <script>
-// 同页可能同时渲染多张卡片（精选与全部里是同一个场景），渐变色 id 必须逐实例唯一
 let ringSeq = 0
 </script>
 
@@ -116,7 +115,6 @@ const catSlug = computed(() => {
 const catBg = computed(
   () => CAT_BY_SLUG[catSlug.value] || CAT_BY_ID[props.s.category_id] || 'bg-default'
 )
-// 技能按研发流程顺序排列，切到三个环节：理解收前两个、实施取中间一个、验证收其余
 const skillNames = computed(() => {
   const raw = props.s.skills
   const list = Array.isArray(raw) ? raw : typeof raw === 'string' && raw ? raw.split(',') : []
@@ -137,7 +135,6 @@ const STAGE_KEYS = ['understand', 'implement', 'validate']
 const ringStages = computed(() =>
   STAGE_KEYS.map((key, i) => ({ key, pos: STAGE_POS[i], skills: stageGroups.value[i] }))
 )
-// 弧段与三段流程同位：有技能的阶段按浅→深渐变点亮，否则画灰弧
 const ringArcs = computed(() =>
   RING_ARCS.map((arc, i) => {
     const { start, ...grad } = arc
@@ -149,7 +146,6 @@ const ringArcs = computed(() =>
     }
   })
 )
-// 市场接口给的是分类路径字符串（如「IT研发 / 基础设施」），卡片只展示最末级分类。
 const catPath = computed(() => {
   const c = props.s.category
   if (typeof c === 'string') {
@@ -161,7 +157,6 @@ const catPath = computed(() => {
   const l2 = obj.l2 && obj.l2.name
   return l2 || l1 || props.s.category_name || ''
 })
-// 环心类别词随一级领域变化：运营域显示「运营」、其他域显示「其他」，其余（IT研发 / 未分类）按研发口径。
 const ringCenterKey = computed(() => {
   const c = props.s.category
   let slug = ''
@@ -183,7 +178,6 @@ const descFull = computed(() => plainTextSummary(rawDesc.value, 0))
 const defaultDesc = computed(() => tf('no_description'))
 const descText = computed(() => plainTextSummary(rawDesc.value) || defaultDesc.value)
 
-// I18N 陷阱：t(key) 找不到返回 key 本身，须与完整 key 比对再兜底
 function tf(key) {
   const full = 'skills.' + key
   const v = G.I18N.t(full)
@@ -197,7 +191,4 @@ function tf(key) {
   color: var(--t3);
   margin-top: 2px;
 }
-/* scn-card / scn-card-bar / scn-card-body / scn-card-head / scn-card-title /
-   scn-card-desc / scn-chain / scn-tag / scn-card-foot / scn-meta / scn-card-btns /
-   scn-ic / bg-* / bt 均沿用老壳 app.css —— 该文件继续被 scene detail 等引用，不删 */
 </style>

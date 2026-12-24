@@ -24,7 +24,7 @@
 
 - 任务 `t_<task>`：status=completed、exit_code=0、self_reported=0、`structured_output` 空、`result_text` 停在半句（1.3KB）。
 - 服务端日志（主控）**无任何 error/timeout/被杀**记录：真超时是 `stopReason=timeout → exit -1`，强杀是 `-9`，本例是干净的 `end_turn → exit 0`。
-- 后果：工作区只落了 `docs/issue-366/{spec,plan,task}.md` 与 `mysql_compat.py` 两处 patch；`db_setup.py` 改造、测试、提交/PR、A2A 交棒全部未做。Issue #366 停在 `stage=coding`（updated_at 就是事件创建那一刻），此后无任何新事件，流水线静默停住。
+- 后果：工作区只落了 issue-366 的 spec/plan/task 文档 与 `mysql_compat.py` 两处 patch；`db_setup.py` 改造、测试、提交/PR、A2A 交棒全部未做。Issue #366 停在 `stage=coding`（updated_at 就是事件创建那一刻），此后无任何新事件，流水线静默停住。
 
 ### 1.2 判据就是那条 60 秒规则
 
@@ -142,7 +142,7 @@ if stop_reason == "end_turn" and not error_events:
 
 ### E · 本次事件的收尾（人工）
 
-任务工作区（`<workspace>/gitcode/<owner>/<repo>/issues/366/coding`）里已有 `docs/issue-366/` 三份文档 + `mysql_compat.py` 两处 patch；`db_setup.py` 改造、测试、提交/PR、A2A 均未做。续做建议在**同一 worktree** 重派 coding，并在 prompt 里加「先查看工作区已有改动，不要重做前两步」。
+任务工作区（`<workspace>/gitcode/<owner>/<repo>/issues/366/coding`）里已有 issue-366 文档目录三份文档 + `mysql_compat.py` 两处 patch；`db_setup.py` 改造、测试、提交/PR、A2A 均未做。续做建议在**同一 worktree** 重派 coding，并在 prompt 里加「先查看工作区已有改动，不要重做前两步」。
 
 ---
 

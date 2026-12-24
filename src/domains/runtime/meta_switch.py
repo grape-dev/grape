@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""仓库级 / 场景级开关（meta 键 + 三级优先级）。
-
-开关是运维止血面：写失败必须立刻炸，读失败必须落到「未配置」而不是猜测值，
-否则一次静默失败就变成「关不掉」或「悄悄关掉」。仓库级优先于场景级，最后落默认值。
-"""
 from src.domains.runtime.public import get_meta_value_any, set_meta_value_any
 from src.kernel.config import log
 
@@ -14,7 +8,7 @@ _FALSE = ("0", "false", "off", "no")
 def _read(key: str) -> str:
     try:
         return str(get_meta_value_any(key) or "").strip()
-    except Exception as exc:  # noqa: BLE001 - 读失败按未配置（调用方走默认值）
+    except Exception as exc:
         log.warning(f"meta-switch: read failed {key}: {exc}")
         return ""
 
@@ -63,7 +57,6 @@ def set_scene(prefix: str, scene_id: str, enabled: bool) -> None:
 
 
 def is_enabled(prefix: str, repo: str, scene_id: str = "", default: bool = True) -> bool:
-    """仓库级优先 → 场景级 → 默认值。"""
     repo_value = get_repo(prefix, repo)
     if repo_value is not None:
         return bool(repo_value)
@@ -73,11 +66,6 @@ def is_enabled(prefix: str, repo: str, scene_id: str = "", default: bool = True)
     return bool(default)
 
 def snapshot(prefix: str, repo: str, scene_id: str = "", default: bool = True) -> dict:
-    """开关现状（管理端 GET 响应体，形状固定，两个开关共用）。
-
-    ``default`` 必须与开关自身的生效判据一致（自动收口默认关、sre 豁免默认开），
-    否则未配置时这里给出的生效值会和真正的 gate 相反。
-    """
     _scene = (scene_id or "").strip()
     return {
         "repo_key": repo,
@@ -89,11 +77,6 @@ def snapshot(prefix: str, repo: str, scene_id: str = "", default: bool = True) -
 
 
 def save(prefix: str, repo: str, scene_id: str, enabled: bool, label: str) -> dict:
-    """写开关并回读自检，返回管理端 PUT 响应体。
-
-    ``label`` 是给运维看的开关名（如「自动收口」），拼进失败文案；写入失败或
-    落库值未改变一律抛 ``RuntimeError``，由调用方映射成 400——不允许静默成功。
-    """
     _scene = (scene_id or "").strip()
     scope = "scene" if _scene else "repo"
     setter = set_scene if _scene else set_repo
@@ -103,7 +86,7 @@ def save(prefix: str, repo: str, scene_id: str, enabled: bool, label: str) -> di
     try:
         setter(prefix, getter_arg, enabled)
         saved = getter(prefix, getter_arg)
-    except Exception as exc:  # noqa: BLE001 - 底层异常统一转成可读失败
+    except Exception as exc:
         raise RuntimeError(f"{level}{label}开关保存失败：{exc}")
     if saved != enabled:
         raise RuntimeError(f"{level}{label}开关保存失败（落库值未改变），请稍后重试")

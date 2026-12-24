@@ -1,15 +1,3 @@
-/*
- * Scene detail header inline edit — commit on blur, not only on Enter.
- *
- * The name/description fields in the scene detail header are plain inline
- * editors: clicking the text swaps in an <input>, Enter saves it. Mouse users
- * who click outside the field expect the edit to be committed too, so both
- * inputs must also save on blur — and doing so must not double-submit the same
- * edit when the field lost focus because Enter already closed the editor.
- *
- * Source-level guard (no browser needed), same shape as the other
- * tests/js/test_*.js view guards.
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -28,11 +16,6 @@ function check(name, fn) {
   console.log('  \u2713 ' + name);
 }
 
-/**
- * The inline editor's opening tag for a given class. The same class is also
- * used by the create-scene form, so pick the input that already binds Enter —
- * that one is the detail-header inline editor this guard is about.
- */
 function tagOf(cls) {
   const tags = TPL.split('<input').slice(1).map(function (chunk) {
     return '<input' + chunk.slice(0, chunk.indexOf('/>') + 2);
@@ -44,7 +27,6 @@ function tagOf(cls) {
   return hits[0];
 }
 
-/** Body of a script-level function, from its `function` keyword to the next one. */
 function fnBody(name) {
   const at = VIEW.indexOf('function ' + name + '(');
   assert.ok(at >= 0, 'script is missing function ' + name);

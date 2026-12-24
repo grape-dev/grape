@@ -1,10 +1,7 @@
-<!-- 绑定弹窗（共享 Vue 组件）：引导页 allowPat=true（OAuth 授权 + 手动令牌 PAT 双模式），
-     账号安全页 allowPat=false（纯 OAuth；未开通渠道只给「去凭据管理」指路）。
-     原实现是 app.js / AccountView 里的字符串拼 DOM，2026-11-14 按要求统一组件化。 -->
+
 <template>
   <teleport to="body">
-    <!-- 自带头部外框：不依赖宿主页面的 scoped 样式（跨组件 scoped class 不生效，
-         否则弹层会掉出页面对齐、裸挂在 body 末尾） -->
+    
     <div v-if="visible" class="bd__mask" @click.self="close()">
       <div class="bd__box">
         <h3 class="bd__title">
@@ -12,7 +9,7 @@
           <span>{{ titleText }}</span>
         </h3>
 
-        <!-- Issue #4254：自注册非白名单用户内测提示（非阻断） -->
+        
         <div v-if="betaHint" class="bd__beta">
           <span class="bd__betatext">{{ t('beta_hint_text') }}</span>
           <button type="button" class="bt bt-s bt-o bd__betabtn" @click="openBetaApply">
@@ -20,13 +17,13 @@
           </button>
         </div>
 
-        <!-- 非引导页上下文 + 未开通 OAuth → 指路凭据管理（不在账号绑定域给 PAT 表单） -->
+        
         <template v-if="!oauthConfigured && !allowPat">
           <p class="bd__hint">{{ t('bind_unavailable_hint') }}</p>
           <button class="bt bt-o bd__wide" @click="goCredentials()">{{ t('go_credentials_btn') }}</button>
         </template>
 
-        <!-- 已开通 OAuth：OAuth 页签（默认）；引导页再给 PAT 页签 -->
+        
         <template v-else>
           <div v-if="oauthConfigured && allowPat" class="stabs bd__tabs">
             <a :class="tab === 'oauth' ? 'ac' : ''" @click="tab = 'oauth'">{{ t('oauth_auth') }}</a>
@@ -40,7 +37,7 @@
             </button>
           </div>
 
-          <!-- PAT 表单：引导页随 OAuth 页签出现，或未开通 OAuth 时直达 -->
+          
           <div v-else>
             <div v-if="!oauthConfigured" class="bd__note">{{ t('pat_no_refresh_hint') }}</div>
             <a
@@ -74,14 +71,14 @@
             <button v-if="!patWarning" class="bt bt-p bd__wide" :disabled="busy" @click="savePat()">
               {{ busy ? t('verifying') : t('confirm_bind') }}
             </button>
-            <!-- 缺 workflow：保留弹窗展示预警与重新创建令牌入口，确认后再关闭/emit（Spec） -->
+            
             <button v-else class="bt bt-o bd__wide" @click="ackPatWarning()">
               {{ t('close') }}
             </button>
           </div>
         </template>
 
-        <!-- 转移确认（同平台已绑到另一个 Grape 账号） -->
+        
         <template v-if="transferTicket">
           <h3>{{ t('transfer_confirm_title') }}</h3>
           <p class="tx">{{ t('transfer_confirm_msg', { platform: name }) }}</p>
@@ -108,39 +105,31 @@ const props = defineProps({
   allowPat: { type: Boolean, default: true },
   alreadyBound: { type: Boolean, default: false },
   providers: { type: Array, default: () => [] },
-  // chrome：历史上下文标记（引导页传 'shell'）；外框两种上下文同为 440px 玻璃卡片，
-  // 且样式由本组件自带，不依赖宿主页面 scoped CSS。
   chrome: { type: String, default: 'account' },
   betaHint: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'bound'])
 
-// i18n：账号域键走 app.account.*；个别键只存在于 app.login.*（如 bind_success），
-// 原实现只查 account.*，取不到就回吐原始 key —— 绑定成功时界面显示 "bind_success"
-// 而不是「GitCode 绑定成功」（2026-11-14 实锤）。两处都查，缺则回退 key。
 const langVer = ref(0)
 function t(key, vars) {
-  void langVer.value // 语言切换后触发重渲染（setLang 在语言包就位后派发事件）
+  void langVer.value
   for (const full of ['app.account.' + key, 'app.login.' + key]) {
     const got = G.I18N && G.I18N.t ? G.I18N.t(full, vars) : full
     if (got && got !== full) return got
   }
   return key
 }
-// popup 回传的错误码一律走 i18n（键在 app.login.oauth_error_<code>）。此前直接
-// toast 原始码，用户看到的是 "bind_conflict" 这种英文枚举——2026-11-24 修。
-// WHITELIST:* 里夹带的是一次性票据，绝不能回显，单独归一到白名单文案。
 function bindErrorText(code) {
   const raw = String(code || '')
   if (!raw) return t('bind_failed_retry')
   if (raw.indexOf('WHITELIST') === 0) return t('whitelist_title') || t('bind_failed_retry')
   const key = 'oauth_error_' + raw
   const got = t(key)
-  return got && got !== key ? got : raw // 未知码保留原值，便于排障
+  return got && got !== key ? got : raw
 }
 try {
   G.window.addEventListener('grape:langchange', () => { langVer.value += 1 })
-} catch (e) { /* 非浏览器环境忽略 */ }
+} catch (e) {  }
 const info = computed(function () {
   return props.providers.find(function (p) {
     return p.provider === props.provider
@@ -169,7 +158,6 @@ const busy = ref(false)
 const transferTicket = ref('')
 const transferError = ref('')
 
-// Issue #4254：内测申请入口（优先复用壳内既有申请弹窗，降级跳转申请页）
 function openBetaApply() {
   if (G.app && typeof G.app.openBetaApply === 'function') {
     G.app.openBetaApply()
@@ -178,7 +166,6 @@ function openBetaApply() {
   G.window.location.href = '/static-vue/beta-apply'
 }
 
-// 官方实测过的预选参数链接优先；其余平台取平台卡 pat_create_url；都没有就不渲染按钮
 const PAT_CREATE_URLS = {
   github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
   gitcode: 'https://gitcode.com/setting/token-classic/create',
@@ -226,7 +213,6 @@ function close() {
 
 function goCredentials() {
   close()
-  // 壳内没有 hashchange 监听：必须走 nav()（param = tab）
   if (G.app && typeof G.app.nav === 'function') G.app.nav('account', 'credentials')
 }
 
@@ -237,13 +223,10 @@ function bindOk() {
   try {
     G.window.localStorage.removeItem('repo_member_cache')
   } catch (e) {
-    /* 缓存失效失败不阻断主流程 */
   }
   emit('bound', props.provider)
 }
 
-// 关系行是服务端写的（hooks.on_pat_saved / on_oauth_bound），前端登录快照必须重拉：
-// 否则「刚配完 PAT / 刚绑定完」仍被引导门按旧快照拦回引导页（实弹）。
 function refreshRelations() {
   if (G.app && typeof G.app.refreshRepoLinks === 'function') return G.app.refreshRepoLinks()
   return Promise.resolve(null)
@@ -296,16 +279,11 @@ function startOauth() {
       }
       function onMsg(ev) {
         if (ev.origin !== G.window.location.origin) return
-        // P0-2（Issue #3054）：source 必须是本流程打开的 popup——同源其它窗口
-        // 伪造 {type:'oauth_result',action:'bind'} 会直接伪绑定成功。
         if (ev.source !== popup) return
         const d2 = ev.data || {}
         if (d2.type !== 'oauth_result' || d2.action !== 'bind') return
         if (d2.success) finish(true)
         else if (d2.need_transfer) {
-          // Issue #3097：票据只在服务端（popup 模式不回传 body/URL），必须调
-          // GET /auth/transfer-context 取票；取不到/接口失败都必须有可见结果。
-          // 注意：不能先 done=true —— 否则失败时 finish 的 toast 通道被焊死。
           G.API.get('/auth/transfer-context')
             .then(function (ctx) {
               const ticket = ctx && ctx.binding_ticket
@@ -342,7 +320,6 @@ function startOauth() {
       try {
         popup.close()
       } catch (e) {
-        /* 弹窗已关 */
       }
       busy.value = false
       if (G.app && G.app.showToast) G.app.showToast(t('popup_blocked_hint'))
@@ -368,8 +345,6 @@ function savePat() {
   patError.value = ''
   const body = { platform_tokens: {} }
   body.platform_tokens[props.provider] = val
-  // Issue #4301: backend verify budget is 30s; a 15s client timeout reports
-  // failure while the server has already stored the credential.
   G.API.put('/settings/credentials', body, 35000)
     .then(function (resp) {
       busy.value = false
@@ -379,8 +354,6 @@ function savePat() {
       })
       const missing = (resp && resp.missing_scopes && resp.missing_scopes[props.provider]) || []
       if (missing.indexOf('workflow') >= 0) {
-        // Spec：缺 workflow 不立即 emit('bound')（父组件会立刻关弹窗/跳转，预警
-        // 与重新创建令牌入口不可达）。仿 PatDialog：保留弹窗，用户确认后再关闭。
         patWarning.value = t('github_workflow_scope_missing')
         return refreshRelations()
       }
@@ -412,9 +385,6 @@ function confirmTransfer() {
   G.API.post('/auth/transfer-bind', { binding_ticket: transferTicket.value, confirm: true })
     .then(function (resp) {
       busy.value = false
-      // 2026-11-18：转移不携带平台令牌 → 新绑定是"待授权"状态。用户此刻手上
-      // 就有刚输入的 PAT，直接重新保存一次即可让凭据真正落地（否则转移完
-      // 账号页显示已绑定、项目页却什么都没有）。
       const _need = (resp && resp.needs_reauth) || []
       if (_need.length && (token.value || '').trim()) {
         savePat()
@@ -469,7 +439,6 @@ function confirmTransfer() {
 .bd__tabs {
   margin-bottom: 16px;
 }
-/* Issue #4254：自注册非白名单用户内测提示（非阻断） */
 .bd__beta {
   display: flex;
   flex-direction: column;

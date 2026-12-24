@@ -1,14 +1,3 @@
-"""Issue #6125：webhook 事件归属丢号（miss 台账 + 认领回填 + bot actor + 指标/告警）。
-
-覆盖验收项：
-1. 两跳全 miss → 「待认领台账」留行（provider/login/repo/次数/首末次）；
-2. 负缓存 TTL 生效 —— 同 login 二次 miss 不再读库、不再累计台账；
-3. 该登录名后续解析成功 → 认领台账并回填历史 `issue.user_id`；
-4. bot actor（仓库 bot 名单命中）→ 归属命中，不再落 0；
-5. `grape_user_attribution_total{outcome,provider,repo}` 有计数且 label 不含 username；
-6. um 两跳读不在 db_lock 内（结构断言 + 行为断言）；
-7. 回填分页上限（≤limit/批）由 runtime public 原语执行。
-"""
 import inspect
 import json
 
@@ -100,7 +89,6 @@ def _issue_user_id(issue_id: int) -> str:
     return str(row[0]) if row else ""
 
 
-# ---------------------------------------------------------------- 1/2. miss → 台账 + 负缓存
 
 
 def test_miss_records_pending_ledger_and_negative_cache_skips_db(caplog):
@@ -116,10 +104,8 @@ def test_miss_records_pending_ledger_and_negative_cache_skips_db(caplog):
     assert row["miss_count"] == 1
     assert row["first_seen_at"] and row["last_seen_at"], row
     assert row["claimed_user_id"] == ""
-    # 既有可追溯性保留（Issue #178 的 WARNING 文案仍在，只是补上台账信息）
     assert any("unified_user_mapping" in r.message for r in caplog.records)
 
-    # 负缓存：同 (provider, login) 二次 miss 不再读库、不再累计台账
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("src.domains.mgmt.public.mapping_user_id_preferring_account",
                    lambda *a, **kw: pytest.fail("negative cache hit must not read um"))
@@ -141,7 +127,6 @@ def test_miss_accumulates_per_repo_for_distinct_rows():
     assert _get_user_id_by_gitcode(LOGIN, repo_key=other) is None
     rows = _pending_rows(LOGIN)
     assert sorted(r["repo_key"] for r in rows) == sorted([REPO, other]), rows
-    # 同一仓再 miss 一次 → 累计（而不是新增一行）
     clear_attribution_cache()
     assert _get_user_id_by_gitcode(LOGIN, repo_key=REPO) is None
     by_repo = {r["repo_key"]: r for r in _pending_rows(LOGIN)}
@@ -149,7 +134,6 @@ def test_miss_accumulates_per_repo_for_distinct_rows():
     assert by_repo[other]["miss_count"] == 1
 
 
-# ---------------------------------------------------------------- 3. 认领 + 回填
 
 
 def test_login_after_miss_claims_ledger_and_backfills_history():
@@ -162,7 +146,6 @@ def test_login_after_miss_claims_ledger_and_backfills_history():
     assert _get_user_id_by_gitcode(LOGIN, repo_key=REPO) is None
     assert _issue_user_id(issue_id) == "0"
 
-    # 该登录名完成绑定（身份域出现权威行）→ 下一次解析命中并回填历史
     _seed_account(UID_HIT, "issue6125_user_reg")
     _seed_identity(UID_HIT, "gitcode", LOGIN)
     clear_attribution_cache()
@@ -190,25 +173,22 @@ def test_backfill_respects_batch_limit():
 
     ids = [_seed_issue_row(user_id="0", assignee=LOGIN, issue_number=7000 + i)
            for i in range(3)]
-    # 单页 2 行 + 只允许 1 页 → 只回填 2 行（分页上限生效，不会一次扫全仓）
     assert backfill_issue_user_id_by_login(REPO, LOGIN, UID_HIT, limit=2, max_pages=1) == 2
     assert sum(1 for i in ids if _issue_user_id(i) == UID_HIT) == 2
 
 
-# ---------------------------------------------------------------- 4. bot actor
 
 
 def test_bot_actor_hits_repo_bot_account(caplog):
     from src.domains.runtime.issues_center import _get_user_id_by_gitcode
 
     _seed_repo_bot(REPO, BOT_LOGIN)
-    _seed_account(UID_BOT, BOT_LOGIN)  # bot 是 grape 账号，但没有任何 identity/um 行
+    _seed_account(UID_BOT, BOT_LOGIN)
     assert str(_get_user_id_by_gitcode(BOT_LOGIN, repo_key=REPO)) == UID_BOT
     assert _pending_rows(BOT_LOGIN) == [], "bot 命中不应落待认领台账"
 
 
 def test_bot_actor_uses_platform_bot_names_without_hardcoding(monkeypatch):
-    """平台 bot 行（get_global_bot_usernames_for）命中同样走 bot_hit。"""
     from src.domains.runtime import issues_center
 
     platform_bot = "gcw_platform_bot_6125"
@@ -223,7 +203,6 @@ def test_bot_actor_uses_platform_bot_names_without_hardcoding(monkeypatch):
 
 
 def test_bot_name_without_account_still_records_miss():
-    """名单命中但 bot 账号不存在 → 仍按 miss 记账（不静默漏号）。"""
     from src.domains.runtime.issues_center import _get_user_id_by_gitcode
 
     _seed_repo_bot(REPO, BOT_LOGIN)
@@ -231,7 +210,6 @@ def test_bot_name_without_account_still_records_miss():
     assert len(_pending_rows(BOT_LOGIN)) == 1
 
 
-# ---------------------------------------------------------------- 5. 指标
 
 
 def test_metric_labels_are_bounded_and_carry_no_username():
@@ -259,11 +237,9 @@ def _OUTCOMES_OF_MODULE():
     return m.OUTCOMES
 
 
-# ---------------------------------------------------------------- 6. 锁外读
 
 
 def test_um_lookup_runs_outside_db_lock(monkeypatch):
-    """um 两跳读必须在 db_lock 之外（结构断言 + 行为断言）。"""
     from src.domains.runtime import issues_center
 
     src_text = inspect.getsource(issues_center._get_user_id_by_gitcode)
@@ -309,7 +285,6 @@ def test_positive_cache_short_circuits_db(monkeypatch):
     assert str(_get_user_id_by_gitcode(LOGIN, repo_key=REPO)) == UID_HIT
 
 
-# ---------------------------------------------------------------- 台账可见面
 
 
 def test_ledger_rows_are_json_friendly():
@@ -322,13 +297,12 @@ def test_ledger_rows_are_json_friendly():
     upsert_attribution_pending("gitcode", LOGIN, REPO)
     rows = list_attribution_pending("gitcode", 10)
     row = next(r for r in rows if r["platform_login"] == LOGIN)
-    assert json.dumps(row)  # 只返回 JSON 友好类型
+    assert json.dumps(row)
     assert set(row) == {"provider", "platform_login", "repo_key", "miss_count",
                         "first_seen_at", "last_seen_at", "claimed_user_id",
                         "claimed_at", "backfilled_count"}
     assert claim_pending_by_login("gitcode", LOGIN, UID_HIT) == 1
     assert _pending_rows(LOGIN)[0]["claimed_user_id"] == UID_HIT
-    # 已认领行不再出现在「待认领」候选里（防重复回填）
     from src.domains.mgmt.user.attribution_pending import unclaimed_rows
 
     assert unclaimed_rows("gitcode", LOGIN) == []

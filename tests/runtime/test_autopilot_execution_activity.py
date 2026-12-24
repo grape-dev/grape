@@ -1,8 +1,3 @@
-"""autopilot_execution_activity 与 analysis_execution_state 的取数口径。
-
-「分析中」的判定依赖执行台账的状态集、消息新鲜度与批量取数；口径写错会让在跑的
-仓库显示成 failed，且不会有其它用例变红。
-"""
 
 import sqlite3
 from contextlib import contextmanager
@@ -74,7 +69,6 @@ class _FakeCursor:
 
 
 class _KeyedCursor:
-    """只在 repo_key 命中时返回任务行，用来证明探测按仓库取数。"""
 
     def __init__(self, key, task_id):
         self.key = key
@@ -90,7 +84,6 @@ class _KeyedCursor:
 
 
 def _patch_ctx(monkeypatch, activity):
-    # analysis_execution_state 在函数内 import get_org / reader，补丁落在模块属性上。
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org", lambda _id: {
         "id": "org-1", "org_repo_key": "owner/org-repo"})
 
@@ -134,7 +127,6 @@ def test_probe_failure_reports_unknown(monkeypatch):
 
 
 def test_execution_state_probes_per_repo(monkeypatch):
-    """执行信号按仓库探：组织主仓在跑不代表同组织其它仓库在跑。"""
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org", lambda _id: {
         "id": "org-1", "org_repo_key": "owner/org-repo"})
 

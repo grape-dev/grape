@@ -1,12 +1,3 @@
-"""L0：能力/平台判定形态防回潮（冻结存量白名单、新增即红）。
-
-锚定「判定形态」而非裸平台名：`hasattr(adapter, "list_templates")` /
-`platform == "cubesandbox"` 这类编译期探测/静态分派链会被 frontier 记录；
-docstring/注释里的合法提及不误伤。
-
-现状已有散点（存量），本守卫只锁「不新增」：白名单按文件计数，收敛（减少）
-不误红——合法删除死代码是设计允许的。新增即红。
-"""
 from __future__ import annotations
 
 import pytest
@@ -19,7 +10,6 @@ from scripts.sandbox_manifest_drift import (
 
 
 def test_scan_scatter_detects_known_patterns():
-    """扫描器自检：三类判定形态都能被 pattern 命中。"""
     sample = (
         'if not hasattr(adapter, "list_templates"):\n'
         "    pass\n"
@@ -32,7 +22,6 @@ def test_scan_scatter_detects_known_patterns():
 
 
 def test_no_new_scatter_beyond_frozen_whitelist():
-    """当前树散布判定不得超出冻结白名单（新增即红）。"""
     found = scan_scatter()
     violations = []
     for rel in sorted(set(found) | set(_SCATTER_WHITELIST)):
@@ -47,7 +36,6 @@ def test_no_new_scatter_beyond_frozen_whitelist():
 
 
 def test_whitelist_has_no_dead_entries():
-    """白名单条目必须对应真实存量——条目失效（纯虚设）时收紧基线。"""
     found = scan_scatter()
     dead = []
     for rel, kinds in _SCATTER_WHITELIST.items():
@@ -58,7 +46,6 @@ def test_whitelist_has_no_dead_entries():
 
 
 def test_artificial_scatter_addition_is_red(tmp_path):
-    """人为造漂移必红：新增一处 hasattr 判定必须被检出。"""
     src = tmp_path / "src" / "domains"
     src.mkdir(parents=True)
     (src / "new_consumer.py").write_text(

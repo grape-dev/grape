@@ -1,6 +1,6 @@
 <template>
   <div class="org">
-    <!-- 列表视图 -->
+    
     <template v-if="!modalOnly && !detailId">
       <AGBreadcrumb :items="listCrumbs" />
       <div class="org__bar">
@@ -31,7 +31,7 @@
       </div>
     </template>
 
-    <!-- 详情视图 -->
+    
     <template v-else-if="!modalOnly">
       <AGBreadcrumb :items="detailCrumbs" />
       <div v-if="detailLoading" class="org__hint">{{ t('loading') }}</div>
@@ -107,7 +107,7 @@
           {{ t('detail.provision_branches_pending') }}
         </div>
 
-        <!-- 仓库地图 + 关联仓库：一个卡片内完成查看能力、进入工作台、跳转平台仓库 -->
+        
         <AGCard v-if="!detail.is_personal" class="org__dcard">
           <div class="org__mhead">
             <h3>
@@ -154,7 +154,7 @@
           </p>
           <div v-if="!repos.length" class="org__hint">{{ t('detail.repos_empty') }}</div>
           <template v-else>
-            <!-- 组织仓库：编排/镜像用，不参与地图分析 -->
+            
             <div v-if="orgRepo" class="org-repo-section org-repo-section--org">
               <div class="org-repo-section__head">
                 <span class="org-repo-section__title">{{ t('detail.org_repo_section') }}</span>
@@ -189,7 +189,7 @@
               </div>
             </div>
 
-            <!-- 关联仓库：即使一条都没有也要显示标题与「添加关联仓库」入口 -->
+            
             <div class="org-repo-section">
               <div class="org-repo-section__head">
                 <span class="org-repo-section__title"
@@ -408,7 +408,7 @@
       </template>
     </template>
 
-    <!-- 创建组织弹窗 -->
+    
     <AGModal
       :open="showCreate"
       :title="t('create.title')"
@@ -435,7 +435,7 @@
           :placeholder="t('create.desc_placeholder')"
         />
 
-        <!-- 组织仓库：平台 / 所属空间 / 名称 / 路径 / 可见性（对齐 GitCode/GitHub 建仓页） -->
+        
         <div class="repo-create">
           <div class="repo-create__head">
             <div>
@@ -621,7 +621,7 @@
       </template>
     </AGModal>
 
-    <!-- 添加成员弹窗 -->
+    
     <AGModal :open="showAddMember" :title="t('add_member.title')" @close="showAddMember = false">
       <div class="org__form">
         <div class="org__field">
@@ -669,7 +669,7 @@
       </template>
     </AGModal>
 
-    <!-- 添加成员后的权限引导 -->
+    
     <AGModal :open="memberSetup.open" :title="t('detail.member_setup.title')" @close="memberSetup.open = false">
       <p class="tx t2">
         {{ t('detail.member_setup.body', { name: memberSetup.username, role: roleName(memberSetup.role) }) }}
@@ -1016,11 +1016,8 @@ import BindDialog from '@/components/BindDialog.vue'
 const G = globalThis
 
 const props = defineProps({
-  // 组织管理列表页不再作为入口：从右上角「管理」直接进入某个组织的详情。
   initialDetailId: { type: [String, Number], default: null },
-  // 从组织下拉「＋ 创建组织」进入时，直接打开创建弹窗，不展示列表页。
   initialCreate: { type: Boolean, default: false },
-  // 全局悬浮创建弹窗模式：只渲染弹窗，不渲染组织列表/详情（供任意页面直接打开）。
   modalOnly: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'created'])
@@ -1041,8 +1038,6 @@ const error = ref('')
 const detailId = ref(props.initialDetailId ? String(props.initialDetailId) : null)
 const createOnly = computed(() => !!props.initialCreate && !detailId.value)
 const detail = ref(null)
-// 组织操作的能力码：服务端 PEP 是唯一授权点，这里只决定按钮显隐；
-// effective 未返回/失败一律按隐藏处理，切组织按 subject+capability+scope 重取。
 const ORG_ACCESS_CAPABILITIES = [
   'org.member.grant',
   'org.member.remove',
@@ -1060,7 +1055,7 @@ const canPermissionSettings = computed(() => canGrantRoles.value || canManageMem
 const customRoles = ref([])
 function openPermissionSettings() {
   if (!detailId.value) return
-  try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) { /* ignore */ }
+  try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) {  }
   G.app.nav('permissions', 'org')
 }
 function openMemberPermissions(userId) {
@@ -1068,7 +1063,7 @@ function openMemberPermissions(userId) {
   try {
     G.window.localStorage.setItem('current_org_id', String(detailId.value || ''))
     G.window.localStorage.setItem('permission_preselect_member', String(userId))
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
   G.app.nav('permissions', 'org')
 }
 function configureNewMemberPermissions() {
@@ -1109,7 +1104,6 @@ async function orgCan(capability, orgId) {
     scope,
   })
   const state = projectEffective(decision)
-  // 失败结果不缓存：下一次进入同一组织重新判定，避免一次抖动永久隐藏。
   if (!decision.error) orgAccessCache.set(key, state)
   return state === VISIBLE
 }
@@ -1137,9 +1131,7 @@ const linkedBranchTruncated = ref({})
 const mapBusy = ref(false)
 const upgradingOrg = ref(false)
 const upgradeOrgError = ref('')
-// 历史组织没有组织中枢：分析/下派入口必须先升级，不能用普通分析按钮硬试。
 const canUseOrgHub = computed(() => {
-  // 滚动升级兼容：旧后端不返回 capabilities 时保持原有入口，不要把分析入口误隐藏。
   if (!detail.value || !detail.value.capabilities) return true
   return !!detail.value.capabilities.org_pipeline
 })
@@ -1148,8 +1140,6 @@ const canUpgradeOrg = computed(
     !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&
     canEditOrg.value
 )
-// 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
-// （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
 const mapRunning = computed(
   () =>
     mapBusy.value ||
@@ -1158,7 +1148,6 @@ const mapRunning = computed(
       return st === 'queued' || st === 'analyzing'
     })
 )
-// 进度摘要：把"分析中/排队中"从逐仓库状态汇总出来，用户不用逐行找。
 const mapProgress = computed(() => {
   var analyzing = 0
   var queued = 0
@@ -1187,7 +1176,6 @@ const transferOrgOptions = computed(() =>
 const showBindRepo = ref(false)
 const bindRepoLoading = ref(false)
 const bindRepoOptions = ref([])
-// Issue #5231：组织仓库清单同步状态（区分「未同步/权限不足/确实没有」与空列表）
 const bindRepoInventory = ref({})
 const bindRepoSearch = ref('')
 const bindRepoSelected = ref([])
@@ -1216,7 +1204,6 @@ const roleOpts = [
   { value: 'member', label: t('add_member.role_member') },
   { value: 'admin', label: t('add_member.role_admin') },
 ]
-// 成员表 role 与权限 bundle 一一对应，列表展示权限侧编码
 const ROLE_BUNDLE = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
 function bundleRole(role) {
   return ROLE_BUNDLE[role] || role || ''
@@ -1258,7 +1245,6 @@ function ct(key, params) {
 roleOpts[0].label = t('add_member.role_member')
 roleOpts[1].label = t('add_member.role_admin')
 
-// ── 组织仓库创建：平台账号 / 所属空间 ──
 function platformIcon(provider) {
   return typeof G.platformIcon === 'function' ? G.platformIcon(provider, 16) : ''
 }
@@ -1441,8 +1427,6 @@ function repoMapStatus(item) {
   const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
   return aiToMap[ai] || String((item && item.status) || 'none')
 }
-// 后端 AI 失败以错误码落库（analysis_no_engine / analysis_stalled），这里映射到当前语言；
-// 存量行里的旧文案不认识 key，原样透传。
 const ANALYSIS_ERROR_KEYS = {
   analysis_no_engine: 'detail.analysis_no_engine',
   analysis_stalled: 'detail.analysis_stalled',
@@ -1455,7 +1439,6 @@ function repoMapItem(repo) {
   const key = String((repo && repo.repo_key) || '')
   const item = repoMap.value.find((x) => x.repo_key === key) || null
   if (!item) return null
-  // AI 台账优先：链接/生成地图现在都走 AI，地图 status 可能仍是上一次的 ready。
   const ai = String(item.ai_status || '')
   return {
     ...item,
@@ -1472,7 +1455,6 @@ function openRepoWorkspace(repo) {
     G.app.showToast(t('detail.open_workspace_failed'))
     return
   }
-  // 进入关联仓库工作台必须保留组织上下文，不能落回个人空间。
   let orgId = String(detailId.value || '').trim()
   if (!orgId) {
     try {
@@ -1484,7 +1466,6 @@ function openRepoWorkspace(repo) {
   try {
     if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
-    /* ignore */
   }
   if (G.app && typeof G.app.setRepoContext === 'function') {
     G.app.setRepoContext({
@@ -1505,7 +1486,6 @@ function openRepoWorkspace(repo) {
 function autoNameFromSlug() {
   const raw = String(createForm.slug || createForm.name || '').trim().toLowerCase()
   const slug = raw.replace(/[^a-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '')
-  // 新组织仓库名默认使用组织 slug，不再自动加 org- 前缀（显式输入仍优先）。
   return slug ? slug.slice(0, 60).replace(/-+$/g, '') : ''
 }
 const autoRepoName = computed(() => autoNameFromSlug())
@@ -1516,9 +1496,6 @@ const currentNamespaceProvider = computed(() => {
     ) || null
   )
 })
-// 命名空间分类用**白名单**：个人是最宽的权限面，未知类型绝不能默认落进个人桶
-// （fail-safe defaults）。后端下发归一 kind（personal/org/unknown），这里同时认
-// 历史字面量 user（个人）/ group（GitLab 组织）。
 const PERSONAL_KINDS = ['personal', 'user']
 const ORG_KINDS = ['org', 'group']
 function nsKind(ns) {
@@ -1597,10 +1574,6 @@ function onProviderBound(provider) {
     })
 }
 
-// 创建弹窗的空间数据预热：gitcode+github 两次外部 VCS 调用约 1.5~2.5s，
-// 页面一进来就后台预热并配合后端 60s 缓存，打开创建弹窗时通常已就绪。
-// 用 window 挂载（而不是模块变量）：<script setup> 顶层按实例执行，
-// 「组织下拉 → 创建」会新起一个 modalOnly 实例，必须跨实例复用同一个请求。
 function fetchNamespaces(force) {
   var now = Date.now()
   if (force || !G.__orgNsPromise || now - (G.__orgNsAt || 0) > 60000) {
@@ -1675,16 +1648,11 @@ function openDetail(id) {
   loadDetail(id)
 }
 function closeDetail() {
-  // 详情页返回统一回工作台主页面（有当前仓库→dashboard，无仓库→仓库大厅），
-  // 不再回到“组织列表”页。
-  // 从哪个组织进入管理，返回时就锁定哪个组织：避免返回过程中被历史仓库快照
-  // 或过期的组织清单反向覆盖成个人空间。
   const orgId = String(detailId.value || '').trim()
   if (orgId) {
     try {
       localStorage.setItem('current_org_id', orgId)
     } catch (e) {
-      /* ignore */
     }
     if (G.app && typeof G.app._updateTbOrgName === 'function') {
       G.app._updateTbOrgName()
@@ -1713,7 +1681,6 @@ function closeCreate() {
   showCreate.value = false
   if (props.modalOnly) emit('close')
 }
-// provisioning 是异步的：轮询到 ready/failed 再刷新详情，避免页面先加载空仓库地图
 let _provTimer = null
 function _stopProvisionPoll() {
   if (_provTimer) {
@@ -1759,8 +1726,6 @@ function _upgradeErrText(msg) {
   return t('detail.upgrade_failed', { msg: msg })
 }
 
-// provision_error 是稳定码（可带 key=value 结构化字段）；已知码走语言包，
-// 其余原样展示便于排障。
 function _provisionErrText(msg) {
   const code = String(msg || '').split(':', 1)[0].trim()
   if (code === 'REPO_ALREADY_BOUND') return t('errors.repo_already_bound')
@@ -1811,7 +1776,6 @@ function upgradeOrg() {
           return
         }
         if (res && res._poll_exhausted) {
-          // 60s 轮询到期仍在 provisioning：不能当升级成功（仓库可能还没建出来）
           G.app.showToast(t('detail.upgrade_pending'))
           loadDetail(detailId.value)
           return
@@ -1844,7 +1808,6 @@ function loadDetail(id) {
   Promise.all([
     G.API.get('/orgs/' + id),
     G.API.get('/orgs/' + id + '/members'),
-    // 个人组织没有关联仓库管理，接口会 400；这里统一降级为空列表。
     G.API.get('/orgs/' + id + '/repos').catch(function () {
       return { repos: [] }
     }),
@@ -1859,7 +1822,6 @@ function loadDetail(id) {
       var mapData = results[3] || {}
       repoMap.value = mapData.repos || []
       repoMapSummary.value = mapData.summary || { total: 0, ready: 0, coverage: 0 }
-      // 进入页面时若已有仓库在排队/分析中，按钮立即置灰并继续轮询。
       if (repoMap.value.some(function (x) {
         var st = repoMapStatus(x)
         return st === 'queued' || st === 'analyzing'
@@ -1917,9 +1879,6 @@ function summaryResponsibilityText(item) {
   return parts.join('；')
 }
 let _mapPollTimer = null
-// 关联仓库后的自动分析去抖见后端 ANALYSIS_LINK_DEBOUNCE_SECONDS（当前 1s）；
-// 轮询宽限 3s 用于覆盖 queued 状态可见延迟，但分析可能持续数分钟，不能在 60s 硬停。
-// 两个取值均为未实测假设，登记于 docs/org-pipeline/org-runtime-budget.md §3。
 const MAP_POLL_GRACE_MS = 3000
 const MAP_POLL_MAX_MS = 30 * 60 * 1000
 function _stopMapPoll() {
@@ -1936,7 +1895,6 @@ function loadRepoMap() {
       repoMapSummary.value = (d && d.summary) || { total: 0, ready: 0, coverage: 0 }
     })
     .catch(function () {
-      /* ignore */
     })
 }
 function loadLinkedBranchOptions(repo) {
@@ -2043,8 +2001,6 @@ function openBindRepo() {
   G.API.get('/orgs/' + detailId.value + '/repos/available')
     .then(function (d) {
       const rows = (d && d.repos) || []
-      // 已关联的、组织自动仓库不进入可关联列表；组织下枚举到但未托管的仓库
-      // 仍然展示（不可勾选 + 徽标提示）——用户反馈的正是「看不到组织下全部代码仓」。
       bindRepoOptions.value = rows.filter(
         (r) => !r.bound_here && !r.is_org_repo
       )
@@ -2058,8 +2014,6 @@ function openBindRepo() {
     })
 }
 function isBindRepoDisabled(row) {
-  // hosted=true 但 bindable=false（已归属其它组织 / 当前账号无仓库权限）也不可勾选，
-  // 否则提交必然 409 conflict；未托管同样禁用。给出提示而不是静默隐藏。
   return !row || row.hosted === false || row.bindable === false
 }
 function bindRepoInventoryBanner() {
@@ -2146,8 +2100,6 @@ function loadBindRepoBranches(key) {
         [key]: !!(d && d.truncated),
       }
       let pick = String(bindRepoBranches.value[key] || '')
-      // 只有已勾选的仓库才自动兜底 main/dev；未勾选时保留空值，
-      // 让用户点开下拉真正做出选择（选择后自动勾选该仓库）。
       if (!pick && bindRepoSelected.value.includes(key)) {
         pick = names.includes('main') ? 'main' : names.includes('dev') ? 'dev' : ''
       }
@@ -2221,7 +2173,6 @@ function openTransfer(repo) {
   transferring.value = false
   G.API.get('/orgs')
     .then(function (list) {
-      // 目标组织能否接收转移由能力码决定，不再按角色名过滤；判定失败按无权限隐藏。
       var candidates = (list || []).filter(function (o) {
         return o && !o.is_personal && String(o.id) !== String(detailId.value)
       })
@@ -2312,8 +2263,6 @@ function _startMapPoll() {
         mapBusy.value = false
       }
       if (elapsed > MAP_POLL_MAX_MS) {
-        // 超长尾只停止轮询，不在仍有 pending 时错误地解除按钮禁用；
-        // 用户刷新后仍会按后端真实状态继续置灰/轮询。
         _stopMapPoll()
         if (!pending) mapBusy.value = false
       }
@@ -2462,26 +2411,21 @@ function createOrg() {
             msg: (p && p.provision_error) || '',
           }))
         } else if (exhausted || (pst && pst !== 'ready' && pst !== 'none')) {
-          // 60s 轮询到期仍在 creating/hosting：不能当成功（否则就是"组织建成了但没有仓库"）
           G.app.showToast(t('create.repo_provision_pending'))
         } else {
           G.app.showToast(t('create.success'))
         }
         if (props.modalOnly) {
-          // 悬浮弹窗由宿主（entries/organizations.js）在收到 created 后负责卸载
           emit('created', org)
           return
         }
         showCreate.value = false
         if (newId) {
-          // 创建成功后直接切到新组织并进入管理详情，不再回到列表页
           G.app.switchOrg(String(newId))
         } else {
           load()
         }
       }
-      // provisioning（建仓/webhook/场景）是异步的：等它收敛再进入，
-      // 否则首屏仓库地图与侧边栏还没有组织仓库，用户需要手动刷新。
       if (newId && st && st !== 'ready' && st !== 'none' && st !== 'failed') {
         _waitProvision(String(newId), finish)
         return
@@ -2605,9 +2549,6 @@ function switchOrg() {
   G.app.switchOrg(detailId.value)
 }
 
-// 删除当前组织后清掉 localStorage 里的组织上下文：否则后续请求继续带
-// X-Org-ID=<已删除组织>，整站 API 全部 403，页面停在报错页（2026-11-19 实锤）。
-// 先清空让请求自动回落个人组织，再异步把当前组织切成个人空间。
 function _resetOrgContextAfterDelete(orgId) {
   var cur = ''
   try { cur = localStorage.getItem('current_org_id') || '' } catch (e) { return }
@@ -2657,7 +2598,6 @@ function deleteOrg() {
 function openEdit() {
   editForm.name = detail.value.name || ''
   editForm.description = detail.value.description || ''
-  // 保留历史 0（不限）语义：只有字段缺失/为 null 时才回退默认值。
   editForm.max_repos = detail.value.max_repos ?? 20
   editForm.isPersonal = !!detail.value.is_personal
   showEdit.value = true
@@ -2667,13 +2607,10 @@ function saveEdit() {
   if (!editForm.name.trim()) return G.app.showToast(t('create.name_required') || '名称不能为空')
   const desc = editForm.description.trim()
   const payload = { name: editForm.name.trim(), description: desc }
-  // A14：空串默认表示“不修改”，只有用户确实要清空时才显式声明。
   if (!desc && String(detail.value.description || '').trim()) {
     payload.clear_description = true
   }
   if (!editForm.isPersonal) {
-    // Worker 上限不在编辑弹窗开放（后端保留字段）；0 保留历史“不限”语义，
-    // 后端把 0 视为不修改；空值回退默认 20。
     const maxRepos = parseInt(editForm.max_repos)
     payload.max_repos = Number.isFinite(maxRepos) && maxRepos >= 0 ? maxRepos : 20
   }
@@ -2689,7 +2626,6 @@ function saveEdit() {
 }
 
 load()
-// 预热创建组织弹窗的数据源（失败静默，打开弹窗时 loadNamespaces 会再试）
 fetchNamespaces(false).catch(function () {})
 onUnmounted(_stopMapPoll)
 onUnmounted(_stopProvisionPoll)
@@ -2979,7 +2915,6 @@ if (props.initialCreate && !props.initialDetailId) {
   font-weight: 500;
 }
 
-/* ── 组织仓库创建（对齐 GitCode/GitHub 建仓页）── */
 .repo-create {
   display: flex;
   flex-direction: column;
@@ -3208,7 +3143,6 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text-3);
   line-height: 1.35;
 }
-/* ── 组织详情：描述 / 关联仓库 ── */
 .org__desc-block {
   margin: var(--s-2) 0 var(--s-3);
   padding: 10px 12px;
@@ -3425,7 +3359,6 @@ if (props.initialCreate && !props.initialDetailId) {
   word-break: break-word;
 }
 
-/* ── 仓库地图 ── */
 .org-repo-map__hint {
   margin: 0 0 var(--s-3);
   font-size: var(--f-caption);
@@ -3513,7 +3446,6 @@ if (props.initialCreate && !props.initialDetailId) {
   gap: 6px;
   flex-shrink: 0;
 }
-/* ── 合并后的关联仓库地图行 ── */
 .org-repo--map {
   align-items: flex-start;
 }
@@ -3526,7 +3458,6 @@ if (props.initialCreate && !props.initialDetailId) {
   padding-top: 2px;
 }
 
-/* ── 能力详情弹窗：结构化、可扫读 ── */
 .org-cap {
   display: flex;
   flex-direction: column;
@@ -3671,7 +3602,6 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text-2);
 }
 
-/* ── 关联仓库选择弹窗 ── */
 .org-bind__search {
   width: 100%;
   padding: var(--s-2) var(--s-3);
@@ -3764,7 +3694,6 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text-3);
 }
 
-/* ── 项目路径：所有者下拉 + 路径输入（对齐 GitCode 新建项目） ── */
 .repo-name__input {
   width: 100%;
   padding: var(--s-2) var(--s-3);
@@ -3843,7 +3772,6 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: 13px;
 }
 
-/* ── 组织详情：对齐工作台视觉规范 ── */
 .org {
   --org-warn-ink: color-mix(in srgb, #f5a623 58%, var(--wb-ink, #1d1d1f));
   padding: 24px 28px 40px;
@@ -4165,11 +4093,8 @@ if (props.initialCreate && !props.initialDetailId) {
 .org .org__dactions { justify-content: flex-start; gap: 8px; padding: 14px 20px !important; }
 </style>
 
-<!-- 创建组织弹窗的控件尺度。AGInput / AGButton 的内部元素只带各自组件的 scopeId，
-     scoped 选择器命中不了，只能放在非 scoped 块里；所有选择器都挂在 .org__form--create
-     或 .org-create__btn 之下，不会落到页面其他表单。 -->
+
 <style>
-/* 创建组织弹窗外壳：宽度与高度随视口收缩并保持居中，内边距与表单的紧凑尺度对齐。 */
 .a-modal.a-modal--lg:has(.org__form--create) {
   width: min(720px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
@@ -4183,7 +4108,6 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: 15px;
   font-weight: 700;
 }
-/* 标题文字的字形与行高对齐原型创建空间弹窗的标题栏。 */
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__title-text {
   color: #1d1d1f;
   font-family: -apple-system, huaweisans, "Helvetica Neue", helvetica, arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
@@ -4217,7 +4141,6 @@ if (props.initialCreate && !props.initialDetailId) {
   border-top-color: #ececee;
   gap: 8px;
 }
-/* 弹窗底部按钮取原型通用按钮的尺寸、字重与主次配色。 */
 .a-modal.a-modal--lg:has(.org__form--create) .a-modal__footer .a-btn {
   gap: 6px;
   height: 32px;
@@ -4280,7 +4203,6 @@ if (props.initialCreate && !props.initialDetailId) {
   border-color: var(--c-danger);
 }
 
-/* 组织仓库区块：与上方字段同一套标签 / 控件尺度。 */
 .org__form--create .repo-create {
   gap: 10px;
   padding-top: 10px;
@@ -4360,7 +4282,6 @@ if (props.initialCreate && !props.initialDetailId) {
   border-color: #0071e3;
   box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
 }
-/* 路径行含所有者下拉提示，用最小高度而非固定高度，避免提示换行时被裁。 */
 .org__form--create .repo-create .repo-path {
   min-height: 0;
   padding: 3px 8px;
@@ -4392,7 +4313,6 @@ if (props.initialCreate && !props.initialDetailId) {
   }
 }
 
-/* ── 组织页通用弹框（添加成员 / 编辑组织 / 关联仓库 / 转移等）：对齐工作台弹窗规范 ── */
 .a-modal:not(.a-modal--lg):has(.org__form) {
   box-sizing: border-box;
   width: min(520px, calc(100vw - 32px));

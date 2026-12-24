@@ -1,11 +1,3 @@
-"""Issue #6843：issue 列表场景筛选选项按仓库关联场景全量去重返回。
-
-验证点：
-- 取值域与 issue 行分页解耦：仓库键候选集（跨平台/别名副本）下的场景全部返回；
-- 同一 scene_id 在多个仓库键下的副本只保留一份（去重）；
-- q 按展示名做子串过滤；
-- 仓库 issue 列表响应携带 scene_options，且 scene_id 过滤压到 SQL WHERE。
-"""
 import os
 import sys
 
@@ -39,7 +31,6 @@ def _seed():
                 (f"opt-{i:02d}", f"name-{i:02d}",
                  "A 展示场景 22" if i == 22 else f"展示场景 {i:02d}",
                  REPO_KEY, f"desc-{i:02d}"))
-        # 别名键下的重复副本：相同 scene_id 不得二次进入下拉
         c.execute(
             "INSERT INTO devops_pipeline_scene"
             " (scene_id, name, display_name, repo_key, description, nodes_json, is_active)"

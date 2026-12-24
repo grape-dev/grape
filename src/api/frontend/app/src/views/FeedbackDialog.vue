@@ -5,7 +5,7 @@
         <div class="fb-title">{{ tOr('title', '问题反馈') }}</div>
 
         <div class="fb-body">
-        <!-- 任务上下文卡片（feedback-task-context：失败事件触发时自动搜集） -->
+        
         <div v-if="contextState === 'loading'" class="fb-ctx fb-ctx-loading">
           <svg class="fb-ctx-ico" viewBox="0 0 24 24" aria-hidden="true">
             <rect x="8" y="3" width="8" height="4" rx="1" />
@@ -76,7 +76,7 @@
           </div>
         </div>
 
-        <!-- 类型选择 -->
+        
         <div class="fb-cats">
           <button
             v-for="c in categories"
@@ -107,7 +107,7 @@
           </button>
         </div>
 
-        <!-- 标题 / 描述 -->
+        
         <input
           id="fbTitle"
           v-model="formTitle"
@@ -123,7 +123,7 @@
           class="fb-textarea"
         ></textarea>
 
-        <!-- 附件 -->
+        
         <div class="fb-file-row">
           <input
             id="fbFile"
@@ -144,7 +144,7 @@
         </div>
         </div>
 
-        <!-- 按钮 -->
+        
         <div class="fb-actions">
           <button id="fbCancel" type="button" class="fb-cancel" @click="close">
             {{ tOr('cancel', '取消') }}
@@ -160,7 +160,7 @@
           </button>
         </div>
 
-        <!-- 我的反馈入口 -->
+        
         <div class="fb-myfeedback">
           <a id="fbMyFeedback" @click="goMyFeedback">{{
             tOr('view_my_feedback', '查看我的反馈 →')
@@ -172,9 +172,6 @@
 </template>
 
 <script setup>
-// Batch 16 (feedback): equivalent of legacy feedback.js — a global body-level dialog
-// (not a page view). Contract: window.openFeedbackDialog(opts) with optional
-// { event_seq } for failed-event task-context auto collection.
 import { ref } from 'vue'
 
 const G = globalThis
@@ -188,7 +185,7 @@ const attachmentUrl = ref('')
 const attachmentName = ref('')
 const contextSeq = ref(0)
 const context = ref(null)
-const contextState = ref('') // '' | loading | ok | error
+const contextState = ref('')
 const summaryExpanded = ref(false)
 const submitting = ref(false)
 
@@ -210,7 +207,6 @@ function tOr(key, fallback) {
   const v = t(key)
   return v === 'app.feedback.' + key || !v ? fallback : v
 }
-// category labels are dynamic i18n — resolve at open time via method
 function catLabel(c) {
   if (c.key === 'bug') return tOr('category_bug', 'Bug 缺陷')
   if (c.key === 'suggestion') return tOr('category_suggestion', '功能建议')
@@ -232,7 +228,6 @@ function esc(s) {
 
 function show(opts) {
   opts = opts || {}
-  // legacy toggle behavior: clicking again closes the existing dialog
   if (open.value) {
     close()
     return
@@ -247,7 +242,6 @@ function show(opts) {
   summaryExpanded.value = false
   submitting.value = false
   open.value = true
-  // resolve category labels (i18n may load after module init)
   categories.forEach((c) => {
     c.label = catLabel(c)
   })
@@ -368,7 +362,6 @@ function submit() {
     const r = typeof G.app !== 'undefined' && G.app.currentRepo ? G.app.currentRepo() : null
     if (r) repoKey = (r.owner || '') + '/' + (r.name || '')
   } catch (e) {
-    /* ignore */
   }
   submitting.value = true
   G.API.post('/feedback', {
@@ -621,7 +614,6 @@ defineExpose({ show, close })
   font-weight: 500;
 }
 
-/* 对齐工作台弹窗规范：520px / 14px 圆角 / 细分隔线 / 38px 输入 / 32px 按钮 */
 .fb-overlay {
   inset: 0;
   padding: 16px;

@@ -1,12 +1,6 @@
-/*
- * @apple-ui tokens — Apple Liquid Glass, light & dark as twin variants of one language.
- * Extracted from legacy css/tokens.css + apple-theme.css; components must reference
- * variables only — no handwritten magic values.
- */
 
 :root,
 :root[data-theme='light'] {
-  /* palette */
   --c-bg: #f5f5f7;
   --c-bg-elevated: #ffffff;
   --c-text: #1d1d1f;
@@ -17,7 +11,6 @@
   --c-danger: #ff3b30;
   --c-danger-soft: rgba(255, 59, 48, 0.12);
   --c-success: #34c759;
-  /* 边框 / 横幅渐变 / AI 强调光晕：详情页与编辑抽屉共用的语义令牌 */
   --c-border: #ececf0;
   --c-card: #fcfcfd;
   --c-success-soft: rgba(29, 154, 75, 0.12);
@@ -27,8 +20,6 @@
   --c-banner-grad-3: #f7f7f9;
   --c-warning: #ff9500;
   --c-warning-soft: rgba(255, 149, 0, 0.12);
-  /* D2（PR #3058 架构守护 round-3）：图表系列语义色（ECharts itemStyle/图例）与
-     插件 scope 三档渐变。规则：新增 UI 色一律引用令牌（tokens.css:4-5），不落裸 hex。 */
   --chart-danger: #d64545;
   --chart-info: #4a7fd1;
   --chart-success: #15803d;
@@ -41,25 +32,21 @@
   --scope-user-1: #a49ac0;
   --scope-user-2: #72638f;
 
-  /* liquid glass surface */
   --glass-bg: rgba(255, 255, 255, 0.6);
   --glass-bg-strong: rgba(255, 255, 255, 0.78);
   --glass-blur: 10px;
   --glass-border: rgba(255, 255, 255, 0.35);
 
-  /* morandi category colors (scene taxonomy — keep parity with legacy) */
   --c-vod: #b07a8b;
   --c-issue: #b8857a;
   --c-coding: #7a92b0;
   --c-qa: #9a85a8;
   --c-sre: #b89b6a;
 
-  /* radii */
   --r-card: 18px;
   --r-pill: 999px;
   --r-control: 12px;
 
-  /* spacing ladder */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
@@ -68,7 +55,6 @@
   --s-6: 32px;
   --s-7: 48px;
 
-  /* type scale */
   --f-caption: 12px;
   --f-body: 14px;
   --f-head-3: 16px;
@@ -77,11 +63,9 @@
   --f-family:
     -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', sans-serif;
 
-  /* elevation — Apple-subtle: very light, no border ring */
   --shadow-1: 0 1px 4px rgba(0, 0, 0, 0.06);
   --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.08);
 
-  /* controls */
   --btn-outline: rgba(0, 113, 227, 0.3);
 }
 

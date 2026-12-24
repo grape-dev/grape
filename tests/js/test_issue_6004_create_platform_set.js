@@ -1,17 +1,3 @@
-/*
- * Issue #6004 — 新建项目弹窗平台集合改为「已绑定 ∪ PAT 凭据可用」并集（与仓库列表解耦）
- *
- * 背景：平台集合原由仓库列表 repo_key 前缀去重生成，且选择区仅 platforms.length > 1
- *   渲染 → 已绑定但 0 仓库的平台选不到、无法建首仓（死锁闭环）。
- *
- * 覆盖：
- *   1. createPlatformChoices 纯函数：去重 / 固定优先级排序 / 取名 / 单平台可产出
- *   2. 弹窗平台集合来源 = /auth/platform-links.providers（不再由仓库前缀派生）
- *   3. 选择区移除 platforms.length > 1 门槛，改为 createPlatforms.length（单平台也渲染）
- *   4. 无可选平台空态 + 原因 + 去绑定/更新凭据动作；提交前空平台守卫
- *   5. 仓库列表顶部筛选栏保留原口径（Out of Scope）
- *   6. zh/en 语言包 key 对齐
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -346,7 +346,7 @@ mgmt 46 个等 mgmt 侧 40 处裸读清零、runtime 91 个等 runtime 侧 11 �
 
 > 在 §1.2 硬不变量与 §3 访问策略之上，把 GSB 跨域调用从
 > `GRAPE_PROVIDER_MODE` 全局一刀切改为「按接口方法 + 默认偏好 remote +
-> 禁止矩阵兜底」的并存路由。方案细节：`docs/issue-2479/{spec,plan}.md`。
+> 禁止矩阵兜底」的并存路由。方案细节：历史方案文档。
 
 ### 11.1 路由 key（两级并存）
 
@@ -399,7 +399,7 @@ kernel 禁止 import domains），同步用例（`tests/kernel/test_gsb_route.py
 
 - 判据：逐接口 lib/remote P95（同进程、同参数、同数据量，各采样 ≥200 次）；
   remote 候选须同时满足 **增量 ≤10ms 且相对增幅 ≤20%**。
-- 实测报告：`docs/issue-2479/bench-report.md`（23 契约 + 105 原语逐接口表；
+- 实测报告：历史 bench-report 文档（23 契约 + 105 原语逐接口表；
   热路径四项 + 超阈值 14 项基线锁 lib）。loopback+共库拓扑下 remote 固定传输成本
   1.3~4.7ms，绝对增量全部达标、相对增幅不达标 → 按「不影响性能」口径把超阈值
   14 项**内置基线锁 lib**（空表部署与实测结论一致，QA Required#1 裁决），

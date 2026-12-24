@@ -1,11 +1,3 @@
-/*
- * Issue #6780 — 场景市场入口精简 / 概览结构化介绍 / 摘要书面化 / 用户评论。
- *
- * 断言三块：
- *   1. 「仓库场景」作用域子页签与切换逻辑移除，旧深链收敛到单一场景市场；
- *   2. 概览五段场景介绍（含节点职责/变量）与摘要书面化接线；
- *   3. 用户评论组件接线 list/create，语言包中英文 key 齐备。
- */
 const assert = require('assert')
 const fs = require('fs')
 const path = require('path')
@@ -36,7 +28,6 @@ function block(startMarker, endMarker, span) {
 }
 
 ;(async function main() {
-  // ---- 1. 仓库场景作用域移除 + 旧深链兜底 ----
   ok(!/scene_scope_repo/.test(TPL), '模板不再渲染「仓库场景」子页签')
   ok(!/setMarketScope/.test(VIEW), '移除作用域切换函数')
   ok(!/activeScope/.test(VIEW), '移除 activeScope 状态')
@@ -50,7 +41,6 @@ function block(startMarker, endMarker, span) {
   ok(/scope=\(repo\|official\)/.test(ENTRY), '识别 ?scope=repo 旧参数')
   ok(/replaceState/.test(ENTRY), '旧深链改写为规范路由')
 
-  // ---- 2. 概览五段介绍 + 摘要书面化 ----
   const sections = block('const introSections = computed', 'const commentDraft', 2600)
   for (const key of ['scene_intro', 'slot_steps', 'slot_review', 'slot_nodes', 'slot_products']) {
     ok(new RegExp("tt\\('" + key + "'\\)").test(sections), '五段含 ' + key)
@@ -69,7 +59,6 @@ function block(startMarker, endMarker, span) {
   ok(/sceneSummary\(fullSummary\.value, 90\)/.test(VIEW), '摘要走书面化摘要工具')
   ok(!/plainTextSummary\(raw, 90\)/.test(VIEW), '摘要不再直接取首段纯文本')
 
-  // ---- 3. 用户评论接线 ----
   ok(/scenes\/market\/'[\s\S]{0,120}'\/comments/.test(VIEW) ||
      /\/comments\?page=/.test(VIEW), '评论列表请求接线')
   ok(/G\.API\.post\('\/scenes\/market\/' \+ encodeURIComponent\(detailId\.value\) \+ '\/comments'/.test(VIEW),
@@ -79,7 +68,6 @@ function block(startMarker, endMarker, span) {
   ok(/loadMoreComments/.test(VIEW), '评论分页加载')
   ok(/login_required/.test(VIEW), '未登录提示')
 
-  // ---- 4. 语言包中英文 key 齐备 ----
   for (const key of ['slot_nodes', 'intro_empty', 'scene_vars_title', 'scene_var_default',
     'scene_var_optional', 'scene_var_secret', 'scene_var_undescribed',
     'scene_node_fallback', 'comment_failed']) {
@@ -88,7 +76,6 @@ function block(startMarker, endMarker, span) {
   }
   ok(!('scene_scope_repo' in ZH) && !('scene_scope_repo' in EN), '仓库场景文案已清理')
 
-  // ---- 5. 摘要书面化行为 ----
   const tmp = path.join(os.tmpdir(), 'plainTextSummary-6780-' + process.pid + '.mjs')
   fs.writeFileSync(tmp, fs.readFileSync(LIB, 'utf8'))
   const mod = await import('file://' + tmp)

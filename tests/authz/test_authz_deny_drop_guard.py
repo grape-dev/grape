@@ -1,4 +1,3 @@
-"""authz 启动清理 deny 旧表时不得依赖生产账号没有的 DROP 权限。"""
 
 import sqlite3
 

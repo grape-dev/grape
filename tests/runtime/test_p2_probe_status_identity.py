@@ -1,4 +1,3 @@
-"""P2-4/P2-5 最小回归：probe sandbox-status claim 身份 + 终态缓存。"""
 from datetime import datetime, timedelta, timezone
 
 import pytest

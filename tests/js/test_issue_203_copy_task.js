@@ -1,14 +1,3 @@
-/*
- * Issue #203 — 「复制需求」弹窗预填与提交校验（源码级断言）
- *
- * 迁移说明（2026-11-11）：原测试在沙箱里跑 legacy issues.js 的 openTaskCopyModal /
- * copyTaskSubmit；Vue 迁移后收敛到 openCopyModal() + submitModal()（mode='copy'）。
- * 断言保留原验收语义：
- *   1. 预填标题 = 原标题 + copy.title_suffix
- *   2. 预填描述 = 原描述 + 空行 + 「Issue 链接: <url>」
- *   3. copy 模式提交校验：空标题 / 空描述 / 无 repo 分别阻断（copy.* 错误键）
- *   4. 正常提交走 POST /issues/{owner}/{repo}，payload 与新建同构
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

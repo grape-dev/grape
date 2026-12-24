@@ -1,4 +1,3 @@
-"""runtime.public 杂项写原语单测（P3-5h）：解绑审计 / 巡检执行 / 通知偏好 / 事件过滤规则。"""
 import contextlib
 
 import pytest
@@ -55,7 +54,6 @@ def test_set_autopilot_findings(monkeypatch):
 
 
 def test_set_repo_im_notifications_has_no_where(monkeypatch):
-    """原 SQL 无 WHERE（全局偏好），原语保持一致。"""
     cur = install(monkeypatch, FakeCursor(rowcount=4))
     assert rt.set_repo_im_notifications(1, 0) == 4
     sql, args = cur.executed[0]

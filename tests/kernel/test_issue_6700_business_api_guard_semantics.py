@@ -1,15 +1,3 @@
-"""Issue #6700：业务 API 注入守护的去重键、degraded 回退与失败判据。
-
-现场：每任务一条 ERROR（1 小时 80 条，fail_streak=665）。根因是失败日志去重键
-带 runtime_id（跨任务恒失效）、全候选失败仍回退到刚被拒的候选（no-op），以及
-失败判据只有 timeout/unreachable，读不出 403/301→404。
-
-覆盖：
-- 同一基址跨不同 runtime_id 在窗口内只输出一条失败日志；
-- 全部候选失败返回 ``("", "degraded")``，注入侧拿到空基址而非被拒候选；
-- 探测明细带 ``http_301/403/404`` 与 ``connect_error``；
-- 首次失败 ERROR、持续失败 WARNING、跨过升级阈值再 ERROR 一次。
-"""
 import logging
 from unittest.mock import patch
 
@@ -34,7 +22,6 @@ def _patches(explicit=ADMIN_FRONT, public=ADMIN_FRONT, server=BIZ):
 
 
 def _resolve_once(runtime_id, probe):
-    """走一次 _resolve_business_base，不清理去重/计数状态（跨窗口场景用）。"""
     patches = _patches()
     for p in patches:
         p.start()
@@ -52,7 +39,6 @@ def _guard_failure_logs(caplog):
 
 
 def _degraded_task_env():
-    """派发侧在全部候选失败时产出的任务 env（空业务基址 + degraded 标记）。"""
     patches = _patches()
     for p in patches:
         p.start()
@@ -199,7 +185,6 @@ class TestLogEscalation:
         assert levels[-1] == logging.WARNING
 
     def test_recovery_allows_same_chain_to_escalate_again(self, caplog):
-        """链恢复后清掉升级状态，同链二次连续失败到阈值必须再次升 ERROR。"""
         threshold = pb._business_probe_fail_threshold()
         with caplog.at_level(logging.WARNING, logger="devops-bot"):
             pb._business_probe_fail_streak[ADMIN_FRONT] = threshold
@@ -214,7 +199,6 @@ class TestLogEscalation:
             assert _guard_failure_logs(caplog)[-1].levelno == logging.ERROR
 
     def test_chain_switch_prunes_stale_escalation_state(self, caplog):
-        """配置切走再切回旧链，旧链升级状态已被修剪，仍可再次升 ERROR。"""
         threshold = pb._business_probe_fail_threshold()
         chain_a = "https://a.grape.example.com"
         chain_b = "https://b.grape.example.com"

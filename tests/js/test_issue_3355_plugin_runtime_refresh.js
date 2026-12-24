@@ -1,11 +1,3 @@
-/*
- * Issue #3355 — 复审返工（QA 202045541 P2-6）：保存后 Runtime 面板即时反映
- *
- * Seam（用户可见行为）：
- *   在插件详情抽屉保存凭据/参数后，Runtime 视图已打开的插件面板无需手动 ⟳
- *   即重新拉取（跨视图事件钩子；视图未挂载时由挂载重拉覆盖，chat 选择器
- *   每次打开都会重拉）。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -24,7 +16,6 @@ function check(name, fn) {
 }
 
 function fnSeg(src, name, len) {
-  // 兼容 `function foo(` 与生命周期钩子 `foo(function (` 两种写法
   let i = src.indexOf('function ' + name + '(');
   if (i < 0) i = src.indexOf(name + '(function');
   assert.ok(i >= 0, '应存在 ' + name);

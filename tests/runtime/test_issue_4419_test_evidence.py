@@ -1,12 +1,3 @@
-"""Issue #4419：PR / QA 测试统计从同一证据生成（回归测试）。
-
-覆盖验收：
-- 案例统一 21 / 9 / 12；
-- 2 个 checkout 回归是新增 12 的子集，不二次相加；
-- 方法数与参数组合数分列；
-- PR 与 QA 共用同一证据，差异给出提示；
-- 无可靠基线时输出「无法确认新增数」，不生成推测数字。
-"""
 import json
 import os
 import subprocess
@@ -15,7 +6,7 @@ import sys
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from src.domains.runtime.engine.test_evidence import (  # noqa: E402
+from src.domains.runtime.engine.test_evidence import (
     BASELINE_CONFIRMED,
     BASELINE_UNCONFIRMED,
     build_evidence,
@@ -97,7 +88,6 @@ def test_checkout_regression_is_subset_of_added_not_double_counted():
     cats = {c.name: c for c in record.categories}
     assert cats["checkout 回归"].count == 2
     assert cats["订单 / CLI"].count == 10
-    # 子集之和 = 新增数，但仍是新增数的子集，不能二次相加成 24
     assert sum(c.count for c in record.categories) == record.added == 12
     assert all(c.subset_of == "added" for c in record.categories)
 
@@ -148,7 +138,6 @@ def test_pr_and_qa_share_record_and_render_same_stats():
         commit_sha="abc123", execution_log="log", category_rules=_CATEGORY_RULES)
     pr_text = render_summary(record, audience="pr")
     qa_text = render_summary(record, audience="qa")
-    # 除标题标签外，统计正文完全一致
     pr_body = "\n".join(pr_text.splitlines()[1:])
     qa_body = "\n".join(qa_text.splitlines()[1:])
     assert pr_body == qa_body
@@ -159,7 +148,6 @@ def test_diff_detects_discrepancy_and_renders_notice():
     pr = build_evidence(
         _case_discovery(), baseline=_case_baseline(), commit_sha="abc123",
         execution_log="log", category_rules=_CATEGORY_RULES)
-    # QA 少了 2 个方法（模拟把 checkout 回归二次相加 / 统计口径漂移）
     qa_discovery = "\n".join([x for x in (_EXISTING + _added_order_cli())])
     qa = build_evidence(
         qa_discovery, baseline=_case_baseline(), commit_sha="abc123",
@@ -262,7 +250,6 @@ def test_cli_collect_render_and_check(tmp_path):
     assert "一致" in check.stdout
 
 def test_category_classification_is_rule_order_independent():
-    """规则乱序（order|cli 排在 checkout 之前）不得改变归类与计数。"""
     records = []
     for rules in (_CATEGORY_RULES, list(reversed(_CATEGORY_RULES))):
         record = build_evidence(
@@ -285,7 +272,6 @@ def test_parse_evidence_accepts_dict_json_but_not_file_path(tmp_path):
 
     assert parse_evidence(record.to_dict()).total == 21
     assert parse_evidence(json.dumps(record.to_dict())).added == 12
-    # 报告链路只接受内存数据，不接受请求方提供的任意路径读取本地文件
     assert parse_evidence(str(evidence_path)) is None
     assert parse_evidence("not-json") is None
 
@@ -314,7 +300,6 @@ def _stats_lines(text):
 
 
 def test_create_pull_renders_pr_description_from_test_evidence():
-    """PR 描述生成入口（create_pull）必须消费共享证据记录。"""
     from unittest.mock import patch as _patch
     from src.api import git_repo_api
 
@@ -344,7 +329,6 @@ def test_create_pull_renders_pr_description_from_test_evidence():
 
 
 def test_qa_report_comment_and_pr_description_share_same_stats():
-    """PR 描述与 QA 报告（_post_result_to_pr）从同一证据渲染，统计一致。"""
     from unittest.mock import patch as _patch
     from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -388,9 +372,6 @@ def test_qa_report_comment_and_pr_description_share_same_stats():
 
 
 def test_evidence_only_output_passes_parse_gate():
-    """#4419 验收真缺陷回归：仅带 test_evidence 的产出块此前被
-    parse_agent_output_json 的 _KNOWN_OUTPUT_FIELDS gate 静默丢弃（返回 None），
-    QA/PR 回帖不渲染且无提示。修复后 gate 认识 test_evidence。"""
     from src.domains.runtime.event_store import parse_agent_output_json
 
     ev = {"test_evidence": {"total": 12, "passed": 9, "failed": 3, "new": 2}}

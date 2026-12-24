@@ -1,4 +1,3 @@
-"""Issue #7040 R1/R2：锁序契约成文 + 场景列探测移出 db_lock、每进程只探测一次。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -40,7 +39,6 @@ class _ColumnsDB:
 
 
 class _IdentityDB(_ColumnsDB):
-    """模拟 _OwnerDB：对象身份不变，真实连接身份由 connection_identity 给出。"""
 
     def __init__(self, counts, identity):
         super().__init__(counts)
@@ -70,7 +68,6 @@ class _CountLock:
 
 
 class _FlakyLock(_CountLock):
-    """前 deny_times 次取锁失败，之后成功；模拟 db_lock 启动期被长临界区占用。"""
 
     def __init__(self, deny_times):
         super().__init__()

@@ -1,7 +1,3 @@
-"""Agent 路由测试（src/domains/mgmt/routes/agents.py）。
-
-覆盖：类型列表、Agent 详情（session/事件/VOD 群）、clean、配置（backend/pool/vod/技能）。
-"""
 import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,7 +15,6 @@ USERNAME = "agent_tester"
 
 
 def _inst_row(app_id: str):
-    """读 grape_t_channel_installation（走 engine_wiring 自己的连接，与写入方同一条路径）。"""
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path
     conn = _connect(default_db_path())
     try:
@@ -68,11 +63,6 @@ def _seed_agent_types():
 
 
 def _seed_session(repo_key, agent_type, rid=0, im_app_id="", im_app_secret="sec"):
-    """建 devops agent 会话；给了 im_app_id 就在安装表建对应 repo 轨安装行。
-
-    A2 Phase B 后 devops_agent_session.im_* 三列已 DROP —— IM 绑定只认
-    grape_t_channel_installation。
-    """
     sid = "agsess-%s" % uuid.uuid4().hex[:8]
     with db_lock:
         c = db.cursor()
@@ -136,7 +126,6 @@ class TestDetail:
         assert data["highlight_issue_id"] == ""
 
     def test_detail_with_issue_number_highlight(self, _client):
-        """Issue #108: issue_number 参数归一化为 #N 并在响应中返回"""
         _seed_agent_types()
         rk = "gitcode:org/agih1"
         _seed_session(rk, "coding")
@@ -154,7 +143,6 @@ class TestDetail:
         assert len(data["recent_events"]) == 2
 
     def test_detail_with_issue_number_strips_hash(self, _client):
-        """Issue #108: issue_number 带不带 # 都能归一化"""
         _seed_agent_types()
         rk = "gitcode:org/agih2"
         _seed_session(rk, "qa")
@@ -163,7 +151,6 @@ class TestDetail:
         assert r.json()["highlight_issue_id"] == "#42"
 
     def test_detail_without_issue_number_no_highlight(self, _client):
-        """Issue #108: 不传 issue_number 时 highlight_issue_id 为空（向后兼容）"""
         _seed_agent_types()
         rk = "gitcode:org/agih3"
         _seed_session(rk, "sre")
@@ -193,10 +180,8 @@ class TestDetail:
         finally:
             _cleanup_inst("cli_vod")
 
-    # ── Issue #127: 搜索 + 分页测试 ──
 
     def test_detail_pagination_default(self, _client):
-        """默认 page=1, page_size=10，返回 events_total"""
         _seed_agent_types()
         rk = "gitcode:org/agpg1"
         _seed_session(rk, "coding")
@@ -215,7 +200,6 @@ class TestDetail:
         assert len(data["recent_events"]) == 10
 
     def test_detail_pagination_custom_page_size(self, _client):
-        """page_size=5 返回 5 条，page=2 返回后 5 条"""
         _seed_agent_types()
         rk = "gitcode:org/agpg2"
         _seed_session(rk, "coding")
@@ -233,10 +217,8 @@ class TestDetail:
         assert data["events_page_size"] == 5
         assert len(data["recent_events"]) == 5
 
-    # ── Issue #5394: seq 精确定位 + 跨分页 ──
 
     def test_detail_seq_highlight_and_target_page(self, _client):
-        """seq 定位：目标事件不在第 1 页时回目标页与 highlight_seq"""
         _seed_agent_types()
         rk = "gitcode:org/agseq1"
         _seed_session(rk, "coding")
@@ -246,7 +228,6 @@ class TestDetail:
                 c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
                           (rk, "a2a_event", "coding", f"evt-{i}", "{}", "completed", 800 + i))
             db.commit()
-        # seq 倒序第 15 条（最小 seq）→ page 2
         r = _client.get("/api/agents/coding/org/agseq1?seq=800&page=1&page_size=10")
         assert r.status_code == 200
         data = r.json()
@@ -255,7 +236,6 @@ class TestDetail:
         assert any(ev["seq"] == 800 for ev in data["recent_events"])
 
     def test_detail_seq_absent_backward_compatible(self, _client):
-        """不带 seq 时 highlight_seq=0、page 行为与现状一致"""
         _seed_agent_types()
         rk = "gitcode:org/agseq2"
         _seed_session(rk, "coding")
@@ -273,7 +253,6 @@ class TestDetail:
         assert len(data["recent_events"]) == 10
 
     def test_detail_seq_respects_keyword_filter(self, _client):
-        """seq 在 keyword 过滤结果内才重算页码，否则保持传入 page"""
         _seed_agent_types()
         rk = "gitcode:org/agseq3"
         _seed_session(rk, "coding")
@@ -286,21 +265,18 @@ class TestDetail:
                 c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
                           (rk, "a2a_event", "coding", f"other-{i}", "{}", "completed", 960 + i))
             db.commit()
-        # 过滤 target 后正好 6 条、page_size=5，最小 seq 950 落在第 2 页
         r = _client.get("/api/agents/coding/org/agseq3?keyword=target&seq=950&page=1&page_size=5")
         assert r.status_code == 200
         data = r.json()
         assert data["highlight_seq"] == 950
         assert data["events_page"] == 2
         assert any(ev["seq"] == 950 for ev in data["recent_events"])
-        # 不在过滤结果内的 seq → 不重算页码
         r2 = _client.get("/api/agents/coding/org/agseq3?keyword=target&seq=960&page=1&page_size=5")
         data2 = r2.json()
         assert data2["highlight_seq"] == 960
         assert data2["events_page"] == 1
 
     def test_detail_keyword_search_by_title(self, _client):
-        """keyword 搜索 title 字段"""
         _seed_agent_types()
         rk = "gitcode:org/agkw1"
         _seed_session(rk, "coding")
@@ -319,7 +295,6 @@ class TestDetail:
         assert data["recent_events"][0]["title"] == "fix login bug"
 
     def test_detail_keyword_search_by_seq(self, _client):
-        """keyword 搜索 seq 字段（数字模糊匹配）"""
         _seed_agent_types()
         rk = "gitcode:org/agkw2"
         _seed_session(rk, "coding")
@@ -337,7 +312,6 @@ class TestDetail:
         assert data["recent_events"][0]["seq"] == 400
 
     def test_detail_keyword_search_by_issue_id(self, _client):
-        """keyword 搜索 issue_id 字段"""
         _seed_agent_types()
         rk = "gitcode:org/agkw3"
         _seed_session(rk, "coding")
@@ -355,7 +329,6 @@ class TestDetail:
         assert data["recent_events"][0]["issue_id"] == "#127"
 
     def test_detail_keyword_search_combined_with_pagination(self, _client):
-        """搜索 + 分页组合：keyword 过滤后分页"""
         _seed_agent_types()
         rk = "gitcode:org/agkw4"
         _seed_session(rk, "coding")
@@ -373,13 +346,11 @@ class TestDetail:
         data = r.json()
         assert data["events_total"] == 8
         assert len(data["recent_events"]) == 5
-        # 第二页
         r2 = _client.get("/api/agents/coding/org/agkw4?keyword=search&page=2&page_size=5")
         data2 = r2.json()
         assert len(data2["recent_events"]) == 3
 
     def test_detail_keyword_no_result(self, _client):
-        """keyword 无匹配时返回空列表 + total=0"""
         _seed_agent_types()
         rk = "gitcode:org/agkw5"
         _seed_session(rk, "coding")
@@ -514,7 +485,6 @@ class TestUpdateConfig:
         assert row and row[0] == rid
 
     def test_vod_chat_bot_conflict_400(self, _client):
-        """A2 收尾：独占校验查 active 安装行——user 轨已占用的 app_id 不能绑 VOD。"""
         _seed_agent_types()
         from src.domains.runtime.im.engine_wiring import sync_installation
         assert sync_installation("user", owner_user_id=str(UID), app_id="cli_chatx", app_secret="s")
@@ -526,7 +496,6 @@ class TestUpdateConfig:
             _cleanup_inst("cli_chatx")
 
     def test_vod_success_adds_bot(self, _client):
-        """A2 M2：VOD 保存 IM 后不再经 BotManager 热加载，改为新表安装行 active。"""
         _seed_agent_types()
         app_id = "cli_vodx"
         try:
@@ -534,7 +503,6 @@ class TestUpdateConfig:
             assert r.status_code == 200, r.text
             row = _inst_row(app_id)
             assert row and row[0] == "active", f"应建出 active 安装行，实际={row}"
-            # secret 快照进 config，引擎扫描时无需再回查 legacy 表
             assert "sec" in (row[1] or ""), f"config 应含 app_secret 快照，实际={row[1]}"
         finally:
             _cleanup_inst(app_id)
@@ -572,7 +540,6 @@ class TestUpdateConfig:
             _cleanup_inst(app_id)
 
     def test_vod_unbind_clears_im_only(self, _client):
-        """Issue #294：VOD 解绑（im_unbind）→ IM 三字段清空 + 释放注册表 + 删群会话，引擎/技能保留。"""
         _seed_agent_types()
         rid = _seed_engine()
         app_id = "cli_vodub_%s" % uuid.uuid4().hex[:6]
@@ -587,7 +554,6 @@ class TestUpdateConfig:
         from src.domains.runtime.im.engine_wiring import revoke_installation, sync_installation
         assert sync_installation("repo", repo_key=rk, app_id=app_id, app_secret="sec")
         try:
-            # A2 M2：解绑不再经 BotManager 摘 bot，改为把新表安装行置 revoked
             r = _client.put("/api/agents/vod/org/agunb1", json={"im_unbind": True})
             assert r.status_code == 200, r.text
             assert r.json()["session_id"] == sid
@@ -599,7 +565,6 @@ class TestUpdateConfig:
                 conv = c.execute("SELECT COUNT(*) FROM vod_conversations WHERE agent_session_id=?", (sid,)).fetchone()[0]
             assert row[0] == rid and row[1] == 7, "解绑不应重置引擎/技能配置"
             assert conv == 0, "解绑后该仓库群会话应被清理"
-            # 解绑后同一凭证可重新绑定
             r2 = _client.put("/api/agents/vod/org/agunb1", json={"im_app_id": app_id, "im_app_secret": "sec"})
             assert r2.status_code == 200, r2.text
             row_inst2 = _inst_row(app_id)
@@ -614,7 +579,6 @@ class TestUpdateConfig:
             _cleanup_inst(app_id)
 
     def test_vod_plain_save_keeps_im(self, _client):
-        """Issue #294：不带 IM 字段/解绑标记的普通保存不得误清既有 IM 绑定。"""
         _seed_agent_types()
         _seed_engine()
         app_id = "cli_vodkeep_%s" % uuid.uuid4().hex[:6]

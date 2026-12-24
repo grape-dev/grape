@@ -1,22 +1,3 @@
-"""R2: admin kill endpoint — 归属/执行器预检、worker job 入队、成功后收敛、幂等。
-
-路由：POST /api/admin/global-workers/{provider_id}/sandboxes/{sandbox_id}/kill
-实现：src/domains/mgmt/admin/sandbox_providers.py::admin_global_sandbox_kill
-
-覆盖：
-1. 未知 Provider / 非全局 Provider（user scope 凭据）→ 404，且不建 worker job；
-2. 全局 Provider 但无在线执行器 → 409 NO_KILL_EXECUTOR，且不建 worker job；
-3. 有在线 Worker 但平台能力不匹配 → 409 NO_KILL_EXECUTOR，且不建 job；
-4. 正常路径：入队 job_type=kill_sandbox、payload_json.sandbox_id 正确；Worker 回报
-   succeeded(killed) 后响应透传 status，并在同一次请求内把台账收敛为 killed、
-   关联 running 任务收敛为 failed（sandbox_state/task_state/already）；
-5. 幂等：第二次 kill 仍 200，already=true，台账/任务不再改写；
-6. 箱不在 runtime 台账 → 404 SANDBOX_NOT_FOUND，且不建 job；
-7. 收敛抛异常 → kill 仍 200，带 converge_error，不把成功杀箱改成 5xx；
-8. Worker 回报 non-killed 时不触发收敛（字段为空、台账不动）。
-
-Worker 由测试内 stub 回报（不依赖真实 Worker/平台），但入队与收敛走真实 DB 路径。
-"""
 import json
 from datetime import datetime, timezone
 
@@ -75,7 +56,6 @@ def _seed_provider(pid: str, runtime_credential_id: int = 0):
 
 
 def _seed_worker(cred_id: int, platform: str):
-    """在线 sandbox Worker（global scope + 新鲜心跳），作为 Provider 的主执行器。"""
     now = datetime.now(timezone.utc).isoformat()
     with db_registry.cursor_for("runtime", write=True) as c:
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cred_id,))
@@ -89,7 +69,6 @@ def _seed_worker(cred_id: int, platform: str):
 
 def _seed_ledger(sandbox_id: str = SANDBOX, state: str = "running",
                  task_id: str = TASK, provider_id: str = P_OK):
-    """runtime 台账行（owner=runtime）；测试用 SQLite 具备可选终态列。"""
     now = datetime.now(timezone.utc).isoformat()
     with db_registry.cursor_for("runtime", write=True) as c:
         c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (sandbox_id,))
@@ -152,7 +131,6 @@ def client():
 
 
 def _fake_worker(monkeypatch, outcomes):
-    """stub run_sandbox_worker_job：真实入队 + 立即模拟 Worker 回报。"""
     import src.domains.mgmt.public as pub
 
     real_enqueue = pub.enqueue_sandbox_worker_job
@@ -161,7 +139,6 @@ def _fake_worker(monkeypatch, outcomes):
     def fake(provider_id, job_type, created_by="", timeout_sec=120,
              template_ref="", payload=None, *, pending_on_timeout=False,
              reply_wait_sec=None):
-        # A4：kill 端点会传 pending_on_timeout/reply_wait_sec；本 stub 直接给回执，走同步成功分支。
         assert pending_on_timeout is True
         job_id = real_enqueue(provider_id, job_type, created_by,
                               template_ref=template_ref, payload=payload)
@@ -198,7 +175,6 @@ def test_kill_unknown_provider_404_and_no_job(client):
 
 
 def test_kill_non_global_provider_404_and_no_job(client):
-    """Provider 绑定的是 user scope 凭据 = 无全局执行器归属 → 404，不建 job。"""
     _seed_worker(CRED_USER, "cubesandbox")
     with db_registry.cursor_for("runtime", write=True) as c:
         c.execute("UPDATE runtime_credentials SET scope='user', owner_name='alice' WHERE id=?",
@@ -212,7 +188,6 @@ def test_kill_non_global_provider_404_and_no_job(client):
 
 
 def test_kill_without_online_executor_409_and_no_job(client):
-    """全局 Provider 但没有任何绑定的在线 Worker → 入队前 409，不留 job（分支不变）。"""
     _seed_provider(P_NO_EXEC)
 
     r = client.post(f"/api/admin/global-workers/{P_NO_EXEC}/sandboxes/{SANDBOX}/kill")
@@ -224,7 +199,6 @@ def test_kill_without_online_executor_409_and_no_job(client):
 
 
 def test_kill_executor_capability_mismatch_409_and_no_job(client):
-    """在线 Worker 只支持 devbox，而 Provider 是 cubesandbox → 409，不留 job。"""
     _seed_worker(CRED_MISMATCH, "devbox")
     _seed_provider(P_MISMATCH, runtime_credential_id=CRED_MISMATCH)
 
@@ -280,7 +254,6 @@ def test_kill_enqueues_job_then_converges_ledger_and_task(client, monkeypatch):
 
 
 def test_kill_is_idempotent_and_second_call_reports_already(client, monkeypatch):
-    """第一次收敛；第二次 Worker 仍回报 killed，台账/任务不再改写 → already=true。"""
     _seed_worker(CRED_OK, "cubesandbox")
     _seed_provider(P_OK, runtime_credential_id=CRED_OK)
     _seed_ledger()
@@ -310,7 +283,6 @@ def test_kill_is_idempotent_and_second_call_reports_already(client, monkeypatch)
 
 
 def test_kill_unknown_sandbox_404_and_no_job(client):
-    """箱不在 runtime 台账 → 404 SANDBOX_NOT_FOUND，不建 job（与 runtime DELETE kill 同语义）。"""
     _seed_worker(CRED_OK, "cubesandbox")
     _seed_provider(P_OK, runtime_credential_id=CRED_OK)
 
@@ -322,7 +294,6 @@ def test_kill_unknown_sandbox_404_and_no_job(client):
 
 
 def test_kill_sandbox_owned_by_other_provider_404_and_no_job(client):
-    """URL provider 与台账归属不一致 → 404，不建 job（防止跨 provider 写终态）。"""
     _seed_worker(CRED_OK, "cubesandbox")
     _seed_provider(P_OK, runtime_credential_id=CRED_OK)
     _seed_ledger(provider_id="r2-kill-provider-other")
@@ -335,7 +306,6 @@ def test_kill_sandbox_owned_by_other_provider_404_and_no_job(client):
 
 
 def test_kill_returns_200_with_converge_error_when_converge_raises(client, monkeypatch):
-    """平台已杀（worker 回报 killed），收敛异常只降级为 converge_error，不得 5xx。"""
     _seed_worker(CRED_OK, "cubesandbox")
     _seed_provider(P_OK, runtime_credential_id=CRED_OK)
     _seed_ledger()
@@ -357,12 +327,10 @@ def test_kill_returns_200_with_converge_error_when_converge_raises(client, monke
     assert body["converge_error"] == "runtime ledger unavailable"
     assert body["sandbox_state"] == ""
     assert body["already"] is False
-    # kill job 本身成功落库；收敛失败不回滚 job。
     assert _job_rows(P_OK)[0][3] == "succeeded"
 
 
 def test_kill_non_killed_worker_result_skips_convergence(client, monkeypatch):
-    """Worker 回报 kill_failed → 不触发收敛，台账保持 running。"""
     _seed_worker(CRED_OK, "cubesandbox")
     _seed_provider(P_OK, runtime_credential_id=CRED_OK)
     _seed_ledger()

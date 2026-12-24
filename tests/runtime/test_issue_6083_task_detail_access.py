@@ -1,15 +1,3 @@
-"""Issue #6083：task detail / takeover-context 归属校验与 env_extra 脱敏。
-
-覆盖：
-1. 跨账号读取他人任务 → 404（与任务不存在同形，响应不含任务/凭据任何键）；
-2. 任务不存在 → 404 同一形态；
-3. 任务所属用户读取 → 200，env_extra 敏感键（GRAPEKEY/GRAPE_SESSION_TOKEN/
-   GRAFANAKEY）值为占位符，非敏感键保留；
-4. 仓库成员（非任务所属人）读取同仓任务 → 200（仓库成员可读）；
-5. 平台管理员读取 → 200（管理员兜底）；
-6. 同类明文面收口：`GET /api/runtime/issues/takeover-context` 同样做归属校验
-   （越权与不存在同形 404）并对解密后的 env_extra 脱敏，不再是绕过点。
-"""
 import json
 
 import pytest
@@ -164,7 +152,6 @@ class TestDetailAccessAllowed:
 
 
 class TestTakeoverContextAccessClosed:
-    """Issue #6083 Required：旧 takeover-context 端点不得成为同类未收口明文面。"""
 
     def test_cross_account_denied_same_shape_as_not_found(self, make_takeover_client):
         _insert_task("t6083-tk-cross", "u6083-alice", "alice", issue_id="#6083")
@@ -174,8 +161,6 @@ class TestTakeoverContextAccessClosed:
             make_takeover_client({"id": "u6083-bob", "username": "bob"}), "9999")
         assert denied.status_code == 404
         assert missing.status_code == 404
-        # 越权与空态同形同文：差异只允许是调用方自己传入的 issue_number 回显，
-        # 不能因「任务存在但不可见」而改变结构或 code。
         assert set(denied.json()) == set(missing.json())
         assert set(denied.json()["detail"]) == set(missing.json()["detail"])
         assert denied.json()["detail"]["code"] == missing.json()["detail"]["code"] == 404

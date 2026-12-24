@@ -1,29 +1,19 @@
-"""Issue #5443 — 跨流水线移交默认指令按目标场景 issue 节点技能自适应。
-
-覆盖：
-- 映射单元：开发类保留「确认 Spec」、复盘类改为「复核既有产出」、无法判定走兜底。
-- 需求中心 handoff_issue：目标场景 issue 节点技能决定 context 尾句。
-- webhook _cross_pipeline_handoff 空 context 兜底：复盘类不再预设 Spec；开发类保留。
-- 中英文 a2a_context 词条不再无条件断言「确认 Spec」。
-"""
 import asyncio
 import json
 import os
 from unittest.mock import patch
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-# 复用 tests/conftest.py 的共享测试库，避免自建 DEVOPS_DB_PATH 与 per-test env 重置
-# 形成 split-brain（session_manager.db 已绑一个库、断言读另一个库）。
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
-import pytest  # noqa: E402
+import pytest
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
-from src.domains.runtime.routes import issues as issues_mod  # noqa: E402
-from src.domains.runtime.routes import webhook as webhook_mod  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+from src.domains.runtime.routes import issues as issues_mod
+from src.domains.runtime.routes import webhook as webhook_mod
 from src.kernel.handoff_instruction import (
     classify_skill,
     issue_node_skill,
@@ -85,7 +75,6 @@ def _user():
     return {"id": 1, "username": "tester", "auth_type": "jwt"}
 
 
-# ===== 映射单测 =====
 
 def test_dev_skill_keeps_confirm_spec():
     out = resolve_issue_handoff_instruction(
@@ -107,7 +96,6 @@ def test_dev_skill_prefix_variant():
      "issue-advance", "issue"],
 )
 def test_existing_dev_skills_keep_confirm_spec(skill):
-    """既有 dev 类 issue 节点技能（configs/pipelines.json）不得回退为兜底。"""
     out = resolve_issue_handoff_instruction([{"id": "issue", "skill": skill}])
     assert out["kind"] == "dev"
     assert out["mentions_spec"] is True
@@ -143,7 +131,6 @@ def test_issue_node_skill_tag_fallback():
 
 
 def test_issue_node_skill_id_empty_falls_back_to_tag():
-    """id 节点 skill 为空时回退取 tag 节点 skill，而非直接走兜底。"""
     assert issue_node_skill([
         {"id": "issue", "skill": ""},
         {"tag": "issue", "skill": "iac-issue"},
@@ -161,7 +148,6 @@ def test_uncertain_skill_falls_back_not_confirm_spec():
     assert "确认 Spec" not in out["instruction"]
 
 
-# ===== 需求中心 handoff_issue 路径 =====
 
 def _run_handoff(monkeypatch, issue_id, target_scene_id):
     captured = {}
@@ -205,7 +191,6 @@ def test_handoff_issue_dev_skill_context(monkeypatch):
     assert "确认 Spec" in captured["payload"]["context"]
 
 
-# ===== webhook 空 context 兜底路径 =====
 
 def _capture_handoff(monkeypatch, issue_number, scene_id, carried):
     calls = []
@@ -278,7 +263,6 @@ def _clear_runtime_events():
 
 
 def test_reentry_reuses_adaptive_tail(monkeypatch):
-    """续跑/重入：复用持久化 carried_context 重新生成 context 时继承新尾句。"""
     from src.api.session_store import get_carried_context
 
     _set_issue(6004)
@@ -299,7 +283,6 @@ def test_reentry_reuses_adaptive_tail(monkeypatch):
     assert "复核确认既有产出/结论" in ctx
 
 
-# ===== i18n 词条 =====
 
 def test_i18n_a2a_context_not_unconditional_confirm_spec():
     zh = json.load(open(os.path.join(
@@ -316,7 +299,6 @@ def test_i18n_a2a_context_not_unconditional_confirm_spec():
     assert "target scene node semantics" in en_ctx
 
 
-# ===== Issue #7085：目标场景显式模板（默认 / 案例测评类）+ 幂等键剥离 =====
 
 from src.kernel.a2a_context import a2a_context_key
 from src.kernel.handoff_instruction import (
@@ -351,7 +333,6 @@ def test_case_eval_declared_on_issue_node():
 
 
 def test_other_node_evaluation_type_ignored():
-    """只有 issue 节点的评测声明决定尾句，coding 等节点不得改写。"""
     out = resolve_issue_handoff_instruction(
         [{"id": "coding", "skill": "coding-cli", "evaluation_type": "case_eval"},
          {"id": "issue", "skill": "issue-cli"}])
@@ -367,7 +348,6 @@ def test_explicit_default_template_overrides_eval_type():
 
 
 def test_scene_default_override_beats_issue_node():
-    """场景显式 default 优先于 issue 节点的案例测评声明。"""
     out = resolve_issue_handoff_instruction(
         [{"id": "issue", "skill": "issue-cli", "evaluation_type": "case_eval"}],
         {"a2a_tail_template": "default"})
@@ -382,7 +362,6 @@ def test_undeclared_scene_keeps_default_template():
 
 
 def test_context_key_stable_across_tail_templates():
-    """同一业务正文换模板后去重键不变（模板段不参与摘要）。"""
     body = "用户在需求中心发起跨流水线移交（Issue #7001）：目标场景 target-review，"
     keys = {
         a2a_context_key("", body + template)
@@ -416,18 +395,12 @@ def test_handoff_issue_case_eval_scene_context(monkeypatch):
 
 
 def test_strip_instruction_tail_removes_dev_spec_reference():
-    """开发类尾句前的 Spec 参考片段随尾句一起剥离（换模板后正文不残留该行）。"""
     body = "跨流水线接续：来源 Issue #7002，目标场景 target-x，评级 ready。"
     dev = body + "Spec 参考: spec-v9。" + "请快速复核后流转至 issue 确认 Spec。"
     assert strip_instruction_tail(dev) == body
 
 
 def test_webhook_context_key_independent_of_target_template(monkeypatch):
-    """同一 webhook 兜底正文在同一目标场景切换模板后去重键相等。
-
-    开发类模板在尾句前插入「Spec 参考」，案例测评类不插入；若该片段留在业务正文，
-    默认模板与案例测评模板会得到不同的 a2a_context_key（同源交办被去重键区分）。
-    """
     _set_issue(7003)
     _set_scene("target-switch-7085", [
         {"id": "vod", "skill": "vod-skill"},

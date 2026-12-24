@@ -1,22 +1,3 @@
-/*
- * Issue #3812：会话失效后事件详情页 / Autopilot 日志仍高频轮询并静默 401 的行为回归。
- *
- * 运行：node tests/js/test_issue_3812_session_poller.js
- *
- * 验证点：
- *   1. pollGuard.degradeIntervalFor：降频步长按 base 成比例（5s→15s），显式值优先；
- *   2. pollGuard.createSessionPoller：
- *      - 未 start 不挂表；start 后订阅会话事件；先清后挂（重复 start 不双跑）；
- *      - 401 / 会话已失效 → 停机 + onSessionExpired（幂等）；401 后不再 tick；
- *      - 非 401 连续 3 次失败 → 降频，任一成功即复位常规节奏；
- *      - grape:session-expired 事件驱动停机；grape:session-restored 只在跳变时回调；
- *      - dispose 退订并清表（之后派发事件不再回调）；
- *   3. api.js：新增 grape:session-restored 广播（仅失效→恢复跳变）、「无 token 直接抛错」
- *      分支补发失效信号；
- *   4. EventView.vue / AutopilotView.vue：接入 createSessionPoller、无裸 setInterval、
- *      会话横幅 + 重新登录入口、失效态停机与卸载退订；
- *   5. 看板既有 #3734 契约不回退（IssuesView 仍走 pollGuard 决策）。
- */
 const assert = require('assert')
 const path = require('path')
 const fs = require('fs')
@@ -44,7 +25,6 @@ function sleep(ms) {
     setTimeout(r, ms)
   })
 }
-// 假 window：只实现事件订阅面（单测里绝不碰 DOM）
 function makeWin() {
   const listeners = {}
   return {
@@ -74,7 +54,6 @@ function makeWin() {
   fs.writeFileSync(tmpFile, source)
   const mod = await import('file://' + tmpFile)
 
-  // ---- 1. 降频步长 ----
   ok(typeof mod.createSessionPoller === 'function', '导出 createSessionPoller')
   ok(mod.SESSION_EXPIRED_EVENT === 'grape:session-expired', '失效事件名与 #3734 一致')
   ok(mod.SESSION_RESTORED_EVENT === 'grape:session-restored', '新导出恢复事件名')
@@ -83,7 +62,6 @@ function makeWin() {
   ok(mod.degradeIntervalFor(3000, 10000) === 10000, '3s 日志轮询降频 10s')
   ok(mod.degradeIntervalFor(30000) === 90000, '缺省三倍放大（30s→90s）')
 
-  // ---- 2. 轮询器：挂表 / 先清后挂 / 401 停机 ----
   let ticks = 0
   let expiredCb = 0
   let restoredCb = 0
@@ -111,7 +89,7 @@ function makeWin() {
   await sleep(40)
   ok(ticks >= 3, '定时器按 base 周期触发 tick')
   const before = ticks
-  p.start() // 重复 start 必须「先清后挂」，不得出现双定时器
+  p.start()
   await sleep(40)
   ok(ticks - before <= 14, '重复 start 不产生双跑定时器（实际增量 ' + (ticks - before) + '）')
   ok(p.noteError({ status: 401 }) === 'stop', '401 → stop')
@@ -128,7 +106,6 @@ function makeWin() {
   ok(win.count('grape:session-expired') === 0, 'dispose 退订失效事件')
   ok(win.count('grape:session-restored') === 0, 'dispose 退订恢复事件')
 
-  // ---- 3. 非 401 连续失败降频 / 成功复位 ----
   const win2 = makeWin()
   const p2 = mod.createSessionPoller({
     intervalMs: 5,
@@ -148,7 +125,6 @@ function makeWin() {
   ok(p2.failureCount() === 0, '成功清零失败计数')
   p2.dispose()
 
-  // ---- 4. 会话事件驱动：失效 → 停机；恢复 → 仅跳变回调 ----
   const win3 = makeWin()
   let t3 = 0
   let ev3 = 0
@@ -184,14 +160,12 @@ function makeWin() {
   ok(rs3 === 1, '无失效态时不重复触发恢复回调（只看跳变）')
   p3.dispose()
 
-  // ---- 5. subscribe:false 不订阅（视图自己挂桥时用）----
   const win4 = makeWin()
   const p4 = mod.createSessionPoller({ intervalMs: 5, subscribe: false, tick: function () {}, window: win4 })
   p4.start()
   ok(win4.count('grape:session-expired') === 0, 'subscribe:false 不订阅事件')
   p4.dispose()
 
-  // ---- 6. api.js：恢复广播 + 无 token 补发失效信号 ----
   const api = fs.readFileSync(API, 'utf8')
   ok(/grape:session-restored/.test(api), 'api.js 广播会话恢复事件')
   ok(
@@ -208,7 +182,6 @@ function makeWin() {
     '无 token 直接抛错分支补发失效信号（#3812 第 3 项）'
   )
 
-  // ---- 7. EventView.vue 接线 ----
   const ev = fs.readFileSync(EVENT_VIEW, 'utf8')
   ok(/import \{ createSessionPoller \} from '\.\.\/lib\/pollGuard\.js'/.test(ev), '事件页引入 createSessionPoller')
   ok(!/\bsetInterval\(/.test(ev), '事件页不再有裸 setInterval（详情 5s / 日志 5s 全走封装）')
@@ -239,7 +212,6 @@ function makeWin() {
   )
   ok(/'tasks\.board\.' \+ key/.test(ev), '文案取 tasks.board.* 语言包键')
 
-  // ---- 8. AutopilotView.vue 接线 ----
   const ap = fs.readFileSync(AUTOPILOT_VIEW, 'utf8')
   ok(
     /import \{ createSessionPoller \} from '\.\.\/lib\/pollGuard\.js'/.test(ap),
@@ -267,7 +239,6 @@ function makeWin() {
   ok(/logDlgPoller\.dispose\(\)/.test(ap), '卸载时 dispose 弹窗轮询器')
   ok(/tb\('session_expired'\)/.test(ap) && /tb\('relogin'\)/.test(ap), '横幅复用看板文案键（不新增中文）')
 
-  // ---- 9. #3734 契约不回退 ----
   const issues = fs.readFileSync(ISSUES_VIEW, 'utf8')
   ok(/from '\.\.\/lib\/pollGuard\.js'/.test(issues), '看板仍复用 pollGuard')
   ok(/nextPollAction\(/.test(issues), '看板仍用 nextPollAction 决策')

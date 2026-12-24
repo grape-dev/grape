@@ -1,17 +1,3 @@
-"""Issue #3865：runtime 侧 runtime 域表（issue/events）读取必须走域连接原语。
-
-三库拓扑下 mgmt 主库没有 runtime 域表，直连 ``session_manager.db`` 必 1146：
-- ``collect_knowledge_files`` 第 4 步 org-context 快照静默丢失（.org-context/ 不进知识）；
-- A2A 去重/取消门禁异常即 fail-open（``return 0`` / 继续派发），且用户与运维无感知；
-- 跨仓 issue 存在性/来源映射查询同类。
-
-本用例锁四件事：
-1. 上述读取走 runtime 域游标（三库）；单库拓扑仍回落进程库（零回归）；
-2. 读取失败可见：``meta["context_degraded"]=org_snapshot``、
-   响应 ``detail.dedup_unavailable`` / ``detail.cancel_check_unavailable``；
-3. 门禁失败仍 fail-open 派发（不因 DB 抖动全量阻断 A2A），只是「可见」；
-4. 读点不再裸用 ``session_manager.db``（静态守门）。
-"""
 import inspect
 import json
 from contextlib import contextmanager
@@ -29,7 +15,6 @@ _ERR_1146 = ("(1146, \"Table 'grape_prod_mgmt.issue' doesn't exist\")")
 
 
 class _FakeCursor:
-    """最小域游标桩：记录 SQL，可注入异常，可断言是否关闭。"""
 
     def __init__(self, rows=None, exc=None):
         self.rows = list(rows or [])
@@ -62,7 +47,6 @@ class _FakeConn:
 
 
 def _install_runtime_domain(monkeypatch, cur):
-    """模拟三库拓扑：runtime 域有自有 DSN，cursor_for 拿到注入的假连接。"""
     monkeypatch.setenv("GRAPE_DSN_RUNTIME", RUNTIME_DSN)
     monkeypatch.delenv("GRAPE_PROCESS_ROLE", raising=False)
     monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
@@ -77,7 +61,6 @@ def runtime_domain(monkeypatch):
 
 
 def _blank_sources(monkeypatch):
-    """隔离知识三源的 IO：只验证 org-context 第 4 步。"""
     from src.domains.mgmt import public as mgmt_public
 
     monkeypatch.setattr(svc, "load_project_info_with_obs", lambda *a, **k: ({}, {}))
@@ -87,7 +70,6 @@ def _blank_sources(monkeypatch):
                         lambda sid: ({"org-context/rules.md": "# 组织硬规则"}, {}))
 
 
-# ── A. org-context 快照：三库下走 domain，成功注入 .org-context/ ──────────────
 
 
 def test_collect_knowledge_files_reads_org_snapshot_from_runtime_domain(
@@ -105,7 +87,6 @@ def test_collect_knowledge_files_reads_org_snapshot_from_runtime_domain(
     assert "context_degraded" not in out["meta"]
 
 
-# ── B. org-context 快照：域读失败 → meta 可见 context_degraded ────────────────
 
 
 def test_collect_knowledge_files_marks_context_degraded(runtime_domain, monkeypatch, caplog):
@@ -119,11 +100,9 @@ def test_collect_knowledge_files_marks_context_degraded(runtime_domain, monkeypa
     assert "org-context/rules.md" not in out["knowledge"]
     logs = caplog.text
     assert "org-context" in logs and "degraded" in logs
-    # 旧静默文案必须消失（Loki 验收：|= "collect org-context snapshot failed" 归零）
     assert "collect org-context snapshot failed" not in logs
 
 
-# ── C. 单库拓扑零回归：无自有 DSN → 仍读进程库并注入 ─────────────────────────
 
 
 def test_collect_knowledge_files_single_db_falls_back_to_process_db(monkeypatch):
@@ -150,7 +129,6 @@ def test_collect_knowledge_files_single_db_falls_back_to_process_db(monkeypatch)
 
 
 def test_collect_knowledge_files_surfaces_missing_snapshot_files(monkeypatch):
-    """manifest 中已声明但正文读不到的条目 → meta.context_missing，不静默丢弃。"""
     from src.domains.mgmt import public as mgmt_public
 
     monkeypatch.setenv("GRAPE_DOMAIN_LIB", "0")
@@ -178,7 +156,6 @@ def test_collect_knowledge_files_surfaces_missing_snapshot_files(monkeypatch):
             db.commit()
 
 
-# ── D. A2A 去重门禁：三库下查 domain；异常 → dedup_unavailable（仍 fail-open）──
 
 
 def test_active_event_dedup_reads_runtime_domain(runtime_domain):
@@ -219,7 +196,6 @@ def test_active_event_seqs_degrades_visibly(runtime_domain):
     assert flags["dedup_unavailable"] is True, "空集合 ≠ 无阻塞，必须带同源标记"
 
 
-# ── E. 取消态门禁：domain 读；异常 → cancel_check_unavailable ────────────────
 
 
 def test_cancel_check_reads_runtime_domain(runtime_domain):
@@ -249,7 +225,6 @@ def test_cancel_check_degrades_visibly(runtime_domain, caplog):
     assert "cancelled check failed" not in logs
 
 
-# ── F. 跨仓 issue 存在性：domain 读；失败返回 False 且日志结构化 ──────────────
 
 
 def test_issue_exists_in_db_reads_runtime_domain(runtime_domain):
@@ -263,19 +238,12 @@ def test_issue_exists_in_db_degrades_with_structured_log(runtime_domain, caplog)
     runtime_domain(_FakeCursor(exc=RuntimeError(_ERR_1146)))
     with caplog.at_level("WARNING"):
         assert wh._issue_exists_in_db(REPO_KEY, 5) is False
-    # 保留原「未命中 → 外呼 VCS」语义，但必须给出 route/pid/host 定位字段
     assert "route=" in caplog.text and "target_db=runtime" in caplog.text
 
 
-# ── G. 降级标记必须落到响应体（detail），dict / JSONResponse 两种形态 ────────
 
 
 def test_duplicate_a2a_original_refs_reads_runtime_domain(runtime_domain):
-    """Required（QA R2）：duplicate_a2a 拦截的 original_event 回查同病收口。
-
-    `_duplicate_a2a_original_refs` 用 session_manager.db 读 events（runtime 域表），
-    三库下必 1146 → agent/status/created_at 静默为空，违反 #729 引用契约。
-    """
     cur = runtime_domain(_FakeCursor(rows=[("coding", "running", "#5", "2026-11-23 10:00:00")]))
 
     evt = wh._duplicate_a2a_original_refs(REPO_KEY, 42)
@@ -290,7 +258,6 @@ def test_duplicate_a2a_original_refs_reads_runtime_domain(runtime_domain):
 
 
 def test_duplicate_a2a_original_refs_degrades_visibly(runtime_domain, caplog):
-    """域读失败 → unavailable 引用标注仍生成（拦截响应不阻断），日志含定位字段。"""
     runtime_domain(_FakeCursor(exc=RuntimeError(_ERR_1146)))
 
     with caplog.at_level("WARNING"):
@@ -302,13 +269,6 @@ def test_duplicate_a2a_original_refs_degrades_visibly(runtime_domain, caplog):
 
 
 def test_stamp_degraded_json_response_content_length_matches_body():
-    """Critical（QA R2）：重建 JSONResponse 时复制旧 content-length 会被 uvicorn 拒收。
-
-    降级标记使 body 变长，而旧头仍是替换前的长度 → 服务端
-    `RuntimeError: Response content longer than Content-Length`，客户端收到截断
-    JSON。重建时必须剔除实体头（content-length/content-type），让 Starlette 按新
-    body 重算。
-    """
     resp = wh._a2a_skip_response("duplicate_a2a", agent="coding", source_seq=0,
                                  detail={"existing_seq": 9})
     stamped = wh._a2a_stamp_degraded(
@@ -319,7 +279,6 @@ def test_stamp_degraded_json_response_content_length_matches_body():
         f"content-length({headers['content-length']}) 必须等于新 body 长度"
         f"({len(stamped.body)})，否则响应被 uvicorn 截断")
     assert headers["content-type"] == "application/json"
-    # 非实体头（自定义追踪头）必须透传，不能因重建丢失
     import io
     import json as _json
     from fastapi.responses import JSONResponse as _JR
@@ -353,11 +312,9 @@ def test_stamp_degraded_into_dict_and_json_response():
     assert noop is plain, "无降级时不得改写响应对象"
 
 
-# ── H. 端点级：门禁失败仍派发成功，且 detail 同时带两条降级标记 ──────────────
 
 
 def _selective_runtime_cursor(needles):
-    """cursor_for("runtime") 替身：命中 needles 的查询抛 1146，其余走进程库。"""
 
     class _Proxy:
         def __init__(self, cur):
@@ -427,8 +384,6 @@ class TestA2AGateDegradeEndpoint:
             ("event_type='a2a_event' AND status IN ('running','dispatched')",
              "AND status='cancelled' LIMIT 1")))
         try:
-            # 允许 A2A 入口走到派发：鉴权/agent 启用/场景节点/派发均用桩绕过，
-            # 只保留「两条门禁读取失败」这一个变量。
             import src.api.session_store as session_store
             monkeypatch.setattr(webhook_mod, "_authorize_a2a", lambda *a, **k: {
                 "user_id": 0, "username": "tester", "session_key": ""})
@@ -453,11 +408,9 @@ class TestA2AGateDegradeEndpoint:
         detail = data.get("detail") or {}
         assert detail.get("cancel_check_unavailable") is True, data
         assert detail.get("dedup_unavailable") is True, data
-        # PR #2002 R2 Optional：拓扑标签只进日志，响应 detail 不外泄
         assert "runtime_domain_route" not in detail, data
 
     def _degraded_client(self, monkeypatch, *, stubs=None):
-        """带「去重门禁降级」环境的 TestClient + 公共桩（分支覆盖用例共用）。"""
         import os
 
         from fastapi.testclient import TestClient
@@ -469,8 +422,6 @@ class TestA2AGateDegradeEndpoint:
         app = FastAPI()
         app.include_router(webhook_mod.router)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
-        # 去重/取消门禁查询恒失败（dedup_unavailable / cancel_check_unavailable 必置位）；
-        # 其余 runtime 域读放行。
         monkeypatch.setattr(db_registry, "cursor_for", _selective_runtime_cursor(
             ("event_type='a2a_event' AND status IN ('running','dispatched')",
              "AND status='cancelled' LIMIT 1")))
@@ -487,7 +438,6 @@ class TestA2AGateDegradeEndpoint:
         return TestClient(app)
 
     def test_degraded_flags_reach_idempotent_hit_branch(self, monkeypatch):
-        """幂等命中（200 + idempotent）分支必须带降级标记（PR #2002 R2 Required）。"""
         client = self._degraded_client(monkeypatch)
         with db_lock:
             c = db.cursor()
@@ -509,13 +459,10 @@ class TestA2AGateDegradeEndpoint:
         data = resp.json()
         assert data.get("idempotent") is True, data
         detail = data.get("detail") or {}
-        # 幂等命中在去重门禁之前返回，标记来自已执行的取消门禁；任一降级标记
-        # 丢失都说明该分支绕过了 stamp（QA R2 的「统一出口」要求）。
         assert detail.get("cancel_check_unavailable") is True, data
         assert "runtime_domain_route" not in detail, data
 
     def test_degraded_flags_reach_agent_disabled_403(self, monkeypatch):
-        """agent disabled（403）分支必须带降级标记（PR #2002 R2 Required）。"""
         import src.api.session_store as session_store
         def _throw_not_reached(*a, **k):
             raise AssertionError("disabled 分支不应走到派发")
@@ -534,7 +481,6 @@ class TestA2AGateDegradeEndpoint:
         assert detail.get("cancel_check_unavailable") is True, "403 分支不得丢降级标记: " + resp.text
 
     def test_degraded_flags_reach_not_in_scene_409(self, monkeypatch):
-        """not_in_scene（409）分支必须带降级标记（PR #2002 R2 Required）。"""
         client = self._degraded_client(monkeypatch, stubs={
             "_scene_node_check": lambda *a, **k: {
                 "in_scene": False, "scene_id": "scene-x", "nodes": []}})
@@ -550,7 +496,6 @@ class TestA2AGateDegradeEndpoint:
         assert detail.get("cancel_check_unavailable") is True, "409 分支不得丢降级标记: " + resp.text
 
     def test_degraded_flags_reach_event_store_failed_500(self, monkeypatch):
-        """事件落库失败（500 早退）分支必须带降级标记（PR #2002 R2 Required）。"""
         def _no_event(*a, **k):
             return 0
         def _throw_not_reached(*a, **k):
@@ -573,7 +518,6 @@ class TestA2AGateDegradeEndpoint:
         assert detail.get("dedup_unavailable") is True, resp.text
 
     def test_degraded_flags_reach_processing_failed_500(self, monkeypatch):
-        """应用层异常（500 留痕早退）分支必须带降级标记（PR #2002 R2 Required）。"""
         def _boom(*a, **k):
             raise RuntimeError("seeded processing failure")
         client = self._degraded_client(monkeypatch, stubs={
@@ -590,7 +534,6 @@ class TestA2AGateDegradeEndpoint:
         assert detail.get("cancel_check_unavailable") is True, "异常早退分支不得丢降级标记: " + resp.text
 
 
-# ── I. 静态守门：读点内不得再裸用 session_manager ────────────────────────────
 
 
 @pytest.mark.parametrize("mod,names", [

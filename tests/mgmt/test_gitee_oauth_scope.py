@@ -1,4 +1,3 @@
-"""Gitee OAuth scope 必须覆盖仓库托管所需权限。"""
 
 import json
 from pathlib import Path

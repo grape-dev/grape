@@ -1,9 +1,3 @@
-/* app.js 加载冒烟：证明 IIFE 能在最小沙箱里跑完并挂出 window.app。
- *
- * 回归背景：PR #1377 复审只做了 `node --check`（语法过），但 app.js 的返回对象引用了
- * 已删除的 `search` 函数 → IIFE 求值时 ReferenceError，window.app 永不出现，整个壳空白。
- * 语法检查抓不到未定义标识符，故本用例真跑一遍加载。
- */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');

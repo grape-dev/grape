@@ -1,6 +1,6 @@
 <template>
   <section class="ap-page">
-    <!-- 列表：Apple 设置式分组列表，一行一个渠道 -->
+    
     <template v-if="!current">
       <p class="ap-sub">
         {{ t('page.channels_list_sub') }}
@@ -27,7 +27,7 @@
       <p v-if="error" class="ap-err">{{ error }}</p>
     </template>
 
-    <!-- 详情 -->
+    
     <template v-else>
       <div class="ap-back" @click="back()"><span class="ap-chev-l">‹</span> {{ t('page.back') }}</div>
       <div class="ap-detail-hd">
@@ -94,16 +94,15 @@ import AGPill from '../components/ui/AGPill.vue'
 
 const props = defineProps({ api: { type: Function, required: true } })
 
-// i18n：与 AdminView 同源（admin.* 命名空间），缺键回落到接口 docs
 const langVer = ref(0)
-try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) { /* 忽略 */ }
+try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) {  }
 
 function t(key, fallback = '') {
   void langVer.value
   try {
     const v = window.I18N && window.I18N.t('admin.' + key)
     if (v && v !== 'admin.' + key) return v
-  } catch (e) { /* 忽略 */ }
+  } catch (e) {  }
   return fallback
 }
 
@@ -115,7 +114,6 @@ const docs = ref({})
 const edit = reactive({})
 const loading = ref(true)
 const error = ref('')
-// 列表 → 详情：选中渠道的 provider key（null = 列表视图）
 const selected = ref(null)
 const current = computed(() => channels.value.find((c) => c.provider === selected.value) || null)
 
@@ -129,8 +127,6 @@ function open(c) {
 }
 
 function docRow(field) {
-  // enabled 的语义在两个页面已经分叉（渠道=能否登录 / 平台=用户面是否显示），
-  // 不能用同一份说明：field.enabled 是渠道口径，平台页用 field.enabled_platform。
   const key = field === 'enabled' ? 'enabled_channel' : field
   const d = docs.value[field] || {}
   return {
@@ -190,10 +186,7 @@ async function saveCred(c) {
   }
 }
 
-// 品牌图标：/static/img/<provider>.svg 存在就用真图（gitcode/github 已有，gitee/gitlab/huawei 本轮补）；
-// 没有的品牌不硬凑——回退到空，让标题文字兜底，避免出现"图标错位"的假 logo。
 const LOGO_KNOWN = new Set(['gitcode', 'github', 'gitee', 'gitlab', 'huawei'])
-// v=2：图标内容换过（gitee/huawei 改为与登录页同一枚），带上版本查询串避免浏览器用旧缓存
 function logoFor(provider) {
   return LOGO_KNOWN.has(provider) ? `/static/img/${provider}.svg?v=3` : ''
 }
@@ -206,7 +199,6 @@ onMounted(async () => { await load() })
 </script>
 
 <style scoped>
-/* Apple 设置式分组列表：灰底页面 + 白色内嵌组 + 细分割线 + 右侧 chevron */
 .ap-page { max-width: 880px; }
 .ap-detail-hd { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600; color: #1d1d1f; margin: 2px 0 6px; }
 .ap-h1 { display: flex; align-items: center; gap: 8px; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; color: #1d1d1f; margin: 4px 0 6px; }

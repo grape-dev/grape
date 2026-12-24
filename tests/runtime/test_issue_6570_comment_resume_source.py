@@ -1,18 +1,3 @@
-"""Issue #6570: GitCode Note Hook 评论恢复断链（编号解析漏读 issue.iid + 阶段未回落 owner）。
-
-真实 GitCode Note Hook 载荷里 issue 号只在 ``issue.iid``：
-``object_attributes.iid/number/noteable_iid`` 与 ``issue.number`` 全为空。
-旧实现手写字段链只回落到 ``payload["issue"]["number"]`` → 读成空串 →
-/ done /cancel /resume 与「澄清回复自动恢复」整段静默跳过 → 按 stage 路由 no route 跳过。
-即使读对编号，恢复只翻 status 而阶段仍停在 ``awaiting_input``，
-``_STAGE_EVENT_AGENT_MAP`` 没有该列 → 评论仍然唤不醒等待态单子。
-
-覆盖：
-- ``_comment_issue_ident`` 单一口径（GitCode issue.iid / GitHub issue.number / PR 讨论不误判）；
-- ``_resume_issue_waiting`` 从 ``stage=awaiting_input`` 恢复后阶段回落到 owner；
-- pending_review 审核点回落行为不变（回归）；
-- run_pipeline 端到端：真实 GitCode Note Hook 载荷能把等待态单子恢复成 processing 且阶段回到 vod。
-"""
 import json
 import sqlite3
 import sys
@@ -97,10 +82,8 @@ def _status(num=NUM):
             (RK, num)).fetchone()
 
 
-# ---------- 编号解析：单一口径 ----------
 
 def _gitcode_note_payload(num=NUM, note="重新派发"):
-    """真实 GitCode Note Hook 形态：编号只在 issue.iid。"""
     return {
         "object_kind": "note",
         "event_type": "note",
@@ -152,7 +135,6 @@ def test_comment_issue_ident_does_not_treat_pr_note_as_issue():
 
 
 def test_old_handrolled_chain_would_have_missed_gitcode_payload():
-    """守护点：旧手写链对该载荷读空（证明新用例确实覆盖真实形态而不是自造字段）。"""
     p = _gitcode_note_payload()
     _oa = p["object_attributes"]
     legacy = str(_oa.get("iid") or _oa.get("number") or _oa.get("noteable_iid")
@@ -160,7 +142,6 @@ def test_old_handrolled_chain_would_have_missed_gitcode_payload():
     assert legacy == ""
 
 
-# ---------- 恢复：阶段必须回落 owner ----------
 
 def test_resume_from_awaiting_input_stage_returns_to_owner():
     _seed(status="awaiting_input", stage="awaiting_input", owner_agent="vod")
@@ -194,7 +175,6 @@ def test_resume_preserve_review_ignores_pending_review():
     assert st[1] == "pending_review", st
 
 
-# ---------- 端到端：真实 GitCode 评论恢复等待态 ----------
 
 def _run_pipeline(payload, replay=False):
     return ep.run_pipeline(

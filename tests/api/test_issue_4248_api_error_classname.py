@@ -1,11 +1,3 @@
-"""Issue #4248：全局兜底 API error 日志必须带异常类名，且装配链只有一份实现。
-
-空异常串（如 ClientDisconnect）此前只打印空白，排障无法区分异常类型。
-
-测试按**真实入口装配链**断言：`build_app(...)` 之后再调
-`install_exception_handlers(app)`（`main.py` / `grape_server.py` 即在其后补这一步），
-因此能覆盖「同一 Exception key 被二次注册覆盖」的缺陷形态。
-"""
 import logging
 
 from starlette.requests import ClientDisconnect
@@ -15,7 +7,6 @@ _LOG = "devops-bot"
 
 
 def _assembled_app(route, exc):
-    """按真实入口装配链建 app：build_app 注册 → 入口再调 install_exception_handlers。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.api.server_common import build_app
 
@@ -30,7 +21,6 @@ def _assembled_app(route, exc):
 
 
 def test_build_app_registers_the_single_source_handler():
-    """build_app 生效的就是 exception_handlers 里那份唯一实现。"""
     from src.api.server_common import build_app
 
     app = build_app("issue-4248-test", "0.0")
@@ -39,7 +29,6 @@ def test_build_app_registers_the_single_source_handler():
 
 
 def test_entrypoint_reinstall_is_idempotent_and_does_not_override():
-    """入口在 build_app 之后重复装配不得覆盖已注册的 handler。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.api.server_common import build_app
 
@@ -50,7 +39,6 @@ def test_entrypoint_reinstall_is_idempotent_and_does_not_override():
 
 
 def test_api_error_log_contains_exception_class(caplog):
-    """真故障：500 保持不变，日志补异常类名。"""
     app = _assembled_app("/issue4248-boom", ValueError())
     client = TestClient(app, raise_server_exceptions=False)
 
@@ -65,7 +53,6 @@ def test_api_error_log_contains_exception_class(caplog):
 
 
 def test_client_disconnect_degrades_to_499_info(caplog):
-    """客户端断开：降级 499 + info，不落 500 API error。"""
     app = _assembled_app("/issue4248-disconnect", ClientDisconnect())
     client = TestClient(app, raise_server_exceptions=False)
 

@@ -1,10 +1,3 @@
-"""Issue #227: 场景编辑页引擎选择弹窗三个 bug 修复测试
-
-验证点：
-1. 后端 agent_engines 返回完整引擎列表（含 offline 状态）
-2. 后端 agent_engines 对 runtime_id 去重
-3. 搜索 hay 不包含 device/cred_name（前端逻辑由 JS 测试覆盖）
-"""
 import os
 import datetime
 
@@ -131,10 +124,8 @@ def _clean_engines():
 
 
 class TestAgentEnginesReturnsAllStatuses:
-    """Issue #227: agent_engines 必须返回全部引擎（含 offline/about_to_gc）。"""
 
     def test_offline_engine_included(self):
-        """offline 引擎应出现在 agent_engines 响应中。"""
         cid = _mk_cred("c227-off", scope="global")
         online_eng = _mk_engine("opencode-online", credential_id=cid, status="online",
                                  tags=["coding", "all"])
@@ -154,7 +145,6 @@ class TestAgentEnginesReturnsAllStatuses:
         assert statuses[offline_eng] in ("offline", "about_to_gc")
 
     def test_about_to_gc_engine_included(self):
-        """about_to_gc 引擎应出现在 agent_engines 响应中。"""
         cid = _mk_cred("c227-gc", scope="global")
         gc_eng = _mk_engine("opencode-gc", credential_id=cid, status="offline",
                              tags=["coding"],
@@ -167,7 +157,6 @@ class TestAgentEnginesReturnsAllStatuses:
         assert gc_eng in ids
 
     def test_all_five_agent_types_have_engine_lists(self):
-        """所有 5 个 agent_type 都应有 agent_engines 条目（即使为空列表）。"""
         cid = _mk_cred("c227-types", scope="global")
         _mk_engine("opencode-types", credential_id=cid, status="online", tags=["all"])
         r = client.get("/api/dashboard/org/test227", headers=_headers)
@@ -179,10 +168,8 @@ class TestAgentEnginesReturnsAllStatuses:
 
 
 class TestAgentEnginesDedup:
-    """Issue #227: agent_engines 应对 runtime_id 去重，防止跨 scope 重复。"""
 
     def test_no_duplicate_runtime_ids(self):
-        """同一 runtime_id 不应在 agent_engines 列表中重复出现。"""
         cid = _mk_cred("c227-dedup", scope="global", owner_name="test227")
         eng = _mk_engine("opencode-dedup", credential_id=cid, status="online", tags=["coding"])
         r = client.get("/api/dashboard/org/test227", headers=_headers)
@@ -194,14 +181,8 @@ class TestAgentEnginesDedup:
 
 
 class TestSearchHayFields:
-    """Issue #227: 搜索 hay 不应包含 device/cred_name。
-
-    验证后端返回的 engine 数据结构中 device/cred_name 字段仍存在（供展示），
-    但前端搜索逻辑（JS 测试覆盖）不使用这些字段。
-    """
 
     def test_engine_data_has_device_and_cred_name(self):
-        """后端返回的 engine 数据应包含 device/cred_name 字段（供 UI 展示，非搜索）。"""
         cid = _mk_cred("c227-fields", scope="global", owner_name="alice227")
         _mk_engine("opencode-fields", credential_id=cid, status="online", tags=["coding"])
         r = client.get("/api/dashboard/org/test227", headers=_headers)

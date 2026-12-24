@@ -1,17 +1,3 @@
-"""Issue #6698：runtime 任务读取面归属校验口径统一。
-
-验证 task_access.py 的用户面可见性谓词（任务所有者 / 任务仓成员 / 平台管理员 /
-引擎凭据或设备所有者）被 detail、status、两个 list 端点共用，形成
-「list 可见 ⇒ detail 可读」不变量；非归属调用方 list 不出现该行、detail/status
-仍为同形 404（不泄露存在性、不回他人 result_text）。
-
-覆盖：
-1. 四锚放行：任务所有者 / 仓成员 / 平台管理员 / 引擎凭据所有者；
-2. credential_id=0 本机直连引擎按 device_name 挂载放行；
-3. 非归属 list 过滤、detail/status 同形 404；
-4. 不变量：list 返回的每个 task_id 调 detail 均 200；
-5. status 不再向非归属调用方返回 result_text。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -61,7 +47,6 @@ def _insert_task(task_id, runtime_id, user_id, account, repo_key=_REPO,
 
 
 def _insert_fallback_task(task_id, event_seq, status="failed"):
-    """runtime_id=0 terminal task attributed only by its event-side engine."""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -140,7 +125,6 @@ def make_client():
 
 @pytest.fixture
 def world():
-    """engineowner 拥有引擎凭据；alice 是任务所有者；bob 无任何归属。"""
     w = {}
     w["cid"] = _insert_credential("b6698-engine", "9001", "engineowner", "dev-engine")
     w["rid"] = _insert_runtime("b6698-engine", w["cid"])
@@ -205,7 +189,6 @@ class TestListVisibilityInvariant:
         client = make_client(world["bob"])
         listed = client.get(f"/api/runtime/runtimes/{world['rid']}/tasks")
         assert listed.status_code == 200, listed.text
-        # 非归属调用方：list 不出现该任务，detail 仍 404
         assert listed.json()["tasks"] == []
         assert client.get("/api/runtime/tasks/t6698-l1/detail").status_code == 404
 
@@ -232,9 +215,6 @@ class TestListVisibilityInvariant:
 
 
 class TestFallbackListDetailInvariant:
-    """#4846 runtime_id=0 终态任务：设备/凭据视图按事件侧引擎归属可见，
-    detail/status 必须走同一引擎锚放行，否则「list 可见 ⇒ detail 可读」失效。
-    """
 
     def _seed(self, world, seq_offset, task_id):
         _insert_event(_SEQ_BASE + seq_offset, _instance_name(world["rid"]))

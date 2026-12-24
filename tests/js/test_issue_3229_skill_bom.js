@@ -1,12 +1,3 @@
-// Issue #3229：SKILL.md 首部 UTF-8 BOM 导致 frontmatter 正则失配的前端回归测试。
-//
-// 运行：node tests/js/test_issue_3229_skill_bom.js
-//
-// 从 SkillsView.vue 抽取 stripLeadingBom / parseYAMLFrontMatter / escapeHtml /
-// renderSkillContent 纯函数，用桩替换 renderMarkdown 后验证：
-//   1. 带 BOM 与不带 BOM 的同一 SKILL.md 渲染结果一致（BOM 被剥离，frontmatter 正常成表）
-//   2. 带 BOM 时正文不再泄漏裸 frontmatter 文本
-//   3. 无 BOM 行为不变（原样渲染 frontmatter + 正文）
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');

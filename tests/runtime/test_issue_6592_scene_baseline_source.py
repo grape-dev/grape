@@ -1,10 +1,3 @@
-"""Issue #6592：场景基线 ≠ 仓库默认分支时，工作区 expected_baseline 取场景基线。
-
-覆盖：
-1. 注入场景基线（work_branch）时 worktree 基于该基线建成，不是仓库默认分支；
-2. env 未注入时按 Issue 绑定场景回退读取，同样取场景基线而非默认分支；
-3. 解析出的基线来源显式记录（scene_injected / repo_default），失败文本可读来源。
-"""
 from __future__ import annotations
 
 import os
@@ -31,7 +24,6 @@ def _git(args, cwd):
 
 
 def _init_src(tmp_path):
-    """默认分支 main 与场景基线各有不同 tip，确保能区分检出源。"""
     src = tmp_path / "src"
     src.mkdir()
     _git(["init", "-b", DEFAULT_BRANCH], str(src))
@@ -97,7 +89,6 @@ def test_injected_scene_baseline_builds_worktree_and_records_source(tmp_path, mo
 
 
 def test_scene_baseline_fallback_reads_issue_bound_scene(tmp_path, monkeypatch):
-    """env 未注入时按 Issue 绑定场景读取，不得回落默认分支。"""
     src = _init_src(tmp_path)
     monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
     seen = {}

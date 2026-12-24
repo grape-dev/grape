@@ -1,14 +1,3 @@
-/*
- * Issue #6440 仓库列表下拉框无法完整展示仓库名称：展示层回归
- *
- * 运行：node tests/js/test_issue_6440_repo_name_full_display.js
- *
- * 验证点：
- *   T1 侧边栏触发器与列表项单行省略，完整名称靠 tooltip 展示
- *   T2 侧边栏列表项/触发器带完整名称 tooltip
- *   T3 关联选择器选项与已选值同样可读全名（换行 + tooltip）
- *   T4 搜索/来源分组行为不变（过滤函数仍在）
- */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
@@ -28,7 +17,6 @@ const ok = (cond, msg) => {
   count += 1;
 };
 
-// T1 触发器与列表项单行省略，完整名称由 title 悬浮展示（参考项目切换器）
 ok(/\.sb-sel \.sb-repopick-label\{[^}]*text-overflow:ellipsis/.test(html),
    'T1 已选值单行省略');
 ok(/\.sb-sel \.sb-repopick-label\{[^}]*white-space:nowrap/.test(html),
@@ -40,13 +28,11 @@ ok(/\.sb-repoopt-text\{[^}]*text-overflow:ellipsis/.test(html),
 ok(/\.sb-repoopt-text\{[^}]*white-space:nowrap/.test(html),
    'T1 列表项文本不换行');
 
-// T2 tooltip 全名
 ok(/<button type="button" class="sb-repoopt" data-val="' \+ _escOpt\(v\)[\s\S]{0,60}?title="' \+ _escOpt\(text\)/.test(appSrc),
    'T2 侧边栏列表项带全名 title');
 ok(/label\.setAttribute\('title', text\)/.test(appSrc),
    'T2 触发器 label 同步全名 title');
 
-// T3 关联选择器全名
 ok(/class="agss-option"[\s\S]*?:title="it\.option\.label \|\| it\.option\.name"/.test(agss),
    'T3 关联选择器选项带全名 title');
 ok(/:title="selectedLabel \|\| placeholder"/.test(agss),
@@ -56,7 +42,6 @@ ok(/\.agss-value \{[\s\S]*?white-space: normal/.test(agss), 'T3 已选值允许�
 ok(/menuStyle\.value = \{[\s\S]*?width: `\$\{Math\.round\(width\)\}px`/.test(agss),
    'T3 菜单使用确定宽度，避免横向溢出');
 
-// T4 搜索/来源过滤行为不变
 ok(/function filterSidebarRepos\(q\)/.test(appSrc), 'T4 侧边栏搜索入口保留');
 ok(/_sidebarReposAll\.filter\(function\(r\) \{ return _sidebarRepoMatch\(r, q\); \}\)/.test(appSrc),
    'T4 搜索过滤逻辑保留');

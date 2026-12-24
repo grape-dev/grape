@@ -1,14 +1,3 @@
-/*
- * boot-watchdog 登录态判据回归（PR #2629 / 架构守护 F1、F2）。
- *
- * 看门狗在 index.html 内联脚本里，30s 后判断「页面是不是还停在 #pageContent.loading」。
- * 三条判据必须同时成立才允许跳过：
- *   1. 匿名访客停在登录页：__grapeLoginShown=true 且登录卡已挂载 → 不报（本修复的目标）；
- *   2. 登录卡模块加载失败（宿主管空）：仍要报 —— 否则白屏无提示、无 RUM；
- *   3. 入口脚本 app.js 没执行到 showApp：仍要报 —— 这正是看门狗存在的意义。
- *
- * 直接执行 index.html 里那段看门狗 IIFE，DOM/定时器用最小桩替代。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -18,7 +7,6 @@ const HTML = fs.readFileSync(
   path.resolve(__dirname, '../../src/api/frontend/shell/index.html'), 'utf8',
 );
 
-// 抠出看门狗 IIFE：从 var BOOT_WATCHDOG_MS 所在函数起到 `}, BOOT_WATCHDOG_MS);\n})();`
 const marker = 'var BOOT_WATCHDOG_MS';
 const startAt = HTML.indexOf(marker);
 assert.ok(startAt > 0, 'index.html 里找不到 BOOT_WATCHDOG_MS 看门狗');
@@ -84,7 +72,6 @@ function runWatchdog(state) {
   vm.runInNewContext(CODE, sandbox);
   assert.ok(typeof timer === 'function', '看门狗必须注册 30s 定时器');
 
-  // 触发 30s 回调，记录是否写入了重试入口
   const beforePc = pageContent.innerHTML;
   const beforeLv = loginView.innerHTML;
   timer();

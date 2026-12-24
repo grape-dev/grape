@@ -1,15 +1,3 @@
-"""Issue #5442：QA Gate 门评论头体矛盾回归。
-
-复现：QA 复审通过（结论含“复审通过”）后门评论头部仍为“QA 未通过 / 请整改”，
-正文引用却是“复审通过”。修复要求以最新 QA 终态事件的最终 verdict 为唯一事实源，
-头部结论与正文引用由同一 verdict 单次取值派生，并在语义冲突时回退 verdict 权威值。
-
-覆盖：
-- 复审通过终态 → 不阻断、不产生未通过/整改文案；
-- QA 未通过终态 → 阻断且头体均为未通过；
-- next_step 缺失/截断/与 verdict 冲突 → verdict 优先，不产生头体矛盾；
-- 头体一致性兜底：正文引用与 verdict 相反时回退权威措辞。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -17,8 +5,8 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:org/issue5442"
 _NUM = 5442
@@ -92,7 +80,6 @@ def _clear_annotation_cache():
     qa_gate._annotated.clear()
 
 
-# ===================== verdict 单一事实源 =====================
 
 def test_review_pass_terminal_not_blocked():
     _seed()
@@ -106,7 +93,6 @@ def test_review_pass_terminal_not_blocked():
 
 
 def test_review_pass_with_truncated_next_step_not_blocked():
-    """next_step 缺失/截断时不得凭其否掉已通过的结论。"""
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result=_REVIEW_PASS_TEXT,
                  qa_structured={"conclusion": _REVIEW_PASS_TEXT,
@@ -117,7 +103,6 @@ def test_review_pass_with_truncated_next_step_not_blocked():
 
 
 def test_explicit_verdict_wins_over_conflicting_next_step():
-    """显式 verdict=pass 与 next_step=a2a_coding 冲突 → verdict 优先。"""
     _seed()
     _seed_events(_ALL_COMPLETED, qa_result=_REVIEW_PASS_TEXT,
                  qa_structured={"verdict": "pass",
@@ -136,10 +121,8 @@ def test_qa_fail_terminal_blocked():
     assert info["blocked"] is True and info["conclusion"] == "fail", info
 
 
-# ===================== 门评论头体一致性 =====================
 
 def _render_annotation(qa_info: dict) -> str:
-    """驱动真实 annotate_qa_failure 并捕获 Issue 门评论正文。"""
     _clear_annotation_cache()
     _seed()
     from src.domains.runtime import qa_gate
@@ -165,7 +148,6 @@ def test_fail_header_and_body_are_consistent():
                                 "reason": "复审通过：" + "x" * 320,
                                 "event_seq": 68295})
     assert "QA 未通过" in _body
-    # 正文引用若与失败 verdict 相反，必须回退为权威措辞，不得引用“复审通过”。
     assert "复审通过" not in _body
     assert "请完成整改" in _body
 

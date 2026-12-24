@@ -1,12 +1,3 @@
-/*
- * 一键创建（模板页）支持「所属空间」选择 + 表单布局（源码级断言）
- *
- * 背景：项目创建有「所属空间」（个人空间 / 组路径），一键创建缺这一项。
- *   1. 弹窗内有空间下拉，且选项来自 /repos/create-targets（与 ReposView 同源）
- *   2. 换平台要重置空间并重新拉取（路径属于具体实例）
- *   3. 创建请求体带 owner；同名检查带 provider + owner（否则组下同名仓判错）
- *   4. 参数区改为标签在上、控件在下的栅格（窄屏自动单列），不再塞在一行 footer
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

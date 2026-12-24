@@ -1,4 +1,3 @@
-"""CS3-01/CS4-23：/metrics 抓取刷新 pending 指标只调用一次，失败限频告警不吞异常。"""
 from __future__ import annotations
 
 import logging

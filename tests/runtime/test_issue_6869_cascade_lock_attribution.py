@@ -1,15 +1,3 @@
-"""Issue #6869：行锁打断的补偿终态归因透传、锁类退避与自检分桶。
-
-覆盖验收（Spec Phase 3）：
-- 锁类（1205）失败在独立预算内重试后收敛，事件不落补偿文案；
-- 锁类失败用尽预算 → 任务终态仍提交、failure_info.phase=cascade_converge、
-  事件不被写成合成补偿终态；
-- 事件已带 phase=cascade_converge 时，后续收敛带「未收敛原因」落库，
-  is_sourceless_compensation() 不再把它计成无源；
-- 发布校验输出 unattributed / lock_aborted / deploy_lag / build_unknown 分桶，
-  构建信息缺失时不得出现「未部署」措辞；
-- 锁类退避的 sleep 发生在 db_lock / event_lock 之外。
-"""
 import json
 import time
 from datetime import datetime, timezone
@@ -92,13 +80,11 @@ def _failure_info(raw):
 
 
 def _lock_failure(event_seq, status):
-    """模拟 impl 在 stage=update 被 1205 打断时登记的锁类失败。"""
     service._cascade_note_failure(event_seq, status or "",
                                  "update:db_error:OperationalError", lock=True)
 
 
 def test_is_db_lock_error_classifies_only_lock_waits():
-    """1205/1213 才算锁类：缺列/错配属恒定失败，不得被拖进锁类预算。"""
     from pymysql.err import OperationalError
 
     assert cascade.is_db_lock_error(
@@ -110,7 +96,6 @@ def test_is_db_lock_error_classifies_only_lock_waits():
 
 
 def test_lock_wait_retries_under_budget_and_converges(monkeypatch):
-    """计次重试预算不足时，锁类失败靠独立的锁预算重试收敛，事件不落补偿文案。"""
     _insert_event(68690, status="running")
     _insert_task("task-6869-a", 68690, status="running")
     real = service._cascade_event_terminal
@@ -135,7 +120,6 @@ def test_lock_wait_retries_under_budget_and_converges(monkeypatch):
 
 
 def test_lock_budget_exhausted_commits_task_and_attributes_failure(monkeypatch):
-    """锁类失败用尽预算：任务终态提交，事件仍活跃且带 cascade_converge 归因。"""
     _insert_event(68691, status="running")
     _insert_task("task-6869-b", 68691, status="running")
     calls = {"n": 0}
@@ -159,7 +143,6 @@ def test_lock_budget_exhausted_commits_task_and_attributes_failure(monkeypatch):
 
 
 def test_converge_passes_existing_phase_and_is_not_sourceless():
-    """已带 cascade_converge 的事件再收敛：文案写明未收敛原因，且不计入无源。"""
     _insert_event(68692, status="running", failure_info=json.dumps({
         "phase": cascade.FAILURE_PHASE_CASCADE_CONVERGE,
         "error_code": cascade.ERROR_CODE_CASCADE_CONVERGE,
@@ -181,7 +164,6 @@ def test_converge_passes_existing_phase_and_is_not_sourceless():
 
 
 def test_sweeper_entry_keeps_attribution_and_is_not_sourceless():
-    """第三条入口（sweeper）同口径：带既有归因收敛，不升级成无源补偿。"""
     _insert_event(68693, status="running", failure_info=json.dumps({
         "phase": cascade.FAILURE_PHASE_CASCADE_CONVERGE,
         "error_code": cascade.ERROR_CODE_CASCADE_CONVERGE,
@@ -203,7 +185,6 @@ def test_sweeper_entry_keeps_attribution_and_is_not_sourceless():
 
 
 def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(monkeypatch, caplog):
-    """各桶互斥；构建 sha 不可得时报 build_unknown 且文案不含「未部署」。"""
     import src.api.db_setup as _db_setup
 
     monkeypatch.setattr(_db_setup, "get_min_code_version", lambda: "")
@@ -245,7 +226,6 @@ def test_audit_reports_buckets_and_never_claims_undeployed_without_build_sha(mon
 
 
 def test_audit_deploy_lag_comes_from_cluster_expected_version(monkeypatch, caplog):
-    """端到端：期望版本取部署侧写入的 meta.min_code_version，落后才报 deploy_lag。"""
     import src.api.db_setup as _db_setup
 
     now = datetime.now(timezone.utc).isoformat()
@@ -267,7 +247,6 @@ def test_audit_deploy_lag_comes_from_cluster_expected_version(monkeypatch, caplo
 
 
 def test_audit_build_newer_than_expected_is_not_deploy_lag(monkeypatch, caplog):
-    """构建比期望新（热修/预发）不是「修复未部署」：按版本先后定序而非相等比较。"""
     import src.api.db_setup as _db_setup
 
     now = datetime.now(timezone.utc).isoformat()
@@ -295,7 +274,6 @@ def test_deploy_state_hint_only_claims_undeployed_for_deploy_lag():
 
 
 def test_lock_retry_sleeps_outside_db_and_event_locks(monkeypatch):
-    """退避必须发生在 db_lock / event_lock 之外（锁内 sleep 会放大争用）。"""
     _insert_event(68697, status="running")
     _insert_task("task-6869-e", 68697, status="running")
 
@@ -342,7 +320,6 @@ def test_lock_retry_sleeps_outside_db_and_event_locks(monkeypatch):
 
 
 def test_converge_accepts_error_code_only_attribution():
-    """只落 error_code=cascade_converge 的事件同样进自证分支（phase 可能被旧版本抹掉）。"""
     _insert_event(68702, status="running", failure_info=json.dumps({
         "error_code": cascade.ERROR_CODE_CASCADE_CONVERGE,
         "original_report_missing": True,
@@ -360,7 +337,6 @@ def test_converge_accepts_error_code_only_attribution():
 
 
 def test_phase_persist_attempts_once_inside_lock():
-    """锁内归因写只允许一次尝试，锁类异常直接返回 False，重试交给锁外。"""
     from pymysql.err import OperationalError
 
     class _LockCursor:
@@ -377,7 +353,6 @@ def test_phase_persist_attempts_once_inside_lock():
 
 
 def test_phase_persist_deferred_retries_lock_class_outside_lock(monkeypatch):
-    """锁外独立事务按墙钟预算重试锁类失败，最终落库归因。"""
     from pymysql.err import OperationalError
 
     _insert_event(68704, status="running")
@@ -399,7 +374,6 @@ def test_phase_persist_deferred_retries_lock_class_outside_lock(monkeypatch):
 
 
 def test_attribution_persisted_after_db_lock_released(monkeypatch):
-    """锁内归因写失败 → 提交并释放 db_lock 后由锁外独立事务补写（单次持锁不增长）。"""
     _insert_event(68705, status="running")
     _insert_task("task-6869-h", 68705, status="running")
     depth = {"n": 0, "deferred_depth": None}

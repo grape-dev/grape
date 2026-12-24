@@ -1,13 +1,3 @@
-"""A14 契约兼容/弃用看护（2026-12-23）。
-
-覆盖不能只靠路由 happy-path 断言的三条对外契约：
-
-- C：scan/check 的 Worker-only 闸——无在线 Worker → 409 且 `error_group=WORKER_OFFLINE`
-  （入口细分 `error_code` 不变），有在线 Worker → 闸放行、可入队（202 + job_id 的
-  响应形状由路由装饰器与既有 `test_admin_async_scan_job` 看护）。
-- D：cancel/converge 在兼容期保持已发布 200 语义（跨账号仍执行），不新增 404 破坏
-  已发布契约；安全归属校验另行跟踪。
-"""
 from __future__ import annotations
 
 import pytest
@@ -32,7 +22,6 @@ def _patch_snapshots(monkeypatch, snap: dict) -> None:
         lambda provider_ids: {str(p): snap for p in provider_ids})
 
 
-# ---------------------------------------------------------------- C: 无 Worker
 def test_scan_gate_without_worker_is_409_worker_offline(monkeypatch):
     from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
 
@@ -62,7 +51,6 @@ def test_check_gate_without_worker_is_409_worker_offline_and_never_enqueues(monk
     assert enqueued == [], "无执行器时仍入了队"
 
 
-# ---------------------------------------------------------------- C: 有 Worker
 def test_worker_only_gate_passes_with_online_worker(monkeypatch):
     from src.domains.mgmt.admin.global_workers_support import _require_worker_executor
 
@@ -87,7 +75,6 @@ def test_online_worker_check_submission_returns_job_id(monkeypatch):
 
 
 def test_soft_submit_without_worker_queues_and_keeps_200_contract(monkeypatch):
-    """契约不变：无在线 Worker → 入队 queued（不 409），供 scan/check 历史 200 端点。"""
     from src.domains.mgmt import job_submission, public
 
     _patch_snapshots(monkeypatch, _snap(0, "none"))
@@ -98,13 +85,11 @@ def test_soft_submit_without_worker_queues_and_keeps_200_contract(monkeypatch):
     assert sub.status == "queued" and sub.job_id == "scan-job-queued"
     assert sub.executor == "worker"
     assert sub.reason == "NO_SCAN_EXECUTOR"
-    # 软提交不改变同步入口的 409 语义（其它调用方仍按需使用 submit）。
     with pytest.raises(HTTPException) as ei:
         service.submit("provider-1", "scan", created_by="u")
     assert ei.value.status_code == 409
 
 
-# ---------------------------------------------------------------- D: 跨账号 404
 def _task_of_user_a() -> dict:
     return {
         "user_id": "1001", "account": "user-a", "repo_key": "",
@@ -120,7 +105,6 @@ def _visibility_of_user_b() -> dict:
 
 
 def test_cross_account_cancel_and_converge_keep_legacy_200_semantics(monkeypatch):
-    """兼容期：任务行存在时跨账号 cancel/converge 保持旧 200 执行语义。"""
     from src.domains.runtime.routes import runtime as rr
 
     task = {"id": "task-of-a", "event_type": "", "event_seq": ""}

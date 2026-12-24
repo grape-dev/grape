@@ -1,4 +1,3 @@
-"""Issue #6274 问题 3：serial_pr_blocked 告警种子规则 + 指标合并进 _repo_metrics。"""
 import json
 import os
 import sys
@@ -7,10 +6,10 @@ import time
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.insight.observability import alerts as al  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.insight.observability import alerts as al
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/alert6274"
 
@@ -72,13 +71,11 @@ def test_repo_metrics_include_serial_pr_blocked(monkeypatch):
     m = al._repo_metrics()
     assert m[RK]["serial_pr_blocked"] == 1.0
 
-    # 超时解除串行开启 → 指标归 0（已 firing 事件随后走 resolved）
     monkeypatch.setenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", "1")
     m2 = al._repo_metrics()
     assert m2[RK]["serial_pr_blocked"] == 0.0
 
 def test_repo_metrics_carry_issue_and_reason_detail(monkeypatch):
-    """告警明细含 issue 号与阻塞原因（Spec Required #2）。"""
     monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
     _insert_opened(101, _iso(time.time() - 5 * 3600), issue_id="#900")
     m = al._repo_metrics()

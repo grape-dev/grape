@@ -1,12 +1,5 @@
 name: worktree-archive-regression
 
-# Issue #4204 门禁：worktree 重置归档（保留上限/幂等短路/先判后写/拒删退避）。
-# 背景：本 PR 改动的是「删除现场前的归档保全」——降级误放行会让未推送内容不可
-# 恢复；此前只有人工执行 pytest，后续改动可绕过门禁直接回归线上（PR #2094 QA
-# 审查：变更验证 Optional）。本 job 把归档/守卫回归拉进 CI，与 #3927 的
-# lock-regression 同一模式。
-# Issue #6875：工作区回收闸门（终态判定/在飞任务保留/删前归档）同属这条删除链，
-# 套件一并纳入本 job。
 on:
   push:
     branches: ["**"]
@@ -27,7 +20,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
-      - name: Worktree reset archive + guard regression (issue #2041, #4204, #6875)
+      - name: Worktree reset archive + guard regression (issue
         run: |
           python -m pytest \
             tests/test_worktree_reset_archive.py \
@@ -37,8 +30,6 @@ jobs:
             tests/runtime/test_issue_6875_workspace_terminal_gate.py \
             tests/runtime/test_issue_6096_delivery_head_recovery.py \
             -v
-      - name: Credential channel + delivery attribution + bundle repush regression (issue #6778)
-        # 同域套件：凭据通道 fail-fast / 交付阶段归因 / 归档 bundle 幂等重推，保证
-        # 凭据自检判据、交付归因分叉、重推误判合入这三类回归在 CI 可见。
+      - name: Credential channel + delivery attribution + bundle repush regression (issue
         run: |
           python -m pytest -q tests/runtime/test_issue_6778_credential_delivery_repush.py

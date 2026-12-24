@@ -1,11 +1,11 @@
 <template>
   <div class="apv">
-    <!-- Issue #3812：会话失效软横幅（保留页面，给明确的重新登录入口） -->
+    
     <div v-if="sessionExpired" class="apv-session-banner">
       <span>⚠ {{ tb('session_expired') }}</span>
       <button class="bt bt-p bt-s" @click="relogin">{{ tb('relogin') }}</button>
     </div>
-    <!-- ═══ 列表页 ═══ -->
+    
     <template v-if="!detailId">
       <div class="wb-automation">
         <div class="apv-head">
@@ -54,10 +54,10 @@
             </button>
           </div>
         </div>
-        <!-- 表格 -->
+        
         <div v-if="loadError" class="error">{{ loadError }}</div>
         <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
-        <!-- 无任务时卡片 / 表格共用同一份空态与模板引导 -->
+        
         <div v-else-if="tasks.length === 0" class="apv-empty">
           <div class="apv-empty-ic" aria-hidden="true">
             <svg viewBox="0 0 32 32">
@@ -197,15 +197,14 @@
               <span class="apv-time">{{ formatTime(t.next_run_at) }}</span>
             </div>
             <div class="apv-c-st">
-              <!-- Issue #3733：已启用但指令为空 → 显式不可派发（不再只靠后端日志）。
-                   只在启用状态下提示：暂停的任务本来就不派发，不该常年挂告警。 -->
+              
               <span
                 v-if="t.enabled && t.dispatchable === false"
                 class="apv-warn"
                 :title="dispatchReasonText(t.dispatch_state_reason, 'list')"
                 >⚠</span
               >
-              <!-- Issue #3909：解绑记录查询失败 → 列表显式降级（不与「无解绑」同形） -->
+              
               <span
                 v-if="t.engine_detached_degraded"
                 class="apv-warn"
@@ -220,7 +219,7 @@
             </div>
           </div>
         </div>
-        <!-- 卡片 / 表格共用同一客户端分页口径 -->
+        
         <div
           v-if="apPagerVisible"
           class="tiny-pager tiny-pager__number"
@@ -309,13 +308,13 @@
       </div>
     </template>
 
-    <!-- ═══ 详情页 ═══ -->
+    
     <template v-else>
       <div v-if="detailError" class="error">{{ detailError }}</div>
       <TinyLoadingTip v-else-if="!detail" :text="tc('loading')" />
       <div v-else>
         <AGBreadcrumb :items="detailCrumbs" />
-        <!-- 标题行 -->
+        
         <div class="apv-dp-head">
           <span class="apv-dp-status">{{
             detail.enabled ? tt('detail.status_enabled') : tt('detail.status_paused')
@@ -332,9 +331,7 @@
             {{ subscribed ? tt('detail.subscribed') : tt('detail.subscribe') }}
           </button>
         </div>
-        <!-- Issue #3733：已启用但不可派发（指令为空）——原因可见 + 补齐入口。
-             后端只在状态变更时留痕一次，任务页必须把这件事说清楚，否则运营只看到「不跑」。
-             条件带 enabled：暂停态不算异常，只有在跑却永远不派发才提示。 -->
+        
         <div v-if="detail.enabled && detail.dispatchable === false" class="apv-blocked">
           <span class="apv-blocked-ic">⚠</span>
           <div class="apv-blocked-txt">
@@ -345,7 +342,7 @@
             {{ tt('detail.not_dispatchable_fix') }}
           </button>
         </div>
-        <!-- 任务信息卡 -->
+        
         <div class="cd apv-card">
           <div class="cd-h">
             <h2>{{ tt('detail.info_title') }}</h2>
@@ -381,7 +378,7 @@
             <pre class="apv-instr">{{ detail.instruction || '' }}</pre>
           </div>
         </div>
-        <!-- 时间表卡 -->
+        
         <div class="cd apv-card">
           <div class="cd-h">
             <h2>{{ tt('detail.schedule_title') }}</h2>
@@ -398,7 +395,7 @@
             {{ tt('detail.last_run', { time: formatTime(detail.last_run_at) }) }}
           </div>
         </div>
-        <!-- 高级选项卡 -->
+        
         <div class="cd apv-card">
           <div class="cd-h apv-adv-head">
             <h2>{{ tt('detail.advanced_title') }}</h2>
@@ -457,7 +454,7 @@
             </button>
           </div>
         </div>
-        <!-- 执行历史卡 -->
+        
         <div class="cd">
           <div class="cd-h">
             <h2>{{ tt('detail.history_title') }}</h2>
@@ -493,7 +490,7 @@
                 <pre ref="execPre" class="apv-exec-pre">{{
                   e.result || e.error || tt('exec.no_result')
                 }}</pre>
-                <!-- findings 懒加载 -->
+                
                 <div v-if="e.id === findingsLoadingFor" class="apv-muted">{{ tc('loading') }}</div>
                 <div v-else-if="findingsMap[e.id]">
                   <div v-if="!findingsMap[e.id].length" class="apv-muted">
@@ -508,7 +505,7 @@
                       <div class="apv-find-body">
                         <div class="apv-find-t">
                           {{ f.title }}
-                          <!-- Issue #697：疑似重复（根因不一致）需 owner 确认后再派发 -->
+                          
                           <span
                             v-if="f.dedup_level === 'suspected_duplicate'"
                             class="apv-dup-badge"
@@ -539,7 +536,7 @@
       </div>
     </template>
 
-    <!-- ═══ 创建/编辑弹窗 ═══ -->
+    
     <div v-if="dlg.open" class="apv-modal-ov">
       <div class="apv-dialog" :class="{ expanded: dlg.expanded }">
         <div class="apv-dlg-head">
@@ -559,7 +556,7 @@
           </div>
         </div>
         <div class="apv-dlg-body">
-          <!-- 左列 -->
+          
           <div class="apv-dlg-left">
             <div class="apv-fld">
               <label class="apv-lbl-s"
@@ -615,14 +612,14 @@
               <div class="apv-hint">{{ tt('form.instruction_hint') }}</div>
             </div>
           </div>
-          <!-- 右列 -->
+          
           <aside class="apv-dlg-right">
             <div class="apv-fld">
               <div class="apv-sect">
                 {{ tt('form.schedule_title') }} <span class="apv-req">*</span>
               </div>
               <div class="apv-schedbox">
-                <!-- 高级模式 -->
+                
                 <template v-if="sched.advanced">
                   <div class="apv-lbl-s">{{ tt('schedule.advanced_mode') }}</div>
                   <input
@@ -637,7 +634,7 @@
                     {{ tt('schedule.back_to_structured') }}
                   </button>
                 </template>
-                <!-- 结构化模式 -->
+                
                 <template v-else>
                   <fieldset class="apv-fset">
                     <legend class="apv-lbl-s">{{ tt('schedule.time_legend') }}</legend>
@@ -775,7 +772,7 @@
                   </div>
                 </template>
               </div>
-              <!-- cron 预览 -->
+              
               <div class="apv-cronpreview">
                 <div class="apv-mono apv-cronstr">{{ cron }}</div>
                 <div v-if="schedDesc" class="apv-cron-desc">🕒 {{ schedDesc }}</div>
@@ -875,7 +872,7 @@
       </div>
     </div>
 
-    <!-- ═══ 引擎选择弹窗（与场景详情编辑模式同一套版式） ═══ -->
+    
     <div v-if="engPicker.open" class="apv-modal-ov" @click.self="engPicker.open = false">
       <div class="dbv-engmodal">
         <h3>{{ tt('engine_picker.title') }}</h3>
@@ -952,7 +949,7 @@
               </label>
             </template>
           </template>
-          <!-- Issue #486：编辑态原绑定但已超出当前可见范围的引擎，仅可移除 -->
+          
           <template v-if="detachedEngineKeys.length">
             <div class="dbv-enggroup">
               {{ tt('engine_picker.detached_group') }} ({{ detachedEngineKeys.length }})
@@ -974,7 +971,7 @@
       </div>
     </div>
 
-    <!-- ═══ 技能选择弹窗（与场景详情编辑模式同一套版式） ═══ -->
+    
     <div v-if="skillPicker.open" class="apv-modal-ov" @click.self="skillPicker.open = false">
       <div class="dbv-skillmodal">
         <div class="skm-head">
@@ -1053,7 +1050,7 @@
       </div>
     </div>
 
-    <!-- ═══ 派发问题弹窗 ═══ -->
+    
     <div v-if="dispatchDlg.open" class="apv-modal-ov" @click.self="dispatchDlg.open = false">
       <div class="apv-dispmodal">
         <div class="apv-dlg-head">
@@ -1061,7 +1058,7 @@
           <button class="apv-dlg-close" @click="dispatchDlg.open = false">×</button>
         </div>
         <div class="apv-disp-body">
-          <!-- Issue #697：疑似重复（根因不一致）派发前给 owner 明确提示 -->
+          
           <div
             v-if="dispatchDlg.finding && dispatchDlg.finding.dedup_level === 'suspected_duplicate'"
             class="apv-dup-warn"
@@ -1106,7 +1103,7 @@
       </div>
     </div>
 
-    <!-- ═══ 执行日志弹窗（与事件详情页同一套 UI：ev__tl-*） ═══ -->
+    
     <Teleport to="body">
       <div v-if="logDlg.open" class="ev__tl-overlay" @click.self="closeLog()">
         <div class="ev__tl-box" :class="{ 'ev__tl-box--fs': logDlg.fs }">
@@ -1142,7 +1139,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 行 kebab 菜单 ═══ -->
+    
     <Teleport to="body">
       <div
         v-if="rowMenu.open"
@@ -1167,12 +1164,10 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
-// Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
 const G = globalThis
 
-// ═══ 模板（与老 _AP_TEMPLATES 等价，instruction 原文不翻译） ═══
 const TEMPLATES = [
   {
     id: 'issue_patrol',
@@ -1231,13 +1226,11 @@ const TEMPLATES = [
 const DAY_KEYS = ['day_sun', 'day_mon', 'day_tue', 'day_wed', 'day_thu', 'day_fri', 'day_sat']
 const SCOPE_ORDER = ['user', 'repo', 'global', 'local']
 
-// ═══ props / 状态 ═══
 const props = defineProps({ initialDetailId: { type: [String, Number], default: null } })
 const tasks = ref([])
 const loaded = ref(false)
 const loadError = ref('')
 const scope = ref('all')
-// 列表展示形态挂 window：进入详情再返回会重建视图，不挂则表格形态会退回卡片
 const listLayout = ref(G.window._autopilotLayout === 'table' ? 'table' : 'cards')
 watch(listLayout, function (v) {
   G.window._autopilotLayout = v
@@ -1245,7 +1238,6 @@ watch(listLayout, function (v) {
 const sortField = ref('name')
 const sortDir = ref('asc')
 const search = ref('')
-// 详情页状态
 const detailId = ref(null)
 const detail = ref(null)
 const detailCrumbs = computed(function () {
@@ -1266,27 +1258,18 @@ const findingsLoadingFor = ref(null)
 const detailWbOn = ref(false)
 const detailWbBranch = ref('')
 const detailBranches = ref([])
-// 分支列表拉取失败或尚未返回时仍保留已保存分支的可见选项，避免配置看起来为空
 const detailWbFallback = computed(function () {
   const cur = detailWbBranch.value
   return !!cur && !detailBranches.value.some((b) => b.name === cur)
 })
-// 空列表 ≠ 仍在加载：请求失败也要落到可见结果，否则下拉永远停在「加载中」。
 const detailBranchState = reactive({ loading: false, error: '' })
 const detailCustomFields = ref([])
-// Issue #3812：会话失效态（横幅 + 重新登录入口）与高频轮询节奏常量。
-// logPollers 替代旧的 logPollTimers：每个执行槽一个会话感知轮询器，
-// 停机时整表清空（Object.keys(logPollers).length === 0），恢复时按打开态重建。
 const sessionExpired = ref(false)
-const APV_LOG_POLL_INTERVAL_MS = 2000 // 日志弹窗
-const APV_EXEC_POLL_INTERVAL_MS = 3000 // 执行卡片内联日志
-// 降频间隔与 pollGuard.DEGRADE_FACTOR 同源推导（2s→6s / 3s→9s），不再各自硬编码 10s。
-// 不直接用 POLL_DEGRADE_INTERVAL_MS(60s)：日志/执行是用户正在看的交互面板，1 分钟粒度
-// 会让「还在跑吗」不可见；60s 档留给后台列表类轮询。
+const APV_LOG_POLL_INTERVAL_MS = 2000
+const APV_EXEC_POLL_INTERVAL_MS = 3000
 const APV_LOG_POLL_DEGRADE_MS = APV_LOG_POLL_INTERVAL_MS * DEGRADE_FACTOR
 const APV_EXEC_POLL_DEGRADE_MS = APV_EXEC_POLL_INTERVAL_MS * DEGRADE_FACTOR
 const logPollers = {}
-// 弹窗状态
 const dlg = reactive({
   open: false,
   editingId: null,
@@ -1298,14 +1281,13 @@ const dlg = reactive({
   expanded: false,
   polishing: false,
   submitting: false,
-  repoKey: '', // Issue #486：编辑态原任务仓库（新建时空 = 取当前仓库）
+  repoKey: '',
 })
 const dlgCustomFields = ref([])
 const dlgBranches = ref([])
 const dlgBranchState = reactive({ loading: false, error: '' })
 const selectedEngines = reactive(new Set())
 const engines = ref([])
-// Issue #486：引擎列表按表单所属仓库过滤并缓存，切仓需重拉（避免跨仓串缓存）
 let enginesRepoKey = ''
 const enginesLoaded = ref(false)
 const selectedSkill = ref('')
@@ -1324,16 +1306,11 @@ const dispatchDlg = reactive({
 const dispatchScenes = ref([])
 const rowMenu = reactive({ open: false, id: null, x: 0, y: 0 })
 
-// ═══ 工具 ═══
 const API = () => G.API
 const app = () => G.app
-// 后端 dispatch_state_reason 只下发稳定 code（D1：不下发用户可见文案）。
-// 已知 code → 语言包 key；未知/自由文本 → 回落该位置默认文案，避免直出非当前语言。
 const _DISPATCH_REASON_I18N = {
   blocked_empty_instruction: { list: 'list.not_dispatchable',
                                detail: 'detail.not_dispatchable_desc' },
-  // Issue #3818：载荷审查拦截 / 同载荷重复投递熔断（后端 reason 为 payload_rejected:<规则名>
-  // 或 payload_repeat_rejection，按状态 code 归一后取语言包，不再误显示「指令为空」）。
   blocked_payload: { list: 'list.not_dispatchable_payload',
                      detail: 'detail.not_dispatchable_payload_desc' },
   blocked_payload_repeat: { list: 'list.not_dispatchable_payload_repeat',
@@ -1362,8 +1339,6 @@ function tc(key) {
   const v = G.I18N.t('common.' + key)
   return v && v !== 'common.' + key ? v : map[key] || key
 }
-// Issue #3812：会话失效横幅文案复用看板已有词条（tasks.board.*，zh/en 双包齐备），
-// 不新增语言包键、也不在视图里硬编码中文字面量（中文棘轮只减不增）。
 function tb(key, params) {
   const full = 'tasks.board.' + key
   const v = G.I18N.t(full, params)
@@ -1405,7 +1380,6 @@ function formatTime(utcStr) {
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
 }
-// 自定义字段名校验（复用 app.js 全局 _cfNameError / _cfComputeIsSecret）
 function nameError(name) {
   if (!name) return ''
   const fn = G.window._cfNameError
@@ -1432,7 +1406,6 @@ function collectFields(fields) {
   }
 }
 
-// ═══ 列表逻辑 ═══
 function loadTasks() {
   const repo = currentRepo()
   if (!repo) {
@@ -1481,7 +1454,6 @@ const filtered = computed(() => {
   })
   return list
 })
-// ═══ 分页（卡片 / 表格共用，客户端切片；每页条数与页码挂 window 与 LOOP 同口径） ═══
 const PAGE_SIZES = [10, 20, 50, 100]
 const PAGER_FALLBACK = {
   nav: '分页',
@@ -1494,7 +1466,6 @@ const PAGER_FALLBACK = {
   goto_page: '跳至页码',
   unit: '页',
 }
-// 与需求页 / LOOP 共用 tasks.pager 文案键；语言包缺失时回退中文默认值
 function pt(key, params) {
   const full = 'tasks.pager.' + key
   const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
@@ -1541,7 +1512,6 @@ watch(apPage, function (p) {
   G.window._autopilotPage = p
   apGotoDraft.value = String(p)
 })
-// 筛选 / 搜索 / 排序改变了结果集，页码回到首页，避免停在超出范围的一页
 watch([scope, search, sortField, sortDir], function () {
   apPage.value = 1
 })
@@ -1579,8 +1549,6 @@ function apOnPageSizeChange(ev) {
   G.window._autopilotPageSize = size
   apPage.value = 1
 }
-// 归属只看后端下发的 created_by（用户 id）；拿不到当前用户时一律不算「我的」，
-// 不按名字或角色猜，避免把别人的自动化显示在自己名下。
 function isMine(t) {
   if (t.created_by === null || t.created_by === undefined) return false
   let uid = null
@@ -1615,7 +1583,6 @@ function lastColor(t) {
         : 'var(--t3)'
     : 'var(--t3)'
 }
-// kebab 菜单
 function toggleRowMenu(id, e) {
   if (rowMenu.open && rowMenu.id === id) {
     rowMenu.open = false
@@ -1653,7 +1620,6 @@ function deleteFromMenu() {
   closeRowMenu()
   deleteTask(id)
 }
-// 单个操作
 function toggleTask(id) {
   const t = tasks.value.find(function (x) {
     return x.id === id
@@ -1705,18 +1671,17 @@ function goDetail(id) {
   app().nav('autopilot-detail', String(id))
 }
 
-// ═══ Schedule 结构化模型（与老 _apParseCron/_apToCron 等价） ═══
 const sched = reactive({
   advanced: false,
   rawCron: '',
-  timeKind: 'at', // 'at' | 'every'
+  timeKind: 'at',
   timeAt: '09:00',
   everyInterval: 30,
   everyUnit: 'minutes',
   everyMinute: 0,
   winFrom: '',
   winTo: '',
-  dayKind: 'every', // 'every' | 'weekly' | 'monthly'
+  dayKind: 'every',
   weeklyDays: [1],
   monthlyDay: 1,
 })
@@ -1922,7 +1887,6 @@ function onRawCron(e) {
   sched.rawCron = e.target.value
   cron.value = e.target.value.trim()
 }
-// 人类可读描述（与老 _apDescribeSchedule 等价）
 const schedDesc = computed(() => {
   if (sched.advanced) return null
   let desc = ''
@@ -1955,7 +1919,6 @@ const schedDesc = computed(() => {
   }
   return desc
 })
-// 未来 3 次运行（与老 _apComputeNextRuns 等价的暴力分钟步进）
 const nextRuns = computed(() => {
   try {
     const parts = cron.value.trim().split(/\s+/)
@@ -2000,7 +1963,6 @@ function cronMatch(pattern, value) {
   }
   return parseInt(pattern) === value
 }
-// 详情页静态描述（与老 _apDescribeCron 等价）
 function dayName(d) {
   return tt('cron.' + DAY_KEYS[d])
 }
@@ -2045,11 +2007,9 @@ function describeCron(c) {
   return c
 }
 
-// ═══ 详情页 ═══
 const engineNamesText = computed(() => {
   const t = detail.value
   if (!t) return ''
-  // Issue #1011：展示 uid 优先，旧数据（uids 空）回落 ids 不报错
   const engCount = t.engine_runtime_uids && t.engine_runtime_uids.length
     ? t.engine_runtime_uids.length
     : (t.engine_runtime_ids || []).length
@@ -2062,7 +2022,6 @@ const engineDetachedHtml = computed(() => {
   const t = detail.value
   if (!t) return ''
   const hasHints = !!(t.engine_detached && t.engine_detached.engines && t.engine_detached.engines.length)
-  // Issue #3909：解绑提示查询失败 → 显式降级文案（不与「无解绑」同形）
   if (!hasHints && !t.engine_detached_degraded) return ''
   if (!hasHints) {
     return (
@@ -2129,7 +2088,6 @@ function loadBranches(repoKeyRaw, target, state, pickDefault) {
       const branches = (b && b.branches) || []
       target.value = branches
       state.loading = false
-      // 默认选第一项（若当前值为空）；哪个选择器在加载由调用方决定
       if (branches.length) pickDefault(branches)
     })
     .catch(function (e) {
@@ -2166,7 +2124,6 @@ function toggleSubscribe(taskId) {
       .catch((e) => app().showToast(e.message || e))
   }
 }
-// ═══ 执行历史 ═══
 const EXEC_ICONS = {
   success: '✅',
   failed: '❌',
@@ -2216,7 +2173,6 @@ function toggleExecDetail(e) {
     stopLogPoll(e.id)
   } else {
     openExec.add(e.id)
-    // findings 懒加载
     if (!(e.id in findingsMap.value)) {
       findingsLoadingFor.value = e.id
       API()
@@ -2231,13 +2187,11 @@ function toggleExecDetail(e) {
           findingsLoadingFor.value = null
         })
     }
-    // 进行中任务 → 日志轮询
     if ((e.status === 'running' || e.status === 'dispatched') && e.agent_task_id) {
       startLogPoll(e)
     }
   }
 }
-// ═══ 执行日志弹窗（与事件详情页 EventView 的 ev__tl-* 完全同一套视觉/交互） ═══
 const logDlg = reactive({
   open: false,
   taskId: '',
@@ -2277,7 +2231,6 @@ function logTimeHtml(t) {
   const m = str.indexOf('T') >= 0 ? str.split('T')[1] : str
   return '<span style="color:#7a85a0;margin-right:6px">' + escHtml(m.substring(0, 8)) + '</span>'
 }
-// 与 EventView.tlLine 同款：图标/配色/工具输入块
 function logMsgHtml(m) {
   const type = m.type || ''
   if (type === 'tool_use') {
@@ -2288,7 +2241,6 @@ function logMsgHtml(m) {
         escHtml(JSON.stringify(m.input || {}, null, 2)) +
         '</div>'
     } catch (e) {
-      /* ignore */
     }
     return (
       '<div style="margin-bottom:8px">' +
@@ -2384,14 +2336,11 @@ function logLoadInfo(tid) {
       logInfoLoaded = true
     })
     .catch(function () {
-      /* 静默降级，与 EventView 一致 */
     })
 }
 function pollLog() {
   if (!logDlg.open || !logDlg.taskId) return
   const tid = logDlg.taskId
-  // Issue #3812：两条请求合并成一轮——任一条失败只计一次失败（不加速降频），
-  // 401 由轮询器停机并亮横幅（旧实现两条 catch 各自静默吞错、2s 无限打点）。
   Promise.all([
     API()
       .get('/task-logs/' + encodeURIComponent(tid) + '/messages?since=' + logSince)
@@ -2437,7 +2386,6 @@ function pollLog() {
     }
   )
 }
-// Issue #3812：日志弹窗轮询器（2s）——401 停机，非 401 连续 3 次降频 10s
 const logDlgPoller = createSessionPoller({
   intervalMs: APV_LOG_POLL_INTERVAL_MS,
   degradeIntervalMs: APV_LOG_POLL_DEGRADE_MS,
@@ -2448,7 +2396,6 @@ const logDlgPoller = createSessionPoller({
 function stopLogTimer() {
   logDlgPoller.stop()
 }
-// 日志按钮：页面内弹窗（不依赖 event-view 的 window.openTaskLog）
 function openTaskLog(e) {
   if (!e || !e.agent_task_id) return
   closeLog()
@@ -2468,7 +2415,7 @@ function openTaskLog(e) {
   logSince = 0
   logInfoLoaded = false
   logLoadInfo(e.agent_task_id)
-  if (sessionExpired.value) return // 失效态不恢复打点，等重新登录（session-restored）
+  if (sessionExpired.value) return
   pollLog()
   logDlgPoller.start()
 }
@@ -2485,7 +2432,6 @@ function closeLog() {
   logSince = 0
   stopLogTimer()
 }
-// 终止按钮/提示文案复用事件页词条（events.*），不新增语言包键
 function ev(key, vars) {
   return G.I18N.t('events.' + key, vars)
 }
@@ -2531,7 +2477,7 @@ function copyLog() {
 }
 function startLogPoll(e) {
   if (!e || !e.id || !e.agent_task_id) return
-  if (sessionExpired.value) return // 失效态不打点，等重新登录后按打开态重建
+  if (sessionExpired.value) return
   stopLogPoll(e.id)
   let since = 0
   const poller = createSessionPoller({
@@ -2539,8 +2485,6 @@ function startLogPoll(e) {
     degradeIntervalMs: APV_EXEC_POLL_DEGRADE_MS,
     onSessionExpired: markSessionExpired,
     onSessionRestored: resumeAfterSessionRestored,
-    // Issue #3812：两条请求合并成一轮——任一条失败只计一次失败；401 停机 + 横幅，
-    // 非 401 连续 3 次降频 10s（旧实现两条 catch 都静默吞错、3s 无限打点）。
     tick: function () {
       Promise.all([
         API()
@@ -2562,7 +2506,6 @@ function startLogPoll(e) {
               })
               .filter(Boolean)
             if (lines.length) {
-              // 追加到对应 pre（DOM 直更，等价老代码）
               const pres = document.querySelectorAll('.apv-exec-pre')
               pres.forEach(function (pre) {
                 pre.textContent += lines.join('\n') + '\n'
@@ -2570,7 +2513,6 @@ function startLogPoll(e) {
               })
             }
           }),
-        // 检查执行是否结束
         API()
           .get('/autopilot/executions?task_id=' + detailId.value + '&limit=50')
           .then(function (d) {
@@ -2604,13 +2546,11 @@ function stopLogPoll(execId) {
 function stopAllLogPolls() {
   Object.keys(logPollers).forEach(stopLogPoll)
 }
-// Issue #3812：会话失效收口——两条高频日志轮询 + 弹窗轮询全停（幂等）
 function markSessionExpired() {
   stopLogTimer()
   stopAllLogPolls()
   sessionExpired.value = true
 }
-// Issue #3812：登录恢复后只回启「仍在打开态」的日志（隐藏/已结束的不复活）
 function resumeAfterSessionRestored() {
   if (!sessionExpired.value) return
   sessionExpired.value = false
@@ -2634,14 +2574,12 @@ function resumeAfterSessionRestored() {
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
-// findings 徽标
 function sevIcon(sev) {
   return { high: '🔴', medium: '🟡', low: '🔵' }[sev] || '•'
 }
 function sevColor(sev) {
   return { high: '#dc3545', medium: 'var(--c-warning)', low: 'var(--a-text)' }[sev] || 'var(--t3)'
 }
-// 高级选项保存
 function saveAdvanced() {
   if (!detailId.value) return
   const wb = detailWbOn.value ? detailWbBranch.value || '' : ''
@@ -2662,7 +2600,6 @@ function saveAdvanced() {
 function addDetailField() {
   detailCustomFields.value.push({ name: '', value: '', show: false })
 }
-// ═══ 派发问题 ═══
 function dispatchFinding(execId, f) {
   dispatchDlg.open = true
   dispatchDlg.execId = execId
@@ -2671,7 +2608,6 @@ function dispatchFinding(execId, f) {
   dispatchDlg.desc = f.description || ''
   dispatchDlg.sceneId = ''
   dispatchDlg.submitting = false
-  // 从详情 task 取 repo_key（详情页不在 currentRepo 上下文）
   const repo = stripRepoPrefix((detail.value && detail.value.repo_key) || '')
   API()
     .get('/scenes?repo=' + encodeURIComponent(repo))
@@ -2702,7 +2638,6 @@ function confirmDispatch() {
     .then(function (d) {
       app().showToast(tt('dispatch.created', { n: d.issue_number || '' }))
       dispatchDlg.open = false
-      // 重载 findings
       delete findingsMap.value[dispatchDlg.execId]
       API()
         .get('/autopilot/executions/' + dispatchDlg.execId + '/findings')
@@ -2719,7 +2654,6 @@ function confirmDispatch() {
     })
 }
 
-// ═══ 创建/编辑弹窗 ═══
 function clearFilters() {
   scope.value = 'all'
   search.value = ''
@@ -2742,15 +2676,12 @@ function showCreate(templateId) {
   cron.value = tpl ? tpl.cron : '0 9 * * *'
   parseCron(cron.value)
   syncCron()
-  // 加载分支列表（当前仓库）
   const repo = currentRepo()
-  // 前缀必须跟随仓库实际平台；原来先剥常见前缀再硬拼 'gitcode:'，gitee/gitlab 仓会去错平台拉分支
   const rkFull = repo
     ? repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
     : ''
   const prov = providerFromRepoKey(rkFull)
   const rk = rkFull.slice(rkFull.indexOf(':') + 1)
-  // 无仓库/仓库键不完整也要走一次 reset，否则下拉会带着上一个任务的加载态或错误
   loadBranches(
     prov && rk.split('/').length === 2 ? prov + ':' + rk : '',
     dlgBranches,
@@ -2766,7 +2697,7 @@ function editTask(id) {
     .get('/autopilot/tasks/' + id)
     .then(function (t) {
       dlg.open = true
-      dlg.repoKey = t.repo_key || '' // Issue #486：引擎列表按该仓库过滤
+      dlg.repoKey = t.repo_key || ''
       dlg.name = t.name || ''
       dlg.instruction = t.instruction || ''
       dlg.maxRetry = typeof t.max_retry === 'number' ? t.max_retry : 3
@@ -2776,7 +2707,6 @@ function editTask(id) {
       dlg.polishing = false
       dlg.submitting = false
       selectedEngines.clear()
-      // Issue #1011：引擎选择键 uid 优先——uid 模式任务直接用 uids；legacy 任务回落 ids
       const engineKeys = t.engine_runtime_uids && t.engine_runtime_uids.length
         ? t.engine_runtime_uids
         : t.engine_runtime_ids || []
@@ -2790,7 +2720,6 @@ function editTask(id) {
       cron.value = t.cron || '0 9 * * *'
       parseCron(cron.value)
       syncCron()
-      // 分支列表：用 task.repo_key
       loadBranches(t.repo_key, dlgBranches, dlgBranchState, function (branches) {
         if (!dlg.workBranch) dlg.workBranch = branches[0].name
       })
@@ -2802,7 +2731,6 @@ function editTask(id) {
 function addDlgField() {
   dlgCustomFields.value.push({ name: '', value: '', show: false })
 }
-// 润色指令（20s 超时）
 function polishInstruction() {
   if (!dlg.instruction.trim()) {
     app().showToast(tt('form.polish_empty_instruction'))
@@ -2823,7 +2751,6 @@ function polishInstruction() {
       dlg.polishing = false
     })
 }
-// 提交
 function submitForm() {
   const name = dlg.name.trim()
   const instruction = dlg.instruction.trim()
@@ -2844,8 +2771,6 @@ function submitForm() {
   }
   const wb = dlg.wbOn ? dlg.workBranch || '' : ''
   const repo = currentRepo()
-  // 同名仓跨平台隔离：平台缺失时宁可拦下也不猜——猜错的代价是任务被建到另一个平台的同名仓
-  //（正是「GitCode 侧建自定义任务却建到 GitHub」这个现象）。
   const _rk = (repo && (repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider }))) || ''
   if (!_rk || _rk.indexOf(':') <= 0) {
     const _msg = tt('form.repo_required')
@@ -2861,8 +2786,6 @@ function submitForm() {
     skill_name: selectedSkill.value,
     cron: cron.value,
     max_retry: retry,
-    // Issue #1011 姊妹字段升格：选中引擎全部有 uid → 提交 engine_runtime_uids（清空 ids）；
-    // 存在无 uid 引擎（未迁移）→ 回落 legacy ids 提交（两字段不同时非空）
     engine_runtime_uids: [],
     engine_runtime_ids: [],
     custom_fields: cf.fields,
@@ -2896,7 +2819,6 @@ function submitForm() {
       app().showToast(dlg.editingId ? tt('form.saved') : tt('form.created'))
       dlg.open = false
       loadTasks()
-      // 详情页编辑后刷新
       if (
         G.window._currentView === 'autopilot-detail' &&
         detailId.value &&
@@ -2913,13 +2835,10 @@ function submitForm() {
     })
 }
 
-// ═══ 引擎选择器 ═══
-// Issue #1310：引擎显示名统一「引擎名（凭据名）」——instance_name 仅作最后兼容
 function engineDisplayName(e) {
   if (!e) return ''
   return e.display_name || e.engine_name || e.name || e.instance_name || ''
 }
-// Issue #486：表单对应仓库 full_name（无平台前缀）；编辑态用原任务仓库，新建用当前仓库
 function formRepoKey() {
   let rk = stripRepoPrefix(dlg.repoKey || '')
   if (!rk) {
@@ -2931,7 +2850,6 @@ function formRepoKey() {
 function loadEngines(force) {
   const key = formRepoKey()
   if (!force && enginesLoaded.value && enginesRepoKey === key) return Promise.resolve()
-  // 后端按 #277 口径过滤：当前仓库 + 本人 + 全局引擎
   const qs = key ? '?repo=' + encodeURIComponent(key) : ''
   return API()
     .get('/settings/agent-runtimes' + qs)
@@ -2953,11 +2871,9 @@ function openEnginePicker() {
   engPicker.type = ''
   engPicker.scope = ''
 }
-// Issue #1011：选择键 uid 优先（无 uid 引擎回落 id）——字符串键统一存 Set
 function engineKey(e) {
   return String((e && e.engine_uid) || (e && e.id) || '')
 }
-// Issue #1011：选择键 → 引擎行（uid 优先，id 兜底；键统一字符串比较）
 function engineByKey(key) {
   const k = String(key)
   for (let i = 0; i < engines.value.length; i++) {
@@ -2971,19 +2887,15 @@ function toggleEngine(key) {
     selectedEngines.delete(key)
     return
   }
-  // Issue #486：已超出当前可见范围的引擎只允许取消，不允许重新选中
   if (detachedEngineKeys.value.indexOf(key) >= 0) return
   selectedEngines.add(key)
 }
-// Issue #486：编辑态原绑定但不在当前可见列表里的引擎（仅可移除）
-// Issue #1011：双轨匹配——选中键按 uid 或 id 都算可见（防 uid 任务被误判 detached）
 const detachedEngineKeys = computed(() => {
   if (!enginesLoaded.value) return []
   const visible = new Set(engines.value.map((e) => engineKey(e)))
   return Array.from(selectedEngines).filter((k) => !visible.has(k))
 })
 const engAvailTypes = computed(() => {
-  // [B6 尾/C08-A2] 类型归并读后端 annotate 的 page_type（单源派生），前端零引擎名判定
   const types = []
   engines.value.forEach(function (e) {
     const tn = e.page_type || ''
@@ -3058,11 +2970,7 @@ function scopeLabel(s) {
   return v && v !== 'autopilot.engine_picker.scope_' + s ? v : s
 }
 
-// ═══ 技能选择器 ═══
 function openSkillPicker() {
-  // 每次打开重新拉取（老代码注释：全局缓存切仓库不失效）
-  // Issue #6274：定时任务候选改走 Autopilot 专用接口——包含当前仓库 repo 级技能
-  // （不限 agent_type）与通用技能；不再只按 agent_type=auto 过滤（该类型恒空）。
   const repo = currentRepo()
   const rk = repo && (repo.repoKey || repo.fullName) ? repo.repoKey || repo.fullName : ''
   const url = '/autopilot/skill-candidates' + (rk ? '?repo_key=' + encodeURIComponent(rk) : '')
@@ -3098,7 +3006,6 @@ function skillScopeLabel(s) {
   return v && v !== 'autopilot.skill_picker.scope_' + s ? v : s
 }
 const SKILL_GROUP_ORDER = ['official', 'repo', 'user']
-// 与场景详情编辑模式一致：按来源分组、组内保持接口顺序，组头带数量
 const skillAutoGroups = computed(() => {
   const buckets = {}
   skillFiltered.value.forEach(function (sk) {
@@ -3123,20 +3030,17 @@ const skillFiltered = computed(() => {
   })
 })
 
-// ═══ 生命周期 ═══
 function onDocClick(e) {
-  // 关闭 kebab 菜单
   if (rowMenu.open && !e.target.closest('.apv-rowmenu') && !e.target.closest('.apv-kebab')) {
     closeRowMenu()
   }
 }
 onMounted(function () {
   document.addEventListener('click', onDocClick)
-  // Issue #3812：api.js 401 清 token 后广播；本页收到即停机 + 亮横幅（幂等）。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
   G.window.addEventListener('grape:session-restored', resumeAfterSessionRestored)
   if (props.initialDetailId) {
-    G.window._currentView = 'autopilot-detail' // renderAutopilotDetail 契约（入口已设，防御）
+    G.window._currentView = 'autopilot-detail'
     loadDetail(props.initialDetailId)
   } else {
     G.window._currentView = 'autopilot'
@@ -3157,8 +3061,6 @@ onBeforeUnmount(function () {
 .apv {
   min-height: 100%;
 }
-/* Issue #3812：会话失效横幅（与看板 #3734 的 isk-session-banner 同款视觉，文档流内，
-   不遮挡列表/详情；按钮复用存量 bt bt-p bt-s） */
 .apv-session-banner {
   position: relative;
   z-index: 6;
@@ -3207,7 +3109,6 @@ onBeforeUnmount(function () {
   background: var(--c);
   color: var(--t);
 }
-/* 表格 */
 .apv-grid {
   display: grid;
   grid-template-columns: minmax(120px, 1fr) 140px 130px 110px 110px 60px 36px;
@@ -3328,14 +3229,12 @@ onBeforeUnmount(function () {
   text-overflow: ellipsis;
   min-width: 0;
 }
-/* Issue #3733：不可派发徽标（列表状态列） */
 .apv-warn {
   color: var(--c-warning);
   font-size: 11px;
   margin-right: 2px;
   cursor: help;
 }
-/* Issue #3733：详情页不可派发提示条（原因 + 补齐入口） */
 .apv-blocked {
   display: flex;
   align-items: flex-start;
@@ -3383,7 +3282,6 @@ onBeforeUnmount(function () {
 .apv-gridrow:not(.apv-gridhead):hover > div {
   background: rgba(0, 0, 0, 0.03);
 }
-/* 空状态 */
 .apv-empty {
   padding: 8px 0 24px;
   text-align: center;
@@ -3431,7 +3329,6 @@ onBeforeUnmount(function () {
   text-align: center;
   color: var(--t3);
 }
-/* 详情页 */
 .apv-dp-head {
   display: flex;
   align-items: center;
@@ -3534,7 +3431,6 @@ onBeforeUnmount(function () {
 .apv-cronsub + .apv-cronsub {
   margin-top: 4px;
 }
-/* 高级选项 */
 .apv-adv-head {
   display: flex;
   justify-content: space-between;
@@ -3589,7 +3485,6 @@ onBeforeUnmount(function () {
   resize: none;
   font-family: inherit;
 }
-/* 自定义字段 */
 .apv-cf-list {
   display: flex;
   flex-direction: column;
@@ -3651,7 +3546,6 @@ onBeforeUnmount(function () {
   font-size: 12px;
   padding: 4px 14px;
 }
-/* 执行历史 */
 .apv-exec-row {
   border-bottom: 1px solid var(--b);
   cursor: pointer;
@@ -3783,7 +3677,6 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
   align-self: center;
 }
-/* 弹窗通用 */
 .apv-modal-ov {
   position: fixed;
   inset: 0;
@@ -3945,7 +3838,6 @@ onBeforeUnmount(function () {
   display: flex;
   gap: 8px;
 }
-/* schedule editor */
 .apv-sect {
   font-size: 13px;
   font-weight: 600;
@@ -4121,7 +4013,6 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 8px;
 }
-/* 选择器弹窗 */
 .apv-pickmodal {
   background: var(--c, #fff);
   border-radius: 12px;
@@ -4281,7 +4172,6 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
-/* 派发弹窗 */
 .apv-dispmodal {
   background: var(--c, #fff);
   border-radius: 12px;
@@ -4298,7 +4188,6 @@ onBeforeUnmount(function () {
   overflow-y: auto;
   padding: 16px 20px;
 }
-/* kebab 菜单 */
 .apv-rowmenu {
   position: fixed;
   z-index: 1001;
@@ -4326,7 +4215,6 @@ onBeforeUnmount(function () {
 .apv-rowmenu-del:hover {
   background: rgba(220, 53, 69, 0.08) !important;
 }
-/* Issue #486：超范围引擎分组 */
 .apv-detached-g {
   color: var(--r);
 }
@@ -4337,7 +4225,6 @@ onBeforeUnmount(function () {
 .apv-detached-warn {
   color: var(--r);
 }
-/* Issue #697：疑似重复徽标与派发提示 */
 .apv-dup-badge {
   display: inline-block;
   margin-left: 6px;
@@ -4369,7 +4256,6 @@ onBeforeUnmount(function () {
   color: var(--t3, #86868b);
 }
 
-/* 执行日志弹窗（与 EventView 的 ev__tl-* 同一套样式，作用域互不影响） */
 .ev__tl-overlay {
   position: fixed;
   inset: 0;
@@ -4474,7 +4360,6 @@ onBeforeUnmount(function () {
 .ev__tl-body .apv-muted {
   color: #8b96a8;
 }
-/* ═══ 列表分页（与 LOOP 同款 TinyVUE pager 样式） ═══ */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -4688,8 +4573,7 @@ onBeforeUnmount(function () {
 }
 </style>
 
-<!-- 复用场景详情页编辑模式的弹窗版式（skm-* / dbv-eng*），非 scoped：
-     本文件是唯一使用这些类的视图，随本视图 CSS 一起下发。 -->
+
 <style>
 .skm-badge {
   display: inline-block;
@@ -4712,14 +4596,6 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--g) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--g) 35%, transparent);
 }
-/* ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版 + 明确的可点框）═══
- * 三层底色，一眼看清「哪里能点」：
- *   ① 弹窗面板 var(--c) 实心面（不再透出页面，避免底色发灰）
- *   ② 列表底槽 var(--bg) + 内描边 hairline，框住可滚动区域
- *   ③ 每一行是 var(--c) 的圆角小卡 + 1px 描边；hover 描边转强调色，选中再加 3px 左缘实心条
- * 排版仍是编辑式：微字距小标 + 负字距大标题 + tabular 规格行 + 单一实心 CTA。
- * 滚动条与全局同一几何（6px / 圆角 3px），只是把颜色换成主题感知的 t3 透明度，
- * 避免全局 rgba(0,0,0,.15) 在暗色玻璃上几乎看不见。 */
 .dbv-skillmodal {
   width: min(620px, calc(100vw - 32px));
   max-height: min(88vh, 780px);
@@ -4833,7 +4709,6 @@ onBeforeUnmount(function () {
 .skm-qclear:hover {
   color: var(--t);
 }
-/* 底槽：把可滚动区域框出来 */
 .skm-well {
   flex: 1;
   min-height: 0;
@@ -4865,7 +4740,6 @@ onBeforeUnmount(function () {
 .skm-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--t3) 68%, transparent);
 }
-/* 每一行 = 明确可点的小卡 */
 .skm-row {
   width: 100%;
   display: flex;
@@ -5082,7 +4956,6 @@ onBeforeUnmount(function () {
   .skm-search::after {
     transition: none !important;
   }
-/* ── Issue #1208 selector 两模式弹窗 ── */
 .dbv-engmodes {
   display: flex;
   gap: 18px;
@@ -5126,7 +4999,6 @@ onBeforeUnmount(function () {
   backdrop-filter: blur(20px);
   border-radius: 18px;
   padding: 28px;
-  /* Issue #1208 用户口径 2026-11-09：两模式同尺寸（640×min(90vh,760)），切换只换内容不跳尺寸 */
   width: min(640px, calc(100vw - 32px));
   height: min(90vh, 760px);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
@@ -5177,7 +5049,6 @@ onBeforeUnmount(function () {
   border: none !important;
   cursor: default !important;
 }
-/* 右侧弹簧：`.dbv-engfilters > span` 的胶囊样式会给空 span 画出长条，必须整类摘掉 */
 .dbv-engspacer {
   flex: 1;
   border: none !important;
@@ -5185,9 +5056,6 @@ onBeforeUnmount(function () {
   padding: 0 !important;
   cursor: default !important;
 }
-/* 分组标题（类型 / 归属）：不能被 `.dbv-engfilters > span` 的胶囊样式收编 */
-/* 选择器必须带 .dbv-engfilters 前缀提高优先级：`.dbv-engfilters > span` 也是 (0,1,1)，
-   只写 .dbv-enggrp 会被它的胶囊字色/字重盖掉（只有 !important 的几何生效） */
 .dbv-engfilters > .dbv-enggrp {
   font-size: 11px;
   color: var(--t2);
@@ -5199,7 +5067,6 @@ onBeforeUnmount(function () {
   margin-right: 2px;
   cursor: default !important;
 }
-/* 场景多选下拉（实例面板） */
 .dbv-engfilters .dbv-ddwrap {
   position: relative;
   display: inline-block;
@@ -5324,10 +5191,6 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
-/* ═══ 引擎选择弹窗：视觉与技能弹窗同步（2026-11-18）═══
- * 只改配色/描边/字体，不动结构、尺寸、两模式、筛选、分组折叠与底部按钮。
- * 层级同技能弹窗：实心面板 → var(--bg) 底槽 → 每行 var(--c) 小卡。
- * §23 全局「弹窗统一」用 !important 把 .dbv-engmodal 压成玻璃，这里用「遮罩>面板」双类 + !important 夺回控制权。 */
 .rtv-modal-ov .dbv-engmodal {
   background: var(--c) !important;
   -webkit-backdrop-filter: none !important;
@@ -5348,7 +5211,6 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   letter-spacing: 0.01em;
 }
-/* 两模式切换：细线分段控件（radio 仍可见，交互不变） */
 .dbv-engmodes {
   background: var(--bg);
   border: 1px solid var(--hairline);
@@ -5366,7 +5228,6 @@ onBeforeUnmount(function () {
   color: var(--a-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
-/* 列表底槽：把可滚区框出来 */
 .dbv-englist,
 .dbv-selpanel {
   background: var(--bg);
@@ -5380,7 +5241,6 @@ onBeforeUnmount(function () {
 .dbv-selpanel {
   padding: 10px 8px 8px;
 }
-/* 每行 = 明确可点的小卡 */
 .dbv-engitem {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -5399,7 +5259,6 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 7%, var(--c));
   box-shadow: inset 3px 0 0 var(--a);
 }
-/* 分组小标：同一套字距 */
 .dbv-enggroup,
 .dbv-selgroup-t,
 .dbv-selprevtitle {
@@ -5410,7 +5269,6 @@ onBeforeUnmount(function () {
 .dbv-enggroup {
   margin: 12px 8px 6px;
 }
-/* 搜索框：灰底细描边，聚焦转强调色 */
 .dbv-engsearch {
   border: 1px solid var(--hairline);
   border-radius: 10px;
@@ -5427,7 +5285,6 @@ onBeforeUnmount(function () {
 .dbv-selsummary {
   letter-spacing: 0.02em;
 }
-/* 底部：一条细线收口，按钮本身不动 */
 .dbv-engfoot {
   border-top: 1px solid var(--hairline);
   margin-top: 12px;

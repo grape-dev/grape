@@ -1,8 +1,3 @@
-"""Insight 进程启动入口（:38083）。
-
-启动：python apps/insight/main.py [--port 38083] [--workers 1]
-等价：uvicorn src.api.grape_insight_server:app --host 0.0.0.0 --port 38083 --workers 1
-"""
 import os, sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

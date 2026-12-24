@@ -1,9 +1,3 @@
-"""Issue #6573：events detail 的 task/runtime 归因与 timeout 独立终态。
-
-- 归因只认与事件同仓库/同角色的任务：借号（指向他仓库任务）的历史行不再被展示成本
-  事件的 task/runtime，避免跨引擎归因污染。
-- timeout_failed 的独立终态结论以 completion_reason=timeout 暴露。
-"""
 import json
 
 import pytest

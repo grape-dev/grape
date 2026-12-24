@@ -1,8 +1,3 @@
-"""Issue #1691：A2A handoff 成功响应可读 seq 与下游派发状态。
-
-公开行为 seam：成功派发（派发结果 seq>0）响应带 `event`（seq/status/agent/issue_id），
-与幂等/排队响应同口径；`status=failed` 或派发结果 `seq=0`（事件已置 failed）不补 event。
-"""
 import asyncio
 import os
 
@@ -42,14 +37,11 @@ def test_augment_keeps_existing_event():
 
 
 def test_augment_echoes_failed_event_and_zero_seq_as_not_dispatched():
-    # Issue #7247：已创建事件（seq>0）派发失败 → 回显 event_seq 与 event，
-    # 并标 dispatch_outcome=dispatched_failed。
     failed = _augment_a2a_dispatch_response(
         {"status": "failed", "seq": 9, "agent": "qa"}, "qa", "1")
     assert failed["event_seq"] == 9
     assert failed["dispatch_outcome"] == "dispatched_failed"
     assert failed["event"]["seq"] == 9 and failed["event"]["status"] == "failed"
-    # 无事件（seq=0）→ not_dispatched，且不带 event_seq / event。
     zero = _augment_a2a_dispatch_response(
         {"status": "failed", "seq": 0, "agent": "qa"}, "qa", "1")
     assert zero["dispatch_outcome"] == "not_dispatched"
@@ -91,7 +83,6 @@ def test_endpoint_success_response_carries_event_status(monkeypatch):
 
 
 def test_endpoint_failed_dispatch_echoes_event_seq(monkeypatch):
-    # Issue #7247：派发失败但事件已创建 → 响应带 event_seq / dispatch_outcome。
     _patch_success_path(monkeypatch, {"status": "failed", "seq": 42, "agent": "qa",
                                       "error": "no available engine"})
     body = A2AHandoffBody(agent="qa", payload={
@@ -105,7 +96,6 @@ def test_endpoint_failed_dispatch_echoes_event_seq(monkeypatch):
 
 
 def test_endpoint_zero_seq_failure_is_not_dispatched(monkeypatch):
-    """无事件（seq=0）→ not_dispatched，不补 event.status=running。"""
     _patch_success_path(monkeypatch, {"status": "failed", "seq": 0, "agent": "qa"})
     body = A2AHandoffBody(agent="qa", payload={
         "repository": "grape-dev/grape", "account": "u",

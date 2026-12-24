@@ -1,19 +1,3 @@
-/*
- * Issue #4468 —— 登录页 signup_closed 提示的回归测试
- *
- * 运行：node tests/js/test_issue4468_signup_closed_prompt.js
- *
- * 背景：白名单命中即放行自动建号后，signup_closed 只会在「平台未开放自助注册」的配置态
- * 出现；原实现把它当普通错误码走 6s toast，文案还写着「或域名不在白名单」，用户既没有
- * 解释也没有出路。现在走一个带内测申请入口的说明弹窗，其它错误码保持 toast。
- *
- * 验证点（每条都能红能绿）：
- *   T1 signup_closed → 建 #signupClosedModal，不再只弹 toast
- *   T2 弹窗只解释成因 + 关闭（不给「申请内测」入口：此码只在登录白名单开关关闭时出现，
- *      白名单都没启用，批准也不生效；内测入口在白名单弹窗那条路径上）
- *   T3 其它错误码（auth_failed）仍走 toast，且不建弹窗
- *   T4 zh/en 语言包：新 key 存在，且 signup_closed 文案不再把责任推给「域名/allowlist」
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -88,7 +72,6 @@ function params(obj) {
   return { get: function (k) { return Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : null; } };
 }
 
-// ---------------------------------------------------------------- T1
 {
   const env = sandbox();
   env.api.handleErr(params({ oauth_error: 'signup_closed' }));
@@ -97,7 +80,6 @@ function params(obj) {
   ok(env.toasts.length === 0, 'T1 不应再走 toast: ' + JSON.stringify(env.toasts));
 }
 
-// ---------------------------------------------------------------- T2
 {
   const env = sandbox();
   env.api.handleErr(params({ oauth_error: 'signup_closed' }));
@@ -113,7 +95,6 @@ function params(obj) {
   ok(html.indexOf('[app.login.signup_closed_hint]') >= 0, 'T2 缺少行动指引文案');
 }
 
-// ---------------------------------------------------------------- T3
 {
   const env = sandbox();
   env.api.handleErr(params({ oauth_error: 'auth_failed' }));
@@ -122,7 +103,6 @@ function params(obj) {
   ok(env.toasts[0] === '[app.login.oauth_error_auth_failed]', 'T3 toast 文案不对: ' + env.toasts[0]);
 }
 
-// ---------------------------------------------------------------- T4
 {
   for (const lang of ['zh', 'en']) {
     const raw = fs.readFileSync(path.join(SHELL, 'locales', lang, 'app.json'), 'utf8');

@@ -1,12 +1,3 @@
-"""Issue #3580 复审（对齐 PR #1854）：多级命名空间（组/子组/仓）寻址。
-
-RED→GREEN 三点：
-1. `parse_repo_key` / `split_owner_repo` 对 GitLab 家族按**最后一段**切分；
-   其它平台首个 `/` 切分（存量零回归）。
-2. git-repo 网关在既有两段式路由之后追加 `{owner:path}` 变体（斜杠直连 + `/-/` 分隔），
-   且 `/-/` 变体先注册（星网址点贪婪，否则 repo 段会被判成 "-"）。
-3. 两段式路径仍命中原路由；OpenAPI/CLI 命令面零变化（include_in_schema=False）。
-"""
 from __future__ import annotations
 
 import json
@@ -48,7 +39,6 @@ def gitlab_instance_card():
     invalidate_platform_card_cache()
 
 
-# ---------------- 1. repo_key 切分 ----------------
 
 def test_parse_repo_key_splits_gitlab_namespace_on_last_segment(gitlab_instance_card):
     assert rk.parse_repo_key("gitlab-corp:grp/sub/proj") == ("gitlab-corp", "grp/sub", "proj")
@@ -57,7 +47,6 @@ def test_parse_repo_key_splits_gitlab_namespace_on_last_segment(gitlab_instance_
 
 
 def test_parse_repo_key_other_platforms_keep_first_segment():
-    # 非 GitLab 家族：历史语义（首个 / 切分）零回归
     assert rk.parse_repo_key("gitcode:owner/repo/sub") == ("gitcode", "owner", "repo/sub")
     assert rk.parse_repo_key("github:owner/repo") == ("github", "owner", "repo")
 
@@ -68,12 +57,10 @@ def test_split_owner_repo_namespace(gitlab_instance_card):
 
 
 def test_vcs_url_quotes_full_namespace_path(gitlab_instance_card):
-    """owner 带子组时上游 URL 是「整路径 URL 编码」，不是两段拼接。"""
     url = gr._vcs_url("grp/sub", "proj", "/issues", None, "gitlab-corp")
     assert "/projects/grp%2Fsub%2Fproj/issues" in url
 
 
-# ---------------- 2/3. 路由变体与顺序 ----------------
 
 def _first_match(path: str):
     scope = {"type": "http", "path": path, "method": "GET", "root_path": "",
@@ -100,7 +87,6 @@ def test_namespace_routes_resolve_three_segments():
 
 
 def test_namespace_separated_variant_wins_over_plain():
-    """`/-/` 形态必须命中分隔变体：否则 repo 段被贪婪判成 '-'（实测坑）。"""
     assert _first_match("/api/git-repo/grp/sub/proj/-/tree")[0] == \
         "/api/git-repo/{owner:path}/{repo}/-/tree"
 

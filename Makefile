@@ -1,47 +1,32 @@
-# Makefile — Grape unified build entry point
-#
-# Usage:
-#   make help    - show available targets
-#   make install - install package in editable mode (core deps)
-#   make install-dev - install with dev dependencies
-#   make test    - run pytest test suite
-#   make deploy-preflight - verify gateway /api/runtime upstream ownership (Issue #3764)
-#   make run     - start the API server (dev mode, port 3000)
-#   make sync-skills - sync official skills from grape-skills repo
-#   make lint    - run basic import/syntax checks
-#   make clean   - remove build artifacts and caches
-#   make docker  - build and run via docker-compose (from deploy/)
 
 PYTHON ?= $(shell [ -x venv/bin/python ] && echo venv/bin/python || echo python3)
 PORT ?= 3000
 VENV ?= .venv
-# 测试解释器：优先仓库自带的 venv/ 或 .venv/（本仓库部署用 venv/），否则退回 PYTHON
 TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
-# 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 
 .PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline
 
-help: ## Show this help
+help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-install: ## Install package in editable mode (core deps only)
+install:
 	$(PYTHON) -m pip install -e .
 
-install-dev: ## Install with dev dependencies (pytest, playwright, etc.)
+install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
 
-install-all: ## Install with all optional dependencies (mysql, obs, im, dev)
+install-all:
 	$(PYTHON) -m pip install -e ".[all]"
 
-install-worker: ## Install worker-only dependencies
+install-worker:
 	$(PYTHON) -m pip install -e ".[worker]"
 
-test: ## Run pytest test suite
+test:
 	$(PYTHON) -m pytest tests/ -v
 
-deploy-preflight: ## Verify gateway /api/runtime* upstream ownership (Issue #3764)
+deploy-preflight:
 	@for f in deploy/nginx-grape-cluster.conf deploy/nginx-grape-four-process.conf deploy/nginx-grape-compose.conf; do \
 		echo "== $$f"; \
 		$(PYTHON) scripts/verify_nginx_upstream.py --nginx-conf "$$f" || exit 1; \
@@ -52,30 +37,30 @@ deploy-preflight: ## Verify gateway /api/runtime* upstream ownership (Issue #376
 	@$(PYTHON) scripts/verify_nginx_upstream.py \
 		$(if $(NGINX_CONF),--nginx-conf "$(NGINX_CONF)",)
 
-test-domains: ## Run tests per domain in isolated processes (stable order; see tests/README.md)
+test-domains:
 	@rc=0; for d in $(DOMAINS); do \
 		echo "== tests/$$d =="; \
 		$(TEST_PYTHON) -m pytest tests/$$d -q --continue-on-collection-errors || rc=1; \
 	done; exit $$rc
 
-test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（复审 N-4）
+test-js:
 	@rc=0; for f in tests/js/test_*.js; do \
 		echo "== $$f"; node "$$f" >/dev/null || { rc=1; echo "FAILED: $$f"; }; \
 	done; exit $$rc
 
-test-fast: ## Run pytest (fast: skip slow/e2e markers)
+test-fast:
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
 
-test-runtime-baseline: ## tests/runtime 基线已知失败（quarantine）判定：只对新增/滞留条目判红（Issue #5177）
+test-runtime-baseline:
 	$(TEST_PYTHON) scripts/run_runtime_tests.py tests/runtime
 
-run: ## Start the API server (dev mode)
+run:
 	$(PYTHON) quickstart.py --native --foreground
 
-sync-skills: ## Sync official skills from grape-skills repo
+sync-skills:
 	bash scripts/sync_skills.sh
 
-lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
+lint:
 	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
 	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
 	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
@@ -107,10 +92,10 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 		tests/scripts/test_check_import_boundaries.py \
 		tests/scripts/test_check_comment_hygiene.py
 
-clean: ## Remove build artifacts and caches
+clean:
 	rm -rf build/ dist/ *.egg-info src/*.egg-info
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type d -name .pytest_cache -exec rm -rf {} + 2>/dev/null || true
 
-docker: ## Build and run via docker-compose (from deploy/)
+docker:
 	docker compose -f deploy/docker-compose.yml up --build

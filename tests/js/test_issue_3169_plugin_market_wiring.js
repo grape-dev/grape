@@ -1,17 +1,3 @@
-/*
- * Issue #3169 — 插件市场前端四件套 · Slice 1：市场页视图 + 壳层四处接线（源码级断言）
- *
- * Seam（用户可见行为 → 壳层接线契约 + 列表 API 契约）：
- *   1. 侧边栏「市场」聚合入口可见可点 → index.html 有 nav-scene-market 锚点
- *      （app.nav('scene-market')）；插件市场经市场页顶部一级 Tab 进入
- *      （2026-12 导航改造收敛入口，原独立 nav-plugins 锚点已移除）
- *   2. 点击后视图 chunk 被加载 → index.html 加载 /static-vue/viewjs/plugins.js，
- *      app.js VIEWS 含 'plugins'、NO_REPO_VIEWS 含 'plugins'（无仓库也可浏览市场）、
- *      nav 分发存在 view === 'plugins' 分支并调 renderPlugins
- *   3. 构建产物接线 → vite.config.js input 含 plugins → entries/plugins.js、viewCssMap 含 plugins
- *   4. 视图契约 → PluginMarketView.vue 存在，列表消费 GET /api/plugins
- *      （q/category_id/sort/page/page_size/scope/repo 全参）+ GET /api/plugins/categories
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -42,8 +28,6 @@ check('index.html 加载 viewjs/plugins.js', function () {
 });
 
 check('index.html 侧边栏经市场聚合入口进入（nav-plugins 独立锚点已被导航改造移除）', function () {
-  // 2026-12 导航改造（PR #3058）：侧栏「场景/技能/插件」收敛为「市场」聚合入口
-  // nav-scene-market；插件市场经市场页顶部一级 Tab（场景/技能/插件）进入。
   const html = read('shell/index.html');
   assert.ok(/id="nav-scene-market"/.test(html), '应有 nav-scene-market 市场聚合入口');
   assert.ok(/app\.nav\('scene-market'\)/.test(html), '点击应触发 nav scene-market');
@@ -66,7 +50,6 @@ check('app.js NO_REPO_VIEWS 含 plugins（无仓库上下文可进市场，repo 
 check('app.js nav 渲染分发 view === plugins → renderPlugins', function () {
   const js = read('shell/js/app.js');
   assert.ok(/view === 'plugins'/.test(js), "应有 view === 'plugins' 分支");
-  // #3395：前面新增了「plugins off 回退 dash」守卫，渲染分支需按内容定位（不按首个出现）
   const branch = js.match(/view === 'plugins'[\s\S]{0,400}renderPlugins/);
   assert.ok(branch, '分支内应调 renderPlugins');
 });

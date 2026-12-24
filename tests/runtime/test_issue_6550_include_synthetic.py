@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6550：issues list 默认过滤合成订阅卡，显式 include_synthetic 返回并标记。
-
-覆盖：
-1. 默认（include_synthetic=0）不含 is_synthetic=true 行，total 与过滤后集合一致。
-2. include_synthetic=1 返回合成行，字段 is_synthetic/synthetic_kind 完整、编号为空可识别。
-3. issue_number 为 0/空的 assignee 订阅卡均按 assignee_subscription 识别。
-4. PR 订阅伪卡片（is_pr_event）不是合成卡，默认口径下保留。
-5. 分页路径 SQL 过滤生效，total/has_more 与过滤后集合一致。
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -68,8 +58,6 @@ class TestIncludeSyntheticMocked:
             include_synthetic=include_synthetic, user={"id": 1, "org_id": 0})
 
     def test_default_excludes_synthetic(self, monkeypatch):
-        # 默认过滤在 SQL WHERE 完成（见 TestIncludeSyntheticDb 的分页 total 一致性用例），
-        # 路由层不再二次过滤，故 _query_tasks 只会返回 SQL 过滤后的真实行。
         items = [
             {"id": 11, "repo_key": _REPO, "issue_number": 85, "status": "active",
              "created_at": "2026-12-10 00:00:00"},

@@ -1,12 +1,3 @@
-/*
- * Issue #290 — 需求详情「查看 Issue」入口统一 /issues/（源码级断言）
- *
- * 2026-11-11 修复：Vue 版把 #290 的修复写回成 is_pr 分支，本次改回统一 /issues/。
- *   1. 「查看 Issue」按钮走 openIssueLink → 一律 /issues/{N}（无 is_pr 分支）
- *   2. PR 专属入口走 openPrLink → /pull/{N}（保留）
- *   3. 详情摘要行里的 #N ↗ 链接仍按 is_pr 区分（#290 明确 Out of Scope，不动）
- *   4. i18n detail.view_issue 文案存在
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

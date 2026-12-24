@@ -40,7 +40,7 @@ def _read_storage_bytes(storage_key: str):
         if storage is None or not storage_key:
             return None
         return storage.read_bytes(storage_key)
-    except Exception as e:  # noqa: BLE001 - 存储直连失败降级 URL
+    except Exception as e:
         log.debug(f"attachment materialize: storage read failed key={storage_key}: {e}")
         return None
 
@@ -61,7 +61,7 @@ def _download_url(url: str):
     try:
         with urllib.request.urlopen(url, timeout=_download_timeout()) as resp:
             return resp.read()
-    except Exception as e:  # noqa: BLE001 - 下载失败降级记录
+    except Exception as e:
         log.debug(f"attachment materialize: url download failed: {type(e).__name__}")
         return None
 
@@ -74,7 +74,7 @@ def materialize_attachments(attachments, dest_dir: str, *,
     limit = max_bytes if max_bytes is not None else _max_bytes()
     try:
         os.makedirs(dest_dir, exist_ok=True)
-    except Exception as e:  # noqa: BLE001 - 目录不可建 → 全部降级
+    except Exception as e:
         for att in attachments:
             result["degraded"].append({
                 "filename": _safe_filename((att or {}).get("filename")),
@@ -119,7 +119,7 @@ def materialize_attachments(attachments, dest_dir: str, *,
                 try:
                     with open(local_path, "rb") as f:
                         data = f.read()
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     log.debug(f"attachment materialize: local copy failed {local_path}: {e}")
                     data = None
         if data is None and url:
@@ -141,7 +141,7 @@ def materialize_attachments(attachments, dest_dir: str, *,
                 f.write(data)
             os.replace(tmp, dest)
             result["materialized"].append(fname)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             if fd >= 0:
                 try:
                     os.close(fd)
@@ -178,11 +178,7 @@ def rewrite_unresolved_attachments_placeholder(prompt: str, dest_dir: str,
             prompt = prompt.replace(marker + fname, ref)
         else:
             prompt = prompt.replace(marker + fname, _url_fallback_text(att))
-    # 裸目录占位符（其后无文件名）→ 真实物化目录；带文件名的残留不在这一步误替。
     prompt = re.sub(r"\{\{ATTACHMENTS_DIR\}\}(?!/)", dest_dir, prompt)
-    # 已知附件已逐文件替换；此步仍残留的 ``{{ATTACHMENTS_DIR}}/<name>`` 属清单外/过期
-    # 引用（构建与执行间清单变化）。不得落成不存在的绝对路径（死路径），保留可识别
-    # 占位并告警，由调用方/模型按降级说明处理，不虚构 URL。
     leftover = []
 
     def _downgrade(m):

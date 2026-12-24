@@ -1,15 +1,3 @@
-"""A2A 事件派发幂等台账（迁移 202612210005，Issue #7179）。
-
-同一 ``(repo, pr, head_sha)`` 的 a2a 复审会以不同源 seq 并发到达：事件创建是
-两行、派发是两路副本。去重键落在派发层台账，绑定实际派发事件 seq；无 head
-锚点的事件（issue 级）回落到事件 seq 键，保证同一事件重派仍被折叠。
-
-台账只记录派发权归属，事件本身仍是幂等键的持久查询源（payload 带
-``_a2a_dispatch_key``）：并发副本可先按键读台账、再按 seq 读事件状态。
-
-表归 runtime 域（三库拓扑落 ``<db_runtime>``），连接走 ``db_pair("runtime")``。
-``CREATE TABLE IF NOT EXISTS`` 幂等；失败抛出（不盖章、下次启动重试）。
-"""
 from __future__ import annotations
 
 TABLE = "grape_t_a2a_event_dispatch"
@@ -32,7 +20,6 @@ DDL = (
 
 
 def ensure_a2a_event_dispatch_dedupe_table() -> None:
-    """建表（幂等）；失败抛出由迁移执行器不盖章重试。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
@@ -45,7 +32,6 @@ def ensure_a2a_event_dispatch_dedupe_table() -> None:
 
 
 def verify_a2a_event_dispatch_dedupe_table() -> None:
-    """post_check：表在场且关键列存在才盖章。"""
     from src.kernel.config import log
     from src.kernel.ddl_safety import table_columns
     from src.kernel.owner_db import db_pair

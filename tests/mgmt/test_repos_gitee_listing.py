@@ -1,15 +1,3 @@
-"""仓库列表平台集合卡驱动化（2026-11-12）：gitee 绑定后能拉到仓库。
-
-背景（实查）：仓库域把平台集合硬编码成 ("gitcode","github")，导致
-- 已绑定 gitee 的用户 /repos/member?provider=gitee 静默返回非 gitee 仓；
-- user_repos 零 gitee 行 → 前端 Gitee Tab 恒空；
-- _fetch_and_cache 只有 github / else(gitcode) 两分支，拿 gitee token 也会去打 gitcode API。
-
-收口口径（对齐 S62 provider 端口契约）：
-1. 可列仓平台集合 = 平台卡目录（list_vcs_platforms），routes 不再持有平台字面量；
-2. 拉取走 create_provider(provider).fetch_repos_with_role（平台差异在 Provider/卡里）；
-3. repo_key 前缀由 provider 派生，归属判定用通用 `^<provider>:` 形态。
-"""
 import os
 
 SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -25,7 +13,6 @@ REPOS_PY = REPO_ROOT / "src/domains/mgmt/routes/repos.py"
 
 
 def test_listable_providers_follow_platform_cards():
-    """可列仓平台集合 = 平台卡目录（gitee 在册；源码无平台字面量二分）。"""
     from src.domains.mgmt.routes import repos
 
     assert "gitee" in repos._repo_listable_providers()
@@ -35,7 +22,6 @@ def test_listable_providers_follow_platform_cards():
 
 
 def test_fetch_and_cache_delegates_to_provider_port():
-    """_fetch_and_cache 走 create_provider(provider).fetch_repos_with_role，前缀=provider。"""
     from src.domains.mgmt.routes import repos
 
     mock_prov = MagicMock()
@@ -49,7 +35,6 @@ def test_fetch_and_cache_delegates_to_provider_port():
 
 
 def test_repo_key_matches():
-    """归属判定：前缀精确匹配；裸键（历史数据）归 gitcode；他平台前缀不折算。"""
     from src.domains.mgmt.routes import repos
 
     assert repos._repo_key_matches("gitee:a/x", "gitee")

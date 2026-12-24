@@ -1,9 +1,3 @@
-"""「创建项目」目标上下文（空间清单 + 个人登录名）缓存用例。
-
-口径（需求方拍板）：默认 1800s；meta > env > 默认；配置 0 = 完全不缓存；
-缓存键含 token 指纹（换 token/账号必须 miss）；返回体深拷贝。
-结构：缓存是应用服务（vcs.namespaces）的横切能力，provider 只表达平台事实。
-"""
 import pytest
 
 from src.domains.mgmt.vcs import namespaces as N
@@ -21,7 +15,6 @@ def _fresh(monkeypatch):
 
 @pytest.fixture()
 def spy(monkeypatch):
-    """替换实时采集，计数调用次数。"""
     calls = {"n": 0}
 
     def _fake(provider, token):
@@ -69,7 +62,7 @@ def test_second_call_hits(spy):
     a = _call()
     b = _call()
     assert spy["n"] == 1
-    assert a == b and a is not b          # 深拷贝：调用方改不坏缓存
+    assert a == b and a is not b
     assert N.stats()["hits"] == 1
 
 
@@ -90,7 +83,7 @@ def test_expiry_refetches(spy):
 
     _call()
     _base = _t.time()
-    N._CACHE._clock = lambda: _base + 3600   # 时间前进 1h > 默认 30min → 过期
+    N._CACHE._clock = lambda: _base + 3600
     _call()
     assert spy["n"] == 2
 

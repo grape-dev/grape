@@ -1,12 +1,3 @@
-"""Issue #5512：场景引擎绑定失效 —— unbound 显式化 / 快速失败 / 连续 unclaimed 降级。
-
-覆盖 Spec 验收：
-1. 绑定声明 vs 实例解析三态分类（no_binding/bound/partial/unbound）；
-2. 场景绑定全部解析不到 → engine-status 归入 unbound_nodes 且 all_offline 一致；
-3. 派发后绑定失效 → 120s 窗口内快速失败（`[unbound]` 原因，不再空等 900s）；
-4. 同场景连续 N 次 unclaimed → 只留证，不释放绑定（Issue #6990 起不兜底广播）；
-5. 快速失败窗口可配置且有边界。
-"""
 import json
 import os
 import sys
@@ -18,7 +9,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is5512"
 EVT_BASE = 55120
@@ -82,7 +73,6 @@ def _row(tid: str):
             "FROM agent_tasks WHERE id=?", (tid,)).fetchone()
 
 
-# ===== 1. 三态分类 =====
 
 class TestClassifyBinding:
     def test_no_binding(self):
@@ -103,7 +93,6 @@ class TestClassifyBinding:
         assert classify_binding(3, 0) == UNBOUND
 
 
-# ===== 2. 快速失败窗口配置 =====
 
 def test_fast_fail_seconds_default_and_clamp(monkeypatch):
     from src.domains.runtime.engine import binding_health as bh
@@ -112,15 +101,13 @@ def test_fast_fail_seconds_default_and_clamp(monkeypatch):
     monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "90")
     assert bh.fast_fail_seconds() == 90
     monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "abc")
-    assert 60 <= bh.fast_fail_seconds() <= 120  # 非法回落默认，不抛
+    assert 60 <= bh.fast_fail_seconds() <= 120
     monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "5")
-    assert bh.fast_fail_seconds() >= 60  # 越界收敛
+    assert bh.fast_fail_seconds() >= 60
 
 
-# ===== 2b. 快速失败窗口真实接线（判龄门槛，非仅文案） =====
 
 def test_fast_fail_window_gates_unbound_task_age_short(monkeypatch):
-    """配置 <120s 时，年轻 unbound 任务按配置窗口快速失败（SP1 接线断言）。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
 
@@ -142,7 +129,6 @@ def test_fast_fail_window_gates_unbound_task_age_short(monkeypatch):
 
 
 def test_fast_fail_window_gates_unbound_task_age_long(monkeypatch):
-    """配置 >120s 时，未达窗口的 unbound 任务不应在 120s 提前失败（SP1 接线断言）。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
 
@@ -163,7 +149,6 @@ def test_fast_fail_window_gates_unbound_task_age_long(monkeypatch):
     assert status == "queued", f"180s 窗口下 130s unbound 任务不应提前失败，实际 {status}"
 
 
-# ===== 3. scene_binding_state 显式 unbound =====
 
 def test_scene_binding_state_unbound_when_all_uids_missing(monkeypatch):
     import src.domains.mgmt.pipeline_config as pc
@@ -205,7 +190,6 @@ def test_scene_binding_state_bound_when_all_resolved(monkeypatch):
     assert st["declared_count"] == 1 and st["resolved_count"] == 1
 
 
-# ===== 4. 派发后绑定失效 → 快速失败（[unbound]） =====
 
 def test_stale_queued_task_unbound_fast_fails(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -231,7 +215,6 @@ def test_stale_queued_task_unbound_fast_fails(monkeypatch):
 
 
 def test_fast_fail_alert_runs_after_task_failure_commit(monkeypatch):
-    """告警落共享 meta 在判死提交之后：独立连接应已看到 failed，而非未提交的 queued。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
     from src.kernel.session_manager import new_sqlite_connection
@@ -266,11 +249,6 @@ def test_fast_fail_alert_runs_after_task_failure_commit(monkeypatch):
 
 
 def test_binding_usable_but_never_claimed_keeps_binding(monkeypatch):
-    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值只留证。
-
-    历史失败行按未排序的引擎顺序写入（[55125, 55124] / [55124, 55125] 混排），
-    走真实 SQL 聚合同一绑定集合，证明顺序无关（SP2/SP3）。不 monkeypatch streak。
-    """
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
 
@@ -294,13 +272,11 @@ def test_binding_usable_but_never_claimed_keeps_binding(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, _e, pool, source = _row("t_i5512_never")
-    # Issue #6990：连续无人认领不再释放池绑定改派全局池——绑定保持，source 不变。
     assert sorted(json.loads(pool)) == [55124, 55125], f"绑定不得被撕掉，实际 pool={pool!r}"
     assert source == "scene", f"来源不得被改写成 degraded，实际 {source!r}"
     assert "degraded" not in (result_text or ""), f"不得写降级文案，实际 {result_text!r}"
 
 
-# ===== 5. 连续 N 次 unclaimed → 只留证，不解绑 =====
 
 def test_consecutive_unclaimed_keeps_binding(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -309,7 +285,6 @@ def test_consecutive_unclaimed_keeps_binding(monkeypatch):
     _mk_task("t_i5512_deg", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[55121], seq=EVT_BASE + 2, scene=SCENE, tag="qa")
-    # 绑定仍有效（避免走 unbound 快速失败分支）
     monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
         "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
         "declared_count": 1, "resolved_count": 1,
@@ -325,7 +300,6 @@ def test_consecutive_unclaimed_keeps_binding(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, result_text, errors, pool, source = _row("t_i5512_deg")
-    # Issue #6990：达阈值只留证，不释放绑定、不改派全局池；任务按归因口径收敛。
     assert json.loads(pool) == [55121], f"绑定不得被撕掉，实际 pool={pool!r}"
     assert source == "scene", f"来源不得被改写成 degraded，实际 {source!r}"
     assert "degraded" not in (result_text or ""), f"不得写降级文案，实际 {result_text!r}"
@@ -358,7 +332,6 @@ def test_below_threshold_unclaimed_still_fails(monkeypatch):
     assert status == "queued", "未达阈值的 unclaimed 不应降级"
     assert pool and pool != "" and source == "scene"
 
-# ===== 6. engine-status：绑定全解析不到 → unbound_nodes 与 all_offline 一致 =====
 
 def test_engine_status_unbound_node_no_contradiction(monkeypatch):
     import src.domains.runtime.public as rp
@@ -376,7 +349,6 @@ def test_engine_status_unbound_node_no_contradiction(monkeypatch):
 
 
 def test_engine_status_partial_not_unbound(monkeypatch):
-    """partial（仍有在线实例）不得记 unbound_nodes，与派发/巡检同一尺子（S4）。"""
     import src.domains.mgmt.routes.scenes as scenes_mod
     import src.domains.runtime.public as rp
     from src.domains.mgmt.routes.scenes import _scene_engine_status
@@ -398,7 +370,6 @@ def test_engine_status_partial_not_unbound(monkeypatch):
 
 
 def test_engine_status_dangling_uids_do_not_fall_back_to_ids(monkeypatch):
-    """uids 非空但解析为空 → unbound，不得回落 ids（与派发 uid 路径同口径，S5）。"""
     import src.domains.runtime.public as rp
     from src.domains.mgmt.routes.scenes import _scene_engine_status
 
@@ -413,7 +384,6 @@ def test_engine_status_dangling_uids_do_not_fall_back_to_ids(monkeypatch):
     assert st["all_offline"] is True
 
 
-# ===== 7. 周期巡检：active 场景 unbound 即产出可观测告警 =====
 
 def test_sweep_scene_binding_health_emits_unbound_alert(monkeypatch):
     import src.domains.mgmt.public as mp
@@ -440,7 +410,6 @@ def test_sweep_scene_binding_health_emits_unbound_alert(monkeypatch):
     assert _calls, "unbound 场景必须产出告警"
 
 
-# ===== 8. Issue #6683：边沿触发 + 24h 同键静默 + 每轮一行汇总 =====
 
 _UNBOUND_STATE = {
     "scene_id": SCENE, "agent_type": "qa", "status": "unbound",
@@ -469,11 +438,6 @@ class _FakeClock:
 
 
 def test_sweep_alert_ttl_anchored_to_silence(monkeypatch):
-    """TTL 取值须锚定静默期（业务要求 24h），不得是无出处的 604800 上界。
-
-    回归 B2 数值闸门：TTL 只承担静默驻留，若重新引入可放大的上界占位，
-    淘汰前驻留时长会脱离验收口径。
-    """
     bh = _reset_bh_state(monkeypatch)
     monkeypatch.delenv("BINDING_SWEEP_ALERT_TTL", raising=False)
     assert bh.sweep_alert_ttl() == bh._silence_seconds() == 86400
@@ -482,7 +446,6 @@ def test_sweep_alert_ttl_anchored_to_silence(monkeypatch):
 
 
 def test_same_key_emits_once_within_24h(monkeypatch):
-    """6 轮稳态同一键：首见 emit 1 次，其余全部静默累计 suppressed。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
@@ -496,7 +459,6 @@ def test_same_key_emits_once_within_24h(monkeypatch):
 
 
 def test_reemit_only_after_silence_expiry(monkeypatch):
-    """静默期满（≥24h）后才允许再次 emit。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
@@ -505,12 +467,11 @@ def test_reemit_only_after_silence_expiry(monkeypatch):
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
     clock.now += 3600
     assert not bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
-    clock.now += 82800  # 累计 86400+：静默期满
+    clock.now += 82800
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
 
 
 def test_recovered_edge_and_reentry(monkeypatch):
-    """unbound→bound 输出 `-` 边沿；恢复后再现按新边沿 emit，重复恢复不重发。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
@@ -520,12 +481,10 @@ def test_recovered_edge_and_reentry(monkeypatch):
     rec = bh.alert_binding_recovered("gitcode:x/5512", SCENE, "qa")
     assert rec["emitted"] is True, "恢复边沿必须产出 `-` diff"
     assert not bh.alert_binding_recovered("gitcode:x/5512", SCENE, "qa")["emitted"]
-    # 恢复后再现（1 轮内）：边沿翻转 → emit
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
 
 
 def test_sweep_recovered_edge_when_key_stays_in_rows(monkeypatch, caplog):
-    """节点恢复绑定后仍留在 rows：巡检必须识别为恢复并输出 `-`，不能因 seen 漏判。"""
     import logging
     import src.domains.mgmt.public as mp
     bh = _reset_bh_state(monkeypatch)
@@ -551,7 +510,6 @@ def test_sweep_recovered_edge_when_key_stays_in_rows(monkeypatch, caplog):
 
 
 def test_evicted_key_stays_silent_within_silence(monkeypatch):
-    """容量淘汰后重建的键沿用影子 last_emit 续算静默，连续两轮均不重发。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
@@ -560,7 +518,6 @@ def test_evicted_key_stays_silent_within_silence(monkeypatch):
 
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
     t0 = clock.now
-    # 以更“新”的 last_emit 填满容量，使目标键成为最旧而被淘汰
     from src.domains.runtime import public as rt
     seeded = {("gitcode:x/5512", SCENE, "qa"): {
         "phase": "unbound", "first_seen": t0, "last_emit": t0,
@@ -579,8 +536,6 @@ def test_evicted_key_stays_silent_within_silence(monkeypatch):
 
 
 def test_cross_replica_single_emit_4x6_rounds(monkeypatch, caplog):
-    """4 副本 × 6 轮（模拟 GET_LOCK 竞争）：同键仅持锁副本 emit 1 次明细，
-    每轮 1 行汇总；未持锁副本静默跳过。"""
     import logging
     from src.domains.runtime.engine import cleanup as _cleanup
     bh = _reset_bh_state(monkeypatch)
@@ -626,14 +581,12 @@ def test_cross_replica_single_emit_4x6_rounds(monkeypatch, caplog):
 
 
 def test_suppression_survives_replica_rotation(monkeypatch):
-    """持锁副本轮换/重启：新副本读回 meta 里的 last_emit，不得按「首见」重发。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
     st = dict(_UNBOUND_STATE)
 
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
-    # 模拟新副本进程：清空进程内状态，共享存储保留
     monkeypatch.setattr(bh, "_sweep_state", {}, raising=False)
     monkeypatch.setattr(bh, "_sweep_evicted", {}, raising=False)
     clock.now += 60
@@ -642,7 +595,6 @@ def test_suppression_survives_replica_rotation(monkeypatch):
 
 
 def test_unbound_alert_non_holder_is_observable(monkeypatch, caplog):
-    """非持锁副本跳过 emit 时必须留痕 + 计数，不得静默丢失快速失败告警。"""
     import logging
     from src.domains.runtime.engine import cleanup as _cleanup
 
@@ -675,7 +627,6 @@ def test_unbound_alert_non_holder_is_observable(monkeypatch, caplog):
 
 
 def test_replica_lock_legacy_and_own_modes(monkeypatch):
-    """legacy 恒放行；own 模式下被他人持有时 acquire=False（跨副本互斥生效前提）。"""
     from src.domains.runtime.engine import cleanup
 
     monkeypatch.setattr(cleanup, "_use_own_sweeper_conn", lambda: False, raising=True)

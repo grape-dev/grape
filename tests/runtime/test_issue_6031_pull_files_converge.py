@@ -1,11 +1,3 @@
-"""Issue #6031：PR 变更文件翻页收敛 + GitCode/GitLab 三形态取全。
-
-验收口径：
-- merge_gate._pull_files_all_pages 与 files_enrich.fetch_files_via_api 均委派
-  #6022 唯一实现（git_repo_api._pull_files_fetch_all），三形态下 >per_page 分页取全；
-- 仓内 /pulls/{n}/files 翻页循环只保留 git_repo_api 一处；
-- 上游无总数时不得把页内条数当总数（_pull_files_fetch_all 的 hint 保持 None）。
-"""
 import inspect
 from pathlib import Path
 
@@ -83,7 +75,6 @@ def test_files_enrich_fetch_files_via_api_three_shapes(monkeypatch, provider, pa
 
 
 def test_no_upstream_total_does_not_use_page_count_as_total(monkeypatch):
-    """上游无总数：第一页满 100 时不得把 100/页内条数当成总数。"""
     _install_upstream(monkeypatch, [_files("gh", 100), []], provider="github")
     files, hint, complete = _pull_files_fetch_all("o", "r", 7, "github", "tok")
     assert len(files) == 100
@@ -92,7 +83,6 @@ def test_no_upstream_total_does_not_use_page_count_as_total(monkeypatch):
 
 
 def test_unknown_shape_is_empty_and_not_a_zero_changed_list(monkeypatch):
-    """未知形态（错误回显）显式未知：文件为空、总数 None，不退化成 0 变更。"""
     _install_upstream(monkeypatch, [{"ok": True}], provider="gitcode")
     files, hint, complete = _pull_files_fetch_all("o", "r", 7, "gitcode", "tok")
     assert files == []
@@ -119,12 +109,6 @@ def test_repo_has_single_pull_files_pagination_loop():
     assert hits == ["domains/runtime/vcs/git_repo_support.py"], hits
 
 def test_gitlab_top_level_diff_normalized_for_conflict_scan(monkeypatch):
-    """GitLab `/changes` 的 diff 在**顶层 `.diff`**：取数出口必须归一到 `.patch.diff`。
-
-    否则 merge gate 的 `scan_pull_files` 只认 `item["patch"]`，取到了文件也扫不到内容
-    → 未合并 PR 的冲突标记扫描在 gitlab 上仍然恒空（实测：顶层 `.diff` 0 命中，
-    `.patch.diff` 2 命中）。
-    """
     conflict = "@@ -1 +1 @@\n+<<<<<<< HEAD\n+x\n+=======\n+y\n+>>>>>>> b\n"
     changes = [{"old_path": "a.py", "new_path": "a.py", "diff": conflict}]
     _install_upstream(monkeypatch, [{"changes": changes}], provider="gitlab")
@@ -137,7 +121,6 @@ def test_gitlab_top_level_diff_normalized_for_conflict_scan(monkeypatch):
 
 
 def test_incomplete_scan_leaves_a_warning_signal(monkeypatch, caplog):
-    """页数封顶仍满页（逐页不同）→ complete=False，merge gate 必须留痕不静默。"""
     pages = [{"files": [{"filename": f"cap-{p}-{i}.py"} for i in range(100)]}
              for p in range(1, 21)]
     _install_upstream(monkeypatch, pages)
@@ -148,7 +131,6 @@ def test_incomplete_scan_leaves_a_warning_signal(monkeypatch, caplog):
 
 
 def test_files_enrich_warns_on_incomplete_scan(monkeypatch, caplog):
-    """CS3-01 复审：files_enrich 不得静默返回部分列表（与 merge_gate 同口径留痕）。"""
     pages = [{"files": [{"filename": f"cap-{p}-{i}.py"} for i in range(100)]}
              for p in range(1, 21)]
     _install_upstream(monkeypatch, pages)

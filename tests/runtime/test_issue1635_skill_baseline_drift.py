@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #1635：技能物化包与仓库基线双向漂移校验回归。
-
-覆盖：
-  1. collect_manifest / package_digest 确定性（排除 .tmp 与 FALLBACK.md）；
-  2. validate_skill_dir 反向漂移 extra（包多基线外文件）+ baseline_lag 版本语义；
-  3. official 漂移 → 阻断（不落盘，走既有回退）；
-  4. user 漂移 → 不阻断，仅记录 drift；
-  5. stale_package（包 < 基线）→ official 阻断；
-  6. content_mismatch（同版本文件集不同）→ official 阻断；
-  7. 基线缺失 baseline_unavailable 不阻断；来源行含 skill_id/scope/version/digest。
-"""
 import io
 import os
 import subprocess
@@ -51,14 +39,12 @@ def baseline(tmp_path):
     })
 
 
-# ── 1. manifest / digest ─────────────────────────────────────────
 
 def test_collect_manifest_and_digest_deterministic(tmp_path):
     d = _write_skill(str(tmp_path), "demo", {
         "SKILL.md": "# demo",
         "references/a.md": "a",
     })
-    # 非技能资产不参与清单
     with open(os.path.join(d, "FALLBACK.md"), "w", encoding="utf-8") as f:
         f.write("fallback")
     tmp = os.path.join(d, ".tmp-x")
@@ -69,13 +55,11 @@ def test_collect_manifest_and_digest_deterministic(tmp_path):
     assert sm.collect_manifest(d) == ["SKILL.md", "references/a.md"]
     first = sm.package_digest(d)
     assert len(first) == 16 and first == sm.package_digest(d)
-    # 内容变化但大小不变 → digest 不变（仅 rel+size 指纹）
     with open(os.path.join(d, "references/a.md"), "w", encoding="utf-8") as f:
         f.write("b")
     assert sm.package_digest(d) == first
 
 
-# ── 2. 反向漂移 extra + baseline_lag ─────────────────────────────
 
 def test_validate_detects_extra_and_baseline_lag(tmp_path, baseline):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -89,12 +73,10 @@ def test_validate_detects_extra_and_baseline_lag(tmp_path, baseline):
     assert drift["missing"] == []
     assert drift["version"]["package"] == "3.4.0"
     assert drift["version"]["baseline"] == "3.1.0"
-    # 包比基线新 → 仅提示补基线，不阻断
     assert drift["version"]["kind"] == "baseline_lag"
     assert sm.drift_blocks(drift, "official") is False
 
 
-# ── 3. official 漂移阻断 ─────────────────────────────────────────
 
 def test_baseline_lag_not_block_official(tmp_path, baseline):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -107,12 +89,10 @@ def test_baseline_lag_not_block_official(tmp_path, baseline):
     ok, reason = sm.materialize_skill_dir_atomic(
         skills_root, "issue-cli", pkg,
         baseline_dir=baseline, scope="official", meta=meta)
-    # 包比基线新（baseline_lag）→ 提示补基线，不阻断
     assert ok is True, reason
     assert meta["drift"]["extra"] == ["references/cross-scene-handoff.md"]
 
 
-# ── 4. user 漂移仅告警不阻断 ─────────────────────────────────────
 
 def test_user_drift_warns_not_blocks(tmp_path, baseline):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -130,7 +110,6 @@ def test_user_drift_warns_not_blocks(tmp_path, baseline):
         skills_root, "issue-cli", "references", "cross-scene-handoff.md"))
     assert meta["drift"]["extra"] == ["references/cross-scene-handoff.md"]
 
-    # zip 渠道同样执行漂移校验（三渠道统一）
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("issue-cli/SKILL.md", SKILL_340)
@@ -146,7 +125,6 @@ def test_user_drift_warns_not_blocks(tmp_path, baseline):
         ["references/cross-scene-handoff.md"]
 
 
-# ── 5. stale_package（包 < 基线）official 阻断 ───────────────────
 
 def test_stale_package_blocks_official(tmp_path, baseline):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -167,7 +145,6 @@ def test_stale_package_blocks_official(tmp_path, baseline):
     assert "baseline drift" in reason
 
 
-# ── 6. content_mismatch（同版本文件集不同）official 阻断 ─────────
 
 def test_content_mismatch_same_version_blocks_official(tmp_path, baseline):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -179,11 +156,9 @@ def test_content_mismatch_same_version_blocks_official(tmp_path, baseline):
     assert drift["version"]["package"] == drift["version"]["baseline"] == "3.1.0"
     assert drift["version"]["kind"] == "content_mismatch"
     assert sm.drift_blocks(drift, "official") is True
-    # user scope 下同样内容只告警不阻断
     assert sm.drift_blocks(drift, "user") is False
 
 
-# ── 7. 基线缺失不阻断 + 来源行字段 ──────────────────────────────
 
 def test_baseline_unavailable_not_block_and_source_line(tmp_path):
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
@@ -222,10 +197,8 @@ def test_baseline_unavailable_not_block_and_source_line(tmp_path):
     assert msg["data"]["skill_source"]["drift"]["version"]["kind"] == \
         "baseline_unavailable"
 
-# ── 8. review 修复：兼容调用不误算漂移 / 回退与降级来源 ──────────
 
 def test_legacy_call_no_baseline_skips_drift(tmp_path):
-    """旧调用（无 scope/baseline）不自动解析基线，drift 为空、source 仍构造。"""
     pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
         "SKILL.md": SKILL_340,
         "references/issue-runbook.md": "# runbook",
@@ -239,7 +212,6 @@ def test_legacy_call_no_baseline_skips_drift(tmp_path):
 
 
 def test_official_fallback_source_uses_official_scope(tmp_path, monkeypatch):
-    """官方包回退成功：逐源为 official、skill_id=0（不混用主渠道 id）。"""
     official = _write_skill(str(tmp_path / "official"), "issue-cli", {
         "SKILL.md": SKILL_310,
         "references/issue-runbook.md": "# runbook",
@@ -257,7 +229,6 @@ def test_official_fallback_source_uses_official_scope(tmp_path, monkeypatch):
 
 
 def test_degraded_has_source_and_drift(tmp_path, monkeypatch):
-    """degraded 结果也构造 source/drift，调用点取用不落空。"""
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
     res = sm.materialize_skill_with_fallback(
@@ -270,7 +241,6 @@ def test_degraded_has_source_and_drift(tmp_path, monkeypatch):
 
 
 def test_agent_type_fallback_has_official_source(tmp_path, monkeypatch):
-    """agent_type 回退成功同样构造 official source/drift。"""
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
     checker = _write_skill(str(tmp_path / "official"), "grape-skill-validator", {
@@ -288,7 +258,6 @@ def test_agent_type_fallback_has_official_source(tmp_path, monkeypatch):
     assert "drift" in res and res["drift"] is not None
 
 
-# ── 9. review 修复：全量扫描脚本按四元组解包可运行 ───────────────
 
 def test_scan_script_runs_without_unpack_error(tmp_path):
     _write_skill(str(tmp_path), "issue-cli", {
@@ -303,14 +272,8 @@ def test_scan_script_runs_without_unpack_error(tmp_path):
     assert "扫描技能总数: 1" in out.stdout
 
 
-# ── 10. review 修复：来源 meta 惰性取值 + 调用点覆盖 ──────────────
 
 def test_lazy_scope_skill_id_resolved_after_primary(tmp_path, monkeypatch):
-    """scope/skill_id 传 callable 时须在 primary() 执行后取值。
-
-    复现事件：primary 内部才写入来源 meta，参数若在调用前求值则恒为
-    scope="" / skill_id=0，漂移校验被跳过。
-    """
     official = _write_skill(str(tmp_path / "official"), "issue-cli", {
         "SKILL.md": SKILL_310,
         "references/issue-runbook.md": "# runbook",
@@ -332,14 +295,11 @@ def test_lazy_scope_skill_id_resolved_after_primary(tmp_path, monkeypatch):
     assert res["status"] == "ok"
     assert res["source"]["scope"] == "official"
     assert res["source"]["skill_id"] == 0
-    # scope 非空 → 基线校验已启用（drift 必须有值，不能为 None）
     assert res.get("drift") is not None
     assert res["drift"]["baseline_available"] is True
 
 
 def test_direct_materialize_call_point_passes_lazy_source(tmp_path, monkeypatch):
-    """event_pipeline._materialize_direct_workdir 调用点：按名官方命中后
-    物化结果必须携带 official 来源与非空 drift（修复惰性 meta 恒空）。"""
     import src.kernel.config as cfg
     official = _write_skill(str(tmp_path / "official"), "demo-skill", {
         "SKILL.md": "# demo\n",
@@ -358,10 +318,8 @@ def test_direct_materialize_call_point_passes_lazy_source(tmp_path, monkeypatch)
     assert mat.get("drift") is not None
 
 
-# ── 11. review 修复：worker 官方回退来源口径 ─────────────────────
 
 def test_worker_official_same_name_fallback_uses_official_source(tmp_path, monkeypatch):
-    """worker 同名官方包回退：source 用 official/0，不沿用任务原始 skill_id。"""
     import json
     from src.domains.runtime.engine import agent as ra
     import src.domains.mgmt.user.db as udb
@@ -386,7 +344,6 @@ def test_worker_official_same_name_fallback_uses_official_source(tmp_path, monke
 
 
 def test_worker_agent_type_fallback_builds_source(tmp_path, monkeypatch):
-    """agent_type 检查器回退（异名，原技能名无 SKILL.md）也必须构造 source/drift。"""
     import json
     from src.domains.runtime.engine import agent as ra
 

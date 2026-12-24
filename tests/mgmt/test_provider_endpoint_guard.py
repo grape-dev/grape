@@ -1,5 +1,3 @@
-"""Provider endpoint guard: write boundary, worker fetch boundary and use gate."""
-# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -98,14 +96,12 @@ def test_sandbox_manager_gate_rejects_unsafe_config(caplog):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("src.domains.runtime.agents.sandbox.detect.detect_capabilities",
                    lambda *a, **k: {"bwrap_available": True})
-        # endpoint 被拒 = 独立 fail-closed：不构造 provider，也不回落本地 bwrap
         with pytest.raises(SandboxProviderUnavailable) as exc:
             manager._select_provider_from_context(ctx, "devbox")
 
     assert exc.value.code == "provider_unavailable"
     assert exc.value.reason == "endpoint_rejected:endpoint_private_network"
     assert exc.value.endpoint_code == "endpoint_private_network"
-    # 消息不回显 endpoint（可能带 userinfo/凭据）
     assert "10.0.0.3" not in str(exc.value)
     assert called == []
     assert any("stage=sandbox-manager" in r.getMessage()

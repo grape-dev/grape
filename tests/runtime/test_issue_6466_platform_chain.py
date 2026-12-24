@@ -1,4 +1,3 @@
-"""Issue #6466：评论语义路由 / 格式类复审退回 / 子进程活动判据。"""
 from __future__ import annotations
 
 import types
@@ -12,9 +11,8 @@ from src.domains.runtime.pipeline.comment_semantic_routing import classify_comme
 
 
 def _ensure_qa_gate_importable(monkeypatch):
-    """qa_gate 顶部依赖 kernel 配置；测试环境缺省时注入最小桩。"""
     try:
-        import src.domains.runtime.qa_gate  # noqa: F401
+        import src.domains.runtime.qa_gate
         return
     except Exception:
         pass
@@ -152,7 +150,6 @@ class TestSemanticRouting:
 
 
     def test_done_terminal_not_rerouted_by_semantic(self, monkeypatch):
-        """done 已终态：语义分类不得把评论重新派给下游节点。"""
         import src.api.session_store as store
         import src.domains.runtime.pipeline.event_pipeline as ep
 

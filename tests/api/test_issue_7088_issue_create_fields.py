@@ -1,10 +1,3 @@
-"""Issue #7088: priority/issue_type must land on create and be rejected when unsupported.
-
-Covers both create paths without upstream calls:
-- git-repo proxy: native payload mapping + write-after-read verification;
-- unified create: route parsing/validation and field pass-through;
-- detail readback: VCS issue fields surface as top-level priority/issue_type.
-"""
 import asyncio
 import importlib
 import json
@@ -52,7 +45,6 @@ def _patch_transport(monkeypatch, readback):
     return calls
 
 
-# ---------- shared validation / mapping ----------
 
 def test_gitcode_native_fields_map_priority_to_severity():
     assert fields.issue_create_native_fields(
@@ -91,7 +83,6 @@ def test_verify_reports_silent_default():
         {"priority": 3, "issue_type": "Task-任务"}, 3, "Task-任务") is None
 
 
-# ---------- git-repo proxy create ----------
 
 def test_gitrepo_create_forwards_fields_and_verifies(monkeypatch):
     calls = _patch_transport(monkeypatch, {"number": 640, "priority": 3,
@@ -166,7 +157,6 @@ def test_vcs_api_client_gitcode_payload_uses_native_fields(monkeypatch):
     assert "issue_type=Task-%E4%BB%BB%E5%8A%A1" in body or "issue_type=Task-任务" in body
 
 
-# ---------- unified create route ----------
 
 def test_unified_create_passes_fields(monkeypatch):
     captured = {}
@@ -207,7 +197,6 @@ def test_unified_create_rejects_invalid_field(monkeypatch):
     assert called["n"] == 0
 
 
-# ---------- detail readback ----------
 
 def test_detail_vcs_readback_exposes_priority_and_type(monkeypatch):
     monkeypatch.setattr(issues_mod, "_vcs_issue_lookup", lambda *a, **k: {

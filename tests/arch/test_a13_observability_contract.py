@@ -1,21 +1,3 @@
-"""A13 可观测契约棘轮：Traces + Profiles 的**代码接线**（平台后端不参与断言）。
-
-A13 口径（2026-12-23 复审整改）：不再接受「没有 Tempo/OTel 后端，只做可验证的
-ID 传播」。代码侧必须真实创建 span、透传 W3C traceparent、打 Pyroscope
-feature_profile 标签；Tempo/Pyroscope 未部署只允许 **no-op**（零副作用），不能
-把「未部署」当成接线豁免。验收口径是 **ID + span 导出双断言**：
-
-1. 行为级：``tests/mgmt/test_worker_job_unified_queue.py`` 用 OTel
-   ``InMemorySpanExporter`` 断言 enqueue/claim/report 三段 span 的 name/属性/
-   parent 链与 traceparent 往返（本文件不重复跑）；
-2. 静态级：本文件钉住 mgmt / Worker / kernel 的接线点、Profiles 标签的**低基数**
-   （provider_id/job_type，禁止 job_id）以及「未配置即 no-op」的实现前提；
-3. 文档级：设计文档 §10.24 必须写清「代码已接 / 平台待部署 / 未部署 no-op」和
-   平台侧验收命令，防止把 BLOCKED 静默改写成「已满足」。
-
-真实 Tempo/Pyroscope 后端未部署：本文件证明的是代码接线，不是「已在 Tempo
-检索到」的证据。
-"""
 from __future__ import annotations
 
 import ast
@@ -31,7 +13,6 @@ PROFILING = ROOT / "src" / "kernel" / "profiling.py"
 BEHAVIOR = ROOT / "tests" / "mgmt" / "test_worker_job_unified_queue.py"
 DOC = ROOT / "docs" / "design" / "global-workers.md"
 
-# 旧的「只传播 ID」豁免口径，出现即红。
 _OLD_WORDING = (
     "没有 Tempo/OTel 后端",
     "只做可验证的 ID 传播",
@@ -76,7 +57,6 @@ def _call_names(node) -> set[str]:
 
 
 def test_mgmt_job_path_creates_real_feature_spans():
-    """enqueue/claim/report 三个入口都必须有具名 feature_span。"""
     tree = _tree(MGMT)
     for func_name, span_name in _JOB_SPANS:
         node = _function(tree, func_name)
@@ -87,13 +67,11 @@ def test_mgmt_job_path_creates_real_feature_spans():
 
 
 def test_traceparent_is_propagated_through_payload():
-    """payload 必须同时携带 _trace_id 与 W3C _traceparent（ID + 上下文双写）。"""
     tree = _tree(MGMT)
     for func_name in ("enqueue_sandbox_worker_job", "claim_sandbox_probe_job"):
         consts = _string_constants(_function(tree, func_name))
         assert "_trace_id" in consts
         assert "_traceparent" in consts, f"{func_name} 未透传 traceparent"
-    # report 侧从 result（Worker 执行 span）或 payload 恢复父上下文。
     report = _function(tree, "report_sandbox_probe_job")
     assert "_traceparent" in _string_constants(report)
     assert "_worker_job_trace_context" in _call_names(report)
@@ -102,7 +80,6 @@ def test_traceparent_is_propagated_through_payload():
 
 
 def test_worker_execution_has_span_and_profiling_labels():
-    """Worker 执行路径：worker_job.execute span + worker_job_profile 低基数标签。"""
     tree = _tree(WORKER)
     consts = {n.value for n in ast.walk(tree)
               if isinstance(n, ast.Constant) and isinstance(n.value, str)}
@@ -161,7 +138,6 @@ def test_profiling_unconfigured_is_zero_side_effect_noop(monkeypatch):
 
 
 def test_no_id_propagation_only_exemption_left():
-    """删掉「没有后端所以只传播 ID」的豁免口径。"""
     for path in (MGMT, WORKER, BEHAVIOR, DOC):
         text = path.read_text(encoding="utf-8")
         for phrase in _OLD_WORDING:
@@ -169,7 +145,6 @@ def test_no_id_propagation_only_exemption_left():
 
 
 def test_behavior_test_asserts_id_and_span_export():
-    """行为用例必须双断言：真实 span 导出（InMemory）+ traceparent trace id 不变。"""
     text = BEHAVIOR.read_text(encoding="utf-8")
     for needle in ("InMemorySpanExporter", "worker_job.enqueue", "worker_job.claim",
                    "worker_job.report", "traceparent", ".parent", "noop"):
@@ -178,7 +153,6 @@ def test_behavior_test_asserts_id_and_span_export():
 
 
 def test_design_doc_states_code_wired_vs_platform_undeployed():
-    """文档必须区分「代码已接」与「平台未部署」，并给出平台侧验收命令。"""
     assert DOC.exists(), f"设计文档不存在: {DOC}"
     text = DOC.read_text(encoding="utf-8")
     assert "## 10.24" in text, "缺 A13 可观测章节"

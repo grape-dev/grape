@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6249：技能 scope 与场景 scope 不匹配的前置校验。
-
-覆盖：
-  R1 共享校验函数 ``scene_skill_scope.evaluate_scene_consistency`` 返回
-     根因标记 scope_mismatch + 至少一条可执行修复路径；
-  R2 场景保存/更新入口 ``_validate_scene_skill_scope`` 硬拒绝（400 结构化），
-     可经 ``GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH=warn`` 降级为告警放行；
-  R3 派发前置校验失败留痕带根因 scope_mismatch，可区分环境类失败；
-  R4 scope 一致场景回归不受影响。
-"""
 import json
 import os
 import sys
@@ -16,10 +5,10 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+import pytest
+from fastapi import HTTPException
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _unique():
@@ -60,7 +49,6 @@ def _mismatch_scope_info(repo_key, sname):
 
 
 class TestSharedConsistency:
-    """R1：共享校验函数的结构化产出。"""
 
     def test_mismatch_returns_root_cause_and_repair_paths(self):
         from src.api.scene_skill_scope import evaluate_scene_consistency
@@ -99,7 +87,6 @@ class TestSharedConsistency:
 
 
 class TestSaveEntry:
-    """R2：保存/更新入口硬拒绝 + 可配置降级。"""
 
     def test_save_rejects_with_structured_scope_fields(self):
         from src.domains.mgmt.routes.scenes import _validate_scene_skill_scope
@@ -127,7 +114,6 @@ class TestSaveEntry:
         try:
             _mk_skill("user", "42", s)
             monkeypatch.setenv("GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH", "warn")
-            # 不抛异常即降级放行
             _validate_scene_skill_scope(
                 [{"id": "issue", "tag": "issue", "skill": s}],
                 repo, scene_id="sc-6249", operator_id="7")
@@ -136,7 +122,6 @@ class TestSaveEntry:
 
 
 class TestDispatchTrace:
-    """R3：派发 failed 留痕根因 scope_mismatch，与环境类失败区分。"""
 
     def test_dispatch_fail_marks_scope_mismatch(self):
         from src.domains.runtime.pipeline.event_pipeline import (
@@ -207,7 +192,6 @@ class TestDispatchTrace:
 
 
 class TestA2A400:
-    """R5：A2A 400 回执透出 root_cause + repair_paths（Issue #6249）。"""
 
     _SKILL = "usk6249_a2a"
 

@@ -1,12 +1,3 @@
-"""Issue #6086：平台台账有、VCS 侧缺号（同步缺口）的识别与降级路径。
-
-覆盖：
-- ``issue_sync_gap.resolve_issue_sync`` 三态裁决 + 核验结果回写台账；
-- ``issues detail`` 对未核验卡片现场核验并输出 ``vcs_check=missing``；
-- ``git-repo issues get`` 上游 404 + 平台台账存在 → ``error_code=VCS_ISSUE_MISSING``；
-- ``git-repo issues comments create`` 404 → 可机读错误，或显式降级为平台事件流；
-- 平台台账也没有时，404 保持原样（不与同步缺口混淆）。
-"""
 import os
 import sys
 
@@ -131,7 +122,6 @@ def test_issue_detail_reports_vcs_missing(monkeypatch):
     _mk(468)
     monkeypatch.setattr(event_pipeline, "fetch_issue_via_vcs",
                         lambda rk, n: ("missing", {}))
-    # detail 的 state/labels 读回不参与本用例（避免真实上游出网）。
     monkeypatch.setattr(issues_routes, "_vcs_issue_lookup", lambda *a, **k: None)
 
     r = client.get(f"/api/issues/{OWNER}/{REPO}/468")
@@ -232,7 +222,6 @@ def test_git_repo_comment_platform_fallback_writes_event(monkeypatch):
     assert row[3] == "platform_fallback"
 
 def test_platform_fallback_write_failure_returns_502(monkeypatch):
-    """降级评论写库失败（append_event return 0）不得回 200 伪装成功（QA Required 1）。"""
     import src.domains.runtime.event_store as event_store
 
     _mk(468)
@@ -245,7 +234,6 @@ def test_platform_fallback_write_failure_returns_502(monkeypatch):
 
     monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
     monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _raise_404)
-    # 模拟 append_event 吞异常后返回 0（写失败）
     monkeypatch.setattr(event_store, "append_event", lambda **k: 0)
 
     r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/468/comments",
@@ -264,9 +252,7 @@ def test_sync_gap_detail_substitutes_placeholders():
 
 
 def test_platform_sync_gap_uses_multi_provider_aliases():
-    """按 _repo_keys_of 多平台别名超集查台账，跨 provider 行不漏判（QA Spec-2）。"""
-    _mk(468)  # 台账行 repo_key=gitcode:test6086/syncgap
-    # 请求 provider 派生为 github，但别名超集应命中 gitcode 行
+    _mk(468)
     got = git_repo_api._platform_issue_sync_gap(OWNER, REPO, 468, "github")
     assert got is not None
     assert got["repo_key"] == REPO_KEY

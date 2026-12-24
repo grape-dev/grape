@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4260：技能详情缺 id 的 API 层哨兵拦截。
-
-验证点：
-  1. ``''`` / ``'undefined'`` / ``'null'``（含大小写与首尾空白变体）→ 400 invalid_skill_id，
-     不再落到名称解析误报 404「技能未找到」。
-  2. 该拦截不得扩大为「非数字即 400」——未知技能名仍走 resolve_skill_id 返回 404
-     （守住 Issue #630 的名称深链契约）。
-  3. ``GET /api/skills/by-id/``（空路径）由专用路由返回 400，而非路由未命中 404。
-"""
 import os
 
 os.environ.setdefault(
@@ -33,7 +23,6 @@ def test_sentinel_id_returns_400_invalid_skill_id(sentinel):
 
 
 def test_unknown_name_still_404_not_400(monkeypatch):
-    """哨兵拦截不得误伤名称深链：未知名称仍按 #630 语义返回 404。"""
     import src.domains.mgmt.user.db as user_db
     monkeypatch.setattr(user_db, "resolve_skill_id", lambda *a, **kw: None)
     with pytest.raises(HTTPException) as ei:
@@ -43,7 +32,6 @@ def test_unknown_name_still_404_not_400(monkeypatch):
 
 
 def test_empty_path_route_returns_400():
-    """``/by-id/`` 空路径由专用路由直接返回 400（而非 404）。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 

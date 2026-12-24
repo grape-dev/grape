@@ -1,10 +1,3 @@
-"""BFF 配置面 · 权限页依赖的数据契约（角色域 / 我的绑定 / 绑定前缀）。
-
-对应权限页的三处数据约定：
-- 自定义角色要带 role_domain，页面才能按组织 / 仓库分组；
-- 我的绑定要按 (scope, 角色码) 去重、剔除已撤销，并给出组织名 / 仓库名；
-- 绑定按 scope 前缀查询时，组织及其仓库一起返回，其他 scope 不混入。
-"""
 
 from __future__ import annotations
 
@@ -42,7 +35,6 @@ def client(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def org_id():
-    """组织名由 my-bindings 用 get_org 读取；用独立 id 避免与其他用例的固定组织相撞。"""
     org = f"orgui-{uuid.uuid4().hex[:10]}"
     from src.kernel.session_manager import db, db_lock
 
@@ -60,11 +52,6 @@ def org_id():
 
 
 def _insert_legacy_active_binding(subject_ref: str, bundle: str, scope_ref: str, org_id: str) -> None:
-    """补一条 active_flag 为空的历史 active 行。
-
-    active_flag=1 上建了唯一约束，正常写入只会有一条；旧数据的 active_flag 为空，
-    同一 (subject, bundle, scope) 因此可能留下多条 active 行——读侧必须自己收敛。
-    """
     from src.domains.authz import db, service
 
     subject = service.get_subject(subject_ref)
@@ -97,11 +84,9 @@ def test_roles_labels_custom_org_and_repo_roles(client, org_id):
 
     assert by_code["org-auditor"]["role_domain"] == "org"
     assert by_code["repo-triager"]["role_domain"] == "repo"
-    # 系统角色走另一条分支：前缀即域。
     assert by_code["org-admin"]["role_domain"] == "org"
     assert by_code["repo-admin"]["role_domain"] == "repo"
 
-    # 前提：自定义角色的能力域确实分别是 org / repo，结论不是空集兜底出来的。
     assert {c["domain"] for c in authz_local.role_capabilities("org-auditor", org_id)["items"]} == {"org"}
     assert {c["domain"] for c in authz_local.role_capabilities("repo-triager", org_id)["items"]} == {"repo"}
 

@@ -1,13 +1,3 @@
-"""Issue #69: API Key 生命周期管理端点测试.
-
-覆盖：
-- POST /api/settings/api-keys  → 生成 key（明文仅返回一次，DB 存 sha256）
-- GET  /api/settings/api-keys  → 列表（不含明文）
-- DELETE /api/settings/api-keys/{id} → 吊销（软删除，立即失效）
-- GET /api/auth/profile with grape_ token → 返回用户信息
-- 吊销后 grape_ token → 401
-- JWT 会话仍正常工作（回归）
-"""
 import uuid
 
 import pytest
@@ -24,7 +14,6 @@ from src.kernel.session_manager import db, db_lock
 
 @pytest.fixture(autouse=True)
 def _clean_token_tables():
-    """每用例前清空 token 表，防跨运行残留。"""
     with db_lock:
         db.cursor().execute("DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM grape_accounts WHERE username LIKE 'test_%' OR username LIKE 'tc_%')")
         db.cursor().execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
@@ -40,17 +29,14 @@ def _jwt_token(user: dict) -> str:
     return create_access_token(user["id"], user["username"], get_token_version(user["id"]))
 
 
-# 新建 API Key 必须设置有效期（存量永久键由后端迁移保留，不在此路径）
 _VALID_UNTIL = "2099-01-01T00:00:00+00:00"
 
 
 client = TestClient(app)
 
 
-# ==================== POST: 生成 API Key ====================
 
 def test_create_api_key_returns_plaintext_once():
-    """POST /api/settings/api-keys 返回明文 key，前缀 grape_。"""
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",
@@ -65,7 +51,6 @@ def test_create_api_key_returns_plaintext_once():
 
 
 def test_create_api_key_empty_name_rejected():
-    """空名称 → 400。"""
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",
@@ -76,17 +61,13 @@ def test_create_api_key_empty_name_rejected():
 
 
 def test_create_api_key_no_auth_rejected():
-    """无认证 → 401。"""
     resp = client.post("/api/settings/api-keys", json={"name": "test", "valid_until": _VALID_UNTIL})
     assert resp.status_code == 401
 
 
-# ==================== GET: 列表 ====================
 
 def test_list_api_keys_no_plaintext():
-    """GET /api/settings/api-keys 列表不含明文 key。"""
     user = _make_user()
-    # 先创建 2 个 key
     for name in ["key-a", "key-b"]:
         client.post(
             "/api/settings/api-keys",
@@ -101,7 +82,7 @@ def test_list_api_keys_no_plaintext():
     keys = resp.json()["keys"]
     assert len(keys) == 2
     for k in keys:
-        assert "key" not in k  # 列表不含明文
+        assert "key" not in k
         assert "token" not in k
         assert "sha256" not in k
         assert "name" in k
@@ -109,7 +90,6 @@ def test_list_api_keys_no_plaintext():
 
 
 def test_list_api_keys_user_isolation():
-    """用户 A 看不到用户 B 的 key。"""
     user_a = _make_user("userA")
     user_b = _make_user("userB")
     client.post(
@@ -126,15 +106,6 @@ def test_list_api_keys_user_isolation():
 
 
 def test_list_api_keys_time_field_shapes():
-    """GET /api/settings/api-keys 时间字段数据形态护栏（Issue #1477 前端格式化的输入契约）。
-
-    存储层 last_used_at 为秒级 Unix 时间戳字符串（verify_api_token 写入 str(_now())），
-    normalize_event_time 对纯数字字符串原样透传（仅归一 ISO 格式）——即接口返回：
-      - 已使用：last_used_at = 裸秒级时间戳字符串（前端 fmtTimestamp8 需自动判别秒/毫秒）
-      - 未使用：last_used_at = None（前端渲染「从未使用」占位）
-      - created_at：'datetime('now')' 产物 → 归一为 UTC ISO（带 +00:00）
-    本用例固化三种形态，防止后端序列化口径漂移导致前端格式化失配。
-    """
     user = _make_user()
     created = client.post(
         "/api/settings/api-keys",
@@ -143,9 +114,7 @@ def test_list_api_keys_time_field_shapes():
     )
     assert created.status_code == 200, created.text
 
-    # 直接把存储层 last_used_at 写成 verify_api_token 同款秒级时间戳字符串
-    # （api_tokens 表挂在 session_manager 的 db 上，与文件头 fixture 同一连接）
-    raw_ts = "1794094387"  # 2026-11-07T23:33:07Z
+    raw_ts = "1794094387"
     with db_lock:
         db.cursor().execute(
             "UPDATE api_tokens SET last_used_at=? WHERE user_id=?", (raw_ts, user["id"])
@@ -162,14 +131,11 @@ def test_list_api_keys_time_field_shapes():
     assert target, f"norm key not found: {keys}"
     k = target[0]
 
-    # 已使用：裸秒级时间戳字符串原样透传（前端 fmtTimestamp8 数字字符串路径负责格式化）
     assert k["last_used_at"] == raw_ts, k["last_used_at"]
-    # created_at：归一为 UTC ISO 口径（前端同一 fmtTimestamp8 链路兼容）
     assert isinstance(k["created_at"], str) and k["created_at"].endswith("+00:00"), k["created_at"]
 
 
 def test_list_api_keys_unused_last_used_none():
-    """GET /api/settings/api-keys：未使用的 key last_used_at 为 None（前端渲染占位）。"""
     user = _make_user()
     created = client.post(
         "/api/settings/api-keys",
@@ -188,12 +154,9 @@ def test_list_api_keys_unused_last_used_none():
     assert target[0]["last_used_at"] is None
 
 
-# ==================== DELETE: 吊销 ====================
 
 def test_revoke_api_key_immediate_invalidation():
-    """吊销后 grape_ token 立即返回 401。"""
     user = _make_user()
-    # 生成 key
     create_resp = client.post(
         "/api/settings/api-keys",
         json={"name": "to-revoke", "valid_until": _VALID_UNTIL},
@@ -202,7 +165,6 @@ def test_revoke_api_key_immediate_invalidation():
     plaintext = create_resp.json()["key"]
     key_id = create_resp.json()["id"]
 
-    # 用 grape_ key 访问 profile → 成功
     profile_resp = client.get(
         "/api/auth/profile",
         headers={"Authorization": f"Bearer {plaintext}"},
@@ -210,14 +172,12 @@ def test_revoke_api_key_immediate_invalidation():
     assert profile_resp.status_code == 200
     assert profile_resp.json()["username"] == user["username"]
 
-    # 吊销
     revoke_resp = client.delete(
         f"/api/settings/api-keys/{key_id}",
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
     assert revoke_resp.status_code == 200
 
-    # 吊销后 grape_ key → 401
     revoked_resp = client.get(
         "/api/auth/profile",
         headers={"Authorization": f"Bearer {plaintext}"},
@@ -226,7 +186,6 @@ def test_revoke_api_key_immediate_invalidation():
 
 
 def test_revoke_nonexistent_key_returns_404():
-    """吊销不存在的 key → 404。"""
     user = _make_user()
     resp = client.delete(
         "/api/settings/api-keys/99999",
@@ -236,17 +195,14 @@ def test_revoke_nonexistent_key_returns_404():
 
 
 def test_revoke_other_users_key_returns_404():
-    """用户 A 吊销用户 B 的 key → 404（不泄露存在性）。"""
     user_a = _make_user("ownerA")
     user_b = _make_user("ownerB")
-    # 用户 B 创建 key
     create_resp = client.post(
         "/api/settings/api-keys",
         json={"name": "b-key", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user_b)}"},
     )
     key_id = create_resp.json()["id"]
-    # 用户 A 尝试吊销
     resp = client.delete(
         f"/api/settings/api-keys/{key_id}",
         headers={"Authorization": f"Bearer {_jwt_token(user_a)}"},
@@ -254,10 +210,8 @@ def test_revoke_other_users_key_returns_404():
     assert resp.status_code == 404
 
 
-# ==================== /api/auth/profile with grape_ token ====================
 
 def test_api_key_can_manage_api_keys():
-    """A14 回归：API Key 管理端点保持 JWT + API Key（拒绝 session），API Key 可列/建/删。"""
     user = _make_user()
     bootstrap_resp = client.post(
         "/api/settings/api-keys",
@@ -285,7 +239,6 @@ def test_api_key_can_manage_api_keys():
 
 
 def test_profile_with_api_key():
-    """grape_ API Key 访问 /api/auth/profile 返回用户信息。"""
     user = _make_user()
     create_resp = client.post(
         "/api/settings/api-keys",
@@ -303,7 +256,6 @@ def test_profile_with_api_key():
 
 
 def test_profile_with_jwt_regression():
-    """JWT 会话访问 /api/auth/profile 仍正常（回归）。"""
     user = _make_user()
     resp = client.get(
         "/api/auth/profile",
@@ -314,7 +266,6 @@ def test_profile_with_jwt_regression():
 
 
 def test_profile_with_invalid_token_returns_401():
-    """无效 token → 401。"""
     resp = client.get(
         "/api/auth/profile",
         headers={"Authorization": "Bearer grape_invalid_fake_token_xxx"},
@@ -322,10 +273,8 @@ def test_profile_with_invalid_token_returns_401():
     assert resp.status_code == 401
 
 
-# ==================== 明文不入库 ====================
 
 def test_plaintext_not_in_database():
-    """DB 中只存 sha256，不存明文。"""
     user = _make_user()
     create_resp = client.post(
         "/api/settings/api-keys",
@@ -341,15 +290,12 @@ def test_plaintext_not_in_database():
 
     assert len(rows) == 1
     stored_hash = rows[0][0]
-    # 明文不应直接出现在 DB 中
     assert plaintext not in stored_hash
     assert plaintext not in str(rows)
-    # 验证存的是 sha256
     import hashlib
     assert stored_hash == hashlib.sha256(plaintext.encode()).hexdigest()
 
 def test_create_api_key_defaults_to_90_days_when_valid_until_absent():
-    """未传/空串 valid_until 兼容旧客户端：默认签发 90 天有效期。"""
     from datetime import datetime, timedelta, timezone
 
     user = _make_user()
@@ -366,7 +312,6 @@ def test_create_api_key_defaults_to_90_days_when_valid_until_absent():
 
 
 def test_create_api_key_rejects_invalid_valid_until():
-    """非 ISO-8601 的有效期 → 400 VALID_UNTIL_INVALID。"""
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",
@@ -378,7 +323,6 @@ def test_create_api_key_rejects_invalid_valid_until():
 
 
 def test_create_api_key_rejects_past_valid_until():
-    """有效期必须晚于当前时间。"""
     user = _make_user()
     resp = client.post(
         "/api/settings/api-keys",

@@ -1,21 +1,3 @@
-"""审计层运行参数：集中登记默认值与 env 覆盖入口。
-
-每一项按 B2 数值五源登记：项目已记录值（primary_source）/ 实测
-（measured）/ 推导或未定（<undecided>，policy bound）/ env 覆盖。
-
-Primary source rationale:
-- request capture 8192 bytes from src/domains/insight/observability/process_memory.py:29
-- response capture 16384 bytes from src/domains/runtime/engine/agent.py:364
-- retention/queue batch 200 from docs/track-ingest-budget.md
-- query max 100 and default 50 from src/api/git_repo_api.py
-- mask/query value 6000 from src/domains/runtime/im/feishu_async.py:52
-- write retries 5 from src/kernel/cross_write.py:23
-- queue drain 60 seconds from src/kernel/chat_queue_metrics.py:70
-- query value items 100 from src/api/git_repo_api.py
-- audit ip hash 16 bytes / 120000 iterations / 2048-entry LRU from src/domains/insight/track/privacy.py and docs/track-ingest-budget.md
-- audit ip mask prefixes IPv4 /24 or /32 and IPv6 /48-/128 at 16-bit steps reuse the existing ip_bucket convention in docs/issue-3878/plan.md; display truncation and keyword search derive from the same configured prefixes
-- audit ip keyword candidate cap 256 derived from IPv4 /24 mask prefix (2^(32-24)) and the same ip_bucket convention
-"""
 from __future__ import annotations
 
 import os

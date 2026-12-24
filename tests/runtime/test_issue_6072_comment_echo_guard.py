@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6072：bot 自身评论回灌为 issue_comment / 空转回执链回归。
-
-覆盖：
-- 作者过滤：评论作者是平台 bot 账号时事件在 L1 判 skip（不依赖正文 ``[Role Agent]``
-  前缀，也不把 Issue 作者误当评论作者）；
-- 阶段过滤：评论在无活跃 Issue 阶段时不回退上游 vod（不补建 vod 阶段、不派发）；
-- 增量校验：评论内容 + Issue 阶段/状态未变化时判无增量并留 skip 原因；阶段/内容变化放行；
-- seq 口径：跨段引用只认同仓库 live events 表序号。
-"""
 import json
 import os
 import sys
@@ -82,7 +72,6 @@ class TestBotCommentAuthorFilter:
         assert not str(d.get("reason", "")).startswith("bot_self_comment"), d
 
     def test_issue_author_is_not_comment_author(self, monkeypatch):
-        """评论无自身作者时不得回退到 Issue 作者（否则 bot 评论被误记成人类）。"""
         from src.api import event_rule as er
         monkeypatch.setattr("src.domains.mgmt.user.db.get_all_bot_usernames",
                             lambda: ["grape_bot"])
@@ -102,7 +91,6 @@ class TestBotCommentAuthorFilter:
         assert d["reason"].startswith("agent_self_comment_prefix:")
 
     def test_bot_author_via_user_name_is_skipped(self, monkeypatch):
-        """仅带 user_name 的 GitCode note（无 user 对象）也必须按 bot 作者过滤。"""
         from src.api import event_rule as er
         monkeypatch.setattr("src.domains.mgmt.user.db.get_all_bot_usernames",
                             lambda: ["grape_bot"])
@@ -122,7 +110,6 @@ class TestBotCommentAuthorFilter:
         assert not str(d.get("reason", "")).startswith("bot_self_comment"), d
 
     def test_bot_names_passed_in_skip_requery(self, monkeypatch):
-        """调用方已传 bot 名单时不再查库（热路径复用，Issue #6072 复审）。"""
         from src.api import event_rule as er
 
         def _boom():
@@ -230,7 +217,6 @@ class TestCommentIncrementGuard:
         assert out["skip"] is False, out
 
     def test_different_actor_same_text_is_increment(self):
-        """不同人发相同文本是各自的新业务动作，不能互相吞并（Issue #6072 复审）。"""
         from src.domains.runtime.pipeline.comment_increment import (
             comment_increment_fingerprint, evaluate_comment_increment)
         _clean()
@@ -244,7 +230,6 @@ class TestCommentIncrementGuard:
         assert out["skip"] is False, out
 
     def test_same_actor_same_text_still_no_increment(self):
-        """同一人同内容同阶段/状态仍判无增量（压制同一 Agent 的回执回声）。"""
         from src.domains.runtime.pipeline.comment_increment import (
             comment_increment_fingerprint, evaluate_comment_increment)
         _clean()
@@ -259,7 +244,6 @@ class TestCommentIncrementGuard:
 
 
 class TestCommentIncrementDbClock:
-    """Issue #6072 复审：增量窗口 cutoff 必须按存储层时间口径（db_now_str）生成。"""
 
     def test_recent_rows_uses_db_wall_clock_cutoff(self, monkeypatch):
         from src.domains.runtime.pipeline import comment_increment as ci
@@ -277,7 +261,6 @@ class TestCommentIncrementDbClock:
         assert calls.get("offset") == -86400, calls
 
     def test_snapshot_read_failure_does_not_skip(self):
-        """权威读口失败时快照不可信，必须放行而非误判无增量（Issue #6072 复审）。"""
         from src.domains.runtime.pipeline.comment_increment import (
             comment_increment_fingerprint, evaluate_comment_increment)
         _clean()
@@ -297,7 +280,6 @@ class TestCommentIncrementDbClock:
 
 
 class TestPipelineCommentIncrementIntegration:
-    """验收 (c) 集成路径：run_pipeline 的增量拦截与指纹落库（非仅 helper 单测）。"""
 
     def _seed_stage(self, stage="coding", status="processing", num=5):
         from src.api.session_store import set_issue_stage
@@ -349,11 +331,6 @@ class TestPipelineCommentIncrementIntegration:
 
 
     def test_bot_author_comment_not_persisted(self, monkeypatch):
-        """验收 (a) 集成路径：run_pipeline 对 bot 自身评论不落 events（非仅 helper 单测）。
-
-        构造「评论作者=bot、webhook 操作者=托管人」的真实形态（user-token 仓回执），
-        actor 判定为人类、不触发 self_loop，必须由作者过滤在 L1 拦下。
-        """
         from src.domains.runtime.pipeline import event_pipeline as ep
         _clean()
         self._seed_stage()
@@ -373,7 +350,6 @@ class TestPipelineCommentIncrementIntegration:
 
 
 class TestA2AEndpointSeqScopeIntegration:
-    """验收 (d) 集成路径：a2a_endpoint 的 ref/source seq 归一与 scope 写入。"""
 
     A2A_RK = "gitcode:test/i6072"
     A2A_REPO = "test/i6072"
@@ -425,7 +401,6 @@ class TestA2AEndpointSeqScopeIntegration:
             "payload": {
                 "repository": self.A2A_REPO, "account": "alice",
                 "issue_number": "5", "context": "seq scope integration",
-                # 调用方自报源段 seq 落在 archive 域（非 live）→ 应被归一
                 "source_event_seq": 38001,
             },
         }
@@ -469,7 +444,6 @@ class TestA2AEndpointSeqScopeIntegration:
         return json.loads(row[0])
 
     def test_non_live_ref_normalized_to_live_source(self, monkeypatch):
-        """ref 非 live、source live → ref 归一为 source（非静默覆盖，留日志）。"""
         from src.domains.runtime.event_store import append_event
         from src.kernel.auth_sdk.auth_token import issue_session_token
 
@@ -490,7 +464,6 @@ class TestA2AEndpointSeqScopeIntegration:
         assert payload.get("source_seq_scope") == "live", payload
 
     def test_both_non_live_kept_for_audit(self, monkeypatch):
-        """ref/source 皆非 live → 保留原值 + scope 空，不静默丢弃审计线索。"""
         from src.kernel.auth_sdk.auth_token import issue_session_token
 
         _clean()

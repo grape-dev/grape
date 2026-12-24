@@ -1,17 +1,3 @@
-/**
- * Issue #4919：Agent 页面事件历史搜索返回后恢复关键词/页码/结果（源码级断言）
- *
- * 返回路径 = popstate → nav() → renderAgent() 重新挂载 AgentView.vue，组件状态被重建。
- * 本测试守护 sessionStorage 搜索状态持久化与挂载恢复逻辑：
- *  - T1 按「Agent 名称+仓库」组织 key，避免不同页面/仓库串扰
- *  - T2 检索/翻页/改每页条数时写入 keyword/page/pageSize
- *  - T3 关键词清空时清理已保存状态
- *  - T4 onMounted 读取回填并以同条件 reload
- *  - T5 sessionStorage 不可用时 try/catch 降级
- *  - T6 恢复的 pageSize/page 合法性校验（防篡改/旧脏值）
- *
- * 运行：node tests/js/test_issue_4919_agent_event_search_restore.js
- */
 'use strict';
 
 const test = require('node:test');

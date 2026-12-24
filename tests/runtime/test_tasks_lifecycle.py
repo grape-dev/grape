@@ -1,4 +1,3 @@
-"""Issue #51: 任务生命周期 API 测试——confirm-done / cancel / resume / pipeline"""
 
 import os
 
@@ -55,7 +54,6 @@ def setup_module():
                   (_uid["id"], "lifecycle_tester", "ou_test_lifecycle", "测试"))
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id) VALUES (?,?,?,?,?)",
                   ("gitcode:org/lifecycle", "org", "lifecycle", "org/lifecycle", 1))
-        # check_repo_access 需要 user_repos 归属关系（pipeline 详情接口 403 门禁）
         c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) VALUES (?,?,?,?,?,?)",
                   (_uid["id"], "gitcode:org/lifecycle", "org", "lifecycle", 0, 1))
         db.commit()
@@ -80,7 +78,6 @@ def _clean():
         db.commit()
 
 def _insert_task(status='active', issue_number=100, stage=None):
-    """插入测试任务，返回 task_id"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -96,7 +93,6 @@ def _insert_task(status='active', issue_number=100, stage=None):
     return tid
 
 class TestConfirmDone:
-    """POST /api/issues/{issue_id}/confirm-done"""
 
     def test_task_not_found(self):
         _clean()
@@ -127,7 +123,6 @@ class TestConfirmDone:
         assert row[1] == "user_confirmed"
 
     def test_confirm_done_from_any_stage(self):
-        """Issue #131: 任意阶段均可确认完成，不再强制 stage 门控"""
         for _stage in ('vod', 'issue', 'coding', 'qa', 'sre', 'sre_completed', 'pending_review'):
             _clean()
             tid = _insert_task(status='processing', issue_number=200 + hash(_stage) % 100, stage=_stage)
@@ -138,7 +133,6 @@ class TestConfirmDone:
             assert r.json()["stage"] == "done"
 
     def test_confirm_done_rejected_when_cancelled(self):
-        """Issue #131: cancelled 状态任务不可确认完成"""
         _clean()
         tid = _insert_task(status='cancelled', issue_number=103, stage='vod')
         r = client.post(f"/api/issues/{tid}/confirm-done", headers=_headers,
@@ -147,7 +141,6 @@ class TestConfirmDone:
         assert "不可确认完成" in r.json()["detail"]["message"]
 
     def test_confirm_done_from_sre_stage(self):
-        """Issue #131: sre 阶段也可直接确认完成"""
         _clean()
         tid = _insert_task(status='processing', issue_number=104, stage='sre')
         r = client.post(f"/api/issues/{tid}/confirm-done", headers=_headers,
@@ -157,7 +150,6 @@ class TestConfirmDone:
         assert r.json()["stage"] == "done"
 
 class TestCancelTask:
-    """POST /api/issues/{issue_id}/cancel"""
 
     def test_task_not_found(self):
         _clean()
@@ -198,7 +190,6 @@ class TestCancelTask:
         assert r.json()["status"] == "cancelled"
 
 class TestResumeTask:
-    """POST /api/issues/{issue_id}/resume"""
 
     def test_task_not_found(self):
         _clean()
@@ -225,7 +216,6 @@ class TestResumeTask:
         assert row[1] is None
 
 class TestTaskPipeline:
-    """GET /api/issues/{issue_id}/pipeline"""
 
     def test_task_not_found(self):
         _clean()
@@ -250,7 +240,6 @@ class TestTaskPipeline:
         assert r.status_code == 200
         data = r.json()
         assert data["current_stage"] == "done"
-        # node_status 为状态码枚举：2=completed，5=skipped（流水线已 done 但节点无事件）
         for n in data["nodes"]:
             assert n["node_status"] in (2, 5)
 

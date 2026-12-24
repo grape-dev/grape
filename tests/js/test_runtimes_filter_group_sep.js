@@ -1,14 +1,3 @@
-/*
- * 筛选条分组竖线守护（2026-11-18 用户实测：「点『个人』后 全部 仓库 个人 | 个人 两个个人之间没有竖线了」）
- *
- * 回归背景：范围组（全部/仓库/个人）与归属组（本机/个人/全局/仓库）之间那根竖线原先挂在
- * `availTypes.length` 上——类型档由数据派生，某些范围下（如只看个人时只剩 e2e-mock-engine
- * 这种没有类型关键字的引擎）类型档为空，竖直就跟着消失，范围组与归属组的「个人」贴在一起，
- * 读起来像重复项而不是两组不同维度。
- *
- * 口径：竖线跟随「它右边那一组」的渲染条件——归属组竖线挂 availScopes/engModalAvailScopes，
- * 范围→类型竖线挂 availTypes（类型组为空时不需要）。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -24,7 +13,6 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// 取某段源码里「最后一个竖线 span 的 v-if 条件」
 function lastSepCond(src, head) {
   const i = src.indexOf(head);
   assert.ok(i > 0, '找不到锚点: ' + head);

@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Detect the actual technology stack of a repository.
-
-Read-only. Standard library only. Prints a structured inventory so the audit
-starts from what is in the repository rather than from what the user remembers.
-
-Usage:
-    python repo_inventory.py [path] [--json]
-
-The point of this script is Discovery phase A: never ask the user a stack
-question that the repository already answers.
-"""
 
 import argparse
 import json
@@ -18,7 +7,6 @@ import re
 import sys
 from pathlib import Path
 
-# Directories that are never part of the audited source.
 SKIP_DIRS = {
     ".git", "node_modules", "vendor", "dist", "build", ".next", ".nuxt",
     "__pycache__", ".venv", "venv", "env", ".tox", "target", ".gradle",
@@ -54,7 +42,6 @@ LOCKFILES = [
     "pubspec.lock", "mix.lock", "packages.lock.json",
 ]
 
-# Signals keyed by category. Matched against dependency names and file paths.
 DEP_SIGNALS = {
     "framework": {
         "next": "Next.js", "react": "React", "vue": "Vue", "svelte": "Svelte",
@@ -198,7 +185,6 @@ MIGRATION_HINTS = ["migrations", "migrate", "alembic", "prisma/migrations", "db/
 
 
 def walk(root: Path):
-    """Yield files, skipping vendor and build directories."""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git")]
         for fn in filenames:
@@ -213,7 +199,6 @@ def read_text(path: Path, limit: int = 400_000) -> str:
 
 
 def collect_dependencies(root: Path) -> dict:
-    """Extract declared dependency names from whichever manifests exist."""
     deps = {}
 
     pkg = root / "package.json"
@@ -266,13 +251,6 @@ def collect_dependencies(root: Path) -> dict:
 
 
 def match_signals(deps: dict) -> dict:
-    """Map declared dependencies onto stack categories.
-
-    Exact name matches win over scoped-package matches, so that a dependency
-    like "@ai-sdk/react" does not get reported as the evidence for React when
-    "react" itself is declared. Attributing a finding to the wrong package
-    sends the reader to the wrong file.
-    """
     found = {cat: {} for cat in DEP_SIGNALS}
     lowered = {d.lower(): d for d in deps}
     for cat, table in DEP_SIGNALS.items():
@@ -369,7 +347,6 @@ def scan_repo(root: Path) -> dict:
     result["dependency_count"] = len(deps)
     result["stack"] = {k: v for k, v in match_signals(deps).items() if v}
 
-    # A manifest without its lockfile means builds are not reproducible.
     lock_for = {
         "package.json": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"],
         "pyproject.toml": ["poetry.lock", "uv.lock", "requirements.lock", "Pipfile.lock"],
@@ -388,7 +365,6 @@ def scan_repo(root: Path) -> dict:
     if result["migrations"]:
         result["migrations"] = sorted(result["migrations"])[:40]
 
-    # Observations, not conclusions. The audit decides what these mean.
     if not result["ci"]:
         result["notes"].append("No CI configuration detected. Verify how deployments happen.")
     if not result["test_dirs"] and "testing" not in result["stack"]:
@@ -491,7 +467,6 @@ def main() -> int:
 
 
 def _self_check() -> None:
-    """Minimal check: build a fake repo in a temp dir and assert detection."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
@@ -512,7 +487,6 @@ def _self_check() -> None:
         assert "Docker" in r["infrastructure"], r["infrastructure"]
         assert "TypeScript" in r["languages"], r["languages"]
         assert r["dependency_count"] == 4, r["dependency_count"]
-        # package.json without a lockfile must be reported.
         assert any("package.json" in w for w in r["missing_lockfiles"]), r["missing_lockfiles"]
     print("repo_inventory self-check: OK")
 

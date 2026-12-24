@@ -1,13 +1,3 @@
-/*
- * Issue #1167 — 筛选无结果空态与 Worker 页对齐
- *
- * 2026-11-11 修复：迁移后只剩一句 empty.no_engines，本次按旧规格补回分叉：
- *   1. hasActiveFilters 覆盖全部筛选维度（scope/type/scene/tag/search/range），
- *      与 clearFilters 的重置范围一致
- *   2. 有筛选 + 空结果 → 列表区内联「暂无引擎」，筛选栏与 ✕ 清除保留
- *   3. 无筛选 + 真空 → 「暂无引擎」标题 + 副标题引导（no_engines_title/sub）
- *   4. 空态不再复用组织级引导文案混淆两种场景
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

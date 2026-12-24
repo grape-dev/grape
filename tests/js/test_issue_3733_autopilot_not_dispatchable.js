@@ -1,14 +1,3 @@
-/*
- * Issue #3733 — Autopilot 任务页展示「已启用但不可派发」
- *
- * 后端已把空指令从「每 tick 一条 WARNING」改成「库内状态 + 状态变更留痕一次」，
- * 界面必须跟着把原因说清楚，否则运营只看到任务不跑、仍要翻日志。本文件锁三件事：
- *   1. 列表状态列：已启用且 dispatchable === false → ⚠ 徽标（title 用后端原因），并保留启停圆点
- *   2. 详情页：不可派发提示条（原因 + 「补齐指令」入口，复用 editTask）
- *   3. 词条齐备：zh/en 两个语言包都有 4 个新键，en 侧不含残留中文，视图引用的键都存在
- *
- * 运行：node tests/js/test_issue_3733_autopilot_not_dispatchable.js
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -29,7 +18,6 @@ const NEW_KEYS = [
   ['detail', 'not_dispatchable_title'],
   ['detail', 'not_dispatchable_desc'],
   ['detail', 'not_dispatchable_fix'],
-  // Issue #3818：载荷审查拦截 / 同载荷熔断两类不可派发原因
   ['list', 'not_dispatchable_payload'],
   ['list', 'not_dispatchable_payload_repeat'],
   ['detail', 'not_dispatchable_payload_desc'],
@@ -46,14 +34,11 @@ function check(name, fn) {
 check('列表状态列按「已启用且指令为空」渲染 ⚠ 徽标', function () {
   const i = VIEW.indexOf('v-if="t.enabled && t.dispatchable === false"');
   assert.ok(i > 0, '状态列应判 t.enabled && t.dispatchable === false（暂停态不告警）');
-  // 窗口覆盖状态列全部徽标（#3909 解绑降级徽标并入后仍有启停圆点），不依赖固定小窗口
   const block = VIEW.slice(i, i + 900);
   assert.ok(block.indexOf('apv-warn') >= 0, '应使用 apv-warn 徽标样式');
   assert.ok(block.indexOf('t.dispatch_state_reason') >= 0, 'title 应带后端原因');
-  // Issue #3818：原因 code → 词条 收口到 dispatchReasonText（载荷拦截/熔断也要走同一映射）
   assert.ok(block.indexOf("dispatchReasonText(t.dispatch_state_reason, 'list')") >= 0,
     'title 应经 dispatchReasonText 按原因 code 取词条');
-  // 启停圆点不能被徽标挤掉（原有语义保留）
   assert.ok(block.indexOf('t.enabled') >= 0 && block.indexOf('apv-off') >= 0,
     '徽标之外仍要显示启停圆点');
 });
@@ -114,10 +99,9 @@ check('视图引用的词条键在语言包中真实存在（不留死引用）'
   const used = VIEW.match(/tt\('(list|detail)\.[a-z0-9_]+'/g) || [];
   assert.ok(used.length > 0, '视图应有 tt() 引用');
   for (const raw of used) {
-    const key = raw.slice(4, -1);            // 去掉 "tt('" 与结尾 "'"
+    const key = raw.slice(4, -1);
     const [group, name] = key.split('.');
     if (group !== 'list' && group !== 'detail') continue;
-    // 只校验本次新增键，避免把历史遗留缺口算进来
     if (!NEW_KEYS.some(([g, k]) => g === group && k === name)) continue;
     assert.ok(PACKS.zh[group][name] && PACKS.en[group][name],
       '语言包缺少视图引用的键 ' + key);

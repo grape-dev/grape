@@ -1,4 +1,3 @@
-"""Local adapter: same-process access to the two domain public modules."""
 from __future__ import annotations
 
 from src.domains.contracts.sandbox_origin import SandboxOrigin, SandboxOriginPort

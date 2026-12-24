@@ -1,4 +1,3 @@
-"""平台 bot PAT 回落的可关闭开关（S-3 剩余边界）。"""
 
 import pytest
 from fastapi import HTTPException

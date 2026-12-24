@@ -1,8 +1,3 @@
-"""`<provider>_pat` 投影必须带出 PAT 到期三键（否则前端提醒永不显示）。
-
-回归背景：后端算出 expires_at / expires_state / expires_in_days，响应白名单重建时
-丢键 → 前端读 provider+'_pat' 恒空，到期提醒功能等于没上线。
-"""
 from __future__ import annotations
 
 from src.domains.mgmt.routes.settings import _pat_public_payload
@@ -26,7 +21,6 @@ def test_expiry_keys_omitted_when_absent():
 
 
 def test_zero_days_left_is_kept():
-    """还剩 0 天是有效状态（今天到期），不能被 falsy 判定吞掉。"""
     out = _pat_public_payload({"exists": True, "login": "account-a", "expires_in_days": 0})
     assert out["expires_in_days"] == 0
 

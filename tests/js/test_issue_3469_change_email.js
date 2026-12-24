@@ -1,19 +1,3 @@
-/*
- * Issue #3469 前端（G / P / 验收 11）— 静态断言测试
- *
- * 运行：node tests/js/test_issue_3469_change_email.js
- *
- * 覆盖：
- *   G   改绑二次认证：send-code 返回的 require_factor 决定渲染
- *       当前密码框（password）/ 原邮箱验证码框（old_email_code）/ 不渲染（none，
- *       无密码 + 原邮箱不可投递的账号靠这条自救，不得堵死改绑）；
- *       提交时把对应字段（password / old_email_code）放进请求体。
- *   P   改绑链 400 按 error_code 出文案（EMAIL_FORMAT / EMAIL_SAME / EMAIL_TAKEN /
- *       CODE_INVALID / CODE_EXPIRED / NEED_SECOND_FACTOR / PASSWORD_INVALID），
- *       不再把四种失败原因压成一句 e.message。
- *   验收 11  canVerifyByEmail 必须排除不可投递邮箱（profile.email_deliverable）。
- *   另外校 zh/en 两份 locale 的新增 key 齐备且 key 集合一致。
- */
 
 const assert = require('assert');
 const path = require('path');
@@ -38,7 +22,6 @@ const ACCOUNT_VUE = read('src/api/frontend/app/src/views/AccountView.vue');
 const ZH = read('src/api/frontend/shell/locales/zh/app.json');
 const EN = read('src/api/frontend/shell/locales/en/app.json');
 
-// ── 区域切片：避免断言命中文档/其他函数的同名关键字 ──
 function slice(src, startMark, endMark) {
   const i = src.indexOf(startMark);
   assert.ok(i >= 0, '找不到起始锚点: ' + startMark);
@@ -47,10 +30,7 @@ function slice(src, startMark, endMark) {
   return src.slice(i, j);
 }
 
-// shell 侧：从 CE_ERR_KEY 定义到绑定弹层注释（含 changeEmailErrMsg/_ceRenderFactor/
-// showChangeEmail/sendChangeEmailCode/doChangeEmail 全部改绑代码）
 const SHELL_REGION = slice(APP_JS, 'var CE_ERR_KEY = {', '// ══ 绑定弹层');
-// Vue 侧：从 CE_ERR_KEY 定义到注销账号注释
 const VUE_REGION = slice(ACCOUNT_VUE, 'const CE_ERR_KEY = {', '// ── 注销账号 ──');
 
 const KNOWN_CODES = [
@@ -63,7 +43,6 @@ const KNOWN_CODES = [
   'PASSWORD_INVALID',
 ];
 
-// ══════════════════ shell（src/api/frontend/shell/js/app.js）══════════════════
 
 test('shell: CE_ERR_KEY 覆盖改绑链全部已知 error_code', () => {
   assert.ok(/var CE_ERR_KEY\s*=\s*\{/.test(SHELL_REGION), '缺少 CE_ERR_KEY 映射表');
@@ -118,7 +97,6 @@ test('shell: _ceRenderFactor 按 require_factor 三档渲染', () => {
     SHELL_REGION.indexOf('id="ceOldCode"') >= 0,
     'old_email_code 档没渲染原邮箱验证码输入框（id=ceOldCode）'
   );
-  // none / 未知档必须渲染为空 —— 不得因「无可填因子」堵死改绑
   assert.ok(
     /\} else \{\s*\n\s*host\.innerHTML = ''/.test(SHELL_REGION),
     "none 档未渲染为空（会堵死不可投递邮箱账号的改绑自救）"
@@ -178,7 +156,6 @@ test('shell: NEED_SECOND_FACTOR 回包会补渲染缺的因子框', () => {
   );
 });
 
-// ══════════════════ Vue（AccountView.vue）══════════════════
 
 test('vue: CE_ERR_KEY 覆盖改绑链全部已知 error_code', () => {
   assert.ok(/const CE_ERR_KEY = \{/.test(VUE_REGION), '缺少 CE_ERR_KEY 映射表');
@@ -262,7 +239,6 @@ test('vue: DEFAULTS 兜底含新增标签与错误文案', () => {
   });
 });
 
-// ══════════════════ locales（zh / en app.json）══════════════════
 
 const zh = JSON.parse(ZH);
 const en = JSON.parse(EN);
@@ -311,7 +287,6 @@ test('locale: 新增文案非空且中英不互抄', () => {
   });
 });
 
-// ══════════════════ 收口 ══════════════════
 
 console.log('\n通过 ' + passed + ' / 失败 ' + failed);
 if (failed > 0) process.exit(1);

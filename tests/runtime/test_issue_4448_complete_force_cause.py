@@ -1,17 +1,3 @@
-"""Issue #4448：exit<0 信号终止强制留因（complete_task）+ 兜底摘要带语境（event_store）。
-
-覆盖（对应 Spec 验收标准）：
-① kill -15 无收尾：complete_task → agent_tasks.errors 非空含 cause；事件 result 同含
-   cause 与 exit_code；failure_info 非纯 ProcessKilled；日志 WARNING 且文案
-   Task ended (failed)、非 Task completed；
-② 结构化收尾 + exit=-15：仍 override completed（不产生假失败），日志带
-   cleanup_after_structured_output；errors 不写 cause 行；
-③ 三路径 cause 可区分：user_cancel / task_timeout / unknown_termination 同一 exit=-15 落库
-   各自 cause；
-④ exit=0：日志保持 INFO Task completed（成功路径零回归）；
-⑤ event_store #1503 兜底：exit<0 空 result → 摘要附 killed_by=SIGTERM / cause / agent，
-   终态 ⇔ result 非空不变量与 #1503 兜底骨架保持。
-"""
 import json
 import os
 import sqlite3
@@ -28,7 +14,6 @@ import pytest
 
 @pytest.fixture()
 def svc_db(monkeypatch):
-    """自内存库 fixture（#1503/#369 先例模式）：agent_tasks/events 全量 service 依赖。"""
     from src.domains.runtime.engine import service as svc
     test_db = sqlite3.connect(":memory:", check_same_thread=False)
     test_db.execute("PRAGMA foreign_keys=OFF")
@@ -79,7 +64,6 @@ def svc_db(monkeypatch):
     monkeypatch.setattr(_sm, "db_lock", threading.Lock())
     monkeypatch.setattr(_es, "db", test_db)
     monkeypatch.setattr(_es, "db_lock", threading.Lock())
-    # 隔离：瞬时重试判定 / A2A auto-advance 外呼 / 事件回帖链不参与本测试
     import src.domains.runtime.engine.transient_retry as _tr
     monkeypatch.setattr(_tr, "retry_transient_task",
                         lambda *a, **k: False)
@@ -118,11 +102,9 @@ def _event_row(conn, seq):
         (seq,)).fetchone()
 
 
-# ── ① kill -15 无收尾：errors / result / failure_info / 日志 四要素 ──────
 
 class TestCompleteTaskForceCauseOnKill15:
     def test_kill15_no_output_writes_cause_everywhere(self, svc_db, caplog):
-        """验收①：errors 含 cause；result 含 cause 与 exit_code；日志 WARNING 非 Task completed。"""
         import logging
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448a", 444801)
@@ -131,21 +113,17 @@ class TestCompleteTaskForceCauseOnKill15:
         t_status, t_exit, t_errors, t_result_text = _task_row(svc_db, "t_4448a")
         assert t_status == "failed"
         assert t_exit == -15
-        # errors 非空且含可区分 cause（exit<0 无收尾 → 强制留因）
         assert t_errors, "#4448: kill -15 无收尾 → agent_tasks.errors 不得为空"
         assert "cause=" in t_errors, f"errors 含 cause: {t_errors}"
         assert "exit_code=-15" in t_errors
-        # 事件 result 同时含 cause 与 exit_code
         e_status, e_result, e_exit, e_fi = _event_row(svc_db, 444801)
         assert e_status == "failed"
         assert "cause=" in e_result, f"result 含 cause: {e_result}"
         assert "-15" in e_result, f"result 含 exit_code: {e_result}"
-        # failure_info 非纯 ProcessKilled（cause 细化）
         fi = json.loads(e_fi or "{}")
         assert fi, "#3433: failed 事件 failure_info 非空"
         assert fi["error_type"] != "ProcessKilled", "cause 细化后不再是纯 ProcessKilled"
         assert "cause=" in fi["message"]
-        # 日志：WARNING 且文案 Task ended (failed)、非 Task completed
         _warns = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert _warns, "#4448: 失败收尾日志必须降 WARNING"
         _texts = " | ".join(r.getMessage() for r in caplog.records)
@@ -153,10 +131,6 @@ class TestCompleteTaskForceCauseOnKill15:
         assert "Task completed: t_4448a" not in _texts
 
     def test_kill15_cause_defaults_unknown_termination_when_unlabeled(self, svc_db, caplog):
-        """Issue #5432（原验收③路径3修正）：worker 无登记上报 → 兜底 unknown_termination。
-
-        无平台侧驱逐事件时不得断言 sandbox_evict（旧口径把未归因死亡记成沙箱驱逐）。
-        """
         import logging
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448b", 444802)
@@ -172,7 +146,6 @@ class TestCompleteTaskForceCauseOnKill15:
         assert fi["sandbox_id"] is None
 
     def test_kill15_with_worker_cause_label_kept_verbatim(self, svc_db):
-        """验收③（路径1/2）：worker 上报文本带 cause 标签 → 服务端原样采信。"""
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448c", 444803)
         service.complete_task("t_4448c",
@@ -186,7 +159,6 @@ class TestCompleteTaskForceCauseOnKill15:
         assert fi["error_type"] == "CancelledByUser"
 
     def test_three_causes_distinguishable_same_exit_code(self, svc_db):
-        """验收③：user_cancel / task_timeout / unknown_termination 同一 exit=-15 落库可区分。"""
         from src.domains.runtime.engine import service
         cases = [
             ("t_4448d1", 444804, "SIGTERM(cause=user_cancel) exit_code=-15 | x", "user_cancel"),
@@ -202,7 +174,6 @@ class TestCompleteTaskForceCauseOnKill15:
             assert f"cause={expect}" in e_result
 
     def test_kill15_without_event_seq_still_forces_task_errors(self, svc_db):
-        """修正B覆盖：无 event_seq 的任务 exit<0 → agent_tasks.errors 同样强制留因。"""
         from datetime import datetime, timezone
         from src.domains.runtime.engine import service
         svc_db.execute(
@@ -218,7 +189,6 @@ class TestCompleteTaskForceCauseOnKill15:
         assert "cause=unknown_termination" in t_errors, f"无 event_seq 任务也须留因: {t_errors}"
 
     def test_exit1_no_signal_prefix_not_forced(self, svc_db):
-        """范围控制：exit=1（非信号）不强制终止语境，仅正常失败留因。"""
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448e", 444807)
         service.complete_task("t_4448e", "engine crashed with code 1", 1)
@@ -226,12 +196,9 @@ class TestCompleteTaskForceCauseOnKill15:
         assert "cause=" not in (t_errors or "")
 
 
-# ── ② 结构化收尾 + exit=-15：override completed 假失败保护 ─────────────
 
 class TestStructuredOutputOverrideProtected:
     def test_kill15_with_structured_output_still_completed(self, svc_db, caplog):
-        """验收②：完整结构化收尾 + exit=-15 → 仍 completed，日志带
-        cleanup_after_structured_output；errors 不写 cause 行。"""
         import logging
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448f", 444810)
@@ -243,19 +210,16 @@ class TestStructuredOutputOverrideProtected:
         t_status, t_exit, t_errors, _ = _task_row(svc_db, "t_4448f")
         assert t_status == "completed", "结构化收尾必须 override completed（假失败保护）"
         assert t_exit == 0
-        # premature 未命中时 errors 不写；cause 强制留因也不写（有完整收尾）
         assert not (t_errors or "").strip() or "cause=" not in (t_errors or "")
         e_status, e_result, e_exit, e_fi = _event_row(svc_db, 444810)
         assert e_status == "completed"
         assert e_exit == 0
         _texts = " | ".join(r.getMessage() for r in caplog.records)
         assert "cleanup_after_structured_output" in _texts
-        # override 后是成功语义：日志 INFO Task completed，非 WARNING Task ended (failed)
         _warns = [r for r in caplog.records if "Task ended (failed)" in r.getMessage()]
         assert not _warns
 
     def test_failed_task_with_structured_output_overriding_to_completed(self, svc_db, caplog):
-        """幂等保护0 override（已 failed 的任务带结构化收尾迟到 complete）同样标注。"""
         import logging
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448g", 444811)
@@ -270,7 +234,6 @@ class TestStructuredOutputOverrideProtected:
         assert "cleanup_after_structured_output" in _texts
 
 
-# ── ④ exit=0 成功路径零回归 ─────────────────────────────────────────────
 
 class TestSuccessPathUnchanged:
     def test_exit0_keeps_info_task_completed(self, svc_db, caplog):
@@ -288,7 +251,6 @@ class TestSuccessPathUnchanged:
         assert not (t_errors or "").strip()
 
 
-# ── ⑤ event_store #1503 兜底带语境 ─────────────────────────────────────
 
 @pytest.fixture()
 def ev_db(monkeypatch):
@@ -330,7 +292,6 @@ def _seed_running_event(conn, seq, agent_type="coding", runtime="eng-1"):
 
 class TestEventStoreBackfillCauseContext:
     def test_empty_result_negative_exit_backfill_with_cause(self, ev_db):
-        """验收⑤：exit<0 空 result → #1503 兜底骨架保持 + killed_by/cause/agent 语境。"""
         from src.domains.runtime.event_store import update_event_complete
         _seed_running_event(ev_db, 444820)
         update_event_complete(444820, "failed", exit_code=-15, result="")
@@ -346,7 +307,6 @@ class TestEventStoreBackfillCauseContext:
         assert row["completed_at"], "#1105 不变量：completed_at 非空"
 
     def test_empty_result_zero_exit_backfill_unchanged(self, ev_db):
-        """exit=0 空 result 兜底骨架不变（#1503 回归保护）。"""
         from src.domains.runtime.event_store import update_event_complete
         _seed_running_event(ev_db, 444821)
         update_event_complete(444821, "failed", exit_code=1, result="")

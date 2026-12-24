@@ -1,4 +1,3 @@
-"""Request-scoped log fields: issue id / event seq extracted from the URL."""
 from __future__ import annotations
 
 from starlette.datastructures import QueryParams

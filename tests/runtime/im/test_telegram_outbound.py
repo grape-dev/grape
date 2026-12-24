@@ -1,12 +1,3 @@
-"""Telegram 出站测试（Issue #1613 批 1/2/4）——HTTP API / 分块 / HTML 回退 / 媒体。
-
-覆盖：
-  - 429 `retry_after` 退避（不洪泛）；401 抛带 code 的 TelegramApiError；
-  - 文本 3900 分块、HTML parse_mode、解析失败回退纯文本并计 card_text_fallback；
-  - 卡片 `{text, reply_markup}` 直发；附件 sendPhoto/sendDocument；
-  - AdapterApi 原地更新 / 表情回执走路由台账；
-  - 能力位与空内容护栏。
-"""
 import asyncio
 
 import pytest
@@ -29,7 +20,6 @@ from src.domains.runtime.im.channel.message import OutboundMessage
 
 
 class StubClient:
-    """记录调用；可配置 method → (异常/结果) 队列。"""
 
     def __init__(self):
         self.calls = []
@@ -203,7 +193,6 @@ def test_multipart_upload_retries_same_file_after_429():
     assert result == {"message_id": 7}
     assert sleeps == [3]
     assert client.rate_limited == 1
-    # 两次都必须是带文件的同一份 multipart，不能退化为 JSON
     assert len(multipart_calls) == 2
     assert all(c["data"] == b"img" and c["file_field"] == "photo"
                for c in multipart_calls)
@@ -243,7 +232,6 @@ def test_adapter_api_downloads_media_via_get_file():
     assert data == b"abc"
     assert client.get_file_calls == ["file-id"]
     assert client.download_calls == ["photos/a.jpg"]
-    # 二次读取命中缓存，不再打网络
     asyncio.run(api.download_image(None, "file-id"))
     assert client.get_file_calls == ["file-id"]
 

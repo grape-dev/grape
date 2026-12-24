@@ -1,17 +1,3 @@
-"""Issue #4088：派发层评论事件重试/重放幂等（event_seq + comment_id）测试。
-
-覆盖：
-- 正向：首派抢占派发守卫并记录 event_seq；守卫命中（cid 变体重放）短路不派发，
-  事件标记 skipped，出参回显 idempotent=True / 命中事件 seq，event_skipped 留痕；
-- 幂等键回显：同 comment_id 重投走既有 duplicate_comment_delivery 语义，
-  出参同样回显 idempotent / 命中事件 seq（原事件不重复建段）；
-- 重试窗口：窗口内命中短路；守卫行过期后放行重新派发；窗口关闭（<=0）旁路；
-- 并发：多线程同 (repo, agent, comment_id) 抢占仅一次成功；
-- 清理：窗口过期行清理跳过运行中 task，终态/无 task 正常清理；
-- 接管：接管跳过不残留派发守卫，重投/重派不被误判重复派发；
-- 回显：守卫命中但读不到命中 seq 时回显 unknown，不伪造 0；
-- 重派：守卫同 seq（本事件自身恢复）放行；跨 seq 命中拒绝并回显命中 seq。
-"""
 import json
 import threading
 
@@ -149,7 +135,6 @@ def _insert_task(task_id: str, event_seq: int, status: str):
 
 
 class TestDispatchGuardHelpers:
-    """helper 层：抢占 / 命中查询 / 重试窗口 / 并发。"""
 
     def test_claim_then_hit_within_window(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
@@ -157,9 +142,7 @@ class TestDispatchGuardHelpers:
         assert es.claim_comment_dispatch_guard(RK, "qa", "90001", event_seq=77)
         hit = es.find_comment_dispatch_guard_hit(RK, "qa", "90001")
         assert hit.get("event_seq") == 77
-        # 同键二次抢占失败（绑定事件仍活跃 → 命中）
         assert not es.claim_comment_dispatch_guard(RK, "qa", "90001", event_seq=78)
-        # 跨 Agent 各自独立一次
         assert es.claim_comment_dispatch_guard(RK, "coding", "90001", event_seq=79)
 
     def test_window_expiry_allows_new_claim(self, monkeypatch):
@@ -203,20 +186,16 @@ class TestDispatchGuardHelpers:
     def test_redispatch_gate_same_seq_allowed_cross_seq_blocked(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
         assert es.claim_comment_dispatch_guard(RK, "qa", "90006", event_seq=200)
-        # 同 seq：本事件自身恢复 → 放行
         gate = es.comment_dispatch_guard_allows_redispatch(RK, "qa", "90006", 200)
         assert gate.get("allowed") is True
-        # 跨 seq：同一评论已有派发事件 → 拒绝并回显命中 seq
         gate2 = es.comment_dispatch_guard_allows_redispatch(RK, "qa", "90006", 201)
         assert gate2.get("allowed") is False
         assert gate2.get("hit_seq") == 200
-        # 无命中 → 放行
         gate3 = es.comment_dispatch_guard_allows_redispatch(RK, "qa", "90007", 202)
         assert gate3.get("allowed") is True
 
 
 class TestPipelineDispatchIdempotency:
-    """pipeline 层：先查后派、命中短路、出参回显。"""
 
     def test_first_delivery_claims_guard_with_event_seq(self):
         r1 = _run(_issue_comment_payload(note="首条派发", cid=90011))
@@ -227,9 +206,6 @@ class TestPipelineDispatchIdempotency:
         assert rows[0][3] == r1["seq"], rows
 
     def test_guard_hit_short_circuits_dispatch_with_echo(self):
-        # 模拟 #4085 同源不同键变体：守卫已登记该评论的首派，且首派事件行真实存在。
-        # #5480 起「绑定事件行不存在」视为可重派（与 fingerprint 台账口径收敛），
-        # 因此这里必须让首派事件可见（活跃态）才构成重复派发。
         agent = _routed_agent()
         with db_lock:
             c = db.cursor()
@@ -241,7 +217,6 @@ class TestPipelineDispatchIdempotency:
         assert r.get("skipped") == "duplicate_comment_dispatch", r
         assert r.get("idempotent") is True, r
         assert r.get("idempotent_hit_seq") == first_seq, r
-        # 事件段标记 skipped，不派发（无任务入队）；非 skipped 段仅探测事件 1 条
         rows = _events()
         skipped_rows = [r for r in rows if r[1] == "skipped"]
         assert len(skipped_rows) == 1, rows
@@ -265,7 +240,6 @@ class TestPipelineDispatchIdempotency:
         assert r2.get("skipped") == "duplicate_comment_delivery", r2
         assert r2.get("idempotent") is True, r2
         assert r2.get("idempotent_hit_seq") == r1["seq"], (r1, r2)
-        # 仅首条派发：非 skipped 事件只有 1 条
         rows = [r for r in _events() if r[1] != "skipped"]
         assert len(rows) == 1, _events()
 
@@ -278,7 +252,6 @@ class TestPipelineDispatchIdempotency:
 
 
 def _routed_agent() -> str:
-    """评论事件按 Issue 阶段（coding）路由的目标 Agent。"""
     r0 = _run(_issue_comment_payload(note="路由探测", cid=99999))
     assert r0.get("seq") > 0
     with db_lock:
@@ -289,7 +262,6 @@ def _routed_agent() -> str:
 
 
 class TestPurgeStaleDispatchGuards:
-    """清理：窗口过期行清理需沿用「排除运行中 task」保护（Standards 修复 1）。"""
 
     def test_purge_skips_guard_with_running_task(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
@@ -297,7 +269,6 @@ class TestPurgeStaleDispatchGuards:
         _age_guard("90031", seconds=7200)
         _insert_task("t_4088_run", 401, "running")
         es.purge_stale_comment_dispatch_guards()
-        # 窗口虽已过期，但有运行中 task 关联 → 守卫保留（防长任务被误清理后重复建段）
         assert _guard_exists("90031")
 
     def test_purge_skips_guard_with_dispatched_task(self, monkeypatch):
@@ -327,7 +298,6 @@ class TestPurgeStaleDispatchGuards:
 
 
 class TestTakeoverDispatchGuardRelease:
-    """接管：claim 移出接管守门之前 + 跳过时同步释放守卫（Spec 高风险修复）。"""
 
     def test_takeover_skip_releases_dispatch_guard(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
@@ -337,7 +307,6 @@ class TestTakeoverDispatchGuardRelease:
         assert es.claim_comment_dispatch_guard(RK, "qa", "90021", event_seq=321)
         sess = ep._skip_dispatch_for_takeover(RK, 321, "#9", "qa")
         assert sess
-        # 接管跳过 → 释放以该事件 seq 登记的派发守卫，避免残留守卫吞掉重投
         assert not _guard_exists("90021")
         gate = es.comment_dispatch_guard_allows_redispatch(RK, "qa", "90021", 322)
         assert gate.get("allowed") is True, gate
@@ -356,14 +325,12 @@ class TestTakeoverDispatchGuardRelease:
         r = _run(_issue_comment_payload(note="接管期间评论", cid=90022))
         assert r.get("skipped") == "already_taken_over", r
         assert not _guard_exists("90022"), _guard_rows()
-        # 接管结束后重派（新 seq）可恢复派发，不被残留守卫判重复派发
         gate = es.comment_dispatch_guard_allows_redispatch(
             RK, agent, "90022", int(r["seq"]) + 1)
         assert gate.get("allowed") is True, gate
 
 
 class TestDispatchGuardHitEcho:
-    """回显：命中但读不到命中 seq 时回显 unknown，不伪造 0（Standards 修复 3）。"""
 
     def test_guard_hit_without_hit_seq_echoes_unknown(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")

@@ -1,14 +1,3 @@
-/*
- * Issue #5415 — 事件详情页阶段徽标 / 迷你进度条 / 流水线入口。
- *
- * 覆盖：
- *   1. 共享阶段元数据模块的顺序、配色、显示名、节点状态与定位函数；
- *   2. EventView 徽标/进度条/非流水线分支/流水线入口携带 repo+stage；
- *   3. Pipeline.focus(num, stage?) 新签名与节点高亮，旧 focus(num) 兼容；
- *   4. app.js 路由透传阶段与跨仓库切换/中止；
- *   5. AgentView 引用共享阶段顺序常量；
- *   6. zh/en 新增文案齐备。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -117,7 +106,6 @@ async function main() {
     assert.ok(/renderPipeline\(d, param, _focusStage\)/.test(app));
   });
 
-  // ── 行为级：stageIndexOf → focus 高亮联动 ──
   check('Pipeline.focus 命中行才高亮，未命中/旧签名不残留高亮', function () {
     const customNodes = [{ id: 'vod' }, { tag: 'Coding' }, { tag: 'qa' }];
     assert.strictEqual(stage.stageIndexOf(customNodes, 'coding'), 1, 'stageIndexOf 定位自定义节点');
@@ -165,7 +153,6 @@ async function main() {
     assert.strictEqual(legacy.scrolled, 0, '旧 focus(num) 不滚动的既有行为保持不变');
   });
 
-  // ── 行为级：跨仓导航只在清单内切换，无法解析即中止 ──
   check('app.js _ensureRepoForNav 命中清单才切换，否则提示中止', function () {
     function runNav(target, opts) {
       const session = {};
@@ -228,7 +215,6 @@ async function main() {
     assert.strictEqual(bad.result, false, '格式非法 → 中止');
     assert.deepStrictEqual(bad.calls.toast, ['events.cross_repo_unresolved']);
 
-    // 同名异平台：目标带前缀时不得按裸名判同（否则不切换/切到错误平台）。
     const crossAbort = runNav('gitcode:acme/demo', {
       current: { fullName: 'acme/demo', repoKey: 'gitee:acme/demo' },
       sidebar: [Object.assign({}, repo, { repo_key: 'gitee:acme/demo' })],
@@ -275,7 +261,6 @@ function catchAll(name, fn) {
   }
 }
 
-// 从 .vue/.js 源码按大括号配对抽出函数体，供无 DOM 的纯 JS 沙箱做行为验证。
 function extractFn(src, name) {
   const start = src.indexOf('function ' + name + '(');
   assert.ok(start >= 0, '未找到函数 ' + name);

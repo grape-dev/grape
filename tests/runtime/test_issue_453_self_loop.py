@@ -1,26 +1,8 @@
-"""Issue #453: session 级 token 仓库 bot 评论自循环 — 入口统一拦截回归测试。
-
-事故（2026-10-23）：issue-372 的 read_stored_token() 把托管人 PAT 抄写进
-devops_agent_session.repo_gitcode_token → 新托管仓库 resolve_config_level 返回
-level=session → SessionTokenHandler.is_self_loop_actor 写死 return False →
-grape_bot 自己发的 issue 评论被当作新用户评论受理 → "bot 评论 → 任务 → 再评论"
-闭环，任务堆积、worker 健康分拉黑。
-
-修复：event_pipeline 2.0 节在 resolve_config_level 之前对评论族
-（issue_comment / note_hook_pr）按 actor 命中 bot 用户名表无条件跳过，
-不依赖 token 级别分派。对应 docs/issue-453/spec.md 场景 S1–S5。
-"""
 
 import json
 
 from unittest.mock import patch, MagicMock
 
-# 测试隔离（审查 F1 修正，mock 方案）：混跑时其他模块（如 test_issue_337_list_handoff）
-# 会在收集期/每个测试前 reload(session_manager) 重绑全局 db 单例且不恢复——任何在
-# 模块级/收集期捕获的连接引用都会与写侧分裂（写 A 库读 B 库）。
-# 修法：不再对齐任何磁盘库（时序不可控），改为每个测试独立内存库 mock——
-# autouse fixture monkeypatch session_manager.db/db_lock 及所有已捕获该引用的
-# 模块属性，写读两侧（含 run_pipeline 的函数级 import）恒指向同一 mock 库。
 import sys
 
 import threading
@@ -28,7 +10,6 @@ import threading
 import pytest
 
 class _DbProxy:
-    """动态转发到当前 session_manager.db（被 fixture patch 后即 mock 库）。"""
 
     def __getattr__(self, attr):
         import src.kernel.session_manager as _sm
@@ -47,8 +28,6 @@ db = _DbProxy()
 
 db_lock = _DbLockProxy()
 
-# 模块级捕获 session_manager.db/db_lock 的已知模块（run_pipeline 写侧链路）：
-# 函数级 import 的模块自动经 session_manager 取到 mock，无需列举。
 _PATCH_DB_MODULES = (
     "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
     "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
@@ -57,7 +36,6 @@ _PATCH_DB_MODULES = (
 
 @pytest.fixture(autouse=True)
 def _mock_db(monkeypatch):
-    """每测试独立内存库：建表走真实 init_database（内部函数级 import 取到 mock）。"""
     import sqlite3
     import src.kernel.session_manager as _sm
     import src.api.db_setup as _dbs
@@ -72,10 +50,6 @@ def _mock_db(monkeypatch):
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
     _dbs.init_database()
     yield
-    # 隔离修复：本 patch 生效期间若有模块是**首次** import，它的
-    # `from src.kernel.session_manager import db` 会把临时内存库句柄永久捕获到模块全局；
-    # monkeypatch 只还原被 patch 的属性，那个模块仍指向临时连接（且随后被 close）
-    # → 泄漏到后续测试文件。此处兜住：扫描已加载模块，把仍指向临时句柄的重绑回真句柄。
     for _m in list(sys.modules.values()):
         try:
             if getattr(_m, "db", None) is _conn:
@@ -84,8 +58,6 @@ def _mock_db(monkeypatch):
                 _m.db_lock = _real_lock
         except Exception:
             pass
-    # D45/S67：关闭连接前排空后台 pi-refresh 线程（在飞 DB 语句 × close
-    # 并发 = sqlite UAF 段错误实测现场，同族 fixture 统一接线）
     try:
         from src.domains.runtime.pipeline.event_pipeline import wait_pi_refresh_drain
         wait_pi_refresh_drain(timeout=35.0)
@@ -155,19 +127,11 @@ def _skipped_rows(reason=None):
         return c.fetchone()[0]
 
 def _session_level_result():
-    """模拟 issue-453 现场：session 级 token（PAT 被抄写进 devops_agent_session）。
-
-    D101 方案三：session 级已退役——生产 resolve_config_level 不再产出 level="session"
-    （create_action_handler 对该级别返回 None=无 actor 检测，等价于原
-    SessionTokenHandler.is_self_loop_actor return False 的降级语义）。此处保留
-    session 级快照形态仅为防御性回归：历史遗留行/异常数据不再触发误判路径。
-    """
     from src.kernel.token_resolver import TokenResult
     return TokenResult(token="SESSION_PAT", level="session",
                        provider=MagicMock(), repo_key=RK)
 
 class TestS1SessionLevelBotComment:
-    """S1: session 级仓库 bot 评论（本 bug 核心场景）——入口拦截必须生效。"""
 
     def test_s1_1_bot_issue_comment_skipped(self):
         _clean()
@@ -205,7 +169,6 @@ class TestS1SessionLevelBotComment:
         assert _skipped_rows("self_loop") == 0, "真实用户评论不得被入口拦截"
 
 class TestS2RepoBotLevelRegression:
-    """S2: 存量 repo_bot 级仓库 bot 评论——原拦截行为保留（无回归）。"""
 
     def test_s2_1_repo_bot_level_bot_comment_still_skipped(self):
         _clean()
@@ -227,10 +190,8 @@ class TestS2RepoBotLevelRegression:
         assert _skipped_rows("self_loop") == 0
 
 class TestS3NonCommentEvents:
-    """S3: 非评论族事件不受入口拦截影响。"""
 
     def test_s3_1_bot_subtask_issue_opened_allowed(self):
-        """bot 创建的「## 父任务」issue_opened 必须放行（豁免保留）。"""
         _clean()
         with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
              patch("src.kernel.token_resolver.TokenResolver.resolve_config_level",
@@ -239,7 +200,6 @@ class TestS3NonCommentEvents:
         assert _skipped_rows("self_loop") == 0, "子任务豁免被入口拦截破坏（回归！）"
 
     def test_s3_3_pr_family_not_touched_by_entry_intercept(self):
-        """PR 族事件（pull_request_opened）不走评论族入口拦截。"""
         _clean()
         payload = {
             "object_kind": "merge_request",
@@ -254,7 +214,6 @@ class TestS3NonCommentEvents:
         assert _skipped_rows("self_loop") == 0, "PR 族不应被评论族入口拦截"
 
 class TestS5GuardEdges:
-    """S5: 守卫边界——actor 为空 / bot 表为空时不拦截、不抛错。"""
 
     def test_s5_1_empty_actor_no_intercept_no_crash(self):
         _clean()
@@ -264,7 +223,6 @@ class TestS5GuardEdges:
         assert _skipped_rows("self_loop") == 0
 
     def test_s5_3_empty_bot_usernames_degrades_to_no_intercept(self):
-        """bot 用户名查询返回空（DB 异常降级）→ 不拦截，走原 handler 链。"""
         _clean()
         with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=[]), \
              patch("src.kernel.token_resolver.TokenResolver.resolve_config_level",

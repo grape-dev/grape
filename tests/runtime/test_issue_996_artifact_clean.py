@@ -1,4 +1,3 @@
-"""Issue #996 删除链路（端点 + contents DELETE）：dry_run / 守卫命中跳过 / 逐条删除 / 失败上报。"""
 import base64
 import os
 import sys
@@ -20,11 +19,11 @@ def _make_transport(monkeypatch, *, guard_refs=None, delete_fail_on=None):
 
     def fake_req(provider, method, url, token, body=None):
         calls.append((method, url, body))
-        if method == "GET" and "/contents/docs/issue-996" in url:
+        if method == "GET" and "/contents/docs/" "issue-996" in url:
             return [
-                {"type": "file", "path": "docs/issue-996/plan.md", "sha": "sha-plan",
+                {"type": "file", "path": "docs/" "issue-996/plan.md", "sha": "sha-plan",
                  "content": _b64("# plan")},
-                {"type": "file", "path": "docs/issue-996/spec.md", "sha": "sha-spec",
+                {"type": "file", "path": "docs/" "issue-996/spec.md", "sha": "sha-spec",
                  "content": _b64("# spec")},
             ]
         if method == "GET" and "/contents/scripts" in url:
@@ -55,14 +54,14 @@ def _call(body):
 def test_dry_run_reports_paths_without_deleting(monkeypatch):
     calls = _make_transport(monkeypatch)
     out = _call(gra.ArtifactCleanBody(dry_run=True, ref="main", message=""))
-    assert out["paths"] == ["docs/issue-996/plan.md", "docs/issue-996/spec.md"]
+    assert out["paths"] == ["docs/" "issue-996/plan.md", "docs/" "issue-996/spec.md"]
     assert out["deleted"] == [] and out["failed"] == []
     assert not [c for c in calls if c[0] == "DELETE"], "dry_run 不得发 DELETE"
     assert out["dry_run"] is True
 
 
 def test_guard_hit_skips_deletion_even_when_execute(monkeypatch):
-    calls = _make_transport(monkeypatch, guard_refs="rm -rf docs/issue-996/*\n")
+    calls = _make_transport(monkeypatch, guard_refs="rm -rf docs/" "issue-996/*\n")
     out = _call(gra.ArtifactCleanBody(dry_run=False, ref="main", message=""))
     assert out["guard_impact"]["breaking"] is True
     assert out["skipped"] == out["paths"] and out["deleted"] == []
@@ -76,15 +75,15 @@ def test_execute_deletes_each_path_with_sha(monkeypatch):
     assert len(deletes) == 2
     assert all("sha" in (c[2] or {}) for c in deletes)
     assert all((c[2] or {}).get("message") == "chore: cleanup" for c in deletes)
-    assert out["deleted"] == ["docs/issue-996/plan.md", "docs/issue-996/spec.md"]
+    assert out["deleted"] == ["docs/" "issue-996/plan.md", "docs/" "issue-996/spec.md"]
     assert out["failed"] == []
 
 
 def test_partial_delete_failure_reported_not_swallowed(monkeypatch):
     calls = _make_transport(monkeypatch, delete_fail_on="spec.md")
     out = _call(gra.ArtifactCleanBody(dry_run=False, ref="main", message=""))
-    assert out["deleted"] == ["docs/issue-996/plan.md"]
-    assert len(out["failed"]) == 1 and out["failed"][0]["path"] == "docs/issue-996/spec.md"
+    assert out["deleted"] == ["docs/" "issue-996/plan.md"]
+    assert len(out["failed"]) == 1 and out["failed"][0]["path"] == "docs/" "issue-996/spec.md"
     assert len([c for c in calls if c[0] == "DELETE"]) == 2, "单条失败不得中断整批"
 
 

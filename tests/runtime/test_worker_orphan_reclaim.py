@@ -1,9 +1,3 @@
-"""孤儿引擎回收：代次（run_token）比对重启 + finally 清理 + queued 幽灵 + hermes 计数。
-
-对应线上现象：任务被服务端回炉并重新派发（started_at 刷新），worker 本地旧协程
-仍占着同一 tid → 后续 claim 全部 skip → 引擎进程残留、任务空转，直到平台按
-attempts 判死（result_text 出现 attempts cap）。
-"""
 import asyncio
 import os
 import sys
@@ -23,20 +17,13 @@ def _knobs(monkeypatch):
     monkeypatch.setenv("RUNTIME_TASK_TIMEOUT_RETRY_BACKOFF", "0.01")
     monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
     monkeypatch.delenv("RUNTIME_TASK_TIMEOUT_RETRIES", raising=False)
-    # 引擎杀进程一律打桩（同步阻塞调用，测试里不真杀）
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: None)
-    # 凭据吊销 Event 是模块级全局量：上一个用例触发过会残留，导致后续主循环秒退
     agent_mod._credential_revoked.clear()
     yield
     agent_mod._credential_revoked.clear()
 
 
 class FakeClient:
-    """claim 只「预占」不「消费」：任务真正开始执行后才推进到下一轮次。
-
-    真实服务端在 claim 事务里已把任务置 running，所以被 worker skip 掉的任务不会
-    自动重投；测试里用「未开始不推进」模拟这一语义，避免同一任务被反复领走后丢失。
-    """
 
     def __init__(self, task_dicts, task_state="running"):
         self.sequence = list(task_dicts)
@@ -101,7 +88,6 @@ def _task(tid, started_at, sid="", engine="opencode"):
 
 
 def _drive(client, execute, timeout=1.2, engine="opencode"):
-    """跑主循环若干秒，返回注入的活跃状态容器便于断言。"""
     sessions, tasks, objs, tokens = set(), {}, {}, {}
 
     async def _run():
@@ -120,7 +106,6 @@ def _drive(client, execute, timeout=1.2, engine="opencode"):
 
 
 def test_redispatch_with_new_run_token_purges_and_restarts(monkeypatch):
-    """同一 tid 两次 claim、started_at 变了 → 杀一次旧引擎 + 再执行一轮。"""
     kills = []
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: kills.append(a))
     seen = []
@@ -129,7 +114,7 @@ def test_redispatch_with_new_run_token_purges_and_restarts(monkeypatch):
         client.mark_started()
         seen.append(task.get("started_at"))
         if task.get("started_at") == "2026-11-17 02:48:08":
-            await asyncio.sleep(0.4)   # 旧轮次仍在跑，服务端才可能刷新代次
+            await asyncio.sleep(0.4)
         return {"exit_code": 0, "text": "ok"}
 
     client = FakeClient([_task("t-orphan", "2026-11-17 02:48:08"),
@@ -141,7 +126,6 @@ def test_redispatch_with_new_run_token_purges_and_restarts(monkeypatch):
 
 
 def test_same_run_token_still_skips(monkeypatch):
-    """代次没变 → 维持原语义「已在跑，跳过」，不重启（守住 seq#1477）。"""
     kills = []
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: kills.append(a))
     seen = []
@@ -149,7 +133,7 @@ def test_same_run_token_still_skips(monkeypatch):
     async def execute(client, task, engine=""):
         client.mark_started()
         seen.append(task.get("started_at"))
-        await asyncio.sleep(2.0)   # 观察窗口内保持"在跑"
+        await asyncio.sleep(2.0)
         return {"exit_code": 0, "text": "ok"}
 
     client = FakeClient([_task("t-same", "2026-11-17 02:48:08"),
@@ -160,7 +144,6 @@ def test_same_run_token_still_skips(monkeypatch):
 
 
 def test_restart_cap_stops_after_two_rounds(monkeypatch):
-    """坏引擎被反复回炉：第 3 次代次变化不再重启，交给平台判死。"""
     kills = []
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: kills.append(a))
     seen = []
@@ -168,7 +151,7 @@ def test_restart_cap_stops_after_two_rounds(monkeypatch):
     async def execute(client, task, engine=""):
         client.mark_started()
         seen.append(task.get("started_at"))
-        await asyncio.sleep(5.0)       # 坏引擎：每轮都卡着不返回，代次才会连续刷新
+        await asyncio.sleep(5.0)
         return {"exit_code": 0, "text": "ok"}
 
     client = FakeClient([_task("t-cap", f"2026-11-17 0{i}:00:00") for i in range(1, 6)])
@@ -178,7 +161,6 @@ def test_restart_cap_stops_after_two_rounds(monkeypatch):
 
 
 def test_early_return_on_task_start_failure_cleans_state(monkeypatch):
-    """task_start 三次失败提前 return：活跃状态必须被 finally 清空。"""
     class BrokenStart(FakeClient):
         async def task_start(self, task_id):
             return None
@@ -188,14 +170,12 @@ def test_early_return_on_task_start_failure_cleans_state(monkeypatch):
         raise AssertionError("不应进入执行")
 
     client = BrokenStart([_task("t-start", "2026-11-17 01:00:00")])
-    # task_start 重试 3 次、间隔 1s，需要跑够时间才能观察到 fail 与 finally 清理
     state = _drive(client, execute, timeout=3.5)
     assert client.failed, "task_start 失败应回调 fail"
     assert state["tasks"] == {} and state["sessions"] == set() and state["tokens"] == {}
 
 
 def test_early_return_on_credential_revoked_cleans_state(monkeypatch):
-    """凭据吊销提前 return：活跃状态必须被清空（旧实现会永久占位）。"""
     async def execute(client, task, engine=""):
         client.mark_started()
         raise agent_mod.CredentialRevokedError("revoked")
@@ -206,7 +186,6 @@ def test_early_return_on_credential_revoked_cleans_state(monkeypatch):
 
 
 def test_early_return_on_execution_crash_cleans_state(monkeypatch):
-    """执行崩溃提前 return：仍然清空，且回调 fail 带上原因。"""
     async def execute(client, task, engine=""):
         client.mark_started()
         raise RuntimeError("boom")
@@ -218,7 +197,6 @@ def test_early_return_on_execution_crash_cleans_state(monkeypatch):
 
 
 def test_hermes_slot_not_leaked_by_early_return(monkeypatch):
-    """hermes 限并发 1：前一单提前 return 后，下一单 hermes 仍能被接走。"""
     calls = []
 
     async def execute(client, task, engine=""):
@@ -235,7 +213,6 @@ def test_hermes_slot_not_leaked_by_early_return(monkeypatch):
 
 
 def test_stale_round_does_not_report_or_clear_new_round(monkeypatch):
-    """被摘掉的旧执行轮：晚些退出时不上报、不清新一轮账本。"""
     kills = []
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: kills.append(a))
     seen = []
@@ -245,7 +222,7 @@ def test_stale_round_does_not_report_or_clear_new_round(monkeypatch):
         tok = task.get("started_at")
         seen.append(tok)
         if tok == "2026-11-17 02:48:08":
-            await asyncio.sleep(0.9)   # 旧轮次很慢，退出时新一轮已经跑完了
+            await asyncio.sleep(0.9)
         return {"exit_code": 0, "text": f"done-{tok}"}
 
     client = FakeClient([_task("t-stale", "2026-11-17 02:48:08"),
@@ -253,21 +230,19 @@ def test_stale_round_does_not_report_or_clear_new_round(monkeypatch):
     state = _drive(client, execute, timeout=1.4)
     assert seen == ["2026-11-17 02:48:08", "2026-11-17 03:14:01"], seen
     assert len(kills) == 1
-    # 旧轮次不得把自己的结果再上报一次（只应看到新一轮的 done）
     texts = [c[1] for c in client.completed]
     assert "done-2026-11-17 02:48:08" not in texts, texts
     assert state["tasks"] == {} and state["tokens"] == {}
 
 
 def test_watchdog_treats_queued_as_ghost(monkeypatch):
-    """服务端说 queued（被回炉/被降级回队）→ 本地残留按幽灵清掉并杀引擎。"""
     monkeypatch.setenv("RUNTIME_SID_WATCHDOG_INTERVAL", "0")
     kills = []
     monkeypatch.setattr(agent_mod, "_kill_stale_engine", lambda *a, **k: kills.append(a))
 
     async def execute(client, task, engine=""):
         client.mark_started()
-        await asyncio.sleep(5)   # 一直"在跑"，让看门狗有机会介入
+        await asyncio.sleep(5)
 
     client = FakeClient([_task("t-queued", "2026-11-17 01:00:00")], task_state="queued")
     state = _drive(client, execute, timeout=0.8)

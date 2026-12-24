@@ -1,10 +1,3 @@
-"""Issue #3580（S7）：实例接入自检脚本 `scripts/probe_gitlab_instance.py`。
-
-锁三件事：
-1. `--self-test`（内置假上游）六项全 PASS、退出码 0 —— 证明探针本身逻辑与 URL 形态正确；
-2. 缺 token → token 相关项 SKIP（不是 FAIL），退出码仍 0（不能把「没给凭据」判成实例坏）；
-3. 上游 401 → FAIL 且退出码 1（探针要能真正判死，不能恒绿）。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -61,7 +54,6 @@ def test_upstream_401_fails(probe):
 
 
 def test_real_fetch_reports_connect_error_as_status_zero(probe, monkeypatch):
-    """连接/TLS 失败必须变成 (0, detail) 结论，不能抛栈让脚本崩。"""
     import urllib.error
 
     import src.kernel.upstream_http as uh
@@ -78,7 +70,6 @@ def test_real_fetch_reports_connect_error_as_status_zero(probe, monkeypatch):
 
 
 def test_probe_reports_subgroup_owner_in_url(probe):
-    """子组仓库：探针打的 URL 必须整路径编码（grp%2Fsub%2Fproj）。"""
     card = probe._card("gitlab")
     seen = []
 
@@ -90,7 +81,6 @@ def test_probe_reports_subgroup_owner_in_url(probe):
     assert any("projects/grp%2Fsub%2Fproj/repository/tree" in p for p in seen), seen
 
 def test_empty_repo_skips_tree_and_file(probe):
-    """空仓库（无提交）上游 tree/files 404 是正确语义 → SKIP，不判实例坏。"""
     card = probe._card("gitlab")
 
     def empty(provider_card, path, token, params=None):

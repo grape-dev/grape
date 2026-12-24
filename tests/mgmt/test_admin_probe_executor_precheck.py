@@ -1,12 +1,3 @@
-"""P0 Probe 执行器预检：无执行器/能力不匹配 409 且不落 job；忙 → queued（不是 409）。
-
-覆盖验收：
-- count=0（无绑定 / 未 active / 心跳超 TTL）→ 409 ``NO_PROBE_EXECUTOR``，不产生 job 行；
-- 有在线 Worker 但平台能力不匹配 → 409 ``NO_MATCHING_CAPABILITY``；
-- 有可用 Worker → queued，响应带 executor_count/executor_state；
-- 该 Provider 已有未过期租约的 running 作业（Worker 忙）→ 仍 queued，executor_state=busy；
-- GET /admin/global-workers 的 Provider 行带派生执行器字段（不建影子表）。
-"""
 from __future__ import annotations
 
 import json
@@ -44,7 +35,6 @@ def _cleanup(pid: str = "") -> None:
 
 @pytest.fixture()
 def provider(monkeypatch):
-    """真建一个 global Provider + sandbox credential + primary 绑定（走真实入口）。"""
     from src.domains.mgmt.admin.global_workers_routes import (GlobalWorkerBody,
                                                               admin_create_global_worker)
     from src.kernel import crypto, worker_package
@@ -112,32 +102,27 @@ def _job_rows(pid: str) -> list[tuple]:
 
 
 def test_no_executor_409_and_no_job_created(provider):
-    """无在线执行器（未心跳 / 心跳超 TTL）→ 409 NO_PROBE_EXECUTOR，且不落 job。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.executor_precheck import probe_executor_gate
     from src.domains.mgmt.admin.global_workers_routes import admin_create_probe_job
 
     pid, cid = provider
-    # 1) 新建 Worker 尚未心跳（last_seen NULL）→ 不算在线执行器
     _set_worker(cid, platform="cubesandbox", last_seen=None)
     with pytest.raises(HTTPException) as ei:
         probe_executor_gate(pid)
     assert ei.value.status_code == 409
     assert ei.value.detail["code"] == "NO_PROBE_EXECUTOR"
     assert ei.value.detail["error_code"] == "NO_PROBE_EXECUTOR"
-    # P1-7：与 scan/check 同一错误组口径（§10.22.6），前端只需按 group 归类
     assert ei.value.detail["error_group"] == "WORKER_OFFLINE"
     assert ei.value.detail["executor_count"] == 0
 
-    # 2) 心跳超 TTL（默认 120s）同样判定为无执行器
     _set_worker(cid, platform="cubesandbox", last_seen=_iso(-600))
     with pytest.raises(HTTPException) as ei2:
         probe_executor_gate(pid)
     assert ei2.value.detail["code"] == "NO_PROBE_EXECUTOR"
     assert ei2.value.detail["error_group"] == "WORKER_OFFLINE"
 
-    # 3) 入队入口同样 409（且在模板校验/缓存分支之前），不产生任何 job 行
     before = _job_rows(pid)
     with pytest.raises(HTTPException) as ei3:
         admin_create_probe_job(pid, "does-not-matter", body=None, admin=_admin())
@@ -148,7 +133,6 @@ def test_no_executor_409_and_no_job_created(provider):
 
 
 def test_capability_mismatch_409(provider):
-    """有在线 Worker，但登记平台不覆盖 Provider 平台 → 409 NO_MATCHING_CAPABILITY。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.executor_precheck import probe_executor_gate
@@ -160,13 +144,11 @@ def test_capability_mismatch_409(provider):
         probe_executor_gate(pid)
     assert ei.value.status_code == 409
     assert ei.value.detail["code"] == "NO_MATCHING_CAPABILITY"
-    assert ei.value.detail["executor_count"] == 1  # 在线 1 台，但能力不覆盖
-    # 能力不匹配不是「离线」：不得带 WORKER_OFFLINE 错误组（P1-7 明确不加）
+    assert ei.value.detail["executor_count"] == 1
     assert "error_group" not in ei.value.detail
 
 
 def test_available_enqueues_and_busy_still_queues(provider):
-    """可用 → queued(available)；同 Provider 有未过期 running 作业 → 仍 queued(busy)。"""
     from src.domains.mgmt.admin.executor_precheck import provider_executor_snapshots
     from src.domains.mgmt.admin.global_workers_routes import admin_create_probe_job
     from src.kernel.session_manager import db, db_lock
@@ -185,11 +167,8 @@ def test_available_enqueues_and_busy_still_queues(provider):
     assert r1["executor_count"] == 1
     assert len(_job_rows(pid)) == 1
 
-    # 模拟 Worker 认领：running + 未过期租约 → 执行器忙，但仍可排队（不得 409）
     with db_lock:
         c = db.cursor()
-        # started_at 必须一起写：_recover_stale_probe_jobs 会按 started_at 判「僵尸 running」
-        # （空串 < 超时阈值 → 当场标 failed），那样第二次入队会新建 job 而不是复用。
         c.execute("UPDATE grape_t_sandbox_worker_jobs SET status='running', claimed_by=?, "
                   "lease_until=?, started_at=? WHERE id=?",
                   ("worker:ecs-test", _iso(300), _iso(), r1["job_id"]))
@@ -197,13 +176,12 @@ def test_available_enqueues_and_busy_still_queues(provider):
     assert provider_executor_snapshots([pid])[pid]["executor_state"] == "busy"
 
     r2 = admin_create_probe_job(pid, tpl_id, body=None, admin=_admin())
-    assert r2["reused"] is True            # 复用进行中的作业，不是 409
+    assert r2["reused"] is True
     assert r2["executor_state"] == "busy"
-    assert len(_job_rows(pid)) == 1        # 没有新增 job 行
+    assert len(_job_rows(pid)) == 1
 
 
 def test_provider_list_exposes_executor_fields(provider):
-    """Provider 列表派生字段：executor_count/state/last_seen + connection_*（source=worker）。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_list_sandbox_inventory
 
     pid, cid = provider
@@ -218,11 +196,6 @@ def test_provider_list_exposes_executor_fields(provider):
     assert row["connection_source"] == "worker"
     assert row["connection_status"] in ("unknown", "connected", "failed", "stale")
 def test_cached_probe_returns_result_without_creating_a_job(provider):
-    """cache-first 不得伪造 job：ok+ready+engines 且 force=false → 直接回结果，不落 job 行。
-
-    根因回归：旧实现为“缓存命中”INSERT 一条 succeeded 假 job（claimed_by/template_ref/
-    started_at 全空），UI 轮询只能看到一条没人执行的“已完成”，点 Probe 表现为无响应。
-    """
     from src.domains.mgmt.admin.global_workers_routes import ProbeJobBody, admin_create_probe_job
 
     pid, cid = provider
@@ -245,7 +218,6 @@ def test_cached_probe_returns_result_without_creating_a_job(provider):
     assert r["executor_state"] == "available"
     assert _job_rows(pid) == before == [], "缓存命中不得新增任何 probe job 行"
 
-    # force=true 绕过缓存 → 仍回到 Worker 队列（真 job 行，queued）
     r2 = admin_create_probe_job(pid, tpl_id, body=ProbeJobBody(force=True), admin=_admin())
     assert not r2.get("cached")
     assert r2["job_id"]
@@ -254,7 +226,6 @@ def test_cached_probe_returns_result_without_creating_a_job(provider):
 
 
 def test_templates_payload_marks_legacy_synthetic_probe_jobs(provider):
-    """G3：模板列表带 claimed_by/attempt/started_at，并标记无 Worker 的历史合成 job。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_list_templates
 
     pid, cid = provider
@@ -266,7 +237,6 @@ def test_templates_payload_marks_legacy_synthetic_probe_jobs(provider):
         c = db.cursor()
         c.execute("UPDATE grape_t_sandbox_templates SET probe_status='ok', source_status='ready', "
                   "engines=? WHERE id=?", (json.dumps([{"engine": "hermes"}]), tpl_id))
-        # 旧缓存分支留下的合成 job：succeeded 但没人认领、attempt=0
         c.execute("INSERT INTO grape_t_sandbox_worker_jobs "
                   "(id, provider_id, template_db_id, template_ref, status, result_json, created_by, "
                   "created_at, started_at, finished_at, updated_at, claimed_by, attempt) "
@@ -284,7 +254,6 @@ def test_templates_payload_marks_legacy_synthetic_probe_jobs(provider):
     assert t["probe_legacy_synthetic"] is True
     assert t["probe_status"] == "ok", "历史标记不得改写模板 probe_status"
 
-    # 新的一次真实执行（有 claimed_by / attempt=1）覆盖标记
     with db_lock:
         c = db.cursor()
         c.execute("INSERT INTO grape_t_sandbox_worker_jobs "
@@ -303,14 +272,12 @@ def test_templates_payload_marks_legacy_synthetic_probe_jobs(provider):
 
 
 class _FakeResponse:
-    """模拟 FastAPI Response：默认 202（路由 status_code），缓存命中必须被改成 200。"""
 
     def __init__(self):
         self.status_code = 202
 
 
 def test_cached_probe_returns_http_200_and_force_keeps_202(provider):
-    """G5：cache-hit → 200；force=true 走真实入队仍 202（body 语义不变）。"""
     from src.domains.mgmt.admin.global_workers_routes import ProbeJobBody, admin_create_probe_job
 
     pid, cid = provider
@@ -336,7 +303,6 @@ def test_cached_probe_returns_http_200_and_force_keeps_202(provider):
     assert r2["job_id"] and r2["status"] == "queued"
 
 def test_scan_job_requires_online_executor(provider):
-    """扫描模板同样只能由 Worker 执行：无在线执行器 → 409 NO_SCAN_EXECUTOR，不建 scan job。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.global_workers_routes import admin_create_scan_job
@@ -348,7 +314,6 @@ def test_scan_job_requires_online_executor(provider):
     assert ei.value.status_code == 409
     assert ei.value.detail["error_code"] == "NO_SCAN_EXECUTOR"
 
-    # 心跳超 TTL 同样拒绝
     _set_worker(cid, platform="cubesandbox", last_seen=_iso(-600))
     with pytest.raises(HTTPException) as ei2:
         admin_create_scan_job(pid, admin=_admin())
@@ -362,7 +327,6 @@ def test_scan_job_requires_online_executor(provider):
                   "WHERE provider_id=? AND job_type='scan'", (pid,))
         assert int(c.fetchone()[0] or 0) == 0, "409 不得创建 scan job 行"
 
-    # 能力不匹配 → 独立错误码
     _set_worker(cid, platform="cubesandbox", last_seen=_iso())
     _set_provider_platform(pid, "devbox")
     with pytest.raises(HTTPException) as ei3:
@@ -371,7 +335,6 @@ def test_scan_job_requires_online_executor(provider):
 
 
 def test_observe_requires_online_executor(provider):
-    """沙箱页“刷新观测”服务端同闸：无在线执行器 → 409。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.global_workers_routes import admin_global_provider_observe
@@ -386,7 +349,6 @@ def test_observe_requires_online_executor(provider):
 
 
 def test_observe_enqueue_writes_audit_log(monkeypatch, provider):
-    """observe 入队必须留审计：记录操作人、目标 provider 和 job_id。"""
     from src.domains.mgmt import public as mgmt_public
     from src.domains.mgmt.admin.global_workers_routes import admin_global_provider_observe
     from src.domains.mgmt.auth import audit as audit_module
@@ -415,7 +377,6 @@ def test_observe_enqueue_writes_audit_log(monkeypatch, provider):
     assert audit["detail"]["job_id"] == "job-observe-1"
 
 
-# ── Worker / LLM / effective 四层状态（2026-12-22）───────────────────────────
 _SYSTEM_LLM_DDL = (
     "CREATE TABLE IF NOT EXISTS grape_t_system_llm_credentials ("
     "id TEXT PRIMARY KEY, engine_type VARCHAR(64) NOT NULL DEFAULT 'common', "
@@ -427,7 +388,6 @@ _SYSTEM_LLM_DDL = (
 
 
 def _ensured_system_llm_table() -> None:
-    """基线测试库未建 system LLM 表（生产由 mgmt 迁移建）：按同一 DDL 补齐。"""
     from src.kernel.session_manager import db, db_lock
 
     with db_lock:
@@ -460,10 +420,6 @@ def _insert_system_llm(engine_type: str = "common") -> None:
 
 
 def test_status_no_system_llm_blocks_llm_but_not_worker(provider):
-    """系统 LLM 未配置：effective=blocked_no_llm，但 worker_available 仍为真。
-
-    现场问题：只报一个 available 布尔时，UI/运维会把「没配 LLM」误读成「Worker 挂了」。
-    """
     from src.domains.mgmt.admin.executor_precheck import provider_status_fields
 
     pid, cid = provider
@@ -497,7 +453,6 @@ def test_status_available_once_system_llm_configured(provider):
 
 
 def test_status_no_worker_is_blocked_no_worker(provider):
-    """无执行器（未心跳）→ effective=blocked_no_worker；LLM 已配置也不改变结论。"""
     from src.domains.mgmt.admin.executor_precheck import provider_status_fields
 
     pid, cid = provider
@@ -515,7 +470,6 @@ def test_status_no_worker_is_blocked_no_worker(provider):
 
 
 def test_provider_and_worker_rows_expose_status_fields(provider):
-    """GET /admin/global-workers：Provider 行与 Worker 行都带状态字段（不是裸 available）。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_list_sandbox_inventory
 
     pid, cid = provider
@@ -530,23 +484,15 @@ def test_provider_and_worker_rows_expose_status_fields(provider):
     assert row["worker_available"] is True
     wr = next(w for w in (data.get("workers") or [])
               if int(w.get("credential_id") or 0) == cid)
-    # Worker 行按 Worker 维度：在线 Worker 的 effective 不再被 Provider 的
-    # blocked_no_llm 覆盖（LLM 属 Provider/执行面维度，Provider 行仍为 blocked_no_llm）。
     assert wr["worker_state"] == "online"
     assert wr["worker_available"] is True
     assert wr["executor_state"] == "available"
     assert wr["effective_state"] == "available"
     assert wr["reason"] == ""
-    assert wr["llm_state"] == "missing_system"  # LLM 事实仍透出，只是不决定 Worker 行
+    assert wr["llm_state"] == "missing_system"
 
 
 def test_offline_worker_row_is_blocked_no_worker_not_provider_llm(provider, monkeypatch):
-    """Worker 行状态矩阵（评审第 4 组现场复现）。
-
-    Provider 有 1 台在线 Worker 且系统 LLM 缺失 → Provider 行 blocked_no_llm；
-    另一台心跳过期的 Worker 行必须 blocked_no_worker/NO_EXECUTOR，不得继承
-    Provider 的 blocked_no_llm，也不得把 Provider 的 available 抄到自己头上。
-    """
     from src.domains.mgmt.admin.global_workers_routes import admin_list_sandbox_inventory
     from src.domains.mgmt.admin.global_workers_workers import (
         GlobalWorkerBody,
@@ -557,7 +503,6 @@ def test_offline_worker_row_is_blocked_no_worker_not_provider_llm(provider, monk
     monkeypatch.setattr(worker_package, "ensure_package_ready", lambda: None)
     pid, cid_online = provider
     _set_worker(cid_online, platform="cubesandbox", last_seen=_iso())
-    # 第二台 Worker：attach 到同一 Provider，心跳已过期。
     out2 = admin_create_global_worker(
         GlobalWorkerBody(name="gw-mx-" + uuid.uuid4().hex[:8], platform="cubesandbox",
                          provider_mode="attach", provider_id=pid, max_sandboxes=5,
@@ -570,7 +515,6 @@ def test_offline_worker_row_is_blocked_no_worker_not_provider_llm(provider, monk
         data = admin_list_sandbox_inventory(admin=_admin())
         prow = next(p for p in (data.get("providers") or [])
                     if str(p.get("provider_id")) == pid)
-        # Provider 聚合行保持现状：LLM 缺失 + 有在线执行器 → blocked_no_llm。
         assert prow["worker_state"] == "online"
         assert prow["worker_available"] is True
         assert prow["effective_state"] == "blocked_no_llm"

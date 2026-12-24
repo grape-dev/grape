@@ -21,14 +21,14 @@
       </thead>
       <tbody>
         <tr v-for="w in rows" :key="w.credential_id" class="gw-worker-row">
-          <!-- 1) 名称 + ID（版本/能力哈希只在 tooltip 里） -->
+          
           <td class="gw-cell-main" :data-label="tr('col_worker')">
             <b class="gw-worker-name" :title="helpers.workerVersionTitle(w)">{{ w.name }}</b>
             <span class="gw-worker-id" :title="String(w.credential_id)">{{
               tr('worker_id_tag', { id: w.credential_id })
             }}</span>
           </td>
-          <!-- 2) Provider / 平台：一行次要信息，平台是 pill -->
+          
           <td class="gw-cell-secondary" :data-label="tr('col_provider_platform')">
             <span class="gw-provider-line" :title="providerTitle(w)">
               {{ helpers.providerLabel(w.provider_id) || '—' }}
@@ -37,7 +37,7 @@
               <span class="gw-pill is-blue" :title="w.platform || ''">{{ w.platform || '—' }}</span>
             </span>
           </td>
-          <!-- 3) 状态：点 + 主状态（可用 / 不可用 · 原因）；明细只在 tooltip -->
+          
           <td class="gw-cell-status" :data-label="tr('col_status')">
             <span class="gw-status-line" :title="helpers.workerStatusTip(w)">
               <i
@@ -47,14 +47,14 @@
               <span class="gw-status-text">{{ helpers.workerStatusView(w).text }}</span>
             </span>
           </td>
-          <!-- 4) 设备：可选，省略号 -->
+          
           <td class="gw-cell-secondary" :data-label="tr('col_device')">
             <span v-if="w.device_name" class="gw-ellipsis" :title="w.device_name">{{
               w.device_name
             }}</span>
             <span v-else class="gw-ellipsis gw-muted" title="">—</span>
           </td>
-          <!-- 5) 引擎 / 沙箱 -->
+          
           <td class="gw-cell-usage" :data-label="tr('col_engines_sandboxes')">
             <span class="gw-usage-item"
               ><b>{{ w.online_engines || 0 }}</b
@@ -65,7 +65,7 @@
               ><em>{{ tr('unit_sandboxes') }}</em></span
             >
           </td>
-          <!-- 6) 操作：有新版本（只读提示，升级由 Worker 心跳自动完成）/ 编辑 / 更多 -->
+          
           <td class="gw-cell-actions" :data-label="tr('col_actions')">
             <div class="gw-actions">
               <span
@@ -127,7 +127,6 @@ const props = defineProps({
   providerTip: { type: String, default: '' },
 })
 defineEmits(['edit', 'toggle-menu', 'sandboxes'])
-// Provider 名 + 平台合成一行 tooltip（列表只给一行次要信息）
 function providerTitle(w) {
   const name = props.helpers.providerLabel(w.provider_id) || ''
   const platform = String((w && w.platform) || '')
@@ -136,9 +135,6 @@ function providerTitle(w) {
 </script>
 
 <style scoped>
-/* ---- 精简 Worker 列表：6 列、只保留可判断/可操作的信息 ----
-   名称+ID / Provider·平台 / 状态 / 设备 / 引擎·沙箱 / 操作
-   版本哈希、能力明细、校验维度都只进 tooltip（详情页才有完整信息）。 */
 .gw-worker-scroll {
   width: 100%;
 }
@@ -208,7 +204,6 @@ function providerTitle(w) {
   background: var(--gw-soft-hover);
 }
 
-/* 名称 + ID：一行主信息，不要版本 pill / 能力行 */
 .gw-cell-main {
   min-width: 0;
 }
@@ -235,7 +230,6 @@ function providerTitle(w) {
   color: var(--gw-muted-2);
 }
 
-/* Provider / 平台：一行次要信息，平台是 pill */
 .gw-cell-secondary {
   min-width: 0;
   font-size: 12px;
@@ -279,7 +273,6 @@ function providerTitle(w) {
   color: var(--gw-blue-3);
 }
 
-/* 状态：点 + 主状态 + 原因，一行；明细在 tooltip */
 .gw-cell-status {
   min-width: 0;
 }
@@ -320,7 +313,6 @@ function providerTitle(w) {
   background: var(--gw-muted-2);
 }
 
-/* 引擎 / 沙箱：右对齐数字 + 单位 */
 .gw-cell-usage {
   text-align: right;
   white-space: nowrap;
@@ -348,7 +340,6 @@ function providerTitle(w) {
   font-size: 10.5px;
 }
 
-/* 操作：单行不换行，右对齐；升级是主按钮，不支持时是禁用按钮 */
 .gw-cell-actions {
   min-width: 0;
 }
@@ -375,7 +366,6 @@ function providerTitle(w) {
   padding: 0;
   justify-content: center;
 }
-/* 有新版本：只读徽标（升级由 Worker 心跳自动完成，页面不再发起升级） */
 .gw-ver-stale {
   display: inline-flex;
   align-items: center;
@@ -415,7 +405,6 @@ function providerTitle(w) {
   }
 }
 
-/* <960px: 一行变卡片，不横向滚动 */
 @media (max-width: 959px) {
   .gw-worker-scroll {
     overflow-x: visible;

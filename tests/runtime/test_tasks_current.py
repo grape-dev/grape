@@ -1,7 +1,3 @@
-"""tasks/current（Agent 执行期自省）行为测试——docs/weekly-03/tasks-current-detail-design.md §七。
-
-覆盖：仅会话通道（tk_）/ 自动定位 / 作用域 / 404 / 组装完整性 / 无 prompt。
-"""
 import os
 import sys
 import uuid
@@ -54,7 +50,7 @@ def test_session_auto_locate_returns_detail():
     assert t["skill"] == "issue-advance"
     assert t["event_seq"] == 102
     assert "issue" in t
-    assert "prompt" not in t  # prompt 不下发
+    assert "prompt" not in t
     assert t["events_count"] == 0 or t["latest_event"] is not None or True
 
 
@@ -83,7 +79,6 @@ def test_repo_scope_mismatch_403():
             (task_id, "sess-1", 1, 102, "#5", _REPO, "coding", "issue-advance",
              "prompt body", "running"))
         db.commit()
-    # token 绑定其他仓库 → 403
     tk = auth_token.issue_session_token(session_key=task_id, repo_key="gitcode:x/y",
                                         agent_type="coding", user_id=0)
     r = client.get("/api/tasks/current", headers={"Authorization": f"Bearer {tk}"})
@@ -98,7 +93,6 @@ def test_task_not_found_404():
 
 
 def test_issue_enrich_fields():
-    """有关联 issue 行时，返回含 issue.issue_number/url/title 等。"""
     uid = _mk_user()
     task_id = f"t_{uuid.uuid4().hex[:8]}"
     with db_lock:
@@ -123,7 +117,6 @@ def test_issue_enrich_fields():
 
 
 def test_issue_missing_ok():
-    """issue 行缺失时仍 200，issue 结构用空值兜底（不 500）。"""
     uid = _mk_user()
     task_id = f"t_{uuid.uuid4().hex[:8]}"
     with db_lock:

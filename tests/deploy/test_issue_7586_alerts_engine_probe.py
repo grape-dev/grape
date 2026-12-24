@@ -1,10 +1,3 @@
-"""Issue #7586：deploy/alerts.yml 引擎探活终态/瞬时告警与指标契约同源。
-
-钉住三件事（先例：tests/deploy/test_issue_3878_alerts_credential_rejected.py）：
-- 指标名与 reason 标签取值 = insight observability 的 ENGINE_PROBE_REASONS；
-- 终态告警（GrapeEngineCliMissingTerminal）只聚合 cli_missing，1h 窗口按 host 定位；
-- 瞬时告警（GrapeEngineProbeTransient）显式排除 cli_missing，终态不计入抖动率。
-"""
 import os
 import re
 import sys

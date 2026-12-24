@@ -1,23 +1,3 @@
-"""watchdog 重派守卫（Issue #4334）。
-
-背景：#3888 在 grape-skills 已完成实现并经 qa 双轮通过（pipeline seq
-84098 / 84137），watchdog 仍以空 context 重复派发 coding 三次。根因是重派
-决策链路只判「任务是否有交棒证据」，没有回读目标 Issue 的流水线终态与外部
-阻塞标记，也没有对同一 Issue 的自动重派做频次上限。
-
-本模块把三类保护收敛到一处，供 A2A 终态门禁（``a2a_terminal_guard``）与
-巡检补偿器（``patrol_compensate``）复用：
-
-1. 终态预检：目标 Issue 的最新 pipeline 终态（completed / qa-passed）或
-   external-block 标记命中 → 跳过本次 coding 重派，并记录判据来源；
-2. 频次上限：同一 Issue 的 watchdog 自动重派在时间窗内超过上限 → 拦截留痕；
-3. context 保护：重派 payload 必须携带原 context，空 context 先回填原事件
-   结论，仍为空则拦截，禁止空 context 覆盖既有产物。
-
-所有判定数据源均 best-effort：查询异常/无记录一律按「未命中」放行，保持
-既有派发行为（保守放行优于误杀正常单据）。跳过/拦截统一写入
-``event_skipped`` 结构化审计（reason + detail 含判据来源），并有对应日志。
-"""
 from __future__ import annotations
 
 import json
@@ -40,39 +20,21 @@ PIPELINE_TERMINAL_REASON = "watchdog_redispatch_terminal"
 DELIVERY_TERMINAL_REASON = "watchdog_redispatch_delivered"
 REDISPATCH_LIMIT_REASON = "watchdog_redispatch_limit"
 CONTEXT_EMPTY_REASON = "redispatch_context_empty"
-# Issue #6133：最新 QA 段为 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时，
-# 应重试 QA，而不是把 coding 当作整改重派。``QA_INFRA_ERROR_RETRY_REASON`` /
-# ``QA_VERDICT_INFRA_ERROR`` 单源定义于 src.api.pipeline_constants。
 
-# external-block 标记的可读写法（标签或 payload 标记值均按归一化匹配）。
 EXTERNAL_BLOCK_MARKERS = ("external-block", "external_block", "externalblock")
 
-# 判定「这是 watchdog/自动重派」的 payload/context 标记。
 REDISPATCH_MARKERS = ("redispatch", "redispatch_of", "redispatch_mode", "_reissue",
                       "watchdog_redispatch")
 REDISPATCH_CONTEXT_MARKERS = ("compensated_by=patrol", "watchdog_redispatch")
 
-# watchdog 专属来源标记：人工重派（events.py ``mark_event_redispatch_of``）只写
-# ``redispatch_of``（整数源 seq），不得计入 watchdog 频次上限，也不得触发
-# watchdog 终态/context 守卫。来源区分见 ``is_watchdog_redispatch_payload``。
 WATCHDOG_REDISPATCH_MODES = ("watchdog", "auto_redispatch", "patrol")
 WATCHDOG_MARKER_KEYS = ("watchdog_redispatch", "_reissue")
 
-# Policy bound (B2 remediation): limit=3 attempts / window=1800s is a
-# conservative operational cap for automated watchdog redispatch storms.
-# <undecided: needs measured watchdog redispatch frequency distribution and
-# human response latency before final tuning — registered on the pending
-# decision list for PR !2290>; both values stay env-overridable via
-# WATCHDOG_REDISPATCH_LIMIT / WATCHDOG_REDISPATCH_WINDOW_SECONDS.
 DEFAULT_REDISPATCH_LIMIT = int(os.environ.get("WATCHDOG_REDISPATCH_LIMIT", "3"))
 DEFAULT_REDISPATCH_WINDOW_SECONDS = int(
     os.environ.get("WATCHDOG_REDISPATCH_WINDOW_SECONDS", "1800"))
 
 
-# Bounded recent-payload scan (B2 remediation): the caller applies the
-# 1800s window filter to the returned rows, so the 50 most recent dispatch
-# payloads per issue leave ample margin for a 3-attempts-per-window check
-# while capping the worst-case query cost.
 _REDISPATCH_PAYLOAD_QUERY_LIMIT = 50
 
 _TERMINAL_STATUSES = set(TERMINAL_TASK_STATUSES) | set(PAUSED_ISSUE_STATUSES)
@@ -89,11 +51,6 @@ def _marker_hit(value) -> bool:
 
 
 def _labels_external_block(labels) -> str:
-    """标签里是否带 external-block；返回命中的归一标签（未命中返回空串）。
-
-    复用 ``a2a_terminal_guard.normalize_labels``，避免与 #2816 终态门禁的标签
-    归一逻辑各写一套（QA 复审 Standards：重复代码）。
-    """
     if not labels:
         return ""
     from src.api.a2a_terminal_guard import normalize_labels
@@ -104,11 +61,6 @@ def _labels_external_block(labels) -> str:
 
 
 def detect_external_block(payload=None, carried_context=None, labels=()) -> dict:
-    """从标签 / payload / carried_context 识别外部阻塞标记。
-
-    返回 ``{"hit": bool, "source": str, "marker": str}``。``source`` 指向命中
-    判据来源（``issue.label`` / ``payload.*`` / ``carried_context.*``），供审计。
-    """
     label = _labels_external_block(labels)
     if label:
         return {"hit": True, "source": "issue.label", "marker": label}
@@ -130,13 +82,11 @@ def detect_external_block(payload=None, carried_context=None, labels=()) -> dict
 
 
 def is_redispatch_payload(payload) -> bool:
-    """payload/context 是否声明为重派（宽口径，含人工重派标记）。"""
     if not isinstance(payload, dict):
         return False
     for key in REDISPATCH_MARKERS:
         if payload.get(key):
             return True
-    # patrol 补偿器以 compensated_by 标记重派（值形如 ``patrol:<task>:<ts>``）。
     compensated_by = str(payload.get("compensated_by") or "").lower()
     if "patrol" in compensated_by or "watchdog" in compensated_by:
         return True
@@ -145,12 +95,6 @@ def is_redispatch_payload(payload) -> bool:
 
 
 def is_watchdog_redispatch_payload(payload) -> bool:
-    """payload/context 是否来自 watchdog/巡检自动重派（严格口径）。
-
-    ``events.py`` 的人工重派（``mark_event_redispatch_of``）只写 ``redispatch_of``，
-    因此这里不把单独的 ``redispatch_of`` 视为 watchdog 来源——否则人工重派会被
-    计入 watchdog 频次上限并触发重派守卫（QA 复审 Spec 口径偏差）。
-    """
     if not isinstance(payload, dict):
         return False
     mode = _norm_marker(payload.get("redispatch_mode"))
@@ -166,22 +110,16 @@ def is_watchdog_redispatch_payload(payload) -> bool:
 
 
 def _parse_ts(value):
-    """复用 a2a_dispatch_guard._parse_ts（存储层时间口径唯一实现）。"""
     from src.api.a2a_dispatch_guard import _parse_ts as _shared_parse_ts
     return _shared_parse_ts(value)
 
 
 def _event_issue_ref(issue_number) -> str:
-    """归一为 ``#N`` 事件 issue_id（与 qa_gate / a2a 历史落库形态对齐）。"""
     num = normalize_issue_ident(issue_number)
     return f"#{num}" if num else ""
 
 
 def _resolve_scene_key(repo_key: str, issue_number):
-    """Issue 当前流水线场景键；解析异常返回 None（调用方按放行处理）。
-
-    复用 ``qa_gate._issue_scene_key``，与 ``latest_qa_event`` 的场景口径保持一致。
-    """
     num = normalize_issue_ident(issue_number)
     if not repo_key or not num:
         return None
@@ -194,50 +132,22 @@ def _resolve_scene_key(repo_key: str, issue_number):
         return None
 
 
-# 段查询的规范列序（固定 9 列）。所有回退形态都归一到该列序后再提供给
-# ``evaluate_pipeline_terminal``，避免按元组长度/下标解包时列错位（QA 复审）。
 def _canonical_segment_row(row) -> tuple:
-    """把任一回退形态的行归一到固定 9 列列序。
-
-    旧库逐级回退的列集：
-    - 9 列：``seq, agent_type, status, result, structured_output, created_at,
-      exit_code, failure_info, duration``（原样）；
-    - 8 列：缺 ``failure_info``（``duration`` 在第 8 位）；
-    - 7 列：缺 ``structured_output`` / ``failure_info``（``created_at`` 在第 5 位，
-      ``exit_code`` / ``duration`` 紧随其后）；
-    - 5 列：纯文本（仅 ``seq, agent_type, status, result, created_at``）。
-    缺少的列一律补 ``None``，保证消费端 ``last[4]/last[6]/last[7]/last[8]``
-    稳定命中 ``structured_output/exit_code/failure_info/duration``。
-    """
     r = tuple(row or ())
     n = len(r)
     if n >= 9:
         return r
     if n == 8:
-        # (…, structured_output, created_at, exit_code, duration) → 补 failure_info
         return r[:7] + (None, r[7])
     if n == 7:
-        # (seq, agent, status, result, created_at, exit_code, duration)
         return r[:4] + (None, r[4], r[5], None, r[6])
     if n >= 5:
-        # (seq, agent, status, result, created_at)
         return r[:4] + (None, r[4], None, None, None)
     return r
 
 
 def _query_segment_rows(repo_key: str, issue_number, scene_id=None,
                         default_scene: bool = False) -> list[tuple]:
-    """同 Issue 同一流水线（scene_id）的 a2a_event 段，按 seq 升序。
-
-    返回列固定为 9 列（Issue #6133 扩展）：
-    ``seq, agent_type, status, result, structured_output, created_at,
-    exit_code, failure_info, duration``。旧库缺列时逐级回退，但每级结果都经
-    :func:`_canonical_segment_row` 归一，始终维持该 9 列列序（前 6 列保持历史
-    列序，回归测试的 6 元组仍兼容），结构化证据供 QA infra 归一化使用。
-    ``scene_id`` 为空/``default`` 时并入历史空场景事件（与
-    ``qa_gate.latest_qa_event`` 的 default_scene 口径一致），避免跨流水线旧段
-    被当成本次终态（QA 复审 Spec：终态查询须按 pipeline/scene 收敛）。
-    """
     num = normalize_issue_ident(issue_number)
     if not repo_key or not num:
         return []
@@ -249,8 +159,6 @@ def _query_segment_rows(repo_key: str, issue_number, scene_id=None,
         else:
             where += " AND scene_id=?"
         params.append(scene_id)
-    # 旧库缺列时逐级回退：full(9 列) → 无 failure_info(8 列) → 无 structured(7 列)
-    # → 纯文本 5 列。结论仍可按文本判定，不因读列失败整段丢失。
     _selects = (
         "seq, agent_type, status, result, structured_output, created_at, "
         "exit_code, failure_info, duration",
@@ -277,7 +185,6 @@ def _query_segment_rows(repo_key: str, issue_number, scene_id=None,
 
 
 def load_issue_terminal_inputs(repo_key: str, issue_number) -> dict:
-    """读取 Issue status/stage（best-effort，查询失败按空串）。"""
     status = stage = ""
     try:
         from src.api.session_store import get_issue_status
@@ -295,20 +202,6 @@ def load_issue_terminal_inputs(repo_key: str, issue_number) -> dict:
 
 def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                                segments=None, external_block: dict | None = None) -> dict:
-    """纯判定：目标 Issue 是否已完成（流水线终态 / qa 通过 / 外部阻塞）。
-
-    ``segments`` 为按 seq 升序的段列表，前 6 列固定为
-    ``(seq, agent_type, status, result, structured_output, created_at)``；
-    Issue #6133 扩展 3 列 ``exit_code, failure_info, duration``（旧库/调用方
-    仅给 6 列时按长度兜底）。``qa-passed`` 判据：最新流水线段由 qa 产出，且复用
-    ``qa_gate.evaluate_qa_conclusion`` 判定为 pass。仅 status=completed 不足以
-    判通过——QA 打回（文本「不通过」或 ``next_step=a2a_coding``）同样是
-    completed，必须继续允许 coding 返工重派（QA 复审 Spec 高优）。
-
-    QA 段 infra 中断（Issue #6133）必须在 issue.status/stage 终态短路**之前**判定：
-    ``event_pipeline._fail_event`` 会把 QA 失败回写 ``issue.status=failed``，
-    若先按终态返回，``qa_infra_error``/patrol retry_qa 留痕将永远不可达。
-    """
     block = external_block if isinstance(external_block, dict) else {}
     if block.get("hit"):
         return {"terminal": True, "reason": "external_block",
@@ -316,7 +209,6 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "external_block": True, "qa_passed": False,
                 "matched_marker": block.get("marker") or ""}
 
-    # 先判定最新 QA 段（含 infra），再进入终态短路。
     rows = [r for r in (segments or []) if r]
     last = rows[-1] if rows else None
     last_agent = str(last[1] or "").strip().lower() if last is not None else ""
@@ -339,8 +231,6 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
             log.warning(f"[watchdog-redispatch] qa conclusion classify failed "
                         f"seq={last[0]}: {exc}")
         if last_verdict == QA_VERDICT_INFRA_ERROR:
-            # Issue #6133：QA 会话被基础设施中断，非审查不通过——
-            # 允许重试 QA，不得据此把 coding 作为整改重派。
             return {"terminal": False, "reason": "",
                     "criteria_source": f"pipeline.segment.seq={last[0]}",
                     "external_block": False, "qa_passed": False,
@@ -368,51 +258,34 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
             "external_block": False, "qa_passed": False, "matched_marker": ""}
 
 
-# ── Issue #6587：failed 终态化前的未消费产物守卫与基础设施失败识别 ──
 
-# 未消费产物：任务节点有可被下游/用户消费的产出但尚未消费。命中时收割只挂起，
-# 不把单据终态化 failed（#1090：QA 复审被 sandbox_evict 杀掉后 coding 已出的新 head
-# 无人复审，整单落 failed）。
 UNCONSUMED_ARTIFACT_REASON = "unconsumed_artifacts"
 UNREVIEWED_HEAD_REASON = "unreviewed_new_head"
 UNPROCESSED_REVIEW_REASON = "unprocessed_review"
 
-# 基础设施失败：与引擎业务失败区分——沙箱驱逐/宿主 OOM/外部 SIGKILL 属环境故障，
-# 可有限重派，不得直接计入单据 failed。
 INFRA_EVICT_CAUSE = "sandbox_evict"
 _INFRA_EVICTION_ERROR_TYPES = frozenset(
     {"sandboxevicted", "unknowntermination", "daemonshutdown"})
-# 归因文本证据（error_type/结构化 cause 缺失时按 message/cause/result 文本兜底）。
 _INFRA_EVICTION_MARKS = (
     "sandbox_evict", "sandbox evict", "sandboxevicted", "sandbox evicted",
     "suspected oom", "oom-killer", "oom_reaper", "oom_killed", "oom killed",
     "out of memory", "killed by sigkill", "cause=sandbox_evict",
     "cause=unknown_termination", "host shutdown", "host_shutdown",
 )
-# 独立成词的 OOM：不把 room/boom/zoom 等业务文本误判为宿主 OOM。
 _OOM_WORD_RE = re.compile(r"(?<![a-z])oom(?![a-z])")
 
 
 def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict:
-    """判定失败是否为 sandbox_evict / OOM 类基础设施故障。
-
-    返回 ``{"infra": bool, "cause": str, "evidence": str}``。证据优先级：
-    结构化 ``error_type``（SandboxEvicted 等）与 OOM 文本 > 其余驱逐文本标记 >
-    裸 ``exit_code=-9``（外部 SIGKILL；执行器自超时杀自带 ``cause=task_timeout``，
-    不会落到终态化路径的裸 -9 判定）。
-    """
     info = failure_info if isinstance(failure_info, dict) else {}
     error_type = str(info.get("error_type") or "").strip().lower()
     message = str(info.get("message") or "")
     cause_text = str(info.get("cause") or "")
     text = " ".join((message, cause_text, str(result or ""))).lower()
 
-    # 执行器自身的超时杀（自带 cause=task_timeout）是业务超时，不是沙箱驱逐。
     if "cause=task_timeout" in text or error_type == "timeouterror":
         return {"infra": False, "cause": "", "evidence": ""}
     if error_type in _INFRA_EVICTION_ERROR_TYPES or _OOM_WORD_RE.search(text) \
             or "out of memory" in text:
-        # OOM 证据优先于通用驱逐归类（同一次驱逐常同时带 SandboxEvicted 与 OOM 线索）。
         if _OOM_WORD_RE.search(text) or "out of memory" in text:
             return {"infra": True, "cause": "oom", "evidence": "text:oom"}
         return {"infra": True, "cause": INFRA_EVICT_CAUSE,
@@ -434,7 +307,6 @@ def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict
 
 
 def _qa_segment_verdict(row) -> str:
-    """对一条 QA 流水线段做结论归一（pass / 其它），复用 qa_gate 单源判定。"""
     try:
         from src.domains.runtime.qa_gate import evaluate_qa_conclusion
         structured = _payload_dict(row[4]) if len(row) > 4 and row[4] else None
@@ -445,24 +317,13 @@ def _qa_segment_verdict(row) -> str:
             row[2], row[3] if len(row) > 3 else "", structured=structured,
             failure_info=failure_info, exit_code=exit_code,
             duration=duration).get("verdict") or "")
-    except Exception as exc:  # noqa: BLE001 - 判定失败按非 pass（保守不放行终态）
+    except Exception as exc:
         log.warning(f"[watchdog-redispatch] qa verdict classify failed seq={row[0]}: {exc}")
         return ""
 
 
 def detect_unconsumed_artifacts(repo_key: str, issue_number,
                                 status: str = "", stage: str = "") -> dict:
-    """收割前校验：单据是否仍有未被消费的产出。
-
-    命中两类：
-    - ``unprocessed_review``：单据停在 ``pending_review``（有已交付 PR 待人工/QA 处理）；
-    - ``unreviewed_new_head``：最近一次 coding 完成产出的 head 晚于最近一次**通过**的
-      QA 复审（QA 失败/打断不算消费）。#1090 的 QA 被 sandbox_evict 杀掉即属此类。
-      仅在线路本就含 QA 段时判定（无 QA 节点的场景不因缺少复审而永久挂起）。
-
-    纯 DB 读、best-effort：场景解析失败/查询异常一律按未命中放行（保守，不误挂起）。
-    返回 ``{"hit": bool, "reason": str, "detail": str}``。
-    """
     num = normalize_issue_ident(issue_number)
     if not repo_key or not num:
         return {"hit": False, "reason": "", "detail": ""}
@@ -504,7 +365,6 @@ def detect_unconsumed_artifacts(repo_key: str, issue_number,
 
 def resolve_pipeline_terminal_state(repo_key: str, issue_number, payload=None,
                                     labels=()) -> dict:
-    """读取并判定目标 Issue 的终态（labels/payload 参与 external-block 判定）。"""
     inputs = load_issue_terminal_inputs(repo_key, issue_number)
     carried = payload.get("carried_context") if isinstance(payload, dict) else None
     block = detect_external_block(payload=payload, carried_context=carried, labels=labels)
@@ -521,18 +381,12 @@ def resolve_pipeline_terminal_state(repo_key: str, issue_number, payload=None,
 
 
 def load_issue_labels(repo_key: str, issue_number) -> list[str]:
-    """best-effort 读取 Issue 标签（供巡检路径校验 external-block）。
-
-    VCS 不可用/无 token/查询异常一律返回空列表（按未命中放行）。
-    """
     num = normalize_issue_ident(issue_number)
     if not repo_key or not num:
         return []
     try:
         from src.api.a2a_terminal_guard import (
             fetch_issue_for_guard, normalize_labels, _FETCH_BUDGET_SECONDS)
-        # Single timeout口径 (B2 remediation): share the terminal guard's
-        # A2A_TERMINAL_GUARD_BUDGET (default 20s) instead of a second 10s scale.
         issue = fetch_issue_for_guard(
             repo_key, num, timeout=_FETCH_BUDGET_SECONDS)
         if not issue:
@@ -553,7 +407,6 @@ def _query_recent_dispatch_payloads(repo_key: str, issue_number,
     params: list = [repo_key, _event_issue_ref(issue_number), "a2a_event",
                     str(target_agent or "").strip()]
     if int(exclude_seq or 0) > 0:
-        # 排队事件在 drain 阶段复查守卫时排除自身，避免把本次派发计入上限而自锁。
         where += " AND seq<>?"
         params.append(int(exclude_seq))
     try:
@@ -580,11 +433,6 @@ def _payload_dict(raw) -> dict:
 def count_recent_redispatches(repo_key: str, issue_number, target_agent: str,
                               window_seconds: int | None = None,
                               exclude_seq: int = 0) -> int:
-    """时间窗内同 Issue + 同目标 agent 的 watchdog 自动重派次数。
-
-    ``exclude_seq`` 用于排队事件 drain 阶段复查时排除自身（否则本次事件已落库，
-    带上重派标记会被计入上限而自我拦截）。
-    """
     window = (DEFAULT_REDISPATCH_WINDOW_SECONDS if window_seconds is None
               else int(window_seconds))
     if window <= 0:
@@ -606,7 +454,6 @@ def redispatch_limit_state(repo_key: str, issue_number, target_agent: str,
                            limit: int | None = None,
                            window_seconds: int | None = None,
                            exclude_seq: int = 0) -> dict:
-    """同 Issue 重派上限判定。超限返回 ``{"hit": True, ...}``，否则 ``{"hit": False}``。"""
     cap = DEFAULT_REDISPATCH_LIMIT if limit is None else int(limit)
     if cap <= 0:
         return {"hit": False, "count": 0, "limit": cap, "window": 0}
@@ -619,7 +466,6 @@ def redispatch_limit_state(repo_key: str, issue_number, target_agent: str,
 
 def resolve_original_context(repo_key: str, issue_number, target_agent: str,
                              payload=None) -> str:
-    """回取重派原始 context：优先源事件 seq，其次同 Issue 同目标最近一条非空 context。"""
     seqs: list[int] = []
     if isinstance(payload, dict):
         for key in ("source_event_seq", "source_seq", "ref_seq", "redispatch_of",
@@ -650,11 +496,6 @@ def resolve_original_context(repo_key: str, issue_number, target_agent: str,
 
 def record_redispatch_skip(repo_key: str, issue_number, target_agent: str,
                            reason: str, detail: str = "") -> str:
-    """结构化留痕（event_skipped + 日志），返回 detail 供调用方回显。
-
-    ``issue_number`` 先归一为不带 ``#`` 的编号再交给 ``record_skip``——后者会
-    自行补 ``#``，原样传 ``#4334`` 会落成 ``##4334``（QA 复审 Standards）。
-    """
     num = normalize_issue_ident(issue_number)
     try:
         from src.api.a2a_dispatch_guard import record_skip
@@ -667,7 +508,6 @@ def record_redispatch_skip(repo_key: str, issue_number, target_agent: str,
 
 
 def _classify_delivery(repo_key: str, issue_number, payload) -> dict:
-    """best-effort 交付判定：合并 PR 且 merge commit 在基线祖先链。"""
     from src.domains.runtime.issue_closed_autoclose import (
         classify_issue_delivery,
         resolve_delivery_baseline_branch,
@@ -680,7 +520,7 @@ def _classify_delivery(repo_key: str, issue_number, payload) -> dict:
         return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "no_baseline"}
     try:
         return classify_issue_delivery(repo_key, issue_number, baseline)
-    except Exception as exc:  # noqa: BLE001 - 查询失败不改既有重派行为
+    except Exception as exc:
         log.debug(f"[watchdog-redispatch] delivery classify failed "
                   f"repo={repo_key} issue=#{issue_number}: {exc}")
         return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "classify_error"}
@@ -688,13 +528,6 @@ def _classify_delivery(repo_key: str, issue_number, payload) -> dict:
 
 def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
                               payload=None, labels=(), exclude_seq: int = 0) -> dict:
-    """重派前综合守卫：终态预检 → 频次上限 → context 非空保护。
-
-    返回 ``{}`` 表示放行；否则返回含 ``reason``/``detail``/``terminal`` 的判定
-    结果，调用方据此短路本次派发。仅作用于 coding 目标、且仅为该派发声明为
-    watchdog/自动重派的 payload（Spec 范围；普通 coding 派发不进入终态判定，
-    避免误拦正常/人工派发——QA 复审 Spec）。
-    """
     from src.domains.runtime.issue_closed_autoclose import DELIVERY_STATUS_DELIVERED
 
     if not repo_key or not issue_number:
@@ -716,7 +549,6 @@ def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
         out.update({"reason": PIPELINE_TERMINAL_REASON, "detail": detail})
         return out
 
-    # 已合入且 merge commit 在基线祖先链 → 判已交付，不再补派唤醒。
     delivery = _classify_delivery(repo_key, issue_number, payload)
     if delivery.get("status") == DELIVERY_STATUS_DELIVERED:
         detail = (f"target=coding criteria=delivery.merged_in_baseline "
@@ -729,7 +561,6 @@ def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
                 "delivery_status": DELIVERY_STATUS_DELIVERED}
 
     if terminal.get("qa_infra_error"):
-        # Issue #6133：QA infra 中断可重试，跳过 coding 整改式重派并留痕。
         detail = (f"target=coding criteria={terminal.get('criteria_source')} "
                   f"reason=qa_infra_error retry_agent=qa")
         record_redispatch_skip(repo_key, issue_number, target_agent,

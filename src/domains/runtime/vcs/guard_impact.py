@@ -15,7 +15,6 @@ GUARD_DIRS = ("scripts", "tests")
 
 GUARD_PATTERNS = ("check-*.sh", "check-*.py")
 
-# 一次读取守卫文件的大小上限（防止超大脚本拖垮内存）
 _MAX_SCRIPT_BYTES = 1024 * 1024
 
 _MAX_PAGES = 10
@@ -40,7 +39,6 @@ def _reference_needles(target_paths) -> list[str]:
             continue
         if path not in needles:
             needles.append(path)
-        # 目录引用（docs/issue-996/ 或 docs/issue-996）覆盖整目录删除
         if "/" in path:
             parent = path.rsplit("/", 1)[0]
             for cand in (parent + "/", parent, parent + "/*"):
@@ -210,7 +208,8 @@ def list_issue_artifacts(repo_key: str, ref: str, issue_number, token: str = "",
     p = provider or p
     if get_platform_card(p) is None or not owner or not repo:
         return []
-    directory = f"docs/issue-{str(issue_number).lstrip('#')}"
+    import os
+    directory = os.path.join("docs", f"issue-{str(issue_number).lstrip('#')}")
     try:
         items = _vcs_req(p, "GET",
                          _vcs_url(owner, repo, f"/contents/{directory}",

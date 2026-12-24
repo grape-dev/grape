@@ -1,17 +1,3 @@
-"""Issue #3857：engine-onboarding 读 runtime 域 agent_runtimes 必须走域连接 + 降级可见。
-
-三库拓扑下 mgmt 进程主库没有 ``agent_runtimes`` / ``runtime_credentials``（1146）：
-- 原实现 ``with db_lock: db.cursor()`` 查 runtime 域表，异常被 ``except`` 吞成
-  WARNING，``_user_visible`` 保持 ``[]``；
-- ``remote_engines`` 恒空、``needs_worker`` 恒 true（4 台主控 216 条 WARNING/小时）。
-
-本用例锁四件事：
-
-1. 查询走 runtime 域游标（三库）；单库拓扑仍回落进程库（零回归）；
-2. 域读失败可见：响应 ``degraded=true`` + ``engines_unavailable_reason``，仍 200；
-3. 「确实无引擎」与「查询失败」可区分（``needs_worker`` 判定不变，靠 ``degraded`` 分流）；
-4. 读点不再裸用 ``session_manager`` 进程库游标（静态守门）。
-"""
 import inspect
 from contextlib import contextmanager
 
@@ -23,7 +9,6 @@ _ERR_1146 = "(1146, \"Table 'grape_prod_mgmt.agent_runtimes' doesn't exist\")"
 
 
 class _FakeCursor:
-    """最小域游标桩：记录 SQL、可注入异常、可断言是否关闭。"""
 
     def __init__(self, rows=None, exc=None):
         self.rows = list(rows or [])
@@ -59,7 +44,6 @@ class _FakeConn:
 
 
 def _install_runtime_domain(monkeypatch, cur):
-    """模拟三库拓扑：runtime 域有自有 DSN，cursor_for 拿到注入的假连接。"""
     monkeypatch.setenv("GRAPE_DSN_RUNTIME", RUNTIME_DSN)
     monkeypatch.delenv("GRAPE_PROCESS_ROLE", raising=False)
     monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
@@ -69,7 +53,6 @@ def _install_runtime_domain(monkeypatch, cur):
 
 
 def _patch_io(monkeypatch):
-    """隔离本机引擎扫描与 base url（与本 Issue 无关的外部 IO）。"""
     import src.domains.mgmt.user.db as db_mod
     import src.domains.runtime.agents.executor as executor_mod
 
@@ -78,8 +61,6 @@ def _patch_io(monkeypatch):
         executor_mod, "discover_backends",
         lambda: [{"name": n, "installed": False, "cli_path": "", "pip_package": ""}
                  for n in ("opencode", "hermes")])
-    # 生产端点在函数体内 `from src.domains.runtime.engine.executor import discover_backends`，
-    # 延迟导入取到的是模块属性，故上面对模块打桩即生效。
 
 
 def _call(repo="", user=None):
@@ -88,7 +69,6 @@ def _call(repo="", user=None):
     return runtime_engine_onboarding(repo=repo, user=u)
 
 
-# ── A. 三库下走 runtime 域游标，在线引擎可见 → 不误报 needs_worker ────────────
 
 
 def test_reads_agent_runtimes_through_runtime_domain(monkeypatch):
@@ -111,7 +91,6 @@ def test_reads_agent_runtimes_through_runtime_domain(monkeypatch):
     assert cur.closed, "域游标必须关闭（泄漏连接）"
 
 
-# ── B. 域读失败：degraded 可见，不再静默等价于「无引擎」 ──────────────────────
 
 
 def test_domain_read_failure_marks_degraded(monkeypatch, caplog):
@@ -131,7 +110,6 @@ def test_domain_read_failure_marks_degraded(monkeypatch, caplog):
 
 
 def test_domain_unavailable_never_falls_back_to_process_db(monkeypatch, caplog):
-    """三库拓扑缺 GRAPE_DSN_RUNTIME：route_of 抛 DomainUnavailable，不得回落 mgmt。"""
     _patch_io(monkeypatch)
 
     def _no_dsn(_domain):
@@ -148,7 +126,6 @@ def test_domain_unavailable_never_falls_back_to_process_db(monkeypatch, caplog):
     assert "route=unavailable" in caplog.text
 
 
-# ── C. 确实无引擎：degraded=false（与查询失败可区分） ────────────────────────
 
 
 def test_genuinely_no_engine_is_not_degraded(monkeypatch):
@@ -161,7 +138,6 @@ def test_genuinely_no_engine_is_not_degraded(monkeypatch):
     assert r["needs_worker"] is True, "无可用引擎仍需引导安装 worker"
 
 
-# ── D. 静态守门：读点不得再裸用进程库游标 ────────────────────────────────────
 
 
 def test_read_path_no_longer_touches_session_manager():
@@ -174,11 +150,9 @@ def test_read_path_no_longer_touches_session_manager():
     assert 'cursor_for("runtime")' in src, "runtime 域表读必须走内核唯一路由"
 
 
-# ── E. 单库拓扑零回归：无自有 DSN → 仍回落进程库 ─────────────────────────────
 
 
 def test_single_db_topology_falls_back_to_process_db(monkeypatch):
-    """单库/测试拓扑（无任何 DSN）→ route_of=local，行为与原实现一致。"""
     monkeypatch.setenv("GRAPE_DOMAIN_LIB", "0")
     monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
     _patch_io(monkeypatch)

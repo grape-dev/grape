@@ -1,11 +1,3 @@
-/*
- * Issue #224 — 事件详情 navEvent：URL hash 同步 + 403 处理（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy events.js；Vue 迁移后在 EventView 的导航函数里。
- *   1. 打开事件详情时把 #event/<seq> 写入地址栏（replaceState，不新增历史）
- *   2. 403（无权查看）→ 提示并回退列表，不留死页面
- *   3. 关闭/返回时 hash 复原
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

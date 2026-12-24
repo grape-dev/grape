@@ -1,11 +1,3 @@
-"""Issue #5444: MySQL 端部分唯一索引不得降级为全列唯一索引。
-
-覆盖：
-- idx_chat_conv_repo_issue → 生成列 conv_dedupe_key + 该列上的唯一索引；
-- 其它带 WHERE 的 UNIQUE 索引 → 跳过并 WARNING，不创建全列唯一索引；
-- 非唯一索引的 WHERE（降级无害）仍正常创建；
-- 存量旧全列唯一索引 → 不在启动期贸然 DROP，提示用迁移 010。
-"""
 import logging
 from unittest.mock import MagicMock
 
@@ -56,7 +48,6 @@ def test_chat_partial_unique_uses_generated_column():
     assert create == [
         f"CREATE UNIQUE INDEX `idx_chat_conv_repo_issue` ON `chat_conversations` "
         f"(`{mc.CHAT_CONV_DEDUPE_COLUMN}`)"]
-    # 绝不生成覆盖 4 列的全列唯一索引
     assert all("user_id, repo_key" not in s for s in ddl)
 
 

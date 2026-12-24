@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# phase-5-orchestration.sh — 多Skill编排测试
-# 全量触发词冲突扫描 + 数据传递测试 + 并行加载验证
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,7 +8,6 @@ source "$SCRIPT_DIR/lib/chain-verify.sh"
 PHASE_NUM=5
 PHASE_NAME="orchestration"
 
-# Parse args: getopts for -s, pre-filter --skills (getopts can't handle --long)
 SKILLS_LIST=""
 SKILL_PATHS=()
 _rest=()
@@ -45,9 +42,6 @@ header "Phase ${PHASE_NUM}: 多Skill编排测试"
 ts=$(timestamp)
 start_ts=$(date +%s)
 
-# === Auto-discover sibling skills (default ON) ===
-# 用户要求: 默认从被测试 skill 的同级目录找其他 huawei-cloud-* skill 做编排。
-# 默认开启; opt-out: WITHOUT_SIBLINGS=1 或 SIBLING_LIMIT=0
 if [ "$SKILL_COUNT" -le 1 ]; then
   target_dir="${SKILL_PATHS[0]}"
   parent_dir=$(dirname "$target_dir")
@@ -67,20 +61,16 @@ if [ "$SKILL_COUNT" -le 1 ]; then
   fi
 fi
 
-# === Branch: downgrade for single skill ===
 if [ "$SKILL_COUNT" -le 1 ]; then
   info "仅 ${SKILL_COUNT} 个 skill（无其他可组合 skill），降级为自检模式"
 
   local_skill_dir="${SKILL_PATHS[0]}"
   check_phase_deps "$local_skill_dir" 5 ${SKILLS_LIST} || exit 1
 
-  # Read Phase 1 for the single skill's triggers
   p1_file=$(phase_file "$local_skill_dir" 1)
   
-  # Read Phase 1 for the single skill's triggers
   p1_file=$(phase_file "$local_skill_dir" 1)
   
-  # Write Python self-check script to temp file
   p5s_tmp=$(mktemp)
   cat > "$p5s_tmp" << 'PYSELF'
 import json, sys
@@ -131,7 +121,6 @@ PYSELF
   self_check=$(python3 "$p5s_tmp" "$p1_file" "$SKILL_COUNT")
   rm -f "$p5s_tmp"
 
-  # Safety net: if Python crashed, generate fallback so phase-5-summary.json is valid (T-ISSUE-001)
   if ! printf '%s' "$self_check" | python3 -c "import json,sys; json.load(sys.stdin)" 2>/dev/null; then
     warn "⚠️ Phase 5 自检 Python 脚本输出为空或非 JSON，生成降级结果"
     self_check='{"mode":"downgraded_self_check","conflict_scan":{"internal_ambiguities":[],"cycle_warnings":[]},"data_flow_tests":[],"parallel_load_test":{"verdict":"skipped","reason":"Python 脚本异常"},"cleanup":{"resources_cleaned":0,"resources_failed":0}}'
@@ -145,11 +134,6 @@ PYSELF
   output_file="$(phases_dir "$local_skill_dir")/phase-5-summary.json"
   ensure_test_files_dir "$local_skill_dir" > /dev/null
 else
-  # === Full orchestration mode ===
-  # Strict chain check on the target skill only (the one whose phase-4 ran).
-  # Sibling skills (discovered via discover_siblings) often lack phase-1/4
-  # JSONs because they haven't been individually tested. We only soft-warn
-  # for siblings and let the orchestration logic fall back to SKILL.md parsing.
   check_phase_deps "${SKILL_PATHS[0]}" 5 || exit 1
   for ((i=1; i<SKILL_COUNT; i++)); do
     sp="${SKILL_PATHS[$i]}"
@@ -163,8 +147,6 @@ else
 
   info "全量编排模式: ${SKILL_COUNT} 个 skill"
 
-  # Read phase-1 data for all skills via Python
-  # Write Python script to temp file to avoid quoting issues
   py_tmp_p5=$(mktemp)
   cat > "$py_tmp_p5" << 'PYORCH5'
 import json, os, re, sys
@@ -173,18 +155,11 @@ sp_list = sys.argv[1:]
 skill_data = []
 parse_warnings = []
 
-# Phase JSONs live in <skill>-test-files/phases/, not in the skill dir
 def _phases_dir(skill_dir):
     parent = os.path.dirname(skill_dir)
     name = os.path.basename(skill_dir)
     return os.path.join(parent, f"{name}-test-files", "phases")
 
-# Fallback: parse SKILL.md frontmatter + body to extract triggers / resource types
-# Used when phase-1-summary.json doesn't exist (e.g. sibling skills not yet tested).
-# Supports three common trigger declaration patterns found in this repo:
-#   1. `triggers: [a, b, c]` — inline YAML list
-#   2. `triggers:\n  - a\n  - b` — block YAML list
-#   3. `description: |\n  ... Triggers include: "x","y","z"` — embedded in description
 def parse_skill_md(skill_dir):
     smd = os.path.join(skill_dir, 'SKILL.md')
     if not os.path.isfile(smd):
@@ -195,20 +170,17 @@ def parse_skill_md(skill_dir):
     except Exception:
         return None
 
-    # Parse YAML frontmatter block
     m = re.match(r'^---\s*\n(.*?)\n---', content, re.DOTALL)
     fm = m.group(1) if m else ''
 
     triggers = []
 
-    # Pattern 1+2: triggers: [..] OR triggers:\n  - ..
     m1 = re.search(r'^triggers\s*:\s*\[([^\]]*)\]', fm, re.MULTILINE)
     if m1:
         triggers += [x.strip().strip('"').strip("'") for x in m1.group(1).split(',') if x.strip()]
     else:
         m2 = re.search(r'^triggers\s*:\s*$', fm, re.MULTILINE)
         if m2:
-            # Block list — collect "- xxx" lines after it
             after = fm[m2.end():]
             for line in after.split('\n'):
                 stripped = line.strip()
@@ -217,16 +189,13 @@ def parse_skill_md(skill_dir):
                 elif stripped and not stripped.startswith('#') and ':' in stripped:
                     break
 
-    # Pattern 3: "Triggers include: ..." in description block
     if not triggers:
         m3 = re.search(r'Triggers\s+include\s*[:：]\s*([^\n]+)', fm, re.IGNORECASE)
         if m3:
             tail = m3.group(1)
-            # split on commas, quotes, or Chinese commas
             parts = re.split(r'["\',，；;]+', tail)
             triggers += [p.strip() for p in parts if p.strip() and len(p.strip()) > 1]
 
-    # Heuristic resource types from full content (tags + body)
     body = content.lower()
     rtypes = []
     for kw in ['rds', 'ecs', 'evs', 'vpc', 'eip', 'obs', 'cdn', 'iam', 'bss', 'cce', 'dms', 'dcs',
@@ -261,7 +230,6 @@ for sp in sp_list:
         except Exception as e:
             parse_warnings.append(f"{sn}: phase-1 JSON 解析失败 ({e})")
     else:
-        # Sibling skill without phase-1 JSON: parse SKILL.md on the fly
         parsed = parse_skill_md(sp)
         if parsed and (parsed['triggers'] or parsed['resource_types']):
             skill_data.append({
@@ -274,7 +242,6 @@ for sp in sp_list:
         else:
             parse_warnings.append(f"{sn}: SKILL.md 解析失败 (无 triggers/resource_types) — 已跳过")
 
-# === Conflict Scan ===
 conflicts = []
 no_conflict_pairs = 0
 pairs_checked = 0
@@ -303,7 +270,6 @@ for i in range(len(skill_data)):
                 else:
                     no_conflict_pairs += 1
 
-# === Data Flow Tests ===
 data_flow_tests = []
 for i in range(len(skill_data)):
     for j in range(len(skill_data)):
@@ -325,7 +291,6 @@ parallel_result = {
     'verdict': 'pass',
     'detail': f"所有 {len(skill_data)} 个 skill 的 SKILL.md 均可正常解析。"
 }
-# 真实检查：尝试解析每个 SKILL.md 的 YAML frontmatter
 for sd in skill_data:
     sp = next((p for p in sp_list if sd['name'] in p), None)
     if sp:
@@ -351,7 +316,6 @@ PYORCH5
   orchestration_result=$(python3 "$py_tmp_p5" "${SKILL_PATHS[@]}")
   rm -f "$py_tmp_p5"
 
-  # Safety net: if Python crashed, generate fallback so phase-5-summary.json is valid (T-ISSUE-001)
   if ! printf '%s' "$orchestration_result" | python3 -c "import json,sys; json.load(sys.stdin)" 2>/dev/null; then
     warn "⚠️ Phase 5 编排 Python 脚本输出为空或非 JSON，生成降级结果"
     orchestration_result='{"mode":"full","conflict_scan":{"pairs_checked":0,"conflicts":[],"no_conflict_pairs":0},"data_flow_tests":[],"parallel_load_test":{"verdict":"fail","detail":"Python 脚本异常"},"cleanup":{"resources_cleaned":0,"resources_failed":0}}'
@@ -370,7 +334,6 @@ end_ts=$(date +%s)
 duration=$((end_ts - start_ts))
 
 if [ "$SKILL_COUNT" -le 1 ]; then
-  # Write self_check to temp file
   p5_tmp=$(mktemp)
   echo "$self_check" > "$p5_tmp"
   p5_py_tmp=$(mktemp)
@@ -379,7 +342,6 @@ import json, os, sys
 data = json.load(open(sys.argv[1]))
 PHASE_NUM = int(sys.argv[2])
 PHASE_NAME = sys.argv[3]
-# SKILL_PATHS is a newline-separated list of skill dirs (one per line)
 SKILL_PATHS = sys.argv[4].split('\n') if sys.argv[4] else []
 SKILL_NAMES = [os.path.basename(p) for p in SKILL_PATHS if p.strip()]
 TS = sys.argv[5]
@@ -397,7 +359,6 @@ r = {
 }
 print(json.dumps(r, indent=2, ensure_ascii=False))
 P5PY
-  # Pass SKILL_PATHS as newline-separated string
   _paths_arg=$(printf '%s\n' "${SKILL_PATHS[@]}")
   write_json "$output_file" "$(python3 "$p5_py_tmp" "$p5_tmp" "$PHASE_NUM" "$PHASE_NAME" "$_paths_arg" "$ts" "$duration" "$verdict")"
   rm -f "$p5_py_tmp"
@@ -417,7 +378,6 @@ if cyc:
         print(f\"  ⚠️  {c}\")
 "
 else
-  # Write orchestration_result to temp file
   p5b_tmp=$(mktemp)
   echo "$orchestration_result" > "$p5b_tmp"
   p5b_py_tmp=$(mktemp)
@@ -426,7 +386,6 @@ import json, os, sys
 data = json.load(open(sys.argv[1]))
 PHASE_NUM = int(sys.argv[2])
 PHASE_NAME = sys.argv[3]
-# SKILL_PATHS is a newline-separated list of skill dirs (one per line)
 SKILL_PATHS = sys.argv[4].split('\n') if sys.argv[4] else []
 SKILL_NAMES = [os.path.basename(p) for p in SKILL_PATHS if p.strip()]
 TS = sys.argv[5]
@@ -445,7 +404,6 @@ r = {
 }
 print(json.dumps(r, indent=2, ensure_ascii=False))
 P5BPY
-  # Pass SKILL_PATHS as newline-separated string
   _paths_arg=$(printf '%s\n' "${SKILL_PATHS[@]}")
   write_json "$output_file" "$(python3 "$p5b_py_tmp" "$p5b_tmp" "$PHASE_NUM" "$PHASE_NAME" "$_paths_arg" "$ts" "$duration" "$verdict" "$high_conflicts")"
   rm -f "$p5b_py_tmp"

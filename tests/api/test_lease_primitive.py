@@ -1,4 +1,3 @@
-"""renew_channel_lease 的 SQL 形状与 CAS 条件单测（不连库）。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -50,7 +49,7 @@ def test_renew_with_expected_token_is_cas(monkeypatch):
                                   expected_token="tok-A") is True
     sql, args = cur.executed[0]
     assert "lease_token IS NULL OR lease_token=%s" in sql
-    assert args[-1] == "tok-A"          # expected_token 在参数末尾
+    assert args[-1] == "tok-A"
 
 
 def test_renew_reports_failure_when_no_row_changed(monkeypatch):
@@ -63,5 +62,5 @@ def test_expiry_is_offset_by_ttl(monkeypatch):
     rt.renew_channel_lease("k", "t", "o", ttl_seconds=300)
     sql, args = cur.executed[0]
     expires, acquired = args[2], args[3]
-    assert expires > acquired          # ISO 字符串可直接比较
-    assert "T" in expires              # isoformat 带 T
+    assert expires > acquired
+    assert "T" in expires

@@ -1,13 +1,3 @@
-/*
- * 市场场景应用后详情页不再显示「场景不存在」（源码级断言）
- *
- * 迁移说明：原测试断言 legacy app.js 的 renderSceneDetailLocal / _navAfterApply 内部形态；
- * Vue 迁移后语义等价实现为：详情恒走 API、应用后串行切仓库再 nav 到新场景详情。
- *   1. 详情数据恒走 API（GET /scenes/market/{id}），无本地快照捷径
- *   2. 应用成功后按返回的 scene_id 导航到 scene-detail-local
- *   3. 跨仓库时先 selectRepoAndNav(...).then(再 nav)，不并发（避免拿到旧仓库数据）
- *   4. 无 scene_id（后端只回消息）时回 dash，不硬跳详情
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

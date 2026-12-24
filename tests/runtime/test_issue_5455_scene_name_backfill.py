@@ -1,10 +1,3 @@
-"""Issue #5455: task-card scene_name registry backfill regression tests.
-
-Covers the three spec paths:
-1. registry hit -> card/detail/create expose the registry name with source=registry
-2. opener-supplied name -> wins over the registry, source=operator
-3. registry miss -> name stays empty, source=none (never a placeholder/default)
-"""
 
 import asyncio
 import json
@@ -13,10 +6,10 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-from unittest.mock import patch  # noqa: E402
+import pytest
+from unittest.mock import patch
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:o/r5455"
 SCENE_ID = "scene-reg-5455"

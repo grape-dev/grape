@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6181：a2a handoff 终态拒单结构化字段与「忽略」错误码。
-
-覆盖 Spec 验收：终态拒单错误体携带 terminal_type / gitcode_state / consistent /
-recoverable（+ recovery_action / ignorable / ignore_code），调用方仅凭错误体即可判定
-「忽略」还是「人工重开」；不可恢复终态返回稳定 ignore_code=A2A_ISSUE_TERMINAL_IGNORABLE。
-"""
 import uuid
 
 from src.api import a2a_dispatch_idempotency as idem
@@ -212,8 +205,6 @@ class TestHandoffTerminalStructuredResponse(A2AGuardTestBase):
         assert self._events_for("coding") == [], "真实关闭 force 也不得建任务"
 
     def test_task_cancelled_response_has_no_ignore_code(self, monkeypatch):
-        # 平台 cancelled + VCS closed 会升级为 issue_closed（真实关闭），不是 task_cancelled；
-        # 这里验证 force 恢复前的 cancelled 响应仍透出 terminal_type=closed。
         monkeypatch.setattr(idem, "_vcs_issue_state", lambda *a: "open")
         _seed_issue("cancelled")
         client = self._setup()

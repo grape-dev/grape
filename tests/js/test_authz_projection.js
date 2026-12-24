@@ -1,7 +1,3 @@
-/*
- * 页面权限投影（authzProjection.js）：三态收敛、fail-closed、缓存键 scope 隔离。
- * 只断言纯函数；真实 effective 与页面接线由 AC 手工/接口断言覆盖。
- */
 const assert = require('assert');
 const path = require('path');
 const { pathToFileURL } = require('url');

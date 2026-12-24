@@ -1,12 +1,3 @@
-"""企微出站发送器测试（Issue #1254）。
-
-硬约束断言（改动即失败）：
-  - `aibot_send_msg` 的 payload 里 `msgtype` 永远不是 `text`（平台直接拒帧）；
-  - 回复通道透传**回调里的 req_id**（不是新生成的）；
-  - 窗口内/外的路径切换由注入时钟驱动（不依赖真实时序）；
-  - 空内容 → ok=False（硬护栏，不静默成功）；
-  - 媒体出站必须先 init/chunk/finish 换 media_id，失败即 ok=False。
-"""
 import asyncio
 import json
 import time
@@ -24,7 +15,6 @@ from src.domains.runtime.im.channel import Capability, OutboundMessage
 
 
 class FakeWS:
-    """假长连接：记录发出的帧，按需自动回 ack（errcode 可注入）。"""
 
     def __init__(self, transport=None, errcode=0, errmsg="ok", upload_ids=None):
         self.transport = transport
@@ -56,7 +46,7 @@ class FakeWS:
 
 def _build(reply_window=24 * 3600.0, now=None, errcode=0):
     clock_now = [now if now is not None else 1000.0]
-    clock = lambda: clock_now[0]  # noqa: E731
+    clock = lambda: clock_now[0]
     transport = WecomTransport("bot_1", clock=clock)
     ws = FakeWS(transport, errcode=errcode)
     transport.attach(ws)
@@ -72,8 +62,8 @@ def test_capabilities_declare_card_action_and_attachment():
     assert caps & Capability.RICH_CARD
     assert caps & Capability.CARD_ACTION
     assert caps & Capability.ATTACHMENT
-    assert not caps & Capability.TYPING_INDICATOR  # 无实现不申报（不虚报）
-    assert not caps & Capability.REACTION      # 不虚报平台没有的能力
+    assert not caps & Capability.TYPING_INDICATOR
+    assert not caps & Capability.REACTION
     assert not caps & Capability.MESSAGE_EDIT
     assert caps == WECOM_CAPABILITIES
 
@@ -85,21 +75,21 @@ def test_reply_within_window_uses_respond_msg_with_callback_req_id():
     assert res.ok
     frame = ws.sent[-1]
     assert frame["cmd"] == "aibot_respond_msg"
-    assert frame["headers"]["req_id"] == "req-cb-1"     # 透传回调 req_id，不新生成
+    assert frame["headers"]["req_id"] == "req-cb-1"
     assert frame["body"]["msgtype"] == "markdown"
     assert frame["body"]["markdown"]["content"] == "你好"
-    assert "chatid" not in frame["body"]                # 回复帧不需要 chatid
+    assert "chatid" not in frame["body"]
 
 
 def test_after_window_switches_to_send_msg_with_chat_type():
     sender, transport, registry, ws, clock = _build(reply_window=5.0)
     registry.register("zhangsan", "req-cb-1", 1)
-    clock[0] += 6.0                                     # 越过回复窗口
+    clock[0] += 6.0
     res = asyncio.run(sender.send(OutboundMessage(chat_id="zhangsan", text="长任务结果")))
     assert res.ok
     frame = ws.sent[-1]
     assert frame["cmd"] == "aibot_send_msg"
-    assert frame["body"]["msgtype"] == "markdown"       # 硬约束：绝不是 text
+    assert frame["body"]["msgtype"] == "markdown"
     assert frame["body"]["chatid"] == "zhangsan"
     assert frame["body"]["chat_type"] == 1
 
@@ -114,7 +104,6 @@ def test_group_push_carries_chat_type_2():
 
 
 def test_send_msg_never_carries_msgtype_text():
-    """无论走哪条路径，企微主动推送都只能是 markdown / template_card。"""
     sender, _, _, ws, _ = _build()
     asyncio.run(sender.send(OutboundMessage(chat_id="u1", text="plain text body")))
     for frame in ws.sent:
@@ -150,7 +139,6 @@ def test_long_markdown_is_chunked_within_20480_bytes():
 
 
 def test_single_line_30000_bytes_including_prefix_stays_within_limit():
-    """单行硬切：分块前缀 (i/N) 必须计入 20480 字节预算（否则平台拒帧）。"""
     sender, _, registry, ws, _ = _build()
     registry.register("u1", "req-1", 1)
     text = "a" * 30000
@@ -159,12 +147,11 @@ def test_single_line_30000_bytes_including_prefix_stays_within_limit():
     assert len(frames) > 1
     for frame in frames:
         content = frame["body"]["markdown"]["content"]
-        assert content.startswith("(")                    # 多块都有 (i/N) 前缀
+        assert content.startswith("(")
         assert len(content.encode()) <= 20480
 
 
 def test_chunk_at_byte_limit_does_not_overflow_after_prefix():
-    """首块刚好贴限：加前缀后不得越过 20480（前缀预算回归）。"""
     sender, _, registry, ws, _ = _build()
     registry.register("u1", "req-1", 1)
     text = "a" * 20480 + "\n" + "b" * 100
@@ -184,7 +171,7 @@ def test_code_fence_is_closed_per_chunk():
         if frame.get("cmd") != "aibot_respond_msg":
             continue
         content = frame["body"]["markdown"]["content"]
-        assert content.count("```") % 2 == 0        # 每块围栏闭合
+        assert content.count("```") % 2 == 0
 
 
 def test_template_card_payload_sends_template_card_frame():
@@ -255,7 +242,7 @@ def test_attachment_outside_window_fails_explicitly():
 
 
 def test_upload_failure_is_reported_not_silent():
-    clock = lambda: 1000.0  # noqa: E731
+    clock = lambda: 1000.0
     transport = WecomTransport("bot_1", clock=clock)
     ws = FakeWS(transport, errcode=48001, errmsg="api unauthorized")
     transport.attach(ws)
@@ -270,8 +257,7 @@ def test_upload_failure_is_reported_not_silent():
 
 
 def test_send_failure_when_transport_not_connected():
-    clock = lambda: 1000.0  # noqa: E731
-    # connect_wait=0 = 不等建连，立即失败（等待语义见 test_send_waits_for_connect_then_succeeds）
+    clock = lambda: 1000.0
     transport = WecomTransport("bot_1", clock=clock, connect_wait=0)
     sender = WecomSender(transport, WecomReplyRegistry(clock=clock), clock=clock)
     res = asyncio.run(sender.send(OutboundMessage(chat_id="u1", text="hi")))
@@ -280,18 +266,17 @@ def test_send_failure_when_transport_not_connected():
 
 
 def test_send_waits_for_connect_then_succeeds():
-    """凭证刚保存、WS 还在握手的窗口里发送：应等建连后成功，而不是记 failed。"""
     async def _run():
-        clock = lambda: 1000.0  # noqa: E731
+        clock = lambda: 1000.0
         transport = WecomTransport("bot_1", clock=clock, connect_wait=2.0)
         registry = WecomReplyRegistry(clock=clock)
-        registry.register("u1", "", 1)          # 无回复令牌 → 走 aibot_send_msg
+        registry.register("u1", "", 1)
         sender = WecomSender(transport, registry, clock=clock)
         task = asyncio.ensure_future(sender.send(OutboundMessage(chat_id="u1", text="hi")))
         await asyncio.sleep(0.05)
-        assert not task.done()                  # 还在等建连，没有立即判失败
+        assert not task.done()
         ws = FakeWS(transport)
-        transport.attach(ws)                    # 握手完成
+        transport.attach(ws)
         res = await task
         return res, ws
 
@@ -302,7 +287,7 @@ def test_send_waits_for_connect_then_succeeds():
 
 def test_send_wait_times_out_when_never_connected():
     async def _run():
-        clock = lambda: 1000.0  # noqa: E731
+        clock = lambda: 1000.0
         transport = WecomTransport("bot_1", clock=clock, connect_wait=0.1)
         sender = WecomSender(transport, WecomReplyRegistry(clock=clock), clock=clock)
         return await sender.send(OutboundMessage(chat_id="u1", text="hi"))
@@ -315,7 +300,7 @@ def test_send_wait_times_out_when_never_connected():
 def test_transport_ack_timeout_counts_miss():
     async def _run():
         transport = WecomTransport("bot_1")
-        ws = FakeWS(None)             # 不回 ack
+        ws = FakeWS(None)
         transport.attach(ws)
         with pytest.raises(WecomTransportError):
             await transport.request("aibot_send_msg", {"msgtype": "markdown"}, timeout=0.05)
@@ -325,7 +310,6 @@ def test_transport_ack_timeout_counts_miss():
     assert transport.acks_missed == 1
 
 def test_subscribe_secret_never_kept_in_frame_sentinel():
-    """观察哨/日志副本里不得出现明文 secret（安全硬约束）。"""
     async def _run():
         transport = WecomTransport("bot_1")
         ws = FakeWS(transport)
@@ -342,7 +326,6 @@ def test_subscribe_secret_never_kept_in_frame_sentinel():
     assert "SUPER_SECRET" not in json.dumps(transport.sent_frames, ensure_ascii=False)
 
 
-# ---------------- handler 侧 api 壳（2026-11-06 实障：缺 send_card_to_chat）
 
 def test_adapter_api_send_card_to_chat_uses_send_msg_markdown():
     from src.domains.runtime.im.adapters.wecom.outbound import WecomAdapterApi
@@ -352,10 +335,10 @@ def test_adapter_api_send_card_to_chat_uses_send_msg_markdown():
     res = asyncio.run(api.send_card_to_chat(None, "zhangsan", "**✅ 已绑定**"))
     assert isinstance(res, str)
     frame = ws.sent[-1]
-    assert frame["cmd"] == "aibot_send_msg"          # 无回复令牌 → 主动推送
-    assert frame["body"]["msgtype"] == "markdown"    # send_msg 不接受 text
+    assert frame["cmd"] == "aibot_send_msg"
+    assert frame["body"]["msgtype"] == "markdown"
     assert frame["body"]["chatid"] == "zhangsan"
-    assert frame["body"]["chat_type"] == 1           # 未登记会话按单聊兜底
+    assert frame["body"]["chat_type"] == 1
 
 
 def test_adapter_api_send_card_to_chat_group_uses_registered_chat_type():
@@ -365,7 +348,6 @@ def test_adapter_api_send_card_to_chat_group_uses_registered_chat_type():
     registry.register("group-1", "req-x", 2)
     api = WecomAdapterApi(media_cache=None, sender=sender)
     asyncio.run(api.send_card_to_chat(None, "group-1", "hi"))
-    # 有回复令牌走 respond_msg，但绝不能因此在群聊里算成单聊
     frame = ws.sent[-1]
     assert frame["body"]["msgtype"] == "markdown"
 
@@ -378,18 +360,17 @@ def test_adapter_api_without_sender_is_noop_not_crash():
 
 
 def test_push_only_clears_reply_token_and_forces_send_msg():
-    """卡片事件没有回复窗口：push_only 后必须走主动推送（11-06 实障回归）。"""
     sender, transport, registry, ws, _ = _build()
     registry.register("zhangsan", "req-cb-1", 1)
     assert registry.reply_req_id("zhangsan") == "req-cb-1"
 
     registry.push_only("zhangsan", 2)
-    assert registry.reply_req_id("zhangsan") == ""     # 事件 req_id 不再当回复令牌
-    assert registry.chat_type("zhangsan") == 2         # 会话类型保留
+    assert registry.reply_req_id("zhangsan") == ""
+    assert registry.chat_type("zhangsan") == 2
 
     res = asyncio.run(sender.send(OutboundMessage(chat_id="zhangsan", text="✅ 已绑定")))
     assert res.ok
     frame = ws.sent[-1]
-    assert frame["cmd"] == "aibot_send_msg"            # 不再用 respond_msg
+    assert frame["cmd"] == "aibot_send_msg"
     assert frame["body"]["chatid"] == "zhangsan"
     assert frame["body"]["chat_type"] == 2

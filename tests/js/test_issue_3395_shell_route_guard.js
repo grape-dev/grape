@@ -1,13 +1,3 @@
-/*
- * Issue #3395 — 切片B：shell 侧边栏入口与 #plugins 深链守卫
- *
- * Seam（用户可见行为）：
- *   1. app.js 从服务端注入的 window.__FEATURES__ 判定 plugins 是否开启；
- *   2. VIEWS 路由表在 flag=0 时过滤掉 'plugins'（刷新恢复无效 hash 回退默认视图）；
- *   3. nav('plugins') 在 flag=0 时回退默认视图（浏览器前进/后退 popstate 兜底）；
- *   4. 侧边栏「🧩 插件市场」整块由服务端 flag=0 时摘除（Python 侧已断言），
- *      app.js 不再对已不存在的 nav-plugins 做硬依赖。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -47,9 +37,6 @@ check('nav() 在 plugins 关闭时回退默认视图（popstate 兜底）', func
 });
 
 check('index.html 保留 #plugins 视图 chunk 与市场聚合入口（存在性；flag 门控见 scene-market tab 用例）', function () {
-  // 2026-12 导航改造（PR #3058）：侧栏独立 nav-plugins 锚点收敛进「市场」聚合入口；
-  // 插件入口的 flag 门控由前端 showPlugins（window.__FEATURES__）实现，由
-  // tests/js/test_issue_3395_scene_market_tab.js 覆盖——本用例只锚定存在性与 chunk 保持加载。
   assert.ok(/id="nav-scene-market"/.test(INDEX), '市场聚合入口应在 HTML 中');
   assert.ok(/viewjs\/plugins\.js/.test(INDEX), '插件市场 chunk 应继续加载（仅显隐，不下线代码）');
 });

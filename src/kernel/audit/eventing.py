@@ -1,4 +1,3 @@
-"""从 ASGI scope + 装饰器/中间件参数构造 AuditEvent（L0 兜底与 @audited 共用）。"""
 from __future__ import annotations
 
 import re
@@ -97,7 +96,6 @@ def query_keys(scope: dict) -> list[str]:
 
 def query_values(scope: dict, *, max_items: int = QUERY_VALUES_MAX_ITEMS,
                  max_len: int = QUERY_VALUE_MAX_CHARS) -> dict[str, Any]:
-    """URI 查询参数（已脱敏）；重复键保留为列表。"""
     raw = (scope.get("query_string") or b"").decode("latin-1")
     out: dict[str, Any] = {}
     for key, value in parse_qsl(raw, keep_blank_values=True)[:max_items]:
@@ -112,7 +110,6 @@ def query_values(scope: dict, *, max_items: int = QUERY_VALUES_MAX_ITEMS,
 
 
 def domain_of_module(module: str) -> str:
-    """按处理函数模块推导域；`src.api.*` 交给调用方的进程域兜底。"""
     for prefix, domain in _DOMAIN_PREFIXES:
         if module.startswith(prefix):
             return domain
@@ -133,7 +130,6 @@ def target_from_params(params: dict[str, Any]) -> tuple[Target, str]:
 
 
 def target_from_route(route: str) -> Target:
-    """路径参数没带对象 ID 时，用路由资源段补齐 target.type。"""
     for seg in (route or "").split("/"):
         if not seg or seg.startswith("{") or seg in ("api", "internal"):
             continue
@@ -144,7 +140,6 @@ def target_from_route(route: str) -> Target:
 
 
 def route_info(scope: dict, route_map: dict | None = None) -> tuple[str, str, str, str]:
-    """(route 模板, operation_id, module, handler)。"""
     route_obj = scope.get("route")
     if route_obj is not None:
         info = (route_map or {}).get(id(route_obj))
@@ -167,7 +162,6 @@ _SLUG = re.compile(r"[^a-zA-Z0-9_./{}:-]+")
 
 
 def fallback_operation_id(kind: str, method: str, route: str) -> str:
-    """operation_id 兜底：未在路由上登记时生成稳定非空 id（method+模板）。"""
     slug = _SLUG.sub("_", route or "unknown").strip("/")[:96]
     return f"auto.{kind}.{method.lower()}.{slug}"[:128]
 

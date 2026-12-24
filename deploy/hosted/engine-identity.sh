@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Engine/device identity derivation - shared by deploy/hosted/entrypoint.sh and its tests.
-#
-# host_name is part of the local engine's natural key
-# (UNIQUE (credential_id, name, scope, owner_id, host_name); see
-# src/domains/runtime/schema_ddl.py). A container hostname changes on every rebuild,
-# so an unstable identity leaves a new offline engine row per redeploy. Priority:
-#   1. explicit GRAPE_HOSTNAME       - operator-set, always wins
-#   2. $DATA/instance-id (volume)    - persistent volume, stable across redeploys
-#   3. RAILWAY_SERVICE_NAME          - platform-injected, stable per service
-#   4. generated random id           - last resort, non-persistent without a volume
-#
-# NOTE: level 3 assumes a SINGLE-replica service. For multi-replica, set
-# GRAPE_HOSTNAME="service-name-replica-id" explicitly (see the multi-replica
-# warning in src/kernel/host_identity.py).
 
 derive_engine_identity() {
   : "${DATA:=/app/data}"

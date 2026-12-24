@@ -1,21 +1,3 @@
-"""场景自定义配置项识别：规则召回 + 模型裁定。
-
-用法：
-  # 全库扫描（有候选才调模型），产出 jsonl
-  python scripts/detect_custom_env.py --skills-root .grape/skills --out ai_detect.jsonl
-
-  # 只做规则召回，不调模型（排查用）
-  python scripts/detect_custom_env.py --skills-root .grape/skills --recall-only
-
-  # 汇总已有 jsonl
-  python scripts/detect_custom_env.py --report ai_detect.jsonl
-
-设计：见 docs/scene-custom-env-ai-detect.md
-  - 召回只认「变量表格行」「显式 name=VAR / 场景自定义配置…`VAR` / 请填写…`VAR`」
-  - 排除平台保留名、技能内 `VAR=` 赋值（除非正文点名）
-  - 模型只对候选做裁定，输出 keep[{name,why}]，why 可直接做 placeholder
-  - 后处理：剔除平台运行期注入键 + 名称合法性/保留名复核
-"""
 from __future__ import annotations
 
 import argparse
@@ -28,9 +10,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-# ---- 复用运行时实现（召回正则 / 平台名单 / PROMPT / 裁定）----
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.domains.mgmt.scene_env_detect import (  # noqa: E402
+from src.domains.mgmt.scene_env_detect import (
     _PROMPT as PROMPT,
     _judge,
     _is_platform as is_platform_key,
@@ -39,7 +20,6 @@ from src.domains.mgmt.scene_env_detect import (  # noqa: E402
 
 
 def judge(rel: str, cands: dict[str, str], text: str) -> dict:
-    """与运行时同一个裁定实现，避免脚本与线上口径漂移。"""
     t0 = time.time()
     stats: dict = {}
     out = _judge(text, cands, skill_label=rel, stats=stats) or {}

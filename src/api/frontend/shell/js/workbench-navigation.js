@@ -73,7 +73,6 @@
 
   function openEditor() {
     let draft = readLayout();
-    // 普通遮罩而非原生模态 top layer，外部检查器的高亮层才能盖在弹层之上。
     dialog = document.createElement('div');
     dialog.className = 'wb-menu-dialog';
     dialog.setAttribute('role', 'dialog');
@@ -241,15 +240,12 @@
     return Boolean(current);
   }
 
-  // Loop 页头在场景、流水线两个视图常驻；视图归属与副标题中的当前页签名
-  // 由这里显式声明。
   const LOOP_VIEWS = ['dash', 'pipe'];
   const LOOP_VIEW_LABELS = {
     dash: { zh: 'Loop', en: 'Loops' },
     pipe: { zh: '流水线', en: 'Pipeline' },
   };
 
-  // 副标题尾部补「当前仓库 · 当前页签名」；仓库未选择时只保留 slogan。
   function syncLoopContext(section, view, active) {
     const ctx = section.querySelector('.wb-loop-context');
     if (!ctx) return;

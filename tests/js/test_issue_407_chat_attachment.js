@@ -1,12 +1,3 @@
-/*
- * Issue #407 — ChatAgent 图片/附件保活（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后为 pendingImages + loadChatImages。
- *   1. 上限 MAX_IMAGES=9，超出即提示且不追加
- *   2. 选择图片追加进 pendingImages；可单项移除 / 整体清空
- *   3. 发送时以 [chat_img:<id>] 标记写入消息内容，历史渲染再还原成图片
- *   4. 切换会话按 convId 回填图片（竞态守卫：conv 已变则丢弃）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

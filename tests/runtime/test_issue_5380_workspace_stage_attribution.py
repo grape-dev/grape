@@ -1,13 +1,3 @@
-"""Issue #5380：工作区阶段异常归因口径收敛。
-
-覆盖：
-- baseline mismatch 文本在四个失败收口入口恒归 WorkspaceSetupError/workspace；
-- 半截/仿写文本不误判为工作区阶段异常；
-- 真实 SIGTERM 无阶段异常仍为 ProcessKilled/terminated，并保留 cause；
-- 阶段异常 + 进程终止主归因取阶段异常，终止线索保留可查；
-- 显式 cause 标签优先于阶段异常（#4448 语义）；
-- failure_info → 根因类别 workspace / engine / dispatch。
-"""
 import json
 import os
 import sys
@@ -17,9 +7,9 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.domains.runtime.agents import failure_info as fi  # noqa: E402
-from src.domains.runtime.engine import service  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.agents import failure_info as fi
+from src.domains.runtime.engine import service
+from src.kernel.session_manager import db, db_lock
 
 _E2E_REPO = "gitcode:issue5380/e2e"
 
@@ -85,7 +75,6 @@ def test_four_entrypoints_all_collapse_baseline_mismatch():
         assert info["phase"] == fi.WORKSPACE_PHASE
         assert info["phase_label"] == "工作区准备阶段"
         assert info["upstream_error_type"] == "ProcessKilled"
-        # exit_code=-1 是 fail_task 哨兵而非真实信号，不得伪造 SIGHUP/cause。
         assert not info.get("cause")
         assert "workspace baseline mismatch" in info["message"]
 
@@ -98,9 +87,6 @@ def test_workspace_stage_wins_over_timeout_failed_cascade():
 
 
 def test_partial_baseline_text_not_explicit_but_hint_buckets_workspace():
-    # #5284 基线的粗粒度 workspace hint 已把任意 "workspace baseline mismatch"
-    # 文本（即使被截断）归 workspace——这正是真实 200 字截断事件的需要；
-    # #5380 的显式解析器仍要求 issue+reason 齐备，不被半截文本放宽。
     assert not fi.is_workspace_stage_error("workspace baseline mismatch: truncated")
     info = fi.failure_info_for_exit(None, "workspace baseline mismatch: truncated", -1)
     assert info["phase"] == fi.WORKSPACE_PHASE
@@ -174,7 +160,6 @@ REAL_FULL_MSG = (
 
 
 def test_real_200_char_truncated_result_detected_from_full_errors():
-    # 真实回放：result 展示文本被 [:200] 截断且不含 reason=；完整 error 在 errors。
     assert len(REAL_TRUNCATED_MSG) == 200
     assert "workspace baseline mismatch:" in REAL_TRUNCATED_MSG
     assert "reason=" not in REAL_TRUNCATED_MSG
@@ -202,9 +187,6 @@ def test_sentinel_exit_minus_one_does_not_fabricate_signal_cause():
 
 
 def test_fail_task_end_to_end_attributes_workspace_from_full_error():
-    # service.fail_task 端到端，且归因入口看完整 error，最终落库 failure_info 归 workspace。
-    # Issue #6500：基线错误的展示用 result 不再截断到 200 字（behind=476 曾被读成 4），
-    # ahead/behind/reason 全量透出；非基线失败仍按 200 字截断。
     seq = 538001
     task_id = "t_5380_e2e"
     _e2e_wipe()

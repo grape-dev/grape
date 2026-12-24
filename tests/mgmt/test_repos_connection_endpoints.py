@@ -1,11 +1,3 @@
-"""平台 PAT 连接端点：绑定/清除必须有审计、且不回显 token（复审 C3 落实 + 看护缺口）。
-
-覆盖：
-  1. PUT 成功 → 落 user_credentials(kind=pat) 且写审计 repos_connection_bind；
-  2. DELETE → 清空凭据且写审计 repos_connection_clear；
-  3. GET 只回存在性与登录名，**不回显 token**；
-  4. token 校验失败 → 400/502，且不写审计（未绑定就不该留痕）。
-"""
 import types
 
 import pytest
@@ -60,7 +52,6 @@ def test_put_binds_pat_and_writes_audit(wiring, monkeypatch):
     assert fake.creds[("u-1", "gitlab")]["token"] == "tk-1"
     assert any(ev == "repos_connection_bind" and kw["detail"]["provider"] == "gitlab"
                for ev, kw in audits)
-    # 审计里绝不能出现 token 明文
     assert all("tk-1" not in str(kw) for _, kw in audits)
 
 

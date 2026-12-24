@@ -1,9 +1,3 @@
-"""Tests for the kernel-level db-lock instrumentation (TrackedRLock + metrics).
-
-The lock wrapper must stay a drop-in replacement for ``threading.RLock`` while
-exposing wait/hold observations so a slow query that wedges every other request
-in the same process becomes visible in logs and in ``/metrics``.
-"""
 from __future__ import annotations
 
 import threading
@@ -17,7 +11,6 @@ from src.kernel.config import path_var, request_id_var
 
 @pytest.fixture(autouse=True)
 def _clean_state():
-    """Each case starts with an empty holder table and no slow-log noise."""
     dlm._STATE.clear()
     dlm._CHILD_CACHE.clear()
     path_var.set("")
@@ -98,7 +91,7 @@ def test_install_registers_collectors_and_records_samples():
 
     registry = CollectorRegistry()
     dlm.install(registry)
-    dlm.install(registry)  # idempotent
+    dlm.install(registry)
 
     path_var.set("/api/scenes/42/with-pipeline")
     lock = dlm.TrackedRLock()

@@ -1,11 +1,3 @@
-/*
- * Issue #162 — 概览两处（Worker / Runtime）「每页条数」选择器（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy observability.js；Vue 迁移后为 workerPageSize/runtimePageSize。
- *   1. 两个独立的分页大小状态，默认 10
- *   2. 选择器绑定 setWorkerPageSize / setRuntimePageSize，切换后回到第 1 页
- *   3. 分页切片按各自 pageSize 计算
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

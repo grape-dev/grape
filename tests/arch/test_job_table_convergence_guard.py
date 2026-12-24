@@ -1,13 +1,3 @@
-"""唯一 job 队列/事件表收敛守卫（docs/design/global-workers.md §10.22）。
-
-判据：
-1. ``src/`` 运行代码不得再引用旧 job 表（probe_jobs / scan_jobs / probe_job_events /
-   probe_claim_rate）；唯一豁免是两个收敛迁移模块（读旧表 backfill / 备份 DROP）。
-2. 单一队列/事件表由 ``worker_core`` 建：worker_jobs（含 scan 计数/租约/legacy 来源列）、
-   worker_job_events、provider_workers 能力三列与全部索引。
-3. 14 个旧迁移模块文件已删除，注册表只剩 5 条收敛迁移（202612230004..008）；
-   ``_SANDBOX_CONTROL_TABLES`` 不再建旧表；归属清单只登记收敛后的表。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -39,9 +29,6 @@ OLD_MIGRATION_MODULES = (
     "admin_worker_job_perf_indexes", "probe_claim_legacy",
     "admin_worker_job_convergence",
 )
-# dev 存量撞号基线（两组各 2 条，来自 dev 侧两条并行 PR 抢号；renumber 由
-# weekly-10 注册表另案处理）。守卫口径：相对基线不得新增撞号，任何未登记版本
-# 出现第 2 条即红；本分支收敛迁移 202612230004..008 必须各唯一。
 KNOWN_BASELINE_COLLISIONS = {
     "202612210003": 2,
     "202612210004": 2,

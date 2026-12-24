@@ -1,15 +1,3 @@
-"""Issue #6336（reland #3561）— 建单平台先落库 + 预分配 issue_number + 外部异步补挂。
-
-覆盖：
-1. 快路径：外部建单秒回，响应仍是外部实际号，契约与旧同步链一致；
-2. 慢/超时：外部建单超时 → 降级，返回预分配号 + external_sync=pending，不阻断建单；
-3. 预分配号落 grape_t_issue_external_sync 行，可立即可查（get_external_sync_status）；
-4. 后台 worker synced：权威建单成功 → 卡键迁移（preassigned→actual）+ 建档；
-5. 后台权威查重命中既有单 → 不重复建单，卡键迁移到既有号；
-6. 5xx 失败：status=failed + attempts + 指数退避（15/30/60 起，上限 1h）；
-7. retry_failed_issue_sync 补偿：failed → pending 立即重挂；
-8. 退避序列 15/30/60/120… 上限 3600。
-"""
 import os
 import sys
 
@@ -83,7 +71,6 @@ def _patch_worker_path(monkeypatch, create_ret):
 
 
 async def _degrade_create(monkeypatch, title):
-    """驱动一次外部建单超时降级，返回建单响应。"""
     import time
 
     monkeypatch.setenv("ISSUE_EXTERNAL_SYNC", "1")
@@ -105,7 +92,6 @@ async def _degrade_create(monkeypatch, title):
     return await ics.create_task_via_issue(_body(title), USER)
 
 
-# ===== 1. 快路径契约一致 =====
 
 async def test_fast_path_keeps_upstream_number_contract(monkeypatch):
     monkeypatch.setenv("ISSUE_EXTERNAL_SYNC", "1")
@@ -119,7 +105,6 @@ async def test_fast_path_keeps_upstream_number_contract(monkeypatch):
     assert "external_sync" not in result
 
 
-# ===== 2/3. 超时降级 + 预分配号可查 =====
 
 async def test_timeout_degrades_to_preassigned_number_and_pending(monkeypatch):
     result = await _degrade_create(monkeypatch, "slow")
@@ -137,7 +122,6 @@ async def test_timeout_degrades_to_preassigned_number_and_pending(monkeypatch):
     assert status["preassigned_number"] == pre
 
 
-# ===== 4. 后台 worker synced + 卡键迁移 + 建档 =====
 
 async def test_worker_syncs_new_issue_and_migrates_card_key(monkeypatch):
     result = await _degrade_create(monkeypatch, "migrate")
@@ -159,12 +143,10 @@ async def test_worker_syncs_new_issue_and_migrates_card_key(monkeypatch):
     status = ics.get_external_sync_status(REPO_KEY, pre)
     assert status["status"] == "synced"
     assert status["issue_number"] == "501"
-    # 迁移后按实际号也可查到同一行
     status2 = ics.get_external_sync_status(REPO_KEY, 501)
     assert status2["preassigned_number"] == pre
 
 
-# ===== 5. 后台权威查重命中既有单 → 不重复建单 =====
 
 async def test_worker_adopts_existing_issue_without_duplicate(monkeypatch):
     result = await _degrade_create(monkeypatch, "webhook-first")
@@ -182,7 +164,6 @@ async def test_worker_adopts_existing_issue_without_duplicate(monkeypatch):
     assert status["issue_number"] == "612"
 
 
-# ===== 6/7. 失败状态 + 退避 + 补偿重挂 =====
 
 async def test_worker_failure_marks_failed_with_backoff_then_retry(monkeypatch):
     result = await _degrade_create(monkeypatch, "fail")
@@ -201,14 +182,12 @@ async def test_worker_failure_marks_failed_with_backoff_then_retry(monkeypatch):
     assert status["next_retry_at"] > 0
     assert "502" in status["last_error"]
 
-    # 补偿：failed → pending 立即到期
     assert ics.retry_failed_issue_sync() >= 1
     status2 = ics.get_external_sync_status(REPO_KEY, pre)
     assert status2["status"] == "pending"
     assert status2["next_retry_at"] == 0
 
 
-# ===== 8. 退避序列 =====
 
 def test_backoff_sequence_and_cap(monkeypatch):
     monkeypatch.delenv("ISSUE_EXTERNAL_SYNC_BACKOFF_SEC", raising=False)

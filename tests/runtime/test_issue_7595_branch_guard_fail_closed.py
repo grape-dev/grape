@@ -1,4 +1,3 @@
-"""Issue #7595：分支守卫四入口 fail-closed 负向测试（缺表/只读/依赖/降级库）。"""
 import contextlib
 import io
 import sqlite3
@@ -87,7 +86,6 @@ class _ReadonlyLock:
 
 
 class _DegradingLock:
-    """抢锁时模拟 runtime 原语切换到 worker 本地降级库（本机互斥）。"""
 
     _holder = "degraded-holder"
 
@@ -193,7 +191,6 @@ def test_acquire_readonly_returns_non_success_with_reason(monkeypatch):
 
 
 def test_acquire_schema_missing_returns_non_success(monkeypatch):
-    """入口② 租约 API 层：缺表 → ok=False + schema-missing（不依赖 hook 包装）。"""
     _wire_db(monkeypatch, _MissingTableDB())
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _FreeLock())
     audits = _audits(monkeypatch)
@@ -235,7 +232,6 @@ def test_acquire_true_contention_stays_branch_locked(monkeypatch):
 
 
 class _MissingTableLock:
-    """抢锁即撞 ``distributed_locks`` 缺表：API 层必须收敛为 schema-missing。"""
 
     _holder = "mt-holder"
 
@@ -250,7 +246,6 @@ class _MissingTableLock:
 
 
 def test_acquire_lock_table_missing_returns_schema_missing(monkeypatch):
-    """入口② 抢锁阶段缺表：不抛 DB 异常，返回 ok=False + schema-missing + 审计。"""
     _wire_db(monkeypatch)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _MissingTableLock())
     audits = _audits(monkeypatch)
@@ -309,7 +304,6 @@ def test_preflight_and_guarded_push_state_error_non_success(monkeypatch):
 
 
 def test_preflight_pr_query_error_is_blocked(monkeypatch):
-    """入口③：PR 查询异常不得当「无 PR」放行（Issue #7595）。"""
     monkeypatch.setattr(bg, "resolve_remote_head", lambda *a, **k: "remote-sha")
 
     def _boom(*a, **k):
@@ -323,7 +317,6 @@ def test_preflight_pr_query_error_is_blocked(monkeypatch):
 
 
 def test_hook_pr_query_error_is_blocked(monkeypatch, capsys):
-    """入口③（钩子）：grape PR 查询异常 → rc=1 + 原因码 + 审计。"""
     _wire_hook(monkeypatch)
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _FreeLock())
 
@@ -343,7 +336,6 @@ def test_hook_pr_query_error_is_blocked(monkeypatch, capsys):
 
 
 def test_repush_guarded_push_keeps_guard_reason_code(monkeypatch):
-    """入口③（repush）：阻断原因码必须回传到结果体，不得只剩文案。"""
     from src.domains.runtime.engine import repogit
 
     monkeypatch.setattr(bg, "fetch_pr_state", lambda *a, **k: {"state": ""})
@@ -387,7 +379,6 @@ def test_degraded_store_fallback_is_blocked_and_audited(monkeypatch, capsys):
 
 
 def test_degraded_store_block_releases_acquired_lease(monkeypatch):
-    """入口④：降级库阻断出口必须释放已获取的租约，否则该分支锁滞留至 TTL。"""
     released = []
 
     class _RecordingDegradingLock(_DegradingLock):
@@ -405,7 +396,6 @@ def test_degraded_store_block_releases_acquired_lease(monkeypatch):
 
 
 def test_degraded_store_contention_reports_lock_store_readonly(monkeypatch):
-    """入口④：降级库里租约仍被占用时按 lock_store_readonly 落审计，不报 branch_locked。"""
     class _DegradedBusyLock:
         _holder = "degraded-busy"
 

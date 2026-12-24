@@ -1,11 +1,3 @@
-/*
- * Issue #1077-F — 需求中心「仓库全部」看板按列独立分页（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy issues.js；Vue 迁移后为 boardCursorOf + resetBoardCursors。
- *   1. 每列独立游标：page / hasMore / loading
- *   2. 整体刷新时重置所有列游标，再逐列重拉（loadBoardAll）
- *   3. 列底部「加载更多」按该列游标追加，不触发整页重绘
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

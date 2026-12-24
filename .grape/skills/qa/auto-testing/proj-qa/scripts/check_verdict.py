@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""qa-verdict/v1 分项校验。用法:
-    check_verdict.py --requirement {requirement.json} --verdict {verdict.json}
-
-规则：result 必须是 PASS / REJECT / CONDITIONAL 之一（其他取值一律退出 1，不许当 PASS
-放行）；deliverables 必须逐项覆盖 requirement.deliverables[]；总 result 取最差项
-（任一交付项 pass=false 时总 result 不得为 PASS）；缺项或总 PASS 矛盾 → 退出 1，
-合规 → 退出 0。仅使用 Python 标准库。requirement 缺 deliverables[] 时降级为
-单交付项校验并在输出 notes 写明，不误判。
-"""
 import argparse
 import json
 import sys

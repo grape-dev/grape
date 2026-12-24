@@ -1,14 +1,3 @@
-"""Issue #3396: Chat 默认引擎兜底顺序 = 本机 → 个人 → 仓库 → 全局（用户 2026-11-20 裁定）
-
-覆盖：
-1. 本机有合规引擎 → 选本机（沿用 host 限定 + 用户稳定取模）；
-2. 本机无 → 选**自己的**个人引擎（此前会跳过个人档直接落 global）；
-3. 别人名下的个人引擎绝不能当"个人档"返回（owner_id 精确过滤）；
-4. 个人也没有 → 仓库档（repo_key 匹配）优先于全局；
-5. 以上都没有 → 全局。
-
-同时守 owner_id 过滤：存量行 owner_id 为空时用 owner_name 兜底。
-"""
 import os
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -20,7 +9,7 @@ from src.domains.mgmt.auth import grape_account_db
 from src.domains.runtime.engine.engine_select import resolve_chat_engine, engine_host
 
 _uid = None
-_CREATED = []   # 本模块创建的 runtime_id，purge 用（本机档必须用已知引擎名，无法按名字前缀清）
+_CREATED = []
 USERNAME = "test3396d"
 REPO_KEY = "gitcode:org/test3396d"
 
@@ -43,10 +32,6 @@ def _mk_cred(name, scope, owner_id="", owner_name=""):
 
 
 def _mk_engine(name, *, cid=0, tags=("chat",), healthy=1, host_name=None):
-    # 本机档（cid=0）过 _apply_filters 时要求 name 是**已登记引擎名**（防幽灵占位），
-    # 所以本机用例传 "opencode"/"hermes" 这类已知名，靠 runtime_id 做断言。
-    # 本机档在 user 上下文里按 host_name == engine_host() 限定（ELB 分流语义），
-    # 用例里必须落成本机 hostname，否则会被"非本主机"过滤掉。
     if host_name is None:
         host_name = engine_host() if cid == 0 else ""
     with db_lock:
@@ -67,7 +52,7 @@ def _mk_engine(name, *, cid=0, tags=("chat",), healthy=1, host_name=None):
 
 def setup_module():
     global _uid
-    _uid = grape_account_db.create_grape_account(USERNAME, email=None, password="test123")  # secrets-check: allow (test fixture password)
+    _uid = grape_account_db.create_grape_account(USERNAME, email=None, password="test123")
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username(USERNAME)
 

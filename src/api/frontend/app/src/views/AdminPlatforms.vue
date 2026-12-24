@@ -1,6 +1,6 @@
 <template>
   <section class="ap-page">
-    <!-- 列表：一行一个平台，Apple 设置式分组列表 -->
+    
     <template v-if="!current">
       <p class="ap-sub">
         {{ t('page.platforms_list_sub') }}
@@ -30,7 +30,7 @@
       <p v-if="error" class="ap-err">{{ error }}</p>
       <p v-if="notice" class="ap-warn">{{ notice }}</p>
 
-      <!-- Issue #3580/PR#1854：新增平台卡（自建实例一实例一卡：克隆现有同族卡改 id/host/base） -->
+      
       <div class="ap-group">
         <div class="ap-row clickable" @click="openAdd()">
           <div class="ap-main">
@@ -69,7 +69,7 @@
       </div>
     </template>
 
-    <!-- 详情 -->
+    
     <template v-else>
       <div class="ap-back" @click="back()"><span class="ap-chev-l">‹</span> {{ t('page.back') }}</div>
       <div class="ap-detail-hd">
@@ -113,12 +113,7 @@
         </div>
       </div>
 
-      <!-- 平台卡高级配置：/admin/repo-platforms 的列表投影不含 ca_bundle/download_base/
-           存储字段等，所以私有 CA 在旧页面上根本没有落点（2026-11-20 用户实测
-           "管理台看不到配 CA 的地方"）。这里按平台卡 GET 的整卡展示并允许编辑，保存时整卡
-           回写（未展示字段原样带回），避免手抄白名单漏字段导致的静默降级。
-           文案必须平台无关：这块按卡渲染，gitcode/gitee/github/gitlab/自建实例共用一套，
-           把某个平台的语义（例如 GitLab 私有 CA）写死进文案，其它平台点进来就是错的。 -->
+      
       <div class="ap-sect">
         {{ t('page.sec_card', '平台卡（高级）') }}
         <AGHelp
@@ -150,8 +145,7 @@
         <div v-else-if="cardError" class="ap-row"><span class="ap-err">{{ cardError }}</span></div>
       </div>
 
-      <!-- 平台 bot（D110）：一平台一个 bot，落 grape_t_repo_platforms.bot_token_enc。
-           平台卡上的 bot_username 只做首次播种；管理面写下的值才是事实。 -->
+      
       <div class="ap-sect">
         {{ t('page.bots') }}
         <AGHelp
@@ -194,9 +188,7 @@
       <p v-if="error" class="ap-err">{{ error }}</p>
     </template>
 
-    <!-- 关闭平台确认层：Vue 模板 + Teleport 到 body，样式自带（不依赖 AGModal 的
-         设计令牌——admin 页没有加载 ag-ui.css，令牌缺失会导致弹层失去 position:fixed
-         而"掉"到页面外面，2026-11-15 实锤）。文案里的数字来自后端 409 的 impact。 -->
+    
     <Teleport to="body">
       <div v-if="disableConfirm.open" class="ap-confirm-mask" @click.self="answerDisableConfirm(false)">
         <div class="ap-confirm-dialog" role="dialog" aria-modal="true">
@@ -224,16 +216,15 @@ import AGPill from '../components/ui/AGPill.vue'
 
 const props = defineProps({ api: { type: Function, required: true } })
 
-// i18n：与 AdminView 同源（admin.* 命名空间），缺键回落到接口 docs
 const langVer = ref(0)
-try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) { /* 忽略 */ }
+try { window.addEventListener('grape:langchange', () => { langVer.value += 1 }) } catch (e) {  }
 
 function t(key, fallback = '') {
   void langVer.value
   try {
     const v = window.I18N && window.I18N.t('admin.' + key)
     if (v && v !== 'admin.' + key) return v
-  } catch (e) { /* 忽略 */ }
+  } catch (e) {  }
   return fallback
 }
 
@@ -243,15 +234,11 @@ const DEF_FIELDS = ['dialect', 'host', 'api_base', 'api_auth', 'webhook_path', '
 
 const platforms = ref([])
 const docs = ref({})
-// 平台 bot 编辑态：{provider: {username, token}}；token 空=不改（清除走按钮）
 const botEdit = reactive({})
 const loading = ref(true)
 const error = ref('')
 const notice = ref('')
-// 列表 → 详情：选中平台的 provider key（null = 列表视图）
 const selected = ref(null)
-// 品牌图标：与登录渠道页共用 /static/img/<provider>.svg（v=2 是图标内容变更的缓存版本）；
-// 没有品牌图的平台不硬凑，回退纯文字，避免"图标错位"的假 logo。
 const LOGO_KNOWN = new Set(['gitcode', 'github', 'gitee', 'gitlab', 'huawei'])
 function logoFor(provider) {
   return LOGO_KNOWN.has(provider) ? `/static/img/${provider}.svg?v=3` : ''
@@ -271,13 +258,9 @@ function open(p) {
   loadCard(p.provider)
 }
 
-// ── 平台卡（高级）：整卡读 → 整卡回写 ───────────────────────────────────────
-// 列表投影(/repo-platforms)只带用户面需要的键，ca_bundle/download_base/存储字段都不在，
-// 所以编辑必须以 /admin/vcs-platforms 的整卡为底稿，保存时把未编辑字段原样带回。
 const EDIT_FIELDS = ['name', 'dialect', 'host', 'api_base', 'api_auth', 'webhook_path',
   'event_header', 'webhook_verify', 'webhook_dialect', 'clone_auth', 'download_base',
   'ca_bundle', 'pat_create_url', 'brand_color']
-// 只读派生键：不是卡字段，回写会被 Builder 判未知键整卡拒绝
 const CARD_DROP = new Set(['provider', 'source', 'config_hash', 'enabled',
   'bot_token_configured', 'bot_token_health', 'webhook_token_configured',
   'webhook_token_supported', 'token_env'])
@@ -319,10 +302,6 @@ function cancelEdit() {
   cardError.value = ''
 }
 
-// ── 新增平台卡（自建实例：克隆同族卡 → 新 provider id）──────────────────────────
-// Issue #3580/PR#1854：PR 侧用 GRAPE_GITLAB_INSTANCES + gitlab@corp 一行 env 加实例；
-// 我们的真源是平台卡，所以补一个「克隆现有卡」入口——不硬编码方言默认值
-// （私有 CA/api_auth/webhook_verify 这些差异全跟着模板卡走），只要求改 id/host/api_base。
 const addOpen = ref(false)
 const addSaving = ref(false)
 const addError = ref('')
@@ -369,9 +348,7 @@ async function saveAdd() {
     base.name = String(addForm.name || id).trim()
     if (addForm.host) base.host = String(addForm.host).trim()
     if (addForm.api_base) base.api_base = String(addForm.api_base).trim()
-    // 新实例的钩子路径必须带自己的 id，否则与模板卡抢同一个 /webhook/<provider>
     base.webhook_path = `/webhook/${id}`
-    // 令牌创建页直达链接是模板平台的官方地址，自建实例不能继承
     delete base.pat_create_url
     const r = await props.api('/vcs-platforms', { method: 'PUT', body: { cards: { [id]: base } } })
     addOpen.value = false
@@ -406,9 +383,6 @@ async function saveCard(p) {
     editMode.value = false
     await loadCard(p.provider)
     await load()
-    // A 方案（表为运行时真源）：管理面保存会把该平台行提升为 manual（rows: promoted），
-    // 此后配置文件改动不再自动覆盖——这是接管语义，不是失败。必须明说，否则运维会
-    // 以为「改文件重启就生效」。回退方式：管理面改回 / 删除该平台行后由导入器重建。
     const action = ((r && r.rows) || {})[p.provider]
     const ovs = ((r && r.overrides) || {})[p.provider] || {}
     if (action === 'promoted') {
@@ -428,8 +402,6 @@ async function saveCard(p) {
 }
 
 function docRow(field) {
-  // enabled 的语义在两个页面已经分叉（渠道=能否登录 / 平台=用户面是否显示），
-  // 不能用同一份说明：field.enabled 是渠道口径，平台页用 field.enabled_platform。
   const key = field === 'enabled' ? 'enabled_platform' : field
   const d = docs.value[field] || {}
   return {
@@ -445,7 +417,6 @@ function fmt(v) {
   return v === undefined || v === null || v === '' ? t('page.empty') : String(v)
 }
 
-// 后端 per-platform 健康结构：{overall | unhealthy/degraded, error_type, error, consecutive_failures}
 function healthOf(p) {
   const h = (p && p.bot_token_health) || {}
   if (h.unhealthy || h.overall === 'unhealthy') {
@@ -477,7 +448,6 @@ async function load() {
   }
 }
 
-// 关闭平台确认层（AGModal）：resolve 由按钮回填，await 它的结果再决定是否重发
 const disableConfirm = reactive({ open: false, text: '', impact: {}, resolve: null })
 function askDisableConfirm(text, impact) {
   disableConfirm.text = text
@@ -492,9 +462,6 @@ function answerDisableConfirm(ok) {
   if (r) r(ok)
 }
 
-// 开关：关闭平台是"会让存量用户看不到项目"的操作，后端因此要求 confirm=1。
-// 前端必须把影响面**弹窗**给操作者看，再带 confirm=1 重发——否则开关永远 409
-// （2026-11-15 实锤：页面上没有确认弹窗，导致所有关闭操作都失败）。
 async function toggleEnabled(p, ev) {
   const enabled = !!ev.target.checked
   const url = `/repo-platforms/${p.provider}/enabled`
@@ -512,8 +479,6 @@ async function toggleEnabled(p, ev) {
         .replace('{users}', imp.users || 0)
         .replace('{managed}', imp.managed_repos || 0)
         .replace('{pats}', imp.pat_users || 0)
-      // 用 Vue 组件（AGModal）确认，不用 window.confirm——原生弹层不进设计体系、
-      // 不能带影响面表格，也不受页面样式/主题控制。
       if (!(await askDisableConfirm(msg, imp))) { rollback(); return }
       try {
         await props.api(`${url}?confirm=1`, { method: 'PUT', body: { enabled } })
@@ -530,7 +495,6 @@ async function toggleEnabled(p, ev) {
   }
 }
 
-// 平台 bot 只有一个：读侧摘要（capabilities 同形），写侧走 repo-platforms 子资源
 function botOf(p) {
   const b = (p && p.bot_accounts && p.bot_accounts[0]) || {}
   return {
@@ -556,7 +520,6 @@ async function saveBot(p) {
     st.username = ''
     st.token = ''
     error.value = ''
-    // Issue #4301: show the binding-time workflow precheck result (missing or unknown scope).
     const warn = (res && res.scope_warnings) || []
     notice.value = warn.length ? warn.join('\n') : ''
   } catch (e) {
@@ -579,7 +542,6 @@ onMounted(load)
 </script>
 
 <style scoped>
-/* Apple 设置式分组列表：灰底页面 + 白色内嵌组 + 细分割线 + 右侧 chevron */
 .ap-page { max-width: 880px; }
 .ap-detail-hd { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600; color: #1d1d1f; margin: 2px 0 6px; }
 .ap-h1 { display: flex; align-items: center; gap: 8px; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; color: #1d1d1f; margin: 4px 0 6px; }

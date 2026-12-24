@@ -1,18 +1,3 @@
-"""Issue #2791（P1-8）：`engine_config.runtime_id` 定向派发优先解析。
-
-用户症状（母单 #2747 实测）：CodeArts 容器里 `engine_config.runtime_id=17364`
-被忽略，任务落到 `codearts-worker-devkit-test`（场景池里另一台引擎）。
-
-约定（Spec「派发解析（优先级收口）」）：
-- 命中：`engine_config.runtime_id` 指向的引擎已注册且健康 → **锁定该引擎、跳过池选择**，
-  任务确定性入队到该引擎（agent_tasks.runtime_id = 指定值）。
-- 未命中：回落全局池选择，但必须留结构化 WARN（含 runtime_id、回落原因、最终选中引擎），
-  **不静默换引擎**。
-
-测试 seam：统一入队口 `_enqueue_pipeline_task` → `enqueue_task(runtime_id, pool_engine_ids)`。
-这是派发层唯一的公开收敛点（issue / PR 订阅 / A2A / fallback 全路径都经它入队），
-断言写在它交给执行层的确定性路由参数上，而不是内部选择函数。
-"""
 import json
 import sys
 import os
@@ -23,7 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:o/r2791"
 
@@ -91,7 +76,6 @@ def _mk_issue(scene_id=""):
 
 
 def _set_tags(rid, tags):
-    """覆写引擎能力标签（池选择按 tag 过滤 agent_type；定向派发不按它否决）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM engine_capabilities WHERE runtime_id=?", (rid,))
@@ -104,17 +88,11 @@ def _set_tags(rid, tags):
 
 @pytest.fixture(autouse=True)
 def _clean_tables(monkeypatch):
-    # 文件顺序无关：`is_plugin_mode()` 的优先级是 meta.pipeline_mode > env，
-    # 同批其它用例写过的 meta 值会盖掉本用例的 env，让 legacy/plugin 两条路径互相串味
-    # （legacy 用例会静默走进 plugin 分支）。这里临时清空 meta、用例结束写回，
-    # 派发模式只由本用例的 env 决定。
     from src.domains.mgmt.user.db import get_meta_value, set_meta_value
     _prev_mode = get_meta_value("pipeline_mode")
     _prev_exec = get_meta_value("execution_mode")
     set_meta_value("pipeline_mode", "")
     set_meta_value("execution_mode", "")
-    # 本文件断言「执行层拿到的确定性路由参数」；执行通道固定为 auto
-    # （远端引擎 → queue 入队），不受同批用例切到 direct 的影响。
     monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "auto")
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "plugin")
     monkeypatch.setattr("src.kernel.db_registry.uses_own_dsn", lambda *a, **k: False)
@@ -135,7 +113,6 @@ def _clean_tables(monkeypatch):
 
 
 def _capture_enqueue(monkeypatch, tmp_path):
-    """把统一入队口下沉到「交给执行层的确定性路由参数」这一层来断言。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     captured = []
@@ -181,7 +158,6 @@ def _evt(engine_config, issue_number):
 
 
 def _dispatch(ep, issue_number, evt, seq=88011, scene_id=""):
-    """走 A2A 派发入口（dispatch_node → _enqueue_via_pipeline），与线上 A2A 同一条路径。"""
     from src.api.session_store import set_issue_scene
     from src.api.pipeline_executor import _enqueue_via_pipeline
     set_issue_scene(REPO, f"#{issue_number}", scene_id or "default")
@@ -191,7 +167,6 @@ def _dispatch(ep, issue_number, evt, seq=88011, scene_id=""):
 
 
 class TestDirectedDispatchHit:
-    """命中：指定引擎成为实际执行引擎，池选择被跳过。"""
 
     def test_hit_locks_engine_and_skips_pool_selection(self, monkeypatch, tmp_path):
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "plugin")
@@ -200,7 +175,6 @@ class TestDirectedDispatchHit:
         target = _mk_engine("codearts-2791-hit", credential_id=cid, scope="repo")
         other = _mk_engine("opencode-2791-hit", credential_id=cid, scope="repo")
         num = _mk_issue()
-        # 场景池绑定的是**另一台**引擎——定向派发必须在池选择之前锁定 target
         _mk_scene(f"s2791-hit-{num}", "coding", [other])
         _dispatch(ep, num, _evt({"type": "runtime", "runtime_id": target}, num),
                   scene_id=f"s2791-hit-{num}")
@@ -214,7 +188,6 @@ class TestDirectedDispatchHit:
             "命中后 pool 必须收敛为指定引擎单元素（跳过池选择）")
 
     def test_hit_does_not_fail_when_scene_pool_all_offline(self, monkeypatch, tmp_path):
-        """命中即锁定，不因场景绑定全灭而失败（未被池选择否决）。"""
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "plugin")
         ep, captured, failed = _capture_enqueue(monkeypatch, tmp_path)
         cid = _mk_cred("c-2791-hit2")
@@ -231,7 +204,6 @@ class TestDirectedDispatchHit:
 
 
 class TestDirectedDispatchFallback:
-    """未命中：回落全局池选择，但必须留结构化 WARN（不静默换引擎）。"""
 
     def test_unregistered_runtime_id_falls_back_with_structured_warn(self, monkeypatch, tmp_path, caplog):
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "plugin")
@@ -274,7 +246,6 @@ class TestDirectedDispatchFallback:
         assert "engine_not_online" in body, body
 
     def test_no_engine_config_keeps_pool_selection_without_warn(self, monkeypatch, tmp_path, caplog):
-        """未配置 engine_config：行为不变、无定向 WARN（避免把老路径变成噪音）。"""
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "plugin")
         ep, captured, failed = _capture_enqueue(monkeypatch, tmp_path)
         cid = _mk_cred("c-2791-none")
@@ -290,16 +261,6 @@ class TestDirectedDispatchFallback:
 
 
 class TestLegacyA2ADispatchDirected:
-    """legacy A2A 兜底路径（非 plugin / plugin 事件驱动异常回退）同样先认定向引擎。
-
-    评审阻断项：`a2a_dispatch.run_a2a_dispatch` 的 legacy 段先 `pick_engine`，
-    返回 None 就 `failed` 返回、场景池门也在定向解析之前——于是「场景池全灭 +
-    `engine_config.runtime_id` 指向健康引擎」在该路径仍然派发失败，Spec 的
-    「命中即派发、场景池全灭也不否决」不成立。
-
-    测试 seam：公开入口 `run_a2a_dispatch` → `enqueue_task(runtime_id, pool_engine_ids)`，
-    与 plugin 路径断言同一层（执行层拿到的确定性路由参数）。
-    """
 
     def _legacy_dispatch(self, monkeypatch, evt, num):
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
@@ -336,7 +297,6 @@ class TestLegacyA2ADispatchDirected:
             "命中后 pool 必须收敛为指定引擎单元素")
 
     def test_directed_hit_survives_no_scene_binding(self, monkeypatch, tmp_path):
-        """无场景绑定（pick_engine 无池可取 → None）时，定向引擎仍必须派发。"""
         ep, captured, failed = _capture_enqueue(monkeypatch, tmp_path)
         cid = _mk_cred("c-2791-legacy2")
         target = _mk_engine("codearts-2791-lg2", credential_id=cid, scope="repo")
@@ -349,13 +309,6 @@ class TestLegacyA2ADispatchDirected:
 
 
 class TestDirectedTagPrecedence:
-    """评审 P4 取舍：定向命中 = 显式指令，**优先于池选择的能力标签过滤**。
-
-    池选择会用 `_filter_by_tags` 把「没有该 agent 标签」的引擎过滤掉；定向派发复用了
-    健康口径（`engine_health_ok`，与池选择同一把尺子），但**不**复用标签口径——
-    显式指定即视为运维/上游的明确决定。为避免变成静默旁路，命中同时留结构化 WARN
-    （`tag_mismatch`），把「池会排除它、但被显式指定」这件事留在日志里。
-    """
 
     def test_tag_mismatch_directed_hit_is_visible_not_silent(self, monkeypatch, tmp_path, caplog):
         ep, captured, failed = _capture_enqueue(monkeypatch, tmp_path)
@@ -390,7 +343,6 @@ class TestDirectedTagPrecedence:
 
 
 class TestEngineConfigParsing:
-    """`engine_config` 形态收敛（A2A 契约：{"type":"runtime","runtime_id":N} | null）。"""
 
     def test_parse_shapes(self):
         from src.domains.runtime.engine.engine_select import parse_engine_config_runtime_id

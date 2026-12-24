@@ -1,4 +1,3 @@
-"""组织记忆保留/滚动归档与列表上限（防止上下文随运行次数膨胀）。"""
 from __future__ import annotations
 
 import hashlib
@@ -92,10 +91,8 @@ def test_compacts_old_decisions_into_bounded_archive(monkeypatch):
     assert "历史下派经验归档" in archive["title"]
     assert "#1" in archive["content"] and "#2" in archive["content"]
     assert "第 1 批关键结论" in archive["content"]
-    # 重复经验跨批次去重，只保留一份
     assert archive["content"].count("通用经验 Y") == 1
 
-    # 幂等：第二次执行不再降级、不再重写归档
     second = retention.compact_org_memory(org["id"])
     assert second["decisions_deprecated"] == 0
     assert second["archive_written"] is False

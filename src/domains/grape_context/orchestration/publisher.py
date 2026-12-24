@@ -37,8 +37,6 @@ from src.kernel import grape_context_metrics as metrics
 from src.kernel.config import log
 
 
-# Numeric rationale: join bound only prevents shutdown stall; the renewal thread
-# wakes immediately on the stop event. <undecided: renewal thread stop latency measurement>
 _RENEW_JOIN_TIMEOUT_SECONDS = 1.0
 
 

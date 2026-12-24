@@ -1,12 +1,3 @@
-"""停机 force-fail 正确化测试（graceful-shutdown-requeue-design.md Step 1）。
-
-看护场景：
-1) 本机 LOCAL 在跑任务 → terminate_active_agents 强制失败：task.errors 注明系统重启中断、
-   events.result 同步写入（避免详情页兜底 summary 显示无意义文案（#2337「A2A: → coding」））；
-2) 每个被 force-fail 的本机任务统一 release_busy_slot（不漏槽）；
-3) REMOTE（credential_id>0）任务跳过，不误标、不改 busy；
-4) 前端 events.js 失败原因不再 fallback summary（源码断言）。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -120,7 +111,6 @@ class TestShutdownForceFail:
         assert _event(9003)[0] == "running"
 
     def test_step2_parent_waits_for_children(self):
-        """run.py 父进程 SIGTERM 后 join(timeout) 等待子进程优雅收尾（源码断言）。"""
         src = open("src/api/run.py", encoding="utf-8").read()
         assert "def _shutdown" in src
         assert "join(timeout=" in src, "父进程需 join(timeout) 等待子进程收尾"
@@ -128,7 +118,6 @@ class TestShutdownForceFail:
 
     @pytest.mark.skip(reason="被测对象随 Vue 迁移下线（本 PR 删除 src/api/static/js/pages/* 与 admin.js）：断言改写到 Vue 源为后续专项，不得以跳过冒充已覆盖")
     def test_frontend_fail_reason_no_summary_fallback(self):
-        """前端失败原因不再用 summary 兜底（源码断言：只取 data.result + 空态「暂无失败原因」）。"""
         src = open("src/api/frontend/shell/js/pages/events.js", encoding="utf-8").read()
         i = src.find("function _evFailReasonText")
         assert i >= 0, "未找到 _evFailReasonText"

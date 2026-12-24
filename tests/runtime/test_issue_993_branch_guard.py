@@ -1,10 +1,3 @@
-"""Issue #993：分支级写租约 + push 前置守卫测试。
-
-覆盖四轴中的三轴：
-- AC1 租约争用：同一 repo+branch 两写入方仅一方获准；
-- AC2 PR 已 merged/closed 后 push 阻断并提示新建分支/PR；
-- AC3 远端 head 漂移阻断并提示重新 fetch/rebase。
-"""
 import io
 import os
 import subprocess
@@ -21,8 +14,6 @@ BRANCH = "feat/issue-993"
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     from src.kernel.session_manager import db
-    # Issue #6189：钩子新增「放行前补推基线」，本文件聚焦租约/漂移判定，
-    # 默认置为 no-op，避免探针访问真实远端（专项用例在 6189 测试文件）。
     monkeypatch.setattr(bg, "_hook_ensure_delivery_baseline",
                         lambda *a, **k: {"ok": True, "needed": False,
                                          "reason": "test_noop"})
@@ -41,7 +32,6 @@ def _isolate(tmp_path, monkeypatch):
         pass
 
 
-# ===================== AC1 租约争用 =====================
 
 def test_lease_key_is_branch_scoped():
     assert bg.lease_key(REPO_KEY, "feat/a") != bg.lease_key(REPO_KEY, "feat/b")
@@ -62,7 +52,6 @@ def test_lease_contention_only_one_writer(monkeypatch):
     assert second["reason"] == "branch_locked"
     assert "host-task-A" in second["message"]
 
-    # 原持有者可重入；释放后另一方才可获取
     monkeypatch.setattr(lock, "_holder", "host-task-A")
     assert bg.acquire_branch_lease(REPO_KEY, BRANCH)["ok"] is True
     bg.release_branch_lease(REPO_KEY, BRANCH)
@@ -70,7 +59,6 @@ def test_lease_contention_only_one_writer(monkeypatch):
     assert bg.acquire_branch_lease(REPO_KEY, BRANCH)["ok"] is True
 
 
-# ===================== AC2 merged/closed 阻断 =====================
 
 def test_merged_pr_blocks_push_with_actionable_message():
     r = bg.check_push_allowed(REPO_KEY, BRANCH, remote_sha="aaa", pr_state="merged",
@@ -92,7 +80,6 @@ def test_open_pr_allows_push():
     assert r["allowed"] is True
 
 
-# ===================== AC3 远端漂移阻断 =====================
 
 def test_remote_drift_blocks_push():
     r = bg.check_push_allowed(REPO_KEY, BRANCH, remote_sha="bbb",
@@ -155,7 +142,6 @@ def test_fetch_pr_state_uses_paginated_client(monkeypatch):
 
 
 def test_list_prs_gitcode_paginates_until_short_page():
-    """VcsApiClient.list_prs：>1 页时按 page 翻页，短页即停。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     calls = []
@@ -242,7 +228,6 @@ def test_paginate_pages_shared_helper():
 
 
 def test_consecutive_push_records_pushed_local_sha():
-    """AC3：push 成功后记录 local sha，第二次合法推送不误报漂移。"""
     bg.record_remote_sha(REPO_KEY, BRANCH, "local-1")
     assert bg.check_push_allowed(REPO_KEY, BRANCH, remote_sha="local-1")["allowed"] is True
     bg.record_remote_sha(REPO_KEY, BRANCH, "local-2")
@@ -250,7 +235,6 @@ def test_consecutive_push_records_pushed_local_sha():
 
 
 def test_hook_records_pending_local_sha_not_stale_remote(monkeypatch):
-    """钩子记录 stdin 的 local_sha（parts[1]）为候选，而非 push 前的旧 remote_sha。"""
     monkeypatch.setattr(bg, "acquire_branch_lease",
                         lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
@@ -265,7 +249,6 @@ def test_hook_records_pending_local_sha_not_stale_remote(monkeypatch):
 
 
 def test_manual_push_success_reconciles_expected():
-    """钩子推送落地后，下一次守卫把候选 sha 收敛为 expected。"""
     bg.record_remote_sha(REPO_KEY, BRANCH, "local-1")
     bg.record_pending_push(REPO_KEY, BRANCH, "local-2", prev_remote_sha="local-1")
     expected = bg.reconcile_pending(REPO_KEY, BRANCH, "local-2")
@@ -276,7 +259,6 @@ def test_manual_push_success_reconciles_expected():
 
 
 def test_manual_push_failure_does_not_false_drift():
-    """钩子记录的候选若未真正传输（远端仍是旧值），不得误判 remote_drift。"""
     bg.record_remote_sha(REPO_KEY, BRANCH, "local-1")
     bg.record_pending_push(REPO_KEY, BRANCH, "local-2", prev_remote_sha="local-1")
     expected = bg.reconcile_pending(REPO_KEY, BRANCH, "local-1")
@@ -288,7 +270,6 @@ def test_manual_push_failure_does_not_false_drift():
 
 
 def test_manual_push_transfer_window_concurrent_move_blocks_drift():
-    """传输窗口内他人写入远端 → 候选与旧值均不匹配，下一次守卫判漂移阻断。"""
     bg.record_remote_sha(REPO_KEY, BRANCH, "local-1")
     bg.record_pending_push(REPO_KEY, BRANCH, "local-2", prev_remote_sha="local-1")
     expected = bg.reconcile_pending(REPO_KEY, BRANCH, "other-sha")
@@ -299,7 +280,6 @@ def test_manual_push_transfer_window_concurrent_move_blocks_drift():
 
 
 def test_hook_block_is_dual_channel(monkeypatch, capsys):
-    """阻断必须同时写 git push stderr 与任务日志。"""
     monkeypatch.setattr(bg, "acquire_branch_lease",
                         lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
@@ -317,11 +297,6 @@ def test_hook_block_is_dual_channel(monkeypatch, capsys):
 
 
 def test_hook_cross_process_holder_rejects_self_lock(monkeypatch, capsys):
-    """AC1/M1 自锁回归：父任务持租约时，钩子进程（不同 holder）必判 branch_locked。
-
-    自动推送路径因此改用 ``--no-verify``（自身已持租约并完成等价 preflight），
-    避免 push 触发的新进程钩子把本任务自己锁在门外。
-    """
     import src.kernel.lock as lock
     monkeypatch.setattr(lock, "_holder", "host-task-A")
     assert bg.acquire_branch_lease(REPO_KEY, BRANCH)["ok"] is True
@@ -340,7 +315,6 @@ def test_hook_cross_process_holder_rejects_self_lock(monkeypatch, capsys):
         bg.release_branch_lease(REPO_KEY, BRANCH)
 
 
-# ===================== 钩子安装 / 共享目录（AC1/M1 回归） =====================
 
 class _R:
     def __init__(self, returncode=0, stdout="", stderr=""):
@@ -358,7 +332,6 @@ def _git(*args, cwd=None):
 
 
 def test_install_pre_push_hook_shared_dir_has_no_fixed_branch(tmp_path):
-    """linked worktree 的 hooks 目录是仓库共享目录；钩子不得固化分支。"""
     base = tmp_path / "base"
     base.mkdir()
     _git("init", cwd=base)
@@ -383,7 +356,6 @@ def test_install_pre_push_hook_shared_dir_has_no_fixed_branch(tmp_path):
 
 
 def test_installed_hook_feeds_stdin_to_local_and_guard(tmp_path, monkeypatch):
-    """既有 pre-push.grape-local 消费 stdin 后，守卫仍能读到同一份 ref 列表。"""
     from pathlib import Path
 
     base = tmp_path / "base"
@@ -395,7 +367,6 @@ def test_installed_hook_feeds_stdin_to_local_and_guard(tmp_path, monkeypatch):
     fake_py = fake_bin / "python3"
     fake_py.write_text('#!/bin/sh\ncat > "$GUARD_SEEN"\n')
     fake_py.chmod(0o755)
-    # Issue #3579：钩子运行时 command -v python3 解析解释器，测试通过 PATH 注入假解释器。
     assert bg.install_pre_push_hook(str(base), REPO_KEY) is True
     hooks = Path(bg._hooks_dir(str(base)))
 
@@ -406,8 +377,6 @@ def test_installed_hook_feeds_stdin_to_local_and_guard(tmp_path, monkeypatch):
 
     guard_seen = tmp_path / "guard-stdin.txt"
     env = os.environ.copy()
-    # Issue #3579（QA 复审）：钩子解释器按 GRAPE_PYTHON → VIRTUAL_ENV → .venv → PATH
-    # 解析；本用例注入 PATH 假解释器，需先清掉高优先级来源，保证确定性。
     env.pop("GRAPE_PYTHON", None)
     env.pop("VIRTUAL_ENV", None)
     env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
@@ -422,7 +391,6 @@ def test_installed_hook_feeds_stdin_to_local_and_guard(tmp_path, monkeypatch):
 
 
 def test_hook_dynamically_uses_pushed_ref(monkeypatch):
-    """钩子按 stdin 的 ref 记录状态，不受安装时分支影响。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape",
@@ -435,7 +403,6 @@ def test_hook_dynamically_uses_pushed_ref(monkeypatch):
 
 
 def test_hook_multi_ref_blocks_before_recording(monkeypatch):
-    """多 ref 推送任一被阻断时不得记录任何期望 sha（hook 失败则整次 push 未发生）。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
 
@@ -451,7 +418,6 @@ def test_hook_multi_ref_blocks_before_recording(monkeypatch):
     assert bg.load_lease_state(REPO_KEY, "feat/b") == {}
 
 
-# ===================== preflight_push / resolve_remote_head =====================
 
 def test_resolve_remote_head_parses_ls_remote(monkeypatch):
     from src.domains.runtime.engine import repogit
@@ -461,7 +427,6 @@ def test_resolve_remote_head_parses_ls_remote(monkeypatch):
 
 
 def test_resolve_remote_head_raises_on_query_failure(monkeypatch):
-    """查询失败不得回落空串：否则漂移校验被静默跳过（Issue #7595）。"""
     from src.domains.runtime.engine import repogit
     monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: _R(1, "", "boom"))
     with pytest.raises(bg.BranchGuardStateError) as ei:
@@ -470,7 +435,6 @@ def test_resolve_remote_head_raises_on_query_failure(monkeypatch):
 
 
 def test_resolve_remote_head_empty_when_branch_absent(monkeypatch):
-    """分支不存在（rc=0、无输出）仍返回空串：这是合法状态，不是查询失败。"""
     from src.domains.runtime.engine import repogit
     monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: _R(0, "", ""))
     assert bg.resolve_remote_head(REPO_KEY, BRANCH) == ""
@@ -490,7 +454,6 @@ def test_preflight_push_combines_remote_and_pr_state(monkeypatch):
     assert got2["allowed"] is False and got2["reason"] == "pr_merged"
 
 
-# ===================== guarded_push 自动路径 =====================
 
 def test_guarded_push_blocks_before_git(monkeypatch):
     calls = []
@@ -507,7 +470,6 @@ def test_guarded_push_records_pushed_local_sha(monkeypatch):
 
     def _run(args, **kw):
         if "ls-remote" in args:
-            # 基线已在线 → 不触发补推，仅验证 recorded sha。
             return _R(0, "0" * 40 + "\trefs/heads/main\n")
         if "rev-parse" in args:
             return _R(0, "local-sha\n")
@@ -518,7 +480,6 @@ def test_guarded_push_records_pushed_local_sha(monkeypatch):
     assert bg.load_lease_state(REPO_KEY, BRANCH)["expected_remote_sha"] == "local-sha"
 
 
-# ===================== 两条自动推送路径集成 =====================
 
 def _make_worktree_repo(tmp_path, branch="feat/issue-42"):
     remote = tmp_path / "remote.git"
@@ -615,7 +576,6 @@ def test_direct_linked_push_path_uses_guard(tmp_path, monkeypatch):
 
 
 def test_lease_contention_message_contains_task_id(monkeypatch):
-    """AC1：租约 holder 含任务 ID 时，争用提示可定位到具体任务。"""
     import src.kernel.lock as lock
     monkeypatch.setattr(lock, "_holder", "host-task-A")
     first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_taskA")
@@ -636,7 +596,6 @@ def test_lease_contention_message_contains_task_id(monkeypatch):
 
 
 def test_same_task_id_across_workers_still_mutually_exclusive(monkeypatch):
-    """同一 task_id 调度的两个 worker 不得互相续期成功（holder 须含进程标识）。"""
     import src.kernel.lock as lock
     monkeypatch.setattr(lock, "_holder", "worker-A")
     first = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_shared")
@@ -649,6 +608,5 @@ def test_same_task_id_across_workers_still_mutually_exclusive(monkeypatch):
     assert second["reason"] == "branch_locked"
     assert second["holder"] == "t_shared:worker-A"
 
-    # 跨实例释放不应误删他人租约
     bg.release_branch_lease(REPO_KEY, BRANCH, task_id="t_shared")
     assert bg._peek_holder(bg.lease_key(REPO_KEY, BRANCH))[0] == "t_shared:worker-A"

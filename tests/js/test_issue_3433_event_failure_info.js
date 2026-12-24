@@ -1,12 +1,3 @@
-/*
- * Issue #3433 — 事件详情 failed 态透出结构化失败原因（源码级断言）
- *
- *   1. 读取 events.detail 返回的 failure_info，渲染原因 / 阶段 / 类型 / 引擎
- *   2. failed 详情页提供「重试」「联系人工」入口
- *   3. 事件序号支持一键复制
- *   4. 历史事件缺 failure_info 时展示降级提示
- *   5. zh/en locale 均包含新增文案
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

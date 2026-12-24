@@ -1,8 +1,3 @@
-"""Issue #6860：failed 终态需求的普通评论分型 + 自动恢复 / 人工提示回归。
-
-覆盖可重试分型、业务侧分型、failure_info 为空、cancelled 回归、bot 自回声回归，
-以及同节点 10 分钟防抖与 24h 自动恢复上限。
-"""
 import json
 import time
 

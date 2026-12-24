@@ -1,20 +1,3 @@
-"""os_adapter 跨平台抽象层测试。
-
-覆盖：
-- Windows/Linux 平台判定
-- venv 路径解析（Unix bin/python vs Windows Scripts/python.exe）
-- CLI 查找（which / find_cli / Windows .cmd/.exe 扩展）
-- 引擎 skill 目录（跨平台）
-- extra_skill_dirs（分隔符 ; vs :）
-- path_separator
-- bun_cache_dir（Unix 三级解析：GRAPE_BUN_CACHE_DIR / ~/.cache / Windows LOCALAPPDATA）
-- remap_cwd（Unix 不变 / Windows Unix→Windows 路径转换）
-- hostname（跨平台）
-- temp_dir
-- sandbox_supported（Windows False）
-- normalize_device_name
-- codearts_tasks_dir
-"""
 import os
 import sys
 from unittest.mock import patch, MagicMock
@@ -29,7 +12,6 @@ _is_win = sys.platform == "win32"
 
 @pytest.fixture(autouse=True)
 def _clear_config_dir_override(monkeypatch):
-    """宿主 GRAPE_WORKER_CONFIG_DIR（config_dir 的最高优先级 override）不得渗入用例。"""
     monkeypatch.delenv("GRAPE_WORKER_CONFIG_DIR", raising=False)
 
 
@@ -75,7 +57,6 @@ class TestWhich:
         assert os_adapter.which("nonexistent_cli_xyz") == ""
 
     def test_which_finds_python(self):
-        # python3 或 python 应该在 PATH 中
         for name in ("python3", "python"):
             path = os_adapter.which(name)
             if path:
@@ -85,7 +66,6 @@ class TestWhich:
     def test_which_windows_extensions(self):
         with patch.object(os_adapter, "_IS_WINDOWS", True):
             with patch("shutil.which") as mock_which:
-                # 模拟 Windows 上 opencode 不在 PATH 但 opencode.cmd 在
                 def side_effect(name):
                     if name == "opencode":
                         return None
@@ -114,8 +94,6 @@ class TestFindCli:
 
 class TestEngineSearchPaths:
     def test_unix_returns_local_bin_candidate(self):
-        # Linux 兜底语义：返回 ~/.local/bin/<cli> 候选（是否真实存在由 find_cli
-        # 的 isfile 判定，本函数不检查）——Windows 路径不得出现
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             paths = os_adapter.engine_search_paths("opencode")
         assert paths == [os.path.join(os.path.expanduser("~"), ".local", "bin", "opencode")]
@@ -124,17 +102,9 @@ class TestEngineSearchPaths:
         with patch.object(os_adapter, "_IS_WINDOWS", True):
             paths = os_adapter.engine_search_paths("opencode")
             assert isinstance(paths, list)
-            # 应包含路径（即使 LOCALAPPDATA 为空也会有元素）
             assert len(paths) >= 0
 
     def test_windows_aishell_desktop_cmd_entry(self):
-        """aishell-dsh 二期 Windows 对接：AI Shell 桌面安装的 CLI 启动器兜底。
-
-        aishell CLI 唯一形态是桌面安装内 resources/runtime/cli/bin/aishell.cmd
-        （ELECTRON_RUN_AS_NODE 启动器，无 aishell.exe）。find_cli("aishell")
-        （discover_backends 与 aishell_acp.stream_execute 的调用形态）在 PATH
-        查不到时必须经此条目命中——未启动过桌面的机器用户 PATH 无该目录。
-        """
         with patch.object(os_adapter, "_IS_WINDOWS", True), \
              patch.object(os_adapter, "_windows_registry_install_dirs", return_value=[]):
             paths = os_adapter.engine_search_paths("aishell")
@@ -142,20 +112,12 @@ class TestEngineSearchPaths:
             assert paths[0].lower().endswith("aishell.cmd")
             assert "AI Shell" in paths[0]
             assert os.path.join("resources", "runtime", "cli", "bin") in paths[0]
-            # find_cli 全链：PATH 落空 → 兜底路径存在即返回该 .cmd
-            # （须与上面同作用域：registry mock 退出后 Linux 会走 winreg import）
             with patch("src.domains.runtime.engine.os_adapter.which", return_value=""):
 
                 with patch("os.path.isfile", return_value=True):
                     assert os_adapter.find_cli("aishell") == paths[0]
 
     def test_windows_aishell_registry_fallback(self):
-        """AI Shell 装在非默认目录：经 Uninstall 注册表 InstallLocation 定位。
-
-        注册表枚举仅 Windows 可验（winreg 为平台模块，Linux 上无法 patch 出
-        真实键值遍历）；Windows 真机已实证（6a1b12ac-… InstallLocation 命中），
-        此处跳过以免 Linux CI 假失败。
-        """
         if not sys.platform.startswith("win"):
             pytest.skip("registry enumeration requires real Windows")
         custom = r"D:\Example\AI Shell"
@@ -165,12 +127,10 @@ class TestEngineSearchPaths:
                               return_value=[custom]) as mreg:
                 paths = os_adapter.engine_search_paths("aishell")
                 assert expected in paths
-                # 全链：默认路径不存在（isfile 仅对注册表候选为真）→ 命中注册表路径
                 with patch("src.domains.runtime.engine.os_adapter.which", return_value=""):
 
                     with patch("os.path.isfile", side_effect=lambda p: p == expected):
                         assert os_adapter.find_cli("aishell") == expected
-            # 注册表兜底只在 aishell 键上生效，其他引擎不查注册表
             with patch.object(os_adapter, "_windows_registry_install_dirs",
                               return_value=[custom]) as mreg2:
                 os_adapter.engine_search_paths("codex")
@@ -297,7 +257,6 @@ class TestOpencodeGetEnvBunCache:
                     with caplog.at_level(logging.WARNING, logger="src.domains.runtime.engine.opencode"):
                         env = rt.get_env()
         assert any("Operation not permitted" in r.message for r in caplog.records)
-        # makedirs 全部失败 → 不注入缓存变量，但 get_env 正常返回（不抛错）
         assert "BUN_RUNTIME_TRANSPILER_CACHE_PATH" not in env
         assert "DEVOPS_SKILLS_DIR" in env
 
@@ -350,7 +309,6 @@ class TestRemapCwd:
         with patch.object(os_adapter, "_IS_WINDOWS", True):
             with patch("os.path.expanduser", return_value=r"C:\Users\test"):
                 result = os_adapter.remap_cwd("/home/grape/chat/repo")
-                # Unix / 转换为 Windows os.sep
                 expected = os.path.join(r"C:\Users\test", "chat", "repo")
                 assert result == expected
 
@@ -439,12 +397,6 @@ class TestConfigDir:
 
 
 class TestConfigDirInstanceSplit:
-    """普通 worker 配置目录实例口径（--dir 隔离，M1′）。
-
-    判据与 install-worker.sh 写侧同源：默认目录（/opt/grape root、~/grape 非
-    root）走共享路径；自定义 --dir 且安装根带 VERSION → <install>/etc；
-    源码裸跑（无 VERSION）回落 ~/.grape。
-    """
 
     def _reset_env(self, monkeypatch, **env):
         for k in ("RUNTIME_INSTALL_DIR", "RUNTIME_ROOT_MODE", "GRAPE_WORKER_CONFIG_DIR"):
@@ -460,8 +412,6 @@ class TestConfigDirInstanceSplit:
         assert os_adapter.config_dir() == os.path.join(str(install), "etc")
 
     def test_default_root_dir_keeps_shared_config_dir(self, monkeypatch):
-        # 跨平台构造默认目录：Unix root=/opt/grape；Windows 家目录 grape
-        # （实现侧 _legacy_default_root_install 同口径）。
         default = os_adapter._legacy_default_root_install()
         self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=default, RUNTIME_ROOT_MODE="1")
         if os_adapter.is_windows():
@@ -470,16 +420,11 @@ class TestConfigDirInstanceSplit:
             assert os_adapter.config_dir() == "/etc/grape"
 
     def test_default_user_dir_keeps_home_grape(self, monkeypatch):
-        # 非 root 形态显式注入（不依赖运行测试的账号：root 跑 pytest 时 ~/grape
-        # 也必须按非 root 默认目录判共享 ~/.grape，不得误判为自定义目录）。
         monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: False)
         self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=os.path.expanduser("~/grape"))
         assert os_adapter.config_dir() == os.path.join(os.path.expanduser("~"), ".grape")
 
     def test_root_execution_with_user_default_dir_is_custom(self, monkeypatch):
-        # 跨形态：root + --dir $HOME/grape（带 VERSION）→ 写侧 ROOT_MODE 判
-        # $INSTALL_DIR != /opt/grape → CFG_DIR=<install>/etc；读侧同口径返回
-        # <install>/etc，读写相等（不再跨形态并集判共享）。
         monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: True)
         home_grape = os.path.join(os.path.expanduser("~"), "grape")
         monkeypatch.setattr(os.path, "isfile", lambda p: p.endswith("VERSION"))
@@ -487,17 +432,14 @@ class TestConfigDirInstanceSplit:
         assert os_adapter.config_dir() == os.path.join(home_grape, "etc")
 
     def test_non_root_with_root_default_dir_is_custom(self, monkeypatch):
-        # 跨形态：非 root + --dir /opt/grape（带 VERSION）→ 写侧 _DEFAULT_DIR=
-        # $HOME/grape → CFG_DIR=/opt/grape/etc；读侧返回同值，读写相等。
         if os_adapter.is_windows():
-            return  # Windows 无 root 形态（默认目录恒家目录 grape）
+            return
         monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: False)
         monkeypatch.setattr(os.path, "isfile", lambda p: p.endswith("VERSION"))
         self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR="/opt/grape")
         assert os_adapter.config_dir() == "/opt/grape/etc"
 
     def test_bare_run_without_version_falls_back_home(self, monkeypatch, tmp_path):
-        # 源码裸跑：安装根（临时目录）无 VERSION → 不进实例口径，回落 ~/.grape
         bare = tmp_path / "checkout"
         bare.mkdir()
         self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=str(bare))

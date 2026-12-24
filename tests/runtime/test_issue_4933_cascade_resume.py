@@ -1,12 +1,3 @@
-"""Issue #4933：report_missing 级联取消 → 重派/自报可自动恢复全链路回归。
-
-覆盖验收标准：
-- 系统补偿级联取消的任务带 ``resume-from-cascade`` 标记，且不即时撤销 tk_；
-- 重派/自报时把 cancelled 任务纠正为可执行态并**强制换发新 session token**；
-- 用户主动取消（无标记）不被自动复活；
-- Issue 已 cancelled 但上游真实交付已落盘时，a2a/自报判定为可恢复；
-- 同 worker 关联链（同一 issue_session_id）的跨单写入获得隐式授权。
-"""
 import json
 import os
 import uuid
@@ -120,12 +111,10 @@ def test_cascade_cancel_marks_marker_and_keeps_token():
     update_task_status(tid, "cancelled", cascade_trigger="sweeper")
     assert _status(tid) == "cancelled"
     assert any(e.get("error_code") == "CASCADE_RESUME_AVAILABLE" for e in _errors(tid))
-    # 级联取消不是用户主动收敛，tk_ 不即时撤销，retry 进程仍可自报
     assert verify_session_token(old_tok) is not None
 
 
 def test_sweeper_user_termination_is_not_marked_resumable():
-    """Issue #4933 复审回归：反向回收的「用户终止」不得被写成可复活标记。"""
     from src.domains.runtime.engine.service import update_task_status
     tid, _ = _enqueue()
     seq = _seed_event(status="running")
@@ -133,14 +122,12 @@ def test_sweeper_user_termination_is_not_marked_resumable():
     with db_lock:
         db.cursor().execute("UPDATE agent_tasks SET status='running' WHERE id=?", (tid,))
         db.commit()
-    # 即使事件被级联成 report_missing 文案，cancel_origin=user 仍禁止写标记
     update_task_status(tid, "cancelled", cascade_trigger="sweeper", cancel_origin="user")
     assert _status(tid) == "cancelled"
     assert not any(e.get("error_code") == "CASCADE_RESUME_AVAILABLE" for e in _errors(tid))
 
 
 def test_redispatch_marker_only_from_marked_cancelled_task():
-    """Issue #4933 复审回归：仅带标记的旧任务才向重派新任务传播标记。"""
     from src.domains.runtime.engine import cascade_resume as cr
     tid, _ = _enqueue()
     _set_status(tid, "cancelled")

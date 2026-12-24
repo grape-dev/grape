@@ -1,15 +1,3 @@
-/*
- * Issue #446 — 部署链接 XSS 防护（源码级断言）
- *
- * 迁移说明（2026-11-11）：原测试在沙箱里跑 legacy issues.js 的 _renderDeployLink；
- * Vue 迁移后部署链接改为模板属性绑定（:href），不再是字符串拼接 innerHTML，
- * 注入面天然消失。本用例改为结构 + 校验双端断言：
- *   1. 模板用 :href="deployUrl" 属性绑定（不做字符串拼接渲染）
- *   2. 部署链接不进入 v-html 渲染路径
- *   3. 前端保存时校验 http(s):// 前缀（saveDeployUrl）
- *   4. 后端 _validate_deploy_url 校验前缀 + 长度上限（双端防护）
- *   5. esc() 转义函数仍在（v-html 列表路径继续依赖它）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

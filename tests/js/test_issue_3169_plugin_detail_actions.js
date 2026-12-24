@@ -1,15 +1,3 @@
-/*
- * Issue #3169 — 插件市场 · Slice 2：详情页 + 点赞切换 + 版本族/回滚 + 安装（源码级断言）
- *
- * Seam（用户可见行为 → !1666 契约实查口径）：
- *   1. 卡片点击 → 详情页：GET /api/plugins/by-id/{id}（含 manifest 展示）
- *   2. 点赞双向切换：POST /api/plugins/{plugin_id}/like —— ⚠️ 契约实查路径无 by-id
- *      （Issue 原文笔误已纠正），liked/like_count 回写
- *   3. 版本族：GET /api/plugins/by-id/{id}/versions；生效版本切换 POST /api/plugins/by-id/{id}/rollback
- *   4. 安装：POST /api/plugins/install（body=manifest 清单透传）；已安装清单 GET /api/plugins/installed；
- *      卸载 DELETE /api/plugins/{name}
- *   5. 详情抽屉关闭回列表（closeDetail 复位列表态；#3355 抽屉化后不再使用 hash）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -77,7 +65,6 @@ check('已安装契约：GET /api/plugins/installed?repo=；卸载 DELETE /api/p
 });
 
 check('详情返回：#3355 抽屉化后关闭仅复位抽屉态（列表保持，不再整页跳转/改 hash）', function () {
-  // #3355：详情由整页替换改为右侧抽屉——backToList 语义被 closeDetail 取代
   const b = bodyAfter("function closeDetail(");
   assert.ok(/detail\.value = null/.test(b), '应清空详情状态');
   assert.ok(!/loadPlugins\(\)/.test(b), '关闭抽屉不得重拉列表');

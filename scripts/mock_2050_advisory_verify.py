@@ -1,15 +1,3 @@
-"""#2050 交接「场景序推导只告警不派发」改动 —— mock 数据功能验证 + 性能基准。
-
-设计口径（不碰远端、不压生产）：
-- 真实函数：patrol.detect_broken_chains / patrol_compensate.compensate_finding /
-  pipeline_status.compute_stall_state / patrol.resolve_handoff_target。
-- 真实 SQL：sqlite 内存库，建表用 src/api/db_setup.py 的原 DDL（列/索引与线上同构）。
-- 只打桩网络：DispatchHandler 换成记录器（任何派发尝试都会被记下来，用于证伪）。
-
-跑法：
-    .venv/bin/python scripts/mock_2050_advisory_verify.py            # 功能 + 性能
-    .venv/bin/python scripts/mock_2050_advisory_verify.py --perf    # 只跑性能
-"""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +20,6 @@ NODES = [{"id": "vod", "next": "issue"}, {"id": "issue", "next": "coding"},
 REPO = "gitcode:mock/owner-repo"
 
 
-# ====== 1. 内存库：原 DDL + 原索引 ======
 
 def build_db() -> tuple[sqlite3.Connection, threading.RLock]:
     from src.api import db_setup as ds
@@ -43,7 +30,6 @@ def build_db() -> tuple[sqlite3.Connection, threading.RLock]:
                 ds._ISSUE_STATE_DDL, ds._AGENT_TASKS_DDL, ds._PATROL_FINDINGS_DDL,
                 ds._META_TABLE_DDL, ds._PIPELINE_SCENE_DDL):
         con.execute(ddl)
-    # 与 db_setup 初始化段同款索引（判据查询依赖这些索引）
     for sql in ("CREATE INDEX IF NOT EXISTS idx_events_repo_issue ON events(repo_key, issue_id)",
                 "CREATE INDEX IF NOT EXISTS idx_events_status ON events(status)",
                 "CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status)",
@@ -58,7 +44,6 @@ def build_db() -> tuple[sqlite3.Connection, threading.RLock]:
             break
         except Exception:
             continue
-    # issue 表在现网由迁移补列（stage/scene_id），DDL 常量里还没有——同构补上
     for col in ("stage TEXT DEFAULT ''", "scene_id TEXT DEFAULT ''"):
         try:
             con.execute(f"ALTER TABLE issue ADD COLUMN {col}")
@@ -72,7 +57,6 @@ def build_db() -> tuple[sqlite3.Connection, threading.RLock]:
 
 
 def patch_runtime(con, lock):
-    """把 session_manager 的 db/db_lock 换成内存库（先于业务模块导入）。"""
     import src.session_manager as sm
     sm.db = con
     sm.db_lock = lock
@@ -87,14 +71,12 @@ def _iso(minutes_ago: float) -> str:
         "%Y-%m-%dT%H:%M:%S")
 
 
-# ====== 2. 造数 ======
 
 def seed_issue(con, num: int, *, stage: str = "coding", status: str = "processing",
                text: str = "", minutes_ago: float = 30.0,
                segment_agents=("vod", "issue", "coding"),
                newer_after: str = "", admin_after: bool = False,
                structured_ref: int | None = None, agent_type: str = "coding") -> tuple[str, int]:
-    """造一条 Issue + 历史段 + 一条 completed 任务；返回 (task_id, source_seq)。"""
     issue_id = f"#{num}"
     con.execute("INSERT INTO issue (repo_key, issue_number, title, status, stage, scene_id, "
                 "user_id, assignee) VALUES (?, ?, ?, ?, ?, ?, 0, 'mock-assignee')",
@@ -132,7 +114,6 @@ def seed_issue(con, num: int, *, stage: str = "coding", status: str = "processin
 
 
 def seed_scale(con, n: int):
-    """万人级背景数据：n 条 Issue × 6 段 a2a_event + 1 条 admin_action + completed 任务。"""
     con.execute("DELETE FROM events")
     con.execute("DELETE FROM agent_tasks")
     con.execute("DELETE FROM issue")
@@ -169,10 +150,8 @@ def seed_scale(con, n: int):
     con.commit()
 
 
-# ====== 3. 功能验证 ======
 
 class DispatchSpy:
-    """替换 DispatchHandler：只记录不派发（证伪「有没有真的去派人」）。"""
     calls: list = []
 
     async def handle(self, ctx):
@@ -190,7 +169,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     def check(name, cond, detail=""):
         results.append((name, bool(cond), detail))
 
-    # --- 场景 1：末段完成 / 空文本 / 场景可推导 → 只告警不派发
     tid, seq = seed_issue(con, 1001, text="", segment_agents=("vod", "issue", "coding"))
     DispatchSpy.calls = []
     findings = p.detect_broken_chains("", known=set())
@@ -218,7 +196,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     check("场景1 建议目标 qa 保留在 action_meta 供人工确认", "qa" in (row[1] or ""), row[1] or "")
     check("场景1 派发零次（DispatchHandler 未被调用）", DispatchSpy.calls == [], str(DispatchSpy.calls))
 
-    # --- 场景 2：agent 已声明目标（结构化 next_step）→ 仍可补发
     tid2, _ = seed_issue(con, 1002, text=json.dumps({"next_step": "a2a-qa", "conclusion": "done"}),
                          segment_agents=("vod", "issue", "coding"))
     ctx = pc.CompensateContext(finding_id="f-scene2", task_id=tid2, repo_key=REPO,
@@ -227,7 +204,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     check("场景2 文本已声明目标 → 终检放行（照旧可补发）",
           ok is True and ctx.target_agent == "qa", f"ok={ok} target={ctx.target_agent}")
 
-    # --- 场景 3：结构化 handoff 引用源段 seq → 不报（已交棒）
     tid3, seq3 = seed_issue(con, 1003, text="", segment_agents=("vod", "issue", "coding"))
     seed_issue(con, 1004, text="", segment_agents=("vod", "issue", "coding"), newer_after="qa")
     con.execute("INSERT INTO events (repo_key, event_type, issue_id, agent_type, status, payload, "
@@ -241,7 +217,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
           not [f for f in findings if f["task_id"] == "task-1004"],
           str([f["task_id"] for f in findings]))
 
-    # --- 场景 5：审计事件（admin_action）不算新段 → 仍要报
     con.execute("DELETE FROM events WHERE issue_id='#1003' AND agent_type='qa'")
     con.commit()
     tid5, _ = seed_issue(con, 1005, text="", segment_agents=("vod", "issue", "coding"),
@@ -250,14 +225,12 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     check("场景5 admin_action 不抑制停滞检测 → #1005 仍报",
           any(f["task_id"] == tid5 for f in findings), str([f["task_id"] for f in findings]))
 
-    # --- 场景 6：awaiting_input 暂停态 → 不报
     tid6, _ = seed_issue(con, 1006, text="", status="awaiting_input",
                          segment_agents=("vod", "issue", "coding"))
     findings = p.detect_broken_chains("", known=set())
     check("场景6 awaiting_input → 不报（等用户，不自动补）",
           not any(f["task_id"] == tid6 for f in findings), str([f["task_id"] for f in findings]))
 
-    # --- 场景 7：场景推导不出来（stage=done）→ 不派发，落 target_unresolvable
     tid7, _ = seed_issue(con, 1007, text="", stage="ghost",
                          segment_agents=("vod", "issue", "ghost"), agent_type="ghost")
     findings = p.detect_broken_chains("", known=set())
@@ -278,7 +251,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     else:
         check("场景7 推导不出目标 → 亦不进入派发", True, "no finding（终态口径）")
 
-    # --- 场景 8：停滞徽标（看板纯函数）
     ev = [{"seq": 1, "status": "completed", "agent_type": "coding", "event_type": "a2a_event",
            "created_at": _iso(30), "completed_at": _iso(30)}]
     st = ps.compute_stall_state(ev, "coding", "processing", confirm_minutes=10)
@@ -287,7 +259,6 @@ def run_functional(con, lock) -> list[tuple[str, bool, str]]:
     return results
 
 
-# ====== 4. 性能基准 ======
 
 def _timed(fn, repeat=1):
     t0 = time.perf_counter()
@@ -306,7 +277,6 @@ def run_perf(con, lock) -> dict:
 
     out = {}
 
-    # --- 单函数成本（1 万 Issue 库上，逐条计时）
     seed_scale(con, 200)
     issue = "#100001"
     task = "task-100001"
@@ -344,7 +314,6 @@ def run_perf(con, lock) -> dict:
     con.commit()
     out["unit"] = per
 
-    # --- 整轮巡检：规模阶梯
     ladder = []
     for n in (200, 1000, 3000):
         seed_scale(con, n)
@@ -355,7 +324,6 @@ def run_perf(con, lock) -> dict:
                        "sql_per_candidate": round(sql_count["n"] / n, 2)})
     out["scan_ladder"] = ladder
 
-    # --- A/B：本批 #2050 判据（结构化 handoff + 无新段 + 场景推导）相对旧口径的增量
     seed_scale(con, 3000)
     sql_count["n"] = 0
     dt_new, f_new = _timed(lambda: p.detect_broken_chains("", known=set()))
@@ -371,7 +339,6 @@ def run_perf(con, lock) -> dict:
                  "delta_sql_per_candidate": round((sql_new - sql_old) / 3000, 2),
                  "delta_pct": round((dt_new - dt_old) / dt_old * 100, 1) if dt_old else 0}
 
-    # --- MySQL 网络口径投影：每 SQL 一次往返（持 db_lock 全程）
     per_cand_sql = sql_new / 3000
     out["mysql_projection"] = {
         "sql_per_candidate": round(per_cand_sql, 2),
@@ -410,7 +377,6 @@ def main():
             print(f"  {row['issues']:5d} issues → {row['seconds']}s  "
                   f"({per_issue:.2f} ms/issue) findings={row['findings']} "
                   f"SQL/轮={row['sql_per_cycle']} (每候选 {row['sql_per_candidate']})")
-        # 线性外推到 1 万 / 3 万 Issue
         last = perf["scan_ladder"][-1]
         per_issue = last["seconds"] / last["issues"]
         for target in (10000, 30000):

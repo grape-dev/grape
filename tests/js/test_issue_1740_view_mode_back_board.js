@@ -1,12 +1,3 @@
-/**
- * Issue #1740：需求中心「视图模式持久化 + 详情返回看板」回归测试（Vue 版）
- *
- * 合入 arch-weekly-11 时从 tests/api/js 的同名旧测试移植：原来 vm 沙箱执行
- * src/api/static/js/pages/issues.js（该文件已随 Vue 迁移删除），改为对
- * IssuesView.vue 做源码级断言 —— 覆盖 T1/T2/T3/T4/T5/T7。
- *
- * 运行：node tests/js/test_issue_1740_view_mode_back_board.js
- */
 'use strict';
 
 const test = require('node:test');
@@ -40,7 +31,6 @@ test('T1 视图模式从 localStorage 初始化，非法值回退 mine', () => {
   assert.match(body, /resolveViewMode\(/, 'loadViewMode 未走取值归一函数');
   assert.match(body, /return 'mine'/, '缺失缓存值没有回退 mine');
   assert.match(SRC, /const viewMode = ref\(loadViewMode\(\)\)/, 'viewMode 未从 loadViewMode 初始化');
-  // 合法值校验在 lib/repo-scope.js 的 resolveViewMode 内（Issue #6879 收敛入口），行为级验证。
   const MODE = require(path.join(
     ROOT, 'src/api/frontend/app/src/lib/repo-scope.js')).resolveViewMode;
   assert.strictEqual(MODE('mine', '', 'a/b'), 'mine');
@@ -60,7 +50,6 @@ test('T2 切换视图模式写入 localStorage（仅合法值）', () => {
 test('T3/T4 详情返回走缓存渲染 + merge 校准（不走全局重载）', () => {
   assert.match(SRC, /loadBoardAll\(\{ merge: true \}\)/, '看板返回缺少 merge:true 校准');
   assert.match(SRC, /loadTasks\(\{ merge: true \}\)/, '列表返回缺少 merge:true 校准');
-  // merge 路径必须由返回路径触发，且不能退化成全量 loadTasks()
   assert.match(SRC, /boardPagedView\.value\) loadBoardAll\(\{ merge: true \}\)/, '看板分支判断缺失');
 });
 

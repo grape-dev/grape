@@ -1,9 +1,3 @@
-/*
- * Issue #3395 — 切片C：scene-market / skills 页内「插件」Tab 显隐
- *
- * Seam：SceneMarket.vue 一级 Tab（场景 / 技能 / 插件）第三个「🧩 插件」在
- * flag=0 时用 v-if 不渲染（不是 display:none），前两个 Tab 不受影响。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -32,7 +26,6 @@ check('SceneMarket 从统一 helper 读取开关（不自行解析 env/cookie）
 check('插件 Tab 带 v-if="showPlugins"（flag=0 不渲染）', function () {
   const i = tpl.indexOf('🧩');
   assert.ok(i >= 0, '模板应存在插件 Tab');
-  // 取包含该 Tab 的整个 <a ...> 开标签
   const start = tpl.lastIndexOf('<a', i);
   const openTagEnd = tpl.indexOf('>', i);
   const openTag = tpl.slice(start, openTagEnd + 1);

@@ -1,15 +1,3 @@
-"""Issue #3897 C 组（B）：webhook 验签拒绝必须带可定位上下文（token 指纹，无明文）。
-
-现场：`grape-event` 反复 `Webhook rejected: token mismatch for repo=grape-dev/grape`
-（30 分钟抽样 30/200），nginx 侧 401/403 高企。原日志只有 repo，运维无法判断是
-「平台端 Secret 与 Grape 端配置不同」还是「请求根本没带 token」——只能两边猜。
-
-契约：
-  1. 拒绝日志带两端指纹（sha256 前缀，不可逆）与来源 IP——Issue #3750 起字段名
-     改为 `expected_fp=`（期望）/ `token_fp=`（实收），值口径与不可逆性不变；
-  2. 任何情况下不得输出明文 token；
-  3. 校验语义不变（403 拒绝、不调度流水线）。
-"""
 import json
 
 import pytest

@@ -1,4 +1,3 @@
-"""security_rotation.scheduler — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import os
@@ -47,14 +46,13 @@ def _scheduler_interval_seconds(config_path, fixed_interval) -> float:
 
 
 def _scheduler_cycle(config_path) -> None:
-    """单轮：仅当全局+某域 enabled 且该域有 config 池时调用 run_due_rotations。"""
     path = _resolve_config_path(config_path)
     try:
         cfg, exists = _hooks.read_config(path)
         if not exists:
             return
         policy = _parse_rotation_policy(cfg)
-    except Exception as e:  # noqa: BLE001 - 调度线程不得因配置错误退出
+    except Exception as e:
         log.warning(f"security rotation scheduler: config check skipped: {e}")
         return
     if not policy["enabled"]:
@@ -77,7 +75,7 @@ def _scheduler_cycle(config_path) -> None:
         if block is None:
             continue
         if not isinstance(block, dict):
-            should_run = True  # 让 run_due 记录/暴露配置错误
+            should_run = True
             continue
         raw = block.get("secret_keys")
         if isinstance(raw, str) and raw.strip():
@@ -102,7 +100,7 @@ def _scheduler_cycle(config_path) -> None:
                 log.info(
                     "security rotation scheduler: pending stage waiting propagation: "
                     + ",".join(sorted(pending)))
-    except Exception as e:  # noqa: BLE001 - 单轮失败只告警，下一轮重试
+    except Exception as e:
         log.warning(f"security rotation scheduler: run_due_rotations failed: {e}")
 
 
@@ -110,7 +108,7 @@ def _scheduler_loop(stop_event: threading.Event, config_path, fixed_interval) ->
     while not stop_event.is_set():
         try:
             _scheduler_cycle(config_path)
-        except Exception as e:  # noqa: BLE001 - 线程兜底，不因单轮异常退出
+        except Exception as e:
             log.warning(f"security rotation scheduler cycle failed: {e}")
         interval = _scheduler_interval_seconds(config_path, fixed_interval)
         if stop_event.wait(interval):
@@ -118,7 +116,6 @@ def _scheduler_loop(stop_event: threading.Event, config_path, fixed_interval) ->
 
 
 def start_rotation_scheduler(config_path=None, interval_seconds=None) -> bool:
-    """幂等启动后台轮换线程；返回 True=本次新启动，False=已在运行。"""
     global _scheduler_thread, _scheduler_stop_event
     with _scheduler_lock:
         if _scheduler_thread is not None and _scheduler_thread.is_alive():
@@ -138,7 +135,6 @@ def start_rotation_scheduler(config_path=None, interval_seconds=None) -> bool:
 
 def stop_rotation_scheduler(
         timeout: float = _DEFAULT_STOP_TIMEOUT_SECONDS) -> bool:
-    """幂等停止后台轮换线程；返回 True=本次确实停止了运行中的线程。"""
     global _scheduler_thread, _scheduler_stop_event
     with _scheduler_lock:
         thread = _scheduler_thread

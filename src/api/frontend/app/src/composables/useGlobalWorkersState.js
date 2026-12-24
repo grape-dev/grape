@@ -1,8 +1,3 @@
-// Global Workers 列表状态：列表数据、加载/错误、分页与筛选。
-//
-// 只承载「服务端列表 + 本地筛选/分页」这部分状态；页面上的动作函数（scan /
-// probe / publish / worker 生命周期）仍留在 AdminGlobalWorkersTabs.vue，避免把
-// 门禁（providerActionReady / providerActionTip）的调用点搬离静态守卫的检查范围。
 import { computed, ref, watch } from 'vue'
 
 export function useGlobalWorkersState({
@@ -17,10 +12,6 @@ export function useGlobalWorkersState({
   const workers = ref([])
   const loading = ref(false)
   const error = ref('')
-  // Independent list-load error: the page renders an inline error state with a
-  // retry action instead of masquerading a 500 as "no data" (UX audit P1-7).
-  // Action errors keep using `error` (toast), so a failed save never blanks the
-  // list UI.
   const loadError = ref('')
 
   const pageSize = ref(10)
@@ -55,7 +46,6 @@ export function useGlobalWorkersState({
       if (providerPlatformFilter.value && String(p.platform || '') !== providerPlatformFilter.value) {
         return false
       }
-      // 待修复（凭据悬空）独立成桶：既不算启用，也不算普通的「已禁用」。
       const refState = String(p.credential_ref_state || '')
       if (providerStatusFilter.value === 'missing') return refState === 'missing'
       if (providerStatusFilter.value === 'enabled' && (!p.enabled || refState === 'missing')) {
@@ -219,7 +209,6 @@ export function useGlobalWorkersState({
     }
   }
 
-  // 周期刷新只更新 provider/executor 字段：不动搜索、分页、表单、路由与 selected 身份。
   let refreshInFlight = false
   async function refresh() {
     if (refreshInFlight) return
@@ -238,7 +227,6 @@ export function useGlobalWorkersState({
         sandboxProvider.value = rows.find((p) => p.provider_id === sid) || sandboxProvider.value
       }
     } catch (e) {
-      // 周期刷新失败保留旧值，不打断页面（下一次 tick 再试）。
     } finally {
       refreshInFlight = false
     }

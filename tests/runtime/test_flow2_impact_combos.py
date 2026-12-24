@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Flow2 D-b 影响面验证：跨 PR 交互组合（模拟数据，内存 DB/临时目录，不碰真实平台）。
-
-组合矩阵（合并面新增的交互，均复用各自测试文件的既有 fixture/工厂与断言风格）：
-1. 自循环链交互：#4965 bypass 收窄(仅评论族) × #5365 评论过滤 × #5325 单源常量
-2. a2a 派发三层守卫：#5379 自事件排除 × #5357 生命周期失败码 × #5339 去重可读体
-3. 基线哨兵×归因：#5325 local-* 豁免 × #5380 阶段异常归因
-4. 认领宽限×引擎空闲：#5360
-5. 附件链端到端：#5347 URL 统一 × #5316 评论附件转存
-"""
 import asyncio
 import json
 import os
@@ -21,9 +11,6 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# ==========================================================================
-# 组合 1：自循环链交互（fixture 同 tests/runtime/test_issue_5365_comment_loop_pipeline.py）
-# ==========================================================================
 _PATCH_DB_MODULES = (
     "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
     "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
@@ -116,7 +103,6 @@ class TestCombo1SelfLoopChain:
     def test_50_agent_self_receipts_filtered_and_deep_chain_terminated(self, env_c1):
         _clean_c1()
         _seed_issue_c1()
-        # 50 条 Agent 自回执评论（[<Role> Agent] 前缀，非 bot 账号）
         for i in range(50):
             _run_c1(f"[Coding Agent] 回执 #{i} 已完成实现，请审查。",
                     username=f"agentuser{i % 7}", cid=91001 + i)
@@ -128,13 +114,11 @@ class TestCombo1SelfLoopChain:
                 "SELECT COUNT(*) FROM events WHERE repo_key LIKE 'gitcode:test/flow2c1%'").fetchone()[0]
         assert n_events == 0, f"自回执不得建派发事件，实际 {n_events}"
 
-        # 嵌套 parent 评论链（loop_depth 递增超阈值）
         res = _run_c1("继续处理这条回执", username="realuser", cid=91099,
                       extra_oa={"loop_depth": 3, "parent_comment_id": "91098"})
         assert res.get("skipped") == "comment_loop_exceeded", res
         assert "comment_loop_exceeded" in _skips_c1()
 
-        # 单源常量一致性（#5325）：event_scope 与 self_loop_guard 同源
         from src.kernel import event_scope
         from src.kernel import self_loop_guard as slg
         import src.domains.runtime.pipeline.event_pipeline as epl
@@ -145,14 +129,10 @@ class TestCombo1SelfLoopChain:
         assert epl._COMMENT_EVENT_TYPES is slg.COMMENT_EVENT_TYPES
 
     def test_status_change_family_blocked_bypass_not_extended(self, env_c1):
-        """#4965 bypass 收窄（仅评论族）：状态变更族仍被拦，bypass 不放行。"""
         _clean_c1()
         from src.domains.runtime.pipeline import event_pipeline as epl
 
-        # 决策级：评论族 + bypass 放行；状态变更族 + bypass 仍拦
-        # 构造注：#4965 bypass 坐标须与被放行事件同一 event_type（一次性坐标），
-        # 放行侧用评论族坐标，收窄侧用状态变更族坐标。
-        bypass_comment = {  # 评论族重放坐标（授权标记：同 repo + 同 event_type）
+        bypass_comment = {
             "repo_key": RK, "event_type": "issue_comment",
             "issue_id": f"#{NUM}", "provider": "gitcode",
             "content_type": "note", "content_id": "91001",
@@ -164,14 +144,12 @@ class TestCombo1SelfLoopChain:
         assert epl._self_loop_clear_bypass_allows(
             {"_self_loop_clear_bypass": bypass_comment}, RK, "issue_comment") is True
         assert epl._should_skip_self_loop("issue_closed", True) is True
-        # 收窄点：仅评论族命中 bypass；状态变更族即便带坐标也不走 bypass 分支
         guarded = (epl._should_skip_self_loop("issue_closed", True)
                    and not ("issue_closed" in epl._COMMENT_EVENT_TYPES
                             and epl._self_loop_clear_bypass_allows(
                                 {"_self_loop_clear_bypass": bypass}, RK, "issue_closed")))
         assert guarded is True, "状态变更族不得被 bypass 放行"
 
-        # 行为级：bot 状态变更事件留痕（run_pipeline 前置守卫同口径）
         import src.kernel.session_manager as _sm
         with _sm.db_lock:
             _sm.db.execute(
@@ -186,18 +164,11 @@ class TestCombo1SelfLoopChain:
         assert info.get("reason") == "self_loop"
 
 
-# ==========================================================================
-# 组合 2：a2a 派发三层守卫（fixture 同 tests/runtime/_a2a_guard_support.py）
-# ==========================================================================
-from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY  # noqa: E402
+from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 
 
 class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
 
-    # P1-3（平台 Critical）：A2AGuardTestBase._clean 不清 issue 表，
-    # 前序用例（如 layer2 种下 issue #5 completed/issue_closed）会泄漏到
-    # layer3 派发 → 撞 issue_closed 早退而非 409 去重。每用例前后清 issue 行，
-    # 各用例自行重种所需状态（测试侧隔离，不动产品代码）。
     def _purge_issues(self):
         with db_lock:
             c = db.cursor()
@@ -234,7 +205,6 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
             status="running", result="coding 修复中")
 
     def test_layer1_self_running_dispatch_allowed(self, monkeypatch):
-        """#5379：coding 自身 running 时向 qa 派发应被允许（自事件排除）。"""
         from src.domains.runtime.engine import repogit
         monkeypatch.setattr(repogit, "resolve_pr_head_from_api", lambda *a, **k: {
             "sha": "708c1760aa11bb22cc33dd44ee55ff6677889900",
@@ -251,7 +221,6 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
         assert data.get("skipped") != "cross_channel_active", data
 
     def test_layer2_issue_closed_dispatch_rejected(self):
-        """#5357：issue closed 派发应 A2A_ISSUE_CLOSED，不再建任务。"""
         from src.kernel.repo_key import A2A_ISSUE_CLOSED
         with db_lock:
             c = db.cursor()
@@ -262,7 +231,7 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
                 "'completed', 'issue_closed')", (REPO_KEY,))
             db.commit()
         client = self._setup()
-        with db_lock:  # _setup 会清 issue，补种 closed issue
+        with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=5", (REPO_KEY,))
             c.execute(
@@ -279,7 +248,6 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
         assert self._events_for("qa") == [], "关闭 Issue 不得创建新任务"
 
     def test_layer3_duplicate_dispatch_409_with_suggestions(self):
-        """#5339：同 issue+agent 重复派发 → 409 + suggested_actions。"""
         from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)
@@ -300,24 +268,19 @@ class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
         assert {"queue", "allow_queue", "idempotency_key"} <= actions, actions
 
 
-# ==========================================================================
-# 组合 3：基线哨兵 × 阶段归因
-# ==========================================================================
 class TestCombo3BaselineSentinelAttribution:
 
     def test_local_sentinel_no_mismatch_and_workspace_attribution(self, monkeypatch, tmp_path):
         from src.domains.runtime.engine import repogit
         from src.domains.runtime.agents import failure_info as fi
 
-        # local-xxx 哨兵工作区：命中哨兵不做 SHA 比对、不抛 MISMATCH
         monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: (_ for _ in ()).throw(
             AssertionError("哨兵分支不得执行 git 比对")))
         repogit._write_workspace_marker(str(tmp_path), "9102", "coding", baseline="weekly-mys")
         repogit._validate_issue_baseline(
             str(tmp_path), "9102", "coding", "local-flow2", requested="local-flow2",
-            repo_key="gitcode:test/flow2c3", strict_override=True)  # 不得抛错
+            repo_key="gitcode:test/flow2c3", strict_override=True)
 
-        # 真实基线失配文本 → #5380 归因为 WorkspaceSetupError + phase=workspace
         msg = ("workspace baseline mismatch: issue=#9102 path=/tmp/wt "
                "expected_baseline=weekly-mys actual_head=abc ahead=1 behind=1 "
                "reason=diverged recovery_endpoint=/api/workspace/reset")
@@ -325,16 +288,12 @@ class TestCombo3BaselineSentinelAttribution:
         assert info["error_type"] == fi.WORKSPACE_SETUP_ERROR, info
         assert info["phase"] == fi.WORKSPACE_PHASE, info
         assert fi.classify_root_cause(info) == "workspace", info
-        # 哨兵识别（#5325）
         assert repogit.is_local_baseline_sentinel("local-flow2")
         assert not repogit.is_local_baseline_sentinel("weekly-mys")
 
 
-# ==========================================================================
-# 组合 4：认领宽限 × 引擎空闲（fixture 同 tests/runtime/test_issue_5360_unclaimed_grace.py）
-# ==========================================================================
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from datetime import datetime, timedelta, timezone  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from datetime import datetime, timedelta, timezone
 
 EVT_BASE = 91100
 
@@ -424,9 +383,6 @@ class TestCombo4ClaimGraceIdleEngine:
         assert got and got["id"] == "t_flow2c4_claim", got
 
 
-# ==========================================================================
-# 组合 5：附件链端到端（fixture 同 5316/5347 测试）
-# ==========================================================================
 MD = "https://gitcode.com/user-attachments/files/11461441/spec.md"
 
 
@@ -443,10 +399,6 @@ class TestCombo5AttachmentChain:
         monkeypatch.setattr("src.domains.mgmt.public.get_browser_callback_url",
                             lambda: BASE)
 
-        # ① 评论带 user-attachments 链接 → 转存（#5316 工厂）
-        # 构造注：src.domains.runtime.issues_center 与 src.domains.runtime.issues_center 是同一
-        # 模块对象，fake _attach_save/_attach_list 必须收窄作用域到 ① 段，
-        # 否则泄漏到 ②③ 段（本地归档/回读/302 全被 mock 吞掉 → 列表恒空）。
         import src.domains.runtime.issues_center as dic
         with monkeypatch.context() as mp:
             mp.setattr("src.domains.mgmt.public.get_gitcode_token",
@@ -473,19 +425,16 @@ class TestCombo5AttachmentChain:
         assert len(r["ok"]) == 1 and r["ok"][0]["url"].endswith(r["ok"][0]["filename"])
         assert saved and saved[0][1] == b"# spec"
 
-        # ② 归档 pending/ + URL 单出口（#5347）
         url = ic._attach_save(OWNER, REPO, "pending", "legacy.txt", b"data")
         assert "/pending/" in url
         body = f"正文\n\n## 附件\n[legacy.txt]({url})"
         out = ic.rewrite_pending_attachment_urls(body, OWNER, REPO, 9103)
         assert "/pending/" not in out
         assert f"{BASE}/static/issue_attachments/{OWNER}/{REPO}/9103/legacy.txt" in out
-        # 保存与列表 URL 同源
         ic._attach_save(OWNER, REPO, 9103, "legacy.txt", b"data2")
         list_urls = [a["url"] for a in ic._attach_list(OWNER, REPO, 9103)]
         assert list_urls == [f"{BASE}/static/issue_attachments/{OWNER}/{REPO}/9103/legacy.txt"]
 
-        # ③ 旧链接 302
         target = ic.resolve_pending_attachment_redirect(OWNER, REPO, "legacy.txt")
         assert target is not None, "旧 pending/ 链接应解析到正式归档 URL"
         app = sc.IssueAttachmentStaticFiles(directory=str(tmp_path))

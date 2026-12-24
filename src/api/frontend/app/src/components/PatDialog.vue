@@ -1,6 +1,4 @@
-<!-- PAT 配置弹窗（仓库平台凭据域，Vue 组件）。
-     只做 PAT：令牌输入 + 平台令牌页直达 + 帮助；写入 /settings/credentials（空串=清除，
-     清除走行级 clear）。账号绑定（身份）不在这里做——那是 OAuth 域。 -->
+
 <template>
   <teleport to="body">
     <div v-if="open" class="pd__mask" @click.self="emit('close')">
@@ -68,7 +66,6 @@ function t(key, vars) {
 const icon = computed(function () {
   return typeof G.window.platformIcon === 'function' ? G.window.platformIcon(props.provider, 24) : ''
 })
-// 官方实测过的预选参数链接优先（与 BindDialog 同源），其余取平台卡 pat_create_url
 const PAT_CREATE_URLS = {
   github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
   gitcode: 'https://gitcode.com/setting/token-classic/create',
@@ -132,8 +129,6 @@ function save() {
   error.value = ''
   const body = { platform_tokens: {} }
   body.platform_tokens[props.provider] = val
-  // Issue #4301: backend verify budget is 30s; a 15s client timeout reports
-  // failure while the server has already stored the credential.
   G.API.put('/settings/credentials', body, 35000)
     .then(function (resp) {
       busy.value = false
@@ -160,7 +155,6 @@ function save() {
 </script>
 
 <style scoped>
-/* 自带头部外框（不依赖宿主页面 scoped CSS；与 BindDialog 同尺寸/同观感） */
 .pd__mask {
   position: fixed;
   inset: 0;
@@ -199,7 +193,6 @@ function save() {
   font-size: 12px;
   line-height: 1.6;
 }
-/* Issue #4254：自注册非白名单用户内测提示（非阻断） */
 .pd__beta {
   display: flex;
   flex-direction: column;

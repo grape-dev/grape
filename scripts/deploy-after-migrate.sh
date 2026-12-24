@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# 部署放行守卫：迁移 → 跨库视图修复 → 复核 → 才允许重启进程。
-#
-# 为什么需要这个顺序：迁移由进程 import 期执行（init_database），
-# 若先在启动前修视图，看到的是**上一版 schema**，随本次发布新增的列/表仍会 1054/1146。
-#
-# 用法（fail-closed，任何非 0 都不得重启）：
-#   DEVOPS_DB_HOST=... DEVOPS_DB_USER=... DEVOPS_DB_PASSWORD=... \
-#   DEVOPS_DB_NAME=grape_mgmt_db GRAPE_DOMAIN_DATABASES=... \  # 或 DEVOPS_DB_NAME 足够
-#     bash scripts/deploy-after-migrate.sh [--dry-run] [--skip-migrate]
-#
-# 可选环境变量：
-#   GRAPE_PYTHON          指定解释器（需能 import pymysql / fastapi）
-#   GRAPE_MIGRATE_ONLY=1  只跑迁移（调试用）
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 

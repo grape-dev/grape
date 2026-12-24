@@ -1,4 +1,3 @@
-"""菜单覆盖回归：新增菜单必须显式决定能力归属，不能静默漏掉。"""
 
 from pathlib import Path
 
@@ -7,7 +6,6 @@ from src.domains.authz.service import SEED_CAPABILITIES
 ROOT = Path(__file__).resolve().parents[2]
 INDEX = ROOT / "src" / "api" / "frontend" / "shell" / "index.html"
 
-# 菜单 → 能力模块前缀；新增菜单必须在这里表态，或进 UNMODELED。
 MENU_CAPABILITY = {
     "nav-tasks": "repo.issue",
     "nav-dash": "repo.scene",
@@ -22,11 +20,10 @@ MENU_CAPABILITY = {
     "nav-settings-gitcode": "repo.settings",
 }
 
-# 明确暂不建模的菜单：只允许这些；新增菜单不在两边出现即失败。
 UNMODELED = {
-    "nav-vod", "nav-issue", "nav-coding", "nav-qa", "nav-sre",  # Agent 页面，动作经 Issue 流程
-    "nav-chat",                                               # Chat Agent，待对话域建模
-    "nav-my-feedback",                                        # 反馈，待产品确认
+    "nav-vod", "nav-issue", "nav-coding", "nav-qa", "nav-sre",
+    "nav-chat",
+    "nav-my-feedback",
 }
 
 

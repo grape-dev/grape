@@ -1,15 +1,3 @@
-"""Issue #3396: 「选择引擎 — SRE」候选列表必须与调度口径一致（含 global 池）
-
-背景（2026-11-20 用户实测）：#3396 已删除调度侧 `_sre_no_broadcast` 并放行 global 池，
-但 `insight/routes/dashboard.py` 的 agent_engines 仍保留旧口径——SRE 只查 user+repo 两档。
-结果：一个「所有引擎都是 scope=global」的环境，调度允许 SRE 任务落到 global 引擎，
-但界面「选择引擎 — SRE」候选为空，用户报「没有引擎列表」。
-
-本用例守三条行为：
-1. global 档、标签含 sre 或 all 的引擎 → 出现在 agent_engines['sre']；
-2. 本机直连（credential_id=0）档同上（旧口径 sre 分支也不查 local）；
-3. 只勾 coding 的引擎 → 不得出现在 sre 列表。
-"""
 import os
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -40,7 +28,6 @@ def _now_iso():
 
 
 def _mk_cred(name):
-    # 凭据名带模块前缀（runtime_credentials.name 唯一），避免与其它 3396 用例同名冲突
     name = "test3396p_" + name
     with db_lock:
         c = db.cursor()
@@ -54,7 +41,6 @@ def _mk_cred(name):
 
 
 def _mk_engine(name, *, cid=0, tags=("all",), status="online"):
-    """cid=0 → 本机直连；cid>0 → 远端 global 档。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -72,7 +58,7 @@ def _mk_engine(name, *, cid=0, tags=("all",), status="online"):
 
 def setup_module():
     global _uid, _headers
-    _uid = grape_account_db.create_grape_account("test3396p", email=None, password="test123")  # secrets-check: allow (test fixture password)
+    _uid = grape_account_db.create_grape_account("test3396p", email=None, password="test123")
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("test3396p")
     _headers = {"Authorization": f"Bearer {_jwt_access_token(_uid['id'], _uid['username'])}"}
@@ -163,7 +149,6 @@ class TestOtherRolesUnchanged:
         assert rid in ids, "coding candidate list regressed"
 
     def test_sre_list_not_leaking_into_chat(self):
-        # chat 走本机直连/global 兜底，另有专门用例；这里只确认 sre 与 chat 的候选各自独立计算
         cid = _mk_cred("remote_sre_only")
         rid = _mk_engine("test3396p_global_sre_only", cid=cid, tags=["sre"])
         assert rid in [e["id"] for e in _engines("sre")]

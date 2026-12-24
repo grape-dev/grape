@@ -1,22 +1,3 @@
-/**
- * Issue #4234：统一状态词表（status → {列, 展示名} 单一映射）回归。
- *
- * 缺陷：同一条 status=active 需求，看板 in_progress 列头叫「处理中」、
- * 卡片/详情状态点却叫「待处理」——列分组口径（active+processing 合并）与
- * 状态词表（active=待处理）各自定义，无单一事实来源。
- *
- * 运行：node tests/js/test_issue_4234_status_wording_map.js
- *
- * 验证点：
- *   1. 单一事实来源：STATUS_VIEW_MAP 一处定义 api 集与展示名；TASK_STATUS_TO_API /
- *      BOARD_CURSOR_STATUSES / STATUS_LABELS / statusInfo 均由它派生，无重复字面量。
- *   2. 行为不变：statuses= 下发口径仍为 pending=active / in_progress=active,processing；
- *      看板共享游标仍为 active,processing（筛选/翻页/列头计数不回归）。
- *   3. 列名与卡片名一致：同一 status/stage 经 mapStatusL 落列后，卡片/详情状态点
- *      取的是同一词条（active+流水线 stage → 列与卡片均「处理中」；active 无 stage → 均「待处理」）。
- *   4. 详情状态点改走 mapStatusL 派生口径（不再裸比 tk.status === 'processing'）。
- *   5. zh/en 词条齐备，无缺失键。
- */
 'use strict'
 
 const test = require('node:test')
@@ -34,7 +15,6 @@ function extract(src, re, what) {
   return m[0]
 }
 
-// ---- 提取可执行片段：STATUS_VIEW_MAP / viewStatusLabel / mapStatusL ----
 const mapSrc = extract(
   ISS,
   /const STATUS_VIEW_MAP = \{[\s\S]*?\n\}/,
@@ -74,13 +54,10 @@ test('T1 单一事实来源：api 集与展示名都定义在 STATUS_VIEW_MAP，
     assert.ok(Array.isArray(STATUS_VIEW_MAP[k].api), `${k}.api 应为数组`)
     assert.ok(STATUS_VIEW_MAP[k].labelKey, `${k}.labelKey 缺失`)
   }
-  // TASK_STATUS_TO_API 由映射表派生，且不再有第二处字面量定义
   assert.match(ISS, /const TASK_STATUS_TO_API = Object\.fromEntries\(\s*\n?\s*Object\.entries\(STATUS_VIEW_MAP\)/, 'TASK_STATUS_TO_API 未由 STATUS_VIEW_MAP 派生')
   assert.doesNotMatch(ISS, /const TASK_STATUS_TO_API = \{\s*\n\s*pending: \['active'\]/, 'TASK_STATUS_TO_API 仍有重复字面量定义')
-  // BOARD_CURSOR_STATUSES 由映射表派生（不再硬编码 'active,processing'）
   assert.match(ISS, /active_flow: \[\.\.\.new Set\(\[\.\.\.TASK_STATUS_TO_API\.pending, \.\.\.TASK_STATUS_TO_API\.in_progress\]\)\]\.join\(','\)/, 'active_flow 游标未由映射表派生')
   assert.doesNotMatch(ISS, /active_flow: 'active,processing'/, 'active_flow 游标仍为硬编码字面量')
-  // 列头/卡片文案同源：STATUS_LABELS 与 statusInfo 均走 viewStatusLabel
   assert.match(ISS, /const STATUS_LABELS = computed\(\(\) => \{[\s\S]{0,300}viewStatusLabel/, 'STATUS_LABELS 未走 viewStatusLabel')
   assert.match(ISS, /text: viewStatusLabel\(ms\) \|\| viewStatusLabel\('pending'\)/, 'statusInfo 展示名未与列头同源')
 })
@@ -94,10 +71,8 @@ test('T2 行为不变：statuses= 下发口径与共享游标取值与修复前�
   assert.deepEqual(derived.pending_review, ['pending_review'])
   assert.deepEqual(derived.done, ['completed'])
   assert.deepEqual(derived.cancelled, ['cancelled'])
-  // 共享游标 = pending ∪ in_progress 的 api 集，仍为 active,processing
   const flow = [...new Set([...derived.pending, ...derived.in_progress])].join(',')
   assert.strictEqual(flow, 'active,processing', 'active_flow 游标取值变化会导致筛选/翻页回归')
-  // 看板列集合不变（六列，列 key 不增不减）
   const boardSrc = extract(
     ISS,
     /const boardCols = computed\(\(\) => \[[\s\S]*?\n\]\)/,
@@ -112,29 +87,23 @@ test('T2 行为不变：statuses= 下发口径与共享游标取值与修复前�
 })
 
 test('T3 列名与卡片名一致：同一 status 落列后卡片取同一词条', () => {
-  // 列头词条：列 k 的头文案 = STATUS_VIEW_MAP[k].labelKey 的词条
   assert.strictEqual(viewStatusLabel('pending'), '待处理')
   assert.strictEqual(viewStatusLabel('in_progress'), '处理中')
-  // active + 流水线 stage：列 in_progress（处理中），卡片/详情同取「处理中」
   for (const stage of ['vod', 'issue', 'coding', 'qa', 'sre']) {
     const ms = mapStatusL({ status: 'active', stage })
     assert.strictEqual(ms, 'in_progress', `active+stage=${stage} 应落 in_progress 列`)
     assert.strictEqual(viewStatusLabel(ms), '处理中', `active+stage=${stage} 卡片/详情应显示「处理中」`)
   }
-  // active 无 stage：列 pending（待处理），卡片/详情「待处理」
   const msA = mapStatusL({ status: 'active', stage: '' })
   assert.strictEqual(msA, 'pending', 'active 无 stage 应落 pending 列')
   assert.strictEqual(viewStatusLabel(msA), '待处理')
-  // processing：列 in_progress，卡片/详情「处理中」
   const msP = mapStatusL({ status: 'processing', stage: '' })
   assert.strictEqual(msP, 'in_progress')
   assert.strictEqual(viewStatusLabel(msP), '处理中')
-  // 其他状态不回归
   assert.strictEqual(mapStatusL({ status: 'completed', stage: '' }), 'done')
   assert.strictEqual(mapStatusL({ status: 'cancelled', stage: '' }), 'cancelled')
   assert.strictEqual(mapStatusL({ status: 'awaiting_input', stage: '' }), 'awaiting_input')
   assert.strictEqual(mapStatusL({ status: 'pending_review', stage: '' }), 'pending_review')
-  // Issue #4238：failed 独立失败列，不再被 stage 映射成 in_progress/cancelled
   assert.strictEqual(mapStatusL({ status: 'failed', stage: 'coding' }), 'failed')
   assert.strictEqual(mapStatusL({ status: 'failed', stage: '' }), 'failed')
 })

@@ -1,10 +1,3 @@
-"""Issue #6856：任务状态读失败时，issues detail.events[] 的溯源字段仍与 events detail 同源。
-
-`status_source`/`status_updated_at` 只依赖 events 行，`agent_tasks` 读失败不应让这两个
-字段在 issues detail 侧整体消失——否则同 seq 两接口一边有标注、一边没有，消费方仍会
-把缺失当成「无来源」而回退到别处自行推断。`latest_event` 与 `events[]` 同一条也必须
-带齐标注。
-"""
 import os
 import sys
 

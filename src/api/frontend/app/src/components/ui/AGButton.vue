@@ -10,8 +10,8 @@
 
 <script setup>
 defineProps({
-  variant: { type: String, default: 'primary' }, // primary | plain (ghost, iOS style) | danger
-  size: { type: String, default: 'md' }, // sm | md | lg
+  variant: { type: String, default: 'primary' },
+  size: { type: String, default: 'md' },
   type: { type: String, default: 'button' },
   block: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
@@ -39,7 +39,6 @@ defineProps({
   opacity: 0.4;
   cursor: not-allowed;
 }
-/* 主按钮：墨色实底，深色主题随 --c-text 反转为浅底深字 */
 .a-btn--primary {
   background: var(--c-text);
   color: var(--c-bg-elevated);
@@ -47,7 +46,6 @@ defineProps({
 .a-btn--primary:not(:disabled):hover {
   background: color-mix(in srgb, var(--c-text) 82%, var(--c-bg-elevated));
 }
-/* 次按钮：白底 + 细描边 + 墨字 */
 .a-btn--plain {
   background: var(--c-bg-elevated);
   color: var(--c-text);
@@ -57,7 +55,6 @@ defineProps({
   background: color-mix(in srgb, var(--c-text) 6%, var(--c-bg-elevated));
   border-color: color-mix(in srgb, var(--c-text) 16%, var(--c-border));
 }
-/* 危险按钮：红描边红字，hover 实心红 */
 .a-btn--danger {
   background: var(--c-bg-elevated);
   color: var(--c-danger);

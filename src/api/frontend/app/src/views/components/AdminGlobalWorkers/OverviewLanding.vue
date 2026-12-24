@@ -38,15 +38,12 @@ defineProps([
   'switchTab',
   'workers',
 ])
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
 </script>
 
 <style scoped>
-/* /admin/global-workers overview landing */
 .gw-landing{display:flex;flex-direction:column;gap:16px}
 .gw-landing-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .gw-landing-stat{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:14px 16px;border:1px solid var(--gw-line-3);border-radius:12px;background:var(--gw-soft);color:var(--gw-ink-2);text-align:left;cursor:pointer}

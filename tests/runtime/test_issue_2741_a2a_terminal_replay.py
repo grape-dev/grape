@@ -1,15 +1,3 @@
-"""Issue #2741：failed/cancelled 终态不再永久占用 A2A 幂等键。
-
-覆盖：
-- 同键 failed / cancelled 事件无 force/queue → 默认重派，旧事件 superseded 留痕；
-- force=true 命中 failed 键 → 重派并补 superseded 留痕；
-- queue=true 命中 failed 键 → 入队重派（不返回旧 failed 事件）；
-- 重派链：重派进行中重复同键请求返回最新尝试，不重复派发；
-- GET /api/a2a/status 输出 replayable / suggested_idempotency_key / reason；
-- completed / running 既有幂等行为不回退。
-
-测试 seam：`/api/a2a` HTTP 响应 + events 表行（公开行为）。
-"""
 from tests.runtime._a2a_guard_support import A2AGuardTestBase
 
 
@@ -17,8 +5,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
 
     def _setup(self):
         client = super()._setup()
-        # Issue #2741：新基线要求 coding 池存在启用引擎，否则派发前置校验会把首条
-        # running 事件直接判 failed，覆盖测试控制的终态。补一个 online + coding 引擎。
         import uuid
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -88,7 +74,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
             params={"repository": "owner/repo", "issue_number": "5",
                     "idempotency_key": key}).json()
 
-    # ── M1 默认重派 ──────────────────────────────────────────────
 
     def test_failed_key_default_replay_marks_old_superseded(self):
         client = self._setup()
@@ -145,7 +130,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         assert s.get("replayable") is False, "重派已在进行中，status 不应再报可重派"
         assert s.get("suggested_idempotency_key") == "", s
 
-    # ── M2 force / queue ────────────────────────────────────────
 
     def test_force_on_failed_key_marks_old_superseded(self):
         client = self._setup()
@@ -177,7 +161,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         assert self._event(qseq)[1] in ("queued", "running", "dispatched"), self._event(qseq)
         assert self._event(seq1)[1] == "superseded"
 
-    # ── M3 status 建议键 ───────────────────────────────────────
 
     def test_status_reports_replayable_and_suggested_key(self):
         client = self._setup()
@@ -206,7 +189,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         assert s.get("suggested_idempotency_key") == "", s
         assert s.get("reason"), s
 
-    # ── 回归：completed / running 不回退 ───────────────────────
 
     def test_completed_key_still_returns_existing(self):
         client = self._setup()
@@ -239,7 +221,6 @@ class TestA2ATerminalReplay2741(A2AGuardTestBase):
         assert j2.get("replayable") is False, j2
         assert self._event_count() == 1
 
-    # ── Sp1：event_store 直接落库同键分流（IntegrityError 回退路径）──
 
     def _direct_append(self, key, status):
         from src.domains.runtime import event_store

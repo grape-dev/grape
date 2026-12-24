@@ -1,11 +1,3 @@
-/*
- * Issue #114 / PR #115 — 流水线页面搜索（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy pipeline.js；Vue 迁移后为 query + applySearch + filtered。
- *   1. 搜索框 v-model 绑定 query，Enter / change 触发 applySearch
- *   2. 过滤作用在流水线集合上（不是只存状态）
- *   3. 关键字大小写不敏感（含名称/仓库字段）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

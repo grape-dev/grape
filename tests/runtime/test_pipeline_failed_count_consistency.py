@@ -1,15 +1,3 @@
-"""Issue #3961：failed_passed 移除后的失败口径一致性。
-
-旧实现把「前置失败但后续阶段已推进」的节点改写成 `STATUS_FAILED_PASSED(6)`
-（界面上的「已越过（曾失败）」），行结论因此不再判 Failed，而菜单 failed_count
-仍按失败事件计数——两边口径本来就分叉。状态 6 删除后必须守住两件事：
-
-1. 前置失败 + 后续阶段已推进 → 该节点保持 failed，整条流水线仍判 Failed，
-   failed_node 指向真正失败的那个节点（不再有「已越过」改写）。
-2. 菜单 failed_count 与行结论同口径：失败集合要按该 issue 所属场景的节点集合
-   收口，节点不在场景里就不算这条流水线的失败；同阶段被 cancelled /
-   skipped_takeover 覆盖的旧失败也不再算（窗口聚合语义）。
-"""
 import os
 import sqlite3
 import sys
@@ -20,13 +8,13 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from src.domains.runtime.pipeline_status import (  # noqa: E402
+from src.domains.runtime.pipeline_status import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     compute_node_statuses,
 )
-from src.domains.runtime.routes import pipeline as pipeline_route  # noqa: E402
-from src.domains.runtime.routes.pipeline import (  # noqa: E402
+from src.domains.runtime.routes import pipeline as pipeline_route
+from src.domains.runtime.routes.pipeline import (
     _get_issue_pipeline,
     _pipeline_window,
     _resolve_scene_failed_ids,
@@ -54,7 +42,6 @@ def _pipeline(events, agents=("vod", "issue", "coding", "qa", "sre")):
 
 
 def test_prior_failure_with_later_progress_stays_failed():
-    """前置 coding 失败、sre 已进入 → 仍判 Failed，不再有「已越过」改写。"""
     events = [_ev(1, "vod", "completed"), _ev(2, "issue", "completed"),
               _ev(3, "coding", "failed"), _ev(4, "sre", "running")]
     p = _pipeline(events)
@@ -64,7 +51,6 @@ def test_prior_failure_with_later_progress_stays_failed():
 
 
 def _scene_db(rows):
-    """issue 表：issue_number → scene_id。用例显式钉住输入，不靠兜底路径通过。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE issue (repo_key TEXT, issue_number INTEGER, scene_id TEXT)")
     conn.executemany("INSERT INTO issue VALUES (?,?,?)", rows)
@@ -73,7 +59,6 @@ def _scene_db(rows):
 
 
 def test_failed_node_outside_scene_is_not_counted(monkeypatch):
-    """场景节点只有 qa：coding 的失败不属于这条流水线，行结论与计数都不该算它。"""
     events = [_ev(1, "coding", "failed"), _ev(2, "qa", "completed")]
     _nodes, statuses = compute_node_statuses([{"id": "qa", "tag": "qa"}], events, "qa")
     assert STATUS_FAILED not in statuses, "coding 不在场景节点集内，行结论不应出现 failed"
@@ -88,7 +73,6 @@ def test_failed_node_outside_scene_is_not_counted(monkeypatch):
 
 
 def test_failed_node_inside_scene_is_counted(monkeypatch):
-    """同一份失败事件，场景里含 coding 时就必须计入 failed_count。"""
     monkeypatch.setattr(pipeline_route, "_rt_db",
                         _scene_db([("gitcode:org/issue6539", 6539, "scene-full")]))
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
@@ -101,10 +85,6 @@ def test_failed_node_inside_scene_is_counted(monkeypatch):
 
 
 def test_node_id_and_tag_both_match(monkeypatch):
-    """节点 id 与 tag 不同（如 id=org_coding / tag=coding）时两个键都要能匹配。
-
-    行结论按 id 匹配事件、再回落 tag；失败集合只认一个键就会重新分叉。
-    """
     monkeypatch.setattr(pipeline_route, "_rt_db",
                         _scene_db([("gitcode:org/issue6539", 6539, "scene-org")]))
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
@@ -120,7 +100,6 @@ def test_node_id_and_tag_both_match(monkeypatch):
 
 
 def test_unknown_scene_falls_back_to_agent_order(monkeypatch):
-    """取不到场景配置时按 AGENT_ORDER 兜底（宁可多算不漏算）。"""
     monkeypatch.setattr(pipeline_route, "_rt_db",
                         _scene_db([("gitcode:org/issue6539", 6539, "scene-missing")]))
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
@@ -131,7 +110,6 @@ def test_unknown_scene_falls_back_to_agent_order(monkeypatch):
 
 
 def test_scene_lookup_batches_large_failed_sets(monkeypatch):
-    """失败对是全仓口径；超过驱动参数上限时要分批查，不能一条 IN 塞爆。"""
     rows = [("gitcode:org/r", n, "scene-qa-only") for n in range(1, 601)]
     monkeypatch.setattr(pipeline_route, "_rt_db", _scene_db(rows))
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
@@ -143,7 +121,6 @@ def test_scene_lookup_batches_large_failed_sets(monkeypatch):
 
 
 def test_scene_node_statuses_ignore_failed_node_not_in_nodes():
-    """行结论侧的同一判据：节点不在场景里，compute_node_statuses 不会给出 failed。"""
     nodes, statuses = compute_node_statuses(
         [{"id": "qa", "tag": "qa"}],
         [_ev(1, "coding", "failed"), _ev(2, "qa", "completed")],
@@ -163,13 +140,10 @@ def _sqlite_db():
     conn.execute("INSERT INTO issue VALUES ('gitcode:org/r', 2, '')")
     conn.execute("INSERT INTO issue VALUES ('gitcode:org/r', 3, '')")
     rows = [
-        # #1：coding 失败后被同阶段的最新增量事件覆盖 → 不算失败
         (1, "#1", "a2a_event", "coding", "failed"),
         (2, "#1", "a2a_event", "coding", "cancelled"),
-        # #2：coding 失败是该阶段最新一条，后面 qa 推进不影响它仍是失败
         (3, "#2", "a2a_event", "coding", "failed"),
         (4, "#2", "a2a_event", "qa", "completed"),
-        # #3：skipped_takeover 不参与聚合，不能把真实失败洗掉
         (5, "#3", "a2a_event", "coding", "failed"),
         (6, "#3", "a2a_event", "coding", "skipped_takeover"),
     ]
@@ -181,7 +155,6 @@ def _sqlite_db():
 
 
 def test_window_failed_pairs_follow_latest_event_semantics(monkeypatch):
-    """窗口失败集合按「同阶段最新一条参与聚合事件」判，且带上 agent_type 供场景收口。"""
     db = _sqlite_db()
     monkeypatch.setattr(pipeline_route, "_rt_db", db)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
@@ -192,7 +165,6 @@ def test_window_failed_pairs_follow_latest_event_semantics(monkeypatch):
 
 
 def test_window_failed_pairs_keep_agent_for_scene_scoping(monkeypatch):
-    """集合元素必须是 (issue, agent)；只给 issue 会让场景节点收口失去判据。"""
     db = _sqlite_db()
     monkeypatch.setattr(pipeline_route, "_rt_db", db)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())

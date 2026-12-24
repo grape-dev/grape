@@ -1,21 +1,3 @@
-/*
- * 组织上下文与仓库下拉作用域（源码级回归断言）
- *
- * 现场问题（2026-11-19）：
- *   1. 退出登录→重新登录后，顶栏「组织」一直显示 i18n 默认文案「我的组织」——
- *      logout 清掉了 current_org_id，而重新登录后没有任何地方补默认组织，顶栏
- *      的 _updateTbOrgName 直接 return。
- *   2. 切到「个人」组织后，侧栏仓库下拉仍然显示团队组织的仓库（甚至组织仓库
- *      optgroup）——下拉数据源 /repos/managed 在个人组织下会放宽组织过滤，
- *      前端此前照单全收。
- *
- * 约定：
- *   - current_org_id 是唯一组织上下文：已选组织优先，缺失时回落个人组织；
- *     仓库归属只在选仓/深链入口反向对齐组织，不被 _ensureOrgContext 隐式改写；
- *   - 仓库下拉只展示当前组织作用域内的仓库：个人空间不混入团队组织仓库，
- *     团队组织只展示本组织仓库；
- *   - 切仓 / 切组织 / 深链落仓后，顶栏组织名必须同步重绘。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -65,8 +47,6 @@ check('已选组织优先，缺失时默认个人组织（不被仓库归属反�
 });
 
 check('仓库下拉按组织作用域过滤', function () {
-  // Issue #6376：过滤收口到 _scopeSidebarRepos（按显式组织就绪状态求可见集合），
-  // 内部仍复用唯一作用域入口 _scopedRepoList。
   const paint = funcBody('_paintSidebarRepoOptions');
   assert.ok(/_scopeSidebarRepos\(repos, _orgState\)/.test(paint),
     '渲染前应经 _scopeSidebarRepos 按显式组织状态求可见集合');
@@ -76,7 +56,6 @@ check('仓库下拉按组织作用域过滤', function () {
   const scoped = funcBody('_scopedRepoList');
   assert.ok(/_repoInOrgScope\(r, ctx\)/.test(scoped), '_scopedRepoList 应复用 _repoInOrgScope');
   const scope = funcBody('_repoInOrgScope');
-  // 个人：只保留个人仓库——组织自动仓库与被团队组织关联的普通仓库都不出现
   assert.ok(/if \(ctx\.isPersonal\) \{[\s\S]*if \(isOrgRepo\) return false;/.test(scope),
     '个人组织：排除组织自动仓库（组织项目）');
   assert.ok(/return !!\(owner && owner\.is_personal\);/.test(scope),

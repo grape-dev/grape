@@ -1,12 +1,3 @@
-"""Issue #6890：派发期变量声明 → 注入 → 校验 → 审计。
-
-覆盖 Spec 的四类变量与缺变量显式提示：
-- 部署业务变量按场景声明/仓库身份派生，无法派生的落 ``DEPLOY_ENV_MISSING``；
-- 组织上下文 ``ORG_ID``/``GRAPE_ORG_ID``/``ORG_ISSUE_NUMBER`` 成对注入，缺半置 ``ORG_ID_MISSING``；
-- ``ai_models.image`` 的 url/model/key 按声明组装，缺组件显式标记且审计不含值；
-- ``GRAPE_PYTHON`` 注入前校验存在且可执行，不可用回退系统 python3 或置 ``GRAPE_PYTHON_UNAVAILABLE``；
-- 审计随任务快照返回，任务详情可直接展示缺失清单；未声明的普通场景零回归。
-"""
 from __future__ import annotations
 
 import json
@@ -112,7 +103,6 @@ def test_model_image_composed_and_secret_audit_has_no_value():
         env, repo_key=REPO_KEY, agent_type="coding",
         custom_fields=fields)
 
-    # 组件按声明组装成模型类技能读取的 ai_models.image 配置；未声明的组件不记缺失。
     assert env["AI_MODELS_IMAGE_URL"] == "https://model.example/v1"
     image = json.loads(env["AI_MODELS"])["image"]
     assert image["url"] == "https://model.example/v1"
@@ -121,7 +111,6 @@ def test_model_image_composed_and_secret_audit_has_no_value():
     assert "AI_MODELS_IMAGE_MISSING" not in env
     key_record = next(r for r in records if r["name"] == "AI_MODELS_IMAGE_KEY")
     assert key_record["is_secret"] is True
-    # 审计只记变量名/状态，不落密钥值。
     assert "sk-plain-secret" not in json.dumps(records)
 
 
@@ -190,7 +179,6 @@ def test_audit_appends_and_parses_without_values():
 
 
 def test_interpreter_injected_at_dispatch_without_host_validation(monkeypatch):
-    # 派发侧只下发候选路径；存在性留给执行侧（worker/沙箱不一定与派发主机同机）。
     monkeypatch.setattr(ep, "_resolve_task_python", lambda: "/nonexistent/python")
     env: dict = {}
     ep._inject_task_python_env(env, "qa")
@@ -199,7 +187,6 @@ def test_interpreter_injected_at_dispatch_without_host_validation(monkeypatch):
 
 
 def test_execution_side_interpreter_keeps_existing_override(tmp_path):
-    # 执行主机上已存在、可执行且区别于默认解析值的解释器保持不变。
     interpreter = tmp_path / "task-python"
     interpreter.write_text("#!/bin/sh\nexit 0\n")
     interpreter.chmod(0o755)
@@ -222,7 +209,6 @@ def test_execution_side_interpreter_falls_back_to_usable_python(monkeypatch):
 
 def test_execution_side_falls_back_to_sys_executable_when_python3_not_executable(
         monkeypatch):
-    # PATH 上的 python3 存在但不可执行，不能因此挡住 sys.executable 这条候选。
     monkeypatch.setattr(ded.shutil, "which", lambda _n: "/nonexistent/python3")
     monkeypatch.setattr(ded, "validate_interpreter",
                         lambda p: str(p) == sys.executable)
@@ -241,7 +227,6 @@ def test_execution_side_interpreter_unavailable_marks_env(monkeypatch):
     assert env["GRAPE_PYTHON_UNAVAILABLE"] == "1"
 
 
-# ---------- 任务详情快照展示 ----------
 
 _TASK_PREFIX = "t6890-"
 
@@ -311,7 +296,6 @@ def test_task_detail_redacts_secret_embedded_in_json_env(detail_client):
     assert r.status_code == 200, r.text
     env_extra = r.json()["env_extra"]
 
-    # 密钥既不能随组件对象（AI_MODELS）也不能随 allow 清单明文出网。
     assert secret not in json.dumps(env_extra, ensure_ascii=False)
     assert env_extra["AI_MODELS_IMAGE_KEY"] == "[REDACTED]"
     composed = json.loads(env_extra["AI_MODELS"])

@@ -1,11 +1,3 @@
-"""Issue #6540：QA 同 head 判重区分「真实重复审查」与「仅评论/登记类整改回推复审」。
-
-验收覆盖：
-- head 未变、仅评论/登记类整改（未改代码）的 qa 派发放行并留痕；
-- 普通「复审」语义（无整改声明）仍按真实重复审查拦截，幂等不被整体削弱；
-- ``qa_review_same_head_duplicate`` 拒绝响应附可执行 ``force`` 指引
-  （字段名 / 放置位置 / 示例 / 判重原因）。
-"""
 import json
 
 from src.kernel.session_manager import db, db_lock
@@ -58,7 +50,6 @@ class TestQACommentOnlyRectificationGuard(A2AGuardTestBase):
         assert gate["action"] == "dedupe", gate
 
     def test_cross_field_semantics_do_not_compose(self, monkeypatch):
-        # 「登记类」与「整改」分处两字段不应拼成整改声明而放行。
         from src.domains.runtime import event_store
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
         monkeypatch.setattr(guard, "resolve_live_pr_head",
@@ -89,7 +80,6 @@ class TestQACommentOnlyRectificationGuard(A2AGuardTestBase):
         assert gate["reason"] == "qa_review_same_head_duplicate", gate
 
     def test_registration_feature_nouns_do_not_exempt(self, monkeypatch):
-        # 号码登记/号段预留等是业务对象名称，不是整改声明，普通复审仍判重。
         for context in (
             "请复审号码登记功能",
             "复审：号段预留是否符合规范",
@@ -101,7 +91,6 @@ class TestQACommentOnlyRectificationGuard(A2AGuardTestBase):
 
     def test_same_idempotency_key_rectification_does_not_exempt(
             self, monkeypatch):
-        # 同一幂等键回带整改文本仍是同一请求的重放，不能被豁免翻成 allow。
         gate = self._guard(
             monkeypatch, "仅评论整改，未改代码，请复审",
             latest=self._latest(), key=KEY_R5)
@@ -109,7 +98,6 @@ class TestQACommentOnlyRectificationGuard(A2AGuardTestBase):
         assert gate["idempotency_key_hit"] is True, gate
 
     def test_stale_low_round_rectification_does_not_exempt(self, monkeypatch):
-        # 低轮收敛（#5202）命中不能被整改文本翻成 allow，否则低轮覆盖高轮结论。
         from src.domains.runtime import event_store
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
 
@@ -160,8 +148,6 @@ class TestQACommentOnlyRectificationEndpoint(A2AGuardTestBase):
                 "sha": HEAD, "ref": "feat/practice-tag", "reason": ""})
 
     def _patch_window_off(self, monkeypatch):
-        # 时间窗去重（#1770）是独立门禁；本用例只验证同 head 判重豁免，关闭窗口
-        # 以免 120s 内 completed 事件抢先拦成 duplicate_key。
         from src.api import a2a_dispatch_guard
         monkeypatch.setattr(a2a_dispatch_guard,
                             "A2A_IDEMPOTENCY_WINDOW_SECONDS", 0)

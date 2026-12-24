@@ -1,16 +1,3 @@
-"""Issue #3742：分布式锁契约（消费 acquired / strict 模式 / TTL 单点化）。
-
-症状：`run_with_distributed_lock` 未抢到锁时 `yield False`，但 5 处调用点都不接收
-yielded 值，导致 4 实例部署下每周期各自跑一遍同步/清理；`skill_sync` 还出现
-「前半段全量同步 4 遍、场景同步被跳过」与 58 条/日 ERROR 噪音。
-
-这里锁住契约：
-- 未抢到锁：非严格模式 yield False 不抛；strict=True 抛 LockNotAcquired。
-- 两个 worker 并发进入 `_skill_sync_worker`，`sync_official_skills` 只执行 1 次。
-- 全仓 `src/` 下每一处 `async with run_with_distributed_lock(...)` 都消费 yielded flag
-  并以该 flag 守卫 with 主体（静态 AST 枚举，不限定文件清单）。
-- `SKILL_SYNC_LOCK_TTL` 单点派生（worker CM / `_ensure_outer_lock` / 超时阈值）。
-"""
 import ast
 import asyncio
 import inspect
@@ -28,11 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class _FakeDistributedLock:
-    """单持有者语义的进程内锁桩（acquire 在 to_thread 中执行，需线程安全）。
-
-    `renew_fail_from=n`：第 n 次及之后的 renew 返回 False（模拟锁被其它实例接管），
-    用于验证「续期失败即中止本轮剩余步骤」。
-    """
 
     def __init__(self, holder=None, renew_fail_from=None):
         self._guard = threading.Lock()
@@ -112,7 +94,6 @@ def test_non_strict_mode_yields_false_without_raising(monkeypatch):
 
 
 def test_two_workers_concurrently_call_sync_once(monkeypatch):
-    """两个 worker 同时进入 `_skill_sync_worker`，同步主体只执行 1 次。"""
     calls = []
 
     async def _fake_sync():
@@ -142,12 +123,6 @@ _LOCK_CM = "run_with_distributed_lock"
 
 
 def _iter_lock_call_sites():
-    """全仓枚举（AST）`async with run_with_distributed_lock(...)` 调用点。
-
-    Issue #3742 复审要求：静态断言不能只扫固定文件清单，否则新增/遗漏的调用点
-    不会被发现。这里按语法树遍历 `src/` 下所有 .py（注释、docstring 里的示例不算），
-    返回 [(相对路径, 行号, 锁 key, 绑定的 flag 名, with 节点)]。
-    """
     sites = []
     for path in sorted((REPO_ROOT / "src").rglob("*.py")):
         rel = path.relative_to(REPO_ROOT).as_posix()
@@ -171,7 +146,6 @@ def _iter_lock_call_sites():
 
 
 def _is_guarded_body(node, flag):
-    """with 主体的首条语句必须是以 flag 为条件的 if —— 即「消费 acquired」的守卫。"""
     if not node.body or not isinstance(node.body[0], ast.If):
         return False
     return any(isinstance(n, ast.Name) and n.id == flag for n in ast.walk(node.body[0].test))
@@ -205,7 +179,6 @@ def test_all_call_sites_consume_acquired():
 
 
 def _run_loop_briefly(monkeypatch, looper, holder, run_for=0.15):
-    """在给定 holder 状态下跑一小段 loop，然后取消（loop 内含 interval 睡眠）。"""
     fake = _FakeDistributedLock(holder=holder)
     _install_lock_stub(monkeypatch, fake)
 
@@ -219,7 +192,6 @@ def _run_loop_briefly(monkeypatch, looper, holder, run_for=0.15):
 
 
 def test_table_maintenance_tasks_skipped_when_lock_held(monkeypatch):
-    """table_maintenance_tasks 锁被其它实例持有时不执行清理（正/反双向）。"""
     from src.domains.runtime.engine import table_maintenance as tm
 
     calls = []
@@ -237,10 +209,8 @@ def test_table_maintenance_tasks_skipped_when_lock_held(monkeypatch):
 
 
 def test_table_maintenance_messages_skipped_when_lock_held(monkeypatch):
-    """table_maintenance_messages 锁被其它实例持有时不执行清理（正/反双向）。"""
     from src.domains.runtime.engine import table_maintenance as tm
 
-    # Issue #5434：清理默认停用；本契约验证锁语义，显式开启。
     monkeypatch.setenv("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "1")
     calls = []
     monkeypatch.setattr(tm, "_TABLE_MAINTENANCE_STARTUP_DELAY_SECONDS", 0)
@@ -256,7 +226,6 @@ def test_table_maintenance_messages_skipped_when_lock_held(monkeypatch):
 
 
 def test_plugin_sync_skipped_when_lock_held(monkeypatch):
-    """plugin_sync worker 未持锁时不同步（否则每实例各拉一遍外部插件）。"""
     from src.domains.runtime.storage import plugin_sync as ps
 
     calls = []
@@ -276,7 +245,6 @@ def test_plugin_sync_skipped_when_lock_held(monkeypatch):
 
 
 def test_feedback_reconcile_skipped_when_lock_held(monkeypatch):
-    """feedback reconcile / status sync 未持锁时不得转换、不得拉外部状态。"""
     from src.api import feedback_issue_converter as fc
 
     calls = []
@@ -293,7 +261,6 @@ def test_feedback_reconcile_skipped_when_lock_held(monkeypatch):
 
 
 def test_autopilot_scheduler_skipped_when_lock_held(monkeypatch):
-    """autopilot 调度循环未持锁时不扫描任务、不派发（防重复派发）。"""
     from src.domains.runtime.engine import scheduler as sc
 
     calls = []
@@ -311,8 +278,6 @@ def test_autopilot_scheduler_skipped_when_lock_held(monkeypatch):
 
 
 def test_skill_sync_ttl_single_source():
-    # TTL 允许 env 覆盖（SKILL_SYNC_LOCK_TTL），断言「默认值 + 同源派生」而非把 600
-    # 写死，避免运行环境设置了该 env 时误报。
     assert isinstance(ss.SKILL_SYNC_LOCK_TTL, int) and ss.SKILL_SYNC_LOCK_TTL > 0
     module_src = Path(ss.__file__).read_text(encoding="utf-8")
     assert re.search(
@@ -331,7 +296,6 @@ def test_skill_sync_ttl_single_source():
 
 
 def _install_sync_stubs(monkeypatch, tmp_path):
-    """把 `sync_official_skills` 的外部依赖收窄为纯内存桩（不联网、不写 DB）。"""
     from src.domains.runtime.storage import scene_sync
 
     async def _no_download(client, token):
@@ -339,7 +303,7 @@ def _install_sync_stubs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(scene_sync, "_download_repo_zip_with_retry", _no_download)
     monkeypatch.setattr(scene_sync, "_get_sync_token", lambda: "")
-    monkeypatch.setattr(ss, "CONFIG_DIR", str(tmp_path))  # 无 skill-description.json → 跳过 DB 步骤
+    monkeypatch.setattr(ss, "CONFIG_DIR", str(tmp_path))
 
     calls = {"obs": 0, "scene": 0}
 
@@ -357,7 +321,6 @@ def _install_sync_stubs(monkeypatch, tmp_path):
 
 
 def test_obs_step_aborts_when_outer_lock_renew_fails(monkeypatch, tmp_path, caplog):
-    """续期失败（锁已被其它实例接管）→ 不上传 OBS、不跑场景步骤，日志留 INFO。"""
     import logging
 
     fake = _FakeDistributedLock(holder="skill_sync", renew_fail_from=2)
@@ -374,7 +337,6 @@ def test_obs_step_aborts_when_outer_lock_renew_fails(monkeypatch, tmp_path, capl
 
 
 def test_obs_step_runs_while_outer_lock_held(monkeypatch, tmp_path):
-    """续期成功时 OBS 步骤照常执行（防「一律中止」式假绿）。"""
     fake = _FakeDistributedLock(holder="skill_sync")
     _install_lock_stub(monkeypatch, fake)
     calls = _install_sync_stubs(monkeypatch, tmp_path)

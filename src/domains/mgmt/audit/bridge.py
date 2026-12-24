@@ -1,8 +1,3 @@
-"""mgmt 审计适配层：mgmt 进程本地落库，其他进程写本地队列由 mgmt 定时拉取。
-
-链头与 seq 只由 mgmt 进程的 AuditStore 分配；非 mgmt 进程只写本地队列文件，
-不打开 mgmt 的连接、不调用 mgmt 服务、不直接写 audit_logs。身份/仓库/域解析在 mgmt 适配层注入。
-"""
 from __future__ import annotations
 
 import logging
@@ -184,7 +179,6 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
 def install(app: Any, *, store: Any | None = None,
             hmac_secret: bytes | None = None, spool_dir: str = "",
             ensure: bool = True, role: str | None = None) -> Any:
-    """装 L0 中间件与显式注解写入器；返回当前进程的 store/writer。"""
     global _STORE, _SPOOL_DIR
     if getattr(app, "_grape_audit_installed", False):
         return _STORE
@@ -215,7 +209,6 @@ def install(app: Any, *, store: Any | None = None,
 
 
 def local_store() -> AuditStore:
-    """返回 mgmt 本地 store（队列消费与本地落库共用）。"""
     global _STORE
     if not isinstance(_STORE, AuditStore):
         _STORE = _build_store(force_mgmt=True)
@@ -223,7 +216,6 @@ def local_store() -> AuditStore:
 
 
 def drain_pending_queue() -> dict:
-    """mgmt 定时消费各域落盘队列；失败行由消费者保留重试。"""
     from src.domains.mgmt.audit.queue import drain_once
 
     return drain_once(local_store(), _default_spool_dir())
@@ -231,7 +223,6 @@ def drain_pending_queue() -> dict:
 
 def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
                      ip: str = "", detail: dict | None = None) -> None:
-    """grape log_audit 的 v2 转发实现（保留白名单语义）。"""
     from src.domains.mgmt.auth import audit as mgmt_audit
 
     if event_type not in mgmt_audit.EVENT_TYPES:

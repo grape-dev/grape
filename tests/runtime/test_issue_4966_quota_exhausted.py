@@ -1,14 +1,3 @@
-"""Issue #4966：模型配额耗尽（429/42901）归类 quota_exhausted（不可重试）。
-
-根因：配额耗尽文案被 `upstream_transient` 的 `too many requests`/`retry` 等
-特征命中，平台按「上游瞬时抖动（模型流异常）」自动重试，错误标签误导排查。
-公开契约：
-  1. 429 + code=42901（含「额度已用完」文案）→ `quota_exhausted`，transient=False；
-  2. `retry_transient_task` 返回 False、不安排 Timer、attempts 不增长、任务保持 running；
-  3. `task_errors` 出现 QUOTA_EXHAUSTED，不出现 upstream_transient / TRANSIENT_RETRY；
-  4. `format_stream_failure_result` 给出可行动文案，且不含「上游瞬时抖动」；
-  5. 回归：5xx / 流中断等真正瞬态错误仍可重试。
-"""
 import json
 
 import pytest
@@ -91,14 +80,13 @@ def _task_errors():
     return []
 
 
-# ── 分类：配额耗尽 → quota_exhausted（不可重试）──
 
 @pytest.mark.parametrize("txt", [
-    QUOTA_BODY,                                                        # 实测 429 错误体
-    '{"message":"quota exhausted for today","code":"42901"}',          # 仅业务码
-    "HTTP 429: daily token quota exceeded",                            # 状态码 + 英文配额
-    "您当日免费模型Token额度已用完，请稍后再试",                          # 中文额度文案
-    "API error: insufficient_quota",                                   # OpenAI 兼容配额码
+    QUOTA_BODY,
+    '{"message":"quota exhausted for today","code":"42901"}',
+    "HTTP 429: daily token quota exceeded",
+    "您当日免费模型Token额度已用完，请稍后再试",
+    "API error: insufficient_quota",
 ])
 def test_classify_quota_as_non_retryable(txt):
     r = tr.classify_stream_failure(1, txt, has_output=False)
@@ -107,7 +95,6 @@ def test_classify_quota_as_non_retryable(txt):
 
 
 def test_quota_wins_over_transient_keywords():
-    """文案同时带 retry/too many requests 时仍必须归为配额，不进入重试链路。"""
     txt = QUOTA_BODY + " please retry later, too many requests"
     r = tr.classify_stream_failure(1, txt, has_output=False)
     assert r["error_class"] == tr.QUOTA_EXHAUSTED
@@ -119,7 +106,6 @@ def test_quota_wins_over_transient_keywords():
     "connection reset by peer",
     "model stream aborted mid-turn",
     "HTTP 503 Service Unavailable",
-    # 边界：429 但无限流固定关键词/无配额证据 → 不判配额，仍瞬态可重试
     "HTTP 429 slow down",
     "HTTP 429 Too Many Requests",
 ])
@@ -130,22 +116,19 @@ def test_regression_transient_still_retryable(txt):
 
 
 def test_bare_429_without_quota_evidence_is_not_quota():
-    """仅 429 状态码、无 42901/额度/quota 证据 → 不得判配额（Spec 风险项）。"""
     assert tr.is_quota_exhausted_error("HTTP 429 slow down") is False
     assert tr.is_quota_exhausted_error("429") is False
-    # 429 + 配额语义 → 仍判配额
     assert tr.is_quota_exhausted_error("HTTP 429: daily token quota exceeded") is True
     assert tr.is_quota_exhausted_error(QUOTA_BODY) is True
 
 
-# ── 重试决策：不重试、attempt 不增长、无 TRANSIENT_RETRY 记录 ──
 
 def test_retry_transient_task_does_not_retry_quota():
     _seed_task(attempts=0)
     assert tr.retry_transient_task(TID, 1, QUOTA_BODY) is False
     assert _FakeTimer.fired == [], "配额耗尽不得安排退避重试"
     row = _task_row()
-    assert row[0] == "running"      # 未进入 requeue（状态由 fail_task 判死）
+    assert row[0] == "running"
     assert row[1] == 0, "attempts 不得增长"
     errs = _task_errors()
     assert any(isinstance(e, dict) and e.get("error_code") == "QUOTA_EXHAUSTED"
@@ -156,7 +139,6 @@ def test_retry_transient_task_does_not_retry_quota():
 
 
 def test_quota_exhaustion_not_affected_by_write_evidence():
-    """配额是硬错误：即便有写证据也不进入重试（保持判定顺序）。"""
     _seed_task()
     assert tr.retry_transient_task(
         TID, 1, QUOTA_BODY,
@@ -167,7 +149,6 @@ def test_quota_exhaustion_not_affected_by_write_evidence():
                for e in _task_errors())
 
 
-# ── 结果文案：可行动，且不再出现「上游瞬时抖动」──
 
 def test_failure_summary_is_actionable_for_quota():
     text = tr.format_stream_failure_result(
@@ -181,13 +162,11 @@ def test_failure_summary_is_actionable_for_quota():
 
 
 def test_failure_summary_transient_unchanged():
-    """回归：瞬态耗尽摘要仍保留原「上游瞬时抖动」口径。"""
     text = tr.format_stream_failure_result(
         tr.TRANSIENT, 1, 3, reason="connection reset", exit_code=-1)
     assert "上游瞬时抖动" in text
     assert "自动重试 1/3" in text
 
-# ── 终态落地：fail_task 失败文案可行动（事件 result / result_text）──
 
 def test_fail_task_quota_result_text_is_actionable():
     from src.domains.runtime.event_store import append_event

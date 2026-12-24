@@ -1,12 +1,3 @@
-/*
- * Issue #407（遗留缺口）— ChatAgent 输入草稿持久化（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后为 draftKey/saveDraft/onDraftInput。
- *   1. 草稿按会话隔离：key = chatDraft_<convId>（sessionStorage）
- *   2. 输入即存（onDraftInput → saveDraft(currentConvId, draft)）
- *   3. 切换会话时回填草稿；发送成功/清空后清除草稿
- *   4. 无会话 id 时不写草稿（避免串会话）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

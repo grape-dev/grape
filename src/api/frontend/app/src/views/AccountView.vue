@@ -53,7 +53,7 @@
         <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
-        <!-- ═══ profile ═══ -->
+        
         <template v-else-if="tab === 'profile'">
           <div class="cd">
             <div class="cd-h">
@@ -81,9 +81,9 @@
           </div>
         </template>
 
-        <!-- ═══ security ═══ -->
+        
         <template v-else-if="tab === 'security'">
-          <!-- 密码管理 -->
+          
           <div class="cd">
             <div class="cd-h">
               <h2>{{ t('password') }}</h2>
@@ -99,7 +99,7 @@
               <button class="bt bt-p" @click="showSetPassword">{{ t('set_password') }}</button>
             </template>
           </div>
-          <!-- 邮箱管理（Issue #5236：邮件服务未配置时保留降级说明卡，不再整块隐藏） -->
+          
           <div class="cd">
             <div class="cd-h">
               <h2>{{ t('email_label') }}</h2>
@@ -118,7 +118,7 @@
             </template>
             <template v-else>
               <p class="tx t2 ac__mb">{{ profile.email || t('email_not_set') }}</p>
-              <!-- Issue #4481：内测申请邮箱在建号/登录后已同步（或冲突保留）的提示 -->
+              
               <p v-if="betaEmailSynced" class="tx t2 ac__mb ac__betasync">
                 {{ t('beta_email_synced', { email: betaApplyEmailStatus.email_masked }) }}
               </p>
@@ -130,7 +130,7 @@
               </button>
             </template>
           </div>
-          <!-- 第三方账号 -->
+          
           <div class="cd">
             <div class="cd-h">
               <h2>{{ t('third_party_accounts') }}</h2>
@@ -145,7 +145,7 @@
               {{ t('no_third_party_platforms') }}
             </div>
             <div v-for="p in providers" :key="p.provider" class="ac__prowwrap">
-              <!-- 未开通 OAuth（D105k 纯 OAuth 三态：绑定/解绑全不渲染，PAT 的一切归凭据管理） -->
+              
               <div v-if="!channelConfigured(p.provider)" class="ac__prow">
                 <span
                   class="ac__avatar ac__avatar--icon"
@@ -159,7 +159,7 @@
                   <div class="ac__linkhint">{{ t('bind_unavailable_hint') }}</div>
                 </div>
               </div>
-              <!-- token 过期 -->
+              
               <div
                 v-else-if="isBound(p.provider) && isExpired(p.provider)"
                 class="ac__prow ac__prow--expired"
@@ -179,7 +179,7 @@
                   {{ t('re_bind') }}
                 </button>
               </div>
-              <!-- 已绑定 -->
+              
               <div v-else-if="isBound(p.provider)" class="ac__prow ac__prow--bound">
                 <span
                   class="ac__avatar ac__avatar--brand"
@@ -211,7 +211,7 @@
                   </button>
                 </div>
               </div>
-              <!-- 未绑定 -->
+              
               <div v-else class="ac__prow">
                 <span
                   class="ac__avatar ac__avatar--icon"
@@ -230,17 +230,15 @@
               </div>
             </div>
           </div>
-          <!-- 注销账号 -->
+          
           <div class="ac__danger">
             <button class="bt bt-r" @click="showDeleteAccount">{{ t('delete_account') }}</button>
           </div>
         </template>
 
-        <!-- ═══ credentials ═══ -->
+        
         <template v-else-if="tab === 'credentials'">
-          <!-- D102-L v6 职责分域：第三方仓库凭据 = PAT 域（仓库只配 PAT）——
-               行内只有 PAT 徽章（已配置/未配置）+ 令牌页直达 + 配置/重新配置/清除；
-               OAuth 三态徽章与 OAuth 过期标签一并退出本行（账号绑定域才有 OAuth）。 -->
+          
           <div class="cd">
             <div class="cd-h">
               <h2>{{ t('third_party_repo_credentials') }}</h2>
@@ -280,7 +278,7 @@
                   :placeholder="t('access_key')"
                   class="ac__flex1"
                 />
-                <!-- Issue #474：已配置才给 👁，走 reveal 接口二次确认取明文，不落缓存 -->
+                
                 <button
                   v-if="hwAkExists"
                   type="button"
@@ -334,19 +332,19 @@
           </div>
         </template>
 
-        <!-- ═══ llm（B4 移植：沙箱 agent 引擎的模型凭据）═══ -->
+        
         <template v-else-if="tab === 'llm'">
           <LlmCredManager mode="user" />
         </template>
 
-        <!-- ═══ appearance ═══ -->
+        
         <template v-else-if="tab === 'appearance'">
-          <!-- 主题选择 -->
+          
           <div class="cd">
             <h3 class="ac__h3">{{ t('theme') }}</h3>
             <p class="tx t2 ac__desc">{{ t('choose_theme') }}</p>
             <div class="ac__themegrid">
-              <!-- Liquid Glass 预览卡 -->
+              
               <div
                 :class="['ac__themecard', { 'ac__themecard--on': theme === 'apple' }]"
                 @click="selectTheme('apple')"
@@ -386,7 +384,7 @@
               </div>
             </div>
           </div>
-          <!-- 显示模式（仅 apple） -->
+          
           <div :class="['cd', { 'ac__disabled-box': theme !== 'apple' }]">
             <h3 class="ac__h3">{{ t('display_mode') }}</h3>
             <p class="tx t2 ac__modehint">{{ t('display_mode_hint') }}</p>
@@ -401,7 +399,7 @@
               </button>
             </div>
           </div>
-          <!-- 语言 -->
+          
           <div class="cd">
             <h3 class="ac__h3">{{ t('language') }}</h3>
             <p class="tx t2 ac__modehint">{{ t('choose_language') }}</p>
@@ -424,7 +422,7 @@
           </div>
         </template>
 
-        <!-- ═══ apikeys ═══ -->
+        
         <template v-else-if="tab === 'apikeys'">
           <div class="cd">
             <div class="cd-h">
@@ -436,7 +434,7 @@
                   <option value="90">{{ t('validity_90') }}</option>
                   <option value="180">{{ t('validity_180') }}</option>
                   <option value="365">{{ t('validity_365') }}</option>
-                  <!-- 新建 Key 必须设置有效期；存量永久 Key 的展示仍用 validity_forever -->
+                  
                 </select>
                 <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
                   {{ t('generate_key_btn') }}
@@ -481,7 +479,7 @@
           </div>
         </template>
 
-<!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
+
         <template v-else-if="tab === 'im'">
           <ImChannel />
         </template>
@@ -526,8 +524,8 @@
       </div>
     </div>
 
-    <!-- ═══ 通用弹窗（accountModal 等价物） ═══ -->
-    <!-- 共享组件：账号绑定（OAuth 域，allowPat=false）与仓库 PAT 配置（凭据域，只配 PAT） -->
+    
+    
     <BindDialog
       :open="bindOpen"
       :provider="bindTarget"
@@ -554,7 +552,7 @@
       </div>
     </Teleport>
 
-    <!-- API key 明文弹窗 -->
+    
     <Teleport to="body">
       <div v-if="apiKeyModal.open" class="ac__modal-mask" @click.self="apiKeyModal.open = false">
         <div class="ac__modal">
@@ -575,7 +573,7 @@
       </div>
     </Teleport>
 
-    <!-- Issue #474：查看明文凭据（重新输入密码二次确认；明文只留在本次页面，不落缓存） -->
+    
     <Teleport to="body">
       <div v-if="revealModal.open" class="ac__modal-mask" @click.self="revealModal.open = false">
         <div class="ac__modal">
@@ -592,7 +590,7 @@
               @keydown.enter.prevent="doReveal"
             />
           </div>
-          <!-- Issue #5261：同族对齐——二次确认密码被浏览器自动填充时给出提示与一键清空（不改提交条件） -->
+          
           <div
             v-if="revealModal.autoFilled"
             class="tx t2"
@@ -619,7 +617,6 @@
 </template>
 
 <script setup>
-// Issue #1477：API Key 时间统一走本地时区格式化（后端返回 UTC ISO 串）
 function fmtKeyTime(v) {
   if (!v) return '—'
   try {
@@ -639,7 +636,6 @@ import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 
-// ── I18N（app.account.* 命名空间）──
 function t(key, params) {
   const full = 'app.account.' + key
   const v = G.I18N.t(full, params)
@@ -729,7 +725,6 @@ im_tab: 'IM设置',
   close: '关闭',
   change_email_btn: '更换邮箱',
   set_email: '设置邮箱',
-  // Issue #3469 G/P：改绑二次认证标签 + 按 error_code 的失败文案（zh 兜底；en 取 locales）
   current_password: '当前密码',
   old_email_code: '原邮箱验证码',
   err_email_format: '邮箱格式不正确，例如 you@example.com',
@@ -739,11 +734,9 @@ im_tab: 'IM设置',
   err_code_expired: '验证码已过期，请重新获取',
   err_need_second_factor: '请先完成二次认证（当前密码或原邮箱验证码）',
   err_password_invalid: '当前密码不正确',
-  // Issue #5261：浏览器密码管理器自动填充旧密码的可见性提示
   autofill_password_hint: '已自动填充浏览器保存的密码，如非当前密码请清空重填',
   autofill_clear: '清空重填',
   err_password_autofill: '当前密码不正确，若为浏览器自动填充的旧密码请清空后重填',
-  // Issue #474：明文按需取回
   reveal_plaintext: '查看明文',
   hide_plaintext: '隐藏明文',
   reveal_title: '查看明文凭据',
@@ -754,10 +747,8 @@ im_tab: 'IM设置',
   reveal_not_configured: '该凭据未配置',
   enter_password: '输入密码',
   cancel: '取消',
-  // Issue #4254：自注册非白名单用户的内测提示（非阻断）
   beta_hint_text: '该能力处于内测阶段，需申请内测白名单后使用。',
   beta_hint_apply: '申请内测白名单',
-  // Issue #4481：申请邮箱同步到账号安全邮箱后的状态提示
   beta_email_synced: '内测申请邮箱 {email} 已同步为账号安全邮箱，可用于邮箱登录与找回密码。',
   beta_email_conflict:
     '内测申请邮箱 {email} 未自动覆盖当前安全邮箱（已有其他可用邮箱或该邮箱已被占用）；如需使用请手动更换邮箱。',
@@ -766,7 +757,6 @@ function modeLabel(m) {
   return t(m === 'light' ? 'light_mode' : m === 'dark' ? 'dark_mode' : 'auto_mode')
 }
 
-// ── helpers ──
 function esc(s) {
   return String(s || '')
     .replace(/&/g, '&amp;')
@@ -778,8 +768,6 @@ function platformIcon(provider, size) {
   return typeof G.window.platformIcon === 'function' ? G.window.platformIcon(provider, size) : ''
 }
 function pName(provider) {
-  // 平台名真源：shell/js/platform-icons.js 的 platformLabel（按语言出 GitCode/GitHub/
-  // Gitee/GitLab/华为云|Huawei Cloud）；未知平台才回落到服务端渠道名 → provider id。
   if (typeof G.window.platformLabel === 'function') {
     const label = G.window.platformLabel(provider)
     if (label && label !== provider) return label
@@ -795,7 +783,6 @@ function pName(provider) {
   return provider
 }
 
-// ── tab 状态（hash 路由兼容：#account#security 等）──
 const props = defineProps({ initialTab: { type: String, default: '' } })
 const tabs = [
   { id: 'profile', label: t('nav_profile') },
@@ -819,8 +806,6 @@ function resolveInitialTab() {
   )
     return props.initialTab
   if (G.window.location.hash && G.window.location.hash !== '#account') {
-    // 兼容 '#account-credentials' 与 '#account/credentials'（shell nav 用后者）：
-    // 只 replace('#account') 会留下 '-credentials'/'/credentials'，永远匹配不到 tab。
     const hashTab = G.window.location.hash.replace(/^#account[-/]?/, '').replace(/^#/, '')
     if (
       tabs.some(function (x) {
@@ -836,7 +821,6 @@ function switchTab(id) {
   loadTab()
 }
 
-// ── profile ──
 const profile = ref({})
 const nickname = ref('')
 function saveProfile() {
@@ -853,11 +837,9 @@ function saveProfile() {
     })
 }
 
-// ── security ──
 const providers = ref([])
-const emailConfigured = ref(null) // null=未知
+const emailConfigured = ref(null)
 const expiredMap = ref({})
-// Issue #4481：/auth/me 回传的申请邮箱同步状态（null=无申请记录/读失败）
 const betaApplyEmailStatus = computed(function () {
   const s = profile.value && profile.value.beta_apply_email_status
   return s && typeof s === 'object' ? s : null
@@ -891,14 +873,8 @@ function channelConfigured(provider) {
   })
   return !!(info && info.configured)
 }
-// D102-L v6 职责分域（2026-11-08 用户裁定 / 2026-11-14 复核恢复）：
-// 第三方账号行 = OAuth 域 —— 弹层纯 OAuth，未开通 OAuth 的渠道不渲染绑定入口，
-// 文案指路「凭据管理」配 PAT；PAT 的一切（配置/清除）只归凭据 tab。
-// 账号安全 tab = OAuth 域：弹层由共享 BindDialog 组件实现（allowPat=false，纯 OAuth；
-// 未开通 OAuth 的渠道由行级灰态处理，不在这里给 PAT 表单）。PAT 的一切归凭据 tab。
 const bindOpen = ref(false)
 function onBindOk(provider) {
-  // 绑定成功：本地 bindings 快照走 /auth/me 回读，然后在屏重渲染（与壳侧同源）
   bindOpen.value = false
   G.API.get('/auth/me')
     .then(function (me) {
@@ -915,9 +891,6 @@ function openBind(provider) {
   bindOpen.value = true
 }
 
-// 2026-11-13 合入 arch-weekly-11 补齐（其实现原在 static/js/pages/account.js）：令牌创建页直达链接。
-// github/gitcode 用官方实测过的预选参数链接；其余平台取 /auth/providers 的
-// pat_create_url（来自平台卡）；都没有就不渲染按钮（宁缺勿指错站）。
 const PAT_CREATE_URLS = {
   github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
   gitcode: 'https://gitcode.com/setting/token-classic/create',
@@ -946,14 +919,10 @@ function oauthOpenCenteredPopup(url) {
   )
   return registerOAuthPopup(popup)
 }
-// P0-2（Issue #3054）：把本页打开的 popup 引用登记到 window，供 shell 的
-// _onOAuthPopupMessage 做 event.source 双校验（未登记的窗口一律丢弃）。
-// 原实现只读取 __oauthPopupWin，全仓没有赋值点 → 该校验恒失效。
 function registerOAuthPopup(win) {
   try {
     G.window.__oauthPopupWin = win || null
   } catch (e) {
-    /* 跨域/受限环境忽略 */
   }
   return win
 }
@@ -991,7 +960,6 @@ function confirmBindSuccess(provider, btn, fromPostMessage) {
         _u.bindings = afterBindings
         G.window.localStorage.setItem('user', JSON.stringify(_u))
       } catch (e2) {
-        /* ignore */
       }
       G.window.localStorage.removeItem('repo_member_cache')
       showBindSuccessToast(provider)
@@ -1007,8 +975,6 @@ function confirmBindSuccess(provider, btn, fromPostMessage) {
     })
 }
 function fetchTransferContext(provider, btn) {
-  // Issue #3097：票据只在服务端（popup 模式不回传 body/URL），取票一律走
-  // GET /auth/transfer-context；失败必须可见（i18n），不得静默只报「操作失败」。
   G.API.get('/auth/transfer-context')
     .then(function (ctx) {
       const ticket = ctx && ctx.binding_ticket
@@ -1065,12 +1031,8 @@ function showTransferConfirm(provider, ticket, token) {
             if (_u.bindings.indexOf(provider) < 0) _u.bindings.push(provider)
             G.window.localStorage.setItem('user', JSON.stringify(_u))
           } catch (e) {
-            /* ignore：与老代码同款静默降级 */
           }
           closeModal()
-          // 2026-11-18：转移票据按设计不携带平台令牌 → 新绑定是 status=4
-          // （已绑定、待授权）。此时不能再弹"绑定成功"就把人送到项目页（那里只会
-          // 是空的），必须立刻引导再授权一次，把 token 落到新绑定上。
           const _need = (resp && resp.needs_reauth) || []
           if (_need.length) {
             G.app.showToast((resp && resp.hint) || t('transfer_need_reauth'))
@@ -1124,7 +1086,6 @@ function showBindSuccessToast(provider) {
 function navigateToRepos() {
   G.app.goToRepos()
 }
-// 解绑（含仓库影响警告 + 清理）
 function unbindProvider(provider) {
   G.app.showConfirm(
     t('unbind_confirm'),
@@ -1174,18 +1135,15 @@ function onUnbindSuccess(provider, d) {
       _u.bindings = d.bindings
       G.window.localStorage.setItem('user', JSON.stringify(_u))
     } catch (e) {
-      /* ignore：与老代码同款静默降级 */
     }
   }
   G.window.localStorage.removeItem('repo_member_cache')
-  // 清理被解绑平台的 currentRepo
   try {
     const cr = JSON.parse(G.window.sessionStorage.getItem('currentRepo') || 'null')
     if (cr && cr.repoKey && cr.repoKey.indexOf(provider + ':') === 0) {
       G.window.sessionStorage.removeItem('currentRepo')
     }
   } catch (e) {
-    /* ignore：与老代码同款静默降级 */
   }
   setTimeout(function () {
     if (G.app.initSidebarRepos) G.app.initSidebarRepos()
@@ -1200,21 +1158,11 @@ function onUnbindError(e) {
   }
 }
 
-// ── Issue #5261：当前密码框自动填充可见/可覆盖 ──
-// 浏览器密码管理器会把已保存的（旧）密码灌进 autocomplete="current-password" 的框：用户只看得到
-// 点阵、无从感知，点确认即拿旧值提交 →「当前密码错误」（改成功过一次后仍会反复复现）。
-// 口径：挂载置空 + 自动填充检测（框下提示 + 一键清空）+ 未发生受信输入前不把它当用户输入提交。
-// 判据三选一（任一命中即判为代填）：
-//   ① input 的 isTrusted === false —— 脚本 / 密码管理器程序化代填；
-//   ② 首个 input 早于用户 focus —— Chrome/Edge 内核代填会以 isTrusted=true 上报，靠先后顺序判；
-//   ③ 挂载后短时巡检 value 非空且从未输入 —— 部分浏览器代填不派发 input。
-// 三条都失效时仍有提交 gate 兜底：最坏退化为「请填写完整」，不会把旧密码当用户输入提交。
 function attachPwdAutofillGuard(input, opts) {
   opts = opts || {}
   const state = { typed: false, autoFilled: false, focused: false, muting: false }
   if (!input) return state
   const hint = opts.hintEl || null
-  // 挂载置空：浏览器此刻可能已代填，先清掉，再由下面的事件/巡检重新判定「是否又被代填」
   input.value = ''
   function sync() {
     if (typeof opts.onChange === 'function') opts.onChange(input.value, state)
@@ -1233,7 +1181,6 @@ function attachPwdAutofillGuard(input, opts) {
     try {
       input.focus()
     } catch (e) {
-      /* focus 失败（只读态/老浏览器）不影响清空结果 */
     }
     state.muting = false
   }
@@ -1260,7 +1207,6 @@ function attachPwdAutofillGuard(input, opts) {
     if (state.muting) return
     const trusted = !!(ev && ev.isTrusted === true)
     if (trusted && state.focused) {
-      // 用户主动输入（键盘 / 粘贴 / 输入法）：提示随之收起
       state.typed = true
       state.autoFilled = false
     } else if (input.value) {
@@ -1270,7 +1216,6 @@ function attachPwdAutofillGuard(input, opts) {
     sync()
     paint()
   })
-  // 代填不派发 input 的浏览器：挂载后短时巡检补判定（已存在用户输入时不覆盖）
   function probe() {
     if (!state.typed && !state.muting && input.value) {
       state.autoFilled = true
@@ -1284,9 +1229,7 @@ function attachPwdAutofillGuard(input, opts) {
   return state
 }
 
-// ── 密码/邮箱弹窗组 ──
 function showChangePassword() {
-  // Issue #3469 验收 11：不可投递邮箱（noreply.* / 非邮箱字面串）不作为可用验证方式
   const hasEmail = profile.value && profile.value.email && profile.value.email_deliverable !== false
   const html =
     '<h3>' +
@@ -1298,7 +1241,6 @@ function showChangePassword() {
     '<div class="srow"><label>' +
     esc(t('current_password_label')) +
     '</label><input type="password" id="cpCurr" class="kb-input" autocomplete="current-password"></div>' +
-    // Issue #5261：自动填充提示条 + 一键清空挂载点（默认隐藏，沿用弹窗内联样式，不新增 CSS）
     '<div id="cpCurrHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>' +
     '<div class="srow"><label>' +
     esc(t('new_password_label')) +
@@ -1319,14 +1261,11 @@ function showChangePassword() {
         '</a></p>'
       : '')
   showModal(html, function (root) {
-    // Issue #5261：当前密码框挂自动填充守卫（挂载置空 + 代填提示 + 一键清空）
     const cpGuard = attachPwdAutofillGuard(root.querySelector('#cpCurr'), {
       hintEl: root.querySelector('#cpCurrHint')
     })
     root.querySelector('#cpCancel').onclick = closeModal
     root.querySelector('#cpOk').onclick = function () {
-      // 未发生受信用户输入（浏览器代填了旧密码而用户没动过它）→ 按「未填写」拦下：
-      // 给「请填写完整」而不是把旧密码提交上去换回「当前密码错误」。
       if (!cpGuard.typed) {
         G.app.showToast(t('please_fill_all'))
         return
@@ -1353,8 +1292,6 @@ function showChangePassword() {
           loadTab()
         })
         .catch(function (e) {
-          // Issue #5261：后端回 PASSWORD_INVALID 时按码引导（浏览器代填旧密码是主因，
-          // 裸「当前密码错误」无法提示「清空重填」）；无码（旧后端/其它失败）回退原 message。
           const code = (e && (e.error_code || (e.detail && e.detail.error_code))) || ''
           if (code === 'PASSWORD_INVALID') {
             G.app.showToast(t('err_password_autofill'))
@@ -1367,8 +1304,6 @@ function showChangePassword() {
     if (forgot) forgot.onclick = showResetPassword
   })
 }
-// Issue #5236：邮件服务未配置的统一提示——入口级专用文案 + 配置帮助深链
-// 沿用 shell/js/app.js showToast(msg, desc, duration, {text, url}) 四参约定。
 const EMAIL_CONFIG_HELP_URL = '/static/help.html#/developer/04-storage-and-email'
 function showEmailNotConfiguredToast(msgKey) {
   G.app.showToast(t(msgKey), t('email_not_configured_hint'), 6000, {
@@ -1378,7 +1313,6 @@ function showEmailNotConfiguredToast(msgKey) {
 }
 function showResetPassword() {
   const email = profile.value.email
-  // Issue #3469 验收 11：有 email 列但收不到信时不给重置入口
   if (!email || profile.value.email_deliverable === false || emailConfigured.value === false) {
     if (emailConfigured.value === false)
       showEmailNotConfiguredToast('reset_pwd_blocked_by_email')
@@ -1528,8 +1462,6 @@ function showSetPassword() {
     }
   })
 }
-// Issue #3469 P：改绑链 400 一律带 error_code，四种失败原因必须可区分；
-// 原来弹层只 showToast(e.message || '操作失败')，把「邮箱被占」和「验证码过期」压成一句。
 const CE_ERR_KEY = {
   EMAIL_FORMAT: 'err_email_format',
   EMAIL_SAME: 'err_email_same',
@@ -1550,10 +1482,6 @@ function changeEmailErrText(e) {
   }
   return (e && e.message) || '操作失败'
 }
-// Issue #3469 G：改绑前必须二次认证，因子档位由 send-code 返回的 require_factor 决定：
-//   password       → 当前密码框
-//   old_email_code → 原邮箱验证码框（后端已把确认码发到原邮箱）
-//   none           → 不渲染（无密码且原邮箱不可投递的账号靠这条自救，不得把改绑堵死）
 function renderChangeEmailFactor(root, factor) {
   const host = root.querySelector('#ceFactor')
   if (!host) return
@@ -1565,7 +1493,6 @@ function renderChangeEmailFactor(root, factor) {
       '<div class="srow"><label>' +
       esc(t('current_password')) +
       '</label><input type="password" id="ceCurPwd" class="kb-input" autocomplete="current-password"></div>' +
-      // Issue #5261：同族对齐——二次认证密码框与改密弹窗共用同一自动填充提示（不改提交条件）
       '<div id="ceCurPwdHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>'
     attachPwdAutofillGuard(host.querySelector('#ceCurPwd'), {
       hintEl: host.querySelector('#ceCurPwdHint')
@@ -1604,7 +1531,6 @@ function showChangeEmail() {
     '<div class="srow"><label>' +
     esc(t('verification_code')) +
     '</label><input type="text" id="ceCode" class="kb-input" maxlength="6"></div>' +
-    // Issue #3469 G：二次认证因子输入框挂载点（send-code 拿到 require_factor 后再渲染）
     '<div id="ceFactor"></div>' +
     '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
     '<button class="bt bt-o" id="ceCancel">' +
@@ -1628,7 +1554,6 @@ function showChangeEmail() {
             hintEl.innerHTML = esc(t('code_sent_to_new_email')) + '：<b>' + esc(email) + '</b>'
           root.querySelector('#ceStep1').style.display = 'none'
           root.querySelector('#ceStep2').style.display = 'flex'
-          // Issue #3469 G：按后端 require_factor 渲染二次认证输入（none 时什么都不渲染）
           renderChangeEmailFactor(root, d && d.require_factor)
         })
         .catch(function (e) {
@@ -1644,7 +1569,6 @@ function showChangeEmail() {
         return
       }
       const body = { new_email: email, code: code }
-      // Issue #3469 G：只把真正渲染出的因子字段塞进 body（none 时两者都不出现）
       const pwdEl = root.querySelector('#ceCurPwd')
       if (pwdEl) {
         const curPwd = pwdEl.value.trim()
@@ -1670,8 +1594,6 @@ function showChangeEmail() {
           loadTab()
         })
         .catch(function (e) {
-          // 后端回 NEED_SECOND_FACTOR 且带 require_factor 时补渲染缺的因子框，
-          // 让用户就地补齐，不必重走 send-code（避免档位不一致时卡死）。
           if (e && e.error_code === 'NEED_SECOND_FACTOR') {
             renderChangeEmailFactor(root, (e.detail && e.detail.require_factor) || e.require_factor)
           }
@@ -1681,12 +1603,9 @@ function showChangeEmail() {
   })
 }
 
-// ── 注销账号 ──
 function showDeleteAccount() {
   const hasPwd = profile.value ? profile.value.has_password : false
   const hasEmail = profile.value ? !!profile.value.email : false
-  // Issue #3469 验收 11：邮箱验证方式的判据必须排除「不可投递」地址
-  // （noreply.* 私有中转等占位邮箱收不到验证码，不能当作能收码的验证通道）。
   const canVerifyByEmail = hasEmail && !!profile.value.email_deliverable && emailConfigured.value !== false
   const bindings = (profile.value && profile.value.bindings) || []
   const methods = []
@@ -1852,8 +1771,6 @@ function doDeleteOauth(provider) {
       }
       function handler(ev) {
         if (ev.origin !== G.window.location.origin) return
-        // P0-2（Issue #3054）：除 origin 外还须校验 source 是本流程打开的 popup，
-        // 否则同源任意窗口可伪造 oauth_result（伪注销 / 提交任意 delete_oauth_state）。
         if (ev.source !== popup) return
         const data = ev.data
         if (!data || data.type !== 'oauth_result') return
@@ -1906,14 +1823,12 @@ function doDeleteOauth(provider) {
       try {
         popup.close()
       } catch (e2) {
-        /* ignore */
       }
       modal.locked = false
       G.app.showToast(e.message || '操作失败')
     })
 }
 
-// ── credentials（Issue #474：接口只回存在性，字段用 ******** 占位，明文按需 reveal）──
 const MASK = '********'
 const hwAk = ref('')
 const hwSk = ref('')
@@ -1924,7 +1839,6 @@ const hwSkRevealed = ref(false)
 let cloudCredOriginal = { ak: '', sk: '' }
 let cloudCredRevealed = { ak: null, sk: null }
 const revealModal = reactive({ open: false, field: '', password: '', busy: false, error: '', autoFilled: false })
-// Issue #5261：查看明文弹窗的密码框守卫（与改密弹窗同一套自动填充判据；只做提示与清空）
 const revealPwdEl = ref(null)
 let revealPwdGuard = null
 function clearRevealPassword() {
@@ -1942,7 +1856,6 @@ function maskField(field) {
 function onRevealClick(field) {
   const revealed = field === 'ak' ? hwAkRevealed.value : hwSkRevealed.value
   if (revealed) {
-    // 再点一次 = 收回明文，回到掩码占位
     cloudCredRevealed = { ...cloudCredRevealed, [field]: null }
     maskField(field)
     return
@@ -1953,7 +1866,6 @@ function onRevealClick(field) {
   revealModal.error = ''
   revealModal.busy = false
   revealModal.autoFilled = false
-  // Issue #5261：弹窗是 v-if 重建的，每次打开重新挂守卫（挂载置空 + 代填提示）
   revealPwdGuard = null
   nextTick(function () {
     revealPwdGuard = attachPwdAutofillGuard(revealPwdEl.value, {
@@ -1972,7 +1884,6 @@ function doReveal() {
   }
   revealModal.busy = true
   revealModal.error = ''
-  // provider 固定 huawei_cloud（本页只有华为云 AK/SK 走 reveal）
   G.API.post(
     '/settings/credentials/reveal',
     { provider: 'huawei_cloud', field: revealModal.field, password: pwd },
@@ -1998,7 +1909,6 @@ function doReveal() {
     .catch(function (e) {
       revealModal.busy = false
       const msg = (e && ((e.detail && e.detail.message) || e.message)) || ''
-      // 服务端提示（密码错误/频率限制）已可读，优先原样展示
       revealModal.error = msg || t('reveal_failed')
     })
 }
@@ -2006,7 +1916,6 @@ function saveCloudCreds() {
   const body = {}
   const akVal = hwAk.value.trim()
   const skVal = hwSk.value.trim()
-  // 占位符/未改动/reveal 回来的原值都不回传（清空 = 显式清除）
   if (akVal !== MASK && akVal !== cloudCredOriginal.ak && akVal !== (cloudCredRevealed.ak || ''))
     body.huawei_cloud_ak = akVal
   if (skVal !== MASK && skVal !== cloudCredOriginal.sk && skVal !== (cloudCredRevealed.sk || ''))
@@ -2025,25 +1934,18 @@ function saveCloudCreds() {
     })
 }
 
-// ── 第三方仓库凭据（平台卡驱动：OAuth 三态徽章 + PAT 两态徽章 + 配置/清除）──
 const repoPlatforms = ref([])
 const platformCreds = ref({})
 const oauthCfg = ref({})
 function hasPat(provider) {
-  // 2026-11-18：只认"真的 PAT"（exists=true）。后端以前用 get_user_token_for 判存在性，
-  // OAuth 令牌会被算成 PAT → 只做过授权的账号也显示"PAT 已配置"，点清除又清不掉。
   const c = platformCreds.value[provider + '_pat']
   return !!(c && c.exists === true)
 }
-// PAT 行在但解不开（密钥变更/记录损坏）→ 必须显示"已损坏，请重配"，不能显示"未配置"
 function patBroken(provider) {
   const c = platformCreds.value[provider + '_pat']
   return (c && c.broken) || ''
 }
-// 令牌来源：pat / oauth / none（凭据页要把"PAT 配置"与"登录授权提供"分开说）
 function patExpires(provider) {
-  // Issue #3580/PR#1854：PAT 到期信息由后端 <p>_pat 状态给出（expires_at / expires_in_days
-  // / expires_state=ok|soon|expired|unknown）。没有就是空，前端不猜。
   const c = platformCreds.value[provider + '_pat'] || {}
   return {
     at: c.expires_at || '',
@@ -2065,7 +1967,6 @@ function refreshRepoCreds() {
     G.window.localStorage.removeItem('repo_member_cache')
     if (G.window.invalidateProjectsCache) G.window.invalidateProjectsCache()
   } catch (e) {
-    /* 缓存失效失败不阻断主流程 */
   }
 }
 const patOpen = ref(false)
@@ -2078,7 +1979,6 @@ function onPatSaved() {
   patOpen.value = false
   refreshRepoCreds()
   if (G.app && G.app.showToast) G.app.showToast(t('credentials_saved'))
-  // 关系行由服务端 hooks.on_pat_saved 写；前端快照必须重拉，否则仓库页/引导门还按旧快照判定
   if (G.app && typeof G.app.refreshRepoLinks === 'function') G.app.refreshRepoLinks()
   if (G.app && typeof G.app.loadProfile === 'function') G.app.loadProfile()
   switchTab('credentials')
@@ -2099,7 +1999,6 @@ function patDialogConfigured() {
 }
 
 function clearPat(provider) {
-  // 有 OAuth 绑定 → 只清 PAT 回落 OAuth；无绑定 → 平台级解绑（后端四象限级联）
   const note = isBound(provider) ? t('pat_clear_fallback_note') : t('pat_clear_unbound_note')
   G.app.showConfirm(
     esc(t('confirm_clear_pat_prefix') + pName(provider) + t('confirm_clear_pat_suffix')) + note,
@@ -2110,12 +2009,10 @@ function clearPat(provider) {
         .then(function () {
           refreshRepoCreds()
           G.app.showToast(t('pat_cleared'))
-          // D109：清 PAT 会让用户↔平台关系归零（后端 _cascade_pat_clear → hook 撤销）。
-          // 前端快照不刷新的话，首页判据还是旧 has_any=true，会把人送回项目页。
           if (G.app && typeof G.app.refreshRepoLinks === 'function') {
             G.app.refreshRepoLinks().then(function (d) {
               if (!d || !d.has_any) {
-                try { G.window.sessionStorage.removeItem('currentRepo') } catch (e) { /* 无会话键则忽略 */ }
+                try { G.window.sessionStorage.removeItem('currentRepo') } catch (e) {  }
                 if (typeof G.app.goToRepos === 'function') G.app.goToRepos()
               }
               loadTab()
@@ -2132,12 +2029,10 @@ function clearPat(provider) {
   )
 }
 
-// ── appearance ──
 const theme = ref('apple')
 const mode = ref('light')
 const lang = ref('zh')
 const langSwitching = ref(false)
-// 2026-11-12 默认风格退役（第一步）：外观页只保留 Liquid Glass，setTheme 只接受 apple
 function selectTheme() {
   if (!G.app.setTheme) {
     G.app.showToast(t('theme_switch_unavailable'))
@@ -2160,7 +2055,6 @@ function selectLang(l) {
     .then(function (result) {
       lang.value = l
       if (result.failed === 0) {
-        // Issue #273：语言切换成功不再弹「Success」（用户已看到界面语言变化，弹窗是噪音）
       } else if (result.failed < result.total) {
         G.app.showToast(
           G.I18N.t('common.success') +
@@ -2187,9 +2081,7 @@ function capName(c) {
   const en = G.I18N.getLang && G.I18N.getLang() === 'en'
   return en ? (c.name_en || c.code) : (c.name_zh || c.code)
 }
-// ── apikeys ──
 const apiKeys = ref([])
-// 业务要求（2026-12-21 确认）：API Key 有效期默认 90 天。
 const newKeyValidity = ref('90')
 const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
 function apiKeyValidUntil() {
@@ -2265,14 +2157,12 @@ function revokeApiKey(k) {
   )
 }
 
-// ── 通用 modal（等价老 _accountShowModal：innerHTML + 绑定回调）──
 const modal = reactive({ open: false, html: '', locked: false })
 function showModal(html, binder) {
   modal.html = html
   modal.open = true
   modal.locked = false
   if (binder) {
-    // v-html 渲染是异步的——nextTick 后绑定
     setTimeout(function () {
       const root = document.querySelector('.ac__modal')
       if (root) binder(root)
@@ -2287,9 +2177,6 @@ function onModalMask() {
   if (!modal.locked) closeModal()
 }
 
-// ── 内测白名单资格（Issue #4254）──
-// 判据只有一条：未命中内测白名单就提示（与建号来源无关——OAuth 建号但不在
-// 白名单的用户同样需要去申请）；接口异常 / 未返回数据时不提示（不误打扰）。
 const betaEligibility = ref({})
 const showBetaHint = computed(function () {
   const b = betaEligibility.value || {}
@@ -2313,7 +2200,6 @@ function openBetaApply() {
   G.window.location.href = url
 }
 
-// ── tab 加载 ──
 function loadTab() {
   tabError.value = ''
   if (tab.value === 'profile') {
@@ -2357,7 +2243,6 @@ function loadTab() {
       })
   } else if (tab.value === 'credentials') {
     tabLoading.value = true
-    // 平台卡（/settings/vcs/platforms）+ 凭据存在性 + OAuth 配置态 + 绑定/过期态，四路并发
     Promise.all([
       G.API.get('/settings/vcs/platforms').catch(function () {
         return { platforms: [] }
@@ -2392,7 +2277,6 @@ function loadTab() {
           expiredMap.value = m
         }
         const hw = (d && d.huawei_cloud) || {}
-        // Issue #474：接口只回存在性（ak_exists/sk_exists），不回明文 → 已配置显示 ******** 占位
         hwAkExists.value = !!hw.ak_exists
         hwSkExists.value = !!hw.sk_exists
         hwAk.value = hwAkExists.value ? MASK : ''
@@ -2418,7 +2302,6 @@ function loadTab() {
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
 } else if (tab.value === 'im') {
-    // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
     tabLoading.value = false
   } else if (tab.value === 'permissions') {
     loadMyPermissions()
@@ -2431,7 +2314,7 @@ function configureKey(k) {
   if (!k || !k.id) return
   try {
     localStorage.setItem('permission_preselect_key', String(k.id))
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
   G.app.nav('permissions', 'personal')
 }
 function configureApiKeyPermissions() {
@@ -2500,9 +2383,7 @@ function loadApiKeys() {
     })
 }
 
-// app.js 契约：OAuth 回调页 (need_transfer) 延迟调 _accountShowTransferConfirm
 G.window._accountShowTransferConfirm = showTransferConfirm
-// app.js 契约：回调页 need_transfer 但 URL 不带票据 → 由本函数调接口取票（失败可见）
 G.window._accountFetchTransferContext = fetchTransferContext
 
 onMounted(function () {
@@ -2520,12 +2401,10 @@ onMounted(function () {
 .ac__mb {
   margin-bottom: 12px;
 }
-/* Issue #5236：邮件服务未配置降级卡的配置帮助深链 */
 .ac__helplink {
   color: var(--a);
   text-decoration: underline;
 }
-/* Issue #4254：内测提示条（非阻断） */
 .ac__betahint {
   display: flex;
   align-items: center;
@@ -2554,8 +2433,6 @@ onMounted(function () {
   margin-bottom: 0;
 }
 .ac__prow {
-  /* 尺寸/边框/圆角/背景/阴影统一由 app.css §23c（行容器单一源）提供，
-     此处只保留账号卡自身的布局细节（Issue #3081 第 5 条）。 */
 }
 .ac__prow--expired {
   border-color: var(--r);
@@ -2644,11 +2521,9 @@ onMounted(function () {
   background: var(--bg);
   opacity: 0.5;
 }
-/* 已绑定行：平台 logo 与原未绑定行同一槽位（不再在名字前重复渲染，避免名字右移） */
 .ac__avatar--brand {
   background: var(--bg);
 }
-/* 账号 + 绑定时间合成一行元信息（与未绑定行的 hint 行同一视觉重量） */
 .ac__meta {
   display: flex;
   align-items: baseline;
@@ -2705,7 +2580,6 @@ onMounted(function () {
 .ac__crow {
   align-items: center;
 }
-/* 凭据页徽章（OAuth 三态 + PAT 两态） */
 .ac__badge {
   padding: 2px 6px;
   border-radius: 4px;
@@ -2767,7 +2641,6 @@ onMounted(function () {
   line-height: 1.6;
 }
 .ac__themegrid {
-  /* 默认风格退役后只剩一张卡：单列，最宽 520px，别留半张空位 */
   display: grid;
   grid-template-columns: minmax(0, 520px);
   gap: 16px;
@@ -3039,7 +2912,6 @@ onMounted(function () {
   font-size: 12px;
   word-break: break-all;
 }
-/* Issue #474：reveal 弹窗说明与错误提示（与弹窗同宽的内联文案） */
 .ac__reveal-desc {
   margin-bottom: 12px;
 }

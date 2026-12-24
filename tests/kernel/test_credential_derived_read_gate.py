@@ -1,8 +1,3 @@
-"""评审修复 5：历史 derived 只读回退的显式禁用开关。
-
-默认关闭保留迁移/回滚窗口；开启后环内未命中不再按 JWT_SECRET 派生解密，
-环内显式 kid（含 derived 家族名）仍按环内密钥解。
-"""
 from __future__ import annotations
 
 import base64
@@ -63,7 +58,6 @@ def _legacy_key():
     return hashlib.sha256(JWT_SECRET.encode()).digest()
 
 
-# ---------- 开关真值解析 ----------
 
 @pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", "on", " On "])
 def test_switch_truthy_values_enable_gate(monkeypatch, raw):
@@ -81,7 +75,6 @@ def test_switch_defaults_off(monkeypatch):
     assert cc.forbid_derived_credential_read() is False
 
 
-# ---------- 默认/关闭：保留 derived 回退（迁移与回滚窗口） ----------
 
 @pytest.mark.parametrize("raw", [None, "0", "false", "off"])
 def test_derived_fallback_readable_when_switch_off(monkeypatch, raw):
@@ -94,7 +87,6 @@ def test_derived_fallback_readable_when_switch_off(monkeypatch, raw):
     assert cc.decrypt(_seal(legacy, kid, "legacy-token")) == "legacy-token"
 
 
-# ---------- 开启：derived 家族回退全部被拦 ----------
 
 @pytest.mark.parametrize("kind", ["derived", "derived-sha256", "hkdf2"])
 def test_switch_on_blocks_derived_fallback(monkeypatch, kind):
@@ -115,7 +107,6 @@ def test_switch_on_blocks_derived_fallback(monkeypatch, kind):
     assert ei.value.kid == kid
 
 
-# ---------- 环内命中不受开关影响（含显式配置的 derived 家族 kid） ----------
 
 @pytest.mark.parametrize("case", ["independent", "derived-bare", "derived-sha256", "hkdf2"])
 def test_switch_on_keeps_ring_hits(monkeypatch, case):
@@ -137,7 +128,6 @@ def test_switch_on_keeps_ring_hits(monkeypatch, case):
     assert cc.decrypt(env) == "ring-token"
 
 
-# ---------- 告警一次且不含敏感值 ----------
 
 def test_switch_on_warns_once_without_secret_material(monkeypatch, caplog):
     secret = "JWT-SECRET-DO-NOT-LEAK-0123456789abcdef"
@@ -166,7 +156,6 @@ def test_switch_on_warns_once_without_secret_material(monkeypatch, caplog):
     assert base64.b64encode(RING_KEY).decode() not in joined
 
 
-# ---------- 开关逐次读取：关闭后回退立即恢复 ----------
 
 def test_switch_reads_env_per_call_and_rollback_restores_fallback(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)

@@ -1,9 +1,3 @@
-"""busy_slots 统一递减回归测试（local-engine-busy-slots-zombie-fix-design.md 方案 B）。
-
-背景（#256）：本机引擎 busy_slots 残留僵尸计数 → local_claimer/claim_by_tag 误判满载 →
-队列卡死、流水线节点不亮。修复：所有「任务不再占用引擎槽位」的路径统一收敛到
-`release_busy_slot`（防越界），保证终态/requeue/回收后计数恒等于实际 running/dispatched 数。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -54,7 +48,6 @@ def _seed_task(tid: str, status: str, rid: int = RT):
 
 
 def _seed_running_with_rid(tid: str, rid: int):
-    """构造 running 任务绑定指定 runtime（供回收测试用，不受默认 RT 约束）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -124,7 +117,6 @@ class TestTerminalPathsReleaseSlot:
         assert st == "queued"
 
     def test_consecutive_tasks_no_leak(self):
-        """UT-06：串行 N 个任务全部终态后 busy_slots 归零（无泄漏）。"""
         _seed_runtime(busy=0)
         for i in range(5):
             tid = f"t_busy_loop{i}"
@@ -134,11 +126,6 @@ class TestTerminalPathsReleaseSlot:
 
 
 class TestAutopilotFinalizeReleasesSlot:
-    """UT-07（L1）：autopilot 终态（_finalize_autopilot_task）必须释放槽位。
-
-    修复前：scheduler._finalize_autopilot_task 直接 UPDATE agent_tasks 置终态，
-    绕过 update_task_status → 无 release_busy_slot → busy_slots 泄漏。
-    """
 
     def test_autopilot_fail_releases_slot(self):
         from src.domains.runtime.engine.scheduler import _finalize_autopilot_task
@@ -165,11 +152,6 @@ class TestAutopilotFinalizeReleasesSlot:
 
 
 class TestSweeperRecycleReleasesSlot:
-    """UT-08（L2）：sweeper 兜底回收 running/dispatched 任务必须释放槽位。
-
-    修复前：cleanup.sweep_stuck_agent_tasks_once 直接 UPDATE agent_tasks 置 failed，
-    对已占槽任务（running/dispatched）无 release_busy_slot → busy_slots 泄漏。
-    """
 
     def test_sweeper_running_recycle_releases(self):
         from src.domains.runtime.engine import cleanup
@@ -188,10 +170,9 @@ class TestSweeperRecycleReleasesSlot:
         assert bs == 2, f"回收 running 任务后 busy_slots 应 -1, got {bs}"
 
     def test_sweeper_queued_task_no_release(self):
-        """queued（runtime_id=0）任务不占槽 → 回收时不得把 0 减成负数/误减。"""
         from src.domains.runtime.engine import cleanup
         rid = 9003
-        _seed_runtime(busy=1)  # RT=9001 占槽 1
+        _seed_runtime(busy=1)
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id='t_busy_swp_q'")

@@ -19,7 +19,7 @@
             {{ st.label }} <b>{{ st.n }}</b>
           </button>
         </div>
-        <!-- 错误态必须可操作：只报原因不让用户重试，等于把用户堵在这一页。 -->
+        
         <div v-if="sandboxError" class="gw-err" role="alert" data-testid="sandboxes-error">
           <span class="gw-err-text">{{ humanizeErrorText(sandboxError) }}</span>
           <button class="btn btn-o btn-sm gw-err-retry" :disabled="sandboxLoading || sandboxQuerying" @click="loadSandboxes()">{{ tr('retry') }}</button>
@@ -132,8 +132,6 @@ defineProps([
   'toggleRiskPop',
 ])
 const sandboxSearch = defineModel('sandboxSearch')
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)

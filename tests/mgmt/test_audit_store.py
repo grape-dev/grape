@@ -1,4 +1,3 @@
-"""mgmt 审计存储/查询/清理/队列消费回归。"""
 import sqlite3
 import threading
 import time

@@ -1,13 +1,3 @@
-"""obs-track 收数模块 5 个缺陷的回归（外部审阅 P0-1/P0-2/P0-3/P1-1/P1-2）。
-
-每条都按 TASK 的验收口径断言，不测实现细节：
-
-- P0-1 同一 (day, reason, name) 连触发 3 次 → cnt 恰好 3；跨天各记各的
-- P0-2 事件行带 node_kind；未命中归 other 且 dim_node 留原值
-- P0-3 灌 6 万个不同 IP → 限流字典不超过上限；过期状态可被清理
-- P1-1 队列 ≥80% → 响应体 sampled=true 且 dropped>0
-- P1-2 ts=1999 → 落库 day 是今天，并记一次 clock_skew
-"""
 import os
 import sys
 import time
@@ -16,19 +6,17 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.migrations.track_obs_tables import ensure_track_tables  # noqa: E402
-from src.domains.insight.track import routes, store  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.insight.migrations.track_obs_tables import ensure_track_tables
+from src.domains.insight.track import routes, store
+from src.kernel.session_manager import db, db_lock
 
 META = {"app_id": "grape-dsh", "app_version": "0.0.0", "channel": "test",
         "device_id": "dev-test", "session_id": "sess-test"}
 
 
 def _col(name: str) -> int:
-    """按 _INSERT_SQL 的列序取下标（列序与 build_row 的约定）。"""
     cols = store._INSERT_SQL.split("(", 1)[1].split(")", 1)[0]
     names = [c.strip() for c in cols.split(",")]
-    # id 由 writer 用 uuid 补在最前，build_row 不返回它 → 下标要减 1
     return names.index(name) - (1 if names and names[0] == "id" else 0)
 
 
@@ -43,7 +31,6 @@ def _schema():
     ensure_track_tables()
 
 
-# ── P0-1 拒收台账必须累加 ───────────────────────────────────────
 def test_reject_counter_accumulates():
     day, name = "2099-01-01", "test.evt.p01"
     with db_lock:
@@ -58,7 +45,6 @@ def test_reject_counter_accumulates():
         (day, "unknown_event", name),
     ) == 3
 
-    # 跨天各记各的
     store.record_rejects("2099-01-02", [("unknown_event", name)])
     assert _row_int(
         "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
@@ -67,18 +53,16 @@ def test_reject_counter_accumulates():
 
 
 def test_reject_writes_are_committed():
-    """没有 commit 的写在本连接 rollback 后必须消失——防止「无异常、行不存在」型漏修。"""
     day, name = "2099-01-03", "test.evt.commit"
     store.record_rejects(day, [("unknown_event", name)])
     with db_lock:
-        db.rollback()          # 未提交的事务会被丢弃；已提交的不受影响
+        db.rollback()
     assert _row_int(
         "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
         (day, "unknown_event", name),
     ) == 1
 
 
-# ── P0-2 node_kind 落地 ────────────────────────────────────────
 def _evt(name: str, props: dict, ts: int = 0) -> dict:
     return {"event_id": f"test-{name}-{time.time_ns()}", "name": name, "type": "action",
             "client_ts": ts or int(time.time() * 1000), "page_id": "", "props": props}
@@ -96,7 +80,6 @@ def test_node_kind_written_to_event_row():
         ("grape-dsh", raw[:64]),
     ) == 1
 
-    # 原值仍完整留在 props_json（只进不查，但不删）
     assert raw in row2[_col("props_json")]
 
 
@@ -105,9 +88,7 @@ def test_node_kind_empty_when_no_node():
     assert row[_col("node_kind")] == ""
 
 
-# ── 字段注释（202611300012）────────────────────────────────────
 def test_every_track_column_has_comment():
-    """7 张表的每一列都必须在单一来源里带注释（MySQL 可读；SQLite 由 _strip_column_comments 剥离）。"""
     from src.domains.insight.track import ddl as track_ddl
 
     comments = track_ddl.column_comments()
@@ -118,7 +99,6 @@ def test_every_track_column_has_comment():
 
 
 def test_mysql_form_keeps_comments():
-    """MySQL 形态必须保留列注释，否则上线后库里的字段含义又变回空白。"""
     from src.domains.insight.track import ddl as track_ddl
 
     for raw in (
@@ -133,17 +113,15 @@ def test_mysql_form_keeps_comments():
         assert "COMMENT '" in raw
 
 
-# ── P0-3 限流状态有界 + 可清理 ─────────────────────────────────
 def test_limit_state_bounded_and_sweepable():
     routes._buckets.clear()
     routes._devices_daily.clear()
-    routes._sweep_at["ts"] = time.time()          # 本用例内不触发自动清理，专测上限
+    routes._sweep_at["ts"] = time.time()
 
     for i in range(routes._MAX_KEYS + 200):
         routes._allow(f"ip:10.0.{i // 65536}.{i % 65536}", 600)
     assert len(routes._buckets) <= routes._MAX_KEYS, "限流字典超过硬上限"
 
-    # 过期桶/跨天 device 记录必须被清掉
     now = time.time()
     from collections import deque
     routes._buckets["ip:stale"] = deque([now - routes._WINDOW - 5])
@@ -153,7 +131,6 @@ def test_limit_state_bounded_and_sweepable():
     assert "dev-old" not in routes._devices_daily
 
 
-# ── P1-1 降采样必须告知客户端 ──────────────────────────────────
 def test_downgrade_reports_dropped():
     events = [{"event_id": str(i)} for i in range(10)]
     kept, dropped = routes._downgrade(events, 0.85)
@@ -209,7 +186,6 @@ def test_collect_response_clean_when_not_pressured(monkeypatch):
     assert "sampled" not in body and body.get("accepted") == 2
 
 
-# ── P1-2 客户端时间戳钳制 ──────────────────────────────────────
 def test_clock_skew_falls_back_to_server_day():
     today = store.local_day(0)
     before = _row_int(

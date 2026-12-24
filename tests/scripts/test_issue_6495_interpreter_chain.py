@@ -1,8 +1,3 @@
-"""Issue #6495：门禁解释器的探测（scripts/grape-python.sh）与直调入口的 re-exec。
-
-探测链与依赖面只在 helper 里实现一次；这里从 helper 的 stdout/退出码、直调入口在真实
-解释器下跑出的门禁结论这两处可观察行为验证。
-"""
 from __future__ import annotations
 
 import os
@@ -37,7 +32,6 @@ def _run_gate(python, args=_MISSING_BASELINE, **env_extra):
 
 @pytest.fixture(scope="module")
 def bare_interpreter(tmp_path_factory):
-    """只带标准库的解释器：门禁运行期依赖一项都不在其中。"""
     venv = tmp_path_factory.mktemp("bare-venv") / "venv"
     created = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
                              capture_output=True, text=True)
@@ -76,7 +70,6 @@ def test_entry_fails_loud_when_explicit_interpreter_lacks_gate_deps(bare_interpr
 
 
 def test_entry_fails_loud_when_probe_helper_cannot_run(bare_interpreter, tmp_path):
-    """探测不可用（无 bash/超时）不得当作通过继续：必须显式失败，不裸抛 import 错误。"""
     r = _run_gate(bare_interpreter, PATH=str(tmp_path))
     assert r.returncode == 1
     assert "无法执行解释器探测" in r.stderr

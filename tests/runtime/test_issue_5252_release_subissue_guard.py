@@ -1,9 +1,3 @@
-"""Issue #5252：发布子单 webhook 回声守卫源码契约。
-
-发布子单由发布入口直通 sre（Issue #627 Plan C），其 issue_opened 回声不得再路由 vod。
-守卫判定必须先于 set_issue_stage，命中后 append_skipped_event(reason='release_subissue')
-并以 _PIPELINE_STOP 早退。本测试锁定唯一实现的源码顺序（按执行段定位）。
-"""
 
 import inspect
 

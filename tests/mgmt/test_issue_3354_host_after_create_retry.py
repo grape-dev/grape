@@ -1,23 +1,13 @@
-"""Issue #3354：建仓后自动托管对 VCS 就绪时序错误做有限退避重试。
-
-覆盖：
-- mock VCS 前 3 次 404（仓库刚建未就绪）→ 3 次重试（5s/15s/45s）后成功，
-  终态 webhook_id>0 且 host_status 清理为完整（空串）；
-- 4 次均 404 → 终态失败，host_error 含具体原因 + 已重试 3 次，host_status=webhook_missing；
-- 权限类错误（403）不重试，快速失败，host_error 含重试 0 次。
-
-测试 seam：create_new_repo 公开返回值 + managed_repos 落库字段 + 注入的 sleep 记录。
-"""
 
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.db_setup import init_database  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 REPO_KEY = "gitcode:owner/newrepo3354"
 

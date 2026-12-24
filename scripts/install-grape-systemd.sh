@@ -1,31 +1,4 @@
 #!/usr/bin/env bash
-# 把 Grape 四进程从「nohup 手工拉起（deploy/deploy3db.sh）」切换到 systemd 托管。
-#
-# 为什么必须托管：nohup 拉起的进程 PPID=1、无人监管，崩溃/重启后不会自愈；而
-# grape@.service 带 Restart=always + RestartSec=5 + KillSignal=SIGINT，是最小改动就能
-# 拿到自愈能力的路径（也是 .env / drop-in / 日志路径的既有约定）。
-#
-# 本脚本做的事（幂等，可重复执行）：
-#   1. 落一份三库 DSN 环境文件到 /etc/grape/grape-3db.env（root:grape 0640，不写进 .env）；
-#   2. 给四个角色写 drop-in：GRAPE_3DB_ENV（三库模式）+ 按角色的 GRAPE_GSB_BASE_URL；
-#      worker 额外装内存/重启 drop-in（deploy/systemd/grape-worker-oom.conf →
-#      grape@worker.service.d/30-worker-oom.conf，Issue #4203）；
-#   3. 停掉 nohup 遗留进程（pid 文件 + 端口兜底），避免和 Restart=always 抢端口；
-#   4. systemctl daemon-reload + enable --now grape@{mgmt,event,worker,insight}；
-#   5. 等 4/4 健康，打印 PID / MainPID 对照表（MainPID == /health 的 pid 才算真托管）；
-#   6. worker 看门狗（Issue #4438）——**必须在 4/5 之后**安装并启动：先做端口一致性
-#      校验（GRAPE_WATCHDOG_PORT 与 worker 端口事实源，不一致 exit 1），再首启写入
-#      last_restart_ts 宽限基准，避免对启动中的 worker 立即 restart。
-#
-# 用法（需要 root）：
-#   sudo scripts/install-grape-systemd.sh --3db-env /home/grape/.grape-rds-stage.env
-#   sudo scripts/install-grape-systemd.sh --3db-env <3db-env-file> --node-ip <node-lan-ip>
-#   sudo scripts/install-grape-systemd.sh --dry-run
-#
-# 回滚（回到 nohup 方式）：
-#   sudo systemctl disable --now grape@mgmt grape@event grape@worker grape@insight
-#   rm -f /etc/systemd/system/grape@*.service.d/20-3db.conf && sudo systemctl daemon-reload
-#   bash deploy/deploy3db.sh
 set -euo pipefail
 
 ROLES="mgmt event worker insight"
@@ -54,13 +27,13 @@ run() {
     if [ "$DRY_RUN" = "1" ]; then echo "[dry-run] $*"; else eval "$@"; fi
 }
 
-env_get() { # env_get <file> <key>：从 EnvironmentFile 读键值（文件缺失/未设置返回空）
+env_get() {
     [ -r "$1" ] || return 0
     sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?$2=//p" "$1" | tail -n1 \
         | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*#.*$//'
 }
 
-worker_port_fact_source() { # 与 scripts/grape-systemd-run.sh 同源解析 worker 端口
+worker_port_fact_source() {
     local f="$REPO/scripts/grape-systemd-run.sh" p=""
     if [ -r "$f" ]; then
         p="$(awk '
@@ -74,9 +47,6 @@ worker_port_fact_source() { # 与 scripts/grape-systemd-run.sh 同源解析 work
 }
 
 install_worker_watchdog() {
-    # Issue #4438：必须在 §4 enable --now + §5 健康核对之后调用。首装节点若在 worker
-    # 启动前启动看门狗，grace_ref 取不到 ActiveEnterTimestamp → ref=0 → 宽限失效，
-    # 会对「正在启动」的 worker 立即 restart（与安装器自身启动竞态）。
     local env_file="$ENV_DIR/grape.env"
     local expected_port watchdog_port state_dir
     expected_port="$(env_get "$env_file" GRAPE_WORKER_PORT)"
@@ -105,7 +75,6 @@ install_worker_watchdog() {
     run "systemctl daemon-reload"
     run "systemctl enable grape-worker-watchdog.service"
 
-    # 首启 last_restart_ts 基准：避免 worker ActiveEnterTimestamp 不可用时 ref=0。
     state_dir="$(env_get "$env_file" GRAPE_WATCHDOG_STATE_DIR)"
     [ -n "$state_dir" ] || state_dir=/var/lib/grape/watchdog
     if [ "$DRY_RUN" = "1" ]; then
@@ -117,12 +86,10 @@ install_worker_watchdog() {
         fi
     fi
 
-    # restart 对已停单元等同 start：重跑本脚本即可把在跑的旧版换成本仓库版本
     run "systemctl restart grape-worker-watchdog.service"
     say "watchdog → /usr/local/bin/grape-worker-watchdog.sh + grape-worker-watchdog.service (Issue #4438)"
 }
 
-# ── 0. 前置检查 ───────────────────────────────────────────────────────────────
 if [ "$(id -u)" != "0" ] && [ "$DRY_RUN" != "1" ]; then
     echo "需要 root：sudo $0 $*（只做体检不看改动可加 --dry-run）" >&2
     exit 1
@@ -130,7 +97,6 @@ fi
 [ -x "$REPO/venv/bin/python" ] || { echo "找不到 venv：$REPO/venv/bin/python" >&2; exit 1; }
 [ -f "$UNIT_DIR/grape@.service" ] || { echo "缺少 $UNIT_DIR/grape@.service（先安装 unit 模板）" >&2; exit 1; }
 
-# 三库 DSN 源文件：优先 --3db-env，其次本机既有的 stage 环境文件
 if [ -z "$SRC_ENV" ] && [ -r "$DEFAULT_STAGE_ENV" ]; then
     SRC_ENV="$DEFAULT_STAGE_ENV"
 fi
@@ -153,7 +119,6 @@ fi
 
 say "repo=$REPO node_ip=$NODE_IP 3db=$USE_3DB 源DSN=${SRC_ENV:-<none>}"
 
-# ── 1. 三库 DSN 环境文件 ─────────────────────────────────────────────────────
 if [ "$USE_3DB" = "1" ]; then
     if [ "$(readlink -f "$SRC_ENV")" != "$(readlink -f "$ENV_FILE" 2>/dev/null || echo "$ENV_FILE")" ]; then
         run "install -d -m 755 $ENV_DIR"
@@ -162,13 +127,11 @@ if [ "$USE_3DB" = "1" ]; then
     else
         say "DSN 文件已在 $ENV_FILE（原地使用）"
     fi
-    # 服务以 User=grape 运行，必须能读
     if [ "$DRY_RUN" = "0" ]; then
         runuser -u grape -- test -r "$ENV_FILE" || { echo "grape 用户读不到 $ENV_FILE" >&2; exit 1; }
     fi
 fi
 
-# ── 2. 每角色 drop-in ────────────────────────────────────────────────────────
 declare -A PORT=( [mgmt]=38081 [event]=38082 [worker]=38083 [insight]=38084 )
 for role in $ROLES; do
     dropin_dir="$UNIT_DIR/grape@$role.service.d"
@@ -184,9 +147,6 @@ for role in $ROLES; do
         printf "%b" "$body" > "$dropin"
         say "drop-in → $dropin"
     fi
-    # Issue #4203：worker 角色的内存上限 + 秒级重启参数（grape@worker.service 路径）。
-    # 生产 worker 走 grape@*.service → grape-systemd-run.sh，静态单元
-    # grape-worker-server.service 的 Memory*/Restart* 到不了这条路径，故用 drop-in 落值。
     if [ "$role" = "worker" ]; then
         if [ -f "$REPO/deploy/systemd/grape-worker-oom.conf" ]; then
             run "install -m 644 '$REPO/deploy/systemd/grape-worker-oom.conf' '$dropin_dir/30-worker-oom.conf'"
@@ -197,10 +157,8 @@ for role in $ROLES; do
     fi
 done
 
-# ── 3. 停掉 nohup 遗留进程（否则会和 Restart=always 抢同一端口）──────────────
 stop_nohup() {
     local stopped=0 role f pid port unit_pid
-    # 1) 按 deploy3db.sh 的 pid 文件停（有 pid 文件 = 一定是 nohup 拉起的）
     for role in $ROLES; do
         f="/home/grape/3db-$role.pid"
         [ -f "$f" ] || continue
@@ -214,8 +172,6 @@ stop_nohup() {
         rm -f "$f"
     done
     [ "$stopped" = "1" ] && sleep 3
-    # 2) 端口兜底：占着端口、又不是该单元 MainPID 的进程（会产生
-    #    address already in use → 新单元起不来）
     for role in $ROLES; do
         port="${PORT[$role]}"
         pid="$(ss -tlnp 2>/dev/null | awk -v p=":$port" '$4 ~ p {print $NF}' \
@@ -231,19 +187,16 @@ stop_nohup() {
 }
 [ "$DRY_RUN" = "1" ] && echo "[dry-run] stop_nohup()" || stop_nohup
 
-# ── 4. enable + start ───────────────────────────────────────────────────────
 run "systemctl daemon-reload"
 units=""
 for role in $ROLES; do units="$units grape@$role"; done
 run "systemctl enable --now $units" || { echo "enable/start 失败，查 journalctl -u grape@mgmt -n 50" >&2; exit 1; }
 if [ "$DRY_RUN" = "1" ]; then
     say "dry-run 结束：以上为将要执行的改动，未做 enable / 健康核对"
-    # 计划中的看门狗安装（真实执行在 §5 健康核对之后）
     install_worker_watchdog
     exit 0
 fi
 
-# ── 5. 健康核对 ─────────────────────────────────────────────────────────────
 health_path() { case "$1" in mgmt|insight) echo /api/health ;; *) echo /health ;; esac; }
 
 ok=0
@@ -261,7 +214,6 @@ mismatch=0
 for role in $ROLES; do
     port="${PORT[$role]}"
     unit_pid="$(systemctl show -p MainPID --value "grape@$role.service" 2>/dev/null || echo 0)"
-    # uvicorn 级 /health 才带 pid；/api/health 是应用级（无 pid），别拿它做托管判定
     health_pid="$(curl -s -m 3 "http://127.0.0.1:$port/health" 2>/dev/null \
         | python3 -c 'import json,sys;print(json.load(sys.stdin).get("pid","-"))' 2>/dev/null || echo -)"
     [ "$unit_pid" != "$health_pid" ] && mismatch=1
@@ -278,9 +230,6 @@ else
     say "WARN: 未达到 4/4 健康，查 journalctl -u grape@mgmt -n 80 / /home/grape/grape-logs/*.log" >&2
 fi
 
-# ── 5.5 worker 看门狗（Issue #4438：必须在 worker 启动且健康核对之后）──────────
-# 旧版把安装放在 §2.5（§4 enable --now 之前）：首装节点 worker 尚未 active 时
-# grace_ref=0 → 宽限不生效 → 对正在启动的 worker 立即 restart，与安装器自身启动竞态。
 if [ "$ok" = "1" ]; then
     install_worker_watchdog
 else

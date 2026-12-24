@@ -1,11 +1,3 @@
-/*
- * Issue #4236 — 流水线页表格空态（源码级断言）
- *
- *   1. pagePipes 为空时渲染空态行（colspan=8），不影响原有 v-for 数据行
- *   2. 存在无事件任务时空态文案含数量 N，且 N 与顶部提示条同源（tasks_without_events）
- *   3. 搜索无结果且无无事件任务时显示「无匹配」，与「确实没有事件/记录」区分
- *   4. zh/en 词条齐备，en 包无中文残留
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

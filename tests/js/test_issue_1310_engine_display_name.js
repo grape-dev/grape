@@ -1,14 +1,3 @@
-/*
- * Issue #1310：引擎显示名统一取值函数 engineDisplayName 单测
- *
- * 运行：node tests/js/test_issue_1310_engine_display_name.js
- *
- * 契约（与 workerDisplayName #701 同源）：
- *   - 正常：返回「引擎名（凭据名）」（全角括号），引擎名取 display_name || engine_name || name || instance_name
- *   - 凭据名空/空白：占位符 i18n common.unnamed_worker（«未命名设备»）
- *   - 不回退设备固有名称：engine_name/name 缺省时兜底 instance_name（兼容匹配）
- *   - 本机直连：worker_name=host_name 直接拼接
- */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');

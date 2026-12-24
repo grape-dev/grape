@@ -1,15 +1,3 @@
-"""Issue #4169 回归测试：/api/scenes/branches 上游错误映射（GET/POST）。
-
-缺陷：#383/#395 的「上游 404/401/403 不折叠成 502」只修了 repos.py；
-scenes 分支端点统一 `except Exception → 502` 并回吐上游原文，导致
-「仓库不存在/无权访问」与「代码托管平台网关故障」不可区分且泄露上游报文。
-
-覆盖：
-1. 共享模块 `_vcs_error_map`：状态码字段优先 + `failed (404)` / `HTTP 404` 双正则兜底；
-2. GET × {404, 401, 403, timeout, 500}：状态码/文案/无上游原文；
-3. POST × {404, 401, 403, timeout, 500} + 409/422 仍 409；
-4. 失败响应不入分支缓存。
-"""
 
 import os
 import sys
@@ -79,13 +67,11 @@ def _post(branch="feat/new"):
 
 
 def _assert_no_upstream_leak(text):
-    """响应体不得回吐上游原文/内部 URL（#383/#395 防泄露约定）。"""
     assert UPSTREAM_SECRET not in text, f"响应体泄露上游报文: {text}"
     assert UPSTREAM_URL not in text, f"响应体泄露上游 URL: {text}"
     assert "gitcode.com" not in text, f"响应体泄露上游域名: {text}"
 
 
-# === 1. 共享模块：状态码提取 ===
 
 
 class TestUpstreamStatusCode:
@@ -111,12 +97,10 @@ class TestUpstreamStatusCode:
         assert em.upstream_status_code(RuntimeError("random network glitch")) == 0
 
     def test_detail_body_number_is_not_treated_as_status(self):
-        # detail 是上游全文：其中的数字不得被误判为状态码
         assert em.upstream_status_code(
             {"error": "HTTP 502", "detail": "chunk 404 of 5"}) == 502
 
 
-# === 2. 共享模块：映射结果 ===
 
 
 class TestMapVcsError:
@@ -165,7 +149,6 @@ class TestMapVcsError:
         assert exc.detail["message"] == "分支已存在"
 
 
-# === 3. GET /api/scenes/branches/{owner}/{repo} ===
 
 
 class TestGetBranchesUpstreamErrors:
@@ -234,7 +217,6 @@ class TestGetBranchesUpstreamErrors:
             assert not scenes_mod._branches_cache, "失败响应不应入分支缓存"
 
 
-# === 4. POST /api/scenes/branches/{owner}/{repo} ===
 
 
 class TestCreateBranchUpstreamErrors:

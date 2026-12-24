@@ -1,15 +1,3 @@
-"""Issue #2133：引擎恢复加回闭环 + spawn_failed 派单缺口 + 任务绑定对账。
-
-覆盖：
-1. 认领闸门显式挡 spawn_failed（即使 worker_version 非空）；
-2. spawn_failed 时间窗：达告警阈值强告警、超第二阈值标记 degraded（不摘除）；
-3. 连续 M 次探活 ok 后自动加回场景绑定 + 任务绑定对账（已取消回写终态、
-   worker 从未收到的 dispatched 悬挂释放回 queued、busy_slots 收敛）；
-4. 加回幂等（重复加回不重复绑定、不重复回写）；
-5. #1982 复现链路回归：spawn_failed 期间不派单 → ok 恢复后自动出黑名单并加回；
-6. QA 审查补充：悬挂释放守卫（task_messages 活性 + 宽限窗）、WARN hint 幂等拼接、
-   readd 端点路由级测试（可见性 404 / 200 响应结构 / 幂等）。
-"""
 import os
 import sys
 import uuid
@@ -19,8 +7,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import recovery  # noqa: E402
+from src.session_manager import db, db_lock
+from src.domains.runtime.engine import recovery
 
 
 def _insert_credential(scope: str = "user"):
@@ -38,10 +26,9 @@ def _insert_credential(scope: str = "user"):
 
 def _insert_runtime(cid, name, healthy=1, **cols):
     keys = ["credential_id", "name", "status", "healthy", "installed", "scope", "last_seen_at"]
-    # scope 默认 user 级：readd/health-reset 口径下全局引擎不开放成员级手动操作
     vals = [cid, name, "online", healthy, 1, "user", "2026-11-12T00:00:00+00:00"]
     for k, v in cols.items():
-        if k in keys:  # 同名列覆盖默认值（如 scope="global"）
+        if k in keys:
             vals[keys.index(k)] = v
         else:
             keys.append(k)
@@ -98,7 +85,6 @@ def _insert_task(rid, status, completed_at=None, started_at=None, created_at=Non
 
 
 def _insert_task_message(tid, seq=1, created_at="2026-11-12T00:30:00+00:00"):
-    """插入一条 task_messages（模拟 worker 已收到任务并产出消息）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -153,7 +139,6 @@ def test_claim_gate_blocks_spawn_failed_even_with_worker_version():
                                   installed=True, healthy=True) is False
     assert _has_verified_executor("spawn_failed", "", credential_id=0,
                                   installed=True, healthy=True) is False
-    # 未回归：pending 有 worker_version 仍可认领；fail 仍被挡
     assert _has_verified_executor("pending", "2.0.0", credential_id=9) is True
     assert _has_verified_executor("failed", "", credential_id=9) is False
 
@@ -225,24 +210,20 @@ def test_ok_streak_auto_readds_scene_and_reconciles_tasks_idempotently():
                     assert out["recovered"] is False, "未达连续 M 次 ok 不得加回"
         assert out["recovered"] is True
 
-        # 场景绑定重建
         nodes = _scene_nodes(scene_row_id)
         assert rid in (nodes[0].get("engine_runtime_ids") or [])
         assert _detach_rebound(log_id), "加回后解绑审计必须标记 rebound（幂等）"
 
-        # 已取消任务回写终态
         st, _rtid, completed, errors = _task(cancelled)
         assert st == "cancelled"
         assert completed, "已取消任务必须回写 completed_at"
         assert "reconciled by engine re-add" in (errors or "")
 
-        # worker 从未收到的 dispatched 悬挂绑定释放回 queued
         st2, rtid2, _c2, errors2 = _task(dangling)
         assert st2 == "queued"
         assert rtid2 == 0
         assert "released dangling binding" in (errors2 or "")
 
-        # degraded 标记清除
         with db_lock:
             row = db.cursor().execute(
                 "SELECT spawn_fail_degraded_at, detached_from_scenes_at, busy_slots "
@@ -257,7 +238,6 @@ def test_ok_streak_auto_readds_scene_and_reconciles_tasks_idempotently():
                 "AND kind='recovered' ORDER BY id DESC LIMIT 1", (rid,)).fetchone()
         assert audit is not None, "加回必须写审计记录"
 
-        # 幂等：再次一键加回不重复加绑定、不重复回写
         completed_before = _task(cancelled)[2]
         out2 = recovery.recover_engine(rid, trigger="manual", force=True)
         assert out2["recovered"] is True
@@ -270,7 +250,6 @@ def test_ok_streak_auto_readds_scene_and_reconciles_tasks_idempotently():
 
 
 def test_1982_reproduction_spawn_failed_blocks_then_recovers_on_ok():
-    """#1982 复现链路：spawn_failed 期间引擎不派单；ok 恢复后出黑名单并完成加回。"""
     from src.domains.runtime.routes.runtime import runtime_heartbeat, HeartbeatBody
     from src.domains.runtime.engine.service import _has_verified_executor
     cid = _insert_credential()
@@ -285,7 +264,6 @@ def test_1982_reproduction_spawn_failed_blocks_then_recovers_on_ok():
             headers = {}
             client = None
 
-        # spawn_failed：healthy 保持 1（不摘除），但认领闸门必须挡住
         body = HeartbeatBody(runtime_ids=[rid], probe_results={
             name: {"status": "spawn_failed", "latency": 0.1,
                    "last_probe": "2026-11-12T00:00:00+00:00",
@@ -294,7 +272,6 @@ def test_1982_reproduction_spawn_failed_blocks_then_recovers_on_ok():
         assert _has_verified_executor("spawn_failed", "2.0.0", credential_id=cid,
                                       installed=True, healthy=True) is False
 
-        # 连续 3 次 ok → 自动出黑名单 + 自动加回
         with patch.object(recovery, "RECOVER_OK_STREAK", 3):
             for i in range(3):
                 body = HeartbeatBody(runtime_ids=[rid], probe_results={
@@ -316,14 +293,6 @@ def test_1982_reproduction_spawn_failed_blocks_then_recovers_on_ok():
 
 
 def test_dangling_release_guarded_by_liveness_and_grace_window():
-    """悬挂释放守卫（QA 审查意见，与 service.py #1071 P3 活性守卫口径对齐）。
-
-    - worker 已产出消息（task_messages 有记录）的悬挂绑定不释放——worker 确已
-      收到任务，仅 running 上报在途，释放会引发重复执行；
-    - 悬挂未满宽限窗（created_at 距恢复时刻 < RECOVERY_RELEASE_GRACE_SECONDS）不释放
-      ——引擎健康时手动一键加回撞上「派发→running 上报」正常间隙的误释放窗口；
-    - 无消息且超宽限窗的真悬挂 → 释放回 queued。
-    """
     cid = _insert_credential()
     name = f"engine-2133-{uuid.uuid4().hex[:8]}"
     scene_row_id, scene_id = _insert_scene("coding", eids=[])
@@ -331,14 +300,11 @@ def test_dangling_release_guarded_by_liveness_and_grace_window():
     try:
         rid = _insert_runtime(cid, name, detached_from_scenes_at="2026-11-12T00:00:00+00:00")
         _insert_detach_log(scene_row_id, scene_id, "coding", rid, name)
-        # 活性守卫命中：有 task_messages → 不释放
         alive = _insert_task(rid, "dispatched", started_at=None,
                              created_at="2026-11-12T00:00:00+00:00")
         _insert_task_message(alive)
-        # 宽限窗命中：无消息但悬挂仅 7 分钟（< 默认 600s 宽限）→ 不释放
         fresh = _insert_task(rid, "dispatched", started_at=None,
                              created_at="2026-11-12T00:58:00+00:00")
-        # 真悬挂：无消息且悬挂超宽限窗 → 释放
         stale = _insert_task(rid, "dispatched", started_at=None,
                              created_at="2026-11-12T00:00:00+00:00")
         tasks.extend([alive, fresh, stale])
@@ -359,11 +325,6 @@ def test_dangling_release_guarded_by_liveness_and_grace_window():
 
 
 def test_spawn_fail_hint_append_is_idempotent():
-    """WARN hint 走 _append_error（QA Nit 修复回归）。
-
-    上一轮连败已把 hint 拼入 probe_error、时间窗标记被 ok 探活清零后，新连败
-    观测（probe_error 为空 → base 取存量）不得重复拼入 hint。
-    """
     cid = _insert_credential()
     name = f"engine-2133-{uuid.uuid4().hex[:8]}"
     try:
@@ -390,7 +351,6 @@ def test_spawn_fail_hint_append_is_idempotent():
 
 
 def test_readd_endpoint_route_level():
-    """readd 端点路由级测试（QA Optional）：可见性 404 / 200 响应结构 / 幂等重复点击。"""
     from fastapi.testclient import TestClient
     from src.api.deps import require_org_member
     from src.api.main import app
@@ -405,12 +365,8 @@ def test_readd_endpoint_route_level():
         app.dependency_overrides[require_org_member] = lambda: USER
         try:
             with TestClient(app) as cli:
-                # 可见性复用列表过滤：不存在/不可见 rid → 404
                 r404 = cli.post("/api/settings/agent-runtimes/999999999/readd")
                 assert r404.status_code == 404, r404.text
-                # I-c（QA 第2轮）：全局引擎不开放成员级一键加回 → 403。
-                # 引擎生效 scope 随凭据（cid!=0 时 rt["scope"]=cred.scope），
-                # 故用 global 凭据建第二台引擎。
                 gcid = _insert_credential(scope="global")
                 grid = _insert_runtime(gcid, name + "-global", healthy=1,
                                        detached_from_scenes_at="2026-11-12T00:00:00+00:00")
@@ -424,7 +380,6 @@ def test_readd_endpoint_route_level():
                         db.cursor().execute(
                             "DELETE FROM runtime_credentials WHERE id=?", (gcid,))
                         db.commit()
-                # 正常一键加回 → 200 + 响应结构
                 r = cli.post(f"/api/settings/agent-runtimes/{rid}/readd")
                 assert r.status_code == 200, r.text
                 body = r.json()
@@ -432,8 +387,6 @@ def test_readd_endpoint_route_level():
                 assert body["recovered"] is True
                 assert body["bindings"] and body["bindings"][0]["rebound"] is True
                 assert _detach_rebound(log_id), "路由触发的加回同样必须标记 rebound"
-                # 幂等：重复点击仍 200，解绑审计已标记 rebound → 无重复绑定动作，
-                # 场景节点引擎列表不重复追加
                 r2 = cli.post(f"/api/settings/agent-runtimes/{rid}/readd")
                 assert r2.status_code == 200, r2.text
                 body2 = r2.json()

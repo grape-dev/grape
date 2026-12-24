@@ -1,17 +1,3 @@
-"""云沙箱 provider 的 claim 前置门：不可执行的任务不消费（2026-12-23 用户裁定）。
-
-约束（只对 ``runtime_type='cloud'`` 的 runtime 生效，local/bwrap 完全不受影响）：
-
-1. Provider 不存在 / 未启用 → 不 claim；
-2. Provider 并发沙箱已满（``max_sandboxes``）→ 不 claim（等容量释放，不烧 attempts）；
-3. 该任务没有可用 LLM 凭据（system/user/repo 按 provider scope 判定）→ 不 claim，
-   写结构化 ``blocked_reason``（配置恢复后下一轮自动可领，无需人工重置）。
-
-设计边界：
-- 判定只读，不改任务；本模块不写库（``blocked_reason`` 由调用方在锁外写）。
-- 判定结果按「一轮 claim」缓存：同一 (engine, mode, user, repo) 只查一次库。
-- 任何异常 → 返回 None（fail-open，回落既有行为），门本身不得阻断正常认领。
-"""
 from __future__ import annotations
 
 from src.kernel.config import log
@@ -20,7 +6,6 @@ SKIP_PROVIDER = "cloud_provider_unavailable"
 SKIP_CAPACITY = "cloud_capacity_full"
 SKIP_LLM = "cloud_llm_unavailable"
 
-# 沙箱终态：这些行不再占容量（与 sandbox 台账词表同源，缺失回退字面量集合）。
 _TERMINAL_FALLBACK = ("killed", "deleted", "expired", "failed", "tombstone")
 
 
@@ -48,7 +33,6 @@ def _active_sandboxes(cursor, provider_id: str) -> int:
 
 
 def cloud_claim_snapshot(cursor, runtime_id) -> dict | None:
-    """云 runtime 的门禁快照；local runtime 返回 None（不受约束）。"""
     try:
         row = cursor.execute(
             "SELECT runtime_type, provider_id, engine_type, provider "
@@ -92,7 +76,6 @@ def cloud_claim_snapshot(cursor, runtime_id) -> dict | None:
 
 
 def cloud_skip_reason(snap: dict | None, row: dict) -> str:
-    """单候选的门禁判定：空串=可认领；非空=跳过原因（不消费任务）。"""
     if not snap:
         return ""
     if not snap.get("provider_ok"):

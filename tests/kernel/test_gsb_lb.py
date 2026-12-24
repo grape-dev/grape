@@ -1,10 +1,3 @@
-"""GSB 多实例负载均衡单元测试（docs/weekly-09 §7.8.4 / 2026-11 增强）。
-
-覆盖：
-- registry.list_instances()：一次拿到 service / service@namespace 全部实例，过滤心跳过期
-- GsbClient 策略：local_first / round_robin / random / least_inflight
-- 实例冷却（transport 失败后短期跳过）与 env 静态钉住语义
-"""
 from __future__ import annotations
 
 import time
@@ -57,7 +50,6 @@ def _client(service="mgmt", namespace=None, strategy=None, monkeypatch=None):
     return GsbClient(service, caller_name="test")
 
 
-# ---------------- registry.list_instances ----------------
 
 
 def test_list_instances_returns_all_namespaces_with_metadata():
@@ -71,7 +63,6 @@ def test_list_instances_returns_all_namespaces_with_metadata():
     assert {r["instance"] for r in rows} == {"hd002", "vod", ""}
     assert all(r["service"] == "mgmt" for r in rows)
     assert all(r["alive"] is True for r in rows)
-    # 不串服务
     assert {r["service"] for r in registry.list_instances("runtime")} == {"runtime"}
 
 
@@ -95,7 +86,6 @@ def test_list_instances_excludes_stale_by_default():
     assert stale["alive"] is False
 
 
-# ---------------- 策略解析 ----------------
 
 
 def test_resolve_lb_strategy_defaults_and_aliases(monkeypatch):
@@ -108,7 +98,6 @@ def test_resolve_lb_strategy_defaults_and_aliases(monkeypatch):
     assert resolve_lb_strategy() == "local_first"
 
 
-# ---------------- 策略排序 ----------------
 
 
 def test_local_first_prefers_local_namespace(monkeypatch):
@@ -147,11 +136,9 @@ def test_random_returns_permutation(monkeypatch):
     monkeypatch.setattr("src.kernel.gsb.client._probe_reachable", lambda *a, **k: False)
     client = _client(strategy="random", monkeypatch=monkeypatch)
     candidates = client._candidates()
-    # 随机只影响顺序，不丢实例；回退地址不在其中
     assert len(candidates) == 2
     assert "http://127.0.0.1:38081" not in candidates
 
-    # 探测可达时回退地址排在最后（单进程 legacy）
     reset_candidate_state()
     monkeypatch.setattr("src.kernel.gsb.client._probe_reachable", lambda *a, **k: True)
     with_fallback = GsbClient("mgmt", caller_name="test")._candidates()
@@ -173,7 +160,6 @@ def test_least_inflight_prefers_idle_instance(monkeypatch):
 
 
 def test_round_robin_cursor_shared_across_client_instances(monkeypatch):
-    """RemoteProvider 每次调用都 new GsbClient，轮询游标必须进程级共享，否则永远选第一个。"""
     registry.register_service("mgmt@hd002", "http://10.0.0.1:38081")
     registry.register_service("mgmt@vod", "http://10.0.0.2:38081")
     monkeypatch.setenv("GRAPE_GSB_LB", "round_robin")
@@ -181,7 +167,7 @@ def test_round_robin_cursor_shared_across_client_instances(monkeypatch):
     firsts = []
     for _ in range(4):
         reset_instance_cache()
-        fresh = GsbClient("mgmt", caller_name="test")  # 模拟 RemoteProvider 每次新建
+        fresh = GsbClient("mgmt", caller_name="test")
         firsts.append(fresh._candidates()[0])
     assert firsts == [
         "http://10.0.0.1:38081",
@@ -191,7 +177,6 @@ def test_round_robin_cursor_shared_across_client_instances(monkeypatch):
     ]
 
 
-# ---------------- 冷却与静态钉住 ----------------
 
 
 def test_cooldown_skips_failed_instance(monkeypatch):
@@ -205,7 +190,6 @@ def test_cooldown_skips_failed_instance(monkeypatch):
     firsts = {client._candidates()[0] for _ in range(3)}
     assert firsts == {"http://10.0.0.2:38081"}
 
-    # 冷却过期后重新参与
     client._cooldown_until["10.0.0.1:38081"] = time.time() - 1
     seen = set()
     for _ in range(4):

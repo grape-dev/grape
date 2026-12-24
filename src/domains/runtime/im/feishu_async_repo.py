@@ -1,7 +1,3 @@
-"""feishu_async 裸 SQL 仓储函数（Issue #7360 结构债最小切口）。
-
-只承载 SQL 原文与显式参数，锁、提交与异常降级仍留在 feishu_async 的调用点。
-"""
 
 from __future__ import annotations
 

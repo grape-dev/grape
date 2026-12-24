@@ -1,13 +1,3 @@
-"""微信 Channel 生命周期测试（Issue #1728 M1）。
-
-替身：假 update_fetcher + 假 sender，不触网。覆盖：
-  - getupdates 游标变化 → 持久化，重启从断点续接；
-  - `ret=-14` → 暂停 1h（可注入短暂停）+ 计 `session_paused_risk`，不抛；
-  - 自消息与空消息丢弃（inbound_empty 计数）；
-  - 重复消息只处理一次；坏帧不穿透（parse_fail 计数）；
-  - 凭证缺失 → PermanentChannelError；lease 失配 → 优雅让渡；
-  - notifystart/notifystop 生命周期。
-"""
 import asyncio
 
 import pytest
@@ -270,7 +260,7 @@ def test_bad_frame_does_not_break_loop():
     ch = WechatChannel(_cfg(), FakeSender(), update_fetcher=Fetcher())
     with pytest.raises(ChannelError):
         asyncio.run(ch.connect(CancelContext()))
-    assert ch.parse_fail == 0  # 坏帧被容错为 None → inbound_empty，不穿透
+    assert ch.parse_fail == 0
     assert ch.inbound_empty == 1
 
 
@@ -298,7 +288,6 @@ def test_typing_sent_on_inbound():
     assert sender.typing and sender.typing[0][0] == "alice@im.wechat"
 
 def test_placeholder_token_raises_permanent_before_connecting():
-    """bot_token == app_id 是未完成绑定：不得连上去吃 ret=-14 暂停，直接拒连。"""
     ch = WechatChannel(_cfg(token="ib-1"), FakeSender())
     with pytest.raises(PermanentChannelError):
         asyncio.run(ch.connect(CancelContext()))

@@ -1,16 +1,3 @@
-"""Issue #5370（PR #2879 第 5 轮 CS8-02）：codearts 残留指标心跳写侧行为回归。
-
-F1 通路三段（worker 快照 → 心跳落列 → 控制面采样）中，「携带才写 / None 不覆盖」
-（routes/runtime.py 心跳 UPDATE 的动态 SET）此前只有读码核验没有行为用例——本文件
-用独立 sqlite 库直调 ``runtime_heartbeat``，钉住两态：
-
-- 心跳携带 ``codearts_tasks_residual_dirs/_bytes`` → 落 ``runtime_credentials``；
-- 字段为 ``None``（最小在线态心跳不上报）→ **不覆盖**旧值（防 sweeper 最近扫描值
-  被每 15~20s 的最小心跳清零，口径同 #4445 的 tmp_janitor 抖动教训）。
-
-harness 同 ``tests/api/test_issue_1208_agent_tags.py``（内存库 + monkeypatch 路由
-模块命名空间的 db/db_lock + 直调 async handler）。
-"""
 import asyncio
 import sqlite3
 import threading
@@ -20,7 +7,6 @@ import pytest
 
 @pytest.fixture
 def rt_db(monkeypatch):
-    """独立测试库：runtime_credentials（含 #4445/#5370 指标列）+ agent_runtimes。"""
     c = sqlite3.connect(":memory:", check_same_thread=False)
     c.executescript("""
     CREATE TABLE agent_runtimes (
@@ -66,8 +52,6 @@ def rt_db(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
-    # runtime.py 模块级绑定了 db/db_lock —— 必须连路由模块命名空间一起替换
-    #（test_issue_1208 / test_issue_253 同款口径）。
     from src.domains.runtime.routes import runtime as rt_mod
     monkeypatch.setattr(rt_mod, "db", c)
     monkeypatch.setattr(rt_mod, "db_lock", threading.RLock())
@@ -91,7 +75,6 @@ def _codearts_cols(conn):
 
 
 def test_carried_values_are_persisted(rt_db, monkeypatch):
-    """携带 → 落列（worker sweeper 最近一轮扫描值随心跳落库）。"""
     monkeypatch.setattr("src.worker_package.worker_code_version", lambda: "abc")
     from src.domains.runtime.routes import runtime as rt
     monkeypatch.setattr(rt, "_client_ip", lambda r: "127.0.0.1")
@@ -103,14 +86,11 @@ def test_carried_values_are_persisted(rt_db, monkeypatch):
 
 
 def test_none_fields_do_not_overwrite(rt_db, monkeypatch):
-    """None（最小心跳未携带）→ 不覆盖旧值（否则每 15~20s 把扫描值清零）。"""
     monkeypatch.setattr("src.worker_package.worker_code_version", lambda: "abc")
     from src.domains.runtime.routes import runtime as rt
     monkeypatch.setattr(rt, "_client_ip", lambda r: "127.0.0.1")
 
-    # 先落一轮真实值
     _heartbeat(rt.HeartbeatBody(codearts_tasks_residual_dirs=51,
                                 codearts_tasks_residual_bytes=30.0 * 1024 ** 3))
-    # 再发最小在线态心跳（字段全 None）
     _heartbeat(rt.HeartbeatBody())
     assert _codearts_cols(rt_db) == (51, 30.0 * 1024 ** 3)

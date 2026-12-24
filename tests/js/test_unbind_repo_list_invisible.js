@@ -1,12 +1,3 @@
-/*
- * 解绑账号后仓库列表不可见（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy account.js；Vue 迁移后为 unbindProvider + onUnbindSuccess，
- * 且后端在存在关联仓库时要求二次确认。
- *   1. 解绑先弹确认；确认后 DELETE /auth/bind/<provider>
- *   2. 后端返回 need_confirm + warehouses → 二次确认列出受影响仓库（逐条 esc 转义）
- *   3. 成功后清理仓库列表缓存/可见性（onUnbindSuccess）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

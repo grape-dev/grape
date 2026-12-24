@@ -1,7 +1,3 @@
-"""A2 Phase B：旧 IM 列/表一次性下线（002_drop_legacy_im）测试。
-
-覆盖：先回填再 DROP、幂等重跑 no-op、dry-run 不动结构、回填后无 active 安装时拒绝 DROP。
-"""
 
 import pytest
 
@@ -61,22 +57,18 @@ def test_drop_runs_backfill_first_then_drops():
     conn = _legacy_db()
     report = run(conn)
 
-    # 1) 回填先跑：user 1 行 + repo 1 行
     assert report["backfill"] == {"user": 1, "repo": 1}
     assert report["installations"]["active"] == 2
-    # 2) 三列两处被删；表推迟退役（QA M-5：bot_lease/feishu_async 仍有兜底读点）
     assert sorted(report["dropped_columns"]) == sorted(
         [f"{t}.{c}" for t in ("chat_agent_session", "devops_agent_session")
          for c in ("im_app_id", "im_app_secret", "im_provider")])
-    # 表退役推迟：报告里返回 skip 原因（bot_lease/feishu_async 仍有兜底读点）
     assert str(report["dropped_table"]).startswith("skipped")
     assert report["after"]["nothing_to_do"] is True
 
     cols = [r[1] for r in conn.execute("PRAGMA table_info(chat_agent_session)").fetchall()]
     assert not [c for c in cols if c.startswith("im_")]
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    assert "global_im_bot_config" in tables  # 兜底读点仍在用，暂不移除
-    # 安装行按 provider 落 channel_type（企微不能变飞书）
+    assert "global_im_bot_config" in tables
     types = {r[0] for r in conn.execute("SELECT channel_type FROM grape_t_channel_installation").fetchall()}
     assert types == {"wecom", "feishu"}
 
@@ -85,7 +77,6 @@ def test_second_run_is_noop():
     conn = _legacy_db()
     run(conn)
     again = run(conn)
-    # 列已删、表按设计继续保留 → 不再是"无事可做"，但也不再改建/删表
     assert again["dropped_columns"] == []
     assert str(again["dropped_table"]).startswith("skipped")
     assert again["dropped_columns"] == []
@@ -103,7 +94,6 @@ def test_dry_run_keeps_schema():
 
 
 def test_refuses_drop_when_no_active_installation_after_backfill():
-    """legacy 列在但凭证全空 → 回填不出安装行，必须拒绝 DROP（防把唯一真相删空）。"""
     conn = _legacy_db(with_rows=False)
     with pytest.raises(RuntimeError):
         run(conn)

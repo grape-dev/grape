@@ -1,4 +1,3 @@
-"""security_rotation.policy — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import json
@@ -24,15 +23,10 @@ _SHARED_WARN_GUARD = threading.Lock()
 
 def _resolve_config_path(config_path=None) -> str:
     raw = config_path if config_path else _sc.get_security_config_path()
-    # 解析 symlink 到真实文件：原子 replace 针对真实文件，避免把 symlink 替换成普通文件。
     return os.path.realpath(os.path.abspath(os.path.expanduser(str(raw))))
 
 
 def _read_config(path: str) -> tuple[dict, bool]:
-    """读取权威安全配置：DB grape_t_security_keyring 优先，无行/不可用时回退文件。
-
-    返回 (cfg, exists)。DB 行存在但解密失败时抛 RotationError（不静默用旧文件）。
-    """
     state, db_cfg, _raw, err = _sc.get_db_security_snapshot()
     if state == "ok" and isinstance(db_cfg, dict):
         return db_cfg, True
@@ -55,12 +49,10 @@ def _read_config(path: str) -> tuple[dict, bool]:
 
 
 def _llm_ticket_ttl_seconds() -> int:
-    """默认/当前票据 TTL：统一调用 llm_ticket_ttl 单一实现。"""
     return llm_ticket_ttl_seconds()
 
 
 def _rotation_warnings(policy: dict) -> list[str]:
-    """不改配置的告警项：宽限覆盖不了默认票据 TTL 时提示（M-01/R-14）。"""
     warnings: list[str] = []
     llm = policy.get("domains", {}).get("llm_broker") or {}
     grace = float(llm.get("grace_seconds") or 0.0)
@@ -74,15 +66,13 @@ def _rotation_warnings(policy: dict) -> list[str]:
 
 
 def _storage_is_db() -> bool:
-    """当前轮换写路径是否走 DB 密钥环（mgmt 表 grape_t_security_keyring 行存在且可解密）。"""
     try:
         return _sc.get_security_storage() == "db"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
 def _parse_domain_policy(domain: str, raw) -> dict:
-    """解析单个域策略字段（缺失取默认；非法类型抛 RotationError）。"""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -141,7 +131,6 @@ def _parse_domain_policy(domain: str, raw) -> dict:
 
 
 def _parse_rotation_policy(cfg: dict) -> dict:
-    """解析并校验 key_rotation 策略；字段缺失取默认值（默认全局关闭）。"""
     block = cfg.get("key_rotation")
     if block is None:
         block = {}
@@ -188,7 +177,6 @@ def _parse_rotation_policy(cfg: dict) -> dict:
 
 
 def _auto_mode_error(policy: dict) -> str | None:
-    """自动轮换的 mode 校验：未声明/非法时返回错误（enabled=false 不报错）。"""
     if not policy.get("enabled"):
         return None
     if not policy.get("mode_valid", False):
@@ -200,7 +188,6 @@ def _auto_mode_error(policy: dict) -> str | None:
 
 
 def _manual_mode_error(policy: dict) -> str | None:
-    """手动轮换/prune 的 mode 校验：未声明允许（单机原子），非法枚举报错。"""
     if not policy.get("mode_valid", False):
         return policy.get("mode_error") or "key_rotation.mode 非法"
     return None
@@ -217,7 +204,6 @@ def _is_shared(policy: dict) -> bool:
 
 def _ensure_policy_mode_unchanged(cfg: dict, initial_policy: dict, *,
                                   for_auto: bool, action: str) -> dict:
-    """锁内重读后校验 mode：变为 shared/非法/其它值即中止，不得按旧分支无 leader 写。"""
     policy_now = _parse_rotation_policy(cfg)
     mode_err = _auto_mode_error(policy_now) if for_auto else _manual_mode_error(policy_now)
     if mode_err:
@@ -235,7 +221,6 @@ def _ensure_policy_mode_unchanged(cfg: dict, initial_policy: dict, *,
 
 
 def _warn_once(key: str, message: str) -> None:
-    """同类配置告警每进程只打一次，避免调度循环刷日志。"""
     with _SHARED_WARN_GUARD:
         if key in _SHARED_WARNED:
             return
@@ -244,19 +229,12 @@ def _warn_once(key: str, message: str) -> None:
 
 
 def _shared_backend_warning(policy: dict) -> str:
-    """shared 模式的跨实例安全边界提示（不阻断，供状态/CLI/日志显式暴露）。
-
-    ``mode=shared`` 的 leader 互斥由 ``src.kernel.lock``（分布式锁表）承担，
-    只有在跨实例共享同一个 MySQL 库时才成立；SQLite/本地库下锁退化为本机
-    文件，多主机同时开启会各自成为 leader 并写各自配置。这里做检测与告警，
-    不擅自改变运维选择（单机多进程 SQLite 仍是合理场景）。
-    """
     if not (_is_shared(policy) or _hooks.storage_is_db()):
         return ""
     try:
         from src.kernel.mysql_compat import get_db_backend
         backend = str(get_db_backend() or "").lower() or "unknown"
-    except Exception:  # noqa: BLE001 - 检测失败按未知处理并告警
+    except Exception:
         backend = "unknown"
     if backend == "mysql":
         return ""
@@ -270,7 +248,6 @@ def _shared_backend_warning(policy: dict) -> str:
 
 
 def _secret_keys_raw(cfg: dict, domain: str) -> str:
-    """取域块 secret_keys 原始串（未配置返回 ""）；块/字段类型异常抛 RotationError。"""
     block = cfg.get(domain)
     if block is None:
         return ""
@@ -307,7 +284,6 @@ def _read_last_rotated(block: dict, domain: str) -> datetime | None:
 
 def _read_pending(block: dict, domain: str, pool: dict[str, str],
                   current: str) -> dict:
-    """解析 shared 两阶段的 pending 运行态；不抛错，非法状态放在 error/invalid。"""
     result = {
         "kid": None,
         "since": None,
@@ -378,7 +354,6 @@ def _pending_since_iso(pending: dict) -> str | None:
 
 
 def _read_domain_state(block: dict, domain: str) -> dict | None:
-    """读取域密钥状态；未配置池返回 None；结构/字段非法抛 RotationError。"""
     raw = block.get("secret_keys")
     if raw is None:
         return None
@@ -418,7 +393,6 @@ def _write_domain_fields(block: dict, pool: dict[str, str], current: str,
 
 def _cleanup_pending_state(block: dict, domain: str, state: dict,
                            *, extra_kids: tuple[str | None, ...] = ()) -> list[str]:
-    """清 pending 时删除孤儿 staged key（非 current）并清其 retire_after，返回被删 kid。"""
     pending = state["pending"]
     current = state["current"]
     pool = state["pool"]
@@ -440,7 +414,6 @@ def _cleanup_pending_state(block: dict, domain: str, state: dict,
 
 
 def _collect_known_secrets(cfg: dict) -> set[str]:
-    """收集生成新 secret 时必须避开的现有材料（所有域池 + env JWT/ADMIN/LLM secret）。"""
     known: set[str] = set()
     for domain in DOMAINS:
         block = cfg.get(domain)

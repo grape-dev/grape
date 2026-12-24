@@ -1,19 +1,3 @@
-/*
- * Issue #7421：失败回执 runtime_blocked 事件详情的状态映射。
- *
- * 运行：node tests/js/test_issue_7421_receipt_status.js
- *
- * 回执是系统留痕（runtime_blocked），自身 status 为 completed —— 只代表留痕
- * 写入完成，不代表执行成功。本守卫锁定以下口径：
- *   1. 失败回执 -> 「执行失败 · 系统留痕」，可定位 failed_event_seq 时给跳转；
- *   2. 挂起回执（unconsumed_hold）-> 「执行挂起 · 系统留痕」，无原事件仍显示；
- *   3. 无 receipt_kind 的 stalled/blocked 是在途留痕，折叠为徽标，不判为回执；
- *   4. failed_event_seq 缺失/等于自身 -> 不可跳转，但仍是失败态；
- *   5. 普通 completed / failed 事件按执行状态映射；
- *   6. receipt_kind=blocked -> 「执行阻塞 · 系统留痕」。
- * 「列表 / 详情 / 流水线 / 看板同口径」由各视图共用
- * lib/event-receipt-status.js 保证（源级断言）。
- */
 const assert = require('assert')
 const fs = require('fs')
 const os = require('os')
@@ -42,7 +26,6 @@ async function main() {
   fs.writeFileSync(tmp, fs.readFileSync(LIB, 'utf8'))
   const mod = await import('file://' + tmp)
 
-  // ---- 1. 失败回执：业务失败优先于留痕 completed ----
   const failed = mod.eventDisplay({
     seq: 103,
     status: 'completed',
@@ -58,7 +41,6 @@ async function main() {
   ok(mod.receiptKindOf({ is_trace: true, payload: { receipt_kind: 'failed' } }) === 'failed',
     'receipt_kind=failed 可单独读取')
 
-  // ---- 2. 挂起回执：无原事件也仍是挂起，而不是成功 ----
   const held = mod.eventDisplay({
     seq: 104,
     status: 'completed',
@@ -70,7 +52,6 @@ async function main() {
   ok(held.cls === 'ty', '挂起回执用告警色')
   ok(held.canJump === false && held.originSeq === 0, '挂起回执无原事件时不可跳转')
 
-  // ---- 3. 无 receipt_kind 的 stalled/blocked 是在途留痕，不判为回执 ----
   const blocked = mod.eventDisplay({
     seq: 105,
     status: 'running',
@@ -88,7 +69,6 @@ async function main() {
   const retry = mod.eventDisplay({ seq: 107, status: 'completed', is_trace: true, trace_kind: 'retry' })
   ok(retry.isReceipt === false && retry.kind === 'success', '重派留痕不判为失败回执')
 
-  // ---- 4. 原事件不可定位：仍显示失败/阻塞 ----
   const failedNoOrigin = mod.eventDisplay({
     seq: 108,
     status: 'completed',
@@ -106,17 +86,12 @@ async function main() {
   })
   ok(selfRef.originSeq === 0 && selfRef.canJump === false, '原事件指向自身时按不可定位处理')
 
-  // ---- 5. 正常事件保持原口径 ----
   const success = mod.eventDisplay({ seq: 110, status: 'completed', event_type: 'agent_execution' })
   ok(success.kind === 'success' && success.isReceipt === false, '正常完成事件仍为成功')
   ok(success.cls === 'tgx' && success.icon === '✅', '正常成功保持成功样式')
   const plainFailed = mod.eventDisplay({ seq: 111, status: 'failed' })
   ok(plainFailed.kind === 'failed' && plainFailed.isReceipt === false, '普通失败事件仍为失败')
 
-  // ---- 6. 真实后端投影形状：列表行/看板行按 receipt_kind 展示结论 ----
-  // AgentView 的 recent_events 与需求看板的 pipeline 行都由
-  // attach_trace_origins 投影：payload 丢失后用 is_trace/trace_kind/receipt_kind
-  // 表达结论，origin_event_seq 由 failed_event_seq 解析得到。
   const agentListRow = mod.eventDisplay({
     seq: 205,
     status: 'completed',
@@ -152,11 +127,9 @@ async function main() {
   ok(boardHold.kind === 'held' && boardHold.canJump === false,
     '挂起回执在看板显示挂起，无原事件时不跳转')
 
-  // 未知 receipt_kind 不回落 blocked（否则新回执会被误标「执行阻塞」）
   ok(mod.receiptKindOf({ is_trace: true, receipt_kind: 'future_kind' }) === '',
     '未知 receipt_kind 不回落 blocked')
 
-  // ---- 7. blocked 回执（当前无写入方，契约先行）----
   const blockedReceipt = mod.eventDisplay({
     seq: 120,
     status: 'completed',
@@ -171,7 +144,6 @@ async function main() {
   ok(blockedReceipt.originSeq === 115 && blockedReceipt.canJump === true,
     'blocked 回执可定位原事件')
 
-  // ---- 视图共用同一映射 ----
   ok(/from '\.\.\/lib\/event-receipt-status\.js'/.test(fs.readFileSync(EVENT_VIEW, 'utf8')),
     'EventView 未引用共享映射')
   ok(/from '\.\.\/lib\/event-receipt-status\.js'/.test(fs.readFileSync(ISSUES_VIEW, 'utf8')),
@@ -181,7 +153,6 @@ async function main() {
   ok(/if \(traceOutcomeKind\(d\)\) return false/.test(fs.readFileSync(EVENT_VIEW, 'utf8')),
     '回执页不得被留痕重定向吞掉')
 
-  // ---- 文案 zh/en 双包齐备 ----
   for (const lang of ['zh', 'en']) {
     const pack = JSON.parse(
       fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales', lang, 'events.json'), 'utf8')

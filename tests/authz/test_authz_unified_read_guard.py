@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""统一读守卫：关系 ∪ 组织成员 ∪ authz 绑定 + shadow 观察。
-
-覆盖：
-- resolve_scope：团队组织、空 org_id → 个人空间、解析失败空串；
-- guard_repo_read：session_token / api_key / 关系 / 成员 / authz / shadow；
-- shadow 观察失败不影响现有放行，且按 subject+cap+repo 去重；
-- 解析失败、未托管、PDP 不可用的错误语义。
-"""
 
 from __future__ import annotations
 
@@ -44,7 +35,6 @@ def _wipe():
 
 @pytest.fixture(autouse=True)
 def _seed(monkeypatch):
-    # 去重缓存无默认值（生产未显式配置即不启用）；测试里显式打开以验证去重行为。
     monkeypatch.setattr(deps, "_READ_SHADOW_TTL_S", 60)
     monkeypatch.setattr(deps, "_READ_SHADOW_CACHE_MAX", 1024)
     _wipe()
@@ -101,7 +91,6 @@ def test_resolve_scope_team_personal_and_unresolved():
     assert authz_pep_guard.resolve_scope("rg_owner", "team-repo") == f"org:{TEAM_ORG}/repo:team-repo"
     assert authz_pep_guard.resolve_scope("rg_owner", "empty-repo") == f"org:{PERSONAL_ORG}/repo:empty-repo"
     assert authz_pep_guard.resolve_scope("rg_owner", "not-hosted") == ""
-    # is_admin 仍为 1 也不能代替托管归属：host_user_id 为空即解析失败，不回退 owner 名
     with db_lock:
         db.execute("UPDATE managed_repos SET host_user_id='' WHERE repo_key=?", (EMPTY_KEY,))
         db.commit()
@@ -128,7 +117,6 @@ def test_relation_hit_allows_and_shadow_observes_once(monkeypatch):
 
 
 def test_relation_hit_shadow_observe_without_cache_config(monkeypatch):
-    """未显式配置去重窗口/容量时不启用缓存（无来源默认值），每次观察。"""
     monkeypatch.setattr(deps, "_READ_SHADOW_TTL_S", None)
     monkeypatch.setattr(deps, "_READ_SHADOW_CACHE_MAX", None)
     deps._READ_SHADOW_CACHE.clear()
@@ -255,8 +243,6 @@ def test_off_non_relation_is_403_without_pdp(monkeypatch):
 
 
 def test_session_token_delegated_to_business_scope(monkeypatch):
-    # 会话 token 的仓作用域属于业务层 session_repo_scope（会话仓 ∪ 关联仓 +
-    # 历史空绑定兼容），auth 读守卫直接放行，不查关系/成员/PDP，也不跨仓拦截。
     monkeypatch.setattr(deps._mgmt_pub, "has_user_repo_relation",
                         lambda uid, rk: (_ for _ in ()).throw(AssertionError("session_token 不应查关系")))
     monkeypatch.setattr(deps._mgmt_pub, "repo_readable_by_membership",
@@ -268,8 +254,6 @@ def test_session_token_delegated_to_business_scope(monkeypatch):
 
 
 def test_takeover_delegated_to_business_scope(monkeypatch):
-    # 接管 token（tko_）与 session_token 同等处理：auth 读守卫直接放行，
-    # 不查关系/成员/PDP，也不在 auth 层跨仓拦截；同仓校验由业务层负责。
     monkeypatch.setattr(deps._mgmt_pub, "has_user_repo_relation",
                         lambda uid, rk: (_ for _ in ()).throw(AssertionError("takeover 不应查关系")))
     monkeypatch.setattr(deps._mgmt_pub, "repo_readable_by_membership",

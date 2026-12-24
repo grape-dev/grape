@@ -1,17 +1,3 @@
-/*
- * Issue #5515：场景应用凭据/缺件向导 + 插件页按名深链。
- *
- * 覆盖：
- *   1. 纯函数 buildGuide：两段分组、同插件去重（缺凭据+未安装只归未安装并保留
- *      凭据次要提示）、空态 empty=true、坏数据容错。
- *   2. 接线：SceneMarket.vue 消费 credential_required/missing_plugins
- *      并弹 SceneApplyGuideDialog；无缺件保持原 toast + 跳转。
- *   3. 深链：app.js 透传 param → entries/plugins.js → PluginMarketView 按名搜索后
- *      打开详情抽屉，保留 PLUGINS_ENABLED 守卫与 hash 参数清理。
- *   4. i18n zh/en 词条齐备。
- *
- * 运行：node tests/js/test_issue_5515_scene_apply_guide.js
- */
 const assert = require('assert')
 const fs = require('fs')
 const path = require('path')

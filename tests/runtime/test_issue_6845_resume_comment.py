@@ -1,8 +1,3 @@
-"""Issue #6845：终态评论 /resume 与卡片恢复按钮语义一致。
-
-cancelled/failed 的评论 /resume 恢复状态、按最后完成节点的 next 续派、补投终态
-追补消息；completed/processing 上不再伪记 user_resume（记 user_resume_noop）。
-"""
 import json
 
 import pytest

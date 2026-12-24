@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #4239：校验前端 t('<ns>.<key>') 静态调用与语言包 key 是否对得上。
-
-`check-i18n-keys.py` 只比对 zh/en 两份词条集合是否对称，无法发现「调用处有、
-词条无」的缺口：这类 key 会在页面直接渲染出 key 原文（t() 返回 key 本身），
-或回退到组件本地 DEFAULTS（英文环境显示中文）。
-
-本脚本按文件解析 t()/td()/t2()/tf()/tc()/tOr()/tp() 的命名空间前缀映射，
-展开模板/脚本里的静态 key，与合并后的语言包做差集，并单独列出仅靠 DEFAULTS
-兜底（语言包缺词条）的项。
-
-用法：
-    python3 scripts/check-i18n-usage.py
-    python3 scripts/check-i18n-usage.py --src-dir <dir> --locales-dir <dir>
-"""
 import argparse
 import json
 import os
@@ -21,16 +7,11 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-# 扫描范围 = 整个前端（app/src Vue 组件 + shell/js 壳页面脚本）。
-# 只扫 app/src 会漏掉 shell/js 里直接调用 `I18N.t('<ns>.<key>')` 的词条缺口。
 DEFAULT_SRC = REPO / 'src/api/frontend'
 DEFAULT_LOCALES = REPO / 'src/api/frontend/shell/locales'
 
-# 组件内 t() 包装函数的命名（按长度从长到短，避免 t 抢先匹配 t2/td/tf/tc/tp）。
 FUNC_NAMES = ('tOr', 't2', 'td', 'tf', 'tc', 'tp', 't')
 FUNC_RE = re.compile(r'function\s+(' + '|'.join(FUNC_NAMES) + r')\s*\(')
-# 箭头函数包装：`const t = (key) => G.I18N.t('sandbox.llm.' + key)`、
-# `const t = key => ...`。漏掉这类写法会静默跳过整个文件的 t() 前缀映射。
 ARROW_RE = re.compile(
     r'(?:const|let|var)\s+(' + '|'.join(FUNC_NAMES) + r')\s*=\s*'
     r'(?:\(\s*[^)]*\)|[A-Za-z_$][\w$]*)\s*=>')
@@ -56,11 +37,6 @@ def flat_keys(obj, prefix=''):
 
 
 def load_pack_keys(locales_dir):
-    """返回 {lang: set(full_key)}，full_key 形如 pipeline.status_failed。
-
-    模块清单从语言包目录派生（`locales/<lang>/*.json`），不写死列表：
-    新增模块（如 beta_apply.json）自动纳入，避免"注释说目录派生、实为硬编码"。
-    """
     packs = {}
     lang_dirs = [p for p in Path(locales_dir).iterdir() if p.is_dir()]
     for lang_dir in lang_dirs:
@@ -73,7 +49,6 @@ def load_pack_keys(locales_dir):
 
 
 def _read_js_string(txt, start):
-    """txt[start] 为引号；返回 (字符串内容, 引号后位置)。"""
     quote = txt[start]
     i = start + 1
     out = []
@@ -107,7 +82,6 @@ def _skip_ws_comments(txt, i):
 
 
 def extract_object_keys(txt, brace_start):
-    """提取对象字面量第一层的 key（跳过嵌套对象/值）。"""
     keys = set()
     depth = 0
     i = brace_start
@@ -193,7 +167,6 @@ def _function_body(txt, start):
 
 
 def _arrow_body(txt, start):
-    """箭头函数体：`=> { ... }` 走 `_function_body`，`=> expr` 读到顶层 `;`/换行。"""
     i = _skip_ws_comments(txt, start)
     n = len(txt)
     if i < n and txt[i] == '{':
@@ -220,7 +193,6 @@ def _arrow_body(txt, start):
 
 
 def scan_file(path, merged_keys):
-    """返回 [(kind, key)]；kind 为 leak（无 DEFAULTS 兜底）或 fallback（DEFAULTS 兜底）。"""
     txt = Path(path).read_text(encoding='utf-8')
     if 'I18N' not in txt:
         return []

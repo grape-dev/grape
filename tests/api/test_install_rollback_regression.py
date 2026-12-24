@@ -1,20 +1,3 @@
-"""install-worker.sh 回滚最小回归用例（Issue #271 / PR #385 follow-up）。
-
-QA 审查发现：restore_upgrade_backup() nohup 分支（被注册超时路径调用）起旧版前未停掉
-残留新进程 → 两进程并存，残留新进程可能反向注册击穿回滚。修复：起旧版前先按限域模式
-（本安装目录 venv 绝对路径 + 模块右边界）停掉残留新进程。
-
-本用例从 scripts/install-worker.sh 抽取 restore_upgrade_backup 及其依赖的
-stop_own_worker / own_agent_pids / WORKER_MODULE_PAT 常量，在隔离 sandbox 中以
-mock pgrep/nohup/setsid 运行 nohup 回滚路径，断言：
-- 停旧先于 nohup 启动旧版执行（顺序正确）；
-- 停旧模式限域到本实例（venv 绝对路径前缀 + 模块右边界），而非裸模块名。
-
-Issue #7394：harness 原先只注入 INSTALL_DIR/VENV/START_SCRIPT，而 restore_upgrade_backup
-已改为经 stop_own_worker / own_agent_pids 停旧与判活（Issue #3418），抽取的函数与常量
-未随之补齐 → 用例在 `set -u` 下直接失败。此处补齐依赖（函数与常量都从脚本抽取），
-并按现实现改写断言：停旧走 `_kill_pids_matching`，不再有 pkill 调用。
-"""
 import os
 import subprocess
 import sys
@@ -31,12 +14,10 @@ def _script():
 
 
 def _extract_restore_upgrade_backup():
-    """提取 scripts/install-worker.sh 中的 restore_upgrade_backup() 函数文本。"""
     script = _script()
     start_marker = "restore_upgrade_backup() {"
     start = script.find(start_marker)
     assert start != -1, "install-worker.sh 应包含 restore_upgrade_backup()"
-    # 从起始标记数到顶层闭合大括号
     depth = 0
     for i in range(start + len(start_marker) - 1, len(script)):
         ch = script[i]
@@ -50,7 +31,6 @@ def _extract_restore_upgrade_backup():
 
 
 def _extract_function(name):
-    """提取脚本里的顶层函数（回滚依赖的停旧/判活实现）。"""
     script = _script()
     marker = f"\n{name}() {{"
     start = script.find(marker)
@@ -69,7 +49,6 @@ def _extract_function(name):
 
 
 def _extract_sed_escape_constant():
-    """提取共享的转义字面量定义（回滚函数引用它，不能只拷函数体）。"""
     for line in _script().splitlines():
         if line.startswith("_SED_ESCAPE_BRE="):
             return line
@@ -77,7 +56,6 @@ def _extract_sed_escape_constant():
 
 
 def _extract_module_constants():
-    """脚本里 WORKER_MODULE_ESC / WORKER_MODULE_PAT 的原文（不另写一份模式）。"""
     lines = [ln for ln in _script().splitlines()
              if ln.startswith(("WORKER_MODULE_ESC=", "WORKER_MODULE_PAT="))]
     assert len(lines) == 2, "install-worker.sh 应定义 WORKER_MODULE_ESC 与 WORKER_MODULE_PAT"
@@ -85,7 +63,6 @@ def _extract_module_constants():
 
 
 def _rollback_dependencies():
-    """restore_upgrade_backup 运行所需的常量、函数与桩。"""
     return f"""
 {_extract_function("rollback_reason_label")}
 {_extract_sed_escape_constant()}
@@ -108,11 +85,9 @@ kill() {{ echo "KILL $*" >> "$LOG_FILE"; }}
 
 
 def test_restore_upgrade_backup_nohup_stops_residual_new_first():
-    """nohup 回滚路径：停残留新进程必须先于 nohup 起旧版，且模式限域到本实例。"""
     func = _extract_restore_upgrade_backup()
     with tempfile.TemporaryDirectory(prefix="grape-rollback-") as tmp:
         install_dir = os.path.join(tmp, "grape")
-        # 最小安装目录：备份 + 旧代码 + 数据目录（nohup 重定向到 data/worker.log 需要它存在）
         os.makedirs(os.path.join(install_dir, ".upgrade-backup", "src"), exist_ok=True)
         os.makedirs(os.path.join(install_dir, "src"), exist_ok=True)
         os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
@@ -150,12 +125,9 @@ restore_upgrade_backup nohup
         calls = open(call_log).read().strip().splitlines()
         kill_lines = [ln for ln in calls if ln.startswith("KILLMATCH ")]
         assert kill_lines, f"nohup 回滚必须先停残留新进程, calls={calls}"
-        # ① 顺序：停旧在 nohup 前（限域匹配 → 先停新，再起旧）
         kill_idx = next(i for i, ln in enumerate(calls) if ln.startswith("KILLMATCH "))
         nohup_idx = next(i for i, ln in enumerate(calls) if ln.startswith("NOHUP "))
         assert kill_idx < nohup_idx, f"停旧必须先于 nohup 起旧版: {calls}"
-        # ② 限域模式：含本安装目录 venv python 绝对路径（点已转义为 \.）+ 模块右边界，
-        # 而非裸 "python -m src.domains.runtime.engine.agent"
         pat = kill_lines[0]
         assert f"{install_dir}/.venv/bin/python".replace(".", r"\.") in pat, f"停旧应为限域模式: {pat}"
         assert "-m src\\.domains\\.runtime\\.engine\\.agent( |$)" in pat, pat
@@ -163,7 +135,6 @@ restore_upgrade_backup nohup
 
 
 def test_restore_upgrade_backup_systemd_mode_keeps_restart():
-    """systemd 回滚路径仍走 systemctl restart（不回归）。"""
     func = _extract_restore_upgrade_backup()
     with tempfile.TemporaryDirectory(prefix="grape-rollback-") as tmp:
         install_dir = os.path.join(tmp, "grape")
@@ -201,7 +172,6 @@ def _run(harness):
 
 
 def test_reg_wait_window_adaptive_and_bounded():
-    """注册等待窗口随引擎数自适应：7 引擎覆盖实测 107-126s，且设上下限与保守默认。"""
     harness = f"""
 set -eu
 {_extract_wait_constants()}
@@ -221,7 +191,6 @@ CRED_TYPE=normal; printf '%s\\n' "$(reg_wait_seconds)"
 
 
 def test_engine_count_probe_ignores_local_engine_disable_switch(tmp_path):
-    """引擎数探针走 local_discovery_bypass：关闭本机识别开关时仍得到真实引擎数。"""
     install_dir = tmp_path / "grape"
     pkg = install_dir / "src" / "domains" / "runtime"
     (pkg / "public").mkdir(parents=True)
@@ -279,7 +248,6 @@ local_engine_count
 
 
 def test_nohup_registration_outcomes_work_under_set_e():
-    """set -e 下等待函数返回 1/2/3 不得中止脚本，且区分超时/进程退出/启动失败。"""
     lines = _script().splitlines()
     start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("_reg_wait_rc=0"))
     end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
@@ -327,7 +295,6 @@ wait_runtime_registered() {{ echo "WAIT rc={wait_rc}" >> "$CALLS"; return {wait_
 
 
 def test_wait_runtime_registered_early_exit_and_early_failure():
-    """注册成功提前退出、进程消失/明确启动失败提前失败、历史行不参与判定。"""
     func = _extract_function("wait_runtime_registered")
     with tempfile.TemporaryDirectory(prefix="grape-wait-") as tmp:
         log_ok = os.path.join(tmp, "ok.log")
@@ -365,7 +332,6 @@ wc -l < {tmp!r}/sleeps
 
 
 def test_restore_upgrade_backup_logs_distinguish_reason():
-    """回滚抬头日志区分注册等待超时与进程启动失败，不再统一误报 failed to start。"""
     func = _extract_restore_upgrade_backup()
     with tempfile.TemporaryDirectory(prefix="grape-reason-") as tmp:
         install_dir = os.path.join(tmp, "grape")

@@ -1,16 +1,3 @@
-"""Issue #3281：milestones update 部分字段更新（读改写补齐）+ create 回读 due_on。
-
-Seam（公开接口，与 tests/api/test_milestone_due_on_contract.py 同缝）：
-src.api.git_repo_api.update_milestone / create_milestone（provider 透传缝 _vcs_req）。
-
-- AC1 gitcode update 只传 due_on → 先 GET 存量补齐 title，PATCH 全量必填字段，
-  未传字段（description/state）不清空（不进 payload）。
-- AC2 gitcode update 只传 state → PATCH 补齐存量 title + due_on。
-- 显式空串不透传：due_on="" / title="" 不进 PATCH payload（存量约定不变）。
-- AC4 number 不存在 → 仍 404（语义不变）；github 无 GET 前置、payload 原样（零回归）。
-- AC3 gitcode create 响应 due_on 为空 → 回读 GET 补真实 due_on（与 list 口径一致）；
-  回读失败 → 降级返回原响应（不抛错）。
-"""
 import importlib
 
 import pytest
@@ -29,7 +16,7 @@ def _transport(monkeypatch, *, get_existing=None, patch_resp=None,
                 post_resp=None, get_after_post=None, get_error=None):
     calls = []
 
-    _applied = {}  # 模拟真实上游：PATCH 落库后，后续 GET 回显已写入值
+    _applied = {}
 
     def fake_req(provider, method, url, token, payload=None):
         calls.append({"method": method, "url": url, "payload": payload})
@@ -63,10 +50,7 @@ def _gets(calls):
     return [c for c in calls if c["method"] == "GET"]
 
 
-# ---------- AC1：due_on-only ----------
 def test_update_due_on_only_backfills_title_and_keeps_others(monkeypatch):
-    """AC1：gitcode 只传 due_on → GET 存量补 title，PATCH 含全量必填字段；
-    description/state 不在 payload（不清空）。"""
     calls = _transport(monkeypatch, patch_resp={**_EXISTING, "due_on": "2026-12-20"})
     resp = gra.update_milestone("grape-dev", "grape", 850012,
                                gra.MilestoneUpdateBody(due_on="2026-12-20"),
@@ -81,9 +65,7 @@ def test_update_due_on_only_backfills_title_and_keeps_others(monkeypatch):
     assert resp["title"] == "weekly-33"
 
 
-# ---------- AC2：state-only ----------
 def test_update_state_only_backfills_title_and_due_on(monkeypatch):
-    """AC2：gitcode 只传 state → PATCH 补齐存量 title + due_on（保留原 due_on）。"""
     calls = _transport(monkeypatch)
     resp = gra.update_milestone("grape-dev", "grape", 850012,
                                gra.MilestoneUpdateBody(state="closed"),
@@ -95,9 +77,7 @@ def test_update_state_only_backfills_title_and_due_on(monkeypatch):
     assert resp["due_on"] == "2026-11-30", "due_on 保留原值"
 
 
-# ---------- 显式空串 / 空 body ----------
 def test_update_explicit_empty_string_not_passed_through(monkeypatch):
-    """显式空串不透传：title="" 以存量补齐（空串本身不进 payload）。"""
     calls = _transport(monkeypatch, patch_resp={**_EXISTING, "due_on": "2026-12-20"},
                        get_existing={**_EXISTING, "due_on": "2026-12-20"})
     gra.update_milestone("grape-dev", "grape", 850012,
@@ -109,7 +89,6 @@ def test_update_explicit_empty_string_not_passed_through(monkeypatch):
 
 
 def test_update_empty_body_keeps_passthrough(monkeypatch):
-    """全空 body：无字段可改 → 不做 GET 前置，空对象透传（存量行为不变）。"""
     calls = _transport(monkeypatch)
     gra.update_milestone("grape-dev", "grape", 850012,
                          gra.MilestoneUpdateBody(),
@@ -118,9 +97,7 @@ def test_update_empty_body_keeps_passthrough(monkeypatch):
     assert _patches(calls)[0]["payload"] == {}
 
 
-# ---------- AC4：404 语义 / github 零回归 ----------
 def test_update_nonexistent_number_still_404(monkeypatch):
-    """AC4：number 不存在 → GET 404 后走存量直 PATCH，上游 404 原样透传。"""
     def fake_req(provider, method, url, token, payload=None):
         if method == "GET":
             raise HTTPException(status_code=404,
@@ -138,7 +115,6 @@ def test_update_nonexistent_number_still_404(monkeypatch):
 
 
 def test_update_github_no_get_no_backfill(monkeypatch):
-    """AC4：github 无全量 PATCH 约束 → 不做 GET 前置，payload 原样（零回归）。"""
     calls = _transport(monkeypatch)
     gra.update_milestone("grape-dev", "grape", 850012,
                          gra.MilestoneUpdateBody(due_on="2026-12-11"),
@@ -147,9 +123,7 @@ def test_update_github_no_get_no_backfill(monkeypatch):
     assert _patches(calls)[0]["payload"] == {"due_on": "2026-12-11T00:00:00Z"}
 
 
-# ---------- AC3：create 回读 due_on ----------
 def test_create_reads_back_real_due_on(monkeypatch):
-    """AC3：gitcode create 响应 due_on 为空 → 回读 GET 补真实 due_on（非 null）。"""
     calls = _transport(
         monkeypatch,
         post_resp={"number": 850013, "id": 4, "title": "weekly-34",
@@ -168,7 +142,6 @@ def test_create_reads_back_real_due_on(monkeypatch):
 
 
 def test_create_readback_failure_degrades_to_original(monkeypatch):
-    """回读失败（上游故障）→ 降级返回原响应并记日志（不抛错、不清空响应）。"""
     from src.domains.mgmt.user.repo_manager import UpstreamAPIError
 
     def fake_req(provider, method, url, token, payload=None):
@@ -188,7 +161,6 @@ def test_create_readback_failure_degrades_to_original(monkeypatch):
 
 
 def test_create_github_no_readback(monkeypatch):
-    """AC4：github create 保持原语义（响应 due_on 为空也不额外回读）。"""
     calls = _transport(
         monkeypatch,
         post_resp={"number": 7, "title": "v1", "state": "open", "due_on": None},

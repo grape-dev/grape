@@ -1,9 +1,3 @@
-"""微信 Egress→Renderer→Sender 集成测试（Issue #1728 复审）。
-
-模块内替身测试无法覆盖跨模块契约：renderer 输出 `{"text": ...}` 纯文本载荷，
-Egress 的空载荷护栏（`_card_payload_empty`）若不识别该形态，卡片会被误判为空
-并触发 `card_empty_guard`，微信所有卡片（含 `/repo`）发送失败。
-"""
 import asyncio
 import json
 from types import SimpleNamespace

@@ -1,28 +1,15 @@
-"""db_lock 临界区瘦身（2026-12-01 排队事故）回归守卫。
-
-覆盖三件互不相关但同源的事：
-1. claim 阶段读「有没有 event_type 列」在列缓存命中时不再进锁；
-2. claim 成功后的 busy_slots 快照 = 认领前真实 active + 1，且锁内只出现一次
-   agent_runtimes 全文单行读、只出现一次真实 active COUNT；
-3. report_messages(task=...) 复用调用方已读到的任务行，不再二次读。
-
-前两件是「进锁次数 / 往返次数」的形状约束，用源码契约（AST/字符串）守；
-第三件是调用协议，用替身守。
-"""
 import inspect
 
 from src.domains.runtime.engine import service
 
 
 def test_table_columns_if_cached_returns_none_on_cold_cache(monkeypatch):
-    """缓存未命中的信号必须是 None——调用方据此才知道需要进锁查一次。"""
     monkeypatch.setattr(service, "_TABLE_COLS_CACHE_DB_ID", None, raising=False)
     with service.db_lock if hasattr(service, "db_lock") else _nullctx():
         assert service._table_columns_if_cached("agent_tasks") is None
 
 
 def test_table_columns_if_cached_returns_set_when_db_identity_matches(monkeypatch):
-    """缓存键（db 身份, 是否独立 DSN）一致时直接返回列集，不触发查询。"""
     from src.kernel import db_registry as dbr
 
     monkeypatch.setattr(service, "_TABLE_COLS_CACHE_DB_ID",
@@ -33,19 +20,17 @@ def test_table_columns_if_cached_returns_set_when_db_identity_matches(monkeypatc
 
 
 def test_report_messages_reuses_task_without_second_fetch(monkeypatch):
-    """传了 task= 就不得再 get_task：这是「一次上报只进一次锁」的关键一跳。"""
     calls = []
     monkeypatch.setattr(service, "get_task", lambda tid: calls.append(tid) or {"id": tid})
 
     out = service.report_messages("t_demo", [], seq_start=1,
                                   task={"id": "t_demo", "event_seq": 0, "repo_key": "",
                                         "issue_id": "", "agent_type": ""})
-    assert out is None                # 没有可落库消息 → None（与旧行为一致）
-    assert calls == []                # 关键点：没再读一次任务行
+    assert out is None
+    assert calls == []
 
 
 def test_enqueue_async_report_forwards_task_to_sync_fallback(monkeypatch):
-    """队列未启动时走同步兜底，必须把 task 透传给 report_messages。"""
     seen = {}
     monkeypatch.setattr(service, "_ASYNC_REPORT_QUEUE", None, raising=False)
 
@@ -60,11 +45,6 @@ def test_enqueue_async_report_forwards_task_to_sync_fallback(monkeypatch):
 
 
 def test_claim_path_has_single_agent_runtimes_row_read_and_single_active_count():
-    """claim_by_tag 锁内形状：agent_runtimes 单行读只剩一条、真实 active 只算一次、
-    busy_slots 快照由「认领前计数 + 1」直接写（不再调 refresh_busy_snapshot 重算）。
-
-    这条守的是 2026-12-01 事故的根因形状：锁内往返次数随实现漂移而反弹。
-    """
     src = inspect.getsource(service.claim_by_tag)
     body = src.split('with lock_owner("claim_by_tag"), db_lock:', 1)[-1]
 

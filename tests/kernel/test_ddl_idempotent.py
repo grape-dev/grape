@@ -1,4 +1,3 @@
-"""Issue #6642：幂等运行期建索引的重复对象语义。"""
 import sqlite3
 
 from src.kernel import ddl_idempotent as DDL

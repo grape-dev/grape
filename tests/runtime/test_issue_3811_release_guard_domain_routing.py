@@ -1,11 +1,3 @@
-"""Issue #3811：release guard 按域读取 runtime.agent_tasks。
-
-三库拓扑下 `agent_tasks` 属 runtime 域；mgmt/worker 进程主库是 mgmt，裸 SQL 恒 1146。
-本用例锁三件事：
-1. runtime 有自有 DSN 时，`_read_task_issue_id` 命中 runtime 库（不是进程库）；
-2. 无自有 DSN 回落进程库时，打跨域降级告警；
-3. 查询异常时 fail-open 可观测（计数 + 告警）。
-"""
 import logging
 import sqlite3
 import tempfile
@@ -28,7 +20,6 @@ class _NullLock:
 
 @pytest.fixture
 def dual_sqlite_dbs(monkeypatch):
-    """双库 fixture：mgmt 库存错值、runtime 库存正确值。"""
     tmp = tempfile.mkdtemp(prefix="grape-3811-db-")
     mgmt_path = f"{tmp}/mgmt.db"
     runtime_path = f"{tmp}/runtime.db"
@@ -44,9 +35,7 @@ def dual_sqlite_dbs(monkeypatch):
         conn.row_factory = sqlite3.Row
         return conn
 
-    monkeypatch.setattr(sm, "_db_path", "")  # 跳过 SQLite 只读快路径，进入域路由分支
-    # 固定裸表名：schema mode 开启时 t_runtime() 会生成 rt_agent_tasks，与 fixture
-    # 建的 agent_tasks 不匹配（回落分支会查不到而 fail-open），故显式关闭灰度开关。
+    monkeypatch.setattr(sm, "_db_path", "")
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     yield _connect(mgmt_path), _connect(runtime_path), mgmt_path, runtime_path
 
@@ -83,11 +72,6 @@ def test_fallback_to_process_db_warns_cross_domain(dual_sqlite_dbs, monkeypatch,
 
 def test_own_dsn_transient_unavailable_falls_back_and_warns(
         dual_sqlite_dbs, monkeypatch, caplog):
-    """二次探测瞬时不可用：own=True 但 domain_db() 返回 None 时按回落处理并告警。
-
-    `uses_own_dsn()` 内部探活成功后连接可能立即失效（退避重试窗口），此时若继续用
-    裸表名 `agent_tasks` 打到进程库会恒 1146，且既无回落告警也无跨域告警。
-    """
     mgmt_conn, _runtime_conn, _mgmt_path, _runtime_path = dual_sqlite_dbs
     monkeypatch.setattr(sm, "db", mgmt_conn)
     monkeypatch.setattr(sm, "db_lock", _NullLock())
@@ -110,7 +94,6 @@ def test_own_dsn_transient_unavailable_falls_back_and_warns(
 
 
 def test_cross_domain_warning_once_per_process(monkeypatch, caplog):
-    """回落告警去重应为每进程每域一次，跨请求线程不重复刷同一条。"""
     monkeypatch.setattr(db_registry, "_warned_cross_domains", set())
     monkeypatch.setenv("DEVOPS_DB_NAME", "grape_prod_mgmt")
     monkeypatch.setenv("GRAPE_RUNTIME_DB_NAME", "grape_prod_runtime")
@@ -147,9 +130,7 @@ def test_fail_open_is_counted_and_logged(monkeypatch, caplog):
 
 
 def test_guard_still_blocks_mismatched_issue(monkeypatch):
-    """回归：域路由修好后，任务 Issue 可解析，跨 Issue 正文写入仍返回 409。"""
     monkeypatch.setattr(release_guard, "_read_task_issue_id", lambda key: "#3811")
-    # Issue #6690 存在性探测：卡片存在，任务 Issue 维持可解析。
     monkeypatch.setattr(release_guard, "_task_issue_card_exists",
                         lambda key, rk, n: True)
     user = {"auth_type": "session_token", "agent_type": "coding", "session_key": "t_3811"}

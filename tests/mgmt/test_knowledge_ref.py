@@ -1,27 +1,16 @@
-"""Issue #67 项目知识库优化 — 单元测试
-
-测试覆盖：
-- scene_knowledge_ref 表创建 + 唯一约束
-- 知识 CRUD（POST /entry, GET /{id}, PUT /{id}, DEL /{id}）
-- 关联管理（GET/POST /{id}/refs, PUT/DEL /ref/{id}）
-- source 权限校验（system/agent 只读，manual 可编辑/删除）
-- prompt_builder 注入（查 scene_knowledge_ref + 返回值类型）
-- 归档 API
-"""
 import os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 from src.domains.mgmt.user import db as user_db
-from src.domains.mgmt.auth import grape_account_db  # noqa: E402
+from src.domains.mgmt.auth import grape_account_db
 
-# JWT access token helper
 def _jwt_access_token(user_id, username="test"):
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
@@ -36,12 +25,10 @@ _uid = None
 
 @pytest.fixture(scope="module", autouse=True)
 def setup_test_user():
-    """创建测试用户。"""
     global _uid
     grape_account_db.create_grape_account("test_user67", email=None, password="test123")
     _uid = grape_account_db.get_grape_account_by_username("test_user67")
     yield
-    # 清理
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM scene_knowledge_ref WHERE knowledge_id IN (SELECT id FROM agent_shared_knowledge WHERE repo_key=?)", (TEST_REPO,))
@@ -57,10 +44,8 @@ def auth_headers():
 
 @pytest.fixture
 def test_knowledge():
-    """插入测试知识并返回 id。"""
     with db_lock:
         c = db.cursor()
-        # 给测试用户加仓库托管者记录（system/agent 知识关联管理需要）
         from src.kernel.repo_key import from_repo_key
         c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (_uid["id"], TEST_REPO))
         c.execute(
@@ -68,7 +53,6 @@ def test_knowledge():
             "VALUES (?, ?, 'test-org67', 'test-repo', '', 'admin', 1, 1, datetime('now'))",
             (_uid["id"], TEST_REPO)
         )
-        # manual 知识
         c.execute(
             "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, obs_key, content_hash, status, source_seq, created_by, source, archived) "
             "VALUES ('member', ?, '', 0, 'project-info/member/test_user67/test.md', '', '', 'accepted', 0, 'test_user67', 'manual', 0)",
@@ -76,7 +60,6 @@ def test_knowledge():
         )
         manual_id = c.lastrowid
 
-        # agent 知识（project 级）
         c.execute(
             "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, obs_key, content_hash, status, source_seq, created_by, source, archived) "
             "VALUES ('project', ?, '', 0, 'project-info/knowledge.md', '', '', 'accepted', 0, 'agent', 'agent', 0)",
@@ -84,7 +67,6 @@ def test_knowledge():
         )
         agent_id = c.lastrowid
 
-        # system 知识（baseline）
         c.execute(
             "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, obs_key, content_hash, status, source_seq, created_by, source, archived) "
             "VALUES ('baseline', ?, '', 0, 'project-info/project-graph.md', '', '', 'accepted', 0, 'vod', 'system', 0)",
@@ -92,7 +74,6 @@ def test_knowledge():
         )
         system_id = c.lastrowid
 
-        # 为 agent 知识生成关联记录
         c.execute(
             "INSERT OR IGNORE INTO scene_knowledge_ref (knowledge_id, scene_id, agent_type, enabled, created_by) "
             "VALUES (?, '', '', 1, 'system')",
@@ -102,7 +83,6 @@ def test_knowledge():
 
     yield {"repo_key": TEST_REPO, "manual_id": manual_id, "agent_id": agent_id, "system_id": system_id}
 
-    # 清理
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM scene_knowledge_ref WHERE knowledge_id IN (SELECT id FROM agent_shared_knowledge WHERE repo_key=?)", (TEST_REPO,))
@@ -111,7 +91,6 @@ def test_knowledge():
 
 
 class TestKnowledgeRefTable:
-    """scene_knowledge_ref 表结构测试"""
 
     def test_table_exists(self):
         with db_lock:
@@ -121,7 +100,6 @@ class TestKnowledgeRefTable:
         assert row is not None, "scene_knowledge_ref table should exist"
 
     def test_unique_constraint(self, test_knowledge):
-        """三元组唯一约束——重复插入报错"""
         import sqlite3
         with db_lock:
             c = db.cursor()
@@ -142,7 +120,6 @@ class TestKnowledgeRefTable:
 
 
 class TestKnowledgeCRUD:
-    """知识 CRUD API 测试"""
 
     def test_get_detail(self, auth_headers, test_knowledge):
         r = client.get(f"/api/knowledge/{test_knowledge['manual_id']}", headers=auth_headers)
@@ -172,7 +149,6 @@ class TestKnowledgeCRUD:
         assert r.status_code == 403
 
     def test_delete_manual(self, auth_headers, test_knowledge):
-        """创建一个新的 manual 知识然后删除"""
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -192,7 +168,6 @@ class TestKnowledgeCRUD:
 
 
 class TestKnowledgeRef:
-    """关联管理 API 测试"""
 
     def test_get_refs(self, auth_headers, test_knowledge):
         r = client.get(f"/api/knowledge/{test_knowledge['agent_id']}/refs", headers=auth_headers)
@@ -211,7 +186,6 @@ class TestKnowledgeRef:
         client.post(f"/api/knowledge/{test_knowledge['manual_id']}/refs",
                     json={"scene_id": "dup-scene", "agent_type": "qa"},
                     headers=auth_headers)
-        # 第二次 POST 同样的关联——幂等跳过，返回 200
         r = client.post(f"/api/knowledge/{test_knowledge['manual_id']}/refs",
                         json={"scene_id": "dup-scene", "agent_type": "qa"},
                         headers=auth_headers)
@@ -247,7 +221,6 @@ class TestKnowledgeRef:
 
 
 class TestKnowledgeList:
-    """知识列表 API 测试"""
 
     def test_list_returns_unified(self, auth_headers, test_knowledge):
         r = client.get(f"/api/knowledge?repo={TEST_REPO}", headers=auth_headers)
@@ -281,7 +254,6 @@ class TestKnowledgeList:
 
 
 class TestPromptBuilder:
-    """prompt_builder 注入逻辑测试"""
 
     def test_inject_by_ref(self, test_knowledge):
         from src.kernel.prompt_builder import _build_agent_knowledge_section

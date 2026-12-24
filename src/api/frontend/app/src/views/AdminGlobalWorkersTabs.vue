@@ -17,7 +17,7 @@
       <button class="gw-toast-x" :aria-label="tr('close')" @click="setNotice('', '')">×</button>
     </div>
 
-    <!-- 统一确认弹层：替代 window.confirm（仓库统一 AGModal + AGButton，危险动作走 danger）。 -->
+    
     <AGModal
       :open="confirmDlg.open"
       :title="confirmDlg.title"
@@ -199,11 +199,6 @@ import { useGlobalWorkersActions } from '../composables/useGlobalWorkersActions.
 import { createGlobalWorkersDisplay } from './components/AdminGlobalWorkers/display.js'
 import { useI18n } from '../composables/useI18n.js'
 
-// Global Workers 页面 = tab 容器 + 组合：列表状态在 useGlobalWorkersState，
-// 模板/沙箱/轮询在 useGlobalWorkersData，写动作/确认层在 useGlobalWorkersActions，
-// 只读推导在 createGlobalWorkersDisplay；页面只保留路由/选中态与 tab 切换。
-// 文案统一走 shell 语言包 admin.global_workers.*：命名空间交给 useI18n，模板与
-// 子组件继续用短键，由 composable 接管 grape:langchange 后的重渲染。
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
 
@@ -217,10 +212,8 @@ const sandboxProvider = ref(null)
 const sandboxWorker = ref(null)
 const sandboxBack = ref('list')
 const sandboxOpen = computed(() => pview.value === 'sandboxes' || wview.value === 'sandboxes')
-// Provider 详情：/templates 直链固定显示 Templates，其余由 detailTab 决定。
 const activeDetailTab = computed(() => pview.value === 'templates' ? 'templates' : detailTab.value)
 
-// ---- 列表 / API / 分页状态（composables） ---------------------------------
 const { api, humanizeErrorText, endpoints } = useGlobalWorkersApi({ tr })
 let actionsRef = null
 const {
@@ -241,12 +234,10 @@ const {
   onSearchMiss: () => { selected.value = null; if (actionsRef) actionsRef.clearScanTimer() },
 })
 
-// Overview 只做聚合展示；counts 全部来自已加载的列表，不额外发请求。
 const onlineWorkers = computed(() =>
   workers.value.filter((w) => String((w && w.status) || '') === 'active'),
 )
 
-// ---- 只读推导（display）---------------------------------------------------
 const display = createGlobalWorkersDisplay({ tr, selected, sandboxProvider, providers, workers })
 const {
   shortId, providerLabel, extraOf, proxyLabel, sandboxDomainLabel, findProvider, findWorker,
@@ -267,7 +258,6 @@ const {
   templateUnavailable, probeExecutorReady, probeBlockedTip,
 } = display
 
-// ---- 数据层（模板 / 沙箱 / 执行器刷新）------------------------------------
 const data = useGlobalWorkersData({
   api, tr, error, pageSize, selected, sandboxProvider, pview, refreshProviders, display,
 })
@@ -282,7 +272,6 @@ const {
   engineName, engineChoices, loadSandboxes, ensureExecutorRefresh, clearExecutorRefresh,
 } = data
 
-// ---- 动作层（写动作 / 扫描探测轮询 / 确认层 / 行菜单）---------------------
 const actions = useGlobalWorkersActions({
   api, tr, humanizeErrorText, error, load, refreshProviders, providerWorkerCount,
   pview, wview, tab, selected, sandboxProvider, sandboxWorker, sandboxBack,
@@ -309,7 +298,6 @@ const {
   publish, disableTemplate, deleteTitle, deleteTemplate, cleanupMissing,
 } = actions
 
-// 表格展示组件的纯展示辅助函数（不新增状态，只收敛调用点）。
 const gwTableHelpers = {
   shortId,
   validationChipVisible, validationState, validationLabel, validationTitle,
@@ -319,13 +307,10 @@ const gwTableHelpers = {
 const gwWorkerTableHelpers = {
   validationChipVisible, validationState, validationLabel, validationTitle,
   effectiveState, effectiveLabel, effectiveTitle,
-  // 能力：摘要 + 仅异常项；名称一律业务语言（不出现 job_type）。
   workerCapabilitySummary, workerCapabilityItems, capabilityItemTitle, capabilityName, capabilityTitle,
   workerCapabilityStatus, workerCapabilityLabel,
-  // 版本：可读构建短标识；落后基线时给只读“有新版本”提示。
   workerVersionTitle, workerVersionLabel, workerVersionBuild, workerVersionStale,
   workerVersionStaleTip, expectedWorkerVersion,
-  // 状态：单一主状态 + 原因 + 最多一枚副徽标；维度明细只在 tooltip。
   workerStatusView, workerStatusTone, workerStatusLabel, workerStatusBadge, workerStatusTip,
   credStatusLabel, providerLabel, workerLocked,
 }
@@ -449,8 +434,6 @@ async function applySandboxSearch() {
   sandboxQuerying.value = true
   sandboxAppliedQ.value = (sandboxSearch.value || '').trim()
   sandboxPage.value = 1
-  // Give the loading state a guaranteed paint window; a fast local API can
-  // otherwise resolve before Vue paints, making the button look inert.
   const minVisible = new Promise((resolve) => setTimeout(resolve, 220))
   try { await Promise.all([loadSandboxes(), minVisible]) } finally { sandboxQuerying.value = false }
 }
@@ -488,7 +471,6 @@ function prevSandboxPage() { sandboxPage.value -= 1; loadSandboxes() }
 function nextSandboxPage() { sandboxPage.value += 1; loadSandboxes() }
 
 
-// ---- URL 路由镜像（行为与拆分前一致）--------------------------------------
 const GW_BASE = '/admin/global-workers'
 let routeApplying = false
 function routeKey(value) { return encodeURIComponent(String(value || '')) }
@@ -583,19 +565,16 @@ function applyRoute() {
   } finally {
     routeApplying = false
   }
-  // [G2] 直链/前进后退进入 templates 也要刷新执行器字段；离开时清定时器防泄漏。
   if (pview.value === 'templates' && selected.value) {
     ensureExecutorRefresh()
     refreshProviders()
   } else {
     clearExecutorRefresh()
-    // 详情 Overview/Workers 需要最新的 executor 字段；只拉一次，不进 15s 轮询。
     if (pview.value === 'detail' && selected.value) refreshProviders()
   }
   replaceCanonicalUrl()
 }
 
-// [G2] 离开 templates（返回列表/编辑/沙箱/切 tab）立即停掉 executor 周期刷新。
 watch([pview, tab], ([v]) => { if (v !== 'templates') clearExecutorRefresh() })
 onMounted(() => {
   globalThis.addEventListener('popstate', applyRoute)
@@ -620,7 +599,6 @@ onUnmounted(() => { clearScanTimer(); clearProbePolling(); clearExecutorRefresh(
 </script>
 
 <style>
-/* 共享布局/原子样式：页面级非 scoped，供所有 tab 子组件共用（仅 .gw* 命名空间）。 */
 @import './components/AdminGlobalWorkers/global-workers.css';
 </style>
 
@@ -634,8 +612,6 @@ onUnmounted(() => { clearScanTimer(); clearProbePolling(); clearExecutorRefresh(
   --gw-blue: var(--a, #0071e3);
   --gw-bg: var(--bg, #f5f5f7);
   --gw-surface: var(--c, #fff);
-  /* P1-6：浅色主题下健康绿文字必须达到 AA。原来的 #34c759 在白/浅绿底上只有
-     1.9–2.3:1；#15803d 在 #fff / #f4fbf6 / #eaf7ee / #dcfce7 上均 ≥4.5:1。 */
   --gw-green: #15803d;
   --gw-amber: #b45309;
   --gw-red: var(--r, #ff3b30);
@@ -710,9 +686,6 @@ onUnmounted(() => { clearScanTimer(); clearProbePolling(); clearExecutorRefresh(
   --gw-ok-fg: #047857;
   --gw-ok-fg-2: #166534;
   --gw-ok-fg-3: #15803d;
-  /* AG* 共享组件（AGModal / AGButton）令牌桥接：admin.html 只加载 global tokens.css，
-     不加载主壳的 bridge.css，而组件样式引用的是新引擎令牌名。这里映射到本页既有
-     --gw-* / 主题令牌，颜色不落新字面量；深色档随 :root[data-theme-mode] 一起翻转。 */
   --c-text: var(--gw-ink);
   --c-text-2: var(--gw-muted);
   --c-text-3: var(--gw-muted2);

@@ -1,4 +1,3 @@
-"""托管/解除托管时自动管理 GitCode 项目维护者（全局 bot + repo bot）的测试"""
 
 import os
 
@@ -16,60 +15,55 @@ def _run(coro):
     import inspect
     if inspect.iscoroutine(coro):
         return asyncio.run(coro)
-    return coro  # sync function returns directly
+    return coro
 
 def test_add_collaborator_success():
-    """GitCode PUT body 用单数 permission 字段，maintainer 映射为 admin（=仓库维护者）"""
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.return_value = {}
         ok = add_collaborator("tok", "owner", "repo", "hwc-dev-bot", "maintainer")
-        assert ok[0] is True  # 现返回 (ok, err_detail)
+        assert ok[0] is True
         url = mock_req.call_args[0][1]
         assert "/repos/owner/repo/collaborators/hwc-dev-bot" in url
         body = mock_req.call_args[0][3]
-        assert body.get("permission") == "admin"  # maintainer → admin
+        assert body.get("permission") == "admin"
         assert "permissions" not in body
 
 def test_add_collaborator_developer_maps_push():
-    """developer → push（GitCode 枚举）"""
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.return_value = {}
         ok = add_collaborator("tok", "owner", "repo", "bot", "developer")
-        assert ok[0] is True  # 现返回 (ok, err_detail)
+        assert ok[0] is True
         assert mock_req.call_args[0][3].get("permission") == "push"
 
 def test_add_collaborator_no_fallback():
-    """maintainer 邀请失败时不再降级 developer，直接返回 False（由调用方拒绝托管）"""
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("fail")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert mock_req.call_count == 1  # 只试一次，不降级
-        assert ok[0] is False  # 现返回 (ok, err)
+        assert mock_req.call_count == 1
+        assert ok[0] is False
 
 def test_add_collaborator_already_member():
-    """已是成员（400）视为幂等成功"""
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("用户已经是项目中的成员")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert ok[0] is True  # 现返回 (ok, err_detail)
+        assert ok[0] is True
 
 def test_add_collaborator_already_invited():
-    """已被邀请（400 用户已被邀请）视为幂等成功"""
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("用户已被邀请")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert ok[0] is True  # 现返回 (ok, err_detail)
+        assert ok[0] is True
 
 def test_add_collaborator_no_username():
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         ok = add_collaborator("tok", "owner", "repo", "", "maintainer")
-        assert ok[0] is False  # 现返回 (ok, err_detail)
+        assert ok[0] is False
         mock_req.assert_not_called()
 
 def test_remove_collaborator_success():
@@ -83,7 +77,6 @@ def test_remove_collaborator_success():
         assert mock_req.call_args[0][0] == "DELETE"
 
 def test_remove_collaborator_404_ok():
-    """用户本就不是协作者（404）视为成功"""
     from src.domains.mgmt.user.repo_manager import remove_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("GitCode API DELETE failed (404): not found")
@@ -91,7 +84,6 @@ def test_remove_collaborator_404_ok():
         assert ok is True
 
 def test_remove_collaborator_error_false():
-    """其他错误返回 False"""
     from src.domains.mgmt.user.repo_manager import remove_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("GitCode API DELETE failed (500): server error")
@@ -110,12 +102,10 @@ def test_list_user_invites():
         args = mock_q.call_args[0]
         assert args[0] == "GET"
         assert "/user/invite" in args[1]
-        # token 作为第 3 个位置参数传入，走 _req_query（内部拼 query access_token）而非 Bearer
         assert args[2] == "bot_tok"
         assert args[3] == {"page": 1, "per_page": 100}
 
 def test_accept_invite_for_repo():
-    """按 owner/repo 匹配邀请并接受"""
     from src.domains.mgmt.user.repo_manager import accept_invite_for_repo
     with patch("src.domains.mgmt.user.repo_manager.list_user_invites", return_value=[
         {"source_name": "other/repo", "invitation_token": "x"},
@@ -144,7 +134,6 @@ def test_get_member_permission():
         assert "/collaborators/grape_bot/permission" in url
 
 def test_host_repo_global_bot_fail_rejects():
-    """全局 bot 添加协作者失败 → 拒绝托管（抛 502）"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -173,7 +162,6 @@ def test_host_repo_global_bot_fail_rejects():
         mock_add.assert_called_once()
 
 def test_host_repo_global_bot_success():
-    """全局 bot 添加协作者成功 + 接受邀请 + 已是维护者 → 托管成功"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -195,10 +183,9 @@ def test_host_repo_global_bot_success():
         mock_udb.add_managed_repo.assert_called_once()
         mock_acc.assert_called_once()
         mock_perm.assert_called_once()
-        assert mock_setup.call_args.args[0] == "gbt"  # 路径 A：全局 bot token
+        assert mock_setup.call_args.args[0] == "gbt"
 
 def test_host_repo_global_bot_not_maintainer_rejects():
-    """bot 已加入但非维护者（access_level<40）→ 拒绝托管"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -232,7 +219,6 @@ def test_host_repo_global_bot_not_maintainer_rejects():
         mock_udb.add_managed_repo.assert_not_called()
 
 def test_set_repo_bot_token_updates_username():
-    """R15: 配置 repo bot token 后，验证 token → 获取 username → 邀 bot → 重建 webhook → 写 DB"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -241,11 +227,10 @@ def test_set_repo_bot_token_updates_username():
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
-    # R15: mock DB（仓库存在 + 旧 bot_username 查询）+ VCSProvider + 邀请
     _fake_cursor = MagicMock()
     _fake_cursor.fetchone.side_effect = [
-        (1,),            # 步骤 1: 仓库存在检查
-        (None,),         # 步骤 4: 旧 bot_username 查询（无旧 bot）
+        (1,),
+        (None,),
     ]
 
     with patch.object(repos_mod, "update_managed_repo_bot_token", return_value={"ok": True, "warning": "", "related_repos": []}) as mock_upd, \
@@ -261,14 +246,11 @@ def test_set_repo_bot_token_updates_username():
         _run(repos_mod.set_repo_bot_token(FakeBody(), fake_user))
         mock_upd.assert_called_once()
         mock_upd_username.assert_called_once()
-        # R15 步骤 4: 邀 bot 为协作者
         args = mock_add.call_args[0]
-        # add_collaborator(api_token, owner, repo, username, permission)
-        assert args[0] == "owner_tok"  # 用 owner token
-        assert args[3] == "repo-bot-login"  # 邀请 bot username
+        assert args[0] == "owner_tok"
+        assert args[3] == "repo-bot-login"
 
 def test_set_repo_bot_token_invalid_token_returns_400():
-    """R15.1.2: token 无效时返回 400 + TOKEN_INVALID，不写 DB"""
     import src.domains.mgmt.routes.repos as repos_mod
     from fastapi import HTTPException
 
@@ -279,7 +261,7 @@ def test_set_repo_bot_token_invalid_token_returns_400():
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
     _fake_cursor = MagicMock()
-    _fake_cursor.fetchone.return_value = (1,)  # 仓库存在
+    _fake_cursor.fetchone.return_value = (1,)
 
     with patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
@@ -294,10 +276,9 @@ def test_set_repo_bot_token_invalid_token_returns_400():
         except HTTPException as e:
             assert e.status_code == 400
             assert e.detail.get("error_code") == "TOKEN_INVALID"
-        mock_upd.assert_not_called()  # 不写 DB
+        mock_upd.assert_not_called()
 
 def test_set_repo_bot_token_clear_empty():
-    """R15.5: 传空串清除仓库级 bot token + 清除 bot_token_status"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -307,7 +288,7 @@ def test_set_repo_bot_token_clear_empty():
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
     _fake_cursor = MagicMock()
-    _fake_cursor.rowcount = 1  # UPDATE 成功
+    _fake_cursor.rowcount = 1
 
     with patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
@@ -317,12 +298,10 @@ def test_set_repo_bot_token_clear_empty():
         result = _run(repos_mod.set_repo_bot_token(FakeBody(), fake_user))
         assert result["message"] == "Bot Token 已清除"
         assert result["bot_username"] == ""
-        # 验证 UPDATE SQL 包含 bot_token_status=''
         _sql = _fake_cursor.execute.call_args[0][0]
         assert "bot_token_status=''" in _sql
 
 def test_remove_managed_repo_removes_collaborators():
-    """解除托管时移除全局 bot + repo bot 协作者"""
     import src.domains.mgmt.routes.repos as repos_mod
     from src.kernel.session_manager import db as _sdb, db_lock as _sdl
 
@@ -331,7 +310,6 @@ def test_remove_managed_repo_removes_collaborators():
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
-    # D42/S64：repo_key 存在性检测走真实库（INSERT 测试行）
     with _sdl:
         _sdb.cursor().execute("DELETE FROM managed_repos WHERE repo_key='gitcode:owner/repo'")
         _sdb.cursor().execute(
@@ -369,7 +347,6 @@ def test_remove_managed_repo_removes_collaborators():
 
 
 def test_fetch_repos_uses_permission_field_no_nplus1():
-    """列表响应含 permission 字段时直接判定 is_admin，不再对每个非 owner 仓库调 collaborator API"""
     from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
 
     repos_payload = [
@@ -391,24 +368,16 @@ def test_fetch_repos_uses_permission_field_no_nplus1():
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req) as mock_req:
         result = fetch_repos_with_role("tok")
 
-    # 只应有 2 次请求：/user + /user/repos（无 collaborator permission N+1）
     assert len(calls) == 2, f"应只有 2 次 GitCode 请求，实际 {len(calls)}: {calls}"
     assert not any("collaborators" in u for u in calls), "不应调用 collaborator API"
 
     by_name = {r["full_name"]: r["is_admin"] for r in result}
-    assert by_name["me/own-repo"] is True        # owner -> admin
-    assert by_name["org/repo-admin"] is True     # permission.admin -> admin
-    assert by_name["org/repo-member"] is False   # permission.admin=false -> member
+    assert by_name["me/own-repo"] is True
+    assert by_name["org/repo-admin"] is True
+    assert by_name["org/repo-member"] is False
 
 
 def test_fetch_repos_survives_same_name_group_across_page_boundary():
-    """同名仓横跨页边界：上游两页给同一条时，去重后仍要拿回全量。
-
-    上游按仓名分组排序时，`a/grape` 组跨第 100 条边界会让两页重复返回 `a/grape`、
-    漏掉组内的 `grape-dev/grape`；total_count 报的是全集数。请求带 sort 就会静默
-    丢仓（user_repos 缺行 → 该仓在界面上不存在），所以请求不能带 sort，且落库
-    集合必须按 full_name 去重。
-    """
     from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
 
     page1 = [{"full_name": f"owner{i}/repo{i}", "name": f"repo{i}",
@@ -447,11 +416,6 @@ def test_fetch_repos_survives_same_name_group_across_page_boundary():
     assert not any("sort=" in u for u in urls), "请求不能带 sort（上游同名组跨页会丢条）"
 
 def test_fetch_repos_tops_up_when_page_fetch_falls_short():
-    """去重后仍少于 total_count 时，per_page=50 复核必须把缺的仓补回来。
-
-    上游漏条是真实故障（同名分组跨页），复核兜底就是为它存在的；这段逻辑若被删掉，
-    这里必须变红。
-    """
     from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
 
     full = [{"full_name": f"owner{i}/repo{i}", "name": f"repo{i}",
@@ -471,7 +435,6 @@ def test_fetch_repos_tops_up_when_page_fetch_falls_short():
             q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             page, per = int(q["page"][0]), int(q["per_page"][0])
             if per == 100:
-                # 第二页空返回：模拟上游只给了 100 条
                 payload = full[:100] if page == 1 else []
             else:
                 payload = full[(page - 1) * per: page * per]
@@ -487,7 +450,6 @@ def test_fetch_repos_tops_up_when_page_fetch_falls_short():
 
 
 def test_req_with_headers_keeps_headers_after_pat_scope_fallback():
-    """PAT 作用域 403 回落成功后仍要带响应头，否则 total_count 校验被静默跳过。"""
     from src.domains.mgmt.user import repo_manager as rm
 
     class _Resp:
@@ -536,7 +498,6 @@ def repos_mod_import():
     return _rm
 
 def test_host_repo_global_bot_not_maintainer_falls_back_path_b():
-    """bot 非维护者（access_level<40）→ §16.1 降级路径 B 托管成功（旧"拒绝"语义已升级）"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -553,14 +514,13 @@ def test_host_repo_global_bot_not_maintainer_falls_back_path_b():
         mock_setup = st.enter_context(patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=2))
         mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
         r = _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
-        assert "托管成功" in r["message"]  # 降级路径 B 仍托管成功
+        assert "托管成功" in r["message"]
         kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("bot_gitcode_token") == ""  # 路径 B 不写 bot token
-        assert kw.get("webhook_secret")  # 随机密钥
-        assert mock_setup.call_args.args[0] == "user_tok"  # 路径 B 用用户 token
+        assert kw.get("bot_gitcode_token") == ""
+        assert kw.get("webhook_secret")
+        assert mock_setup.call_args.args[0] == "user_tok"
 
 def test_host_repo_global_bot_fail_falls_back_path_b():
-    """add_collaborator 失败 + 权限查询失败 → §16.1 降级路径 B（旧 502 语义已升级）"""
     import src.domains.mgmt.routes.repos as repos_mod
 
     class FakeBody:
@@ -581,4 +541,4 @@ def test_host_repo_global_bot_fail_falls_back_path_b():
         assert "托管成功" in r["message"]
         mock_add.assert_called_once()
         kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("host_user_id") == 1  # 路径 B
+        assert kw.get("host_user_id") == 1

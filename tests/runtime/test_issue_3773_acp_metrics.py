@@ -1,4 +1,3 @@
-"""Issue #3773: ACP 分流 / v2 心跳落库 / metrics 采样链路回归。"""
 import asyncio
 import sqlite3
 import threading

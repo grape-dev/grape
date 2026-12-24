@@ -1,16 +1,3 @@
-/*
- * 组织仓库清单（Issue #5231）：未托管/被其它组织占用的仓库必须「列出但不可勾选」。
- *
- * 需求（PR #2719 复审 Required）：
- *   - hosted === false（未托管）→ 复选框 disabled，并渲染可执行提示；
- *   - hosted=true 但 bindable=false（已归属其它组织 / 当前账号无仓库权限）也不可勾选，
- *     否则提交必然 409 conflict；
- *   - 清单顶层 inventory.reason（权限不足/同步失败/空命名空间）必须渲染成 banner，
- *     空列表也要带原因，不能退化成无原因空列表；
- *   - shell（js/pages/org_pipeline.js）与 Vue（views/Organizations.vue）两处 picker 同口径。
- *
- * 这是源级回归断言：CI 的 lint workflow 已登记本套件，删掉任一条即红。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# phase-0-install-check.sh — 安装验证
-# 检查 skill 目录完整性，模拟安装/卸载/重装状态
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,13 +14,11 @@ run_phase0() {
 
   header "Phase 0: 安装验证 — $skill_name"
 
-  # Check deps (Phase 0 has no deps)
   check_phase_deps "$skill_dir" 0 || return 1
 
   local ts; ts=$(timestamp)
   local start_ts; start_ts=$(date +%s)
 
-  # === Directory Integrity ===
   step "检查目录完整性..."
   local checks
   local checks_py_tmp; checks_py_tmp=$(mktemp)
@@ -35,9 +31,6 @@ r = {
     'references/': os.path.isdir(d+'/references'),
     'references/iam-policies.md': os.path.isfile(d+'/references/iam-policies.md'),
 }
-# 硬性契约仅 SKILL.md + references/ 两项。
-# iam-policies.md 对云 API skill 必需, 但本地工具类 skill 不涉及 IAM,
-# 改为软性检查(报告但不阻断)。scripts/ 已为软性。(ISSUE-002)
 r['_hard_ok'] = bool(r['SKILL.md'] and r['references/'])
 print(json.dumps(r))
 PYEOF
@@ -45,21 +38,15 @@ PYEOF
   rm -f "$checks_py_tmp"
   local dir_pass
   dir_pass=$(echo "$checks" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('_hard_ok', all(v for k,v in d.items() if not k.startswith('_'))))")
-  # 纯 CLI skill 提示(无 scripts/ 目录)
   if echo "$checks" | grep -q '"scripts/": false'; then
     info "💡 纯 CLI skill(无 scripts/ 目录)，按 CLI 型流程继续（脚本相关校验跳过）"
   fi
 
-  # === Install/Uninstall/Reinstall ===
-  # install_dir defaults to SKILL_INSTALL_DIR (set in config.sh with auto-detection
-  # of ~/.agents/skills → ~/.hermes/skills → default). Can be overridden via env.
   local install_dir="${SKILL_INSTALL_DIR:-$HOME/.agents/skills}"
   local target_dir="$install_dir/$skill_name"
   local is_remote=false
   [[ "$skill_dir" == http://* || "$skill_dir" == https://* ]] && is_remote=true
 
-  # 同路径防护: 当技能已安装在默认安装目录且无独立工作区副本时,
-  # skill_dir 与 target_dir 是同一物理路径, 卸载/重装会删除技能源目录本身。
   local same_path=false
   if ! $is_remote; then
     local rp_skill rp_target
@@ -75,9 +62,7 @@ PYEOF
   local uninstall_status="pass" uninstall_duration=0
   local reinstall_status="pass" reinstall_duration=0
 
-  # --- Install ---
   if $is_remote; then
-    # Remote skill: use configurable install command
     if [ -z "${SKILL_INSTALL_CMD:-}" ]; then
       info "💡 SKILL_INSTALL_CMD 为空，远程安装已跳过"
       install_status="skipped"
@@ -91,7 +76,6 @@ PYEOF
     info "💡 技能已安装于 ${install_dir}，跳过安装"
     install_status="skipped"
   else
-    # Local skill: copy directory
     local inst_start; inst_start=$(date +%s%N)
     mkdir -p "$install_dir"
     cp -r "$skill_dir" "$target_dir" && install_status="pass" || install_status="fail"
@@ -100,9 +84,8 @@ PYEOF
   fi
   [ "$install_status" = "pass" ] && pass "安装成功 (${install_duration}ms)" || [ "$install_status" = "skipped" ] || fail "安装失败"
 
-  # --- Uninstall ---
   step "执行卸载测试..."
-  local link_target=""   # 符号链接目标(卸载前记录, 重装时恢复)
+  local link_target=""
   if $is_remote; then
     if [ -z "${SKILL_INSTALL_CMD:-}" ]; then
       uninstall_status="skipped"
@@ -116,7 +99,6 @@ PYEOF
     info "💡 skill_dir 与 target_dir 为同一路径，跳过卸载（避免删除技能本身）"
     uninstall_status="skipped"
   elif [ -L "$target_dir" ] && [ -n "$target_dir" ] && [ "$target_dir" != "/" ]; then
-    # 符号链接: 只删链接本身, 不删链接目标; 记录目标供重装恢复(#54-004)
     link_target=$(readlink "$target_dir")
     info "💡 $target_dir 是符号链接(→ ${link_target:-?})，卸载链接而非真实目录"
     local uninst_start; uninst_start=$(date +%s%N)
@@ -134,7 +116,6 @@ PYEOF
   fi
   [ "$uninstall_status" = "pass" ] && pass "卸载成功 (${uninstall_duration}ms)" || [ "$uninstall_status" = "skipped" ] || fail "卸载失败"
 
-  # --- Reinstall ---
   step "执行重装测试..."
   if $is_remote; then
     if [ -z "${SKILL_INSTALL_CMD:-}" ]; then
@@ -149,7 +130,6 @@ PYEOF
     info "💡 skill_dir 与 target_dir 为同一路径，跳过重装"
     reinstall_status="skipped"
   elif [ -n "$link_target" ]; then
-    # 原为符号链接: 恢复链接而非创建真实目录, 保持安装目录结构(#54-004)
     info "💡 恢复符号链接 $target_dir → $link_target"
     local reinst_start; reinst_start=$(date +%s%N)
     ln -s "$link_target" "$target_dir" && reinstall_status="pass" || reinstall_status="fail"
@@ -163,7 +143,6 @@ PYEOF
   fi
   [ "$reinstall_status" = "pass" ] && pass "重装成功 (${reinstall_duration}ms)" || [ "$reinstall_status" = "skipped" ] || fail "重装失败"
 
-  # === Build Result ===
   local dir_pass_bool
   dir_pass_bool=$(echo "$dir_pass" | tr '[:upper:]' '[:lower:]')
   
@@ -207,13 +186,11 @@ PYEOF
   rm -f "$result_py_tmp"
   rm -f "$tmp_checks"
 
-  # Build summary
   local pass_checks
   pass_checks=$(echo "$checks" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for v in d.values() if v))")
   local fail_checks
   fail_checks=$(echo "$checks" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for v in d.values() if not v))")
 
-  # Write phase JSON using temp file to avoid quoting conflicts
   local tmp_json; tmp_json=$(mktemp)
   echo "$result" > "$tmp_json"
   
@@ -250,7 +227,6 @@ PYEOF
   fi
 }
 
-# Parse args: getopts for -s, pre-filter --skill (getopts can't handle --long)
 SKILL_DIRS=()
 _rest=()
 while [ $# -gt 0 ]; do
@@ -273,7 +249,6 @@ done
 shift $((OPTIND-1))
 for arg in "$@"; do SKILL_DIRS+=("$arg"); done
 
-# Run for each skill
 for skill_dir in "${SKILL_DIRS[@]}"; do
   run_phase0 "$skill_dir" || exit 1
   echo ""

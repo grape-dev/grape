@@ -1,9 +1,3 @@
-"""authz_restore：从 authz_db_dump 的 JSON 恢复 auth 7 表（默认 dry-run）。
-
-用法：
-  python scripts/authz_restore.py --file /var/backups/authz.json
-  python scripts/authz_restore.py --file ... --apply --confirm restore
-"""
 
 from __future__ import annotations
 
@@ -28,7 +22,6 @@ TABLES = [
 
 
 def _table_columns() -> dict[str, set[str]]:
-    """从 authz schema DDL 派生各表合法列名白名单（备份文件列名不得直入 SQL）。"""
     from src.domains.authz import schema as _schema
     out: dict[str, set[str]] = {}
     for stmt in _schema.DDL_STATEMENTS:
@@ -96,10 +89,10 @@ def main() -> int:
                        f"VALUES ({', '.join('?' for _ in cols)})")
                 c.execute(sql, tuple(row[k] for k in cols))
         c.commit()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         try:
-            c._raw.rollback()  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001
+            c._raw.rollback()
+        except Exception:
             pass
         print(f"restore failed: {exc}", file=sys.stderr)
         return 2

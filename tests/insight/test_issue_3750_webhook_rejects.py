@@ -1,19 +1,10 @@
-"""Issue #3750：webhook 验签拒绝事实台账（`grape_t_obs_webhook_rejects`）。
-
-钉死四件容易回归的事：
-1. **只存指纹不存明文**：`token_fp`/`expected_fp` 恒为 `sha256:<12>` 或 `absent`，
-   任何长度的 token 前缀/子串都不得落库（#860 脱敏成果）；
-2. **写入不阻塞**：有界队列，队满丢弃并计数，不抛、不重试轰炸；
-3. **窗口计数按仓库**：`count_recent` 只数窗口内、按 repo_key 分组（跨仓库不聚合）；
-4. **建表与归属**：DDL 登记在 `db_setup._NEW_TABLES`，归属清单登记为 insight 域。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import webhook_rejects as wr  # noqa: E402
+from src.domains.insight.observability import webhook_rejects as wr
 
 REPO = "gitcode:grape-dev/grape"
 OTHER = "gitcode:grape-dev/other"
@@ -96,7 +87,6 @@ class TestRecord:
         assert row["token_fp"] == wr.token_fingerprint(WRONG)
         assert row["expected_fp"] == wr.token_fingerprint(EXPECTED)
         assert row["created_at"]
-        # 明文/前缀一律不得落库
         flat = "|".join(str(v) for v in row.values())
         assert WRONG not in flat and EXPECTED not in flat
         assert WRONG[:6] not in flat and EXPECTED[:6] not in flat
@@ -118,7 +108,6 @@ class TestRecord:
 
 
 class TestAsyncRecorder:
-    """生产路径（有界队列 + 后台线程）也要有用例：sync 模式下测试不覆盖这条链路。"""
 
     def setup_method(self):
         _clean()
@@ -151,7 +140,6 @@ class TestCountRecent:
         now = datetime.now(timezone.utc)
         _insert(REPO, now.isoformat())
         _insert(REPO, (now - timedelta(seconds=10)).isoformat())
-        # 窗口外（2 分钟前）不计
         _insert(REPO, (now - timedelta(minutes=2)).isoformat())
         _insert(OTHER, now.isoformat())
 
@@ -168,7 +156,6 @@ class TestCountRecent:
 
 
 class TestCountRecentSplit:
-    """一条条件聚合同时给出「存在期内的仓库」与「窗口内计数」（告警求值单次查询）。"""
 
     def setup_method(self):
         _clean()
@@ -179,9 +166,7 @@ class TestCountRecentSplit:
     def test_presence_dimension_with_zero_window_count(self):
         now = datetime.now(timezone.utc)
         _insert(REPO, now.isoformat())
-        # 窗口外（2 分钟前）、存在期（15 分钟）内 → 维度保留但计数为 0（走 resolved 分支）
         _insert(OTHER, (now - timedelta(minutes=2)).isoformat())
-        # 存在期外（20 分钟前）→ 维度整体消失
         _insert("gitcode:grape-dev/old", (now - timedelta(minutes=20)).isoformat())
 
         from src.kernel.session_manager import db, db_lock
@@ -243,8 +228,6 @@ class TestSchemaRegistration:
         assert own.owner_of("grape_t_obs_webhook_rejects") == "insight"
 
     def test_index_covers_time_range_then_repo(self):
-        """窗口计数与留存清理都是 `WHERE created_at >= / <`（不带 repo_key 等值），
-        故索引首列必须是 created_at；(repo_key, created_at) 反序对这类查询用不上索引。"""
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             rows = db.cursor().execute(

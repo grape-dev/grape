@@ -1,11 +1,3 @@
-/*
- * Issue #12 — 添加托管仓库前确认弹窗（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy repos.js；Vue 迁移后为 showConfirm(第二个确认) 分支。
- *   1. 添加托管前先弹确认（repos.host.confirm / confirm_title / confirm_btn）
- *   2. 确认后才真正发起；取消不发请求
- *   3. 确认文案走 i18n，不硬编码
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

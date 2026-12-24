@@ -4,8 +4,7 @@
       <span class="sysllm-toast-msg">{{ toast.text }}</span>
       <button class="sysllm-toast-x" :aria-label="tr('close')" @click="hideToast">×</button>
     </div>
-    <!-- 统一确认弹层：替代 window.confirm（仓库统一 AGModal + AGButton）。
-         删除凭据是危险动作，确认按钮走 danger；遮罩点击不关闭。 -->
+    
     <AGModal
       :open="confirmDlg.open"
       :title="confirmDlg.title"
@@ -155,11 +154,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import AGModal from '../components/ui/AGModal.vue'
 import AGButton from '../components/ui/AGButton.vue'
-// 组件内不再持有 UI_TEXT 中文兜底表：文案统一走 shell 语言包 admin.system_llm.*
-// （locales/{zh,en}/admin.json 已同步补键），语言切换由 grape:langchange 驱动重渲染。
 import { useI18n } from '../composables/useI18n.js'
 const { t } = useI18n('admin.system_llm')
-// 模板沿用 tr() 名称：只是 useI18n 的薄别名，键缺失时回退到 key 本身。
 const tr = (key, params) => t(key, params)
 const props = defineProps({ api: { type: Function, required: true } })
 const rows = ref([])
@@ -173,8 +169,6 @@ const busy = ref(false)
 const toast = reactive({ type: 'success', text: '' })
 let toastTimer = null
 function hideToast() { if (toastTimer) clearTimeout(toastTimer); toast.text = '' }
-// 统一确认弹层（AGModal）：原生 confirm 的确认/取消包成 Promise，resolve 后调用方
-// 再发请求；取消不产生 DELETE。文案走 tr()，危险动作按钮固定 danger。
 const confirmDlg = reactive({ open: false, title: '', message: '', resolve: null })
 function askConfirm(message) {
   if (confirmDlg.resolve) {
@@ -201,7 +195,6 @@ function friendlyError(e) {
   const s = String((e && e.message) || e || '').trim()
   if (!s) return tr('err_generic')
   const low = s.toLowerCase()
-  // 401（会话过期）与 403（权限不足）分开：此前 403 会落成平台原始文案/通用失败。
   if (s.includes('401') || low.includes('unauthorized') || low.includes('session expired')) {
     return tr('err_login')
   }
@@ -240,7 +233,6 @@ const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * pag
 async function applySearch() {
   if (querying.value) return
   querying.value = true
-  // Local filtering still needs visible feedback, otherwise the button looks inert.
   await new Promise((resolve) => setTimeout(resolve, 180))
   appliedSearch.value = searchInput.value.trim()
   page.value = 1
@@ -306,11 +298,6 @@ onMounted(() => { load() })
 </script>
 
 <style scoped>
-/* D2（架构守护）：本页状态底色/文字一律走主题令牌，不落裸色值。
-   admin.html 只加载 assets/css/tokens.css，现有 --g/--r 是「亮色圆点/描边」语义，
-   缺「软底 + 深字」组合；故在此文件内补三组页面私有令牌（--llm- 前缀），浅色值
-   等于原字面色（本仓既有的 slate / emerald / rose 调色板），未新造颜色体系。
-   暗色档只把底色换成同色低透明叠层、文字按 AA 提亮（各配对 ≥4.5:1，对比度不降）。 */
 :global(:root) {
   --llm-ok-bg: #ecfdf5;
   --llm-ok-line: #a7f3d0;
@@ -335,7 +322,6 @@ onMounted(() => { load() })
   --llm-toast-shadow: 0 12px 30px rgba(0,0,0,.45);
   --llm-modal-shadow: 0 18px 52px rgba(0,0,0,.5);
 }
-/* 'auto' 只在系统偏好深色时跟随，键位与 tokens.css 同源。 */
 @media (prefers-color-scheme: dark) {
   :global(:root[data-theme-mode='auto']) {
     --llm-ok-bg: rgba(48,209,88,.13);
@@ -394,7 +380,6 @@ onMounted(() => { load() })
 .sysllm-toast.success{background:var(--llm-ok-bg);border:1px solid var(--llm-ok-line);color:var(--llm-ok-fg)}
 .sysllm-toast.error{background:var(--llm-bad-bg);border:1px solid var(--llm-bad-line);color:var(--llm-bad-fg)}
 .sysllm-toast-msg{overflow-wrap:anywhere}
-/* 统一确认弹层正文（AGModal slot 内容仍带本组件 scopeId，可用主题令牌） */
 .sysllm-confirm-msg{margin:0;font-size:13px;line-height:1.7;color:var(--t2);overflow-wrap:anywhere}
 .sysllm-toast-x{position:absolute;right:8px;top:6px;width:24px;height:24px;border:0;background:transparent;color:inherit;font-size:18px;line-height:1;cursor:pointer;opacity:.65}
 .sysllm-toast-x:hover{opacity:1}

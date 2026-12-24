@@ -1,8 +1,3 @@
-// D108-b（登录按钮零延迟·共享构建器）：OAuth 登录按钮的图标表与 DOM 模板。
-// 本文件【同步加载】（无 defer）——index.html 在 #oauthBtns 容器后内联同步调用
-// window.__renderOAuthButtonList，按钮随 HTML 解析进首帧；app.js 的对账路径
-// （_applyProvidersToDOM → needsRender 重排）复用同一函数，单一来源不复制。
-// 独立性约束：不得依赖 app.js 的符号（_esc/_provBrandColor/I18N 均做守卫降级）。
 (function (global) {
   function _esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -19,8 +14,7 @@
   };
 
   function _oauthIcon(provider, name) {
-    // 已知平台用内置 SVG，未知平台用首字母降级
-    if (provider === 'huawei') provider = 'hwcloud'; // 键归一：绑定体系用 huawei（2026-11-08）
+    if (provider === 'huawei') provider = 'hwcloud';
     if (_OAUTH_ICONS[provider]) return _OAUTH_ICONS[provider];
     var letter = (name || provider || '?')[0].toUpperCase();
     return '<span style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;font-size:11px;font-weight:700;line-height:1">' + _esc(letter) + '</span>';
@@ -28,31 +22,18 @@
 
 
   function _renderOAuthButtonList(container, providers) {
-        // D102-B: 登录按钮溢出折叠（参考 gitee.com/login）——固定序前 4 个
-        // 直接展示，第 5 个起收进"..."展开按钮（点击展开剩余全部）
         var MAX_VISIBLE = 4;
         var _mkBtn = function(p) {
           var icon = _oauthIcon(p.provider, p.name);
 var i18nKey = 'app.login.' + p.provider + '_login';
-          // 台阶2：品牌色收口平台卡目录（_provBrandColor，同源）——
-          // 前端 _brandOverride 硬编码表删除（与目录同源后删重）；渠道卡
-          // brand_color（auth/providers.py）为 VCS 卡未覆盖时（hwcloud 等纯登录渠道）兜底。
           var _brandColor = (window._provBrandColor ? window._provBrandColor(p.provider) : '') || p.brand_color || '';
           var brandVar = _brandColor ? ' style="--brand:' + _brandColor + '"' : '';
           var ariaVar = p.configured ? '' : ' aria-disabled="true"';
-          // D102-K: gitee 风格 icon-only（纯 logo 圆形，title/aria 提示平台名）
-          // D102-N: 渠道卡 name 为英文代号时前端显示名映射（华为云/极狐等）
           var _NAME_MAP = {hwcloud: '华为云', huawei: '华为云', gitcode: 'GitCode',
                            gitee: 'Gitee', github: 'GitHub', gitlab: 'GitLab'};
           var _displayName = _NAME_MAP[p.provider] || p.name;
-          // i18n 双通道（D107-1 收口）：渲染时点用 I18N.t 即时组装（语言包已就绪的
-          // 常规场景）；同时挂 data-i18n-title/data-i18n-vars——语言包晚到（首帧
-          // providers 先于 pack 返回）或后续切换语言时，applyI18nToDOM 统一重刷，
-          // 不依赖本函数再次执行。huawei 有专名翻译不套 {name}。
           var _isHw = (p.provider === 'huawei' || p.provider === 'hwcloud');
           var _titleKey = _isHw ? 'app.login.oauth_title_huawei' : 'app.login.oauth_title';
-          // 非 huawei：data-i18n-title='KEY' data-i18n-vars='{"name":"X"}'（双引号包裹 title，
-          // 单引号包裹 vars JSON——与静态预置按钮同款转义结构）
           var _i18nAttrs = _isHw
             ? 'data-i18n-title="' + _titleKey + '"'
             : 'data-i18n-title="' + _titleKey + '" data-i18n-vars=\'{"name":"' + _displayName + '"}\'';
@@ -62,8 +43,6 @@ var i18nKey = 'app.login.' + p.provider + '_login';
           } else {
             _loginTitle = ((typeof I18N !== 'undefined' && I18N.t && I18N.t('app.login.oauth_title')) || '使用 {name} 账号登录').replace('{name}', _displayName);
           }
-          // 口径 v7 通用 DOM（用户裁定，gitee.com/login 形态）：纯品牌圆标，
-          // 平台名走 title/aria 提示（hover 显示「使用XX账号登录」），无常显文字
           return '<button class="oauth-btn icon-only" ' + _i18nAttrs
             + ' title="' + _esc(_loginTitle) + '"'
             + ' aria-label="' + _esc(_loginTitle) + '"'

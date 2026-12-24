@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6211：工作区交付分支提示按全名匹配产生假阴性。
-
-验收口径（双口径任一命中即已交付，均不命中才报未交付）：
-- 口径一：远端分支名前缀匹配 ``feat/issue-<n>``，边界取「完全相等」或「紧跟 -」，
-  ``feat/issue-<n>-<slug>`` 判已交付，``feat/issue-1`` 不误配 ``feat/issue-10``；
-- 口径二：关联 PR head 分支满足同一交付约定时判已交付（PR 缺失/不可核实回退口径一）；
-- 两种口径均不命中才输出「未交付」提示。
-"""
 import json
 import os
 import subprocess

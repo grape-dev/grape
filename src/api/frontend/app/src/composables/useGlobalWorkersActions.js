@@ -1,5 +1,3 @@
-// Global Workers 页面动作层：Provider/Worker/模板写动作、扫描/探测轮询、确认层。
-// 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
 import { computed, nextTick, reactive, ref } from 'vue'
 
 export function useGlobalWorkersActions({
@@ -104,10 +102,10 @@ function positionRowMenu() {
   const w = el.offsetWidth || 190
   const h = el.offsetHeight || 200
   let x = Math.max(edge, r.left)
-  if (x + w > vw - edge) x = Math.max(edge, r.right - w)  // 右侧不够 → 右对齐触发按钮
+  if (x + w > vw - edge) x = Math.max(edge, r.right - w)
   x = Math.min(x, Math.max(edge, vw - w - edge))
   let y = r.bottom + gap
-  if (y + h > vh - edge) y = Math.max(edge, r.top - h - gap)  // 下方不够 → 向上翻转
+  if (y + h > vh - edge) y = Math.max(edge, r.top - h - gap)
   Object.assign(rowMenu, { x, y, ready: true })
 }
 
@@ -150,7 +148,6 @@ function onRiskDocClick(e) {
 
 function onRiskEsc(e) {
   if (e.key !== 'Escape') return
-  // 安装命令弹层是本页自绘的 role=dialog overlay：Esc 与确认框共用同一个键盘出口。
   if (installResult.value) { closeCommand(); return }
   if (confirmDlg.open) { answerConfirm(false); return }
   closeRiskPop()
@@ -486,7 +483,6 @@ function probeJobTemplateKey(j) {
 function isProbeJob(j) {
   const jobType = String((j && (j.job_type || j.jobType)) || '').trim().toLowerCase()
   if (jobType) return jobType === 'probe'
-  // 旧后端 payload 不带 job_type：只能用「probe 必带模板、维护任务必为空」兜底。
   return !!probeJobTemplateKey(j)
 }
 
@@ -553,7 +549,6 @@ function scanStatusText(job) {
 
 async function scan() {
   if (busy.value || scanActive.value) return
-  // [能力门禁] 即使被程序调用也先解释原因，不只依赖按钮 disabled。
   if (!providerActionReady(selected.value)) {
     setNotice('error', providerActionTip(selected.value))
     return
@@ -570,7 +565,6 @@ async function scan() {
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (d.error_group === 'WORKER_OFFLINE' ||
         code === 'NO_SCAN_EXECUTOR' || code === 'NO_MATCHING_CAPABILITY')) {
-      // Worker-only：无在线 Worker / 平台能力不匹配 = 不可执行，不是可重试失败。
       setNotice('error', code === 'NO_MATCHING_CAPABILITY' ? tr('probe_no_capability') : tr('probe_no_executor'))
       error.value = e.message
       return
@@ -616,20 +610,15 @@ async function pollJob(epoch = scanPollEpoch) {
 async function probe(t) {
   if (probeJobActive(t)) return
   if (templateUnavailable(t)) { setNotice('error', tr('template_unavailable')); return }
-  // 没有可执行 Worker / 能力不匹配：按派生字段先拦，给明确文案，绝不显示「探测中」。
   if (selected.value && !probeExecutorReady(selected.value)) {
     setNotice('error', probeBlockedTip(selected.value) || tr('probe_no_executor'))
     return
   }
   error.value = ''
-  // 同 publish/delete：从当前行重新取 provider_id，切了 Provider 就不发这条 probe。
   const pid = ensureRowProviderCurrent(t)
   if (!pid) return
   try {
     const r = await api(`/global-workers/${pid}/templates/${t.id}/probe-jobs`, { method: 'POST', body: {} })
-    // 缓存命中：服务端只回历史结果（cached=true / 无 job_id），**没有** Worker 执行，
-    // 也不会写 job 行。立即按终态处理：给结果文案 + 刷新模板；绝不设置探测态/开轮询
-    // （否则 UI 在等一个不存在的 job，600s 后超时、按钮才恢复 —— 就是“点了没反应”）。
     if (r && (r.cached || !r.job_id)) {
       delete probeJobs[t.id]
       const cachedEngines = Array.isArray(r.engines) ? r.engines : []
@@ -644,7 +633,6 @@ async function probe(t) {
       await loadTemplates()
       return
     }
-    // 任何终态响应同样立即处理（不依赖“等到下次轮询发现 prev=queued/running”）。
     if (r && (r.status === 'succeeded' || r.status === 'failed')) {
       delete probeJobs[t.id]
       const doneEngines = Array.isArray(r.engines) ? r.engines : []
@@ -661,17 +649,15 @@ async function probe(t) {
     }
     probeJobs[t.id] = { job_id: r.job_id, status: r.status || 'queued', error: '',
                         queued_since: Date.now(), unclaimed_notified: false }
-    // busy 也放行（服务端排队）；文案区分，不谎报立即开跑。
     setNotice('success', r.executor_state === 'busy' ? tr('probe_queued_busy') : tr('probe_queued'))
     ensureProbePolling()
   } catch (e) {
     const d = (e && e.detail) || {}
     const code = String(d.error_code || d.code || '')
     if (e && e.status === 409 && (code === 'NO_PROBE_EXECUTOR' || code === 'NO_MATCHING_CAPABILITY')) {
-      // 409 = 没得执行（不是探测中）：清掉本条探测态并刷新执行器字段。
       delete probeJobs[t.id]
       setNotice('error', code === 'NO_PROBE_EXECUTOR' ? tr('probe_no_executor') : tr('probe_no_capability'))
-      try { await load() } catch (_e) { /* 刷新失败不覆盖 409 文案 */ }
+      try { await load() } catch (_e) {  }
       return
     }
     error.value = e.message
@@ -701,7 +687,6 @@ async function pollProbeJobs(epoch) {
     let active = false
     let _needReload = false
     for (const j of (d.jobs || [])) {
-      // P2：只消费 probe job；cleanup/observe/scan 的 queued/running 不得污染轮询。
       if (!isProbeJob(j)) continue
       const tid = probeJobKey(j)
       if (!tid) continue
@@ -715,7 +700,6 @@ async function pollProbeJobs(epoch) {
                            lease_until: j.lease_until || '', worker_version: j.worker_version || '',
                            queued_since: _prevQ.queued_since || Date.now(),
                            unclaimed_notified: !!_prevQ.unclaimed_notified }
-        // [G4] 真排队且超 75s 仍无 Worker 认领 → 提示一次（继续轮询，600s 超时不变）。
         const _q = probeJobs[tid]
         if (j.status === 'queued' && !_q.claimed_by && !_q.unclaimed_notified &&
             Date.now() - _q.queued_since >= UNCLAIMED_HINT_MS) {
@@ -726,8 +710,6 @@ async function pollProbeJobs(epoch) {
         active = true
       } else if ((prev === 'queued' || prev === 'running') ||
                  (tracked && tracked.job_id && tracked.job_id === j.job_id)) {
-        // 终态处理不再以 prev=queued/running 为前提：只要是该条被跟踪的 job 的终态，
-        // 立刻落结果、刷新模板（避免响应已在终态时被静默丢弃）。
         probeJobs[tid] = { job_id: j.job_id, status: j.status, error: j.error || '', engines: j.engines || [],
                            error_code: j.error_code || '',
                            claimed_by: j.claimed_by || '', attempt: j.attempt || 0,
@@ -743,8 +725,6 @@ async function pollProbeJobs(epoch) {
       }
     }
     if (_needReload) await loadTemplates()
-    // 只有仍存在 probe queued/running 才续轮询；loadTemplates 可能已起定时器，
-    // 这里统一走 ensureProbePolling，避免同一 epoch 出现两条 3s 定时链。
     if (active) ensureProbePolling()
     else clearProbePolling()
   } catch (e) {
@@ -753,7 +733,6 @@ async function pollProbeJobs(epoch) {
       setNotice('error', tr('probe_status_unknown'))
       probeTimer = setTimeout(() => pollProbeJobs(epoch), Math.min(3000 * probePollFailures, 15000))
     } else {
-      // 连续失败到上限：停止轮询并清掉跟踪状态，避免按钮因残留 queued/running 永久灰掉。
       clearProbePolling()
       setNotice('error', tr('probe_status_lost'))
     }
@@ -770,7 +749,6 @@ function publishTitle(t) {
 async function publish(t) {
   if (t.probe_status !== 'ok') { error.value = tr('need_probe'); return }
   if (!(engineDrafts[t.id] || []).length) { error.value = tr('need_engines'); return }
-  // provider_id 从当前行重新取（不是闭包里可能过期的 selected）：行已不属当前 Provider 就拒发。
   const pid = ensureRowProviderCurrent(t)
   if (!pid) return
   rowAction.id = t.id; rowAction.action = 'publish'; busy.value = true; error.value = ''
@@ -808,7 +786,6 @@ async function deleteTemplate(t) {
     return
   }
   if (!(await askConfirm(tr('confirm_delete_template', { name: t.name })))) return
-  // 确认框期间可能已切换 Provider：发送前重新取行上的 provider_id 并校验。
   const pid = ensureRowProviderCurrent(t)
   if (!pid) return
   rowAction.id = t.id; rowAction.action = 'delete'; busy.value = true; error.value = ''
@@ -822,7 +799,6 @@ async function deleteTemplate(t) {
 
 async function cleanupMissing() {
   if (!(await askConfirm(tr('cleanup_missing') + '?'))) return
-  // 确认框期间可能已切换 Provider：发送前重新校验（本动作没有行，取当前 Provider）。
   const pid = ensureRowProviderCurrent({})
   if (!pid) return
   busy.value = true; error.value = ''

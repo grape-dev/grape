@@ -1,15 +1,3 @@
-"""A 404 never deletes a managed repository (Issue #6876).
-
-VCS returns the same 404 for "repository deleted" and "this credential cannot
-see it". The stale-repo probe used to read two such 404s as a delete signal and
-cascade-clear the repository's issues, events, scenes, skills and workspace.
-On 2026-12-15 that path removed 18 healthy repositories in one day, because the
-probe cross-checked a display name instead of the path slug.
-
-These tests pin the two properties that make that impossible:
-- the cross-check addresses the same slug the first check used;
-- no 404 outcome ever calls the cascade cleanup.
-"""
 import os
 import sys
 import urllib.error
@@ -19,7 +7,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from unittest.mock import patch  # noqa: E402
+from unittest.mock import patch
 
 RK = "gitcode:testorg/path-slug"
 DISPLAY_NAME = "display-name"
@@ -68,8 +56,6 @@ def test_double_404_keeps_the_managed_row_and_never_cascades():
 
 
 def test_probe_only_addresses_the_slug():
-    """Contract: every request goes to the repository path, never the display
-    name. How many requests are made is an implementation detail."""
     urls = []
     rows = [{"repo_key": RK, "repo_owner": "testorg", "repo_name": DISPLAY_NAME,
              "webhook_id": 0}]
@@ -118,12 +104,11 @@ def test_metadata_repair_does_not_claim_success_when_the_write_misses():
             patch.object(meta.log, "info") as info:
         meta.refresh({"id": 1, "username": ""}, [row])
 
-    assert row["repo_name"] == DISPLAY_NAME  # memory row untouched
+    assert row["repo_name"] == DISPLAY_NAME
     info.assert_not_called()
 
 
 class _Route:
-    """urlopen stub: match bare URL -> (status, body); records every URL."""
 
     def __init__(self, routes):
         self.routes = routes
@@ -177,7 +162,6 @@ def test_missing_hook_marks_pending_repair_without_deleting():
 
 
 def test_hooks_probe_uses_the_same_address_as_the_repo_check():
-    """Renamed repo: full_name is the live address, repo_key is stale."""
     from src.domains.mgmt.routes import repos as repos_mod
     from unittest.mock import patch
 
@@ -199,9 +183,6 @@ def test_hooks_probe_uses_the_same_address_as_the_repo_check():
 
 
 def test_hooks_probe_outcomes_are_visible_in_the_info_log(caplog):
-    """Observability contract: an uncertain /hooks outcome stays readable at the
-    default info level. The probe no longer deletes rows, so this log is the only
-    trace of what the probe decided for a given repository."""
     import logging
     from unittest.mock import patch
 

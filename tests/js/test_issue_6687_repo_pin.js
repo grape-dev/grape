@@ -1,11 +1,3 @@
-/*
- * Issue #6687 — 仓库切换下拉「置顶」区与项内置顶/取消（行为级回归）。
- *
- * 需求：下拉顶部独立「置顶」区，跨组织跨平台、按 favorite_at 倒序；置顶项与分组区互斥；
- * 项内 ★/☆ 一键置顶/取消且不切仓；数量上限（10）前端拦截不写入。
- *
- * 运行：node tests/js/test_issue_6687_repo_pin.js
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

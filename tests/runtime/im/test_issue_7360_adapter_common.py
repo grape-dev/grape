@@ -1,4 +1,3 @@
-"""Issue #7360 R1：六渠道 outbound 不再各自持有同名重复实现。"""
 
 from pathlib import Path
 
@@ -28,14 +27,11 @@ def test_redact_payload_keeps_channel_key_sets():
 
 
 def test_retry_after_seconds_preserves_channel_shapes():
-    # Slack：响应头优先，其次 body.retry_after
     assert retry_after_seconds({"Retry-After": "3"}, {"retry_after": 10}) == 3.0
     assert retry_after_seconds({}, {"retry_after": 10}) == 10.0
-    # Telegram：body.parameters.retry_after 优先，其次响应头
     assert retry_after_seconds(
         {"Retry-After": "3"}, {"parameters": {"retry_after": 10}}, body_params=True) == 10.0
     assert retry_after_seconds({"Retry-After": "3"}, {}, body_params=True) == 3.0
-    # 缺省 / 非法 / 越界夹取
     assert retry_after_seconds({}, {}) == 1.0
     assert retry_after_seconds({}, {"retry_after": "bad"}) == 1.0
     assert retry_after_seconds({}, {"retry_after": 120}) == 60.0

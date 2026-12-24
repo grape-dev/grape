@@ -1,8 +1,3 @@
-"""验证 worker 包包含华为云 MCP 插件文件。
-
-回归保护：worker_package.py MANIFEST 必须包含 .codeartsdoer/huaweicloud-plugins/
-和 .codeartsdoer/mcp/，确保远端 worker 安装后有 MCP server 可用。
-"""
 import subprocess
 import os
 
@@ -13,7 +8,6 @@ WORKER_PKG = os.path.join(
 
 
 def _list_package_files():
-    """Return list of files in worker package tarball."""
     if not os.path.isfile(WORKER_PKG):
         return []
     r = subprocess.run(
@@ -24,7 +18,6 @@ def _list_package_files():
 
 
 class TestWorkerPackageContainsMCP:
-    """Worker 包必须包含 MCP 插件文件。"""
 
     def test_package_exists(self):
         assert os.path.isfile(WORKER_PKG), f"Worker package not found: {WORKER_PKG}"

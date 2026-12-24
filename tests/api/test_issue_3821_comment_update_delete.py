@@ -1,11 +1,3 @@
-"""Issue #3821：评论删除/更新 API 闭环.
-
-覆盖：
-- issues 评论 PATCH/DELETE 路由（此前恒 405），数字 note_id 与十六进制 id 两种形态；
-- pulls 评论按创建同源通道选路：合入前 /pulls 通道、合入后 #754 回退 /issues 通道；
-- 非法/不可解析 id 返回可读 4xx；非 note-type 400 不错误回退；
-- 契约 operationId 与 path 登记。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -37,7 +29,6 @@ def _mock_req(monkeypatch):
     def _fake_req(method, url, token="", body=None):
         recorded.append({"method": method, "url": url, "body": body})
         path = url.split("?")[0]
-        # Issue #6584：评论 create 需返回 id，并支持按 id 同通道回读
         if method == "POST" and path.endswith("/comments"):
             return {"id": 202860901, "body": (body or {}).get("body", "")}
         if method == "GET" and "/comments/" in path:
@@ -53,7 +44,6 @@ def _path(rec):
 
 
 def test_issues_comments_numeric_create_update_delete(monkeypatch, _client):
-    """issues 评论 create→update→delete 闭环，数字 note_id 直传。"""
     recorded = _mock_req(monkeypatch)
 
     r = _client.post(f"{BASE}/issues/5/comments", json={"body": "first"})
@@ -75,7 +65,6 @@ def test_issues_comments_numeric_create_update_delete(monkeypatch, _client):
 
 
 def test_issues_comments_hex_id_update_delete(monkeypatch, _client):
-    """issues 评论十六进制 id：单评论查询解析为数字 note_id 后写上游。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -100,7 +89,6 @@ def test_issues_comments_hex_id_update_delete(monkeypatch, _client):
 
 
 def test_issues_comments_invalid_id_readable_422(monkeypatch, _client):
-    """非法 comment_id → 可读 422，且不触达上游。"""
     recorded = _mock_req(monkeypatch)
     r = _client.patch(f"{BASE}/issues/5/comments/zz-9x!", json={"body": "x"})
     assert r.status_code == 422
@@ -109,7 +97,6 @@ def test_issues_comments_invalid_id_readable_422(monkeypatch, _client):
 
 
 def test_issues_comments_unresolvable_hex_422(monkeypatch, _client):
-    """十六进制 id 在 issue 通道解析不到 → 可读 422。"""
     def _fake_req(method, url, token="", body=None):
         if method == "GET" and _path({"url": url}).endswith("/issues/comments/abcdef"):
             return {"ok": True}
@@ -124,7 +111,6 @@ def test_issues_comments_unresolvable_hex_422(monkeypatch, _client):
 
 
 def test_pulls_comments_numeric_issue_note_falls_back(monkeypatch, _client):
-    """合入后 #754 回退 /issues 创建的 issue note：数字 id 400 note-type → /issues 通道。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -145,7 +131,6 @@ def test_pulls_comments_numeric_issue_note_falls_back(monkeypatch, _client):
 
 
 def test_pulls_comments_hex_issue_note_resolves_in_issue_scope(monkeypatch, _client):
-    """合入后回退创建的 issue note：十六进制 id 在 issue scope 解析并按 issue 通道写入。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -171,7 +156,6 @@ def test_pulls_comments_hex_issue_note_resolves_in_issue_scope(monkeypatch, _cli
 
 
 def test_merged_pull_comment_create_update_delete_via_issue_channel(monkeypatch, _client):
-    """已合入 PR：#754 回退 /issues 创建 → update/delete 走 issue note 通道闭环。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -205,7 +189,6 @@ def test_merged_pull_comment_create_update_delete_via_issue_channel(monkeypatch,
 
 
 def test_pulls_comments_other_400_not_fallback(monkeypatch, _client):
-    """非 note-type 的 400 原样透传，不错误回退掩盖真实错误。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -221,7 +204,6 @@ def test_pulls_comments_other_400_not_fallback(monkeypatch, _client):
 
 
 def test_issue_comments_update_delete_contract_operations():
-    """新 issues 评论 PATCH/DELETE 进契约，CLI 可据此生成 update/delete 子命令。"""
     from src.api.openapi import custom_openapi
     schema = custom_openapi(app)
     cp = "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"

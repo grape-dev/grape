@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# P4/P5 彩排循环：确保三实例在线 → 建库灌数据 → 环境验收(A1/A2/A6) → 全 API 冒烟 → 余量报告
-# 任一步红就再来一轮（库/数据会重建，天然幂等）；全绿则退出 0。
-#
-# 凭据一律走环境变量（不写进仓库）：
-#   SRC_HOST/SRC_USER/SRC_PWD        参照库（数据来源）
-#   REMOTE_HOST/REMOTE_PORT/REMOTE_USER/REMOTE_PWD   兄弟节点实例（runtime）
-#   REMOTE_SSH_USER/REMOTE_SSH_PWD   兄弟节点重启用的 SSH（可选，仅在实例掉线时用）
-#   LOOP_MAX                         最多几轮（默认 3）
-#   STAGE_ENV                        生成的 stage DSN 文件（默认 ~/.grape-rds-stage.env）
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 PY=${PY:-venv/bin/python}
@@ -20,7 +11,7 @@ LOCAL_INSIGHT_PORT=${LOCAL_INSIGHT_PORT:-3312}
 
 say() { echo -e "\n=== $* ==="; }
 
-ensure_local() {  # $1=port  $2=datadir  $3=socket
+ensure_local() {
   ss -ltn 2>/dev/null | grep -q ":$1 " && return 0
   echo "[ensure] 启动本机实例 :$1"
   setsid "$HOME/bin/mysqld8" --no-defaults --user="$(id -un)" --datadir="$2" --port="$1" \
@@ -67,7 +58,6 @@ for i in $(seq 1 "$LOOP_MAX"); do
     --remote-user "${REMOTE_USER:-rds_admin}" --remote-password "${REMOTE_PWD:?}" || { rc_p4=1; }
 
   say "P5：环境验收（A1 视图 0 / A2 授权仅本库 / A6 队列）"
-  # shellcheck disable=SC1090
   set -a; . "$STAGE_ENV"; set +a
   "$PY" scripts/verify_domain_isolation.py --env-only \
     --dsn-mgmt "$GRAPE_DSN_MGMT" --dsn-runtime "$GRAPE_DSN_RUNTIME" --dsn-insight "$GRAPE_DSN_INSIGHT" \

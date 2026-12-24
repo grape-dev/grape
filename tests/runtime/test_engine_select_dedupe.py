@@ -1,11 +1,3 @@
-"""Issue #400：引擎候选唯一键归一与单选约束 — engine_select 层测试。
-
-覆盖：
-- engine_unique_key：本机直连以类型名为键；个人/远端以 scope+instance_name 为键；
-  同实例（同 device/credential）归一键（canonical identity，对齐 <canonical_account_id>）
-- dedupe_engines：同键重复行只保留首条
-- _apply_filters：候选收口处单选约束（同身份只保留一个候选）
-"""
 import pytest
 
 from src.domains.runtime.engine import engine_select as es
@@ -81,7 +73,6 @@ class TestApplyFiltersSingleSelect:
         assert len(out) == 1 and out[0]["runtime_id"] == 1
 
     def test_local_and_personal_both_kept(self):
-        """本机直连 opencode + 个人实例 opencode-my-mac：不同唯一键，两者都是合法候选。"""
         cfg = {"filters": {"only_online": False, "only_healthy": False, "only_installed": False}}
         members = [_member(1, cid=0, scope="local"),
                    _member(2, cid=9, device="my-mac", scope="user")]

@@ -1,14 +1,3 @@
-"""completed 行读侧口径：completed 优先，失败归因只对 failed/terminated 有效。
-
-devbox 全链实测：任务晚到 complete 后事件 status=completed，但行上仍挂着
-failure_info(EngineStartFailure)/error_kind/exit_code=1；UI 事件详情、Issue 列表、
-统计 finish_reason 与 QA 闸门都会把已完成任务显示成失败态。这里覆盖读侧口径：
-
-- event detail（UI）completed 行不再回显失败归因，只保留完成证据类字段；
-- failed 行仍必须回显完整失败归因（零回归）；
-- QA 闸门的读路径（find_latest_qa_event_by_pr）同样不拿 completed 行的残留下判断；
-- 统计侧 finish_reason 不再被历史失败痕迹改写成 timeout/stalled。
-"""
 import json
 import os
 import sys
@@ -174,7 +163,6 @@ class TestStatsReadRule:
         assert fields["finish_reason"] == "failed", fields
 
 def test_pending_recheck_survives_parse_and_completed_filter():
-    """completed 行保留 pending_recheck 完成证据标记（不能读侧丢弃）。"""
     from src.domains.runtime.agents.failure_info import (
         failure_info_for_status, parse_failure_info)
 

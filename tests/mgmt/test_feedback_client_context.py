@@ -1,16 +1,3 @@
-"""Issue #4588 — 反馈客户端上下文三字段（client_channel / plugin_version / client_os）。
-
-覆盖（HTTP seam，不测内部函数）：
-- 合法值落库并回传（`POST /api/feedback` → `/feedback/mine` / `/feedback/list`）
-- 不传三字段：200 且落空串（旧客户端兼容）
-- 非法枚举值：置空 + warn，不返回 400
-- `client_os` 兼容映射：win32 → windows、darwin → macos
-- `plugin_version` 别名回退 `client_version`，优先级 plugin_version > client_version
-- `plugin_version` 超长截断 64
-- agent（tk_）反馈三列恒空串（不信任 body）
-- `/feedback/list` 三过滤（含 unknown 哨兵）可与 status/source 组合
-- `/feedback/stats` 三分组且原有分组数值增量不变
-"""
 import logging
 import os
 import uuid
@@ -88,7 +75,6 @@ class TestSubmitClientContext:
         _cleanup(*self.fids)
 
     def test_legal_values_persisted_and_returned(self):
-        """合法值 → 落库有值，mine 出参含三字段且一致。"""
         r = _submit(self.hdr, client_channel="dsh", plugin_version="1.2.3", client_os="windows")
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
@@ -102,7 +88,6 @@ class TestSubmitClientContext:
         assert item["client_os"] == "windows"
 
     def test_old_client_without_fields_still_200_and_empty(self):
-        """旧客户端不带三字段 → 200，三列为空串，mine 仍返回三字段。"""
         r = _submit(self.hdr)
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
@@ -114,7 +99,6 @@ class TestSubmitClientContext:
         assert (item["client_channel"], item["plugin_version"], item["client_os"]) == ("", "", "")
 
     def test_invalid_enum_blanked_with_warning_not_400(self, caplog):
-        """非法 channel/os → 仍 200，对应列空串，且命中 log.warning。"""
         with caplog.at_level(logging.WARNING, logger="devops-bot"):
             r = _submit(self.hdr, client_channel="web", client_os="android")
         assert r.status_code == 200, r.text
@@ -126,7 +110,6 @@ class TestSubmitClientContext:
             f"非法枚举值必须记 warn，实际日志: {text[:300]}"
 
     def test_os_alias_win32_darwin(self):
-        """win32 → windows；darwin → macos。"""
         for raw, want in (("win32", "windows"), ("darwin", "macos")):
             r = _submit(self.hdr, client_os=raw)
             assert r.status_code == 200, r.text
@@ -135,7 +118,6 @@ class TestSubmitClientContext:
             assert _row(fid)[3] == want, f"{raw} 应归一为 {want}"
 
     def test_plugin_version_falls_back_to_client_version(self):
-        """plugin_version 缺省 → 回退 client_version；两者都给 → plugin_version 优先。"""
         r = _submit(self.hdr, client_version="0.9.1")
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
@@ -149,7 +131,6 @@ class TestSubmitClientContext:
         assert _row(fid2)[2] == "2.0.0", "plugin_version 应优先于 client_version"
 
     def test_plugin_version_truncated_to_64(self):
-        """插件版本超长 → 截断 64 字符（列宽 VARCHAR(64)）。"""
         long_v = "9" * 80
         r = _submit(self.hdr, plugin_version=long_v)
         assert r.status_code == 200, r.text
@@ -158,7 +139,6 @@ class TestSubmitClientContext:
         assert _row(fid)[2] == "9" * 64
 
     def test_plugin_version_literal_other_blanked(self):
-        """字面量 plugin_version=other 归一为空串，不与 Top-N 余量聚合桶撞桶。"""
         r = _submit(self.hdr, plugin_version="other")
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
@@ -166,7 +146,6 @@ class TestSubmitClientContext:
         assert _row(fid)[2] == "", "字面量 other 应归一为空串（避让聚合桶）"
 
     def test_plugin_version_control_chars_sanitized(self):
-        """版本串中的 \\r/\\n 替换为空格，避免伪造服务端日志行。"""
         r = _submit(self.hdr, plugin_version="1.0.0\nFAKE LOG LINE\rTAIL")
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
@@ -176,7 +155,6 @@ class TestSubmitClientContext:
         assert v == "1.0.0 FAKE LOG LINE TAIL"
 
     def test_agent_feedback_never_writes_client_context(self):
-        """agent（tk_）即使 body 带三字段也不落库（token 口径权威，不信任 body）。"""
         tk = _session_token()
         r = _submit({"Authorization": f"Bearer {tk}"}, client_channel="dsh",
                     plugin_version="1.0.0", client_os="windows")
@@ -208,7 +186,6 @@ class TestAdminListAndStatsClientContext:
         return fid
 
     def test_list_returns_fields_and_filters(self):
-        """list 出参含三字段；channel/os/plugin_version 过滤生效且可组合。"""
         fid_dsh = self._mk(client_channel="dsh", plugin_version="1.0.0", client_os="windows",
                            title=f"t-{uuid.uuid4().hex[:6]}")
         fid_ai = self._mk(client_channel="aishell", plugin_version="2.0.0", client_os="macos",
@@ -237,14 +214,12 @@ class TestAdminListAndStatsClientContext:
         assert fid_dsh in combo and fid_ai not in combo
 
     def test_os_filter_accepts_alias(self):
-        """管理端 os 过滤兼容别名（win32 → windows）。"""
         fid = self._mk(client_os="windows", title=f"t-{uuid.uuid4().hex[:6]}")
         r = client.get("/api/feedback/list?os=win32", headers=self.hdr_admin)
         assert r.status_code == 200, r.text
         assert fid in {it["id"] for it in r.json()["items"]}
 
     def test_stats_groups_and_original_groups_unchanged(self):
-        """stats 增 byChannel/byOs/byPluginVersion，且原分组按增量口径不变。"""
         before = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
         for key in ("byStatus", "byCategory", "bySource",
                     "byChannel", "byOs", "byPluginVersion"):
@@ -260,13 +235,11 @@ class TestAdminListAndStatsClientContext:
         assert after["byOs"].get("linux", 0) == before["byOs"].get("linux", 0) + 1
         assert (after["byPluginVersion"].get("9.9.9-probe", 0)
                 == before["byPluginVersion"].get("9.9.9-probe", 0) + 1)
-        # 原有分组数值 = 同口径增量（新增查询不得改变既有语义）
         assert after["byStatus"]["open"] == before["byStatus"]["open"] + 1
         assert after["byCategory"]["bug"] == before["byCategory"]["bug"] + 1
         assert after["bySource"]["user"] == before["bySource"]["user"] + 1
 
     def test_stats_unknown_bucket_merges_empty(self):
-        """空串在 stats 里归并为 unknown 桶（管理端「未知」可筛可看）。"""
         before = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
         self._mk(title=f"t-{uuid.uuid4().hex[:6]}")
         after = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
@@ -276,7 +249,6 @@ class TestAdminListAndStatsClientContext:
                 == before["byPluginVersion"].get("unknown", 0) + 1)
 
     def test_plugin_version_literal_unknown_blanked(self):
-        """字面量 plugin_version=unknown 归一为空串，不与「未知桶」哨兵撞桶。"""
         before = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
         fid = self._mk(plugin_version="unknown", title=f"t-{uuid.uuid4().hex[:6]}")
         assert _row(fid)[2] == "", "字面量 unknown 应归一为空串（避让哨兵桶）"
@@ -290,14 +262,12 @@ class TestAdminListAndStatsClientContext:
         assert fid in ids, "plugin_version=unknown 哨兵筛选应覆盖该条（空串桶）"
 
     def test_stats_by_plugin_version_top_n_bounded(self):
-        """byPluginVersion 按 Top-N 截断，余量进 other 桶，各桶计数仍可对总账。"""
         from src.domains.mgmt.routes.feedback import (
             STATS_OTHER_BUCKET, STATS_VERSION_TOP_N)
 
         hot = f"zz-hot-{uuid.uuid4().hex[:6]}"
         for _ in range(3):
             self._mk(plugin_version=hot, title=f"t-{uuid.uuid4().hex[:6]}")
-        # 制造 > TOP_N 个不同版本串（各 1 条），迫使低保真桶被截断
         for i in range(STATS_VERSION_TOP_N + 5):
             self._mk(plugin_version=f"trunc-{uuid.uuid4().hex[:6]}-{i}",
                      title=f"t-{uuid.uuid4().hex[:6]}")
@@ -317,10 +287,6 @@ class TestAdminListAndStatsClientContext:
 
 
 def test_missing_columns_degrades_instead_of_500(monkeypatch):
-    """复审整改 1/2：迁移未生效（三列缺失）时反馈主流程仍可用。
-
-    submit / mine / list / stats 都不得因缺列 1054 中断；三字段回空串。
-    """
     from src.domains.mgmt.routes import feedback as fb
 
     monkeypatch.setattr(fb, "_client_ctx_columns_ready", lambda: False)
@@ -352,12 +318,6 @@ def test_missing_columns_degrades_instead_of_500(monkeypatch):
 
 
 def test_stats_top_n_is_decoupled_from_page_size():
-    """`STATS_VERSION_TOP_N` = 接口契约上限，与分页默认值解耦（架构守护 B2 复审条件 2）。
-
-    - 不得复用 `FEEDBACK_PAGE_SIZE_DEFAULT`（分页契约不能证明统计口径）；
-    - 数字必须与 help/api/17-feedback.md 的契约登记一致（出处可核验）；
-    - 出处不得指向本 PR 已删除的管理台页面（页面首屏不能当依据）。
-    """
     import inspect
     import pathlib
 
@@ -369,12 +329,10 @@ def test_stats_top_n_is_decoupled_from_page_size():
     assert "FEEDBACK_PAGE_SIZE_DEFAULT" not in assign[0], \
         "Top-N 不得复用分页默认值：改分页默认值会隐式改变统计口径"
 
-    # 出处可核验 A：注释锚定到需求侧决策（Issue #4588 的需求补充），不是「先定数再写成契约」
     head_src = src[:src.index("STATS_VERSION_TOP_N")]
     assert "#4588" in head_src[-600:], \
         "Top-N 取值必须锚定 Issue #4588 的需求补充（决策口径），不能只靠本 PR 自建文档"
 
-    # 出处可核验 B：help/api 的登记与常量一致
     doc = pathlib.Path(fb.__file__).resolve().parents[4] / "help/api/17-feedback.md"
     text = doc.read_text(encoding="utf-8")
     assert f"最多 {fb.STATS_VERSION_TOP_N} 个桶" in text, \

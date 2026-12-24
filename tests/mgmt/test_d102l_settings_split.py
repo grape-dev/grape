@@ -1,11 +1,3 @@
-"""D102-L：设置页第三方账号/仓库凭据职责拆分——行为锁（组件化后口径，2026-11-14）。
-
-方案稿 d102l-settings-split-design.md（v2）+ 2026-11-14 用户复核：
-- 用户设置 → 第三方账号（账号安全 tab）：只要 OAuth（共享 BindDialog，allowPat=false）；
-- 用户设置 → 凭据管理：只配 PAT（CredRepoRow 行 + PatDialog 配置弹窗）；
-- 引导页：OAuth + PAT 都支持（OnboardingView 里 BindDialog allowPat=true）；
-- OAuth 设置与 PAT 设置解耦：OAuth 流程只在 BindDialog，PatDialog 不含 OAuth 调用。
-"""
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]

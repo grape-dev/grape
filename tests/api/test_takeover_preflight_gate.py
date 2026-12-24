@@ -1,4 +1,3 @@
-"""接管 start 前置凭据门禁（S-3）。"""
 
 import pytest
 
@@ -36,7 +35,6 @@ def test_real_api_key_without_token_is_blocked(monkeypatch):
 
 
 def test_test_fixture_api_key_stays_compatible(monkeypatch):
-    """历史/测试夹具的 api_key token 不带 grape_：不阻塞既有流程。"""
     from src.api import deps
     monkeypatch.setattr(deps, "get_user_token_for_repo", lambda *a, **k: "")
     _require_user_git_token(_user("api_key", token="x"), "gitcode:acme/demo")

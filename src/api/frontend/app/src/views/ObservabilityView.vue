@@ -1,6 +1,6 @@
 <template>
   <div class="obv">
-    <!-- ═══ 头部：标题 + 刷新控制 ═══ -->
+    
     <div class="cd obv-shell">
       <div class="obv-head">
         <h2 class="obv-title">{{ t('workbench_title') }}</h2>
@@ -28,7 +28,7 @@
         </div>
       </div>
 
-      <!-- ═══ 页内大 Tab（三视图） ═══ -->
+      
       <div class="obv-bigtabs">
         <a
           v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
@@ -61,24 +61,24 @@
         </a>
       </div>
 
-      <!-- ═══ 子 Tab（仅 inspect 有） ═══ -->
+      
       <div v-if="subTabs.length > 1" class="stabs obv-subtabs">
         <a v-for="tb in subTabs" :key="tb" :class="{ ac: tab === tb }" @click="switchTab(tb)">{{
           t('tab.' + tb)
         }}</a>
       </div>
 
-      <!-- ═══ 内容区 ═══ -->
+      
       <div class="obv-content">
-        <!-- 总览 -->
+        
         <template v-if="section === 'overview'">
           <TinyLoadingTip v-if="ovLoading" :text="t('loading')" />
           <div v-else-if="ovError" class="error">{{ ovError }}</div>
           <template v-else>
-            <!-- SLO 卡 -->
+            
             <div v-html="sloCardHtml"></div>
             <div v-if="!ovLoading && !ovError" class="wb-obv-alertbar" v-html="bannerHtml"></div>
-            <!-- KPI -->
+            
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_queue') }}</div>
@@ -102,7 +102,7 @@
                 <div class="ts t3">{{ t('ov.scope') }}{{ (ovScope && ovScope.repos) || 0 }}</div>
               </div>
             </div>
-            <!-- 图表 -->
+            
             <div class="obv-chartgrid">
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_outcome') }}</div>
@@ -120,7 +120,7 @@
           </template>
         </template>
 
-        <!-- 设备与引擎 -->
+        
         <template v-else-if="section === 'devices'">
 <template v-if="tab === 'overview'">
           <TinyLoadingTip v-if="!obsLoaded" :text="t('loading')" />
@@ -244,7 +244,7 @@
                 </div>
               </div>
             </div>
-            <!-- Runtime 引擎表 -->
+            
             <div class="obv-sec">
               <h2>{{ t('runtime_engine') }}</h2>
               <span class="obv-sec-sub">{{
@@ -529,12 +529,12 @@
       </template>
         </template>
 
-        <!-- 插件观测（Issue #5516：趋势 + 明细分页 + 全引擎覆盖矩阵） -->
+        
         <template v-else-if="section === 'plugins'">
           <TinyLoadingTip v-if="pgLoading" :text="t('loading')" />
           <div v-else-if="pgError" class="error">{{ pgError }}</div>
           <template v-else>
-            <!-- 顶部工具行：覆盖矩阵开关 -->
+            
             <div class="obv-pgtopbar">
               <label class="ts t3 obv-autolbl"
                 ><input
@@ -545,7 +545,7 @@
                 />{{ t('pg.cov_show_disabled') }}</label
               >
             </div>
-            <!-- KPI -->
+            
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('pg.kpi_calls') }}</div>
@@ -564,7 +564,7 @@
                 <div class="obv-kpi-v">{{ pgFailRateText }}</div>
               </div>
             </div>
-            <!-- 调用趋势（叠柱：调用/失败） -->
+            
             <div class="cd obv-chartbox">
               <div class="obv-chart-head">
                 <span class="ts t3 obv-chart-lbl">{{ t('pg.chart_trend') }}</span>
@@ -580,7 +580,7 @@
               </div>
               <div :ref="(el) => setChartEl('chartPgTrend', el)" class="obv-chart220"></div>
             </div>
-            <!-- 按插件统计 -->
+            
             <div class="cd">
               <div class="cd-h">
                 <h2 class="ts t2">{{ t('pg.stats_title') }}</h2>
@@ -611,7 +611,7 @@
                 </table>
               </div>
             </div>
-            <!-- 调用明细（分页 + 组合筛选） -->
+            
             <div class="cd">
               <div class="cd-h">
                 <h2 class="ts t2">{{ t('pg.detail_title') }}</h2>
@@ -778,7 +778,7 @@
                 </div>
               </div>
             </div>
-            <!-- 覆盖矩阵 -->
+            
             <div class="cd">
               <div class="cd-h">
                 <h2 class="ts t2">{{ t('pg.cov_title') }}</h2>
@@ -850,9 +850,9 @@
           </template>
         </template>
 
-        <!-- 任务与日志 -->
+        
         <template v-else>
-          <!-- tasks 子 Tab -->
+          
           <template v-if="tab === 'tasks'">
             <div class="obv-anomalybar">
               <button class="bt bt-o bt-s" @click="openAnomaly">
@@ -881,9 +881,9 @@
                 <div class="obv-kpiv">{{ kpiVal(taskStats.failed) }}</div>
               </div>
             </div>
-            <!-- Token 卡 -->
+            
             <div v-html="tokCardHtml"></div>
-            <!-- Issue 任务列表 -->
+            
             <TinyLoadingTip v-if="timelineLoading" :text="t('loading_tasks')" />
             <div v-else-if="timelineError" class="error">{{ timelineError }}</div>
             <template v-else>
@@ -1060,7 +1060,7 @@
             </template>
           </template>
 
-          <!-- efficiency 子 Tab（Issue #1229 能效看板 2.0，flow efficiency） -->
+          
           <template v-else-if="tab === 'efficiency'">
             <EmptyState v-if="!effRepoLabel" :title="t('eff2.no_repo_title')" :desc="t('eff2.no_repo')" />
             <TinyLoadingTip v-else-if="effLoading" :text="t('loading')" />
@@ -1244,7 +1244,7 @@
             </template>
           </template>
 
-          <!-- events 子 Tab（统一事件视图） -->
+          
           <template v-else-if="tab === 'events'">
             <div v-if="evGap && evGap.total_failed" class="obv-evalert">
               {{ t('ev_failed_gap_title') }} Failed {{ evGap.total_failed }} ·
@@ -1428,7 +1428,7 @@
             </div>
           </template>
 
-          <!-- errorlogs 子 Tab -->
+          
           <template v-else-if="tab === 'errorlogs'">
             <div class="obv-logfilter">
               <div class="obv-logbtns">
@@ -1504,7 +1504,7 @@
         </template>
       </div>
 
-      <!-- ═══ 设备分区底部：资源曲线 ═══ -->
+      
       <div v-if="section === 'devices'" class="obv-ressection">
         <div class="obv-reshead">
           <h2 class="obv-res-title">{{ t('res.title') }}</h2>
@@ -1530,7 +1530,7 @@
       </div>
     </div>
 
-    <!-- ═══ 任务日志弹窗 ═══ -->
+    
     <div v-if="taskLog.open" class="rtv-modal-ov" @click.self="closeTaskLog()">
       <div class="obv-logmodal">
         <div class="obv-lm-head">
@@ -1575,7 +1575,7 @@
       </div>
     </div>
 
-    <!-- ═══ 追踪时间线弹窗 ═══ -->
+    
     <div v-if="traceModal.open" class="rtv-modal-ov" @click.self="traceModal.open = false">
       <div class="obv-tracemodal">
         <div class="obv-lm-head">
@@ -1641,7 +1641,7 @@
       </div>
     </div>
 
-    <!-- ═══ 异常任务弹窗 ═══ -->
+    
     <div v-if="anomalyModal.open" class="rtv-modal-ov" @click.self="anomalyModal.open = false">
       <div class="obv-anomalymodal">
         <div class="obv-lm-head">
@@ -1772,7 +1772,7 @@
       </div>
     </div>
 
-    <!-- ═══ Session 列表弹窗 ═══ -->
+    
     <div v-if="sessionModal.open" class="rtv-modal-ov" @click.self="sessionModal.open = false">
       <div class="obv-sessionmodal">
         <div class="obv-lm-head">
@@ -1904,7 +1904,7 @@
       </div>
     </div>
 
-    <!-- ═══ 告警面板弹窗 ═══ -->
+    
     <div v-if="alertPanel.open" class="rtv-modal-ov" @click.self="alertPanel.open = false">
       <div class="obv-alertmodal">
         <div class="obv-lm-head">
@@ -2044,14 +2044,14 @@
         </div>
       </div>
     </div>
-    <!-- ═══ 能效看板下钻弹窗（周→每日 / 桶→issue） ═══ -->
+    
     <div v-if="effModal.open" class="eff-mask" @click.self="closeEffModal">
       <div class="eff-modal">
         <button class="eff-x" :title="t('eff2.close')" @click="closeEffModal">×</button>
         <h3 class="eff-mtitle">
           {{ effModal.title }}<span class="eff-fin">{{ effModal.sub }}</span>
         </h3>
-        <!-- 周 → 每日拆解 -->
+        
         <div v-if="effModal.kind === 'daily'" class="eff-msec">
           <TinyLoadingTip v-if="effDaysLoading" :text="t('loading')" />
           <div v-else-if="effDaysError" class="error">{{ effDaysError }}</div>
@@ -2089,7 +2089,7 @@
             </div>
           </template>
         </div>
-        <!-- 桶 → issue 列表（分页懒加载） -->
+        
         <div v-else class="eff-msec">
           <div class="eff-fin eff-count">{{ t('eff2.issues_count', { n: effIss.total }) }}</div>
           <TinyLoadingTip v-if="effIss.loading" :text="t('loading')" />
@@ -2167,7 +2167,7 @@
       </div>
     </div>
 
-    <!-- ═══ 沙箱失败原因弹窗（B3 移植，legacy openSbxError）═══ -->
+    
     <div
       v-if="sbxError.open"
       style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.4); display: flex; align-items: center; justify-content: center; z-index: 9999"
@@ -2187,8 +2187,6 @@
 </template>
 
 <script setup>
-// D2（PR #3058 架构守护 round-3）：ECharts 系列色改读主题令牌（tokens.css
-// --chart-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
 function cssToken(name, fallback) {
   try {
     const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
@@ -2201,8 +2199,6 @@ const CHART_DANGER = () => cssToken('--chart-danger', '#d64545')
 const CHART_INFO = () => cssToken('--chart-info', '#4a7fd1')
 const CHART_WARN = () => cssToken('--chart-warn', '#b45309')
 
-// ECharts 性能基线（2026-11-12）：dirtyRect 只重绘脏区；像素比封顶 1.5，
-// 否则 2x/3x 屏上每次鼠标移动要把整张 canvas 按 4~9 倍像素重画 → 肉眼「不跟鼠标」。
 const ECHARTS_INIT_OPTS = {
   useDirtyRect: true,
   devicePixelRatio: Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5),
@@ -2214,7 +2210,6 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
-// ═══ 常量 ═══
 const HEALTH_DOT = {
   online: '🟢',
   idle: '🟢',
@@ -2286,14 +2281,12 @@ const EVENT_STATES = [
   ['done', 'state.done'],
 ]
 
-// ═══ props / 状态 ═══
 const props = defineProps({ initialSection: { type: String, default: 'overview' } })
 const section = ref('overview')
 const tab = ref('')
 const lastUpdate = ref('-')
 const autoOn = ref(true)
 let obsTimer = null
-// 总览
 const ovRange = ref('24h')
 const ovLoading = ref(false)
 const ovError = ref('')
@@ -2302,7 +2295,6 @@ const ovScope = ref(null)
 const ovCharts = ref({})
 const ovData = ref(null)
 let chartRefs = {}
-// 设备
 const opsData = ref(null)
 const obsLoaded = ref(false)
 const workerPage = ref(0)
@@ -2316,15 +2308,12 @@ function clearRuntimeFilters() {
   rtDeviceFilter.value = ''
   runtimePage.value = 0
 }
-// 资源曲线
 const resRange = ref('6h')
 const resRt = ref('')
 const resData = ref(null)
-// Token 列
 const tokEngines = ref({})
 const tokTasks = ref({})
 let tokColAt = 0
-// 任务列表
 const timelineLoading = ref(false)
 const timelineError = ref('')
 const timelineIssues = ref([])
@@ -2336,7 +2325,6 @@ const issueViewModes = reactive({})
 let timelineCache = null
 let diagramRefs = {}
 const mermaidRendered = reactive({})
-// 事件视图
 const eventsData = ref({})
 const eventsLoading = ref(false)
 const evSource = ref('')
@@ -2375,7 +2363,6 @@ const evPageButtons = computed(() => {
 })
 const openEventKeys = reactive(new Set())
 let evLastSoft = 0
-// 错误日志
 const logLevel = ref('')
 const logSource = ref('')
 const logQ = ref('')
@@ -2384,7 +2371,6 @@ const logItems = ref([])
 const logSources = ref([])
 const logsLoading = ref(false)
 const logCountText = ref('')
-// 弹窗
 const taskLog = reactive({
   open: false,
   taskId: '',
@@ -2398,7 +2384,6 @@ let taskLogTimer = null
 const traceModal = reactive({ open: false, loading: false, error: '', tasks: [], meta: '' })
 const anomalyModal = reactive({ open: false, loading: false, stuck: [], failed: [] })
 const anomalyPage = ref(0)
-// Issue #123：每页条数选择器（默认 10）
 const anomalyPageSize = ref(10)
 const ANOMALY_PAGE_SIZES = [10, 20, 50]
 function setAnomalyPageSize(ev) {
@@ -2411,10 +2396,8 @@ const sessionIdleOpen = ref(false)
 const alertPanel = reactive({ open: false })
 const alertPanelView = ref('events')
 const alertNotifyResult = ref('')
-// SLO
 const sloData = ref(null)
 
-// ═══ 工具 ═══
 const API = () => G.API
 const app = () => G.app
 function t(key, vars) {
@@ -2424,14 +2407,12 @@ function t(key, vars) {
 const isZh = computed(function () {
   return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'zh')
 })
-// Issue #701：worker/设备显示名唯一来源 runtime_credentials.name，空名统一占位「未命名设备」
 function workerDisplayName(wk) {
   const n = String((wk && wk.name) || '').trim()
   if (n) return n
   const v = G.I18N.t('common.unnamed_worker')
   return v && v !== 'common.unnamed_worker' ? v : '未命名设备'
 }
-// t() 缺键回退（老代码 _obsTOr 同款语义：值===key 视为未命中）
 function tOr(key, fallback) {
   const v = G.I18N.t(key, {})
   return typeof v === 'string' && v !== key ? v : fallback
@@ -2501,7 +2482,6 @@ function tokNum(v) {
 function healthDot(h) {
   return HEALTH_DOT[h] || '⚫'
 }
-// Runtime 表引擎列：状态用圆点表达，颜色沿用 HEALTH_COLOR 的健康/告警/离线语义
 function healthDotClass(h) {
   return (
     {
@@ -2523,7 +2503,6 @@ function barColor(pct) {
   return pct > 80 ? 'var(--r)' : pct > 60 ? 'var(--y)' : 'var(--g)'
 }
 
-// ═══ Tab 结构 ═══
 const subTabs = computed(() =>
   section.value === 'inspect'
     ? ['tasks', 'efficiency', 'events', 'errorlogs']
@@ -2542,7 +2521,6 @@ function switchSection(v) {
   if (v === 'overview') {
     loadOverview()
   } else if (v === 'plugins') {
-    // 插件观测：一次性拉三端点；手动刷新（与总览一致，不进 10s 轮询）
     loadPluginAll()
   } else {
     refreshObs()
@@ -2556,7 +2534,6 @@ function switchSection(v) {
 function switchTab(tb) {
   tab.value = tb
   timelinePage.value = 0
-  // 用缓存数据渲染（不重新 fetch）——Vue 里 computed 自动联动，只需触发 tab 专属异步加载
   if (tb === 'errorlogs') loadLogs()
   else if (tb === 'efficiency') loadEff()
   else if (tb === 'events') {
@@ -2566,7 +2543,6 @@ function switchTab(tb) {
   else if (tb === 'sandboxes') sbxLoad()
 }
 
-// ═══ 沙箱实例列表（迁自云沙箱页 sandboxes tab——B3 移植，legacy _sbx* 族）═══
 const sbx = reactive({
   page: 1,
   total: 0,
@@ -2676,7 +2652,6 @@ function sbxCopyError() {
     })
   }
 }
-// ── Issue #476：跨仓失败空结果占比（异步摘要卡，失败静默） ──
 const evGap = ref(null)
 function loadEventGap() {
   G.API.get('/obs/events/failed-result-gap?limit=5')
@@ -2690,8 +2665,6 @@ function loadEventGap() {
 function switchOvRange(r) {
   ovRange.value = r
   loadOverview()
-  // 表格里的「按引擎/按任务」Token 列也要跟当前时间窗联动（原先写死 24h / 7d，
-  // 切 1h 或 7d 时这两列与卡片口径不一致）；缓存按 range 失效，同窗内仍 60s 一次。
   tokColAt = 0
   loadTokCols(true)
 }
@@ -2722,8 +2695,6 @@ function stopAuto() {
   }
   G.window._stopObsAutoRan = true
 }
-// Issue #2132 A3：页面不可见时停止 10s 轮询，切回前台立即刷新一次并恢复轮询。
-// 只在用户开着 autoOn 时生效；后台标签页不再空耗服务端采样与配额。
 function _obsVisibilityHandler() {
   if (G.document.visibilityState === 'hidden') {
     if (obsTimer) {
@@ -2735,10 +2706,8 @@ function _obsVisibilityHandler() {
     startAuto()
   }
 }
-// app.js 离开 observability 时调（typeof 守卫契约）
 G.window.stopObsAuto = stopAuto
 
-// ═══ 总览 ═══
 function loadOverview() {
   ovLoading.value = true
   ovError.value = ''
@@ -2758,8 +2727,6 @@ function loadOverview() {
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
       const d = results[0] || {}
-      // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
-      // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
       alertsCache = results[1] || null
       ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
@@ -2768,7 +2735,6 @@ function loadOverview() {
       ovLoading.value = false
       lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
       loadSlo()
-      // 图表渲染（nextTick 等 DOM 就位）
       nextTick(function () {
         renderOverviewCharts()
       })
@@ -2789,14 +2755,10 @@ function renderOverviewCharts() {
       return
     }
     try {
-          // 1) 同一容器只留一个实例（原来每次刷新都 init 一个新的，key 还带 Math.random）
     const prevInst = echarts.getInstanceByDom && echarts.getInstanceByDom(el)
     if (prevInst) prevInst.dispose()
     const ch = echarts.init(el, null, ECHARTS_INIT_OPTS)
-    // 2) 关掉动画 + 工具框过渡：鼠标在图上滑时 ECharts 每帧重绘 canvas，
-    //    再叠加卡片的 backdrop-filter 会被迫重采样 → 掉帧
     if (option.tooltip) {
-      // richText = 工具框画在 canvas 里，不再每帧改 DOM 触发整页 layout（鼠标跟手的关键）
       option.tooltip.renderMode = 'richText'
       option.tooltip.confine = true
       option.tooltip.transitionDuration = 0
@@ -2815,7 +2777,6 @@ function renderOverviewCharts() {
     const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
     return ovRange.value === '7d' ? d.getMonth() + 1 + '/' + d.getDate() + ' ' + hm : hm
   }
-  // 图表配色与原型观测页 cloud-light 主题保持一致
   const C_BLUE = '#1476FF'
   const C_MINT = '#0BB8B2'
   const C_INDIGO = '#6E51E0'
@@ -2848,7 +2809,6 @@ function renderOverviewCharts() {
       extra || {}
     )
   }
-  // 横向滚动图例固定占一行：窄卡片里普通图例换行会向上顶进横坐标
   const legendBase = {
     type: 'scroll',
     bottom: 0,
@@ -3032,7 +2992,6 @@ function renderOverviewCharts() {
     }),
   })
 }
-// 模板 ref 收集（图表容器）
 const chartEls = {}
 function cssVar(name, fallback) {
   try {
@@ -3049,7 +3008,6 @@ function chartRefsEl(name) {
 function setChartEl(name, el) {
   if (el) chartEls[name] = el
 }
-// SLO 卡
 function loadSlo() {
   const full = repoFull()
   API()
@@ -3140,7 +3098,6 @@ const sloCardHtml = computed(() => {
     '</p></div>'
   )
 })
-// 告警横幅
 const bannerHtml = computed(() => {
   const a = (ovData.value || {}).alerts || alertsCache
   const s = (a && a.summary) || {}
@@ -3169,15 +3126,13 @@ const bannerHtml = computed(() => {
 })
 let alertsCache = null
 G.window.__obvOpenAlerts = function () {
-  openAlertPanel()      // 只走一个入口：原来这里还写过 `alertPanel.value_open = true`（无效属性，纯噪音）
+  openAlertPanel()
 }
 
-// ═══ 设备分区数据 ═══
 let lastOpsRepoKey = null
 function refreshObs(isAuto) {
   const repo = currentRepo()
   const repoParam = repo && repo.fullName ? '?repo=' + encodeURIComponent(repo.fullName) : ''
-  // 换仓库=换 worker 可见集，页码必须归零，否则沿用上个仓库的页码会切到空页
   const _repoKey = (repo && repo.fullName) || ''
   if (_repoKey !== lastOpsRepoKey) {
     lastOpsRepoKey = _repoKey
@@ -3192,12 +3147,7 @@ function refreshObs(isAuto) {
     .get('/dashboard/ops/overview' + repoParam)
     .catch(() => null)
     .then(function (ops) {
-      // 失败不要覆盖上一份有效快照：旧实现在这里直接赋值 null/error，于是
-      // realOps 退回 fallbackOps，而 fallback 的数值是硬编码 0 —— 表现为
-      // worker 卡片「一会儿全 0、一会儿正常」。现在保留旧值并标记失败时间。
       if (ops && !ops.error) {
-        // workers 段降级时不要把整块清空：保留上一份有效列表并沿用 stale 标记，
-        // 否则页面会在「有卡片」和「空列表」之间来回跳（用户报的「有时候是空的」）。
         const _deg = Array.isArray(ops.degraded) ? ops.degraded : []
         const _prev = opsData.value && !opsData.value.error ? opsData.value : null
         if (_prev && _deg.indexOf('workers') >= 0 &&
@@ -3222,7 +3172,6 @@ const realOps = computed(() => {
   return fallbackOps()
 })
 function fallbackOps() {
-  // 未知（不是「0」）：拿不到 overview 时卡片显示 —，不再画成 0。
   return {
     tasks: null,
     runtimes: null,
@@ -3234,7 +3183,6 @@ const opsDegraded = computed(() => {
   const d = (realOps.value || {}).degraded
   return Array.isArray(d) ? d : []
 })
-// null 表示「这一块没拿到数据」，与「真的 0 台」区分开（后端 degraded 段同理）
 const opsWorkers = computed(() => {
   const cur = realOps.value || {}
   const w = cur.workers
@@ -3267,9 +3215,6 @@ const sortedWorkers = computed(() =>
 const workerTotalPages = computed(() =>
   Math.max(1, Math.ceil(sortedWorkers.value.length / workerPageSize.value))
 )
-// 页码夹取：worker 数会随心跳/过期变化，停在第 2 页而列表变短时旧实现会切出空数组，
-// 于是整块卡片区域空白（既没有卡片也没有"无远端 Worker"提示）。这里按当前总页数夹取，
-// 并在总页数缩小时把页码拉回最后一页。
 const pageWorkers = computed(() => {
   const total = workerTotalPages.value
   const p = Math.min(Math.max(0, workerPage.value), total - 1)
@@ -3300,7 +3245,6 @@ function applyWorkerGoto() {
 function wkKey(wk) {
   return wk.id != null ? wk.id : (wk.device_name || wk.name || '').replace(/[^a-zA-Z0-9_-]/g, '_')
 }
-// 指标格式化：没有采样（null/空/NaN）一律显 '—'，不画成长度为 NaN 的空条。
 function numOrNull(v) {
   if (v === null || v === undefined || v === '') return null
   const n = Number(v)
@@ -3315,7 +3259,6 @@ function sizeText(mb) {
   if (n === null || n <= 0) return ''
   return n >= 1024 ? (n / 1024).toFixed(1) + 'G' : Math.round(n) + 'M'
 }
-// 内存显示「已用 / 总量」（心跳只上报百分比，分母来自机型 spec；解析不出就退回百分比）
 function memText(wk) {
   const used = numOrNull(wk.memory_used_mb)
   const total = numOrNull(wk.memory_total_mb)
@@ -3326,8 +3269,6 @@ function memText(wk) {
   }
   return pctText(wk.memory_percent)
 }
-// 心跳断了（或从来没采到过）的 worker，库里存的是最后一次采样值，很多是 0.0。
-// 这种卡片的 0% 是假数据，统一显示 —，避免把「没数据」看成「机器很闲/空载」。
 function workerBars(wk) {
   const stale = !!wk.metrics_stale
   const cpu = numOrNull(wk.cpu_percent)
@@ -3363,7 +3304,6 @@ function workerBars(wk) {
     },
   ]
 }
-// 指标过期提示（分钟数；未知则不显示数字）
 function staleHint(wk) {
   const age = numOrNull(wk.metrics_age_seconds)
   const mins = age === null ? null : Math.floor(age / 60)
@@ -3466,10 +3406,8 @@ function healthScoreHtml(rti) {
   )
 }
 function probeIcon(ps) {
-  // Issue #4219：degraded = 本机探活软失败未达阈值（可认领但降权）
   return { ok: '✅', fail: '❌', skip: '⏭', pending: '⏳', degraded: '⚠️' }[ps || 'pending'] || '⏳'
 }
-// 探活列胶囊：成功/失败/降级带色，其余用默认灰胶囊
 function probeTagClass(ps) {
   return ps === 'ok' ? 'g' : ps === 'fail' ? 'r' : ps === 'degraded' ? 'a' : ''
 }
@@ -3484,7 +3422,6 @@ function probeStr(ps, pl) {
           ? t('probe_degraded')
           : t('probe_fail')
 }
-// Token 列
 function loadTokCols(force) {
   const now = Date.now()
   if (!force && now - tokColAt < 60000) return
@@ -3518,7 +3455,6 @@ function tokForEngine(id) {
 function tokForTask(id) {
   return id ? tokNum(tokTasks.value[String(id)]) : '—'
 }
-// 资源曲线
 function loadResHistory() {
   const repo = currentRepo()
   const qp = ['range=' + encodeURIComponent(resRange.value)]
@@ -3619,12 +3555,10 @@ function renderResChart() {
     el.innerHTML = '<div class="ts t3" style="padding: 20px 0">' + t('ov.chart_failed') + '</div>'
   }
 }
-// watch resRt 变化重绘
 watch(resRt, function () {
   nextTick(renderResChart)
 })
 
-// ═══ 任务列表（inspect/tasks） ═══
 function loadTimeline() {
   timelineLoading.value = true
   timelineError.value = ''
@@ -3763,7 +3697,6 @@ function setDiagramRef(issueId, el) {
     }
   }
 }
-// Mermaid 动态加载 + 时序图渲染
 let mermaidEngine = null
 async function getMermaid() {
   if (!mermaidEngine) {
@@ -3828,7 +3761,6 @@ async function renderMermaidFor(issueId) {
     try {
       await mmd.parse(text)
     } catch (pe) {
-      /* parse 失败也尝试 render */
     }
     const result = await mmd.render(uid, text)
     box.innerHTML = result.svg || result
@@ -3840,7 +3772,6 @@ async function renderMermaidFor(issueId) {
     box.innerHTML += '<pre class="obv-mmderr">' + text.replace(/</g, '&lt;') + '</pre>'
   }
 }
-// ═══ 事件视图（inspect/events） ═══
 const eventSources = EVENT_SOURCES.map(([k, l]) => ({ k, l: t(l) }))
 const eventStates = EVENT_STATES.map(([k, l]) => ({ k, l: t(l) }))
 function pickEvSource(k) {
@@ -3945,7 +3876,6 @@ function loadEvents(append) {
       eventsData.value = { events: [] }
     })
 }
-// 软刷新（30s 一次，只攒新事件不打断阅读）
 function eventSoftRefresh() {
   const now = Date.now()
   if (now - evLastSoft < 30000) return
@@ -4099,7 +4029,6 @@ function eventDetailHtml(e) {
   return rows.length ? rows.join('') : '<span class="ts t3">' + t('no_data') + '</span>'
 }
 
-// ═══ 错误日志（inspect/errorlogs） ═══
 function loadLogs() {
   logsLoading.value = true
   logItems.value = []
@@ -4155,7 +4084,6 @@ function logLevelColor(level) {
   return level === 'ERROR' || level === 'CRITICAL' ? '#dc2828' : '#d49c0f'
 }
 
-// ═══ 插件观测（Issue #5516：/obs/plugin-calls summary + detail + coverage）═══
 const pgRange = ref('24h')
 const PG_RANGE_HOURS = { '24h': 24, '72h': 72, '7d': 168, '30d': 720 }
 const pgSummary = ref({})
@@ -4437,7 +4365,6 @@ function renderPgTrend() {
   }
 }
 
-// ═══ Token 卡（tasks Tab） ═══
 const tokCardHtml = computed(() => {
   const items = Object.keys(tokEngines.value).map(function (id) {
     return { id: id, total: tokEngines.value[id] }
@@ -4465,7 +4392,6 @@ const tokCardHtml = computed(() => {
   )
 })
 
-// ═══ 弹窗：任务日志 ═══
 function openTaskLogModal(taskId, info) {
   closeTaskLog()
   taskLog.open = true
@@ -4601,7 +4527,6 @@ function msgTypeColor(ty) {
   return MSG_COLOR[ty] || '#c2cad6'
 }
 
-// ═══ 弹窗：追踪时间线 ═══
 function openTimeline(traceOrTaskId) {
   traceModal.open = true
   traceModal.loading = true
@@ -4636,7 +4561,6 @@ function stepColor(ty) {
   return ty === 'error' ? '#dc2828' : ty === 'tool_use' ? '#5b9eff' : '#8d97a8'
 }
 
-// ═══ 弹窗：异常任务 ═══
 function openAnomaly() {
   anomalyModal.open = true
   loadAnomaly()
@@ -4674,7 +4598,6 @@ function anomalyIdStr(s) {
     : String(s.id || '').substring(0, 12)
 }
 
-// ═══ 弹窗：Session 列表 ═══
 function openSessionModal(rti) {
   sessionModal.open = true
   sessionModal.loading = true
@@ -4724,7 +4647,6 @@ function sessionStatusColor(st) {
   return SESSION_COLOR[st] || 'var(--a)'
 }
 
-// ═══ 弹窗：告警面板 ═══
 function openAlertPanel() {
   alertPanel.open = true
   refreshAlerts()
@@ -4865,7 +4787,6 @@ function testNotify() {
     })
 }
 
-// ═══ 总览 KPI 格式化 ═══
 const ovKpiSuccess = computed(() => {
   const k = ovKpis.value
   return k.success_rate === null || k.success_rate === undefined ? '—' : k.success_rate + '%'
@@ -4882,13 +4803,9 @@ const ovKpiEngines = computed(() => {
   return k.engines_total ? k.engines_online + ' / ' + k.engines_total : '—'
 })
 
-// ═══ 生命周期 ═══
 onMounted(function () {
   G.window._currentView = 'observability'
-  // Issue #2132 A3：可见性启停（后台停表、回前台立即刷一次）
   G.document.addEventListener('visibilitychange', _obsVisibilityHandler)
-  // [B3 深链] #observability/sandboxes?provider_id=<id> —— SandboxView「查看沙箱实例」入口
-  // Provider id 已从数字迁移到 UUID，不能再 parseInt，否则筛选被清成 0。
   let deepSbxProvider = ''
   let deepSbx = false
   if (props.initialSection && String(props.initialSection).split('?')[0] === 'sandboxes') {
@@ -4905,7 +4822,6 @@ onMounted(function () {
   section.value = sec
   tab.value = subTabs.value[0] || ''
   if (deepSbx) {
-    // 沙箱深链：进 devices + sandboxes 子 Tab，预置平台筛选（等价 legacy _sbxDeepTarget）
     tab.value = 'sandboxes'
     if (deepSbxProvider) {
       sbx.providerFilter = deepSbxProvider
@@ -4930,14 +4846,10 @@ onMounted(function () {
     else if (tab.value === 'tasks') loadTimeline()
   }
 })
-// ═══ 能效看板（Issue #1229：flow efficiency 10 段 + 下钻）═══
-// 数据源 /dashboard/efficiency/{board,daily,issues}；口径见
-// docs/weekly-10/efficiency-board-redesign-2026-11-09.md
 const effState = reactive({ weeks: 12, group: 'all', data: null, thresholdDays: 7 })
 const effLoading = ref(false)
 const effError = ref('')
 const effCharts = {}
-// 下钻弹窗：kind = 'daily'（某周每日拆解）| 'issues'（某桶 issue 列表）
 const effModal = reactive({ open: false, kind: '', title: '', sub: '' })
 const effDays = ref([])
 const effDaysLoading = ref(false)
@@ -4981,7 +4893,6 @@ const effCycleUnit = computed(() => {
   if (u === 'hours') return t('eff2.unit_h')
   return t('eff2.unit_m')
 })
-// ④ 完成火花柱：最近 6 周（点柱→该周每日拆解）
 const effLast6 = computed(() => {
   const tp = effData.value.throughput || {}
   const weeks = tp.weeks || []
@@ -4996,7 +4907,6 @@ const effLast6 = computed(() => {
     .slice(-6)
 })
 const effSparkMax = computed(() => Math.max(1, ...effLast6.value.map((b) => b.v)))
-// ⑨ 分组切换：客户端切 by_status，不重新请求
 const effGData = computed(() => {
   const td = effTd.value
   return effState.group === 'all' ? td : (td.by_status || {})[effState.group] || {}
@@ -5004,7 +4914,6 @@ const effGData = computed(() => {
 const effTriple = computed(() =>
   fmtTriple(effGData.value.p50_min, effGData.value.p90_min, effGData.value.p99_min)
 )
-// ⑧ 在办分布：整条 = 该人合计，蓝=未关闭、绿=已完成
 const effWipItems = computed(() => {
   const items = (effWip.value.items || []).map((i) => ({
     label: i.name,
@@ -5032,7 +4941,6 @@ function effBarRows(list) {
 const effAgingBars = computed(() => effBarRows(effAg.value.buckets || []))
 const effCycleBars = computed(() => effBarRows(effCt.value.buckets || []))
 const effDeliveryBars = computed(() => effBarRows(effGData.value.buckets || []))
-// 三个分位同单位（按 P90 量级定单位），避免「P50 11 秒 / P90 2.3 分钟」混排
 function fmtTriple(p50, p90, p99) {
   const vals = [p50, p90, p99].map(Number).filter((v) => isFinite(v))
   if (!vals.length) return ['—', '—', '—']
@@ -5179,13 +5087,11 @@ function effInitChart(name, option) {
 function renderEffChart() {
   const ch = effInitChart('effTp', effThroughputOption(effData.value.throughput || {}))
   if (!ch) return
-  // ⑥ 点击某周 → 该周每日拆解
   ch.on('click', (params) => {
     const full = ((effData.value.throughput || {}).week_labels_full || [])[params.dataIndex]
     if (full) openEffDaily(full)
   })
 }
-// ④/⑥ 下钻：某周 → 每日拆解
 function openEffDaily(weekLabel) {
   if (!effRepoParam()) return
   effModal.open = true
@@ -5256,7 +5162,6 @@ function renderEffDailyChart() {
     ],
   })
 }
-// ⑤⑦⑧ 下钻：某个桶 → 该桶 issue 列表（分页 + 懒加载缓存，翻回已看过的页不重取）
 function effIssKey(page, size) {
   return effIss.kind + '|' + effIss.bucket + '|' + page + '|' + size
 }
@@ -5307,7 +5212,7 @@ function loadEffIssPage() {
   API()
     .get(effIssUrl(effIss.page))
     .then((d) => {
-      if (reqId !== effIss.reqId) return // 快速翻页：丢弃过期响应
+      if (reqId !== effIss.reqId) return
       effIss.total = (d && d.total) || 0
       effIss.items = (d && d.items) || []
       effIssCache.set(key, effIss.items)
@@ -5414,7 +5319,6 @@ onBeforeUnmount(function () {
   border: none;
   padding: 0;
 }
-/* 大 Tab */
 .obv-bigtabs {
   display: flex;
   gap: 10px;
@@ -5454,7 +5358,6 @@ onBeforeUnmount(function () {
   opacity: 0.75;
   margin-top: 3px;
 }
-/* 子 Tab */
 .obv-subtabs {
   padding: 0 20px;
   border-bottom: 1px solid var(--b);
@@ -5462,7 +5365,6 @@ onBeforeUnmount(function () {
 .obv-content {
   padding: 20px;
 }
-/* 总览 */
 .obv-kpigrid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -5510,7 +5412,6 @@ onBeforeUnmount(function () {
 .obv-chart220 {
   height: 200px;
 }
-/* SLO */
 .obv-slowrap {
   padding: 10px 14px;
   margin-bottom: 12px;
@@ -5539,7 +5440,6 @@ onBeforeUnmount(function () {
 .obv-slotgt {
   font-size: 11px;
 }
-/* 告警横幅 */
 .obv-banner-ok {
   padding: 10px 14px;
   margin-bottom: 12px;
@@ -5565,7 +5465,6 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   padding: 4px 12px;
 }
-/* 设备分区 */
 .obv-sec {
   margin-bottom: 8px;
   margin-top: 16px;
@@ -5679,7 +5578,6 @@ onBeforeUnmount(function () {
   min-width: 50px;
   text-align: right;
 }
-/* Runtime 表 */
 .obv-rtfilter {
   display: flex;
   gap: 8px;
@@ -5710,7 +5608,6 @@ onBeforeUnmount(function () {
 .obv-rtrow {
   cursor: pointer;
 }
-/* Runtime 引擎表：圆点状态 + 等宽版本/设备，对齐原型引擎表 */
 .obv-eng {
   display: inline-flex;
   align-items: center;
@@ -5730,7 +5627,6 @@ onBeforeUnmount(function () {
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
-/* 分页 */
 .obv-pager {
   display: flex;
   align-items: center;
@@ -5752,7 +5648,6 @@ onBeforeUnmount(function () {
   font-size: 12px;
   background: var(--c);
 }
-/* 分页器（tiny-pager） */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -5939,10 +5834,6 @@ onBeforeUnmount(function () {
   border-color: #1d1d1f;
   box-shadow: none;
 }
-/* 资源曲线 */
-/* ── B3 沙箱实例列表 ── */
-/* 表单控件基线字色（2026-11-18）：这些输入框/下拉只设了背景，字色走 UA 默认黑，
-   暗色下等于深底黑字。统一钉到 --t，浅色不变（--t 浅色即 #1d1d1f）。 */
 .obv input,
 .obv select,
 .obv textarea {
@@ -5996,7 +5887,6 @@ onBeforeUnmount(function () {
 .obv-reschart {
   height: 200px;
 }
-/* 任务列表 */
 .obv-anomalybar {
   display: flex;
   align-items: center;
@@ -6089,7 +5979,6 @@ onBeforeUnmount(function () {
   padding: 6px 8px;
   border-bottom: 1px solid var(--hairline);
 }
-/* Token 卡 */
 .obv-tokcard {
   padding: 10px 14px;
   margin-bottom: 12px;
@@ -6101,11 +5990,9 @@ onBeforeUnmount(function () {
   margin-bottom: 8px;
   flex-wrap: wrap;
 }
-/* 事件视图 */
 .obv-evfilter {
   padding: 12px 14px;
 }
-/* Issue #476：失败空结果占比摘要条 */
 .obv-gap {
   display: flex;
   align-items: center;
@@ -6121,7 +6008,6 @@ onBeforeUnmount(function () {
 .obv-gap-t {
   font-weight: 600;
 }
-/* 事件视图：告警条 + 分段工具栏 + 表格 */
 .obv-evalert {
   padding: 8px 12px;
   border-radius: 4px;
@@ -6371,7 +6257,6 @@ onBeforeUnmount(function () {
   cursor: pointer;
   color: var(--a);
 }
-/* 错误日志 */
 .obv-logfilter {
   display: flex;
   align-items: center;
@@ -6443,7 +6328,6 @@ onBeforeUnmount(function () {
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   color: var(--t3);
 }
-/* 弹窗通用 */
 .rtv-modal-ov {
   position: fixed;
   inset: 0;
@@ -6512,7 +6396,6 @@ onBeforeUnmount(function () {
   flex: 1;
   padding: 14px 18px;
 }
-/* 任务时间线（弹窗内） */
 .obv-tlstages {
   display: flex;
   align-items: center;
@@ -6542,7 +6425,6 @@ onBeforeUnmount(function () {
   font-size: 10px;
   font-weight: 600;
 }
-/* 追踪时间线弹窗 */
 .obv-tracemeta {
   margin-bottom: 10px;
 }
@@ -6584,7 +6466,6 @@ onBeforeUnmount(function () {
   padding: 6px 0;
   max-height: 260px;
 }
-/* Session 弹窗 */
 .obv-sessiongrp {
   border: 1px solid var(--b);
   border-radius: 8px;
@@ -6603,7 +6484,6 @@ onBeforeUnmount(function () {
   padding: 8px 12px;
   border-top: 1px solid var(--b);
 }
-/* ═══ 能效看板（Issue #1229） ═══ */
 .eff-norepo {
   text-align: center;
   padding: 40px 0;
@@ -6897,7 +6777,6 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
 }
-/* 必须 flex:0 1 auto 并尊重内联 width，否则每行都会被拉满 */
 .eff-brow .eff-barwrap .eff-track {
   flex: 0 1 auto;
   display: flex;
@@ -6996,7 +6875,6 @@ onBeforeUnmount(function () {
   height: 220px;
   min-width: 0;
 }
-/* 弹窗 */
 .eff-mask {
   position: fixed;
   inset: 0;
@@ -7159,8 +7037,6 @@ onBeforeUnmount(function () {
 </style>
 
 <style>
-/* v-html 片段样式（非 scoped）：这些块由 JS 拼 HTML 注入，没有 data-v 属性，
-   写在 <style scoped> 里完全不生效 —— 这正是「健康结论 SLO 卡片竖排」的原因。 */
 .obv-slohead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .obv-slogrid { display: flex; gap: 10px; flex-wrap: wrap; }
 .obv-slocard { cursor: pointer; flex: 1 1 240px; min-width: 210px; padding: 4px 10px; border-radius: 10px; }
@@ -7178,9 +7054,6 @@ onBeforeUnmount(function () {
 </style>
 
 <style>
-/* 驾驶舱是数据密集页：卡片全部实心，不做玻璃/大投影。
- * 理由：canvas 每次重绘都会让上层的 backdrop-filter 重新采样，HiDPI 屏上直接掉帧；
- * 这里只保留 1px 内描边（视觉上仍是卡片，但合成成本接近普通表格页）。 */
 #pageContent .obv-shell .cd {
   background: var(--c) !important;
   -webkit-backdrop-filter: none !important;

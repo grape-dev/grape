@@ -1,13 +1,3 @@
-"""Issue #5108：A2A 派发 context 基准 sha 与 GRAPE_DELIVERY_SHA 对齐。
-
-回归现场：PR #39 在 A2A 排队期间 head 前进（477b9aa → 93e2800），context 文本仍写
-「以 477b9aa 为基准」，而交付 sha 已是 93e2800，QA 按 context 锚点连轮空跑。
-
-覆盖：
-- 派发时解析交付 sha 并原样透传 context（不按 head 改写正文）；
-- PR 查询失败时保留 context 并写「以 GRAPE_DELIVERY_SHA 为准」权威标注；
-- context_sha / delivery_sha（来源 + 生成/解析时点）落库并可在事件详情回显。
-"""
 from __future__ import annotations
 
 import json
@@ -16,7 +6,7 @@ from src.kernel.session_manager import db, db_lock
 
 REPO_KEY = "gitcode:owner/repo"
 OLD_SHA = "477b9aa"
-NEW_SHA = "93e2800" + "a" * 33  # 40 位交付 sha，与旧基准不同提交
+NEW_SHA = "93e2800" + "a" * 33
 
 
 def _resolver_stub(sha=NEW_SHA, ref="feat/issue-39", reason=""):

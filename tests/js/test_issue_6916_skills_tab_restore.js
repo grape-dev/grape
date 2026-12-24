@@ -1,17 +1,3 @@
-/*
- * Issue #6916 回归测试：标签页失焦恢复不得重置技能页
- *
- * 运行：node tests/js/test_issue_6916_skills_tab_restore.js
- *
- * 验证点：
- *   1. 技能视图（skills:<tab>）隐藏超过阈值后切回不触发 app.nav 重挂载——
- *      nav 只接受一级视图名，nav('skills') 会重建 SkillsView 并丢弃页签与草稿
- *   2. 非技能视图仍按原节奏重渲染（数据新鲜度不回退）
- *   3. 带二级标识的非技能视图（scene-market:official / plugins:<tab>）仍 nav 一级视图名，
- *      否则 nav 无匹配分支会停在加载态
- *   4. dashboard/chat 编辑态保护仍有效
- *   5. SkillsView 草稿快照/保存/回填与 watcher 的实际行为（整页刷新后文件名字段仍在）
- */
 
 const assert = require('assert');
 const path = require('path');
@@ -161,7 +147,6 @@ function setup() {
   const { dom, localStorage, listeners } = makeDom();
   const sessionStore = makeSessionStore();
   const clock = { t: 1000000 };
-  // 先隐藏，再前进 61s 后切回：命中 >60s 阈值
   const harness = loadApp(dom, localStorage, sessionStore, clock);
   return { dom, listeners, clock, harness };
 }
@@ -191,7 +176,6 @@ test('非技能视图仍按原节奏重渲染', () => {
   harness.window._currentView = 'dash';
   fireVisibility(dom, listeners, 'hidden', clock, 0);
   fireVisibility(dom, listeners, 'visible', clock, 61000);
-  // nav 包装先记账再执行；精简 DOM mock 在完整渲染中缺 API，只断言「发起了重渲染」
   try { runTimers(harness); } catch (e) {}
   assert.strictEqual(harness.navLog.length, 1, 'dash 应重渲染一次');
   assert.strictEqual(harness.navLog[0].view, 'dash');
@@ -238,7 +222,6 @@ test('插件市场二级标识 plugins:detail 仍 nav 一级视图名', () => {
     'nav 目标必须是已注册的一级视图名，实际: ' + JSON.stringify(harness.navLog));
 });
 
-// ── SkillsView 草稿保留：抽出真实函数在沙箱执行 ──
 const skillsSrc = fs.readFileSync(
   path.resolve(__dirname, '../../src/api/frontend/app/src/views/SkillsView.vue'),
   'utf8'

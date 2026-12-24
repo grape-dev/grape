@@ -1,10 +1,3 @@
-"""保留期：归档优先 + 分批 DELETE（默认 180 天，对齐等保 2.0 最低要求）。
-
-- 只删旧行，不改链：被删段之前的 prev_hash 指向已删末行，保留段仍可逐行自校验；
-- 删除前先把整批行（含哈希链）写入冷归档 JSONL；归档写失败则不删，避免数据丢失；
-- 分批 DELETE（默认 200/批），避免一次大删除长时间持锁；
-- 天数是运营口径，用 `GRAPE_AUDIT_RETENTION_DAYS` 覆盖，缺省 180。
-"""
 from __future__ import annotations
 
 import json
@@ -23,7 +16,6 @@ DEFAULT_RETENTION_DAYS = 180
 
 
 def retention_days(default: int = DEFAULT_RETENTION_DAYS) -> int:
-    """env 覆盖；非法/越界回落默认值（0 与负数视为非法）。"""
     raw = (os.environ.get(RETENTION_ENV) or "").strip()
     if not raw:
         return default
@@ -37,7 +29,6 @@ def retention_days(default: int = DEFAULT_RETENTION_DAYS) -> int:
 
 
 def cutoff_local(days: int) -> str:
-    """与 audit_logs.created_at 同格式（本地时间），保留 days 天。"""
     return time.strftime("%Y-%m-%d %H:%M:%S",
                          time.localtime(time.time() - days * 86400))
 
@@ -57,7 +48,6 @@ def default_archive_dir() -> str:
 
 
 def _archive_rows(archive_dir: str, columns: list[str], rows: list[Any]) -> str:
-    """整批追加归档（fsync 后返回）；失败抛异常，调用方不得删库行。"""
     os.makedirs(archive_dir, exist_ok=True)
     day = time.strftime("%Y%m%d")
     path = os.path.join(archive_dir, f"audit_archive_{day}.jsonl")
@@ -74,7 +64,6 @@ def cleanup(conn: Any, lock: Any = None, *, days: int | None = None,
             batch: int = RETENTION_BATCH_SIZE, dialect: str = "sqlite",
             on_error: Callable[[Exception], None] | None = None,
             archive_dir: str | None = None) -> dict:
-    """归档后按批删除过期审计行。返回 deleted/archived/days/cutoff/batches。"""
     from src.kernel.otel import feature_span
     from src.kernel.profiling import feature_profile
 

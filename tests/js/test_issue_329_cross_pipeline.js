@@ -1,12 +1,3 @@
-/*
- * Issue #329 — 跨流水线移交（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy issues.js；Vue 迁移后为 cross 模式弹窗 + doCrossPipelineSubmit。
- *   1. 目标场景下拉：去重（同 scene_id 只出现一次），来自 qa_history
- *   2. 提交前二次确认（cross_pipeline.confirm_message，含需求号与场景名）
- *   3. 提交 POST /issues/{id}/handoff {target_scene_id}；被拦截的 skipped 三态各有文案
- *   4. 成功 toast 带目标场景名
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

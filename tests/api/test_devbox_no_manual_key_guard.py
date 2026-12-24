@@ -1,20 +1,8 @@
-"""[P1-7] DevBox 个人/仓库凭据禁止手填 API Key（只能 AK/SK 换发）。
-
-不变式：
-- scope=user/personal/repo + platform=devbox + 非空 platform_api_key，且 Provider
-  没有 relay_key_id 换发档案 → 400，且在写任何 credential/Provider 之前拒绝；
-- 自动换发路径（devbox.py 带 relay_key_id 档案）不受影响；
-- global 由管理员配置 key → 允许；
-- Cube 等其它平台手填 key → 仍允许（回归）；
-- 自动 DevBox Provider（extra_config 含 relay_key_id）用 PUT 覆盖 api_key → 400，
-  DB 中 api_key_enc / relay 档案保持不变。
-"""
 import base64 as _b64
 import json
 import os
 import uuid
 
-# 测试用合成密钥（32 bytes，非真实 secret；同 tests/mgmt/test_devbox_credential_route.py）
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       _b64.urlsafe_b64encode(bytes(range(32))).decode())
 
@@ -24,8 +12,6 @@ from fastapi import HTTPException
 
 @pytest.fixture()
 def devbox_enabled():
-    """与 test_devbox_credential_platform_fields 同款保险网：清空显式下架环境变量，
-    reload registry，用例后还原。"""
     from src.domains.runtime.agents.sandbox import backends as _b
     orig = os.environ.get("GRAPESANDBOX_DISABLED_PLATFORMS")
     os.environ["GRAPESANDBOX_DISABLED_PLATFORMS"] = ""
@@ -99,7 +85,6 @@ def _cleanup(cred_id, name=""):
 
 @pytest.mark.parametrize("scope", ["user", "personal", "repo"])
 def test_personal_repo_manual_key_rejected_before_write(scope, devbox_enabled):
-    """user/personal/repo 手填 key → 400 且不落凭据/Provider。"""
     from src.domains.mgmt.routes.settings import create_runtime_credential
     name = f"p17-manual-{scope}-{uuid.uuid4().hex[:6]}"
     endpoint = f"https://p17-{uuid.uuid4().hex[:8]}.devbox.example.com"
@@ -118,7 +103,6 @@ def test_personal_repo_manual_key_rejected_before_write(scope, devbox_enabled):
 
 
 def test_auto_exchange_archive_still_allowed(devbox_enabled):
-    """devbox.py 自动换发路径（带 relay_key_id 档案）不受 400 影响。"""
     from src.domains.mgmt.routes.settings import create_runtime_credential
     user = _user()
     name = f"p17-auto-{uuid.uuid4().hex[:6]}"
@@ -140,7 +124,6 @@ def test_auto_exchange_archive_still_allowed(devbox_enabled):
 
 
 def test_global_provider_manual_key_by_admin_allowed(devbox_enabled):
-    """global 由 admin 配置 key → 允许（不在 personal/repo 守卫范围）。"""
     from src.domains.mgmt.routes.settings import create_runtime_credential
     admin = _admin()
     name = f"p17-global-{uuid.uuid4().hex[:6]}"
@@ -160,7 +143,6 @@ def test_global_provider_manual_key_by_admin_allowed(devbox_enabled):
 
 
 def test_cube_manual_key_still_allowed(devbox_enabled):
-    """Cube 手填 key 回归：不能把 DevBox 规则泛化到其它平台。"""
     from src.domains.mgmt.routes.settings import create_runtime_credential
     name = f"p17-cube-{uuid.uuid4().hex[:6]}"
     endpoint = "https://cube.example.com"
@@ -177,7 +159,6 @@ def test_cube_manual_key_still_allowed(devbox_enabled):
 
 
 def test_auto_devbox_provider_rejects_api_key_override(devbox_enabled):
-    """extra_config 含 relay_key_id 的 Provider：PUT api_key → 400，档案/密钥不变。"""
     from src.domains.mgmt.routes.settings import (
         create_runtime_credential, update_sandbox_provider)
     user = _user()
@@ -206,7 +187,6 @@ def test_auto_devbox_provider_rejects_api_key_override(devbox_enabled):
         assert after[1] == before[1], "api_key_enc must not be overwritten"
         assert json.loads(after[2] or "{}").get("relay_key_id") == "rk-keep"
 
-        # 表单留空（api_key=""）不得清空自动换发密钥：保留原值。
         out = update_sandbox_provider(
             str(before[0]),
             {"endpoint": endpoint, "api_key": "",

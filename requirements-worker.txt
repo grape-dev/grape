@@ -1,73 +1,20 @@
-# Grape worker-side dependencies - only what the worker execution chain needs
-#
-# worker execution chain (src/runtime/agent.py -> client.py -> executor.py -> opencode.py -> config.py)
-# uses the Python standard library + aiohttp. D85: the token-injection closure additionally
-# ships src/api/deps.py (top-level `from fastapi import ...`) and grape_account_db ->
-# src.persistence (SQLAlchemy ORM), so fastapi + SQLAlchemy are REQUIRED here; without them
-# the offline worker import chain breaks at deps.py (empty token, hot path).
-# grape CLI is installed offline with the package (wheels/grape-*.whl); its deps click/httpx are declared
-# here so the offline wheels cover them fully (Issue: _ensure_grape_cli_wheel --no-deps missed deps).
-# Note: binary wheels for the aiohttp chain are bundled for a platform matrix (linux x86_64 /
-# linux aarch64 / win_amd64, see src/kernel/worker_package.py WHEEL_PLATFORMS); pip matches the exact
-# platform via wheel tags on offline install, and the install script falls back to the online
-# mirror automatically on platform/python mismatch (see install-worker.sh/ps1).
-# Requires Python >= 3.10 (code uses X | None union syntax); recommended: build venv with python3.12:
-#   python3.12 -m venv .venv && .venv/bin/pip install -r requirements-worker.txt
 aiohttp>=3.9
 bcrypt>=4.0
 click>=8.0
-# D85: deps.py top-level imports fastapi; grape_account_db -> persistence needs SQLAlchemy.
 fastapi>=0.100
 httpx>=0.24
 SQLAlchemy>=2.0
-# [sandbox-migration] cloud_worker deps (kept in sync with pyproject [worker],
-# WORKER_DEPS, and both install scripts):
-# platform SDK + network proxy.
 cubesandbox>=0.7
 requests>=2.31
-# Issue #666 (M4): codegraph (project-info analysis engine) is an npm platform
-# binary package @colbymchenry/codegraph (self-contained node runtime + Rust core),
-# NOT a pip package -- hence not declared here. Worker-side preinstall goes through
-# scripts/install-codegraph.sh (shipped in package) or online npm install;
-# install-worker.sh then verifies `codegraph --version` (missing = warn only,
-# does not block registration).
-#
-# ASCII-only on purpose: this file ships inside the cross-platform worker package
-# and is parsed by pip on machines whose preferred locale may be non-UTF8 (e.g.
-# Chinese Windows GBK): pip's auto_decode falls back to the locale encoding and
-# dies on non-ASCII UTF-8 bytes (UnicodeDecodeError, 2026-11-07 real install
-# failure). Keep every line ASCII.
-# OpenTelemetry tracing (worker-side task spans / trace relay client). Pinned to a
-# compatible minor band: the otel python ecosystem ships breaking changes monthly.
 opentelemetry-sdk>=1.27,<2
 opentelemetry-exporter-otlp-proto-http>=1.27,<2
 
-# Issue #2092 / upstream #11: MANIFEST ships src/kernel/mysql_compat.py, which does a
-# module-level `import pymysql`, and the MySQL backend connection pool lazily does
-# `from dbutils.pooled_db import PooledDB`. Both must be declared here or the documented
-# worker install hits ModuleNotFoundError (server-side requirements.txt already has them).
 pymysql>=1.1
 DBUtils>=3.0
 prometheus_client>=0.20
-# Issue #2092: cryptography is required at runtime for MySQL 8
-# caching_sha2_password authentication (PyMySQL has no hard dependency on it);
-# also backs credential decryption on the worker task path. Keep in sync with
-# pyproject [worker] extra and worker_package.WORKER_DEPS (both already declare it).
 cryptography>=42
 
-# Issue #3874: engine_model.py prefers pyyaml for hermes config.yaml; without it the
-# worker falls back to a parser that cannot handle sequences. Declare pyyaml so the
-# bundled wheels (incl. win_amd64) cover it and Windows worker onboard works offline.
 pyyaml>=6.0
-# Issue #6203: websockets stays out of this manifest on purpose -- the worker
-# chain uses stdlib + aiohttp only (no bundled websockets wheel). The mgmt IM
-# runtime pins websockets>=12.0,<15 in requirements.txt / pyproject.toml.
 
-# MR !3138 A9 顺手项：chat-file 落 xlsx 需 openpyxl（test capture xlsx bytes 依赖），
-# 与 pyyaml 同理声明版本下限，避免离线打包缺轮子。
 openpyxl>=3.1
-# Issue #5329: QA workstation runs `make lint` (scripts/check_f811.py F811 gate) in the
-# worker venv; without ruff the gate is permanently red in the QA environment. Preinstall
-# ruff with the worker deps. Version band mirrors pyproject [dev]/[worker]: the F811
-# baseline is tied to the ruff rule version, so keep it pinned (ruff>=0.6,<0.18).
 ruff>=0.6,<0.18

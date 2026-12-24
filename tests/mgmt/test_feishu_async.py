@@ -1,9 +1,3 @@
-"""飞书异步封装单元测试（src/domains/runtime/im/feishu_async.py）。
-
-覆盖：seen 消息去重持久化、BotState/BotMetrics/BotContext、GitCode 协作者拉取、
-WS 消息解析（parse_ws_message / _parse_event）、ack 帧构造、BotManager 编排。
-网络（aiohttp/lark）与 WS 连接用 mock，不触真实飞书。
-"""
 
 import asyncio
 
@@ -35,10 +29,10 @@ class TestSeenMsgIds:
         app = _app_id()
         try:
             assert ss.check_and_mark_seen(app, "msg-1") is True
-            assert ss.check_and_mark_seen(app, "msg-1") is False  # 幂等
+            assert ss.check_and_mark_seen(app, "msg-1") is False
             assert ss.check_and_mark_seen(app, "msg-2") is True
             assert ss.flush_seen_msg_ids(app) == 2
-            ss._reset_for_tests(app)  # 模拟重启：清内存态后再从 DB 装载
+            ss._reset_for_tests(app)
             loaded = ss.load_seen_ids(app)
             assert set(loaded) == {"msg-1", "msg-2"}
         finally:
@@ -221,7 +215,7 @@ class TestBotManager:
         assert "app1" in bm.get_all_bots()
         asyncio.run(bm.remove_bot("app1"))
         assert bm.get_bot("app1") is None
-        asyncio.run(bm.remove_bot("app1"))  # 幂等
+        asyncio.run(bm.remove_bot("app1"))
 
     def test_add_duplicate_returns_existing(self):
         bm = fa.BotManager()
@@ -402,7 +396,6 @@ class TestFeishuAsyncHttp:
             assert asyncio.run(api.send_card_to_user(_ctx(), "ou1", "card")) == "mid"
 
     def test_send_card_to_user_with_actions(self):
-        """feishu-notification-card-quick-actions-design.md：actions 参数追加 action 元素。"""
         api, sess = _api_with_session()
         sess.post.return_value = _HttpCtx(_FakeResp({"data": {"message_id": "mid"}}))
         actions = [{"tag": "button", "text": {"tag": "plain_text", "content": "go"},
@@ -426,7 +419,6 @@ class TestFeishuAsyncHttp:
         assert all(el.get("tag") != "action" for el in card["elements"])
 
     def test_send_card_to_user_template_fields_note(self):
-        """通知卡格式优化：header 模板色 + 结构化字段 + 底部时间戳。"""
         api, sess = _api_with_session()
         sess.post.return_value = _HttpCtx(_FakeResp({"data": {"message_id": "mid"}}))
         fields = [{"is_short": True, "text": {"tag": "lark_md", "content": "**📦 仓库**\nowner/repo"}}]
@@ -511,10 +503,8 @@ class TestFeishuAsyncHttp:
             assert asyncio.run(api.get_user_name(_ctx(), "")) == ""
 
 class TestWsPermanentFailure:
-    """永久失效 Bot 自动停用（feishu_async.py _WS_PERMANENT_ERROR_CODES）。"""
 
     def test_permanent_codes_trigger_disable(self):
-        """10002/10014/10003 永久错误码 → _disable_bot 写入 DB is_active=0"""
         from src.kernel.session_manager import db, db_lock
         app_id = "cli_test_perm_" + str(int(time.time()))
         try:
@@ -523,7 +513,6 @@ class TestWsPermanentFailure:
                 c.execute("INSERT OR REPLACE INTO global_im_bot_config (bot_app_id, bot_type, is_active) VALUES (?,?,?)",
                           (app_id, "chat_bot", 1))
                 db.commit()
-            # 直接测试 _disable_bot
             asyncio.run(fa._disable_bot(app_id))
             with db_lock:
                 c = db.cursor()
@@ -535,7 +524,6 @@ class TestWsPermanentFailure:
                 db.commit()
 
     def test_permanent_codes_in_constant(self):
-        """_WS_PERMANENT_ERROR_CODES 包含 10002/10014/10003，不包含 0/-1（正常/网络错误）"""
         codes = fa.FeishuAsync._WS_PERMANENT_ERROR_CODES
         assert 10002 in codes
         assert 10014 in codes
@@ -544,7 +532,6 @@ class TestWsPermanentFailure:
         assert -1 not in codes
 
     def test_ws_endpoint_returns_error_code(self):
-        """get_ws_endpoint 失败时返回 (url, error_code)，非 0 错误码"""
         api, sess = _api_with_session()
         sess.post.return_value = _HttpCtx(_FakeResp({"code": 10014}))
         ctx = _ctx()
@@ -554,9 +541,9 @@ class TestWsPermanentFailure:
         assert "endpoint api error" in ctx.metrics.last_error
         sess.get.assert_not_called()
 
-from src.domains.runtime.im import seen_store as ss  # 旧 IM 下线 M1：seen 去重持久化迁到中立模块
+from src.domains.runtime.im import seen_store as ss
 
-from src.domains.runtime.im.adapters.feishu import wire as fw  # M1：WS 帧/事件解析辅助迁到适配器侧
+from src.domains.runtime.im.adapters.feishu import wire as fw
 
 """飞书异步封装单元测试（src/domains/runtime/im/feishu_async.py）。
 

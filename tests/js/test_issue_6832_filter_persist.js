@@ -1,11 +1,3 @@
-/**
- * Issue #6832：需求中心筛选条件（状态/创建人）按仓库持久化回归（Vue 版）。
- *
- * IssuesView.vue 为单文件组件，沿用 #1740 的源码级断言口径：持久化键与恢复校验、
- * 写入点、视图切换不清空、摘要/清除 UI、zh/en 语言包键与 i18n 缓存版本。
- *
- * 运行：node tests/js/test_issue_6832_filter_persist.js
- */
 'use strict'
 
 const test = require('node:test')

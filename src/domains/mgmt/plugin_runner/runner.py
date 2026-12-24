@@ -1,9 +1,3 @@
-"""PluginRunner：插件调用统一入口（路由 + 凭据注入 + 墙钟超时 + JSONL 审计）。
-
-凭据链路（D6/方案口径）：明文仅在 run() 调用瞬间由调用方/凭据库 provider 提供，
-经内存进入注入位（env/query/header/argv）直达目标 API；
-任何被审计/结果回传的文本先经 redact() 掩码，明文不进日志/审计/LLM 对话。
-"""
 import json
 import time
 from dataclasses import dataclass
@@ -36,7 +30,7 @@ class CallResult:
     command: str
     adapter_id: str | None
     transport: str | None
-    outcome: str  # ok | error | timeout
+    outcome: str
     exit_code: int | None = None
     output: str | None = None
     error: str | None = None
@@ -45,7 +39,6 @@ class CallResult:
 
 @dataclass
 class _CallContext:
-    """单次调用的参数束（run → dispatch → adapter 间传递，替代成串散参）。"""
 
     cmd_name: str
     adapter: dict
@@ -55,10 +48,6 @@ class _CallContext:
 
 
 class PluginRunner:
-    """以 manifest 驱动的薄 Runner：command -> adapter -> 执行。
-
-    manifest 接受 dict 或 plugin.json 路径；结构合法性由 A1 L0 校验器把关。
-    """
 
     def __init__(
         self,
@@ -83,7 +72,6 @@ class PluginRunner:
         )
         self.audit = JsonlAuditWriter(audit_path) if audit_path else None
 
-    # ---- 公开入口 -------------------------------------------------------
     def run(
         self,
         command: str,
@@ -151,13 +139,7 @@ class PluginRunner:
             )
         return result
 
-    # ---- 路由 / 凭据 -----------------------------------------------------
     def _engine_channels(self, channels) -> list:
-        """D7 引擎门禁：过滤调用引擎不兼容的通道；全不兼容时按主通道显式拒绝。
-
-        引擎兼容性是清单级强声明（不做动态回落）：门禁失败按原语义拒绝，
-        而非回落到下一个通道。
-        """
         if not self.engine:
             return channels
         compatible = [a for a in channels if not self._engine_blocked(a)]
@@ -175,7 +157,6 @@ class PluginRunner:
         return bool(self.engine and engines and self.engine not in engines)
 
     def _resolve_credential(self, adapter, credentials, secrets):
-        """解析 adapter.auth 声明的凭据；required 缺失即拒绝，明文仅存内存。"""
         auth = adapter.get("auth")
         if not auth:
             return None, None
@@ -190,14 +171,11 @@ class PluginRunner:
         secrets.append(secret)
         return secret, auth
 
-    # ---- 分发 -----------------------------------------------------------
     def _attempt(self, cmd, adapter, params, credentials, timeout, secrets) -> CallResult:
-        """单通道尝试：凭据按通道解析（各通道可声明不同凭据/注入位）+ 分发。"""
         secret, auth = self._resolve_credential(adapter, credentials, secrets)
         return self._dispatch(cmd, adapter, params, secret, timeout, secrets)
 
     def _fallback_auditor(self, command: str, secrets):
-        """回落审计回调：每次回落一行（通道 / 回落目标 / 原因 / 耗时）。"""
         if not self.audit:
             return None
 
@@ -290,7 +268,6 @@ class PluginRunner:
             elif inject == "query":
                 query = build_query(adapter["auth"], ctx.secret)
             elif inject == "env":
-                # GET 无子进程环境，env 注入位按 query 语义落地（凭据名作参数名）
                 query = build_query(adapter["auth"], ctx.secret)
             else:
                 raise PluginRunnerError(
@@ -311,11 +288,6 @@ class PluginRunner:
         }
 
     def _script_call(self, ctx: "_CallContext") -> dict:
-        """script adapter：子进程执行签名脚本 → 产物（签名 params/headers）交 call_http。
-
-        script 型是内建第五型通道（#1311 裁决）：签名逻辑进插件自带脚本
-        （路径白名单限插件目录内），产物复用既有传输与审计体系。
-        """
         adapter = ctx.adapter
         inject_env = {}
         if adapter.get("auth") and ctx.secret is not None:
@@ -329,7 +301,6 @@ class PluginRunner:
             raise PluginRunnerError(
                 "script transport 需要插件目录（plugin_dir）以解析脚本白名单"
             )
-        # 提前解析一次：加载后被篡改的越目录路径在此拒绝（白名单双重把关）
         resolve_script_path(adapter.get("script"), self.plugin_dir)
         exit_code, out, err = call_script(
             adapter,
@@ -353,7 +324,6 @@ class PluginRunner:
             raise TransportError(f"script 产物非法 JSON: {e}") from e
         if not isinstance(artifact, dict):
             raise TransportError("script 产物须为 JSON 对象（含 params/headers）")
-        # 产物交传输通道（via=http）：签名 params/headers 并入 http 调用
         status, body, error = call_http(
             {"url": adapter["url"]},
             artifact.get("params") or {},
@@ -419,7 +389,6 @@ class PluginRunner:
             "error": error,
         }
 
-    # transport -> 处理函数（dict 分发，替代 if 链）
     _DISPATCH = {
         "cli": _cli_call,
         "http": _http_call,
@@ -428,7 +397,6 @@ class PluginRunner:
         "script": _script_call,
     }
 
-    # ---- 审计 -----------------------------------------------------------
     def _write_audit(self, record: dict, secrets) -> None:
         self.audit.append(record, secrets=secrets)
 

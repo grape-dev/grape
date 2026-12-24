@@ -1,13 +1,3 @@
-/*
- * Issue #4917 — 引擎角色标签「无修改权限置灰」前端行为回归。
- *
- * 行为：
- *   1) canEditTags(rt) 只认服务端 can_edit_tags === true，字段缺失/非布尔按无权限；
- *   2) edTagDisabled(tg) 在无权限时对所有角色返回 true（置灰）；
- *   3) 有权限时保持原场景过滤口径（场景外的非豁免角色仍不可勾）；
- *   4) saveEngineTags 入口在无权限时直接返回，不发 PUT /tags；
- *   5) 保存按钮 / label 容器禁用态与提示词条双包同步。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

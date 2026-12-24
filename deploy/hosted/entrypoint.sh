@@ -1,20 +1,6 @@
 #!/usr/bin/env bash
-# Grape · 托管平台启动引导（幂等；平台环境变量是唯一事实来源）
-#
-# 做四件事，全部可重复执行：
-#   1) JWT_SECRET     - 卷上没有就生成一次并落盘（否则每次重部署换密钥，所有人被踢下线）
-#   2) 对外基址       - SERVER_BASE_URL > PUBLIC_DOMAIN > 平台注入的域名（RAILWAY_PUBLIC_DOMAIN 是示例，
-#                       其他平台提供 PUBLIC_DOMAIN / SERVER_BASE_URL 效果相同）
-#   3) 项目模板       - configs/project-templates.json 与 examples/ 不入库，启动时按需从模板仓同步
-#   4) 引擎模型配置   - 用 LLM_* 变量生成 $HOME/.config/opencode/opencode.json
-# 然后交回原始 CMD。
 set -eu
 
-# 托管引导默认惰性：1 = 总是执行，0 = 从不，未设置 = 自动探测。
-# 自动探测只看「平台信号」（平台注入的域名 / PUBLIC_DOMAIN / SERVER_BASE_URL），
-# **不看 LLM_API_KEY**：自建用户为了跑任务必然要设 LLM_API_KEY，若据此判定托管，
-# 会改写自建环境的 HOME、configs/server-config.json 与引擎配置（见 deploy/README 说明）。
-# 托管平台若只提供模型 key、不注入域名，请显式设 GRAPE_HOSTED_BOOTSTRAP=1。
 HOSTED="${GRAPE_HOSTED_BOOTSTRAP:-auto}"
 if [ "$HOSTED" = "auto" ]; then
   if [ -n "${RAILWAY_PUBLIC_DOMAIN:-}" ] || [ -n "${RAILWAY_ENVIRONMENT_NAME:-}" ] \
@@ -30,23 +16,12 @@ if [ "$HOSTED" != "1" ]; then
   exec "$@"
 fi
 
-# 极简环境（env -i、部分 distroless）可能没有 HOME，兜底给一个可写路径，避免 set -u 直接崩。
 : "${HOME:=/root}"; export HOME
 
-# 挂了持久卷时把引擎家目录放到卷上，模型配置才能跨重部署存活；没有卷则不动 HOME。
 if [ -d /app/data ]; then
   export HOME="${GRAPE_ENGINE_HOME:-/app/data/engine-home}"
 fi
 
-# 角色分流（C5 灰度阶段一）：worker 执行容器对 /app/configs 是只读挂载，任何写 configs 的
-# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，非法值直接报错——
-# 静默继续会把只读冲突推迟到运行期才暴露。missing 归属单容器入口（见 DEFAULT_ROLE）。
-# 四服务 compose/systemd 显式声明 server|event|worker|insight。
-#
-# 单容器入口 = deploy/Dockerfile 的 main:app：它同时承载 mgmt/event/insight 全部路由，
-# 不属于四进程任一角色，但必须照常写 configs（server-config.json/模板/种子），否则模板页与
-# OAuth 回调起不来。`single` 只是托管引导的写盘口径，不改 main:app 的域/DDL/契约归属：
-# 它在 kernel 的域判定里判不出域（与未设角色一致），openapi_merge 仍按 legacy 合并四进程契约。
 DEFAULT_ROLE="single"
 ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi
@@ -57,24 +32,17 @@ case "$ROLE" in
     exit 1 ;;
 esac
 export GRAPE_PROCESS_ROLE="$ROLE"
-# worker 只读 configs → 跳过一切 configs 写盘；其余角色照旧。
 if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
 
 DATA="${DEVOPS_DATA_DIR:-/app/data}"
-# 写盘目录可注入，仅为让分流可被测试隔离；生产默认即 /app/configs、/app/examples。
 CONFIGS="${GRAPE_CONFIGS_DIR:-/app/configs}"
 EXAMPLES="${GRAPE_EXAMPLES_DIR:-/app/examples}"
 mkdir -p "$DATA" "$HOME/.config/opencode"
 if [ "$WRITES_CONFIGS" = "1" ]; then mkdir -p "$CONFIGS"; fi
 
-# ---------- 0) 引擎/设备身份：跨重部署必须稳定 ----------
-# Identity derivation lives in deploy/hosted/engine-identity.sh (sourceable + testable).
-# The helper is COPYed to /usr/local/bin alongside this entrypoint (see deploy/Dockerfile),
-# so dirname "$0" reliably resolves to the same directory.
 . "$(dirname "$0")/engine-identity.sh"
 derive_engine_identity
 
-# ---------- 1) JWT_SECRET ----------
 if [ -z "${JWT_SECRET:-}" ]; then
   if [ -f "$DATA/.jwt_secret" ]; then
     JWT_SECRET=$(cat "$DATA/.jwt_secret")
@@ -89,8 +57,6 @@ if [ -z "${JWT_SECRET:-}" ]; then
   echo "[entrypoint] JWT_SECRET <- ${JWT_SRC}"
 fi
 
-# ---------- 2) 对外基址 ----------
-# configs/ 被 .dockerignore 排除，运行时生成；优先级 SERVER_BASE_URL > PUBLIC_DOMAIN > 平台注入域名。
 BASE_URL=""
 BASE_SRC=""
 if [ -n "${SERVER_BASE_URL:-}" ]; then
@@ -101,7 +67,6 @@ elif [ -n "${RAILWAY_PUBLIC_DOMAIN:-}" ]; then
   BASE_URL="https://${RAILWAY_PUBLIC_DOMAIN}"; BASE_SRC="RAILWAY_PUBLIC_DOMAIN"
 fi
 if [ -n "$BASE_URL" ]; then
-  # webhook 路由随 git 主机不同（GitCode 是 /webhook/gitcode），其他主机可覆盖。
   WEBHOOK_PATH="${WEBHOOK_PATH:-/webhook/gitcode}"
   if [ "$WRITES_CONFIGS" = "1" ]; then
     printf '{"server_base_url":"%s","webhook_url":"%s%s"}\n' \
@@ -116,10 +81,6 @@ else
   echo "[entrypoint] WARN: neither SERVER_BASE_URL nor PUBLIC_DOMAIN / RAILWAY_PUBLIC_DOMAIN is available - server-config.json not written; OAuth callbacks will point at localhost:3000" >&2
 fi
 
-# ---------- 3) 项目模板（幂等） ----------
-# configs/project-templates.json 与 examples/<模板>/ 都不入库，缺了 UI 模板页就是空的。
-# 同步路径按优先级：脚本（git clone，需要 git）> 显式 TEMPLATES_TARBALL_URL > GitHub codeload 推导。
-# 模板仓地址可配置：TEMPLATES_REPO（任意 git 托管）/ TEMPLATES_REF（分支或 tag）。
 if [ "$WRITES_CONFIGS" != "1" ]; then
   echo "[entrypoint] worker role: skip template sync (configs is read-only)"
 elif [ ! -s "$CONFIGS/project-templates.json" ] \
@@ -130,7 +91,6 @@ elif [ ! -s "$CONFIGS/project-templates.json" ] \
   echo "[entrypoint] templates missing -> syncing from ${TPL_REPO}@${TPL_REF}"
   TPL_DONE=0
 
-  # 3a) 首选：仓库自带同步脚本（git clone，脚本会把模板铺进 examples/ 与 configs/）
   if command -v git >/dev/null 2>&1 && [ -f /app/scripts/sync_templates.sh ] \
      && timeout "${TEMPLATES_SYNC_TIMEOUT:-120}" env GIT_TERMINAL_PROMPT=0 \
           TEMPLATES_REPO="$TPL_REPO" TEMPLATES_REF="$TPL_REF" bash /app/scripts/sync_templates.sh; then
@@ -138,15 +98,11 @@ elif [ ! -s "$CONFIGS/project-templates.json" ] \
     TPL_DONE=1
   fi
 
-  # 3b) 兜底一：显式归档地址（内网镜像、自建 GitLab、无 git 环境都能用）
   if [ "$TPL_DONE" != "1" ] && [ -n "${TEMPLATES_TARBALL_URL:-}" ]; then
     TPL_STAGE=$(mktemp -d)
     if curl -fsSL --retry 1 --max-time 90 "$TEMPLATES_TARBALL_URL" -o "$TPL_STAGE/t.tgz" \
        && tar xzf "$TPL_STAGE/t.tgz" -C "$TPL_STAGE"; then
       TPL_SRC=$(find "$TPL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -1)
-      # 守卫：归档没有顶层目录时 $TPL_SRC 为空，`for d in "$TPL_SRC"/*/` 会退化成遍历系统根目录
-      # （/bin、/etc、/proc…），对每个根目录执行 rm -rf + cp -a，最坏是 cp /proc 失败后在 set -e 下
-      # 中断启动、或把 /app 递归拷进 /app/examples/app。为空就直接跳过。
       if [ -z "${TPL_SRC:-}" ]; then
         echo "[entrypoint] WARN: archive has no top-level directory; skipping template sync" >&2
       else
@@ -167,7 +123,6 @@ elif [ ! -s "$CONFIGS/project-templates.json" ] \
     rm -rf "$TPL_STAGE"
   fi
 
-  # 3c) 兜底二：GitHub 主机可按 codeload 归档推导（GitCode 无归档端点，不猜 URL）
   if [ "$TPL_DONE" != "1" ]; then
     case "$TPL_REPO" in
       *github.com*)
@@ -177,7 +132,6 @@ elif [ ! -s "$CONFIGS/project-templates.json" ] \
         if curl -fsSL --retry 1 --max-time 90 "$TPL_TB" -o "$TPL_STAGE/t.tgz" \
            && tar xzf "$TPL_STAGE/t.tgz" -C "$TPL_STAGE"; then
           TPL_SRC=$(find "$TPL_STAGE" -mindepth 1 -maxdepth 1 -type d | head -1)
-          # 同 3b 的守卫：$TPL_SRC 为空时不能进入复制循环（否则遍历 /*/ 并误删误拷）。
           if [ -z "${TPL_SRC:-}" ]; then
             echo "[entrypoint] WARN: archive has no top-level directory; skipping template sync" >&2
           else
@@ -208,16 +162,8 @@ else
   echo "[entrypoint] templates present (skip sync)"
 fi
 
-# ---------- 3b) 官方配置种子（agent 类型 / pipelines / …） ----------
-# configs/*.json 默认被 .dockerignore 排除，镜像里可能一个都没有；缺 agent-description.json 时
-# agent_type 表无法播种，Agents 页会全部 404（"Agent 类型未配置: vod"）。
-# 这里按并集清单兜底：新老两代用到的种子文件都覆盖，缺哪个拉哪个，多拉的文件在镜像里无害。
 CFG_BASE="${GRAPE_CONFIG_RAW_BASE:-https://raw.githubusercontent.com/grape-dev/grape/main/configs}"
 SEEDS="agent-description.json agent-skill-mapping.json default-scene.json engine-selection.json pipelines.json credential-filter.json onboarding-templates.json scene-precheck.json"
-# 刻意不含 global-bot-token.json：它是 .gitignore 忽略的运行时 bot token，不是种子；
-# 从远端下载也不成立（raw 基址同样取不到被 gitignore 的文件），应用侧对缺失已有兜底。
-# 先探一次源是否可达（8s）：不可达就整体跳过，避免在受限网络里 9 个文件各等 15s 拖住启动。
-# 镜像里已按 .dockerignore 白名单带了种子，这里只是缺文件时的兜底。
 if [ "$WRITES_CONFIGS" != "1" ]; then
   echo "[entrypoint] worker role: skip config seed download (configs is read-only)"
 else
@@ -244,17 +190,10 @@ else
   fi
 fi
 
-# ---------- 4) 引擎模型配置 ----------
-# 为什么不用顶层 providers 写法：opencode 1.18.x/1.19.x 只认经典 provider.<id> 块，
-# npm 必须是 @ai-sdk/openai-compatible，且 baseURL 放在 options 里；
-# 用 providers + package + 顶层 baseURL 会得到 "Provider not found" / "Failed to initialize provider"。
 if [ -n "${LLM_API_KEY:-}" ]; then
   CFG="$HOME/.config/opencode/opencode.json"
   mkdir -p "$(dirname "$CFG")"
   PID="${LLM_PROVIDER_ID:-custom}"
-  # Provider 预设：只给 LLM_PROVIDER + LLM_API_KEY 就能用。全部是 OpenAI 兼容协议；
-  # 其他厂商留空 LLM_PROVIDER 并填 LLM_BASE_URL。
-  # 没有 /models 端点的厂商打标记，跳过注定失败的探测调用并要求显式 LLM_MODEL。
   NO_MODEL_LIST=0
   case "${LLM_PROVIDER:-}" in
     openai)     DEF_BASE="https://api.openai.com/v1" ;;
@@ -301,14 +240,6 @@ def _write_status(payload):
     except Exception as _e:  # 状态文件写不出不应影响启动
         print(f"[entrypoint] WARN: cannot write engine status file {path}: {_e}", file=sys.stderr)
 
-# LLM_MODEL 可能是 `<provider-id>/<model-id>` 或裸 `<model-id>`：只有前缀**恰好等于 provider id**
-# 时才剥离。模型 id 自身可能带斜杠（OpenRouter 的 `anthropic/claude-sonnet-4.5`），
-# 无条件 split 会把第一段吃掉，得到非法 id —— 实测表现为启动成功、任务阶段才 404。
-# 只剥「恰好等于 provider id」的前缀。不再维护「已知厂商名」白名单去剥首段：
-# 那张名单会让 `anthropic/claude-sonnet-4.5` 在 LLM_PROVIDER_ID 缺省（custom）时照样被
-# 切成 `claude-sonnet-4.5`，而 `google/gemini-2.5-pro` 却保留首段 —— 同为厂商前缀口径
-# 不一致，正是本改动要消除的「启动成功、任务阶段 404」。需要旧写法的部署者把
-# LLM_PROVIDER_ID 设为对应 provider 名即可（此时上面 startswith 分支命中）。
 if mid.startswith(pid + "/"):
     mid = mid[len(pid) + 1:]
 
@@ -320,7 +251,6 @@ def add(m):
 
 add(mid)
 
-# 端点若暴露 /models，把返回的模型全部登记，部署者可在 Agent 设置里切换，而不是被钉死一个。
 no_list = os.environ.get("LLM_NO_MODEL_LIST") == "1"
 disc_err = ""
 if base and not no_list:
@@ -334,7 +264,6 @@ if base and not no_list:
         for item in (data.get("data") or []):
             add(item.get("id"))
     except Exception as e:
-        # 分类报错：把「填错哪一半」直接说出来，而不是只打异常名。
         kind = type(e).__name__
         detail = str(e)
         code = getattr(e, "code", None)
@@ -374,7 +303,6 @@ if not models:
     })
     sys.exit(0)
 
-# 没给模型时优先选主流通用模型，而不是字母序第一个（聚合端点动辄几百个模型，顺序无意义）
 PREFERRED = [
     "claude-sonnet-4-5", "claude-sonnet-4", "claude-3-7-sonnet",
     "gpt-5", "gpt-4.1", "gemini-2.5-pro", "deepseek-chat", "deepseek-v3",
@@ -411,8 +339,6 @@ with open(cfg_path, "w", encoding="utf-8") as f:
 _write_status({
     "configured": True, "provider": pid, "base_url": base,
     "models": len(models), "default_model": default_model,
-    # 显式给了 LLM_MODEL 时 models 非空，探测失败不会走到上面的 configured:false 分支；
-    # 把探测结论一并写入，避免「key/URL 填错但 /api/health 报已配置、无错误」的失真。
     "probe_ok": not disc_err,
     "error": disc_err,
 })
@@ -425,10 +351,6 @@ else
   echo "[entrypoint] LLM_API_KEY not provided: skipping engine config; tasks will report \"no available engine\"" >&2
 fi
 
-# ---------- 4.5) 跨库视图体检（只检查、不修复）----------
-# 迁移在应用 import 期执行，启动前无法正确处理"本次发布新增的列/表"，
-# 因此这里只体检并显式告警；真正的修复请在重启前跑 scripts/deploy-after-migrate.sh
-# （顺序：迁移 → 修复 → 复核 → 重启）。
 if [ -n "${DEVOPS_DB_HOST:-}" ] && [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] \
    && [ -f scripts/domain_view_freshness.py ]; then
   _vf_args=(--check --skip-if-unavailable)
@@ -438,5 +360,4 @@ if [ -n "${DEVOPS_DB_HOST:-}" ] && [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] \
     || echo "[entrypoint] WARN: 跨域视图存在漂移（见上）；请在重启前执行 scripts/deploy-after-migrate.sh" >&2
 fi
 
-# ---------- 5) 交回原始 CMD ----------
 exec "$@"

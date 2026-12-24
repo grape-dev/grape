@@ -1,12 +1,3 @@
-/*
- * Issue #1477 — API Key 时间显示（本地时区、人类可读）
- *
- * 2026-11-11 修复：后端 list_api_keys 返回 normalize_event_time() = UTC ISO（带 +00:00），
- * AccountView 原来直接原样渲染，用户会看到 2026-11-08T07:33:07+00:00。本次改为本地格式化。
- *   1. AccountView 用 fmtKeyTime 渲染 created_at / last_used_at
- *   2. fmtKeyTime 走 G.fmtLocalTime（本地时区），空值给 —
- *   3. 后端仍以 normalize_event_time 归一（UTC ISO），前端负责本地化（职责边界）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

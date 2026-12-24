@@ -1,21 +1,3 @@
-"""worker_core：唯一 Worker 队列 + 唯一事件表 + Provider/Worker 绑定（202612230004）。
-
-收敛口径（docs/design/global-workers.md §10.22）：
-
-- 唯一队列 ``grape_t_sandbox_worker_jobs``：probe / scan / cleanup / validate_cred /
-  check_template / kill_sandbox / observe / health 全类型共用
-  ``job_type``；scan 台账的计数列（``scan_total``…``scan_updated``）与租约列
-  ``locked_until`` 并入；``source_table``/``legacy_id`` 记录历史行来源，
-  唯一索引 ``uq_worker_jobs_legacy`` 保证回填幂等（重跑不重行）。
-- 唯一事件表 ``grape_t_sandbox_worker_job_events``（由 ``probe_job_events`` 迁名）。
-- ``grape_t_sandbox_provider_workers`` 保留绑定事实，并落 Worker 能力声明三列
-  （``worker_version`` / ``supported_job_types`` / ``capabilities_updated_at``）。
-- 限速不建表：``probe_claim_rate`` 的语义由 worker_jobs 上
-  ``(claim_credential_id, claimed_at)`` 纯派生（见索引 idx_worker_jobs_claimed_at）。
-
-本迁移 kind=backfill：建表/补列/建索引 + 旧表数据幂等回填 + 后置一致性校验。
-旧表只在数据校验一致后由 202612230008 备份并 DROP；本迁移对旧表只读。
-"""
 from __future__ import annotations
 
 WORKER_JOBS = "grape_t_sandbox_worker_jobs"
@@ -44,8 +26,6 @@ CREATE TABLE IF NOT EXISTS {PROVIDER_WORKERS} (
 )
 """
 
-# 能力声明三列：与 db_setup 的 provider_workers DDL 逐列一致（cappersist2 同步落地，
-# 合并时以 db_setup 为准核对；此处负责存量库补列，避免两处 DDL 漂移）。
 PROVIDER_WORKER_CAPABILITY_COLUMNS = (
     ("worker_version", "VARCHAR(64) DEFAULT ''"),
     ("supported_job_types", "TEXT DEFAULT '[]'"),
@@ -119,7 +99,6 @@ WORKER_JOB_COLUMNS = (
 SCAN_COUNT_COLUMNS = tuple(
     (name, ddl) for name, ddl in WORKER_JOB_COLUMNS if name.startswith("scan_"))
 
-# binding_repair 也 ensure 一次（spec B4「scan 租约」），常量只在这里定义，避免两处漂移。
 LEASE_COLUMNS = (("locked_until", "VARCHAR(64) DEFAULT ''"),)
 
 _WORKER_EVENTS_DDL = f"""
@@ -147,7 +126,6 @@ INDEXES = (
     ("idx_worker_jobs_type_status", WORKER_JOBS,
      f"CREATE INDEX IF NOT EXISTS idx_worker_jobs_type_status "
      f"ON {WORKER_JOBS}(job_type, status, created_at)"),
-    # 纯派生限速：COUNT(*) WHERE claim_credential_id=? AND claimed_at>cutoff
     ("idx_worker_jobs_claimed_at", WORKER_JOBS,
      f"CREATE INDEX IF NOT EXISTS idx_worker_jobs_claimed_at "
      f"ON {WORKER_JOBS}(claim_credential_id, claimed_at)"),
@@ -195,7 +173,6 @@ def _table_exists(c, table: str) -> bool:
 
 
 def ensure_worker_core_schema(conn=None) -> None:
-    """幂等建表/补列/建索引（worker_jobs / worker_job_events / provider_workers）。"""
     from src.kernel.ddl_safety import ensure_column
     from src.kernel.session_manager import db, db_lock
 
@@ -208,7 +185,6 @@ def ensure_worker_core_schema(conn=None) -> None:
             ensure_column(c, PROVIDER_WORKERS, col, ddl, allow_copy=True, strict=True)
         c.execute(_WORKER_JOBS_DDL)
         for col, ddl in WORKER_JOB_COLUMNS:
-            # TEXT 列带 DEFAULT 在 MySQL 只能走表达式/剥默认，allow_copy 放行 COPY 兜底
             ensure_column(c, WORKER_JOBS, col, ddl,
                           allow_copy=col in ("payload_json", "source_table", "legacy_id"))
         c.execute(_WORKER_EVENTS_DDL)
@@ -223,7 +199,6 @@ def _index_names(cursor, table: str) -> set:
 
 
 def verify_worker_core_schema(conn=None) -> None:
-    """post_check：三表列齐 + 索引在位（缺一不盖章）。"""
     from src.kernel.session_manager import db
 
     conn = conn if conn is not None else db
@@ -263,7 +238,6 @@ def _count(c, sql: str, params: tuple = ()) -> int:
 
 
 def _copy_rows(c, legacy: str, columns: str, select_exprs: str) -> dict:
-    """旧表行 → worker_jobs（按 source_table/legacy_id 幂等）；id 冲突时换新 uid。"""
     from src.kernel.sandbox_uid import new_row_uid
 
     c.execute(
@@ -360,7 +334,6 @@ def _backfill_events(c) -> dict:
 
 
 def converge_legacy_job_data(conn=None) -> dict:
-    """幂等回填：scan/probe 旧队列 → worker_jobs，probe 事件 → worker_job_events。"""
     from src.kernel.session_manager import db, db_lock
 
     conn = conn if conn is not None else db
@@ -399,7 +372,6 @@ def _parity(c, legacy: str) -> list:
 
 
 def verify_legacy_job_data(conn=None) -> list:
-    """数据一致性校验（计数/状态/计数列/事件 id）；返回问题清单，不 raise。"""
     from src.kernel.session_manager import db
 
     conn = conn if conn is not None else db
@@ -444,7 +416,6 @@ def verify_legacy_job_data(conn=None) -> list:
 
 
 def converge_worker_core(conn=None) -> dict:
-    """建表/补列/索引 → 幂等回填 → 后置校验（不一致即 raise，不盖章）。"""
     ensure_worker_core_schema(conn)
     report = converge_legacy_job_data(conn)
     verify_worker_core_schema(conn)

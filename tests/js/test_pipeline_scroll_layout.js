@@ -1,11 +1,3 @@
-/*
- * Issue #221 — 流水线页面问题列表滚动条布局（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy pipeline.js 并断言注入 CSS；Vue 迁移后为 scoped 样式。
- *   1. 列表容器有独立滚动（overflow-y: auto），不撑开整页
- *   2. 搜索栏/表头与滚动区分离（搜索栏不在滚动容器内）
- *   3. 滚动容器的 overflow 不与外层 overflow:hidden 打架
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

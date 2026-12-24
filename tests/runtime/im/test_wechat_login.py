@@ -1,4 +1,3 @@
-"""微信扫码绑定状态机测试（Issue #1728 M1）——wait→scaned→need_verifycode→confirmed。"""
 import asyncio
 
 from src.domains.runtime.im.adapters.wechat.login import (
@@ -98,7 +97,7 @@ def test_refresh_limit_stops_after_three():
     login_id = asyncio.run(manager.start())["login_id"]
     for _ in range(3):
         asyncio.run(manager.status(login_id))
-    assert client.qr_calls == 4  # 初始 + 3 次刷新
+    assert client.qr_calls == 4
     result = asyncio.run(manager.status(login_id))
     assert result["status"] == STATUS_EXPIRED
 

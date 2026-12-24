@@ -1,11 +1,3 @@
-/*
- * Issue #293 — 会话列表标题显示优化（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后收敛为 convTitle/convMeta + 模板。
- *   1. convTitle 剥离 Issue 前缀后展示标题；无标题回退 conversation.default_title
- *   2. convMeta 展示 #issueN · 时间（无 issue 号时只给时间）
- *   3. 模板消费 convTitle/convMeta（不在模板里重复拼装）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

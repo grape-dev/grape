@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# phase-7-final-report.sh — 最终报告
-# 合并 Phase 0~6 的所有 JSON，输出结构化报告（markdown + JSON）。
-# 报告结构：先总结（TL;DR）→ 详细报告（per-phase，含该 phase 产生的用例和执行结果）→ 附件。
-# 同 Phase 4 一样，产物写到 <skill>-test-files/reports/report-<ts>/。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,7 +8,6 @@ source "$SCRIPT_DIR/lib/chain-verify.sh"
 PHASE_NUM=7
 PHASE_NAME="final-report"
 
-# Parse args: getopts for -s/-o, pre-filter --skills/--output (getopts can't handle --long)
 SKILLS_LIST=""
 SKILL_PATHS=()
 OUTPUT_DIR=""
@@ -49,10 +44,8 @@ header "Phase ${PHASE_NUM}: 最终报告"
 ts=$(timestamp)
 start_ts=$(date +%s)
 
-# Verify all phases exist
 check_phase_deps "${SKILL_PATHS[0]}" 7 || exit 1
 
-# Default report dir is the test-files-dir/reports if --output not set
 if [ -z "${OUTPUT_DIR:-}" ]; then
   REPORT_DIR="$(reports_dir "${SKILL_PATHS[0]}")/report-$(date +%Y%m%d-%H%M%S)"
 else
@@ -61,7 +54,6 @@ fi
 ensure_test_files_dir "${SKILL_PATHS[0]}" > /dev/null
 mkdir -p "$REPORT_DIR"
 
-# Build the consolidated report
 p7_py_tmp=$(mktemp)
 cat > "$p7_py_tmp" << 'PYREPORT'
 import json, os, sys
@@ -71,13 +63,11 @@ skill_paths = sys.argv[1:]
 skills_list = os.environ.get('SKILLS_LIST', '').split(',')
 report_dir = os.environ.get('REPORT_DIR', '.')
 
-# Phase JSONs live in <skill>-test-files/phases/, not in the skill dir
 def _phases_dir(skill_dir):
     parent = os.path.dirname(skill_dir)
     name = os.path.basename(skill_dir)
     return os.path.join(parent, f"{name}-test-files", "phases")
 
-# Load all phase JSONs
 PHASE_NAMES = {
     0: ('install-check', 'Install Check'),
     1: ('skill-analysis', 'Feature Extraction'),
@@ -98,7 +88,6 @@ def load_phase(sp, p):
     except Exception:
         return None
 
-# Build detail for each phase
 def build_phase_0(pd):
     """Phase 0: install-check → directory integrity + install/uninstall/reinstall"""
     if not pd: return None
@@ -203,7 +192,6 @@ PHASE_BUILDERS = {
     6: build_phase_6,
 }
 
-# Aggregate per skill
 all_skills = []
 
 def _phase_reason(p, summ, detail):
@@ -239,7 +227,6 @@ def _phase_reason(p, summ, detail):
         fb = detail.get('doc_checks', {}).get('forbidden_files', [])
         if fb:
             parts.append(f"含禁用文件(.bak/.template): {', '.join(fb[:3])}")
-        # phase-1 partial 的常见根因: 命令/触发词提取为空
         if detail.get('commands_count', 0) == 0:
             parts.append('未提取到任何命令')
         if detail.get('triggers_count', 0) == 0:
@@ -263,7 +250,6 @@ for sp in skill_paths:
         meta = pd.get('execution_meta', {})
         summ = pd.get('summary', {})
         detail = PHASE_BUILDERS[p](pd)
-        # Build per-phase one-line summary
         if p == 0:
             ds = detail or {}
             chk = ds.get('directory_integrity', {}).get('checks', {})
@@ -300,7 +286,6 @@ for sp in skill_paths:
         phases_summary.append({
             'phase': p, 'name': name_en, 'verdict': summ.get('verdict', 'unknown'),
             'duration_s': meta.get('duration_s', 0), 'summary': one_line,
-            # #62-008: 非 pass 时给出具体原因(fail_checks / warn_checks)
             'reason': _phase_reason(p, summ, detail),
         })
         phases_detail[str(p)] = detail
@@ -311,7 +296,6 @@ for sp in skill_paths:
         'phases_detail': phases_detail,
     })
 
-# Build top-level summary
 def verdict_icon(v):
     return {'pass': '✅', 'fail': '❌', 'partial': '⚠️', 'dryrun': '🧪', 'skipped': '⏭️', 'downgraded': '🔄', 'missing': '⛔'}.get(v, '?')
 
@@ -331,12 +315,8 @@ for skill in all_skills:
         elif v == 'dryrun': phases_dryrun += 1
         elif v == 'skipped': phases_skipped += 1
         elif v == 'missing': phases_missing += 1
-        # #62-011: 统计 phase 级问题(fail_checks)。
-        # 排除 phase 1/4 — 它们的 fail/missing_refs/doc_gap 已在 detail 级计数,
-        # 避免重复计数(审查反馈)。
         if v in ('partial', 'fail') and ps.get('reason') and ps['phase'] not in (1, 4):
             total_issues += 1
-    # Aggregate from phase 3 + phase 4 detail
     p3 = skill['phases_detail'].get('3')
     p4 = skill['phases_detail'].get('4')
     p1 = skill['phases_detail'].get('1')
@@ -353,13 +333,11 @@ for skill in all_skills:
         total_dryrun += st.get('dryrun', 0)
         total_manual += len(p4.get('manual_test_items', []))
         total_resources += len(p4.get('all_resources_changed', []))
-        # #62-011: 用例级失败 + 文档缺口计入问题数
         total_issues += st.get('fail', 0)
         total_issues += len(p4.get('doc_gap_issues', []))
     if p1:
         total_issues += len(p1.get('doc_checks', {}).get('missing_refs', []))
 
-# Compute overall verdict
 if phases_fail > 0 or total_error > 0:
     overall_verdict = 'fail'
 elif phases_partial > 0 or total_fail > 0 or phases_missing > 0:
@@ -369,11 +347,6 @@ elif phases_dryrun > 0:
 
 pass_rate = round(total_pass / total_cases * 100, 1) if total_cases > 0 else 0
 
-# Adjusted pass rate: factors in issues found beyond test case failures
-# (phase-level issues, doc gaps, missing refs). Test case failures are
-# already reflected in pass_rate, so only deduct for non-test-case issues
-# to avoid double-counting. 5 points deducted per non-test-case issue.
-# (TESTER-ISSUE-011: pass_rate should not be 100% when issues are found)
 non_test_issues = max(0, total_issues - total_fail)
 adjusted_pass_rate = max(0.0, round(pass_rate - non_test_issues * 5, 1))
 
@@ -401,9 +374,7 @@ summary = {
     'issues_found': total_issues,
 }
 
-# Auto-generate key findings
 findings = []
-# Phase 0
 for skill in all_skills:
     p0 = skill['phases_detail'].get('0')
     if p0:
@@ -414,7 +385,6 @@ for skill in all_skills:
         else:
             ok = sum(1 for v in di.get('checks', {}).values() if v)
             findings.append(f"✅ {skill['name']}: 4 项目录硬要求全部通过 ({ok}/4)")
-# Phase 1
 for skill in all_skills:
     p1 = skill['phases_detail'].get('1')
     if p1:
@@ -425,7 +395,6 @@ for skill in all_skills:
             findings.append(f"⚠️ {skill['name']}: 含写操作命令 (Phase 4 需要 ALLOW_WRITES=1)")
         else:
             findings.append(f"✅ {skill['name']}: 纯只读, 提取 {n_cmd} 条命令 / {n_trig} 个触发词")
-# Phase 4
 for skill in all_skills:
     p4 = skill['phases_detail'].get('4')
     if p4:
@@ -444,7 +413,6 @@ env_info = {
     'python_version': sys.version.split()[0] if sys.version else '',
 }
 
-# ===== Build JSON =====
 result_json = {
     'test_id': test_id,
     'generated_at': datetime.now().isoformat(),
@@ -455,7 +423,6 @@ result_json = {
     'report_dir': report_dir,
 }
 
-# ===== Build Markdown =====
 md = []
 md.append(f"# Huawei Cloud Skill Test Report\n")
 md.append(f"**Test ID:** `{test_id}`  ")
@@ -463,7 +430,6 @@ md.append(f"**Generated:** {datetime.now().isoformat()}  ")
 md.append(f"**Skills:** {', '.join(s['name'] for s in all_skills)}  ")
 md.append(f"**Report dir:** `{report_dir}`  \n")
 
-# === Section 1: Summary ===
 md.append("## 📊 Summary (TL;DR)\n")
 md.append(f"**Overall Verdict: {summary['verdict_label']}**\n")
 md.append("| Metric | Value |")
@@ -475,7 +441,6 @@ md.append(f"| Issues Found | {summary.get('issues_found', 0)} (phase 检查失�
 md.append(f"| Manual Items | {summary['manual_items_count']} (need real business data) |")
 md.append(f"| Cloud Resources Changed | {summary['cloud_resources_changed']} (Phase 4 only) |\n")
 
-# Skills Tested list — 列出本次测试涉及的所有 skill 及其角色
 if all_skills:
     md.append("**Skills Tested:**\n")
     md.append("| # | Skill | Path |")
@@ -490,7 +455,6 @@ if findings:
         md.append(f"- {f}")
     md.append("")
 
-# === Section 2: Per-Phase Detail ===
 md.append("## 📋 Phase-by-Phase Detail\n")
 for skill in all_skills:
     md.append(f"### Skill: `{skill['name']}`\n")
@@ -503,7 +467,6 @@ for skill in all_skills:
         md.append(f"#### Phase {p} — {name_zh} (`{name_en}`)")
         md.append(f"**Verdict:** {icon} {ps['verdict']}  |  **Duration:** {ps['duration_s']}s")
         md.append(f"**Summary:** {ps['summary']}\n")
-        # #62-008: 非 pass 时呈现具体原因
         if ps.get('reason'):
             md.append(f"> ⚠️ **原因:** {ps['reason']}\n")
 
@@ -512,7 +475,6 @@ for skill in all_skills:
             md.append(f"_此 phase 未运行 (chain 缺失或未触发)_\n")
             continue
 
-        # Per-phase content
         if p == 0:
             di = detail.get('directory_integrity', {})
             checks = di.get('checks', {})
@@ -606,26 +568,22 @@ for skill in all_skills:
                     dur = r.get('duration_s', 0)
                     err = r.get('error') or r.get('output_snippet') or r.get('manual_test_hint', '')
                     if err:
-                        # Strip ANSI codes
                         import re
                         err = re.sub(r'\x1b\[[0-9;]*m', '', err)
                         err = err.replace('\n', ' ')[:120]
                     md.append(f"| {r.get('tc_id', '?')} | {icon} {s} | {dur}s | {err} |")
                 md.append("")
 
-            # Categorize failures
             fails = [r for r in results if r.get('status') == 'fail']
             warns = [r for r in results if r.get('status') == 'warn']
             if fails:
                 md.append(f"**Failures ({len(fails)}) — 需要修 SKILL.md / templates/test-defaults.json:**\n")
-                # Group by error pattern
                 from collections import Counter
                 err_patterns = Counter()
                 for f in fails:
                     err = f.get('error') or ''
                     import re
                     err = re.sub(r'\x1b\[[0-9;]*m', '', err)
-                    # Extract key error phrase
                     m = re.search(r'\[USE_ERROR\]([^[\n]*)', err)
                     if m:
                         phrase = m.group(1).strip()[:60]
@@ -715,7 +673,6 @@ for skill in all_skills:
             md.append(f"**Final state:** {state.get('final_state_summary', 'N/A')}\n")
             md.append(f"**Cleanup:** verdict={cleanup.get('verdict', '?')}, cleaned={cleanup.get('resources_cleaned', 0)}, failed={cleanup.get('resources_failed', 0)}, manual={len(cleanup.get('manual_required', []))}\n")
 
-# === Section 3: Attachments ===
 md.append("## 📎 Attachments\n")
 for skill in all_skills:
     sn = skill['name']
@@ -726,12 +683,10 @@ for skill in all_skills:
     md.append(f"- Reports history: `{tfd}/reports/`")
     md.append("")
 
-# Write JSON
 json_path = os.path.join(report_dir, 'test-report.json')
 with open(json_path, 'w', encoding='utf-8') as f:
     json.dump(result_json, f, indent=2, ensure_ascii=False)
 
-# Write Markdown
 md_path = os.path.join(report_dir, 'test-report.md')
 with open(md_path, 'w', encoding='utf-8') as f:
     f.write('\n'.join(md))
@@ -751,7 +706,6 @@ REPORT_DIR="$REPORT_DIR" \
   python3 "$p7_py_tmp" "${SKILL_PATHS[@]}" 2>&1
 rm -f "$p7_py_tmp"
 
-# Write Phase 7 summary (links to the full report)
 output_file="$(phases_dir "${SKILL_PATHS[0]}")/phase-${PHASE_NUM}-summary.json"
 p7_tmp=$(mktemp)
 cat > "$p7_tmp" <<EOF

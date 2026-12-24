@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-# =============================================================================
-# new-version2 回滚脚本（服务端执行）
-#
-# 用法：
-#   bash rollback.sh code <commit|branch>   # 代码回滚到指定提交/分支（本地已存在即可，无需 fetch）
-#   bash rollback.sh db   <backup-file.db>  # 仅数据库回滚（旧结构备份，见注意事项）
-#   bash rollback.sh db-list                # 列出可用数据库备份
-#   bash rollback.sh all  <backup-file.db> [commit|branch]
-#                                           # 一键回滚：数据库 + 代码 同时还原（推荐）
-#   bash rollback.sh mode  direct|queue_remote
-#                                           # 仅切回执行模式（不碰代码/数据库）
-#
-# ⚠️ 重要注意事项：
-#   1. 数据库与代码必须【同时】回滚（用 `all`），否则：
-#      - 只还原旧 DB + 新代码 → 服务启动时 init_database() 会再次迁移 → DB 回滚无效
-#      - 只回退代码 + 新 DB   → 旧代码查 backend_agents 等旧表/旧列 → 运行报错
-#   2. 本脚本不做 `git fetch`：生产机 origin 为 HTTPS 且无凭证（git fetch 会因
-#      "could not read Username" 失败，见 2026-08-08 部署教训）。回滚目标必须是
-#      本地已有的提交/分支（如 main）。若需拉取远端新提交，改用 deploy 流程注入 token。
-#   3. 回滚前若已跑远端 worker，先停 grape-runtime，避免新旧协议混跑。
-#   4. 数据库回滚会丢失备份之后的新数据，谨慎执行。
-# =============================================================================
 set -euo pipefail
 
 APP_DIR="/opt/grape"
@@ -36,16 +14,13 @@ if [ -z "$CMD" ]; then
   exit 1
 fi
 
-# ---- 工具函数 ----
 
-# 校验备份文件存在
 require_backup() {
   if [ -z "$ARG" ] || [ ! -f "$ARG" ]; then
     echo "❌ 备份文件不存在: ${ARG:-（空）}"; exit 1
   fi
 }
 
-# 校验回滚目标提交/分支在本地存在（不 fetch，见注意 2）
 require_local_ref() {
   local ref="${1:-}"
   if [ -z "$ref" ]; then
@@ -58,12 +33,10 @@ require_local_ref() {
   fi
 }
 
-# 停止服务（容忍失败）
 stop_service() {
   systemctl stop grape 2>/dev/null || true
 }
 
-# 启动服务
 start_service() {
   systemctl start grape
   echo "服务已重启。"
@@ -104,7 +77,6 @@ case "$CMD" in
 
   all)
     require_backup
-    # 默认回滚到 main（部署前生产机所在分支）
     local_ref="${ARG2:-main}"
     require_local_ref "$local_ref"
     echo "=== 一键回滚：数据库 + 代码（$local_ref）==="
@@ -112,11 +84,9 @@ case "$CMD" in
     cp -a "$DB" "$BACKUP_DIR/sessions-pre-rollback-${TS}.db"
     echo "已保存当前现场 -> $BACKUP_DIR/sessions-pre-rollback-${TS}.db"
     stop_service
-    # 1) 还原数据库（旧结构备份）
     cp -a "$ARG" "$DB"
     rm -f "$DB-wal" "$DB-shm"
     echo "已还原数据库: $ARG"
-    # 2) 回退代码
     git -C "$APP_DIR" checkout "$local_ref"
     echo "已回退代码: $(git -C "$APP_DIR" log --oneline -1)"
     start_service

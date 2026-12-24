@@ -1,9 +1,3 @@
-"""Prompt policy counters: process-local snapshot keys used by the worker heartbeat.
-
-worker 进程没有 /metrics、也不一定带 prometheus_client，累计量由
-``policy_metrics.heartbeat_snapshot()`` 随心跳 payload 上报（控制面只忽略未知字段，
-不再落库/导出节点序列）。
-"""
 from __future__ import annotations
 
 

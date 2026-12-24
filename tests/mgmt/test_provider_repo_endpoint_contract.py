@@ -1,18 +1,3 @@
-"""收敛后的 admin / settings 组合契约测试（真实应用库）。
-
-目的不是重复既有 P1-4/P2-6 用例的语义断言，而是钉住**收敛本身**：Provider 读/写改经
-``provider_credential_ref`` 之后，admin 管理面与 settings 用户面在同一份数据上仍然
-给出同一结论（primary 映射优先、悬空标记待修复、普通用户面不泄露数字凭据 id），
-且列表字段/分页结构不变。
-
-覆盖：
-  · mapping-only Provider（旧列 0、映射有 primary）：admin 面 primary_credential_id /
-    worker 行、settings 面 credential_name / credential_ref_state、configs 面
-    runtime_credential_id / provider_uid，以及两个可见性函数；
-  · 悬空 Provider（映射指向已删凭据）：admin 待修复桶 + orphan worker、settings 面
-    missing 且不返回数字 id、configs 面 missing；
-  · 列表分页结构（page/page_size/total）与可见性过滤仍然生效。
-"""
 import json
 import uuid
 from datetime import datetime, timezone
@@ -92,23 +77,19 @@ def _cleanup(provider_ids=(), credential_ids=()):
 
 
 def _provider_view(rows, pid):
-    """按 provider_id / id 取唯一行；缺失返回 None（断言点显式失败）。"""
     return next((r for r in rows if str(r.get("provider_id") or r.get("id")) == pid), None)
 
 
 def test_mapping_only_provider_agrees_across_admin_and_settings():
-    """旧列 0 + primary 映射：两个面解析到同一凭据，字段/状态一致。"""
     pid = f"prv-{uuid.uuid4().hex[:12]}"
     _mk_provider(pid, runtime_credential_id=0)
     cid, cname = _mk_credential(owner="repo-owner", scope="global")
     _bind(pid, cid, "primary")
     user = {"id": 7, "username": "repo-owner", "token_type": "user"}
     try:
-        # 单一事实源：三个入口同一结果。
         assert repo.resolve_provider_credential_id(pid) == cid
         assert st._sb_provider_credential_id(pid) == cid
 
-        # admin 面（provider_inventory_rows + provider_worker_rows 经仓库读取）。
         inv = sp.admin_list_sandbox_inventory(admin=ADMIN)
         prow = _provider_view(inv["providers"], pid)
         assert prow is not None, pid
@@ -119,17 +100,14 @@ def test_mapping_only_provider_agrees_across_admin_and_settings():
         assert worker["credential_ref_state"] == "ok"
         assert worker["orphan"] is False
 
-        # settings 用户面（provider_list_rows + cred brief 合并）。
         out = st.list_sandbox_providers(page=1, page_size=200, user=user)
         srow = _provider_view(out["providers"], pid)
         assert srow is not None, pid
         assert srow["credential_ref_state"] == "ok"
         assert srow["credential_name"] == cname
-        # 普通用户面不返回数字凭据 id（P2-6 口径不变）。
         assert srow["runtime_credential_id"] == 0
         assert srow["scope"] == "global"
 
-        # settings configs 面（provider_config_rows dict 化 + provider_uid 探列）。
         cfgs = st.list_provider_configs(user=ADMIN)["configs"]
         crow = _provider_view(cfgs, pid)
         assert crow is not None, pid
@@ -137,8 +115,6 @@ def test_mapping_only_provider_agrees_across_admin_and_settings():
         assert crow["credential_ref_state"] == "ok"
         assert crow.get("provider_uid")
 
-        # 可见性语义未变：global 凭据 Provider 对登录用户只读可见；
-        # 管理面（configs / owner 判定）仍只认凭据 owner。
         assert st._provider_visible_to_user(pid, user) is True
         assert st._provider_config_owner_visible(pid, user) is True
         other = {"id": 8, "username": "someone-else", "token_type": "user"}
@@ -149,14 +125,12 @@ def test_mapping_only_provider_agrees_across_admin_and_settings():
 
 
 def test_dangling_provider_keeps_repair_bucket_and_hides_numeric_id():
-    """悬空映射：admin 待修复桶不变；settings 面 missing 且不泄露数字 id。"""
     dangling = 987654321
     pid = f"prv-{uuid.uuid4().hex[:12]}"
     _mk_provider(pid, runtime_credential_id=0)
     _bind(pid, dangling, "primary")
     plain = {"id": 7, "username": "plain-user", "token_type": "user"}
     try:
-        # admin 面：悬空 Provider 必须留在待修复桶（否则后台无清理入口）。
         inv = sp.admin_list_sandbox_inventory(admin=ADMIN)
         prow = _provider_view(inv["providers"], pid)
         assert prow is not None, "悬空 Provider 从管理台消失"
@@ -166,9 +140,8 @@ def test_dangling_provider_keeps_repair_bucket_and_hides_numeric_id():
         assert worker["worker_state"] == "missing"
         assert worker["worker_available"] is False
         assert worker["orphan"] is True
-        assert worker["name"] == ""  # 不合成 credential-<id> 假名
+        assert worker["name"] == ""
 
-        # settings 面：missing + 数字 id 归零，响应体里不出现悬空 id。
         out = st.list_sandbox_providers(page=1, page_size=200, user=plain)
         srow = _provider_view(out["providers"], pid)
         assert srow is not None, "悬空 Provider 从用户面消失（应由平台级过滤承接）"
@@ -181,7 +154,6 @@ def test_dangling_provider_keeps_repair_bucket_and_hides_numeric_id():
         assert crow is not None, pid
         assert crow["credential_ref_state"] == "missing"
 
-        # 仓库层：悬空映射仍被如实读出（不猜、不伪造），由上层标 missing。
         assert repo.resolve_provider_credential_id(pid) == dangling
         from src.kernel.bulk_read import reader
         with reader() as c:
@@ -192,7 +164,6 @@ def test_dangling_provider_keeps_repair_bucket_and_hides_numeric_id():
 
 
 def test_settings_provider_list_paging_structure_unchanged():
-    """分页结构（total/page/page_size/providers）与过滤仍按旧口径。"""
     res = st.list_sandbox_providers(page=1, page_size=1,
                                     user={"id": 1, "username": "x", "token_type": "admin"})
     assert set(res) == {"providers", "total", "page", "page_size"}

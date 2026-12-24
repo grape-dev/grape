@@ -1,9 +1,3 @@
-"""下派详情回归：Issue 详情必须带 repo_key/org_id。
-
-背景：组织下派卡片依赖 `detailView.org_id` 与 `issue_number` 去查
-`/api/orgs/{org}/dispatches`；深链/直达详情只拿详情接口，缺 org_id 时
-前端会静默不加载下派详情，表现为“看不到下派的仓库和 Issue”。
-"""
 from __future__ import annotations
 
 import os

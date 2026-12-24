@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""runtime_credentials 缺 cred_type / platform 的回归（生产 1054）。
-
-沙箱移植让凭据生成写这两列，但 schema_ddl 与迁移都没补，
-旧库生成凭据报 (1054, "Unknown column 'cred_type' in 'field list'")。
-"""
 import sqlite3
 
 _LEGACY_DDL = """
@@ -49,7 +43,6 @@ def test_migration_adds_cred_type_and_platform(monkeypatch):
 
     cols = _cols(conn)
     assert "cred_type" in cols and "platform" in cols
-    # 存量行按默认值落位
     row = conn.execute(
         "SELECT cred_type, platform FROM runtime_credentials WHERE name='old'").fetchone()
     assert row == ("worker", "")
@@ -62,7 +55,7 @@ def test_migration_is_idempotent(monkeypatch):
     monkeypatch.setattr(db_setup, "db_lock", __import__("contextlib").nullcontext())
     conn = _legacy_conn()
     db_setup._fn_runtime_cred_type_platform(conn=conn)
-    db_setup._fn_runtime_cred_type_platform(conn=conn)   # 二次执行不得报错
+    db_setup._fn_runtime_cred_type_platform(conn=conn)
     assert {"cred_type", "platform"} <= _cols(conn)
 
 
@@ -76,10 +69,6 @@ def test_fresh_schema_declares_both_columns():
 
 
 def test_migration_raises_instead_of_stamping_when_ensure_column_fails(monkeypatch):
-    """C1 回归：_ensure_column 失败必须抛给执行器（不盖章、下次启动重试）。
-
-    历史事故同型：fn 吞异常 → 版本被钉死 → 列永不补齐 → 线上 1054 永久化。
-    """
     import contextlib
 
     import pytest as _pytest
@@ -100,7 +89,6 @@ def test_migration_raises_instead_of_stamping_when_ensure_column_fails(monkeypat
 
 
 def test_migration_passes_strict_to_ensure_column(monkeypatch):
-    """降级到 COPY/人工清单时必须 raise（strict=True），不能静默返回。"""
     import contextlib
 
     from src.api import db_setup
@@ -123,10 +111,6 @@ def test_migration_passes_strict_to_ensure_column(monkeypatch):
 
 
 def test_migration_raises_non_owner_object_when_table_absent(monkeypatch):
-    """C1 第 2 轮：非 owner 库（表不存在）必须抛 _NonOwnerObject 跳过不盖章。
-
-    否则 fn 正常返回 → 执行器在非 owner 库盖死版本号，而列并未建成。
-    """
     import contextlib
     import sqlite3
 
@@ -136,6 +120,6 @@ def test_migration_raises_non_owner_object_when_table_absent(monkeypatch):
 
     monkeypatch.setattr(db_setup, "_owned_skip", lambda *a, **k: False)
     monkeypatch.setattr(db_setup, "db_lock", contextlib.nullcontext())
-    conn = sqlite3.connect(":memory:")          # 空的非 owner 库：没有 runtime_credentials
+    conn = sqlite3.connect(":memory:")
     with _pytest.raises(db_setup._NonOwnerObject):
         db_setup._fn_runtime_cred_type_platform(conn=conn)

@@ -1,10 +1,3 @@
-"""is_mdl_timeout / ensure_column 对 2013 Lost connection 的判读（2026-11-27 生产事故回归）。
-
-事故链：蓝实例补列 agent_tasks.run_id → INSTANT 撞 MDL 超时，驱动抛
-`(2013, 'Lost connection to MySQL server during query (timed out)')` →
-旧版 is_mdl_timeout 不认 → 当成「该算法不支持」降级 ALGORITHM=INPLACE →
-DDL 排队队首，MySQL 把整表读写全排在它后面 → 全平台 14 分钟无响应。
-"""
 
 import pytest
 
@@ -12,7 +5,6 @@ from src.kernel import ddl_safety
 
 
 class _Cursor:
-    """记录 execute 调用的假 cursor：INSTANT 抛指定异常。"""
 
     def __init__(self, exc):
         self.exc = exc
@@ -37,12 +29,10 @@ def test_is_mdl_timeout_keeps_legacy_signatures():
 
 
 def test_is_mdl_timeout_does_not_swallow_plain_lost_connection():
-    # 纯断链（无超时字样）不是 MDL，仍走原来的降级/失败分支
     assert ddl_safety.is_mdl_timeout(Exception("(2013, 'Lost connection to MySQL server during query')")) is False
 
 
 def test_ensure_column_does_not_downgrade_on_2013_mdl_timeout(monkeypatch):
-    """MDL 超时必须中止，绝不能降级 INPLACE 把整表排到队首。"""
     err = Exception("(2013, 'Lost connection to MySQL server during query (timed out)')")
     cur = _Cursor(err)
 

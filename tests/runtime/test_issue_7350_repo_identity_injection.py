@@ -1,15 +1,3 @@
-"""Issue #7350：REPO_FULL_NAME 非法注入拒绝 + 回退告警去重 + 可归因指标。
-
-回归形态（prod 2026-12-17）：注入侧把账号名/纯属主名当成仓库全名
-（``grape_bot``、``XOcto`` 等 22 种取值），``derive_repo_identity`` 静默回退
-``repo_key``，1h 窗口回退 WARNING 峰值 156 条/10 分钟。
-
-覆盖：
-- 注入侧形态校验：非法值被拒绝并登记 ``grape_repo_identity_invalid_total{source,provider}``；
-- 三元组回退：``REPO_FULL_NAME``/``REPO_OWNER``/``REPO_NAME`` 与 repo_key 裸全名一致；
-- 回退 WARNING 按 (非法取值, repo_key) 在窗口内只输出一条；
-- 合法全名 / provider 前缀 / GitLab 子组不误拒。
-"""
 import logging
 import os
 import sys
@@ -18,12 +6,11 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel import repo_identity_metrics as rim  # noqa: E402
-from src.kernel import repo_key as rk  # noqa: E402
+from src.kernel import repo_identity_metrics as rim
+from src.kernel import repo_key as rk
 
 
 def _fresh_registry():
-    """隔离指标收集器：清空已安装 registry，返回一个只被本用例写入的 registry。"""
     from prometheus_client import CollectorRegistry
 
     with rim._LOCK:
@@ -81,7 +68,7 @@ class TestSanitizeInjectedRepoFullName:
         assert rk.sanitize_injected_repo_full_name("", "gitcode:a/b") == ""
         assert rk.sanitize_injected_repo_full_name(
             "chat:1", "chat:1", source="executor") == "chat:1"
-        assert rim.install(reg) is False  # 幂等，仍无计数
+        assert rim.install(reg) is False
         assert reg.get_sample_value("grape_repo_identity_invalid_total") is None
 
 

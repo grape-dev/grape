@@ -1,11 +1,3 @@
-"""Issue #4374：节点磁盘水位指标 + 90/95 两级告警（指标/规则/通道对齐）。
-
-覆盖：
-1. ``evaluate_rows``：可用字节派生 used%、陈旧/缺数据判 stale、无数据不当满盘；
-2. ``collect_node_disk``：gauge 带 host/runtime_id/stale；陈旧后数值归零；
-3. ``max_used_percent``：只取非陈旧节点最大值，无数据返回 None（未知不告警）；
-4. SEED_RULES 与 deploy/alerts.yml 两级阈值/seed_source 对齐，0 字节节点可触发 critical。
-"""
 import os
 import sys
 import time
@@ -60,7 +52,6 @@ def test_stale_series_zeroed_not_retained(node_disk):
     nd.collect_node_disk(rows=[_row(avail=2 * 1024 ** 3)], now=time.time())
     body = _latest(reg)
     assert 'grape_runtime_disk_avail_bytes{host="worker-a",runtime_id="9",stale="0"}' in body
-    # 下一次上报过期：stale=0 序列必须归零，stale=1 承载 0 值（不保留旧值伪装健康）
     nd.collect_node_disk(rows=[_row(avail=2 * 1024 ** 3, reported="old")], now=time.time())
     body = _latest(reg)
     assert 'grape_runtime_disk_avail_bytes{host="worker-a",runtime_id="9",stale="0"} 0.0' in body
@@ -76,11 +67,6 @@ def test_disappeared_runtime_zeroed(node_disk):
 
 
 def test_disappeared_key_retired_from_known_set(node_disk):
-    """QA #2259 Optional：``_known_keys`` 只增不减 → 消失即归零一次并移出集合。
-
-    凭据吊销/删除后若仍留在集合里，每轮都会重写 4 gauge × 2 stale 变体，序列数随
-    时间单调增长；重新上报时由 ``update(current)`` 重新纳入，不丢序列。
-    """
     nd, reg = node_disk
     nd.collect_node_disk(rows=[_row()], now=time.time())
     assert ("worker-a", 9) in nd._known_keys
@@ -90,7 +76,6 @@ def test_disappeared_key_retired_from_known_set(node_disk):
     assert 'grape_runtime_disk_avail_bytes{host="worker-a",runtime_id="9",stale="1"} 0.0' in body
     assert ("worker-a", 9) not in nd._known_keys, "消失的 key 归零后必须移出集合"
 
-    # 节点恢复上报：重新纳入并写回真实值（不受上一轮退休影响）
     nd.collect_node_disk(rows=[_row(avail=2 * 1024 ** 3)], now=time.time())
     assert ("worker-a", 9) in nd._known_keys
     assert 'stale="0"' in _latest(reg)
@@ -105,11 +90,6 @@ def test_max_used_percent_ignores_stale_and_none(node_disk):
 
 
 def test_dirty_capacity_types_do_not_break_batch(node_disk):
-    """脏类型（字符串/null 混排）单行降级 stale=1，不得打断整批采样。
-
-    QA #2259 Nit：``float(total or 0)`` 原先在 try 之外，脏类型会抛 ValueError
-    让调用方整批丢弃（其余健康节点也失去水位）。
-    """
     nd, _reg = node_disk
     now_iso = datetime.now(timezone.utc).isoformat()
     out = nd.evaluate_rows([

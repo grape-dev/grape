@@ -1,11 +1,3 @@
-"""Issue #1741：待澄清需求取消后不得复活 / 评论取消生效 / 恢复不产生重复卡片。
-
-覆盖：
-- 取消 → 注入迟到事件（ensure_issue_task）→ 仍为 cancelled；
-- 评论 /cancel 路径对 awaiting_input 卡片生效；
-- 恢复后同一 issue 仍只有一张卡片（不产生重复）；
-- 同一 repo_key+issue_number 历史多行时取消/恢复全行幂等。
-"""
 import asyncio
 import os
 import sys
@@ -109,7 +101,6 @@ def teardown_function():
 
 
 def test_cancelled_not_revived_by_late_event():
-    """取消后注入迟到事件（ensure_issue_task）不得复活为 active/awaiting_input。"""
     _seed(1, "awaiting_input")
     with patch.object(ic, "_get_user_id_by_gitcode", return_value=42), \
          patch.object(ic, "_get_issue_title", return_value="late"):
@@ -126,7 +117,6 @@ def test_cancelled_not_revived_by_late_event():
 
 
 def test_comment_cancel_works_for_awaiting_input():
-    """评论 /cancel 路径（cancel_issue_task）对 awaiting_input 卡片生效。"""
     _seed(2, "awaiting_input")
     n = ic.cancel_issue_task(REPO, 2)
     assert n == 1
@@ -135,14 +125,12 @@ def test_comment_cancel_works_for_awaiting_input():
 
 
 def test_comment_cancel_also_covers_pending_review():
-    """评论 /cancel 路径同样覆盖 pending_review（补齐状态集合）。"""
     _seed(3, "pending_review")
     assert ic.cancel_issue_task(REPO, 3) == 1
     assert _row(3)[1] == "cancelled"
 
 
 def test_resume_after_cancel_no_duplicate_card():
-    """取消后恢复：回到 active 且同一 issue 仍只有一张卡片。"""
     _seed(4, "awaiting_input")
     assert ic.cancel_issue_task(REPO, 4) == 1
     assert ic.resume_issue_task(REPO, 4) == 1
@@ -156,7 +144,6 @@ def test_resume_after_cancel_no_duplicate_card():
 
 
 def test_route_cancel_and_resume_all_rows_idempotent():
-    """历史多行：route cancel/resume 对同一 repo_key+issue_number 全行幂等。"""
     from src.domains.runtime.routes.issues import cancel_issue, resume_issue
     from src.api import a2a_dispatch as a2ad
 
@@ -192,7 +179,6 @@ def test_route_cancel_and_resume_all_rows_idempotent():
 
 
 def test_repeat_cancel_is_idempotent_no_completed_at_refresh():
-    """重复取消已是 cancelled 的行不得刷新 completed_at，同时仍收口残留可取消行。"""
     from src.domains.runtime.routes.issues import cancel_issue
 
     _drop_unique_index()
@@ -219,7 +205,6 @@ def test_repeat_cancel_is_idempotent_no_completed_at_refresh():
 
 
 def test_already_cancelled_main_closes_duplicate_running_agents():
-    """主卡已 cancelled 的幂等分支也要终止历史重复行上残留的 running agent_tasks。"""
     from src.domains.runtime.routes.issues import cancel_issue
 
     _drop_unique_index()

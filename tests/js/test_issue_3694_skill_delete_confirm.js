@@ -1,16 +1,3 @@
-/*
- * Issue #3694 — 删除技能确认弹窗把 {{name}} 当字面量直出
- *
- * Seam（用户可见行为）：打开删除确认弹窗时，标题展示当前被删技能的真实名称，
- * 界面任何位置不出现 `{{name}}` / `{name}` 占位符；标题与正文不重复同句。
- *
- * 前端无组件单测框架，沿用仓库 tests/js 的源码级断言口径：
- *   1) 语言包契约（降级词条 + 原模板占位符成对保留）
- *   2) 从 SFC 抽取**真实正则字面量**做替换，验证任意名称下无占位符残留
- *   3) 模板结构（标题绑定 computed / 去重 / 长名样式 / 交互不变）
- *
- * 运行：node tests/js/test_issue_3694_skill_delete_confirm.js
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -29,7 +16,6 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// 删除确认弹窗模板块（到转换弹窗注释为止）
 const DEL_START = '<!-- ═══ 删除确认弹窗 ═══ -->';
 const DEL_END = '<!-- ═══ 转换（复制）确认弹窗 ═══ -->';
 function deleteBlock() {
@@ -39,7 +25,6 @@ function deleteBlock() {
   return VIEW.slice(i, j);
 }
 
-// 从 SFC 中截取某个 computed 的定义体（到下一个顶层 `})` 或 `const ` 为止）
 function computedBody(name) {
   const i = VIEW.indexOf('const ' + name + ' = computed(');
   assert.ok(i >= 0, 'SkillsView.vue 应定义 computed `' + name + '`');
@@ -47,7 +32,6 @@ function computedBody(name) {
   return VIEW.slice(i, j > i ? j : i + 800);
 }
 
-// 从源码里抽取 `.replace(/<pattern>/<flags>, ...)` 的真实正则（拒绝测试自造逻辑）
 function replaceRegexOf(src) {
   const m = /\.replace\(\s*\/((?:\\\/|[^/\n])+)\/([a-z]*)\s*,/.exec(src);
   assert.ok(m, '标题 computed 应通过 .replace(/<pattern>/, name) 做占位符插值');
@@ -77,7 +61,6 @@ check('T3 被删名取自当前对象：titleOf(deleteCtx.skill) + 空名降级�
   assert.ok(body.indexOf('titleOf(') >= 0, 'deleteSkillName 应复用 titleOf（display_name 优先）');
   assert.ok(/tt2\('confirm\.delete_skill_fallback'\)/.test(body),
     '空名时应降级到 tt2(\'confirm.delete_skill_fallback\')');
-  // 展示名口径与 titleOf 一致：display_name 优先、回退 name
   const titleOfIdx = VIEW.indexOf('function titleOf(s)');
   const titleOfBody = VIEW.slice(titleOfIdx, titleOfIdx + 200);
   assert.ok(/display_name\s*\|\|\s*s\.name|s\.display_name\s*\|\|\s*s\.name/.test(titleOfBody),
@@ -101,15 +84,12 @@ check('T4 标题 computed：取 tc2 模板后替换 name 占位符，且对 {{na
     assert.ok(enOut.indexOf(name) >= 0, 'en 标题应包含真实技能名：' + enOut);
   });
 
-  // 双/单花括号两种写法都要替换（历史扁平键为 {name}）
   assert.ok(!PLACEHOLDER.test(zhTpl.replace(re, 'X')) && zhTpl.replace(re, 'X') !== zhTpl,
     '双花括号 {{name}} 应被替换');
   const single = 'Delete skill {name}?';
   assert.strictEqual(single.replace(re, 'X'), 'Delete skill X?', '单花括号 {name} 也应被替换');
-  // 含空格写法
   assert.strictEqual('技能 {{ name }} 删除'.replace(re, 'X'), '技能 X 删除', '占位符内空格应容忍');
 
-  // 空名降级值参与替换后同样无残留
   const fallbackZh = zhTpl.replace(re, zh.confirm.delete_skill_fallback);
   assert.ok(!PLACEHOLDER.test(fallbackZh) && fallbackZh.indexOf('该技能') >= 0,
     '空名降级后标题应含「该技能」且无占位符');
@@ -123,7 +103,6 @@ check('T5 模板：标题绑定 deleteTitle，正文移除重复句与孤立 �
   assert.ok(block.indexOf('tc2(') < 0, '正文不应再调用 tc2（避免重复同句）');
   assert.ok(block.indexOf("tt('delete_skill_tip')") >= 0, '正文应保留 delete_skill_tip');
   assert.ok(block.indexOf('sk__conf-ic') >= 0, '正文应保留图标位');
-  // 模板里全文只出现一次删除模板调用（即 deleteTitle computed 内部）
   const calls = (VIEW.match(/tc2\('skills\.confirm\.delete_skill'\)/g) || []).length;
   assert.strictEqual(calls, 1, '删除模板调用应只剩 deleteTitle computed 一处，实际 ' + calls);
 });
@@ -158,17 +137,14 @@ check('T8 i18n 缓存版本：新增词条后 index 页 cacheVer 不低于 82', 
 
 check('T9 技能名含 $ 时按字面量渲染（替换值必须用函数，避免 $&/$1 被解释）', function () {
   const body = computedBody('deleteTitle');
-  // 契约：.replace(/<pattern>/, <fn>)——第二参数是函数，不是字符串变量
   assert.ok(/\.replace\(\s*\/(?:\\\/|[^/\n])+\/[a-z]*\s*,\s*function\s*\(/.test(body),
     '标题替换的第二参数必须是函数：字符串替换值会解释 $&、$1、$` 等模式');
   const re = replaceRegexOf(body);
   const zhTpl = zh.confirm.delete_skill;
   const dollarNames = ['$&', '$1', 'cost$1skill', "$'x", '$$name'];
   dollarNames.forEach(function (name) {
-    // 与组件同构：函数式替换把名称原样插入
     const title = zhTpl.replace(re, function () { return name; });
     assert.ok(title.indexOf(name) >= 0, '含 $ 的名称应原样出现在标题中：' + name + ' -> ' + title);
-    // 反证：字符串替换会把这几个名称吃成模板片段，标题里看不到原名
     const broken = zhTpl.replace(re, name);
     if (broken !== title) {
       assert.ok(title.length > 0, '字符串替换与函数替换结果应不同（证明该用例有区分力）');

@@ -1,17 +1,6 @@
-/*
- * Issue #227: 引擎选择弹窗三个 bug 修复 — 前端测试
- *
- * 运行：node tests/js/test_issue_227_engine_modal.js
- *
- * 验证点：
- *   1. 搜索 hay 不包含 device/cred_name（搜索串扰修复）
- *   2. allEngines 不按 status 过滤（引擎列表不全修复）
- *   3. 状态徽章覆盖 online/recently_lost/offline/about_to_gc 四种状态
- */
 
 const assert = require('assert');
 
-// ── 模拟引擎数据 ──
 function mkEngine(id, name, opts) {
   opts = opts || {};
   return {
@@ -28,19 +17,14 @@ function mkEngine(id, name, opts) {
   };
 }
 
-// ── 提取搜索 hay 构建逻辑（与 dashboard.js _renderEngineList 一致）──
 function buildHay(e) {
-  // Issue #227 修复：移除 e.device 和 e.cred_name，仅保留 name/alias/scope_label/tags
   return [e.name, e.alias, e.scope_label, (e.tags || []).join(' ')].join(' ').toLowerCase();
 }
 
-// ── 提取 allEngines 过滤逻辑（与 dashboard.js _openEngineModalImpl 一致）──
 function filterAllEngines(agentEngines, agentType) {
-  // Issue #227 修复：移除 status 过滤，显示全部引擎
   return (agentEngines[agentType] || []);
 }
 
-// ── 提取状态徽章逻辑（与 dashboard.js _renderEngineList 一致）──
 function statusColor(status) {
   const sc = { online: '#34c759', recently_lost: '#f59e0b', offline: '#86868b', about_to_gc: '#ff3b30' };
   return sc[status] || '#86868b';
@@ -51,7 +35,6 @@ function statusLabel(status) {
   return sl[status] || '离线';
 }
 
-// ── 测试 ──
 
 function testSearchHayExcludesDeviceAndCredName() {
   const eng = mkEngine(1, 'opencode-coding', { device: 'worker-laptop', cred_name: 'alice' });
@@ -67,7 +50,6 @@ function testSearchHayExcludesDeviceAndCredName() {
 }
 
 function testSearchHayDoesNotMatchDeviceName() {
-  // 场景：用户搜索 "worker-laptop"（设备名），不应匹配任何引擎
   const engines = [
     mkEngine(1, 'opencode-a', { device: 'worker-laptop', cred_name: 'alice', tags: ['coding'] }),
     mkEngine(2, 'hermes-b', { device: 'worker-laptop', cred_name: 'bob', tags: ['coding'] }),
@@ -82,7 +64,6 @@ function testSearchHayDoesNotMatchDeviceName() {
 }
 
 function testSearchHayDoesNotMatchCredName() {
-  // 场景：用户搜索 "alice"（凭据名），不应匹配任何引擎
   const engines = [
     mkEngine(1, 'opencode-a', { device: 'worker-1', cred_name: 'alice', tags: ['coding'] }),
     mkEngine(2, 'hermes-b', { device: 'worker-2', cred_name: 'alice', tags: ['coding'] }),
@@ -138,7 +119,6 @@ function testSearchMatchesByTags() {
 }
 
 function testAllEnginesNotFilteredByStatus() {
-  // Issue #227: allEngines 应包含所有引擎，不按 status 过滤
   const agentEngines = {
     coding: [
       mkEngine(1, 'eng-online', { status: 'online' }),
@@ -196,7 +176,6 @@ function testStatusBadgeUnknown() {
   console.log('  PASS: unknown status falls back to offline');
 }
 
-// ── 运行所有测试 ──
 console.log('Issue #227: Engine Modal Bug Fix Tests\n');
 
 let passed = 0, failed = 0;

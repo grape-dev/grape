@@ -1,17 +1,3 @@
-"""Issue #871 → 旧 IM 下线 A2 M2：配置写入权威收敛为**只写 grape_t_channel_installation**。
-
-原文件测试的是"写方向反转 + 双轨反向回写 + 对账收敛"；旧 IM 退役后这些机制已删除，
-本文件改为验证单写语义（保留仍然有价值的不变量）：
-
-  1. sync_installation 只写新表，legacy 双轨表**不再被改动**；
-  2. 幂等：重复保存不增行，config 更新且状态保持 active；
-  3. secret 兜底：入参为空时沿用新表已有 config（前端脱敏保存场景）；
-  4. secret 全空 → 返回 False，不建行（空秘密不算可用安装）；
-  5. revoke：置 revoked；无活跃引用时清理 legacy 凭证登记行（global_im_bot_config）；
-  6. sync **不再**登记任何 legacy 行；租约在独立表 grape_t_channel_lease 且惰性创建（A2 M3）；
-  7. get_active_installation 只返回 active 且可按 channel_type 过滤；
-  8. write_mode / 反向回写函数已不存在（防止有人又加回来）。
-"""
 import os
 import sqlite3
 import sys
@@ -24,7 +10,7 @@ from src.domains.runtime.im.engine_wiring import (
 )
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
-from src.domains.runtime.im.engine_wiring import run_startup_migration  # noqa: E402
+from src.domains.runtime.im.engine_wiring import run_startup_migration
 
 
 def _legacy_tables(conn: sqlite3.Connection) -> None:
@@ -74,10 +60,8 @@ def _q(db, sql, params=()):
         conn.close()
 
 
-# ---------------------------------------------------------------- 单写语义
 
 def test_sync_writes_new_table_only(db_path):
-    """新表落行，legacy 双轨表保持原样（不再反向回写）。"""
     before = _q(db_path, "SELECT im_app_id, im_app_secret, im_provider FROM chat_agent_session WHERE user_id=101")
     assert sync_installation("user", owner_user_id="101", app_id="cli_u1",
                              app_secret="s1", channel_type="feishu") is True
@@ -104,7 +88,6 @@ def test_sync_idempotent_updates_config(db_path):
 
 
 def test_sync_secret_falls_back_to_existing_config(db_path):
-    """前端脱敏保存（secret 传空/掩码）→ 沿用新表已有 secret。"""
     assert sync_installation("user", owner_user_id="101", app_id="cli_u2", app_secret="real_secret")
     assert sync_installation("user", owner_user_id="101", app_id="cli_u2", app_secret="") is True
     rows = _q(db_path, "SELECT config FROM grape_t_channel_installation WHERE legacy_app_id='cli_u2'")
@@ -117,7 +100,6 @@ def test_sync_without_any_secret_creates_nothing(db_path):
 
 
 def test_sync_does_not_register_lease_carrier(db_path):
-    """A2 M3：sync 不再往 legacy 表登记载体行；租约落 grape_t_channel_lease 且首次抢锁才建行。"""
     assert sync_installation("user", owner_user_id="101", app_id="cli_u4", app_secret="s")
     assert _q(db_path, "SELECT bot_app_id FROM global_im_bot_config WHERE bot_app_id='cli_u4'") == []
     assert _q(db_path, "SELECT lease_key FROM grape_t_channel_lease") == [], "sync 不应预铺租约行"
@@ -129,7 +111,6 @@ def test_sync_does_not_register_lease_carrier(db_path):
     key = f"feishu:{inst_id}"
     token = store.try_acquire(key)
     assert token
-    # 租约表走主连接（生产=同一个库；测试里 session_manager 与 db_path 各挂一个 sqlite）
     with db_lock:
         row = _sdb.cursor().execute(
             "SELECT lease_token FROM grape_t_channel_lease WHERE lease_key=?", (key,)).fetchone()
@@ -138,7 +119,6 @@ def test_sync_does_not_register_lease_carrier(db_path):
 
 
 def test_revoke_marks_installation_and_leaves_legacy_rows_alone(db_path):
-    """A2 收尾：revoke 只置 revoked，不再清理 legacy 登记行（已无写入方）。"""
     assert sync_installation("user", owner_user_id="101", app_id="cli_u5", app_secret="s")
     conn = sqlite3.connect(db_path)
     conn.execute("INSERT OR IGNORE INTO global_im_bot_config (bot_app_id, bot_type) "
@@ -164,7 +144,6 @@ def test_revoke_keeps_carrier_when_other_active_install_references(db_path):
 
 
 def test_get_active_installation_filters(db_path):
-    # 夹具里 chat_agent_session 预置的行会被 startup 迁移回填成活跃安装，先吊销它再测
     revoke_installation("user", owner_user_id="101", app_id="cli_legacy_only")
     assert sync_installation("user", owner_user_id="101", app_id="cli_u6", app_secret="s",
                              channel_type="feishu")
@@ -176,7 +155,6 @@ def test_get_active_installation_filters(db_path):
 
 
 def test_dual_write_mechanisms_are_gone():
-    """防回归：写方向开关与双轨回写/对账函数不得再出现。"""
     for name in ("write_mode", "_backwrite_legacy_installation", "_backwrite_legacy_unbind",
                  "_legacy_secret_sync", "_converge_installations"):
         assert not hasattr(engine_wiring, name), f"{name} 应已随旧 IM 下线删除"

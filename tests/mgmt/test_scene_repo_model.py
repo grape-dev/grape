@@ -1,23 +1,14 @@
-"""Issue-39 方案 B：场景表结构测试（仅 repo_key 关联模型）。
-
-覆盖：
-- T1 表结构无 scope/user_id 列，唯一约束含 (scene_id, repo_key)
-- apply_default_scene_to_repo 默认场景复刻（T6/T7/T8/T9）
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-# 与 conftest 共用测试库（conftest 已 setdefault DEVOPS_DB_PATH=data/test_sessions.db）
-# 不在此覆盖 env，避免 db 实例绑定不一致
 
 
 @pytest.fixture(autouse=True)
 def _clean_scene_table():
-    """每个用例前清空场景表与 user_repos，保证幂等（不触碰 scene_market，避免跨文件污染）。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -39,13 +30,11 @@ def _clean_scene_table():
 
 @pytest.fixture(scope="session", autouse=True)
 def _ensure_tables():
-    """先 init 全部基础表（含 user_repos / managed_repos），供迁移测试依赖。"""
     from src.api import db_setup
     db_setup.init_database()
 
 
 def test_scene_table_has_no_scope_userid():
-    """新表结构：无 scope / user_id，唯一约束含 (scene_id, repo_key)。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.kernel.session_manager import db, db_lock
@@ -58,7 +47,6 @@ def test_scene_table_has_no_scope_userid():
 
 
 def test_dedupe_repo_scene_across_repos():
-    """同 scene_id 可存在于不同仓库；同仓库内不重复（UNIQUE）。"""
     from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene("default", "通用开发", "", "gitcode:a/r", [{"id": "issue", "skill": "issue-v2"}])
     create_custom_scene("default", "通用开发", "", "gitcode:b/r", [{"id": "issue", "skill": "issue-v2"}])
@@ -68,7 +56,6 @@ def test_dedupe_repo_scene_across_repos():
 
 
 def test_apply_default_scene_from_market():
-    """T6：从 scene_market 复刻默认「通用开发」到仓库。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.kernel.session_manager import db, db_lock
@@ -87,7 +74,6 @@ def test_apply_default_scene_from_market():
     assert ok is True
     scenes = get_scenes(repo_key="gitcode:new/repo")
     assert any(s["id"] == "default" for s in scenes), f"default scene not applied: {scenes}"
-    # display_name 应展示为「通用开发」而非标识符 default（issue-39 display_name 修复）
     _def = next((s for s in scenes if s["id"] == "default"), None)
     assert _def, "default scene missing in get_scenes"
     assert _def.get("display_name") == "通用开发", f"display_name should be 通用开发, got {_def.get('display_name')!r}"
@@ -96,7 +82,6 @@ def test_apply_default_scene_from_market():
 
 
 def test_apply_default_scene_disabled():
-    """T7：default_scene_market_name 为空时托管不自动配场景。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.domains.mgmt import pipeline_config
@@ -115,7 +100,6 @@ def test_apply_default_scene_disabled():
 
 
 def test_apply_custom_default_scene():
-    """T8：配置 default_scene_market_name='iac' 时复刻 iac 场景。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.kernel.session_manager import db, db_lock
@@ -144,7 +128,6 @@ def test_apply_custom_default_scene():
 
 
 def test_dev_scene_default_empty():
-    """T10：新建 managed_repos dev_scene 默认空。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.domains.mgmt.user.db import add_managed_repo
@@ -154,7 +137,6 @@ def test_dev_scene_default_empty():
 
 
 def test_set_repo_scene_empty_not_default():
-    """T11：set_repo_scene 空值写入空串（非 default）。"""
     from src.api import db_setup
     db_setup.init_database()
     from src.domains.mgmt.user.db import add_managed_repo, set_repo_scene, get_repo_scene

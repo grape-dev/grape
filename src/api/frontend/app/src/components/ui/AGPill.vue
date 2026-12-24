@@ -5,7 +5,6 @@
 </template>
 
 <style scoped>
-/* pill tag (skill chain / branch labels) — 999px radius */
 .a-pill {
   display: inline-flex;
   align-items: center;

@@ -1,13 +1,3 @@
-# Grape LLM Broker 数据面第五进程（阶段 1，2026-12-09）
-#
-# 定位：把 LLM 转发从 worker 进程里拆出来。三条硬约束（spec §5.3/§7.3）：
-#   1. 只听环回 127.0.0.1（对外由 nginx 的 /llm-gw/ 反代，不直连公网）；
-#   2. 零 DB 凭据（env 里不得出现 DEVOPS_DB_*；凭据/usage 全走控制面 HTTP）；
-#   3. 独立 EnvironmentFile，不继承 grape.env 的 GRAPE_LLM_BROKER_MODE——
-#      否则控制面进程自己也会被翻成 external，resolve 会调自己（自递归）。
-#
-# 与主控同机部署是阶段 1 的形态；阶段 2 池化时 CONTROL_URL 改指控制面私网地址，
-# 并落到「独立监听 + 安全组只对 proxy 段」（2026-12-09 用户裁定）。
 [Unit]
 Description=Grape LLM Broker Dataplane (loopback :8095)
 After=network.target grape-worker-server.service
@@ -20,27 +10,15 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_LLM_BROKER_MODE=external
 Environment=GRAPE_LLM_BROKER_DATAPLANE=1
 Environment=GRAPE_LLM_BROKER_PORT=8095
-# 环回显式钉住：不依赖代码默认值（默认已在代码里，这里再钉一次防被 grape.env 覆盖）
 Environment=GRAPE_LLM_BROKER_HOST=127.0.0.1
 Environment=GRAPE_LLM_BROKER_CONTROL_URL=http://127.0.0.1:38083
-# 审计里的 node_id：事后「谁在用哪张票」靠它，不靠 remote_ip（环回恒 127.0.0.1）
 Environment=GRAPE_BROKER_NODE=broker-1
-# OTel tracing（A13）：OTLP collector 地址。缺省零开销 no-op（进程不导入 OTel）。
-# Profile（A13）：进程内 pyroscope agent（SDK pyroscope-io，GRAPE_PYROSCOPE_ENDPOINT
-# 未设=零开销不附着）。采样配置登记进 llm_broker.env；观测栈未部署的实例留空即关。
-#Environment=GRAPE_PYROSCOPE_ENDPOINT=http://127.0.0.1:4040
-#Environment=GRAPE_OTLP_ENDPOINT=http://127.0.0.1:4317
-# 独立 env 文件：只放 secret 与控制面地址，**不要** include grape.env
 EnvironmentFile=/etc/grape/llm_broker.env
 MemoryAccounting=yes
-# 内存限额 <undecided: 需数据面 RSS 峰值与并发流实测>——该进程持凭据缓存与
-# 在途转发流；1G/2G 为部署占位（低于真实峰值时 OOM killer 会反复击杀数据面）。
 MemoryHigh=1G
 MemoryMax=2G
 ExecStart=/opt/grape/.venv/bin/python /opt/grape/scripts/grape-broker-run.py
 Restart=always
-# 重启退避 <undecided: 需数据面冷启动时长与任务在途排干实测>——1s 起步 ×5 步
-# 上限 30s 为占位；TimeoutStopSec 60s 同批待定（在途流最长排干时间未实测）。
 RestartSec=1
 RestartSteps=5
 RestartMaxDelaySec=30

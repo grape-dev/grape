@@ -1,16 +1,3 @@
-"""域连接存活校验 + 断线一次重试（2026-11-15 线上 500 回归）。
-
-事故：`POST /api/chat/submit` 返回 500，日志先刷
-`get_meta_value failed: server_base_url: (0, '')` / `set_meta_value failed: …`。
-根因不是 SQL，而是**域连接被 MySQL 按 wait_timeout 断开后仍留在线程本地缓存里**：
-- 旧实现 `domain_db()` 命中缓存直接返回，从不 ping；
-- 连接一死，本线程后续所有跨域调用都抛 `InterfaceError(0, '')`，只能重启进程恢复。
-
-本文件钉住三条契约：
-1. 空闲超过阈值的缓存连接会 ping(reconnect=True)，ping 失败则重建；
-2. 刚用过（阈值内）的连接不重复 ping（不额外增加往返）；
-3. 执行期才发现的断线（ping 之后断）由 `_RetryCursor` 重建连接并重试一次，业务侧不 500。
-"""
 import types
 
 import pytest
@@ -53,7 +40,6 @@ def test_dead_cached_conn_is_replaced(domain_env, monkeypatch):
     fresh = _FakeConn()
     domain_env._thread_conns()["runtime"] = dead
     monkeypatch.setattr(domain_env, "_new_conn", lambda d, autocommit=True: fresh)
-    # 让存活校验必然触发：清掉 alive_at
     monkeypatch.setattr(domain_env, "_needs_liveness_check", lambda d: True)
 
     conn = domain_env.domain_db("runtime")
@@ -72,7 +58,6 @@ def test_healthy_recent_conn_not_pinged_again(domain_env, monkeypatch):
 
 
 def test_permanent_error_disables_domain_transient_backs_off(domain_env, monkeypatch):
-    """合并后的策略（2026-11-15 远端分支）：权限类错误永久停用，临时错误 5s 退避重试。"""
     import time as _t
     import pymysql
 
@@ -81,19 +66,16 @@ def test_permanent_error_disables_domain_transient_backs_off(domain_env, monkeyp
             raise exc
         return _f
 
-    # ① 永久错误（1145 access denied）→ 进 _forbidden，立即返回 None
     monkeypatch.setattr(domain_env, "_new_conn", _raise(pymysql.err.OperationalError(1045, "denied")))
     assert domain_env.domain_db("runtime") is None
     assert "runtime" in domain_env._forbidden
 
-    # ② 临时错误（2013 连接丢失）→ 只设退避，不进永久禁用
     domain_env.reset(close=False)
     monkeypatch.setattr(domain_env, "_new_conn", _raise(pymysql.err.OperationalError(2013, "lost")))
     assert domain_env.domain_db("runtime") is None
     assert "runtime" not in domain_env._forbidden
     assert domain_env._retry_after.get("runtime", 0) > _t.monotonic()
 
-    # ③ 退避过期后允许重试，成功后清掉退避记录
     ok = _FakeConn()
     monkeypatch.setattr(domain_env, "_new_conn", lambda d, autocommit=True: ok)
     domain_env._retry_after["runtime"] = _t.monotonic() - 1

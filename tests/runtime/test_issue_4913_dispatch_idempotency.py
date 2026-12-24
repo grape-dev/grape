@@ -1,11 +1,9 @@
-"""Issue #4913：A2A 派发幂等 + closed 拒发 + run_id 唯一 + 时间/附件口径测试。"""
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 
 
 class TestStableFingerprint4913:
-    """唯一指纹实现 = ``a2a_dispatch_idempotency.compute_dispatch_fingerprint``。"""
 
     def test_fingerprint_ignores_non_semantic_fields_and_key_order(self):
         from src.api.a2a_dispatch_idempotency import compute_dispatch_fingerprint
@@ -44,16 +42,12 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
         first = client.post("/api/a2a", json=self._body())
         first_seq = first.json()["seq"]
         assert first_seq > 0
-        # 直接置 completed（派发无可用引擎时事件可能先落 failed，不参与指纹合并）
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE events SET status='completed', "
                       "completed_at=datetime('now','-600 seconds'), "
                       "created_at=datetime('now','-600 seconds') WHERE seq=?",
                       (first_seq,))
-            # 事件与指纹台账都回拨 600s（>120s 旧窗口、<1800s 新窗口）：
-            # 若仍按 120s 窗口判定则台账会过期放行新事件，本用例即失败；
-            # 只有跨 120s 窗口仍按 fingerprint 合并才算真正覆盖 AC1。
             c.execute("UPDATE grape_t_a2a_dispatch_fingerprint "
                       "SET first_seen_at=datetime('now','-600 seconds'), "
                       "last_seen_at=datetime('now','-600 seconds') WHERE repo_key=?",
@@ -62,7 +56,6 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
 
         dup = client.post("/api/a2a", json=self._body())
         data = dup.json()
-        # Issue #6531：跨窗同 payload 命中也按幂等成功返回（不再以失败码表达）。
         assert data["already_dispatched"] is True, data
         assert data["handoff_result"] == "ok", data
         assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
@@ -70,7 +63,6 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
         assert data["handoff_seq"] == first_seq, data
         assert data["dedup_reason"] == "fingerprint", data
         assert len(self._events_for("coding")) == 1, "同一 payload 跨窗也只允许一个事件"
-        # Issue #4913（SPEC-2）：审计 detail 必须可按 dup_of 检索并区分指纹合并。
         skips = self._skips_for()
         detail = [d for r, d in skips
                   if r in (f"duplicate_key:{first_seq}",
@@ -81,15 +73,12 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
                 or "fingerprint=a2afp:" in detail), detail
 
     def test_same_payload_beyond_window_starts_new_event(self):
-        # 平台 R2/R3 B2 验证项：1800s 窗口之外的同 payload 重放必须开新事件，
-        # 不得合并进旧 seq（dup_of 不得指向旧事件、不建新 task 的故障场景）。
         client = self._setup()
         first = client.post("/api/a2a", json=self._body())
         first_seq = first.json()["seq"]
         assert first_seq > 0
         with db_lock:
             c = db.cursor()
-            # 事件与指纹台账都回拨 3700s（> 1800s 窗口上限）：窗口外。
             c.execute("UPDATE events SET status='completed', "
                       "completed_at=datetime('now','-3700 seconds'), "
                       "created_at=datetime('now','-3700 seconds') WHERE seq=?",
@@ -145,8 +134,6 @@ class TestClosedIssueGuard4913(A2AGuardTestBase):
     def test_closed_issue_rejected_without_task_and_audited(self, monkeypatch):
         client = self._setup()
         import src.api.a2a_dispatch_idempotency as idem
-        # 生产 closed 门禁统一为 ``check_issue_closed`` → reason=issue_closed；
-        # 这里注入 closed 状态，验证任意目标 agent 都被拒发且不建 task。
         monkeypatch.setattr(idem, "check_issue_closed",
                             lambda *a, **k: (True, "closed", "test"))
 
@@ -213,7 +200,6 @@ class TestRunIdAllocation4913:
         try:
             with pytest.raises(RunIdConflictError):
                 ensure_task_run(task_id, strict=True)
-            # 既有降级语义不变：非 strict 仍返回空 run_id、不阻断 claim。
             assert ensure_task_run(task_id) == ("", 0)
         finally:
             with db_lock:
@@ -304,7 +290,6 @@ class TestUtcAndAttachmentManifest4913:
 
 
 class TestSkipResponseSemantics4913(A2AGuardTestBase):
-    """Issue #4913 S3：仅重复合并分支透传 dup_of；活跃分支标 dedup_reason=active。"""
 
     def _skip(self, kind, info):
         import json
@@ -317,7 +302,6 @@ class TestSkipResponseSemantics4913(A2AGuardTestBase):
     def test_active_dispatch_marks_dedup_reason_active_without_dup_of(self):
         data = self._skip("active_dispatch",
                           {"seq": 77, "status": "running", "agent": "qa"})
-        # Issue #6531：活跃命中是幂等成功；仍保留 dedup_reason=active 归因。
         assert data["already_dispatched"] is True, data
         assert data["dedup_kind"] == "active_dispatch", data
         assert data["dedup_reason"] == "active", data

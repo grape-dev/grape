@@ -1,11 +1,3 @@
-/*
- * Issue #487 — 推荐规则「添加规则」按钮初始禁用（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy dashboard.js；Vue 迁移后为 recDlg.loaded 门控。
- *   1. 规则未加载完成（!recDlg.loaded）时按钮 disabled
- *   2. 点击才 push 新规则（空 scene_id + condition 待填）
- *   3. 加载完成后可点（门条件只依赖 loaded）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,9 +1,3 @@
-"""issues_center 裸 SQL 仓储函数（Issue #7360 结构债最小切口）。
-
-只承载 SQL 原文与显式参数，不含事务/锁/业务分支：调用点把已有游标传入，
-提交、重试与降级语义仍留在 issues_center。表名等运行期标识由调用点显式传入，
-与改写前的 f-string 拼接保持一致。
-"""
 
 from __future__ import annotations
 

@@ -1,17 +1,3 @@
-/*
- * Issue #5261 前端 — 「当前密码被浏览器自动填充成旧密码」静态断言测试
- *
- * 运行：node tests/js/test_issue_5261_password_autofill.js
- *
- * 覆盖：
- *   ① 自动填充守卫 attachPwdAutofillGuard：挂载置空、受信输入 / 首个 input 早于 focus /
- *      挂载后巡检三重判据、一键清空（程序化置空屏蔽自身 input 事件）；
- *   ② 改密弹窗：提示条挂载点、守卫接线、提交 gate（未受信输入 → please_fill_all），
- *      且 gate 必须早于 POST /auth/change-password（不得先把旧密码提交出去）；
- *   ③ 改密失败：PASSWORD_INVALID 按码引导（err_password_autofill），无码回退 message；
- *   ④ 同族对齐：改邮箱二次认证密码框、查看明文凭据密码框复用同一守卫（不改提交条件）；
- *   ⑤ zh/en locale 三键齐备且与 Vue DEFAULTS 兜底串一致。
- */
 
 const assert = require('assert');
 const path = require('path');
@@ -43,22 +29,16 @@ function slice(src, startMark, endMark) {
   return src.slice(i, j);
 }
 
-// 守卫实现本体
 const GUARD = slice(VUE, 'function attachPwdAutofillGuard(', '// ── 密码/邮箱弹窗组 ──');
-// 改密弹窗全量（含标记、接线、gate、成功与失败分支）
 const CHANGE_PWD = slice(VUE, 'function showChangePassword() {', 'function showResetPassword() {');
-// 改邮箱二次认证因子渲染
 const CE_FACTOR = slice(VUE, 'function renderChangeEmailFactor(', 'function showChangeEmail(');
-// 查看明文凭据弹窗（打开逻辑）
 const REVEAL_OPEN = slice(VUE, 'function onRevealClick(', 'function doReveal()');
-// DEFAULTS 兜底表
 const DEFAULTS = slice(VUE, 'const DEFAULTS = {', 'function esc(');
 
 function hasKey(jsonText, key) {
   return new RegExp('"' + key + '":\\s*"').test(jsonText);
 }
 
-// ── ① 守卫本体 ──
 test('守卫存在且挂载即置空输入框', () => {
   assert.ok(GUARD.includes('input.value = \'\''), '缺少挂载置空（input.value = \'\'）');
   assert.ok(/function attachPwdAutofillGuard\(input, opts\)/.test(GUARD),
@@ -96,7 +76,6 @@ test('提示条由 i18n 文案渲染并带一键清空入口', () => {
   assert.ok(GUARD.includes('data-pwd-clear'), '缺少一键清空锚点');
 });
 
-// ── ② 改密弹窗接线与提交 gate ──
 test('改密弹窗当前密码框有提示条挂载点并挂守卫', () => {
   assert.ok(CHANGE_PWD.includes('id="cpCurrHint"'), '缺少提示条挂载点 #cpCurrHint');
   assert.ok(/attachPwdAutofillGuard\(root\.querySelector\('#cpCurr'\)/.test(CHANGE_PWD),
@@ -124,7 +103,6 @@ test('改密失败：PASSWORD_INVALID 按码引导、无码回退 message', () =
   assert.ok(/e\.message/.test(catchBlock), '无码时未回退原 message');
 });
 
-// ── ③ 同族弹窗 ──
 test('改邮箱二次认证密码框复用同一守卫（提示 + 清空，不改提交条件）', () => {
   assert.ok(CE_FACTOR.includes('id="ceCurPwdHint"'), '缺少 #ceCurPwdHint 挂载点');
   assert.ok(/attachPwdAutofillGuard\(host\.querySelector\('#ceCurPwd'\)/.test(CE_FACTOR),
@@ -151,7 +129,6 @@ test('autocomplete 语义保持（不以 autocomplete=off 作为唯一手段）'
     '新密码框语义被改动');
 });
 
-// ── ④ i18n ──
 test('zh/en locale 三键齐备且文案非空', () => {
   for (const key of ['autofill_password_hint', 'autofill_clear', 'err_password_autofill']) {
     assert.ok(hasKey(ZH, key), 'zh 缺少 key: ' + key);

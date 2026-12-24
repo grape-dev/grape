@@ -1,11 +1,3 @@
-/*
- * Issue #3395 — 切片E：Runtime 详情插件面板显隐
- *
- * Seam：
- *   1. flag=0 时引擎详情「插件」段（installed_plugins / desired_plugins）v-if 不渲染；
- *   2. 不渲染时不再发起 /plugins/agent/installed 等请求（loadRtPlugins 短路）；
- *   3. flag=1 与现状一致。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

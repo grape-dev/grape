@@ -1,4 +1,3 @@
-"""Issue #4996：目标实现仓授权与开工前 fail-closed 探测。"""
 from __future__ import annotations
 
 import os
@@ -32,7 +31,6 @@ def test_target_repo_preflight_blocks_missing_credential(monkeypatch):
                    "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。"),
         "_started": False,
         "target_repo_key": "gitcode:a/b",
-        # Issue #6425：缺凭据属可修复状态，随 block 回传结构化修复入口。
         "remediation": {
             "kind": "bind_credential",
             "repo_key": "gitcode:a/b",

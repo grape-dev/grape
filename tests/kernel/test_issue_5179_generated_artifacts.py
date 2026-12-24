@@ -1,15 +1,3 @@
-"""Issue #5179 回归：测试/启动链不得把生成物写回受跟踪的受控路径。
-
-背景：coding/qa worktree 内运行 `make lint` / 任意 `pytest` 后，受版本控制的
-`src/api/frontend/shell/help.html`、`src/api/frontend/shell/openapi.json` 会被
-测试期重新生成而出现 `M`（历史同根因 #3747/#3780 关闭后复发）。
-
-守卫面：
-- `generate(out_path=...)` 可把输出重定向到临时目录，且不碰受控路径；
-- `running_in_test()/should_refresh_on_startup()` 让启动链在 pytest 期跳过刷新；
-- `write_openapi_contract(help_path=..., static_path=...)` 可注入落盘目标；
-- 启动链源码确实以 `should_refresh_on_startup()` 包住刷新逻辑。
-"""
 from __future__ import annotations
 
 import os

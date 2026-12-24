@@ -1,13 +1,3 @@
-"""统一事件视图测试（P1-4 / §6.9）。
-
-钉死四件事：
-1. **多来源归一**：告警（monitor/gap/mutation）/ 任务（卡住·失败）/ 变更（PR 合并）都规范成
-   同一组字段（含 `started_at`、`duration_sec`、`ongoing`、`next_step`），按时间倒序、
-   带 `by_source` 计数
-2. **可见性**：用户面只出自己可见仓库/设备的事件；平台级告警与 `audit` 一律不进用户面
-3. **L2 全局**：管理台视角全局（含平台级 + `audit`），且与用户面**同一聚合口径**
-4. **过滤**：`state`（firing/resolved）、`repo`（越权 → 404）、`limit`
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -16,8 +6,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import alerts as al            # noqa: E402
-from src.domains.insight.observability import events_view as ev        # noqa: E402
+from src.domains.insight.observability import alerts as al
+from src.domains.insight.observability import events_view as ev
 
 UID = 7801
 OTHER_UID = 7802
@@ -143,7 +133,6 @@ def _setup():
     _clean()
 
 
-# ---------------------------------------------------------------- 多来源归一
 
 def test_unified_normalizes_all_sources():
     _mk_alert("task_stuck", REPO, first_min_ago=10)
@@ -160,38 +149,30 @@ def test_unified_normalizes_all_sources():
     assert srcs.get("change") == 1, srcs
     assert data["total"] == 5, data["total"]
 
-    # 时间倒序
     starts = [x["started_at"] for x in data["events"]]
     assert starts == sorted(starts, reverse=True), starts
 
     by_key = {x["key"]: x for x in data["events"]}
-    # 告警：首次发生 + 已持续（firing → ongoing）
     a = [x for x in data["events"] if x["source"] == "monitor" and x["state"] == "firing"][0]
     assert a["ongoing"] is True and 590 <= a["duration_sec"] <= 610, a
     assert a["next_step"] == ["logs"] and a["repo_key"] == REPO
-    # S1 契约：告警 = 区间事件、无 task 链接 → 不给 timeline、退化到 logs；级别与结果徽标分列
     assert a["ts_kind"] == "interval" and a["outcome"] == "" and a["state_label_key"] == "observability.state.firing"
     assert a["target"] == {"repo_key": REPO, "issue_id": "", "device_id": ""}, a["target"]
-    # resolved → 不再 ongoing，时长 = resolved - first（10 分钟）
     r = [x for x in data["events"] if x["state"] == "resolved"][0]
     assert r["ongoing"] is False and 590 <= r["duration_sec"] <= 610, r
-    # 任务：卡住带 task_id 与 issue，失败带诊断
     stuck = [x for x in data["events"]
              if x["source"] == "task" and x["kind"] == "task_stuck"][0]
     failed = [x for x in data["events"] if x["source"] == "task" and x["kind"] == "task_failed"][0]
     assert stuck["task_id"] == "t_ev_stuck" and stuck["state"] == "stuck"
     assert failed["issue_id"] == "#7" and "pytest failed" in (failed.get("detail") or "")
     assert failed["duration_sec"] == 300, failed
-    # 变更：瞬时/已完成，带 issue 与标题
     ch = [x for x in data["events"] if x["source"] == "change"][0]
     assert ch["state"] == "done" and ch["issue_id"] == "#7" and ch["next_step"] == ["issue"]
-    # S1 契约：变更是瞬时事件（point）+ 结果码 merged；target 结构化带 issue
     assert ch["ts_kind"] == "point" and ch["outcome"] == "merged"
     assert ch["target"]["issue_id"] == "#7" and ch["target"]["device_id"] == ""
-    # 任务：结果码与告警级别分列
     assert failed["outcome"] == "failed" and stuck["outcome"] == "stuck"
     assert failed["ts_kind"] == "interval" and failed["ended_at"]
-    assert by_key  # 占位：确保 by_key 可用
+    assert by_key
 
 
 def _mk_runtime(name, scope="global", last_seen=None):
@@ -218,17 +199,15 @@ def test_gap_and_mutation_sources_are_labelled():
     assert srcs.get("gap") == 1 and srcs.get("mutation") == 1, srcs
     gap = [x for x in data["events"] if x["source"] == "gap"][0]
     assert gap["next_step"] == ["device", "logs"] and gap["dim_key"] == f"runtime:{dev}"
-    # S1 契约：设备维度进结构化 target（前端不用再拆 dim_key 字符串）
     assert gap["target"]["device_id"] == str(dev), gap["target"]
     assert gap["state_label_key"] == "observability.state.firing"
 
 
-# ---------------------------------------------------------------- 可见性
 
 def test_user_face_excludes_other_repos_and_platform_and_audit():
     _mk_alert("task_stuck", REPO)
-    _mk_alert("task_stuck", OTHER)                     # 他人仓库
-    _mk_alert("db_pool_usage", "", level="platform")    # 平台级
+    _mk_alert("task_stuck", OTHER)
+    _mk_alert("db_pool_usage", "", level="platform")
     _mk_task("t_ev_other", OTHER, "failed", completed_min_ago=1)
     _mk_change(OTHER, title="ev-test theirs")
     _mk_audit()
@@ -250,12 +229,10 @@ def test_global_scope_sees_everything_and_audit():
     srcs = data["by_source"]
     assert srcs.get("audit", 0) >= 1, srcs
     assert data["global"] is True
-    # 平台级与管理台来源都在
     assert any(x.get("scope") == "platform" for x in data["events"]), "L2 应能看到平台级事件"
     assert any(x["source"] == "audit" for x in data["events"])
 
 
-# ---------------------------------------------------------------- 过滤
 
 def test_state_repo_and_limit_filters():
     _mk_alert("task_stuck", REPO, status="firing")
@@ -266,10 +243,8 @@ def test_state_repo_and_limit_filters():
     assert all(x["state"] in ("firing", "stuck") for x in only_firing["events"])
     only_resolved = ev.unified_events(USER, state="resolved", limit=20)
     assert only_resolved["by_source"].get("monitor") == 1
-    # repo 过滤
     one = ev.unified_events(USER, repo="org/ev-mine", limit=20)
     assert all(x["repo_key"] == REPO for x in one["events"] if x["repo_key"])
-    # limit
     for i in range(5):
         _mk_alert("task_stuck", REPO, dim_key=f"repo:{REPO}#{i}")
     lim = ev.unified_events(USER, limit=3)
@@ -282,13 +257,8 @@ def test_repo_out_of_scope_raises():
         ev.unified_events(USER, repo="org/ev-theirs", limit=10)
 
 
-# ---------------------------------------------------------------- 路由层
 
 def test_failed_task_errors_dict_entries_do_not_500():
-    """P8 回归：`agent_tasks.errors` 的 JSON 元素可以是 dict（错误对象，
-    `_resolve_error_messages` 原样保留并附加 localized_message）。旧实现对
-    `errs[0]` 直接 `[:200]` 切片 → `KeyError: slice(None, 200, None)` →
-    /api/obs/events 整接口 500。任何 limit 都必须 200 且 detail 为文本。"""
     _mk_task("t_ev_d0", REPO, "failed", started_min_ago=20, completed_min_ago=15)
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -300,11 +270,10 @@ def test_failed_task_errors_dict_entries_do_not_500():
         data = ev.unified_events(USER, limit=lim)
         assert isinstance(data["events"], list), lim
         failed = [x for x in data["events"] if x["key"] == "task:t_ev_d0:failed"]
-        if failed:                                   # limit 太小时可能不在本页
+        if failed:
             assert isinstance(failed[0]["detail"], str), failed[0]
             assert failed[0]["detail"] in ("conn refused", "网络中断"), failed[0]["detail"]
 
-    # 路由层同样不得 500
     from fastapi.testclient import TestClient
     from src.api.deps import require_org_member
     from src.api.main import app
@@ -336,21 +305,16 @@ def test_l1_and_l2_routes():
             b = r.json()
             assert b["events"] and b["by_source"].get("monitor", 0) >= 1
             assert all(x["source"] != "audit" for x in b["events"])
-            # 越权仓库 → 404
             assert cli.get("/api/obs/events", params={"repo": "org/ev-theirs"}).status_code == 404
-            # 关键字检索（后端）：命中规则名 → 只回 monitor；未命中 → 空
             r4 = cli.get("/api/obs/events", params={"q": "task_stuck"})
             assert r4.status_code == 200, r4.text
             assert r4.json()["q"] == "task_stuck"
             assert r4.json()["by_source"].get("monitor", 0) >= 1, r4.json()["by_source"]
             assert cli.get("/api/obs/events", params={"q": "zzz-nope"}).json()["events"] == []
-            # LIKE 元字符（历史地雷：字面 % + 参数 → pymysql 抛错 → 事件静默消失）
             r5 = cli.get("/api/admin/obs/events", params={"q": "%"})
             assert r5.status_code == 200, r5.text
-            # 来源过滤
             r2 = cli.get("/api/obs/events", params={"sources": "change"})
             assert r2.status_code == 200 and r2.json()["by_source"].get("monitor") is None
-            # L2：全局 + audit
             r3 = cli.get("/api/admin/obs/events")
             assert r3.status_code == 200, r3.text
             assert r3.json()["global"] is True
@@ -360,11 +324,8 @@ def test_l1_and_l2_routes():
         app.dependency_overrides.pop(require_admin, None)
 
 
-# ------------------------------------------------- 关键字检索（2026-10-18 拍板：后端检索）
 
 def test_q_searches_the_whole_source_not_just_the_loaded_page():
-    """`q` 由服务端检索各来源：告警 → rule_name/dim_key；变更 → title/actor/issue_id；
-    任务 → 服务端对该来源的当前卡住/失败列表过滤（它本身是 ops_overview 的 Top-N 视图）。"""
     _mk_alert("task_stuck", REPO, first_min_ago=10)
     _mk_task("t_ev_stuck", REPO, "running", started_min_ago=30)
     _mk_change(REPO, issue_id="#77", title="ev-test merge keyword-zzz", actor="liufei")
@@ -373,7 +334,7 @@ def test_q_searches_the_whole_source_not_just_the_loaded_page():
     assert [x["source"] for x in only_change["events"]] == ["change"], only_change["events"]
     assert only_change["q"] == "keyword-zzz"
 
-    only_task = ev.unified_events(USER, limit=50, q="T_EV_STUCK")          # 大小写不敏感
+    only_task = ev.unified_events(USER, limit=50, q="T_EV_STUCK")
     assert [x["source"] for x in only_task["events"]] == ["task"], only_task["events"]
 
     has_alert = ev.unified_events(USER, limit=50, q="task_stuck")
@@ -383,24 +344,17 @@ def test_q_searches_the_whole_source_not_just_the_loaded_page():
 
 
 def test_q_metacharacters_never_break_sql():
-    """LIKE 元字符/引号/超长输入都不得把 SQL 拼坏 —— 关键字永远只走参数绑定。
-
-    回归背景：SQL 文本里出现字面 `%` 又同时带参数时 pymysql 当格式符抛异常，调用处的 try
-    会吞掉异常 → 用户面事件整类**静默消失**（真机踩过）。这里逐个验，且要求**仍有结果**。
-    """
     _mk_alert("task_stuck", REPO, first_min_ago=10)
     _mk_change(REPO, title="ev-test merge", actor="liufei")
     for q in ("%", "_", "100%", "a_b", "%' OR '1'='1", "  ev-test  "):
         data = ev.unified_events(USER, limit=50, q=q)
         assert isinstance(data["events"], list), q
         assert data["q"] == q.strip()[:64], (q, data["q"])
-    # `%`/`_` 按通配符处理（与日志检索 logs.search 一致）→ 命中全部；超长截断到 64
     assert len(ev.unified_events(USER, limit=50, q="%")["events"]) >= 2
     assert ev.unified_events(USER, limit=50, q="x" * 200)["q"] == "x" * 64
 
 
 def test_q_audit_source_is_l2_only():
-    """审计来源的检索只在 L2 生效（用户面 want 里根本没有 audit）。"""
     _mk_audit()
     assert ev.unified_events(USER, limit=50, q="__test_ev_audit")["events"] == []
     data = ev.unified_events(USER, sources=["audit"], limit=50, allow_audit=True,
@@ -408,10 +362,8 @@ def test_q_audit_source_is_l2_only():
     assert [x["source"] for x in data["events"]] == ["audit"], data["events"]
 
 
-# ------------------------------------------------- S1 契约：state 全集 / 游标分页 / 截断标记
 
 def test_state_full_set_filter():
-    """`state` 全集：failed/stuck/done 直取；旧值 firing/resolved 保持兼容（含 stuck/failed 别名）。"""
     _mk_alert("task_stuck", REPO, first_min_ago=10)
     _mk_alert("task_failure_rate", REPO, status="resolved", first_min_ago=40, resolved_min_ago=30)
     _mk_task("t_ev_stuck", REPO, "running", started_min_ago=30)
@@ -424,18 +376,14 @@ def test_state_full_set_filter():
     assert srcs("failed") == ["task"]
     assert srcs("stuck") == ["task"]
     assert srcs("done") == ["change"]
-    assert srcs("firing") == ["monitor", "task"]      # 旧别名：firing 含 stuck
-    assert srcs("resolved") == ["monitor", "task"]    # 旧别名：resolved 含 failed
+    assert srcs("firing") == ["monitor", "task"]
+    assert srcs("resolved") == ["monitor", "task"]
     assert srcs("cancelled") == []
     assert srcs("") == ["change", "monitor", "task"]
-    # `state` 原样回显（前端据此高亮）
     assert ev.unified_events(USER, limit=50, state="failed")["state"] == "failed"
 
 
 def test_cursor_pagination_and_truncated_sources():
-    """游标分页：`before=next_cursor` 取下一页（不重不漏）；末页 `next_cursor=None`；
-    来源取满 limit → `truncated_sources` 报出来（该来源窗口可能还有更早的事件）。"""
-    # 7 条 > 取数窗口(3×limit=6) → 既要有下一页，也要报截断
     for i in range(7):
         _mk_change(REPO, issue_id=f"#{80 + i}", title=f"ev-test merge {i}")
 
@@ -450,14 +398,12 @@ def test_cursor_pagination_and_truncated_sources():
 
     end = ev.unified_events(USER, limit=2, before="2000-01-01T00:00:00+00:00|zzz")
     assert end["events"] == [] and end["next_cursor"] is None
-    # 非法游标当首页处理（不抛错）
     bad = ev.unified_events(USER, limit=2, before="not-a-cursor")
     assert bad["total"] == 2, bad
     assert ev.parse_cursor("") is None and ev.parse_cursor("a|b") == ("a", "b")
 
 
 def test_s1_contract_keys_present_on_every_source():
-    """S1 契约字段在四类来源上都存在（前端只依赖这些键，不再猜字段）。"""
     _mk_alert("task_stuck", REPO, first_min_ago=10)
     _mk_task("t_ev_stuck", REPO, "running", started_min_ago=30)
     _mk_change(REPO, issue_id="#7")
@@ -470,14 +416,12 @@ def test_s1_contract_keys_present_on_every_source():
         assert it["ts_kind"] in ("interval", "point")
         assert isinstance(it["next_step"], list) and it["next_step"], it
         assert set(it["target"]) == {"repo_key", "issue_id", "device_id"}
-    # 审计（L2）：瞬时事件且无下钻动作
     au = ev.unified_events(USER, sources=["audit"], limit=10, allow_audit=True,
                            global_scope=True)["events"]
     assert au and au[0]["ts_kind"] == "point" and au[0]["next_step"] == []
 
 
 def test_issue_5380_task_failed_root_cause_from_failure_info():
-    """Issue #5380：task_failed 给出根因类别（取自事件 failure_info），detail 不变。"""
     import json
     from src.kernel.session_manager import db, db_lock
     failure_info = json.dumps({

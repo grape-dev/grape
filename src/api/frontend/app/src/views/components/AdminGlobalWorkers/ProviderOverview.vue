@@ -64,7 +64,7 @@
                     <b>{{ w.name }}</b>
                     <div class="gw-small">{{ tr('worker_device_engines', { device: w.device_name || '—', n: w.online_engines || 0 }) }}</div>
                     <div class="gw-ov-cap">
-                      <!-- 概览也只留状态与版本；能力/校验明细在 Worker 列表的 tooltip 里 -->
+                      
                       <span class="gw-we-status" :title="workerStatusTip(w)">
                         <i :class="['gw-dot', 'is-' + workerStatusView(w).tone]" aria-hidden="true"></i>
                         <span>{{ workerStatusView(w).text }}</span>
@@ -102,8 +102,6 @@ defineProps([
   'workerVersionLabel',
   'workerVersionTitle',
 ])
-// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
-// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
@@ -114,7 +112,6 @@ const tr = (key, params) => t(key, params)
 .gw-provider-name-cell .gw-mono{max-width:100%}
 .gw-ov-cap{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px;font-size:10.5px;color:var(--gw-muted-2)}
 .gw-ver-inline code{font-size:10.5px;color:var(--gw-ink-3);background:var(--gw-soft-2);border-radius:4px;padding:0 4px}
-/* overview */
 .gw-overview{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:18px;align-items:start}
 .gw-inset{border:1px solid var(--gw-line2);border-radius:var(--gw-radius-sm);overflow:hidden;min-width:0;background:var(--gw-surface)}
 .gw-inset-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border-bottom:1px solid var(--gw-line2);background:var(--gw-bg)}
@@ -130,7 +127,6 @@ const tr = (key, params) => t(key, params)
 .gw-ov-list .when{min-width:44px;color:var(--gw-muted2);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gw-ov-worker{min-width:0}
 .gw-ov-worker b{display:block;font-size:12px;color:var(--gw-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* ── Provider Overview connection cards ─────────────────────────────── */
 .gw-conn-groups{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:14px}
 .gw-conn-group{border:1px solid var(--gw-line2);border-radius:10px;padding:12px 14px;min-width:0;background:var(--gw-surface)}
 .gw-conn-group.gw-conn-access{grid-column:1/-1}

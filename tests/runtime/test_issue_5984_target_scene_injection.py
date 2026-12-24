@@ -1,8 +1,3 @@
-"""Issue #5984：PR 订阅派发注入 TARGET_SCENE_ID / TARGET_SCENE。
-
-覆盖：订阅高级选项显式覆盖、PR 变更技能唯一反查、多候选 fail-closed、
-普通 Issue 路径不误注入。
-"""
 import json
 
 import pytest
@@ -136,7 +131,6 @@ def test_invalid_explicit_target_scene_fail_closed():
 
 
 def test_ordinary_subscription_no_changed_skill_zero_impact():
-    """普通 QA 订阅（未要求目标场景、无显式配置）：反查不到技能也不得留痕。"""
     _seed_scene("normal-sub")
     evt = _evt(["README.md"])
 
@@ -148,7 +142,6 @@ def test_ordinary_subscription_no_changed_skill_zero_impact():
 
 
 def test_ordinary_subscription_unique_lookup_zero_impact():
-    """普通 QA 订阅即便能唯一反查到场景，也不得注入、不得留痕。"""
     _seed_scene("normal-sub")
     _seed_scene("target-A", nodes=[{"tag": "qa", "skill": "changed-skill"}])
     evt = _evt(["skills/qa/changed-skill/SKILL.md"])
@@ -161,7 +154,6 @@ def test_ordinary_subscription_unique_lookup_zero_impact():
 
 
 def test_ordinary_subscription_multiple_candidates_zero_impact():
-    """普通 QA 订阅多候选时不得写 target_scene_unresolved。"""
     _seed_scene("normal-sub")
     _seed_scene("target-A", nodes=[{"tag": "qa", "skill": "changed-skill"}])
     _seed_scene("target-B", nodes=[{"tag": "qa", "skill": "changed-skill"}])

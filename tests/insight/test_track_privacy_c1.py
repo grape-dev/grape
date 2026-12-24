@@ -1,11 +1,3 @@
-"""C1 回归：隐私标识必须 PBKDF2 伪名入库，库内不落明文。
-
-架构守护 3.0 复审 C1（Medium）整改：`user_id/org_id/device_id/ip` 原先是明文或
-HMAC-SHA256 截断，规则要求不可逆用 PBKDF2。整改后：
-- 四个出口统一走 `privacy.*_ref`（PBKDF2-HMAC-SHA256，120000 次，确定性摘要）
-- `build_row` 落库的 user/org/device 不含明文，长度与列宽一致
-- 密钥未配置时 fail-closed（空串），不回落明文或可逆哈希
-"""
 import hashlib
 import hmac
 

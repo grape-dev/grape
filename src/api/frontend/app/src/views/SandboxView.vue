@@ -1,8 +1,8 @@
 <template>
   <div style="padding: 0" :data-langver="langVer">
-    <!-- ============ Provider 详情页 ============ -->
+    
     <div v-if="activeTab === 'providers' && view === 'detail' && selectedProvider">
-      <!-- Provider 信息卡片 -->
+      
       <div class="apple-card" style="padding: 16px; margin-bottom: 16px">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap">
           <h2 style="font-size: 16px; font-weight: 600">
@@ -45,7 +45,7 @@
             >{{ selectedProvider.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
           </span>
         </div>
-        <!-- 健康检查结果位 -->
+        
         <div
           v-if="healthResults[selectedProvider.id]"
           style="font-size: 11px; margin-bottom: 10px; padding: 5px 10px; border-radius: 6px"
@@ -59,8 +59,8 @@
           <div :title="selectedProvider.scope"><span style="color: var(--t3)">{{ t('sbx.scope') }}:</span> {{ selectedProvider.scope === 'global' ? (t('sbx.scope_global')) : (selectedProvider.scope === 'repo' ? (t('sbx.scope_repo')) : (t('sbx.scope_user'))) }}</div>
           <div v-if="selectedProvider.scope === 'repo' && selectedProvider.repo_key" :title="selectedProvider.repo_key"><span style="color: var(--t3)">{{ t('sbx.repo_col') }}:</span> {{ truncate(selectedProvider.repo_key, 30) }}</div>
           <div :title="String(selectedProvider.max_sandboxes || 10)"><span style="color: var(--t3)">{{ t('sbx.max_sandboxes') }}:</span> {{ selectedProvider.max_sandboxes || 10 }}</div>
-          <!-- 动态展示平台特有字段 -->
-          <!-- 动态展示平台特有字段（自动接入的 DevBox 不展示：gateway/TLS 由 AK/SK 换发链托管） -->
+          
+          
           <template v-if="!isAutoDevbox(selectedProvider) && selectedProvider.scope !== 'global'">
             <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title">
               <div v-for="field in group.fields" :key="field.name">
@@ -76,7 +76,7 @@
         </div>
       </div>
 
-      <!-- 模板列表 -->
+      
       <div class="apple-card" style="padding: 16px">
         <div class="cd-h" style="justify-content: space-between; margin-bottom: 12px">
           <h2 style="font-size: 14px; font-weight: 600">📋 {{ t('sbx.engine_templates') }}</h2>
@@ -161,13 +161,13 @@
       </div>
     </div>
 
-    <!-- ============ 弹窗：新增/编辑 Provider ============ -->
+    
     <div v-if="showProviderDialog" class="sbx-modal" @click.self="showProviderDialog = false">
       <div class="apple-card" style="padding: 24px; width: 440px; max-width: 90vw; max-height: 85vh; overflow-y: auto">
         <h2 style="font-size: 15px; margin-bottom: 16px">{{ editingProvider ? (t('sbx.dialog_edit_title')) : (t('sbx.dialog_add_title')) }}</h2>
         <div style="margin-bottom: 10px">
           <label class="sbx-label">{{ t('sbx.name') }}</label>
-          <!-- Provider 名=凭据名（Worker 设备页改凭据名全链跟随），编辑态只读展示 -->
+          
           <input
             v-model="providerForm.name"
             style="width: 100%; padding: 8px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); font-size: 13px; color: var(--t3); cursor: not-allowed"
@@ -181,7 +181,7 @@
             <option v-for="p in platforms" :key="p.platform" :value="p.platform">{{ p.platform }}</option>
           </select>
         </div>
-        <!-- 自动接入的 DevBox：API URL/Key 与 gateway/TLS 由 AK/SK 换发链托管，不进表单 -->
+        
         <div v-if="!isAutoDevbox(editingProvider)" style="margin-bottom: 10px">
           <label class="sbx-label">API URL</label>
           <input v-model="providerForm.endpoint" class="sbx-input" placeholder="https://cube.example.com">
@@ -192,7 +192,7 @@
         </div>
         <div v-if="isAutoDevbox(editingProvider)" style="margin-bottom: 10px; padding: 8px; border: 1px solid var(--b); border-radius: 8px; background: var(--bg); font-size: 12px; color: var(--t3)" :title="t('sbx.auto_managed_tip')">🤖 {{ t('sbx.auto_managed') }}</div>
         <div style="margin-bottom: 10px">
-          <!-- 级别只读展示——范围在凭据上改（重新生成凭据），平台编辑只管接入配置 -->
+          
           <label class="sbx-label">{{ t('sbx.scope_ro_label') }}</label>
           <div style="padding: 8px; border: 1px solid var(--b); border-radius: 8px; background: var(--bg); font-size: 12px; color: var(--t3)" :title="t('sbx.scope_hint')">
             {{ providerForm.scope_level === 'global' ? (t('sbx.scope_global_label')) : providerForm.scope_level === 'repo' ? (t('sbx.scope_repo_label')) : (t('sbx.scope_user_label')) }}
@@ -202,8 +202,8 @@
           <label class="sbx-label">Max Sandboxes</label>
           <input v-model.number="providerForm.max_sandboxes" type="number" min="1" max="20" class="sbx-input">
         </div>
-        <!-- 动态平台专属字段 -->
-        <!-- 动态平台专属字段（自动接入的 DevBox 不渲染，字段由换发链托管） -->
+        
+        
         <div v-if="!isAutoDevbox(editingProvider)" v-for="group in currentPlatformSchema.groups" :key="group.title" style="border-top: 1px solid var(--b); padding-top: 10px; margin-top: 10px">
           <label v-if="group.title" class="sbx-label">{{ group.title }}</label>
           <div v-for="field in group.fields" :key="field.name" style="margin-bottom: 8px">
@@ -254,7 +254,7 @@
       </div>
     </div>
 
-    <!-- ============ 弹窗：沙箱启动失败原因 ============ -->
+    
     <div v-if="sandboxErrorModal.visible" class="sbx-modal" @click.self="sandboxErrorModal.visible = false">
       <div style="background: var(--c); border-radius: 14px; padding: 20px; max-width: 560px; width: 90%; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15)">
         <h3 style="font-size: 14px; font-weight: 600; margin-bottom: 4px">{{ t('sbx.setup_error_title') }}</h3>
@@ -267,7 +267,7 @@
       </div>
     </div>
 
-    <!-- ============ 弹窗：新增/编辑模板 ============ -->
+    
     <div v-if="showTemplateDialog" class="sbx-modal sbx-modal--pad" @click.self="showTemplateDialog = false">
       <div class="apple-card" style="padding: 24px; width: 400px; max-width: 90vw; max-height: calc(100vh - 40px); overflow-y: auto">
         <h2 style="font-size: 14px; margin-bottom: 12px">{{ editingTemplate ? (t('sbx.tpl_edit')) : (t('sbx.tpl_add')) }}</h2>
@@ -336,10 +336,6 @@
 </template>
 
 <script>
-// 沙箱平台管理页 — B2 移植（源 legacy static/js/pages/sandbox.js 711 行，Vue3 createApp
-// 字符串模板 → SFC 选项式直译）。18 个功能点全量保留（见
-// docs todo/2026-11-13-sandbox-frontend-feature-points.md）。
-// 文案沿用原 isZh 双语内联形态（不走 locale key，避免 i18n 依赖）。
 import { repoKeyOf } from '../lib/repo-provider.js'
 
 const G = globalThis
@@ -348,9 +344,9 @@ export default {
   data() {
     return {
       activeTab: 'providers',
-      view: 'list', // list | detail（列表视图已按 2026-10-30 裁定移除，仅深链/单 Provider 落详情）
+      view: 'list',
       isZh: typeof G.I18N !== 'undefined' && G.I18N && G.I18N.getLang ? G.I18N.getLang() === 'zh' : true,
-      langVer: 0, // 语言切换重渲染锚（setLang 就位后派发 grape:langchange）
+      langVer: 0,
       platforms: [],
       providers: [],
       providerLoading: false,
@@ -380,14 +376,12 @@ export default {
     providerTotalPages() {
       return Math.max(1, Math.ceil(this.providerTotal / this.providerPageSize))
     },
-    // [USP] 平台能力位——manifest.capabilities 是否含 list_templates（不支持的平台扫描按钮禁用）
     scanCapable() {
       const sp = this.selectedProvider || {}
       const pf = (this.platforms || []).find((p) => p.platform === sp.platform)
       const caps = (pf && pf.manifest && pf.manifest.capabilities) || null
       return caps ? caps.indexOf('list_templates') !== -1 : null
     },
-    // [repo-llm-credential] 凭据来源标签（按 Provider 关联凭据 scope——列表输出已 JOIN）
     llmCredSourceLabel() {
       const sc = (this.selectedProvider && this.selectedProvider.scope) || ''
       return this.t(sc === 'global' ? 'sbx.src_system' : sc === 'repo' ? 'sbx.src_repo' : 'sbx.src_user')
@@ -410,7 +404,7 @@ export default {
     },
     'providerForm.scope_level'(newVal) {
       if (newVal !== 'repo' || !this.providerForm) return
-      if (this.providerForm.repo_key && this.providerForm.repo_key !== this._lastAutoRepoKey) return // 用户手输过
+      if (this.providerForm.repo_key && this.providerForm.repo_key !== this._lastAutoRepoKey) return
       const rk = this._currentWorkRepoKey()
       if (rk) {
         this.providerForm.repo_key = rk
@@ -422,14 +416,12 @@ export default {
     this.loadPlatforms()
       .then(() => this.loadProviders())
       .then(() => this._maybeDeepLink())
-    // #sandbox/provider/{id} 深链——Worker 设备卡「详情」直达平台详情
     if (!G._sbHashListener) {
       G._sbHashListener = true
       G.addEventListener('hashchange', () => this._maybeDeepLink())
     }
     if (!G._sbLangListener) {
       G._sbLangListener = true
-      // G-18 词条化后文案走 t()：切换语言需触发整组件重渲染（模板读 langVer 锚）
       G.addEventListener('grape:langchange', () => {
         this.isZh = G.I18N && G.I18N.getLang ? G.I18N.getLang() === 'zh' : true
         this.langVer += 1
@@ -438,7 +430,6 @@ export default {
   },
   methods: {
     t(key, vars) {
-      // i18n pack 按模块名分层（shell/locales/<lang>/sandbox.json → 'sandbox.'），同 ObservabilityView 的 observability. 前缀模式
       return G.I18N && G.I18N.t ? G.I18N.t('sandbox.' + key, vars) || G.I18N.t(key, vars) || key : key
     },
     async loadPlatforms() {
@@ -453,7 +444,6 @@ export default {
       return { name: '', platform: '', endpoint: '', api_key: '', max_sandboxes: 10, enabled: true, scope_level: 'user', repo_key: this._currentWorkRepoKey(), _was_global: false }
     },
     _initPlatformFields(platform) {
-      // 清除旧平台的动态字段（保留通用字段）
       const commonKeys = new Set(['name', 'platform', 'endpoint', 'api_key', 'max_sandboxes', 'enabled', 'scope_level', 'repo_key', '_was_global'])
       const allUiFields = new Set()
       ;(this.platforms || []).forEach((p) => {
@@ -468,7 +458,6 @@ export default {
           delete this.providerForm[k]
         }
       })
-      // 初始化新平台的字段默认值
       const p = (this.platforms || []).find((x) => x.platform === platform)
       if (!p || !p.ui_schema) return
       ;(p.ui_schema.groups || []).forEach((g) => {
@@ -479,7 +468,6 @@ export default {
         })
       })
     },
-    // ===== Provider 列表 =====
     async loadProviders() {
       this.providerLoading = true
       try {
@@ -494,7 +482,6 @@ export default {
       }
       this.providerLoading = false
     },
-    // ===== Provider 详情 =====
     async selectProvider(p) {
       this.selectedProvider = p
       this.view = 'detail'
@@ -514,7 +501,6 @@ export default {
       return [...out].sort()
     },
     async _checkLlmCredReady(p) {
-      // 来源位置未配置 → 黄色警示（个人级查用户凭据；全局/仓库级查当前工作仓库）
       this.llmCredReady = null
       try {
         const sc = (p && p.scope) || ''
@@ -539,18 +525,11 @@ export default {
         this.llmCredReady = null
       }
     },
-    // [平台列表页移除 2026-10-30 用户裁定] 返回改为回 Agent 运行时页(列表视图废弃)
     backToList() {
       this.selectedProvider = null
       G.app.nav('runtimes')
     },
     _maybeDeepLink() {
-      // 解析 #sandbox/provider/{id}——loadProviders 完成后按 id 进详情；
-      // 裸 #sandbox(列表)不再展示——单 Provider 直进详情, 多 Provider/无法定位重定向运行时页
-      // hash 先 decodeURIComponent 再匹配：详情按钮走 app.nav('sandbox','provider/{id}')，
-      // shell 的 _pushHistory 对 param 整段 encodeURIComponent → #sandbox/provider%2F{id}；
-      // legacy 直设 hash 不编码，两种形态 decode 后统一为字面 /。（Vue 移植回归：编码形态
-      // 曾失配 → 兜底 nav('runtimes') 弹回设备页，实测 push:#sandbox/provider%2F3）
       try {
         const m = decodeURIComponent(location.hash || '').match(/^#sandbox\/provider\/([^/?#]+)/)
         if (!this.providers || !this.providers.length) return
@@ -562,7 +541,6 @@ export default {
             return
           }
         }
-        // 无 id/查不到(含裸 #sandbox): 列表视图已删——兜底落地
         if (this.view === 'list') {
           if (this.providers.length === 1) {
             this.selectProvider(this.providers[0])
@@ -571,14 +549,11 @@ export default {
           }
         }
       } catch (e) {
-        /* 深链解析失败忽略 */
       }
     },
     viewSandboxes(pid) {
-      // 沙箱列表已迁运行驾驶舱——app.nav 触发视图切换与 history
       G.app.nav('observability', pid ? 'sandboxes?provider_id=' + encodeURIComponent(pid) : 'sandboxes')
     },
-    // ===== Provider CRUD =====
     _currentWorkRepoKey() {
       let r = null
       try {
@@ -605,10 +580,6 @@ export default {
       this._initPlatformFields(this.providerForm.platform)
       this.showProviderDialog = true
     },
-    // [DevBox 自动接入] extra_config 带 relay_key_id = AK/SK 换发链托管的 DevBox Provider：
-    // API URL/Key 与 gateway/TLS 字段由换发链写入，详情/编辑均不展示、保存不覆盖（protect 回收档案）。
-    // 判据只用换发链留下的 relay_key_id 档案，不按平台名写死分支（Issue #5124 守卫：
-    // 平台名不得参与显示/隐藏判定；relay_key_id 只由 AK/SK 换发链写入）。
     isAutoDevbox(p) {
       return !!(p && p.extra_config && p.extra_config.relay_key_id)
     },
@@ -641,11 +612,7 @@ export default {
         alert(this.t('sbx.name_endpoint_required'))
         return
       }
-      // [DevBox 自动接入] 托管字段不进表单 → required 校验与 extra_config 组装一并跳过：
-      // PUT extra_config 非空即整体覆盖，且 _validate_extra_config 白名单会丢 relay_key_id，
-      // 发送组装结果会把回收档案洗掉（吊销链断）。省缺 → 后端保留 DB 旧值。
       const autoDbx = this.isAutoDevbox(this.editingProvider)
-      // 前端必填校验
       const schema = this.currentPlatformSchema
       if (!autoDbx) {
         for (let gi = 0; gi < (schema.groups || []).length; gi++) {
@@ -659,7 +626,6 @@ export default {
         }
       }
       try {
-        // 动态组装 extra_config
         const extra = {}
         if (!autoDbx) {
           ;(schema.groups || []).forEach((g) => {
@@ -701,7 +667,6 @@ export default {
         await G.API.put('/settings/sandbox-providers/' + p.id + '/toggle', { enabled: !p.enabled })
         p.enabled = !p.enabled
         await this.loadProviders()
-        // selectedProvider 独立引用 → 从刷新后的列表找回同 id 行同步（详情页徽标/按钮文案即时更新）
         if (this.selectedProvider && this.selectedProvider.id === p.id) {
           const fresh = (this.providers || []).find((x) => x.id === p.id)
           if (fresh) this.selectedProvider = { ...this.selectedProvider, ...fresh }
@@ -727,7 +692,6 @@ export default {
         this.healthResults = { ...this.healthResults, [p.id]: { healthy: false, reason: e.message } }
       }
     },
-    // ===== 模板 =====
     async loadTemplates(providerId) {
       this.templateLoading = true
       try {
@@ -747,7 +711,6 @@ export default {
         const arr = JSON.parse(t.engines || '[]')
         if (Array.isArray(arr)) arr.forEach((et) => { cur[et] = 'preinstalled' })
       } catch (_) {}
-      // [云沙箱禁自动安装] 引擎模式已无意义（install 通道已移除），绑定统一归一 preinstalled
       Object.keys(cur).forEach((et) => { cur[et] = 'preinstalled' })
       this.templateForm = {
         name: t.name || '',
@@ -771,7 +734,6 @@ export default {
       }
     },
     toggleEngineMode(et, mode) {
-      // 互斥三态: 点击已选中的 → 取消; 点击另一个 → 切换
       if (this.templateForm.engines[et] === mode) {
         delete this.templateForm.engines[et]
       } else {
@@ -792,7 +754,6 @@ export default {
           const d = await G.API.post('/settings/sandbox-templates', body)
           tid = d.id
         }
-        // 内置引擎勾选 → 同步 bind-engine（新增/编辑统一处理）
         if (tid) {
           const want = Object.keys(this.templateForm.engines || {})
           let have = []
@@ -838,7 +799,6 @@ export default {
         this._handleError(e)
       }
     },
-    // ===== 沙箱错误查看 =====
     openSandboxError(s) {
       this.sandboxErrorModal = { visible: true, sandboxId: s.sandbox_id, error: s.last_error || (this.t('sbx.no_error_recorded')) }
     },
@@ -895,7 +855,6 @@ export default {
       }
       this.checkingTemplateId = 0
     },
-    // ===== 工具 =====
     _handleError(e) {
       let msg = e.message || 'error'
       try {
@@ -936,8 +895,6 @@ export default {
       return val || '—'
     },
     parseEngines(t) {
-      // 空数组不能返回空串——模板行会渲染出一颗「有底无边距无字」的空药丸（2026-11-18 实测），
-      // 没有绑定引擎时统一显示占位符，与 v-else 分支同口径。
       try {
         const e = JSON.parse(t.engines || '[]')
         if (Array.isArray(e)) return e.length ? e.join(', ') : '—'
@@ -951,9 +908,6 @@ export default {
 </script>
 
 <style scoped>
-/* D2（架构守护）：本页徽标/横幅原先写行内裸色值，现统一走页面私有令牌（--sbx- 前缀）。
-   浅色值 = 原字面色（本仓既有 Tailwind 600/700 档调色板），暗色档只提亮文字、
-   底色换成同色低透明叠层；两档文字对比度均 ≥4.5:1，未新造颜色体系。 */
 :global(:root) {
   --sbx-blue-fg: #0b5cad;
   --sbx-blue-bg: #e0efff;
@@ -986,7 +940,6 @@ export default {
   --sbx-bad-fg: #ff8a80;
   --sbx-bad-fg-2: #ff8a80;
 }
-/* 'auto' 只在系统偏好深色时跟随，键位与 tokens.css 同源。 */
 @media (prefers-color-scheme: dark) {
   :global(:root[data-theme-mode='auto']) {
     --sbx-blue-fg: #4da3ff;
@@ -1005,8 +958,6 @@ export default {
     --sbx-bad-fg-2: #ff8a80;
   }
 }
-/* 本页原先「零 style 块、样式全内联」（2026-11-18 收敛）：把四处重复内联抽成类，
-   暗色/主题适配只改一处；独有几何仍留在行内，避免大改模板结构。 */
 .sbx-label {
   font-size: 11px;
   color: var(--t3);
@@ -1030,7 +981,6 @@ export default {
 .sbx-input.mono {
   font-family: monospace;
 }
-/* 证书/JSON 这类多行文本域：等宽 + 定高 + 可纵向拉伸 */
 .sbx-input.ta {
   height: 80px;
   font-size: 11px;

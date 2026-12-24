@@ -1,13 +1,3 @@
-/**
- * Issue #2346 任务接管：前端状态面（2026-11-13 补齐）
- *
- * 后端 takeover 是一等资源（8 个 /api/takeover/* 接口），但 Vue 线此前零入口。
- * 按「正式版不建运维面板、状态用徽标」的口径，前端只做两件事：
- *   T1. 看板卡 / 任务详情头打「接管中」药丸（谁 · 哪台机器 · 什么 agent）
- *   T2. 点药丸 = 结束接管（abort，只停本节点不重派），带确认弹层
- *   T3. 会话来自服务端 /takeover/sessions?repo_key=&status=active（刷新后仍在）
- *   T4. 文案 zh/en 齐备；药丸样式符合全站药丸语言（11px/600/999px）
- */
 'use strict';
 
 const test = require('node:test');

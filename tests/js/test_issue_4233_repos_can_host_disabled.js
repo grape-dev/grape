@@ -1,19 +1,3 @@
-/*
- * Issue #4233 — 无托管权限（can_host=false）项目卡片禁用态
- *
- * 断言策略：纯源码匹配 + 关键路径真实执行（提取函数体到沙箱运行，断言实际行为）。
- *
- * 覆盖：
- *   1. can_host=false 分支渲染 disabled 按钮，不再绑定 hostNoPermission / 不发请求
- *   2. 禁用文案复用 repos.card.no_permission_host，并用 title 说明权限要求
- *   3. 禁用态样式：cursor:not-allowed、hover 不出现实心高亮
- *   4. is_hosted / can_host 两个分支外观与行为零回归
- *   5. 死代码 hostNoPermission 已移除
- *   6. zh/en 词条同步（no_permission_host + no_permission_host_title）
- *   7. 凭据刷新后真实清缓存（执行 refreshRepoCreds，断言清内存 + localStorage）
- *   8. 刷新凭据返回大厅真实重取（执行 _goToReposInner，断言真的 GET /repos/member 并重挂）
- *   9. ReposView 重挂后真实重取（执行 onMounted + loadProjects，种子路径也静默重拉）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -38,7 +22,6 @@ const EN = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/en/repos.json'), 'utf8')
 );
 
-// ── 源码提取：按花括号配平取函数体（vm 沙箱执行用）──
 function extractFunctionBody(src, name) {
   const start = src.indexOf('function ' + name + '(');
   if (start < 0) return null;
@@ -324,7 +307,6 @@ check('ReposView 重挂后真实重取（执行 onMounted + loadProjects，种�
     return { state: state, apiCalls: apiCalls };
   }
 
-  // 种子路径：initialRepos 只是首屏缓存，挂载后仍必须真实重拉
   const seeded = mountWith([{ name: 'seed-cache' }]);
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(
@@ -334,7 +316,6 @@ check('ReposView 重挂后真实重取（执行 onMounted + loadProjects，种�
   assert.strictEqual(seeded.state.repos.value[0].name, 'remote-fresh', '种子路径重取结果应覆盖旧缓存');
   assert.strictEqual(seeded.state.projectsLoaded.value, true, '重取完成后应标记 loaded');
 
-  // 无种子路径：常规挂载同样真实拉取
   const plain = mountWith(null);
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(

@@ -1,17 +1,3 @@
-"""Issue #4340: 停机汇总行计数口径——候选数不得冒充失败数。
-
-缺陷（生产 2.3.0a1）：`terminate_active_agents` 汇总行用 `len(stale_tasks)`（候选总数）
-输出 `marked N stale task(s) as failed`。REMOTE 任务（worker 承载，credential_id>0）走
-`pending_self_report` 不计失败，REMOTE-only 窗口因此虚报（生产 9/9 全 REMOTE、真实 failed=0）。
-
-覆盖：
-1. REMOTE-only：`failed_direct=0` / `pending_self_report=N`，且全程无 `as failed` 汇总文案；
-2. DIRECT-only：`failed_direct=N`，与 `agent_tasks.status='failed'` 条数相等；
-3. 混合：`candidates = failed_direct + pending_self_report`；
-4. 竞态：SELECT 与 UPDATE 之间任务被并发自报推进到终态 → UPDATE 命中 0 行，
-   `failed_direct` 不增加、已终态任务不被覆写成 failed；
-5. 无候选：不输出汇总行。
-"""
 import logging
 import os
 import sys
@@ -96,7 +82,6 @@ def _failed_rows():
 
 
 class _RacingCursor:
-    """代理游标：在判死 / 置 pending 的 UPDATE 之前把目标任务翻成终态，模拟并发自报竞态。"""
 
     _INTERCEPT = ("UPDATE agent_tasks SET status='failed'",
                   "UPDATE agent_tasks SET status='pending_self_report'")
@@ -154,7 +139,6 @@ def _fixture():
 
 class TestSweepCounts:
     def test_remote_only_reports_no_failure(self, caplog):
-        """REMOTE-only：failed_direct=0 / pending_self_report=N，且不含 as failed 文案。"""
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         for i in range(3):
             _seed_task(f"t_i4340_remote_{i}", RT_REMOTE, 9740 + i)
@@ -168,7 +152,6 @@ class TestSweepCounts:
             assert _task_row(f"t_i4340_remote_{i}")[0] == "pending_self_report"
 
     def test_direct_only_counts_real_failures(self, caplog):
-        """DIRECT-only：failed_direct 与 agent_tasks.status='failed' 条数相等。"""
         _seed_runtime(RT_DIRECT, 0)
         for i in range(2):
             _seed_task(f"t_i4340_direct_{i}", RT_DIRECT, 9743 + i)
@@ -181,7 +164,6 @@ class TestSweepCounts:
         assert _failed_rows() == 2
 
     def test_mixed_candidates_split(self, caplog):
-        """混合：candidates = failed_direct + pending_self_report。"""
         _seed_runtime(RT_DIRECT, 0)
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i4340_mix_direct", RT_DIRECT, 9745)
@@ -198,7 +180,6 @@ class TestSweepCounts:
         assert _task_row("t_i4340_mix_remote_a")[0] == "pending_self_report"
 
     def test_race_zero_row_not_counted(self, caplog, monkeypatch):
-        """竞态：任务在 SELECT 与 UPDATE 之间自报终态 → 命中 0 行，不计 failed_direct。"""
         import src.kernel.session_manager as sm
         _seed_runtime(RT_DIRECT, 0)
         _seed_task("t_i4340_race", RT_DIRECT, 9748)
@@ -215,7 +196,6 @@ class TestSweepCounts:
         assert _event_status(9748) == "running", "竞态行不写事件终态（由自报方收口）"
 
     def test_race_remote_zero_row_not_counted(self, caplog, monkeypatch):
-        """竞态：REMOTE 任务在置 pending 前已自报终态 → 不计 pending_self_report。"""
         import src.kernel.session_manager as sm
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i4340_race_remote", RT_REMOTE, 9749)
@@ -231,7 +211,6 @@ class TestSweepCounts:
         assert _event_status(9749) == "running"
 
     def test_no_candidates_no_summary(self, caplog):
-        """无运行中任务时不输出汇总行（保留原行为）。"""
         _seed_runtime(RT_DIRECT, 0, busy=0)
         msgs = _run_sweep(caplog)
         assert not [m for m in msgs if SUMMARY_PREFIX in m]

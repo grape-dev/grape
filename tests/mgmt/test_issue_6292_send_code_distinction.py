@@ -1,16 +1,3 @@
-"""Issue #6292：auth send-code 503 必须区分「provider 未配置」与「上游不可用」。
-
-背景：master-005 事故时段 auth 验证码类端点 51 条 503，运维无法从状态面区分是
-「邮件 provider 没配」（feature-off，不算事故）还是「SMTP/Resend 上游不可用」
-（真故障），也无法解释为什么发码失败落到 429「被限流」。
-
-修复口径（错误码 + 日志字段）：
-- provider 未配置 → 503 ``EMAIL_NOT_CONFIGURED`` + 日志 ``reason=provider_unconfigured``；
-- 上游邮件服务不可用 / 发信失败 → 503 ``CODE_SEND_FAILED``
-  + 日志 ``reason=upstream_unavailable``；
-- 落库失败 → 503 ``CODE_STORE_FAILED`` + 日志 ``reason=store_unavailable``；
-- 真正的限流 → 429 ``RATE_LIMITED`` / ``IP_LIMITED``（不得把上游故障伪装成限流）。
-"""
 import logging
 
 import pytest
@@ -81,7 +68,6 @@ def test_rate_limit_stays_429():
 
 
 def test_grape_auth_send_failure_paths_use_helper_source_guard():
-    """所有 send_code 失败分支必须走统一分流，禁止残留 429 一律兜底。"""
     import inspect
     from src.domains.mgmt.routes import grape_auth
     src = inspect.getsource(grape_auth)
@@ -89,7 +75,6 @@ def test_grape_auth_send_failure_paths_use_helper_source_guard():
     assert "raise HTTPException(status_code=429, detail=_rate_limit_detail(result))" not in src, (
         "仍有 send_code 失败分支把上游故障伪装成 429"
     )
-    # 6 个发码端点 + oauth associate 都必须接线
     for scene in ("register", "reset_password", "set_password", "change_email",
                   "delete_account", "unlock_account", "oauth_associate"):
         assert f'_raise_send_code_failure(result, "{scene}")' in src or scene == "change_email", (
@@ -98,7 +83,6 @@ def test_grape_auth_send_failure_paths_use_helper_source_guard():
 
 
 def test_email_change_service_maps_send_failure_to_503_source_guard():
-    """change-email 的领域服务发码失败同样分流到 503，不得硬编码 429。"""
     import inspect
     from src.domains.mgmt.auth import email_change
     src = inspect.getsource(email_change)

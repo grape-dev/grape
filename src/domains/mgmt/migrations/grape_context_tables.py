@@ -1,4 +1,3 @@
-"""grape-context target and scheduling queue tables (mgmt owner)."""
 from __future__ import annotations
 
 TABLES = {

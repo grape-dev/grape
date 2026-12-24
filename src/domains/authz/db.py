@@ -1,12 +1,3 @@
-"""authz 域 · 表连接与幂等初始化（auth 表落 mgmt 库）。
-
-DDL 与 mgmt 同库不同表：`init()` 只做 CREATE IF NOT EXISTS + 补列，不维护
-auth 自己的迁移台账；表结构版本由 mgmt 的迁移台账统一登记。
-
-配置：
-- `GRAPE_AUTHZ_DSN=mysql://user@host:3306/grape_dev_mgmt`（部署，口令走环境/密钥注入）
-- `GRAPE_AUTHZ_DB=<path.sqlite>`（本地/测试，默认 `grape_authz.sqlite`）
-"""
 
 from __future__ import annotations
 
@@ -30,7 +21,6 @@ _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
 LEGACY_DENY_RULE_TABLE = "grape_t_auth_deny_rule"
-# <undecided: 需要 PDP 建连失败率与依赖超时分布测量>；未配置时沿用驱动默认。
 def _connect_timeout_seconds() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
                          os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "")).strip()
@@ -46,7 +36,6 @@ AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = _connect_timeout_seconds()
 
 
 def target() -> str:
-    """连接目标：优先 DSN，其次 sqlite 路径，最后本地默认文件。"""
     return (
         os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
         or os.environ.get("GRAPE_AUTHZ_DB", "").strip()
@@ -71,7 +60,6 @@ def _split_sql(script: str) -> list[str]:
 
 
 class _Cursor:
-    """sqlite3 / pymysql 的统一子集：execute / fetchone / fetchall。"""
 
     def __init__(self, raw: Any, dialect: str):
         self._raw = raw
@@ -79,7 +67,6 @@ class _Cursor:
 
     def execute(self, sql: str, params: tuple = ()):
         if self._dialect == "mysql":
-            # 业务 SQL 统一 qmark；MySQL 侧换 pyformat，字面 % 需转义
             self._raw.execute(sql.replace("%", "%%").replace("?", "%s"), params or ())
         else:
             self._raw.execute(sql, params or ())
@@ -93,12 +80,10 @@ class _Cursor:
 
     @property
     def rowcount(self) -> int:
-        """受影响行数（DELETE/UPDATE 用）；两方言的原始游标都提供该属性。"""
         return int(getattr(self._raw, "rowcount", 0) or 0)
 
 
 class _Conn:
-    """单进程单连接 + 锁（与既有域同款取舍；后续接连接池时只换本类）。"""
 
     def __init__(self, target: str):
         self.target = target
@@ -125,7 +110,7 @@ class _Conn:
             return
         try:
             self._raw.ping(reconnect=True)
-        except Exception:  # noqa: BLE001 —— 连接失效就重建
+        except Exception:
             self._connect()
 
     def execute(self, sql: str, params: tuple = ()):
@@ -147,7 +132,7 @@ class _Conn:
         with self._lock:
             try:
                 self._raw.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             self._raw = None
 
@@ -162,7 +147,6 @@ class _Conn:
 
 
 def _mysql_errno(exc: Exception) -> Any:
-    """Extract the MySQL error code from a driver exception."""
     args = getattr(exc, "args", ())
     return args[0] if args else None
 
@@ -172,18 +156,16 @@ def _mysql_ddl(stmt: str) -> str:
 
 
 def _init_schema(conn: _Conn) -> None:
-    """幂等建表 + 建索引；MySQL 侧重复索引（1061）忽略。"""
     for stmt in DDL_STATEMENTS:
         conn.execute(_mysql_ddl(stmt) if conn.dialect == "mysql" else stmt, ())
     for stmt in INDEX_STATEMENTS:
         if conn.dialect == "mysql":
-            # MySQL 不支持 CREATE INDEX IF NOT EXISTS；重复索引按 1061 忽略
             sql = stmt.replace("IF NOT EXISTS ", "")
         else:
             sql = stmt
         try:
             conn.execute(sql, ())
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             code = _mysql_errno(exc)
             if conn.dialect == "mysql" and code == MYSQL_INDEX_DUPLICATE_ERRNO:
                 continue
@@ -194,17 +176,12 @@ def _init_schema(conn: _Conn) -> None:
 
 
 def _drop_deny_rule(conn: _Conn) -> None:
-    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。
-
-    生产 mgmt 账号没有 DROP 权限：只有旧表确实存在时才尝试删除；表不存在直接跳过，
-    存在但无权限（1142）时记告警继续启动。deny 模型已下线，旧表不再使用。
-    """
     if LEGACY_DENY_RULE_TABLE not in conn.table_names():
         return
     try:
         conn.execute(f"DROP TABLE IF EXISTS {LEGACY_DENY_RULE_TABLE}")
         conn.commit()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         code = _mysql_errno(exc)
         if conn.dialect == "mysql" and code in (
             MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
@@ -217,11 +194,10 @@ def _drop_deny_rule(conn: _Conn) -> None:
 
 
 def _add_binding_layer(conn: _Conn) -> None:
-    """给 binding 补 layer（就近覆盖的依据）；MySQL 重复列按 1060 忽略。"""
     if conn.dialect == "mysql":
         try:
             conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer VARCHAR(16) NULL")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if _mysql_errno(exc) != MYSQL_DUPLICATE_COLUMN_ERRNO:
                 raise
     else:
@@ -237,7 +213,6 @@ def _ensure_schema(conn: _Conn) -> None:
 
 
 def init(target_override: str | None = None) -> _Conn:
-    """幂等初始化；重复调用返回同一连接。"""
     global _conn, _dialect
     with _lock:
         if _conn is not None:
@@ -255,7 +230,6 @@ def conn() -> _Conn:
 
 
 def reset() -> None:
-    """仅测试用：关闭并丢弃当前连接。"""
     global _conn
     with _lock:
         if _conn is not None:

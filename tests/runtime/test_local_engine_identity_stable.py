@@ -1,17 +1,3 @@
-"""重部署不再新增本机引擎行：`engine_host()` 提供稳定身份（上游 Issue #13 / GitCode #2094）。
-
-容器/Pod 每次重建 hostname 都会变，而 `host_name` 是本机引擎自然键的一部分
-（`UNIQUE (credential_id, name, scope, owner_id, host_name)`，见 `src/domains/runtime/schema_ddl.py`）。
-不固定它：每次重部署就多一条永远离线的引擎行 + 一条离线设备记录，场景节点绑定的引擎也会
-停在旧行上（表现为「场景绑定的引擎全部离线」）。
-
-托管镜像的 entrypoint 现在把身份固定成数据卷里的 `instance-id`（导出 `GRAPE_HOSTNAME`），
-本用例锁定该契约：
-  · 设了 `GRAPE_HOSTNAME` → 同一身份两次注册（模拟两次重部署）只留一行；
-  · 不设时 hostname 一变就是两行 —— 反证线上「多一条离线」的成因。
-
-跑法：.venv/bin/python -m pytest -q tests/runtime/test_local_engine_identity_stable.py
-"""
 import uuid
 
 from src.domains.runtime import public as rt_public
@@ -38,7 +24,7 @@ def _cleanup():
         ):
             try:
                 c.execute(stmt, (NAME,))
-            except Exception:  # noqa: BLE001 - 表可能不存在（拓扑差异）
+            except Exception:
                 pass
         db.commit()
 
@@ -66,7 +52,6 @@ def test_engine_host_falls_back_to_system_hostname(monkeypatch):
 
 
 def test_stable_identity_reuses_one_row(monkeypatch):
-    """同一稳定身份注册两次（模拟两次重部署）→ 只有一行。"""
     _cleanup()
     try:
         monkeypatch.setenv("GRAPE_HOSTNAME", "inst-" + uuid.uuid4().hex[:8])
@@ -81,7 +66,6 @@ def test_stable_identity_reuses_one_row(monkeypatch):
 
 
 def test_volatile_hostname_creates_a_second_row():
-    """反证：身份不稳定时，hostname 变化会新增一行（线上「多一条离线」的成因）。"""
     _cleanup()
     try:
         _register("4c9002afdeaf", "2026-11-24T00:00:00+00:00")

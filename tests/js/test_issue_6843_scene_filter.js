@@ -1,10 +1,3 @@
-/*
- * Issue #6843 — issue 列表页「场景」筛选源码级断言。
- *
- * 复现的缺陷：下拉取值域从已加载的 issue 行反推，仓库列表分页后只有本页 issue 带的
- * 场景出现在下拉里。修复要求：选项来自服务端全量去重集（scene_options），选中后
- * 下发 scene_id= 服务端过滤；选项超量时提供搜索。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

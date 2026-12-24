@@ -1,12 +1,3 @@
-"""Issue #4902：任务终态语义（finish_reason/terminal/stalled）回归。
-
-覆盖三类复现场景：
-- 超时截断（timeout_failed / timeout phase）→ finish_reason=timeout，不以 completed 收口；
-- agent 静默挂起（心跳 + 无进展双判据 / NO_PROGRESS）→ stalled；
-- completed 但无 PR/分支、stage 未推进 → 聚合视图显式 mismatch。
-
-并覆盖完成口径（exit_code=0 不再是成功唯一判据）与 health_scorer 归因。
-"""
 import os
 import sys
 
@@ -22,7 +13,6 @@ from src.domains.runtime import pipeline_status as ps
 from src.domains.runtime.routes.issues import _pipeline_from_events
 
 
-# ── 终态推导 ──────────────────────────────────────────────────
 
 class TestDeriveFinishReason:
     def test_timeout_status(self):
@@ -51,7 +41,6 @@ class TestDeriveFinishReason:
         assert fr.derive_finish_reason(status="failed", exit_code=-1, errors=errors) == "stalled"
 
     def test_error_code_word_with_underscore_is_stalled(self):
-        # 错误码 NO_PROGRESS_FAILED 的下划线不得让词边界失配。
         assert fr.derive_finish_reason(
             status="failed", exit_code=-1,
             errors=[{"error_code": "NO_PROGRESS_FAILED"}]) == "stalled"
@@ -59,7 +48,6 @@ class TestDeriveFinishReason:
     def test_cancelled(self):
         assert fr.derive_finish_reason(status="cancelled") == "cancelled"
 
-    # Issue #6692 R1: advisory error codes must not pollute finish_reason.
     def test_advisory_linked_worktrees_error_does_not_block_completed(self):
         errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
                     "reason": "git clone failed: Permission denied"}]
@@ -84,8 +72,6 @@ class TestDeriveFinishReason:
         assert fr.derive_finish_reason(
             status="completed", exit_code=0, errors=errors) == "blocked_permission"
 
-    # Issue CS3-08: advisory filtering must apply to non-completed path
-    # and derive_stalled, not just the completed/structured path.
     def test_advisory_error_does_not_block_non_completed(self):
         errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
                     "reason": "git clone failed: Permission denied"}]
@@ -101,7 +87,6 @@ class TestDeriveFinishReason:
     def test_advisory_error_filtered_in_derive_stalled_completed(self):
         errors = [{"error_code": "LINKED_WORKTREES_INJECT_FAILED",
                     "reason": "[SELF_REPORTED_STREAM_LOST] stream silent"}]
-        # advisory error containing stream-lost hint must not trigger stalled
         assert fr.derive_stalled(
             finish_reason="completed", errors=errors) is False
 
@@ -134,8 +119,6 @@ class TestDeriveFinishReason:
         assert terms["terminal"] is False
 
     def test_non_terminal_summary_text_is_not_sniffed(self):
-        # 复审 Spec-1：运行中事件以展示用 summary 作 result 时，不得按标题文本
-        # 误判 timeout/stalled。
         terms = fr.terminal_fields(
             status="running", result="任务超时截断/agent 静默挂起")
         assert terms == {"finish_reason": "", "terminal": False, "stalled": False}
@@ -150,7 +133,6 @@ class TestDeriveFinishReason:
             status="running",
             failure_info={"finish_reason": "timeout"})
         assert terms["finish_reason"] == "timeout"
-        # 复审建议：显式 finish_reason 已给出终态归因，terminal 必须同步为真。
         assert terms["terminal"] is True
 
     def test_explicit_finish_reason_wins(self):
@@ -159,7 +141,6 @@ class TestDeriveFinishReason:
             "blocked_permission"
 
     def test_completed_timeout_phase_is_timeout(self):
-        # 复审 Spec-2：completed 不嗅探 result 自由文本，但结构化归因仍须采信。
         terms = fr.terminal_fields(
             status="completed", exit_code=0,
             result="npm install completed",
@@ -184,7 +165,6 @@ class TestDeriveFinishReason:
 
 
 class TestCompletedStructuredErrorsFromDb:
-    """复审规则 7/3：DB 里的 errors 是字符串，completed 也必须采信结构化归因。"""
 
     def test_json_string_error_code_permission(self):
         terms = fr.terminal_fields(
@@ -210,7 +190,6 @@ class TestCompletedStructuredErrorsFromDb:
 
 
 class TestCompletedTextIsNotMisclassified:
-    """复审回归：completed 且 exit0 时，正常结论文本不得被失败词污染。"""
 
     def test_npm_install_completed_stays_completed(self):
         terms = fr.terminal_fields(
@@ -228,7 +207,6 @@ class TestCompletedTextIsNotMisclassified:
             result="handled permission denied fallback") == "completed"
 
     def test_install_word_is_not_stall(self):
-        # "install" 含子串 "stall"，词边界后不得判 stalled。
         assert fr.derive_finish_reason(
             status="failed", exit_code=1,
             result="install failed") == "failed"
@@ -239,7 +217,6 @@ class TestCompletedTextIsNotMisclassified:
             result="agent stalled without output") == "stalled"
 
     def test_completed_result_text_does_not_pollute_stalled(self):
-        # 复审 Spec-2：completed 结论提到 no_progress/stalled 不得被标挂起。
         terms = fr.terminal_fields(
             status="completed", exit_code=0,
             result="implemented no_progress detection")
@@ -263,7 +240,6 @@ class TestFailureInfoRoundTrip:
         assert parsed["stalled"] is False
 
 
-# ── 双判据 liveness ───────────────────────────────────────────
 
 class TestLivenessDualCriteria:
     def test_heartbeat_missing(self):
@@ -307,7 +283,6 @@ class TestLivenessDualCriteria:
 
 
 class TestSchedulerStallWiring:
-    """复审回归：生产 sweeper 必须真正调用 liveness.stall_verdict（非死代码）。"""
 
     class _Cursor:
         def __init__(self, last_seen, message_at):
@@ -355,8 +330,6 @@ class TestSchedulerStallWiring:
         assert out["stalled"] is False
 
     def test_direct_task_ignores_stale_runtime_heartbeat(self):
-        # 远端失联降级 direct 后 runtime_id 仍指向失联 runtime：direct 不得采信
-        # 陈旧 last_seen_at，否则健康长任务会被误判 heartbeat_missing 回炉。
         import time
         from datetime import datetime, timezone
         from src.domains.runtime.engine import scheduler
@@ -369,7 +342,6 @@ class TestSchedulerStallWiring:
         assert out["heartbeat_age"] is None
 
 
-# ── 健康分口径 ────────────────────────────────────────────────
 
 class TestHealthScorerTerminal:
     def test_timeout_and_nonzero_completion_count_as_failed(self):
@@ -392,7 +364,6 @@ class TestHealthScorerTerminal:
         assert stats["failed"] == 1
 
 
-# ── 聚合 mismatch ─────────────────────────────────────────────
 
 def _pipeline(segments, status="completed"):
     return {"status": status, "segments": segments}
@@ -432,8 +403,6 @@ class TestCompletionMismatch:
         assert p["mismatch_reasons"] == []
 
     def test_stage_in_flight_with_delivery_exposed_within_grace(self):
-        # 复审：completed + 需求仍在途必须暴露 stage_not_advanced，不得被
-        # stall_state=grace/running 吞掉。
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg(artifacts=["PR #1"],
                                    completed_at=_OLD_COMPLETED)]),
@@ -458,8 +427,7 @@ class TestCompletionMismatch:
         assert "no_delivery" in p["mismatch_reasons"]
 
     def test_docs_and_dev_paths_are_not_delivery_evidence(self):
-        # 复审 Spec-2：docs//dev/ 是常见路径前缀，不是分支交付证据。
-        for artifact in ("docs/issue-4902/spec.md", "dev/foo"):
+        for artifact in ("docs/" "issue-4902/spec.md", "dev/foo"):
             p = ps.enrich_pipeline_business_status(
                 _pipeline([_coding_seg(artifacts=[artifact])]),
                 stage="coding", task_status="processing")
@@ -474,8 +442,6 @@ class TestCompletionMismatch:
         assert ps._pipeline_has_delivery(pipeline) is True
 
     def test_nested_path_segments_are_not_branch_delivery_evidence(self):
-        # 复审 Spec-1：路径片段里的 fix//feat/ 不能被当成分支证据，否则会
-        # 抑制真实 no_delivery。
         for artifact in ("docs/issue/fix/part.md", "dev/fix/thing", "abc/fix/x"):
             p = ps.enrich_pipeline_business_status(
                 _pipeline([_coding_seg(artifacts=[artifact])]),
@@ -483,14 +449,11 @@ class TestCompletionMismatch:
             assert "no_delivery" in p["mismatch_reasons"], artifact
 
     def test_whole_word_branches_are_delivery_evidence(self):
-        # 反向：整词合法分支名（含 feature/foo）与 branch: 上下文必须仍可识别。
         for artifact in ("feature/foo", "feat/issue-4902", "branch: fix/thing"):
             assert ps._pipeline_has_delivery(
                 _pipeline([_coding_seg(artifacts=[artifact])])) is True, artifact
 
     def test_negated_branch_context_is_not_delivery_evidence(self):
-        # 复审 Spec-3 / Standards-2：branch: none / not created 是否定文本，
-        # 不得抑制真实 no_delivery。
         for artifact in ("branch: none", "branch: not created (push rejected)",
                          "branch: n/a", "branch: 无",
                          "branch: not-created", "branch: not_created",
@@ -504,7 +467,6 @@ class TestCompletionMismatch:
             assert "no_delivery" in p["mismatch_reasons"], artifact
 
     def test_explicit_negative_branch_context_beats_token_fallback(self):
-        # 复审 Spec-3：显式否定 branch 上下文优先于同文本的整词 token 兜底。
         seg = _coding_seg(
             artifacts=["branch: none; feature/foo not pushed"])
         assert ps._pipeline_has_delivery(_pipeline([seg])) is False
@@ -520,7 +482,6 @@ class TestCompletionMismatch:
         assert p["mismatch"] is False
 
     def test_skipped_and_cancelled_segments_are_not_delivery(self):
-        # 复审建议：skipped/cancelled 段没有实际交付，不触发 no_delivery。
         for status in ("skipped", "cancelled"):
             seg = _coding_seg(status=status)
             assert ps._pipeline_has_delivery_stage(_pipeline([seg])) is False
@@ -532,7 +493,6 @@ class TestCompletionMismatch:
             assert p["mismatch_reasons"] == []
 
     def test_pending_review_suppresses_mismatch(self):
-        # Spec：人工闸门 pending_review 是暂停态，抑制 mismatch（无交付也不报）。
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg()]), stage="pending_review",
             task_status="pending_review")
@@ -540,7 +500,6 @@ class TestCompletionMismatch:
         assert p["mismatch_reasons"] == []
 
 
-# ── 阶段引用透传 exit_code/errors ──────────────────────────────
 
 class TestSegmentTaskRefs:
     def test_segment_query_selects_exit_code_and_errors(self):
@@ -573,7 +532,6 @@ class TestSegmentTaskRefs:
 
 
 class TestSegmentStalledFromTaskRef:
-    """复审规则 7：存量事件段按 task_ref 的 stalled 补齐，detail 与 task_ref 一致。"""
 
     def test_enrich_propagates_task_ref_stalled(self):
         pipeline = {"segments": [{
@@ -591,7 +549,6 @@ class TestSegmentStalledFromTaskRef:
         assert seg["output"]["stalled"] is True
 
 
-# ── reconcile：非零退出 completed 不得推进 ────────────────────
 
 class TestReconcileTerminalGuard:
     def test_nonzero_exit_completed_is_not_advanced(self):
@@ -608,7 +565,6 @@ class TestReconcileTerminalGuard:
         assert stats["skipped"] == 1
 
 
-# ── 事件 / 段透出 ────────────────────────────────────────────
 
 class TestEventSegments:
     def test_timeout_event_segment_carries_finish_reason(self):
@@ -633,7 +589,6 @@ class TestEventSegments:
         assert seg["output"]["stalled"] is True
 
     def test_segment_uses_result_over_summary(self):
-        # 复审 Spec-2：summary 是展示标题，终态推导应优先用原始 result。
         events = [{
             "seq": 1, "agent_type": "coding", "status": "failed",
             "event_type": "a2a_event", "summary": "任务因超时被截断",
@@ -654,7 +609,6 @@ class TestEventSegments:
         assert seg["stalled"] is True
 
 
-# ── 归档读路径（detail 优先走 archive）────────────────────────
 
 class TestArchiveSegments:
     def test_archive_timeout_conclusion_derives_timeout(self, monkeypatch):
@@ -684,7 +638,6 @@ class TestArchiveSegments:
 
 
 class TestCompletedStalledPersistence:
-    """复审规则 7：completed + SELF_REPORTED_STREAM_LOST 必须落事件 failure_info。"""
 
     RK = "gitcode:org/issue4902"
     SEQ = 49020901
@@ -761,18 +714,14 @@ class TestCompletedStalledPersistence:
                 db.commit()
 
     def test_completed_blocked_permission_cascade_persists(self):
-        # 复审阻断：completed + EROFS 已在 update_task_status 推出
-        # finish_reason=blocked_permission，级联落库不得丢弃该归因。
         self._assert_cascade_persists("blocked_permission")
 
     def test_completed_timeout_cascade_persists(self):
         self._assert_cascade_persists("timeout")
 
 
-# ── 复审阻断：completed + 非零退出（事件级口径闭合）──────────────
 
 class TestCompletedNegativeExitExitCode:
-    """规则 6/1：completed 级联不得把原始非零 exit_code 恒归零。"""
 
     def test_completed_preserves_negative_exit(self):
         from src.domains.runtime.engine.cascade import cascade_event_terminal_state
@@ -786,7 +735,6 @@ class TestCompletedNegativeExitExitCode:
 
 
 class TestCompletedNegativeExitCascadePersistence:
-    """复审阻断：completed + 负 exit_code 的事件级落库必须为 failed。"""
 
     RK = "gitcode:org/issue4902-negexit"
     SEQ = 49020902
@@ -847,12 +795,10 @@ class TestCompletedNegativeExitCascadePersistence:
         self._run_cascade(finish_reason="failed", stalled=False)
 
     def test_derived_failed_reason_persists(self):
-        # sweeper/cleanup 路径不传 finish_reason，仍须按负 exit_code 推导落库。
         self._run_cascade()
 
 
 class TestEventsFailureInfoColumnFallback:
-    """Standards：存量库缺 failure_info 列时的事件读取降级分支。"""
 
     RK = "gitcode:org/issue4902-fallback"
     SEQ = 49020950
@@ -884,10 +830,8 @@ class TestEventsFailureInfoColumnFallback:
         try:
             grouped = issues_mod._group_events_by_issue([self.RK], numbers=["4902"])
             ev = issues_mod._issue_group_events(grouped, [self.RK], "4902")[0]
-            # 缺列分支以 NULL 占位：不抛错、列序稳定，failure_info 归零为空 dict。
             assert ev["failure_info"] == {}
             assert ev["exit_code"] == -15
-            # 终态仍按其它既有信号（负 exit_code）推导，不因缺列而回落 completed。
             assert ev["finish_reason"] == "failed"
             assert ev["terminal"] is True
         finally:

@@ -1,14 +1,3 @@
-/*
- * Issue #460 — 「标题同步到描述」按钮（源码级断言）
- *
- * 迁移说明（2026-11-11）：原测试从 legacy `js/pages/issues.js` 提取 syncTitleToDesc
- * 在 vm 沙箱执行；该页已随 Vue 迁移删除，改为对 IssuesView.vue 的源码级断言。
- * 断言语义与原用例一致，强度略降（不再执行逻辑，改为校验实现结构与守卫顺序）：
- *   1. syncTitleToDesc 存在且由模板按钮触发（@click.prevent）
- *   2. 标题为空 → 提前 return，不改描述（无副作用）
- *   3. 描述已含标题 → 幂等跳过，不重复追加
- *   4. 追加格式 = 原描述 + 空行 + 标题；无描述时直接写入标题
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

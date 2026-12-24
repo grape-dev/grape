@@ -1,16 +1,3 @@
-"""[devbox pull-worker machine pool 2026-12] install-pool functional tests.
-
-Real SQLite (conftest init_database creates grape_t_install_hosts /
-grape_t_install_records via _NEW_TABLES + migration 202612040001); route-level
-TestClient on a local FastAPI app mounting install.router with require_admin
-overridden. Covers:
-  - host CRUD + bootstrap command minting a machine-level rta_ (cred_type='pull')
-  - pending claim atomicity (two claims -> exactly one wins)
-  - capacity full -> deterministic error message
-  - failed install keeps the user credential + releases the reserved slot
-  - report writeback (succeeded / failed) on record + host
-  - devbox 4th-card trigger queues a record when a healthy host exists
-"""
 import time
 import json
 
@@ -18,8 +5,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-# token_cipher uses kernel.crypto; tests use a fixed synthetic key (32 bytes,
-# not a real secret), same shape as tests/mgmt/test_issue_4481_beta_apply_email.py
 import base64 as _b64
 import os as _os
 _os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
@@ -60,8 +45,6 @@ def _cleanup_tables():
 
 def _insert_host(name: str, cred_id: int, max_instances: int = 10,
                  current: int = 0, fresh: bool = True, enabled: int = 1) -> int:
-    """2026-12-05 ruling 18: hosts carry no live state; freshness is simulated on
-    the machine credential's runtime_credentials.last_seen_at (heartbeat chain)."""
     _set_cred_seen(cred_id, fresh=fresh)
     from src.kernel.session_manager import db, db_lock
     from src.kernel.id_gen import uuid7_str as _u7
@@ -77,7 +60,6 @@ def _insert_host(name: str, cred_id: int, max_instances: int = 10,
 
 
 def _set_cred_seen(cred_id: int, fresh: bool = True):
-    """Simulate the heartbeat chain on a credential row (last_seen_at column)."""
     from src.kernel.session_manager import db, db_lock
     seen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()) if fresh else "2020-01-01 00:00:00"
     with db_lock:
@@ -129,10 +111,6 @@ def _record_row(rid: int):
 class TestInstallHostCrud:
 
     def test_create_mints_pull_credential_and_bootstrap_command(self, client, monkeypatch):
-        """POST creates host + machine-level rta_ with cred_type='pull'."""
-        # 本用例断言 bootstrap_command 里的控制器基址，必须自带确定主基址：
-        # 真实部署从 configs/server-config.json 读 server_base_url（gitignored），
-        # 洁净 CI 环境无该文件时会退化到空串（e2e 实测同样如此）。这里显式注入。
         from src.domains.mgmt.routes import install as _ir
         monkeypatch.setattr(_ir, "_server_config", lambda: {
             "server_base_url": "https://grape.example.com",
@@ -145,9 +123,6 @@ class TestInstallHostCrud:
         assert d["token"].startswith("rta_")
         assert "/api/runtime/install-pull" in d["bootstrap_command"]
         assert "--server" in d["bootstrap_command"]
-        # machine credential really is cred_type=pull + active
-        # (response is uid-first: DB-internal ids never leave the API, so map
-        # uid -> id via the id/uid pair query before asserting cred_type)
         from src.domains.runtime import public as rt_pub
         assert d["credential_uid"]
         pairs = rt_pub.read_all_any("runtime_credential_id_uid_pairs") or []
@@ -160,7 +135,6 @@ class TestInstallHostCrud:
         assert r.status_code == 400
 
     def test_create_rolls_back_minted_credential_when_uid_lookup_fails(self, client, monkeypatch):
-        """REQ-D01/D08: 铸凭据后 uid 反查失败 → 已铸凭据必须被吊销（半注册态不留孤儿）。"""
         from src.domains.runtime import public as rt_pub
         _cleanup_tables()
         monkeypatch.setattr(rt_pub, "credential_id_by_uid_any", lambda uid: None)
@@ -170,14 +144,12 @@ class TestInstallHostCrud:
             "uid 反查失败后已铸机器凭据仍在（孤儿凭据，注册回滚缺失）")
 
     def test_create_rolls_back_minted_credential_when_host_insert_fails(self, client, monkeypatch):
-        """REQ-D01/D08: host 行插入失败（主键冲突）→ 凭据吊销 + 不残留 host 行。"""
         from src.domains.runtime import public as rt_pub
         import src.kernel.id_gen as id_gen
         _cleanup_tables()
         hid = _insert_host("existing-host", 0)
         before = len(rt_pub.read_all_any("runtime_credential_id_uid_pairs") or [])
         monkeypatch.setattr(id_gen, "uuid7_str", lambda: hid)
-        # 插入冲突的原异常向上抛（500 由上层异常处理器给客户端），回滚在本路由内完成
         with pytest.raises(Exception):
             client.post("/api/admin/install-hosts", json={"name": "rollback-host-2"})
         assert rt_pub.read_one_any("credential_id_by_name", ("rollback-host-2",)) is None, (
@@ -193,7 +165,6 @@ class TestInstallHostCrud:
         upd = client.put(f"/api/admin/install-hosts/{hid}", json={"max_instances": 3, "enabled": 0})
         assert upd.status_code == 200
         assert _host_row(hid)[3] == 3 and _host_row(hid)[5] == 0
-        # max below current is rejected
         _set_current(hid, 2)
         r2 = client.put(f"/api/admin/install-hosts/{hid}", json={"max_instances": 1})
         assert r2.status_code == 409
@@ -201,13 +172,11 @@ class TestInstallHostCrud:
         assert dele.status_code == 200
         assert dele.json()["credential_revoked"] is True
         assert _host_row(hid) is None
-        # revocation chain: credential row deleted -> auth 401
         token = r.json()["token"]
         r3 = client.get("/api/install/pending", headers={"Authorization": f"Bearer {token}"})
         assert r3.status_code == 401
 
     def test_update_host_writes_audit_log(self, client, monkeypatch):
-        """C3（QA 2026-12-08 Critical）：容量/启停改动必须留痕操作者与旧→新值。"""
         _cleanup_tables()
         r = client.post("/api/admin/install-hosts", json={"name": "audit-host"})
         hid = r.json()["id"]
@@ -233,7 +202,6 @@ class TestInstallHostCrud:
         msg = hit[0]
         assert hid in msg and _MOCK_ADMIN["username"] in msg
         assert "max_instances 1->4" in msg and "enabled 1->0" in msg
-        # C3 (r14): the append-only auth_audit chain must carry the update too
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = db.cursor()
@@ -257,8 +225,6 @@ def _set_current(hid: int, val: int):
 class TestPendingClaim:
 
     def test_two_claims_exactly_one_wins(self, client):
-        """Two sequential pulls of the same pending record: first gets the task,
-        second is idle (guarded UPDATE makes the claim atomic)."""
         _cleanup_tables()
         machine_tok = "rta_machine_claim_1"
         cred = _insert_user_credential(machine_tok, "machine-claim-1", cred_type="pull")
@@ -279,9 +245,6 @@ class TestPendingClaim:
         assert _record_row(rid)[0] == "dispatched"
 
     def test_pending_is_pure_claim_no_host_write(self, client):
-        """Ruling 6/18 (2026-12-05): pending is PURE claim -- no heartbeat /
-        resource semantics here (heartbeat chain is the only live-state writer;
-        install_hosts has no last_seen_at/cpus columns at all)."""
         _cleanup_tables()
         machine_tok = "rta_machine_hb"
         cred = _insert_user_credential(machine_tok, "machine-hb", cred_type="pull")
@@ -291,35 +254,25 @@ class TestPendingClaim:
                        headers={"Authorization": f"Bearer {machine_tok}"})
         assert r.status_code == 200, r.text
         assert r.json()["task"] is None
-        assert _host_row(hid) == before  # zero host-table writes on idle poll
+        assert _host_row(hid) == before
 
     def test_host_cred_alive_accepts_iso_tz_timestamp(self, client):
-        """e2e 2026-12-05 (MySQL backend): last_seen_at comes back tz-aware ISO
-        ('2026-12-05T04:11:52.341926+00:00'); the alive check must parse it,
-        not fail-closed (which made the whole pool permanently unavailable)."""
         _cleanup_tables()
         from src.domains.mgmt.routes import install as _ir
-        host = _ir._host_row  # row: (id,name,cred_id,max,platform,enabled,current,last_install,last_error)
+        host = _ir._host_row
         ok = _ir._parse_db_ts("2026-12-05T04:11:52.341926+00:00")
         assert ok is not None
-        # tz-aware UTC epoch is exact (no tz-stripping skew): a timestamp
-        # exactly 61s ago in UTC must read 61s ago, not shifted by local tz
         import time as _t
         import datetime as _dt
         past_utc = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=61))
         assert abs((_t.time() - 61) - _ir._parse_db_ts(past_utc.isoformat())) < 2
-        # naive form is interpreted as server-local (the sqlite write shape)
         naive_now = _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime())
         assert abs(_t.time() - _ir._parse_db_ts(naive_now)) < 3600
-        # plain sqlite form still parses
         assert _ir._parse_db_ts("2026-12-05 04:11:52") is not None
-        # garbage -> None (fail-closed / aged-out at callers)
         assert _ir._parse_db_ts("not-a-ts") is None
         assert _ir._parse_db_ts("") is None
 
     def test_undecryptable_token_marks_failed_500(self, client):
-        """P2 (spec 12-3): token decrypt failure never delivers an empty token:
-        record -> failed, slot released, this claim answers 500."""
         _cleanup_tables()
         machine_tok = "rta_machine_dec"
         mcred = _insert_user_credential(machine_tok, "machine-dec", cred_type="pull")
@@ -342,11 +295,9 @@ class TestPendingClaim:
         assert r.status_code == 500, r.text
         rec = _record_row(rid)
         assert rec[0] == "failed" and "decrypt" in rec[2]
-        assert _host_row(hid)[6] == 0  # slot released
+        assert _host_row(hid)[6] == 0
 
     def test_reclaim_dispatched_never_reported(self, client):
-        """P0 (spec 12-1): dispatched past the install timeout + margin with no
-        report -> aborted + slot released (pull crash / stuck subprocess)."""
         _cleanup_tables()
         machine_tok = "rta_machine_r0"
         mcred = _insert_user_credential(machine_tok, "machine-r0", cred_type="pull")
@@ -357,24 +308,21 @@ class TestPendingClaim:
         headers = {"Authorization": f"Bearer {machine_tok}"}
         task = client.get("/api/install/pending", headers=headers).json()["task"]
         assert task and task["record_id"] == rid
-        assert _host_row(hid)[6] == 0  # queue-time reservation was 0 here
-        # age the dispatched_at past the reclaim window
+        assert _host_row(hid)[6] == 0
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE grape_t_install_records SET dispatched_at=? WHERE id=?",
                       ("2020-01-01 00:00:00", rid))
             db.commit()
-        _set_current(hid, 1)  # simulate the still-held slot
+        _set_current(hid, 1)
         r = client.get("/api/install/pending", headers=headers)
         assert r.status_code == 200
         rec = _record_row(rid)
         assert rec[0] == "aborted" and "reclaimed" in rec[2]
-        assert _host_row(hid)[6] == 0  # slot released by the sweep
+        assert _host_row(hid)[6] == 0
 
     def test_reclaim_pending_on_dead_host(self, client):
-        """P0: pending marooned on a dead host (credential stale) -> aborted
-        + slot released; a live host's record is claimed normally by the poll."""
         _cleanup_tables()
         dead_tok = "rta_machine_dead"
         dead_cred = _insert_user_credential(dead_tok, "machine-dead", cred_type="pull")
@@ -393,13 +341,12 @@ class TestPendingClaim:
                       ("2020-01-01 00:00:00", rid_dead))
             db.commit()
         _set_current(dead_host, 1)
-        _set_cred_seen(dead_cred, fresh=False)  # dead host credential gone stale
+        _set_cred_seen(dead_cred, fresh=False)
         r = client.get("/api/install/pending", headers={
             "Authorization": f"Bearer {live_tok}"})
         assert r.status_code == 200
         assert _record_row(rid_dead)[0] == "aborted"
-        assert _host_row(dead_host)[6] == 0  # dead slot released by the sweep
-        # live host: same poll claims its record normally (not reclaimed)
+        assert _host_row(dead_host)[6] == 0
         assert _record_row(rid_live)[0] == "dispatched"
 
     def test_non_pull_credential_rejected(self, client):
@@ -417,7 +364,6 @@ class TestPendingClaim:
 class TestCapacityAndQueue:
 
     def test_capacity_full_deterministic_error(self):
-        """All hosts full -> the spec's deterministic message, no 'retry later'."""
         _cleanup_tables()
         from src.domains.mgmt.routes import install as _ir
         from fastapi import HTTPException
@@ -429,8 +375,6 @@ class TestCapacityAndQueue:
         assert "已满" in str(ei.value.detail)
 
     def test_queue_reserves_and_failure_releases(self, client):
-        """Queue reserves the slot atomically; failed install releases it AND
-        keeps the user credential active (spec section 9)."""
         _cleanup_tables()
         machine_tok = "rta_machine_q"
         mcred = _insert_user_credential(machine_tok, "machine-q", cred_type="pull")
@@ -442,7 +386,6 @@ class TestCapacityAndQueue:
         assert queued["record_id"]
         hid = queued["host_id"]
         assert _host_row(hid)[6] == 1
-        # pull claims + reports failure
         r = client.get("/api/install/pending", headers={"Authorization": f"Bearer {machine_tok}"})
         rid = r.json()["task"]["record_id"]
         rep = client.post("/api/install/report", json={
@@ -453,8 +396,7 @@ class TestCapacityAndQueue:
         rec = _record_row(rid)
         assert rec[0] == "failed" and rec[1] == 1
         assert "exit code 1" in rec[2] and "line2" in rec[3]
-        assert _host_row(hid)[6] == 0  # slot released
-        # credential KEPT: still active + resolvable by token hash
+        assert _host_row(hid)[6] == 0
         import hashlib
         from src.domains.runtime import public as rt_pub
         row = rt_pub.read_one_any("runtime_credential_scope_by_token",
@@ -462,9 +404,6 @@ class TestCapacityAndQueue:
         assert row is not None
 
     def test_duplicate_terminal_report_does_not_rededuct_slot(self, client):
-        """Idempotency gate: a replayed terminal report must not release a
-        second capacity slot. A second queued record keeps one slot occupied,
-        so the replay would take current_instances to 0 without the gate."""
         _cleanup_tables()
         machine_tok = "rta_machine_dup"
         mcred = _insert_user_credential(machine_tok, "machine-dup", cred_type="pull")
@@ -482,14 +421,11 @@ class TestCapacityAndQueue:
                    "log_lines": ["boom"], "failure_reason": "install script exit code 1"}
         assert client.post("/api/install/report", json=payload, headers=headers).status_code == 200
         assert _host_row(hid)[6] == 1
-        # replay the same terminal report: no second deduction
         assert client.post("/api/install/report", json=payload, headers=headers).status_code == 200
         assert _host_row(hid)[6] == 1
         assert _record_row(rid)[0] == "failed"
 
     def test_queue_insert_failure_releases_reserved_slot(self, client, monkeypatch):
-        """QA 2026-12-08 Medium：预留后 INSERT 失败必须回扣槽位，否则池容量永久漏计
-        （P0 回收只扫 records 表，看不到这条已占位却没有记录的容量）。"""
         _cleanup_tables()
         mcred = _insert_user_credential("rta_machine_rb", "machine-rb", cred_type="pull")
         hid = _insert_host("rb-host", mcred, max_instances=2, current=0)
@@ -503,7 +439,7 @@ class TestCapacityAndQueue:
         monkeypatch.setattr(_crypto, "encrypt", _boom)
         with pytest.raises(RuntimeError):
             _ir._queue_install_record("rollback-user", ucred, "rta_user_rb")
-        assert _host_row(hid)[6] == 0  # reservation rolled back
+        assert _host_row(hid)[6] == 0
 
     def test_report_succeeded_writeback(self, client):
         _cleanup_tables()
@@ -512,7 +448,7 @@ class TestCapacityAndQueue:
         hid = _insert_host("ok-host", mcred, max_instances=2)
         user_tok = "rta_user_ok"
         ucred = _insert_user_credential(user_tok, "user-ok")
-        _set_current(hid, 1)  # slot reserved at queue time (simulated)
+        _set_current(hid, 1)
         rid = _insert_record(hid, "ok-user", ucred, user_tok)
         headers = {"Authorization": f"Bearer {machine_tok}"}
         task = client.get("/api/install/pending", headers=headers).json()["task"]
@@ -523,7 +459,7 @@ class TestCapacityAndQueue:
         assert rep.status_code == 200 and rep.json()["ok"] is True
         rec = _record_row(rid)
         assert rec[0] == "succeeded" and rec[4] != ""
-        assert _host_row(hid)[6] == 1  # slot kept on success
+        assert _host_row(hid)[6] == 1
 
     def test_report_rejects_bad_status(self, client):
         r = client.post("/api/install/report", json={"record_id": "nonexistent", "status": "weird"},
@@ -531,8 +467,6 @@ class TestCapacityAndQueue:
         assert r.status_code == 401 or r.status_code == 400
 
     def test_pull_401_feeds_runtime_reject_ledger_a9(self, client):
-        # A9（QA r14）：pull 链 401 必须进 runtime 同一拒绝台账（#3751 表），
-        # 不再与 runtime 鉴权链分叉（无台账行=分叉回归）。
         _cleanup_tables()
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -551,9 +485,6 @@ class TestCapacityAndQueue:
         assert "/api/install/pending" in (row[1] or "")
 
     def test_report_rejects_running_intermediate(self, client):
-        """F1 (REQ-D02/D09): `running` was whitelisted but unreclaimable -- a
-        machine reporting it then dying leaked the slot forever. Terminal-only
-        contract now rejects it with 400 and never touches finished_at."""
         _cleanup_tables()
         machine_tok = "rta_machine_run"
         mcred = _insert_user_credential(machine_tok, "machine-run", cred_type="pull")
@@ -566,16 +497,14 @@ class TestCapacityAndQueue:
             "record_id": rid, "status": "running", "exit_code": 0}, headers=headers)
         assert rep.status_code == 400, rep.text
         rec = _record_row(rid)
-        assert rec[0] == "pending"  # untouched
-        assert not rec[4]  # finished_at not written for an intermediate status
-        assert _host_row(hid)[6] == 1  # slot still held by the live record
+        assert rec[0] == "pending"
+        assert not rec[4]
+        assert _host_row(hid)[6] == 1
 
 
 class TestDevboxTrigger:
 
     def test_queue_called_after_credential_generation(self, monkeypatch):
-        """devbox.create_devbox_credential queues a record when a healthy host
-        exists; queue failure does NOT affect the returned credential."""
         _cleanup_tables()
         machine_tok = "rta_machine_trig"
         mcred = _insert_user_credential(machine_tok, "machine-trig", cred_type="pull")
@@ -601,7 +530,6 @@ class TestDevboxTrigger:
         assert out["token"] == "rta_user_trig"
 
     def test_queue_unavailable_keeps_credential(self, monkeypatch):
-        """No healthy host -> install.queued=False, credential still returned."""
         _cleanup_tables()
         from src.domains.mgmt.routes import devbox
         monkeypatch.setattr(devbox, "_relay_base", lambda: "https://relay.test")

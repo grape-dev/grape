@@ -1,14 +1,3 @@
-"""Issue #6810：GRAPE_SERVER_URL 注入失败在 dispatched 之前阻断。
-
-覆盖：
-- `_resolve_business_base` 在空基址分支回填真实的失败分支（无候选 / 候选全被拒）；
-- `resolve_task_server_env` 对空基址每次注入只计一次注入失败指标；
-- `block_task_env_inject_failure` 对漏注入（空基址且无 degraded 标记）阻断建 task，
-  对 degraded 空基址与正常基址放行，且不重复计数；
-- 真实 `resolve_task_server_env` → `engine.service.enqueue_task` 单点：调用方没带
-  `GRAPE_SERVER_URL` 时补注入（不再落 server_url_missing）；补注入后仍漏基址则
-  不建 agent_tasks 行、事件置 failed（不桩 resolve）。
-"""
 from unittest.mock import patch
 
 import pytest
@@ -160,13 +149,6 @@ def _clean():
 
 
 class TestRealResolveBlockedAtEnqueueCollectionPoint:
-    """真实 resolve → engine.service.enqueue_task 单点闸门（不桩 resolve_task_server_env）。
-
-    远端 runtime + `GRAPE_BUSINESS_API_GUARD=off` + 无任何基址候选时，真实
-    `_resolve_business_base` 返回「空基址、无 degraded 标记」——即事故的
-    `server_url_missing` 形态。派发链此时必须在落库前阻断：不建 agent_tasks 行、
-    事件置 failed。
-    """
 
     def test_missing_injection_never_creates_task(self, monkeypatch, tmp_path):
         from src.api import session_store as ss
@@ -197,7 +179,6 @@ class TestRealResolveBlockedAtEnqueueCollectionPoint:
             monkeypatch.setattr(evs, "update_event_config", lambda *a, **k: None)
             monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **k: "prompt-6810")
             monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **k: None)
-            # 让真实 resolve 走到「远端 runtime + guard=off + 无候选」→ 空基址无 degraded。
             monkeypatch.setattr(pb, "_business_api_guard_mode", lambda: "off")
             monkeypatch.setattr(pb, "_runtime_is_local", lambda *a, **k: False)
             monkeypatch.setattr(pb, "_resolve_server_url", lambda *a, **k: RT)
@@ -228,11 +209,6 @@ class TestRealResolveBlockedAtEnqueueCollectionPoint:
             _clean()
 
     def test_absent_key_is_injected_at_collection_point(self, monkeypatch):
-        """调用方没带 GRAPE_SERVER_URL 时，enqueue_task 补解析注入，不留 server_url_missing。
-
-        候选全失败的 degrade 分支带显式标记（交执行侧 fail-closed，#6672 承接），
-        任务照常创建——区别只是签名从缺失变为 degraded。
-        """
         from src.domains.runtime.engine import service as svc
 
         _clean()
@@ -260,13 +236,6 @@ class TestRealResolveBlockedAtEnqueueCollectionPoint:
             _clean()
 
 class TestDirectPathSharesGate:
-    """`_create_direct_task` 不经 enqueue_task，同样须过注入闸门。
-
-    env 装配失败（`build_task_env` 抛错）或补注入后仍无 `GRAPE_SERVER_URL` 且无 degraded
-    标记时，direct 入口不得落 agent_tasks 行——否则 scheduler autopilot / a2a direct /
-    pr_merged_sre_retry 仍会产出无基址任务。失败快照（status=failed）不在此列：它是重派
-    复用参数的唯一快照来源（#3905），不参与派发，重派仍经 enqueue_task 闸门。
-    """
 
     def _seed_event(self):
         from src.domains.runtime.event_store import append_event
@@ -293,7 +262,6 @@ class TestDirectPathSharesGate:
         try:
             monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: None)
             monkeypatch.setattr(ep, "_dispatch_ident", lambda *a, **k: ("", "", ""))
-            # 模拟装配失败：build_task_env 抛错 → _snapshot_env 退为空，无基址无 degraded。
             monkeypatch.setattr(ep, "build_task_env",
                                 lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
             monkeypatch.setattr(ep, "_inject_issue_pr_env", lambda *a, **k: None)

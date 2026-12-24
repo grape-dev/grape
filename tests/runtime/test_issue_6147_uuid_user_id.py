@@ -1,12 +1,3 @@
-"""Issue #6147：queue_starved 闸门/龄期扫描遇 UUID user_id 不得抛 ValueError。
-
-背景（D105）：`grape_accounts.id` 改为 UUID 字符串后，`queue_starve.py` 里三处裸
-`int(user_id)` 对 UUID 抛 `ValueError`，被上层 `except` 静默吞掉：
-- 入队空候选闸门对 UUID 任务整体失效；
-- `_scope_covers(scope='user')` 无法完成匹配；
-- `sweep_queue_starved_once()` 整个 `for` 循环共用外层 try/except，库中存在任意一条
-  UUID `user_id` 的 queued 行即整轮龄期扫描 abort。
-"""
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -121,10 +112,8 @@ def _reset():
     _clean()
 
 
-# ── 1. 安全整型化原语 ────────────────────────────────────────────────────────
 
 def test_safe_uid_returns_int_and_raw_for_uuid():
-    """UUID → 数值 0 + 原始串；纯数字 → 数值 + 原串；均不抛异常。"""
     assert qs._safe_uid(UUID_UID) == (0, UUID_UID)
     assert qs._safe_uid("12345") == (12345, "12345")
     assert qs._safe_uid(12345) == (12345, "12345")
@@ -133,8 +122,6 @@ def test_safe_uid_returns_int_and_raw_for_uuid():
 
 
 def test_scope_covers_user_scope_uses_string_match_for_uuid():
-    """scope=user：UUID 走原始串匹配；不同 UUID 不覆盖；数字串与 int 仍按数值匹配。"""
-    # 个人档只在「显式选中引擎」的任务上覆盖；纯广播不覆盖（个人机不参与广播）。
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,
                             lambda _n: UUID_UID, explicit_set=False) is False
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,
@@ -145,10 +132,8 @@ def test_scope_covers_user_scope_uses_string_match_for_uuid():
                             lambda _n: 12345, explicit_set=True) is True
 
 
-# ── 2. 候选探测：UUID user_id 不抛错 ─────────────────────────────────────────
 
 def test_probe_with_uuid_user_id_and_global_engine_is_not_structural():
-    """UUID user_id + global 引擎 → 正常判为有候选，绝不抛 ValueError。"""
     _mk_cred("global")
     _mk_engine()
     _mk_cap()
@@ -159,21 +144,17 @@ def test_probe_with_uuid_user_id_and_global_engine_is_not_structural():
 
 
 def test_probe_user_scope_engine_matches_uuid_account():
-    """scope=user 引擎 owner_name → UUID 账号 id，与任务 UUID user_id 走字符串匹配。"""
     uid = _mk_account(OWNER_NAME)
     _mk_cred("user", owner_name=OWNER_NAME)
     _mk_engine()
     _mk_cap()
-    # 显式选中该引擎的任务才计入覆盖（广播任务只用全局/仓库机器）。
     probe = _probe(pool_tag=TAG, repo_key=REPO, user_id=uid, engine_ids=[RT_ID])
     assert probe.reason_code == "", f"UUID 账号应被 scope=user 覆盖，实际 {probe}"
     assert probe.scope_engines == 1
 
 
-# ── 3. 龄期扫描：UUID 行不中断整轮 ───────────────────────────────────────────
 
 def test_sweep_processes_uuid_user_id_task():
-    """库中存在 UUID user_id 的 queued 行时，该行本身也能正常进入软阈值告警。"""
     _mk_cred("global")
     _mk_engine()
     _mk_cap()
@@ -185,7 +166,6 @@ def test_sweep_processes_uuid_user_id_task():
 
 
 def test_sweep_uuid_row_does_not_abort_remaining_tasks():
-    """UUID 行与整型行混合：两行都被处理，单行脏数据不再让整轮 abort。"""
     _mk_cred("global")
     _mk_engine()
     _mk_cap()
@@ -198,7 +178,6 @@ def test_sweep_uuid_row_does_not_abort_remaining_tasks():
 
 
 def test_sweep_isolates_per_task_exception(monkeypatch):
-    """单任务探测抛异常只跳过该行并继续扫描其余任务（逐任务 try/except）。"""
     bad_repo = "gitcode:grape-dev/issue-6147-bad"
 
     def _fake_probe(cursor, *, pool_tag, repo_key="", user_id=0, **_kw):
@@ -215,11 +194,8 @@ def test_sweep_isolates_per_task_exception(monkeypatch):
     assert _task_row("t_6147bad")[0] == "queued", "异常行跳过，不被误改状态"
     assert _task_row("t_6147good")[0] == "cancelled", "后续任务必须继续扫描并取消"
 
-# ── 4. 轮询超时归因（scheduler._classify_poll_timeout 回归，PR 3112 followup）──
 
 def test_classify_poll_timeout_uuid_user_id_no_raise():
-    """排队态 + UUID user_id：_classify_poll_timeout 不得抛 ValueError，
-    必须完整返回 queue_wait_timeout 归因（回归：裸 int(user_id) 在此抛）。"""
     from src.domains.runtime.engine.scheduler import (
         _classify_poll_timeout, ERROR_QUEUE_WAIT_TIMEOUT)
     _mk_cred("global")

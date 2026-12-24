@@ -1,13 +1,3 @@
-"""Issue #6026：上游账号安全策略拦截回帖 → 结构化错误码 / 失败落库 / 需人工处理终态。
-
-覆盖：
-1. 特征分类：400 + 安全策略文案 → ACCOUNT_SECURITY_BLOCKED（retryable=False）；
-   成功文案（已开启 2FA）不误判；5xx 不误判。
-2. VcsApiClient：上游 HTTP 400 安全策略错误体 → error_code/retryable/action/account。
-3. runtime 收尾：Agent 自报 completed 但结论含拦截原因 → 任务终态 blocked（非 completed），
-   errors 含 error_code 且可聚合，事件 result 含结论 + 原因 + 动作。
-4. 阻塞分类：stall_observe 识别为 account_security（与 401/403 区分）。
-"""
 import json
 import os
 import sqlite3
@@ -23,7 +13,6 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 
-# ── 1. 特征分类 ──────────────────────────────────────────────
 class TestClassifier:
     def test_400_security_policy_is_blocked(self):
         from src.kernel.account_security import (
@@ -42,7 +31,6 @@ class TestClassifier:
         assert is_account_security_blocked(400, "参数错误：body 不能为空") is False
 
     def test_plain_auth_failures_not_blocked(self):
-        """判断项收窄：普通邮箱验证失败 / 泛化 403 security policy 不归 account_security。"""
         from src.kernel.account_security import is_account_security_blocked
         assert is_account_security_blocked(None, "邮箱验证失败，请重试") is False
         assert is_account_security_blocked(
@@ -62,36 +50,28 @@ class TestClassifier:
         assert "受影响账号" in reason["action"]
 
     def test_strong_phrase_without_self_report_not_blocked(self):
-        """验收 2 回归：仅引用/描述强句式、未自述本任务失败 → 不得判 blocked。"""
         from src.kernel.account_security import detect_in_task_text
         assert detect_in_task_text(
             "修复：detect_in_task_text 改为仅匹配"
             "「评论/回帖发布被账号安全策略拦截」强句式，避免误判。") is None
 
     def test_success_text_discussing_topic_not_blocked(self):
-        """验收 2 回归：仅讨论该主题的成功任务（coding 结论/QA 报告/文档）不得误判。"""
         from src.kernel.account_security import detect_in_task_text
-        # QA 复现实例：coding 任务结论描述「已结构化 / 终态 blocked」而非本任务回帖被拦截
         assert detect_in_task_text(
             "账号安全策略拦截已结构化（ACCOUNT_SECURITY_BLOCKED），任务终态 blocked；"
             "已新增特征匹配、VCS 映射与看板统计，全部测试通过") is None
-        # QA 审查报告 / Spec 文本
         assert detect_in_task_text(
             "Spec 风险：泛化安全词+失败词会把讨论该主题的成功任务误置 blocked；"
             "ACCOUNT_SECURITY_BLOCKED 已落 errors，验收通过") is None
-        # QA 复审原样复现：含强句式但自述「本任务自身回帖正常」+ 成功语义 → 不得误判
         assert detect_in_task_text(
             "已修复：评论被账号安全策略拦截时任务终态改为 blocked"
             "（本任务自身回帖正常，已成功发布）。") is None
-        # QA 复审原样复现：结论含强句式 + 已上线/测试全部通过 成功语义 → 不得误判
         assert detect_in_task_text(
             "结论：账号安全策略拦截回帖的处理已上线，回帖发布被账号安全策略拦截的"
             "强句式已收窄。测试全部通过。") is None
-        # 单纯成功描述
         assert detect_in_task_text("已开启两步验证，评论发布成功") is None
 
     def test_success_text_with_bare_subject_not_blocked(self):
-        """QA 第四轮复审阻断项：裸主语词不得作为自述失败证据，成功结论不得误置 blocked。"""
         from src.kernel.account_security import detect_in_task_text
         assert detect_in_task_text(
             "本任务完成。评论被账号安全策略拦截的日志已归档。") is None
@@ -101,7 +81,6 @@ class TestClassifier:
             "本任务实现了修复：评论被账号安全策略拦截时改为 blocked，已合并代码。") is None
 
     def test_remedy_narrative_not_blocked(self):
-        """QA 第五轮阻断项：把「回帖失败」当作被修复对象的成功叙述不得误判。"""
         from src.kernel.account_security import detect_in_task_text
         assert detect_in_task_text(
             "本任务修复了回帖失败的问题：评论被账号安全策略拦截时任务终态改为 blocked"
@@ -114,7 +93,6 @@ class TestClassifier:
         ) is None
 
     def test_remedy_narrative_still_detects_real_failure(self):
-        """收窄不得放过真正的自身失败：处理/修复回帖「时」失败仍是失败证据。"""
         from src.kernel.account_security import detect_in_task_text
         reason = detect_in_task_text(
             "本任务处理回帖时失败：评论被账号安全策略拦截")
@@ -136,7 +114,6 @@ class TestClassifier:
         assert find_structured_error(["nothing here"]) is None
 
 
-# ── 2. VcsApiClient 错误映射 ────────────────────────────────
 class TestVcsClient:
     def test_http_400_security_maps_code(self):
         from src.domains.runtime.vcs.api_client import VcsApiClient
@@ -153,7 +130,6 @@ class TestVcsClient:
         assert "两步验证" in out["action"]
 
     def test_security_400_not_retried(self):
-        """验收 1：账号安全拦截确定性失败，只发 1 次、无同身份重试。"""
         from src.domains.runtime.vcs.api_client import VcsApiClient
         client = VcsApiClient("gitcode", "tok", "owner", "repo")
         body = b'{"message":"account security rating too low, complete 2FA"}'
@@ -173,7 +149,6 @@ class TestVcsClient:
         assert len(calls) == 1, f"账号安全拦截不得重试，实际请求 {len(calls)} 次"
 
 
-# ── 3. stall_observe 阻塞分类 ───────────────────────────────
 class TestBlockedClassification:
     def test_account_security_kind(self):
         from src.domains.runtime.engine import stall_observe as so
@@ -188,7 +163,6 @@ class TestBlockedClassification:
         assert so.classify_blocking_error("HTTP 400 body 不能为空") is None
 
 
-# ── 4. runtime 收尾：blocked + errors + 事件可见 ─────────────
 @pytest.fixture()
 def svc_db(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -274,13 +248,11 @@ class TestCompleteTaskBlocked:
                    and e.get("error_code") == "ACCOUNT_SECURITY_BLOCKED")
         assert asb["retryable"] is False
         assert "两步验证" in asb["action"]
-        # 原结论保留在任务结果中，详情页可读
         stored = json.loads(svc_db.execute(
             "SELECT result_text FROM agent_tasks WHERE id=?", (tid,)).fetchone()[0])
         assert "已完成功能点分析" in stored["conclusion"]
 
 
-# ── 5. 网关层（git_repo_api）错误体透传 ─────────────────────
 class TestGatewayVcsReq:
     def test_security_400_maps_structured_detail(self, monkeypatch):
         from fastapi import HTTPException
@@ -310,7 +282,6 @@ class TestGatewayVcsReq:
         assert "受影响账号" in detail["action"]
 
 
-# ── 6. 降级发布链：机器人身份被拦截 → 换调用方身份 ─────────
 class TestDegradedPublish:
     def test_bot_blocked_then_caller_token(self, monkeypatch):
         from src.domains.runtime.pipeline import event_pipeline as ep
@@ -348,7 +319,6 @@ class TestDegradedPublish:
         assert tried == ["bot-token", "caller-token"]
 
     def test_both_identities_fail_raises(self, monkeypatch):
-        """验收 5：机器人 + 调用方身份皆失败 → 抛错交由上层落 RESULT_CARD_FALLBACK。"""
         from src.domains.runtime.pipeline import event_pipeline as ep
         import src.domains.runtime.vcs.api_client as api_client
 
@@ -382,7 +352,6 @@ class TestDegradedPublish:
         assert tried == ["bot-token", "caller-token"]
 
     def test_fallback_record_has_event_deeplink(self, monkeypatch):
-        """验收 5：两级皆失败落 RESULT_CARD_FALLBACK，event_url 用仓库深链规范。"""
         from src.domains.runtime.pipeline import event_pipeline as ep
         import src.domains.runtime.handoff_guard as hg
 
@@ -404,7 +373,6 @@ class TestDegradedPublish:
         assert captured["conclusion"] == "结论正文"
 
 
-# ── 7. direct 双路径收尾（Issue #6026 Spec 4）────────────────
 class TestDirectExecutorBlocked:
     def test_direct_marks_blocked_on_strong_phrase(self):
         from src.domains.runtime.engine.direct_executor import (
@@ -439,7 +407,6 @@ class TestDirectExecutorBlocked:
         assert new_text == text
 
     def test_direct_success_text_quoting_phrase_not_blocked(self):
-        """验收 2 回归：direct 收尾遇到「已修复 + 引用强句式」成功文本不得置 blocked。"""
         from src.domains.runtime.engine.direct_executor import (
             _apply_account_security_blocked)
         text = ("已修复：评论被账号安全策略拦截时任务终态改为 blocked"
@@ -449,22 +416,18 @@ class TestDirectExecutorBlocked:
         assert new_text == text
 
 
-# ── 8. dashboard i18n 合并（Standards 2）────────────────────
 class TestDashboardI18n:
     def test_error_and_errors_keys_both_read(self, monkeypatch):
         from src.domains.insight.routes import dashboard
         monkeypatch.setattr(dashboard, "_ERROR_CODE_I18N_CACHE", None)
         table = dashboard._load_error_code_i18n()
         zh = table.get("zh", {})
-        # 既有单数 error 块 ~47 个码与新文案都必须可读（不能因复数块非空被短路）
         assert "ACCOUNT_DEACTIVATED" in zh
         assert "ACCOUNT_SECURITY_BLOCKED" in zh
 
 
-# ── 9. dashboard error_code_counts 聚合（验收 5）────────────
 class TestDashboardErrorCodeCounts:
     def test_failed_tasks_aggregated_by_error_code(self, monkeypatch):
-        """失败任务 errors 按 error_code 聚合，供看板直接消费。"""
         from src.domains.insight.routes import dashboard
         from src.domains.runtime import public as rt_public
 
@@ -492,14 +455,8 @@ class TestDashboardErrorCodeCounts:
         assert counts["ACCOUNT_DEACTIVATED"] == 1
 
 
-# ── 10. token_resolver 回帖真实 bool（行为变更登记）──────────
 class TestProviderPostBool:
     def test_provider_result_bool_propagated(self, monkeypatch):
-        """_post_comment_via_provider 返回底层回帖真实结果（不再恒 True）。
-
-        登记：跳过回帖（无结论/场景推荐）→ False，触发上游降级链继续换身份；
-        真正发帖成功 → True。旧实现恒 True 会让降级链误以为送达。
-        """
         from src.kernel import token_resolver
         monkeypatch.setattr("src.kernel.repo_key.from_repo_key",
                             lambda rk: "owner/repo", raising=False)

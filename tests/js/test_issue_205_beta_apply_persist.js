@@ -1,20 +1,8 @@
-/*
- * Issue #205 回归测试：内测申请弹窗防误关闭 + 表单数据 sessionStorage 持久化
- *
- * 运行：node tests/js/test_issue_205_beta_apply_persist.js
- *
- * 验证点：
- *   1. openBetaApply() 创建的 overlay 不再绑定「点击遮罩即关闭」逻辑
- *   2. 表单字段 input 后写入 sessionStorage(beta_apply_form)
- *   3. 重新打开弹窗时从 sessionStorage 自动回填已填字段
- *   4. 提交成功后 sessionStorage(beta_apply_form) 被清空
- */
 
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 
-// ── DOM mock ──
 function makeDom() {
   const elements = {};
   function mkEl(id) {
@@ -58,7 +46,6 @@ function makeDom() {
     createElement(tag) {
       const el = mkEl('created');
       el.tagName = (tag || 'div').toUpperCase();
-      // 当 .id 被赋值时注册到 elements，使 getElementById 能查到
       Object.defineProperty(el, 'id', {
         configurable: true,
         get() { return this._idVal || ''; },
@@ -125,7 +112,6 @@ function test(name, fn) {
 
 console.log('Issue #205: 内测申请弹窗防误关闭 + sessionStorage 持久化 — 回归测试\n');
 
-// ─── 测试 1：overlay 不绑定 click→remove ───
 test('openBetaApply: overlay 不绑定 click→remove（点击遮罩不关闭）', () => {
   const { dom } = makeDom();
   const ss = makeSessionStorage();
@@ -137,7 +123,6 @@ test('openBetaApply: overlay 不绑定 click→remove（点击遮罩不关闭）
   assert.strictEqual(clickHandlers.length, 0, 'overlay 不应绑定 click 事件（遮罩点击关闭已移除）');
 });
 
-// ─── 测试 2：input 事件触发后写入 sessionStorage ───
 test('表单 input 事件触发后 sessionStorage 写入 beta_apply_form', () => {
   const { dom } = makeDom();
   const ss = makeSessionStorage();
@@ -156,7 +141,6 @@ test('表单 input 事件触发后 sessionStorage 写入 beta_apply_form', () =>
   assert.strictEqual(data.betaAccountName, 'testuser', '用户名应被持久化');
 });
 
-// ─── 测试 3：重新打开时回填 ───
 test('重新打开弹窗：sessionStorage 中的字段被自动回填', () => {
   const { dom } = makeDom();
   const ss = makeSessionStorage();
@@ -173,7 +157,6 @@ test('重新打开弹窗：sessionStorage 中的字段被自动回填', () => {
   assert.strictEqual(dom.getElementById('betaReason').value, 'reason text', '理由应回填');
 });
 
-// ─── 测试 4：提交成功后清空 sessionStorage（异步）───
 test('submitBetaApply 成功后 sessionStorage 被清空', (done) => {
   const { dom } = makeDom();
   const ss = makeSessionStorage();
@@ -182,10 +165,8 @@ test('submitBetaApply 成功后 sessionStorage 被清空', (done) => {
   app.openBetaApply();
   dom.getElementById('betaAccountName').value = 'submituser';
   dom.getElementById('betaEmail').value = 'ok@test.com';
-  // Issue #4961：申请理由必填——空理由会在发请求前被拦下，sessionStorage 也不会被清空
   dom.getElementById('betaReason').value = 'agent pipeline trial';
   app.baSelectIdentity('student');
-  // app.js 的 _baRadio/_baChecks 用 document.querySelector（全局），需 mock
   dom.querySelector = (sel) => {
     if (sel === 'input[name="baEdu"]:checked') return { value: '本科生', parentElement: { querySelector: () => null } };
     if (sel === 'input[name="baMajor"]:checked') return { value: '计算机/软件工程', parentElement: { querySelector: () => null } };
@@ -207,7 +188,6 @@ test('submitBetaApply 成功后 sessionStorage 被清空', (done) => {
   }, 60);
 });
 
-// 等待异步断言
 setTimeout(() => {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed > 0 ? 1 : 0);

@@ -1,18 +1,3 @@
-"""Issue #4203：launcher 预 bind（scripts/start-worker.py）。
-
-seam 级验证（不真启动 uvicorn）：
-- listen_socket：bind + listen + SO_REUSEADDR（端口 0 免冲突）；
-- main-guard：spawn 子进程重跑本文件（__name__ 不是 __main__）不触发 bind
-  （EADDRINUSE 崩溃循环的实测教训，用真子进程断言，不再 `or True` 恒真）；
-- 环境变量缺省对齐端口事实源（38083 / 0.0.0.0 / 2 workers）。
-
-真启动 seam（SRE 部署复核 Critical，PR #2092）：上述 seam 级用例全程 mock uvicorn，
-不覆盖 argv/sys.path 与真实 app 导入——「脚本路径启动时仓库根不在 sys.path →
-ModuleNotFoundError」这条链只有真启动才能拦截。TestRealStartupSeam 以子进程按
-生产单元一致的 argv+cwd+env（无 PYTHONPATH）拉起一次，断言 TCP 5s 内可连
-（预 bind 先于 app 导入）+ /api/ping 200 + 进程存活，finally 强制回收进程组，
-不留长驻服务（服务类命令禁前台长驻的约束不破）。
-"""
 import importlib.util as _ilu
 import os
 import signal
@@ -26,7 +11,7 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"))
 
-import pytest  # noqa: E402
+import pytest
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 _SCRIPT = os.path.join(_ROOT, "scripts", "start-worker.py")
@@ -41,7 +26,6 @@ class TestListenSocket:
         s = sw.listen_socket("127.0.0.1", 0)
         try:
             assert s.getsockname()[0] == "127.0.0.1"
-            # 已 listen：连接立刻可排队（不阻塞）
             c = socket.create_connection(s.getsockname()[:2], timeout=2)
             c.close()
         finally:
@@ -57,7 +41,6 @@ class TestListenSocket:
 
 
 class TestSpawnReentry:
-    """multiprocessing spawn 会用 __mp_main__ 重跑本文件：顶层绝不能 bind。"""
 
     def test_spawn_reentry_does_not_bind(self, tmp_path):
         code = textwrap.dedent(f"""
@@ -82,7 +65,6 @@ class TestSpawnReentry:
         assert sw._APP_IMPORT in proc.stdout
 
     def test_main_guard_present(self):
-        """真 spawn 的入口只由 __main__ 分支驱动（AST 级核对，防守卫被删）。"""
         import ast
         tree = ast.parse(open(_SCRIPT, encoding="utf-8").read())
         guards = [n for n in tree.body if isinstance(n, ast.If)
@@ -91,7 +73,6 @@ class TestSpawnReentry:
 
 
 class TestMultiprocessCompat:
-    """多 worker 构造要同时适配 uvicorn ≥0.51 与 0.23–0.50（依赖只写了 >=0.23）。"""
 
     class _Server:
         def __init__(self, config):
@@ -102,7 +83,6 @@ class TestMultiprocessCompat:
             self.run_called = True
 
     class _NewMP:
-        """uvicorn ≥0.51：``Multiprocess(config, sockets)``。"""
 
         def __init__(self, config, sockets):
             self.config = config
@@ -114,7 +94,6 @@ class TestMultiprocessCompat:
             self.ran = True
 
     class _OldMP:
-        """uvicorn 0.23–0.50：``Multiprocess(config, target, sockets)``，target 必填。"""
 
         def __init__(self, config, target, sockets):
             self.config = config
@@ -147,7 +126,6 @@ class TestMultiprocessCompat:
         assert callable(mp.target)
 
     def test_unnamed_signature_falls_back_on_type_error(self):
-        """签名读不出来时（C 扩展/装饰器），构造 TypeError 应回退旧签名而非崩溃。"""
         sock = socket.socket()
         calls = []
 
@@ -167,7 +145,6 @@ class TestMultiprocessCompat:
         assert len(calls) == 2, "应先按新签名构造、TypeError 后再按旧签名重试"
 
     def test_run_dispatches_workers_to_build_multiprocess(self, monkeypatch):
-        """workers>1 走 build_multiprocess（而不是裸构造），单进程仍走 Server.run。"""
         seen = {}
 
         class _MP:
@@ -195,7 +172,6 @@ class TestDefaults:
         assert sw._APP_IMPORT == "src.api.grape_worker_server:app"
 
     def test_default_port_matches_port_fact_source(self):
-        # #3764 端口事实源：mgmt/event/worker/insight = 38081/38082/38083/38084
         assert sw._DEFAULT_PORT == 38083
 
     def test_defaults_host_and_workers(self):
@@ -203,39 +179,22 @@ class TestDefaults:
         assert sw._DEFAULT_WORKERS == 2
 
     def test_env_overrides_are_read(self, monkeypatch):
-        """GRAPE_WORKER_PORT 优先于 GRAPE_PORT（与单元的 Environment= 对齐）。"""
         for var in ("GRAPE_WORKER_PORT", "GRAPE_PORT", "GRAPE_HOST", "GRAPE_UVICORN_WORKERS"):
             monkeypatch.delenv(var, raising=False)
         assert sw.resolve_params() == ("0.0.0.0", 38083, 2)
         monkeypatch.setenv("GRAPE_PORT", "39001")
         assert sw.resolve_params()[1] == 39001
         monkeypatch.setenv("GRAPE_WORKER_PORT", "39002")
-        assert sw.resolve_params()[1] == 39002          # 专用变量优先
+        assert sw.resolve_params()[1] == 39002
         monkeypatch.setenv("GRAPE_HOST", "127.0.0.1")
-        monkeypatch.setenv("GRAPE_UVICORN_WORKERS", "1")   # grape@ 路径的单进程语义
+        monkeypatch.setenv("GRAPE_UVICORN_WORKERS", "1")
         assert sw.resolve_params() == ("127.0.0.1", 39002, 1)
 
 
 class TestRealStartupSeam:
-    """SRE 部署复核 Critical（PR #2092）：生产 argv 真启动——真实 app 导入必须成功。
 
-    生产两条 ExecStart 路径都以「脚本路径」启动本 launcher（grape@worker →
-    grape-systemd-run.sh ``exec "$PY" .../scripts/start-worker.py``、静态单元直跑），
-    且不带 PYTHONPATH：Python 脚本模式 sys.path[0]=scripts/，仓库根不在 sys.path
-    （此前 ``python -m uvicorn`` 能导入 app 只因 ``-m`` 会把 cwd 加进 sys.path）。
-    缺 sys.path 自举时 uvicorn 在 config.load 阶段导入 ``src.api.grape_worker_server``
-    抛 ``ModuleNotFoundError: No module named 'src.api'``，exit 1 → systemd 反复
-    status=1/FAILURE，端口无监听（2026-11-24 生产 4 分钟不可用；seam 级用例全程
-    mock uvicorn，对这条真实导入路径零覆盖）。本用例不 mock：子进程真启动一次。
-
-    时限依据（本机实测）：TCP 可连 ~0.1s（bind 在 app 导入之前），/api/ping 首响应
-    ~8.3s（app import + lifespan 含 DB 初始化）——首响应预算取 30s（≈4x 余量），
-    5s 预算只给「端口先于 lifespan 可连」这条预 bind seam；收紧首响应到 5s 会在
-    CI 慢机上假红，反而让门禁不可信。
-    """
-
-    _TCP_DEADLINE_S = 5.0    # 预 bind seam：端口必须先于 app 导入可连
-    _PING_DEADLINE_S = 30.0   # /api/ping 200：含 app import + lifespan（实测 ~8.3s）
+    _TCP_DEADLINE_S = 5.0
+    _PING_DEADLINE_S = 30.0
 
     @staticmethod
     def _free_port():
@@ -246,17 +205,12 @@ class TestRealStartupSeam:
         return port
 
     def _spawn_unit_consistent(self, port):
-        """与生产 ExecStart 一致：脚本路径 argv、cwd=仓库根、无 PYTHONPATH。
-
-        DB/工作区隔离变量（DEVOPS_DB_BACKEND=sqlite 等）由 tests/conftest.py 在
-        收集期注入 os.environ，子进程整体继承——与 pytest 进程内用例同一套隔离语义。
-        """
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update({
             "GRAPE_WORKER_PORT": str(port),
-            "GRAPE_HOST": "127.0.0.1",        # 测试监听回环即可，不对外暴露
-            "GRAPE_UVICORN_WORKERS": "1",     # 生产单进程语义（grape@worker 传 1）
-            "GRAPE_PROCESS_ROLE": "worker",   # 对齐静态单元 Environment=
+            "GRAPE_HOST": "127.0.0.1",
+            "GRAPE_UVICORN_WORKERS": "1",
+            "GRAPE_PROCESS_ROLE": "worker",
         })
         return subprocess.Popen(
             [sys.executable, _SCRIPT],
@@ -265,7 +219,6 @@ class TestRealStartupSeam:
 
     @staticmethod
     def _terminate_group(proc):
-        """收进程组（start_new_session 使 launcher 独立成组），不留长驻服务。"""
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -297,7 +250,7 @@ class TestRealStartupSeam:
             ping_deadline = time.monotonic() + self._PING_DEADLINE_S
             while time.monotonic() < ping_deadline:
                 if proc.poll() is not None:
-                    break  # 进程先死：永远等不到 200（修复前的回归形态）
+                    break
                 try:
                     with urllib.request.urlopen(
                             f"http://127.0.0.1:{port}/api/ping", timeout=2) as r:

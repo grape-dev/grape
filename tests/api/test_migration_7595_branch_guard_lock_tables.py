@@ -1,10 +1,3 @@
-"""Issue #7595：分支守卫锁库两表 DDL + 迁移 202612190004 幂等/盖章/主键校验。
-
-覆盖两层：
-- 迁移函数本身（`_ensure` / `_verify`）在两表缺失的 sqlite 库上幂等建表并验主键；
-- 生产执行器 `_run_migrations_with_conn` 的成功盖章、post_check 失败不盖章与下次重试、
-  以及 MySQL 侧主键走 information_schema 的方言分支。
-"""
 import sqlite3
 
 import pytest
@@ -30,7 +23,6 @@ def _pk(conn, table):
 
 
 def _stamped_conn():
-    """存量库：版本表已有 legacy 盖帽行，两表缺失。"""
     conn = _conn()
     conn.execute(
         "CREATE TABLE grape_t_schema_migrations ("
@@ -141,7 +133,6 @@ def test_post_check_fails_when_primary_key_mismatch():
 
 
 def test_runner_creates_tables_and_stamps(wired_db):
-    """存量库经生产执行器：建两表 + 验主键通过 → 盖一行章。"""
     ds._run_migrations_with_conn(wired_db, registry=[_registered_migration()])
 
     assert _pk(wired_db, "distributed_locks") == ("lock_key",)
@@ -154,7 +145,6 @@ def test_runner_creates_tables_and_stamps(wired_db):
 
 
 def test_runner_does_not_stamp_when_post_check_fails_then_retries(wired_db):
-    """post_check 不通过 → 不盖章；下次启动用同一号重跑并通过 → 补盖章。"""
     no_ddl = ds.Migration(
         version=MIG_VERSION, name=MIG_NAME, kind="safe",
         fn=lambda: None, domains=("runtime",),
@@ -171,7 +161,6 @@ def test_runner_does_not_stamp_when_post_check_fails_then_retries(wired_db):
 
 
 def test_verify_uses_information_schema_primary_key_on_mysql(monkeypatch):
-    """MySQL 后端走 information_schema 取主键，不用 SQLite 的 PRAGMA。"""
     queries = []
 
     class _Cursor:

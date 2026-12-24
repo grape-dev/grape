@@ -1,12 +1,3 @@
-"""契约基线与壳副本的 operationId/tags/summary/description 一致性守护。
-
-实锤缺陷：help/api/openapi-baseline.json 的 `/api/review-points/{review_point_id}`
-GET 曾错挂 machine-health 的 operationId/summary/description（基线只在发布时
-re-baseline，错位随冻结长期存活，且 check-api-docs 只比端点集合不比
-operationId，门禁盲区）。基线与壳副本出自同一渲染管线，共有的 (path, method)
-必须同 operationId 同 tags 同 summary 同 description（88 轮 F-6：文案级比对
-纳入，参数级 summary/description 同批校验）——错位/漂移即红。
-"""
 import json
 from pathlib import Path
 
@@ -18,11 +9,6 @@ _ARTIFACTS = (
 
 
 def _ops(rel: str) -> dict:
-    """(path, method) -> (operationId, tags, summary, description, params-sig)。
-
-    88 轮 F-6：比对面从 operationId/tags 扩到 operation 级 summary/description
-    与参数级 summary/description——两份制品同源渲染，任何文案漂移即红。
-    """
     data = json.loads((_REPO / rel).read_text(encoding="utf-8"))
     out = {}
     for path, item in (data.get("paths") or {}).items():
@@ -43,7 +29,6 @@ def _ops(rel: str) -> dict:
 
 
 def test_shared_artifacts_carry_aligned_source_commit():
-    """89 轮 S3：两份制品的 x-source-commit 必须一致（非 unknown 时）——同批渲染的出处戳。"""
     stamps = []
     for rel in _ARTIFACTS:
         data = json.loads((_REPO / rel).read_text(encoding="utf-8"))
@@ -68,8 +53,6 @@ def test_shared_operations_carry_same_operation_id_and_tags():
     )
 
 def test_help_api_scope_lines_match_contract():
-    """双轨 89 轮 R1：help/api 文档块的 scope 声明必须与渲染契约的
-    x-token-scope 一致（以契约为唯一事实源）——同错随冻结长期存活，无守护。"""
     import re as _re
     _HEAD_RE = _re.compile(
         r"^#{2,4}\s+(GET|POST|PUT|PATCH|DELETE)(?:/\w+)?\s+(/api/[^\s`（(,，—-]+)", _re.M)
@@ -93,14 +76,12 @@ def test_help_api_scope_lines_match_contract():
             doc_scope = scope_m.group(1).strip()
             want = contract.get((path, method))
             if want and want not in ("?",) and doc_scope not in (want, "dual", "session"):
-                # doc 声明必须是契约值或其集合写法（dual/session 兜底别名见比对口径）
                 if not _scope_alias_ok(doc_scope, want):
                     drift.append((rel, method.upper(), path, doc_scope, want))
     assert not drift, f"help/api scope 声明与契约相反: {drift[:6]}"
 
 
 def _scope_alias_ok(doc_scope: str, want: str) -> bool:
-    """文档块常见写法归一：user_only（会话/勿用 tk_）、session_only、dual。"""
     d = doc_scope.lower()
     if want == "dual":
         return "dual" in d or "用户级 api key" in d

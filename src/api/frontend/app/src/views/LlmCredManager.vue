@@ -5,7 +5,7 @@
       <button class="bt bt-p" @click="openAdd">{{ t('add_btn') }}</button>
     </div>
     <p class="llmc-desc">{{ t('desc') }}</p>
-    <!-- 告警：凭据以 env 方式整段注入沙箱引擎，非会话级隔离（会话级凭据待支持） -->
+    
     <p class="llmc-warn">⚠ {{ t('env_inject_hint') }}</p>
     <TinyLoadingTip v-if="loading" />
     <div v-else-if="error" class="llmc-error">{{ error }}</div>
@@ -34,8 +34,7 @@
       </div>
     </div>
 
-    <!-- 添加/编辑弹窗：Teleport 到 body——.cd 卡片带 backdrop-filter 会把 position:fixed
-         困成相对卡片定位（containing block 陷阱），弹窗会溢出视口且不居中 -->
+    
     <Teleport to="body">
       <div v-if="dlg.open" class="llmc-ov" @click.self="dlg.open = false">
         <div class="llmc-dlg">
@@ -100,7 +99,6 @@
 </template>
 
 <style scoped>
-/* 列表面板按工作台视觉规范：12px 说明文字、中性标签、细分隔线；弹窗按 520px 模态规范。 */
 .llmc-head {
   display: flex;
   align-items: center;
@@ -220,7 +218,6 @@
   background: color-mix(in srgb, #34c759 10%, var(--c)) !important;
   color: color-mix(in srgb, #34c759 62%, var(--wb-ink, var(--t))) !important;
 }
-/* 添加/编辑弹窗 */
 .llmc-ov {
   position: fixed;
   inset: 0;
@@ -335,10 +332,6 @@
   background: var(--wb-btn-fill-hover, #000) !important;
   color: var(--wb-btn-on-fill, var(--c)) !important;
 }
-/* 添加/编辑弹窗的表单控件：暗色下面板是 --c(#2c2c2e)，而控件要么只写了
-   `background: var(--c)` 没写字色（字落回 UA 黑）、要么只写了字色没写底色
-   （底色落回 UA 白：白底白字完全看不见）。统一由 .llmc-fld 承载字色+底色，
-   option / placeholder 一并跟随主题，浅色档取到的仍是原来的白底近黑字。 */
 .llmc-fld {
   width: 100%;
   height: 38px;
@@ -378,10 +371,6 @@ select.llmc-fld {
 </style>
 
 <script>
-// LLM 凭据管理（B4 移植，legacy account.js _llm* 族 + settings.js _repoLlm* 族）。
-// 双模式共享组件：mode='user'（用户设置 tab，/settings/llm-credentials）；
-// mode='repo'（仓库设置子页签，/settings/llm-credentials/repo?repo_key=…）。
-// 文案走 shell locales sandbox.llm.* 词条。
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
@@ -390,8 +379,8 @@ const G = globalThis
 export default {
   components: { TinyLoadingTip },
   props: {
-    mode: { type: String, default: 'user' }, // 'user' | 'repo'
-    repoKey: { type: String, default: '' }, // mode=repo 必填
+    mode: { type: String, default: 'user' },
+    repoKey: { type: String, default: '' },
   },
   setup(props) {
     const t = (key, vars) => {
@@ -419,7 +408,6 @@ export default {
 
     async function loadEngineTypes() {
       if (props.mode !== 'user') {
-        // 仓库级弹窗（legacy _repoLlmShowDialog）：引擎类型固定三档
         engineTypes.value = [
           { value: 'common', label: isZh.value ? '通用' : 'Common' },
           { value: 'hermes', label: 'Hermes' },
@@ -479,8 +467,6 @@ export default {
       dlg.engineType = c.engine_type || 'common'
       dlg.open = true
     }
-    // 厂商切换联动 base_url/model 预填（legacy _llmProviderChange；编辑态不覆盖用户已改值——
-    // openEdit 已带入原值，这里只在新增语义下预填：以 open 时的初值对比判断）
     let _openedWith = null
     watch(
       () => dlg.open,
@@ -493,7 +479,6 @@ export default {
       (nv, ov) => {
         if (!dlg.open || nv === ov) return
         const p = presets.value[nv] || presets.value.custom
-        // 新增态（无 id）：直接预填；编辑态：仅当用户未手改 open 时的值才跟随
         if (!dlg.id || dlg.baseUrl === _openedWith.baseUrl) dlg.baseUrl = p.url
         if (!dlg.id || dlg.model === _openedWith.model) dlg.model = p.model
       }
@@ -501,7 +486,6 @@ export default {
 
     async function save() {
       const model = (dlg.model || '').trim()
-      // [model 单值校验 2026-10-30 seq#6] 多值列表整串传引擎 → 404 Model not found
       if (/[,;\s]/.test(model)) {
         G.app.showToast(t('toast.model_single'), 'warning')
         return
@@ -559,7 +543,6 @@ export default {
       loadEngineTypes()
       load()
     })
-    // 仓库切换时重新加载（repo 模式）
     watch(
       () => props.repoKey,
       function () {

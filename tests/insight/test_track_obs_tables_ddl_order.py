@@ -1,17 +1,11 @@
-"""迁移 202611300010 的 DDL 顺序约束（双轨审查：索引曾指向本迁移不建的表）。
-
-背景：010 的 INDEXES 里有审计表 `created_at` 索引，但 TABLES 只建 7 张业务表。
-存量库首跑会在 `CREATE INDEX ... ON grape_t_obs_track_audit` 处报「no such table」
-（MySQL 1146 / SQLite OperationalError），整条迁移不盖章，013 也不会执行。
-"""
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.migrations import track_obs_tables as m  # noqa: E402
-from src.domains.insight.track import ddl  # noqa: E402
+from src.domains.insight.migrations import track_obs_tables as m
+from src.domains.insight.track import ddl
 
 
 def test_every_index_targets_a_table_created_by_this_migration():

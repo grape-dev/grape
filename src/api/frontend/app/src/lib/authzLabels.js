@@ -1,6 +1,3 @@
-// 权限配置页的文案与分组工具：所有面向人的文字都中文；能力码只做副标题/tooltip。
-// 单一来源仍是后端（/v1/capabilities 的 name_zh、/v1/roles 的 name_zh、reason_zh），
-// 这里只做「兜底组合」与分组，不另造一份翻译表。
 
 const DOMAIN_ZH = {
   platform: '平台',
@@ -59,7 +56,6 @@ export function splitCode(code) {
     : null
 }
 
-/** 能力显示名：优先后端 name_zh，其次「域·资源·动作」组合。 */
 export function capabilityLabel(item) {
   if (!item) return ''
   if (typeof item === 'string') return humanizeCode(item)
@@ -77,7 +73,6 @@ export function humanizeCode(code) {
   ].join('·')
 }
 
-/** 容量码的短标签（分组标题用）：只到「资源」。 */
 export function resourceLabel(code) {
   const parts = splitCode(code)
   if (!parts) return '其他'
@@ -108,7 +103,6 @@ export function scopeLabel(scope) {
   return raw
 }
 
-/** 档位：0 只读 / 1 读写（由能力的 mutating 派生，不手工维护清单）。 */
 export function tierOf(item) {
   return Number(item?.mutating || 0) ? 'write' : 'read'
 }
@@ -123,7 +117,6 @@ export function filterByTier(items, tier) {
   return list.filter((item) => tierOf(item) === tier)
 }
 
-/** 按资源分组：同日后的「代码 / Issue / PR / 评论 / 设置 …」折叠区。 */
 export function groupCapabilities(items) {
   const groups = new Map()
   for (const item of Array.isArray(items) ? items : []) {
@@ -136,7 +129,6 @@ export function groupCapabilities(items) {
   return [...groups.values()].sort((a, b) => a.title.localeCompare(b.title, 'zh'))
 }
 
-/** 有效期：空=长期；否则显示「剩余 N 天」或「已过期」。 */
 export function validUntilText(seconds, nowSeconds = Math.floor(Date.now() / 1000)) {
   if (seconds === null || seconds === undefined || seconds === '') return '长期有效'
   const diff = Number(seconds) - Number(nowSeconds)

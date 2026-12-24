@@ -1,36 +1,4 @@
 #!/usr/bin/env python3
-"""同步领域库的跨库视图（幂等）。
-
-背景：库按域拆分后，非 owner 角色通过跨库视图访问他域基表
-（`docs/weekly-09/domain-db-split.md`）。视图是**建视图时**的列快照，
-所以基表新增列（如 `agent_tasks.trace_context`）或新增表
-（`grape_t_credential_usage_log` / `grape_t_system_credentials` /
-`grape_t_repo_credentials`）都必须同步重建视图，否则非 owner 侧读该列会 1054、
-读新表会 1146。
-
-用法（CLI > 环境变量 > 默认值）：
-
-  DEVOPS_DB_HOST=<db-host> DEVOPS_DB_USER=<user> DEVOPS_DB_PASSWORD=<password> \\
-    python3 scripts/sync_domain_views.py [--dry-run] \\
-      [--owner <owner-db>] [--target <db1,db2>] [--tables <t1,t2>]
-
-  # dev 示例（库名与生产不同）
-  ... python3 scripts/sync_domain_views.py \\
-        --owner grape_dev_runtime --target grape_dev_mgmt \\
-        --tables grape_t_credential_usage_log,grape_t_system_credentials
-
-可选环境变量：
-  GRAPE_OWNER_DB      owner 域库名（默认 grape_runtime_db）
-  GRAPE_TARGET_DBS    目标库名，逗号分隔（默认 grape_mgmt_db,grape_insight_db）
-  GRAPE_SYNC_TABLES   需要同步的表，逗号分隔（默认见 DEFAULT_SYNC_TABLES）
-
-目标映射（owner 可配置，默认 grape_runtime_db）：
-  <target dbs>  ← views for owner tables
-
-**只读边界**：本脚本建的是单表简单视图，MySQL 下技术上可写；但按"谁拥有谁写"口径，
-视图**只用于读**，写入必须走 owner 的内部接口（阶段 2）。非 owner 库账号对该视图
-只应授予 SELECT —— 这是部署纪律，不是脚本强制的约束。
-"""
 import argparse
 import os
 import sys
@@ -38,7 +6,7 @@ import sys
 import pymysql
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from view_ddl_builder import ViewDDLError, build_view_ddl, check_ident  # noqa: E402
+from view_ddl_builder import ViewDDLError, build_view_ddl, check_ident
 
 DEFAULT_OWNER_DB = "grape_runtime_db"
 DEFAULT_TARGET_DBS = ("grape_mgmt_db", "grape_insight_db")
@@ -47,21 +15,8 @@ DEFAULT_ALLOWLIST = os.path.join(_REPO_ROOT, "docs", "weekly-11", "view-allowlis
 DEFAULT_SYNC_TABLES = (
     "agent_tasks",
     "grape_t_credential_usage_log",
-    # 2026-11-14 P0：grape_t_system_credentials 的跨域视图已删除（代码零跨域引用，
-    # 属 60 个快赢视图之一），不再作为默认同步目标；确需恢复须先评审 view-allowlist。
-    # 阶段 1 扩展（2026-11-12）：mgmt 侧同样缺这张跨域表 → 启动刷
-    # "Table 'grape_dev_mgmt.grape_t_repo_credentials' doesn't exist"，VCS 凭据链路受影响
     "grape_t_repo_credentials",
-    # 接管会话（weekly-11）：owner=runtime，mgmt 的接入路由与 insight 只读
     "takeover_sessions",
-    # 沙箱控制面 13 表（PR #1507 sandbox-uuid 线，owner 见 table_ownership.json；
-    # grape_t_cloud_sandboxes 归 runtime——2026-11-17 用户裁定，其余 12 张归 mgmt
-    # 但由 runtime 进程建基表，与本组其余表同形态的「owner 建表、非 owner 跨域读」）。
-    # 需求实锤：8070 三库实例 mgmt 库缺这批视图时，_build_cred_map 查
-    # grape_t_sandbox_provider_config 1146 → 设备卡 provider_id 恒空 → 沙箱凭据
-    # 「详情」按钮不渲染；takeover_sessions 同链路（自动化页 500）。准入走实例
-    # 本地 view-allowlist（repo_credentials 先例）；G-21 归属单一事实源裁定后
-    # 本清单可转为自动推导。
     "grape_t_cloud_sandboxes",
     "grape_t_sandbox_templates",
     "grape_t_sandbox_provider_config",
@@ -77,11 +32,9 @@ DEFAULT_SYNC_TABLES = (
     "grape_t_egress_admin_exception",
 )
 
-# 库名/表名直接拼进 DDL（反引号包裹），标识符白名单校验复用 view_ddl_builder
 
 
 def _split_list(raw: str) -> tuple[str, ...]:
-    """逗号分隔 → 去空白、去空项、保序去重。"""
     out: list[str] = []
     for item in (raw or "").split(","):
         item = item.strip()
@@ -92,14 +45,8 @@ def _split_list(raw: str) -> tuple[str, ...]:
 
 
 def resolve_config(owner=None, target=None, tables=None, env=None):
-    """解析 owner/targets/tables（CLI > env > 默认），并做标识符校验。
-
-    Returns: (owner_db, target_dbs tuple, tables tuple)
-    Raises: ValueError（空值或非法标识符）
-    """
     env = os.environ if env is None else env
 
-    # None（未提供）→ env → 默认；显式空串 → 报错（避免"想指定却没生效"静默回落）
     if owner is not None:
         owner_db = owner.strip()
     elif env.get("GRAPE_OWNER_DB"):
@@ -156,10 +103,6 @@ def table_type(conn, schema, table):
 
 
 def load_allowlist(path: str) -> set[str]:
-    """读 `<库>.<视图>` 白名单（P0 冻结：只减不增）。
-
-    文件缺失 → 返回空集合 ⇒ 任何建视图请求都被拒（fail-closed）。
-    """
     allowed: set[str] = set()
     try:
         with open(path, encoding="utf-8") as f:
@@ -179,12 +122,6 @@ def allowed_for(allowed: set[str], target_db: str) -> set[str]:
 
 
 def prune_unlisted(host: str, user: str, pwd: str, target_dbs, allowed, dry_run: bool) -> int:
-    """删除不在白名单里的跨域视图（P5 清零用；P0 用于删 60 个快赢视图）。
-
-    安全闸（QA G2）：白名单整体为空时**拒绝执行**。空白名单有两种成因——文件缺失/解析失败，
-    或误用空文件——两种都不代表「所有视图都该删」。以前这种输入会把目标库视图全量 DROP，
-    属于一次误跑即清空不可回滚的操作。
-    """
     if not allowed:
         print("SKIP 白名单为空（view-allowlist 缺失或未解析出条目）——拒绝 prune，"
               "避免把目标库视图全量 DROP。请先补齐白名单。")
@@ -193,7 +130,6 @@ def prune_unlisted(host: str, user: str, pwd: str, target_dbs, allowed, dry_run:
     for target in target_dbs:
         keep = allowed_for(allowed, target)
         if not keep:
-            # 该库在整体白名单里没有任何条目：同样视为配置缺失，不删
             print(f"SKIP {target}: 白名单里没有该库的条目 —— 不执行 prune")
             continue
         conn = connect(host, user, pwd, target)
@@ -222,8 +158,6 @@ def prune_unlisted(host: str, user: str, pwd: str, target_dbs, allowed, dry_run:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
-    # CLI > 环境变量 > 默认值；生产库名（grape_runtime_db 等）与 dev 库名（grape_dev_*）不同，
-    # 硬编码会让 dev/其他环境连错库（2026-11-12 实测）。
     ap.add_argument("--owner", default=None,
                     help="owner 域库名（默认 grape_runtime_db / GRAPE_OWNER_DB）")
     ap.add_argument("--target", default=None,
@@ -274,7 +208,6 @@ def main():
             conn = connect(host, user, pwd, target)
             try:
                 cur_type = table_type(conn, target, table)
-                # 目标侧若是基表/不存在才建视图；已是视图则重建（列快照刷新）
                 if cur_type == "BASE TABLE":
                     print(f"SKIP {target}.{table}: 目标是基表，不覆盖")
                     continue

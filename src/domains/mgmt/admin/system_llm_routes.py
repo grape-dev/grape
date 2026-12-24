@@ -1,8 +1,3 @@
-"""Admin system LLM credentials console (global-scope only).
-
-The system credential is the only LLM source allowed for `mode="global"` tasks.
-Users' own appkeys must never be read on that path.
-"""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,24 +9,14 @@ from src.kernel.env_values import env_int
 
 router = APIRouter(prefix="/system-llm-credentials", tags=["admin-system-llm"])
 
-# 系统 LLM 凭据「连通性测试」的单次 HTTP 超时（秒）。
-# 默认值依据（保守初始值，不是实测结论）：只影响管理台「测试连接」按钮的最长阻塞，
-# 不参与凭据可用性判定；8s 覆盖「跨境建连（TCP+TLS 约 0.3–1.5s）+ 一次最小 chat
-# completion（max_tokens=1）首 token」的常见量级。
-# 实测计划：按 provider/region 分组采「建连 + 首 token」≥100 次（只计网络与首 token
-# 时延，剔除 4xx/5xx 业务错误），取 p95 定为新默认。
-# 调整方式：改 env ``SYSTEM_LLM_CONNECT_TIMEOUT_SEC``（调用时解析，无需改代码）；
-# 空/非法回落 8，下限夹紧到 1s。
 _SYSTEM_LLM_CONNECT_TIMEOUT_DEFAULT = 8
 
 
 def system_llm_connect_timeout_sec() -> int:
-    """连通性测试超时（秒）：env ``SYSTEM_LLM_CONNECT_TIMEOUT_SEC``。"""
     return env_int("SYSTEM_LLM_CONNECT_TIMEOUT_SEC",
                    _SYSTEM_LLM_CONNECT_TIMEOUT_DEFAULT, minimum=1)
 
 
-# 启动时快照（兼容既有 import 面与文档引用）；请求路径用函数以支持热改 env。
 SYSTEM_LLM_CONNECT_TIMEOUT_SEC = system_llm_connect_timeout_sec()
 
 
@@ -109,7 +94,7 @@ def upsert_system_llm(body: SystemLLMBody, admin: dict = Depends(require_admin))
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(rid), "engine": engine_type, "source": "system",
                           "action": action})
-    except Exception as _audit_e:  # noqa: BLE001
+    except Exception as _audit_e:
         log.warning(f"system llm credential save audit failed: {_audit_e}")
     return {"id": rid, "message": "系统 LLM 凭据已保存"}
 
@@ -133,7 +118,7 @@ def toggle_system_llm(cred_id: str, body: ToggleBody, admin: dict = Depends(requ
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cred_id), "engine": str(row[1] or ""), "source": "system",
                           "action": "enable" if body.enabled else "disable"})
-    except Exception as _audit_e:  # noqa: BLE001
+    except Exception as _audit_e:
         log.warning(f"system llm credential toggle audit failed: {_audit_e}")
     return {"message": "已更新"}
 
@@ -157,7 +142,7 @@ def delete_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cred_id), "engine": str(row[1] or ""), "source": "system",
                           "action": "delete"})
-    except Exception as _audit_e:  # noqa: BLE001
+    except Exception as _audit_e:
         log.warning(f"system llm credential delete audit failed: {_audit_e}")
     return {"message": "已删除"}
 
@@ -182,10 +167,6 @@ def health_check_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
         raise HTTPException(404, detail={"code": 404, "message": "凭据不存在"})
     provider, key_enc, base_url, model = row
     key = decrypt(key_enc) if key_enc else ""
-    # 健康检查是唯一由 mgmt 直接发出的外部 HTTP 调用，成功/失败都留结构化日志
-    # （provider/host/status_code/latency_ms/ok/error）。api_key 绝不入日志（含前缀/长度）；
-    # trace_id / request_id 由 src/kernel/config.py 的 _RequestIdFilter + _JsonFormatter
-    # 自动注入每条记录（OTel span 优先、traceparent 兜底），这里不重复打印。
     if not key or not base_url or not model:
         _missing = "/".join(n for n, v in (("api_key", key), ("base_url", base_url),
                                            ("model", model)) if not v)
@@ -193,8 +174,6 @@ def health_check_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
                     f"host=- status_code=0 latency_ms=- ok=false "
                     f"error=incomplete_credentials missing={_missing}")
         return {"ok": False, "message": "provider/base_url/model/api_key 不完整"}
-    # 管理员填写的 base_url 会带 Bearer key 出站：先做 https/私网/凭据校验，
-    # 拒绝时零外发，错误信息只含稳定错误码与安全原因，不回显 key。
     try:
         _guard.validate_llm_base_url(base_url)
     except _guard.EndpointGuardError as e:
@@ -204,7 +183,6 @@ def health_check_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
         return {"ok": False, "status_code": 0, "error_code": e.code,
                 "message": f"连接被拒绝：{e.message}"}
     url = _guard.chat_completions_url(base_url)
-    # 只记 host（netloc），不带 path / query：path 可能含租户段，query 可能含凭据。
     host = (urlsplit(url).netloc or str(base_url or ""))[:200].replace("\r", " ").replace("\n", " ")
     payload = json.dumps({"model": model, "messages": [{"role": "user", "content": "ping"}],
                           "max_tokens": 1}).encode()
@@ -236,7 +214,7 @@ def health_check_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
                     f"ok=false error=endpoint_rejected code={e.code} reason={e.message}")
         return {"ok": False, "status_code": 0, "error_code": e.code,
                 "message": f"连接失败：{e.message}"}
-    except Exception as e:  # noqa: BLE001 - 连通性失败一律转成页面可读结果，不抛 500
+    except Exception as e:
         latency_ms = round((time.perf_counter() - _t0) * 1000)
         log.warning(f"[system-llm] health-check failed cred={cred_id} provider={provider} "
                     f"host={host} status_code=0 latency_ms={latency_ms} "

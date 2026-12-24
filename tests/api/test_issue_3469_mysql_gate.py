@@ -1,18 +1,3 @@
-"""Issue #3469 的 MySQL 真库门禁用例（需 GRAPE_GATE_TEST=1 且可连 MySQL 才跑）。
-
-复审指出：O（uq_active_email 生成列 + 换索引）与 I（code_hash 列宽）最容易出事的
-正是 MySQL 分支，而仓库里原本一条自动化用例都没有。本文件把这两条搬进可复算的门禁：
-
-1. `code_hash` 列宽在 MySQL 上确实 >= 191，且带 kid 的 67 字符哈希能真正落库
-   （严格模式；短列会 1406，非严格模式会截断 —— 两种都断言不到就说明列宽没修）。
-2. `uq_active_email` 收敛后：status=1/3 仍唯一、status=4 的墓碑行不占键、
-   `''` 归 NULL；`active_email` 是 STORED 生成列。
-3. 迁移幂等：同样的 fn 跑两次零改动。
-
-本机演练（conftest 会清空 DEVOPS_DB_* 防误连生产库，故用独立变量名）：
-    GRAPE_GATE_TEST=1 GRAPE_MYSQL_HOST=<host> GRAPE_MYSQL_USER=root \\
-    GRAPE_MYSQL_PASSWORD=<pw> python -m pytest tests/api/test_issue_3469_mysql_gate.py -q
-"""
 from __future__ import annotations
 
 import os
@@ -38,7 +23,6 @@ def _connect(db=None):
 
 
 def _compat(conn):
-    """生产同款兼容层（把迁移里的 `?` 翻成 `%s`），连同一个 scratch 库。"""
     from src.kernel.mysql_compat import MySQLCompatDB
 
     with conn.cursor() as c:
@@ -54,7 +38,6 @@ def _compat(conn):
 
 @pytest.fixture()
 def scratch_db():
-    """独立 scratch 库：按新装口径建 verification_codes + grape_accounts 的旧索引形态。"""
     name = os.environ.get("GRAPE_GATE_TEST_DB", "grape_gate_test") + "_i3469"
     root = _connect()
     with root.cursor() as c:
@@ -70,9 +53,7 @@ def scratch_db():
         c.execute("SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
         for ddl in (_VERIFICATION_CODES_DDL, _GRAPE_ACCOUNTS_DDL):
             c.execute(translate_sql(ddl))
-        # 旧形态：全列唯一索引（Issue #3469 O 要收敛掉的那份）
         c.execute("CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email)")
-        # 存量：墓碑行（status=4）占着邮箱 + 一行空串
         c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
                   "VALUES ('u4','gone','gone@example.com','',4)")
         c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
@@ -86,7 +67,6 @@ def scratch_db():
 
 
 def test_code_hash_column_fits_kid_prefixed_hash(scratch_db):
-    """I 复审：code_hash 必须装得下 'kid:<64hex>'（67 字符）并能真正落库。"""
     with scratch_db.cursor() as c:
         c.execute(
             "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns "
@@ -105,14 +85,11 @@ def test_code_hash_column_fits_kid_prefixed_hash(scratch_db):
 
 
 def test_active_email_index_converged_on_mysql(scratch_db, monkeypatch):
-    """O 复审：生成列 + 唯一索引语义（墓碑让键、活跃唯一、''归NULL）。"""
     import src.api.db_setup as ds
     from src.domains.mgmt.migrations.active_email_uniqueness import (
         migrate_active_email_uniqueness,
     )
 
-    # 本进程是测试环境（conftest 清掉 DEVOPS_DB_*），迁移的 owner 守卫/DLL 分支
-    # 由 db_setup 的后端探针决定——这里显式声明"这台库是 MySQL"。
     monkeypatch.setattr("src.api.db_setup._mysql_backend", lambda: True, raising=False)
 
     stats = migrate_active_email_uniqueness(conn=_compat(scratch_db))
@@ -130,23 +107,19 @@ def test_active_email_index_converged_on_mysql(scratch_db, monkeypatch):
                   "AND INDEX_NAME='uq_active_email' ORDER BY SEQ_IN_INDEX")
         assert [r[0] for r in c.fetchall()] == ["active_email"]
 
-        # 墓碑行（status=4）不再占键：同邮箱可被活跃账号使用
         c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
                   "VALUES ('u6','new1','gone@example.com','',1)")
 
-        # 两条活跃（status=1）同邮箱必须撞唯一键
         import pymysql
         with pytest.raises(pymysql.err.IntegrityError):
             c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
                       "VALUES ('u7','new2','gone@example.com','',1)")
 
-    # 幂等：第二次跑零改动
     stats2 = migrate_active_email_uniqueness(conn=_compat(scratch_db))
     assert stats2["created"] is False and stats2["dropped_old"] is False
 
 
 def test_verification_hash_width_migration_on_mysql(scratch_db, monkeypatch):
-    """I 迁移：把旧的 VARCHAR(64) 加宽到 191，且二次执行零改动。"""
     from src.domains.mgmt.migrations.verification_hash_width import (
         migrate_verification_hash_width,
     )
@@ -154,7 +127,6 @@ def test_verification_hash_width_migration_on_mysql(scratch_db, monkeypatch):
     monkeypatch.setattr("src.api.db_setup._mysql_backend", lambda: True, raising=False)
 
     with scratch_db.cursor() as c:
-        # 退回旧形态，模拟存量库
         c.execute("ALTER TABLE verification_codes MODIFY code_hash VARCHAR(64) NOT NULL")
 
     stats = migrate_verification_hash_width(conn=_compat(scratch_db))

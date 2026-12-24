@@ -1,22 +1,3 @@
-"""GitHub 托管建 webhook 的凭据回归测试（所有者令牌 vs 全局 bot 令牌）。
-
-回归背景：托管 GitHub 仓库时，凭据解析器优先命中全局 bot（source=global），
-`host_repo` 拿它去 `POST /repos/{owner}/{repo}/hooks`。GitHub 只允许仓库
-**admin** 管理 webhook，平台机器人通常只是 push 协作者，于是上游返回 404
-（伪装成“仓库不存在”），外层再折成 502「仓库不存在或无权访问」。
-
-本文件锁定四件事：
-
-1. `_owner_webhook_mode`：github_web 方言恒走所有者令牌 + 随机密钥，
-   gitcode/gitee 等 v5 方言维持原有路径 A/B 选择；
-2. `_classify_host_failure`：`github_web` 的 `/hooks` 403/404 → 权限拒绝、401 →
-   凭据失效；`gitee_v5` 保持原分类（404 仍 repo_not_found，继续退避重试）；
-3. 三个托管入口（host_repo / create_new_repo 内联托管 / repair_host）的接线：
-   建、查、删 webhook 都用所有者令牌，落库 webhook token 列写空串；
-4. 失败文案可行动（明确提示管理员权限 / 重新授权）。
-5. 行为级用例：`create_new_repo` 在 github_web 方言下即便配了全局 bot token，
-   也把提交者令牌交给 find/setup hook，并把随机密钥写进 webhook_secret。
-"""
 import os
 import re
 
@@ -24,17 +5,12 @@ import pytest
 
 from src.domains.mgmt.routes import repos
 
-# ===========================================================================
-# 1. 纯函数：_owner_webhook_mode
-# ===========================================================================
 
 class TestOwnerWebhookMode:
     def test_github_dialect_forces_owner_token_even_with_global_bot(self):
-        """有全局 bot token（路径 A）时，GitHub 仍必须用所有者令牌建 hook。"""
         assert repos._owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
 
     def test_v5_dialect_keeps_path_a(self):
-        """gitcode/gitee 的 v5 钩子维持路径 A（bot 有 maintainer 即可建 hook）。"""
         assert repos._owner_webhook_mode({"webhook_dialect": "gitee_v5"}, False) is False
 
     def test_path_b_always_owner(self):
@@ -42,7 +18,6 @@ class TestOwnerWebhookMode:
         assert repos._owner_webhook_mode(None, True) is True
 
     def test_gitlab_dialect_relies_on_path_b_flag(self):
-        """gitlab_v4 的强制路径 B 由 resolve_use_path_b 置位，本函数只尊重入参。"""
         assert repos._owner_webhook_mode({"webhook_dialect": "gitlab_v4"}, False) is False
         assert repos._owner_webhook_mode({"webhook_dialect": "gitlab_v4"}, True) is True
 
@@ -51,9 +26,6 @@ class TestOwnerWebhookMode:
         assert repos._owner_webhook_mode(None, False) is False
 
 
-# ===========================================================================
-# 2. 纯函数：_is_webhook_permission_error
-# ===========================================================================
 
 class TestWebhookPermissionError:
     def test_create_hook_404_is_permission_error(self):
@@ -68,7 +40,6 @@ class TestWebhookPermissionError:
         assert repos._is_webhook_permission_error(err, "github_web") is True
 
     def test_repo_lookup_404_is_not_hook_error(self):
-        """仓不存在仍是 repo_not_found，不能被误归类成 webhook 权限问题。"""
         err = RuntimeError(
             'GitHub API GET https://api.github.com/repos/o/r failed (404): '
             '{"message":"Not Found"}')
@@ -87,9 +58,6 @@ class TestWebhookPermissionError:
         assert repos._classify_host_error(err) == "repo_not_found"
 
 
-# ===========================================================================
-# 3. 接线：三个托管入口都用所有者令牌建/查/删 webhook
-# ===========================================================================
 
 _REPOS_SRC_PATH = os.path.join(
     os.path.dirname(__file__), "..", "..", "src", "domains", "mgmt", "routes", "repos.py")
@@ -101,7 +69,6 @@ def _repos_source() -> str:
 
 
 def _func_body(src: str, name: str) -> str:
-    """截取指定顶层函数体（到下一个顶层 def/@router 装饰器为止）。"""
     start = src.index(f"def {name}(")
     rest = src[start:]
     nxt = re.search(r"\n@router\.|\ndef [a-z_]+\(.*\).*:\n", rest[10:])
@@ -120,7 +87,6 @@ class TestHostRepoWiring:
         assert "api_token, owner, repo_name, webhook_url" not in self.body
 
     def test_create_hook_secret_is_always_generated(self):
-        """新建 hook 时密钥必须是随机值，不能拿令牌本身当密钥。"""
         assert "if not _gh_webhook_secret:" in self.body
         assert "_secrets.token_urlsafe(32)" in self.body
 
@@ -164,13 +130,6 @@ class TestRepairHostWiring:
 
 
 class TestDialectScopedClassification:
-    """A14-1 回归：/hooks 的 404 归类必须按方言区分。
-
-    github_web：GitHub 只允许仓库 admin 管理 webhook，机器人 push 会拿到伪 404，
-    这是权限问题（webhook_permission_denied），不该按“仓库不存在”做退避重试。
-    gitee_v5：gitcode/gitee 的 /hooks 404 是“仓库/钩子尚不存在”（建仓后 VCS 未就绪），
-    必须保持 repo_not_found 并命中既有退避重试。
-    """
 
     HOOK_404 = ('GitHub API POST https://api.github.com/repos/o/r/hooks failed (404): '
                 '{"message":"Not Found"}')
@@ -199,7 +158,6 @@ class TestDialectScopedClassification:
         assert repos._is_webhook_permission_error(RuntimeError(self.V5_HOOK_404)) is False
 
     def test_retry_whitelist_covers_v5_404_only(self):
-        """v5 的 404 必须仍在重试白名单内；github 权限拒绝不在白名单（不再白等 65s）。"""
         assert "repo_not_found" in repos._HOST_AFTER_CREATE_RETRYABLE
         assert "webhook_permission_denied" not in repos._HOST_AFTER_CREATE_RETRYABLE
         assert "webhook_credential_expired" not in repos._HOST_AFTER_CREATE_RETRYABLE
@@ -212,7 +170,6 @@ class TestDialectScopedClassification:
 
 class TestProviderConfig:
     def test_hosting_config_exposes_webhook_dialect(self):
-        """host/repair 的方言判定依赖该键，缺了它就退化成“只看 bot token”。"""
         path = os.path.join(
             os.path.dirname(__file__), "..", "..", "src", "domains", "mgmt", "user",
             "repo_manager.py")
@@ -221,16 +178,8 @@ class TestProviderConfig:
         body = _func_body(src, "get_hosting_provider_config")
         assert '"webhook_dialect": _wd' in body
 
-# ===========================================================================
-# 4. 行为级：create_new_repo 内联托管在 github_web 方言下的令牌/密钥选择
-# ===========================================================================
 
 class TestCreateEntryBehavior:
-    """A14-2：配了全局 bot token（路径 A）时，github_web 仍必须用提交者令牌建 hook。
-
-    纯源码断言只能证明「字面量在函数体里」，这里直接驱动 create_new_repo，
-    断言 find/setup 实际收到的令牌、setup 的 secret 形态，以及 managed_repos 落库值。
-    """
 
     REPO_KEY = "github:owner/ghrepo4787"
 
@@ -243,7 +192,7 @@ class TestCreateEntryBehavior:
                         "DELETE FROM user_repos WHERE repo_key=?"):
                 try:
                     c.execute(sql, (self.REPO_KEY,))
-                except Exception:  # noqa: BLE001 - 表可能不存在
+                except Exception:
                     pass
             db.commit()
 
@@ -281,7 +230,7 @@ class TestCreateEntryBehavior:
             return 4787
 
         cfg = {
-            "bot_token": "tok-global-bot",        # 有全局 bot → 旧行为会拿它建 hook
+            "bot_token": "tok-global-bot",
             "bot_username": "grape_bot",
             "webhook_path_b": False,
             "webhook_dialect": "github_web",
@@ -290,7 +239,6 @@ class TestCreateEntryBehavior:
             "remove_webhook": lambda *a, **kw: seen["remove"].append(a[0]),
             "db_token_field": "github_webhook_token",
             "db_bot_token_field": "bot_github_token",
-            # github 方言的真实实现：路径 B/owner 模式才带 webhook_secret
             "setup_webhook_kwargs": lambda secret, wh_token, path_b: (
                 {"webhook_secret": secret} if path_b else {}),
         }
@@ -307,13 +255,10 @@ class TestCreateEntryBehavior:
         return create_new_repo(body, user)
 
     def test_rebuild_path_audits_after_rebuild(self, monkeypatch):
-        """CS2-04：owner 模式库内无密钥 → resolve 删旧重建；入口建新 hook 的留痕
-        必须写 `create_new_repo:after_rebuild`，不能声称「原本没有 hook」。"""
         self._clean()
         seen = {"find": [], "setup": [], "remove": []}
         self._patches(monkeypatch, seen)
 
-        # 同 URL 已有旧 hook（999），库内无 secret → resolve 判 rebuild
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
                             lambda provider: {
                                 **{"bot_token": "tok-global-bot", "bot_username": "grape_bot",
@@ -364,8 +309,6 @@ class TestCreateEntryBehavior:
         assert row is not None, "托管成功必须落 managed_repos"
         assert row[0] == 4787
         assert row[1] == "", f"github_webhook_token 列应写空串（验签走 secret），实际 {row[1]!r}"
-        # Issue #5374 C1：该列改为信封密文，语义（库内与 hook 上同值）不变——
-        # 断言改为「库里是密文，解密后等于写到 hook 的明文」。
         from src.domains.mgmt.user.db import _decode_webhook_secret
         assert row[2] and row[2].count(":") == 2, f"落库必须是密文信封：{row[2]!r}"
         assert _decode_webhook_secret(row[2]) == secret, \
@@ -373,18 +316,9 @@ class TestCreateEntryBehavior:
 
         self._clean()
 
-# ===========================================================================
-# 4b. 行为级：驱动 host_repo 的 GitHub 分支（Issue #4787 的现场入口）
-# ===========================================================================
 
 
 class TestHostRepoGithubBehavior:
-    """配了全局 bot token（source=global → 路径 A）时，host_repo 的 GitHub 分支
-    仍必须用仓库所有者令牌建 hook，且落库形态是「token 列空串 + 随机 secret」。
-
-    源码字面量断言无法证明这一点：令牌在函数里被多次重绑定
-    （api_token → _owner_token → _path_b_owner_token()），只有驱动真实入口才看得见。
-    """
 
     REPO_KEY = "github:owner/ghhost4787"
 
@@ -397,7 +331,7 @@ class TestHostRepoGithubBehavior:
                         "DELETE FROM user_repos WHERE repo_key=?"):
                 try:
                     c.execute(sql, (self.REPO_KEY,))
-                except Exception:  # noqa: BLE001 - 表可能不存在
+                except Exception:
                     pass
             db.commit()
 
@@ -519,17 +453,9 @@ class TestHostRepoGithubBehavior:
 
         self._clean()
 
-# ===========================================================================
-# 4d. 行为级：重托管命中「复用已有 webhook」分支（评审 A8 条件整改）
-# ===========================================================================
 
 
 class TestHostRepoReuseBehavior:
-    """复用已注册 hook 时不得写平台令牌列、不得换掉已注册的密钥。
-
-    鉴权读侧 get_repo_webhook_config 的优先级是「rc 凭据 → 平台 webhook 列 →
-    webhook_secret」，复用分支若把令牌写进列，随机密钥会被盖掉，GitHub 投递全 403。
-    """
 
     REPO_KEY = "github:owner/ghreuse4787"
 
@@ -542,7 +468,7 @@ class TestHostRepoReuseBehavior:
                         "DELETE FROM user_repos WHERE repo_key=?"):
                 try:
                     c.execute(sql, (self.REPO_KEY,))
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             db.commit()
 
@@ -576,7 +502,6 @@ class TestHostRepoReuseBehavior:
                             lambda: "https://grape.example.com")
         monkeypatch.setattr("src.domains.mgmt.user.db._rebuild_webhook_url_for_provider",
                             lambda url, provider: url + "/webhook/" + provider)
-        # 库里已存密钥（新语义建过的仓） / 空（旧形态「令牌即密钥」建的 hook）
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_secret",
                             lambda *a, **kw: stored_secret)
         monkeypatch.setattr("src.domains.mgmt.user.db.clear_managed_repo_webhook_token",
@@ -592,7 +517,7 @@ class TestHostRepoReuseBehavior:
 
         def _find(token, owner, repo, url):
             seen["find"].append(token)
-            return 4787  # 已有 hook → 命中复用分支
+            return 4787
 
         def _setup(token, owner, repo, url, **kw):
             seen["setup"].append((token, kw))
@@ -666,7 +591,6 @@ class TestHostRepoReuseBehavior:
         self._clean()
 
     def test_reuse_without_registered_secret_rebuilds_with_random_secret(self, monkeypatch):
-        """旧形态 hook（令牌即密钥、库里无 secret）→ 删旧重建并落随机密钥。"""
         self._clean()
         seen = {"find": [], "setup": [], "removed": [], "cleared": []}
         repos_mod, fake_db = self._drive(monkeypatch, seen, stored_secret="")
@@ -687,18 +611,9 @@ class TestHostRepoReuseBehavior:
 
         self._clean()
 
-# ===========================================================================
-# 4c. 行为级：rc（仓库级显式绑定 bot）场景的权限预检令牌
-# ===========================================================================
 
 
 class TestRcBoundBotPrecheck:
-    """rc 绑定的 bot 只有 push 时，预检不能用它来判 admin。
-
-    hook 的建/查/删一律走仓库所有者令牌，预检若仍用绑定 bot PAT，会在建 hook
-    之前就 403，把 Issue #4787 修好的路径整段挡掉。反之 rc 无显式 owner 令牌时
-    resolve_owner_token 回落 rc 令牌，预检与实际动作同源，行为必须保持不变。
-    """
 
     REPO_KEY = "github:owner/ghrc4787"
 
@@ -711,7 +626,7 @@ class TestRcBoundBotPrecheck:
                         "DELETE FROM user_repos WHERE repo_key=?"):
                 try:
                     c.execute(sql, (self.REPO_KEY,))
-                except Exception:  # noqa: BLE001 - 表可能不存在
+                except Exception:
                     pass
             db.commit()
 
@@ -818,7 +733,6 @@ class TestRcBoundBotPrecheck:
             _Body(), {"id": 7, "username": "u4787", "auth_type": "jwt"}, provider="github")
 
     def test_rc_bot_without_admin_hosts_with_user_owner_token(self, monkeypatch):
-        """绑定 bot 只有 push，但用户本人有显式令牌 → 应托管成功，预检与建 hook 同源。"""
         self._clean()
         seen = {"find": [], "setup": []}
         repos_mod, fake_db = self._drive(
@@ -827,8 +741,6 @@ class TestRcBoundBotPrecheck:
         out = self._host(repos_mod)
 
         assert "托管" in out.get("message", ""), out
-        # Issue #5472：rc 凭据会额外做一次「机器人仍有可写权限」的校验调用；
-        # 所有者预检/建 hook 仍必须用用户令牌（不能拿 rc bot 令牌冒充 owner）。
         assert "tok-user-owner" in seen["pre"], seen["pre"]
         assert set(seen["pre"]) - {"tok-rc-bot"} == {"tok-user-owner"}, seen["pre"]
         assert seen["setup"][0][0] == "tok-user-owner", seen["setup"]
@@ -837,7 +749,6 @@ class TestRcBoundBotPrecheck:
         self._clean()
 
     def test_rc_without_user_token_keeps_bot_token_for_precheck(self, monkeypatch):
-        """rc 无显式用户令牌 → 回落 rc 令牌，预检与建 hook 仍同源（行为不变）。"""
         self._clean()
         seen = {"find": [], "setup": []}
         repos_mod, fake_db = self._drive(

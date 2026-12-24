@@ -1,18 +1,3 @@
-"""Issue #4326：四进程 mgmt 契约「合并后校验」+ fail-open 落盘 + 后台重试。
-
-症状（生产实测）：四进程拓扑下 mgmt 每次启动都打
-`OpenAPI: contract dump failed: OpenAPI contract degraded: missing command groups
-[plugin, plugins, sandbox, tasks]`，`/static/openapi.json` 永不刷新（24h 14 次）。
-
-根因链：`dump_contract → build_contract(own_app) → custom_openapi(own_app, check_baseline=True)`
-在**合并前**对本进程 spec 过门禁（mgmt 天生缺 tasks/plugin/plugins/sandbox 四组）→ 抛错；
-peer 渲染 `_RENDER_TPL` 同样默认 `check_baseline=True` → worker/event/insight 局部渲染必抛
-→ `peers` 恒空；`_dump_contract_bg` 只打一条 WARNING、`_DUMPED` 只有成功才置位且进程内
-没有第二个调用点 → 一次失败 = 永久冻结。
-
-本文件覆盖三条路径（Acceptance）：peer 渲染 `check_baseline=False`、合并后校验
-（degraded 抛 `ContractDegradedError` / 完整通过）、dump fail-open 标注 + 未锁存的后台重试。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +16,6 @@ def _report(
     endpoint_count: int = 401,
     baseline_endpoint_count: int = 401,
 ) -> dict:
-    """contract_integrity 报告形状（与 src/api/openapi.py 的返回字段一致）。"""
     return {
         "complete": complete,
         "endpoint_count": endpoint_count,
@@ -57,14 +41,8 @@ def _own_spec() -> dict:
     }
 
 
-# ---------------------------------------------------------------- 路径 1：peer 渲染
 
 def test_peer_render_disables_global_baseline(monkeypatch):
-    """peer 是局部渲染：`_RENDER_TPL` 必须传 `check_baseline=False`。
-
-    否则 worker/event/insight 单进程同样缺组 → custom_openapi 抛 ContractDegradedError
-    → render_peer_spec 恒 None → 合并永远只有 mgmt 自身 spec。
-    """
     from src.api import openapi_merge
 
     captured: dict = {}
@@ -91,10 +69,8 @@ def test_peer_render_disables_global_baseline(monkeypatch):
     assert spec["paths"]["/api/tasks/current"]["get"]["operationId"] == "tasks_current"
 
 
-# ---------------------------------------------------------------- 路径 2：合并后校验
 
 def test_compose_contract_merges_peers_and_legacy_then_recomputes_meta(monkeypatch):
-    """合并源 = 四进程入口 spec + legacy 专属路由片段；x-groups/x-endpoint-count 按合并结果重算。"""
     from src.api import openapi, openapi_merge
 
     own = _own_spec()
@@ -130,14 +106,11 @@ def test_compose_contract_merges_peers_and_legacy_then_recomputes_meta(monkeypat
     assert merged["x-endpoint-count"] == 5
     assert {"tasks", "plugins", "plugin", "sandbox"} <= set(merged["x-groups"])
     assert "PluginIn" in merged["components"]["schemas"]
-    # 复审修复：合并结果存独立字段，**不反写** app.openapi_schema（own 渲染缓存即合并
-    # 下一轮的 own 源，反写会让降级 preserve 的磁盘旧 path 回流污染）。
     assert merged is app._merged_public_contract
     assert app.openapi_schema is None
 
 
 def test_build_contract_runs_gate_on_merged_spec(monkeypatch):
-    """门禁作用域在合并**之后**：喂给 contract_integrity 的是合并结果（含四组）。"""
     from src.api import openapi, openapi_merge
 
     merged = {
@@ -187,7 +160,6 @@ def test_build_contract_accepts_complete_merged_spec(monkeypatch):
 
 
 def test_enforce_contract_integrity_requires_exact_endpoint_count(monkeypatch):
-    """严格口径：端点数与基线不等（即使组齐全）也判降级——#2080 B 的钉死语义。"""
     from src.api import openapi
 
     monkeypatch.setattr(
@@ -200,11 +172,6 @@ def test_enforce_contract_integrity_requires_exact_endpoint_count(monkeypatch):
 
 
 def test_own_process_gate_tolerates_baseline_drift(monkeypatch):
-    """legacy 单进程 /openapi.json：额外组（engines）/端点数偏离基线不得判降级。
-
-    合并后严格门禁若下沉到 custom_openapi，legacy 单进程渲染（407 paths + engines 组）
-    会 500，回归 tests/api/test_openapi.py 与 scripts/check-openapi-endpoints.py。
-    """
     from src.api import openapi
 
     monkeypatch.setattr(
@@ -217,7 +184,6 @@ def test_own_process_gate_tolerates_baseline_drift(monkeypatch):
 
 
 def test_own_process_gate_rejects_missing_groups(monkeypatch):
-    """宽松口径仍须 fail-closed：缺失组（基线有、本进程无）必须拒出契约。"""
     from src.api import openapi
 
     monkeypatch.setattr(
@@ -229,10 +195,8 @@ def test_own_process_gate_rejects_missing_groups(monkeypatch):
         openapi.own_process_contract_gate({"paths": {}})
 
 
-# ---------------------------------------------------------------- 路径 3：fail-open + 重试
 
 def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):
-    """降级时仍落盘 + 标 x-contract-missing-groups；`_DUMPED` 不锁存；补全后才锁存。"""
     from src.api import openapi, openapi_merge
     from src.kernel import help_page_gen
 
@@ -264,16 +228,13 @@ def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):
     assert result.paths == 1
     assert result.missing_groups == ("plugin", "plugins", "sandbox", "tasks")
     assert result.missing_operations == 1
-    # fail-open：正常落盘（防缩水守卫保留磁盘既有 path），并标注缺失组
     assert written["allow_partial"] is False
     assert written["schema"]["x-contract-complete"] is False
     assert written["schema"]["x-contract-missing-groups"] == ["plugin", "plugins", "sandbox", "tasks"]
     assert written["schema"]["x-contract-missing-operations"] == 1
     assert written["schema"]["x-contract-degraded-reason"].startswith("OpenAPI contract degraded")
-    # 未锁存 → 后续调用点可重试
     assert openapi_merge._DUMPED is False
 
-    # 第二次：合并结果补全 → 清标注、允许收缩、锁存
     monkeypatch.setattr(openapi, "contract_integrity", lambda schema: _report(complete=True, groups=["scenes"]))
     second = openapi_merge.dump_contract(object())
 
@@ -285,7 +246,6 @@ def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):
     assert "x-contract-degraded-reason" not in written["schema"]
     assert openapi_merge._DUMPED is True
 
-    # 第三次：已锁存 → 幂等短路，不再合并/落盘
     def _boom(app):
         raise AssertionError("锁存后不应再合并")
 
@@ -297,12 +257,6 @@ def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):
 
 
 def test_degraded_dump_preserve_stays_out_of_own_source_and_recovers(monkeypatch):
-    """Required 回归：降级轮 preserve 的磁盘旧 path 不得进入合并源/`app.openapi_schema`。
-
-    首轮降级（磁盘比合并多 1 个已删 path）→ `complete is False`，落盘深拷贝含该 path，
-    但 `app.openapi_schema` 不被污染；次轮 peer 恢复后 `complete is True` 且
-    `paths == baseline_endpoint_count`，已删 path 不回流。
-    """
     from src.api import openapi, openapi_merge
     from src.kernel import help_page_gen
 
@@ -310,7 +264,6 @@ def test_degraded_dump_preserve_stays_out_of_own_source_and_recovers(monkeypatch
     monkeypatch.setattr(
         openapi_merge, "compose_contract",
         lambda app: json.loads(json.dumps(_own_spec())))
-    # 模拟磁盘契约比本轮合并多 1 个已随基线删除的 path（只应补进落盘深拷贝）。
     monkeypatch.setattr(
         openapi_merge, "_preserve_disk_only_paths",
         lambda schema: (schema.setdefault("paths", {}).update(
@@ -337,12 +290,10 @@ def test_degraded_dump_preserve_stays_out_of_own_source_and_recovers(monkeypatch
     first = openapi_merge.dump_contract(app)
 
     assert first.complete is False
-    # 落盘副本保留防缩水 path，但对外 schema 未被写回（不污染下一轮 own 源）
     assert "/api/deleted-old" in writes[0][0]["paths"]
     assert app.openapi_schema is None
     assert openapi_merge._DUMPED is False
 
-    # 次轮：peer 恢复 → 合并结果 = 基线端点集，门禁通过
     monkeypatch.setattr(
         openapi, "contract_integrity",
         lambda schema: _report(complete=True, groups=["scenes"], endpoint_count=1,
@@ -360,7 +311,6 @@ def test_degraded_dump_preserve_stays_out_of_own_source_and_recovers(monkeypatch
 
 
 def test_dump_contract_write_refused_keeps_retry(monkeypatch):
-    """落盘被防缩水守卫拒绝（返回 0）时不算完成，保留重试。"""
     from src.api import openapi, openapi_merge
     from src.kernel import help_page_gen
 
@@ -401,7 +351,6 @@ def test_dump_contract_with_retry_stops_on_first_complete(monkeypatch):
 
 
 def test_dump_contract_with_retry_is_capped(monkeypatch):
-    """降级不会无限重试：attempts 用尽后返回最后一次结果，不抛出。"""
     from src.api import openapi_merge, server_tasks
     from src.api.openapi_merge import ContractDumpResult
 
@@ -435,10 +384,8 @@ def test_contract_dump_retry_env_defaults_and_caps(monkeypatch):
     assert server_tasks._contract_dump_retry_delay_seconds() == 20.0
 
 
-# ---------------------------------------------------------------- legacy 三组补齐（真实 router）
 
 def test_legacy_only_contract_spec_provides_plugin_groups():
-    """plugin/plugins/sandbox 三组只注册在 legacy 入口，合并时由该片段补齐（实测 30 条 path）。"""
     from src.api.openapi import contract_command_groups, legacy_only_contract_spec
 
     spec = legacy_only_contract_spec()

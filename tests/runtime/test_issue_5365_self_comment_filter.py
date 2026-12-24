@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5365：issue_comment 自写回执来源过滤 / 环路元数据 / 去重粒度回归。
-
-覆盖（单元层）：
-- AC1 正文 ``[<Role> Agent]`` 前缀的 Agent 自写回执评论在 L1 判定为 skip，
-  即便 actor 不在 bot 名单（账号级自循环护栏的兜底）；
-- 真人正文（无前缀 / 引用块 > [Role Agent]）不被误滤；
-- AC4 命中原因可读（``agent_self_comment_prefix:<role>``）且置 ``self_generated``；
-- loop/parent 元数据与阈值（``comment_loop_exceeded``，由携带祖先的调用方提供）。
-- AC2「issue+触发评论+Agent 域」去重由既有 #4088 派发守卫覆盖（本模块不再改指纹）。
-"""
 import os
 import sys
 
@@ -69,7 +58,6 @@ class TestAgentSelfCommentPrefix:
         assert not str(d["reason"]).startswith("agent_self_comment_prefix"), d
 
     def test_quoted_agent_tag_not_filtered(self, monkeypatch):
-        # 引用块里的 [QA Agent] 不在正文起始，不应误滤真人转述
         d = self._eval("> [QA Agent] 审查通过\n\n我有疑问", monkeypatch)
         assert not str(d["reason"]).startswith("agent_self_comment_prefix"), d
 

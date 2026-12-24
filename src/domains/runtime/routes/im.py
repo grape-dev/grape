@@ -1,17 +1,3 @@
-"""IM 渠道引擎路由（Issue #825 前端接入）。
-
-前端「IM 渠道」页看的是新引擎的真实状态（`grape_t_channel_installation` + Supervisor）；
-本路由提供三个测试杠杆：
-
-  GET  /api/im/status                       引擎总开关/实例/已连接渠道数/安装统计
-  GET  /api/im/installations?repo=          安装列表（secret 掩码 + 是否已连上）
-  PUT  /api/im/installations/{id}           引擎侧启停（active | disabled）
-  POST /api/im/notify-test                  通知扇出自检（给当前用户所有已连接渠道发一条）
-
-说明：本路由**只动新引擎侧**（grape_t_channel_installation）。配置的保存/解绑仍走既有
-/chat/config、/agents/vod/*（它们直写 grape_t_channel_installation）。
-A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -33,7 +19,6 @@ class InstallationStatusBody(BaseModel):
 def _audit_im(user: dict, request: Request | None, action: str, *,
               installation_id: str = "", channel_type: str = "", scope: str = "",
               extra: dict | None = None) -> None:
-    """IM 安装变更审计（F3/C3）：只记动作与标识，绝不记 secret/模板明文。"""
     try:
         from src.domains.mgmt.public import log_audit as auth_audit
         ip = ""
@@ -54,23 +39,11 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
 
 
 def _mgmt_public():
-    """渠道安装表（`grape_t_channel_installation`）归 mgmt 域：语句只在该域 public 一份。
-
-    连接也由归属域按拓扑自选（自有 DSN → mgmt 库；单库/测试 → 进程主库），本路由不再
-    自己开连接：原实现借 `engine_wiring._connect()` 取句柄，而那条连接钉的是 IM 侧库，
-    三库独立后读的是 mgmt 表的副本（不是 1146，是静默分裂）。
-    """
     from src.domains.mgmt import public as _pub
     return _pub
 
 
 def _engine():
-    """当前 IM 引擎实例。
-
-    arch 四进程里引擎挂在 mgmt 入口（grape_server）的模块全局 / app.state；
-    单进程入口（main.py）保留同名全局变量。用 sys.modules 惰性取，避免为了读一个
-    变量而 import 入口模块（会触发 app 构建等副作用）。
-    """
     import sys as _sys
     for _mn in ("src.api.grape_server", "src.api.main"):
         _m = _sys.modules.get(_mn)
@@ -95,13 +68,11 @@ def _masked_config(raw: str) -> dict:
 
 
 def _wechat_binding_incomplete(channel_type: str, raw: str) -> bool:
-    """占位符判定复用 runtime public，避免与连接循环的判定分叉（Issue #5100）。"""
     from src.domains.runtime.public import wechat_installation_unbound as _impl
     return _impl(channel_type, raw)
 
 
 def _connected_ids() -> set:
-    """Supervisor._channels 的 key 就是 installation_id（**本进程**真连上的渠道）。"""
     eng = _engine()
     sup = getattr(eng, "supervisor", None) if eng else None
     try:
@@ -111,20 +82,11 @@ def _connected_ids() -> set:
 
 
 def _local_instance_id() -> str:
-    """本进程 IM 引擎实例 id（与 /api/im/status 的 instance_id 同源）。"""
     eng = _engine()
     return str(getattr(eng, "instance_id", "") or "") if eng else ""
 
 
 def _lease_connected_owners() -> dict:
-    """全集群口径：租约活着 = 某台主控正在维护这条渠道。
-
-    四台主控按 `grape_t_channel_lease` 分片，每条安装只在**一台**上连；
-    只按本进程 `supervisor._channels` 判 connected，会让另外三台连着的渠道
-    在页面上显示成「已配置 · 未连接」（Issue：IM 页误报）。租约表是跨进程
-    唯一真源：`mgmt.public.live_channel_lease_owners()` 已按「owner 非空 + 未过期」
-    过滤（两种到期文本口径的判定收口在那里），这里只做异常降级。
-    """
     try:
         owners = _mgmt_public().live_channel_lease_owners()
     except Exception as e:
@@ -135,10 +97,6 @@ def _lease_connected_owners() -> dict:
 
 @router.get("/status")
 def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
-    """IM 引擎状态汇总——前端用来显示总开关与真连上的渠道数。
-
-    注：旧 BotManager 已下线（A2 M2），active_engine 只剩 new/idle 两态。
-    """
     from src.domains.runtime.im import engine_wiring
     eng = _engine()
     mode = engine_wiring.engine_mode()
@@ -167,7 +125,6 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
 
 
 def _notify_stats() -> dict:
-    """通知扇出计数（A4：任务分配/待澄清/待审核/完成 全渠道）。"""
     try:
         from src.domains.runtime.im.notify import stats
         return stats()
@@ -180,7 +137,6 @@ def im_installations(
     repo: str = "",
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """安装列表：user 轨按 owner_user_id 过滤，repo 轨按仓库访问权限过滤；secret 掩码。"""
     uid = str(user.get("id") or "")
     rows = _mgmt_public().installation_list_any()
 
@@ -230,11 +186,6 @@ class NotifyTestBody(BaseModel):
 @router.post("/notify-test")
 @audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
-    """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
-
-    用于真机验证「任务分配 / 待澄清 / 待审核 / 完成」通知是否各渠道都收到；
-    走与线上完全相同的 notify_user 路径（不去重，方便重复点）。
-    """
     from src.domains.runtime.im.notify import notify_user, stats
     kind = body.kind if body.kind in ("task", "awaiting", "pending_review", "done", "error") else "task"
     res = await notify_user(int(user.get("id") or 0), kind,
@@ -249,11 +200,6 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
-    """引擎侧启停：active（引擎扫描会捡起来）/ disabled（下一轮扫描优雅让渡）。
-
-    只改 grape_t_channel_installation.status，不动 legacy 表——所以重启后的启动回填不会把它改回去
-    （回填的 upsert 只更新 config/fingerprint，不覆盖 status）。
-    """
     new_status = (body.status or "").strip().lower()
     if new_status not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "status 只支持 active / disabled"})
@@ -275,7 +221,6 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     return {"installation_id": installation_id, "status": new_status}
 
 
-# 引擎总开关仍可用文件/env（data/im_engine_mode / GRAPE_IM_ENGINE）→ 5s watcher 生效。
 
 
 class DingtalkCardSetupBody(BaseModel):
@@ -322,7 +267,6 @@ def im_dingtalk_card_setup(
     installation_id: str = Query(..., description="钉钉安装 id"),
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """互动卡片接入状态（前端「卡片按钮」一栏读它）。"""
     cfg = _load_dingtalk_install(installation_id, user)
     return _card_setup_view(installation_id, cfg)
 
@@ -334,13 +278,6 @@ async def im_dingtalk_card_setup_save(
     request: Request,
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。
-
-    A2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，
-    把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确
-    （探活只建实例不投放，用户侧无感知）。
-    A1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。
-    """
     mgmt = _mgmt_public()
     cfg = _load_dingtalk_install(body.installation_id, user)
     tpl = (body.template_id or "").strip()
@@ -372,7 +309,6 @@ async def im_dingtalk_card_setup_save(
     from src.domains.runtime.im.adapters.dingtalk.cards import set_card_mode_file
     mgmt.installation_set_config_and_fingerprint_any(
         json.dumps(cfg, ensure_ascii=False), fingerprint(cfg), body.installation_id)
-    # 全局开关：还有别的安装启用着就不能关（订阅 topic 是进程级/渠道级）
     enabled_other = False
     if not body.template_id.strip():
         for (raw_cfg,) in mgmt.installation_active_configs_by_type_any("dingtalk"):

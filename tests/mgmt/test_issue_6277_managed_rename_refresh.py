@@ -1,4 +1,3 @@
-"""Issue #6277：GitCode 仓库改名后，托管列表页进页刷新仓库名。"""
 import os
 
 SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -66,7 +65,6 @@ def test_rename_refreshes_managed_list_and_record(managed_old_repo):
     with patch("src.domains.runtime.public.VcsApiClient", _FakeClient), \
          patch.object(repos_mod, "_probe_repo_token", return_value="TOK"):
         first = _list_for_user()
-        # 请求路径只读缓存：本次响应仍为旧名，上游刷新在后台进行。
         assert next(r for r in first["repos"] if r["repo_key"] == OLD_KEY)["full_name"] == OLD_FULL
         assert repos_mod._wait_managed_meta_refresh(5), "后台刷新未在超时内结束"
         data = _list_for_user()

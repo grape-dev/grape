@@ -1,4 +1,3 @@
-"""接管 prompt 的资产点名（§8 ①② 缺口修复）：项目图谱要点名、沉淀知识要有/无都说清。"""
 from __future__ import annotations
 
 from src.domains.runtime.engine.takeover import render_takeover_prompt as R
@@ -52,7 +51,6 @@ def test_knowledge_files_listed_when_present():
 
 
 def test_clone_uses_full_url_when_command_given():
-    """接管引导的 clone 指令用平台卡派生的完整 URL，不留裸 owner/repo.git。"""
     cmd = 'grape git clone https://gitcode.com/a/b.git .'
     p = _render(clone_command=cmd)
     assert f'`{cmd}`' in p
@@ -60,7 +58,6 @@ def test_clone_uses_full_url_when_command_given():
 
 
 def test_clone_absent_command_never_emits_bare_form():
-    """派生失败时不下发裸 `owner/repo.git`（git 会当本地相对路径），转人工/只读提示。"""
     p = _render()
     assert 'grape git clone' not in p
     assert '完整 URL' in p

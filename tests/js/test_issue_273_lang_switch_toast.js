@@ -1,13 +1,3 @@
-/*
- * Issue #273 — 语言切换成功不再弹「Success」Toast（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy settings.js；语言切换 UI 已迁到 AccountView.selectLang。
- * 2026-11-11 修复：代码里仍保留 `if (!result.cached) showToast(common.success)`，
- * 本次按 #273 验收移除成功弹窗，只保留「部分资源加载失败」提示。
- *   1. failed === 0 分支内没有任何 showToast
- *   2. 部分失败（failed < total）仍提示，避免静默降级
- *   3. 切换中防抖（langSwitching）仍在
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

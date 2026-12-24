@@ -1,6 +1,6 @@
 <template>
   <div class="ev">
-    <!-- Issue #3812：会话失效软横幅（保留页面，给明确的重新登录入口） -->
+    
     <div v-if="sessionExpired" class="ev-session-banner">
       <span>⚠ {{ tb('session_expired') }}</span>
       <button class="bt bt-p bt-s" @click="relogin">{{ tb('relogin') }}</button>
@@ -12,9 +12,9 @@
       class="ev__grid"
       :style="{ gridTemplateColumns: convPanelVisible ? '1fr 300px' : '1fr' }"
     >
-      <!-- 左栏大框 -->
+      
       <div class="cd ev__main">
-        <!-- 顶部导航栏 -->
+        
         <div class="ev__navbar">
           <span class="ts t3 ev__seq"
             >Event #{{ data.seq || '—' }}
@@ -27,7 +27,7 @@
               ⧉
             </button></span
           >
-          <!-- Issue #5415：阶段徽标（仅流水线事件） -->
+          
           <span
             v-if="isPipelineEvent"
             class="ev__stagebadge"
@@ -52,7 +52,7 @@
           </span>
         </div>
 
-        <!-- 区块1：Context & Info（可折叠，默认展开） -->
+        
         <div class="ev-section ev__section">
           <div class="ev-section-header ev__secheader" @click="toggleSection('ctxInfo')">
             <span :class="['ev-arrow', { ev__arrowOpen: openSections.ctxInfo }]">▼</span>
@@ -92,16 +92,14 @@
                 <div id="evStatusRow" @click="onInfoClick($event)" v-html="statusText"></div>
                 <div id="evFailReason" v-html="failReasonText"></div>
                 <div id="evLogRow" @click="onInfoClick($event)" v-html="logRowText"></div>
-                <!-- Issue #35 遗留：老页把门禁徽标放在信息区但模板里恒 display:none（从未被
-                     打开过），Vue 移植时照抄了 HTML 却漏掉了隐藏 → 信息区多出一行
-                     「✔ 评论开放中」。状态本身已由右侧对话面板的输入行表达，这里恢复隐藏。 -->
+                
                 <div v-if="gateLoaded" id="convGate" v-html="gateText"></div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- 区块2：接收上下文 prompt（可折叠，默认折叠） -->
+        
         <div class="ev-section ev__section">
           <div class="ev-section-header ev__secheader" @click="togglePromptSection">
             <span :class="['ev-arrow', { ev__arrowOpen: openSections.promptBody }]">▶</span>
@@ -121,10 +119,10 @@
           </div>
         </div>
 
-        <!-- 区块3：处理记录 -->
+        
         <h3 class="ev__h3 ev__proctitle">{{ t('section_processing') }}</h3>
         <div id="evProcessingBody" class="ev__processing" v-html="processingText"></div>
-        <!-- 对话产出 -->
+        
         <div v-if="outcomeVisible" id="convOutcome" class="cd mt12 ev__outcome">
           <h3 class="ev__outcometitle">{{ t('outcome_title') }}</h3>
           <div v-if="knowledgeCards.length" class="ev__outcomeblock">
@@ -149,7 +147,7 @@
         </div>
       </div>
 
-      <!-- 右栏：对话面板 -->
+      
       <div id="convPanel" class="cd ev__convpanel" :class="{ 'ev__convpanel--fs': convFs }">
         <div class="ev__convhdr">
           <h3 class="ev__convtitle">{{ t('section_conversation', { name: agentName }) }}</h3>
@@ -177,7 +175,7 @@
             :class="['ev__bubblerow', m.role === 'user' ? 'ev__bubblerow--mine' : '']"
           >
             <div v-if="m.role === 'system'" class="ev__sysbubble">{{ m.content }}</div>
-            <!-- eslint-disable-next-line vue/no-v-html — renderMarkdown 产出 -->
+            
             <div
               v-else
               :class="['ev__bubble', m.role === 'user' ? 'ev__bubble--mine' : '']"
@@ -213,7 +211,7 @@
       </div>
     </div>
 
-    <!-- ═══ 任务日志模态（SSE 实时 / 内联） ═══ -->
+    
     <Teleport to="body">
       <div v-if="taskLog.open" class="ev__tl-overlay" @click.self="closeTaskLog">
         <div class="ev__tl-box" :class="{ 'ev__tl-box--fs': tlFs }">
@@ -254,7 +252,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 重新派发确认 ═══ -->
+    
     <Teleport to="body">
       <div v-if="redispatch.open" class="ev__glass-mask" @click.self="redispatch.open = false">
         <div class="ev__glass">
@@ -276,7 +274,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 清除自循环标记并重派（Issue #4965，owner/维护者） ═══ -->
+    
     <Teleport to="body">
       <div v-if="clearSelfLoop.open" class="ev__glass-mask" @click.self="clearSelfLoop.open = false">
         <div class="ev__glass">
@@ -305,7 +303,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ A2A 补发选择 ═══ -->
+    
     <Teleport to="body">
       <div v-if="a2aRedo.open" class="ev__glass-mask" @click.self="a2aRedo.open = false">
         <div class="ev__glass">
@@ -355,7 +353,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 本机重试确认 ═══ -->
+    
     <Teleport to="body">
       <div v-if="localRetry.open" class="ev__glass-mask" @click.self="localRetry.open = false">
         <div class="ev__glass">
@@ -377,7 +375,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 知识详情弹窗 ═══ -->
+    
     <Teleport to="body">
       <div
         v-if="knowledgeModal.open"
@@ -388,7 +386,7 @@
           <div class="km-hdr">
             {{ scopeLabels[knowledgeModal.scope] }}{{ t('outcome_knowledge') }}
           </div>
-          <!-- eslint-disable-next-line vue/no-v-html — renderMarkdown 产出 -->
+          
           <div class="km-body" v-html="knowledgeModalHtml"></div>
           <div class="km-footer">
             <button class="km-close" @click="knowledgeModal.open = false">
@@ -402,7 +400,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ 清空对话气泡确认 ═══ -->
+    
     <Teleport to="body">
       <div v-if="clearConv.open" class="chat-del-overlay" @click.self="closeClearConv">
         <div class="chat-del-pop" :class="{ show: clearConv.show }" :style="clearConv.pos">
@@ -417,7 +415,7 @@
       </div>
     </Teleport>
 
-    <!-- ═══ project 级知识删除二次确认 ═══ -->
+    
     <Teleport to="body">
       <div v-if="projectDel.open" class="chat-del-overlay" @click.self="closeProjectDel">
         <div class="chat-del-pop ev__centerpop" :class="{ show: projectDel.show }">
@@ -439,19 +437,14 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
-// Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller } from '../lib/pollGuard.js'
-// Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
 import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
-// Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
 import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
-// Issue #7421：失败/挂起/阻塞回执与普通事件共用同一展示映射（列表/详情/看板）
 import { eventDisplay, traceOutcomeKind } from '../lib/event-receipt-status.js'
 
 const G = globalThis
 
-// ── I18N（events.*）──
 function t(key, params) {
   const full = 'events.' + key
   const v = G.I18N.t(full, params)
@@ -470,16 +463,12 @@ function tc(key) {
           ? '确认'
           : key
 }
-// Issue #3812：会话失效横幅文案复用看板已有词条（tasks.board.*，zh/en 双包齐备），
-// 不新增语言包键、也不在视图里硬编码中文字面量（中文棘轮只减不增）。
 function tb(key, params) {
   const full = 'tasks.board.' + key
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : key
 }
 const DEFAULTS = {
-  // 系统留痕事件（重派/停滞/阻塞）没有独立引擎：正常会被重定向到原事件，
-  // 只有 payload 缺原事件号（老数据）才会真的看到这一行。
   trace_no_engine: '无独立引擎（系统留痕）',
   back_to_requirement: '返回需求详情',
   section_context_info: '事件上下文与信息',
@@ -611,7 +600,6 @@ const A2A_NAMES = {
 }
 const A2A_ICONS = { vod: '🔍', issue: '📝', coding: '🤖', qa: '✅', sre: '🔧' }
 
-// ── helpers ──
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
 }
@@ -628,7 +616,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
 }
 
-// ── props & 数据 ──
 const props = defineProps({ initialData: { type: Object, default: null } })
 const data = ref(props.initialData || {})
 const agentType = computed(() => data.value.agent_type || 'vod')
@@ -644,8 +631,6 @@ const agentName = computed(() => {
   )
 })
 const backToTask = computed(() => G.window._eventFromTask && G.window._eventFromTask.taskId)
-// 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
-// PR 等非 Issue 事件解析为空号，保留原返回任务详情行为。
 const eventIssueNum = computed(() => eventIssueNumber(data.value))
 function goBackToTask() {
   const taskId = G.window._eventFromTask && G.window._eventFromTask.taskId
@@ -698,28 +683,16 @@ const eventCrumbs = computed(function () {
   return items
 })
 
-// Issue/PR 链接
 const isPR = computed(() => String(data.value.issue_id || '').startsWith('#pr_'))
-// 系统留痕事件（重派/停滞/阻塞时间线）：本身没有引擎、没有任务、没有执行日志，
-// 真正的执行挂在 payload.event_seq 指向的原事件上。详情页必须点明这一点，
-// 否则用户会以为「派了一个没人接的任务」，还会在这一行上点重派/重做。
-// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind`，
-// 前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
 function isTraceRow(d) {
   return !!(d && d.is_trace === true)
 }
 const isTraceEvent = computed(() => isTraceRow(data.value))
-// 留痕行对应的原事件：后端已解析好 origin_event_seq（event_seq 或 task_id 反查）。
 function traceOriginSeq(d) {
   if (!isTraceRow(d)) return 0
   return Number(d.origin_event_seq) || 0
 }
-// 留痕行不该单独成页：直接换成原事件（replaceState，历史里不留这张空页）。
-// 取不到原事件号时不跳，按普通事件页展示（引擎行会注明这是系统留痕）。
 function redirectIfTrace(d) {
-  // 失败/挂起回执是用户要读的结论本身，不能像普通留痕一样直接跳走原事件。
-  // traceOutcomeKind 只认 receipt_kind；无 receipt_kind 的 stalled/blocked 是在途
-  // 观测，折叠成徽标后随普通留痕重定向到原事件。
   if (traceOutcomeKind(d)) return false
   const origin = traceOriginSeq(d)
   if (!origin || String(origin) === String((d && d.seq) || '')) return false
@@ -738,7 +711,6 @@ const issueUrl = computed(() => {
   return vcsUrl(data.value.repo_key, isPR.value ? '/pull/' + num : '/issues/' + num)
 })
 
-// ── Issue #5415：阶段徽标 / 迷你进度条 / 流水线入口 ──
 const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
 const pipelineIssueNum = computed(() => parseIssueNumber(data.value.issue_id))
 const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
@@ -761,7 +733,6 @@ function goPipeline() {
   })
 }
 
-// ── 动态片段（Issue #342 等价：全量渲染与轮询更新共用）──
 const infoSummaryText = computed(() => {
   const d = data.value
   const ds = eventDisplay(d)
@@ -786,7 +757,6 @@ const engineText = computed(() => {
   const d = data.value
   let inner
   if (isTraceEvent.value)
-    // 留痕行没有引擎：之前显示「未派发引擎」会被读成「任务没人领」
     inner = '<span class="ts t3">' + esc(t('trace_no_engine')) + '</span>'
   else if (!d.engine_instance)
     inner = '<span class="ts t3">' + esc(t('engine_undispatched')) + '</span>'
@@ -819,13 +789,10 @@ const engineText = computed(() => {
       (d.engine_device ? '<span class="ts t3"> · ' + esc(d.engine_device) + '</span>' : '') +
       (d.engine_ip ? '<span class="ts t3"> · ' + esc(d.engine_ip) + '</span>' : '') +
       health
-    // Issue #1255：引擎行补模型段（用量优先；已派发但无模型 → 「模型未知」；未派发不展示）
     inner += modelSegment(d)
   }
   return '<span style="color:var(--t3)">Engine:</span> ' + inner
 })
-// Issue #1255 / #6456：引擎模型段——用量聚合优先；缺失时按后端 engine_model_state
-// 区分「还没采集」与「真的没有」，不再一律「模型未知」。
 function modelSegment(d) {
   if (!d || !d.engine_instance) return ''
   if (d.engine_model)
@@ -839,13 +806,10 @@ function modelSegment(d) {
   const st = d.engine_model_state || ''
   const label = ' <span style="color:var(--t3)">' + esc(modelText('model', '模型')) + '</span> '
   const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
-  // unknown 词条本身已含「模型」语义（模型未知/Model unknown），再拼前缀会渲染成「模型 模型未知」。
-  // 空串同样走拼接分支会得到同一结果：滚动升级窗口里后端尚未附 engine_model_state。
   if (!st || st === 'unknown')
     return ' ·<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
   return ' ·' + label + '<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
 }
-// 模型段状态 -> (i18n key, 中文兜底) 的单源映射（与后端 model_state.py 的状态集对齐）
 const MODEL_STATE_KEYS = {
   pending: ['model_pending', '待采集（任务结束后）'],
   unsupported: ['model_unsupported', '不采集（该引擎无用量）'],
@@ -855,7 +819,6 @@ const MODEL_STATE_KEYS = {
   unknown: ['model_unknown', '未知']
 }
 
-// t() 缺键时回显键名（truthy），`t(k) || 中文` 兜不住——这里把回显当缺失
 function modelText(key, fallback) {
   const v = t(key)
   return v && v !== key ? v : fallback
@@ -865,13 +828,11 @@ const durationText = computed(() => {
   return '<span style="color:var(--t3)">Duration:</span> ' + (d.duration ? d.duration + 's' : '—')
 })
 function redispatchVisible(d) {
-  // 系统留痕行不是执行载体：在它上面点「重新派发」会建出一条挂错 event_seq 的任务
   if (isTraceEvent.value) return false
   const _ts = d.started_at ? new Date(d.started_at).getTime() : 0
   const _created = d.created_at ? new Date(d.created_at).getTime() : 0
   return (
     d.status === 'failed' ||
-    // Issue #566：cancelled 与 failed 同样可重新派发
     d.status === 'cancelled' ||
     ((d.status === 'running' || d.status === 'pending') &&
       ((_ts && Date.now() - _ts > 10 * 60 * 1000) ||
@@ -886,14 +847,11 @@ function receiptLabel(ds) {
 const statusText = computed(() => {
   const d = data.value
   const rv = redispatchVisible(d)
-  // 留痕行不提供 A2A 重做入口：它没有任务可重做，点下去只会再建一条挂错 seq 的任务
   const a2a =
     !isTraceEvent.value &&
     d.status === 'completed' &&
     d.issue_id &&
     !String(d.issue_id).startsWith('#pr_')
-  // Issue #7421：回执自身的 status 只代表留痕写入完成，结论看 receipt_kind；
-  // 文案与颜色统一由 eventDisplay 的 labelKey / cls 给出，视图内不重排状态阶梯。
   const ds = eventDisplay(d)
   const label = ds.labelKey
     ? receiptLabel(ds)
@@ -918,7 +876,6 @@ const statusText = computed(() => {
       '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="localretry">' +
       esc(t('btn_local_retry')) +
       '</button>'
-  // Issue #4965：自循环拦截事件的 owner/维护者自助清除入口（后端仍做权限强校验）
   const ss = d.self_service || {}
   if (ss.blocked && ss.allowed)
     html +=
@@ -956,7 +913,6 @@ const failReasonText = computed(() => {
   const d = data.value
   if (d.status !== 'failed') return ''
   const fi = parseFailureInfo(d.failure_info)
-  // Issue #494：result 为空/不足时补 task.errors 归因（超时等失败此前零归因）
   const txt = (d.result || '').toString().trim()
   const errs = ((d.task && d.task.task_errors) || [])
     .map((e) => String(e || '').trim())
@@ -966,7 +922,6 @@ const failReasonText = computed(() => {
   if (errs.length && errs.join('\n') !== txt) parts.push(errs.join('\n'))
   const full = parts.join('\n')
   const message = (fi && fi.message) || full
-  // Issue #3433：结构化原因优先；历史事件缺字段降级提示，不报错
   const boxStyle =
     'margin-top:6px;background:color-mix(in srgb, var(--r) 8%, transparent);border:1px solid color-mix(in srgb, var(--r) 18%, transparent);border-radius:10px;padding:8px 12px;font-size:12px;color:var(--r);line-height:1.6'
   const row = (label, value) =>
@@ -990,8 +945,6 @@ const failReasonText = computed(() => {
     if (fi.error_type) html += row(t('fail_type'), fi.error_type)
     const engine = [fi.runtime, fi.agent].filter(Boolean).join(' / ')
     if (engine) html += row(t('fail_engine'), engine)
-    // Issue #5068：可重试类展示「重新派发」引导；永久错误提示需人工介入。
-    // 旧事件缺 retryable 字段 → 不追加提示，保持原文案降级。
     if (fi.retryable === true) {
       html +=
         '<div style="margin-top:4px">' +
@@ -1018,7 +971,6 @@ const failReasonText = computed(() => {
   html += '</div>'
   return html
 })
-// 换事件时收起失败原因（避免上一条的展开状态串到下一条）
 watch(
   () => data.value && data.value.seq,
   () => {
@@ -1120,7 +1072,6 @@ const processingText = computed(() => {
     : '<div style="color:var(--t3)">' + esc(t('no_conclusion')) + '</div>'
 })
 
-// statusText/logRowText 里动态按钮用事件委托（@click 绑在容器 div 上，v-html 渲染前后都有效）
 function onInfoClick(ev) {
   const a = ev.target.closest('[data-ev-act]')
   if (!a) return
@@ -1132,14 +1083,13 @@ function onInfoClick(ev) {
   else if (act === 'terminate') doTerminateEvent(data.value.seq)
   else if (act === 'tasklog') openTaskLog(data.value.task.task_id, 'seq#' + data.value.seq)
   else if (act === 'inlinelog') openInlineLog(data.value.seq, 'seq#' + data.value.seq)
-  else if (act === 'failtoggle') failExpanded.value = !failExpanded.value // Issue #494：失败原因展开/收起
+  else if (act === 'failtoggle') failExpanded.value = !failExpanded.value
   else if (act === 'failfeedback') openFeedback()
   else if (act === 'receiptorigin') {
     const seq = Number(a.dataset.evSeq || 0)
     if (seq && seq !== Number(data.value.seq || 0)) navEvent(seq)
   }
 }
-// ── 折叠区块 ──
 const openSections = reactive({ ctxInfo: true, promptBody: false })
 function toggleSection(id) {
   openSections[id] = !openSections[id]
@@ -1149,7 +1099,6 @@ function togglePromptSection() {
   if (openSections.promptBody) loadEventPrompt()
 }
 
-// ── prompt 加载 ──
 const promptMeta = ref('')
 const promptContent = ref('')
 let promptLoadedSeq = 0
@@ -1185,7 +1134,6 @@ function loadEventPrompt() {
       promptContent.value = t('load_failed')
     })
 }
-// prompt 全屏
 let promptFs = false
 function togglePromptFullscreen() {
   const body = document.querySelector('.ev__promptbody')
@@ -1219,7 +1167,6 @@ function togglePromptFullscreen() {
   } else {
     const fs = document.getElementById('promptFullscreen')
     if (!fs) return
-    // 还原到组件里的原位置：重新挂到 ev 容器
     const evRoot = document.querySelector('.ev')
     body.style.maxHeight = '400px'
     body.style.flex = ''
@@ -1230,7 +1177,6 @@ function togglePromptFullscreen() {
   }
 }
 
-// ── 对话面板（Issue #35 条件渲染）──
 const gateOpen = ref(false)
 const gateLoaded = ref(false)
 const gateText = computed(() =>
@@ -1242,7 +1188,6 @@ const convPanelVisible = ref(false)
 const convMessages = ref([])
 const convDraft = ref('')
 const convStreaming = ref(false)
-// Issue #5429：处理中计时 + 排队位次；断线重连与 /status 兜底轮询
 const convElapsed = ref(0)
 const convQueuePos = ref(0)
 let convStartedAt = 0
@@ -1300,7 +1245,6 @@ function loadConversation() {
       })
     })
     .catch(function () {
-      /* ignore：与老代码同款静默降级 */
     })
 }
 function autoResize(ev) {
@@ -1310,13 +1254,11 @@ function autoResize(ev) {
   el.style.height = Math.min(el.scrollHeight, 120) + 'px'
 }
 
-// 对话发送（v31 submit/stream）
 let convStreamAbort = null
 function setConvTask(seq, task) {
   try {
     G.window.sessionStorage.setItem('conv_task_' + seq, JSON.stringify(task))
   } catch (e) {
-    /* ignore */
   }
 }
 function getConvTask(seq) {
@@ -1331,10 +1273,8 @@ function clearConvTask(seq) {
   try {
     G.window.sessionStorage.removeItem('conv_task_' + seq)
   } catch (e) {
-    /* ignore */
   }
 }
-// Issue #5429：处理中计时（1s 刷新，显示「已 N 秒」）
 function stopConvProgress() {
   if (convElapsedTimer) {
     clearTimeout(convElapsedTimer)
@@ -1361,7 +1301,6 @@ function stopConvPoll() {
   convPrevTaskIds = []
 }
 function startConvPoll(taskId, seq) {
-  // 串行队列里前一条被新流 abort 后仍要轮询其终态，保证上一条回复也能及时补拉
   if (convPollTaskId && convPollTaskId !== taskId) convPrevTaskIds.push(convPollTaskId)
   convPollTaskId = taskId
   convPollSeq = seq
@@ -1380,7 +1319,6 @@ function pollPrevTasks() {
         }
       })
       .catch(function () {
-        /* 上一轮兜底查询失败不阻断当前任务 */
       })
   })
 }
@@ -1403,14 +1341,12 @@ function finishConvFailure(seq, reason) {
   stopConvPoll()
   stopConvProgress()
   clearConvTask(seq)
-  // 先补拉已落库内容，线程里没有终态气泡时再补一条可读失败原因
   Promise.resolve(loadConversation()).then(function () {
     const msgs = convMessages.value || []
     const last = msgs[msgs.length - 1]
     if (!last || last.role !== 'agent') showConvFailure(reason)
   })
 }
-// /status 兜底轮询：2s 一次，done/error 后立即补拉 /thread
 const convStatusPoller = createSessionPoller({
   intervalMs: 2000,
   degradeIntervalMs: 10000,
@@ -1477,7 +1413,6 @@ function sendConversation() {
     })
 }
 function upsertConvBubble(html) {
-  // 单气泡 upsert（批6同款）
   let idx = -1
   for (let i = convMessages.value.length - 1; i >= 0; i--) {
     if (convMessages.value[i]._streaming) {
@@ -1493,7 +1428,6 @@ function upsertConvBubble(html) {
   nextTick(scrollConv)
 }
 function reconnectConvTask(taskId, seq) {
-  // Issue #5429：断线按 task_id 重连；等兜底轮询判定终态后不再重连
   if (!getConvTask(seq) || convPollTaskId !== taskId) return
   setTimeout(function () {
     if (getConvTask(seq) && convPollTaskId === taskId) streamConvTask(taskId, seq)
@@ -1549,7 +1483,6 @@ async function streamConvTask(taskId, seq) {
             convStreaming.value = true
           }
         } catch (e) {
-          /* ignore */
         }
       })
       nextTick(scrollConv)
@@ -1564,7 +1497,6 @@ function scrollConv() {
   const el = document.getElementById('convMessages')
   if (el) el.scrollTop = el.scrollHeight
 }
-// resume（app.js 切回 event 页时调）
 G.window.resumeConvTask = function () {
   const seq = data.value.seq
   if (!seq) return
@@ -1588,7 +1520,6 @@ G.window.resumeConvTask = function () {
         }
       })
       .catch(function () {
-        /* ignore：与老代码同款静默降级 */
       })
   } else {
     G.API.get('/events/' + seq + '/thread')
@@ -1601,17 +1532,14 @@ G.window.resumeConvTask = function () {
         }
       })
       .catch(function () {
-        /* ignore：与老代码同款静默降级 */
       })
   }
 }
-// 对话全屏（CSS 类切换，DOM 不搬运）
 const convFs = ref(false)
 function toggleConvFullscreen() {
   convFs.value = !convFs.value
 }
 
-// 清空对话
 const clearConv = reactive({ open: false, show: false, ready: false, pos: {} })
 let clearConvReadyTimer = 0
 function askClearConv(ev) {
@@ -1654,7 +1582,6 @@ function doClearConv() {
     })
 }
 
-// ── 知识弹窗/删除 ──
 const knowledgeModal = reactive({ open: false, scope: '' })
 const knowledgeModalHtml = computed(function () {
   return renderMarkdown((knowledge.value || {})[knowledgeModal.scope] || '')
@@ -1708,8 +1635,6 @@ function deleteKnowledge(scope) {
     })
 }
 
-// ── 轮询（Issue #342：非终态 5s 局部更新，指纹防抖；
-//    Issue #3812：会话失效即停机，杜绝登录页已切换但后台仍每 5s 打 401）──
 const EVENT_POLL_INTERVAL_MS = 5000
 const EVENT_POLL_DEGRADE_MS = 15000
 let pollSeq = 0
@@ -1733,9 +1658,7 @@ function fingerprint(d) {
     (d.agent_logs || []).length,
   ])
 }
-// Issue #3812：会话失效态（横幅 + 重新登录入口），与 IssuesView #3734 同构
 const sessionExpired = ref(false)
-// Issue #3812：停机收口——所有常驻定时器 + 在途流一并收敛（幂等）
 function markSessionExpired() {
   stopPoll()
   tlStatusPoller.stop()
@@ -1745,7 +1668,6 @@ function markSessionExpired() {
   }
   sessionExpired.value = true
 }
-// Issue #3812：登录恢复后仅回启「仍在看着的」详情/日志（隐藏视图不复活，避免后台打点）
 function resumeAfterSessionRestored() {
   if (!sessionExpired.value) return
   sessionExpired.value = false
@@ -1782,8 +1704,6 @@ function pollTick() {
     })
     .catch(function (e) {
       pollBusy = false
-      // Issue #3812：旧实现此处静默吞错（401 也继续 5s 打点）；现在 401 立即停机并
-      // 亮横幅，非 401 连续 3 次降频 15s，任一次成功即复位常规节奏。
       detailPoller.noteError(e)
     })
 }
@@ -1820,12 +1740,10 @@ function stopPoll() {
 }
 G.window._stopEventPoll = stopPoll
 
-// ── 导航 ──
 function navEvent(seq) {
   if (!seq || seq < 1) return
   G.API.get('/events/detail/' + seq)
     .then(function (d) {
-      // 留痕行不是执行载体：跳到（或被人手动翻到）它时直接换成原事件页
       if (redirectIfTrace(d)) return
       const titleEl = document.getElementById('pageTitle')
       if (titleEl) titleEl.textContent = G.I18N.t('events.page_title_prefix', { seq: seq })
@@ -1839,7 +1757,6 @@ function navEvent(seq) {
       try {
         G.window.history.replaceState(null, '', '#event/' + seq)
       } catch (e) {
-        /* ignore */
       }
     })
     .catch(function (e) {
@@ -1853,12 +1770,7 @@ function navEvent(seq) {
       if (maxSeq && maxSeq > 0 && maxSeq !== seq) navEvent(maxSeq)
     })
 }
-// 契约由入口 entries/event-view.js 持有（fresh mount + initialData 注入）。
-// 组件内只暴露「就地更新」内部钩子，不占用 window.renderEventDetail —— 否则
-// nav('event', seq) 第二次进来会命中本函数：它只改 data/轮询，不重建 DOM，
-// 而 nav 已把主区写成 loading 占位，页面就永久停在「加载中...」（刷新才恢复）。
 G.window.__eventViewApply = function (d) {
-  // 留痕行（重派/停滞/阻塞）直接重定向到原事件，不渲染空事件页
   if (redirectIfTrace(d)) return
   data.value = d
   lastFp = fingerprint(d)
@@ -1866,14 +1778,11 @@ G.window.__eventViewApply = function (d) {
   startPoll(d)
 }
 
-// ── 反馈 ──
 function openFeedback() {
   if (G.window.openFeedbackDialog) G.window.openFeedbackDialog({ event_seq: data.value.seq })
 }
 
-// ── 重派发/本机重试/A2A ──
 const redispatch = reactive({ open: false, seq: 0 })
-// Issue #4965：owner/维护者受控清除自循环标记并重派
 const clearSelfLoop = reactive({ open: false, seq: 0, reason: '', reasonCode: '', submitting: false })
 function openClearSelfLoop(seq, reasonCode) {
   clearSelfLoop.seq = seq
@@ -1916,8 +1825,6 @@ function doRedispatch() {
   redispatch.open = false
   G.API.post('/events/' + redispatch.seq + '/redispatch')
     .then(function (d) {
-      // Issue #2508: token_reissued=false means the task credential was not
-      // refreshed, so the rerun cannot call the grape CLI at all.
       if (d && d.token_reissued === false) {
         G.app.showToast(t('redispatch_token_stale'))
       } else {
@@ -1928,7 +1835,6 @@ function doRedispatch() {
     .catch(function (e) {
       const ss = e.detail && e.detail.self_service
       if (ss && ss.blocked && ss.allowed) {
-        // Issue #4965：失败响应携带自助入口标识——有权限的 owner 直接进入清除确认
         openClearSelfLoop(ss.event_seq || redispatch.seq, ss.reason_code)
       }
       G.app.showToast(
@@ -2012,7 +1918,6 @@ function doA2aRedo() {
   fire()
 }
 
-// ── 终止 ──
 function doTerminateEvent(seq) {
   G.API.post('/events/' + seq + '/terminate')
     .then(function () {
@@ -2026,7 +1931,6 @@ function doTerminateEvent(seq) {
     })
 }
 
-// ── 任务日志模态（SSE 实时 + 内联）──
 const taskLog = reactive({
   open: false,
   inline: false,
@@ -2044,7 +1948,6 @@ const taskLog = reactive({
 const killBtnVisible = ref(false)
 let tlAborter = null
 let tlWaitTimer = null
-// Issue #3812：任务日志弹窗状态轮询（5s）——401 即停机，非 401 连续 3 次降频 15s
 const TL_POLL_INTERVAL_MS = 5000
 const TL_POLL_DEGRADE_MS = 15000
 function tlStatus(text, color) {
@@ -2065,7 +1968,6 @@ function tlLine(payload) {
         esc(JSON.stringify(payload.input || {}, null, 2)) +
         '</div>'
     } catch (e) {
-      /* ignore */
     }
     return (
       '<div style="margin-bottom:8px">' +
@@ -2110,7 +2012,6 @@ function tlLine(payload) {
     '</span></div>'
   )
 }
-// Issue #701：设备显示名唯一来源 runtime_credentials.name，空名统一占位「未命名设备」
 function logWorkerName(v) {
   const s = String(v || '').trim()
   if (s) return s
@@ -2121,15 +2022,10 @@ function fmtTok(v) {
   v = Number(v) || 0
   return v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1000 ? (v / 1000).toFixed(1) + 'K' : String(v)
 }
-// Issue #1255：执行模型 + 该任务真实 token 明细（主模型内联 ↑in ↓out，其余模型收成 +N 悬浮）。
-// 与老页 events.js 的 _tlLoadInfo 同口径；Vue 移植时整段丢失，实时日志只剩 CPU/MEM。
 function logModelSegment(info) {
   if (!info.model) {
-    // Issue #6456：与事件详情同一状态机——running 是「待采集」，不是「未知」
     const st = info.model_state || ''
     const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
-    // unknown 词条本身已含「模型」语义，再拼前缀会渲染成「模型 模型未知」；
-    // 空串（后端未附 model_state）同属缺省，不得拼接。
     if (!st || st === 'unknown')
       return (
         '🧠 <span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
@@ -2188,9 +2084,6 @@ function openTaskLogModal(taskId, title) {
               ? ' <span style="color:var(--t3)">v' + esc(info.agent_version) + '</span>'
               : '')
         )
-      // [B5 沙箱迁移 → spec 2026-11-14 cred_uid8 修正] 云沙箱引擎：🖥 Provider 名 + #cred_uid8
-      // （title 留 systemctl 服务名线索；服务名实为 sandbox-worker-<credential_uid 前 8 位>，
-      //  非 credential_id——走读误判已勘误，spec 2026-11-14-eventview-cred-uid8-fix）
       if (info.sandbox_provider)
         bits.push(
           '🖥 ' +
@@ -2203,19 +2096,16 @@ function openTaskLogModal(taskId, title) {
                 '</span>'
               : '')
         )
-      // 🌐 沙箱 id 位本期不激活（spec 拍板②：task→sandbox 关联键未核，后端不下发 sandbox_id）
       if (info.sandbox_id) bits.push('🌐 ' + esc(info.sandbox_id))
       if (info.device_name) bits.push('🖥 ' + esc(info.device_name))
       if (info.last_ip) bits.push('🌐 ' + esc(info.last_ip))
       if (info.owner_name) bits.push('👤 ' + esc(info.owner_name))
       if (info.spec) bits.push('⚙️ ' + esc(info.spec))
       bits.push(logModelSegment(info))
-      // [B5 沙箱迁移] 云沙箱引擎的心跳指标是 worker 宿主机的（非沙箱容器）——不展示防语义误导
       if (info.cpu_percent && !info.sandbox_provider)
         bits.push('📊 CPU ' + Number(info.cpu_percent).toFixed(1) + '%')
       if (info.memory_percent && !info.sandbox_provider)
         bits.push('💾 MEM ' + Number(info.memory_percent).toFixed(1) + '%')
-      // 派发期声明的变量缺失/不可用（仅变量名，任务详情快照携带）
       if (info.dispatch_env_missing && info.dispatch_env_missing.length)
         bits.push(
           '⚠️ ' +
@@ -2230,7 +2120,6 @@ function openTaskLogModal(taskId, title) {
         .join('')
     })
     .catch(function () {
-      /* ignore：与老代码同款静默降级 */
     })
   taskLogStream()
   tlCheckTaskStatus()
@@ -2249,7 +2138,6 @@ async function taskLogStream() {
   })
     .then(function (resp) {
       if (!resp.ok) {
-        // Issue #3812：状态码挂到 error 上，供 catch 区分 401（停机）与网络抖动（重连）
         const httpErr = new Error('HTTP ' + resp.status)
         httpErr.status = resp.status
         throw httpErr
@@ -2301,8 +2189,6 @@ async function taskLogStream() {
     .catch(function (err) {
       if (err && err.name === 'AbortError') return
       tlStatus(t('status_disconnected'), 'var(--r, #e74c3c)')
-      // Issue #3812：日志流是裸 fetch（不走 api.js 401 链路），旧实现在 token 已失效时
-      // 每 2s 重连一次 = 又一条静默 401 循环。401 → 判失效停机，不再重连；网络抖动仍重连。
       if (err && (err.status === 401 || err.status === '401')) {
         markSessionExpired()
         return
@@ -2322,7 +2208,6 @@ function tlCheckTaskStatus() {
       killBtnVisible.value = d.status === 'running' || d.status === 'dispatched'
     })
     .catch(function (e) {
-      // Issue #3812：旧实现同款静默降级，但 401 现在会停机（不再每 5s 白打点）
       tlStatusPoller.noteError(e)
     })
 }
@@ -2427,7 +2312,6 @@ function openInlineLog(seq, title) {
                     esc(JSON.stringify(parsed.input, null, 2)) +
                     '</div>'
               } catch (e) {
-                /* ignore */
               }
               return (
                 '<div style="margin-bottom:8px">' +
@@ -2504,13 +2388,11 @@ function closeTaskLog() {
 G.window.openTaskLog = openTaskLog
 G.window.closeTaskLog = closeTaskLog
 
-// 全屏切换（task log）
 const tlFs = ref(false)
 function toggleTaskLogFullscreen() {
   tlFs.value = !tlFs.value
 }
 
-// Esc 退出全屏（对话/任务日志），与事件页 v1 的键位一致
 function onFsKeydown(e) {
   if (e.key !== 'Escape') return
   if (tlFs.value) tlFs.value = false
@@ -2534,8 +2416,6 @@ onBeforeUnmount(function () {
 
 onMounted(function () {
   document.addEventListener('keydown', onFsKeydown)
-  // Issue #3812：api.js 401 清 token 后广播；本页收到即停机 + 亮横幅（幂等），
-  // 重新登录（失效→恢复跳变）后仅回启仍处于打开态的详情/日志。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
   G.window.addEventListener('grape:session-restored', resumeAfterSessionRestored)
   if (redirectIfTrace(data.value)) return
@@ -2551,8 +2431,6 @@ onMounted(function () {
 .ev {
   min-height: 100%;
 }
-/* Issue #3812：会话失效横幅（与看板 #3734 的 isk-session-banner 同款视觉，文档流内，
-   不遮挡详情内容；按钮复用存量 bt bt-p bt-s） */
 .ev-session-banner {
   position: relative;
   z-index: 6;
@@ -2608,7 +2486,6 @@ onMounted(function () {
 .ev__feedback {
   margin-left: auto;
 }
-/* Issue #5415：阶段徽标 + 流水线入口 */
 .ev__navactions {
   margin-left: auto;
   display: inline-flex;
@@ -2654,7 +2531,6 @@ onMounted(function () {
   padding: 6px 0;
   user-select: none;
 }
-/* 箭头导航的作用域提示：说明左右箭头只在「同需求」内跳（2026-11-20） */
 .ev__navscope {
   font-size: 11px;
   color: var(--t3);
@@ -2679,7 +2555,6 @@ onMounted(function () {
   font-size: 11px;
   margin-left: auto;
 }
-/* 次要按钮（全屏/日志工具）：白底 + 灰描边 + 墨字，hover 中性加深 */
 .ev__fsbtn {
   border: 1px solid var(--b);
   background: var(--c);
@@ -2719,7 +2594,6 @@ onMounted(function () {
   color: var(--t2);
   line-height: 1.8;
 }
-/* 门禁徽标：老页在信息区恒隐藏（模板 display:none 且无人打开），状态由右侧对话面板表达 */
 .ev__infolines #convGate {
   display: none;
 }
@@ -2787,7 +2661,6 @@ onMounted(function () {
   padding: 3px 0;
   border-bottom: 1px dashed var(--b);
 }
-/* 对话面板 */
 .ev__convpanel {
   padding: 14px;
   display: flex;
@@ -2796,7 +2669,6 @@ onMounted(function () {
   height: 100%;
   overflow: hidden;
 }
-/* 对话全屏：CSS 类切换（DOM 不搬运），沿用事件页 v1 的 fixed 铺满语义 */
 .ev__convpanel--fs {
   position: fixed;
   inset: 0;
@@ -2830,7 +2702,6 @@ onMounted(function () {
   align-items: center;
   flex-shrink: 0;
 }
-/* 删除/危险（清空对话）：白底 + 红描边 + 红字，hover 实心红 */
 .ev__clearbtn {
   border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
   background: var(--c);
@@ -2921,7 +2792,6 @@ onMounted(function () {
   max-height: 120px;
   overflow-y: auto;
 }
-/* 任务日志模态 */
 .ev__tl-overlay {
   position: fixed;
   inset: 0;
@@ -2947,7 +2817,6 @@ onMounted(function () {
   height: 100vh;
   border-radius: 0;
 }
-/* 任务日志全屏（按钮切换，不依赖浏览器 Fullscreen API） */
 .ev__tl-box--fs {
   width: 100vw;
   height: 100vh;
@@ -2976,13 +2845,11 @@ onMounted(function () {
   font-size: 11px;
   margin-left: auto;
 }
-/* 内联日志：老页在标题栏显示「N 条」（events.js openInlineLog），Vue 移植时漏掉 */
 .ev__tl-count {
   font-size: 11px;
   margin-left: auto;
   color: var(--t3);
 }
-/* 日志弹窗工具按钮（Teleport 到 body，不进 #pageContent，所以样式只能写这里）*/
 .ev__tl-btn {
   border: 1px solid var(--b);
   background: var(--c);
@@ -3036,7 +2903,6 @@ onMounted(function () {
   line-height: 1.75;
   letter-spacing: 0.2px;
 }
-/* 玻璃弹窗（重派发/A2A/本机重试） */
 .ev__glass-mask {
   position: fixed;
   inset: 0;
@@ -3178,7 +3044,6 @@ onMounted(function () {
   top: 50% !important;
 }
 
-/* ── 事件详情：对齐工作台视觉规范 ── */
 .ev {
   color: var(--wb-ink, #1d1d1f);
   font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial,
@@ -3366,7 +3231,6 @@ onMounted(function () {
   box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
 }
 
-/* 任务日志 / 重派发等弹框对齐工作台弹窗规范 */
 .ev__tl-overlay,
 .ev__glass-mask {
   padding: 16px;
@@ -3462,7 +3326,6 @@ onMounted(function () {
 .ev__a2a-hint { color: var(--wb-subtle, #86868b); font-size: 11px; }
 .ev__a2a-cur { color: var(--wb-blue, #0071e3); font-size: 11px; }
 
-/* 顶住全局卡片/输入框/字号皮肤对事件详情内部控件的覆盖 */
 .ev .ev__main { padding: 18px 20px !important; }
 .ev .ev__convpanel { padding: 16px !important; }
 .ev .ev__h3 {
@@ -3504,7 +3367,6 @@ onMounted(function () {
   box-shadow: 0 0 0 3px rgba(0, 113, 227, .12) !important;
 }
 
-/* ── 事件详情主卡内容：对齐工作台视觉规范 ── */
 .ev .ev__main { border-color: var(--wb-card-line, #e7e7e7) !important; }
 .ev__seq {
   display: inline-flex;

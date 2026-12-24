@@ -1,16 +1,3 @@
-"""结构守卫：repos.py 不得按平台名分派（B 批收口门）。
-
-背景：repos.py 曾有 31 处 `provider == "github"` 式分支，新平台会被 GitHub
-分支吞掉。B 批把它们全部换成平台卡字段 / webhook_dialect 分派。本用例用 AST
-锁死防线：任何 `xxx_provider == "<平台字面量>"` 形式的新分支都会红。
-
-允许的写法：
-  · `_dialect == "github_web"` / `"gitee_v5"`  —— 方言（能力）分派，不是平台名
-  · `get_platform_card(provider).xxx`            —— 卡字段
-  · provider 与变量比较（不涉及平台字面量）
-
-平台名清单动态取自平台注册表，新增平台自动纳入守卫范围。
-"""
 
 import ast
 import pathlib
@@ -21,7 +8,6 @@ REPOS_PY = pathlib.Path(__file__).resolve().parents[2] / "src" / "domains" / "mg
 
 
 def _platform_names() -> set:
-    """在册平台名（卡注册表 ∪ 常见别名），用于识别“平台字面量比较”。"""
     names = {"github", "gitcode", "gitee", "gitlab", "gitea", "github_web", "gitee_v5"}
     try:
         from src.domains.runtime.vcs.platform_card import list_vcs_platforms, get_platform_card
@@ -39,7 +25,6 @@ def _platform_names() -> set:
 
 
 def _provider_like(node) -> bool:
-    """左值是否形如 *provider*（provider / _provider / repo_provider / api_provider）。"""
     if isinstance(node, ast.Name):
         return "provider" in node.id.lower()
     if isinstance(node, ast.Attribute):
@@ -57,7 +42,6 @@ def _str_const(node):
 
 
 def _offending_comparisons(tree, platforms: set) -> list:
-    """找出 provider 与平台字面量的 ==/!=/in 比较。"""
     bad = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare):
@@ -68,7 +52,6 @@ def _offending_comparisons(tree, platforms: set) -> list:
                     bad.append((node.lineno, lit))
         elif isinstance(node, (ast.If, ast.IfExp)):
             test = node.test
-            # 形如 provider in ("github", "gitcode")
             if isinstance(test, ast.Compare) and any(_provider_like(o) for o in [test.left, *(test.comparators or [])]):
                 for comp in test.comparators:
                     if isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
@@ -90,7 +73,6 @@ def test_repos_has_no_platform_name_branch():
 
 
 def test_repos_keeps_dialect_dispatch():
-    """反向守卫：方言分派必须仍在（防止有人把分支又写回平台名却不触发上一条）。"""
     tree = ast.parse(REPOS_PY.read_text())
     dialect_cmps = []
     for node in ast.walk(tree):
@@ -105,8 +87,6 @@ def test_repos_keeps_dialect_dispatch():
     "src/domains/mgmt/user/repo_manager.py",
 ])
 def test_repo_manager_platform_literals_are_registry_only(path):
-    """repo_manager 允许出现平台名，但只能作为登记表的 key（字典字面量的 Str），
-    不得用于 if/elif 分支——否则又回到平台名判定。"""
     root = pathlib.Path(__file__).resolve().parents[2]
     tree = ast.parse((root / path).read_text())
     bad = []
@@ -123,10 +103,6 @@ def test_repo_manager_platform_literals_are_registry_only(path):
     )
 
 
-# 这些函数的第 2 位置实参 / provider= 关键字实参就是“平台选择点”。
-# 实弹教训（2026-11-13）：remove_managed_repo 里的 to_repo_key(..., provider="github")
-# 双探针绕过了比较守卫，仍在按平台名分派；repair_host 裸 to_repo_key 则把 github 仓
-# 送去了 gitcode API（404 Project not found）。两类都要锁死。
 _PROVIDER_ARG_FUNCS = frozenset({
     "with_oauth_token", "to_repo_key", "create_provider",
     "get_hosting_provider_config", "resolve_bot_username",

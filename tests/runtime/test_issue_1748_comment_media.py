@@ -1,13 +1,3 @@
-"""Issue #1748 单测：评论媒体附件（gitcode.com/user-attachments 视频/图片）解析与注入。
-
-覆盖分支：
-- 提取：Markdown / HTML / 裸链、去重保序、非 user-attachments 域不匹配
-- 下载：视频成功、HTTP 401、非媒体 content-type、超大小、超时、URL 白名单（防 SSRF）
-- 类型判定：image / video / file
-- 采集编排：视频/图片成功、混合失败、数量上限、无 token 降级、转存失败、顶层异常不外抛
-- 注入：视频/图片分析段落、读取通道 URL、不可读原因、纯文本无回归、issue 角色不注入 URL、
-        A2A 上下文触发、缓存命中不重复采集、token 不出现在 prompt
-"""
 import os
 import sys
 import urllib.error
@@ -30,7 +20,6 @@ OTHER = "https://raw.gitcode.com/user-images/assets/1/x.png"
 BARE = "https://gitcode.com/user-attachments/files/1/2/f.zip"
 
 
-# ---------- 提取 ----------
 
 def test_extract_html_anchor():
     text = f'补充视频 <a href="{V1}" target="_blank">clip.mp4</a>'
@@ -56,7 +45,6 @@ def test_extract_none_and_empty():
     assert extract_gitcode_user_attachment_urls("") == []
 
 
-# ---------- 类型判定 ----------
 
 def test_attachment_kind():
     assert attachment_kind(V1, "video/mp4") == "video"
@@ -76,7 +64,6 @@ def test_attachment_ext_whitelist():
     assert is_media_attachment_url("https://gitcode.com/user-attachments/x")
 
 
-# ---------- 下载 ----------
 
 class _FakeResp:
     def __init__(self, ctype, body):
@@ -145,7 +132,6 @@ def test_download_via_client_exists():
     assert client.download_user_attachment.__name__ == "download_user_attachment"
 
 
-# ---------- 采集编排 ----------
 
 def _patch_collect_env(monkeypatch, token="tk-fake", download_results=None, saved=None, raise_save=False):
     import src.domains.runtime.issues_center as ic
@@ -298,7 +284,6 @@ def test_analyze_media_attachment_video_header(monkeypatch):
     assert "超过50MB" in out
 
 
-# ---------- 注入（prompt_builder） ----------
 
 def _comment_evt(note="", a2a=""):
     return {

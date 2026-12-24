@@ -1,16 +1,3 @@
-"""Admin 全局 Worker：probe job 生命周期 / 入队 / 查询 / 管理面 probe。
-
-拆分自 global_workers_routes.py（A8）。含：
-- job 台账 helper（行/载荷/事件清理/上下文失效）；
-- 过期回收（expire/recover）与 cleanup 入队守卫；
-- ``admin_create_probe_job`` / list / get。
-
-**唯一执行面 = Worker pull**（文档 §10.23）：本模块不执行 probe，只入队/回收/读结果；
-无在线 Worker 即 409。
-
-过期/恢复/绑定守卫会被外部测试 monkeypatch facade，调用点经
-``_support.facade()`` 在调用时解析。
-"""
 from __future__ import annotations
 
 import inspect
@@ -34,7 +21,6 @@ router = APIRouter()
 
 
 def _audit_job_action(action: str):
-    """C3：管理面作业写操作审计（成功与失败都留痕）。"""
     def _decorator(fn):
         @wraps(fn)
         def _wrapped(*args, **kwargs):
@@ -43,7 +29,7 @@ def _audit_job_action(action: str):
             provider_id = str(bound.arguments.get("provider_id") or "")
             try:
                 result = fn(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - 审计后原样抛出
+            except Exception as exc:
                 _write_job_audit(action, admin, provider_id, {}, exc)
                 raise
             _write_job_audit(action, admin, provider_id,
@@ -69,7 +55,7 @@ def _write_job_audit(action: str, admin: dict, provider_id: str,
             detail["error"] = str(error)[:300]
         log_audit("admin_config_saved", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
-    except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断管理操作
+    except Exception as _audit_e:
         log.warning(f"{action} audit failed: {_audit_e}")
 
 
@@ -82,13 +68,6 @@ _PROBE_EVENT_PURGE_LAST = 0.0
 
 
 def _maybe_purge_probe_events() -> None:
-    """节流维护循环：worker job 事件台账 + scan job 台账的保留期清理（A7）。
-
-    进程内 1 小时节流（``WORKER_MAINTENANCE_PURGE_INTERVAL_SEC``，默认 3600s）；无单飞锁，多副本各自跑，
-    DELETE 幂等故重复执行无副作用。scan job 的清理由
-    ``global_workers_templates._maybe_purge_scan_jobs`` 自带同一节流实现，两个入口
-    （本循环 / scan 状态轮询）共用同一个 ``_SCAN_JOB_PURGE_LAST``，不会叠加频率。
-    """
     global _PROBE_EVENT_PURGE_LAST
     import time
     now = time.time()
@@ -100,16 +79,14 @@ def _maybe_purge_probe_events() -> None:
         n = purge_sandbox_worker_job_events(probe_event_retention_days())
         if n:
             log.info(f"worker job events purged: {n}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"probe job events purge failed: {e}")
-    # A7：同一节流循环里补 scan job 台账的保留期清理（函数内延迟 import，避免
-    # probe/templates 在模块导入期相互引用）。
     try:
         from src.domains.mgmt.admin.global_workers_templates import (
             _maybe_purge_scan_jobs,
         )
         _maybe_purge_scan_jobs()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"scan job purge skipped: {e}")
 
 
@@ -149,7 +126,6 @@ def _probe_job_payload(row) -> dict:
 
 
 def _evict_probe_contexts(job_ids) -> None:
-    """P2-5：mgmt 把 job 置 failed 后同进程失效 runtime 侧 60s 身份缓存。"""
     ids = [str(x) for x in (job_ids or []) if x]
     if not ids:
         return
@@ -157,12 +133,11 @@ def _evict_probe_contexts(job_ids) -> None:
         from src.domains.contracts.sandbox_jobs_contract import evict_probe_job_context
         for _jid in ids:
             evict_probe_job_context(_jid)
-    except Exception as _e:  # noqa: BLE001 - 缓存失效失败不影响状态机
+    except Exception as _e:
         log.warning(f"probe context eviction skipped: {_e}")
 
 
 def _expire_stale_probe_jobs(provider_id: str = "") -> int:
-    """Fail management jobs that no Worker claimed/ran before timeout."""
     import os
     from datetime import datetime, timedelta, timezone
 
@@ -172,10 +147,6 @@ def _expire_stale_probe_jobs(provider_id: str = "") -> int:
     now = datetime.now(timezone.utc)
     q_cut = (now - timedelta(seconds=_q)).isoformat()
     r_cut = (now - timedelta(seconds=_r)).isoformat()
-    # [P1 2026-12-18] maintenance 类（cleanup/health）同样要过期：它们此前不在集合内，
-    # 一旦没有 Worker 认领就永久 queued（现场实测 2 条 cleanup 停了 7h、attempt=0）。
-    # 覆盖全部 job 类型：新类型（check_template/kill_sandbox/validate_cred）此前不在集合内，
-    # 没有 Worker 认领时永久 queued（validate_cred 会一直 pending）。
     from src.kernel.worker_job_contract import ALL_JOB_TYPES as _AJT
     _types = tuple(sorted(set(_AJT) | {"probe"}))
     _ph = ",".join("?" for _ in _types)
@@ -217,7 +188,6 @@ def _expire_stale_probe_jobs(provider_id: str = "") -> int:
 
 
 def _recover_stale_probe_jobs(provider_id: str) -> None:
-    """mgmt 重启/线程崩溃后，running 超过 10 分钟视为失败，避免永久占并发。"""
     from datetime import datetime, timedelta, timezone
 
     from src.kernel.session_manager import db, db_lock
@@ -240,11 +210,6 @@ def _recover_stale_probe_jobs(provider_id: str) -> None:
 
 
 def _audit_provider_bound_worker_read_failed(provider_id: str, error: BaseException) -> None:
-    """绑定读失败的独立审计：``admin_provider_bound_worker_read_failed``。
-
-    只记 provider_id / 异常类型 / 脱敏后的错误文本（不落凭据）；审计自身失败只告警，
-    不得阻断清理主流程。
-    """
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("admin_provider_bound_worker_read_failed",
@@ -252,26 +217,11 @@ def _audit_provider_bound_worker_read_failed(provider_id: str, error: BaseExcept
                           "provider_id": str(provider_id),
                           "error_type": type(error).__name__,
                           "error": str(error)[:300]})
-    except Exception as _audit_e:  # noqa: BLE001 - 审计失败不阻断清理
+    except Exception as _audit_e:
         log.warning(f"admin provider bound worker audit failed provider={provider_id}: {_audit_e}")
 
 
 def _provider_has_bound_worker(provider_id: str) -> bool:
-    """Provider 是否绑定了至少一个 Worker。
-
-    没有绑定的 Provider（runtime_credential_id=0 且 provider_workers 无映射）永远没有
-    Worker 认领它的 management job——给它入队 cleanup 只会留下一条永不执行的 queued
-    行（P1 2026-12-18 现场：e5d6cb7e cleanup attempt=0 停 7h）。读失败时放行（保持旧
-    行为），避免一次台账读抖动吞掉本该执行的清理。
-
-    fail-open 的边界与代价（CS3-02 复核）：这里的 ``True`` 只表示「不能证明没有
-    Worker」，并不表示「确实有 Worker」。返回 ``False`` 会让调用方跳过入队并继续后
-    面的清理动作，等于把一次读抖动升级成「该做的清理被静默吞掉」；而返回 ``True``
-    最坏只是多留一条幂等的 cleanup 行，过期回收会收敛它。因此这里刻意保持
-    fail-open，但不再静默：debug 提升为 warning，并写一条
-    ``admin_provider_bound_worker_read_failed`` 审计，事后可以回答「哪些 Provider
-    是因为读失败才被放行的」。
-    """
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -280,21 +230,14 @@ def _provider_has_bound_worker(provider_id: str) -> bool:
                       "WHERE provider_id=?", (provider_id,))
             row = c.fetchone()
         return bool(row and int(row[0] or 0) > 0)
-    except Exception as _e:  # noqa: BLE001 - 绑定读失败不阻断清理
+    except Exception as _e:
         log.warning(f"provider worker binding check failed provider={provider_id}: {_e}")
         _audit_provider_bound_worker_read_failed(provider_id, _e)
         return True
 
 
 def _cleanup_stale_probe_sandboxes(provider_id: str) -> int:
-    """Worker-only cleanup: enqueue a cleanup job, never call Provider from mgmt.
-
-    mgmt 到 Cube 内网 endpoint 不可达（<internal-endpoint>:<cube-nodeport> 20s timeout），直连清理必然
-    skipped 并留下 probe 箱；清理必须由持有网络的 Worker 执行。
-    """
     import os as _os
-    # 默认开启（文档 §10.22.8）：显式 WORKER_CLEANUP_JOB_ENABLED=0/false 才关闭。
-    # 关闭只是运维止血口，不是「没有执行面」的替代：清理永远由 Worker job 执行。
     if str(_os.environ.get("WORKER_CLEANUP_JOB_ENABLED", "1")).strip().lower() in (
             "0", "false", "no", "off"):
         return 0
@@ -311,7 +254,7 @@ def _cleanup_stale_probe_sandboxes(provider_id: str) -> int:
             return 0
         enqueue_sandbox_worker_job(provider_id, "cleanup", "system-probe-cleanup")
         return 0
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.warning(f"probe cleanup enqueue failed provider={provider_id}: {_e}")
         return 0
 
@@ -319,14 +262,6 @@ def _cleanup_stale_probe_sandboxes(provider_id: str) -> int:
 def _insert_probe_job_if_absent(c, job_id: str, provider_id: str, template_db_id: str,
                                  template_ref: str, created_by: str, now: str,
                                  executor: str) -> int:
-    """P1-7：入队原子去重（同 provider/template 已有 queued/running 则 0 行）。
-
-    用 INSERT ... SELECT ... WHERE NOT EXISTS，MySQL/SQLite 同语法；
-    调用方在同一写事务内判断 rowcount，避免多副本重复建 job。
-    A13：probe 入队同样生成 trace_id 并写入 payload_json._trace_id，与
-    ``enqueue_sandbox_worker_job`` 同一传播口径；OTel 已配置时用真实 span 的
-    trace id 并把 W3C traceparent 写进 payload（未配置时仅 16 hex 兜底 ID）。
-    """
     from src.domains.mgmt.public import new_worker_job_trace_id
     from src.kernel.otel import current_trace_id, feature_span, traceparent_header
     _trace_id = new_worker_job_trace_id()
@@ -354,8 +289,6 @@ def _insert_probe_job_if_absent(c, job_id: str, provider_id: str, template_db_id
              executor, provider_id, template_db_id))
     _n = int(c.rowcount or 0)
     if _n:
-        # A13：admin 直插路径绕过了统一入队函数，这里补 enqueued 计数
-        # （埋点自身不抛：kernel record_* 吞异常只留 debug 日志）。
         from src.domains.mgmt.public import _bump_worker_job_metric
         _bump_worker_job_metric("probe", "enqueued")
         log.info(f"[worker-job] enqueued job={job_id} type=probe "
@@ -368,12 +301,6 @@ class ProbeJobBody(BaseModel):
 
 
 def _probe_parse_engine_names(raw_engines) -> list[str]:
-    """engines 列的展示口径：兼容 dict/字符串元素、去空白、保序去重。
-
-    入队路径有「锁外快检」与「锁内复核」两处缓存命中判定，解析规则必须只有一份
-    （CS1-14：两段重复实现曾经各写一遍，改一处就会漂移）。解析失败一律回落空列表，
-    调用方据此判定「没有可复用的引擎」。
-    """
     names: list[str] = []
     try:
         for _e in (json.loads(raw_engines) if raw_engines else []):
@@ -389,15 +316,6 @@ def _probe_parse_engine_names(raw_engines) -> list[str]:
 def _probe_cache_hit_response(provider_id: str, tpl_id: str, template_ref: str,
                               engines: list, admin: dict, exec_fields: dict,
                               response: Response = None) -> dict:
-    """缓存命中的统一响应体（CS1-14：合并锁外/锁内两处同构返回）。
-
-    [P0 2026-12-18] 缓存命中曾 INSERT 一条 synthesized succeeded job：
-    它从未被 Worker 认领/执行（claimed_by / template_ref / started_at 全空），
-    前端轮询只看到“已完成但没有 Worker”的假台账 → 点 Probe 像没响应。
-    作业表是**执行台账**：没有执行就不许留痕，这里只回结果、不写 job 行
-    （job_id 空 = 前端据此判定“直接出结果、无需轮询”）。
-    [G5] 缓存命中不是“已接受的新任务”，HTTP 语义应为 200（force=true 仍 202）。
-    """
     from datetime import datetime as _dt
     from datetime import timezone as _tz
     _now = _dt.now(_tz.utc).isoformat()
@@ -416,11 +334,6 @@ def _probe_cache_hit_response(provider_id: str, tpl_id: str, template_ref: str,
 
 
 def _probe_executor_context(provider_id: str) -> tuple[str, dict]:
-    """执行器预检结果：(executor 模式, 入队响应字段)。
-
-    入队响应按 P0 规格同时给短名（last_seen / worker_name），列表页用 executor_*
-    长名。
-    """
     _exec_mode = _probe_executor_mode(provider_id)
     _exec_fields = _probe_executor_fields(provider_id, _exec_mode)
     return _exec_mode, {**_exec_fields,
@@ -429,11 +342,6 @@ def _probe_executor_context(provider_id: str) -> tuple[str, dict]:
 
 
 def _probe_template_ref_guard(provider_id: str, tpl_id: str) -> str:
-    """入队前置硬约束：返回校验过的平台模板引用（非空）。
-
-    [P1 2026-12-19] 入队前置硬约束：平台模板引用必须非空（按 template_db_id 查 tpl ref）。
-    空引用意味着 Worker 侧 create_sandbox 必然失败并留下无主 job 行，故直接 400、不建 job。
-    """
     from src.kernel.session_manager import db as _db_tpl
     from src.kernel.session_manager import db_lock as _lock_tpl
     with _lock_tpl:
@@ -454,11 +362,6 @@ def _probe_template_ref_guard(provider_id: str, tpl_id: str) -> str:
 
 def _probe_cache_first_hit(provider_id: str, tpl_id: str, admin: dict,
                            exec_fields: dict, response: Response = None) -> "dict | None":
-    """锁外 cache-first 快检：命中返回响应体，否则 None（继续走容量/入队）。
-
-    P0 cache-first：缓存命中在清理/容量检查之前返回，不触碰平台 API。本分支只读三列
-    做快检，``template_ref`` 留空（与锁内复核分支的历史响应契约一致）。
-    """
     from src.kernel.session_manager import db as _db_cache
     from src.kernel.session_manager import db_lock as _lock_cache
     with _lock_cache:
@@ -476,11 +379,6 @@ def _probe_cache_first_hit(provider_id: str, tpl_id: str, admin: dict,
 
 
 def _probe_capacity_admission(provider_id: str) -> None:
-    """P0 capacity admission：在 db_lock 外调用跨域容量快照，避免嵌套锁。
-
-    容量快照不可用时只告警、不阻断入队（准入是保护，不是「能否入队」的正确性前提）；
-    容量不足时 429 PROBE_NO_CAPACITY，文案与原实现一致。
-    """
     try:
         import os as _os
 
@@ -498,12 +396,11 @@ def _probe_capacity_admission(provider_id: str) -> None:
                            f"{_reserve} slot(s), retry later"})
     except HTTPException:
         raise
-    except Exception as _ce:  # noqa: BLE001 - 跨域容量快照不可用时跳过准入，不阻断入队
+    except Exception as _ce:
         log.warning(f"probe capacity check skipped: {_ce}")
 
 
 def _probe_locked_template_row(c, tpl_id: str, provider_id: str):
-    """锁内复核模板行：JOIN Provider 取 platform/描述，404 文案与锁外一致。"""
     c.execute("SELECT t.template_id, p.platform, t.probe_status, t.source_status, "
               "t.description, t.engines FROM grape_t_sandbox_templates t "
               "JOIN grape_t_sandbox_provider_config p ON p.id=t.provider_id "
@@ -516,10 +413,6 @@ def _probe_locked_template_row(c, tpl_id: str, provider_id: str):
 
 
 def _probe_active_job_id(c, provider_id: str, tpl_id: str) -> str:
-    """同 provider/template 在途（queued/running）probe job 的 id（最近一条）。
-
-    返回空串表示没有在途 job；调用方据此决定「复用在途」还是「新建 job」。
-    """
     c.execute("SELECT id, status FROM grape_t_sandbox_worker_jobs "
               "WHERE provider_id=? AND template_db_id=? AND job_type='probe' "
               "AND status IN ('queued','running') "
@@ -530,10 +423,6 @@ def _probe_active_job_id(c, provider_id: str, tpl_id: str) -> str:
 
 def _probe_reuse_response(job_id: str, provider_id: str, exec_fields: dict,
                           *, deduped: bool = False) -> dict:
-    """复用在途 job 的响应：读执行台账行，附加 reused（去重命中时再加 deduped）。
-
-    字段顺序与原实现一致：payload → executor 字段 → reused → deduped。
-    """
     payload = {**_probe_job_payload(_probe_job_row(job_id, provider_id)),
                **exec_fields, "reused": True}
     if deduped:
@@ -541,14 +430,10 @@ def _probe_reuse_response(job_id: str, provider_id: str, exec_fields: dict,
     return payload
 
 
-# 值 = 2；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）（Provider 级 probe 并发上限）；
-#   实测状态：未测（平台侧探活并发与 429 误伤率实测后定档，见 §10.22.13）。
-# env PROBE_PROVIDER_MAX_CONCURRENCY：空白/非法回落 2，<1 夹紧。
 _PROBE_PROVIDER_MAX_CONCURRENCY_DEFAULT = 2
 
 
 def probe_provider_max_concurrency() -> int:
-    """Provider 级 probe 并发上限（调用时解析 env，走统一 env_int 口径）。"""
     from src.kernel.env_values import env_int
 
     return env_int("PROBE_PROVIDER_MAX_CONCURRENCY",
@@ -556,10 +441,6 @@ def probe_provider_max_concurrency() -> int:
 
 
 def _probe_concurrency_guard(c, provider_id: str) -> None:
-    """Provider 级 probe 并发闸：queued+running 计数达到上限时 429。
-
-    上限读 ``PROBE_PROVIDER_MAX_CONCURRENCY``（默认 2，最小 1）；错误码/文案不变。
-    """
     _max_conc = probe_provider_max_concurrency()
     c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
               "WHERE provider_id=? AND job_type='probe' "
@@ -583,31 +464,19 @@ def admin_create_probe_job(provider_id: str, tpl_id: str, body: ProbeJobBody = N
     from src.kernel.sandbox_uid import new_row_uid
     from src.kernel.session_manager import db, db_lock
     _support.facade()._recover_stale_probe_jobs(provider_id)
-    # [P0 executor 预检 2026-12-18] 入队前判定「是否真有可执行的 Worker」：
-    #   · count=0（无绑定/非 active/心跳超 TTL）→ 409 NO_PROBE_EXECUTOR；
-    #   · 有在线 Worker 但无一台覆盖该平台 → 409 NO_MATCHING_CAPABILITY；
-    #   · 忙 → 放行（queued，响应带 executor_state=busy）。
-    # 必须早于 cache-first：缓存命中也会插入 succeeded job 行，不得凭空造 job。
-    # 现有容量闸保留在下面（429 PROBE_NO_CAPACITY）。
     _exec_mode, _exec_fields = _probe_executor_context(provider_id)
     _tpl_ref_guard = _probe_template_ref_guard(provider_id, tpl_id)
-    # P0 cache-first：缓存命中在清理/容量检查之前返回，不触碰平台 API。
     if not (body and body.force):
         _hit = _probe_cache_first_hit(provider_id, tpl_id, admin, _exec_fields, response)
         if _hit is not None:
             return _hit
-    # 不在请求路径同步列平台沙箱：Cube list_sandboxes 实测 20s；陈旧探针箱由
-    # PROBE_SANDBOX_CLEANUP_INTERVAL_S 周期任务回收。
     _probe_capacity_admission(provider_id)
     with db_lock:
         c = db.cursor()
         row = _probe_locked_template_row(c, tpl_id, provider_id)
-        # P0 cache：已探测 ok、源 READY、未显式 force 时直接返回历史 engines，不建沙箱。
         if not (body and body.force) and str(row[2] or "") == "ok" and str(row[3] or "") == "ready":
             _cached = _probe_parse_engine_names(row[5])
             if _cached:
-                # 同上的 P0 语义：缓存命中 = 复用历史探测结果，不是一次 Worker 执行。
-                # 不写 job 行（job_id 空 = 前端据此判定“直接出结果、无需轮询”）。
                 return _probe_cache_hit_response(provider_id, tpl_id, _tpl_ref_guard,
                                                  _cached, admin, _exec_fields, response)
         _active = _probe_active_job_id(c, provider_id, tpl_id)

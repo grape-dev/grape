@@ -1,13 +1,6 @@
-"""dark_tokenize.py — 把 view 里的字面浅色换成主题 token（P3 半自动）
-
-安全规则：只替换「属性: 字面色」整对，且 property 明确（color/background/border*）。
-不碰 gradient / box-shadow / 内联 JS 里的 echarts 颜色。
-把 .knob/.dot/.thumb/.switch/.check 等「必须固定白」的选择器单列出来人工复核。
-"""
 import re, sys, json
 
 MAP = [
-    # (属性前缀, 旧值, 新值, 说明)
     (r'color',        '#86868b', 'var(--t3)',      't3 文字'),
     (r'color',        '#8d97a8', 'var(--t3)',      't3 文字'),
     (r'color',        '#6e6e73', 'var(--t2)',      't2 文字'),
@@ -38,7 +31,6 @@ def tokenize(path):
     out = src
     counts = {}
     for prop, old, new, label in MAP:
-        # 匹配 "prop...: #hex"（允许 !important / 分号前后空格差异）
         pat = re.compile(r'(?P<p>' + prop + r')\s*:\s*' + re.escape(old) + r'\b(?P<imp>\s*!important)?', re.I)
         def sub(m):
             key = f'{m.group("p")}:{old}→{new}'
@@ -46,7 +38,6 @@ def tokenize(path):
             return f'{m.group("p")}: {new}{m.group("imp") or ""}'
         out = pat.sub(sub, out)
 
-    # 复核清单：规则块里同时出现「固定白」类语义 + 刚被换掉的元素
     style = re.search(r'<style[^>]*>(.*?)</style>', out, re.S)
     flags = []
     if style:

@@ -1,9 +1,6 @@
 import { createApp } from 'vue'
 import AgentView from '../AgentView.vue'
 
-// Batch 3b (agents): legacy shell contract — global renderAgent(name, data), views vod/issue/coding/qa/sre.
-// refreshVodOnboard kept as a no-op-safe global (chat.js cross-module call): VOD IM fields no longer
-// exist on this page (config panel removed in scene-center refactor), the re-fetch refreshes nothing visible.
 window.renderAgent = function (name, data) {
   const el = document.getElementById('pageContent')
   if (!el) return

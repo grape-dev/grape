@@ -1,8 +1,3 @@
-"""L2 只读查询：时间窗 + 域/主体/事件/对象/trace 过滤 + id 键集分页。
-
-刻意不做：全量 COUNT(*)（大表必慢）、detail LIKE 全文检索（无索引）、OFFSET 深分页。
-返回前做二次脱敏（写入时已脱敏；这里兜住历史/旁路写入的原文）。
-"""
 from __future__ import annotations
 
 import json
@@ -32,7 +27,6 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
           target_type: str = "", target_id: str = "", trace_id: str = "",
           request_id: str = "", q: str = "", mask: bool = True,
           hmac_secret: bytes | None = None) -> dict:
-    """按 id 倒序返回一页；`next_cursor` 传回做下一页（NULL 表示没有更多）。"""
     n = max(1, min(_as_int(limit, DEFAULT_LIMIT), MAX_LIMIT))
     where: list[str] = []
     params: list[Any] = []

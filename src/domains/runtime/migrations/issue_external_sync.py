@@ -1,21 +1,3 @@
-"""建 `grape_t_issue_external_sync` 补挂状态表到 runtime 域库（迁移 202612070007）。
-
-背景（Issue #6336，reland #3561）：建单主链路改为「平台先落库立即返回 + 预分配
-issue_number + GitCode Issue 异步补挂/降级」。请求周期只做本地可完成的工作，权威
-外部建单与卡键迁移由后台按 `grape_t_issue_external_sync` 行的状态机（pending→syncing→
-synced/failed）推进。没有落点表时，补挂状态无处记录、失败无处退避，等于降级静默。
-
-表归 runtime 域（`configs/table_ownership.json` owner=runtime），连接走
-`db_pair("runtime")`（三库模式落到 runtime 库、单库模式落到进程默认库），与
-``ensure_pr_review_dedupe_guard_table`` 同范本。
-
-版本号：202612070007 —— base 已占 202612070001/002/003，本号顺延未占用
-（取号前已 `git fetch` + `grep version=` 核对）。
-
-- 全新库首跑已有 `_NEW_TABLES` 建过表，``IF NOT EXISTS`` 重跑零写入；
-- 失败必须抛出（不盖章、下次启动重试，Issue #995 口径）；
-- ``post_check`` 断言表与索引在场才盖章。
-"""
 from __future__ import annotations
 
 _TABLE = "grape_t_issue_external_sync"
@@ -66,7 +48,6 @@ _COLUMNS = (
 
 
 def ensure_issue_external_sync_table() -> None:
-    """在 owner 域（runtime）库建表 + 索引；幂等。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
@@ -77,14 +58,13 @@ def ensure_issue_external_sync_table() -> None:
         for idx in _INDEXES:
             try:
                 c.execute(idx)
-            except Exception as exc:  # noqa: BLE001 - 索引名冲突不影响建表
+            except Exception as exc:
                 log.warning(f"202612070007 建索引跳过: {exc}")
         db.commit()
     log.info(f"202612070007: ensured {_TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def _postcheck_issue_external_sync(conn=None) -> list:
-    """后置校验：表与两个索引都在位才盖章（缺任一不盖章，下次启动重试）。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 

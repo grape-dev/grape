@@ -1,20 +1,3 @@
-"""埋点 7 张表改名 + UUID 主键重建（A6 表名前缀 / A12 字符串主键）。
-
-背景（架构守护 3.0 复审 BLOCKED）：
-- A6：grape 主控系统的业务表一律 `grape_t_` 前缀；原表名 `obs_track_*` 不合口径。
-- A12：新增表禁自增主键；原 6 张表用 `INTEGER PRIMARY KEY AUTOINCREMENT`。
-
-做法（与 `webhook_rejects_uuid_pk.py` 同一套口径）：
-1. 先按新口径建 7 张新表（DDL 来自 `track/ddl.py`，与新装库/`_NEW_TABLES` 同一份常量）；
-2. 旧表存在就把行搬进新表，主键按旧行 id **确定性派生** `uuid5(NS, "<旧表>:<旧 id>")`，
-   使重试幂等；`grape_t_obs_track_event.repo_dim_id` 从旧的整数换码换成对应的仓库 UUID
-   （由旧 `obs_track_dim_repo` 的行 id 派生，搬迁时在内存里建映射）；
-3. 旧表 DROP（危险 DDL，只走 `_destructive_ddl` 唯一入口，过 min_code_version 门槛；
-   被拦截则 raise 不盖章，下次启动重试）；
-4. post_check 复核：旧表已无、7 张新表在位且主键是 VARCHAR(36)。
-
-幂等：新表 `CREATE TABLE IF NOT EXISTS`；搬运用 INSERT IGNORE；旧表不存在即跳过。
-"""
 from __future__ import annotations
 
 import logging
@@ -23,13 +6,10 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-#: 搬行批大小：攒满一次 executemany，避免逐行往返把持锁时间放大（双轨 CS4-13）。
 _MOVE_BATCH = 500
 
-#: 派生主键的固定命名空间：与旧表名 + 旧行 id 一起决定新主键，保证重试落到同一主键。
 _ID_NAMESPACE = uuid.UUID("3f2a1c88-4d1e-5b6a-9c27-0e5d7a9b1f42")
 
-#: 旧表 → (新表, 需要搬运的列)。主键列新表统一叫 id（dim_repo 是 repo_dim_id，catalog 是 name）。
 LEGACY = (
     ("obs_track_dim_repo", "grape_t_obs_track_dim_repo",
      ("repo_key", "org_id", "created_at")),
@@ -49,14 +29,11 @@ LEGACY = (
      ("day", "reason", "event_name", "cnt", "updated_at")),
 )
 
-#: 新表主键列名（其余表是 id，dim_repo 用 repo_dim_id，catalog 用业务自然键 name）。
 _PK_COLUMN = {
     "grape_t_obs_track_dim_repo": "repo_dim_id",
     "grape_t_obs_track_event_catalog": "name",
 }
 
-#: 旧表的主键列名——旧 schema 里 dim_repo/catalog 没有 id 列，直接按自然键搬
-#: （写死 "SELECT id" 会在 MySQL 上报 1054 Unknown column 'id'，迁移永久失败不盖章）。
 _LEGACY_PK = {
     "obs_track_dim_repo": "repo_dim_id",
     "obs_track_event_catalog": "name",
@@ -82,8 +59,6 @@ def _table_exists(cursor: Any, name: str) -> bool:
 
 
 def _columns(cursor: Any, table: str) -> set[str]:
-    """旧表实际有哪些列——最早版本的 obs_track_event 没有 node_kind，
-    写死列清单会让 `SELECT ... node_kind` 在存量库上永久失败（1054）不盖章。"""
     from src.kernel.session_manager import _is_mysql_backend
 
     if _is_mysql_backend():
@@ -92,13 +67,11 @@ def _columns(cursor: Any, table: str) -> set[str]:
             "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
         rows = cursor.fetchall()
         return {str(r[0]) for r in rows}
-    # PRAGMA table_info 的第 0 列是 cid，列名在第 1 列（按 0 取会把 int 当列名）
     cursor.execute(f"PRAGMA table_info({table})")
     return {str(r[1]) for r in cursor.fetchall()}
 
 
 def migrate(conn: Any = None) -> int:
-    """建新表 + 搬行（派生 UUID 主键）+ 删旧表；返回搬运行数。"""
     from src.api import db_setup as _ds
     from src.kernel.session_manager import _is_mysql_backend
     from src.domains.insight.track import ddl as _ddl
@@ -112,16 +85,12 @@ def migrate(conn: Any = None) -> int:
     with _ds.db_lock:
         cursor = target.cursor()
         try:
-            # 存量库不跑老轨 _create_tables()，新表必须由本迁移建（否则新名字永不落地）。
             for _name, create in _ddl.OBS_TRACK_DDL_LIST:
                 cursor.execute(create)
             cursor.execute(_ddl._OBS_TRACK_EVENT_DAY_IDX_DDL)
             cursor.execute(_ddl._OBS_TRACK_EVENT_PAGE_IDX_DDL)
-            # 审计表按 created_at 前缀清理；013 路径此前漏建该索引（双轨 CS1-17），
-            # 与 010/011 的 INDEXES 清单保持同一口径。
             cursor.execute(_ddl._OBS_TRACK_AUDIT_IDX_DDL)
 
-            # 旧仓库维度 id(整数) → 新 repo_dim_id(uuid)，先建映射再搬事件行。
             repo_map: dict[str, str] = {}
             if _table_exists(cursor, "obs_track_dim_repo"):
                 for row in cursor.execute("SELECT repo_dim_id FROM obs_track_dim_repo").fetchall():
@@ -130,7 +99,6 @@ def migrate(conn: Any = None) -> int:
             for old_table, new_table, cols in LEGACY:
                 if not _table_exists(cursor, old_table):
                     continue
-                # 只搬旧表真有的列（各环境部署的旧版本列集不同）
                 have = _columns(cursor, old_table)
                 cols = tuple(c for c in cols if c in have)
                 if not cols:
@@ -139,7 +107,6 @@ def migrate(conn: Any = None) -> int:
                 pk_col = _PK_COLUMN.get(new_table, "id")
                 old_pk = _LEGACY_PK.get(old_table, "id")
                 col_sql = ", ".join(cols)
-                # 旧主键不在搬运列里时单独 SELECT 出来；在搬运列里（catalog 的 name）就随列一起取
                 pk_in_cols = old_pk in cols
                 sel = f"{col_sql}" if pk_in_cols else f"{old_pk}, {col_sql}"
                 pk_idx = cols.index(old_pk) if pk_in_cols else 0
@@ -154,13 +121,8 @@ def migrate(conn: Any = None) -> int:
                         f"{ignore} INTO {new_table} ({pk_col}, {col_sql}) "
                         f"VALUES ({', '.join([ph] * (len(cols) + 1))})"
                     )
-                # values 里旧主键在最前（不在搬运列时），下标要整体后移一位
                 _off = 0 if pk_in_cols else 1
                 repo_idx = (cols.index("repo_dim_id") + _off) if "repo_dim_id" in cols else -1
-                # 分块读：每页一条独立 SELECT + fetchall()，结果集读完即关闭。
-                # 同一个游标随后写新表就不会打断读取（双轨 CS4-17 Critical：共用游标
-                # 时 executemany 会重置未读完的结果集，>500 行直接静默丢行）。
-                # 用旧主键作 keyset 游标（ORDER BY + WHERE pk > last），不依赖 OFFSET。
                 last_pk = None
                 batch: list[tuple] = []
                 while True:
@@ -180,13 +142,11 @@ def migrate(conn: Any = None) -> int:
                         values = list(row)
                         old_id = values[pk_idx]
                         if repo_idx >= 0:
-                            # 旧仓库维度 id(整数) → 新 UUID；映射不到（维度行缺失）就记空串
                             values[repo_idx] = repo_map.get(str(values[repo_idx]), "")
                         new_pk = _pk_uuid(old_table, old_id)
                         if new_pk_in_cols:
                             batch.append(tuple(values))
                         else:
-                            # 旧主键单独取出后要从 values 里剔掉，否则参数比占位符多一个
                             values.pop(pk_idx)
                             batch.append((new_pk, *values))
                         if len(batch) >= _MOVE_BATCH:
@@ -213,7 +173,6 @@ def migrate(conn: Any = None) -> int:
 
 
 def _pk_type_ok(cursor: Any) -> tuple[bool, list[str]]:
-    """7 张新表的主键形态复核：字符串族 + 主键（VARCHAR(36) / catalog 的 name 为 VARCHAR(64)）。"""
     from src.kernel.session_manager import _is_mysql_backend
 
     bad: list[str] = []
@@ -250,7 +209,6 @@ def _pk_column_map() -> dict[str, str]:
 
 
 def converged(conn: Any = None) -> None:
-    """post_check：旧表已清空、7 张新表在位且主键合规；不收敛 raise（不盖章）。"""
     from src.api import db_setup as _ds
 
     target = _ds.db if conn is None else conn

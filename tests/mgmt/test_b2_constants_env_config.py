@@ -1,14 +1,3 @@
-"""B2：非超时数值「默认值 + env 可配」回归看护（2026-12-24）。
-
-覆盖 5 组常量，每组断言三件事（按常量分组，不逐值单开用例）：
-
-- env 覆盖生效（调用时解析，无需重载模块 / 重启）；
-- 非法或空白值回落默认（沿用 ``src/kernel/env_values`` 口径，不抛异常）；
-- 低于下限夹紧（0/负数不得把窗口打成 0 或误杀健康 job）。
-
-常量本身是文档默认值（对外 import 面，不随 env 变化）；来源（五源）与实测状态见
-设计文档 §10.22.13「数值来源与调优」，逐值注在常量旁。
-"""
 from __future__ import annotations
 
 import pytest
@@ -59,7 +48,6 @@ def _clean_env(monkeypatch):
 
 
 def test_documented_defaults_are_stable():
-    """常量是 §10.22.13 登记的默认值（import 面），不得被 env 悄悄改写。"""
     assert wjc.CLAIM_LIMIT_MAX == 100
     assert wjc.MAX_ATTEMPTS_DEFAULT == 5
     assert wjc.MAX_ATTEMPTS_MAX == 20
@@ -86,7 +74,6 @@ def test_documented_defaults_are_stable():
     assert gwp._PROBE_PROVIDER_MAX_CONCURRENCY_DEFAULT == 2
 
 
-# ── 组 1：worker job claim / 重试 ────────────────────────────────────────────
 def test_worker_job_env_override(monkeypatch):
     monkeypatch.setenv("WORKER_CLAIM_LIMIT_MAX", "40")
     monkeypatch.setenv("WORKER_JOB_MAX_ATTEMPTS", "9")
@@ -114,7 +101,6 @@ def test_worker_job_invalid_falls_back(monkeypatch, bad):
 
 
 def test_worker_job_malformed_schedule_falls_back(monkeypatch):
-    """任一项非法 → 整条回落默认（不得半截生效）。"""
     for raw in ("5,,15", "5,abc,60", "5;15"):
         monkeypatch.setenv("WORKER_JOB_RETRY_BACKOFF_SEC", raw)
         assert wjc.retry_backoff_schedule() == (5, 15, 60, 300)
@@ -132,7 +118,6 @@ def test_worker_job_floor_clamped(monkeypatch):
     assert wjc.retry_backoff_cap_seconds() == 1
 
 
-# ── 组 2：desync 结算宽限 ────────────────────────────────────────────────────
 def test_desync_grace_env_override(monkeypatch):
     monkeypatch.setenv("CLOUD_SANDBOX_DESYNC_GRACE_S", "240")
     monkeypatch.setenv("CLOUD_SANDBOX_DESYNC_GRACE_MIN_S", "60")
@@ -157,7 +142,6 @@ def test_desync_grace_floor_clamped(monkeypatch):
     assert so.desync_grace_s() == 1
 
 
-# ── 组 3：devbox 换发限流 / mint 锁 ──────────────────────────────────────────
 def test_devbox_reissue_env_override(monkeypatch):
     monkeypatch.setenv("DEVBOX_REISSUE_COOLDOWN_SEC", "5")
     monkeypatch.setenv("DEVBOX_REISSUE_MAX_PER_HOUR", "7")
@@ -195,7 +179,6 @@ def test_devbox_reissue_floor_clamped(monkeypatch):
     assert devbox.mint_lock_wait_s() == 1.0
 
 
-# ── 组 4：台账保留期 / 维护节流 ──────────────────────────────────────────────
 def test_retention_env_override(monkeypatch):
     monkeypatch.setenv("PROBE_EVENT_RETENTION_DAYS", "7")
     monkeypatch.setenv("SCAN_JOB_RETENTION_DAYS", "14")
@@ -225,7 +208,6 @@ def test_retention_floor_clamped(monkeypatch):
     assert gws.maintenance_purge_interval_sec() == 60
 
 
-# ── 组 5：能力陈旧倍数 / 连接新鲜度 ──────────────────────────────────────────
 def test_precheck_env_override(monkeypatch):
     monkeypatch.setenv("WORKER_CAPABILITY_STALE_HEARTBEATS", "4")
     monkeypatch.setenv("PROBE_CONNECTION_FRESH_SEC", "900")
@@ -247,7 +229,6 @@ def test_precheck_floor_clamped(monkeypatch):
     assert ep.connection_fresh_seconds() == 60
 
 
-# ── 组 6：后台追踪上限 / 模板查询窗口与分块 / 扫描等待退避 / probe 并发 ──────
 def test_worker_ops_env_override(monkeypatch):
     monkeypatch.setenv("BACKGROUND_MAX_TRACKED", "64")
     monkeypatch.setenv("TEMPLATE_JOB_LOOKUP_LIMIT", "100")
@@ -297,7 +278,6 @@ def test_scan_wait_backoff_cap_never_below_first(monkeypatch):
     assert gwt.scan_wait_backoff_max_sec() == 2.0
 
 
-# ── 组 7：job 行尝试上限 / 历史回填批大小 ──────────────────────────────────
 def test_max_attempts_max_env_override(monkeypatch):
     monkeypatch.setenv("WORKER_JOB_MAX_ATTEMPTS_MAX", "7")
     assert wjc.max_attempts_max() == 7

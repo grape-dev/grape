@@ -1,18 +1,3 @@
-"""Issue #6079：点名模型空返回/异常静默回退且 fill meta 不记实际模型。
-
-背景：交叉验证点名备用模型（rejudge_model）调用失败（空返回/异常）时会静默回退
-首判模型重答同一 prompt，且 fill meta / 回执不记录实际使用模型——重判回执冒充备用
-模型意见，同模型同 prompt 重问被当作有效备用模型轮记入台账。
-
-本用例锁定修复后契约：
-  1. `chat_completion_result` 每次返回结构化 `LLMCallResult`（实际模型 + requested）。
-  2. 点名模型空返回/异常时按候选池切换；非点名模型成功则
-     `fallback=true` 且 `fallback_from=<点名模型>`。
-  3. fill meta 记录 `per_fill_model` / `model_used`（requested vs actual）。
-  4. 台账按 fallback 识别降级轮；同模型同 prompt 重问判 invalid，
-     不计为有效备用模型轮；step/run 聚合 `model_used`。
-  5. `chat_completion` 保持单端点语义，不获得未记录的多 provider 回退。
-"""
 from __future__ import annotations
 
 import pytest
@@ -73,7 +58,6 @@ def test_named_model_empty_response_falls_back_to_first_judge_and_flags(cfg, mon
     assert res.requested_model == "glm-5.3"
     assert res.fallback is True
     assert res.fallback_from == "glm-5.3"
-    # fill meta：requested vs actual 均可追溯（Issue #6079 验收 1/2）
     record = llm.build_fill_record(res, "prompt")
     assert record["model_used"] == "deepseek-v4.1-flash-1017"
     assert record["per_fill_model"] == {
@@ -118,7 +102,6 @@ def test_chat_completion_backward_compatible_returns_text(cfg, monkeypatch):
 
 
 def test_chat_completion_does_not_retry_across_providers(cfg, monkeypatch):
-    # 显式收窄 scope：既有单端点调用方不会获得未记录的跨 provider 回退。
     def handler(model, url):
         if model == "glm-5.3":
             raise llm.LLMRequestError("HTTP 502")
@@ -131,8 +114,6 @@ def test_chat_completion_does_not_retry_across_providers(cfg, monkeypatch):
 
 
 def test_same_model_same_prompt_reask_via_real_calls_marked_invalid(cfg, monkeypatch):
-    # 可达路径：首判模型已就同一 prompt 答过；点名模型失败后回退首判模型重答同一
-    # prompt —— 生产 `chat_completion_result` 会真实产出这种回退记录。
     _patch_call(monkeypatch,
                 lambda model, url: "first-judge answer" if model != "glm-5.3" else "")
 
@@ -151,7 +132,6 @@ def test_same_model_same_prompt_reask_via_real_calls_marked_invalid(cfg, monkeyp
 
 
 def test_degraded_fallback_round_not_counted_as_valid_backup(cfg, monkeypatch):
-    # 回退到不同模型 = 降级轮，不计有效备用模型轮。
     _patch_call(monkeypatch,
                 lambda model, url: "first-judge answer" if model != "glm-5.3" else "")
 

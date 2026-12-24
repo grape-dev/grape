@@ -1,10 +1,3 @@
-"""Issue #4248：/faro/collect 客户端中断不得记成服务端 500。
-
-覆盖三条路径：
-1. 客户端在途断开（ClientDisconnect）→ 499，无 500 / 无空异常告警；
-2. 上游不可达（真故障）→ 502 + warning，语义不变；
-3. 访问日志把 499 记 warning、与 5xx ERROR 分离，请求与日志 1:1。
-"""
 import logging
 
 import pytest
@@ -25,7 +18,6 @@ def _faro_app(monkeypatch, upstream: str = "http://127.0.0.1:9/collect"):
 
 
 def test_faro_client_disconnect_returns_499_without_error(monkeypatch, caplog):
-    """客户端读取请求体时断开 → 499；不打 ERROR、不打空异常 API error。"""
     async def _raise_disconnect(self):
         raise ClientDisconnect()
 
@@ -44,7 +36,6 @@ def test_faro_client_disconnect_returns_499_without_error(monkeypatch, caplog):
 
 
 def test_faro_cancelled_error_returns_499(monkeypatch, caplog):
-    """进程关停/超时取消（CancelledError）同样按 499 收敛，不落全局兜底 500。"""
     import asyncio
 
     async def _raise_cancel(self):
@@ -63,11 +54,6 @@ def test_faro_cancelled_error_returns_499(monkeypatch, caplog):
 
 
 def test_faro_upstream_unreachable_degrades_to_204_and_warns(monkeypatch, caplog):
-    """Issue #6292：上游不可达是真故障，但 RUM 上报不得放大成网关 5xx。
-
-    遥测 best-effort：降级 204（已接收并丢弃），日志带 reason=upstream_unavailable，
-    避免 /faro/collect 持续制造 502/503 错误面、掩盖真实业务 5xx 率。
-    """
     client = TestClient(_faro_app(monkeypatch))
 
     with caplog.at_level(logging.DEBUG, logger="src.api.spa"):
@@ -78,24 +64,22 @@ def test_faro_upstream_unreachable_degrades_to_204_and_warns(monkeypatch, caplog
                 if rec.levelno == logging.WARNING
                 and "faro collect proxy error" in rec.getMessage()]
     assert warnings, [(rec.levelname, rec.getMessage()) for rec in caplog.records]
-    # 空异常串也必须带类名（本例为 httpx.ConnectError）
     assert any("Error" in rec.getMessage() for rec in warnings)
     assert any("reason=upstream_unavailable" in rec.getMessage() for rec in warnings)
 
 
 def test_faro_upstream_5xx_degrades_to_204(monkeypatch, caplog):
-    """Issue #6292：faroreceiver 自身 5xx 不得原样透传成网关 5xx。"""
     import http.server
     import threading
 
     class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             self.rfile.read(int(self.headers.get("content-length") or 0))
             self.send_response(503)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def log_message(self, *a):  # 静默
+        def log_message(self, *a):
             pass
 
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
@@ -125,7 +109,6 @@ def _install_middleware(app):
 
 @pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
 def test_faro_disconnect_access_log_is_warning_not_error(install, monkeypatch, caplog):
-    """访问日志记录一次 status=499 warning（1:1），不出现 5xx ERROR。"""
     async def _raise_disconnect(self):
         raise ClientDisconnect()
 

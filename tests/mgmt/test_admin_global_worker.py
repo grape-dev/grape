@@ -1,12 +1,7 @@
-"""Admin 全局 Worker v1：新建 Provider / attach 多 Worker / Provider 修改。
-
-并入 admin_global_worker_audit（publish/kill/redrive 审计留痕与失败脱敏）与
-admin_global_worker_template_delete（全局模板删除 / missing 清理幂等）。"""
 import hashlib
 
 import pytest
 
-# 合并导入（来自并入的同族测试文件）
 import json
 
 import uuid
@@ -53,7 +48,6 @@ def test_admin_global_worker_new_attach_and_update(monkeypatch):
     from src.kernel import worker_package
     from src.kernel import crypto
     monkeypatch.setattr(worker_package, "ensure_package_ready", lambda: None)
-    # 单测不一定有 GRAPE_DB_ENCRYPTION_KEY；只验证落库链路，不验证密文格式。
     monkeypatch.setattr(crypto, "encrypt", lambda s: "enc:" + str(s or ""))
     monkeypatch.setattr(crypto, "decrypt", lambda s: str(s or "").removeprefix("enc:"))
 
@@ -78,7 +72,6 @@ def test_admin_global_worker_new_attach_and_update(monkeypatch):
             c.execute("SELECT COUNT(*) FROM grape_t_sandbox_provider_workers WHERE provider_id=?", (pid,))
             assert c.fetchone()[0] == 1
 
-        # attach 到同一 Provider：不新建 Provider，只新增 credential + member mapping
         out2 = admin_create_global_worker(
             GlobalWorkerBody(name=names[1], platform="cubesandbox", provider_mode="attach",
                              provider_id=pid, max_sandboxes=5, template_governance="review"),
@@ -92,15 +85,12 @@ def test_admin_global_worker_new_attach_and_update(monkeypatch):
             c.execute("SELECT COUNT(*) FROM grape_t_sandbox_provider_workers WHERE provider_id=?", (pid,))
             assert c.fetchone()[0] == 2
 
-        # attach 的 mapping 已落库（runtime provider-configs 底层查询在单库测试
-        # 拓扑下走不了 db_registry，因此这里验事实表）。
         with db_lock:
             c = db.cursor()
             c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers WHERE credential_id=?",
                       (int(out2["id"]),))
             assert c.fetchone()[0] == pid
 
-        # 吊销一个 Worker：detach + 删 credential，Provider 保留
         from src.domains.mgmt.admin.global_workers_routes import admin_revoke_global_worker
         admin_revoke_global_worker(int(out2["id"]), admin=_admin())
         with db_lock:
@@ -112,7 +102,6 @@ def test_admin_global_worker_new_attach_and_update(monkeypatch):
             c.execute("SELECT COUNT(*) FROM grape_t_sandbox_provider_config WHERE id=?", (pid,))
             assert c.fetchone()[0] == 1
 
-        # Provider 修改对共享 Provider 生效
         admin_update_provider(pid, ProviderUpdateBody(endpoint="https://cube2.example.test",
                                                       max_sandboxes=7,
                                                       template_governance="legacy"),
@@ -193,7 +182,6 @@ def test_admin_template_scan_publish_disable(monkeypatch):
             request=None, admin=_admin())
         pid = str(out["provider_id"])
 
-        # Worker-pull only：扫描由 Worker 执行并回执模板快照，mgmt 只做 DB reconcile。
         monkeypatch.setattr(
             "src.domains.mgmt.admin.global_workers_support._require_worker_executor",
             lambda _pid, **_kw: {})
@@ -251,8 +239,6 @@ def test_admin_async_scan_job(monkeypatch):
                              max_sandboxes=5, template_governance="review"),
             request=None, admin=_admin())
         pid = str(out["provider_id"])
-        # Worker-only：无在线 Worker 时在入队前 409 NO_SCAN_EXECUTOR（不建 job 行），
-        # mgmt 不再 import adapter / 调平台 Template.list。
         from fastapi import HTTPException
         with pytest.raises(HTTPException) as _ei:
             admin_create_scan_job(pid, admin=_admin())
@@ -269,7 +255,6 @@ def test_admin_async_scan_job(monkeypatch):
 
 
 def test_worker_probe_report_writes_evidence(monkeypatch):
-    """探针证据只来自 Worker 回报 + probe:<job_id> 台账（mgmt 无执行路径）。"""
     from src.domains.mgmt.admin.global_workers_routes import (
         GlobalWorkerBody, admin_create_global_worker, admin_create_probe_job,
     )
@@ -305,7 +290,6 @@ def test_worker_probe_report_writes_evidence(monkeypatch):
             c.execute("UPDATE grape_t_sandbox_provider_workers SET credential_id=? "
                       "WHERE provider_id=?", (cid, pid))
             db.commit()
-        # 入队（executor 闸用真实绑定 + 新鲜心跳，这里直接放行预检）
         monkeypatch.setattr(
             "src.domains.mgmt.admin.executor_precheck.probe_executor_gate",
             lambda _pid: {"executor_count": 1, "executor_state": "available",
@@ -319,7 +303,6 @@ def test_worker_probe_report_writes_evidence(monkeypatch):
         jobs = claim_sandbox_probe_job([pid], worker_name="worker:test",
                                        credential_id=cid, worker_version="h-1")
         assert jobs and jobs[0]["job_id"] == job["job_id"]
-        # 缺台账 → failed（不是 succeeded）；有台账 → succeeded + 模板证据。
         import src.domains.contracts.sandbox_origin as origin_mod
         monkeypatch.setattr(origin_mod, "get_sandbox_origin_port",
                             lambda: type("P", (), {"bind_probe_sandbox": lambda *a, **k: 0})())
@@ -332,7 +315,6 @@ def test_worker_probe_report_writes_evidence(monkeypatch):
             c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?",
                       (job["job_id"],))
             assert c.fetchone()[0] == "failed"
-        # 重投后第二次带台账成功
         from src.domains.mgmt.public import redrive_sandbox_worker_job
         assert redrive_sandbox_worker_job(job["job_id"], operator="t")["redriven"] is True
         jobs2 = claim_sandbox_probe_job([pid], worker_name="worker:test",
@@ -556,9 +538,7 @@ def test_admin_edit_provider_and_worker_names(monkeypatch):
         _cleanup(provider_id=pid, names=(name, name + "-w", name + "-w2"))
 
 
-# ── P0（2026-12-23 复审）：reissue / disable / enable 必须以落库结果为准 ─────
 def _worker_for_p0(monkeypatch, name: str):
-    """建一个真实 global Worker，返回 (credential_id, provider_id)。"""
     from src.domains.mgmt.admin.global_workers_routes import (
         GlobalWorkerBody,
         admin_create_global_worker,
@@ -593,7 +573,6 @@ def _cred_row(cid: int) -> tuple:
 
 
 def test_reissue_write_miss_409_and_token_never_persisted(monkeypatch):
-    """reissue 落库 0 行 → 409 CREDENTIAL_STATE_CHANGED，不返回新 token。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.global_workers_routes import (
@@ -613,7 +592,6 @@ def test_reissue_write_miss_409_and_token_never_persisted(monkeypatch):
         assert ei.value.status_code == 409
         assert ei.value.detail["error_code"] == "CREDENTIAL_STATE_CHANGED"
         assert "token" not in ei.value.detail
-        # 未落库的 token 绝不改库：旧 token 仍然有效，问题在响应而不是数据。
         assert _cred_row(cid)[0] == old_hash
         assert any(d.get("action") == "reissue_failed" and d.get("outcome") == "failed"
                    for _e, d in events), "写未生效必须独立失败审计"
@@ -622,10 +600,6 @@ def test_reissue_write_miss_409_and_token_never_persisted(monkeypatch):
 
 
 def test_reissue_concurrent_delete_409_real_rowcount(monkeypatch):
-    """读模型仍 active、真实行已被并发删除 → 真实 UPDATE 返回 0 行 → 409。
-
-    不 mock 写原语：走真实 ``admin_reissue_runtime_credential`` 的 rowcount 判定。
-    """
     from fastapi import HTTPException
 
     from src.domains.contracts import runtime_credentials_contract as rc
@@ -653,7 +627,6 @@ def test_reissue_concurrent_delete_409_real_rowcount(monkeypatch):
 
 
 def test_reissue_disabled_never_generates_token(monkeypatch):
-    """token 生成必须在权限/状态校验之后：停用凭据不得走到生成分支。"""
     import secrets
 
     from fastapi import HTTPException
@@ -727,7 +700,6 @@ def test_disable_concurrent_delete_409_real_rowcount(monkeypatch):
 
 
 def test_disable_response_is_readback_not_constant(monkeypatch):
-    """写命中但行随即消失 → 回读拿不到 disabled，不得回常量成功。"""
     from fastapi import HTTPException
 
     from src.domains.contracts import runtime_credentials_contract as rc
@@ -777,7 +749,6 @@ def test_enable_write_miss_409_then_success_reads_back(monkeypatch):
         assert _cred_row(cid)[1] == "disabled"
         assert any(d.get("action") == "enable_failed" and d.get("outcome") == "failed"
                    for _e, d in events)
-        # 写命中 → 响应回读真实状态（active），不是写死的常量
         res = admin_enable_global_worker(cid, admin=_admin())
         assert res["status"] == "active"
         assert _cred_row(cid)[1] == "active"
@@ -785,9 +756,6 @@ def test_enable_write_miss_409_then_success_reads_back(monkeypatch):
         _cleanup(names=(name,))
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_admin_global_worker_audit.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 ADMIN = {"id": 9, "username": "console-admin", "token_type": "admin"}
 
@@ -883,7 +851,6 @@ def _cleanup_audit(provider_ids=(), job_ids=()):
 
 
 def _patch_kill_happy(monkeypatch, pid: str, *, ok=True, error="", result=None):
-    """把杀箱的外部依赖（执行器快照 / 台账 / worker job / 收敛）全部打桩。"""
     from src.domains.contracts import sandbox_provider_contract as spc
     from src.domains.mgmt import public as mgmt_public
     from src.domains.mgmt.admin import executor_precheck as ep
@@ -1056,7 +1023,6 @@ def test_redrive_not_redrivable_audits_failed_with_status():
 
 
 def test_audit_failure_does_not_block_business(monkeypatch):
-    """log_audit 抛错时三处写操作仍成功（try/except + log.warning）。"""
     from src.domains.mgmt.admin import global_workers_jobs as jobs
     from src.domains.mgmt.admin import global_workers_templates as tpl
     from src.domains.mgmt.admin import sandbox_providers as sp
@@ -1084,9 +1050,6 @@ def test_audit_failure_does_not_block_business(monkeypatch):
     finally:
         _cleanup_audit(provider_ids=(pid,), job_ids=(jid,))
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_admin_global_worker_template_delete.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 P = "r3-tpl-provider"
 
@@ -1124,7 +1087,6 @@ def _cleanup_tpl():
 
 
 def _seed_provider():
-    # runtime_credential_id=0 → admin 直连、尚未接入 Worker 的全局 Provider
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE id=?", (P,))
         c.execute(
@@ -1211,7 +1173,6 @@ def test_delete_missing_removes_template_and_binding(client):
 
 
 def test_cleanup_missing_only_removes_missing_and_is_idempotent(client):
-    # 两条 missing（draft / 陈旧 published），一条 ready 必须保留
     _insert_template(TPL_MISSING_DRAFT, "draft", "missing")
     _insert_binding(TPL_MISSING_DRAFT)
     _insert_template(TPL_MISSING_PUBLISHED, "published", "missing")

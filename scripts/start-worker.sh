@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Grape Worker 启动脚本（支持崩溃自动重启 daemon 保护）
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/start-worker.sh"
 WORKER_DIR="${GRAPE_WORKER_DIR:-$SCRIPT_DIR}"
@@ -21,7 +20,6 @@ if [ "$1" != "--no-daemon" ]; then
     wait $WORKER_PID
     EXIT_CODE=$?
     if [ "$EXIT_CODE" -eq 42 ]; then
-      # Credential revoked by server (revoke) - restarting is pointless.
       echo "[$(date '+%Y-%m-%d %H:%M:%S')] Worker exited code=42 (credential revoked by server). Stopping daemon - reinstall with new credential to rejoin."
       exit 42
     fi
@@ -43,21 +41,9 @@ if [ "$1" != "--no-daemon" ]; then
 fi
 
 cd "$WORKER_DIR"
-# #2789：外部 PYTHONPATH（如容器注入 /app）会让 python -m 抢先导入错误 src，
-# 报 ModuleNotFoundError: No module named 'src.cli'。启动前清空，以本目录为准。
 unset PYTHONPATH
-# Issue #4479：外部 PYTHONHOME 指向异版本运行时时，venv 解释器初始化就加载错标准库
-# re/_sre（AssertionError: SRE module mismatch），worker 与 agent 里的 grape 全不可用。
-# 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
-# .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
 export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:$PATH"
-# runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
-# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
-#   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
-# ② 脚本位置派生：本脚本在 <install>/start-worker.sh，干净会话手工启动无
-#   事实键——<install>/etc/runtime.env 存在即用（自定义 --dir 实例）。
-# ③ 共享家目录：默认目录/裸跑形态。与 start-worker.ps1 同口径。
 if [ -n "${GRAPE_WORKER_CONFIG_DIR:-}" ]; then
   ENV_FILE="$GRAPE_WORKER_CONFIG_DIR/runtime.env"
 elif [ -f "$SCRIPT_DIR/etc/runtime.env" ]; then
@@ -68,14 +54,9 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
-# 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
-# Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
-# 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
-# scripts/codearts_cli_data_provision.sh。
 _CODEARTS_PROVISION="$SCRIPT_DIR/codearts_cli_data_provision.sh"
 [ -f "$_CODEARTS_PROVISION" ] || _CODEARTS_PROVISION="$WORKER_DIR/scripts/codearts_cli_data_provision.sh"
 if [ -f "$_CODEARTS_PROVISION" ]; then
-  # shellcheck source=codearts_cli_data_provision.sh
   . "$_CODEARTS_PROVISION"
   provision_codearts_cli_data_default || \
     echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"

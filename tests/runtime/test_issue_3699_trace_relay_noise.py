@@ -1,14 +1,3 @@
-"""Issue #3699：worker trace 中继 503 刷屏修复与降噪（原子契约测试）。
-
-覆盖三层契约：
-1. 主控中继禁用态带确定性标记头（body 契约不变） + 进程内一次性 WARNING；
-2. 访问日志分级：仅「/api/runtime/traces + 503 + 禁用标记」降为 debug，
-   上游透传的 503（无标记）仍按 ERROR；
-3. worker 侧 exporter：禁用 → 一次性 WARNING + 指数退避静默窗口；
-   其他 5xx / 网络错误保持可重试并保留 ERROR 收尾；2xx 复位。
-
-不依赖外网 / LGTM：中继侧用 TestClient + 依赖覆盖，worker 侧用注入的假 post。
-"""
 import logging
 
 import pytest
@@ -19,12 +8,10 @@ from starlette.testclient import TestClient
 _LOG = "devops-bot"
 
 
-# ===== 1. 主控中继禁用态标记 =====
 
 def _relay_app(monkeypatch, target: str = ""):
     from src.domains.runtime.routes import runtime as rt
 
-    # 目标值按请求现读环境变量（模块常量已移除，见 tests/runtime/test_trace_relay_env_and_metrics.py）
     monkeypatch.setenv("OTLP_RELAY_TARGET", target)
     monkeypatch.setattr(rt, "_relay_warn_ts", 0.0, raising=True)
     app = FastAPI()
@@ -34,7 +21,6 @@ def _relay_app(monkeypatch, target: str = ""):
 
 
 def test_disabled_relay_response_carries_marker(monkeypatch, caplog):
-    """禁用中继：503 + X-Grape-Trace-Relay: disabled，body 契约不变，且只告警一次。"""
     client = TestClient(_relay_app(monkeypatch))
 
     with caplog.at_level(logging.DEBUG, logger=_LOG):
@@ -53,12 +39,11 @@ def test_disabled_relay_response_carries_marker(monkeypatch, caplog):
 
 
 def test_relay_success_response_has_no_disabled_marker(monkeypatch):
-    """正常中继（上游 200）不带禁用标记，下游分级不受影响。"""
     import http.server
     import threading
 
     class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             self.rfile.read(int(self.headers.get("content-length") or 0))
             self.send_response(200)
             self.end_headers()
@@ -79,7 +64,6 @@ def test_relay_success_response_has_no_disabled_marker(monkeypatch):
         srv.shutdown()
 
 
-# ===== 2. 访问日志分级 =====
 
 def _log_app(install):
     app = FastAPI()
@@ -115,7 +99,6 @@ def _install_middleware(app):
 
 @pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
 def test_relay_disabled_503_logs_debug(install, caplog):
-    """带禁用标记的 503 不再刷 ERROR（配置缺失是 feature-off，不是事故）。"""
     client = TestClient(_log_app(install))
     with caplog.at_level(logging.DEBUG, logger=_LOG):
         r = client.post("/api/runtime/traces")
@@ -128,7 +111,6 @@ def test_relay_disabled_503_logs_debug(install, caplog):
 
 @pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
 def test_relay_upstream_503_still_error(install, caplog):
-    """无禁用标记的 503（上游 LGTM 故障透传）仍按 ERROR，不被误抑制。"""
     client = TestClient(_log_app(install))
     with caplog.at_level(logging.DEBUG, logger=_LOG):
         r = client.post("/api/runtime/upstream")
@@ -138,10 +120,8 @@ def test_relay_upstream_503_still_error(install, caplog):
     assert errors, [(rec.levelname, rec.getMessage()) for rec in caplog.records]
 
 
-# ===== 3. worker 侧禁用识别 / 退避策略 =====
 
 def test_disabled_kind_classification():
-    """只有 503 + trace relay disabled 判为确定性禁用；其他 5xx/网络错误仍可重试。"""
     from src.kernel import otel
 
     assert otel.relay_failure_kind(503, '{"detail":"trace relay disabled"}') == "disabled"
@@ -153,17 +133,16 @@ def test_disabled_kind_classification():
 
 
 def test_backoff_grows_and_caps():
-    """禁用退避：30s 起、逐次翻倍、上限 900s；窗口内判定为抑制。"""
     from src.kernel import otel
 
     policy = otel._RelayBackoffPolicy()
     assert policy.in_window(now=1000.0) is False
 
-    assert policy.note_disabled(now=1000.0) is True     # 首次 → 允许告警
+    assert policy.note_disabled(now=1000.0) is True
     assert policy.delay == 30.0
     assert policy.in_window(now=1000.0 + 29.0) is True
 
-    assert policy.note_disabled(now=1000.0 + 30.0) is False   # 已告警过 → 静默
+    assert policy.note_disabled(now=1000.0 + 30.0) is False
     assert policy.delay == 60.0
 
     for step in range(20):
@@ -172,7 +151,6 @@ def test_backoff_grows_and_caps():
 
 
 def test_backoff_resets_on_success():
-    """中继恢复（2xx）后退避状态复位，可再次告警。"""
     from src.kernel import otel
 
     policy = otel._RelayBackoffPolicy()
@@ -183,7 +161,6 @@ def test_backoff_resets_on_success():
     assert policy.note_disabled(now=10_000.0) is True
 
 
-# ===== 4. worker 侧 exporter 分支行为 =====
 
 class _FakeResp:
     def __init__(self, status_code: int, text: str = ""):
@@ -223,7 +200,6 @@ def _exporter(posts, policy=None, sleep=None):
 
 
 def test_disabled_export_warns_once_and_suppresses(caplog):
-    """禁用态：一次 WARNING、无 ERROR；静默窗口内不再发起上报（不刷主控日志）。"""
     from src.kernel import otel
 
     policy = otel._RelayBackoffPolicy()
@@ -246,7 +222,6 @@ def test_disabled_export_warns_once_and_suppresses(caplog):
 
 
 def test_retryable_export_retries_then_errors(caplog):
-    """502：保持可重试（多次重试），最终 ERROR 不被抑制。"""
     from src.kernel import otel
     from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -264,7 +239,6 @@ def test_retryable_export_retries_then_errors(caplog):
 
 
 def test_network_error_keeps_retrying(caplog):
-    """网络错误同样按可重试处理，不进入禁用静默。"""
     from src.kernel import otel
     from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -281,7 +255,6 @@ def test_network_error_keeps_retrying(caplog):
 
 
 def test_success_export_resets_policy(caplog):
-    """2xx：SUCCESS，且此前累积的禁用退避状态复位。"""
     from src.kernel import otel
     from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -299,7 +272,6 @@ def test_success_export_resets_policy(caplog):
 
 
 def test_exporter_posts_otlp_protobuf_with_bearer():
-    """上报走 OTLP/HTTP protobuf + 既有 Bearer 头（主控中继契约不变）。"""
     from src.kernel import otel
 
     exp, calls = _exporter([_FakeResp(200, "")])

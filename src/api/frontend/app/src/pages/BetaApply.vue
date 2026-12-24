@@ -20,9 +20,7 @@
         <div class="beta__code-row">
           <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')"
                  :disabled="verifyLocked" />
-          <!-- Issue #6300 A 档：用我的渠道账号验证——走一次 OAuth 只取身份，
-               回调后服务端签发核验凭据，页面自动填渠道与账号名并锁定。
-               按钮与邮箱验证码按钮同款小按钮（beta__code-btn），放输入框右侧。 -->
+          
           <button v-if="!verifyLocked" type="button" class="beta__code-btn"
                   :disabled="verifying || !form.fAccountType"
                   @click="startVerify">{{ t('btn_verify_short') }}</button>
@@ -44,7 +42,7 @@
         <label>{{ t('lbl_email') }} <span class="beta__req">*</span></label>
         <input v-model="form.fEmail" type="email" placeholder="user@example.com" />
       </div>
-      <!-- Issue #4481：系统邮件已配置时，申请邮箱必须先通过验证码；未配置时整块隐藏 -->
+      
       <div v-if="emailConfigured !== false" class="beta__field">
         <label>{{ t('lbl_email_code') }} <span class="beta__req">*</span></label>
         <div class="beta__code-row">
@@ -94,7 +92,7 @@
         </div>
       </div>
 
-      <!-- student branch -->
+      
       <div v-if="identity === 'student'" class="beta__branch">
         <div class="beta__field">
           <label>{{ t('lbl_education') }} <span class="beta__req">*</span></label>
@@ -138,7 +136,7 @@
         </div>
       </div>
 
-      <!-- enterprise branch -->
+      
       <div v-if="identity === 'enterprise'" class="beta__branch">
         <div class="beta__field">
           <label>{{ t('lbl_company_size') }} <span class="beta__req">*</span></label>
@@ -204,7 +202,7 @@
         </div>
       </div>
 
-      <!-- opc branch -->
+      
       <div v-if="identity === 'opc'" class="beta__branch">
         <div class="beta__field">
           <label>{{ t('lbl_occupation') }} <span class="beta__req">*</span></label>
@@ -257,7 +255,7 @@
         </div>
       </div>
 
-      <!-- other branch -->
+      
       <div v-if="identity === 'other'" class="beta__branch">
         <div class="beta__field">
           <label>{{ t('lbl_other_desc') }} <span class="beta__req">*</span></label>
@@ -340,7 +338,6 @@ import AGButton from '@/components/ui/AGButton.vue'
 
 const _FORM_KEY = 'beta_apply_form'
 
-// 选项一律存 i18n key：显示走当前语言包，提交值仍取 zh 规范文本（后端契约不变）
 const identities = [
   { type: 'student', icon: '🎓', key: 'id_student', descKey: 'id_student_desc' },
   { type: 'enterprise', icon: '🏢', key: 'id_enterprise', descKey: 'id_enterprise_desc' },
@@ -382,9 +379,6 @@ const otherUseCaseOpts = [
   'opt_other',
 ]
 
-// 登录渠道目录（/auth/providers）：内测申请的「平台」不再写死 gitcode/github，
-// 选项 = 运行时登录渠道（含 gitee / 华为 等纯登录渠道），名字用目录 name。
-// 目录不可用时 = 空列表（不写死双平台兜底；与引导页 T4 同口径），submit 前要求已选
 const platformOptions = ref([])
 
 const form = reactive({
@@ -398,8 +392,6 @@ const form = reactive({
 })
 const identity = ref('')
 
-// Issue #5297：账号存在性探测状态（'' 未探测 / checking / found / not_found / unknown）。
-// 仅 not_found 禁用「申请」；unknown（超时/429/无匿名端点，如华为）fail-open 不禁用。
 const accountCheckStatus = ref('')
 const accountPlatformName = computed(() => {
   const hit = platformOptions.value.find((p) => p.provider === form.fAccountType)
@@ -409,22 +401,15 @@ let accountCheckTimer = null
 let accountCheckSeq = 0
 let accountCheckAbort = null
 
-// Issue #4481：邮箱验证码（系统邮件已配置时提交前必须先验；未配置时整块隐藏）。
-// emailConfigured=null 表示尚未取到：验证码框照常展示，但**不在前端拦截**——
-// 是否必需由后端按实际邮件配置判定（缺码回 400 CODE_INVALID），避免状态未取到时
-// 把用户卡在无法提交、也无法发码的死角。
 const emailConfigured = ref(null)
 const codeSending = ref(false)
 const codeCooldown = ref(0)
 const emailVerifyMessage = ref('')
-// Issue #6300 A 档：归属核验态
 const verifying = ref(false)
 const verifyLocked = ref(false)
 const verifyToken = ref('')
-// B 档多绑定时保持手填（不替用户猜），不引入未渲染的选择状态
 let codeTimer = null
 
-// 语言包：zh 永远装载（提供提交用规范文本），当前语言用于显示
 const ready = ref(false)
 const pack = ref({})
 const zhPack = ref({})
@@ -476,7 +461,6 @@ function showToast(msg) {
   setTimeout(() => (toastMsg.value = ''), 3000)
 }
 
-// Issue #205 parity: persist to sessionStorage on every input/change
 function collectFormData() {
   return {
     fAccountType: form.fAccountType,
@@ -513,42 +497,32 @@ function saveForm() {
   try {
     sessionStorage.setItem(_FORM_KEY, JSON.stringify(collectFormData()))
   } catch (e) {
-    /* ignore */
   }
 }
 watch([form, identity, radio, other, checks], () => saveForm(), { deep: true })
 
-// Issue #205 parity: restore from sessionStorage, then URL params override platform/username
 async function loadPlatformOptions() {
   try {
     const r = await fetch('/api/auth/providers')
     if (!r.ok) return
     const d = await r.json()
-    // Issue #4481：与登录渠道同源判定「系统邮件是否可用」，决定是否要求申请邮箱验证码
     if (d && typeof d.email_configured === 'boolean') emailConfigured.value = d.email_configured
     const list = (d && d.providers) || []
-    // Issue #5297：只列已配置渠道（configured=true），未配置渠道不可选；保持服务端展示序
     const opts = list
       .filter((p) => p && p.provider && p.configured !== false)
       .map((p) => ({ provider: p.provider, name: p.name || p.provider }))
     if (opts.length) {
       platformOptions.value = opts
-      // 当前值不在目录里（例如目录新增/移除）→ 落到第一个渠道，避免提交一个不存在的平台
       if (!opts.some((p) => p.provider === form.fAccountType)) form.fAccountType = opts[0].provider
     }
   } catch (e) {
-    /* 目录不可用：保留兜底两项，不阻断申请 */
   }
 }
 
-// Issue #5297 探测契约常量：与老壳 shell/js/app.js 的 _BA_ACCOUNT_CHECK_* 同名同值。
-// 两套前端运行时不同（Vue ESM / 老壳 IIFE）无法共享模块，靠同名常量 + 契约测试锁死。
 const ACCOUNT_CHECK_DEBOUNCE_MS = 600
 const ACCOUNT_CHECK_TIMEOUT_MS = 5000
 const ACCOUNT_CHECK_ENDPOINT = '/api/settings/beta-apply/check-account'
 
-// 防抖后调匿名探测端点；返回三态（found / not_found / unknown）。
-// 探测失败/网络异常一律按 unknown 处理（fail-open），不阻断申请。
 function scheduleAccountCheck() {
   if (accountCheckTimer) clearTimeout(accountCheckTimer)
   if (accountCheckAbort) { accountCheckAbort.abort(); accountCheckAbort = null }
@@ -561,7 +535,6 @@ function scheduleAccountCheck() {
   }
   accountCheckStatus.value = 'checking'
   accountCheckTimer = setTimeout(() => {
-    // 网络挂起兜底：5s 未返回即 abort 并按 unknown 放行，避免 checking 永久禁用按钮。
     const controller = new AbortController()
     accountCheckAbort = controller
     const abortTimer = setTimeout(() => controller.abort(), ACCOUNT_CHECK_TIMEOUT_MS)
@@ -625,56 +598,44 @@ onMounted(async () => {
       }
     }
   } catch (e) {
-    /* ignore */
   }
-  // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
-  // 登录态 token 取主应用同源共享的 localStorage('token')，以 Bearer 头
-  // 同源请求；未登录无 token → 401 → 静默降级手填路径（与匿名语义一致）。
   async function _verifiedIdentities() {
     let token = ''
-    try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式 */ }
+    try { token = localStorage.getItem('token') || '' } catch (e) {  }
     return fetch('/api/auth/beta-apply/verified-identities', {
       headers: token ? { 'Authorization': 'Bearer ' + token } : {},
     })
   }
   const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
-  // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
   const vTok = params.get('verify_token')
   if (vTok) {
     pendingVerifyLogin.value = params.get('verify_login') || ''
     consumeVerifyToken(vTok, params.get('verify_provider') || platform || '')
-    return   // 凭据路径短路：不再读 prefill/登录预填（互斥）
+    return
   }
-  // Issue #6300 B 档：浏览器已有平台登录态 → 取该账号已绑定身份自动带入
-  // （只在有登录态时成功；匿名/未登录静默跳过=手填路径）。
   try {
     const r = await _verifiedIdentities()
     if (r.ok) {
       const d = await r.json()
       const items = (d && d.identities) || []
       if (items.length === 1) {
-        // 单一绑定：自动带入并锁定（多绑定不猜——保持手填，用户自己选）
         form.fAccountType = items[0].provider
         form.fAccountName = items[0].username
         verifyLocked.value = true
-        // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
         verifyToken.value = ''
       }
     }
-  } catch (e) { /* 未登录/接口异常：静默走手填 */ }
+  } catch (e) {  }
   const prefillTicket = params.get('prefill_ticket')
   if (platform) form.fAccountType = platform
-  // #3054 加固后用户名不再走 URL（XSS 面）；白名单拦截时服务端签发一次性
-  // 票据，这里凭票换 platform/username 恢复自动填充（单次消费、10 分钟 TTL，
-  // 失败静默降级为手动填写）。
   if (prefillTicket) {
     try {
       const resp = await fetch('/api/auth/beta-apply/prefill?ticket=' + encodeURIComponent(prefillTicket))
       const d = resp.ok ? await resp.json() : null
       if (d && d.platform) form.fAccountType = d.platform
       if (d && d.username) form.fAccountName = d.username
-    } catch (e) { /* 票据无效/过期：手动填写 */ }
+    } catch (e) {  }
   }
 })
 
@@ -695,14 +656,12 @@ function startCooldown(sec) {
   }, 1000)
 }
 
-// 提交失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
 const _SUBMIT_ERROR_KEYS = {
   REASON_REQUIRED: 'err_reason',
   BETA_APPLY_USERNAME_NOT_FOUND: 'err_username_not_found',
   CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
 }
 
-// 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
 const _CODE_ERROR_KEYS = {
   EMAIL_INVALID: 'err_code_email_invalid',
   RATE_LIMITED: 'err_code_rate_limited',
@@ -712,8 +671,6 @@ const _CODE_ERROR_KEYS = {
   CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
 }
 
-// Issue #4481：申请邮箱发码。未配置系统邮件时后端回 email_configured=false，
-// 前端就地收起验证码要求并提示「可直接提交」，不再要求用户等一封永远不会来的信。
 function sendEmailCode() {
   const email = form.fEmail.trim()
   if (!email) return showToast(t('err_email'))
@@ -738,7 +695,6 @@ function sendEmailCode() {
         showToast(data.message || t('code_sent'))
         return
       }
-      // 错误文案同样走 i18n：error_code → key，未登记的码才回落后端 message（中文）
       const code = (data && data.detail && data.detail.error_code) || ''
       const key = _CODE_ERROR_KEYS[code]
       const msg = (key && t(key)) || (data && data.detail && data.detail.message) || t('err_send_code')
@@ -785,12 +741,8 @@ function buildSurveyData() {
   return null
 }
 
-// Issue #6300 A 档：「用我的渠道账号验证」——弹窗走 OAuth（mode=verify，
-// 只取身份不建号不落会话）；回调重定向回本页并带 verify_token 参数。
 function startVerify() {
   verifying.value = true
-  // 当前页跳转（非弹窗）：授权完成后回调 302 回本页带 verify_token，
-  // onMounted 读取并锁定——弹窗模式需要 postMessage 协议，申请页不做。
   fetch('/api/auth/login/' + encodeURIComponent(form.fAccountType) + '?mode=verify', {
     headers: { 'Content-Type': 'application/json' },
   })
@@ -808,7 +760,6 @@ function startVerify() {
     })
 }
 
-// 回调带凭据回页：验签前的本地消费——锁定渠道与账号名（提交时随表单带凭据）。
 function consumeVerifyToken(tok, provider) {
   verifyToken.value = tok
   if (provider) form.fAccountType = provider
@@ -816,26 +767,21 @@ function consumeVerifyToken(tok, provider) {
   verifyLocked.value = true
 }
 
-// OAuth 回调把 login 放进 URL hash（#6300 由服务端 redirect 的
-// verify_login 参数携带，与 token 一起）——与 prefill 同读法。
 let pendingVerifyLogin = ref('')
 
 function submitForm() {
   const accountName = form.fAccountName.trim()
   const email = form.fEmail.trim()
   if (!accountName) return showToast(t('err_username'))
-  // Issue #5297：探测明确判定账号不存在时不允许提交（服务端另有同口径闸兜底）
   if (accountCheckStatus.value === 'not_found') return showToast(t('err_username_not_found'))
   if (!email) return showToast(t('err_email'))
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showToast(t('err_email_format'))
-  // 确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定（后端缺码回 400）
   if (emailConfigured.value === true && !form.fEmailCode.trim()) {
     return showToast(t('err_email_code'))
   }
   if (!identity.value) return showToast(t('err_identity'))
   const surveyData = buildSurveyData()
   if (!surveyData) return showToast(t('err_required'))
-  // Issue #4961：申请理由必填——空/纯空格在发请求前拦截；草稿恢复路径同样走这里，不豁免
   if (!form.fReason.trim()) return showToast(t('err_reason'))
 
   submitting.value = true
@@ -848,8 +794,6 @@ function submitForm() {
     phone: form.fPhone.trim(),
     reason: form.fReason.trim(),
     surveyData,
-    // Issue #6300：归属核验凭据（A 档签发）；B 档登录预填标记为空 token
-    // 但 verified 判定在服务端按提交账号与登录预填一致性处理。
     verifyToken: verifyToken.value || '',
   }
   fetch('/api/settings/beta-apply/submit', {
@@ -868,7 +812,6 @@ function submitForm() {
         try {
           sessionStorage.removeItem(_FORM_KEY)
         } catch (e) {
-          /* ignore */
         }
         success.value = true
         const timer = setInterval(() => {
@@ -882,7 +825,6 @@ function submitForm() {
         showToast(d.error)
         submitting.value = false
       } else if (d.detail) {
-        // Issue #4961：稳定 error_code 优先映射 i18n key（英文界面不吃后端中文 message）
         const _key = _SUBMIT_ERROR_KEYS[d.detail.error_code]
         showToast((_key && t(_key)) || d.detail.message || t('err_submit'))
         submitting.value = false
@@ -899,7 +841,6 @@ function submitForm() {
 </script>
 
 <style scoped>
-/* Liquid Glass twin of the legacy beta-apply page: same structure, token-driven. */
 .beta {
   min-height: 100vh;
   background: var(--c-bg);

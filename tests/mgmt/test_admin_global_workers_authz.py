@@ -1,30 +1,3 @@
-"""Admin 全局 Worker / Provider 管理端点的 401/403/越权 404 用例。
-
-背景（独立测试审查指出的覆盖缺口）：publish/scan/check/kill/redrive/validate_cred/
-reissue/revoke/provider create/update/delete 的既有测试全部用 ``admin=`` 直传或
-``app.dependency_overrides[require_admin]`` 旁路鉴权，**没有一个真实权限失败用例**；
-跨账号 404 只覆盖 kill 与 runtime task 族。
-
-本文件刻意不 override 任何依赖，直接打真实 FastAPI app：
-- 401：不带 ``Authorization`` → 真实 ``require_admin`` 抛 NOT_LOGGED_IN；
-- 403：普通用户 JWT（真实 grape_accounts 行）→ 真实 ``require_admin`` 抛 Admin only；
-- 管理员：真实 admin_accounts 行 + ``role=admin`` JWT → 2xx 或既有业务错误码
-  （不得是 401/403）；
-- 跨账号 404：管理员访问 user scope 凭据名下的 Provider → PROVIDER_NOT_FOUND
-  （不泄露存在性，也不落到 403）。
-
-错误体形状（与现有 API 约定一致，逐条断言）：
-- 401：``{"detail": {"code": 401, "error_code": "NOT_LOGGED_IN", "message": ...}}``
-- 403：``{"detail": {"code": 403, "message": "Admin only"}}``
-  （管理端 require_admin 的历史 403 形状不带 error_code；本文件按现状断言）
-- 业务错误：``{"detail": {"code": <http_status|error_code>, "error_code": ..., ...}}``
-- 404：``{"detail": {"code": 404, "error_code": "PROVIDER_NOT_FOUND", ...}}``
-
-为什么 validate_cred 用 mgmt 入口 app：``/api/devbox/*`` 路由只挂在四进程 mgmt 入口
-（``src.api.grape_server``），legacy 单进程入口 ``src.api.main`` 不挂载它（main 里
-``include_router`` 列表没有 devbox；契约里该组由 openapi 合并渲染，所以只看
-``app.openapi()`` 会误判）。两个 app 都使用真实依赖，没有任何 override。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -73,7 +46,6 @@ REVOKE_CRED = 991402
 ADMIN_PREFIX = "/api/admin"
 
 
-# ---------------------------------------------------------------- DB seeding
 
 def _cleanup():
     with cursor_for("mgmt", write=True) as c:
@@ -157,7 +129,6 @@ def _insert_dead_letter_job(job_id: str, pid: str) -> None:
 
 
 def _touch_online_worker() -> None:
-    """在线 Worker 心跳刷新到当前时刻（executor TTL 窗口内）。"""
     with cursor_for("runtime", write=True) as c:
         c.execute("UPDATE runtime_credentials SET last_seen_at=? WHERE id=?",
                   (datetime.now(timezone.utc).isoformat(), ONLINE_CRED))
@@ -176,19 +147,16 @@ def _seed():
     assert isinstance(user, dict), user
     user_id = str(user["id"])
 
-    # global（管理台可见）Provider + 在线 global Worker：过执行器预检，进入业务分支
     _insert_cred(ONLINE_CRED, scope="global", owner="admin", last_seen_at=NOW)
     _insert_provider(GLOBAL_PID)
     _bind_worker(GLOBAL_PID, ONLINE_CRED)
     _insert_provider(DELETE_PID)
     _insert_provider(DEVBOX_PID, platform="devbox")
 
-    # user scope 凭据名下的 Provider：管理台不可见 → 跨账号 404
     _insert_cred(HIDDEN_CRED, scope="user", owner=OWNER_NAME)
     _insert_provider(HIDDEN_PID, cred_id=HIDDEN_CRED)
     _bind_worker(HIDDEN_PID, HIDDEN_CRED)
 
-    # global active Worker 凭据（reissue / revoke 目标）
     _insert_cred(REISSUE_CRED, scope="global", owner="admin")
     _insert_cred(REVOKE_CRED, scope="global", owner="admin")
 
@@ -218,7 +186,7 @@ def auth():
         "user": {"Authorization": f"Bearer {user_token}"},
         "anon": {},
     }
-    from src.api.grape_server import app as mgmt_app  # devbox 只挂 mgmt 入口
+    from src.api.grape_server import app as mgmt_app
     clients = {"main": TestClient(app), "mgmt": TestClient(mgmt_app)}
     _touch_online_worker()
     try:
@@ -229,18 +197,11 @@ def auth():
 
 @pytest.fixture(autouse=True)
 def _fresh_online_worker(auth):
-    """每个用例前刷新执行器心跳：模块级 fixture 的 NOW 不能跨过心跳 TTL。
-
-    用例矩阵里 scan/check/kill 的「管理员」态要过执行器预检，若模块整体耗时超过
-    ``WORKER_HEARTBEAT_SEC``（默认 120s），预检会退化成 409，造成与实现无关的抖动。
-    """
     _touch_online_worker()
 
 
-# ---------------------------------------------------------------- case matrix
 
 def _endpoint_specs():
-    """(name, client_key, method, path, json_body)：每个端点的管理员可执行请求。"""
     dst = f"{ADMIN_PREFIX}/global-workers"
     dbx = f"{ADMIN_PREFIX}/sandbox-providers"
     return [
@@ -282,7 +243,6 @@ def _build_cases():
 
 CASES = _build_cases()
 
-# 管理员态期望：2xx（ADMIN_OK）或该端点既有的业务错误码（ADMIN_BIZ）。
 ADMIN_OK = {
     "publish": {200},
     "disable": {200},
@@ -300,7 +260,6 @@ ADMIN_OK = {
     "provider_delete": {200},
 }
 
-# 业务错误码态：status -> 期望 error_code（None = 端点只保证业务码，不锁定具体码）。
 ADMIN_BIZ = {
     "scan": {409: "NO_SCAN_EXECUTOR"},
     "check": {409: "NO_PROBE_EXECUTOR"},
@@ -323,7 +282,6 @@ def _detail(resp):
 
 
 def _assert_admin_body(name, resp):
-    """管理员态的业务响应断言（证明请求真的穿过了鉴权进了业务分支）。"""
     body = resp.json()
     detail = _detail(resp)
     if name == "publish":
@@ -359,7 +317,6 @@ def _assert_admin_body(name, resp):
 
 @pytest.mark.parametrize("case", CASES, ids=[f"{c['name']}-{c['role']}" for c in CASES])
 def test_endpoint_authz_matrix(auth, case):
-    """端点 × 三态：未认证 401 / 非管理员 403 / 管理员 2xx(或业务码)。"""
     resp = _request(auth, case, auth[case["role"]])
 
     if case["role"] == "anon":
@@ -374,7 +331,6 @@ def test_endpoint_authz_matrix(auth, case):
         assert resp.status_code == 403, f"{case['name']} user -> {resp.status_code}: {resp.text}"
         detail = _detail(resp)
         assert detail.get("code") == 403, detail
-        # 管理端 403 的既有形状：只有 code + message（无 error_code）。
         assert "error_code" not in detail, detail
         if case["name"] == "validate_cred":
             assert "管理员" in str(detail.get("message") or ""), detail
@@ -394,7 +350,6 @@ def test_endpoint_authz_matrix(auth, case):
         expect_code = biz[resp.status_code]
         if expect_code:
             assert detail.get("error_code") == expect_code, detail
-        # 执行器预检错误把 string 码放在 detail.code；普通 HTTPException 放数字状态。
         assert detail.get("code") in (resp.status_code, expect_code), detail
         if case["name"] == "validate_cred":
             _assert_admin_body(case["name"], resp)
@@ -402,12 +357,11 @@ def test_endpoint_authz_matrix(auth, case):
         _assert_admin_body(case["name"], resp)
     if case["name"] == "provider_create":
         created = str(resp.json().get("provider_id") or "")
-        assert len(created) == 36, resp.text  # UUIDv7（new_row_uid）
+        assert len(created) == 36, resp.text
         with cursor_for("mgmt", write=True) as c:
             c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE id=?", (created,))
 
 
-# ------------------------------------------------------- 跨账号 404（不泄露）
 
 CROSS_ACCOUNT = [
     ("publish", "POST",
@@ -454,7 +408,6 @@ def test_dead_letter_detail_visible_provider_ok(auth):
 @pytest.mark.parametrize("name,method,path,body", CROSS_ACCOUNT,
                          ids=[c[0] for c in CROSS_ACCOUNT])
 def test_cross_account_provider_is_404(auth, name, method, path, body):
-    """user scope 凭据名下的 Provider：管理台操作 → 404，不泄露存在性、不落 403。"""
     resp = auth["clients"]["main"].request(method, path, json=body, headers=auth["admin"])
     assert resp.status_code != 403, f"{name} 不得以 403 泄露归属: {resp.text}"
     assert resp.status_code == 404, f"{name} expected 404: {resp.status_code} {resp.text}"
@@ -464,12 +417,6 @@ def test_cross_account_provider_is_404(auth, name, method, path, body):
 
 
 def test_cross_account_redrive_is_404(auth):
-    """redrive 的 job 归属同样不得跨 user scope Provider。
-
-    归属闸已前置：``admin_redrive_job`` 先解析 job 的 Provider，再走
-    ``_require_global_provider`` 三态判定；不可见一律按 404 JOB_NOT_FOUND 处理，
-    不泄露跨账号 job 的存在性。
-    """
     method, path = CROSS_ACCOUNT_REDRIVE
     resp = auth["clients"]["main"].request(method, path, json=None, headers=auth["admin"])
     assert resp.status_code != 200, ("跨账号 redrive 不得成功: " + resp.text)

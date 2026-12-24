@@ -1,19 +1,3 @@
-"""A14：已发布契约（contracts/released/2.3.0.json）的兼容性看护（2026-12-23）。
-
-评审 A14 的三类已发布 operation，本文件把它们钉成可执行断言（只读契约制品 /
-OpenAPI / 共享提交流程，不触库）：
-
-1. ``settings_sandbox_provider_scan_templates`` / ``settings_sandbox_template_check``
-   —— 已发布语义 = HTTP 200 + 既有字段。异步化只能是 additive；**不得 202**；
-   无在线 Worker 不得 409（软提交返回 queued）；**409 仅保留给能力不匹配**
-   （``NO_MATCHING_CAPABILITY``，稳定 error_code，不可执行，不重试）。
-2. ``devbox_credentials_auto_create`` —— 已发布 200（不 202）；
-   ``templates_detected`` 保留且 OpenAPI 类型仍是 integer（值 0），标 deprecated。
-3. ``runtime_task_cancel`` / ``runtime_task_converge_event`` —— 兼容期保持 2.3.0
-   已发布 200 语义（跨账号不新增 404 分支），任务行不存在仍为 404。
-
-管理台内部入口（``/api/admin/...``）保留 409/202，属于另一层契约，不在此文件断言。
-"""
 from __future__ import annotations
 
 import json
@@ -26,7 +10,6 @@ import pytest
 _REPO = Path(__file__).resolve().parents[2]
 _RELEASED = _REPO / "contracts" / "released" / "2.3.0.json"
 
-#: 2.3.0 冻结快照里登记过的 operationId -> (method, path)。
 _IN_2_3_0 = {
     "settings_sandbox_provider_scan_templates":
         ("post", "/api/settings/sandbox-providers/{provider_id}/scan-templates"),
@@ -38,9 +21,6 @@ _IN_2_3_0 = {
         ("post", "/api/runtime/tasks/{task_id}/converge-event"),
 }
 
-#: A14 三类端点（含 devbox）。devbox 建凭据在 2.2.0/2.3.0 两个冻结快照里都没有——
-#: 它是 2.3.1rc1 新增、以 help/api 基线（200）为出厂口径，因此「已发布 = 200」，
-#: 任何 202 都是相对已发布基线的 break。路径/方法以现行契约为准。
 _PUBLISHED = {
     **_IN_2_3_0,
     "devbox_credentials_auto_create":
@@ -58,7 +38,6 @@ def _released_ops() -> dict[str, tuple[str, str]]:
     return out
 
 
-# ── 已发布索引：operation 身份（id/方法/路径）──────────────────────────────
 def test_released_2_3_0_index_pins_the_published_operations():
     data = json.loads(_RELEASED.read_text(encoding="utf-8"))
     assert str(data.get("version", "")).startswith("2.3"), "快照版本不符"
@@ -70,11 +49,6 @@ def test_released_2_3_0_index_pins_the_published_operations():
 
 
 def test_devbox_operation_contract_is_the_checked_in_baseline_not_a_snapshot():
-    """devbox 建凭据不在任何冻结快照里：其「已发布」口径 = help/api 基线的 200。
-
-    这条断言把口径固定下来：若日后有人把该端点登记进 released 快照，或把基线改成
-    202，必须显式更新本测试与设计文档 §10.22.12，不能静默变更。
-    """
     for snap in sorted(_RELEASED.parent.glob("*.json")):
         ops = {}
         for path, item in (json.loads(snap.read_text(encoding="utf-8")).get("paths")
@@ -92,7 +66,6 @@ def test_devbox_operation_contract_is_the_checked_in_baseline_not_a_snapshot():
         "已发布基线必须是 200，不得是 202")
 
 
-# ── 现行 OpenAPI：已发布路径仍在、身份不变、状态码未被改成 202 ──────────────
 def test_live_openapi_keeps_published_operation_identity():
     from src.api.grape_server import app
 
@@ -120,7 +93,6 @@ def test_published_endpoints_stay_200_and_are_never_202():
     assert not offenders, offenders
 
 
-# ── DevBox：templates_detected 类型保持 integer + deprecated ────────────────
 def test_devbox_templates_detected_stays_integer_and_deprecated():
     from src.api.grape_server import app
 
@@ -135,12 +107,10 @@ def test_devbox_templates_detected_stays_integer_and_deprecated():
     field = props["templates_detected"]
     assert field.get("type") == "integer", "templates_detected 类型不得从 int 改掉"
     assert field.get("deprecated") is True, "deprecated 标记必须保留"
-    # 不得退化成数组（历史文档曾误写恒 []）
     assert field.get("type") != "array"
     assert "0" in (field.get("description") or ""), "弃用说明应写明过渡期恒返回 0"
 
 
-# ── 软提交：无在线 Worker = 200 形状（queued），绝不再 409 ──────────────────
 def _raise_409(error_code: str, error_group: str = ""):
     from fastapi import HTTPException
 
@@ -154,7 +124,6 @@ def _raise_409(error_code: str, error_group: str = ""):
 
 
 def test_offline_worker_soft_submit_returns_queued_not_409(monkeypatch):
-    """已发布 settings scan/check 的入口语义：无 Worker → 200 + queued（additive）。"""
     from src.domains.mgmt import job_submission, public
 
     enqueued: list = []
@@ -175,7 +144,6 @@ def test_offline_worker_soft_submit_returns_queued_not_409(monkeypatch):
 
 
 def test_capability_mismatch_keeps_409_and_enqueues_nothing(monkeypatch):
-    """409 仅用于能力不匹配：稳定 error_code 原样透出，且不建 job。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt import job_submission, public
@@ -195,7 +163,6 @@ def test_capability_mismatch_keeps_409_and_enqueues_nothing(monkeypatch):
     assert calls == [], "能力不匹配是终态不可执行，不得入队"
 
 
-# ── cancel/converge：兼容期保持已发布 200 语义 ─────────────────────────────
 def test_runtime_task_cancel_and_converge_keep_released_200_semantics(monkeypatch):
     from src.domains.runtime.routes import runtime as rr
 
@@ -226,7 +193,6 @@ def test_runtime_task_missing_row_keeps_legacy_404_shape(monkeypatch):
 
 
 def test_contract_artifacts_are_consistent_for_templates_detected():
-    """help/api 基线与壳副本对 templates_detected 的口径必须一致（int 0，不是 []）。"""
     for rel in ("help/api/openapi-baseline.json",
                 "src/api/frontend/shell/openapi.json"):
         text = (_REPO / rel).read_text(encoding="utf-8")

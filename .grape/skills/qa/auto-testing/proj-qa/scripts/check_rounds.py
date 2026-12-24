@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Count QA REJECT rounds for an issue; stop rework when the limit is reached.
-
-Usage: check_rounds.py --owner o --repo r --number 51 [--limit 2]
-Exit 0 = may rework; 3 = limit reached (must stop, go pending_review); 1 = query error.
-"""
 import argparse
 import json
 import subprocess

@@ -1,16 +1,3 @@
-/*
- * Issue #4172 — 项目页交互优化源码级断言
- * （随 Issue #3941「只看已托管」勾选框方案落地后同步改写：
- *   范围切换按钮已由 hosted-only checkbox 取代，空态改为引导取消勾选。）
- *
- * 覆盖：
- *   1. 右侧操作区顺序：刷新 → 只看已托管勾选框 → 搜索 → 新建项目
- *   2. 勾选框以 v-model 绑定 onlyHosted，且点击即时生效（无切换按钮残留）
- *   3. 勾选/搜索共用 resetPage 重置分页
- *   4. 无托管仓库空态引导「取消勾选」而非已删除的「全部仓库」按钮
- *   5. 空态三态判定：仅无已托管且有未托管候选时引导，搜索/平台零结果走通用空态
- *   6. zh/en locale 文案同步（勾选语义 tooltip + 单段空态文案）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

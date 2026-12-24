@@ -1,16 +1,15 @@
 <template>
   <div class="dbv">
-    <!-- Issue #7037：进入仓库后的托管不完整提示——列表信标进入干活语境不可见，
-         同一 i18n 键与同一跳转（设置页该仓「仓库接入」）。 -->
+    
     <div v-if="credHintVisible" class="dbv-credhint">
       <span>{{ hostHintText() }}</span>
       <a @click="openRepoAccessFromWorkspace">{{ G.I18N.t('settings.host.repo_access_title') }}</a>
     </div>
-    <!-- ═══ 加载/错误态 ═══ -->
+    
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
-    <!-- ═══ 创建新场景模式 ═══ -->
+    
     <template v-else-if="mode === 'create'">
       <AGBreadcrumb :items="createCrumbs" />
       <div class="cd dbv-headcard">
@@ -48,7 +47,7 @@
         <div class="dbv-sechead">
           <h2>{{ t('execution_flow') }}</h2>
         </div>
-        <!-- Issue #3508：健康查询失败兜底——可读错误 + 重试，不白屏 -->
+        
         <div v-if="sceneEngineHealth.error" class="dbv-enghealth-err">
           ⚠️ {{ sceneEngineHealth.error }}
           <a @click="retrySceneEngineHealth">{{ t('retry') }}</a>
@@ -103,7 +102,7 @@
                 <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                 <template v-if="node.enabled !== false">
                   <div v-html="engineBadgeHtml(node)"></div>
-                  <!-- Issue #3508：引擎健康双指标（健康分 / 物理可达性 + 可读原因） -->
+                  
                   <div v-html="engineHealthChipHtml(node)"></div>
                   <button class="ap-nd-engbtn" @click.stop="openEngineModal(node.id)">
                     {{ t('select_engine') }}
@@ -116,7 +115,7 @@
           </template>
         </div>
       </div>
-      <!-- PR 订阅 -->
+      
       <div class="det-card-wrap dbv-prsub">
         <div style="flex: 1; min-width: 0">
           <div class="dbv-prsub-t">PR 订阅</div>
@@ -129,7 +128,7 @@
           ><span class="dbv-knob"></span
         ></span>
       </div>
-      <!-- 高级选项 -->
+      
       <div class="det-card-wrap">
         <div class="dbv-sechead">
           <h2>{{ t('advanced_options') }}</h2>
@@ -256,13 +255,13 @@
       </div>
     </template>
 
-    <!-- ═══ 场景详情页 ═══ -->
+    
     <template v-else-if="mode === 'detail'">
       <div v-if="detailError" class="error">{{ detailError }}</div>
       <TinyLoadingTip v-else-if="!detail" :text="t('loading')" />
       <template v-else>
         <AGBreadcrumb :items="detailCrumbs" />
-        <!-- 名称/描述卡片（内联编辑） -->
+        
         <div class="cd dbv-headcard">
           <div class="dbv-headrow">
             <div class="dbv-scene-icon">{{ detailIcon }}</div>
@@ -343,7 +342,7 @@
             </button>
           </div>
         </div>
-        <!-- 执行流程 -->
+        
         <div class="det-card-wrap">
           <div class="dbv-sechead">
             <h2>{{ t('execution_flow') }}</h2>
@@ -366,7 +365,7 @@
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
               :key="node.id + '-' + i"
             >
-              <!-- off 判定用 === false：老场景 nodes 无 enabled 字段（null=启用），!node.enabled 会误判成全灰 -->
+              
               <div
                 :class="[
                   'ap-nd',
@@ -412,7 +411,7 @@
                 <div class="ap-nd-hr"></div>
                 <div class="ap-nd-skillbox">
                   <div class="ap-nd-lbl">{{ t('label_skill') }}</div>
-                  <!-- enabled=null（老场景未存该字段）视为启用，与 off 判定一致 -->
+                  
                   <template v-if="node.enabled !== false">
                     <button
                       v-if="flowEditing"
@@ -438,7 +437,7 @@
                     flowEditing ? t('agent_disabled') : 'none'
                   }}</span>
                 </div>
-                <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
+                
                 <div class="ap-nd-plugbox">
                   <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
                   <template v-if="node.enabled !== false">
@@ -483,9 +482,9 @@
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                   <template v-if="node.enabled !== false">
-                    <!-- 已选引擎数量/命中徽章（基础功能，保留） -->
+                    
                     <div v-html="engineBadgeHtml(node)"></div>
-                    <!-- 健康分/可达性芯片已按用户要求移除（太丑），健康去「引擎」页看 -->
+                    
                     <button
                       v-if="flowEditing"
                       class="ap-nd-engbtn"
@@ -509,7 +508,7 @@
             </div>
           </div>
         </div>
-        <!-- PR 订阅 -->
+        
         <div class="det-card-wrap dbv-prsub">
           <div style="flex: 1; min-width: 0">
             <div class="dbv-prsub-t">PR 订阅</div>
@@ -522,7 +521,7 @@
             ><span class="dbv-knob"></span
           ></span>
         </div>
-        <!-- 高级选项 -->
+        
         <div class="det-card-wrap">
           <div class="dbv-sechead">
             <h2>{{ t('advanced_options') }}</h2>
@@ -677,7 +676,7 @@
             <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ {{ t('linked_repo_add') }}</button>
           </div>
         </div>
-        <!-- 相关流水线 -->
+        
         <div class="det-card-wrap">
           <div class="dbv-sechead">
             <h2>{{ t('related_pipeline') }}</h2>
@@ -787,19 +786,19 @@
       </template>
     </template>
 
-    <!-- ═══ 场景中心主页 ═══ -->
+    
     <template v-else>
       <Teleport to="#wbLoopHeader">
         <button type="button" class="ap-btn wb-loop-create" @click="enterCreateMode()">+ {{ t('add_scene') }}</button>
       </Teleport>
-      <!-- host banner -->
+      
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
         <button @click="hostBanner.action === 'rebind' ? rebindCredential() : repairHost()">
           {{ hostBanner.btn }}
         </button>
       </div>
-      <!-- Hero -->
+      
       <div class="ap-hero">
         <div class="ap-hero-row">
           <div class="ap-hero-icon">■</div>
@@ -844,7 +843,7 @@
           </div>
         </div>
       </div>
-      <!-- 场景中心介绍 -->
+      
       <div class="apple-card dbv-marketcard">
         <div class="dbv-marketrow">
           <div class="dbv-loop-icon" aria-hidden="true">
@@ -860,7 +859,7 @@
           </button>
         </div>
       </div>
-      <!-- 场景列表 -->
+      
       <div class="dbv-scenecard wb-loop-scenes">
           <div class="cd-h dbv-scenehead">
             <div class="dbv-scenehead-left">
@@ -948,7 +947,7 @@
                 </button>
               </div>
               <p v-if="s.description" class="wb-loop-desc" :title="s.description">{{ s.description }}</p>
-              <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
+              
               <div class="wb-loop-ring" v-html="loopRingHtmlById[s.id]"></div>
               <div class="wb-loop-foot">
                 <div
@@ -1077,7 +1076,7 @@
               >
             </div>
           </div>
-          <!-- 场景分页：卡片 / 表格共用同一服务端分页口径 -->
+          
           <div
             v-if="scenePagerVisible"
             class="tiny-pager tiny-pager__number"
@@ -1164,7 +1163,7 @@
             </div>
           </div>
         </div>
-      <!-- 空场景 -->
+      
       <template v-if="!scenes.length">
         <EmptyState
           class="dbv-emp"
@@ -1180,7 +1179,7 @@
       </template>
     </template>
 
-    <!-- ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版：结构细线 + 字距 + 单一强调色） ═══ -->
+    
     <div v-if="skillPanel.open" class="rtv-modal-ov" @click.self="closeSkillModal()">
       <div class="dbv-skillmodal">
         <div class="skm-head">
@@ -1222,8 +1221,7 @@
 
         <div v-if="skillPanel.mode === 'skills'" class="skm-well">
           <div class="skm-list">
-            <!-- Issue #6525 终版口径（2026-12-10）：「不绑定技能」与「自定义 Soul」
-                 合并为一个选项；点击后弹窗内容区原地变输入框（可编辑可拖高）。 -->
+            
             <button
               type="button"
               class="skm-row skm-row--soul"
@@ -1291,7 +1289,7 @@
       </div>
     </div>
 
-    <!-- ═══ Issue #5461：插件选择弹窗（对标技能弹窗：分组 + 搜索 + 确定才落草稿） ═══ -->
+    
     <div v-if="pluginPanel.open" class="rtv-modal-ov" @click.self="closePluginModal()">
       <div class="dbv-skillmodal">
         <div class="skm-head">
@@ -1368,7 +1366,7 @@
       </div>
     </div>
 
-    <!-- 个人插件绑定二次确认（Issue #5461） -->
+    
     <div v-if="pluginConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalPlugin()">
       <div class="dbv-copymodal">
         <h3>{{ t('dv2.plugin_user_confirm_title') }}</h3>
@@ -1382,7 +1380,7 @@
       </div>
     </div>
 
-    <!-- ═══ 引擎选择弹窗 ═══ -->
+    
     <div v-if="engineModal.open" class="rtv-modal-ov" @click.self="closeEngineModal()">
       <div class="dbv-engmodal">
         <h3>{{ t('select_engine') }} — {{ agentLabel(engineModal.agentType) }}</h3>
@@ -1395,7 +1393,7 @@
           </div>
         </div>
         <div v-if="engineDetachHint" v-html="engineDetachHint"></div>
-        <!-- Issue #1208：两模式 radio——切换只换内容，互不清空、互不派生（用户口径 2026-11-09） -->
+        
         <div class="dbv-engmodes">
           <label :class="{ on: engineModal.mode === 'engine' }">
             <input type="radio" value="engine" v-model="engineModal.mode" @change="onModeSwitch" />
@@ -1406,7 +1404,7 @@
             {{ t('selector_mode_tag') }}
           </label>
         </div>
-        <!-- ══ 标签模式面板 ══ -->
+        
         <div v-if="engineModal.mode === 'tag'" class="dbv-selpanel">
           <div class="dbv-selhint">{{ t('selector_tag_hint') }}</div>
           <div class="dbv-selsummary" :style="selSummaryStyle">{{ selSummaryText }}</div>
@@ -1431,7 +1429,7 @@
               >{{ t('selector_clear_tags') }} · {{ engineModal.selTags.length }}</span
             >
           </div>
-          <!-- Issue #1208 修复：标签模式下搜索框上移至「命中预览」标题上方（原在弹窗最底部） -->
+          
           <input
             v-if="engineModal.mode === 'tag'"
             v-model="engineModal.q"
@@ -1527,10 +1525,10 @@
             </div>
           </template>
         </div>
-        <!-- ══ 实例模式面板 ══ -->
+        
         <template v-else>
           <div class="dbv-selhint">{{ t('selector_engine_hint') }}</div>
-          <!-- 筛选 -->
+          
           <div class="dbv-engfilters">
             <span v-if="engModalAvailTypes.length" class="dbv-enggrp">{{ t('fgrp_type') }}</span>
             <span
@@ -1549,7 +1547,7 @@
               @click="engineModal.filterScope = engineModal.filterScope === s ? '' : s"
               >{{ (SCOPE_LABELS_ALL[s] && SCOPE_LABELS_ALL[s]()) || s }}</span
             >
-            <!-- 场景多选筛选（Issue #198 旧版口径回归：新版实例面板遗漏，用户 2026-11-18 要求补回） -->
+            
             <span v-if="engModalAvailScenes.length" class="dbv-engsep"></span>
             <div v-if="engModalAvailScenes.length" class="dbv-ddwrap">
               <span
@@ -1642,7 +1640,7 @@
                   :style="{ color: engStatusColor(e.status) }"
                 >
                   {{ engStatusLabel(e.status) }}
-                  <!-- Issue #3508：双指标健康标签（健康分 / 物理可达性） -->
+                  
                   <span
                     class="dbv-engstatus-health"
                     v-html="engineModalHealthChip(e)"
@@ -1671,10 +1669,10 @@
         </div>
       </div>
     </div>
-    <!-- 未命中原因自绘浮层（原生 title 不换行，长文本溢出——用户裁定改自绘） -->
+    
     <div v-if="reasonTip.show" class="dbv-reasontip" :style="{ left: reasonTip.x + 'px', top: reasonTip.y + 'px' }">{{ reasonTip.text }}</div>
 
-    <!-- ═══ 复制场景弹窗 ═══ -->
+    
     <div v-if="copyDlg.open" class="rtv-modal-ov" @click.self="copyDlg.open = false">
       <div class="dbv-copymodal">
         <h3>{{ t('confirm_copy_scene') }}</h3>
@@ -1688,7 +1686,7 @@
       </div>
     </div>
 
-    <!-- ═══ 删除场景确认 ═══ -->
+    
     <div v-if="deleteDlg.open" class="rtv-modal-ov" @click.self="deleteDlg.open = false">
       <div class="dbv-copymodal">
         <h3>{{ t('confirm_delete_scene') }}</h3>
@@ -1700,7 +1698,7 @@
       </div>
     </div>
 
-    <!-- ═══ 个人技能绑定二次确认（Issue #4041） ═══ -->
+    
     <div v-if="skillConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalSkill()">
       <div class="dbv-copymodal">
         <h3>{{ t('dv2.skill_user_confirm_title') }}</h3>
@@ -1719,7 +1717,7 @@
       </div>
     </div>
 
-    <!-- ═══ 未保存改动的离开确认（2026-11-19） ═══ -->
+    
     <div v-if="leaveDlg.open" class="rtv-modal-ov" @click.self="stayEditing()">
       <div class="dbv-copymodal">
         <h3>{{ t('leave_unsaved_title') }}</h3>
@@ -1733,7 +1731,7 @@
       </div>
     </div>
 
-    <!-- ═══ 密钥明文取回（#885，密码二次确认） ═══ -->
+    
     <div v-if="revealDlg.open" class="rtv-modal-ov" @click.self="closeReveal()">
       <div class="dbv-copymodal">
         <h3>查看明文：{{ revealDlg.name }}</h3>
@@ -1755,7 +1753,7 @@
       </div>
     </div>
 
-    <!-- ═══ 智能推荐规则弹窗 ═══ -->
+    
     <div v-if="recDlg.open" class="rtv-modal-ov" @click.self="recDlg.open = false">
       <div class="dbv-recmodal">
         <div class="dbv-rec-head">
@@ -1847,7 +1845,6 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
-// ═══ 常量 ═══
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD', color: '#ff2d92' },
   issue: { icon: '📋', label: 'Issue', color: 'var(--r)' },
@@ -1914,23 +1911,18 @@ const ENG_SCENE_COLORS = {
 }
 const ALL_AGENTS = ['vod', 'issue', 'coding', 'qa', 'sre']
 
-// ═══ props / 状态 ═══
 const props = defineProps({
   initialData: { type: Object, default: null },
   initialDetailId: { type: String, default: '' },
 })
 const loaded = ref(false)
 const loadError = ref('')
-// 主页
 const dashData = ref(null)
 const scenes = ref([])
-// Issue #501：场景列表分页/检索（页码与检索词以 window._sceneList* 为准，app.js loadDash 读取）
 const sceneTotal = ref(0)
 const scenePage = ref(1)
 const sceneQuery = ref('')
-// 「个人」作用域：按创建人过滤（后端 created_by 参数），条数随响应带回，切页不再额外请求
 const sceneScope = ref('all')
-// 数据刷新会重建本组件，展示形态挂 window 才能在刷新/切每页条数后保持当前卡片或表格
 const sceneView = ref(G.window._sceneView === 'table' ? 'table' : 'card')
 watch(sceneView, function (v) {
   G.window._sceneView = v
@@ -1950,7 +1942,6 @@ const PAGER_FALLBACK = {
   goto_page: '跳至页码',
   unit: '页',
 }
-// 与需求页共用 tasks.pager 文案键；语言包缺失时回退中文默认值
 function pt(key, params) {
   const full = 'tasks.pager.' + key
   const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
@@ -2057,8 +2048,6 @@ function sceneOnPageSizeChange(ev) {
   scenePage.value = 1
   reloadSceneList()
 }
-// Toggle the repo-shared pin flag of a scene. Pinned scenes sort first (is_pinned desc,
-// pinned_at desc), so the list is re-sorted locally after a successful update.
 function toggleScenePin(s) {
   if (!s || !s.id || !dashOwner.value || !dashName.value) return
   const next = !(s.is_pinned || 0)
@@ -2083,7 +2072,6 @@ function toggleScenePin(s) {
     })
 }
 function reloadSceneList() {
-  // 与 app.js 的局部重载契约对接：切走页面时不得把用户拉回 dash
   if (typeof G.window._sceneReload === 'function' && G.window._currentView === 'dash') {
     G.window._sceneReload()
   } else if (G.window._currentView === 'dash') {
@@ -2091,18 +2079,15 @@ function reloadSceneList() {
   }
 }
 const scenePipelines = ref({})
-// 场景维度的需求量与闭环率：由仓库需求全量列表按 scene_id 聚合
 const loopStats = ref({})
 let loopStatsReq = 0
 const dashOwner = ref('')
 const dashName = ref('')
-// 同名仓跨平台隔离：仓库级 GET/PUT 统一带上当前仓库的平台，后端据此精确落到那一行
 function dashProviderQuery() {
   let _rk = ''
   try {
     _rk = (currentRepo() || {}).repoKey || ''
   } catch (e) {
-    /* ignore */
   }
   const _p = providerFromRepoKey(_rk)
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
@@ -2170,44 +2155,32 @@ async function loadVcsRole(owner, name) {
   }
 }
 const metrics = ref({})
-// 模式：'list' | 'create' | 'detail'
 const mode = ref('list')
-// 详情
 const detail = ref(null)
 const detailError = ref('')
 const viewNodes = ref([])
 const agents = ref([])
 const agentEngines = ref({})
-// Issue #3508：场景引擎健康（双指标：health_score / reachability + reason），
-// 由 /scenes/{id}/engine-status 按需加载，失败可重试（不白屏）
 const sceneEngineHealth = ref({ loading: false, error: '', data: null })
-// Issue #3508：候选引擎健康（machine-health，供换绑弹窗未绑定引擎的健康标签）
 const machineHealthMap = ref({})
 const pipesLoading = ref(false)
 const scenePipes = ref([])
 const pipePage = ref(0)
 const detailPrSub = ref(false)
-// 编辑/创建共用
 const editNodes = ref([])
 const flowEditing = ref(false)
-// 创建
 const createName = ref('')
 const createDesc = ref('')
 const createIcon = ref('📦')
 const createPrSub = ref(false)
 const iconPickerOpen = ref(false)
-// 内联编辑
 const inlineEdit = ref(false)
 const inlineEditDesc = ref(false)
 const inlineName = ref('')
 const inlineDesc = ref('')
-// 高级选项
 const branches = ref([])
-// 分支列表异步加载态：列表没回来时搜索框在过滤 0 条数据，必须显式告知，
-// 否则用户会认为「搜索框没作用」（只看到下拉里一个兜底分支）。
 const branchesLoading = ref(false)
 const branchesError = ref('')
-// Issue #5137：搜索框收进下拉面板，这里只准备选项（label 带受保护标记，name 供面板内匹配）
 const branchOptions = computed(() =>
   branches.value
     .filter((br) => br && br.name)
@@ -2222,8 +2195,6 @@ const detailWorkBranch = ref('')
 const newBranchOpen = ref(false)
 const newBranchName = ref('')
 const newBranchRef = ref('main')
-// Issue #4372：分支列表变化后对账选中值，不提交已不存在的旧分支。
-// Issue #5137：搜索收进面板内部、关面板即失效，所以对账只认完整列表。
 watch(
   [branches, advWorkBranch],
   ([list, selected]) => {
@@ -2242,14 +2213,11 @@ watch(
   },
   { immediate: true }
 )
-// 点开分支下拉时，列表没回来（或上次失败）就顺手重拉，避免面板里空着
 function onBranchMenuOpen() {
   if (!branches.value.length && !branchesLoading.value) retryBranches()
 }
 const advFields = ref([])
 const cfgDetecting = ref(false)
-// 自定义配置项分页：每页 10 条，翻页放右下角
-// 每页 10 条：与配置项卡片高度匹配，超过一屏半即分页（产品定稿值）
 const ADV_PAGE_SIZE = 10
 const advPage = ref(1)
 const advPageCount = computed(() => Math.max(1, Math.ceil((advFields.value.length || 0) / ADV_PAGE_SIZE)))
@@ -2267,12 +2235,7 @@ function removeAdvField(f) {
 }
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
-// Issue #3943 复审：区分「选项已就绪但仓库确认未托管」与「选项尚未加载」，
-// 后者不得按未托管降级并弹提示（/repos/member 失败时会误伤已托管仓库）。
 const linkedRepoOptionsReady = ref(false)
-// Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
-// Issue #5137：关联仓库下拉改成与工作台左上角同款——点开才搜，按平台分组、组内关注优先，
-// 每条前面带平台图标，用户能看出这条仓库来自 GitCode / GitHub / Gitee / GitLab。
 const linkedRepoPickerOptions = computed(() => {
   const win = (typeof window !== 'undefined' && window) || {}
   const labelOf = (p) => (typeof win.platformLabel === 'function' ? win.platformLabel(p) : p || '')
@@ -2314,7 +2277,7 @@ function pickLinkedRepo(i, value) {
   if (!lr) return
   lr.repoKey = value
   loadLinkedBranches(i)
-}// 技能选择弹窗
+}
 const skillPanel = reactive({
   open: false,
   agentType: '',
@@ -2328,8 +2291,6 @@ const skillPanel = reactive({
   skills: [],
 })
 const skillPickCache = {}
-// Issue #978：下拉选择以唯一键（skill_id 优先，回退 scope:skill_name）为标识，
-// 官方/仓库/个人三档可同名，裸 skill_name 会互相覆盖显示名与勾选态
 function skillKeyOf(s) {
   return s.skill_id || (s.scope || 'official') + ':' + s.skill_name
 }
@@ -2341,7 +2302,6 @@ function skillIsSelected(s) {
     (skillPanel.nameCounts[s.skill_name] || 0) === 1
   )
 }
-// ═══ Issue #5461：场景节点插件选择弹窗 ═══
 const pluginPanel = reactive({
   open: false,
   agentType: '',
@@ -2384,34 +2344,26 @@ const pluginGroups = computed(() => {
     })
     .filter((g) => g.items.length)
 })
-// 引擎弹窗
-// 两模式弹窗同尺寸几何在 CSS .dbv-engmodal（640×min(90vh,760)），切换只换内容不跳尺寸
 const engineModal = reactive({
   open: false,
   agentType: '',
   q: '',
   filterType: '',
   filterScope: '',
-  // 场景多选筛选 + 下拉展开态（旧版 Issue #198 口径；用户 2026-11-18 要求补回）
   filterScene: [],
   sceneDd: false,
-  // Issue #1208：两模式（标签 selector / 实例 engine）——打开时按已配形态初始化，
-  // 切换互不清空、互不派生（用户口径 2026-11-09）；两侧选择只活在前端内存，
-  // 确定只写当前模式字段、另一侧按 D7 清空。
   mode: 'engine',
   selTags: [],
   collapse: { hit: false, offline: false, miss: false },
-  serverPreview: null, // 服务端权威 hit/reason map（id→{hit,reason}），失败降级本地匹配
+  serverPreview: null,
 })
 let _previewSeq = 0
 let _previewTimer = null
-// 未命中原因自绘浮层（title="" 禁用原生 tooltip）
 const reasonTip = reactive({ show: false, x: 0, y: 0, text: '' })
 function showReasonTip(ev, text) {
   if (!text) return
   reasonTip.text = text
   reasonTip.show = true
-  // 先显示再量尺寸（display:none 时 offsetWidth=0）
   requestAnimationFrame(function () {
     const w = 320
     let x = (ev && ev.clientX ? ev.clientX : 0) + 12
@@ -2429,13 +2381,9 @@ function hideReasonTip() {
   reasonTip.show = false
 }
 
-// ── Issue #1208：selector 标签模式前端纯函数（与服务端 engine_select._selector_match
-// 同语义：组内 OR + 组间 AND，D14）。#902 后服务端默认不限角色，本地降级匹配同样只认
-// 显式 role_tags；类型→展示名映射仅用于 UI 文案（标签值仍按内部名）。
 const ENG_DEFAULT_ROLES = {}
 const ENG_TYPE_LABELS = { hwcloud: 'aishell' }
 function engEngineTypeOf(e) {
-  // 云四段名子串误判修复（2026-11-12）：冒号首段整段匹配，防 opencode:hermes-… 被派 engine:hermes
   const raw = String(e.engine_type || e.name || '').toLowerCase()
   const first = raw.split(':')[0]
   const keys = ['hermes', 'opencode', 'codearts', 'codex']
@@ -2445,7 +2393,6 @@ function engEngineTypeOf(e) {
   return first || raw
 }
 function engDeriveTags(e) {
-  // scope 以 e.tags 的权威 scope: 行为准；e.scope 字段仅在无行时兜底（双写不一致时防假命中）
   const tags = (e.tags || []).slice()
   const et = engEngineTypeOf(e)
   if (et) tags.push('engine:' + et)
@@ -2477,7 +2424,6 @@ function engSelectorMatchEngine(selTags, e) {
   })
 }
 function engSelectorPreview(engines, selTags, agentType) {
-  // 命中预览分层标注：selector 排除 / 角色排除 / 健康排除 / 命中
   return (engines || []).map(function (e) {
     if (!engSelectorMatchEngine(selTags, e)) return { engine: e, hit: false, reason: 'selector' }
     const roles = e.role_tags && e.role_tags.length ? e.role_tags : ENG_DEFAULT_ROLES[engEngineTypeOf(e)] || null
@@ -2522,7 +2468,6 @@ function reasonColor(reason) {
   }[reason] || '#8e8e93'
 }
 function plainTags(e) {
-  // 展示层过滤派生冒号行（engine:/scope:/scene: 只给匹配底座消费，不进能力徽章）
   return (e.tags || []).filter(function (tg) {
     return String(tg || '').indexOf(':') < 0
   })
@@ -2573,8 +2518,6 @@ function missReasonDetail(p) {
   }
   return ''
 }
-// selector 弹窗标签组（三组：engine/scope/scene；scope 选项从派生标签推导——本机直连引擎
-// e.scope='local' 的权威行是 scope:global，按字段筛会漏；场景组按市场注册序，未登记排末尾）
 const SEL_SCOPE_LABELS = { global: t('dv2.sel_scope_global'), user: t('dv2.sel_scope_user'), repo: t('dv2.sel_scope_repo') }
 const selGroups = computed(function () {
   const vis = engModalAll.value
@@ -2636,9 +2579,7 @@ function clearSelTags() {
   engineModal.selTags = []
 }
 function onModeSwitch() {
-  // 用户口径：切换只重渲染，不清另一侧、不派生（断言见 tests/js）
 }
-// 标签变更：丢弃旧服务端命中 map（本地匹配即时反馈），250ms 防抖对齐后端
 watch(
   function () { return engineModal.selTags.slice().sort().join(',') + '|' + engineModal.mode },
   function () {
@@ -2683,7 +2624,6 @@ function selectorPreviewData() {
   }
   return engSelectorPreview(vis, selTags, engineModal.agentType)
 }
-// 搜索框只过滤展示，不影响命中计算；命中前置、组内按名称排序
 const previewShown = computed(function () {
   const q = (engineModal.q || '').toLowerCase().trim()
   const list = selectorPreviewData().slice()
@@ -2715,8 +2655,6 @@ const previewSections = computed(function () {
       .filter(function (sc) { return groups[sc] && groups[sc].length })
       .map(function (sc) { return { label: (SCOPE_LABELS_ALL[sc] && SCOPE_LABELS_ALL[sc]()) || sc, list: groups[sc] } })
   }
-  // 2026-11-18：配色从内联样式搬到 CSS 状态类（.dbv-secwrap/.dbv-sectitle/.dbv-secgroupt + sec.key），
-  // 否则暗色模式下三组命中预览仍是浅色底（用户报「没有暗夜模式」）。
   return [
     { key: 'hit', title: t('selector_preview_hit_group'), list: hits, groups: mkGroups(hits) },
     { key: 'offline', title: t('selector_preview_offline_group'), list: off, groups: mkGroups(off) },
@@ -2740,7 +2678,6 @@ const selSummaryStyle = computed(function () {
   const hitCount = preview.filter(function (p) { return p.hit }).length
   const offCount = preview.filter(function (p) { return !p.hit && (p.reason === 'offline' || p.reason === 'stale') }).length
   return {
-    // D2（PR #3058）：语义色走主题令牌（成功/警告/危险），深浅主题各自映射
     color: hitCount ? 'var(--chart-success, #15803d)'
       : offCount ? 'var(--chart-warn, #b45309)' : 'var(--c-danger, #d32f2f)',
   }
@@ -2750,18 +2687,13 @@ function closeEngineModal() {
   engineModal.open = false
 }
 const engCurIds = ref([])
-// Issue #3564：实例绑定优先级（仅引擎绑定弹窗内编辑，{engine_id: 1|5|9} 空=未配置）
 const engPriorities = ref({})
 const engineDetachHint = ref('')
-// 场景标签缓存（显示名）
 const sceneTagsCache = ref(null)
-// 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
-// Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
 const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], useFallbackAsDefault: false, loaded: false })
-// Issue #885: 密钥字段明文按需取回（密码二次确认）
 const revealDlg = reactive({
   open: false,
   field: null,
@@ -2770,13 +2702,11 @@ const revealDlg = reactive({
   busy: false,
   error: '',
 })
-// Issue #461: 场景级访问地址（详情页复制场景按钮前的地球仪，三态）
 const deployUrl = ref('')
 const deployUrlEdit = ref(false)
 const deployUrlDraft = ref('')
 let deployUrlPressTimer = null
 
-// ═══ 工具 ═══
 const API = () => G.API
 const app = () => G.app
 function t(key, vars) {
@@ -2916,7 +2846,6 @@ function esc(s) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
-// Issue #1310: 引擎显示名统一「引擎名（凭据名）」，worker-name.js 提供唯一实现
 function engineDisplayName(e) {
   const fn = G.window.engineDisplayName
   if (typeof fn === 'function') return fn(e)
@@ -2930,19 +2859,11 @@ function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
 }
 function stripRepoPrefix(rk) {
-  // 统一走 lib/repo-key.js（平台目录驱动，gitee/gitlab 前缀同样剥离）；
-  // 此前这里自留一份 `^(gitcode|github):` 实现，把壳里的通用版本遮掉了。
   return stripRepoPrefixShared(rk)
 }
-// Issue #3943: 关联仓库选择面拓展为全量可操作仓库，选项显式标注托管状态
-// （托管标识以 in_managed 为准、is_hosted 是凭据齐备的兼容字段；
-//   历史裸键的回显匹配与规范化见 lib/linked-repo.js）
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
 }
-// Issue #393fc76e9：分支接口显式携带平台（repo_key），避免同名仓被 user_repos 的
-// github: 记录带偏（托管仓被误判 → 分支只剩 main）。仅在当前仓库与查询 owner/repo
-// 一致时携带，跨仓页面不会注入错误平台。
 function repoKeyQS(repoKey) {
   const rk = String(repoKey || '').trim()
   return rk.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(rk) : ''
@@ -2957,7 +2878,6 @@ function branchQS(owner, name) {
       }
     }
   } catch (e) {
-    /* ignore */
   }
   return ''
 }
@@ -2971,7 +2891,6 @@ function resolveOwnerName(data) {
       name = cr.name
     }
   } catch (e) {
-    /* ignore */
   }
   if (!owner || !name) {
     const parts = stripRepoPrefix((data || {}).repo || '').split('/')
@@ -2993,8 +2912,6 @@ function agentDesc(tag) {
   return t('desc_' + tag)
 }
 function canToggle(tag) {
-  // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
-  // 原实现把这两个角色钉死为必选，用户无法按需去掉；后端无必选校验，放开即可。
   void tag
   return true
 }
@@ -3005,7 +2922,6 @@ const detailIcon = computed(() => {
   const s = detail.value || {}
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || (s.scope === 'official' ? '⚙' : '📦')
 })
-// Issue #4041：场景卡「个人技能·所有者」徽标（只要场景含 user 档节点即提示）
 const detailUserSkillBadge = computed(() => {
   const nodes = (detail.value && detail.value.nodes) || []
   const owners = []
@@ -3018,7 +2934,6 @@ const detailUserSkillBadge = computed(() => {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
-// Issue #5999：场景详情卡「自定义 Soul」徽标
 const detailSoulBadge = computed(() => {
   const nodes = (detail.value && detail.value.nodes) || []
   return nodes.some(function (n) {
@@ -3027,14 +2942,11 @@ const detailSoulBadge = computed(() => {
     ? t('soul_mode_soul')
     : ''
 })
-// Issue #5999：场景列表/详情技能列——存在自定义 Soul 节点时以「自定义 Soul」回显
 function sceneHasSoul(s) {
   return sceneChain(s).some(function (n) {
     return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
   })
 }
-// 配置项智能识别：读取场景各节点技能的 SKILL.md，提取自定义变量（{{VAR}} / ${VAR} / 环境变量表），
-// 按节点对应的 agent 生成配置行（值留空，作用域=该 agent），已存在的同名配置跳过。
 async function detectConfigItems() {
   if (cfgDetecting.value) return
   var sceneId = (detail.value && detail.value.id) || ''
@@ -3091,7 +3003,7 @@ async function detectConfigItems() {
     }
   } catch (e) {
     cfgDetecting.value = false
-    detectConfigItemsLocal()   // 后端不可用：回退本地正则
+    detectConfigItemsLocal()
     return
   }
   cfgDetecting.value = false
@@ -3103,7 +3015,7 @@ function goCredentials() {
       G.app.nav('account', 'credentials')
       return
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
   window.location.hash = '#account-credentials'
 }
 
@@ -3127,7 +3039,6 @@ function detectConfigItemsLocal() {
   function collect(text, agent) {
     if (!text) return
     var descMap = {}
-    // 环境变量表：| `NAME` | 说明 | 用法 |
     var rowRe = /\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\|\s*([^|\n]{2,80}?)\s*\|/g
     var rm
     while ((rm = rowRe.exec(text)) !== null) {
@@ -3135,7 +3046,6 @@ function detectConfigItemsLocal() {
       var dd = String(rm[2]).replace(/`/g, '').replace(/\*\*/g, '').trim()
       if (dn && dd && !descMap[dn]) descMap[dn] = dd
     }
-    // 未命中的变量：用所在小节的标题作为说明（比空着强，且不编造内容）
     var sectionByLine = []
     var curSec = ''
     var sline = text.split('\n')
@@ -3144,7 +3054,6 @@ function detectConfigItemsLocal() {
       if (hm) curSec = hm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').trim()
       sectionByLine.push(curSec)
     }
-    // 赋值行：取上方最近注释作说明
     var dlines = text.split('\n')
     for (var li = 0; li < dlines.length; li++) {
       var am = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})=/.exec(dlines[li])
@@ -3167,7 +3076,6 @@ function detectConfigItemsLocal() {
       if (existing[name.toUpperCase()] || found[name.toUpperCase()]) continue
       found[name.toUpperCase()] = { name: name, agent: agent, hint: descMap[name] || '' }
     }
-    // 环境变量表 / 赋值行：| `NAME` | ... 或 NAME=...
     var lineRe = /(?:^|\n)\s*(?:\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\||(?:export\s+)?([A-Z][A-Z0-9_]{2,})=)/g
     var lm
     while ((lm = lineRe.exec(text)) !== null) {
@@ -3232,14 +3140,12 @@ function collectFields(fields) {
           scope: f.scope && f.scope.length ? f.scope : ['all'],
           preset: !!f.preset,
         }
-        // Issue #885: 已配置未改动的密钥 → 服务端保留旧值，不回传明文
         if (sec && f.keepValue) out.keep_value = true
         return out
       }),
   }
 }
 function onScopeToggle(f, sc) {
-  // all 与具体 agent 互斥
   if (sc === 'all' && f.scope.includes('all')) {
     f.scope = ['all']
   } else if (sc !== 'all') {
@@ -3247,7 +3153,6 @@ function onScopeToggle(f, sc) {
     if (i >= 0) f.scope.splice(i, 1)
   }
 }
-// Issue #885: 用户改动密钥输入框 → 取消 keep_value 占位语义
 function phHint(f) {
   if (!f) return ''
   if (f.keepValue) return '********'
@@ -3306,7 +3211,6 @@ function submitReveal() {
       revealDlg.error = dd.message || dd.detail || (e && e.message) || '取回明文失败'
     })
 }
-// 场景标签显示名
 function ensureSceneTags(cb) {
   if (sceneTagsCache.value) {
     if (cb) cb()
@@ -3331,13 +3235,11 @@ function engSceneDisplayName(name) {
   return name
 }
 
-// ═══ 引擎三态徽章（Issue #249 等价：如实呈现绑定状态） ═══
 function engineBadgeState(engineIds, agentType) {
   const ids = engineIds || []
   if (!ids.length) return { total: 0, offline: 0 }
   const ae = agentEngines.value || {}
   if (!ae[agentType] || !ae[agentType].length) {
-    // Issue #3396：SRE 特例已删——引擎行缺失与其它角色同口径（不额外判全离线）
     return { total: ids.length, offline: 0 }
   }
   const availMap = {}
@@ -3345,7 +3247,6 @@ function engineBadgeState(engineIds, agentType) {
   ae[agentType].forEach((e) => {
     if (e.status === 'online' || e.status === 'recently_lost') {
       availMap[e.id] = true
-      // Issue #1208：uid 形态节点传 uid 字符串进来也要按 engine_uid 匹配（否则 uid 恒判离线）
       if (e.engine_uid) availUidMap[String(e.engine_uid).toLowerCase()] = true
     }
   })
@@ -3355,7 +3256,6 @@ function engineBadgeState(engineIds, agentType) {
   return { total: ids.length, offline }
 }
 function engineBadgeHtml(node) {
-  // ── Issue #1208：selector 标签模式徽章（空的 tags 数组=广播，不落回实例徽章）──
   const selTags = ((node && node.engine_selector) || {}).tags || []
   const selModeSaved = !!(node && node.engine_selector && Array.isArray(node.engine_selector.tags))
   const hasInstances =
@@ -3363,7 +3263,6 @@ function engineBadgeHtml(node) {
   if (selTags.length || (selModeSaved && !hasInstances)) {
     const agentType = node.tag || node.id
     const ae = agentEngines.value || {}
-    // 兼容 map（按角色索引）与数组两种形态（dashboard agent_engines 是 map）
     const engs = Array.isArray(ae) ? ae : ae[agentType] || []
     let hit = 0
     let off = 0
@@ -3375,12 +3274,7 @@ function engineBadgeHtml(node) {
         else miss += 1
       })
     }
-    // 后端同源（2026-11-12 用户裁定）：进页面从 /scenes/engine-selector-preview 权威加载，
-    // 本地近似仅首帧兜底（role/capability 真值本地不可知）
     const key = agentType + '|' + selTags.slice().sort().join(',') + '|' + selHitRepo.value
-    // 空 selector = 广播：后端 preview 对空 selector 返回空集合（语义上「不做约束」，
-    // 由前端全命中处理）。拿它覆盖本地全量近似，会把徽章清成「广播 · 0 个引擎 · 0 在线」，
-    // 与弹窗里看到的引擎数矛盾——广播只认本地全量近似，不读也不写后端缓存。
     const cached = selTags.length ? selHitCache[key] : null
     if (cached) {
       hit = cached.hit
@@ -3401,18 +3295,14 @@ function engineBadgeHtml(node) {
       t('dv2.sum_hit_take', { hit: hit }) + (off ? t('dv2.sum_hit_off', { off: off }) : '') +
       (miss ? t('dv2.sum_hit_miss', { miss: miss }) : '') +
       (labels.length ? t('dv2.sum_labels') + labels.join('、') : '')
-    // 2026-11-18 暗色修正：徽章配色改由 CSS 状态类承载（原先内联浅色背景在暗色下过亮）。
-    // hit=命中(绿) / off=仅离线(琥珀) / zero=零命中(灰)；浅色与暗色各一套，见样式区。
     const state = hit ? 'hit' : off ? 'off' : 'zero'
     return `<span class="dbv-engbadge ${state}" data-selkey="${esc(key)}" title="${esc(tip)}">${esc(txt)}</span>`
   }
   const tag = node.tag || node.id
-  // Issue #1208：uid 形态优先（D11 uid 输出后徽章按 uid 匹配），旧数据/uid 缺失回退 ids
   const uids = node.engine_runtime_uids || []
   const ids = uids.length ? uids : node.engine_runtime_ids || []
   const st = engineBadgeState(ids, tag)
   if (!st.total) {
-    // Issue #3396：SRE 空绑定与其它角色同口径（广播模式），灰色"不支持广播"徽章已删
     return `<span class="dbv-engbadge green">${esc(t('dv2.broadcast_fb'))}</span>`
   }
   if (st.offline > 0) {
@@ -3426,11 +3316,7 @@ function engineBadgeHtml(node) {
   return `<span class="dbv-engbadge blue">${esc(t('engine_count', { count: st.total }))}</span>`
 }
 
-// ═══ Issue #3508：引擎健康双指标（健康分 + 物理可达性）═══
-// 徽章只区分在线/离线；这里按 engine-status 的结构化条目
-// （{id, name, health_score, reachability, reason}）逐台展示双指标与可读原因。
 function loadMachineHealth() {
-  // Issue #3508：一次性拉全部引擎健康（候选换绑引擎也需要双指标标签）
   API()
     .get('/runtime/admin/machine-health')
     .then(function (d) {
@@ -3441,7 +3327,6 @@ function loadMachineHealth() {
       machineHealthMap.value = m
     })
     .catch(function () {
-      // 降级：候选引擎无健康标签，不影响选引擎与保存
       machineHealthMap.value = {}
     })
 }
@@ -3457,7 +3342,6 @@ function loadSceneEngineHealth(sceneId) {
     )
     .then(function (d) {
       if (d && d.degraded) {
-        // 接口错误兜底：可读错误 + 可重试，不白屏
         sceneEngineHealth.value = {
           loading: false,
           error: d.error || t('engine_health_error'),
@@ -3482,7 +3366,6 @@ function retrySceneEngineHealth() {
   if (sid) loadSceneEngineHealth(sid)
 }
 function engineHealthEntriesFor(node) {
-  // Issue #955/#3508：与后端 node_agent_role 同口径——id 优先、tag 兜底
   const tag = node.id || node.tag
   const d = sceneEngineHealth.value.data
   if (!d || !d.engines) return []
@@ -3490,10 +3373,7 @@ function engineHealthEntriesFor(node) {
     return e.node === tag
   })
 }
-// Issue #3508：原因码集合（后端 health_reason 结构化字段，不按中文文案反推）
 const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
-// Issue #6501：引擎侧接活原因码（后端 dispatch_block_reason，与认领链同尺子）。
-// 异常类用「拒派中」，容量/并发与执行器未就绪用「暂不可派」。
 const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
 const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
@@ -3554,13 +3434,10 @@ function dispatchBlockDetailText(h) {
   return ''
 }
 function engineReasonText(h) {
-  // Issue #5208：优先展示后端同口径门槛差距文案（含实际值/阈值/gap），
-  // 回退到结构化 reason_code 的本地词条。
   if (h && h.reason) return h.reason
   const code = h && h.health_reason
   return code ? t('engine_reason_' + code) : ''
 }
-// Issue #3508：健康分类单一函数（徽章/弹窗共用，避免两处重复判定）
 function classifyEngineHealth(h) {
   if (!h) return { unreachable: false, lowScore: false, blocked: false, cls: 'green' }
   const unreachable = h.reachability === 'unreachable'
@@ -3582,7 +3459,6 @@ const engineHealthMap = computed(function () {
   if (d && d.engines) d.engines.forEach((e) => (m[e.id] = e))
   return m
 })
-// 候选引擎（含未绑定）：machine-health 提供健康分/异常原因，agent_engines 状态提供可达性
 function candidateEngineHealth(e) {
   if (!e) return null
   const mh = machineHealthMap.value[e.id]
@@ -3626,7 +3502,6 @@ function engineHealthChipHtml(node) {
   return `<div class="dbv-enghealth">${chips.join(' ')}</div>`
 }
 function engineModalHealthChip(e) {
-  // 已绑定引擎优先用 engine-status 结构化数据；换绑候选回退 machine-health + 在线状态
   const h = engineHealthMap.value[e.id] || candidateEngineHealth(e)
   if (!h) return ''
   const c = classifyEngineHealth(h)
@@ -3642,12 +3517,10 @@ function engineModalHealthChip(e) {
   return `<span class="dbv-engbadge ${c.cls}" title="${esc(_tip)}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
 }
 
-// ═══ 场景链（卡片上的技能链展示） ═══
 function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
 }
-// Loop 卡环图：研发三阶段与智能体的归位关系，未列入的节点由 loopExtraNodes 兜底展示
 const LOOP_PHASES = [
   { key: 'understand', slot: 't', agents: ['vod', 'issue'] },
   { key: 'implement', slot: 'r', agents: ['coding'] },
@@ -3661,7 +3534,6 @@ function loopExtraNodes(s) {
   const known = new Set(LOOP_PHASES.flatMap((p) => p.agents))
   return sceneChain(s).filter((n) => !known.has(loopNodeTag(n)))
 }
-// 弧段与三阶段同位：该阶段存在节点时按顺时针深→浅渐变点亮，否则画整段灰弧
 function loopRingHtml(nodes) {
   const phases = LOOP_PHASES.map((p) => ({
     ...p,
@@ -3698,7 +3570,6 @@ function loopRingHtml(nodes) {
     `<div class="wb-lr-center"><b>${esc(t('loop_kind_rd_name'))}</b><span>${esc(t('loop_kind_rd_tag'))}</span></div></div>${stages}</div>`
   )
 }
-// Issue #4041：场景中心列表卡「个人技能·所有者」徽标（与节点/详情卡同口径）
 function sceneUserSkillBadge(s) {
   const nodes = sceneChain(s)
   const owners = []
@@ -3753,7 +3624,6 @@ const sceneHasSoulById = computed(() => {
   })
   return out
 })
-// Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
 function auditAndRepairSceneSkillScope() {
   if (!dashOwner.value || !dashName.value) {
     app().showToast(t('dv2.pick_repo_first'))
@@ -3812,7 +3682,6 @@ function nodeSoulTitle(node) {
   return String((node && node.soul_name) || '').trim() || t('soul_mode_soul')
 }
 
-// Issue #6525：节点卡技能位显示——soul 节点显示 Soul 标识（非默认技能名/空占位）。
 function nodeSkillDisplay(node) {
   if (soulText(node) && !String((node && node.skill) || '').trim()) {
     return '✦ ' + t('soul_mode_soul')
@@ -3822,8 +3691,6 @@ function nodeSkillDisplay(node) {
 
 function nodeSkill(node) {
   const tag = node.tag || node.id
-  // Issue #6525：soul-only 节点（skill 空、soul 非空）优先显示 Soul 标识——
-  // 服务端回读的残留 skill_display_name / agents 默认技能名都不得覆盖它。
   if (soulText(node) && !String((node && node.skill) || '').trim()) {
     return '✦ ' + t('soul_mode_soul')
   }
@@ -3833,7 +3700,6 @@ function nodeSkill(node) {
   return ag.skill_display_name || ag.skill || ''
 }
 
-// ═══ #3355：场景节点插件标签（display_name 展示，缺失回落 name）═══
 const pluginNameMap = ref({})
 
 function nodePlugins(node) {
@@ -3852,8 +3718,6 @@ function applyPluginNames(list) {
   pluginNameMap.value = next
 }
 
-// 中文名映射：installed 清单优先，市场列表补齐缺失（两级拉取互不阻塞）
-// Issue #3395：flag=0（插件入口关闭）时短路——不发任何 /api/plugins 请求（QA 低危项收口）
 function loadPluginNameMap() {
   if (!pluginsEnabled()) return
   API()
@@ -3871,8 +3735,6 @@ function loadPluginNameMap() {
     .catch(function () {})
 }
 
-// ═══ host banner（托管自愈） ═══
-// Issue #4241：hero 副标题的 webhook 标签按三态渲染——地址漂移/未建立时不能再显示「正常」
 const webhookLabel = computed(() => {
   const st = (dashData.value || {}).webhook_state || ''
   if (st === 'stale') return t('dv2.hero_webhook_stale')
@@ -3882,10 +3744,6 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
-  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
-  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
-  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
-  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
   const ph = d.push_credential_health || ''
   if (!hs && !ph) return null
   const err = d.host_error ? '：' + d.host_error : ''
@@ -3904,7 +3762,6 @@ const hostBanner = computed(() => {
       btn: t('dv2.host_rebind'),
       action: 'rebind',
     }
-  // 凭据健康非失效（valid/unknown/临期提示）不是托管失败：没有 host_status 时不出 banner。
   if (!hs) return null
   if (hs === 'bot_missing')
     return {
@@ -3914,11 +3771,8 @@ const hostBanner = computed(() => {
     }
   if (hs === 'webhook_missing')
     return { error: true, text: t('dv2.host_webhook_missing') + err + stage, btn: t('dv2.host_recheck') }
-  // Issue #4241：三态之一——webhook 注册地址与当前权威地址漂移，托管实际已失效
   if (hs === 'webhook_stale')
     return { error: true, text: t('dv2.host_webhook_stale') + err + stage, btn: t('dv2.host_recheck') }
-  // Issue #5374：库内验签密钥与上游 hook 不一致。这里不拼 host_error——后端 detail 是
-  // 中文原文，英文界面会中西混排；原因文案由 dv2.host_webhook_mismatch 承担。
   if (hs === 'webhook_mismatch')
     return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
   return { error: false, text: t('dv2.host_flow_incomplete') + err + stage, btn: t('dv2.host_recheck') }
@@ -3933,15 +3787,12 @@ function repairHost() {
       name = cr.name
     }
   } catch (e) {
-    /* ignore */
   }
   if (!owner || !name) return
-  // 同名仓跨平台隔离：带上当前仓库的平台，避免修复到另一个平台的同名仓
   let _prov = ''
   try {
     _prov = providerFromRepoKey((currentRepo() || {}).repoKey || '')
   } catch (e) {
-    /* ignore */
   }
   const _provQ = _prov ? '?provider=' + encodeURIComponent(_prov) : ''
   API()
@@ -3959,17 +3810,12 @@ function repairHost() {
     })
 }
 
-// Issue #6677：凭据失效/无权限的修复入口是「补绑」，不是 repair-host（后者只重查
-// webhook/bot）。补绑表单只在项目列表里有一份——这里置深链标记后切过去，由列表
-// 装载完成后按 repo_key 打开，避免第二份 token 表单与两套校验口径。
 function rebindCredential() {
   let rk = ''
   try {
     rk = (currentRepo() || {}).repoKey || ''
   } catch (e) {
-    /* ignore */
   }
-  // Issue #6677：跨视图交接走 lib/repos-bind-handoff（sessionStorage，键名单源，CS5-16）
   stashReposBind(rk)
   try {
     if (G && G.app && typeof G.app.nav === 'function') {
@@ -3977,19 +3823,14 @@ function rebindCredential() {
       return
     }
   } catch (e) {
-    /* ignore */
   }
   window.location.hash = '#repos'
 }
 
-// ═══ 主入口：renderDashboard(data) ═══
 function renderDash(data) {
   dashData.value = data
   scenes.value = data._scenes || []
-  // Issue #501：分页总数（老后端无 total 时回退当前页条数）与页码/检索词回填
   sceneTotal.value = typeof data._scenesTotal === 'number' ? data._scenesTotal : scenes.value.length
-  // 作用域回填：个人过滤响应的 total 即个人条数；「全部」条数由后端在同一响应里
-  // 对称 COUNT 带回（_scenesAllTotal）。切作用域会整视图重挂，组件 ref 不跨重挂存活。
   const _scopeOwner = (G.window._sceneListOwner || '').trim()
   sceneScope.value = _scopeOwner ? 'mine' : 'all'
   if (_scopeOwner) {
@@ -4008,25 +3849,19 @@ function renderDash(data) {
   dashOwner.value = owner
   dashName.value = name
   loadVcsRole(owner, name)
-  // 同步 window 全局（app.js 编辑守卫引用 _dashboardEditing）
   G.window._dashboardData = data
   G.window._dashOwner = owner
   G.window._dashName = name
   mode.value = 'list'
   loaded.value = true
   loadError.value = ''
-  // Issue #f5c6b25b9：进仓库后无引擎 → 引导添加设备（app.js 时序链）
   try {
     if (app()._checkEngineBanner) app()._checkEngineBanner()
   } catch (e) {
-    /* ignore */
   }
-  // 卡片技能链：app.js 的 with-pipeline 单一来源已带 _pipelines（Issue #501 A 方案），
-  // 缺失时才回退单独拉取，避免同表数据双请求
   if (data._pipelines) scenePipelines.value = data._pipelines
   else loadScenePipelines(owner, name)
   loadLoopStats(owner, name)
-  // Issue #407: 创建模式自动恢复
   const autoEdit = getDashEditMode()
   if (autoEdit && autoEdit.mode === 'create' && owner && name) {
     clearDashEditMode()
@@ -4048,7 +3883,6 @@ function loadScenePipelines(owner, name) {
       scenePipelines.value = {}
     })
 }
-// 取全量列表而非分页 total：分页 total 计入 PR 订阅伪卡片，只有全量返回的是真实需求；闭环口径为 status=completed。
 function loadLoopStats(owner, name) {
   const req = ++loopStatsReq
   loopStats.value = {}
@@ -4080,7 +3914,6 @@ function loopStat(s) {
   return (s && loopStats.value[s.id]) || null
 }
 
-// ═══ Issue #407: 草稿持久化（1小时过期） ═══
 function draftKey(owner, name, mode, sceneId) {
   return 'dashDraft_' + owner + '/' + name + '_' + mode + (sceneId ? '_' + sceneId : '')
 }
@@ -4089,7 +3922,6 @@ function saveDashDraft(owner, name, mode, sceneId, data) {
     if (data && typeof data === 'object' && data.ts === undefined) data.ts = Date.now()
     G.sessionStorage.setItem(draftKey(owner, name, mode, sceneId), JSON.stringify(data))
   } catch (e) {
-    /* ignore */
   }
 }
 function restoreDashDraft(owner, name, mode, sceneId) {
@@ -4114,7 +3946,6 @@ function clearDashDraft(owner, name, mode, sceneId) {
   try {
     G.sessionStorage.removeItem(draftKey(owner, name, mode, sceneId))
   } catch (e) {
-    /* ignore */
   }
 }
 function saveDashEditMode(mode, sceneId) {
@@ -4124,7 +3955,6 @@ function saveDashEditMode(mode, sceneId) {
       JSON.stringify({ mode: mode, sceneId: sceneId || null, ts: Date.now() })
     )
   } catch (e) {
-    /* ignore */
   }
 }
 function getDashEditMode() {
@@ -4145,10 +3975,8 @@ function clearDashEditMode() {
   try {
     G.sessionStorage.removeItem('dashEditMode')
   } catch (e) {
-    /* ignore */
   }
 }
-// 节点精简序列化（草稿用；#3355：携带 plugins 防草稿恢复丢插件）
 function serializeNodes(nodes) {
   return nodes.map(function (n) {
     return {
@@ -4170,7 +3998,6 @@ function serializeNodes(nodes) {
       plugins: n.plugins || [],
       plugin_pending: n.plugin_pending || [],
       plugin_user_confirmed: n.plugin_user_confirmed || [],
-      // Issue #1208：草稿全量透传三模式字段（uids/selector），引擎选择确认后 F5 不丢
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
       engine_priorities: n.engine_priorities || {},
@@ -4218,7 +4045,6 @@ function saveCreateDraft() {
   })
 }
 
-// ═══ 创建模式 ═══
 function enterCreateMode() {
   const data = dashData.value || {}
   const [owner, name] = resolveOwnerName(data)
@@ -4226,7 +4052,6 @@ function enterCreateMode() {
   dashName.value = name
   agents.value = data.agents || []
   agentEngines.value = data.agent_engines || {}
-  // 默认全部启用，skill 为空
   editNodes.value = ALL_AGENTS.map((at) => ({
     id: at,
     tag: at,
@@ -4256,7 +4081,6 @@ function enterCreateMode() {
   mode.value = 'create'
   G.window._dashboardEditing = true
   saveDashEditMode('create')
-  // Issue #407: 恢复草稿
   const draft = restoreDashDraft(owner, name, 'create')
   if (draft) {
     if (draft.sceneName) createName.value = draft.sceneName
@@ -4265,7 +4089,6 @@ function enterCreateMode() {
     if (draft.prSubEnabled) createPrSub.value = true
     applyDraftNodes(draft)
   }
-  // Issue #307/#3943: 加载当前用户可操作的全部仓库（含未托管）
   linkedRepoOptionsReady.value = false
   API()
     .get('/repos/member')
@@ -4276,14 +4099,10 @@ function enterCreateMode() {
     .catch(function () {
       linkedRepoOptions.value = []
     })
-  // 分支列表
   loadBranches(owner, name)
-  // 高级选项默认
   advFields.value = []
   linkedRepos.value = []
   advWorkBranch.value = 'main'
-  // Issue #5137：新建分支面板/草稿/搜索词不能跨页面残留（场景详情 ↔ 新建场景共用一份状态，
-  // 不重置会让另一处一进来就是展开态，看着像「新建分支常驻开启」）。
   resetNewBranchState()
 }
 function resetNewBranchState() {
@@ -4335,14 +4154,12 @@ function saveCreateScene() {
     app().showToast(t('please_input_scene_name'))
     return
   }
-  // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
   const soulErr = validateSoulNodes(editNodes.value)
   if (soulErr) {
     app().showToast(soulErr)
     return
   }
   const nodesPayload = buildNodesPayload(editNodes.value)
-  // 高级选项先本地校验，避免场景创建成功后因配置项非法而留下孤儿场景。
   const wb = advWorkBranch.value || 'main'
   const cf = collectFields(advFields.value)
   if (cf.error) {
@@ -4356,8 +4173,6 @@ function saveCreateScene() {
     nodes: nodesPayload,
     icon: createIcon.value,
     prSubscriptionEnabled: createPrSub.value,
-    // Issue #5083：linked_repos 随 create 一并落库（create 路径已做权限/上限校验），
-    // 避免「场景已建、关联仓库丢失」；首个创建请求即携带，重试不会产生重复场景。
     linkedRepos: lr,
   })
   API()
@@ -4366,8 +4181,6 @@ function saveCreateScene() {
       G.window._dashboardEditing = false
       clearDashEditMode()
       clearDashDraft(dashOwner.value, dashName.value, 'create')
-      // 关联仓库已随 create 写入，这里补工作分支/自定义字段。仍全量携带
-      // linked_repos，因为 advanced-options 是整体覆盖语义。
       const advPromise =
         wb || cf.fields.length
           ? API().put(
@@ -4385,15 +4198,12 @@ function saveCreateScene() {
           app().nav(done.view, done.sceneId || undefined)
         })
         .catch(function (e) {
-          // 场景已经创建成功：高级选项失败时跳转到已创建场景，禁止停留在新建页
-          // 重试再 POST 生成重复/孤儿场景。linked_repos 已随 create 落库，不会丢失。
           app().showToast(t('save_failed', { msg: e?.detail?.message || e?.message || '' }))
           const done = sceneCreateDoneTarget(r.scene_id, false)
           app().nav(done.view, done.sceneId)
         })
     })
     .catch((e) => {
-      // Issue #1564：技能 scope 冲突 → 按后端 400 violations[] 对节点标红，就地修正
       const viols = (e && e.detail && e.detail.violations) || []
       if (viols.length) {
         resetScopeViolations(viols)
@@ -4407,7 +4217,6 @@ function saveCreateScene() {
       app().showToast(t('save_failed', { msg: e.detail?.message || e.message }))
     })
 }
-// Issue #1564：violations[] → 节点索引（node_id 优先，回退 node_tag）
 const scopeViolations = reactive({})
 function resetScopeViolations(list) {
   Object.keys(scopeViolations).forEach(function (k) {
@@ -4418,10 +4227,8 @@ function resetScopeViolations(list) {
     if (k) scopeViolations[k] = v
   })
 }
-// Issue #6525：Soul 编辑入口收敛进技能选择弹窗（弹窗内容区原地切换，UI 单选语义）
 function enterSoulMode() {
   skillPanel.mode = 'soul'
-  // 自动聚焦并给足初始高度（可继续向下拖高）
   nextTick(function () {
     const el = document.querySelector('.skm-soul-input--grow')
     if (el) {
@@ -4445,7 +4252,6 @@ function confirmSoulPick() {
     return
   }
   node.soul = text
-  // UI 单选：选 Soul 即清技能；空文本确定等同解绑
   node.skill = ''
   node.skill_id = 0
   node.skill_display_name = ''
@@ -4494,7 +4300,6 @@ function buildNodesPayload(nodes) {
       plugins: n.plugins || [],
       plugin_pending: n.plugin_pending || [],
       plugin_user_confirmed: n.plugin_user_confirmed || [],
-      // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
       engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
@@ -4575,16 +4380,10 @@ function loadLinkedBranches(i) {
   const lr = linkedRepos.value[i]
   if (!lr || !lr.repoKey) return
   const opt = findLinkedRepoOption(lr.repoKey, linkedRepoOptions.value)
-  // Issue #3943: 历史裸键统一规范化为带平台前缀的 repo_key，分支接口才能解析平台
   const repoKey = normalizeLinkedRepoKey(lr.repoKey, linkedRepoOptions.value)
   const parts = stripRepoPrefixShared(repoKey).split('/')
   if (parts.length < 2) return
-  // qs 来自 /repos/member 选项；选项未就绪（历史裸键未规范化）时用 branchQS
-  // 兜底同仓同名跨平台的 repo_key，避免分支请求丢失平台上下文。
   const qs = repoKeyQS(repoKey) || branchQS(parts[0], parts[1])
-  // 只有「选项已就绪且确认未托管」才降级 main 并提示；选项缺失/未就绪时静默，
-  // 避免 /repos/member 失败时把已托管仓库误降级为未托管。降级决策收敛在纯函数内，
-  // 便于行为级测试覆盖分支降级（Issue #5083 Acceptance 6）。
   API()
     .get(
       '/scenes/branches/' +
@@ -4604,13 +4403,10 @@ function loadLinkedBranches(i) {
     })
 }
 
-// ═══ 编辑操作（创建/编辑共用） ═══
 function toggleAgent(agentType) {
   const node = editNodes.value.find((n) => n.id === agentType)
   if (!node) return
   node.enabled = !node.enabled
-  // Issue #406：禁用时 skill/display 同清；#3355 复审：plugins 绑定保留——
-  // 禁用态会写入草稿/载荷，清空后重启用将永久丢失插件绑定（Spec 未要求清插件）
   if (!node.enabled) {
     node.skill = ''
     node.skill_id = 0
@@ -4618,9 +4414,7 @@ function toggleAgent(agentType) {
     node.engine_runtime_ids = []
     node.engine_runtime_uids = []
     node.engine_selector = {}
-    // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
-    // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
     if ((node.tag || node.id) === 'vod') {
       const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
       if (sreNode) sreNode.lockedByVodSkill = false
@@ -4630,24 +4424,18 @@ function toggleAgent(agentType) {
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
-// ═══ 技能选择弹窗（Issue #292 分组+搜索） ═══
-// 2026-11-18：由「跟随点击定位的浮层下拉」改为与引擎选择同构的居中弹窗（用户口径），
-// 交互也随之对齐：点选只改高亮，确定才落库。
 function openSkillModal(agentType, initialMode) {
   skillPanel.agentType = agentType
   const node = editNodes.value.find((n) => n.id === agentType)
-  // Issue #6525 AC2：soul-only 节点默认入口（无显式 initialMode）重开即落 Soul 编辑态。
   const _soulOnly = !!(node && String(node.soul || '').trim() && !String(node.skill || '').trim())
   skillPanel.mode = initialMode === 'soul' || (!initialMode && _soulOnly) ? 'soul' : 'skills'
   skillPanel.soulDraft = node ? String(node.soul || '') : ''
   skillPanel.current = node ? node.skill || '' : ''
-  // Issue #979/#2324-followup：节点自带 skill_id 是用户实际选中的档位，回显优先用它
   skillPanel.currentId = node ? node.skill_id || 0 : 0
   skillPanel.currentKey = ''
   skillPanel.q = ''
   skillPanel.skills = []
   skillPanel.open = true
-  // 加载技能
   const repo = currentRepo()
   const repoParam =
     '?page_size=100' + (repo && repo.fullName ? '&repo=' + encodeURIComponent(repo.fullName) : '')
@@ -4655,7 +4443,6 @@ function openSkillModal(agentType, initialMode) {
     .get('/scenes/skills/' + agentType + repoParam)
     .then(function (r) {
       skillPanel.skills = r.skills || []
-      // Issue #978：缓存唯一键 → {name, display}；同名计数用于旧裸名回显兜底
       const cache = (skillPickCache[agentType] = {})
       const counts = {}
       skillPanel.skills.forEach(function (s) {
@@ -4669,7 +4456,6 @@ function openSkillModal(agentType, initialMode) {
         counts[s.skill_name] = (counts[s.skill_name] || 0) + 1
       })
       skillPanel.nameCounts = counts
-      // 回显顺序：节点 skill_id 精确命中 → 同名唯一才用名字；三档同名且无 id 不勾选
       let picked = null
       if (skillPanel.currentId) {
         picked =
@@ -4712,8 +4498,6 @@ const skillGroups = computed(() => {
     })
     .filter((g) => g.items.length)
 })
-// Issue #406：VOD 选「开发者声音分析（CLI 版）」这类技能时，SRE 能力已内置 →
-// 自动关闭 SRE 节点，避免 VOD 场景误配 SRE 引擎。
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
@@ -4736,14 +4520,11 @@ function pickSkill(skillName, skillKey) {
   const node = editNodes.value.find((n) => n.id === skillPanel.agentType)
   if (node) {
     node.skill = skillName || ''
-    // 清空时同步清 id，避免旧 id 残留指向已不存在的档位
     node.skill_id = 0
-    // Issue #6525：UI 单选——选技能即清 Soul
     node.soul = ''
     if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
     applySreLockForVodSkill(node, skillName)
     const cache = skillPickCache[skillPanel.agentType] || {}
-    // Issue #978：优先按唯一键命中缓存；无 key 时按 name 兜底（同名三档不再覆盖）
     let entry = skillKey ? cache[skillKey] : null
     if (!entry && skillName) {
       const hit = Object.keys(cache).find(function (k) {
@@ -4753,7 +4534,6 @@ function pickSkill(skillName, skillKey) {
     }
     if (entry && entry.id) node.skill_id = entry.id
     node.skill_display_name = skillName ? (entry && entry.display) || skillName : ''
-    // Issue #4041：「个人技能·所有者」徽标的节点级投影（与 detail 返回字段同口径）
     node.is_user_skill = !!(entry && entry.scope === 'user' && skillName)
     node.skill_owner = node.is_user_skill ? entry.owner || '' : ''
   }
@@ -4761,19 +4541,15 @@ function pickSkill(skillName, skillKey) {
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
-// 关闭引擎弹窗内的场景筛选下拉（技能面板改弹窗后，技能不再需要 outside-click 关闭）
 function onDocClick(e) {
   if (engineModal.sceneDd && !e.target.closest('.dbv-ddwrap')) engineModal.sceneDd = false
 }
-// 2026-11-18：技能弹窗内点选只改高亮（current/currentKey），确定才调用 pickSkill 落库
 function selectSkill(skillName, skillKey) {
   skillPanel.current = skillName || ''
   skillPanel.currentKey = skillKey || ''
-  // 手工改选后旧 id 不再可信，交由 pickSkill 按唯一键从缓存重新解析
   skillPanel.currentId = 0
 }
 function confirmSkillPick() {
-  // Issue #4041：选中个人（user 档）技能时先二次确认「全仓共享个人资产」风险。
   const key = skillPanel.currentKey
   const cache = skillPickCache[skillPanel.agentType] || {}
   const entry = key ? cache[key] : null
@@ -4913,7 +4689,6 @@ function applyPluginPick(userNames) {
     node.plugin_user_confirmed = confirmed.filter(function (name) {
       return node.plugins.includes(name)
     })
-    // 选择列表中不存在的插件 → 标 plugin_pending（后端保存时会再判定一次）
     const knownNames = {}
     ;(pluginPanel.plugins || []).forEach(function (p) {
       if (p && p.plugin_name) knownNames[p.plugin_name] = true
@@ -4954,10 +4729,6 @@ function removeNodePlugin(node, name) {
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
-// ═══ 未保存改动的离开守卫（2026-11-19）═══
-// 场景编辑态下的改动只在前端 + 本地草稿，直接点侧栏/返回离开既不落库也不提示，
-// 用户会以为「改了没生效」。这里包一层 app.nav：有未保存改动先弹确认；
-// 确认离开则丢弃草稿并退出编辑态（= 用户口径「自动清空改动退出编辑模式」）。
 const leaveDlg = reactive({ open: false, nextView: '', nextParam: undefined })
 const editBaseline = ref('')
 let _origNav = null
@@ -4979,13 +4750,11 @@ function installNavGuard() {
     if (_leaveBypass) return _origNav.apply(a, arguments)
     if (flowEditing.value && editBaseline.value !== '') {
       if (hasUnsavedEdit()) {
-        // 有未保存改动 → 先确认，不拦就直接跳会静默丢改动
         leaveDlg.nextView = view
         leaveDlg.nextParam = param
         leaveDlg.open = true
         return
       }
-      // 没改动 → 默认按「取消编辑」离开：退出编辑态并清掉草稿，再正常跳转（用户口径 2026-11-19）
       discardUnsavedEdit()
     }
     return _origNav.apply(a, arguments)
@@ -5006,7 +4775,6 @@ function discardUnsavedEdit() {
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
-  // 关掉可能开着的选择弹窗，避免它挂到下一个页面
   skillPanel.open = false
   pluginPanel.open = false
   pluginConfirm.open = false
@@ -5026,15 +4794,12 @@ function confirmLeaveDirty() {
   }
 }
 
-// ═══ 引擎选择弹窗 ═══
-// Issue #1208：卡片徽章命中数后端同源缓存（key=agentType|tags|repo；本地近似首帧兜底）
 const selHitCache = reactive({})
 const selHitInflight = {}
 const selHitRepo = computed(function () {
   return dashOwner.value && dashName.value ? dashOwner.value + '/' + dashName.value : ''
 })
 function fetchSelHit(key, agentType, tags) {
-  // 广播（空 tags）不请求后端：preview 对空 selector 返回空集合，写进缓存会把徽章清零
   if (!key || !tags || !tags.length || selHitInflight[key]) return
   selHitInflight[key] = true
   API()
@@ -5070,19 +4835,12 @@ function openEngineModal(agentType) {
   const node = editNodes.value.find((n) => n.id === agentType)
   const selTagsRaw = ((node && node.engine_selector) || {}).tags
   const selTags = selTagsRaw || []
-  // Issue #1208：打开按已配形态初始化模式——已配 selector → 标签；其余（已绑实例或全新）→ 实例。
-  // 实例模式是改造前的原始默认形态，用户裁定放第一页并作为缺省。
-  // 广播（已存 selector 但 tags 为空数组）同样是标签模式：不能因长度 0 就掉回实例面板
-  // （#1208 broadcast 口径，用户 2026-11-18 报「广播模式重新点选择引擎会跳到指定引擎实例」）。
   const boundUids = (node && node.engine_runtime_uids) || []
   engineModal.mode = Array.isArray(selTagsRaw) ? 'tag' : 'engine'
   engineModal.selTags = selTags.slice()
-  // Issue #3396：SRE 不再只显示个人/仓库档（空绑定=广播，global 引擎可绑定）
   const visible = (agentEngines.value[agentType] || []).slice()
   const visibleIds = new Set(visible.map((e) => e.id))
-  // 打开即剔除不可见引擎勾选
   engCurIds.value = ((node && node.engine_runtime_ids) || []).filter((id) => visibleIds.has(id))
-  // uid 形态回显：uids 非空 → 按引擎 uid 预勾（D11 输出 uid，前端无感）
   if (boundUids.length) {
     const uidSet = new Set(boundUids.map((u) => String(u || '').toLowerCase()))
     visible.forEach(function (e) {
@@ -5091,7 +4849,6 @@ function openEngineModal(agentType) {
       }
     })
   }
-  // Issue #3564：只保留当前可见且已勾选引擎的优先级，避免孤儿键
   const prioSrc = (node && node.engine_priorities) || {}
   const prioNext = {}
   engCurIds.value.forEach(function (id) {
@@ -5099,7 +4856,6 @@ function openEngineModal(agentType) {
     if (v) prioNext[String(id)] = v
   })
   engPriorities.value = prioNext
-  // 异步拉 detached 引擎提示
   if (dashOwner.value && dashName.value) {
     API()
       .get('/agents/' + agentType + '/' + dashOwner.value + '/' + dashName.value)
@@ -5108,8 +4864,6 @@ function openEngineModal(agentType) {
         const mine = hints.filter(function (h) {
           return !h.node_tag || h.node_tag === agentType
         })
-        // Issue #3909：解绑提示查询失败（runtime 域不可达）→ 显式降级文案，
-        // 不与「没有引擎被解绑」同形
         if (!mine.length) {
           if (d.detached_engines_degraded) {
             engineDetachHint.value =
@@ -5138,7 +4892,6 @@ function openEngineModal(agentType) {
 }
 const engModalAll = computed(() => (agentEngines.value[engineModal.agentType] || []).slice())
 const engModalAvailTypes = computed(() => {
-  // [B6 尾/C08-A2] 类型归并读后端 annotate 的 page_type（insight agent_engines 单源派生），前端零引擎名判定
   const types = []
   engModalAll.value.forEach(function (e) {
     const tn = e.page_type || ''
@@ -5161,7 +4914,6 @@ const engModalFiltered = computed(() => {
   const q = engineModal.q.toLowerCase().trim()
   return engModalAll.value.filter(function (e) {
     if (q) {
-      // Issue #1310：搜索引擎名/凭据名/设备名，与列表显示口径一致
       const hay = [
         engineDisplayName(e),
         e.name,
@@ -5223,9 +4975,6 @@ function engStatusLabel(st) {
 function confirmEnginePick() {
   const node = editNodes.value.find((n) => n.id === engineModal.agentType)
   if (node) {
-    // Issue #1208：两模式确认——标签模式写 engine_selector（实例两池清空）；
-    // 实例模式清 selector，选中引擎全部有 uid → 按 D11 提交 uids 清 ids
-    // （旧数据/uid 缺失回退 ids）；uid 回显经预勾后自然输出 uid。
     if (engineModal.mode === 'tag') {
       node.engine_selector = { tags: engineModal.selTags.slice().sort() }
       node.engine_runtime_ids = []
@@ -5244,12 +4993,8 @@ function confirmEnginePick() {
       }
     }
     if (engineModal.mode === 'tag' || (node.engine_runtime_uids || []).length) {
-      // Issue #3564：engine_priorities 仅对 engine_runtime_ids 生效。标签模式与
-      // uid 绑定模式（D11 全 uid 提交会清空 ids）的优先级池恒为空，必须同清，
-      // 否则后端 strict 校验（键须属 engine_runtime_ids）会以 400 拒绝保存。
       node.engine_priorities = {}
     } else {
-      // Issue #3564：只保存已勾选引擎的优先级（空对象 = 未配置 = 旧行为）
       const prio = {}
       engCurIds.value.forEach(function (id) {
         const v = engPriorities.value[String(id)]
@@ -5259,25 +5004,21 @@ function confirmEnginePick() {
     }
   }
   closeEngineModal()
-  // Issue #407 R1: 引擎确认后同步保存草稿
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
 
-// ═══ 场景详情页 ═══
 function loadSceneDetail(sceneId) {
   mode.value = 'detail'
-  loaded.value = true // 组件重新 mount 后 loading 态复位（否则 !loaded 抢先渲染）
+  loaded.value = true
   detail.value = null
   detailError.value = ''
   flowEditing.value = false
-  // Issue #5137：进场景详情也复位「新建分支」展开态与搜索词，避免上一处残留。
   resetNewBranchState()
   const data = dashData.value || {}
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
   dashName.value = name
-  // 恒请求权威 dashboard（不复用快照——陈旧快照会误判场景不存在）
   const dashPromise = API().get('/dashboard/' + owner + '/' + name)
   const pipeCfgPromise = API().get(
     '/scenes/with-pipeline?repo=' + encodeURIComponent(owner + '/' + name)
@@ -5285,10 +5026,9 @@ function loadSceneDetail(sceneId) {
   Promise.all([dashPromise, pipeCfgPromise])
     .then(function (results) {
       const [dashData2, scenesData] = results
-      // 场景判定「新鲜优先」
       const scenesList =
         scenesData.scenes && scenesData.scenes.length
-          ? // Issue #1566：整行透传（白名单会丢新字段，别再改回逐字段挑拣）
+          ?
             scenesData.scenes.map((s) => Object.assign({}, s, { scope: 'repo' }))
           : dashData2._scenes || []
       const scene = scenesList.find(function (s) {
@@ -5306,19 +5046,13 @@ function loadSceneDetail(sceneId) {
       viewNodes.value = (pipeline && pipeline.nodes) || []
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
-      // Issue #3508：加载场景引擎健康双指标（独立兜底，失败不阻塞详情渲染）
       loadSceneEngineHealth(sceneId)
       detailPrSub.value = !!scene.pr_subscription_enabled
       dashData.value = dashData2
       G.window._dashboardData = dashData2
-      // 高级选项加载
       loadAdvancedOptions(sceneId, owner, name)
-      // Issue #461: 场景级访问地址（地球仪三态）
       loadSceneDeployUrl(sceneId)
-      // 延迟加载相关流水线（Issue #1077-S：按场景独立查询 + 服务端分页，
-      // 不再从整仓最近 50 条里前端过滤——仓越忙本场景越容易看不全）
       loadScenePipePage(sceneId, 0)
-      // Issue #407: 编辑模式自动恢复
       const autoEdit = getDashEditMode()
       if (autoEdit && autoEdit.mode === 'edit' && autoEdit.sceneId === sceneId) {
         clearDashEditMode()
@@ -5332,8 +5066,6 @@ function loadSceneDetail(sceneId) {
     })
 }
 function loadAdvancedOptions(sceneId, owner, name) {
-  // Issue #3943: 选项列表与高级选项串行汇总后再回填——避免高级选项先到、
-  // linkedRepoOptions 尚未就绪时 loadLinkedBranches 把未托管仓库误判为托管。
   linkedRepoOptionsReady.value = false
   const reposReq = API()
     .get('/repos/member')
@@ -5348,7 +5080,6 @@ function loadAdvancedOptions(sceneId, owner, name) {
     .catch(function () {
       return null
     })
-  // 分支
   loadBranches(owner, name)
   Promise.all([reposReq, optionsReq]).then(function (res) {
     linkedRepoOptions.value = res[0] || []
@@ -5366,21 +5097,17 @@ function loadAdvancedOptions(sceneId, owner, name) {
         scope: f.scope || ['all'],
         preset: !!f.preset,
         description: f.description || '',
-        // Issue #885: 服务端对密钥只给占位（value:"" + has_value），标记 keepValue 后
-        // 保存时提交 keep_value 由服务端保留旧值；用户输入即清除
         hasValue: !!f.has_value,
         keepValue: !!(sec && f.has_value && !f.value),
       }
     })
     linkedRepos.value = (d.linked_repos || []).map(function (lr) {
-      // 历史裸键规范化为带前缀键，保证 select 回显与分支平台解析一致
       return {
         repoKey: normalizeLinkedRepoKey(lr.repo_key, linkedRepoOptions.value),
         branch: lr.branch || '',
         branches: [],
       }
     })
-    // 预填关联仓库分支
     linkedRepos.value.forEach(function (lr, i) {
       if (lr.repoKey) loadLinkedBranches(i)
     })
@@ -5415,17 +5142,11 @@ function saveAdvancedOptions() {
       app().showToast(e.detail?.message || e.message || '保存失败')
     })
 }
-// 内联编辑（名称/描述）
-// Save on blur: clicking outside the editor commits the value, same as Enter.
-// Enter already clears the editing flag, so the blur handler returns early and
-// never issues a second PUT for the same edit.
 function onInlineBlur(field) {
   if (field === 'name') {
     if (!inlineEdit.value) return
   } else if (!inlineEditDesc.value) return
   const val = (field === 'name' ? inlineName.value : inlineDesc.value).trim()
-  // A scene name may not be empty: discard the edit silently instead of
-  // submitting an invalid value or nagging the user with a toast on blur.
   if (field === 'name' && !val) {
     inlineEdit.value = false
     return
@@ -5449,7 +5170,6 @@ function saveInlineEdit(field) {
   }
   if (field === 'name') inlineEdit.value = false
   else inlineEditDesc.value = false
-  // 先取权威 pipeline nodes
   API()
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value))
     .then(function (d) {
@@ -5483,7 +5203,6 @@ function saveInlineEdit(field) {
       app().showToast(t('dv2.load_scene_failed') + (err.message || ''))
     })
 }
-// PR 订阅
 function togglePrSubscription() {
   const newOn = !detailPrSub.value
   detailPrSub.value = newOn
@@ -5504,23 +5223,18 @@ function togglePrSubscription() {
       app().showToast(t('dv2.save_failed_prefix') + (e.detail?.message || e.message))
     })
 }
-// 流程编辑
 function enterFlowEdit() {
-  // 进入编辑态前先给可见反馈：依赖请求失败时原来被空 catch 吞掉，
-  // 用户只看到「点了编辑没反应」（本次线上就是被 39s 的 pipeline 查询拖住）。
   const _fail = function (e) {
     console.error('[enterFlowEdit] 进入编辑态失败', e)
     app().showToast((e && e.message) || t('load_failed') || '加载失败，请重试', 5000)
   }
   if (app() && app().showToast) app().showToast(t('loading') || '加载中...', '', 1200)
-  // 获取权威 dashData + pipeline nodes
   API()
     .get('/dashboard/' + dashOwner.value + '/' + dashName.value)
     .then(function (dashData2) {
       G.window._dashboardData = dashData2
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
-      // Issue #3508：进入流程编辑时刷新引擎健康双指标
       if (detail.value && detail.value.id) loadSceneEngineHealth(detail.value.id)
       API()
         .get(
@@ -5532,17 +5246,14 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
-          // 基线 = 服务端当前形态；若随后恢复了草稿，diff 自然为「有未保存改动」
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
           saveDashEditMode('edit', detail.value.id)
-          // Issue #407: 恢复编辑草稿
           const draft = restoreDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
           if (draft) applyDraftNodes(draft)
         })
         .catch(function (e2) {
-          // 流程数据取不到仍允许进编辑态（用空节点兜底），但要留痕
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
           editBaseline.value = editNodesSnapshot()
@@ -5563,7 +5274,6 @@ function buildEditNodes(originalNodes, ags) {
         return x.agent_type === at
       }) || {}
     if (node) {
-      // Issue #5999：soul-only 节点不得被 agents 默认技能补成「两者」。
       const _nodeHasSoul = !!(node.soul && String(node.soul).trim())
       const _display = _nodeHasSoul
         ? (node.skill_display_name || node.soul_name || t('soul_mode_soul'))
@@ -5616,7 +5326,6 @@ function buildEditNodes(originalNodes, ags) {
   })
 }
 function saveSceneEdit() {
-  // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
   const soulErr = validateSoulNodes(editNodes.value)
   if (soulErr) {
     app().showToast(soulErr)
@@ -5637,16 +5346,12 @@ function saveSceneEdit() {
       clearDashEditMode()
       clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
       app().showToast(t('scene_saved'))
-      // 重新加载详情（查看模式）
       loadSceneDetail(detail.value.id)
-      // #3355：保存后 1.5s 自动 reload——防后端缺 plugins 字段回包时插件标签
-      // 渲染丢失（对齐老版线 dashboard.js 终态行为）
       setTimeout(function () {
         G.window.location.reload()
       }, 1500)
     })
     .catch(function (e) {
-      // Issue #1564：技能 scope 冲突 → 按后端 400 violations[] 对节点标红，就地修正
       const viols = (e && e.detail && e.detail.violations) || []
       if (viols.length) {
         resetScopeViolations(viols)
@@ -5667,7 +5372,6 @@ function cancelSceneEdit() {
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
-// 复制场景（Issue #402）
 function copySceneFromDetail() {
   const sn = detail.value.display_name || detail.value.name || ''
   copyDlg.name = (sn + '-copy').slice(0, 40)
@@ -5702,7 +5406,6 @@ function doCopyScene() {
       linked_repos: [],
     }
   }
-  // 引擎清洗
   const okEng = {}
   Object.keys(agentEngines.value || {}).forEach(function (ty) {
     okEng[ty] = (agentEngines.value[ty] || []).map(function (e) {
@@ -5731,7 +5434,6 @@ function doCopyScene() {
     })
     n.engine_priorities = keptPrio
   })
-  // 名称冲突处理
   const existing = {}
   srcList.forEach(function (s) {
     existing[(s.name || '').trim()] = 1
@@ -5760,7 +5462,6 @@ function doCopyScene() {
       app().showToast(t('copy_failed', { msg: e.detail?.message || e.message }))
     })
 }
-// 删除场景
 function confirmDeleteScene(sceneId, sceneName) {
   deleteDlg.id = sceneId
   deleteDlg.name = sceneName
@@ -5785,7 +5486,6 @@ function doDeleteScene() {
       app().showToast(t('delete_failed', { msg: e.detail?.message || e.message }))
     })
 }
-// ═══ Issue #461: 场景级访问地址（地球仪三态） ═══
 function loadSceneDeployUrl(sceneId) {
   if (!sceneId) return
   API()
@@ -5834,7 +5534,6 @@ function saveDeployUrl() {
       app().showToast((e && e.detail && e.detail.message) || (e && e.message) || '保存失败')
     })
 }
-// 长按 600ms 进入编辑（桌面右键同样触发）
 function deployUrlPressStart() {
   clearTimeout(deployUrlPressTimer)
   deployUrlPressTimer = setTimeout(startDeployUrlEdit, 600)
@@ -5842,7 +5541,6 @@ function deployUrlPressStart() {
 function deployUrlPressEnd() {
   clearTimeout(deployUrlPressTimer)
 }
-// ═══ 相关流水线（服务端按场景分页，Issue #1077-S） ═══
 const PIPE_SIZE = 10
 const scenePipeTotal = ref(0)
 const scenePipeActiveN = ref(0)
@@ -5866,7 +5564,6 @@ function loadScenePipePage(sceneId, page) {
   if (!sceneId) return
   const repo = (dashData.value && dashData.value.repo) || ''
   const bare = stripRepoPrefix(repo)
-  // 同名仓跨平台隔离：把带前缀的 repo_key 一并传给后端（缺省=历史合并行为）
   const rkQs = String(repo).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(repo) : ''
   if (bare.indexOf('/') < 0) return
   const p = Math.max(0, parseInt(page, 10) || 0)
@@ -5887,7 +5584,7 @@ function loadScenePipePage(sceneId, page) {
         rkQs
     )
     .then(function (d) {
-      if (seq !== scenePipeSeq.value) return // 场景已切换
+      if (seq !== scenePipeSeq.value) return
       pipesLoading.value = false
       let rows = (d.history || []).slice()
       if (d.active && p === 0) rows = [d.active].concat(rows)
@@ -5939,7 +5636,6 @@ function pipeAgentClick(p, j) {
     (p.stages && p.stages[j] && p.stages[j].latest_event && p.stages[j].latest_event.seq) || ''
   if (hasAgent && evSeq) app().nav('event', evSeq)
 }
-// Issue #166: 场景流水线 → 跳转任务中心对应需求详情
 function jumpFromScenePipeline(p) {
   const issueNum = String(p.issue_id || '').replace(/^#/, '')
   let latestSeq = ''
@@ -5965,7 +5661,6 @@ function jumpFromScenePipeline(p) {
   }
   app().nav('tasks')
 }
-// ═══ 智能推荐规则 ═══
 function openSceneRecommendModal() {
   recDlg.open = true
   recDlg.loaded = false
@@ -5990,7 +5685,7 @@ function openSceneRecommendModal() {
         return { scene_id: r.scene_id, condition: r.condition }
       })
       recDlg.useFallbackAsDefault = !!cfg.use_fallback_as_default
-      recDlg.loaded = true // Issue #487：场景列表就绪前禁用添加/保存，避免空选项静默丢规则
+      recDlg.loaded = true
     })
     .catch(function (e) {
       app().showToast(t('dv2.load_recommend_failed') + (e.message || ''))
@@ -6028,10 +5723,6 @@ function saveSceneRecommend() {
     })
 }
 
-// ═══ Issue #7037：托管不完整提示（工作区顶部）═══
-// 单一判定来自 /repos/member 的 missing（后端 credential_state_fields，全量缺项，
-// 含 webhook 未建）；兼容字段 credential_missing 只覆盖「webhook 已建但凭据不全」那一段，
-// 不能单独用。前端不另算凭据完整性。
 const credHintVisible = ref(false)
 function hostHintText() {
   return G.I18N.t('settings.host.half_hosted_hint')
@@ -6039,14 +5730,9 @@ function hostHintText() {
 function openRepoAccessFromWorkspace() {
   const repo = currentRepo()
   if (!repo) return
-  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用同一实现。
   stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
   if (app().nav) app().nav('settings')
 }
-// 顶部提示只需一行仓库状态，不为此单独拉一次全量 /repos/member：复用已有两条来源
-//   1) 已加载的成员仓库清单（linkedRepoOptions）直接用；
-//   2) 同一时刻的并发调用共享一个在途请求（in-flight 去重）。
-// 一次挂载最多一个请求，且不做跨挂载缓存——不存在陈旧时间窗。
 const _memberReposInflight = { current: null }
 function _memberRepos() {
   if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
@@ -6081,9 +5767,7 @@ function loadCredentialHint() {
         rows.find(function (r) {
           return r.full_name === fullName
         })
-      // 存在性判定与卡片/排序共用同一实现（lib/repos-managed）。
       const managed = isRepoManaged(row)
-      // 缺项读全量 missing（兼容字段 credential_missing 只覆盖「webhook 已建」那一段）。
       const incomplete = !!(row && ((row.missing || []).length
         || (row.credential_missing_fields || []).length || row.credential_missing))
       credHintVisible.value = !!(managed && incomplete)
@@ -6093,29 +5777,21 @@ function loadCredentialHint() {
     })
 }
 
-// ═══ 生命周期 ═══
-// 切仓（app.js switchRepo）会广播 grape:repo-change：顶部「托管凭据未补全」提示必须
-// 跟着当前仓库重算，否则提示会停在旧仓的结论上。
 function _onRepoChange() {
   loadCredentialHint()
 }
 onMounted(function () {
   loadCredentialHint()
   window.addEventListener('grape:repo-change', _onRepoChange)
-  // 引擎弹窗内的场景筛选下拉靠 outside-click 收起（技能面板已改弹窗，不再由这里关闭）
   document.addEventListener('click', onDocClick)
-  // #3355：节点插件中文名映射（installed ∪ 市场）
   loadPluginNameMap()
   installNavGuard()
   if (props.initialData) {
-    // renderDashboard(data) 契约：app.js 加载数据后注入
     renderDash(props.initialData)
   } else if (props.initialDetailId) {
-    // renderSceneDetailLocal(id) 契约：自加载
     G.window._currentView = 'scene-detail-local'
     loadSceneDetail(props.initialDetailId)
   } else {
-    // 兜底：自加载 dashboard（通常 app.js 已注入 data）
     loadError.value = ''
     loaded.value = false
     const repo = currentRepo()
@@ -6156,7 +5832,6 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
-/* Issue #7037：工作区顶部托管不完整提示（细条，不抢主内容） */
 .dbv-credhint {
   display: flex;
   align-items: center;
@@ -6174,7 +5849,6 @@ onBeforeUnmount(function () {
   text-decoration: underline;
   color: inherit;
 }
-/* 按钮 */
 .ap-btn {
   padding: 7px 18px;
   border-radius: 10px;
@@ -6201,7 +5875,6 @@ onBeforeUnmount(function () {
   border-color: var(--r);
   color: var(--on-accent);
 }
-/* Hero */
 .ap-hero {
   background: var(--glass-hero);
   backdrop-filter: blur(12px);
@@ -6290,7 +5963,6 @@ onBeforeUnmount(function () {
 .dbv-vcs-tip { position: absolute; top: calc(100% + 8px); left: 0; z-index: 60; display: flex; flex-direction: column; gap: 6px; width: max-content; max-width: min(380px, 80vw); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--b); background: var(--bg); color: var(--t); box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 12px; line-height: 1.6; font-weight: 400; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .15s ease, transform .15s ease; transform: translateY(-3px); }
 .dbv-vcs-wrap:hover .dbv-vcs-tip, .dbv-vcs-wrap:focus-within .dbv-vcs-tip { opacity: 1; visibility: visible; transform: translateY(0); }
 .dbv-vcs-tip-row b { display: block; color: var(--a-text); font-size: 11px; }
-/* host banner */
 .dbv-hostbanner {
   display: flex;
   align-items: center;
@@ -6333,7 +6005,6 @@ onBeforeUnmount(function () {
   background: var(--r);
   color: var(--on-accent);
 }
-/* 市场卡 */
 .dbv-marketcard {
   margin-bottom: 16px;
   background: color-mix(in srgb, var(--c) 62%, transparent);
@@ -6360,7 +6031,6 @@ onBeforeUnmount(function () {
   color: var(--t3);
   line-height: 1.5;
 }
-/* 场景卡 */
 .dbv-scenecard {
   background: color-mix(in srgb, var(--c) 62%, transparent);
   backdrop-filter: blur(16px);
@@ -6380,7 +6050,6 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 12px;
 }
-/* 作用域分段：全部 / 个人（个人 = 我创建的 Loop，切档即重拉第一页） */
 .dbv-sceneseg {
   display: inline-flex;
   gap: 2px;
@@ -6468,7 +6137,6 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
 }
-/* Repo-shared pin toggle on the row. */
 .scn-pin-toggle {
   display: inline-flex;
   align-items: center;
@@ -6568,11 +6236,9 @@ onBeforeUnmount(function () {
   color: #af52de;
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
-/* 空态 */
 .dbv-emp {
   margin-bottom: 16px;
 }
-/* 头卡（创建/详情） */
 .dbv-headcard {
   padding: 20px 24px;
   margin-bottom: 16px;
@@ -6676,11 +6342,7 @@ onBeforeUnmount(function () {
   background: var(--a);
   color: var(--on-accent);
 }
-/* 详情卡 */
 .det-card-wrap {
-  /* 2026-11-16：原为 62% 玻璃 + blur16。场景详情页背景就是 --bg，
-     62% 白叠上去与背景几乎同色 → 区块内的 Agent 卡片/相关需求表全都“没有轮廓”。
-     改为实心亮面(--c) + 发丝描边，卡片才有可立界的父面。 */
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -6699,7 +6361,6 @@ onBeforeUnmount(function () {
   font-weight: 600;
   margin: 0;
 }
-/* 流程卡 */
 .ap-grid {
   display: flex;
   gap: 12px;
@@ -6724,11 +6385,6 @@ onBeforeUnmount(function () {
   min-width: 0;
   max-width: 260px;
   min-height: 260px;
-  /* 2026-11-16（第二轮，按验收意见）：卡片干脆**无边框**——靠「父面实心 --c、
-     卡片回落 --bg」的层次 + 一层软阴影立起来，不再用 1px 描边，避免边缘割裂。
-     查看态/编辑态共用同一个 .ap-nd。 */
-  /* 2026-11-16（第四轮）：底色再往背景色靠——62% 亮面 + 38% 背景，与面板只差 4~5 级，
-     仍可分辨；抬升感留给 hover 的阴影/位移（不动布局）。 */
   background: color-mix(in srgb, var(--c) 62%, var(--bg));
   border: none;
   border-radius: 18px;
@@ -6740,8 +6396,6 @@ onBeforeUnmount(function () {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 .ap-nd:hover {
-  /* 2026-11-16（第三轮）：hover 不再跳到 --c —— 那等于跟父面板同色，卡片直接消失。
-     底色只提亮一小档（始终与面板保持可见差值），抬升感交给阴影 + 上浮。 */
   background: color-mix(in srgb, var(--c) 80%, var(--bg));
   box-shadow:
     0 14px 32px rgba(0, 0, 0, 0.14),
@@ -6837,7 +6491,6 @@ onBeforeUnmount(function () {
   font-size: 11px;
   color: var(--t3);
 }
-/* #3355：节点插件标签 */
 .ap-nd-plugbox {
   flex: 1;
   justify-content: center;
@@ -6889,9 +6542,6 @@ onBeforeUnmount(function () {
   font-weight: 500;
   color: var(--t);
 }
-/* 技能触发按钮（2026-11-19 用户口径：不再用下拉框样式，改成跟「选择引擎」同款的文字按钮）。
- * 外观完全复用 .ap-nd-engbtn（透明底 + hairline 描边 + 999px 药丸 + hover 转强调色），
- * 这里只补：随内容变宽、超长省略、未选态更淡。 */
 .dbv-skillbtn {
   max-width: 100%;
   display: inline-flex;
@@ -6909,7 +6559,6 @@ onBeforeUnmount(function () {
 .dbv-skillbtn.is-unset {
   color: var(--t3);
 }
-/* Issue #4041：个人技能「个人技能·所有者」徽标 + 风险条 */
 .dbv-skill-badge {
   display: inline-block;
   margin-left: 6px;
@@ -6922,9 +6571,7 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   vertical-align: middle;
 }
-/* Issue #5999/#6525：场景节点 Soul —— 弹窗内编辑区、徽标 */
 
-/* ═══ Issue #6525 终版：合并「不绑定技能+自定义 Soul」选项 · 原地大输入框 ═══ */
 .skm-soul-input--grow {
   width: 100%;
   min-height: 220px;
@@ -7064,8 +6711,6 @@ onBeforeUnmount(function () {
   margin: 0 4px;
   flex-shrink: 0;
 }
-/* 引擎徽章 —— :deep 必须：徽章是 v-html 注入的裸 span，无 scope 属性，
-   scoped 规则 .dbv-engbadge[data-v-xxx] 匹配不上会退化为纯黑文本（胶囊丢失） */
 :deep(.dbv-engbadge) {
   display: inline-flex;
   align-items: center;
@@ -7076,8 +6721,6 @@ onBeforeUnmount(function () {
   border-radius: 999px;
 }
 :deep(.dbv-engbadge.green) {
-  /* 原写法 `var(--g-fill)14` 是无效语法（变量后直接拼两位十六进制），浏览器整条丢弃 → 无底色；
-     统一改成 color-mix 派生（浅色 12% / 暗色同值），与 red/gray 口径一致 */
   background: color-mix(in srgb, var(--g) 12%, transparent);
   color: var(--g);
 }
@@ -7093,8 +6736,6 @@ onBeforeUnmount(function () {
   background: #86868b14;
   color: var(--t3);
 }
-/* selector 摘要徽章（广播 · N 个引擎 · M 离线）三态：浅色/暗色各一套。
-   浅色值沿用原内联口径（#f0fdf4/#fffbeb/#f5f5f7），暗色换成同色系低透明度底 + 提亮字。 */
 :deep(.dbv-engbadge.hit) {
   background: #f0fdf4;
   color: var(--chart-success, #15803d);
@@ -7107,7 +6748,6 @@ onBeforeUnmount(function () {
   background: #f5f5f7;
   color: #6b7280;
 }
-/* 暗色：用整段 :global(...) 包裹（:global 与 :deep 叠用会产出不可控选择器） */
 :global([data-theme-mode='dark'] .dbv-engbadge.hit) {
   background: rgba(48, 209, 88, 0.18);
   color: #30d158;
@@ -7134,19 +6774,16 @@ onBeforeUnmount(function () {
     color: #aeaeb2;
   }
 }
-/* Issue #3508：健康分不足（介于健康与不可达之间的黄色告警档） */
 :deep(.dbv-engbadge.yellow) {
   background: color-mix(in srgb, var(--c-warning) 10%, transparent);
   color: var(--c-warning);
 }
-/* Issue #3508：节点引擎健康双指标行 */
 :deep(.dbv-enghealth) {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   margin-top: 4px;
 }
-/* Issue #3508：健康加载失败兜底（可重试，不白屏） */
 .dbv-enghealth-err {
   font-size: 12px;
   color: var(--r);
@@ -7160,7 +6797,6 @@ onBeforeUnmount(function () {
   cursor: pointer;
   text-decoration: underline;
 }
-/* PR 订阅 */
 .dbv-prsub {
   padding: 16px 24px;
   display: flex;
@@ -7197,7 +6833,6 @@ onBeforeUnmount(function () {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  /* 旋钮固定白：暗色下要压在浅色轨道上才看得见（不随 --c 翻转） */
   background: var(--on-accent);
   position: absolute;
   top: 2px;
@@ -7208,7 +6843,6 @@ onBeforeUnmount(function () {
 .dbv-switch.on .dbv-knob {
   left: 20px;
 }
-/* 高级选项 */
 .adv-row {
   display: flex;
   align-items: center;
@@ -7394,7 +7028,6 @@ onBeforeUnmount(function () {
   gap: 8px;
   margin-top: 8px;
 }
-/* 两个按钮同高同基线，避免一高一低 */
 .dbv-cf-actions .dbv-detect-btn,
 .dbv-cf-actions .dbv-addbtn-sm {
   display: inline-flex;
@@ -7509,8 +7142,6 @@ onBeforeUnmount(function () {
   margin-top: 8px;
   font-size: 11px;
 }
-/* 关联仓库 */
-/* Issue #4962：项目名称搜索框 + 关注优先选项 */
 .dbv-lrsearchwrap {
   position: relative;
   display: flex;
@@ -7534,7 +7165,6 @@ onBeforeUnmount(function () {
   gap: 8px;
   align-items: center;
 }
-/* 关联仓库下拉：沿用下拉组件的浮层，但行内宽度固定，不抢分支下拉的位置 */
 .dbv-lrrow .dbv-lrrepo.agss {
   flex: 0 0 220px;
   max-width: 220px;
@@ -7563,7 +7193,6 @@ onBeforeUnmount(function () {
   cursor: pointer;
   font-family: inherit;
 }
-/* 流水线表 */
 .pl-stat {
   text-align: center;
   padding: 8px 16px;
@@ -7616,14 +7245,6 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t3);
 }
-/* ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版 + 明确的可点框）═══
- * 三层底色，一眼看清「哪里能点」：
- *   ① 弹窗面板 var(--c) 实心面（不再透出页面，避免底色发灰）
- *   ② 列表底槽 var(--bg) + 内描边 hairline，框住可滚动区域
- *   ③ 每一行是 var(--c) 的圆角小卡 + 1px 描边；hover 描边转强调色，选中再加 3px 左缘实心条
- * 排版仍是编辑式：微字距小标 + 负字距大标题 + tabular 规格行 + 单一实心 CTA。
- * 滚动条与全局同一几何（6px / 圆角 3px），只是把颜色换成主题感知的 t3 透明度，
- * 避免全局 rgba(0,0,0,.15) 在暗色玻璃上几乎看不见。 */
 .dbv-skillmodal {
   width: min(620px, calc(100vw - 32px));
   max-height: min(88vh, 780px);
@@ -7737,7 +7358,6 @@ onBeforeUnmount(function () {
 .skm-qclear:hover {
   color: var(--t);
 }
-/* 底槽：把可滚动区域框出来 */
 .skm-well {
   flex: 1;
   min-height: 0;
@@ -7769,7 +7389,6 @@ onBeforeUnmount(function () {
 .skm-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--t3) 68%, transparent);
 }
-/* 每一行 = 明确可点的小卡 */
 .skm-row {
   width: 100%;
   display: flex;
@@ -7990,7 +7609,6 @@ onBeforeUnmount(function () {
     transition: none !important;
   }
 }
-/* 引擎弹窗 */
 .rtv-modal-ov {
   position: fixed;
   inset: 0;
@@ -8001,7 +7619,6 @@ onBeforeUnmount(function () {
   justify-content: center;
 }
 
-/* ── Issue #1208 selector 两模式弹窗 ── */
 .dbv-engmodes {
   display: flex;
   gap: 18px;
@@ -8067,13 +7684,11 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   font-size: 12.5px;
   cursor: pointer;
-  /* 2026-11-18：浅色保持原值不动，暗色另给覆盖块（暗色下不再是一排亮白药丸） */
   border: 1px solid #e8e8ed;
   color: var(--t1, var(--t, #1d1d1f));
   background: #f5f5f7;
   font-weight: 500;
 }
-/* 暗色：实例/标签面板的选项药丸跟随暗色卡片（浅色值上面一条保持原样） */
 :global([data-theme-mode='dark'] .dbv-selchip) {
   border-color: #3a3a3c;
   background: #1e1e20;
@@ -8112,7 +7727,6 @@ onBeforeUnmount(function () {
 .dbv-selclear:hover {
   color: #d32f2f;
 }
-/* 暗色：清除已选标签药丸（浅色值上面保持原样）——浅底在暗色弹窗里过亮、灰字看不清 */
 :global([data-theme-mode='dark'] .dbv-selclear) {
   border-color: #3a3a3c;
   background: rgba(255, 255, 255, 0.06);
@@ -8213,7 +7827,6 @@ onBeforeUnmount(function () {
 .dbv-prevrow.hit .dbv-prevname {
   color: var(--t1, var(--t, #1d1d1f));
 }
-/* 三组命中预览：状态类承载配色（浅色值与原内联值逐字一致） */
 .dbv-secwrap.hit {
   border-color: #bbf7d0;
   background: #f0fdf4;
@@ -8244,7 +7857,6 @@ onBeforeUnmount(function () {
 .dbv-secgroupt.miss {
   color: #86868b;
 }
-/* 暗色档：三组预览与行卡片（用户 2026-11-18：暗色下这三组没有暗夜效果） */
 :global([data-theme-mode='dark'] .dbv-secwrap.hit) {
   border-color: rgba(48, 209, 88, 0.32);
   background: rgba(48, 209, 88, 0.1);
@@ -8375,7 +7987,6 @@ onBeforeUnmount(function () {
   cursor: help;
   flex-shrink: 0;
 }
-/* 未命中原因自绘浮层（跟随鼠标、越界内收、可换行） */
 .dbv-reasontip {
   position: fixed;
   z-index: 10050;
@@ -8397,7 +8008,6 @@ onBeforeUnmount(function () {
   backdrop-filter: blur(20px);
   border-radius: 18px;
   padding: 28px;
-  /* Issue #1208 用户口径 2026-11-09：两模式同尺寸（640×min(90vh,760)），切换只换内容不跳尺寸 */
   width: min(640px, calc(100vw - 32px));
   height: min(90vh, 760px);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
@@ -8458,7 +8068,6 @@ onBeforeUnmount(function () {
   border: none !important;
   cursor: default !important;
 }
-/* 右侧弹簧：`.dbv-engfilters > span` 的胶囊样式会给空 span 画出长条，必须整类摘掉 */
 .dbv-engspacer {
   flex: 1;
   border: none !important;
@@ -8466,9 +8075,6 @@ onBeforeUnmount(function () {
   padding: 0 !important;
   cursor: default !important;
 }
-/* 分组标题（类型 / 归属）：不能被 `.dbv-engfilters > span` 的胶囊样式收编 */
-/* 选择器必须带 .dbv-engfilters 前缀提高优先级：`.dbv-engfilters > span` 也是 (0,1,1)，
-   只写 .dbv-enggrp 会被它的胶囊字色/字重盖掉（只有 !important 的几何生效） */
 .dbv-engfilters > .dbv-enggrp {
   font-size: 11px;
   color: var(--t2);
@@ -8480,7 +8086,6 @@ onBeforeUnmount(function () {
   margin-right: 2px;
   cursor: default !important;
 }
-/* 场景多选下拉（实例面板） */
 .dbv-engfilters .dbv-ddwrap {
   position: relative;
   display: inline-block;
@@ -8633,7 +8238,6 @@ onBeforeUnmount(function () {
   font-weight: 500;
   flex-shrink: 0;
 }
-/* Issue #3564：实例绑定优先级（仅勾选后出现，空=未配置最低档） */
 .dbv-engprio {
   margin-left: 8px;
   flex-shrink: 0;
@@ -8657,7 +8261,6 @@ onBeforeUnmount(function () {
   margin-top: 16px;
   flex-shrink: 0;
 }
-/* 复制/删除弹窗 */
 .dbv-copymodal {
   background: var(--c);
   border-radius: 18px;
@@ -8709,7 +8312,6 @@ onBeforeUnmount(function () {
   margin: -8px 0 12px;
   line-height: 1.4;
 }
-/* Issue #501: 场景列表检索 + 分页 */
 .dbv-scenehead-right {
   display: flex;
   gap: 8px;
@@ -8745,7 +8347,6 @@ onBeforeUnmount(function () {
   font-size: 12px;
   line-height: 1;
 }
-/* ═══ 列表分页（对齐工作台原型 TinyVUE pager 样式） ═══ */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -8957,7 +8558,6 @@ onBeforeUnmount(function () {
     margin-right: 0;
   }
 }
-/* Issue #461: 场景访问地址地球仪三态 */
 .dbv-deployglobe {
   margin-top: 4px;
   display: flex;
@@ -9006,7 +8606,6 @@ onBeforeUnmount(function () {
   padding: 2px 10px;
   font-size: 11px;
 }
-/* 推荐规则弹窗：头部 / 内容 / 底部，对齐原型弹框布局 */
 .rtv-modal-ov .dbv-recmodal {
   width: 520px;
   max-width: 92vw;
@@ -9232,10 +8831,6 @@ onBeforeUnmount(function () {
   cursor: not-allowed;
 }
 
-/* ═══ 引擎选择弹窗：视觉与技能弹窗同步（2026-11-18）═══
- * 只改配色/描边/字体，不动结构、尺寸、两模式、筛选、分组折叠与底部按钮。
- * 层级同技能弹窗：实心面板 → var(--bg) 底槽 → 每行 var(--c) 小卡。
- * §23 全局「弹窗统一」用 !important 把 .dbv-engmodal 压成玻璃，这里用「遮罩>面板」双类 + !important 夺回控制权。 */
 .rtv-modal-ov .dbv-engmodal {
   background: var(--c) !important;
   -webkit-backdrop-filter: none !important;
@@ -9256,7 +8851,6 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   letter-spacing: 0.01em;
 }
-/* 两模式切换：细线分段控件（radio 仍可见，交互不变） */
 .dbv-engmodes {
   background: var(--bg);
   border: 1px solid var(--hairline);
@@ -9274,7 +8868,6 @@ onBeforeUnmount(function () {
   color: var(--a-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
-/* 列表底槽：把可滚区框出来 */
 .dbv-englist,
 .dbv-selpanel {
   background: var(--bg);
@@ -9288,7 +8881,6 @@ onBeforeUnmount(function () {
 .dbv-selpanel {
   padding: 10px 8px 8px;
 }
-/* 每行 = 明确可点的小卡 */
 .dbv-engitem {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -9307,7 +8899,6 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 7%, var(--c));
   box-shadow: inset 3px 0 0 var(--a);
 }
-/* 分组小标：同一套字距 */
 .dbv-enggroup,
 .dbv-selgroup-t,
 .dbv-selprevtitle {
@@ -9324,7 +8915,6 @@ onBeforeUnmount(function () {
 .dbv-selprevtitle {
   margin: 14px 8px 6px;
 }
-/* 搜索框：灰底细描边，聚焦转强调色 */
 .dbv-engsearch {
   border: 1px solid var(--hairline);
   border-radius: 10px;
@@ -9337,7 +8927,6 @@ onBeforeUnmount(function () {
   border-color: var(--a);
   background: var(--c);
 }
-/* 标签模式：命中预览行同步小卡；Chip 选中收敛到唯一强调色 */
 .dbv-prevrow {
   background: var(--c);
   border: 1px solid var(--hairline);
@@ -9364,7 +8953,6 @@ onBeforeUnmount(function () {
 .dbv-selsummary {
   letter-spacing: 0.02em;
 }
-/* 底部：一条细线收口，按钮本身不动 */
 .dbv-engfoot {
   border-top: 1px solid var(--hairline);
   margin-top: 12px;

@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""一次性补全脚本（weekly-05 阶段 B-3，可选）：把存量 event.json 的结构化产出/日志补写进 events 表。
-
-背景：阶段 A 起新事件结构化产出写 events.structured_output、执行日志写 events.agent_logs；
-存量历史 event.json 文件（阶段 A 之前）仍只存文件。本脚本遍历 workspace 下存量 event.json，
-把 `pipeline[].output` → events.structured_output、`logs` → events.agent_logs 补写，
-减少详情页对文件的回退依赖。幂等：仅覆盖 structured_output 为 NULL 的行。
-
-用法（在服务端执行）：
-  cd /opt/grape && python3 scripts/backfill_event_archive_to_events.py [--dry-run]
-
-安全：只 UPDATE 目标行；不做删除。异常行跳过并计数。
-"""
 import os
 import sys
 import json
@@ -22,7 +10,6 @@ from src.kernel.config import WORKSPACE_DIR
 
 
 def _iter_event_json_files():
-    """遍历 {WORKSPACE_DIR}/**/issues/**/event.json"""
     base = WORKSPACE_DIR
     for root, dirs, files in os.walk(base):
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
@@ -31,14 +18,11 @@ def _iter_event_json_files():
 
 
 def _locate_seq_repo(path) -> tuple[str | None, list]:
-    """从 event.json 文件反推 repo_key（路径含 repo_key/issues/n/）。"""
     try:
         rel = os.path.relpath(path, base := WORKSPACE_DIR)
-        # rel 形如：gitcode/org/repo/issues/5/event.json 或 gitcode:org/repo/... 简化处理
         if os.sep not in rel:
             return None, []
         parts = rel.split(os.sep)
-        # 格式 {provider}/{owner}/{repo}/issues/{n}/event.json
         if "issues" not in parts:
             return None, []
         idx = parts.index("issues")

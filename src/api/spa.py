@@ -1,12 +1,3 @@
-"""共享 SPA / 静态资源路由（Issue #596 P1：从 main.py 抽出，A 进程复用）。
-
-包含：/static mount、issue_attachments、community_uploads、
-NoCacheStaticMiddleware、i18n boost 注入、auth 页面、SPA catch-all、
-/admin、/account、/oauth-popup-callback.html。
-
-仅 A 进程（grape_server.py）与单进程模式（main.py）调用——B/C 进程
-不提供前端页面。
-"""
 import asyncio
 import json as _json_mod
 import logging
@@ -19,16 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect
 
-# Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 
 
 def _grape_version_script() -> str:
-    """window.GRAPE_VERSION：faro.js 的 app_version 用它归因到具体 commit。
-
-    sha 复用 openapi._source_commit（env 注入优先、attached-HEAD git 兜底、
-    否则 'unknown'，见 issue #5326 守卫）；前端拿不到时回落自身 'dev' 链。
-    """
     from src.api.openapi import _source_commit
     sha = _source_commit()
     return f"window.GRAPE_VERSION={sha!r};"
@@ -36,29 +21,20 @@ def _grape_version_script() -> str:
 
 log = logging.getLogger(__name__)
 
-# Faro 上报反代上游（Alloy faro.receiver）。必须经 GRAPE_FARO_UPSTREAM 显式配置，
-# 无默认值：未配置时 /faro/collect 直接 503 disabled，避免把部署拓扑写进代码
-# （QA §1.1-1-5 / 架构审查 P2-1）。
 _FARO_UPSTREAM = os.environ.get("GRAPE_FARO_UPSTREAM", "").strip()
-# 单次上报体上限（SDK 批量上报通常 <64KB；公开端点防滥用）
 _FARO_MAX_BODY = int(os.environ.get("GRAPE_FARO_MAX_BODY", str(256 * 1024)))
 
-# 前端 RUM 脚本块的双向开关在 frontend_flags（与 feature flags 同一处下发源）：
-# 未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复。
 
 
-# 同源校验开关（默认开；无 Origin 的探针请求放行）
 _FARO_STRICT_ORIGIN = os.environ.get("GRAPE_FARO_STRICT_ORIGIN", "1").strip() not in ("0", "false", "no")
 
 
 def _registered(app: FastAPI, path: str, method: str = "GET") -> bool:
-    """该 (method, path) 是否已被别的装配函数注册过（Issue #3757）。"""
     from src.api.server_common import has_route
     return has_route(app, path, method)
 
 
 def _spa_post(app: FastAPI, path: str, *, include_in_schema: bool = True):
-    """幂等 POST 注册装饰器（同 `_spa_get`）。"""
     def deco(fn):
         if not _registered(app, path, "POST"):
             app.add_api_route(path, fn, methods=["POST"], include_in_schema=include_in_schema)
@@ -67,14 +43,6 @@ def _spa_post(app: FastAPI, path: str, *, include_in_schema: bool = True):
 
 
 def _spa_get(app: FastAPI, path: str, *, include_in_schema: bool = True):
-    """幂等 GET 注册装饰器（Issue #3757）。
-
-    `server_common.attach_frontend` 与 `install_spa_routes` 是同一批页面路由的两份
-    装配实现（M-1 架构守护），两个入口（main.py / grape_server.py）都会依次调用；
-    此前只有 mount 做了「已挂过就跳过」，**页面路由没有**——同一 path 进 app.routes
-    两遍，先注册者生效、第二份是死代码，却让路由注册表与契约唯一性双双失真。
-    这里把「已注册则不再挂载」补齐到路由级；返回原函数，保证退化时不丢 handler。
-    """
     def deco(fn):
         if not _registered(app, path):
             app.add_api_route(path, fn, methods=["GET"], include_in_schema=include_in_schema)
@@ -83,34 +51,22 @@ def _spa_get(app: FastAPI, path: str, *, include_in_schema: bool = True):
 
 
 def install_spa_routes(app: FastAPI) -> None:
-    """挂载静态资源 + SPA 路由（与 main.py 原实现一致，单一实现源）。
-
-    main.py 拆分时同样调用本函数（其原内联块删除）。
-    """
     from src.kernel.config import WORKSPACE_DIR as _WS_DIR
 
-    # M-1（架构守护）：server_common.attach_frontend 与这里的挂载点是同一批路径，
-    # 两个调用方（main.py / grape_server.py）都会依次调用 → 同一路径被 mount 两次，
-    # 先注册者生效。这里统一「已挂过就跳过」，保证只有一份实现真正生效。
     _mounted = {getattr(r, "name", None) for r in app.routes}
 
-    # Issue 附件静态服务（必须在 /static 之前 mount）
     _ISSUE_ATTACH_DIR = os.path.join(_WS_DIR, "..", "data", "issue_attachments")
     os.makedirs(_ISSUE_ATTACH_DIR, exist_ok=True)
     if "issue_attachments" not in _mounted:
         from src.api.server_common import IssueAttachmentStaticFiles
         app.mount("/static/issue_attachments", IssueAttachmentStaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
 
-    # Community uploads
     _api_dir = os.path.dirname(os.path.abspath(__file__))
     _COMMUNITY_UPLOAD_DIR = os.path.join(_api_dir, "data", "community_uploads")
     os.makedirs(_COMMUNITY_UPLOAD_DIR, exist_ok=True)
     if "community_uploads" not in _mounted:
         app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
 
-    # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
-    # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
-    # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
     from src.api.frontend_assets import (
         resolve_frontend_static_dirs,
         vue_dist_dir,
@@ -126,18 +82,11 @@ def install_spa_routes(app: FastAPI) -> None:
     if "static" not in _mounted:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-    # Vue refactor (phase 1): serve new Vue app build output under /static-vue/
-    # (approved Gate 0 option A). Temporary mount — removed when migration completes.
     _VUE_DIST_DIR = vue_dist_dir(_api_dir)
     if not os.path.isdir(_VUE_DIST_DIR):
         warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
     elif "static_vue" not in _mounted:
         class _VueSPAStaticFiles(StaticFiles):
-            """StaticFiles with history-mode fallback: 只吞 404，其余异常必须上抛。
-
-            M-1（架构守护）：与 server_common._VueSPAStaticFiles 语义对齐 —— 真实 5xx
-            被伪装成 200 HTML 会毁掉故障定位（INFO-3 原形态）。
-            """
             async def get_response(self, path, scope):
                 from starlette.exceptions import HTTPException as _HTTPExc
                 from starlette.responses import FileResponse as _FR
@@ -151,7 +100,6 @@ def install_spa_routes(app: FastAPI) -> None:
                     return resp
         app.mount("/static-vue", _VueSPAStaticFiles(directory=_VUE_DIST_DIR, html=True), name="static_vue")
 
-    # Static assets: allow browser caching with ETag revalidation.
     class NoCacheStaticMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
             resp = await call_next(request)
@@ -163,11 +111,9 @@ def install_spa_routes(app: FastAPI) -> None:
 
     from src.domains.mgmt.auth.email_service import is_email_configured as _is_email_configured
 
-    # ── i18n boost: 服务端注入翻译数据，消除首屏 i18n 闪动 ──
     _I18N_BOOST_CACHE = None
 
     def _get_i18n_boost():
-        """启动时读取 locale JSON，提取 auth 页面 [data-i18n] 需要的 key。"""
         nonlocal _I18N_BOOST_CACHE
         if _I18N_BOOST_CACHE is not None:
             return _I18N_BOOST_CACHE
@@ -226,7 +172,6 @@ def install_spa_routes(app: FastAPI) -> None:
             _I18N_BOOST_CACHE = '{}'
         return _I18N_BOOST_CACHE
 
-    # ── i18n early-translate: 内联翻译 script ──
     _EARLY_TRANSLATE_SCRIPT = '''<script>
 (function(){if(!window.__I18N_BOOST__)return;var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang==='zh'){document.documentElement.classList.remove('i18n-loading');return;}
 var P=window.__I18N_BOOST__[lang];if(!P)return;
@@ -236,7 +181,6 @@ var phs=document.querySelectorAll('[data-i18n-placeholder]');for(var i=0;i<phs.l
 document.documentElement.classList.remove('i18n-loading');})();
 </script>'''
 
-    # UC15（#535）：早期兑票内联脚本（治本方案）
     _EARLY_EXCHANGE_SCRIPT = '''<script>
 (function(){
   try {
@@ -282,15 +226,12 @@ document.documentElement.classList.remove('i18n-loading');})();
 </script>'''
 
     def _inject_email_configured(html: str) -> str:
-        """在 </head> 前注入邮箱/OAuth 配置状态 + i18n boost 翻译数据。"""
         from src.domains.mgmt.auth.providers import get_provider, list_providers
         from src.domains.mgmt.user.db import get_meta_value
         configured = _is_email_configured()
         val = 'true' if configured else 'false'
         cls = 'email-configured' if configured else 'email-not-configured'
         boost_json = _get_i18n_boost()
-        # D108（登录按钮零延迟）：注入完整渠道目录（固定展示序），app.js defer
-        # 阶段首帧渲染前同步生成按钮，不再等 /auth/providers AJAX
         try:
             from src.domains.mgmt.auth.providers import providers_catalog
             catalog = providers_catalog()
@@ -318,9 +259,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = html.replace('</head>', head_inject + '</head>', 1)
         html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)
         html = html.replace('</head>', _EARLY_EXCHANGE_SCRIPT + '</head>', 1)
-        # Issue #3395：注入前端功能开关（flag=0 时移除侧边栏插件入口整块）
         html = apply_feature_flags(html)
-        # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
         html = apply_faro_toggle(html)
         return html
 
@@ -330,7 +269,6 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = _inject_email_configured(html)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
-    # 官网落地页优先（同 server_common._landing_file；未配置时行为不变）
     _LANDING_DIR = os.environ.get("GRAPE_LANDING_DIR", "")
 
     _DOCS_DIR = os.environ.get("GRAPE_DOCS_DIR", "")
@@ -362,29 +300,12 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = _inject_email_configured(html)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
-    # Issue #3743：双前缀兼容——同一处理器叠加两条路由键（禁止复制实现）。
-    # 线上仍有旧前端产物按 /api/faro/collect 上报（此前路径命中 GET 兜底 → 405，
-    # 前端 RUM 全丢 6,078 条/日）；补注册 /api 前缀后两路径行为完全等价。
     @_spa_post(app, "/faro/collect")
     @_spa_post(app, "/api/faro/collect")
     async def faro_collect_proxy(request: Request):
-        """Faro 上报反代 → Alloy faro.receiver（前端 RUM）。
-
-        同源路径，避免浏览器直连内部地址 + 硬编码 host。
-        路由键两条：/faro/collect（新口径）与 /api/faro/collect（线上旧产物兼容）。
-        上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时返回 503 disabled。
-        透传 JSON body（gzip 由 SDK 自带 transport 处理），非 2xx 原样透传状态码。
-
-        公开端点防护（架构守护 Medium-2）：
-        - 同源校验：Origin/Referer 的 host 必须与请求 host 一致，否则 403
-          （可用 GRAPE_FARO_STRICT_ORIGIN=0 关闭，便于本地调试/无 Origin 的探针）
-        - 双重限体：content-length 预判 + 实际 body 校验，超限 413
-        - 无鉴权（浏览器 RUM 无法携带 token）；限速建议在 nginx 层配置
-        """
         if not _FARO_UPSTREAM:
             return Response(content='{"error":"faro relay disabled"}', status_code=503,
                             media_type="application/json")
-        # 同源校验（Origin 优先，其次 Referer）
         if _FARO_STRICT_ORIGIN:
             _origin = request.headers.get("origin") or request.headers.get("referer") or ""
             if _origin:
@@ -399,13 +320,9 @@ document.documentElement.classList.remove('i18n-loading');})();
             return Response(content='{"error":"payload too large"}', status_code=413,
                             media_type="application/json")
         import httpx
-        # Issue #4248：读取请求体也可能因客户端在途断开而抛异常（页面卸载/切换），
-        # 必须在本 handler 内兜住，避免直落全局兜底被记成服务端 500。
         try:
             body = await request.body()
         except (ClientDisconnect, asyncio.CancelledError):
-            # 客户端主动中止（nginx 记 499）：不是服务端故障。返回 499 让访问日志
-            # 与指标按状态码与 5xx 分离（499 不计入错误率）；仅 debug 留痕，避免刷屏。
             log.debug("faro collect: client disconnected while reading request body")
             return Response(content='{"error":"client disconnected"}', status_code=499,
                             media_type="application/json")
@@ -419,10 +336,6 @@ document.documentElement.classList.remove('i18n-loading');})();
             async with httpx.AsyncClient(timeout=10) as client:
                 upstream = await client.post(
                     _FARO_UPSTREAM, content=body, headers=headers)
-            # Issue #6292：RUM 遥测是 best-effort。上游 5xx 不能原样透传成网关 5xx——
-            # 否则上游（Alloy faro.receiver）故障会把 /faro/collect 变成持续错误面，
-            # 掩盖真实业务 5xx 率、放大告警。降级为 204（已接收并丢弃），保留 2xx/4xx
-            # （4xx 反映上报体本身的问题，属客户端语义）。
             if upstream.status_code >= 500:
                 log.warning(
                     "faro collect upstream unavailable: status=%s reason=upstream_unavailable",
@@ -431,7 +344,6 @@ document.documentElement.classList.remove('i18n-loading');})();
             return Response(content=upstream.content, status_code=upstream.status_code,
                             media_type="application/json")
         except Exception as e:
-            # Issue #6292：上游不可达同样降级 204，不放大成 502；日志带 reason 字段供检索。
             log.warning(
                 f"faro collect proxy error: {type(e).__name__}: {e} reason=upstream_unavailable")
             return Response(status_code=204)
@@ -446,18 +358,15 @@ document.documentElement.classList.remove('i18n-loading');})();
 
     @_spa_get(app, "/register")
     async def serve_register():
-        """注册页面 — 独立 HTML。"""
         return _serve_auth_page("register.html")
 
     @_spa_get(app, "/forgot")
     async def serve_forgot():
-        """忘记密码页面 — 独立 HTML。"""
         return _serve_auth_page("forgot.html")
 
     @_spa_get(app, "/en")
     @_spa_get(app, "/en/{path:path}")
     async def serve_spa_en(path: str = ""):
-        """英文国际化路由——返回同一个 index.html。"""
         from fastapi import HTTPException
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
@@ -476,11 +385,9 @@ document.documentElement.classList.remove('i18n-loading');})();
                                     headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
         return _spa_response()
 
-    # SPA catch-all 延迟注册（不拦截 /health /healthz 等系统端点）
     @_spa_get(app, "/admin", include_in_schema=False)
     @_spa_get(app, "/admin/{path:path}", include_in_schema=False)
     async def serve_admin(path: str = ""):
-        """Admin 独立页面。"""
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
         _admin_html = os.path.join(STATIC_DIR, "admin.html")
@@ -493,12 +400,10 @@ document.documentElement.classList.remove('i18n-loading');})();
     @_spa_get(app, "/account", include_in_schema=False)
     @_spa_get(app, "/account/{path:path}", include_in_schema=False)
     async def serve_account_redirect():
-        """旧用户中心 URL 302 重定向到内嵌 SPA view。"""
         return RedirectResponse(url="/#account", status_code=302)
 
     @_spa_get(app, "/oauth-popup-callback.html", include_in_schema=False)
     async def serve_oauth_popup_callback():
-        """OAuth 弹窗回调中间页。"""
         resp = FileResponse(os.path.join(STATIC_DIR, "oauth-popup-callback.html"))
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -506,11 +411,6 @@ document.documentElement.classList.remove('i18n-loading');})();
 
     @_spa_get(app, "/favicon.ico", include_in_schema=False)
     async def serve_favicon():
-        """页签图标：浏览器/书签直连 /favicon.ico，不能落到 SPA 兜底。
-
-        兜底会把 favicon.ico 当成页面路由返回 200 + index.html，浏览器拿到非图片
-        内容就只能显示默认空白图标（下线前浏览器还爱请求它）。
-        """
         _fav = os.path.join(STATIC_DIR, "favicon.ico")
         if not os.path.isfile(_fav):
             raise HTTPException(status_code=404)

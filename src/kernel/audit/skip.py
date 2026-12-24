@@ -1,10 +1,3 @@
-"""L0 豁免注册表：唯一允许"写请求不落审计行"的口子。
-
-每条必须写清 reason + carrier（替代载体：哪张表/哪条流水承载这次写）。
-健全性由两条保证：
-1. `resolve()` 只认 精确 key（operation_id 或 "module:handler"）；
-2. 测试断言每个 key 都能在 grape 接口清单里命中真实路由（无死条目）。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -97,7 +90,6 @@ def skip_body_capture(method: str, path: str) -> bool:
 
 
 def _normalize_route(route: str) -> str:
-    """`/api/runtime/tasks/{task_id}/progress` → `/api/runtime/tasks/*/progress`。"""
     out, depth = [], 0
     for char in route or "":
         if char == "{":
@@ -122,7 +114,6 @@ def matches_route(method: str, route: str) -> bool:
 
 
 def resolve_operation(operation_id: str, module: str, handler: str) -> str:
-    """精确的 operation_id / module:handler 豁免（显式 @audited 优先于路由族豁免）。"""
     for key in (operation_id, f"{module}:{handler}" if module and handler else ""):
         if key and key in SKIP_OPERATIONS:
             return SKIP_OPERATIONS[key].reason
@@ -131,7 +122,6 @@ def resolve_operation(operation_id: str, module: str, handler: str) -> str:
 
 def resolve(operation_id: str, module: str, handler: str, route: str = "",
             method: str = "") -> str:
-    """返回命中规则的 reason；未命中返回空串。route 传路由模板（非原始 path）。"""
     reason = resolve_operation(operation_id, module, handler)
     if reason:
         return reason

@@ -1,18 +1,3 @@
-"""Issue #2504：跨域读清单扫描器（scripts/p4/scan_cross_domain_reads.py）单测。
-
-两层 seam：
-1. 公开接口 `scan_source`（合成样例）——验证判定口径：
-   裸读 / 兜底（else、if-is-None、早退守卫覆盖尾段）/ 同域不计 /
-   动态列名 / 动态 IN / 非 fetch 消费 / auto（静态 SQL + fetch 赋值）/
-   api-kernel 共享桶。
-2. 仓库级 `scan_repo` + CLI——清单可复现（与基线快照一致）、
-   `--check` 回归门禁、fail-closed 退出码 2。
-
-基线快照在纯净 base（arch-weekly-11）上重新生成：total/bare 全 0
-（base 已用 public lib 具名查询把跨域读清零）。仓库级用例因此只测
-棘轮机制本身（快照一致 / 篡改必红 / 状态翻转必红 / 截断提示），
-不绑定任何历史实现的读点数量与分布。
-"""
 import importlib.util
 import json
 import sys
@@ -30,7 +15,6 @@ scanmod = importlib.util.module_from_spec(spec)
 sys.modules["scan_cross_domain_reads"] = scanmod
 spec.loader.exec_module(scanmod)
 
-#: 合成样例用的最小表归属：mgmt 表 + runtime 表 + insight 表
 OWNERSHIP = {
     "mgmt_table": "mgmt",
     "skill": "runtime",
@@ -138,7 +122,6 @@ def _scan(snippet: str, filename: str):
 
 
 def _fake_site(i: int, status: str = "converted") -> dict:
-    """构造与基线快照同构的伪造读点（棘轮负例用，不依赖任何真实读点）。"""
     return {
         "file": f"src/fake_{i}.py", "line": i + 1, "func": "f",
         "host": "mgmt", "status": status, "classification": "auto",
@@ -166,7 +149,6 @@ class TestScanSourceBareConverted:
         assert sites[0].status == "converted"
 
     def test_early_return_guard_covers_tail(self):
-        """`if lib.available(): return ...` 后的同域 execute 属兜底。"""
         sites = _scan(CONVERTED_EARLY_RETURN_SNIPPET, "src/domains/mgmt/routes/x.py")
         assert len(sites) == 1
         assert sites[0].status == "converted"
@@ -185,7 +167,6 @@ class TestScanSourceBareConverted:
         assert _scan(snippet, "src/domains/mgmt/routes/x.py") == []
 
     def test_plain_variable_sql_skipped(self):
-        """`c.execute(sql_var)` 无法静态提取表名 → 不计入（口径文档已登记）。"""
         assert _scan(PLAIN_VAR_SQL_SNIPPET, "src/domains/mgmt/routes/x.py") == []
 
     def test_nested_function_not_double_counted(self):
@@ -207,7 +188,6 @@ class TestHostBuckets:
         sites = _scan(KERNEL_SHARED_SNIPPET, "src/kernel/session_manager.py")
         assert len(sites) == 1
         assert sites[0].host == "kernel"
-        # 共享代码域未知：mgmt 域注册表在 kernel 文件里也算跨域
         assert sites[0].status == "bare"
 
     def test_api_file_goes_to_shared_bucket(self):
@@ -251,11 +231,6 @@ def repo_inventory():
 
 
 class TestRepoInventory:
-    """仓库级 seam：清单必须与基线快照一致（--json 可复现）。
-
-    基线为纯净 base 上重新生成的零清单（total/bare 全 0）；本组只看护
-    棘轮机制本身，不绑定具体读点数量。
-    """
 
     def test_baseline_file_exists(self):
         assert _BASELINE.is_file(), "交付物：scripts/p4/read_inventory_baseline.json"
@@ -274,11 +249,6 @@ class TestRepoInventory:
         assert repo_inventory.stats() == base["stats"]
 
     def test_w1_scope_present(self, repo_inventory):
-        """统计分两层：进程归属固定的 W1 域桶 + api/kernel 共享桶。
-
-        W1 域桶恒输出三域键（0 计也保留），共享桶键域 ⊆ {api, kernel}，
-        总量守恒。
-        """
         st = repo_inventory.stats()
         assert set(st["w1_scope"]["bare_by_host"]) == {"insight", "mgmt", "runtime"}
         assert set(st["shared_scope"]["by_host"]) <= {"api", "kernel"}
@@ -290,9 +260,8 @@ class TestRepoInventory:
         assert ok, diffs
 
     def test_check_detects_regression(self, tmp_path):
-        """基线快照被改动（读点凭空多出/消失）→ check FAIL。"""
         base = json.loads(_BASELINE.read_text(encoding="utf-8"))
-        base["sites"].append(_fake_site(0, status="bare"))  # 基线伪造一个仓库没有的读点
+        base["sites"].append(_fake_site(0, status="bare"))
         tampered = tmp_path / "baseline.json"
         tampered.write_text(json.dumps(base), encoding="utf-8")
         repo = scanmod.scan_repo([_REPO / "src"])
@@ -301,12 +270,6 @@ class TestRepoInventory:
         assert any("消失的读点" in d for d in diffs)
 
     def test_check_detects_status_flip(self, tmp_path):
-        """同位置 converted→bare 翻转必须 FAIL（QA 两轴审查最重项）。
-
-        删除 guard 不动行号时，读点键 (file,line,tables) 不变但 status 翻转——
-        门禁若只比键不比状态，裸读即可静默绕过 --check。
-        基线为零清单，用合成 converted 清单驱动同一致命路径。
-        """
         sites = _scan(CONVERTED_ELSE_SNIPPET, "src/domains/mgmt/routes/x.py")
         assert sites and sites[0].status == "converted"
         inv = scanmod.Inventory(files_scanned=1, sites=sites)
@@ -324,7 +287,6 @@ class TestCli:
         assert rc == 2
 
     def test_json_mode_prints_sites(self, tmp_path, capsys):
-        """--json 模式：src 相对路径口径产出 sites；未知前缀（tmp 绝对路径）显式跳过。"""
         snippet_dir = tmp_path / "src" / "domains" / "mgmt" / "routes"
         snippet_dir.mkdir(parents=True)
         (snippet_dir / "x.py").write_text(
@@ -333,13 +295,11 @@ class TestCli:
             "    c.execute('SELECT id FROM skill WHERE id=?', (1,))\n"
             "    return c.fetchall()\n",
             encoding="utf-8")
-        # CLI 对 tmp 绝对路径：host_of 判为未知前缀 → 0 读点（不静默入 kernel 桶）
         rc = scanmod.main([str(snippet_dir), "--json"])
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["files_scanned"] == 1
         assert payload["sites"] == []
-        # 同一代码按 src 相对路径口径 → 必须产出 sites
         sites = scanmod.scan_source(
             (snippet_dir / "x.py").read_text(encoding="utf-8"),
             "src/domains/mgmt/routes/x.py",
@@ -348,7 +308,6 @@ class TestCli:
         assert sites, "合成跨域读点（src 相对路径口径）必须产出 sites"
 
     def test_unknown_prefix_skipped_not_kernel(self):
-        """host_of：scripts/、tests/ 等未知前缀不入 kernel 桶（QA 判断项 4）。"""
         for rel in ("scripts/p4/foo.py", "tests/api/foo.py", "src/toplevel.py"):
             assert scanmod.host_of(rel) == (None, None)
         assert scanmod.host_of("src/domains/contracts/local/mgmt_local.py") == ("kernel", None)
@@ -362,16 +321,8 @@ class TestCli:
 
 
 class TestTableQuery:
-    """清单独表可查（seam = CLI 公开接口）。
-
-    `--table` 只输出引用该表的读点；与门禁/基线维护旗标互斥
-    （过滤视图不得喂 --check / --update-baseline）。基线为零清单，
-    正向过滤行为由合成样例（TestScanSource*）覆盖，这里看护
-    零读点合法、未知表 fail-closed、旗标互斥三条边界。
-    """
 
     def test_table_zero_reads_is_a_valid_query(self, capsys):
-        """已登记但零跨域读的表 → rc=0 空清单（合法查询结果，非失败）。"""
         rc = scanmod.main(["src", "--table", "admin_agent_alert", "--json"])
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)
@@ -382,7 +333,6 @@ class TestTableQuery:
         assert rc == 2
 
     def test_table_conflicts_with_gate_flags(self):
-        """--table 与 --check / --update-baseline 互斥：过滤视图不得喂门禁。"""
         for extra in (["--check"], ["--update-baseline"]):
             with pytest.raises(SystemExit) as ei:
                 scanmod.main(["src", "--table", "skill", *extra])
@@ -390,8 +340,6 @@ class TestTableQuery:
 
 
 class TestW1DerivedStats:
-    """stats 派生不变式（对任意清单成立，零清单同样看护）：
-    裸读分类计数之和 = W1 裸读数；逐表分类合计与 by_table 一致。"""
 
     def test_w1_bare_classification_derived_stats(self, repo_inventory):
         st = repo_inventory.stats()["w1_scope"]
@@ -407,17 +355,8 @@ class TestW1DerivedStats:
 
 
 class TestCliFlagHygiene:
-    """QA 复审判断项收口（seam = CLI 公开接口）。
-
-    - `--json --update-baseline`：json 分支先 return 0 会静默不更新基线
-      → 必须 fail-fast 拒绝；
-    - `--check --update-baseline`：先写基线再比对必然 PASS
-      → 必须 fail-fast 拒绝；
-    - 非 JSON --check 差异 >50 条只截断不提示 → 须标注截断。
-    """
 
     def test_json_update_baseline_fail_fast(self, tmp_path, monkeypatch):
-        """--json 与 --update-baseline 互斥：拒绝执行且不得改动基线。"""
         monkeypatch.setattr(scanmod, "BASELINE", tmp_path / "baseline.json")
         with pytest.raises(SystemExit) as ei:
             scanmod.main(["src", "--json", "--update-baseline"])
@@ -433,12 +372,9 @@ class TestCliFlagHygiene:
 
     def test_check_truncation_note_when_many_diffs(self, tmp_path, monkeypatch,
                                                    capsys):
-        """差异 >50 条时非 JSON --check 须标注截断（共 N 条 / 仅显示前 50）。"""
         base = json.loads(_BASELINE.read_text(encoding="utf-8"))
         total = len(base["sites"])
         base["sites"] = []
-        # 基线为零清单 → 伪造 60 条「基线有而仓库没有」的读点撑过截断阈值
-        # （门禁对 diff 结构敏感，对读点真伪不敏感）。
         for i in range(60):
             base["sites"].append(_fake_site(i))
         tampered = tmp_path / "baseline.json"

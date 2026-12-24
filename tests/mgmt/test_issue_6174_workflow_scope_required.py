@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6174：workflow scope 能力位、卡驱动门禁与换券面 fail-fast。
-
-覆盖（一条实现点一组用例）：
-  1. 错误契约：`WORKFLOW_SCOPE_REQUIRED`（424）+ 结构化 detail 单一真源；
-  2. 卡驱动门禁：判定只读平台卡 workflows_write，无平台名字面量分支；
-  3. 推送预检：`required=False` 保持 #3386 advisory，`required=True` 未知态 fail-closed；
-  4. 按需开关：rc `requires_workflow_write` 默认 false / 显式 true / 清除；
-  5. 换券面：回执三态 + 声明必需且能力非 True → 424（不再下发凭据）；
-  6. 接入类三件：未注册平台不误判具备、PAT-only 不触登录渠道探测、正向放行。
-"""
 import os
 
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
@@ -26,7 +15,6 @@ def _rk(provider: str = "github") -> str:
     return f"{provider}:{NS}/{uuid.uuid4().hex[:8]}"
 
 
-# ---------------------------------------------------------------- 1. 错误契约
 
 
 def test_error_code_is_424_with_actionable_message():
@@ -41,7 +29,6 @@ def test_error_code_is_424_with_actionable_message():
     assert code == "WORKFLOW_SCOPE_REQUIRED"
     assert CREDENTIAL_ERROR_HTTP_STATUS[code] == 424, "workflow 能力缺失属可自助修复 → 424"
     message = CREDENTIAL_ERROR_MESSAGES[code]
-    # 文案必须同时交代：缺什么、怎么补、降级路径、以及不要盲目重试
     for token in ("workflow", "PAT", "降级", "重试"):
         assert token in message, f"文案缺关键要素 {token}: {message}"
 
@@ -73,7 +60,6 @@ def test_detail_strips_windows_separators_and_caps_file_list():
     assert win["workflow_files"] == [".github/workflows/ci.yml"]
 
 
-# ----------------------------------------------------------- 2. 卡驱动门禁
 
 
 def test_platform_gate_is_card_driven():
@@ -82,13 +68,11 @@ def test_platform_gate_is_card_driven():
     assert platform_gates_workflow_write("github") is True, "github 卡 workflows_write=false"
     assert platform_gates_workflow_write("gitcode") is False
     assert platform_gates_workflow_write("gitee") is False
-    # 未注册平台 → 不门禁（不误报阻断），不是「默认阻断」
     assert platform_gates_workflow_write("zzz-unregistered") is False
     assert platform_gates_workflow_write("") is False
 
 
 def test_gate_follows_card_not_platform_name(monkeypatch):
-    """把某个非 github 平台的卡改成 workflows_write=False → 立刻被门禁（证明无平台名分支）。"""
     from types import SimpleNamespace
 
     from src.domains.runtime.vcs import platform_card as pc
@@ -119,13 +103,11 @@ def test_probe_support_is_card_driven_and_registry_bounded():
 
 
 def test_platform_name_set_is_gone():
-    """R-vcs-S5：不得再留平台名字面量集合做门禁。"""
     from src.domains.mgmt.user import repo_manager as rm
 
     assert not hasattr(rm, "_WORKFLOWS_SCOPE_PLATFORMS")
 
 
-# ------------------------------------------------------------ 3. 推送预检
 
 
 def test_decide_keeps_advisory_when_not_required():
@@ -204,7 +186,6 @@ def test_check_precheck_uses_requirement_switch(monkeypatch):
 
 
 def _wire_hook_for_workflow_block(monkeypatch, verdict):
-    """把 `_hook_main` 的租约/仓库依赖打桩，只留 workflow 预检分支。"""
     from src.domains.runtime.engine import branch_guard as bg
 
     monkeypatch.setattr(bg, "_missing_hook_deps", lambda: [])
@@ -218,7 +199,6 @@ def _wire_hook_for_workflow_block(monkeypatch, verdict):
 
 
 def test_workflow_block_surfaces_stable_error_code_on_stderr(monkeypatch, capsys):
-    """Required 2：预检阻断必须把 `WORKFLOW_SCOPE_REQUIRED` 原样写到 stderr（CLI 契约）。"""
     from src.domains.runtime.engine import branch_guard as bg
 
     _wire_hook_for_workflow_block(monkeypatch, {
@@ -235,7 +215,6 @@ def test_workflow_block_surfaces_stable_error_code_on_stderr(monkeypatch, capsys
 
 
 def test_workflow_block_falls_back_to_verification_failed(monkeypatch, capsys):
-    """旧判定无 error_code 时保留 #6075 兜底码（不伪造成能力缺失）。"""
     from src.domains.runtime.engine import branch_guard as bg
 
     _wire_hook_for_workflow_block(monkeypatch, {
@@ -249,7 +228,6 @@ def test_workflow_block_falls_back_to_verification_failed(monkeypatch, capsys):
     assert "WORKFLOW_SCOPE_REQUIRED" not in err
 
 
-# ------------------------------------------------------------ 4. 按需开关
 
 
 @pytest.fixture(autouse=True)
@@ -294,7 +272,6 @@ def test_requirement_switch_read_failure_defaults_false(monkeypatch):
 
 
 def test_bot_token_body_distinguishes_absent_from_explicit_empty():
-    """Required 3：字段未提供（None）≠ 显式空串（""）——后者才是 R15.5 清除语义。"""
     from src.domains.mgmt.routes import repos as r
 
     assert r.BotTokenBody(full_name="o/r").bot_token is None
@@ -302,7 +279,6 @@ def test_bot_token_body_distinguishes_absent_from_explicit_empty():
 
 
 def _wire_bot_token_route(monkeypatch, *, switch_result=True):
-    """只保留开关写入路径；任何 bot 令牌清除/绑定动作都不得被触达。"""
     from src.domains.mgmt.routes import repos as r
     import src.domains.mgmt.auth.audit as audit
     import src.domains.mgmt.user.db as udb
@@ -323,7 +299,6 @@ def _wire_bot_token_route(monkeypatch, *, switch_result=True):
 
 
 def test_switch_only_write_does_not_touch_bot_token(monkeypatch):
-    """Required 3：只带开关（bot_token 未提供）→ 提前返回，不进入 R15.5 清除分支。"""
     from src.domains.mgmt.routes import repos as r
 
     calls = _wire_bot_token_route(monkeypatch)
@@ -336,7 +311,6 @@ def test_switch_only_write_does_not_touch_bot_token(monkeypatch):
 
 
 def test_bind_path_switch_failure_is_explicit(monkeypatch):
-    """#6174 复审：绑定路径的开关写失败也显式 500（此前仅日志 + 200，静默失效）。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as r
@@ -352,7 +326,6 @@ def test_bind_path_switch_failure_is_explicit(monkeypatch):
 
 
 def _wire_bind_happy_path(monkeypatch):
-    """绑定成功路径最小打桩：只保留「开关已落库 → 返回体回显」这一断言面。"""
     from src.domains.mgmt.routes import repos as r
     import src.domains.mgmt.auth.audit as audit
     import src.domains.mgmt.user.db as udb
@@ -415,7 +388,6 @@ def _wire_bind_happy_path(monkeypatch):
 
 
 def test_bind_path_echoes_switch_state(monkeypatch):
-    """#6174 复审：绑定请求同时带开关时，响应回显落库结果（避免「以为开了实际没开」）。"""
     from src.domains.mgmt.routes import repos as r
 
     _wire_bind_happy_path(monkeypatch)
@@ -428,7 +400,6 @@ def test_bind_path_echoes_switch_state(monkeypatch):
 
 
 def test_bind_path_without_switch_keeps_legacy_response_shape(monkeypatch):
-    """未带开关字段（None）时响应不新增键（零回归）。"""
     from src.domains.mgmt.routes import repos as r
 
     _wire_bind_happy_path(monkeypatch)
@@ -439,7 +410,6 @@ def test_bind_path_without_switch_keeps_legacy_response_shape(monkeypatch):
 
 
 def test_switch_only_write_failure_does_not_clear_bot_token(monkeypatch):
-    """Required 3：开关写入失败必须显式失败，且明确未改动 bot 令牌。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as r
@@ -453,11 +423,9 @@ def test_switch_only_write_failure_does_not_clear_bot_token(monkeypatch):
     assert "未被改动" in exc.value.detail["message"]
 
 
-# --------------------------------------------------- 5. 换券面回执与 fail-fast
 
 
 class _FakeHeaders(dict):
-    """镜像 Starlette Headers 的大小写不敏感语义（真实请求头不区分大小写）。"""
 
     def __init__(self, headers=None):
         super().__init__()
@@ -529,8 +497,6 @@ def test_capability_for_credential_user_levels(monkeypatch):
     rk = _rk()
     monkeypatch.setattr(rm, "credential_workflows_write", lambda uid, p: True)
     monkeypatch.setattr("src.kernel.ports.tokens.get_host_user_id", lambda repo_key: "u6174")
-    # `user` 是 `_repo_platform_token` 实际回传的粗档位（#6174 复审 Required 1）；
-    # 其余为细档位，必须与它同口径读用户凭据级能力位。
     for source in ("pat", "owner_user", "session_user", "user"):
         got = rm.workflows_capability_for_credential(rk, "github", source)
         assert got["capability"] is True, f"{source} 档必须读用户凭据能力位（不得落入未知）"
@@ -544,12 +510,10 @@ def test_capability_for_credential_criteria_channel_is_unknown(monkeypatch):
     assert got["capability"] is None, "受控判据仓通道无已落库能力位 → 未知（不猜）"
 
 
-# ------------------------------------------------ 5b. 换券端点端到端（424 / 回执）
 
 
 def _wire_credential_route(monkeypatch, *, capability, capability_source="bot",
                            required=True):
-    """把换券端点的外部依赖全部打桩，只验证 #6174 自己在端点内的接线。"""
     from src.domains.mgmt.routes import repos as r
     from src.domains.mgmt import repo_bot_status as rbs
     import src.domains.mgmt.user.repo_manager as rm
@@ -581,12 +545,6 @@ def _session_user():
 
 
 def _wire_real_platform_token(monkeypatch, *, token="tok-user", host_user_id="u6174"):
-    """只打桩 `_repo_platform_token` 的下层，保留真实档位推导。
-
-    QA 复审 Required 1：既有端点用例把 `_repo_platform_token` 直接打桩成
-    ``("...", "bot")``，绕过了真实 ``source`` 语义（``bot`` / ``user``），因此
-    「user 档落入未知」漏检。这里让真实函数跑起来，只用下层 token getter 供值。
-    """
     import src.api.deps as deps
     import src.domains.mgmt.user.db as udb
     import src.domains.mgmt.user.repo_manager as rm
@@ -618,7 +576,6 @@ def _wire_real_platform_token(monkeypatch, *, token="tok-user", host_user_id="u6
 
 
 def test_real_platform_token_owner_source_drives_capability(monkeypatch):
-    """真实 `_repo_platform_token` 的归属者档位 → 能力位被读到（Required 1 接线回归）。"""
     from src.domains.mgmt.routes import repos as r
     from src.domains.mgmt.user import repo_manager as rm
 
@@ -635,15 +592,9 @@ def test_real_platform_token_owner_source_drives_capability(monkeypatch):
 
 
 def test_real_platform_token_session_user_reads_session_capability(monkeypatch):
-    """会话用户档必须读会话用户自己的能力位，不得读归属者（#6174 复审 false-pass）。
-
-    归属者凭据缺失 → 回落到会话用户 PAT：若仍按 host_user_id 读能力位，读到的是
-    另一个人的能力位；声明必需时可能 false-pass，最终仍被远端裸拒。
-    """
     from src.domains.mgmt.routes import repos as r
     from src.domains.mgmt.user import repo_manager as rm
 
-    # host_user_id 置空 → `_owner_user()` 取不到 → 回落 `_session_user()`。
     _wire_real_platform_token(monkeypatch, host_user_id="")
     user = dict(_session_user(), id="u-session", repo_key="github:o/r")
     token, source = r._repo_platform_token("o", "r", user, "github", with_source=True)
@@ -665,7 +616,6 @@ def test_real_platform_token_session_user_reads_session_capability(monkeypatch):
 
 
 def test_git_credential_blocks_with_424_when_required_and_not_capable(monkeypatch):
-    """声明必需 + 能力非 True → 换券直接 424（不下发凭据），不再让远端裸拒绝。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as r
@@ -682,7 +632,6 @@ def test_git_credential_blocks_with_424_when_required_and_not_capable(monkeypatc
 
 
 def test_git_credential_blocks_when_unknown_and_required(monkeypatch):
-    """未知 ≠ 具备：声明必需时未知态同样 fail-closed。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as r
@@ -695,7 +644,6 @@ def test_git_credential_blocks_when_unknown_and_required(monkeypatch):
 
 
 def test_git_credential_returns_capability_without_requirement(monkeypatch):
-    """默认（未声明）零回归：照常下发凭据，只多回执 workflow 能力三态。"""
     from src.domains.mgmt.routes import repos as r
 
     _wire_credential_route(monkeypatch, capability=False, required=False)
@@ -708,7 +656,6 @@ def test_git_credential_returns_capability_without_requirement(monkeypatch):
 
 
 def test_git_credential_task_header_declares_requirement(monkeypatch):
-    """任务级声明：换券头即可把「本任务需要改 CI」带到服务端（无需仓级开关）。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as r
@@ -721,17 +668,11 @@ def test_git_credential_task_header_declares_requirement(monkeypatch):
 
 
 def test_git_credential_user_source_reads_capability_end_to_end(monkeypatch):
-    """Required 1 端点级：真实 user 档位 + 已落库能力 True → 声明必需也放行且回执 true。
-
-    #6174 复审：此处刻意让会话用户 id（u-session）与归属者（u-host）不同，并断言
-    端点把会话用户 id 透传到能力位读取——避免回落档误读归属者能力位而 false-pass。
-    """
     from src.domains.mgmt.routes import repos as r
     from src.domains.mgmt import repo_bot_status as rbs
     import src.domains.mgmt.user.repo_manager as rm
     import src.domains.runtime.public as runtime_public
 
-    # host_user_id 置空 → `_owner_user()` 取不到 → 回落会话用户档。
     _wire_real_platform_token(monkeypatch, host_user_id="")
     monkeypatch.setattr(r, "repo_has_bot_credential", lambda repo_key: False)
     monkeypatch.setattr(rbs, "public_status", lambda repo_key, has_bot: "")
@@ -760,7 +701,6 @@ def test_git_credential_user_source_reads_capability_end_to_end(monkeypatch):
 
 
 def test_non_gated_platform_keeps_legacy_response_shape(monkeypatch):
-    """未门禁平台（gitcode 卡 workflows_write=True）：不读需求/能力，回执零新增字段（零回归）。"""
     from src.domains.mgmt.routes import repos as r
     import src.domains.mgmt.user.repo_manager as rm
 
@@ -779,11 +719,9 @@ def test_non_gated_platform_keeps_legacy_response_shape(monkeypatch):
         assert key not in got, f"未门禁平台不应出现 {key}（零回归）"
 
 
-# ------------------------------------------------ 6. 接入类三件 + 不误判
 
 
 def test_pat_only_never_consults_login_channel(monkeypatch):
-    """② PAT-only 全链路不触登录渠道/OAuth 探测。"""
     from src.domains.mgmt.user import repo_manager as rm
 
     def _boom(*a, **k):
@@ -797,7 +735,6 @@ def test_pat_only_never_consults_login_channel(monkeypatch):
 
 
 def test_unregistered_provider_and_probe_are_explicitly_unknown():
-    """① 未注册平台显式不判具备（不猜、不误报），且无探测器时返回 None。"""
     from src.domains.mgmt.user import repo_manager as rm
 
     assert rm.workflows_probe_supported("zzz-unregistered") is False
@@ -824,7 +761,6 @@ def test_probe_failure_is_unknown(monkeypatch):
 
 
 def test_positive_flow_required_and_capable_passes_end_to_end():
-    """③ 正向：声明必需 + 能力 True → 预检放行、换券回执为 true。"""
     from src.domains.runtime.engine import branch_guard as bg
     from src.domains.mgmt.routes import repos as r
 

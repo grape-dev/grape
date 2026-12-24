@@ -1,9 +1,3 @@
-"""RuntimeService RemoteProvider — HTTP API 调用 Runtime 进程（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.4 RemoteProvider.
-
-集群模式：通过 HTTP API 调用 Runtime 进程的 /internal/* 端点。
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -13,7 +7,6 @@ from src.domains.contracts.runtime_service import RuntimeService
 
 
 class RuntimeServiceRemote(RuntimeService):
-    """集群模式：通过 HTTP API 调用 Runtime 进程的 /internal/* 端点。"""
 
     def __init__(self):
         self.client = ServiceHttpClient("runtime", base_url="${GRAPE_RUNTIME_URL}")
@@ -86,14 +79,12 @@ class RuntimeServiceRemote(RuntimeService):
         return self.client.get("/internal/credentials/health")
 
     def get_inflight_task_count(self, repo_keys: list) -> int:
-        # repo_keys 是一批 "gitcode:owner/repo"，只能走 query/body，不进路径
         r = self.client.post("/internal/tasks/inflight-count",
                              idempotent=True,
                              json_data={"repo_keys": list(repo_keys or [])})
         return int((r or {}).get("count") or 0)
 
     def get_issue_card(self, repo_key: str, issue_number: "int | str") -> dict:
-        # repo_key 含 ':' 和 '/'，不能进路径段（会被 URL 解析切碎 → 404）
         return self.client.get(
             "/internal/issues/card",
             params={"repo_key": repo_key, "issue_number": issue_number},
@@ -116,7 +107,6 @@ class RuntimeServiceRemote(RuntimeService):
         )
 
 
-    # ---- P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12） ----
 
     def list_skills(self, repo_key: str = "", q: str = "", limit: int = 50,
                     offset: int = 0) -> list:
@@ -143,7 +133,6 @@ class RuntimeServiceRemote(RuntimeService):
         return self.client.post("/internal/stats/tasks", idempotent=True,
                                 json_data={"repo_key": repo_key, "since": since})
 
-    # ---- Issue #3097：占位账号业务数据判定 / 引擎引用对账 ----
 
     def user_business_table_counts(self, user_id) -> dict:
         return self.client.get("/internal/business-table-counts",

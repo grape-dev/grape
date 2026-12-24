@@ -1,10 +1,3 @@
-"""Issue #5988：Issue 事件提示「User Attachments」附件段按附件清单/attachments_count 门控。
-
-覆盖：
-- attachments_count=0（附件清单为空）：不渲染「## User Attachments」段，也不下发图片分析/转述指令
-- attachments_count>0：附件段与图片分析指令保持原样（回归保护）
-- issue_opened / a2a_event / issue_comment（澄清续办）等全部 Issue 事件入口统一门控
-"""
 import os
 import sys
 
@@ -58,7 +51,6 @@ IMAGE = {"filename": "screenshot.png", "url": "http://srv/screenshot.png", "is_i
 FILE = {"filename": "spec.md", "url": "http://srv/spec.md", "is_image": False}
 
 
-# ---------- 0：无附件不渲染附件段、不下发图片指令 ----------
 
 @pytest.mark.parametrize("agent_type", ["vod", "issue", "coding"])
 def test_no_attachments_omits_attachment_section(monkeypatch, agent_type):
@@ -75,7 +67,6 @@ def test_gate_covers_all_issue_event_entries(monkeypatch, evt_type):
     assert "analyze the image content" not in out
 
 
-# ---------- >0：行为不变（回归保护） ----------
 
 def test_vod_with_image_and_file_keeps_section(monkeypatch):
     out = _inject(monkeypatch, "vod", [IMAGE, FILE])
@@ -101,7 +92,6 @@ def test_coding_with_file_keeps_section(monkeypatch):
     assert "local materialized paths" in out
 
 
-# ---------- 端到端：build_devops_agent_prompt 入口同样门控 ----------
 
 def test_build_prompt_no_attachments_no_section(monkeypatch):
     _patch(monkeypatch, [])

@@ -1,20 +1,3 @@
-"""Issue #4962 仓库名称搜索：服务端 ?q= 与前端唯一实现同口径（三份变一份的回归）。
-
-背景：收口前同一个关键词在三处结果不同——
-  · 服务端 repos::_filter_by_query        → name / full_name
-  · 侧边栏 shell/js/app.js::_sidebarRepoMatch → full_name / repo_key
-  · 工作台 DashboardView::linkedRepoFilteredOptions → full_name / name
-于是搜 "gitcode:"（provider 前缀）只有侧边栏命中，服务端与工作台都返回空。
-收口后服务端与前端共用同一规则：name / full_name / repo_key，大小写不敏感 + trim。
-
-覆盖：
-- _filter_by_query 按 repo_key（provider 前缀、owner 段）命中；
-- 老口径字段（name / full_name）保持命中，不回归；
-- 大小写不敏感、trim、空 q 不过滤、无命中返回空；
-- 前端唯一实现文件存在且被两个消费方引用（接线断言）。
-
-运行：python3 -m pytest tests/mgmt/test_issue_4962_repo_search_query.py -q
-"""
 import os
 import re
 
@@ -35,7 +18,6 @@ def _keys(q):
 
 
 def test_query_matches_provider_prefix_from_repo_key():
-    """repo_key 参与匹配：provider 前缀可搜（此前服务端返回空，与侧边栏不一致）。"""
     assert _keys("gitcode:") == ["gitcode:grape-dev/grape", "gitcode:me/Alpha"]
     assert _keys("gitee:") == ["gitee:probe/my-repo"]
 
@@ -45,7 +27,6 @@ def test_query_matches_owner_segment_from_repo_key():
 
 
 def test_query_still_matches_name_and_full_name():
-    """老口径字段保持命中（不回归）：name 子串 / full_name 子串。"""
     assert _keys("my-repo") == ["gitee:probe/my-repo"]
     assert _keys("grape-dev") == ["gitcode:grape-dev/grape"]
     assert _keys("alpha") == ["gitcode:me/Alpha"], "名称匹配必须大小写不敏感"
@@ -59,7 +40,6 @@ def test_query_trim_and_empty_and_miss():
 
 
 def test_frontend_matcher_is_single_source():
-    """三份变一份：唯一实现文件存在，且两个前端消费方都调用它（接线断言）。"""
     shell = os.path.join(ROOT, "src", "api", "frontend", "shell")
     helper = os.path.join(shell, "js", "repo-search.js")
     assert os.path.isfile(helper), "缺少唯一匹配实现 js/repo-search.js"

@@ -1,11 +1,3 @@
-"""Issue #2263: 关联仓库多选列表 + 批量关联。
-
-覆盖：
-- GET /orgs/{id}/repos/available：返回该用户名下可关联仓库；
-  排除其它团队组织仓库与组织自动仓库；包含未归属与个人组织仓库。
-- POST /orgs/{id}/repos/batch：多选一次提交，逐个返回结果；重复 key 去重。
-- 非管理员 403。
-"""
 from __future__ import annotations
 
 import os
@@ -181,7 +173,6 @@ def test_batch_bind_links_multiple_and_reports_failures(monkeypatch):
 
 
 def test_batch_bind_resolves_branches_concurrently(monkeypatch):
-    """批量关联的分支枚举应并发预取，而不是逐仓串行等上游。"""
     import threading
 
     from src.domains.mgmt.routes import org_repos
@@ -215,7 +206,6 @@ def test_batch_bind_resolves_branches_concurrently(monkeypatch):
 
 
 def test_batch_bind_checks_maintainer_before_branch_enumeration(monkeypatch):
-    """未授权仓库不得触发上游分支枚举（QA M-4）。"""
     from src.domains.mgmt.routes import org_repos
 
     org_id = _seed_org(UID, SLUG)

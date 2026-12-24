@@ -47,13 +47,9 @@
 defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, default: '' },
-  // 点遮罩是否关闭：表单型弹窗（如创建组织）关掉它，避免误点丢失已填内容，
-  // 只允许显式「取消 / X」关闭。默认保持既有行为。
   closeOnMask: { type: Boolean, default: true },
   closable: { type: Boolean, default: false },
   closeLabel: { type: String, default: '关闭' },
-  // 尺寸：md 为默认玻璃卡片；lg 为整页式表单弹窗（标题栏 / 滚动内容区 / 按钮栏三段式，
-  // 实白底、去毛玻璃），由 .a-modal--lg 一组样式承担，默认值对既有调用方零影响。
   size: { type: String, default: 'md' },
 })
 defineEmits(['close'])
@@ -89,9 +85,6 @@ defineEmits(['close'])
   font-weight: 600;
   margin-bottom: var(--s-3);
   flex-shrink: 0;
-  /* #3694：标题可能带入超长名称，需在标题行内换行而非撑破弹窗。
-     放在组件自身样式里——Teleport 到 body 的根节点不继承调用方 scopeId，
-     调用方的 :deep(.a-modal__title) 选择器命中不了。 */
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -148,9 +141,6 @@ defineEmits(['close'])
   opacity: 0;
 }
 
-/* ── lg：整页式表单弹窗（创建组织） ──
-   Teleport 到 body 后本组件根节点不带调用方 scopeId，调用方的 :deep() 命中不了外壳，
-   因此尺寸变体的外壳样式只能落在这里。 */
 .a-modal__mask--lg {
   background: rgba(0, 0, 0, 0.38);
 }

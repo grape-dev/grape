@@ -1,13 +1,3 @@
-/*
- * Issue #498 — 健康口径一致（后端 health_abnormal 优先）+ worker 版本落后独立标签
- *
- * 2026-11-11 修复：迁移丢失后本次补回，规格取自旧 runtimes.js：
- *   1. isAbnormalEngine：非 online 一律异常；后端给了 health_abnormal 就以其为准
- *      （在线 + 偶发失败已衰减 → 不异常）；无字段时回退派生信号
- *   2. abnormalBorderColor：about_to_gc/offline 恒红；有 health_abnormal 时 true→红、false→无框
- *   3. 卡片边框按上述结论落地（cardLeftBorder 第二参传 rt）
- *   4. worker_version_stale 走独立琥珀标签，不参与异常描边
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -51,9 +41,6 @@ check('isAbnormalEngine 以后端 health_abnormal 为准', function () {
 
 check('abnormalBorderColor 与应用规则', function () {
   const b = fnBody('abnormalBorderColor');
-  // 2026-11-20：红色由字面量 var(--r) 收口到语义变量 --bar-bad
-  // （浅色档 = var(--r) 纯红，与原口径等价；暗色档压暗到 color-mix(--r 55%, 卡片)，
-  //  否则深底上 #ff453a 整条 3px 纯红刺眼）。契约不变：红/灰态恒红、false 不给红框。
   assert.ok(
     /h === 'about_to_gc' \|\| h === 'offline'\) return 'var\(--bar-bad\)'/.test(b),
     '红/灰态恒红（走 --bar-bad 语义变量）',

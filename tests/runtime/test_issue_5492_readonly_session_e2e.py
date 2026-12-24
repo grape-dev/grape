@@ -1,15 +1,3 @@
-"""Issue #5492：只读 gitdir coding 会话的同族端到端回归。
-
-同族 #5198（PR #2694）已提供底层信号与交付兜底；本文件在**会话注入链**层面做
-端到端回归，避免「单元探针通过、会话声明/提示/交付链路仍失真」：
-
-- 只读 gitdir 会话：启动即注入 ``GRAPE_GIT_WRITABLE=false`` /
-  ``GRAPE_GIT_READONLY=true``，prompt 含只读提示与**禁止重试**指引，
-  注入链只尝试一次迁移/兜底（无重复 EROFS 重试循环）；
-- 可写/迁移会话：``GRAPE_GIT_WRITABLE=true`` 且 add/commit/fetch/push 全链路真实可用；
-- 迁移失败会话：交付 clone 内 add/commit/push 至真实远端可用；
-- worker（agent.py）与 direct（direct_executor.py）两端都接线注入。
-"""
 import ast
 import errno
 import inspect
@@ -43,7 +31,6 @@ def _mock_readonly_prefix(monkeypatch, prefixes):
 
 @pytest.fixture
 def remote_worktree(tmp_path, monkeypatch):
-    """bare 远端 + 可写 worktree（origin=bare，可真实 fetch/push）。"""
     remote = tmp_path / "remote.git"
     subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True,
                    capture_output=True, text=True)
@@ -83,7 +70,6 @@ class TestReadonlySessionInjection:
 
         def _count_relocate(*a, **kw):
             calls["relocate"] += 1
-            # 不可改名只读挂载：迁移必失败，触发只读声明 + 交付 clone 兜底。
             return {"ok": False, "error": "simulated un-renamable read-only mount"}
 
         def _count_clone(*a, **kw):
@@ -101,11 +87,9 @@ class TestReadonlySessionInjection:
         assert status["writable"] is False
         assert env["GRAPE_GIT_WRITABLE"] == "false"
         assert env["GRAPE_GIT_READONLY"] == "true"
-        # 只读提示 + 禁止重试指引必须对 Agent 可见。
         assert "READ-ONLY git session" in prompt
         assert "Do NOT retry git add/commit/fetch/push" in prompt
         assert "GRAPE_GIT_READONLY=true" in prompt
-        # 注入链只做一次迁移尝试、一次兜底尝试（无重复 EROFS 重试循环）。
         assert calls == {"relocate": 1, "clone": 1}, calls
 
     def test_worker_and_direct_both_wire_injection(self):
@@ -151,10 +135,8 @@ def _assert_inject_call_args(module):
     ]
     assert len(calls) == 1, (module.__name__, "需要且仅需一处注入调用")
     call = calls[0]
-    # 明确校验调用实参：三个位置参数 (task_view, env, prompt) + token 关键字。
     assert len(call.args) == 3, (module.__name__, "注入调用应传 (task_view, env, prompt)")
     assert any(kw.arg == "token" for kw in call.keywords), module.__name__
-    # 第一个位置参数（task view）必须携带 worktree_dir，否则注入链读到空工作区。
     first = call.args[0]
     if isinstance(first, ast.Name):
         keys = _assigned_dict_keys(tree, first.id)
@@ -169,7 +151,6 @@ class TestWritableSessionChain:
     def test_relocated_session_add_commit_fetch_push_works(self, remote_worktree, monkeypatch):
         wt, remote = remote_worktree
         gitdir = repogit.resolve_gitdir(wt)
-        # 工作区可写、gitdir 只读的错配态 → 就地迁移到会话可写 gitdir。
         _mock_readonly_prefix(monkeypatch, gitdir)
         env = {}
         _prompt, status = repogit.inject_git_write_context(

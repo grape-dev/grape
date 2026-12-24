@@ -1,15 +1,3 @@
-"""Issue #4965：真实被拦事件 → owner 受控清除并重派 的端到端回归。
-
-修复前死锁：被拦事件在入队前就 return、没有 agent_task，重派只能走 no-task 的
-``run_pipeline(replay=True)``；清除又放在重派成功之后 → 重放同一内容必再命中同一
-留痕/台账 → 409，清除永不执行。本用例不 mock ``_redispatch_event``，用真实内存库
-+ 真实 ``run_pipeline`` 覆盖整条链路：
-
-- 种子 event_skipped(outbound_ledger_hit) + 台账行 + 无 agent_task 的历史事件；
-- 未携带清除意图重派 → 仍 409 且标记/台账保留（护栏不变）；
-- owner + 原因清除并重派 → 重放被一次性放行，成功后才清除留痕/台账并写审计，
-  不再累积新的拦截留痕。
-"""
 import json
 import sqlite3
 import sys
@@ -57,7 +45,6 @@ def e2e_db(monkeypatch):
         c.execute("ALTER TABLE events ADD COLUMN org_id TEXT DEFAULT ''")
         conn.commit()
     yield conn, lock
-    # 与 test_issue_453 同款隔离收尾：首次 import 的模块可能捕获临时连接，重绑回真句柄。
     for m in list(sys.modules.values()):
         try:
             if getattr(m, "db", None) is conn:
@@ -141,11 +128,9 @@ def test_owner_clear_redispatches_real_blocked_event_e2e(e2e_db, monkeypatch):
         seq, local_only=False, user={"id": "u-owner", "username": "owner"},
         skip_debounce=False, clear_self_loop=True, reason="确认误拦，切换内容后重派")
 
-    # 重派真正成功（真实 run_pipeline 走 no-task replay，不再被同一拦截 409）
     assert isinstance(result, dict)
     assert result.get("status") == "redispatched"
     assert int(result.get("event_seq") or 0) > 0
-    # 清除在成功后执行：留痕/台账消失，且未累积新的拦截留痕
     remaining = [r for r in _reasons(conn, lock) if r in SELF_LOOP_REASONS]
     assert remaining == [], remaining
     assert ol.is_our_outbound("gitcode", RK, TYPE, CID) is False
@@ -154,13 +139,6 @@ def test_owner_clear_redispatches_real_blocked_event_e2e(e2e_db, monkeypatch):
     assert (result.get("self_loop_cleared") or {}).get("cleared_ledger", 0) >= 1
 
 def test_clear_param_on_unblocked_event_does_not_bypass_pipeline_guards(e2e_db, monkeypatch):
-    """未命中自循环拦截的事件，即便携带 clear_self_loop 也不得授予一次性放行。
-
-    否则普通仓库成员可借清除参数绕过重放期间的系统回帖/自循环护栏。
-    这里种一条 system_auto_comment 留痕（非自循环 reason，故视为未拦截）的真实事件，
-    管理方带 clear_self_loop=True 重派 → 真实 run_pipeline 仍被 auto-comment 护栏拦下，
-    说明放行坐标只在「被拦截 + 授权」时才注入。
-    """
     conn, lock = e2e_db
     import src.domains.runtime.routes.events as ev
     payload = _comment_payload(note="系统回帖 <!-- grape-auto-comment -->")
@@ -205,7 +183,6 @@ def _issue_payload(num=42, body="编辑后的正文"):
 
 
 def _seed_issue_blocked_event(conn, lock, evt_type, content_type, num=42, body="编辑后的正文"):
-    """与读侧护栏同源种一条 issue 族台账命中 + 留痕 + 历史事件（payload 无 object id）。"""
     from src.kernel import outbound_ledger as ol
     payload = _issue_payload(num, body)
     ol.record_outbound("gitcode", RK, content_type, str(num), issue_number=str(num),
@@ -223,12 +200,6 @@ def _seed_issue_blocked_event(conn, lock, evt_type, content_type, num=42, body="
 
 
 def test_issue_family_ledger_hit_clears_real_coords(e2e_db, monkeypatch):
-    """Spec（QA 第 7 轮）：issue 族真实台账写入 → 识别 → 清除，坐标与读侧同源。
-
-    issue_opened/updated/closed 的 payload 只有 iid/number、没有 object id；旧实现
-    清不到台账（cleared_ledger=0），此用例覆盖 issue/issue_edit/issue_close/issue_meta
-    四类真实持久行删除。
-    """
     conn, lock = e2e_db
     import src.domains.runtime.routes.events as ev
     from src.kernel import outbound_ledger as ol
@@ -248,7 +219,6 @@ def test_issue_family_ledger_hit_clears_real_coords(e2e_db, monkeypatch):
 
 
 def test_issue_opened_owner_clear_redispatch_e2e(e2e_db, monkeypatch):
-    """Spec（QA 第 7 轮）：issue 族走真实重派链路，成功后台账/留痕都被清除。"""
     conn, lock = e2e_db
     import src.domains.runtime.routes.events as ev
     from src.kernel import outbound_ledger as ol

@@ -1,11 +1,3 @@
-"""Installable Prometheus collectors for the grape-context engine.
-
-Kernel holds the collectors because kernel cannot import domains; the insight
-observability registry calls ``install(registry)`` at startup. Before installation
-every observe call is a no-op. Queue gauges are pushed by the management process
-scheduler from its mgmt-owned queue store; scan, evaluate and publish series are
-event-driven counters and histograms.
-"""
 from __future__ import annotations
 
 import logging
@@ -32,9 +24,6 @@ EVALUATE_OUTCOMES = ("failed", "dropped", "skipped", "ready", "changed")
 PUBLISH_OUTCOMES = ("success", "failure", "conflict", "lock_busy")
 PURGE_RESULTS = ("ok", "failed")
 
-# Same duration buckets as org_metrics/metrics histograms so cross-feature
-# dashboards compare quantiles on the same edges; 600s covers the configured
-# scan budget plus one extraction timeout.
 _BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 600)
 
 
@@ -102,7 +91,7 @@ def install(registry: Any) -> bool:
                     registry=registry,
                 ),
             }
-        except Exception as exc:  # noqa: BLE001 - prometheus missing or duplicate registration
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: install skipped: {exc}")
             return False
         _INSTALLS.append(inst)
@@ -115,11 +104,6 @@ def _norm(value: Any, allowed: tuple[str, ...], fallback: str) -> str:
 
 
 def set_queue_stats(stats: dict[str, Any] | None, now: float) -> None:
-    """Push queue depth and oldest-row age for every known state.
-
-    ``stats`` maps state to ``{"count": int, "oldest_updated_at": float}``; missing
-    states are written as zero so stale gauge values clear after a queue drains.
-    """
     data = stats if isinstance(stats, dict) else {}
     with _LOCK:
         installs = list(_INSTALLS)
@@ -139,7 +123,7 @@ def set_queue_stats(stats: dict[str, Any] | None, now: float) -> None:
             try:
                 inst["queue_depth"].labels(state=state).set(count)
                 inst["queue_oldest"].labels(state=state).set(oldest)
-            except Exception as exc:  # noqa: BLE001 - metrics never block processing
+            except Exception as exc:
                 _log.debug(f"grape_context_metrics: queue gauge update failed: {exc}")
 
 
@@ -152,7 +136,7 @@ def observe_due_scan(result: str, duration: float | None = None) -> None:
             inst["scan_total"].labels(result=outcome).inc()
             if duration is not None:
                 inst["scan_duration"].observe(max(0.0, float(duration)))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: scan observe failed: {exc}")
 
 
@@ -163,7 +147,7 @@ def observe_evaluate(outcome: str) -> None:
     for inst in installs:
         try:
             inst["evaluate_total"].labels(outcome=result).inc()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: evaluate observe failed: {exc}")
 
 
@@ -177,7 +161,7 @@ def observe_publish(outcome: str, duration: float | None = None) -> None:
             if duration is not None:
                 inst["publish_duration"].labels(outcome=result).observe(
                     max(0.0, float(duration)))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: publish observe failed: {exc}")
 
 
@@ -187,7 +171,7 @@ def record_publish_retry() -> None:
     for inst in installs:
         try:
             inst["publish_retries"].inc()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: publish retry observe failed: {exc}")
 
 
@@ -198,5 +182,5 @@ def observe_webhook_purge(result: str) -> None:
     for inst in installs:
         try:
             inst["webhook_purge"].labels(result=outcome).inc()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug(f"grape_context_metrics: purge observe failed: {exc}")

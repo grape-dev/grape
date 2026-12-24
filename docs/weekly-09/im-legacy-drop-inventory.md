@@ -164,7 +164,7 @@
   入站表 74 行未变
 
 ### Phase C — 收尾（已完成 2026-11-10 ✅）
-- [x] 文档：`docs/issue-825` 的 engine-mode 双链路描述、`docs/issue-871` 的 write_mode / 回写描述
+- [x] 文档：issue-825 文档的 engine-mode 双链路描述、issue-871 文档的 write_mode / 回写描述
       → spec/plan 各加"历史设计说明"批注
 - [x] `src/api/routes/im.py` 顶部注释里"legacy 双轨表"表述
 - [x] 状态文件 §〇⁗ 记录收尾结论

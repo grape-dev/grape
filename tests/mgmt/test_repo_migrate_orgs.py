@@ -1,10 +1,3 @@
-"""Issue #543 / #593：迁移目标组织下拉框 — 组织列表端点测试。
-
-覆盖：
-- GET /api/repos/migrate-orgs：未鉴权 401、鉴权后返回 orgs 数组（来自 Grape organization 表）、上游失败 502。
-- 数据源从 Grape 平台 organization + org_member 表查询（不再调 GitCode API）。
-- Issue #593：orgs 列表过滤 is_personal 组织（个人组织已由 personal 字段独立返回，避免下拉重复）。
-"""
 
 import os
 
@@ -36,13 +29,6 @@ def _jwt(user_id, username):
     return create_access_token(user_id, username, ver)
 
 def _ensure_user(username="test_migrate_orgs"):
-    """创建测试用户。
-
-    D105 第二批口径（d105-uuid-primary-key-migration-design.md §7.2 B1/B3）：
-    grape_accounts.id 为 TEXT 主键、应用层 uuid7 生成（插入即所得），
-    AUTOINCREMENT/lastrowid 已退役——裸 INSERT 不带 id 只会得到 NULL 主键。
-    统一走 create_grape_account 仓储入口（uuid7 + status=1）。
-    """
     from src.domains.mgmt.auth.grape_account_db import create_grape_account
     with db_lock:
         c = db.cursor()
@@ -54,12 +40,10 @@ def _ensure_user(username="test_migrate_orgs"):
     return acc["id"], username
 
 def test_migrate_orgs_requires_auth():
-    """未带 JWT → 401。"""
     r = client.get("/api/repos/migrate-orgs")
     assert r.status_code == 401
 
 def test_migrate_orgs_returns_structure():
-    """鉴权后返回 {"orgs": [...], "personal": "..."}，数据来自 Grape organization 表。"""
     uid, username = _ensure_user()
     token = _jwt(uid, username)
     r = client.get("/api/repos/migrate-orgs",
@@ -69,28 +53,20 @@ def test_migrate_orgs_returns_structure():
     assert "orgs" in body and isinstance(body["orgs"], list)
     assert "personal" in body
     assert body["personal"] == username
-    # Issue #593：orgs 列表不应含 is_personal=true 条目（个人组织由 personal 字段独立返回）
     personal_in_orgs = [o for o in body["orgs"] if o.get("is_personal")]
     assert not personal_in_orgs, (
         f"orgs should not contain is_personal entries, got {personal_in_orgs}")
-    # 若存在团队组织，字段结构应完整
     if body["orgs"]:
         assert "login" in body["orgs"][0]
         assert "name" in body["orgs"][0]
 
 def _ensure_personal_org(uid, username):
-    """确保用户有个人组织 + org_member 记录（模拟注册时自动创建）。返回 org_id。
-
-    D105 第三批口径：organization.id 为 TEXT uuid 主键（create_org 显式生成，
-    lastrowid 已退役）——裸 INSERT 不带 id 只会得到 NULL 主键 + 假 lastrowid。
-    """
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id FROM organization WHERE owner_id=? AND is_personal=1", (uid,))
         row = c.fetchone()
         if row:
             return row[0]
-        # 新 uuid 账号下旧 slug 可能残留——按 slug 清孤儿行防 UNIQUE(1062)
         c.execute("DELETE FROM organization WHERE slug=?", (f"{username}-personal",))
         db.commit()
     from src.domains.mgmt.user.org_db import create_org
@@ -100,7 +76,6 @@ def _ensure_personal_org(uid, username):
     return org["id"]
 
 def _ensure_team_org(uid, name="Migrate Team Org", slug=None):
-    """确保用户有一个团队组织（is_personal=0）+ org_member 记录。返回 org_id。"""
     slug = slug or f"team-{uid}-{abs(hash(name)) % 100000}"
     with db_lock:
         c = db.cursor()
@@ -117,14 +92,12 @@ def _ensure_team_org(uid, name="Migrate Team Org", slug=None):
             return org_id
         c.execute("DELETE FROM organization WHERE slug=?", (slug,))
         db.commit()
-    # D105 第三批口径：organization.id = TEXT uuid 主键，走 create_org 显式生成
     from src.domains.mgmt.user.org_db import create_org
     org = create_org(name=name, slug=slug, owner_id=uid)
     assert org and org.get("id"), "create_org 未返回 uuid 主键（D105 第三批口径）"
     return org["id"]
 
 def test_migrate_orgs_personal_org_excluded_from_orgs():
-    """Issue #593：用户有个人组织时，orgs 列表应过滤掉 is_personal 条目（personal 字段已覆盖）。"""
     uid, username = _ensure_user()
     _ensure_personal_org(uid, username)
     token = _jwt(uid, username)
@@ -138,7 +111,6 @@ def test_migrate_orgs_personal_org_excluded_from_orgs():
         f"got {personal_orgs}")
 
 def test_migrate_orgs_personal_field_still_returned():
-    """Issue #593：orgs 去重后 personal 字段仍应返回当前用户登录名。"""
     uid, username = _ensure_user()
     _ensure_personal_org(uid, username)
     token = _jwt(uid, username)
@@ -150,7 +122,6 @@ def test_migrate_orgs_personal_field_still_returned():
         f"personal field should still be the username, got {body.get('personal')!r}")
 
 def test_migrate_orgs_team_orgs_still_listed():
-    """Issue #593：同时存在个人组织 + 团队组织时，orgs 仅含团队组织。"""
     uid, username = _ensure_user()
     _ensure_personal_org(uid, username)
     team_org_id = _ensure_team_org(uid, name="Issue593 Team", slug=f"issue593-team-{uid}")
@@ -159,21 +130,17 @@ def test_migrate_orgs_team_orgs_still_listed():
                    headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200
     body = r.json()
-    # 团队组织应在 orgs 中
     team_orgs = [o for o in body["orgs"] if not o.get("is_personal")]
     assert any(o.get("login") == f"issue593-team-{uid}" for o in team_orgs), (
         f"team org should be listed in orgs, got {body['orgs']}")
-    # 个人组织不应在 orgs 中
     personal_orgs = [o for o in body["orgs"] if o.get("is_personal")]
     assert not personal_orgs, (
         f"personal org should be filtered out, got {personal_orgs}")
 
 def test_migrate_orgs_upstream_failure_502(monkeypatch):
-    """DB 查询故障 → 502 + 友好提示。"""
     uid, username = _ensure_user()
     token = _jwt(uid, username)
 
-    # Patch session_manager.db_lock to raise
     from src.kernel import session_manager as sm
 
     class _BoomLock:

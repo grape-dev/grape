@@ -1,11 +1,3 @@
-"""Dispatch keeps the scene node binding as the single skill source.
-
-Failure shape behind Issue #887: the handoff prose names skill B while the
-scene node binds skill A. Dispatch used A's name with B's id, so the queue
-pulled B's package while the guard checked A and the task was refused right
-after start. Dispatch now trusts the node binding and moves name and id
-together.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +17,6 @@ NAMED_ID = 22
 
 
 def _emit(node, skill_name, skill_id):
-    """Run one emit dispatch and capture what the queue was asked to start."""
     captured = {}
 
     async def _enqueue(*args):
@@ -64,17 +55,12 @@ def test_node_without_skill_id_clears_borrowed_id():
 
 
 def test_same_name_different_id_still_follows_node_binding():
-    # A caller can pair the node's name with another skill's id. Comparing
-    # names only would let that pair through, so the node id must win even
-    # when the names match.
     out = _emit(NODE, BOUND_NAME, NAMED_ID)
     assert out["skill"] == BOUND_NAME
     assert out["skill_id"] == 11
 
 
 def test_node_without_skill_keeps_explicit_target():
-    # A node with no skill (prompt-only) has the explicit target as its only
-    # source; dispatch must not clear it.
     node = {"id": "issue", "tag": "issue", "skill": "", "mode": "emit"}
     out = _emit(node, NAMED_NAME, NAMED_ID)
     assert out["skill"] == NAMED_NAME
@@ -82,7 +68,6 @@ def test_node_without_skill_keeps_explicit_target():
 
 
 def _dispatch_listeners(mode_fn, node, skill_name, skill_id):
-    """Run one serial/parallel dispatch and capture every enqueue call."""
     calls = []
 
     async def _enqueue(*args):
@@ -113,8 +98,6 @@ LISTENER_NODE = {"id": "n", "tag": "n", "mode": "serial", "listeners": [
 
 
 def test_serial_listeners_use_their_own_binding():
-    # Each listener must be enqueued with its own skill and id, not the id the
-    # handoff carried (Issue #887 shape in serial mode).
     calls = _dispatch_listeners(pe._dispatch_serial, LISTENER_NODE,
                                 NAMED_NAME, NAMED_ID)
     assert [(c["tag"], c["skill"], c["skill_id"]) for c in calls] == [

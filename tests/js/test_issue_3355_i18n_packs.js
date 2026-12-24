@@ -1,10 +1,3 @@
-/*
- * Issue #3355 — 切片7：i18n 契约（凭据/参数/搜索词条进 zh/en 双包 + 缓存版本刷新）
- *
- * Seam（用户可见行为）：
- *   英文用户不再看到中文回退——本单新增的全部用户可见文案进入 plugins.json
- *   zh/en 双包；语言包缓存版本 +1（老客户端全端失效刷新一次）。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -41,7 +34,6 @@ const KEYS = [
   'param_col_desc', 'param_col_value', 'param_save', 'param_saving',
   'param_saved', 'param_save_failed', 'param_nothing', 'param_src_personal',
   'param_src_personal_tag', 'search_match', 'detail.close',
-  // 复审返工（QA 202045541 P1-2/P1-3/P3-8）
   'cred_free_remove', 'cred_free_pending', 'cred_saved_session', 'detail_forbidden',
 ];
 

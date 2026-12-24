@@ -1,13 +1,3 @@
-"""Issue #4066：存量 custom_fields 清理迁移（202611240001）。
-
-契约：
-1. `autopilot_tasks.custom_fields` 与 `devops_pipeline_scene.advanced_options`
-   的非法条目（空名 / 非大写 / 仍保留）被剔除；
-2. 合法条目（含白名单 `GRAPE_*`）保留，场景其它 advanced_options 键不动；
-3. 全部剔除时 custom_fields 落空串（与写侧空值口径一致）；
-4. 幂等（两跑结果一致，无非法项时不做任何写）；
-5. `post_check` 残留非法项则抛错（不盖章），表缺失视为收敛。
-"""
 import json
 import sqlite3
 
@@ -53,7 +43,7 @@ def _scene_opts(conn, scene_id):
 def test_autopilot_invalid_entries_removed_valid_kept(conn):
     stale = [
         {"name": "TEAM_FLAG", "value": "keep"},
-        {"name": "GRAPE_ORG_ID", "value": "42"},        # 白名单：合法
+        {"name": "GRAPE_ORG_ID", "value": "42"},
         {"name": "GRAPE_API_TOKEN", "value": "leak"},
         {"name": "team_lower", "value": "x"},
         {"name": "", "value": "empty"},
@@ -89,7 +79,7 @@ def test_scene_advanced_options_pruned_other_keys_kept(conn):
             {"name": "OK_FLAG", "value": "1"},
             {"name": "GRAPE_SESSION_TOKEN", "value": "tk"},
             {"name": "bad_lower", "value": "x"},
-            {"name": "GRAPE_ANALYSIS_MODE", "value": "all"},   # 白名单：合法
+            {"name": "GRAPE_ANALYSIS_MODE", "value": "all"},
         ],
     }
     conn.execute(
@@ -129,10 +119,10 @@ def test_post_check_passes_when_clean_and_raises_on_residue(conn):
         verify_custom_fields_clean(conn=conn)
 
     cleanup_invalid_custom_fields(conn=conn)
-    verify_custom_fields_clean(conn=conn)   # 不抛 = 收敛
+    verify_custom_fields_clean(conn=conn)
 
 
 def test_missing_tables_are_skipped():
     c = sqlite3.connect(":memory:")
     cleanup_invalid_custom_fields(conn=c)
-    verify_custom_fields_clean(conn=c)     # 表不存在视为收敛，不阻断启动
+    verify_custom_fields_clean(conn=c)

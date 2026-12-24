@@ -1,4 +1,3 @@
-"""统一后台任务包装：句柄可追踪、异常必留痕、失败回调、协作式取消。"""
 from __future__ import annotations
 
 import logging

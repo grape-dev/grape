@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""清理 user_repos 中前缀不在用户有效平台集合的缓存行（Issue #6560）。
-
-判据（与写侧 save_user_repos 自愈同口径）：行 ``repo_key`` 的前缀平台 ∉ 用户
-「有身份或有 PAT」的平台集合 → 错位/残留行（历史 K4 兜底用他人令牌拉仓写下的
-缓存，以及解绑后未清理的行）。**不按「仓 owner 不是本人」删除**——那会误删
-协作者仓；只认「前缀平台是否属于该用户」。
-
-默认 dry-run 只出清单；``--apply`` 才删除。身份/PAT 扫描失败（strict）的用户
-整户跳过并如实报告，不把「读不出来」当成「没有绑定」。
-
-用法：
-    python3 scripts/ops/cleanup_user_repo_platform_misalignment.py            # dry-run
-    python3 scripts/ops/cleanup_user_repo_platform_misalignment.py --json     # 结构化
-    python3 scripts/ops/cleanup_user_repo_platform_misalignment.py --apply    # 执行
-    python3 scripts/ops/cleanup_user_repo_platform_misalignment.py --user <id>
-"""
 from __future__ import annotations
 
 import argparse
@@ -25,22 +9,15 @@ from collections import Counter
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
-from src.kernel.repo_key import parse_repo_key  # noqa: E402
+from src.kernel.repo_key import parse_repo_key
 
 
 def _declared_providers(user_id: str) -> set[str]:
-    """用户「有身份或有 PAT」的平台集合（与在线自愈同一实现，strict）。
-
-    扫描读不出来时抛 ``PlatformScanError``，由调用方跳过整户——「未知」不得当
-    「没绑定」删行。在线写路径（``routes/repos.py::_save_member_repos``）消费同一
-    函数，两侧判据不再各写一份。
-    """
     from src.domains.mgmt.user.repo_platform_binding import declared_platform_providers
     return set(declared_platform_providers(user_id))
 
 
 def plan(user_filter: str = "") -> tuple[list[dict], list[dict]]:
-    """返回 (待删清单, 跳过的用户)。"""
     from src.domains.mgmt.user import db as user_db
 
     by_user: dict[str, list[str]] = {}
@@ -54,7 +31,7 @@ def plan(user_filter: str = "") -> tuple[list[dict], list[dict]]:
     for uid, repo_keys in by_user.items():
         try:
             declared = _declared_providers(uid)
-        except Exception as e:  # noqa: BLE001 - 扫描失败=状态未知，整户跳过（PlatformScanError）
+        except Exception as e:
             skipped.append({"user_id": uid, "reason": "platform_scan_failed",
                             "error": str(e)[:200], "rows": len(repo_keys)})
             continue

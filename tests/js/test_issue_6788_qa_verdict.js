@@ -1,20 +1,3 @@
-/*
- * Issue #6788 — PR 详情 QA 结论展示误判（未执行/超时却显示「审查通过」）
- *
- * 运行：node tests/js/test_issue_6788_qa_verdict.js
- *
- * 缺陷：renderQaHistory 直接对结果正文搜索「安全」「通过」，排队超时记录
- *   `[SELECTOR_UNCLAIMED] 排队超时安全网` 因此命中「安全」被渲染成通过；
- *   failed 状态也回落到「待处理」，与看板「失败待处置」相反。
- *
- * 验证点：
- *   1. 判定以执行状态优先：failed/cancelled/skipped/queued/running 一律无结论。
- *   2. 未成功执行的正文即使含「审查通过」「安全」也不判通过（删除「安全网」不影响）。
- *   3. 成功执行时只认明确结论：过程信息（配置检查通过）降级为无明确结论。
- *   4. 结构化 JSON conclusion 按同一规则解析。
- *   5. 多轮历史各轮独立，前轮通过不覆盖最新超时。
- *   6. Vue 接线：导入纯函数、移除旧的正文关键词匹配、状态映射补 failed 分支。
- */
 'use strict'
 
 const assert = require('node:assert')
@@ -39,7 +22,6 @@ function check(name, fn) {
   console.log('  ✓ ' + name)
 }
 
-// lib 是 ESM（Vue 侧 import）——复制成临时 .mjs 后动态 import，与 #2649/#4707 同款做法。
 function loadLib() {
   assert.ok(fs.existsSync(LIB_PATH), '缺少纯函数模块 lib/qaVerdict.js')
   const tmp = path.join(os.tmpdir(), 'qaVerdict-' + process.pid + '.mjs')

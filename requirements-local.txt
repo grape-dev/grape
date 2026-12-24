@@ -1,16 +1,3 @@
-# requirements-local.txt —— 本地开发最小依赖（不含 OBS/MySQL/飞书）
-#
-# 安装方式：
-#   python -m venv .venv
-#   # Linux/macOS:
-#   .venv/bin/pip install -r requirements-local.txt
-#   # Windows (PowerShell):
-#   .venv\Scripts\pip install -r requirements-local.txt
-#
-# 国内镜像加速：
-#   pip install -r requirements-local.txt -i https://mirrors.aliyun.com/pypi/simple/
-#
-# 生产部署请使用 requirements.txt（完整依赖）。
 
 paramiko>=3.0
 markdown>=3.4
@@ -20,8 +7,6 @@ uvicorn>=0.23
 python-multipart>=0.0.9
 aiohttp>=3.9
 requests>=2.31
-# Issue #6203: same bound as requirements.txt / pyproject.toml (websockets 15.x
-# proxy-handshake abort path breaks ClientConnection.connection_lost).
 websockets>=12.0,<15
 pymysql>=1.1
 DBUtils>=3.0
@@ -30,18 +15,10 @@ httpx>=0.27
 python-jose[cryptography]>=3.3
 bcrypt>=4.0
 prometheus_client>=0.20
-# llm-broker 数据面 profiling（A13 第四项）：未设 GRAPE_PYROSCOPE_ENDPOINT 时
-# 零开销（不导入）；设了则进程内 agent 附着。缺失只 WARN 不阻断启动。
-# 2.x 轮子仅发布 Requires-Python >= 3.11：标记后 3.10 不装（SDK 惰性 import
-# + endpoint 门控，profile 项零成本关闭），3.10 上 pip 不再解析失败。
 pyroscope-io>=2.0; python_version >= "3.11"
 psutil>=5.9
 croniter>=3.0
 
-# 以下为可选依赖（按需安装）：
-# OBS 对象存储：pip install esdk-obs-python crcmod
 
-# Persistence layer (S78+): src/persistence ORM modules import sqlalchemy at module level (required for service start)
 SQLAlchemy>=2.0
-# Issue #5214: chat file attachments (.xlsx/.xlsm parsing)
 openpyxl>=3.1

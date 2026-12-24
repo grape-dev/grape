@@ -1,8 +1,3 @@
-"""审计层启动开关（薄桥）：经 mgmt 适配层装载 kernel 审计内核。
-
-`GRAPE_AUDIT_ENABLED` 默认开启；显式关闭时输出告警并校验保留期，
-避免开关遗漏导致审计静默缺失。
-"""
 from __future__ import annotations
 
 import os

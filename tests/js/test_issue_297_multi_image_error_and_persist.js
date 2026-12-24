@@ -1,12 +1,3 @@
-/*
- * Issue #297 — 多图上传错误提示与草稿保留（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后为 MAX_IMAGES + onImageSelect 错误分支，
- * 另外原来那条「nginx 需放行 50m」也在此锁定（现网配置是 200m，>= 50m 即满足）。
- *   1. 单条消息最多 9 张图，超出提示且不追加
- *   2. 上传失败提示 upload_failed（带原因），已选图片不清空
- *   3. 部署配置 client_max_body_size >= 50m（多图 base64 走大请求体）
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

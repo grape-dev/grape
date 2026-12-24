@@ -1,19 +1,6 @@
-/*
- * Issue #327: 引擎列表渲染修复 — 前端测试
- *
- * 运行：node tests/js/test_issue_327_engine_list_render.js
- *
- * 验证点：
- *   1. renderEngines 搜索 filter 使用 agent_tags（字符串列表）而非 tags（dict 列表）
- *   2. 引擎卡片包含类型(type)、版本(version)、安装状态(installed) 字段
- *   3. 所有字段缺失时有 fallback（'—'），不出现空白区域
- *   4. 引擎名称、健康状态、scope 徽章正确渲染
- *   5. 2 个引擎条目均展示完整信息（复现 Issue #324 场景）
- */
 
 const assert = require('assert');
 
-// ── 模拟 I18N ──
 var I18N = {
   t: function(key, vars) {
     var map = {
@@ -49,7 +36,6 @@ var I18N = {
   }
 };
 
-// ── 模拟常量与辅助函数（与 runtimes.js 一致）──
 const RUNTIME_ICON = { online: '●', recently_lost: '◐', offline: '○', about_to_gc: '⚠' };
 const RUNTIME_COLOR = { online: 'var(--g)', recently_lost: 'var(--y)', offline: 'var(--t3)', about_to_gc: 'var(--r)' };
 const HEALTH_NAMES = { online: 'online', recently_lost: 'recently_lost', offline: 'offline', about_to_gc: 'about_to_gc' };
@@ -114,13 +100,11 @@ function _engineTagSummary(tags) {
   return tags.map(t => `<span style="font-size:10px;padding:1px 6px;border-radius:999px;color:#fff;background:#999;margin:0 2px">${t}</span>`).join('');
 }
 
-// ── 提取 renderEngines 核心渲染逻辑（与 runtimes.js 修复后一致）──
 function renderEngines(data) {
   const runtimes = data.runtimes || [];
   const q = '';
   const filtered = runtimes.filter(rt => {
     if (q) {
-      // Issue #327 修复：使用 agent_tags（字符串列表）而非 tags（dict 列表）
       const hay = [rt.alias, rt.instance_name, rt.name, rt.worker_name, rt.owner, rt.host_name, (rt.agent_tags||[]).join(' '), (rt.local_skills||[]).join(' ')].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -157,7 +141,6 @@ function renderEngines(data) {
   return html;
 }
 
-// ── 测试数据：模拟 Issue #324 场景（2 个引擎条目）──
 function mkRuntime(overrides) {
   return Object.assign({
     id: 1,
@@ -177,7 +160,6 @@ function mkRuntime(overrides) {
   }, overrides || {});
 }
 
-// ── 测试用例 ──
 
 function testTwoEnginesShowCompleteInfo() {
   const data = {
@@ -200,20 +182,17 @@ function testTwoEnginesShowCompleteInfo() {
 }
 
 function testSearchFilterUsesAgentTags() {
-  // 验证搜索 filter 使用 agent_tags（字符串列表）而非 tags（dict 列表）
   const rt = {
     alias: '', instance_name: 'opencode-cred0', name: 'opencode',
     worker_name: 'worker-01', owner: 'admin', host_name: 'host-01',
     agent_tags: ['coding', 'qa'],
-    tags: [{tag: 'coding', priority: 0, enabled: true}],  // API 返回的 dict 列表
+    tags: [{tag: 'coding', priority: 0, enabled: true}],
     local_skills: ['skill1'],
   };
 
-  // 模拟搜索 'coding'：用 agent_tags 应匹配
   const hayAgentTags = [rt.alias, rt.instance_name, rt.name, rt.worker_name, rt.owner, rt.host_name, (rt.agent_tags||[]).join(' '), (rt.local_skills||[]).join(' ')].join(' ').toLowerCase();
   assert(hayAgentTags.includes('coding'), 'agent_tags 搜索应匹配 coding');
 
-  // 旧代码用 tags（dict 列表），.join(' ') 产生 [object Object]，搜索不匹配
   const hayTagsOld = [rt.alias, rt.instance_name, rt.name, rt.worker_name, rt.owner, rt.host_name, (rt.tags||[]).join(' '), (rt.local_skills||[]).join(' ')].join(' ').toLowerCase();
   assert(!hayTagsOld.includes('coding'), '旧代码 tags 搜索不应匹配 coding（dict join 产生 [object Object]）');
   assert(hayTagsOld.includes('[object object]'), '旧代码 tags join 产生 [object Object]');
@@ -222,7 +201,6 @@ function testSearchFilterUsesAgentTags() {
 }
 
 function testAllFieldsHaveFallback() {
-  // 所有字段为空/undefined 时，卡片不出现空白
   const data = {
     runtimes: [{
       id: 0,
@@ -320,12 +298,10 @@ function testEngineNameWithAlias() {
   };
   const html = renderEngines(data);
   assert(html.includes('我的引擎'), '应显示别名');
-  // alias 存在时 instance_name 显示在括号中
   assert(html.includes('opencode-cred0') || html.includes('opencode'), '应显示 instance_name 或 name');
   console.log('  PASS: 别名优先显示，instance_name 作为补充');
 }
 
-// ── 运行所有测试 ──
 console.log('Issue #327: Engine List Render Tests\n');
 
 let passed = 0, failed = 0;

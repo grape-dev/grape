@@ -1,4 +1,3 @@
-"""微信出站测试（Issue #1728 M1/M2）——4000 分块 + client_id 幂等 + context_token。"""
 import json
 
 import pytest

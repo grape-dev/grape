@@ -1,25 +1,4 @@
 #!/usr/bin/env python3
-"""Grape 统一探针（部署位置：<deploy-dir>/nginx_probe.py，crontab 每分钟执行；仓库内保留同一份便于重建）
-
-Grape 统一探针 —— 每分钟探测 nginx（两节点）、node_exporter 与 LGTM 组件，经 OTLP 写入观测栈。
-
-为什么需要它：
-- Prometheus 只抓本机（Alloy 在容器里，非 root 改不了 scrape 配置），兄弟机没有 Prometheus；
-- Grafana 没有 JSON/Infinity 数据源，把探针结果标准化成 Prometheus 指标是无侵入路径；
-- OTLP :4318 由 otel-lgtm 内的 collector 接收并转成 Prometheus 指标。
-
-产出指标：
-  label node=<node-a>|<node-b>
-    nginx_probe_up / http_status / latency_ms        入口可用性（/api/health）
-    nginx_conn_active / reading / writing / waiting   nginx stub_status 连接数
-    host_probe_up / net_rx_bps / net_tx_bps / tcp_established / load1 / mem_available_ratio
-  label upstream=<local-upstream>|<remote-upstream>
-    lb_requests_5m / lb_share_percent               LB 近 5 分钟分发量与占比（从 Loki 反查）
-  label component=grafana|prometheus|loki|tempo|alloy
-    lgtm_probe_up / http_status / latency_ms          LGTM 各组件健康
-
-用法：* * * * * /usr/bin/python3 <deploy-dir>/nginx_probe.py
-"""
 import json
 import os
 import os
@@ -30,7 +9,6 @@ OTLP = "http://127.0.0.1:4318/v1/metrics"
 STATE = "/tmp/nginx_probe_state.json"
 
 def _load_nodes() -> list:
-    """节点清单：环境变量 PROBE_NODES（JSON 数组）优先，默认只探本机。"""
     import json as _json
     raw = os.environ.get("PROBE_NODES", "").strip()
     if not raw:
@@ -45,7 +23,6 @@ def _load_nodes() -> list:
 
 NODES = _load_nodes()
 
-# LGTM 观测栈（容器或 systemd 部署，地址均由本机回环访问）
 LGTM = [
     {"component": "grafana", "url": "http://127.0.0.1:3000/api/health"},
     {"component": "prometheus", "url": "http://127.0.0.1:9090/-/ready"},
@@ -80,7 +57,6 @@ def _parse_exporter(text):
 
 
 def _parse_stub_status(text):
-    """解析 nginx stub_status 纯文本（Reading/Writing/Waiting 的值是独立 token）。"""
     import re as _re
     out = {}
     m = _re.search(r"Active connections:\s*(\d+)", text)
@@ -105,7 +81,6 @@ LB_QUERY = ('sum by (upstream) (count_over_time({job="nginx-lb"} | upstream=~".+
 
 
 def _lb_share():
-    """从 Loki 反查 LB 近 5 分钟按上游分发的条数，换算成绝对量与百分比。"""
     import urllib.parse
     url = LOKI_QUERY + "?" + urllib.parse.urlencode({"query": LB_QUERY, "time": int(time.time())})
     try:
@@ -140,14 +115,13 @@ def collect():
         except Exception:
             state = {}
 
-    metrics = []  # (name, value, {labels})
+    metrics = []
     now = time.time()
 
     for spec in NODES:
         node = spec["node"]
         labels = {"node": node}
 
-        # ① 入口可用性
         up, code, latency = 0, 0, 0.0
         t0 = time.perf_counter()
         try:
@@ -161,7 +135,6 @@ def collect():
                     ("nginx_probe_http_status", code, labels),
                     ("nginx_probe_latency_ms", round(latency, 1), labels)]
 
-        # ② nginx 连接数（stub_status）
         try:
             _, body = _get(spec["nginx"] + "/nginx_status", timeout=5)
             st = _parse_stub_status(body.decode("utf-8", "ignore"))
@@ -175,7 +148,6 @@ def collect():
         except Exception:
             metrics.append(("nginx_status_up", 0, labels))
 
-        # ③ 节点资源
         try:
             _, body = _get(spec["exporter"] + "/metrics", timeout=5)
             cur = _parse_exporter(body.decode("utf-8", "ignore"))
@@ -198,7 +170,6 @@ def collect():
         except Exception:
             metrics.append(("host_probe_up", 0, labels))
 
-    # ④ LGTM 组件健康
     for spec in LGTM:
         comp = spec["component"]
         labels = {"component": comp}

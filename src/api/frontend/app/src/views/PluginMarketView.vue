@@ -1,5 +1,5 @@
 <template>
-  <!-- 市场页挂 .sm：复用 Loop / 技能市场在 workbench-views.css 里的市场版式 -->
+  
   <div :class="['pm', { sm: !detailOpen, 'pm--detail': detailOpen }]">
 <template v-if="detailOpen">
 <div class="pm-detail-page">
@@ -83,7 +83,7 @@
             }}</div>
           </div>
         </div>
-        <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
+        
         <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('bundled_title') }}
@@ -115,7 +115,7 @@
           <pre class="pm__manifest">{{ prettyManifest }}</pre>
         </div>
 
-        <!-- ═══ 凭据配置段（就地新增/修改：声明键 + ➕ 自由增行）═══ -->
+        
         <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('cred_title') }}
@@ -153,7 +153,7 @@
             >
               {{ tp('cred_none_declared') }}
             </div>
-            <!-- 复审返工：已配置但未在 manifest 声明的自由行——保存后仍在同屏，可改可删 -->
+            
             <div
               v-for="r in credState.savedFreeRows"
               :key="'sf' + r.key"
@@ -182,7 +182,7 @@
                 <button class="pm__creddel" :title="tp('cred_free_remove')" @click="removeSavedCredRow(r.key)">✕</button>
               </div>
             </div>
-            <!-- ➕ 自由增行（provider=plugin:{name} 泛化凭据库） -->
+            
             <div v-for="(r, ri) in credState.freeRows" :key="'fr' + ri" class="pm__credrow">
               <input
                 v-model="r.key"
@@ -217,7 +217,7 @@
           </template>
         </div>
 
-        <!-- ═══ 参数配置段（A4 personal overlay：GET/PUT /api/plugins/{name}/config）═══ -->
+        
         <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('param_title') }}
@@ -278,7 +278,7 @@
           </div>
         </div>
 
-        <!-- 版本族 -->
+        
         <div class="apple-card">
           <div class="cd-h">
             <h2>
@@ -328,7 +328,7 @@
     </div>
     </div>
 </template>
-    <!-- ═══ 插件市场主页（与场景/技能市场同构的一级 Tab + intro 说明段）═══ -->
+    
 <template v-if="!detailOpen">
     <div class="sm__top pm-top">
       <div class="seg-bar sm__seg">
@@ -337,7 +337,7 @@
         <a class="ac">{{ tp('plugins_tab') }}</a>
       </div>
     </div>
-    <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
+    
     <div class="pm__subtab pm-scope-subtab">
       <div class="seg-bar sm__seg pm__seg">
         <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
@@ -345,7 +345,7 @@
       </div>
     </div>
 
-    <!-- 「我的插件」管理行（Issue #5509：个人/仓库页签；更新=版本族，下架=市场软删） -->
+    
     <div
       v-if="tab !== 'official' && myPlugins.length && !(tab === 'repo' && !currentRepo)"
       class="apple-card pm__mine-card"
@@ -388,7 +388,7 @@
       </div>
     </div>
 
-    <!-- 全部插件 -->
+    
     <section class="wb-market-section">
       <div class="sec-title">
         {{ tp('all_plugins') }}
@@ -414,7 +414,7 @@
           >
             {{ tp('upload_plugin') }}
           </button>
-          <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
+          
           <button
             v-if="tab !== 'official'"
             type="button"
@@ -462,7 +462,7 @@
       </div>
 
       <div class="sm__gridwrap">
-        <!-- repo 无当前仓库提示 -->
+        
         <EmptyState
           v-if="tab === 'repo' && !currentRepo"
           :title="tp('no_repo_title')"
@@ -470,7 +470,7 @@
         />
         <template v-else>
           <TinyLoadingTip v-if="listLoading" :text="tp('loading')" />
-          <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
+          
           <div v-else-if="searchMode" class="rgrid">
             <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
               <div class="rh">
@@ -540,7 +540,7 @@
               </div>
             </div>
           </div>
-          <!-- 分页器（TinyVUE Pager 外观，搜索态不 paginate，隐藏） -->
+          
           <div
             v-if="!searchMode && !listLoading && plugins.length"
             class="tiny-pager tiny-pager__number"
@@ -623,10 +623,10 @@
       </div>
     </section>
 
-    <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
-<!-- 插件详情：与技能同构的整页布局 -->
+    
 
-    <!-- ═══ 上传插件弹窗（L0 门禁先行 + 结构化错误清单）═══ -->
+
+    
     <AGModal :open="showUpload" :title="tp('upload.title')" @close="showUpload = false">
       <div class="pm__form pm-upload-modal pm-dialog-form">
         <div class="srow pm__srow">
@@ -672,7 +672,7 @@
           <div class="pm__upload-txt">{{ tp('upload.uploading') }} {{ uploadPct }}%</div>
           <div class="pm__upload-bar"><div :style="{ width: uploadPct + '%' }"></div></div>
         </div>
-        <!-- L0 门禁结构化错误清单：check/code/path/reason/hint 逐条展示，不合并成一句报错 -->
+        
         <div v-if="uploadErrors.length" class="pm__l0err">
           <div class="pm__l0err-title">{{ tp('upload.l0_errors_title', { count: uploadErrors.length }) }}</div>
           <div class="pm__l0err-list">
@@ -682,7 +682,7 @@
                 <span class="pm__l0code">{{ err.code || '—' }}</span>
                 <span class="pm__l0path">{{ err.path || '(root)' }}</span>
               </div>
-              <!-- 坏 zip 等后端分支仅 {code,message} 时降级展示 message（不白屏） -->
+              
               <div class="pm__l0reason">{{ err.reason || err.message || '' }}</div>
               <div v-if="err.hint" class="pm__l0hint">💡 {{ err.hint }}</div>
             </div>
@@ -699,7 +699,7 @@
       </template>
     </AGModal>
 
-    <!-- ═══ 安装插件弹窗（Issue #5509：装到 仓库/个人）═══ -->
+    
     <AGModal :open="showInstall" :title="tp('install_title')" @close="showInstall = false">
       <div class="pm__form">
         <div class="srow pm__srow">
@@ -727,7 +727,7 @@
       </template>
     </AGModal>
 
-    <!-- ═══ 创建插件向导（Issue #5518：源 → 生成包 → 预览编辑 → 校验上架）═══ -->
+    
     <AGModal :open="showWizard" :title="tp('wizard.title')" @close="closeWizard">
       <div class="pm__form pm__wizard pm-wizard-modal pm-dialog-form">
         <div class="pm__wsteps">
@@ -742,7 +742,7 @@
           </span>
         </div>
 
-        <!-- 第一步：选源（OpenAPI 文档地址 / MCP 地址 / 现有技能） -->
+        
         <div v-if="wizardStep === 1" class="pm__wstep-body">
           <div class="srow pm__srow">
             <label>{{ tp('wizard.source_type_label') }}</label>
@@ -759,7 +759,7 @@
           <div class="pm__whint">{{ tp('wizard.source_hint_' + wizardSourceType) }}</div>
         </div>
 
-        <!-- 第二步：生成物预览（可编辑后重新生成；命令面可勾选） -->
+        
         <div v-if="wizardStep === 2 && wizardPreview" class="pm__wstep-body">
           <div class="pm__wsum">
             <span class="pm__wsum-name">{{ wizardForm.name || tp('wizard.name_label') }}</span>
@@ -805,7 +805,7 @@
             </div>
             <span v-for="f in wizardFileList" :key="f" class="pm__wfile">{{ f }}</span>
           </div>
-          <!-- 生成期软提示（如 MCP 对端未暴露 tools/list 的回落说明）不静默吞掉 -->
+          
           <div v-if="wizardWarnings.length" class="pm__wwarn">
             <div class="pm__wwarn-title">{{ tp('wizard.warnings_title', { count: wizardWarnings.length }) }}</div>
             <div v-for="(w, i) in wizardWarnings" :key="i" class="pm__wwarn-item">
@@ -817,7 +817,7 @@
           </div>
         </div>
 
-        <!-- 第三步：作用域/分类确认后走既有 L0 门禁 + 上传链 -->
+        
         <div v-if="wizardStep === 3" class="pm__wstep-body">
           <div class="srow pm__srow">
             <label>{{ tp('wizard.scope_label') }}</label>
@@ -844,7 +844,7 @@
           <div class="pm__whint">{{ tp('wizard.publish_hint') }}</div>
         </div>
 
-        <!-- 生成/上架失败：复用 L0 结构化错误面板（check/code/path/reason/hint 逐条） -->
+        
         <div v-if="wizardErrors.length" class="pm__l0err">
           <div class="pm__l0err-title">
             {{ tp('wizard.l0_errors_title', { count: wizardErrors.length }) }}
@@ -896,14 +896,10 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
-// Issue #5515：plugins 页按插件名深链（nav('plugins', name)）时打开详情整页。
-// 0ef6165f1 引入、78f1278ed 合并丢档，本轮补回（缺失时 onMounted 调用悬空标识符）。
 const props = defineProps({
   initialPluginName: { type: String, default: '' },
 })
 
-// D2（PR #3058 架构守护 round-3）：scope 三档渐变改读主题令牌（tokens.css
-// --scope-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
 function pmGradient(p) {
   const scope = (p && p.scope) || 'repo'
   return {
@@ -917,13 +913,10 @@ function cssToken(name) {
 }
 
 
-// ── I18N（plugins.* 命名空间；对齐 skills 视图模式：缺失键回退内置文案）──
 function tp(key, params) {
   const full = 'plugins.' + key
   const v = G.I18N.t(full, params)
   if (v && v !== full) return v
-  // 兜底串与 I18N.t 同口径做 {{param}} 实参替换（Issue #5463 QA 判断项：
-  // 缺语言包时 bundled_source 曾回显字面 {{name}}）。
   let s = KEY_DEFAULTS[key] || key
   if (params) {
     Object.keys(params).forEach(function (k) {
@@ -1045,7 +1038,6 @@ const KEY_DEFAULTS = {
   'upload.toast_upload_success': '上传成功',
   'upload.toast_upload_failed': '上传失败',
   'upload.l0_errors_title': 'L0 校验未通过（{count} 项）',
-  // Issue #5518：创建向导（无代码：源 → 生成包 → 预览编辑 → 校验上架）
   'wizard.title': 'Create plugin (no code)',
   'wizard.step_source': 'Choose source',
   'wizard.step_preview': 'Preview & edit',
@@ -1093,13 +1085,11 @@ const KEY_DEFAULTS = {
   'wizard.category_data_processing': 'Data processing',
   'wizard.category_collaboration': 'Collaboration',
   'wizard.category_other': 'Other',
-  // 复审返工（QA 202045541 P1-2/P1-3/P3-7）
   cred_free_remove: '删除',
   cred_free_pending: '自由行凭据待后端迁移，本次会话生效',
   cred_saved_session: '已保存；自由行凭据待后端迁移，本次会话生效',
   detail_forbidden: '无权访问该插件（仅作者/所属仓库可见）',
   deeplink_not_found: '未在市场找到该插件',
-  // Issue #5463：详情抽屉「捆绑技能」分区（安装自动创建 / 卸载联动移除）
   bundled_title: '捆绑技能',
   bundled_hint: '安装插件时自动创建，卸载插件时联动移除',
   bundled_empty: '无捆绑技能',
@@ -1108,7 +1098,6 @@ const KEY_DEFAULTS = {
   bundled_unannotated: '来源标注待同步',
 }
 
-// 详情/表格硬编码文案（plugins.detail.* 走 I18N，缺失回退中文）
 const D = {
   close: '返回',
   load_failed: '加载失败',
@@ -1130,7 +1119,6 @@ function td(key, params) {
   return v && v !== full ? v : D[key]
 }
 
-// ── 列表状态 ──
 const tab = ref('official')
 const sort = ref('latest')
 const qDraft = ref('')
@@ -1144,7 +1132,6 @@ const activeTagId = ref('')
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
-// 页码序列：首末固定 + 当前页前后各一页，其余折叠为省略号（与原型 pgNums / TinyVUE 一致）
 const pageButtons = computed(function () {
   const pages = totalPages.value
   if (pages <= 7) {
@@ -1170,7 +1157,6 @@ const pageButtons = computed(function () {
   return out
 })
 
-// 搜索态（P3-2：GET /api/plugins/search 全局命中；空 q/空结果/异常回落列表接口）
 const searchMode = ref(false)
 const searchHits = ref([])
 let searchTimer = null
@@ -1188,18 +1174,15 @@ function initRepo() {
   }
 }
 
-// 分类契约：GET /api/plugins/categories
 function loadCategories() {
   if (categories.value.length) return
   G.API.get('/plugins/categories')
     .then(function (d) {
       categories.value = d.categories || []
     })
-    // CS3-01（PR #3058 双轨）：分类加载失败必须可观测（区分「无分类」与「加载失败」）
     .catch(function (e) { console.warn('plugin categories load failed', e) })
 }
 
-// 列表契约：GET /api/plugins（q/category_id/sort/page/page_size/scope/repo）
 function loadPlugins() {
   listLoading.value = true
   G.window._currentView = 'plugins:' + tab.value
@@ -1254,13 +1237,10 @@ function setSort(s) {
   searchHits.value = []
   loadPlugins()
 }
-// 搜索输入防抖 300ms（连续输入重置计时器，静默后统一走搜索契约）
 function onSearchInput() {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(doSearch, 300)
 }
-// 搜索契约（P3-2）：非空 q 走 GET /api/plugins/search（名称精确 + 关键词命中，
-// 行内展示 match_reason）；空 q / 空结果 / 接口异常回落列表接口 ?q=
 function doSearch() {
   q.value = qDraft.value
   page.value = 1
@@ -1320,7 +1300,6 @@ function setPageSize(v) {
   page.value = 1
   loadPlugins()
 }
-// 跳页输入：非数字回落到当前页码，越界夹到首末页
 function applyGoto(raw, el) {
   const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
   if (!isNaN(n)) {
@@ -1350,7 +1329,6 @@ function scopeTagClass(p) {
   return p.scope === 'official' ? 'tg-c' : p.scope === 'repo' ? 'tg-i' : 'tg-d'
 }
 
-// 点赞契约（实查无 by-id）：POST /api/plugins/{plugin_id}/like
 function onLike(p) {
   G.API.post('/plugins/' + p.id + '/like', {})
     .then(function (r) {
@@ -1362,7 +1340,6 @@ function onLike(p) {
     })
 }
 
-// ── 详情抽屉（契约：GET /api/plugins/by-id/{id}，含 manifest 与 zip_url）──
 const detail = ref(null)
 const detailOpen = ref(false)
 const detailLoading = ref(false)
@@ -1381,7 +1358,6 @@ const myPlugins = computed(function () {
   })
 })
 const uninstalling = ref(false)
-// Issue #5463：详情抽屉「捆绑技能」分区状态
 const bundledSkills = ref([])
 const bundledLoading = ref(false)
 const bundledError = ref(false)
@@ -1400,13 +1376,12 @@ function shortHash(h) {
   return h ? String(h).slice(0, 16) + '…' : '—'
 }
 
-// ═══ 凭据段（就地配置：声明键走插件端点；自由增行走 settings 泛化端点）═══
 const credState = ref({
-  declared: [], // manifest 声明凭据：[{key,label,required,value,dirty,show}]
-  freeRows: [], // ➕ 自由增行（未保存）：[{key,value,show}]
-  savedFreeRows: [], // 已保存的自由行（未声明已配置）：[{key,value,dirty,show}]
-  configuredKeys: [], // GET credentials 回显的存在性（无明文）
-  freeConfiguredKeys: [], // 自由行保存后的同屏标记（后端 provider 透传就绪前客户端态）
+  declared: [],
+  freeRows: [],
+  savedFreeRows: [],
+  configuredKeys: [],
+  freeConfiguredKeys: [],
   loading: false,
   saving: false,
 })
@@ -1419,9 +1394,6 @@ function manifestObj(p) {
   }
 }
 
-// #5430：A1 权威清单（包内 plugin_json 原文）优先——credentials/adapters/
-// commands/bundled_skills 只在 A1；by-id 的 B1 manifest 是市场投影，不含这些段。
-// 仅 A1 缺失（旧包/存储不可读）才回落 B1。
 function authoritativeManifest(p) {
   try {
     const raw = (p && p.plugin_json) || ''
@@ -1430,14 +1402,10 @@ function authoritativeManifest(p) {
       if (v && typeof v === 'object') return v
     }
   } catch (e) {
-    /* 坏 JSON 回落 B1 */
   }
   return manifestObj(p)
 }
 
-// manifest 凭据声明双格式兼容：
-// 数组形态（registry plugin.json）[{key,label,required}]；
-// 映射形态（市场 manifest.json）{KEY: {required, inject, ...}}
 function parseManifestCreds(mf) {
   const raw = (mf && mf.credentials) || []
   const out = []
@@ -1468,7 +1436,6 @@ function parseManifestCreds(mf) {
   return out
 }
 
-// 抽屉仍停留在同一插件（切插件/关抽屉后的迟到响应一律丢弃）
 function sameDetail(name) {
   return (
     G.window._currentView === 'plugins:detail' &&
@@ -1477,7 +1444,6 @@ function sameDetail(name) {
   )
 }
 
-// 凭据存在性回显：GET /api/plugins/{name}/credentials → configured_keys（掩码语义，无明文）
 function loadCreds(name) {
   credState.value.configuredKeys = []
   credState.value.loading = true
@@ -1494,8 +1460,6 @@ function loadCreds(name) {
     })
 }
 
-// 复审返工：configured_keys ∪ freeConfiguredKeys 中「未在 manifest 声明」的键
-// 渲染为可继续编辑/删除的自由行（保存后同屏可见，不再立即消失）
 function syncSavedFreeRows() {
   const declaredKeys = credState.value.declared.map(function (f) {
     return f.key
@@ -1531,7 +1495,6 @@ function isCredConfigured(key) {
   )
 }
 
-// 👁 仅切换输入框 type（明文回显不走任何端点）
 function toggleCredEye(f) {
   f.show = !f.show
 }
@@ -1544,7 +1507,6 @@ function removeCredRow(ri) {
   credState.value.freeRows.splice(ri, 1)
 }
 
-// 关闭/切换抽屉时复位凭据表单（脏态不泄漏到下一个插件）
 function resetCredState() {
   credState.value.declared = []
   credState.value.freeRows = []
@@ -1555,20 +1517,15 @@ function resetCredState() {
   credState.value.saving = false
 }
 
-// 复审返工：保存后广播跨视图刷新事件——Runtime 视图已打开的插件面板即时重拉
-// （无 CustomEvent 的旧环境/静态测试环境静默降级）
 function notifyPluginConfigSaved(name) {
   try {
     if (typeof G.window.dispatchEvent === 'function' && typeof G.window.CustomEvent === 'function') {
       G.window.dispatchEvent(new G.window.CustomEvent('grape:plugin-config-saved', { detail: { name: name } }))
     }
   } catch (e) {
-    /* 事件广播失败不影响保存主链路 */
   }
 }
 
-// 保存凭据：manifest 声明键 → POST 插件端点（仅提交 dirty 非空值，掩码占位不回写）；
-// 自由增行 → PUT settings 泛化端点（provider=plugin:{name} 冒号格式）
 function saveCreds() {
   const p = detail.value
   if (!p) return
@@ -1583,7 +1540,6 @@ function saveCreds() {
     const v = (r.value || '').trim()
     if (k && v) free.push({ key: k, value: v })
   })
-  // 复审返工：已配置但未声明的自由行支持原地改值（仅 dirty 且非空才提交）
   credState.value.savedFreeRows.forEach(function (r) {
     const v = (r.value || '').trim()
     if (r.key && v !== '' && r.dirty) free.push({ key: r.key, value: v })
@@ -1628,7 +1584,6 @@ function saveCreds() {
         r.show = false
       })
       syncSavedFreeRows()
-      // 自由行当前仅客户端会话标记（后端 provider 透传未迁移）——提示不得谎称已持久化
       if (free.length) G.app.showToast(tp('cred_saved_session'))
       else G.app.showToast(tp('cred_saved'))
       notifyPluginConfigSaved(p.name)
@@ -1640,14 +1595,12 @@ function saveCreds() {
     })
 }
 
-// ═══ 参数段（A4 配置继承链·个人档：GET/PUT /api/plugins/{name}/config）═══
 const paramState = ref({
-  rows: [], // [{pk, cmd, name, type, required, description, enumOpts, value, original, personal, dirty}]
+  rows: [],
   loading: false,
   saving: false,
 })
 
-// commands 双格式兼容：数组 [{name, params: [...]}]（A1 schema）与映射表 {"cmd": {params: [...]}}（早期 demo 包）
 function normalizeCommands(cmds) {
   let arr = cmds || []
   if (!Array.isArray(arr) && arr && typeof arr === 'object') {
@@ -1660,8 +1613,6 @@ function normalizeCommands(cmds) {
   return Array.isArray(arr) ? arr : []
 }
 
-// params 双格式兼容：数组 [{name, type, required, description}]；映射表简写
-// {"address": "深圳市南山区"}（字符串值即描述）或 {"address": {...}}
 function normalizeParams(ps) {
   let arr = ps || []
   if (!Array.isArray(arr) && arr && typeof arr === 'object') {
@@ -1701,7 +1652,6 @@ function parseManifestParams(mf) {
   return rows
 }
 
-// 个人覆盖值回填：GET /api/plugins/{name}/config（未配置返回空对象 → 全默认）
 function loadParams(name) {
   paramState.value.loading = true
   G.API.get(pluginNameUrl(name, '/config'))
@@ -1734,8 +1684,6 @@ function resetParamState() {
   paramState.value.saving = false
 }
 
-// 保存参数：PUT /api/plugins/{name}/config——保存前 diff 原值，仅提交被改动
-// 且非空的键（不全量写回，避免 personal overlay 覆盖默认值/写空）
 function saveParams() {
   const p = detail.value
   if (!p) return
@@ -1791,7 +1739,6 @@ function loadDetail(id) {
     .catch(function (e) {
       if (detailReqId !== id || G.window._currentView !== 'plugins:detail') return
       detailLoading.value = false
-      // 复审返工：搜索命中他人 user/repo 插件时 by-id 返回 403——给出明确无权限文案
       if (e && e.status === 403) {
         G.app.showToast(tp('detail_forbidden'))
         return
@@ -1811,9 +1758,6 @@ function loadVersions(id) {
     })
 }
 
-// Issue #5463：捆绑技能分区（契约：GET /api/plugins/{name}/skills → {plugin, skills[]}，
-// 每项含 skill_name/display_name/agent_type/source_plugin/annotated）。
-// 未安装/查无插件时端点可能返回空列表或 404 → 分区按空态处理，不弹全局错误。
 function loadBundledSkills(name) {
   bundledSkills.value = []
   bundledError.value = false
@@ -1832,7 +1776,6 @@ function loadBundledSkills(name) {
     })
 }
 
-// 版本族内切换生效版本（契约：POST /api/plugins/by-id/{id}/rollback，body.version）
 function doRollback(v) {
   if (!detail.value || !v) return
   G.API.post('/plugins/by-id/' + encodeURIComponent(detail.value.id) + '/rollback', {
@@ -1847,7 +1790,6 @@ function doRollback(v) {
     })
 }
 
-// 按名资源 URL：附当前仓 context（repo 档插件详情/凭据/参数/技能均需）
 function pluginNameUrl(name, suffix) {
   let u = '/plugins/' + encodeURIComponent(name) + (suffix || '')
   if (currentRepo.value) {
@@ -1856,7 +1798,6 @@ function pluginNameUrl(name, suffix) {
   return u
 }
 
-// C1 已安装清单（契约：GET /api/plugins/installed?repo=）——按当前 context 返回
 function loadInstalled() {
   const params = []
   if (currentRepo.value) params.push('repo=' + encodeURIComponent(currentRepo.value))
@@ -1874,9 +1815,6 @@ function loadInstalled() {
     })
 }
 
-// 安装入口（Issue #5509：选「装到仓库」后提交 manifest）
-// 430bbf573 起弹窗仅剩 repo 一档：缺省必须与选项一致，否则原生 select 显示空白
-// 且隐形装到个人档。
 function openInstall(p) {
   if (!p) return
   installTarget.value = p
@@ -1893,8 +1831,6 @@ function doInstallConfirm() {
   }
   let manifest
   try {
-    // #5430：优先 A1 原文（plugin_json）——B1 投影不含 credentials/commands，
-    // 装出去会丢凭据与命令面；仅旧包无 A1 时回落 B1 manifest。
     manifest = JSON.parse(p.plugin_json || p.manifest || '{}') || {}
   } catch (e) {
     manifest = {}
@@ -1917,19 +1853,15 @@ function doInstallConfirm() {
     })
 }
 
-// 「我的插件」版本族更新：复用详情抽屉（含版本族列表与 rollback）
 function manageVersions(mp) {
   if (!mp) return
   if (!mp.market_plugin_id) {
-    // c2：货架装到 user/repo 档可能没有同归属市场行 → 显式提示，不再静默 no-op
     G.app.showToast(tp('no_market_entry'))
     return
   }
   openDetail(mp.market_plugin_id)
 }
 
-// 「我的插件」下架（Issue #5509：市场软删 DELETE /api/plugins/by-id/{id}，
-// 与 runtime 卸载 DELETE /api/plugins/{name} 语义区分，不混用）
 function takedownMy(mp) {
   if (!mp) return
   if (!mp.market_plugin_id) {
@@ -1949,7 +1881,6 @@ function takedownMy(mp) {
   })
 }
 
-// 卸载（契约：DELETE /api/plugins/{name}；随插件创建的捆绑技能联动移除）
 function doUninstall(p) {
   if (!p) return
   G.app.showConfirm(tp('uninstall_confirm'), function () {
@@ -1975,14 +1906,12 @@ function doUninstall(p) {
   })
 }
 
-// 下载插件包（详情优先 zip_url 签名直链；缺签名直链时走 /download 校验出口）
 function downloadPlugin(p) {
   if (p.zip_url) {
     try {
       G.window.open(p.zip_url, '_blank')
       return
     } catch (e) {
-      /* 兜底走 /download */
     }
   }
   G.API.getRaw('/plugins/by-id/' + encodeURIComponent(p.id) + '/download')
@@ -2017,7 +1946,6 @@ function openDetail(id) {
   loadDetail(id)
 }
 
-// 关闭抽屉：仅复位抽屉态——列表不卸载、不重拉，筛选/滚动位置原样保持
 function closeDetail() {
   detailOpen.value = false
   detail.value = null
@@ -2038,7 +1966,6 @@ const pluginCrumbs = computed(function () {
   ]
 })
 
-// ── 上传（契约：L0 门禁 POST /api/plugin-market/validate-package 先行 → POST /api/plugins/upload）──
 const showUpload = ref(false)
 const uploading = ref(false)
 const validating = ref(false)
@@ -2074,7 +2001,6 @@ function defaultUploadForm(scope) {
 }
 
 function openUpload() {
-  // 上传入口仅在 repo 页签出现（430bbf573 移除 user 档后），scope 锁定 repo。
   uploadForm.value = defaultUploadForm('repo')
   uploadErrors.value = []
   uploadPct.value = 0
@@ -2082,8 +2008,6 @@ function openUpload() {
   showUpload.value = true
 }
 
-// 复审返工：坏 zip 等后端分支只回 {code,message}（无 errors）——收敛成单条错误进
-// pm__l0err 面板，不再只弹 toast（AC『缺字段时降级展示 message』由此可达）
 function pushUploadError(e) {
   if (e && e.errors && Array.isArray(e.errors) && e.errors.length) {
     uploadErrors.value = e.errors
@@ -2113,7 +2037,6 @@ function doUpload() {
   }
   uploadErrors.value = []
   validating.value = true
-  // ① L0 门禁先行（multipart file；拒绝即展示结构化清单，不上传）
   const vfd = new FormData()
   vfd.append('file', uploadForm.value.file)
   G.API.upload('/plugin-market/validate-package', vfd)
@@ -2127,12 +2050,10 @@ function doUpload() {
     })
     .catch(function (e) {
       validating.value = false
-      // 门禁未合入（!1666 前 404）/暂不可用 → 不阻断上传主链路，直接走 upload 由其 400 口径兜底
       if (e && (e.status === 404 || e.status === 405)) {
         doUploadAfterGate()
         return
       }
-      // 结构化 errors 原样展示；坏 zip 等仅 {code,message} 时降级为单条面板错误
       if (pushUploadError(e)) return
       G.app.showToast((e && e.message) || tp('upload.toast_upload_failed'))
     })
@@ -2151,7 +2072,6 @@ function doUploadAfterGate() {
   uploading.value = true
   uploadPct.value = 0
   uploadDone.value = false
-  // ② 上架（POST /api/plugins/upload；400 PLUGIN_L0_INVALID 时 detail.errors 同构展示）
   G.API.upload('/plugins/upload', fd, function (pct) {
     uploadPct.value = pct
   })
@@ -2171,9 +2091,6 @@ function doUploadAfterGate() {
     })
 }
 
-// ── 创建向导（Issue #5518：OpenAPI URL / MCP 地址 / 现有 Skill → 生成包 → 预览编辑 → 上架）──
-// 生成走 POST /api/plugin-market/convert（后端纯预览：不入库、不落盘），
-// 上架复用既有链：validate-package 门禁先行 → POST /api/plugins/upload。
 const showWizard = ref(false)
 const wizardStep = ref(1)
 const wizardBusy = ref(false)
@@ -2199,7 +2116,6 @@ const wizardSourcePlaceholder = computed(function () {
   return tp('wizard.placeholder_' + wizardSourceType.value)
 })
 
-// B1 市场品类六枚举（清单口径；与下面上传用的 DB 分类不是一回事）
 const wizardCategoryOpts = computed(function () {
   return [
     { value: 'dev-tools', label: tp('wizard.category_dev_tools') },
@@ -2239,7 +2155,6 @@ function closeWizard() {
   showWizard.value = false
 }
 
-// 生成期错误与上传期错误同构（check/code/path/reason/hint）；仅 {code,message} 时降级单条
 function pushWizardError(e) {
   if (e && e.errors && Array.isArray(e.errors) && e.errors.length) {
     wizardErrors.value = e.errors
@@ -2254,13 +2169,11 @@ function pushWizardError(e) {
   return true
 }
 
-// 预览编辑项 → overrides（空值不下发，避免把生成物默认值覆盖成空）
 function wizardPayload() {
   const overrides = { category: wizardForm.value.category }
   if (wizardForm.value.name) overrides.name = wizardForm.value.name
   if (wizardForm.value.displayName) overrides.display_name = wizardForm.value.displayName
   if (wizardForm.value.description) overrides.description = wizardForm.value.description
-  // 命令勾选：只有用户真的裁剪过才下发（全选 = 不限制，避免误判成「只留一条」）
   const all = (wizardPreview.value && wizardPreview.value.commands) || []
   if (all.length && wizardSelectedCommands.value.length !== all.length) {
     overrides.commands = wizardSelectedCommands.value.slice()
@@ -2289,7 +2202,6 @@ function generatePreview(nextStep = 2) {
       wizardSelectedCommands.value = ((r && r.commands) || []).map(function (c) {
         return c.name
       })
-      // 首次生成用生成物回填编辑项；用户已填的值不覆盖
       if (r && r.plugin_json) {
         if (!wizardForm.value.name) wizardForm.value.name = r.plugin_json.name || ''
         const m = r.manifest || {}
@@ -2306,7 +2218,6 @@ function generatePreview(nextStep = 2) {
     })
 }
 
-// base64 生成包 → 可上传的 zip Blob（不经磁盘，纯内存还原；文件名在 append 时给）
 function base64ToZipBlob(b64) {
   const bin = window.atob(b64)
   const bytes = new Uint8Array(bin.length)
@@ -2334,7 +2245,6 @@ function submitWizard() {
   wizardPct.value = 0
   wizardErrors.value = []
 
-  // ① L0 门禁先行（与手动上传同一端点/同一 multipart 口径）
   const vfd = new FormData()
   vfd.append('file', file, filename)
   G.API.upload('/plugin-market/validate-package', vfd)
@@ -2347,7 +2257,6 @@ function submitWizard() {
       wizardUploadPackage(file, filename)
     })
     .catch(function (e) {
-      // 门禁端暂不可用（未合入/404）→ 不阻断主链路，由 upload 的 400 口径兜底
       if (e && (e.status === 404 || e.status === 405)) {
         wizardUploadPackage(file, filename)
         return
@@ -2358,7 +2267,6 @@ function submitWizard() {
     })
 }
 
-// ② 上架：POST /api/plugins/upload（字段与手动上传一致；生成包无来源仓库三件套）
 function wizardUploadPackage(file, filename) {
   const fd = new FormData()
   fd.append('file', file, filename)
@@ -2385,8 +2293,6 @@ function wizardUploadPackage(file, filename) {
     })
 }
 
-// Issue #5515：按插件名深链。搜索契约先精确命中 name/display_name；
-// 命中后打开详情整页，并清理 hash 参数避免刷新重复打开。
 let deepLinkDone = false
 function normalizeDeepLinkName(raw) {
   if (raw === undefined || raw === null) return ''
@@ -2404,7 +2310,6 @@ function cleanDeepLinkHash() {
       )
     }
   } catch (e) {
-    /* replaceState 在隐私模式等场景可能抛错，忽略 */
   }
 }
 function openInitialPlugin() {
@@ -2443,7 +2348,6 @@ onBeforeUnmount(function () {
 
 <style scoped>
 
-/* 详情整页（与技能 skd-page 同构） */
 
 .pm-feat-ic {
   width: 34px;
@@ -2485,12 +2389,11 @@ onBeforeUnmount(function () {
 .pm-detail-inner {
   background: var(--c);
   border: 1px solid var(--b);
-  border-radius: 18px; /* 与 skd-card 同款圆角 */
+  border-radius: 18px; 
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   max-width: 960px;
   overflow: hidden;
 }
-/* 详情头 banner 化（与技能 skd-head--banner 同构） */
 .pm-detail-inner .det-head {
   padding: 24px 26px;
   border-bottom: 1px solid var(--hairline);
@@ -2572,7 +2475,6 @@ onBeforeUnmount(function () {
   border-color: var(--g-fill);
 }
 
-/* ═══ 创建向导（Issue #5518）：步骤条 + 预览编辑 + 命令勾选 ═══ */
 .pm__wsteps {
   display: flex;
   align-items: center;
@@ -2700,7 +2602,6 @@ onBeforeUnmount(function () {
   font-size: 13px;
   text-align: center;
 }
-/* 分页器（TinyVUE Pager 外观，与技能市场一致） */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -2924,7 +2825,6 @@ onBeforeUnmount(function () {
   margin: 0;
   text-align: left;
 }
-/* 全局按钮皮肤把 .bt-o 的字色与描边固定为墨色，危险按钮需要更高特异度才留得住红色 */
 .bt.bt-o.pm__del-btn {
   background: var(--c) !important;
   color: var(--r) !important;
@@ -2936,7 +2836,6 @@ onBeforeUnmount(function () {
   color: var(--on-accent) !important;
 }
 
-/* 搜索命中原因行 */
 .pm__matchreason {
   color: var(--a);
   font-size: 11px;
@@ -2946,7 +2845,6 @@ onBeforeUnmount(function () {
   display: inline-block;
 }
 
-/* ═══ 凭据/参数配置段 ═══ */
 .pm__cfg-card {
   margin-top: 14px;
 }
@@ -2961,7 +2859,6 @@ onBeforeUnmount(function () {
   color: var(--t2);
   padding: 8px 0;
 }
-/* Issue #5463：捆绑技能分区行 */
 .pm__bundle-name {
   flex: none;
   font-size: 13px;
@@ -3084,7 +2981,6 @@ onBeforeUnmount(function () {
   text-align: right;
 }
 
-/* ═══ 参数表 ═══ */
 .pm__ptable {
   width: 100%;
   border-collapse: collapse;
@@ -3139,13 +3035,11 @@ onBeforeUnmount(function () {
   padding: 1px 6px;
 }
 
-/* 上传弹窗 */
 .pm__form {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-/* 上传插件弹窗对齐工作台弹窗规范（原型 .modal / .field）：垂直字段、12/600 标签、38px 控件 */
 .pm__form.pm-dialog-form {
   gap: 14px;
   color: var(--wb-ink, #1d1d1f);
@@ -3274,7 +3168,6 @@ onBeforeUnmount(function () {
   color: var(--wb-muted, #6e6e73);
   line-height: 1.5;
 }
-/* 创建插件向导：步骤条、提示、预览清单与文件标签对齐弹窗规范 */
 .pm__form.pm-wizard-modal .pm__wsteps {
   gap: 8px;
   margin-bottom: 2px;
@@ -3445,7 +3338,6 @@ onBeforeUnmount(function () {
   transition: width 0.2s;
 }
 
-/* L0 结构化错误清单 */
 .pm__l0err {
   border: 1px solid rgba(220, 40, 40, 0.25);
   border-radius: 10px;
@@ -3503,7 +3395,6 @@ onBeforeUnmount(function () {
   line-height: 1.5;
 }
 
-/* ═══ 插件详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、13px 字阶、头部操作栏 ═══ */
 .pm--detail {
   color: var(--wb-ink, #1d1d1f);
   font-size: 13px;
@@ -3539,7 +3430,6 @@ onBeforeUnmount(function () {
 [data-theme-mode="dark"] .pm--detail .pm-detail-inner .det > div:not(.det-head) {
   border-color: var(--wb-line, #ececee);
 }
-/* 头部卡片：图标 + 名称/标签/摘要；操作栏独立成行左对齐 */
 .pm--detail .det-hero {
   display: flex;
   flex-direction: column;
@@ -3626,7 +3516,6 @@ onBeforeUnmount(function () {
   background: transparent !important;
   color: #c0392b !important;
 }
-/* 信息网格：整卡 + 浅灰信息块 */
 .pm--detail .info-grid {
   margin-top: 0;
   gap: 10px;
@@ -3654,7 +3543,6 @@ onBeforeUnmount(function () {
   font-size: 12px;
   font-weight: 400;
 }
-/* 功能分区卡 */
 .pm--detail .fn-label {
   display: flex;
   align-items: baseline;
@@ -3703,7 +3591,6 @@ onBeforeUnmount(function () {
   font-size: 11px;
   font-weight: 400;
 }
-/* 凭据与参数控件：38px 高、8px 圆角、白底细描边、聚焦蓝环 */
 .pm--detail .pm__credrow {
   gap: 10px;
   margin: 8px 0;
@@ -3786,7 +3673,6 @@ onBeforeUnmount(function () {
 .pm--detail .pm__cfg-actions {
   margin-top: 12px;
 }
-/* 参数表 */
 .pm--detail .pm__ptable th {
   font-weight: 500;
   color: var(--wb-muted, #6e6e73);
@@ -3808,7 +3694,6 @@ onBeforeUnmount(function () {
   color: var(--wb-blue, #0071e3);
   font-size: 11px;
 }
-/* 版本族 */
 .pm--detail .apple-card .cd-h {
   margin-bottom: 10px;
 }
@@ -3855,9 +3740,7 @@ onBeforeUnmount(function () {
 }
 </style>
 
-<!-- 上传插件弹窗外壳对齐工作台弹窗规范（原型 .modal / .modal-head / .modal-body / .modal-foot）。
-     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
-     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .pm-upload-modal 标记限定。 -->
+
 <style>
 body .a-modal:has(.pm-dialog-form) {
   box-sizing: border-box;
@@ -3902,7 +3785,6 @@ body .a-modal:has(.pm-dialog-form) .a-modal__footer {
   gap: 8px;
   background: var(--c, #fff);
 }
-/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
 body .a-modal:has(.pm-dialog-form) .a-btn {
   box-sizing: border-box;
   height: 32px;

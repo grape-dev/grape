@@ -1,4 +1,3 @@
-"""runtime.public 凭据域原语单测（P3-5f-2 收尾）：切 scope 合并 / 仓库迁移改 org_id。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -37,12 +36,6 @@ class NullLock:
 
 
 def install_tx(monkeypatch, cur):
-    """把 registry 事务与进程主库游标都换成交付的脚本化游标。
-
-    `_any_tx()` 在单库/测试拓扑下**不走 registry**，直接取
-    session_manager.db —— 只补 registry 会让组合写原语打到真实库
-    （2026-11-16 修：此前 2 条用例因此拿到真实 rowcount/行）。
-    """
     @contextlib.contextmanager
     def _tx(domain):
         assert domain == "runtime"
@@ -66,7 +59,6 @@ def install_tx(monkeypatch, cur):
 
 
 def test_change_credential_scope_merges_duplicate_engines(monkeypatch):
-    # 同凭据下两条同名引擎行（id 11 / 12）→ 保留 12，删 11，并把能力迁到 12
     rows = [(11, "opencode", 0), (12, "opencode", 1)]
     cur = install_tx(monkeypatch, ScriptedCursor(
         alls=[rows], ones=[None, (1,)], rcs=[1, 1, 1, 1, 0, 0, 1]))

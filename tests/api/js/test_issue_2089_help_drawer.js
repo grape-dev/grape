@@ -1,18 +1,3 @@
-/*
- * Issue #2089 回归测试：帮助抽屉全屏/还原 + 新标签页打开 + 窄容器自适应
- *
- * 运行：node tests/api/js/test_issue_2089_help_drawer.js
- *
- * frontend/shell 重构后复刻：原实现（PR#1249 / 7bc90665b8）落在 src/api/static/*，
- * 重构时随旧 static 树一并丢失，本文件把契约重新钉在 Vue 迁移后的路径上。
- *
- * 验证点（前端契约，静态断言）：
- *   1. index.html #helpDrawer 头部含全屏/还原按钮（#helpFullscreenBtn）与新标签页按钮（#helpNewTabBtn）
- *   2. app.js 暴露 toggleHelpFullscreen / openHelpNewTab（app 返回对象 + onclick 绑定）
- *   3. openHelp / openHelpNewTab 统一复用 HELP_DOC_URL 常量以新标签页打开（Issue #6239）
- *   4. app.css 含 .help-drawer.fullscreen 全屏态（width:100vw 铺满）
- *   5. i18n.js zh/en 均含 app.help.fullscreen / exit_fullscreen / open_new_tab 文案
- */
 
 const assert = require('assert');
 const fs = require('fs');
@@ -42,7 +27,6 @@ const appJs = readFile('src/api/frontend/shell/js/app.js');
 const appCss = readFile('src/api/frontend/app/src/styles/global/app.css');
 const i18nJs = readFile('src/api/frontend/shell/js/i18n.js');
 
-// 1. index.html 按钮组
 check('index.html: 头部含全屏/还原按钮 #helpFullscreenBtn', () => {
   assert.ok(/id="helpFullscreenBtn"/.test(indexHtml), 'missing #helpFullscreenBtn');
 });
@@ -58,7 +42,6 @@ check('index.html: 关闭按钮 onclick="app.closeHelp()" 保持', () => {
   assert.ok(/class="help-drawer-close" onclick="app\.closeHelp\(\)"/.test(indexHtml), 'close button regression');
 });
 
-// 2. app.js 行为
 check('app.js: 导出 toggleHelpFullscreen', () => {
   assert.ok(/toggleHelpFullscreen/.test(appJs), 'toggleHelpFullscreen missing');
 });
@@ -96,7 +79,6 @@ check('app.js: toggleHelpFullscreen / openHelpNewTab 在 return 导出表中', (
   assert.ok(/\bopenHelpNewTab\b/.test(ret[0]), 'openHelpNewTab not exported');
 });
 
-// 3. app.css 全屏态
 check('app.css: .help-drawer.fullscreen 存在', () => {
   assert.ok(/\.help-drawer\.fullscreen\s*\{/.test(appCss), 'missing .help-drawer.fullscreen rule');
 });
@@ -112,7 +94,6 @@ check('app.css: 头部按钮组 .help-drawer-hdr-actions 存在', () => {
   assert.ok(/\.help-drawer-hdr-actions\s*\{/.test(appCss), 'missing .help-drawer-hdr-actions style');
 });
 
-// 4. i18n
 check('i18n.js: zh 含 fullscreen / exit_fullscreen / open_new_tab', () => {
   assert.ok(/fullscreen:\s*'全屏'/.test(i18nJs), 'zh fullscreen missing');
   assert.ok(/exit_fullscreen:\s*'退出全屏'/.test(i18nJs), 'zh exit_fullscreen missing');
@@ -124,7 +105,6 @@ check('i18n.js: en 含 fullscreen / exit_fullscreen / open_new_tab', () => {
   assert.ok(/open_new_tab:\s*'Open in new tab'/.test(i18nJs), 'en open_new_tab missing');
 });
 
-// 5. 关闭行为与全屏态交互（Spec 风险表：关闭前先退出全屏态）
 check('app.js: closeHelp 先退出全屏态（移除 fullscreen 类）再隐藏抽屉', () => {
   const fn = appJs.match(/function closeHelp\(\)[\s\S]*?\n  \}/);
   assert.ok(fn, 'function closeHelp not found');

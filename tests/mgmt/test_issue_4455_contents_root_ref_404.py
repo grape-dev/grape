@@ -1,23 +1,3 @@
-"""Issue #4455：contents 根目录列举对不存在的 ref 返回 404（而非 [] + 退出码 0）。
-
-基线实测（GitCode 上游真实行为）：
-- 根目录 + 不存在 ref → 上游 200 + `[]`，旧版服务端无 ref 预校验时把它当成功
-  （与「空目录」不可区分）；带文件路径时上游 404，故缺口仅在根目录列举路径。
-- `tree` / `contents --path <file>` 对不存在 ref 的 404 源于上游
-  `/commits?sha={ref}` 404「{ref} branch or tag or commit not found」。
-
-验收四场景（Spec AC）：
-1. 根目录 + 不存在 ref → 404，响应体不是 `[]`（CLI 退出码非 0 的服务端根因），
-   包络回带 ref/path（#2253/#3094 契约，可区分「ref 不存在」与「path 不存在」）；
-   CLI `--path ""` 的实际端点形态（/contents/{path}，path 空）行为与 root 端点一致；
-2. ref 存在且根目录为空 → 仍 200 + `[]`（空目录语义不被破坏）；
-3. 同一不存在 ref 下 contents root / contents --path <file> / tree 三端点
-   404 报文同口径（复用上游 commits 404 信号，不引入第三套口径）；
-4. 回归：有效分支的正常根目录列举逐字节不变。
-
-测试 seam：HTTP 公开端点（TestClient），mock 唯一出网点 `_vcs_req`
-按 GitCode 实测行为建模，仅断言用户可见行为，不测内部实现。
-"""
 import urllib.parse
 
 import pytest
@@ -58,7 +38,6 @@ def _token(monkeypatch):
 
 @pytest.fixture()
 def gitcode_upstream(monkeypatch):
-    """按 GitCode 实测行为 mock 出网点 `_vcs_req`（URL unquote 后按形态分流）。"""
     calls = []
 
     def _fake_vcs_req(provider, method, url, token, body=None):
@@ -67,7 +46,6 @@ def gitcode_upstream(monkeypatch):
         if "/commits" in u:
             _ref = urllib.parse.unquote(u.partition("sha=")[2].split("&", 1)[0])
             if _ref == BAD_REF:
-                # GitCode 实测：/commits?sha=<不存在ref> → 404（同 tree 端点透传口径）
                 raise HTTPException(status_code=404, detail={
                     "code": 404, "message": _COMMITS_404_MSG})
             if _ref == EMPTY_REF:
@@ -83,9 +61,9 @@ def gitcode_upstream(monkeypatch):
                 if "/README.md" in u:
                     raise HTTPException(status_code=404, detail={
                         "code": 404, "message": "Project or file not found"})
-                return []          # GitCode 实测：根目录 + 不存在 ref → 200 + []
+                return []
             if _ref == EMPTY_REF:
-                return []          # 真实空目录：ref 存在，根目录无条目
+                return []
             return [dict(e) for e in ROOT_LISTING]
         return {"ok": True, "url": u}
 
@@ -100,11 +78,6 @@ def _root(client, ref):
 
 
 def test_root_contents_nonexistent_ref_404(gitcode_upstream, _client):
-    """场景1：根目录 + 不存在 ref → 404，不是 []，包络回带 ref/path。
-
-    上游对根目录 + 不存在 ref 返回 200 + []（缺陷形态），服务端必须先经
-    commits 校验 ref 存在性，不把上游空列表当成功。
-    """
     r = _root(_client, BAD_REF)
     assert r.status_code == 404
     assert r.json() != [], "根目录 + 不存在 ref 不得返回空数组（与空目录不可区分）"
@@ -119,8 +92,6 @@ def test_root_contents_nonexistent_ref_404(gitcode_upstream, _client):
 
 
 def test_root_path_endpoint_nonexistent_ref_404(gitcode_upstream, _client):
-    """场景1（CLI 实际形态）：`contents --path ""` 打 /contents/{path}（path 空），
-    行为与 root 端点一致 → 404 且包络同口径，不返回 []。"""
     r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/"
                     f"?ref={urllib.parse.quote(BAD_REF)}")
     assert r.status_code == 404
@@ -133,7 +104,6 @@ def test_root_path_endpoint_nonexistent_ref_404(gitcode_upstream, _client):
 
 
 def test_root_contents_empty_ref_still_empty_list(gitcode_upstream, _client):
-    """场景2：ref 存在且根目录为空 → 仍 200 + []（空目录语义不被破坏）。"""
     r = _root(_client, EMPTY_REF)
     assert r.status_code == 200
     assert r.json() == []
@@ -142,8 +112,6 @@ def test_root_contents_empty_ref_still_empty_list(gitcode_upstream, _client):
 
 
 def test_ref_404_semantics_matches_tree_and_file_path(gitcode_upstream, _client):
-    """场景3：同一不存在 ref 下 contents root / contents --path <file> / tree
-    404 报文同口径（同源于上游 commits 404，可区分 ref 不存在与 path 不存在）。"""
     r_root = _root(_client, BAD_REF)
     r_file = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/README.md"
                          f"?ref={urllib.parse.quote(BAD_REF)}")
@@ -159,7 +127,6 @@ def test_ref_404_semantics_matches_tree_and_file_path(gitcode_upstream, _client)
 
 
 def test_root_contents_valid_ref_regression(gitcode_upstream, _client):
-    """场景4：回归——有效分支的正常根目录列举逐字节不变。"""
     r = _root(_client, GOOD_REF)
     assert r.status_code == 200
     assert r.json() == ROOT_LISTING

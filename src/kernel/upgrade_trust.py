@@ -1,23 +1,3 @@
-"""Install-script download trust gates shared by worker auto-upgrade paths.
-
-Two independent worker faces download an install script from the controller and
-execute it as root:
-
-- ``src/domains/runtime/engine/agent.py`` (full worker auto-upgrade);
-- ``src/domains/runtime/engine/pull_worker.py`` (machine-pool self-upgrade).
-
-Keeping the gates in one kernel module avoids a second, weaker copy: the same
-private-CA resolution and sha256 verification apply to both. Kernel level so
-neither runtime module has to import the other (or mgmt).
-
-Gates:
-- transport: HTTPS only; plain HTTP is accepted only with the explicit
-  ``GRAPE_ALLOW_INSECURE=1`` opt-in (local/testing escape hatch, default deny).
-- integrity: caller-supplied sha256 pin (env names differ per face). Callers
-  decide whether a missing pin is fatal; both worker faces verify the pin when
-  present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
-  matching the full-worker install-script download).
-"""
 from __future__ import annotations
 
 import hashlib
@@ -25,8 +5,6 @@ import os
 import ssl
 from urllib.parse import urlsplit
 
-# Same env precedence as RuntimeClient._build_tls_arg: a private CA bundle for
-# Worker -> mgmt TLS must be honoured by bootstrap downloads too.
 CA_BUNDLE_ENVS = ("RUNTIME_CA_BUNDLE", "CLOUD_WORKER_CA_BUNDLE")
 _TRUTHY = ("1", "true", "yes", "on")
 
@@ -36,7 +14,6 @@ def _env_flag(name: str) -> bool:
 
 
 def ca_bundle_path() -> str:
-    """Configured private CA bundle (empty string when using system trust)."""
     for name in CA_BUNDLE_ENVS:
         value = str(os.environ.get(name) or "").strip()
         if value:
@@ -45,19 +22,12 @@ def ca_bundle_path() -> str:
 
 
 def insecure_tls_allowed() -> bool:
-    """``RUNTIME_TLS_INSECURE`` test-only escape hatch (verification off)."""
     return _env_flag("RUNTIME_TLS_INSECURE")
 
 
 def download_ssl_context() -> "ssl.SSLContext | None":
-    """urllib SSL context: private CA if configured, else system default.
-
-    ``None`` means "use Python's default verification". A bad CA bundle raises
-    from ``ssl.create_default_context``; the caller must surface that instead of
-    falling back to an unverified connection.
-    """
     if insecure_tls_allowed():
-        return ssl._create_unverified_context()  # noqa: S323 - explicit env opt-in only
+        return ssl._create_unverified_context()
     ca = ca_bundle_path()
     if ca:
         return ssl.create_default_context(cafile=ca)
@@ -65,7 +35,6 @@ def download_ssl_context() -> "ssl.SSLContext | None":
 
 
 def curl_tls_args() -> list[str]:
-    """curl argv matching :func:`download_ssl_context` (agent.py download)."""
     if insecure_tls_allowed():
         return ["-k"]
     ca = ca_bundle_path()
@@ -73,12 +42,10 @@ def curl_tls_args() -> list[str]:
 
 
 def allow_insecure_install_url() -> bool:
-    """Plain-HTTP download opt-in: ``GRAPE_ALLOW_INSECURE=1`` only."""
     return _env_flag("GRAPE_ALLOW_INSECURE")
 
 
 def check_install_url(url: str) -> "tuple[bool, str]":
-    """(allowed, reason). HTTPS always; HTTP only under explicit opt-in."""
     scheme = str(urlsplit(str(url or "")).scheme or "").strip().lower()
     if scheme == "https":
         return True, ""
@@ -89,7 +56,6 @@ def check_install_url(url: str) -> "tuple[bool, str]":
 
 
 def expected_sha256(env_name: str) -> str:
-    """Normalise the configured pin (lowercase hex; empty = not provided)."""
     return str(os.environ.get(env_name) or "").strip().lower()
 
 
@@ -102,6 +68,5 @@ def sha256_file(path: str) -> str:
 
 
 def verify_sha256_file(path: str, expected: str) -> "tuple[bool, str]":
-    """(matches, actual). Caller logs/audits and refuses to run on False."""
     actual = sha256_file(path)
     return actual == str(expected or "").strip().lower(), actual

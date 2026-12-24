@@ -1,10 +1,3 @@
-"""Issue #827: 跨流水线移交后 user_id 被清空回归测试。
-
-覆盖：
-1. ensure_issue_task assignee 变更为未注册用户时，已有 user_id 不被清零。
-2. ensure_issue_task 建卡时写入 created_by（创建人 GitCode 用户名）。
-3. ensure_issue_task 复用时回补空 created_by。
-"""
 import os
 import sys
 
@@ -70,10 +63,8 @@ def _issue_row(repo_key, num):
 
 
 class TestPreserveUserIdOnAssigneeChange:
-    """assignee 变更为未注册用户时，已有 user_id 不被清零。"""
 
     def test_existing_user_id_preserved_when_new_assignee_unmapped(self):
-        """已有 user_id=CREATOR_UID 的卡片，assignee 变更为未注册用户后 user_id 不变。"""
         from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:
@@ -86,13 +77,11 @@ class TestPreserveUserIdOnAssigneeChange:
         ensure_issue_task(REPO, 100, title="handoff card", assignee=UNMAPPED, sender=UNMAPPED)
         row = _issue_row(REPO, 100)
         assert row is not None
-        # D105：issue.user_id 为 TEXT 口径，按 str 归一比较
         assert str(row[0]) == str(CREATOR_UID), \
             f"user_id should be preserved as {CREATOR_UID}, got {row[0]}"
 
 
 class TestEnsureIssueTaskWritesCreatedBy:
-    """ensure_issue_task 建卡时写入 created_by。"""
 
     def test_insert_writes_created_by_from_sender(self):
         from src.domains.runtime.issues_center import ensure_issue_task
@@ -102,7 +91,6 @@ class TestEnsureIssueTaskWritesCreatedBy:
         assert row[2] == MAPPED, f"created_by should be '{MAPPED}', got '{row[2]}'"
 
     def test_insert_does_not_use_assignee_as_creator(self):
-        """#805 创建人口径：assignee ≠ 创建人，仅有 assignee 时不臆造 created_by。"""
         from src.domains.runtime.issues_center import ensure_issue_task
         ensure_issue_task(REPO, 102, title="no sender", assignee=MAPPED)
         row = _issue_row(REPO, 102)
@@ -111,7 +99,6 @@ class TestEnsureIssueTaskWritesCreatedBy:
             f"created_by must stay empty when only assignee is known, got '{row[2]}'"
 
     def test_reuse_backfills_empty_created_by(self):
-        """复用已有行时 created_by 为空且 sender 非空 → 回补。"""
         from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:
@@ -127,7 +114,6 @@ class TestEnsureIssueTaskWritesCreatedBy:
         assert row[2] == MAPPED, f"created_by should be backfilled to '{MAPPED}', got '{row[2]}'"
 
     def test_reuse_does_not_overwrite_existing_created_by(self):
-        """复用时已有 created_by 非空 → 不覆写。"""
         from src.domains.runtime.issues_center import ensure_issue_task
         db, db_lock = _db()
         with db_lock:

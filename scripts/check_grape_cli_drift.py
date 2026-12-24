@@ -1,25 +1,4 @@
 #!/usr/bin/env python3
-"""Detection guard for grape CLI capability drift (Issue #2227).
-
-Background: `grape git-repo commits --sha <ref>` is required by deployment
-pipelines to verify whether a target branch already contains a change. The
-command exists in upstream grape-cli, but some worker deployment lines ship an
-older/partial build that lacks the `--sha` option (same ``grape --version``,
-different capability). This guard probes the *actual* CLI binary instead of
-trusting the version string.
-
-Usage:
-    python3 scripts/check_grape_cli_drift.py
-
-Environment:
-    GRAPE_CLI_BIN  Path to the grape executable under test (default: `grape`
-                   resolved via PATH). Useful for checking a worker venv binary
-                   such as /opt/grape/.venv/bin/grape.
-
-Exit codes:
-    0  PASS (supports `git-repo commits --sha`) or SKIP (grape not installed)
-    1  FAIL (grape present but the `--sha` capability / probe is unavailable)
-"""
 
 from __future__ import annotations
 
@@ -28,19 +7,15 @@ import re
 import subprocess
 import sys
 
-# Run standalone from any cwd: put the repo root on sys.path so the shared resolver
-# in src.kernel.cli_version is importable (single source with the runtime check).
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from src.kernel.cli_version import resolve_cli_binary as _resolve_binary  # noqa: E402
+from src.kernel.cli_version import resolve_cli_binary as _resolve_binary
 
 PREFIX = "[grape-cli-drift]"
 REQUIRED_OPTION = "--sha"
 PROBE_ARGV = ["git-repo", "commits", "--help"]
-# `--sha` as a standalone long option in the help output (avoid matching
-# `--sha-xxx` style options if upstream ever adds one).
 _SHA_RE = re.compile(r"(?<![\w-])--sha(?![\w-])")
 
 

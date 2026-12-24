@@ -1,7 +1,3 @@
-"""Issue #6993：takeover-context 在无运行任务时返回语义明确的 404 空态。
-
-空态必须携带空态文案并回显 issue_number，不能退化成无信息的 not found。
-"""
 from fastapi.testclient import TestClient
 
 from src.api.deps import require_no_session_token

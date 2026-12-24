@@ -1,17 +1,3 @@
-"""fix 3：validate_cred 状态机的 P0 回归（延迟校验）。
-
-审查结论：
-1. ``read_states`` 把任何 ``status='running'`` 的 validate_cred job 当活跃：
-   Worker 崩溃后 lease 早已过期，页面仍永远 validating（revalidate 永久 409）。
-2. 配置变更（endpoint/key）后，在途 job 的结论仍然落库：旧 Key 的探活结果给新
-   Key 背书（假绿）。
-3. ``apply_result`` 顺手改写 ``enabled``（invalid→0、valid→1），把校验结论和
-   管理员显式开关耦在一起。
-4. validate_cred 进 dead_letter 后 Provider 永远 pending/validating，没有任何
-   可见错误态。
-
-本文件逐条看护（含配置指纹写进 payload、旧指纹 job 作废、同指纹幂等去重）。
-"""
 from __future__ import annotations
 
 import base64
@@ -115,7 +101,6 @@ def _insert_running_job(pid: str, cid: int, *, lease: str, payload: dict | None 
     return jid
 
 
-# ── 1. running 按 lease_until 过期视为非活跃 ───────────────────────────────
 
 def test_expired_running_lease_is_not_active(env):
     from src.domains.mgmt import provider_validation as pv
@@ -136,7 +121,6 @@ def test_live_running_lease_still_derives_validating(env):
     assert st["validation_status"] == "validating", st
 
 
-# ── 2. 配置指纹：入队写入 / 配置变更作废旧 job / 回报校验 ────────────────────
 
 def test_payload_carries_config_fingerprint(env):
     from src.domains.mgmt import provider_validation as pv
@@ -152,7 +136,6 @@ def test_payload_carries_config_fingerprint(env):
 
 
 def test_config_change_cancels_inflight_job_and_requeues(env):
-    """endpoint/key 变了 → 旧指纹 job cancelled，新指纹 job queued（不重复堆积）。"""
     from src.domains.mgmt import provider_validation as pv
     from src.domains.mgmt.public import requeue_provider_validation
     old_fp = pv.config_fingerprint(env["pid"])
@@ -166,16 +149,13 @@ def test_config_change_cancels_inflight_job_and_requeues(env):
     assert new_fp != old_fp
     second = requeue_provider_validation(env["pid"], env["cid"], "tester")
     assert second["queued"] is True and second["job_id"] != first["job_id"]
-    # 旧 job 已作废；新 job 带新指纹
     assert _job(first["job_id"])[0] == "cancelled"
     assert json.loads(_job(second["job_id"])[1] or "{}").get("config_fingerprint") == new_fp
-    # 同指纹再次 requeue → 幂等复用，不新增
     third = requeue_provider_validation(env["pid"], env["cid"], "tester")
     assert third["deduplicated"] is True and third["job_id"] == second["job_id"]
 
 
 def test_apply_result_rejects_stale_fingerprint(env):
-    """旧指纹结论不得给新配置背书：applied=False、状态不变。"""
     from src.domains.mgmt import provider_validation as pv
     old_fp = pv.config_fingerprint(env["pid"])
     with db_lock:
@@ -187,13 +167,11 @@ def test_apply_result_rejects_stale_fingerprint(env):
     assert out.get("stale") is True and out.get("applied") is False, out
     assert out.get("reason") == "config_changed"
     assert _row(env["pid"])[0] == "pending"
-    # 新指纹结论正常落库
     ok = pv.apply_result(env["pid"], ok=True,
                          fingerprint=pv.config_fingerprint(env["pid"]), source="worker")
     assert ok["applied"] is True and _row(env["pid"])[0] == "valid"
 
 
-# ── 3. enabled 与 validation_status 解耦 ───────────────────────────────────
 
 def test_invalid_does_not_flip_enabled():
     pid, cid = _mk_provider(enabled=1)
@@ -219,7 +197,6 @@ def test_valid_does_not_reenable_manually_disabled_provider():
         _cleanup(pid, cid)
 
 
-# ── 4. dead_letter 落可见错误态 ─────────────────────────────────────────────
 
 def test_dead_letter_sets_visible_error_state(env):
     from src.domains.mgmt import provider_validation as pv

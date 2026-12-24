@@ -1,10 +1,3 @@
-"""Issue #6049：无进展判定多信号回归。
-
-覆盖验收：
-- 空入参不作为重复证据（指纹）
-- 阈值按 agent_type 覆盖
-- 无进展巡检在心跳存活时不误判
-"""
 
 import json
 import os
@@ -78,11 +71,10 @@ def test_repeated_tool_steps_detects_repeats():
     assert got is not None
     assert got["repeats"] >= 3
 
-# ── 多信号巡检（AC1/AC2/AC3/AC4） ────────────────────────────────────
-from datetime import datetime, timedelta, timezone  # noqa: E402
+from datetime import datetime, timedelta, timezone
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import scheduler  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import scheduler
 
 _RK = "gitcode:issue6049/no-progress"
 _SEQ = 96001
@@ -195,7 +187,6 @@ def _diag(raw, code):
 
 
 def test_sweep_heartbeat_alive_keeps_running(monkeypatch):
-    """AC1：700s 无有效输出但心跳存活（子进程存活）→ 不判无进展。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "0")
     tid, seq = "t_i6049_hb_alive", _SEQ + 1
@@ -207,7 +198,6 @@ def test_sweep_heartbeat_alive_keeps_running(monkeypatch):
 
 
 def test_sweep_true_hang_requeues_and_supersedes(monkeypatch):
-    """AC2：无心跳无输出 → 回队一次并 supersede 旧执行。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     tid, seq = "t_i6049_hang", _SEQ + 2
@@ -217,14 +207,13 @@ def test_sweep_true_hang_requeues_and_supersedes(monkeypatch):
     assert n == 1
     row = _task_row(tid)
     assert row[0] == "queued"
-    assert row[1] is None  # 旧执行 superseded
+    assert row[1] is None
     diag = _diag(row[2], "NO_PROGRESS_REQUEUE")
     assert diag is not None
     assert diag.get("superseded_started_at")
 
 
 def test_sweep_empty_input_not_repeated(monkeypatch):
-    """AC3：截断名 + 空入参的连续调用不判 repeated_step。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "0")
     tid, seq = "t_i6049_empty_inp", _SEQ + 3
@@ -238,9 +227,6 @@ def test_sweep_empty_input_not_repeated(monkeypatch):
 
 
 def test_sweep_agent_type_threshold_prevents_requeue(monkeypatch):
-    """AC5：巡检侧接线 —— agent_type 从 SELECT 进入任务视图后，
-    agent_defaults[agent_type].no_progress_timeout_sec（dict 形态）宽阈值生效，
-    已超全局默认阈值（DEFAULT_NO_PROGRESS_TIMEOUT_SEC，当前 660s）的任务不回炉。"""
     tid, seq = "t_i6049_agent_override", _SEQ + 4
     _seed_runtime(busy=1)
     _seed_task(tid, seq, started_secs_ago=900, agent_type="coding")

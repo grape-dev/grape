@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
-# Issue #3847：原生部署的网关公共片段「幂等下发 + nginx -t 守卫 + 失败回滚」。
-#
-# 背景（PR #1998 R3 复审 Optional）：Issue #3847 的加固依赖 3 个公共片段，原先只能手工
-# `cp` 到 /etc/nginx/conf.d 并手工改主 nginx.conf（main 上下文）。漏拷/漏 include 会让
-# 网关启动即 [emerg]，或失去 worker_shutdown_timeout 的优雅退出。本脚本按
-# deploy/install-nginx-gzip.sh 的模式做成一次下发：拷贝 → nginx -t → 失败回滚 → reload。
-#
-# 下发内容：
-#   1. nginx-grape-upstream.inc            → $NGINX_CONF_DIR/（重试 + 客户端 keepalive）
-#   2. nginx-grape-upstream-keepalive.inc  → $NGINX_CONF_DIR/（upstream keepalive）
-#   3. nginx-worker-shutdown.inc           → 主配置同目录，并在主 nginx.conf 的 main
-#      上下文（events 之前）补一行 include（worker_shutdown_timeout 不能放 conf.d）
-#
-# 幂等：目标文件内容一致时跳过拷贝；主配置已 include 时不重复插入；重复执行不改内容。
-# dry-run 只打印计划，不写盘、不 reload（可非 root 预演）。
-#
-# 用法：
-#   sudo bash deploy/install-nginx-grape-gateway.sh [--dry-run]
-#
-# 可配置环境变量（默认值即生产路径）：
-#   NGINX_CONF_DIR   片段安装目录，默认 /etc/nginx/conf.d
-#   NGINX_MAIN_CONF  主配置，默认 /etc/nginx/nginx.conf
-#   NGINX_CMD        nginx 可执行文件，默认 nginx
-#   NGINX_TEST_ARGS  追加给 `nginx -t` 的参数（测试/非标准 prefix 用）
-#   NGINX_RELOAD_ARGS 追加给 `nginx -s reload` 的参数
-#   NGINX_SKIP_RELOAD 设为 1 时只校验不 reload（测试/演练）
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,8 +23,6 @@ while [ "$#" -gt 0 ]; do
 done
 
 BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/grape-nginx-install.XXXXXX")"
-# 测试/校验的 stderr 落点必须每次唯一：固定路径（如 /tmp/grape-nginx-gateway-test.err）
-# 在同机多用户/并发下发时会被他人占位，表现为 "Permission denied" 或读到别人的旧错误。
 TEST_ERR="$(mktemp "${TMPDIR:-/tmp}/grape-nginx-gateway-test.XXXXXX.err")"
 CREATED=()
 BACKED_UP=()
@@ -66,7 +38,6 @@ fail() {
   exit 1
 }
 
-# 记录备份（同一文件只备份一次）
 backup_file() {
   local path="$1" dest="$BACKUP_DIR/$(basename "$1").bak"
   [ -f "$path" ] || return 0
@@ -75,7 +46,6 @@ backup_file() {
   BACKED_UP+=("$path|$dest")
 }
 
-# 失败回滚：恢复备份 + 删除本次新建文件
 rollback_all() {
   local pair path dest
   for pair in "${BACKED_UP[@]:-}"; do
@@ -143,7 +113,6 @@ ensure_main_include() {
   echo "[gateway] 已在 main 上下文插入：$SHUTDOWN_LINE"
 }
 
-# ---- 前置检查 ----
 [ -f "$HERE/nginx-grape-upstream.inc" ] || fail "缺少 $HERE/nginx-grape-upstream.inc"
 [ -f "$HERE/nginx-grape-upstream-keepalive.inc" ] || fail "缺少 $HERE/nginx-grape-upstream-keepalive.inc"
 [ -f "$HERE/nginx-worker-shutdown.inc" ] || fail "缺少 $HERE/nginx-worker-shutdown.inc"
@@ -156,7 +125,6 @@ fi
 
 echo "[gateway] 下发网关公共片段（dry_run=${DRY_RUN} conf_dir=${CONF_DIR} main_conf=${MAIN_CONF}）"
 
-# ---- 拷贝片段 ----
 install_file "$HERE/nginx-grape-upstream.inc" "$CONF_DIR/nginx-grape-upstream.inc"
 install_file "$HERE/nginx-grape-upstream-keepalive.inc" "$CONF_DIR/nginx-grape-upstream-keepalive.inc"
 install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-worker-shutdown.inc"
@@ -169,7 +137,6 @@ ensure_main_include
 
 [ "$DRY_RUN" = "1" ] && { echo "[dry-run] 完成预演，未写盘、未 reload"; exit 0; }
 
-# ---- nginx -t 守卫：失败回滚 ----
 read -r -a TEST_ARGV <<< "$TEST_ARGS"
 if ! "$NGINX_CMD" -t "${TEST_ARGV[@]}" 2>"$TEST_ERR"; then
   echo "[gateway] nginx -t 失败，回滚本次下发：" >&2

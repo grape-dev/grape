@@ -1,11 +1,3 @@
-/*
- * Issue #456 — 组织管理页「返回工作台」按钮（源码级断言）
- *
- * 迁移说明：原测试沙箱执行 legacy organizations.js；Vue 迁移后为 Organizations.vue 的返回入口。
- *   1. 有返回工作台的按钮/链接（workspace 视图）
- *   2. 点击走 app().nav('dash')（工作台）而不是历史回退（避免回退到登录页）
- *   3. 文案走 i18n
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

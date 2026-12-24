@@ -1,14 +1,3 @@
-/*
- * Issue #475 — 引擎健康「?」帮助提示 + 异常描边
- *
- * 2026-11-11 修复：Vue 迁移时整块丢失（后端 health_reason 一直在返回、i18n 6 个 hint 键
- * 成了孤儿）。本次按旧 runtimes.js _healthHelpHint/_helpBtn 规格补回：
- *   1. healthHintKey 优先级：状态类（about_to_gc/offline/recently_lost）→ 后端 health_reason
- *      → health_abnormal===false 直接无提示 → 连续失败 → 心跳失联 → 健康分 <50
- *   2. 引擎卡与设备卡都在健康徽标旁渲染 ? 提示（title 走 i18n，不渲染原始 key）
- *   3. 健康引擎返回空 key → 不渲染按钮（避免噪音）
- *   4. i18n runtimes.health.hint.* 6 个键在 zh/en 都有值
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

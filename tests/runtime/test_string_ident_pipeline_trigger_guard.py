@@ -1,9 +1,3 @@
-"""D102-O 同族守卫：create_task 同步流水线触发禁用 int() 强转 issue number/iid。
-
-实弹回归（2026-11-09）：gitee 字符串 ident IKTVZQ 建需求后同步触发流水线
-被 int(issue_num) 炸掉（create_task: sync pipeline trigger failed），
-守卫固化防回潮。
-"""
 import re
 
 
@@ -14,9 +8,6 @@ def test_no_int_cast_on_issue_num_in_pipeline_trigger():
 
 
 def test_no_bare_order_by_issue_number():
-    """ident 混型后裸按 issue_number 排序是字典序（"9">"24"）——业务排序必须
-    用 LENGTH 双键（session_store 既有形态）或 id/created_at。db_setup.py 的
-    迁移/守卫文件与 LENGTH 双键形态豁免。"""
     import os
     hits = []
     for root, dirs, files in os.walk("src"):

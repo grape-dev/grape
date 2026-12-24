@@ -1,9 +1,3 @@
-"""巡检「交接异常飞书通知」测试：间隔窗、去重、无渠道降级、与扫描的接线。
-
-覆盖两层：
-- notify_handoff_findings 本体（间隔窗 / 失败不盖章 / 未配置渠道只记日志）；
-- run_patrol_once 接线（只推本轮新增 finding，已落库的不重复推）。
-"""
 
 from __future__ import annotations
 
@@ -36,7 +30,6 @@ def _finding(task_id="t-1", agent="coding", target="qa", reason="no_handoff_text
 
 
 def setup_function(_fn):
-    """每个用例前清 meta 桩（模块级钩子，无装饰器）。"""
     for key in ("patrol:handoff_notify_last", "patrol:handoff_notify_interval_minutes",
                 "patrol:handoff_notify_max_items", "patrol:handoff_notify_webhook"):
         with db_lock:
@@ -81,7 +74,6 @@ def test_first_push_sends_and_stamps(monkeypatch):
     assert "新增 2 条链路停摆" in text
     assert "gitcode:o/r #7" in text
     assert "coding → qa" in text
-    # 时间戳已落 meta（下一轮据此判间隔窗）
     from src.domains.mgmt.user.db import get_meta_value
     assert (get_meta_value("patrol:handoff_notify_last") or "").strip()
 
@@ -127,7 +119,6 @@ def test_webhook_failure_does_not_stamp(monkeypatch):
 
 
 def test_push_is_off_by_default(monkeypatch):
-    """默认间隔为 0 = 不推送：上线观察期只落 finding，开启由运维写 meta。"""
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
     sent = []
     monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: sent.append(t) or True)
@@ -136,7 +127,6 @@ def test_push_is_off_by_default(monkeypatch):
 
 
 def test_max_items_is_configurable(monkeypatch):
-    """单条告警列出的条目数走 meta；超出的部分只给计数与页面入口。"""
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
     _set_meta("patrol:handoff_notify_interval_minutes", "60")
     _set_meta("patrol:handoff_notify_max_items", "1")
@@ -150,7 +140,6 @@ def test_max_items_is_configurable(monkeypatch):
 
 
 def test_scan_wiring_notifies_only_new_findings(monkeypatch):
-    """扫描接线：known 里已有的 finding 不重复推，只推本轮新增。"""
     old = _finding(task_id="t-old")
     new = _finding(task_id="t-new", agent="issue", target="coding")
     pushed = []
@@ -173,7 +162,6 @@ def test_scan_wiring_notifies_only_new_findings(monkeypatch):
 
 
 def test_notify_failure_does_not_break_scan(monkeypatch):
-    """推送异常/失败不得影响扫描结果（通知是旁路）。"""
     monkeypatch.setattr(patrol, "_scan_probe_has_candidates", lambda cutoff, timings=None: True)
     monkeypatch.setattr(patrol, "_known_task_ids", lambda: set())
     monkeypatch.setattr(patrol, "detect_broken_chains", lambda *a, **k: [_finding()])

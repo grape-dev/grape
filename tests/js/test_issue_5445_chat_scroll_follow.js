@@ -1,16 +1,3 @@
-/*
- * Issue #5445 — Chat Agent 思考时无法翻阅历史记录，自动跳转到底部（源码 + 行为断言）
- *
- * 需求：滚动跟随条件化——仅当用户位于消息区底部（容差 ≤32px）时自动跟随；
- *   上滑离开底部后锁定阅读位置，后续 SSE 增量不再改变 scrollTop；
- *   离开底部时展示「回到底部」浮层按钮，点击平滑回底并恢复跟随；
- *   首次进入 / 切换会话强制定位最新消息。
- *
- * 1. 源码结构：scrollBody 受 followBottom 约束、滚动监听维护底部判定、
- *    按钮模板/点击处理/挂载与卸载监听齐备；
- * 2. 行为：从组件源码抽取滚动相关函数，在伪造 DOM + ref 沙箱中验证
- *    底部判定容差、条件跟随、强制回底、上滑锁位与平滑回底。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -38,7 +25,6 @@ function fnBody(name) {
   throw new Error(name + ' 括号不闭合');
 }
 
-// ── 从组件源码抽取函数，搭一个最小沙箱做行为验证 ──
 function makeSandbox(initial) {
   const state = {
     followBottom: { value: true },
@@ -106,7 +92,6 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// ── 源码结构断言 ──
 check('模板含「回到底部」浮层按钮并绑定点击处理', function () {
   assert.ok(/class="cv__scrolldown"/.test(TPL), '应有浮层按钮');
   assert.ok(/v-show="showScrollBottom"/.test(TPL), '按钮显隐应由底部状态控制');
@@ -131,7 +116,6 @@ check('首次进入 / 切换会话强制定位最新消息', function () {
   assert.ok(/scrollBody\(true\)/.test(b), '切换会话应强制回底');
 });
 
-// ── 行为断言（伪 DOM） ──
 check('底部判定容差：≤32px 视为底部，>32px 视为离开', function () {
   const sb = makeSandbox({ scrollHeight: 1000, clientHeight: 200, scrollTop: 768 });
   assert.strictEqual(sb.isNearBottom(sb.state.el), true, '距离 32px 应算底部');

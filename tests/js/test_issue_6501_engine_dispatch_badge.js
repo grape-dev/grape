@@ -1,12 +1,3 @@
-/*
- * Issue #6501 — 引擎徽章呈现 dispatch_blocked（与认领链同尺子）+ 中英 i18n。
- *
- * 覆盖：
- *   1. DashboardView 消费 dispatch_blocked/reason/detail，分类文案区分「拒派中」/「暂不可派」；
- *   2. 被阻断徽章转黄（classifyEngineHealth 返回 yellow）；
- *   3. 中英语言包齐备原因码文案与数值 detail 模板；
- *   4. i18n cacheVer 已棘轮。
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

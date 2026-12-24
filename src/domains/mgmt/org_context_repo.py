@@ -1,16 +1,3 @@
-"""组织上下文/知识库 → 组织仓库 `org-context/` 同步（按设计 D5 / §11）。
-
-设计口径（docs/org-pipeline/org-level-pipeline-design.md）：
-- 权威载体：组织仓库 `org-context/`（context.md / standards/*.md /
-  knowledge/*.md / repos.json）；
-- DB 里的 org_context / agent_shared_knowledge 作为索引与 UI 快照来源。
-
-本模块把「当前生效（active）」的上下文、知识与关联仓库渲染成文件，提交并推送到
-组织仓库的 ``grape-org`` 分支；AI 仓库地图也写同一分支的 ``org-context/repo-map/``。
-``main`` 保持空仓，留给组织自己开发。全部 best-effort：失败只告警，不影响主流程。
-
-并发：同一组织 1.5s 内的多次变更合并为一次同步（Timer 去抖 + 线程锁）。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -26,23 +13,14 @@ from src.kernel.issue_ident import native_issue_number
 from src.domains.runtime import public as runtime_public
 
 _SYNC_DEBOUNCE_SECONDS = 1.5
-# 镜像硬上限：即使保留策略/手工数据异常，也不能把组织仓库写成无底洞。
-_RENDER_MAX_FILES = int(os.environ.get("ORG_CONTEXT_REPO_MAX_FILES", "400") or 400)  # rationale: docs/org-pipeline/org-repo-map-design.md:809
+_RENDER_MAX_FILES = int(os.environ.get("ORG_CONTEXT_REPO_MAX_FILES", "400") or 400)
 _RENDER_MAX_BYTES = int(os.environ.get("ORG_CONTEXT_REPO_MAX_BYTES", str(2 * 1024 * 1024)) or (2 * 1024 * 1024))
 _SYNC_TIMERS: dict[str, threading.Timer] = {}
 _SYNC_LOCKS: dict[str, threading.Lock] = {}
 _GUARD = threading.Lock()
 
-# 新建组织自动仓库只有两条分支：
-# - main：默认分支，保持空仓/干净，留给组织自己开发；
-# - grape-org：Grape 托管内容唯一分支，组织上下文/知识/需求目录/仓库地图/AI 结果
-#   全部写在这里（同一分支内按目录隔离，互不覆盖）。
-# 存量组织仓库历史上有 grape-repo-knowledge / grape-repo-analysis，只用于一次性
-# 迁移合并到 grape-org，不再继续推送。
 ORG_REPO_DEFAULT_BRANCH = (os.environ.get("ORG_REPO_DEFAULT_BRANCH") or "main").strip()
-# Grape 托管内容分支（唯一写入目标）。
 ORG_REPO_COMBINED_BRANCH = (os.environ.get("ORG_REPO_COMBINED_BRANCH") or "grape-org").strip()
-# 兼容别名：所有 Grape 内容都写 grape-org。
 ORG_REPO_CONTENT_BRANCH = ORG_REPO_COMBINED_BRANCH
 _LEGACY_CONTENT_BRANCHES = ("grape-repo-knowledge", "grape-repo-analysis")
 
@@ -57,7 +35,6 @@ def _org_lock(org_id: str) -> threading.Lock:
 
 
 def schedule_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -> None:
-    """安排一次组织仓库上下文同步（去抖；失败静默告警）。"""
     org_id = str(org_id or "").strip()
     if not org_id:
         return
@@ -66,7 +43,7 @@ def schedule_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -> None:
         if old is not None:
             try:
                 old.cancel()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.debug(f"org-analysis timer cancel skipped: {exc}")
         timer = threading.Timer(delay, _fire, args=(org_id,))
         timer.daemon = True
@@ -79,7 +56,7 @@ def _fire(org_id: str) -> None:
         _SYNC_TIMERS.pop(org_id, None)
     try:
         sync_org_context_to_repo(org_id)
-    except Exception as e:  # noqa: BLE001 - best-effort
+    except Exception as e:
         log.warning(f"org-context repo sync failed org={org_id}: {e}")
 
 
@@ -88,8 +65,6 @@ def _safe_name(name: str) -> str:
     return (text or "entry")[:80]
 
 
-# 兼容旧版：清理 decisions/context.md/repos.json，同时清理新版分层目录。
-# repo-map 由分析同步独占维护，上下文同步不能删除它（同一 grape-org 分支）。
 _MANAGED_DIRS = ("decisions", "knowledge", "standards", "repos", "demands")
 _MANAGED_ROOT_FILES = (
     "context.md", "repos.json", "README.md", "TRUNCATED.md",
@@ -98,14 +73,11 @@ _MANAGED_ROOT_FILES = (
 
 
 def _clean_managed_org_context(work: str) -> None:
-    """删除上一轮生成、但本轮已不在热集合中的文件（保留用户自定义文件）。"""
     base = os.path.join(work, "org-context")
     for sub in _MANAGED_DIRS:
         directory = os.path.join(base, sub)
         if not os.path.isdir(directory):
             continue
-        # 生成目录整棵删除：demands/<id>/、repos/<provider>/<owner>/<repo>/ 都是
-        # 多层结构，只删一层文件会留下旧目录，镜像永远清不干净。
         try:
             shutil.rmtree(directory)
         except OSError as e:
@@ -396,7 +368,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         total_bytes += size
         return True
 
-    # L0：组织硬规则。规则类 policy 优先，没有则给空骨架。
     policies = list_contexts(org_id, kind="policy", status="active", limit=200)
     rule_rows = [c for c in policies
                  if str(c.get("ctx_key") or "").lower() in ("rules", "hard-rules", "org-rules")]
@@ -417,7 +388,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         rule_lines += ["", "（暂无显式组织硬规则；安全、合规、跨仓接口约束应优先补在此文件。）"]
     _put("org-context/rules.md", "\n".join(rule_lines))
 
-    # L1：profile / architecture / standards
     repos = list_org_repos(org_id) or []
     profile = [
         "# 组织简介", "",
@@ -466,7 +436,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         _put(f"org-context/standards/{name}.md",
              f"# {c.get('title') or name}\n\n{_std_meta}\n\n{c.get('content') or ''}")
 
-    # L2：每个关联仓库的目录条目（摘要，不复制完整 project-info/知识）
     repo_index = []
     for r in repos:
         repo_key = str(r.get("repo_key") or "")
@@ -486,8 +455,6 @@ def _render_files(org_id: str) -> dict[str, str]:
     _put("org-context/repos/index.json", json.dumps(
         {"org_id": org_id, "repos": repo_index}, ensure_ascii=False, indent=2))
 
-    # 仓库地图（MD-first）：与组织上下文同写 grape-org；默认不混入 main 的代码区。
-    # 需要兼容旧布局时设 ORG_CONTEXT_SYNC_REPO_MAP=1。
     if os.environ.get("ORG_CONTEXT_SYNC_REPO_MAP", "0").strip().lower() in ("1", "true", "yes", "on"):
         try:
             from src.domains.mgmt.org_repo_map import repo_map_markdown_files
@@ -497,7 +464,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         except Exception as e:
             log.warning(f"org-context sync: render repo-map failed org={org_id}: {e}")
 
-    # 组织知识（active）
     for k in list_knowledge(org_id, status="active", limit=200):
         try:
             content = read_knowledge_content(k) or ""
@@ -516,7 +482,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         )
         _put(f"org-context/knowledge/{fname}", _k_meta + "\n\n" + content.strip())
 
-    # L3：每个组织需求一个目录
     demands = _org_demand_rows(org_id)
     dispatches = _org_dispatch_rows(org_id)
     aggregates = _org_aggregate_map(org_id)
@@ -529,10 +494,7 @@ def _render_files(org_id: str) -> dict[str, str]:
         by_issue = [d for d in dispatches
                     if str(native_issue_number(d.get("org_issue_number"))) == str(native_issue_number(demand["issue_number"]))]
         if not by_issue:
-            # 只生成与实际下派相关的需求目录，避免历史空 Issue 污染组织仓库。
             continue
-        # 清理后旧 decision 已删除/归档的需求不再写目录；仅保留：
-        # 1) 正在执行的批次；2) 有 active decision 的批次。
         _running = [d for d in by_issue
                     if str(d.get("status") or "") in ("dispatching", "running", "aggregating")]
         _has_active_decision = any(
@@ -547,7 +509,6 @@ def _render_files(org_id: str) -> dict[str, str]:
         _put(f"{base}/acceptance.md",
              _demand_acceptance_md(demand, by_issue, aggregates, decisions))
 
-    # 机器索引
     index = []
     for rel, content in sorted(files.items()):
         if rel == "org-context/index.json":
@@ -587,11 +548,6 @@ def _render_files(org_id: str) -> dict[str, str]:
     return files
 
 def _clone_url(repo_key: str) -> str:
-    """clone 地址只走 runtime 契约（clone_endpoint 单点派生）。
-
-    旧实现内置 hosts 字典：与平台卡双真源，自建域名/新平台必错；错误时退回
-    卡外默认（gitcode）又会把 gitee/github 仓 clone 到错平台。
-    """
     from src.domains.runtime import public as _runtime_public
 
     return _runtime_public.clone_url(repo_key)
@@ -601,7 +557,6 @@ _ANALYSIS_SYNC_TIMERS: dict[str, threading.Timer] = {}
 
 
 def schedule_analysis_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -> None:
-    """把 AI 分析产物同步到 grape-org 分支（去抖）。"""
     org_id = str(org_id or "")
     if not org_id:
         return
@@ -611,7 +566,7 @@ def schedule_analysis_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -
             _ANALYSIS_SYNC_TIMERS.pop(org_id, None)
         try:
             sync_org_analysis_to_repo(org_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning(f"org-analysis sync failed org={org_id}: {exc}")
 
     with _GUARD:
@@ -625,7 +580,6 @@ def schedule_analysis_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -
 
 
 def _clear_dir_except_git(work: str) -> None:
-    """清空工作副本里的业务文件（保留 .git），用于 orphan 分支首次提交。"""
     try:
         for name in os.listdir(work):
             if name == ".git":
@@ -638,7 +592,7 @@ def _clear_dir_except_git(work: str) -> None:
                     os.remove(path)
                 except OSError:
                     pass
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"org-analysis sync clean failed work={work}: {exc}")
 
 
@@ -655,7 +609,6 @@ def _content_lock(org_id: str) -> threading.Lock:
 
 
 def _align_org_scene_work_branch(org: dict, repo_key: str, branch: str) -> None:
-    """组织场景/分析任务的工作分支跟随可浏览的汇总分支（best-effort）。"""
     scene_id = str((org or {}).get("org_scene_id") or "")
     if not (scene_id and repo_key and branch):
         return
@@ -663,7 +616,7 @@ def _align_org_scene_work_branch(org: dict, repo_key: str, branch: str) -> None:
         from src.domains.mgmt.pipeline_config import set_org_scene_work_branch
 
         set_org_scene_work_branch(scene_id, repo_key, branch)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"org-combined sync: align scene work branch failed org={org.get('id')}: {exc}")
         return
     try:
@@ -671,7 +624,7 @@ def _align_org_scene_work_branch(org: dict, repo_key: str, branch: str) -> None:
 
         org_analysis.ensure_analysis_automation(
             str(org.get("id") or ""), actor_id=str(org.get("owner_id") or ""))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"org-combined sync: refresh analysis task failed org={org.get('id')}: {exc}")
 
 
@@ -682,10 +635,6 @@ def _fetch_branch_ref(work: str, branch: str, ref: str, *,
 
 
 def _ensure_content_branch(work: str, *, run, token: str, scheme: str) -> bool:
-    """切换到 ``grape-org``；缺失时从历史知识/分析分支一次性迁移。
-
-    新组织直接从空仓创建 grape-org；存量组织的旧分支只读迁移，不再继续推送。
-    """
     branch = ORG_REPO_COMBINED_BRANCH
     existing = _fetch_branch_ref(work, branch, "refs/grape-src/content",
                                  run=run, token=token, scheme=scheme)
@@ -711,7 +660,6 @@ def _ensure_content_branch(work: str, *, run, token: str, scheme: str) -> bool:
     run(["-C", work, "rm", "-rf", "--cached", "."], token=token, scheme=scheme)
     _clear_dir_except_git(work)
 
-    # 存量迁移：把旧 knowledge + analysis 的文件并集作为 grape-org 初始内容。
     migrated = 0
     for ref in legacy_refs:
         tree = run(["-C", work, "ls-tree", "-r", "--name-only", ref],
@@ -739,9 +687,6 @@ def _ensure_content_branch(work: str, *, run, token: str, scheme: str) -> bool:
 
 def _commit_content_branch(work: str, message: str, *, run, token: str,
                            scheme: str) -> bool:
-    """提交并推送当前 ``grape-org`` 工作树（无变化返回 True）。"""
-    # 迁移时旧分支可能含根级 README/context 等文件，必须全量暂存；
-    # 本工作副本只承载 grape-org，不存在混入业务代码的风险。
     add = run(["-C", work, "add", "-A"], token=token, scheme=scheme)
     if add is None or add.returncode != 0:
         return False
@@ -765,17 +710,6 @@ def _commit_content_branch(work: str, message: str, *, run, token: str,
 
 
 def ensure_org_repo_branches_bare(org_id: str) -> bool:
-    """只保证 ``main`` + ``grape-org`` 两个分支存在（不写组织内容）。
-
-    2026-12-06 优化：组织 provisioning 的 ready 门槛从「建仓 + 托管 + 分支 +
-    组织上下文/仓库地图同步」降为「建仓 + 托管 + 分支」——页面可进、场景可跑。
-    组织上下文与仓库地图改由 provisioning 完成后异步同步（两者的推送都是
-    clone+commit+push，耗时 3-8s，不应阻塞建组织/进页面）。
-
-    幂等：已有分支不重复写；空仓先补 ``main`` 空提交，再从 ``main`` 派生
-    ``grape-org``（新组织只有一个空提交，后续异步同步会覆盖内容）。
-    仅取内容同步同一把 ``_content_lock``，避免与异步推送并发改写工作副本。
-    """
     from src.domains.mgmt.user.org_db import get_org
     from src.kernel.repo_key import workspace_repo_dir
 
@@ -808,8 +742,6 @@ def ensure_org_repo_branches_bare(org_id: str) -> bool:
                                 f"{(clone.stderr if clone else 'git exec failed')[:200]}")
                     return False
 
-            # 空仓（auto_init=False）没有 HEAD：补 main 空提交，满足
-            # 「main 留给组织自己开发」的约定。
             head = run(["-C", work, "rev-parse", "--verify", "HEAD"],
                        token=token, timeout=60, scheme=scheme)
             if head is None or head.returncode != 0:
@@ -832,7 +764,6 @@ def ensure_org_repo_branches_bare(org_id: str) -> bool:
                     log.warning(f"org-branch bootstrap: push main failed repo={repo_key}")
                     return False
 
-            # grape-org：不存在才从 main 派生（存在时保持原内容，异步同步负责更新）。
             exists = run(["-C", work, "ls-remote", "--heads", "origin",
                           ORG_REPO_COMBINED_BRANCH],
                          token=token, timeout=120, scheme=scheme)
@@ -845,17 +776,12 @@ def ensure_org_repo_branches_bare(org_id: str) -> bool:
                                 f"failed repo={repo_key}")
                     return False
             return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"org-branch bootstrap failed org={org_id}: {exc}")
         return False
 
 
 def sync_org_analysis_to_repo(org_id: str) -> bool:
-    """把仓库地图/AI 分析产物同步到组织仓库的 ``grape-org`` 分支。
-
-    只覆盖 ``org-context/repo-map/``，保留同分支上的组织上下文/知识文件；
-    不碰仓库默认分支（main）。
-    """
     from src.domains.mgmt.org_repo_map import repo_map_markdown_files
     from src.domains.mgmt.user.org_db import get_org
     from src.kernel.repo_key import workspace_repo_dir
@@ -897,7 +823,6 @@ def sync_org_analysis_to_repo(org_id: str) -> bool:
                             f"repo={repo_key}")
                 return False
 
-            # 只覆盖地图目录，保留同分支上的组织上下文/知识文件。
             shutil.rmtree(os.path.join(work, "org-context", "repo-map"), ignore_errors=True)
             for rel, content in files.items():
                 path = os.path.join(work, *rel.split("/"))
@@ -910,7 +835,6 @@ def sync_org_analysis_to_repo(org_id: str) -> bool:
                 return False
             log.info(f"org-analysis sync: refreshed {len(files)} file(s) in "
                      f"{repo_key}#{ORG_REPO_COMBINED_BRANCH}")
-            # 防御：默认分支必须保持在 main（或存量仓原默认分支），不能是 grape-org。
             try:
                 from src.kernel.repo_key import parse_repo_key
                 from src.domains.mgmt.user.repo_manager import set_default_branch
@@ -927,22 +851,17 @@ def sync_org_analysis_to_repo(org_id: str) -> bool:
                             token, _owner, _repo, _intended, provider=_prov):
                         log.info(f"org-analysis sync: restored default branch "
                                  f"{_current}->{_intended} for {repo_key}")
-            except Exception as _bd_e:  # noqa: BLE001 - 默认分支修复 best-effort
+            except Exception as _bd_e:
                 log.warning(f"org-analysis sync: default branch guard failed repo={repo_key}: {_bd_e}")
             _align_org_scene_work_branch(org, repo_key, ORG_REPO_COMBINED_BRANCH)
             return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"org-analysis sync failed org={org_id}: {exc}")
         return False
 
 
 def ensure_repo_map_summary_file(
         org_id: str, path: str = "org-context/repo-map/repo-map-summary.md") -> bool:
-    """确保汇总文档已存在于 ``grape-org`` 分支。
-
-    汇总卡片里的跳转必须落到真实文件。文件已存在时只做一次轻量 API 探测；
-    缺失才触发一次地图同步（此时会自动创建/刷新 grape-org）。
-    """
     from src.domains.mgmt.user.org_db import get_org
 
     org = get_org(str(org_id)) or {}
@@ -965,21 +884,16 @@ def ensure_repo_map_summary_file(
         existing = client.get_file(path, ref=ORG_REPO_COMBINED_BRANCH) or {}
         if str(existing.get("content") or "").strip():
             return True
-    except Exception as exc:  # noqa: BLE001 - 探测失败按缺失处理并尝试同步
+    except Exception as exc:
         log.warning(f"repo-map summary probe failed org={org_id}: {exc}")
     try:
         return sync_org_analysis_to_repo(str(org_id))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"repo-map summary sync failed org={org_id}: {exc}")
         return False
 
 
 def sync_org_context_to_repo(org_id: str) -> bool:
-    """同步一次组织 `org-context/` 到组织仓库 ``grape-org`` 分支；返回是否成功。
-
-    使用独立工作副本（workspace/<org repo>/grape-content-sync），不碰代码 agent 的
-    bare 基线仓库 / worktree。``main`` 保持空仓，只放组织自己的代码。
-    """
     from src.domains.mgmt.user.org_db import get_org
     from src.kernel.repo_key import workspace_repo_dir
 
@@ -999,9 +913,6 @@ def sync_org_context_to_repo(org_id: str) -> bool:
             owner_id = str(org.get("owner_id") or "")
             acc = get_grape_account_by_id(owner_id) or {}
             username = acc.get("username") or ""
-            # 按组织仓库的 provider 取 token：此前固定走 get_user_token_with_refresh
-            # （=provider gitcode），GitHub 组织仓库拿 GitCode token clone 会 401
-            # 「could not read Username」，org-context/ 永远推不上去。
             token = get_user_token_for_repo(repo_key, username, owner_id) if username else ""
             if not token:
                 log.warning(f"org-context sync: no token org={org_id} repo={repo_key}")
@@ -1020,8 +931,6 @@ def sync_org_context_to_repo(org_id: str) -> bool:
                                     f"{(clone.stderr if clone else 'git exec failed')[:200]}")
                         return False
 
-                # 兜底：平台可能建出完全没有分支的空仓。先建 main（空提交，无文件），
-                # 满足“main 留给组织自己开发”的约定。
                 head = _run(["-C", work, "rev-parse", "--verify", "HEAD"],
                             token=token, timeout=60, scheme=_scheme)
                 if head is None or head.returncode != 0:

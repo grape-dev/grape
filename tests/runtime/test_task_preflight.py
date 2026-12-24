@@ -1,4 +1,3 @@
-"""任务启动前 Git 凭据预检（S-3 前置门禁）。"""
 
 import pytest
 from fastapi import HTTPException

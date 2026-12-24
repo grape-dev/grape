@@ -1,13 +1,3 @@
-"""Issue #4368：env_extra 解密失败（kid=dev）可定位/可分辨 + 生产写侧禁发 dev 信封。
-
-覆盖：
-1. credential_crypto.audit_keyring：非法 kid 项 / GRAPE_REQUIRED_CREDENTIAL_KIDS
-   缺失项都进结果并告警（不再静默跳过）；
-2. 生产环境配置含 dev+real 时当前签发 kid 选 real；仅 dev 仍拒绝；
-3. decrypt_env_extra_with_status 四态：正常 / 未配置 / 未知 kid / 损坏密文；
-4. 未知 kid 的 WARNING 带 task_id / credential_id / host / kid；
-5. service.get_task 读坏信封 → env_extra 为空且 env_extra_error 标明原因。
-"""
 from __future__ import annotations
 
 import base64
@@ -22,8 +12,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.mgmt.auth import credential_crypto as cc  # noqa: E402
-from src.domains.runtime.engine.env_extra_security import (  # noqa: E402
+from src.domains.mgmt.auth import credential_crypto as cc
+from src.domains.runtime.engine.env_extra_security import (
     ENVELOPE_PREFIX,
     ENV_EXTRA_CRYPTO_UNAVAILABLE,
     ENV_EXTRA_DECRYPT_FAILED,
@@ -41,7 +31,6 @@ BAD_ENVELOPE = ENVELOPE_PREFIX + "nokey:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA=
 
 @pytest.fixture(autouse=True)
 def _reset_crypto(monkeypatch):
-    # 判据输入显式控制：宿主环境里的 prod 标记/应急开关不得改变用例口径。
     for _name in ("GRAPE_DSN_RUNTIME", "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT",
                   "DEVOPS_DB_URL", "DEVOPS_DB_NAME", "GRAPE_RUNTIME_DB_NAME",
                   "DEVOPS_DB_HOST", "GRAPE_HOST_ENV",
@@ -67,7 +56,6 @@ def _dev_keyring(monkeypatch):
     monkeypatch.setattr(sc, "is_production", lambda: False)
 
 
-# ─────────────────────────── 启动自检 ───────────────────────────
 
 def test_audit_keyring_reports_invalid_and_missing(monkeypatch, caplog):
     from src.kernel import security_config as sc
@@ -104,7 +92,6 @@ def test_audit_keyring_no_required_kids_is_quiet(monkeypatch, caplog):
 
 
 def test_invalid_keyring_entry_never_echoes_raw_key_material(monkeypatch, caplog):
-    """裸 base64 密钥漏写 kid: 时，告警/返回值不得回显该密钥材料（QA #4368 Optional）。"""
     from src.kernel import security_config as sc
 
     bare_key = REAL_KEY_B64
@@ -125,7 +112,6 @@ def test_startup_audit_never_raises(monkeypatch):
     cc.startup_audit()
 
 
-# ─────────────────────────── 生产写侧收口 ───────────────────────────
 
 def test_production_skips_dev_as_current_signing_key(monkeypatch):
     pytest.importorskip("cryptography")
@@ -154,10 +140,6 @@ def test_production_only_dev_still_rejected(monkeypatch):
 
 
 def test_production_reselects_non_dev_when_latched_as_dev(monkeypatch):
-    """进程先以非生产判定 latch dev、之后变生产：加密应改选非 dev 而非硬失败。
-
-    _last_ordered 只服务审计快照，重选必须取 _keys 实际内容（陈旧清单会让重选误判）。
-    """
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -177,7 +159,6 @@ def test_production_reselects_non_dev_when_latched_as_dev(monkeypatch):
 
 @pytest.mark.parametrize("legacy_kid", ["derived", "derived-1234abcd", "hkdf2-1234abcd"])
 def test_production_reselects_derived_family_when_latched(monkeypatch, legacy_kid):
-    """先以非生产判定 latch 了派生家族 kid，之后命中生产判据：改选独立 key。"""
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -194,7 +175,6 @@ def test_production_reselects_derived_family_when_latched(monkeypatch, legacy_ki
 
 
 def test_get_current_key_reselect_uses_ring_not_stale_audit_order(monkeypatch):
-    """_get_current_key 重选同样以 _keys 为准，不被陈旧的 _last_ordered 误导。"""
     from src.kernel import security_config as sc
 
     monkeypatch.setattr(sc, "is_production", lambda: True)
@@ -208,7 +188,6 @@ def test_get_current_key_reselect_uses_ring_not_stale_audit_order(monkeypatch):
 
 
 def test_production_keeps_derived_family_when_derived_override_set(monkeypatch):
-    """迁移窗口显式开 GRAPE_ALLOW_DERIVED_CREDENTIAL_KEY：派生 kid 可继续签发。"""
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -224,7 +203,6 @@ def test_production_keeps_derived_family_when_derived_override_set(monkeypatch):
 
 
 def test_production_only_derived_rejected_even_with_dev_override(monkeypatch):
-    """GRAPE_ALLOW_DEV_ENVELOPE 只放行 dev，不得替派生家族担保。"""
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -242,7 +220,6 @@ def test_production_only_derived_rejected_even_with_dev_override(monkeypatch):
 @pytest.mark.parametrize("derived_kid", ["derived", "derived-1234abcd", "hkdf2-1234abcd"])
 def test_encrypt_final_gate_rejects_derived_family_when_only_dev_override_set(
         monkeypatch, derived_kid):
-    """落库前最后闸口独立成立：即使 _ensure_signable_key 放行派生 kid 也必须拒绝。"""
     pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
@@ -256,7 +233,6 @@ def test_encrypt_final_gate_rejects_derived_family_when_only_dev_override_set(
         cc.encrypt("secret-value")
 
 
-# ─────────────────────────── 读侧原因码 / 告警 ───────────────────────────
 
 def test_status_not_configured_for_empty_values():
     assert decrypt_env_extra_with_status("") == ({}, ENV_EXTRA_NOT_CONFIGURED)
@@ -315,7 +291,6 @@ def test_unparseable_plaintext_row_has_distinct_status():
     assert env == {} and status == ENV_EXTRA_PLAINTEXT_INVALID
 
 
-# ─────────────────────────── get_task 出参 ───────────────────────────
 
 def test_get_task_surfaces_env_extra_error(monkeypatch):
     _dev_keyring(monkeypatch)
@@ -345,7 +320,6 @@ def test_get_task_surfaces_env_extra_error(monkeypatch):
 
 
 def test_task_detail_route_surfaces_env_extra_error(monkeypatch):
-    """QA #4368 Required：任务详情端点必须透出 env_extra_error，与接管详情同口径。"""
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.setattr(rt.service, "get_task", lambda _tid: {
@@ -355,7 +329,6 @@ def test_task_detail_route_surfaces_env_extra_error(monkeypatch):
         "repo_key": "gitcode:owner/repo", "issue_id": "#4368",
         "runtime_id": 0, "event_seq": 1, "server_url": "http://localhost",
     })
-    # Issue #6083：/detail 先做归属校验（不在本用例范围，旁路以聚焦 env_extra_error 透出）。
     monkeypatch.setattr(rt, "ensure_task_user_access", lambda *a, **k: None)
 
     res = rt.get_task_detail("t_detail_4368", user={"token_type": "admin"})

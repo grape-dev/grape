@@ -1,12 +1,3 @@
-"""Issue #6705：hwcloud 任务超时执法——服务端巡检 / 心跳存活有界升级 / 根因。
-
-覆盖点（对齐 Spec 验收）：
-1. 服务端巡检按 started_at + total_budget 独立收口 running 任务，不依赖引擎事件；
-2. 未超预算的任务不被误杀，显式预算优先；
-3. 心跳存活但无有效进展超 exemption_max 的任务有界升级后收口；
-4. 心跳存活且仍有有效进展的长任务不被误杀；
-5. 终态诊断与事件 failure_info 都带 root_cause，timeout / death 可区分。
-"""
 import json
 import os
 import sys
@@ -102,7 +93,6 @@ def _seed_task(tid, seq, started_secs_ago=900, status="running", errors=None,
 
 
 def _seed_messages(tid, specs):
-    """specs: [(type, secs_ago), ...] —— 按列表顺序写 seq（尾部即最新）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM task_messages WHERE task_id=?", (tid,))
@@ -201,11 +191,9 @@ class TestServerTimeoutSweep:
 
 class TestHeartbeatAliveEscalation:
     def test_heartbeat_alive_no_progress_escalates_then_redispatches(self):
-        """Issue #7159：确认轮次用尽后先重派，不再在这一步直接收口。"""
         tid, seq = "t_i6705_hb_escalate", SEQ_BASE + 10
         _seed_runtime()
         _seed_task(tid, seq, started_secs_ago=2400)
-        # 有效进展在 2400s 前，之后只有心跳 → 心跳存活但无产出。
         _seed_messages(tid, [("text", 2400), ("heartbeat", 30)])
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         row = _row(tid)
@@ -221,7 +209,6 @@ class TestHeartbeatAliveEscalation:
         assert requeue["root_cause"] == tp.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE
 
     def test_heartbeat_alive_no_progress_finalizes_when_requeue_budget_spent(self):
-        """重派预算用尽才收口：终态根因与 reason 口径不变。"""
         tid, seq = "t_i6705_hb_finalize", SEQ_BASE + 13
         _seed_runtime()
         _seed_task(tid, seq, started_secs_ago=2400,
@@ -284,7 +271,6 @@ class TestRootCause:
         assert tp.normalize_root_cause("nonsense") == ""
 
     def test_shadow_diagnostic_root_cause_not_trusted(self):
-        # shadow 只观测不落终态，任务随后真实失败不得被它误归因为 timeout。
         info = fi.failure_info_for_exit(
             errors=[{"error_code": "TASK_TIMEOUT_SHADOW", "root_cause": "timeout"}],
             result="", exit_code=1)

@@ -1,15 +1,3 @@
-"""Issue #3964：A2A 重复派发在派发前刷新 PR head 与最新审查结论。
-
-回归现场：PR 修复已推送（head 8e33e570）、QA 复审通过后，重新派发的 coding
-任务仍携带第三轮旧摘要（head=dadb2905，并称其后无新提交），下游须自行重查。
-
-覆盖：
-- 首次派发不带 redispatch 标记，context 原样；
-- 重复派发按实时 head 与最新 QA 结论重写 context，落 previous_event_seq /
-  previous_head_sha / dispatched_at；
-- 读取失败降级为 stale=true + snapshot_at，保留快照但显式标注；
-- 契约允许新增可选字段。
-"""
 from __future__ import annotations
 
 import json
@@ -165,7 +153,6 @@ def test_previous_dispatch_read_failure_marks_stale_and_keeps_snapshot():
 
 
 def test_repeat_after_failed_dispatch_is_marked():
-    """上一轮 failed/timeout 后的重派同样刷新并打标（#3861 同 run 重派口径）。"""
     _clean()
     old_case = f"失败轮 head={OLD_SHA}"
     prev_seq = _seed("coding", "failed", _base_payload(old_case, OLD_SHA),

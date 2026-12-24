@@ -1,14 +1,3 @@
-/**
- * Issue #464: 消息撤回前端可达性与可读性（CSS 静态回归测试）。
- *
- * 覆盖：
- * 1. hover 桥接：.msg.r 伪元素命中桥覆盖气泡-按钮间隙，默认不拦截、hover 态激活
- * 2. 撤回提示条「重新编辑」链接配色覆盖（specificity 高于 #233 白色全局规则）
- * 3. #442 语义回归锚点：hover 显示撤回按钮 / recalled 隐藏撤回按钮规则仍在
- *
- * 运行：node tests/frontend/test_chat_recall_464.js
- * 零依赖：node:test / node:assert / node:fs。
- */
 'use strict';
 
 const test = require('node:test');
@@ -21,7 +10,6 @@ const CSS = fs.readFileSync(
   path.join(ROOT, 'src', 'api', 'frontend', 'app', 'src', 'styles', 'global', 'app.css'),
   'utf8'
 );
-// Issue #464 QA：apple-theme.css 后加载且默认主题为 apple，必须双文件层叠断言
 const APPLE_CSS = fs.readFileSync(
   path.join(ROOT, 'src', 'api', 'frontend', 'app', 'src', 'styles', 'global', 'app.css'),
   'utf8'
@@ -31,18 +19,15 @@ function norm(s) { return String(s).replace(/\s+/g, ' ').trim(); }
 function findRule(css, selector) {
   const body = css.replace(/\s+/g, ' ');
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // 单选择器直接命中声明块
   let m = new RegExp(esc + '\\s*\\{([^}]*)\\}').exec(body);
   if (m) return norm(m[1]);
-  // 选择器列表中的成员：selector, ... { decl }
   m = new RegExp(esc + '\\s*,[^{}]*\\{([^}]*)\\}').exec(body);
   return m ? norm(m[1]) : null;
 }
 function rule(selector) { return findRule(CSS, selector); }
 
-// CSS 特异性 (a, b, c)：id 数 / class+attr+pseudo-class 数 / type+pseudo-element 数
 function specificity(selector) {
-  const s = selector.replace(/:[a-z-]+\(/g, ':'); // 归一化伪类函数参数
+  const s = selector.replace(/:[a-z-]+\(/g, ':');
   const ids = (s.match(/#[\w-]+/g) || []).length;
   const classes = (s.match(/\.[\w-]+|\[[^\]]+\]|(?<!\\):(?![a-z-]+-element)[\w-]+/g) || []).length;
   const types = (s.match(/(^|[\s>+~])[a-z][\w-]*|::[\w-]+/g) || []).length;
@@ -91,8 +76,6 @@ test('层叠盲区（QA 根因）：apple-theme.css #233 白字规则锚点仍�
 });
 
 test('层叠胜出：:root 前缀覆盖规则特异性高于 #233，跨文件加载顺序必胜', () => {
-  // apple-theme.css 后加载（index.html 第 10 行）且默认主题为 apple，
-  // 同特异性 (0,4,1) 时白字规则层叠胜出 → 覆盖规则必须以 :root 前缀升至 (0,5,1)
   const whiteSel = ':root .chat-body .msg.r a';
   for (const pseudo of ['', ':link', ':visited']) {
     const sel = `:root .chat-body .msg.r.chat-msg-recalled a${pseudo}`;
@@ -118,7 +101,6 @@ test('缓存版本：index.html 引用的 app.css ?v= 存在（覆盖规则可�
   const html = fs.readFileSync(path.join(ROOT, 'src', 'api', 'frontend', 'shell', 'index.html'), 'utf8');
   const m = /app\.css\?v=(\d+)/.exec(html);
   assert.ok(m, 'index.html must reference app.css with ?v= cache buster');
-  // 2026-11-12 合并成单层样式表后改走 /static-vue/assets/css/，版本号从 1 重新起算
   assert.ok(parseInt(m[1], 10) >= 1, `app.css ?v=${m[1]} must be a valid cache buster`);
 });
 

@@ -1,12 +1,3 @@
-"""Issue #1668: a2a_event 触发时 ACCOUNT/actor 注入与缺失告警。
-
-覆盖：
-- a2a_event 解析链：actor → payload.account → Issue creator；
-- 解析为空时注入空串并输出结构化 ACCOUNT_MISSING 告警（event_type / issue_number）；
-- 禁止回退仓库属主（REPO_OWNER / repository）；
-- issue_opened / PR 事件 ACCOUNT 仍取 webhook actor（回归）；
-- /api/a2a 事件记录 actor 与 payload.account 同步补齐。
-"""
 import json
 import os
 import sys

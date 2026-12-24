@@ -1,4 +1,3 @@
-"""Windows 上用实际 ScheduledTasks 对象检查安装器，隔离系统任务的读写。"""
 from pathlib import Path
 import io
 import os

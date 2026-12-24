@@ -9,7 +9,6 @@ defineProps({ padded: { type: Boolean, default: true } })
 </script>
 
 <style scoped>
-/* Apple liquid glass card: translucent surface + backdrop blur, no border ring, hairline shadow */
 .a-card {
   background: var(--glass-bg);
   -webkit-backdrop-filter: blur(var(--glass-blur));

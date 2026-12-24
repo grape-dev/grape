@@ -1,22 +1,12 @@
-# -*- coding: utf-8 -*-
-"""Issue #1546 修复回归：带 DEFAULT NULL 的 TEXT 列在 MySQL 上无法 INSTANT/INPLACE。
-
-原 _ensure_column 两级降级失败后不抛异常、只记人工清单，迁移仍会盖章 → 列永不创建。
-本测试锁定修复后的行为：
-1. DEFAULT NULL 被剥离后重试，仍走 INSTANT（不升级到 COPY 锁表）；
-2. 非 NULL 默认值（0/'' 等）不被剥离，语义不变；
-3. 剥离后仍失败时保留人工清单记录。
-"""
 import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-import src.domains.runtime.engine  # noqa: F401  规避环形导入
+import src.domains.runtime.engine
 from src.api import db_setup as d
 
 
 class _FakeCur:
-    """只允许 PRAGMA；ALTER 按 reject 规则抛错，模拟 MySQL 拒绝 INSTANT/INPLACE。"""
 
     def __init__(self, reject=None):
         self.sqls = []
@@ -34,8 +24,6 @@ class _FakeCur:
         return []
 
     def alters(self):
-        # r3 适配：_ensure_column 增加了 information_schema 探表（#表未建跳过），
-        # 该 SELECT 走同一 execute 出网口，不计入 ALTER 计数。
         return [s for s in self.sqls if s.startswith("ALTER")]
 
 
@@ -64,7 +52,7 @@ def test_non_null_default_kept_and_reported():
     d._mysql_backend = lambda: True
     d._DDL_MANUAL_REVIEW.clear()
     try:
-        cur = _FakeCur()  # 全部 ALTER 都拒绝，且不允许剥离
+        cur = _FakeCur()
         d._ensure_column(cur, "t_demo", "col_x", "INTEGER NOT NULL DEFAULT 0")
     finally:
         d._mysql_backend = orig
