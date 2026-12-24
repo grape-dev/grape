@@ -903,6 +903,10 @@ class _RateLimitedError(RuntimeError):
         super().__init__(message)
         self.headers = headers
 
+_ORG_REPO_BACKFILL_MAX_ORGS = 20
+_ORG_REPO_BACKFILL_MAX_PAGES = 10
+
+
 def fetch_repos_with_role(api_token: str) -> list[dict]:
     """获取用户的项目成员仓库，标注 is_admin。
     仓库所有者 | 组织管理员 → is_admin=True
@@ -989,6 +993,32 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         # 只可能是上游 total_count 报小了；这里不去补拉，留在日志里供对账。
         log.info(f"fetch_repos 去重后条数多于 total_count={expected} unique={len(repos)} "
                  f"(current_user={current_user})，按上游实际返回为准")
+
+    try:
+        orgs = fetch_user_orgs(api_token)
+    except Exception as e:
+        log.warning(f"fetch_repos org backfill skipped: {type(e).__name__}: {e}")
+        orgs = []
+    if not isinstance(orgs, list):
+        orgs = []
+    for org in orgs[:_ORG_REPO_BACKFILL_MAX_ORGS]:
+        if not isinstance(org, dict):
+            continue
+        org_login = str(org.get("login") or "").strip()
+        if not org_login:
+            continue
+        for org_page in range(1, _ORG_REPO_BACKFILL_MAX_PAGES + 1):
+            try:
+                org_resp = fetch_org_repos(api_token, org_login, page=org_page, per_page=100)
+                org_items = (org_resp or {}).get("items") or []
+                _absorb(org_items)
+            except Exception as e:
+                log.warning(f"fetch_repos org backfill skipped org={org_login} page={org_page}: "
+                            f"{type(e).__name__}: {e}")
+                break
+            if len(org_items) < 100:
+                break
+
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
 

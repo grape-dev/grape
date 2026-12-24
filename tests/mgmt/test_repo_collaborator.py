@@ -391,8 +391,9 @@ def test_fetch_repos_uses_permission_field_no_nplus1():
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req) as mock_req:
         result = fetch_repos_with_role("tok")
 
-    # 只应有 2 次请求：/user + /user/repos（无 collaborator permission N+1）
-    assert len(calls) == 2, f"应只有 2 次 GitCode 请求，实际 {len(calls)}: {calls}"
+    assert len([u for u in calls if "/user/repos" in u]) == 1
+    assert any(u.endswith("/user") for u in calls)
+    assert any("/users/me/orgs" in u for u in calls)
     assert not any("collaborators" in u for u in calls), "不应调用 collaborator API"
 
     by_name = {r["full_name"]: r["is_admin"] for r in result}
