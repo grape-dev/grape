@@ -15069,3 +15069,14 @@ register_migration(
     domains=("runtime",),
     fn=_fn_channel_health_owner_last_ok,
     post_check=_post_channel_health_owner_last_ok,)
+from src.domains.runtime.migrations.session_conflict_retry_count import (
+    add_session_conflict_retry_count as _fn_session_conflict_retry_count,
+    verify_session_conflict_retry_count as _post_session_conflict_retry_count,
+)
+register_migration(
+    version="202612150001",
+    name="agent-tasks-session-conflict-retry-count",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_session_conflict_retry_count,
+    post_check=_post_session_conflict_retry_count,)

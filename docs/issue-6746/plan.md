@@ -11,11 +11,14 @@
 ## C｜服务端兜底（routes/runtime.py + service.requeue_task）
 - `RequeueBody.session_conflict` 透传到 `client.requeue(..., session_conflict=...)`。
 - `_requeue_session_conflict`（service）：
-  1. `session_retry_count + 1`；达 `SESSION_CONFLICT_MAX_RETRY`（3）→ `status=failed`，
+  1. `session_conflict_retry_count + 1`（独立于 `session_retry_count`；旧库缺列时从
+     `SESSION_SLOT_CONFLICT` 记录续算）；达 `SESSION_CONFLICT_MAX_RETRY`（3）→ `status=failed`，
      `result_text` 标注「会话槽异常」，事件同步 `failed`，释放槽位。
-  2. 未达阈值 → 回 `queued`，**不写** `serial_wait_since`（年龄继续累计）；
-  3. 池任务复位 `runtime_id=0` + 清空 `pool_engine_ids/uids` + `pool_engine_source=degraded`，
-     让下一轮派发换引擎；定向任务不改路由，只在 `errors` 留痕。
+  2. 未达阈值 → 回 `queued`，**不写** `serial_wait_since`（年龄继续累计）；活跃度守卫对
+     `session_conflict=True` 放行，避免冲突回炉被静默丢弃。
+  3. 池任务复位 `runtime_id=0` + 按候选引擎集合写入排除拒绝引擎后的 `pool_engine_ids`
+     （候选来源：原池 id → 原池 uid → 能力标签匹配；无候选降级广播）+ `pool_engine_uids=''`
+     + `pool_engine_source=degraded`；定向任务不改路由，只在 `errors` 留痕。
   4. `errors` 追加 `SESSION_SLOT_CONFLICT`（含拒绝引擎 id、次数），可枚举归因。
 
 ## 测试 seam

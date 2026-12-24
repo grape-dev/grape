@@ -155,8 +155,8 @@ def test_same_agent_session_different_issue_no_conflict(monkeypatch):
 def test_same_issue_conflict_requeued():
     """同 issue_session_id（同 Issue）已有在跑任务 → 冲突分支 requeue 回滚，不悬空。
 
-    Issue #6746 后幽灵判定以 active_tasks/objs/tokens 三项登记为「在跑」证据；
-    本用例必须同时预置这三项，才真实模拟「占位者确为另一在跑任务」。
+    幽灵判定以在跑账本登记为「在跑」证据；本用例预置对应账本，
+    模拟「占位者确为另一在跑任务」。
     """
     tid = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
     task = service.get_task(tid)

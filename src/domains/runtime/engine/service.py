@@ -7441,37 +7441,70 @@ def cancel_task(task_id):
 SESSION_CONFLICT_MAX_RETRY = 3
 
 
-def _requeue_session_conflict(task_id, row, expect_started_at):
-    """Issue #6746（C 服务端兜底）：会话串行槽冲突回炉的计数判死闭环。
+def _conflict_engine_candidates(c, rejecting_rid, pool_ids_raw, pool_uids_raw, tags):
+    ids = []
+    if pool_ids_raw:
+        try:
+            for x in json.loads(pool_ids_raw):
+                rid = int(x)
+                if rid > 0 and rid != rejecting_rid:
+                    ids.append(rid)
+        except Exception:
+            pass
+    if not ids and pool_uids_raw:
+        try:
+            uids = [str(u) for u in json.loads(pool_uids_raw) if str(u)]
+            if uids:
+                ph = ",".join("?" * len(uids))
+                rows = c.execute(
+                    f"SELECT id FROM agent_runtimes WHERE COALESCE(engine_uid,'') IN ({ph}) "
+                    "AND id<>?", (*uids, rejecting_rid)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+        except Exception:
+            pass
+    if not ids:
+        tagset = sorted({t for t in tags if t})
+        if tagset:
+            try:
+                ph = ",".join("?" * len(tagset))
+                rows = c.execute(
+                    "SELECT DISTINCT runtime_id FROM engine_capabilities "
+                    "WHERE enabled=1 AND runtime_id<>? AND tag IN (" + ph + ")",
+                    (rejecting_rid, *tagset)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+            except Exception:
+                pass
+    return sorted(set(ids))
 
-    worker 因「同会话已有另一在跑任务」退回任务时走本路径，与普通回炉（瞬态重试 /
-    容量排队）区分：普通回炉每次都刷新 900s ``serial_wait_since`` 基线，幽灵槽场景下
-    这会让队列年龄永不达判死线、watchdog 结构性失效。本路径：
-    1) ``session_retry_count + 1``，达阈值 `SESSION_CONFLICT_MAX_RETRY` → 判 failed
-       「会话槽异常」，不再回炉（无限循环 → 有终点）；
-    2) 未达阈值 → 回队列，但**不刷新** ``serial_wait_since`` 基线（年龄继续累计）；
-    3) 复位池路由（runtime_id=0 + 清空 pool_engine_ids），让下一轮派发排除刚拒绝该任务
-       的引擎，使「换引擎重试」真的生效；定向任务（无 pool_agent_type）不改路由，
-       仅在 ``errors`` 留痕。
-    """
+
+def _requeue_session_conflict(task_id, row, expect_started_at):
+    """会话串行槽冲突回炉：计数判死、保留排队基线、排除拒绝引擎后回队。"""
     from src.domains.runtime.engine.transient_retry import parse_task_errors, TASK_ERROR_SLOTS
     _now = datetime.now(timezone.utc).isoformat()
     _rejecting_rid = int((row or (0,))[0] or 0)
     with db_lock:
         c = _rt_db.cursor()
         cols = _table_columns("agent_tasks")
-        _has_cnt = (not cols) or ("session_retry_count" in cols)
+        _has_cnt = (not cols) or ("session_conflict_retry_count" in cols)
+        _erow = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = parse_task_errors(_erow[0] if _erow else None)
         used = 0
         if _has_cnt:
             try:
-                _rc = c.execute("SELECT COALESCE(session_retry_count,0) FROM agent_tasks "
-                                "WHERE id=?", (task_id,)).fetchone()
+                _rc = c.execute(
+                    "SELECT COALESCE(session_conflict_retry_count,0) FROM agent_tasks "
+                    "WHERE id=?", (task_id,)).fetchone()
                 used = int(_rc[0] or 0) if _rc else 0
             except Exception:
                 _has_cnt = False
+        if not _has_cnt:
+            for e in entries:
+                if isinstance(e, dict) and e.get("error_code") == "SESSION_SLOT_CONFLICT":
+                    try:
+                        used = max(used, int(e.get("count") or 0))
+                    except Exception:
+                        pass
         new_used = used + 1
-        _erow = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
-        entries = parse_task_errors(_erow[0] if _erow else None)
         entries.append({"error_code": "SESSION_SLOT_CONFLICT",
                         "engine_id": _rejecting_rid, "count": new_used, "at": _now})
         _entries_json = json.dumps(entries[-TASK_ERROR_SLOTS:], ensure_ascii=False)
@@ -7499,9 +7532,9 @@ def _requeue_session_conflict(task_id, row, expect_started_at):
 
         if new_used >= SESSION_CONFLICT_MAX_RETRY:
             _rt_text = ("会话槽异常：worker 会话串行槽残留占位，任务被同一会话反复退回，"
-                        f"连续 {new_used} 次回炉未解除（Issue #6746），判定失败。")
+                        f"连续 {new_used} 次回炉未解除，判定失败。")
             if _has_cnt:
-                _set = ("status='failed', session_retry_count=?, result_text=?, "
+                _set = ("status='failed', session_conflict_retry_count=?, result_text=?, "
                         "errors=?, completed_at=?")
                 _set_params: list = [new_used, _rt_text, _entries_json, _now]
             else:
@@ -7521,25 +7554,32 @@ def _requeue_session_conflict(task_id, row, expect_started_at):
         _set_parts = ["status='queued'", "started_at=NULL"]
         _set_params = []
         if _has_cnt:
-            _set_parts.append("session_retry_count=?")
+            _set_parts.append("session_conflict_retry_count=?")
             _set_params.append(new_used)
         _set_parts.append("errors=?")
         _set_params.append(_entries_json)
-        # 池复位：排除刚拒绝该任务的引擎（定向任务不改路由，仅在 errors 留痕）。
         try:
-            _par = c.execute("SELECT pool_agent_type FROM agent_tasks WHERE id=?",
-                             (task_id,)).fetchone()
-            _pool_agent_type = (_par[0] if _par else "") or ""
+            _par = c.execute(
+                "SELECT pool_agent_type, pool_tag, pool_engine_ids, pool_engine_uids, agent_type "
+                "FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
         except Exception:
-            _pool_agent_type = ""
-        if _pool_agent_type and ((not cols) or ("pool_engine_ids" in cols)):
+            _par = None
+        _pool_agent_type = (_par[0] if _par else "") or ""
+        _pool_tag = (_par[1] if _par else "") or ""
+        _pool_ids_raw = (_par[2] if _par else "") or ""
+        _pool_uids_raw = (_par[3] if _par else "") or ""
+        _agent_type = (_par[4] if _par else "") or ""
+        if (_pool_agent_type or _pool_tag) and ((not cols) or ("pool_engine_ids" in cols)):
+            _candidates = _conflict_engine_candidates(
+                c, _rejecting_rid, _pool_ids_raw, _pool_uids_raw,
+                (_pool_tag, _pool_agent_type, _agent_type, "all"))
             _set_parts.append("runtime_id=0")
-            _set_parts.append("pool_engine_ids=''")
+            _set_parts.append("pool_engine_ids=?")
+            _set_params.append(json.dumps(_candidates) if _candidates else "")
             if (not cols) or ("pool_engine_uids" in cols):
                 _set_parts.append("pool_engine_uids=''")
             if (not cols) or ("pool_engine_source" in cols):
                 _set_parts.append("pool_engine_source='degraded'")
-        # ⚠️ 不写 serial_wait_since：冲突回炉不得刷新 900s 硬窗口基线。
         cur = c.execute("UPDATE agent_tasks SET " + ", ".join(_set_parts)
                         + f" WHERE {_where}", (*_set_params, *_where_params))
         ret = (getattr(cur, "rowcount", 0) or 0) > 0
@@ -7547,7 +7587,7 @@ def _requeue_session_conflict(task_id, row, expect_started_at):
             _side_effects("pending")
         _rt_db.commit()
         log.warning(f"claim conflict requeue: task {task_id} rejected by engine "
-                    f"{_rejecting_rid}, session_retry_count={new_used}/"
+                    f"{_rejecting_rid}, session_conflict_retry_count={new_used}/"
                     f"{SESSION_CONFLICT_MAX_RETRY} (baseline not refreshed)")
         return ret
 
@@ -7586,8 +7626,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
     stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
 
-    `session_conflict`（Issue #6746）：会话串行槽冲突回炉，与普通回炉分流到
-    `_requeue_session_conflict`——计数判死、不刷新 900s 基线、复位池路由排除刚拒绝的引擎。
+    `session_conflict`：会话串行槽冲突回炉，与普通回炉分流到
+    `_requeue_session_conflict`——独立计数判死、不刷新排队基线、池路由排除刚拒绝的引擎。
     """
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
@@ -7600,7 +7640,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
     # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
     # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
-    if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
+    if row and (row[1] or "") == "running" and not force and not session_conflict \
+            and task_recently_active(task_id):
         log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                  f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
         return False
