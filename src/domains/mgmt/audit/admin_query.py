@@ -137,13 +137,12 @@ def _build_where(conn: Any, *, domain: str, event_type: str, actor: str,
     return where, params
 
 
-def query(conn: Any, *, page: int = 0, size: int = QUERY_DEFAULT_LIMIT,
-          after_id: Any = None, domain: str = "", event_type: str = "", actor: str = "",
+def query(conn: Any, *, size: int = QUERY_DEFAULT_LIMIT, after_id: Any = None,
+          domain: str = "", event_type: str = "", actor: str = "",
           actor_scope: str = "", result: str = "", op_type: str = "",
           target_type: str = "", target_id: str = "", trace_id: str = "",
           keyword: str = "", since: str = "", until: str = "") -> dict[str, Any]:
     n = max(1, min(as_int(size) or QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT))
-    p = max(0, as_int(page))
     where, params = _build_where(
         conn, domain=domain, event_type=event_type, actor=actor,
         actor_scope=actor_scope, result=result, op_type=op_type,
@@ -157,45 +156,25 @@ def query(conn: Any, *, page: int = 0, size: int = QUERY_DEFAULT_LIMIT,
     where_sql = " WHERE " + " AND ".join(where)
     cur = conn.cursor()
     try:
-        if cursor > 0:
-            list_params = list(params)
-            list_params.append(n + 1)
-            cur.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM audit_logs" + where_sql
-                + " ORDER BY id DESC LIMIT ?",
-                tuple(list_params),
-            )
-            columns = [desc[0] for desc in (cur.description or [])]
-            rows = cur.fetchall()
-            has_more = len(rows) > n
-            rows = rows[:n]
-            total = None
-            total_pages = None
-        else:
-            cur.execute("SELECT COUNT(*) FROM audit_logs" + where_sql, tuple(params))
-            total = int(cur.fetchone()[0] or 0)
-            list_params = list(params)
-            list_params.extend([n, p * n])
-            cur.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM audit_logs" + where_sql
-                + " ORDER BY id DESC LIMIT ? OFFSET ?",
-                tuple(list_params),
-            )
-            columns = [desc[0] for desc in (cur.description or [])]
-            rows = cur.fetchall()
-            has_more = (p + 1) * n < total
-            total_pages = 0 if total == 0 else (total + n - 1) // n
+        list_params = list(params)
+        list_params.append(n + 1)
+        cur.execute(
+            f"SELECT {_SELECT_COLUMNS} FROM audit_logs" + where_sql
+            + " ORDER BY id DESC LIMIT ?",
+            tuple(list_params),
+        )
+        columns = [desc[0] for desc in (cur.description or [])]
+        rows = cur.fetchall()
     finally:
         cur.close()
+    has_more = len(rows) > n
+    rows = rows[:n]
     items = [_row_to_item(dict(zip(columns, row))) for row in rows]
     _usernames(conn, items)
     return {
         "items": items,
         "limit": n,
         "size": n,
-        "page": p,
-        "total": total,
-        "totalPages": total_pages,
         "hasMore": has_more,
         "nextCursor": items[-1]["id"] if has_more and items else None,
     }

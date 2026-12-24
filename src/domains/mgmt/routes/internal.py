@@ -36,7 +36,7 @@ readonly_router = APIRouter(prefix="/internal", tags=["internal-mgmt-readonly"],
 
 @readonly_router.get("/admin/audit-logs/platform", operation_id="mgmt_admin_audit_platform")
 async def admin_audit_platform(
-    page: int = 0, size: int = QUERY_DEFAULT_LIMIT, afterId: int | None = None,
+    size: int = QUERY_DEFAULT_LIMIT, afterId: int | None = None,
     domain: str = "", eventType: str = "", actor: str = "", actorScope: str = "",
     result: str = "", opType: str = "", targetType: str = "", targetId: str = "",
     traceId: str = "", keyword: str = "", since: str = "", until: str = "",
@@ -47,7 +47,7 @@ async def admin_audit_platform(
     try:
         with _audit.db_lock:
             return _admin_query(
-                _audit.db, page=page, size=size, after_id=afterId,
+                _audit.db, size=size, after_id=afterId,
                 domain=domain, event_type=eventType, actor=actor,
                 actor_scope=actorScope, result=result, op_type=opType,
                 target_type=targetType, target_id=targetId, trace_id=traceId,

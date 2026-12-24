@@ -46,8 +46,8 @@ def _db():
 
 def test_admin_audit_query_filters_and_masks():
     conn = _db()
-    page = query(conn, page=0, size=10, actor="alice", actor_scope="user")
-    assert page["total"] == 1
+    page = query(conn, size=10, actor="alice", actor_scope="user")
+    assert len(page["items"]) == 1
     item = page["items"][0]
     assert item["id"] == 1
     assert item["actorId"] == "u1"
@@ -67,8 +67,8 @@ def test_admin_audit_query_filters_and_masks():
 def test_admin_audit_query_keyword_matches_encrypted_fields():
     conn = _db()
     for term in ("alice", "u1", "u2", "203.0.113", "203.0.113.9", "issues_create"):
-        page = query(conn, page=0, size=10, keyword=term)
-        assert page["total"] == 1, term
+        page = query(conn, size=10, keyword=term)
+        assert len(page["items"]) == 1, term
         assert page["items"][0]["id"] == 1, term
     assert query(conn, keyword="4592")["items"][0]["id"] == 2
     assert query(conn, keyword="heartbeat")["items"][0]["id"] == 2
@@ -82,9 +82,11 @@ def test_ip_mask_prefix_single_source():
 
 def test_admin_audit_query_cursor_pagination():
     conn = _db()
-    first = query(conn, size=1, after_id=2)
-    assert first["items"][0]["id"] == 1
-    assert first["total"] is None
-    assert first["totalPages"] is None
-    assert first["hasMore"] is False
-    assert first["nextCursor"] is None
+    first = query(conn, size=1)
+    assert first["items"][0]["id"] == 2
+    assert first["hasMore"] is True
+    assert first["nextCursor"] == 2
+    second = query(conn, size=1, after_id=first["nextCursor"])
+    assert second["items"][0]["id"] == 1
+    assert second["hasMore"] is False
+    assert second["nextCursor"] is None
