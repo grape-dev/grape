@@ -2687,36 +2687,44 @@ def _probe_initial_branch_pages(client, path: str, append_page):
 
 def _fetch_branch_pages_rolling(client, path: str, first_page: int, append_page):
     next_page = first_page
-    while next_page <= _BRANCHES_MAX_PAGES:
-        batch = list(range(
-            next_page,
-            min(next_page + _BRANCHES_FETCH_WORKERS, _BRANCHES_MAX_PAGES + 1)))
-        if not batch:
-            break
+    workers = _BRANCHES_FETCH_WORKERS
 
-        def _fetch(_p):
-            try:
-                return True, client._card_or_legacy_get(
-                    f"{path}?per_page=100&page={_p}")
-            except Exception as _e:
-                return False, _e
+    def _fetch(_p):
+        try:
+            return True, client._card_or_legacy_get(
+                f"{path}?per_page=100&page={_p}")
+        except Exception as _e:
+            return False, _e
 
-        with ThreadPoolExecutor(
-                max_workers=min(_BRANCHES_FETCH_WORKERS, len(batch))) as pool:
-            results = dict(zip(batch, pool.map(_fetch, batch)))
-        for page in batch:
-            ok, data = results.get(page, (False, None))
-            if not ok:
-                return page, data
-            if isinstance(data, dict) and data.get("error"):
-                return page, data
-            if not isinstance(data, list) or not data:
-                return page, None
-            append_page(data)
-            if len(data) < 100:
-                return page, None
-            next_page = page + 1
-    return next_page, None
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        while next_page <= _BRANCHES_MAX_PAGES:
+            if pool is None:
+                batch = [next_page]
+                results = {next_page: _fetch(next_page)}
+            else:
+                batch = list(range(
+                    next_page,
+                    min(next_page + workers, _BRANCHES_MAX_PAGES + 1)))
+                if not batch:
+                    break
+                results = dict(zip(batch, pool.map(_fetch, batch)))
+            for page in batch:
+                ok, data = results.get(page, (False, None))
+                if not ok:
+                    return page, data
+                if isinstance(data, dict) and data.get("error"):
+                    return page, data
+                if not isinstance(data, list) or not data:
+                    return page, None
+                append_page(data)
+                if len(data) < 100:
+                    return page, None
+                next_page = page + 1
+        return next_page, None
+    finally:
+        if pool is not None:
+            pool.shutdown()
 
 
 @router.get("/branches/{owner}/{repo}", operation_id="scenes_branches", summary="List repo branches", description="Lists all repo branches (for the advanced-options work-branch picker). Optional provider/repo_key query param overrides platform detection (2026-10-24: same-name GitHub repos could shadow managed GitCode repos). Issue #542: results are cached in-process for 90s; pass refresh=1 to bypass the cache (response carries a `cached` flag).")

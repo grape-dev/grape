@@ -1,4 +1,5 @@
 """Pipeline 路由：Issue 工作流聚合展示"""
+import contextlib
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
@@ -84,7 +85,26 @@ AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 
 
-from src.domains.runtime.db_read import runtime_read_cursor as _read_cursor
+from src.domains.runtime.db_read import runtime_read_cursor as _runtime_read_cursor
+
+
+@contextlib.contextmanager
+def _read_cursor(db=None):
+    db = _rt_db if db is None else db
+    if type(db) is _DomainDbProxy:
+        with _runtime_read_cursor() as c:
+            yield c
+        return
+    from src.kernel import session_manager
+    with session_manager.db_lock:
+        c = db.cursor()
+        try:
+            yield c
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 # Issue #3444：状态映射收敛单一来源——直接复用 pipeline_status.EVENT_STATUS_MAP，
 # 消除本表缺 skipped/deduped（去重留痕）导致 issues_center status_num 回落 0(pending)
@@ -723,7 +743,7 @@ def _attach_trace_origins(db, db_lock, events) -> None:
         return
     from src.domains.runtime.pipeline_status import attach_trace_origins_for
 
-    _reader = _read_cursor if db is _rt_db else None
+    _reader = _runtime_read_cursor if type(db) is _DomainDbProxy else None
     attach_trace_origins_for(db, db_lock, events, reader=_reader)
 
 

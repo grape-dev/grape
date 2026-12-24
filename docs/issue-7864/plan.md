@@ -16,7 +16,7 @@
 
 - 不改接口响应字段与前端调用方式。
 - 分支并发值 `_BRANCHES_FETCH_WORKERS` 未取得五源来源，按 B2 占位法保持 env 可配置、默认 1（串行），登记于 `pending-values.md`（`INSUFFICIENT DATA TO VERIFY`）。
-- 现有测试对单库/SQLite 拓扑的 `db`/`db_lock` monkeypatch 仍生效：`read_cursor_for` 在单库拓扑回落原路径，三库自有 DSN 才走独立只读连接。
+- 现有测试对单库/SQLite 拓扑的 `db`/`db_lock` monkeypatch 与 `pipeline._rt_db` 注入缝仍生效：默认 `_DomainDbProxy` 走只读免锁通道，`_rt_db` 被替换为测试夹具时回落 `with db_lock: db.cursor()`；`read_cursor_for` 在单库拓扑回落原路径，三库自有 DSN 才走独立只读连接。
 
 ## 验证
 
