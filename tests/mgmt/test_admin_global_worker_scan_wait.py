@@ -30,13 +30,18 @@ def _patch_job(monkeypatch, status: str = "running") -> list:
 
 
 def test_wait_scan_job_uses_exponential_backoff(monkeypatch, caplog):
+    import threading
     _patch_job(monkeypatch)
     sleeps: list = []
     real_sleep = time.sleep
+    main_thread = threading.current_thread()
 
     def _record_sleep(seconds):
-        sleeps.append(seconds)
-        real_sleep(min(seconds, 0.05))   # 记录真实间隔，实际等待缩短以保持用例快速
+        if threading.current_thread() is main_thread:
+            sleeps.append(seconds)
+            real_sleep(min(seconds, 0.05))   # 记录真实间隔，实际等待缩短以保持用例快速
+        else:
+            real_sleep(seconds)
 
     monkeypatch.setattr(tpl, "WORKER_SCAN_TIMEOUT_SEC", 5)
     monkeypatch.setattr(time, "sleep", _record_sleep)
