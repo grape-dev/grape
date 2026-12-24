@@ -16,6 +16,7 @@ from src.kernel.audit.decorators import audited
 from fastapi import APIRouter, HTTPException, Request
 
 from src.domains.mgmt import public as _mgmt_public
+from src.kernel.audit.config import QUERY_DEFAULT_LIMIT
 from src.kernel.gsb.provider import get_local_service as _get_local
 
 
@@ -35,7 +36,7 @@ readonly_router = APIRouter(prefix="/internal", tags=["internal-mgmt-readonly"],
 
 @readonly_router.get("/admin/audit-logs/platform", operation_id="mgmt_admin_audit_platform")
 async def admin_audit_platform(
-    page: int = 0, size: int = 20, afterId: int | None = None,
+    page: int = 0, size: int = QUERY_DEFAULT_LIMIT, afterId: int | None = None,
     domain: str = "", eventType: str = "", actor: str = "", actorScope: str = "",
     result: str = "", opType: str = "", targetType: str = "", targetId: str = "",
     traceId: str = "", keyword: str = "", since: str = "", until: str = "",
