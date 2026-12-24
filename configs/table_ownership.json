@@ -140,6 +140,7 @@
     "obs_slo": "insight",
     "obs_slo_snapshots": "insight",
     "grape_t_obs_webhook_rejects": "insight",
+    "grape_t_obs_log_signatures": "insight",
     "org_invitation": "mgmt",
     "org_member": "mgmt",
     "grape_t_org_context": "mgmt",

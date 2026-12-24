@@ -244,6 +244,24 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
 # ===== webhook 验签拒绝事实（Issue #3750）=====
 # 归 insight：每次 403 token 不匹配落一行，支撑两件现有链路做不到的事——
 #   1) 「同仓库 token mismatch 速率」告警（按 repo 60s 窗口计数，告警体在 alerts.py）；

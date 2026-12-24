@@ -1382,6 +1382,31 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability runtime sampler start failed: {e}")
 
+    try:
+        from src.domains.insight.observability import log_signatures as _obs_log_sig
+        from src.domains.insight.observability import loops as _obs_loops_sig
+
+        _patrol_interval = int(os.environ.get("OBS_LOG_PATROL_INTERVAL_SEC", "3600") or 0)
+
+        async def _obs_log_patrol_loop():
+            while True:
+                await asyncio.sleep(max(1, _patrol_interval))
+                try:
+                    r = await asyncio.to_thread(
+                        _obs_log_sig.patrol_once, _patrol_interval)
+                    if (r.get("stats") or {}).get("families"):
+                        log.info(f"Observability log patrol: {r.get('summary')}")
+                    _obs_loops_sig.beat("obs_log_patrol")
+                except Exception as e:
+                    _obs_loops_sig.fail("obs_log_patrol", e)
+                    log.warning(f"Observability log patrol failed: {e}")
+
+        if _patrol_interval > 0:
+            h["obs_log_patrol_task"] = asyncio.create_task(_obs_log_patrol_loop())
+            log.info(f"Observability log patrol started ({_patrol_interval}s)")
+    except Exception as e:
+        log.warning(f"Observability log patrol start failed: {e}")
+
     # 可观测性日志落库：主控 WARNING/ERROR → obs_log（有界队列 + 后台批量，env OBS_LOG_DB=0 关闭）
     try:
         from src.domains.insight.observability import logs as _obs_logs_install
@@ -1442,7 +1467,8 @@ async def stop_insight_tasks(app, h: dict) -> None:
     继续对同一个库读写 → 后续用例成片假失败（真实踩到）。
     """
     for _k in ("obs_alert_loop_task", "obs_rollup_task", "obs_sample_task",
-               "obs_trace_stamp_task", "server_metrics_task", "table_maintenance_task"):
+               "obs_trace_stamp_task", "obs_log_patrol_task",
+               "server_metrics_task", "table_maintenance_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()

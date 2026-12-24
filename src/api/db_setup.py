@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_DDL,
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
+    _OBS_LOG_SIGNATURES_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
     _OBS_INCIDENT_WINDOWS_DDL,
@@ -754,6 +755,7 @@ _NEW_TABLES.extend([
 # （设计 DDL 无该列，本仓实现多加一列并记入文档：批量上报天然会重试）。
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+    ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
 ])
 
 # ===== webhook 验签拒绝事实（）=====
@@ -14615,6 +14617,21 @@ register_migration(
     domains=("insight",),
     fn=_fn_grape_t_obs_runtime_credential_rejects_time_index,
     post_check=_postcheck_grape_t_obs_runtime_credential_rejects_time_index,
+)
+
+
+from src.domains.insight.observability.log_signatures import (
+    ensure_table as _fn_grape_t_obs_log_signatures_table,
+    verify_table as _postcheck_grape_t_obs_log_signatures_table,
+)
+
+register_migration(
+    version="202612160001",
+    name="create-obs-log-signatures-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_log_signatures_table,
+    post_check=_postcheck_grape_t_obs_log_signatures_table,
 )
 
 
