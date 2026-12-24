@@ -267,12 +267,28 @@ print(json.dumps(out))
 
 
 def _python_ro_paths() -> tuple[str, ...]:
-    """探针解释器及其前缀目录（bwrap 内可执行被挂载的系统外 Python）。"""
+    """探针解释器解析链上每一层目录（bwrap 内可执行被挂载的系统外 Python）。
+
+    venv 的 `bin/python` 常是多层 symlink（bin/python → cpython-3.12…/bin/python3.12，
+    其目录本身又是 uv 管理的 symlink 指向真实安装树）。只绑 realpath 终点目录时，
+    bwrap 内 execvp 解析链走不到终点（中间 symlink 段未挂载 → ENOENT），自检恒 degrade。
+    故对解析链逐段收集 dirname。
+    """
     candidates = [
         sys.prefix,
         sys.base_prefix,
-        os.path.dirname(os.path.realpath(sys.executable)),
     ]
+    resolved = sys.executable
+    for _ in range(16):
+        candidates.append(os.path.dirname(resolved))
+        parent = os.path.dirname(resolved)
+        try:
+            target = os.readlink(resolved)
+        except OSError:
+            break
+        resolved = target if os.path.isabs(target) else os.path.normpath(
+            os.path.join(parent, target))
+    candidates.append(os.path.dirname(os.path.realpath(sys.executable)))
     seen: list[str] = []
     for path in candidates:
         if path and path not in seen and os.path.isdir(path):
@@ -334,9 +350,15 @@ def run_isolated_probe(*, timeout: float | None = None) -> dict:
                 "isolated": False,
             }
         cmd = wrap + [sys.executable, "-c", _PROBE_SOURCE]
+        # venv 解释器是多层 symlink：pyvenv.cfg 的 home 指向中间 symlink 段，该段
+        # 在沙箱内不可整体 bind（bwrap 对 symlink 目录 bind 报 ENOENT），Python 会
+        # 回退到编译期前缀 /install 找不到 stdlib。显式 PYTHONHOME 指向已 ro-bind
+        # 的 base_prefix 真实树，stdlib 解析不经过 symlink 段。
+        probe_env = dict(os.environ)
+        probe_env["PYTHONHOME"] = sys.base_prefix
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
-            timeout=_probe_timeout(timeout))
+            timeout=_probe_timeout(timeout), env=probe_env)
         lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
         data: dict = {}
         if lines:
