@@ -22,6 +22,7 @@ def _create_body(**overrides):
 
 @pytest.mark.parametrize("endpoint,code", [
     ("http://devbox.example.com", "endpoint_scheme_not_allowed"),
+    ("ftp://devbox.example.com", "endpoint_scheme_not_allowed"),
     ("https://127.0.0.1", "endpoint_private_network"),
     ("https://10.0.0.1:8443", "endpoint_private_network"),
     ("https://192.168.0.1", "endpoint_private_network"),

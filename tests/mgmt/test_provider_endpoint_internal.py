@@ -50,6 +50,27 @@ def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
         "https://10.0.0.10:31030"
 
 
+def test_private_opt_in_without_http_opt_in_rejects_private_http(monkeypatch):
+    monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    with pytest.raises(EndpointGuardError) as exc:
+        validate_provider_endpoint_url(INTERNAL)
+    assert exc.value.code == eg.CODE_SCHEME
+    assert validate_provider_endpoint_url("https://10.0.0.10:31030") == \
+        "https://10.0.0.10:31030"
+
+
+def test_http_opt_in_without_private_opt_in_rejects_private_host(monkeypatch):
+    monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
+    monkeypatch.setenv("GRAPE_ALLOW_INSECURE_HTTP", "1")
+    with pytest.raises(EndpointGuardError) as exc:
+        validate_provider_endpoint_url(INTERNAL)
+    assert exc.value.code == eg.CODE_PRIVATE
+    with pytest.raises(EndpointGuardError) as exc:
+        validate_provider_endpoint_url("https://10.0.0.10:31030")
+    assert exc.value.code == eg.CODE_PRIVATE
+
+
 def test_opt_in_does_not_relax_generic_endpoint_guard(monkeypatch):
     """Opt-in is scoped to provider configs; LLM/public endpoints stay strict."""
     _opt_in(monkeypatch)
