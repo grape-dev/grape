@@ -1,6 +1,6 @@
 """GitCode 仓库托管管理：获取管理员仓库、创建/删除 webhook"""
 
-import json, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
+import json, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile, time
 
 import requests as _requests
 
@@ -903,8 +903,54 @@ class _RateLimitedError(RuntimeError):
         super().__init__(message)
         self.headers = headers
 
-_ORG_REPO_BACKFILL_MAX_ORGS = 20
-_ORG_REPO_BACKFILL_MAX_PAGES = 10
+# 组织仓补拉阶段数值口径（架构闸 B2 五源）：
+# - 组织数默认 20、每组织页数默认 10：无上游或业务数值来源，待实测登记
+#   （用户组织成员数与组织仓库规模分布）；可用 env 覆盖，部署侧按实测调整。
+# - 阶段 deadline 默认 20s：取自 routes/repos.py::MEMBER_REFRESH_DEADLINE 默认值
+#   （同为单轮 member 回源量级估算，见该处 L2 登记），让 /repos/sync 同步路径也有上界；
+#   <=0 显式关闭时该阶段不受时间预算约束。
+_ORG_REPO_BACKFILL_MAX_ORGS_DEFAULT = 20
+_ORG_REPO_BACKFILL_MAX_PAGES_DEFAULT = 10
+_ORG_REPO_BACKFILL_DEADLINE_DEFAULT = 20.0
+
+
+def _org_backfill_env_int(name: str, default: int, *, low: int, high: int) -> int:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning(f"invalid {name} {raw!r}, fallback to {default}")
+        return default
+    if value < low:
+        return low
+    return min(value, high)
+
+
+def _org_backfill_max_orgs() -> int:
+    return _org_backfill_env_int("USER_REPO_ORG_BACKFILL_MAX_ORGS",
+                                 _ORG_REPO_BACKFILL_MAX_ORGS_DEFAULT, low=1, high=200)
+
+
+def _org_backfill_max_pages() -> int:
+    return _org_backfill_env_int("USER_REPO_ORG_BACKFILL_MAX_PAGES",
+                                 _ORG_REPO_BACKFILL_MAX_PAGES_DEFAULT, low=1, high=200)
+
+
+def _org_backfill_deadline() -> float | None:
+    raw = str(os.environ.get("USER_REPO_ORG_BACKFILL_DEADLINE", "") or "").strip()
+    if not raw:
+        return _ORG_REPO_BACKFILL_DEADLINE_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning(f"invalid USER_REPO_ORG_BACKFILL_DEADLINE {raw!r}, "
+                    f"fallback to {_ORG_REPO_BACKFILL_DEADLINE_DEFAULT:.1f}s")
+        return _ORG_REPO_BACKFILL_DEADLINE_DEFAULT
+    if value <= 0:
+        return None
+    return value
 
 
 def fetch_repos_with_role(api_token: str) -> list[dict]:
@@ -994,30 +1040,71 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         log.info(f"fetch_repos 去重后条数多于 total_count={expected} unique={len(repos)} "
                  f"(current_user={current_user})，按上游实际返回为准")
 
+    max_orgs = _org_backfill_max_orgs()
+    max_pages = _org_backfill_max_pages()
+    deadline = _org_backfill_deadline()
+    stage_started = time.monotonic()
     try:
-        orgs = fetch_user_orgs(api_token)
+        orgs = fetch_user_orgs(api_token, login=current_user, limit=max_orgs)
     except Exception as e:
         log.warning(f"fetch_repos org backfill skipped: {type(e).__name__}: {e}")
         orgs = []
     if not isinstance(orgs, list):
         orgs = []
-    for org in orgs[:_ORG_REPO_BACKFILL_MAX_ORGS]:
+    deadline_hit = False
+    deadline_org = ""
+    for org in orgs[:max_orgs]:
+        if deadline is not None and time.monotonic() - stage_started >= deadline:
+            deadline_hit = True
+            break
         if not isinstance(org, dict):
             continue
         org_login = str(org.get("login") or "").strip()
         if not org_login:
             continue
-        for org_page in range(1, _ORG_REPO_BACKFILL_MAX_PAGES + 1):
+        fetched = 0
+        reported_total = 0
+        page_limit_hit = False
+        for org_page in range(1, max_pages + 1):
+            if deadline is not None and time.monotonic() - stage_started >= deadline:
+                deadline_hit = True
+                deadline_org = org_login
+                break
             try:
                 org_resp = fetch_org_repos(api_token, org_login, page=org_page, per_page=100)
-                org_items = (org_resp or {}).get("items") or []
-                _absorb(org_items)
             except Exception as e:
                 log.warning(f"fetch_repos org backfill skipped org={org_login} page={org_page}: "
                             f"{type(e).__name__}: {e}")
                 break
-            if len(org_items) < 100:
+            org_items = (org_resp or {}).get("items") or []
+            try:
+                org_total = int((org_resp or {}).get("total") or 0)
+            except (TypeError, ValueError):
+                org_total = 0
+            if org_total > reported_total:
+                reported_total = org_total
+            _absorb(org_items)
+            fetched += len(org_items)
+            if reported_total and fetched >= reported_total:
                 break
+            if not org_items:
+                break
+            if len(org_items) < 100 and not reported_total:
+                break
+        else:
+            page_limit_hit = True
+        if deadline_hit:
+            break
+        if page_limit_hit:
+            log.warning(f"fetch_repos org backfill page limit reached org={org_login} "
+                        f"pages={max_pages} fetched={fetched} reported_total={reported_total} "
+                        f"truncated=true")
+        elif reported_total and fetched < reported_total:
+            log.warning(f"fetch_repos org backfill incomplete org={org_login} "
+                        f"fetched={fetched} reported_total={reported_total} truncated=true")
+    if deadline_hit:
+        log.warning(f"fetch_repos org backfill deadline reached after {deadline:.1f}s "
+                    f"org={deadline_org or '-'} truncated=true (current_user={current_user})")
 
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
@@ -1115,7 +1202,8 @@ def get_user_gitcode_login(api_token: str) -> str:
     login, _status = get_user_gitcode_login_status(api_token)
     return login
 
-def fetch_user_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]:
+def fetch_user_orgs(api_token: str, *, admin_only: bool = False,
+                    login: str = "", limit: int = 0) -> list[dict]:
     """获取当前 token 用户的 GitCode 组织列表。
 
     Issue #543：迁移目标组织下拉框数据源。
@@ -1126,14 +1214,18 @@ def fetch_user_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]:
     再走 /users/{login}/orgs 查组织列表。
     admin_only=True 时改走 /users/orgs?admin=true（仅返回当前用户可管理的组织，
     用于「创建组织仓库」的所有者下拉，避免列出无建仓权限的空间）。
+    login 非空时直接复用已取到的当前用户 login，不再请求 /user；
+    limit>0 时取满 limit 个组织即停止翻页并记 warning。
     """
     if not api_token:
         raise RuntimeError("GitCode API Token 未配置")
 
     # 1. 获取当前用户 login
-    user_url = f"{API_BASE}/user"
-    user_data = _req("GET", user_url, api_token)
-    login = user_data.get("login") or user_data.get("username") or ""
+    login = str(login or "").strip()
+    if not login:
+        user_url = f"{API_BASE}/user"
+        user_data = _req("GET", user_url, api_token)
+        login = user_data.get("login") or user_data.get("username") or ""
     if not login:
         raise RuntimeError("无法获取当前用户 login")
 
@@ -1163,6 +1255,11 @@ def fetch_user_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]:
                 "name": o.get("name") or o.get("nickname") or org_login,
                 "avatar_url": o.get("avatar_url") or "",
             })
+        if limit and len(orgs) >= limit:
+            if len(orgs) > limit or len(items) >= 50:
+                log.warning(f"fetch_user_orgs truncated at limit={limit} (page={page})")
+            orgs = orgs[:limit]
+            break
         if len(items) < 50:
             break
         page += 1

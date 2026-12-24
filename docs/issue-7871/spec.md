@@ -9,10 +9,11 @@ Target branch: `arch-weekly-11-yaw`
 ## 范围
 
 - 修改 `src/domains/mgmt/user/repo_manager.py::fetch_repos_with_role`：在 `/user/repos` 分页拉取后，按当前令牌用户所属组织补拉 `/orgs/<org>/repos`，与 `/user/repos` 结果按 `full_name` 并集去重。
-- 组织列表复用 `fetch_user_orgs`（`/users/{login}/orgs`），组织仓库分页复用 `fetch_org_repos`（`/orgs/{owner}/repos`）。
+- 组织发现复用已取到的 `/user` login（`fetch_user_orgs(login=..., limit=...)`），只取所需前 N 个组织；组织仓库分页复用 `fetch_org_repos`（`/orgs/{owner}/repos`）。
 - 组织仓 `is_admin` 取列表项 `permission.admin`，缺失保守为 `False`；`/user/repos` 条目优先（保留原有权限语义）。
 - 组织补拉失败（401/403/限流/超时/异常）只 warning 并跳过，保留 `/user/repos` 结果；`/user/repos` 本身失败按原语义抛出。
-- 上限：组织数 ≤20，每组织 ≤10 页。
+- 分页按上游 `total` 交叉校验：短页但未取满继续翻页；空页即止；触到页上限或 `total` 未取满时显式 warning（`truncated=true`）。
+- 上限与预算可配置：`USER_REPO_ORG_BACKFILL_MAX_ORGS`（默认 20，1..200）、`USER_REPO_ORG_BACKFILL_MAX_PAGES`（默认 10，1..200，每页 100）、`USER_REPO_ORG_BACKFILL_DEADLINE`（默认 20s，沿用 `MEMBER_REFRESH_DEADLINE` 默认口径；<=0 关闭），覆盖面 `/repos/member` 与 `/repos/sync`。
 - 不改权限判定、托管归属、组织过滤、`routes/repos.py`、`db.py` 与 `GitCodeProvider` 委托契约。
 
 ## 验收标准

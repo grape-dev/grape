@@ -183,3 +183,102 @@ def test_non_member_org_repos_are_not_fetched(monkeypatch):
     assert not any("/orgs/other-org/" in c["url"] for c in calls)
     org_calls = [c for c in calls if "/orgs/" in c["url"]]
     assert org_calls and all(c["token"] == "tok" for c in org_calls)
+
+
+def test_org_backfill_reuses_user_login_for_org_discovery(monkeypatch):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    calls = _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/repo", admin=True)]}},
+    )
+
+    fetch_repos_with_role("tok")
+
+    assert len([c for c in calls if c["url"].endswith("/user")]) == 1
+
+
+def test_org_backfill_continues_past_short_page_when_total_reports_more(monkeypatch):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    calls = _install_fake_gitcode(
+        monkeypatch, login="me", user_repos=[],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {
+            1: [_repo("orgx/a"), _repo("orgx/b")],
+            2: [_repo("orgx/c"), _repo("orgx/d"), _repo("orgx/e")],
+            "_total": 5,
+        }},
+    )
+
+    result = fetch_repos_with_role("tok")
+
+    assert {r["full_name"] for r in result} == {
+        "orgx/a", "orgx/b", "orgx/c", "orgx/d", "orgx/e"}
+    org_pages = [c["page"] for c in calls if "/orgs/orgx/repos" in c["url"]]
+    assert org_pages == [1, 2]
+
+
+def test_org_backfill_warns_when_total_not_fully_fetched(monkeypatch, caplog):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    _install_fake_gitcode(
+        monkeypatch, login="me", user_repos=[],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/a"), _repo("orgx/b")], "_total": 5}},
+    )
+
+    with caplog.at_level("WARNING"):
+        result = fetch_repos_with_role("tok")
+
+    assert {r["full_name"] for r in result} == {"orgx/a", "orgx/b"}
+    assert "incomplete" in caplog.text and "truncated=true" in caplog.text
+
+
+def test_org_backfill_warns_on_page_limit_truncation(monkeypatch, caplog):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    monkeypatch.setenv("USER_REPO_ORG_BACKFILL_MAX_PAGES", "1")
+    _install_fake_gitcode(
+        monkeypatch, login="me", user_repos=[],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {
+            1: [_repo(f"orgx/r{i}") for i in range(100)],
+            "_total": 300,
+        }},
+    )
+
+    with caplog.at_level("WARNING"):
+        fetch_repos_with_role("tok")
+
+    assert "page limit reached" in caplog.text and "truncated=true" in caplog.text
+
+
+def test_org_backfill_stops_at_stage_deadline_with_warning(monkeypatch, caplog):
+    from src.domains.mgmt.user import repo_manager
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    class _FakeTime:
+        values = iter([0.0, 5.0, 5.0])
+
+        @classmethod
+        def monotonic(cls):
+            return next(cls.values, 5.0)
+
+    monkeypatch.setenv("USER_REPO_ORG_BACKFILL_DEADLINE", "1.0")
+    monkeypatch.setattr(repo_manager, "time", _FakeTime)
+    calls = _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/repo", admin=True)]}},
+    )
+
+    with caplog.at_level("WARNING"):
+        result = fetch_repos_with_role("tok")
+
+    assert [r["full_name"] for r in result] == ["me/personal"]
+    assert not any("/orgs/" in c["url"] for c in calls)
+    assert "deadline reached" in caplog.text
