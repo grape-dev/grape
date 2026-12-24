@@ -177,7 +177,129 @@ function loadUseKeyAdmin() {
   assert.ok(src.includes("String(keyId) === String(k.id)") && src.includes('aria-controls="key-editor-panel"'), 'edit lacks aria state');
   assert.ok(src.includes('keyEditorEl.value') && src.includes('scrollIntoView'), 'edit lacks scroll positioning');
   assert.ok(src.includes('prefers-reduced-motion: reduce'), 'missing reduced-motion fallback');
-  console.log('  ✓ row actions render inline feedback and editor positioning');
+
+  function blockAt(source, start) {
+    assert.strictEqual(source[start], '{', 'expected block start');
+    let depth = 0;
+    for (let i = start; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1;
+      else if (source[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    }
+    throw new Error('unclosed block');
+  }
+  function fnBody(source, name) {
+    const idx = source.indexOf(`function ${name}(`);
+    assert.ok(idx > -1, `missing function ${name}`);
+    const brace = source.indexOf('{', idx);
+    return source.slice(idx, brace + blockAt(source, brace).length);
+  }
+  function evalExpr(expr, scope) {
+    return new Function('k', 'keyScopes', 'keyDetailId', 'keyDetailScope', 'keyDetailLoading', 'keyDetailShown', 'keyEditorOpen', 'keyId', 'canMember', 'editingKeyName', 't', 'scopeLabel', 'capName', `return (${expr})`)(...[
+      scope.k, scope.keyScopes, scope.keyDetailId, scope.keyDetailScope, scope.keyDetailLoading,
+      scope.keyDetailShown, scope.keyEditorOpen, scope.keyId, scope.canMember, scope.editingKeyName,
+      scope.t, scope.scopeLabel, scope.capName,
+    ]);
+  }
+
+  const editorCompIdx = src.indexOf('const editingKeyName = computed(() =>');
+  assert.ok(editorCompIdx > -1, 'editingKeyName computed missing');
+  const editingKeyBody = blockAt(src, src.indexOf('{', editorCompIdx));
+  const editingKeyNameOf = new Function('tokens', 'keyId', 't', editingKeyBody);
+  const tStub = (k) => k;
+  assert.strictEqual(
+    editingKeyNameOf({ value: [{ id: '1', name: 'ci-key' }] }, { value: '1' }, tStub),
+    'ci-key',
+  );
+  assert.strictEqual(
+    editingKeyNameOf({ value: [{ id: '2' }] }, { value: '2' }, tStub),
+    'unnamed',
+  );
+  assert.strictEqual(
+    editingKeyNameOf({ value: [{ id: '1' }] }, { value: '99' }, tStub),
+    'unnamed',
+  );
+  assert.strictEqual(editingKeyNameOf({ value: [{ id: '1' }] }, { value: '' }, tStub), '');
+  console.log('  ✓ editor shows the current key name from real state');
+
+  const reducedFn = new Function('window', `return (${fnBody(src, 'prefersReducedMotion')})`);
+  assert.strictEqual(reducedFn(undefined)(), false);
+  assert.strictEqual(reducedFn({})(), false);
+  assert.strictEqual(reducedFn({ matchMedia: () => ({ matches: false }) })(), false);
+  assert.strictEqual(reducedFn({ matchMedia: () => ({ matches: true }) })(), true);
+
+  const watchIdx = src.indexOf('watch(keyEditSeq, async () =>');
+  assert.ok(watchIdx > -1, 'keyEditSeq watcher missing');
+  const watchBody = blockAt(src, src.indexOf('{', watchIdx));
+  const runWatch = async (el, reduced) => {
+    const calls = { scroll: [], focus: [] };
+    const target = el ? {
+      scrollIntoView(opts) { calls.scroll.push(opts); },
+      focus(opts) { calls.focus.push(opts); },
+    } : null;
+    const nextTick = async () => {};
+    const keyEditorEl = { value: target };
+    const prefersReducedMotion = () => reduced;
+    const watcher = new Function(
+      'nextTick', 'keyEditorEl', 'prefersReducedMotion',
+      `return (async () => ${watchBody})()`,
+    );
+    await watcher(nextTick, keyEditorEl, prefersReducedMotion);
+    return calls;
+  };
+
+  const smoothCalls = await runWatch(true, false);
+  assert.deepStrictEqual(smoothCalls.scroll, [{ behavior: 'smooth', block: 'start' }]);
+  assert.deepStrictEqual(smoothCalls.focus, [{ preventScroll: true }]);
+  const reducedCalls = await runWatch(true, true);
+  assert.deepStrictEqual(reducedCalls.scroll, [{ behavior: 'auto', block: 'start' }]);
+  assert.deepStrictEqual(reducedCalls.focus, [{ preventScroll: true }]);
+  const missingCalls = await runWatch(false, false);
+  assert.deepStrictEqual(missingCalls.scroll, []);
+  assert.deepStrictEqual(missingCalls.focus, []);
+  await runWatch(null, false);
+  console.log('  ✓ editor watcher scrolls, focuses and honors reduced motion');
+
+  const viewBtn = keyTable.match(/<button class="bt bt-s bt-o"\s+:aria-expanded="([^"]+)"\s+:aria-controls="([^"]+)"/);
+  assert.ok(viewBtn, 'view button aria bindings missing');
+  const editBtn = keyTable.match(/<button v-if="canMember" class="bt bt-s bt-o"\s+:aria-expanded="([^"]+)"\s+aria-controls="([^"]+)"/);
+  assert.ok(editBtn, 'edit button aria bindings missing');
+  const inlineTpl = keyTable.slice(keyTable.indexOf('<tr v-if="keyDetailId === k.id"'));
+  const inlineCond = inlineTpl.match(/<tr v-if="([^"]+)"/)[1];
+  const panelTpl = inlineTpl.match(/<div[^>]*class="perm-inline-panel"[^>]*>/)[0];
+  const panelIdExpr = panelTpl.match(/:id="([^"]+)"/)[1];
+  const panelLabelExpr = panelTpl.match(/:aria-label="([^"]+)"/)[1];
+  const ungrantedCond = inlineTpl.match(/<template v-if="([^"]+)"/)[1];
+  const loadingExpr = inlineTpl.match(/<span v-else-if="([^"]+)"/)[1];
+
+  const base = {
+    k: { id: '1' }, keyScopes: { 1: ['org:acme'] }, keyDetailId: '', keyDetailScope: '',
+    keyDetailLoading: false, keyDetailShown: [{ scope_ref: 'org:acme', bundle_code: 'b1', caps: [] }],
+    keyEditorOpen: false, keyId: '', canMember: true, editingKeyName: '', t: (k) => k,
+    scopeLabel: (x) => x, capName: (x) => x,
+  };
+  assert.strictEqual(evalExpr(viewBtn[1], base), false);
+  assert.strictEqual(evalExpr(viewBtn[2], base), 'key-detail-1');
+  assert.strictEqual(evalExpr(editBtn[1], base), false);
+  assert.strictEqual(editBtn[2], 'key-editor-panel');
+  assert.strictEqual(evalExpr(inlineCond, base), false);
+  const openState = { ...base, keyDetailId: '1' };
+  assert.strictEqual(evalExpr(viewBtn[1], openState), true);
+  assert.strictEqual(evalExpr(inlineCond, openState), true);
+  assert.strictEqual(evalExpr(panelIdExpr, openState), 'key-detail-1');
+  assert.strictEqual(evalExpr(panelLabelExpr, openState), 'key_detail');
+  assert.strictEqual(evalExpr(editBtn[1], { ...base, keyEditorOpen: true, keyId: '1' }), true);
+  assert.strictEqual(evalExpr(editBtn[1], { ...base, keyEditorOpen: true, keyId: '2' }), false);
+
+  assert.strictEqual(evalExpr(ungrantedCond, { ...base, keyScopes: {} }), true);
+  assert.strictEqual(evalExpr(ungrantedCond, openState), false);
+  assert.strictEqual(evalExpr(loadingExpr, { ...openState, keyDetailLoading: true }), true);
+  assert.ok(inlineTpl.includes("t('go_grant')"), 'go-grant entry missing from inline panel');
+  assert.ok(inlineTpl.includes("t('loading')"), 'loading state missing from inline panel');
+  assert.ok(inlineTpl.includes('keyDetailShown'), 'detail rows missing from inline panel');
+  console.log('  ✓ inline panel renders per-key ARIA state and detail branches');
 
   console.log('\ntest_issue_7889_key_actions_feedback: passed');
 })().catch((e) => {
