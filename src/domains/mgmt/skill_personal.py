@@ -14,11 +14,37 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 import zipfile
+from contextlib import contextmanager
 
 from src.kernel.config import log
 
 VERSION_INITIAL = "1.0.0"
+
+#: 同名复制锁：{lock_key: [Lock, refcount]}。键是 (scope, owner, name)，退出时引用计数
+#: 归零即从字典移除——不会出现「每复制一次泄漏一个 Lock」的累积（QA CS4-22）。
+_LOCKS: "dict[str, list]" = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _copy_lock(lock_key: str):
+    """按同名目标串行（进程内）；退出时清理无引用的锁条目。"""
+    with _LOCKS_GUARD:
+        ent = _LOCKS.get(lock_key)
+        if ent is None:
+            ent = [threading.Lock(), 0]
+            _LOCKS[lock_key] = ent
+        ent[1] += 1
+    try:
+        with ent[0]:
+            yield
+    finally:
+        with _LOCKS_GUARD:
+            ent[1] -= 1
+            if ent[1] <= 0 and _LOCKS.get(lock_key) is ent:
+                _LOCKS.pop(lock_key, None)
 
 def personal_owner(user: dict) -> str:
     """个人技能 owner：个人档技能按用户 id 归属（含 oauth 的 UUID 形态）。"""
@@ -162,17 +188,13 @@ def _read_source_payload(skill_id: int, row: dict, storage, *, allow_snapshot: b
 def _dst_key_for(target_scope: str, target_owner: str, skill_name: str) -> str:
     """目标对象键：个人技能 scope 段是 custom（owner 段放用户 id），仓库档是 repo。
 
-    键带 8 位随机段（``rand8``）：同名复制的归属行由唯一约束判重，对象本身用独立键，
-    这样任何一次失败回滚删的都是**本请求自己写的对象**，不会误删别的进程刚落的包
-    （QA CS7-10 跨进程部分）。读取方一律按 DB 行里的对象键取包，键不需可预测。
+    注意 ``skill_key`` 的 ``rand8`` 参数目前**未参与**键名（恒为确定性键
+    ``…/skills/<scope>/<owner>/<name>/<name>.zip``），所以同名复制共用同一个对象键——
+    并发安全靠两件事（QA CS7-10）：
+    1. 进程内同名锁：同一实例内的复制串行；
+    2. 失败回滚前先看目标作用域里是否已有同名技能行（`:func:_rollback_object`），
+       行已存在就不删对象，避免删掉并发进程刚写/正在使用的包。
     """
-    import secrets
-
-    from src.domains.runtime.public import skill_key
-
-    rand8 = secrets.token_hex(4)
-    return (skill_key("custom", target_owner, skill_name, rand8=rand8) if target_scope == "user"
-            else skill_key("repo", target_owner, skill_name, rand8=rand8))
 
 
 def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, dst_key: str,
@@ -193,21 +215,32 @@ def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, ds
             row.get("description") or "", dst_key, str(user.get("id") or ""),
             int(meta["category_id"] or 0), content_hash, display_name=meta["display_name"])
     except Exception as exc:  # noqa: BLE001 - 写入失败回滚新对象
-        _rollback_object(storage, dst_key)
+        _rollback_object(storage, dst_key, skill_name=skill_name, target_scope=target_scope,
+                         target_owner=target_owner, user=user)
         log.warning(f"skill_personal: upsert failed id={skill_id}: {exc}")
         return 0, "upsert_failed"
     if not new_id:
-        _rollback_object(storage, dst_key)
+        _rollback_object(storage, dst_key, skill_name=skill_name, target_scope=target_scope,
+                         target_owner=target_owner, user=user)
         return 0, "conflict"
     return int(new_id), ""
 
 
-def _rollback_object(storage, dst_key: str) -> None:
-    """写入失败时删掉刚落的对象，避免留下孤儿包。"""
+def _rollback_object(storage, dst_key: str, *, skill_name: str = "", target_scope: str = "",
+                     target_owner: str = "", user: dict | None = None) -> None:
+    """写入失败时删掉刚落的对象——**仅当目标作用域里仍没有同名技能行**。
+
+    对象键是确定性键：同名并发复制（或已有技能重新同步）可能正在用同一个键，
+    行已存在就说明键有主，此时删对象会破坏对方的包，所以保留并记告警。
+    """
+    if skill_name and target_scope and target_owner:
+        if _target_skill_id(skill_name, target_scope, target_owner, user or {}):
+            log.warning(f"skill_personal: keep object {dst_key} (row exists for {skill_name})")
+            return
     try:
         storage.delete_object(dst_key)
-    except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
-        pass
+    except Exception as exc:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+        log.warning(f"skill_personal: rollback object failed {dst_key}: {exc}")
 
 
 def _write_skill_detail(new_id: int, payload: bytes, target_scope: str, user: dict) -> None:
@@ -217,6 +250,9 @@ def _write_skill_detail(new_id: int, payload: bytes, target_scope: str, user: di
     from datetime import datetime
 
     try:
+        from src.domains.runtime.public import read_one_any as _roa
+        if _roa("skill_versions_by_skill", (int(new_id),)):
+            return  # 并发/重试已写过版本行，重复插入会产生重复元数据
         exec_any("skill_version_insert", (
             uuid7_str(), int(new_id), VERSION_INITIAL,
             "从仓库技能复制到个人技能" if target_scope == "user" else "从个人技能复制到仓库技能",
@@ -250,7 +286,7 @@ def _announce_copy(skill_id: int, new_id: int, skill_name: str, payload: bytes,
 
 def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
                            user: dict) -> dict:
-    """把技能复制到目标 scope（幂等）。编排读源 → 写包 → 补元数据 → 缓存/审计。"""
+    """把技能复制到目标 scope（幂等）。编排查重 → 写包 → 补元数据 → 缓存/审计。"""
     from src.domains.mgmt.user.db import get_skill_by_id
     from src.domains.runtime.public import get_skill_storage
 
@@ -264,29 +300,30 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
         return _fail("", "missing_skill")
     if not target_owner:
         return _fail(skill_name, "no_owner")
-    # 并发同名复制：对象键带随机段（互不覆盖），归属行由唯一约束判重——只有一个请求
-    # 能写成功，失败方删掉自己那份对象后返回 conflict，因此不再需要进程内串行锁
-    # （锁字典只增不减反而泄漏，QA CS4-22）。
-    existing = _target_skill_id(skill_name, target_scope, target_owner, user)
-    if existing:
-        return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "exists"}
-    dst_key = _dst_key_for(target_scope, target_owner, skill_name)
-    storage = get_skill_storage()
-    if storage is None:
-        return _fail(skill_name, "storage_disabled")
-    # 只有官方技能允许回落本地快照（官方包由场景同步写到 .grape/skills，没有对象键）
-    allow_snapshot = str(row.get("scope") or "") == "official"
-    payload = _read_source_payload(int(skill_id), row, storage, allow_snapshot=allow_snapshot)
-    if not payload:
-        return _fail(skill_name, "source_object_missing")
-    new_id, reason = _write_package(
-        int(skill_id), row, skill_name, payload, dst_key,
-        target_scope, target_owner, user, storage)
-    if not new_id:
-        return _fail(skill_name, reason)
-    _write_skill_detail(new_id, payload, target_scope, user)
-    _announce_copy(int(skill_id), new_id, skill_name, payload, dst_key,
-                   target_scope, target_owner, user)
+
+    # 对象键是确定性键（skill_key 不消费 rand8），因此「查重 + 写入」必须串行：
+    # 进程内按同名加锁，跨进程由唯一约束 + 回滚前确认键无主兜底（见 _rollback_object）。
+    with _copy_lock(f"{target_scope}|{target_owner}|{skill_name}"):
+        existing = _target_skill_id(skill_name, target_scope, target_owner, user)
+        if existing:
+            return {"skill_id": existing, "skill_name": skill_name, "scope": target_scope,
+                    "copied": False, "reason": "exists"}
+        dst_key = _dst_key_for(target_scope, target_owner, skill_name)
+        storage = get_skill_storage()
+        if storage is None:
+            return _fail(skill_name, "storage_disabled")
+        # 只有官方技能允许回落本地快照（官方包由场景同步写到 .grape/skills，没有对象键）
+        allow_snapshot = str(row.get("scope") or "") == "official"
+        payload = _read_source_payload(int(skill_id), row, storage, allow_snapshot=allow_snapshot)
+        if not payload:
+            return _fail(skill_name, "source_object_missing")
+        new_id, reason = _write_package(
+            int(skill_id), row, skill_name, payload, dst_key,
+            target_scope, target_owner, user, storage)
+        if not new_id:
+            return _fail(skill_name, reason)
+        _write_skill_detail(new_id, payload, target_scope, user)
+        _announce_copy(int(skill_id), new_id, skill_name, payload, dst_key,
+                       target_scope, target_owner, user)
     return {"skill_id": new_id, "skill_name": skill_name, "scope": target_scope,
             "copied": True, "reason": ""}

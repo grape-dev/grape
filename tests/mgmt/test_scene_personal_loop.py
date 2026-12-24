@@ -271,11 +271,27 @@ class SkillPackageTest(unittest.TestCase):
 
 
 class CopyConcurrencyTest(unittest.TestCase):
-    """CS7-10 / CS4-22：并发同名复制靠「随机对象键 + 唯一约束」收敛。
+    """CS7-10 / CS4-22：同名复制靠「进程内同名锁 + 回滚前确认键无主」防误删。
 
-    不变量：只有一个请求写成功；失败方只删自己写的那份对象（不会误删并发方）；
-    对象键互不相同，因此也不需要进程内串行锁（锁字典只增不减会泄漏）。
+    不变量：
+    - 并发同名只有一个请求真正写入（另一个命中 exists）；
+    - 锁条目用完即清理，不会随复制次数累积（锁字典泄漏已修）；
+    - 回滚只在目标作用域里仍没有同名行时才删对象。
     """
+
+    @staticmethod
+    def _fake_storage(saves, deletes):
+        class _S:
+            def save_bytes(self, key, payload):
+                saves.append(key)
+
+            def read_bytes(self, key):
+                return b""
+
+            def delete_object(self, key):
+                deletes.append(key)
+
+        return _S()
 
     def test_concurrent_copy_creates_one_skill(self):
         import threading as _th
@@ -286,17 +302,6 @@ class CopyConcurrencyTest(unittest.TestCase):
                "description": "d", "category_id": 3}
         created = []
         lock = _th.Lock()
-        saves, deletes = [], []
-
-        class _S:
-            def save_bytes(self, key, payload):
-                saves.append((_th.current_thread().name, key))
-
-            def read_bytes(self, key):
-                return b""
-
-            def delete_object(self, key):
-                deletes.append((_th.current_thread().name, key))
 
         def _upsert(scope, owner, name, *_a, **_kw):
             with lock:
@@ -309,9 +314,11 @@ class CopyConcurrencyTest(unittest.TestCase):
             with lock:
                 return 108 if created else 0
 
+        saves, deletes = [], []
         with mock.patch.object(sp, "find_personal_skill", side_effect=_find), \
                 mock.patch("src.domains.mgmt.user.db.get_skill_by_id", return_value=dict(row)), \
-                mock.patch("src.domains.runtime.public.get_skill_storage", return_value=_S()), \
+                mock.patch("src.domains.runtime.public.get_skill_storage",
+                           return_value=self._fake_storage(saves, deletes)), \
                 mock.patch.object(sp, "_read_source_payload", return_value=b"zipbytes"), \
                 mock.patch("src.domains.mgmt.user.db.upsert_skill_obs", side_effect=_upsert), \
                 mock.patch.object(sp, "_write_skill_detail"), \
@@ -332,15 +339,29 @@ class CopyConcurrencyTest(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(len(created), 1, "同名复制只能写一次归属行")
         self.assertEqual(sorted(r["copied"] for r in results), [False, True])
-        keys = [k for _t, k in saves]
-        self.assertEqual(len(set(keys)), len(keys), "对象键必须唯一，避免互相覆盖")
-        # 每个被删除的对象，必须由同一个线程自己写出来（回滚只删己方）
-        saved_by = {}
-        for tname, key in saves:
-            saved_by.setdefault(tname, set()).add(key)
-        for tname, key in deletes:
-            self.assertIn(key, saved_by.get(tname, set()), "不得删除其它请求写入的对象")
-        self.assertEqual(len(saves) - len(deletes), 1, "最终只保留获胜方的对象")
+        self.assertEqual(deletes, [], "命中 exists 的分支不应删除对象")
+        self.assertEqual(sp._LOCKS, {}, "锁条目用后必须清理（不留累积）")
+
+    def test_rollback_keeps_object_when_row_exists(self):
+        """回滚前发现目标作用域已有同名行 → 保留对象（并发方/既有技能正在用这个键）。"""
+        import src.domains.mgmt.skill_personal as sp
+
+        saves, deletes = [], []
+        storage = self._fake_storage(saves, deletes)
+        with mock.patch.object(sp, "_target_skill_id", return_value=108):
+            sp._rollback_object(storage, "skills/custom/u/rg/rg.zip", skill_name="rg",
+                                target_scope="user", target_owner="u", user={"id": "u"})
+        self.assertEqual(deletes, [], "有主时不得删除确定性键上的对象")
+
+    def test_rollback_deletes_when_unclaimed(self):
+        import src.domains.mgmt.skill_personal as sp
+
+        saves, deletes = [], []
+        storage = self._fake_storage(saves, deletes)
+        with mock.patch.object(sp, "_target_skill_id", return_value=0):
+            sp._rollback_object(storage, "skills/custom/u/rg/rg.zip", skill_name="rg",
+                                target_scope="user", target_owner="u", user={"id": "u"})
+        self.assertEqual(deletes, ["skills/custom/u/rg/rg.zip"], "无主时清掉孤儿包")
 
 
 class AuditEventTypesTest(unittest.TestCase):
