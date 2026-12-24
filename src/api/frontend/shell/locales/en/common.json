@@ -138,5 +138,7 @@
   "host_status_credential_denied": "This project's push credential has no write permission; re-authorize or add the account back as a collaborator",
   "host_status_credential_denied_compact": "No write permission",
   "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable",
-  "invalid_scene_param": "Loop parameters missing; returned to Loop list"
+  "invalid_scene_param": "Loop parameters missing; returned to Loop list",
+  "help_aria": "Help: {title}",
+  "help_empty": "No description yet (add it under _fields in the config file)"
 }

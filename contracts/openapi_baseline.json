@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 513,
-  "min_endpoint_count": 461,
+  "endpoint_count": 517,
+  "min_endpoint_count": 465,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync PR#4478 onto dev e260c6bee3: worker-pull queue, provider/credential governance, A13 traces/profiles, A14 contract, B2 env config, C3 audit, devbox chain",
-  "source_commit": "unknown"
+  "change_reason": "merge gitcode/dev into dev-cdd-protal 20261224",
+  "source_commit": "0b5904898"
 }

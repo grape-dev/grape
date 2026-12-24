@@ -156,7 +156,8 @@
     "action_ok": "操作已完成",
     "action_still_missing": "已提交，但缺失项仍在，请用仓库管理员的账号重新托管",
     "action_failed": "操作未完成，请稍后重试",
-    "half_hosted_hint": "该仓库凭据未补全，点击前往设置页「仓库接入」"
+    "half_hosted_hint": "该仓库凭据未补全，点击前往设置页「仓库接入」",
+    "llm_tab": "LLM 凭据"
   },
   "scene": {
     "select_first": "请选择一个 Loop",

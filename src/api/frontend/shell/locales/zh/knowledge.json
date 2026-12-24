@@ -144,5 +144,22 @@
   "ref_failed_refresh": "操作失败，正在刷新最新状态",
   "refresh_failed": "刷新失败，请手动刷新页面",
   "save_timeout": "保存超时，请刷新页面确认最新状态",
-  "create_timeout": "创建超时，请刷新页面确认是否创建成功"
+  "create_timeout": "创建超时，请刷新页面确认是否创建成功",
+  "pager": {
+    "nav": "分页",
+    "total": "总条数：",
+    "size": "每页显示条数",
+    "prev": "上一页",
+    "next": "下一页",
+    "goto": "跳至",
+    "goto_page": "跳至页码",
+    "unit": "页"
+  },
+  "agent_all": "全部 Agent",
+  "agent_desc_vod": "需求分析、拆解 Issue、规划开发路径",
+  "agent_desc_issue": "需求拆解、任务规划、Issue 管理",
+  "agent_desc_coding": "代码实现、修复缺陷、创建 PR",
+  "agent_desc_qa": "代码审查、测试验证、质量把关",
+  "agent_desc_sre": "部署发布、监控告警、运维排障",
+  "agent_desc_chat": "对话交互、知识沉淀、流程控制"
 }

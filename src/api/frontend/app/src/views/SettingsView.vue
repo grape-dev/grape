@@ -3,7 +3,7 @@
     <!-- B4：子 Tab 栏（仓库接入 / LLM 凭据——仓库级沙箱平台模型凭据；#settings/llm 深链） -->
     <div class="stabs sv__subtabs">
       <a :class="{ ac: curTab === 'gitcode' }" @click="curTab = 'gitcode'">{{ t('settings.host.title') }}</a>
-      <a :class="{ ac: curTab === 'llm' }" @click="curTab = 'llm'">LLM 凭据</a>
+      <a :class="{ ac: curTab === 'llm' }" @click="curTab = 'llm'">{{ t('settings.host.llm_tab') }}</a>
     </div>
     <!-- llm 子页签 -->
     <div v-if="curTab === 'llm'" class="cd">

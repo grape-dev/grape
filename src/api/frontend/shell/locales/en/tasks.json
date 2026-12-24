@@ -224,7 +224,17 @@
     "empty": "Not dispatched yet",
     "no_records": "No dispatch records",
     "personal_hint": "Personal workspace has no organization dispatches",
-    "sre_failed": "SRE node state {state}; the parent close-out is unaffected"
+    "sre_failed": "SRE node state {state}; the parent close-out is unaffected",
+    "status_planning": "Planning",
+    "status_dispatching": "Dispatching",
+    "status_running": "Running",
+    "status_completed": "Completed",
+    "status_partial_failed": "Partially failed",
+    "status_failed": "Failed",
+    "status_needs_review": "Pending review",
+    "status_cancelled": "Cancelled",
+    "status_pending": "Pending dispatch",
+    "status_creating": "Creating"
   },
   "retry_badge": "Redispatched",
   "stalled_badge": "Stall trace",

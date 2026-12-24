@@ -48,14 +48,16 @@
   "progress_failed": "❌ {{msg}}",
   "host_warning": "⚠️ Important: Go to GitCode repository settings → Member management, add the bot account (grape_bot) as a maintainer, then manually host the repository to complete the automation setup.",
   "cat": {
-    "Hello World 新手模板": "Hello World Starter",
-    "通用项目模板": "General Templates",
-    "移动开发项目模板": "Mobile Development Templates",
-    "云原生项目模板": "Cloud Native Templates",
-    "IaC项目模板": "IaC Templates",
-    "技能开发项目模板": "Skill Development Templates",
-    "AI应用项目模板": "AI Application Templates",
-    "内容创作项目模板": "Content Creation Templates"
+    "Hello World 新手模板": "Hello World",
+    "通用项目模板": "General",
+    "移动开发项目模板": "Mobile Apps",
+    "云原生项目模板": "Cloud Native",
+    "云原生开发": "Cloud Native",
+    "IaC项目模板": "IaC",
+    "IaC 开发": "IaC",
+    "技能开发项目模板": "Skills",
+    "AI应用项目模板": "AI Apps",
+    "内容创作项目模板": "Content"
   },
   "gallery_title": "TEMPLATE GALLERY",
   "fork_one_click": "One-click fork",
@@ -139,5 +141,7 @@
   "readme_loading": "Loading...",
   "section_pipeline": "💡 Pipeline preview ({id})",
   "view_source": "View source ↗",
-  "template_desc": "Template description"
+  "template_desc": "Template description",
+  "readme_empty": "No documentation for this template",
+  "readme_failed": "Failed to load documentation"
 }

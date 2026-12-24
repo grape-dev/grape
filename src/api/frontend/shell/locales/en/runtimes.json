@@ -11,7 +11,8 @@
   "scope": {
     "global": "Global",
     "repo": "Repo",
-    "user": "Personal"
+    "user": "Personal",
+    "local": "Local"
   },
   "health": {
     "online": "Online",
@@ -392,6 +393,7 @@
   "fgrp_range": "Range",
   "fgrp_type": "Engine",
   "fgrp_scope": "Owner",
+  "filter_label": "Filter",
   "rt_range_all": "All",
   "rt_range_repo": "Repo",
   "rt_range_user": "Personal",
@@ -445,5 +447,9 @@
     "max_sandboxes": "Concurrent sandbox limit",
     "max_sandboxes_ph": "1-20",
     "max_sandboxes_desc": "Max simultaneously live sandbox instances for this credential (default 10, range 1-20); the runtime pool scales and reclaims against this cap"
-  }
+  },
+  "clear": "Clear",
+  "health_score": "Health score",
+  "health_lost": " · offline",
+  "health_failures": "{{n}} consecutive failures"
 }

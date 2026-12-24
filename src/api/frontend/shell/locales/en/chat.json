@@ -290,6 +290,9 @@
   "file_unnamed": "file",
   "analyze_files_prompt": "Please analyze these files",
   "analyze_images_prompt": "Please analyze these images",
+"direct": "Direct",
+  "request_failed": "Request failed",
+  "image_fallback": "Image",
   "chat_unavailable_guide": "Chat is unavailable. If this is an Issue task awaiting clarification, reply in the task conversation or continue from the [Task Center](#tasks).",
   "chat_unavailable_guide_issue_label": "Issue #{{number}}",
   "clarified_sent": "Sent as a clarification reply; the Issue has resumed processing."

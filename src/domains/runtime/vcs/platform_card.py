@@ -73,6 +73,10 @@ class PlatformCard:
     bot_username: str = ""
     user_images_base: str = ""
     download_base: str = ""
+    # Web/API 协议（http/https）；空=按 api_base/download_base 派生（保留旧行为）。
+    scheme: str = ""
+    # PR/MR 网页路径段（如 merge_requests / pulls / -/merge_requests）；空按方言派生。
+    pr_web_path: str = ""
     ca_bundle: str = ""
     # =存量 github 语义；bare_ref=裸分支名——gitcode 实弹实测：owner:ref 形态返回空
     # 列表、裸 ref 命中，gitee v5 同家族口径）。发错形态=服务端过滤成空→branch_guard
@@ -132,6 +136,7 @@ class PlatformCard:
         return f"USER_{self.provider.upper()}_TOKEN"
 
 
+
 class PlatformCardError(ValueError):
     pass
 
@@ -175,6 +180,108 @@ def _validate_host(provider: str, host: str) -> None:
         raise PlatformCardError(f"{provider}: host 非法: {host!r}（应为裸主机名，可带端口）")
 
 
+def _is_private_host(host: str) -> bool:
+    import ipaddress as _ip
+    raw = str(host or "").strip().rstrip(".")
+    if not raw:
+        return False
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1:raw.index("]")]
+    elif raw.count(":") == 1:
+        raw = raw.split(":", 1)[0]
+    try:
+        ip = _ip.ip_address(raw)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        pass
+    low = raw.lower()
+    if low == "localhost":
+        return True
+    if "." not in low:
+        if re.fullmatch(r"(?:0x)?[0-9a-f]+", low):
+            return False
+        return True
+    return low.endswith((".local", ".internal", ".corp", ".lan", ".home", ".intranet"))
+
+
+def _scheme_of(url: str) -> str:
+    import urllib.parse as _up
+    try:
+        return (_up.urlsplit(url or "").scheme or "").lower()
+    except Exception:
+        return ""
+
+
+def _default_pr_web_path(provider: str, dialect: str) -> str:
+    """缺失 pr_web_path 时的兼容缺省：GitLab 用方言，其余沿用 provider 模块能力位。"""
+    if str(dialect or "").lower() == "gitlab":
+        return "-/merge_requests"
+    try:
+        from src.domains.runtime.vcs.providers import _MODULES
+        module = _MODULES.get(str(provider or ""))
+        path = str(getattr(module, "PR_WEB_PATH", "") or "").strip().strip("/")
+    except (ImportError, AttributeError, TypeError):
+        path = ""
+    return path or "pull"
+
+
+def _hostname_only(value: str) -> str:
+    import urllib.parse as _up
+
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = _up.urlsplit(raw if "://" in raw else f"//{raw}")
+        return (parsed.hostname or "").lower()
+    except (ValueError, TypeError):
+        return ""
+
+
+def _host_port_parts(value: str) -> tuple[str, "int | None", "int | None"]:
+    """返回 (hostname, 显式端口, scheme 默认端口)。"""
+    import urllib.parse as _up
+
+    raw = str(value or "").strip()
+    if not raw:
+        return "", None, None
+    try:
+        if "://" in raw:
+            parsed = _up.urlsplit(raw)
+            scheme = (parsed.scheme or "").lower()
+        else:
+            parsed = _up.urlsplit(f"//{raw}")
+            scheme = ""
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return host, port, default_port
+    except Exception:
+        return "", None, None
+
+
+def _endpoint_host_mismatch(host: str, endpoint_url: str) -> bool:
+    """自定义平台: 端点与卡片 host 的主机/端口是否不一致（HTTP 端点强校验）。"""
+    card_host, card_port, _ = _host_port_parts(host)
+    ep_host, ep_port, ep_default = _host_port_parts(endpoint_url)
+    if not card_host or not ep_host:
+        return False
+    if card_host != ep_host:
+        return True
+    effective_ep = ep_port if ep_port is not None else ep_default
+    if card_port is None:
+        return ep_port is not None and ep_default is not None and ep_port != ep_default
+    return effective_ep != card_port
+
+
+
+
+
+def scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
+    s = _scheme_of(api_base) or _scheme_of(download_base)
+    return s if s in ("http", "https") else "https"
+
+
 def _validate_instance_url(provider: str, name: str, url: str, *, required: bool) -> None:
     if not url:
         if required:
@@ -185,10 +292,13 @@ def _validate_instance_url(provider: str, name: str, url: str, *, required: bool
         parts = _up.urlsplit(url)
     except Exception:
         raise PlatformCardError(f"{provider}: {name} 非法: {url!r}")
-    if parts.scheme != "https":
-        raise PlatformCardError(f"{provider}: {name} 必须使用 https: {url!r}")
+    if parts.scheme not in ("http", "https"):
+        raise PlatformCardError(f"{provider}: {name} 必须使用 http/https: {url!r}")
     if not parts.hostname:
         raise PlatformCardError(f"{provider}: {name} 缺少主机名: {url!r}")
+    if parts.scheme == "http" and not _is_private_host(parts.hostname):
+        raise PlatformCardError(
+            f"{provider}: {name} 使用 http 时主机必须为私网/本机地址: {url!r}")
     if parts.username or parts.password or "@" in parts.netloc:
         raise PlatformCardError(f"{provider}: {name} 不得内嵌凭据: {url!r}")
     if parts.query or parts.fragment:
@@ -531,15 +641,50 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(f"{provider}: dialect 必须是 {'/'.join(_VALID_DIALECTS)}，得到 {dialect!r}")
     host = str(raw.get("host") or "").strip()
     _validate_host(provider, host)
+    raw_scheme = str(raw.get("scheme") or "").strip().lower()
+    if raw_scheme and raw_scheme not in ("http", "https"):
+        raise PlatformCardError(f"{provider}: scheme 必须是 http/https，得到 {raw.get('scheme')!r}")
+    if raw_scheme == "http" and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: scheme 为 http 时 host 必须为私网/本机地址: {host!r}")
+    explicit_api_base = str(raw.get("api_base") or "").strip()
+    explicit_download_base = str(raw.get("download_base") or "").strip()
+    url_scheme = (raw_scheme
+                  or scheme_from_endpoints(explicit_api_base, explicit_download_base))
     webhook_path = str(raw.get("webhook_path") or f"/webhook/{provider}")
     if not webhook_path.startswith("/webhook/") or len(webhook_path) <= len("/webhook/"):
         raise PlatformCardError(f"{provider}: webhook_path 必须形如 /webhook/<name>: {webhook_path!r}")
-    api_base = str(raw.get("api_base") or _dialect_default(dialect, "api_base", host)
-                   or f"https://{host}").strip().rstrip("/")
+    api_base = str(raw.get("api_base")
+                   or _scheme_default(_dialect_default(dialect, "api_base", host), url_scheme)
+                   or f"{url_scheme}://{host}").strip().rstrip("/")
     _validate_instance_url(provider, "api_base", api_base, required=True)
-    download_base = str(raw.get("download_base") or _dialect_default(dialect, "download_base", host)
+    download_base = str(raw.get("download_base")
+                        or _scheme_default(_dialect_default(dialect, "download_base", host),
+                                           url_scheme)
                         or "").strip().rstrip("/")
     _validate_instance_url(provider, "download_base", download_base, required=False)
+    if "http" in (_scheme_of(api_base), _scheme_of(download_base)) \
+            and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
+    if provider not in _DEFAULT_CARDS_RAW:
+        for field_name, field_url in (("api_base", api_base),
+                                      ("download_base", download_base)):
+            if not field_url or not _endpoint_host_mismatch(host, field_url):
+                continue
+            endpoint_host, _, _ = _host_port_parts(field_url)
+            if _scheme_of(field_url) == "http":
+                # HTTP 明文边界必须同主机同端口，避免 Web 指 A、API 指 B。
+                raise PlatformCardError(
+                    f"{provider}: {field_name} 与 card host 不一致"
+                    f"（http 端点必须同主机同端口）: host={host!r} "
+                    f"endpoint_host={endpoint_host!r}")
+            # HTTPS 反向代理/CDN 分域显式允许，仅记录告警（策略见 docs/issue-7910/spec.md）。
+            log.warning(
+                "platform card %s: %s host %r differs from card host %r",
+                provider, field_name, endpoint_host, _hostname_only(host))
+    # PAT/凭证创建页跟随最终端点实际协议（没有显式 scheme 时也要继承 api_base=http）。
+    url_scheme = scheme_from_endpoints(api_base, download_base)
     api_auth = (raw.get("api_auth") or _dialect_default(dialect, "api_auth", host)
                 or ("query_token" if dialect == "github" else "bearer_header"))
     if api_auth not in _VALID_API_AUTH:
@@ -600,12 +745,17 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     git_tree_family = str(raw.get("git_tree_family") or "v5")
     if git_tree_family not in ("github_api", "v5"):
         raise PlatformCardError(f"{provider}: git_tree_family 必须是 github_api/v5: {git_tree_family!r}")
+    pr_web_path = str(raw.get("pr_web_path") or "").strip().strip("/")
+    if not pr_web_path:
+        pr_web_path = _default_pr_web_path(provider, dialect)
     _res_built = _build_resources(provider, raw)
     return PlatformCard(
         provider=provider,
         name=str(raw.get("name") or provider.capitalize()),
         dialect=dialect,
         host=host,
+        scheme=url_scheme,
+        pr_web_path=pr_web_path,
         webhook_path=webhook_path,
         event_header=str(raw.get("event_header")
                          or _dialect_default(dialect, "event_header", host)
@@ -662,8 +812,9 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         # /-/user_settings/personal_access_tokens（旧路由移除后是 404），gitcode/gitee 仍是
         # /profile/...，所以不能一个模板套所有方言。
         pat_create_url=str(raw.get("pat_create_url")
-                           or _dialect_default(dialect, "pat_create_url", host)
-                           or f"https://{host}/profile/personal_access_tokens"),
+                           or _scheme_default(
+                               _dialect_default(dialect, "pat_create_url", host), url_scheme)
+                           or f"{url_scheme}://{host}/profile/personal_access_tokens"),
         brand_color=_build_brand_color(provider, raw),
         legacy_token_symbol=str(raw.get("legacy_token_symbol") or "").strip(),
         resources=_res_built,
@@ -695,9 +846,23 @@ _DIALECT_DEFAULTS: dict[str, dict] = {
 }
 
 
+def _scheme_default(value: str, scheme: str) -> str:
+    if value.startswith("https://") and scheme in ("http", "https"):
+        return f"{scheme}://{value[len('https://'):]}"
+    return value
+
+
 def _dialect_default(dialect: str, key: str, host: str) -> str:
     tpl = str((_DIALECT_DEFAULTS.get(dialect) or {}).get(key) or "")
     return tpl.replace("{host}", host) if tpl else ""
+
+
+def default_pat_create_url(dialect: str, host: str, scheme: str = "https") -> str:
+    """平台未显式配置 pat_create_url 时按方言/协议派生，不写死 provider。"""
+    tpl = _dialect_default(str(dialect or ""), "pat_create_url", str(host or ""))
+    if not tpl and host:
+        tpl = f"https://{host}/profile/personal_access_tokens"
+    return _scheme_default(tpl, scheme if scheme in ("http", "https") else "https")
 
 
 _DEFAULT_CARDS_RAW: dict[str, dict] = {
@@ -880,7 +1045,7 @@ _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated
 # 提供（避免第二份投影漂移）；此常量只作为静态锚点，供
 # tests/runtime/test_platform_config_keys_accepted.py 校验两侧清单不漂移。
 _PLATFORM_CARD_COLUMNS = (
-    "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
+"provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
