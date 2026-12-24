@@ -25,6 +25,22 @@ _DEGRADED_REASON_CODES = (
     DEGRADED_REASON_BRANCHES_ANALYZED_EMPTY,
 )
 
+ENGINE_ERROR_MISSING = "engine_missing"
+ENGINE_ERROR_INDEX_MISSING = "engine_index_missing"
+ENGINE_ERROR_PROBE_FAILED = "engine_probe_failed"
+ENGINE_ERROR_HINTS = {
+    ENGINE_ERROR_MISSING: (
+        "codegraph 未安装：请安装 codegraph（见 scripts/install-codegraph.sh 或 "
+        "npm 包 @colbymchenry/codegraph），安装后下次刷新会重建完整基线。"
+    ),
+    ENGINE_ERROR_INDEX_MISSING: (
+        "codegraph 已安装但仓库未建立索引：请在仓库执行 `codegraph init` 后刷新基线。"
+    ),
+    ENGINE_ERROR_PROBE_FAILED: (
+        "codegraph 引擎探测失败：请检查运行环境中的 codegraph 可执行文件与 --version 输出。"
+    ),
+}
+
 
 def _degraded_reason_entry(code: str, stage: str, message: str) -> dict:
     """Issue #3439：归一化单条降级原因 → {code, stage, message}。
@@ -59,7 +75,11 @@ _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
 _GRAPH_VERSION = 2
-_CODEGRAPH_UNINDEXED_MARKERS = ("no files indexed", "run codegraph index", "no relevant code found")
+_CODEGRAPH_UNINDEXED_MARKERS = (
+    "no files indexed", "run codegraph index", "no relevant code found",
+    "run codegraph init", "run `codegraph init`", "no symbols indexed",
+    "index not found", "not indexed", "index is empty",
+)
 
 # Issue #6078：Markdown 轻量索引（文档型仓库基线）。
 # 仅抽取标题层级 / 章节锚点 / 文件间链接，不做全文语义检索，成本可控。
@@ -611,6 +631,75 @@ def _probe_codegraph_version() -> tuple[str, str]:
     return _sanitize_engine_version(out), ""
 
 
+def _engine_error_from_probe(version: str) -> str:
+    if version:
+        return ""
+    if not _codegraph_available():
+        return ENGINE_ERROR_MISSING
+    return ENGINE_ERROR_PROBE_FAILED
+
+
+_ENGINE_EXCEPTION_MARKERS = ("errno", "no such file or directory", "filenotfounderror", "traceback")
+
+
+def _clean_engine_detail(detail: str, code: str) -> str:
+    text = str(detail or "").strip()
+    low = text.lower()
+    if code == ENGINE_ERROR_MISSING or any(m in low for m in _ENGINE_EXCEPTION_MARKERS):
+        return "codegraph executable not found on PATH (install: scripts/install-codegraph.sh)"
+    if code == ENGINE_ERROR_PROBE_FAILED and not text:
+        return "codegraph --version probe failed"
+    return text
+
+
+def _apply_engine_error(meta: dict, code: str) -> None:
+    meta["engine_error_code"] = code or ""
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code or "", "")
+
+
+def _derive_engine_error_code(meta: dict, version: str) -> str:
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict):
+        code = str(reason.get("code") or "").strip()
+        detail = str(reason.get("detail") or "")
+    else:
+        code = str(reason or "").strip()
+        detail = ""
+    if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+        derived = _derive_degraded_reason(meta) if meta.get("degraded") else {}
+        code = str(derived.get("code") or code)
+        detail = f"{detail} {derived.get('detail') or ''}".strip()
+        if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+            return ""
+    if version:
+        return ENGINE_ERROR_INDEX_MISSING
+    text = f"{detail} {meta.get('note') or ''}".lower()
+    if any(m in text for m in ("timeout", "exited with code", "traceback", "probe failed")):
+        return ENGINE_ERROR_PROBE_FAILED
+    return ENGINE_ERROR_MISSING
+
+
+def normalize_project_info_meta(meta: dict) -> dict:
+    """读取侧统一归一：净化 engine_version 并为旧基线派生结构化引擎原因。"""
+    if not isinstance(meta, dict) or not meta:
+        return meta
+    version = _sanitize_engine_version(str(meta.get("engine_version") or ""))
+    meta["engine_version"] = version
+    code = str(meta.get("engine_error_code") or "")
+    if not code and bool(meta.get("degraded")):
+        code = _derive_engine_error_code(meta, version)
+    meta["engine_error_code"] = code
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code, "") if code else ""
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict) and reason.get("detail"):
+        cleaned = _clean_engine_detail(str(reason.get("detail") or ""), code)
+        if cleaned != reason.get("detail"):
+            reason = dict(reason)
+            reason["detail"] = cleaned
+            meta["degraded_reason"] = reason
+    return meta
+
+
 # 降级态推荐的替代取数指令，供消费方在 codegraph/索引不可用时自行替换占位符后执行。
 _DEGRADED_FALLBACK_COMMANDS = [
     {"source": "git-tree",
@@ -791,8 +880,6 @@ def normalize_project_info_response(files: dict, meta: dict) -> tuple[dict, dict
             "fallback": [],
             "sections_available": _sections_available({}, {}),
         }
-    raw_version = (meta.get("engine_version") or "").strip()
-    meta["engine_version"] = _sanitize_engine_version(raw_version)
     meta["degraded"] = bool(meta.get("degraded"))
     if meta["degraded"]:
         reason = meta.get("degraded_reason")
@@ -818,6 +905,7 @@ def normalize_project_info_response(files: dict, meta: dict) -> tuple[dict, dict
     if (not isinstance(stored, dict) or not stored
             or (has_content and not any(stored.values()))):
         meta["sections_available"] = _sections_available_from_files(files)
+    normalize_project_info_meta(meta)
     if ".metadata.json" in files:
         files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
     return files, meta
@@ -1194,7 +1282,10 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     # 每次重算：旧基线里的 [Errno]/Traceback 文本不得因 truthy 而跳过，
     # 异常摘要只落在降级分支的 degraded_reason.detail。
     _engine_version, _engine_detail = _probe_codegraph_version()
+    _engine_error = _engine_error_from_probe(_engine_version)
+    _engine_detail = _clean_engine_detail(_engine_detail, _engine_error)
     meta["engine_version"] = _engine_version
+    _apply_engine_error(meta, _engine_error)
 
     # 获取 main HEAD sha（用于刷新判定）——Issue #2140 抽为 _fetch_latest_commit 复用；
     # None=探测失败（保留旧值，不据此判空仓）；''=API 确认无提交（空仓信号）；sha=有提交
@@ -1224,6 +1315,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["branches_analyzed"] = branches or ([default_branch] if default_branch else [])
         if default_branch:
             meta["default_branch"] = default_branch
+        _apply_engine_error(meta, "")
         meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
         _write_meta(repo_key, meta)
         _write_file(repo_key, _GRAPH_FILE,
@@ -1253,6 +1345,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
                 {"architecture": arch_md, "modules": modules_md, "key_files": key_files_md},
                 {"tech_stack": "N/A", "features": "N/A", "api": "N/A"}))
         meta["baseline_kind"] = "none"
+        _apply_engine_error(meta, _engine_error or ENGINE_ERROR_MISSING)
         _set_degraded_reasons(meta, [_degraded_reason_entry(
             DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph",
             "codegraph 不可用（未安装或不在 PATH），降级生成：基于 README + GitCode API"
@@ -1348,6 +1441,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["note"] = _docs_note(doc_index)
         meta["degraded_reason"] = {}
         meta["fallback"] = []
+        _apply_engine_error(meta, "")
         meta["doc_files_indexed"] = doc_index.get("doc_count", 0)
         meta["doc_headings_indexed"] = sum(len(d.get("headings", [])) for d in doc_index.get("docs", []))
         log.info(f"project-info: docs baseline for {repo_key} "
@@ -1356,6 +1450,11 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
         meta["note"] = "codegraph index missing (no files listed)"
+        _apply_engine_error(
+            meta,
+            ENGINE_ERROR_INDEX_MISSING if _engine_version
+            else (_engine_error or ENGINE_ERROR_PROBE_FAILED),
+        )
         _set_degraded_reasons(meta, [_degraded_reason_entry(
             DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph_index",
             "codegraph 索引缺失（no files listed），各节仅占位内容")])
@@ -1372,6 +1471,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["baseline_kind"] = "code"
         meta["degraded_reason"] = {}
         meta["fallback"] = []
+        _apply_engine_error(meta, "")
     meta["sections_available"] = _sections_available(
         {"architecture": arch, "modules": modules, "chains": chains,
          "background_jobs": bg, "error_handling": errh, "auth_security": auth,
