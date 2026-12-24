@@ -351,7 +351,9 @@ def _unavailable(task_id: str, original: str, reason: str,
                  probes: list | None = None) -> SessionTmpdirFallbackError:
     global _UNAVAILABLE_TOTAL
     _UNAVAILABLE_TOTAL += 1
-    exc = SessionTmpdirFallbackError(task_id, original, reason, probes)
+    # probes is keyword-only in the exception signature; passing it positionally
+    # breaks every real fallback-failure path with TypeError (issue #7146 REPRO).
+    exc = SessionTmpdirFallbackError(task_id, original, reason, probes=probes)
     log.error("session tmpdir unavailable: %s (issue #7146)", exc)
     return exc
 
