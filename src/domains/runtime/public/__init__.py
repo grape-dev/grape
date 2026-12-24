@@ -5105,8 +5105,8 @@ _ANY_QUERIES: dict[str, str] = {
     "rollup_task_timeout_counts": (
         "SELECT repo_key, COUNT(*) FROM agent_tasks"
         " WHERE completed_at >= ? AND completed_at < ?"
-        "   AND status='failed'"
-        "   AND (result_text LIKE ? OR errors LIKE ?)"
+        "   AND (status='timeout_failed'"
+        "        OR (status='failed' AND (result_text LIKE ? OR errors LIKE ?)))"
         "   AND repo_key IS NOT NULL AND repo_key != ''"
         " GROUP BY repo_key"),
     "rollup_task_timing_rows": (
@@ -10126,6 +10126,8 @@ def task_timeout_counts_by_repo_any(start_iso: str, end_iso: str, signature: str
     `signature` 是超时失败的特征串（如 `timed out after`），LIKE 通配符由本域拼装
     （`%sig%`，两侧都要求包含），调用方不构造 SQL 片段。空签名 → 空结果（`LIKE '%%'`
     会匹配全表，等于是把「超时失败」错算成「全部失败」，宁可不出数）。
+    终态 `status='timeout_failed'` 本身即超时口径，不受签名文案影响；`failed` 仍按
+    `signature` 匹配。
     """
     sig = (signature or "").strip()
     if not sig:
@@ -12321,6 +12323,18 @@ def local_engine_recognition_disabled() -> bool:
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     return bool(disable_recognize_local_engine())
 
+
+def wechat_installation_unbound(channel_type, config) -> bool:
+    """微信安装行是否仍是未完成扫码的占位符（bot_token 缺失或等于 app_id）。
+
+    连接循环与管理 API 共用同一判定（实现见 wechat.credentials）：
+    ``config`` 接受安装表里的原始 JSON 串或已解析的 dict。非微信行恒为 False。
+    """
+    from src.domains.runtime.im.adapters.wechat.credentials import (
+        installation_binding_incomplete as _impl,
+    )
+
+    return _impl(channel_type, config)
 def admin_bind_probe_sandbox(job_id: str, provider_id: str, template_id: str,
                              engines: list, now_iso: str) -> int:
     """Probe report only enriches template/engine; identity comes from sandbox-status."""

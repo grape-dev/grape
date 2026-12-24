@@ -12,7 +12,8 @@ from src.kernel.config import log
 from src.kernel.owner_db import db_pair
 
 
-def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = None) -> dict:
+def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = None,
+                      resume_stage: str = "") -> dict:
     """把 cancelled/failed 需求恢复到 processing 并按最后完成节点的 next 续派。
 
     两个入口共用：HTTP ``POST /api/issues/{id}/resume``（经 ``to_thread``）与 Issue
@@ -22,6 +23,7 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
     供 HTTP 入口映射 HTTPException（打点由入口层完成），评论入口只看 dispatch。
 
     ``issue_id`` 仅用于无 ``repo_key``/``issue_number`` 的历史单行（按主键恢复）。
+    ``resume_stage`` 非空且命中流水线节点时显式指定重派节点（failed 终态从失败节点恢复）。
     """
     db, db_lock = db_pair("runtime")
     affected = 0
@@ -65,7 +67,7 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
 
     _events = get_events(repo_key, issue_id=_issue_id, limit=50)
     _last_completed_agent = ""
-    for _e in reversed(_events):
+    for _e in _events:
         if _e.get("status") == "completed" and _e.get("agent_type"):
             _last_completed_agent = _e["agent_type"]
             break
@@ -75,7 +77,10 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
     _pipe_cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
     _nodes = (_pipe_cfg or {}).get("nodes", [])
     _resume_stage = ""
-    if _last_completed_agent:
+    _requested_stage = str(resume_stage or "").strip()
+    if _requested_stage and any(_n.get("id") == _requested_stage for _n in _nodes):
+        _resume_stage = _requested_stage
+    if not _resume_stage and _last_completed_agent:
         for _n in _nodes:
             if _n.get("id") == _last_completed_agent:
                 _resume_stage = _n.get("next", "")

@@ -20,10 +20,13 @@ FINISH_FAILED = "failed"
 #: provider 返回空内容（no content / no tool calls）：终态失败但可换 backend 或按
 #: checkpoint 续跑，与普通 ``failed`` 区分，避免整单判死并丢弃已完成的工具工作。
 FINISH_PROVIDER_EMPTY_RESPONSE = "provider_empty_response"
+#: 业务产出已形成但收尾写操作失败，保留完成语义但不计成功。
+FINISH_COMPLETED_WITH_ERRORS = "completed_with_errors"
 
 #: 全部终态取值（``failed`` 为普通失败兜底，其余为业务终态分类）。
 FINISH_REASONS = (
     FINISH_COMPLETED,
+    FINISH_COMPLETED_WITH_ERRORS,
     FINISH_TIMEOUT,
     FINISH_STALLED,
     FINISH_BLOCKED_PERMISSION,
@@ -49,6 +52,7 @@ __all__ = [
     "FINISH_CANCELLED",
     "FINISH_FAILED",
     "FINISH_PROVIDER_EMPTY_RESPONSE",
+    "FINISH_COMPLETED_WITH_ERRORS",
     "FINISH_REASONS",
     "RETRIABLE_FINISH_REASONS",
     "is_retriable_finish_reason",

@@ -808,3 +808,65 @@ class TestDeliveryAttribution:
         assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
         assert fi.get("message") == entry.get("message"), fi
         assert "超时" not in str(fi.get("message") or ""), fi
+
+
+# ===== Issue #6748：Gitee 字母数字 ident 的交付核实 =====
+
+GITEE_IDENT = "#IL2G9R"
+
+
+class TestGiteeAlnumIssueIdent:
+    """字母数字 ident 按平台原生形态解析与匹配，不再剥离数字（#IL2G9R ≠ 29）。"""
+
+    def _verify(self, issue_id=GITEE_IDENT):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        return verify_coding_delivery(REPO, issue_id, "coding", VERIFY_SKILL)
+
+    def test_issue_number_keeps_native_ident(self):
+        from src.domains.runtime.engine.delivery_verify import _issue_number_of
+        assert _issue_number_of(GITEE_IDENT) == "IL2G9R"
+        assert _issue_number_of("IL2G9R") == "IL2G9R"
+        assert _issue_number_of("#4440") == 4440, "纯数字编号仍为 int，零回归"
+
+    def test_delivered_via_issues_array(self, _vcs):
+        _vcs(REPO, prs=[{"number": 1, "issues": [{"number": "IL2G9R"}]}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [1]
+
+    def test_delivered_via_title(self, _vcs):
+        _vcs(REPO, prs=[{"number": 2, "title": "feat: fix #IL2G9R"}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [2]
+
+    def test_delivered_via_body(self, _vcs):
+        _vcs(REPO, prs=[{"number": 3, "title": "feat: fix", "body": "关联 #IL2G9R"}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [3]
+
+    def test_no_pr_reason_keeps_native_ident(self, _vcs):
+        _vcs(REPO, prs=[])
+        r = self._verify()
+        assert r["delivered"] is False and r["code"] == "no_linked_pr"
+        assert "Issue #IL2G9R" in r["reason"], "错误文案必须保留原始 ident"
+        assert "Issue #29" not in r["reason"], "不得出现剥离字母后的伪数字"
+
+    def test_fenced_ident_in_body_not_matched(self, _vcs):
+        _vcs(REPO, prs=[{"number": 4, "title": "feat: fix",
+                         "body": "```\n#IL2G9R\n```\n`#IL2G9R`"}])
+        r = self._verify()
+        assert r["delivered"] is False and r["code"] == "no_linked_pr"
+
+    def test_worker_path_gitee_ident_completes(self, _vcs, _worker_hooks):
+        """收尾链路（issue_id 取自 agent_tasks）对字母数字 ident 同样判交付。"""
+        _vcs(REPO, prs=[{"number": 5, "issues": [{"number": "IL2G9R"}]}])
+        _complete(issue_id=GITEE_IDENT, event_type="a2a_event")
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert _worker_hooks["advances"]
+
+    def test_worker_path_gitee_ident_no_pr_reports_ident(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[])
+        _complete(issue_id=GITEE_IDENT, event_type="a2a_event")
+        assert _task_row()[0] == "failed"
+        assert "Issue #IL2G9R" in (_event_row()[2] or "")
+        assert "Issue #29" not in (_event_row()[2] or "")

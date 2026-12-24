@@ -156,6 +156,11 @@ def _redispatch_self_loop_and_dedup_guards(state):
     # 命中且 event_seq 不同（跨 seq 重放）→ 拒绝重派并回显命中事件 seq（该评论
     # 已有首派事件，重复重派会再次送达同一 Agent 产生重复回执）；同 seq（本事件
     # 自身恢复）放行。无 cid / 非评论事件不拦截。
+    _redispatch_comment_dispatch_guards(state)
+    return False, None
+
+
+def _redispatch_comment_dispatch_guards(state):
     try:
         _evt_type_4088 = state.evt.get("event_type", "") or ""
         from src.domains.runtime.pipeline.event_pipeline import (
@@ -172,10 +177,10 @@ def _redispatch_self_loop_and_dedup_guards(state):
             if isinstance(_pl_4088, dict):
                 from src.kernel.repo_key import parse_repo_key as _prk4088
                 from src.kernel.outbound_ledger import extract_event_content_id as _xid4088
-                from src.domains.runtime.event_store import comment_dispatch_guard_allows_redispatch
                 _prov4088 = _prk4088(state.evt.get("repo_key", "") or "")[0]
                 _cid4088 = _xid4088(_prov4088, _pl_4088)
                 if _cid4088:
+                    from src.domains.runtime.event_store import comment_dispatch_guard_allows_redispatch
                     _gate4088 = comment_dispatch_guard_allows_redispatch(
                         state.evt.get("repo_key", "") or "",
                         state.evt.get("agent_type", "") or "", _cid4088, state.seq)
@@ -187,11 +192,56 @@ def _redispatch_self_loop_and_dedup_guards(state):
                             "message": f"重复评论派发：comment_id={_cid4088} 已有派发事件 "
                                        f"seq={_hit4088}，请改为重派该事件",
                             "idempotent": True, "idempotent_hit_seq": _hit4088})
+                    if _evt_type_4088 == "issue_comment":
+                        from src.domains.runtime.comment_dispatch_ledger import (
+                            canonical_issue_id as _canonical_issue_id,
+                            comment_dispatch_allows_redispatch,
+                            extract_source_comment_id)
+                        _gate_ledger = comment_dispatch_allows_redispatch(
+                            state.evt.get("repo_key", "") or "",
+                            _canonical_issue_id(state.evt.get("issue_id", "") or ""),
+                            state.evt.get("agent_type", "") or "", _cid4088, state.seq,
+                            source_comment_id=extract_source_comment_id(_pl_4088))
+                        if not _gate_ledger.get("allowed"):
+                            _hit_seq = int(_gate_ledger.get("hit_seq") or 0)
+                            _decision = str(_gate_ledger.get("decision") or "dispatched")
+                            _hit_txt = str(_hit_seq) if _hit_seq > 0 else "unknown"
+                            ev.log.info(f"[redispatch] seq={state.seq} blocked: "
+                                        f"comment_id={_cid4088} decision={_decision} "
+                                        f"hit_seq={_hit_txt} (comment dispatch ledger)")
+                            if _decision == "stale":
+                                _newer_cid = str(
+                                    _gate_ledger.get("newer_comment_id")
+                                    or _gate_ledger.get("stale_by_comment_id") or "")
+                                _message = (
+                                    f"旧件重派被拒绝：comment_id={_cid4088} 为同链旧件，"
+                                    f"已有更晚评论 comment_id={_newer_cid or 'unknown'}"
+                                    f"（已派发事件 seq={_hit_txt}）")
+                                _detail = {
+                                    "code": 409, "message": _message,
+                                    "idempotent": True,
+                                    "idempotent_hit_seq": _hit_seq,
+                                    "decision": "stale",
+                                    "newer_comment_id": _newer_cid,
+                                    "stale_by_comment_id": str(
+                                        _gate_ledger.get("stale_by_comment_id")
+                                        or _newer_cid),
+                                }
+                            else:
+                                _message = (
+                                    f"重复评论派发：comment_id={_cid4088} 已有派发事件 "
+                                    f"seq={_hit_txt}，请改为重派该事件")
+                                _detail = {
+                                    "code": 409, "message": _message,
+                                    "idempotent": True,
+                                    "idempotent_hit_seq": _hit_seq,
+                                    "decision": _decision,
+                                }
+                            raise ev.HTTPException(status_code=409, detail=_detail)
     except ev.HTTPException:
         raise
     except Exception as _e4088:
         ev.log.warning(f"[redispatch] comment dispatch guard check failed (allow-through): {_e4088}")
-    return False, None
 
 
 def _redispatch_prepare_replay_task(state):

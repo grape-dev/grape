@@ -93,15 +93,17 @@ def test_confirmable_statuses_single_source():
 def test_pending_review_status_untouched_without_extra_statuses():
     """不带 extra_statuses 时 pending_review 不在收敛集合里，status/completed_* 不动。
 
-    stage 仍由既有默认路径推进（``skip_stage_if_no_change`` 缺省 False），这条用例锁的是
-    status 侧不被误改；带 extra_statuses 的调用才要 stage 同步，见上一条用例。
+    无真实状态变更时 stage 同样不推进（``skip_stage_if_no_change`` 缺省 True），
+    这条用例锁的是 status/stage 两侧都不被误改；带 extra_statuses 的调用才要 stage
+    同步，见上一条用例。
     """
     from src.domains.runtime.issues_center import confirm_issue_done
     _seed()
     affected = confirm_issue_done(_REPO, _NUM, confirmed_by="issue_comment")
     assert affected == 0
     _st, _at, _reason, _stage = _row()
-    assert _st == "pending_review" and not _at and not _reason
+    assert _st == "pending_review" and _stage == "pending_review"
+    assert not _at and not _reason
 
 
 def test_processing_converges_on_main_path():

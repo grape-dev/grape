@@ -534,6 +534,29 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 **触发条件摘要**：同名 head 分支删除重建、首次推送、force-push（push `after` 非零且 ≠ 记录 sha）→ push 事件记录 tip，后续 `pulls get/files` 自动重解析；若自动路径未覆盖（如 provider 分支查询滞后且无 push 记录），调用 `pulls refresh`。
 
+### POST /api/git-repo/{owner}/{repo}/pulls/{number}/materialize
+
+**Issue #6807**：按被审 PR head.sha 整树物化到可写目录，不依赖任何工位 gitdir 可写，供 QA 复审免手工 `git archive`。
+
+**Query 参数**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `sha` | string | 否 | PR head sha；空 = 按 `pulls get` 当前 head 解析 |
+| `dir` | string | ✅ | 目标目录（服务端绝对路径，须在工作区/临时目录或 `GRAPE_MATERIALIZE_ROOTS` 内） |
+
+**返回（200）**：
+
+```json
+{"ok": true, "sha": "<requested head>", "dir": "<absolute target>", "files": 123,
+ "bytes": 456789, "content_digest": "<sha256 over path/mode/blob entries>",
+ "skipped": 0, "content_verified": true,
+ "measured_sha": "<git rev-parse HEAD>", "live_head_sha": "<current pulls head>",
+ "head_drift": false, "reason": ""}
+```
+
+每个落盘文件的内容按 git blob 对象 id 校验，必须等于树条目 sha；`content_verified` 表示全部条目都已落盘且无跳过（submodule/commit 条目计入 `skipped`）。未通过内容度量的树不视为成功（409）。`measured_sha` 是 `.git/HEAD` 的 rev-parse 元数据（该 HEAD 由服务端按被审 sha 写入），供消费侧读 ref，不作为完整性证据。`sha` 参数与实时 `pulls get` head 不一致时 `head_drift=true` 并回带 `live_head_sha`。目标目录已存在且非空、非本 sha 的历史物化 → 409（不覆盖）。CLI 形态：`grape git-repo pulls materialize --number <N> --sha <head.sha> --dir <path>`。
+
 ### PATCH /api/git-repo/{owner}/{repo}/pulls/{number}
 
 **入参 Body（JSON）**：`title` / `body`（会话 token 可写）；`labels` / `state` / `allow_cross_issue`（用户级字段，会话 token → 403）。

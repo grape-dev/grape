@@ -178,6 +178,19 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     建档由 `_sync_issue_fields` 的 ensure_row 保证（无卡片行建最小行）。
     scene_id 初始为空，由 Task Center set_issue_scene 或智能推荐写入。
     """
+    if stage == "done":
+        _num_guard = _issue_num_or_ident(issue_id)
+        _current_status = ""
+        if _num_guard:
+            try:
+                _row = rt.read_one_any("issue_status_by_repo_number", (repo_key, _num_guard))
+                _current_status = str((_row[0] if _row else "") or "").strip()
+            except Exception as _e:  # noqa: BLE001 - 读失败按非终态保守拒绝
+                log.warning(f"set_issue_stage: read status failed {repo_key}/{issue_id}: {_e}")
+        if _current_status not in ("completed", "cancelled"):
+            log.warning(f"set_issue_stage: refuse stage=done for {repo_key}/{issue_id}: "
+                        f"status={_current_status or 'empty'} not terminal")
+            return False
     # Phase C3：写 issue 单表（无卡片行则建档最小行）
     # Issue #3646：assignee 只在**显式传入**时写——A2A 推进路径（`set_issue_stage(rk, iid, next, next)`）
     # 只带角色不带责任人，原实现 `assignee or ""` 会把真实责任人一次推进就抹成空串，
@@ -186,7 +199,6 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     if assignee:
         _fields["assignee"] = assignee
     _sync_issue_fields(repo_key, issue_id, _fields, ensure_row=True, assignee=assignee)
-    from src.kernel.config import log
     log.info(f"IssueState: repo={repo_key} issue={issue_id} stage={stage} owner={owner_agent} assignee={assignee}")
 
     # Issue #85: stage 推进时同步 task.status（不覆盖 awaiting_input/completed/cancelled/pending_review）
@@ -202,6 +214,7 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
             rt.exec_any("issue_status_sync", (_task_status, repo_key, _issue_num))
         except Exception as _e:
             log.warning(f"set_issue_stage: sync task.status failed: {_e}")
+    return True
 
 
 def get_issue_owner(repo_key: str, issue_id: str) -> str:

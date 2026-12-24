@@ -43,6 +43,32 @@ def extract_related_issue_nums(text: str, strict: bool = False) -> list:
     return nums
 
 
+_REF_CANDIDATE_RE = re.compile(r"#([A-Za-z0-9]+)")
+
+
+def extract_related_issue_refs(text: str) -> list:
+    """关联编号全集：纯数字 → ``int``，平台大写 ident（gitee ``#IL2G9R``）→ ``str``。
+
+    与 ``extract_related_issue_nums`` 共用围栏/引用过滤（代码块内编号不算）；
+    ident 的字符域与长度判据统一走内核 ``issue_ident.normalize_issue_ident``，
+    本模块不复制第二套正则。返回保序去重，``0`` 占位号不计入。
+    """
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
+
+    cleaned = strip_nonsemantic_context(text or "")
+    if not cleaned:
+        return []
+    refs: list = []
+    for match in _REF_CANDIDATE_RE.finditer(cleaned):
+        norm = normalize_issue_ident(match.group(1))
+        if not norm or norm == "0":
+            continue
+        ref = native_issue_number(norm)
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
 def extract_declarative_issue_nums(text: str) -> list:
     """仅提取声明式关联 Issue 号（fixes/closes/修复/关联/关闭 #N）。
 
@@ -166,6 +192,66 @@ def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
         if match and int(match.group(1)) > 0:
             numbers.append(int(match.group(1)))
     return list(dict.fromkeys(numbers))
+
+
+def parse_inner_issue_refs(inner) -> list:
+    """``inner_issue_nums`` 的 ``int | str`` 形态（纯数字号 + 平台 ident）。
+
+    与 ``parse_inner_issue_nums`` 同源：``list[dict]`` 取 ``number``/``iid``，
+    ``list[int]`` 直接归一，``str`` 走 ``extract_related_issue_refs``。数字平台
+    结果与旧函数一致；gitee 编码串里的 ``#IL2G9R`` 保留为 str。
+    """
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
+
+    refs: list = []
+    if isinstance(inner, (list, tuple)):
+        for item in inner:
+            raw = item.get("number", item.get("iid")) if isinstance(item, dict) else item
+            norm = normalize_issue_ident(raw)
+            if not norm or norm == "0":
+                continue
+            ref = native_issue_number(norm)
+            if ref not in refs:
+                refs.append(ref)
+    elif isinstance(inner, str):
+        refs.extend(extract_related_issue_refs(inner))
+    return refs
+
+
+def extract_structured_pr_issue_refs(pr_detail: dict) -> list:
+    """PR 结构化字段的关联编号（``int | str``），不读标题/正文。
+
+    信号口径与 ``extract_structured_pr_issue_nums`` 一致：``issues``、
+    ``inner_issue_nums``、源分支 ``issue-N`` 取并集；gitee 的
+    ``issues[*].number`` 是字符串 ident 时保留原生形态，不强行 int 化。
+    """
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
+
+    refs: list = []
+    if not isinstance(pr_detail, dict):
+        return refs
+    linked = pr_detail.get("issues")
+    if isinstance(linked, list):
+        for item in linked:
+            raw = item.get("number") if isinstance(item, dict) else None
+            norm = normalize_issue_ident(raw)
+            if not norm or norm == "0":
+                continue
+            ref = native_issue_number(norm)
+            if ref not in refs:
+                refs.append(ref)
+    for ref in parse_inner_issue_refs(pr_detail.get("inner_issue_nums")):
+        if ref not in refs:
+            refs.append(ref)
+    branch = pr_detail.get("source_branch") or ""
+    if not branch and isinstance(pr_detail.get("head"), dict):
+        branch = (pr_detail.get("head") or {}).get("ref") or ""
+    match = _BRANCH_ISSUE_RE.search(str(branch))
+    if match:
+        ref = native_issue_number(match.group(1))
+        if ref not in refs:
+            refs.append(ref)
+    return refs
 
 
 def extract_pr_issue_nums(pr_detail: dict) -> list:

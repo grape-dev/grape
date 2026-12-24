@@ -157,9 +157,9 @@ Issue 对象字段：
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
 
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
+| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, skipped_events: SkippedEvent[], synced_by_fallback?, events_read_error?}` |
 
-| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, skipped_events: SkippedEvent[], synced_by_fallback?}` |
 | 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
 
 > **`body` / `task_description`（Issue #7048）**：`Issue` 字段新增 `body` 与 `task_description`，
@@ -185,6 +185,12 @@ Issue 对象字段：
 > （出参带 `synced_by_fallback: true`）；404 detail 含 `reason` 字段——
 > `reason=issue_not_found`（VCS 侧亦无此 Issue，可能已删除，属预期 404）与
 > `reason=internal_sync_missing`（VCS 无法核实且内部缺行，`suggestion` 提示稍后重试/检查 webhook 同步链路）。
+> **无需求卡片语义（Issue #7460）**：Issue 存在但平台无需求卡片行（VCS 侧存在的纯 VCS
+> Issue，或仅有事件无 `issue` 卡片行）时仍返回 200（VCS 投影/事件仍可读），并带顶层
+> `code: "not_requirement_card"` 与 `requirement_card: {exists: false, issue_number,
+> source: "vcs"|"ledger"}`，与 404 `issue_not_found`（不存在）、404 `internal_sync_missing`
+> （存在性无法核实/查询失败）三态可编程区分。
+>
 > Agent 侧降级指引：命中 `issue_not_found` 不再重试；命中 `internal_sync_missing` 可短暂重试一次，
 > 持续失败再走人工排查。
 
@@ -194,6 +200,10 @@ Issue 对象字段：
 > `grape git-repo issues get` 返回的 `id` 是 **GitCode 侧 id**，与平台内部 id **不可混用**——
 > 严禁把 `number` 或 GitCode 侧 `id` 传入 `--issue_id`（否则 404/403）。无 issue 卡片行（过渡期兜底）时
 > `issue_id` 为 null，此时用 `$GRAPE_ISSUE_ID`。
+
+> **`skipped_events`（Issue #7466）**：Issue 详情透出与指令留痕相关的 `event_skipped` 记录
+> （reason 含 `user_confirm_done`、`user_cancel`、`user_resume` 等），每项为
+> `{reason, event_type, detail, created_at}`，按时间升序；无记录时为 `[]`。
 
 > **顶层 `state` / `labels`（Issue #4092）**：出参与 `git-repo issues get` 同数据源、同口径原值
 > （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
@@ -244,15 +254,24 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（`grape_`/JWT/`tk_`）；`tk_` 限定其绑定仓库（跨仓库 → 403） |
 | Path | `{owner}` / `{repo}` / `{number}`（`5` 或 `#5` 均可，`#` 需 URL 编码 `%23`） |
-| 出参 | `{events: Event[], segments: 同 events, total: int, read_error?}` |
+| 出参 | 非空：`{events: Event[], segments: Event[], total: int}`；空事件流：`{events: [], segments: [], total: 0, events_count: 0, source: "ledger"\|"vcs"}`；无平台需求卡片时（空/非空均适用）另带 `code: "not_requirement_card"` 与 `requirement_card`；读失败：`{events: [], segments: [], total: 0, read_error: true}` |
 | segments[].output | `{actions, conclusion, artifacts, next_step, issue_summary}`（来自 events.structured_output，无则省略） |
 | segments[].logs | 执行消息列表（来自 events.agent_logs） |
-| 返回 | 200（含空列表 → segments=[]）；403（tk_ 跨仓库）；404 Issue 不存在；401 未认证 |
+| 返回 | 200（含空事件流）；403（tk_ 跨仓库）；404 Issue 不存在（`detail.error_code` 区分 `issue_not_found` / `internal_sync_missing`）；401 未认证 |
 
 > **total 一致性与 seq_source（Issue #4162）**：`total` 与 `issues detail.events_count` 同口径
 > 同源（本地 events 条目数，seq 升序）；`events[]`/`segments[]` 条目带 `seq_source: "live"`
 > ——seq 为本部署 events 表全局单调序号，与 `events list --seq` / `events detail` 精确互查
 > 同一事件。DB 聚合读失败经收窄重查仍失败时，响应携带 `read_error: true`（区分读失败与真 0 条）。
+
+> **空事件流、无需求卡片与不存在（Issue #6168 / #7460）**：Issue 存在但无事件时返回 200 空事件流
+> （`total=0`、`events_count=0`、`source=ledger|vcs`），调用方据此区分「无事件流」与
+> 「不存在」。events 响应无论空事件流或非空事件，只要平台无 `issue` 需求卡片行均另带
+> `code: "not_requirement_card"` 与 `requirement_card: {exists: false, issue_number,
+> source: "vcs"|"ledger"}`（与 `issues detail` 同口径；`source=vcs` 表示仅 VCS 侧存在，
+> `source=ledger` 表示仅有事件/兜底状态行无 `issue` 卡片行）。仅 VCS 侧明确无此 Issue 时
+> 返回 404 `error_code=issue_not_found`（带 `Retry-After` 退避头）；存在性无法核实（查询失败）
+> 时返回 404 `error_code=internal_sync_missing`，与 `issues detail` 同口径。
 
 > 仅返回该 Issue 的事件，seq 升序；只读聚合，不影响 issue_state/events。该接口是事件数据在
 > Issues 主题下的按 Issue 聚合视图（operation_id=`issues_events`，CLI 根组为 `issues`）。
@@ -787,9 +806,9 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
+| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, skipped_events: SkippedEvent[], synced_by_fallback?, events_read_error?}` |
 
-| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, skipped_events: SkippedEvent[], synced_by_fallback?}` |
 | 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
 
 > **`body` / `task_description`（Issue #7048）**：`Issue` 字段新增 `body` 与 `task_description`，
@@ -815,6 +834,12 @@ Issue 对象字段：
 > （出参带 `synced_by_fallback: true`）；404 detail 含 `reason` 字段——
 > `reason=issue_not_found`（VCS 侧亦无此 Issue，可能已删除，属预期 404）与
 > `reason=internal_sync_missing`（VCS 无法核实且内部缺行，`suggestion` 提示稍后重试/检查 webhook 同步链路）。
+> **无需求卡片语义（Issue #7460）**：Issue 存在但平台无需求卡片行（VCS 侧存在的纯 VCS
+> Issue，或仅有事件无 `issue` 卡片行）时仍返回 200（VCS 投影/事件仍可读），并带顶层
+> `code: "not_requirement_card"` 与 `requirement_card: {exists: false, issue_number,
+> source: "vcs"|"ledger"}`，与 404 `issue_not_found`（不存在）、404 `internal_sync_missing`
+> （存在性无法核实/查询失败）三态可编程区分。
+>
 > Agent 侧降级指引：命中 `issue_not_found` 不再重试；命中 `internal_sync_missing` 可短暂重试一次，
 > 持续失败再走人工排查。
 
@@ -874,15 +899,24 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（`grape_`/JWT/`tk_`）；`tk_` 限定其绑定仓库（跨仓库 → 403） |
 | Path | `{owner}` / `{repo}` / `{number}`（`5` 或 `#5` 均可，`#` 需 URL 编码 `%23`） |
-| 出参 | `{events: Event[], segments: 同 events, total: int, read_error?}` |
+| 出参 | 非空：`{events: Event[], segments: Event[], total: int}`；空事件流：`{events: [], segments: [], total: 0, events_count: 0, source: "ledger"\|"vcs"}`；无平台需求卡片时（空/非空均适用）另带 `code: "not_requirement_card"` 与 `requirement_card`；读失败：`{events: [], segments: [], total: 0, read_error: true}` |
 | segments[].output | `{actions, conclusion, artifacts, next_step, issue_summary}`（来自 events.structured_output，无则省略） |
 | segments[].logs | 执行消息列表（来自 events.agent_logs） |
-| 返回 | 200（含空列表 → segments=[]）；403（tk_ 跨仓库）；404 Issue 不存在；401 未认证 |
+| 返回 | 200（含空事件流）；403（tk_ 跨仓库）；404 Issue 不存在（`detail.error_code` 区分 `issue_not_found` / `internal_sync_missing`）；401 未认证 |
 
 > **total 一致性与 seq_source（Issue #4162）**：`total` 与 `issues detail.events_count` 同口径
 > 同源（本地 events 条目数，seq 升序）；`events[]`/`segments[]` 条目带 `seq_source: "live"`
 > ——seq 为本部署 events 表全局单调序号，与 `events list --seq` / `events detail` 精确互查
 > 同一事件。DB 聚合读失败经收窄重查仍失败时，响应携带 `read_error: true`（区分读失败与真 0 条）。
+
+> **空事件流、无需求卡片与不存在（Issue #6168 / #7460）**：Issue 存在但无事件时返回 200 空事件流
+> （`total=0`、`events_count=0`、`source=ledger|vcs`），调用方据此区分「无事件流」与
+> 「不存在」。events 响应无论空事件流或非空事件，只要平台无 `issue` 需求卡片行均另带
+> `code: "not_requirement_card"` 与 `requirement_card: {exists: false, issue_number,
+> source: "vcs"|"ledger"}`（与 `issues detail` 同口径；`source=vcs` 表示仅 VCS 侧存在，
+> `source=ledger` 表示仅有事件/兜底状态行无 `issue` 卡片行）。仅 VCS 侧明确无此 Issue 时
+> 返回 404 `error_code=issue_not_found`（带 `Retry-After` 退避头）；存在性无法核实（查询失败）
+> 时返回 404 `error_code=internal_sync_missing`，与 `issues detail` 同口径。
 
 > 仅返回该 Issue 的事件，seq 升序；只读聚合，不影响 issue_state/events。该接口是事件数据在
 > Issues 主题下的按 Issue 聚合视图（operation_id=`issues_events`，CLI 根组为 `issues`）。

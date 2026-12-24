@@ -2,6 +2,7 @@
 from src.kernel.audit.decorators import audited
 
 import json, asyncio, tempfile, os, threading, time
+from dataclasses import dataclass
 
 from src.kernel.config import WORKSPACE_DIR, CHAT_CWD_BASE, log
 
@@ -146,6 +147,211 @@ def _turn_age_secs(created_at: str) -> float | None:
         return age if age >= 0 else None
     except Exception:
         return None
+
+
+@dataclass(frozen=True)
+class ChatDispatchTarget:
+    backend: str = ""
+    runtime_id: int = 0
+    kind: str = ""
+    error_code: str = ""
+    error: str = ""
+    reason: str = ""
+    retryable: bool = False
+
+    @property
+    def rejected(self) -> bool:
+        return bool(self.error)
+
+
+def _failure_receipt(message: str, error_code: str, conversation_id: str, *,
+                     task_id: str | None = None, reply: bool = False,
+                     error_field: bool = False, message_field: bool = False,
+                     reason: str = "", retryable: bool = False) -> dict:
+    receipt = {"conversation_id": conversation_id, "status": "error",
+               "error_code": error_code}
+    if task_id is not None:
+        receipt["task_id"] = task_id
+    if reply:
+        receipt["reply"] = message
+    if error_field:
+        receipt["error"] = message
+    if message_field:
+        receipt["message"] = message
+    if reason:
+        receipt["reason"] = reason
+    if retryable:
+        receipt["retryable"] = True
+    return receipt
+
+
+def _dispatch_rejection_receipt(target: ChatDispatchTarget, conversation_id: str, *,
+                                task_id: str | None = None, reply: bool = False,
+                                error_field: bool = False) -> dict:
+    receipt = _failure_receipt(
+        target.error, target.error_code, conversation_id, task_id=task_id,
+        reply=reply, error_field=error_field, reason=target.reason,
+        retryable=target.retryable)
+    receipt["engine_guide"] = True
+    return receipt
+
+
+def _dispatch_rejection_event(target: ChatDispatchTarget, conversation_id: str) -> dict:
+    return {"type": "done", "text": target.error, "conversation_id": conversation_id,
+            "error_code": target.error_code, "retryable": bool(target.retryable),
+            "engine_guide": True}
+
+
+def _sse_response(evt: dict) -> StreamingResponse:
+    return StreamingResponse(
+        iter([f"data: {json.dumps(evt)}\n\n"]),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _sse_error_event(message: str, error_code: str, conversation_id: str) -> dict:
+    return {"type": "error", "text": message, "conversation_id": conversation_id,
+            "error_code": error_code}
+
+
+_CHAT_ENQUEUE_EMPTY_REPLY = "⚠️ 任务派发失败：未创建任务记录，请稍后重试"
+
+
+def _enqueue_failure_text(exc: Exception | None = None) -> str:
+    if exc is None:
+        return _CHAT_ENQUEUE_EMPTY_REPLY
+    return f"⚠️ 任务派发失败：{str(exc)[:200]}"
+
+
+def _record_enqueue_failure(conv_id: str, message: str, *, task_id: str | None = None,
+                            plugins=None, log_ctx: str = "") -> None:
+    add_message(conv_id, "agent", message, task_id=task_id, generate_status=3, plugins=plugins)
+    log.warning(f"{log_ctx}: conv={conv_id}: {message}")
+
+
+def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatDispatchTarget:
+    from src.domains.runtime.engine.service import (
+        EXEC_MODE_DIRECT, chat_target_claimable_reason, runtime_credential_id,
+        runtime_execution_kind)
+
+    backend_name = str(cfg.get("backend") or "")
+    cfg_reason = str(cfg.get("reason") or "")
+    if cfg.get("bound") is False:
+        code = "no_usable_engine" if cfg_reason == "engine_missing" else "chat_config_unbound"
+        return ChatDispatchTarget(
+            backend=backend_name, error_code=code, error=CHAT_ENGINE_UNAVAILABLE_REPLY,
+            reason=cfg_reason or "unbound")
+    if not backend_name:
+        return ChatDispatchTarget(
+            error_code="chat_config_unbound", error=CHAT_ENGINE_UNAVAILABLE_REPLY,
+            reason=cfg_reason or "unbound")
+
+    rid = int(cfg.get("runtime_id") or 0)
+    _cfg_uid = cfg.get("engine_uid") or ""
+    if _cfg_uid and rid:
+        try:
+            from src.domains.mgmt.public import get_runtime_id_by_engine_uid
+            rid = int(get_runtime_id_by_engine_uid(_cfg_uid) or rid)
+        except Exception as e:
+            log.warning(f"chat dispatch: get_runtime_id_by_engine_uid failed "
+                        f"for uid={_cfg_uid}: {e}")
+    if not rid:
+        try:
+            from src.domains.runtime.engine.engine_select import resolve_chat_engine
+            rid = int(resolve_chat_engine(user.get("id") or 0, user.get("username") or "",
+                                           repo_key, "chat") or 0)
+        except Exception as e:
+            log.warning(f"chat dispatch: resolve_chat_engine failed "
+                        f"for repo={repo_key}: {e}")
+            rid = 0
+    if not rid:
+        return ChatDispatchTarget(
+            backend=backend_name, error_code="no_usable_engine",
+            error=CHAT_ENGINE_UNAVAILABLE_REPLY)
+
+    cid = int(runtime_credential_id(rid) or 0)
+    kind = runtime_execution_kind(rid, credential_id=cid)
+    if cid == 0:
+        if kind != EXEC_MODE_DIRECT and backend_name:
+            from src.kernel.session_manager import _resolve_chat_runtime_id
+            alt = int(_resolve_chat_runtime_id(backend_name) or 0)
+            if alt:
+                rid = alt
+                cid = int(runtime_credential_id(rid) or 0)
+                kind = runtime_execution_kind(rid, credential_id=cid)
+        if cid == 0:
+            if kind == EXEC_MODE_DIRECT:
+                return ChatDispatchTarget(backend=backend_name, runtime_id=rid, kind=kind)
+            return ChatDispatchTarget(
+                backend=backend_name, runtime_id=rid, error_code="no_remote_engine",
+                error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎")
+
+    if (runtime_credential_id(rid) or 0) != 0:
+        from src.domains.runtime.engine.service import _remote_runtime_ready
+        if not _remote_runtime_ready(rid) and backend_name:
+            from src.kernel.session_manager import _resolve_chat_runtime_id
+            alt = int(_resolve_chat_runtime_id(backend_name) or 0)
+            if alt and _remote_runtime_ready(alt):
+                rid = alt
+                cid = int(runtime_credential_id(rid) or 0)
+                kind = runtime_execution_kind(rid, credential_id=cid)
+    if (runtime_credential_id(rid) or 0) == 0:
+        return ChatDispatchTarget(
+            backend=backend_name, runtime_id=rid, error_code="no_remote_engine",
+            error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎")
+    _unclaim = chat_target_claimable_reason(rid)
+    if _unclaim:
+        log.warning(f"Chat send rejected: runtime={rid} unclaimable "
+                    f"reason={_unclaim}")
+        return ChatDispatchTarget(
+            backend=backend_name, runtime_id=rid, error_code="ENGINE_UNCLAIMABLE",
+            reason=_unclaim, retryable=True,
+            error="⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态")
+    kind = runtime_execution_kind(rid, credential_id=runtime_credential_id(rid))
+    return ChatDispatchTarget(backend=backend_name, runtime_id=rid, kind=kind)
+
+
+async def _task_conversation_clarify(conv: dict | None, message: str, user: dict) -> dict | None:
+    if not conv or conv.get("conv_type") != "task" or not conv.get("issue_number"):
+        return None
+    repo_key = conv.get("repo_key") or ""
+    if not repo_key:
+        return None
+    try:
+        from src.domains.runtime.issues_center import get_issue_lifecycle_status
+        status = get_issue_lifecycle_status(repo_key, conv["issue_number"]) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Chat task clarify: status lookup failed {repo_key}/"
+                    f"#{conv.get('issue_number')}: {e}")
+        return None
+    if status != "awaiting_input":
+        return None
+    from src.domains.runtime.routes.issues import clarify_reply_core
+    try:
+        result = await clarify_reply_core(
+            repo_key, int(conv["issue_number"]), conv.get("id") or "", message, user)
+    except HTTPException as e:
+        detail = e.detail if isinstance(e.detail, dict) else {}
+        return {"status": "error",
+                "reply": str(detail.get("message") or "澄清续跑失败，请重试"),
+                "dispatch": detail.get("dispatch"),
+                "error_code": str(detail.get("error_code") or f"CLARIFY_HTTP_{e.status_code}")}
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Chat task clarify: continuation failed {repo_key}/"
+                    f"#{conv.get('issue_number')}: {e}")
+        return {"status": "error", "reply": f"澄清续跑失败：{str(e)[:200]}",
+                "dispatch": None, "error_code": "CLARIFY_CONTINUATION_FAILED"}
+    dispatch = result.get("dispatch") or result
+    if result.get("status") in ("dispatched", "queued"):
+        reply = ("✅ 已作为澄清答复发送，续跑任务已排队，稍后自动执行。"
+                 if result.get("status") == "queued"
+                 else "✅ 已作为澄清答复发送，Issue 已恢复处理。")
+        return {"status": "clarified", "reply": reply, "dispatch": dispatch}
+    return {"status": "error",
+            "reply": "澄清已写入 Issue 与会话，但续跑任务未创建（Issue 当前不处于可续跑状态），请稍后重试。",
+            "dispatch": dispatch, "error_code": "CLARIFY_NOT_RESUMED"}
+
 
 class ChatMessage(BaseModel):
     message: str
@@ -937,44 +1143,25 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         conv_id = create_conversation(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
-
-    if conv_id and conv and conv.get("conv_type") == "task" and conv.get("issue_number"):
+    _dev_action = ""
+    _task_issue_num = 0
+    _task_repo_key = ""
+    if conv and conv.get("conv_type") == "task" and conv.get("issue_number"):
         _task_issue_num = conv["issue_number"]
         _task_repo_key = conv.get("repo_key", "")
         import logging as _log_mod
         _chat_log = _log_mod.getLogger("devops-bot")
-        # 指令判定与 issue 评论侧同源：只有整条消息就是指令才算，不从自然语言里猜意图。
+        # 指令判定与 issue 评论侧同源：只有独立成行的指令 token 才算，不从自然语言里猜意图。
         from src.domains.runtime.developer_commands import command_action, parse_developer_command
-        _dev_cmd = parse_developer_command(body.message)
-        _dev_action = command_action(_dev_cmd)
-        if _dev_action == "confirm_done":
-            try:
-                from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
-                confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent",
-                                   extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
-                add_message(conv_id, "assistant", "✅ 任务已确认完成")
-                return {"conversation_id": conv_id, "reply": "✅ 任务已确认完成", "task_command": "done"}
-            except Exception as _e:
-                _chat_log.warning(f"Chat command confirm_done failed: {_e}")
-        elif _dev_action == "cancel_task":
-            try:
-                from src.domains.runtime.issues_center import cancel_issue_task
-                cancel_issue_task(_task_repo_key, _task_issue_num)
-                add_message(conv_id, "assistant", "任务已取消")
-                return {"conversation_id": conv_id, "reply": "任务已取消", "task_command": "cancel"}
-            except Exception as _e:
-                _chat_log.warning(f"Chat command cancel failed: {_e}")
-        elif _dev_action == "resume_task":
-            try:
-                from src.domains.runtime.issues_center import resume_issue_task
-                resume_issue_task(_task_repo_key, _task_issue_num)
-                add_message(conv_id, "assistant", "任务已恢复")
-                return {"conversation_id": conv_id, "reply": "任务已恢复", "task_command": "resume"}
-            except Exception as _e:
-                _chat_log.warning(f"Chat command resume failed: {_e}")
+        _dev_action = command_action(parse_developer_command(body.message))
 
-    mark_task_processing_by_conversation(conv_id)
+    if not _dev_action:
+        _clarified = await _task_conversation_clarify(conv, body.message, user)
+        if _clarified is not None:
+            return {"reply": _clarified["reply"], "conversation_id": conv_id,
+                    "status": _clarified["status"],
+                    "error_code": _clarified.get("error_code") or "",
+                    "dispatch": _clarified.get("dispatch")}
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
@@ -983,6 +1170,61 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     acc = _get_acc(user["username"]) or {}
     history = get_messages(conv_id, limit=20) if body.conversation_id else []
     repo_key = conv.get("repo_key", "") if conv else body.repo_key
+
+    def _user_turn_content() -> str:
+        return (body.message
+                + _build_image_markers(_save_chat_images(body.image_data, conv_id))
+                + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
+
+    if _dev_action:
+        import logging as _log_mod
+        _chat_log = _log_mod.getLogger("devops-bot")
+        _cmd_reply = ""
+        _cmd_key = ""
+        if _dev_action == "confirm_done":
+            try:
+                from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                _affected = confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent",
+                                               extra_statuses=CONFIRMABLE_ISSUE_STATUSES,
+                                               skip_stage_if_no_change=True)
+                if not _affected:
+                    _msg = "当前任务状态无法确认完成"
+                    add_message(conv_id, "assistant", _msg)
+                    return {"conversation_id": conv_id, "reply": _msg, "task_command": "done_failed"}
+                add_message(conv_id, "assistant", "✅ 任务已确认完成")
+                return {"conversation_id": conv_id, "reply": "✅ 任务已确认完成", "task_command": "done"}
+            except Exception as _e:
+                _chat_log.warning(f"Chat command confirm_done failed: {_e}")
+        elif _dev_action == "cancel_task":
+            try:
+                from src.domains.runtime.issues_center import cancel_issue_task
+                cancel_issue_task(_task_repo_key, _task_issue_num)
+                _cmd_reply, _cmd_key = "任务已取消", "cancel"
+            except Exception as _e:
+                _chat_log.warning(f"Chat command cancel failed: {_e}")
+        elif _dev_action == "resume_task":
+            try:
+                from src.domains.runtime.issues_center import resume_issue_task
+                resume_issue_task(_task_repo_key, _task_issue_num)
+                _cmd_reply, _cmd_key = "任务已恢复", "resume"
+            except Exception as _e:
+                _chat_log.warning(f"Chat command resume failed: {_e}")
+        if _cmd_reply:
+            add_message(conv_id, "user", _user_turn_content())
+            add_message(conv_id, "assistant", _cmd_reply)
+            return {"conversation_id": conv_id, "reply": _cmd_reply, "task_command": _cmd_key}
+
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    if _dispatch.rejected:
+        _warn = _dispatch.error
+        add_message(conv_id, "agent", _warn)
+        await _push_reply_to_feishu(conv, user, _warn)
+        return _dispatch_rejection_receipt(_dispatch, conv_id, reply=True)
+
+    add_message(conv_id, "user", _user_turn_content())
+
+    mark_task_processing_by_conversation(conv_id)
+
     # Issue #344: 实时获取用户 token（带预刷新），不再从会话缓存读取
     # S75/D37: 按 repo_key 前缀派生 provider 取 token（原默认 gitcode——双平台
     # 绑定用户在 gitee 会话拿错 token）
@@ -1021,23 +1263,21 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     if body.video_data:
         prompt += "\n\n" + _understand_video(body.video_data)
 
-    if not backend_name:
-        _warn = CHAT_ENGINE_UNAVAILABLE_REPLY
-        add_message(conv_id, "agent", _warn)
-        await _push_reply_to_feishu(conv, user, _warn)
-        return {"reply": CHAT_ENGINE_UNAVAILABLE_REPLY, "conversation_id": conv_id}
-
-    from src.domains.runtime.engine.service import (
-        runtime_execution_kind, runtime_credential_id, EXEC_MODE_DIRECT,
-    )
-    _rid = int(cfg.get("runtime_id") or 0)
+    from src.domains.runtime.engine.service import EXEC_MODE_DIRECT, runtime_credential_id
+    _rid = int(_dispatch.runtime_id or 0)
     _cid = runtime_credential_id(_rid)
-    kind = runtime_execution_kind(_rid, credential_id=_cid)
+    kind = _dispatch.kind or ""
     if _chat_local_direct_blocked(_rid, _cid):
         _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
-        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins, body.file_data)
+        _result = _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins, body.file_data)
+        if _result.get("status") == "error" or _result.get("error_code"):
+            _warn = _result.get("reply") or _result.get("error") or CHAT_ENGINE_UNAVAILABLE_REPLY
+            add_message(conv_id, "agent", _warn)
+            await _push_reply_to_feishu(conv, user, _warn)
+            _result["reply"] = _warn
+        return _result
 
     from src.domains.runtime.engine.executor import stream_chat_agent
     loop = asyncio.get_event_loop()
@@ -1157,25 +1397,43 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
-    mark_task_processing_by_conversation(conv_id)
+
+    _clarified = await _task_conversation_clarify(conv, body.message, user)
+    if _clarified is not None:
+        _evt = {"type": "error" if _clarified["status"] == "error" else "done",
+                "text": _clarified["reply"], "conversation_id": conv_id,
+                "error_code": _clarified.get("error_code") or ""}
+        if _clarified.get("dispatch") is not None:
+            _evt["dispatch"] = _clarified["dispatch"]
+        return _sse_response(_evt)
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
     skill_name = cfg.get("skill", "") or "chat"
     skill_id = cfg.get("skill_id", 0) or 0
+    repo_key = conv.get("repo_key", "") if conv else body.repo_key
+    # Issue #5462：本条实际生效插件（缺省回退会话默认；校验仅告警）
+    _plugins = _resolve_effective_plugins(body.plugins, cfg)
+    _validate_plugins(_plugins, repo_key)
+
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    if _dispatch.rejected:
+        _reply = _dispatch.error
+        add_message(conv_id, "agent", _reply, plugins=_plugins)
+        await _push_reply_to_feishu(conv, user, _reply)
+        return _sse_response(_dispatch_rejection_event(_dispatch, conv_id))
+
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    mark_task_processing_by_conversation(conv_id)
+
     acc = _get_acc(user["username"]) or {}
     history = get_messages(conv_id, limit=20)
-    repo_key = conv.get("repo_key", "") if conv else body.repo_key
     # Issue #344: 实时获取用户 token（带预刷新），不再从会话缓存读取
     # S75/D37: 按 repo_key 前缀派生 provider 取 token（原默认 gitcode——双平台
     # 绑定用户在 gitee 会话拿错 token）
     from src.api.deps import get_user_token_for_repo
     user_token = get_user_token_for_repo(repo_key, user["username"], user_id=user["id"])
     gitcode_token = _resolve_gitcode_token(user_token, repo_key)
-    # Issue #5462：本条实际生效插件（缺省回退会话默认；校验仅告警）
-    _plugins = _resolve_effective_plugins(body.plugins, cfg)
-    _validate_plugins(_plugins, repo_key)
     prompt, runtime_session_id = _build_chat_prompt_for(cfg, user, acc, history, repo_key, conv, body.message,
                                                         skill_name, skill_id, backend_name=backend_name,
                                                         plugins=_plugins)
@@ -1192,85 +1450,13 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     if body.video_data:
         prompt += "\n\n" + _understand_video(body.video_data)
 
-    if not backend_name:
-        _reply = CHAT_ENGINE_UNAVAILABLE_REPLY
-        add_message(conv_id, "agent", _reply, plugins=_plugins)
-        await _push_reply_to_feishu(conv, user, _reply)
-        return StreamingResponse(
-            iter([f"data: {json.dumps({'type': 'done', 'text': _reply, 'conversation_id': conv_id})}\n\n"]),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
-    from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
-    # chat 默认兜底本机直连（engine-selection-design.md §8.2）：未显式配置引擎时
-    # 选健康本机引擎（credential_id=0），恒走 direct；不再按名现挑/建 opencode 默认。
-    rid = cfg.get("runtime_id") or 0
-    if not rid:
-        try:
-            from src.domains.runtime.engine.engine_select import resolve_chat_engine
-            rid = resolve_chat_engine(user.get("id") or 0, user.get("username") or "",
-                                       repo_key, "chat") or 0
-        except Exception:
-            rid = 0
-    from src.domains.runtime.engine.service import (
-        runtime_execution_kind, runtime_credential_id, EXEC_MODE_DIRECT,
-    )
+    from src.domains.runtime.engine.service import EXEC_MODE_DIRECT, runtime_credential_id
+    rid = int(_dispatch.runtime_id or 0)
     cid = runtime_credential_id(rid)
-    kind = runtime_execution_kind(rid, credential_id=cid)
-    # 本机引擎（credential_id=0）强制走 direct（queue_remote 模式下本机引擎入队 = 黑洞）
-    if (cid or 0) == 0:
-        kind = EXEC_MODE_DIRECT
+    kind = _dispatch.kind or ""
     if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
     if kind != EXEC_MODE_DIRECT:
-        # 本机直连行（credential_id=0）在 queue_remote 下无 claim 方：
-        # 入队 = 永久 queued 黑洞（chat-task-blackhole-local-direct-2026-08.md）
-        # rid=0 同样拦截（runtime_credential_id(0)=None → (None or 0)==0）
-        if (cid or 0) == 0 and backend_name:
-            # 配置行残留本机直连/未绑定 → queue_remote 下按 backend 名解析在线远端引擎
-            #（存量 sess-cfg-* 行被 onboarding 写死 1 的兜底，解析不到才真拦截）
-            from src.kernel.session_manager import _resolve_chat_runtime_id
-            _rid2 = _resolve_chat_runtime_id(backend_name) or 0
-            if _rid2:
-                rid = _rid2
-                cid = runtime_credential_id(rid)
-                kind = runtime_execution_kind(rid, credential_id=cid)
-        # 远端引擎离线/心跳超时 → 同样解析在线远端引擎兜底（与 handler_async 同源修复）
-        if kind != EXEC_MODE_DIRECT:
-            from src.domains.runtime.engine.service import _remote_runtime_ready
-            if not _remote_runtime_ready(rid) and backend_name:
-                from src.kernel.session_manager import _resolve_chat_runtime_id
-                _rid3 = _resolve_chat_runtime_id(backend_name) or 0
-                if _rid3 and _remote_runtime_ready(_rid3):
-                    rid = _rid3
-                    cid = runtime_credential_id(rid)
-                    kind = runtime_execution_kind(rid, credential_id=cid)
-        if (cid or 0) == 0:
-            _reply = "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"
-            add_message(conv_id, "agent", _reply, plugins=_plugins)
-            await _push_reply_to_feishu(conv, user, _reply)
-            return StreamingResponse(
-                iter([f"data: {json.dumps({'type': 'done', 'text': _reply, 'conversation_id': conv_id})}\n\n"]),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-        # Issue #4742：与 /send 的 _enqueue_chat 同一可认领判据（chat_target_claimable_reason，
-        # claim 侧同尺）——不可认领不入队，SSE 返回可读错误（可重试），不 queued 黑洞。
-        from src.domains.runtime.engine.service import chat_target_claimable_reason
-        _unclaim_4742 = chat_target_claimable_reason(rid)
-        if _unclaim_4742:
-            _reply = ("⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态"
-                      f"（reason={_unclaim_4742}）")
-            log.warning(f"Chat stream enqueue rejected: runtime={rid} unclaimable "
-                        f"reason={_unclaim_4742} (Issue #4742)")
-            add_message(conv_id, "agent", _reply, plugins=_plugins)
-            await _push_reply_to_feishu(conv, user, _reply)
-            return StreamingResponse(
-                iter([f"data: {json.dumps({'type': 'done', 'text': _reply, 'conversation_id': conv_id, 'error_code': 'ENGINE_UNCLAIMABLE', 'retryable': True})}\n\n"]),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
         # M2 D5 入队 + 轮询：任务由远端 RuntimeAgent claim 执行，SSE 以终态结果返回
         import json as _json
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
@@ -1284,27 +1470,42 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
             final_text = ""
             new_sid = runtime_session_id
             if runtime_id:
-                tid = enqueue_task(
-                    agent_session_id=session.get("id") or "",
-                    runtime_id=runtime_id,
-                    event_seq=None, issue_id="",
-                    repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
-                    skill=skill_name or "chat",
-                    skill_id=skill_id,
-                    prompt=prompt, cwd=_get_chat_cwd(user["id"], repo_key, conv_id),
-                    runtime_session_id=runtime_session_id,
-                    event_type="chat",
-                    account=user.get("username") or "", user_id=user["id"],
-                    # Issue #4742：pool 绑定与 /send 同款（source=auto）→ 纳入 #253 收敛
-                    # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
-                    user_gitcode_token="",
-                    pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
-                    pool_explicit=1,
-                    env_extra={**chat_session_env_extra(
-                                  user["id"], conv_id, repo_key, runtime_id=runtime_id,
-                                  issue_number=(conv or {}).get("issue_number") or ""),
-                               **resolve_task_server_env(runtime_id)},
-                )
+                try:
+                    tid = enqueue_task(
+                        agent_session_id=session.get("id") or "",
+                        runtime_id=runtime_id,
+                        event_seq=None, issue_id="",
+                        repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
+                        skill=skill_name or "chat",
+                        skill_id=skill_id,
+                        prompt=prompt, cwd=_get_chat_cwd(user["id"], repo_key, conv_id),
+                        runtime_session_id=runtime_session_id,
+                        event_type="chat",
+                        account=user.get("username") or "", user_id=user["id"],
+                        # Issue #4742：pool 绑定与 /send 同款（source=auto）→ 纳入 #253 收敛
+                        # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
+                        user_gitcode_token="",
+                        pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
+                        pool_explicit=1,
+                        env_extra={**chat_session_env_extra(
+                                      user["id"], conv_id, repo_key, runtime_id=runtime_id,
+                                      issue_number=(conv or {}).get("issue_number") or ""),
+                                   **resolve_task_server_env(runtime_id)},
+                    )
+                except Exception as e:  # noqa: BLE001 - 派发失败转可读 error 事件
+                    _err = _enqueue_failure_text(e)
+                    _record_enqueue_failure(conv_id, _err, task_id=chat_task_id,
+                                            plugins=_plugins,
+                                            log_ctx="Chat stream enqueue failed")
+                    yield f"data: {json.dumps(_sse_error_event(_err, 'CHAT_ENQUEUE_FAILED', conv_id))}\n\n"
+                    return
+                if not tid:
+                    _err = _enqueue_failure_text()
+                    _record_enqueue_failure(conv_id, _err, task_id=chat_task_id,
+                                            plugins=_plugins,
+                                            log_ctx="Chat stream enqueue returned empty tid")
+                    yield f"data: {json.dumps(_sse_error_event(_err, 'CHAT_ENQUEUE_EMPTY', conv_id))}\n\n"
+                    return
                 log.info(f"Chat stream enqueued: task={tid} user={user['id']} conv={conv_id}")
                 task = await wait_task_terminal(tid)
                 final_text = task.get("result_text") or ""
@@ -1524,60 +1725,15 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     import os as _os
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
-    if not backend_name:
-        return {"reply": CHAT_ENGINE_UNAVAILABLE_REPLY, "conversation_id": conv_id}
-    # 优先用用户配置的 runtime_id（chat_agent_session，会话引擎指针），未配置按本机直连兜底
-    #（engine-selection-design.md §8.2）；Issue #400：解析出的唯一引擎同时落 devops_agent_session 指针
-    # Issue #868 (T10)：会话引擎指针 uid 优先（uid 失效/未迁移回退 runtime_id 兜底）
-    runtime_id = cfg.get("runtime_id") or 0
-    _cfg_uid = cfg.get("engine_uid") or ""
-    if _cfg_uid and runtime_id:
-        try:
-            from src.domains.mgmt.public import get_runtime_id_by_engine_uid
-            runtime_id = get_runtime_id_by_engine_uid(_cfg_uid) or runtime_id
-        except Exception:
-            pass
+    # 入队判据与 /send/stream/submit 同源。
+    _target = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    if _target.rejected:
+        return _dispatch_rejection_receipt(_target, conv_id, reply=True)
+    runtime_id = int(_target.runtime_id or 0)
     if not runtime_id:
-        try:
-            from src.domains.runtime.engine.engine_select import resolve_chat_engine
-            runtime_id = resolve_chat_engine(user.get("id") or 0, user.get("username") or "",
-                                              repo_key, "chat") or 0
-        except Exception:
-            runtime_id = 0
-    if not runtime_id:
-        return {"reply": CHAT_ENGINE_UNAVAILABLE_REPLY, "conversation_id": conv_id}
+        return _failure_receipt(CHAT_ENGINE_UNAVAILABLE_REPLY, "no_usable_engine",
+                                conv_id, reply=True)
     session = get_or_create_agent_session(f"chat:{user['id']}", "chat", backend_name, runtime_id=runtime_id)
-    # 本机直连（credential_id=0）无 claim 方：队列任务端点不能投递到本机，需走 direct 会话
-    from src.domains.runtime.engine.service import runtime_credential_id
-    if (runtime_credential_id(runtime_id) or 0) == 0 and backend_name:
-        # 配置行残留本机直连/未绑定 → 按 backend 名解析在线远端引擎（与 send/stream 同款兜底）
-        from src.kernel.session_manager import _resolve_chat_runtime_id
-        _rid2 = _resolve_chat_runtime_id(backend_name) or 0
-        if _rid2:
-            runtime_id = _rid2
-    # 远端引擎离线/心跳超时 → 同样解析在线远端引擎兜底（与 /send/stream 同源修复，Issue #4742）
-    # 缺口修复：此前 stream 有这一步、/send 没有，同场景下 stream 自动换引擎成功、
-    # /send 直接报 ENGINE_UNCLAIMABLE（其实有可用引擎）。判据顺序保持与 stream 一致。
-    if (runtime_credential_id(runtime_id) or 0) != 0:
-        from src.domains.runtime.engine.service import _remote_runtime_ready
-        if not _remote_runtime_ready(runtime_id) and backend_name:
-            from src.kernel.session_manager import _resolve_chat_runtime_id
-            _rid3 = _resolve_chat_runtime_id(backend_name) or 0
-            if _rid3 and _remote_runtime_ready(_rid3):
-                runtime_id = _rid3
-    if (runtime_credential_id(runtime_id) or 0) == 0:
-        return {"reply": "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎", "conversation_id": conv_id}
-    # Issue #4742：入队判据与 claim 侧同源（chat_target_claimable_reason，#3635 共用）——
-    # 不可认领不入队：返回可读错误/可重试状态，而不是 queued:true 后静默等待
-    #（send 旧判据 _remote_runtime_ready 看不到 probe/熔断/凭据吊销层）。
-    from src.domains.runtime.engine.service import chat_target_claimable_reason
-    _unclaim_4742 = chat_target_claimable_reason(runtime_id)
-    if _unclaim_4742:
-        _log.warning(f"Chat enqueue rejected: runtime={runtime_id} unclaimable "
-                     f"reason={_unclaim_4742} (Issue #4742)")
-        return {"reply": "⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态",
-                "conversation_id": conv_id,
-                "error_code": "ENGINE_UNCLAIMABLE", "reason": _unclaim_4742, "retryable": True}
 
     cwd = _get_chat_cwd(user["id"], repo_key, conv_id)
     _os.makedirs(cwd, exist_ok=True)
@@ -1598,26 +1754,36 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         prompt += "\n\n" + _understand_video(video_data)
     if file_data:
         prompt += "\n\n" + _understand_files(file_data)
-    tid = enqueue_task(
-        agent_session_id=session.get("id") or "",
-        runtime_id=runtime_id,
-        event_seq=None, issue_id="",
-        repo_key=f"chat:{user['id']}", agent_type="chat", skill=skill_name or "chat",
-        skill_id=skill_id,
-        prompt=prompt, cwd=cwd,
-        runtime_session_id=_rsid,
-        event_type="chat", account=user.get("username") or "", user_id=user["id"],
-        # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
-        # _check_stale_queued_tasks（#253）既有收敛，queued 有上界；不另设阈值。
-        # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
-        repo_gitcode_token="",
-        pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
-        pool_explicit=1,
-        env_extra={**chat_session_env_extra(
-                      user["id"], conv_id, repo_key, runtime_id=runtime_id,
-                      issue_number=(conv or {}).get("issue_number") or ""),
-                   **resolve_task_server_env(runtime_id)},
-    )
+    # 派发异常/空 tid 必须立即回 error 终态，不能留下 running 空任务等看门狗中断。
+    try:
+        tid = enqueue_task(
+            agent_session_id=session.get("id") or "",
+            runtime_id=runtime_id,
+            event_seq=None, issue_id="",
+            repo_key=f"chat:{user['id']}", agent_type="chat", skill=skill_name or "chat",
+            skill_id=skill_id,
+            prompt=prompt, cwd=cwd,
+            runtime_session_id=_rsid,
+            event_type="chat", account=user.get("username") or "", user_id=user["id"],
+            # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
+            # _check_stale_queued_tasks（#253）既有收敛，queued 有上界；不另设阈值。
+            # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
+            repo_gitcode_token="",
+            pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
+            pool_explicit=1,
+            env_extra={**chat_session_env_extra(
+                          user["id"], conv_id, repo_key, runtime_id=runtime_id,
+                          issue_number=(conv or {}).get("issue_number") or ""),
+                       **resolve_task_server_env(runtime_id)},
+        )
+    except Exception as e:  # noqa: BLE001 - 派发失败转可读 error 回执
+        _log.warning(f"Chat enqueue failed: user={user['id']} conv={conv_id}: {e}")
+        return _failure_receipt(_enqueue_failure_text(e), "CHAT_ENQUEUE_FAILED",
+                                conv_id, reply=True)
+    if not tid:
+        _log.warning(f"Chat enqueue returned empty tid: user={user['id']} conv={conv_id}")
+        return _failure_receipt(_enqueue_failure_text(), "CHAT_ENQUEUE_EMPTY",
+                                conv_id, reply=True)
     _log.info(f"Chat enqueued: task={tid} user={user['id']} conv={conv_id} mode={get_execution_mode()}")
     return {"task_id": tid, "reply": "", "conversation_id": conv_id, "queued": True}
 
@@ -2397,26 +2563,46 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
-    mark_task_processing_by_conversation(conv_id)
+
+    _clarified = await _task_conversation_clarify(conv, body.message, user)
+    if _clarified is not None:
+        return {"task_id": "", "conversation_id": conv_id,
+                "status": _clarified["status"], "reply": _clarified["reply"],
+                "error": _clarified["reply"] if _clarified["status"] == "error" else "",
+                "error_code": _clarified.get("error_code") or "",
+                "dispatch": _clarified.get("dispatch")}
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
     skill_name = cfg.get("skill", "") or "chat"
     skill_id = cfg.get("skill_id", 0) or 0
+    repo_key = conv.get("repo_key", "") if conv else body.repo_key
+
+    # Issue #5462：本条实际生效插件 + 逐项存在性校验（缺省回退会话默认；缺失仅告警不阻塞）
+    _plugins = _resolve_effective_plugins(body.plugins, cfg)
+    _plugin_warnings = _validate_plugins(_plugins, repo_key)
+
+    # 预检早于 running 轮次写入；不可派发直接回 error，不建空任务。
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    if _dispatch.rejected:
+        _reply = _dispatch.error
+        add_message(conv_id, "agent", _reply, task_id=chat_task_id,
+                    generate_status=3, plugins=_plugins)
+        await _push_reply_to_feishu(conv, user, _reply)
+        return _dispatch_rejection_receipt(_dispatch, conv_id, task_id="",
+                                           error_field=True)
+
+    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    mark_task_processing_by_conversation(conv_id)
+
     acc = _get_acc(user["username"]) or {}
     history = get_messages(conv_id, limit=20)
-    repo_key = conv.get("repo_key", "") if conv else body.repo_key
     # Issue #344: 实时获取用户 token（带预刷新），不再从会话缓存读取
     # S75/D37: 按 repo_key 前缀派生 provider 取 token（原默认 gitcode——双平台
     # 绑定用户在 gitee 会话拿错 token）
     from src.api.deps import get_user_token_for_repo
     user_token = get_user_token_for_repo(repo_key, user["username"], user_id=user["id"])
     gitcode_token = _resolve_gitcode_token(user_token, repo_key)
-
-    # Issue #5462：本条实际生效插件 + 逐项存在性校验（缺省回退会话默认；缺失仅告警不阻塞）
-    _plugins = _resolve_effective_plugins(body.plugins, cfg)
-    _plugin_warnings = _validate_plugins(_plugins, repo_key)
 
     # prompt 统一构建入口（Issue #2546）：task 会话走独立 prompt；一般会话走通用
     # prompt；返回引擎感知门生效后的 conv 会话 id，供 agent_fn/入队续用
@@ -2435,45 +2621,12 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
 
     _video_data = body.video_data
 
-    if not backend_name:
-        _reply = CHAT_ENGINE_UNAVAILABLE_REPLY
-        add_message(conv_id, "agent", _reply, task_id=chat_task_id, generate_status=3, plugins=_plugins)
-        await _push_reply_to_feishu(conv, user, _reply)
-        return {"task_id": chat_task_id, "conversation_id": conv_id, "status": "error",
-                "error": _reply}
-
-    from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT, runtime_credential_id
-    rid = cfg.get("runtime_id") or 0
-    if not rid:
-        try:
-            from src.domains.runtime.engine.engine_select import resolve_chat_engine
-            rid = resolve_chat_engine(user.get("id") or 0, user.get("username") or "",
-                                       repo_key, "chat") or 0
-        except Exception:
-            rid = 0
+    from src.domains.runtime.engine.service import EXEC_MODE_DIRECT, runtime_credential_id
+    rid = int(_dispatch.runtime_id or 0)
     cid = runtime_credential_id(rid)
-    kind = runtime_execution_kind(rid, credential_id=cid)
-    if (cid or 0) == 0:
-        kind = EXEC_MODE_DIRECT
+    kind = _dispatch.kind or ""
     if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
-
-    if kind != EXEC_MODE_DIRECT:
-        # 远端引擎离线兜底
-        from src.domains.runtime.engine.service import _remote_runtime_ready
-        if not _remote_runtime_ready(rid) and backend_name:
-            from src.kernel.session_manager import _resolve_chat_runtime_id
-            _rid3 = _resolve_chat_runtime_id(backend_name) or 0
-            if _rid3 and _remote_runtime_ready(_rid3):
-                rid = _rid3
-                cid = runtime_credential_id(rid)
-                kind = runtime_execution_kind(rid, credential_id=cid)
-        if (cid or 0) == 0:
-            _reply = "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"
-            add_message(conv_id, "agent", _reply, task_id=chat_task_id, generate_status=3, plugins=_plugins)
-            await _push_reply_to_feishu(conv, user, _reply)
-            return {"task_id": chat_task_id, "conversation_id": conv_id, "status": "error",
-                    "error": _reply}
 
     cwd = _get_chat_cwd(user["id"], repo_key, conv_id)
 
@@ -2668,23 +2821,39 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
         from src.domains.runtime.engine.service import enqueue_task
         from src.api.session_store import get_or_create_agent_session
         session = get_or_create_agent_session(f"chat:{user['id']}", "chat", backend_name, runtime_id=rid)
-        enqueue_tid = enqueue_task(
-            agent_session_id=session.get("id") or "",
-            runtime_id=rid,
-            event_seq=None, issue_id="",
-            repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
-            skill=skill_name or "chat",
-            skill_id=skill_id,
-            prompt=prompt, cwd=cwd,
-            runtime_session_id=runtime_session_id,
-            event_type="chat",
-            account=user.get("username") or "", user_id=user["id"],
-            repo_gitcode_token="",
-            env_extra={**chat_session_env_extra(
-                          user["id"], conv_id, repo_key, runtime_id=rid,
-                          issue_number=(conv or {}).get("issue_number") or ""),
-                       **resolve_task_server_env(rid)},
-        )
+        # 派发异常/空 tid 立即写 error 终态，不让 running 空任务等看门狗。
+        try:
+            enqueue_tid = enqueue_task(
+                agent_session_id=session.get("id") or "",
+                runtime_id=rid,
+                event_seq=None, issue_id="",
+                repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
+                skill=skill_name or "chat",
+                skill_id=skill_id,
+                prompt=prompt, cwd=cwd,
+                runtime_session_id=runtime_session_id,
+                event_type="chat",
+                account=user.get("username") or "", user_id=user["id"],
+                repo_gitcode_token="",
+                env_extra={**chat_session_env_extra(
+                              user["id"], conv_id, repo_key, runtime_id=rid,
+                              issue_number=(conv or {}).get("issue_number") or ""),
+                           **resolve_task_server_env(rid)},
+            )
+        except Exception as e:  # noqa: BLE001 - 派发失败转可读 error 回执
+            _err = _enqueue_failure_text(e)
+            _record_enqueue_failure(conv_id, _err, task_id=chat_task_id,
+                                    plugins=_plugins,
+                                    log_ctx="Chat submit enqueue failed")
+            return _failure_receipt(_err, "CHAT_ENQUEUE_FAILED", conv_id,
+                                    task_id=chat_task_id, error_field=True)
+        if not enqueue_tid:
+            _err = _enqueue_failure_text()
+            _record_enqueue_failure(conv_id, _err, task_id=chat_task_id,
+                                    plugins=_plugins,
+                                    log_ctx="Chat submit enqueue empty tid")
+            return _failure_receipt(_err, "CHAT_ENQUEUE_EMPTY", conv_id,
+                                    task_id=chat_task_id, error_field=True)
         log.info(f"Chat submit enqueued: enqueue_tid={enqueue_tid} chat_task_id={chat_task_id}")
         # Issue #442: 记录映射，撤回时经 #136 cancel_task 终止远端任务
         _CHAT_ENQUEUE_MAP[chat_task_id] = enqueue_tid
@@ -2889,6 +3058,18 @@ async def send_message_async(body: ChatMessage, user: dict = Depends(require_no_
     本机直连 → 返回 fallback_stream（前端回退到 send/stream）
     远端引擎 → 返回 task_id（前端轮询 status）
     """
+    # task 会话待澄清回复走 clarify 续跑（不依赖 chat 引擎），必须在同步实现前分流。
+    if body.conversation_id:
+        conv = get_conversation(body.conversation_id)
+        if conv and str(conv["user_id"]) == str(user["id"]):
+            _clarified = await _task_conversation_clarify(conv, body.message, user)
+            if _clarified is not None:
+                return {"task_id": "", "conversation_id": body.conversation_id,
+                        "status": _clarified["status"], "reply": _clarified["reply"],
+                        "error": _clarified["reply"] if _clarified["status"] == "error" else "",
+                        "error_code": _clarified.get("error_code") or "",
+                        "dispatch": _clarified.get("dispatch")}
+
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _sync_send_async, body, user)
     # 远端引擎 → 启动异步轮询（在主 event loop 中，不阻塞）
@@ -2912,26 +3093,37 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
-    mark_task_processing_by_conversation(conv_id)
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
     skill_name = cfg.get("skill", "") or "chat"
     skill_id = cfg.get("skill_id", 0) or 0
+    repo_key = conv.get("repo_key", "") if conv else body.repo_key
+
+    # Issue #5462：本条实际生效插件（缺省回退会话默认；校验仅告警）
+    _plugins = _resolve_effective_plugins(body.plugins, cfg)
+    _validate_plugins(_plugins, repo_key)
+
+    # 预检早于 running 轮次写入；不可派发直接返回 error。
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    if _dispatch.rejected:
+        _reply = _dispatch.error
+        add_message(conv_id, "agent", _reply, task_id=chat_task_id,
+                    generate_status=3, plugins=_plugins)
+        return _dispatch_rejection_receipt(_dispatch, conv_id, task_id="",
+                                           reply=True, error_field=True)
+
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    mark_task_processing_by_conversation(conv_id)
+
     acc = _get_acc(user["username"]) or {}
     history = get_messages(conv_id, limit=20)
-    repo_key = conv.get("repo_key", "") if conv else body.repo_key
     # Issue #344: 实时获取用户 token（带预刷新），不再从会话缓存读取
     # S75/D37: 按 repo_key 前缀派生 provider 取 token（原默认 gitcode——双平台
     # 绑定用户在 gitee 会话拿错 token）
     from src.api.deps import get_user_token_for_repo
     user_token = get_user_token_for_repo(repo_key, user["username"], user_id=user["id"])
     gitcode_token = _resolve_gitcode_token(user_token, repo_key)
-
-    # Issue #5462：本条实际生效插件（缺省回退会话默认；校验仅告警）
-    _plugins = _resolve_effective_plugins(body.plugins, cfg)
-    _validate_plugins(_plugins, repo_key)
 
     # prompt 统一构建入口（Issue #2546）：task 会话走独立 prompt；一般会话走通用
     # prompt；返回引擎感知门生效后的 conv 会话 id，供入队 payload 续用
@@ -2948,23 +3140,10 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     if body.video_data:
         prompt += "\n\n" + _understand_video(body.video_data)
 
-    rid = cfg.get("runtime_id") or 0
-    if not rid:
-        try:
-            from src.domains.runtime.engine.engine_select import resolve_chat_engine
-            rid = resolve_chat_engine(user.get("id") or 0, user.get("username") or "",
-                                       repo_key, "chat") or 0
-        except Exception:
-            rid = 0
-
-    from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT, runtime_credential_id
+    from src.domains.runtime.engine.service import EXEC_MODE_DIRECT, runtime_credential_id
+    rid = int(_dispatch.runtime_id or 0)
     cid = runtime_credential_id(rid)
-    kind = runtime_execution_kind(rid, credential_id=cid)
-    if kind != EXEC_MODE_DIRECT and (cid or 0) == 0 and backend_name:
-        from src.kernel.session_manager import _resolve_chat_runtime_id
-        rid = _resolve_chat_runtime_id(backend_name) or 0
-        cid = runtime_credential_id(rid)
-        kind = runtime_execution_kind(rid, credential_id=cid)
+    kind = _dispatch.kind or ""
     if _chat_local_direct_blocked(rid, cid):
         _raise_local_direct_disabled()
 
@@ -2996,6 +3175,12 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
                           issue_number=(conv or {}).get("issue_number") or ""),
                        **resolve_task_server_env(rid)},
         )
+        if not tid:
+            _err = _enqueue_failure_text()
+            _record_enqueue_failure(conv_id, _err, task_id=task_id, plugins=_plugins,
+                                    log_ctx="Chat send/async enqueue empty tid")
+            return _failure_receipt(_err, "CHAT_ENQUEUE_EMPTY", conv_id,
+                                    task_id="", error_field=True, message_field=True)
         with _chat_tasks_lock:
             _chat_tasks[task_id] = {
                 "status": "running", "events": [], "result": "", "error": "",
@@ -3006,7 +3191,11 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
         return {"task_id": task_id, "conversation_id": conv_id, "status": "running",
                 "_enqueue_task_id": tid, "plugins": _plugins}
     except Exception as e:
-        return {"task_id": "", "conversation_id": conv_id, "status": "error", "message": str(e)[:200]}
+        _err = _enqueue_failure_text(e)
+        _record_enqueue_failure(conv_id, _err, task_id=task_id, plugins=_plugins,
+                                log_ctx="Chat send/async enqueue failed")
+        return _failure_receipt(_err, "CHAT_ENQUEUE_FAILED", conv_id,
+                                task_id="", error_field=True, message_field=True)
 
 async def _poll_worker(chat_task_id: str, enqueue_task_id: str, conv_id: str, plugins=None):
     """轻量级异步轮询：每 2s 查 worker 任务状态，完成时写入结果。"""

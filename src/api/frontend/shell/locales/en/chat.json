@@ -232,6 +232,9 @@
     "wechat_qr_close": "Close",
     "badge_paused": "Session expired",
     "badge_stale": "Pause expired",
+    "badge_unbound": "Binding incomplete",
+    "unbound_title": "Channel binding incomplete",
+    "unbound_hint": "Scan the QR code again and finish the binding.",
     "paused_title": "Channel session expired (WeChat ret=-14)",
     "paused_last": "Paused at",
     "paused_next": "Next retry",
@@ -286,5 +289,8 @@
   "file_type_unsupported": "Unsupported file type",
   "file_unnamed": "file",
   "analyze_files_prompt": "Please analyze these files",
-  "analyze_images_prompt": "Please analyze these images"
+  "analyze_images_prompt": "Please analyze these images",
+  "chat_unavailable_guide": "Chat is unavailable. If this is an Issue task awaiting clarification, reply in the task conversation or continue from the [Task Center](#tasks).",
+  "chat_unavailable_guide_issue_label": "Issue #{{number}}",
+  "clarified_sent": "Sent as a clarification reply; the Issue has resumed processing."
 }

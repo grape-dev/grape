@@ -232,6 +232,20 @@ def column_exists(cursor, table: str, column: str) -> bool:
     return bool(value)
 
 
+
+def available_columns(cursor, table: str, columns) -> list[str]:
+    """Return the requested columns that exist on ``table``, preserving order."""
+    seen = set()
+    out = []
+    for column in columns or ():
+        name = str(column or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if column_exists(cursor, table, name):
+            out.append(name)
+    return out
+
 def relation_kind(cursor, table: str) -> str | None:
     if not table:
         return None

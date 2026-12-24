@@ -139,7 +139,7 @@ def test_session_store_accepts_ident():
     from src.api.session_store import (
         set_issue_stage, get_issue_stage, get_issue_status, set_issue_scene,
     )
-    _seed_issue()
+    _seed_issue(status="completed")
     set_issue_stage(REPO_KEY, IDENT, "done", "qa")
     set_issue_scene(REPO_KEY, IDENT, "scene-3055")
     row = _issue_row()

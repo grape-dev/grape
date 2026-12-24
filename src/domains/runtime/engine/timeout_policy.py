@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -64,6 +65,129 @@ DEFAULT_TOTAL_BUDGET_MULTIPLIER = 2.0
 DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER = 4.0
 #: Issue #5471：进度轮询间隔上限（秒）——分段等待期间检查 progress_snapshot/心跳的粒度。
 DEFAULT_PROGRESS_POLL_INTERVAL_SECONDS = 30.0
+
+QA_ACTION_REVIEW = "review"
+QA_ACTION_READBACK = "readback"
+QA_ACTION_COMMENT = "comment"
+QA_ACTIONS = frozenset({QA_ACTION_REVIEW, QA_ACTION_READBACK, QA_ACTION_COMMENT})
+QA_ACTION_TIERS: Dict[str, str] = {
+    QA_ACTION_REVIEW: "long",
+    QA_ACTION_READBACK: "long",
+    QA_ACTION_COMMENT: "standard",
+}
+_ENV_QA_NODE_ACTION = "RUNTIME_QA_NODE_ACTION"
+_ENV_QA_ACTION = "RUNTIME_QA_ACTION"
+
+_QA_REVIEW_EVENTS = frozenset({
+    "pull_request_opened", "pull_request_updated", "pull_request_review",
+    "pull_request_merged", "pull_request_synchronize",
+})
+_QA_COMMENT_EVENTS = frozenset({"issue_comment", "note_hook_pr"})
+
+
+def normalize_qa_action(value: Any) -> str:
+    v = str(value or "").strip().lower().replace("-", "_")
+    aliases = {
+        "pr_review": QA_ACTION_REVIEW,
+        "pr": QA_ACTION_REVIEW,
+        "read_back": QA_ACTION_READBACK,
+        "comment_reply": QA_ACTION_COMMENT,
+    }
+    v = aliases.get(v, v)
+    return v if v in QA_ACTIONS else ""
+
+
+def classify_qa_action(event_type: Any = "", payload: Any = None,
+                       explicit: Any = "") -> str:
+    act = normalize_qa_action(explicit)
+    if act:
+        return act
+    data = payload if isinstance(payload, dict) else {}
+    act = normalize_qa_action(data.get("qa_action") or data.get("node_action"))
+    if act:
+        return act
+    evt = str(event_type or "").strip().lower()
+    if evt in _QA_REVIEW_EVENTS:
+        return QA_ACTION_REVIEW
+    if evt in _QA_COMMENT_EVENTS:
+        return QA_ACTION_COMMENT
+    if evt in ("a2a_event", "cross_scene_handoff"):
+        ctx = str(data.get("context") or data.get("summary") or "").lower()
+        if any(k in ctx for k in ("审查", "复审", "review")):
+            return QA_ACTION_REVIEW
+        if any(k in ctx for k in ("评论", "回复", "comment")):
+            return QA_ACTION_COMMENT
+        if data.get("pr_number"):
+            return QA_ACTION_REVIEW
+        return QA_ACTION_READBACK
+    if evt:
+        return QA_ACTION_READBACK
+    return ""
+
+
+def qa_action_tier(task: Optional[Dict[str, Any]] = None,
+                   task_env: Optional[Dict[str, str]] = None) -> str:
+    if not isinstance(task, dict):
+        return ""
+    agent = str(task.get("agent_type") or "").strip().lower()
+    skill = str(task.get("skill") or "").strip().lower()
+    if agent != "qa" and not (skill == "qa" or skill.startswith("qa-")):
+        return ""
+    tenv = task_env if task_env is not None else _task_env(task)
+    for key in (_ENV_QA_NODE_ACTION, _ENV_QA_ACTION):
+        act = normalize_qa_action(tenv.get(key))
+        if act:
+            return act
+    act = normalize_qa_action(task.get("qa_action") or task.get("node_action"))
+    if act:
+        return act
+    return classify_qa_action(task.get("event_type"), task)
+
+
+TIMEOUT_SNAPSHOT_KEYS = (
+    "last_effective_progress_at", "completed_nodes",
+    "renewal_count", "renewal_cap", "renewed_task_timeout",
+)
+TIMEOUT_SNAPSHOT_NUMERIC_KEYS = (
+    "renewal_count", "renewal_cap", "renewed_task_timeout",
+)
+
+
+def tier_max_task_timeout() -> float:
+    return float(DEFAULT_TASK_TIMEOUT_SECONDS) * max(TIER_MULTIPLIERS.values())
+
+
+def resolve_renewal(policy: Optional[Dict[str, Any]],
+                    last_progress_elapsed: Any = None) -> Dict[str, Any]:
+    p = policy if isinstance(policy, dict) else {}
+    try:
+        base = float(p.get("task_timeout") or DEFAULT_TASK_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        base = DEFAULT_TASK_TIMEOUT_SECONDS
+    try:
+        step = float(p.get("silent_window") or DEFAULT_SILENT_WINDOW_SECONDS)
+    except (TypeError, ValueError):
+        step = DEFAULT_SILENT_WINDOW_SECONDS
+    if step <= 0:
+        step = DEFAULT_SILENT_WINDOW_SECONDS
+    try:
+        cap = float(p.get("renewal_cap") or tier_max_task_timeout())
+    except (TypeError, ValueError):
+        cap = tier_max_task_timeout()
+    cap = max(cap, base)
+    try:
+        last = None if last_progress_elapsed is None else float(last_progress_elapsed)
+    except (TypeError, ValueError):
+        last = None
+    deadline = base
+    if last is not None and last >= 0:
+        deadline = min(cap, max(base, last + step))
+    count = 0 if deadline <= base else max(1, int(math.ceil((deadline - base) / step)))
+    return {
+        "renewal_count": count,
+        "renewal_cap": cap,
+        "renewed_task_timeout": deadline,
+    }
 
 # ── Issue #6705：终态根因枚举 ──────────────────────────────────────────────
 #: 收口诊断与事件 failure_info 共用一份口径，供事件视图区分「超时」「心跳存活但无
@@ -220,6 +344,10 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
     v = normalize_tier(tenv.get(_ENV_TIER))
     if v:
         return v, "task-env"
+
+    _qa_action = qa_action_tier(task, tenv)
+    if _qa_action:
+        return QA_ACTION_TIERS[_qa_action], f"qa-action:{_qa_action}"
 
     skill = str((task or {}).get("skill") or "").strip().lower()
     tier_key = match_skill_tier(skill)
@@ -389,8 +517,10 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
     if total_budget is None:
         # Spec §四：max 档硬顶 4× 基准，派生总预算不得突破该上限。
         total_budget_cap = DEFAULT_TASK_TIMEOUT_SECONDS * DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER
-        total_budget = min(float(task_timeout) * DEFAULT_TOTAL_BUDGET_MULTIPLIER,
-                           total_budget_cap)
+        total_budget = min(
+            max(float(task_timeout) * DEFAULT_TOTAL_BUDGET_MULTIPLIER,
+                max(float(task_timeout), tier_max_task_timeout())),
+            total_budget_cap)
         total_budget_src = "derived"
     # 总预算不得低于基础预算（显式配置过小时回退到基础值，避免配置把长任务瞬间判死）。
     if total_budget < float(task_timeout):
@@ -415,6 +545,7 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         "extend_cap_source": extend_cap_src,
         "task_timeout": float(task_timeout),
         "task_timeout_source": tt_src,
+        "renewal_cap": max(float(task_timeout), tier_max_task_timeout()),
         "heartbeat_interval": float(heartbeat),
         "stale_window": float(stale),
         "stale_window_source": stale_src,
@@ -597,7 +728,8 @@ def timeout_task_type(task: Optional[Dict[str, Any]]) -> str:
 def timeout_attribution(task: Optional[Dict[str, Any]] = None,
                         base_task_timeout: Optional[float] = None,
                         cfg: Optional[Dict[str, Any]] = None,
-                        env: Optional[Dict[str, str]] = None) -> str:
+                        env: Optional[Dict[str, str]] = None,
+                        timeout_snapshot: Optional[Dict[str, Any]] = None) -> str:
     try:
         p = resolve_policy(task=task, env=env, cfg=cfg,
                            base_task_timeout=base_task_timeout)
@@ -625,9 +757,16 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
                 _explicit.append(_key)
         _override = (", overridden_by_env=" + ",".join(_explicit)
                      if _explicit else "")
+        _renewal = ""
+        if isinstance(timeout_snapshot, dict):
+            if timeout_snapshot.get("renewal_count") is not None:
+                _renewal += f", renewal_count={timeout_snapshot.get('renewal_count')}"
+            _lep = timeout_snapshot.get("last_effective_progress_at")
+            if _lep:
+                _renewal += f", last_effective_progress_at={_lep}"
         return (f", tier={p['tier']}, "
                 f"silent_window={int(round(p['silent_window']))}s{_override}, "
-                f"task_type={timeout_task_type(task)}")
+                f"task_type={timeout_task_type(task)}{_renewal}")
     except Exception:
         return f", task_type={timeout_task_type(task)}"
 
@@ -640,11 +779,12 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
                                   cfg: Optional[Dict[str, Any]] = None,
                                   env: Optional[Dict[str, str]] = None,
                                   phase: str = "timeout",
-                                  timeout_reason: str = "") -> str:
+                                  timeout_reason: str = "",
+                                  timeout_snapshot: Optional[Dict[str, Any]] = None) -> str:
     msg = f"task timed out after {task_timeout}s"
     if attempts > 1:
         msg += f" (attempts: {attempts}, retries: {retries})"
-    msg += f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env)})"
+    msg += (f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env, timeout_snapshot=timeout_snapshot)})")
     if phase:
         msg += f", phase={phase}"
     if timeout_reason:
