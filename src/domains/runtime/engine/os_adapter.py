@@ -463,6 +463,11 @@ def hostname() -> str:
 
 
 _WIN_DRIVE_RE = _re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+# Windows documented maximum path length is 32767 characters (vendor docs);
+# +1 for the trailing NUL required by create_unicode_buffer.
+_WIN32_MAX_PATH_CHARS = 32768
+# MSYS/POSIX temp prefix rewritten to the native Windows temp root.
+_MSYS_TMP_PREFIX = "/tmp"
 
 
 def _looks_like_windows_path(text: str) -> bool:
@@ -498,7 +503,9 @@ def _win32_temp_path() -> str:
         _log.warning("os_adapter: ctypes unavailable, GetTempPathW skipped: %s", exc)
         return ""
     try:
-        buf = ctypes.create_unicode_buffer(32768)
+        # Max path length for the unicode buffer: Windows documented limit is
+        # 32767 characters, +1 for the trailing NUL (verified: vendor docs).
+        buf = ctypes.create_unicode_buffer(_WIN32_MAX_PATH_CHARS)
         n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
     except (AttributeError, OSError) as exc:
         _log.warning("os_adapter: GetTempPathW failed (%s); falling back to env temp roots", exc)
@@ -553,7 +560,7 @@ def normalize_windows_path(path: str) -> str:
     low = text.lower()
     if low == "/tmp" or low.startswith("/tmp/") or low.startswith("/tmp\\"):
         root = _windows_temp_root()
-        suffix = text[4:].lstrip("/\\")
+        suffix = text[len(_MSYS_TMP_PREFIX):].lstrip("/\\")
         if not suffix:
             return _ntpath.normpath(root)
         parts = [p for p in suffix.replace("\\", "/").split("/") if p]
