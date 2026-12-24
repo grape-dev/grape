@@ -118,6 +118,8 @@ def test_claim_request_options_normalizes(monkeypatch):
     assert o["capabilities"]["job_types"] == ["probe", "kill_sandbox"]
     assert o["allowed_job_types"] == ["probe", "kill_sandbox"]
     assert o["worker_name"] == "w1"
+    scalar = claim_request_options({"platforms": "cubesandbox"})
+    assert scalar["platforms"] == ["cubesandbox"], "标量字符串不得被逐字符拆分"
 
     legacy = claim_request_options(None)
     assert legacy["limit"] == 1 and legacy["lease_seconds"] == 600

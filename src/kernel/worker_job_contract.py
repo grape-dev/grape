@@ -280,6 +280,25 @@ def retry_decision(attempt, max_attempts=None, retryable: bool = True):
     return "queued", retry_backoff_seconds(n)
 
 
+def _normalize_platforms(raw) -> list:
+    """platforms 归一：列表照旧；标量字符串视为单个平台，不能逐字符拆分。"""
+    if isinstance(raw, str):
+        vals = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        vals = list(raw)
+    else:
+        vals = []
+    out, seen = [], set()
+    for x in vals:
+        s = str(x or "").strip()[:64]
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+        if len(out) >= 16:
+            break
+    return out
+
+
 def claim_request_options(body) -> dict:
     """claim HTTP body → 归一后的选项（唯一解析口径，route 不自己算）。
 
@@ -297,7 +316,7 @@ def claim_request_options(body) -> dict:
                           if b.get("timeout_s") not in (None, "") else
                           worker_claim_lease_seconds()),
         "capabilities": caps,
-        "platforms": [str(x)[:64] for x in (b.get("platforms") or []) if x][:16],
+        "platforms": _normalize_platforms(b.get("platforms")),
         "worker_version": version,
         "worker_name": str(b.get("worker_name") or "").strip()[:191],
         "allowed_job_types": allowed,

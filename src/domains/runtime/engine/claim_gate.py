@@ -412,9 +412,19 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
             "SELECT id, status, runtime_id, pool_agent_type, pool_engine_ids, "
             "pool_engine_uids, pool_selector FROM agent_tasks WHERE id=?",
             (task_id,)).fetchone()
-    except Exception as exc:  # noqa: BLE001 - 缺列老库 fail-open（旧行为）
-        log.debug(f"claim gate: task row read failed {task_id}: {exc}")
-        return _allow()
+    except Exception as exc:  # noqa: BLE001 - 兼容缺列老库，但真读失败必须 fail-closed
+        log.debug(f"claim gate: task row full read failed {task_id}: {exc}")
+        try:
+            # 缺列老库降级：至少拿 id/status/runtime_id 做路由闸，不绕过绑定。
+            row = cursor.execute(
+                "SELECT id, status, runtime_id FROM agent_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            if row:
+                row = (row[0], row[1], row[2], "", "", "", "")
+        except Exception as exc2:  # noqa: BLE001 - 任务行读失败：拒绝认领
+            log.warning(f"claim gate: task row read failed {task_id}: {exc2}")
+            return _block("task_read_error",
+                          detail="read agent_tasks failed; claim denied (fail-closed)")
     if not row:
         return _block("missing")
     task = {"id": row[0], "status": row[1], "runtime_id": row[2],

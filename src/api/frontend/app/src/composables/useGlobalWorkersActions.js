@@ -753,6 +753,8 @@ async function pollProbeJobs(epoch) {
       setNotice('error', tr('probe_status_unknown'))
       probeTimer = setTimeout(() => pollProbeJobs(epoch), Math.min(3000 * probePollFailures, 15000))
     } else {
+      // 连续失败到上限：停止轮询并清掉跟踪状态，避免按钮因残留 queued/running 永久灰掉。
+      clearProbePolling()
       setNotice('error', tr('probe_status_lost'))
     }
   }

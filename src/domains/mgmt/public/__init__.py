@@ -10780,7 +10780,7 @@ def redrive_sandbox_worker_job(job_id: str, *, operator: str = "") -> dict:
             "UPDATE grape_t_sandbox_worker_jobs SET status='queued', attempt=0, "
             "claimed_by='', claim_credential_id=0, claimed_at='', lease_until='', "
             "started_at='', finished_at='', next_attempt_at='', dead_letter_at='', "
-            "error='', updated_at=? WHERE id=? AND status=?",
+            "error='', result_json='', updated_at=? WHERE id=? AND status=?",
             (now, job_id, _status))
         if int(c.rowcount or 0) != 1:
             return {"job_id": job_id, "status": _status, "redriven": False,
@@ -10881,7 +10881,16 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                 if truncated:
                     # 快照被截断：没出现 ≠ 平台已删除，跳过 missing/禁用判定。
                     continue
-                _src = "failed" if _status_map.get(_tid) == "failed" else "missing"
+                _source_status = _status_map.get(_tid) or ""
+                if _source_status and _source_status not in ("failed", "missing", "deleted"):
+                    # 平台仍返回该模板但状态非 ready/ok：不是 missing，不能误下线。
+                    c.execute(
+                        "UPDATE grape_t_sandbox_templates SET source_status=?, "
+                        "source_checked_at=?, missing_since='', updated_at=?, updated_by=? "
+                        "WHERE id=?",
+                        (_source_status, _now, _now, _actor, _row_id))
+                    continue
+                _src = "failed" if _source_status == "failed" else "missing"
                 _err = f"source template {_tid} is {_src} in provider scan"
                 c.execute(
                     "UPDATE grape_t_sandbox_templates SET enabled=0, review_status='disabled', "
@@ -10919,11 +10928,10 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                 (_now, _now, _next_review, _demote, _new_desc, _new_desc, _now, _row_id))
             updated += 1
             existing_ids.append(_tid)
+        _existing_ids = {str(_r[1]) for _r in _existing}
         for t in valid:
             tid = str(t["template_id"])
-            c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? "
-                      "AND template_id=?", (provider_id, tid))
-            if c.fetchone():
+            if tid in _existing_ids:
                 continue
             c.execute(
                 f"{_verb} INTO grape_t_sandbox_templates "
@@ -10937,6 +10945,7 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
             if int(c.rowcount or 0):
                 added += int(c.rowcount or 0)
                 added_ids.append(tid)
+                _existing_ids.add(tid)
 
     def _brief(ids):
         return [{"template_id": i, "name": _name_map.get(i, ""),

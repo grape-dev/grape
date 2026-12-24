@@ -367,3 +367,21 @@ def test_note_job_terminal_failure_ignores_stale_fingerprint():
         assert note_job_terminal_failure(
             c, PID, error="boom", attempts=5, fingerprint=new_fp) is True
     assert _provider_status() == "invalid"
+
+def test_redrive_clears_stale_result_json():
+    """redrive 回 queued 时必须清掉上一次执行残留的 result_json。"""
+    job_id = mg.enqueue_sandbox_worker_job(PID, "probe", "tester")
+    try:
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            c.execute("UPDATE grape_t_sandbox_worker_jobs SET status='dead_letter', "
+                      "result_json=?, error='boom', attempt=5 WHERE id=?",
+                      ('{"probe": {"engines": ["old"]}}', job_id))
+        out = mg.redrive_sandbox_worker_job(job_id, operator="ops")
+        assert out["redriven"] is True
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT result_json FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                      (job_id,))
+            assert (c.fetchone()[0] or "") == ""
+    finally:
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            c.execute("DELETE FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))

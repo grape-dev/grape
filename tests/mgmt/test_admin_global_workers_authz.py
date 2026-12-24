@@ -422,6 +422,35 @@ CROSS_ACCOUNT_REDRIVE = (
     "POST", f"{ADMIN_PREFIX}/global-workers/dead-letter-jobs/{HIDDEN_JOB}/redrive")
 
 
+def test_dead_letter_list_filters_hidden_provider_jobs(auth):
+    _insert_dead_letter_job(DL_JOB, GLOBAL_PID)
+    _insert_dead_letter_job(HIDDEN_JOB, HIDDEN_PID)
+    resp = auth["clients"]["main"].get(
+        f"{ADMIN_PREFIX}/global-workers/dead-letter-jobs", headers=auth["admin"])
+    assert resp.status_code == 200, resp.text
+    ids = {str(j.get("job_id") or "") for j in resp.json().get("jobs") or []}
+    assert DL_JOB in ids, resp.text
+    assert HIDDEN_JOB not in ids, "user scope Provider 的 job 不得出现在管理台列表"
+
+
+def test_dead_letter_detail_hidden_provider_is_404(auth):
+    resp = auth["clients"]["main"].get(
+        f"{ADMIN_PREFIX}/global-workers/{HIDDEN_PID}/jobs/{HIDDEN_JOB}",
+        headers=auth["admin"])
+    assert resp.status_code != 403 and resp.status_code == 404, resp.text
+    detail = _detail(resp)
+    assert detail.get("code") == 404 and detail.get("error_code") == "JOB_NOT_FOUND", detail
+
+
+def test_dead_letter_detail_visible_provider_ok(auth):
+    _insert_dead_letter_job(DL_JOB, GLOBAL_PID)
+    resp = auth["clients"]["main"].get(
+        f"{ADMIN_PREFIX}/global-workers/{GLOBAL_PID}/jobs/{DL_JOB}",
+        headers=auth["admin"])
+    assert resp.status_code == 200, resp.text
+    assert resp.json().get("job_id") == DL_JOB
+
+
 @pytest.mark.parametrize("name,method,path,body", CROSS_ACCOUNT,
                          ids=[c[0] for c in CROSS_ACCOUNT])
 def test_cross_account_provider_is_404(auth, name, method, path, body):

@@ -235,3 +235,27 @@ class TestCandidateSql:
         block = engine_claim_block(_BadCursor(), 1)
         assert block.allowed is False, block
         assert block.reason == "runtime_read_error", block
+
+
+class TestTaskReadFallback:
+    def test_task_read_error_fails_closed(self):
+        class _BadCursor:
+            def execute(self, *a, **k):
+                raise RuntimeError("task read failed")
+
+        block = task_claim_block(_BadCursor(), 7, "t-1")
+        assert block.allowed is False, block
+        assert block.reason == "task_read_error", block
+
+    def test_old_schema_falls_back_to_route_fields(self):
+        class _OldSchemaCursor:
+            def execute(self, sql, params=()):
+                if "pool_selector" in sql or "pool_agent_type" in sql:
+                    raise RuntimeError("no such column")
+                return self
+
+            def fetchone(self):
+                return ("t-old", "queued", 7)
+
+        block = task_claim_block(_OldSchemaCursor(), 7, "t-old")
+        assert block.allowed is True, block

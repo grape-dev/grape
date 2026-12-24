@@ -143,3 +143,20 @@ def test_scan_job_api_returns_added_disabled_updated():
     assert (out["total"], out["done"], out["added"], out["disabled"], out["updated"]) == \
         (7, 5, 2, 1, 4)
     assert out["executor"] == "worker"
+
+def test_non_ready_template_is_not_misjudged_missing():
+    """平台仍返回但状态非 ready/ok（如 pending）的模板不得被误判 missing 下线。"""
+    from src.domains.mgmt.public import reconcile_sandbox_scan_result
+
+    _tpl_row("sc-pending", "tpl-pending", enabled=1, review="published", probe="ok")
+    _tpl_row("sc-ready", "tpl-ready", enabled=1, review="published", probe="ok")
+    out = reconcile_sandbox_scan_result(
+        PID, [{"template_id": "tpl-ready", "name": "ready", "status": "ready"},
+              {"template_id": "tpl-pending", "name": "pending", "status": "pending"}],
+        actor="test")
+    assert out["disabled"] == 0, out
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT enabled, review_status, source_status, missing_since "
+                  "FROM grape_t_sandbox_templates WHERE id='sc-pending'")
+        assert c.fetchone() == (1, "published", "pending", "")
+    assert out["valid"] == 1, "pending 不计入 valid"
