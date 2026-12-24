@@ -310,7 +310,7 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
 def ensure_provider_worker_bindings(conn=None) -> int:
     """公共入口：幂等回填 provider_workers primary 绑定行（返回新增/提升行数）。
 
-    供 202612240004 版本化迁移调用，避免外部模块直接引用本文件的私有 helper。
+    供 202612250001 版本化迁移调用，避免外部模块直接引用本文件的私有 helper。
     """
     from src.kernel.session_manager import db, db_lock
 

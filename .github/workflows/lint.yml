@@ -1375,7 +1375,7 @@ jobs:
 
       - name: "Admin global workers compatibility regression (issue #7887)"
         # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：存量 Provider
-        # 回填绑定（202612240004）、审计动作码改为真实 event_type、claim_gate 五处
+        # 回填绑定（202612250001）、审计动作码改为真实 event_type、claim_gate 五处
         # fail-closed、pull worker 自升级信任链（含非法 URL/端口不得抛异常）都会静默回归。
         # 前端 401/403 与 scan 软入队用例依赖 node_modules，登记在 frontend-browser-baseline。
         run: |

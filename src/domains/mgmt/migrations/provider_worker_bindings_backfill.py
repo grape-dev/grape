@@ -1,4 +1,4 @@
-"""Provider/Worker primary binding backfill (202612240004).
+"""Provider/Worker primary binding backfill (202612250001).
 
 202612230004 (worker_core) already runs ``_backfill_provider_worker_bindings``
 for fresh databases, but deployments that had stamped 202612230004 before this
@@ -44,7 +44,7 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
         return
     if not table_exists(c, PROVIDER_WORKERS):
         raise RuntimeError(
-            f"202612240004 post_check 未收敛：缺表 {PROVIDER_WORKERS}")
+            f"202612250001 post_check 未收敛：缺表 {PROVIDER_WORKERS}")
     missing = c.execute(
         f"SELECT COUNT(*) FROM {PROVIDER_CONFIG} p "
         f"WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
@@ -54,5 +54,5 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
     count = int((missing or [0])[0] or 0)
     if count:
         raise RuntimeError(
-            f"202612240004 post_check 未收敛：{count} 个 Provider 缺 "
+            f"202612250001 post_check 未收敛：{count} 个 Provider 缺 "
             f"provider_workers 绑定行（未盖章，下次启动重试）")
