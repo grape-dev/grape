@@ -500,6 +500,9 @@
       "insight",
       "runtime"
     ],
+    "grape_t_plugin_call_logs": [
+      "insight"
+    ],
     "grape_t_repo_credentials": [
       "mgmt",
       "runtime"
