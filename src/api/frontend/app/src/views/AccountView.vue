@@ -849,7 +849,7 @@ function saveProfile() {
       G.app.showToast(t('profile_saved_success'))
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
 
@@ -960,7 +960,7 @@ function registerOAuthPopup(win) {
 function translateOAuthError(errorCode) {
   const key = 'app.login.oauth_error_' + errorCode
   const v = G.I18N.t(key)
-  return v && v !== key ? v : errorCode || '操作失败'
+  return v && v !== key ? v : errorCode || G.I18N.t('common.operation_failed')
 }
 function confirmBindSuccess(provider, btn, fromPostMessage) {
   const beforeBindings = profile.value.bindings || []
@@ -1090,7 +1090,7 @@ function showTransferConfirm(provider, ticket, token) {
           let msg
           if (code === 409) msg = t('already_bound_to_another')
           else if (code === 401) msg = t('token_invalid_expired', { platform: pName(provider) })
-          else msg = (e && e.message) || '操作失败'
+          else msg = (e && e.message) || G.I18N.t('common.operation_failed')
           if (errEl) {
             errEl.textContent = msg
             errEl.style.display = 'block'
@@ -1196,7 +1196,7 @@ function onUnbindError(e) {
   if (e && e.detail && e.detail.need_set_password) {
     G.app.showToast(t('keep_one_login_method'), t('set_password_before_unbind'))
   } else {
-    G.app.showToast(e.message || '操作失败')
+    G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
   }
 }
 
@@ -1360,7 +1360,7 @@ function showChangePassword() {
             G.app.showToast(t('err_password_autofill'))
             return
           }
-          G.app.showToast((e && e.message) || '操作失败')
+          G.app.showToast((e && e.message) || G.I18N.t('common.operation_failed'))
         })
     }
     const forgot = root.querySelector('#forgotLink')
@@ -1426,7 +1426,7 @@ function showResetPassword() {
           root.querySelector('#rpStep2').style.display = 'flex'
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
     root.querySelector('#rpCancel').onclick = closeModal
@@ -1448,7 +1448,7 @@ function showResetPassword() {
           }, 1500)
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
   })
@@ -1505,7 +1505,7 @@ function showSetPassword() {
           root.querySelector('#spStep2').style.display = 'flex'
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
     root.querySelector('#spCancel').onclick = closeModal
@@ -1523,13 +1523,13 @@ function showSetPassword() {
           loadTab()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     }
   })
 }
 // Issue #3469 P：改绑链 400 一律带 error_code，四种失败原因必须可区分；
-// 原来弹层只 showToast(e.message || '操作失败')，把「邮箱被占」和「验证码过期」压成一句。
+// 原来弹层只 showToast(e.message || G.I18N.t('common.operation_failed'))，把「邮箱被占」和「验证码过期」压成一句。
 const CE_ERR_KEY = {
   EMAIL_FORMAT: 'err_email_format',
   EMAIL_SAME: 'err_email_same',
@@ -1548,7 +1548,7 @@ function changeEmailErrText(e) {
     if (v && v !== full) return v
     return DEFAULTS[key] || key
   }
-  return (e && e.message) || '操作失败'
+  return (e && e.message) || G.I18N.t('common.operation_failed')
 }
 // Issue #3469 G：改绑前必须二次认证，因子档位由 send-code 返回的 require_factor 决定：
 //   password       → 当前密码框
@@ -1793,7 +1793,7 @@ function showDeleteAccount() {
             G.app.showToast(t('code_sent'))
           })
           .catch(function (e) {
-            G.app.showToast(e.message || '操作失败')
+            G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
           })
       }
     root.querySelectorAll('[data-daoauth]').forEach(function (b) {
@@ -1822,7 +1822,7 @@ function doDeleteAccount() {
       }, 2000)
     })
     .catch(function (e) {
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
 function doDeleteOauth(provider) {
@@ -1873,11 +1873,11 @@ function doDeleteOauth(provider) {
             })
             .catch(function (e) {
               modal.locked = false
-              G.app.showToast(e.message || '操作失败')
+              G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
             })
         } else {
           modal.locked = false
-          G.app.showToast(data.error || '操作失败')
+          G.app.showToast(data.error || G.I18N.t('common.operation_failed'))
         }
       }
       G.window.addEventListener('message', handler)
@@ -1890,7 +1890,7 @@ function doDeleteOauth(provider) {
           handled = true
           cleanup()
           modal.locked = false
-          G.app.showToast('操作失败')
+          G.app.showToast(G.I18N.t('common.operation_failed'))
         }
       }, 500)
       timeoutId = setTimeout(function () {
@@ -1909,7 +1909,7 @@ function doDeleteOauth(provider) {
         /* ignore */
       }
       modal.locked = false
-      G.app.showToast(e.message || '操作失败')
+      G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
     })
 }
 
@@ -2224,7 +2224,7 @@ function showCreateApiKey() {
           loadApiKeys()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     },
   })
@@ -2243,7 +2243,7 @@ function copyApiKey(key) {
       document.execCommand('copy')
       G.app.showToast(t('copied'))
     } catch (e) {
-      G.app.showToast('复制失败')
+      G.app.showToast(G.I18N.t('common.copy_failed'))
     }
     ta.remove()
   }
@@ -2258,7 +2258,7 @@ function revokeApiKey(k) {
           loadApiKeys()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
         })
     },
     { danger: true }

@@ -119,10 +119,9 @@
       <!-- PR 订阅 -->
       <div class="det-card-wrap dbv-prsub">
         <div style="flex: 1; min-width: 0">
-          <div class="dbv-prsub-t">PR 订阅</div>
+          <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
           <div class="dbv-prsub-d">
-            开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
-            Request，审查结果以评论形式回帖到对应 PR
+            {{ t('pr_sub_desc') }}
           </div>
         </div>
         <span class="dbv-switch" :class="{ on: createPrSub }" @click="createPrSub = !createPrSub"
@@ -243,7 +242,7 @@
                 @update:model-value="(v) => pickLinkedRepo(i, v)"
               />
               <select v-model="lr.branch" class="dbv-lrbranch">
-                <option value="">分支（默认 main）</option>
+                <option value="">{{ t('branch_default') }}</option>
                 <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                   {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                 </option>
@@ -505,17 +504,16 @@
               v-if="!(flowEditing ? editNodes : viewNodes).length"
               style="padding: 20px; text-align: center; color: var(--t3)"
             >
-              无 Agent 节点
+              {{ t('no_agent_nodes') }}
             </div>
           </div>
         </div>
         <!-- PR 订阅 -->
         <div class="det-card-wrap dbv-prsub">
           <div style="flex: 1; min-width: 0">
-            <div class="dbv-prsub-t">PR 订阅</div>
+            <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
             <div class="dbv-prsub-d">
-              开启后，QA Agent 将自动审查所有目标分支匹配本 Loop 工作分支的 Pull
-              Request，审查结果以评论形式回帖到对应 PR
+              {{ t('pr_sub_desc') }}
             </div>
           </div>
           <span class="dbv-switch" :class="{ on: detailPrSub }" @click="togglePrSubscription()"
@@ -666,7 +664,7 @@
                   @update:model-value="(v) => pickLinkedRepo(i, v)"
                 />
                 <select v-model="lr.branch" class="dbv-lrbranch">
-                  <option value="">分支（默认 main）</option>
+                  <option value="">{{ t('branch_default') }}</option>
                   <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                     {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                   </option>
@@ -947,7 +945,7 @@
                   </svg>
                 </button>
               </div>
-              <p v-if="s.description" class="wb-loop-desc" :title="s.description">{{ s.description }}</p>
+              <p class="wb-loop-desc" :title="s.description || undefined">{{ s.description }}</p>
               <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
               <div class="wb-loop-ring" v-html="loopRingHtmlById[s.id]"></div>
               <div class="wb-loop-foot">
@@ -1455,8 +1453,8 @@
               >
                 <span class="dbv-secarrow" :style="{ background: engineModal.collapse[sec.key] ? '#e8e8ed' : 'rgba(0,0,0,.06)' }" :title="engineModal.collapse[sec.key] ? t('dv2.expand_group') : t('dv2.collapse_group')">{{ engineModal.collapse[sec.key] ? '▶' : '▼' }}</span>
                 <span class="dbv-sectitle" :class="sec.key">{{ sec.title }}</span>
-                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">（已折叠）</span>
-                <span class="dbv-seccount">{{ sec.list.length }} 台</span>
+                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">{{ t('selector_collapsed') }}</span>
+                <span class="dbv-seccount">{{ t('selector_unit_count', { count: sec.list.length }) }}</span>
               </div>
               <div v-if="!engineModal.collapse[sec.key]" class="dbv-secbody">
                 <div
@@ -1508,7 +1506,7 @@
                     }}</span>
                     <template v-else-if="sec.key === 'offline'">
                       <span class="dbv-prevmark off">⚠ {{ reasonLabel(p.reason) }}</span>
-                      <span class="dbv-prevmarkoff">恢复后可承接</span>
+                      <span class="dbv-prevmarkoff">{{ t('selector_recover_accept') }}</span>
                     </template>
                     <template v-else>
                       <span
@@ -1574,7 +1572,7 @@
               </div>
             </div>
             <span class="dbv-engspacer"></span>
-            <span class="dbv-engclear" @click="engCurIds = []">全不选</span>
+            <span class="dbv-engclear" @click="engCurIds = []">{{ t('selector_clear_all') }}</span>
           </div>
         </template>
         <input
@@ -1736,8 +1734,8 @@
     <!-- ═══ 密钥明文取回（#885，密码二次确认） ═══ -->
     <div v-if="revealDlg.open" class="rtv-modal-ov" @click.self="closeReveal()">
       <div class="dbv-copymodal">
-        <h3>查看明文：{{ revealDlg.name }}</h3>
-        <p class="dbv-copy-hint">查看密钥明文需重新输入 Grape 密码确认，读取动作将记入审计日志。</p>
+        <h3>{{ t('reveal_title_prefix') }}{{ revealDlg.name }}</h3>
+        <p class="dbv-copy-hint">{{ t('reveal_hint') }}</p>
         <input
           v-model="revealDlg.password"
           type="password"
@@ -1828,7 +1826,7 @@ import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
-import { pluginsEnabled } from '../lib/features.js'
+import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
@@ -1938,7 +1936,8 @@ watch(sceneView, function (v) {
 const sceneMineTotal = ref(null)
 const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
-const PAGE_SIZES = [12, 24, 48]
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1960,15 +1959,19 @@ function pt(key, params) {
   })
 }
 const initialScenePageSize = Number(G.window._sceneListPageSize)
-const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : 12)
+const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : _UI.pageSizeDefault)
 const sceneGotoDraft = ref(String(scenePage.value))
 const scenePagerTotal = computed(() =>
   Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length
 )
-const scenePagerVisible = computed(() => scenePagerTotal.value > 0)
-const sceneTotalPages = computed(() =>
-  Math.max(1, Math.ceil(scenePagerTotal.value / scenePageSize.value))
+const scenePagerVisible = computed(
+  () => scenePagerTotal.value > 0 && PAGE_SIZES.length > 0 && scenePageSize.value != null
 )
+const sceneTotalPages = computed(() => {
+  const size = scenePageSize.value
+  if (size == null) return 1
+  return Math.max(1, Math.ceil(scenePagerTotal.value / size))
+})
 const scenePageNums = computed(() => {
   const tp = sceneTotalPages.value
   const cur = scenePage.value
@@ -2024,7 +2027,7 @@ function clearSceneSearch() {
   sceneQuery.value = ''
   commitSceneSearch()
 }
-function sceneGotoPage(n) {
+function sceneGoToPage(n) {
   const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), sceneTotalPages.value)
   if (target === scenePage.value) {
     sceneGotoDraft.value = String(scenePage.value)
@@ -2035,10 +2038,10 @@ function sceneGotoPage(n) {
   reloadSceneList()
 }
 function scenePrevPage() {
-  if (scenePage.value > 1) sceneGotoPage(scenePage.value - 1)
+  if (scenePage.value > 1) sceneGoToPage(scenePage.value - 1)
 }
 function sceneNextPage() {
-  if (scenePage.value < sceneTotalPages.value) sceneGotoPage(scenePage.value + 1)
+  if (scenePage.value < sceneTotalPages.value) sceneGoToPage(scenePage.value + 1)
 }
 function sceneApplyGoto() {
   const digits = String(sceneGotoDraft.value == null ? '' : sceneGotoDraft.value).replace(/\D/g, '')
@@ -2046,7 +2049,7 @@ function sceneApplyGoto() {
     sceneGotoDraft.value = String(scenePage.value)
     return
   }
-  sceneGotoPage(parseInt(digits, 10))
+  sceneGoToPage(parseInt(digits, 10))
 }
 function sceneOnPageSizeChange(ev) {
   const size = Number(ev.target.value)
@@ -2732,8 +2735,8 @@ const selSummaryText = computed(function () {
   if (!total) return t('selector_zero_hit')
   const head = hasTags
     ? t('selector_hit_count', { count: total })
-    : t('selector_broadcast') + ' ' + total + ' ' + '个引擎'
-  return head + ' · ' + hitCount + ' 在线' + (offCount ? ' · ' + offCount + ' 离线' : '') + t('selector_hit_note')
+    : t('selector_broadcast') + ' ' + t('engine_count', { count: total })
+  return head + ' · ' + t('selector_online_count', { count: hitCount }) + (offCount ? ' · ' + t('selector_offline_count', { count: offCount }) : '') + t('selector_hit_note')
 })
 const selSummaryStyle = computed(function () {
   const preview = selectorPreviewData()
@@ -2923,7 +2926,7 @@ function engineDisplayName(e) {
   const en = String(
     (e && (e.display_name || e.engine_name || e.name || e.instance_name)) || ''
   ).trim()
-  const wn = String((e && e.worker_name) || '').trim() || '未命名设备'
+  const wn = String((e && e.worker_name) || '').trim() || t('unnamed_device')
   return en ? en + '（' + wn + '）' : wn
 }
 function currentRepo() {
@@ -3276,7 +3279,7 @@ function submitReveal() {
   if (!f) return
   const sceneId = detail.value ? detail.value.id : ''
   if (!sceneId) {
-    revealDlg.error = '当前上下文不支持取回明文'
+    revealDlg.error = t('reveal_err_unsupported')
     return
   }
   revealDlg.busy = true
@@ -3300,10 +3303,10 @@ function submitReveal() {
       revealDlg.busy = false
       const dd = (e && e.detail) || {}
       if (dd.need_set_password) {
-        revealDlg.error = '请先在账户设置中设置登录密码后再取回明文'
+        revealDlg.error = t('reveal_err_no_password')
         return
       }
-      revealDlg.error = dd.message || dd.detail || (e && e.message) || '取回明文失败'
+      revealDlg.error = dd.message || dd.detail || (e && e.message) || t('reveal_err_failed')
     })
 }
 // 场景标签显示名
@@ -3418,8 +3421,7 @@ function engineBadgeHtml(node) {
   if (st.offline > 0) {
     const label =
       st.offline < st.total
-        ? t('engine_offline_partial', { total: st.total, offline: st.offline }) ||
-          `${st.total} 台引擎 · ${st.offline} 离线`
+        ? t('engine_offline_partial', { total: st.total, offline: st.offline })
         : t('engine_offline_all')
     return `<span class="dbv-engbadge red">${esc(label)}</span>`
   }
@@ -3888,7 +3890,8 @@ const hostBanner = computed(() => {
   // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
   const ph = d.push_credential_health || ''
   if (!hs && !ph) return null
-  const err = d.host_error ? '：' + d.host_error : ''
+  const err =
+    d.host_error && (!G.I18N.getLang || G.I18N.getLang() !== 'en') ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
   if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
     return {
@@ -4565,7 +4568,7 @@ function createNewBranch() {
       newBranchOpen.value = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '创建失败')
+      app().showToast(e.detail?.message || e.message || t('create_failed'))
     })
 }
 function addLinkedRepo() {
@@ -5412,7 +5415,7 @@ function saveAdvancedOptions() {
       app().showToast(t('adv_options_saved'))
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
     })
 }
 // 内联编辑（名称/描述）
@@ -5831,7 +5834,7 @@ function saveDeployUrl() {
       app().showToast(t('save'))
     })
     .catch(function (e) {
-      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || '保存失败')
+      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || t('save_failed'))
     })
 }
 // 长按 600ms 进入编辑（桌面右键同样触发）
@@ -6024,7 +6027,7 @@ function saveSceneRecommend() {
       recDlg.open = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
     })
 }
 

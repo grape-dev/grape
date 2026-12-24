@@ -187,6 +187,15 @@ const app = (() => {
   // Issue #3395：插件市场前端入口开关——唯一数据源 = 服务端 shell 注入的
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py）。
+  // 未配置时服务端下发 <undecided: ...> 占位，前端不写入默认值/钳制边界；
+  // 登记见 docs/10-design/grape-context/pending-values.md。
+  const _UI_CFG = (window.__FEATURES__ && window.__FEATURES__.ui) || {};
+  function _uiNum(v) {
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  }
+  const UI_DRAG_THRESHOLD_PX = _uiNum(_UI_CFG.drag_threshold_px);
+  const PAGE_SIZE_DEFAULT = Array.isArray(_UI_CFG.page_sizes) ? _uiNum(_UI_CFG.page_size_default) : null;
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
   const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
@@ -792,7 +801,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         }
         html += '<option value="' + _escOpt(_valPin) + '"'
           + (_rkPin ? ' data-rk="' + _escOpt(_rkPin) + '"' : '') + selected + '>'
-          + _escOpt('★ ' + _labelPin) + '</option>';
+          + _escOpt(_labelPin) + '</option>';
       });
       html += '</optgroup>';
     }
@@ -914,9 +923,52 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   // ── Issue #5269：仓库选择弹层（搜索内嵌 + 来源多选 + 平台分组，对齐「选择引擎」）──
+  function _bindRepoChipScroll(wrap) {
+    if (!wrap || wrap._chipScrollBound) return;
+    wrap._chipScrollBound = true;
+    wrap.addEventListener('wheel', function(ev) {
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      wrap.scrollLeft += ev.deltaY;
+      ev.preventDefault();
+    }, { passive: false });
+    var dragging = false, moved = false, startX = 0, startLeft = 0, suppress = false;
+    wrap.addEventListener('pointerdown', function(ev) {
+      if (ev.pointerType === 'touch' || ev.button !== 0) return;
+      if (wrap.scrollWidth <= wrap.clientWidth + 1) return;
+      dragging = true; moved = false; startX = ev.clientX; startLeft = wrap.scrollLeft;
+    });
+    wrap.addEventListener('pointermove', function(ev) {
+      if (!dragging) return;
+      var dx = ev.clientX - startX;
+      var passed = UI_DRAG_THRESHOLD_PX === null ? dx !== 0 : Math.abs(dx) > UI_DRAG_THRESHOLD_PX;
+      if (passed) { moved = true; wrap.classList.add('is-dragging'); }
+      if (!moved) return;
+      wrap.scrollLeft = startLeft - dx;
+      ev.preventDefault();
+    });
+    function endDrag() {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove('is-dragging');
+      if (moved) { suppress = true; setTimeout(function() { suppress = false; }, 0); }
+      moved = false;
+    }
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    wrap.addEventListener('pointerleave', endDrag);
+    wrap.addEventListener('click', function(ev) {
+      if (!suppress) return;
+      suppress = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+    }, true);
+  }
+
   function _renderRepoProviderChips() {
     var wrap = $('repoProviderChips');
     if (!wrap) return;
+    _bindRepoChipScroll(wrap);
     // 与列表同作用域：来源标签只呈现当前组织作用域内真实可见的来源，
     // 否则跨组织账号会看到「有该来源标签、筛选却是 0 条」（架构守护附加观察）。
     // Issue #6376：来源标签同样等组织就绪后再取可见集合；未就绪不渲染，避免闪现未过滤来源。
@@ -984,6 +1036,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
       var text = String(o.textContent == null ? '' : o.textContent);
+      var _slash = text.lastIndexOf('/');
+      var shortText = _slash >= 0 ? text.slice(_slash + 1).trim() : text;
       if (v === '') {
         return text ? '<div class="sb-repoopt-empty">' + _escOpt(text) + '</div>' : '';
       }
@@ -1006,13 +1060,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
           + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
           + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
-          + (fav ? '★' : '☆') + '</button>';
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.4l2.62 5.31 5.86.85-4.24 4.13 1 5.84L12 16.78l-5.24 2.75 1-5.84L3.52 9.56l5.86-.85z"/></svg></button>';
       }
       return '<div class="sb-repoopt-row' + (o.selected ? ' is-selected' : '') + '">'
         + '<button type="button" class="sb-repoopt" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
-        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
++ '<span class="sb-repoopt-text">' + _escOpt(shortText) + '</span></button>'
         + '<a class="sb-repoopt-open" href="' + _escOpt(openUrl) + '"'
         + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
         + '" aria-label="' + _escOpt(openTitle) + '">'
@@ -1074,7 +1128,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
     if (text) {
-      label.textContent = text;
+      var shown = text;
+      var slash = shown.lastIndexOf('/');
+      if (slash >= 0) shown = shown.slice(slash + 1).trim() || shown;
+      label.textContent = shown;
       label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
@@ -4096,11 +4153,15 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         const _ownerParam = _owner ? '&created_by=' + encodeURIComponent(_owner) : '';
         const _sort = window._sceneListSort || 'id';
         const _sortParam = _sort !== 'id' ? '&sort=' + encodeURIComponent(_sort) : '';
+        const _scenePs = window._sceneListPageSize || PAGE_SIZE_DEFAULT;
+        const _scenePageQs = _scenePs
+          ? '&page=' + (window._sceneListPage || 1) + '&page_size=' + _scenePs
+          : '';
         return Promise.all([
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
         // Issue #501 A 方案：卡片+技能链合并为 with-pipeline 单一来源（原 /scenes+with-pipeline
         // 双请求查同表同页数据双倍付费，30s 自动刷新每轮省 1 请求 1 次 DB 读）
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 10) + _qParam + _ownerParam + _sortParam),
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + _scenePageQs + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中不覆盖 UI，避免丢失用户正在进行的修改

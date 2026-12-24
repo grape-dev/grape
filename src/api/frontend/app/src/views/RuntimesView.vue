@@ -89,7 +89,7 @@
         </div>
       </section>
       <div class="rtv-filters">
-        <span class="rtv-filter-lbl">筛选</span>
+        <span class="rtv-filter-lbl">{{ t('filter_label') }}</span>
         <!-- 分组标题（用户 2026-11-18 裁定：范围 / 类型 / 归属 三组各带标题，只改文案不改行为） -->
         <span class="rtv-fgrp">{{ t('fgrp_range') }}</span>
         <!-- Issue #473：范围筛选（全部/仓库/个人） -->
@@ -110,7 +110,7 @@
           :class="{ on: filterScope === s }"
           class="rtv-chip"
           @click="toggleScope(s)"
-          >{{ SCOPE_LABELS[s] || s }}</span
+          >{{ scopeLabel(s) }}</span
         >
         <template v-if="tab === 'engines'">
           <span v-if="availScenes.length" class="rtv-chip-sep"></span>
@@ -181,7 +181,7 @@
           "
           class="rtv-clear"
           @click="clearFilters"
-          >✕ 清除</span
+          >✕ {{ t('clear') }}</span
         >
       </div>
 
@@ -214,55 +214,119 @@
             </button>
           </EmptyState>
         </div>
-        <section v-if="filteredEngines.length" class="wb-runtime-list">
-          <header>
-            <h2>{{ t('workbench.engine_list') }}</h2>
-            <span>{{ t('stats.total', { count: summaryTotal }) }}</span>
-          </header>
-          <div class="wb-table-scroll">
-            <table class="wb-data-table">
-              <thead><tr>
-                <th scope="col">{{ t('label.worker') }}</th>
-                <th scope="col">{{ t('label.engine_type') }}</th>
-                <th scope="col">{{ t('label.version') }}</th>
-                <th scope="col">{{ t('workbench.status') }}</th>
-                <th scope="col">{{ t('label.skills_label') }}</th>
-                <th scope="col">{{ t('workbench.health_score') }}</th>
-                <th scope="col">{{ t('fgrp_scope') }}</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="rt in filteredEngines" :key="rt.id" @click="openEngineDetail(rt.id)">
-                  <td>
-                    <button class="wb-table-title" type="button" @click.stop="openEngineDetail(rt.id)">
-                      {{ rt.worker_name || (rt.is_local ? t('label.local') : engineDisplayName(rt)) || '—' }}
-                    </button>
-                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click.stop="copyEngineName(rt)">
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
-                    </button>
-                    <small v-if="rt.alias" class="wb-runtime-alias">{{ rt.alias }}</small>
-                  </td>
-                  <td><span class="rtv-type-tag">{{ rt.name || '—' }}</span></td>
-                  <td class="rtv-td-ver">{{ rt.version ? 'v' + rt.version : '—' }}</td>
-                  <td>
-                    <span :class="['rtv-hbadge', rt.health || 'offline']"><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span>
-                    <span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))">?</span>
-                    <span v-if="workerVersionStale(rt)" class="rtv-vstale" :title="t('label.worker_version_stale_hint')">{{ t('label.worker_version_stale') }}</span>
-                    <span v-if="rt.is_sandbox && rt.platform_enabled === false" class="rtv-pdisabled" :title="t('label.platform_disabled_tip')">{{ t('label.platform_disabled') }}</span>
-                    <span v-if="rt.roles_disabled" class="rtv-rdisabled" :title="t('label.roles_disabled_tip')">{{ t('label.roles_disabled') }}</span>
-                    <span v-if="rt.spawn_fail_degraded" class="rtv-degraded" :title="t('label.spawn_fail_degraded_hint')">{{ t('label.spawn_fail_degraded') }}</span>
-                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click.stop="readdEngine(rt)">{{ t('label.readd') }}</button>
-                  </td>
-                  <td class="rtv-td-skills">{{ (rt.local_skills || []).length }}</td>
-                  <td v-html="healthScoreHtml(rt)"></td>
-                  <td><span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span></td>
-                </tr>
-              </tbody>
-            </table>
+        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
+          <div
+            v-for="rt in filteredEngines"
+            :key="rt.id"
+            class="rtv-ecard"
+            :style="cardAlertStyle(rt)"
+            @click="openEngineDetail(rt.id)"
+          >
+            <div class="rtv-ecard-head">
+              <span class="rtv-ename">
+                <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
+                <span v-if="rt.alias" class="rtv-ename-s"
+                  >({{ engineDisplayName(rt) || '—' }})</span
+                >
+                <svg
+                  class="rtv-copy"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  @click.stop="copyEngineName(rt)"
+                >
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+              </span>
+              <span :class="['rtv-hbadge', rt.health || 'offline']"
+                ><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span
+              ><span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))"
+                >?</span
+              ><span
+                v-if="workerVersionStale(rt)"
+                class="rtv-vstale"
+                :title="t('label.worker_version_stale_hint')"
+                >⬆ {{ t('label.worker_version_stale') }}</span
+              ><!-- B5：沙箱平台禁用徽标（红边框警示，不再新建沙箱） -->
+              <span
+                v-if="rt.is_sandbox && rt.platform_enabled === false"
+                class="rtv-pdisabled"
+                :title="t('label.platform_disabled_tip')"
+                >⏸ {{ t('label.platform_disabled') }}</span
+              ><!-- 角色标签全部停用：与「未分配」区分，否则会被误读成从未配置 -->
+              <span
+                v-if="rt.roles_disabled"
+                class="rtv-rdisabled"
+                :title="t('label.roles_disabled_tip')"
+                >⏸ {{ t('label.roles_disabled') }}</span
+              ><span
+                v-if="rt.spawn_fail_degraded"
+                class="rtv-degraded"
+                :title="t('label.spawn_fail_degraded_hint')"
+                >⚠ {{ t('label.spawn_fail_degraded') }}</span
+              ><button
+                v-if="rt.detached_from_scenes || rt.spawn_fail_degraded"
+                class="rtv-readd"
+                :title="t('label.readd_hint')"
+                @click.stop="readdEngine(rt)"
+              >
+                ↩ {{ t('label.readd') }}
+              </button>
+              <span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span>
+            </div>
+            <div class="rtv-ecard-grid">
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.engine_type') }}</span> {{ rt.name }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.skills_label') }}</span>
+                {{ t('label.skills_count', { count: (rt.local_skills || []).length }) }}
+              </div>
+              <div class="rtv-kv rtv-kv-wide">
+                <span class="rtv-k">{{ t('label.version') }}</span> v{{ rt.version || '—' }}
+              </div>
+              <div class="rtv-kv rtv-kv-wide">
+                <span class="rtv-k">{{ t('label.worker') }}</span>
+                {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.scene') }}</span
+                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.tags') }}</span
+                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
+              </div>
+              <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
+              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
+                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                }}</span>
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.installed') }}</span>
+                {{ installStateText(rt) }}
+              </div>
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('health_score') }}</span> <span v-html="healthScoreHtml(rt)"></span>
+              </div>
+              <!-- Issue #865：模型（配置模型优先，回退最近使用；title 说明来源） -->
+              <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
+                <span class="rtv-k">{{ t('label.model') }}</span>
+                <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
+              </div>
+            </div>
           </div>
-        </section>
-        <!-- 分页器（TinyVUE Pager 外观，表格卡片外下方） -->
+        </div>
         <div
-          v-if="filteredEngines.length"
+          v-if="filteredEngines.length && PAGE_SIZE_OPTIONS.length && enginePageSize"
           class="tiny-pager tiny-pager__number"
           role="navigation"
           :aria-label="t('pager.nav')"
@@ -281,7 +345,7 @@
               :title="t('pager.size')"
               @change="setEnginePageSize($event.target.value)"
             >
-              <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+              <option v-for="n in PAGE_SIZE_OPTIONS" :key="n" :value="n">{{ n }}</option>
             </select>
           </div>
           <button
@@ -339,123 +403,6 @@
             </div>
           </div>
         </div>
-        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
-          <div
-            v-for="rt in filteredEngines"
-            :key="rt.id"
-            class="rtv-ecard"
-            :style="cardLeftBorder(rt.health || rt.status || 'offline', rt)"
-            @click="openEngineDetail(rt.id)"
-          >
-            <img
-              v-if="watermark(rt.page_type)"
-              :src="watermark(rt.page_type)"
-              class="rtv-watermark"
-              alt=""
-            />
-            <div class="rtv-ecard-head">
-              <span :class="['rtv-hbadge', rt.health || 'offline']"
-                ><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span
-              ><span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))"
-                >?</span
-              ><span
-                v-if="workerVersionStale(rt)"
-                class="rtv-vstale"
-                :title="t('label.worker_version_stale_hint')"
-                >⬆ {{ t('label.worker_version_stale') }}</span
-              ><!-- B5：沙箱平台禁用徽标（红边框警示，不再新建沙箱） -->
-              <span
-                v-if="rt.is_sandbox && rt.platform_enabled === false"
-                class="rtv-pdisabled"
-                :title="t('label.platform_disabled_tip')"
-                >⏸ {{ t('label.platform_disabled') }}</span
-              ><!-- 角色标签全部停用：与「未分配」区分，否则会被误读成从未配置 -->
-              <span
-                v-if="rt.roles_disabled"
-                class="rtv-rdisabled"
-                :title="t('label.roles_disabled_tip')"
-                >⏸ {{ t('label.roles_disabled') }}</span
-              ><span
-                v-if="rt.spawn_fail_degraded"
-                class="rtv-degraded"
-                :title="t('label.spawn_fail_degraded_hint')"
-                >⚠ {{ t('label.spawn_fail_degraded') }}</span
-              ><button
-                v-if="rt.detached_from_scenes || rt.spawn_fail_degraded"
-                class="rtv-readd"
-                :title="t('label.readd_hint')"
-                @click.stop="readdEngine(rt)"
-              >
-                ↩ {{ t('label.readd') }}
-              </button>
-              <span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span>
-              <span class="rtv-ename">
-                <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
-                <span v-if="rt.alias" class="rtv-ename-s"
-                  >({{ engineDisplayName(rt) || '—' }})</span
-                >
-                <svg
-                  class="rtv-copy"
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  @click.stop="copyEngineName(rt)"
-                >
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              </span>
-            </div>
-            <div class="rtv-ecard-grid">
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.engine_type') }}</span> {{ rt.name }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.version') }}</span> v{{ rt.version || '—' }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.worker') }}</span>
-                {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.skills_label') }}</span>
-                {{ t('label.skills_count', { count: (rt.local_skills || []).length }) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.scene') }}</span
-                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.tags') }}</span
-                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
-              </div>
-              <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
-              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
-                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
-                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
-                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
-                }}</span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ installStateText(rt) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">健康分</span> <span v-html="healthScoreHtml(rt)"></span>
-              </div>
-              <!-- Issue #865：模型（配置模型优先，回退最近使用；title 说明来源） -->
-              <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
-                <span class="rtv-k">{{ t('label.model') }}</span>
-                <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
       </template>
 
       <!-- Workers 卡片网格 -->
@@ -478,9 +425,13 @@
             v-for="d in sortedDevices"
             :key="d.credential_id + '-' + workerDisplayName(d)"
             class="rtv-wcard"
-            :style="workerCardBorder(d)"
+            :style="cardAlertStyle(d)"
           >
             <div class="rtv-wcard-head">
+              <span class="rtv-widentity">
+                <span class="rtv-wname">{{ workerDisplayName(d) }}</span>
+                <span v-if="d.worker_ip" class="rtv-wip">{{ d.worker_ip }}</span>
+              </span>
               <span :class="['rtv-hbadge', d.health || 'offline']"
                 ><span class="rtv-dot7"></span>{{ healthLabel(d.health)
                 }}<span v-if="healthHintKey(d)" class="rtv-hhelp" :title="t(healthHintKey(d))"
@@ -498,8 +449,6 @@
                 >⏸ {{ t('label.platform_disabled') }}</span
               >
               <span :class="['rtv-sbadge', scopeKey(d)]">{{ scopeBadgeLabel(d) }}</span>
-              <span class="rtv-wname">{{ workerDisplayName(d) }}</span>
-              <span class="rtv-wip">{{ d.worker_ip || '' }}</span>
               <button v-if="canManage(d)" class="bt bt-o rtv-wbtn rtv-wbtn-scope" @click="openScopeSwitcher(d)">
                 {{ scopeShort(d.scope) }}
               </button>
@@ -589,21 +538,83 @@
             </div>
           </div>
         </div>
-        <div v-if="totalPages('workers') > 1" class="rtv-pager">
-          <button :disabled="devPage <= 1" @click="goPage('workers', devPage - 1)">‹</button>
-          <template v-for="pn in pageNums('workers')" :key="pn">
-            <span v-if="pn === '…'" class="rtv-ellipsis">…</span>
-            <button v-else :class="{ on: pn === devPage }" @click="goPage('workers', pn)">
-              {{ pn }}
-            </button>
-          </template>
+        <div
+          v-if="sortedDevices.length && PAGE_SIZE_OPTIONS.length && devPageSize"
+          class="tiny-pager tiny-pager__number"
+          role="navigation"
+          :aria-label="t('pager.nav')"
+        >
+          <div class="tiny-pager__group tiny-pager__pull-left">
+            <div class="tiny-pager__total">
+              <span>{{ t('pager.total') }}</span
+              ><span class="tiny-pager__total-num">{{ devTotal }}</span>
+            </div>
+          </div>
+          <div class="tiny-pager__group tiny-pager__sizes">
+            <select
+              :value="devPageSize"
+              class="tiny-pager__size-select"
+              :aria-label="t('pager.size')"
+              :title="t('pager.size')"
+              @change="setWorkerPageSize($event.target.value)"
+            >
+              <option v-for="n in PAGE_SIZE_OPTIONS" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </div>
           <button
-            :disabled="devPage >= totalPages('workers')"
+            type="button"
+            class="tiny-pager__btn-prev"
+            :title="t('pager.prev')"
+            :aria-label="t('pager.prev')"
+            :disabled="devPage <= 1"
+            @click="goPage('workers', devPage - 1)"
+          >
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+          </button>
+          <div class="tiny-pager__group">
+            <ul class="tiny-pager__pages">
+              <li
+                v-for="(n, i) in workerPageButtons"
+                :key="'wpg-' + i + '-' + n"
+                :role="n === '…' ? undefined : 'button'"
+                :tabindex="n === '…' ? undefined : 0"
+                :class="{ 'is-active': n === devPage, 'is-ellipsis': n === '…' }"
+                :aria-hidden="n === '…' ? 'true' : undefined"
+                :aria-current="n === devPage ? 'page' : undefined"
+                :aria-label="n === '…' ? undefined : t('pager.page_label', { page: n })"
+                @click="n !== '…' && goPage('workers', n)"
+                @keydown.enter.prevent="n !== '…' && goPage('workers', n)"
+              >
+                {{ n }}
+              </li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            class="tiny-pager__btn-next"
+            :title="t('pager.next')"
+            :aria-label="t('pager.next')"
+            :disabled="devPage >= Math.max(1, totalPages('workers'))"
             @click="goPage('workers', devPage + 1)"
           >
-            ›
+            <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
           </button>
-          <span class="rtv-pager-sum">共 {{ devTotal }} 条 / {{ totalPages('workers') }} 页</span>
+          <div class="tiny-pager__group">
+            <div class="tiny-pager__goto">
+              <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+              <input
+                :value="devPage"
+                type="text"
+                inputmode="numeric"
+                :aria-label="t('pager.goto_page')"
+                @change="workerGoto($event.target.value, $event.target)"
+                @keydown.enter.prevent="workerGoto($event.target.value, $event.target)"
+              />
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                t('pager.unit')
+              }}</span>
+            </div>
+          </div>
         </div>
       </template>
     </template>
@@ -707,7 +718,7 @@
             {{ engineDetail.installed ? t('label.yes') : t('label.no') }}
           </div>
           <div class="rtv-kv">
-            <span class="rtv-k">健康分</span>
+            <span class="rtv-k">{{ t('health_score') }}</span>
             <span v-html="healthScoreHtml(engineDetail)"></span>
             <button
               v-if="healthCanReset(engineDetail)"
@@ -1822,8 +1833,8 @@ import {
   mergeInstalledRows as mergeRtPluginRows,
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
-import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
+import { pluginsEnabled, isFeatureEnabled, uiConfig } from '@/lib/features'
+import { loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
@@ -1837,12 +1848,6 @@ const showPlugins = pluginsEnabled()
 // ═══ 常量（与老代码一致） ═══
 // 配色：Tailwind 600（亮色）/ 400（暗色）双档，全部走页面内 CSS 变量，
 // 药丸只用「基色 14% 淡底 + 基色实字」，一个公式吃两主题。
-const RUNTIME_COLOR = {
-  online: 'var(--rtv-ok)',
-  recently_lost: 'var(--rtv-warn)',
-  offline: 'var(--t3)',
-  about_to_gc: 'var(--bar-bad)',
-}
 const HEALTH_NAMES = {
   online: 'online',
   recently_lost: 'recently_lost',
@@ -1857,12 +1862,11 @@ const HEALTH_BADGE = {
   about_to_gc: { color: 'var(--rtv-bad)', bg: 'var(--rtv-bad)' },
 }
 const SCOPE_BADGE_CFG = {
-  global: { label: '全局', color: 'var(--rtv-sc-global)', bg: 'var(--rtv-sc-global)' },
-  repo: { label: '仓库', color: 'var(--rtv-sc-repo)', bg: 'var(--rtv-sc-repo)' },
-  user: { label: '个人', color: 'var(--rtv-sc-user)', bg: 'var(--rtv-sc-user)' },
-  local: { label: '本机', color: 'var(--rtv-sc-local)', bg: 'var(--rtv-sc-local)' },
+  global: { color: 'var(--rtv-sc-global)', bg: 'var(--rtv-sc-global)' },
+  repo: { color: 'var(--rtv-sc-repo)', bg: 'var(--rtv-sc-repo)' },
+  user: { color: 'var(--rtv-sc-user)', bg: 'var(--rtv-sc-user)' },
+  local: { color: 'var(--rtv-sc-local)', bg: 'var(--rtv-sc-local)' },
 }
-const SCOPE_LABELS = { global: '全局', user: '个人', repo: '仓库', local: '本机' }
 const ENGINE_DOT = {
   opencode: 'var(--rtv-en-opencode)',
   hermes: 'var(--rtv-en-hermes)',
@@ -1912,7 +1916,11 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
-const PAGE_SIZE = 20
+// B2 待定数值：分页档位只读服务端下发的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// 未配置时为 <undecided: ...> 占位，前端不写入默认值/边界，此时一次拉取全部；登记见
+// docs/10-design/grape-context/pending-values.md。
+const _UI = uiConfig()
+const PAGE_SIZE_OPTIONS = _UI.pageSizes
 
 // ═══ 状态 ═══
 const tab = ref('engines')
@@ -1930,7 +1938,8 @@ const rtFacets = ref(null)
 const devFacets = ref(null)
 const page = ref(1)
 const devPage = ref(1)
-const enginePageSize = ref(PAGE_SIZE)
+const enginePageSize = ref(_UI.pageSizeDefault)
+const devPageSize = ref(_UI.pageSizeDefault)
 const search = ref('')
 const searchDraft = ref('')
 const filterType = ref('')
@@ -2129,7 +2138,7 @@ function scopeKey(rt) {
   return rt.is_local || rt.credential_id === 0 ? 'local' : rt.scope || 'global'
 }
 function scopeBadgeLabel(rt) {
-  return SCOPE_BADGE_CFG[scopeKey(rt)].label
+  return t('scope.' + scopeKey(rt))
 }
 function rtTagLabel(tg) {
   return tg === 'all'
@@ -2144,7 +2153,7 @@ function sceneDisplayName(name) {
 function relTime(iso) {
   if (!iso) return t('time.not_online')
   try {
-    const diff = (Date.now() - new Date(iso).getTime()) / 1000
+    const diff = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000)
     if (diff < 60) return t('time.seconds_ago', { n: Math.round(diff) })
     if (diff < 3600) return t('time.minutes_ago', { n: Math.round(diff / 60) })
     return t('time.hours_ago', { n: Math.round(diff / 3600) })
@@ -2199,25 +2208,18 @@ function copyText(txt) {
     app().showToast(t('credential.toast_copied'))
   }
 }
-// 引擎半透明底图：logo 图片水印（右下角）
-// [B6 尾/C08-A2] 图标资产从 /api/engines/meta display.icon（descriptor 派生）读取，
-// 键=后端 annotate 的 page_type（hwcloud 与 aishell 共用 AIShell.svg、aishell-dsh
-// 独立资产——2026-11-09 裁定两文件分开存可独立替换）；meta 未载入或缺 icon 返回空。
-function watermark(pageType) {
-  return engineWatermark(pageType)
-}
 function healthScoreHtml(rt) {
   const s = rt.health_score
   if (s === null || s === undefined) return '—'
   const c = s === 0 ? 'var(--r)' : s < 50 ? 'var(--y)' : 'var(--g)'
-  const hb = rt.health_heartbeat_alive === false ? ' · 失联' : ''
+  const hb = rt.health_heartbeat_alive === false ? esc(t('health_lost')) : ''
   const cf =
     rt.health_consecutive_failures > 0
-      ? ` <span class="ts t3" style="font-size:10px">连续失败${rt.health_consecutive_failures}</span>`
+      ? ` <span class="ts t3" style="font-size:11px">${esc(t('health_failures', { n: rt.health_consecutive_failures }))}</span>`
       : ''
   return (
     `<span style="color:${c};font-weight:600">${s}</span>${cf}` +
-    (hb ? `<span class="ts t3" style="font-size:10px">${hb}</span>` : '')
+    (hb ? `<span class="ts t3" style="font-size:11px">${hb}</span>` : '')
   )
 }
 function engineTagSummary(tags) {
@@ -2227,22 +2229,22 @@ function engineTagSummary(tags) {
     return String(x || '').indexOf(':') < 0
   })
   if (!shown.length)
-    return `<span style="color:var(--t3);font-size:10px">${t('empty.unassigned')}</span>`
+    return `<span style="color:var(--wb-subtle,var(--t3));font-size:11px">${t('empty.unassigned')}</span>`
   return shown
     .map((x) => {
       const color = RT_TAG_COLORS[x] || 'var(--rtv-tg-all)'
-      return `<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:600;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
     })
     .join('')
 }
 function sceneTagSummary(tags) {
   if (!tags || !tags.length)
-    return `<span style="color:var(--t3);font-size:10px">${t('empty.unassigned')}</span>`
+    return `<span style="color:var(--wb-subtle,var(--t3));font-size:11px">${t('empty.unassigned')}</span>`
   return tags
     .map((x) => {
       const dn = sceneDisplayName(x)
       const color = SCENE_TAG_COLORS[x] || 'var(--rtv-scn-default)'
-      return `<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:600;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
     })
     .join('')
 }
@@ -2254,27 +2256,14 @@ function platformDisabled(x) {
   // B5：沙箱引擎卡看 is_sandbox，凭据卡看 cred_type（后端两路字段）
   return !!((x.cred_type === 'sandbox' || x.is_sandbox) && x.platform_enabled === false)
 }
-const ABNORMAL_RING = 'var(--sh), var(--ring)'
-function cardLeftBorder(h, rt) {
-  // Issue #475/#498：在线但健康口径异常 → 红描边强化；其余沿用健康色
-  if (rt && isAbnormalEngine(rt)) {
+function cardAlertStyle(rt) {
+  if (!rt) return undefined
+  if (isAbnormalEngine(rt)) {
     const red = abnormalBorderColor(rt)
-    if (red) return { borderLeft: '3px solid ' + red, boxShadow: ABNORMAL_RING }
+    if (red) return { borderColor: red }
   }
-  // B5：沙箱平台禁用 → 红边框警示（同 legacy _platformDisabled）
-  if (rt && platformDisabled(rt)) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
-  // 角色标签全部停用 → 同样红框：这台引擎现在不会被任何任务选中
-  if (rt && rt.roles_disabled) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
-  // 旧页（origin/weekly-11）引擎卡：任何健康态都给 3px 状态色左边条，在线即绿条
-  return { borderLeft: '3px solid ' + (RUNTIME_COLOR[h] || 'var(--t3)') }
-}
-// 旧页设备卡（Workers）：在线不出彩条只留 1px 中性描边；异常态取同一套左边条颜色，
-// 但设备卡旧页没有整卡红圈（legacy 只给引擎卡加 box-shadow 红环），这里把 boxShadow 剥掉。
-function workerCardBorder(d) {
-  const h = (d && d.health) || 'offline'
-  if (h === 'online') return { borderLeft: '1px solid var(--b)' }
-  const s = cardLeftBorder(h, d)
-  return { borderLeft: s.borderLeft }
+  if (platformDisabled(rt) || rt.roles_disabled) return { borderColor: 'var(--bar-bad)' }
+  return undefined
 }
 function isOwner(d) {
   return !!(d.owner && grapeUsername && d.owner === grapeUsername)
@@ -2295,8 +2284,13 @@ const isEmpty = computed(
     !devices.value.length &&
     !hasActiveFilters.value
 )
+function pagedQuery(currentPage, pageSize) {
+  return pageSize
+    ? '?page=' + currentPage + '&page_size=' + pageSize
+    : '?page_size=0'
+}
 function loadRuntimesData() {
-  let qs = '?page=' + page.value + '&page_size=' + enginePageSize.value
+  let qs = pagedQuery(page.value, enginePageSize.value)
   // Issue #4952：搜索条件下发服务端，在分页切片前对全量可见集匹配
   if (search.value) qs += '&q=' + encodeURIComponent(search.value)
   // Issue #4952：type/scene/tag 下发服务端，在分页切片前对全量可见集过滤
@@ -2349,7 +2343,7 @@ function readdEngine(rt) {
 }
 
 function loadRuntimeDevices() {
-  let qs = '?page=' + devPage.value + '&page_size=' + PAGE_SIZE
+  let qs = pagedQuery(devPage.value, devPageSize.value)
   if (filterScope.value) qs += '&scope=' + encodeURIComponent(filterScope.value)
   if (rtRange.value && rtRange.value !== 'all') qs += '&range=' + encodeURIComponent(rtRange.value)
   if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
@@ -2478,18 +2472,18 @@ function goPage(which, p) {
 }
 function totalPages(which) {
   const total = which === 'engines' ? rtTotal.value : devTotal.value
-  const size = which === 'engines' ? enginePageSize.value : PAGE_SIZE
+  const size = which === 'engines' ? enginePageSize.value : devPageSize.value
+  if (!size) return 1
   return Math.ceil(total / size)
 }
-// 引擎表格分页：首末固定 + 当前页前后各一页，其余折叠为省略号
-const enginePageButtons = computed(function () {
-  const pages = Math.max(1, totalPages('engines'))
+function pagerButtons(which) {
+  const pages = Math.max(1, totalPages(which))
+  const cur = which === 'engines' ? page.value : devPage.value
   if (pages <= 7) {
     const all = []
     for (let i = 1; i <= pages; i++) all.push(i)
     return all
   }
-  const cur = page.value
   const set = new Set([1, pages, cur - 1, cur, cur + 1].filter(function (n) {
     return n >= 1 && n <= pages
   }))
@@ -2505,13 +2499,27 @@ const enginePageButtons = computed(function () {
       prev = n
     })
   return out
+}
+// 引擎表格分页：首末固定 + 当前页前后各一页，其余折叠为省略号
+const enginePageButtons = computed(function () {
+  return pagerButtons('engines')
+})
+const workerPageButtons = computed(function () {
+  return pagerButtons('workers')
 })
 function setEnginePageSize(v) {
-  const n = parseInt(v, 10) || PAGE_SIZE
-  if (n === enginePageSize.value) return
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === enginePageSize.value) return
   enginePageSize.value = n
   page.value = 1
   loadRuntimesData()
+}
+function setWorkerPageSize(v) {
+  const n = parseInt(v, 10)
+  if (!PAGE_SIZE_OPTIONS.includes(n) || n === devPageSize.value) return
+  devPageSize.value = n
+  devPage.value = 1
+  loadRuntimeDevices()
 }
 // 跳页输入：非数字回落到当前页码，越界夹到首末页
 function engineGoto(raw, el) {
@@ -2523,24 +2531,14 @@ function engineGoto(raw, el) {
   }
   if (el) el.value = String(page.value)
 }
-function pageNums(which) {
-  const cur = which === 'engines' ? page.value : devPage.value
-  const tp = totalPages(which)
-  if (tp <= 1) return []
-  let s = Math.max(1, cur - 3)
-  let e = Math.min(tp, s + 6)
-  if (e - s < 6) s = Math.max(1, e - 6)
-  const out = []
-  if (s > 1) {
-    out.push(1)
-    if (s > 2) out.push('…')
+function workerGoto(raw, el) {
+  const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
+  if (!isNaN(n)) {
+    const tp = Math.max(1, totalPages('workers'))
+    const target = Math.min(Math.max(1, n), tp)
+    if (target !== devPage.value) goPage('workers', target)
   }
-  for (let i = s; i <= e; i++) out.push(i)
-  if (e < tp) {
-    if (e < tp - 1) out.push('…')
-    out.push(tp)
-  }
-  return out
+  if (el) el.value = String(devPage.value)
 }
 // 筛选选项
 const availTypes = computed(() => {
@@ -2662,7 +2660,9 @@ function refreshRuntimes() {
       if (tab.value === 'workers') {
         loadRuntimeDevices()
         API()
-          .get('/settings/agent-runtimes?page=1&page_size=' + PAGE_SIZE)
+          .get('/settings/agent-runtimes?' + (enginePageSize.value
+            ? 'page=1&page_size=' + enginePageSize.value
+            : 'page_size=0'))
           .then(function (d) {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
@@ -4312,10 +4312,9 @@ onBeforeUnmount(function () {
   height: 15px;
   border-radius: 50%;
   background: var(--chip-bg);
-  color: var(--t2);
+  color: var(--wb-subtle, var(--t2));
   font-size: 10px;
-  font-weight: 700;
-  margin-left: 4px;
+  font-weight: 600;
   cursor: help;
   flex-shrink: 0;
 }
@@ -4329,8 +4328,8 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
+  font-weight: 500;
+  line-height: 1.5;
   white-space: nowrap;
 }
 /* 一键加回（2026-11-20）：原先实心 accent 药丸夹在一排「淡底+同色字」状态徽章中间，
@@ -4346,8 +4345,8 @@ onBeforeUnmount(function () {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 32%, transparent);
   color: var(--a);
   font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
+  font-weight: 500;
+  line-height: 1.5;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -4357,59 +4356,64 @@ onBeforeUnmount(function () {
 }
 /* B5：沙箱平台禁用徽标 */
 .rtv-pdisabled {
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.5;
   padding: 2px 8px;
   border-radius: 999px;
   --tag: var(--rtv-bad);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
-  font-weight: 700;
+  font-weight: 500;
 }
 /* 角色标签全部停用（enabled=0）——与沙箱平台禁用同色系，但语义是「角色被关掉」 */
 .rtv-rdisabled {
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.5;
   padding: 2px 8px;
   border-radius: 999px;
   --tag: var(--rtv-bad);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
   color: var(--tag);
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
-  font-weight: 700;
+  font-weight: 500;
 }
 /* B5：凭据卡沙箱平台行 */
 .rtv-wcard-plat {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--t2);
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
 }
 /* 平台名只读（进平台页走右侧「详情」按钮，不再做行内链接）。值色同其它字段：
    次级文字色 + 500 字重；未绑定时追加的「未绑定」后缀再降一档。 */
 .rtv-plat-name {
-  color: var(--t2);
+  color: var(--wb-muted, var(--t2));
   font-weight: 500;
 }
 .rtv-plat-btn {
-  font-size: 10px;
+  font-size: 11px;
   padding: 2px 8px;
-  border-radius: 4px;
+  border-radius: 999px;
 }
 .rtv-plat-unbound {
-  color: var(--t3);
+  color: var(--wb-subtle, var(--t3));
 }
 
 .rtv-vstale {
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
   --tag: var(--rtv-warn);
   color: var(--tag);
   background: color-mix(in srgb, var(--tag) 14%, transparent);
-  padding: 1px 8px;
+  padding: 2px 8px;
   border-radius: 999px;
-  margin-left: 4px;
   cursor: help;
 }
 /* P1-5：DevBox 凭据校验徽标（invalid 失败态显著；unknown 不得伪装可用） */
@@ -4607,37 +4611,32 @@ onBeforeUnmount(function () {
 /* 卡片网格 */
 .rtv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  grid-auto-rows: 1fr;
   gap: 12px;
 }
 .rtv-ecard {
   background: var(--c);
-  border: 1px solid var(--b);
-  border-left: 3px solid var(--t3);
-  border-radius: 0 var(--r2) var(--r2) 0;
-  padding: 14px 16px;
-  box-shadow: var(--sh);
+  border: 1px solid var(--wb-card-line, var(--b));
+  border-radius: var(--wb-card-radius, var(--r2));
+  padding: 16px 18px;
+  box-shadow: none;
   cursor: pointer;
   position: relative;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  transition: border-color 0.18s ease;
 }
-.rtv-watermark {
-  position: absolute;
-  right: 12px;
-  bottom: 8px;
-  width: 56px;
-  height: 56px;
-  object-fit: contain;
-  opacity: 0.25;
-  pointer-events: none;
+.rtv-ecard:hover {
+  border-color: var(--wb-field-line, var(--b));
 }
 .rtv-ecard-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
+  column-gap: 6px;
+  row-gap: 6px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
   min-height: 24px;
 }
@@ -4645,9 +4644,10 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  padding: 2px 8px;
   border-radius: 999px;
   white-space: nowrap;
   color: var(--tag, var(--t3));
@@ -4666,8 +4666,8 @@ onBeforeUnmount(function () {
   --tag: var(--rtv-bad);
 }
 .rtv-dot7 {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
 }
@@ -4675,10 +4675,11 @@ onBeforeUnmount(function () {
 .rtv-sbadge {
   display: inline-flex;
   align-items: center;
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 2px 8px;
   white-space: nowrap;
   vertical-align: middle;
   color: var(--tag, var(--t3));
@@ -4699,39 +4700,53 @@ onBeforeUnmount(function () {
 .rtv-ename {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   overflow: hidden;
   flex: 1;
   min-width: 0;
 }
 .rtv-ename-b {
-  font-weight: 600;
-  font-size: 14px;
+  color: var(--wb-ink, var(--t));
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  letter-spacing: -0.1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .rtv-ename-s {
-  font-size: 10px;
-  color: var(--t3);
+  font-size: 11px;
+  color: var(--wb-subtle, var(--t3));
   font-weight: 400;
 }
 .rtv-copy {
   flex-shrink: 0;
   cursor: pointer;
   transition: color 0.2s;
-  color: var(--t3);
+  color: var(--wb-subtle, var(--t3));
 }
 .rtv-copy:hover {
-  color: var(--g);
+  color: var(--wb-ink, var(--t));
 }
 .rtv-ecard-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px 16px;
-  font-size: 12px;
-  color: var(--t2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
   flex: 1;
+}
+.rtv-ecard-grid .rtv-kv {
+  min-width: 0;
+}
+.rtv-ecard-grid .rtv-kv-wide {
+  grid-column: 1 / -1;
+}
+.rtv-ecard-grid .rtv-k {
+  color: var(--wb-subtle, var(--t3));
+  min-width: 52px;
 }
 .rtv-kv {
   overflow: hidden;
@@ -4774,10 +4789,17 @@ onBeforeUnmount(function () {
   color: var(--rtv-warn);
   font-weight: 600;
 }
-/* Issue #865：模型行跨两列 + 值省略号（不与 .rtv-ellipsis 的弱化字色混用） */
+/* Issue #865：模型行跨两列 + 值省略号 */
 .rtv-kv-full {
   grid-column: 1 / -1;
   min-width: 0;
+}
+.rtv-ecard-grid .rtv-kv-full {
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  color: var(--wb-ink, var(--t));
+  font-weight: 500;
 }
 .rtv-vellipsis {
   overflow: hidden;
@@ -4824,100 +4846,129 @@ onBeforeUnmount(function () {
 }
 /* Worker 卡片 */
 .rtv-wcard {
+  display: flex;
+  flex-direction: column;
+  min-height: 168px;
   background: var(--c);
-  border: 1px solid var(--b);
-  border-radius: 0 var(--r2) var(--r2) 0;
-  padding: 12px 14px;
-  box-shadow: var(--sh);
+  border: 1px solid var(--wb-card-line, var(--b));
+  border-radius: var(--wb-card-radius, var(--r2));
+  padding: 16px 18px;
+  box-shadow: none;
+  transition: border-color 0.18s ease;
+}
+.rtv-wcard:hover {
+  border-color: var(--wb-field-line, var(--b));
 }
 .rtv-wcard-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
+  column-gap: 6px;
+  row-gap: 6px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
+  min-height: 24px;
+}
+.rtv-widentity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .rtv-wname {
-  font-weight: 600;
-  font-size: 14px;
+  min-width: 0;
+  color: var(--wb-ink, var(--t));
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  letter-spacing: -0.1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-wip {
+  flex-shrink: 0;
+  color: var(--wb-subtle, var(--t3));
   font-weight: 400;
-  color: var(--t3);
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rtv-wcard-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  font-size: 12px;
-  color: var(--t2);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
 }
 .rtv-wcard-cols {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  gap: 8px 16px;
   flex: 1;
   min-width: 0;
   flex-wrap: wrap;
+}
+.rtv-wcard .rtv-k {
+  color: var(--wb-subtle, var(--t3));
+  line-height: 1.55;
+}
+.rtv-wcard .rtv-kv b {
+  font-weight: 500;
 }
 .rtv-wcard-engines {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--t2);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, var(--b));
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--wb-muted, var(--t2));
+}
+.rtv-wcard-engines > .rtv-k {
+  line-height: 1.55;
 }
 .rtv-wcard-clis {
-  flex: 1;
-  min-width: 0;
-  word-break: break-all;
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 .rtv-cli {
-  cursor: pointer;
-  color: #235ec7;
-  text-decoration: underline;
-}
-/* 分页 */
-.rtv-pager {
-  display: flex;
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 12px 0;
-  flex-wrap: wrap;
-}
-.rtv-pager button {
-  padding: 4px 10px;
-  border: 1px solid var(--b);
-  border-radius: 6px;
-  background: var(--c);
-  color: var(--t);
-  font-size: 12px;
-  cursor: pointer;
-  margin: 0 2px;
-}
-.rtv-pager button.on {
-  border-color: var(--a);
-  background: var(--a);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-.rtv-pager button:disabled {
-  color: var(--t3);
-  cursor: default;
-}
-.rtv-ellipsis {
-  color: var(--t3);
-  font-size: 12px;
-  padding: 0 4px;
-}
-.rtv-pager-sum {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--a) 18%, transparent);
+  background: color-mix(in srgb, var(--a) 8%, transparent);
+  color: var(--a);
   font-size: 11px;
-  color: var(--t3);
-  margin-left: 8px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  text-decoration: none;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
 }
+.rtv-cli:hover {
+  background: color-mix(in srgb, var(--a) 14%, transparent);
+  border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+
 /* 图例 */
 .rtv-legend {
   display: flex;
@@ -5616,10 +5667,12 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
-  border-radius: 10px;
-  border: 1px solid var(--b);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--wb-line, var(--b));
   font-size: 11px;
+  line-height: 1.5;
+  color: var(--wb-muted, var(--t2));
   background: var(--bg2);
 }
 .rtv-repo-chip.primary {

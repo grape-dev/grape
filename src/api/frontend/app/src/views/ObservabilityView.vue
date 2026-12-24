@@ -206,16 +206,16 @@
                 </div>
               </div>
             </div>
-            <div v-if="sortedWorkers.length" class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+            <div v-if="sortedWorkers.length" class="tiny-pager tiny-pager__number" role="navigation" :aria-label="t('pager.nav')">
               <div class="tiny-pager__group tiny-pager__pull-left">
-                <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ sortedWorkers.length }}</span></div>
+                <div class="tiny-pager__total"><span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ sortedWorkers.length }}</span></div>
               </div>
               <div class="tiny-pager__group tiny-pager__sizes">
-                <select :value="workerPageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setWorkerPageSize">
+                <select :value="workerPageSize" class="tiny-pager__size-select" :aria-label="t('pager.size')" @change="setWorkerPageSize">
                   <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
                 </select>
               </div>
-              <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="workerPage === 0" @click="workerPage--">
+              <button type="button" class="tiny-pager__btn-prev" :title="t('pager.prev')" :aria-label="t('pager.prev')" :disabled="workerPage === 0" @click="workerPage--">
                 <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
               </button>
               <div class="tiny-pager__group">
@@ -233,14 +233,14 @@
                   </li>
                 </ul>
               </div>
-              <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="workerPage >= workerTotalPages - 1" @click="workerPage++">
+              <button type="button" class="tiny-pager__btn-next" :title="t('pager.next')" :aria-label="t('pager.next')" :disabled="workerPage >= workerTotalPages - 1" @click="workerPage++">
                 <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
               </button>
               <div class="tiny-pager__group">
                 <div class="tiny-pager__goto">
-                  <span class="tiny-pager__goto-text">跳至</span>
-                  <input v-model="workerGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyWorkerGoto" @keydown.enter.prevent="applyWorkerGoto" />
-                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                  <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                  <input v-model="workerGotoDraft" type="text" inputmode="numeric" :aria-label="t('pager.goto_page')" @change="applyWorkerGoto" @keydown.enter.prevent="applyWorkerGoto" />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                 </div>
               </div>
             </div>
@@ -276,7 +276,7 @@
                       <th>{{ t('col_engine') }}</th>
                       <th>{{ t('col_version') }}</th>
                       <th>{{ t('col_health') }}</th>
-                      <th>健康分</th>
+                      <th>{{ t('col_health_score') }}</th>
                       <th>{{ t('col_busy') }}</th>
                       <th>{{ t('col_avg_duration') }}</th>
                       <th>{{ t('col_token') }}</th>
@@ -332,17 +332,17 @@
                 v-if="filteredRuntimes.length"
                 class="tiny-pager tiny-pager__number"
                 role="navigation"
-                aria-label="分页"
+                :aria-label="t('pager.nav')"
               >
                 <div class="tiny-pager__group tiny-pager__pull-left">
-                  <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ filteredRuntimes.length }}</span></div>
+                  <div class="tiny-pager__total"><span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ filteredRuntimes.length }}</span></div>
                 </div>
                 <div class="tiny-pager__group tiny-pager__sizes">
-                  <select :value="runtimePageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setRuntimePageSize">
+                  <select :value="runtimePageSize" class="tiny-pager__size-select" :aria-label="t('pager.size')" @change="setRuntimePageSize">
                     <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
                   </select>
                 </div>
-                <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="runtimePage === 0" @click="runtimePage--">
+                <button type="button" class="tiny-pager__btn-prev" :title="t('pager.prev')" :aria-label="t('pager.prev')" :disabled="runtimePage === 0" @click="runtimePage--">
                   <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
                 </button>
                 <div class="tiny-pager__group">
@@ -360,14 +360,14 @@
                     </li>
                   </ul>
                 </div>
-                <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="runtimePage >= runtimeTotalPages - 1" @click="runtimePage++">
+                <button type="button" class="tiny-pager__btn-next" :title="t('pager.next')" :aria-label="t('pager.next')" :disabled="runtimePage >= runtimeTotalPages - 1" @click="runtimePage++">
                   <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
                 </button>
                 <div class="tiny-pager__group">
                   <div class="tiny-pager__goto">
-                    <span class="tiny-pager__goto-text">跳至</span>
-                    <input v-model="runtimeGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyRuntimeGoto" @keydown.enter.prevent="applyRuntimeGoto" />
-                    <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                    <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                    <input v-model="runtimeGotoDraft" type="text" inputmode="numeric" :aria-label="t('pager.goto_page')" @change="applyRuntimeGoto" @keydown.enter.prevent="applyRuntimeGoto" />
+                    <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                   </div>
                 </div>
               </div>
@@ -459,18 +459,18 @@
           v-if="sbx.rows.length"
           class="tiny-pager tiny-pager__number"
           role="navigation"
-          aria-label="分页"
+          :aria-label="t('pager.nav')"
         >
           <div class="tiny-pager__group tiny-pager__pull-left">
             <div class="tiny-pager__total">
-              <span>总条数：</span><span class="tiny-pager__total-num">{{ sbx.total }}</span>
+              <span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ sbx.total }}</span>
             </div>
           </div>
           <div class="tiny-pager__group tiny-pager__sizes">
             <select
               :value="sbx.pageSize"
               class="tiny-pager__size-select"
-              aria-label="每页显示条数"
+              :aria-label="t('pager.size')"
               @change="sbxSetPageSize"
             >
               <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
@@ -479,8 +479,8 @@
           <button
             type="button"
             class="tiny-pager__btn-prev"
-            title="上一页"
-            aria-label="上一页"
+            :title="t('pager.prev')"
+            :aria-label="t('pager.prev')"
             :disabled="sbx.page <= 1"
             @click="sbxGoto(sbx.page - 1)"
           >
@@ -504,8 +504,8 @@
           <button
             type="button"
             class="tiny-pager__btn-next"
-            title="下一页"
-            aria-label="下一页"
+            :title="t('pager.next')"
+            :aria-label="t('pager.next')"
             :disabled="sbx.page >= sbxTotalPages"
             @click="sbxGoto(sbx.page + 1)"
           >
@@ -513,16 +513,16 @@
           </button>
           <div class="tiny-pager__group">
             <div class="tiny-pager__goto">
-              <span class="tiny-pager__goto-text">跳至</span>
+              <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
               <input
                 v-model="sbxGotoDraft"
                 type="text"
                 inputmode="numeric"
-                aria-label="跳至页码"
+                :aria-label="t('pager.goto_page')"
                 @change="sbxApplyGoto"
                 @keydown.enter.prevent="sbxApplyGoto"
               />
-              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+              <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
             </div>
           </div>
         </div>
@@ -711,18 +711,18 @@
               v-if="pgItems.length"
               class="tiny-pager tiny-pager__number"
               role="navigation"
-              aria-label="分页"
+              :aria-label="t('pager.nav')"
             >
               <div class="tiny-pager__group tiny-pager__pull-left">
                 <div class="tiny-pager__total">
-                  <span>总条数：</span><span class="tiny-pager__total-num">{{ pgTotal }}</span>
+                  <span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ pgTotal }}</span>
                 </div>
               </div>
               <div class="tiny-pager__group tiny-pager__sizes">
                 <select
                   :value="pgPageSize"
                   class="tiny-pager__size-select"
-                  aria-label="每页显示条数"
+                  :aria-label="t('pager.size')"
                   @change="pgSetPageSize"
                 >
                   <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
@@ -731,8 +731,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-prev"
-                title="上一页"
-                aria-label="上一页"
+                :title="t('pager.prev')"
+                :aria-label="t('pager.prev')"
                 :disabled="pgPage <= 0"
                 @click="pgGoPage(-1)"
               >
@@ -756,8 +756,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-next"
-                title="下一页"
-                aria-label="下一页"
+                :title="t('pager.next')"
+                :aria-label="t('pager.next')"
                 :disabled="pgPage >= pgTotalPages - 1"
                 @click="pgGoPage(1)"
               >
@@ -765,16 +765,16 @@
               </button>
               <div class="tiny-pager__group">
                 <div class="tiny-pager__goto">
-                  <span class="tiny-pager__goto-text">跳至</span>
+                  <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
                   <input
                     v-model="pgGotoDraft"
                     type="text"
                     inputmode="numeric"
-                    aria-label="跳至页码"
+                    :aria-label="t('pager.goto_page')"
                     @change="pgApplyGoto"
                     @keydown.enter.prevent="pgApplyGoto"
                   />
-                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                 </div>
               </div>
             </div>
@@ -1018,16 +1018,16 @@
                     </div>
                   </div>
                 </div>
-                <div class="tiny-pager tiny-pager__number" role="navigation" aria-label="分页">
+                <div class="tiny-pager tiny-pager__number" role="navigation" :aria-label="t('pager.nav')">
                   <div class="tiny-pager__group tiny-pager__pull-left">
-                    <div class="tiny-pager__total"><span>总条数：</span><span class="tiny-pager__total-num">{{ filteredIssues.length }}</span></div>
+                    <div class="tiny-pager__total"><span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ filteredIssues.length }}</span></div>
                   </div>
                   <div class="tiny-pager__group tiny-pager__sizes">
-                    <select :value="timelinePageSize" class="tiny-pager__size-select" aria-label="每页显示条数" @change="setTimelinePageSize">
+                    <select :value="timelinePageSize" class="tiny-pager__size-select" :aria-label="t('pager.size')" @change="setTimelinePageSize">
                       <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
                     </select>
                   </div>
-                  <button type="button" class="tiny-pager__btn-prev" title="上一页" aria-label="上一页" :disabled="timelinePage === 0" @click="timelinePage--">
+                  <button type="button" class="tiny-pager__btn-prev" :title="t('pager.prev')" :aria-label="t('pager.prev')" :disabled="timelinePage === 0" @click="timelinePage--">
                     <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
                   </button>
                   <div class="tiny-pager__group">
@@ -1045,14 +1045,14 @@
                       </li>
                     </ul>
                   </div>
-                  <button type="button" class="tiny-pager__btn-next" title="下一页" aria-label="下一页" :disabled="timelinePage >= timelineTotalPages - 1" @click="timelinePage++">
+                  <button type="button" class="tiny-pager__btn-next" :title="t('pager.next')" :aria-label="t('pager.next')" :disabled="timelinePage >= timelineTotalPages - 1" @click="timelinePage++">
                     <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
                   </button>
                   <div class="tiny-pager__group">
                     <div class="tiny-pager__goto">
-                      <span class="tiny-pager__goto-text">跳至</span>
-                      <input v-model="timelineGotoDraft" type="text" inputmode="numeric" aria-label="跳至页码" @change="applyTimelineGoto" @keydown.enter.prevent="applyTimelineGoto" />
-                      <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                      <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                      <input v-model="timelineGotoDraft" type="text" inputmode="numeric" :aria-label="t('pager.goto_page')" @change="applyTimelineGoto" @keydown.enter.prevent="applyTimelineGoto" />
+                      <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                     </div>
                   </div>
                 </div>
@@ -1353,18 +1353,18 @@
               v-if="(eventsData.events || []).length"
               class="tiny-pager tiny-pager__number"
               role="navigation"
-              aria-label="分页"
+              :aria-label="t('pager.nav')"
             >
               <div class="tiny-pager__group tiny-pager__pull-left">
                 <div class="tiny-pager__total">
-                  <span>总条数：</span><span class="tiny-pager__total-num">{{ evTotal }}</span>
+                  <span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ evTotal }}</span>
                 </div>
               </div>
               <div class="tiny-pager__group tiny-pager__sizes">
                 <select
                   :value="evPageSize"
                   class="tiny-pager__size-select"
-                  aria-label="每页显示条数"
+                  :aria-label="t('pager.size')"
                   @change="evSetPageSize"
                 >
                   <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
@@ -1373,8 +1373,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-prev"
-                title="上一页"
-                aria-label="上一页"
+                :title="t('pager.prev')"
+                :aria-label="t('pager.prev')"
                 :disabled="evPage <= 0"
                 @click="evGoPage(-1)"
               >
@@ -1398,8 +1398,8 @@
               <button
                 type="button"
                 class="tiny-pager__btn-next"
-                title="下一页"
-                aria-label="下一页"
+                :title="t('pager.next')"
+                :aria-label="t('pager.next')"
                 :disabled="evPage >= evTotalPages - 1"
                 @click="evGoPage(1)"
               >
@@ -1407,16 +1407,16 @@
               </button>
               <div class="tiny-pager__group">
                 <div class="tiny-pager__goto">
-                  <span class="tiny-pager__goto-text">跳至</span>
+                  <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
                   <input
                     v-model="evGotoDraft"
                     type="text"
                     inputmode="numeric"
-                    aria-label="跳至页码"
+                    :aria-label="t('pager.goto_page')"
                     @change="evApplyGoto"
                     @keydown.enter.prevent="evApplyGoto"
                   />
-                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">页</span>
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
                 </div>
               </div>
             </div>
@@ -3452,9 +3452,9 @@ function healthScoreHtml(rti) {
   const c = s === 0 ? 'var(--r)' : s < 50 ? 'var(--y)' : 'var(--g)'
   const cf =
     rti.health_consecutive_failures > 0
-      ? ' <span style="font-size:9px;opacity:.7">连失' + rti.health_consecutive_failures + '</span>'
+      ? ' <span style="font-size:9px;opacity:.7">' + esc(t('health_failures', { n: rti.health_consecutive_failures })) + '</span>'
       : ''
-  const hb = rti.health_heartbeat_alive === false ? ' · 失联' : ''
+  const hb = rti.health_heartbeat_alive === false ? esc(t('health_lost')) : ''
   return (
     '<span style="color:' +
     c +

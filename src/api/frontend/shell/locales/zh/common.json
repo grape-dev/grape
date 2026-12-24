@@ -138,5 +138,7 @@
   "host_status_credential_denied": "项目推送凭据无权写入该仓库（缺少写权限），需重新授权或加回协作者",
   "host_status_credential_denied_compact": "无该仓写权限",
   "host_status_fallback": "该项目托管流程未完成，Grape 部分功能不可用",
-  "invalid_scene_param": "Loop 参数缺失，已返回 Loop 列表"
+  "invalid_scene_param": "Loop 参数缺失，已返回 Loop 列表",
+  "help_aria": "说明：{title}",
+  "help_empty": "暂无说明（可在配置文件 _fields 补充）"
 }
