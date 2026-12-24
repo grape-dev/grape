@@ -37,5 +37,5 @@
 ## 本地验证记录
 
 - 新增回归：`tests/runtime/test_issue_7864_slow_endpoint_governance.py` 与 `tests/mgmt/test_issue_7864_scene_governance.py`（takeover 批量计数与边界、agent logs 免锁读、task status 窄列不解密、pipeline 窗口免锁读、场景作用域计数单查询语义、分支滚动窗口并发页序与短页停止且不再提交后续批次）。
-- 分支分页并发本地模拟（20 页 × 每页 200ms）：串行等价 4.0s，实测 1.204s，提速 3.32x，页序与 truncated 语义一致。
+- 分支分页滚动窗口并发单测验证页序与短页/错误即停语义；默认 W=1 保持串行，性能收益待并发度按 `pending-values.md` 实测收敛后记录。
 - 既有回归：scene pagination + skill display 48 passed；pipeline trace/route guard 28 passed；issue pipeline detail 相关用例 passed；check-arch PASS。

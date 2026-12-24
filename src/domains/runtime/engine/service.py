@@ -4947,8 +4947,8 @@ def lookup_task_by_event_seq(runtime_id, expected_event_seq) -> dict | None:
 
 
 def get_task_status_view(task_id) -> dict | None:
-    _cols = [x for x in _STATUS_VIEW_COLUMNS if x in _table_columns("agent_tasks")]
     with _rt_read_ctx() as c:
+        _cols = [x for x in _STATUS_VIEW_COLUMNS if x in _table_columns("agent_tasks")]
         c.execute(
             f"SELECT {', '.join(_cols)} FROM agent_tasks WHERE id=?",
             (task_id,))

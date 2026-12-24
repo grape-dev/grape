@@ -23,4 +23,4 @@
 - `python3 -m py_compile` 受改模块。
 - 新增 `tests/runtime/test_issue_7864_slow_endpoint_governance.py`（批量计数、免锁读取、窄列状态查询）与 `tests/mgmt/test_issue_7864_scene_governance.py`（场景计数语义、分支滚动窗口并发页序与短页停止）。
 - 相关既有测试：takeover、pipeline、event log、scene pagination。
-- 本地微基准对比分支串行/并发耗时，记录于 PR 描述。
+- 分支并发度默认 1（串行），W>1 的微基准在按 `pending-values.md` 实测收敛后记录于 PR 描述。
