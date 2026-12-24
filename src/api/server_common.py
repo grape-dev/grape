@@ -36,7 +36,6 @@ from src.api.startup_selfcheck import (
 )
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
-# Issue #4808：shell HTML 的 RUM 环境/版本注入（grape-env meta + data-version）
 from src.api.frontend_rum import apply_rum_env
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
@@ -1082,7 +1081,6 @@ document.documentElement.classList.remove('i18n-loading');})();
             html = apply_feature_flags(html)
             # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
             html = apply_faro_toggle(html)
-            # Issue #4808：注入 RUM 环境/版本（faro.js 读 grape-env meta 与 data-version）
             html = apply_rum_env(html, request_host)
             return html
 

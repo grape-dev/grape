@@ -29,10 +29,8 @@ from urllib.parse import unquote, urlsplit
 
 from src.kernel import security_config
 
-#: 回环主机名（与 faro.js 的 location.hostname 判据一致）
 LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "::1", "localhost"})
 
-#: 版本来源，按优先级排列
 _VERSION_ENV_SOURCES = ("GRAPE_VERSION", "GIT_COMMIT")
 
 _HTML_TAG_RE = re.compile(r"<html\b[^>]*>", re.IGNORECASE)
@@ -74,11 +72,8 @@ def rum_environment(request_host: str = "") -> str:
     return "prod" if security_config.is_production() else "dev"
 
 
-#: 本仓引擎分发独有的载体：只有本仓的 ``src`` 包才含这些路径。同名 CLI 分发同样
-#: 声明 ``top_level=src``、同样装 ``src/*.py``，按「含 src」判归属会取到它的版本号。
 _ENGINE_ONLY_PATHS = ("src/api/frontend_rum.py", "src/kernel/")
 
-#: ``direct_url.json`` 里的本仓仓库（``.../grape-dev/grape.git``；``grape-cli`` 不命中）
 _ENGINE_REPO_RE = re.compile(r"(?:^|[/:])grape-dev/grape(?:\.git)?/?$")
 
 
