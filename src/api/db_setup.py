@@ -14252,8 +14252,10 @@ from src.domains.runtime.migrations.credential_circuit_columns import (
     add_credential_circuit_columns as _fn_credential_circuit_columns,
     verify_credential_circuit_columns as _post_credential_circuit_columns,
 )
+# 取号 202612240012：原 202612240001 与 issue7716 撞号；改取 dev/dev-zrr 当前
+# 最大号 202612240009 之后的未执行顺延号（dev=测试+现网代码，新号必须大于两线最大号）。
 register_migration(
-    version="202612240001",
+    version="202612240012",
     name="credential-circuit-window-columns",
     kind="safe",
     fn=_fn_credential_circuit_columns,
@@ -15879,8 +15881,10 @@ from src.domains.runtime.migrations.comment_dispatch_ledger import (  # noqa: E4
     ensure_comment_dispatch_ledger_table as _fn_comment_dispatch_ledger,
     verify_comment_dispatch_ledger_table as _post_comment_dispatch_ledger,
 )
+# 取号 202612240013：原 202612240002 与 issue6708 撞号；改取 dev/dev-zrr 当前
+# 最大号 202612240009 之后的未执行顺延号（dev=测试+现网代码，新号必须大于两线最大号）。
 register_migration(
-    version="202612240002",
+    version="202612240013",
     name="issue4133-comment-dispatch-ledger-table",
     kind="safe",
     domains=("runtime",),
@@ -15981,6 +15985,8 @@ _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
 # 本条按节点 id 子集判定补齐缺失节点（skip 自证的精简/自定义编排不动）。
+# 取号 202612240010：原 202612210003 与 issue7074 撞号；改取 dev/dev-zrr 当前
+# 最大号 202612240009 之后的未执行顺延号（dev=测试+现网代码，新号必须大于两线最大号）。
 def _fn_fill_org_scene_template_nodes() -> None:
     if _owned_skip("devops_pipeline_scene", "fill org scene template nodes"):
         return
@@ -15990,14 +15996,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210003",
+            "migration": "202612240010",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210003",
+    version="202612240010",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -16028,12 +16034,14 @@ _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 # 同 credential_id 下全部引擎 active 合计达上限即 worker_saturated 拒绝新认领。
 # 0/空=不限额，存量行为不变。新装库由 runtime/schema_ddl.runtime_credentials 带列，
 # 存量库靠本条登记式迁移补列。
+# 取号 202612240011：原 202612210004 与 issue7146 同域撞号；改取 dev/dev-zrr 当前
+# 最大号 202612240009 之后的未执行顺延号（dev=测试+现网代码，新号必须大于两线最大号）。
 from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
     add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
 register_migration(
-    version="202612210004",
+    version="202612240011",
     name="issue6734-runtime-credential-max-concurrent",
     kind="safe",
     domains=("runtime",),
