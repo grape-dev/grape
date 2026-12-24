@@ -35,16 +35,7 @@ def _is_gitlab(provider: str) -> bool:
 def _scheme(provider: str) -> str:
     card = _platform_card(provider)
     scheme = str(getattr(card, "scheme", "") or "").strip().lower()
-    if scheme in ("http", "https"):
-        return scheme
-    from urllib.parse import urlsplit
-
-    for field in ("api_base", "download_base"):
-        candidate = str(getattr(card, field, "") or "").strip()
-        parsed = (urlsplit(candidate).scheme or "").lower() if candidate else ""
-        if parsed in ("http", "https"):
-            return parsed
-    return "https"
+    return scheme if scheme in ("http", "https") else "https"
 
 
 def repo_url(repo_key: str) -> str:

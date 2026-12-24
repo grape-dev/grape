@@ -1970,15 +1970,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
-    from src.domains.mgmt.repo_web_urls import (
-        issue_path_segment as _issue_path_segment,
-        repo_url as _repo_page_url,
-    )
+    from src.domains.mgmt.public import repo_url as _repo_page_url
 
     return {
         "repo": _actual_repo_key,
         "web_url": _repo_page_url(_actual_repo_key),
-        "web_issue_segment": _issue_path_segment(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,

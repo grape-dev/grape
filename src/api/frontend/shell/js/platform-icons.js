@@ -49,21 +49,66 @@
   // 平台 Web 域名（仓库/Issue 链接用）：目录驱动，缺省返回空串让调用方自己决定兜底。
   var HOSTS = { gitcode: 'gitcode.com', github: 'github.com', gitee: 'gitee.com', gitlab: 'gitlab.com',
     codearts: 'devcloud.huaweicloud.com', huawei: 'devcloud.huaweicloud.com' };
+  var DIALECTS = { gitcode: 'github', github: 'github', gitee: 'github', gitlab: 'gitlab',
+    codearts: 'github', huawei: 'github' };
+  var CATALOG = {};
   window.platformColor = function (provider) {
     var key = ALIAS[provider] || provider;
     return BRAND[key] || '';
   };
 
+  function catalogEntry(provider) {
+    var key = String(provider || '').toLowerCase();
+    return (key && CATALOG[key]) || {};
+  }
+
+  window.platformSetCatalog = function (platforms) {
+    CATALOG = {};
+    (platforms || []).forEach(function (p) {
+      if (p && p.provider) CATALOG[String(p.provider).toLowerCase()] = p;
+    });
+  };
+
   window.platformHost = function (provider) {
+    var entry = catalogEntry(provider);
+    if (entry.host) return entry.host;
     var key = ALIAS[provider] || provider;
     return HOSTS[key] || '';
+  };
+
+  window.platformScheme = function (provider) {
+    var entry = catalogEntry(provider);
+    return entry.scheme === 'http' || entry.scheme === 'https' ? entry.scheme : 'https';
+  };
+
+  window.platformDialect = function (provider) {
+    var entry = catalogEntry(provider);
+    if (entry.dialect) return String(entry.dialect).toLowerCase();
+    var key = ALIAS[provider] || provider;
+    return DIALECTS[key] || '';
   };
 
   window.platformRepoUrl = function (provider, repoPath) {
     var host = window.platformHost(provider);
     var path = String(repoPath || '').replace(/^\/+/, '');
     if (!host || !path) return '';
-    return 'https://' + host + '/' + path;
+    return window.platformScheme(provider) + '://' + host + '/' + path;
+  };
+
+  window.platformVcsUrl = function (provider, repoPath, path) {
+    var base = window.platformRepoUrl(provider, repoPath);
+    if (!base) return '';
+    var suffix = String(path || '');
+    if (window.platformDialect(provider) === 'gitlab') {
+      if (suffix.indexOf('/issues/') === 0) {
+        suffix = '/-/issues/' + suffix.slice('/issues/'.length);
+      } else if (suffix.indexOf('/pull/') === 0) {
+        suffix = '/-/merge_requests/' + suffix.slice('/pull/'.length);
+      } else if (suffix.indexOf('/pulls/') === 0) {
+        suffix = '/-/merge_requests/' + suffix.slice('/pulls/'.length);
+      }
+    }
+    return base + suffix;
   };
 
   window.platformLabel = function (provider) {

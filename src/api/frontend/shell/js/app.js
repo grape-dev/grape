@@ -1560,11 +1560,20 @@ function loadEngineMeta() {
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
-    loadProfile().then(() => {
+    Promise.all([loadProfile(), _loadVcsCatalog()]).then(() => {
       _bootRestore();
     }).catch(() => {
       _bootRestore();  // profile 失败时也走统一路由恢复（深链仓库 → hash 路由 → 引导页/loadRepos）
     });
+  }
+
+  function _loadVcsCatalog() {
+    if (typeof window.platformSetCatalog !== 'function') return Promise.resolve([]);
+    return API.get('/settings/vcs/platforms').then(function(d) {
+      var platforms = (d && d.platforms) || [];
+      window.platformSetCatalog(platforms);
+      return platforms;
+    }).catch(function() { return []; });
   }
 
   // 口径统一：前端粗判只认「仓库平台绑定」（平台卡目录内 provider）——
@@ -6444,6 +6453,9 @@ function _vcsUrl(repoKey, path) {
   var prov = i > 0 ? rk.slice(0, i) : '';
   var repoPath = i > 0 ? rk.slice(i + 1) : rk;
   if (!repoPath) return '';
+  if (typeof window.platformVcsUrl === 'function') {
+    return window.platformVcsUrl(prov, repoPath, path || '');
+  }
   var url = (typeof window.platformRepoUrl === 'function' && window.platformRepoUrl(prov, repoPath)) || '';
   return url ? url + (path || '') : '';
 }
