@@ -580,7 +580,7 @@ UI：Worker 行、Provider 详情 Worker 行、Worker 编辑页均给"升级指�
 
 ## 10.24 可观测性：Traces + Profiles（代码已接，平台待部署）
 
-> 口径：不再接受"后端未部署，所以只传播 ID"的旧口径。代码侧 span / W3C traceparent /
+> 本节对应架构门禁 A13 的可观测性接入要求。不再接受"后端未部署，所以只传播 ID"的旧口径。代码侧 span / W3C traceparent /
 > Pyroscope 标签已全部接线；Tempo/Pyroscope 后端由平台部署，未部署时只能是 **no-op**
 > （不阻塞、不报错、不伪造数据）。本节的"已完成"指代码接线与 InMemory 导出器证据，
 > 不表示已在 Tempo 检索到真实数据。
