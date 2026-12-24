@@ -50,6 +50,16 @@ def test_production_shell_carries_environment_and_version(client, monkeypatch):
     assert 'data-version="v2026.12.17"' in body
 
 
+def test_shell_window_version_matches_data_version(client, monkeypatch):
+    _set_env(monkeypatch, production=True)
+    monkeypatch.setenv("GRAPE_VERSION", "v2026.12.17")
+
+    body = _body(client, PUBLIC_HOST)
+
+    assert "window.GRAPE_VERSION='v2026.12.17';" in body
+    assert 'data-version="v2026.12.17"' in body
+
+
 def test_local_request_is_labelled_local_even_in_production(client, monkeypatch):
     _set_env(monkeypatch, production=True)
 
