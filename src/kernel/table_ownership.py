@@ -131,6 +131,8 @@ def residency_sample_excluded() -> set[str]:
     `foreign_owner` / `audit_foreign_copies` 仍然对它们生效，只是不参与
     `db_registry.warn_domain_table_residency` 的「表是否在该域 DSN 库里」抽样。
     适用对象：写入方在本仓之外、且在抽样环境里本来就不存在的表 —— 抽样只会产出误报。
+    该名单是「外部写入方表」的唯一显式登记：provenance 只记来源证据，
+    不得反推豁免语义（QA Standards：避免把 provenance 键当外部写入方标记）。
     """
     return set(_load_manifest().get("residency_sample_exclude") or set())
 

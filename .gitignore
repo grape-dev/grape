@@ -126,6 +126,8 @@ scripts/check_*.py
 !scripts/check_declared_deps.py
 # Issue #7697：worker 运行期 Gradle/Android SDK 环境预检（entrypoint 与调用方引用，须入库）
 !scripts/check_gradle_android_env.py
+# Issue #7250：表归属清单 ↔ information_schema 比对（验收口径，运维/CI 需复现）
+!scripts/check_table_ownership_residency.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
