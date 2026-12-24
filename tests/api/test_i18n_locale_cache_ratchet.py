@@ -25,7 +25,7 @@ LOCALES = SHELL / "locales"
 
 # 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
-LOCALE_FINGERPRINT = '062cb6a6c1ed3375'
+LOCALE_FINGERPRINT = '27674b8ea3803243'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -66,11 +66,13 @@ LOCALE_FINGERPRINT = '062cb6a6c1ed3375'
 # locales/{zh,en}/admin.json 的 admin.global_workers.*，并顺带修掉 organizations.json
 # add_member 的两处重复键（删除被后写覆盖的死词条，语义不变）——语言包指纹变化，
 # 四页 cacheVer 同步抬档：index 272→273 / admin 20261223-8→-9 / register,forgot 225→226。
+# 2026-12-24（补齐未迁移词条）：dashboard/pipeline 补 4 个漏登记 key，四页再抬一档
+# （index 273→274 / admin -9→-10 / register,forgot 226→227），重算指纹。
 CACHE_VER = {
-    'index.html': ('273', '53'),
-    'admin.html': ('20261223-9', '20261114-23'),
-    'register.html': ('226', '45'),
-    'forgot.html': ('226', '45'),
+    'index.html': ('274', '53'),
+    'admin.html': ('20261223-10', '20261114-23'),
+    'register.html': ('227', '45'),
+    'forgot.html': ('227', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
