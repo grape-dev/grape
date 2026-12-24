@@ -1267,7 +1267,7 @@
 #pageContent .lobby:has(.rv-content)::before,
 #pageContent .lobby:has(.rv-content)::after { display: none; }
 #pageContent .lobby .project-page { padding-inline: var(--wb-pad); }
-#pageContent .lobby :is(.project-card, .template-card, .project-stat, .lobby-empty),
+#pageContent .lobby :is(.project-card, .template-card, .lobby-empty),
 #pageContent .org :is(.org__card, .org__dcard) {
   border: 1px solid var(--wb-line);
   border-radius: var(--wb-card-radius);
@@ -2395,7 +2395,7 @@
   .rc, .rtv-ecard, .rtv-wcard, .imc__pcard, .imc__cfg,
   .isk-bcard, .isk-list, .ap-hero, .dbv-headcard, .dbv-scenecard, .dbv-emptycard,
   .ap-stat, .pl__stat, .obv-kpi, .stat-card, .apv-grid, .scn-card, .dbv-marketcard,
-  .project-card, .template-card, .project-stat, .lobby-empty, .org__card, .org__dcard,
+  .project-card, .template-card, .lobby-empty, .org__card, .org__dcard,
   .wb-runtime-stat, .wb-runtime-list, .wb-runtime-distribution
 ) {
   border-color: var(--wb-card-line);

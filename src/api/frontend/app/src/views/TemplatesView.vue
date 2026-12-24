@@ -32,6 +32,7 @@
               :key="x.id"
               class="tmpl-tab"
               :class="{ 'tmpl-tab-act': i === activeCat, 'tmpl-tab-fav': x.id === '_fav' }"
+              :title="catName(x.name)"
               @click="switchCat(i)"
             >
               <span class="tmpl-tab-ic">{{ x.icon || '📦' }}</span>
@@ -108,7 +109,7 @@
                     <span class="feat-item-name">{{
                       x.templates[0].name || x.templates[0].display_name || x.templates[0].id || ''
                     }}</span>
-                    <span class="feat-item-cat">{{ x.name }}</span>
+                    <span class="feat-item-cat">{{ catName(x.name) }}</span>
                   </div>
                 </template>
                 <template v-else>
