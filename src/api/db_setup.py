@@ -2635,6 +2635,22 @@ _ORG_TEXT_COLS = (
     ("grape_t_org_context", "org_id"),
 ) + tuple((_t, "org_id") for _t in _ORG_ID_TABLES)
 
+
+def _widen_mysql_org_ids(conn=None) -> int:
+    """MySQL 侧 org 域列字符串化 + 哨兵 0 → ''（D105 第三批，升级库专用）。
+
+    为什么需要本函数：`_migrate_add_org_id_columns()` 只在列**缺失**时
+    `ADD COLUMN org_id TEXT`，对存量库已存在的 INT 列既不报错也不转换；
+    而 SQLite 的整表重建分支（`_normalize_org_domain_text`）用的是 PRAGMA /
+    sqlite_master，在 MySQL 上是 1064。结果：老 schema + 新代码的 MySQL 库，
+    任何一次新建 runtime 凭据都因「'' 写 int 列」报
+    `(1366, "Incorrect integer value: '' for column 'org_id'")`。
+
+    口径与 DDL 一致（`_ORGANIZATION_DDL` / `_ORG_MEMBER_DDL` 等）：org 域 id 为
+    字符串、'' 表示未归属/全局。存量整型值保值字符串化（1 → '1'，不重编号），
+    因此不会与既有 org_id 行错位。本函数幂等：已是字符串族的列零改动。
+    返回：实际 ALTER 的列数。
+
     注意：`MODIFY COLUMN` 在 MySQL 上是 COPY 算法，会锁写整表——迁移在启动时
     执行一次，大表（events / agent_tasks）请安排维护窗口或低峰期首启。
     """

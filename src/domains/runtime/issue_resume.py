@@ -3,6 +3,7 @@ from __future__ import annotations
 import json as _json
 import urllib.request
 
+from src.domains.runtime import a2a_dispatch as _a2ad
 from src.domains.runtime.event_store import get_events
 from src.domains.mgmt.pipeline_config import get_pipeline_config
 from src.api.session_store import get_issue_scene, set_issue_stage

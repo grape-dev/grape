@@ -183,6 +183,7 @@ from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
 from src.kernel.audit.metrics import install as _install_audit_metrics
+from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)

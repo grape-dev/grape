@@ -718,6 +718,13 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         # 漏装会让 5xx 应用侧静默；与索引自检同为非阻断信号（ok → degraded，不改 503）。
         status, _observability_fields = _observability_readiness_fields(
             app, checks, status)
+        if _gsb_selftest_strict_ready():
+            _failing = _gsb_selftest_failing()
+            if _failing:
+                checks["gsb_selftest"] = "error: " + ",".join(_failing)
+                if status == "ok":
+                    status = "not_ready"
+                http_status = 503
         resp = JSONResponse(
             status_code=http_status,
             content={"status": status, "checks": checks,
