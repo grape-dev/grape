@@ -187,6 +187,12 @@ const app = (() => {
   // Issue #3395：插件市场前端入口开关——唯一数据源 = 服务端 shell 注入的
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
+  // 来源：e) 四源未命中 → 待定（rationale 与测量方法见 docs/issue-7754/pending-values.md
+  // 「UI_DRAG_THRESHOLD_PX」<undecided: 需交互可用性测试/明确产品要求>）。
+  const UI_DRAG_THRESHOLD_PX = 4;
+  // 来源：e) 四源未命中 → 待定（rationale：沿用 LOOP 分页首档；测量方法见 docs/issue-7754/pending-values.md
+  // 「PAGE_SIZE_DEFAULT」<undecided: 需列表页性能与可用性测试/明确产品要求>）。
+  const PAGE_SIZE_DEFAULT = 12;
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
   const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
@@ -927,7 +933,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     wrap.addEventListener('pointermove', function(ev) {
       if (!dragging) return;
       var dx = ev.clientX - startX;
-      if (Math.abs(dx) > 4) { moved = true; wrap.classList.add('is-dragging'); }
+      if (Math.abs(dx) > UI_DRAG_THRESHOLD_PX) { moved = true; wrap.classList.add('is-dragging'); }
       if (!moved) return;
       wrap.scrollLeft = startLeft - dx;
       ev.preventDefault();
@@ -4128,7 +4134,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         API.get('/dashboard/' + repo.owner + '/' + repo.name),
         // Issue #501 A 方案：卡片+技能链合并为 with-pipeline 单一来源（原 /scenes+with-pipeline
         // 双请求查同表同页数据双倍付费，30s 自动刷新每轮省 1 请求 1 次 DB 读）
-        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || 12) + _qParam + _ownerParam + _sortParam),
+        API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(repo.owner + '/' + repo.name) + '&page=' + (window._sceneListPage || 1) + '&page_size=' + (window._sceneListPageSize || PAGE_SIZE_DEFAULT) + _qParam + _ownerParam + _sortParam),
       ]).then(([dashData, scenesData]) => {
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中不覆盖 UI，避免丢失用户正在进行的修改

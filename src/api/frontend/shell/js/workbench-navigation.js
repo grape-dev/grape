@@ -12,6 +12,9 @@
   const defaults = [primary, discovery].map(group => Array.from(group.children, link => link.id));
   const links = new Map(defaults.flat().map(id => [id, document.getElementById(id)]));
   const storageKey = 'grape.workbench.menu.v1';
+  // 来源：e) 四源未命中 → 待定（rationale 与测量方法见 docs/issue-7754/pending-values.md
+  // 「UI_HOVER_CLOSE_DELAY_MS」<undecided: 需交互可用性测试/明确产品要求>）。
+  const UI_HOVER_CLOSE_DELAY_MS = 200;
   let dialog;
   let menuOverlay;
   let discoveryPinned = false;
@@ -224,7 +227,7 @@
       if (!discoveryPinned && !discover.matches(':hover') && !discover.contains(document.activeElement)) {
         setDiscovery(false);
       }
-    }, 200);
+    }, UI_HOVER_CLOSE_DELAY_MS);
   });
   document.addEventListener('click', event => {
     if (!discover.contains(event.target) || event.target.closest('.wb-discover-panel a')) setDiscovery(false);

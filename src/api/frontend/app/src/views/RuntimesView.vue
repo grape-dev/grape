@@ -1916,6 +1916,8 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
+// 来源：c) 复用 LOOP 既有同口径常量（DashboardView.vue PAGE_SIZES）；rationale 与测量方法见
+// docs/issue-7754/pending-values.md「PAGE_SIZE_DEFAULT」<undecided: 需列表页性能与可用性测试/明确产品要求>。
 const PAGE_SIZE_OPTIONS = [12, 24, 48]
 
 // ═══ 状态 ═══

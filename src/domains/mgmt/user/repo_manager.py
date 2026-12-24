@@ -11,6 +11,7 @@ from src.kernel.credential_errors import (
     WORKFLOW_CAPABILITY_KEY,
     WORKFLOW_REQUIREMENT_CRED_TYPE,
 )
+from src.kernel.env_values import env_float, env_int
 # Issue #7632 CS1-14/CS2-05：四家 finder 的三态解析与异常类收敛到 kernel 单点。
 from src.kernel.hook_lookup import (  # noqa: F401  (同名再导出，供既有 import 使用)
     CONFIG_URL_FIELD,
@@ -2549,7 +2550,21 @@ def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
     return "；".join(parts)
 
 
+# 值 = 3；来源：e) 四源未命中 → 待定；rationale 与测量方法见 docs/issue-7754/pending-values.md
+# 「GITHUB_GET_ATTEMPTS」<undecided: 需上游 GitHub 错误率/限流配额与重试收益测量>；env GITHUB_GET_ATTEMPTS：空白/非法回落 3，<1 夹紧。
 _GITHUB_GET_ATTEMPTS = 3
+# 值 = 0.4s；来源：e) 四源未命中 → 待定；rationale 与测量方法见 docs/issue-7754/pending-values.md
+# 「GITHUB_RETRY_BACKOFF_BASE_SECONDS」<undecided: 需上游错误恢复时延测量>；env GITHUB_RETRY_BACKOFF_BASE_SECONDS：空白/非法/非有限回落 0.4，<0 夹紧到 0。
+_GITHUB_RETRY_BACKOFF_BASE_SECONDS = 0.4
+
+
+def _github_get_attempts() -> int:
+    return env_int("GITHUB_GET_ATTEMPTS", _GITHUB_GET_ATTEMPTS, minimum=1)
+
+
+def _github_retry_backoff_base_seconds() -> float:
+    return env_float("GITHUB_RETRY_BACKOFF_BASE_SECONDS", _GITHUB_RETRY_BACKOFF_BASE_SECONDS,
+                     minimum=0.0)
 
 
 def _read_github_body(resp) -> str:
@@ -2621,7 +2636,7 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
             from src.kernel.upstream_http import open_with_policy as _open_policy
             # Issue #5407：上游唯一入口跟随一次 3xx（307/308 原样重放），由
             # `_FollowOnceRedirect` 保证 method/body 不丢；urllib 默认对 307 POST 直接抛错。
-            _attempts = _GITHUB_GET_ATTEMPTS if method.upper() == "GET" else 1
+            _attempts = _github_get_attempts() if method.upper() == "GET" else 1
             _attempt = 1
             while True:
                 try:
@@ -2637,7 +2652,7 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                         raise
                     log.warning(f"vcs upstream github {method} {_p.path or '/'} transient "
                                 f"{type(_re).__name__}: {_re}; retry {_attempt}/{_attempts - 1}")
-                    time.sleep(0.4 * _attempt)
+                    time.sleep(_github_retry_backoff_base_seconds() * _attempt)
                     _attempt += 1
             if _resolve_rename:
                 # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
