@@ -34,26 +34,25 @@ from src.kernel.task_states import TERMINAL_TASK_STATUSES
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
 # runtime 域公共层——routes 与 im 两侧同源引用，消除「IM handler 反向依赖路由模块」。
 # 页名对齐导航实际标签（O1：现词表为「Workers 设备」，「Agent Runtimes」已不在导航）。
-_RESTORE_DEVICE_STATE_BY_ID_SQL = (
-    "UPDATE runtime_credentials SET device_state='active', device_state_at={p}"
-    " WHERE id={p} AND device_state!='active'")
-_RESTORE_DEVICE_STATE_BY_DEVICE_SQL = (
-    "UPDATE runtime_credentials SET device_state='active', device_state_at={p}"
-    " WHERE device_name={p} AND scope='global' AND device_state!='active'")
+def _restore_device_state_cursor(c, match_sql: str, now: str, match_args: tuple,
+                                  placeholder: str) -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at="
+              + placeholder + " WHERE " + match_sql + " AND device_state!='active'",
+              (now, *match_args))
+    return int(getattr(c, "rowcount", 0) or 0)
 
 
 def restore_device_state_by_id_cursor(c, credential_id: int, now: str,
                                      placeholder: str = "?") -> int:
-    c.execute(_RESTORE_DEVICE_STATE_BY_ID_SQL.format(p=placeholder),
-              (now, int(credential_id)))
-    return int(getattr(c, "rowcount", 0) or 0)
+    return _restore_device_state_cursor(c, "id=" + placeholder, now,
+                                        (int(credential_id),), placeholder)
 
 
 def restore_device_state_by_device_cursor(c, hostname: str, now: str,
                                           placeholder: str = "?") -> int:
-    c.execute(_RESTORE_DEVICE_STATE_BY_DEVICE_SQL.format(p=placeholder),
-              (now, hostname))
-    return int(getattr(c, "rowcount", 0) or 0)
+    return _restore_device_state_cursor(
+        c, "device_name=" + placeholder + " AND scope='global'", now,
+        (hostname,), placeholder)
 
 
 CHAT_ENGINE_UNAVAILABLE_REPLY = (

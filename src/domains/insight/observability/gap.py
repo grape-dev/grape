@@ -106,6 +106,34 @@ def _new_gap_event(rule: Dict[str, Any], metric: str, dim: str, repo_key: str,
     return ev
 
 
+def _insert_gap_event(c, rule: Dict[str, Any], metric: str, dim: str, repo_key: str,
+                      value: float, thr: float, first_fired_at: str, now: datetime,
+                      open_cache=None) -> tuple:
+    c.execute(
+        "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+        " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+        " last_seen_at) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?)",
+        (int(rule["id"]), rule["name"], rule.get("level") or "user",
+         rule.get("severity") or "warning", metric, round(value, 1), thr, dim,
+         repo_key or "", first_fired_at, _iso(now)))
+    ev_id = int(getattr(c, "lastrowid", 0) or 0)
+    ev = _new_gap_event(rule, metric, dim, repo_key or "", round(value, 1), thr,
+                        first_fired_at, _iso(now), ev_id, open_cache)
+    return ev_id, ev
+
+
+def _touch_open_event(c, open_ev: Dict[str, Any], value: float, now: datetime,
+                      rule_id: int, dim: str, open_cache=None) -> None:
+    now_iso = _iso(now)
+    c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
+              " WHERE id=?", (round(value, 1), now_iso, now_iso, open_ev["id"]))
+    if open_cache is not None:
+        cached = open_cache.get((int(rule_id), dim))
+        if cached is not None:
+            cached["value"] = round(value, 1)
+            cached["last_seen_at"] = now_iso
+
+
 def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
@@ -113,6 +141,7 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     db, db_lock = db_pair("insight")
     thr = float(rule.get("threshold") or 900)
     now = _now()
+    has_escalation = al._policy.parse_escalation(rule.get("escalate_json")) is not None
     fired = resolved = evaluated = 0
     events: List[Dict[str, Any]] = []
     rows: List[tuple] = []
@@ -132,20 +161,12 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
             ls = _dt(last_seen)
             open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if str(device_state or "active") in ("offline_pending", "retired"):
-                if ls is not None and open_ev is not None:
-                    silent_sec = (now - ls).total_seconds()
-                    if (silent_sec <= GAP_MAX_STALE_SEC
-                            and al._policy.parse_escalation(rule.get("escalate_json"))
-                            and not (open_ev.get("escalated_at") or "").strip()):
-                        c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
-                                  " WHERE id=?",
-                                  (round(silent_sec, 1), _iso(now), _iso(now), open_ev["id"]))
-                        if open_cache is not None:
-                            _cached_ev = open_cache.get((int(rule["id"]), dim))
-                            if _cached_ev is not None:
-                                _cached_ev["value"] = round(silent_sec, 1)
-                                _cached_ev["last_seen_at"] = _iso(now)
-                        continue
+                if (open_ev is not None and has_escalation
+                        and not (open_ev.get("escalated_at") or "").strip()):
+                    if ls is not None:
+                        _touch_open_event(c, open_ev, (now - ls).total_seconds(), now,
+                                          int(rule["id"]), dim, open_cache)
+                    continue
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1
                 continue
@@ -154,33 +175,30 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
                     resolved += 1
                 continue
             silent_sec = (now - ls).total_seconds()
-            if silent_sec > thr and silent_sec <= GAP_MAX_STALE_SEC:
+            if silent_sec > GAP_MAX_STALE_SEC:
+                if (open_ev is not None and has_escalation
+                        and not (open_ev.get("escalated_at") or "").strip()):
+                    _touch_open_event(c, open_ev, silent_sec, now,
+                                      int(rule["id"]), dim, open_cache)
+                elif al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+                    resolved += 1
+                continue
+            if silent_sec > thr:
                 silent_since = ls + timedelta(seconds=thr)
                 if open_ev is None:
-                    c.execute(
-                        "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
-                        " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
-                        " last_seen_at) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?)",
-                        (int(rule["id"]), rule["name"], rule.get("level") or "user",
-                         rule.get("severity") or "warning", "gap_runtime",
-                         round(silent_sec, 1), thr, dim, repo_key or "",
-                         _iso(silent_since), _iso(now)))
+                    ev_id, ev = _insert_gap_event(
+                        c, rule, "gap_runtime", dim, repo_key or "", silent_sec, thr,
+                        _iso(silent_since), now, open_cache)
                     fired += 1
-                    ev_id = int(getattr(c, "lastrowid", 0) or 0)
-                    ev = _new_gap_event(rule, "gap_runtime", dim, repo_key or "",
-                                        round(silent_sec, 1), thr, _iso(silent_since),
-                                        _iso(now), ev_id, open_cache)
                     if ev_id:
                         events.append(ev)
                     log.info(f"obs gap: 设备静默 {device or name or rid} "
                              f"最后上报 {last_seen}（已 {silent_sec / 60:.0f} 分钟）")
                 else:
-                    c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
-                              " WHERE id=?",
-                              (round(silent_sec, 1), _iso(now), _iso(now), open_ev["id"]))
-            else:
-                if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
-                    resolved += 1
+                    _touch_open_event(c, open_ev, silent_sec, now,
+                                      int(rule["id"]), dim, open_cache)
+            elif al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+                resolved += 1
         c.execute("SELECT dim_key FROM obs_alert_events WHERE rule_id=? AND status='firing'",
                   (int(rule["id"]),))
         for (dim_key,) in c.fetchall():
@@ -227,26 +245,17 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
             open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if active_recently and silent:
                 if open_ev is None:
-                    c.execute(
-                        "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
-                        " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
-                        " last_seen_at) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?)",
-                        (int(rule["id"]), rule["name"], rule.get("level") or "user",
-                         rule.get("severity") or "warning", "gap_repo", round(idle, 1), thr, dim,
-                         repo_key, _iso(dt + timedelta(seconds=thr)), _iso(now)))
+                    ev_id, ev = _insert_gap_event(
+                        c, rule, "gap_repo", dim, repo_key, idle, thr,
+                        _iso(dt + timedelta(seconds=thr)), now, open_cache)
                     fired += 1
-                    ev_id = int(getattr(c, "lastrowid", 0) or 0)
-                    ev = _new_gap_event(rule, "gap_repo", dim, repo_key,
-                                        round(idle, 1), thr, _iso(dt + timedelta(seconds=thr)),
-                                        _iso(now), ev_id, open_cache)
                     if ev_id:
                         events.append(ev)
                     log.info(f"obs gap: 仓库静默 {repo_key} 最后活动 {_iso(dt)}"
                              f"（已 {idle / 60:.0f} 分钟无任务活动）")
                 else:
-                    c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
-                              " WHERE id=?",
-                              (round(idle, 1), _iso(now), _iso(now), open_ev["id"]))
+                    _touch_open_event(c, open_ev, idle, now,
+                                      int(rule["id"]), dim, open_cache)
             else:
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1

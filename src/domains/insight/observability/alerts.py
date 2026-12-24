@@ -629,8 +629,8 @@ def seed_rules() -> int:
         try:
             c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
                       " WHERE seed_source='GrapeGapRuntimeSilent'")
+            _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
             for _rid, _chans, _esc in c.fetchall():
-                _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
                 _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
                 _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
                 if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
