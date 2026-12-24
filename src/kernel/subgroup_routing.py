@@ -8,6 +8,7 @@ are registered, sorted by path length so longer routes win, with
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -16,56 +17,78 @@ import time
 from fastapi.routing import APIRoute
 from starlette.routing import Match
 
-_MANAGED_PATHS_CACHE: dict[str, object] = {"at": 0.0, "paths": frozenset()}
-_MANAGED_PATHS_LOCK = threading.Lock()
+_log = logging.getLogger("devops-bot")
+
+_PATH_DECISIONS: dict[tuple[str, str], tuple[float, bool]] = {}
+_PATH_DECISIONS_LOCK = threading.Lock()
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
-# <undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>
-_MANAGED_PATHS_TTL_FALLBACK = 5.0
 _ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
 
 
 def _managed_paths_ttl() -> float:
     raw = str(os.environ.get(_MANAGED_PATHS_TTL_ENV, "") or "").strip()
     if not raw:
-        return _MANAGED_PATHS_TTL_FALLBACK
+        return 0.0
     try:
         value = float(raw)
     except (TypeError, ValueError):
-        return _MANAGED_PATHS_TTL_FALLBACK
+        return 0.0
     if value != value or value in (float("inf"), float("-inf")):
-        return _MANAGED_PATHS_TTL_FALLBACK
+        return 0.0
     return max(0.0, value)
 
 
-def _managed_repo_bare_paths() -> frozenset[str]:
-    """Known repository full paths (provider prefix stripped), cached briefly."""
-    now = time.monotonic()
-    cached_at = float(_MANAGED_PATHS_CACHE.get("at") or 0.0)
-    if now - cached_at < _managed_paths_ttl():
-        return _MANAGED_PATHS_CACHE["paths"]  # type: ignore[return-value]
-    cached = _MANAGED_PATHS_CACHE["paths"]
-    paths: set[str] = set()
-    failed = False
-    try:
-        from src.kernel.owner_db import owner_db, owner_lock
+def _candidate_bare_paths(candidate: str, raw_path: str) -> set[str]:
+    parts = candidate.split("/")
+    paths = {candidate}
+    for end in range(2, len(parts)):
+        paths.add("/".join(parts[:end]))
+    raw_parts = raw_path.strip("/").split("/") if raw_path else []
+    for start in range(len(raw_parts) - len(parts) + 1):
+        if raw_parts[start:start + len(parts)] != parts:
+            continue
+        for end in range(start + len(parts) + 1, len(raw_parts) + 1):
+            paths.add("/".join(raw_parts[start:end]))
+    return paths
 
+
+def _related_managed_paths(candidate: str, raw_path: str) -> frozenset[str] | None:
+    """Registered repository paths equal to, prefixed by, or extending candidate."""
+    from src.kernel.db_errors import DB_ERRORS
+    from src.kernel.owner_db import owner_db, owner_lock
+    from src.kernel.repo_key import provider_prefixes
+
+    providers = sorted(p for p in provider_prefixes() if p)
+    bare_paths = _candidate_bare_paths(candidate, raw_path)
+    if not providers or not bare_paths:
+        return frozenset()
+    keys = tuple(
+        f"{provider}:{path}".lower()
+        for provider in providers
+        for path in bare_paths
+    )
+    try:
         with owner_lock("mgmt"):
             cursor = owner_db("mgmt").cursor()
-            rows = cursor.execute("SELECT repo_key FROM managed_repos").fetchall()
-        for row in rows:
-            key = str(row[0] or "").strip()
-            if ":" in key:
-                key = key.split(":", 1)[1]
-            key = key.strip("/").lower()
-            if key:
-                paths.add(key)
-    except Exception:
-        failed = True
-    with _MANAGED_PATHS_LOCK:
-        _MANAGED_PATHS_CACHE["at"] = now
-        if not failed:
-            _MANAGED_PATHS_CACHE["paths"] = frozenset(paths)
-        return _MANAGED_PATHS_CACHE["paths"] if not failed else cached  # type: ignore[return-value]
+            placeholders = ",".join("?" * len(keys))
+            rows = cursor.execute(
+                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
+                keys,
+            ).fetchall()
+    except DB_ERRORS as exc:
+        _log.warning(
+            f"subgroup routing managed_repos lookup failed (candidate={candidate!r}): {exc}"
+        )
+        return None
+    found: set[str] = set()
+    for row in rows:
+        key = str(row[0] or "").strip()
+        if ":" in key:
+            key = key.split(":", 1)[1]
+        key = key.strip("/").lower()
+        if key:
+            found.add(key)
+    return frozenset(found)
 
 
 def _repo_hint_bare(scope: dict) -> str:
@@ -87,7 +110,7 @@ def _repo_hint_bare(scope: dict) -> str:
         for header in scope.get("headers") or []:
             try:
                 name, value = header
-            except Exception:
+            except (TypeError, ValueError):
                 continue
             if str(name).lower() == "x-repo-key":
                 raw = str(value.decode("latin-1", "ignore") if isinstance(value, bytes) else value).strip()
@@ -137,21 +160,15 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     if str(scope.get("method") or "GET").upper() in ("GET", "HEAD") \
             and not _route_tail_issue_ident_ok(route_path, params):
         return False
-    try:
-        paths = _managed_repo_bare_paths()
-    except Exception:
-        paths = frozenset()
-    if paths:
-        if candidate in paths:
-            return True
-        raw_path = str(scope.get("path") or "").strip("/").lower()
-        for path in paths:
-            if candidate.startswith(path + "/"):
-                return False
-            if path.startswith(candidate + "/"):
-                if raw_path.endswith("/" + path) or ("/" + path + "/") in raw_path:
-                    return False
+    raw_path = str(scope.get("path") or "").strip("/").lower()
+    raw_parts = raw_path.split("/") if raw_path else []
+    parts = candidate.split("/")
     hint = _repo_hint_bare(scope)
+    if not hint and len(parts) <= 2 and raw_parts[-len(parts):] == parts:
+        return True
+    decision = _managed_decision(candidate, raw_path)
+    if decision is not None:
+        return decision
     if hint:
         if candidate == hint:
             return True
@@ -159,6 +176,39 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
             return False
         return True
     return True
+
+
+def _managed_decision(candidate: str, raw_path: str) -> bool | None:
+    ttl = _managed_paths_ttl()
+    if ttl <= 0:
+        return _decide_from_related(candidate, raw_path)[0]
+    key = (candidate, raw_path)
+    now = time.monotonic()
+    with _PATH_DECISIONS_LOCK:
+        entry = _PATH_DECISIONS.get(key)
+        if entry is not None and now - entry[0] < ttl:
+            return entry[1]
+        decision, lookup_ok = _decide_from_related(candidate, raw_path)
+        if decision is not None and lookup_ok:
+            _PATH_DECISIONS[key] = (time.monotonic(), decision)
+        return decision
+
+
+def _decide_from_related(candidate: str, raw_path: str) -> tuple[bool | None, bool]:
+    paths = _related_managed_paths(candidate, raw_path)
+    if paths is None:
+        return None, False
+    if not paths:
+        return None, True
+    if candidate in paths:
+        return True, True
+    for path in paths:
+        if candidate.startswith(path + "/"):
+            return False, True
+        if path.startswith(candidate + "/"):
+            if raw_path.endswith("/" + path) or ("/" + path + "/") in raw_path:
+                return False, True
+    return None, True
 
 
 def _make_repo_aware(route) -> None:
