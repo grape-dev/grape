@@ -291,9 +291,9 @@ def decide_notify(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Tu
 
     repeat = int(rule.get("repeat_sec") or 0)
     last = (ev.get("last_notified_at") or "").strip()
-    if last and repeat <= 0:
-        return "skip", "already_notified"
-    if last and repeat > 0:
+    if last and not ev.get("escalated"):
+        if repeat <= 0:
+            return "skip", "already_notified"
         last_dt = ev.get("_last_notified_dt") or _parse_dt(last)
         if last_dt and (now - last_dt).total_seconds() < repeat:
             return "skip", "repeat_suppressed"
@@ -331,6 +331,16 @@ def repeat_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> bool:
         return True
     dt = _parse_dt(last)
     return bool(dt) and (now - dt).total_seconds() >= repeat
+
+
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any]) -> bool:
+    """该开放事件是否仍可进入升级链（配置了升级、未升级、锚点可解析）。"""
+    cfg = parse_escalation(rule.get("escalate_json"))
+    if not cfg:
+        return False
+    if (ev.get("escalated_at") or "").strip():
+        return False
+    return _parse_dt(ev.get("first_fired_at")) is not None
 
 
 def escalation_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:

@@ -134,6 +134,17 @@ def _touch_open_event(c, open_ev: Dict[str, Any], value: float, now: datetime,
             cached["last_seen_at"] = now_iso
 
 
+def _hold_for_escalation(c, rule: Dict[str, Any], open_ev: Optional[Dict[str, Any]],
+                         dim: str, value: Optional[float], now: datetime,
+                         open_cache=None) -> bool:
+    from src.domains.insight.observability import alerts as al
+    if open_ev is None or not al._policy.escalation_pending(rule, open_ev):
+        return False
+    if value is not None:
+        _touch_open_event(c, open_ev, value, now, int(rule["id"]), dim, open_cache)
+    return True
+
+
 def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
@@ -141,7 +152,6 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     db, db_lock = db_pair("insight")
     thr = float(rule.get("threshold") or 900)
     now = _now()
-    has_escalation = al._policy.parse_escalation(rule.get("escalate_json")) is not None
     fired = resolved = evaluated = 0
     events: List[Dict[str, Any]] = []
     rows: List[tuple] = []
@@ -161,14 +171,10 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
             ls = _dt(last_seen)
             open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if str(device_state or "active") in ("offline_pending", "retired"):
-                if (open_ev is not None and has_escalation
-                        and not (open_ev.get("escalated_at") or "").strip()):
-                    if ls is not None:
-                        _touch_open_event(c, open_ev, (now - ls).total_seconds(), now,
-                                          int(rule["id"]), dim, open_cache)
-                    continue
-                if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
-                    resolved += 1
+                silent_val = (now - ls).total_seconds() if ls is not None else None
+                if not _hold_for_escalation(c, rule, open_ev, dim, silent_val, now, open_cache):
+                    if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+                        resolved += 1
                 continue
             if ls is None:
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
@@ -176,12 +182,9 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
                 continue
             silent_sec = (now - ls).total_seconds()
             if silent_sec > GAP_MAX_STALE_SEC:
-                if (open_ev is not None and has_escalation
-                        and not (open_ev.get("escalated_at") or "").strip()):
-                    _touch_open_event(c, open_ev, silent_sec, now,
-                                      int(rule["id"]), dim, open_cache)
-                elif al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
-                    resolved += 1
+                if not _hold_for_escalation(c, rule, open_ev, dim, silent_sec, now, open_cache):
+                    if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+                        resolved += 1
                 continue
             if silent_sec > thr:
                 silent_since = ls + timedelta(seconds=thr)
