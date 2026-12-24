@@ -380,9 +380,14 @@ own_agent_patterns() {
   printf '%s\n' "$OWN_AGENT_INSIDE"
   printf '%s\n' "$OWN_AGENT_SHARED"
 }
-# 候选只取决于 VENV/INSTALL_DIR，进程生命周期内不变：顶层算一次后子 shell 继承，避免
-# 每次判活/停进程都重新 fork 解释器（stop 与轮询原先最坏十余次冷启动）。
-_own_agent_patterns_init
+# 候选只在首次判活/停进程时计算：venv 在第 4 步才创建，脚本顶层初始化时
+# $VENV/bin/python 尚不存在，自报会退化成 venv 单候选，macOS 共享 app bundle 段
+# 为空，后续判活/停进程仍空匹配。venv 创建或重建后调用 reset 令缓存失效重算。
+_own_agent_patterns_reset() {
+  _OWN_AGENT_PAT_LOADED=""
+  OWN_AGENT_INSIDE=""
+  OWN_AGENT_SHARED=""
+}
 if [ -z "${WORKER_INSTANCE_KEY:-}" ]; then
   # cksum 十进制短哈希：POSIX 可用、跨主机稳定；沙箱已按凭据目录隔离，键叠加 CRED_KEY
   if [ "$CRED_TYPE" = "sandbox" ]; then
@@ -1398,6 +1403,7 @@ if [ ! -x "$VENV/bin/python" ] || ! _venv_python_ok; then
   log "Creating venv ($PY)"
   rm -rf "$VENV"
   "$PY" -m venv "$VENV"
+  _own_agent_patterns_reset
 else
   VENV_REUSED=1
 fi
@@ -1428,6 +1434,7 @@ else
       [ -f "$VERSION_FILE" ] && _saved_ver=$(cat "$VERSION_FILE" 2>/dev/null || true)
       rm -rf "$VENV"
       "$PY" -m venv "$VENV"
+      _own_agent_patterns_reset
       "$VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || \
         curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$VENV/bin/python" >/dev/null 2>&1 || true
       [ -n "$_saved_ver" ] && echo "$_saved_ver" > "$VERSION_FILE" 2>/dev/null || true
@@ -2243,7 +2250,7 @@ install_bwrap() {
       log "Warning: bwrap still unusable after install -- filesystem lock downgraded OFF (worker runs normally)"
     fi
   else
-# Issue #6503：bwrap（bubblewrap）只有 Linux 版。在 macOS 上照样输出 apt/dpkg 命令，
+    # Issue #6503：bwrap（bubblewrap）只有 Linux 版。在 macOS 上照样输出 apt/dpkg 命令，
     # 等于让用户去执行一条本机不存在的命令——按平台分支，非 Linux 直接说明该锁不适用。
     case "$(uname -s 2>/dev/null || echo unknown)" in
       Linux)
@@ -2877,9 +2884,9 @@ EOF
   # 沙箱模式窗口扩到 240s（探测最坏 ~3min）；普通 worker 探针同样先于注册行：
   # 7 引擎实测探针序列 ~50s（单 hermes 20.5s）——30s 假超时误回滚（2026-12-16
   # worker-install-e2e B 档实测），普通档扩到 90s。
-_reg_wait_seconds="$(reg_wait_seconds)"
+  _reg_wait_seconds="$(reg_wait_seconds)"
   _reg_timeout_loops="$((_reg_wait_seconds / 3))"
-  # 限域判活每轮重算候选（own_agent_pids 内含解释器自报的一次 fork，轮询间隔以秒计）
+  # 限域判活复用进程内缓存候选表（首次调用时由解释器自报一次，venv 创建/重建后失效重算）
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
   # v3: 每轮重新取 start_ts(空则该轮等属性稳定), 且回退窗口改为宽窗口(-15min,
@@ -2897,7 +2904,7 @@ _reg_wait_seconds="$(reg_wait_seconds)"
         _reg_ok=1; break
       fi
     fi
-# [start_ts 偏晚漏洞修复 2026-11-05] 实例 52 实测：restart 返回→属性填充延迟使
+    # [start_ts 偏晚漏洞修复 2026-11-05] 实例 52 实测：restart 返回→属性填充延迟使
     # start_ts 晚于实际注册时刻 1-2s，--since 过滤静默切掉注册行（240s 全空→误回滚
     # 健康新版，"no backup"报错吓人）。宽窗口兜底从 else 分支改为**每轮必查**：
     # grep 计数 ≥1 且 worker 进程活着即算注册成功（旧实例的历史注册行由
@@ -3151,7 +3158,7 @@ EOF
   # 注册成功才算升级完成；任一失败 → 恢复备份旧代码重启（旧版至少能连上 master）。
   # 判活窗口见文件顶部 _AGENT_START_POLL_*：固定 sleep 3 在慢盘/首装依赖场景会把已经
   # 正常起来的 worker 误判成失败并回滚。只认启动后新增的 PID。
-if ! _alive="$(wait_new_agent_alive "$_pids_before")"; then
+  if ! _alive="$(wait_new_agent_alive "$_pids_before")"; then
     restore_upgrade_backup nohup start_failed || true
     fail "New agent failed to start (rollback attempted); logs: $INSTALL_DIR/data/worker.log"
   fi

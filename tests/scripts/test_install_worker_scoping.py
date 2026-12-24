@@ -241,6 +241,32 @@ def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
         f"解释器自报每个进程只应执行一次: {_calls(dir_a)}"
 
 
+def test_own_agent_patterns_initialized_after_venv_creation(tmp_path):
+    """venv 在解释器块执行时不存在，创建后首次判活仍须自报并带出共享 app bundle（F3）。"""
+    dir_a, _, registry, lock = _sandbox(tmp_path)
+    bundle = os.path.join(str(tmp_path), "Python.framework", "Versions", "3.11",
+                          "Resources", "Python.app", "Contents", "MacOS", "Python")
+    os.makedirs(os.path.dirname(bundle), exist_ok=True)
+    open(bundle, "w").close()
+    venv_py = os.path.join(dir_a, ".venv", "bin", "python")
+    h = harness.build_harness(
+        f"mkdir -p {shlex.quote(os.path.dirname(venv_py))}\n"
+        f"printf '%s\\n' '#!/usr/bin/env bash' 'cat >/dev/null' "
+        f"'printf \"shared\\t%s\\n\" {shlex.quote(bundle)}' > {shlex.quote(venv_py)}\n"
+        f"chmod +x {shlex.quote(venv_py)}\n"
+        'echo "PATS=$(own_agent_patterns | tr "\\n" ";")" >> "$CALLS"\n'
+        'echo done\n',
+        install_dir=dir_a, module=AGENT_MODULE,
+        registry_dir=registry, registry_lock=lock)
+    r = harness.run(h)
+    assert r.returncode == 0, f"harness 失败: {r.stderr}"
+    pats = [ln for ln in _calls(dir_a).splitlines() if ln.startswith("PATS=")][0][len("PATS="):]
+    inside, shared = pats.split(";")[0], pats.split(";")[1]
+    assert ".venv/bin/python" in inside, f"实例段须含 venv 路径: {inside}"
+    assert "Python\\.framework" in shared and "Python\\.app" in shared, \
+        f"venv 创建后首次判活必须带出共享 app bundle: {pats}"
+
+
 def test_own_agent_pids_traces_unknown_cwd_instead_of_silent_foreign(tmp_path):
     """共享解释器命中但工作目录取不到：按未知跳过并留痕，不静默当非本实例（F2）。"""
     dir_a, dir_b, registry, lock = _sandbox(tmp_path)
