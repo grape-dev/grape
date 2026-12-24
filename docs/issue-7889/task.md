@@ -1,6 +1,6 @@
 # Issue #7889 任务拆解（Task）
 
-> 目标合入分支：`arch-weekly-11-yaw` | Spec：`spec.md` / Plan：`plan.md`
+> 目标合入分支：`dev-ch` | Spec：`spec.md` / Plan：`plan.md`
 
 | # | 任务 | 产出 | 状态 |
 |---|------|------|------|

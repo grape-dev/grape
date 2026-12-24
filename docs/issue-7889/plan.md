@@ -1,6 +1,6 @@
 # Issue #7889 方案设计（Plan）
 
-> 目标合入分支：`arch-weekly-11-yaw` | 相关 Spec：`docs/issue-7889/spec.md`
+> 目标合入分支：`dev-ch` | 相关 Spec：`docs/issue-7889/spec.md`
 
 ## 改动面
 
