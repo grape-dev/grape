@@ -92,6 +92,30 @@ def _device_state(rid):
         return row[0] if row else None
 
 
+def _fake_deliver(monkeypatch, ok=True):
+    sent = []
+
+    async def _fake_send(rule, ev, text, stats):
+        if ok:
+            stats["sent"] += 1
+            sent.append(ev)
+            return True
+        stats["failed"] += 1
+        return False
+
+    monkeypatch.setattr(al, "_send_event_text", _fake_send)
+    return sent
+
+
+def _notify(events):
+    import asyncio
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(al.notify_fired_events(events))
+    finally:
+        loop.close()
+
+
 @pytest.fixture(autouse=True)
 def _setup():
     _clean()
@@ -121,7 +145,7 @@ def test_seed_backfills_notify_and_escalation_without_overwriting_manual_config(
     assert al._policy.parse_escalation(r2["escalate_json"]) is not None
 
 
-def test_gap_fires_into_new_events_and_escalates_once():
+def test_gap_fires_into_new_events_and_escalates_once(monkeypatch):
     rid = _mk_runtime(NAME_PENDING, _now() - timedelta(minutes=30))
     _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
               escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
@@ -137,6 +161,11 @@ def test_gap_fires_into_new_events_and_escalates_once():
            if e.get("dim_key") == dim and e.get("escalated")]
     assert esc, r2["new_events"]
     assert esc[0]["severity"] == "critical"
+    assert not (_events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"] or "").strip()
+
+    _fake_deliver(monkeypatch)
+    s = _notify(esc)
+    assert s["sent"] == 1, s
     assert _events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"]
 
     r3 = al.evaluate_rules()
@@ -186,7 +215,7 @@ def test_silent_over_7d_retires_and_revoked_is_untouched():
     assert _device_state(rid) == "active"
 
 
-def test_default_escalation_reachable_before_offline_pending_resolves():
+def test_default_escalation_reachable_before_offline_pending_resolves(monkeypatch):
     rid = _mk_runtime(NAME_PENDING, _now() - timedelta(minutes=30))
     _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
               escalate_json='{"after_sec": 86400, "severity": "critical", "channels": "feishu"}')
@@ -226,6 +255,9 @@ def test_default_escalation_reachable_before_offline_pending_resolves():
     esc = [e for e in r3["new_events"]
            if e.get("dim_key") == dim and e.get("escalated")]
     assert esc and esc[0]["severity"] == "critical", r3["new_events"]
+    assert not (_events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"] or "").strip()
+    _fake_deliver(monkeypatch)
+    assert _notify(esc)["sent"] == 1
     row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
     assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
 
@@ -234,7 +266,7 @@ def test_default_escalation_reachable_before_offline_pending_resolves():
     assert row3["status"] == "resolved", row3
 
 
-def test_retired_open_event_holds_until_escalated_then_resolves():
+def test_retired_open_event_holds_until_escalated_then_resolves(monkeypatch):
     rid = _mk_runtime(NAME_RETIRED, _now() - timedelta(days=8))
     _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
               escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
@@ -267,6 +299,9 @@ def test_retired_open_event_holds_until_escalated_then_resolves():
     res = al.evaluate_rules()
     esc = [e for e in res["new_events"] if e.get("dim_key") == dim and e.get("escalated")]
     assert esc, res["new_events"]
+    assert not (_events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"] or "").strip()
+    _fake_deliver(monkeypatch)
+    assert _notify(esc)["sent"] == 1
     row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
     assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
 
@@ -275,7 +310,7 @@ def test_retired_open_event_holds_until_escalated_then_resolves():
     assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
 
 
-def test_escalation_after_sec_beyond_stale_window_holds_then_escalates():
+def test_escalation_after_sec_beyond_stale_window_holds_then_escalates(monkeypatch):
     rid = _mk_runtime(NAME_LONG, _now() - timedelta(days=6))
     _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
               escalate_json='{"after_sec": 691200, "severity": "critical", "channels": "feishu"}')
@@ -306,6 +341,9 @@ def test_escalation_after_sec_beyond_stale_window_holds_then_escalates():
     res = al.evaluate_rules()
     esc = [e for e in res["new_events"] if e.get("dim_key") == dim and e.get("escalated")]
     assert esc, res["new_events"]
+    assert not (_events(rule_name="runtime_silent", dim_key=dim)[0]["escalated_at"] or "").strip()
+    _fake_deliver(monkeypatch)
+    assert _notify(esc)["sent"] == 1
     row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
     assert row2["status"] == "firing" and (row2["escalated_at"] or "").strip(), row2
 
@@ -352,6 +390,8 @@ def test_escalated_gap_event_bypasses_already_notified_and_delivers(monkeypatch)
 
         s2 = loop.run_until_complete(al.notify_fired_events(esc))
         assert s2["sent"] == 1 and s2["skipped"] == 0, s2
+        row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+        assert (row2["escalated_at"] or "").strip(), row2
     finally:
         loop.close()
 
@@ -359,6 +399,41 @@ def test_escalated_gap_event_bypasses_already_notified_and_delivers(monkeypatch)
     assert sent[1]["channels"] == "feishu" and sent[1]["severity"] == "critical", sent
     assert sent[1]["escalated"] is True, sent
     assert "升级" in sent[1]["text"], sent[1]["text"]
+
+
+def test_escalation_delivery_failure_retries_and_holds_until_escalated(monkeypatch):
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    dim = f"runtime:{rid}"
+    al.evaluate_rules()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    assert _device_state(rid) == "offline_pending"
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+
+    _fake_deliver(monkeypatch, ok=False)
+    s_fail = _notify(esc)
+    assert s_fail["failed"] >= 1 and s_fail["sent"] == 0, s_fail
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and not (row["escalated_at"] or "").strip(), row
+    assert gmod.probe_all()["gap_resolved"] == 0
+
+    r3 = al.evaluate_rules()
+    esc3 = [e for e in r3["new_events"]
+            if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc3, r3["new_events"]
+    _fake_deliver(monkeypatch, ok=True)
+    s_ok = _notify(esc3)
+    assert s_ok["sent"] == 1, s_ok
+    row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert (row2["escalated_at"] or "").strip(), row2
+
+    assert gmod.probe_all()["gap_resolved"] >= 1
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
 
 
 def test_invalid_first_fired_at_does_not_block_lifecycle_resolve():
@@ -396,3 +471,11 @@ def test_revoked_credential_device_state_is_not_restored_by_heartbeat():
         db.commit()
     rt_public.touch_device_credential_any(NAME_REVOKED, _iso(_now()), "", 0, 0, 0, 0, 0, 0, "")
     assert _device_state(rid) == "offline_pending"
+
+
+def test_insight_alert_loop_wires_device_lifecycle_migration():
+    import inspect
+    from src.api import server_tasks
+    src = inspect.getsource(server_tasks.start_insight_tasks)
+    assert "mark_silent_devices" in src
+    assert "_obs_alert_loop" in src

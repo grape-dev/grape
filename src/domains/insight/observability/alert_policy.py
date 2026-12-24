@@ -390,7 +390,8 @@ class Aggregator:
                  "severity": normalize_severity(rule.get("severity") or ev.get("severity")),
                  "metric": ev.get("metric") or rule.get("metric"), "threshold": ev.get("threshold"),
                  "mode": mode, "started_at": now, "window_end": now + timedelta(seconds=window),
-                 "event_ids": [], "dims": [], "repos": [], "max_value": None, "escalated": False}
+                 "event_ids": [], "escalated_ids": [], "dims": [], "repos": [],
+                 "max_value": None, "escalated": False}
             self._groups[key] = g
         if mode == "period":
             # 周期聚合固定节拍：窗口末 = 当前节拍结束
@@ -412,6 +413,8 @@ class Aggregator:
                 pass
         if ev.get("escalated"):
             g["escalated"] = True
+            if eid and int(eid) not in g["escalated_ids"]:
+                g["escalated_ids"].append(int(eid))
 
     def due(self, now: datetime) -> List[Dict[str, Any]]:
         """取走已到期的汇总（窗口结束）。"""

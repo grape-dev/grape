@@ -1484,8 +1484,6 @@ def _scan_open_event_policy(c, rule: Dict[str, Any], open_evs: Dict[str, Dict[st
             continue
         esc = _policy.escalation_due(rule, open_ev, now)
         if esc:
-            c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
-                      " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
             open_ev["escalated"] = True
             open_ev["severity"] = esc["severity"]
             open_ev["_escalate_channels"] = esc.get("channels") or ""
@@ -2161,6 +2159,22 @@ def _mark_notified(event_ids: List[int], now_iso: str) -> None:
         log.warning(f"obs mark notified failed: {e}")
 
 
+def _mark_escalated(event_ids: List[int], now_iso: str) -> None:
+    if not event_ids:
+        return
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    try:
+        with db_lock:
+            c = db.cursor()
+            for eid in event_ids:
+                c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, int(eid)))
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs mark escalated failed: {e}")
+
+
 def _mark_deferred(event_id: int, now_iso: str) -> None:
     """通知时段外：只记录，等窗口内再补推一次。"""
     from src.kernel.owner_db import db_pair
@@ -2272,6 +2286,8 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
             log.info(f"obs alert notified: {text}")
             if int(ev.get("id") or 0):
                 _mark_notified([int(ev["id"])], now_iso)
+                if ev.get("escalated"):
+                    _mark_escalated([int(ev["id"])], now_iso)
     return stats
 
 
@@ -2301,6 +2317,8 @@ async def flush_aggregates() -> Dict[str, int]:
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+        if did_send and g.get("escalated_ids"):
+            _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
     return stats
 
 

@@ -14,7 +14,8 @@
 2. insight 域
    - `gap.py`：`probe_all()` 增加返回 `events`；`_probe_runtimes` 解包 `device_state`，`offline_pending`/`retired` 在升级链未完成升级前保持开放事件、升级后 resolve 不重开；新建事件回填 open 缓存。
    - `alerts.py`：`SEED_RULES.runtime_silent` 补通知与升级默认值；`seed_rules()` 插入带策略字段并对存量空配置按 `seed_source` 幂等回填；`evaluate_rules()` 合并 gap 事件进 `new_events`，并对 gap 开放事件执行升级/复推策略扫描。
-   - `main.py`：30s 循环低频（每 10 tick / 5 分钟）调用 `mark_silent_devices`，失败仅 `loops.fail("obs_alert", e)` 不阻塞求值。
+   - `main.py` 与 `server_tasks.py`：30s 告警循环低频（每 10 tick / 5 分钟）调用 `mark_silent_devices`，失败仅 `loops.fail("obs_alert", e)` 不阻塞求值。
+   - `alerts.py`：升级候选仅在通知实际投递成功后落 `escalated_at`；投递失败/延后/无收件人时保持未升级，后续轮次继续补推并保持 gap 事件 firing。
 
 ## 测试 seam
 
