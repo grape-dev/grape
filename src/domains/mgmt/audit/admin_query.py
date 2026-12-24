@@ -4,6 +4,7 @@ from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.config import log
+from src.kernel.audit.privacy import encrypt_field, mask_ip, unprotect_row
 
 from .query import _normalize_time
 
@@ -35,6 +36,19 @@ def _add_eq(where: list[str], params: list[Any], column: str, value: str) -> Non
     if value and str(value).strip():
         where.append(f"{column} = ?")
         params.append(str(value).strip())
+
+
+def _add_eq_encrypted(where: list[str], params: list[Any], column: str, value: str) -> None:
+    if not value or not str(value).strip():
+        return
+    raw = str(value).strip()
+    encrypted = encrypt_field(raw)
+    if encrypted and encrypted != raw:
+        where.append(f"({column} = ? OR {column} = ?)")
+        params.extend([raw, encrypted])
+    else:
+        where.append(f"{column} = ?")
+        params.append(raw)
 
 
 def _int(value: Any) -> int:
@@ -74,6 +88,7 @@ def _usernames(conn: Any, items: list[dict[str, Any]]) -> None:
 
 
 def _row_to_item(raw: dict[str, Any], *, include_hashes: bool = False) -> dict[str, Any]:
+    raw = unprotect_row(raw)
     item: dict[str, Any] = {
         "id": _int(raw.get("id")),
         "seq": _int(raw.get("seq")),
@@ -90,7 +105,7 @@ def _row_to_item(raw: dict[str, Any], *, include_hashes: bool = False) -> dict[s
         "targetType": raw.get("target_type"),
         "targetId": raw.get("target_id"),
         "repoKey": raw.get("repo_key"),
-        "ip": raw.get("ip"),
+        "ip": mask_ip(raw.get("ip")),
         "method": raw.get("method"),
         "route": raw.get("route"),
         "operationId": raw.get("operation_id"),
@@ -122,6 +137,10 @@ def _add_actor_filter(conn: Any, where: list[str], params: list[Any], actor: str
         " WHERE g.id = audit_logs.actor_id AND g.username LIKE ?)"
     )
     params.extend([like, like, like])
+    encrypted_ids: list[str] = []
+    exact = encrypt_field(actor.strip())
+    if exact:
+        encrypted_ids.append(exact)
     try:
         cur = conn.cursor()
         try:
@@ -135,14 +154,18 @@ def _add_actor_filter(conn: Any, where: list[str], params: list[Any], actor: str
     except Exception as exc:
         log.warning(f"audit admin query actor lookup failed: {exc}")
         account_ids = []
-    if account_ids:
-        placeholders = ",".join("?" for _ in account_ids)
+    for account_id in account_ids:
+        encrypted = encrypt_field(account_id)
+        if encrypted and encrypted not in encrypted_ids:
+            encrypted_ids.append(encrypted)
+    if encrypted_ids:
+        placeholders = ",".join("?" for _ in encrypted_ids)
         clause += (
             f" OR actor_id IN ({placeholders})"
             f" OR operator_id IN ({placeholders})"
             f" OR subject_id IN ({placeholders})"
         )
-        params.extend(account_ids * 3)
+        params.extend(encrypted_ids * 3)
     where.append(clause + ")")
 
 
@@ -179,7 +202,7 @@ def _build_where(conn: Any, *, domain: str, event_type: str, actor: str,
     _add_in(where, params, "result", result)
     _add_in(where, params, "op_type", op_type)
     _add_eq(where, params, "target_type", target_type)
-    _add_eq(where, params, "target_id", target_id)
+    _add_eq_encrypted(where, params, "target_id", target_id)
     if trace_id and trace_id.strip():
         where.append("trace_id LIKE ?")
         params.append(f"%{trace_id.strip()}%")

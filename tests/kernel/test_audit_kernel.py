@@ -109,9 +109,9 @@ def test_mask_payload_redacts_secrets_and_pii():
     assert "tk_hidden" not in str(masked["msg"])
     assert "alice@example.com" not in str(masked["props"])
     assert "dev-secret-123" not in str(masked["device_id"])
-    assert masked["user_id"] == "u***3"
+    assert masked["user_id"].startswith("enc:v2:")
     assert "u-123" not in str(masked["user_id"])
-    assert masked["client_ip"] == "203.0.113.*"
+    assert masked["client_ip"].startswith("enc:v2:")
     assert "203.0.113.9" not in str(masked["client_ip"])
 
 
