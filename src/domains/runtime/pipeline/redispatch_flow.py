@@ -571,6 +571,7 @@ def _first_claimable_engine(cursor, rows):
         try:
             _ids.append(int(row[0]))
         except (TypeError, ValueError):
+            log.debug(f"[redispatch] skip non-numeric engine candidate id {row[0]!r}")
             continue
     try:
         _states = runtime_probe_states(cursor, _ids)
@@ -582,6 +583,7 @@ def _first_claimable_engine(cursor, rows):
         try:
             _rid = int(row[0])
         except (TypeError, ValueError):
+            log.debug(f"[redispatch] skip non-numeric engine candidate id {row[0]!r}")
             continue
         try:
             block = engine_claim_block(

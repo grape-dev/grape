@@ -131,6 +131,32 @@ class TestEngineGate:
             _cleanup(cid)
 
 
+class TestPrefetchedSessionCapacity:
+    def test_engine_claim_block_uses_prefetched_session_capacity(self, monkeypatch):
+        from src.domains.runtime.engine import session_guard
+        from src.domains.runtime.engine.claim_gate import runtime_probe_states
+
+        cid = _insert_credential()
+        rid = _insert_runtime(cid, "codearts-prefetched")
+        try:
+            with db_lock:
+                c = db.cursor()
+                states = runtime_probe_states(c, [rid])
+                st = states[rid]
+                assert st["session_loaded"] is True
+                assert st["capacity_loaded"] is True
+
+            def _unexpected(*_args, **_kwargs):
+                raise AssertionError("prefetched session state should not re-query")
+
+            monkeypatch.setattr(session_guard, "session_claim_allowed", _unexpected)
+            with db_lock:
+                block = engine_claim_block(c, rid, include_worker=False, state=st)
+            assert block.allowed is True, block
+        finally:
+            _cleanup(cid)
+
+
 class TestTaskGate:
     def test_null_runtime_id_is_pool_claimable(self):
         task = {"id": "t-null", "status": "queued", "runtime_id": None,

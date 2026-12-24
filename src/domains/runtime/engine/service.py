@@ -2041,7 +2041,8 @@ def _note_claim_gate_open(runtime_id: int, probe_status: str = "") -> None:
 
 
 def _engine_claim_capacity_state(cursor, runtime_id: int,
-                                capacity_cache: dict | None = None) -> tuple[bool, str, str]:
+                                capacity_cache: dict | None = None,
+                                runtime_row: tuple | None = None) -> tuple[bool, str, str]:
     """云引擎 provider 容量状态：``(blocked, detail, provider_id)``（Issue #4814）。
 
     fail-open：缺列/查询异常/非 cloud/无 provider 锚/配置缺行 → ``(False, "", "")``。
@@ -2052,12 +2053,15 @@ def _engine_claim_capacity_state(cursor, runtime_id: int,
     ``_release_capacity_pinned_tasks`` 的 ``_block_cache`` 口径）；缓存生命周期
     = 调用方一次判定过程，绝不跨认领共享（在途认领会改变 active）。
     """
-    try:
-        row = cursor.execute(
-            "SELECT COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
-            "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
-    except Exception:
-        return False, "", ""
+    if runtime_row is not None:
+        row = runtime_row
+    else:
+        try:
+            row = cursor.execute(
+                "SELECT COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
+                "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+        except Exception:
+            return False, "", ""
     if not row:
         return False, "", ""
     try:

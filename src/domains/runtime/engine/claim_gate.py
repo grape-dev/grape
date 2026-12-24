@@ -49,7 +49,28 @@ def _empty_probe_state(read_error: bool = False) -> dict:
     return {"probe_status": "", "credential_id": 0, "installed": False,
             "healthy": None, "backend_status": "", "worker_version": "",
             "circuit_open_until": "", "circuit_half_open": 0,
+            "runtime_type": "", "runtime_info": "{}",
+            "capacity_loaded": False, "session_loaded": False,
+            "session_until": "", "session_half": 0, "llm_ok": 1,
             "row_found": False, "read_error": read_error}
+
+
+def _apply_session_capacity_row(state: dict, row) -> None:
+    if not row or len(row) < 6:
+        return
+    state["runtime_type"] = row[1] or ""
+    state["runtime_info"] = row[2] or "{}"
+    state["session_until"] = row[3] or ""
+    try:
+        state["session_half"] = int(row[4] or 0)
+    except (TypeError, ValueError):
+        state["session_half"] = 0
+    try:
+        state["llm_ok"] = int(row[5] if row[5] is not None else 1)
+    except (TypeError, ValueError):
+        state["llm_ok"] = 1
+    state["session_loaded"] = True
+    state["capacity_loaded"] = True
 
 
 def _runtime_probe_state(cursor, runtime_id: int) -> dict:
@@ -89,6 +110,16 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
             out["circuit_half_open"] = int(crow[1] or 0)
         except (TypeError, ValueError):
             out["circuit_half_open"] = 0
+    try:
+        erow = cursor.execute(
+            "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}'), "
+            "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
+            "COALESCE(llm_provider_ok,1) FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+    except Exception:
+        erow = None
+    if erow:
+        _apply_session_capacity_row(out, erow)
     return out
 
 
@@ -117,6 +148,7 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
         try:
             rid = int(row[0])
         except (TypeError, ValueError):
+            log.debug("claim gate: skip non-numeric runtime row id %r", row[0])
             continue
         st = out.get(rid)
         if st is None:
@@ -143,6 +175,22 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             st["circuit_half_open"] = int(crow[2] or 0)
         except (TypeError, ValueError):
             st["circuit_half_open"] = 0
+    try:
+        erows = cursor.execute(
+            "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}'), "
+            "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
+            "COALESCE(llm_provider_ok,1) "
+            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
+    except Exception:
+        erows = []
+    for erow in erows or []:
+        try:
+            st = out.get(int(erow[0] or 0))
+        except (TypeError, ValueError):
+            log.debug("claim gate: skip non-numeric runtime extra id %r", erow[0] if erow else None)
+            continue
+        if st is not None:
+            _apply_session_capacity_row(st, erow)
     return out
 
 
@@ -202,7 +250,22 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                           detail=f"circuit_open_until={state.get('circuit_open_until') or '-'}")
     try:
         from src.domains.runtime.engine import session_guard
-        if not session_guard.session_claim_allowed(runtime_id, now=now, cursor=cursor):
+        if state.get("session_loaded"):
+            _st_allowed = session_guard.session_eligible(
+                state.get("session_until") or "",
+                state.get("session_half") or 0,
+                state.get("llm_ok"), now)
+            if not _st_allowed:
+                _half = int(state.get("session_half") or 0)
+                if _half and session_guard.session_eligible(
+                        state.get("session_until") or "", 0,
+                        state.get("llm_ok"), now):
+                    # Rare half-open release needs the active-task check/write.
+                    _st_allowed = session_guard.session_claim_allowed(
+                        runtime_id, now=now, cursor=cursor)
+            if not _st_allowed:
+                return _block("session_circuit", detail="session channel circuit open")
+        elif not session_guard.session_claim_allowed(runtime_id, now=now, cursor=cursor):
             return _block("session_circuit", detail="session channel circuit open")
     except Exception as _se:  # noqa: BLE001 - session 闸故障按放行（旧行为）
         log.debug(f"claim gate: session gate unavailable for {runtime_id}: {_se}")
@@ -236,8 +299,12 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
     if check_capacity:
         try:
             from src.domains.runtime.engine.service import _engine_claim_capacity_state
+            _runtime_row = (
+                (state.get("runtime_type") or "", state.get("runtime_info") or "{}")
+                if state.get("capacity_loaded") else None)
             _cap_blocked, _cap_detail, _pid = _engine_claim_capacity_state(
-                cursor, runtime_id, capacity_cache=capacity_cache)
+                cursor, runtime_id, capacity_cache=capacity_cache,
+                runtime_row=_runtime_row)
             if _cap_blocked:
                 return _block("sandbox_capacity", detail=_cap_detail or "")
         except Exception as _ce:  # noqa: BLE001 - 容量判定 fail-open（既有口径）
