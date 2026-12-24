@@ -60,14 +60,18 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
     （job 继续在队列/租约里跑，前端按 `worker_job_id` 轮询），**不再用 503/504 表达慢 Worker**；
     无执行器仍是 409（`NO_*_EXECUTOR`），不静默直连。
 
-凭据校验也走 worker-pull（延迟校验）：
-  凭据签发只加密落库，Provider validation_status=pending（enabled 保留 1），
+DevBox 凭据校验也走 worker-pull（延迟校验）：
+  DevBox 凭据签发只加密落库，Provider validation_status=pending（enabled 保留 1），
   立即入队 validate_cred（payload 只含 provider_id / credential_id，不含明文 key）。
   Worker claim 后调平台只读接口列举模板，回报 ok/invalid；服务端推进
   pending → valid（enabled/ready）或 invalid（保持 disabled、尽力回收旧凭据、
   写审计）。无在线 Worker 时 job 保持 queued、Provider 保持 pending，不直连、
   不伪造成功。pending/validating/invalid 的 Provider 只允许 validate_cred job，
   任务派发与 probe/kill/scan 一律不领取（effective_state=blocked_*）。
+  Cube 等非 DevBox 全局 Provider 不做强制延迟校验（保持既有口径）：管理 key 加密
+  落库后即启用（validation_status 为空，展示为 unknown）；凭据可用性由 Worker 的
+  probe/health/scan 等作业回执暴露，失败时按对应作业错误上报，不在创建时阻塞为
+  pending。新增校验闸门只覆盖 DevBox 签发与 DevBox 接入配置变更路径。
   控制面侧 get_adapter/create_sandbox/kill_sandbox/list_templates 的直连调用为 0，
   由静态回归用例守护（白名单为空）。
 
@@ -356,28 +360,31 @@ admin POST /api/admin/global-workers/{provider_id}/sandboxes/{sandbox_id}/kill
        1. _require_global_provider(provider_id)                  非全局 Provider -> 404
        2. provider_executor_snapshots(...)                       无在线执行器 -> 409（原分支）
        3. runtime.public.cloud_sandbox_kill_target(sandbox_id)    台账不存在/归属不一致 -> 404，且不入队
-       4. mgmt.public.run_sandbox_worker_job("kill_sandbox")      入队并等待 Worker 回报
+       4. mgmt.public.run_sandbox_worker_job("kill_sandbox", pending_on_timeout=True,
+          reply_wait_sec=0)                                       入队即返回，请求线程零等待
+  -> 200 + status=queued + reason=WORKER_REPLY_PENDING + worker_job_id
+     （sandbox_state/task_state 为空；前端按 worker_job_id 轮询）
   -> Worker claim -> adapter.kill_sandbox -> report {"status":"killed"}
-  -> mgmt 收到 killed 后调用 runtime 域收敛原语
-       - 写沙箱台账：state='killed'、terminal_reason='admin_killed'（列存在时）、
+  -> mgmt 收到 Worker 回执后触发收敛原语（runtime 域）：
+       - 沙箱台账：state='killed'、terminal_reason='worker_kill_succeeded'、
          tombstone_at / last_refresh_at / observed_at=now、desired_state='killed'、
          generation+1（压制迟到旧代次）
-       - 写关联任务：status='failed', exit_code=-1, completed_at=now,
-         errors/result_text 记录"admin killed sandbox <id> (reason=..., actor=...)"
-  -> 响应：status=killed + worker_job_id + sandbox_state / task_state / already
+       - 关联任务（dispatched/running）：status='failed', exit_code=-1, completed_at=now,
+         errors/result_text 记录"admin killed sandbox <id> (reason=supplied, actor=worker)"
+  -> Worker 回执 kill_failed/failed 时不写 killed，台账落 kill_failed 交孤儿清扫重试
 ```
 
 **幂等 / 失败语义**：
 
 ```text
 台账 running + 任务 running        -> 两者都收敛；already=false
-台账已 killed + 任务已终态          -> 不写；already=true，仍 200
+台账已 killed + 任务已终态          -> 不写；already=true（幂等）
 台账已 killed + 任务仍 running       -> 只收敛任务；already=false（仍有写命中）
 无 task_id / 任务行不存在            -> 只收敛台账
-sandbox_id 不在台账                 -> status=not_found；mgmt 预检 404 且不建 job
+sandbox_id 不在台账                 -> status=not_found（mgmt 预检 404 且不建 job）
 台账 provider_id 与 URL provider 不一致 -> mgmt 预检 404，不建 job（防止跨 provider 写终态）
-Worker 回报 non-killed              -> 不调用收敛；响应字段为空，kill 结果原样返回
-平台 kill 成功但收敛抛异常           -> 仍 200，附 converge_error；不得把成功杀箱改成 5xx
+Worker 回报 non-killed              -> 不调用收敛；台账落 kill_failed，交孤儿清扫重试
+收敛原语抛异常                      -> report 侧 job 转失败重试通道（幂等重放，不落 succeeded）
 ```
 
 并发：两条写都用条件 UPDATE（台账 `state<>'killed'`、任务 `status IN (...)`），重复/
@@ -392,7 +399,7 @@ Worker 回报 non-killed              -> 不调用收敛；响应字段为空，
         queued / pending_self_report / 已终态不改写，避免误杀待重新调度或仍在自报的任务。
 sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处理漏网/历史行/
          进程崩溃等"收敛未执行"情况；admin kill 主路径不再依赖它。
-可观测：收敛 applied / already 各留一行 log.info；异常由路由 log.warning + converge_error 暴露。
+可观测：收敛 applied / already 各留一行 log.info；收敛异常由 report job 失败重试暴露。
 ```
 
 收敛原语是幂等原语，不是强事务：最终一致 + 补偿。若进程在平台 kill 之后崩溃，sweeper
@@ -429,7 +436,7 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 下一个不兼容版本  移除 templates_detected（届时按 breaking_changes 登记 + 契约版本递增）
 ```
 
-共同前提：新 job_type（check_template/kill_sandbox/validate_cred/upgrade_worker）只投递给
+共同前提：新 job_type（check_template/kill_sandbox/validate_cred）只投递给
 显式声明 capability 且 worker_version 非空的 Worker；老 Worker 不会拿到不会执行的 job。
 无 Worker 时端点仍 200（queued），调用方按 status/reason 提示"等待 Worker 上线"，而不是
 把 409 当契约分支。
@@ -461,7 +468,11 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 | `SCAN_JOB_TIMEOUT_SEC` | 600s（夹紧到 ≥下限） | `SCAN_JOB_TIMEOUT_SEC` | c) 沿用 worker claim 租约 600s（`src/kernel/worker_job_contract.py`：5×120s 心跳） | 未测 | 最大 Provider（模板数 Top 1%）整轮扫描 p99×1.5（≥30 次） |
 | `SCAN_JOB_TIMEOUT_FLOOR` | 60s（下限 5s） | `SCAN_JOB_TIMEOUT_FLOOR` | e) 四源未命中 | <undecided: 见“需要的测量”> | 回收硬地板；用首扫 p95 反向校验不得高于健康作业最短耗时 |
 | `WORKER_CLAIM_LIMIT_MAX` | 100（下限 1） | `WORKER_CLAIM_LIMIT_MAX` | a) §10.22.0 的 claim 契约 body `limit: 1..100` | 未测 | 批量 claim 收益按 Worker 并发实测；契约上限不随 env 放大 |
-| `WORKER_JOB_MAX_ATTEMPTS` | 5（下限 1） | `WORKER_JOB_MAX_ATTEMPTS` | c) 沿用既有口径：`src/domains/runtime/webhook_inbox.py:15`、`src/domains/runtime/im/outbox.py:42` 同为 5 次 | 未测 | 按 job_type 失败率分布校准；job 行仍可按行覆盖（上限 20） |
+| `WORKER_JOB_MAX_ATTEMPTS` | 5（下限 1） | `WORKER_JOB_MAX_ATTEMPTS` | c) 沿用既有口径：`src/domains/runtime/webhook_inbox.py:15`、`src/domains/runtime/im/outbox.py:42` 同为 5 次 | 未测 | 按 job_type 失败率分布校准；job 行仍可按行覆盖（上限 `WORKER_JOB_MAX_ATTEMPTS_MAX`，默认 20） |
+| `WORKER_JOB_MAX_ATTEMPTS_MAX` | 20（下限 1） | `WORKER_JOB_MAX_ATTEMPTS_MAX` | e) 四源未命中 | <undecided: 需要 job 行尝试次数分布> | job 行覆盖的硬上限；调用时解析，用于 max_attempts_value() |
+| `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | 8s（下限 1） | `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一来源，不再单独定义） | <undecided: 见“需要的测量”> | 公网端点请求默认超时；clamp_timeout(None/<=0) 使用 |
+| `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | 10s（下限 1） | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一上限，不重复定义常量） | <undecided: 见“需要的测量”> | 公网端点请求超时上限；clamp_timeout 在调用时读取 |
+| `SANDBOX_ORIGIN_BACKFILL_BATCH` | 500（下限 1） | `SANDBOX_ORIGIN_BACKFILL_BATCH` | e) 四源未命中（仅历史回填批大小） | <undecided: 需要大表回填锁持有时间实测> | 分批回填每条 SELECT/UPDATE 的行数上限 |
 | `WORKER_JOB_RETRY_BACKOFF_SEC` | 5,15,60,300（逐项下限 1） | `WORKER_JOB_RETRY_BACKOFF_SEC`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 失败后重试成功所需间隔分布 p95 定档；任一项非法 → 整条回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | 600（下限 1） | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | e) 四源未命中 | <undecided: 见“需要的测量”> | 须 ≥ 序列末档，否则退避被截平 |
 | `CLOUD_SANDBOX_DESYNC_GRACE_S` | 120s（下限夹紧到 `CLOUD_SANDBOX_DESYNC_GRACE_MIN_S`） | `CLOUD_SANDBOX_DESYNC_GRACE_S` | a) §10.22.8「sweeper 120s desync 宽限 + 15min 轮询」兜底口径 | 未测 | 收尾两跳（杀箱 → killed → complete）间隔 p95 |
@@ -546,7 +557,7 @@ capabilities_updated_at），管理台只读该快照。升级入口只展示说
 能力三档：
   历史类型（老包默认）：probe / health / scan / observe / cleanup
   新契约类型（声明 capabilities 且 worker_version 非空才投递）：
-    check_template / kill_sandbox / validate_cred / upgrade_worker
+    check_template / kill_sandbox / validate_cred
   老 Worker 未声明 -> 只拿历史类型；新类型不投递，不是先 claim 再失败。
 
 版本判定：worker_version 是安装包指纹 h-<manifest>，不做语义化版本比较，只与
@@ -559,7 +570,7 @@ supported/missing/upgrade_required 全为 null；未知不得用 [] 冒充"不�
 响应字段：worker_version / worker_version_stale / supported_job_types /
 missing_job_types / upgrade_required / upgrade_state(ok|stale|upgrade_required|unknown) /
 capability_source / capability_evidence / upgrade_hint；Provider 行汇总 worker_version(s)、
-supported_job_types 并集、missing_job_types（所有 Worker 都无且无未知）、upgrade_worker_count。
+supported_job_types 并集、missing_job_types（所有 Worker 都无且无未知）。
 
 UI：Worker 行、Provider 详情 Worker 行、Worker 编辑页均给"升级指引"，弹层展示当前 vs
 期望版本 + 命令模板 + 文档路径，并明确提示只展示不执行。老 Worker 三列为空显示灰色

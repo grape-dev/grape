@@ -25,6 +25,7 @@
   WORKER_CLAIM_LEASE_SEC 租约覆盖（默认 5 × 心跳；旧名 PROBE_LEASE_SECONDS 兼容读取）
   WORKER_CLAIM_LIMIT_MAX claim 上限（默认 100，下限 1）
   WORKER_JOB_MAX_ATTEMPTS 默认最大尝试次数（默认 5，下限 1）
+  WORKER_JOB_MAX_ATTEMPTS_MAX job 行最大尝试次数上限（默认 20，下限 1）
   WORKER_JOB_RETRY_BACKOFF_SEC 退避序列，逗号分隔（默认 5,15,60,300；非法整条回落）
   WORKER_JOB_RETRY_BACKOFF_CAP_SEC 退避封顶（默认 600，下限 1）
 """
@@ -96,6 +97,11 @@ def max_attempts_default() -> int:
     return env_int("WORKER_JOB_MAX_ATTEMPTS", MAX_ATTEMPTS_DEFAULT, minimum=1)
 
 
+def max_attempts_max() -> int:
+    """job 行尝试次数上限：env ``WORKER_JOB_MAX_ATTEMPTS_MAX``（空白/非法 → 20，<1 → 1）。"""
+    return env_int("WORKER_JOB_MAX_ATTEMPTS_MAX", MAX_ATTEMPTS_MAX, minimum=1)
+
+
 def retry_backoff_schedule() -> tuple[int, ...]:
     """重试退避序列（秒）：env ``WORKER_JOB_RETRY_BACKOFF_SEC`` 逗号分隔整条覆盖。
 
@@ -128,6 +134,7 @@ CLAIM_LEASE_MAX_SEC = 3600
 #   实测状态：未测（按 job_type 失败率分布校准后回填 §10.22.13）。
 # env WORKER_JOB_MAX_ATTEMPTS：空白/非法回落 5，<1 夹紧；调用点走 max_attempts_default()。
 MAX_ATTEMPTS_DEFAULT = 5
+MAX_ATTEMPTS_MAX = 20
 # 值 = (5, 15, 60, 300)；来源：e) 四源未命中（不构成来源）→ 待定（见 docs/issue-7754/pending-values.md 对应项的测量方法）；
 #   实测状态：未测（失败后重试成功所需间隔分布 p95 定档，见 §10.22.13）。
 # env WORKER_JOB_RETRY_BACKOFF_SEC：逗号分隔整条覆盖；任一项非法 → 整条回落默认。
@@ -204,10 +211,10 @@ def retry_backoff_seconds(attempt) -> int:
 
 
 def max_attempts_value(value=None) -> int:
-    """单 job 最大尝试次数（行覆盖优先，默认 max_attempts_default()，上限 20）。"""
+    """单 job 最大尝试次数（行覆盖优先，默认 max_attempts_default()，上限 max_attempts_max()）。"""
     if value is not None:
         try:
-            return max(1, min(20, int(value)))
+            return max(1, min(max_attempts_max(), int(value)))
         except (TypeError, ValueError):
             return max_attempts_default()
     return max_attempts_default()

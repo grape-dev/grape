@@ -20,8 +20,20 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from src.kernel.env_values import env_float
+
 MAX_TIMEOUT_SEC = 10.0
 DEFAULT_TIMEOUT_SEC = 8.0
+
+
+def default_timeout_sec() -> float:
+    """默认端点请求超时（秒）：env ``ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC``（下限 1）。"""
+    return env_float("ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC, minimum=1.0)
+
+
+def max_timeout_sec() -> float:
+    """端点请求超时上限（秒）：env ``ENDPOINT_GUARD_MAX_TIMEOUT_SEC``（下限 1）。"""
+    return env_float("ENDPOINT_GUARD_MAX_TIMEOUT_SEC", MAX_TIMEOUT_SEC, minimum=1.0)
 
 CODE_REQUIRED = "endpoint_required"
 CODE_INVALID = "endpoint_invalid"
@@ -214,13 +226,15 @@ def assert_public_host(host: str, port: int | None = None) -> list[str]:
 
 def clamp_timeout(timeout: float | None) -> float:
     """Cap request timeouts so an endpoint cannot pin a caller indefinitely."""
+    default = default_timeout_sec()
+    cap = max_timeout_sec()
     try:
         value = float(timeout)
     except (TypeError, ValueError):
-        value = DEFAULT_TIMEOUT_SEC
+        value = default
     if value <= 0:
-        value = DEFAULT_TIMEOUT_SEC
-    return min(value, MAX_TIMEOUT_SEC)
+        value = default
+    return min(value, cap)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

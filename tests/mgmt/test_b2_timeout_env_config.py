@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from src.domains.mgmt.admin import global_workers_support as gws
+from src.kernel import endpoint_guard as eg
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -35,6 +36,8 @@ _ENVS = (
     "WORKER_KILL_TIMEOUT_SEC",
     "SCAN_JOB_TIMEOUT_SEC",
     "SCAN_JOB_TIMEOUT_FLOOR",
+    "ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC",
+    "ENDPOINT_GUARD_MAX_TIMEOUT_SEC",
 )
 
 
@@ -94,6 +97,10 @@ def test_defaults_match_documented_values_when_env_unset():
 
     from src.domains.mgmt.admin import system_llm_routes as llm
     assert llm.system_llm_connect_timeout_sec() == 8
+    assert eg.default_timeout_sec() == 8.0
+    assert eg.max_timeout_sec() == 10.0
+    assert eg.clamp_timeout(None) == 8.0
+    assert eg.clamp_timeout(30) == 10.0
 
 
 def test_env_override_takes_effect_at_call_time(monkeypatch):
@@ -144,6 +151,32 @@ def test_scan_job_timeout_is_clamped_to_configured_floor(monkeypatch):
     monkeypatch.setenv("SCAN_JOB_TIMEOUT_FLOOR", "90")
     monkeypatch.setenv("SCAN_JOB_TIMEOUT_SEC", "30")
     assert gws.scan_job_timeout_sec() == 90
+
+
+def test_endpoint_guard_timeouts_env_override(monkeypatch):
+    monkeypatch.setenv("ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC", "3.5")
+    monkeypatch.setenv("ENDPOINT_GUARD_MAX_TIMEOUT_SEC", "6")
+    assert eg.default_timeout_sec() == 3.5
+    assert eg.max_timeout_sec() == 6.0
+    assert eg.clamp_timeout(None) == 3.5
+    assert eg.clamp_timeout(0) == 3.5
+    assert eg.clamp_timeout(99) == 6.0
+
+
+def test_endpoint_guard_invalid_falls_back(monkeypatch):
+    monkeypatch.setenv("ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC", "abc")
+    monkeypatch.setenv("ENDPOINT_GUARD_MAX_TIMEOUT_SEC", "NaN")
+    assert eg.default_timeout_sec() == 8.0
+    assert eg.max_timeout_sec() == 10.0
+    assert eg.clamp_timeout(30) == 10.0
+
+
+def test_endpoint_guard_floor_clamped(monkeypatch):
+    monkeypatch.setenv("ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC", "0")
+    monkeypatch.setenv("ENDPOINT_GUARD_MAX_TIMEOUT_SEC", "-2")
+    assert eg.default_timeout_sec() == 1.0
+    assert eg.max_timeout_sec() == 1.0
+    assert eg.clamp_timeout(5) == 1.0
 
 
 def test_llm_call_site_uses_call_time_resolver_not_import_snapshot():

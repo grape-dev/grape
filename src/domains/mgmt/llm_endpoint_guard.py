@@ -10,15 +10,16 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from src.kernel.endpoint_guard import (
+    DEFAULT_TIMEOUT_SEC,
+    MAX_TIMEOUT_SEC,
     EndpointGuardError,
     assert_public_host,
-    clamp_timeout,
     open_no_redirect,
     validate_endpoint_url,
 )
 
-LLM_HEALTH_TIMEOUT_SEC = 8.0
-MAX_LLM_HEALTH_TIMEOUT_SEC = 10.0
+LLM_HEALTH_TIMEOUT_SEC = DEFAULT_TIMEOUT_SEC
+MAX_LLM_HEALTH_TIMEOUT_SEC = MAX_TIMEOUT_SEC
 
 
 def validate_llm_base_url(base_url: str) -> str:
@@ -38,10 +39,9 @@ def chat_completions_url(base_url: str) -> str:
     return base + "/v1/chat/completions"
 
 
-def safe_llm_request(request, timeout: float = LLM_HEALTH_TIMEOUT_SEC):
+def safe_llm_request(request, timeout: float | None = None):
     """POST without redirects after re-checking the resolved host (DNS rebinding)."""
     url = str(getattr(request, "full_url", "") or "")
     parts = urlsplit(url)
     assert_public_host(parts.hostname or "", parts.port)
-    capped = min(clamp_timeout(timeout), MAX_LLM_HEALTH_TIMEOUT_SEC)
-    return open_no_redirect(request, timeout=capped)
+    return open_no_redirect(request, timeout=timeout)

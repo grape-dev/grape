@@ -17,6 +17,7 @@ from src.domains.mgmt.admin import executor_precheck as ep
 from src.domains.mgmt.admin import global_workers_probe as gwp
 from src.domains.mgmt.admin import global_workers_support as gws
 from src.domains.mgmt.admin import global_workers_templates as gwt
+from src.domains.runtime.migrations import sandbox_origin_backfill_batched as sob
 from src.kernel import background as bg
 from src.domains.mgmt.routes import devbox
 from src.kernel import sandbox_orphan as so
@@ -25,6 +26,8 @@ from src.kernel import worker_job_contract as wjc
 _ENVS = (
     "WORKER_CLAIM_LIMIT_MAX",
     "WORKER_JOB_MAX_ATTEMPTS",
+    "WORKER_JOB_MAX_ATTEMPTS_MAX",
+    "SANDBOX_ORIGIN_BACKFILL_BATCH",
     "WORKER_JOB_RETRY_BACKOFF_SEC",
     "WORKER_JOB_RETRY_BACKOFF_CAP_SEC",
     "CLOUD_SANDBOX_DESYNC_GRACE_S",
@@ -59,6 +62,8 @@ def test_documented_defaults_are_stable():
     """常量是 §10.22.13 登记的默认值（import 面），不得被 env 悄悄改写。"""
     assert wjc.CLAIM_LIMIT_MAX == 100
     assert wjc.MAX_ATTEMPTS_DEFAULT == 5
+    assert wjc.MAX_ATTEMPTS_MAX == 20
+    assert sob.BATCH == 500
     assert wjc.RETRY_BACKOFF_SCHEDULE == (5, 15, 60, 300)
     assert wjc.RETRY_BACKOFF_CAP_SEC == 600
     assert so.DESYNC_GRACE_MIN_S == 30
@@ -290,3 +295,39 @@ def test_scan_wait_backoff_cap_never_below_first(monkeypatch):
     monkeypatch.setenv("SCAN_WAIT_BACKOFF_FIRST_SEC", "2.0")
     monkeypatch.setenv("SCAN_WAIT_BACKOFF_MAX_SEC", "0.5")
     assert gwt.scan_wait_backoff_max_sec() == 2.0
+
+
+# ── 组 7：job 行尝试上限 / 历史回填批大小 ──────────────────────────────────
+def test_max_attempts_max_env_override(monkeypatch):
+    monkeypatch.setenv("WORKER_JOB_MAX_ATTEMPTS_MAX", "7")
+    assert wjc.max_attempts_max() == 7
+    assert wjc.max_attempts_value(99) == 7
+    assert wjc.max_attempts_value(3) == 3
+
+
+@pytest.mark.parametrize("bad", ["abc", "", "  ", "2.5"])
+def test_max_attempts_max_invalid_falls_back(monkeypatch, bad):
+    monkeypatch.setenv("WORKER_JOB_MAX_ATTEMPTS_MAX", bad)
+    assert wjc.max_attempts_max() == 20
+    assert wjc.max_attempts_value(99) == 20
+
+
+def test_max_attempts_max_floor_clamped(monkeypatch):
+    monkeypatch.setenv("WORKER_JOB_MAX_ATTEMPTS_MAX", "0")
+    assert wjc.max_attempts_max() == 1
+    assert wjc.max_attempts_value(5) == 1
+
+
+def test_backfill_batch_size_env_override(monkeypatch):
+    monkeypatch.setenv("SANDBOX_ORIGIN_BACKFILL_BATCH", "7")
+    assert sob.backfill_batch_size() == 7
+
+
+def test_backfill_batch_size_invalid_falls_back(monkeypatch):
+    monkeypatch.setenv("SANDBOX_ORIGIN_BACKFILL_BATCH", "abc")
+    assert sob.backfill_batch_size() == 500
+
+
+def test_backfill_batch_size_floor_clamped(monkeypatch):
+    monkeypatch.setenv("SANDBOX_ORIGIN_BACKFILL_BATCH", "-3")
+    assert sob.backfill_batch_size() == 1

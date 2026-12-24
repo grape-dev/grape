@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 
 from src.kernel.db_registry import cursor_for
+from src.kernel.env_values import env_int
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,11 @@ TABLE = "grape_t_cloud_sandboxes"
 BATCH = 500
 _FILTER = ("origin_kind='unknown' AND task_id<>'' "
            "AND task_id NOT LIKE 'probe:%' AND task_id NOT LIKE 'probe-%'")
+
+
+def backfill_batch_size() -> int:
+    """每批回填行数：env ``SANDBOX_ORIGIN_BACKFILL_BATCH``（空白/非法 → 500，<1 → 1）。"""
+    return env_int("SANDBOX_ORIGIN_BACKFILL_BATCH", BATCH, minimum=1)
 
 
 def _ensure_columns() -> None:
@@ -35,10 +41,11 @@ def backfill_sandbox_origin_batched(conn=None) -> int:
     _ensure_columns()
     total = 0
     last = ""
+    batch = backfill_batch_size()
     while True:
         with cursor_for("runtime", write=True) as c:
             c.execute(f"SELECT id FROM {TABLE} WHERE {_FILTER} AND id>? "
-                      f"ORDER BY id LIMIT ?", (last, BATCH))
+                      f"ORDER BY id LIMIT ?", (last, batch))
             rows = [str(r[0]) for r in (c.fetchall() or [])]
             if not rows:
                 break

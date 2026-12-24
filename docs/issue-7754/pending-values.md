@@ -13,6 +13,10 @@ d 实测数据 / e 四源未命中）。e 类一律以 `<undecided: 需要何种
 | `CLAIM_LEASE_MIN_SEC / CLAIM_LEASE_MAX_SEC` | 30 / 3600 | 单次 claim 租约窗口与批量 claim 压测 | 批量 claim（limit 1..100）下 job 执行时长分布；取 p99 作为上限依据 | 待指派（平台/运维） |
 | `WORKER_JOB_RETRY_BACKOFF_SEC` | 5,15,60,300 | 失败后重试成功所需间隔分布 | 按 job_type 统计失败→成功的间隔分布（p50/p95），据此定档退避序列 | 待指派（平台/运维） |
 | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | 600 | 退避封顶需 ≥ 序列末档的实测依据 | 同上；校验封顶不截平末档并观察恢复时延 | 待指派（平台/运维） |
+| `WORKER_JOB_MAX_ATTEMPTS_MAX` | 20 | job 行重试上限的失败率/耗时分布 | 按 job_type 统计连续失败重试曲线，确定上限是否应低于 20 | 待指派（平台/运维） |
+| `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | 8s | 公网 LLM/端点建连 + 首字节耗时分布 | 管理台「测试连接」实测 ≥100 次，按 provider/region 分档取 p95 | 待指派（平台/运维） |
+| `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | 10s | 公网端点请求长尾耗时 | 同上样本的 p99 与超时失败率对照 | 待指派（平台/运维） |
+| `SANDBOX_ORIGIN_BACKFILL_BATCH` | 500 | 大表分批 UPDATE 的锁持有时间与总耗时 | 在影子库按 100/500/1000 批量执行，对比锁等待与总耗时 | 待指派（平台/运维） |
 | `WORKER_SCAN_TIMEOUT_SEC` | 120s | 首扫端到端耗时 p95（按平台/模板数分档） | ≥50 次真实扫描，按平台与模板数量分档记录 p95/p99 | 待指派（平台/运维） |
 | `WORKER_KILL_TIMEOUT_SEC` | 120s | kill 端到端耗时 p95 | ≥50 次真实 kill（含平台 API 往返）记录 p95/p99 | 待指派（平台/运维） |
 | `SCAN_JOB_TIMEOUT_SEC / SCAN_JOB_TIMEOUT_FLOOR` | 600s / 60s | 整轮扫描耗时与回收地板关系 | 整轮扫描耗时分布；地板不得高于健康作业最短耗时 | 待指派（平台/运维） |
