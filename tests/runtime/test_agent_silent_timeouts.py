@@ -209,8 +209,6 @@ class TestExecutorSilentWindowEnvDict:
             out.append((evt_type, data))
         dones = [d for t, d in out if t == "done"]
         assert dones, "应产出 done"
-        # _silent_window=1200 → 静默超时不触发（1200s >> 1s stdout EOF）；
-        # 由 stdout EOF 路径收尾，非静默超时强杀。
         assert dones[0]["errors"] == ["opencode timed out"], \
             "AGENT_SILENT_WINDOW=1200 时不应被静默超时强杀；应由 stdout EOF 路径收尾"
 

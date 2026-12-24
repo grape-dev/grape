@@ -8,7 +8,7 @@
 - 空 stderr 崩溃：`engine_exit_no_stderr` 告警行保留 session id；同仓连续 ≥2 →
   ERROR（engine_exit_crash_streak）；exit=0 重置；
 - 启动健康检查：rc=0 → ok + 版本缓存（进程内只探一次）；rc!=0 → fail；
-  不可执行/不存在 → skip（不据此判死）；
+  存在但不可执行 → fail；解析不到 → skip（缺失由 find_cli 负责）；
 - executor 集成：真实子进程 exit=1 空 stderr → artifacts 落盘 + 分类打点 +
   session id 保留（fake crash backend 走完整 _run_once_impl 路径）。
 """
@@ -25,17 +25,14 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-import src.domains.runtime.engine.engine_exit_evidence as eee  # noqa: E402
-from src.domains.runtime.engine.engine_exit_evidence import (  # noqa: E402
+import src.domains.runtime.engine.engine_exit_evidence as eee
+from src.domains.runtime.engine.engine_exit_evidence import (
     classify_engine_exit, record_engine_exit, write_engine_exit_artifact,
     engine_startup_health_check, cached_engine_version,
     reset_engine_exit_streak, EXIT_KIND_CRASH, EXIT_KIND_KILLED,
     STDOUT_TAIL_LINES)
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 1. classify_engine_exit
-# ══════════════════════════════════════════════════════════════════════
 
 class TestClassify:
     def test_kill_codes_are_killed(self):
@@ -53,9 +50,6 @@ class TestClassify:
         assert classify_engine_exit("abc") is None
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 2. write_engine_exit_artifact
-# ══════════════════════════════════════════════════════════════════════
 
 class TestArtifact:
     def test_payload_fields_and_file(self, tmp_path, monkeypatch):
@@ -94,9 +88,6 @@ class TestArtifact:
         assert data["stdout_tail"] == lines[-STDOUT_TAIL_LINES:]
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 3. record_engine_exit：打点 / 空 stderr 告警 / 同仓连续升级
-# ══════════════════════════════════════════════════════════════════════
 
 class TestRecordExit:
     def setup_method(self):
@@ -115,7 +106,6 @@ class TestRecordExit:
         assert killed, "killed 打点行缺失"
         assert killed[0].levelno == logging.INFO
         assert not [r for r in caplog.records if "engine_exit_crash:" in r.message]
-        # killed 不触发空 stderr 告警（#6674 域）
         assert not [r for r in caplog.records if "engine_exit_no_stderr" in r.message]
 
     def test_crash_empty_stderr_alert_keeps_session_id(self, caplog, tmp_path, monkeypatch):
@@ -151,7 +141,6 @@ class TestRecordExit:
             record_engine_exit(1, backend="opencode", repo="r0", stderr="", stdout_tail=[])
             record_engine_exit(0, backend="opencode", repo="r0", stderr="", stdout_tail=[])
             record_engine_exit(1, backend="opencode", repo="r0", stderr="", stdout_tail=[])
-        # 中间夹了成功退出 → 第二次 crash 是 streak=1，不升级
         assert not [r for r in caplog.records
                     if "engine_exit_crash_streak" in r.message]
 
@@ -168,9 +157,6 @@ class TestRecordExit:
             "带遗言的 crash 有归因，不计入空 stderr 连续升级口径"
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 4. 启动健康检查（一次性 + 版本缓存）
-# ══════════════════════════════════════════════════════════════════════
 
 class TestStartupHealthCheck:
     def test_ok_with_version_and_cached_once(self, monkeypatch):
@@ -185,7 +171,6 @@ class TestStartupHealthCheck:
         res = engine_startup_health_check(sys.executable)
         assert res["status"] == "ok"
         assert res["version"]
-        # 进程内每 binary 只探一次
         engine_startup_health_check(sys.executable)
         engine_startup_health_check(sys.executable)
         assert calls["n"] == 1
@@ -216,10 +201,16 @@ class TestStartupHealthCheck:
         res = engine_startup_health_check("/nonexistent/path/opencode")
         assert res["status"] == "skip"
 
+    def test_non_executable_binary_fails(self, tmp_path):
+        eee._startup_check_cache.clear()
+        script = tmp_path / "noexec6743.sh"
+        script.write_text("#!/bin/sh\nprintenv >/dev/null\n")
+        script.chmod(0o644)
+        res = engine_startup_health_check(str(script))
+        assert res["status"] == "fail"
+        assert "not executable" in res["detail"]
 
-# ══════════════════════════════════════════════════════════════════════
-# 5. executor 集成：真实 exit=1 空 stderr 子进程走完整 _run_once_impl
-# ══════════════════════════════════════════════════════════════════════
+
 
 class _CrashBackend:
     """真崩（无遗言）假 backend：子进程 exit=1、无 stderr、无 stdout。"""
@@ -269,7 +260,6 @@ class TestExecutorIntegration:
         done = [d for et, d in events if et == "done"][0]
         assert done["exit_code"] == 1, done
 
-        # 非零退出 artifacts 落盘（exit_code / stderr / stdout 尾 / argv / 版本）
         files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
         assert files, "exit=1 空stderr 崩溃应落盘 artifacts"
         data = json.load(open(files[0], encoding="utf-8"))
@@ -282,7 +272,6 @@ class TestExecutorIntegration:
         assert "-c" in data["argv"]
         assert data["engine_version"], "启动健康检查探得的版本应随 artifacts 交付"
 
-        # 打点与告警行（分类 + 空 stderr 保留 session id）
         crash = [r for r in caplog.records if "engine_exit_crash:" in r.message]
         assert crash, "crash 打点行缺失"
         nos = [r for r in caplog.records if "engine_exit_no_stderr" in r.message]
@@ -313,10 +302,6 @@ class TestExecutorIntegration:
         assert list(tmp_path.iterdir()) == [], "exit=0 不落盘 artifacts"
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 6. 证据链修正：完整 stderr / argv 内联 prompt 脱敏 / 重试成功不残留 /
-#    启动失败路径落盘 / 非 ok 探活 TTL 重探 / artifacts 轮转
-# ══════════════════════════════════════════════════════════════════════
 
 class _ScriptBackend:
     """按 build_args 装入 python -c 脚本的假 backend；parse_output 把非空行当文本。"""
@@ -448,6 +433,22 @@ class TestEvidenceCorrections:
         assert calls["n"] == 2, "TTL 过期后必须重探，引擎修复即可恢复"
         eee._startup_check_cache.pop(str(script), None)
 
+    def test_truncated_stderr_marked_in_artifact(self, tmp_path, monkeypatch):
+        import src.domains.runtime.agents.executor as _ex
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        monkeypatch.setattr(_ex, "ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT", 4096)
+        reset_engine_exit_streak()
+        code = "import sys; sys.stderr.write('E'*12000); sys.exit(1)"
+        name = self._register(_ScriptBackend("truncc6743", code))
+        events = self._run(name, env_extra={"REPO_FULL_NAME": "o/r"})
+        assert [d for et, d in events if et == "done"][0]["exit_code"] == 1
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files
+        data = json.load(open(files[0], encoding="utf-8"))
+        assert data["stderr_truncated"] is True
+        assert len(data["stderr"]) <= 4096
+
     def test_artifacts_rotation_by_max_files(self, tmp_path, monkeypatch):
         monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
         monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_MAX_FILES", "3")
@@ -458,9 +459,6 @@ class TestEvidenceCorrections:
         assert len(remaining) == 3, "artifacts 超出上限必须轮转，目录不无限增长"
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 7. ACP 引擎：协议层不回传原始管道时的退出证据
-# ══════════════════════════════════════════════════════════════════════
 
 class _AcpDoneBackend:
     """ACP 分派假 backend：done 只含协议层能给出的字段，无原始 stdout/stderr 管道。"""
@@ -519,6 +517,23 @@ class TestAcpExitEvidence:
         assert not [r for r in caplog.records if "engine_exit_no_stderr" in r.message], \
             "协议层不回传 stderr 不等于空遗言崩溃，不得触发该告警"
 
+    def test_all_evidence_empty_respects_protocol_basis(self, monkeypatch,
+                                                        tmp_path, caplog):
+        with caplog.at_level(logging.INFO, logger="devops-bot"):
+            done, data = self._run(monkeypatch, tmp_path, "acpnoaudit6743", {
+                "exit_code": 1, "text": "", "stderr": "", "errors": [],
+            })
+        assert data["stderr"] == ""
+        assert data["stdout_tail"] == []
+        assert data["capture_basis"] == {
+            "stderr": "acp_protocol_no_raw_stderr",
+            "stdout": "acp_protocol_no_raw_stdout",
+        }
+        assert not [r for r in caplog.records if "engine_exit_no_stderr" in r.message], \
+            "协议层无原始 stderr 时不得把空缺误报为空遗言崩溃"
+        assert not [r for r in caplog.records
+                    if "engine_exit_crash_streak" in r.message]
+
     def test_protocol_without_stdout_is_annotated(self, monkeypatch, tmp_path):
         """协议层确实拿不到 stdout 时，artifacts 要注明口径而不是留下无解释的空尾。"""
         done, data = self._run(monkeypatch, tmp_path, "acpempty6743", {
@@ -530,9 +545,6 @@ class TestAcpExitEvidence:
         assert data["capture_basis"]["stderr"] == "done_errors"
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 8. executor 主动终止的归因分桶：stdout EOF 后等待超时同样记 killed
-# ══════════════════════════════════════════════════════════════════════
 
 class TestExecutorTerminationAttribution:
     def _register(self, backend):
@@ -555,7 +567,6 @@ class TestExecutorTerminationAttribution:
         real_wait = subprocess.Popen.wait
 
         def fast_eof_wait(self, timeout=None):
-            # 只压缩 stdout EOF 后的固定等待；terminate 的收尾等待仍走真实实现
             if timeout == 120:
                 raise subprocess.TimeoutExpired(self.args, timeout)
             return real_wait(self, timeout=timeout)

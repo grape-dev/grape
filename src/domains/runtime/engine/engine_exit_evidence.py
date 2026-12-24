@@ -52,24 +52,17 @@ KILLED_EXIT_CODES = (-9, -15)
 EXIT_KIND_KILLED = "killed"
 EXIT_KIND_CRASH = "crash"
 
-#: stdout 尾采行数与字节上限（防极端长行撑爆盘；崩溃栈在末尾）
 STDOUT_TAIL_LINES = 200
 STDOUT_TAIL_MAX_BYTES = 64 * 1024
 
-#: 空 stderr 告警日志签名（Loki/值班可按文本检索）
 ENGINE_EXIT_NO_STDERR_LOG_TAG = "engine_exit_no_stderr"
 
-#: 同仓连续 crash 升级 ERROR 的阈值（首次 WARNING、达到阈值即 ERROR；env 可覆盖）
 _ENGINE_EXIT_STREAK_ALERT_DEFAULT = 2
 
-#: 启动健康检查超时（秒）；只探 --version，正常引擎毫秒级返回
 _ENGINE_STARTUP_CHECK_TIMEOUT_DEFAULT = 5.0
 
-#: 非 ok 探活结果的缓存有效期（秒）：引擎修复后下一轮重探即可恢复，不必重启 worker。
-#: ok 结果永久缓存（进程内每 binary 只探一次）。
 _ENGINE_STARTUP_RETRY_TTL_DEFAULT = 60.0
 
-#: artifacts 保留上限：超出按 mtime 轮转删除，`engine_exit` 目录不无限增长。
 _ARTIFACTS_MAX_FILES_DEFAULT = 500
 _ARTIFACTS_MAX_AGE_HOURS_DEFAULT = 72
 
@@ -138,7 +131,8 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
                                stderr: str = "", stdout_tail: list | None = None,
                                argv: list | None = None, binary: str = "",
                                engine_version: str = "", cwd: str = "",
-                               capture_basis: dict | None = None) -> str:
+                               capture_basis: dict | None = None,
+                               stderr_truncated: bool = False) -> str:
     """非零退出证据统一落盘（原子写，返回写入路径，失败返回 ``""``）。
 
     内容 = exit_code / 完整 stderr / stdout 尾部（≤200 行）/ argv / 引擎版本。
@@ -166,6 +160,7 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
         "cwd": str(cwd or ""),
         "stderr": str(stderr or ""),
         "stderr_empty": not str(stderr or "").strip(),
+        "stderr_truncated": bool(stderr_truncated),
         "stdout_tail": cap_stdout_tail([str(ln) for ln in (stdout_tail or [])]),
         "capture_basis": {str(k): str(v)[:40] for k, v in (capture_basis or {}).items()
                           if str(v or "").strip()},
@@ -183,7 +178,7 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
         os.replace(tmp, path)
         _prune_artifacts(root)
         return path
-    except Exception as exc:  # noqa: BLE001 - 落盘失败不阻断任务收口
+    except Exception as exc:
         log.debug(f"engine_exit artifact persist skipped: {type(exc).__name__}")
         return ""
 
@@ -218,12 +213,10 @@ def _prune_artifacts(root: str) -> None:
                 os.remove(p)
             except OSError:
                 continue
-    except Exception:  # noqa: BLE001 - 轮转失败不影响落盘
+    except Exception:
         return
 
 
-# 同仓连续 crash 计数：按 (repo, backend) 分桶，exit=0 重置（健康信号）；
-# killed 不动计数（平台动作既非崩溃也非恢复）。
 _exit_streak: dict[tuple, int] = {}
 _exit_streak_lock = threading.Lock()
 
@@ -240,15 +233,22 @@ def _forward_metric(kind: str, backend: str, agent_type: str,
         from src.domains.insight.observability import record_engine_exit_metric
         record_engine_exit_metric(backend=backend, agent_type=agent_type,
                                   kind=kind, stderr_empty=stderr_empty)
-    except Exception as exc:  # noqa: BLE001 - 指标失败只降级 debug
+    except Exception as exc:
         log.debug(f"engine_exit metric forward failed: {exc}")
+
+
+def _protocol_stderr_unobservable(capture_basis: dict | None) -> bool:
+    if not isinstance(capture_basis, dict):
+        return False
+    return str(capture_basis.get("stderr") or "").startswith("acp_protocol_no_raw")
 
 
 def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
                        agent_type: str = "", task_id: str = "",
                        session_id: str = "", stderr: str = "",
                        stdout_tail: list | None = None, argv: list | None = None,
-                       binary: str = "", capture_basis: dict | None = None) -> dict:
+                       binary: str = "", capture_basis: dict | None = None,
+                       stderr_truncated: bool = False) -> dict:
     """引擎退出统一收口：分类打点 + 证据落盘 + 空 stderr 告警 + 连续升级。
 
     exit=0 只重置同仓连续计数（不打点、不落盘）；观测全部 best-effort，
@@ -265,13 +265,15 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
         return out
     out["kind"] = kind
     stderr_text = str(stderr or "")
-    stderr_empty = not stderr_text.strip()
+    stderr_empty = (not stderr_text.strip()
+                    and not _protocol_stderr_unobservable(capture_basis))
     engine_version = cached_engine_version(binary) or ""
     artifact = write_engine_exit_artifact(
         exit_code, backend=backend, repo=repo, task_id=task_id,
         session_id=session_id, stderr=stderr_text,
         stdout_tail=stdout_tail, argv=argv, binary=binary,
-        engine_version=engine_version, capture_basis=capture_basis)
+        engine_version=engine_version, capture_basis=capture_basis,
+        stderr_truncated=stderr_truncated)
     out["artifact"] = artifact
     _forward_metric(kind, backend, agent_type, stderr_empty)
     _dims = (f"exit={exit_code} backend={backend or '-'} repo={repo or '-'} "
@@ -279,15 +281,11 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
              f"session_id={session_id or '-'}")
     _artifact_note = f" artifact={artifact}" if artifact else ""
     if kind == EXIT_KIND_KILLED:
-        # 平台 kill（静默续期上限/超时强杀）属正常运维动作：INFO 打点即可，
-        # 与 crash 分开计数是本单的核心诉求
         log.info(f"engine_exit_killed: {_dims}{_artifact_note} "
                   f"(platform kill, #6674 scope)")
     else:
         log.warning(f"engine_exit_crash: {_dims}{_artifact_note}")
     if kind == EXIT_KIND_CRASH and stderr_empty:
-        # exit!=0 且 stderr 为空的"无遗言"死亡单独告警，保留 session id
-        # 便于按 session 复现
         log.warning(f"{ENGINE_EXIT_NO_STDERR_LOG_TAG}: {_dims} "
                     f"stdout_tail_lines={len(stdout_tail or [])} — engine died "
                     f"without last words; reproduce via session {session_id or '-'}")
@@ -321,27 +319,33 @@ def _bump_crash_streak(kind: str, repo: str, backend: str,
     return False
 
 
-# 启动健康检查缓存：ok 结果永久缓存（进程内每 binary 只探一次），非 ok 结果按
-# _ENGINE_STARTUP_RETRY_TTL_DEFAULT 过期重探——引擎修复后无需重启 worker 即恢复。
 _startup_check_cache: dict[str, dict] = {}
 _startup_cache_lock = threading.Lock()
 
 
-def _resolve_probe_target(binary: str) -> tuple[str, str]:
-    """把调用方给的 binary 归一到可直接 exec 的路径；返回 ``(path, skip_detail)``。
+def _resolve_probe_target(binary: str) -> tuple[str, dict | None]:
+    """把调用方给的 binary 归一到可直接 exec 的路径。
 
-    适配层可能拿到纯命令名（PATH 解析）或 shell 包装，此时先经 ``shutil.which``
-    解析；解析不到才是 skip——避免把「解析成功但版本恒空」当成健康信息缺失。
+    返回 ``(path, early_result)``：路径可执行时 early_result 为 None；文件存在但
+    不可执行时直接返回 fail（确定失败，fail-fast）；解析不到时返回 skip（缺失
+    由 find_cli 负责报错，探活不重复判死）。
     """
     key = str(binary or "").strip()
     if not key:
-        return "", "empty binary"
-    if os.path.isfile(key) and os.access(key, os.X_OK):
-        return key, ""
+        return "", {"status": "skip", "version": "", "detail": "empty binary"}
+    if os.path.exists(key):
+        if os.path.isfile(key) and os.access(key, os.X_OK):
+            return key, None
+        return "", {"status": "fail", "version": "",
+                    "detail": f"binary not executable: {key}"}
     resolved = shutil.which(key)
-    if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
-        return resolved, ""
-    return "", "binary not found or not executable (resolved via PATH)"
+    if resolved and os.path.isfile(resolved):
+        if os.access(resolved, os.X_OK):
+            return resolved, None
+        return "", {"status": "fail", "version": "",
+                    "detail": f"binary not executable: {resolved}"}
+    return "", {"status": "skip", "version": "",
+                "detail": "binary not found (resolved via PATH)"}
 
 
 def engine_startup_health_check(binary: str, *,
@@ -356,9 +360,9 @@ def engine_startup_health_check(binary: str, *,
 
     ok 结果按 binary 永久缓存；skip/fail 结果按 TTL 过期重探，引擎修复后自动恢复。
     """
-    target, skip_detail = _resolve_probe_target(binary)
-    if not target:
-        return {"status": "skip", "version": "", "detail": skip_detail}
+    target, early = _resolve_probe_target(binary)
+    if early is not None:
+        return early
     key = str(binary or "").strip()
     with _startup_cache_lock:
         cached = _startup_check_cache.get(key)

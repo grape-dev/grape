@@ -739,8 +739,6 @@ class _StderrTailBuffer:
         return joined[-self.max_bytes:] if len(joined) > self.max_bytes else joined
 
 
-#: 退出证据落盘的完整 stderr 上限（超出保留尾部）。stderr 是崩溃现场，需要完整
-#: 内容而非 done 事件的短尾采；上限只防极端无限输出撑爆内存/磁盘。
 ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT = 1024 * 1024
 
 
@@ -753,7 +751,9 @@ class _StderrFullBuffer:
 
     __slots__ = ("max_bytes", "_chunks", "_total", "truncated")
 
-    def __init__(self, max_bytes: int = ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT):
+    def __init__(self, max_bytes: int | None = None):
+        if max_bytes is None:
+            max_bytes = ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT
         self.max_bytes = max(int(max_bytes), 4096)
         self._chunks: list[str] = []
         self._total = 0
@@ -841,7 +841,7 @@ def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
     try:
         from src.domains.runtime.engine import engine_exit_evidence as eee
         health = eee.engine_startup_health_check(binary)
-    except Exception as exc:  # noqa: BLE001 - 探活机制自身异常不阻断任务
+    except Exception as exc:
         log.debug(f"{label}engine startup health check skipped: {exc}")
         return None
     if health.get("status") != "fail":
@@ -852,13 +852,12 @@ def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
     detail = str(health.get("detail") or "")[:500]
     log.error(f"{label}{backend_name} startup health check failed: {detail} "
               f"— engine fails at startup, fail fast instead of mid-task")
-    # 启动即失败同属引擎非零退出：不落盘就绕过整条证据链，后续复盘只剩一行 ERROR。
     try:
         eee.record_engine_exit(
             -1, backend=backend_name, binary=binary, repo=repo,
             agent_type=_runtime_agent_type(label), task_id=task_id,
             session_id=session_id, stderr=detail, stdout_tail=[], argv=[binary])
-    except Exception as exc:  # noqa: BLE001 - 证据失败不阻断提前收口
+    except Exception as exc:
         log.debug(f"{label}startup health exit evidence skipped: {exc}")
     return {"exit_code": -1, "text": "", "oc_session_id": session_id,
             "errors": [f"{backend_name} startup health check failed: {detail}"],
@@ -921,13 +920,11 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
 
     label = f"{agent_label} " if agent_label else ""
 
-    # ACP 分派同样走启动探活与退出证据链：协议层不经过引擎原始管道，取证口径见
-    # _acp_exit_evidence（process_results 尾部 / done.stderr / done.errors）。
     _acp_agent_cmd = ""
     try:
         from src.domains.runtime.engine.os_adapter import find_cli as _find_cli_acp
         _acp_agent_cmd = _find_cli_acp(getattr(backend, "binary", "") or "") or ""
-    except Exception:  # noqa: BLE001 - 解析失败按无 binary 处理（探活转 skip）
+    except Exception:
         _acp_agent_cmd = ""
     _acp_health_fail = _engine_startup_gate(
         label=label, backend_name=(getattr(backend, "name", "") or ""),
@@ -1071,8 +1068,6 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         if isinstance(_pr, dict):
                             _pr["stdout_tail"] = _redact_text(_pr.get("stdout_tail", ""))
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
-                    # ACP 退出同样落盘/分类打点（每单一次，best-effort）；
-                    # 证据取自协议层能给出的一手材料，口径随 artifacts 一并交付。
                     try:
                         from src.domains.runtime.engine import engine_exit_evidence as _eee
                         _acp_stderr, _acp_tail, _acp_basis = _acp_exit_evidence(data)
@@ -1087,7 +1082,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             stderr=_redact_text(_acp_stderr),
                             stdout_tail=[_redact_text(_ln) for _ln in _acp_tail],
                             argv=[_acp_agent_cmd], capture_basis=_acp_basis)
-                    except Exception as _acp_rec_e:  # noqa: BLE001 - 证据链失败不阻断收口
+                    except Exception as _acp_rec_e:
                         log.debug(f"{label}ACP engine exit evidence skipped: {_acp_rec_e}")
                 yield ("done", data)
             else:
@@ -2090,8 +2085,6 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             f"prefer installing the engine's .exe"
         )
 
-    # 引擎适配层一次性启动健康检查（进程内每 binary 只探一次）：启动即失败
-    # （版本探测 rc!=0 / 超时 / 二进制不可执行）在任务投入前收口为明确 done。
     _health_fail = _engine_startup_gate(
         label=label, backend_name=backend.name, binary=agent_cmd,
         repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
@@ -2100,10 +2093,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         yield ("done", _health_fail)
         return
 
-    # 退出证据在最终收口统一记录：重试各轮只更新本 holder，最终 done 对应最后一轮，
-    # 故每单只落盘一次、重试成功（exit=0）不残留已记 crash。
     _exit_evidence: dict = {"binary": agent_cmd, "argv": [], "stderr_full": "",
-                            "stdout_tail": []}
+                            "stdout_tail": [], "stderr_truncated": False}
 
     def _record_engine_exit_for(done_payload):
         """最终收口：分类打点 + 证据落盘 + 空 stderr 告警 + 同仓连续升级（每单一次）。"""
@@ -2121,8 +2112,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 session_id=(done_payload.get("oc_session_id") or session_id or ""),
                 stderr=_exit_evidence.get("stderr_full") or done_payload.get("stderr", ""),
                 stdout_tail=_exit_evidence.get("stdout_tail") or [],
-                argv=_exit_evidence.get("argv") or [])
-        except Exception as _eee_e:  # noqa: BLE001 - 证据链失败不阻断收口
+                argv=_exit_evidence.get("argv") or [],
+                stderr_truncated=bool(_exit_evidence.get("stderr_truncated")))
+        except Exception as _eee_e:
             log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
 
     # 单次进程执行：返回 (full_text, new_session_id, exit_code, stderr, error_events)
@@ -2258,7 +2250,6 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _usage_fallback = None
         # issue #317：引擎遗言尾部缓冲（exit!=0 且 stderr 空时补采进 errors）
         _log_tail = []
-        # Issue #6743：退出证据落盘用的更宽尾采与完整 stderr
         _exit_tail = []
         step_count = 0
         _last_output = time.time()
@@ -2326,8 +2317,6 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _reader_thread.start()
 
         # stderr reader 线程：持续排空 stderr 管道，防止 Windows 管道缓冲区满导致死锁；
-        # 尾采环形缓冲（issue #416）：仅保留末尾 ≥2000 字节，崩溃栈在末尾不丢；
-        # 另留完整缓冲专供退出证据落盘（Issue #6743）。
         _stderr_tail = _StderrTailBuffer(_stderr_tail_bytes_for(env))
         _stderr_full = _StderrFullBuffer()
         def _stderr_reader():
@@ -2345,12 +2334,13 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _track_reader_threads(_reader_thread, _stderr_thread)
 
         def _capture_exit_evidence():
-            # 本轮执行的可落盘现场；重试仅覆盖，由外层最终收口统一记录一次。
+            stderr_full = _stderr_full.text()
             _exit_evidence.update(
                 binary=agent_cmd,
                 argv=_redact_argv(_cmd, invocation_prompt, _tokens),
-                stderr_full=_redact(_stderr_full.text(), _tokens),
-                stdout_tail=[_redact(ln, _tokens) for ln in _exit_tail])
+                stderr_full=_redact(stderr_full, _tokens),
+                stdout_tail=[_redact(ln, _tokens) for ln in _exit_tail],
+                stderr_truncated=bool(_stderr_full.truncated))
 
         _raw_count = 0
         _parsed_count = 0
@@ -2480,8 +2470,6 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     log.warning(f"{label}{backend.name} no output for {_silent_window:.0f}s"
                                 f"(extend_total={_silent_extend_total:.0f}s, "
                                 f"reason={_silence_reason}), terminating")
-                    # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
-                    # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
                     if not _safe_terminate(proc, f"{label}{backend.name}"):
                         _record_error(f"{backend.name} terminate failed")
                     # 收尾窗口内尝试读取 SIGTERM 后 opencode 冲刷的最终输出（避免把已产出的收尾当卡死）
@@ -2516,10 +2504,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                 collected_text.append(_parsed["text"])
                             elif _parsed["type"] == "tool_use":
                                 pass
-                    # 若收尾窗口内收到输出，视为 agent 已收尾（exit 以进程实际状态为准）
                     _killed = "-9" if _grace_tail.strip() == "" else "grace"
-                    _grace_exit = (-9 if not _grace_tail.strip()
-                                   else _terminated_exit_code(proc))
+                    _grace_exit = _terminated_exit_code(proc)
                     if backend.name == "atomcode":
                         if not _terminal_seen:
                             _record_error("AtomCode JSONL ended without a terminal event")
@@ -2699,7 +2685,6 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
             yield ("usage", _usage_fallback)
 
-        # Issue #6743：本轮退出证据交给外层最终收口统一记录（重试成功后不残留 crash）。
         _capture_exit_evidence()
 
         # Issue #6445：provider 空内容整轮失败（如 atomcode ProviderError exit=1）
