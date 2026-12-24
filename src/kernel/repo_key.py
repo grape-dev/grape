@@ -248,22 +248,20 @@ def _managed_repo_keys_ci(key: str) -> "set[str]":
 
 
 def _managed_repo_keys_ci_many(keys) -> "set[str]":
-    """managed_repos 中与任一候选键大小写不敏感相等的 repo_key 集合（单次查询）。"""
+    """managed_repos 中与任一候选键大小写不敏感相等的 repo_key 集合（经 mgmt 投影口）。"""
     wanted = [str(k or "").lower() for k in keys if k]
     if not wanted:
         return set()
-    from src.kernel.owner_db import owner_db, owner_lock
     try:
-        with owner_lock("mgmt"):
-            c = owner_db("mgmt").cursor()
-            placeholders = ",".join("?" * len(wanted))
-            rows = c.execute(
-                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
-                tuple(wanted)).fetchall()
-        return {str(r[0]) for r in rows if r and r[0]}
+        from src.kernel.subgroup_routing import lookup_managed_repo_keys
+        rows = lookup_managed_repo_keys(tuple(wanted))
     except Exception as e:
-        _log.warning(f"resolve_repo_key_ci DB lookup failed ({wanted!r}): {e}")
+        _log.warning(f"resolve_repo_key_ci projection lookup failed ({wanted!r}): {e}")
         return set()
+    if rows is None:
+        _log.warning(f"resolve_repo_key_ci projection unavailable ({wanted!r})")
+        return set()
+    return {str(r).strip() for r in rows if str(r or "").strip()}
 
 
 def repo_keys_ci(repo_key: str) -> "set[str]":
