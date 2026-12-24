@@ -206,5 +206,30 @@ function makeActions(apiImpl) {
   actions.clearProbePolling()
 }
 
+// 4) scan 软入队后轮询超时：必须退出「扫描中」状态，按钮可再次点击
+{
+  const { actions } = makeActions(async (path) => {
+    if (path.endsWith('/scan-jobs')) {
+      return { job_id: 'scan-2', status: 'queued', reason: 'NO_SCAN_EXECUTOR', reused: false }
+    }
+    return { job_id: 'scan-2', status: 'queued' }
+  })
+  const realNow = Date.now
+  let fake = realNow()
+  Date.now = () => fake
+  try {
+    await actions.scan()
+    assert.equal(actions.scanActive.value, true)
+    fake += 10 * 60 * 1000 + 1
+    await actions.pollJob()
+    assert.equal(actions.scanActive.value, false)
+    assert.equal(actions.jobId.value, '')
+    assert.equal(actions.notice.text, 'scan_timeout')
+  } finally {
+    actions.clearScanTimer()
+    Date.now = realNow
+  }
+}
+
 console.log('OK: admin global workers auth behavior')
 process.exit(0)

@@ -592,6 +592,8 @@ async function pollJob(epoch = scanPollEpoch) {
   if (scanPollStarted && Date.now() - scanPollStarted > 600000) {
     setNotice('error', tr('scan_timeout'))
     scanPollStarted = 0
+    job.value = null
+    jobId.value = ''
     return
   }
   try {
@@ -620,6 +622,8 @@ async function pollJob(epoch = scanPollEpoch) {
     } else {
       setNotice('error', tr('scan_status_lost'))
       scanPollStarted = 0
+      job.value = null
+      jobId.value = ''
     }
   }
 }
