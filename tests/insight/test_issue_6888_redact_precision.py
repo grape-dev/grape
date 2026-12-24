@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability.logs import redact  # noqa: E402
+from src.domains.insight.observability.logs import redact
 
 
 def test_separator_is_preserved():
@@ -25,6 +25,12 @@ def test_following_text_is_not_swallowed():
     assert redact("secret=abc; then restart") == "secret=***; then restart"
 
 
+def test_authorization_following_text_is_not_swallowed():
+    """Authorization 头的值同样在收尾标点处终止。"""
+    assert redact("Authorization: Bearer abc123，后续") == "Authorization: Bearer ***，后续"
+    assert redact("Authorization: Bearer abc123)") == "Authorization: Bearer ***)"
+
+
 def test_key_match_is_exact_identifier():
     """连字符/下划线前缀的普通词不是凭据 key，不能被改写。"""
     assert redact("no-token=1") == "no-token=1"
@@ -36,7 +42,6 @@ def test_known_sensitive_keys_still_masked():
     assert redact("password=abc123") == "password=***"
     assert redact("access_token=s3cr3t") == "access_token=***"
     assert redact("client_secret=s3cr3t") == "client_secret=***"
-    # 变量引用/占位符不是真实密钥，仍原样保留
     assert redact("api_key=${API_KEY}") == "api_key=${API_KEY}"
 
 
@@ -48,3 +53,11 @@ def test_hyphenated_credential_names_still_masked():
     assert redact("my-password=abc123") == "my-password=***"
     assert redact("access-token=abc123") == "access-token=***"
     assert redact("session-token=abc123") == "session-token=***"
+
+
+def test_csrf_token_names_are_masked():
+    """CSRF/XSRF 头名与 key 名仍属凭据，不得因精确清单而放宽。"""
+    assert redact("X-CSRF-TOKEN=abc123") == "X-CSRF-TOKEN=***"
+    assert redact("Xsrf-Token=abc123") == "Xsrf-Token=***"
+    assert redact("csrf_token=abc123") == "csrf_token=***"
+    assert redact("xsrf_token=abc123") == "xsrf_token=***"
