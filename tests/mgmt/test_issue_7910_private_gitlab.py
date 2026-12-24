@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.domains.runtime.vcs.platform_card import (
+    PlatformCardError,
     build_platform_card,
     invalidate_platform_card_cache,
 )
@@ -16,15 +17,15 @@ from src.kernel.session_manager import db, db_lock
 PRIVATE_CARD = {
     "name": "GitLab imom",
     "dialect": "gitlab",
-    "host": "192.168.175.208",
+    "host": "127.0.0.1:18080",
     "webhook_path": "/webhook/gitlab-imom",
     "event_header": "X-Gitlab-Event",
-    "api_base": "http://192.168.175.208/api/v4",
+    "api_base": "http://127.0.0.1:18080/api/v4",
     "api_auth": "private_token",
     "webhook_verify": "token_compare",
     "clone_auth": "oauth2",
     "webhook_dialect": "gitlab_v4",
-    "download_base": "http://192.168.175.208",
+    "download_base": "http://127.0.0.1:18080",
 }
 
 
@@ -52,13 +53,13 @@ def test_private_http_card_derives_scheme_aware_web_urls(private_card):
 
     assert repo_web_urls.repo_url(
         "gitlab-imom:imom/public/imom-code/test-grape"
-    ) == "http://192.168.175.208/imom/public/imom-code/test-grape"
+    ) == "http://127.0.0.1:18080/imom/public/imom-code/test-grape"
     assert repo_web_urls.issue_url(
         "gitlab-imom:imom/public/imom-code/test-grape", 5
-    ) == "http://192.168.175.208/imom/public/imom-code/test-grape/-/issues/5"
+    ) == "http://127.0.0.1:18080/imom/public/imom-code/test-grape/-/issues/5"
     assert repo_web_urls.pr_url(
         "gitlab-imom:imom/public/imom-code/test-grape", 7
-    ) == "http://192.168.175.208/imom/public/imom-code/test-grape/-/merge_requests/7"
+    ) == "http://127.0.0.1:18080/imom/public/imom-code/test-grape/-/merge_requests/7"
 
 
 def test_builtin_platform_links_unchanged(private_card):
@@ -113,7 +114,7 @@ def test_member_repo_list_returns_web_url(private_card, monkeypatch):
         "gitlab-imom:imom/public/imom-code/test-grape"
     ]
     assert rows[0]["web_url"] == (
-        "http://192.168.175.208/imom/public/imom-code/test-grape"
+        "http://127.0.0.1:18080/imom/public/imom-code/test-grape"
     )
 
 
@@ -215,3 +216,94 @@ def test_provider_resolution_uses_real_provider(private_card, monkeypatch):
         (b"x-repo-key", b"gitlab-imom:imom/public/imom-code/test-grape")
     ]
     assert git_repo_api._provider(Request(header_scope), {"repo_key": ""}) == "gitlab-imom"
+
+def _public_card() -> dict:
+    return {
+        "name": "GitLab public",
+        "dialect": "gitlab",
+        "host": "gitlab.example.com",
+        "webhook_path": "/webhook/public-gitlab",
+        "event_header": "X-Gitlab-Event",
+        "api_base": "https://gitlab.example.com/api/v4",
+        "api_auth": "private_token",
+        "webhook_verify": "token_compare",
+        "clone_auth": "oauth2",
+        "webhook_dialect": "gitlab_v4",
+        "download_base": "https://gitlab.example.com",
+    }
+
+
+def test_public_http_instance_urls_rejected():
+    base = _public_card()
+    assert build_platform_card("public-gitlab", base).scheme == "https"
+    with pytest.raises(PlatformCardError):
+        build_platform_card("public-gitlab", {**base, "scheme": "http"})
+    with pytest.raises(PlatformCardError):
+        build_platform_card(
+            "public-gitlab", {**base, "api_base": "http://gitlab.example.com/api/v4"}
+        )
+    with pytest.raises(PlatformCardError):
+        build_platform_card(
+            "public-gitlab", {**base, "download_base": "http://gitlab.example.com"}
+        )
+
+
+def test_private_card_public_http_endpoints_rejected():
+    card = dict(PRIVATE_CARD)
+    card["api_base"] = "http://gitlab.example.com/api/v4"
+    with pytest.raises(PlatformCardError):
+        build_platform_card("gitlab-imom", card)
+    card = dict(PRIVATE_CARD)
+    card["download_base"] = "http://gitlab.example.com"
+    with pytest.raises(PlatformCardError):
+        build_platform_card("gitlab-imom", card)
+
+
+def test_all_subgroup_write_route_variants_match():
+    import re
+    from fastapi.routing import APIRoute
+    from src.api import git_proxy, git_repo_api
+    from src.domains.insight.routes import dashboard
+    from src.domains.mgmt.routes import agents, repos, scenes
+    from src.domains.runtime.routes import events, issues, pipeline
+
+    routers = [
+        dashboard.router, pipeline.router, events.router, issues.router,
+        scenes.router, repos.router, agents.router, git_repo_api.router,
+        git_proxy.router,
+    ]
+    variants = []
+    for router in routers:
+        for route in router.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            path = str(getattr(route, "path", "") or "")
+            if "{owner:path}" not in path:
+                continue
+            methods = [
+                str(m).upper() for m in (route.methods or ())
+                if str(m).upper() not in ("HEAD", "OPTIONS")
+            ]
+            if not methods or not any(m != "GET" for m in methods):
+                continue
+            variants.append((route, path, methods))
+    assert len(variants) == 58
+    from src.api.main import app
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+    for route, path, methods in variants:
+        assert route.include_in_schema is False
+        concrete = path.replace("{owner:path}", "imom/public/imom-code")
+        concrete = concrete.replace("{repo_name}", "test-grape").replace("{repo}", "test-grape")
+        concrete = re.sub(r"\{[^}]+\}", "x", concrete)
+        for method in methods:
+            match, child = route.matches({
+                "type": "http", "method": method, "path": concrete,
+                "root_path": "", "scheme": "http", "query_string": b"", "headers": [],
+            })
+            assert match.name == "FULL", f"{method} {concrete} did not match {path}"
+            assert child["path_params"]["owner"] == "imom/public/imom-code"
+            response = client.request(method, concrete, json={})
+            assert response.status_code not in (404, 405), (
+                f"{method} {concrete} did not reach handler: {response.status_code}"
+            )

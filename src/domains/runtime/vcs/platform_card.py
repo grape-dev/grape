@@ -133,8 +133,7 @@ class PlatformCard:
 
     @property
     def scheme(self) -> str:
-        s = _scheme_of(self.api_base) or _scheme_of(self.download_base)
-        return s if s in ("http", "https") else "https"
+        return scheme_from_endpoints(self.api_base, self.download_base)
 
 
 class PlatformCardError(ValueError):
@@ -208,8 +207,12 @@ def _scheme_of(url: str) -> str:
         return ""
 
 
-def _validate_instance_url(provider: str, name: str, url: str, *, required: bool,
-                           allow_http: bool = False) -> None:
+def scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
+    s = _scheme_of(api_base) or _scheme_of(download_base)
+    return s if s in ("http", "https") else "https"
+
+
+def _validate_instance_url(provider: str, name: str, url: str, *, required: bool) -> None:
     if not url:
         if required:
             raise PlatformCardError(f"{provider}: {name} 不能为空")
@@ -219,12 +222,13 @@ def _validate_instance_url(provider: str, name: str, url: str, *, required: bool
         parts = _up.urlsplit(url)
     except Exception:
         raise PlatformCardError(f"{provider}: {name} 非法: {url!r}")
-    allowed = ("http", "https") if allow_http else ("https",)
-    if parts.scheme not in allowed:
-        allowed_text = "/".join(allowed)
-        raise PlatformCardError(f"{provider}: {name} 必须使用 {allowed_text}: {url!r}")
+    if parts.scheme not in ("http", "https"):
+        raise PlatformCardError(f"{provider}: {name} 必须使用 http/https: {url!r}")
     if not parts.hostname:
         raise PlatformCardError(f"{provider}: {name} 缺少主机名: {url!r}")
+    if parts.scheme == "http" and not _is_private_host(parts.hostname):
+        raise PlatformCardError(
+            f"{provider}: {name} 使用 http 时主机必须为私网/本机地址: {url!r}")
     if parts.username or parts.password or "@" in parts.netloc:
         raise PlatformCardError(f"{provider}: {name} 不得内嵌凭据: {url!r}")
     if parts.query or parts.fragment:
@@ -570,7 +574,9 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     raw_scheme = str(raw.get("scheme") or "").strip().lower()
     if raw_scheme and raw_scheme not in ("http", "https"):
         raise PlatformCardError(f"{provider}: scheme 必须是 http/https，得到 {raw.get('scheme')!r}")
-    allow_http = raw_scheme == "http" or _is_private_host(host)
+    if raw_scheme == "http" and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: scheme 为 http 时 host 必须为私网/本机地址: {host!r}")
     url_scheme = raw_scheme or "https"
     webhook_path = str(raw.get("webhook_path") or f"/webhook/{provider}")
     if not webhook_path.startswith("/webhook/") or len(webhook_path) <= len("/webhook/"):
@@ -578,13 +584,12 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     api_base = str(raw.get("api_base")
                    or _scheme_default(_dialect_default(dialect, "api_base", host), url_scheme)
                    or f"{url_scheme}://{host}").strip().rstrip("/")
-    _validate_instance_url(provider, "api_base", api_base, required=True, allow_http=allow_http)
+    _validate_instance_url(provider, "api_base", api_base, required=True)
     download_base = str(raw.get("download_base")
                         or _scheme_default(_dialect_default(dialect, "download_base", host),
                                            url_scheme)
                         or "").strip().rstrip("/")
-    _validate_instance_url(provider, "download_base", download_base, required=False,
-                           allow_http=allow_http)
+    _validate_instance_url(provider, "download_base", download_base, required=False)
     api_auth = (raw.get("api_auth") or _dialect_default(dialect, "api_auth", host)
                 or ("query_token" if dialect == "github" else "bearer_header"))
     if api_auth not in _VALID_API_AUTH:
