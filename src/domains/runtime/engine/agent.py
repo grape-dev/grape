@@ -6368,25 +6368,37 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             # 打印，queued 由各 requeue 分支打印回队原因——三态口径对齐。
             log.info(f"task {tid} claimed: rid={rid} engine={e or '-'} sid={sid or '-'}")
             if sid in active_sessions:
-                # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
-                # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
-                # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
-                # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
-                _now = asyncio.get_running_loop().time()
-                _last = _requeue_cooldown.get(sid, 0)
-                if _now - _last < 60:
-                    # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
-                    # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
-                    # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
-                    # 冷却只抑制日志与重置计时，不是用来跳过回滚。
+                # 幽灵占位止血（Issue #6746）：sid 在槽上但已无活跃任务占据——
+                # 判定依据是登记表而非 active_sessions 本身（登记与加槽非原子，
+                # 只看槽位会把刚加槽的任务误清）。清掉后本任务可正常接管。
+                _occupants = [t for t, s in list(active_tasks.items()) if s == sid]
+                _live = [t for t in _occupants
+                         if t in active_task_objs and t in active_run_tokens]
+                if not _live:
+                    active_sessions.discard(sid)
+                    log.warning(f"claim conflict: session {sid} has no live task "
+                                 f"(ghost slot, occupants={_occupants}), clear stale slot "
+                                 f"and take over task {tid}")
+                else:
+                    # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
+                    # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
+                    # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
+                    # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
+                    _now = asyncio.get_running_loop().time()
+                    _last = _requeue_cooldown.get(sid, 0)
+                    if _now - _last < 60:
+                        # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
+                        # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
+                        # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
+                        # 冷却只抑制日志与重置计时，不是用来跳过回滚。
+                        await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
+                                               run_token=_run_token)
+                        continue
+                    _requeue_cooldown[sid] = _now
+                    log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
                     await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
                                            run_token=_run_token)
                     continue
-                _requeue_cooldown[sid] = _now
-                log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
-                await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
-                                       run_token=_run_token)
-                continue
             # Issue #6757：claim 已把任务置 running。容量/引擎限并发二次校验不通过时
             # 必须回队而不能 continue——否则任务停在 running，无人执行也不重排（悬空）。
             # 与上面的会话冲突分支共用 _requeue_claimed，仅 reason 区分现场。

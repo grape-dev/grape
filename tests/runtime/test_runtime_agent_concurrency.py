@@ -114,16 +114,21 @@ class FakeClient:
 
 
 def _drive_loop(client, execute_fn, active_prefill=None, max_concurrent=20,
-                active_task_objs=None):
+                active_tasks_prefill=None, active_task_objs=None,
+                active_run_tokens_prefill=None):
     """单线程驱动 _run_loop 至 queue 耗尽（用 wait_for 超时兜底）。"""
     if active_prefill is None:
         active_prefill = set()
+    if active_task_objs is None and active_task_objs_prefill is not None:
+        active_task_objs = active_task_objs_prefill
 
     async def _run():
         await agent_mod._run_loop(client, [4], poll_interval=0.001,
                                   heartbeat_interval=999, max_concurrent=max_concurrent,
                                   _test_execute=execute_fn, _test_active=active_prefill,
-                                  _test_active_task_objs=active_task_objs)
+                                  _test_active_tasks=active_tasks_prefill,
+                                  _test_active_task_objs=active_task_objs,
+                                  _test_active_run_tokens=active_run_tokens_prefill)
     try:
         asyncio.run(asyncio.wait_for(_run(), timeout=0.8))
     except asyncio.TimeoutError:
@@ -164,17 +169,46 @@ def test_same_agent_session_different_issue_no_conflict(monkeypatch):
 
 
 def test_same_issue_conflict_requeued():
-    """同 issue_session_id（同 Issue）已有活跃任务 → 冲突分支 requeue 回滚，不悬空。"""
+    """同 issue_session_id（同 Issue）已有在跑任务 → 冲突分支 requeue 回滚，不悬空。
+
+    幽灵判定以在跑账本登记为「在跑」证据；本用例预置对应账本，
+    模拟「占位者确为另一在跑任务」。
+    """
     tid = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
     task = service.get_task(tid)
 
     async def _fake_execute(client, task, engine_name=""):
         await asyncio.sleep(1)  # 保持活跃，使同 key 冲突分支可触发
 
-    # 预置 active_sessions 已含 isess-A（模拟同 Issue 已有任务在跑）
+    occupant = {"id": "occupant-A", "issue_session_id": "isess-A"}
     client = FakeClient([task])
-    _drive_loop(client, _fake_execute, active_prefill={"isess-A"})
+    _drive_loop(client, _fake_execute, active_prefill={"isess-A"},
+                active_tasks_prefill={"occupant-A": "isess-A"},
+                active_task_objs_prefill={"occupant-A": occupant},
+                active_run_tokens_prefill={"occupant-A": "gen-1"})
     assert client.requeued == [tid], "同 Issue 冲突应 requeue 回滚，避免 dispatched 悬空"
+
+
+# ===================== Issue #6746：会话槽幽灵占位止血 =====================
+
+def test_ghost_slot_taken_over_not_requeued():
+    """Issue #6746：active_sessions 残留 sid、active_tasks 无对应任务 → 清残留槽、正常开跑。
+
+    修复前该会话新任务被无限「认领→退回」；修复后接管开跑且不 requeue。
+    """
+    tid = _enqueue(seq=1, issue_session_id="isess-GHOSTSLOT", issue_id="#1")
+    task = service.get_task(tid)
+    executed = []
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    client = FakeClient([task])
+    _drive_loop(client, _fake_execute, active_prefill={"isess-GHOSTSLOT"},
+                active_tasks_prefill={}, active_task_objs_prefill={},
+                active_run_tokens_prefill={})
+    assert client.requeued == [], "幽灵槽不得把任务退回（否则无限回炉）"
+    assert tid in executed, "幽灵槽清理后该会话新任务应正常开跑"
 
 
 # ===================== Issue #6757：满载不领取 / 领取后退回 =====================
@@ -246,6 +280,7 @@ def test_capacity_check_fails_after_claim_requeues():
     assert client.requeued == [tid], "领取后容量不足必须 requeue，不能悬空"
     assert client.requeue_kwargs[-1].get("queue_wait") == "worker_capacity_queue"
     assert client.requeue_kwargs[-1].get("force") is True
+
 
 
 # ===================== sid 看门狗（seq#1485 根因修复） =====================

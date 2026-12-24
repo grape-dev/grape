@@ -16321,3 +16321,16 @@ from src.domains.runtime.migrations.events_lookup_indexes import (  # noqa: E402
 )
 register_migration(**_M_EVENTS_AGENT_STATUS_IDX)
 register_migration(**_M_EVENTS_CREATED_AT_IDX)
+
+# ===== agent_tasks 会话冲突回炉计数（202612150003，原 PR 取号 202612150001 与 issue6864-zero-delivery-column 同号冲突，顺延）=====
+from src.domains.runtime.migrations.session_conflict_retry_count import (
+    add_session_conflict_retry_count as _fn_session_conflict_retry_count,
+    verify_session_conflict_retry_count as _post_session_conflict_retry_count,
+)
+register_migration(
+    version="202612150003",
+    name="agent-tasks-session-conflict-retry-count",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_session_conflict_retry_count,
+    post_check=_post_session_conflict_retry_count,)

@@ -8023,6 +8023,160 @@ def cancel_task(task_id):
         log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
+SESSION_CONFLICT_MAX_RETRY = 3
+
+
+def _conflict_engine_candidates(c, rejecting_rid, pool_ids_raw, pool_uids_raw, tags):
+    ids = []
+    if pool_ids_raw:
+        try:
+            for x in json.loads(pool_ids_raw):
+                rid = int(x)
+                if rid > 0 and rid != rejecting_rid:
+                    ids.append(rid)
+        except Exception:
+            pass
+    if not ids and pool_uids_raw:
+        try:
+            uids = [str(u) for u in json.loads(pool_uids_raw) if str(u)]
+            if uids:
+                ph = ",".join("?" * len(uids))
+                rows = c.execute(
+                    f"SELECT id FROM agent_runtimes WHERE COALESCE(engine_uid,'') IN ({ph}) "
+                    "AND id<>?", (*uids, rejecting_rid)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+        except Exception:
+            pass
+    if not ids:
+        tagset = sorted({t for t in tags if t})
+        if tagset:
+            try:
+                ph = ",".join("?" * len(tagset))
+                rows = c.execute(
+                    "SELECT DISTINCT runtime_id FROM engine_capabilities "
+                    "WHERE enabled=1 AND runtime_id<>? AND tag IN (" + ph + ")",
+                    (rejecting_rid, *tagset)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+            except Exception:
+                pass
+    return sorted(set(ids))
+
+
+def _requeue_session_conflict(task_id, row, expect_started_at):
+    """会话串行槽冲突回炉：计数判死、保留排队基线、排除拒绝引擎后回队。"""
+    from src.domains.runtime.engine.transient_retry import parse_task_errors, TASK_ERROR_SLOTS
+    _now = datetime.now(timezone.utc).isoformat()
+    _rejecting_rid = int((row or (0,))[0] or 0)
+    with db_lock:
+        c = _rt_db.cursor()
+        cols = _table_columns("agent_tasks")
+        _has_cnt = (not cols) or ("session_conflict_retry_count" in cols)
+        _erow = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = parse_task_errors(_erow[0] if _erow else None)
+        used = 0
+        if _has_cnt:
+            try:
+                _rc = c.execute(
+                    "SELECT COALESCE(session_conflict_retry_count,0) FROM agent_tasks "
+                    "WHERE id=?", (task_id,)).fetchone()
+                used = int(_rc[0] or 0) if _rc else 0
+            except Exception:
+                _has_cnt = False
+        if not _has_cnt:
+            for e in entries:
+                if isinstance(e, dict) and e.get("error_code") == "SESSION_SLOT_CONFLICT":
+                    try:
+                        used = max(used, int(e.get("count") or 0))
+                    except Exception:
+                        pass
+        new_used = used + 1
+        entries.append({"error_code": "SESSION_SLOT_CONFLICT",
+                        "engine_id": _rejecting_rid, "count": new_used, "at": _now})
+        _entries_json = json.dumps(entries[-TASK_ERROR_SLOTS:], ensure_ascii=False)
+        _where = "id=? AND status IN ('dispatched','running')"
+        _where_params: list = [task_id]
+        if expect_started_at:
+            _where += " AND started_at=?"
+            _where_params.append(expect_started_at)
+
+        def _side_effects(event_status: str) -> None:
+            if _rejecting_rid:
+                try:
+                    release_busy_slot(_rejecting_rid, cursor=c)
+                except Exception as _re:
+                    log.warning(f"requeue_session_conflict: release slot {_rejecting_rid} "
+                                f"failed: {_re}")
+            try:
+                _evt = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
+                                 (task_id,)).fetchone()
+                if _evt and _evt[0]:
+                    c.execute("UPDATE events SET status=? WHERE seq=? "
+                              "AND status IN ('running','pending')", (event_status, _evt[0]))
+            except Exception as _ee:
+                log.warning(f"requeue_session_conflict: sync event {event_status} failed: {_ee}")
+
+        if new_used >= SESSION_CONFLICT_MAX_RETRY:
+            _rt_text = ("会话槽异常：worker 会话串行槽残留占位，任务被同一会话反复退回，"
+                        f"连续 {new_used} 次回炉未解除，判定失败。")
+            if _has_cnt:
+                _set = ("status='failed', session_conflict_retry_count=?, result_text=?, "
+                        "errors=?, completed_at=?")
+                _set_params: list = [new_used, _rt_text, _entries_json, _now]
+            else:
+                _set = "status='failed', result_text=?, errors=?, completed_at=?"
+                _set_params = [_rt_text, _entries_json, _now]
+            cur = c.execute(f"UPDATE agent_tasks SET {_set} WHERE {_where}",
+                            (*_set_params, *_where_params))
+            ret = (getattr(cur, "rowcount", 0) or 0) > 0
+            if ret:
+                _side_effects("failed")
+            _rt_db.commit()
+            log.warning(f"SESSION_SLOT_CONFLICT_EXHAUSTED: task {task_id} rejected by "
+                        f"engine {_rejecting_rid}, {new_used}/{SESSION_CONFLICT_MAX_RETRY}, "
+                        f"failed as session-slot abnormal")
+            return ret
+
+        _set_parts = ["status='queued'", "started_at=NULL"]
+        _set_params = []
+        if _has_cnt:
+            _set_parts.append("session_conflict_retry_count=?")
+            _set_params.append(new_used)
+        _set_parts.append("errors=?")
+        _set_params.append(_entries_json)
+        try:
+            _par = c.execute(
+                "SELECT pool_agent_type, pool_tag, pool_engine_ids, pool_engine_uids, agent_type "
+                "FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        except Exception:
+            _par = None
+        _pool_agent_type = (_par[0] if _par else "") or ""
+        _pool_tag = (_par[1] if _par else "") or ""
+        _pool_ids_raw = (_par[2] if _par else "") or ""
+        _pool_uids_raw = (_par[3] if _par else "") or ""
+        _agent_type = (_par[4] if _par else "") or ""
+        if _pool_agent_type and ((not cols) or ("pool_engine_ids" in cols)):
+            _candidates = _conflict_engine_candidates(
+                c, _rejecting_rid, _pool_ids_raw, _pool_uids_raw,
+                (_pool_tag, _pool_agent_type, _agent_type, "all"))
+            _set_parts.append("runtime_id=0")
+            _set_parts.append("pool_engine_ids=?")
+            _set_params.append(json.dumps(_candidates) if _candidates else "")
+            if (not cols) or ("pool_engine_uids" in cols):
+                _set_parts.append("pool_engine_uids=''")
+            if (not cols) or ("pool_engine_source" in cols):
+                _set_parts.append("pool_engine_source='degraded'")
+        cur = c.execute("UPDATE agent_tasks SET " + ", ".join(_set_parts)
+                        + f" WHERE {_where}", (*_set_params, *_where_params))
+        ret = (getattr(cur, "rowcount", 0) or 0) > 0
+        if ret:
+            _side_effects("pending")
+        _rt_db.commit()
+        log.warning(f"claim conflict requeue: task {task_id} rejected by engine "
+                    f"{_rejecting_rid}, session_conflict_retry_count={new_used}/"
+                    f"{SESSION_CONFLICT_MAX_RETRY} (baseline not refreshed)")
+        return ret
+
+
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
                  resume_session_id: str | None = None,
@@ -8030,7 +8184,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                  bump_attempts: bool = False,
                  clear_execution: bool = False,
                  errors_extra: "list | None" = None,
-                 event_result: str | None = None):
+                 event_result: str | None = None,
+                 session_conflict: bool = False):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
@@ -8065,6 +8220,9 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     执行，`attempts+1` 并清空上一轮 exit_code/result_text/stream_ended/self_reported，
     否则重派轮沿用旧结果且 attempts 不推进、重试上限失效。`errors_extra` 与回队同事务
     追加结构化条目（归因/判定），`event_result` 同步写入事件 result 说明重派原因。
+
+    `session_conflict`：会话串行槽冲突回炉，与普通回炉分流到
+    `_requeue_session_conflict`——独立计数判死、不刷新排队基线、池路由排除刚拒绝的引擎。
     """
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
@@ -8072,7 +8230,12 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         c.execute("SELECT runtime_id, status, started_at FROM agent_tasks WHERE id=?",
                   (task_id,))
         row = c.fetchone()
-    if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
+    # Issue #1071（P3）：活着的任务不回炉。回炉会改写 started_at，而 started_at 就是
+    # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
+    # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
+    # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
+    if row and (row[1] or "") == "running" and not force and not session_conflict \
+            and task_recently_active(task_id):
         log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                  f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
         return False
@@ -8087,6 +8250,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     _exp_gen = EXPECT_NO_GENERATION if row[2] in (None, "") else row[2]
     terminate_for_requeue_safe(task_id, reason="service_requeue", actor="service/requeue",
                                revoke_worker=False, expected_started_at=_exp_gen)
+    if session_conflict:
+        return _requeue_session_conflict(task_id, row, expect_started_at)
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))

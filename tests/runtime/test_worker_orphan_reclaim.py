@@ -64,6 +64,9 @@ class FakeClient:
     async def heartbeat(self, runtime_ids, **kwargs):
         return {"status": "ok"}
 
+    def heartbeat_offline(self, threshold=0):
+        return False
+
     async def reset_session(self):
         pass
 
@@ -78,7 +81,7 @@ class FakeClient:
         self.failed.append((task_id, reason))
         return {"status": "ok"}
 
-    async def requeue(self, task_id):
+    async def requeue(self, task_id, **kwargs):
         self.requeued.append(task_id)
 
     async def get_task_state(self, task_id):

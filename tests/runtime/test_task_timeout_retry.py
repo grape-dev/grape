@@ -76,7 +76,7 @@ class FakeClient:
         self.failed.append((task_id, reason))
         return {"status": "ok"}
 
-    async def requeue(self, task_id):
+    async def requeue(self, task_id, **kwargs):
         self.requeued.append(task_id)
 
     async def get_task_state(self, task_id):
