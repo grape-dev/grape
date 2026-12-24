@@ -1677,8 +1677,6 @@ class ImEngine:
             if api is None:
                 return ""
 
-            # 不可达终态由 sender 写进 bot 指标；这里把同一次投递的终态事件转记到引擎指标，
-            # 两侧对「一次投递的终局」计同一类，回落到成功的那次不产生任何不可达事件。
             _on_unreachable = engine._metrics.record_unreachable
 
             try:

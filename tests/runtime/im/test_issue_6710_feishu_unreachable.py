@@ -12,16 +12,13 @@ import os
 import sys
 import time
 
-import pytest
-
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402
-from src.domains.runtime.im import feishu_async  # noqa: E402
-from src.domains.runtime.im.engine.metrics import EngineMetrics  # noqa: E402
-from src.domains.runtime.im.feishu_async import (  # noqa: E402
+from src.domains.runtime.im import feishu_async
+from src.domains.runtime.im.engine.metrics import EngineMetrics
+from src.domains.runtime.im.feishu_async import (
     BotContext, BotManager, FeishuAsync,
 )
 
@@ -79,7 +76,7 @@ def _ctx():
     return BotContext(app_id="app", app_secret="secret")
 
 
-async def test_user_unreachable_records_terminal_and_single_error(monkeypatch, caplog):
+async def test_user_unreachable_records_terminal_per_recipient_error(monkeypatch, caplog):
     session = _Session({"code": 230013, "msg": "Bot has NO availability to this user"})
     api = _api(monkeypatch, session)
     ctx = _ctx()
@@ -89,7 +86,6 @@ async def test_user_unreachable_records_terminal_and_single_error(monkeypatch, c
                                                fallback_open_id="ou_user_1")
 
     assert sent == ""
-    # 230013 是用户级：不换 open_id 重发
     assert len(session.calls) == 1
     assert "receive_id_type=chat_id" in session.calls[0]["url"]
 
@@ -104,8 +100,11 @@ async def test_user_unreachable_records_terminal_and_single_error(monkeypatch, c
     errors = [r for r in records if r.levelno == logging.ERROR]
     warnings = [r for r in records if r.levelno == logging.WARNING
                 and "code=230013" in r.getMessage()]
-    assert len(errors) == 1, [r.getMessage() for r in records]
-    assert "230013" in errors[0].getMessage()
+    assert len(errors) == 2, [r.getMessage() for r in records]
+    assert "oc_chat_1" in ctx.metrics.unreachable_targets
+    assert "ou_user_1" in ctx.metrics.unreachable_targets
+    assert any("oc_chat_1" in r.getMessage() and "230013" in r.getMessage() for r in errors)
+    assert any("ou_user_1" in r.getMessage() and "230013" in r.getMessage() for r in errors)
     assert warnings == []
 
 
@@ -136,7 +135,6 @@ async def test_transient_code_counts_failed_and_still_falls_back(monkeypatch, ca
                                                fallback_open_id="ou_user_1")
 
     assert sent == ""
-    # 瞬时错误保留两条通道回落；一次投递只计一次 messages_failed
     assert len(session.calls) == 2
     assert ctx.metrics.messages_failed == 1
     assert ctx.metrics.messages_unreachable == 0
@@ -157,7 +155,6 @@ async def test_id_level_unreachable_still_tries_other_id_type(monkeypatch):
     assert sent == "om_open_id"
     assert len(session.calls) == 2
     assert "receive_id_type=open_id" in session.calls[1]["url"]
-    # chat_id 已死：记终态供后续退避，但本次投递回落成功 → 不计失败/不可达
     assert "oc_chat_1" in ctx.metrics.unreachable_targets
     assert ctx.metrics.messages_unreachable == 0
     assert ctx.metrics.messages_failed == 0
@@ -210,10 +207,10 @@ async def test_card_to_chat_user_unreachable_is_terminal(monkeypatch, caplog):
                                              fallback_open_id="ou_user_1")
 
     assert second == ""
-    assert len(session.calls) == 1     # 退避期内不再发请求
+    assert len(session.calls) == 1
     assert ctx.metrics.messages_failed == 1
     assert ctx.metrics.messages_unreachable == 1
-    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 2
 
 
 async def test_card_to_chat_230001_without_fallback_is_terminal(monkeypatch, caplog):
@@ -227,7 +224,7 @@ async def test_card_to_chat_230001_without_fallback_is_terminal(monkeypatch, cap
         second = await api.send_card_to_chat(ctx, "oc_p2p", "again")
 
     assert sent == "" and second == ""
-    assert len(session.calls) == 1     # 终态退避：第二次零请求
+    assert len(session.calls) == 1
     record = ctx.metrics.unreachable_targets["oc_p2p"]
     assert record["code"] == 230001
     assert ctx.metrics.messages_failed == 1
@@ -249,18 +246,17 @@ async def test_card_to_chat_230001_fallback_also_fails_is_terminal(monkeypatch, 
         second = await api.send_card_to_chat(ctx, "oc_p2p", "again", fallback_open_id="ou_user_1")
 
     assert second == ""
-    # 第二次只重试 chat_id（230001 由回落接住），open_id 在退避中不再被请求
-    assert len(session.calls) == 3
-    assert "receive_id_type=chat_id" in session.calls[2]["url"]
+    assert len(session.calls) == 2
     assert "ou_user_1" in ctx.metrics.unreachable_targets
     assert ctx.metrics.unreachable_targets["ou_user_1"]["code"] == 230001
+    assert ctx.metrics.messages_failed == 1
     assert ctx.metrics.messages_unreachable == 1
     assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
 
 
 async def test_card_to_chat_multipart_later_part_unreachable_counts(monkeypatch, caplog):
     """多段卡片后续段失败：返回非空首段 msg_id，但仍按一次投递计不可达。"""
-    text = "\n".join(["z" * 600 for _ in range(11)])     # 切成 2 段
+    text = "\n".join(["z" * 600 for _ in range(11)])
     session = _Session({"code": 0, "data": {"message_id": "om_p1"}},
                        {"code": 230013, "msg": "Bot has NO availability to this user"})
     api = _api(monkeypatch, session)
@@ -269,7 +265,7 @@ async def test_card_to_chat_multipart_later_part_unreachable_counts(monkeypatch,
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         sent = await api.send_card_to_chat(ctx, "oc_chat_1", text)
 
-    assert sent == "om_p1"                # 首段已送达
+    assert sent == "om_p1"
     assert len(session.calls) == 2
     assert ctx.metrics.messages_sent == 1
     assert ctx.metrics.messages_failed == 1
