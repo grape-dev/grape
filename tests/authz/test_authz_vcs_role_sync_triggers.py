@@ -989,4 +989,45 @@ def test_manual_refresh_resolves_repo_key_by_query_provider(env):
     assert res["repo_key"] == "github:acme/R"
 
 
+def test_password_login_enqueues_vcs_role_backfill(monkeypatch):
+    from types import SimpleNamespace
 
+    from src.domains.mgmt.routes import grape_auth
+
+    calls = []
+    monkeypatch.setattr(grape_auth, "_get_client_ip", lambda request: "127.0.0.1")
+    monkeypatch.setattr(grape_auth, "_get_request_lang", lambda request, lang="": "zh")
+    monkeypatch.setattr(grape_auth.login_throttle, "check_throttle",
+                        lambda identifier, ip: {"allowed": True})
+    monkeypatch.setattr(grape_auth.login_throttle, "clear_failures", lambda *a, **k: None)
+    monkeypatch.setattr(grape_auth, "verify_grape_account", lambda identifier, password: {
+        "id": "u-login", "username": "alice", "status": 1, "token_version": 0})
+    monkeypatch.setattr(grape_auth, "_ensure_personal_org", lambda *a, **k: None)
+    monkeypatch.setattr(grape_auth, "_issue_jwt", lambda *a, **k: ("access", "refresh"))
+    monkeypatch.setattr(grape_auth, "_set_refresh_cookie", lambda *a, **k: None)
+    monkeypatch.setattr(grape_auth, "update_last_login_at", lambda *a, **k: None)
+    monkeypatch.setattr(grape_auth.auth_audit, "log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "src.domains.authz.vcs_role_sync.enqueue_user_candidates",
+        lambda uid, *, trigger="login": calls.append((uid, trigger)) or True,
+    )
+    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"),
+                              headers={"Accept-Language": "zh"})
+    res = grape_auth.login(
+        grape_auth.LoginBody(identifier="alice", password="pw"), request, SimpleNamespace())
+    assert res["token"] == "access"
+    assert calls == [("u-login", "login")]
+
+
+def test_oauth_login_enqueues_vcs_role_backfill(monkeypatch):
+    from src.domains.platform import hooks
+
+    calls = []
+    monkeypatch.setattr(hooks, "_run", lambda label, fn: None)
+    monkeypatch.setattr(hooks, "_kick_user_projects_refresh", lambda user_id: None)
+    monkeypatch.setattr(
+        "src.domains.authz.vcs_role_sync.enqueue_user_candidates",
+        lambda uid, *, trigger="login": calls.append((uid, trigger)) or True,
+    )
+    hooks.on_oauth_login("u-oauth", "gitcode")
+    assert calls == [("u-oauth", "oauth-login")]

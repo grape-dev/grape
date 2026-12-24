@@ -171,3 +171,31 @@ def test_coverage_script_passes():
     assert res.returncode == 0, res.stderr[-2000:]
     assert "RESULT: PASS" in res.stdout
     assert "2027-03-31" in res.stdout
+
+
+def test_coverage_script_blocks_repo_enforce_on_vcs_sync_gate(monkeypatch, capsys):
+    import scripts.authz_enforce_coverage as script
+    from src.domains.authz import vcs_role_sync
+
+    monkeypatch.setattr(script, "collect", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(script, "load_shadow_allowlist", lambda: {})
+    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "off")
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
+    monkeypatch.setenv("GRAPE_AUTHZ_ENFORCE_MODULES", "repo.code")
+    monkeypatch.setattr(vcs_role_sync, "enforce_gate", lambda: {
+        "ok": False, "alerts": ["snapshot_scan_failed"], "coverage": 1.0,
+        "pending": 0, "unknown_ratio": 0.0, "last_run_at": "2026-12-24T00:00:00Z",
+        "last_result": "ok", "thresholds": {},
+    })
+    assert script.main() == 1
+    out = capsys.readouterr().out
+    assert "VCS_SYNC_GATE_BLOCKED" in out
+    assert "snapshot_scan_failed" in out
+
+    monkeypatch.setattr(vcs_role_sync, "enforce_gate", lambda: {
+        "ok": True, "alerts": [], "coverage": 1.0, "pending": 0,
+        "unknown_ratio": 0.0, "last_run_at": "2026-12-24T00:00:00Z",
+        "last_result": "ok", "thresholds": {},
+    })
+    assert script.main() == 0
+    assert "VCS_SYNC_GATE_BLOCKED" not in capsys.readouterr().out
