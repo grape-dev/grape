@@ -225,7 +225,437 @@ def _hostname_only(value: str) -> str:
         return ""
 
 
-    if provider not in _BUILTIN_SPLIT_HOST_PROVIDERS:
+def _host_port_parts(value: str) -> tuple[str, "int | None", "int | None"]:
+    """返回 (hostname, 显式端口, scheme 默认端口)。"""
+    import urllib.parse as _up
+
+    raw = str(value or "").strip()
+    if not raw:
+        return "", None, None
+    try:
+        if "://" in raw:
+            parsed = _up.urlsplit(raw)
+            scheme = (parsed.scheme or "").lower()
+        else:
+            parsed = _up.urlsplit(f"//{raw}")
+            scheme = ""
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return host, port, default_port
+    except Exception:
+        return "", None, None
+
+
+def _endpoint_host_mismatch(host: str, endpoint_url: str) -> bool:
+    """自定义平台: 端点与卡片 host 的主机/端口是否不一致（HTTP 端点强校验）。"""
+    card_host, card_port, _ = _host_port_parts(host)
+    ep_host, ep_port, ep_default = _host_port_parts(endpoint_url)
+    if not card_host or not ep_host:
+        return False
+    if card_host != ep_host:
+        return True
+    effective_ep = ep_port if ep_port is not None else ep_default
+    if card_port is None:
+        return ep_port is not None and ep_default is not None and ep_port != ep_default
+    return effective_ep != card_port
+
+
+
+
+
+def scheme_from_endpoints(api_base: str, download_base: str = "") -> str:
+    s = _scheme_of(api_base) or _scheme_of(download_base)
+    return s if s in ("http", "https") else "https"
+
+
+def _validate_instance_url(provider: str, name: str, url: str, *, required: bool) -> None:
+    if not url:
+        if required:
+            raise PlatformCardError(f"{provider}: {name} 不能为空")
+        return
+    import urllib.parse as _up
+    try:
+        parts = _up.urlsplit(url)
+    except Exception:
+        raise PlatformCardError(f"{provider}: {name} 非法: {url!r}")
+    if parts.scheme not in ("http", "https"):
+        raise PlatformCardError(f"{provider}: {name} 必须使用 http/https: {url!r}")
+    if not parts.hostname:
+        raise PlatformCardError(f"{provider}: {name} 缺少主机名: {url!r}")
+    if parts.scheme == "http" and not _is_private_host(parts.hostname):
+        raise PlatformCardError(
+            f"{provider}: {name} 使用 http 时主机必须为私网/本机地址: {url!r}")
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise PlatformCardError(f"{provider}: {name} 不得内嵌凭据: {url!r}")
+    if parts.query or parts.fragment:
+        raise PlatformCardError(f"{provider}: {name} 不得包含 query/fragment: {url!r}")
+    path = parts.path or ""
+    if ".." in path.split("/"):
+        raise PlatformCardError(f"{provider}: {name} 不得包含 '..' 路径段: {url!r}")
+
+
+def _build_ca_bundle(provider: str, raw: dict) -> str:
+    raw_ca = str(raw.get("ca_bundle") or "").strip()
+    if not raw_ca:
+        return ""
+    import os as _os
+    if "\x00" in raw_ca or not _os.path.isabs(raw_ca):
+        raise PlatformCardError(f"{provider}: ca_bundle 必须是绝对路径: {raw_ca!r}")
+    if not _os.path.isfile(raw_ca):
+        raise PlatformCardError(f"{provider}: ca_bundle 文件不存在: {raw_ca!r}")
+    return raw_ca
+
+
+_VALID_QUERY_STATES = {"open", "closed", "all"}
+
+
+# D105-14 评审差距一：能力枚举（随卡驱动覆盖演进而扩充；新增须同步消费侧检查点）。
+# 形态 "<resource>.<op>" 与 resources.rules 键同构 + 基础设施能力。
+_VALID_CAPABILITIES = {
+    "issues.query", "issues.create", "issues.update",
+    "pulls.create", "pulls.comment",
+    "branch.create", "webhook.verify", "repo.host",
+}
+
+
+def _build_capabilities(provider: str, raw: dict, rules: dict) -> tuple:
+    caps = raw.get("capabilities")
+    if caps in (None, []):
+        return ()
+    if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
+        raise PlatformCardError(f"{provider}: capabilities 必须是字符串数组: {caps!r}")
+    unknown = set(caps) - _VALID_CAPABILITIES
+    if unknown:
+        raise PlatformCardError(
+            f"{provider}: capabilities 含未登记能力 {sorted(unknown)}，"
+            f"允许枚举: {sorted(_VALID_CAPABILITIES)}（新增须同步消费侧检查点）")
+    # 覆盖一致性（仅对 "<resource>.<op>" 形态；基础设施能力不查 rules）
+    from src.domains.runtime.vcs.providers import _MODULES
+    for cap in caps:
+        if "." not in cap:
+            continue
+        if cap in rules.get("rules", {}) or f"{cap}" in rules.get("rules", {}):
+            continue
+        if provider in _MODULES:
+            continue
+        raise PlatformCardError(
+            f"{provider}: capabilities 声明了 {cap!r} 但无承载"
+            f"（resources.rules 缺 {cap!r} 键且无代码模块）——声明了做不到的能力")
+    return tuple(sorted(set(caps)))
+
+
+def card_capabilities(provider: str, card: "PlatformCard | None" = None) -> "tuple | None":
+    card = card or get_platform_card(provider)
+    if card is None:
+        return None
+    return tuple(card.capabilities) if card.capabilities else None
+
+
+def require_capability(provider: str, capability: str,
+                       card: "PlatformCard | None" = None) -> None:
+    caps = card_capabilities(provider, card=card)
+    if caps is not None and capability not in caps:
+        raise PlatformCardError(
+            f"{provider}: 未声明能力 {capability!r}（声明集 {list(caps)}）——"
+            "该平台不支持此操作，显式拒绝而非静默降级")
+
+
+_COMMON_TRIGGER_FIELDS = {"number"}
+
+
+def _build_resources(provider: str, raw: dict) -> dict:
+    res = raw.get("resources")
+    if res in (None, {}):
+        return {}
+    if not isinstance(res, dict):
+        raise PlatformCardError(f"{provider}: resources 必须是对象: {res!r}")
+    unknown = set(res.keys()) - {"repo_segment", "path_map", "query_state", "rules"}
+    if unknown:
+        raise PlatformCardError(f"{provider}: resources 含未知键 {sorted(unknown)}")
+    out: dict = {}
+
+    seg = str(res.get("repo_segment") or "repos/{owner}/{repo}")
+    if "{owner}" not in seg or "{repo}" not in seg:
+        raise PlatformCardError(f"{provider}: resources.repo_segment 必须含 {{owner}}/{{repo}} 占位符: {seg!r}")
+    if seg.startswith("/"):
+        raise PlatformCardError(f"{provider}: resources.repo_segment 不应以 / 开头: {seg!r}")
+    out["repo_segment"] = seg
+
+    path_map = res.get("path_map") or {}
+    if not isinstance(path_map, dict):
+        raise PlatformCardError(f"{provider}: resources.path_map 必须是对象: {path_map!r}")
+    for k, v in path_map.items():
+        if not (isinstance(k, str) and k.startswith("/")) or not (isinstance(v, str) and v.startswith("/")):
+            raise PlatformCardError(f"{provider}: resources.path_map 键值必须是 / 开头的路径: {k!r}: {v!r}")
+    out["path_map"] = dict(path_map)
+
+    qs = res.get("query_state") or {}
+    if not isinstance(qs, dict):
+        raise PlatformCardError(f"{provider}: resources.query_state 必须是对象: {qs!r}")
+    bad = set(qs.keys()) - _VALID_QUERY_STATES
+    if bad:
+        raise PlatformCardError(f"{provider}: resources.query_state 键必须是 {'/'.join(sorted(_VALID_QUERY_STATES))}: {sorted(bad)}")
+    out["query_state"] = {str(k): str(v) for k, v in qs.items()}
+
+    rules = res.get("rules") or {}
+    if not isinstance(rules, dict):
+        raise PlatformCardError(f"{provider}: resources.rules 必须是对象: {rules!r}")
+    for key, rule in rules.items():
+        if not isinstance(key, str) or "." not in key or not all(key.split(".")):
+            raise PlatformCardError(f"{provider}: resources.rules 键必须形如 '<resource>.<op>': {key!r}")
+        if not isinstance(rule, dict):
+            raise PlatformCardError(f"{provider}: resources.rules[{key!r}] 必须是对象: {rule!r}")
+        for field_name, r in rule.items():
+            if isinstance(r, str) and r:
+                continue
+            if not isinstance(r, dict):
+                raise PlatformCardError(
+                    f"{provider}: resources.rules[{key!r}][{field_name!r}] 必须是 str/"
+                    '{"drop": true}/{"native": ..., "values": ...}: {r!r}')
+            if r.get("drop"):
+                continue
+            if "template" in r:
+                if r.get("values") is not None or "transform" in r or "drop" in r:
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        "template 与 values/drop/transform 互斥: {r!r}")
+                mode = r.get("mode") or "replace"
+                if mode not in ("replace", "append", "prepend"):
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        f"mode 必须是 replace/append/prepend: {mode!r}")
+                tmpl = r.get("template")
+                if not isinstance(tmpl, str) or not tmpl:
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        f"template 必须是非空字符串: {tmpl!r}")
+                placeholders = set(re.findall(r"\{(\w+)\}", tmpl))
+                if not placeholders:
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        "template 至少含 1 个 {占位符}（防误用为纯字面量）")
+                res_key, res_op = key.split(".", 1)
+                from src.domains.runtime.vcs.providers.github import default_rule_fields
+                allowed = (default_rule_fields(res_key, res_op) | set(rule.keys())
+                              | _COMMON_TRIGGER_FIELDS)
+                unknown_ph = placeholders - allowed
+                if unknown_ph:
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        f"占位符 {sorted(unknown_ph)} 不在该 (resource,op) 中性字段集 "
+                        f"{sorted(allowed)}（拼写错构建期即红）")
+                bad_trigger = r.get("trigger")
+                if bad_trigger is not None and bad_trigger not in allowed:
+                    raise PlatformCardError(
+                        f"{provider}: resources.rules[{key!r}][{field_name!r}] "
+                        f"trigger {bad_trigger!r} 不在中性字段集 {sorted(allowed)}")
+                continue
+            if "native" not in r:
+                raise PlatformCardError(
+                    f"{provider}: resources.rules[{key!r}][{field_name!r}] 缺 native"
+                    f"（合法形态 str / drop:true / native+values）: {r!r}")
+            values = r.get("values")
+            if values is not None and not isinstance(values, dict):
+                raise PlatformCardError(f"{provider}: resources.rules[{key!r}][{field_name!r}].values 必须是对象: {values!r}")
+    out["rules"] = dict(rules)
+    return out
+
+
+_CANONICAL_EVENT_NAMES: frozenset | None = None
+
+
+def _canonical_event_names() -> frozenset:
+    global _CANONICAL_EVENT_NAMES
+    if _CANONICAL_EVENT_NAMES is None:
+        from .event_types import (
+            ALL_ISSUE_EVENTS, ALL_PR_EVENTS,
+            PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+            DEPLOY_START, DEPLOY_FINISH,
+        )
+        # NON_EVENT_TYPE_VALUES（card_defaults.py）= event_types.py 未登记但归一化结果里
+        # 合法出现的占位值（ping/tag_push/unknown），卡文件声明这些值不得被判非法。
+        _CANONICAL_EVENT_NAMES = frozenset(
+            set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
+                PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+                DEPLOY_START, DEPLOY_FINISH,
+            } | NON_EVENT_TYPE_VALUES)
+    return _CANONICAL_EVENT_NAMES
+
+
+def _validate_webhook_map_value(provider: str, key: str, value) -> None:
+    allowed = _canonical_event_names()
+    if not isinstance(value, str) or not value:
+        raise PlatformCardError(f"{provider}: webhook_action_map[{key!r}] 必须是 canonical 事件类型字符串: {value!r}")
+    if value not in allowed:
+        raise PlatformCardError(
+            f"{provider}: webhook_action_map[{key!r}]={value!r} 不是登记的事件类型 "
+            f"（合法值见 src/domains/runtime/vcs/event_types.py）")
+
+
+def _build_webhook_action_map(provider: str, raw: dict) -> dict:
+    value = raw.get("webhook_action_map")
+    if value in (None, {}):
+        return {}
+    if not isinstance(value, dict):
+        raise PlatformCardError(f"{provider}: webhook_action_map 必须是对象: {value!r}")
+    out: dict = {}
+    for key, sub in value.items():
+        if not isinstance(key, str) or not key:
+            raise PlatformCardError(f"{provider}: webhook_action_map 键必须是字符串: {key!r}")
+        if isinstance(sub, dict):
+            _sub = {}
+            for verb, event_type in sub.items():
+                if not isinstance(verb, str) or not verb:
+                    raise PlatformCardError(
+                        f"{provider}: webhook_action_map[{key!r}] 动作键必须是字符串: {verb!r}")
+                _validate_webhook_map_value(provider, f"{key}.{verb}", event_type)
+                _sub[verb.lower()] = event_type
+            out[key] = _sub
+        else:
+            _validate_webhook_map_value(provider, key, sub)
+            out[key] = sub
+    return out
+
+
+_DEFAULT_BODY_PATHS = DEFAULT_BODY_PATHS
+_DEFAULT_CONTENT_KEY_PATHS = DEFAULT_CONTENT_KEY_PATHS
+_DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
+
+
+def _build_webhook_paths(provider: str, raw: dict, key: str, default: tuple) -> tuple:
+    value = raw.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(f"{provider}: {key} 必须是字符串数组: {value!r}")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PlatformCardError(f"{provider}: {key} 路径必须是非空字符串: {item!r}")
+        path = item.strip()
+        if any(not seg for seg in path.split(".")):
+            raise PlatformCardError(f"{provider}: {key} 路径含空段: {path!r}")
+        out.append(path)
+    return tuple(out)
+
+
+def _build_webhook_object_family_paths(provider: str, raw: dict) -> tuple:
+    value = raw.get("webhook_object_family_paths")
+    if value is None:
+        return _DEFAULT_OBJECT_FAMILY_PATHS
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(
+            f"{provider}: webhook_object_family_paths 必须是数组: {value!r}")
+    out = []
+    for item in value:
+        if isinstance(item, str):
+            path = item.strip()
+            if not path or any(not seg for seg in path.split(".")):
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths 路径非法: {item!r}")
+            out.append(path)
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            if not path or any(not seg for seg in path.split(".")):
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths.path 非法: {item!r}")
+            if "equals" not in item:
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths 对象必须含 equals（可为 null）: {item!r}")
+            out.append({"path": path, "equals": item.get("equals")})
+        else:
+            raise PlatformCardError(
+                f"{provider}: webhook_object_family_paths 项必须是字符串或对象: {item!r}")
+    return tuple(out)
+
+
+def _build_webhook_redact_keys(provider: str, raw: dict) -> tuple:
+    value = raw.get("webhook_redact_keys")
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(f"{provider}: webhook_redact_keys 必须是字符串数组: {value!r}")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PlatformCardError(f"{provider}: webhook_redact_keys 键必须是非空字符串: {item!r}")
+        out.append(item.strip())
+    return tuple(out)
+
+
+def _explicit_or_default(raw: dict, key: str, default: str) -> str:
+    if key in raw:
+        return str(raw.get(key) or "")
+    return default
+
+
+def _opt_bool(raw: dict, key: str) -> "bool | None":
+    if key in raw:
+        v = raw.get(key)
+        if isinstance(v, bool):
+            return v
+        if v is None or str(v).strip() == "":
+            return None
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+    return None
+
+
+# 覆盖层领域对象在 card_overrides.py（值对象 + 纯函数），表行投影在 card_projection.py。
+# 这里保留同名薄壳：卡域的历史公开面（被 admin/测试直接引用），实现只此一份。
+from src.domains.runtime.vcs.card_overrides import (  # noqa: E402
+    CardOverrides as _CardOverrides,
+    diff_card_fields as _diff_card_fields,
+)
+
+
+def card_field_overrides(submitted: dict, card: "PlatformCard") -> dict:
+    return _diff_card_fields(submitted, card)
+
+
+def apply_card_overrides(base_raws: dict, overrides: dict) -> None:
+    _CardOverrides.from_mapping(overrides).apply_to(base_raws)
+
+
+def build_platform_card(provider: str, raw: dict) -> PlatformCard:
+    if not isinstance(provider, str):
+        raise PlatformCardError(f"provider 名非法: {provider!r}")
+    _validate_provider_name(provider)
+    if not isinstance(raw, dict):
+        raise PlatformCardError(f"{provider}: 配置必须是对象")
+    dialect = raw.get("dialect", "github")
+    if dialect not in _VALID_DIALECTS:
+        raise PlatformCardError(f"{provider}: dialect 必须是 {'/'.join(_VALID_DIALECTS)}，得到 {dialect!r}")
+    host = str(raw.get("host") or "").strip()
+    _validate_host(provider, host)
+    raw_scheme = str(raw.get("scheme") or "").strip().lower()
+    if raw_scheme and raw_scheme not in ("http", "https"):
+        raise PlatformCardError(f"{provider}: scheme 必须是 http/https，得到 {raw.get('scheme')!r}")
+    if raw_scheme == "http" and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: scheme 为 http 时 host 必须为私网/本机地址: {host!r}")
+    explicit_api_base = str(raw.get("api_base") or "").strip()
+    explicit_download_base = str(raw.get("download_base") or "").strip()
+    url_scheme = (raw_scheme
+                  or scheme_from_endpoints(explicit_api_base, explicit_download_base))
+    webhook_path = str(raw.get("webhook_path") or f"/webhook/{provider}")
+    if not webhook_path.startswith("/webhook/") or len(webhook_path) <= len("/webhook/"):
+        raise PlatformCardError(f"{provider}: webhook_path 必须形如 /webhook/<name>: {webhook_path!r}")
+    api_base = str(raw.get("api_base")
+                   or _scheme_default(_dialect_default(dialect, "api_base", host), url_scheme)
+                   or f"{url_scheme}://{host}").strip().rstrip("/")
+    _validate_instance_url(provider, "api_base", api_base, required=True)
+    download_base = str(raw.get("download_base")
+                        or _scheme_default(_dialect_default(dialect, "download_base", host),
+                                           url_scheme)
+                        or "").strip().rstrip("/")
+    _validate_instance_url(provider, "download_base", download_base, required=False)
+    if "http" in (_scheme_of(api_base), _scheme_of(download_base)) \
+            and not _is_private_host(host):
+        raise PlatformCardError(
+            f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
+    if provider not in _DEFAULT_CARDS_RAW:
+        card_host = _hostname_only(host)
         for field_name, field_url in (("api_base", api_base),
                                       ("download_base", download_base)):
             if not field_url or not _endpoint_host_mismatch(host, field_url):

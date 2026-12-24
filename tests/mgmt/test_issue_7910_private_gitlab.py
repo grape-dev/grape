@@ -749,3 +749,52 @@ def test_private_http_clone_and_env_urls_follow_card_scheme(private_card):
     assert clone_url(rk) == expected
     assert clone_params(rk, "test-token")["clone_url"] == expected
     assert _repo_git_url(rk) == expected
+
+
+def test_subgroup_routing_cache_ttl_env_controls_caching(monkeypatch):
+    import src.kernel.subgroup_routing as subgroup_routing
+
+    calls = []
+
+    def related(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        return frozenset({candidate})
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", related)
+    child = {"path_params": {"owner": "group/sub", "repo": "repo"}}
+    scope = {"path": "/api/issues/group/sub/repo", "query_string": b"", "headers": []}
+
+    monkeypatch.delenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", raising=False)
+    subgroup_routing._PATH_DECISIONS.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 1
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "not-a-number")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+
+    def failing(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        return None
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+
+
