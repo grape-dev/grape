@@ -36,6 +36,11 @@ MODE_STRICT = "strict"
 MODE_DEGRADE = "degrade"
 MODE_OFF = "off"
 
+# Max steps when resolving the probe interpreter symlink chain (see
+# _python_ro_paths): 16 covers the deepest observed chains; a visited set
+# guards against symlink loops on top of this hard cap.
+_SYMLINK_RESOLVE_MAX_STEPS = 16
+
 REASON_BWRAP_UNAVAILABLE = "bwrap_unavailable"
 REASON_PID_PROC_MISMATCH = "pid_proc_mismatch"
 REASON_CHILD_STAT_INVISIBLE = "child_stat_invisible"
@@ -278,8 +283,16 @@ def _python_ro_paths() -> tuple[str, ...]:
         sys.prefix,
         sys.base_prefix,
     ]
+    # Named guard for the symlink resolution chain: 16 covers the deepest
+    # observed chains (venv bin/python -> cpython -> uv-managed install tree);
+    # `visited` additionally detects cycles so a symlink loop cannot silently
+    # burn the whole budget (QA CS2-01).
     resolved = sys.executable
-    for _ in range(16):
+    visited: set[str] = set()
+    for _ in range(_SYMLINK_RESOLVE_MAX_STEPS):
+        if resolved in visited:
+            break
+        visited.add(resolved)
         candidates.append(os.path.dirname(resolved))
         parent = os.path.dirname(resolved)
         try:
