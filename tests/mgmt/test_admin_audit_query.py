@@ -59,3 +59,12 @@ def test_admin_audit_query_filters_and_masks():
     assert detail["actorId"] == "u1"
     assert detail["prevHash"] == "p1"
     assert get(conn, 99) is None
+
+
+def test_admin_audit_query_keyword_matches_encrypted_fields():
+    conn = _db()
+    for term in ("alice", "u1", "u2", "203.0.113", "203.0.113.9", "issues_create"):
+        page = query(conn, page=0, size=10, keyword=term)
+        assert page["total"] == 1, term
+        assert page["items"][0]["id"] == 1, term
+    assert query(conn, keyword="heartbeat")["items"][0]["id"] == 2

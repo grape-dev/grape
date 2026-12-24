@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
@@ -10,8 +11,8 @@ from .query import _normalize_time
 
 _KEYWORD_FIELDS = (
     "event_type", "event_uid", "operation_id", "route", "method",
-    "target_type", "target_id", "repo_key", "actor_id", "subject_id",
-    "ip", "trace_id", "request_id", "domain", "result", "op_type", "source",
+    "target_type", "repo_key", "trace_id", "request_id", "domain",
+    "result", "op_type", "source",
 )
 _SELECT_COLUMNS = (
     "id, seq, event_uid, event_type, domain, actor_id, actor_type,"
@@ -129,18 +130,7 @@ def _row_to_item(raw: dict[str, Any], *, include_hashes: bool = False) -> dict[s
     return item
 
 
-def _add_actor_filter(conn: Any, where: list[str], params: list[Any], actor: str) -> None:
-    like = f"%{actor.strip()}%"
-    clause = (
-        "(actor_id LIKE ? OR operator_id LIKE ?"
-        " OR EXISTS (SELECT 1 FROM grape_accounts g"
-        " WHERE g.id = audit_logs.actor_id AND g.username LIKE ?)"
-    )
-    params.extend([like, like, like])
-    encrypted_ids: list[str] = []
-    exact = encrypt_field(actor.strip())
-    if exact:
-        encrypted_ids.append(exact)
+def _matching_account_ids(conn: Any, like: str) -> list[str]:
     try:
         cur = conn.cursor()
         try:
@@ -148,36 +138,81 @@ def _add_actor_filter(conn: Any, where: list[str], params: list[Any], actor: str
                 "SELECT id FROM grape_accounts WHERE username LIKE ? OR id LIKE ?",
                 (like, like),
             )
-            account_ids = [str(row[0]) for row in cur.fetchall()]
+            return [str(row[0]) for row in cur.fetchall()]
         finally:
             cur.close()
     except Exception as exc:
-        log.warning(f"audit admin query actor lookup failed: {exc}")
-        account_ids = []
-    for account_id in account_ids:
+        log.warning(f"audit admin query account lookup failed: {exc}")
+        return []
+
+
+def _add_actor_filter(conn: Any, where: list[str], params: list[Any], actor: str) -> None:
+    like = f"%{actor.strip()}%"
+    encrypted_ids: list[str] = []
+    exact = encrypt_field(actor.strip())
+    if exact:
+        encrypted_ids.append(exact)
+    for account_id in _matching_account_ids(conn, like):
         encrypted = encrypt_field(account_id)
         if encrypted and encrypted not in encrypted_ids:
             encrypted_ids.append(encrypted)
-    if encrypted_ids:
-        placeholders = ",".join("?" for _ in encrypted_ids)
-        clause += (
-            f" OR actor_id IN ({placeholders})"
-            f" OR operator_id IN ({placeholders})"
-            f" OR subject_id IN ({placeholders})"
-        )
-        params.extend(encrypted_ids * 3)
-    where.append(clause + ")")
+    if not encrypted_ids:
+        where.append("1=0")
+        return
+    placeholders = ",".join("?" for _ in encrypted_ids)
+    where.append(
+        f"(actor_id IN ({placeholders})"
+        f" OR operator_id IN ({placeholders})"
+        f" OR subject_id IN ({placeholders}))"
+    )
+    params.extend(encrypted_ids * 3)
 
 
-def _keyword_condition(term: str) -> tuple[str, list[str]]:
+def _ip_candidates(term: str) -> list[str]:
+    text = term.strip().rstrip("*").rstrip(".")
+    if not text:
+        return []
+    try:
+        return [str(ipaddress.ip_address(text))]
+    except ValueError:
+        pass
+    try:
+        network = ipaddress.ip_network(f"{text}.0/24", strict=False)
+    except ValueError:
+        return []
+    return [str(host) for host in network]
+
+
+def _keyword_condition(conn: Any, term: str) -> tuple[str, list[Any]]:
     like = f"%{term}%"
     clauses = [f"{field} LIKE ?" for field in _KEYWORD_FIELDS]
-    clauses.append(
-        "EXISTS (SELECT 1 FROM grape_accounts g"
-        " WHERE (g.id = audit_logs.actor_id OR g.id = audit_logs.subject_id)"
-        " AND g.username LIKE ?)"
-    )
-    return "(" + " OR ".join(clauses) + ")", [like] * len(clauses)
+    params: list[Any] = [like] * len(clauses)
+    encrypted_ids: list[str] = []
+    for account_id in _matching_account_ids(conn, like):
+        encrypted = encrypt_field(account_id)
+        if encrypted and encrypted not in encrypted_ids:
+            encrypted_ids.append(encrypted)
+    exact = encrypt_field(term.strip())
+    if exact and exact not in encrypted_ids:
+        encrypted_ids.append(exact)
+    if encrypted_ids:
+        placeholders = ",".join("?" for _ in encrypted_ids)
+        for column in ("actor_id", "operator_id", "subject_id", "target_id"):
+            clauses.append(f"{column} IN ({placeholders})")
+            params.extend(encrypted_ids)
+    if exact:
+        clauses.append("target_id = ?")
+        params.append(exact)
+    encrypted_ips = [
+        encrypted for candidate in _ip_candidates(term)
+        for encrypted in [encrypt_field(candidate)]
+        if encrypted
+    ]
+    if encrypted_ips:
+        placeholders = ",".join("?" for _ in encrypted_ips)
+        clauses.append(f"ip IN ({placeholders})")
+        params.extend(encrypted_ips)
+    return "(" + " OR ".join(clauses) + ")", params
 
 
 def _build_where(conn: Any, *, domain: str, event_type: str, actor: str,
@@ -214,7 +249,7 @@ def _build_where(conn: Any, *, domain: str, event_type: str, actor: str,
         params.append(_normalize_time(until, end=True))
     if keyword and keyword.strip():
         for term in keyword.strip().split():
-            clause, term_params = _keyword_condition(term)
+            clause, term_params = _keyword_condition(conn, term)
             where.append(clause)
             params.extend(term_params)
     return where, params
