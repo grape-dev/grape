@@ -110,5 +110,8 @@
   "personal_space_title": "Personal space permissions",
   "personal_space_owner_hint": "You own this space: space management plus read-only baseline on all repos. Write access is layered by VCS role.",
   "personal_space_no_repos": "No managed repositories yet",
-  "scope_permissions_tip": "View permissions in this scope"
+  "scope_permissions_tip": "View permissions in this scope",
+  "capability_not_owned": "You do not have this permission",
+  "capability_check_failed": "Unable to verify this permission. Try again later.",
+  "capability_checking": "Checking permission…"
 }

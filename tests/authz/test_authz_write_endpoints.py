@@ -124,6 +124,29 @@ def test_api_key_grants_rejects_not_owned_key(client, monkeypatch):
     assert res.json()["detail"]["error_code"] == "API_KEY_NOT_OWNED"
 
 
+def test_api_key_grants_rejects_capability_exceeds_owner(client, monkeypatch):
+    from src.api import authz_local, db_setup
+
+    class _TokenDb:
+        def execute(self, sql, params):
+            return SimpleNamespace(fetchone=lambda: ("9",))
+
+    monkeypatch.setattr(db_setup, "db", _TokenDb())
+    monkeypatch.setattr(db_setup, "db_lock", threading.RLock())
+    authz_local.upsert_subject("grape:9")
+    authz_local.grant(subject="grape:9", bundle="org-member", scope=f"org:{ORG}")
+
+    res = client.put("/api/authz/api-keys/77/grants", json={
+        "org_id": ORG, "scope": f"org:{ORG}", "capabilities": ["repo.code.push"],
+    })
+    assert res.status_code == 403
+    detail = res.json()["detail"]
+    assert detail["error_code"] == "CAPABILITY_EXCEEDS_OWNER"
+    assert detail["capability"] == "repo.code.push"
+    assert detail["scope"] == f"org:{ORG}"
+    assert _active_bindings("key:77") == []
+
+
 def test_role_delete_removes_custom_role(client):
     from src.api import authz_local
     from src.domains.authz import service

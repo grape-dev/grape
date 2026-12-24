@@ -1,4 +1,12 @@
 import { ref } from 'vue'
+import { fetchEffective, subjectRef } from '../../lib/authzProjection.js'
+import {
+  capabilityKey,
+  capabilityState,
+  currentUserId,
+  filterGrantableCapabilities,
+  keyRowScopes,
+} from './helpers.js'
 
 /** 个人 API Key 授权编辑：加载绑定/范围、切换详情、保存/撤销授权。 */
 export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab }) {
@@ -10,8 +18,11 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   const keyDetail = ref([])
   const keyDetailScope = ref('')
   const keyScopes = ref({})
+  const keyDecisions = ref({})
   let keyBindings = []
   let keyRowSeq = 0
+  let keyDecisionSeq = 0
+  const keyPending = new Map()
 
   function bindingCaps(b) {
     return Array.isArray(b && b.capabilities) ? b.capabilities : []
@@ -93,18 +104,108 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   function keyCapsFor(row) {
     return caps.value.filter((c) => c.domain === row.kind)
   }
+  function rowScopes(row) {
+    const repos = row && row.kind === 'repo' && row.repo === '__all__'
+      ? (keyOrgRepos.value[row.org_id] || [])
+      : []
+    return keyRowScopes(row, repos)
+  }
+  function patchDecisions(patch) {
+    keyDecisions.value = { ...keyDecisions.value, ...patch }
+  }
+  function resetKeyDecisions() {
+    keyDecisionSeq += 1
+    keyPending.clear()
+    keyDecisions.value = {}
+  }
+  function ensureDecisionsFor(scopes, codes) {
+    const uid = currentUserId()
+    if (!uid) {
+      const patch = {}
+      for (const scope of scopes || []) {
+        for (const code of codes || []) {
+          patch[capabilityKey(scope, code)] = { allow: false, error: true, loading: false }
+        }
+      }
+      patchDecisions(patch)
+      return Promise.resolve()
+    }
+    const subject = subjectRef(uid)
+    const seq = keyDecisionSeq
+    const tasks = []
+    for (const scope of scopes || []) {
+      for (const code of codes || []) {
+        const key = capabilityKey(scope, code)
+        const existing = keyDecisions.value[key]
+        if (existing && !existing.loading && !existing.error) continue
+        if (keyPending.has(key)) { tasks.push(keyPending.get(key)); continue }
+        patchDecisions({ [key]: { allow: false, error: false, loading: true } })
+        const task = fetchEffective((url) => API.get(url), { subject, capability: code, scope })
+          .then((decision) => {
+            if (seq !== keyDecisionSeq) return
+            patchDecisions({
+              [key]: {
+                allow: decision.allow === true && !decision.error,
+                error: !!decision.error,
+                loading: false,
+              },
+            })
+          })
+          .finally(() => {
+            if (keyPending.get(key) === task) keyPending.delete(key)
+          })
+        keyPending.set(key, task)
+        tasks.push(task)
+      }
+    }
+    return Promise.all(tasks)
+  }
+  async function ensureRowDecisions(row) {
+    const scopes = rowScopes(row)
+    const codes = keyCapsFor(row).map((c) => c.code)
+    if (!scopes.length || !codes.length) return
+    await ensureDecisionsFor(scopes, codes)
+  }
+  function keyCapState(row, code) {
+    return capabilityState(keyDecisions.value, rowScopes(row), code)
+  }
+  function isKeyCapDisabled(row, code) {
+    return keyCapState(row, code) !== 'allowed'
+  }
+  function keyCapHint(row, code) {
+    const state = keyCapState(row, code)
+    if (state === 'allowed') return ''
+    if (state === 'loading') return t('capability_checking')
+    if (state === 'error') return t('capability_check_failed')
+    if (state === 'no_scope') return t('select_repo_first')
+    return t('capability_not_owned')
+  }
   async function loadKeyOrgRepos(org) {
     if (!org || keyOrgRepos.value[org]) return
     const d = await call('GET', '/authz/repos?org_id=' + encodeURIComponent(org))
     keyOrgRepos.value = { ...keyOrgRepos.value, [org]: (d.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean) }
   }
+  async function changeKeyRowOrg(row) {
+    await loadKeyOrgRepos(row.org_id)
+    await ensureRowDecisions(row)
+  }
+  async function changeKeyRowKind(row) {
+    row.repo = ''
+    await ensureRowDecisions(row)
+  }
+  async function changeKeyRowRepo(row) {
+    await ensureRowDecisions(row)
+  }
   function addKeyRow() {
     const row = keyNewRow(orgId.value, 'org')
     keyRows.value = [...keyRows.value, row]
-    return loadKeyOrgRepos(row.org_id)
+    return loadKeyOrgRepos(row.org_id).then(() => ensureRowDecisions(row))
   }
-  function selectAllKeyRow(row) {
-    row.capabilities = keyCapsFor(row).map((c) => c.code)
+  async function selectAllKeyRow(row) {
+    const scopes = rowScopes(row)
+    const codes = keyCapsFor(row).map((c) => c.code)
+    await ensureDecisionsFor(scopes, codes)
+    row.capabilities = filterGrantableCapabilities(keyDecisions.value, scopes, codes)
   }
   async function saveKeyRow(row) {
     if (!keyId.value || !row.org_id) return
@@ -117,10 +218,23 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     const scopes = row.kind === 'repo'
       ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
       : [`org:${row.org_id}`]
-    for (const scope of scopes) {
-      await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
-        org_id: row.org_id, scope, capabilities: row.capabilities || [],
-      })
+    const codes = keyCapsFor(row).map((c) => c.code)
+    await ensureDecisionsFor(scopes, codes)
+    const capabilities = filterGrantableCapabilities(keyDecisions.value, scopes, row.capabilities || [])
+    try {
+      for (const scope of scopes) {
+        await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
+          org_id: row.org_id, scope, capabilities,
+        })
+      }
+    } catch (e) {
+      const stale = { ...keyDecisions.value }
+      for (const scope of scopes) {
+        for (const code of codes) delete stale[capabilityKey(scope, code)]
+      }
+      keyDecisions.value = stale
+      await ensureDecisionsFor(scopes, codes)
+      throw e
     }
     G.app.showToast(t('grant_saved', { label: keyRowLabel(row) }))
     await loadKeySelection()
@@ -149,6 +263,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     })
     keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
     await Promise.all(keyRows.value.map((row) => loadKeyOrgRepos(row.org_id)))
+    await Promise.all(keyRows.value.map((row) => ensureRowDecisions(row)))
   }
   async function editKey(id) {
     keyEditorOpen.value = true
@@ -156,6 +271,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     keyDetailId.value = ''
     keyDetailScope.value = ''
     keyDetail.value = []
+    resetKeyDecisions()
     setTab('personal')
     try {
       await loadKeySelection()
@@ -167,6 +283,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
     fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
     keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-    loadKeySelection, editKey,
+    loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
+    changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
   }
 }

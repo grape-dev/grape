@@ -238,17 +238,17 @@
             <div v-for="row in keyRows" :key="row.uid" class="key-scope">
               <div class="srow">
                 <label>{{ t('organization') }}</label>
-                <select v-model="row.org_id" class="ipt" @change="loadKeyOrgRepos(row.org_id)">
+                <select v-model="row.org_id" class="ipt" @change="changeKeyRowOrg(row)">
                   <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name || o.slug || o.id }}</option>
                 </select>
               </div>
               <div class="srow">
                 <label>{{ t('scope_short') }}</label>
-                <select v-model="row.kind" class="ipt" @change="row.repo = ''">
+                <select v-model="row.kind" class="ipt" @change="changeKeyRowKind(row)">
                   <option value="org">{{ t('org_level') }}</option>
                   <option value="repo">{{ t('repo_level') }}</option>
                 </select>
-                <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt">
+                <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt" @change="changeKeyRowRepo(row)">
                   <option value="">{{ t('select_repo') }}</option>
                   <option value="__all__">{{ t('all_repos') }}</option>
                   <option v-for="repo in keyOrgRepos[row.org_id] || []" :key="repo" :value="repo">{{ repo }}</option>
@@ -258,9 +258,11 @@
               <div class="perm-caps">
                 <template v-for="g in grouped(keyCapsFor(row))" :key="g.name">
                   <div class="perm-cat">{{ g.name }}</div>
-                  <label v-for="c in g.items" :key="c.code" class="perm-cap">
-                    <input type="checkbox" :value="c.code" v-model="row.capabilities" />
-                    <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small></span>
+                  <label v-for="c in g.items" :key="c.code" class="perm-cap" :class="{ 'is-disabled': isKeyCapDisabled(row, c.code) }">
+                    <input type="checkbox" :value="c.code" v-model="row.capabilities" :disabled="isKeyCapDisabled(row, c.code)" :title="keyCapHint(row, c.code)" />
+                    <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small>
+                      <small v-if="isKeyCapDisabled(row, c.code)" class="perm-deny">{{ keyCapHint(row, c.code) }}</small>
+                    </span>
                   </label>
                 </template>
               </div>
@@ -499,8 +501,9 @@ async function loadOrg() {
 const {
   keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
   fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
-  keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-  loadKeySelection, editKey,
+  keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
+  loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
+  changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
 } = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
 const keyDetailShown = computed(() => {
   const rows = keyDetail.value || []
@@ -560,6 +563,9 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
 .perm-cap small { display: block; color: var(--t2); font-size: 11px; }
+.perm-cap.is-disabled { color: var(--t2); }
+.perm-cap.is-disabled input { cursor: not-allowed; }
+.perm-cap .perm-deny { color: var(--c-danger); }
 .perm-cat { grid-column: 1 / -1; padding: 8px 0 2px; border-bottom: 1px solid var(--b); color: var(--t2); font-size: 12px; font-weight: 600; }
 .perm-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

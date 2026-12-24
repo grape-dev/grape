@@ -58,6 +58,51 @@ export function scopeOfOrg(kind, repo, orgId) {
   return `org:${orgId}`
 }
 
+export function keyRowScopes(row, repos) {
+  const orgId = row && row.org_id
+  if (!orgId) return []
+  if (row.kind !== 'repo') return [`org:${orgId}`]
+  if (row.repo === '__all__') {
+    return (repos || []).map((repo) => `org:${orgId}/repo:${repo}`)
+  }
+  return row.repo ? [`org:${orgId}/repo:${row.repo}`] : []
+}
+
+export function capabilityKey(scope, capability) {
+  return projectionKey('', capability, scope)
+}
+
+export function capabilityState(decisions, scopes, code) {
+  if (!scopes || !scopes.length) return 'no_scope'
+  let loading = false
+  let failed = false
+  for (const scope of scopes) {
+    const decision = decisions && decisions[capabilityKey(scope, code)]
+    if (!decision || decision.loading) { loading = true; continue }
+    if (decision.error) { failed = true; continue }
+    if (decision.allow !== true) return 'denied'
+  }
+  if (failed) return 'error'
+  if (loading) return 'loading'
+  return 'allowed'
+}
+
+export function filterGrantableCapabilities(decisions, scopes, capabilities) {
+  return (capabilities || []).filter(
+    (code) => capabilityState(decisions, scopes, code) === 'allowed'
+  )
+}
+
+export function currentUserId() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+  } catch (e) { return '' }
+}
+
 export function roleName(role, t) {
   if (role === 'owner') return t('org_owner')
   if (role === 'admin') return t('org_admin')
@@ -93,17 +138,8 @@ export function useAccessGate(API, orgId) {
   const canRole = computed(() => accessStates.value['org.role.grant'] === VISIBLE)
   const canMember = computed(() => accessStates.value['org.member.grant'] === VISIBLE)
   const canRead = computed(() => accessStates.value['org.member.read'] === VISIBLE)
-  function currentUid() {
-    try {
-      const token = localStorage.getItem('token') || ''
-      const part = token.split('.')[1]
-      if (!part) return ''
-      const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
-      return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
-    } catch (e) { return '' }
-  }
   async function loadAccess() {
-    const uid = currentUid()
+    const uid = currentUserId()
     const oid = orgId.value
     const generation = ++accessGeneration
     accessStates.value = {}
