@@ -384,8 +384,9 @@ def obs_logs_ingest(body: LogIngestBody, credential_id: int = Depends(_require_c
     description=(
         "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted "
         "to repositories visible to the caller; rows without repository context (process/platform "
-        "logs) are never returned here. Filters: level, source, repo, task_id, trace_id, keyword, "
-        "time range; newest first."
+        "logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, "
+        "trace_id, keyword, time range; newest first. Rows without a task/engine key carry "
+        "task_id=null / runtime_id=null."
     ),
 )
 def obs_logs(
@@ -393,6 +394,7 @@ def obs_logs(
     source: str = "",
     repo: str = "",
     task_id: str = "",
+    runtime_id: int = 0,
     trace_id: str = "",
     q: str = "",
     since: str = "",
@@ -405,8 +407,8 @@ def obs_logs(
     from src.domains.insight.observability.time_window import InvalidTimeRange
     try:
         return logs_mod.query(user, level=level, source=source, repo=repo, task_id=task_id,
-                              trace_id=trace_id, q=q, since=since, until=until,
-                              limit=limit, offset=offset)
+                              runtime_id=runtime_id, trace_id=trace_id, q=q,
+                              since=since, until=until, limit=limit, offset=offset)
     except InvalidTimeRange as e:
         raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     except RepoNotVisible:

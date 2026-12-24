@@ -28,6 +28,8 @@ def _clean():
         c = db.cursor()
         try:
             c.execute("DELETE FROM obs_log WHERE source LIKE ? OR msg LIKE ?", (MARK + "%", "%" + MARK + "%"))
+            c.execute("DELETE FROM agent_runtimes WHERE credential_id IN"
+                      " (SELECT id FROM runtime_credentials WHERE name LIKE ?)", (MARK + "%",))
             c.execute("DELETE FROM user_repos WHERE user_id=?", (UID,))
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (MARK + "%",))
         except Exception:
@@ -108,6 +110,22 @@ def test_extract_context_from_worker_line():
     _, repo2 = lg.extract_context("... repo:owner/name ...")
     assert repo2 == "gitcode:owner/name"
     assert lg.extract_context("no context here") == ("", "")
+    # 现网 ACP/hermes 行把任务号写在括号里，不是 `[task t_x]`
+    tid2, _ = lg.extract_context("(seq=274016 task_id=t_222b07c9d3dc …) contract missing")
+    assert tid2 == "t_222b07c9d3dc"
+    tid3, _ = lg.extract_context("engine task=t_abc123def4 exit=1")
+    assert tid3 == "t_abc123def4"
+    # 引擎 id：正文里的数字形态
+    assert lg.extract_runtime_id("report runtime_id=17955 seq=1") == 17955
+    assert lg.extract_runtime_id("engine_id:7 timeout") == 7
+    assert lg.extract_runtime_id("no engine id here") == 0
+    # 裸 runtime= 仍是引擎主键的现网写法；但版本号/耗时同形，不能当主键落列
+    assert lg.extract_runtime_id("claim_by_tag: runtime=17590 has no verified executor") == 17590
+    assert lg.extract_runtime_id("runtime=1(opencode-worker-123249) skill=chat") == 1
+    assert lg.extract_runtime_id("boot runtime=3.12 python runtime_id=17955") == 17955
+    assert lg.extract_runtime_id("runtime=3.12 started") == 0
+    assert lg.extract_runtime_id("runtime: 1.5s elapsed") == 0
+    assert lg.extract_runtime_id("runtime=3.12s boot") == 0
 
 
 # ---------------------------------------------------------------- 入库
@@ -124,6 +142,15 @@ def test_ingest_only_warning_error_and_is_idempotent():
     # 重放同批：幂等
     assert lg.ingest(recs) == 0
     assert len(_rows(source=MARK + "s")) == 2, "重复上报不得重复落行"
+
+
+def test_ingest_keeps_version_like_runtime_token_out_of_column():
+    """`runtime=3.12` 是版本/耗时写的，不是引擎主键：落进列会让 `?runtime_id=` 误命中。"""
+    rec = {"ts": "2026-10-17T10:01:30+00:00", "level": "ERROR", "source": MARK + "v",
+           "msg": f"engine boot failed runtime=3.12 python=3.12 {MARK}"}
+    assert lg.ingest([rec]) == 1
+    row = _rows(source=MARK + "v")[0]
+    assert row["runtime_id"] == 0
 
 
 def test_ingest_redacts_and_extracts_context():
@@ -208,6 +235,88 @@ def test_cleanup_removes_expired_rows_only():
     assert n >= 1
     assert _rows(source=MARK + "old") == []
     assert len(_rows(source=MARK + "new")) == 1
+
+
+def test_query_filters_runtime_id_and_nulls_missing_keys():
+    """无主键行：task_id/runtime_id 返回 null，而不是空串/0（否则下钻方分不清“没有上下文”）。"""
+    _grant(REPO)
+    lg.ingest([
+        {"ts": "2026-10-17T10:07:00+00:00", "level": "WARNING", "source": MARK + "n",
+         "repo_key": REPO, "task_id": "t_beef00000002", "runtime_id": 17955, "msg": f"keyed {MARK}"},
+        {"ts": "2026-10-17T10:07:01+00:00", "level": "WARNING", "source": MARK + "n",
+         "repo_key": REPO, "msg": f"keyless {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    by_task = lg.query(user, task_id="t_beef00000002")
+    assert by_task["total"] == 1 and by_task["items"][0]["runtime_id"] == 17955
+    by_rid = lg.query(user, runtime_id=17955)
+    assert by_rid["total"] == 1 and by_rid["items"][0]["task_id"] == "t_beef00000002"
+    all_rows = lg.query(user, q=MARK)
+    keyless = [i for i in all_rows["items"] if i["msg"].startswith("keyless")]
+    assert keyless and keyless[0]["task_id"] is None and keyless[0]["runtime_id"] is None
+
+
+def test_query_since_accepts_offset_time():
+    """带偏移量的 since/until：库内 ts 是 UTC ISO，直接字符串比较会把 +08:00 的入参算错一小时。"""
+    _grant(REPO)
+    lg.ingest([{"ts": "2026-10-17T02:03:00+00:00", "level": "ERROR", "source": MARK + "tz",
+                "repo_key": REPO, "msg": f"tz {MARK}"}])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    assert lg.query(user, since="2026-10-17T10:02:00+08:00")["total"] == 1
+    assert lg.query(user, since="2026-10-17T10:04:00+08:00")["total"] == 0
+    assert lg.query(user, until="2026-10-17T10:04:00+08:00")["total"] == 1
+
+
+def test_heartbeat_log_lines_land_task_and_engine_keys():
+    """worker 心跳通道：日志行的 task_id/runtime_id 落结构化列，用户面可按列下钻。"""
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+    from src.domains.runtime.engine.instances import instance_name
+
+    _grant(REPO)
+    token = "rta_" + MARK + "hbtoken123456"
+    cred = _mk_cred("hb", token, device="dev-" + MARK)
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO agent_runtimes (name, status, credential_id)"
+                  " VALUES ('atomcode','online',?)", (cred,))
+        db.commit()
+        rid = int(c.execute("SELECT id FROM agent_runtimes WHERE credential_id=?",
+                            (cred,)).fetchone()[0])
+    # 引擎实例名与心跳正文里的 `engine:` 标签同源（双名匹配见 engine.instances）
+    engine = instance_name("atomcode", "dev-" + MARK, cred)
+
+    with TestClient(app) as cli:
+        r = cli.post("/api/runtime/heartbeat",
+                     headers={"Authorization": f"Bearer {token}"},
+                     json={"runtime_ids": [rid], "log_lines": [
+                         {"ts": "2026-10-17T10:08:00+00:00", "level": "WARNING",
+                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}] runtime env"
+                                     f" contract missing (seq=274016 task_id=t_beef00000001 …) {MARK}"},
+                         {"ts": "2026-10-17T10:08:01+00:00", "level": "WARNING",
+                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}] dns slow {MARK}"},
+                         # 正文里的 `runtime=3.12` 是版本号，不得压掉 engine:<实例名> 解析出的主键
+                         {"ts": "2026-10-17T10:08:02+00:00", "level": "WARNING",
+                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}]"
+                                     f" boot runtime=3.12 slow {MARK}"},
+                     ]})
+        assert r.status_code == 200, r.text
+        user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
+        from src.api.deps import require_org_member
+        app.dependency_overrides[require_org_member] = lambda: user
+        try:
+            hit = cli.get("/api/obs/logs", params={"task_id": "t_beef00000001"}).json()
+            assert hit["total"] == 1, hit
+            assert hit["items"][0]["runtime_id"] == rid
+            by_rid = cli.get("/api/obs/logs", params={"runtime_id": rid}).json()
+            assert by_rid["total"] == 3, by_rid
+            keyless = [i for i in by_rid["items"] if "dns slow" in i["msg"]]
+            assert keyless and keyless[0]["task_id"] is None, by_rid
+            version_line = [i for i in by_rid["items"] if "runtime=3.12" in i["msg"]]
+            assert version_line and version_line[0]["runtime_id"] == rid, by_rid
+        finally:
+            app.dependency_overrides.pop(require_org_member, None)
 
 
 # ---------------------------------------------------------------- 路由

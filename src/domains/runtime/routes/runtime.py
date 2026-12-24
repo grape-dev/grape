@@ -2291,14 +2291,38 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
         # 同时落 obs_log（跨机可见、按仓库过滤的用户面日志）——
         # worker 侧无需改动：它本来就在心跳里上报最近 WARNING+ 日志行。
-        # task_id / repo_key 由 logs.ingest 从正文里抽取（形如
-        # `[task t_xxx] [seq=N|issue:#M|agent:x|repo:gitcode:o/r] ...`），抽不到的行
-        # 因没有仓库维度而不会出现在用户面（平台/进程类日志归 L2/L3）。
+        # task_id 由 logs.ingest 从正文里抽取（`[task t_x]` / `task_id=t_x` 等），repo_key 同源；
+        # runtime_id 正文里不一定有：先认键名形态（`runtime_id=`/`engine_id=`/裸 `runtime=<id>`，
+        # 版本号/耗时的 `runtime=3.12` 不算，见 logs.extract_runtime_id），再按 `[Agent:..|engine:<实例名>]`
+        # 里的实例名解析（双名匹配见 engine.instances.resolve_instance_id）。解析不到时才退到
+        # 「本次心跳只带一个 runtime id 就用它」，多引擎且解析不到留空——不猜，免得日志挂错引擎。
         try:
+            import re as _re
             from src.domains.insight import public as _obs_public
+            from src.domains.insight.observability.logs import extract_runtime_id as _extract_rid
+            _fallback_rid = int(body.runtime_ids[0]) if len(body.runtime_ids) == 1 else 0
+            _engine_label = _re.compile(r"engine:([A-Za-z0-9_.\-]+)")
+            _rid_by_name: dict[str, int] = {}
+
+            def _rid_for_log(_msg: str) -> int:
+                _rid = _extract_rid(_msg)
+                if _rid:
+                    return _rid
+                _m = _engine_label.search(_msg)
+                if not _m:
+                    return _fallback_rid
+                _name = _m.group(1)
+                if _name not in _rid_by_name:
+                    try:
+                        from src.domains.runtime.engine.instances import resolve_instance_id
+                        _rid_by_name[_name] = int(resolve_instance_id(_name) or 0)
+                    except Exception:
+                        _rid_by_name[_name] = 0
+                return _rid_by_name[_name] or _fallback_rid
+
             _recs = [{"ts": (ll.ts or now), "level": ll.level, "component": "worker",
                       "msg": ll.message, "source": _wname or f"worker-{credential_id}",
-                      "runtime_id": 0} for ll in body.log_lines]
+                      "runtime_id": _rid_for_log(ll.message or "")} for ll in body.log_lines]
             _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")

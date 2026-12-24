@@ -115,6 +115,24 @@ def _dedup_key(source: str, ts: str, level: str, component: str, task_id: str, m
 
 _TASK_RE = re.compile(r"\[task\s+(t_[0-9a-fA-F]{6,})\]")
 
+# 现网 worker 行不只用 `[task t_x]`：ACP/hermes 侧是 `(seq=N task_id=t_x ...)`，
+# 引擎起停行是 `task=t_x`。少认一种，任务号就进不了结构化列、`--task_id` 恒返 0。
+_TASK_RES = (
+    _TASK_RE,
+    re.compile(r"\btask_id[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
+    re.compile(r"\btask[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
+)
+
+# 裸 `runtime=` 在现网日志里既指引擎主键（`claim_by_tag: runtime=17590 ...`、`Task enqueued: ... runtime=1(<实例名>)`），
+# 也指版本号/耗时（`runtime=3.12`、`runtime: 1.5s`）。带小数或时间单位的数字不是主键：
+# 落进 runtime_id 列会让 `?runtime_id=` 误命中，心跳里还会压掉 `engine:<实例名>` 解析出的主键。
+_RUNTIME_RE = re.compile(
+    r"\b(?:runtime_id|engine_id|runtime)[=:]\s*(\d{1,10})(?![\d.])"
+    r"(?!\s*(?:us|µs|ns|ms|s|sec|secs|second|seconds|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days)\b)",
+    re.IGNORECASE,
+)
+
 def extract_context(msg: str) -> Tuple[str, str]:
     """从日志正文里抽 (task_id, repo_key)。
 
@@ -125,14 +143,29 @@ def extract_context(msg: str) -> Tuple[str, str]:
     if not msg:
         return "", ""
     task_id = ""
-    m = _TASK_RE.search(msg)
-    if m:
-        task_id = m.group(1)
+    for rx in _TASK_RES:
+        m = rx.search(msg)
+        if m:
+            task_id = m.group(1)
+            break
     repo_key = ""
     m2 = re.search(r"repo:((?:gitcode|github):)?([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)", msg)
     if m2:
         repo_key = (m2.group(1) or "gitcode:") + m2.group(2)
     return task_id, repo_key
+
+
+def extract_runtime_id(msg: str) -> int:
+    """从日志正文里抽引擎 id（`runtime_id=` / `engine_id=` / 裸 `runtime=` 的数字形态）；抽不到返回 0。"""
+    if not msg:
+        return 0
+    m = _RUNTIME_RE.search(msg)
+    if not m:
+        return 0
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return 0
 
 def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int:
     """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
@@ -177,6 +210,8 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             runtime_id = int(r.get("runtime_id") or 0)
         except (TypeError, ValueError):
             runtime_id = 0
+        if not runtime_id:                              # 正文里带 engine_id=/runtime_id= 就补上
+            runtime_id = extract_runtime_id(msg)
         key = _dedup_key(src, ts, lvl, comp, task_id, msg)
         if key in seen:
             continue
@@ -330,13 +365,17 @@ def _visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     return visible_repo_keys(user)
 
 def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "",
-          task_id: str = "", trace_id: str = "", q: str = "", since: str = "",
-          until: str = "", limit: int = DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
+          task_id: str = "", runtime_id: int = 0, trace_id: str = "", q: str = "",
+          since: str = "", until: str = "", limit: int = DEFAULT_LIMIT,
+          offset: int = 0) -> Dict[str, Any]:
     """用户面日志检索：**只返回可见仓库的日志**（无 repo 维度的主控日志不返回）。
 
     越权 `repo` → 抛 RepoNotVisible（路由转 404）。
     since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
     （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
+
+    主键不足的行按 `task_id=None` / `runtime_id=None` 返回：空串与 0 会被误读成「已落主键」，
+    下钻方据 null 才能区分「没有上下文」。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.domains.insight.observability.time_window import resolve_window
@@ -371,6 +410,9 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     if task_id:
         where.append("task_id=?")
         params.append(task_id)
+    if runtime_id:
+        where.append("runtime_id=?")
+        params.append(int(runtime_id))
     if trace_id:
         where.append("trace_id=?")
         params.append(trace_id)
@@ -400,6 +442,8 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             for r in c.fetchall():
                 d = dict(zip(cols, r))
                 d["msg"] = redact(d.get("msg") or "")       # 兜底脱敏（老数据）
+                d["task_id"] = d.get("task_id") or None
+                d["runtime_id"] = int(d.get("runtime_id") or 0) or None
                 items.append(d)
     except Exception as e:
         log.warning(f"obs_log query failed: {e}")
