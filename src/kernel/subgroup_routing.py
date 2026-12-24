@@ -269,12 +269,11 @@ def _decision_cache_key(candidate: str, raw_path: str,
 
 
 def _prune_decisions_locked(now: float, ttl: float, max_entries: int = 0) -> None:
-    expired = [k for k, (at, _d) in _PATH_DECISIONS.items() if now - at >= ttl]
+    expired = [k for k, (at, _d) in list(_PATH_DECISIONS.items()) if now - at >= ttl]
     for k in expired:
         _PATH_DECISIONS.pop(k, None)
-    while max_entries > 0 and len(_PATH_DECISIONS) >= max_entries:
-        oldest = min(_PATH_DECISIONS, key=lambda k: _PATH_DECISIONS[k][0])
-        _PATH_DECISIONS.pop(oldest, None)
+    while max_entries > 0 and len(_PATH_DECISIONS) > max_entries:
+        _PATH_DECISIONS.popitem(last=False)
 
 
 def _managed_decision(candidate: str, raw_path: str,
@@ -298,11 +297,9 @@ def _managed_decision(candidate: str, raw_path: str,
             entry = _PATH_DECISIONS.get(key)
             if entry is not None and now2 - entry[0] < ttl:
                 return entry[1], True
-            _prune_decisions_locked(now2, ttl, _path_decisions_max())
             _PATH_DECISIONS[key] = (now2, decision)
             _PATH_DECISIONS.move_to_end(key)
-            while len(_PATH_DECISIONS) > _PATH_DECISIONS_MAX:
-                _PATH_DECISIONS.popitem(last=False)
+            _prune_decisions_locked(now2, ttl, _path_decisions_max())
     return decision, lookup_ok
 
 
