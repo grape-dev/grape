@@ -67,6 +67,7 @@ from src.domains.runtime import public as _rt
 
 from src.kernel.session_manager import (
     create_conversation, get_user_conversations, get_conversation,
+    ConversationDuplicateUnresolved,
     get_conversation_by_repo_issue_type,
     add_message, get_messages, touch_conversation, update_conversation,
     soft_delete_conversation, has_deleted_task_conversation,
@@ -521,12 +522,26 @@ def list_conversations(repo_key: str = Query(default=""), user: dict = Depends(r
 class NewConversationBody(BaseModel):
     repo_key: str = ""
 
+def _create_conversation_or_http_error(user_id, repo_key: str = "", **kwargs) -> str:
+    """新建会话；库上索引形态不对时给出结构化可恢复错误而不是裸 500。
+
+    Issue #6660：生产库残留全列唯一索引（迁移 010 未执行）时 general 会话必然撞键，
+    裸 500 只留一条 traceback、前端也无法提示可重试。索引形态本身由启动/巡检健康检查
+    主动告警（见 `src/domains/runtime/migrations/chat_conv_index_health.py`）。
+    """
+    try:
+        return create_conversation(user_id, repo_key=repo_key, **kwargs)
+    except ConversationDuplicateUnresolved as e:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error": e.code, "message": "新建对话失败，请稍后重试",
+            "retryable": bool(getattr(e, "retryable", True))})
+
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
 @audited
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
     if body.repo_key:
         check_repo_access(user, body.repo_key)
-    cid = create_conversation(user["id"], repo_key=body.repo_key)
+    cid = _create_conversation_or_http_error(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
 def _require_live_conversation(conv_id: str, user: dict, not_found: str = "对话不存在") -> dict:
@@ -1140,7 +1155,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
     _dev_action = ""
@@ -1391,7 +1406,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
@@ -2557,7 +2572,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
@@ -3087,7 +3102,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 

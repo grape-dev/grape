@@ -3213,12 +3213,13 @@ def record_event_skipped(repo_key: str, issue_id: str, event_type: str, reason: 
 
 _CONV_COLS = ("id", "user_id", "agent_session_id", "runtime_session_id", "user_gitcode_token",
               "repo_key", "im_channel_id", "title", "status", "created_at", "updated_at",
-              "conv_type", "issue_number")
+              "conv_type", "issue_number", "deleted_at", "deleted_by")
 
 
 def list_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) -> list[dict]:
     """按用户列会话（替代 mgmt/kernel 直读 chat_conversations），列与语义同 kernel 版。"""
-    sql = f"SELECT {', '.join(_CONV_COLS)} FROM chat_conversations WHERE user_id=%s"
+    sql = (f"SELECT {', '.join(_CONV_COLS)} FROM chat_conversations "
+           "WHERE user_id=%s AND deleted_at IS NULL")
     args: list[Any] = [user_id]
     if repo_key:
         sql += " AND repo_key=%s"
@@ -3235,6 +3236,7 @@ def list_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) -
         "im_channel_id": r["im_channel_id"], "title": r["title"], "status": r["status"],
         "created_at": r["created_at"], "updated_at": r["updated_at"],
         "conv_type": r["conv_type"] or "general", "issue_number": r["issue_number"] or 0,
+        "deleted_at": r["deleted_at"], "deleted_by": r["deleted_by"] or "",
     } for r in rows]
 
 

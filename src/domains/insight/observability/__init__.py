@@ -110,6 +110,7 @@ from src.kernel.release_guard_metrics import install as _install_release_guard_m
 # Issue #4183：任务会话 get-or-create 失败指标（grape_task_conversation_ensure_failed_total{reason}）。
 # 旧 Issue 重派撞唯一索引后的「1062 兜底仍查不到」由 WARNING 升级为可巡检指标。
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 # Issue #3999：stage 解析 ident 观测指标（grape_gsb_issue_card_invalid_ident_total{provider}）。
 # provider hop 420/422 的成因已由 #4065 消除，本指标把「ident 无法归一为卡片主键」
 # 从静默回落变成可巡检计数；收集器定义在 kernel，这里注册进本模块 registry。
@@ -210,6 +211,7 @@ _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
+_install_chat_conv_index_metrics(registry)
 _install_cascade_converge_metrics(registry)
 _install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
