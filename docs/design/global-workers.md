@@ -5,8 +5,7 @@
 > **口径**：本文只描述可公开的实现约束与契约行为。内部主机名、实例编号、凭据
 > 标识、内网地址、验收记录与工单坐标不在本文范围内；示例值一律使用占位符：
 > `<provider-id>`、`<worker-host>`、`<grape-domain>`、`<cube-endpoint>`、
-> `<credential-id>`。文中 `A7`/`A13`/`A14`/`B2` 为需求与评审条目编号，保留以
-> 对齐验收口径。
+> `<credential-id>`。
 
 ---
 
@@ -52,7 +51,7 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
     不存在可切回控制面直连的配置项。
   - settings 入口（scan/check_template）语义是"入队 + 有界等待（默认 5s）Worker 回执"；
   admin 内部入口（scan-templates / kill_sandbox）是"入队即返回 200 + status=queued +
-  worker_job_id"，请求线程零等待（A4 P95 要求），收敛由 Worker 回执触发、前端按 job_id 轮询。
+  worker_job_id"，请求线程零等待（管理台接口 P95 要求），收敛由 Worker 回执触发、前端按 job_id 轮询。
     这里的"界"是**请求内等待上界** `WORKER_SYNC_REPLY_WAIT_SEC`（已发布 settings 端点
     默认 5s；管理台内部入口显式 0 = 不等待），与 job 自身超时
     （`WORKER_SCAN_TIMEOUT_SEC` 等）解耦：上界内拿到回执 → 200 + 结果；
@@ -315,7 +314,7 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
   `worker_state`（online/offline/missing/unknown），语义即"该 Worker 在/离线"；
   `effective_state` 只在 tooltip/详情展示。前端无需按 Provider 聚合状态改画法。
 
-### 10.22.7 数据保留、分区与归档（A7）
+### 10.22.7 数据保留、分区与归档
 
 ```text
 事件表 grape_t_sandbox_worker_job_events
@@ -323,12 +322,12 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
   触发: 扫描/维护流程调用，默认保留 30 天（下限 1）
   分区：当前数据量不需要；超过运维阈值再按 created_at 做月分区/归档
 
-scan 台账 grape_t_sandbox_scan_jobs（A7 补齐）
+scan 台账 grape_t_sandbox_scan_jobs
   purge: purge_sandbox_scan_jobs(retention_days)
   取值顺序: SCAN_JOB_RETENTION_DAYS → PROBE_EVENT_RETENTION_DAYS → 缺省 30
   触发: 同一 1h 节流维护循环（probe-jobs 列表）+ scan 状态轮询（过期判定）
   范围: 只删终态 succeeded/failed；queued/running 先由过期判定置 failed
-  待决策: 需要 scan 台账行增长速率/月与可回溯天数实测（当前沿用 30 天 A7 口径）
+  待决策: 需要 scan 台账行增长速率/月与可回溯天数实测（当前沿用同一 30 天保留口径）
 ```
 
 **分区与归档策略**（与保留期解耦，按数据量门槛触发）：
@@ -406,7 +405,7 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 仍会把台账/任务收敛到同一终态。反过来说，**平台箱已删但控制面状态必须收敛**是硬约束：
 不允许出现"平台已无此箱、台账仍 running、任务仍 running"的持久窗口。
 
-### 10.22.12 兼容性与弃用（A14）
+### 10.22.12 兼容性与弃用
 
 本节是本特性对外契约的**单一兼容/弃用说明**：状态码、字段弃用、错误码、404 语义、
 版本时间线。契约机器可读登记在 `contracts/required_operations.json` 的
@@ -444,9 +443,9 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 文案纪律：personal/repo 不存在手工 API key UI/API；提示只能是 `aksk_missing` →
 General Settings、凭据/配额/平台故障 → 管理员。
 
-### 10.22.13 数值来源与调优（B2）
+### 10.22.13 数值来源与调优
 
-B2 数值全部"默认值 + env 可配"，默认值按五源逐值标注：**a) 已有业务要求 /
+下列数值全部"默认值 + env 可配"，默认值按五源逐值标注：**a) 已有业务要求 /
 b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 / e) 四源均未命中 →
 保留默认值 + 代码注释"初始保守值，待实测"并登记于本表**。解析口径统一走
 `src/kernel/env_values.env_int`（浮点用 `env_float`）：
@@ -482,9 +481,9 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 | `DEVBOX_REISSUE_STALE_SEC` | 120s（下限 1） | `DEVBOX_REISSUE_STALE_SEC` | a) §10.22.0 凭据分层「meta `in_progress` 120s 租约」 | 未测 | 进程崩溃后状态位残留时长 |
 | `DEVBOX_MINT_LOCK_TTL_SEC` | 180s（下限 1） | `DEVBOX_MINT_LOCK_TTL_SEC` | e) 四源未命中（推导：relay 外呼超时 30s × 6，覆盖回收 + 签发 + 落库三段往返） | <undecided: 见“需要的测量”> | 签发端到端耗时分布（含回收旧凭据） |
 | `DEVBOX_MINT_LOCK_WAIT_SEC` | 45s（下限 1） | `DEVBOX_MINT_LOCK_WAIT_SEC` | e) 四源未命中（≥ 单次签发最坏 30s × 1.5） | <undecided: 见“需要的测量”> | 竞争等待命中率/排队分布 |
-| `PROBE_EVENT_RETENTION_DAYS` | 30 天（下限 1） | `PROBE_EVENT_RETENTION_DAYS` | a) §10.22.7 数据保留（A7）「默认保留 30 天」 | 未测 | 台账行增长速率/月与可回溯天数 |
-| `SCAN_JOB_RETENTION_DAYS` | 30 天（下限 1） | `SCAN_JOB_RETENTION_DAYS` | c) §10.22.7 A7 同一保留期口径 | 未测 | 同上（scan 台账） |
-| `WORKER_SYNC_REPLY_WAIT_SEC` | 5s（下限 0；0 = 不等待） | `WORKER_SYNC_REPLY_WAIT_SEC` | e) 四源未命中 → `<undecided>`：已发布 settings 端点默认有界等待 5s（A14「成功路径返回真实结果」），超界 additive queued；管理台内部入口显式 0（来源 a：A4/<200ms） | 未测 | Worker 回执 p95/p99 与前端可接受空白时长 |
+| `PROBE_EVENT_RETENTION_DAYS` | 30 天（下限 1） | `PROBE_EVENT_RETENTION_DAYS` | a) §10.22.7 数据保留「默认保留 30 天」 | 未测 | 台账行增长速率/月与可回溯天数 |
+| `SCAN_JOB_RETENTION_DAYS` | 30 天（下限 1） | `SCAN_JOB_RETENTION_DAYS` | c) §10.22.7 同一保留期口径 | 未测 | 同上（scan 台账） |
+| `WORKER_SYNC_REPLY_WAIT_SEC` | 5s（下限 0；0 = 不等待） | `WORKER_SYNC_REPLY_WAIT_SEC` | e) 四源未命中 → `<undecided>`：已发布 settings 端点默认有界等待 5s（「成功路径返回真实结果」），超界 additive queued；管理台内部入口显式 0（管理台入口 <200ms） | 未测 | Worker 回执 p95/p99 与前端可接受空白时长 |
 | `BACKGROUND_MAX_TRACKED` | 256 | `BACKGROUND_MAX_TRACKED` | e) 初始保守值，待实测（仅句柄追踪上限，超限任务仍执行） | <undecided: 见“需要的测量”> | 后台任务并发峰值实测后定档 |
 | `TEMPLATE_JOB_LOOKUP_LIMIT` | 500 | `TEMPLATE_JOB_LOOKUP_LIMIT` | e) 初始保守值，待实测（模板页签「最近一次 job」窗口） | <undecided: 见“需要的测量”> | 模板数分布与轮询窗口实测后定档 |
 | `TEMPLATE_DELETE_CHUNK` | 500 | `TEMPLATE_DELETE_CHUNK` | b) 引擎约束派生（SQLite 默认 999 参数上限留余量） | 未测 | 分块大小对批量删除耗时实测 |
@@ -579,7 +578,7 @@ UI：Worker 行、Provider 详情 Worker 行、Worker 编辑页均给"升级指�
 
 ---
 
-## 10.24 A13 可观测性：Traces + Profiles（代码已接，平台待部署）
+## 10.24 可观测性：Traces + Profiles（代码已接，平台待部署）
 
 > 口径：不再接受"后端未部署，所以只传播 ID"的旧口径。代码侧 span / W3C traceparent /
 > Pyroscope 标签已全部接线；Tempo/Pyroscope 后端由平台部署，未部署时只能是 **no-op**
@@ -605,7 +604,7 @@ UI：Worker 行、Provider 详情 Worker 行、Worker 编辑页均给"升级指�
   - `PYROSCOPE_SERVER_ADDRESS`（兼容旧名 `GRAPE_PYROSCOPE_ENDPOINT`）未配置或 SDK 未安装时
     返回 `nullcontext`，零启动开销、零副作用。
 
-### 10.24.2 平台侧待部署（未部署前不得宣称 A13 验收通过）
+### 10.24.2 平台侧待部署（未部署前不得宣称验收通过）
 
 | 能力 | 平台组件 | 需要的配置 | 未配置时的行为 |
 | --- | --- | --- | --- |

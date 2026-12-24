@@ -350,4 +350,3 @@ def test_missing_declaration_is_unknown_not_unsupported(provider_fields, _baseli
     assert wrow["upgrade_state"] == "unknown"
     assert wrow["capability_source"] == "unknown"
     assert prow["upgrade_state"] in ("unknown", "no_worker")
-

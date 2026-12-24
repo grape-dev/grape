@@ -4,7 +4,9 @@ The pull worker downloads /api/runtime/install-pull and executes it as root.
 These tests pin the gates added in ``_maybe_self_upgrade``:
 
 - plain HTTP is refused by default (explicit GRAPE_ALLOW_INSECURE opt-in only);
-- missing / mismatched GRAPE_PULL_WORKER_SHA256 is refused (fail-closed);
+- a configured GRAPE_PULL_WORKER_SHA256 that does not match is refused;
+- a missing pin still proceeds over HTTPS (matching the full-worker download),
+  so existing pull workers without the env keep self-upgrading;
 - a matching pin launches the bootstrap through systemd-run (mocked), preserving
   the existing heartbeat self-upgrade semantics.
 """
@@ -78,13 +80,12 @@ def test_self_upgrade_http_opt_in_still_runs(monkeypatch, tmp_path):
     assert spawned[0][0] == "systemd-run"
 
 
-def test_self_upgrade_refuses_missing_sha256(monkeypatch, tmp_path, caplog):
+def test_self_upgrade_runs_without_sha256_pin(monkeypatch, tmp_path):
     pull_worker, spawned, audits = _setup(monkeypatch, tmp_path)
     monkeypatch.delenv("GRAPE_PULL_WORKER_SHA256", raising=False)
     pull_worker._maybe_self_upgrade(_Client("https://ctrl.test"), "new")
-    assert spawned == [], "未提供 sha256 必须 fail-closed"
-    assert audits and audits[0][0] == "sha256_missing", audits
-    assert any("sha256_missing" in str(r.message) for r in caplog.records)
+    assert len(spawned) == 1, "未配置 sha256 钉时 HTTPS 下载仍须可自升级"
+    assert audits == []
 
 
 def test_self_upgrade_refuses_mismatched_sha256(monkeypatch, tmp_path, caplog):

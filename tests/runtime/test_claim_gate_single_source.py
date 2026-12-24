@@ -209,4 +209,3 @@ class TestCandidateSql:
         block = engine_claim_block(_BadCursor(), 1)
         assert block.allowed is False, block
         assert block.reason == "runtime_read_error", block
-

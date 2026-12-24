@@ -14,7 +14,9 @@ Gates:
 - transport: HTTPS only; plain HTTP is accepted only with the explicit
   ``GRAPE_ALLOW_INSECURE=1`` opt-in (local/testing escape hatch, default deny).
 - integrity: caller-supplied sha256 pin (env names differ per face). Callers
-  decide whether a missing pin is fatal; pull_worker defaults to fail-closed.
+  decide whether a missing pin is fatal; both worker faces verify the pin when
+  present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
+  matching the full-worker install-script download).
 """
 from __future__ import annotations
 

@@ -13,7 +13,8 @@ from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, create_model, field_validator, model_validator
+from src.kernel.policy_metrics import POLICY_METRIC_KEYS
 from src.api.deps import (require_admin, require_jwt_only, require_no_session_token,
                            require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
@@ -26,6 +27,11 @@ from src.kernel.domain_db import cursor as _domain_cursor
 from src.domains.runtime.engine import stale_uid as _stale_uid
 
 from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
+
+# One-time degradation guard for policy node metrics: the metrics table is
+# observability-only and must never fail a worker heartbeat when its migration
+# is missing/broken.  Warn once per process, keep heartbeating.
+_POLICY_NODE_METRICS_DEGRADED_WARNED = False
 
 # 鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
 # + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
@@ -985,7 +991,7 @@ class LogLineBody(BaseModel):
     message: str = ""
 
 
-class HeartbeatBody(BaseModel):
+class _HeartbeatBodyBase(BaseModel):
     """心跳 body。
 
     Issue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，
@@ -1048,6 +1054,17 @@ class HeartbeatBody(BaseModel):
     capabilities: dict | list | None = None
     worker_version: str = ""
 
+
+# Prompt policy gate cumulative counts are derived from the single canonical key
+# list in kernel.policy_metrics. Stored in grape_t_node_metrics (migration
+# 202612210001), not on runtime_credentials. None = not carried by this
+# heartbeat => keep the previous value.
+HeartbeatBody = create_model(
+    "HeartbeatBody",
+    __base__=_HeartbeatBodyBase,
+    __doc__=_HeartbeatBodyBase.__doc__,
+    **{metric_key: (int | None, None) for metric_key in POLICY_METRIC_KEYS},
+)
 
 
 def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
@@ -1879,6 +1896,36 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
+        # Prompt policy counters live in the dedicated node metrics table (not
+        # runtime_credentials): None = not carried => keep old value.
+        # Observability write must be isolated from the heartbeat path: a
+        # missing/broken metrics table degrades policy metrics only; it must not
+        # turn every heartbeat into HTTP 500 and mark healthy workers offline.
+        try:
+            for _pp_key in POLICY_METRIC_KEYS:
+                _pp_val = getattr(body, _pp_key, None)
+                if _pp_val is None:
+                    continue
+                c.execute(
+                    "INSERT INTO grape_t_node_metrics"
+                    " (credential_id, metric_key, metric_value, updated_at)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(credential_id, metric_key) DO UPDATE SET"
+                    " metric_value=excluded.metric_value, updated_at=excluded.updated_at",
+                    (credential_id, _pp_key, int(_pp_val), now),
+                )
+        except Exception as _ppm_err:
+            global _POLICY_NODE_METRICS_DEGRADED_WARNED
+            if not _POLICY_NODE_METRICS_DEGRADED_WARNED:
+                _POLICY_NODE_METRICS_DEGRADED_WARNED = True
+                log.warning(
+                    "runtime_heartbeat: policy node metrics degraded "
+                    "(write skipped, heartbeat continues) credential=%s: %s",
+                    credential_id, _ppm_err)
+            else:
+                log.debug(
+                    "runtime_heartbeat: policy node metrics still degraded "
+                    "credential=%s: %s", credential_id, _ppm_err)
         # 心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
         # 活跃实例租约提前过期；实例行缺失时不由心跳重建（注册缺失不应被心跳掩盖）。
         if body.instance_id or body.workdir or body.host_name:

@@ -185,7 +185,7 @@ def test_heartbeat_self_upgrade_on_stale_version(monkeypatch, tmp_path):
     real_tmp = tempfile.NamedTemporaryFile
     _body = b"#!/bin/bash\nexit 0\n"
     import hashlib
-    # 信任链：pull worker 自升级现在必须带 sha256 钉（fail-closed）。
+    # 信任链：配置了 sha256 钉时必须匹配（未配置时 HTTPS 下载即可执行）。
     monkeypatch.setenv("GRAPE_PULL_WORKER_SHA256", hashlib.sha256(_body).hexdigest())
     monkeypatch.setattr(urllib.request, "urlopen",
                         lambda url, timeout=None, context=None: _Resp(_body))

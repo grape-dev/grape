@@ -4134,8 +4134,6 @@ def main():
                             "provider config/adapter unavailable on worker", _worker_name,
                             trace_id=_trace_id)
                         continue
-                    _hb = asyncio.create_task(
-                        _probe_heartbeat(job_id, _worker_name, _trace_id))
                     # A13：一次 Worker job 执行 = 一条 span（父上下文来自 claim 回写的
                     # payload traceparent）+ Pyroscope 低基数标签（provider_id/job_type）；
                     # 未配置 OTel/Pyroscope 时两者都是零开销 no-op。

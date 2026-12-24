@@ -45,12 +45,16 @@ def _block(reason: str, detail: str = "") -> ClaimBlock:
     return ClaimBlock(False, reason, detail)
 
 
+def _empty_probe_state(read_error: bool = False) -> dict:
+    return {"probe_status": "", "credential_id": 0, "installed": False,
+            "healthy": None, "backend_status": "", "worker_version": "",
+            "circuit_open_until": "", "circuit_half_open": 0,
+            "row_found": False, "read_error": read_error}
+
+
 def _runtime_probe_state(cursor, runtime_id: int) -> dict:
     """一次取回引擎判定所需字段（缺列的老库按缺省值降级，不抛异常）。"""
-    out = {"probe_status": "", "credential_id": 0, "installed": False,
-           "healthy": None, "backend_status": "", "worker_version": "",
-           "circuit_open_until": "", "circuit_half_open": 0,
-           "row_found": False, "read_error": False}
+    out = _empty_probe_state()
     try:
         row = cursor.execute(
             "SELECT probe_status, credential_id, installed, healthy, "
@@ -88,6 +92,60 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
     return out
 
 
+def runtime_probe_states(cursor, runtime_ids) -> dict:
+    """批量取多个引擎的判定状态（两条查询覆盖全部候选，不逐候选往返）。"""
+    ids = [int(x) for x in (runtime_ids or []) if int(x or 0) > 0]
+    if not ids:
+        return {}
+    out = {rid: _empty_probe_state() for rid in ids}
+    marks = ",".join("?" * len(ids))
+    try:
+        rows = cursor.execute(
+            "SELECT id, probe_status, credential_id, installed, healthy, "
+            "COALESCE(backend_status,''), worker_version "
+            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
+    except Exception:
+        try:
+            rows = cursor.execute(
+                "SELECT id, probe_status, credential_id, installed, healthy "
+                f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
+        except Exception:
+            for st in out.values():
+                st["read_error"] = True
+            return out
+    for row in rows or []:
+        try:
+            rid = int(row[0])
+        except (TypeError, ValueError):
+            continue
+        st = out.get(rid)
+        if st is None:
+            continue
+        st["row_found"] = True
+        st.update(probe_status=(row[1] or ""), credential_id=(row[2] or 0),
+                  installed=bool(row[3]), healthy=bool(row[4]))
+        if len(row) > 5:
+            st["backend_status"] = row[5] or ""
+        if len(row) > 6:
+            st["worker_version"] = row[6] or ""
+    try:
+        crows = cursor.execute(
+            "SELECT id, COALESCE(circuit_open_until,''), COALESCE(circuit_half_open,0) "
+            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
+    except Exception:
+        crows = []
+    for crow in crows or []:
+        st = out.get(int(crow[0] or 0))
+        if st is None:
+            continue
+        st["circuit_open_until"] = crow[1] or ""
+        try:
+            st["circuit_half_open"] = int(crow[2] or 0)
+        except (TypeError, ValueError):
+            st["circuit_half_open"] = 0
+    return out
+
+
 def half_open_probe_pending(state: dict, now: float | None = None) -> bool:
     """后端处于熔断态但冷却已过且半开占位为空 → 本次可放行一次半开试探。"""
     from src.domains.runtime.engine.backend_health import (
@@ -112,12 +170,15 @@ def half_open_probe_pending(state: dict, now: float | None = None) -> bool:
 def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                        include_worker: bool = True,
                        check_executor: bool = True,
-                       check_capacity: bool = True) -> ClaimBlock:
+                       check_capacity: bool = True,
+                       state: dict | None = None,
+                       capacity_cache: dict | None = None) -> ClaimBlock:
     """引擎级判定：后端可用性（含 half-open）→ session 闸 → 执行器 → 容量。
 
-    Lock contract：调用方已持有 db_lock（或只读游标）。
+    Lock contract：调用方已持有 db_lock（或只读游标）。候选择引擎时调用方可
+    传入已批量取回的 ``state`` 与单次判定内共享的 ``capacity_cache``。
     """
-    state = _runtime_probe_state(cursor, runtime_id)
+    state = state if state is not None else _runtime_probe_state(cursor, runtime_id)
     if state.get("read_error"):
         log.warning(f"claim gate: runtime state read failed for {runtime_id}; fail-closed")
         return _block("runtime_read_error",
@@ -175,7 +236,8 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
     if check_capacity:
         try:
             from src.domains.runtime.engine.service import _engine_claim_capacity_state
-            _cap_blocked, _cap_detail, _pid = _engine_claim_capacity_state(cursor, runtime_id)
+            _cap_blocked, _cap_detail, _pid = _engine_claim_capacity_state(
+                cursor, runtime_id, capacity_cache=capacity_cache)
             if _cap_blocked:
                 return _block("sandbox_capacity", detail=_cap_detail or "")
         except Exception as _ce:  # noqa: BLE001 - 容量判定 fail-open（既有口径）

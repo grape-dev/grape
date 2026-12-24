@@ -1057,4 +1057,3 @@ class TestExitKillConvergence:
         assert sdk._closed is True
         assert states == []
         assert ledger_calls == []
-

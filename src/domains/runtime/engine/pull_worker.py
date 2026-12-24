@@ -120,17 +120,14 @@ def _maybe_self_upgrade(client: RuntimeClient, latest: str) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
             f.write(content)
             path = f.name
-        # 信任链 2/2：sha256 钉住安装脚本；未提供也拒绝执行（fail-closed）。
+        # 信任链 2/2：配置了 sha256 钉就强制匹配，未配置时依赖 HTTPS 传输校验。
         expected = expected_sha256("GRAPE_PULL_WORKER_SHA256")
-        if not expected:
-            _refuse_upgrade("sha256_missing",
-                            {"url": url, "env": "GRAPE_PULL_WORKER_SHA256"}, path)
-            return
-        matched, actual = verify_sha256_file(path, expected)
-        if not matched:
-            _refuse_upgrade("sha256_mismatch",
-                            {"url": url, "expected": expected, "actual": actual}, path)
-            return
+        if expected:
+            matched, actual = verify_sha256_file(path, expected)
+            if not matched:
+                _refuse_upgrade("sha256_mismatch",
+                                {"url": url, "expected": expected, "actual": actual}, path)
+                return
         os.chmod(path, 0o700)
         subprocess.Popen(_upgrade_launch_cmd(path, client),
                          start_new_session=True,

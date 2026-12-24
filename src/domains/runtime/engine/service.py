@@ -5417,6 +5417,15 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
             (runtime_id, tag))
         row = c.fetchone()
         _broadcast_enabled = _runtime_broadcast_enabled(c, runtime_id)
+        _half_open_probe = False
+        if row:
+            try:
+                from src.domains.runtime.engine.claim_gate import (
+                    _runtime_probe_state, half_open_probe_pending)
+                _half_open_probe = half_open_probe_pending(
+                    _runtime_probe_state(c, runtime_id))
+            except Exception as _pe:  # noqa: BLE001 - 读失败按非探测（保持阻断）
+                log.debug(f"claim_by_tag: half-open probe check skipped for {runtime_id}: {_pe}")
     if not row:
         return None
     scope = row[1] or "global"
@@ -5452,19 +5461,9 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     _explicit_only = not _broadcast_enabled
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
             "repos": tuple(_repos), "has_event_type": _has_event_type, "candidates": None,
-            "half_open_probe": False}
+            "half_open_probe": bool(_half_open_probe)}
     if expected_task_id is not None:
         return plan
-    # 冷却已过的半开试探要在锁外的健康分闸前就知道；判定放在本函数已有的只读
-    # 快照里做一次，既保持「健康闸不进锁」的纪律，又不拿熔断期的 healthy=0 二次拒绝。
-    try:
-        from src.domains.runtime.engine.claim_gate import (
-            _runtime_probe_state, half_open_probe_pending)
-        with _rt_read_ctx() as _pc:
-            plan["half_open_probe"] = half_open_probe_pending(
-                _runtime_probe_state(_pc, runtime_id))
-    except Exception as _pe:  # noqa: BLE001 - 读失败按非探测（保持阻断）
-        log.debug(f"claim_by_tag: half-open probe check skipped for {runtime_id}: {_pe}")
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
     _ph = "" if (allow_queue or not plan["has_event_type"]) else (
         f" AND COALESCE(t.event_type,'') <> '{_PET}'")

@@ -1,6 +1,6 @@
-# Issue #7754 / PR #4478 待定数值登记（B2 `<undecided>` 清单）
+# 待定数值登记（`<undecided>` 清单）
 
-本文件是 B2 规则要求的**可追溯登记面**：下列数值目前只由「默认值 + env 可配」承载，
+本文件是数值决策的**可追溯登记面**：下列数值目前只由「默认值 + env 可配」承载，
 **默认值尚未通过五源闸门**（a 明确业务要求 / b 标准或厂商文档 / c 项目内既有同口径常量 /
 d 实测数据 / e 四源未命中）。e 类一律以 `<undecided: 需要何种测量>` 占位，测量完成后再固化。
 
@@ -26,7 +26,7 @@ d 实测数据 / e 四源未命中）。e 类一律以 `<undecided: 需要何种
 | `TEMPLATE_DELETE_CHUNK` | 500 | 分块大小对批量删除耗时的影响 | 按 100/500/900 分块对照删除 1k/10k 模板的耗时与锁持有时间 | 待指派（平台/运维） |
 | `SCAN_WAIT_BACKOFF_FIRST_SEC / SCAN_WAIT_BACKOFF_MAX_SEC` | 0.2 / 1.6 | Worker 回执 p95 与 DB 轮询成本 | 回执时延分布 × 轮询频次成本，取不放大 DB 压力的退避 | 待指派（平台/运维） |
 | `PROBE_PROVIDER_MAX_CONCURRENCY` | 2 | 平台侧探活并发与 429 误伤率 | Provider 级并发探活压测：并发 1/2/4 下的成功率与 429 比例 | 待指派（平台/运维） |
-| `WORKER_SYNC_REPLY_WAIT_SEC` | 5s（下限 0；admin 内部入口显式 0） | Worker 回执 p95 与前端可接受空白时长 | 5s 是「settings 已发布契约成功路径必须返回真实结果」的业务下界（a 类）；<undecided: 需回执 p95 实测> 后才能调小/调大。admin scan/kill 显式 0 = 入队即返回（A4/<200ms，a 类） | 待指派（平台/运维） |
+| `WORKER_SYNC_REPLY_WAIT_SEC` | 5s（下限 0；admin 内部入口显式 0） | Worker 回执 p95 与前端可接受空白时长 | 5s 是「settings 已发布契约成功路径必须返回真实结果」的业务下界（a 类）；<undecided: 需回执 p95 实测> 后才能调小/调大。admin scan/kill 显式 0 = 入队即返回（管理台入口 <200ms，a 类） | 待指派（平台/运维） |
 | `CLOUD_SANDBOX_DESYNC_GRACE_S` | 120s | 收尾两跳（杀箱→killed→complete）间隔 p95 | 生产收尾链路时距分布 | 待指派（平台/运维） |
 | `DEVBOX_MINT_LOCK_TTL_SEC / DEVBOX_MINT_LOCK_WAIT_SEC` | 180s / 45s | 签发端到端耗时与竞争等待分布 | 含回收旧凭据的签发耗时分布 + 并发签发排队分布 | 待指派（平台/运维） |
 | `PROBE_EVENT_RETENTION_DAYS / SCAN_JOB_RETENTION_DAYS` | 30 天（来源 a：§10.22.7） | 台账行增长速率/月与可回溯天数 | 来源为明确业务要求，仅需实测校验存储增长是否可承受 | 待指派（平台/运维） |

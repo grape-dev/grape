@@ -184,4 +184,3 @@ def test_pending_recheck_survives_parse_and_completed_filter():
     info = failure_info_for_status("completed", raw)
     assert info.get("pending_recheck") is True, info
     assert "message" not in info, info
-

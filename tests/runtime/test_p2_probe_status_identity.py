@@ -70,4 +70,3 @@ def test_other_credential_403_and_owner_200():
 def test_legacy_claimed_by_compat():
     _job("p2s-legacy", 0, "p2s-b")
     assert _post(CRED_B, "p2s-b", "p2s-legacy", "p2s-legacy-box").status_code == 200
-

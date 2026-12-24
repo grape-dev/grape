@@ -563,11 +563,30 @@ def _first_claimable_engine(cursor, rows):
     =unavailable（熔断未到期）、session 通道熔断或 provider 容量满的引擎钉给任务，
     而 claim 侧必然拒领 → 任务卡死到 stale。这里按 claim 的同一 helper 过滤。
     """
-    from src.domains.runtime.engine.claim_gate import engine_claim_block
+    from src.domains.runtime.engine.claim_gate import engine_claim_block, runtime_probe_states
     from src.kernel.config import log
-    for row in rows or []:
+    _rows = list(rows or [])
+    _ids = []
+    for row in _rows:
         try:
-            block = engine_claim_block(cursor, int(row[0]), include_worker=False)
+            _ids.append(int(row[0]))
+        except (TypeError, ValueError):
+            continue
+    try:
+        _states = runtime_probe_states(cursor, _ids)
+    except Exception as e:  # noqa: BLE001 - 批量预取失败回落候选内单读
+        log.debug(f"[redispatch] batch engine state prefetch failed: {e}")
+        _states = {}
+    _cap_cache: dict = {}
+    for row in _rows:
+        try:
+            _rid = int(row[0])
+        except (TypeError, ValueError):
+            continue
+        try:
+            block = engine_claim_block(
+                cursor, _rid, include_worker=False, state=_states.get(_rid),
+                capacity_cache=_cap_cache)
         except Exception as e:  # noqa: BLE001 - 单候选判定异常跳过，不影响其它候选
             log.debug(f"[redispatch] engine gate check failed for {row[0]}: {e}")
             continue
