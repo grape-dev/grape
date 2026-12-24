@@ -65,6 +65,10 @@ RUN chmod +x /usr/local/bin/install-android-toolchain.sh \
        else \
          echo "warning: android toolchain not installed (GRAPE_PROCESS=${GRAPE_PROCESS} INSTALL_ANDROID_TOOLCHAIN=${INSTALL_ANDROID_TOOLCHAIN})"; \
        fi
+# Issue #6568：把稳定 JDK 17 路径暴露给会话（arch 由 TARGETARCH 展开）；
+# worker 镜像内 JDK 由上方 GRAPE_PROCESS 开关安装（openjdk-17-jdk-headless）。
+ARG TARGETARCH
+ENV GRAPE_JDK_CANDIDATE=/usr/lib/jvm/java-17-openjdk-${TARGETARCH:-amd64}
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能

@@ -1407,6 +1407,76 @@ if [ "$ROOT_MODE" = "1" ]; then
   fi
 fi
 
+# ===== 5.65 JDK 17 供给与可用 JDK 清单（Issue #6568：target=17 mvn 门禁）=====
+# 运行时默认 JDK 11，target=17 工程 mvn 报 invalid target release: 17。供给策略：
+#   - root：探测 /usr/lib/jvm 无 JDK 17 时 best-effort 装 openjdk-17-jdk-headless
+#     （失败仅告警，安装器不因 JDK 缺失失败——与 bwrap/sshpass 同口径）；
+#   - 非 root：只探测不安装，给出手动命令；
+#   - 终态把本机可用 JDK 落清单文件 $CFG_DIR/jdk-versions（每行 <major> <路径>，
+#     版本升序），供会话/平台在门禁前查询与 export JAVA_HOME 切换。
+JDK_LIST_FILE="$CFG_DIR/jdk-versions"
+_jdk_version_of() {
+  # 目录名 java-<major>-openjdk[-arch] -> major；jre-1.8.0-... 等旧形态不可做
+  # JAVA_HOME 主版本锚点，按未解析处理
+  _jd="$(basename "$1" 2>/dev/null || true)"
+  case "$_jd" in
+    java-*-*-*) printf '%s\n' "$_jd" | cut -d- -f2 ;;  # java-17-openjdk-amd64
+    java-*)     printf '%s\n' "$_jd" | cut -d- -f2 ;;  # java-21-openjdk（省 arch）
+    *)          return 1 ;;
+  esac
+}
+write_jdk_list() {
+  : > "$JDK_LIST_FILE" 2>/dev/null || { log "Warning: cannot write $JDK_LIST_FILE"; return 0; }
+  if [ -d /usr/lib/jvm ]; then
+    for _jdir in /usr/lib/jvm/*; do
+      [ -d "$_jdir" ] || continue
+      _jver="$(_jdk_version_of "$_jdir" 2>/dev/null || true)" || continue
+      case "$_jver" in ''|*[!0-9]*) continue ;; esac
+      printf '%s %s\n' "$_jver" "$_jdir" >> "$JDK_LIST_FILE"
+    done
+  fi
+  sort -n -o "$JDK_LIST_FILE" "$JDK_LIST_FILE" 2>/dev/null || true
+  _n="$(grep -c . "$JDK_LIST_FILE" 2>/dev/null || echo 0)"
+  if [ "$_n" -gt 0 ]; then
+    log "JDK inventory written to $JDK_LIST_FILE ($_n entries): $(tr '\n' ';' < "$JDK_LIST_FILE")"
+  else
+    log "Warning: no JDK found under /usr/lib/jvm; target>=17 mvn builds will fail with 'invalid target release' -- install openjdk-17-jdk-headless and re-run (Issue #6568)"
+  fi
+}
+install_jdk17() {
+  if [ -d /usr/lib/jvm ] && ls -d /usr/lib/jvm/java-17-* >/dev/null 2>&1; then
+    log "JDK 17 already present ($(ls -d /usr/lib/jvm/java-17-* 2>/dev/null | head -1))"
+    return 0
+  fi
+  if [ "$ROOT_MODE" = "1" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      log "Installing openjdk-17-jdk-headless (Issue #6568: JDK17 coexists with default JDK11)..."
+      if apt-get install -y -qq openjdk-17-jdk-headless >/dev/null 2>&1; then
+        log "JDK 17 installed ($(ls -d /usr/lib/jvm/java-17-* 2>/dev/null | head -1))"
+        return 0
+      fi
+      log "Warning: apt openjdk-17 install failed (worker continues without JDK 17)"
+    elif command -v yum >/dev/null 2>&1; then
+      log "Installing java-17-openjdk-headless (yum, Issue #6568)..."
+      if yum install -y -q java-17-openjdk-headless >/dev/null 2>&1; then
+        log "JDK 17 installed ($(ls -d /usr/lib/jvm/java-17-* 2>/dev/null | head -1))"
+        return 0
+      fi
+      log "Warning: yum java-17 install failed (worker continues without JDK 17)"
+    else
+      log "Warning: neither apt nor yum found, cannot auto-install JDK 17"
+    fi
+  else
+    log "Hint: JDK 17 not found on this host (needed by target=17 mvn builds). Install as root, then re-run:"
+    log "  sudo apt-get install -y openjdk-17-jdk-headless"
+    log "  (without JDK 17 the worker still runs; only target>=17 mvn gate fails)"
+  fi
+  return 0
+}
+install_jdk17
+write_jdk_list
+unset _jdir _jver _jd
+
 
 # ===== 5.8 codearts 目录信任预配置（Issue #471 C2）=====
 # codearts CLI 的 folder-trust 闸门在无 TTY（systemd/nohup）环境下对未信任

@@ -15,6 +15,15 @@ ENV_MAVEN_SEED_DEPS = "GRAPE_MAVEN_SEED_DEPS"
 ENV_MAVEN_READONLY = "GRAPE_MAVEN_REPO_READONLY"
 ENV_MAVEN_READONLY_REASON = "GRAPE_MAVEN_REPO_READONLY_REASON"
 
+# Issue #6568：JDK 候选探测与 JAVA_HOME 切换支持。
+ENV_JAVA_HOME = "JAVA_HOME"
+ENV_JDK_CANDIDATES = "GRAPE_JAVA_HOME_CANDIDATES"
+ENV_JDK17_HOME = "GRAPE_JDK17_HOME"
+
+# /usr/lib/jvm 是 Debian 系 openjdk 打包的规范安装根（java-17-openjdk-amd64/
+# java-11-openjdk-arm64 等）；单测以模块属性替换注入假根。
+JVM_ROOT = "/usr/lib/jvm"
+
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
 
@@ -179,18 +188,99 @@ def preseed_maven_repo(env: dict, workdir: str, *,
     return out
 
 
+def detect_jdk_candidates(jvm_root: str | None = None) -> list[tuple[int, str]]:
+    """扫描 JVM 安装根（默认 /usr/lib/jvm），按目录名解析 JDK 主版本，升序返回。
+
+    目录命名约定为 ``java-<major>-openjdk-<arch>``（Debian 系 openjdk 打包规范，
+    也覆盖 ``java-21-openjdk`` 这类省 arch 的形态）。无法解析出主版本序数的
+    目录（``jvm``/``jre-1.8.0-...``/杂项）一律忽略，探测失败视为无候选。
+
+    返回 ``[(major, java_home_path), ...]``；同一版本只保留字典序首个目录
+    （Debian 打包下同版本多目录属残留态，取其一即可供 JAVA_HOME 使用）。
+    """
+    root = jvm_root or JVM_ROOT
+    if not root or not os.path.isdir(root):
+        return []
+    found: list[tuple[int, str]] = []
+    seen_versions: set[int] = set()
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        parts = name.split("-")
+        if len(parts) < 2 or parts[0] != "java":
+            continue
+        try:
+            major = int(parts[1])
+        except ValueError:
+            continue
+        if major in seen_versions:
+            continue
+        seen_versions.add(major)
+        found.append((major, path))
+    return found
+
+
+def inject_jdk_env(env: dict, workdir: str) -> dict:
+    """Issue #6568：为 Maven 项目会话注入可用 JDK 候选清单（不切默认）。
+
+    - ``GRAPE_JAVA_HOME_CANDIDATES``：``os.pathsep`` 连接的候选路径，高版本在前
+      （17 优先于 11），供会话在门禁前选择正确版本；
+    - ``GRAPE_JDK17_HOME``：17 的 JAVA_HOME（存在时），``export JAVA_HOME=<它>``
+      即可让 target=17 工程通过 mvn 编译/测试门禁；
+    - 会话已显式设置 ``JAVA_HOME`` 时尊重既有选择：不注入候选键、不改写
+      ``JAVA_HOME``（``respected_java_home`` 回显，向后兼容硬约束）；
+    - 非 Maven 项目 / 无候选 / 空 workdir 零副作用。
+
+    Returns: ``{"applicable", "jdk17_home", "candidates", "respected_java_home"}``。
+    """
+    env = env if isinstance(env, dict) else {}
+    out = {"applicable": False, "jdk17_home": "", "candidates": [],
+           "respected_java_home": ""}
+    if not workdir or not is_maven_project(workdir):
+        return out
+    out["applicable"] = True
+    explicit = (env.get(ENV_JAVA_HOME) or "").strip()
+    if explicit:
+        out["respected_java_home"] = explicit
+        return out
+    cands = detect_jdk_candidates()
+    out["candidates"] = [p for _, p in cands]
+    if not cands:
+        return out
+    # 高版本在前（17 优先于 11）：门禁场景需要的通常是不低于默认的新版本
+    ordered = sorted(cands, key=lambda c: -c[0])
+    env[ENV_JDK_CANDIDATES] = os.pathsep.join(p for _, p in ordered)
+    for major, path in ordered:
+        if major == 17:
+            env[ENV_JDK17_HOME] = path
+            out["jdk17_home"] = path
+            break
+    return out
+
+
 def maybe_inject_maven_env(env: dict, workdir: str, *,
                            seed_home: str | None = None,
                            deps=None) -> dict:
+    """按需为 Maven 项目注入 workspace 缓存并预热；非 Maven 项目零副作用。
+
+    Returns: ``{"applicable", "repo_local", "user_home", "preseed", "readonly",
+    "jdk17_home", "jdk_candidates", "jdk_java_home_respected"}``。
+    """
     out = {"applicable": False, "repo_local": "", "user_home": "",
-           "preseed": {}, "readonly": False}
+           "preseed": {}, "readonly": False,
+           "jdk17_home": "", "jdk_candidates": [], "jdk_java_home_respected": ""}
     if not workdir or not is_maven_project(workdir):
         return out
     inject_maven_workspace_env(env, workdir)
+    _jdk = inject_jdk_env(env, workdir)
     out["applicable"] = True
     out["repo_local"] = (env.get(ENV_MAVEN_REPO_LOCAL) or "").strip()
     out["user_home"] = (env.get(ENV_MAVEN_USER_HOME) or "").strip()
     out["readonly"] = (env.get(ENV_MAVEN_READONLY) == "true")
+    out["jdk17_home"] = _jdk.get("jdk17_home") or ""
+    out["jdk_candidates"] = _jdk.get("candidates") or []
+    out["jdk_java_home_respected"] = _jdk.get("respected_java_home") or ""
     if not out["readonly"]:
         out["preseed"] = preseed_maven_repo(env, workdir, seed_home=seed_home, deps=deps)
     return out

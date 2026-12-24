@@ -5265,6 +5265,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #5176：Maven 本地仓库/wrapper home 落会话工作区（可写、跨命令复用），
     # 并从种子缓存预热常用依赖（如 h2）；非 Maven 项目零副作用。
+    # Issue #6568：JDK 候选清单一并注入（GRAPE_JAVA_HOME_CANDIDATES / GRAPE_JDK17_HOME），
+    # 显式 JAVA_HOME 不被覆盖；无 17 候选时提示会话自行提供。
     try:
         from src.domains.runtime.engine.workspace_cache_env import maybe_inject_maven_env
         _mvn = maybe_inject_maven_env(env, cwd)
@@ -5272,6 +5274,14 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.info(f"task {tid}: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"task {tid}: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"task {tid}: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
     # Issue #7358：原生二进制缓存按架构分目录，并清理与主机架构不符的存量分发副本。
