@@ -4062,7 +4062,8 @@ _ANY_QUERIES: dict[str, str] = {
         " WHERE status != 'revoked' AND last_seen_at IS NOT NULL AND last_seen_at != ''"),
     "runtime_credential_set_device_state": (
         "UPDATE runtime_credentials SET device_state=?, device_state_at=?"
-        " WHERE id=? AND COALESCE(device_state, 'active')=? AND last_seen_at=?"),
+        " WHERE id=? AND COALESCE(device_state, 'active')=? AND last_seen_at=?"
+        " AND status != 'revoked'"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
     # [架构守护 3.0 · #4348 A11] mgmt 审计旧值取数收敛为 runtime 具名查询，
