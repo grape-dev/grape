@@ -2452,6 +2452,30 @@ function shortRepo(rk) {
   const i = s.indexOf(':')
   return i >= 0 ? s.slice(i + 1) : s
 }
+function vcsIssueUrl(repoKey, issueRef, webUrl) {
+  const num = String(issueRef || '').replace(/^#/, '')
+  if (!num) return ''
+  const rk = String(repoKey || '')
+  const ci = rk.indexOf(':')
+  const prov = ci > 0 ? rk.slice(0, ci) : 'gitcode'
+  const repoPath = (ci > 0 ? rk.slice(ci + 1) : rk).replace(/^\/+/, '')
+  if (!repoPath) return ''
+  if (webUrl) {
+    const dialect =
+      typeof window.platformDialect === 'function' ? window.platformDialect(prov) : ''
+    const segment = dialect === 'gitlab' ? '/-/issues/' : '/issues/'
+    return String(webUrl).replace(/\/+$/, '') + segment + num
+  }
+  if (typeof window.platformVcsUrl === 'function') {
+    const url = window.platformVcsUrl(prov, repoPath, '/issues/' + num)
+    if (url) return url
+  }
+  if (typeof window.platformRepoUrl === 'function') {
+    const base = window.platformRepoUrl(prov, repoPath)
+    if (base) return base + '/issues/' + num
+  }
+  return ''
+}
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
 }
@@ -3702,9 +3726,7 @@ function totalDurStr(iss) {
   return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm'
 }
 function issueUrl(iss) {
-  const num = (iss.issueId || '').replace(/^#/, '')
-  const repoPath = shortRepo(iss.repoKey || '')
-  return repoPath && num ? 'https://gitcode.com/' + repoPath + '/issues/' + num : ''
+  return vcsIssueUrl(iss.repoKey || '', iss.issueId || '', iss.web_url || '')
 }
 function engineWithIp(engine) {
   if (!engine) return '-'
@@ -4010,10 +4032,7 @@ function eventActions(e) {
     (e.target || {}).device_id ||
     (String(e.dim_key || '').indexOf('runtime:') === 0 ? String(e.dim_key).slice(8) : '')
   const num = String(e.issue_id || '').replace(/^#/, '')
-  const path = String(e.repo_key || '')
-    .split(':')
-    .pop()
-  const url = path && num ? 'https://gitcode.com/' + path + '/issues/' + num : ''
+  const url = vcsIssueUrl(e.repo_key || '', num, e.web_url || '')
   const btns = []
   steps.forEach(function (s) {
     if (s === 'timeline' && tid)

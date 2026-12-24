@@ -52,16 +52,17 @@ def _descriptors_from_tables() -> "list[dict] | None":
             continue
         host = str(getattr(r, "host", "") or "")
         pat_url = str(getattr(r, "pat_create_url", "") or "")
+        scheme = platform_scheme_from_endpoints(
+            str(getattr(r, "api_base", "") or ""),
+            str(getattr(r, "download_base", "") or ""),
+        )
         if not pat_url and host:
-            pat_url = f"https://{host}{_DEFAULT_PAT_PATH}"
+            pat_url = f"{scheme}://{host}{_DEFAULT_PAT_PATH}"
         out.append({
             "provider": provider,
             "name": str(getattr(r, "name", "") or provider),
             "host": host,
-            "scheme": platform_scheme_from_endpoints(
-                str(getattr(r, "api_base", "") or ""),
-                str(getattr(r, "download_base", "") or ""),
-            ),
+            "scheme": scheme,
             "dialect": str(getattr(r, "dialect", "") or ""),
             "brand_color": str(getattr(r, "brand_color", "") or ""),
             "pat_create_url": pat_url,
@@ -84,7 +85,8 @@ def _descriptors_from_cards() -> "list[dict]":
             "scheme": card.scheme,
             "dialect": card.dialect,
             "brand_color": card.brand_color,
-            "pat_create_url": f"https://{card.host}{_DEFAULT_PAT_PATH}",
+            "pat_create_url": card.pat_create_url or (
+                f"{card.scheme}://{card.host}{_DEFAULT_PAT_PATH}"),
         })
     return out
 

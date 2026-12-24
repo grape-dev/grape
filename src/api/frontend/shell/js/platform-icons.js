@@ -78,7 +78,9 @@
 
   window.platformScheme = function (provider) {
     var entry = catalogEntry(provider);
-    return entry.scheme === 'http' || entry.scheme === 'https' ? entry.scheme : 'https';
+    if (entry.scheme === 'http' || entry.scheme === 'https') return entry.scheme;
+    var key = ALIAS[provider] || provider;
+    return HOSTS[key] ? 'https' : '';
   };
 
   window.platformDialect = function (provider) {
@@ -90,9 +92,10 @@
 
   window.platformRepoUrl = function (provider, repoPath) {
     var host = window.platformHost(provider);
+    var scheme = window.platformScheme(provider);
     var path = String(repoPath || '').replace(/^\/+/, '');
-    if (!host || !path) return '';
-    return window.platformScheme(provider) + '://' + host + '/' + path;
+    if (!host || !scheme || !path) return '';
+    return scheme + '://' + host + '/' + path;
   };
 
   window.platformVcsUrl = function (provider, repoPath, path) {
