@@ -2,7 +2,7 @@
 
 ## 切片
 1. **切片 1（红→绿）**：新增 `scripts/go_toolchain_probe.py`，解析 `go.mod` 的 `go` 指令与 `go version` 输出，版本低时输出「期望 / 实际 / 处置建议」，任何分支 `exit 0`。
-2. **切片 2**：`scripts/start-worker.sh` 在 `exec` 前调用探测并写 worker 日志（`|| true`，不阻断）；PATH 显式把 `/usr/local/go/bin` 插到系统 PATH 之前、venv/local 之后；`scripts/install-worker.sh` 生成的 systemd unit 与启动脚本同样覆盖 PATH 与探测；探测以任务工作区根目录为目标，扫描其中已检出的 `go.mod`。
+2. **切片 2**：`scripts/start-worker.sh` 在 `exec` 前调用探测并写 worker 日志（`|| true`，不阻断）；PATH 显式把 `/usr/local/go/bin` 插到系统 PATH 之前、venv/local 之后；`scripts/install-worker.sh` 生成的 systemd unit 与启动脚本、`deploy/systemd/grape-worker-server.service` 与 `scripts/grape-systemd-run.sh` 同样覆盖 PATH 与探测；探测以任务工作区根目录为目标，不限层数扫描其中已检出的 `go.mod`（跳过 .git/vendor/.venv 等目录，上限 200 个模块）。
 3. **切片 3**：`deploy/Dockerfile` 新增独立 `go-toolchain` 构建阶段：下载官方 tarball、sha256 校验、解到 `/usr/local/go`、`GOTOOLCHAIN=local` 下 best-effort 预热固定版本模块缓存；运行镜像 `COPY --from` 带入工具链与缓存，`ENV` 设 PATH 优先级、`GOTOOLCHAIN=auto`、`GOPROXY`、`GOMODCACHE`。
 
 ## 设计要点

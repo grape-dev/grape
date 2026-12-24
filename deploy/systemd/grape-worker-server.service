@@ -40,6 +40,7 @@ MemoryMax=8G
 #   （单一实现 scripts/codearts_cli_data_provision.sh）。`-` 前缀：第三方文件改写失败只
 #   留日志，不得阻断 worker 启动。
 ExecStartPre=-/opt/grape/scripts/codearts_cli_data_provision.sh
+ExecStartPre=-/bin/sh -c '/opt/grape/.venv/bin/python /opt/grape/scripts/go_toolchain_probe.py --dir "$${DEVOPS_WORKSPACE_DIR:-/root/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
 ExecStart=/opt/grape/.venv/bin/python /opt/grape/scripts/start-worker.py
 # 停机：先标记 draining + 等待排空（≥5s），systemd 随后才 SIGTERM uvicorn。
 ExecStop=/opt/grape/deploy/systemd/grape-worker-drain.sh

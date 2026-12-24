@@ -1624,7 +1624,7 @@ RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\${DEVOPS_WORKSPACE_DIR:-/root/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
+ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\$\${DEVOPS_WORKSPACE_DIR:-/root/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。

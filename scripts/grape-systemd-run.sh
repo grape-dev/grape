@@ -196,6 +196,10 @@ if [ "$role" = "worker" ]; then
     else
       echo "[grape-systemd-run] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning" >&2
     fi
+    _go_probe="$REPO_ROOT/scripts/go_toolchain_probe.py"
+    if [ -f "$_go_probe" ]; then
+      "$PY" "$_go_probe" --dir "${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}" 2>&1 | sed 's/^/[go-probe] /' || true
+    fi
     exec "$PY" "$REPO_ROOT/scripts/start-worker.py"
 fi
 exec "$PY" -m uvicorn "${module}:app" --host 0.0.0.0 --port "$port" --log-level info
