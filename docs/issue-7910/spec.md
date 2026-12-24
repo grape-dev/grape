@@ -1,6 +1,6 @@
 # Issue #7910 — 自建/私域 GitLab 外链与子组仓库路由修复
 
-Target Branch: arch-weekly-11-yaw
+Target Branch: dev
 
 ## Objective
 自建/私域 GitLab 实例（自定义 provider、私网 http、GitLab 子组多级命名空间）完整可用：仓库外链按平台卡 scheme/host 正确派生；子组仓库工作台与仓库级 HTTP 接口正常访问；出站仓库身份校验使用真实 provider。
