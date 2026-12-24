@@ -719,23 +719,85 @@ def test_status_binding_scan_failure_fails_closed(env, monkeypatch):
     assert "candidate_scan_failed" in status["alerts"]
     assert sync.enforce_gate(status)["ok"] is False
 
-def test_batch_repo_key_resolution_queries_once_per_scope_family(env):
-    _, sync, monkeypatch = env
+def test_batch_repo_key_resolution_queries_once_per_scope_family(env, monkeypatch):
+    import contextlib
+
+    from src.kernel import db_registry
+
+    _, sync, _ = env
     calls = []
 
-    def fake_mgmt(sql, params=()):
-        calls.append((sql, params))
-        if "JOIN organization" in sql:
-            return [("github:acme/personal", "personal", "org-p")]
-        return [("gitcode:acme/R", "R", "org-t")]
+    class _Cursor:
+        def execute(self, sql, params=()):
+            self._sql = " ".join(sql.split())
+            calls.append((self._sql, tuple(params or ())))
+            return self
 
-    monkeypatch.setattr(sync, "_mgmt_rows", fake_mgmt)
+        def fetchall(self):
+            if "JOIN organization" in self._sql:
+                return [("github:acme/personal", "personal", "org-p")]
+            return [("gitcode:acme/R", "R", "org-t")]
+
+        def fetchone(self):
+            return None
+
+    @contextlib.contextmanager
+    def _cursor(domain):
+        assert domain == "mgmt"
+        yield _Cursor()
+
+    monkeypatch.setattr(db_registry, "uses_own_dsn", lambda _d: True)
+    monkeypatch.setattr(db_registry, "route_of", lambda _d: "domain")
+    monkeypatch.setattr(db_registry, "cursor", _cursor)
+
     scopes = ["org:org-t/repo:R", "org:org-t/repo:R",
               "org:org-p/repo:personal", "bad-scope"]
     out = sync._repo_keys_for_scopes(scopes)
     assert out == {"org:org-t/repo:R": "gitcode:acme/R",
                    "org:org-p/repo:personal": "github:acme/personal"}
     assert len(calls) == 2
+    assert calls[1][1] == ("personal", "org-p")
+
+
+def test_vcs_sync_mgmt_access_uses_mgmt_domain_connection(env, monkeypatch):
+    import contextlib
+
+    from src.kernel import db_registry
+
+    _, sync, _ = env
+    executed = []
+
+    class _Cursor:
+        def execute(self, sql, params=()):
+            self._sql = " ".join(sql.split())
+            executed.append(self._sql)
+            return self
+
+        def fetchall(self):
+            if self._sql.startswith("SELECT DISTINCT repo_key, user_id"):
+                return [("gitcode:acme/R", "u1")]
+            return []
+
+        def fetchone(self):
+            if self._sql.startswith("SELECT vcs_role, vcs_role_state, vcs_role_at"):
+                return ("developer", "ok", "2026-12-24T00:00:00Z")
+            return None
+
+    @contextlib.contextmanager
+    def _cursor(domain):
+        assert domain == "mgmt"
+        yield _Cursor()
+
+    monkeypatch.setattr(db_registry, "uses_own_dsn", lambda _d: True)
+    monkeypatch.setattr(db_registry, "route_of", lambda _d: "domain")
+    monkeypatch.setattr(db_registry, "cursor", _cursor)
+
+    assert sync.save_snapshot("u1", "gitcode:acme/R",
+                              {"state": "ok", "vcs_role": "developer"}) is True
+    assert sync.get_snapshot("u2", "gitcode:acme/R")["vcs_role"] == "developer"
+    assert [c["uid"] for c in sync.list_backfill_candidates()] == ["u1"]
+    assert any(sql.startswith("UPDATE user_repos") for sql in executed)
+    assert any(sql.startswith("SELECT vcs_role, vcs_role_state, vcs_role_at") for sql in executed)
 
 
 def test_org_bind_migrates_old_scope_authz_before_sync(env):

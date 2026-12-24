@@ -2521,6 +2521,27 @@ _ANY_QUERIES: dict[str, str] = {
     "user_repo_keys_by_username": (
         "SELECT ur.repo_key FROM user_repos ur JOIN grape_accounts ua ON ua.id = ur.user_id "
         "WHERE LOWER(ua.username)=LOWER(?) AND ur.is_join = 1"),
+    # VCS 角色同步（authz 域读写 user_repos 快照列与候选集）
+    "vcs_sync_snapshot_row": (
+        "SELECT vcs_role, vcs_role_state, vcs_role_at FROM user_repos"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_snapshot_update": (
+        "UPDATE user_repos SET vcs_role=?, vcs_role_state=?, vcs_role_at=?"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_backfill_pairs_user": (
+        "SELECT DISTINCT repo_key, user_id FROM user_repos"),
+    "vcs_sync_backfill_pairs_host": (
+        "SELECT repo_key, COALESCE(host_user_id,'') FROM managed_repos"),
+    "vcs_sync_repo_member_ids": (
+        "SELECT DISTINCT user_id FROM user_repos WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_repo_host_user": (
+        "SELECT DISTINCT COALESCE(host_user_id,'') FROM managed_repos"
+        " WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_user_repo_keys": "SELECT repo_key FROM user_repos WHERE user_id=?",
+    "vcs_sync_user_host_repo_keys": (
+        "SELECT repo_key FROM managed_repos WHERE host_user_id=?"),
+    "vcs_sync_user_repo_states": (
+        "SELECT user_id, repo_key, COALESCE(vcs_role_state,'') FROM user_repos"),
     # 场景 / 自动化任务（管理域表；runtime 的引擎绑定维护读）
     "active_scene_nodes": "SELECT id, nodes_json FROM devops_pipeline_scene WHERE is_active=1",
     # 场景节点按行号覆写（runtime 引擎绑定维护的写：recovery / engine_select）。
@@ -3799,6 +3820,50 @@ def repo_credential_targets_map(repo_keys) -> dict:
             ).fetchall() or []
         for r in rows:
             out[str(r[0])] = (str(r[1] or ""), str(r[2] or ""))
+    return out
+
+
+def repo_keys_by_org_scopes(pairs) -> dict:
+    """org 作用域 ``(org_id, repo_name)`` → ``managed_repos.repo_key`` 批量映射。
+
+    按分块 ``OR`` 条件一次取回；先按 ``managed_repos.org_id`` 精确匹配，剩余项再按
+    个人组织（``organization.is_personal=1``）匹配。未命中的组合不在返回字典里。
+    """
+    remaining = list(dict.fromkeys(
+        (str(org_id), str(repo_name))
+        for org_id, repo_name in (pairs or ()) if org_id and repo_name))
+    out: dict = {}
+    if not remaining:
+        return out
+    with _any_cursor() as c:
+        for personal in (False, True):
+            if not remaining:
+                break
+            matched: dict = {}
+            for start in range(0, len(remaining), 100):
+                chunk = remaining[start:start + 100]
+                if personal:
+                    clauses = " OR ".join("(m.repo_name=? AND o.id=?)" for _ in chunk)
+                    sql = ("SELECT m.repo_key, m.repo_name, o.id FROM managed_repos m"
+                           " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
+                           f" WHERE {clauses}")
+                else:
+                    clauses = " OR ".join(
+                        "(repo_name=? AND COALESCE(org_id,'')=?)" for _ in chunk)
+                    sql = ("SELECT repo_key, repo_name, COALESCE(org_id,'') FROM managed_repos"
+                           f" WHERE {clauses}")
+                params = tuple(x for org_id, repo_name in chunk for x in (repo_name, org_id))
+                for r in c.execute(sql, params).fetchall() or []:
+                    if r and r[0] and len(r) >= 3:
+                        matched.setdefault((str(r[2] or ""), str(r[1] or "")), str(r[0]))
+            still = []
+            for org_id, repo_name in remaining:
+                rk = matched.get((org_id, repo_name))
+                if rk:
+                    out[(org_id, repo_name)] = rk
+                else:
+                    still.append((org_id, repo_name))
+            remaining = still
     return out
 
 

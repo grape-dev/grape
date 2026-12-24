@@ -207,19 +207,13 @@ def apply_snapshot(uid, repo_key: str, snapshot: dict, *, scope: str | None = No
 
 def save_snapshot(uid, repo_key: str, snapshot: dict) -> bool:
     try:
-        from src.domains.mgmt.user import db as user_db
+        from src.domains.mgmt.public import exec_any
         rk = _canonical_repo_key(repo_key)
         uid_s = str(uid)
         state, _target = project_snapshot(snapshot or {})
         role = canonical_role(snapshot or {}) if state == "ok" else state
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with user_db.db_lock:
-            user_db.db.execute(
-                "UPDATE user_repos SET vcs_role=?, vcs_role_state=?, vcs_role_at=?"
-                " WHERE user_id=? AND repo_key=?",
-                (role, state, ts, uid, rk),
-            )
-            user_db._mg_db.commit()
+        exec_any("vcs_sync_snapshot_update", (role, state, ts, uid, rk))
         conn = db.conn()
         cur = conn.execute(
             "SELECT 1 FROM grape_t_auth_vcs_snapshot WHERE user_id=? AND repo_key=?",
@@ -258,13 +252,8 @@ def get_snapshot(uid, repo_key: str) -> dict | None:
             return {"state": str(d.get("state") or ""),
                     "vcs_role": str(d.get("role") or ""),
                     "at": str(d.get("captured_at") or "")}
-        from src.domains.mgmt.user import db as user_db
-        with user_db.db_lock:
-            row = user_db.db.execute(
-                "SELECT vcs_role, vcs_role_state, vcs_role_at FROM user_repos"
-                " WHERE user_id=? AND repo_key=?",
-                (uid, rk),
-            ).fetchone()
+        from src.domains.mgmt.public import read_one_any
+        row = read_one_any("vcs_sync_snapshot_row", (uid, rk))
         if not row:
             return None
         return {"vcs_role": row[0] or "", "state": row[1] or "", "at": row[2] or ""}
@@ -347,24 +336,20 @@ class CandidateScanError(RuntimeError):
 
 def list_backfill_candidates() -> list[dict]:
     """候选 = (user_repos) ∪ (managed_repos.host_user_id) ∪ (已有仓库级绑定主体)。"""
-    from src.domains.mgmt.user import db as user_db
+    from src.domains.mgmt.public import read_all_any
 
     cands: set[tuple[str, str]] = set()
     try:
-        with user_db.db_lock:
-            c = user_db.db.cursor()
-            c.execute("SELECT DISTINCT repo_key, user_id FROM user_repos")
-            for repo_key, uid in c.fetchall():
-                if repo_key and uid:
-                    cands.add((str(uid), _canonical_repo_key(str(repo_key))))
-            try:
-                c.execute("SELECT repo_key, COALESCE(host_user_id,'') FROM managed_repos")
-                for repo_key, host_uid in c.fetchall():
-                    if repo_key and host_uid:
-                        cands.add((str(host_uid), _canonical_repo_key(str(repo_key))))
-            except Exception as exc:  # noqa: BLE001
-                log.warning(f"[VCS_ROLE_SYNC] backfill host scan failed: {exc}")
-                raise CandidateScanError(str(exc)) from exc
+        for repo_key, uid in read_all_any("vcs_sync_backfill_pairs_user") or ():
+            if repo_key and uid:
+                cands.add((str(uid), _canonical_repo_key(str(repo_key))))
+        try:
+            for repo_key, host_uid in read_all_any("vcs_sync_backfill_pairs_host") or ():
+                if repo_key and host_uid:
+                    cands.add((str(host_uid), _canonical_repo_key(str(repo_key))))
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[VCS_ROLE_SYNC] backfill host scan failed: {exc}")
+            raise CandidateScanError(str(exc)) from exc
     except CandidateScanError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -443,22 +428,17 @@ def _meta_set(key: str, value) -> None:
         log.warning(f"[VCS_ROLE_SYNC] meta write failed key={key}: {exc}")
 
 
-def _mgmt_rows(sql: str, params: tuple = ()) -> list:
+def _mgmt_rows(name: str, params: tuple = ()) -> list:
     try:
-        from src.domains.mgmt.user import db as user_db
-        with user_db.db_lock:
-            cur = user_db.db.cursor()
-            cur.execute(sql, params)
-            rows = []
-            while row := cur.fetchone():
-                rows.append(row)
-        return rows
+        from src.domains.mgmt.public import read_all_any
+        return list(read_all_any(name, params) or ())
     except Exception as exc:  # noqa: BLE001
-        log.warning(f"[VCS_ROLE_SYNC] mgmt query failed: {exc}")
+        log.warning(f"[VCS_ROLE_SYNC] mgmt query failed name={name}: {exc}")
         return []
 
 
 def _repo_keys_for_scopes(scope_refs) -> dict[str, str]:
+    from src.domains.mgmt.public import repo_keys_by_org_scopes
     pairs = []
     for scope_ref in scope_refs:
         scope = str(scope_ref or "")
@@ -469,57 +449,23 @@ def _repo_keys_for_scopes(scope_refs) -> dict[str, str]:
     out: dict[str, str] = {}
     if not pairs:
         return out
-    remaining = pairs
-    for personal in (False, True):
-        if not remaining:
-            break
-        unique = list({(org_id, repo_name) for _, org_id, repo_name in remaining})
-        matched: dict[tuple[str, str], str] = {}
-        for start in range(0, len(unique), 100):
-            chunk = unique[start:start + 100]
-            if personal:
-                clauses = " OR ".join(
-                    "(m.repo_name=? AND o.id=?)" for _ in chunk)
-                sql = (
-                    "SELECT m.repo_key, m.repo_name, o.id FROM managed_repos m"
-                    " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
-                    f" WHERE {clauses}"
-                )
-            else:
-                clauses = " OR ".join(
-                    "(repo_name=? AND COALESCE(org_id,'')=?)" for _ in chunk)
-                sql = (
-                    "SELECT repo_key, repo_name, COALESCE(org_id,'') FROM managed_repos"
-                    f" WHERE {clauses}"
-                )
-            params = tuple(x for org_id, repo_name in chunk
-                           for x in (repo_name, org_id))
-            for r in _mgmt_rows(sql, params):
-                if r and r[0] and len(r) >= 3:
-                    key = (str(r[1] or ""), str(r[2] or ""))
-                    matched.setdefault(key, _canonical_repo_key(str(r[0])))
-        still = []
-        for scope, org_id, repo_name in remaining:
-            rk = matched.get((repo_name, org_id))
-            if rk:
-                out[scope] = rk
-            else:
-                still.append((scope, org_id, repo_name))
-        remaining = still
+    mapping = repo_keys_by_org_scopes(
+        [(org_id, repo_name) for _, org_id, repo_name in pairs])
+    for scope, org_id, repo_name in pairs:
+        rk = mapping.get((org_id, repo_name))
+        if rk:
+            out[scope] = _canonical_repo_key(rk)
     return out
 
 
 def list_repo_related_users(repo_key: str) -> list[str]:
     rk = _canonical_repo_key(repo_key)
     users: set[str] = set()
-    for r in _mgmt_rows(
-            "SELECT DISTINCT user_id FROM user_repos WHERE LOWER(repo_key)=LOWER(?)", (rk,)):
+    for r in _mgmt_rows("vcs_sync_repo_member_ids", (rk,)):
         uid = str(r[0] or "").strip() if r else ""
         if uid and uid != "0":
             users.add(uid)
-    for r in _mgmt_rows(
-            "SELECT DISTINCT COALESCE(host_user_id,'') FROM managed_repos"
-            " WHERE LOWER(repo_key)=LOWER(?)", (rk,)):
+    for r in _mgmt_rows("vcs_sync_repo_host_user", (rk,)):
         uid = str(r[0] or "").strip() if r else ""
         if uid and uid != "0":
             users.add(uid)
@@ -551,11 +497,10 @@ def list_user_sync_candidates(uid) -> list[str]:
     if not uid_s:
         return []
     repos: set[str] = set()
-    for r in _mgmt_rows("SELECT repo_key FROM user_repos WHERE user_id=?", (uid_s,)):
+    for r in _mgmt_rows("vcs_sync_user_repo_keys", (uid_s,)):
         if r and r[0]:
             repos.add(_canonical_repo_key(str(r[0])))
-    for r in _mgmt_rows(
-            "SELECT repo_key FROM managed_repos WHERE host_user_id=?", (uid_s,)):
+    for r in _mgmt_rows("vcs_sync_user_host_repo_keys", (uid_s,)):
         if r and r[0]:
             repos.add(_canonical_repo_key(str(r[0])))
     try:
@@ -1274,8 +1219,7 @@ def _snapshot_state_map() -> dict[tuple[str, str], str]:
                 out[(uid, rk)] = state
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] snapshot table scan failed: {exc}")
-    for r in _mgmt_rows(
-            "SELECT user_id, repo_key, COALESCE(vcs_role_state,'') FROM user_repos"):
+    for r in _mgmt_rows("vcs_sync_user_repo_states"):
         if not r or len(r) < 3:
             continue
         uid = str(r[0] or "").strip()
