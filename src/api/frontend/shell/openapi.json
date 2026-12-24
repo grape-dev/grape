@@ -22156,8 +22156,8 @@
         "tags": [
           "scenes"
         ],
-        "summary": "AI fill loop metadata",
-        "description": "Generates personal-loop metadata (display_name/description/tags) from the current node skills and an optional instruction. Loop 编辑信息的 AI 快速编辑。",
+        "summary": "Submit loop AI fill job",
+        "description": "Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
         "operationId": "scenes_market_ai_fill",
         "requestBody": {
           "content": {
@@ -22169,6 +22169,59 @@
           },
           "required": true
         },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/ai-fill/{job_id}": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Poll loop AI fill job",
+        "description": "Returns the async AI-fill job status: running / done (with result) / failed (with error). Unknown or expired job ids return 404 and the caller should resubmit.",
+        "operationId": "scenes_market_ai_fill_result",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -49253,6 +49306,7 @@
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
       "/api/scenes/market/ai-fill",
+      "/api/scenes/market/ai-fill/{job_id}",
       "/api/scenes/market/wishes",
       "/api/scenes/market/{market_id}/comments",
       "/api/scenes/market/{market_id}/practices",
@@ -49495,7 +49549,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 514,
+  "x-endpoint-count": 515,
   "x-groups": [
     "a2a",
     "agents",
@@ -49537,6 +49591,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "8db79e6f1b",
-  "x-generated-at": "2026-12-24T14:22:24.979556+00:00"
+  "x-source-commit": "7e2fe21ce9",
+  "x-generated-at": "2026-12-24T14:37:52.167245+00:00"
 }
