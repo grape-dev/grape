@@ -88,8 +88,9 @@ def test_no_associated_pr_reason():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
-        RK, issue_number="7191",
+        RK, issue_number="7191", target_branch=BRANCH,
         open_pr_resolver=lambda repo_key, issue_number: {},
+        branch_resolver=_tip(sha="", ref="", error="target_branch_not_found"),
         default_branch_resolver=lambda repo_key: "main")
     assert out["target_base_sha"] == ""
     assert out["target_base_sha_unresolved"] is True

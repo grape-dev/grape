@@ -160,3 +160,27 @@ def test_design_doc_states_code_wired_vs_platform_undeployed():
                    "OTEL_EXPORTER_OTLP_ENDPOINT", "PYROSCOPE_SERVER_ADDRESS",
                    "平台部署", "验收"):
         assert needle in text, f"设计文档 §10.24 缺关键口径: {needle}"
+
+PR_SUMMARY = ROOT / "src" / "domains" / "runtime" / "pr_subscription_summary.py"
+ISSUES_ROUTE = ROOT / "src" / "domains" / "runtime" / "routes" / "issues.py"
+
+
+def test_pr_summary_maintenance_and_read_paths_wire_span_and_profile():
+    summary_tree = _tree(PR_SUMMARY)
+    maint = _function(summary_tree, "drain_pr_summary_maintenance_once")
+    rebuild = _function(summary_tree, "rebuild_pr_summary")
+    route_tree = _tree(ISSUES_ROUTE)
+    ready = _function(route_tree, "_pr_summary_ready_query")
+    full = _function(route_tree, "_query_pr_subscription_events_via_summary")
+    for fn, span_name in (
+        (maint, "pr_summary.maintain"),
+        (rebuild, "pr_summary.rebuild"),
+        (ready, "pr_summary.read"),
+        (full, "pr_summary.read"),
+    ):
+        consts = _string_constants(fn)
+        assert span_name in consts, f"missing {span_name} span"
+        assert "feature_span" in _call_names(fn), f"{span_name} not wired to feature_span"
+        assert "feature_profile" in _call_names(fn), f"{span_name} not wired to feature_profile"
+        assert "pr_summary" in consts, f"{span_name} missing low-cardinality feature profile"
+        assert "read" in consts or "maintain" in consts or "rebuild" in consts

@@ -133,6 +133,28 @@ groups:
           summary: "HTTP 5xx error rate > 2%"
           description: "More than 2% of HTTP requests are returning 5xx errors; roll back the release."
 
+      - alert: GrapeIssueListP95High
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(grape_http_request_duration_seconds_bucket{method="GET",route="/api/issues/{owner}/{repo}"}[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Overview issue list p95 > 5s"
+          description: "GET /api/issues/{owner}/{repo} p95 latency exceeded 5s over 5m; check grape_runtime_issues_pr_summary_rows for a fallback to full-repo PR event scans."
+
+      - alert: GrapeIssueListPrSummaryRowsHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(grape_runtime_issues_pr_summary_rows_bucket[5m]))) > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Overview issue list PR summary scan rows high"
+          description: "p95 PR summary/event rows read per request exceeded 500; the list path may be falling back to legacy full-repo scans instead of page-sized materialized windows."
+
 
       - alert: GrapeRuntime502RateHigh
         expr: |

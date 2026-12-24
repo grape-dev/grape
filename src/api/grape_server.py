@@ -302,6 +302,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Security key rotation scheduler start failed: {e}")
 
+    try:
+        from src.domains.runtime.pr_subscription_summary import start_pr_summary_maintenance
+        start_pr_summary_maintenance()
+    except Exception as e:
+        log.warning(f"PR summary maintenance start failed: {e}")
+
 
     try:
         async def _knowledge_migrate_wrapper():
@@ -473,6 +479,11 @@ async def lifespan(app: FastAPI):
         stop_rotation_scheduler()
     except Exception as _sr:
         log.warning(f"Security key rotation scheduler stop failed: {_sr}")
+    try:
+        from src.domains.runtime.pr_subscription_summary import stop_pr_summary_maintenance
+        stop_pr_summary_maintenance()
+    except Exception as _pr_maint:
+        log.warning(f"PR summary maintenance stop failed: {_pr_maint}")
     if _gsb is not None:
         await _shield(_gsb.shutdown(), what="gsb")
     await _shield(server_tasks.stop_mgmt_tasks(app, _mgmt_h), what="stop_mgmt_tasks")

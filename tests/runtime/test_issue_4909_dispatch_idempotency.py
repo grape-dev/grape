@@ -240,7 +240,7 @@ class TestViewConsistency:
         monkeypatch.setattr(ri, "_task_status_map", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {"9": []})
         monkeypatch.setattr(ri, "_issue_title_map", lambda ks, numbers=None: {})
-        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks: {"9": atts})
+        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks, *a, **k: {"9": atts})
         monkeypatch.setattr(ri, "_pipeline_from_events",
                             lambda rk, n, evs: {"issue": {}, "summary": "", "status": "unknown",
                                                 "segments": []})

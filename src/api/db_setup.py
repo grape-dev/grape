@@ -12286,3 +12286,7 @@ register_migration(
     fn=_fn_pr_read_ledger,
     post_check=_post_pr_read_ledger,
 )
+
+
+from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY
+register_migration(**_M_PR_SUB_SUMMARY)

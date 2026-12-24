@@ -41,8 +41,8 @@ class TestIncludeSyntheticMocked:
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [_REPO])
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
-        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks: {})
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: list(pr_items or []))
+        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks, *a, **k: {})
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: list(pr_items or []))
         monkeypatch.setattr(ic, "_query_tasks", lambda where, params, order_by,
                             include_user_id=False, limit=None, offset=None: list(items))
         monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
@@ -128,7 +128,7 @@ class TestIncludeSyntheticDb:
 
     def test_paged_filter_and_total_consistent(self, monkeypatch):
         import src.domains.runtime.routes.issues as ri
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [])
         _mk_row(101, title="real-101")
         _mk_row(102, title="real-102")
         _mk_row(0, title="synthetic-zero")

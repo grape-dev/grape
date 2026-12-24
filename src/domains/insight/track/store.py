@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 
 from src.domains.insight.observability.bounded_writer import BoundedRowWriter
 from src.domains.insight.track import ddl, privacy
+from src.kernel.agent_roles import _ROLE_ALIASES, role_to_legacy
 from src.kernel.config import log
 from src.kernel.db_registry import cursor_for
 
@@ -40,11 +41,7 @@ _node_cache: "OrderedDict[tuple[str, str], str]" = OrderedDict()
 _cache_lock = threading.Lock()
 
 _NODE_KIND_ALIASES = {
-    "vod": "vod", "sync": "vod",
-    "issue": "issue", "plan": "issue",
-    "coding": "coding", "code": "coding",
-    "qa": "qa", "test": "qa", "qa_gate": "qa",
-    "sre": "sre", "deploy": "sre", "release": "sre",
+    alias: role_to_legacy(role) for alias, role in _ROLE_ALIASES.items()
 }
 
 _dim_errors = {"repo": 0, "node": 0}

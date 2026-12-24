@@ -50,6 +50,8 @@ _VCS_ERROR_CODES = frozenset({
 
 def classify_base_sha_error(low_error: str, *, has_associated_pr: bool) -> str:
     code = str(low_error or "").strip().split(":", 1)[0].strip().lower()
+    if code == ERROR_TARGET_BRANCH_UNRESOLVED and not has_associated_pr:
+        return ERROR_TARGET_BRANCH_UNRESOLVED
     if code in _VCS_ERROR_CODES:
         return ERROR_VCS
     if has_associated_pr:

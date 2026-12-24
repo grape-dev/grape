@@ -424,7 +424,7 @@ def test_a4_narrowed_query_returns_only_requested_pr(_mock_db):
             "status, result, scene_id) VALUES (?,?,?,?,?,?,?,?)",
             (RK, "#pr_9999_scene-6789", "a2a_event", "qa", "other PR", "failed", "x", SCENE))
     cards = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=PR_NUM)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[PR_NUM])
     numbers = {int(c["number"]) for c in cards}
     assert numbers == {PR_NUM}, f"narrowed query leaked other PRs: {numbers}"
     all_cards = issues_mod._query_pr_subscription_events(
@@ -448,7 +448,7 @@ def test_a4_narrowed_query_row_count_le_pr_rounds(_mock_db):
         "SELECT COUNT(*) FROM events WHERE repo_key=? AND issue_id LIKE ?",
         (RK, f"#pr_{PR_NUM}_%")).fetchone()[0]
     cards = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=PR_NUM)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[PR_NUM])
     card = next(it for it in cards if int(it["number"]) == PR_NUM)
     assert card["events_count"] == pr_count
     assert card["events_count"] <= pr_count
@@ -502,7 +502,7 @@ def test_cs4_03_narrowed_like_does_not_cross_match_pr(_mock_db):
             "status, result, scene_id) VALUES (?,?,?,?,?,?,?,?)",
             (RK, "#pr_111_scene-x", "a2a_event", "qa", "PR 111 event", "failed", "x", "scene-x"))
     cards = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=11)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[11])
     numbers = {int(c["number"]) for c in cards}
     assert numbers == {11}, f"CS4-03 cross-PR leak: {numbers}"
     assert 110 not in numbers and 111 not in numbers
@@ -520,10 +520,10 @@ def test_cs4_03_narrowed_like_matches_exact_pr_only(_mock_db):
             "status, result, scene_id) VALUES (?,?,?,?,?,?,?,?)",
             (RK, "#pr_110_scene-x", "a2a_event", "qa", "PR 110", "failed", "x", "scene-x"))
     cards_110 = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=110)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[110])
     assert {int(c["number"]) for c in cards_110} == {110}
     cards_11 = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=11)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[11])
     assert {int(c["number"]) for c in cards_11} == {11}
 
 
@@ -537,7 +537,7 @@ def test_cs3_08_narrowed_query_matches_carrier_form(_mock_db):
             "status, stage) VALUES (?,?,?,?,?,?,?)",
             ("1", "u", RK, f"pr_{PR_NUM}_{SCENE}", "PR sub card", "pending_review", "synthetic/pr"))
     cards = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=PR_NUM)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[PR_NUM])
     card = next(it for it in cards if int(it["number"]) == PR_NUM)
     assert card.get("stage") == "synthetic/pr" or card.get("status") == "pending_review" \
         or "review" in str(card), f"CS3-08 carrier row missed: {card}"
@@ -556,7 +556,7 @@ def test_cs3_08_narrowed_query_no_cross_pr_carrier_leak(_mock_db):
             "status, stage) VALUES (?,?,?,?,?,?,?)",
             ("1", "u", RK, "pr_110_scene-x", "PR 110 card", "pending_review", "synthetic/pr"))
     cards = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=11)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[11])
     numbers = {int(c["number"]) for c in cards}
     assert 110 not in numbers, f"CS3-08 carrier leak: {numbers}"
 
@@ -612,7 +612,7 @@ def test_a4_baseline_narrowed_vs_full_scan_ratio(_mock_db):
     target_pr = 99
     t0 = time.perf_counter()
     cards_narrow = issues_mod._query_pr_subscription_events(
-        ["gitcode:test/i6789", "test/i6789"], pr_number=target_pr)
+        ["gitcode:test/i6789", "test/i6789"], pr_numbers=[target_pr])
     narrow_ms = (time.perf_counter() - t0) * 1000
     t0 = time.perf_counter()
     cards_full = issues_mod._query_pr_subscription_events(

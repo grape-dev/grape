@@ -16,6 +16,7 @@ import threading
 from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host
+from src.kernel.agent_roles import to_role
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
@@ -50,7 +51,8 @@ def node_agent_role(node) -> str:
 def node_matches_agent_role(node, role) -> bool:
     if not isinstance(node, dict) or not role:
         return False
-    return node.get("id") == role or node.get("tag") == role
+    target = to_role(role)
+    return to_role(node.get("id")) == target or to_role(node.get("tag")) == target
 
 _DEFAULT_ENGINE_TYPES = ("opencode", "hermes", "codearts", "codex")
 
