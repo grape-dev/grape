@@ -13,8 +13,8 @@ from .config import (
     IP_HASH_BYTES,
     IP_HASH_CACHE_SIZE,
     IP_HASH_ITERATIONS,
-    IP_MASK_GROUPS,
-    IPV6_MASK_BITS,
+    IPV4_MASK_PREFIX,
+    IPV6_MASK_PREFIX,
 )
 
 log = logging.getLogger("devops-bot")
@@ -22,9 +22,13 @@ _PREFIX = "enc:v2:"
 _CONTEXT = b"grape-audit:field:v1:"
 _FIELDS = ("user_id", "operator_id", "ip", "actor_id", "subject_id")
 _UNPROTECT_FIELDS = _FIELDS + ("target_id",)
-_USER_TARGET_TYPES = frozenset({"user"})
+USER_TARGET_TYPES = frozenset({"user"})
 _KEY_WARNED = False
 _NO_KEY = object()
+
+
+def is_encrypted_target_type(target_type: Any) -> bool:
+    return str(target_type or "") in USER_TARGET_TYPES
 
 
 def _hash_key() -> bytes | None:
@@ -48,7 +52,7 @@ def mask_ip(value: Any) -> str:
         return ""
     if text.startswith(_PREFIX):
         return "***"
-    if text.endswith(".*") or text.endswith(f"::/{IPV6_MASK_BITS}"):
+    if text.endswith(".*") or text.endswith(f"::/{IPV6_MASK_PREFIX}"):
         return text
     if "," in text:
         return ",".join(mask_ip(part.strip()) for part in text.split(","))
@@ -57,8 +61,12 @@ def mask_ip(value: Any) -> str:
     except ValueError:
         return "***"
     if isinstance(address, ipaddress.IPv4Address):
-        return ".".join(address.exploded.split(".")[:IP_MASK_GROUPS]) + ".*"
-    return ":".join(address.exploded.split(":")[:IP_MASK_GROUPS]) + f"::/{IPV6_MASK_BITS}"
+        groups = len(address.exploded.split("."))
+        keep = max(1, min(IPV4_MASK_PREFIX // (address.max_prefixlen // groups), groups - 1))
+        return ".".join(address.exploded.split(".")[:keep]) + ".*"
+    groups = len(address.exploded.split(":"))
+    keep = max(1, min(IPV6_MASK_PREFIX // (address.max_prefixlen // groups), groups - 1))
+    return ":".join(address.exploded.split(":")[:keep]) + f"::/{IPV6_MASK_PREFIX}"
 
 
 @functools.lru_cache(maxsize=IP_HASH_CACHE_SIZE)
@@ -134,8 +142,7 @@ def protect_row(row: dict[str, Any]) -> dict[str, Any]:
     for field in _FIELDS:
         if field in out:
             out[field] = encrypt_field(out[field])
-    if ("target_id" in out
-            and str(out.get("target_type") or "") in _USER_TARGET_TYPES):
+    if "target_id" in out and is_encrypted_target_type(out.get("target_type")):
         out["target_id"] = encrypt_field(out["target_id"])
     return out
 

@@ -6,14 +6,14 @@
 from __future__ import annotations
 
 import json
-import re
-from datetime import datetime
 from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.audit.mask import mask_payload
 
-_SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?$")
+from .common import add_eq, add_eq_encrypted, as_int as _as_int, decrypt_row, normalize_time
+
+_normalize_time = normalize_time
 MAX_LIMIT = QUERY_MAX_LIMIT
 DEFAULT_LIMIT = QUERY_DEFAULT_LIMIT
 _EXPORT_COLUMNS = (
@@ -23,28 +23,6 @@ _EXPORT_COLUMNS = (
     "trace_id", "span_id", "request_id", "ts_utc", "created_at", "hash_version",
     "prev_hash", "curr_hash",
 )
-
-
-def _normalize_time(value: str, *, end: bool = False) -> str:
-    s = (value or "").strip()
-    if not s:
-        return ""
-    if not _SINCE_RE.fullmatch(s):
-        raise ValueError("time must be YYYY-MM-DD or YYYY-MM-DD HH:MM:SS")
-    s = s.replace("T", " ")
-    fmt = "%Y-%m-%d" if len(s) == 10 else "%Y-%m-%d %H:%M:%S"
-    try:
-        datetime.strptime(s, fmt)
-    except ValueError as exc:
-        raise ValueError("time must be a real YYYY-MM-DD[ HH:MM:SS]") from exc
-    return s + (" 23:59:59" if end else " 00:00:00") if fmt == "%Y-%m-%d" else s
-
-
-def _as_int(value: Any, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
@@ -70,19 +48,9 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
                           ("request_id", request_id)):
         if value:
             if column in ("actor_id", "target_id"):
-                from src.kernel.audit.privacy import encrypt_field
-
-                encrypted = encrypt_field(value)
-                raw = str(value)
-                if encrypted and encrypted != raw:
-                    where.append(f"({column} = ? OR {column} = ?)")
-                    params.extend([encrypted, raw])
-                else:
-                    where.append(f"{column} = ?")
-                    params.append(raw)
+                add_eq_encrypted(where, params, column, str(value))
             else:
-                where.append(f"{column} = ?")
-                params.append(str(value))
+                add_eq(where, params, column, str(value))
     if q:
         like = f"{str(q).strip()}%"
         where.append(
@@ -125,9 +93,7 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
 def _row_to_item(columns: list[str], row: Any, *, mask: bool,
                  hmac_secret: bytes | None) -> dict:
     raw = dict(zip(columns, row))
-    from src.kernel.audit.privacy import unprotect_row
-
-    raw = unprotect_row(raw)
+    raw = decrypt_row(raw)
     item = {name: raw.get(name, "") for name in _EXPORT_COLUMNS}
     detail = raw.get("detail") or "{}"
     if isinstance(detail, str):

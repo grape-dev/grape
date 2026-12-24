@@ -1,6 +1,9 @@
 import sqlite3
 
+from src.domains.mgmt.audit import common as audit_common
 from src.domains.mgmt.audit.admin_query import get, query
+from src.kernel.audit import config as audit_config
+from src.kernel.audit import privacy
 from src.kernel.audit.privacy import encrypt_field
 
 
@@ -69,3 +72,19 @@ def test_admin_audit_query_keyword_matches_encrypted_fields():
         assert page["items"][0]["id"] == 1, term
     assert query(conn, keyword="4592")["items"][0]["id"] == 2
     assert query(conn, keyword="heartbeat")["items"][0]["id"] == 2
+
+
+def test_ip_mask_prefix_single_source():
+    assert audit_common.IPV4_MASK_PREFIX == audit_config.IPV4_MASK_PREFIX
+    assert privacy.IPV4_MASK_PREFIX == audit_config.IPV4_MASK_PREFIX
+    assert privacy.IPV6_MASK_PREFIX == audit_config.IPV6_MASK_PREFIX
+
+
+def test_admin_audit_query_cursor_pagination():
+    conn = _db()
+    first = query(conn, size=1, after_id=2)
+    assert first["items"][0]["id"] == 1
+    assert first["total"] is None
+    assert first["totalPages"] is None
+    assert first["hasMore"] is False
+    assert first["nextCursor"] is None
