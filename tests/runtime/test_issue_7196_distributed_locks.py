@@ -71,7 +71,7 @@ def test_registered_migration_backfills_table_missing_in_stamped_db(monkeypatch)
 
     conn = _db()
     monkeypatch.setattr(db_setup, "_migration_conn", lambda *a, **k: conn)
-    mig = next(m for m in db_setup._MIGRATIONS if m.version == "202612170004")
+    mig = next(m for m in db_setup._MIGRATIONS if m.version == "202612240004")
     assert mig.domains == ("runtime",), "distributed_locks 归 runtime，迁移只能在该域跑"
 
     mig.fn()
@@ -95,14 +95,14 @@ def test_migration_executor_runs_and_stamps_distributed_locks_migration(tmp_path
         (db_setup._LEGACY_STAMP_VERSION, db_setup._LEGACY_STAMP_NAME))
     conn.commit()
     monkeypatch.setattr(db_setup, "_migration_conn", lambda *a, **k: conn)
-    mig = next(m for m in db_setup._MIGRATIONS if m.version == "202612170004")
+    mig = next(m for m in db_setup._MIGRATIONS if m.version == "202612240004")
 
     try:
         db_setup._run_migrations_with_conn(conn, registry=[mig])
         assert _table_present(conn)
         row = conn.execute(
             "SELECT name FROM grape_t_schema_migrations WHERE version=?",
-            ("202612170004",)).fetchone()
+            ("202612240004",)).fetchone()
         assert row and row[0] == mig.name
     finally:
         conn.close()

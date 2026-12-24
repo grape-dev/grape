@@ -1,4 +1,4 @@
-"""distributed_locks 补建到 runtime 域库（迁移 202612170004，Issue #7196）。
+"""distributed_locks 补建到 runtime 域库（迁移 202612240004，Issue #7196）。
 
 这张表只在老轨 `db_setup._NEW_TABLES`（`_create_tables`）里，没有任何注册式迁移负责
 建它：老轨只在新装库首跑（存量库被 legacy-stamp 盖章后整段不执行），worker 独立进程
@@ -12,7 +12,7 @@ DDL 取自 `schema_ddl._DISTRIBUTED_LOCKS_DDL`（唯一来源），ensure 与启
 domains=("runtime",)：只有 runtime 角色的进程会跑这一条；连接走 `ds._migration_conn`
 取 owner 域连接，非 runtime 库（视图/别家库）由 table_ownership 守卫跳过。
 
-取号：本树已登记到 202612170002，202612170003 留给在途同周分支，顺延取 202612170004。
+取号：本树已登记到 202612170002，202612170003 留给在途同周分支，顺延取 202612240004。
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def ensure_distributed_locks_table() -> None:
     from src.kernel.config import log
 
     state = ensure_distributed_locks(ds._migration_conn("runtime"))
-    log.info(f"202612170004: distributed_locks {state}（CREATE TABLE IF NOT EXISTS）")
+    log.info(f"202612240004: distributed_locks {state}（CREATE TABLE IF NOT EXISTS）")
 
 
 def verify_distributed_locks_table(conn=None) -> list:
@@ -38,12 +38,12 @@ def verify_distributed_locks_table(conn=None) -> list:
 
     target = conn if conn is not None else ds._migration_conn("runtime")
     columns = verify_distributed_locks(target)
-    log.info(f"202612170004 post_check 通过：distributed_locks 与 {len(columns)} 列在位")
+    log.info(f"202612240004 post_check 通过：distributed_locks 与 {len(columns)} 列在位")
     return columns
 
 
 MIGRATION = {
-    "version": "202612170004",
+    "version": "202612240004",
     "name": "ensure-distributed-locks-table",
     "kind": "safe",
     "fn": ensure_distributed_locks_table,
