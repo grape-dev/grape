@@ -122,6 +122,7 @@ scripts/check_*.py
 !scripts/check_gate_env.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
+!scripts/check_shell_inline_handlers.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
 # Issue #7578：依赖清单驱动预检（check-all.sh / doctor.py 引用；审查环境缺包会让 pytest 收集整体中断）
