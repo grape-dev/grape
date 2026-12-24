@@ -58,6 +58,9 @@ def test_reconcile_returns_real_added_updated_disabled_counts():
     assert [x.get("template_id") for x in out.get("added_templates") or []] == ["tpl-new"]
     assert [x.get("template_id") for x in out.get("existing_templates") or []] == ["tpl-keep"]
     assert out["added_templates"][0].get("alias") == "new"
+    # 已发布契约元素字段是 name（template_id + name）；alias 仅作 additive 附加
+    assert out["added_templates"][0].get("name") == "new"
+    assert out["existing_templates"][0].get("name") == "tpl-keep"
     with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT template_id, review_status, enabled FROM grape_t_sandbox_templates "
                   "WHERE provider_id=? ORDER BY template_id", (PID,))
@@ -84,12 +87,48 @@ def test_revision_change_marks_disabled_and_requires_reprobe():
 
     _tpl_row("sc-rev", "tpl-rev", desc="old")
     out = reconcile_sandbox_scan_result(
-        PID, [{"template_id": "tpl-rev", "status": "ready", "description": "new"}])
+        PID, [{"template_id": "tpl-rev", "name": "rev-v2", "status": "ready",
+               "description": "new"}])
     assert out["disabled"] == 1
+    # 描述变更的模板仍是「已存在」：必须出现在 existing_templates（不能提前 continue 漏记）
+    assert [x.get("template_id") for x in out["existing_templates"]] == ["tpl-rev"]
+    assert out["existing_templates"][0].get("name") == "tpl-rev"
     with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT probe_status, review_status, enabled FROM grape_t_sandbox_templates "
                   "WHERE id='sc-rev'")
         assert c.fetchone() == ("stale", "draft", 0)
+
+
+def test_settings_scan_endpoint_reads_nested_scan_templates(monkeypatch):
+    """settings 扫描端点消费 Worker 回执：真实清单位于 result['scan'] 嵌套字典。"""
+    from types import SimpleNamespace
+    from src.domains.mgmt.routes import settings as st
+
+    added = [{"template_id": "tpl-new", "name": "new", "alias": "new"}]
+    existing = [{"template_id": "tpl-keep", "name": "keep", "alias": "keep"},
+                {"template_id": "tpl-rev", "name": "rev", "alias": "rev"}]
+    fake = SimpleNamespace(
+        job_id="job-scan-1", executor="worker", status="succeeded", reason="",
+        result={"scan": {"scanned": 3, "valid": 3, "added": 1, "updated": 2,
+                         "disabled": 1, "added_templates": added,
+                         "existing_templates": existing}})
+
+    monkeypatch.setattr(st._provider_repo, "provider_row",
+                        lambda c, p, fields=None: {"id": p})
+    monkeypatch.setattr(st, "_sb_provider_credential_id",
+                        lambda p, cursor=None: "cred-1")
+    monkeypatch.setattr(st, "_sb_cred_report_owner", lambda cid, user: True)
+    import src.domains.mgmt.job_submission as js
+    monkeypatch.setattr(js, "submit_worker_job_soft", lambda *a, **k: fake)
+
+    out = st.scan_sandbox_templates("ep-prov", user={"id": 1, "username": "admin"})
+    assert out["scanned"] == 3 and out["valid"] == 3
+    assert out["added"] == 1 and out["disabled"] == 1 and out["updated"] == 2
+    assert [x["template_id"] for x in out["added_templates"]] == ["tpl-new"]
+    assert [x["template_id"] for x in out["existing_templates"]] == ["tpl-keep", "tpl-rev"]
+    assert out["existing"] == 2, "existing 是已存在模板清单计数（含描述变更）"
+    assert out["added_templates"][0]["name"] == "new"
+    assert out["worker_job_id"] == "job-scan-1" and out["status"] == "succeeded"
 
 
 def test_scan_job_api_returns_added_disabled_updated():

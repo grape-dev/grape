@@ -10851,17 +10851,20 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
     existing_ids: list[str] = []
     _alias_map = {str(t.get("template_id") or ""): str(t.get("alias") or t.get("name") or "")
                   for t in valid}
+    _name_map = {str(t.get("template_id") or ""): str(t.get("name") or t.get("alias") or "")
+                 for t in valid}
     with db_registry.cursor_for("mgmt", write=True) as _rc:
         _rc.execute("SELECT id, template_id, review_status, probe_status, description, "
-                    "missing_since FROM grape_t_sandbox_templates WHERE provider_id=?",
+                    "missing_since, name FROM grape_t_sandbox_templates WHERE provider_id=?",
                     (provider_id,))
         _existing = list(_rc.fetchall() or [])
     with db_registry.cursor_for("mgmt", write=True) as c:
-        for _row_id, _tid, _review, _probe, _desc, _missing in _existing:
+        for _row_id, _tid, _review, _probe, _desc, _missing, _row_name in _existing:
             _tid = str(_tid)
             _review = str(_review or "draft")
             _probe = str(_probe or "")
             _desc = str(_desc or "")
+            _name_map[_tid] = str(_row_name or _alias_map.get(_tid) or "")
             if _tid not in _live:
                 if truncated:
                     # 快照被截断：没出现 ≠ 平台已删除，跳过 missing/禁用判定。
@@ -10887,6 +10890,7 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                     (_new_desc, _now, _now, "template revision changed; re-probe required",
                      _now, _actor, _row_id))
                 disabled += 1
+                existing_ids.append(_tid)
                 continue
             _next_review = _review
             _demote = 0
@@ -10922,7 +10926,8 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                 added += int(c.rowcount or 0)
                 added_ids.append(tid)
     def _brief(ids):
-        return [{"template_id": i, "alias": _alias_map.get(i, "")} for i in ids]
+        return [{"template_id": i, "name": _name_map.get(i, ""),
+                 "alias": _alias_map.get(i, "")} for i in ids]
 
     return {"scanned": len(scanned), "valid": len(valid), "added": added,
             "updated": updated, "disabled": disabled, "truncated": bool(truncated),
