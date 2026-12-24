@@ -262,6 +262,26 @@ def _call_acp_impl(fn, cli_path: str, deadline):
     return fn(cli_path)
 
 
+def _codearts_wrapper_target_missing_error(cmd: list[str]) -> str:
+    """127 + "No such file or directory" 时的 wrapper target 归类文案。
+
+    只认实际执行的那份 wrapper（cmd[0] 路径或 PATH 解析结果）；解析不到
+    实际文件时不归类，宁可保留原文案也不把默认 wrapper 的状态安到别的文件上。
+    """
+    import os
+    import shutil
+    from src.domains.runtime.engine.codearts import (
+        WRAPPER_TARGET_STATE_MISSING, probe_wrapper_target)
+    wrapper = cmd[0] if os.path.sep in cmd[0] else (shutil.which(cmd[0]) or "")
+    if not wrapper:
+        return ""
+    probe = probe_wrapper_target(wrapper)
+    if probe.get("status") != WRAPPER_TARGET_STATE_MISSING:
+        return ""
+    return (f"ENGINE_WRAPPER_TARGET_MISSING wrapper={probe.get('path')} "
+            f"target={probe.get('target')}")
+
+
 def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     from src.domains.runtime.engine.descriptor import get_registry
     d = get_registry().get(engine_name)
@@ -376,6 +396,15 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         _parts = [(result.stderr or "").strip()[-_PROBE_TEXT_CHARS:],
                   (result.stdout or "").strip()[-_PROBE_TEXT_CHARS:]]
         err = "\n".join(p for p in _parts if p)
+        # Issue #6728：codearts wrapper 指向不存在的安装 target 时 127 +
+        # "No such file or directory"——归类为可诊断错误码（携带 wrapper/target
+        # 真实路径），其余引擎的 127 语义不同，保持原文案不误伤。
+        if (result.returncode == 127 and "No such file or directory" in err
+                and engine_name == "codearts"):
+            _wm = _codearts_wrapper_target_missing_error(cmd)
+            if _wm:
+                return {"status": "fail", "latency": latency, "error": _wm}
+
         return {"status": "fail", "latency": latency, "budget": _timeout,
                 "configured_budget": _budget,
                 "reason": _classify_probe_failure(err, result.returncode),
