@@ -72,6 +72,45 @@ def ensure_repo_skill(skill_id: int, repo_key: str, user: dict) -> dict:
     return _ensure_skill_in_scope(skill_id, "repo", str(repo_key or ""), user)
 
 
+def _zip_from_local_skill_dir(row: dict) -> bytes:
+    """从仓库本地官方技能快照（``.grape/skills``）打一个技能包 zip。
+
+    官方技能由 scene-sync 直接落到 ``SKILLS_DIR``，没有对象存储键——把技能落成仓库
+    技能时必须能读到这里，否则「市场技能随复制冻结」的语义无法成立。
+    返回 b"" 表示本地快照没有这个技能目录。
+    """
+    import os
+    from src.kernel.config import SKILLS_DIR
+
+    name = str(row.get("skill_name") or "").strip()
+    path = str(row.get("skill_path") or "").strip().strip("/")
+    cands = []
+    if path:
+        cands.append(os.path.join(SKILLS_DIR, *path.split("/")))
+    if name:
+        cands.append(os.path.join(SKILLS_DIR, name))
+    root = next((c for c in cands if os.path.isfile(os.path.join(c, "SKILL.md"))), "")
+    if not root and name:
+        for dirpath, _dirs, files in os.walk(SKILLS_DIR):
+            if os.path.basename(dirpath) == name and "SKILL.md" in files:
+                root = dirpath
+                break
+    if not root:
+        return b""
+    buf = io.BytesIO()
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, _dirs, files in os.walk(root):
+                for f in sorted(files):
+                    full = os.path.join(dirpath, f)
+                    arc = os.path.relpath(full, root).replace("\\", "/")
+                    zf.write(full, arc)
+    except Exception as exc:  # noqa: BLE001 - 打包失败按缺失处理
+        log.warning(f"skill_personal: zip local skill dir failed {root}: {exc}")
+        return b""
+    return buf.getvalue()
+
+
 def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
                            user: dict) -> dict:
     from src.domains.mgmt.user.db import (
@@ -106,15 +145,16 @@ def _ensure_skill_in_scope(skill_id: int, target_scope: str, target_owner: str,
         return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
                 "copied": False, "reason": "storage_disabled"}
     src_key = get_skill_object_key(int(skill_id))
-    if not src_key:
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "source_object_missing"}
-    try:
-        payload = storage.read_bytes(src_key)
-    except Exception as exc:  # noqa: BLE001 - 读取失败按不可用处理
-        log.warning(f"skill_personal: read source package failed id={skill_id}: {exc}")
-        return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
-                "copied": False, "reason": "source_object_unreadable"}
+    payload = b""
+    if src_key:
+        try:
+            payload = storage.read_bytes(src_key) or b""
+        except Exception as exc:  # noqa: BLE001 - 读取失败按不可用处理
+            log.warning(f"skill_personal: read source package failed id={skill_id}: {exc}")
+            payload = b""
+    if not payload:
+        # 官方技能没有对象键（由场景同步落到本地 .grape/skills）——从本地快照打包
+        payload = _zip_from_local_skill_dir(row)
     if not payload:
         return {"skill_id": 0, "skill_name": skill_name, "scope": target_scope,
                 "copied": False, "reason": "source_object_missing"}

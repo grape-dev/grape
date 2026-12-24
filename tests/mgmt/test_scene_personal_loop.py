@@ -98,5 +98,51 @@ class PersonalSkillTest(unittest.TestCase):
         self.assertEqual(res["reason"], "missing_skill")
 
 
+class LocalSkillSnapshotTest(unittest.TestCase):
+    """官方技能没有对象键时，从 .grape/skills 快照打包（市场技能才能被冻结成仓库技能）。"""
+
+    def test_zip_from_local_skill_dir_packs_skill_md(self):
+        import tempfile
+        from pathlib import Path
+        import zipfile, io
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "vod" / "feedback-loop" / "vod-cli"
+            (root / "references").mkdir(parents=True)
+            (root / "SKILL.md").write_text("# vod-cli\n", encoding="utf-8")
+            (root / "references" / "runbook.md").write_text("x", encoding="utf-8")
+            with _mock.patch("src.kernel.config.SKILLS_DIR", td):
+                payload = skill_personal._zip_from_local_skill_dir(
+                    {"skill_name": "vod-cli", "skill_path": "vod/feedback-loop/vod-cli"})
+        self.assertTrue(payload)
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            names = zf.namelist()
+        self.assertIn("SKILL.md", names)
+        self.assertIn("references/runbook.md", names)
+
+    def test_zip_returns_empty_when_snapshot_missing(self):
+        from unittest import mock as _mock
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with _mock.patch("src.kernel.config.SKILLS_DIR", td):
+                payload = skill_personal._zip_from_local_skill_dir(
+                    {"skill_name": "no-such-skill", "skill_path": "x/y/no-such-skill"})
+        self.assertEqual(payload, b"")
+
+    def test_ensure_scope_does_not_write_empty_package(self):
+        """无对象键 + 无本地快照 → 明确失败，不写空对象（历史 bug：0 字节技能包）。"""
+        row = {"id": 999, "skill_name": "no-pkg", "scope": "official",
+               "skill_path": "x/y/no-pkg", "agent_type": "coding", "description": ""}
+        with mock.patch("src.domains.mgmt.user.db.get_skill_by_id", return_value=row), \
+                mock.patch("src.domains.mgmt.user.db.get_skill_object_key", return_value=""), \
+                mock.patch("src.domains.mgmt.user.db.upsert_skill_obs") as up, \
+                mock.patch.object(skill_personal, "_zip_from_local_skill_dir", return_value=b""):
+            out = skill_personal.ensure_repo_skill(999, "gitcode:o/r", {"id": "u1"})
+        self.assertEqual(out["skill_id"], 0)
+        self.assertEqual(out["reason"], "source_object_missing")
+        up.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
