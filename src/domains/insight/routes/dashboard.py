@@ -12,7 +12,7 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 
 from src.api.deps import require_no_session_token, require_org_member
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
 from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -2151,7 +2151,7 @@ def _host_partial_stale(updated_at: str, timeout: int = _HOST_PARTIAL_TIMEOUT_SE
         # Issue #2126: 存量数据/未知时间不得视为超时（Spec：空值视为未知，不做自动回收）
         return False
     try:
-        from src.api.time_utils import db_now_str
+        from src.kernel.time_utils import db_now_str
         return str(updated_at) <= db_now_str(-timeout)
     except Exception:
         return False
