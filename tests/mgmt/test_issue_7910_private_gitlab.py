@@ -56,7 +56,7 @@ def test_private_http_card_derives_scheme_aware_web_urls(private_card):
     ) == "http://127.0.0.1:18080/imom/public/imom-code/test-grape"
     assert repo_web_urls.issue_url(
         "gitlab-imom:imom/public/imom-code/test-grape", 5
-    ) == "http://192.168.175.208/imom/public/imom-code/test-grape/-/issues/5"
+    ) == "http://127.0.0.1:18080/imom/public/imom-code/test-grape/-/issues/5"
     assert repo_web_urls.issue_path_segment(
         "gitlab-imom:imom/public/imom-code/test-grape") == "-/issues"
     assert repo_web_urls.issue_path_segment("gitcode:grape-dev/grape") == "issues"
@@ -868,6 +868,8 @@ def test_path_decision_cache_key_keeps_real_repo_segments():
 
 
 def test_subgroup_routing_cache_max_entries_env(monkeypatch):
+    from src.api import git_repo_api
+    from src.domains.runtime.routes import issues
     import src.kernel.subgroup_routing as subgroup_routing
 
     calls = []
@@ -995,8 +997,6 @@ def test_subgroup_routing_ordinary_request_throughput(monkeypatch):
                  "query_string": b"", "headers": []}
         assert subgroup_routing._repo_params_allowed(child, scope) is True
     assert len(subgroup_routing._PATH_DECISIONS) <= 2
-<<<<<<< HEAD
-=======
 def test_subgroup_routing_ordinary_repo_paths_skip_managed_lookup(monkeypatch):
     from src.api import git_repo_api
     from src.domains.runtime.routes import issues
@@ -1114,4 +1114,3 @@ def test_subgroup_routing_ordinary_request_throughput(monkeypatch):
     assert p95 < 200
 
 
->>>>>>> a930524710 (Merge origin/feat/issue-7910 routing fast path with A11 A14 B2 fixes)
