@@ -25,6 +25,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 # 单一来源：TTL 常量与「秒 / expires_at<=now 即过期」语义由 grant 模块定义（Issue #4430 CS4）
 from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel import probe_stale_observability as _probe_stale_obs
 from src.domains.mgmt.user.repo_ownership import (  # noqa: F401 - 路由编排按名引用
     _HOST_PERMISSION_CODES,
     _VCS_DENY,
@@ -102,6 +103,22 @@ _MEMBER_REFRESH_WAIT_GRACE = 5.0
 
 # 失效托管探活的最小间隔（秒）：同用户短时间不重复全量探活（0 = 不节流）
 REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
+
+PROBE_STALE_BATCH_DEFAULT = 2
+PROBE_STALE_BATCH_MAX = 20
+
+
+def _resolve_probe_stale_batch(raw=None) -> int:
+    if raw is None:
+        raw = os.environ.get("PROBE_STALE_BATCH")
+    try:
+        value = int(raw) if raw not in (None, "") else PROBE_STALE_BATCH_DEFAULT
+    except (TypeError, ValueError):
+        value = PROBE_STALE_BATCH_DEFAULT
+    return max(1, min(PROBE_STALE_BATCH_MAX, value))
+
+
+PROBE_STALE_BATCH = _resolve_probe_stale_batch()
 
 
 # ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
@@ -959,6 +976,50 @@ def _probe_repo_token(username: str, user_id, provider: str) -> str:
         return ""
 
 
+def _probe_stale_signals(stale_hits):
+    signals = []
+    from src.kernel.token_resolver import TokenResolver
+    from src.domains.mgmt.vcs import create_provider
+    for repo_key, provider, owner, repo_name in stale_hits:
+        bot_token = ""
+        try:
+            bot_token = TokenResolver(create_provider(provider)).read_stored_token(repo_key)
+        except Exception:
+            bot_token = ""
+        bot_token_404 = False
+        if bot_token:
+            try:
+                import urllib.error
+                with _platform_api_get(provider, bot_token,
+                                       _platform_api_root(provider, owner, repo_name)):
+                    pass
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    bot_token_404 = True
+            except Exception:
+                pass
+        signals.append({
+            "repo_key": repo_key,
+            "user_token_404": True,
+            "bot_token_404": bot_token_404,
+        })
+    return signals
+
+
+def _emit_stale_fuse(user_id, stale_repos):
+    stale_count = len(stale_repos)
+    payload = {
+        "stale_count": stale_count,
+        "batch": PROBE_STALE_BATCH,
+        "pending": stale_count,
+        "repos": stale_repos,
+    }
+    from src.domains.insight.observability.events import Event, bus
+    bus.publish(Event(type="probe_stale_fuse", payload=payload))
+    _probe_stale_obs.observe_fuse(stale_count)
+    log_audit("probe_stale_fuse", user_id=user_id, detail=dict(payload))
+
+
 def _probe_stale_repos(user_id):
     """检查当前用户名下的托管仓库在 VCS 上的状态，清理失效的托管记录。
 
@@ -984,6 +1045,7 @@ def _probe_stale_repos(user_id):
 
     all_repos = user_db.get_managed_repos(user_id)
     if not all_repos:
+        _probe_stale_obs.set_pending(0)
         return
 
     # 平台卡目录：未在册平台不探活（不判定=不删数据）
@@ -1009,7 +1071,7 @@ def _probe_stale_repos(user_id):
         return _token_cache[provider]
 
     # 第一步：并发查仓库是否可达（404 = 不可判定：可能已删除，也可能凭据看不见）
-    def _check_exists(item) -> None:
+    def _check_exists(item) -> tuple | None:
         r = item
         repo_key = r["repo_key"]
         # repo_key carries the address the repository answers on; repo_name is a
@@ -1031,12 +1093,16 @@ def _probe_stale_repos(user_id):
                 # 删除的唯一入口是 owner/管理员显式解除托管或上游 repo-deleted 事件。
                 log.warning(f"probe: {repo_key} unreachable (404, unverifiable) — "
                             f"keep managed row, owner action required")
+                return repo_key, provider, owner, repo_name
         except Exception:
             pass  # 超时/网络抖动，不判定
+        return None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
         # 结论（留痕 / 不判定）已在 _check_exists 内落日志，这里只等全部完成
-        list(executor.map(_check_exists, all_repos))
+        stale_hits = [hit for hit in executor.map(_check_exists, all_repos) if hit]
+
+    stale_repos = _probe_stale_signals(stale_hits)
 
     probe_targets = list(all_repos)  # 托管关系一律保留，逐个查 webhook
 
@@ -1167,6 +1233,13 @@ def _probe_stale_repos(user_id):
                                     _host_error_text("webhook_lost"))
         except Exception:
             log.warning(f"managed repos: failed to set pending-repair for {repo_key}")
+
+    stale_count = len(stale_repos)
+    if stale_count > PROBE_STALE_BATCH:
+        log.warning(f"probe: {stale_count} unreachable repos exceed batch={PROBE_STALE_BATCH} (safety fuse)")
+        _emit_stale_fuse(user_id, stale_repos)
+    else:
+        _probe_stale_obs.set_pending(stale_count)
 
     # FR-2.3（Issue #6876）：探活不再触发级联清理。
     # 曾经这里按「user token 404 + bot token 404」删除托管行并清空 16 张关联表，

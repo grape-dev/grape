@@ -75,6 +75,7 @@ EVENT_TYPES = frozenset({
     "pull_worker_upgrade_rejected",  # pull worker 自升级下载被信任链拒绝（非 https/缺 sha256/不匹配；detail 只记 reason/url/sha，不落 token）
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
+    "probe_stale_fuse",
     "managed_repo_metadata_update",  # 托管仓库展示元数据回写（C3：列表页改名刷新 UPDATE managed_repos；detail 只记 repo_key/变更字段，不落凭据）
     "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
