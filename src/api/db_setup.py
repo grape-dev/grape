@@ -12738,6 +12738,31 @@ register_migration(**_M_SKILL_INTRO_OVERRIDE)
 
 # 号段核对（提交前）：源码 register_migration 与四套目标库
 # grape_t_schema_migrations 均未占用 202611190100。
+def _uuid_pk_org_domain_migration():
+    """D105 第三批 org 域字符串化声明（UuidPkMigration 单一声明点，Issue #3382）。
+
+    口径全部收进本声明，两条登记迁移共用同一对象：
+
+    - SQLite 引用列 TEXT 亲和归一（organization.owner_id / org_member.org_id·invited_by /
+      org_invitation.org_id·inviter_id / 核心表 org_id）——纯 CAST 会被 INTEGER
+      亲和翻回 integer，必须整表重建 + CAST 保值；
+    - 哨兵 0/'0'/NULL → ''（''=全局/未归属，对齐 owner 列 ''=unowned 口径）；
+    - MySQL 按列目标型放宽（`_ORG_MYSQL_TEXT_COLS`）：主键/唯一键成员用 VARCHAR(36)
+      （MySQL 不允许 TEXT 直接进主键/索引 1170），核心表 org_id 用 TEXT（与全新库
+      `ADD COLUMN org_id TEXT` 一致）；跨域视图跳过、存量数值 DEFAULT 随列保留；
+    - 危险 DDL（MODIFY / RENAME / DROP）经 `_destructive_ddl`（cleanup 门槛）：
+      被拦下 raise 不盖章，转换后复检列型不误报成功。
+    """
+    from src.api.uuid_pk_migration import UuidPkMigration
+    return UuidPkMigration(
+        pk_table="organization",
+        sqlite_text_affinity_cols=_ORG_TEXT_COLS,
+        sentinel_rewrite_cols=_ORG_TEXT_COLS,
+        mysql_col_types=_ORG_MYSQL_TEXT_COLS,
+        destructive_ddl_hook=_destructive_ddl,
+    )
+
+
 def _fn_normalize_org_domain_text() -> None:
     """D105 第三批 org 域字符串化（存量补齐；幂等，按域进程各跑一次）。
 
