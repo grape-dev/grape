@@ -7,20 +7,19 @@ decides whether such a URL may be contacted.
 """
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from src.kernel.endpoint_guard import (
     EndpointGuardError,
+    assert_public_host,
     open_no_redirect,
     validate_endpoint_url,
 )
 
 
 def validate_llm_base_url(base_url: str) -> str:
-    """Static structural check: http/https, no userinfo, host/port valid.
-
-    默认与 Provider 端点同口径：内网 HTTP 的 LLM 网关（如 http://10.x:4000/v1）
-    无需额外开关即可用；结构校验仍拦截非 http(s)、userinfo、坏端口。
-    """
-    return validate_endpoint_url(base_url)
+    """Fail-closed static check: https only, no userinfo, no literal private IP."""
+    return validate_endpoint_url(base_url, allow_http=False, require_public=True)
 
 
 def chat_completions_url(base_url: str) -> str:
@@ -36,9 +35,8 @@ def chat_completions_url(base_url: str) -> str:
 
 
 def safe_llm_request(request, timeout: float | None = None):
-    """POST without redirects; timeout clamped by the guard.
-
-    静默默认放宽：不再在请求前拒绝解析到私网的域名（内网 LLM 域名/网段需要）；
-    重定向仍被禁止。
-    """
+    """POST without redirects after re-checking the resolved host (DNS rebinding)."""
+    url = str(getattr(request, "full_url", "") or "")
+    parts = urlsplit(url)
+    assert_public_host(parts.hostname or "", parts.port)
     return open_no_redirect(request, timeout=timeout)

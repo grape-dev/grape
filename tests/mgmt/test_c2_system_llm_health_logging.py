@@ -164,28 +164,26 @@ def test_incomplete_credentials_warns_without_external_call(monkeypatch, caplog)
         _cleanup()
 
 
-def test_plain_http_endpoint_accepted_and_requested(monkeypatch, caplog):
+def test_plain_http_endpoint_rejected_before_request(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
     _seed_cred(base_url="http://api.example.test/v1")
     calls = []
 
-    class _Resp:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def _ok(req, timeout=None):
+    def _no_call(*a, **k):
         calls.append(1)
-        return _Resp()
 
-    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _ok)
+    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _no_call)
     try:
         out = _health(monkeypatch)
-        assert out["ok"] is True and out["status_code"] == 200
-        assert calls == [1]
+        assert out["ok"] is False and out["status_code"] == 0
+        assert out["error_code"] == "endpoint_scheme_not_allowed"
+        assert calls == [], "危险 endpoint 不得发起外部请求"
+        warns = [r for r in caplog.records if "health-check blocked" in r.getMessage()]
+        assert len(warns) == 1
+        msg = warns[0].getMessage()
+        for frag in ("error=endpoint_rejected", "code=endpoint_scheme_not_allowed"):
+            assert frag in msg, f"拒绝日志缺字段 {frag}: {msg}"
+        assert "sk-secret" not in " ".join(_system_llm_msgs(caplog))
     finally:
         _cleanup()
 
@@ -214,27 +212,23 @@ def test_invalid_scheme_endpoint_rejected_before_request(monkeypatch, caplog):
         _cleanup()
 
 
-def test_internal_private_llm_endpoint_accepted(monkeypatch):
-    _seed_cred(base_url="http://192.168.0.17:4000/v1")
+@pytest.mark.parametrize("base_url", [
+    "https://169.254.169.254/latest/meta-data",
+    "https://198.51.100.10/v1",
+])
+def test_private_ip_endpoint_rejected_before_request(monkeypatch, base_url):
+    _seed_cred(base_url=base_url)
     calls = []
 
-    class _Resp:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def _ok(req, timeout=None):
+    def _no_call(*a, **k):
         calls.append(1)
-        return _Resp()
 
-    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _ok)
+    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _no_call)
     try:
         out = _health(monkeypatch)
-        assert out["ok"] is True and calls == [1]
+        assert out["ok"] is False
+        assert out["error_code"] == "endpoint_private_network"
+        assert calls == []
     finally:
         _cleanup()
 

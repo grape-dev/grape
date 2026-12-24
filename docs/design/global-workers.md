@@ -444,14 +444,14 @@ General Settings、凭据/配额/平台故障 → 管理员。
 
 ### 10.22.13a 部署前置条件：内网/HTTP Provider、存量绑定与 Worker 升级顺序（#7887）
 
-- **内网 / HTTP 端点默认放宽（口径一致），保证存量部署服务正常**：`endpoint_guard` 默认策略
-  统一为「http 与 https 均可、主机不限（内网/本机/公网都行）」，结构校验仍在（仅 http/https、
-  必须带主机、禁止 userinfo、端口合法）；Provider 端点与系统 LLM 基准 URL 全部同口径，
-  存量内网 HTTP 部署（如 `http://192.168.0.17:3000` 的 Provider、内网 `http://10.x:4000/v1`
-  的 LLM 网关）升级重启即可用，**无需任何环境变量**。出站仍禁止重定向、超时封顶；
-  `require_public=True` / `assert_public_host` 保留为显式严格选项但默认不启用。
-  历史变量 `GRAPE_ALLOW_INSECURE_HTTP`、`GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` 保留兼容，
-  已不再必需；`RUNTIME_CA_BUNDLE` 仍用于私有 CA（HTTPS 自签/内网 CA）。
+- **内网 / HTTP Provider 默认安全策略不放宽**：平台默认只接受公网 HTTPS Provider 端点，
+  管理台写入、Worker 拉配置与建箱前校验同用这一默认门禁（系统 LLM 基准 URL 也保持严格）。
+  确实需要内网或 HTTP 沙箱平台时，由部署方显式设置**两把独立开关**（默认值不变，不影响
+  公网 Provider 与普通 Worker 路径）：
+  - `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`：仅放开内网/私网主机；
+  - `GRAPE_ALLOW_INSECURE_HTTP=1`：仅放开明文 `http://` 端点（默认仅接受 `https://`）；
+  - `RUNTIME_CA_BUNDLE`：私有 CA 证书路径（HTTPS 自签/内网 CA 时配置）。
+  出站前仍会对解析后的目标主机做公网校验以阻止 DNS rebinding，且禁止重定向、超时封顶。
 - **存量 Provider 绑定回填（向前兼容）**：升级迁移会为 `runtime_credential_id > 0` 的旧
   Provider 幂等补一行 `role=primary` 绑定到 `grape_t_sandbox_provider_workers`（SQLite/MySQL
   均用各自 `INSERT OR IGNORE`，不覆盖已有绑定，不改旧 `runtime_credential_id` 字段语义）。
@@ -478,8 +478,8 @@ General Settings、凭据/配额/平台故障 → 管理员。
 - **内网 HTTP 控制面下的 Worker 自升级**：pull worker 自升级下载安装脚本的信任闸默认仍
   只接受 HTTPS；但 Worker 已把控制面地址显式配置为 `http://` 的既有部署继续允许走 HTTP
   （向后兼容，无需新增环境变量）。HTTPS 控制面不会因为 URL 变成 HTTP 而放行；也可用平台
-  已有的 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行（与内网 Provider 共用一个开关，不新增
-  第二个变量）。建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker 的
+  已有的 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行（与内网 Provider 的明文 HTTP 开关共用，
+  不新增额外变量）。建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker 的
   自动升级下载路径不变，旧 Worker 不受影响。
 - **管理台 401 / 403 语义分离**：401（会话过期）才清空 Provider/Worker 列表、停止轮询并
   引导重新登录；403（权限不足）不清空已加载数据、不引导重登，仅展示错误文案（重登解决
