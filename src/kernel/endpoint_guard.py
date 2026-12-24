@@ -2,7 +2,8 @@
 
 Contract:
 - scheme: ``https`` only; ``http`` requires an explicit ``GRAPE_ALLOW_INSECURE_HTTP``
-  opt-in and is never acceptable for credentialed production endpoints;
+  opt-in (for generic endpoints) or ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` (which
+  covers internal providers, including their usual plain-HTTP endpoints);
 - host: no userinfo, and literal IPs must be public (loopback, private, link-local,
   CGNAT, multicast, reserved and IPv6 ULA/link-local are rejected);
 - DNS answers can be checked right before a request so a public name cannot point
@@ -173,18 +174,35 @@ def validate_endpoint_url(url: str, *, allow_http: bool = False,
     return raw
 
 
+def _provider_http_allowed(url: str, allow_http: bool) -> bool:
+    """内网开关仅放行「字面私网 IP」的 http；公网 http 仍需 HTTP 开关。"""
+    if allow_http or _http_opt_in():
+        return True
+    if not _private_provider_opt_in():
+        return False
+    try:
+        _host = urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        return False
+    _addr = _parse_ip(_host)
+    return bool(_addr is not None and not _ip_is_public(_addr))
+
+
 def validate_provider_endpoint_url(url: str, *, allow_http: bool = False) -> str:
     """Validate a sandbox-provider endpoint (admin-configured, worker-consumed).
 
-    Same URL checks as :func:`validate_endpoint_url`; literal private/loopback
-    hosts are additionally accepted when the deployment explicitly opts in via
-    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`` (cluster-internal ELB/NodePort).
-    Plain HTTP still requires ``GRAPE_ALLOW_INSECURE_HTTP=1`` (or ``allow_http``).
-    Without the opt-in this is the unchanged strict public-HTTPS gate.
+    Same URL checks as :func:`validate_endpoint_url`; cluster-internal
+    providers (documented ``Worker -> Cube: internal ELB/NodePort``) are
+    accepted with a single explicit operator opt-in
+    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1``: it allows literal private /
+    loopback hosts **and** plain HTTP to those internal hosts (the usual
+    internal-platform scheme). Public HTTP and public hosts keep the strict
+    gate; generic (LLM/public) endpoints ignore both provider opt-ins.
     """
+    _private_opt_in = _private_provider_opt_in()
     return validate_endpoint_url(
-        url, allow_http=allow_http,
-        require_public=not _private_provider_opt_in())
+        url, allow_http=_provider_http_allowed(url, allow_http),
+        require_public=not _private_opt_in)
 
 
 def assert_public_host(host: str, port: int | None = None) -> list[str]:

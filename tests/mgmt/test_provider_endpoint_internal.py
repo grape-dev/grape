@@ -28,8 +28,9 @@ INTERNAL = "http://10.0.0.10:31030"
 
 
 def _opt_in(monkeypatch):
+    """内网 Provider 只需一个开关：允许私网主机 + 其常用的 http 明文。"""
     monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
-    monkeypatch.setenv("GRAPE_ALLOW_INSECURE_HTTP", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
 
 
 def test_default_gate_still_rejects_internal_http(monkeypatch):
@@ -55,6 +56,14 @@ def test_opt_in_does_not_relax_generic_endpoint_guard(monkeypatch):
     _opt_in(monkeypatch)
     with pytest.raises(EndpointGuardError):
         validate_endpoint_url(INTERNAL)
+
+
+def test_single_private_opt_in_does_not_allow_public_http(monkeypatch):
+    """单开关只覆盖内网 Provider；公网 http 仍需显式 HTTP 开关。"""
+    _opt_in(monkeypatch)
+    with pytest.raises(EndpointGuardError) as exc:
+        validate_provider_endpoint_url("http://example.com:3000")
+    assert exc.value.code == eg.CODE_SCHEME
 
 
 def test_admin_write_boundary_allows_internal_under_opt_in(monkeypatch):

@@ -448,8 +448,10 @@ General Settings、凭据/配额/平台故障 → 管理员。
   `validate_provider_endpoint_url()` 会跳过不合规地址（管理台写入也会被拦）。确实需要内网
   或 HTTP 沙箱平台时，由部署方显式设置环境变量（代码/默认值不变，不影响公网 Provider 与
   普通 Worker 路径）：
-  - `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`：允许内网/私网地址 Provider；
-  - `GRAPE_ALLOW_INSECURE_HTTP=1`：允许 `http://` Provider 端点；
+  - `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`：**内网 Provider 只需这一个开关**，同时允许
+    私网/回环主机，以及指向私网 IP 的 `http://`（不放行公网 `http://`，也不放宽 LLM/通用端点）；
+  - `GRAPE_ALLOW_INSECURE_HTTP=1`：仅泛化 HTTP 放行（如公网 http、内网域名 http、自升级下载）
+    时需要；内网 IP Provider 不要求再配这个变量；
   - `RUNTIME_CA_BUNDLE`：私有 CA 证书路径（HTTPS 自签/内网 CA 时配置）。
 - **存量 Provider 绑定回填（向前兼容）**：升级迁移会为 `runtime_credential_id > 0` 的旧
   Provider 幂等补一行 `role=primary` 绑定到 `grape_t_sandbox_provider_workers`（SQLite/MySQL
