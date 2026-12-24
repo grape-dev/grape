@@ -10,16 +10,11 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from src.kernel.endpoint_guard import (
-    DEFAULT_TIMEOUT_SEC,
-    MAX_TIMEOUT_SEC,
     EndpointGuardError,
     assert_public_host,
     open_no_redirect,
     validate_endpoint_url,
 )
-
-LLM_HEALTH_TIMEOUT_SEC = DEFAULT_TIMEOUT_SEC
-MAX_LLM_HEALTH_TIMEOUT_SEC = MAX_TIMEOUT_SEC
 
 
 def validate_llm_base_url(base_url: str) -> str:
