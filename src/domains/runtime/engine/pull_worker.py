@@ -107,8 +107,9 @@ def _maybe_self_upgrade(client: RuntimeClient, latest: str) -> None:
     import tempfile
     import urllib.request
     url = str(client.base or "").rstrip("/") + _UPGRADE_SCRIPT
-    # 信任链 1/2：HTTPS only（http 需显式 GRAPE_ALLOW_INSECURE，默认拒绝）。
-    allowed, why = check_install_url(url)
+    # 信任链 1/2：HTTPS 控制面默认只允许 HTTPS；已显式配置的 HTTP 控制面
+    # 沿用同一 scheme（兼容既有部署），显式 GRAPE_ALLOW_INSECURE/INSECURE_HTTP 仍可放行。
+    allowed, why = check_install_url(url, configured_base=str(client.base or ""))
     if not allowed:
         _refuse_upgrade("insecure_url", {"url": url, "detail": why})
         return

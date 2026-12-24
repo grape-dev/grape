@@ -14,8 +14,9 @@ Gates:
 - transport: HTTPS only; plain HTTP is accepted only with the explicit
   ``GRAPE_ALLOW_INSECURE=1`` opt-in (local/testing escape hatch, default deny).
   The provider-side explicit HTTP opt-in ``GRAPE_ALLOW_INSECURE_HTTP=1`` is
-  accepted as an alias so an internal-HTTP deployment does not need two flags;
-  the default remains deny and HTTPS is unchanged.
+  accepted as an alias, and an HTTP controller base already configured on the
+  worker keeps working without a new flag (backward compatibility). HTTPS-only
+  default remains for HTTPS controllers and any mismatch.
 - integrity: caller-supplied sha256 pin (env names differ per face). Callers
   decide whether a missing pin is fatal; both worker faces verify the pin when
   present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
@@ -87,15 +88,22 @@ def allow_insecure_install_url() -> bool:
             or _env_flag("GRAPE_ALLOW_INSECURE_HTTP"))
 
 
-def check_install_url(url: str) -> "tuple[bool, str]":
-    """(allowed, reason). HTTPS always; HTTP only under explicit opt-in."""
+def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]":
+    """(allowed, reason). HTTPS always; HTTP only under explicit opt-in or when
+    the worker is already configured with an HTTP controller base (backward
+    compatible with deployments that have always used plain HTTP)."""
     scheme = str(urlsplit(str(url or "")).scheme or "").strip().lower()
     if scheme == "https":
         return True, ""
-    if scheme == "http" and allow_insecure_install_url():
-        return True, "insecure_http_allowed"
-    return False, ("install script URL must be https (set GRAPE_ALLOW_INSECURE=1 "
-                   "or GRAPE_ALLOW_INSECURE_HTTP=1 explicitly for internal HTTP); "
+    if scheme == "http":
+        if allow_insecure_install_url():
+            return True, "insecure_http_allowed"
+        base_scheme = str(urlsplit(str(configured_base or "")).scheme or "").strip().lower()
+        if base_scheme == "http":
+            return True, "insecure_http_matches_controller"
+    return False, ("install script URL must be https (or match an explicitly "
+                   "configured http controller; GRAPE_ALLOW_INSECURE=1 / "
+                   "GRAPE_ALLOW_INSECURE_HTTP=1 also opt in); "
                    f"got {scheme or 'missing'} scheme")
 
 
