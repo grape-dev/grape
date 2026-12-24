@@ -82,26 +82,33 @@ def check_python_version():
 
 
 def check_core_deps():
-    """2. 核心依赖检查"""
-    core_modules = [
-        ("fastapi", "fastapi"),
-        ("uvicorn", "uvicorn"),
-        ("aiohttp", "aiohttp"),
-        ("pyyaml", "yaml"),
-        ("bcrypt", "bcrypt"),
-        ("python-jose", "jose"),
-    ]
-    missing = []
-    for pkg, mod in core_modules:
-        ok, err = _try_import(mod)
-        if not ok:
-            missing.append(pkg)
+    """2. 核心依赖检查（清单驱动，Issue #7578）
+
+    期望模块集来自 ``pyproject.toml`` 的 ``[project].dependencies``（与 PR 门禁预检同一份派生），
+    不再另维护硬列表；清单或预检脚本不可读时退回固定列表，避免自检本身成为单点。
+    """
+    try:
+        from check_declared_deps import derive_manifest, find_missing, install_hint
+        _missing_rows = find_missing({"core": derive_manifest(_PROJECT_ROOT)["core"]})
+        missing = [spec for _, spec, _ in _missing_rows]
+        fix = install_hint(_missing_rows)
+    except (ImportError, OSError, ValueError, KeyError):  # 脚本缺失 / 清单不可解析 → 硬列表兜底
+        core_modules = [
+            ("fastapi", "fastapi"),
+            ("uvicorn", "uvicorn"),
+            ("aiohttp", "aiohttp"),
+            ("pyyaml", "yaml"),
+            ("bcrypt", "bcrypt"),
+            ("python-jose", "jose"),
+        ]
+        missing = [pkg for pkg, mod in core_modules if not _try_import(mod)[0]]
+        fix = "python3 -m pip install -e '.[all]'"
 
     if missing:
         return CheckResult(
             "核心依赖", "error",
             f"缺失: {', '.join(missing)}",
-            f"pip install -e '.[all]'"
+            fix
         )
     return CheckResult("核心依赖", "ok", "全部已安装")
 
