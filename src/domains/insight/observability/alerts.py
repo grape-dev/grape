@@ -1469,9 +1469,9 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
-def _scan_open_event_policy(c, rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
+def _scan_open_event_policy(rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
                             new_events: List[Dict[str, Any]], seen_ids: set,
-                            now: datetime, now_iso: str, detail_fn=None) -> None:
+                            now: datetime, detail_fn=None) -> None:
     name = rule["name"]
     metric = rule["metric"]
     thr = float(rule["threshold"])
@@ -2013,8 +2013,8 @@ def evaluate_rules() -> Dict[str, Any]:
                 # 走整轮预取缓存（等价于原"逐规则查一次 status='firing'"，但不再发查询）：
                 # 缓存里同时含本轮新建的开放事件（新建时已写入），已收口的条目已移除。
                 _scan_open_event_policy(
-                    c, r, _open_by_rule.get(rule_id, {}), new_events, _seen_ids,
-                    now, now_iso,
+                    r, _open_by_rule.get(rule_id, {}), new_events, _seen_ids,
+                    now,
                     detail_fn=((lambda rk: _serial_pr_detail_text(repo_m, rk))
                                if metric == "serial_pr_blocked" else None))
             except Exception as e:
@@ -2040,15 +2040,12 @@ def evaluate_rules() -> Dict[str, Any]:
     for (_rid, _dim), _ev in _open_cache.items():
         _open_by_rule.setdefault(_rid, {})[_dim] = _ev
     try:
-        with db_lock:
-            c = db.cursor()
-            for r in rules:
-                if (r.get("kind") or "metric") != "gap":
-                    continue
-                _scan_open_event_policy(
-                    c, r, _open_by_rule.get(int(r["id"]), {}), new_events, _seen_ids,
-                    now, now_iso)
-            db.commit()
+        for r in rules:
+            if (r.get("kind") or "metric") != "gap":
+                continue
+            _scan_open_event_policy(
+                r, _open_by_rule.get(int(r["id"]), {}), new_events, _seen_ids,
+                now)
     except Exception as e:
         log.warning(f"obs alert policy scan failed (gap): {e}")
 
@@ -2189,6 +2186,10 @@ def _mark_deferred(event_id: int, now_iso: str) -> None:
         log.warning(f"obs mark deferred failed: {e}")
 
 
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any]) -> bool:
+    return _policy.escalation_pending(rule, ev)
+
+
 async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
                            stats: Dict[str, int]) -> bool:
     """按渠道投递一条文本；返回是否至少成功一次（stats 原地累加）。"""
@@ -2267,6 +2268,10 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
                         _db.commit()
                 except Exception:
                     pass
+                if ev.get("escalated"):
+                    _mark_escalated([int(ev["id"])], now_iso)
+                    log.info(f"obs alert escalation undeliverable (no channel): "
+                             f"{ev.get('rule_name')} {ev.get('dim_key')}")
             continue
         if action == "defer":
             stats["deferred"] += 1
@@ -2281,6 +2286,7 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
             continue
 
         text = _event_text(ev, rule)
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev, text, stats)
         if did_send:
             log.info(f"obs alert notified: {text}")
@@ -2288,6 +2294,11 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
                 _mark_notified([int(ev["id"])], now_iso)
                 if ev.get("escalated"):
                     _mark_escalated([int(ev["id"])], now_iso)
+        elif (ev.get("escalated") and int(ev.get("id") or 0)
+              and int(stats.get("failed") or 0) <= before_failed):
+            _mark_escalated([int(ev["id"])], now_iso)
+            log.info(f"obs alert escalation undeliverable: {ev.get('rule_name')} "
+                     f"{ev.get('dim_key')}")
     return stats
 
 
@@ -2304,21 +2315,28 @@ async def flush_aggregates() -> Dict[str, int]:
     now_iso = _iso(_now())
     for g in due:
         rule = _rule_by_name(g.get("rule_name") or "") or {}
+        if g.get("escalated") and g.get("escalate_channels"):
+            rule = {**rule, "notify_channels": g["escalate_channels"]}
         if not (rule.get("notify_channels") or "").strip():
-            stats["failed"] += 0
             log.info(f"obs aggregate summary (无渠道，仅记录): {_aggregate_text(g)}")
+            _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+            if g.get("escalated_ids"):
+                _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
             continue
         text = _aggregate_text(g)
         # 汇总涉及多个仓库 → 收件人取并集
         ev_like = {"repo_key": "", "repo_keys": g.get("repos") or [],
                    "rule_name": g.get("rule_name"), "level": g.get("level")}
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev_like, text, stats)
         stats["summaries"] += 1
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
-        if did_send and g.get("escalated_ids"):
+        if g.get("escalated_ids") and (did_send or int(stats.get("failed") or 0) <= before_failed):
             _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
+            if not did_send:
+                log.info(f"obs aggregate escalation undeliverable: {g.get('rule_name')}")
     return stats
 
 

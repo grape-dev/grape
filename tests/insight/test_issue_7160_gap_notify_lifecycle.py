@@ -479,3 +479,95 @@ def test_insight_alert_loop_wires_device_lifecycle_migration():
     src = inspect.getsource(server_tasks.start_insight_tasks)
     assert "mark_silent_devices" in src
     assert "_obs_alert_loop" in src
+
+
+def test_escalation_undeliverable_marks_escalated_and_resolves(monkeypatch):
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    dim = f"runtime:{rid}"
+    al.evaluate_rules()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+
+    async def _no_recipient(rule, ev, text, stats):
+        stats["no_recipient"] += 1
+        return False
+
+    monkeypatch.setattr(al, "_send_event_text", _no_recipient)
+    s = _notify(esc)
+    assert s["sent"] == 0 and s["no_recipient"] >= 1, s
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and (row["escalated_at"] or "").strip(), row
+    assert gmod.probe_all()["gap_resolved"] >= 1
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
+def test_escalation_no_channel_marks_escalated_and_resolves():
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": ""}')
+    dim = f"runtime:{rid}"
+    al.evaluate_rules()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+
+    s = _notify(esc)
+    assert s["skipped"] >= 1 and s["sent"] == 0, s
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and (row["escalated_at"] or "").strip(), row
+    assert gmod.probe_all()["gap_resolved"] >= 1
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
+def test_aggregate_escalation_keeps_channel_severity_and_marks_escalated(monkeypatch):
+    import asyncio
+
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="",
+              aggregate_mode="rule", aggregate_window_sec=300,
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    dim = f"runtime:{rid}"
+    al.evaluate_rules()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+
+    sent = []
+
+    async def _fake_send(rule, ev, text, stats):
+        stats["sent"] += 1
+        sent.append({"channels": rule.get("notify_channels"), "text": text})
+        return True
+
+    monkeypatch.setattr(al, "_send_event_text", _fake_send)
+    al._policy.AGGREGATOR.clear()
+    try:
+        s = _notify(esc)
+        assert s["aggregated"] == 1 and s["sent"] == 0, s
+        g = list(al._policy.AGGREGATOR._groups.values())[0]
+        assert g["severity"] == "critical" and g["escalate_channels"] == "feishu", g
+        g["window_end"] = _now() - timedelta(seconds=1)
+        loop = asyncio.new_event_loop()
+        try:
+            f = loop.run_until_complete(al.flush_aggregates())
+        finally:
+            loop.close()
+        assert f["summaries"] == 1 and f["sent"] == 1, f
+        assert sent and sent[0]["channels"] == "feishu", sent
+        assert "升级" in sent[0]["text"] and "critical" in sent[0]["text"], sent
+        row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+        assert (row["escalated_at"] or "").strip(), row
+    finally:
+        al._policy.AGGREGATOR.clear()

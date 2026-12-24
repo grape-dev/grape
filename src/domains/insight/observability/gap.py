@@ -138,7 +138,7 @@ def _hold_for_escalation(c, rule: Dict[str, Any], open_ev: Optional[Dict[str, An
                          dim: str, value: Optional[float], now: datetime,
                          open_cache=None) -> bool:
     from src.domains.insight.observability import alerts as al
-    if open_ev is None or not al._policy.escalation_pending(rule, open_ev):
+    if open_ev is None or not al.escalation_pending(rule, open_ev):
         return False
     if value is not None:
         _touch_open_event(c, open_ev, value, now, int(rule["id"]), dim, open_cache)

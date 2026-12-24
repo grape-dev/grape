@@ -390,8 +390,8 @@ class Aggregator:
                  "severity": normalize_severity(rule.get("severity") or ev.get("severity")),
                  "metric": ev.get("metric") or rule.get("metric"), "threshold": ev.get("threshold"),
                  "mode": mode, "started_at": now, "window_end": now + timedelta(seconds=window),
-                 "event_ids": [], "escalated_ids": [], "dims": [], "repos": [],
-                 "max_value": None, "escalated": False}
+                 "event_ids": [], "escalated_ids": [], "escalate_channels": "",
+                 "dims": [], "repos": [], "max_value": None, "escalated": False}
             self._groups[key] = g
         if mode == "period":
             # 周期聚合固定节拍：窗口末 = 当前节拍结束
@@ -413,6 +413,14 @@ class Aggregator:
                 pass
         if ev.get("escalated"):
             g["escalated"] = True
+            g["severity"] = more_severe(g.get("severity"), ev.get("severity"))
+            ch = (ev.get("_escalate_channels") or "").strip()
+            if ch:
+                merged = [x.strip() for x in (g.get("escalate_channels") or "").split(",") if x.strip()]
+                for token in (x.strip() for x in ch.split(",")):
+                    if token and token not in merged:
+                        merged.append(token)
+                g["escalate_channels"] = ",".join(merged)
             if eid and int(eid) not in g["escalated_ids"]:
                 g["escalated_ids"].append(int(eid))
 
