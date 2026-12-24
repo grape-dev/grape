@@ -463,10 +463,10 @@ General Settings、凭据/配额/平台故障 → 管理员。
   配置；升级前先用只读方式确认 `worker_version`/capability 上报。
 - **内网 HTTP 控制面下的 Worker 自升级**：pull worker 自升级下载安装脚本的信任闸默认仍
   只接受 HTTPS；但 Worker 已把控制面地址显式配置为 `http://` 的既有部署继续允许走 HTTP
-  （向后兼容，无需新增环境变量）。HTTPS 控制面不会因为 URL 变成 HTTP 而放行；也可用
-  `GRAPE_ALLOW_INSECURE=1` 或兼容别名 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行。建议同时
-  配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker 的自动升级下载路径不变，旧
-  Worker 不受影响。
+  （向后兼容，无需新增环境变量）。HTTPS 控制面不会因为 URL 变成 HTTP 而放行；也可用平台
+  已有的 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行（与内网 Provider 共用一个开关，不新增
+  第二个变量）。建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验脚本完整性。普通 Worker 的
+  自动升级下载路径不变，旧 Worker 不受影响。
 
 ### 10.22.13 数值来源与调优
 

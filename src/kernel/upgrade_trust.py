@@ -11,12 +11,10 @@ private-CA resolution and sha256 verification apply to both. Kernel level so
 neither runtime module has to import the other (or mgmt).
 
 Gates:
-- transport: HTTPS only; plain HTTP is accepted only with the explicit
-  ``GRAPE_ALLOW_INSECURE=1`` opt-in (local/testing escape hatch, default deny).
-  The provider-side explicit HTTP opt-in ``GRAPE_ALLOW_INSECURE_HTTP=1`` is
-  accepted as an alias, and an HTTP controller base already configured on the
-  worker keeps working without a new flag (backward compatibility). HTTPS-only
-  default remains for HTTPS controllers and any mismatch.
+- transport: HTTPS by default; plain HTTP is accepted when the worker's
+  configured controller base is already HTTP (backward compatibility) or with
+  the single explicit ``GRAPE_ALLOW_INSECURE_HTTP=1`` opt-in shared with
+  endpoint policy. HTTPS controllers and scheme mismatches stay denied.
 - integrity: caller-supplied sha256 pin (env names differ per face). Callers
   decide whether a missing pin is fatal; both worker faces verify the pin when
   present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
@@ -79,13 +77,11 @@ def curl_tls_args() -> list[str]:
 def allow_insecure_install_url() -> bool:
     """Plain-HTTP download opt-in.
 
-    ``GRAPE_ALLOW_INSECURE=1`` is the install-download switch; the existing
-    provider HTTP switch ``GRAPE_ALLOW_INSECURE_HTTP=1`` is accepted as a
-    compatible alias for deployments that already enabled internal HTTP.
-    Both are explicit opt-ins; the default remains HTTPS-only.
+    Reuse the platform's existing explicit HTTP switch
+    ``GRAPE_ALLOW_INSECURE_HTTP=1`` so operators have only one flag for
+    internal/plain-HTTP deployments. The default remains HTTPS-only.
     """
-    return (_env_flag("GRAPE_ALLOW_INSECURE")
-            or _env_flag("GRAPE_ALLOW_INSECURE_HTTP"))
+    return _env_flag("GRAPE_ALLOW_INSECURE_HTTP")
 
 
 def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]":
@@ -102,8 +98,8 @@ def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]"
         if base_scheme == "http":
             return True, "insecure_http_matches_controller"
     return False, ("install script URL must be https (or match an explicitly "
-                   "configured http controller; GRAPE_ALLOW_INSECURE=1 / "
-                   "GRAPE_ALLOW_INSECURE_HTTP=1 also opt in); "
+                   "configured http controller; set "
+                   "GRAPE_ALLOW_INSECURE_HTTP=1 to opt in); "
                    f"got {scheme or 'missing'} scheme")
 
 
