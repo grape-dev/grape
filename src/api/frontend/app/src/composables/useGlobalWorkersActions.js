@@ -71,6 +71,8 @@ export function useGlobalWorkersActions({
   let scanPollStarted = 0
   let scanPollEpoch = 0
   let scanPollFailures = 0
+  let scanSoftQueued = false
+  let scanBackoffStep = 0
   let probeTimer = null
   let probePollStarted = 0
   let probePollEpoch = 0
@@ -466,6 +468,8 @@ function clearScanTimer() {
   if (scanTimer) { clearTimeout(scanTimer); scanTimer = null }
   scanPollStarted = 0
   scanPollFailures = 0
+  scanSoftQueued = false
+  scanBackoffStep = 0
 }
 
 function clearProbePolling() {
@@ -563,7 +567,9 @@ async function scan() {
     scanPollStarted = Date.now()
     const epoch = ++scanPollEpoch
     const reason = String(d.reason || '')
-    if (reason === 'NO_SCAN_EXECUTOR' || reason === 'NO_MATCHING_CAPABILITY') {
+    scanSoftQueued = reason === 'NO_SCAN_EXECUTOR' || reason === 'NO_MATCHING_CAPABILITY'
+    scanBackoffStep = 0
+    if (scanSoftQueued) {
       // 兼容改造：无在线 Worker/能力暂不匹配时服务端已软入队；明确告知等待 Worker，
       // 不再把按钮置灰或误报为失败。
       setNotice('success', tr('scan_queued_for_worker'))
@@ -592,6 +598,7 @@ async function pollJob(epoch = scanPollEpoch) {
   if (scanPollStarted && Date.now() - scanPollStarted > 600000) {
     setNotice('error', tr('scan_timeout'))
     scanPollStarted = 0
+    scanSoftQueued = false
     job.value = null
     jobId.value = ''
     return
@@ -606,12 +613,22 @@ async function pollJob(epoch = scanPollEpoch) {
     } else if (st === 'failed') {
       setNotice('error', tr('scan_failed', { err: humanizeErrorText(job.value.error || 'unknown') }))
     } else {
-      scanTimer = setTimeout(() => pollJob(epoch), 1500)
+      // 软入队等 Worker 期间按 3s→6s→15s→30s 退避，避免 10 分钟白跑约 400 次请求；
+      // 任务进入 running（或正常扫描）立即恢复 1.5s 快轮询。
+      let delay = 1500
+      if (scanSoftQueued && st === 'queued') {
+        delay = [3000, 6000, 15000, 30000][Math.min(scanBackoffStep, 3)]
+        scanBackoffStep += 1
+      } else {
+        scanBackoffStep = 0
+      }
+      scanTimer = setTimeout(() => pollJob(epoch), delay)
     }
   } catch (e) {
     if (noteAdminAuthError(e, authError, tr)) {
       if (scanTimer) { clearTimeout(scanTimer); scanTimer = null }
       scanPollStarted = 0
+      scanSoftQueued = false
       error.value = e.message
       return
     }

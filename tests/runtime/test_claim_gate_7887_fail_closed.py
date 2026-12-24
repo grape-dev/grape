@@ -101,7 +101,8 @@ class _OldRuntimeCursor:
         self.error = error
 
     def execute(self, sql, params=()):
-        if "WHERE id=?" not in sql and "id=?" not in sql:
+        if ("WHERE id=?" not in sql and "id=?" not in sql
+                and "WHERE id IN (" not in sql):
             raise AssertionError(sql)
         if "FROM agent_runtimes WHERE id=?" in sql and "probe_status" in sql:
             self._row = (("ok", 9, 1, 1, "available", "w-old")
@@ -115,6 +116,10 @@ class _OldRuntimeCursor:
         if "COALESCE(runtime_type" in sql:
             if self.missing_all:
                 raise RuntimeError("no such column: runtime_type")
+            if "WHERE id IN (" in sql:
+                self._rows = [(int(i), "cube", '{"max_sandboxes": 2}')
+                              for i in (params or ())]
+                return self
             self._row = (1, "cube", '{"max_sandboxes": 2}')
             return self
         self._row = ("",)
@@ -122,6 +127,31 @@ class _OldRuntimeCursor:
 
     def fetchone(self):
         return self._row
+
+    def fetchall(self):
+        return getattr(self, "_rows", [])
+
+
+def test_old_schema_compat_rows_fetched_in_one_batch_query():
+    """老库缺 session/容量列时，兼容回查对多个 runtime 只发一次 IN 批量查询。"""
+    from src.domains.runtime.engine.claim_gate import _read_capacity_compat_rows
+
+    calls = []
+
+    class _BulkCursor:
+        def execute(self, sql, params=()):
+            calls.append((sql, tuple(params)))
+            self._rows = [(1, "cube", '{"max_sandboxes": 2}'),
+                          (2, "cube", "{}")]
+            return self
+
+        def fetchall(self):
+            return self._rows
+
+    rows, read_error = _read_capacity_compat_rows(_BulkCursor(), [1, 2])
+    assert read_error is False and len(rows) == 2
+    assert len(calls) == 1 and "IN (?,?)" in calls[0][0]
+    assert calls[0][1] == (1, 2)
 
 
 def test_old_schema_missing_session_columns_uses_safe_defaults():

@@ -301,6 +301,8 @@ const actions = useGlobalWorkersActions({
 })
 actionsRef = actions
 data.setProbePollingEnsurer(actions.ensureProbePolling)
+// 登录失效后收掉 15s 执行器刷新定时器，避免空转（refresh 里虽会提前 return，但没必要继续定时）。
+watch(authError, (v) => { if (v) clearExecutorRefresh() })
 const {
   busy, copied, copiedField, editForm, pform, showApiKey, canCreateProvider,
   wform, createProviderOptions, wEdit, workerEditTarget,

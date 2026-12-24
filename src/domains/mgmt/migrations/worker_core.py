@@ -275,11 +275,19 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
         f"SELECT 1 FROM {PROVIDER_WORKERS} w2 WHERE w2.provider_id = w.provider_id "
         "AND w2.role = 'primary')")
     to_promote = [(str(r[0]), r[1]) for r in (c.fetchall() or [])]
-    for pid, cid in to_promote:
+    # 分批一次 UPDATE 提升整组（SQLite 默认变量上限 999，200 对=400 参数留余量），
+    # 避免 Provider 多时逐行 N 次数据库往返。
+    _PROMOTE_CHUNK = 200
+    for _i in range(0, len(to_promote), _PROMOTE_CHUNK):
+        _chunk = to_promote[_i:_i + _PROMOTE_CHUNK]
+        _clause = " OR ".join("(provider_id=? AND credential_id=?)" for _ in _chunk)
+        _params = []
+        for _pid, _cid in _chunk:
+            _params.extend((_pid, _cid))
         c.execute(
             f"UPDATE {PROVIDER_WORKERS} SET role='primary' "
-            "WHERE provider_id=? AND credential_id=? AND role <> 'primary'",
-            (pid, cid))
+            f"WHERE role <> 'primary' AND ({_clause})",
+            tuple(_params))
         changed += int(getattr(c, "rowcount", 0) or 0)
     c.execute(
         f"SELECT p.id FROM {legacy_cfg} p "

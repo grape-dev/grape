@@ -231,5 +231,34 @@ function makeActions(apiImpl) {
   }
 }
 
+// 5) 软入队轮询按 3s→6s→15s→30s 退避，进入 running 后恢复 1.5s
+{
+  const delays = []
+  let pollStatus = 'queued'
+  const realSetTimeout = globalThis.setTimeout
+  const { actions } = makeActions(async (path) => {
+    if (path.endsWith('/scan-jobs')) {
+      return { job_id: 'scan-3', status: 'queued', reason: 'NO_SCAN_EXECUTOR', reused: false }
+    }
+    return { job_id: 'scan-3', status: pollStatus }
+  })
+  globalThis.setTimeout = (fn, ms) => { delays.push(ms); return 1 }
+  try {
+    await actions.scan()          // 入队即 poll 一次：queued → 3s
+    assert.equal(actions.scanActive.value, true)
+    await actions.pollJob()       // 仍 queued → 6s
+    await actions.pollJob()       // 仍 queued → 15s
+    await actions.pollJob()       // 仍 queued → 30s
+    pollStatus = 'running'
+    await actions.pollJob()       // 进入 running → 1.5s 快轮询
+    assert.deepEqual(
+      delays.filter(ms => [1500, 3000, 6000, 15000, 30000].includes(ms)),
+      [3000, 6000, 15000, 30000, 1500])
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    actions.clearScanTimer()
+  }
+}
+
 console.log('OK: admin global workers auth behavior')
 process.exit(0)

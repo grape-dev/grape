@@ -74,25 +74,45 @@ def _capacity_compat_defaults(rid) -> tuple:
     return (rid, "", "{}", "", 0, 1)
 
 
-def _read_capacity_compat_row(cursor, runtime_id: int):
-    """缺列时只取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。
+def _read_capacity_compat_rows(cursor, runtime_ids: list[int]):
+    """缺列时批量取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。
 
     仅「缺列」错误可降级；锁/连接等其它读取失败返回 read_error，调用方按
-    fail-closed 拒绝认领，不能伪装成老库安全默认值。
+    fail-closed 拒绝认领，不能伪装成老库安全默认值。返回 (rows, read_error)，
+    rows 形态与 _SESSION_CAPACITY_SELECT 一致；缺行（runtime 不存在）不出现在 rows。
     """
+    ids = [int(x) for x in runtime_ids]
+    if not ids:
+        return [], False
+    marks = ",".join("?" * len(ids))
     try:
-        _row = cursor.execute(
+        _rows = cursor.execute(
             "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
-            "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall() or []
     except Exception as _exc:
         if _is_missing_column_error(_exc, ("runtime_type", "runtime_info")):
-            return _capacity_compat_defaults(runtime_id), False
-        log.warning(f"claim gate: capacity compat row read failed for "
-                    f"{runtime_id}: {_exc}")
+            return [_capacity_compat_defaults(rid) for rid in ids], False
+        log.warning(f"claim gate: capacity compat bulk row read failed for "
+                    f"{len(ids)} runtimes: {_exc}")
+        return [], True
+    by_id = {}
+    for _row in _rows:
+        try:
+            _rid = int(_row[0])
+        except (TypeError, ValueError):
+            continue
+        by_id[_rid] = (_row[0], _row[1] or "", _row[2] or "{}", "", 0, 1)
+    return [by_id[rid] for rid in ids if rid in by_id], False
+
+
+def _read_capacity_compat_row(cursor, runtime_id: int):
+    """单条路径（老调用方/测试）复用批量实现，保证降级口径一致。"""
+    rows, read_error = _read_capacity_compat_rows(cursor, [runtime_id])
+    if read_error:
         return None, True
-    if not _row:
-        return None, False
-    return (_row[0], _row[1] or "", _row[2] or "{}", "", 0, 1), False
+    if rows:
+        return rows[0], False
+    return None, False
 
 
 def _empty_probe_state(read_error: bool = False) -> dict:
@@ -259,15 +279,12 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             f" FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
     except Exception as _sexc:
         if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
-            # 老库缺 session/容量列：逐个回安全默认行（runtime_type/runtime_info
-            # 仍存在时尽量保留，供容量判定使用）。
-            erows = []
-            for rid in ids:
-                _crow, _compat_read_error = _read_capacity_compat_row(cursor, rid)
-                if _compat_read_error and rid in out:
-                    out[rid]["read_error"] = True
-                if _crow:
-                    erows.append(_crow)
+            # 老库缺 session/容量列：一次批量取仍存在的 runtime_type/runtime_info
+            # 回安全默认行（缺列时避免逐 runtime N 次查询）。
+            erows, _compat_read_error = _read_capacity_compat_rows(cursor, ids)
+            if _compat_read_error:
+                for st in out.values():
+                    st["read_error"] = True
         else:
             log.warning(f"claim gate: session/capacity bulk read failed for "
                         f"{len(ids)} runtimes: {_sexc}")
