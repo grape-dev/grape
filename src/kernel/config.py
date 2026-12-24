@@ -44,6 +44,11 @@ path_var: contextvars.ContextVar = contextvars.ContextVar("path", default="")
 # agent 任务执行期间由 _execute_task 绑定，便于在 Loki 里按 repo/issue/seq 过滤。
 issue_var: contextvars.ContextVar = contextvars.ContextVar("issue_id", default="")
 seq_var: contextvars.ContextVar = contextvars.ContextVar("seq", default="")
+# Issue #6492：任务执行期间的 agent_tasks.id 与 runtime_id。worker 侧日志上报
+# （_WorkerLogHandler → 心跳 log_lines）读这两个值逐行打标，缺失即为空（计入
+# obs_log field_coverage，不阻断落库）。
+task_id_var: contextvars.ContextVar = contextvars.ContextVar("task_id", default="")
+runtime_id_var: contextvars.ContextVar = contextvars.ContextVar("runtime_id", default=0)
 # 请求级 trace 兜底：BaseHTTPMiddleware 在 call_next 之后已离开 OTel span 上下文
 # （Starlette 为下游 app 单独起 task），此时 get_current_span() 为空 → 日志 trace_id 空白。
 # 中间件在入口解析 traceparent 写入这两个 ContextVar，过滤器优先用当前 span，缺失时回退。
@@ -77,6 +82,9 @@ class _RequestIdFilter(logging.Filter):
         record.user_id = user_var.get()
         record.issue_id = issue_var.get()
         record.seq = seq_var.get()
+        # Issue #6492：worker 日志上报逐行打标（agent.py _WorkerLogHandler 读取）。
+        record.task_id = task_id_var.get()
+        record.runtime_id = runtime_id_var.get()
         _tid, _sid = _current_span_ids()
         record.trace_id = _tid or trace_id_var.get()
         record.span_id = _sid or span_id_var.get()
@@ -1169,12 +1177,17 @@ ADMIN_BETA_APPLY_API_KEY = os.environ.get("ADMIN_BETA_APPLY_API_KEY", "")
 
 
 @contextlib.contextmanager
-def log_context(repo_key=None, issue_id=None, seq=None, user_id=None):
+def log_context(repo_key=None, issue_id=None, seq=None, user_id=None,
+                task_id=None, runtime_id=None):
     """Bind repo / issue / seq to every log record emitted inside the block.
 
     Used by agent task execution so Grafana(Loki) log lines carry the git repo
     name, the issue being handled and the event seq. Values are reset on exit,
     so pooled threads do not leak context into the next task.
+
+    Issue #6492：task_id / runtime_id 同块绑定——worker 侧 WARNING/ERROR 日志行
+    经 _WorkerLogHandler 上报 obs_log 时逐行带出这两个键，缺失即空值落库并计入
+    field_coverage（不阻断）。
     """
     tokens = []
     if repo_key is not None:
@@ -1185,6 +1198,14 @@ def log_context(repo_key=None, issue_id=None, seq=None, user_id=None):
         tokens.append((seq_var, seq_var.set(str(seq))))
     if user_id is not None:
         tokens.append((user_var, user_var.set(str(user_id))))
+    if task_id is not None:
+        tokens.append((task_id_var, task_id_var.set(str(task_id))))
+    if runtime_id is not None:
+        try:
+            _rid = int(runtime_id)
+        except (TypeError, ValueError):
+            _rid = 0
+        tokens.append((runtime_id_var, runtime_id_var.set(_rid)))
     try:
         yield
     finally:
