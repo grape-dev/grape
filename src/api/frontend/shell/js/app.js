@@ -412,12 +412,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + (I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
     }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
-    var _dom = (typeof window.platformHost === 'function' && window.platformHost(_prov)) || 'gitcode.com';
-    var _repoLink = 'https://' + _dom + '/' + _fn;
+    var _repoLink = repo.web_url || repo.webUrl || '';
+    if (!_repoLink && typeof window.platformRepoUrl === 'function') {
+      _repoLink = window.platformRepoUrl(_prov, _fn);
+    }
     var _logo = (typeof window.platformIcon === 'function')
       ? '<span style="margin-right:5px;color:var(--t2)">' + window.platformIcon(_prov || 'gitcode', 14) + '</span>'
       : '';
     var _label = labelOverride || _fn;
+    if (!_repoLink) {
+      return _logo + '<span style="color:var(--t2);font-weight:500">' + _label + '</span>';
+    }
     return `${_logo}<a href="${_repoLink}" target="_blank" rel="noopener" style="color:var(--a);font-weight:500;text-decoration:none" title="打开 ${_fn}">${_label} ↗</a>`;
   }
 
@@ -988,6 +993,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       // 老仓库键可能不带平台前缀，按仓库记录补前缀，否则外链会落到错误的域名。
       var recProv = rec ? _providerOfRepo(rec) : '';
       var hrefVal = (v.indexOf(':') > 0 || !recProv) ? v : (recProv + ':' + v);
+      var openUrl = (rec && (rec.web_url || rec.webUrl)) || _vcsUrl(hrefVal, '');
       var icon = _repoIconOfValue(v, 17);
       // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
       var pinHtml = '';
@@ -1007,7 +1013,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
         + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
-        + '<a class="sb-repoopt-open" href="' + _escOpt(_vcsUrl(hrefVal, '')) + '"'
+        + '<a class="sb-repoopt-open" href="' + _escOpt(openUrl) + '"'
         + ' target="_blank" rel="noopener" title="' + _escOpt(openTitle)
         + '" aria-label="' + _escOpt(openTitle) + '">'
         + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
@@ -1554,10 +1560,23 @@ function loadEngineMeta() {
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
-    loadProfile().then(() => {
+    Promise.all([loadProfile(), _loadVcsCatalog()]).then(() => {
       _bootRestore();
     }).catch(() => {
       _bootRestore();  // profile 失败时也走统一路由恢复（深链仓库 → hash 路由 → 引导页/loadRepos）
+    });
+  }
+
+  function _loadVcsCatalog() {
+    if (typeof window.platformSetCatalog !== 'function') return Promise.resolve([]);
+    return API.get('/settings/vcs/platforms').then(function(d) {
+      var platforms = (d && d.platforms) || [];
+      window.platformSetCatalog(platforms);
+      return platforms;
+    }).catch(function(err) {
+      // 平台目录加载失败时显式降级为空目录，交由后端权威判定绑定态。
+      if (typeof console !== 'undefined' && console.warn) console.warn('[vcs-catalog] load failed', err);
+      return [];
     });
   }
 
@@ -6437,10 +6456,12 @@ function _vcsUrl(repoKey, path) {
   var i = rk.indexOf(':');
   var prov = i > 0 ? rk.slice(0, i) : '';
   var repoPath = i > 0 ? rk.slice(i + 1) : rk;
-  // 域名按平台目录取（platform-icons.js），未知平台不回退到 gitcode——宁可返空也不给错链
-  var dom = (typeof window.platformHost === 'function' && window.platformHost(prov)) || '';
-  if (!dom) dom = 'gitcode.com';
-  return 'https://' + dom + '/' + repoPath + (path || '');
+  if (!repoPath) return '';
+  if (typeof window.platformVcsUrl === 'function') {
+    return window.platformVcsUrl(prov, repoPath, path || '');
+  }
+  var url = (typeof window.platformRepoUrl === 'function' && window.platformRepoUrl(prov, repoPath)) || '';
+  return url ? url + (path || '') : '';
 }
 document.addEventListener('DOMContentLoaded', function() {
   // 等 i18n 语言包异步加载完成后初始化，避免刷新页面时 I18N.t() 返回 key

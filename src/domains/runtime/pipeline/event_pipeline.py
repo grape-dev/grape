@@ -12,7 +12,8 @@ except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存�
     _pb = None
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.pipeline import scene_cache as _scene_cache
-from src.domains.runtime.developer_commands import command_action, parse_developer_command
+from src.domains.runtime.developer_commands import (
+    command_action, is_report_comment, parse_developer_command)
 from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
     GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
@@ -106,6 +107,7 @@ _rt_db = _DomainDbProxy()
 from src.domains.runtime.vcs.adapter import normalize_event, get_event_header
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription as _pr_update_triggers_subscription
 from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES, ISSUE_CLOSED
+from src.api.event_rule import detect_agent_self_comment, extract_comment_author
 from src.domains.runtime.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
@@ -292,7 +294,6 @@ def _note_self_dispatch_reason(repo_key: str, event_type: str, payload: dict,
     if "<!-- grape-auto-comment -->" in _comment_note_text(payload):
         return "system_auto_comment"
     try:
-        from src.api.event_rule import detect_agent_self_comment, extract_comment_author
         _author = extract_comment_author(payload)
         if _author:
             _bots = {str(u) for u in (bot_usernames or []) if u}
@@ -677,6 +678,107 @@ def _check_session_active(repo_key: str) -> bool:
 def check_developer_command(note_content: str) -> bool:
     """评论正文是否是一条开发者指令（判定口径见 developer_commands）。"""
     return bool(parse_developer_command(note_content))
+
+
+_DEVELOPER_COMMAND_TRACES = {
+    "confirm_done": "已识别为 /done 指令并执行：本 Issue 进入完成态。"
+                    "如为误判，请在本 Issue 评论说明，我们会重新打开。",
+    "cancel_task": "已识别为 /cancel 指令并执行：本 Issue 的任务已取消。",
+    "cancel_task_noop": "已识别为 /cancel 指令：本 Issue 当前无需取消。",
+    "resume_task": "已识别为 /resume 指令并执行：本 Issue 的任务已恢复。",
+    "resume_task_noop": "已识别为 /resume 指令：本 Issue 当前不处于可恢复状态。",
+    "resume_task_dispatch_failed": "已识别为 /resume 指令：本 Issue 已恢复，但续派失败，请检查流水线。",
+}
+
+
+def _trace_developer_command(repo_key: str, issue_number, trace_key: str) -> bool:
+    body = _DEVELOPER_COMMAND_TRACES.get(trace_key)
+    if not body:
+        return False
+    try:
+        from src.kernel.repo_key import from_repo_key
+        _post_issue_comment_ledgered(
+            from_repo_key(repo_key), issue_number, body, "", repo_key=repo_key)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Pipeline: developer command trace comment failed: {e}")
+        return False
+
+
+def _handle_issue_comment_developer_command(state) -> bool:
+    if not is_native_issue_ident(state._issue_num):
+        return False
+    bot_usernames = set(state._bot_usernames_early or ())
+    if not bot_usernames:
+        _resolved_bot = _resolve_bot_username(state.repo_key)
+        if _resolved_bot:
+            bot_usernames.add(_resolved_bot)
+    command = parse_developer_command(state._note, bot_usernames=bot_usernames)
+    if not command:
+        return False
+    try:
+        from src.domains.runtime.issues_center import _get_issue_title
+        issue_title = _get_issue_title(
+            state.repo_key, native_issue_number(state._issue_num)) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Pipeline: issue title resolve failed for command check: {e}")
+        issue_title = ""
+    if is_report_comment(state._note, issue_title):
+        command = parse_developer_command(
+            state._note, bot_usernames=bot_usernames, require_mention=True)
+        if not command:
+            log.info(f"Pipeline: issue #{state._issue_num} report comment exempt from "
+                     f"developer command parsing")
+            return False
+    action = command_action(command)
+    state._dev_cmd = command
+    state._dev_action = action
+    if not action:
+        return False
+    issue_number = native_issue_number(state._issue_num)
+    state._issue_num_int = issue_number
+    from src.domains.runtime.event_store import append_skipped_event
+    if action == "confirm_done":
+        from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+        _trace_developer_command(state.repo_key, issue_number, "confirm_done")
+        confirm_issue_done(state.repo_key, issue_number, confirmed_by="issue_comment",
+                           extra_statuses=CONFIRMABLE_ISSUE_STATUSES,
+                           skip_stage_if_no_change=True)
+        log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
+        append_skipped_event(state.repo_key, state.event_type, "user_confirm_done",
+                             issue_id=f"#{issue_number}")
+        return True
+    if action == "cancel_task":
+        from src.domains.runtime.issues_center import cancel_issue_task
+        affected = cancel_issue_task(state.repo_key, issue_number)
+        _trace_developer_command(state.repo_key, issue_number,
+                                 "cancel_task" if affected else "cancel_task_noop")
+        log.info(f"Issue #{state._issue_num} cancelled via issue comment: affected={affected}")
+        append_skipped_event(state.repo_key, state.event_type, "user_cancel",
+                             issue_id=f"#{issue_number}")
+        return True
+    if action == "resume_task":
+        from src.domains.runtime.issue_resume import issue_resume_core
+        resumed = issue_resume_core(state.repo_key, issue_number)
+        log.info(f"Issue #{state._issue_num} resume via issue comment: "
+                 f"affected={resumed.get('affected')} "
+                 f"stage={resumed.get('resume_stage') or '-'} "
+                 f"dispatch={resumed.get('dispatch')} replayed={resumed.get('replayed')}")
+        if resumed.get("affected"):
+            if resumed.get("dispatch") == "failed":
+                trace_key = "resume_task_dispatch_failed"
+                reason = "user_resume_dispatch_failed"
+            else:
+                trace_key = "resume_task"
+                reason = "user_resume"
+        else:
+            trace_key = "resume_task_noop"
+            reason = "user_resume_noop"
+        _trace_developer_command(state.repo_key, issue_number, trace_key)
+        append_skipped_event(state.repo_key, state.event_type, reason,
+                             issue_id=f"#{issue_number}")
+        return True
+    return False
 
 
 def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: str) -> bool:
@@ -1974,6 +2076,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _inject_qa_action_env(_snapshot_env, agent_type, _direct_event_type, evt)
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
             _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
@@ -2297,7 +2400,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                   exc_info=True)
 
 
-def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
+def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None,
+                        failure_category=None):
     """direct 执行完成后更新 agent_tasks 状态（通过 event_seq 反查）。
 
     Issue #494：失败时 errors（JSON 字符串）合并写入——旧路径不写 errors，
@@ -2307,6 +2411,8 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
         from datetime import datetime, timezone
         with db_lock:
             c = _rt_db.cursor()
+            _cat_sql = ", failure_category=?" if failure_category is not None else ""
+            _cat_vals = (failure_category,) if failure_category is not None else ()
             if errors is not None:
                 c.execute(
                     "SELECT errors FROM agent_tasks WHERE event_seq=? "
@@ -2337,17 +2443,19 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
                         _merged.append(_e)
                 c.execute(
                     "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, "
-                    "completed_at=?, errors=? "
-                    "WHERE event_seq=? AND status IN ('queued','running','dispatched')",
+                    "completed_at=?, errors=?" + _cat_sql +
+                    " WHERE event_seq=? AND status IN ('queued','running','dispatched')",
                     (status, exit_code, result_text or "",
                      datetime.now(timezone.utc).isoformat(),
-                     json.dumps(_merged) if _merged else errors, seq)
+                     json.dumps(_merged) if _merged else errors, *_cat_vals, seq)
                 )
             else:
                 c.execute(
-                    "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, completed_at=? "
-                    "WHERE event_seq=? AND status IN ('queued','running','dispatched')",
-                    (status, exit_code, result_text or "", datetime.now(timezone.utc).isoformat(), seq)
+                    "UPDATE agent_tasks SET status=?, exit_code=?, result_text=?, completed_at=?"
+                    + _cat_sql +
+                    " WHERE event_seq=? AND status IN ('queued','running','dispatched')",
+                    (status, exit_code, result_text or "",
+                     datetime.now(timezone.utc).isoformat(), *_cat_vals, seq)
                 )
             _rt_db.commit()
     except Exception as e:
@@ -5704,6 +5812,31 @@ def _stage_admit(state):
         state._bot_usernames_early = get_all_bot_usernames()
     state._is_bot_actor = state.actor in state._bot_usernames_early if state.actor else False
 
+    if state.event_type == "issue_comment":
+        try:
+            from src.domains.runtime.comment_dispatch_ledger import (
+                canonical_issue_id, comment_created_ts, extract_source_comment_id,
+                is_chain_terminal_comment, observe_comment)
+            _ob_payload = state.evt.get("payload", {}) or {}
+            _ob_cid = ""
+            try:
+                from src.kernel.repo_key import parse_repo_key as _ob_parse_repo
+                from src.kernel.outbound_ledger import (
+                    extract_event_content_id as _ob_extract_cid)
+                _ob_cid = _ob_extract_cid(_ob_parse_repo(state.repo_key)[0], _ob_payload)
+            except Exception as _ob_ce:
+                log.warning(f"Pipeline: comment ledger id resolve failed: {_ob_ce}")
+            if _ob_cid:
+                observe_comment(
+                    state.repo_key, canonical_issue_id(state._pre_issue_id), _ob_cid,
+                    source_comment_id=extract_source_comment_id(_ob_payload),
+                    comment_ts=comment_created_ts(_ob_payload),
+                    author=extract_comment_author(_ob_payload),
+                    chain_terminal=is_chain_terminal_comment(
+                        _comment_note_text(_ob_payload)))
+        except Exception as _ob_e:  # noqa: BLE001
+            log.warning(f"Pipeline: comment ledger observe failed (allow): {_ob_e}")
+
     if state.event_type == "pull_request_merged" and state._pre_issue_id \
             and is_actionable_issue_number(str(state._pre_issue_id).lstrip("#")):
         try:
@@ -5828,46 +5961,16 @@ def _stage_admit(state):
             state._oa = state._payload.get("object_attributes", {}) or {}
             state._note = str(state._oa.get("note") or (state._payload.get("comment") or {}).get("body") or state._payload.get("body") or "")
 
-            state._dev_cmd = parse_developer_command(state._note)
-            state._dev_action = command_action(state._dev_cmd)
             state._issue_num = ""
             try:
                 state._issue_num = _comment_issue_ident(state._payload)
             except Exception as _swallow_e:
                 log.warning(f"_stage_admit: swallowed exception: {_swallow_e}")
                 _record_swallowed("event_pipeline._stage_admit")
-            if is_native_issue_ident(state._issue_num):
-                state._issue_num_int = native_issue_number(state._issue_num)
-                if state._dev_action == "confirm_done":
-                    from src.domains.runtime.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
-                    confirm_issue_done(state.repo_key, state._issue_num_int, confirmed_by="issue_comment",
-                                       extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
-                    log.info(f"Issue #{state._issue_num} confirmed done via issue comment")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(state.repo_key, state.event_type, "user_confirm_done")
-                    return _PIPELINE_STOP, state
-                elif state._dev_action == "cancel_task":
-                    from src.domains.runtime.issues_center import cancel_issue_task
-                    cancel_issue_task(state.repo_key, state._issue_num_int)
-                    log.info(f"Issue #{state._issue_num} cancelled via issue comment")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(state.repo_key, state.event_type, "user_cancel")
-                    return _PIPELINE_STOP, state
-                elif state._dev_action == "resume_task":
-                    from src.domains.runtime.issue_resume import issue_resume_core
-                    state._res = issue_resume_core(state.repo_key, state._issue_num_int)
-                    log.info(f"Issue #{state._issue_num} resume via issue comment: "
-                             f"affected={state._res.get('affected')} "
-                             f"stage={state._res.get('resume_stage') or '-'} "
-                             f"dispatch={state._res.get('dispatch')} replayed={state._res.get('replayed')}")
-                    from src.domains.runtime.event_store import append_skipped_event
-                    if state._res.get("affected"):
-                        state._reason = ("user_resume_dispatch_failed"
-                                   if state._res.get("dispatch") == "failed" else "user_resume")
-                    else:
-                        state._reason = "user_resume_noop"
-                    append_skipped_event(state.repo_key, state.event_type, state._reason)
-                    return _PIPELINE_STOP, state
+            state._dev_cmd = ""
+            state._dev_action = ""
+            if _handle_issue_comment_developer_command(state):
+                return _PIPELINE_STOP, state
             if state.event_type == "issue_comment" and is_actionable_issue_number(state._issue_num):
                 state._resumed, state._selection = _resume_issue_from_waiting_reply(
                     state.repo_key, state._issue_num, state._note)
@@ -5916,6 +6019,23 @@ def _stage_admit_2(state):
                     state.result["skipped"] = "issue_terminal_pending"
                     log.info(f"Pipeline: issue_comment pending replay recorded repo={state.repo_key} "
                              f"issue={state._pre_issue_id} status={state._tc_status} seq={state.result['seq']}")
+                    # failed 是平台/环境侧失败，用户追评即最合理的重试信号；
+                    # 按 failure_info 分型后自动恢复一次，业务侧失败落人工可见提示。
+                    # cancelled 维持原状（用户主动叫停，不自动恢复）。
+                    if state._tc_status == "failed":
+                        try:
+                            from src.domains.runtime.engine.terminal_failed_recovery import (
+                                recover_failed_issue_from_comment,
+                            )
+                            _tfr = recover_failed_issue_from_comment(
+                                state.repo_key, state._pre_issue_id)
+                            log.info(f"Pipeline: failed terminal comment triage repo={state.repo_key} "
+                                     f"issue={state._pre_issue_id} action={_tfr.get('action')} "
+                                     f"retryable={(_tfr.get('triage') or {}).get('retryable')}")
+                        except Exception as _tfr_e:
+                            log.warning(f"Pipeline: failed terminal comment recovery failed "
+                                        f"repo={state.repo_key} issue={state._pre_issue_id} "
+                                        f"(pending only): {_tfr_e}")
                     return _PIPELINE_STOP, state
         except Exception as _tc_e:
             log.warning(f"Pipeline: issue terminal pending guard failed (allow-through): {_tc_e}")
@@ -7125,6 +7245,62 @@ def _stage_dispatch_2(state):
     if _skip_dispatch_for_takeover(state.repo_key, state.seq, state.issue_id, state.agent_type):
         state.result["skipped"] = "already_taken_over"
         return _PIPELINE_STOP, state
+    if state.event_type == "issue_comment" and state._comment_cid and state.seq > 0 and state.agent_type:
+        try:
+            from src.domains.runtime.comment_dispatch_ledger import (
+                DUPLICATE_REASON as _LD_DUPLICATE_REASON,
+                STALE_REASON,
+                canonical_issue_id as _ld_canonical_issue,
+                claim_comment_dispatch as _ld_claim,
+                comment_created_ts as _ld_created_ts,
+                extract_source_comment_id as _ld_source_cid,
+                is_chain_terminal_comment as _ld_terminal)
+            _ld_payload = state.evt.get("payload", {}) or {}
+            _ld_issue = _ld_canonical_issue(state.issue_id)
+            _ld_kind, _ld_info = _ld_claim(
+                state.repo_key, _ld_issue, state.agent_type, state._comment_cid, state.seq,
+                source_comment_id=_ld_source_cid(_ld_payload),
+                comment_ts=_ld_created_ts(_ld_payload),
+                author=extract_comment_author(_ld_payload),
+                chain_terminal=_ld_terminal(_comment_note_text(_ld_payload)))
+            if _ld_kind in ("duplicate", "stale"):
+                from src.domains.runtime.event_store import (
+                    append_skipped_event as _ld_append_skip,
+                    mark_comment_dispatch_skipped as _ld_mark_skip)
+                _ld_reason = (STALE_REASON if _ld_kind == "stale"
+                              else _LD_DUPLICATE_REASON)
+                _ld_hit_seq = int((_ld_info or {}).get("event_seq") or 0)
+                _ld_hit_txt = str(_ld_hit_seq) if _ld_hit_seq > 0 else "unknown"
+                if _ld_kind == "stale":
+                    _ld_note = (f"{STALE_REASON}（comment_id={state._comment_cid} 为旧件，"
+                                f"同链已有更晚评论 comment_id="
+                                f"{(_ld_info or {}).get('comment_id') or '?'}，"
+                                f"本事件 seq={state.seq} 不再派发）")
+                    _ld_detail = (f"comment_id={state._comment_cid} decision=stale "
+                                  f"newer_comment_id="
+                                  f"{(_ld_info or {}).get('comment_id') or '?'} "
+                                  f"idempotent_hit_seq={_ld_hit_txt} "
+                                  f"event_seq={state.seq}")
+                else:
+                    _ld_note = (f"{_LD_DUPLICATE_REASON}（comment_id="
+                                f"{state._comment_cid} 已派发，命中事件 seq={_ld_hit_txt}，"
+                                f"本事件 seq={state.seq} 不再新建任务段）")
+                    _ld_detail = (f"comment_id={state._comment_cid} decision=duplicate "
+                                  f"idempotent_hit_seq={_ld_hit_txt} event_seq={state.seq}")
+                _ld_mark_skip(state.seq, _ld_note)
+                _ld_append_skip(state.repo_key, state.event_type, _ld_reason, detail=_ld_detail,
+                                issue_id=_ld_issue)
+                state.result["skipped"] = _ld_reason
+                state.result["idempotent"] = True
+                if _ld_hit_seq > 0:
+                    state.result["idempotent_hit_seq"] = _ld_hit_seq
+                log.info(f"Pipeline: comment dispatch ledger skip — issue={state.issue_id} "
+                         f"comment={state._comment_cid} decision={_ld_kind} "
+                         f"hit_seq={_ld_hit_txt} event_seq={state.seq}")
+                return _PIPELINE_STOP, state
+        except Exception as _ld_e:  # noqa: BLE001
+            log.warning(f"Pipeline: comment dispatch ledger check failed (allow): {_ld_e}")
+
     if state.event_type in _COMMENT_EVENT_TYPES and state.seq > 0 and state.agent_type:
         try:
             import hashlib as _hashlib5480
@@ -9842,6 +10018,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             log.warning(f"Pipeline: direct-engine broadcast rewrite failed seq={seq}: {_re}")
         if _task_event_type and not takeover_placeholder:
             env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
+        _inject_qa_action_env(env_extra, agent_type, _task_event_type, evt)
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
@@ -9953,6 +10130,19 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
                 allow, ensure_ascii=False)
         except Exception as _ae:  # noqa: BLE001 - allow list failure must not block dispatch
             log.warning(f"dispatch env AI_MODELS allow-list failed scene={scene_id}: {_ae}")
+
+
+def _inject_qa_action_env(env_extra: dict, agent_type: str = "",
+                          event_type: str = "", evt: dict | None = None) -> None:
+    if str(agent_type or "").strip().lower() != "qa":
+        return
+    if str(env_extra.get("RUNTIME_QA_NODE_ACTION") or "").strip():
+        return
+    from src.domains.runtime.engine.timeout_policy import classify_qa_action
+    payload = evt.get("payload") if evt is not None else None
+    act = classify_qa_action(event_type, payload if isinstance(payload, dict) else evt)
+    if act:
+        env_extra["RUNTIME_QA_NODE_ACTION"] = act
 
 
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
@@ -10321,6 +10511,8 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     except Exception as _ws_e:
         log.debug(f"build_task_env: workspace_strict normalize failed: {_ws_e}")
     _inject_bot_agent_env(env, repo_key, agent_type)
+    if str(event_type or "").strip().lower() not in ("a2a_event", "cross_scene_handoff"):
+        _inject_qa_action_env(env, agent_type, event_type)
     _in = str(issue_number or "").lstrip("#")
     if is_native_issue_ident(_in):
         env["ISSUE_NUMBER"] = _in

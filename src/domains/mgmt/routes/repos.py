@@ -54,6 +54,7 @@ from src.kernel.credential_errors import (
     workflow_scope_required_detail as _workflow_scope_required_detail,
 )
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -121,6 +122,12 @@ _last_probe_ts: dict[int, float] = {}
 # 过期请求先返回旧缓存，后台只允许一个刷新在飞；刷新失败保留旧值，等下次触发重试。
 _REFRESH_GUARD = threading.Lock()
 _REFRESH_INFLIGHT: dict[tuple, threading.Event] = {}
+
+
+def _repo_web_url(repo_key: str) -> str:
+    from src.domains.mgmt.repo_web_urls import repo_url
+
+    return repo_url(repo_key)
 
 
 class RepoAction(BaseModel):
@@ -686,6 +693,7 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             repos.append({
                 "repo_key": _rk,
                 "full_name": _row["full_name"],
+                "web_url": _repo_web_url(_rk),
                 "owner": _row["repo_owner"],
                 "name": _row["repo_name"],
                 "description": "",
@@ -771,6 +779,7 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         result.append({
             "repo_key": repo_key,
             "full_name": full_name,
+            "web_url": _repo_web_url(repo_key),
             "owner": r.get("owner", ""),
             "name": r.get("name", ""),
             "description": r.get("description", ""),
@@ -2005,9 +2014,11 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
                 "hosted": True, "webhook_id": _hook_id,
                 "webhook_verified": _webhook_verified,
+                "web_url": _repo_web_url(to_repo_key(full_name, provider=provider)),
                 "message": "仓库创建并托管成功"}
 
-    return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功"}
+    return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功",
+                "web_url": _repo_web_url(to_repo_key(full_name, provider=provider))}
 
 
 def _bound_repo_bot_username(repo_key: str, bot_token: str,
@@ -3946,7 +3957,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                  # Issue #4241：落盘本次实际注册地址
                                  webhook_url=webhook_url)
         return _apply_credential_gate(
-            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id},
+            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id,
+                       "web_url": _repo_web_url(repo_key)},
             _mark_fn=_mark, _finalize=_finalize_host_write)
     except HTTPException:
         raise
@@ -4614,6 +4626,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
+        "web_url": _repo_web_url(r["repo_key"]),
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
@@ -6762,13 +6775,6 @@ def _transport_providers() -> frozenset:
     return frozenset(_repo_listable_providers())
 
 
-def _clone_host(provider: str) -> str:
-    """按平台卡取 clone/web 域名（无卡时回退 provider key 自身）。"""
-    from src.domains.runtime.public import get_platform_card
-    card = get_platform_card(provider)
-    return ((card.host if card and card.host else "") or provider or "").strip()
-
-
 def _provider_display(provider: str) -> str:
     """平台展示名（卡 name；无卡回退 provider key）。"""
     from src.domains.runtime.public import get_platform_card
@@ -7812,8 +7818,9 @@ def get_repo_workspace(owner: str, repo: str,
     from src.kernel.repo_key import to_repo_key as _to_repo_key
     _check_repo_read(user, _to_repo_key(f"{_o}/{repo}", p))
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
-    _gh = _clone_host(p)
-    resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    _clone_base = _repo_web_url(_to_repo_key(f"{_o}/{repo}", p))
+    _clone_url = f"{_clone_base}.git" if _clone_base else ""
+    resp = {"workspace": ws, "clone_url": _clone_url}
     if task_id:
         from src.domains.runtime import public as _rt_public
         from src.kernel.repo_key import to_repo_key
@@ -7838,3 +7845,7 @@ def get_repo_workspace(owner: str, repo: str,
             "runtime_binding_recovery": task_view.get("runtime_binding_recovery") or "",
         })
     return resp
+
+
+
+add_subgroup_routes(router)

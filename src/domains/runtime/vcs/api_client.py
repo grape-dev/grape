@@ -1219,6 +1219,59 @@ class VcsApiClient:
         except Exception:
             return {"content": "", "endpoint": "", "error": "file decode failed"}
 
+    def get_tree(self, sha: str, recursive: bool = False,
+                 page: int = 0, per_page: int = 0) -> dict:
+        """读取 git tree（Issue #6807：整树物化的目录层）。
+
+        v5/github 方言：``/repos/{owner}/{repo}/git/trees/{sha}``，``sha`` 可为
+        commit sha 或 tree sha。GitLab 方言的 tree 端点是 ``/repository/tree``
+        且以 ``ref`` + ``path`` 寻址，与 tree sha 递归不兼容——显式返回
+        unsupported，由调用方按平台能力降级，不静默拼一条不存在的路径。
+        """
+        if self._dialect_is_gitlab():
+            return {"error": "tree api unsupported for gitlab dialect",
+                    "unsupported": True}
+        from urllib.parse import quote
+        path = (f"/repos/{self.owner}/{self.repo}/git/trees/"
+                f"{quote(str(sha or ''), safe='')}")
+        params = []
+        if recursive:
+            params.append("recursive=1")
+        if page:
+            params.append(f"page={int(page)}")
+        if per_page:
+            params.append(f"per_page={int(per_page)}")
+        if params:
+            path += "?" + "&".join(params)
+        return self._card_request("GET", path)
+
+    def get_blob_bytes(self, blob_sha: str) -> bytes:
+        """按 blob sha 读取原始内容（Issue #6807：物化时二进制文件不丢字节）。
+
+        ``get_file`` 按文本解码，二进制/非 UTF-8 文件会丢内容；这里直接解 base64。
+        上游未给内容（大文件/错误）返回空 bytes，调用方按缺失显式记录。
+        """
+        if self._dialect_is_gitlab():
+            raise NotImplementedError("blob api unsupported for gitlab dialect")
+        from urllib.parse import quote
+        import base64 as _b64
+        data = self._card_request(
+            "GET", f"/repos/{self.owner}/{self.repo}/git/blobs/"
+                   f"{quote(str(blob_sha or ''), safe='')}")
+        if not isinstance(data, dict) or data.get("error"):
+            return b""
+        content = data.get("content") or ""
+        if not content:
+            return b""
+        if str(data.get("encoding") or "").lower() == "base64":
+            try:
+                return _b64.b64decode(content, validate=False)
+            except Exception:
+                return b""
+        if isinstance(content, str):
+            return content.encode("utf-8")
+        return b""
+
     def get_readme(self) -> dict:
         if self._dialect_is_gitlab():
             rinfo = self._card_request("GET", f"/projects/{self._project_path}")

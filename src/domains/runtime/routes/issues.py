@@ -47,6 +47,7 @@ from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
     is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 
 # A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：issues 写路径结果计数。
@@ -4561,14 +4562,9 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
     # host_for_repo_key 在本文件从未 import（出生即坏，base 5aa5d1bd0 同样）：
     # 这行每次调用都 NameError → 澄清/追问历史接口 500。平台卡按需导入，
     # 与 src/domains/runtime/qa_gate.py 同一写法（避免模块顶层引入平台卡缓存）。
-    from src.domains.runtime.vcs.platform_card import host_for_repo_key
-    from src.kernel.repo_key import split_owner_repo
-    _issue_host = host_for_repo_key(repo_key)  # 卡 host 派生（无平台名二分）
-    # repo_key 带平台前缀（gitee:owner/repo），拼 URL 前必须拆掉，否则
-    # https://gitee.com/gitee:owner/repo/issues/1（2026-11-13 同批修）
-    _owner, _repo = split_owner_repo(repo_key)
+    from src.kernel.repo_key import issue_web_url
     return {"messages": messages, "conversation_id": conv_id,
-            "issue_url": f"https://{_issue_host}/{_owner}/{_repo}/issues/{issue_number}"}
+            "issue_url": issue_web_url(repo_key, issue_number)}
 
 @router.post("/{issue_id}/awaiting-input", operation_id="issues_awaiting-input",
              summary="Agent declares issue awaiting-input (待澄清)",
@@ -5311,14 +5307,24 @@ class _IssueClarifyBody(BaseModel):
 async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Depends(require_no_session_token)):
     """开发者在需求中心回复 agent 澄清：同步发 GitCode Issue 评论 + 写入任务会话。"""
     from src.domains.runtime.issues_center import _get_task_issue_info
-    from src.kernel.session_manager import db, db_lock
-    msg = (body.message or "").strip()
-    if not msg:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "消息不能为空"})
     info = _get_task_issue_info(issue_id)
     if not info:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number, conv_id = info
+    return await clarify_reply_core(repo_key, issue_number, conv_id, body.message, user)
+
+
+async def clarify_reply_core(repo_key: str, issue_number: int, conv_id: str,
+                             message: str, user: dict):
+    """澄清续跑核心：Issue 评论 + 任务会话写入 + awaiting_input 恢复 + 续跑派发。
+
+    供 ``POST /issues/{id}/clarify`` 与 task 会话回复（chat 发送入口）共用：两条应答
+    通道必须产生同一套副作用与派发结果，避免会话回复只唤醒 chat 而丢失澄清语义。
+    """
+    from src.kernel.session_manager import db, db_lock
+    msg = (message or "").strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "消息不能为空"})
     # D107 后续（2026-11-26）：澄清是「人」写的评论 → 调用者本人凭据优先、仓库/
     # 平台 bot 兜底（Issue #343 原为 bot 优先，导致评论挂在托管者/bot 名下）。
     # 同批完成 S98 收口：全平台统一走卡客户端 VcsApiClient（零平台二元分叉、
@@ -5462,6 +5468,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
         # 显式 409 + 重试语义，杜绝伪报 queued/resumed 导致答复丢失。
         raise HTTPException(status_code=409, detail={
             "code": 409,
+            "error_code": "CLARIFY_DISPATCH_BUSY",
             "message": ("澄清已写入 Issue 与任务会话，但同阶段已有任务在执行，"
                         "本次未创建续跑任务；请在该任务结束后重试澄清以补派发"),
             "dispatch": _dispatch,
@@ -5471,6 +5478,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
         # 评论已发出、会话已写入，仅续跑派发失败：显式非成功，提示重试只补派发。
         raise HTTPException(status_code=502, detail={
             "code": 502,
+            "error_code": "CLARIFY_DISPATCH_FAILED",
             "message": ("澄清已写入 Issue 与任务会话，但续跑任务派发失败："
                         f"{_dispatch.get('error') or _dispatch.get('reason') or 'unknown'}；"
                         "请重试澄清以补派发"),
@@ -6802,6 +6810,26 @@ def _issue_sync_fields(owner: str, repo: str, repo_keys: list[str], number,
     return out
 
 
+def _attach_issue_visible_skipped(out: dict, repo_keys: list[str], num) -> None:
+    try:
+        from src.domains.runtime.event_store import get_issue_visible_skipped
+        rows: list[dict] = []
+        seen: set[tuple] = set()
+        for _rk in repo_keys or []:
+            for _row in get_issue_visible_skipped(_rk, f"#{num}"):
+                _key = (_row.get("reason"), _row.get("event_type"),
+                        _row.get("detail"), _row.get("created_at"))
+                if _key in seen:
+                    continue
+                seen.add(_key)
+                rows.append(_row)
+        rows.sort(key=lambda r: str(r.get("created_at") or ""))
+        out["skipped_events"] = rows
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"issues detail visible skipped attach failed #{num}: {e}")
+        out["skipped_events"] = []
+
+
 @router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable).")
 def get_issue_detail(owner: str, repo: str, number: str,
                      seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
@@ -6917,12 +6945,14 @@ def get_issue_detail(owner: str, repo: str, number: str,
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
         _attach_person_nicknames(_fb_out)
+        _fb_out.update(_requirement_card_absence(num, "vcs"))
         # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
         # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
         if _fb_read_error:
             _fb_out["events_read_error"] = True
         if _external_sync is not None:
             _fb_out["external_sync"] = _external_sync
+        _attach_issue_visible_skipped(_fb_out, repo_keys, num)
         return _fb_out
     if _resolved["state"] != "exists":
         # Issue #6336：预分配号尚在异步补挂中（未落 issue 台账）→ 透出 pending 详情，
@@ -7064,8 +7094,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
         _out["external_sync"] = _external_sync
     # Issue #5378：顶层读数域/时点（live 域 + pipeline 参与域/mismatch 同步透出）。
     _attach_detail_readout(_out, pipeline, events[-1] if events else None)
+    _attach_issue_visible_skipped(_out, repo_keys, num)
     if _group_read_failed(group_map):
         _out["events_read_error"] = True
+    if not _out.get("issue_id"):
+        _out.update(_requirement_card_absence(num, "ledger"))
     return _out
 @router.get("/{owner}/{repo}/{number}/events", operation_id="issues_events", summary="Issue events list (with structured output)", description="Event list of an issue (seq asc), each with structured output/logs when present. `number` accepts `5` or `#5`.")
 def get_issue_events(owner: str, repo: str, number: str,
@@ -7095,16 +7128,27 @@ def get_issue_events(owner: str, repo: str, number: str,
     if _read_error:
         return {"events": [], "segments": [], "total": 0, "read_error": True}
     if not events:
-        stage_map = _issue_stage_map(repo_keys)
-        status_map = _task_status_map(repo_keys)
-        if num not in stage_map and num not in status_map:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": f"Issue #{number} 不存在"})
-        return {"events": [], "segments": [], "total": 0}
+        stage_map = _issue_stage_map(repo_keys, _nums)
+        status_map = _task_status_map(repo_keys, _nums)
+        _resolved = _resolve_issue_presence(
+            owner, repo, repo_keys, number, user,
+            stage_map=stage_map, status_map=status_map, group_map=group_map, backfill=False)
+        if _resolved["state"] != "exists":
+            raise _detail_404("issue_not_found" if _resolved["state"] == "missing"
+                              else "internal_sync_missing", number)
+        _empty = {"events": [], "segments": [], "total": 0,
+                  "events_count": 0, "source": _resolved["source"]}
+        if _issue_internal_id_by_number(repo_keys, num) is None:
+            _empty.update(_requirement_card_absence(num, _resolved["source"]))
+        return _empty
     # Issue #4162（QA round-14 N2③）：条目级 seq 作用域标注（live=本部署 events 表）。
     for _ev in events:
         if isinstance(_ev, dict):
             _ev.setdefault("seq_source", "live")
-    return {"events": events, "segments": events, "total": len(events)}
+    _out = {"events": events, "segments": events, "total": len(events)}
+    if _issue_internal_id_by_number(repo_keys, num) is None:
+        _out.update(_requirement_card_absence(num, "ledger"))
+    return _out
 
 @router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.")
 def get_issue_pipeline(owner: str, repo: str, number: str,
@@ -7346,6 +7390,18 @@ def _detail_404(reason: str, number) -> HTTPException:
         "code": 404, "reason": "internal_sync_missing", "error_code": "internal_sync_missing",
         "message": f"需求不存在：VCS 侧 Issue #{number} 存在性无法核实且内部需求库缺行（同步未落或时序未到）",
         "suggestion": "稍后重试（webhook 同步到位后自动恢复）；持续失败请检查仓库 token 与 webhook 同步链路"})
+
+
+def _requirement_card_absence(number, source: str) -> dict:
+    return {
+        "code": "not_requirement_card",
+        "requirement_card": {
+            "exists": False,
+            "issue_number": native_issue_number(number),
+            "source": source,
+        },
+    }
+
 
 def _sync_missing_issue_row(repo_keys: list[str], number, backfill: bool = True) -> str:
     """Issue #667 兜底解析：内部三表未命中时按 VCS 核实并自动补建 issue 行。
@@ -7624,3 +7680,6 @@ _EVENT_PAYLOAD_PER_ISSUE = 1
 _EVENT_PAYLOAD_MAX_EVENTS = 200
 
 _EVENT_PAYLOAD_MAX_CHARS = 32768
+
+
+add_subgroup_routes(router)

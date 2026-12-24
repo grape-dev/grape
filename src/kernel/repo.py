@@ -46,7 +46,10 @@ class Repo:
         _card = _card_for(self.provider)
         host = _card.host if (_card is not None and _card.host) else \
             _HOSTS.get(self.provider, _HOSTS["gitcode"])
-        return f"https://{host}/{self.owner}/{self.name}.git"
+        from src.kernel.repo_key import normalize_scheme
+        scheme = normalize_scheme(
+            getattr(_card, "scheme", "") if _card is not None else "", "https")
+        return f"{scheme}://{host}/{self.owner}/{self.name}.git"
 
     @property
     def bot_token(self) -> str:

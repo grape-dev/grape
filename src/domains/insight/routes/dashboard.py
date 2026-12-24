@@ -15,6 +15,7 @@ from src.domains.runtime.agents.failure_info import parse_failure_info
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
 from src.domains.mgmt import public as _mgmt_dash
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
 
@@ -1970,8 +1971,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
+    from src.domains.mgmt.public import repo_url as _repo_page_url
+
     return {
         "repo": _actual_repo_key,
+        "web_url": _repo_page_url(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,
@@ -2039,3 +2043,7 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
             return ["token"]
         return ["bot"]
     return []
+
+
+
+add_subgroup_routes(router)

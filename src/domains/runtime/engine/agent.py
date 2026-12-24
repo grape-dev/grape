@@ -2521,9 +2521,26 @@ def _progress_age_for_task(task_id: str):
         return None
 
 
+def _effective_progress_age_for_task(task_id: str):
+    try:
+        from src.domains.runtime.engine.checkpoint import (
+            last_effective_progress_age,
+        )
+        return last_effective_progress_age(task_id)
+    except Exception:
+        return None
+
+
+class _TaskTimeoutError(asyncio.TimeoutError):
+    def __init__(self, reason: str, timeout_snapshot: dict | None = None):
+        super().__init__(reason)
+        self.timeout_snapshot = dict(timeout_snapshot or {})
+
+
 async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                                     policy: dict,
-                                    progress_age_provider=None):
+                                    progress_age_provider=None,
+                                    effective_progress_age_provider=None):
     loop = asyncio.get_running_loop()
     # Issue #5471（QA 复审 Required）：显式区分「键缺失/None」与「值为 0」。
     # 旧实现 ``policy.get("total_budget") or task_timeout`` 会把调用方跨 attempt
@@ -2546,15 +2563,25 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
     if progress_age_provider is None:
         def progress_age_provider():
             return _progress_age_for_task(task_id)
+    if effective_progress_age_provider is None:
+        def effective_progress_age_provider():
+            return _effective_progress_age_for_task(task_id)
 
-    from src.domains.runtime.engine.timeout_policy import decide_timeout_action
+    from src.domains.runtime.engine.timeout_policy import (
+        decide_timeout_action, resolve_renewal,
+    )
 
     start = loop.time()
     last_progress = start
     exec_task = asyncio.ensure_future(coro)
     try:
         if total_budget <= 0:
-            raise asyncio.TimeoutError("timeout_budget_exhausted")
+            raise _TaskTimeoutError(
+                "timeout_budget_exhausted",
+                {"renewal_count": 0,
+                 "renewal_cap": round(float(policy.get("renewal_cap")
+                                           or task_timeout)),
+                 "renewed_task_timeout": round(float(task_timeout))})
         while True:
             now = loop.time()
             wait_until = min(now + poll, start + max(total_budget, 0.0))
@@ -2570,12 +2597,32 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 age = None
             if age is not None:
                 last_progress = now - float(age)
+            try:
+                eff_age = effective_progress_age_provider()
+            except Exception:
+                eff_age = None
+            last_effective_at = ""
+            last_effective_elapsed = None
+            if eff_age is not None:
+                last_effective_elapsed = max(0.0, elapsed - float(eff_age))
+                last_effective_at = (
+                    _datetime.datetime.now(_datetime.timezone.utc)
+                    - _datetime.timedelta(seconds=float(eff_age))
+                ).isoformat()
+            renewal = resolve_renewal(
+                policy, last_progress_elapsed=last_effective_elapsed)
+            snapshot = {
+                "renewal_count": renewal["renewal_count"],
+                "renewal_cap": round(renewal["renewal_cap"]),
+                "renewed_task_timeout": round(renewal["renewed_task_timeout"]),
+                "last_effective_progress_at": last_effective_at,
+            }
             silent_elapsed = now - last_progress
             progress_active = (age is not None
                                and float(age) <= silent_window)
             decision = decide_timeout_action(
                 elapsed=elapsed,
-                task_timeout=float(task_timeout),
+                task_timeout=float(renewal["renewed_task_timeout"]),
                 total_budget=total_budget,
                 silent_elapsed=silent_elapsed,
                 silent_window=silent_window,
@@ -2583,7 +2630,7 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
             )
             if decision.get("action") == "continue":
                 continue
-            raise asyncio.TimeoutError(decision.get("reason") or "timeout")
+            raise _TaskTimeoutError(decision.get("reason") or "timeout", snapshot)
     finally:
         if not exec_task.done():
             exec_task.cancel()
@@ -6407,6 +6454,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _result = _TIMED_OUT
                 _timeout_attempts = 0
                 _timeout_reason = ""
+                _timeout_snapshot = {}
                 try:
                     if _test_execute is not None:
                         await _test_execute(client, t, e)
@@ -6432,6 +6480,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         except asyncio.TimeoutError as _te:
                             _timeout_attempts = 1
                             _timeout_reason = str(_te.args[0]) if _te.args else ""
+                            _timeout_snapshot = dict(
+                                getattr(_te, "timeout_snapshot", None) or {})
                             log.warning(
                                 f"cloud task {_tid} timed out after {task_timeout}s "
                                 f"(source={_timeout_src}, "
@@ -6493,6 +6543,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             except asyncio.TimeoutError as _te:
                                 _timeout_attempts = _attempt
                                 _timeout_reason = str(_te.args[0]) if _te.args else ""
+                                _timeout_snapshot = dict(
+                                    getattr(_te, "timeout_snapshot", None) or {})
                                 _remaining = _budget_deadline - _loop_time()
                                 _will_retry = (_attempt <= _retry_max
                                                and _remaining > 0
@@ -6661,7 +6713,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     retries=_retry_max,
                                     snapshot_text=_ps_txt,
                                     phase=_exec_phase,
-                                    timeout_reason=_timeout_reason)
+                                    timeout_reason=_timeout_reason,
+                                    timeout_snapshot=_timeout_snapshot)
                             except Exception:
                                 _to_msg = f"task timed out after {task_timeout}s"
                                 if _timeout_attempts > 1:
@@ -6675,7 +6728,21 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)
-                            await _do_report("failed", _to_msg, -1)
+                            _timeout_diag = {
+                                "error_code": "TASK_TIMEOUT",
+                                "phase": _exec_phase,
+                                "message": _to_msg,
+                            }
+                            from src.domains.runtime.engine.timeout_policy import (
+                                TIMEOUT_SNAPSHOT_KEYS as _timeout_snapshot_keys,
+                            )
+                            for _k in _timeout_snapshot_keys:
+                                if _timeout_snapshot.get(_k) is not None:
+                                    _timeout_diag[_k] = _timeout_snapshot[_k]
+                            await _do_report(
+                                "failed", _to_msg, -1,
+                                error_code="TASK_TIMEOUT",
+                                task_errors=[_timeout_diag])
                         elif _result is None:
                             # 执行函数正常返回 None：引擎没有产出任何结果（未启动、提前
                             # 退出、沙箱执行函数没回包）。这不是超时，以前会被报成

@@ -209,3 +209,63 @@ def test_kick_before_start_is_noop_not_error():
     sup = Supervisor(registry=Registry(), instance_id="r1",
                      installation_provider=None or (lambda: None))
     assert sup.kick() is False         # 未 start → 交给自然扫描，不抛
+
+
+class _RebindChannel(Channel):
+    """占位符配置拒连（Permanent），真 token 连接成功。"""
+
+    def __init__(self, cfg: ChannelConfig):
+        self.cfg = cfg
+
+    def type(self) -> Type:
+        return Type.WECHAT
+
+    async def connect(self, ctx: CancelContext) -> None:
+        if self.cfg.raw.get("bot_token") == self.cfg.raw.get("app_id"):
+            raise PermanentChannelError("binding incomplete")
+
+    async def disconnect(self) -> None:
+        return None
+
+    async def send(self, out: OutboundMessage) -> SendResult:
+        return SendResult(ok=False)
+
+
+def test_rebind_same_installation_reconnects_after_config_change():
+    """重绑写回同一安装行：配置变化必须解除 PermanentChannelError 的永久拒绝，
+    否则占位符行即使换上真 token 也永远不重连（Issue #5100 审查确认项）。"""
+    built: list = []
+    registry = Registry()
+
+    def factory(cfg: ChannelConfig):
+        built.append(cfg.raw)
+        return _RebindChannel(cfg)
+
+    registry.register(Type.WECHAT, factory)
+    state = {"config": {"app_id": "app-1", "bot_token": "app-1"}}
+
+    async def provider():
+        return [{
+            "installation_id": "inst-1",
+            "channel_type": "wechat",
+            "scope": "user",
+            "config": dict(state["config"]),
+        }]
+
+    sup = Supervisor(registry=registry, instance_id="r1",
+                     lease_store=FakeLeaseStore(), installation_provider=provider)
+    sup._running = True
+
+    async def scenario():
+        await sup._scan_once()
+        await asyncio.sleep(0.05)
+        assert "inst-1" in sup._revoked
+        await sup._scan_once()               # 同一份占位符配置：不重建
+        await asyncio.sleep(0.02)
+        assert len(built) == 1
+        state["config"] = {"app_id": "app-1", "bot_token": "wx-real-token"}
+        await sup._scan_once()               # 重绑写入真 token：解除拒绝并重连
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert len(built) == 2

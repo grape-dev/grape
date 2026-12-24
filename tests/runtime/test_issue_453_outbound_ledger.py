@@ -962,13 +962,13 @@ def test_bot_command_echo_quoted_not_executed():
     assert _executed == [], "引用回声不得执行 cancel_issue_task"
 
 def test_user_command_comment_executed():
-    """审查 D1 / S4-5：用户真人评论含"确认完成"→ 指令正常执行（人类语义保留，无回归）。"""
+    """审查 D1 / S4-5：用户真人评论是一行显式 /done → 指令正常执行（人类语义保留）。"""
     _clean()
     _executed = []
     import src.domains.runtime.issues_center as ic
     with patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
          patch.object(ic, "confirm_issue_done", side_effect=lambda *a, **k: _executed.append(a)):
-        _run(_comment_payload("realuser11", note="确认完成", num=17, cid=99933), "Note Hook")
+        _run(_comment_payload("realuser11", note="/done", num=17, cid=99933), "Note Hook")
     assert len(_executed) == 1, "用户指令必须执行一次"
 
 def test_pr_updated_real_event_name_blocked():

@@ -737,6 +737,13 @@ def repo_pr_url(repo_key: str, pr_number) -> str:
     return _impl(repo_key, pr_number)
 
 
+def repo_url(repo_key: str) -> str:
+    """平台卡驱动的仓库根浏览器地址（跨域只读口）。"""
+    from src.domains.mgmt.repo_web_urls import repo_url as _impl
+
+    return _impl(repo_key)
+
+
 def repo_issue_url(repo_key: str, issue_number) -> str:
     """平台卡驱动的 Issue 浏览器地址（runtime 收口评论跨域只读口）。"""
     from src.domains.mgmt.repo_web_urls import issue_url as _impl
@@ -2403,7 +2410,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 原语，不再各自用 ORM 直连自己的库（拆库后那是另一份空/陈旧副本）。
     # 凭据列（bot_token_enc / client_*_enc）一律不出域。
     "repo_platform_cards": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -2414,7 +2421,7 @@ _ANY_QUERIES: dict[str, str] = {
         "webhook_redact_keys, webhook_object_family_paths "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -3349,7 +3356,7 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 
 _PLATFORM_CARD_COLUMNS = (
-    "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
+    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
@@ -11119,3 +11126,43 @@ def grape_context_configured_repo_keys():
     from src.domains.mgmt.grape_context_store import grape_context_configured_repo_keys as _impl
 
     return _impl()
+
+
+
+def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
+    """mgmt 归属 managed_repos 的定向 repo_key 查询（A11：查询只留 mgmt 域）。
+
+    返回命中的原始 repo_key 集合（保留存储写法，调用方自行做大小写归一）；
+    数据库异常返回 None（调用方按不可用处理）。
+    """
+    import logging as _logging
+    normalized = tuple(sorted({
+        str(k or "").strip().lower() for k in (keys or ()) if str(k or "").strip()
+    }))
+    if not normalized:
+        return frozenset()
+    try:
+        from src.kernel.owner_db import owner_db as _owner_db, owner_lock as _owner_lock
+        with _owner_lock("mgmt"):
+            cursor = _owner_db("mgmt").cursor()
+            placeholders = ",".join("?" * len(normalized))
+            rows = cursor.execute(
+                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
+                normalized,
+            ).fetchall()
+        return frozenset(
+            str(row[0] or "").strip() for row in rows if str(row[0] or "").strip()
+        )
+    except Exception:
+        _logging.getLogger(__name__).warning(
+            "managed_repo_keys_lookup projection query failed", exc_info=True)
+        return None
+
+
+try:
+    from src.kernel.subgroup_routing import install_managed_repo_keys_loader as _install_loader
+    _install_loader(managed_repo_keys_lookup)
+except (ImportError, AttributeError, RuntimeError, TypeError) as _exc:
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "managed repo keys projection loader registration failed: %s", _exc)

@@ -179,7 +179,8 @@ _SESSION_COLS = (
     "COALESCE(session_circuit_until,''), COALESCE(session_circuit_half_open,0), "
     "COALESCE(session_last_error_code,''), COALESCE(session_last_failure_at,''), "
     "COALESCE(session_last_success_at,''), COALESCE(llm_provider_ok,1), "
-    "COALESCE(llm_provider_reason,'')"
+    "COALESCE(llm_provider_reason,''), COALESCE(credential_circuit_open,0), "
+    "COALESCE(credential_circuit_opened_at,''), COALESCE(credential_circuit_closed_at,'')"
 )
 
 
@@ -244,7 +245,7 @@ def _claim_allowed_cursor(c, runtime_id: int, row, now: float | None = None):
     rid = int(runtime_id or 0)
     if not row:
         return True, False
-    _streak, _total, until, half, _code, _fat, _sat, llm_ok, _lpreason = row
+    _streak, _total, until, half, _code, _fat, _sat, llm_ok, _lpreason, *_cred = row
     if session_eligible(until, half, llm_ok, now):
         return True, False
     if int(half or 0) == 0:
@@ -321,12 +322,16 @@ _SESSION_DEFAULT = {
     "session_last_success_at": "",
     "llm_provider_ok": True,
     "llm_provider_reason": "",
+    "credential_circuit_open": False,
+    "credential_circuit_opened_at": "",
+    "credential_circuit_closed_at": "",
 }
 
 
 def _session_payload(row) -> dict:
     """Issue #6864：单行与批量共用同一转换口径，禁止两处各写一份（口径会漂）。"""
-    streak, total, until, half, code, fat, sat, llm_ok, lpreason = row
+    (streak, total, until, half, code, fat, sat, llm_ok, lpreason,
+     cred_open, cred_opened, cred_closed) = row
     return {
         "session_timeout_streak": int(streak or 0),
         "session_failure_total": int(total or 0),
@@ -338,6 +343,9 @@ def _session_payload(row) -> dict:
         "session_last_success_at": sat or "",
         "llm_provider_ok": bool(int(llm_ok if llm_ok is not None else 1)),
         "llm_provider_reason": lpreason or "",
+        "credential_circuit_open": bool(int(cred_open or 0)),
+        "credential_circuit_opened_at": cred_opened or "",
+        "credential_circuit_closed_at": cred_closed or "",
     }
 
 
@@ -501,6 +509,62 @@ def note_session_misconfigured(runtime_id: int, payload: dict | None = None) -> 
     return note_session_failure(runtime_id, ENGINE_MISCONFIGURED, payload)
 
 
+def note_credential_circuit_open(runtime_id: int) -> dict:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with _lock():
+            d = _db()
+            c = d.cursor()
+            if not _session_row(c, rid):
+                return {}
+            c.execute(
+                "UPDATE agent_runtimes SET credential_circuit_open=1, "
+                "credential_circuit_opened_at=?, credential_circuit_closed_at='' "
+                "WHERE id=?", (now_iso, rid))
+            _audit(c, rid, _runtime_name(rid), "credential_circuit_open",
+                   {"opened_at": now_iso})
+            d.commit()
+    except Exception as e:
+        log.warning(f"session_guard: note_credential_circuit_open failed (runtime={rid}): {e}")
+        return {}
+    return {"credential_circuit_open": True,
+            "credential_circuit_opened_at": now_iso,
+            "credential_circuit_closed_at": ""}
+
+
+def note_credential_circuit_closed(runtime_id: int) -> dict:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with _lock():
+            d = _db()
+            c = d.cursor()
+            row = _session_row(c, rid)
+            if not row:
+                return {}
+            state = _session_payload(row)
+            if not state["credential_circuit_open"]:
+                return {}
+            cred_opened = state["credential_circuit_opened_at"]
+            c.execute(
+                "UPDATE agent_runtimes SET credential_circuit_open=0, "
+                "credential_circuit_closed_at=? WHERE id=?", (now_iso, rid))
+            _audit(c, rid, _runtime_name(rid), "credential_circuit_closed",
+                   {"opened_at": cred_opened or "", "closed_at": now_iso})
+            d.commit()
+    except Exception as e:
+        log.warning(f"session_guard: note_credential_circuit_closed failed (runtime={rid}): {e}")
+        return {}
+    return {"credential_circuit_open": False,
+            "credential_circuit_opened_at": cred_opened or "",
+            "credential_circuit_closed_at": now_iso}
+
+
 def note_session_success_cursor(c, runtime_id: int) -> None:
     rid = int(runtime_id or 0)
     if not rid:
@@ -508,7 +572,7 @@ def note_session_success_cursor(c, runtime_id: int) -> None:
     row = _session_row(c, rid)
     if not row:
         return
-    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason = row
+    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason, *_cred = row
     if not int(streak or 0) and not until and not int(half or 0):
         return
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -544,7 +608,7 @@ def note_claim_outcome(c, runtime_id: int, status: str = "") -> dict:
     row = _session_row(c, rid)
     if not row:
         return {}
-    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason = row
+    streak, _total, until, half, _code, _fat, _sat, _llm, _lpreason, *_cred = row
     _status = (status or "").strip().lower()
     if _status == "completed":
         note_session_success_cursor(c, rid)
@@ -566,7 +630,7 @@ def note_session_probe_started(c, runtime_id: int) -> None:
     row = _session_row(c, rid)
     if not row:
         return
-    _streak, _total, until, half, code, _fat, _sat, llm_ok, _lp = row
+    _streak, _total, until, half, code, _fat, _sat, llm_ok, _lp, *_cred = row
     if not until or int(half or 0) != 0 or int(llm_ok if llm_ok is not None else 1) == 0:
         return
     ts = _ts(until)

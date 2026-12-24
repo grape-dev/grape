@@ -9,7 +9,7 @@
   辅助脚本读已注入的 `$BOT_GITCODE_TOKEN`（不落盘、随目录清理）。
 """
 
-import base64, contextlib, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from functools import partial
 from datetime import datetime, timezone
 
@@ -8565,6 +8565,324 @@ DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
 DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
 DELIVERY_DEGRADED_REASON_ENV = "GRAPE_DELIVERY_DEGRADED_REASON"
 
+# Issue #6807：对齐不可行时的整树物化兜底。物化目录与实测 sha 进任务 context，
+# 消费侧在该树上直接复算，不把「按文件 API 读」当作终点。
+DELIVERY_TREE_ENV = "GRAPE_DELIVERY_TREE"
+DELIVERY_ALIGN_ENV = "GRAPE_DELIVERY_ALIGN"
+DELIVERY_ALIGN_ALIGNED = "aligned"
+DELIVERY_ALIGN_READONLY = "readonly"
+DELIVERY_ALIGN_DIRTY_SKIP = "dirty_skip"
+DELIVERY_ALIGN_NO_WORKTREE = "no_worktree"
+DELIVERY_ALIGN_UNVERIFIED = "unverified"
+# dirty 工作区无法 checkout，但物化树已按被审 head sha 产出——结论比只读/未核验强，
+# 用独立 head_check 值区分「树可信但工位有本地改动」。
+DELIVERY_HEAD_CHECK_DEGRADED_DIRTY = "degraded_dirty"
+DELIVERY_TREE_MANIFEST = ".grape-delivery-tree.json"
+
+
+def _delivery_tree_dir(wt_dir: str, sha: str) -> str:
+    """物化目录：与工位同级的 `delivery-tree/<sha12>`（工位只读时其父目录仍可写）。"""
+    parent = os.path.dirname((wt_dir or "").rstrip("/"))
+    if not parent:
+        parent = tempfile.gettempdir()
+    return os.path.join(parent, "delivery-tree", (sha or "")[:12])
+
+
+def _tree_rel_path(base: str, raw) -> str:
+    """tree 条目 → 相对仓库根路径（兼容单层返回 name 与全路径两种形态）。"""
+    path = str(raw or "").replace("\\", "/").strip("/")
+    if not path:
+        return ""
+    if base and (path == base or path.startswith(base + "/")):
+        return path
+    return (f"{base}/{path}" if base else path).strip("/")
+
+
+def _safe_tree_target(root: str, rel: str) -> str | None:
+    """把相对路径拼到物化根内；绝对路径/`..` 逃逸一律拒绝（树内容不可信）。"""
+    norm = os.path.normpath(rel or "")
+    if not norm or norm == "." or os.path.isabs(norm) or norm.split(os.sep)[0] == "..":
+        return None
+    target = os.path.normpath(os.path.join(root, norm))
+    if not (target == root or target.startswith(root + os.sep)):
+        return None
+    return target
+
+
+def _git_blob_sha(data: bytes) -> str:
+    """git blob 对象 id：sha1("blob <len>\\0" + bytes)，用于校验落盘内容与树条目一致。"""
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+def _write_delivery_git_head(root: str, sha: str) -> str:
+    """写 detached HEAD 元数据，使消费侧 `git rev-parse HEAD` 读出被审提交 sha。
+
+    HEAD 由本函数写入，rev-parse 必然回显该值——它是消费侧读 ref 的便利元数据，
+    不是完整性证据；完整性由 :func:`_walk_materialize_tree` 的内容度量给出。
+    """
+    git_dir = os.path.join(root, ".git")
+    os.makedirs(git_dir, exist_ok=True)
+    # git 以 objects/refs 判定「这是仓库」；缺任一目录时 rev-parse 报
+    # `not a git repository`。
+    os.makedirs(os.path.join(git_dir, "objects"), exist_ok=True)
+    os.makedirs(os.path.join(git_dir, "refs"), exist_ok=True)
+    with open(os.path.join(git_dir, "HEAD"), "w", encoding="utf-8") as f:
+        f.write(f"{sha}\n")
+    with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as f:
+        f.write("[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+    return git_dir
+
+
+def _materialized_head(root: str) -> str:
+    r = _run_git(["-C", root, "rev-parse", "HEAD"], timeout=30)
+    if r is None or r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def materialize_delivery_tree(repo_key: str, sha: str, target_dir: str,
+                              token: str = "", pr_number="") -> dict:
+    """把 PR head 整树物化到可写目录（Issue #6807 单命令物化核心）。
+
+    取树路径 = VCS tree/blob API 递归（GitCode/GitHub 方言）；不要求目标目录、
+    也不要求任何既有工位 gitdir 可写。每个落盘文件的内容按 git blob 对象 id
+    校验（必须等于树条目 sha），可信度来自内容度量而非自写的 HEAD。
+
+    Returns:
+        {"ok", "sha", "dir", "files", "bytes", "content_digest", "skipped",
+         "content_verified", "measured_sha", "reason", "live_head_sha",
+         "head_drift"}
+    """
+    sha = (sha or "").strip()
+    target = os.path.abspath(str(target_dir or ""))
+    out = {"ok": False, "sha": sha, "dir": target, "files": 0, "bytes": 0,
+           "content_digest": "", "skipped": 0, "content_verified": False,
+           "measured_sha": "", "reason": "", "live_head_sha": "",
+           "head_drift": False}
+    if not repo_key or not sha:
+        out["reason"] = "no_delivery_sha"
+        return out
+    if not target:
+        out["reason"] = "no_target_dir"
+        return out
+    if not token:
+        # 无凭据无法走 VCS API：显式诊断，不在调用侧伪装成物化成功。
+        out["reason"] = "no_token"
+        return out
+    # 当前 PR head 复核（不改变本次物化目标，只把漂移显式带出）。幂等早退也要带出。
+    if str(pr_number or "").strip():
+        try:
+            live = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+        except Exception:  # noqa: BLE001 - 复核失败不阻断物化
+            live = {}
+        live_sha = str((live or {}).get("sha") or "").strip()
+        if live_sha:
+            out["live_head_sha"] = live_sha
+            out["head_drift"] = bool(live_sha != sha)
+    manifest_path = os.path.join(target, DELIVERY_TREE_MANIFEST)
+    if os.path.isdir(target) and os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                old = json.load(f)
+        except Exception:
+            old = {}
+        if str(old.get("sha") or "") == sha:
+            out.update(ok=True, files=int(old.get("files") or 0),
+                       bytes=int(old.get("bytes") or 0),
+                       content_digest=str(old.get("content_digest") or ""),
+                       skipped=int(old.get("skipped") or 0),
+                       content_verified=bool(old.get("content_verified")),
+                       measured_sha=str(old.get("measured_sha") or sha),
+                       reason="already_materialized")
+            return out
+    if os.path.isdir(target) and os.listdir(target):
+        out["reason"] = "dir_not_empty"
+        return out
+    from src.domains.runtime.vcs.api_client import create_client
+    try:
+        client = create_client(repo_key, token)
+    except Exception as e:  # noqa: BLE001 - 客户端装配失败按物化不可用
+        out["reason"] = f"client_failed:{e}"
+        return out
+    tmp = f"{target}.tmp-{os.getpid()}-{int(time.time() * 1000)}"
+    stats = {"n": 0, "bytes": 0, "skipped": 0, "lines": []}
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        _walk_materialize_tree(client, sha, tmp, stats)
+        if stats["n"] == 0:
+            raise RuntimeError("materialized tree has no files")
+        digest = hashlib.sha256(
+            "\n".join(sorted(stats["lines"])).encode("utf-8")).hexdigest()
+        _write_delivery_git_head(tmp, sha)
+        manifest = {"sha": sha, "files": stats["n"], "bytes": stats["bytes"],
+                    "content_digest": digest, "content_verified": stats["skipped"] == 0,
+                    "skipped": stats["skipped"], "repo_key": repo_key,
+                    "pr_number": str(pr_number or ""),
+                    "measured_sha": _materialized_head(tmp) or sha}
+        with open(os.path.join(tmp, DELIVERY_TREE_MANIFEST), "w",
+                  encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        if os.path.isdir(target):
+            os.rmdir(target)
+        os.replace(tmp, target)
+    except Exception as e:  # noqa: BLE001 - 任何物化失败都清理临时目录
+        shutil.rmtree(tmp, ignore_errors=True)
+        out["reason"] = f"materialize_failed:{e}"[:300]
+        log.warning(f"repogit delivery tree materialize failed repo={repo_key} "
+                    f"sha={sha[:12]} dir={target}: {e}")
+        return out
+    measured = _materialized_head(target)
+    out.update(ok=True, files=stats["n"], bytes=stats["bytes"],
+               content_digest=digest,
+               content_verified=stats["skipped"] == 0,
+               skipped=stats["skipped"], measured_sha=measured or "")
+    log.info(f"repogit delivery tree materialized repo={repo_key} sha={sha[:12]} "
+             f"dir={target} files={stats['n']} verified={out['content_verified']} "
+             f"measured={measured[:12] or '-'} drift={out['head_drift']}")
+    return out
+
+
+def _delivery_tree_fallback(issue_dir: str, repo_key: str, sha: str, token: str,
+                            pr_number="", align: str = "") -> dict:
+    """对齐不可行时产出整树物化并把路径/诊断交给 delivery_info（Issue #6807）。
+
+    只有内容度量通过（``content_verified``）才导出树；未通过时 ``tree`` 为空且
+    ``align=unverified``，消费侧据此显式取证，不会在未校验的树上出结论。
+    """
+    want = align or DELIVERY_ALIGN_UNVERIFIED
+    if not (repo_key and sha):
+        return {"align": DELIVERY_ALIGN_UNVERIFIED,
+                "tree": "", "tree_error": "no_repo_or_sha"}
+    target = _delivery_tree_dir(issue_dir, sha)
+    res = materialize_delivery_tree(repo_key, sha, target, token=token,
+                                    pr_number=pr_number)
+    if res.get("ok") and res.get("content_verified"):
+        return {"align": want, "tree": res.get("dir") or target,
+                "tree_files": int(res.get("files") or 0),
+                "tree_measured_sha": res.get("measured_sha") or "",
+                "tree_content_digest": res.get("content_digest") or "",
+                "tree_verified": True}
+    if res.get("ok"):
+        return {"align": DELIVERY_ALIGN_UNVERIFIED, "tree": "",
+                "tree_files": int(res.get("files") or 0),
+                "tree_skipped": int(res.get("skipped") or 0),
+                "tree_error": "tree_not_content_verified"}
+    return {"align": DELIVERY_ALIGN_UNVERIFIED, "tree": "",
+            "tree_error": str(res.get("reason") or "materialize_failed")[:200]}
+
+
+def _walk_materialize_tree(client, sha: str, root: str, stats: dict) -> None:
+    """递归 VCS tree（单层 + 子树 sha），blob 经 blob API 按字节落盘并校验内容。
+
+    失败一律抛错：上游 ``error`` / ``truncated`` / 非 list、路径逃逸、blob 内容
+    与条目 sha 不符都不得静默跳过——跳过会把残缺树交给消费侧。
+    """
+    stack = [(sha, "")]
+    seen: set = set()
+    while stack:
+        tree_sha, base = stack.pop()
+        if not tree_sha or (tree_sha, base) in seen:
+            continue
+        seen.add((tree_sha, base))
+        page = 1
+        prev_keys: set = set()
+        while True:
+            try:
+                data = client.get_tree(tree_sha, page=page, per_page=100)
+            except TypeError:
+                # 测试替身/旧客户端只接受 sha：退化为单次全量读取。
+                data = client.get_tree(tree_sha)
+            if isinstance(data, dict):
+                if data.get("unsupported"):
+                    raise RuntimeError("tree api unsupported for this provider")
+                if data.get("error"):
+                    raise RuntimeError(f"tree api error: {data.get('error')}")
+                if data.get("truncated"):
+                    raise RuntimeError("tree api truncated; tree incomplete")
+                entries = data.get("tree")
+                if entries is None:
+                    entries = data.get("entries")
+                if entries is None:
+                    raise RuntimeError("tree api response missing entries")
+            elif isinstance(data, list):
+                entries = data
+            else:
+                raise RuntimeError(
+                    f"tree api unexpected response type {type(data).__name__}")
+            if not isinstance(entries, list):
+                raise RuntimeError("tree api entries is not a list")
+            if not entries:
+                break
+            new_keys = set()
+            blob_items = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                name = e.get("path") or e.get("name") or ""
+                kind = str(e.get("type") or "").lower()
+                rel = _tree_rel_path(base, name)
+                entry_sha = str(e.get("sha") or e.get("id") or "").strip()
+                key = (rel, kind, entry_sha)
+                if key in prev_keys:
+                    continue
+                new_keys.add(key)
+                if kind == "tree":
+                    if rel:
+                        stack.append((entry_sha, rel))
+                    continue
+                if kind and kind not in ("blob", "file"):
+                    stats["skipped"] += 1  # submodule/commit 条目不是树文件内容
+                    continue
+                if not rel or not entry_sha:
+                    raise RuntimeError(f"tree entry missing path/sha: {e!r}"[:300])
+                target = _safe_tree_target(root, rel)
+                if target is None:
+                    raise RuntimeError(f"unsafe tree path rejected: {rel!r}")
+                blob_items.append((rel, entry_sha, e.get("size"),
+                                   str(e.get("mode") or ""), target))
+            if blob_items:
+                # B2: 并发命名常量——max_workers=8 与项目内众数对齐（仓内同类先例 5 处，五源：
+                #   local_probe.py:170, repos.py:461, repogit.py:8846（本处），
+                #   test_1770:215, test_1667:305）；
+                #   Python concurrent.futures 官方默认 min(32, os.cpu_count()+4)
+                #   (https://docs.python.org/3/library/concurrent.futures.html#ThreadPoolExecutor)，
+                #   env GRAPE_LEDGER_MAX_WORKERS 可覆盖。
+                import os as _b2_os
+                _max_w = int(_b2_os.environ.get("GRAPE_LEDGER_MAX_WORKERS", "8") or "8")
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(
+                        max_workers=min(_max_w, len(blob_items))) as pool:
+                    blobs = list(pool.map(
+                        lambda item: client.get_blob_bytes(item[1]), blob_items))
+                for (rel, entry_sha, size, mode, target), blob in zip(blob_items, blobs):
+                    blob = blob or b""
+                    try:
+                        size_n = int(size) if size is not None else None
+                    except (TypeError, ValueError):
+                        size_n = None
+                    if not blob and size_n:
+                        raise RuntimeError(
+                            f"blob content missing: {rel} ({entry_sha[:12]})")
+                    actual = _git_blob_sha(blob)
+                    if actual != entry_sha:
+                        raise RuntimeError(
+                            f"blob content mismatch: {rel} expected "
+                            f"{entry_sha[:12]} got {actual[:12]}")
+                    os.makedirs(os.path.dirname(target) or root, exist_ok=True)
+                    with open(target, "wb") as f:
+                        f.write(blob)
+                    if mode in ("100755", "755"):
+                        try:
+                            os.chmod(target, 0o755)
+                        except OSError:
+                            pass
+                    stats["n"] += 1
+                    stats["bytes"] += len(blob)
+                    stats["lines"].append(f"{rel}\0{mode}\0{entry_sha}")
+            if not new_keys or len(entries) < 100:
+                break
+            prev_keys |= new_keys
+            page += 1
 
 def _readonly_degrade(base: str, sha: str, *, ref: str = "", old_sha: str = "",
                       new_sha: str = "", token: str = "") -> dict:
@@ -8696,6 +9014,49 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             issue_num, issue_dir, expected, _wt_head,
             None, None, reason=reason, anchor=_a)
 
+    # Issue #6807：无工作树（云沙箱/未物化仓）不静默停在基线——按被审 head sha
+    # 整树物化并把路径/诊断交给交付 env。`worktree_head_sha` 同时作为判定口，
+    # 避免把「测试替身给了 HEAD、但目录无 .git」的既有对齐用例误判成无工作树。
+    if (not issue_dir
+            or (not os.path.exists(os.path.join(issue_dir, ".git"))
+                and not worktree_head_sha(issue_dir, token=token))):
+        _sha = expected
+        if not _sha and not (strict and not pr_query_failed):
+            _sha, _src = resolve_delivery_sha(
+                base, delivery_branch, token=token,
+                allow_origin_branch=not branch_missing)
+            sha_source = _src
+        if not _sha:
+            _deg = _delivery_info(reason=DELIVERY_REASON_NO_WORKTREE,
+                                  ref=(_ref or delivery_branch or ""))
+            _deg["align"] = DELIVERY_ALIGN_NO_WORKTREE
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit delivery no worktree issue={issue_num} "
+                        f"agent_workdir={issue_dir} (no delivery sha to materialize)")
+            return dict(delivery_info or _deg)
+        _want = DELIVERY_ALIGN_NO_WORKTREE
+        _reason = DELIVERY_REASON_NO_WORKTREE
+        _head_check = DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE
+        if pr_query_failed:
+            _want = DELIVERY_ALIGN_UNVERIFIED
+            _reason = api_reason or DELIVERY_REASON_PR_QUERY_FAILED
+            _head_check = DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED
+        _deg = _delivery_info(sha=_sha, aligned=False, reason=_reason,
+                              ref=(_ref or delivery_branch or ""))
+        _deg.update(_delivery_tree_fallback(
+            issue_dir, repo_key, _sha, token, pr_number=pr_number, align=_want))
+        _deg["head_check"] = _head_check
+        _deg["live_verified"] = live_verified
+        if sha_source:
+            _deg["sha_source"] = sha_source
+        _record_delivery_info(delivery_info, _deg)
+        log.warning(
+            f"repogit delivery no worktree fallback issue={issue_num} "
+            f"pr=#{pr_number or '-'} head={_sha[:12]} align={_deg.get('align')} "
+            f"tree={_deg.get('tree') or '-'}")
+        return dict(delivery_info or _deg)
+
     if expected:
         avail = ensure_delivery_commit(base, expected, ref=_ref, pr_number=pr_number,
                                        token=token, target_dir=issue_dir,
@@ -8703,12 +9064,18 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         if not avail.get("ok"):
             if avail.get("readonly"):
                 _deg = _readonly_degrade(base, expected, ref=_ref, token=token)
+                # Issue #6807：只读工位按被审 sha 整树物化兜底。
+                _deg.update(_delivery_tree_fallback(
+                    issue_dir, repo_key, expected, token, pr_number=pr_number,
+                    align=DELIVERY_ALIGN_READONLY))
+                _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
                 _record_delivery_info(delivery_info, _deg)
                 log.warning(
                     f"repogit delivery readonly degrade issue={issue_num} "
                     f"pr=#{pr_number or '-'} expected_head={expected[:12]} "
                     f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
-                    f"reason={avail.get('reason')} alternative={_deg['alternative']}")
+                    f"reason={avail.get('reason')} tree={_deg.get('tree') or '-'} "
+                    f"alternative={_deg['alternative']}")
                 return dict(delivery_info or _deg)
             raise _anchor_failure(DELIVERY_REASON_UNREFRESHABLE)
         sha = expected
@@ -8730,6 +9097,12 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             _deg["alternative"] = (
                 "先重取 `grape git-repo pulls get` 的 head.sha 再对齐/判定；"
                 "不得把分支 tip 当作已核验 head")
+            # Issue #6807：未核验也不把「按文件 API 读」当终点——按已知 sha 物化
+            # 整树并显式标注 unverified（树内容可用，head 核验状态不冒充 verified）。
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_UNVERIFIED))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED
             _record_delivery_info(delivery_info, _deg)
             log.warning(
                 f"repogit delivery head unverified issue={issue_num} "
@@ -8752,17 +9125,45 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     except Exception as e:  # noqa: BLE001 - 校验自身异常按不一致处理
         head_check = {"ok": False, "reason": "head_check_error", "message": str(e),
                       "head_sha": new_sha}
+    # Issue #6807：脏工作区无法 checkout，物化树由 VCS API 产出，dirty_skip 带出
+    # 显式 tree/align 诊断而不是抛基线错误。
+    if (align.get("reason") or "") == "dirty_skip":
+        _deg = _delivery_info(
+            sha=sha, aligned=False, old_sha=align.get("old_sha") or "",
+            new_sha=new_sha, reason="dirty_skip", ref=_ref)
+        _deg.update(_delivery_tree_fallback(
+            issue_dir, repo_key, sha, token, pr_number=pr_number,
+            align=DELIVERY_ALIGN_DIRTY_SKIP))
+        _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_DIRTY
+        _deg["anchor_expected_sha"] = injected
+        _deg["anchor_actual_sha"] = sha
+        _deg["anchor_drift"] = bool(anchor.get("anchor_drift"))
+        _deg["live_verified"] = live_verified
+        if sha_source:
+            _deg["sha_source"] = sha_source
+        _record_delivery_info(delivery_info, _deg)
+        log.warning(
+            f"repogit delivery dirty fallback issue={issue_num} pr=#{pr_number or '-'} "
+            f"expected_head={sha[:12]} worktree_head={new_sha[:12] or '-'} "
+            f"tree={_deg.get('tree') or '-'} align={_deg.get('align')}")
+        return dict(delivery_info or _deg)
     if not head_check.get("ok"):
         _ro = readonly_errno_reason(issue_dir, base)
         if _ro:
             _deg = _readonly_degrade(
                 base, sha, ref=_ref, old_sha=align.get("old_sha") or "",
                 new_sha=new_sha, token=token)
+            # Issue #6807：只读状态下仍按被审 sha 物化整树，与其他只读分支同口径。
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_READONLY))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
             _record_delivery_info(delivery_info, _deg)
             log.warning(
                 f"repogit delivery readonly degrade issue={issue_num} "
                 f"expected_head={sha[:12]} worktree_head={new_sha[:12] or '-'} "
-                f"reason={head_check.get('reason')} alternative={_deg['alternative']}")
+                f"reason={head_check.get('reason')} tree={_deg.get('tree') or '-'} "
+                f"alternative={_deg['alternative']}")
             return dict(delivery_info or _deg)
         if strict:
             _align_reason = (align.get("reason") or "").strip()
@@ -8782,15 +9183,27 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             _deg = _readonly_degrade(
                 base, sha, ref=_ref, old_sha=align.get("old_sha") or "",
                 new_sha=new_sha, token=token)
+            _deg.update(_delivery_tree_fallback(
+                issue_dir, repo_key, sha, token, pr_number=pr_number,
+                align=DELIVERY_ALIGN_READONLY))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
             _record_delivery_info(delivery_info, _deg)
             log.warning(f"repogit delivery readonly degrade issue={issue_num} "
-                        f"reason={_reason} alternative={_deg['alternative']}")
+                        f"reason={_reason} tree={_deg.get('tree') or '-'} "
+                        f"alternative={_deg['alternative']}")
             return dict(delivery_info or _deg)
         raise _anchor_failure(f"delivery_align_{_reason}", new_sha or "")
     _info = _delivery_info(
         sha=sha, aligned=aligned,
         old_sha=align.get("old_sha") or "", new_sha=new_sha,
         reason=(align.get("reason") or head_check.get("reason") or ""), ref=_ref)
+    _info["align"] = (DELIVERY_ALIGN_ALIGNED if aligned
+                      else DELIVERY_ALIGN_UNVERIFIED)
+    if not aligned:
+        _info.update(_delivery_tree_fallback(
+            issue_dir, repo_key, sha, token, pr_number=pr_number,
+            align=DELIVERY_ALIGN_UNVERIFIED))
+    # Issue #5981：把执行时锚点/漂移结论写回 delivery_info（下游 env 装配与事件留痕消费）。
     _info["anchor_expected_sha"] = injected
     _info["anchor_actual_sha"] = sha
     _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
@@ -12946,7 +13359,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     `checkout_failed` / `status_failed` 原样回传，供基线错误对象 reason/errors 诊断。
     """
     out = {"aligned": False, "old_sha": "", "new_sha": "", "reason": "",
-           "stderr": ""}
+           "stderr": "", "align": ""}
     if not wt_dir or not delivery_sha:
         out["reason"] = "no_delivery_sha"
         return out
@@ -12956,10 +13369,12 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
         out["aligned"] = True
         out["new_sha"] = old_sha
         out["reason"] = "already_aligned"
+        out["align"] = DELIVERY_ALIGN_ALIGNED
         return out
     entries = _porcelain_entries(wt_dir, token=token)
     if entries is None:
         out["reason"] = "status_failed"
+        out["align"] = DELIVERY_ALIGN_UNVERIFIED
         log.warning(
             f"repogit: worktree {wt_dir} git status unreadable, skip delivery alignment "
             f"old={(old_sha or '?')[:12]} target={delivery_sha[:12]}")
@@ -12967,6 +13382,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     dirty_paths = [path for _flag, path in entries if not _is_ignored_dirt(path)]
     if dirty_paths:
         out["reason"] = "dirty_skip"
+        out["align"] = DELIVERY_ALIGN_DIRTY_SKIP
         log.warning(
             f"repogit: worktree {wt_dir} dirty (tracked/untracked), skip delivery alignment "
             f"old={old_sha[:12] if old_sha else '?'} target={delivery_sha[:12]} "
@@ -12987,6 +13403,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
                  token=token, timeout=_git_delivery_align_timeout())
     if r is None or r.returncode != 0:
         out["reason"] = "checkout_failed"
+        out["align"] = DELIVERY_ALIGN_UNVERIFIED
         out["stderr"] = out["stderr"] or (
             ((r.stderr if r is not None else "git exec failed") or "")[:300])
         log.warning(
@@ -12997,6 +13414,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
     out["aligned"] = True
     out["new_sha"] = worktree_head_sha(wt_dir, token=token)
     out["reason"] = "aligned"
+    out["align"] = DELIVERY_ALIGN_ALIGNED
     log.info(
         f"repogit: worktree {wt_dir} aligned to delivery "
         f"old={(old_sha or '?')[:12]} new={(out['new_sha'] or '?')[:12]}")
@@ -13175,12 +13593,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
       复用 ``wt_dir``；消费侧改造另单）；
     - ``GRAPE_DELIVERY_REF``：被检交付 ref（``delivery_info["ref"]`` > env 显式值 > 默认
       ``feat/issue-{N}``）；
-    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha，**仅当 ``delivery_info["aligned"]`` 为真
-      才写入**（``sha`` / ``new_sha``）；对齐没成功（``dirty_skip`` / ``status_failed`` /
-      ``checkout_failed``）或 sha 没解析出来 → 空串，并调用
-      :func:`record_qa_delivery_degraded` 写任务级记录。env 里的显式 SHA 不再作为兜底：
-      未校验的 sha 会让消费侧拿到「env 声称 X、工作区实际 Y」，而 worker 路径没有
-      ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
+    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha，当 ``delivery_info["aligned"]`` 为真或
+      物化树内容度量通过（``tree_verified``）时写入（``sha`` / ``new_sha``）；两者都不
+      成立（``dirty_skip`` / ``status_failed`` / ``checkout_failed``）或 sha 没解析出来
+      → 空串，并调用 :func:`record_qa_delivery_degraded` 写任务级记录。env 里的显式
+      SHA 不作为兜底：未校验的 sha 会让消费侧拿到「env 声称 X、工作区实际 Y」，而
+      worker 路径没有 ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
     - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
 
     Issue #4842 R2/J5/J7：降级时**额外**带出
@@ -13190,6 +13608,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
     ``GRAPE_DELIVERY_DEGRADED_REASON``（如 ``readonly_unrefreshable`` /
     ``pr_query_failed: ...``），让任务上下文/消费侧能按形态选择替代读取方式或先重取
     `pulls get`。这些键只在降级信息里出现，正常对齐仍严格是四键，不改变既有四键契约。
+
+    Issue #6807：对齐不可行时 delivery_info 带 ``tree``（物化目录）与 ``align``
+    （aligned/readonly/dirty_skip/no_worktree/unverified）；这里有树就下发
+    ``GRAPE_DELIVERY_TREE``（``tree_verified`` 时连同 ``GRAPE_DELIVERY_SHA``），
+    降级形态再下发 ``GRAPE_DELIVERY_ALIGN``；本轮回到 aligned 时显式清空上一轮
+    残留树路径（覆盖语义）。
 
     幂等：以自身产出（同源 ``delivery_info``）再装配一次，键值不变。
     降级留痕按 ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未对齐）
@@ -13220,7 +13644,12 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
     _resolved_sha = ((info.get("sha") or "").strip()
                      or (info.get("new_sha") or "").strip())
     _aligned = bool(info.get("aligned"))
-    _sha = _resolved_sha if (_aligned and _resolved_sha) else ""
+    # Issue #6807：物化树已按被审 sha 自校验通过时同样可作为交付锚点（工位未对齐
+    # 不等于交付内容不可用）；未物化/未校验的 sha 仍不得进 env。
+    _tree = (info.get("tree") or "").strip()
+    _tree_ok = bool(info.get("tree_verified"))
+    _align = (info.get("align") or "").strip()
+    _sha = _resolved_sha if ((_aligned or _tree_ok) and _resolved_sha) else ""
     out = {
         "GRAPE_CASE_DIR": ((base.get("GRAPE_CASE_DIR") or "").strip() or (wt_dir or "")),
         "GRAPE_DELIVERY_REF": ((info.get("ref") or "").strip()
@@ -13244,7 +13673,26 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         _deg_reason = (info.get("reason") or "").strip()
         if _deg_reason:
             out[DELIVERY_DEGRADED_REASON_ENV] = _deg_reason
-    if not _sha:
+        elif (base.get(DELIVERY_DEGRADED_REASON_ENV) or "").strip():
+            out[DELIVERY_DEGRADED_REASON_ENV] = ""
+    elif (base.get(DELIVERY_HEAD_CHECK_ENV) or "").strip():
+        out[DELIVERY_HEAD_CHECK_ENV] = ""
+        out[DELIVERY_DEGRADED_REASON_ENV] = ""
+    # Issue #6807：只有内容度量通过的物化树才导出；本轮没有可信树时清掉上一轮
+    # 残留路径/对齐形态，否则消费侧会读旧 head 的树。
+    _tree_out = _tree if (_tree and _tree_ok) else ""
+    if _tree_out:
+        out[DELIVERY_TREE_ENV] = _tree_out
+        if _align and _align != DELIVERY_ALIGN_ALIGNED:
+            out[DELIVERY_ALIGN_ENV] = _align
+    else:
+        if (base.get(DELIVERY_TREE_ENV) or "").strip():
+            out[DELIVERY_TREE_ENV] = ""
+        if (base.get(DELIVERY_ALIGN_ENV) or "").strip():
+            out[DELIVERY_ALIGN_ENV] = ""
+    # Issue #5981：漂移/重试观测走事件 payload（_anchor_drift/_anchor_redispatch）与结构化
+    # 日志，不新增无消费方的 env（QA Standards：推测性通用字段应去除）。
+    if not _aligned:
         _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
         record_qa_delivery_degraded(
             task_id, repo_key=repo_key, issue_num=issue_num,

@@ -20,6 +20,7 @@ from src.kernel.db_registry import DomainUnavailable
 from src.domains.runtime import public as _rt_agents  # noqa: E402
 
 from src.kernel.time_utils import normalize_event_time
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -1002,3 +1003,7 @@ def _active_repo_installation(repo_key: str) -> dict:
     except Exception as e:
         log.warning(f"VOD IM: read installation failed: {e}")
         return {}
+
+
+
+add_subgroup_routes(router)

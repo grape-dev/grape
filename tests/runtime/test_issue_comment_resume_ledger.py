@@ -133,6 +133,20 @@ def _issue_status(num=8):
             (RK, num)).fetchone()
         return r[0] if r else None
 
+def _issue_stage(num=8):
+    with db_lock:
+        r = db.cursor().execute(
+            "SELECT stage FROM issue WHERE repo_key=? AND issue_number=?",
+            (RK, num)).fetchone()
+        return r[0] if r else None
+
+def _set_issue_stage(num=8, stage="pending_review", owner="issue"):
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET stage=?, owner_agent=? WHERE repo_key=? AND issue_number=?",
+                  (stage, owner, RK, num))
+        db.commit()
+
 def _skipped_reasons():
     with db_lock:
         c = db.cursor()
@@ -189,6 +203,22 @@ def test_qa07_done_command_via_noteable_iid():
     _run(_comment_payload_noteable(note="/done"))
     assert _issue_status() == "completed", _issue_status()
     assert "user_confirm_done" in _skipped_reasons(), _skipped_reasons()
+
+def test_qa08_done_command_pending_review_converges():
+    _clean()
+    _seed_issue(status="pending_review")
+    _set_issue_stage(stage="pending_review")
+    _run(_comment_payload_noteable(note="/done"))
+    assert _issue_status() == "completed", _issue_status()
+    assert _issue_stage() == "done", _issue_stage()
+
+def test_qa09_done_command_noop_keeps_stage():
+    _clean()
+    _seed_issue(status="completed")
+    _set_issue_stage(stage="pending_review")
+    _run(_comment_payload_noteable(note="/done"))
+    assert _issue_status() == "completed", _issue_status()
+    assert _issue_stage() == "pending_review", _issue_stage()
 
 def test_ledger_still_blocks_when_not_waiting():
     _clean()

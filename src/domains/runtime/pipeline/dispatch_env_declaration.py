@@ -160,15 +160,10 @@ def _repo_name(repo_key: str) -> str:
 
 def _repo_git_url(repo_key: str) -> str:
     try:
-        from src.domains.runtime.vcs.platform_card import host_for_repo_key
-        from src.kernel.repo_key import from_repo_key
-        full_name = from_repo_key(repo_key or "")
-        host = host_for_repo_key(repo_key or "")
+        from src.domains.runtime.vcs.clone_endpoint import clone_url
+        return clone_url(repo_key or "")
     except Exception:  # noqa: BLE001 - no git url when identity cannot be resolved
         return ""
-    if not full_name or not host:
-        return ""
-    return f"https://{host}/{full_name}.git"
 
 
 def _derive_deploy_value(name: str, repo_key: str) -> str:

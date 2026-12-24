@@ -22,6 +22,11 @@ from __future__ import annotations
 import time
 import uuid
 
+from src.domains.runtime.dispatch_ledger_store import (
+    ensure_table as _ensure_shared_table,
+    event_status as _event_status,
+    runtime_db_pair as _rt_pair,
+)
 from src.kernel.config import log
 
 TABLE = "grape_t_pr_note_dispatch"
@@ -36,35 +41,15 @@ DEFAULT_WINDOW_SECONDS = 600
 # 已 skipped）一律判重。
 _RETRYABLE_STATUSES = ("failed", "cancelled", "timeout")
 
-def _rt_pair():
-    from src.kernel.owner_db import db_pair
-    return db_pair("runtime")
-
 
 def _ensure_table() -> None:
     """惰性建表：每次执行幂等 DDL（测试/迁移未跑的库各自可用，不做进程级缓存）。"""
     from src.domains.runtime.migrations.pr_note_dispatch_dedupe import DDL
-    db, lock = _rt_pair()
-    with lock:
-        c = db.cursor()
-        c.execute(DDL)
-        db.commit()
+    _ensure_shared_table(DDL)
 
 
 def _pr_ident(pr_number) -> str:
     return str(pr_number or "").strip().lstrip("#")
-
-
-def _event_status(db, seq: int) -> str:
-    if seq <= 0:
-        return ""
-    try:
-        c = db.cursor()
-        c.execute("SELECT status FROM events WHERE seq=?", (int(seq),))
-        row = c.fetchone()
-        return str(row[0] or "") if row else ""
-    except Exception:  # noqa: BLE001 - 状态读失败按活跃处理（宁可少派不可重复）
-        return ""
 
 
 def _matching_row(db, repo_key: str, pr_number: str, head_sha: str,
