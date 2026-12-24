@@ -57,7 +57,7 @@ def _list_events():
 
 
 BACKFILL_MIGRATION_NAME = "backfill_events_terminal_completed_at_2233"
-BACKFILL_MIGRATION_VERSION = "202612210006"
+BACKFILL_MIGRATION_VERSION = "202612240003"
 
 
 def _backfill():

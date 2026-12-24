@@ -178,7 +178,7 @@ _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
 # 缺失项而非在模块加载阶段直接抛 ImportError。
 try:
     from src.kernel.hook_deps import HOOK_DEP_MODULES
-except Exception:  # noqa: BLE001
+except ImportError:
     HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # Issue #2292：fail-open 告警必须带可执行修复动作。此前只打印异常 repr，Agent 只能
 # 手工 ``--no-verify`` 绕行并丢失租约/漂移校验，且每回合重复踩同一个包缺陷。

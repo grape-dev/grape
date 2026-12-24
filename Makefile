@@ -75,8 +75,8 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
-# lint 的解释器由 scripts/grape-python.sh 选定：缺依赖时 helper 打印装包指引并失败，
-# 门禁随之中止，不随调用者 PATH 落到缺依赖的 python3 上。
+# lint 使用上方 PYTHON 变量选定的解释器（venv/bin/python 优先，否则 python3）；
+# 运行前需确保该解释器已安装门禁依赖。
 lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	$(PYTHON) -c "import src.api.main; print('import OK')"
 	$(PYTHON) scripts/check_import_boundaries.py

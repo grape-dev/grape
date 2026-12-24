@@ -868,6 +868,16 @@ def _cleanup_usage_log_retention() -> None:
         pass
 
 
+def _ensure_managed_repo_diagnostic_columns(conn) -> None:
+    from src.kernel.ddl_safety import ensure_column
+    c = conn.cursor()
+    for _col in ("host_step", "host_error", "host_updated_at"):
+        try:
+            ensure_column(c, "managed_repos", _col, "TEXT DEFAULT ''")
+        except Exception as _e:
+            log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
+
+
 def init_db():
     """初始化用户相关表（幂等）。
 
@@ -906,19 +916,7 @@ def init_db():
             except Exception:
                 pass
         if not _mr_is_view and not _own_tbl.should_skip("managed_repos"):
-            try:
-                existing = {row[1] for row in db.execute("PRAGMA table_info(managed_repos)").fetchall()}
-            except Exception as exc:
-                log.warning("managed_repos 列探测失败，逐列尝试补充诊断列: %s", exc)
-                existing = set()
-            for _col in ("host_step", "host_error", "host_updated_at"):
-                if _col in existing:
-                    continue
-                try:
-                    db.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
-                except Exception as _e:
-                    # 幂等：列已存在属预期；其它失败需留痕（#2126 透明化方向，不外抛中断启动）
-                    log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
+            _ensure_managed_repo_diagnostic_columns(db)
         # oauth_states 的建表已在上面的守卫循环里（owner=mgmt）；这里不再重复执行，
         # 否则非 owner 进程会绕过守卫，在自己的库里建出空壳（2026-11-15 实测：
         # worker/event 的 init_db() 只重建 oauth_states 一张，正是这一行）。

@@ -4190,7 +4190,7 @@ def _fn_backfill_events_terminal_completed_at_2233(conn=None) -> None:
 
 
 register_migration(
-    version="202612210006",
+    version="202612240003",
     name="backfill_events_terminal_completed_at_2233",
     kind="safe",
     domains=("runtime",),
