@@ -143,6 +143,17 @@ def test_decide_notify_basic_paths():
     assert p.decide_notify(_rule(), {"silenced_until": ""}, now) == ("send", "ok")
 
 
+def test_decide_notify_silence_expires():
+    now = datetime.now(UTC)
+    past = (now - timedelta(minutes=5)).isoformat()
+    fut = (now + timedelta(minutes=5)).isoformat()
+    assert p.decide_notify(_rule(), {"silenced_until": past}, now) == ("send", "ok")
+    assert p.decide_notify(_rule(), {"silenced_until": fut}, now) == ("skip", "silenced")
+    assert p.silenced_active({"silenced_until": fut}, now) is True
+    assert p.silenced_active({"silenced_until": past}, now) is False
+    assert p.silenced_active({"silenced_until": "garbage"}, now) is True
+
+
 def test_decide_notify_repeat_semantics():
     now = datetime.now(UTC)
     # repeat_sec=0 且已通知过 → 不再推（旧行为）

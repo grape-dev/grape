@@ -528,6 +528,115 @@ def test_escalation_no_channel_marks_escalated_and_resolves():
     assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
 
 
+def test_recipient_lookup_failure_keeps_escalation_pending_and_retries(monkeypatch):
+    import types
+
+    rid = _mk_runtime(NAME_PENDING, _now() - timedelta(hours=30))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    dim = f"runtime:{rid}"
+    al.evaluate_rules()
+    out = rt_public.mark_silent_devices()
+    assert out.get("offline_pending", 0) >= 1, out
+    r2 = al.evaluate_rules()
+    esc = [e for e in r2["new_events"]
+           if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, r2["new_events"]
+
+    def _boom():
+        raise RuntimeError("mgmt lookup down")
+
+    monkeypatch.setattr(al._mgmt_alerts, "mapped_feishu_user_ids", _boom)
+    s1 = _notify(esc)
+    assert s1["failed"] >= 1 and s1["sent"] == 0, s1
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and not (row["escalated_at"] or "").strip(), row
+    assert gmod.probe_all()["gap_resolved"] == 0
+
+    monkeypatch.setattr(al._mgmt_alerts, "mapped_feishu_user_ids", lambda: [123])
+    import src.domains.runtime.issues_center as ic
+    monkeypatch.setattr(ic, "_get_feishu_open_id_by_user_id", lambda uid: "ou_test")
+    monkeypatch.setattr(ic, "_resolve_user_chat_bot",
+                        lambda bm, uid: types.SimpleNamespace(app_id="app"))
+
+    class _FakeApi:
+        async def send_text_to_user(self, ctx, open_id, text):
+            return "om_1"
+
+    monkeypatch.setattr(rt_public, "feishu_api", lambda app_id: _FakeApi())
+    r3 = al.evaluate_rules()
+    esc3 = [e for e in r3["new_events"]
+            if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc3, r3["new_events"]
+    s2 = _notify(esc3)
+    assert s2["sent"] == 1 and s2["failed"] == 0, s2
+    row2 = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert (row2["escalated_at"] or "").strip(), row2
+    assert gmod.probe_all()["gap_resolved"] >= 1
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
+def test_silenced_retired_event_does_not_hold_firing():
+    rid = _mk_runtime(NAME_RETIRED, _now() - timedelta(days=8))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    out = rt_public.mark_silent_devices()
+    assert _device_state(rid) == "retired", out
+    rule = _rule("runtime_silent")
+    dim = f"runtime:{rid}"
+    now = _now()
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+            " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+            " last_seen_at, silenced_until) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?,?)",
+            (rule["id"], rule["name"], rule["level"], rule["severity"], "gap_runtime",
+             8 * 86400, 900, dim, "", _iso(now), _iso(now),
+             _iso(now + timedelta(hours=1))))
+        db.commit()
+
+    stats = gmod.probe_all()
+    assert stats["gap_resolved"] >= 1, stats
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
+def test_expired_silence_retired_event_holds_and_escalates(monkeypatch):
+    rid = _mk_runtime(NAME_RETIRED, _now() - timedelta(days=8))
+    _set_rule("runtime_silent", enabled=1, threshold=900, notify_channels="feishu",
+              escalate_json='{"after_sec": 60, "severity": "critical", "channels": "feishu"}')
+    out = rt_public.mark_silent_devices()
+    assert _device_state(rid) == "retired", out
+    rule = _rule("runtime_silent")
+    dim = f"runtime:{rid}"
+    now = _now()
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+            " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+            " last_seen_at, silenced_until) VALUES (?,?,?,?,'firing','gap',?,?,?,?,?,?,?,?)",
+            (rule["id"], rule["name"], rule["level"], rule["severity"], "gap_runtime",
+             8 * 86400, 900, dim, "", _iso(now - timedelta(seconds=120)), _iso(now),
+             _iso(now - timedelta(minutes=5))))
+        db.commit()
+
+    stats = gmod.probe_all()
+    assert stats["gap_resolved"] == 0, stats
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "firing"
+    res = al.evaluate_rules()
+    esc = [e for e in res["new_events"] if e.get("dim_key") == dim and e.get("escalated")]
+    assert esc, res["new_events"]
+    _fake_deliver(monkeypatch)
+    assert _notify(esc)["sent"] == 1
+    row = _events(rule_name="runtime_silent", dim_key=dim)[0]
+    assert row["status"] == "firing" and (row["escalated_at"] or "").strip(), row
+    assert gmod.probe_all()["gap_resolved"] >= 1
+    assert _events(rule_name="runtime_silent", dim_key=dim)[0]["status"] == "resolved"
+
+
 def test_aggregate_escalation_keeps_channel_severity_and_marks_escalated(monkeypatch):
     import asyncio
 

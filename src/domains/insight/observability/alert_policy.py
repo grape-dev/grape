@@ -283,7 +283,7 @@ def decide_notify(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Tu
     if not chans:
         return "skip", "no_channel"
 
-    if ev.get("silenced_until"):
+    if silenced_active(ev, now):
         return "skip", "silenced"
 
     if not in_notify_window(parse_notify_window(rule.get("notify_window_json")), now):
@@ -314,6 +314,18 @@ def _parse_dt(raw: Any) -> Optional[datetime]:
         return None
 
 
+def silenced_active(ev: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    raw = str(ev.get("silenced_until") or "").strip()
+    if not raw:
+        return False
+    dt = _parse_dt(raw)
+    if dt is None:
+        return True
+    if now is None:
+        now = datetime.now(timezone.utc)
+    return dt > now
+
+
 def repeat_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> bool:
     """开放事件是否该按 `repeat_sec` **复推**（"还在告警"）。
 
@@ -333,12 +345,15 @@ def repeat_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> bool:
     return bool(dt) and (now - dt).total_seconds() >= repeat
 
 
-def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any]) -> bool:
-    """该开放事件是否仍可进入升级链（配置了升级、未升级、锚点可解析）。"""
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any],
+                       now: Optional[datetime] = None) -> bool:
+    """该开放事件是否仍可进入升级链（配置了升级、未升级、未静默、锚点可解析）。"""
     cfg = parse_escalation(rule.get("escalate_json"))
     if not cfg:
         return False
     if (ev.get("escalated_at") or "").strip():
+        return False
+    if silenced_active(ev, now):
         return False
     return _parse_dt(ev.get("first_fired_at")) is not None
 
