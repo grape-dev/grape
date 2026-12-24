@@ -8,6 +8,7 @@ are registered, sorted by path length so longer routes win, with
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -16,14 +17,29 @@ from starlette.routing import Match
 
 _MANAGED_PATHS_CACHE: dict[str, object] = {"at": 0.0, "paths": frozenset()}
 _MANAGED_PATHS_LOCK = threading.Lock()
-_MANAGED_PATHS_TTL = 5.0
+_MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
+# <undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>
+_MANAGED_PATHS_TTL_FALLBACK = 5.0
+
+
+def _managed_paths_ttl() -> float:
+    raw = str(os.environ.get(_MANAGED_PATHS_TTL_ENV, "") or "").strip()
+    if not raw:
+        return _MANAGED_PATHS_TTL_FALLBACK
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _MANAGED_PATHS_TTL_FALLBACK
+    if value != value or value in (float("inf"), float("-inf")):
+        return _MANAGED_PATHS_TTL_FALLBACK
+    return max(0.0, value)
 
 
 def _managed_repo_bare_paths() -> frozenset[str]:
     """Known repository full paths (provider prefix stripped), cached briefly."""
     now = time.monotonic()
     cached_at = float(_MANAGED_PATHS_CACHE.get("at") or 0.0)
-    if now - cached_at < _MANAGED_PATHS_TTL:
+    if now - cached_at < _managed_paths_ttl():
         return _MANAGED_PATHS_CACHE["paths"]  # type: ignore[return-value]
     paths: set[str] = set()
     try:
