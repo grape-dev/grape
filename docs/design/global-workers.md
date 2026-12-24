@@ -444,14 +444,12 @@ General Settings、凭据/配额/平台故障 → 管理员。
 
 ### 10.22.13a 部署前置条件：内网/HTTP Provider、存量绑定与 Worker 升级顺序（#7887）
 
-- **内网 / HTTP Provider 默认放宽，保证存量部署服务正常**：`validate_provider_endpoint_url()`
-  默认接受私网/回环主机，以及指向字面私网 IP 的 `http://`（如 `http://192.168.0.17:3000`），
-  存量内网 Provider 升级重启即可用，**无需新增环境变量**；结构校验仍在（仅 http/https、
-  必须带主机、禁止 userinfo、端口合法），公网 `http://` 与内网域名 `http://` 仍需
-  `GRAPE_ALLOW_INSECURE_HTTP=1`。LLM/通用端点（`validate_endpoint_url`）默认仍为公网 HTTPS。
-  可选配置：
-  - `GRAPE_ALLOW_INSECURE_HTTP=1`：允许公网/域名的 `http://`（及自升级下载等泛化 HTTP）；
-  - `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`：历史开关，保留兼容但已不再必需；
+- **内网 / HTTP Provider 默认安全策略不放宽**：平台默认只接受公网 HTTPS Provider 端点；
+  `validate_provider_endpoint_url()` 会跳过不合规地址（管理台写入也会被拦）。确实需要内网
+  或 HTTP 沙箱平台时，由部署方显式设置环境变量（代码/默认值不变，不影响公网 Provider 与
+  普通 Worker 路径）：
+  - `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`：允许内网/私网地址 Provider；
+  - `GRAPE_ALLOW_INSECURE_HTTP=1`：允许 `http://` Provider 端点；
   - `RUNTIME_CA_BUNDLE`：私有 CA 证书路径（HTTPS 自签/内网 CA 时配置）。
 - **存量 Provider 绑定回填（向前兼容）**：升级迁移会为 `runtime_credential_id > 0` 的旧
   Provider 幂等补一行 `role=primary` 绑定到 `grape_t_sandbox_provider_workers`（SQLite/MySQL
@@ -503,6 +501,8 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 | `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | 8s（下限 1） | `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一来源，不再单独定义） | <undecided: 见“需要的测量”> | 公网端点请求默认超时；clamp_timeout(None/<=0) 使用 |
 | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | 10s（下限 1） | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一上限，不重复定义常量） | <undecided: 见“需要的测量”> | 公网端点请求超时上限；clamp_timeout 在调用时读取 |
 | `SANDBOX_ORIGIN_BACKFILL_BATCH` | 500（下限 1） | `SANDBOX_ORIGIN_BACKFILL_BATCH` | e) 四源未命中（仅历史回填批大小） | <undecided: 需要大表回填锁持有时间实测> | 分批回填每条 SELECT/UPDATE 的行数上限 |
+| `PROVIDER_BINDING_PROMOTE_CHUNK` | 200（下限 1） | `PROVIDER_BINDING_PROMOTE_CHUNK` | b) SQLite 默认 999 参数上限留余量（200 对=400 参数） | <undecided: 需要批量回填耗时/锁持有时间实测> | 提升 primary 绑定的分片对数 |
+| `SCAN_SOFT_QUEUE_BACKOFF_MS` | 3000,6000,15000,30000（ms，逐项 >0） | `globalThis.__GRAPE_SCAN_BACKOFF_MS`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 软入队 queued 轮询退避；待测 Worker 上线延迟分布后定档，非法项整条回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_SEC` | 5,15,60,300（逐项下限 1） | `WORKER_JOB_RETRY_BACKOFF_SEC`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 失败后重试成功所需间隔分布 p95 定档；任一项非法 → 整条回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | 600（下限 1） | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | e) 四源未命中 | <undecided: 见“需要的测量”> | 须 ≥ 序列末档，否则退避被截平 |
 | `CLOUD_SANDBOX_DESYNC_GRACE_S` | 120s（下限夹紧到 `CLOUD_SANDBOX_DESYNC_GRACE_MIN_S`） | `CLOUD_SANDBOX_DESYNC_GRACE_S` | a) §10.22.8「sweeper 120s desync 宽限 + 15min 轮询」兜底口径 | 未测 | 收尾两跳（杀箱 → killed → complete）间隔 p95 |

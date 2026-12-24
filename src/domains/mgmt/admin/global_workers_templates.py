@@ -195,7 +195,7 @@ def admin_list_templates(provider_id: str, admin: dict = Depends(require_admin))
 def _scan_soft_reason(provider_id: str) -> str:
     """管理台扫描入口：无在线 Worker/能力暂不匹配时返回软入队 reason，否则空串。
 
-    仅管理台内部入口走软入队；已发布 settings 端点仍保留 409 语义。
+    管理台内部入口无执行器/能力不匹配均软入队；已发布 settings 端点无执行器软入队、能力不匹配仍 409。
     """
     # 调用时解析（facade 兼容面可 patch；不在导入期固化函数对象）
     from src.domains.mgmt.admin import global_workers_support as _gws

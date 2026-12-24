@@ -68,6 +68,17 @@ def test_backfill_adds_primary_for_legacy_provider_and_is_idempotent():
         conn.close()
 
 
+def test_promote_chunk_is_env_configurable(monkeypatch):
+    from src.domains.mgmt.migrations import worker_core as wc
+
+    monkeypatch.delenv("PROVIDER_BINDING_PROMOTE_CHUNK", raising=False)
+    assert wc.provider_binding_promote_chunk() == 200
+    monkeypatch.setenv("PROVIDER_BINDING_PROMOTE_CHUNK", "7")
+    assert wc.provider_binding_promote_chunk() == 7
+    monkeypatch.setenv("PROVIDER_BINDING_PROMOTE_CHUNK", "0")
+    assert wc.provider_binding_promote_chunk() == 1
+
+
 def test_backfill_promotes_existing_member_for_primary_credential():
     from src.domains.mgmt.migrations.worker_core import ensure_worker_core_schema
 

@@ -72,7 +72,7 @@ export function useGlobalWorkersActions({
   let scanPollEpoch = 0
   let scanPollFailures = 0
   let scanSoftQueued = false
-  let scanBackoffStep = 0
+  let scanQueueStep = 0
   let probeTimer = null
   let probePollStarted = 0
   let probePollEpoch = 0
@@ -81,6 +81,12 @@ export function useGlobalWorkersActions({
     ? Number(globalThis.__GRAPE_EXECUTOR_REFRESH_MS) : 15000
   const UNCLAIMED_HINT_MS = Number(globalThis.__GRAPE_PROBE_UNCLAIMED_MS) > 0
     ? Number(globalThis.__GRAPE_PROBE_UNCLAIMED_MS) : 75000
+  const SCAN_SOFT_QUEUE_BACKOFF_MS = (() => {
+    const raw = globalThis.__GRAPE_SCAN_BACKOFF_MS
+    const parsed = (Array.isArray(raw) ? raw : String(raw || '').split(',')).map(Number)
+    const valid = parsed.filter((ms) => Number.isFinite(ms) && ms > 0)
+    return valid.length ? valid : [3000, 6000, 15000, 30000]
+  })()
 
   const scanActive = computed(() => ['queued', 'running'].includes(String((job.value && job.value.status) || '')))
   const scanPartial = computed(() => {
@@ -469,7 +475,7 @@ function clearScanTimer() {
   scanPollStarted = 0
   scanPollFailures = 0
   scanSoftQueued = false
-  scanBackoffStep = 0
+  scanQueueStep = 0
 }
 
 function clearProbePolling() {
@@ -568,7 +574,7 @@ async function scan() {
     const epoch = ++scanPollEpoch
     const reason = String(d.reason || '')
     scanSoftQueued = reason === 'NO_SCAN_EXECUTOR' || reason === 'NO_MATCHING_CAPABILITY'
-    scanBackoffStep = 0
+    scanQueueStep = 0
     if (scanSoftQueued) {
       // 兼容改造：无在线 Worker/能力暂不匹配时服务端已软入队；明确告知等待 Worker，
       // 不再把按钮置灰或误报为失败。
@@ -617,10 +623,10 @@ async function pollJob(epoch = scanPollEpoch) {
       // 任务进入 running（或正常扫描）立即恢复 1.5s 快轮询。
       let delay = 1500
       if (scanSoftQueued && st === 'queued') {
-        delay = [3000, 6000, 15000, 30000][Math.min(scanBackoffStep, 3)]
-        scanBackoffStep += 1
+        delay = SCAN_SOFT_QUEUE_BACKOFF_MS[Math.min(scanQueueStep, SCAN_SOFT_QUEUE_BACKOFF_MS.length - 1)]
+        scanQueueStep += 1
       } else {
-        scanBackoffStep = 0
+        scanQueueStep = 0
       }
       scanTimer = setTimeout(() => pollJob(epoch), delay)
     }

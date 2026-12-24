@@ -2,8 +2,7 @@
 
 Contract:
 - scheme: ``https`` only; ``http`` requires an explicit ``GRAPE_ALLOW_INSECURE_HTTP``
-  opt-in (for generic endpoints); provider endpoints default-relax private hosts
-  and plain-HTTP to literal private IPs (``validate_provider_endpoint_url``);
+  opt-in and is never acceptable for credentialed production endpoints;
 - host: no userinfo, and literal IPs must be public (loopback, private, link-local,
   CGNAT, multicast, reserved and IPv6 ULA/link-local are rejected);
 - DNS answers can be checked right before a request so a public name cannot point
@@ -174,32 +173,18 @@ def validate_endpoint_url(url: str, *, allow_http: bool = False,
     return raw
 
 
-def _literal_private_host(url: str) -> bool:
-    """请求地址是否为字面私网/回环 IP（存量内网 Provider 的常见形态）。"""
-    try:
-        _host = urlsplit(str(url or "")).hostname or ""
-    except ValueError:
-        return False
-    _addr = _parse_ip(_host)
-    return bool(_addr is not None and not _ip_is_public(_addr))
-
-
 def validate_provider_endpoint_url(url: str, *, allow_http: bool = False) -> str:
     """Validate a sandbox-provider endpoint (admin-configured, worker-consumed).
 
-    Sandbox-provider endpoints are **relaxed by default** so existing internal
-    deployments keep working without extra env: literal private/loopback hosts
-    are accepted, and plain ``http://`` is accepted for those private hosts (the
-    usual internal ELB/NodePort form). Public HTTP and HTTP hostnames still
-    require the explicit ``GRAPE_ALLOW_INSECURE_HTTP=1`` opt-in; generic
-    (LLM/public) endpoints stay strict public-HTTPS. Structural rules stay:
-    http/https only, host required, no userinfo, valid port.
-    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` is retained as a legacy no-op.
+    Same URL checks as :func:`validate_endpoint_url`; literal private/loopback
+    hosts are additionally accepted when the deployment explicitly opts in via
+    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT=1`` (cluster-internal ELB/NodePort).
+    Plain HTTP still requires ``GRAPE_ALLOW_INSECURE_HTTP=1`` (or ``allow_http``).
+    Without the opt-in this is the unchanged strict public-HTTPS gate.
     """
     return validate_endpoint_url(
-        url, allow_http=(allow_http or _http_opt_in()
-                         or _literal_private_host(url)),
-        require_public=False)
+        url, allow_http=allow_http,
+        require_public=not _private_provider_opt_in())
 
 
 def assert_public_host(host: str, port: int | None = None) -> list[str]:

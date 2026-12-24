@@ -260,5 +260,31 @@ function makeActions(apiImpl) {
   }
 }
 
+// 6) 软入队轮询退避序列可由 globalThis.__GRAPE_SCAN_BACKOFF_MS 覆盖
+{
+  const delays = []
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.__GRAPE_SCAN_BACKOFF_MS = '5000,9000'
+  const { actions } = makeActions(async (path) => {
+    if (path.endsWith('/scan-jobs')) {
+      return { job_id: 'scan-4', status: 'queued', reason: 'NO_SCAN_EXECUTOR', reused: false }
+    }
+    return { job_id: 'scan-4', status: 'queued' }
+  })
+  globalThis.setTimeout = (fn, ms) => { delays.push(ms); return 1 }
+  try {
+    await actions.scan()
+    await actions.pollJob()
+    await actions.pollJob()
+    assert.deepEqual(
+      delays.filter(ms => [5000, 9000].includes(ms)),
+      [5000, 9000, 9000])
+  } finally {
+    delete globalThis.__GRAPE_SCAN_BACKOFF_MS
+    globalThis.setTimeout = realSetTimeout
+    actions.clearScanTimer()
+  }
+}
+
 console.log('OK: admin global workers auth behavior')
 process.exit(0)
