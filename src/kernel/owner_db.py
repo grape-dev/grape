@@ -239,13 +239,17 @@ def owner_db(domain: str) -> _OwnerDB:
 
 
 def owner_lock(domain: str) -> "TrackedRLock":
-    """该域配套的进程级可重入锁（TrackedRLock：与 RLock 接口一致，额外记录等待/持有）。"""
+    """该域配套的进程级可重入锁（TrackedRLock：与 RLock 接口一致，额外记录等待/持有）。
+
+    ``name="domain:<dom>"`` 声明域锁族身份（Issue #6711 锁序护栏）：全局 session
+    锁与本锁互相嵌套即 ABBA 前置形态，acquire 侧会检测并上报。
+    """
     dom = (domain or "").strip().lower()
     if dom not in _VALID:
         raise ValueError(f"unknown domain: {domain}")
     with _locks_guard:
         if dom not in _locks:
-            _locks[dom] = TrackedRLock()
+            _locks[dom] = TrackedRLock(name=f"domain:{dom}")
         return _locks[dom]
 
 

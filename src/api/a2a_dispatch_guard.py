@@ -516,8 +516,10 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              allow_round_supersede: bool = True):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
-    在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
-    落库，消除「门禁查询」与「事件插入」分属不同锁段导致的并发同键双落库。
+    门禁复查、阶段守卫（``claim_stage_guard``）、fingerprint 台账与事件落库全部
+    落在 runtime 域，原子段由 **runtime 域锁**串起——门禁查询与事件插入分属不同
+    锁段会导致并发同键双落库。整段嵌套进程级 session 锁即跨锁族嵌套（Issue #6711
+    锁序护栏禁止的形态），跨域读一律在锁段外预取。
     ``exclude_seq`` 透传到三次复查，确保手动补发（a2a-redo）在原子阶段仍能
     排除源事件自身（Issue #1962）。
     返回 ``(kind, value)``：
@@ -543,9 +545,15 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
 
     ``skill`` 随 running 事件落 events.skill，使其与派发快照一致；缺省空串。
     """
-    from src.kernel.session_manager import db_lock
+    from src.domains.runtime.event_store import db_lock as _rt_lock
+    from src.domains.runtime.event_store import _resolve_org_id_before_lock
     from src.domains.runtime.event_store import append_event
-    with db_lock:
+    # org 预取在锁段外：mgmt 归属读持进程级 session 锁，锁内调用即跨族嵌套（#6711）。
+    _org_id_pre = _resolve_org_id_before_lock(repo_key)
+    if _org_id_pre is None:
+        return "", {}
+    _org_id = str(_org_id_pre)
+    with _rt_lock:
         # Issue #7178：同轮收敛。同源段的在途事件直接复用（不再追加）；不同源段
         # 的新一轮落新事件后取代旧在途事件，保证同 issue + 同 agent 不会并列 running。
         # 显式 queue 不取代（排队语义）。无源段 seq 时 prepare 返回空计划，交回
@@ -735,6 +743,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 entity_type=entity_type,
                 idempotency_key=idempotency_key,
                 skill=skill,
+                org_id=_org_id,
             )
         except Exception:
             if fingerprint:

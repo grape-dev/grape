@@ -254,6 +254,19 @@ def _resolve_org_id_before_lock(repo_key: str) -> str | None:
     except Exception as e:  # noqa: BLE001 - 保持 append_* 既有「异常返回 0」契约
         log.warning(f"resolve org_id before event lock failed repo={repo_key}: {e}")
         return None
+def _repo_org_id(repo_key: str) -> str:
+    """事件落库的 org 归属；必须在 runtime 域锁外调用（Issue #6711 锁序）。
+
+    managed_repos 读在 mgmt 侧持进程级 session db_lock，在 runtime 域锁内取即
+    跨锁族嵌套（锁序护栏禁止的形态）。读取失败按未归属处理——事件写入不因
+    mgmt 读抖动失败。
+    """
+    try:
+        from src.domains.mgmt.public import get_org_id_by_repo_key
+        return str(get_org_id_by_repo_key(repo_key) or "")
+    except Exception as e:
+        log.warning(f"event org prefetch failed repo={repo_key}: {e}")
+        return ""
 
 
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
@@ -267,8 +280,8 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
     （Issue #1667 审查修复②）。
 
     ``org_id`` 必填：调用方必须在持有 runtime 域锁**之前**解析并传入——
-    ``get_org_id_by_repo_key`` 要取进程主锁，在 runtime 域锁内取它会把两把锁的获取
-    顺序倒置成 runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
+    org 归属读取要取进程主锁，在 runtime 域锁内取它会把两把锁的获取顺序倒置成
+    runtime→主锁，与主锁→runtime（主锁内写事件）的路径构成死锁环。
 
     ``skill`` 在入队/派发建立事件时即落 events.skill，使 queued/dispatched 阶段
     的事件 list/detail 顶层 skill 与派发快照同值；缺省空串。
@@ -1040,7 +1053,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                  payload: dict = None, status: str = "completed",
                  result: str = "", scene_id: str = "",
                  entity_type: str = "", idempotency_key: str = "",
-                 completed_at: str = "", on_insert=None, skill: str = "") -> int:
+                 completed_at: str = "", on_insert=None, org_id: str | None = None,
+                 skill: str = "") -> int:
     """写入事件到 events 表，返回 seq。result 为 Agent 答复结论（纯文本）。
 
     Issue #1497：终态 status（completed/failed/cancelled/timeout）INSERT 时
@@ -1059,6 +1073,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     于同一事务内执行；抛异常则整个事务回滚（跨流水线移交的原子收口依赖此语义）。
     skill: 入队/派发期已解析的技能名，落 events.skill 供事件 list/detail 直接展示；
     缺省空串。
+    org_id: 调用方已在 runtime 锁外预取的 org 归属（Issue #6711 锁序）。None =
+    本函数在进锁前自行预取；已持 runtime 锁的调用方（如 a2a 门禁的原子段）必须
+    传入预取值，不得在锁内回退到 mgmt 读（进程级 session 锁）。
     """
     if not issue_id:
         if isinstance(payload, dict):
@@ -1091,6 +1108,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         _replay_round = 0
         while True:
@@ -1099,8 +1118,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at, org_id=_org_id_pre,
+                    idempotency_key, completed_at, org_id=_org_id,
                     skill=skill)
+
                 if _seq:
                     if (event_type in ("a2a_event", "cross_scene_handoff")
                             and isinstance(payload, dict)):
@@ -1173,6 +1193,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         _replay_round = 0
         while True:
@@ -1200,7 +1222,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
                     summary, _payload, "queued", "", "", "", idempotency_key, "",
-                    org_id=_org_id_pre, skill=skill)
+                    org_id=_org_id, skill=skill)
+
                 if _seq:
                     from src.domains.runtime.pipeline.dispatch_closure import (
                         RECEIPT_ACCEPTED)
@@ -2735,13 +2758,16 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         try:
             c = db.cursor()
             _seq = _insert_event_row(
                 c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                 evidence, payload, "skipped", DUPLICATE_COMMENT_CONTENT_REASON, scene_id,
-                entity_type, "", "", org_id=_org_id_pre)
+                entity_type, "", "", org_id=_org_id)
+
             db.commit()
         except Exception as e:
             log.warning(f"append_comment_dedup_event failed: {e}")
