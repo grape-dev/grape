@@ -1543,7 +1543,7 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     return result
 
 def _check_host_status(owner: str, repo: str, repo_key: str,
-                       webhook_state: str = None) -> str:
+                       webhook_state: str = None, detail: dict = None) -> str:
     """方案 X（F-2 落地）：纯本地判定托管状态，零 GitCode API 调用。
 
     - webhook 检测：读本地 managed_repos.webhook_id，>0 即视为存在；Issue #4241 起
@@ -1562,7 +1562,7 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
     try:
         from src.domains.mgmt.public import get_host_detail, set_host_status, _get_managed_webhook_id
         webhook_id = _get_managed_webhook_id(repo_key)
-        detail = get_host_detail(repo_key)
+        detail = detail if detail is not None else get_host_detail(repo_key)
         cur = detail.get("status", "")
         # Issue #6677：推送凭据失效/无权限是本请求无法自动收敛的实测结论，
         # 只能由重新绑定或下一次成功使用清除（此处保留，不得被"正常"分支冲掉）。
@@ -1677,23 +1677,28 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         pass
 
     # 每个 Agent 的最近 2 个事件（供 Dashboard Agent 卡片展示，替代假数据）
+    all_types = ["vod", "issue", "coding", "qa", "sre"]
     agent_recent_events = {}
     try:
-        for atype in ["vod", "issue", "coding", "qa", "sre"]:
-            _rows_C = runtime_public.query_events_any(
-                "seq, event_type, agent_type, title, summary, status, created_at",
-                f"repo_key IN ({_rk_placeholders}) AND agent_type=?",
-                tuple(_repo_keys) + (atype,), "seq DESC", 2)
-            agent_recent_events[atype] = [
-                {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
-                 "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
-                for r in _rows_C
-            ]
+        _rows_all = runtime_public.recent_events_by_agent_types_any(
+            _repo_keys, all_types, 2)
+        _grouped: dict = {t: [] for t in all_types}
+        for r in sorted(_rows_all, key=lambda x: x[0], reverse=True):
+            at = r[2] or ""
+            bucket = _grouped.setdefault(at, [])
+            if len(bucket) >= 2:
+                continue
+            bucket.append({
+                "seq": r[0], "event_type": r[1], "agent_type": at, "title": r[3] or r[1],
+                "summary": r[4] or r[3] or r[1], "status": r[5],
+                "created_at": normalize_event_time(r[6]),
+            })
+        for atype in all_types:
+            agent_recent_events[atype] = _grouped.get(atype) or []
     except Exception:
         pass
 
     agent_types_present = {a["agent_type"] for a in agent_sessions}
-    all_types = ["vod", "issue", "coding", "qa", "sre"]
     for atype in all_types:
         if atype not in agent_types_present:
             from src.api.session_store import get_agent_type_enable
@@ -1755,14 +1760,22 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         pass
     try:
         from src.api.pipeline_config import get_scenes, get_pipeline_config
-        scenes = get_scenes(repo_key=_actual_repo_key)
-        # dev_scene 必须在可见场景列表中才加载，否则自动选中第一个标准场景
-        # PR 订阅场景不作为 Dashboard 默认选中
+        _scenes_key = ("scenes", _actual_repo_key)
+        scenes, _scenes_hit = _meta_cache_get(_scenes_key)
+        if not _scenes_hit:
+            scenes = get_scenes(repo_key=_actual_repo_key)
+            _meta_cache_put(_scenes_key, scenes)
+        scenes = scenes or []
         scene_ids = {s["id"] for s in scenes}
         if scenes:
             if not dev_scene or dev_scene not in scene_ids:
                 dev_scene = scenes[0]["id"]
-            cfg = get_pipeline_config(dev_scene, repo_key=_actual_repo_key)
+            _cfg_key = ("pipeline_cfg", _actual_repo_key, dev_scene)
+            cfg, _cfg_hit = _meta_cache_get(_cfg_key)
+            if not _cfg_hit:
+                cfg = get_pipeline_config(dev_scene, repo_key=_actual_repo_key)
+                if cfg:
+                    _meta_cache_put(_cfg_key, cfg)
             if cfg:
                 scene_nodes = cfg.get("nodes", [])
         else:
@@ -1779,8 +1792,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
     # 与派发侧 resolve_skill_id 同口径：dashboard 展示场景节点时不含个人档（allow_user=False）。
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
-                                                allow_user=False)
+    skill_display_map, _sdm_hit = _meta_cache_get(("skill_map", repo_key, str(_uid_ctx)))
+    if not _sdm_hit:
+        skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
+                                                    allow_user=False)
+        _meta_cache_put(("skill_map", repo_key, str(_uid_ctx)), skill_display_map)
     for ag in agent_sessions:
         at = ag.get("agent_type", "")
         node = scene_by_agent.get(at)
@@ -1835,16 +1851,29 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 _n = ""
             _cred_name_cache[_cid] = _n
             return _n
+        _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+        _eng_key = ("engines", repo_key, _uname, _filter_org_id)
+        _eng_batch, _eng_hit = _meta_cache_get(_eng_key)
+        if not _eng_hit:
+            _eng_batch = {
+                "global": query_engines(repo_key, "global", agent_type=""),
+                "user": query_engines(repo_key, "user", agent_type="", username=_uname),
+                "repo": query_engines(repo_key, "repo", agent_type=""),
+                "local": query_engines(repo_key, "local", agent_type="", username=_uname),
+            }
+            _meta_cache_put(_eng_key, _eng_batch)
         for atype in all_types:
             # Issue #3396：SRE 不再有「只查 user+repo」的特例。原
             # sre-repo-worker-relax §1.3 把 global 池挡在候选之外（UID 时代 SRE 执行部署/
             # 运维命令，广播责任边界不清）；#3396 已删除调度侧 `_sre_no_broadcast` 并放行
             # global 池，若候选列表仍按旧口径过滤，会出现「调度允许但界面选不到引擎」——
             # 用户实测「选择引擎-SRE 没有引擎列表」即此。现与其它角色同口径查四档。
-            engines = (query_engines(repo_key, "global", agent_type=atype)
-                       + query_engines(repo_key, "user", agent_type=atype, username=_uname)
-                       + query_engines(repo_key, "repo", agent_type=atype)
-                       + query_engines(repo_key, "local", agent_type=atype, username=_uname))
+            engines = []
+            for _sc in ("global", "user", "repo", "local"):
+                for _e in (_eng_batch.get(_sc) or []):
+                    _tags = _e.get("tags") or []
+                    if atype in _tags or "all" in _tags:
+                        engines.append(_e)
             _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
@@ -1932,29 +1961,36 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     # Issue #4241：webhook 三态本请求只读一次——既作为 _check_host_status 的漂移判据，
     # 也透出给前端替换「Webhook 正常」静态标签（stale 时不能再显示正常）。
     _webhook_state_value = None
-    try:
-        from src.domains.mgmt.public import webhook_state as _webhook_state_read
-        _webhook_state_value = _webhook_state_read(_actual_repo_key)
-    except Exception:
-        _webhook_state_value = None
-    host_status = _check_host_status(owner, repo, _actual_repo_key,
-                                     webhook_state=_webhook_state_value)
-    if _webhook_state_value is None:
-        _webhook_state_value = ""
-    # Issue #2126: 同步透出失败步骤/原因与结构化缺失项
+    _ws_key = ("webhook_state", _actual_repo_key)
+    _webhook_state_value, _ws_hit = _meta_cache_get(_ws_key)
+    if not _ws_hit:
+        try:
+            from src.domains.mgmt.public import webhook_state as _webhook_state_read
+            _webhook_state_value = _webhook_state_read(_actual_repo_key)
+        except Exception:
+            _webhook_state_value = None
+        if _webhook_state_value is not None:
+            _meta_cache_put(_ws_key, _webhook_state_value)
     try:
         from src.domains.mgmt.public import get_host_detail
         _host_detail = get_host_detail(_actual_repo_key)
-        _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception as _e:  # 降级：缺详情时只回原始诊断，但必须留痕（CS3-01）
+    except Exception as _e:
         log.warning(f"dashboard: host detail unavailable ({_actual_repo_key}): {_e}")
         _host_detail = {"step": "", "error": "", "updated_at": ""}
-        _host_missing = _host_missing_items(host_status)
-    # Issue #6677：推送凭据健康投影（读库，零上游调用；失败按未知）
+    host_status = _check_host_status(owner, repo, _actual_repo_key,
+                                     webhook_state=_webhook_state_value,
+                                     detail=_host_detail)
+    if _webhook_state_value is None:
+        _webhook_state_value = ""
+    _host_missing = _host_missing_items(host_status, _host_detail.get("step", "") if _host_detail else "")
     try:
         from src.domains.mgmt.public import push_credential_health_any
-        _push_health = push_credential_health_any(_actual_repo_key)
-    except Exception as _e:  # 降级：按未知，但必须留痕（CS3-01）
+        _ph_key = ("push_health", _actual_repo_key)
+        _push_health, _ph_hit = _meta_cache_get(_ph_key)
+        if not _ph_hit:
+            _push_health = push_credential_health_any(_actual_repo_key)
+            _meta_cache_put(_ph_key, _push_health)
+    except Exception as _e:
         log.warning(f"dashboard: push credential health unavailable ({_actual_repo_key}): {_e}")
         _push_health = {}
 
@@ -1995,6 +2031,30 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 import re
 
 from src.kernel.repo_key import repo_key_candidates
+
+
+_META_CACHE: dict = {}
+_META_CACHE_TTL = 45.0
+
+
+def _meta_cache_get(key):
+    import time as _t
+    hit = _META_CACHE.get(key)
+    if hit is None:
+        return None, False
+    ts, val = hit
+    if (_t.monotonic() - ts) > _META_CACHE_TTL:
+        _META_CACHE.pop(key, None)
+        return None, False
+    return val, True
+
+
+def _meta_cache_put(key, val):
+    import time as _t
+    if len(_META_CACHE) > 512:
+        _META_CACHE.clear()
+    _META_CACHE[key] = (_t.monotonic(), val)
+    return val
 
 
 _HOST_PARTIAL_TIMEOUT_SECONDS = 1800  # Issue #2126: 长期 partial 超时回收阈值（30 分钟）

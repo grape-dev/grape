@@ -149,8 +149,8 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
 _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "started_at", "completed_at")
 
 
-def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
-    """范围内任务（不分页，窗口在 Python 侧过滤：时间格式跨方言，交给 normalize 处理）。
+def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+    """范围内任务（窗口 SQL 粗筛在 runtime 原语完成，精确窗口在 Python 侧）。
 
     `agent_tasks` 归 runtime：走 runtime public 基集原语（自有 DSN 打 runtime、单库回落
     进程库）。原实现用 insight 进程主库游标直查，三库独立后该库没有这张表（视图 0）→
@@ -161,7 +161,7 @@ def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
         return []
     from src.domains.runtime.public import obs_overview_task_rows_any
     try:
-        rows = obs_overview_task_rows_any(repo_keys)
+        rows = obs_overview_task_rows_any(repo_keys, since=since)
     except Exception as e:
         log.warning(f"obs overview: task rows failed: {e}")
         return []
@@ -183,24 +183,36 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     ph = ",".join("?" * len(repo_keys))
+    args: List[Any] = list(repo_keys)
     sql = (
-        "SELECT model_key, model_raw, source, created_at,"
-        " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens"
+        "SELECT substr(created_at, 1, 16) AS bk,"
+        " CASE WHEN substr(created_at, 11, 1) = 'T' THEN substr(created_at, 20) ELSE '' END AS tz,"
+        " model_key, model_raw, source,"
+        " COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
+        " COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),"
+        " COALESCE(SUM(reasoning_tokens), 0)"
         f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
     )
-    args: List[Any] = list(repo_keys)
     if since:
         sql += " AND created_at >= ?"
         args.append(since)
+    sql += " GROUP BY bk, tz, model_key, model_raw, source"
     out: List[Dict[str, Any]] = []
     try:
         with db_lock:
             c = db.cursor()
             c.execute(sql, tuple(args))
-            cols = [d[0] for d in c.description]
-            out = [dict(zip(cols, r)) for r in c.fetchall()]
+            rows = c.fetchall()
     except Exception:
         return []
+    for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:
+        out.append({
+            "created_at": f"{bk}:00{tz or ''}",
+            "model_key": model_key, "model_raw": model_raw, "source": source,
+            "input_tokens": i_in, "output_tokens": i_out,
+            "cache_read_tokens": i_cr, "cache_write_tokens": i_cw,
+            "reasoning_tokens": i_rz,
+        })
     return out
 
 def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int]:
@@ -273,11 +285,12 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     start = now - timedelta(seconds=span)
 
     repo_keys = _scope_keys(user, repo)
-    tasks = _fetch_tasks(repo_keys)
+    from src.kernel.time_utils import db_now_str
+    since = db_now_str(-(span + 86400))
+    tasks = _fetch_tasks(repo_keys, since=since)
     # 粗筛窗口：比精确窗口多留 1 天，兼容不同后端的墙钟口径差异（精确分桶/累加仍在 Python 侧）。
     # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
-    from src.kernel.time_utils import db_now_str
-    usage = _fetch_usage(repo_keys, since=db_now_str(-(span + 86400)))
+    usage = _fetch_usage(repo_keys, since=since)
     engines_online, engines_total = _fetch_engines(user, repo_keys)
 
     # ---- 任务：窗口内 + 分桶 ----

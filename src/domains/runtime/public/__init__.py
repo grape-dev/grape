@@ -3068,6 +3068,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "agent_runtime_health_snapshot_any",
            "runtime_credential_sample_rows_any",
            "obs_overview_task_rows_any", "obs_overview_credential_status_rows_any",
+           "recent_events_by_agent_types_any",
            "skill_agent_type_by_priority_any", "skill_rebind_candidate_rows_any",
            # QA 结论门禁读口（src/api/qa_gate.py；events 本域）
            "qa_gate_latest_event_any", "qa_gate_latest_pr_payload_any",
@@ -6102,24 +6103,22 @@ def event_dashboard_metrics(repo_keys, week_cutoff: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {"total_issues": 0, "completed": 0, "failed": 0,
                            "events_week": 0, "avg_duration": None}
     with _any_cursor() as c:
-        c.execute(f"SELECT COUNT(DISTINCT issue_id) FROM events WHERE {where} "
-                  "AND issue_id!='' AND issue_id IS NOT NULL", args)
-        row = c.fetchone()
-        out["total_issues"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND status='completed'", args)
-        row = c.fetchone()
-        out["completed"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND status='failed'", args)
-        row = c.fetchone()
-        out["failed"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND created_at >= ?",
-                  args + (week_cutoff,))
-        row = c.fetchone()
-        out["events_week"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT AVG(duration) FROM events WHERE {where} AND status='completed' "
-                  "AND duration IS NOT NULL AND duration > 0", args)
-        row = c.fetchone()
-        out["avg_duration"] = (row or [None])[0]
+        c.execute(
+            "SELECT COUNT(DISTINCT CASE WHEN issue_id IS NOT NULL AND issue_id<>''"
+            " THEN issue_id END),"
+            " COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0),"
+            " COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0),"
+            " COALESCE(SUM(CASE WHEN created_at IS NOT NULL AND created_at >= ?"
+            " THEN 1 ELSE 0 END),0),"
+            " AVG(CASE WHEN status='completed' AND duration IS NOT NULL AND duration > 0"
+            " THEN duration END)"
+            f" FROM events WHERE {where}", (week_cutoff,) + args)
+        row = c.fetchone() or (0, 0, 0, 0, None)
+        out["total_issues"] = int(row[0] or 0)
+        out["completed"] = int(row[1] or 0)
+        out["failed"] = int(row[2] or 0)
+        out["events_week"] = int(row[3] or 0)
+        out["avg_duration"] = row[4]
     return out
 
 
@@ -8922,14 +8921,15 @@ _OBS_OVERVIEW_CREDENTIAL_STATUS_QUERY = (
     "SELECT status, last_seen_at, id FROM runtime_credentials WHERE status != 'revoked'")
 
 
-def obs_overview_task_rows_any(repo_keys) -> list[tuple]:
-    """总览任务基集（7 列，列序与 insight 原 SQL 逐字一致；无排序、无窗口过滤）。
+def obs_overview_task_rows_any(repo_keys, since: str = "") -> list[tuple]:
+    """总览任务基集（7 列，列序与 insight 原 SQL 逐字一致；无排序）。
 
     列为 `(id, status, repo_key, agent_type, created_at, started_at, completed_at)`。
     时间窗与分桶在调用方（时间格式跨方言，见 overview 模块头注释 1）；空/None 仓库键
     与重复键丢弃（`IN` 本身对重复值只回一行，语义等价），空列表返回 `[]` 且零 SQL。
     仓库键按 `_CRED_VIS_CHUNK` 分块：agent_tasks 每行只有一个 repo_key，分块之间不会
-    重复，行集合与一次 `IN` 等价。
+    重复，行集合与一次 `IN` 等价。`since` 非空时只回时间窗内/活跃行（粗筛，精确窗口
+    仍在调用方）：`created_at >= since OR completed_at >= since OR status IN queued/dispatched`。
     """
     keys: list[str] = []
     seen: set[str] = set()
@@ -8940,13 +8940,48 @@ def obs_overview_task_rows_any(repo_keys) -> list[tuple]:
         seen.add(s)
         keys.append(s)
     out: list[tuple] = []
+    since = str(since or "")
     for i in range(0, len(keys), _CRED_VIS_CHUNK):
         part = keys[i:i + _CRED_VIS_CHUNK]
         ph = ", ".join(["?", ] * len(part))
+        sql = _OBS_OVERVIEW_TASK_QUERY.replace("{ph}", ph)
+        args: list[Any] = list(part)
+        if since:
+            sql += (" AND (created_at >= ? OR completed_at >= ?"
+                    " OR status IN ('queued','dispatched'))")
+            args.extend([since, since])
         with _any_cursor() as c:
-            c.execute(_OBS_OVERVIEW_TASK_QUERY.replace("{ph}", ph), tuple(part))
+            c.execute(sql, tuple(args))
             out.extend(tuple(r) for r in (c.fetchall() or []))
     return out
+
+
+def recent_events_by_agent_types_any(repo_keys, agent_types, per_type_limit: int = 2) -> list[tuple]:
+    """按 agent_type 各取最近 N 条事件（7 列，列序同 query_events_any 的看板投影）。
+
+    单条 SQL 内按类型各自 LIMIT（UNION ALL 子查询），替代调用方逐类型循环查询。
+    空仓库键/空类型返回 `[]` 且零 SQL。
+    """
+    keys = [str(k) for k in (repo_keys or []) if k]
+    types = [str(t) for t in (agent_types or []) if t]
+    if not keys or not types:
+        return []
+    ph = ", ".join(["?", ] * len(keys))
+    lim = max(1, int(per_type_limit))
+    sel = "seq, event_type, agent_type, title, summary, status, created_at"
+    parts: list[str] = []
+    args: list[Any] = []
+    for atype in types:
+        parts.append(
+            f"SELECT * FROM (SELECT {sel} FROM events"
+            f" WHERE repo_key IN ({ph}) AND agent_type=?"
+            f" ORDER BY seq DESC LIMIT {lim})")
+        args.extend(keys)
+        args.append(atype)
+    sql = " UNION ALL ".join(parts)
+    with _any_cursor() as c:
+        c.execute(sql, tuple(args))
+        return [tuple(r) for r in (c.fetchall() or [])]
 
 
 def obs_overview_credential_status_rows_any(org_id: str = "", personal_org: bool = True,
