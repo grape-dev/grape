@@ -11,6 +11,7 @@ User=grape
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=worker
+Environment=PATH=/opt/grape/.venv/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=GRAPE_PORT=38083
 Environment=GRAPE_LOCAL_CLAIMER=1
 Environment=RUNTIME_MAX_CONCURRENT_TASKS=20

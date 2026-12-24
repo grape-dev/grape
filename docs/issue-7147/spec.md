@@ -15,9 +15,9 @@ worker 运行时镜像必须自带与现网对齐的 Go 工具链，并在 PATH 
 ## Scope
 ### In Scope
 - 镜像固定版本装配 Go 工具链（`ARG GO_VERSION`，默认 1.26.11，与现网 `/usr/local/go` 对齐），官方 tarball + sha256 校验，支持 amd64 / arm64。
-- PATH 优先级：`/usr/local/go/bin` 在 `/usr/bin` 之前，`/opt/grape/.venv/bin`、`$HOME/.local/bin` 仍在其前。
-- `GOTOOLCHAIN=auto`、可达 `GOPROXY`（镜像优先、`direct` 兜底）、`GOMODCACHE=/root/go/pkg/mod`，模块缓存预热走独立构建阶段且失败不阻断。
-- 启动期只告警探测脚本：对比 `go.mod` 的 `go` 指令与 PATH 实际 `go version`，始终 `exit 0`。
+- PATH 优先级：`/usr/local/go/bin` 在 `/usr/bin` 之前，`/opt/grape/.venv/bin`、`$HOME/.local/bin` 仍在其前；镜像 `ENV PATH`、`scripts/start-worker.sh`、`scripts/install-worker.sh` 生成的 systemd unit `Environment=PATH` 与无 systemd 启动脚本均覆盖。
+- `GOTOOLCHAIN=auto`、可达 `GOPROXY`（镜像优先、`direct` 兜底）、`GOMODCACHE=/root/go/pkg/mod`，模块缓存预热走独立构建阶段（模块版本固定）且失败不阻断。
+- 启动期只告警探测脚本：扫描任务工作区下已检出的 `go.mod`（含嵌套仓库），对比 `go` 指令与 PATH 实际 `go version`，始终 `exit 0`；systemd `ExecStartPre` 与启动脚本均调用探测并写入日志。
 
 ### Out of Scope
 - 不改任务调度 / 流水线引擎核心。

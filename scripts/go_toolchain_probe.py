@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """worker 启动期 Go 工具链与 go.mod 声明对齐探测（只告警，不阻断）。
 
-运行时镜像可能让系统旧版 go 在 PATH 上遮蔽装配的新工具链，任务仓库的 go.mod
-声明更高版本时，`go build` / `go test` 才在任务里报错。本脚本在 worker 启动期
-对比 go.mod 的 `go` 指令与 PATH 实际 `go version`，差异只输出「期望 / 实际 /
-处置建议」写入 worker 日志。
+扫描任务工作区下已检出的 go.mod，对比其 `go` 指令与 PATH 上实际 `go version`，
+差异只输出「期望 / 实际 / 处置建议」。任务工作区根目录本身没有 go.mod 时，
+按受限深度发现下层仓库的 go.mod，使启动期探测对已检出的任务仓库生效。
 
 始终 exit 0：它不能成为启动门禁。阻断属于 scripts/deploy_preflight.py
 （其 exit 1 = 不得启动），两者不得合并。
 
 用法：
-    python3 scripts/go_toolchain_probe.py --dir <工作目录>
-    python3 scripts/go_toolchain_probe.py --dir <工作目录> --json
+    python3 scripts/go_toolchain_probe.py --dir <任务工作区根目录>
+    python3 scripts/go_toolchain_probe.py --dir <任务工作区根目录> --json
 """
 from __future__ import annotations
 
@@ -25,6 +24,9 @@ import sys
 
 _GO_DIRECTIVE_RE = re.compile(r"^\s*go\s+([0-9]+(?:\.[0-9]+){1,2})\s*(?://.*)?$", re.MULTILINE)
 _GO_VERSION_RE = re.compile(r"go version go([0-9]+(?:\.[0-9]+)+)")
+_SKIP_DIRS = frozenset({".git", "node_modules", "vendor", ".venv", "__pycache__", ".tmp", "dist", "build", "target"})
+_MAX_SCAN_DEPTH = 6
+_MAX_GO_MODS = 200
 
 
 def parse_go_directive(text: str) -> str | None:
@@ -48,6 +50,31 @@ def version_at_least(required: str, actual: str) -> bool:
     req, act = _version_tuple(required), _version_tuple(actual)
     width = max(len(req), len(act))
     return act + (0,) * (width - len(act)) >= req + (0,) * (width - len(req))
+
+
+def discover_go_modules(root: str, max_depth: int = _MAX_SCAN_DEPTH, limit: int = _MAX_GO_MODS) -> list[str]:
+    """定位 root 自身或受限深度内的 go.mod 所在目录；不进入嵌套 go module。"""
+    root_abs = os.path.abspath(root)
+    if os.path.isfile(os.path.join(root_abs, "go.mod")):
+        return [root_abs]
+    if not os.path.isdir(root_abs):
+        return []
+    found: list[str] = []
+    for current, dirs, files in os.walk(root_abs):
+        depth = current[len(root_abs):].count(os.sep)
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = [
+                name for name in dirs
+                if name not in _SKIP_DIRS and not name.startswith(".grape-bootstrap")
+            ]
+        if "go.mod" in files:
+            found.append(current)
+            dirs[:] = []
+            if len(found) >= limit:
+                break
+    return found
 
 
 def _read_go_directive(directory: str) -> str | None:
@@ -117,20 +144,44 @@ def format_report(report: dict) -> str:
     )
 
 
+def collect_reports(root: str, go_bin: str) -> list[dict]:
+    targets = discover_go_modules(root)
+    if not targets:
+        return [probe(os.path.abspath(root), go_bin)]
+    actual_versions = None
+    reports: list[dict] = []
+    for target in targets:
+        report = probe(target, go_bin)
+        if actual_versions is None:
+            actual_versions = (report["actual"], report["error"], report["go_path"])
+        else:
+            report["actual"], report["error"], report["go_path"] = actual_versions
+            if report["actual"] is None:
+                report["ok"] = False
+            elif report["required"] is None:
+                report["ok"] = None
+            else:
+                report["ok"] = version_at_least(report["required"], report["actual"])
+        reports.append(report)
+    return reports
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Go toolchain vs go.mod probe (warn-only)")
-    parser.add_argument("--dir", default=os.getcwd(), help="包含 go.mod 的工作目录")
+    parser.add_argument("--dir", default=os.getcwd(), help="包含 go.mod 或任务仓库的工作区目录")
     parser.add_argument("--go-bin", default="go", help="go 可执行文件（默认 PATH 上的 go）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     args = parser.parse_args(argv)
 
     try:
-        report = probe(os.path.abspath(args.dir), args.go_bin)
+        reports = collect_reports(args.dir, args.go_bin)
         if args.json:
-            print(json.dumps(report, ensure_ascii=False))
+            payload = reports[0] if len(reports) == 1 else reports
+            print(json.dumps(payload, ensure_ascii=False))
         else:
-            print(format_report(report))
-    except Exception as exc:  # noqa: BLE001 — 探测任何异常都必须不阻断启动
+            for report in reports:
+                print(format_report(report))
+    except Exception as exc:  # noqa: BLE001
         print(f"[go-probe] ⚠️ 探测失败（忽略，不阻断启动）：{exc}")
     return 0
 

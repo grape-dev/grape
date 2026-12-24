@@ -48,10 +48,7 @@ unset PYTHONPATH
 # 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
-# Issue #7147：系统旧版 go（/usr/bin）会遮蔽镜像装配的 Go 工具链（/usr/local/go/bin），
-# 任务 go.mod 声明更高版本时 go build/test 才会报错。venv/local 仍最前（grape 入口不被遮蔽），
-# Go 工具链显式前置到系统 PATH 之前。
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:/usr/local/go/bin:$PATH"
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
 # runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
 # ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
 #   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
@@ -81,11 +78,10 @@ if [ -f "$_CODEARTS_PROVISION" ]; then
 else
   echo "[start-worker] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning"
 fi
-# Issue #7147：启动期探测 Go 工具链与 go.mod 声明是否对齐。只告警、始终 exit 0，
-# 失败也不阻断启动；阻断路径属于 scripts/deploy_preflight.py，本探测不得并入其中。
 _GO_PROBE="$SCRIPT_DIR/go_toolchain_probe.py"
 [ -f "$_GO_PROBE" ] || _GO_PROBE="$WORKER_DIR/scripts/go_toolchain_probe.py"
 if [ -f "$_GO_PROBE" ]; then
-  "$PYTHON" "$_GO_PROBE" --dir "$WORKER_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
+  _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
+  "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent

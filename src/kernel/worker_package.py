@@ -148,6 +148,7 @@ MANIFEST = [
     # install-worker.sh 调用、每次启动由 start-worker.sh / systemd ExecStartPre 调用
     # （单一实现）；漏列时设备侧只能告警跳过，codearts 重装后无自愈能力。
     "scripts/codearts_cli_data_provision.sh",
+    "scripts/go_toolchain_probe.py",
 ]
 
 #: 默认清单快照（Issue #4887）：``build_package`` 只在仍是这份默认清单时校验

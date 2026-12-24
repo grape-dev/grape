@@ -1623,7 +1623,8 @@ Restart=$_RESTART_POLICY
 RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\${DEVOPS_WORKSPACE_DIR:-/root/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
@@ -1772,7 +1773,7 @@ cd "$INSTALL_DIR"
 unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
-export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$PATH"
+export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:/usr/local/go/bin:\$PATH"
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
@@ -1786,6 +1787,9 @@ set -a; . "$ENV_FILE"; set +a
 if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
   . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
   provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
+fi
+if [ -f "$INSTALL_DIR/scripts/go_toolchain_probe.py" ]; then
+  "$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF

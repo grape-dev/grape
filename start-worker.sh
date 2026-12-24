@@ -38,7 +38,7 @@ if [ "$1" != "--no-daemon" ]; then
 fi
 
 cd "$WORKER_DIR"
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.opencode/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.opencode/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
 ENV_FILE="$HOME/.grape/runtime.env"
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
@@ -56,4 +56,10 @@ if [ -f "$WORKER_DIR/scripts/codearts_cli_data_provision.sh" ]; then
 fi
 # 引擎实现在 src/domains/runtime/engine/agent.py；src.runtime.agent 只是给历史安装
 # 保留的兼容 shim。这里直接走真实入口，新安装不再经过转发层。
+_GO_PROBE="$WORKER_DIR/scripts/go_toolchain_probe.py"
+[ -f "$_GO_PROBE" ] || _GO_PROBE="$SCRIPT_DIR/scripts/go_toolchain_probe.py"
+if [ -f "$_GO_PROBE" ]; then
+  _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
+  "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
+fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent
