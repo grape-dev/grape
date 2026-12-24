@@ -48,20 +48,29 @@ class TestProbeBudget:
     def test_default_budget_covers_public_tls_roundtrip(self):
         assert pb._BUSINESS_PROBE_DEFAULT_TIMEOUT >= 3.0
 
-    def test_slow_public_health_within_budget_is_reachable(self):
-        """慢于旧 1s 预算的 TLS/网关往返仍判可达。"""
+    def test_slow_public_health_hands_over_to_issues_stage(self):
+        """慢于 health 阶段预算的 TLS/网关往返：判定权交给 issues 阶段，仍判可达。
+
+        #7602 分阶段预算后，health 不再独占共享预算——需要更长往返的候选由
+        issues 阶段（保底 ≥ budget/2）确认，因此慢链路仍不会被误判不可达。
+        """
         _clear()
         seen = {}
 
         def slow_health(base_url, timeout):
-            seen["timeout"] = timeout
+            seen["health"] = timeout
             return timeout >= 1.2
+
+        def reachable_issues(base_url, timeout):
+            seen["issues"] = timeout
+            return True
 
         try:
             with patch.object(pb, "_probe_health", side_effect=slow_health), \
-                 patch.object(pb, "_probe_business_issues", return_value=False):
+                 patch.object(pb, "_probe_business_issues", side_effect=reachable_issues):
                 assert pb._probe_business_api(BIZ) is True
-            assert seen["timeout"] >= 1.2
+            assert seen["health"] <= pb._HEALTH_STAGE_BUDGET_CAP
+            assert seen["issues"] >= pb._business_probe_timeout() / 2
         finally:
             _clear()
 
